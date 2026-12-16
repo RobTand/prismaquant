@@ -19,7 +19,7 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, replace
-from itertools import count
+from itertools import count, islice
 import json
 import math
 from pathlib import Path
@@ -113,6 +113,10 @@ def generate_trace(model, sampler, split, config: TraceConfig, *, backend: str) 
         raise ValueError("on-policy trace target_tokens is below one seq_len row")
     bank = on_policy_prompts.prompt_bank(split)
     requests = _trace_requests(model, bank, config.sampling.seed)
+    unpacked = config.packing == "unpacked"
+    attempts = max(rows * config.max_short_sequence_factor, rows + 32)
+    if unpacked:  # neither sampler draws past the cap, sequential or concurrent
+        requests = islice(requests, attempts)
     if config.concurrency == 1:
         samples = ((item, sampler.complete(item[1], config.sampling, item[2])) for item in requests)
     else:
@@ -125,10 +129,9 @@ def generate_trace(model, sampler, split, config: TraceConfig, *, backend: str) 
         samples = ordered_io_windows(requests, submit, config.concurrency)
     stream, mask_stream, segments, texts, used = [], [], [], [], set()
     kept = rows * config.seq_len
-    unpacked = config.packing == "unpacked"
     bos = getattr(model, "bos_token_id", None)
     bos = bos if type(bos) is int and bos >= 0 else None
-    attempts, skipped, truncated = max(rows * config.max_short_sequence_factor, rows + 32), 0, 0
+    skipped, truncated = 0, 0
     with closing(samples):
         for (prompt, request, _), completion in samples:
             sequence = list(request.prompt_ids) + list(completion)
@@ -138,9 +141,6 @@ def generate_trace(model, sampler, split, config: TraceConfig, *, backend: str) 
                 if (len(sequence) < config.seq_len or not request.prompt_ids or not any(mask[1:config.seq_len])
                         or bos is not None and bos in row[1:]):
                     skipped += 1
-                    if len(segments) + skipped >= attempts:
-                        raise ValueError(f"on-policy unpacked trace: {skipped} of {attempts} sampled sequences are "
-                                         f"shorter than seq_len={config.seq_len} or not one coherent sequence")
                     continue
                 truncated += len(sequence) - config.seq_len
                 sequence, mask = row, mask[:config.seq_len]
@@ -151,6 +151,9 @@ def generate_trace(model, sampler, split, config: TraceConfig, *, backend: str) 
             used.add(prompt["prompt_id"])
             if len(stream) >= kept:
                 break
+    if len(stream) < kept:
+        raise ValueError(f"on-policy unpacked trace: {skipped} of {attempts} sampled sequences are "
+                         f"shorter than seq_len={config.seq_len} or not one coherent sequence")
     ids = torch.tensor(stream[:kept], dtype=torch.int64).reshape(rows, config.seq_len)
     completion_mask = torch.tensor(mask_stream[:kept], dtype=torch.bool).reshape(rows, config.seq_len)
     counts, left = dict.fromkeys(DOMAINS, 0), kept
@@ -170,10 +173,9 @@ def generate_trace(model, sampler, split, config: TraceConfig, *, backend: str) 
         used_prompt_ids=sorted(used), domain_tokens=counts, text_sha256=text_sha256hex("\n\n".join(texts)),
         packed_ids_sha256=packed, row_sha256=_row_shas(ids), completion_mask_sha256=completion_mask_sha256(completion_mask),
         completion_tokens=int(completion_mask.sum()), prompt_tokens=int((~completion_mask).sum()))
-    if unpacked:
-        manifest.update(packing="unpacked", max_sequences_per_row=1, skipped_short_sequences=skipped)
-        if bos is not None:
-            manifest.update(bos_token_id=bos, max_bos_per_row=int((ids == bos).sum(dim=1).max()))
+    if unpacked:  # a tokenizer without BOS declares bos_token_id None and zero per row
+        manifest.update(packing="unpacked", max_sequences_per_row=1, skipped_short_sequences=skipped, bos_token_id=bos,
+                        max_bos_per_row=0 if bos is None else int((ids == bos).sum(dim=1).max()))
     calibration = dict(text_sha256=manifest["text_sha256"], fit_tokens=ids.numel(), fit_ids_sha256=packed)
     return Trace(ids, manifest, calibration, completion_mask)
 
@@ -202,8 +204,9 @@ def write_trace(trace: Trace, root: Path):
                 spans=dict(ids_sha256=ids["sha256"], rows=spans))
 
 
-def generate_pair(model, sampler, config, out: Path, *, backend, eval_target_tokens=32768):
-    """Publish both verified splits with one directory rename."""
+def generate_pair(model, sampler, config, out: Path, *, backend, eval_target_tokens=32768, require_calibration_4k=False):
+    """Publish both verified splits with one directory rename. ``require_calibration_4k`` refuses calibration below
+    the unpacked 4K floor before publication; the held-out split is exempt."""
     if out.exists() or out.is_symlink():
         raise FileExistsError(out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -213,6 +216,8 @@ def generate_pair(model, sampler, config, out: Path, *, backend, eval_target_tok
         for split in SPLITS:
             draw = config if split == "calibration" else replace(config, target_tokens=eval_target_tokens)
             trace = generate_trace(model, sampler, split, draw, backend=backend)
+            if require_calibration_4k and split == "calibration":
+                require_unpacked_4k_trace(trace.manifest)
             pins[split] = write_trace(trace, stage / split)
             contract[SPAN_SPLITS[split]] = pins[split].pop("spans")
         pins["source_token_spans"] = _publish(stage, "source_token_spans.json", codec.encoded(contract))
@@ -437,10 +442,12 @@ def main(argv=None):
 
     preset = PRESETS.get(args.preset, dict(packing="packed", seq_len=1024, target_tokens=131072, max_new_tokens=1024))
     draw = {k: v if (v := getattr(args, k)) is not None else default for k, default in preset.items()}
+    # Rows are whole: a preset counts the tokens its rows retain, and each sequence must be able to fill its row.
     if args.preset is not None and (draw["packing"] != preset["packing"] or draw["seq_len"] < preset["seq_len"]
-                                    or draw["target_tokens"] < preset["target_tokens"]):
-        raise ValueError(f"--preset {args.preset} needs {preset['packing']} packing, --seq-len >= {preset['seq_len']} "
-                         f"and --target-tokens >= {preset['target_tokens']}")
+                                    or draw["target_tokens"] // draw["seq_len"] * draw["seq_len"] < preset["target_tokens"]
+                                    or draw["max_new_tokens"] < draw["seq_len"]):
+        raise ValueError(f"--preset {args.preset} needs {preset['packing']} packing, --seq-len >= {preset['seq_len']}, "
+                         f"--max-new-tokens >= --seq-len and whole rows of >= {preset['target_tokens']} tokens")
     config = TraceConfig(draw["seq_len"], draw["target_tokens"],
                          Sampling(args.temperature, args.top_p, draw["max_new_tokens"], args.seed), args.concurrency,
                          draw["packing"])
@@ -453,7 +460,7 @@ def main(argv=None):
         sampler = (CompletionsSampler if args.backend == "completions" else ChatSampler)(
             _http_post(args.base_url), args.served_model_name or model.model_id, args.serving_image)
     pins = generate_pair(model, sampler, config, args.out, backend=args.backend,
-                         eval_target_tokens=args.eval_target_tokens)
+                         eval_target_tokens=args.eval_target_tokens, require_calibration_4k=args.preset == "unpacked-4k")
     print(codec.text(pins))
     return 0
 

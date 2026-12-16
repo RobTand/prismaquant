@@ -150,7 +150,7 @@ def _mtp_source_parts(spec, base, plan, scratch):
 def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pruned, fixed, extra_fixed, fixed_floor, residency,
                   fixed_source, config, scratch, catalog, stored_blobs):
     from .pact_campaign_offload import each_on_io_pool, passthrough_identity
-    from .pact_campaign_plan import deployed, is_output_head
+    from .pact_campaign_plan import deployed, is_output_head, require_export_damping
 
     # _catalog_source verified each pinned MTP source shard; the copy passes the same file digests.
     mtp_parts = _mtp_source_parts(spec, base, plan, scratch)
@@ -168,6 +168,7 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
                 and binding["source_files_sha256"] == catalog["source_files"]["sha256"], "export source differs from wire catalog")
         doc = read_pin(checkpoint, dict(path=MANIFEST, sha256=binding["manifest_sha256"]))
         require_export_image(binding, plan, image, doc)
+        require_export_damping(plan, doc)
         current = read_pin(checkpoint, dict(path=CONFIG, sha256=binding["config_sha256"]))
         quant = current.pop("quantization_config")
         require(codec.encoded(config) == codec.encoded(current), "export changed the source configuration")

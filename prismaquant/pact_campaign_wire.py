@@ -12,7 +12,7 @@ from .wire_producer_contract import PRODUCER_IMAGE_ENV, TESSERA_PRODUCER_TARGET,
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .io_engine import ENGINE, ordered_io_windows
 from .pact_campaign_io import bind_source, campaign_fit_draw, campaign_json, require_fit_calibration, shard_suffix, require_hessian_source, measured_environment, pin, read_pin, require, routed_hessian_policy, write, require_spark_host
-from .pact_campaign_plan import output_head_tensor, refinement_blocks, requested_formats, wire_damping_policy, wire_scale_policy
+from .pact_campaign_plan import output_head_tensor, refinement_blocks, requested_formats, require_wire_damping, wire_damping_policy, wire_scale_policy
 from .pact_wire_catalog import allowed_producers, check_origin, check_wire_origins, physical_identity, physical_wire_copies, producer_ref
 from .pact_campaign_io import WIRE_PLACEMENT, catalog_roles, expected_wire_producer, require_wire_producer_receipt, publish_wire, qualified_image, require_worker_host, role_digest, wire_roles
 
@@ -1023,6 +1023,7 @@ def stage1_wire_catalog(spec, base, plan, *, diags=None):
             "wire producer and B2 differ on the routed Hessian policy")
     require_wire_producer_receipt(plan, shard)
     check_wire_origins(plan, shard, expected_wire_producer)
+    require_wire_damping(plan, shard["catalog"])
     if plan["stacks"]:
         for key in ("route_capture", "routing_traces"):
             require(spec[key]["sha256"] == shard["inputs"][key]["sha256"], f"wire producer and B2 differ on {key}")

@@ -20,7 +20,8 @@ from .commingling_receipt import (
 )
 from .fused_tuple_pruner import MeasuredTuplePrice, RoleAlternative, compose_enumerated_domain, compose_factorized_domain
 from .pact_exact_v2 import Number, exact_column
-from .pact_routed_tiered_dp import DEFAULT_MIN_RUNG_Q256, DEFAULT_PRIOR_BETA, DEFAULT_TIER_RUNGS, TieredDPConfig, solve_tiered_frontier
+from .pact_routed_tiered_dp import (DEFAULT_MIN_RUNG_Q256, DEFAULT_PRIOR_BETA, DEFAULT_TIER_RUNGS, TieredDPConfig,
+                                    default_target_rungs, solve_tiered_frontier)
 from .pact_v2_block import BlockOption, OperatorUse, SlicedOperatorUse, coverage
 from .tessera_formats import FUSED_MODULE_RUNG_FIELDS, fused_shared_signature, get_tessera_family, lut_scale_bytes, mx_scale_bytes, tessera_served_wire_recipe
 
@@ -1003,26 +1004,26 @@ def compose_routed_moe_mixed_options(
             continue
         ticks = _measured_ticks(menu.censuses, [qs], isolated_phase_ms)[qs]
         cells = [(m, op.format_for(q)) for m,q in zip(menu.members, qs, strict=True)]
-        for m,f in cells:
-            admitted[m].add(f)
+        if not tiered:  # a tiered menu admits only the tuples its DP selects
+            for m,f in cells:
+                admitted[m].add(f)
         wire = sum(_routed_role_wire(m, blob_bytes, (m,f)) for m,f in cells)
         exact[tuple(sorted(cells))] = menu.option(qs, wire, measured=tuple(ticks[p] for p in menu.phases),
                                                   isolated_phase_ms=isolated_phase_ms)
-    coverage.require(lane_counts or exact, "no common routed domain")
-    options = list(exact.values())
+    coverage.require(lane_counts or exact and not tiered, "no common routed domain")
+    # A measured tuple prices a tiered option only when the tier DP and its admission checks select that tuple.
+    options = [] if tiered else list(exact.values())
     extensions = len(options)
     coverage.require(extensions <= max_extensions, "search_limit: too many measured routed tuples")
-    covered = False
+    covered, seen = False, set()
     for lanes, counts in sorted(lane_counts.items()):
         models = [next(m for m in choices if m.lane == lane) for choices, lane in zip(by_phase, lanes)]
         if tiered:
-            seen = set(exact) | {tuple(sorted(o.assignment.items())) for o in options}
-            found, tiered_options = _compose_routed_tiered_dp(menu, models, counts, admitted, blob_bytes, wire_bytes,
-                                                              tier_config, target_rungs, seen)
+            found, tiered_options, extensions = _compose_routed_tiered_dp(
+                menu, models, counts, admitted, blob_bytes, wire_bytes, tier_config, target_rungs, seen, exact,
+                extensions, max_extensions)
             covered |= found
             options.extend(tiered_options)
-            extensions += len(tiered_options)
-            coverage.require(extensions <= max_extensions, "search_limit: too many tiered routed tuples")
             continue
         result = _compose_routed_lane(menu, models, counts, admitted, blob_bytes, wire_bytes, granularity, max_strata,
                                       max_extensions - extensions, max_dominance_checks)
@@ -1038,8 +1039,10 @@ def compose_routed_moe_mixed_options(
     return ComposedBlockMenu(tuple(options), extensions, {m: frozenset(v) for m, v in admitted.items()})
 
 
-def _compose_routed_tiered_dp(menu, models, counts, admitted, blob_bytes, wire_bytes, config, target_rungs, seen):
-    """Price the exact tier DP of each scale class that holds every tier rung. Return (covered, new options)."""
+def _compose_routed_tiered_dp(menu, models, counts, admitted, blob_bytes, wire_bytes, config, target_rungs, seen, exact,
+                              extensions, max_extensions):
+    """Price the exact tier DP of each scale class that holds every tier rung. Each target solved counts as one
+    extension before it is solved, kept or not. Return (covered, new options, extensions)."""
     op = menu.op
     roles = expert_role_indices(op.role_order)
     histogram = models[0].routing_histogram
@@ -1059,7 +1062,7 @@ def _compose_routed_tiered_dp(menu, models, counts, admitted, blob_bytes, wire_b
                              "tiered_dp: two candidates share a tier rung in one scale class")
             covering.append(tuple(next(iter(by_rate[r])) for r in config.tier_rungs))
     if not covering:
-        return False, []
+        return False, [], extensions
     tiers = {q for picks in covering for q in picks}
     header = sum(frame_bytes([expert_projection_name(r)]) for r in op.role_order)
     menu.verify_wire(tiers, header, blob_bytes, wire_bytes)
@@ -1080,7 +1083,11 @@ def _compose_routed_tiered_dp(menu, models, counts, admitted, blob_bytes, wire_b
                 row.append(sum(menu.loss[cell] for cell in cells) / menu.scale)
             b2.append(row)
         by_rate = dict(zip(config.tier_rungs, picks, strict=True))
-        for result in solve_tiered_frontier(histogram, b2, target_rungs, config):
+        targets = default_target_rungs(config.tier_rungs, len(roles)) if target_rungs is None else target_rungs
+        extensions += len(targets)
+        coverage.require(extensions <= max_extensions, "search_limit: too many tiered routed targets")
+        # An explicit empty menu reaches the solver, which refuses it; an empty default menu solves nothing.
+        for result in solve_tiered_frontier(histogram, b2, targets or target_rungs, config):
             if not result.passed_cold_guardrail or len(result.tier_counts) not in counts - {1}:
                 continue
             qs = [None] * len(menu.members)
@@ -1091,10 +1098,13 @@ def _compose_routed_tiered_dp(menu, models, counts, admitted, blob_bytes, wire_b
             if key in seen:
                 continue
             seen.add(key)
+            if key in exact:  # the DP chose a measured tuple: keep its measured ticks
+                options.append(exact[key])
+                continue
             wire = sum(_routed_role_wire(op.role_order[i], blob_bytes, (m, op.format_for(q)))
                        for i, (m, q) in enumerate(zip(menu.members, qs, strict=True)))
             options.append(menu.option(tuple(qs), wire))
-    return True, options
+    return True, options, extensions
 
 
 def _compose_routed_lane(menu, models, counts, admitted, blob_bytes, wire_bytes, granularity, max_strata, max_extensions, max_dominance_checks):

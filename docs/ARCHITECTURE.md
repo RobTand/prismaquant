@@ -26090,12 +26090,16 @@ A `routed_mixed` spec selects `per_projection`, `per_expert`, `expert_strata`, o
 It reads fit-only inputs: the receipt's fit routing histogram and the Stage 1 B2 loss of each expert at each tier.
 The planned mass is `(1 - prior_beta) * pf + prior_beta / E` (default `prior_beta` 0.15).
 `tier_mode="full"` uses each expert's conditional sensitivity `B2 / pf`. `"routing_only"` uses the layer median for all experts.
-An expert without fit mass uses the layer median sensitivity, never zero.
+An expert without fit mass uses the median sensitivity of the experts with fit mass. The median is zero when all their B2 values are zero.
+The solver divides B2 by its largest active value before it divides by `pf`. It refuses an intermediate or total loss that overflows float64.
 An exact integer-slot DP spends exactly `E * target` q256 for each target, so the mean rate is the target.
 The default targets are the interior tiers and multiples of 32 q256 that the slots reach exactly, at most 16. `target_rungs` overrides them.
 Every tier must be at least `min_rung_q256` (default R512, the 2.0 bpw floor of the modcarry cold-tail study).
 `max_cold_p95_mult` drops a target when the 95th percentile of the cold half's error ratio exceeds it. The reference sensitivity is interpolated at the target.
+The cold half is the first `ceil(E / 2)` experts in `(pf, expert index)` order. The ratio uses the sensitivity that the mode plans with, so `"routing_only"` reads only the layer median.
 Each emitted tuple is a modeled `routed_class_additive_v1` option with exact resident and wire bytes.
+A `tiered_dp` menu holds only the tuples that pass the DP, the class count and the cold guard. A measured tuple gives its measured ticks only to such a tuple.
+Each target that the solver tries in a lane and scale class counts against `max_extensions` before the solve.
 A scale class must hold every tier rung on gate/up and down. If no class does, composition refuses.
 The tiered fields are refused for the other granularities. Specs without them keep their digests.
 Gate and up share one rung and one weight scale group. Down can use a different rung.
@@ -27295,9 +27299,12 @@ An explicit map can name `dense`, `routed_moe` or both, each a positive sigma. A
 The wire producer opens one activation source for each sigma and encodes each module with the sigma of its topology.
 The sigma is part of each wire's input identity. A prior catalog wire is copied only when its sigma is the same.
 Wire jobs echo the planned map. Every join and Stage 1 refuses a request with a different map.
+Stage 1, the wire join and the Stage 1 join also read each calibrated wire's `identity.calibration.settings.ldlq_sigma`. It must equal the planned sigma of the wire's topology, or Tessera's default when the plan names none. This includes prior and replacement wires. Weights-only wires have no sigma.
 A plan without the key keeps its digest and Tessera's default sigma.
 Export-arm passes the plan's one sigma to the exporter as `--ldlq-sigma`. The pinned exporter verifies every cached unit
 with one sigma, so export-arm (and with it Stage 2) refuses a plan whose dense and routed wires use different sigmas.
+Only a topology with wires counts: a plan whose dense weights are all passthrough exports at the routed sigma.
+A supplied Stage 2 or Stage 4 checkpoint and a packaged export must record the plan's one sigma in the manifest's `activation_aware.ldlq_sigma`.
 `"role_aware"` therefore exports only a plan without routed stacks. On a MoE plan it reaches wires and Stage 1 B2 only.
 
 Stage 0 accepts `moe_hessian_eps` as a convex blend fraction in [0, 1].
@@ -27317,6 +27324,7 @@ On CUDA, Stage 0 releases unused allocator blocks before admission and after rou
 The receipt records the chunk size, passes, zero-mass experts and peak bytes.
 Wire jobs must name the same blend fraction. Specs without it retain their original Gram capture.
 Joins and Stage 1 compare the resolved policy, so `"default"` and 0.1 agree and a legacy draw keeps its digest.
+The Stage 1 join records the resolved number as `stage1_inputs.moe_hessian_eps`, so wire-only repair and adaptive acquisition read the same policy.
 
 Generate disjoint trace pairs via `python3 -m prismaquant.on_policy_traces generate`.
 The matched checkpoint profile can declare a `prompt_encoder` (#6379).
@@ -27330,9 +27338,13 @@ The chat and completions backends accept `--concurrency N` for both splits. Each
 The generator seeds each request by prompt index and consumes answers in that order until the token rows are full.
 `--packing unpacked` (#6457) keeps one coherent sequence per row: the first `seq_len` tokens of one prompt and its completion.
 It skips a sequence that is shorter than `seq_len`, has no prompt or completion target in the row, or repeats the tokenizer's BOS after position 0.
-After `max(rows * 8, rows + 32)` samples without full rows it refuses. The manifest records `packing`, `max_sequences_per_row`, `skipped_short_sequences` and, with a BOS token, `bos_token_id` and `max_bos_per_row`.
+It requests at most `max(rows * 8, rows + 32)` samples, sequential or concurrent, and refuses when the rows are not full.
+The manifest records `packing`, `max_sequences_per_row`, `skipped_short_sequences`, `bos_token_id` and `max_bos_per_row`. A tokenizer without BOS records `null` and 0.
+Verification refuses an unpacked manifest without both BOS fields, and two unpacked splits with different `bos_token_id`.
 `bind_ids` checks the BOS bound and that each row's mask is one prompt then one completion. `require_unpacked_4k_trace` refuses fewer than 4096 tokens per row or 524,288 tokens.
 `--preset unpacked-4k` sets unpacked rows of 4096 tokens, 524,288 tokens and 4096 new tokens. Explicit flags can raise but not lower these values.
+Before it samples, the preset refuses whole rows that retain fewer than 524,288 tokens and `--max-new-tokens` below `--seq-len`.
+It checks the calibration manifest with `require_unpacked_4k_trace` before publication. The held-out split is exempt.
 Packed traces keep their manifest schema.
 With deterministic responses per seed, all published files match a sequential run. The default is 1. The local HF backend requires 1.
 The fit Hessian reference binds both verified manifest digests. A calibration file cannot introduce its own digests.

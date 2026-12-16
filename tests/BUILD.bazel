@@ -21814,10 +21814,12 @@ pq_py_library(
         "//:prismaquant/tokenizer_identity",
         ":pact_campaign_checkout",
         ":pact_mixed_fixtures",
+        ":pact_timing_fixtures",
         ":pact_v2_fixtures",
         "@pq_pip//numpy",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
         "@pq_pip//torch",
     ],
 )

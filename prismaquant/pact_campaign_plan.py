@@ -26,7 +26,7 @@ from .output_head import independent_output_head, output_head_aliases
 from .pact_v2_schedule_builder import BlockTopology, build_sequential_topology
 from .tessera_export_surface import tessera_surface
 
-from .pact_campaign_io import NEW_CAMPAIGN_EXPERTS, TEACHER_REFERENCE_MODES, campaign_experts, campaign_json, placement_feasible, read_pin, require, role_digest, write
+from .pact_campaign_io import NEW_CAMPAIGN_EXPERTS, TEACHER_REFERENCE_MODES, campaign_experts, campaign_json, placement_feasible, read_pin, require, role_digest, wire_roles, write
 from .pact_campaign_roles import (
     MTP_COUNTS, QWEN_VL, censused_embedding_owner, censused_head_owner, format_lane, is_embedding_weight,
     module_role_formats, optional_component, require_distinct_block_owners, resolve_platform_tier,
@@ -552,11 +552,46 @@ def export_ldlq_sigma(plan):
         return None
     from tessera.activation_source import DEFAULT_LDLQ_SIGMA
 
-    routed = plan["stacks"] or (plan.get("mtp_plan") or {}).get("stacks")
-    sigmas = {damping.get(kind, DEFAULT_LDLQ_SIGMA) for kind in ("dense", *(("routed_moe",) if routed else ()))}
+    mtp = plan.get("mtp_plan") or {}
+    # A topology counts only when it has a wire: routed stacks, or dense units that are not BF16 passthrough.
+    kinds = [kind for kind, wired in (("dense", plan["source_keys"] or mtp.get("source_keys")),
+                                      ("routed_moe", plan["stacks"] or mtp.get("stacks"))) if wired]
+    sigmas = {damping.get(kind, DEFAULT_LDLQ_SIGMA) for kind in kinds}
     require(len(sigmas) == 1, "ldlq_sigma: the pinned Tessera exporter verifies all cached units with one "
             f"--ldlq-sigma, and this plan's dense and routed wires use {sorted(sigmas)}")
     return sigmas.pop()
+
+
+def require_export_damping(plan, manifest, *requests):
+    """An export serves a plan with ``ldlq_sigma`` only if its Tessera manifest records the plan's one sigma.
+
+    Requests can echo the planned map. A plan without the key admits any manifest, as before."""
+    wire_damping_policy(plan, *requests)
+    if "ldlq_sigma" not in plan:
+        return
+    expected = export_ldlq_sigma(plan)
+    aware = manifest.get("activation_aware")
+    recorded = aware.get("ldlq_sigma") if isinstance(aware, dict) else None
+    require(type(recorded) in (int, float) and isfinite(recorded) and recorded > 0 and float(recorded) == expected,
+            f"export ldlq_sigma {recorded!r} differs from the planned {expected!r}")
+
+
+def require_wire_damping(plan, catalog):
+    """Each calibrated wire was encoded at the sigma of its planned topology (Tessera's default when unnamed).
+
+    A weights-only wire (``calibration`` None) has no sigma. A wire that records none used Tessera's default."""
+    from tessera.activation_source import DEFAULT_LDLQ_SIGMA
+
+    damping = wire_damping_policy(plan)
+    routed = set(plan["expert_units"]).union((plan.get("mtp_plan") or {}).get("expert_units", ())) if damping else set()
+    for group in catalog.values():
+        for unit, record in group.items():
+            want = damping.get("routed_moe" if unit in routed else "dense", DEFAULT_LDLQ_SIGMA)
+            for role in wire_roles(record):
+                calibration = role.get("identity", {}).get("calibration")
+                if calibration is not None:
+                    sigma = calibration.get("settings", {}).get("ldlq_sigma", DEFAULT_LDLQ_SIGMA)
+                    require(sigma == want, f"{unit}: wire ldlq_sigma {sigma!r} differs from the planned {want!r}")
 
 
 def build_campaign_plan(spec, base, output):

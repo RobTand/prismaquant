@@ -19,8 +19,9 @@ from prismaquant.pact_campaign_io import DEFAULT_MOE_HESSIAN_EPS, campaign_json,
 from prismaquant.pact_routed_tiered_dp import (
     TieredDPConfig, default_target_rungs, solve_tiered_frontier, solve_tiered_per_expert_dp)
 from tests.pact_campaign_checkout import put  # noqa: F401
-from tests.pact_mixed_fixtures import routed_case, routed_catalog_and_times
-from tests.pact_v2_fixtures import BF
+from tests.pact_mixed_fixtures import backing, routed_case, routed_catalog_and_times, seal
+from tests.pact_timing_fixtures import pin_measured_tuples
+from tests.pact_v2_fixtures import BF, D
 
 TIERS = (512, 640, 768)
 
@@ -71,6 +72,40 @@ def test_routing_only_ignores_per_expert_sensitivity():
     rotated = [list(pf[e] * np.array(b2[(e + 1) % 4]) / pf[(e + 1) % 4]) for e in range(4)]
     assert solve_tiered_per_expert_dp(mass, rotated, 576, TieredDPConfig(tier_mode="routing_only")).expert_rungs == routing.expert_rungs
     assert solve_tiered_per_expert_dp(mass, rotated, 576).expert_rungs != full.expert_rungs
+
+
+def test_routing_only_cold_guard_reads_only_the_layer_median():
+    # Both B2 tables have medians B2 / pf = (5, 1) (in units of their largest B2) and assign (512, 768).
+    # The cold expert's ratio is median(512) / interpolated median(640) = 5 / 3 for both, under the 1.7 cap.
+    config = TieredDPConfig((512, 768), tier_mode="routing_only", max_cold_p95_mult=1.7)
+    for b2 in ([[2, 0.25], [1.5, 0.75]], [[0.5, 0.25], [6, 0.75]]):
+        result = solve_tiered_per_expert_dp([1, 3], b2, 640, config)
+        assert result.expert_rungs == (512, 768) and result.cold_p95_mult == pytest.approx(5 / 3)
+        assert result.passed_cold_guardrail is True
+
+
+def test_large_finite_b2_keeps_the_true_optimum_or_refuses():
+    # Equal mass and beta 0.15 make the objective B2 itself: (512, 768) costs 1e308 and (768, 512) 1.6e308.
+    result = solve_tiered_per_expert_dp([1, 1], [[1e308, 8e307], [8e307, 0]], 640, TieredDPConfig((512, 768)))
+    assert result.expert_rungs == (512, 768) and result.expected_loss == pytest.approx(1e308)
+    with pytest.raises(ValueError, match="overflows"):
+        solve_tiered_per_expert_dp([1, 1], [[1e308, 0], [1e308, 0]], 512, TieredDPConfig((512, 768)))
+    for mass, b2 in (([True, 1], [[1, 0], [1, 0]]), ([1, 1], [[True, 1.0], [1.0, 1.0]]),
+                     (np.array([1, 1]), np.array([[True, False], [True, True]]))):
+        with pytest.raises(ValueError, match="booleans"):
+            solve_tiered_per_expert_dp(mass, b2, 640, TieredDPConfig((512, 768)))
+
+
+def test_zero_median_prior_and_cold_half_tie_break():
+    # The active expert's B2 is all zero, so the unrouted expert's prior is zero at every rung, whatever its own B2.
+    result = solve_tiered_per_expert_dp([1, 0], [[0, 0], [5, 5]], 640, TieredDPConfig((512, 768)))
+    assert (result.expert_rungs, result.expected_loss, result.cold_p95_mult) == ((768, 512), 0.0, 1.0)
+    # Four equal masses: the cold half is experts 0 and 1 by index, not every expert tied at the cut.
+    # They take R768: s = (4, 0.4), reference 2.2, ratio 0.4 / 2.2. Experts 2 and 3 (ratio 1.6) are not cold.
+    tied = solve_tiered_per_expert_dp([1, 1, 1, 1], [[10, 1], [10, 1], [4, 1], [4, 1]], 640,
+                                      TieredDPConfig((512, 768), prior_beta=0.0, max_cold_p95_mult=1.0))
+    assert tied.expert_rungs == (768, 768, 512, 512) and tied.cold_p95_mult == pytest.approx(2 / 11)
+    assert tied.passed_cold_guardrail and tied.expected_loss == pytest.approx(10)
 
 
 def test_unrouted_expert_keeps_the_layer_median_sensitivity():
@@ -138,10 +173,7 @@ def test_tiered_spec_json_is_fail_closed():
 
 
 def test_tiered_spec_prices_binds_and_frames(tmp_path):
-    from prismaquant.pact_campaign_mixed import modeled_frame, wire_cells
-    from prismaquant.pact_v2_block import BlockOption
     from prismaquant.pact_v2_mixed_domain import compose_routed_moe_mixed_options, compose_spec_menus
-    from prismaquant.pact_v2_schedule_builder import BlockTopology, ModelTopology, build_physical_schedule
 
     # Two BF16 experts, routed 1:2. B2 at R768 is 1+2+3 = 6 and 4+5+6 = 15; R1024 is free. The one R896 target
     # moves one expert up; the hotter, more sensitive expert 1 wins.
@@ -165,18 +197,29 @@ def test_tiered_spec_prices_binds_and_frames(tmp_path):
     assert compose(tier_config=TieredDPConfig((768, 1024), tier_mode="routing_only")).options == (option,)
     with pytest.raises(ValueError, match="covers every tier rung"):
         compose(tier_config=TieredDPConfig((768, 1280)))
+    with pytest.raises(ValueError, match="target_rungs"):
+        compose(tier_config=TieredDPConfig((768, 1024)), target_rungs=())
     with pytest.raises(ValueError, match="granularity tiered_dp"):
         compose_routed_moe_mixed_options(receipt, [use], losses, blobs, granularity="per_expert", wire_bytes=wire,
                                          isolated_phase_ms=times, tier_config=TieredDPConfig((768, 1024)))
 
-    fmts = (low, high)
-    block = BlockTopology(0, module, module, members, "input", module, candidate_formats=tuple(zip(("768", "1024"), fmts)))
+    _bind_and_frame(tmp_path, receipt, losses, blobs, wire, times, spec, module, members, {768: low, 1024: high}, option)
+
+
+def _bind_and_frame(tmp_path, receipt, losses, blobs, wire, times, spec, module, members, fmts, option):
+    """Bind the priced tiered option through the physical schedule and frame its wires."""
+    from prismaquant.pact_campaign_mixed import modeled_frame, wire_cells
+    from prismaquant.pact_v2_block import BlockOption
+    from prismaquant.pact_v2_schedule_builder import BlockTopology, ModelTopology, build_physical_schedule
+
+    block = BlockTopology(0, module, module, members, "input", module,
+                          candidate_formats=tuple((str(q), fmt) for q, fmt in fmts.items()))
     roles, catalog, costs = [], {}, {}
     for m in members:
         _, expert, projection = m.rsplit(".", 2)
         roles.append(dict(role=projection, expert=int(expert), group="w2" if projection == "down_proj" else "w13",
                           tensor=m + ".weight", rows=256, cols=256))
-        for fmt in fmts:
+        for fmt in fmts.values():
             blob = bytes(blobs[m, fmt])
             sha = bytes_sha256hex(blob)
             catalog.setdefault(fmt, {})[m] = dict(blob_bytes=len(blob), blob_sha256=sha, source_wire_sha256=sha,
@@ -192,6 +235,118 @@ def test_tiered_spec_prices_binds_and_frames(tmp_path):
     assert bound.assignment == option.assignment and bound.wire_bytes == option.wire_bytes
     frame, local = modeled_frame(bound, members, cells, headers, module, 1)
     assert local == [bound.wire_bytes] and sum(frame["projections"].values()) == bound.wire_bytes
+
+
+def test_tiered_menu_admits_a_measured_tuple_only_through_the_dp(tmp_path):
+    from prismaquant.pact_v2_mixed_domain import compose_routed_moe_mixed_options
+
+    receipt, ref, (use,), losses, blobs, resident = routed_case(tmp_path, BF, 2, True)
+    module, members = use.module, use.members
+    op = receipt.scope.operators[use.operator]
+    low, high = op.candidate(768), op.candidate(1024)
+    wire, times = routed_catalog_and_times(receipt, [use], blobs)
+    raw = ref.read_json()
+    raw.pop("schema")
+    raw["checkpoint_rows"] = []
+    # The DP's own tuple (its cold ratio is 2) and a tuple whose expert 0 splits gate/up R768 from down R1024.
+    # Each capture runs on the two-class lane, at the time its model predicts.
+    model, = receipt.timing_models[D, use.operator, "routed_class_additive_v1"]
+    captures = {"mixeddp/" + module: (768, 768, 768, 1024, 1024, 1024),
+                "mixedsplit/" + module: (768, 768, 1024, 1024, 1024, 1024)}
+    for key, rungs in captures.items():
+        pairs = [(rungs[0], rungs[2]), (rungs[3], rungs[5])]
+        raw["scope"]["operators"][key] = dict(raw["scope"]["operators"][use.operator], reference_rungs=list(rungs),
+                                              launches={D: list(model.lane)})
+        raw["resident_inventory"].append(backing(key, module, "stack", resident(pairs)))
+        times[D, key] = model.ticks_for(pairs, lane=model.lane)
+    pin_measured_tuples(tmp_path, raw, [(D, [key], times[D, key]) for key in captures])
+    receipt, _ = seal(tmp_path, raw)
+    compose = partial(compose_routed_moe_mixed_options, receipt, [use], losses, blobs, wire_bytes=wire,
+                      isolated_phase_ms=times)
+    split = dict(zip(members, (low, low, high, high, high, high)))
+    assert split in [o.assignment for o in compose(granularity="per_expert").options]
+    menu = compose(granularity="tiered_dp", tier_config=TieredDPConfig((768, 1024)))
+    option, = menu.options
+    assert option.assignment == dict.fromkeys(members[:3], low) | dict.fromkeys(members[3:], high)
+    assert option.time_source == "measured_whole_tuple" and option.phase_ms == {D: str(times[D, "mixeddp/" + module])}
+    assert menu.admitted_formats == dict.fromkeys(members, frozenset((low, high)))
+    # The cap drops the DP's only target, and the measured tuple with it.
+    capped = TieredDPConfig((768, 1024), max_cold_p95_mult=1.5)
+    assert compose(granularity="tiered_dp", tier_config=capped, max_extensions=1).options == ()
+    # The target is charged before it is solved, also when the cold guard then drops it.
+    with pytest.raises(ValueError, match="search_limit"):
+        compose(granularity="tiered_dp", tier_config=capped, max_extensions=0)
+
+
+def _three_tier_case(root):
+    """Three BF16 experts routed 1:2:3 over R512/R768/R1024; the routed lane admits two and three classes."""
+    from tessera.fused_frame import pack_fused
+    from tessera.serving.dispatch_spec import routed_class_launch_pair
+    from prismaquant.pact_v2_block import OperatorUse
+    from tests.pact_mixed_fixtures import controls, routed_size, setup_scope, trial
+    from tests.pact_timing_fixtures import held_out_capture, pin_timing_capture, routed_control_capture
+
+    module = "model.layers.0.mlp.experts"
+    roles = tuple(f"{module}.{e}.{p}" for e in range(3) for p in ("gate_proj", "up_proj", "down_proj"))
+    qs, hist, lane = (512, 768, 1024), (1, 2, 3), routed_class_launch_pair("value")
+    raw = setup_scope(root, module, roles, qs, lane=routed_class_launch_pair("value", uniform=True), experts=3)
+    w13, w2, overhead = {512: -2, 768: 0, 1024: 3}, {512: 1, 768: 0, 1024: -2}, {2: 5, 3: 7}
+
+    def ticks(pairs):  # the routed class-additive model's own prediction
+        total = sum(n * (w13[g] + w2[d]) for n, (g, d) in zip(hist, pairs))
+        return 100 + round(Fraction(total, sum(hist))) + overhead[len(set(pairs))]
+
+    def flat(pairs):
+        return [q for pair in pairs for q in pair]
+
+    two, three = [(768, 768), (1024, 1024), (1024, 1024)], [(512, 512), (768, 768), (1024, 1024)]
+    model = dict(kind="routed_class_additive_v1", operator=f"768/{module}", phase=D, lane=lane,
+                 predicate="executed_lane_and_routed_classes_v1", reference_q256=768, reference_ticks=100,
+                 covered_w13_rungs=qs, covered_w2_rungs=qs, class_count_bounds=(2, 3), routing_histogram=hist,
+                 w13_deltas=controls(lane, w13.items()), w2_deltas=controls(lane, w2.items()),
+                 class_overhead_ticks=controls(lane, overhead.items()),
+                 held_out=[trial(lane, flat(three), ticks(three))], evidence="routed-3")
+    model["held_out"][0]["aa_evidence"] = "routed-3"
+    raw["fused_models"] = [model]
+    capture = routed_control_capture(model["operator"], D, lane, 768, 100, [
+        *(("w13", q, 100 + t) for q, t in w13.items()), *(("w2", q, 100 + t) for q, t in w2.items()),
+        ("class_count", 2, ticks(two), dict(q=flat(two))), ("class_count", 3, ticks(three), dict(q=flat(three)))])
+    pin_timing_capture(root, raw, "routed-3", dict(routed_controls=[capture], held_out=[held_out_capture(model)]))
+    raw["resident_inventory"] = [backing(f"{q}/{module}", module, "stack", routed_size(BF, [(q, q)] * 3)) for q in qs]
+    table = bytes(1 << 15)  # one shared BF16 L14 table, as routed_case serves it
+    (root / "served-table").write_bytes(table)
+    for q in qs:
+        for i in range(len(roles)):
+            raw["evidence"][f"served_table.0.{module}.{BF}.bf16_unquantized.{i}.{q}"] = dict(
+                path="served-table", byte_count=len(table), sha256=bytes_sha256hex(table))
+    receipt, _ = seal(root, raw)
+    fmts = {q: receipt.scope.operators[f"{q}/{module}"].formats[0] for q in qs}
+    # Per-role B2 halves per rung; expert e's losses are 2**e times expert 0's.
+    losses = {r: {fmts[q]: 2 ** (i // 3) * (1024 - q) // 256 for q in qs} for i, r in enumerate(roles)}
+    blobs = {(r, fmts[q]): q // 256 for r in roles for q in qs}
+    wire = {(module, fmt): sum(len(pack_fused([(m.rsplit(".", 1)[-1], 256, bytes(blobs[m, fmt]))])) for m in roles)
+            for fmt in fmts.values()}
+    times = {(D, f"{q}/{module}"): 100 + w13[q] + w2[q] for q in qs}
+    return receipt, OperatorUse(f"768/{module}", module, roles), losses, blobs, wire, times, fmts, ticks(three)
+
+
+def test_three_class_tiered_spec_prices_binds_and_frames(tmp_path):
+    from prismaquant.pact_v2_mixed_domain import compose_spec_menus
+    from tests.pact_mixed_fixtures import routed_size
+
+    receipt, use, losses, blobs, wire, times, fmts, ticks = _three_tier_case(tmp_path)
+    module, members = use.module, use.members
+    spec = _tiered(tier_rungs=[512, 768, 1024])
+    menu, = compose_spec_menus(spec, receipt, module, members, "input", losses, wire, blobs, times)
+    option, = menu.options
+    # The one default target R768 over three experts: cold expert 0 takes R512 and hot expert 2 R1024.
+    # Group B2 (512, 768, 1024) is (6, 3, 0), (12, 6, 0) and (24, 12, 0); the planned objective picks
+    # 6.9 + 6 + 0 over every other permutation and over the one-class tuple, which the lane does not admit.
+    assert option.assignment == {m: fmts[q] for m, q in zip(members, [q for q in (512, 768, 1024) for _ in range(3)])}
+    assert Fraction(option.loss) == 12 and option.time_source == "routed_class_additive_v1"
+    assert option.resident_bytes == (routed_size(BF, [(512, 512), (768, 768), (1024, 1024)]),)
+    assert menu.admitted_formats == dict.fromkeys(members, frozenset(fmts.values()))
+    _bind_and_frame(tmp_path, receipt, losses, blobs, wire, times, spec, module, members, fmts, option)
 
 
 # Deliverable 2: fractional BF16_K1 routed rungs.
@@ -231,19 +386,116 @@ def test_wire_damping_policy_is_planned_and_echoed_only():
             wire_damping_policy(dict(ldlq_sigma=bad))
 
 
+DENSE = dict(source_keys={"model.layers.0.o_proj": "model.layers.0.o_proj.weight"}, expert_units={}, stacks={})
+MOE = DENSE | dict(stacks={"moe": {}}, expert_units={"moe.0.w1": dict(tensor="moe.0.w1.weight")})
+
+
 def test_export_passes_one_planned_sigma_or_refuses():
     from prismaquant.pact_campaign_plan import export_ldlq_sigma
 
-    moe = dict(stacks={"moe": {}})
-    assert export_ldlq_sigma(dict(stacks={})) is None and export_ldlq_sigma(moe) is None
-    assert export_ldlq_sigma(dict(stacks={}, ldlq_sigma="role_aware")) == 0.05
-    assert export_ldlq_sigma(moe | dict(ldlq_sigma={"dense": 0.5, "routed_moe": 0.5})) == 0.5
+    assert export_ldlq_sigma(DENSE) is None and export_ldlq_sigma(MOE) is None
+    assert export_ldlq_sigma(DENSE | dict(ldlq_sigma="role_aware")) == 0.05
+    assert export_ldlq_sigma(MOE | dict(ldlq_sigma={"dense": 0.5, "routed_moe": 0.5})) == 0.5
     # An unnamed topology keeps Tessera's default 1.0, so naming 1.0 for dense is one sigma.
-    assert export_ldlq_sigma(moe | dict(ldlq_sigma={"dense": 1.0})) == 1.0
-    for plan in (moe | dict(ldlq_sigma="role_aware"), moe | dict(ldlq_sigma={"dense": 0.05}),
-                 dict(stacks={}, mtp_plan=moe, ldlq_sigma="role_aware")):
+    assert export_ldlq_sigma(MOE | dict(ldlq_sigma={"dense": 1.0})) == 1.0
+    # Only a topology with wires counts: all-passthrough dense weights leave the routed sigma alone.
+    routed_only = MOE | dict(source_keys={}, ldlq_sigma="role_aware")
+    assert export_ldlq_sigma(routed_only) == 1.0
+    for plan in (MOE | dict(ldlq_sigma="role_aware"), MOE | dict(ldlq_sigma={"dense": 0.05}),
+                 DENSE | dict(mtp_plan=dict(stacks={"mtp.moe": {}}), ldlq_sigma="role_aware"),
+                 routed_only | dict(mtp_plan=dict(source_keys={"mtp.o_proj": "mtp.o_proj.weight"}))):
         with pytest.raises(ValueError, match="one --ldlq-sigma"):
             export_ldlq_sigma(plan)
+
+
+def test_supplied_export_records_the_planned_sigma():
+    from prismaquant.pact_campaign_plan import require_export_damping
+
+    def served(sigma):
+        return dict(activation_aware=dict(ldlq_sigma=sigma))
+
+    dense = DENSE | dict(ldlq_sigma={"dense": 0.05})
+    require_export_damping(dense, served(0.05))
+    require_export_damping(dense, served(0.05), dict(ldlq_sigma={"dense": 0.05}))
+    require_export_damping(MOE | dict(source_keys={}, ldlq_sigma="role_aware"), served(1))
+    for manifest in (served(1.0), served(True), served(None), served(math.nan), dict(activation_aware=None), {}):
+        with pytest.raises(ValueError, match="export ldlq_sigma"):
+            require_export_damping(dense, manifest)
+    # A mixed role-aware MoE plan has no one sigma that a scalar 1.0 export could match.
+    with pytest.raises(ValueError, match="one --ldlq-sigma"):
+        require_export_damping(MOE | dict(ldlq_sigma="role_aware"), served(1.0))
+    with pytest.raises(ValueError, match="differs from plan_inputs"):
+        require_export_damping(dense, served(0.05), dict(ldlq_sigma={"dense": 1.0}))
+    # A plan without the key admits a legacy checkpoint, a weights-only one and any recorded sigma, as before.
+    for manifest in ({}, dict(activation_aware=None), served(1.0), served(0.05)):
+        require_export_damping(MOE, manifest)
+    with pytest.raises(ValueError, match="differs from plan_inputs"):
+        require_export_damping(MOE, served(1.0), dict(ldlq_sigma="role_aware"))
+
+
+def _sigma_role(root, name, sigma=1.0, *, calibrated=True):
+    blob = write(root, name, b"physical wire " + name.encode())
+    settings = {} if sigma is None else dict(ldlq_sigma=sigma)
+    return dict(file=name, rel_path=name, blob_sha256=blob["sha256"], source_wire_sha256=blob["sha256"],
+                blob_bytes=blob["byte_count"], weight_wire_key=codec.sha256(name),
+                identity=dict(calibration=dict(settings=settings) if calibrated else None))
+
+
+def test_wire_damping_reads_each_calibrated_wire_identity(tmp_path):
+    from prismaquant.pact_campaign_plan import require_wire_damping
+
+    names = iter(range(1000))
+
+    def check(plan, dense, expert=1.0, **options):
+        n = next(names)
+        catalog = {"f": {"model.layers.0.o_proj": _sigma_role(tmp_path, f"{n}-d", dense, **options),
+                         "moe.0.w1": _sigma_role(tmp_path, f"{n}-e", expert)}}
+        require_wire_damping(plan, catalog)
+
+    check(MOE | dict(ldlq_sigma={"dense": 0.05}), 0.05)
+    check(MOE | dict(ldlq_sigma="role_aware"), 0.05)
+    check(MOE, 1.0)
+    check(MOE, None)  # a wire that records no sigma used Tessera's default
+    check(MOE | dict(ldlq_sigma={"dense": 0.05}), 1.0, calibrated=False)  # a weights-only wire has no sigma
+    for plan, dense, expert in ((MOE | dict(ldlq_sigma={"dense": 0.05}), 1.0, 1.0),
+                                (MOE | dict(ldlq_sigma={"dense": 0.05}), None, 1.0),
+                                (MOE | dict(ldlq_sigma="role_aware"), 0.05, 0.05),
+                                (MOE, 0.05, 1.0)):
+        with pytest.raises(ValueError, match="wire ldlq_sigma"):
+            check(plan, dense, expert)
+
+
+def test_stage1_and_join_wire_refuse_a_wire_at_another_sigma(tmp_path, put):
+    """A real-looking dense wire at Tessera's 1.0 under a plan pin and an echo that both say dense 0.05."""
+    from prismaquant.pact_campaign_jobs import wire_catalog_records
+    from prismaquant.pact_campaign_wire import stage1_wire_catalog
+
+    damping = {"dense": 0.05}
+    blocks = [dict(module=n, members=[n], candidate_formats=[["f", "f"]]) for n in ("model.layers.0.o_proj", "moe.0.w1")]
+    topo = put("topo", dict(blocks=blocks))
+    plan = MOE | dict(fixed_members={}, topology_sha256=topo["sha256"], ldlq_sigma=damping)
+    refs = dict(plan_inputs=put("plan", plan), topology=topo, source_files=put("files", {}), hessian_reference=put("fit", {}),
+                route_capture=put("routes", {}), routing_traces=put("traces", {}))
+
+    def shards(label, dense):
+        out = {}
+        for name, sigma in ((blocks[0]["module"], dense), (blocks[1]["module"], 1.0)):
+            inputs = refs | dict(block=name, start=0, end=1, ldlq_sigma=damping)
+            root = tmp_path / label / name
+            out[f"{name}-0-1"] = write(tmp_path, f"{label}/{name}/wire-shard.json", codec.encoded(
+                dict(inputs=inputs, catalog={"f": {name: _sigma_role(root, "w.wire", sigma)}})))
+        return out
+
+    good, bad = shards("good", 0.05), shards("bad", 1.0)
+    dense_ref = blocks[0]["module"] + "-0-1"
+    assert stage1_wire_catalog(dict(refs, block=blocks[0]["module"], start=0, end=1, ldlq_sigma=damping,
+                                    wire_shard=good[dense_ref]), tmp_path, plan)[0] == (tmp_path / "good" / blocks[0]["module"]).resolve()
+    with pytest.raises(ValueError, match="wire ldlq_sigma"):
+        stage1_wire_catalog(dict(refs, block=blocks[0]["module"], start=0, end=1, ldlq_sigma=damping,
+                                 wire_shard=bad[dense_ref]), tmp_path, plan)
+    assert set(wire_catalog_records(refs | dict(shards=good), tmp_path)["catalog"]["f"]) == {b["module"] for b in blocks}
+    with pytest.raises(ValueError, match="wire ldlq_sigma"):
+        wire_catalog_records(refs | dict(shards=bad), tmp_path)
 
 
 def test_plan_records_sigma_only_when_configured(tmp_path):
@@ -338,7 +590,7 @@ def test_stage1_and_join_compare_the_resolved_hessian_policy(tmp_path, put):
             consume(f"differ-{i}", b2, producer)
     with pytest.raises(ValueError, match="moe_hessian_mode"):
         consume("mode", dict(moe_hessian_mode="shared"), {})
-    damped = dict(stacks={}, ldlq_sigma={"dense": 0.05, "routed_moe": 1.0})
+    damped = dict(stacks={}, expert_units={}, ldlq_sigma={"dense": 0.05, "routed_moe": 1.0})
     assert consume("sigma", {}, dict(ldlq_sigma="role_aware"), damped) == (tmp_path, {})
     with pytest.raises(ValueError, match="ldlq_sigma differs"):
         consume("sigma-differs", {}, dict(ldlq_sigma={"dense": 0.05}), damped)
@@ -461,13 +713,17 @@ def test_bind_ids_refuses_redigested_unpacked_tampering(tmp_path):
         bind_ids(resealed, trace.ids, completion_mask=mask)
     with pytest.raises(TraceDisjointnessError, match="completion_mask"):
         bind_ids(trace.manifest, trace.ids, completion_mask=None)
+    # load_trace binds ids without the split checks: an unpacked manifest without its BOS declaration is refused there.
+    unbound = {k: v for k, v in trace.manifest.items() if k not in ("bos_token_id", "max_bos_per_row")}
+    with pytest.raises(TraceDisjointnessError, match="bos_token_id"):
+        bind_ids(unbound, trace.ids, completion_mask=trace.completion_mask)
 
 
 def test_unpacked_manifest_fields_and_4k_floor(tmp_path):
     from prismaquant.on_policy_traces import generate_pair, verify_disjoint, verify_published_traces
     from prismaquant.on_policy_sampling import Sampling
     from prismaquant.on_policy_traces import TraceConfig
-    from prismaquant.on_policy_verify import TraceDisjointnessError, require_unpacked_4k_trace
+    from prismaquant.on_policy_verify import TraceDisjointnessError, _manifest_fields, require_unpacked_4k_trace
 
     out = tmp_path / "pair"
     generate_pair(ShortPromptModel(_model_dir(tmp_path)), CycleSampler(), TraceConfig(16, 64, Sampling(0.7, 0.95, 32, 5),
@@ -476,19 +732,76 @@ def test_unpacked_manifest_fields_and_4k_floor(tmp_path):
     assert cal["packing"] == held["packing"] == "unpacked" and held["rows"] == 2
     for edit in (dict(packing="loose"), dict(max_sequences_per_row=2), dict(max_sequences_per_row=True),
                  dict(sequences=5), dict(skipped_short_sequences=-1), dict(max_bos_per_row=2),
-                 dict(bos_token_id=None)):
+                 dict(bos_token_id=None), dict(bos_token_id=True), dict(bos_token_id=-1), dict(max_bos_per_row=True)):
         with pytest.raises(TraceDisjointnessError, match="calibration.packing"):
             verify_disjoint(cal | edit, held)
+    unbound = {k: v for k, v in cal.items() if k not in ("bos_token_id", "max_bos_per_row")}
+    for missing in ("skipped_short_sequences", "bos_token_id", "max_bos_per_row"):
+        with pytest.raises(TraceDisjointnessError, match="calibration.packing"):
+            verify_disjoint({k: v for k, v in cal.items() if k != missing}, held)
     with pytest.raises(TraceDisjointnessError, match="calibration.packing"):
-        verify_disjoint({k: v for k, v in cal.items() if k != "skipped_short_sequences"}, held)
-    floor = dict(packing="unpacked", max_sequences_per_row=1, seq_len=4096, rows=128)
-    assert require_unpacked_4k_trace(floor | dict(max_bos_per_row=1)) == floor | dict(max_bos_per_row=1)
+        _manifest_fields(unbound, "calibration", "calibration")
+    # One tokenizer declares one BOS in both splits.
+    with pytest.raises(TraceDisjointnessError, match="bos_token_id"):
+        verify_disjoint(cal | dict(bos_token_id=7), held)
+    floor = dict(packing="unpacked", max_sequences_per_row=1, seq_len=4096, rows=128, bos_token_id=1, max_bos_per_row=1)
+    assert require_unpacked_4k_trace(floor) == floor
+    bosless = floor | dict(bos_token_id=None, max_bos_per_row=0)
+    assert require_unpacked_4k_trace(bosless) == bosless
     for edit in (dict(rows=127), dict(seq_len=2048, rows=256), dict(packing="packed"), dict(max_bos_per_row=2),
-                 dict(max_sequences_per_row=2), dict(seq_len=True)):
+                 dict(max_sequences_per_row=2), dict(max_sequences_per_row=True), dict(seq_len=True),
+                 dict(bos_token_id=None)):
         with pytest.raises(TraceDisjointnessError, match="unpacked rows"):
             require_unpacked_4k_trace(floor | edit)
+    for missing in ("bos_token_id", "max_bos_per_row"):
+        with pytest.raises(TraceDisjointnessError, match="unpacked rows"):
+            require_unpacked_4k_trace({k: v for k, v in floor.items() if k != missing})
     with pytest.raises(TraceDisjointnessError, match="unpacked rows"):
         require_unpacked_4k_trace(cal)
+
+
+class BoslessPromptModel(ShortPromptModel):
+    """The same prompts from a tokenizer without BOS: token 1 is an ordinary token."""
+    bos_token_id = None
+
+
+def test_bosless_tokenizer_declares_null_and_zero(tmp_path):
+    from prismaquant.on_policy_sampling import Sampling
+    from prismaquant.on_policy_traces import TraceConfig, generate_pair, verify_published_traces
+
+    out = tmp_path / "pair"
+    generate_pair(BoslessPromptModel(_model_dir(tmp_path)), CycleSampler(), TraceConfig(16, 64, Sampling(0.7, 0.95, 32, 5),
+                  packing="unpacked"), out, backend="hf", eval_target_tokens=32)
+    for manifest in verify_published_traces(out):
+        assert (manifest["bos_token_id"], manifest["max_bos_per_row"]) == (None, 0)
+
+
+class ShortThenLongSampler(CycleSampler):
+    """The first ``short`` draws are too short for a row; every later draw fills one."""
+
+    def __init__(self, short):
+        super().__init__()
+        self.short = short
+
+    def complete(self, request, sampling, seed):
+        self.calls += 1
+        return [(seed * 7 + k) % 300 + 3 for k in range(4 if self.calls <= self.short else 30)]
+
+
+def test_unpacked_draw_never_samples_past_its_cap(tmp_path):
+    # Two rows cap the draw at max(2 * 8, 2 + 32) = 34. Draw 34 fills one row; draw 35 is never requested.
+    from prismaquant.on_policy_sampling import Sampling
+    from prismaquant.on_policy_traces import TraceConfig, generate_trace
+
+    sampler = ShortThenLongSampler(33)
+    with pytest.raises(ValueError, match="33 of 34"):
+        generate_trace(ShortPromptModel(_model_dir(tmp_path)), sampler, "calibration",
+                       TraceConfig(16, 32, Sampling(0.7, 0.95, 32, 5), packing="unpacked"), backend="hf")
+    assert sampler.calls == 34
+    sampler = ShortThenLongSampler(32)
+    trace = generate_trace(ShortPromptModel(_model_dir(tmp_path)), sampler, "calibration",
+                           TraceConfig(16, 32, Sampling(0.7, 0.95, 32, 5), packing="unpacked"), backend="hf")
+    assert (sampler.calls, trace.manifest["rows"], trace.manifest["skipped_short_sequences"]) == (34, 2, 32)
 
 
 def test_cli_unpacked_4k_preset_is_a_floor(tmp_path, monkeypatch):
@@ -504,8 +817,44 @@ def test_cli_unpacked_4k_preset_is_a_floor(tmp_path, monkeypatch):
     assert (seen[-1].packing, seen[-1].seq_len, seen[-1].target_tokens, seen[-1].sampling.max_new_tokens) == ("unpacked", 4096, 524288, 4096)
     assert traces.main([*base, "--preset", "unpacked-4k", "--seq-len", "8192", "--max-new-tokens", "9000"]) == 0
     assert (seen[-1].seq_len, seen[-1].target_tokens, seen[-1].sampling.max_new_tokens) == (8192, 524288, 9000)
-    for flags in (["--seq-len", "2048"], ["--target-tokens", "262144"], ["--packing", "packed"]):
+    calls = len(seen)
+    # 524288 // 5000 = 104 whole rows retain 520,000 tokens; one new token cannot fill a 4096-token row.
+    for flags in (["--seq-len", "2048"], ["--target-tokens", "262144"], ["--packing", "packed"],
+                  ["--seq-len", "5000", "--max-new-tokens", "5000"], ["--max-new-tokens", "1"],
+                  ["--seq-len", "8192", "--max-new-tokens", "4096"]):
         with pytest.raises(ValueError, match="--preset unpacked-4k"):
             traces.main([*base, "--preset", "unpacked-4k", *flags])
+    assert len(seen) == calls
     assert traces.main([*base, "--packing", "unpacked", "--seq-len", "64"]) == 0
     assert (seen[-1].packing, seen[-1].seq_len) == ("unpacked", 64)
+
+
+class LongPromptModel(ShortPromptModel):
+    """The local HF backend: one object renders, decodes and samples 4096 completion tokens without BOS."""
+    serving = CycleSampler.serving
+
+    def complete(self, request, sampling, seed):
+        return [(seed * 7 + k) % 300 + 3 for k in range(sampling.max_new_tokens)]
+
+
+def test_cli_unpacked_4k_preset_publishes_a_checked_pair(tmp_path, monkeypatch):
+    from prismaquant import on_policy_sampling, on_policy_traces as traces
+    from prismaquant.on_policy_verify import TraceDisjointnessError, require_unpacked_4k_trace
+
+    monkeypatch.setattr(on_policy_sampling, "HfModel", lambda *args, **kwargs: LongPromptModel(_model_dir(tmp_path)))
+    out = tmp_path / "pair"
+    assert traces.main(["generate", "--model", str(_model_dir(tmp_path)), "--out", str(out), "--preset", "unpacked-4k"]) == 0
+    cal, held = traces.verify_published_traces(out)
+    assert require_unpacked_4k_trace(cal) == cal and (cal["rows"], cal["seq_len"], cal["bos_token_id"]) == (128, 4096, 1)
+    # The held-out split keeps its 32768-token default: 8 rows, below the calibration floor and exempt from it.
+    assert (held["packing"], held["rows"], held["seq_len"]) == ("unpacked", 8, 4096)
+    with pytest.raises(TraceDisjointnessError, match="unpacked rows"):
+        require_unpacked_4k_trace(held)
+    # Publication checks the calibration floor itself: a small unpacked draw is refused and nothing is published.
+    from prismaquant.on_policy_sampling import Sampling
+    small = tmp_path / "small"
+    with pytest.raises(TraceDisjointnessError, match="unpacked rows"):
+        traces.generate_pair(ShortPromptModel(_model_dir(tmp_path)), CycleSampler(), traces.TraceConfig(
+            16, 64, Sampling(0.7, 0.95, 32, 5), packing="unpacked"), small, backend="hf", eval_target_tokens=32,
+            require_calibration_4k=True)
+    assert not small.exists()

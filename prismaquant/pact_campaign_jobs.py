@@ -14,7 +14,7 @@ from .pact_embedding import is_raw_embedding_format
 from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 from .io_engine import DigestVerifyPool
 from .rust_engines import fleet_root
-from .pact_campaign_plan import assignment_menus, candidate_format, output_head_tensor, refinement_blocks, refinement_domain, structural_edge_id, wire_damping_policy, wire_scale_policy, wire_unit_shapes
+from .pact_campaign_plan import assignment_menus, candidate_format, output_head_tensor, refinement_blocks, refinement_domain, require_wire_damping, structural_edge_id, wire_damping_policy, wire_scale_policy, wire_unit_shapes
 from .pact_campaign_io import INTERNAL_PIN_KEYS, SPARK_HOST_FILE, SPARK_PLACEMENT, WIRE_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
 from .pact_campaign_io import expected_wire_producer, require_wire_producer_receipt, routed_hessian_policy, sensitivity_shards_digest
@@ -1313,6 +1313,7 @@ def wire_catalog_records(spec, base, checks=None):
     require(draw and seen == expected, "incomplete wire catalog")
     if "embedding_wire" in spec:
         merge(*embedding_catalog(plan, first | spec, base))
+    require_wire_damping(plan, catalog)
     metadata = {k: draw[k] for k in ("plan_inputs", "source_files", "hessian_reference", "input_scales")}
     if draw["hout_diags"] is not None:
         metadata["hout_diags"] = draw["hout_diags"]
@@ -1562,6 +1563,7 @@ def join_stage1(spec, base, output, *, final_output=None):
 
     require(seen == expected, "incomplete Stage 1 measurements")
     require(not lookup or all((lookup, f) in owners for f in emb["formats"]), "incomplete embedding B2 menu")
+    require_wire_damping(plan, catalog)  # prior, fresh and replacement wires
     for ref, doc, keep in docs:
         keep = {n: menu for n, menu in keep.items() if menu}
         if not keep:
@@ -1575,6 +1577,8 @@ def join_stage1(spec, base, output, *, final_output=None):
     metadata = {k: inputs[k] for k in ("source_files", "hessian_reference", "plan_inputs", "hout_diags") if k in inputs}
     metadata.update(input_scales=inputs.get("input_scales"), stage1_inputs={k: inputs[k] for k in (*keys, "token_scope") if k in inputs},
                     **binding)
+    if policy := routed_hessian_policy(inputs):  # a bare mode or "default" joins as its resolved blend
+        metadata["stage1_inputs"]["moe_hessian_eps"] = policy["moe_hessian_eps"]
     if numeric_class is not None:
         metadata["numeric_class"] = metadata["stage1_inputs"]["numeric_class"] = numeric_class.to_dict()
     if sparse is not None:

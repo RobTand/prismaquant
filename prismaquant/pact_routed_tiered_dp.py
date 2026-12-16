@@ -113,11 +113,15 @@ def default_target_rungs(tier_rungs, num_experts) -> tuple[int, ...]:
 
 
 def _planned_objective(routing_mass, b2_raw, config):
+    """Return (pf, guard sensitivity, objective, scale). The objective is in units of ``scale``, the largest active B2,
+    so a finite B2 cannot overflow ``B2 / pf``. Both "full" and "routing_only" guard with the sensitivity they plan by."""
     def array(values, ndim, name):
         try:
+            cells = np.asarray(values, dtype=object)
             value = np.asarray(values)
         except ValueError as error:
             raise ValueError(f"{name} must be a rectangular numeric array") from error
+        check.require(not any(isinstance(x, (bool, np.bool_)) for x in cells.flat), f"{name} must not hold booleans")
         check.require(value.ndim == ndim and value.size and value.dtype.kind in "iuf" and np.isfinite(value).all()
                  and (value >= 0).all(), f"{name} must hold finite non-negative numbers")
         return value.astype(np.float64)
@@ -125,40 +129,51 @@ def _planned_objective(routing_mass, b2_raw, config):
     check.require(isinstance(config, TieredDPConfig), "config must be a TieredDPConfig")
     mass = array(routing_mass, 1, "routing_mass")
     experts = len(mass)
-    check.require(experts >= 2 and mass.sum() > 0, "routing_mass needs at least two experts and a positive total")
+    check.require(experts >= 2 and mass.max() > 0, "routing_mass needs at least two experts and a positive total")
     b2 = array(b2_raw, 2, "b2_raw")
     check.require(b2.shape == (experts, len(config.tier_rungs)), "b2_raw must be experts x tier rungs")
+    mass = mass / mass.max()
     pf = mass / mass.sum()
     active = pf > config.eps_mass
     check.require(active.any(), "no routed expert has fit mass above eps_mass")
+    scale = float(b2[active].max())
+    sensitivity = np.empty_like(b2)
     with np.errstate(over="ignore"):
-        sensitivity = np.empty_like(b2)
-        sensitivity[active] = b2[active] / pf[active, None]
+        sensitivity[active] = (b2[active] / scale if scale > 0 else b2[active]) / pf[active, None]
+    check.require(np.isfinite(sensitivity[active]).all(), "B2 / pf overflows float64")
     median = np.median(sensitivity[active], axis=0)
-    # An expert without fit mass keeps the layer's conditional sensitivity, never zero.
+    # An expert without fit mass keeps the layer's median conditional sensitivity (zero if every active B2 is zero).
     sensitivity[~active] = median
     plan = (1.0 - config.prior_beta) * pf + config.prior_beta / experts
     conditional = sensitivity if config.tier_mode == "full" else np.broadcast_to(median, b2.shape)
-    return pf, sensitivity, plan[:, None] * conditional
+    objective = plan[:, None] * conditional
+    check.require(np.isfinite(objective).all(), "planned tier objective overflows float64")
+    return pf, conditional, objective, scale
 
 
 def _exact_dp(objective, costs, slots):
-    """Spend exactly ``slots``; on equal objective the lower tier index wins."""
+    """Spend exactly ``slots``; on equal objective the lower tier index wins. Unreachable is not overflow."""
     experts = len(objective)
     dp = np.full(slots + 1, np.inf)
     dp[0] = 0.0
+    reach = np.zeros(slots + 1, dtype=bool)
+    reach[0] = True
     back = np.zeros((experts, slots + 1), dtype=np.int16)
     for e in range(experts):
-        current = np.full(slots + 1, np.inf)
+        current, live = np.full(slots + 1, np.inf), np.zeros(slots + 1, dtype=bool)
         for k, c in enumerate(costs):
             if c > slots:
                 continue
-            candidate = dp[:slots + 1 - c] + objective[e, k]
-            better = candidate < current[c:]
+            source = reach[:slots + 1 - c]
+            with np.errstate(over="ignore"):
+                candidate = dp[:slots + 1 - c] + objective[e, k]
+            check.require(np.isfinite(candidate[source]).all(), "tiered DP objective sum overflows float64")
+            better = source & (~live[c:] | (candidate < current[c:]))
             current[c:][better] = candidate[better]
             back[e, c:][better] = k
-        dp = current
-    check.require(np.isfinite(dp[slots]), "target is not reachable with these tier rungs")
+            live[c:] |= source
+        dp, reach = current, live
+    check.require(reach[slots], "target is not reachable with these tier rungs")
     choice, u = [0] * experts, slots
     for e in range(experts - 1, -1, -1):
         choice[e] = int(back[e, u])
@@ -180,7 +195,7 @@ def _linear_quantile(values, q):
 
 
 def _solve_target(prepared, target_q256, config):
-    pf, sensitivity, objective = prepared
+    pf, sensitivity, objective, scale = prepared
     experts = len(pf)
     rungs = config.tier_rungs
     step, costs = _tier_slots(rungs)
@@ -188,6 +203,8 @@ def _solve_target(prepared, target_q256, config):
              and (experts * (target_q256 - rungs[0])) % step == 0,
              f"target R{target_q256} is not an exact slot total of {rungs} over {experts} experts")
     choice, loss = _exact_dp(objective, costs, experts * (target_q256 - rungs[0]) // step)
+    loss = loss * scale if scale > 0 else loss
+    check.require(math.isfinite(loss), "tiered DP expected loss overflows float64")
     expert_rungs = tuple(rungs[k] for k in choice)
     check.require(sum(expert_rungs) == experts * target_q256, "tiered DP did not conserve the bit budget")
     i = bisect_left(rungs, target_q256)
@@ -196,6 +213,7 @@ def _solve_target(prepared, target_q256, config):
     else:
         weight = (target_q256 - rungs[i - 1]) / (rungs[i] - rungs[i - 1])
         reference = (1 - weight) * sensitivity[:, i - 1] + weight * sensitivity[:, i]
+    # The cold half: the ceil(E / 2) experts first in (fit mass, index) order. An expert tied at the cut is out.
     cold = sorted(range(experts), key=lambda e: (pf[e], e))[:math.ceil(experts / 2)]
     ratios = []
     for e in cold:
