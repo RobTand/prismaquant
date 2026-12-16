@@ -1,8 +1,8 @@
 """EXL3-KFC calibration and allocation contracts. One CPU and at most 2 GiB per test."""
-from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from safetensors.torch import save_file
@@ -12,14 +12,14 @@ from tessera.serving.dispatch_spec import routed_class_launch_pair
 from prismaquant import on_policy_sampling, on_policy_traces as traces, pact_campaign_gold as gold
 from prismaquant.activation_operators import resolve_activation_contract
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
-from prismaquant.pact_campaign_io import campaign_json, read_pin
-from prismaquant.pact_expert_classes import RoutedStorage, partition_experts
+from prismaquant.pact_campaign_hessian import _routed_coverage
+from prismaquant.pact_continuous_surface import B2Curve
+from prismaquant.pact_expert_classes import RoutedStorage, _class_cuts, partition_experts
 from prismaquant.pact_routed_tiered_dp import TieredDPConfig, default_target_rungs, solve_tiered_frontier, solve_tiered_per_expert_dp
 from prismaquant.pact_v2_mixed_domain import compose_spec_menus, mixed_spec_from_json
 from tests.pact_mixed_fixtures import backing, controls, routed_size, seal, setup_scope, trial
 from tests.pact_timing_fixtures import held_out_capture, pin_timing_capture, routed_control_capture
 from tests.pact_v2_fixtures import BF, D
-from tests.test_v91_zero_wire_uplifts import LongPromptModel, _model_dir
 
 KFC = (512, 640, 768, 896, 1024, 1280)
 EIGHT = (512, 640, 768, 896, 1024, 1152, 1280, 1408)
@@ -28,7 +28,12 @@ EIGHT = (512, 640, 768, 896, 1024, 1152, 1280, 1408)
 @pytest.mark.parametrize("preset,rows", [("unpacked-4k", 128), ("unpacked-4k-1m", 256),
                                         ("unpacked-4k-2m", 512), ("unpacked-4k-4m", 1024)])
 def test_preset_checks_retained_calibration_before_publication(tmp_path, monkeypatch, preset, rows):
-    model = LongPromptModel(_model_dir(tmp_path))
+    files = {"config.json": "a"*64, "model.safetensors": "b"*64}
+    model = SimpleNamespace(model_id="test", tokenizer_sha256="c"*64, serving=dict(backend="hf"),
+                            checkpoint=dict(files=files, sha256=codec.sha256(files)), bos_token_id=1,
+                            render=lambda messages, *_: [1, int(codec.sha256(messages)[:7], 16) + 2],
+                            complete=lambda request, sampling, seed: [seed + 2] * sampling.max_new_tokens,
+                            decode=lambda ids: str(ids[-1]))
     monkeypatch.setattr(on_policy_sampling, "HfModel", lambda *a, **kw: model)
     out = tmp_path / "pair"
     args = ["generate", "--model", "model", "--preset", preset, "--out", str(out)]
@@ -47,32 +52,15 @@ def test_preset_checks_retained_calibration_before_publication(tmp_path, monkeyp
     assert not refused.exists()
 
 
-@pytest.mark.parametrize("policy,eps", [({}, None), (dict(moe_hessian_eps="default"), 0.1),
-                                         (dict(moe_hessian_mode="routing_weighted_gate_up"), 0.1),
-                                         (dict(moe_hessian_eps=0), 0)])
-def test_fit_receipt_counts_routes_including_the_unvisited_expert(tmp_path, monkeypatch, policy, eps):
-    from prismaquant import pact_campaign_hessian as stage
-    from tests.test_pact_campaign_hessian import fit_fixture
-
-    fit_fixture(tmp_path, monkeypatch, "zero", 2)
-    spec = campaign_json((tmp_path / "spec.json").read_bytes()) | policy
-    out = tmp_path / "capture"
-    out.mkdir()
-    with pytest.warns(UserWarning, match="moe_hessian_eps.*default") if eps is None else nullcontext():
-        stage.capture_hessians(spec, tmp_path, out, final_output=out)
-    receipt = campaign_json((out / "hessians.json").read_bytes())
-    assert receipt["resolved_moe_hessian_eps"] == eps
-    counts = read_pin(out, receipt["census"])["counts"]
-    cold = "model.language_model.layers.0.mlp.experts.1."
-    assert counts[cold + "down_proj"] == 0 and counts[cold + "gate_proj"] == (0 if eps is None else 6)
-    layer = dict(visited_experts=1, total_experts=2, zero_visit_experts=1, min=0, p5=pytest.approx(0.3),
-                 median=3., p95=pytest.approx(5.7), max=6)
-    assert receipt["routed_expert_coverage"] == dict(
-        layers={f"model.layers.{i}.mlp.experts": layer for i in (0, 1)},
-        total=dict(visited_experts=2, total_experts=4, zero_visit_experts=2, min=0, p5=0., median=3., p95=6., max=6))
-    identity = read_pin(out, receipt["capture_manifest"])["identity"]
-    assert {"routed_expert_coverage", "resolved_moe_hessian_eps"}.isdisjoint(identity)
-    assert ("moe_hessian_eps" in identity["calibration"]) == bool(policy)
+def test_coverage_pools_visits_across_unequal_stacks():
+    members = {name: [f"{name}.{e}.w{p}" for e in range(n) for p in (1, 3, 2)] for name, n in (("a", 1), ("b", 2))}
+    keys = {role: role for row in members.values() for role in row}
+    counts = {"a.0.w2": 20, "b.0.w2": 0, "b.1.w2": 10}
+    result = _routed_coverage({"a": {}, "b": {}}, members, keys, counts)
+    assert result["layers"]["a"] == dict(visited_experts=1, total_experts=1, zero_visit_experts=0,
+                                         min=20, p5=20., median=20., p95=20., max=20)
+    assert result["total"] == dict(visited_experts=2, total_experts=3, zero_visit_experts=1,
+                                   min=0, p5=1., median=10., p95=19., max=20)
 
 
 def _probe(rows, dtype=torch.float32):
@@ -108,6 +96,14 @@ def test_single_token_vocabulary_never_flips(tmp_path):
     ref = gold.score_window(_probe([[1.], [0.]]), [0, 0], path, None)["window"]
     score = gold.score_window(_probe([[-3.], [9.]]), [0, 0], None, dict(ref, path=path))
     assert gold._flip_metrics([score]) == dict(flip_p90=0., flip_margin_0p25=0., flip_margin_2p0_count=0)
+
+
+def test_legacy_probability_threshold_includes_exactly_nine_tenths(tmp_path):
+    path = tmp_path / "legacy.npy"
+    np.save(path, np.log([[0.90, 0.10], [0.899999, 0.100001]]))
+    ref = dict(path=path, sha256=bytes_sha256hex(path.read_bytes()))
+    score = gold.score_window(_probe([[0., 1.]] * 3), [0]*3, None, ref)
+    assert score["flip_p90_count"] == 1 and score["flip_margin_2p0_count"] == 2
 
 
 @pytest.mark.parametrize("tiers,winner,target", [(KFC, (*KFC, 512, 512), 768), (EIGHT, EIGHT, 960)])
@@ -177,20 +173,28 @@ def test_six_class_menu_needs_a_measured_six_class_lane(tmp_path, classes):
 
 
 def test_continuous_partition_prices_eight_distinct_profiles():
-    from tests.test_pact_tier2 import curve
-
+    contract = resolve_activation_contract(BF)
+    anchors = {BF + "_R512": dict(b2=1., shape=[512, 512]), BF + "_R1408": dict(b2=0., shape=[512, 512])}
     curves = {}
     for i, q in enumerate(EIGHT):
         for p in ("gate", "up", "down"):
             name = f"experts.{i}.{p}_proj"
-            curves[name] = replace(curve(name, {512: 1., 1408: 0.}, structure="routed_moe"), rates=(q,))
-    storage = RoutedStorage(BF, resolve_activation_contract(BF), "sm_121", "value", 512, 512, (("a"*64,)*3,)*8)
+            curves[name] = replace(B2Curve.fit(name, BF, "routed_moe", contract, anchors), rates=(q,))
+    storage = RoutedStorage(BF, contract, "sm_121", "value", 512, 512, (("a"*64,)*3,)*8)
     result = partition_experts(curves, storage, max_classes=8, byte_price=1)
     assert [c["q256"]["w2"][0] for c in result.metadata["expert_classes"]] == list(EIGHT)
     assert result.choice.resident_bytes == storage.parts([(q, q) for q in EIGHT])[0]
     for invalid in (0, 9, True):
         with pytest.raises(ValueError, match="max_classes"):
             partition_experts(curves, storage, max_classes=invalid, byte_price=1)
+
+
+def test_five_spans_can_reuse_two_profiles():
+    # Opening C for the middle expert costs 15. Reusing A costs one loss unit plus one for opening B.
+    a, b = [0, 10, 10], [10, 0, 10]
+    left = np.cumsum([[0]*3, a, b, [1, 10, 0], b, a], axis=0, dtype=float)
+    cuts = list(_class_cuts((left, None), (np.zeros((6, 1)), None), 5, {1: 0, 2: 1, 3: 15}))
+    assert [(i, j, q) for i, j, q, _ in cuts[-1]] == [(0, 1, 0), (1, 2, 1), (2, 3, 0), (3, 4, 1), (4, 5, 0)]
 
 
 def test_release_keeps_four_classes_by_default_and_can_select_eight():

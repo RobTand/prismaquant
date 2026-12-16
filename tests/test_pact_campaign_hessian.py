@@ -1,5 +1,6 @@
 """The campaign's published fit reference is an input to both Tessera consumers."""
 from concurrent.futures import Future
+from contextlib import nullcontext
 from functools import partial
 from importlib.metadata import version
 from pathlib import Path
@@ -1989,6 +1990,31 @@ def test_routed_budget_releases_cuda_cache(routed_budget_writes, monkeypatch, fa
     assert cached == 0
     assert budgets == [16 << 30, 16 << 30]
     assert writes.reserve([1 << 20], budgets=(2 << 30,)) == 2 << 30
+
+
+@pytest.mark.parametrize("policy,eps", [({}, None), (dict(moe_hessian_eps="default"), 0.1),
+                                         (dict(moe_hessian_mode="routing_weighted_gate_up"), 0.1),
+                                         (dict(moe_hessian_eps=0), 0)])
+def test_fit_receipt_counts_routes_including_the_unvisited_expert(tmp_path, monkeypatch, policy, eps):
+    fit_fixture(tmp_path, monkeypatch, "zero", 2)
+    spec = campaign_json((tmp_path / "spec.json").read_bytes()) | policy
+    out = tmp_path / "capture"
+    out.mkdir()
+    with pytest.warns(UserWarning, match="moe_hessian_eps.*default") if eps is None else nullcontext():
+        stage.capture_hessians(spec, tmp_path, out, final_output=out)
+    receipt = campaign_json((out / "hessians.json").read_bytes())
+    assert receipt["resolved_moe_hessian_eps"] == eps
+    counts = read_pin(out, receipt["census"])["counts"]
+    cold = "model.language_model.layers.0.mlp.experts.1."
+    assert counts[cold + "down_proj"] == 0 and counts[cold + "gate_proj"] == (0 if eps is None else 6)
+    layer = dict(visited_experts=1, total_experts=2, zero_visit_experts=1, min=0, p5=pytest.approx(0.3),
+                 median=3., p95=pytest.approx(5.7), max=6)
+    assert receipt["routed_expert_coverage"] == dict(
+        layers={f"model.layers.{i}.mlp.experts": layer for i in (0, 1)},
+        total=dict(visited_experts=2, total_experts=4, zero_visit_experts=2, min=0, p5=0., median=3., p95=6., max=6))
+    identity = read_pin(out, receipt["capture_manifest"])["identity"]
+    assert {"routed_expert_coverage", "resolved_moe_hessian_eps"}.isdisjoint(identity)
+    assert ("moe_hessian_eps" in identity["calibration"]) == bool(policy)
 
 
 def test_routed_input_hessians_replay_and_publish(tmp_path, monkeypatch):
