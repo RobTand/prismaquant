@@ -173,7 +173,7 @@ def test_invalid_ridge_and_fit_inputs_fail_closed():
         with pytest.raises(ValueError, match="x"):
             fit_shared_expert(OLD, bad, E)
     with pytest.raises(ValueError, match="d_new"):
-        fit_shared_expert(OLD.float(), X, E * 1e39, config=EXACT)
+        fit_shared_expert(OLD, X, E.double() * 1e39, config=EXACT)
 
 
 def test_cli_writes_updated_weight_and_strict_receipt(tmp_path):
