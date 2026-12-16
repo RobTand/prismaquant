@@ -347,7 +347,8 @@ def _greedy_fill(menus, chosen, rem):
 
     def upgrades(i):
         score, delta = options[i][chosen[i]]
-        return [(-(s - score) / (d - delta), i, k, chosen[i]) for k, (s, d) in options[i].items()
+        # Compare exact rationals: huge tick counts from exact_column overflow float division.
+        return [((Fraction(score) - Fraction(s)) / (d - delta), i, k, chosen[i]) for k, (s, d) in options[i].items()
                 if s > score and 0 < d - delta <= rem]
 
     heap = [entry for i in range(len(menus)) for entry in upgrades(i)]
@@ -392,7 +393,15 @@ def catalog_from_plan(plan, *, columns=("wire",)):
     A priced item that two blocks need couples them, so it is refused. Edges, peaks and placement stay
     outside the catalog. Check the rounded assignment with reprice_on_plan.
     """
+    from .pact_exact_v2 import CoverageError
+
     require(columns and set(columns) <= {"wire", "resident"}, "unknown catalog column")
+    require(len(set(columns)) == len(columns), "duplicate catalog column")
+    try:
+        plan._index
+    except CoverageError as exc:
+        _check.fail(f"invalid PACT plan: {exc}")
+    require(plan.blocks, "empty PACT plan")
     priced = {i for i, (wire, resident) in plan.first_use.items()
               if i not in plan.fixed_ids and (wire or any(resident))}
     owner = {}
@@ -420,9 +429,10 @@ def catalog_from_plan(plan, *, columns=("wire",)):
 
 def reprice_on_plan(plan, caps, assignment):
     """Price a group-to-format map on the original PACT plan. Refuse a missing group or any exceeded cap."""
-    from .pact_exact_v2 import CoverageError, price_assignment
+    from .pact_exact_v2 import CoverageError, PactV2Problem, price_assignment, validate_problem
 
     try:
+        validate_problem(PactV2Problem(plan, caps, 1, 1))
         totals = price_assignment(plan, tuple(sorted(assignment.items())))
     except CoverageError as exc:
         _check.fail(f"PACT re-pricing: {exc}")
@@ -540,18 +550,21 @@ class _RCOLinearFn(torch.autograd.Function):
         x2, dy = x.reshape(m, x.size(-1)), grad_output.reshape(m, grad_output.size(-1))
         db = dy.sum(0).to(bias) if needs_bias else None
         dx = None
+        # A fixed row (one valid candidate) has a zero tangent: skip its candidate products
+        # while keeping a zero sample gradient so fixed-only accumulation windows still flow.
+        want_p = needs_p and len(ctx.indices) > 1
         dp = torch.zeros_like(probs, dtype=torch.float64) if needs_p else None
-        if needs_x or needs_p:
+        if needs_x or want_p:
             # Multiply in at least FP32 so that BF16 or FP16 products keep their bits before the FP64 sum.
             wide = torch.promote_types(x.dtype, torch.float32)
-            use_dw = needs_p and (ctx.hard or not needs_x) and m >= min(x2.size(1), dy.size(1))
+            use_dw = want_p and (ctx.hard or not needs_x) and m >= min(x2.size(1), dy.size(1))
             dw = (dy.T @ x2).to(wide) if use_dw else None
-            xw = x2.to(wide) if needs_p and not use_dw else None
-            for k in (ctx.selected,) if ctx.hard and not needs_p else ctx.indices:
+            xw = x2.to(wide) if want_p and not use_dw else None
+            for k in (ctx.selected,) if ctx.hard and not want_p else ctx.indices:
                 w = ctx.provider.materialize(ctx.group, k, x.device, x.dtype)
                 take_x = needs_x and (not ctx.hard or k == ctx.selected)
-                dy_w = dy @ w if take_x or not use_dw else None
-                if needs_p:
+                dy_w = dy @ w if take_x or (want_p and not use_dw) else None
+                if want_p:
                     dp[k] = ((dw * w.to(wide)) if use_dw else (dy_w.to(wide) * xw)).sum(dtype=torch.float64)
                 if take_x:
                     part = dy_w if ctx.hard else probs[k].to(x) * dy_w
@@ -565,8 +578,6 @@ def rco_linear(x, probs, valid, group_id, provider, *, bias=None, hard=True, sel
     require(x.ndim >= 2 and x.size(-1) > 0 and probs.ndim == 1 and probs.is_floating_point()
             and valid.shape == probs.shape and valid.dtype == torch.bool and valid.any(), "invalid linear inputs")
     indices = tuple(valid.nonzero().flatten().tolist())
-    if len(indices) == 1:  # A fixed row has a zero tangent: skip its candidate gradient.
-        probs = probs.detach()
     if hard:
         if selected_idx is None:
             selected_idx = int(probs.detach().masked_fill(~valid.to(probs.device), -torch.inf).argmax())

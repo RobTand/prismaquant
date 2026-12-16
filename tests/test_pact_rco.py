@@ -531,4 +531,84 @@ def test_pact_catalog_and_exact_repricing(tmp_path, monkeypatch):
     (tmp_path / "full" / "keep").write_text("")
     with pytest.raises(ValueError, match="absent or empty"):
         run("full", 127)
+    # Short rank-cap vectors must be refused rather than silently dropping a placement overrun.
+    for bad_caps in (pact.Caps(10**6, (), (125,), 0), pact.Caps(10**6, (10**6,), (), 0)):
+        with pytest.raises(ValueError, match="RCO refused: PACT re-pricing"):
+            rco.reprice_on_plan(plan(scratch=100), bad_caps, pick)
+        with pytest.raises(ValueError, match="RCO refused: PACT re-pricing"):
+            runner.run_rco_campaign(spec, tmp_path, tmp_path / "bad_caps", forward_factory=_scalar_factory,
+                                    plan=plan(scratch=100), caps=bad_caps)
+    # Converter validates the PACT plan up front (rejecting unpriced needs and duplicate bindings).
+    missing_item = ("table", 0, "unpriced")
+    with pytest.raises(ValueError, match="RCO refused: invalid PACT plan"):
+        rco.catalog_from_plan(_plan({"a": dict(FP8=(4, 4, (missing_item,)))}, first_use={}))
+    dup = pact.PricedBlockOption((("a", "FP8"),), 0, 1, (1,), (0,), (0,), frozenset(), (0,), lane, lane)
+    with pytest.raises(ValueError, match="RCO refused: invalid PACT plan"):
+        rco.catalog_from_plan(pact.PricedExecutionPlan(((dup, dup),), (), frozenset(), {}, {frozenset(): (0,)}, 0,
+                                                       (0,), pact.PlacementRule((0,)), (Fraction(1),), "s"))
     assert sorted(p.name for p in tmp_path.iterdir()) == ["catalog.json", "fits", "full"]
+
+
+def test_factory_mutation_cannot_alter_assignment_or_receipt(tmp_path):
+    catalog = dict(groups=["g0", "g1"], candidate_formats=["left", "right"], costs=[[1, 3], [1, 3]])
+    raw = json.dumps(catalog).encode()
+    (tmp_path / "cat.json").write_bytes(raw)
+    warm_raw = json.dumps({"g0": "left", "g1": "left"}).encode()
+    (tmp_path / "warm.json").write_bytes(warm_raw)
+    spec = dict(catalog=dict(path="cat.json", sha256=bytes_sha256hex(raw)),
+                warm_start=dict(path="warm.json", sha256=bytes_sha256hex(warm_raw)),
+                target=3, fixed_groups=["g1"], factory_pins={"teacher": "t0"}, config=dict(steps=1))
+    expected_sha = json.loads(json.dumps(spec))
+
+    def mutating_factory(sp, base, cat, valid):
+        cat["candidate_formats"].reverse()
+        cat["groups"].reverse()
+        valid.fill_(True)
+        sp["target"] = 999
+        sp["factory_pins"]["teacher"] = "tampered"
+        sp["catalog"]["sha256"] = "0" * 64
+
+        def forward(p, selected):
+            cat["candidate_formats"].append("bogus")
+            valid[1, 1] = True
+            return (p[0] * torch.tensor([0., 5.], dtype=p.dtype)).sum()
+        return forward
+
+    result = runner.run_rco_campaign(spec, tmp_path, tmp_path / "out", forward_factory=mutating_factory)
+    assert result.assignment == {"g0": "left", "g1": "left"}
+    assert result.final_probs[1].tolist() == [1., 0.]
+    receipt = json.loads((tmp_path / "out" / "rco_receipt.json").read_bytes())
+    assert receipt["target"] == 3 and receipt["factory_pins"] == {"teacher": "t0"}
+    assert receipt["pins"]["catalog"]["sha256"] == bytes_sha256hex(raw)
+    assert spec == expected_sha
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_fixed_only_window_in_mixed_search(order):
+    weights = torch.randn((2, 2, 2, 2), generator=torch.Generator().manual_seed(11), dtype=D)
+    provider = CountingProvider({0: weights[0], 1: weights[1]})
+    x = torch.ones(1, 2, dtype=D)  # frozen input, no bias
+    turn = iter(order)
+
+    def make_forward(valid):
+        def forward(p, selected):
+            i = next(turn)
+            return rco.rco_linear(x, p[i], valid[i], i, provider, selected_idx=selected[i]).square().sum()
+        return forward
+
+    result = runner.run_rco_search(["fixed", "free"], ["a", "b"], torch.tensor([[1., 2.], [1., 2.]], dtype=D),
+                                   None, 2.5, make_forward, warm_start={"fixed": "a", "free": "a"},
+                                   fixed_groups=["fixed"], config=runner.RCOConfig(steps=1, grad_accum_steps=2))
+    assert result.assignment["fixed"] == "a"
+    calls = Counter(provider.calls)
+    # Fixed group runs in forward only (once); free group runs forward (once) + backward (both candidates).
+    assert {k: n for k, n in calls.items() if k[0] == 0} == {(0, 0): 1}
+    assert {c for g, c in calls if g == 1} == {0, 1}
+
+
+def test_greedy_fill_extreme_binary_fraction_no_overflow():
+    costs = torch.tensor([[0., 4.], [0., 4.], [0., 2.**-1022]], dtype=D)
+    scores = torch.tensor([[0., 2.], [0., 1.], [0., 0.]], dtype=D)
+    r = rco.round_assignment_dp_detailed(scores, costs, None, 8., max_bins=1)
+    assert r.chosen == [1, 1, 0] and r.cost == 8. and r.unused_budget == 0.
+    assert r.dp_unused_budget == 4. and r.rounding_mode == "binned_single_dp_greedy_fill"
