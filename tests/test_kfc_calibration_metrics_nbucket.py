@@ -138,7 +138,7 @@ def test_six_class_menu_needs_a_measured_six_class_lane(tmp_path, classes):
                  predicate="executed_lane_and_routed_classes_v1", reference_q256=768, reference_ticks=100,
                  covered_w13_rungs=KFC, covered_w2_rungs=KFC, class_count_bounds=(classes, classes),
                  routing_histogram=tuple(range(1, 9)), w13_deltas=deltas, w2_deltas=deltas,
-                 class_overhead_ticks=controls(lane, [(classes, 5)]), held_out=[trial(lane, flat, 105)], evidence="fit")
+                 class_overhead_ticks=controls(lane, [(classes, 5)]), held_out=[trial(lane, flat[2:] + flat[:2], 105)], evidence="fit")
     model["held_out"][0]["aa_evidence"] = "fit"
     raw["fused_models"] = [model]
     capture = routed_control_capture(model["operator"], D, lane, 768, 100, [

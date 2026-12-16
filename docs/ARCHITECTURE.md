@@ -27364,7 +27364,7 @@ A supplied Stage 2 or Stage 4 checkpoint and a packaged export must record the p
 
 Stage 0 accepts `moe_hessian_eps` as a convex blend fraction in [0, 1].
 `"default"`, or `moe_hessian_mode="routing_weighted_gate_up"` without a fraction, selects `DEFAULT_MOE_HESSIAN_EPS` = 0.10 (#6457).
-The part 4 study found that 0.01 overfits bursty experts on 131K packed tokens. Specs without either key keep the shared Gram.
+The part 4 study found that 0.01 overfits bursty experts on 131K packed tokens. Specs without either key accumulate unweighted gate/up Grams from each expert's routed rows (no routing-weighted blend with the shared layer mean).
 It passes packed gate/up input rows and their authenticated router weights to Tessera's `stream_layer`.
 The shared term includes every layer token. An expert with zero routed mass receives the shared mean.
 MTP uses its own teacher-forced draft activations and router weights for the same calculation.

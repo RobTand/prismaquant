@@ -145,8 +145,9 @@ def _fit_preflight(source, plan, groups, spec, output):
     if routed_hessian_policy(spec):
         _moe_hessian_budget(spec, routed)
     elif plan.get("stacks"):
-        warnings.warn("MoE Hessian capture without moe_hessian_eps uses legacy shared-population Grams. "
-                      "Set moe_hessian_eps='default' (0.10) or an explicit blend fraction.", stacklevel=2)
+        warnings.warn("MoE Hessian capture without moe_hessian_eps accumulates unweighted gate/up Grams from each "
+                      "expert's routed rows. Set moe_hessian_eps='default' (0.10) or an explicit blend fraction.",
+                      stacklevel=2)
     rows = spec.get("max_act_rows", 1)
     sizes = [_fit_entry_bytes(cols, rows) for _, cols in shapes.values()]
     largest = _write_bytes(max(cols for _, cols in shapes.values()), rows)
