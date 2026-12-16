@@ -27440,7 +27440,7 @@ The catalog and each native checkpoint manifest retain the export's nondefault w
 The offline command `python -m prismaquant.pact_shared_expert_fit` fits the shared down projection with fixed routes.
 Supply `--weights`, `--weight-key`, `--train`, and `--output`. Use `--eval` and `--receipt` for held-out error measurements.
 Training rows contain student features after the scalar gate and teacher minus student MoE outputs on the same histories.
-The FP64 ridge solve adds a correction to the existing `[d_out, d_in]` weight. Requantize it with the selected codec.
+The FP64 ridge solve adds a correction to the existing `[d_out, d_in]` weight. FP16/BF16 inputs promote to FP32 (FP64 is preserved), and diagnostics score the realized stored delta. Requantize it with the selected codec.
 The Python API can also score the requantized weight. Campaigns do not run this experiment by default.
 
 Stage 0 accepts `moe_hessian_eps` as a convex blend fraction in [0, 1].

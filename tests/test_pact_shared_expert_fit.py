@@ -43,8 +43,9 @@ def test_merge_matches_weighted_full_solve_and_independent_ridge_system():
     merged.update(X[:1], errors[:1], weights=w[:1])
     merged.update(X[1:3], errors[1:3], weights=w[1:3])
     merged.merge(SharedExpertNormalEquations(2, 3).update(X[3:], errors[3:], weights=w[3:]))
-    result = fit_shared_expert(OLD, equations=merged, config=config)
-    direct = fit_shared_expert(OLD, X, errors, weights=w, config=config)
+    result = fit_shared_expert(OLD.double(), equations=merged, config=config)
+    direct = fit_shared_expert(OLD.double(), X, errors, weights=w, config=config)
+    assert result.d_new.dtype == torch.float64
     assert torch.equal(result.delta_weight, direct.delta_weight) and result.diagnostics == direct.diagnostics
     assert torch.equal(merged.gram, torch.tensor([[15., 4.], [4., 5.]], dtype=torch.float64))
     assert merged.rhs.dtype == merged.e_sq_norm.dtype == torch.float64
@@ -56,6 +57,11 @@ def test_merge_matches_weighted_full_solve_and_independent_ridge_system():
     assert diag.mean_gram_diag == 10 and diag.ridge_used == 1.5
     assert diag.min_eig == pytest.approx(10 - 41 ** 0.5) and diag.max_eig == pytest.approx(10 + 41 ** 0.5)
     assert diag.train.fitted_rss == pytest.approx(((errors - X.double() @ expected.T).square() * w[:, None]).sum().item())
+    fp32 = fit_shared_expert(OLD, X, errors, weights=w, config=config)
+    assert fp32.d_new.dtype == torch.float32
+    assert torch.equal(fp32.delta_weight, fp32.d_new.double() - OLD.double())
+    assert fp32.diagnostics.train.fitted_rss == pytest.approx(
+        ((errors - X.double() @ fp32.delta_weight.T).square() * w[:, None]).sum().item())
 
 
 def test_subtract_outputs_in_fp64_before_accumulation():
@@ -65,8 +71,47 @@ def test_subtract_outputs_in_fp64_before_accumulation():
     residual = torch.tensor([[511., -1., -2.], [513., 1., 2.]], dtype=torch.float64)
     assert not torch.equal((teacher - student).double(), residual)
     fit = fit_shared_expert(OLD.bfloat16(), x, teacher_out=teacher, student_out=student, config=EXACT)
+    assert fit.d_new.dtype == torch.float32
     assert torch.equal(fit.delta_weight, residual.T)
+    assert torch.equal(x.double() @ fit.d_new.double().T, x.double() @ OLD.bfloat16().double().T + residual)
     assert fit.diagnostics == fit_shared_expert(OLD, x, residual, config=EXACT).diagnostics
+
+
+def test_bf16_promotes_to_fp32_and_scores_realized_stored_weight(tmp_path):
+    old = torch.tensor([[0.01233, 0.00491], [0.025, -0.015]], dtype=torch.bfloat16)
+    target = torch.tensor([[2e-5, 4.9e-5], [-1e-5, 3e-5]], dtype=torch.float64)
+    assert (old[0, 0].double() + target[0, 0]).bfloat16().item() == old[0, 0].item()
+    x = torch.eye(2, dtype=torch.float64)
+    e = x @ target.T
+    eval_x = torch.tensor([[1.0, -2.0], [0.5, 1.5]], dtype=torch.float64)
+    eval_e = eval_x @ target.T + torch.tensor([[1e-4, -2e-4], [0.0, 1e-4]], dtype=torch.float64)
+    seen = []
+    fit = fit_shared_expert(old, x, e, eval_x=eval_x, eval_residual=eval_e,
+                            quantize_fn=lambda d: seen.append(d) or d, config=EXACT)
+    assert fit.d_new.dtype == torch.float32 and seen[0].dtype == torch.float32
+    assert fit.d_new[0, 0].item() != old[0, 0].item() and seen[0][0, 0].item() == fit.d_new[0, 0].item()
+    realized = fit.d_new.double() - old.double()
+    assert torch.equal(fit.delta_weight, realized)
+    direct_train = (e - x @ realized.T).square().sum().item()
+    direct_eval = (eval_e - eval_x @ realized.T).square().sum().item()
+    assert fit.diagnostics.train.fitted_rss == pytest.approx(direct_train, abs=1e-18)
+    assert fit.diagnostics.eval.fitted_rss == pytest.approx(direct_eval, abs=1e-18)
+    paths = {n: tmp_path / f"bf16_{n}" for n in ("weights", "train", "eval", "output", "receipt")}
+    save_file({"weight": old}, paths["weights"])
+    save_file({"x": x, "residual": e}, paths["train"])
+    save_file({"x": eval_x, "residual": eval_e}, paths["eval"])
+    main([a for n, p in paths.items() for a in ("--" + n, str(p))] + ["--relative-ridge", "0"])
+    restored = load_file(paths["output"])["weight"]
+    doc = json.loads(paths["receipt"].read_text())
+    assert restored.dtype == torch.float32 and torch.equal(restored, fit.d_new)
+    assert doc["source_dtype"] == "torch.bfloat16" and doc["dtype"] == "torch.float32"
+    assert doc["diagnostics"]["eval"]["fitted_rss"] == pytest.approx(direct_eval, abs=1e-18)
+    assert doc["diagnostics"]["delta_fro_norm"] == pytest.approx(realized.norm().item(), rel=1e-14)
+    # Even a sub-FP32-ULP update must report zero realized gain when storage rounds it away.
+    tiny = fit_shared_expert(torch.ones(1, 1), torch.ones(1, 1), torch.tensor([[1e-9]], dtype=torch.float64), config=EXACT)
+    assert tiny.d_new.item() == 1.0 and tiny.diagnostics.delta_fro_norm == 0.0
+    assert tiny.diagnostics.train.mse_reduction == 0.0
+    assert tiny.diagnostics.train.fitted_rss == tiny.diagnostics.train.baseline_rss
 
 
 def test_singular_and_zero_designs_use_minimum_norm():
@@ -119,16 +164,16 @@ def test_invalid_ridge_and_fit_inputs_fail_closed():
               torch.full((4,), float("nan")), torch.full((4,), float("inf"))):
         with pytest.raises(ValueError):
             fit_shared_expert(OLD, X, E, weights=w)
-    for bad in (OLD.T, OLD.long(), OLD * float("nan")):
+    for bad in (OLD.T, OLD.long(), OLD * float("nan"), OLD.to(torch.float8_e4m3fn), OLD.to(torch.float8_e5m2)):
         with pytest.raises(ValueError):
             fit_shared_expert(bad, X, E)
         with pytest.raises(ValueError, match="d_quant"):
             fit_shared_expert(OLD, X, E, quantize_fn=lambda _: bad)
-    for bad in (X[:, 0], X.bool(), X * float("inf")):
+    for bad in (X[:, 0], X.bool(), X * float("inf"), X.to(torch.float8_e4m3fn)):
         with pytest.raises(ValueError, match="x"):
             fit_shared_expert(OLD, bad, E)
     with pytest.raises(ValueError, match="d_new"):
-        fit_shared_expert(OLD.half(), X, E * 1e6, config=EXACT)
+        fit_shared_expert(OLD.float(), X, E * 1e39, config=EXACT)
 
 
 def test_cli_writes_updated_weight_and_strict_receipt(tmp_path):
@@ -147,7 +192,8 @@ def test_cli_writes_updated_weight_and_strict_receipt(tmp_path):
     doc = json.loads(text)
     assert text == json.dumps(doc, indent=2, sort_keys=True, allow_nan=False)
     assert doc["schema"] == SCHEMA == "prismaquant.pact_shared_expert_fit.v1"
-    assert doc["shape"] == [3, 2] and doc["dtype"] == "torch.float32" and doc["weight_key"] == key
+    assert doc["shape"] == [3, 2] and doc["source_dtype"] == "torch.float32" and doc["dtype"] == "torch.float32"
+    assert doc["weight_key"] == key
     assert doc["config"] == {"ridge": 0., "relative_ridge": 0.}
     assert doc["diagnostics"]["train"] == doc["diagnostics"]["eval"]
     assert doc["diagnostics"]["train"]["fitted_mse"] == 0

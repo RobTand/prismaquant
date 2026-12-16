@@ -23,6 +23,7 @@ from torch import Tensor
 from .contract_checks import Contract
 
 SCHEMA = "prismaquant.pact_shared_expert_fit.v1"
+_SUPPORTED_DTYPES = frozenset((torch.float16, torch.bfloat16, torch.float32, torch.float64))
 require = Contract().require
 
 
@@ -81,9 +82,10 @@ class SharedExpertFitResult:
 
 
 def _check_tensor(value, name, shape):
-    require(isinstance(value, Tensor) and value.is_floating_point() and value.ndim == len(shape)
+    require(isinstance(value, Tensor) and value.dtype in _SUPPORTED_DTYPES and value.ndim == len(shape)
             and all(n is None or n == size for n, size in zip(shape, value.shape))
-            and torch.isfinite(value).all(), f"{name} must be a finite floating tensor of shape {shape}")
+            and torch.isfinite(value).all(),
+            f"{name} must be a finite fp16/bf16/fp32/fp64 tensor of shape {shape}")
 
 
 def _ratio(numerator, denominator):
@@ -158,12 +160,9 @@ class SharedExpertNormalEquations:
                                        self.token_count, self.weight_sum)
 
     @torch.no_grad()
-    def solve(self, d_old, config=None, *, eval_metrics=None, quantized_eval_metrics=None,
-              d_quant=None) -> SharedExpertFitResult:
+    def solve(self, d_old, config=None) -> SharedExpertFitResult:
         self._require_data()
         _check_tensor(d_old, "d_old", self.rhs.T.shape)
-        if d_quant is not None:
-            _check_tensor(d_quant, "d_quant", d_old.shape)
         config = SharedExpertFitConfig() if config is None else config
         require(isinstance(config, SharedExpertFitConfig), "invalid shared expert fit config")
         gram = 0.5 * (self.gram + self.gram.T)
@@ -188,13 +187,16 @@ class SharedExpertNormalEquations:
         delta = correction.T.contiguous().to(d_old.device)
         _check_tensor(delta, "delta_weight", d_old.shape)
         old = d_old.double()
-        new = (old + delta).to(d_old)
+        # Keep at least FP32 precision so narrow BF16/FP16 inputs do not drop small updates before repacking.
+        out_dtype = torch.promote_types(d_old.dtype, torch.float32)
+        new = (old + delta).to(device=d_old.device, dtype=out_dtype)
         _check_tensor(new, "d_new", d_old.shape)
-        change, norm = delta.norm().item(), old.norm().item()
+        realized = new.double() - old
+        change, norm = realized.norm().item(), old.norm().item()
         diagnostics = SharedExpertFitDiagnostics(
-            self._evaluate(delta), eval_metrics, quantized_eval_metrics, change, norm, _ratio(change, norm),
+            self._evaluate(realized), None, None, change, norm, _ratio(change, norm),
             low, high, high / low if low > 0 else None, ridge, mean, solver)
-        return SharedExpertFitResult(new, delta, d_quant, diagnostics)
+        return SharedExpertFitResult(new, realized, None, diagnostics)
 
 
 def _fit_data(weight, x, residual, teacher_out, student_out, weights, equations):
@@ -277,7 +279,8 @@ def main(argv=None):
     with (_fit_output(args.receipt) if args.receipt else nullcontext()) as path:
         if path is not None:
             require(args.receipt.resolve() != args.output.resolve(), "receipt and output paths must differ")
-            receipt = dict(schema=SCHEMA, weight_key=args.weight_key, shape=list(old.shape), dtype=str(old.dtype),
+            receipt = dict(schema=SCHEMA, weight_key=args.weight_key, shape=list(old.shape),
+                           source_dtype=str(old.dtype), dtype=str(result.d_new.dtype),
                            config=asdict(config), diagnostics=result.diagnostics.to_dict())
             path.write_bytes(DIRECT_ASCII_INDENT2_STRICT.encoded(receipt))
         with _fit_output(args.output) as temp:

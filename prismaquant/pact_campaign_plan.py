@@ -4,7 +4,7 @@ from dataclasses import asdict
 from fnmatch import fnmatchcase
 from functools import lru_cache
 from itertools import chain, groupby
-from math import isfinite, prod
+from math import copysign, isfinite, prod
 from os.path import commonprefix
 from pathlib import Path
 from sys import float_info
@@ -709,7 +709,8 @@ def require_window_fields(record, expected, where):
             continue
         value = record.get(key)
         valid = (type(value) is str and value == expected[key] if key == "window_source" else
-                 _finite_wire_number(value) and float(value) == expected[key])
+                 type(value) is float and isfinite(value) and value == expected[key]
+                 and (value != 0.0 or copysign(1.0, value) > 0))
         require(valid, f"{where} {key} differs from the planned {expected[key]!r}")
 
 

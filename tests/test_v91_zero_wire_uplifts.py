@@ -997,12 +997,16 @@ def test_export_requires_exact_canonical_window_fields():
     from prismaquant.pact_campaign_plan import require_export_window_source
 
     require_export_window_source(WINDOW, WINDOW, {THRESHOLD: -2.5})
-    require_export_window_source(AUTO | {THRESHOLD: 0.0}, AUTO | {THRESHOLD: -0.0})
+    require_export_window_source(AUTO | {THRESHOLD: 0.0}, AUTO | {THRESHOLD: 0.0})
+    require_export_window_source(AUTO | {THRESHOLD: -0.0}, AUTO | {THRESHOLD: 0.0})
     for doc in (None, [], {}, AUTO, WINDOW | dict(window_source="auto:gaussian,student_t:5"),
                 *(AUTO | {THRESHOLD: v} for v in (True, math.inf, math.nan, "-2.5", 1))):
         with pytest.raises(ValueError, match="window_source"):
             require_export_window_source(WINDOW, doc)
     for plan, doc in (({}, dict(window_source="gaussian")), (AUTO, AUTO | {THRESHOLD: 0.5}),
+                      (AUTO | {THRESHOLD: 0.0}, AUTO | {THRESHOLD: -0.0}),
+                      (AUTO | {THRESHOLD: 0.0}, AUTO | {THRESHOLD: 0}),
+                      (AUTO | {THRESHOLD: 1.0}, AUTO | {THRESHOLD: 1}),
                       (AUTO | {THRESHOLD: 1.0}, AUTO | {THRESHOLD: True})):
         with pytest.raises(ValueError, match="window_source"):
             require_export_window_source(plan, doc)
