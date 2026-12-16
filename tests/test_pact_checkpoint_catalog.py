@@ -3596,7 +3596,7 @@ def test_stage2_checks_stored_blobs_against_stage1(tmp_path, degree, legacy):
 
 def test_served_modeled_member_uses_stage1_instead_of_the_export_binding(tmp_path, monkeypatch):
     from types import SimpleNamespace
-    from prismaquant.pact_campaign_gold import served_arm
+    from prismaquant.pact_campaign_gold import score_window, served_arm
     from prismaquant.pact_campaign_roles import modeled_roles_digest
 
     def put(name, doc):
@@ -3615,7 +3615,8 @@ def test_served_modeled_member_uses_stage1_instead_of_the_export_binding(tmp_pat
     frontier = dict(points=[point], scope_digest=scope.digest(), phase_labels=[P], workload=dict(phases=[[2, 1]]),
                     schedule_sha256=prices["schedule"]["sha256"], caps=dict(resident=[108]))
     gate = file_ref(tmp_path / "gate")
-    window = dict(path="window.npy", sha256="b"*64, byte_count=200, dtype="float64", shape=[1, 9])
+    np.save(tmp_path / "window.npy", np.log([[0.92] + [0.01]*8]))
+    window = dict(path="window.npy", sha256=file_sha256hex(tmp_path / "window.npy"), byte_count=200, dtype="float64", shape=[1, 9])
     teacher = dict(scope_digest=scope.digest(), gate_ids_sha256=gate["sha256"], model_sha256=scope.checkpoint_sha256,
                    stored_dtype="float64", shape=[2, 1, 9], vocab_size=9, windows=[window, window])
     spec = dict(**inputs, kind="pact", arm="body", case="case", point_id="one", checkpoint=str(tmp_path), gate_ids=gate,
@@ -3623,15 +3624,18 @@ def test_served_modeled_member_uses_stage1_instead_of_the_export_binding(tmp_pat
         frontier=put("frontier", frontier), proposal=put("proposal", {"__prismaquant__": {"prefill_frontier_replay": point}}))
     monkeypatch.setattr("prismaquant.pact_campaign_gold.cell_attests_launch", lambda *a, **kw: True)
     monkeypatch.setattr("prismaquant.pact_campaign_control.require_spark_host", lambda: None)
-    generated = SimpleNamespace(token_ids=[1], logprobs=[{1: SimpleNamespace(logprob=-1.)}])
+    generated = SimpleNamespace(token_ids=[0], logprobs=[{0: SimpleNamespace(logprob=-np.log(9))}])
 
     def forward(*args, **kwargs):
         return [dict(rank=0, records=census["launch_records"][P])], [SimpleNamespace(outputs=[generated])]
 
     def call(method, **kwargs):
-        chunk = dict(records={}, fallback_dispatches=0)
-        return [dict(extensions=census["native_extensions"], inventory=census,
-                     logits=dict(rank=0, dispatch=[chunk, chunk], token=1, logp=-1., nll=1., kl=0.))[method]]
+        if method == "logits":
+            logits = torch.zeros(2, 9)
+            logits[0, int(kwargs["tokens"][0] == 5)] = 1
+            probe = SimpleNamespace(rank=0, hidden=logits, score_logits=lambda x: (x, dict(records={}, fallback_dispatches=0)))
+            return [score_window(probe, **kwargs)]
+        return [dict(extensions=census["native_extensions"], inventory=census)[method]]
 
     def serve(output, receipt):
         served_arm(dict(spec, receipt=receipt, export_binding=file_ref(tmp_path / "export_binding.json")),
@@ -3643,6 +3647,8 @@ def test_served_modeled_member_uses_stage1_instead_of_the_export_binding(tmp_pat
     serve(tmp_path / "legacy", put("stage2/legacy", legacy))
     monkeypatch.setattr("tessera.shared_alphabet.hydrate_shared_alphabet", _reject_hydration)
     serve(tmp_path / "valid", inputs["receipt"])
+    metrics = _json(tmp_path / "valid/arm.json")["metrics"]
+    assert (metrics["flip_p90"], metrics["flip_margin_0p25"], metrics["flip_margin_2p0_count"]) == (0.5, 0.5, 1)
     assert _json(tmp_path / "valid/served_validation.json")["exported_wire_sha256"] == codec.sha256(census["wire_digests"])
     manifest, binding = _minor9_export(tmp_path, swap=True)
     assert manifest == _json(tmp_path / "manifest")
