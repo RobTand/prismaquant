@@ -14,10 +14,10 @@ from .pact_embedding import is_raw_embedding_format
 from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 from .io_engine import DigestVerifyPool
 from .rust_engines import fleet_root
-from .pact_campaign_plan import assignment_menus, candidate_format, output_head_tensor, refinement_blocks, refinement_domain, structural_edge_id, wire_scale_policy, wire_unit_shapes
+from .pact_campaign_plan import assignment_menus, candidate_format, output_head_tensor, refinement_blocks, refinement_domain, structural_edge_id, wire_damping_policy, wire_scale_policy, wire_unit_shapes
 from .pact_campaign_io import INTERNAL_PIN_KEYS, SPARK_HOST_FILE, SPARK_PLACEMENT, WIRE_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
-from .pact_campaign_io import expected_wire_producer, require_wire_producer_receipt, sensitivity_shards_digest
+from .pact_campaign_io import expected_wire_producer, require_wire_producer_receipt, routed_hessian_policy, sensitivity_shards_digest
 from .pact_campaign_io import Stage2TokenWindows, stage2_split, owns_lookup, route_capture_input_dirs
 from .pact_shard_planner import HostEnvelope, LayerCostProfile, ShardPlan, plan_shards
 from .pact_planning_contracts import NumericClass, completion_logit_mask, expected_numeric_class, stage1_token_scope
@@ -938,6 +938,8 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
     common.update(spec["measurement"], image=image)
     if stage in ("wire-shard", "wire-mtp", "wire-embedding"):
         common.update(wire_scale_policy(plan, spec, common))
+        if (damping := wire_damping_policy(plan, spec, common)) and stage != "wire-embedding":
+            common["ldlq_sigma"] = damping
     if "refinement_domain" in common:
         require(all(arm.get("refinement_domain", common["refinement_domain"])["sha256"] == common["refinement_domain"]["sha256"]
                     for arm in spec.get("arms", {}).values()), "arm overrides refinement domain")
@@ -1245,6 +1247,15 @@ def pin_identity(value):
     return value["sha256"] if isinstance(value, dict) and "path" in value and "sha256" in value else value
 
 
+def draw_field(record, key):
+    """One draw field by identity: a pin by digest; the routed Hessian blend by its policy ("default" is 0.10)."""
+    return routed_hessian_policy(record).get(key) if key == "moe_hessian_eps" else pin_identity(record.get(key))
+
+
+def names_field(record, key):
+    return key in record or key == "moe_hessian_eps" and "moe_hessian_mode" in record
+
+
 def wire_catalog_records(spec, base, checks=None):
     """Rebuild the physical index from pinned shard receipts, independently of B2."""
     from .pact_campaign_io import embedding_catalog
@@ -1277,13 +1288,14 @@ def wire_catalog_records(spec, base, checks=None):
         inputs = shard["inputs"]
         require(shard_suffix(inputs) == suffix, "wire suffix differs from its receipt")
         wire_scale_policy(plan, spec, inputs)
+        wire_damping_policy(plan, spec, inputs)
         require_wire_producer_receipt(plan, shard)
         check_wire_origins(plan, shard, expected_wire_producer)
-        identity = {k: inputs.get(k) for k in keys} | trace_digests(inputs)
+        identity = {k: inputs.get(k) for k in keys} | trace_digests(inputs) | dict(moe_hessian_eps=draw_field(inputs, "moe_hessian_eps"))
         if "numeric_class" in shard:
             identity["numeric_class"] = NumericClass.from_dict(shard["numeric_class"]).to_dict()
         if draw is None:
-            require(all(pin_identity(identity[k]) == pin_identity(spec[k]) for k in keys if k in spec)
+            require(all(pin_identity(identity[k]) == draw_field(spec, k) for k in keys if names_field(spec, k))
                     and identity["source_files"] and identity["hessian_reference"], "different wire draw or plan")
             draw = identity
             first = inputs
@@ -1348,6 +1360,7 @@ def join_stage1(spec, base, output, *, final_output=None):
     require(previous is None or sparse is not None, "incremental join requires an explicit sparse roster")
     prior = read_pin(base, previous["catalog"]) if previous else {}
     wire_scale_policy(plan, spec, prior.get("stage1_inputs", {}))
+    wire_damping_policy(plan, spec, prior.get("stage1_inputs", {}))
     catalog = prior.get("catalog", {})
     fixed = {n for members in plan["fixed_members"].values() for n in members}
     shard_refs = spec.get("shards", [])
@@ -1375,12 +1388,13 @@ def join_stage1(spec, base, output, *, final_output=None):
     require("token_scope" not in spec or stage1_token_scope(spec, masked) == scope, "join token_scope differs from Stage 1 draw")
     def draw_identity(inputs, receipt):
         wire_scale_policy(plan, inputs)
+        wire_damping_policy(plan, inputs)
         require(observed(receipt) == numeric_class, "shards used different Stage 1 numeric_class")
         expected_class = expected_numeric_class(spec, plan, inputs)
         require(expected_class is None or historical or expected_class == numeric_class,
                 "missing or conflicting Stage 1 numeric_class")
         require(stage1_token_scope(inputs, masked) == scope, "shards used different Stage 1 token_scope")
-        identity = [pin_identity(inputs.get(k)) for k in keys] + ([[scope, *completion]] if masked else [])
+        identity = [draw_field(inputs, k) for k in keys] + ([[scope, *completion]] if masked else [])
         if numeric_class is not None:
             if "image" in inputs:
                 require(isinstance(inputs["image"], str) and inputs["image"].rpartition("@")[2] == numeric_class.image_digest,
@@ -1388,7 +1402,7 @@ def join_stage1(spec, base, output, *, final_output=None):
             identity.append(numeric_class.to_dict())
         return codec.sha256(identity)
     binding = trace_digests(draw_inputs)
-    require(all(pin_identity(spec[k]) == pin_identity(draw_inputs.get(k)) for k in keys if k in spec),
+    require(all(draw_field(spec, k) == draw_field(draw_inputs, k) for k in keys if names_field(spec, k)),
             "join inputs differ from Stage 1 draw")
     draw = draw_identity(draw_inputs, first)
     requested = trace_digests(spec)
@@ -1489,7 +1503,8 @@ def join_stage1(spec, base, output, *, final_output=None):
             require(inputs["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"], "different Stage 1 plan")
             if repair:
                 wire_scale_policy(plan, inputs)
-                require(all(pin_identity(inputs.get(k)) == pin_identity(draw_inputs.get(k))
+                wire_damping_policy(plan, inputs)
+                require(all(draw_field(inputs, k) == draw_field(draw_inputs, k)
                             for k in keys if k not in ("image", "k_probes", "seed_base")),
                         "replacement wire uses different calibration or source")
                 require_wire_producer_receipt(plan, shard)

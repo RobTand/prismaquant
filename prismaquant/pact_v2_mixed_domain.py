@@ -20,6 +20,7 @@ from .commingling_receipt import (
 )
 from .fused_tuple_pruner import MeasuredTuplePrice, RoleAlternative, compose_enumerated_domain, compose_factorized_domain
 from .pact_exact_v2 import Number, exact_column
+from .pact_routed_tiered_dp import DEFAULT_MIN_RUNG_Q256, DEFAULT_PRIOR_BETA, DEFAULT_TIER_RUNGS, TieredDPConfig, solve_tiered_frontier
 from .pact_v2_block import BlockOption, OperatorUse, SlicedOperatorUse, coverage
 from .tessera_formats import FUSED_MODULE_RUNG_FIELDS, fused_shared_signature, get_tessera_family, lut_scale_bytes, mx_scale_bytes, tessera_served_wire_recipe
 
@@ -44,6 +45,26 @@ class RoutedMixedSpec:
     max_strata: int = 4
     max_extensions: int = 8_000_000
     max_dominance_checks: int = 8_000_000
+    tier_rungs: tuple[int, ...] | None = None
+    tier_mode: str = "full"
+    prior_beta: float = DEFAULT_PRIOR_BETA
+    min_rung_q256: int = DEFAULT_MIN_RUNG_Q256
+    max_cold_p95_mult: float | None = None
+    target_rungs: tuple[int, ...] | None = None
+
+    def __post_init__(self):
+        if self.granularity == "tiered_dp":
+            self.tier_config()
+        else:
+            coverage.require(all(getattr(self, k) == f.default for k, f in self.__dataclass_fields__.items()
+                                 if k in _TIERED_FIELDS), "tiered_dp fields require granularity tiered_dp")
+
+    def tier_config(self) -> TieredDPConfig:
+        return TieredDPConfig(DEFAULT_TIER_RUNGS if self.tier_rungs is None else self.tier_rungs, self.tier_mode,
+                              self.prior_beta, self.min_rung_q256, self.max_cold_p95_mult)
+
+
+_TIERED_FIELDS = ("tier_rungs", "tier_mode", "prior_beta", "min_rung_q256", "max_cold_p95_mult", "target_rungs")
 
 
 @dataclass(frozen=True)
@@ -59,6 +80,14 @@ def mixed_spec_from_json(row):
     kind = data.pop("kind", None)
     types = {"dense_mixed": DenseMixedSpec, "routed_mixed": RoutedMixedSpec, "rate_bracket": RateBracketSpec}
     coverage.require(kind in types, "unknown mixed spec kind")
+    if kind == "routed_mixed":
+        coverage.require(data.get("granularity") == "tiered_dp" or not data.keys() & set(_TIERED_FIELDS),
+                         "tiered_dp fields require granularity tiered_dp")
+        for key in ("tier_rungs", "target_rungs"):
+            if data.get(key) is not None:
+                coverage.require(isinstance(data[key], list) and all(type(q) is int for q in data[key]),
+                                 f"{key} must be an integer array")
+                data[key] = tuple(data[key])
     if kind == "dense_mixed":
         for key in ("role_names", "member_wire_roles", "measured_tuples"):
             if data.get(key) is not None:
@@ -942,13 +971,19 @@ def compose_routed_moe_mixed_options(
     receipt: ComminglingReceipt, operators: Sequence[OperatorUse], b2_losses: LossTable, blob_bytes: BlobTable,
     *, granularity: str, wire_bytes: BlobTable, isolated_phase_ms: PhasePrices, max_strata: int = 4,
     max_extensions: int = 8_000_000, max_dominance_checks: int = 8_000_000,
+    tier_config: TieredDPConfig | None = None, target_rungs: Sequence[int] | None = None,
 ) -> ComposedBlockMenu:
     """Fold coupled projection profiles. Keep class identities until all class-dependent costs are known."""
     menu = _Menu(receipt, operators, b2_losses, "routed_class_additive_v1", isolated_phase_ms)
     op = menu.op
     coverage.require(op.structure == "routed_moe", "requires a routed operator")
-    role_count = len(expert_role_indices(op.role_order))
-    limit = len(_strata([0] * role_count, granularity, max_strata))
+    tiered = granularity == "tiered_dp"
+    coverage.require(tiered or tier_config is None and target_rungs is None, "tiered_dp fields require granularity tiered_dp")
+    if tiered:
+        tier_config = tier_config or TieredDPConfig()
+        limit = len(tier_config.tier_rungs)
+    else:
+        limit = len(_strata([0] * len(expert_role_indices(op.role_order)), granularity, max_strata))
     by_phase = [receipt.timing_models.get((p, operators[0].operator, menu.source), ()) for p in menu.phases]
     lane_counts = defaultdict(set)
     for k in range(1, limit + 1):
@@ -977,8 +1012,18 @@ def compose_routed_moe_mixed_options(
     options = list(exact.values())
     extensions = len(options)
     coverage.require(extensions <= max_extensions, "search_limit: too many measured routed tuples")
+    covered = False
     for lanes, counts in sorted(lane_counts.items()):
         models = [next(m for m in choices if m.lane == lane) for choices, lane in zip(by_phase, lanes)]
+        if tiered:
+            seen = set(exact) | {tuple(sorted(o.assignment.items())) for o in options}
+            found, tiered_options = _compose_routed_tiered_dp(menu, models, counts, admitted, blob_bytes, wire_bytes,
+                                                              tier_config, target_rungs, seen)
+            covered |= found
+            options.extend(tiered_options)
+            extensions += len(tiered_options)
+            coverage.require(extensions <= max_extensions, "search_limit: too many tiered routed tuples")
+            continue
         result = _compose_routed_lane(menu, models, counts, admitted, blob_bytes, wire_bytes, granularity, max_strata,
                                       max_extensions - extensions, max_dominance_checks)
         if result is None:
@@ -989,7 +1034,67 @@ def compose_routed_moe_mixed_options(
             scratch_peak=menu.zero, activation_peak=menu.zero) for t in selected)
         extensions += result.attempted_extensions
         max_dominance_checks -= result.dominance_checks
+    coverage.require(not tiered or covered, "tiered_dp: no scale class covers every tier rung")
     return ComposedBlockMenu(tuple(options), extensions, {m: frozenset(v) for m, v in admitted.items()})
+
+
+def _compose_routed_tiered_dp(menu, models, counts, admitted, blob_bytes, wire_bytes, config, target_rungs, seen):
+    """Price the exact tier DP of each scale class that holds every tier rung. Return (covered, new options)."""
+    op = menu.op
+    roles = expert_role_indices(op.role_order)
+    histogram = models[0].routing_histogram
+    # The receipt's routing histogram counts fit-split routes only (pact_campaign_receipt.fit_histogram).
+    coverage.require(len(histogram) == len(roles) and sum(histogram) > 0
+                     and all(m.routing_histogram == histogram for m in models),
+                     "tiered_dp needs one fit routing histogram across phase models")
+    gates, downs = (menu.censuses[0].domain(set.intersection(*(set(getattr(m, key)) for m in models)))
+                    for key in ("covered_w13_rungs", "covered_w2_rungs"))
+    classes = defaultdict(lambda: defaultdict(set))
+    for q in gates & downs:
+        classes[routed_scale_class(op.family, _scale(op.family, q))][rate_of(q)].add(q)
+    covering = []
+    for by_rate in classes.values():
+        if all(r in by_rate for r in config.tier_rungs):
+            coverage.require(all(len(by_rate[r]) == 1 for r in config.tier_rungs),
+                             "tiered_dp: two candidates share a tier rung in one scale class")
+            covering.append(tuple(next(iter(by_rate[r])) for r in config.tier_rungs))
+    if not covering:
+        return False, []
+    tiers = {q for picks in covering for q in picks}
+    header = sum(frame_bytes([expert_projection_name(r)]) for r in op.role_order)
+    menu.verify_wire(tiers, header, blob_bytes, wire_bytes)
+    for c in menu.censuses:
+        c.check(tiers)
+        for q in tiers:
+            coverage.require(_formula(c, (q,) * len(menu.members)) == c.total(q), f"R{q}: resident formula differs from census")
+    options = []
+    for picks in sorted(covering, key=_profile_key):
+        formats = [op.format_for(q) for q in picks]
+        b2 = []
+        for group in roles:
+            row = []
+            for fmt in formats:
+                cells = [(menu.members[i], fmt) for i in group]
+                for member, _ in cells:
+                    admitted[member].add(fmt)
+                row.append(sum(menu.loss[cell] for cell in cells) / menu.scale)
+            b2.append(row)
+        by_rate = dict(zip(config.tier_rungs, picks, strict=True))
+        for result in solve_tiered_frontier(histogram, b2, target_rungs, config):
+            if not result.passed_cold_guardrail or len(result.tier_counts) not in counts - {1}:
+                continue
+            qs = [None] * len(menu.members)
+            for group, rate in zip(roles, result.expert_rungs, strict=True):
+                for i in group:
+                    qs[i] = by_rate[rate]
+            key = tuple(sorted(zip(menu.members, map(op.format_for, qs))))
+            if key in seen:
+                continue
+            seen.add(key)
+            wire = sum(_routed_role_wire(op.role_order[i], blob_bytes, (m, op.format_for(q)))
+                       for i, (m, q) in enumerate(zip(menu.members, qs, strict=True)))
+            options.append(menu.option(tuple(qs), wire))
+    return True, options
 
 
 def _compose_routed_lane(menu, models, counts, admitted, blob_bytes, wire_bytes, granularity, max_strata, max_extensions, max_dominance_checks):
@@ -1159,8 +1264,9 @@ def compose_spec_menus(spec: MixedSpec, receipt: ComminglingReceipt, module: str
                     member_wire_roles=spec.member_wire_roles, measured_ticks=ticks, isolated_phase_ms=times,
                     max_extensions=spec.max_extensions, max_dominance_checks=spec.max_dominance_checks)
             else:
+                tiered = dict(tier_config=spec.tier_config(), target_rungs=spec.target_rungs) if spec.granularity == "tiered_dp" else {}
                 menu = compose_routed_moe_mixed_options(receipt, uses, losses, blobs, wire_bytes=wire, isolated_phase_ms=times,
                     granularity=spec.granularity, max_strata=spec.max_strata, max_extensions=spec.max_extensions,
-                    max_dominance_checks=spec.max_dominance_checks)
+                    max_dominance_checks=spec.max_dominance_checks, **tiered)
         menus.append(menu)
     return tuple(menus)

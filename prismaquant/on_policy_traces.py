@@ -31,12 +31,18 @@ from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, is_sha256hex
 from .on_policy_prompts import DOMAINS, NGRAM_N, PACK_VERSION, SPLITS, prompt_pack_sha256
 from .on_policy_sampling import (ChatSampler, CompletionsSampler, Request, RequestCancelled, Sampling,
                                  require_concurrent_sampler, submit_completion)
-from .on_policy_verify import (IMAGE_REFERENCE, PUBLISHED_FILES, SCHEMA, SERVING_BACKENDS, SPAN_SPLITS,
-                               SPEC_KEYS, TraceDisjointnessError, _manifest_fields, _row_shas, _spans,
-                               bind_ids, completion_mask_sha256, completion_scope, load_trace,
-                               source_checkpoint_sha256, verify_disjoint, verify_published_traces, window_weights)
+from .on_policy_verify import (IMAGE_REFERENCE, PACKING_MODES, PUBLISHED_FILES, SCHEMA, SERVING_BACKENDS, SPAN_SPLITS,
+                               SPEC_KEYS, UNPACKED_4K_MIN_SEQ_LEN, UNPACKED_4K_MIN_TOKENS, TraceDisjointnessError,
+                               _manifest_fields, _row_shas, _spans, bind_ids, completion_mask_sha256, completion_scope,
+                               load_trace, require_unpacked_4k_trace, source_checkpoint_sha256, verify_disjoint,
+                               verify_published_traces, window_weights)
 
 DUAL_SCHEMA = "prismaquant.on_policy_dual_eval.v1"
+UNPACKED_4K_SEQ_LEN = UNPACKED_4K_MIN_SEQ_LEN
+UNPACKED_4K_TARGET_TOKENS = UNPACKED_4K_MIN_TOKENS
+#: ``generate --preset``: the 4K unpacked draw, each value a floor that explicit flags may raise but not lower.
+PRESETS = {"unpacked-4k": dict(packing="unpacked", seq_len=UNPACKED_4K_SEQ_LEN, target_tokens=UNPACKED_4K_TARGET_TOKENS,
+                               max_new_tokens=UNPACKED_4K_SEQ_LEN)}
 
 
 @dataclass(frozen=True)
@@ -45,10 +51,17 @@ class TraceConfig:
     target_tokens: int = 131072
     sampling: Sampling = Sampling()
     concurrency: int = 1
+    packing: str = "packed"
+    #: An unpacked draw samples at most this many sequences per row (at least rows + 32) before it refuses.
+    max_short_sequence_factor: int = 8
 
     def __post_init__(self):
         if type(self.concurrency) is not int or self.concurrency < 1 or self.concurrency > sys.maxsize:
             raise ValueError(f"on-policy concurrency must be an integer in [1, {sys.maxsize}]")
+        if self.packing not in PACKING_MODES:
+            raise ValueError(f"on-policy packing must be one of {PACKING_MODES}")
+        if type(self.max_short_sequence_factor) is not int or self.max_short_sequence_factor < 1:
+            raise ValueError("max_short_sequence_factor must be a positive integer")
 
     def check_backend(self, backend, model=None, sampler=None):
         if getattr(model, "require_completions_backend", False) and (backend == "chat" or isinstance(sampler, ChatSampler)):
@@ -84,6 +97,9 @@ def generate_trace(model, sampler, split, config: TraceConfig, *, backend: str) 
     ``completion_mask[w, t]`` is ``True`` iff ``ids[w, t]`` is a sampled completion token, so logit ``t`` predicts a
     completion target iff ``completion_mask[w, t + 1]``. Each request's ``prompt_ids`` (system, user and tool text and
     the template's assistant header) are ``False``, whatever the model and its template.
+
+    ``packing="unpacked"`` keeps the first ``seq_len`` tokens of one sequence per row and skips a sequence that is
+    shorter, has no prompt or completion target in that window, or repeats the model's BOS token after position 0.
     """
     config.check_backend(backend, model, sampler)
     import torch
@@ -109,11 +125,27 @@ def generate_trace(model, sampler, split, config: TraceConfig, *, backend: str) 
         samples = ordered_io_windows(requests, submit, config.concurrency)
     stream, mask_stream, segments, texts, used = [], [], [], [], set()
     kept = rows * config.seq_len
+    unpacked = config.packing == "unpacked"
+    bos = getattr(model, "bos_token_id", None)
+    bos = bos if type(bos) is int and bos >= 0 else None
+    attempts, skipped, truncated = max(rows * config.max_short_sequence_factor, rows + 32), 0, 0
     with closing(samples):
         for (prompt, request, _), completion in samples:
             sequence = list(request.prompt_ids) + list(completion)
+            mask = [False] * len(request.prompt_ids) + [True] * (len(sequence) - len(request.prompt_ids))
+            if unpacked:
+                row = sequence[:config.seq_len]
+                if (len(sequence) < config.seq_len or not request.prompt_ids or not any(mask[1:config.seq_len])
+                        or bos is not None and bos in row[1:]):
+                    skipped += 1
+                    if len(segments) + skipped >= attempts:
+                        raise ValueError(f"on-policy unpacked trace: {skipped} of {attempts} sampled sequences are "
+                                         f"shorter than seq_len={config.seq_len} or not one coherent sequence")
+                    continue
+                truncated += len(sequence) - config.seq_len
+                sequence, mask = row, mask[:config.seq_len]
             stream += sequence
-            mask_stream += [False] * len(request.prompt_ids) + [True] * (len(sequence) - len(request.prompt_ids))
+            mask_stream += mask
             segments.append((prompt["domain"], len(sequence)))
             texts.append(model.decode(sequence))
             used.add(prompt["prompt_id"])
@@ -131,13 +163,17 @@ def generate_trace(model, sampler, split, config: TraceConfig, *, backend: str) 
         checkpoint=model.checkpoint, serving=sampler.serving, backend=backend, sampling=dict(temperature=config.sampling.temperature, top_p=config.sampling.top_p,
                                        max_new_tokens=config.sampling.max_new_tokens, seed=config.sampling.seed,
                                        generation_config=getattr(model, "generation_config", None)),
-        seq_len=config.seq_len, rows=rows, target_tokens=config.target_tokens, dropped_tokens=len(stream) - kept,
+        seq_len=config.seq_len, rows=rows, target_tokens=config.target_tokens, dropped_tokens=len(stream) - kept + truncated,
         sequences=len(segments),
         prompt_pack=dict(id=f"on_policy_v{PACK_VERSION}/{split}", sha256=prompt_pack_sha256(bank),
                          ngram_n=NGRAM_N, prompts=bank),
         used_prompt_ids=sorted(used), domain_tokens=counts, text_sha256=text_sha256hex("\n\n".join(texts)),
         packed_ids_sha256=packed, row_sha256=_row_shas(ids), completion_mask_sha256=completion_mask_sha256(completion_mask),
         completion_tokens=int(completion_mask.sum()), prompt_tokens=int((~completion_mask).sum()))
+    if unpacked:
+        manifest.update(packing="unpacked", max_sequences_per_row=1, skipped_short_sequences=skipped)
+        if bos is not None:
+            manifest.update(bos_token_id=bos, max_bos_per_row=int((ids == bos).sum(dim=1).max()))
     calibration = dict(text_sha256=manifest["text_sha256"], fit_tokens=ids.numel(), fit_ids_sha256=packed)
     return Trace(ids, manifest, calibration, completion_mask)
 
@@ -365,10 +401,12 @@ def main(argv=None):
     gen.add_argument("--serving-image", help="name@sha256:<digest> of the serving container (server backends)")
     gen.add_argument("--device", default="cpu")
     gen.add_argument("--dtype", default="bfloat16")
-    gen.add_argument("--seq-len", type=int, default=1024)
-    gen.add_argument("--target-tokens", type=int, default=131072)
+    gen.add_argument("--packing", choices=PACKING_MODES, help="packed (default) or one sequence per row")
+    gen.add_argument("--preset", choices=tuple(PRESETS), help="unpacked-4k: unpacked 4096-token rows, 524288 tokens")
+    gen.add_argument("--seq-len", type=int, help="default: 1024")
+    gen.add_argument("--target-tokens", type=int, help="default: 131072")
     gen.add_argument("--eval-target-tokens", type=int, default=32768)
-    gen.add_argument("--max-new-tokens", type=int, default=1024)
+    gen.add_argument("--max-new-tokens", type=int, help="default: 1024")
     gen.add_argument("--temperature", type=float, default=0.7)
     gen.add_argument("--top-p", type=float, default=0.95)
     gen.add_argument("--seed", type=int, default=0)
@@ -397,8 +435,15 @@ def main(argv=None):
         return 0
     from .on_policy_sampling import ChatSampler, CompletionsSampler, HfModel, HfTokenizer
 
-    config = TraceConfig(args.seq_len, args.target_tokens,
-                         Sampling(args.temperature, args.top_p, args.max_new_tokens, args.seed), args.concurrency)
+    preset = PRESETS.get(args.preset, dict(packing="packed", seq_len=1024, target_tokens=131072, max_new_tokens=1024))
+    draw = {k: v if (v := getattr(args, k)) is not None else default for k, default in preset.items()}
+    if args.preset is not None and (draw["packing"] != preset["packing"] or draw["seq_len"] < preset["seq_len"]
+                                    or draw["target_tokens"] < preset["target_tokens"]):
+        raise ValueError(f"--preset {args.preset} needs {preset['packing']} packing, --seq-len >= {preset['seq_len']} "
+                         f"and --target-tokens >= {preset['target_tokens']}")
+    config = TraceConfig(draw["seq_len"], draw["target_tokens"],
+                         Sampling(args.temperature, args.top_p, draw["max_new_tokens"], args.seed), args.concurrency,
+                         draw["packing"])
     if args.backend == "hf":
         config.check_backend(args.backend)
         model = sampler = HfModel(args.model, device=args.device, dtype=args.dtype)

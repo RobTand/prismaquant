@@ -295,6 +295,11 @@ class HfTokenizer:
     def decode(self, ids):
         return self.tokenizer.decode(list(ids), skip_special_tokens=False)
 
+    @property
+    def bos_token_id(self):
+        """An unpacked trace skips a sequence that repeats this token after its first position."""
+        return self.tokenizer.bos_token_id
+
 
 class HfModel(HfTokenizer):
     """A local Hugging Face model: the tokenizer side plus ``generate``. The generation config's own

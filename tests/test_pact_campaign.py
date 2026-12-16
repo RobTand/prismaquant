@@ -9405,6 +9405,65 @@ def test_sparse_jobs_encode_requested_physical_roles_and_reuse_joined_wire(
             assert wire_roles(reused[f][n]) == [dict(r, rel_path=r["file"]) for r in wire_roles(catalog[f][n])]
 
 
+def test_planned_dense_sigma_reencodes_dense_wires_and_reuses_routed(
+        wire_campaign, campaign_checkout, tmp_path, monkeypatch, put):
+    """A prior catalog made at Tessera's sigma 1.0, offered under a plan with dense sigma 0.05: identity decides reuse."""
+    from tessera import export
+    from prismaquant import pact_campaign_wire as wire
+
+    plan, spec, blocks, formats, _ = wire_campaign
+    a, b = blocks[0]["members"]
+    expert = blocks[1]["members"][0]
+    selected = {a: [formats[0]], b: [formats[1]], expert: [formats[0]]}
+    encode = Mock(wraps=export.encode_linears_planes)
+    monkeypatch.setattr(export, "encode_linears_planes", encode)
+
+    def bundle(spec, label):
+        work, out = tmp_path / f"{label}-work", tmp_path / f"{label}-jobs"
+        work.mkdir()
+        jobs(dict(stage="wire-shard", plan_inputs=spec["plan_inputs"], topology=spec["topology"], measurement={},
+                  image=QWEN4_IMAGE, work_dir=str(work), experts_per_shard=1, layers_per_shard=2,
+                  unit_formats=selected), tmp_path, out, out)
+        job, = campaign_json((out / "jobs.json").read_bytes())
+        return read_pin(out, job["spec"])
+
+    def catalog_of(dest):
+        catalog = {}
+        for ref in read_pin(dest, file_pin(dest / "bundle.json"))["shards"]:
+            root = (dest / ref["path"]).parent
+            for f, units in read_pin(dest, ref)["catalog"].items():
+                for n, record in units.items():
+                    for r in wire_roles(record):
+                        r["rel_path"] = str(root / r["file"])
+                    catalog.setdefault(f, {})[n] = record
+        return catalog
+
+    legacy = bundle(spec, "legacy")
+    assert "ldlq_sigma" not in legacy
+    wire.wire_shard(spec | dict(shards=legacy["shards"]), tmp_path, tmp_path / "legacy-wires", device="cpu")
+    prior = catalog_of(tmp_path / "legacy-wires")
+    damped = spec | dict(plan_inputs=put("damped-plan", read_pin(tmp_path, spec["plan_inputs"]) | dict(ldlq_sigma={"dense": 0.05})))
+    job = bundle(damped, "damped")
+    assert job["ldlq_sigma"] == {"dense": 0.05}
+    ref = write(tmp_path, "prior.json", codec.encoded(dict(catalog=prior) |
+                {k: damped[k] for k in ("plan_inputs", "source_files", "hessian_reference")}))
+    encode.reset_mock()
+    dest = tmp_path / "damped-wires"
+    wire.wire_shard(damped | dict(shards=job["shards"], ldlq_sigma=job["ldlq_sigma"], prior_catalog=ref), tmp_path, dest,
+                    device="cpu")
+    # Encoded again: the split dense source (two slices) and the whole one. Copied: the routed expert.
+    assert sum(len(call.args[0]) for call in encode.call_args_list) == 3
+    reused = catalog_of(dest)
+    for n, (f,) in selected.items():
+        for old, new in zip(wire_roles(prior[f][n]), wire_roles(reused[f][n]), strict=True):
+            sigma = new["identity"]["calibration"]["settings"]["ldlq_sigma"]
+            assert old["identity"]["calibration"]["settings"]["ldlq_sigma"] == 1.0
+            if n == expert:
+                assert sigma == 1.0 and (new["weight_wire_key"], new["blob_sha256"]) == (old["weight_wire_key"], old["blob_sha256"])
+            else:
+                assert sigma == 0.05 and new["weight_wire_key"] != old["weight_wire_key"]
+
+
 def test_b2_splits_only_rank_local_scales_on_a_shared_input():
     from prismaquant.pact_campaign_probe import measure_b2
 

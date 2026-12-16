@@ -4,7 +4,7 @@ from dataclasses import asdict
 from fnmatch import fnmatchcase
 from functools import lru_cache
 from itertools import chain, groupby
-from math import prod
+from math import isfinite, prod
 from os.path import commonprefix
 from pathlib import Path
 import re
@@ -523,6 +523,42 @@ def wire_scale_policy(plan, *requests):
     return policy
 
 
+#: LDLQ damping by wire topology (exl3-vs-tessera part 3a): dense layers gain at 0.05, routed experts keep 1.0.
+RECOMMENDED_LDLQ_SIGMA = {"dense": 0.05, "routed_moe": 1.0}
+
+
+def wire_damping_policy(plan, *requests):
+    """Read the per-topology LDLQ sigma from the plan. Requests can echo the planned value. Absent means Tessera's default."""
+    def normal(value):
+        if value == "role_aware":
+            return dict(RECOMMENDED_LDLQ_SIGMA)
+        require(isinstance(value, dict) and value and value.keys() <= RECOMMENDED_LDLQ_SIGMA.keys()
+                and all(type(v) in (int, float) and isfinite(v) and v > 0 for v in value.values()),
+                "ldlq_sigma must be role_aware or a positive sigma per dense and routed_moe")
+        return {k: float(v) for k, v in value.items()}
+
+    policy = normal(plan["ldlq_sigma"]) if "ldlq_sigma" in plan else {}
+    for request in requests:
+        if "ldlq_sigma" in request:
+            require(policy and normal(request["ldlq_sigma"]) == policy, "ldlq_sigma differs from plan_inputs")
+    return policy
+
+
+def export_ldlq_sigma(plan):
+    """The ``--ldlq-sigma`` for the pinned exporter, or None for its default. The exporter rebuilds every cached
+    unit's identity with one sigma, so a plan whose dense and routed wires use different sigmas cannot export."""
+    damping = wire_damping_policy(plan)
+    if not damping:
+        return None
+    from tessera.activation_source import DEFAULT_LDLQ_SIGMA
+
+    routed = plan["stacks"] or (plan.get("mtp_plan") or {}).get("stacks")
+    sigmas = {damping.get(kind, DEFAULT_LDLQ_SIGMA) for kind in ("dense", *(("routed_moe",) if routed else ()))}
+    require(len(sigmas) == 1, "ldlq_sigma: the pinned Tessera exporter verifies all cached units with one "
+            f"--ldlq-sigma, and this plan's dense and routed wires use {sorted(sigmas)}")
+    return sigmas.pop()
+
+
 def build_campaign_plan(spec, base, output):
     plan, topology = campaign_plan_documents(spec, base)
     write(output, "topology.json", codec.encoded(topology))
@@ -869,6 +905,8 @@ def campaign_plan_documents(spec, base):
         ep = spec["expert_parallel"]
         require(type(ep) is int and ep > 0, "expert_parallel must be a positive integer")
         plan_extra["expert_parallel"] = ep
+    if damping := wire_damping_policy(spec):  # an absent key keeps the legacy plan digest
+        plan_extra["ldlq_sigma"] = damping
     # Stage 4 planning, the teacher worker and acceptance read a declared mode from plan_inputs.json.
     require(spec.get("teacher_reference_mode", TEACHER_REFERENCE_MODES[0]) in TEACHER_REFERENCE_MODES,
             "teacher_reference_mode must be resident_vllm or streamed_native")

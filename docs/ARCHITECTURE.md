@@ -26085,7 +26085,19 @@ The pinned runtime cells independently limit serving.
 The plan or price request maps `mixed_specs` to module names or zero-based plan indices.
 A `dense_mixed` spec names producer roles in order.
 For Qwen4 `in_proj_qkvz`, `member_wire_roles` groups q, k, and v under `in_proj_qkv` and z under `in_proj_z`.
-A `routed_mixed` spec selects `per_projection`, `per_expert`, or `expert_strata`.
+A `routed_mixed` spec selects `per_projection`, `per_expert`, `expert_strata`, or `tiered_dp` (#6457).
+`tiered_dp` (`pact_routed_tiered_dp.py`) gives each expert one rung from `tier_rungs` (default R512, R640, R768).
+It reads fit-only inputs: the receipt's fit routing histogram and the Stage 1 B2 loss of each expert at each tier.
+The planned mass is `(1 - prior_beta) * pf + prior_beta / E` (default `prior_beta` 0.15).
+`tier_mode="full"` uses each expert's conditional sensitivity `B2 / pf`. `"routing_only"` uses the layer median for all experts.
+An expert without fit mass uses the layer median sensitivity, never zero.
+An exact integer-slot DP spends exactly `E * target` q256 for each target, so the mean rate is the target.
+The default targets are the interior tiers and multiples of 32 q256 that the slots reach exactly, at most 16. `target_rungs` overrides them.
+Every tier must be at least `min_rung_q256` (default R512, the 2.0 bpw floor of the modcarry cold-tail study).
+`max_cold_p95_mult` drops a target when the 95th percentile of the cold half's error ratio exceeds it. The reference sensitivity is interpolated at the target.
+Each emitted tuple is a modeled `routed_class_additive_v1` option with exact resident and wire bytes.
+A scale class must hold every tier rung on gate/up and down. If no class does, composition refuses.
+The tiered fields are refused for the other granularities. Specs without them keep their digests.
 Gate and up share one rung and one weight scale group. Down can use a different rung.
 The optional suffix in `TESSERA_E2M1_K2_R512_S64` selects 64 columns per LUT scale.
 Put the suffix before the activation operator. E2M1x2 accepts 16, 32, 64, 128 or 256.
@@ -26132,6 +26144,7 @@ Stage 1 fits each source member in PACT v2 B2 units, one half of the Fisher quad
 The rate domain intersects the published WINDOW rule, activation operator, native layout, and the q256 grid at step 16.
 The grid spacing is 0.0625 payload bits per weight. The encoder and runtime gates decide eligibility for export and serving.
 `sparse_pact_anchors` includes both endpoints of the qualified grid. It probes R256, R384, R512, and R640 for the low-rate CHANNEL scale plane wherever the active cell admits them.
+BF16_K1 and E4M3_K1 also probe R640 and R896 (2.5 and 3.5 bpw), the fractional rungs of routed tiers (#6457).
 The routed E2M1 gate/up validator in the current pin refuses rates below R256.
 The register-direct FP8 T2 routed layout requires whole fragment rates.
 Each fitted surface stops at its outer measured anchors.
@@ -27277,7 +27290,19 @@ The catalog join compares the file pins. The exporter supplies the verified map 
 For both body and MTP, the canonical manifest, catalog and export spec must agree on the presence and SHA-256 of the map.
 A weighted export needs a producer that accepts that option. Tessera d4041da91 also refuses weighted dense row slices.
 
+A plan can set `ldlq_sigma` (#6457): `"role_aware"` gives dense wires 0.05 and routed expert wires 1.0 (part 3a study).
+An explicit map can name `dense`, `routed_moe` or both, each a positive sigma. An unnamed topology uses Tessera's default (1.0).
+The wire producer opens one activation source for each sigma and encodes each module with the sigma of its topology.
+The sigma is part of each wire's input identity. A prior catalog wire is copied only when its sigma is the same.
+Wire jobs echo the planned map. Every join and Stage 1 refuses a request with a different map.
+A plan without the key keeps its digest and Tessera's default sigma.
+Export-arm passes the plan's one sigma to the exporter as `--ldlq-sigma`. The pinned exporter verifies every cached unit
+with one sigma, so export-arm (and with it Stage 2) refuses a plan whose dense and routed wires use different sigmas.
+`"role_aware"` therefore exports only a plan without routed stacks. On a MoE plan it reaches wires and Stage 1 B2 only.
+
 Stage 0 accepts `moe_hessian_eps` as a convex blend fraction in [0, 1].
+`"default"`, or `moe_hessian_mode="routing_weighted_gate_up"` without a fraction, selects `DEFAULT_MOE_HESSIAN_EPS` = 0.10 (#6457).
+The part 4 study found that 0.01 overfits bursty experts on 131K packed tokens. Specs without either key keep the shared Gram.
 It passes packed gate/up input rows and their authenticated router weights to Tessera's `stream_layer`.
 The shared term includes every layer token. An expert with zero routed mass receives the shared mean.
 MTP uses its own teacher-forced draft activations and router weights for the same calculation.
@@ -27291,6 +27316,7 @@ The guard includes the writer window, replay buffers and pending teacher prefetc
 On CUDA, Stage 0 releases unused allocator blocks before admission and after routed replay.
 The receipt records the chunk size, passes, zero-mass experts and peak bytes.
 Wire jobs must name the same blend fraction. Specs without it retain their original Gram capture.
+Joins and Stage 1 compare the resolved policy, so `"default"` and 0.1 agree and a legacy draw keeps its digest.
 
 Generate disjoint trace pairs via `python3 -m prismaquant.on_policy_traces generate`.
 The matched checkpoint profile can declare a `prompt_encoder` (#6379).
@@ -27302,6 +27328,12 @@ The server receives token IDs. The generator refuses the chat endpoint before it
 Other profiles keep the Hugging Face chat template and the same tokenizer identity.
 The chat and completions backends accept `--concurrency N` for both splits. Each window holds at most N requests.
 The generator seeds each request by prompt index and consumes answers in that order until the token rows are full.
+`--packing unpacked` (#6457) keeps one coherent sequence per row: the first `seq_len` tokens of one prompt and its completion.
+It skips a sequence that is shorter than `seq_len`, has no prompt or completion target in the row, or repeats the tokenizer's BOS after position 0.
+After `max(rows * 8, rows + 32)` samples without full rows it refuses. The manifest records `packing`, `max_sequences_per_row`, `skipped_short_sequences` and, with a BOS token, `bos_token_id` and `max_bos_per_row`.
+`bind_ids` checks the BOS bound and that each row's mask is one prompt then one completion. `require_unpacked_4k_trace` refuses fewer than 4096 tokens per row or 524,288 tokens.
+`--preset unpacked-4k` sets unpacked rows of 4096 tokens, 524,288 tokens and 4096 new tokens. Explicit flags can raise but not lower these values.
+Packed traces keep their manifest schema.
 With deterministic responses per seed, all published files match a sequential run. The default is 1. The local HF backend requires 1.
 The fit Hessian reference binds both verified manifest digests. A calibration file cannot introduce its own digests.
 Route capture checks both token files for an on-policy gate. Set `route_gate_population="standard_text"` on capture and its consumers to use a separate text gate with on-policy fit data.
