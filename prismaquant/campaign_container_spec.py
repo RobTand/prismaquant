@@ -19,7 +19,7 @@ import stat
 
 
 PACT_HOST_STAGES = frozenset(("wire-embedding", "export-arm"))
-PACT_PRODUCER_STAGES = PACT_HOST_STAGES | {"capture-hessians", "capture-mtp-hessians", "stage1", "wire-shard", "wire-mtp"}
+PACT_PRODUCER_STAGES = PACT_HOST_STAGES | {"capture-routes", "capture-hessians", "capture-mtp-hessians", "stage1", "wire-shard", "wire-mtp"}
 PACT_SERVING_STAGES = frozenset(("stage2", "stage4"))
 PACT_CAPTURE_STAGES = frozenset(("capture-routes", "capture-hessians", "capture-mtp-hessians", "stage1"))
 PACT_CONTAINER_STAGES = PACT_CAPTURE_STAGES | PACT_PRODUCER_STAGES | PACT_SERVING_STAGES
@@ -419,11 +419,9 @@ def validate_pact_mounts(spec, stage, mounts, checkout, *, staged_built_dir=None
     image = spec["container"]["image"]
     if not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image):
         raise RuntimeError("PACT container image must have a digest")
-    expected = None
-    if stage != "capture-routes":
-        expected = pinned_tessera_mount(checkout, stage)
-        if expected not in spec["container"].get("mounts", []) or mounts.count(expected) != 1:
-            raise RuntimeError("missing read-only pinned Tessera mount")
+    expected = pinned_tessera_mount(checkout, stage)
+    if expected not in spec["container"].get("mounts", []) or mounts.count(expected) != 1:
+        raise RuntimeError("missing read-only pinned Tessera mount")
     expected_cached = None
     if "tessera_cached_producer" in spec:
         if stage != "export-arm":

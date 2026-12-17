@@ -26595,8 +26595,8 @@ The launcher reads each granted CPU's L3 cache group from sysfs and refuses a gr
 Podman uses the complete admitted CPU set. The launcher records the set and the shared L3 group.
 Each row declares the PACT stage and mounts the checkout read-only at `/workspace`.
 The launcher checks the stage command and its two path operands. It checks the checkout against the commit that Flux admitted.
-All capture stages use the capture image with strict FLA caching. `capture-routes` uses `PYTHONPATH=/workspace`.
-The Hessian captures, `stage1`, `wire-shard`, `wire-mtp`, `wire-embedding` and `export-arm` containers mount the pinned producer source read-only at `/tessera-producer`.
+All capture stages use the capture image with strict FLA caching.
+`capture-routes`, the Hessian captures, `stage1`, `wire-shard`, `wire-mtp`, `wire-embedding` and `export-arm` containers mount the pinned producer source read-only at `/tessera-producer`.
 The launcher checks the full tree against the provisioned manifest and verifies the contract digest. The provisioner uses the same full tree check, including bytecode files.
 It sets `PYTHONPATH=/workspace:/tessera-producer` for these jobs.
 Stage 2 and Stage 4 mount the pinned contract file read-only at `/run/prismaquant/tessera_runtime_contract.json`.

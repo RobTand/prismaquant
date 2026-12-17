@@ -642,10 +642,10 @@ def _window_source(value):
     if value is None:
         return WINDOW_SOURCE_GAUSSIAN
     require(type(value) is str, "window_source must be a string")
-    import tessera.encode as encode
+    import tessera.grammar as grammar
     from tessera.errors import GrammarError
 
-    validate = getattr(encode, "validate_window_source", None)
+    validate = getattr(grammar, "validate_window_source", None)
     if callable(validate):
         try:
             return validate(value, allow_auto=True)

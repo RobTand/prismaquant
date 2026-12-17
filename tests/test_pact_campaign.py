@@ -3489,14 +3489,32 @@ def test_solver_and_native_capture_specs_require_the_sparks(tmp_path, campaign_c
         assert "#5489" in row["placement_reason"]
         argv = row["argv"]
         if stage == "capture-routes":
+            from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
+            from tests.container_admission import ADMISSION
+            from tools.tessera_campaign_container import podman_command
+
             checkout, commit = campaign_checkout
             assert argv[:4] == ["python3", "-m", "tools.tessera_campaign_container", "--spec"]
             launch = campaign_json(argv[4].encode())
             assert launch["checkout_mount"] == dict(source=str(checkout), target="/workspace", readonly=True, commit=commit)
-            assert launch["env"]["PYTHONPATH"] == "/workspace" and argv[5] == "--"
+            assert launch["env"]["PYTHONPATH"] == "/workspace:/tessera-producer" and argv[5] == "--"
             assert launch["env"]["FLA_CACHE_MODE"] == "strict"
             assert "FLA_CONFIG_DIR" not in launch["env"]
-            assert all(m["target"] != "/tessera-producer" for m in launch["container"]["mounts"])
+            expected_mount = dict(
+                source=str(tmp_path / "pins" / load_tessera_serving_runtime_pin().producer_commit / "src"),
+                target="/tessera-producer", readonly=True,
+            )
+            assert launch["container"]["mounts"].count(expected_mount) == 1
+            admitted = ADMISSION | {"source": {"checkout": str(checkout), "commit": commit}}
+            podman = podman_command(launch, argv[6:], cwd=str(checkout), image_id="sha256:" + "a" * 64,
+                                    admission=admitted, cidfile=tmp_path / "cid")
+            assert f"type=bind,src={expected_mount['source']},dst=/tessera-producer,readonly" in podman
+            assert "PYTHONPATH=/workspace:/tessera-producer" in podman
+            stripped = launch | {"container": launch["container"] | {
+                "mounts": [m for m in launch["container"]["mounts"] if m["target"] != "/tessera-producer"]}}
+            with pytest.raises(RuntimeError, match="missing read-only pinned Tessera mount"):
+                podman_command(stripped, argv[6:], cwd=str(checkout), image_id="sha256:" + "a" * 64,
+                               admission=admitted, cidfile=tmp_path / "cid")
             argv = argv[6:]
         else:
             assert row["gpus"] == 0
