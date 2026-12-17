@@ -23152,6 +23152,7 @@ pq_py_library(
         "//:prismaquant/pact_frontier_acquisition",
         "//:prismaquant/pact_release_schedule",
         "//:prismaquant/pact_stage2_affine",
+        "//:prismaquant/pact_v2_mixed_domain",
         "//:prismaquant/pact_wire_catalog",
         "//:prismaquant/tessera_allocator",
         "//:prismaquant/tessera_full_domain_acquisition",

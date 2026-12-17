@@ -278,7 +278,7 @@ def require_stored_blobs(binding, pins):
 
 
 def _verify_shared_blob(blob, pin, tables, error):
-    from tessera.container import SHARED_ALPHABET_SCHEMA_MINOR, parse_head
+    from tessera.container import SHARED_ALPHABET_SCHEMA_MINORS, parse_head
     from tessera.shared_alphabet import verify_table
     from tessera.unit_codec import window_table_bytes
 
@@ -286,7 +286,7 @@ def _verify_shared_blob(blob, pin, tables, error):
     head = parse_head(blob)
     manifest = head.manifest
     digest = manifest.shared_alphabet_sha256
-    require(head.schema_minor == SHARED_ALPHABET_SCHEMA_MINOR and digest is not None
+    require(head.schema_minor in SHARED_ALPHABET_SCHEMA_MINORS and digest is not None
             and digest.hex() == pin["shared_alphabet_sha256"]
             and head.region_bytes == max(t.exact_bytes for t in manifest.terminals)
             and head.region_offset + head.region_bytes == len(blob) == pin["stored_blob_bytes"]

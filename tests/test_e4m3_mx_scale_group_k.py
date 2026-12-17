@@ -76,7 +76,10 @@ def test_exact_fp8_prices_and_identity(k, bits, size):
     assert get_format(fmt).bits_for_shape(shape) == 8 * account.total_bytes
     assert lookup_bytes(fmt, shape, 1)[0] - lookup_bytes(BASE, shape, 1)[0] == size - 1024
     q = ScaleRung(1024, k)
-    assert _dense_window_bytes(dense(FP8, 2), [q, 1024]) - _dense_window_bytes(dense(FP8, 2), [1024]*2) == size - 1024
+    # Tessera C8: an MX module also drops the CHANNEL route's row-scale buffer, and one module keeps one plane.
+    assert _dense_window_bytes(dense(FP8, 2), [q, q]) - _dense_window_bytes(dense(FP8, 2), [1024]*2) == 2 * (size - 2048)
+    with pytest.raises(ValueError, match="scale_group_k"):
+        _dense_window_bytes(dense(FP8, 2), [q, 1024])
     for contract, library in ((DYNAMIC, "e4m3mma"), (ops.FP8_T2, REGDIRECT_LIBRARY)):
         storage = RoutedStorage(FP8, contract, "sm_121", library, 256, 256, (("a"*64,)*3,)*2)
         channel, metadata = storage.parts([(1024, 1024)]*2)
@@ -288,13 +291,14 @@ def test_heterogeneous_mx_classes(tmp_path, monkeypatch):
     from tessera import expert_classes
 
     ks = [32]*3 + [128]*3
+    monkeypatch.setattr(ops, "e2m1_per_class_scale_group_k_supported", lambda: False)  # a producer before C6
     with pytest.raises(ValueError, match="mixed scale_group_k"):
         routed_profiles(FP8, MEMBERS, 256, [1024]*6, scale_groups=ks)
     build = expert_classes.build_expert_metadata
     def metadata(rates, *, scale_group_k=None):
         if scale_group_k:
             assert scale_group_k == dict(w13=[[32, 32], [128, 128]], w2=[[32], [128]])
-        return build(rates)
+        return build(rates, scale_group_k=scale_group_k)  # The pinned producer splits classes by width (C6).
     monkeypatch.setattr(ops, "e2m1_per_class_scale_group_k_supported", lambda: True)
     monkeypatch.setattr(expert_classes, "build_expert_metadata", metadata)
     profiles = routed_profiles(FP8, MEMBERS, 256, [1024]*6, scale_groups=ks)

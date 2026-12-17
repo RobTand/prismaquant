@@ -199,6 +199,7 @@ def test_routed_export_scale_groups(tmp_path, monkeypatch):
     module = "model.layers.0.mlp.experts"
     members = [f"{module}.{e}.{p}_proj" for e in range(2) for p in ("gate", "up", "down")]
     choices = {m: FP4 + "_R512_S" + ("256" if i < 3 else "16") for i,m in enumerate(members)}
+    monkeypatch.setattr("prismaquant.activation_operators.e2m1_per_class_scale_group_k_supported", lambda: False)
     with pytest.raises(ValueError, match="mixed scale_group_k"):
         do_export(tmp_path / "legacy", module, choices, routed=True)
     monkeypatch.setattr("prismaquant.activation_operators.e2m1_per_class_scale_group_k_supported", lambda: True)

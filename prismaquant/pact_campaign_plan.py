@@ -1266,13 +1266,13 @@ def export_plan(spec, base, output):
         except ValueError:
             checked = entries | {name: {k: v for k, v in entries[name].items()
                                         if k not in ("scale_group_k", "unit_scale_group_k")} for name in mx}
-    # Contract v89 cannot spell a lookup placement (Tessera C10). Validate all other fields on that pin.
+    # Tessera d5fab080 cannot spell a lookup placement (C10). Validate all other fields on such a producer.
     if placed := [name for name, item in entries.items() if isinstance(item, dict) and "placement" in item]:
         try:
             validate_serving_plan({"model.embed_tokens.weight": dict(passthrough="BF16", placement="host_pinned")})
         except ValueError:
             checked = checked | dict.fromkeys(placed, "BF16")
-    # Only the input embedding takes an MCW1 body (WIRE.md D6). Contract v89 cannot spell it (Tessera C11).
+    # Only the input embedding takes an MCW1 body (WIRE.md D6). Tessera d5fab080 cannot spell it (C11).
     lookup = [name for name, item in entries.items() if isinstance(item, dict) and item.get("body") == "MCW1"]
     require(lookup in ([], [(emb or {}).get("tensor")]), "only the input embedding may take an MCW1 body")
     if lookup:

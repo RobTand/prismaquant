@@ -2969,7 +2969,7 @@ def test_stage2_measure_arm_threads_mounted_contract_without_export_serving_head
 
 def test_qwen4_mtp_shared_vocab_and_ast_probes(tmp_path, monkeypatch):
     from prismaquant.pact_campaign_roles import (
-        _parse_embedding_cached_export_source, _parse_mtp_export_architectures_source,
+        _parse_embedding_cached_export_source,
         _parse_qwen4_mtp_vocab_source, _parse_qwen4_mtp_wires_source, _parse_selective_embedding_owners_source,
         _selective_embedding_owners, censused_embedding_owner, qwen4_mtp_shares_vocab,
         tessera_supports_embedding_cached_export, tessera_supports_mtp_export,
@@ -2977,7 +2977,7 @@ def test_qwen4_mtp_shared_vocab_and_ast_probes(tmp_path, monkeypatch):
     )
     from prismaquant.pact_checkpoint_catalog import mtp_head_error
 
-    # Exercise all 5 real AST source parsers on negative (pre-feature) and positive (post-feature) source snippets.
+    # Exercise all 4 real AST source parsers on negative (pre-feature) and positive (post-feature) source snippets.
     assert not _parse_qwen4_mtp_vocab_source("x = 1")
     assert _parse_qwen4_mtp_vocab_source("_QWEN4_DRAFT_ARCHITECTURE = 'Qwen4ExpMTP'\nclass _Qwen4DraftLoad: pass\n")
     assert not _parse_qwen4_mtp_wires_source("def _qwen4_mtp_lookup(self, p): return None\n")
@@ -2987,10 +2987,6 @@ def test_qwen4_mtp_shared_vocab_and_ast_probes(tmp_path, monkeypatch):
     assert _parse_selective_embedding_owners_source(
         "SELECTIVE_EMBEDDING_OWNERS = {'Qwen4MoeForConditionalGeneration': 'language_model.model.embed_tokens'}\n"
     ) == {"Qwen4MoeForConditionalGeneration": "language_model.model.embed_tokens"}
-    assert _parse_mtp_export_architectures_source("MTP_DRAFT_ARCHITECTURES = {'A': 'B'}\n") == {}
-    assert _parse_mtp_export_architectures_source(
-        "MTP_DRAFT_ARCHITECTURES = {'Qwen4MoeForConditionalGeneration': 'Qwen4ExpMTP'}\ndef selected_mtp(n, s): return False\n"
-    ) == {"Qwen4MoeForConditionalGeneration": "Qwen4ExpMTP"}
     old_exp = "def _m(): raise SystemExit('embedding_gather does not support --partition, --cached-units')\n"
     new_exp = ("def _m():\n"
                "    a = 'tied_vocab does not support --partition, --cached-units'\n"
@@ -3550,6 +3546,29 @@ def _minor9_export(root, swap=False):
     return manifest, dict(shared_alphabets=record, stored_blobs={cached: pin})
 
 
+@pytest.mark.parametrize("fmt,options,minor", [
+    (FORMATS[2], {}, 9), (FORMATS[0], dict(scale_grid="po2"), 10), (FORMATS[2], dict(window_source="student_t5"), 11),
+])
+def test_stored_blob_verifies_every_shared_alphabet_minor(fmt, options, minor):
+    """Minors 10 (scale grid) and 11 (non-Gaussian table) resolve the table length through the module's grid memo."""
+    from tessera.container import parse_head
+    from tessera.errors import TesseraError
+    from prismaquant.pact_checkpoint_files import TableUse, _verify_shared_blob
+    from tests.pact_shared_fixtures import shared_unit
+
+    _, stored, key, table = shared_unit(fmt, **options)
+    pin = dict(stored_blob_bytes=len(stored), stored_blob_sha256=bytes_sha256hex(stored), shared_alphabet_sha256=key)
+    tables = TableUse({key: table})
+    assert parse_head(stored).schema_minor == minor
+    _verify_shared_blob(stored, pin, tables, "bad blob")
+    assert tables.used == {key} and tables.grids["__window_grid"]
+    with pytest.raises(ValueError, match="bad blob"):
+        _verify_shared_blob(stored, pin | dict(stored_blob_bytes=len(stored) + 1), tables, "bad blob")
+    for other in (8, 12):  # Tessera reads no shared table below minor 9 and no minor above 11.
+        with pytest.raises(TesseraError):
+            _verify_shared_blob(stored[:10] + bytes([other]) + stored[11:], pin, tables, "bad blob")
+
+
 def _minor9_prices(root, degree, *, swap=False, legacy=False):
     """One CPU worker, two 32 by 256 units and at most two simulated ranks. Budget 1 GiB."""
     from safetensors.torch import save
@@ -4010,8 +4029,9 @@ def test_discrete_catalog_packages_a_host_pinned_lookup(tmp_path, monkeypatch, c
 
     owner, host = FIXED.removesuffix(".weight"), 2048 * 256 * 2
     spec = _make_campaign(tmp_path, monkeypatch, embed_format=[BF + "_R1024", BF + "_R1536", "BF16"], unified_memory=False)
-    # Contract v89 shares its digest with C10 but cannot serve a placement: the installed source refuses the package.
-    assert not roles.tessera_supports_embed_placement()
+    # The pinned producer has C10. Tessera d5fab080 has contract v89 but no C10, so its source refuses the package.
+    assert roles.tessera_supports_embed_placement()
+    monkeypatch.setattr(roles, "_tessera_embed_placement_capable", lambda: False)
     with pytest.raises(SystemExit, match="2"):
         _package(tmp_path, spec, name="v89")
     assert "cannot serve a declared embed_tokens placement" in capsys.readouterr().err
@@ -4178,8 +4198,9 @@ def test_declared_device_placement_is_gated_preserved_and_materialized(tmp_path,
         arm["binding"] = _replace(tmp_path, arm["binding"]["path"], binding)
         marked += 1
     assert marked >= 1
-    # v89 cannot serve explicit device placement (would auto-offload on discrete GPUs).
-    assert not roles.tessera_supports_embed_placement()
+    # A producer without C10 cannot serve explicit device placement (it would auto-offload on discrete GPUs).
+    assert roles.tessera_supports_embed_placement()
+    monkeypatch.setattr(roles, "_tessera_embed_placement_capable", lambda: False)
     with pytest.raises(SystemExit, match="2"):
         _package(tmp_path, spec, name="v89-device")
     assert "cannot serve a declared embed_tokens placement" in capsys.readouterr().err
@@ -4220,7 +4241,8 @@ def test_mcw1_catalog_packages_encoded_carries_and_v89_refuses(tmp_path, monkeyp
     exact = {fmt: lookup_bytes(fmt, shape, 1, carry_blob_bytes_by_rank=c) for fmt, c in carry.items()}
     assert all((exact[fmt] != plan["embedding"]["resident_bytes_by_rank"][fmt]) == has_variable_resident_bytes(fmt)
                for fmt in menu) and exact[small][0] < exact[large][0]
-    assert not roles.tessera_supports_mcw1_embedding()
+    assert roles.tessera_supports_mcw1_embedding()  # A producer without C11 refuses the package.
+    monkeypatch.setattr(roles, "_tessera_mcw1_embedding_capable", lambda: False)
     with pytest.raises(SystemExit, match="2"):
         _package(tmp_path, spec, name="v89")
     assert "cannot serve an MCW1 embed_tokens body" in capsys.readouterr().err

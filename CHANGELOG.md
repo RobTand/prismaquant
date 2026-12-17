@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Pin the Tessera producer and serving runtime to the v91 staging RC `fd7b0af2d198` (contract v89, 106 cells, #6479).
+  It adds 8 Qwen4 cells for image `593d0337` and requires the `tessera-wire-rs` engine, which Bazel now builds.
+
 ## 1.0.0 — 2026-12-14
 
 - Pin the Tessera producer and serving runtime to `tessera-quant` 1.89.0 at `d5fab08085aa` (#6370).

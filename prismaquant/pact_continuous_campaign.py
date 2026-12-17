@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from fractions import Fraction
-from functools import lru_cache
+from functools import lru_cache, partial
 from itertools import groupby
 from math import fsum, isclose
 
@@ -14,7 +14,7 @@ from .pact_continuous_surface import B2Curve, Choice, WireCatalog, plan_ondemand
 from .pact_frontier_acquisition import propose
 from .pact_release_schedule import measured_class_count, share_releases as share_releases
 from .pact_expert_classes import RoutedStorage, prepare_expert_partition
-from .pact_v2_mixed_domain import _dense_window_bytes, _scheme
+from .pact_v2_mixed_domain import _dense_window_bytes, _scale, _scheme
 
 
 def captured_rates(table, scope, op, platform, image, phase_sizes):
@@ -45,6 +45,15 @@ def uniform_geometry_rates(op, info, platform, degree, rank, rates):
         else:
             raise ValueError("affine latency needs the rank-local row count of each fused wire slice")
     return {q for q in rates if all(tessera_shape_legal(op.family, q, shape, structure="dense")[0] for shape in shapes)}
+
+
+def _dense_cohort_key(op, q, scale_group_k=None, *, siblings=True):
+    """Compatibility key for sibling rates in one fused dense module (FP8 run-pair + C8 scale plane)."""
+    pair = None
+    if siblings and op.family == "TESSERA_E4M3_K1":
+        lo, rem = divmod(q, 256)
+        pair = lo, lo + bool(rem)
+    return pair, _scale(op.family, op.rung(q, scale_group_k)) is None
 
 
 def _operator_menu(module, op, info, curves, storage, max_classes, resident_anchors, affine):
@@ -93,14 +102,11 @@ def _operator_menu(module, op, info, curves, storage, max_classes, resident_anch
                            for i,q in zip(triple,(a,a,b),strict=True)}
             return Choice(assignments, loss, size_bytes)
     else:
-        # The CUDA multi-role FP8 launch has one run-pair specialization.
-        # Each sibling may vary its mix within that pair.
-        def run_pair(q):
-            if op.family == "TESSERA_E4M3_K1" and len(curves) > 1:
-                lo, rem = divmod(q, 256)
-                return lo, lo + bool(rem)
-            return None
-        group_menus = [{key:tuple(values) for key, values in groupby(c.rates, key=run_pair)} for c in curves]
+        # CUDA multi-role FP8 shares one run-pair and Tessera C8 serves one scale plane per dense module.
+        def cohort(i, q):
+            return _dense_cohort_key(op, q, groups[i].get(q), siblings=len(curves) > 1)
+        group_menus = [{key: tuple(q for q in c.rates if cohort(i, q) == key) for key in map(partial(cohort, i), c.rates)}
+                       for i, c in enumerate(curves)]
         cohorts = [[menu[key] for menu in group_menus] for key in group_menus[0]
                    if all(key in menu for menu in group_menus)]
         # Keep the discrete Pareto frontier after adding each physical sibling.
@@ -550,8 +556,11 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
                     by_plane[routed_scale_class(family, candidate_scale_group_k(fmt))][u].append(fmt)
             block["relaxed_formats"].extend(d for d in by_plane.values() if all(d.values()))
         elif len(domain) > 1 and common:
-            # Each dense rung needs a uniform anchor that all members can execute.
-            block["relaxed_formats"].append(dict.fromkeys(domain, common))
+            # Each dense rung needs a uniform anchor that all members can execute, and siblings share one cohort.
+            by_cohort = defaultdict(list)
+            for fmt in common:
+                by_cohort[_dense_cohort_key(op, format_lane(fmt)[2], candidate_scale_group_k(fmt))].append(fmt)
+            block["relaxed_formats"].extend(dict.fromkeys(domain, fs) for fs in by_cohort.values() if len(fs) > 1)
     inventory = WireCatalog(catalog, directory, {(u, fam) for (n, fam, _), storage in storage_lanes.items()
                                                if storage.uses_tables for u in members[n]})
     for name, block in legal.items():

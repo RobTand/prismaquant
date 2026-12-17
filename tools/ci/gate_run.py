@@ -280,7 +280,7 @@ def run_plan(plan: dict, *, root: Path, output: Path, junit: Path,
         record['budget'] = {'status': 'pending', 'baseline_sha': plan.get('base_sha')}
         workers = worker_count(workers, affinity=affinity)
         record['workers'] = workers
-        cpu_env = dict(OMP_NUM_THREADS='1', MKL_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1',
+        cpu_env = dict(OMP_NUM_THREADS='1', RAYON_NUM_THREADS='1', MKL_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1',
                        NUMEXPR_NUM_THREADS='1', TORCHINDUCTOR_COMPILE_THREADS='1', MAX_JOBS='1',
                        CUDA_VISIBLE_DEVICES='', PYTEST_DISABLE_PLUGIN_AUTOLOAD='1',
                        PRISMAQUANT_DISABLE_RTN_COMPILE='1')

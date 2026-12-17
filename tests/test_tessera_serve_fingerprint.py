@@ -61,7 +61,7 @@ from prismaquant.tessera_serving_runtime_pin import (
     tessera_serving_runtime_pin_path,
 )
 
-#: Tessera d5fab080 (contract v89) ``native_libraries[tessera-wire-rs.so].sha256``, typed here from the contract.
+#: Tessera fd7b0af2 (contract v89) ``native_libraries[tessera-wire-rs.so].sha256``, typed here from the contract.
 WIRE_RS_SHA256 = {"aarch64": "03aa49847d8a7eec56695204d9516e6ef5c8a2792698ee4c0e30396fae8eb870",
                   "x86_64": "02d61b7a2d4083b98b0ca71bf293ecb516f13735ffda3e869c94b473781d2325"}
 

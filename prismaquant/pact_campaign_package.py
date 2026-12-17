@@ -607,7 +607,7 @@ def package_campaign(spec, base, output, *, shipcard=None):
             extra_fixed[mod, fmt] = f"mtp-frame-{i:03d}.safetensors"
     all_fixed = fixed | extra_fixed
     require(len(set((expected | all_fixed).values())) == len(expected) + len(all_fixed), "shard filename collision")
-    # Contract v89 shares its digest with Tessera C10 but ignores explicit placement on both host and device lookups.
+    # Tessera d5fab080 has contract v89 but no C10, so it ignores explicit placement on host and device lookups.
     require((not any(fmt == HOST_BF16_FORMAT for _, fmt in expected)
              and not (priced.get("unified_memory") is False and any(fmt == "BF16" for _, fmt in expected)))
             or tessera_supports_embed_placement(),

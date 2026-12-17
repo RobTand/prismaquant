@@ -1116,6 +1116,69 @@ def test_shared_table_incumbent_replays_six_bytes_and_keeps_unseeded_challenger(
     assert tight["certified"] and tight["incumbent"] == tight["dual_lower"] == tight["lower"] == 2
 
 
+@pytest.mark.parametrize("menu,pair_costs,expected_mixed,expected_b2", [
+    ((f"{FP8}_R1088", f"{FP8}_R1152_S128"), ((1., 3.), (3., 1.)), None, 4.),
+    ((f"{FP8}_R1088", f"{FP8}_R1152", f"{FP8}_R1216_S128"), ((1., 3., 5.), (3., 1., 0.)), (f"{FP8}_R1088", f"{FP8}_R1152"), 2.),
+    ((f"{FP8}_R1088_S128", f"{FP8}_R1152_S128", f"{FP8}_R1216"), ((1., 3., 5.), (3., 1., 0.)), (f"{FP8}_R1088_S128", f"{FP8}_R1152_S128"), 2.),
+])
+def test_dense_e4m3_cohorts_exclude_cross_plane_mix_in_both_planners(tmp_path, menu, pair_costs, expected_mixed, expected_b2):
+    from prismaquant.activation_operators import candidate_scale_group_k
+    from prismaquant.commingling_receipt import OperatorScope
+    from prismaquant.pact_campaign_io import role_digest
+    from prismaquant.pact_campaign_roles import format_lane
+    from prismaquant.pact_continuous_campaign import continuous_proposals
+    from prismaquant.pact_v2_mixed_domain import _dense_window_bytes
+
+    name, units = "model.layers.0.self_attn.qkv_proj", ("a", "b")
+    act = resolve_activation_contract(FP8)
+    launches = {"decode": ("kernel", "native_fused_window_dense_e4m3mma")}
+    ref = menu[0]
+    ref_q = format_lane(ref)[2]
+    op = OperatorScope(0, (name,), FP8, "dense", act, units, (512, 512), 512, (ref_q, ref_q), name, launches, act)
+    info = dict(member_order=units, format=ref, contract=act,
+                roles=[dict(tensor=u, rows=512, role=u) for u in units],
+                source_roles=[dict(tensor=u, rows=512, cols=512) for u in units])
+    operators, rows, captures, catalog, costs = {}, [], [], {}, {u: {} for u in units}
+    rates = set()
+    for idx, fmt in enumerate(menu):
+        q, k = format_lane(fmt)[2], candidate_scale_group_k(fmt)
+        rates.add(q)
+        key = f"{fmt}/{name}"
+        operators[key] = OperatorScope(0, (name,), FP8, "dense", act, units, (512, 512), 512, (q, q), name, launches, act)
+        rung = op.rung(q, k)
+        nbytes = _dense_window_bytes(op, [rung, rung])
+        rows.append(dict(operators=[dict(operator=key, module=name)], assignment=dict.fromkeys(units, fmt), resident_bytes=[nbytes]))
+        captures.append((nbytes, [(key, name, "weight")]))
+        catalog[fmt] = {}
+        for u, vec in zip(units, pair_costs, strict=True):
+            part = put_wire(tmp_path, f"{fmt}-{u}", f"{fmt}-{u}".encode())
+            catalog[fmt][u] = part
+            costs[u][fmt] = dict(b2=vec[idx], shape=[512, 512], wire_sha256=role_digest([part["blob_sha256"]]))
+    receipt = acquisition_receipt(operators, captures)
+    cap = max(r["resident_bytes"][0] for r in rows) * 2
+    base_req = dict(platform="sm_121", reference_formats={name: ref}, budgets=[dict(resident_bytes=cap)], max_classes=4)
+    serving = {f"{ref}/{name}": rates}
+    direct = continuous_proposals(base_req, {f"{ref}/{name}": info}, {name: units}, costs, receipt,
+                                  dict(fixed_resident=[0], blocks=[rows]), catalog, [],
+                                  serving_rates=serving, blob_directory=tmp_path)
+    direct_proposal, = direct["proposals"]
+    assert direct_proposal["b2_fit"] == pytest.approx(expected_b2)
+    if expected_mixed is None:
+        assert len(set(direct_proposal["assignment"].values())) == 1
+    else:
+        assert direct_proposal["assignment"] == dict(zip(units, expected_mixed))
+    adaptive = continuous_proposals(base_req | dict(adaptive=dict(candidate_formats={name: list(menu)})),
+                                    {f"{ref}/{name}": info}, {name: units}, costs, receipt,
+                                    dict(fixed_resident=[0], blocks=[rows]), catalog, [],
+                                    serving_rates=serving, blob_directory=tmp_path)["acquisition"]
+    release, = adaptive["releases"]
+    if expected_mixed is None:
+        assert release["certified"] and release["incumbent"] == pytest.approx(4.)
+        assert adaptive["missing_censuses"] == [] and adaptive["pending_profile_modules"] == []
+    else:
+        assert [r["assignment"] for r in adaptive["missing_censuses"]] == [dict(zip(units, expected_mixed))]
+
+
 def test_mixed_profile_request_uses_physical_member_floors():
     from prismaquant.pact_frontier_acquisition import propose
 

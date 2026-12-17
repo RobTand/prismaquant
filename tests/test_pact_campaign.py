@@ -227,7 +227,7 @@ def qkvz_roles():
             )]
 
 
-def test_qwen4_plan_serves_all_candidates_on_its_qualified_upgrade():
+def test_qwen4_plan_serves_bf16_and_dense_e4m3_on_its_qualified_upgrade():
     path = Path(__file__).resolve().parents[1] / "configs/pact/qwen4-35b-a3b.json"
     plan = campaign_json(path.read_bytes())
     pinned = plan["environment"]["serving"]["image"]
@@ -246,7 +246,7 @@ def test_qwen4_plan_serves_all_candidates_on_its_qualified_upgrade():
     qwen4 = {"architectures": [QWEN4_ARCH]}
     glm = "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a"
     unknown_image = image.split("@")[0] + "@sha256:" + "0" * 64
-    assert len(qualified_image(qwen4, image, pinned=pinned)) == 16
+    assert len(qualified_image(qwen4, image, pinned=pinned)) == 8
     with pytest.raises(ValueError, match="serving image differs from the construction census"):
         qualified_image(qwen4, pinned, pinned=pinned)
     with pytest.raises(ValueError, match="serving image differs from the construction census"):
@@ -255,6 +255,7 @@ def test_qwen4_plan_serves_all_candidates_on_its_qualified_upgrade():
         qualified_image(qwen4, unknown_image)
     snapshot = installed_runtime_snapshot()
     snapshot.require_exact_pin()
+    # The census image serves BF16 and dense E4M3. E2M1 and routed E4M3 have cells on 008bfe7b only.
     for structure, formats in plan["candidate_formats"].items():
         context = ServingContext(
             platform="sm_121", structure="dense" if structure == "lm_head" else structure, residency="resident",
@@ -262,6 +263,9 @@ def test_qwen4_plan_serves_all_candidates_on_its_qualified_upgrade():
             kernel_build="legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130")
         for fmt in formats:
             verdict = snapshot.native_rung_verdict(fmt, serving_context=context)
+            if fmt.startswith("TESSERA_E2M1_K2") or (structure == "routed_moe" and fmt.startswith("TESSERA_E4M3_K1")):
+                assert not verdict.admitted and not verdict.cells
+                continue
             assert verdict.admitted, verdict.reason
             assert sorted(cell.regime for cell in verdict.cells) == ["batch", "decode"]
             assert all(cell.qualification == "device_qualified" and cell.runtime_exact_image_only
@@ -298,7 +302,7 @@ def test_qwen4_image_binds_admitted_cells_and_construction_census():
     cell = next(c for c in admitted if c["structure"] == "dense"
                 and c["activation_contract"] == "e4m3_per_row_unfloored_t2")
     cell["runtime"]["kernel_build"] = "different-toolchain"
-    assert len(lane["cells"]) == 98
+    assert len(lane["cells"]) == 106
     with pytest.raises(ValueError, match="differs from the campaign plan"):
         qualified_image(qwen4, QWEN4_IMAGE, contract=contract, pinned=QWEN4_PLAN_IMAGE)
 
@@ -436,7 +440,7 @@ def test_legacy_construction_census_requires_one_kernel_build(absent):
     contract = campaign_json(installed_runtime_snapshot().raw)
     plan = {"architectures": ["Lfm2MoeForCausalLM"]}
     cells = qualified_image(plan, LFM_IMAGE, contract=contract)
-    assert len(cells) == 8 and len(contract["lane_eligibility"]["cells"]) == 98
+    assert len(cells) == 8 and len(contract["lane_eligibility"]["cells"]) == 106
     if absent:
         for cell in cells:
             del cell["runtime"]["kernel_build"]
@@ -462,7 +466,7 @@ def test_serving_image_upgrade_is_the_plan_runtime_with_other_tessera_code(chang
                                  image_id="94c90f57a60dd5070c728a0ceaec5ee69cb327a375abb3a06e9415064b585f33")
     cells = contract["lane_eligibility"]["cells"]
     new = [cell for cell in cells if cell["runtime"]["image"] == QWEN4_IMAGE]
-    assert len(new) == 16 and len(cells) == 98
+    assert len(new) == 8 and len(cells) == 106
     if change in ("vllm", "torch", "kernel_build"):  # one cell of the upgraded image was measured on another base
         new[0]["runtime"][change] += ".post1"
     elif change == "no_code":
@@ -484,7 +488,7 @@ def test_serving_image_upgrade_is_the_plan_runtime_with_other_tessera_code(chang
             require_plan_serving_image(plan, image, contract=contract)
         return
     admitted = require_plan_serving_image(plan, image, contract=contract)
-    assert len(admitted) == 16
+    assert len(admitted) == 8
     assert {cell["runtime"]["image"] for cell in admitted} == {QWEN4_IMAGE}
     assert serving_cell_code(admitted) == tuple(QWEN4_CODE.values())
     with pytest.raises(ValueError, match="construction census"):  # the census moved, so the plan image is not served again
@@ -619,7 +623,7 @@ def test_matched_cells_must_agree_on_code_and_resident_mode(change, refusal):
     from prismaquant.pact_campaign_io import serving_cell_code
 
     cells = qualified_image({"architectures": ["Qwen4MoeForConditionalGeneration"]}, QWEN4_IMAGE)
-    assert len(cells) == 16
+    assert len(cells) == 8
     assert serving_cell_code(cells) == tuple(QWEN4_CODE.values())
     with pytest.raises(ValueError, match=refusal):
         serving_cell_code([cells[0] | change, *cells[1:]])
@@ -932,7 +936,8 @@ def checkpoint_unit(checkpoint, index, key):
 def test_cached_qwen4_head_exports_the_selected_activation_over_one_wire(tmp_path, monkeypatch, put):
     from prismaquant.pact_campaign_offload import export_arm
 
-    formats = (STATIC_NVFP4, STATIC_NVFP4 + "@e2m1_group16_ue4m3_dynamic_t2")
+    # The census image serves E4M3 heads, not E2M1 ones.
+    formats = ("TESSERA_E4M3_K1_R1024", "TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2")
     spec = cached_head_input(tmp_path, monkeypatch, arch=QWEN4_ARCH, model_type="qwen4_moe",
                              image=QWEN4_IMAGE, formats=formats)
     catalog = read_pin(tmp_path, spec["catalog"])["catalog"]
@@ -951,10 +956,7 @@ def test_cached_qwen4_head_exports_the_selected_activation_over_one_wire(tmp_pat
         index = campaign_json((checkpoint / "model.safetensors.index.json").read_bytes())["weight_map"]
         key, = (k for k in index if k.endswith(".wire_bytes"))
         assert checkpoint_unit(checkpoint, index, key) == physical.read_bytes()
-        scales = [k for k in index if k.endswith(".trellis_input_global_scale")]
-        assert len(scales) == int(fmt == STATIC_NVFP4)
-        if scales:
-            assert load_file(checkpoint / index[scales[0]])[scales[0]].item() == 2.5
+        assert not [k for k in index if k.endswith(".trellis_input_global_scale")]
 
 
 def test_cached_legacy_glm_head_binds_the_image(tmp_path, monkeypatch, put):
@@ -1113,10 +1115,8 @@ def test_host_export_binds_the_serving_image_without_its_launcher(tmp_path, monk
     assert "export-arm" not in SPARK_STAGES
 
 
-@pytest.mark.parametrize(("rows", "cols", "nvfp4", "fp8"), [
-    (64, 128, False, True), (128, 129, False, False), (64, 256, True, True),
-])
-def test_qwen4_public_head_menu_checks_producer_shape(tmp_path, put, rows, cols, nvfp4, fp8):
+@pytest.mark.parametrize(("rows", "cols", "fp8"), [(64, 128, True), (128, 129, False), (64, 256, True)])
+def test_qwen4_public_head_menu_checks_producer_shape(tmp_path, put, rows, cols, fp8):
     from prismaquant.model_profiles import detect_profile
     from prismaquant.tessera_menu import tessera_output_head_formats
 
@@ -1128,7 +1128,7 @@ def test_qwen4_public_head_menu_checks_producer_shape(tmp_path, put, rows, cols,
     menu = tessera_output_head_formats(tmp_path, detect_profile(str(tmp_path), config=config), context)
     assert "TESSERA_BF16_K1_R1024" in menu
     assert STATIC_NVFP4 not in menu
-    assert ("TESSERA_E2M1_K2_R896@e2m1_group16_ue4m3_dynamic_t2" in menu) is nvfp4
+    assert "TESSERA_E2M1_K2_R896@e2m1_group16_ue4m3_dynamic_t2" not in menu  # The census image has no E2M1 cell.
     assert ("TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2" in menu) is fp8
     assert ("TESSERA_E4M3_K1_R1024" in menu) is fp8
 
@@ -1140,7 +1140,7 @@ def test_qwen4_public_head_menu_checks_producer_shape(tmp_path, put, rows, cols,
         "TESSERA_E4M3_K1_R1024",
         "TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2",
         "TESSERA_E4M3_K1_R1088@e4m3_per_row_unfloored_t2",
-        "TESSERA_BF16_K1_R1024", "TESSERA_E2M1_K2_R896@e2m1_group16_ue4m3_dynamic_t2",
+        "TESSERA_BF16_K1_R1024",
     ), id="qwen4-on-qwen4"),
     pytest.param("glm5_next", ["Glm5NextForConditionalGeneration"], GLM_IMAGE,
                  ("TESSERA_E4M3_K1_R1024",), id="glm-on-glm"),
@@ -2133,7 +2133,8 @@ def test_wire_request_can_only_echo_the_planned_scale_policy(key, value, overrid
 
 @pytest.mark.parametrize(("mode", "refusal"), [
     *((mode, None) for mode in ("selected", "fixed", "auto", "tp", "default_activation", "fixed_default_activation")),
-    *((mode, None) for mode in ("qwen_bf16", "qwen_fp8", "qwen_fp8_evidence", "qwen_nvfp4", "qwen_prefixed")),
+    *((mode, None) for mode in ("qwen_bf16", "qwen_fp8", "qwen_fp8_evidence", "qwen_prefixed")),
+    ("qwen_nvfp4", "no producer-supported head candidate"),  # The census image has no E2M1 cell.
     ("auto_tied", "must be untied"), ("unplaced", "needs TP column placement"),
     ("unsupported_tp", "TESSERA_BF16_K1_R1024: matched cells do not attest TP2"), ("padded_tp", "only unpadded"),
     ("tied", "must be untied"), ("live_tied", "shares the input embeddings"),
@@ -4517,15 +4518,14 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
     foreign_target = scenario.startswith("target_")
     family, route, activation, pair = (FP8, "TESSERA_FP8", "fp8_per_token_dynamic", REFUSED_DENSE_FP8) if head else (
         BF, "TESSERA_BF16", "bf16_unquantized", BF16_LAUNCH)
-    if routed:
-        family, route, activation = FP8, "TESSERA_FP8", "e4m3_per_row_unfloored_t2"
-        pair = ("tessera::routed_regdirect_classes", "native_routed_regdirect_e4m3_t2")
+    if routed:  # The census image serves routed BF16, not routed E4M3.
+        pair = ("tessera.routed_fused.FusedRoutedWindowMoE.__call__", "native_routed_window_classes_bf16")
         scope.update(structure="routed_moe", routing_trace_sha256="b"*64, routing_histogram={"0": 1})
     if scenario == "rung_structure":
         family, route, activation = FP8, "TESSERA_FP8", "e4m3_per_row_unfloored_t2"
         pair = ("tessera::fused_window_dense_t2", "native_fused_window_dense_e4m3mma_t2")
         scope["tessera_e4m3_decode_once"] = "unset"
-    rung = 1088 if scenario in ("rung_structure", "mislabeled_rung") else 1024
+    rung = {"rung_structure": 1088, "mislabeled_rung": 1152}.get(scenario, 1024)
     rows, cols, wire_bytes = 8, 8, 8
     if static:
         from prismaquant.pact_campaign_offload import export_arm
@@ -4987,7 +4987,8 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
         ("model.rotary_emb.inv_freq", f32, (10,), 40),
         ("model.layers.0.feed_forward.expert_bias", f32, (32,), 128),
         ("model.layers.0.ple.ngram_heads_offsets", torch.int64, (16,), 128),
-        ("model.layers.0.self_attn.o_proj.weight_scale_inv", f32, (1, 1), 4),
+        # Tessera G2 reads o_proj.weight_scale_inv as a companion of the BF16 o_proj.weight and refuses the pair.
+        ("model.layers.0.self_attn.k_proj.weight_scale_inv", f32, (1, 1), 4),
         ("model.embed_tokens.weight_scale", torch.bfloat16, (1,), 2),
         ("model.layers.0.mlp.experts.gate_up_proj_activation_scale", f32, (2,), 8),
         ("model.layers.0.mlp.experts.down_proj_activation_scale", f32, (2,), 8),
@@ -7760,7 +7761,7 @@ def test_wire_shard_serial_bytes_and_batch_schedule(wire_campaign, tmp_path, mon
     monkeypatch.setattr(type(sut), "for_unit", observe_plane)
     with sut.hessians:
         wire._encode_wire_shard(plan, spec, tmp_path, actual, "cpu", block, members, formats, sut)
-        assert sut.hessians.receipt()["loaded_entries"] == 2 * len(members)
+        assert sut.hessians.receipt()["loaded_entries"] == len(members)  # Tessera D3 reuses sealed factors.
     assert [r[:2] for r in roles] == [r[:2] for r in ranks]
     def catalog(root):
         return read_pin(root, campaign_json((root / "wire-shard.pin.json").read_bytes()))
@@ -7776,9 +7777,10 @@ def test_wire_shard_serial_bytes_and_batch_schedule(wire_campaign, tmp_path, mon
                for n in members}
     assert sorted(loads) == sorted(sources)
     assert len(opens) == (len(sources) if kind == "routed" else 1)
-    assert unit_reads == dict.fromkeys(members, 2)
+    assert unit_reads == dict.fromkeys(members, 1)
     assert len(set(plane_calls)) == len(plane_calls) == 2 * len(members)
-    assert len(factors) == len(members)
+    # Tessera D3 factors each Hessian once; the gate and up of one expert share their input Hessian.
+    assert len(factors) == len({m.removesuffix("gate_proj").removesuffix("up_proj") for m in members})
     assert any(len(names) > 1 for names, _, _ in batches) == (cap is None)
     assert len({width for _, shape, width in batches if shape == (32, 64)}) == 2
     if cap is not None:
@@ -10547,12 +10549,13 @@ def test_dynamic_embedding_menu_and_export(tmp_path, campaign_checkout, embeddin
         verify_lookup_storage(plan, assignment, [backing])
         with pytest.raises(ValueError, match="resident bytes"):
             verify_lookup_storage(plan, assignment, [dict(backing, byte_count=backing["byte_count"] + 1)])
-    # A discrete export spec selects the host lookup. Contract v89 cannot serve it; C10 fits it to the TP ranks.
+    # A discrete export spec selects the host lookup. A producer without C10 cannot serve it; C10 fits it to the TP ranks.
     import subprocess
     from prismaquant import pact_campaign_roles as roles
     host_arm = base | dict(assignment=put("assignment-host", {"lm_head": low, EMB: "BF16_HOST"}), unified_memory=False)
     export_plan(host_arm, tmp_path, tmp_path / "arm-host")
-    with pytest.raises(ValueError, match="cannot serve a declared embed_tokens placement"):
+    with monkeypatch.context() as patch, pytest.raises(ValueError, match="cannot serve a declared embed_tokens placement"):
+        patch.setattr(roles, "_tessera_embed_placement_capable", lambda: False)
         export_arm(host_arm, tmp_path, tmp_path / "arm-host")
     calls = []
 
@@ -11096,11 +11099,12 @@ def test_mcw1_resident_bytes_follow_the_wire_formula(monkeypatch):
         whole, = lookup_bytes(MCW1_K7, shape, 1, carry_blob_bytes_by_rank=[sum(carry)])
         assert whole == 11364 + sum(carry) and len(lookup_bytes(MCW1_K7, shape, tp, carry_blob_bytes_by_rank=carry)) == tp
     assert lookup_host_bytes(MCW1_K7, shape, 2) == [0, 0] and lookup_wire_bytes(MCW1_K7, shape, 100) > 100
-    # u32 word offsets: the carry payloads of all ranks reach 16 GiB - 4 B (Tessera D12 MCW1_MAX_CARRY_WORDS).
-    cap = lookup_bytes(MCW1_K7, shape, 4, carry_blob_bytes_by_rank=[4 * 0xFFFFFFFF, 0, 0, 0])
-    assert cap[0] == 3812 + 4 * 0xFFFFFFFF and cap[1:] == [3812, 3812, 0]
+    # Tessera C11 bounds each rank's carry payload by its rows: 32 rows of 256 columns hold at most 9344 B.
+    cap = lookup_bytes(MCW1_K7, shape, 4, carry_blob_bytes_by_rank=[9344, 0, 0, 0])
+    assert cap[0] == 3812 + 9344 and cap[1:] == [3812, 3812, 0]
     for fmt, carry, size in ((MCW1_K7, [2, 0, 0, 0], shape), (MCW1_K7, [0, 0, 0, 4], shape), (MCW1_K7, [-4, 0, 0, 0], shape),
-                             (MCW1_K7, [0, 0, 0], shape), (MCW1_K7, [4 * 0xFFFFFFFF + 4, 0, 0, 0], shape),
+                             (MCW1_K7, [0, 0, 0], shape), (MCW1_K7, [9348, 0, 0, 0], shape),
+                             (MCW1_K7, [4 * 0xFFFFFFFF + 4, 0, 0, 0], shape),
                              (MCW1_K7, [4 * 0xFFFFFFFF, 4, 0, 0], shape),
                              ("TESSERA_MCW1_K5_NC", [4, 0, 0, 0], shape), (MCW1_K7, None, [96, 100]),
                              ("TESSERA_MCW1_K8_3_S96_R896", None, shape), ("TESSERA_MCW1_K8_3_S100_NC", None, shape),
@@ -11401,8 +11405,9 @@ def test_mcw1_wire_embedding_binds_encoded_carries_and_v89_refuses(tmp_path, mon
     emb = _plan_embedding(dict(candidate_formats=dict(embedding=[MCW1_K7, MCW1_NC, band, "BF16"]), unified_memory=True),
                           config, {key: dict(dtype="BF16", shape=shape)}, [], 1)
     spec = embedding_inputs | dict(plan_inputs=put("mcw1-plan", plan | dict(embedding=emb, unified_memory=True)))
-    # The gate needs each D12 and C11 name that PrismaQuant calls; pinned v89 has none of them.
-    assert not roles.tessera_supports_mcw1_embedding() and ("unit_artifact.py",) not in roles.MCW1_BODY_SOURCES
+    # The gate needs each D12 and C11 name that PrismaQuant calls; the pin has them and Tessera d5fab080 has none.
+    assert roles.tessera_supports_mcw1_embedding() and ("unit_artifact.py",) not in roles.MCW1_BODY_SOURCES
+    monkeypatch.setattr(roles, "_tessera_mcw1_embedding_capable", lambda: False)
     c11 = {("mcw1.py",): "def encode_mcw1(w): pass\ndef decode_mcw1(b): pass",
            ("mcw1_wire.py",): "def parse_mcw1(b): pass\ndef mcw1_slice_resident_bytes(b, s, e): pass",
            ("mcw1_plan.py",): "B = 'MCW1'\ndef normalize_mcw1_entry(s, n): pass",
@@ -11440,8 +11445,8 @@ def test_mcw1_wire_embedding_binds_encoded_carries_and_v89_refuses(tmp_path, mon
     encoded = {MCW1_K7: [24], MCW1_NC: [0], band: [16]}
     calls, decoded = _mock_c11(monkeypatch, shape, encoded)
     assert roles.tessera_supports_mcw1_embedding()
-    with pytest.raises(ValueError, match="refuses its own MCW1 plan entry"):
-        export_plan(arm, tmp_path, tmp_path / "c11-v89-validator")
+    export_plan(arm, tmp_path, tmp_path / "c11-pinned-validator")  # The pinned validate_serving_plan accepts the entry.
+    assert json.loads((tmp_path / "c11-pinned-validator" / "plan.json").read_bytes())[key] == mcw1_plan_entry(MCW1_K7)
     seen, real = [], serving_plan.validate_serving_plan
 
     def c11_validate(entries):

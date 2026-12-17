@@ -14,7 +14,8 @@ uv="$scratch/$archive/uv"
 "$uv" venv --python 3.12 "$scratch/venv"
 export VIRTUAL_ENV="$scratch/venv" PATH="$scratch/venv/bin:$PATH"
 tessera=$(python tools/resolve_tessera_dev_pin.py)
-"$uv" pip install --no-deps "https://github.com/RobTand/tessera/archive/$tessera.tar.gz"
+curl -fsSL "https://github.com/RobTand/tessera/archive/$tessera.tar.gz" -o "$scratch/tessera.tar.gz"
+"$uv" pip install --no-deps "$scratch/tessera.tar.gz"
 "$uv" pip install torch --index-url https://download.pytorch.org/whl/cpu
 "$uv" pip install -c .github/ci-constraints.txt -e '.[test]' ninja
 if ! command -v cargo > /dev/null; then  # the Rust engines, as the hosted lane builds them
@@ -26,6 +27,11 @@ if ! command -v cargo > /dev/null; then  # the Rust engines, as the hosted lane 
   "$scratch/rustup-init" -y -q --no-modify-path --profile minimal --default-toolchain 1.88.0
 fi
 python tools/build_rust_engines.py
+# tessera.native_wire refuses CPU wire work without its engine (Tessera #3135); the archive bundles none.
+tar -xzf "$scratch/tessera.tar.gz" -C "$scratch"
+cargo build -q --release --locked --manifest-path "$scratch/tessera-$tessera/rust/crates/tessera-wire-rs/Cargo.toml"
+wire="$scratch/tessera-$tessera/rust/crates/tessera-wire-rs/target/release/libtessera_wire_rs.so"
+export TESSERA_WIRE_RS_BUILT="$wire" TESSERA_WIRE_RS_BUILT_SHA256="$(sha256sum "$wire" | cut -d' ' -f1)"
 exports=$(python -m prismaquant.rust_env --shell rust/target/engines.json)
 eval "$exports"
 printf '%s\n' "$2" > "$scratch/plan.json"

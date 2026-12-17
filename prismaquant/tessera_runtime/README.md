@@ -42,7 +42,17 @@ contain, which nobody else can re-derive.
 
 ## Current v89 pin
 
-The v2 pin selects Tessera 1.89.0 at `d5fab08085aa2551cfaa8a69d392cc5c262f7fb9` for production and serving.
+The v2 pin selects the Tessera 1.89.0 v91 staging RC at `fd7b0af2d198846d243c71414a763b6dd2ebd17e` for production and serving.
+No tag names this commit, so `version_is_release` is `false`.
+The contract SHA-256 is `30ffb63da2cd8daaf5a7c3484c09723061a8ffdea28c8be2d3fbaeb87707acef`.
+Contract v89 retains all 98 prior cells and adds 8 Qwen4 cells for `192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:593d0337c08e3e02af8967725bef192ce3da29e97a4f62eaddb4ce9625d370bc`
+(Tessera `83b282dd4abb`), which both Qwen4 construction censuses now select. They cover eager, resident TP1
+BF16 dense and routed and E4M3 dense T1 and T2 routes only. The `tessera_mcw1_gather_` extension row joins the pin.
+Tessera #3135 requires the `tessera-wire-rs` engine for CPU wire work; Bazel builds it from the pinned archive.
+
+## Previous v89 pin at d5fab080
+
+The v2 pin selected Tessera 1.89.0 at `d5fab08085aa2551cfaa8a69d392cc5c262f7fb9` for production and serving.
 The contract SHA-256 is `5884ee14d92bb99e795b2795fa428df68aa50be722a9f69efba2c80d727565f7`.
 Contract v89 retains all 82 prior cells and adds 16 Qwen4 cells for `192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:008bfe7b637722ea22255f2149c19755faee6a14bac58c1e2f9f9d9c1db8e61e`.
 The body and MTP draft construction censuses use this image with Tessera `46de4f36c438`.

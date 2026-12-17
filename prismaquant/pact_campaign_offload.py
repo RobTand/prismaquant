@@ -884,7 +884,7 @@ def export_arm(spec, base, output, *, cached_producer=None):
     unified = resolve_unified_memory((plan, spec))
     fmt = selected_format(emb, assignment, unified) if emb else None
     placement = embedding_placement(emb, fmt, unified) if emb else None
-    # Contract v89 shares its digest with Tessera C10 but serves no declared placement.
+    # Tessera d5fab080 has contract v89 but no C10, so it serves no declared placement.
     require(placement is None or tessera_supports_embed_placement(),
             "the pinned Tessera cannot serve a declared embed_tokens placement (Tessera C10)")
     require(not is_mcw1_format(fmt) or tessera_supports_mcw1_embedding(),

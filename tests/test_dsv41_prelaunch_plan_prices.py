@@ -22,7 +22,8 @@ def _kimi(root, extra=None):
     """Layer 0 is dense; layers 1 and 2 are routed. Every Linear is 256 x 256."""
     config = dict(model_type="kimi_k2", architectures=["DeepseekV3ForCausalLM"], num_hidden_layers=LAYERS,
                   num_nextn_predict_layers=0, first_k_dense_replace=1, hidden_size=256, vocab_size=256,
-                  moe_intermediate_size=256, n_routed_experts=EXPERTS, n_shared_experts=1)
+                  moe_intermediate_size=256, n_routed_experts=EXPERTS, n_shared_experts=1,
+                  quantization_config=dict(quant_method="fp8", fmt="e4m3", weight_block_size=[128, 128]))
     (root / "config.json").write_text(json.dumps(config))
     rows = {}
     for layer in range(LAYERS):

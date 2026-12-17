@@ -337,6 +337,12 @@ TESSERA_SOURCE_STATES = {
         "wire_recipes.py": "a45c3115906b750027127ca682fa260ba5d554d4a6dc7ec29c6ace99df87295d",
         "grammar.py": "87e5b33b8e8c11c5f3e2b97c5e5055ecef5d83dd6ec2ae248df4564b454891e4",
     },
+    "reader-pin-fd7b0af2": {
+        "commit": "fd7b0af2d198846d243c71414a763b6dd2ebd17e",
+        "export.py": "a57115e6fc1a7c2bb1c055c253d4db0e49727ced2e375a65141a571df0f94740",
+        "wire_recipes.py": "b890b696518ec289a40fb8a240d166e942ae3b90d64250286cf7bae0976d4575",
+        "grammar.py": "ef3c8ff706c045be27ea2015d1f56deee6cf96e8726019e11eb098c1b53c4058",
+    },
     "unpinned-working-checkout-a9eb572e": {
         "commit": "a9eb572e1b90b17f716562192910681e65430fba",
         "export.py":
@@ -370,6 +376,7 @@ TESSERA_GRAMMAR_DIGESTS = frozenset({
     "ba216df21824500f83cd347ec5da1c6eb112eaa67fd6bffc9c28d3121aebc0e8",
     "9bafb08dc651b8c7bef98e1f5a227b7d3995c00b86ea42f0860458bdc0c4b1d5",
     "87e5b33b8e8c11c5f3e2b97c5e5055ecef5d83dd6ec2ae248df4564b454891e4",
+    "ef3c8ff706c045be27ea2015d1f56deee6cf96e8726019e11eb098c1b53c4058",
 })
 
 #: The states whose ``export.py`` bytes produce the same wire for the two
@@ -389,7 +396,7 @@ TESSERA_EQUIVALENT_SOURCE_STATES = (
     "reader-pin-a5f3b232", "reader-pin-b40c93cb",
     "reader-pin-2dbac191", "reader-pin-fca4c6ce0", "reader-pin-8bf496ab",
     "reader-pin-ea05d50e", "reader-pin-d983ef2d", "reader-pin-47c9d81b", "reader-pin-4313b26b",
-    "reader-pin-d4cc5464", "reader-pin-23b4a4c1", "reader-pin-d5fab080",
+    "reader-pin-d4cc5464", "reader-pin-23b4a4c1", "reader-pin-d5fab080", "reader-pin-fd7b0af2",
 )
 
 
@@ -714,18 +721,20 @@ def live_pins() -> DomainPins:
 #: destination/name validation (e4f8cb92f), and export_serving.py adds #2977 (hout_diags partition options),
 #: #2905/#2959 cached embedding/blob prefetch, and #3003/#3004 export speedups.
 #: At d5fab08085aa (v89), export.py, wire_recipes.py and grammar.py match the bytes at 8c6fa26cd7fe.
+#: At fd7b0af2d198 (v89), grammar.py only adds the window_source names and validators. wire_recipes.py
+#: and export.py add the E4M3 MX wire only for an explicit scale_group_k or explicit scale_plane=MX with a valid group, so default recipes stay unchanged.
 FROZEN_PINS = DomainPins(
-    reader_dev_pin_commit="d5fab08085aa2551cfaa8a69d392cc5c262f7fb9",
+    reader_dev_pin_commit="fd7b0af2d198846d243c71414a763b6dd2ebd17e",
     reader_dev_pin_contract_sha256=(
-        "5884ee14d92bb99e795b2795fa428df68aa50be722a9f69efba2c80d727565f7"
+        "30ffb63da2cd8daaf5a7c3484c09723061a8ffdea28c8be2d3fbaeb87707acef"
     ),
-    serving_runtime_pinned_commit="d5fab08085aa2551cfaa8a69d392cc5c262f7fb9",
+    serving_runtime_pinned_commit="fd7b0af2d198846d243c71414a763b6dd2ebd17e",
     serving_runtime_pinned_version="1.89.0",
     serving_runtime_pinned_contract_sha256=(
-        "5884ee14d92bb99e795b2795fa428df68aa50be722a9f69efba2c80d727565f7"
+        "30ffb63da2cd8daaf5a7c3484c09723061a8ffdea28c8be2d3fbaeb87707acef"
     ),
     producer_installed_contract_sha256=(
-        "5884ee14d92bb99e795b2795fa428df68aa50be722a9f69efba2c80d727565f7"
+        "30ffb63da2cd8daaf5a7c3484c09723061a8ffdea28c8be2d3fbaeb87707acef"
     ),
 )
 

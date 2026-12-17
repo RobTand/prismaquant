@@ -145,3 +145,15 @@ rust_bins(
         ":pq_tessera_allocator_rs": "pq-tessera-allocator-rs",
     },
 )
+
+# Tessera's CPU wire engine (MODULE.bazel @tessera_src), which every test that encodes or decodes a wire
+# needs (tools/bazel/python.bzl); tools/bazel/runtime.py names it to tessera.native_wire.
+rust_bins(
+    name = "tessera_wire_rs_bin",
+    loader = "//:prismaquant/rust_env",
+    arch = select({
+        "@platforms//cpu:aarch64": "aarch64",
+        "@platforms//cpu:x86_64": "x86_64",
+    }),
+    crates = {"@tessera_src//:tessera_wire_rs": "tessera-wire-rs"},
+)

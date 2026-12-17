@@ -455,9 +455,11 @@ def _stack_mx_pricing(price, backend, contract, library):
     from tessera.metadata import TESSERA_FP8
 
     def stack(fields=None, groups=None, **options):
+        # Tessera C7 requires each layout to state its class width.
+        fields = fields or (groups and dict(scale_group_k=groups["w2"][0])) or {}
         layouts = [dict(rows=256, cols=256, rates=(4,) * 256, window_bits=14, expert=0,
                         group="w2" if proj == "down_proj" else "w13", projection=proj,
-                        table_sha256="a"*64, **(fields or {})) for proj in ("gate_proj", "up_proj", "down_proj")]
+                        table_sha256="a"*64, **fields) for proj in ("gate_proj", "up_proj", "down_proj")]
         span = dict(start=0, end=1, q256=_class_groups(1024, 1024))
         if groups:
             span["scale_group_k"] = groups
@@ -528,7 +530,7 @@ def routed_stack_price(price, family, contract, library, backend, profiles, meta
         if isinstance(q, ScaleRung):
             cut = rank_cut(part, tp, rank) if rank_cut else part
             overrides, change = _scale_price(family, q, cut["rows"], cut["cols"], fields if mode == "layout" else None)
-            part.update(overrides)
+            part.update(overrides, **({"scale_group_k": scale_of(q)} if mode == "classes" else {}))
             if mode is None:
                 delta += change
     native = family_for(get_tessera_family(family).payload_grid())
