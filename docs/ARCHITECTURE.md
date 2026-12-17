@@ -31194,9 +31194,9 @@ fallback:
   `pipeline.py`. `tests/test_tessera_core_boundary.py` (PQ #1534) freezes
   those sites and the private lane helpers other modules import. Since #6491
   it also freezes private and Layer 2 imports of the external `tessera`
-  package (§8.11). `tests/test_prismabuild_boundary.py` bans static and dynamic loads
-  of the retired execution package. `tests/test_prismabuild_ban.py` checks live
-  mechanism tokens and the current execution documentation. Frozen evidence
+  package (§8.11). `tests/test_prismabuild_ban.py` bans static and dynamic loads
+  of the retired execution package and checks live mechanism tokens and the
+  current execution documentation. Frozen evidence
   schemas remain readable offline through `recorded_cas_receipt`.
   `staged_lease` uses the immutable manifest resolver. `stage_a_produced_output`
   binds native launch declarations; `quality_prefill_flux` submits and collects
@@ -35580,8 +35580,9 @@ their lines leave the allowlist. A module that Tessera freezes later is one
 more name in the test.
 
 Rule 5 puts the PACT solvers `pact_exact_v2`, `pact_rco` and
-`pact_v2_schedule_builder` in `CORE`. They have no Tessera reference, and rule
-1 keeps it so.
+`pact_v2_schedule_builder` in `CORE`. All three have zero rule 1 findings, and
+rule 1 keeps it so (`pact_v2_schedule_builder` still calls `pact_v2_binder`,
+which is outside `CORE`).
 
 The gate scans `prismaquant/` only. `tools/pact_runtime_scales.py` imports one
 private Tessera name (`tessera.serving.nvfp4_moe_route._static_input_global`)

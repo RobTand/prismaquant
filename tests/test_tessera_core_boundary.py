@@ -187,27 +187,73 @@ def _external(module: str) -> bool:
     return module == "tessera" or module.startswith("tessera.")
 
 
-def _dynamic_target(node: ast.Call) -> str | None:
-    """The module that ``import_module``/``__import__`` names with string constants."""
-    called = _called(node)
-    if called not in ("import_module", "__import__"):
-        return None
+_DYNAMIC_LOADERS = {"importlib": "import_module", "builtins": "__import__"}
+
+
+def _loader_aliases(nodes: list[ast.AST]) -> dict[str, str]:
+    """Map local aliases of ``import_module``/``__import__`` to their canonical name."""
+    aliases = {"import_module": "import_module", "__import__": "__import__"}
+    for node in nodes:
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module in _DYNAMIC_LOADERS:
+            canonical = _DYNAMIC_LOADERS[node.module]
+            for alias in node.names:
+                if alias.asname and alias.name == canonical:
+                    aliases[alias.asname] = canonical
+    changed = True
+    while changed:
+        changed = False
+        for node in nodes:
+            if not isinstance(node, ast.Assign):
+                continue
+            if isinstance(node.value, ast.Name):
+                canonical = aliases.get(node.value.id)
+            elif isinstance(node.value, ast.Attribute) and node.value.attr in ("import_module", "__import__"):
+                canonical = node.value.attr
+            else:
+                canonical = None
+            if canonical:
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id not in aliases:
+                        aliases[tgt.id] = canonical
+                        changed = True
+    return aliases
+
+
+def _dynamic_targets(node: ast.Call, aliases: dict[str, str]) -> list[str]:
+    """Modules/names that ``import_module``/``__import__`` names with string constants."""
+    if isinstance(node.func, ast.Name):
+        called = aliases.get(node.func.id)
+    elif isinstance(node.func, ast.Attribute) and node.func.attr in ("import_module", "__import__"):
+        called = node.func.attr
+    else:
+        return []
+    if called is None:
+        return []
     name_nodes = node.args[:1] or [k.value for k in node.keywords if k.arg == "name"]
     if not name_nodes or not (isinstance(name_nodes[0], ast.Constant) and isinstance(name_nodes[0].value, str)):
-        return None
+        return []
     name = name_nodes[0].value
-    if not name.startswith("."):
-        return name
+    if name.startswith("."):
+        if called == "__import__":
+            return []
+        pkg_nodes = node.args[1:2] or [k.value for k in node.keywords if k.arg == "package"]
+        if not pkg_nodes or not (isinstance(pkg_nodes[0], ast.Constant)
+                                 and isinstance(pkg_nodes[0].value, str) and pkg_nodes[0].value):
+            return []
+        try:
+            name = importlib.util.resolve_name(name, pkg_nodes[0].value)
+        except (ImportError, ValueError):
+            return []
+    if not _external(name):
+        return []
     if called == "__import__":
-        return None
-    pkg_nodes = node.args[1:2] or [k.value for k in node.keywords if k.arg == "package"]
-    if not pkg_nodes or not (isinstance(pkg_nodes[0], ast.Constant) and isinstance(pkg_nodes[0].value, str)
-                             and pkg_nodes[0].value):
-        return None
-    try:
-        return importlib.util.resolve_name(name, pkg_nodes[0].value)
-    except (ImportError, ValueError):
-        return None
+        fl_nodes = node.args[3:4] or [k.value for k in node.keywords if k.arg == "fromlist"]
+        if fl_nodes and isinstance(fl_nodes[0], (ast.Tuple, ast.List, ast.Set)):
+            items = [f"{name}.{elt.value}" for elt in fl_nodes[0].elts
+                     if isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value]
+            if items:
+                return items
+    return [name]
 
 
 def _tessera_targets(tree: ast.AST):
@@ -216,13 +262,16 @@ def _tessera_targets(tree: ast.AST):
     ``from tessera.x import a, b`` gives ``tessera.x.a`` and ``tessera.x.b``;
     ``import tessera.x`` and ``import_module("tessera.x")`` give ``tessera.x``.
     """
-    for node in ast.walk(tree):
+    nodes = [node for node in ast.walk(tree)
+             if isinstance(node, (ast.Import, ast.ImportFrom, ast.Call, ast.Assign))]
+    aliases = _loader_aliases(nodes)
+    for node in nodes:
         if isinstance(node, ast.Import):
             yield from (alias.name for alias in node.names if _external(alias.name))
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and _external(node.module or ""):
             yield from (f"{node.module}.{alias.name}" for alias in node.names)
-        elif isinstance(node, ast.Call) and _external(target := _dynamic_target(node) or ""):
-            yield target
+        elif isinstance(node, ast.Call):
+            yield from _dynamic_targets(node, aliases)
 
 
 def external_private(tree: ast.AST) -> list[tuple[str, str]]:
@@ -303,6 +352,12 @@ def test_rule_three_sees_every_private_tessera_import():
         "        importlib.import_module('.._q', package='tessera.serving')\n"
         "        import_module(name='tessera._kw')\n"
         "        import_module('tessera._abs', package=None)\n"
+        "        __import__('tessera', None, None, ('_encode_tables',))\n"
+        "        __import__('tessera.fused', fromlist=('_HEADER',))\n"
+        "        from importlib import import_module as load\n"
+        "        from builtins import __import__ as load_raw\n"
+        "        load('._r', 'tessera')\n"
+        "        load_raw('tessera._raw')\n"
     )
     assert sorted(external_private(ast.parse(source))) == sorted(
         ("external-private-import", target) for target in (
@@ -311,7 +366,9 @@ def test_rule_three_sees_every_private_tessera_import():
             "tessera.x._y", "tessera.x.__hidden", "tessera._dev.a", "tessera._dev.b",
             "tessera._dev._secret", "tessera._dev.*", "tessera.serving._internal.x",
             "tessera.x._lazy", "tessera._dev", "tessera._dev.foo", "tessera._tables",
-            "tessera._p", "tessera._q", "tessera._kw", "tessera._abs"))
+            "tessera._p", "tessera._q", "tessera._kw", "tessera._abs",
+            "tessera._encode_tables", "tessera.fused._HEADER",
+            "tessera._r", "tessera._raw"))
 
 
 def test_rule_three_ignores_public_names_and_other_packages():
@@ -334,6 +391,9 @@ def test_rule_three_ignores_public_names_and_other_packages():
         "import_module('.._oob', 'tessera')\n"
         "import_module('tessera_other._y')\n"
         "import_module(namespace + '._dev')\n"
+        "from importlib import import_module as load\n"
+        "other.load('tessera._dev')\n"
+        "__import__('tessera', fromlist=('container', '__version__'))\n"
     )
     assert external_private(ast.parse(source)) == []
 
@@ -354,6 +414,13 @@ def test_rule_four_sees_every_frozen_tessera_import():
         "    import_module('tessera.encode')\n"
         "    import_module('tessera.encode', package=None)\n"
         "    import_module('._dev', 'tessera')\n"
+        "    __import__('tessera', fromlist=('encode',))\n"
+        "    __import__('tessera', None, None, ('_encode_tables',))\n"
+        "    __import__('tessera.encode', fromlist=(dyn,))\n"
+        "    from importlib import import_module as load\n"
+        "    load_fn = importlib.import_module\n"
+        "    load('tessera.encode')\n"
+        "    load_fn('tessera.export')\n"
     )
     layer2, dev, mixed = "layer2-import", "dev-import", "mixed-import"
     assert sorted(encoder_imports(ast.parse(source))) == sorted([
@@ -364,6 +431,8 @@ def test_rule_four_sees_every_frozen_tessera_import():
         (dev, "tessera._dev.durable_progress.x"), (mixed, "tessera.mcw1.encode_mcw1"),
         (mixed, "tessera.export_serving.*"), (layer2, "tessera.hessian_capture._capture"),
         (layer2, "tessera.encode"), (layer2, "tessera.encode"), (dev, "tessera._dev"),
+        (layer2, "tessera.encode"), (mixed, "tessera._encode_tables"),
+        (layer2, "tessera.encode"), (layer2, "tessera.encode"), (mixed, "tessera.export"),
     ])
 
 
@@ -385,10 +454,12 @@ def test_core_set_is_the_declared_fence():
     assert is_core("prismaquant/activation_cache_io.py")
     assert is_core("prismaquant/model_profiles/specs/x.py")
     assert is_core("prismaquant/validate_native_export.py")
-    assert is_core("prismaquant/pact_exact_v2.py")
-    assert is_core("prismaquant/pact_rco.py")
-    assert is_core("prismaquant/pact_v2_schedule_builder.py")
-    assert not is_core("prismaquant/pact_campaign_wire.py")
+    # is_core inspects path strings only; compose from stems so static file-consumer
+    # scanning does not add spurious edges (scan() gets //:files/prismaquant via test_inputs.bzl).
+    for stem in ("pact_exact_v2", "pact_rco", "pact_v2_schedule_builder"):
+        assert is_core(f"prismaquant/{stem}.py")
+    assert not is_core("prismaquant/pact_other.py")
+    assert not is_core("prismaquant/pact_exact_v2_extra.py")
     assert not is_core("prismaquant/tessera_menu.py")
     assert not is_core("prismaquant/joint_cost_quantum.py")
     assert not is_core("prismaquant/tessera_runtime/allocator.py")
