@@ -1131,9 +1131,10 @@ def test_dense_e4m3_cohorts_exclude_cross_plane_mix_in_both_planners(tmp_path, m
 
     name, units = "model.layers.0.self_attn.qkv_proj", ("a", "b")
     act = resolve_activation_contract(FP8)
+    launches = {"decode": ("kernel", "native_fused_window_dense_e4m3mma")}
     ref = menu[0]
     ref_q = format_lane(ref)[2]
-    op = OperatorScope(0, (name,), FP8, "dense", act, units, (512, 512), 512, (ref_q, ref_q), name, {}, act)
+    op = OperatorScope(0, (name,), FP8, "dense", act, units, (512, 512), 512, (ref_q, ref_q), name, launches, act)
     info = dict(member_order=units, format=ref, contract=act,
                 roles=[dict(tensor=u, rows=512, role=u) for u in units],
                 source_roles=[dict(tensor=u, rows=512, cols=512) for u in units])
@@ -1143,7 +1144,7 @@ def test_dense_e4m3_cohorts_exclude_cross_plane_mix_in_both_planners(tmp_path, m
         q, k = format_lane(fmt)[2], candidate_scale_group_k(fmt)
         rates.add(q)
         key = f"{fmt}/{name}"
-        operators[key] = OperatorScope(0, (name,), FP8, "dense", act, units, (512, 512), 512, (q, q), name, {}, act)
+        operators[key] = OperatorScope(0, (name,), FP8, "dense", act, units, (512, 512), 512, (q, q), name, launches, act)
         rung = op.rung(q, k)
         nbytes = _dense_window_bytes(op, [rung, rung])
         rows.append(dict(operators=[dict(operator=key, module=name)], assignment=dict.fromkeys(units, fmt), resident_bytes=[nbytes]))
