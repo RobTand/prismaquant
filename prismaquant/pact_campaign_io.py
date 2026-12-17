@@ -475,6 +475,17 @@ def campaign_experts(plan):
     return experts["implementation"], experts["sequence_batch"]
 
 
+def stage1_sequence_batch(plan, spec):
+    """The effective Stage 1 sequence batch: an optional override in ``1..campaign_experts(plan)[1]``."""
+    limit = campaign_experts(plan)[1]
+    if "sequence_batch" not in spec:
+        return limit
+    value = spec["sequence_batch"]
+    require(type(value) is int and 1 <= value <= limit,
+            f"invalid Stage 1 sequence_batch {value!r}: expected int in 1..{limit}")
+    return value
+
+
 #: A fit Hessian captured before its expert backend was bound ran eager, one sequence per forward.
 LEGACY_HESSIAN_EXPERTS = dict(experts_implementation="eager", sequence_batch=1)
 

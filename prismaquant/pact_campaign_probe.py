@@ -983,7 +983,7 @@ def _stage1(spec, base, output, device, lifetime):
     from .campaign_tier_store import hca_binder
     from .hardware_tiers import capability, planes, scratch_tiers
     from .pact_campaign_io import campaign_json
-    from .pact_campaign_io import campaign_experts
+    from .pact_campaign_io import stage1_sequence_batch
     from .joint_served_activation import bind_joint_served_quantizer, static_activation_contract_for
     from importlib.util import find_spec
     from tessera.alphabet import BF16_GRID
@@ -994,6 +994,8 @@ def _stage1(spec, base, output, device, lifetime):
 
     plan = read_pin(base, spec["plan_inputs"])
     measured_environment(plan, spec, "capture")
+    default_batch = stage1_sequence_batch(plan, {})
+    configured_batch = stage1_sequence_batch(plan, spec)
     topology = read_pin(base, spec["topology"])
     rosters = campaign_rosters(plan, topology, spec, "Stage 1", base)
     wires = []
@@ -1117,7 +1119,7 @@ def _stage1(spec, base, output, device, lifetime):
     # One sequence's boundary row of the BF16 teacher.
     streams = profile.hidden_streams(config)
     boundary = fit.shape[1] * config.hidden_size * streams * torch.bfloat16.itemsize
-    batch = min(campaign_experts(plan)[1], len(fit))
+    batch = min(configured_batch, len(fit))
     def layer_bytes(layer):
         return _stage1_layer_bytes(config, layer, fit.shape[1], width, *taps_at.get(layer, ({}, [])), traces,
                                    spec["k_probes"], boundary, batch, streams)
@@ -1339,6 +1341,7 @@ def _stage1(spec, base, output, device, lifetime):
                 weights_sha256=next(iter(source_files.values())) if len(source_files) == 1 else codec.sha256(source_files),
                 routing_traces_sha256=trace_ref["sha256"] if trace_ref else None, token_scope=token_scope, temperature=1.0,
                 **({} if logit_mask is None else {"completion_tokens": int(logit_mask.sum())}),
+                **({} if configured_batch == default_batch else {"sequence_batch": configured_batch}),
                 probe_distribution="rademacher", components=["W", "A", "WA"],
                 weight_delta_contract="source_dtype_render_and_delta_with_fp32_accumulation")
             cost_ref["sensitivity"] = write(directory, "sensitivity.json", codec.encoded(cost))

@@ -1456,3 +1456,26 @@ def test_live_capacity_sizes_cpu_rows_and_recipe_limits_are_checked():
     for bad in (None, 0, True, "8"):
         with pytest.raises(ValueError, match="max_concurrent"):
             controller._limits(dict(max_concurrent=bad), True)
+
+
+def test_reconcile_forwards_stage1_sequence_batch_only_to_stage1():
+    from prismaquant import pact_campaign_reconcile as controller
+
+    refs = {k: dict(path=f"/x/{k}.json", sha256=ch * 64) for k, ch in (("plan_inputs", "a"), ("topology", "b"),
+                                                                        ("hessian_reference", "c"), ("shard", "d"))}
+    parents = {
+        "plan": {"plan_inputs": refs["plan_inputs"], "topology": refs["topology"]},
+        "capture": {"hessian_reference": refs["hessian_reference"]},
+        "stage1[s0]": {"shard/s0": refs["shard"]},
+    }
+    docs_base = {"draw": {"wire": {}, "capture": {}, "stage1": {"measurement": {"k_probes": 2}}}}
+    docs_ov = {"draw": {"wire": {}, "capture": {}, "stage1": {"measurement": {"k_probes": 2, "sequence_batch": 4}}}}
+    assert controller._prepare(docs_base, "wire[s0]", parents) == controller._prepare(docs_ov, "wire[s0]", parents)
+    assert controller._prepare(docs_base, "capture", parents) == controller._prepare(docs_ov, "capture", parents)
+    s1_base = controller._prepare(docs_base, "stage1[s0]", parents)
+    s1_ov = controller._prepare(docs_ov, "stage1[s0]", parents)
+    assert "sequence_batch" not in s1_base["measurement"] and s1_ov["measurement"]["sequence_batch"] == 4
+    assert s1_base["plan_inputs"] == s1_ov["plan_inputs"]
+    join_base = controller._prepare(docs_base, "stage1", {"plan": parents["plan"], "stage1[s0]": parents["stage1[s0]"]})
+    join_ov = controller._prepare(docs_ov, "stage1", {"plan": parents["plan"], "stage1[s0]": parents["stage1[s0]"]})
+    assert "sequence_batch" not in join_base and join_ov["sequence_batch"] == 4

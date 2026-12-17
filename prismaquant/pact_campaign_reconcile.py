@@ -498,6 +498,8 @@ def _prepare(docs, name, parents, row=None):
             plan["embedding_wire"] = parents["wire-embedding"]["embedding_wire"]
         if "source_files" in docs["draw"]:
             plan["source_files"] = docs["draw"]["source_files"]
+        if name == "stage1" and "sequence_batch" in docs["draw"].get("stage1", {}).get("measurement", {}):
+            plan["sequence_batch"] = docs["draw"]["stage1"]["measurement"]["sequence_batch"]
         return plan | dict(shards=shards if name == "wire" else list(shards.values()))
     if name == "stage4":
         teacher, = [v["arm"] for v in parents.values() if "teacher_logits" in v]

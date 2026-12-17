@@ -7,7 +7,7 @@ from math import isfinite, prod
 from .commingling_receipt import load_commingling_penalties
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, is_sha256hex
 from .pact_campaign_io import (
-    Wave2CRecords, catalog_roles, cell_attests_launch, pin, pinned_bytes, read_pin, recorded_wave2c, recorded_wave2c_runtime,
+    Wave2CRecords, campaign_experts, catalog_roles, cell_attests_launch, pin, pinned_bytes, read_pin, recorded_wave2c, recorded_wave2c_runtime,
     require, require_campaign_runtime, require_plan_serving_image, role_digest, sensitivity_shards_digest, source_model_accounting, write,
 )
 from .pact_campaign_mixed import lookup_prices, campaign_mixed_specs, check_anchor_roles, wire_cells, modeled_frame, modeled_roles_digest, frame_key, require_producer_catalog
@@ -71,7 +71,7 @@ def require_price_traces(record, receipt):
     require(_trace_pair(record) == _trace_pair(receipt.evidence), "Stage 1 traces differ from Stage 2")
 
 
-def cost_table(spec, base, receipt, *, replay_recipe=None):
+def cost_table(spec, base, receipt, *, replay_recipe=None, plan=None):
     from .pact_continuous_surface import measurement_protocol, observation_lower, require_b2_measurement
     from .activation_operators import grid_activation_contract, requires_input_global_scale
     historical = recorded_wave2c(replay_recipe) and spec == (replay_recipe["price"] | {
@@ -86,7 +86,13 @@ def cost_table(spec, base, receipt, *, replay_recipe=None):
         require(doc["weights_sha256"] == receipt.scope.checkpoint_sha256
                 and doc["routing_traces_sha256"] == receipt.scope.routing_trace_sha256
                 and doc["fit_ids_sha256"] == receipt.evidence["fit_ids"].sha256, "B2 calibration scope differs")
-        current = measurement_protocol(doc)
+        if "sequence_batch" in doc:
+            current_batch = doc["sequence_batch"]
+            require(type(current_batch) is int and current_batch >= 1
+                    and (plan is None or current_batch < campaign_experts(plan)[1]), "invalid B2 sequence_batch")
+        else:
+            current_batch = None
+        current = (measurement_protocol(doc), current_batch)
         require(protocol in (None, current), "B2 components used different probes")
         protocol = current
         if not historical:
@@ -258,7 +264,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         require_plan_serving_image(inputs, image, contract=contract)
     if planned:
         require(inputs["topology_sha256"] == spec["topology"]["sha256"], "price inputs differ from topology")
-    costs = cost_table(spec, base, receipt, replay_recipe=replay_recipe)
+    costs = cost_table(spec, base, receipt, replay_recipe=replay_recipe, plan=inputs if plan_ref is not None else None)
     catalog_doc = read_pin(base, spec["catalog"])
     require_price_traces(catalog_doc, receipt)
     catalog = Wave2CRecords(catalog_doc) if historical else catalog_doc["catalog"]
@@ -742,7 +748,8 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                 first = read_pin(base, spec["sensitivity"][0])
                 draw = codec.sha256([first[k] for k in ("fit_ids_sha256", "k_probes", "seed_base", "weights_sha256",
                                                         "routing_traces_sha256", "components", "probe_distribution",
-                                                        "temperature", "seq_len", "total_seqs")])
+                                                        "temperature", "seq_len", "total_seqs")]
+                                    + ([["sequence_batch", first["sequence_batch"]]] if "sequence_batch" in first else []))
             adaptive = dict(continuous["adaptive"])
             require(is_sha256hex(draw), "invalid Stage 1 fit identity")
             adaptive["candidate_formats"] = {n: [f for _, f in b.candidate_formats
