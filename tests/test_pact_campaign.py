@@ -6495,7 +6495,7 @@ def test_join_stage1_pins_sequence_batch_and_allows_wire_repair(
     receipt = SimpleNamespace(scope=SimpleNamespace(profile_sha256="a"*64, checkpoint_sha256="b"*64,
                               routing_trace_sha256=None), evidence={"fit_ids": SimpleNamespace(sha256="d"*64)})
     def cpin(tag, u, extra):
-        return write(tmp_path, f"ct-{tag}.json", codec.encoded(base_cost | dict(per_unit={u: {"bf16": {"b2": 1.}}}) | extra))
+        return write(tmp_path, f"ct-{tag}.json", codec.encoded(base_cost | dict(per_unit={u: {fmt1: {"b2": 1.}}}) | extra))
     assert set(cost_table({"sensitivity": [cpin("o1", "u1", {}), cpin("o2", "u2", {})]}, tmp_path, receipt)) == {"u1", "u2"}
     assert set(cost_table({"sensitivity": [cpin("b4a", "u1", {"sequence_batch": 4}), cpin("b4b", "u2", {"sequence_batch": 4})]},
                           tmp_path, receipt, plan=grouped_plan)) == {"u1", "u2"}
