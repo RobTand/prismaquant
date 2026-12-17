@@ -15,6 +15,7 @@ its markers for each Linux architecture. It generates:
 --check compares both complete exports with the frozen lock and the separate Tessera archive pin offline.
 """
 import argparse
+import ast
 import json
 from pathlib import Path
 import re
@@ -173,6 +174,42 @@ def top_level_modules(export, temporary):
     return {name: sorted(distributions) for name, distributions in sorted(found.items())}
 
 
+def _tessera_src_problems(root):
+    tree = ast.parse((root / 'MODULE.bazel').read_text(encoding='utf-8'), filename='MODULE.bazel')
+    expected = {
+        'urls': [TESSERA.format(TESSERA_ARCHIVE[0])],
+        'strip_prefix': f'tessera-{TESSERA_ARCHIVE[0]}',
+        'sha256': TESSERA_ARCHIVE[1],
+    }
+    matches = []
+    for node in tree.body:
+        if (isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name) and node.value.func.id == 'http_archive'):
+            kw = {item.arg: item.value for item in node.value.keywords if item.arg is not None}
+            if 'name' in kw:
+                try:
+                    if ast.literal_eval(kw['name']) == 'tessera_src':
+                        matches.append(kw)
+                except (ValueError, SyntaxError):
+                    pass
+    if len(matches) != 1:
+        return ['MODULE.bazel must declare exactly one http_archive(name="tessera_src", ...) rule']
+    kw = matches[0]
+    bad = []
+    for key, want in expected.items():
+        if key not in kw:
+            bad.append(f'MODULE.bazel @tessera_src is missing {key}')
+            continue
+        try:
+            got = ast.literal_eval(kw[key])
+        except (ValueError, SyntaxError):
+            bad.append(f'MODULE.bazel @tessera_src {key} must be a literal')
+            continue
+        if got != want:
+            bad.append(f'MODULE.bazel @tessera_src {key} drifted from TESSERA_ARCHIVE')
+    return bad
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n', 1)[0])
     parser.add_argument('--check', action='store_true')
@@ -183,9 +220,7 @@ def main(argv=None):
         found = []
         for platform in PLATFORMS:
             found += problems(args.root, platform, (args.root / EXPORT.format(platform)).read_text(), frozen)
-        module = (args.root / 'MODULE.bazel').read_text()
-        if f'"{TESSERA.format(TESSERA_ARCHIVE[0])}"' not in module or f'"{TESSERA_ARCHIVE[1]}"' not in module:
-            found.append('MODULE.bazel @tessera_src needs the TESSERA_ARCHIVE URL and digest')
+        found += _tessera_src_problems(args.root)
         if found:
             sys.exit('Bazel requirements drifted:\n' + '\n'.join(found) + f'\nFix: {FIX}')
         return 0

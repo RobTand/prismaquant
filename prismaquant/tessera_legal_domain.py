@@ -722,7 +722,7 @@ def live_pins() -> DomainPins:
 #: #2905/#2959 cached embedding/blob prefetch, and #3003/#3004 export speedups.
 #: At d5fab08085aa (v89), export.py, wire_recipes.py and grammar.py match the bytes at 8c6fa26cd7fe.
 #: At fd7b0af2d198 (v89), grammar.py only adds the window_source names and validators. wire_recipes.py
-#: and export.py add the E4M3 MX wire only for an explicit scale_group_k, so default recipes stay unchanged.
+#: and export.py add the E4M3 MX wire only for an explicit scale_group_k or explicit scale_plane=MX with a valid group, so default recipes stay unchanged.
 FROZEN_PINS = DomainPins(
     reader_dev_pin_commit="fd7b0af2d198846d243c71414a763b6dd2ebd17e",
     reader_dev_pin_contract_sha256=(
