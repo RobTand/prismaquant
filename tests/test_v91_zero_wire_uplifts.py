@@ -919,11 +919,11 @@ def test_window_source_canonicalization_and_partial_echoes():
 
 
 def test_window_source_grammar_and_tessera_validator(monkeypatch):
-    import tessera.encode as encode
+    import tessera.grammar as grammar
     from tessera.errors import GrammarError
     from prismaquant.pact_campaign_plan import wire_window_policy as policy
 
-    monkeypatch.delattr(encode, "validate_window_source", raising=False)
+    monkeypatch.delattr(grammar, "validate_window_source", raising=False)
     eight = "auto:" + ",".join(f"student_t:{i}" for i in range(10, 18))
     assert policy(dict(window_source=eight)) == dict(window_source=eight)
     for source in ("", 5, False, " ", " gaussian", "gaussian\n", "auto:gaussian", "auto:gaussian,auto_student_t5",
@@ -935,10 +935,44 @@ def test_window_source_grammar_and_tessera_validator(monkeypatch):
     def validate(value, *, allow_auto):
         assert allow_auto
         raise (GrammarError if value == "laplace" else ValueError)("producer veto")
-    monkeypatch.setattr(encode, "validate_window_source", validate, raising=False)
+    monkeypatch.setattr(grammar, "validate_window_source", validate, raising=False)
     for name in ("laplace", "student_t5"):
         with pytest.raises(ValueError, match="producer veto"):
             policy(dict(window_source=name))
+
+
+def test_window_source_does_not_import_torch_or_encode():
+    import json
+    import os
+    import subprocess
+    import sys
+
+    script = (
+        "import json, sys\n"
+        "sys.path[:] = json.loads(sys.argv[1])\n"
+        "class _Block:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name in ('torch', 'tessera.encode') or name.startswith(('torch.', 'tessera.encode.')):\n"
+        "            raise ModuleNotFoundError(f'No module named {name!r}', name=name)\n"
+        "sys.meta_path.insert(0, _Block())\n"
+        "from prismaquant.pact_campaign_plan import _window_source, wire_window_policy\n"
+        "assert _window_source('student_t:5') == 'student_t5'\n"
+        "assert wire_window_policy({'window_source': 'auto:gaussian,student_t:5'}) == {'window_source': 'auto_student_t5'}\n"
+        "try:\n"
+        "    _window_source('auto:gaussian')\n"
+        "except ValueError as exc:\n"
+        "    assert 'window_source' in str(exc)\n"
+        "else:\n"
+        "    raise AssertionError('expected ValueError for singleton auto window_source')\n"
+        "assert 'tessera.grammar' in sys.modules\n"
+        "assert 'torch' not in sys.modules and 'tessera.encode' not in sys.modules\n"
+    )
+    search_path = [os.path.abspath(entry or ".") for entry in sys.path]
+    proc = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script, json.dumps(search_path)],
+        capture_output=True, text=True, check=False, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
 def test_window_recipe_fields_follow_sigma_and_embedding_ownership():

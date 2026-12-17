@@ -865,11 +865,10 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
         distributed = distributed_options(distributed, ep, degree=hosts)
     topology = read_pin(base, spec["topology"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "job topology differs")
-    tessera_mount = contract = None
+    contract = None
     tessera_pin = load_tessera_serving_runtime_pin()
     require_exact_tessera_runtime_pin(tessera_pin, installed_contract_sha256=tessera_pin.contract_sha256)
-    if stage != "capture-routes":
-        tessera_mount = pact_tessera_mount(stage, tessera_pin.producer_commit, tessera_pin.contract_sha256)
+    tessera_mount = pact_tessera_mount(stage, tessera_pin.producer_commit, tessera_pin.contract_sha256)
     # Only export-arm, Stage 2 and Stage 4 can serve an audited upgrade of the plan image (#6184). The audit reads
     # the contract of the provisioned tree, and not the contract of the Tessera that this process installs.
     upgrade = serving or stage == "export-arm"
