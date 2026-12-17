@@ -190,17 +190,24 @@ def _external(module: str) -> bool:
 def _dynamic_target(node: ast.Call) -> str | None:
     """The module that ``import_module``/``__import__`` names with string constants."""
     called = _called(node)
-    if called not in ("import_module", "__import__") or not node.args:
+    if called not in ("import_module", "__import__"):
         return None
-    package = [] if called == "__import__" else (
-        node.args[1:2] or [k.value for k in node.keywords if k.arg == "package"])
-    args = [node.args[0], *package]
-    if not all(isinstance(a, ast.Constant) and isinstance(a.value, str) for a in args):
+    name_nodes = node.args[:1] or [k.value for k in node.keywords if k.arg == "name"]
+    if not name_nodes or not (isinstance(name_nodes[0], ast.Constant) and isinstance(name_nodes[0].value, str)):
         return None
-    name, *package = (a.value for a in args)
+    name = name_nodes[0].value
     if not name.startswith("."):
         return name
-    return importlib.util.resolve_name(name, package[0]) if package else None
+    if called == "__import__":
+        return None
+    pkg_nodes = node.args[1:2] or [k.value for k in node.keywords if k.arg == "package"]
+    if not pkg_nodes or not (isinstance(pkg_nodes[0], ast.Constant) and isinstance(pkg_nodes[0].value, str)
+                             and pkg_nodes[0].value):
+        return None
+    try:
+        return importlib.util.resolve_name(name, pkg_nodes[0].value)
+    except (ImportError, ValueError):
+        return None
 
 
 def _tessera_targets(tree: ast.AST):
@@ -294,6 +301,8 @@ def test_rule_three_sees_every_private_tessera_import():
         "    def m(self):\n"
         "        import_module('._p', 'tessera')\n"
         "        importlib.import_module('.._q', package='tessera.serving')\n"
+        "        import_module(name='tessera._kw')\n"
+        "        import_module('tessera._abs', package=None)\n"
     )
     assert sorted(external_private(ast.parse(source))) == sorted(
         ("external-private-import", target) for target in (
@@ -302,7 +311,7 @@ def test_rule_three_sees_every_private_tessera_import():
             "tessera.x._y", "tessera.x.__hidden", "tessera._dev.a", "tessera._dev.b",
             "tessera._dev._secret", "tessera._dev.*", "tessera.serving._internal.x",
             "tessera.x._lazy", "tessera._dev", "tessera._dev.foo", "tessera._tables",
-            "tessera._p", "tessera._q"))
+            "tessera._p", "tessera._q", "tessera._kw", "tessera._abs"))
 
 
 def test_rule_three_ignores_public_names_and_other_packages():
@@ -321,6 +330,8 @@ def test_rule_three_ignores_public_names_and_other_packages():
         "import_module(name)\n"
         "import_module('._dev', __package__)\n"
         "import_module('._dev')\n"
+        "import_module('._dev', '')\n"
+        "import_module('.._oob', 'tessera')\n"
         "import_module('tessera_other._y')\n"
         "import_module(namespace + '._dev')\n"
     )
@@ -341,6 +352,7 @@ def test_rule_four_sees_every_frozen_tessera_import():
         "def f():\n"
         "    from tessera.hessian_capture import _capture\n"
         "    import_module('tessera.encode')\n"
+        "    import_module('tessera.encode', package=None)\n"
         "    import_module('._dev', 'tessera')\n"
     )
     layer2, dev, mixed = "layer2-import", "dev-import", "mixed-import"
@@ -351,7 +363,7 @@ def test_rule_four_sees_every_frozen_tessera_import():
         (mixed, "tessera.export.encode_linear"), (mixed, "tessera.export.HESSIAN_IDENTITY"),
         (dev, "tessera._dev.durable_progress.x"), (mixed, "tessera.mcw1.encode_mcw1"),
         (mixed, "tessera.export_serving.*"), (layer2, "tessera.hessian_capture._capture"),
-        (layer2, "tessera.encode"), (dev, "tessera._dev"),
+        (layer2, "tessera.encode"), (layer2, "tessera.encode"), (dev, "tessera._dev"),
     ])
 
 
