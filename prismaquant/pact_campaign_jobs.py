@@ -21,7 +21,7 @@ from .pact_campaign_plan import (
 )
 from .pact_campaign_io import INTERNAL_PIN_KEYS, SPARK_HOST_FILE, SPARK_PLACEMENT, WIRE_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
-from .pact_campaign_io import expected_wire_producer, require_wire_producer_receipt, routed_hessian_policy, sensitivity_shards_digest
+from .pact_campaign_io import expected_wire_producer, require_wire_producer_receipt, routed_hessian_policy, sensitivity_shards_digest, stage1_sequence_batch
 from .pact_campaign_io import Stage2TokenWindows, stage2_split, owns_lookup, route_capture_input_dirs
 from .pact_shard_planner import HostEnvelope, LayerCostProfile, ShardPlan, plan_shards
 from .pact_planning_contracts import NumericClass, completion_logit_mask, expected_numeric_class, stage1_token_scope
@@ -733,6 +733,8 @@ def shard_rows(spec, base, plan, topology, *, scheduled=False):
     """Plan the same row names and bounds before any wire files exist."""
     common = spec["measurement"] | {k: spec[k] for k in ("plan_inputs", "topology", "refinement_domain") if k in spec}
     wire = spec["stage"] == "wire-shard"
+    if not wire and spec["stage"] == "stage1":
+        stage1_sequence_batch(plan, common)
     platforms = sorted((plan.get("environment") or {}).get("producers", {})) if wire else []
     if "producer_platforms" in spec:
         requested = spec["producer_platforms"]
@@ -939,6 +941,8 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
     require(not (common.keys() | {"producer_platform", "image", "environment", "built_extensions", "cached_producer_commit"}) & spec["measurement"].keys(),
             "measurement overrides campaign or topology pins")
     common.update(spec["measurement"], image=image)
+    if stage == "stage1":
+        stage1_sequence_batch(plan, common)
     if stage in ("wire-shard", "wire-mtp", "wire-embedding"):
         common.update(wire_scale_policy(plan, spec, common))
         if (damping := wire_damping_policy(plan, spec, common)) and stage != "wire-embedding":
@@ -1398,6 +1402,10 @@ def join_stage1(spec, base, output, *, final_output=None):
     scope = stage1_token_scope(draw_inputs, masked)
     completion = () if scope == "all" else (int(completion_logit_mask(fit["completion_mask"], (seqs, length)).sum()),)
     require("token_scope" not in spec or stage1_token_scope(spec, masked) == scope, "join token_scope differs from Stage 1 draw")
+    default_batch = stage1_sequence_batch(plan, {})
+    batch = stage1_sequence_batch(plan, draw_inputs)
+    require("sequence_batch" not in spec or stage1_sequence_batch(plan, spec) == batch,
+            "join sequence_batch differs from Stage 1 draw")
     def draw_identity(inputs, receipt):
         wire_scale_policy(plan, inputs)
         wire_damping_policy(plan, inputs)
@@ -1407,7 +1415,10 @@ def join_stage1(spec, base, output, *, final_output=None):
         require(expected_class is None or historical or expected_class == numeric_class,
                 "missing or conflicting Stage 1 numeric_class")
         require(stage1_token_scope(inputs, masked) == scope, "shards used different Stage 1 token_scope")
+        require(stage1_sequence_batch(plan, inputs) == batch, "shards used different Stage 1 sequence_batch")
         identity = [draw_field(inputs, k) for k in keys] + ([[scope, *completion]] if masked else [])
+        if batch != default_batch:
+            identity.append(["sequence_batch", batch])
         if numeric_class is not None:
             if "image" in inputs:
                 require(isinstance(inputs["image"], str) and inputs["image"].rpartition("@")[2] == numeric_class.image_digest,
@@ -1426,11 +1437,14 @@ def join_stage1(spec, base, output, *, final_output=None):
     protocol = (seqs, draw_inputs["k_probes"], draw_inputs["seed_base"], length, scope, "rademacher", 1., ["W", "A", "WA"],
                 *completion)
     docs, owners = [], {}
+    expected_cost_batch = None if batch == default_batch else batch
     def add_cost(ref, doc):
+        recorded_batch = doc.get("sequence_batch")
         require(measurement_protocol(doc) == protocol and doc["weights_sha256"] == weights
                 and doc["routing_traces_sha256"] == pin_identity(draw_inputs.get("routing_traces"))
                 and doc["fit_ids_sha256"] == draw_inputs["fit_ids"]["sha256"]
                 and doc["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
+                and type(recorded_batch) is type(expected_cost_batch) and recorded_batch == expected_cost_batch
                 and recorded_trace_digests(doc) == binding, "wrong B2 measurement scope or protocol")
         i = len(docs)
         keep = defaultdict(dict)
@@ -1593,6 +1607,8 @@ def join_stage1(spec, base, output, *, final_output=None):
                     **binding)
     if policy := routed_hessian_policy(inputs):  # a bare mode or "default" joins as its resolved blend
         metadata["stage1_inputs"]["moe_hessian_eps"] = policy["moe_hessian_eps"]
+    if batch != default_batch:
+        metadata["stage1_inputs"]["sequence_batch"] = batch
     if numeric_class is not None:
         metadata["numeric_class"] = metadata["stage1_inputs"]["numeric_class"] = numeric_class.to_dict()
     if sparse is not None:

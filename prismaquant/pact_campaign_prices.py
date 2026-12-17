@@ -742,7 +742,8 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                 first = read_pin(base, spec["sensitivity"][0])
                 draw = codec.sha256([first[k] for k in ("fit_ids_sha256", "k_probes", "seed_base", "weights_sha256",
                                                         "routing_traces_sha256", "components", "probe_distribution",
-                                                        "temperature", "seq_len", "total_seqs")])
+                                                        "temperature", "seq_len", "total_seqs")]
+                                    + ([["sequence_batch", first["sequence_batch"]]] if "sequence_batch" in first else []))
             adaptive = dict(continuous["adaptive"])
             require(is_sha256hex(draw), "invalid Stage 1 fit identity")
             adaptive["candidate_formats"] = {n: [f for _, f in b.candidate_formats

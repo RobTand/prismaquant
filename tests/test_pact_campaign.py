@@ -6274,6 +6274,195 @@ def test_stage1_planes_keep_a_staging_buffer_for_each_call_of_a_batched_sweep(tm
     assert placed.value.args == (dict(stages=stages),)  # the reads ahead, one direct read and one write
 
 
+def test_stage1_sequence_batch_validation_propagation_and_admission(
+    wire_campaign, campaign_checkout, tmp_path, monkeypatch
+):
+    from prismaquant import hardware_tiers, pact_campaign_io, pact_campaign_probe as probe
+    from prismaquant.pact_campaign_io import SPARK_PLACEMENT, stage1_sequence_batch
+    from prismaquant.pact_campaign_jobs import shard_rows
+    from prismaquant.pact_campaign_wire import campaign_rosters
+
+    grouped = dict(experts=dict(implementation="prismaquant_grouped", sequence_batch=8))
+    eager = dict(experts=dict(implementation="eager", sequence_batch=1))
+    assert stage1_sequence_batch(grouped, {}) == 8
+    assert stage1_sequence_batch(grouped, {"sequence_batch": 4}) == 4
+    assert stage1_sequence_batch(grouped, {"sequence_batch": 8}) == 8
+    assert stage1_sequence_batch(eager, {}) == 1
+    assert stage1_sequence_batch(eager, {"sequence_batch": 1}) == 1
+    for bad in (True, False, None, 0, -1, 1.0, "4", 9):
+        with pytest.raises(ValueError, match="sequence_batch"):
+            stage1_sequence_batch(grouped, {"sequence_batch": bad})
+    with pytest.raises(ValueError, match="sequence_batch"):
+        stage1_sequence_batch(eager, {"sequence_batch": 2})
+
+    monkeypatch.setattr(pact_campaign_io, "campaign_experts", lambda _plan: ("prismaquant_grouped", 8))
+    fmt = BF + "_R768"
+    spec, part, unit, _, _ = _measure_refinement(wire_campaign, tmp_path, monkeypatch, [fmt])
+    plan, _, _, _, _ = wire_campaign
+    topology = read_pin(tmp_path, spec["topology"])
+    wire_ref = file_pin(tmp_path / "wire/wire-shard.json")
+    work = tmp_path / "work"
+    work.mkdir()
+    base_job = dict(stage="stage1", plan_inputs=spec["plan_inputs"], topology=spec["topology"],
+                    refinement_domain=spec["refinement_domain"], image=QWEN4_IMAGE, experts_per_shard=1,
+                    work_dir=str(work), unit_formats=part["unit_formats"])
+    for bad in (True, 0, 9):
+        bad_out = tmp_path / f"bad-{bad}"
+        with pytest.raises(ValueError, match="sequence_batch"):
+            shard_rows(base_job | dict(measurement=dict(sequence_batch=bad)), tmp_path, plan, topology)
+        with pytest.raises(ValueError, match="sequence_batch"):
+            jobs(base_job | dict(measurement=dict(sequence_batch=bad)), tmp_path, bad_out, bad_out)
+        assert not (bad_out / "jobs.json").exists()
+
+    for label, row_inputs in (("single", dict(part, wire_shard=dict(wire_ref))),
+                              ("bundled", dict(shards=[dict(part, wire_shard=dict(wire_ref))]))):
+        jout = tmp_path / f"jobs-{label}"
+        row = dict(name=f"s0-{label}", inputs=row_inputs, platform="aarch64-cuda", placement=SPARK_PLACEMENT)
+        jobs(base_job | dict(measurement=dict(sequence_batch=4)), tmp_path, jout, jout, shard_row=row)
+        job_entry, = campaign_json((jout / "jobs.json").read_bytes())
+        payload = read_pin(jout, job_entry["spec"])
+        assert payload["sequence_batch"] == 4
+        assert all(sub["sequence_batch"] == 4 for sub, *_ in campaign_rosters(plan, topology, payload, "Stage 1", tmp_path))
+
+    # Fail fast before loading the teacher when stage1 receives an invalid override.
+    teacher_calls = []
+    real_teacher = probe.streamed_teacher
+    monkeypatch.setattr(probe, "streamed_teacher", lambda *a, **kw: (teacher_calls.append(1), real_teacher(*a, **kw))[1])
+    for bad in (True, 0, 9):
+        bad_s1 = tmp_path / f"s1-bad-{bad}"
+        bad_s1.mkdir()
+        with pytest.raises(ValueError, match="sequence_batch"):
+            probe.stage1(spec | part | dict(wire_shard=wire_ref, sequence_batch=bad), tmp_path, bad_s1, device="cpu")
+    assert teacher_calls == []
+
+    # Reduced sequence_batch lowers _admit_stage1_window recompute charge, updates planes/LayerMajor/measure_b2, and keeps B2 consistent.
+    monkeypatch.setattr(probe, "stage1_fit_draw",
+                        lambda *a, **kw: (torch.arange(24, dtype=torch.long).reshape(8, 3) % 64, None))
+    seen_admit, seen_stages, seen_lm, seen_b2_batches = {}, {}, {}, {}
+    orig_admit, orig_planes, orig_lm, orig_b2 = probe._admit_stage1_window, hardware_tiers.planes, probe.LayerMajor, probe.measure_b2
+    active = [None]
+    monkeypatch.setattr(probe, "_admit_stage1_window",
+                        lambda g, w, r, f: (seen_admit.setdefault(active[0], r), orig_admit(g, w, r, f))[1])
+    monkeypatch.setattr(hardware_tiers, "planes",
+                        lambda *a, **kw: (seen_stages.setdefault(active[0], kw["stages"]), orig_planes(*a, **kw))[1])
+    monkeypatch.setattr(probe, "LayerMajor",
+                        lambda *a, **kw: (seen_lm.setdefault(active[0], kw["batch"]), orig_lm(*a, **kw))[1])
+    monkeypatch.setattr(probe, "measure_b2",
+                        lambda *a, **kw: (seen_b2_batches.setdefault(active[0], []).append(kw["batch"]), orig_b2(*a, **kw))[1])
+
+    b2 = {}
+    for label, extra in ((None, {}), (8, {"sequence_batch": 8}), (4, {"sequence_batch": 4}),
+                         (3, {"sequence_batch": 3}), (1, {"sequence_batch": 1})):
+        active[0] = label
+        dest = tmp_path / f"run-{label}"
+        dest.mkdir()
+        probe.stage1(spec | part | dict(wire_shard=wire_ref, **extra), tmp_path, dest, device="cpu")
+        cost = read_pin(dest, read_pin(dest, file_pin(dest / "shard.json"))["sensitivity"])
+        b2[label] = cost["per_unit"][unit][fmt]["b2"]
+        assert cost.get("sequence_batch") == (None if label in (None, 8) else label)
+    assert seen_admit[None] == seen_admit[8]
+    assert seen_admit[1] < seen_admit[3] < seen_admit[4] < seen_admit[8]
+    assert seen_admit[8] == 2 * seen_admit[4]
+    assert seen_stages == {None: 10, 8: 10, 4: 6, 3: 5, 1: 3}
+    assert seen_lm == {None: 8, 8: 8, 4: 4, 3: 3, 1: 1}
+    assert all(bs == [seen_lm[k]] for k, bs in seen_b2_batches.items())
+    for label in (8, 4, 3, 1):
+        assert b2[label] == pytest.approx(b2[None], rel=1e-2)
+
+
+def test_join_stage1_pins_sequence_batch_and_allows_wire_repair(
+    wire_campaign, campaign_checkout, tmp_path, monkeypatch
+):
+    from prismaquant import pact_campaign_io, pact_campaign_probe as probe, pact_campaign_wire as wire
+    from prismaquant.pact_campaign_jobs import join_stage1
+    from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
+
+    monkeypatch.setattr(pact_campaign_io, "campaign_experts", lambda _plan: ("prismaquant_grouped", 8))
+    fmt1, fmt2 = BF + "_R768", BF + "_R640"
+    spec, part, unit, _, _ = _measure_refinement(wire_campaign, tmp_path, monkeypatch, [fmt1, fmt2])
+    wire_ref = file_pin(tmp_path / "wire/wire-shard.json")
+    both = {unit: [fmt1, fmt2]}
+
+    def run_shard(label, fmt, extra):
+        dest = tmp_path / f"shard-{label}"
+        dest.mkdir()
+        probe.stage1(spec | dict(block=part["block"], start=part["start"], end=part["end"],
+                                 unit_formats={unit: [fmt]}, wire_shard=wire_ref, **extra),
+                     tmp_path, dest, device="cpu")
+        return dest, file_pin(dest / "shard.json")
+
+    _, s1_omitted = run_shard("1-omit", fmt1, {})
+    _, s2_omitted = run_shard("2-omit", fmt2, {})
+    _, s1_def = run_shard("1-def8", fmt1, {"sequence_batch": 8})
+    _, s2_def = run_shard("2-def8", fmt2, {"sequence_batch": 8})
+    d1_4, s1_4 = run_shard("1-b4", fmt1, {"sequence_batch": 4})
+    _, s2_4 = run_shard("2-b4", fmt2, {"sequence_batch": 4})
+    d1_1, s1_1 = run_shard("1-b1", fmt1, {"sequence_batch": 1})
+
+    # Omitted and explicit default share the exact same draw digest and omit sequence_batch from stage1_inputs.
+    j_omit, j_mixed_def = tmp_path / "j-omit", tmp_path / "j-mixed-def"
+    join_stage1(spec | dict(unit_formats=both, shards=[s1_omitted, s2_omitted]), tmp_path, j_omit)
+    join_stage1(spec | dict(unit_formats=both, shards=[s1_def, s2_omitted]), tmp_path, j_mixed_def)
+    cat_omit = campaign_json((j_omit / "catalog.json").read_bytes())
+    cat_def = campaign_json((j_mixed_def / "catalog.json").read_bytes())
+    assert cat_omit["stage1_draw_sha256"] == cat_def["stage1_draw_sha256"]
+    assert "sequence_batch" not in cat_omit["stage1_inputs"] and "sequence_batch" not in cat_def["stage1_inputs"]
+
+    # Matching non-default 4 + 4 joins cleanly with a distinct draw digest and recorded stage1_inputs.
+    j_4 = tmp_path / "j-4"
+    join_stage1(spec | dict(unit_formats=both, shards=[s1_4, s2_4], sequence_batch=4), tmp_path, j_4)
+    cat_4 = campaign_json((j_4 / "catalog.json").read_bytes())
+    assert cat_4["stage1_inputs"]["sequence_batch"] == 4
+    assert cat_4["stage1_draw_sha256"] != cat_omit["stage1_draw_sha256"]
+
+    # Mismatched shard batches and join-spec batch fail closed.
+    for pair in ([s1_4, s2_def], [s1_4, s2_omitted], [s1_def, s2_4], [s1_omitted, s2_4]):
+        with pytest.raises(ValueError, match="shards used different Stage 1 sequence_batch"):
+            join_stage1(spec | dict(unit_formats=both, shards=pair), tmp_path, tmp_path / "bad-pair")
+    with pytest.raises(ValueError, match="join sequence_batch differs from Stage 1 draw"):
+        join_stage1(spec | dict(unit_formats=both, shards=[s1_4, s2_4], sequence_batch=8), tmp_path, tmp_path / "bad-spec")
+
+    # Tampered sensitivity.json sequence_batch (missing or bool True for 1) fails closed.
+    for label, sdir, sref, fmt, replacement_val in (
+        ("missing", d1_4, s1_4, fmt1, None),
+        ("bool", d1_1, s1_1, fmt1, True),
+    ):
+        sdoc = read_pin(tmp_path, sref)
+        cdoc = read_pin(sdir, sdoc["sensitivity"])
+        cdoc = {k: v for k, v in cdoc.items() if k != "sequence_batch"} if replacement_val is None else cdoc | {"sequence_batch": replacement_val}
+        cref = write(sdir, f"sens-{label}.json", codec.encoded(cdoc))
+        write(sdir, f"shard-{label}.json", codec.encoded(sdoc | dict(sensitivity=cref)))
+        with pytest.raises(ValueError, match="wrong B2 measurement scope or protocol"):
+            join_stage1(spec | dict(unit_formats={unit: [fmt]}, shards=[file_pin(sdir / f"shard-{label}.json")]),
+                        tmp_path, tmp_path / f"bad-{label}")
+
+    # Incremental join refuses mixing a prior default-8 draw with a batch-4 shard.
+    prev_def = {k: file_pin(j_omit / f"{k}.json") for k in ("catalog", "sensitivity")}
+    with pytest.raises(ValueError, match="shards used different calibration or source"):
+        join_stage1(spec | dict(previous=prev_def, unit_formats={unit: [fmt1]}, shards=[s1_4]),
+                    tmp_path, tmp_path / "bad-inc")
+
+    # Replacement wire shard (no sequence_batch) joins cleanly onto a batch-4 catalog and preserves batch-4 metadata.
+    prev_4 = {k: file_pin(j_4 / f"{k}.json") for k in ("catalog", "sensitivity")}
+    repair = tmp_path / "repair-b4"
+    runtime = load_tessera_serving_runtime_pin()
+    producer = dict(platform="aarch64-cuda", image=QWEN4_IMAGE, gpu_arch="sm_121",
+                    tessera_commit=runtime.producer_commit, contract_sha256=runtime.contract_sha256)
+    monkeypatch.setattr(wire, "_wire_provenance", lambda *_: producer)
+    wire.wire_shard(spec | dict(block=part["block"], start=part["start"], end=part["end"],
+                                unit_formats={unit: [fmt1]}, prior_catalog=prev_4["catalog"]),
+                    tmp_path, repair, device="cpu")
+    rep_doc = campaign_json((repair / "wire-shard.json").read_bytes())
+    assert "sequence_batch" not in rep_doc["inputs"]
+    merged = tmp_path / "merged-b4"
+    join_stage1(spec | dict(previous=prev_4, unit_formats={unit: [fmt1]},
+                            wire_shards=[file_pin(repair / "wire-shard.json")]),
+                tmp_path, merged)
+    cat_merged = campaign_json((merged / "catalog.json").read_bytes())
+    assert cat_merged["stage1_inputs"]["sequence_batch"] == 4
+    assert cat_merged["stage1_draw_sha256"] == cat_4["stage1_draw_sha256"]
+
+
 @pytest.mark.parametrize("stage1_bundle", ["static"], indirect=True)
 def test_stage1_reduces_static_scales_once_per_stack(tmp_path, monkeypatch, stage1_bundle):
     from prismaquant import joint_served_activation, pact_campaign_probe, perturbed_x_cache
