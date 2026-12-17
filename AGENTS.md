@@ -100,8 +100,16 @@ Do not create a bookkeeping issue just to deliver a slice.
    `lane_eligibility.cell_evidence_admits` and the independent export and
    serving gates; do not infer admission beyond a matched cell. The non-vLLM-native lanes are
    sanctioned. Core vLLM patches require an explicit exception.
-   Tessera is a numerical-format dependency; import its format and producer
-   APIs where needed. Prefer published interfaces and keep serving-specific
+   Tessera is a numerical-format dependency and Layer 1 of the AV1/MP3
+   boundary (Rob, 2026-12-17, #6491). Tessera holds what a reader or a GPU
+   kernel needs: bitstream, wire, pack, decode, serving kernels, resident
+   pricing and serving plan. PrismaQuant holds Layer 2, which a reader cannot
+   see: encoder search, calibration, Hessians, optimization and PACT. Write
+   new Layer 2 code in PrismaQuant and call only Tessera's public Layer 1
+   contract: no private `_` names, and no new import of a Layer 2, `_dev` or
+   mixed Tessera module. `tests/test_tessera_core_boundary.py` enforces this
+   with shrink-only allowlists under `tests/boundary_allowlists/`
+   (`docs/ARCHITECTURE.md` §8.11). Prefer published interfaces and keep serving-specific
    imports in integration or measurement paths running in their declared
    runtime. Ordinary metadata work should use the producer metadata APIs
    without loading the serving stack. Use the external package rather than
