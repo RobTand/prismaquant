@@ -2383,6 +2383,76 @@ def test_matching_route_pins_need_no_prior_plan_files(tmp_path, put, replanned_r
         captured_trace(plan, dict(spec, route_capture=put("empty", {})), tmp_path)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="/proc/self/maps")
+@pytest.mark.parametrize("loader", ["stage1", "hessian"])
+@pytest.mark.parametrize("interrupted", [False, True], ids=["complete", "interrupted"])
+def test_route_loaders_release_snapshot_mapping_before_cleanup(
+    tmp_path, monkeypatch, put, replanned_routes, loader, interrupted
+):
+    from safetensors import safe_open
+    from prismaquant import pact_campaign_hessian as hessian, pact_campaign_probe as probe
+
+    plan, spec = replanned_routes
+    source = tmp_path / "routes.safetensors"
+    ids = torch.tensor([[[1, 0]]], dtype=torch.int64)
+    weights = torch.tensor([[[0.75, 0.25]]], dtype=torch.float32)
+    save_file({"fit.layers.0.topk_ids": ids, "fit.layers.0.topk_weights": weights}, source)
+    trace_ref = file_pin(source)
+    receipt = read_pin(tmp_path, spec["route_capture"])
+    spec = spec | dict(routing_traces=trace_ref,
+                       route_capture=put("receipt/routes_receipt.json", receipt | dict(routing_traces=trace_ref)))
+
+    def is_mapped(path):
+        needle = str(path.resolve())
+        return any(
+            len(parts := line.split(None, 5)) == 6 and parts[5].removesuffix(" (deleted)") == needle
+            for line in Path("/proc/self/maps").read_text().splitlines()
+        )
+
+    # Positive control: safe_open maps the file and an uncloned CPU view retains it past __exit__.
+    with safe_open(source, framework="pt", device="cpu") as raw:
+        assert is_mapped(source)
+        retained = raw.get_tensor("fit.layers.0.topk_ids")
+    assert is_mapped(source)
+    del retained
+    assert not is_mapped(source)
+
+    owner = probe if loader == "stage1" else hessian
+    snapshot = owner.pinned_snapshot
+    checked = []
+
+    @contextmanager
+    def check_before_unlink(*args):
+        with snapshot(*args) as path:
+            try:
+                yield path
+            finally:
+                assert path.is_file()
+                assert not is_mapped(path)
+                checked.append(path)
+
+    monkeypatch.setattr(owner, "pinned_snapshot", check_before_unlink)
+    output = tmp_path / "out"
+    output.mkdir()
+    fit = torch.zeros((2, 1) if interrupted else (1, 1), dtype=torch.long)
+    module = object()
+    call = (lambda: probe._stage1_routes(plan, spec, tmp_path, output, fit, [0])
+            if loader == "stage1"
+            else hessian._fit_route_tensors(plan, spec, tmp_path, output, fit, {"moe": module}))
+
+    if interrupted:
+        with pytest.raises(ValueError, match="routing trace shape differs"):
+            call()
+    else:
+        result = call()
+        got_ids, got_weights = ((result[0]["topk_ids"], result[0]["topk_weights"])
+                                if loader == "stage1" else result[module])
+        assert got_ids.device.type == "cpu" and got_weights.device.type == "cpu"
+        assert torch.equal(got_ids, ids) and torch.equal(got_weights, weights)
+        assert not is_mapped(checked[0])
+    assert len(checked) == 1 and not checked[0].parent.exists()
+
+
 @pytest.mark.parametrize("change", [
     dict(model="other"), dict(config_sha256="b"*64), dict(index_sha256="c"*64), dict(profile="other"),
     dict(architectures=[]), dict(model_type=None), dict(shared_files={"files": {}}), dict(total_unique_params=1025),
