@@ -57,6 +57,36 @@ def no_device(cpu_bytes, device_bytes):
     return not device_bytes
 
 
+def fake_disk_usage(monkeypatch, disks):
+    """Track ``shutil.disk_usage`` as each ``ExactCotangentScratch`` preallocates on open and frees on close."""
+    state = {str(path): spec if isinstance(spec, list) else list(spec) for path, spec in disks.items()}
+    monkeypatch.setattr(hardware_tiers.shutil, "disk_usage",
+                        lambda p: SimpleNamespace(free=state[str(p)][0], total=state[str(p)][1]))
+    real = perturbed_x_cache.ExactCotangentScratch
+
+    def scratch(records, *, directory, **kwargs):
+        store = real(records, directory=directory, **kwargs)
+        key, size, real_close, closed = str(directory), store.tensor_bytes, store.close, False
+        assert os.fstat(store._file.fileno()).st_size == size
+        if key in state:
+            state[key][0] -= size
+
+            def close():
+                nonlocal closed
+                try:
+                    return real_close()
+                finally:
+                    if not closed:
+                        closed = True
+                        state[key][0] += size
+
+            store.close = close
+        return store
+
+    monkeypatch.setattr(perturbed_x_cache, "ExactCotangentScratch", scratch)
+    return state
+
+
 def record_scratch_homes(monkeypatch):
     homes, real = [], perturbed_x_cache.ExactCotangentScratch
     def scratch(records, *, directory, **kwargs):
@@ -71,8 +101,7 @@ def test_planes_fill_the_fastest_admitting_tier_and_keep_disk_headroom(tmp_path,
     fast, slow = tmp_path / "fast", tmp_path / "slow"
     fast.mkdir(), slow.mkdir()
     # 10 % of each file system stays free: the fast disk takes 40,000 more bytes.
-    disks = {str(fast): (60_000, 200_000), str(slow): (5 * 10**9, 10**10)}
-    monkeypatch.setattr(hardware_tiers.shutil, "disk_usage", lambda p: SimpleNamespace(free=disks[p][0], total=disks[p][1]))
+    fake_disk_usage(monkeypatch, {fast: (60_000, 200_000), slow: (5 * 10**9, 10**10)})
     monkeypatch.setattr(perturbed_x_cache, "_direct_io_alignment", lambda fd: (512, 512))
     homes = record_scratch_homes(monkeypatch)
     # The host holds one pinned plane (32,768 B) and the staging buffers of a directory (at most 24,576 B).
@@ -130,6 +159,76 @@ def test_live_device_planes_are_charged_once():
             live.append(slab)
         with pytest.raises(RuntimeError, match="no scratch tier"):
             place("overflow", (2,), torch.uint8, [(0, 0)])
+
+
+def test_preallocated_disk_planes_charge_live_free_once_and_keep_max_bytes(tmp_path, monkeypatch):
+    # #6488: ExactCotangentScratch runs posix_fallocate at open, so live disk_usage.free already reflects
+    # earlier planes; open_on must not add placed[i] again to the live free-space check, while still
+    # enforcing cumulative max_bytes across planes on the tier.
+    nvme, rdma, stripe_a, stripe_bad = (tmp_path / name for name in ("nvme", "rdma", "a", "bad"))
+    for path in (nvme, rdma, stripe_a, stripe_bad):
+        path.mkdir()
+    monkeypatch.setattr(perturbed_x_cache, "_direct_io_alignment", lambda fd: (512, 512))
+    mount_table(monkeypatch, tmp_path, {
+        rdma: ("nfs4", "rw,vers=4.2,proto=rdma,nconnect=16"),
+        stripe_bad: ("tmpfs", "rw"),
+    })
+    p1_keys, p2_keys, one_key = [(0, i) for i in range(4)], [(0, i) for i in range(10)], [(0, 0)]
+    p1, p2 = 4 * 4096, 10 * 4096  # 16,384 B and 40,960 B (mirrors 128 GiB + 320 GiB)
+    shared = [10_000 + p1, 100_000]
+    state = fake_disk_usage(monkeypatch, {
+        nvme: (0, 100_000), rdma: (10_000_000, 10_000_000), stripe_a: shared, stripe_bad: shared,
+    })
+
+    # Exact headroom boundary: reserve = 10,000; free_after_p1 - reserve = 40,960 (< p1 + p2 = 57,344).
+    for free_0, fits_second in ((10_000 + p1 + p2, True), (10_000 + p1 + p2 - 1, False)):
+        state[str(nvme)][:] = [free_0, 100_000]
+        tiers = scratch_tiers(Capability("cuda", True, 0), [dict(path=str(nvme), max_bytes=80_000)], fits=no_device)
+        with ExitStack() as scope:
+            place = planes(tiers, scope, "cpu")
+            assert isinstance(place("cotangent", (1024,), torch.float32, p1_keys), hardware_tiers._Disk)
+            assert state[str(nvme)][0] == free_0 - p1
+            if fits_second:
+                assert isinstance(place("boundary", (1024,), torch.float32, p2_keys), hardware_tiers._Disk)
+                assert state[str(nvme)][0] == 10_000
+                # Another 4,096 B fits max_bytes (61,440 <= 80,000) but violates 10 % headroom.
+                with pytest.raises(RuntimeError, match="no scratch tier admits the extra plane"):
+                    place("extra", (1024,), torch.float32, one_key)
+            else:
+                with pytest.raises(RuntimeError, match="no scratch tier admits the boundary plane"):
+                    place("boundary", (1024,), torch.float32, p2_keys)
+        assert state[str(nvme)][0] == free_0
+
+    # Cumulative max_bytes stays enforced even when live free space is huge, and direct 1-arg admits checks it.
+    tiers = scratch_tiers(Capability("cuda", True, 0),
+                          [dict(path=str(rdma), bytes_per_second=12 * GB, max_bytes=50_000, rdma=True)],
+                          fits=no_device)
+    assert tiers[1].admits(50_000) and not tiers[1].admits(50_001)
+    with ExitStack() as scope:
+        place = planes(tiers, scope, "cpu")
+        assert isinstance(place("first", (1024,), torch.float32, p1_keys), hardware_tiers._Disk)
+        with pytest.raises(RuntimeError, match="no scratch tier admits the over-cap plane"):
+            place("over-cap", (1024,), torch.float32, p2_keys)  # 40,960 <= 50,000 alone, 57,344 > 50,000 total
+        assert isinstance(place("within-cap", (1024,), torch.float32, [(0, i) for i in range(8)]), hardware_tiers._Disk)
+    assert state[str(rdma)][0] == 10_000_000
+
+    # NaN max_bytes fails closed even with ample free space.
+    state[str(nvme)][:] = [10_000_000, 10_000_000]
+    nan_tiers = scratch_tiers(Capability("cuda", True, 0), [dict(path=str(nvme), max_bytes=float("nan"))], fits=no_device)
+    with ExitStack() as scope, pytest.raises(RuntimeError, match="no scratch tier admits the nan plane"):
+        planes(nan_tiers, scope, "cpu")("nan", (1024,), torch.float32, one_key)
+
+    # Failed stripe rollback frees member a and leaves placed[a] == 0 so single-member retry fits exactly.
+    homes = record_scratch_homes(monkeypatch)
+    stripe_tiers = scratch_tiers(Capability("cuda", True, 0), [
+        dict(path=str(stripe_a), bytes_per_second=3 * GB, max_bytes=p1),
+        dict(path=str(stripe_bad), bytes_per_second=3 * GB, max_bytes=p1),
+    ], fits=no_device)
+    with ExitStack() as scope:
+        plane = planes(stripe_tiers, scope, "cpu")("striped", (1024,), torch.float32, p1_keys)
+        assert isinstance(plane, hardware_tiers._Disk) and shared[0] == 10_000
+        assert homes == [str(stripe_a), str(stripe_bad), str(stripe_a)]
+    assert shared[0] == 10_000 + p1
 
 
 @pytest.mark.parametrize("host, home", [(0, "device"), (4000, "disk")])
