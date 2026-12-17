@@ -183,7 +183,7 @@ def _fit_route_tensors(plan, spec, base, output, fit, modules):
         with safe_open(path, framework="pt", device="cpu") as handle:
             for name, stack in plan["stacks"].items():
                 prefix = f"fit.layers.{stack['layer']}."
-                ids, weights = (handle.get_tensor(prefix + key).to(fit.device) for key in ("topk_ids", "topk_weights"))
+                ids, weights = (handle.get_tensor(prefix + key).to(fit.device, copy=True) for key in ("topk_ids", "topk_weights"))
                 require(ids.ndim == 3 and ids.shape == weights.shape and ids.shape[:2] == fit.shape,
                         f"routing trace shape differs for {name}")
                 traces[modules[name]] = ids, weights

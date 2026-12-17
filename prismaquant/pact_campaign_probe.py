@@ -754,7 +754,7 @@ def _stage1_routes(plan, spec, base, output, fit, layers):
             keys = set(handle.keys())
             for layer in layers:
                 prefix = f"fit.layers.{layer}."
-                trace = {k: handle.get_tensor(prefix + k)
+                trace = {k: handle.get_tensor(prefix + k).clone()
                          for k in ("topk_ids", "topk_weights") if prefix + k in keys}
                 require(trace["topk_ids"].shape[:2] == fit.shape, "routing trace shape differs")
                 traces[layer] = trace
