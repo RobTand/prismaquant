@@ -2399,7 +2399,8 @@ def test_route_loaders_release_snapshot_mapping_before_cleanup(
     save_file({"fit.layers.0.topk_ids": ids, "fit.layers.0.topk_weights": weights}, source)
     trace_ref = file_pin(source)
     receipt = read_pin(tmp_path, spec["route_capture"])
-    spec = spec | dict(routing_traces=trace_ref, route_capture=put("routes_receipt.json", receipt | dict(routing_traces=trace_ref)))
+    spec = spec | dict(routing_traces=trace_ref,
+                       route_capture=put("receipt/routes_receipt.json", receipt | dict(routing_traces=trace_ref)))
 
     def is_mapped(path):
         needle = str(path.resolve())
