@@ -1437,14 +1437,16 @@ def join_stage1(spec, base, output, *, final_output=None):
     protocol = (seqs, draw_inputs["k_probes"], draw_inputs["seed_base"], length, scope, "rademacher", 1., ["W", "A", "WA"],
                 *completion)
     docs, owners = [], {}
-    expected_cost_batch = None if batch == default_batch else batch
+    has_expected_batch = batch != default_batch
     def add_cost(ref, doc):
         recorded_batch = doc.get("sequence_batch")
+        valid_batch = ((type(recorded_batch) is int and recorded_batch == batch)
+                       if has_expected_batch else "sequence_batch" not in doc)
         require(measurement_protocol(doc) == protocol and doc["weights_sha256"] == weights
                 and doc["routing_traces_sha256"] == pin_identity(draw_inputs.get("routing_traces"))
                 and doc["fit_ids_sha256"] == draw_inputs["fit_ids"]["sha256"]
                 and doc["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
-                and type(recorded_batch) is type(expected_cost_batch) and recorded_batch == expected_cost_batch
+                and valid_batch
                 and recorded_trace_digests(doc) == binding, "wrong B2 measurement scope or protocol")
         i = len(docs)
         keep = defaultdict(dict)

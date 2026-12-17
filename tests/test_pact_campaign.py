@@ -6274,10 +6274,27 @@ def test_stage1_planes_keep_a_staging_buffer_for_each_call_of_a_batched_sweep(tm
     assert placed.value.args == (dict(stages=stages),)  # the reads ahead, one direct read and one write
 
 
+def _grouped_wire_campaign(wire_campaign, tmp_path):
+    from prismaquant.pact_campaign_io import NEW_CAMPAIGN_EXPERTS, campaign_fit_draw
+
+    plan, spec, blocks, formats, logical = wire_campaign
+    plan = plan | dict(experts=NEW_CAMPAIGN_EXPERTS)
+    plan_pin = write(tmp_path, "grouped-plan", codec.encoded(plan))
+    rc = read_pin(tmp_path, spec["route_capture"])
+    rc_pin = write(tmp_path, "grouped-routes", codec.encoded(rc | dict(inputs=rc["inputs"] | dict(plan_inputs=plan_pin))))
+    spec = spec | dict(plan_inputs=plan_pin, route_capture=rc_pin)
+    calibration = campaign_fit_draw(plan, spec, tmp_path)[1]
+    ref_dir = tmp_path / "grouped-hessian"
+    ref_dir.mkdir()
+    ref = wire_reference(ref_dir, Path(plan["model"]), logical, calibration,
+                         {n: torch.eye(w.shape[1]) for n, w in logical.items()})
+    return plan, spec | dict(hessian_reference=file_pin(ref, base=tmp_path)), blocks, formats, logical
+
+
 def test_stage1_sequence_batch_validation_propagation_and_admission(
     wire_campaign, campaign_checkout, tmp_path, monkeypatch
 ):
-    from prismaquant import hardware_tiers, pact_campaign_io, pact_campaign_probe as probe
+    from prismaquant import hardware_tiers, pact_campaign_probe as probe
     from prismaquant.pact_campaign_io import SPARK_PLACEMENT, stage1_sequence_batch
     from prismaquant.pact_campaign_jobs import shard_rows
     from prismaquant.pact_campaign_wire import campaign_rosters
@@ -6295,10 +6312,10 @@ def test_stage1_sequence_batch_validation_propagation_and_admission(
     with pytest.raises(ValueError, match="sequence_batch"):
         stage1_sequence_batch(eager, {"sequence_batch": 2})
 
-    monkeypatch.setattr(pact_campaign_io, "campaign_experts", lambda _plan: ("prismaquant_grouped", 8))
+    grouped_campaign = _grouped_wire_campaign(wire_campaign, tmp_path)
     fmt = BF + "_R768"
-    spec, part, unit, _, _ = _measure_refinement(wire_campaign, tmp_path, monkeypatch, [fmt])
-    plan, _, _, _, _ = wire_campaign
+    spec, part, unit, _, _ = _measure_refinement(grouped_campaign, tmp_path, monkeypatch, [fmt])
+    plan, _, _, _, _ = grouped_campaign
     topology = read_pin(tmp_path, spec["topology"])
     wire_ref = file_pin(tmp_path / "wire/wire-shard.json")
     work = tmp_path / "work"
@@ -6309,19 +6326,23 @@ def test_stage1_sequence_batch_validation_propagation_and_admission(
     for bad in (True, 0, 9):
         bad_out = tmp_path / f"bad-{bad}"
         with pytest.raises(ValueError, match="sequence_batch"):
-            shard_rows(base_job | dict(measurement=dict(sequence_batch=bad)), tmp_path, plan, topology)
+            list(shard_rows(base_job | dict(measurement=dict(sequence_batch=bad)), tmp_path, plan, topology))
         with pytest.raises(ValueError, match="sequence_batch"):
             jobs(base_job | dict(measurement=dict(sequence_batch=bad)), tmp_path, bad_out, bad_out)
         assert not (bad_out / "jobs.json").exists()
+    assert list(shard_rows(base_job | dict(measurement=dict(sequence_batch=4)), tmp_path, plan, topology))
 
-    for label, row_inputs in (("single", dict(part, wire_shard=dict(wire_ref))),
-                              ("bundled", dict(shards=[dict(part, wire_shard=dict(wire_ref))]))):
+    for label, job_extra, row_inputs in (
+        ("single", {}, dict(part, wire_shard=dict(wire_ref))),
+        ("bundled", {"layers_per_shard": 1}, dict(shards=[dict(part, wire_shard=dict(wire_ref))])),
+    ):
         jout = tmp_path / f"jobs-{label}"
         row = dict(name=f"s0-{label}", inputs=row_inputs, platform="aarch64-cuda", placement=SPARK_PLACEMENT)
-        jobs(base_job | dict(measurement=dict(sequence_batch=4)), tmp_path, jout, jout, shard_row=row)
+        jobs(base_job | job_extra | dict(measurement=dict(sequence_batch=4)), tmp_path, jout, jout, shard_row=row)
         job_entry, = campaign_json((jout / "jobs.json").read_bytes())
+        assert (label == "bundled") == (str(work.resolve() / "b2-bundles") in job_entry["argv"][-1])
         payload = read_pin(jout, job_entry["spec"])
-        assert payload["sequence_batch"] == 4
+        assert payload["sequence_batch"] == 4 and (label == "bundled") == ("shards" in payload)
         assert all(sub["sequence_batch"] == 4 for sub, *_ in campaign_rosters(plan, topology, payload, "Stage 1", tmp_path))
 
     # Fail fast before loading the teacher when stage1 receives an invalid override.
@@ -6359,13 +6380,14 @@ def test_stage1_sequence_batch_validation_propagation_and_admission(
         probe.stage1(spec | part | dict(wire_shard=wire_ref, **extra), tmp_path, dest, device="cpu")
         cost = read_pin(dest, read_pin(dest, file_pin(dest / "shard.json"))["sensitivity"])
         b2[label] = cost["per_unit"][unit][fmt]["b2"]
-        assert cost.get("sequence_batch") == (None if label in (None, 8) else label)
+        assert ("sequence_batch" not in cost) if label in (None, 8) else (type(cost.get("sequence_batch")) is int and cost["sequence_batch"] == label)
     assert seen_admit[None] == seen_admit[8]
     assert seen_admit[1] < seen_admit[3] < seen_admit[4] < seen_admit[8]
     assert seen_admit[8] == 2 * seen_admit[4]
     assert seen_stages == {None: 10, 8: 10, 4: 6, 3: 5, 1: 3}
     assert seen_lm == {None: 8, 8: 8, 4: 4, 3: 3, 1: 1}
     assert all(bs == [seen_lm[k]] for k, bs in seen_b2_batches.items())
+    assert b2[None] > 0
     for label in (8, 4, 3, 1):
         assert b2[label] == pytest.approx(b2[None], rel=1e-2)
 
@@ -6373,13 +6395,14 @@ def test_stage1_sequence_batch_validation_propagation_and_admission(
 def test_join_stage1_pins_sequence_batch_and_allows_wire_repair(
     wire_campaign, campaign_checkout, tmp_path, monkeypatch
 ):
-    from prismaquant import pact_campaign_io, pact_campaign_probe as probe, pact_campaign_wire as wire
+    from prismaquant import pact_campaign_probe as probe, pact_campaign_wire as wire
     from prismaquant.pact_campaign_jobs import join_stage1
     from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
 
-    monkeypatch.setattr(pact_campaign_io, "campaign_experts", lambda _plan: ("prismaquant_grouped", 8))
+    grouped_campaign = _grouped_wire_campaign(wire_campaign, tmp_path)
+    grouped_plan = grouped_campaign[0]
     fmt1, fmt2 = BF + "_R768", BF + "_R640"
-    spec, part, unit, _, _ = _measure_refinement(wire_campaign, tmp_path, monkeypatch, [fmt1, fmt2])
+    spec, part, unit, _, _ = _measure_refinement(grouped_campaign, tmp_path, monkeypatch, [fmt1, fmt2])
     wire_ref = file_pin(tmp_path / "wire/wire-shard.json")
     both = {unit: [fmt1, fmt2]}
 
@@ -6391,7 +6414,7 @@ def test_join_stage1_pins_sequence_batch_and_allows_wire_repair(
                      tmp_path, dest, device="cpu")
         return dest, file_pin(dest / "shard.json")
 
-    _, s1_omitted = run_shard("1-omit", fmt1, {})
+    d1_omitted, s1_omitted = run_shard("1-omit", fmt1, {})
     _, s2_omitted = run_shard("2-omit", fmt2, {})
     _, s1_def = run_shard("1-def8", fmt1, {"sequence_batch": 8})
     _, s2_def = run_shard("2-def8", fmt2, {"sequence_batch": 8})
@@ -6422,14 +6445,17 @@ def test_join_stage1_pins_sequence_batch_and_allows_wire_repair(
     with pytest.raises(ValueError, match="join sequence_batch differs from Stage 1 draw"):
         join_stage1(spec | dict(unit_formats=both, shards=[s1_4, s2_4], sequence_batch=8), tmp_path, tmp_path / "bad-spec")
 
-    # Tampered sensitivity.json sequence_batch (missing or bool True for 1) fails closed.
+    # Tampered sensitivity.json sequence_batch (missing, bool True for 1, explicit null, or explicit default) fails closed.
+    drop = object()
     for label, sdir, sref, fmt, replacement_val in (
-        ("missing", d1_4, s1_4, fmt1, None),
+        ("missing", d1_4, s1_4, fmt1, drop),
         ("bool", d1_1, s1_1, fmt1, True),
+        ("null", d1_omitted, s1_omitted, fmt1, None),
+        ("default", d1_omitted, s1_omitted, fmt1, 8),
     ):
         sdoc = read_pin(tmp_path, sref)
         cdoc = read_pin(sdir, sdoc["sensitivity"])
-        cdoc = {k: v for k, v in cdoc.items() if k != "sequence_batch"} if replacement_val is None else cdoc | {"sequence_batch": replacement_val}
+        cdoc = {k: v for k, v in cdoc.items() if k != "sequence_batch"} if replacement_val is drop else cdoc | {"sequence_batch": replacement_val}
         cref = write(sdir, f"sens-{label}.json", codec.encoded(cdoc))
         write(sdir, f"shard-{label}.json", codec.encoded(sdoc | dict(sensitivity=cref)))
         with pytest.raises(ValueError, match="wrong B2 measurement scope or protocol"):
@@ -6461,6 +6487,26 @@ def test_join_stage1_pins_sequence_batch_and_allows_wire_repair(
     cat_merged = campaign_json((merged / "catalog.json").read_bytes())
     assert cat_merged["stage1_inputs"]["sequence_batch"] == 4
     assert cat_merged["stage1_draw_sha256"] == cat_4["stage1_draw_sha256"]
+
+    # Direct cost_table pricing rejects mixed, null/bool/non-positive, and >= default sequence_batch records.
+    base_cost = dict(plan_inputs_sha256="a"*64, weights_sha256="b"*64, routing_traces_sha256=None,
+                     fit_ids_sha256="d"*64, total_seqs=2, k_probes=1, seed_base=42, seq_len=2,
+                     token_scope="all", probe_distribution="rademacher", temperature=1., components=["W", "A", "WA"])
+    receipt = SimpleNamespace(scope=SimpleNamespace(profile_sha256="a"*64, checkpoint_sha256="b"*64,
+                              routing_trace_sha256=None), evidence={"fit_ids": SimpleNamespace(sha256="d"*64)})
+    def cpin(tag, u, extra):
+        return write(tmp_path, f"ct-{tag}.json", codec.encoded(base_cost | dict(per_unit={u: {"bf16": {"b2": 1.}}}) | extra))
+    assert set(cost_table({"sensitivity": [cpin("o1", "u1", {}), cpin("o2", "u2", {})]}, tmp_path, receipt)) == {"u1", "u2"}
+    assert set(cost_table({"sensitivity": [cpin("b4a", "u1", {"sequence_batch": 4}), cpin("b4b", "u2", {"sequence_batch": 4})]},
+                          tmp_path, receipt, plan=grouped_plan)) == {"u1", "u2"}
+    for tag, extra in (("mix-omit", {}), ("mix-b2", {"sequence_batch": 2})):
+        with pytest.raises(ValueError, match="different probes"):
+            cost_table({"sensitivity": [cpin(f"{tag}-a", "u1", {"sequence_batch": 4}), cpin(f"{tag}-b", "u2", extra)]},
+                       tmp_path, receipt, plan=grouped_plan)
+    for tag, bad in (("null", None), ("bool", True), ("zero", 0), ("neg", -1), ("str", "4"), ("def", 8), ("hi", 9)):
+        with pytest.raises(ValueError, match="invalid B2 sequence_batch"):
+            cost_table({"sensitivity": [cpin(f"bad-{tag}", "u1", {"sequence_batch": bad})]},
+                       tmp_path, receipt, plan=grouped_plan)
 
 
 @pytest.mark.parametrize("stage1_bundle", ["static"], indirect=True)

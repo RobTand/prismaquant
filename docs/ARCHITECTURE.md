@@ -27947,12 +27947,14 @@ the loop then keeps every visible key, so the selection is the visible mask, bit
 The campaign plan's `experts` field (`{implementation, sequence_batch}`, read by
 `pact_campaign_io.campaign_experts`) names the expert backend and the sequences per forward. Both are campaign
 properties: the grouped and eager expert forwards round differently, and a router GEMM over B sequences may round
-differently from one over one, so the routing traces, the Hessians and Stage 1 must share both (the route check
-compares the teacher with traces of its own backend and batch). Stage 1 also accepts an optional
-`draw.stage1.measurement.sequence_batch` override (an exact integer in `1..campaign_experts(plan)[1]`) without changing
-`plan_inputs` or invalidating Stage 0/wire nodes; `join_stage1` pins the effective batch across Stage 1 shards (omitting
-it from `stage1_draw_sha256`, `stage1_inputs`, and `sensitivity.json` when unset or equal to the plan default, and
-excluding replacement wire shards). On a CUDA device `native_teacher` binds each
+differently from one over one, so the routing traces, the Hessians and Stage 1 share both by default. Stage 1 also
+accepts an optional `draw.stage1.measurement.sequence_batch` override (an exact integer in
+`1..campaign_experts(plan)[1]`) without changing `plan_inputs` or invalidating Stage 0/wire nodes; it reuses the
+campaign's routing traces and keeps the exact `require_fit_routes` check on top-k IDs and recorded weights, so an
+override whose router GEMM rounds differently fails closed. `join_stage1` pins the effective batch across Stage 1 shards
+(omitting it from `stage1_draw_sha256`, `stage1_inputs`, and `sensitivity.json` when unset or equal to the plan default,
+and excluding replacement wire shards), and `cost_table` refuses mixed or invalid `sequence_batch` values across
+sensitivity records. On a CUDA device `native_teacher` binds each
 file-backed row lookup to the I/O engine pool, so routes, Hessians and Stage 1 read the shards of a lookup at the same
 time. `native_teacher` installs
 `prismaquant.grouped_experts` on every expert stack: the SiLU-gated block's forward and backward as grouped GEMMs in
