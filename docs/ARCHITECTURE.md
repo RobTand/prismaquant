@@ -31190,12 +31190,13 @@ fallback:
   consumer that resolves a format by name — candidates, the production-cache
   render, the KL validator — works unchanged, and nothing else in the pipeline
   imports the seam.
-  That is the intent, not yet the code: 17 core modules still import lane
-  modules or branch on Tessera names. `tests/test_tessera_core_boundary.py`
-  (PQ #1534) freezes those sites and the private lane helpers other modules
-  import. `tests/test_prismabuild_boundary.py` bans static and dynamic loads
-  of the retired execution package. `tests/test_prismabuild_ban.py` checks live
-  mechanism tokens and the current execution documentation. Frozen evidence
+  Core meets that intent apart from the five `TESSERA_*` settings literals in
+  `pipeline.py`. `tests/test_tessera_core_boundary.py` (PQ #1534) freezes
+  those sites and the private lane helpers other modules import. Since #6491
+  it also freezes private and Layer 2 imports of the external `tessera`
+  package (§8.11). `tests/test_prismabuild_ban.py` bans static and dynamic loads
+  of the retired execution package and checks live mechanism tokens and the
+  current execution documentation. Frozen evidence
   schemas remain readable offline through `recorded_cas_receipt`.
   `staged_lease` uses the immutable manifest resolver. `stage_a_produced_output`
   binds native launch declarations; `quality_prefill_flux` submits and collects
@@ -35542,6 +35543,50 @@ Both cache fills and the exporter use `native_render_codec.compute_nvfp4_joint_g
   `joint_eval_observation` (the pilot panel's `STATUS` and
   `observation_status`) moved out of `tessera_calibration_cache` and
   `tessera_joint_eval_panel`, which re-export them.
+
+### 8.11 Tessera Layer 1 / PrismaQuant Layer 2 boundary
+
+Rob's AV1/MP3 rule (2026-12-17, #6491) divides the code in two layers:
+
+- **Tessera is Layer 1.** It holds the code that a reader or a GPU serving
+  kernel needs: the bitstream, the wire, pack, decode, the fused serving
+  kernels, resident pricing and the serving plan.
+- **PrismaQuant is Layer 2.** It holds the code that a reader cannot see,
+  because it only chooses which valid bytes to write: encoder search,
+  calibration, Hessians, optimization and PACT.
+
+New Layer 2 code goes in PrismaQuant and calls only the public Layer 1
+contract. `tests/test_tessera_core_boundary.py` holds the boundary with four
+shrink-only allowlists under `tests/boundary_allowlists/`. Rules 3 and 4 read
+`import`, `from ... import` (one entry for each name) and
+`import_module`/`__import__` calls with string constants, at any depth.
+
+| Rule | Scans | Finds | Allowlist | Lines |
+| --- | --- | --- | --- | ---: |
+| 1 | `CORE` | lane imports, `is_tessera_format_name`, `TESSERA_*` and `tessera.*.vN` literals | `tessera_core.txt` | 5 |
+| 2 | `prismaquant/` outside the lane | private names of `tessera_*` lane modules | `tessera_private.txt` | 10 |
+| 3 | all of `prismaquant/` | private names of the external `tessera` package (`_x`, not `__x__`) | `tessera_external_private.txt` | 2 |
+| 4 | all of `prismaquant/` | modules and names in a frozen Tessera module | `tessera_encoder_imports.txt` | 133 |
+
+Line counts are at #6491. Rule 4 pins three lists from the canonical Tessera
+inventory (schema `tessera.layer_boundary_inventory.v1`, RobTand/tessera#3217,
+Tessera base `a87b3900`) in the test: 22 Layer 2 modules (`layer2-import`), 8
+development modules (`dev-import`) and 9 mixed modules (`mixed-import`). A
+mixed module is Layer 1 code that also holds Layer 2 code. Every import of a
+mixed module is frozen, reader names included, because 6 of the 9 reach Layer
+2 or development code through their own imports. When Tessera splits a mixed
+module (RobTand/tessera#3218), its reader names move to a Layer 1 module and
+their lines leave the allowlist. A module that Tessera freezes later is one
+more name in the test.
+
+Rule 5 puts the PACT solvers `pact_exact_v2`, `pact_rco` and
+`pact_v2_schedule_builder` in `CORE`. All three have zero rule 1 findings, and
+rule 1 keeps it so (`pact_v2_schedule_builder` still calls `pact_v2_binder`,
+which is outside `CORE`).
+
+The gate scans `prismaquant/` only. `tools/pact_runtime_scales.py` imports one
+private Tessera name (`tessera.serving.nvfp4_moe_route._static_input_global`)
+and this gate does not scan it.
 
 ## 9. Serving lanes
 

@@ -12881,14 +12881,7 @@ pq_py_library(
         "test_tessera_core_boundary.py",
     ],
     data = [
-        "//:files/prismaquant/model_profiles",
-        "//:prismaquant/activation_cache_io.py",
-        "//:prismaquant/allocator_solver.py",
-        "//:prismaquant/glm_mtp_capture.py",
-        "//:prismaquant/joint_cost_quantum.py",
-        "//:prismaquant/tessera_campaign_table.py",
-        "//:prismaquant/tessera_menu.py",
-        "//:prismaquant/validate_native_export.py",
+        "//:files/prismaquant",
     ],
     deps = [
         "//:prismaquant/__init__",
