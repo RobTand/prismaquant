@@ -28044,7 +28044,9 @@ writable identity mount each, never into the payload, so placement changes no sh
 tier without a positive `max_bytes`, or whose path or resolved path overlaps `/mnt/shared`, the Tessera pins, the
 checkout or a read-only mount.
 A directory keeps 10 % of its file system free and holds at most its declared `max_bytes`; an `rdma` tier must declare
-it. Disk tiers use `ExactCotangentScratch`, which accepts a local disk, and for a tier declared `rdma: true` only an NFS
+it. Because `ExactCotangentScratch` preallocates each plane with `posix_fallocate` at open, later planes check live free
+space for the new plane alone and enforce `max_bytes` cumulatively across planes on that tier. Disk tiers use
+`ExactCotangentScratch`, which accepts a local disk, and for a tier declared `rdma: true` only an NFS
 mount with `proto=rdma`, such as a RAM disk exported by another host. Never declare a ZFS export as a scratch tier.
 A tier that its file system or store refuses falls through to the next one. When a file system refuses `O_DIRECT`,
 at open or on an aligned read or write, the store keeps its synced, page-dropping buffered path.
