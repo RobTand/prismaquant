@@ -155,7 +155,8 @@ def prices(root, units, costs, **options):
 
 
 def dense_prices(root):
-    units = {n: dict(in_features=129, out_features=130, has_bias=n == "q_proj") for n in ("q_proj", "k_proj", "v_proj")}
+    units = {n: dict(in_features=129, out_features=130, has_bias=n == "q_proj", structure="dense")
+             for n in ("q_proj", "k_proj", "v_proj")}
     costs = {n: {fmt: dict(b2=v) for fmt, v in zip((K1, K2, K3), values)}
              for n, values in zip(units, [(20, 8, 0), (6, 1, 0), (2, 1, 0)])}
     return prices(root, units, costs)
@@ -218,7 +219,7 @@ def test_bind_rejects_changed_ownership_and_one_byte(tmp_path):
 
 
 def test_fixed_tables_and_two_rank_prices(tmp_path):
-    unit = dict(in_features=129, out_features=130, has_bias=True, allow_half_bits=False, tp_axis="column")
+    unit = dict(in_features=129, out_features=130, has_bias=True, allow_half_bits=False, tp_axis="column", structure="dense")
     times = {"1": "0.05", "32": "0.2"}
     schedule = prices(tmp_path, {"q": unit}, {"q": {f: dict(b2=0.5, phase_ms=times) for f in (K1, HALF, K2)}},
                       fixed_wire=7, fixed_resident=[1, 3], allowed_formats=[K2],
@@ -258,8 +259,42 @@ def test_moe_day_one_cohorts(tmp_path):
             bind_exl3_problem(copy, CAPS)
 
 
+    missing = deepcopy(schedule)
+    del missing["units"]["layer.experts.0.gate_proj"]["structure"]
+    with pytest.raises(CoverageError, match="missing EXL3 structure"):
+        bind_exl3_problem(missing, CAPS)
+    mislabeled = deepcopy(schedule)
+    mislabeled["units"]["layer.experts.0.gate_proj"]["structure"] = "dense"
+    with pytest.raises(CoverageError, match="expert-named unit cannot be dense"):
+        bind_exl3_problem(mislabeled, CAPS)
+    dense_names = ("model.layers.0.mlp.gate_proj", "model.layers.0.mlp.shared_expert.up_proj")
+    dense_dir = tmp_path / "dense_mlp"
+    dense_dir.mkdir()
+    single = {k: dict(in_features=32, out_features=32, structure="dense") for k in dense_names}
+    assert len(prices(dense_dir, single, {k: {K2: dict(b2=0)} for k in dense_names})["blocks"]) == 2
+    split = deepcopy(schedule)
+    down_menu = next(m for m in split["blocks"] if len(m[0]["assignment"]) == 2)
+    split_blocks = [[dict(down_menu[0], assignment={u: K2}, wire_bytes=4612, resident_bytes=[4608])]
+                    for u in sorted(down_menu[0]["assignment"])]
+    split["blocks"] = [m for m in split["blocks"] if len(m[0]["assignment"]) != 2] + split_blocks
+    with pytest.raises(CoverageError, match="split EXL3 cohort"):
+        bind_exl3_problem(split, CAPS)
+    idx = 0
+    for bad_name in ("layer.experts.0.gate_proj", "layer.experts.1.w1", "layer.0.up", "0.down_proj"):
+        for bad_unit, match in ((dict(in_features=32, out_features=32), "missing EXL3 structure"),
+                                (dict(in_features=32, out_features=32, structure="dense"), "expert-named"),
+                                (dict(in_features=32, out_features=32, structure=None), "invalid EXL3 structure"),
+                                (dict(in_features=32, out_features=32, structure=True), "invalid EXL3 structure"),
+                                (dict(in_features=32, out_features=32, structure="other"), "invalid EXL3 structure")):
+            case_dir = tmp_path / f"bad_{idx}"
+            case_dir.mkdir()
+            idx += 1
+            with pytest.raises(CoverageError, match=match):
+                prices(case_dir, {bad_name: bad_unit}, {bad_name: {K2: dict(b2=0)}})
+
+
 def test_refuse_bad_sensitivity_inputs(tmp_path):
-    units = {n: dict(in_features=8, out_features=4) for n in "ab"}
+    units = {n: dict(in_features=8, out_features=4, structure="dense") for n in "ab"}
     def sensitivity(name, unit, value, scope="all"):
         raw = json.dumps(dict(token_scope=scope, per_unit={unit: {K1: dict(b2=value)}})).encode()
         return write(tmp_path, name, raw)

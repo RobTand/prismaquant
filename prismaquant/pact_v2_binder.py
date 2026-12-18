@@ -9,6 +9,7 @@ from functools import lru_cache
 from itertools import chain, islice, product
 from math import ceil, lcm, prod
 from pathlib import Path
+import re
 from threading import Lock
 
 from . import exl3_lane, exl3_spec
@@ -205,15 +206,18 @@ def _bound_format_rate(fmt, structure):
 
 
 EXL3_BYTE_SCOPE = "exl3_safetensors_v1_payload_bytes"
+_EXL3_ROUTED_NAME = re.compile(r"(?:^|\.)\d+\.(?:gate|up|down|w1|w2|w3)(?:_proj)?$")
 
 
 def exl3_cohorts(units, gated):
     """One menu per dense linear, one per tied projection group in each expert layer."""
-    coverage.require(units and type(gated) is bool, "invalid EXL3 units or gating")
+    coverage.require(isinstance(units, Mapping) and units and type(gated) is bool, "invalid EXL3 units or gating")
     groups, roles = defaultdict(list), {}
     for name, unit in units.items():
-        structure = unit.get("structure", "dense")
-        coverage.require(structure in ("dense", "routed_moe"), f"{name}: invalid EXL3 structure")
+        coverage.require(isinstance(name, str) and isinstance(unit, Mapping) and "structure" in unit,
+                         f"{name}: missing EXL3 structure")
+        structure = unit["structure"]
+        coverage.require(type(structure) is str and structure in ("dense", "routed_moe"), f"{name}: invalid EXL3 structure")
         group = name
         if structure == "routed_moe":
             layer, expert, leaf = name.rsplit(".", 2)
@@ -221,6 +225,8 @@ def exl3_cohorts(units, gated):
             coverage.require(expert.isdecimal() and str(int(expert)) == expert, f"{name}: invalid expert")
             roles[name] = layer, expert, projection
             group = layer, "up" if gated and projection == "gate" else projection
+        else:
+            coverage.require(_EXL3_ROUTED_NAME.search(name) is None, f"{name}: expert-named unit cannot be dense")
         groups[group].append(name)
     coverage.require(len(set(roles.values())) == len(roles), "duplicate EXL3 expert projection")
     return groups.values(), roles
@@ -232,7 +238,7 @@ def validate_exl3_assignment(assignment, units, roles, gated, degree):
     for name, fmt in assignment.items():
         unit = units[name]
         coverage.require(exl3_lane.is_exl3_format_name(fmt), f"{name}: expected EXL3 format")
-        rate = exl3_spec.q256_to_rate(_bound_format_rate(fmt, unit.get("structure"))[1])
+        rate = exl3_spec.q256_to_rate(_bound_format_rate(fmt, unit["structure"])[1])
         if name in roles:
             projections[roles[name]] = rate
         i, o = unit["in_features"], unit["out_features"]
