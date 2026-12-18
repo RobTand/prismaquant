@@ -13,7 +13,7 @@ from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .io_engine import ENGINE, ordered_io_windows
 from .exl3_lane import is_exl3_format_name, render_production as render_exl3
 from .exl3_pool import CacheKey, Exl3Reader
-from .exl3_spec import exl3_linear_bytes, parse_exl3_format_name
+from .exl3_spec import CODEBOOK, exl3_linear_bytes, parse_exl3_format_name
 from .pact_campaign_io import bind_source, campaign_fit_draw, campaign_json, require_fit_calibration, shard_suffix, require_hessian_source, measured_environment, pin, read_pin, require, routed_hessian_policy, write, require_spark_host
 from .pact_campaign_plan import (
     WINDOW_POLICY_KEYS, expected_recipe_window_source, output_head_tensor, refinement_blocks, requested_formats,
@@ -1198,8 +1198,8 @@ def render_groups(catalog, formats, name, root):
 
 def _exl3_wire_key(name, fmt, record):
     key = CacheKey(**record["cache_key"])
-    require(key.unit == name and key.rate == parse_exl3_format_name(fmt) and record.get("file", key.path) == key.path,
-            f"{name}/{fmt}: different EXL3 cache key or file")
+    require(key.unit == name and key.quant_format == CODEBOOK and key.rate == parse_exl3_format_name(fmt)
+            and record.get("file", key.path) == key.path, f"{name}/{fmt}: different EXL3 cache key or file")
     if "size" in record:
         require(type(record["size"]) is int and record["size"] > 0, f"{name}: invalid EXL3 file size")
     return key

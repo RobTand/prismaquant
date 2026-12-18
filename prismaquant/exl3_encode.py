@@ -5,8 +5,8 @@ Hessian unless the caller opts in, and builds new ``quant_args`` for each linear
 (quantize.py:1673-1755) solves ``su`` without the ``out_hessian_diag``/``H_out`` weights and does not check
 ``isfinite(c)`` (quantize.py:1735). We do not fork exllamav3, so every returned scale pair is checked here.
 Upstream casts ``suh``/``svh`` to FP16 itself (quantize.py:1980-1981): an overflow arrives as ``inf`` and is
-refused, and the FP16 balance can only repair subnormal scales. A shared Hessian is factored once, by its first
-linear, so the linears that share it must agree on ``sigma_reg``, ``seed``, ``scaled_hessian`` and matmul precision.
+refused, and the FP16 balance can only repair subnormal scales. The first linear factors a shared Hessian once.
+All users of that Hessian must agree on ``sigma_reg``, ``seed``, ``scaled_hessian``, input rotation and matmul precision.
 """
 import copy
 from dataclasses import dataclass
@@ -21,6 +21,7 @@ from .exl3_spec import (CODEBOOK, EXTENDED_FORMAT, EXTENDED_HALF_RATES, EXT_TREL
 _NO_SWAP = threading.Lock()
 FACTOR_KEY = "_pq_exl3_factor"
 _DEFAULT_SIGMA_REG = 0.025
+_DEFAULT_INPUT_ROTATION = ("hadamard", 128, True)
 _OPTIONAL_ARGS = frozenset({"seed", "sigma_reg", "sigma_reg_out", "out_sensitivity", "scaled_hessian", "key",
                             "no_pack", "buf_size_k", "device_ratios"})
 _FACTOR_ARGS = ("sigma_reg", "seed", "scaled_hessian")
@@ -82,11 +83,20 @@ def resolve_no_swap(devices, no_swap=None):
     return no_swap
 
 
-def _factor_key(args, precision):
+def _input_rotation_key(descriptor):
+    if descriptor is None:
+        return _DEFAULT_INPUT_ROTATION
+    rot = descriptor.rotation_dict
+    return (rot["kind"], rot["block_size"], True) if rot["sides"] in ("in_out", "in_only") else ("none", 0, False)
+
+
+def _factor_key(args, precision, descriptor=None):
     sigma = args.get("sigma_reg", _DEFAULT_SIGMA_REG)
     if type(sigma) not in (int, float) or not math.isfinite(sigma) or sigma < 0:
         raise ValueError(f"EXL3 encode invalid sigma_reg {sigma!r}")
-    return (0.0 if sigma == 0 else float(sigma), args.get("seed"), bool(args.get("scaled_hessian", False)), precision)
+    base = (0.0 if sigma == 0 else float(sigma), args.get("seed"), bool(args.get("scaled_hessian", False)))
+    in_rot = _input_rotation_key(descriptor)
+    return base + ((precision,) if in_rot == _DEFAULT_INPUT_ROTATION else (in_rot, precision))
 
 
 def clone_h_data(h_data):
@@ -201,7 +211,7 @@ def _prepare_linear(weight, H_data, rate=None, devices=None, *, bias=None, refit
                 apply_out_scales=apply_out_scales, no_refit=not refit_scales)
     if descriptor.quant_format == EXTENDED_FORMAT:
         args["descriptor"] = descriptor
-    factor = _factor_key(args, precision)
+    factor = _factor_key(args, precision, descriptor)
     _check_finalized_h(H_data, factor)
     if out_hessian_diag is not None:
         args["out_hessian_diag"] = _finite_side(out_hessian_diag, 1, (out_features, layout.out_pad), "out_hessian_diag")
@@ -326,7 +336,7 @@ def encode_linear(weight, H_data, rate=None, devices=None, *, return_weight_q=Fa
                   backend=None, **options):
     """Encode ``weight`` (nn.Linear layout ``(out_features, in_features)``) at rate ``K`` with an upstream
     Hessian capture ``H_data``. ``allow_mutate_h`` lets a caller reuse one finalized factor across rates at a
-    fixed regularization, seed, Hessian scaling and matmul precision."""
+    fixed regularization, seed, Hessian scaling, input rotation and matmul precision."""
     return encode_linear_batch([dict(options, weight=weight, H_data=H_data, rate=rate, devices=devices)],
                                return_weight_q=return_weight_q, allow_bf16=allow_bf16, no_swap=no_swap,
                                backend=backend)[0]
@@ -347,7 +357,7 @@ def encode_linear_batch(requests, *, return_weight_q=False, allow_bf16=False, no
         _check_backend_descriptor(backend, item.descriptor)
         hid = id(item.h_data)
         if factors.setdefault(hid, item.factor) != item.factor:
-            raise ValueError(f"linears that share a Hessian must share {_FACTOR_ARGS}")
+            raise ValueError(f"linears that share a Hessian must share {_FACTOR_ARGS}, input rotation and matmul precision")
         if owners.setdefault(hid, item.device) != item.device:
             raise ValueError("linears that share a Hessian must target the same primary device")
     no_swap = resolve_no_swap([d for item in items for d in item.args["devices"]], no_swap)

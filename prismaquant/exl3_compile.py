@@ -3,7 +3,7 @@
 exllamav3 1.7.4 ``compile_model`` runs with ``model_stc=True``, which skips its own dropped-tensor guard
 (compile.py:139), so every emitted tensor is checked here against the source and pool inventory. The release
 rewrites each shard with a 4096 B aligned header and tiered tensor order in one ``pq-io-rs`` ``write_concat``
-pass, rebuilds ``config.json`` and ``quantization_config.json`` from the emitted headers, classifies the result
+pass, rebuilds ``config.json`` and the quantization sidecar from the emitted headers, classifies the result
 strict or extended and publishes it with one rename. No tensor payload is read except each four-byte ``.mul1``.
 """
 import json
@@ -20,9 +20,10 @@ from .exl3_pool import CacheKey, Exl3Reader, require_exl3_version
 from .exl3_spec import (ALIGN_4K, ALIGN_128, CODEBOOK, COMPAT_EXTENDED, COMPAT_STRICT, DEFAULT_EXL3_ROTATION,
                         DEFAULT_NATIVE_ROTATION, EXTENDED_FORMAT, EXT_TRELLIS_SUFFIX, FORMAT_VERSION,
                         MAX_SAFETENSORS_HEADER_BYTES, MUL1_MARKER_BYTES, MUL1_MULTIPLIER,
-                        PAD_TO, QUANT_METHOD, TORCH_TO_WIRE_DTYPE, compute_hint_for, derive_required_must_understand,
-                        moe_cohort_tokens, resolve_moe_expert_role, validate_compute_hint, validate_strict_exllamav3_1_7,
-                        validate_trellis_leaf_name)
+                        PAD_TO, QUANT_METHOD, SIDECAR_CONFIG_NAMES, SIDECAR_NAME_BY_COMPRESSION, TORCH_TO_WIRE_DTYPE,
+                        compact_leaf_storage, compress_exl3_sidecar, compute_hint_for, derive_required_must_understand,
+                        moe_cohort_tokens, owning_leaf, require_sidecar_compression, resolve_moe_expert_role,
+                        validate_compute_hint, validate_strict_exllamav3_1_7, validate_trellis_leaf_name)
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
 
 SIDECAR, INDEX, SUMS = "ngram_embedding.safetensors", "model.safetensors.index.json", "SHA256SUMS"
@@ -30,7 +31,8 @@ _RING = re.compile(r"(.+)\.shard_(\d+)\.trellis")
 _PACKED_EXPERT = re.compile(
     r"(.+\.experts)\.(gate_up|gate|up|down)_proj(?:_(?:scale|scale_inv|blocks|amax|outer_scale_denominator))?")
 _TORCH_DTYPE = {wire: name for name, wire in TORCH_TO_WIRE_DTYPE.items()}
-_REGENERATED = frozenset({"config.json", "quantization_config.json", INDEX, SUMS})
+_REGENERATED = frozenset({"config.json", *SIDECAR_CONFIG_NAMES, INDEX, SUMS})
+_STRICT_SIDECAR = "strict EXL3 compile requires uncompressed tensor_storage sidecar"
 _STRIPPED_CFG_KEYS = frozenset({"_name_or_path", "original_quantization_config", "quantization_config"})
 _WEIGHT_SUFFIXES = (".safetensors", ".bin", ".ckpt", ".pth", ".pt")
 _OPEN = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
@@ -145,20 +147,6 @@ def read_checkpoint_headers(directory):
     return shards, markers, starts, sizes
 
 
-def _owning_leaf(key, leaves):
-    spec = leaves.get(key) if isinstance(leaves, dict) else None
-    if isinstance(spec, dict) and spec.get("kind") == "tensor":
-        return key
-    head = key
-    while "." in head:
-        head = head.rpartition(".")[0]
-        if head in leaves:
-            cand = leaves[head] if isinstance(leaves, dict) else None
-            if not (isinstance(cand, dict) and cand.get("kind") == "tensor"):
-                return head
-    return None
-
-
 def _replaced_packed_keys(src_headers, leaves, entries, explicit=None):
     explicit = explicit or {}
     if not isinstance(explicit, dict):
@@ -181,7 +169,7 @@ def _replaced_packed_keys(src_headers, leaves, entries, explicit=None):
                 derived = {f"{prefix}.{i}.{p}" for i in range(n_experts) for p in projs}
                 if {leaf for _, leaf in found} != derived:
                     raise ValueError(f"packed source tensor {key} does not match expected expert leaves")
-        if _owning_leaf(key, leaves) is not None and (derived is not None or key in explicit):
+        if owning_leaf(key, leaves) is not None and (derived is not None or key in explicit):
             raise ValueError(f"packed source tensor {key} conflicts with declared leaf")
         if key in explicit:
             raw_members = explicit[key]
@@ -281,7 +269,7 @@ def _release_renames(entries, allocation, leaves, gated, expected_model, sidecar
 def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, shard_size_mb=4096, head_leaf="lm_head",
                        codebook=CODEBOOK, out_scales="auto", mtp_bits=None, strict_only=False,
                        expected_exl3_version=None, mtp_model=False, vision_model=False, write_sha256sums=True,
-                       backend=None):
+                       sidecar_compression="none", compact_leaves=False, backend=None):
     """Compile ``allocation`` ``{leaf: {"cache_key", "size"?, "rotation"?, "compute_hint"?, "period16_mask"?,
     "ka"?}}`` from ``pool`` over ``source_dir`` and publish ``output_dir``. Returns the compile receipt.
 
@@ -289,6 +277,12 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
     ``args["out_dir"]``; the default runs exllamav3. ``bits`` is ``8 * resident bytes / weights`` over the
     allocated leaves, the head included. The untie delta is in the receipt only, never on the wire.
     """
+    if type(sidecar_compression) is not str or type(compact_leaves) is not bool:
+        raise ValueError("EXL3 requires a sidecar_compression string and a compact_leaves boolean")
+    extended_sidecar = sidecar_compression != "none" or compact_leaves
+    if strict_only and extended_sidecar:
+        raise ValueError(_STRICT_SIDECAR)
+    require_sidecar_compression(sidecar_compression)
     source_dir, output_dir = Path(source_dir), Path(output_dir)
     if os.path.lexists(output_dir) or output_dir.parent.is_symlink():
         raise FileExistsError(f"{output_dir} exists or has a symlinked parent")
@@ -315,7 +309,7 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
     for file, shard in src_headers.items():
         is_sidecar = file == SIDECAR
         for key in shard["tensors"]:
-            owner = _owning_leaf(key, leaves)
+            owner = owning_leaf(key, leaves)
             if owner in entries:
                 if is_sidecar:
                     raise ValueError(f"{SIDECAR} cannot contain allocated unit {owner}")
@@ -387,7 +381,7 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
         storage = {leaf: {"stored_tensors": {}} for leaf in leaves}
         for shard in shards.values():
             for k, h in shard["tensors"].items():
-                storage[_owning_leaf(k, leaves)]["stored_tensors"][k] = dict(
+                storage[owning_leaf(k, leaves)]["stored_tensors"][k] = dict(
                     shape=h["shape"], n_bytes=sizes[k], dtype=_TORCH_DTYPE.get(h["dtype"], h["dtype"]))
         for leaf, (key, _, _) in entries.items():
             entry, spec, meta = allocation[leaf], leaves[leaf], storage[leaf]
@@ -431,12 +425,21 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
         if strict_only and strict:
             raise ValueError(f"strict EXL3 compile refuses {strict}")
         summary["compat_profile"] = COMPAT_EXTENDED if strict else COMPAT_STRICT
-        qcfg = summary | {"tensor_storage": storage}
+        if not strict and extended_sidecar:
+            raise ValueError(_STRICT_SIDECAR)
+        qcfg = summary | (compact_leaf_storage(storage) if compact_leaves else {"tensor_storage": storage})
         if validate_strict_exllamav3_1_7(cfg, qcfg, shards, markers, arch) != strict:
             raise RuntimeError("EXL3 compat classification is not stable")
-        documents = {"config.json": cfg, "quantization_config.json": qcfg} | ({INDEX: index} if emit_index else {})
-        for name, document in documents.items():
-            files[name] = _publish_bytes(release / name, doc_codec.encoded(document) + b"\n")
+        files["config.json"] = _publish_bytes(release / "config.json", doc_codec.encoded(cfg) + b"\n")
+        sidecar_name = SIDECAR_NAME_BY_COMPRESSION[sidecar_compression]
+        sidecar_bytes = (codec if extended_sidecar else doc_codec).encoded(qcfg)
+        if sidecar_compression == "none":
+            sidecar_bytes += b"\n"
+        else:
+            sidecar_bytes = compress_exl3_sidecar(sidecar_bytes, sidecar_compression)
+        files[sidecar_name] = _publish_bytes(release / sidecar_name, sidecar_bytes)
+        if emit_index:
+            files[INDEX] = _publish_bytes(release / INDEX, doc_codec.encoded(index) + b"\n")
         for name in sorted(os.listdir(raw)):
             if name not in _REGENERATED and not name.endswith(_WEIGHT_SUFFIXES):
                 files[name] = _publish_copy(raw / name, release / name)
@@ -504,7 +507,7 @@ def _pool_collection(main, reader, keys, sizes=None, hidden_keys=frozenset()):
             pool_keys[f"{unit}.{name}"] = (unit, name, record["dtype"], record["shape"], end - begin)
 
     def _is_hidden(key):
-        return key in hidden or _owning_leaf(key, keys) is not None
+        return key in hidden or owning_leaf(key, keys) is not None
 
     def _load(unit):
         found = reader.read_tensors(keys[unit], size=None if sizes is None else sizes.get(unit))
