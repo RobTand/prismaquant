@@ -88,7 +88,8 @@ def require_sidecar_compression(compression: str) -> str:
 
 def compress_exl3_sidecar(payload: bytes, compression: str) -> bytes:
     if require_sidecar_compression(compression) == "zstd":
-        return _load_zstd().compress(payload)
+        zstd = _load_zstd()
+        return zstd.compress(payload) if hasattr(zstd, "compress") else zstd.ZstdCompressor().compress(payload)
     return gzip.compress(payload, mtime=0) if compression == "gzip" else payload
 
 def _unique_json_object(pairs):
@@ -813,8 +814,8 @@ def _leaf_defaults(rows, *, nested=False):
     defaults = {}
     for key in sorted(common):
         values = [row[key] for row in rows]
-        if not nested and key in _MERGED_LEAF_FIELDS and all(isinstance(v, dict) for v in values):
-            if fields := _leaf_defaults(values, nested=True):
+        if not nested and key in _MERGED_LEAF_FIELDS:
+            if all(isinstance(v, dict) for v in values) and (fields := _leaf_defaults(values, nested=True)):
                 defaults[key] = fields
         else:
             defaults[key] = _modal_setting(values)

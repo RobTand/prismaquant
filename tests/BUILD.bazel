@@ -39449,6 +39449,24 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_library(
+    name = "test_exl3_compile_hardening_lib",
+    srcs = [
+        "test_exl3_compile_hardening.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/exl3_compile",
+        "//:prismaquant/exl3_pool",
+        "//:prismaquant/exl3_spec",
+        "//:prismaquant/pact_campaign_plan",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+    ],
+)
+
 pq_py_test(
     name = "test_glm_original_graph_profile",
     path = "tests/test_glm_original_graph_profile.py",
@@ -44051,6 +44069,23 @@ pq_py_library(
         "//:prismaquant/mount_facts",
         "@pq_pip//pytest",
     ],
+)
+
+pq_py_test(
+    name = "test_exl3_compile_hardening",
+    path = "tests/test_exl3_compile_hardening.py",
+    library = ":test_exl3_compile_hardening_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_library(

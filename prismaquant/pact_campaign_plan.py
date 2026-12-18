@@ -744,7 +744,7 @@ def build_campaign_plan(spec, base, output):
 
 def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
     """Plan strict mul1 measurements from source headers. No runtime owner is qualified here."""
-    from .exl3_lane import format_lane as exl3_format_lane
+    from .exl3_lane import FAMILY as EXL3_STRICT_FAMILY, format_lane as exl3_format_lane
     from .source_read_plan import read_tensor_header
 
     strict = "exllamav3-1.7-strict"
@@ -770,7 +770,8 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
         require(type(menu) is list and menu and all(type(f) is str for f in menu) and len(set(menu)) == len(menu),
                 "empty, invalid or duplicate EXL3 candidates")
         for fmt in menu:
-            _, _, q256 = exl3_format_lane(fmt)
+            family, _, q256 = exl3_format_lane(fmt)
+            require(family == EXL3_STRICT_FAMILY, f"strict EXL3 forbids extended format {fmt}")
             entries[fmt] = dict(grid="mul1", q256=q256)
     count = profile.pact_layer_count(config)
     require(type(count) is int and count > 0, "EXL3 requires the decoder layer count")

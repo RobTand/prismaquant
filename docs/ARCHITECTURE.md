@@ -35614,8 +35614,8 @@ clones each Hessian and builds new quantizer arguments for each linear. It
 checks the returned marker, layout and FP16 scales, and it refuses BF16 scales
 in the strict profile. Upstream `refit_scales` does not weight `su`. We do not
 fork exllamav3. `prismaquant/exl3_cache.py:1` publishes one safetensors file
-for each linear and rate, without replacement. A lookup reads only the header,
-which binds the cache key, and the pool hashes no payload. When the fit draw is
+for each linear and rate, without replacement. A lookup without a digest pin
+reads only the header, which binds the cache key. When the fit draw is
 completion-scoped, `OutputFisher` samples and normalizes only completion
 targets. Its provenance then records `token_scope`.
 
@@ -35631,7 +35631,7 @@ receipt. A capacity-only schedule makes no latency claim. Container specs
 with `pact_lane="exl3"` omit Tessera mounts. The default still requires the
 pinned read-only mount.
 
-PR 4 compiles a pool into a release. `prismaquant/exl3_compile.py:1` runs the
+PR 4 compiles a pool into a release. `prismaquant/exl3_compile.py:768` runs the
 exllamav3 1.7.4 `compile_model` with `model_stc=True` over a
 `VariantSafetensorsCollection` that serves each allocated linear from the pool.
 That mode skips the upstream dropped-tensor guard, so the compiler compares the
@@ -35682,31 +35682,43 @@ PR 7 lets extended EXL3 schedules declare `per_expert_mixed_k` and
 `split_gate_up_k` independently. `prismaquant/pact_v2_binder.py:236` keeps
 gate and up together unless the schedule declares the split. A bucket limit
 on mixed rates requires one block per MoE layer. The 11 rates stay the same.
-`prismaquant/exl3_compile.py:262` writes `.ext.trellis` for every expert in
+`prismaquant/exl3_compile.py:494` writes `.ext.trellis` for every expert in
 each mixed projection, including expert zero. The pool keeps its original keys.
 `prismaquant/exl3_spec.py:1` checks both expert naming schemes, integer masks,
 half-bit flags and the inverse scales for 128 by 128 FP8 blocks.
 
 PR 8 adds 4.5, 5.5 and 6.5 bits per weight to the extended profile.
-`prismaquant/exl3_spec.py:431` requires `exl3_ext` for these rates, custom
+`prismaquant/exl3_spec.py:432` requires `exl3_ext` for these rates, custom
 period-16 masks, custom rotations and BF16 scales. The descriptor binds the
 mask, rotation and scale type to the cache key and the release. The encoder
 checks backend support before it factors the Hessian (`prismaquant/exl3_encode.py:156`).
 PACT prices `EXL3_EXT` separately from `EXL3_MUL1` (`prismaquant/pact_v2_binder.py:260`).
 Both profiles keep the `exl3` method and `mul1` codebook. Serving stays disabled.
 
-PR 8b adds two options to `compile_checkpoint` (`prismaquant/exl3_compile.py:269`).
+PR 8b adds two options to `compile_checkpoint` (`prismaquant/exl3_compile.py:501`).
 Only the `extended` profile accepts `sidecar_compression="gzip"` or `"zstd"`
 and `compact_leaves=True`. The options work independently. Compact sidecars
 use `leaf_defaults` and `leaf_overrides`. The validator derives omitted
 `stored_tensors` from shard headers. The reader accepts one sidecar and limits
-decoded metadata to 256 MiB (`prismaquant/exl3_spec.py:126`). The defaults
+decoded metadata to 256 MiB (`prismaquant/exl3_spec.py:127`). The defaults
 remain `"none"` and `False`. The `exllamav3-1.7-strict` profile requires
 uncompressed `tensor_storage` with explicit `stored_tensors` for each leaf.
 `config.json` and the index stay uncompressed. The `quantization_config` field
 in `config.json` contains only the summary. Hessian reuse requires the same input
 rotation (`prismaquant/exl3_encode.py:93`). Strict wire lookups require a `mul1`
 cache key (`prismaquant/pact_campaign_wire.py:1199`).
+
+PR 8c rejects every extended format in strict Stage 0 menus, including
+integer rates (`prismaquant/pact_campaign_plan.py:774`).
+`build_physical_owner_map` binds recipes to source leaves and requires one
+owner per packed expert slice (`prismaquant/exl3_compile.py:167`).
+The compiler can omit declared groups in text mode or replace raw ring
+embedding tensors with one pinned sidecar outside the model index.
+It rejects dual ownership and records each requested change in the receipt.
+By default, the compiler checks each output tensor against its source or pool
+SHA-256 before publication, even after a rename (`prismaquant/exl3_compile.py:747`).
+Digest pins require this check. File and tensor hashes share one pass in
+blocks of at most 4 MiB (`prismaquant/exl3_pool.py:198`).
 
 Three artifact containers, one allocator (a fourth, the Gridbook codebook lane,
 was retired 2026-09-02 — §9.2). `EXPORT_CONTAINER` picks the lane (§3.3) and

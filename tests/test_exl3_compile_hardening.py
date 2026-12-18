@@ -1,0 +1,553 @@
+"""Synthetic CPU checkpoints. Budget one core and 1 GiB per worker."""
+from argparse import Namespace
+from copy import deepcopy
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import sys
+from types import ModuleType
+
+import pytest
+import torch
+from safetensors.torch import load_file, save_file
+
+from prismaquant import exl3_compile as xc, exl3_pool as pool, exl3_spec as wire, pact_campaign_plan as planner
+from prismaquant.digests import bytes_sha256hex
+
+MODEL, CONFIG, ASSET = "model.safetensors", "config.json", "tokens.json"
+LINEAR, EMBED, STACK = "net.layers.0.q_proj", "net.embed.weight", "net.layers.0.experts"
+PAIR, DOWN = STACK + ".gate_up_proj", STACK + ".down_proj"
+STRICT = ["EXL3_K2", "EXL3_K2P5", "EXL3_K3", "EXL3_K6"]
+BAD_HASH = "0" * 64
+
+
+@pytest.fixture(scope="module", autouse=True)
+def one_core():
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        yield
+    finally:
+        torch.set_num_threads(threads)
+
+
+@dataclass
+class Scope:
+    dense_layer_end: int = 0
+
+
+def plan_for(root, cfg, menus, *, packed=False, half=True):
+    profile = Namespace(name="generic", pact_layer_count=lambda _: 1, body_layer_prefix=lambda: "net.layers",
+                        live_to_recipe_name=lambda k: k.removeprefix("net."), is_pinned_name=lambda _: False,
+                        source_passthrough_prefixes=lambda: (),
+                        packed_expert_projection_names=lambda p: ("gate_proj", "up_proj") if p == "gate_up_proj" else (p,))
+    structure = Namespace(id="generic", pact=Scope(), packed_experts=Namespace(param_names=("gate_up_proj", "down_proj")))
+    spec = dict(candidate_formats=menus, q_half_bits=half)
+    if packed:
+        spec["packed_source_layout"] = "out_first_chunked"
+    return planner._exl3_plan(spec, root, cfg, json.dumps(cfg).encode(), profile, structure,
+                              Namespace(id="exl3", export_container="exl3"))[0]
+
+
+@pytest.mark.parametrize("menu", ["dense", "routed_moe", "lm_head"])
+@pytest.mark.parametrize("half", [False, True])
+@pytest.mark.parametrize("fmt", ["EXL3_EXT_KA4_MAAAA", "EXL3_EXT_KA5_MAAAA", "EXL3_EXT_KA6_MAAAA",
+                                 "EXL3_EXT_KA2_M000F", "EXL3_EXT_KA3_M0000"])
+def test_strict_menus_reject_extended_before_header_read(tmp_path, menu, half, fmt):
+    with pytest.raises(ValueError, match=f"strict EXL3 forbids extended format {fmt}"):
+        plan_for(tmp_path, {}, {"dense": STRICT, menu: [fmt]}, half=half)
+
+
+def expert_case(root, packed=True):
+    cfg = dict(architectures=[], tie_word_embeddings=False, vocab_size=128, hidden_size=128,
+               num_experts=2, moe_intermediate_size=128)
+    shapes = {LINEAR + ".weight": (128, 128), EMBED: (5, 128), "lm_head.weight": (128, 128)}
+    if packed:
+        shapes.update({PAIR: (2, 256, 128), DOWN: (2, 128, 128)})
+    else:
+        shapes.update({f"{STACK}.{e}.{p}_proj.weight": (128, 128) for e in range(2) for p in ("gate", "up", "down")})
+    save_file({k: torch.zeros(shape, dtype=torch.bfloat16) for k, shape in shapes.items()}, root / MODEL)
+    (root / CONFIG).write_text(json.dumps(cfg))
+    plan = plan_for(root, cfg, dict(dense=STRICT, routed_moe=STRICT, lm_head=STRICT), packed=packed)
+    return plan, xc.read_checkpoint_headers(root)[0]
+
+
+class Writer:
+    def __init__(self, *, hidden=(), flip=None, leak=None, shard=MODEL):
+        self.hidden, self.flip, self.leak = set(hidden), flip, leak
+        self.shard = shard
+
+    def compile(self, args, pool, keys, **options):
+        self.args = args
+        src, out = Path(args["in_dir"]), Path(args["out_dir"])
+        hidden = self.hidden | set(args.get("excluded_keys", [])) | set(args.get("replaced_ring_keys", []))
+        data = {k: t for k, t in load_file(src / self.shard).items()
+                if k not in hidden and k.removesuffix(".weight") not in keys}
+        for leaf, key in keys.items():
+            data.update({f"{leaf}.{k}": t for k, t in load_file(pool / key.path).items()})
+        if self.leak:
+            data[self.leak] = torch.ones(1)
+        if self.flip:
+            data[self.flip] = data[self.flip].clone()
+            data[self.flip].reshape(-1).view(torch.uint8)[0] ^= 1
+        save_file(data, out / MODEL)
+        for name in (ASSET, "aux.json"):
+            if (src / name).exists():
+                (out / name).write_bytes((src / name).read_bytes())
+
+
+def inputs(root, arch, rates):
+    cache, allocation = root / "pool", {}
+    for leaf, rate in rates.items():
+        key = pool.CacheKey(leaf, rate, "mul1", "src", "draw", "1.7.4", 0.025, 7, "auto", "ieee_fp32")
+        path = cache / key.path
+        path.parent.mkdir(parents=True)
+        data = dict(trellis=torch.zeros(8, 8, 16 * rate, dtype=torch.int16), suh=torch.ones(128, dtype=torch.float16),
+                    svh=torch.ones(128, dtype=torch.float16), mul1=torch.tensor(0x83DCD12D - 2**32, dtype=torch.int32))
+        save_file(data, path, metadata=dict(schema=pool.SCHEMA, key=key.text()))
+        allocation[leaf] = dict(cache_key=key, size=path.stat().st_size)
+    return dict(source_dir=root, pool=cache, allocation=allocation, arch_info=arch, output_dir=root / "out",
+                backend=Writer(hidden=arch.get("packed_source_tensors", {})))
+
+
+def refuses(case, match, error=ValueError, **options):
+    with pytest.raises(error, match=match):
+        xc.compile_checkpoint(**(case | options))
+    assert not case["output_dir"].exists()
+
+
+@pytest.mark.parametrize("packed", [True, False])
+def test_strict_plan_to_physical_release(tmp_path, packed):
+    plan, headers = expert_case(tmp_path, packed)
+    assert plan["format_entries"] == {f: dict(grid="mul1", q256=q) for f, q in zip(STRICT, (512, 640, 768, 1536))}
+    arch = xc.build_physical_owner_map(plan, headers)
+    gate = f"{STACK}.1.gate_proj"
+    assert arch["recipe_to_leaf"]["layers.0.q_proj"] == LINEAR
+    assert arch["leaf_to_recipe"][gate] == "layers.0.experts.1.gate_proj"
+    assert arch["expected_leaves"][gate]["moe_role"] == (STACK, 1, "gate_proj")
+    assert arch["expected_leaves"][EMBED] == dict(kind="tensor", shape=[5, 128], dtype="BF16")
+    assert arch["copied_source_keys"] == [EMBED] and arch["has_separate_lm_head"] and arch["gated"]
+    owners = {PAIR: [f"{STACK}.{e}.{p}_proj" for e in (0, 1) for p in ("gate", "up")],
+              DOWN: [f"{STACK}.{e}.down_proj" for e in (0, 1)]}
+    assert arch["packed_source_tensors"] == (owners if packed else {})
+    direct = [LINEAR, "lm_head"] + ([] if packed else owners[PAIR] + owners[DOWN])
+    assert arch["direct_source_keys"] == sorted(n + ".weight" for n in direct)
+    case = inputs(tmp_path, arch, dict.fromkeys(arch["leaf_to_recipe"], 2))
+    if packed:
+        refuses(case, "protected tensor", component_selection=text(keys=[PAIR]))
+    receipt = xc.compile_checkpoint(**case)
+    assert receipt["compat_profile"] == wire.COMPAT_STRICT
+    assert {"component_selection", "ring_replacement"}.isdisjoint(receipt)
+    tensors = load_file(case["output_dir"] / MODEL)
+    assert gate + ".trellis" in tensors and EMBED in tensors and not tensors.keys() & owners.keys()
+
+
+def test_checked_plan_ownership(tmp_path):
+    plan, headers = expert_case(tmp_path)
+    gate, up = "layers.0.experts.0.gate_proj", "layers.0.experts.0.up_proj"
+
+    def reject(match, *, edit_plan=None, edit_header=None, **kwargs):
+        p, h = deepcopy(plan), deepcopy(headers)
+        if edit_plan:
+            edit_plan(p)
+        if edit_header:
+            edit_header(h[MODEL]["tensors"])
+        with pytest.raises(ValueError, match=match):
+            xc.build_physical_owner_map(p, h, **kwargs)
+
+    def missing(p):
+        del p["expert_units"][up], p["units"][up]
+
+    reject("coverage", edit_plan=missing)
+    reject("duplicate packed slice", edit_plan=lambda p: p["expert_units"][up]["source_slice"].update(selector="first_half"))
+    reject("plan units", edit_plan=lambda p: p["units"].update(orphan={}))
+    reject("packed source slice", edit_header=lambda h: h.update({plan["expert_units"][gate]["tensor"]: h[EMBED]}))
+    reject("packed source shape", edit_header=lambda h: h[PAIR].update(shape=[2, 128, 128]))
+    reject("packed source slice", edit_plan=lambda p: p["expert_units"][gate]["source_slice"].update(transpose=True))
+    reject("duplicate physical leaf", edit_plan=lambda p: p["expert_units"][up].update(tensor=p["expert_units"][gate]["tensor"]))
+    reject("dimensions", edit_plan=lambda p: p["units"][up].update(in_features=True))
+    reject("dimensions", edit_plan=lambda p: p["expert_units"][up].update(expert=False))
+    reject("excluded_keys", excluded_keys={"missing"})
+    reject("replaced_keys", replaced_keys={"missing"})
+    reject("duplicate", replaced_keys=[EMBED, EMBED])
+    reject("overlap", excluded_keys={EMBED}, replaced_keys={EMBED})
+    reject("source tensor", excluded_keys={PAIR})
+    reject("source tensor", replaced_keys={LINEAR + ".weight"})
+    with pytest.raises(ValueError, match="duplicate source tensor"):
+        xc.build_physical_owner_map(plan, headers | {"other": headers[MODEL]})
+    headers[MODEL]["tensors"][LINEAR + ".bias"] = dict(shape=[128], dtype="F16")
+    arch = xc.build_physical_owner_map(plan, headers, excluded_keys=[EMBED])
+    assert arch["expected_leaves"][LINEAR]["has_bias"] and arch["copied_source_keys"] == []
+    reject("bias", replaced_keys={LINEAR + ".bias"})
+
+
+def base_case(tmp_path, *, rates=None, extra=None, leaves=None):
+    root = tmp_path / "src"
+    root.mkdir()
+    rates = rates or {LINEAR: 2}
+    (root / CONFIG).write_text(json.dumps(dict(architectures=[], aux_config={"width": 4}, text_config={"width": 128})))
+    (root / ASSET).write_bytes(b"{}")
+    data = {n + ".weight": torch.zeros(128, 128, dtype=torch.bfloat16) for n in rates}
+    data[EMBED] = torch.ones(5, 128, dtype=torch.bfloat16)
+    save_file(data | (extra or {}), root / MODEL)
+    owners = {n: dict(in_f=128, out_f=128) for n in rates}
+    owners[EMBED] = dict(kind="tensor", shape=[5, 128], dtype="BF16")
+    return inputs(root, dict(expected_leaves=owners | (leaves or {})), rates)
+
+
+def text(**group):
+    return dict(mode="text", excluded_groups={"aux": group})
+
+
+@pytest.fixture
+def auxiliary(tmp_path):
+    data = {"aux.block.weight": torch.ones(4, dtype=torch.float16), "aux.block.bias": torch.zeros(4, dtype=torch.float16),
+            "extra": torch.zeros(2, dtype=torch.float32), "aux2.weight": torch.ones(2, dtype=torch.float32)}
+    leaves = {"aux.block": dict(shape=[4], has_bias=True), "extra": dict(kind="tensor", shape=[2]),
+              "aux2.weight": dict(kind="tensor", shape=[2])}
+    case = base_case(tmp_path, extra=data, leaves=leaves)
+    (case["source_dir"] / "aux.json").write_text("{}")
+    return case
+
+
+TEXT = text(keys=["extra"], prefixes=["aux"], config_keys=["aux_config"], asset_files=["aux.json"])
+HIDDEN = ["aux.block.bias", "aux.block.weight", "extra"]
+
+
+def test_text_selection_and_receipt(auxiliary):
+    out = auxiliary["output_dir"]
+    original = deepcopy(auxiliary["arch_info"])
+    receipt = xc.compile_checkpoint(**auxiliary, component_selection=TEXT)
+    assert receipt["component_selection"] == dict(mode="text", excluded_key_count=3, excluded_bytes=24,
+        excluded_groups={"aux": dict(keys=HIDDEN, config_keys=["aux_config"], asset_files=["aux.json"])})
+    assert auxiliary["backend"].args["excluded_keys"] == HIDDEN and auxiliary["arch_info"] == original
+    tensors = load_file(out / MODEL)
+    assert "aux2.weight" in tensors and not tensors.keys() & set(HIDDEN)
+    cfg = json.loads((out / CONFIG).read_bytes())
+    assert "aux_config" not in cfg and cfg["text_config"] == {"width": 128}
+    assert (out / ASSET).read_bytes() == b"{}" and not (out / "aux.json").exists()
+    assert set(wire.read_exl3_sidecar(out)["tensor_storage"]) == {LINEAR, EMBED, "aux2.weight"}
+
+
+@pytest.mark.parametrize("selection,match", [
+    (dict(TEXT, mode="full"), "mode"), (dict(TEXT, unknown=1), "component_selection"),
+    (text(keys=["unknown"]), "unknown"), (text(keys=["extra", "extra"]), "duplicate"),
+    (text(prefixes=["au"]), "unmatched"), (text(prefixes=[""]), "invalid"),
+    (text(keys=[LINEAR + ".weight"]), "protected tensor"), (text(keys=["aux.block.bias"]), "partial"),
+    (text(config_keys=["text_config"]), "protected"), (text(config_keys=["unknown"]), "missing"),
+    (text(asset_files=["unknown"]), "missing"), (text(asset_files=["../aux.json"]), "invalid"),
+    (text(asset_files=[CONFIG]), "invalid"), (text(asset_files=[MODEL]), "invalid"),
+    (text(keys=[]), "invalid"), (text(unknown=["x"]), "invalid"),
+    *[(dict(mode="text", excluded_groups=TEXT["excluded_groups"] | {"other": group}), "overlapping")
+      for group in (dict(prefixes=["aux."]), dict(config_keys=["aux_config"]), dict(asset_files=["aux.json"]))],
+])
+def test_invalid_component_selection(auxiliary, selection, match):
+    refuses(auxiliary, match, component_selection=selection)
+
+
+def test_cannot_exclude_head(auxiliary):
+    refuses(auxiliary, "protected tensor", component_selection=TEXT, head_leaf="aux.block")
+
+
+def test_excluded_shard_reads_header_only_unless_pinned(tmp_path, monkeypatch):
+    case = base_case(tmp_path)
+    src, first = case["source_dir"], "model-00001-of-00002.safetensors"
+    (src / MODEL).rename(src / first)
+    second = src / "model-00002-of-00002.safetensors"
+    save_file({"aux.data": torch.ones(16, dtype=torch.float32)}, second)
+    case.update(component_selection=text(prefixes=["aux."]), backend=Writer(shard=first))
+    refuses(case, "sha256 mismatch", source_sha256={second.name: BAD_HASH}, backend=object())
+    length = int.from_bytes(second.read_bytes()[:8], "little")
+    reads, pread = [], os.pread
+    with second.open("rb") as file:
+        def read(fd, n, pos):
+            if os.path.sameopenfile(fd, file.fileno()):
+                reads.append((n, pos))
+            return pread(fd, n, pos)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "pread", read)
+            receipt = xc.compile_checkpoint(**case)
+    assert receipt["component_selection"]["excluded_bytes"] == 64
+    assert reads == [(8, 0), (length, 8)]
+
+
+@pytest.mark.parametrize("mtp,vision", [(True, False), (False, True)])
+def test_auxiliary_backend_contract(auxiliary, mtp, vision):
+    flags = dict(mtp_model=mtp, vision_model=vision)
+    refuses(auxiliary, "text mode", component_selection=TEXT, **flags)
+    with pytest.raises(ValueError, match="backend that constructs"):
+        xc._Exllamav3Backend("1.7.4").compile({}, None, {}, **flags)
+
+
+def test_default_backend_hides_selected_keys_and_pins_pool_reads(auxiliary, monkeypatch):
+    class Variant:
+        def __init__(self, main):
+            self.main = main
+
+        def has_tensor(self, k):
+            return k in self.main
+
+    def module(name, **values):
+        mod = ModuleType(name)
+        vars(mod).update(values)
+        monkeypatch.setitem(sys.modules, name, mod)
+        return mod
+
+    src = auxiliary["source_dir"]
+    raw = load_file(src / MODEL)
+    entry = auxiliary["allocation"][LINEAR]
+    path = auxiliary["pool"] / entry["cache_key"].path
+    entry["sha256"] = bytes_sha256hex(path.read_bytes())
+
+    def compile_model(args, model, config, tokenizer):
+        view = config.stc
+        assert view.has_tensor(EMBED) and view.has_tensor(LINEAR + ".trellis")
+        assert all(not view.has_tensor(k) and view.get_tensor(k, optional=True) is None for k in HIDDEN)
+        flip_last_byte(path)
+        view.get_tensor(LINEAR + ".trellis")
+
+    loader = Namespace(from_directory=lambda _: Namespace(stc=raw))
+    factory = Namespace(from_config=lambda _: None)
+    module("exllamav3", Config=loader, Model=factory, Tokenizer=factory)
+    module("exllamav3.version", __version__="1.7.4")
+    module("exllamav3.conversion", compile=Namespace(compile_model=compile_model, create_quantization_config_json=None))
+    module("exllamav3.loader")
+    module("exllamav3.loader.safetensors", VariantSafetensorsCollection=Variant, convert_dtype=None)
+    refuses(auxiliary, "sha256 mismatch", backend=None, component_selection=TEXT)
+
+
+RING, TABLE, AUX = "net.ring", "net.ring.table", "net.ring.aux"
+
+
+@pytest.fixture
+def ring(tmp_path):
+    raw = {TABLE: torch.ones(8, 16, dtype=torch.bfloat16), AUX: torch.zeros(2, dtype=torch.int64)}
+    leaves = {RING: {"kind": "ple", "rows": 8, "dim": 16, "heads": 2, "layers": 1},
+              TABLE: dict(kind="tensor", shape=[8, 16])}
+    case = base_case(tmp_path, extra=raw, leaves=leaves)
+    path = tmp_path / xc.SIDECAR
+    data = {f"{RING}.shard_{i}.trellis": torch.full((4, 3), i, dtype=torch.int16) for i in (0, 1)}
+    data.update({RING + ".head_bias": torch.zeros(2, 16, dtype=torch.float16),
+                 RING + ".head_offsets": torch.zeros(2, dtype=torch.int64),
+                 RING + ".head_vocab_sizes": torch.ones(2, dtype=torch.int64),
+                 RING + ".layer_multipliers": torch.ones(1, dtype=torch.int64)})
+    save_file(data, path, metadata=dict(format="exl3_ngram_trellis", version="1", codebook="mul1", K="2",
+                                        rows="8", row_dim="16", shard_rows="4", source="raw"))
+    return case, dict(path=path, leaf=RING, sha256=bytes_sha256hex(path.read_bytes()), replaced_keys=[TABLE, AUX], row_count=8)
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_verified_ring_sidecar_release(ring, local):
+    case, spec = ring
+    out, source = case["output_dir"], spec["path"]
+    if local:
+        (case["source_dir"] / xc.SIDECAR).write_bytes(source.read_bytes())
+        del spec["path"]
+    receipt = xc.compile_checkpoint(**case, ring_replacement=spec)
+    assert case["backend"].args["replaced_ring_keys"] == [AUX, TABLE]
+    assert TABLE in case["arch_info"]["expected_leaves"]
+    size = (out / xc.SIDECAR).stat().st_size
+    assert receipt["ring_replacement"] == dict(leaf=RING, source_sha256=spec["sha256"], replaced_keys=[AUX, TABLE],
+                                               replaced_bytes=272, sidecar_bytes=size, fixed_bytes_delta=size - 272)
+    index = json.loads((out / xc.INDEX).read_bytes())
+    assert set(index["weight_map"].values()) == {MODEL}
+    assert not any(k.startswith(RING) for k in index["weight_map"])
+    headers, markers, _, _ = xc.read_checkpoint_headers(out)
+    assert headers[xc.SIDECAR]["__metadata__"]["source"] == ""
+    actual = load_file(out / xc.SIDECAR)
+    assert all(torch.equal(actual[k], t) for k, t in load_file(source).items())
+    arch = deepcopy(case["arch_info"])
+    del arch["expected_leaves"][TABLE]
+    cfg = json.loads((out / CONFIG).read_bytes())
+    assert wire.validate_strict_exllamav3_1_7(cfg, wire.read_exl3_sidecar(out), headers, markers, dict(arch, index=index)) == []
+
+
+@pytest.mark.parametrize("change,match", [
+    (dict(sha256=BAD_HASH), "sha256 mismatch"), (dict(sha256="bad"), "sha256"),
+    (dict(row_count=True), "row_count"), (dict(row_count=7), "row_count"),
+    (dict(replaced_keys=[TABLE]), "double ownership"), (dict(replaced_keys=[AUX]), "double ownership"),
+    (dict(replaced_keys=[TABLE, TABLE]), "duplicate"), (dict(replaced_keys=["missing"]), "unknown"),
+    (dict(replaced_keys=[]), "empty"), (dict(replaced_keys=[LINEAR + ".weight"]), "protected"),
+    (dict(leaf="other"), "ring leaf"), (dict(path=None), "cannot open"),
+])
+def test_invalid_ring_never_calls_backend(ring, change, match):
+    case, spec = ring
+    refuses(case, match, backend=object(), ring_replacement=spec | change)
+
+
+def test_ring_contract_and_dual_ownership(ring):
+    case, spec = ring
+    missing = dict(spec)
+    del missing["replaced_keys"]
+    refuses(case, "ring_replacement", ring_replacement=missing)
+    refuses(case, "protected", ring_replacement=spec, component_selection=text(keys=[TABLE]))
+    refuses(case, "cannot disable", ring_replacement=spec, verify_payload_hashes=False)
+    for leak in (TABLE, RING + ".head_bias"):
+        refuses(case, "double ownership", RuntimeError, ring_replacement=spec, backend=Writer(leak=leak))
+    (case["source_dir"] / xc.SIDECAR).write_bytes(spec["path"].read_bytes())
+    refuses(case, "ambiguous", ring_replacement=spec, backend=object())
+    refuses(case, "double ownership", backend=object())
+
+
+def test_ring_header_must_match_leaf_and_rows(ring):
+    case, spec = ring
+    case["arch_info"]["expected_leaves"][RING]["rows"] = 9
+    refuses(case, "row_count differs", backend=object(), ring_replacement=dict(spec, row_count=9))
+    path = spec["path"]
+    save_file({"foreign.weight": torch.ones(1)}, path)
+    spec.update(sha256=bytes_sha256hex(path.read_bytes()), row_count=None)
+    refuses(case, "outside", backend=object(), ring_replacement=spec)
+
+
+def test_ring_bytes_cannot_change_during_compile(ring):
+    case, spec = ring
+
+    class ChangeRing(Writer):
+        def compile(self, *args, **kwargs):
+            flip_last_byte(spec["path"])
+            super().compile(*args, **kwargs)
+
+    refuses(case, "payload sha256 mismatch for net.ring", backend=ChangeRing(), ring_replacement=spec)
+
+
+def flip_last_byte(path):
+    data = bytearray(path.read_bytes())
+    data[-1] ^= 1
+    path.write_bytes(data)
+
+
+def test_bounded_file_and_tensor_digests(tmp_path, monkeypatch):
+    path = tmp_path / "spans"
+    block = bytes(1 << 22) + b"1"
+    raw = b"head" + block + b"last"
+    path.write_bytes(raw)
+    header = {"tail": dict(data_offsets=[len(block), len(block) + 4]), "body": dict(data_offsets=[0, len(block)])}
+    pread, reads = os.pread, []
+
+    def record(fd, n, pos):
+        reads.append((n, pos))
+        return pread(fd, n, pos)
+
+    with path.open("rb") as file:
+        monkeypatch.setattr(os, "pread", record)
+        fd = file.fileno()
+        assert pool.hash_safetensors_fd(fd, len(raw), 4, header, tensor_keys={"body"}) == (
+            bytes_sha256hex(raw), {"body": bytes_sha256hex(block)})
+        assert reads == [(4, 0), (1 << 22, 4), (1, 4 + (1 << 22)), (4, 4 + len(block)), (1, len(raw))]
+        with pytest.raises(ValueError, match="offsets"):
+            pool.hash_safetensors_fd(fd, len(raw), 4, {"tail": header["tail"]})
+        with pytest.raises(ValueError, match="grew"):
+            pool.hash_safetensors_fd(fd, 4, 4, {})
+        with pytest.raises(ValueError, match="truncated"):
+            pool.hash_safetensors_fd(fd, len(raw) + 1, len(raw) + 1, {})
+
+
+def test_reader_pins_and_payload_corruption(tmp_path):
+    case = base_case(tmp_path)
+    key = case["allocation"][LINEAR]["cache_key"]
+    path = case["pool"] / key.path
+    size = path.stat().st_size
+    sha = bytes_sha256hex(path.read_bytes())
+    reader = pool.Exl3Reader([tmp_path / "absent", case["pool"]])
+    assert pool.Exl3Reader([]).entry_digests(key) is None
+    pin = dict(path=key.path, size=size)
+    assert reader.get(key, sha256=sha) == pin
+    found, header = reader.tensor_header(key, size=size, sha256=sha)
+    assert found == pin and header["trellis"]["shape"] == [8, 8, 32]
+    assert reader.locate_header(key, sha256=sha) == (str(case["pool"].resolve()), pin, header)
+    assert reader.read_tensors(key, sha256=sha)[1]["mul1"].item() == 0x83DCD12D - 2**32
+    digest, parts = reader.entry_digests(key, size=size, sha256=sha)
+    assert digest == sha and parts["trellis"] == bytes_sha256hex(bytes(4096))
+    assert parts["mul1"] == bytes_sha256hex(bytes.fromhex("2dd1dc83"))
+    with pytest.raises(ValueError, match="pinned size"):
+        reader.entry_digests(key, size=size - 1)
+    flip_last_byte(path)
+    assert reader.get(key) == pin
+    for read in (reader.get, reader.tensor_header, reader.locate_header, reader.read_tensors, reader.entry_digests):
+        with pytest.raises(ValueError, match="invalid EXL3 sha256"):
+            read(key, sha256="x" * 64)
+        with pytest.raises(ValueError, match="sha256 mismatch"):
+            read(key, sha256=sha)
+
+
+@pytest.mark.parametrize("key", [EMBED, LINEAR + ".trellis", LINEAR + ".mul1", STACK + ".1.down_proj.trellis"])
+def test_changed_backend_bytes_never_publish(tmp_path, key):
+    mixed = key.startswith(STACK)
+    rates = {STACK + ".0.down_proj": 2, STACK + ".1.down_proj": 3} if mixed else None
+    case = base_case(tmp_path, rates=rates)
+    if key.endswith(".mul1"):
+        refuses(case, "mul1", wire.MalformedExl3CheckpointError, backend=Writer(flip=key))
+    else:
+        emitted = key.replace(".trellis", ".ext.trellis") if mixed else key
+        refuses(case, "payload sha256 mismatch for " + emitted, backend=Writer(flip=key))
+
+
+def test_release_file_must_match_hash_from_writer(tmp_path, monkeypatch):
+    write = xc.write_aligned_shard
+
+    def change_after_write(path, *args, **kwargs):
+        result = write(path, *args, **kwargs)
+        path.chmod(0o600)
+        flip_last_byte(path)
+        return result
+
+    monkeypatch.setattr(xc, "write_aligned_shard", change_after_write)
+    refuses(base_case(tmp_path), "model.safetensors: sha256 mismatch")
+
+
+def test_compile_pins_and_unmodified_release(tmp_path):
+    case = base_case(tmp_path)
+    src = case["source_dir"]
+    entry = case["allocation"][LINEAR]
+    (src / xc.INDEX).write_text(json.dumps({"weight_map": {LINEAR + ".weight": MODEL, EMBED: MODEL}}))
+    pins = {name: bytes_sha256hex((src / name).read_bytes()) for name in (MODEL, CONFIG, ASSET, xc.INDEX)}
+    refuses(case, "cannot disable", source_sha256={}, verify_payload_hashes=False)
+    refuses(case, "boolean", verify_payload_hashes=1)
+    for bad in ([], {"../tokens.json": BAD_HASH}, {ASSET: "x"}, {"missing": BAD_HASH}):
+        refuses(case, "source_sha256", source_sha256=bad)
+    for name in pins:
+        refuses(case, "sha256 mismatch", source_sha256=pins | {name: BAD_HASH})
+    (src / "omitted").write_bytes(b"")
+    refuses(case, "missing asset", source_sha256={"omitted": bytes_sha256hex(b"")})
+    entry["sha256"] = None
+    refuses(case, "allocation sha256")
+    entry["sha256"] = BAD_HASH
+    refuses(case, "cannot disable", verify_payload_hashes=False)
+    refuses(case, "sha256 mismatch", backend=object())
+    entry["sha256"] = bytes_sha256hex((case["pool"] / entry["cache_key"].path).read_bytes())
+    receipt = xc.compile_checkpoint(**case, source_sha256=pins, verify_payload_hashes=True)
+    out = case["output_dir"]
+    assert receipt["files"][ASSET]["sha256"] == pins[ASSET]
+    assert receipt["files"][MODEL]["sha256"] == bytes_sha256hex((out / MODEL).read_bytes())
+    assert torch.equal(load_file(out / MODEL)[EMBED], torch.ones(5, 128, dtype=torch.bfloat16))
+
+
+def test_unpinned_full_mode_preserves_release(tmp_path):
+    case = base_case(tmp_path)
+    default = xc.compile_checkpoint(**case)
+    full = xc.compile_checkpoint(**(case | dict(output_dir=tmp_path / "full")), verify_payload_hashes=False,
+                                 component_selection=dict(mode="full"))
+    assert default["files"] == full["files"] and "component_selection" not in default
+    assert full["component_selection"] == dict(mode="full", excluded_groups={}, excluded_key_count=0, excluded_bytes=0)
+
+
+def test_nullable_rotation_and_hint_round_trip():
+    common = dict(quant_format="exl3", rotation=dict(kind="hadamard", block_size=128),
+                  compute_hint=dict(prefill_activation="int8", out_dtype="fp16"))
+    rows = {"a": common, "b": common, "c": dict(common, rotation={"kind": "hadamard"}, compute_hint={"out_dtype": "fp16"}),
+            "d": dict(common, rotation=None, compute_hint=None)}
+    compact = wire.compact_leaf_storage(rows)
+    assert compact["leaf_defaults"] == {"quant_format": "exl3"}
+    assert wire.expand_leaf_storage(**compact, leaf_names=rows) == rows
+
+
+def test_compressor_object_api(monkeypatch):
+    class Compressor:
+        def compress(self, payload):
+            return b"frame" + payload
+
+    monkeypatch.setitem(sys.modules, "compression", None)
+    monkeypatch.setitem(sys.modules, "zstandard", Namespace(ZstdCompressor=Compressor))
+    assert wire.compress_exl3_sidecar(b"data", "zstd") == b"framedata"

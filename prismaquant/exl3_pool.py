@@ -1,9 +1,8 @@
 """EXL3 pools hold one file per linear, rate and precision.
 
 The safetensors ``__metadata__`` binds the schema and the exact ``CacheKey``. A lookup opens each path below a
-pool with ``O_NOFOLLOW`` and reads only the header of a regular file whose size is ``8 + header_len + data end``.
-A published file is complete: it is staged, synced and linked without replacement. Nothing here hashes payload
-bytes; SHA-256 belongs to release publication.
+pool with ``O_NOFOLLOW`` and checks the header and file size. Header lookups read payloads only for a SHA-256 pin.
+The compiler also requests a digest for each tensor. Publication stages, syncs and links each file once.
 
 Readers check directories in descending bandwidth order. They skip unavailable pools and changed RDMA mounts.
 """
@@ -14,7 +13,7 @@ import os
 import stat
 import threading
 
-from .digests import DIRECT_ASCII_STRICT as codec
+from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, bytes_sha256hex, is_sha256hex
 from .exl3_backend import _exl3_decoder, exl3_device, require_exl3_version as require_exl3_version
 from .exl3_header import check_exl3_header as check_exl3_header, check_exl3_header_key
 from .exl3_spec import (CODEBOOK, DEFAULT_EXL3_ROTATION, EXTENDED_FORMAT, MAX_SAFETENSORS_HEADER_BYTES,
@@ -172,6 +171,59 @@ def _read_into(fd, view):
         done += n
 
 
+def _check_sha256_pin(sha256):
+    if sha256 is not None and not is_sha256hex(sha256):
+        raise ValueError("invalid EXL3 sha256 pin")
+
+
+def _verify_digest(fd, size, digest, expected, where):
+    if os.pread(fd, 1, size):
+        raise ValueError(f"{where}: file grew during verification")
+    if expected is not None and digest != expected:
+        raise ValueError(f"{where}: sha256 mismatch (expected {expected}, got {digest})")
+    return digest
+
+
+def _hash_span(fd, begin, end, file_hasher, where, tensor=None):
+    while begin < end:
+        block = os.pread(fd, min(1 << 22, end - begin), begin)
+        if not block:
+            raise ValueError(f"{where}: truncated file")
+        file_hasher.update(block)
+        if tensor is not None:
+            tensor.update(block)
+        begin += len(block)
+
+
+def hash_safetensors_fd(fd, size, start, header, *, expected_sha256=None, tensor_keys=None, where=""):
+    """Return the file SHA-256 and selected tensor digests in one bounded pass."""
+    _check_sha256_pin(expected_sha256)
+    if not 0 <= start <= size:
+        raise ValueError(f"{where}: invalid data start")
+    file_hasher, digests = IncrementalSha256(), {}
+
+    _hash_span(fd, 0, start, file_hasher, where)
+    cursor = 0
+    for key, record in sorted(header.items(), key=lambda item: item[1]["data_offsets"]):
+        begin, end = record["data_offsets"]
+        if type(begin) is not int or type(end) is not int or begin != cursor or not begin <= end <= size - start:
+            raise ValueError(f"{where}: invalid offsets for {key}")
+        tensor = IncrementalSha256() if tensor_keys is None or key in tensor_keys else None
+        _hash_span(fd, start + begin, start + end, file_hasher, where, tensor)
+        if tensor is not None:
+            digests[key] = tensor.hexdigest()
+        cursor = end
+    if start + cursor != size:
+        raise ValueError(f"{where}: invalid tensor data size")
+    return _verify_digest(fd, size, file_hasher.hexdigest(), expected_sha256, where), digests
+
+
+def _hash_fd(fd, size, expected_sha256, where):
+    file_hasher = IncrementalSha256()
+    _hash_span(fd, 0, size, file_hasher, where)
+    return _verify_digest(fd, size, file_hasher.hexdigest(), expected_sha256, where)
+
+
 class Exl3Reader:
     def __init__(self, tiers):
         """Accept a directory or a sequence of paths and scratch tiers. Only a pinned tier enables pinned reads."""
@@ -245,8 +297,9 @@ class Exl3Reader:
             with _PINNED_LOCK:
                 _PINNED_HELD -= held
 
-    def _entry(self, i, key, size, payload, shape=None):
+    def _entry(self, i, key, size, payload, shape=None, *, sha256=None, digests=False):
         """Return the entry, None for a miss or False if this path holds another key."""
+        _check_sha256_pin(sha256)
         pool_fd = self._pool_fd(i)
         if pool_fd is None:
             return None
@@ -261,15 +314,24 @@ class Exl3Reader:
             found = _safetensors_metadata(lambda offset, n: _cache_entry_bytes(fd, offset, n), info.st_size, key, key.path, shape)
             if not found:
                 return found
+            if digests:
+                header = found[1]
+                start = info.st_size - max(h["data_offsets"][1] for h in header.values())
+                return hash_safetensors_fd(fd, info.st_size, start, header, expected_sha256=sha256, where=key.path)
             data = None
             if payload:
                 import numpy as np
 
                 data, held = self._host_buffer(info.st_size)
                 try:
-                    _read_into(fd, memoryview(np.asarray(data)))
+                    view = memoryview(np.asarray(data))
+                    _read_into(fd, view)
+                    if sha256 is not None:
+                        _verify_digest(fd, info.st_size, bytes_sha256hex(view), sha256, key.path)
                 finally:
                     self._release_pinned(held)  # Charge only reads in flight.
+            elif sha256 is not None:
+                _hash_fd(fd, info.st_size, sha256, key.path)
             return dict(path=key.path, size=info.st_size), *found, data
         except FileNotFoundError:
             return None
@@ -279,10 +341,12 @@ class Exl3Reader:
             for fd in fds:
                 os.close(fd)
 
-    def _first_with_pool(self, key, size, payload, shape=None):
+    def _first_with_pool(self, key, size, payload, shape=None, *, sha256=None, digests=False):
+        _check_sha256_pin(sha256)
         conflict = None
         for i, (where, _, _) in enumerate(self.pools):
-            entry = self._entry(i, key, size, payload and conflict is None, shape)
+            entry = self._entry(i, key, size, payload and conflict is None, shape,
+                                sha256=sha256 if conflict is None else None, digests=digests and conflict is None)
             if entry is False:
                 conflict = where
             elif entry:
@@ -291,36 +355,40 @@ class Exl3Reader:
                 return where, entry
         return None
 
-    def _first(self, key, size, payload, shape=None):
-        found = self._first_with_pool(key, size, payload, shape)
+    def _first(self, key, size, payload, shape=None, *, sha256=None, digests=False):
+        found = self._first_with_pool(key, size, payload, shape, sha256=sha256, digests=digests)
         return found[1] if found else None
 
-    def locate_header(self, key, *, size=None):
+    def entry_digests(self, key, *, size=None, sha256=None):
+        """Return the file and tensor SHA-256 digests, or None on a miss."""
+        return self._first(key, size, False, sha256=sha256, digests=True)
+
+    def locate_header(self, key, *, size=None, sha256=None):
         """Return the directory, pin and tensor header for the first hit."""
-        found = self._first_with_pool(key, size, False)
+        found = self._first_with_pool(key, size, False, sha256=sha256)
         if found:
             where, (pin, _, header, _) = found
             return where, pin, header
         return None
 
-    def get(self, key, *, size=None, shape=None):
-        """The pin record ``{"path", "size"}`` from the header alone, or ``None`` for an absent or other entry."""
-        entry = self._first(key, size, False, shape)
+    def get(self, key, *, size=None, shape=None, sha256=None):
+        """The pin record ``{"path", "size"}``, or ``None`` for an absent or other entry."""
+        entry = self._first(key, size, False, shape, sha256=sha256)
         return entry[0] if entry else None
 
-    def tensor_header(self, key, *, size=None):
-        """The pin record and ``{name: {dtype, shape, data_offsets}}`` from the header alone, or ``None``."""
-        found = self.locate_header(key, size=size)
+    def tensor_header(self, key, *, size=None, sha256=None):
+        """The pin record and ``{name: {dtype, shape, data_offsets}}``, or ``None``."""
+        found = self.locate_header(key, size=size, sha256=sha256)
         return found[1:] if found else None
 
-    def read_tensors(self, key, *, size=None, shape=None):
+    def read_tensors(self, key, *, size=None, shape=None, sha256=None):
         """Return views into one buffer from one descriptor. A miss returns None."""
+        entry = self._first(key, size, True, shape, sha256=sha256)
+        if entry is None:
+            return None
         import torch
         from .exl3_spec import TORCH_TO_WIRE_DTYPE
 
-        entry = self._first(key, size, True, shape)
-        if entry is None:
-            return None
         pin, meta, header, data = entry
         base = pin["size"] - max((h["data_offsets"][1] for h in header.values()), default=0)
         dtypes = {wire: getattr(torch, name.rpartition(".")[2]) for name, wire in TORCH_TO_WIRE_DTYPE.items()}
