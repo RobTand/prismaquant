@@ -35657,6 +35657,17 @@ difference from the allocation delta. The eight dense buffers use
 `size_gate` caps body bytes, `uniform_control` checks a fixed-rate baseline,
 and `validate_shipcard` replays only compiled evidence for `gold.kl`.
 
+PR 6 adds experimental post-pack QAD in `prismaquant/exl3_qad.py:1` without
+Tessera or exllamav3 imports. `Mul1ScaleAdapter` fits positive ratios for
+signed `mul1` scales `suh` and `svh`, and `ieee_matmul_ctx` sets IEEE precision
+for reconstruction. `peak_balance` and `balance_and_cast_scales` balance active
+channels in FP64 before the F16 cast. `resolve_norm_consumers` and
+`fold_rmsnorm_scales` apply the RMSNorm fold across all declared inputs.
+`inspect_mul1_header` checks leaf layouts, and `rewrite_mul1_scales_safetensors`
+stages paired scales and explicit RMSNorm updates while preserving header,
+padding tail, `.trellis`, `.trellis_ext` and `.mul1` bytes. The writer keeps
+BF16 scales read-only and rejects `bf16_escalation` and diagnostic clamps.
+
 Three artifact containers, one allocator (a fourth, the Gridbook codebook lane,
 was retired 2026-09-02 — §9.2). `EXPORT_CONTAINER` picks the lane (§3.3) and
 constrains the whole run: the GGUF lane hard-gates `PRODUCTION_CACHE=0` and a matching
