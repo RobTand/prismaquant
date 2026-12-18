@@ -1,6 +1,7 @@
 """CPU only. One worker and one child use at most 2 GiB. All shards are metadata fixtures."""
 import copy
 import math
+import pickle
 import subprocess
 import sys
 
@@ -41,8 +42,13 @@ def test_format_only_lane():
     assert spec.render_owner == "exl3" and spec.memory_bytes_for_shape((257, 129)) == 32004
     assert not spec.producer_eligible and not registry.format_is_producer_eligible(fmt, context_by_unit={})
     assert not registry.output_head_formats(None, None, export_container="exl3")
-    with pytest.raises(NotImplementedError, match="#6494 PR 2"):
+    with pytest.raises(NotImplementedError, match="#6494 PR 3"):
         spec.quantize_dequantize(None)
+    # FormatSpec's own lambda defaults do not pickle; its EXL3 accountant does.
+    assert spec == registry.get_format(fmt)
+    assert pickle.loads(pickle.dumps(spec.bits_for_shape_fn)) == spec.bits_for_shape_fn
+    for name in ("exl3_k4", " EXL3_K4", "Exl3_K4", None):
+        assert not exl3_lane.is_exl3_format_name(name)
 
 
 def test_exact_rates_and_canonical_names():
@@ -52,7 +58,13 @@ def test_exact_rates_and_canonical_names():
         k = ex.q256_to_rate(q)
         assert ex.rate_to_q256(k) == q
         assert ex.parse_exl3_format_name("EXL3_K" + suffix) == k
-        assert ex.format_exl3_name(float(k)) == "EXL3_K" + suffix
+        assert ex.format_exl3_name(k) == "EXL3_K" + suffix and type(k) is (float if q % 256 else int)
+    assert ex.q256_to_rate(1024) == 4 and type(ex.q256_to_rate(1024)) is int
+    for rate in (4, 2.5):
+        assert ex.validate_exl3_rate(rate) == rate
+    for json_float in (4.0, 1.0, 8.0):
+        with pytest.raises(ValueError):
+            ex.validate_exl3_rate(json_float)
     for name in ("EXL3_K1.5", "EXL3_K01", "EXL3_K9", "EXL3_K0", "exl3_k2", " EXL3_K2", "EXL3_K4P5"):
         with pytest.raises(ValueError):
             ex.parse_exl3_format_name(name)
@@ -95,6 +107,10 @@ def test_scale_interval_and_advisory_hints():
     assert ex.balance_fp16_scales(1, 1, 2**-16, 1).alpha == .25
     assert ex.balance_fp16_scales(2**-32, 1, 1, 1) == ex.Fp16Balance(False, None, "bf16")
     assert ex.balance_fp16_scales(None, None, 1, 2) == ex.Fp16Balance(True, 1, "fp16")
+    assert ex.balance_fp16_scales(None, None, None, None) == ex.Fp16Balance(True, 1, "fp16")
+    for zero_side in ((None, None, 2**-15, 1), (1, 65520, None, None)):
+        assert ex.balance_fp16_scales(*zero_side) == ex.Fp16Balance(False, None, "bf16")
+    assert ex.balance_fp16_scales(2**-14, 65504, None, None) == ex.Fp16Balance(True, 1, "fp16")
     with pytest.raises(ValueError):
         ex.balance_fp16_scales(None, None, 2, 1)
     valid = dict(prefill_activation="bf16", decode_activation="int8", out_dtype="fp32")
@@ -109,6 +125,8 @@ def test_bidirectional_requirements():
     meta = dict(quant_format="exl3", bits_per_weight=2.5, period16_mask=0x5555)
     tokens = ex.derive_required_must_understand({"q": meta})
     assert tokens == {"period16_mask"} and ex.trellis_tensor_suffix(2.5, period16_mask=0x5555) == ".trellis_ext"
+    with pytest.raises(ValueError, match="rate"):
+        ex.trellis_tensor_suffix(4.0, period16_mask=0)
     assert ex.trellis_tensor_suffix(2.5) == ".trellis"
     assert ex.trellis_tensor_suffix(2, {"sides": "in_only"}) == ".trellis_ext"
     for k in (4.5, 5.5, 6.5):

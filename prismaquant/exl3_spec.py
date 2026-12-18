@@ -45,8 +45,9 @@ def validate_exl3_rate(rate, *, allow_half_bits=True, allow_extended=False):
     rates = STRICT_RATES if allow_half_bits else STRICT_INT_RATES
     if allow_half_bits and allow_extended:
         rates += EXTENDED_HALF_RATES
-    _wire_ok(type(rate) in (int, float) and rate in rates, f"rate {rate!r}")
-    return rates[rates.index(rate)]
+    _wire_ok(type(rate) in (int, float) and type(rate) is (int if rate in STRICT_INT_RATES else float) and rate in rates,
+             f"rate {rate!r}")
+    return rate
 
 def format_exl3_name(rate, *, allow_extended=False):
     k = validate_exl3_rate(rate, allow_extended=allow_extended)
@@ -64,7 +65,8 @@ def rate_to_q256(rate, *, allow_extended=False):
 
 def q256_to_rate(q256, *, allow_extended=False):
     _wire_ok(type(q256) is int and 0 < q256 <= 8 * Q256_UNIT, "q256")
-    return validate_exl3_rate(q256 / Q256_UNIT, allow_extended=allow_extended)
+    whole, part = divmod(q256, Q256_UNIT)
+    return validate_exl3_rate(q256 / Q256_UNIT if part else whole, allow_extended=allow_extended)
 
 
 @dataclass(frozen=True)
@@ -148,7 +150,10 @@ def balance_fp16_scales(u_min, u_max, v_min, v_max):
             _wire_ok(all(type(x) in (int, float) and math.isfinite(x) and x > 0 for x in pair)
                      and pair[0] <= pair[1], "scale extrema")
     if u_min is None or v_min is None:
-        return Fp16Balance(True, 1.0, "fp16")
+        low, high = (v_min, v_max) if u_min is None else (u_min, u_max)
+        if low is None or FP16_NORMAL_MIN <= low and high <= FP16_MAX:
+            return Fp16Balance(True, 1.0, "fp16")
+        return Fp16Balance(False, None, "bf16")
     lo = max(FP16_NORMAL_MIN / u_min, v_max / FP16_MAX)
     hi = min(FP16_MAX / u_max, v_min / FP16_NORMAL_MIN)
     if lo > hi:
@@ -175,7 +180,8 @@ def _rotation(default, override):
 def trellis_tensor_suffix(rate, rotation=None, period16_mask=HALF_MASK):
     _wire_ok(type(period16_mask) is int and 0 <= period16_mask <= 65535, "period16_mask")
     rot = _rotation(DEFAULT_EXL3_ROTATION, {} if rotation is None else rotation)
-    _wire_ok(type(rate) in (int, float) and 1 <= rate <= 8, "rate")
+    _wire_ok(type(rate) in (int, float) and math.isfinite(rate) and 1 <= rate <= 8
+             and (type(rate) is int or rate != int(rate)), "rate")
     if period16_mask == HALF_MASK:
         validate_exl3_rate(rate, allow_extended=True)
     standard = period16_mask == HALF_MASK and rate in STRICT_RATES and rot == DEFAULT_EXL3_ROTATION

@@ -423,12 +423,27 @@ def _draw_inputs(draw):
     return {k: v for k, v in draw.items() if k not in GPU | {"wire-embedding"}}
 
 
+def _draw_token_scope(draw):
+    scopes = {name: src["token_scope"] for name, src in (
+        ("draw", draw),
+        ("capture", draw.get("capture", {}).get("measurement", {})),
+        ("stage1", draw.get("stage1", {}).get("measurement", {})),
+    ) if isinstance(src, dict) and "token_scope" in src}
+    require(all(type(v) is str for v in scopes.values()) and len(set(scopes.values())) <= 1,
+            f"conflicting token_scope across {sorted(scopes)}")
+    return next(iter(scopes.values()), None)
+
+
 def _draw_options(draw, stage):
     options = draw.get(stage, {})
     if stage == "wire" and "tail_experts_per_shard" in draw.get("stage1", {}):
-        return {"tail_experts_per_shard": draw["stage1"]["tail_experts_per_shard"]} | options
-    if stage == "stage1":
-        return {k: draw["wire"][k] for k in ("experts_per_shard", "tail_experts_per_shard") if k in draw["wire"]} | options
+        options = {"tail_experts_per_shard": draw["stage1"]["tail_experts_per_shard"]} | options
+    elif stage == "stage1":
+        options = {k: draw["wire"][k] for k in ("experts_per_shard", "tail_experts_per_shard") if k in draw["wire"]} | options
+    if stage in ("capture", "stage1") and (scope := _draw_token_scope(draw)) is not None:
+        measurement = options.get("measurement", {})
+        if stage == "stage1" or (isinstance(measurement, dict) and measurement.get("capture_hout_diag")):
+            options = options | {"measurement": {"token_scope": scope} | measurement}
     return options
 
 

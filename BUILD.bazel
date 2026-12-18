@@ -6570,6 +6570,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_campaign_probe",
+        ":prismaquant/pact_planning_contracts",
         ":prismaquant/row_embedding",
         ":prismaquant/sensitivity_probe",
         ":prismaquant/source_read_plan",
@@ -11743,6 +11744,23 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/exl3_cache",
+    srcs = [
+        "prismaquant/exl3_cache.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/digests",
+        ":prismaquant/exl3_spec",
+        ":prismaquant/shipcard",
+        "@pq_pip//numpy",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/tessera_calibration_forward",
     srcs = [
         "prismaquant/tessera_calibration_forward.py",
@@ -13515,6 +13533,19 @@ pq_py_library(
         ":tools/g3job/g3_lib",
         ":tools/g3job/g3_offline_decoded_kl",
         ":tools/g3job/g3_source_reads",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/exl3_encode",
+    srcs = [
+        "prismaquant/exl3_encode.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/exl3_spec",
+        ":prismaquant/memory_management",
+        "@pq_pip//torch",
     ],
 )
 
