@@ -3801,6 +3801,21 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/exl3_compile",
+    srcs = [
+        "prismaquant/exl3_compile.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/exl3_pool",
+        ":prismaquant/exl3_spec",
+        ":prismaquant/io_rs",
+        ":prismaquant/safetensors_header",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/tessera_row_stream",
     srcs = [
         "prismaquant/tessera_row_stream.py",
@@ -5197,6 +5212,11 @@ pq_py_library(
     srcs = [
         "archive/gridbook_lane_2026-09-02/scripts/pb_validation/pb_flag_shim.py",
     ],
+)
+
+filegroup(
+    name = "files/tools/flux/exl3",
+    srcs = glob(["tools/flux/exl3/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
 pq_py_library(

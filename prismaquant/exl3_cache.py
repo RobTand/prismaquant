@@ -43,5 +43,5 @@ class Exl3Cache(Exl3Reader):
         entry = self.load_tensors(key, size=size)
         if entry is None:
             raise FileNotFoundError(key.path)
-        return decode_linear_tensors(entry[0], in_features, out_features, key.rate,
-                                     dtype=dtype, device=device, backend=backend)
+        return decode_linear_tensors(entry[0], in_features, out_features, key.rate, dtype=dtype, device=device,
+                                     backend=backend, exl3_version=key.exl3_version)

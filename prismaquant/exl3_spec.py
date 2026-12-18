@@ -284,6 +284,14 @@ def _ple_shapes(leaf, spec, shard):
 def _leaf_shapes(leaf, meta, spec, shards, markers, errors, defaults):
     fmt = meta.get("quant_format")
     entries = {key.removeprefix(leaf + "."): value for key, value in meta["stored_tensors"].items()}
+    if fmt is None and spec.get("kind") == "tensor":
+        shape = spec["shape"]
+        _wire_ok(type(shape) is list, f"{leaf} shape")
+        _wire_dims(*shape)
+        dtype = spec.get("dtype")
+        tag = None if dtype is None else TORCH_TO_WIRE_DTYPE.get(dtype, dtype)
+        _wire_ok(tag is None or tag in _WIDTH, f"{leaf} dtype")
+        return {"": (tag, shape)}
     if fmt is None and spec.get("kind") == "ple":
         return _ple_shapes(leaf, spec, shards[_SIDECAR])
     if fmt is None and spec.get("kind") == "embed_tokens":
@@ -373,19 +381,23 @@ def _exl3_summary(config):
         _wire_ok(type(data[key]) in (float, int) and data[key] > 0, key)
     return _typed_setting(data)
 
-def validate_strict_exllamav3_1_7(cfg, qcfg, shard_headers, marker_bytes_map, arch_info) -> list[str]:
+def validate_strict_exllamav3_1_7(cfg, qcfg, shard_headers, marker_bytes_map, arch_info, *,
+                                  allow_missing_config_qcfg=False) -> list[str]:
     """Return strict violations. Reject structural errors before classification.
 
-    PR 4 reads shard files. Supply {filename: {header_len, data_size, tensors,
+    ``exl3_compile.read_checkpoint_headers`` reads shard files. Supply {filename: {header_len, data_size, tensors,
     __metadata__?}} from physical headers and file sizes, and each .mul1 payload
     as four bytes. arch_info supplies the parsed index, expected_leaves by path
     (in_f, out_f, has_bias, is_dsv4_attn, shape or ring dimensions), fused_groups,
     gated and has_separate_lm_head. No tensor payload other than markers is read.
+    With ``allow_missing_config_qcfg`` a cfg without ``quantization_config`` skips the parity check.
     """
     try:
         summary = dict(qcfg)
         storage = summary.pop("tensor_storage")
-        _wire_ok(_exl3_summary(cfg["quantization_config"]) == _exl3_summary(summary), "config parity")
+        own = _exl3_summary(summary)
+        _wire_ok(type(allow_missing_config_qcfg) is bool and (allow_missing_config_qcfg and "quantization_config" not in cfg
+                 or _exl3_summary(cfg["quantization_config"]) == own), "config parity")
         _wire_ok(qcfg["format_version"] == FORMAT_VERSION and qcfg["compat_profile"] in (COMPAT_STRICT, COMPAT_EXTENDED)
                  and qcfg["quant_method"] == QUANT_METHOD and qcfg["codebook"] == CODEBOOK, "format or profile")
         expected = arch_info["expected_leaves"]
@@ -411,9 +423,9 @@ def validate_strict_exllamav3_1_7(cfg, qcfg, shard_headers, marker_bytes_map, ar
             spec = expected[leaf]
             shapes = _leaf_shapes(leaf, meta, spec, shard_headers, marker_bytes_map, errors, defaults)
             stored = meta["stored_tensors"]
-            _wire_ok(stored.keys() == {f"{leaf}.{s}" for s in shapes}, f"{leaf} suffixes")
+            _wire_ok(stored.keys() == {f"{leaf}.{s}" if s else leaf for s in shapes}, f"{leaf} suffixes")
             for suffix, (tag, dims) in shapes.items():
-                key = f"{leaf}.{suffix}"
+                key = f"{leaf}.{suffix}" if suffix else leaf
                 dtype, shape, count = tensors.pop(key)
                 desc = stored[key]
                 _wire_dims(*desc["shape"], desc["n_bytes"])

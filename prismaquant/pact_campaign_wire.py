@@ -1193,15 +1193,16 @@ def exl3_wires(weights, formats, root, catalog, *, backend=None, header_only=Fal
         if entry is None:
             raise FileNotFoundError(key.path)
         pin, tensors = (entry, None) if header_only else entry[:2]
-        return name, fmt, dict(shape=shape, cache_path=key.path, cache_size=pin["size"], wire_sha256=None), tensors
+        return name, fmt, dict(shape=shape, cache_path=key.path, cache_size=pin["size"], wire_sha256=None), tensors, key
 
     pairs = ((n, f) for n in weights for f in formats)
     with closing(_prefetch_chunks(pairs, read, "cpu")) as entries:
-        for name, fmt, cell, tensors in entries:
+        for name, fmt, cell, tensors, key in entries:
             cells[name][fmt] = cell
             if not header_only:
                 renders[name, fmt] = render_exl3(weights[name], fmt, qname=name,
-                                                  levers=dict(exl3_tensors=tensors, exl3_backend=backend))
+                                                  levers=dict(exl3_tensors=tensors, exl3_backend=backend,
+                                                              exl3_version=key.exl3_version))
             del tensors
     return renders, cells
 

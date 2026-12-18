@@ -35599,7 +35599,7 @@ The three export paths below are unchanged.
 `prismaquant/exl3_spec.py:1` prices each padded linear, token embedding and
 PLE ring. The validator checks parsed physical headers, the model index and
 each four-byte marker. A PLE sidecar requires an index even for one model shard.
-PR 4 will read the shard files. A malformed checkpoint fails both profiles.
+`prismaquant/exl3_compile.py:1` reads the shard files. A malformed checkpoint fails both profiles.
 The strict profile requires integer DSV4 attention rates and one rate per
 MoE layer and projection. Gate and up share a rate. Down is independent.
 Extended checkpoints must declare all required extensions in `must_understand`.
@@ -35627,6 +35627,26 @@ declared geometry. Only the disk price includes the four-byte marker.
 receipt. A capacity-only schedule makes no latency claim. Container specs
 with `pact_lane="exl3"` omit Tessera mounts. The default still requires the
 pinned read-only mount.
+
+PR 4 compiles a pool into a release. `prismaquant/exl3_compile.py:1` runs the
+exllamav3 1.7.4 `compile_model` with `model_stc=True` over a
+`VariantSafetensorsCollection` that serves each allocated linear from the pool.
+That mode skips the upstream dropped-tensor guard, so the compiler compares the
+emitted tensors with the source and pool inventory and refuses any missing,
+extra or duplicate key. A separate `lm_head` sets `tie_word_embeddings` false
+at the root and in `text_config`. The untie byte delta goes only in the compile
+receipt. The release writes each shard again with its data at a 4096 B
+boundary and the tensors in four tiers of descending alignment. One `pq-io-rs`
+`write_concat` pass writes and hashes each shard. `config.json` and
+`quantization_config.json` are rebuilt from the emitted headers, without
+`original_quantization_config`. The validator then tags the release
+`exllamav3-1.7-strict` or `extended`, and a rename publishes it with
+`SHA256SUMS`. A container spec with `pact_lane="exl3"` sets `PACT_LANE`, and a
+container stage refuses a plan from the other lane. The default decode and
+compile backends refuse an installed `exllamav3.version` that differs from the
+pool key. `tools/flux/exl3/Containerfile.spark` and
+`tools/flux/exl3/Containerfile.celestia` install a hash-checked exllamav3 wheel
+on a base image pinned by digest.
 
 Three artifact containers, one allocator (a fourth, the Gridbook codebook lane,
 was retired 2026-09-02 — §9.2). `EXPORT_CONTAINER` picks the lane (§3.3) and

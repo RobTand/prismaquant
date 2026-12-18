@@ -26,7 +26,8 @@ def _exl3_render(weight, fmt=None, *, qname=None, activations=None, levers=None)
     if not levers or "exl3_tensors" not in levers:
         raise ValueError(f"{qname}: EXL3 render requires the encoded exl3_tensors")
     return decode_linear_tensors(levers["exl3_tensors"], *reversed(weight.shape), parse_exl3_format_name(fmt),
-                                 dtype=weight.dtype, device=weight.device, backend=levers.get("exl3_backend"))
+                                 dtype=weight.dtype, device=weight.device, backend=levers.get("exl3_backend"),
+                                 exl3_version=levers.get("exl3_version"))
 
 
 @dataclass(frozen=True, slots=True)

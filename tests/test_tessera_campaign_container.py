@@ -1071,8 +1071,9 @@ def test_exl3_checkout_without_tessera(tmp_path, stage):
     environment = contract["pact_container_environment"]
     env = environment(stage, image, lane="exl3")
     request = dict(pact_stage=stage, pact_lane="exl3", checkout_mount=checkout, env=env, container=dict(image=image))
-    assert env == dict(PYTHONPATH="/workspace", PACT_IMAGE_DIGEST=image.split("@")[1]) | (
+    assert env == dict(PYTHONPATH="/workspace", PACT_IMAGE_DIGEST=image.split("@")[1], PACT_LANE="exl3") | (
         {"FLA_CACHE_MODE": "strict"} if stage == "stage1" else {})
+    assert "PACT_LANE" not in environment(stage, image)
     assert runner._prepare_pact_built_bank(request, command, str(tmp_path)) is None
     assert runner.verify_pinned_import(request, cwd=str(tmp_path))["pinned_by_default"]
     argv = runner.podman_command(request, command, cwd=str(tmp_path), admission=ADMISSION | dict(source=source),

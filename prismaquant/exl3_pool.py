@@ -105,7 +105,7 @@ def _safetensors_metadata(read, size, key, where, shape=None):
         if meta["key"] != key.text():
             return None
         _check_exl3_header(header, key.rate, shape)
-        return meta
+        return meta, header
     except (KeyError, IndexError, TypeError, ValueError, AttributeError) as error:
         raise ValueError(f"corrupt EXL3 cache entry: {error}") from error
 
@@ -125,8 +125,20 @@ def exl3_device(device):
     return dev
 
 
-def _exl3_decoder():
+def require_exl3_version(expected_version, actual_version=None):
+    """The installed exllamav3 version, which must equal ``expected_version`` when one is given."""
+    if expected_version is None:
+        return actual_version
+    if actual_version is None:
+        from exllamav3.version import __version__ as actual_version
+    if type(expected_version) is not str or actual_version != expected_version:
+        raise ValueError(f"EXL3 version mismatch: installed {actual_version!r}, expected {expected_version!r}")
+    return actual_version
+
+
+def _exl3_decoder(expected_version=None):
     from types import SimpleNamespace
+    require_exl3_version(expected_version)
     from exllamav3.ext import exllamav3_ext as ext
     from exllamav3.modules.quant.exl3_lib.quantize import had_k, had_n, preapply_had_l_, preapply_had_r_
 
@@ -134,7 +146,8 @@ def _exl3_decoder():
                            preapply_had_l_=preapply_had_l_, preapply_had_r_=preapply_had_r_)
 
 
-def decode_linear_tensors(tensors, in_features, out_features, rate, *, dtype=None, device=None, backend=None):
+def decode_linear_tensors(tensors, in_features, out_features, rate, *, dtype=None, device=None, backend=None,
+                          exl3_version=None):
     """Reconstruct the strict mul1 wire in Linear layout without constructing an upstream module."""
     import torch
     from .exl3_spec import MUL1_MULTIPLIER, TORCH_TO_WIRE_DTYPE
@@ -149,7 +162,7 @@ def decode_linear_tensors(tensors, in_features, out_features, rate, *, dtype=Non
     if backend is None:
         if target.type != "cuda":
             raise ValueError("EXL3 reconstruction requires CUDA")
-        backend = _exl3_decoder()
+        backend = _exl3_decoder(exl3_version)
     trellis, suh, svh = (tensors[k].to(target).contiguous() for k in ("trellis", "suh", "svh"))
     w = torch.empty((len(suh), len(svh)), dtype=torch.half, device=target)
     backend.reconstruct(w, trellis, rate, False, True)
@@ -174,10 +187,11 @@ class Exl3Reader:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or size is not None and (type(size) is not int or info.st_size != size):
                 raise ValueError(f"{key.path} is not a regular file of the pinned size")
-            meta = _safetensors_metadata(lambda offset, n: _cache_entry_bytes(fd, offset, n), info.st_size, key, key.path, shape)
-            if meta is None:
+            found = _safetensors_metadata(lambda offset, n: _cache_entry_bytes(fd, offset, n), info.st_size, key, key.path, shape)
+            if found is None:
                 return None
-            return dict(path=key.path, size=info.st_size), meta, _cache_entry_bytes(fd, 0, info.st_size) if payload else None
+            data = _cache_entry_bytes(fd, 0, info.st_size) if payload else None
+            return dict(path=key.path, size=info.st_size), *found, data
         except FileNotFoundError:
             return None
         except OSError as error:
@@ -191,6 +205,11 @@ class Exl3Reader:
         entry = self._entry(key, size, False, shape)
         return entry and entry[0]
 
+    def tensor_header(self, key, *, size=None):
+        """The pin record and ``{name: {dtype, shape, data_offsets}}`` from the header alone, or ``None``."""
+        entry = self._entry(key, size, False)
+        return entry and (entry[0], entry[2])
+
     def read_tensors(self, key, *, size=None, shape=None):
         """Load the pin and tensors from one descriptor. A miss returns None."""
         import torch  # noqa: F401 -- safetensors.torch imports torch at runtime.
@@ -200,5 +219,5 @@ class Exl3Reader:
         entry = self._entry(key, size, True, shape)
         if entry is None:
             return None
-        pin, meta, data = entry
+        pin, meta, _, data = entry
         return pin, load(data), meta
