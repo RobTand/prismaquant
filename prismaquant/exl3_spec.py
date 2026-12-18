@@ -5,12 +5,16 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from .exl3_rates import (EXTENDED_HALF_RATES, STRICT_HALF_RATES, STRICT_INT_RATES, STRICT_RATES, _wire_ok,
-                         format_exl3_name, parse_exl3_format_name, validate_exl3_rate)
+from .exl3_rates import (EXTENDED_HALF_RATES, EXTENDED_RATES_Q16, HALF_MASK, STRICT_HALF_RATES, STRICT_INT_RATES,
+                         STRICT_RATES, TILE, ResolvedRate, _wire_ok, format_exl3_name, parse_exl3_format_name,
+                         resolve_extended_rate, validate_exl3_rate)
 
 QUANT_METHOD, FORMAT_VERSION, CODEBOOK = "exl3", "1.0", "mul1"
+EXTENDED_FORMAT = "exl3_ext"
+STRICT_FORMATS = (QUANT_METHOD, CODEBOOK)
+INT8_PREFILL_MAX_K = 5.0
 MUL1_MULTIPLIER, MUL1_MARKER_BYTES = 0x83DCD12D, 4
-PAD_TO, TILE, Q256_UNIT, HALF_MASK = 128, 16, 256, 0xAAAA
+PAD_TO, Q256_UNIT = 128, 256
 MAX_SAFETENSORS_HEADER_BYTES = 100_000_000
 ALIGN_4K, ALIGN_128, PAD_TENSOR_PREFIX = 4096, 128, "__exl3_pad__."
 EMBED_GROUP_DIM, PLE_MAX_DIM, NGRAM_FORMAT_VERSION = 256, 256, "1"
@@ -31,11 +35,15 @@ RESERVED_MUST_UNDERSTAND_TOKENS = frozenset({
 })
 DAY1_SUPPORTED_TOKENS = frozenset({"pad_tensors"})
 EXTENDED_MOE_SUPPORTED_TOKENS = DAY1_SUPPORTED_TOKENS | frozenset({"per_expert_mixed_k"})
+EXTENDED_SUPPORTED_TOKENS = EXTENDED_MOE_SUPPORTED_TOKENS | frozenset({
+    "extended_half_rates", "period16_mask", "custom_rotation", "bf16_scales",
+})
 STRICT_K2_RATES = tuple(round(2 * k) for k in STRICT_RATES)
 EXTENDED_K2_RATES = tuple(round(2 * k) for k in EXTENDED_HALF_RATES)
 STRICT_Q256_RATES = tuple(int(k * Q256_UNIT) for k in STRICT_RATES)
 RAW_PASSTHROUGH_Q256 = 16 * Q256_UNIT
 DEFAULT_EXL3_ROTATION = MappingProxyType(dict(kind="hadamard", block_size=128, sides="in_out", scale_dtype="fp16"))
+R_IN_ONLY = MappingProxyType(dict(DEFAULT_EXL3_ROTATION, sides="in_only"))
 DEFAULT_NATIVE_ROTATION = MappingProxyType(dict(kind="none", block_size=0, sides="none", scale_dtype="none"))
 _NATIVE = ("fp8_e4m3", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4", "nvfp4")
 _SIDECAR = "ngram_embedding.safetensors"
@@ -82,10 +90,14 @@ def _padded(in_features, out_features):
 
 def exl3_linear_bytes(in_features, out_features, rate, *, has_bias=False, allow_half_bits=True,
                       allow_extended_half_rates=False):
-    i, o = _padded(in_features, out_features)
     k = validate_exl3_rate(rate, allow_half_bits=allow_half_bits, allow_extended=allow_extended_half_rates)
+    return trellis_linear_bytes(in_features, out_features, int(TILE * k), has_bias=has_bias)
+
+def trellis_linear_bytes(in_features, out_features, tile_words, *, has_bias=False) -> LinearBytes:
+    i, o = _padded(in_features, out_features)
+    _wire_ok(type(tile_words) is int and tile_words in EXTENDED_RATES_Q16, "tile_words")
     _wire_ok(type(has_bias) is bool, "has_bias")
-    shape = (i // TILE, o // TILE, int(TILE * k))
+    shape = (i // TILE, o // TILE, tile_words)
     trellis, bias = 2 * math.prod(shape), 2 * o if has_bias else 0
     resident = trellis + 2 * (i + o) + bias
     return LinearBytes(i, o, shape, trellis, 2 * i, 2 * o, bias, resident, resident + MUL1_MARKER_BYTES)
@@ -150,47 +162,159 @@ def balance_fp16_scales(u_min, u_max, v_min, v_max):
         return Fp16Balance(False, None, "bf16")
     lo = max(FP16_NORMAL_MIN / u_min, v_max / FP16_MAX)
     hi = min(FP16_MAX / u_max, v_min / FP16_NORMAL_MIN)
-    if lo > hi:
+    if lo > hi or not math.isfinite(lo):
         return Fp16Balance(False, None, "bf16")
-    return Fp16Balance(True, min(max(math.sqrt(v_max / u_max), lo), hi), "fp16")
+    raw = math.sqrt(v_max) / math.sqrt(u_max)
+    alpha = min(max(raw, lo), hi)
+    if not math.isfinite(alpha) or alpha <= 0:
+        alpha = lo
+    return Fp16Balance(True, alpha, "fp16")
+
+def compute_hint_for(k, leaf) -> dict[str, str]:
+    _wire_ok(type(k) in (int, float) and math.isfinite(k) and type(leaf) is str and leaf, "compute_hint inputs")
+    lm_head = leaf.rsplit(".", 1)[-1] == "lm_head"
+    return {"prefill_activation": "int8" if k <= INT8_PREFILL_MAX_K and not lm_head else "fp16"}
 
 def validate_compute_hint(hint, *, strict_values=False) -> dict[str, str]:
     allowed = {"prefill_activation": ("auto", "int8", "fp16", "fp8", "bf16"),
-               "decode_activation": ("auto", "int8", "fp16"), "out_dtype": ("fp16", "fp32")}
+               "decode_activation": ("auto", "int8", "fp16"), "out_dtype": ("auto", "fp16", "bf16", "fp32")}
     valid = {k: v for k, v in hint.items() if v in allowed.get(k, ())}
     _wire_ok(not strict_values or valid == hint, "compute_hint")
     return valid
 
-def _rotation(default, override):
-    _wire_ok(isinstance(override, (dict, MappingProxyType)), "rotation")
+def _rotation(default, override, *, trellis=False):
+    _wire_ok(isinstance(override, Mapping), "rotation")
     rot = {**default, **override}
     kind, size = rot["kind"], rot["block_size"]
     _wire_ok(rot.keys() == default.keys() and kind in ("none", "hadamard", "orthogonal", "dct")
              and type(size) is int and size in ((0,) if kind == "none" else (64, 128, 256, 512))
              and rot["sides"] in ("none", "in_only", "out_only", "in_out")
-             and rot["scale_dtype"] in ("none", "fp16", "bf16"), "rotation")
+             and (kind == "none") == (rot["sides"] == "none")
+             and rot["scale_dtype"] in ("none", "fp16", "bf16")
+             and (not trellis or rot["scale_dtype"] != "none"), "rotation")
     return rot
 
+def _normalize_rotation_items(rotation, *, scale_dtype=None) -> tuple[tuple[str, object], ...]:
+    if rotation is None:
+        rotation = {}
+    elif isinstance(rotation, (tuple, list)):
+        _wire_ok(all(isinstance(p, (tuple, list)) and len(p) == 2 and type(p[0]) is str for p in rotation),
+                 "rotation items")
+        items = dict(rotation)
+        _wire_ok(len(items) == len(rotation), "duplicate rotation field")
+        rotation = items
+    rot = _rotation(DEFAULT_EXL3_ROTATION, rotation, trellis=True)
+    if scale_dtype is not None:
+        _wire_ok(scale_dtype in ("fp16", "bf16") and rotation.get("scale_dtype", scale_dtype) == scale_dtype,
+                 "rotation scale_dtype")
+        rot["scale_dtype"] = scale_dtype
+    return tuple(sorted(rot.items()))
+
+def _trellis_rotation_default(defaults) -> tuple[dict, str]:
+    key = "trellis" if "trellis" in defaults else "exl3"
+    default = _rotation(DEFAULT_EXL3_ROTATION, defaults.get(key, {}), trellis=True)
+    if key == "trellis" and "exl3" in defaults:
+        _wire_ok(default == _rotation(DEFAULT_EXL3_ROTATION, defaults["exl3"], trellis=True),
+                 "conflicting rotation_defaults")
+    return default, key
+
 def canonical_period16_mask(rate) -> int:
-    _wire_ok(type(rate) in (int, float) and 1 <= rate <= 8 and math.isfinite(rate)
-             and (type(rate) is int or rate != int(rate)), "rate")
-    return 0 if type(rate) is int else HALF_MASK
+    return resolve_extended_rate(rate).mask
 
-def _check_mask(rate, ka, mask, canon_mask, where):
-    _wire_ok(type(ka) is int and 1 <= ka <= 8 and type(mask) is int and 0 <= mask <= 0xFFFE
-             and (ka != 8 or mask == 0), f"{where} mask canonical")
-    _wire_ok(TILE * rate == TILE * ka + mask.bit_count(), f"{where} mask rate")
-    if mask == canon_mask:
-        validate_exl3_rate(rate, allow_extended=True)
+def trellis_tensor_suffix(quant_format, *, mixed_cohort=False) -> str:
+    _wire_ok(type(mixed_cohort) is bool, "mixed_cohort")
+    _wire_ok(quant_format in (*STRICT_FORMATS, EXTENDED_FORMAT), f"quant_format {quant_format!r}")
+    return EXT_TRELLIS_SUFFIX if quant_format == EXTENDED_FORMAT or mixed_cohort else TRELLIS_SUFFIX
 
-def trellis_tensor_suffix(rate, rotation=None, period16_mask=None, *, in_mixed_cohort=False):
-    _wire_ok(type(in_mixed_cohort) is bool, "in_mixed_cohort")
-    rot = _rotation(DEFAULT_EXL3_ROTATION, {} if rotation is None else rotation)
-    canon_mask = canonical_period16_mask(rate)
-    mask = canon_mask if period16_mask is None else period16_mask
-    _check_mask(rate, math.floor(rate), mask, canon_mask, "period16_mask")
-    standard = not in_mixed_cohort and mask == canon_mask and rate in STRICT_RATES and rot == DEFAULT_EXL3_ROTATION
-    return TRELLIS_SUFFIX if standard else EXT_TRELLIS_SUFFIX
+def validate_trellis_leaf_name(leaf):
+    _wire_ok(type(leaf) is str and leaf and leaf != "ext" and not leaf.startswith(PAD_TENSOR_PREFIX),
+             f"reserved leaf {leaf!r}")
+    _wire_ok(not leaf.endswith(".ext"), f"{leaf} cannot end with .ext")
+
+
+@dataclass(frozen=True)
+class ExtendedEncodeDescriptor:
+    quant_format: str
+    ka: int
+    period16_mask: int
+    rotation: tuple[tuple[str, object], ...]
+    scale_dtype: str
+
+    def __post_init__(self):
+        _wire_ok(self.quant_format in (*STRICT_FORMATS, EXTENDED_FORMAT), "quant_format")
+        _wire_ok(self.scale_dtype in ("fp16", "bf16"), "scale_dtype")
+        rate = self.resolved
+        object.__setattr__(self, "rotation", _normalize_rotation_items(self.rotation, scale_dtype=self.scale_dtype))
+        _wire_ok(self.quant_format == EXTENDED_FORMAT or self.is_strict, f"rate {rate.k} or rotation needs {EXTENDED_FORMAT}")
+
+    @classmethod
+    def from_params(cls, rate, *, quant_format=CODEBOOK, period16_mask=None, ka=None, rotation=None,
+                    scale_dtype=None) -> "ExtendedEncodeDescriptor":
+        r = resolve_extended_rate(rate, period16_mask, ka=ka)
+        items = _normalize_rotation_items(rotation, scale_dtype=scale_dtype)
+        return cls(quant_format, r.ka, r.mask, items, dict(items)["scale_dtype"])
+
+    def check_fields(self, fields):
+        """Check explicit encoder or allocation fields against this descriptor."""
+        for name in ("quant_format", "rate", "bits_per_weight", "ka", "period16_mask", "tile_words", "scale_dtype"):
+            if name in fields:
+                want = self.rate if name == "bits_per_weight" else getattr(self, name)
+                _wire_ok(type(fields[name]) is type(want) and fields[name] == want, f"descriptor {name}")
+        if "rotation" in fields:
+            rot = fields["rotation"]
+            _wire_ok(rot is not None, "descriptor rotation")
+            if isinstance(rot, Mapping):
+                rot = _rotation(self.rotation_dict, rot, trellis=True)
+            _wire_ok(_normalize_rotation_items(rot) == self.rotation, "descriptor rotation")
+
+    @property
+    def resolved(self) -> ResolvedRate:
+        return ResolvedRate(self.ka, self.period16_mask)
+
+    @property
+    def tile_words(self) -> int:
+        return self.resolved.words
+
+    @property
+    def rate(self) -> int | float:
+        return self.resolved.k
+
+    @property
+    def rotation_dict(self) -> dict:
+        return dict(self.rotation)
+
+    @property
+    def is_strict(self) -> bool:
+        return self.resolved.strict and self.rotation_dict == DEFAULT_EXL3_ROTATION and self.scale_dtype == "fp16"
+
+    @property
+    def suffix(self) -> str:
+        return trellis_tensor_suffix(self.quant_format)
+
+
+def extended_leaf_tokens(fmt, k, mask=None, rotation=None, *, ka=None) -> frozenset[str]:
+    r = resolve_extended_rate(k, mask, ka=ka)
+    rot = _rotation(DEFAULT_EXL3_ROTATION, {} if rotation is None else rotation, trellis=True)
+    if fmt in STRICT_FORMATS:
+        _wire_ok(r.strict and rot == DEFAULT_EXL3_ROTATION, f"{fmt} leaf requires quant_format {EXTENDED_FORMAT!r}")
+        return frozenset()
+    _wire_ok(fmt == EXTENDED_FORMAT, f"quant_format {fmt!r}")
+    tokens = set()
+    if r.mask == HALF_MASK and r.k in EXTENDED_HALF_RATES:
+        tokens.add("extended_half_rates")
+    elif not r.strict:
+        tokens.add("period16_mask")
+    if rot != DEFAULT_EXL3_ROTATION:
+        tokens.add("custom_rotation")
+    if rot["scale_dtype"] == "bf16":
+        tokens.add("bf16_scales")
+    return frozenset(tokens)
+
+def _leaf_rate(meta):
+    r = resolve_extended_rate(meta["bits_per_weight"], meta.get("period16_mask"), ka=meta.get("ka"))
+    if "tile_words" in meta:
+        _wire_ok(type(meta["tile_words"]) is int and meta["tile_words"] == r.words, "tile_words")
+    return r
 
 def _canonical_expert_id(expert) -> int:
     if type(expert) is int and expert >= 0:
@@ -268,8 +392,15 @@ def validate_moe_projection_cohorts(assignments, *, gated=True, compat_profile=C
     mixed_ok, split_ok = resolve_cohort_capabilities(compat_profile, must_understand,
         allow_per_expert_mixed=allow_per_expert_mixed, allow_split_gate_up=allow_split_gate_up)
     validate_bucket_limit(compat_profile, max_buckets_per_layer)
+    tokens_in = frozenset(must_understand)
+    ext_half_ok = "extended_half_rates" in tokens_in
+    period16_ok = "period16_mask" in tokens_in
     for k in assignments.values():
-        validate_exl3_rate(k, allow_half_bits=allow_half_bits, allow_extended=False)
+        if period16_ok:
+            _wire_ok(type(k) is int and 1 <= k <= 8 or allow_half_bits and type(k) is float
+                     and math.isfinite(k) and 1 < k < 8 and k != int(k) and (TILE * k).is_integer(), f"rate {k!r}")
+        else:
+            validate_exl3_rate(k, allow_half_bits=allow_half_bits, allow_extended=ext_half_ok)
     tokens, experts, _ = moe_cohort_tokens(assignments, gated)
     _wire_ok(mixed_ok or "per_expert_mixed_k" not in tokens, "per_expert_mixed_k")
     _wire_ok(split_ok or "split_gate_up_k" not in tokens, "split_gate_up_k")
@@ -283,6 +414,7 @@ def validate_moe_projection_cohorts(assignments, *, gated=True, compat_profile=C
 def derive_required_must_understand(tensor_storage, *, rotation_defaults=None, tensor_keys=(),
                                     pad_tensors=False, gated=True, expected_leaves=None) -> frozenset[str]:
     defaults = {} if rotation_defaults is None else rotation_defaults
+    default_rot, _ = _trellis_rotation_default(defaults)
     tokens, assignments, trellis_leaves = set(), {}, []
     _wire_ok(type(pad_tensors) is bool and type(gated) is bool, "pad_tensors or gated")
     if pad_tensors or any(key.startswith(PAD_TENSOR_PREFIX) for key in tensor_keys):
@@ -291,37 +423,30 @@ def derive_required_must_understand(tensor_storage, *, rotation_defaults=None, t
         fmt = meta.get("quant_format")
         if fmt in (None, "fp16", "bf16"):
             continue
-        native = fmt in _NATIVE
-        _wire_ok(native or fmt == QUANT_METHOD, f"{leaf} quant_format")
-        base = DEFAULT_NATIVE_ROTATION if native else DEFAULT_EXL3_ROTATION
-        default = _rotation(base, defaults.get("native" if native else "exl3", {}))
-        rot = _rotation(default, meta.get("rotation", {}))
-        if rot != base:
-            tokens.add("custom_rotation")
-        if rot["scale_dtype"] == "bf16":
-            tokens.add("bf16_scales")
-        if native:
+        if fmt in _NATIVE:
+            default = _rotation(DEFAULT_NATIVE_ROTATION, defaults.get("native", {}))
+            rot = _rotation(default, meta.get("rotation", {}))
+            if rot != DEFAULT_NATIVE_ROTATION:
+                tokens.add("custom_rotation")
+            if rot["scale_dtype"] == "bf16":
+                tokens.add("bf16_scales")
             tokens.add("native_fp8_fp4")
             continue
-        _wire_ok(not leaf.endswith(".ext"), f"{leaf} cannot end with .ext")
-        k = meta["bits_per_weight"]
-        canon_mask = canonical_period16_mask(k)
-        mask = meta.get("period16_mask", canon_mask)
-        _check_mask(k, meta.get("ka", math.floor(k)), mask, canon_mask, leaf)
-        if mask != canon_mask:
-            tokens.add("period16_mask")
-        if k in EXTENDED_HALF_RATES:
-            tokens.add("extended_half_rates")
+        _wire_ok(fmt in (*STRICT_FORMATS, EXTENDED_FORMAT), f"{leaf} quant_format")
+        validate_trellis_leaf_name(leaf)
+        rot = _rotation(default_rot, meta.get("rotation", {}), trellis=True)
+        r = _leaf_rate(meta)
+        tokens |= extended_leaf_tokens(fmt, r.k, r.mask, rot, ka=r.ka)
         role = resolve_moe_expert_role(leaf, expected_leaves.get(leaf) if expected_leaves else None)
         if role is not None:
             _wire_ok(role not in assignments, f"{leaf} duplicate MoE projection")
-            assignments[role] = k
-        trellis_leaves.append((leaf, meta, k, rot, mask, role))
+            assignments[role] = r.k
+        trellis_leaves.append((leaf, meta, fmt, r.k, rot, r.mask, role))
     cohort_tokens, _, mixed_cohorts = moe_cohort_tokens(assignments, gated)
     tokens.update(cohort_tokens)
-    for leaf, meta, k, rot, mask, role in trellis_leaves:
+    for leaf, meta, fmt, _, _, _, role in trellis_leaves:
         in_mixed = role is not None and (role[0], role[2]) in mixed_cohorts
-        suffix = trellis_tensor_suffix(k, rot, mask, in_mixed_cohort=in_mixed)
+        suffix = trellis_tensor_suffix(fmt, mixed_cohort=in_mixed)
         if "stored_tensors" in meta:
             present = {leaf + TRELLIS_SUFFIX, leaf + EXT_TRELLIS_SUFFIX, leaf + LEGACY_EXT_TRELLIS_SUFFIX}
             _wire_ok(present & meta["stored_tensors"].keys() == {leaf + suffix}, leaf + suffix)
@@ -414,34 +539,41 @@ def _leaf_shapes(leaf, meta, spec, shards, markers, errors, defaults):
         return {"trellis": ("I16", list(price.trellis_shape)), "signs": ("F16", list(price.signs_shape))}
     if fmt in _NATIVE:
         return _native_shapes(fmt, spec, meta, entries, defaults)
-    if fmt != QUANT_METHOD:
+    if fmt not in (*STRICT_FORMATS, EXTENDED_FORMAT):
         if fmt:
             errors.append(f"{leaf}: quant_format {fmt}")
         shape = spec["shape"] if "shape" in spec else [spec["out_f"], spec["in_f"]]
         tag = {"fp16": "F16", "bf16": "BF16", None: None}[fmt]
         return {"weight": (tag, shape)} | ({"bias": (tag, [shape[0]])} if spec.get("has_bias") else {})
-    k = meta["bits_per_weight"]
+    r = _leaf_rate(meta)
     i, o = spec["in_f"], spec["out_f"]
     logical = meta.get("logical_shape", [i, o])
     _wire_ok(logical == [i, o] and all(type(d) is int for d in logical), f"{leaf} logical_shape")
     i, o = _padded(i, o)
     half = unit_allows_half_bits(spec, leaf)
-    if (spec.get("is_dsv4_attn") or not half) and k not in STRICT_INT_RATES:
+    if (spec.get("is_dsv4_attn") or not half) and r.mask:
         errors.append(f"{leaf}: DSV4 attention or q_half_bits=False requires integer K")
     marker = markers[leaf + ".mul1"]
     _wire_ok(type(meta["mul1_multiplier"]) is int and meta["mul1_multiplier"] == MUL1_MULTIPLIER
              and type(marker) is bytes and marker == MUL1_MULTIPLIER.to_bytes(4, "little"), leaf + ".mul1")
     suffix = "ext.trellis" if "ext.trellis" in entries else "trellis"
-    shapes = {suffix: ("I16", [i // TILE, o // TILE, int(TILE * k)]), "mul1": ("I32", [])}
-    scale = {**DEFAULT_EXL3_ROTATION, **defaults.get("exl3", {}), **meta.get("rotation", {})}["scale_dtype"]
+    shapes = {suffix: ("I16", [i // TILE, o // TILE, r.words]), "mul1": ("I32", [])}
+    default_rot, _ = _trellis_rotation_default(defaults)
+    scale = _rotation(default_rot, meta.get("rotation", {}), trellis=True)["scale_dtype"]
     for name, d in (("su", i), ("sv", o)):
         if name in entries:
-            _wire_ok(scale != "bf16", f"{leaf} packed {name}")
+            _wire_ok(fmt != EXTENDED_FORMAT and scale != "bf16", f"{leaf} packed {name}")
             shapes[name] = "I16", [d // TILE]
         else:
             shapes[name + "h"] = ("BF16" if scale == "bf16" else "F16"), [d]
     if spec.get("has_bias"):
-        shapes["bias"] = "F16", [o]
+        if fmt == EXTENDED_FORMAT and "bias" in entries:
+            bias = entries["bias"]
+            dtype = TORCH_TO_WIRE_DTYPE.get(bias["dtype"], bias["dtype"])
+            _wire_ok(dtype in ("F16", "BF16") and bias["shape"] in ([o], [spec["out_f"]]), f"{leaf} bias")
+            shapes["bias"] = dtype, bias["shape"]
+        else:
+            shapes["bias"] = "F16", [o]
     return shapes
 
 def _native_shapes(fmt, spec, meta, entries, defaults):
@@ -522,8 +654,9 @@ def validate_strict_exllamav3_1_7(cfg, qcfg, shard_headers, marker_bytes_map, ar
         _wire_ok(type(declared) is list and (not pads or pad), "extension metadata")
         validate_must_understand(declared, required)
         errors = [f"must_understand: {token}" for token in sorted(declared)]
-        if _rotation(DEFAULT_EXL3_ROTATION, defaults.get("exl3", {})) != DEFAULT_EXL3_ROTATION:
-            errors.append("non-default rotation_defaults.exl3")
+        default_rot, default_key = _trellis_rotation_default(defaults)
+        if default_rot != DEFAULT_EXL3_ROTATION:
+            errors.append(f"non-default rotation_defaults.{default_key}")
         if arch_info.get("has_separate_lm_head") and any(
                 scope.get("tie_word_embeddings") is not False for scope in (cfg, cfg.get("text_config", cfg))):
             errors.append("tie_word_embeddings must be false")
@@ -546,6 +679,8 @@ def validate_strict_exllamav3_1_7(cfg, qcfg, shard_headers, marker_bytes_map, ar
                 if dtype not in STRICT_DTYPES:
                     errors.append(f"{key}: {dtype}")
         _wire_ok(tensors.keys() == pads, "unclaimed tensors")
+        if not errors and any(m.get("quant_format") == EXTENDED_FORMAT for m in storage.values()):
+            errors.append(f"quant_format: {EXTENDED_FORMAT}")
         return errors
     except (KeyError, IndexError, TypeError, AttributeError, ValueError, ArithmeticError) as exc:
         raise MalformedExl3CheckpointError(str(exc)) from exc

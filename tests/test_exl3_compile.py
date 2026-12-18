@@ -50,7 +50,8 @@ def build(tmp, rates, *, tied=False, bf16=(), ple=False):
         leaves[leaf] = dict(in_f=in_f, out_f=out_f)
         if leaf != HEAD or not tied:
             source[f"{leaf}.weight"] = torch.zeros(out_f, in_f, dtype=torch.float16)
-        key = exl3_pool.CacheKey(leaf, rate, "mul1", "source", "draw", "1.7.4", 0.025, 7, "auto", "ieee_fp32")
+        fields = dict(quant_format="exl3_ext", scale_dtype="bf16") if leaf in bf16 else {}
+        key = exl3_pool.CacheKey(leaf, rate, "mul1", "source", "draw", "1.7.4", 0.025, 7, "auto", "ieee_fp32", **fields)
         Exl3Cache(pool).put_tensors(key, pool_tensors(in_f, out_f, rate, leaf in bf16))
         allocation[leaf] = {"cache_key": asdict(key)}
     save_file(source, src / "model.safetensors")
