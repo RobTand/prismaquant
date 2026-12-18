@@ -22,7 +22,7 @@ RUN --mount=type=bind,source=.,target=/wheels,ro \
     case "$BASE_IMAGE" in *@sha256:????????????????????????????????????????????????????????????????) ;; \
       *) echo "BASE_IMAGE must be pinned by digest" >&2; exit 1;; esac; \
     test -n "$EXLLAMAV3_WHEEL_SHA256"; \
-    set -- /wheels/exllamav3-"$EXLLAMAV3_VERSION"-*.whl; test "$#" -eq 1 && test -f "$1"; \
+    set -- /wheels/exllamav3-"$EXLLAMAV3_VERSION"[-+]*.whl; test "$#" -eq 1 && test -f "$1"; \
     printf '%s  %s\n' "$EXLLAMAV3_WHEEL_SHA256" "$1" | sha256sum -c -; wheels="$1"; \
     set -- /wheels/marisa_trie-*.whl; \
     if [ -n "$MARISA_TRIE_WHEEL_SHA256" ]; then test "$#" -eq 1 && test -f "$1"; \

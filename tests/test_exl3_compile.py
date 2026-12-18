@@ -114,9 +114,7 @@ def compile_to(tmp, rates, backend=None, **kwargs):
 
 def physical(out, arch):
     headers, markers, _, _ = xc.read_checkpoint_headers(out)
-    model = {f: h for f, h in headers.items() if f != xc.SIDECAR}
-    index = dict(metadata=dict(total_size=sum(h["data_size"] for h in model.values())),
-                 weight_map={k: f for f, h in model.items() for k in h["tensors"]})
+    index = json.loads((out / xc.INDEX).read_text()) if (out / xc.INDEX).exists() else None
     return headers, markers, dict(arch, index=index, has_separate_lm_head=HEAD in arch["expected_leaves"])
 
 
@@ -142,7 +140,7 @@ def test_strict_release(tmp_path, shards):
     assert validate_strict_exllamav3_1_7(cfg, qcfg, headers, markers, index_arch) == []
     assert (out / xc.INDEX).exists() == (shards > 1)
     if shards > 1:
-        assert json.loads((out / xc.INDEX).read_text()) == index_arch["index"]
+        assert index_arch["index"]["weight_map"] == {k: f for f, h in headers.items() for k in h["tensors"]}
     for name, shard in headers.items():
         assert (8 + shard["header_len"]) % ALIGN_4K == 0
         sizes = {k: h["data_offsets"][1] - h["data_offsets"][0] for k, h in shard["tensors"].items()}
@@ -184,6 +182,13 @@ def test_untie_delta_lives_in_the_receipt(tmp_path):
     (tmp_path / "b").mkdir()
     receipt, _ = compile_to(tmp_path / "b", {Q: 2, HEAD: 4})
     assert receipt["untie_delta"] == dict(untied=False, disk_bytes=0, resident_bytes=0)
+    (tmp_path / "c").mkdir()
+    src, pool, allocation, arch = build(tmp_path / "c", {Q: 2, HEAD: 4})
+    (src / "config.json").write_text(json.dumps(dict(architectures=["X"], tie_word_embeddings=True, text_config={})))
+    receipt, _ = xc.compile_checkpoint(src, pool, allocation, tmp_path / "c" / "out", arch_info=arch,
+                                       backend=FakeCompiler()), arch
+    assert configs(tmp_path / "c" / "out")[0]["text_config"] == {"tie_word_embeddings": False}
+    assert receipt["compat_profile"] == COMPAT_STRICT
 
 
 @pytest.mark.parametrize("rates, bf16, tokens", [
@@ -211,14 +216,16 @@ def test_bad_marker_is_malformed_not_extended(tmp_path, marker):
     assert not (tmp_path / "out").exists()
 
 
-def test_ple_sidecar_ring_adjacency_and_source(tmp_path):
-    receipt, arch = compile_to(tmp_path, {Q: 2, HEAD: 4}, FakeCompiler(2), ple=True)
+@pytest.mark.parametrize("shards", [1, 2])
+def test_ple_sidecar_ring_adjacency_and_source(tmp_path, shards):
+    receipt, arch = compile_to(tmp_path, {Q: 2, HEAD: 4}, FakeCompiler(shards), ple=True)
     out = tmp_path / "out"
     headers, markers, index_arch = physical(out, arch)
     sidecar = headers[xc.SIDECAR]
     assert sidecar["__metadata__"]["source"] == "" and sidecar["__metadata__"]["format"] == "exl3_ngram_trellis"
     ring = [sidecar["tensors"][f"{NGRAM}.shard_{n}.trellis"]["data_offsets"] for n in range(12)]
     assert ring[0][0] == 0 and all(a[1] == b[0] for a, b in zip(ring, ring[1:]))
+    assert (out / xc.INDEX).exists()
     index = json.loads((out / xc.INDEX).read_text())
     assert xc.SIDECAR not in index["weight_map"].values() and not any(k.startswith(NGRAM) for k in index["weight_map"])
     assert validate_strict_exllamav3_1_7(*configs(out), headers, markers, index_arch) == []
@@ -327,12 +334,63 @@ def test_container_lane_must_match_plan(tmp_path, monkeypatch, capsys, env_lane,
     assert not (tmp_path / "result").exists()
 
 
+def test_pool_collection_overlays_and_hides_replaced_unit(tmp_path, monkeypatch):
+    _, pool, allocation, _ = build(tmp_path, {Q: 2})
+    key = exl3_pool.CacheKey(**allocation[Q]["cache_key"])
+    reader = exl3_pool.Exl3Reader(pool)
+    pin, header = reader.tensor_header(key)
+    raw = {f"{Q}.weight": torch.zeros(2, 2), f"{Q}.weight_scale_inv": torch.ones(1),
+           "model.norm.weight": torch.ones(4, dtype=torch.float16)}
+
+    class Main:
+        tensor_file_map = {k: "m.safetensors" for k in raw}
+        def has_tensor(self, k): return k in raw
+        def get_tensor_size(self, k, optional=False): return raw[k].nbytes if k in raw else 0
+        def get_tensor(self, k, device=None, optional=False, allow_bf16=False, *a, **kw): return raw.get(k)
+        def list_tensors(self, prefix, only_serializable=False):
+            return {k: dict(shape=list(v.shape), n_bytes=v.nbytes, dtype=str(v.dtype))
+                    for k, v in raw.items() if k == prefix or k.startswith(prefix + ".")}
+
+    class Base:
+        def __init__(self, main): self.main = main
+        def find_stc(self, k): return self.main
+        def has_tensor(self, k): return self.main.has_tensor(k)
+        def get_tensor_size(self, k, optional=False): return self.main.get_tensor_size(k, optional)
+        def get_tensor(self, k, *a, **kw): return self.main.get_tensor(k, *a, **kw)
+        def list_tensors(self, p, only_serializable=False): return self.main.list_tensors(p, only_serializable)
+
+    mod = types.ModuleType("exllamav3.loader.safetensors")
+    mod.VariantSafetensorsCollection = Base
+    dtypes = {"I16": torch.int16, "I32": torch.int32, "F16": torch.float16, "BF16": torch.bfloat16}
+    mod.convert_dtype = lambda dt: (dtypes[dt], None, 0)
+    for name, value in (("exllamav3", types.ModuleType("exllamav3")),
+                        ("exllamav3.loader", types.ModuleType("exllamav3.loader")),
+                        ("exllamav3.loader.safetensors", mod)):
+        monkeypatch.setitem(sys.modules, name, value)
+    stc = xc._pool_collection(Main(), reader, {Q: key}, {Q: pin["size"]})
+    assert stc.has_tensor(f"{Q}.trellis") and stc.has_tensor("model.norm.weight")
+    assert not stc.has_tensor(f"{Q}.weight") and not stc.has_tensor(f"{Q}.weight_scale_inv")
+    assert stc.has_tensor_group(Q, [["trellis", "trellis_ext"], "suh", "svh", "mul1"])
+    assert not stc.has_tensor_group(Q, ["weight"])
+    assert stc.get_tensor_size(f"{Q}.weight", optional=True) == 0 and stc.get_tensor(f"{Q}.weight", optional=True) is None
+    with pytest.raises(ValueError, match="replaced"):
+        stc.get_tensor(f"{Q}.weight")
+    want = {f"{Q}.{n}" for n in header}
+    assert set(stc.get_tensors(Q)) == want and set(stc.list_tensors(Q, only_serializable=True)) == want
+    assert stc.list_tensors(Q)[f"{Q}.trellis"]["torch_dtype"] is torch.int16
+    assert sum(stc.get_tensor_sizes("model")) == raw["model.norm.weight"].nbytes + sum(
+        h["data_offsets"][1] - h["data_offsets"][0] for h in header.values())
+    with pytest.raises(ValueError, match="pinned size"):
+        xc._pool_collection(Main(), reader, {Q: key}, {Q: pin["size"] + 1})
+
+
 def test_containerfiles_are_pinned_and_clean():
     denied = [word[::-1] for word in ("/emoh/", "/tnm/", ".861.291", "ylno-daer--", "sboj-xulf")]
     spark = (ROOT / "tools/flux/exl3/Containerfile.spark").read_text()
     celestia = (ROOT / "tools/flux/exl3/Containerfile.celestia").read_text()
     for text in (spark, celestia):
         for needle in ("ARG BASE_IMAGE\n", "FROM ${BASE_IMAGE}", "sha256sum -c -", "--no-index --no-deps",
+                       'exllamav3-"$EXLLAMAV3_VERSION"[-+]*.whl',
                        "exllamav3.version", "ARG EXLLAMAV3_VERSION=1.7.4", "MIT", "turboderp-org/exllamav3"):
             assert needle in text, needle
         assert not any(word in text for word in denied)
