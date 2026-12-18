@@ -297,6 +297,8 @@ def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _
     members = _body_members(plan, profile, topology)
     native = dict(plan["producer_modules"])
     native.update({m: s["source"] for m, s in plan["stacks"].items()})
+    if (lane := plan.get("lane", "tessera")) != "tessera":
+        raise ValueError(f"plan_view requires a tessera plan, got lane={lane!r}")
     runtime = dict(plan["runtime_modules"])
     if (not members or members.keys() != runtime.keys() or members.keys() != native.keys()
             or plan["producer_modules"].keys() & plan["stacks"].keys()):

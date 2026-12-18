@@ -9,7 +9,7 @@ import os
 
 from prismaquant.pact_campaign_plan import (
     deployed, dispatched_modules, is_output_head, local_geometry, merged_file_binding, require_export_damping,
-    require_export_window_source, require_launch_geometry,
+    require_export_window_source, require_launch_geometry, require_tessera_plan,
 )
 from prismaquant.campaign_container_spec import (
     NATIVE_LIBRARY_RECORD_ENV,
@@ -244,6 +244,8 @@ def _worker_replies(llm, plan, request, group=None):
     if group is not None:
         import torch.distributed as dist
         require(group.world_size == degree, "different live world size")
+        if plan.get("stacks"):
+            require_tessera_plan(plan, "runtime measurement")
         worker = partial(_ep_worker, stacks={name: plan["runtime_modules"][name] for name in plan["stacks"]})
         if request["action"] in ("begin", "isolate"):
             dist.barrier(group=group.cpu_group)
@@ -522,6 +524,8 @@ def _measure_arm(stage, spec, base, output):
     for name, info in dispatched.items():
         info["fixed"] = name in topo["fixed_wire_manifest"]
         info["local_role_rows"], info["local_shape"] = local_geometry(info, plan)
+    if dispatched:
+        require_tessera_plan(plan, "runtime measurement")
     names = {name: plan["runtime_modules"][name] for name in dispatched}
     gather = None if is_teacher or emb.get("owner") not in modules else emb["runtime_module"]
     snapshot.require_unchanged()

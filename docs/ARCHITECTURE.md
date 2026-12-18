@@ -35603,7 +35603,10 @@ each four-byte marker. A PLE sidecar requires an index even for one model shard.
 The strict profile requires integer DSV4 attention rates and one rate per
 MoE layer and projection. Gate and up share a rate. Down is independent.
 Extended checkpoints must declare all required extensions in `must_understand`.
-Compute hints are advisory. Stage 0 campaign planning remains unavailable for EXL3.
+Compute hints are advisory. Stage 0 accepts strict TP1 EXL3 research menus.
+Use dense and routed_moe menus and an optional separate lm_head menu.
+Each routed stack keeps one capture block. The price binder separates down from gate and up.
+The plan counts unselected source tensors at their stored size. It grants no runtime admission.
 
 PR 2 adds the encoder and its pool. `prismaquant/exl3_encode.py:1` calls the
 unmodified exllamav3 1.7.4 quantizer with `NO_SWAP` set on unified memory. It
