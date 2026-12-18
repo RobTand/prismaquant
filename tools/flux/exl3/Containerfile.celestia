@@ -1,0 +1,32 @@
+# EXL3 lane image for Celestia: linux/amd64, RDNA4 gfx1201, ROCm.
+# Upstream exllamav3 ROCm kernels need a wave32 target, gfx10.0 or newer; gfx1201 is one.
+# podman build --platform linux/amd64 --build-arg BASE_IMAGE=<image>@sha256:<digest> \
+#   --build-arg EXLLAMAV3_WHEEL_SHA256=<sha256> -f Containerfile.celestia <wheel directory>
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+ARG BASE_IMAGE
+ARG EXLLAMAV3_VERSION=1.7.4
+ARG EXLLAMAV3_WHEEL_SHA256
+ARG MARISA_TRIE_WHEEL_SHA256=
+LABEL org.opencontainers.image.title="prismaquant-exl3-celestia" \
+      org.opencontainers.image.description="PrismaQuant EXL3 lane: exllamav3 on RDNA4 (gfx1201, ROCm)" \
+      org.opencontainers.image.source="https://github.com/RobTand/prismaquant" \
+      org.opencontainers.image.base.name="${BASE_IMAGE}" \
+      com.prismaquant.exllamav3.version="${EXLLAMAV3_VERSION}" \
+      com.prismaquant.exllamav3.source="https://github.com/turboderp-org/exllamav3" \
+      com.prismaquant.exllamav3.license="MIT, Copyright (c) Turboderp"
+ENV PYTORCH_ROCM_ARCH=gfx1201 OMP_NUM_THREADS=1
+# Build with the wheel directory as context: exactly one exllamav3 wheel, and marisa_trie only with its hash.
+RUN --mount=type=bind,source=.,target=/wheels,ro \
+    set -eu; \
+    case "$BASE_IMAGE" in *@sha256:????????????????????????????????????????????????????????????????) ;; \
+      *) echo "BASE_IMAGE must be pinned by digest" >&2; exit 1;; esac; \
+    test -n "$EXLLAMAV3_WHEEL_SHA256"; \
+    set -- /wheels/exllamav3-"$EXLLAMAV3_VERSION"-*.whl; test "$#" -eq 1 && test -f "$1"; \
+    printf '%s  %s\n' "$EXLLAMAV3_WHEEL_SHA256" "$1" | sha256sum -c -; wheels="$1"; \
+    set -- /wheels/marisa_trie-*.whl; \
+    if [ -n "$MARISA_TRIE_WHEEL_SHA256" ]; then test "$#" -eq 1 && test -f "$1"; \
+      printf '%s  %s\n' "$MARISA_TRIE_WHEEL_SHA256" "$1" | sha256sum -c -; wheels="$wheels $1"; \
+    else test ! -e "$1"; fi; \
+    python3 -m pip install --no-index --no-deps --no-cache-dir $wheels; \
+    python3 -B -c "from exllamav3.version import __version__ as v; assert v == '$EXLLAMAV3_VERSION', v"

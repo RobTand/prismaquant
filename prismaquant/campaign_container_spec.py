@@ -19,6 +19,7 @@ import stat
 
 
 PACT_LANES = frozenset(("tessera", "exl3"))
+PACT_LANE_ENV = "PACT_LANE"
 PACT_HOST_STAGES = frozenset(("wire-embedding", "export-arm"))
 PACT_PRODUCER_STAGES = PACT_HOST_STAGES | {"capture-routes", "capture-hessians", "capture-mtp-hessians", "stage1", "wire-shard", "wire-mtp"}
 PACT_SERVING_STAGES = frozenset(("stage2", "stage4"))
@@ -350,6 +351,8 @@ def pact_container_environment(stage, image, scratch_tiers=None, *, built_extens
     if lane == "tessera" and stage in PACT_PRODUCER_STAGES:
         path += f":{TESSERA_PRODUCER_TARGET}"
     env = dict(PYTHONPATH=path, PACT_IMAGE_DIGEST=image.rpartition("@")[2])
+    if lane == "exl3":
+        env[PACT_LANE_ENV] = lane
     if stage in PACT_CAPTURE_STAGES:
         env["FLA_CACHE_MODE"] = "strict"
     if lane == "tessera" and stage in PACT_SERVING_STAGES:

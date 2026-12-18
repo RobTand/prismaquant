@@ -1,0 +1,339 @@
+"""CPU only. One worker and one child use at most 1 GiB. A fake compiler writes the raw shards; the pool, the
+release writer (pq-io-rs) and the validator are real."""
+from dataclasses import asdict
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import types
+from unittest.mock import patch
+
+import pytest
+import torch
+from safetensors.torch import load_file, save_file
+
+from prismaquant import exl3_compile as xc, exl3_pool, io_rs
+from prismaquant.exl3_cache import Exl3Cache
+from prismaquant.exl3_spec import (ALIGN_4K, COMPAT_EXTENDED, COMPAT_STRICT, MUL1_MULTIPLIER,
+                                   MalformedExl3CheckpointError, validate_strict_exllamav3_1_7)
+
+MARK = MUL1_MULTIPLIER - 2**32
+Q, DOWN, HEAD, NGRAM = "model.layers.0.self_attn.q_proj", "model.layers.0.mlp.down_proj", "lm_head", "model.ngram"
+GATE, UP = "model.layers.0.mlp.experts.0.gate_proj", "model.layers.0.mlp.experts.0.up_proj"
+DIMS = {Q: (128, 256), DOWN: (256, 128), HEAD: (128, 64), GATE: (128, 128), UP: (128, 128)}  # in_f, out_f
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def pool_tensors(in_f, out_f, rate, bf16):
+    i, o = -(-in_f // 128) * 128, -(-out_f // 128) * 128
+    g = torch.Generator().manual_seed(in_f * 7 + out_f)
+    scale = torch.bfloat16 if bf16 else torch.float16
+    return {"trellis_ext" if bf16 else "trellis": torch.randint(0, 999, (i // 16, o // 16, int(16 * rate)), generator=g,
+                                                                dtype=torch.int16),
+            "suh": (torch.rand(i, generator=g) + 1).to(scale), "svh": (torch.rand(o, generator=g) + 1).to(scale),
+            "mul1": torch.tensor(MARK, dtype=torch.int32)}
+
+
+def build(tmp, rates, *, tied=False, bf16=(), ple=False):
+    """A source checkpoint, a pool holding ``rates`` {leaf: K}, the allocation and arch_info."""
+    src, pool = tmp / "src", tmp / "pool"
+    src.mkdir()
+    leaves = {"model.embed_tokens": dict(kind="embed_tokens", vocab_size=64, hidden_size=128), "model.norm": dict(shape=[128])}
+    source = {"model.embed_tokens.weight": torch.ones(64, 128, dtype=torch.float16),
+              "model.norm.weight": torch.ones(128, dtype=torch.float16)}
+    allocation = {}
+    for leaf, rate in rates.items():
+        in_f, out_f = DIMS[leaf]
+        leaves[leaf] = dict(in_f=in_f, out_f=out_f)
+        if leaf != HEAD or not tied:
+            source[f"{leaf}.weight"] = torch.zeros(out_f, in_f, dtype=torch.float16)
+        key = exl3_pool.CacheKey(leaf, rate, "mul1", "source", "draw", "1.7.4", 0.025, 7, "auto")
+        Exl3Cache(pool).put_tensors(key, pool_tensors(in_f, out_f, rate, leaf in bf16))
+        allocation[leaf] = {"cache_key": asdict(key)}
+    save_file(source, src / "model.safetensors")
+    cfg = dict(architectures=["X"], tie_word_embeddings=tied, quantization_config=dict(quant_method="fp8"))
+    if tied:
+        cfg |= dict(tie_embedding=True, text_config=dict(tie_word_embeddings=True, tie_embedding=True))
+    (src / "config.json").write_text(json.dumps(cfg))
+    (src / "tokenizer.json").write_text('{"model": "bpe"}')
+    if ple:
+        leaves[NGRAM] = dict(kind="ple", rows=120, dim=16, heads=2, layers=3)
+        ring = {f"{NGRAM}.shard_{n}.trellis": torch.full((10, 3), n, dtype=torch.int16) for n in range(12)}
+        save_file(ring | {f"{NGRAM}.head_bias": torch.zeros(2, 16, dtype=torch.float16),
+                          f"{NGRAM}.head_offsets": torch.zeros(2, dtype=torch.int64),
+                          f"{NGRAM}.head_vocab_sizes": torch.ones(2, dtype=torch.int64),
+                          f"{NGRAM}.layer_multipliers": torch.ones(3, dtype=torch.int64)}, src / xc.SIDECAR,
+                  metadata=dict(format="exl3_ngram_trellis", version="1", codebook="mul1", K="2", rows="120",
+                                row_dim="16", shard_rows="10", source="/srv/private/ngram"))
+    return src, pool, allocation, dict(expected_leaves=leaves)
+
+
+class FakeCompiler:
+    """Writes what exllamav3 ``compile_model`` writes: shards, an index, a stale config and the tokenizer."""
+    version = None
+
+    def __init__(self, shards=1, mutate=None, duplicate=False, extra_files=()):
+        self.shards, self.mutate, self.duplicate, self.extra_files = shards, mutate, duplicate, extra_files
+
+    def compile(self, args, pool, keys, *, mtp_model, vision_model):
+        assert args["model_stc"] is True and args["codebook"] == "mul1" and not mtp_model and not vision_model
+        src, out = Path(args["in_dir"]), Path(args["out_dir"])
+        tensors = {k: v for k, v in load_file(src / "model.safetensors").items() if k.rpartition(".")[0] not in keys}
+        for leaf, key in keys.items():
+            tensors |= {f"{leaf}.{n}": t for n, t in Exl3Cache(pool).load_tensors(key)[0].items()}
+        if self.mutate:
+            self.mutate(tensors)
+        names = sorted(tensors)
+        chunks = [names[i::self.shards] for i in range(self.shards)]
+        if self.duplicate:
+            chunks[1].append(chunks[0][0])
+        files = ["model.safetensors"] if self.shards == 1 else [
+            f"model-{i:05}-of-{self.shards:05}.safetensors" for i in range(1, self.shards + 1)]
+        for file, chunk in zip(files, chunks):
+            save_file({k: tensors[k] for k in chunk}, out / file)
+        if self.shards > 1:
+            (out / xc.INDEX).write_text(json.dumps(dict(metadata=dict(total_size=0), weight_map={
+                k: f for f, chunk in zip(files, chunks) for k in chunk})))
+        (out / "config.json").write_text(json.dumps(dict(quantization_config=dict(original_quantization_config={}))))
+        for name in ("tokenizer.json", xc.SIDECAR):
+            if (src / name).exists():
+                shutil.copy(src / name, out / name)
+        for name in self.extra_files:
+            (out / name).write_bytes(b"x")
+
+
+def compile_to(tmp, rates, backend=None, **kwargs):
+    build_kwargs = {k: kwargs.pop(k) for k in ("tied", "bf16", "ple") if k in kwargs}
+    src, pool, allocation, arch = build(tmp, rates, **build_kwargs)
+    return xc.compile_checkpoint(src, pool, allocation, tmp / "out", arch_info=arch,
+                                 backend=backend or FakeCompiler(), **kwargs), arch
+
+
+def physical(out, arch):
+    headers, markers, _, _ = xc.read_checkpoint_headers(out)
+    model = {f: h for f, h in headers.items() if f != xc.SIDECAR}
+    index = dict(metadata=dict(total_size=sum(h["data_size"] for h in model.values())),
+                 weight_map={k: f for f, h in model.items() for k in h["tensors"]})
+    return headers, markers, dict(arch, index=index, has_separate_lm_head=HEAD in arch["expected_leaves"])
+
+
+def configs(out):
+    return [json.loads((out / name).read_text()) for name in ("config.json", "quantization_config.json")]
+
+
+@pytest.mark.parametrize("shards", [1, 3])
+def test_strict_release(tmp_path, shards):
+    before = io_rs.calls["write_concat"]
+    receipt, arch = compile_to(tmp_path, {Q: 2, DOWN: 3, HEAD: 4}, FakeCompiler(shards))
+    out = tmp_path / "out"
+    assert io_rs.calls["write_concat"] - before == shards
+    assert receipt["compat_profile"] == COMPAT_STRICT and receipt["must_understand"] == [] == receipt["strict_violations"]
+    cfg, qcfg = configs(out)
+    summary = {k: v for k, v in qcfg.items() if k != "tensor_storage"}
+    assert cfg["quantization_config"] == summary and "original_quantization_config" not in json.dumps(cfg)
+    assert summary["compat_profile"] == COMPAT_STRICT and summary["must_understand"] == [] and summary["head_bits"] == 4
+    assert summary["shard_alignment"] == dict(header_align_bytes=4096, tensor_ordering="tiered_desc", pad_tensors=False)
+    assert qcfg["tensor_storage"][HEAD]["logical_shape"] == [128, 64] and cfg["tie_word_embeddings"] is False
+    assert receipt["bits"] == summary["bits"] == 8 * receipt["quantizable_resident_bytes"] / receipt["quantizable_params"]
+    headers, markers, index_arch = physical(out, arch)
+    assert validate_strict_exllamav3_1_7(cfg, qcfg, headers, markers, index_arch) == []
+    assert (out / xc.INDEX).exists() == (shards > 1)
+    if shards > 1:
+        assert json.loads((out / xc.INDEX).read_text()) == index_arch["index"]
+    for name, shard in headers.items():
+        assert (8 + shard["header_len"]) % ALIGN_4K == 0
+        sizes = {k: h["data_offsets"][1] - h["data_offsets"][0] for k, h in shard["tensors"].items()}
+        order = sorted(sizes, key=lambda k: shard["tensors"][k]["data_offsets"])
+        assert order == xc.tiered_tensor_order(sizes)
+        tiers, marks = [xc.tier_sort_key(k, sizes[k])[0] for k in order], [k for k in order if k.endswith(".mul1")]
+        assert tiers == sorted(tiers) and order[len(order) - len(marks):] == marks
+    on_disk = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in out.iterdir() if p.name != xc.SUMS}
+    assert (out / xc.SUMS).read_text().splitlines() == [f"{d}  {n}" for n, d in sorted(on_disk.items())]
+    assert receipt["files"] == {n: dict(sha256=d, bytes=(out / n).stat().st_size) for n, d in on_disk.items()}
+    assert receipt["sha256sums_sha256"] == hashlib.sha256((out / xc.SUMS).read_bytes()).hexdigest()
+    assert (out / "tokenizer.json").read_text() == '{"model": "bpe"}'
+    assert all(not p.stat().st_mode & 0o222 for p in out.iterdir())
+    assert sorted(os.listdir(tmp_path)) == ["out", "pool", "src"]
+
+
+@pytest.mark.parametrize("case, match", [
+    ("drop_trellis", "missing"), ("drop_mul1", "missing"), ("extra", "unexpected"),
+    ("duplicate", "is in both"), ("stray", "unexpected safetensors files")])
+def test_inventory_refusals(tmp_path, case, match):
+    mutate = {"drop_trellis": lambda t: t.pop(f"{Q}.trellis"), "drop_mul1": lambda t: t.pop(f"{HEAD}.mul1"),
+              "extra": lambda t: t.update({"model.extra.weight": torch.ones(4, dtype=torch.float16)})}.get(case)
+    backend = FakeCompiler(2 if case == "duplicate" else 1, mutate=mutate, duplicate=case == "duplicate",
+                           extra_files=("extra.safetensors",) if case == "stray" else ())
+    with pytest.raises((RuntimeError, ValueError), match=match):
+        compile_to(tmp_path, {Q: 2, HEAD: 4}, backend)
+    assert sorted(os.listdir(tmp_path)) == ["pool", "src"]
+
+
+def test_untie_delta_lives_in_the_receipt(tmp_path):
+    (tmp_path / "a").mkdir()
+    receipt, _ = compile_to(tmp_path / "a", {Q: 2, HEAD: 4}, tied=True)
+    cfg, qcfg = configs(tmp_path / "a" / "out")
+    assert cfg["tie_word_embeddings"] is False is cfg["text_config"]["tie_word_embeddings"]
+    assert "tie_embedding" not in cfg and "tie_embedding" not in cfg["text_config"]
+    assert receipt["untie_delta"] == dict(untied=True, disk_bytes=8192 + 256 + 256 + 4, resident_bytes=8704)
+    assert receipt["compat_profile"] == COMPAT_STRICT
+    assert "untie" not in json.dumps(cfg) + json.dumps(qcfg)
+    (tmp_path / "b").mkdir()
+    receipt, _ = compile_to(tmp_path / "b", {Q: 2, HEAD: 4})
+    assert receipt["untie_delta"] == dict(untied=False, disk_bytes=0, resident_bytes=0)
+
+
+@pytest.mark.parametrize("rates, bf16, tokens", [
+    ({Q: 2, HEAD: 4}, {Q}, ["bf16_scales", "custom_rotation"]), ({GATE: 2, UP: 3, HEAD: 4}, (), ["split_gate_up_k"])])
+def test_extended_tagging_and_strict_only(tmp_path, rates, bf16, tokens):
+    (tmp_path / "a").mkdir()
+    receipt, arch = compile_to(tmp_path / "a", rates, bf16=bf16)
+    out = tmp_path / "a" / "out"
+    assert receipt["compat_profile"] == COMPAT_EXTENDED and receipt["must_understand"] == tokens
+    cfg, qcfg = configs(out)
+    assert cfg["quantization_config"]["compat_profile"] == COMPAT_EXTENDED and qcfg["must_understand"] == tokens
+    assert receipt["strict_violations"] == [f"must_understand: {t}" for t in tokens]
+    headers, markers, index_arch = physical(out, arch)
+    assert validate_strict_exllamav3_1_7(cfg, qcfg, headers, markers, index_arch) == receipt["strict_violations"]
+    (tmp_path / "b").mkdir()
+    with pytest.raises(ValueError, match="strict EXL3 compile refuses"):
+        compile_to(tmp_path / "b", rates, bf16=bf16, strict_only=True)
+    assert not (tmp_path / "b" / "out").exists()
+
+
+@pytest.mark.parametrize("marker", [torch.tensor(5, dtype=torch.int32), torch.tensor([MARK], dtype=torch.int32)])
+def test_bad_marker_is_malformed_not_extended(tmp_path, marker):
+    with pytest.raises(MalformedExl3CheckpointError):
+        compile_to(tmp_path, {Q: 2, HEAD: 4}, FakeCompiler(mutate=lambda t: t.update({f"{Q}.mul1": marker})))
+    assert not (tmp_path / "out").exists()
+
+
+def test_ple_sidecar_ring_adjacency_and_source(tmp_path):
+    receipt, arch = compile_to(tmp_path, {Q: 2, HEAD: 4}, FakeCompiler(2), ple=True)
+    out = tmp_path / "out"
+    headers, markers, index_arch = physical(out, arch)
+    sidecar = headers[xc.SIDECAR]
+    assert sidecar["__metadata__"]["source"] == "" and sidecar["__metadata__"]["format"] == "exl3_ngram_trellis"
+    ring = [sidecar["tensors"][f"{NGRAM}.shard_{n}.trellis"]["data_offsets"] for n in range(12)]
+    assert ring[0][0] == 0 and all(a[1] == b[0] for a, b in zip(ring, ring[1:]))
+    index = json.loads((out / xc.INDEX).read_text())
+    assert xc.SIDECAR not in index["weight_map"].values() and not any(k.startswith(NGRAM) for k in index["weight_map"])
+    assert validate_strict_exllamav3_1_7(*configs(out), headers, markers, index_arch) == []
+    assert receipt["compat_profile"] == COMPAT_STRICT and xc.SIDECAR in receipt["files"]
+
+
+def test_reader_reads_headers_and_markers_only(tmp_path):
+    compile_to(tmp_path, {Q: 2, HEAD: 4})
+    reads, real = [], os.pread
+    with patch.object(os, "pread", side_effect=lambda fd, n, offset: reads.append((n, offset)) or real(fd, n, offset)):
+        _, markers, starts, _ = xc.read_checkpoint_headers(tmp_path / "out")
+    assert markers == {f"{leaf}.mul1": MUL1_MULTIPLIER.to_bytes(4, "little") for leaf in (Q, HEAD)}
+    assert all(read in ((8, 0), (starts["model.safetensors"] - 8, 8)) or read[0] == 4 for read in reads)
+    assert sum(n for n, _ in reads) == starts["model.safetensors"] + 8
+    link = tmp_path / "linked"
+    link.mkdir()
+    (link / "model.safetensors").symlink_to(tmp_path / "out" / "model.safetensors")
+    with pytest.raises(ValueError, match="not a regular file"):
+        xc.read_checkpoint_headers(link)
+    (tmp_path / "linked-dir").symlink_to(link)
+    with pytest.raises(OSError):
+        xc.read_checkpoint_headers(tmp_path / "linked-dir")
+
+
+@pytest.mark.parametrize("kind", ["dir", "symlink"])
+def test_existing_output_refuses(tmp_path, kind):
+    src, pool, allocation, arch = build(tmp_path, {Q: 2, HEAD: 4})
+    out = tmp_path / "out"
+    out.mkdir() if kind == "dir" else out.symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(FileExistsError):
+        xc.compile_checkpoint(src, pool, allocation, out, arch_info=arch, backend=FakeCompiler())
+    assert out.is_symlink() == (kind == "symlink") and not (tmp_path / "elsewhere").exists()
+
+
+def isolated_compile(tmp):
+    """Run in a child with tessera and exllamav3 blocked: the fake backend compiles, the default one cannot."""
+    (tmp / "a").mkdir()
+    compile_to(tmp / "a", {Q: 2, HEAD: 4})
+    assert (tmp / "a" / "out" / xc.SUMS).is_file()
+    (tmp / "b").mkdir()
+    src, pool, allocation, arch = build(tmp / "b", {Q: 2})
+    with pytest.raises(ImportError):
+        xc.compile_checkpoint(src, pool, allocation, tmp / "b" / "out", arch_info=arch)
+    assert not (tmp / "b" / "out").exists()
+
+
+def test_import_and_compile_without_tessera_or_exllamav3(tmp_path):
+    subprocess.run([sys.executable, "-c", """
+import sys, runpy
+sys.modules['tessera'] = sys.modules['exllamav3'] = None
+ns = runpy.run_path(sys.argv[1])
+from pathlib import Path
+tmp = Path(sys.argv[2])
+ns['isolated_compile'](tmp)
+assert not any(m.startswith(('tessera', 'exllamav3', 'prismaquant.tessera', 'prismaquant.pact_campaign_package'))
+               for m, module in sys.modules.items() if module is not None)
+""", __file__, str(tmp_path)], check=True, timeout=120)
+
+
+def test_missing_config_quantization_config_pickup(tmp_path):
+    _, arch = compile_to(tmp_path, {Q: 2, HEAD: 4})
+    cfg, qcfg = configs(tmp_path / "out")
+    headers, markers, index_arch = physical(tmp_path / "out", arch)
+    bare = {k: v for k, v in cfg.items() if k != "quantization_config"}
+    assert validate_strict_exllamav3_1_7(bare, qcfg, headers, markers, index_arch, allow_missing_config_qcfg=True) == []
+    with pytest.raises(MalformedExl3CheckpointError):
+        validate_strict_exllamav3_1_7(bare, qcfg, headers, markers, index_arch)
+    stale = dict(cfg, quantization_config=dict(cfg["quantization_config"], bits=9.0))
+    with pytest.raises(MalformedExl3CheckpointError, match="config parity"):
+        validate_strict_exllamav3_1_7(stale, qcfg, headers, markers, index_arch, allow_missing_config_qcfg=True)
+
+
+def test_exl3_version_pickup(tmp_path, monkeypatch):
+    assert exl3_pool.require_exl3_version("1.7.4", "1.7.4") == "1.7.4" and exl3_pool.require_exl3_version(None, "x") == "x"
+    with pytest.raises(ValueError, match="EXL3 version mismatch"):
+        exl3_pool.require_exl3_version("1.7.4", "1.7.3")
+    version = types.ModuleType("exllamav3.version")
+    version.__version__ = "1.7.3"
+    monkeypatch.setitem(sys.modules, "exllamav3", types.ModuleType("exllamav3"))
+    monkeypatch.setitem(sys.modules, "exllamav3.version", version)
+    with pytest.raises(ValueError, match="installed '1.7.3', expected '1.7.4'"):
+        exl3_pool._exl3_decoder("1.7.4")
+    src, pool, allocation, arch = build(tmp_path, {Q: 2})
+    with pytest.raises(ValueError, match="installed '1.7.3', expected '1.7.4'"):
+        xc.compile_checkpoint(src, pool, allocation, tmp_path / "out", arch_info=arch)
+    with pytest.raises(ValueError, match="differ from '1.7.3'"):
+        xc.compile_checkpoint(src, pool, allocation, tmp_path / "out", arch_info=arch, expected_exl3_version="1.7.3",
+                              backend=FakeCompiler())
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("env_lane, plan", [(None, {"lane": "exl3"}), ("exl3", {})])
+def test_container_lane_must_match_plan(tmp_path, monkeypatch, capsys, env_lane, plan):
+    from prismaquant import pact_campaign
+
+    raw = json.dumps(plan).encode()
+    (tmp_path / "plan.json").write_bytes(raw)
+    (tmp_path / "spec.json").write_text(json.dumps(dict(plan_inputs=dict(path="plan.json", sha256=hashlib.sha256(raw).hexdigest()))))
+    monkeypatch.setenv("PACT_IMAGE_DIGEST", "sha256:" + "0" * 64)
+    monkeypatch.delenv("PACT_LANE", raising=False)
+    if env_lane:
+        monkeypatch.setenv("PACT_LANE", env_lane)
+    with pytest.raises(SystemExit) as exit_info:
+        pact_campaign.main(["price", str(tmp_path / "spec.json"), str(tmp_path / "result")])
+    assert exit_info.value.code == 2 and "differs from plan lane" in capsys.readouterr().err
+    assert not (tmp_path / "result").exists()
+
+
+def test_containerfiles_are_pinned_and_clean():
+    denied = [word[::-1] for word in ("/emoh/", "/tnm/", ".861.291", "ylno-daer--", "sboj-xulf")]
+    spark = (ROOT / "tools/flux/exl3/Containerfile.spark").read_text()
+    celestia = (ROOT / "tools/flux/exl3/Containerfile.celestia").read_text()
+    for text in (spark, celestia):
+        for needle in ("ARG BASE_IMAGE\n", "FROM ${BASE_IMAGE}", "sha256sum -c -", "--no-index --no-deps",
+                       "exllamav3.version", "ARG EXLLAMAV3_VERSION=1.7.4", "MIT", "turboderp-org/exllamav3"):
+            assert needle in text, needle
+        assert not any(word in text for word in denied)
+    assert "TORCH_CUDA_ARCH_LIST=12.1a" in spark and "PYTORCH_ROCM_ARCH=gfx1201" in celestia

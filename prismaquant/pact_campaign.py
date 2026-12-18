@@ -377,8 +377,14 @@ def main(argv=None):
         if args.stage == "wire-shard" and "shards" in spec:
             require(not output.parent.is_symlink() and not output.is_symlink(), "bundle output directory must not be a symlink")
         output.parent.mkdir(parents=True, exist_ok=True)
-        from .campaign_container_spec import PACT_CAPTURE_STAGES, PACT_HOST_STAGES
-        from .pact_campaign_io import container_stage
+        from .campaign_container_spec import PACT_CAPTURE_STAGES, PACT_HOST_STAGES, PACT_LANE_ENV, PACT_LANES
+        from .pact_campaign_io import container_stage, read_pin
+        if container_stage():
+            lane = os.environ.get(PACT_LANE_ENV, "tessera")
+            require(lane in PACT_LANES, f"invalid container pact_lane {lane!r}")
+            plan = read_pin(base, spec["plan_inputs"]) if "plan_inputs" in spec else {"lane": lane} | spec
+            plan_lane = "exl3" if plan.get("lane", "tessera") == "exl3" else "tessera"
+            require(plan_lane == lane, f"container pact_lane {lane!r} differs from plan lane {plan_lane!r}")
         if args.stage in PACT_HOST_STAGES and not container_stage():
             _require_pinned_producer(args.stage)
         with _staging_dir(output.parent, f".{output.name}-") as tmp, _stage_scratch(

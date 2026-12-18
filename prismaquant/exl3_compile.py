@@ -1,0 +1,367 @@
+"""Compile an EXL3 pool into a released checkpoint in the EXL3 safetensors superset format 1.0.
+
+exllamav3 1.7.4 ``compile_model`` runs with ``model_stc=True``, which skips its own dropped-tensor guard
+(compile.py:139), so every emitted tensor is checked here against the source and pool inventory. The release
+rewrites each shard with a 4096 B aligned header and tiered tensor order in one ``pq-io-rs`` ``write_concat``
+pass, rebuilds ``config.json`` and ``quantization_config.json`` from the emitted headers, classifies the result
+strict or extended and publishes it with one rename. No tensor payload is read except each four-byte ``.mul1``.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import stat
+from tempfile import TemporaryDirectory
+import threading
+
+from . import io_rs
+from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
+from .exl3_pool import CacheKey, Exl3Reader, require_exl3_version
+from .exl3_spec import (ALIGN_4K, ALIGN_128, CODEBOOK, COMPAT_EXTENDED, COMPAT_STRICT, DEFAULT_EXL3_ROTATION,
+                        DEFAULT_NATIVE_ROTATION, FORMAT_VERSION, MAX_SAFETENSORS_HEADER_BYTES, MUL1_MARKER_BYTES,
+                        MUL1_MULTIPLIER, PAD_TO, QUANT_METHOD, TORCH_TO_WIRE_DTYPE, derive_required_must_understand,
+                        validate_compute_hint, validate_strict_exllamav3_1_7)
+from .safetensors_header import read_descriptor_header, safetensors_header_spans
+
+SIDECAR, INDEX, SUMS = "ngram_embedding.safetensors", "model.safetensors.index.json", "SHA256SUMS"
+_RING = re.compile(r"(.+)\.shard_(\d+)\.trellis")
+_TORCH_DTYPE = {wire: name for name, wire in TORCH_TO_WIRE_DTYPE.items()}
+_REGENERATED = frozenset({"config.json", "quantization_config.json", INDEX, SUMS})
+_WEIGHT_SUFFIXES = (".safetensors", ".bin", ".ckpt", ".pth", ".pt")
+_OPEN = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+_QCFG_HOOK = threading.Lock()
+
+
+def tier_sort_key(name, n_bytes):
+    """Spec 1.5 order: 4096 B multiples, 128 B multiples, other widths by alignment, then 1 B and 4 B tensors."""
+    if n_bytes and not n_bytes % ALIGN_4K:
+        return 0, 0, name
+    if n_bytes and not n_bytes % ALIGN_128:
+        return 1, 0, name
+    return (2, -(n_bytes & -n_bytes), name) if n_bytes not in (0, 1, 4) else (3, -n_bytes, name)
+
+
+def tiered_tensor_order(spans):
+    """Names of ``{name: n_bytes}`` in tier order. ``<leaf>.shard_<N>.trellis`` rings lead, adjacent, by N."""
+    rings = sorted((m[1], int(m[2]), name) for name in spans if (m := _RING.fullmatch(name)))
+    ring_names = [name for *_, name in rings]
+    rest = sorted(set(spans) - set(ring_names), key=lambda name: tier_sort_key(name, spans[name]))
+    return ring_names + rest
+
+
+def write_aligned_shard(destination, parts, *, metadata=None, align_bytes=ALIGN_4K):
+    """Write ``{name: ({dtype, shape}, (path, begin, end))}`` as one shard whose data starts on ``align_bytes``.
+
+    The header is padded with spaces and no pad tensor is written (``pad_tensors: false``). Returns
+    ``(payload bytes, header, header length, {"sha256", "bytes"})``; the digest covers the bytes as written.
+    """
+    order = tiered_tensor_order({name: end - begin for name, (_, (_, begin, end)) in parts.items()})
+    header, offset = {"__metadata__": {"format": "pt"} | (metadata or {})}, 0
+    for name in order:
+        record, (_, begin, end) = parts[name]
+        header[name] = dict(dtype=record["dtype"], shape=record["shape"], data_offsets=[offset, offset + end - begin])
+        offset += end - begin
+    raw = codec.encoded(header)
+    raw += b" " * (-(8 + len(raw)) % align_bytes)
+    if len(raw) > MAX_SAFETENSORS_HEADER_BYTES:
+        raise ValueError(f"{Path(destination).name}: header exceeds {MAX_SAFETENSORS_HEADER_BYTES} bytes")
+    spans = [parts[name][1] for name in order]
+    io_rs.library()  # Resolve before creating the destination.
+    fds = {}
+    try:
+        for path in dict.fromkeys(path for path, _, _ in spans):
+            fds[path] = os.open(path, _OPEN)
+        with open(destination, "xb") as output:
+            written = io_rs.write_concat(output.fileno(), len(raw).to_bytes(8, "little") + raw,
+                                         [(fds[path], begin, end) for path, begin, end in spans])
+            os.fsync(output.fileno())
+    finally:
+        for fd in fds.values():
+            os.close(fd)
+    if written is None:
+        raise RuntimeError(f"short tensor read while writing {Path(destination).name}")
+    os.chmod(destination, 0o444)
+    return offset, header, len(raw), dict(sha256=written[0], bytes=written[1])
+
+
+def read_checkpoint_headers(directory):
+    """``(shard_headers, marker_bytes_map, data_starts_by_file, file_sizes)`` of one checkpoint directory.
+
+    Only header bytes and the four bytes of each ``.mul1`` are read. ``shard_headers`` has the form
+    ``validate_strict_exllamav3_1_7`` takes. Symlinks, other files, gaps in the shard series and keys in two
+    shards are refused.
+    """
+    shards, markers, starts, sizes, owner = {}, {}, {}, {}, {}
+    dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        names = sorted(name for name in os.listdir(dir_fd) if name.endswith(".safetensors"))
+        model = [name for name in names if name != SIDECAR]
+        if not model or model != ["model.safetensors"] and model != [
+                f"model-{i:05}-of-{len(model):05}.safetensors" for i in range(1, len(model) + 1)]:
+            raise ValueError(f"{directory}: unexpected safetensors files {model}")
+        for name in names:
+            try:
+                fd = os.open(name, _OPEN, dir_fd=dir_fd)
+            except OSError as error:
+                raise ValueError(f"{name} is not a regular file") from error
+            try:
+                blob = []
+                header, start, size = read_descriptor_header(fd, consume=lambda _, raw: blob.append(raw))
+                safetensors_header_spans(blob[0], data_bytes=size - start, where=name)
+                meta = header.pop("__metadata__", None)
+                for key, record in header.items():
+                    if owner.setdefault(key, name) != name:
+                        raise ValueError(f"tensor {key} is in both {owner[key]} and {name}")
+                    if key.endswith(".mul1"):
+                        begin, end = record["data_offsets"]
+                        markers[key] = os.pread(fd, min(end - begin, MUL1_MARKER_BYTES), start + begin)
+            finally:
+                os.close(fd)
+            shards[name] = dict(header_len=start - 8, data_size=size - start, tensors=header)
+            if meta is not None:
+                shards[name]["__metadata__"] = meta
+            starts[name], sizes[name] = start, size
+    finally:
+        os.close(dir_fd)
+    return shards, markers, starts, sizes
+
+
+def _owning_leaf(key, leaves):
+    head = key
+    while "." in head:
+        head = head.rpartition(".")[0]
+        if head in leaves:
+            return head
+    return None
+
+
+def _read_regular(path):
+    with os.fdopen(os.open(path, _OPEN), "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError(f"{path} is not a regular file")
+        return handle.read()
+
+
+def _publish_bytes(path, data):
+    with open(path, "xb") as output:
+        output.write(data)
+        output.flush()
+        os.fsync(output.fileno())
+    os.chmod(path, 0o444)
+    return dict(sha256=bytes_sha256hex(data), bytes=len(data))
+
+
+def _publish_copy(source, destination):
+    io_rs.library()  # Resolve before creating the destination.
+    with os.fdopen(os.open(source, _OPEN), "rb") as src:
+        info = os.fstat(src.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"{source} is not a regular file")
+        with open(destination, "xb") as dst:
+            digest = io_rs.copy_hash(src.fileno(), dst.fileno(), 0, info.st_size)
+            os.fsync(dst.fileno())
+    os.chmod(destination, 0o444)
+    return dict(sha256=digest, bytes=info.st_size)
+
+
+def _fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _whole(rate):
+    return int(rate) if rate == int(rate) else rate
+
+
+def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, shard_size_mb=4096, head_leaf="lm_head",
+                       codebook=CODEBOOK, out_scales="auto", mtp_bits=None, strict_only=False,
+                       expected_exl3_version=None, mtp_model=False, vision_model=False, write_sha256sums=True,
+                       backend=None):
+    """Compile ``allocation`` ``{leaf: {"cache_key", "size"?, "rotation"?, "compute_hint"?, "period16_mask"?,
+    "ka"?}}`` from ``pool`` over ``source_dir`` and publish ``output_dir``. Returns the compile receipt.
+
+    ``backend.compile(args, pool, keys, mtp_model=, vision_model=)`` writes the raw checkpoint to
+    ``args["out_dir"]``; the default runs exllamav3. ``bits`` is ``8 * resident bytes / weights`` over the
+    allocated leaves, the head included. The untie delta is in the receipt only, never on the wire.
+    """
+    source_dir, output_dir = Path(source_dir), Path(output_dir)
+    if os.path.lexists(output_dir) or output_dir.parent.is_symlink():
+        raise FileExistsError(f"{output_dir} exists or has a symlinked parent")
+    if codebook != CODEBOOK or out_scales not in ("auto", "always", "never") or not allocation:
+        raise ValueError("EXL3 compile takes the mul1 codebook, an out_scales mode and a non-empty allocation")
+    leaves, reader, entries = arch_info["expected_leaves"], Exl3Reader(pool), {}
+    for leaf, entry in allocation.items():
+        key = entry["cache_key"] if isinstance(entry["cache_key"], CacheKey) else CacheKey(**entry["cache_key"])
+        if key.unit != leaf or leaf not in leaves:
+            raise ValueError(f"allocation {leaf} names cache unit {key.unit}")
+        found = reader.tensor_header(key, size=entry.get("size"))
+        if found is None:
+            raise FileNotFoundError(key.path)
+        entries[leaf] = key, found[1]
+    versions = {key.exl3_version for key, _ in entries.values()}
+    if len(versions) != 1 or expected_exl3_version not in (None, *versions):
+        raise ValueError(f"EXL3 pool versions {sorted(versions)} differ from {expected_exl3_version!r}")
+    (version,) = versions
+    backend = _Exllamav3Backend(require_exl3_version(version)) if backend is None else backend
+    expected = {False: set(), True: set()}  # model keys, sidecar keys
+    for file, shard in read_checkpoint_headers(source_dir)[0].items():
+        expected[file == SIDECAR].update(k for k in shard["tensors"] if _owning_leaf(k, leaves) not in (None, *entries))
+    for leaf, (_, header) in entries.items():
+        expected[False].update(f"{leaf}.{name}" for name in header)
+    params = sum(leaves[leaf]["in_f"] * leaves[leaf]["out_f"] for leaf in entries)
+    disk = sum(end - begin for _, header in entries.values() for begin, end in (h["data_offsets"] for h in header.values()))
+    bits = 8 * (disk - MUL1_MARKER_BYTES * len(entries)) / params
+    separate = bool(arch_info.get("has_separate_lm_head")) or head_leaf in leaves
+    head_bits = _whole(entries[head_leaf][0].rate) if head_leaf in entries else 16 if separate else None
+    cfg = json.loads(_read_regular(source_dir / "config.json"))
+    text = cfg["text_config"] if isinstance(cfg.get("text_config"), dict) else {}
+    was_tied = cfg.get("tie_word_embeddings") is True or text.get("tie_word_embeddings") is True
+    with TemporaryDirectory(dir=output_dir.parent, prefix=f".{output_dir.name}-") as tmp:
+        raw, release = Path(tmp, "raw"), Path(tmp, "release")
+        raw.mkdir()
+        release.mkdir()
+        args = dict(in_dir=str(source_dir), out_dir=str(raw), model_stc=True, shard_size=shard_size_mb,
+                    final_bits=bits, head_bits=head_bits or 16, codebook=codebook,
+                    apply_out_scales={"auto": None, "always": True, "never": False}[out_scales])
+        if mtp_model:
+            args["mtp_bits"] = mtp_bits
+        backend.compile(args, pool, {leaf: key for leaf, (key, _) in entries.items()},
+                        mtp_model=mtp_model, vision_model=vision_model)
+        headers, markers, starts, _ = read_checkpoint_headers(raw)
+        for sidecar, want in expected.items():
+            got = {k for file, shard in headers.items() if (file == SIDECAR) == sidecar for k in shard["tensors"]}
+            if got != want:
+                raise RuntimeError(f"EXL3 compile emitted a different tensor set: missing {sorted(want - got)[:5]}, "
+                                   f"unexpected {sorted(got - want)[:5]}")
+        model_files = sorted(set(headers) - {SIDECAR})
+        weight_map = {k: file for file in model_files for k in headers[file]["tensors"]}
+        if os.path.lexists(raw / INDEX) and json.loads(_read_regular(raw / INDEX)).get("weight_map") != weight_map:
+            raise RuntimeError("EXL3 compile index differs from the emitted shards")
+        files, shards = {}, {}
+        for name, shard in sorted(headers.items()):
+            start = starts[name]
+            parts = {k: (h, (str(raw / name), start + h["data_offsets"][0], start + h["data_offsets"][1]))
+                     for k, h in shard["tensors"].items()}
+            metadata = dict(shard.get("__metadata__") or {}) | ({"source": ""} if name == SIDECAR else {})
+            payload, header, length, files[name] = write_aligned_shard(release / name, parts, metadata=metadata)
+            shards[name] = dict(header_len=length, data_size=payload, __metadata__=header.pop("__metadata__"),
+                                tensors=header)
+        sizes = {k: h["data_offsets"][1] - h["data_offsets"][0] for shard in shards.values() for k, h in shard["tensors"].items()}
+        storage = {leaf: {"stored_tensors": {}} for leaf in leaves}
+        for shard in shards.values():
+            for k, h in shard["tensors"].items():
+                storage[_owning_leaf(k, leaves)]["stored_tensors"][k] = dict(
+                    shape=h["shape"], n_bytes=sizes[k], dtype=_TORCH_DTYPE.get(h["dtype"], h["dtype"]))
+        for leaf, (key, header) in entries.items():
+            entry, spec, meta = allocation[leaf], leaves[leaf], storage[leaf]
+            meta.update(quant_format=QUANT_METHOD, bits_per_weight=_whole(key.rate), mul1_multiplier=MUL1_MULTIPLIER)
+            if spec["in_f"] % PAD_TO or spec["out_f"] % PAD_TO:
+                meta["logical_shape"] = [spec["in_f"], spec["out_f"]]
+            rotation = dict(entry.get("rotation", {})) | ({"scale_dtype": "bf16"} if header["suh"]["dtype"] == "BF16" else {})
+            meta.update({"rotation": rotation} if rotation else {}, **{f: entry[f] for f in ("period16_mask", "ka") if f in entry})
+            if "compute_hint" in entry:
+                meta["compute_hint"] = validate_compute_hint(entry["compute_hint"], strict_values=True)
+        summary = dict(quant_method=QUANT_METHOD, version=version, format_version=FORMAT_VERSION, bits=bits,
+                       codebook=CODEBOOK, out_scales=out_scales,
+                       shard_alignment=dict(header_align_bytes=ALIGN_4K, tensor_ordering="tiered_desc", pad_tensors=False))
+        if any("rotation" in meta for meta in storage.values()):
+            summary["rotation_defaults"] = dict(exl3=dict(DEFAULT_EXL3_ROTATION), native=dict(DEFAULT_NATIVE_ROTATION))
+        summary.update({"head_bits": head_bits} if head_bits else {}, **({"mtp_bits": mtp_bits} if mtp_model else {}))
+        required = sorted(derive_required_must_understand(storage, rotation_defaults=summary.get("rotation_defaults"),
+                                                          tensor_keys=sizes, gated=arch_info.get("gated", True)))
+        summary.update(must_understand=required, compat_profile=COMPAT_EXTENDED if required else COMPAT_STRICT)
+        cfg.pop("quantization_config", None)
+        if separate:
+            for scope in (cfg, text) if text else (cfg,):
+                scope["tie_word_embeddings"] = False
+                scope.pop("tie_embedding", None)
+        cfg["quantization_config"] = summary
+        index = dict(metadata=dict(total_size=sum(shards[f]["data_size"] for f in model_files)), weight_map=weight_map)
+        arch = dict(arch_info, index=index, has_separate_lm_head=separate)
+        strict = validate_strict_exllamav3_1_7(cfg, summary | {"tensor_storage": storage}, shards, markers, arch)
+        if strict_only and strict:
+            raise ValueError(f"strict EXL3 compile refuses {strict}")
+        summary["compat_profile"] = COMPAT_EXTENDED if strict else COMPAT_STRICT
+        qcfg = summary | {"tensor_storage": storage}
+        if validate_strict_exllamav3_1_7(cfg, qcfg, shards, markers, arch) != strict:
+            raise RuntimeError("EXL3 compat classification is not stable")
+        documents = {"config.json": cfg, "quantization_config.json": qcfg} | ({INDEX: index} if len(model_files) > 1 else {})
+        for name, document in documents.items():
+            files[name] = _publish_bytes(release / name, (json.dumps(document, indent=2, sort_keys=True,
+                                                                     allow_nan=False) + "\n").encode())
+        for name in sorted(os.listdir(raw)):
+            if name not in _REGENERATED and not name.endswith(_WEIGHT_SUFFIXES):
+                files[name] = _publish_copy(raw / name, release / name)
+        sums = "".join(f"{files[name]['sha256']}  {name}\n" for name in sorted(files)).encode()
+        sums_sha256 = _publish_bytes(release / SUMS, sums)["sha256"] if write_sha256sums else None
+        head_keys = [k for k in sizes if k.startswith(head_leaf + ".")]
+        if separate != bool(head_keys):
+            raise RuntimeError(f"separate head {separate} disagrees with emitted {head_leaf} tensors")
+        untied = was_tied and separate
+        head_disk = sum(sizes[k] for k in head_keys) if untied else 0
+        head_resident = head_disk - (MUL1_MARKER_BYTES if untied and f"{head_leaf}.mul1" in sizes else 0)
+        _fsync_dir(release)
+        if os.path.lexists(output_dir):
+            raise FileExistsError(f"{output_dir} appeared during the compile")
+        os.rename(release, output_dir)
+        _fsync_dir(output_dir.parent)
+    return dict(output_dir=str(output_dir), compat_profile=summary["compat_profile"], must_understand=required,
+                strict_violations=strict, bits=bits, head_bits=head_bits, version=version, shards=sorted(shards),
+                files=files, untie_delta=dict(untied=untied, disk_bytes=head_disk, resident_bytes=head_resident),
+                quantizable_params=params, quantizable_disk_bytes=disk,
+                quantizable_resident_bytes=disk - MUL1_MARKER_BYTES * len(entries), emitted_tensor_count=len(sizes),
+                sha256sums_sha256=sums_sha256)
+
+
+class _Exllamav3Backend:
+    """exllamav3 ``compile_model`` over the source checkpoint, with each allocated unit served from the pool."""
+
+    def __init__(self, version):
+        self.version = version
+
+    def compile(self, args, pool, keys, *, mtp_model, vision_model):
+        from exllamav3 import Config, Model, Tokenizer
+        from exllamav3.conversion import compile as upstream
+
+        if mtp_model or vision_model:
+            raise ValueError("the default EXL3 compile backend compiles the text model only")
+        config = Config.from_directory(args["in_dir"])
+        config.stc = _pool_collection(config.stc, Exl3Reader(pool), keys)
+        model = Model.from_config(config)
+        # quant_config.py:39 raises KeyError on .trellis_ext; compile_checkpoint writes that file itself.
+        with _QCFG_HOOK:
+            original, upstream.create_quantization_config_json = upstream.create_quantization_config_json, lambda _: None
+            try:
+                upstream.compile_model(args, model, config, Tokenizer.from_config(config))
+            finally:
+                upstream.create_quantization_config_json = original
+
+
+def _pool_collection(main, reader, keys):
+    """Overlay pool tensors on ``main``. Upstream ``get_tensor_sizes`` and ``get_tensors`` enumerate ``main`` only
+    (safetensors.py:1160-1171, 1224-1235), so both answer replaced units from the pool and hide their weights."""
+    from exllamav3.loader.safetensors import VariantSafetensorsCollection
+
+    class PoolCollection(VariantSafetensorsCollection):
+        def _split(self, prefix):
+            units = [u for u in keys if u == prefix or u.startswith(prefix + ".")]
+            hidden = {f"{u}.{suffix}" for u in units for suffix in ("weight", "bias")}
+            return units, [k for k in self.main.tensor_file_map
+                           if (k == prefix or k.startswith(prefix + ".")) and k not in hidden]
+
+        def get_tensor_sizes(self, prefix):
+            units, names = self._split(prefix)
+            return [self.get_tensor_size(k) for k in names] + [
+                h["data_offsets"][1] - h["data_offsets"][0] for u in units for h in reader.tensor_header(keys[u])[1].values()]
+
+        def get_tensors(self, prefix, device=None, allow_bf16=False):
+            units, names = self._split(prefix)
+            out = {k: self.find_stc(k).get_tensor(k, device, allow_bf16=allow_bf16) for k in names}
+            for u in units:
+                out |= {f"{u}.{n}": t if device is None else t.to(device) for n, t in reader.read_tensors(keys[u])[1].items()}
+            return out
+
+    return PoolCollection(main)
