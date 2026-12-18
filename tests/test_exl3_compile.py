@@ -294,6 +294,21 @@ def test_packed_moe_source_replacement_and_partial_refusal(tmp_path):
     partial = {k: v for k, v in allocation.items() if k != f"{prefix}.1.up_proj"}
     with pytest.raises(ValueError, match="missing replacement leaves"):
         xc.compile_checkpoint(src, pool, partial, tmp_path / "partial", arch_info=arch, backend=FakeCompiler(skip_keys=packed))
+    incomplete_arch = dict(arch, packed_source_tensors={f"{prefix}.down_proj": [f"{prefix}.0.down_proj"]})
+    with pytest.raises(ValueError, match="does not match source expert projections"):
+        xc.compile_checkpoint(src, pool, allocation, tmp_path / "inc1", arch_info=incomplete_arch,
+                              backend=FakeCompiler(skip_keys=packed))
+    omitted_leaves = {k: v for k, v in leaves.items() if k != f"{prefix}.1.down_proj"}
+    omitted_arch = dict(arch, expected_leaves=omitted_leaves,
+                        packed_source_tensors={f"{prefix}.down_proj": [f"{prefix}.0.down_proj"]})
+    omitted_alloc = {k: v for k, v in allocation.items() if k != f"{prefix}.1.down_proj"}
+    with pytest.raises(ValueError, match="does not match expected expert leaves"):
+        xc.compile_checkpoint(src, pool, omitted_alloc, tmp_path / "inc2", arch_info=omitted_arch,
+                              backend=FakeCompiler(skip_keys=packed))
+    conflict_arch = dict(arch, expected_leaves=leaves | {f"{prefix}.down_proj": dict(kind="tensor", shape=[2, 128, 128])})
+    with pytest.raises(ValueError, match="conflicts with declared leaf"):
+        xc.compile_checkpoint(src, pool, allocation, tmp_path / "conflict", arch_info=conflict_arch,
+                              backend=FakeCompiler(skip_keys=packed))
     receipt = xc.compile_checkpoint(src, pool, allocation, tmp_path / "out", arch_info=arch,
                                     backend=FakeCompiler(skip_keys=packed))
     assert receipt["compat_profile"] == COMPAT_STRICT

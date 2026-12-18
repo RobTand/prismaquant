@@ -166,8 +166,21 @@ def _replaced_packed_keys(src_headers, leaves, entries, explicit=None):
         raise ValueError(f"packed_source_tensors names absent keys: {sorted(unknown)[:5]}")
     replaced = set()
     for key, shape in src_shapes.items():
-        if key not in explicit and _owning_leaf(key, leaves) is not None:
-            continue
+        derived = None
+        if (m := _PACKED_EXPERT.fullmatch(key)):
+            prefix, kind = m[1], m[2]
+            projs = ("gate_proj", "up_proj") if kind == "gate_up" else (f"{kind}_proj",)
+            pat = re.compile(rf"{re.escape(prefix)}\.(\d+)\.(?:{'|'.join(projs)})")
+            found = [(int(lm[1]), leaf) for leaf in leaves
+                     if (lm := pat.fullmatch(leaf)) and "in_f" in leaves[leaf] and "out_f" in leaves[leaf]]
+            base_shape = src_shapes.get(f"{prefix}.{kind}_proj", shape)
+            if found or (key in explicit and len(base_shape) == 3):
+                n_experts = base_shape[0] if len(base_shape) == 3 else max(i for i, _ in found) + 1
+                derived = {f"{prefix}.{i}.{p}" for i in range(n_experts) for p in projs}
+                if {leaf for _, leaf in found} != derived:
+                    raise ValueError(f"packed source tensor {key} does not match expected expert leaves")
+        if _owning_leaf(key, leaves) is not None and (derived is not None or key in explicit):
+            raise ValueError(f"packed source tensor {key} conflicts with declared leaf")
         if key in explicit:
             raw_members = explicit[key]
             if not isinstance(raw_members, (list, tuple, set, frozenset)) or not raw_members:
@@ -175,23 +188,15 @@ def _replaced_packed_keys(src_headers, leaves, entries, explicit=None):
             members = set(raw_members)
             if not members <= leaves.keys() or not all("in_f" in leaves[m] and "out_f" in leaves[m] for m in members):
                 raise ValueError(f"invalid packed_source_tensors mapping for {key}")
-        elif (m := _PACKED_EXPERT.fullmatch(key)):
-            prefix, kind = m[1], m[2]
-            projs = ("gate_proj", "up_proj") if kind == "gate_up" else (f"{kind}_proj",)
-            pat = re.compile(rf"{re.escape(prefix)}\.(\d+)\.(?:{'|'.join(projs)})")
-            found = [(int(lm[1]), leaf) for leaf in leaves
-                     if (lm := pat.fullmatch(leaf)) and "in_f" in leaves[leaf] and "out_f" in leaves[leaf]]
-            if not found:
-                continue
-            base_shape = src_shapes.get(f"{prefix}.{kind}_proj", shape)
-            n_experts = base_shape[0] if len(base_shape) == 3 else max(i for i, _ in found) + 1
-            members = {f"{prefix}.{i}.{p}" for i in range(n_experts) for p in projs}
-            if {leaf for _, leaf in found} != members:
-                raise ValueError(f"packed source tensor {key} does not match expected expert leaves")
+            if derived is not None and members != derived:
+                raise ValueError(f"packed_source_tensors for {key} does not match source expert projections")
+        elif derived is not None:
+            members = derived
         else:
             continue
         if not members <= entries.keys():
-            raise ValueError(f"packed source tensor {key} is missing replacement leaves: {sorted(members - entries)[:5]}")
+            missing = sorted(members - entries.keys())
+            raise ValueError(f"packed source tensor {key} is missing replacement leaves: {missing[:5]}")
         replaced.add(key)
     return frozenset(replaced)
 
