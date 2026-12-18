@@ -134,6 +134,8 @@ def _pad_and_stage_h(h_data, in_features, in_pad, device):
 
 
 def _check_finalized_h(h_data, factor):
+    if h_data.get("finalized") and FACTOR_KEY not in h_data:
+        raise ValueError(f"finalized Hessian is missing verified {FACTOR_KEY} metadata")
     if FACTOR_KEY in h_data and h_data[FACTOR_KEY] != factor:
         raise ValueError(f"finalized Hessian factor {h_data[FACTOR_KEY]!r} differs from {factor!r}")
     if h_data.get("finalized") and not h_data.get("q_fallback") and not factor[2] and h_data.get("L") is None:

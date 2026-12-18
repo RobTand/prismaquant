@@ -170,8 +170,16 @@ def test_mutation_is_opt_in_and_binds_factor_across_calls(unified):
     with pytest.raises(ValueError, match="factor"):
         exl3_encode.encode_linear(w, scaled_h, 4, ["cpu"], allow_mutate_h=True, backend=backend)
     scaled_h.pop(exl3_encode.FACTOR_KEY)
+    with pytest.raises(ValueError, match="missing verified"):
+        exl3_encode.encode_linear(w, scaled_h, 4, ["cpu"], allow_mutate_h=True, backend=backend)
+    scaled_h[exl3_encode.FACTOR_KEY] = (0.025, None, False)
     with pytest.raises(ValueError, match="missing factor L"):
         exl3_encode.encode_linear(w, scaled_h, 4, ["cpu"], allow_mutate_h=True, backend=backend)
+    external_h = dict(hessian(128), finalized=True, q_fallback=False, L=torch.eye(128), su=torch.ones(128, 1))
+    calls_before = len(backend.calls)
+    with pytest.raises(ValueError, match="missing verified"):
+        exl3_encode.encode_linear(w, external_h, 4, ["cpu"], allow_mutate_h=True, backend=backend)
+    assert len(backend.calls) == calls_before
 
 
 def test_distinct_hessian_dicts_do_not_share_cloned_storage(unified):
@@ -403,10 +411,10 @@ def test_cache_publishes_once_and_reads_only_the_header(tmp_path, monkeypatch):
     assert cache.put_tensors(k, tensors, meta=dict(proxy_error=.25)) == pin and path.stat().st_ino == inode
     with pytest.raises(ValueError, match="pinned size"):
         cache.put_tensors(k, _valid_tensors(2.5, 256, 128))
-    other = key(source_id="other")
+    other = key(source_id="oth")
     assert cache.get(other) is None
     with pytest.raises(ValueError, match="different EXL3 cache entry"):
-        cache.put_tensors(other, tensors)
+        cache.put_tensors(other, tensors, meta=dict(proxy_error=.25))
     reads = []
     pread = os.pread
     monkeypatch.setattr(os, "pread", lambda fd, n, offset: reads.append(n) or pread(fd, n, offset))
