@@ -9,12 +9,11 @@ from functools import lru_cache
 from itertools import chain, islice, product
 from math import ceil, lcm, prod
 from pathlib import Path
-import re
 from threading import Lock
 
 from . import exl3_lane, exl3_spec
 from .commingling_receipt import (
-    ComminglingReceipt, LaunchPair, expert_projection_name, rate_of, check as receipt_check, exact_receipt_json, load_commingling_penalties, role_names_match, verify_coverage,
+    ComminglingReceipt, LaunchPair, rate_of, check as receipt_check, exact_receipt_json, load_commingling_penalties, role_names_match, verify_coverage,
 )
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, canonical_json
@@ -206,12 +205,27 @@ def _bound_format_rate(fmt, structure):
 
 
 EXL3_BYTE_SCOPE = "exl3_safetensors_v1_payload_bytes"
-_EXL3_ROUTED_NAME = re.compile(r"(?:^|\.)\d+\.(?:gate|up|down|w1|w2|w3)(?:_proj)?$")
+EXL3_COMPAT_STRICT = exl3_spec.COMPAT_STRICT
 
 
-def exl3_cohorts(units, gated):
-    """One menu per dense linear, one per tied projection group in each expert layer."""
+def _unit_allows_half_bits(unit, name):
+    return exl3_spec.unit_allows_half_bits(unit, name, require=coverage.require)
+
+
+def exl3_schedule_policy(spec):
+    profile = spec.get("compat_profile", EXL3_COMPAT_STRICT)
+    tokens = spec.get("must_understand", [])
+    limit = spec.get("max_buckets_per_layer")
+    coverage.require(type(tokens) is list, "EXL3 must_understand must be a list")
+    mixed_ok, _ = exl3_spec.resolve_cohort_capabilities(profile, tokens)
+    exl3_spec.validate_bucket_limit(profile, limit)
+    return profile, tokens, limit, mixed_ok
+
+
+def exl3_cohorts(units, gated, *, compat_profile=EXL3_COMPAT_STRICT, must_understand=()):
+    """Use one menu for each dense unit or group of projections that must share a rate."""
     coverage.require(isinstance(units, Mapping) and units and type(gated) is bool, "invalid EXL3 units or gating")
+    mixed_ok, split_ok = exl3_spec.resolve_cohort_capabilities(compat_profile, must_understand)
     groups, roles = defaultdict(list), {}
     for name, unit in units.items():
         coverage.require(isinstance(name, str) and isinstance(unit, Mapping) and "structure" in unit,
@@ -219,20 +233,22 @@ def exl3_cohorts(units, gated):
         structure = unit["structure"]
         coverage.require(type(structure) is str and structure in ("dense", "routed_moe"), f"{name}: invalid EXL3 structure")
         group = name
-        if structure == "routed_moe":
-            layer, expert, leaf = name.rsplit(".", 2)
-            projection = expert_projection_name(leaf).removesuffix("_proj")
-            coverage.require(expert.isdecimal() and str(int(expert)) == expert, f"{name}: invalid expert")
-            roles[name] = layer, expert, projection
-            group = layer, "up" if gated and projection == "gate" else projection
-        else:
-            coverage.require(_EXL3_ROUTED_NAME.search(name) is None, f"{name}: expert-named unit cannot be dense")
+        try:
+            role = exl3_spec.resolve_moe_expert_role(name, unit)
+        except ValueError as exc:
+            raise CoverageError(str(exc)) from exc
+        if role is not None:
+            roles[name] = layer, expert, projection = role
+            proj_key = "up" if gated and not split_ok and projection == "gate" else projection
+            group = (layer, expert, proj_key) if mixed_ok else (layer, proj_key)
         groups[group].append(name)
     coverage.require(len(set(roles.values())) == len(roles), "duplicate EXL3 expert projection")
     return groups.values(), roles
 
 
-def validate_exl3_assignment(assignment, units, roles, gated, degree):
+def validate_exl3_assignment(assignment, units, roles, gated, degree, *, compat_profile=EXL3_COMPAT_STRICT,
+                             must_understand=(), max_buckets_per_layer=None):
+    exl3_spec.resolve_cohort_capabilities(compat_profile, must_understand)
     wire = resident = 0
     projections = {}
     for name, fmt in assignment.items():
@@ -242,9 +258,9 @@ def validate_exl3_assignment(assignment, units, roles, gated, degree):
         if name in roles:
             projections[roles[name]] = rate
         i, o = unit["in_features"], unit["out_features"]
-        half = unit.get("allow_half_bits", True)
+        half = _unit_allows_half_bits(unit, name)
         axis = unit.get("tp_axis", "replicated")
-        coverage.require(type(half) is bool and axis in ("row", "column", "replicated"), f"{name}: invalid EXL3 geometry")
+        coverage.require(axis in ("row", "column", "replicated"), f"{name}: invalid EXL3 geometry")
         fields = dict(has_bias=unit.get("has_bias", False), allow_half_bits=half)
         layout = exl3_spec.exl3_linear_bytes(i, o, rate, **fields)
         wire += layout.disk_bytes
@@ -253,7 +269,8 @@ def validate_exl3_assignment(assignment, units, roles, gated, degree):
             layout = exl3_spec.exl3_linear_bytes(i // degree if axis == "row" else i,
                                                  o // degree if axis == "column" else o, rate, **fields)
         resident += layout.resident_bytes
-    exl3_spec.validate_moe_projection_cohorts(projections, gated=gated, compat_profile=exl3_spec.COMPAT_STRICT)
+    exl3_spec.validate_moe_projection_cohorts(projections, gated=gated, compat_profile=compat_profile,
+                                             must_understand=must_understand, max_buckets_per_layer=max_buckets_per_layer)
     return wire, (resident,) * degree
 
 
@@ -604,7 +621,8 @@ class _Binding:
 def _bind_exl3(schedule, caps, workload):
     coverage.require(schedule["lane"] == "exl3" and schedule["byte_scope"] == EXL3_BYTE_SCOPE, "wrong EXL3 scope")
     units, gated = schedule["units"], schedule.get("gated", True)
-    cohorts, roles = exl3_cohorts(units, gated)
+    compat_profile, must_understand, max_buckets, mixed_ok = exl3_schedule_policy(schedule)
+    cohorts, roles = exl3_cohorts(units, gated, compat_profile=compat_profile, must_understand=must_understand)
     fixed = exl3_fixed_bytes(schedule)
     coverage.require(fixed == exl3_fixed_bytes(schedule["fixed"]), "EXL3 fixed bytes differ")
     wire, resident = fixed
@@ -612,6 +630,11 @@ def _bind_exl3(schedule, caps, workload):
     coverage.require(menus and all(menus), "empty EXL3 menu")
     owners = {n: i for i, menu in enumerate(menus) for n in menu[0].assignment}
     coverage.require(owners.keys() == units.keys(), "EXL3 schedule differs from the unit roster")
+    if mixed_ok and max_buckets is not None:
+        layer_owners = {}
+        for name, (layer, _, _) in roles.items():
+            coverage.require(layer_owners.setdefault(layer, owners[name]) == owners[name],
+                             "max_buckets_per_layer requires whole-layer MoE blocks")
     coverage.require(all(len({owners[n] for n in group}) == 1 for group in cohorts), "split EXL3 cohort")
     options = tuple(chain.from_iterable(menus))
     phases = tuple(options[0].phase_ms)
@@ -631,7 +654,9 @@ def _bind_exl3(schedule, caps, workload):
     components = {}
 
     def price(o):
-        expected = validate_exl3_assignment(o.assignment, units, roles, gated, len(resident))
+        expected = validate_exl3_assignment(o.assignment, units, roles, gated, len(resident),
+                                            compat_profile=compat_profile, must_understand=must_understand,
+                                            max_buckets_per_layer=max_buckets)
         coverage.require((o.wire_bytes, tuple(o.resident_bytes)) == expected, "EXL3 wire or resident bytes differ")
         coverage.require(not (o.operators or o.sites or o.non_decoded_resident is not None)
                          and o.time_source == "isolated", "unexpected EXL3 operator binding")
@@ -642,8 +667,12 @@ def _bind_exl3(schedule, caps, workload):
 
     blocks = tuple(tuple(map(price, menu)) for menu in menus)
     edges = tuple(EdgeFactor(p, str(i), i, i + 1, {}, True) for p in range(len(phases)) for i in range(len(blocks) - 1))
+    scope = units
+    if compat_profile != EXL3_COMPAT_STRICT or must_understand or max_buckets is not None:
+        scope = dict(units=units, compat_profile=compat_profile, must_understand=sorted(set(must_understand)),
+                     max_buckets_per_layer=max_buckets)
     plan = PricedExecutionPlan(blocks, edges, frozenset(), {}, {frozenset(): (0,) * len(phases)}, wire, resident,
-                               PlacementRule((0,) * len(resident)), weights, DIRECT_ASCII_STRICT.sha256(units))
+                               PlacementRule((0,) * len(resident)), weights, DIRECT_ASCII_STRICT.sha256(scope))
     problem = PactV2Problem(plan, _bind_resource_caps(plan, caps, times[0]), loss_scale, scale)
     validate_problem(problem)
     return _Binding(problem, phases, components)

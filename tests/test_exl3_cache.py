@@ -61,7 +61,7 @@ def test_cache_key_is_strict(bad):
 
 def _valid_tensors(rate=2.5, in_pad=128, out_pad=128, *, bf16=False, bias=False):
     dtype = torch.bfloat16 if bf16 else torch.half
-    name = "trellis_ext" if bf16 else "trellis"
+    name = "ext.trellis" if bf16 else "trellis"
     out = {name: torch.arange((in_pad // 16) * (out_pad // 16) * int(16 * rate), dtype=torch.int16).reshape(
         in_pad // 16, out_pad // 16, int(16 * rate)),
         "suh": torch.ones(in_pad, dtype=dtype), "svh": -torch.ones(out_pad, dtype=dtype), "mul1": MARKER}
@@ -128,7 +128,7 @@ def test_cache_refuses_symlinks_and_corrupt_files(tmp_path):
     gap_hdr = b'{"__metadata__":{"schema":"prismaquant.exl3_cache.v2","key":"' + key(unit="gap").text().encode().replace(b'"', b'\\"') + b'"},"mul1":{"dtype":"I32","shape":[],"data_offsets":[4,8]}}'
     empty_hdr = b'{"__metadata__":{"schema":"prismaquant.exl3_cache.v2","key":"' + key(unit="empty_inv").text().encode().replace(b'"', b'\\"') + b'"}}'
     wrong_suffix = _valid_tensors(2.5)
-    wrong_suffix["trellis_ext"] = wrong_suffix.pop("trellis")
+    wrong_suffix["ext.trellis"] = wrong_suffix.pop("trellis")
     for unit, data in (
         ("short", payload[:-1]), ("long", payload + b"\0"), ("garbage", b"\xff" * 64),
         ("huge", (10**9).to_bytes(8, "little") + payload[8:]), ("empty", b""),
@@ -158,7 +158,7 @@ def test_cache_publication_leaves_no_partial_file(tmp_path, monkeypatch):
         cache.put_bytes(k, save(_valid_tensors(2.5), metadata=cache.metadata(key(seed=1))))
 
 
-def test_cache_accepts_bf16_trellis_ext(tmp_path):
+def test_cache_accepts_bf16_ext_trellis(tmp_path):
     cache, k = exl3_cache.Exl3Cache(tmp_path), key(rate=4)
     pin = cache.put_tensors(k, _valid_tensors(4, bf16=True))
     assert cache.get(k) == pin

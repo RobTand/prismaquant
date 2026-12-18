@@ -250,7 +250,7 @@ def _encoded(item, out_tensors, proxy_error, weight_q, version, allow_bf16, prec
         raise ValueError("EXL3 svh is zero on a live output channel")
     tensors = dict(out_tensors, suh=suh, svh=svh)
     if scale_dtype == "bf16" and not args.get("no_pack"):
-        tensors["trellis_ext"] = tensors.pop("trellis")
+        tensors["ext.trellis"] = tensors.pop("trellis")
     if item.bias is not None:
         tensors["bias"] = item.bias
     meta = {k: args[k] for k in ("apply_out_scales", "out_scales_hessian", "g_scale", "q_fallback") if k in args}

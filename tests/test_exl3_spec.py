@@ -124,15 +124,15 @@ def test_scale_interval_and_advisory_hints():
 def test_bidirectional_requirements():
     meta = dict(quant_format="exl3", bits_per_weight=2.5, period16_mask=0x5555)
     tokens = ex.derive_required_must_understand({"q": meta})
-    assert tokens == {"period16_mask"} and ex.trellis_tensor_suffix(2.5, period16_mask=0x5555) == ".trellis_ext"
+    assert tokens == {"period16_mask"} and ex.trellis_tensor_suffix(2.5, period16_mask=0x5555) == ".ext.trellis"
     with pytest.raises(ValueError, match="rate"):
         ex.trellis_tensor_suffix(4.0, period16_mask=0)
     assert ex.trellis_tensor_suffix(2.5) == ".trellis"
-    assert ex.trellis_tensor_suffix(2, {"sides": "in_only"}) == ".trellis_ext"
+    assert ex.trellis_tensor_suffix(2, {"sides": "in_only"}) == ".ext.trellis"
     for k in (4.5, 5.5, 6.5):
         name = ex.format_exl3_name(k, allow_extended=True)
         assert ex.parse_exl3_format_name(name, allow_extended=True) == k
-        assert ex.trellis_tensor_suffix(k) == ".trellis_ext"
+        assert ex.trellis_tensor_suffix(k) == ".ext.trellis"
         assert ex.derive_required_must_understand({"k": dict(quant_format="exl3", bits_per_weight=k)}) == {"extended_half_rates"}
     ex.validate_must_understand(["pad_tensors"], set(), supported=ex.DAY1_SUPPORTED_TOKENS)
     for declared, supported in (([], tokens), (["period16_mask", "unknown"], ex.RESERVED_MUST_UNDERSTAND_TOKENS),
@@ -149,11 +149,15 @@ def test_projection_cohorts():
     rates[0, 1, "down"] = 4
     with pytest.raises(ValueError, match="per_expert_mixed_k"):
         ex.validate_moe_projection_cohorts(rates)
-    ex.validate_moe_projection_cohorts(rates, allow_per_expert_mixed=True)
+    with pytest.raises(ValueError):
+        ex.validate_moe_projection_cohorts(rates, allow_per_expert_mixed=True)
+    mixed = dict(compat_profile="extended", must_understand=["per_expert_mixed_k"])
+    ex.validate_moe_projection_cohorts(rates, **mixed)
     rates.update({(0, e, "gate"): 1 for e in range(2)})
     with pytest.raises(ValueError, match="split_gate_up_k"):
-        ex.validate_moe_projection_cohorts(rates, allow_per_expert_mixed=True)
-    ex.validate_moe_projection_cohorts(rates, compat_profile="extended")
+        ex.validate_moe_projection_cohorts(rates, **mixed)
+    ex.validate_moe_projection_cohorts(rates, compat_profile="extended",
+                                      must_understand=["per_expert_mixed_k", "split_gate_up_k"])
     assert ex.derive_required_must_understand({
         f"layer.{l}.experts.{e}.{p}_proj": dict(quant_format="exl3", bits_per_weight=k)
         for (l, e, p), k in rates.items()}) == {"per_expert_mixed_k", "split_gate_up_k"}
@@ -266,7 +270,7 @@ def test_malformed_never_classified_as_extended(defect):
     malformed(case)
 
 
-@pytest.mark.parametrize("suffix", ["su", "scale", "mcg", "g_idx", "bias", "trellis_ext"])
+@pytest.mark.parametrize("suffix", ["su", "scale", "mcg", "g_idx", "bias", "ext.trellis"])
 def test_extra_suffix_even_when_the_descriptor_matches(suffix):
     malformed(checkpoint(extras={suffix: ("I16", [8])}))
 
@@ -293,12 +297,12 @@ def test_nested_config_parity_preserves_json_types_and_ignores_key_order():
 def test_extensions_require_both_declarations_and_physical_suffixes():
     for rate in (True, math.nan, math.inf):
         malformed(checkpoint(rate=rate))
-    malformed(checkpoint(suffix="trellis_ext"))
+    malformed(checkpoint(suffix="ext.trellis"))
     malformed(checkpoint("period16_mask", period16_mask=0x5555))
-    malformed(checkpoint(suffix="trellis_ext", period16_mask=0x5555))
-    for case in (checkpoint("period16_mask", suffix="trellis_ext", period16_mask=0x5555),
-                 checkpoint("extended_half_rates", rate=4.5, words=72, suffix="trellis_ext"),
-                 checkpoint("custom_rotation", "bf16_scales", scales="BF16", suffix="trellis_ext",
+    malformed(checkpoint(suffix="ext.trellis", period16_mask=0x5555))
+    for case in (checkpoint("period16_mask", suffix="ext.trellis", period16_mask=0x5555),
+                 checkpoint("extended_half_rates", rate=4.5, words=72, suffix="ext.trellis"),
+                 checkpoint("custom_rotation", "bf16_scales", scales="BF16", suffix="ext.trellis",
                             rotation={"scale_dtype": "bf16"})):
         assert ex.validate_strict_exllamav3_1_7(*case)
     case = checkpoint("pad_tensors", "native_fp8_fp4")
@@ -314,7 +318,7 @@ def test_extensions_require_both_declarations_and_physical_suffixes():
 
 
 def test_inherited_rotation_and_legacy_packed_signs():
-    case = checkpoint("custom_rotation", "bf16_scales", scales="BF16", suffix="trellis_ext")
+    case = checkpoint("custom_rotation", "bf16_scales", scales="BF16", suffix="ext.trellis")
     for cfg in (case[0]["quantization_config"], case[1]):
         cfg["rotation_defaults"] = {"exl3": {"scale_dtype": "bf16"}}
     assert "non-default rotation_defaults.exl3" in ex.validate_strict_exllamav3_1_7(*case)
@@ -332,8 +336,9 @@ def test_moe_tensors_require_both_extension_tokens():
     case = checkpoint("per_expert_mixed_k", "split_gate_up_k")
     for expert, gate in enumerate((2, 3)):
         for proj, k in (("gate", gate), ("up", 2), ("down", 4)):
+            suffix = "ext.trellis" if proj == "gate" else "trellis"
             add_leaf(case, f"layers.1.experts.{expert}.{proj}_proj", dict(in_f=128, out_f=128), {
-                "trellis": ("I16", [8, 8, k * 16]), "suh": ("F16", [128]), "svh": ("F16", [128]), "mul1": ("I32", [])},
+                suffix: ("I16", [8, 8, k * 16]), "suh": ("F16", [128]), "svh": ("F16", [128]), "mul1": ("I32", [])},
                 quant_format="exl3", bits_per_weight=k, mul1_multiplier=2212286765)
     assert set(ex.validate_strict_exllamav3_1_7(*case)) == {
         "must_understand: per_expert_mixed_k", "must_understand: split_gate_up_k"}

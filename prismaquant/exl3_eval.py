@@ -112,7 +112,7 @@ def _overlay(cfg, runtime, pool, allocation, source):
         found = reader.locate_header(key, size=item.get("size"))
         require(found, "missing strict EXL3 entry")
         where, pin, header = found
-        require("trellis" in header, "strict EXL3 eval refuses .trellis_ext")
+        require("trellis" in header, "strict EXL3 eval refuses .ext.trellis")
         path = str(Path(where) / pin["path"])
         names = {f"{leaf}.{k}": v for k, v in header.items()}
         start = pin["size"] - max(v["data_offsets"][1] for v in header.values())
@@ -261,7 +261,7 @@ def exl3_eval(directory, *, base, spec, scope, plan, git_commit, pool=None, back
         if pool is not None:
             chosen = _overlay(cfg, rt, pool, plan["allocation"], scope.checkpoint_sha256)
             files = {k for k in files if cfg.stc.find_stc(k) is main} | chosen.keys()
-        require(not any(k.endswith(".trellis_ext") for k in files), "strict EXL3 eval refuses .trellis_ext")
+        require(not any(k.endswith((".ext.trellis", ".trellis_ext")) for k in files), "strict EXL3 eval refuses .ext.trellis")
         sizes = {k: cfg.stc.get_tensor_size(k) for k in files}
         leaves = {k.removesuffix(".trellis") for k in sizes if k.endswith(".trellis")}
         rates = plan["assignment"] | {"lm_head": plan.get("head_bits", 6)}

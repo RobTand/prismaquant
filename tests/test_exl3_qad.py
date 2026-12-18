@@ -111,7 +111,7 @@ def _toy_tensors(shapes: dict[str, tuple[int, int]], moe: bool) -> dict[str, Ten
         tensors[_ROUTER] = torch.randn(4, 8) * 0.25
     for i, (name, (m, n)) in enumerate(shapes.items()):
         ext = i % 3 == 2
-        key = name + (".trellis_ext" if ext else ".trellis")
+        key = name + (".ext.trellis" if ext else ".trellis")
         tensors[key] = torch.randint(-32768, 32768, (8, 8, 72 if ext else 48), dtype=torch.int16)
         tensors[name + ".mul1"] = torch.tensor(MUL1_MULTIPLIER - 2**32, dtype=torch.int32)
         for suffix, width in ((".suh", m), (".svh", n)):
@@ -123,7 +123,7 @@ def _toy_tensors(shapes: dict[str, tuple[int, int]], moe: bool) -> dict[str, Ten
 
 def _mock_linear(tensors: Mapping[str, Tensor], name: str, m: int, n: int) -> nn.Linear:
     """Use one bit per coefficient as a synthetic codebook. This does not decode real tiles."""
-    key = name + (".trellis" if name + ".trellis" in tensors else ".trellis_ext")
+    key = name + (".trellis" if name + ".trellis" in tensors else ".ext.trellis")
     words = tensors[key].reshape(-1)[:1024].int()
     signs = ((words[:, None] >> torch.arange(16)) & 1).float().mul(2).sub(1)
     inner = signs.reshape(128, 128) / math.sqrt(m)
@@ -623,7 +623,7 @@ class TestShard:
         leaf = qad.inspect_mul1_header(self.src)["p"]
         assert (leaf.in_pad, leaf.out_pad, leaf.k_bits) == (256, 256, 3)
         assert leaf.keys["bias"] == "p.bias"
-        for bad in ({"p.trellis_ext": self.tensors["p.trellis"]}, {"p.suh": torch.ones(255).half()},
+        for bad in ({"p.ext.trellis": self.tensors["p.trellis"]}, {"p.suh": torch.ones(255).half()},
                     {"p.extra": torch.ones(1)}, {"p.su": torch.ones(16, dtype=torch.int16)},
                     {"p.mul1": torch.ones(1, dtype=torch.int32)}, {"p.svh": torch.ones(256).bfloat16()},
                     {"p.bias": torch.ones(128).half()}, {"p.trellis": torch.zeros(16, 16, 72, dtype=torch.int16)}):
@@ -635,7 +635,7 @@ class TestShard:
 
     def test_existing_extended_bf16_scale_is_read_only(self):
         tensors = self.tensors.copy()
-        tensors["p.trellis_ext"] = tensors.pop("p.trellis")
+        tensors["p.ext.trellis"] = tensors.pop("p.trellis")
         for key in ("p.suh", "p.svh"):
             tensors[key] = tensors[key].bfloat16()
         write_toy_shard(self.src, tensors)
@@ -705,16 +705,16 @@ class TestShard:
             self.refuse(logical_shapes={"p": dims})
         self.refuse(norm_keys=[None])
 
-    def test_trellis_ext_strict_rate_f16_accepted(self):
+    def test_ext_trellis_strict_rate_f16_accepted(self):
         tensors = self.tensors.copy()
-        tensors["p.trellis_ext"] = tensors.pop("p.trellis")
+        tensors["p.ext.trellis"] = tensors.pop("p.trellis")
         write_toy_shard(self.src, tensors)
         leaf = qad.inspect_mul1_header(self.src)["p"]
         assert leaf.k_bits == 3 and type(leaf.k_bits) is int and leaf.suh_dtype == "F16"
         qad.rewrite_mul1_scales_safetensors(self.src, self.dst, self.updates, **self.opts)
         before, after = spans(self.src), spans(self.dst)
         assert before[0] == after[0]
-        assert before[1]["p.trellis_ext"] == after[1]["p.trellis_ext"]
+        assert before[1]["p.ext.trellis"] == after[1]["p.ext.trellis"]
         assert torch.equal(read_toy_shard(self.dst)["p.suh"], self.updates["p.suh"])
         for bad in ({"p.trellis": torch.zeros(16, 16, 72, dtype=torch.int16)},
                     {k: tensors[k].bfloat16() for k in ("p.suh", "p.svh")}):
@@ -754,8 +754,8 @@ def test_k3_header_only(tmp_path, monkeypatch):
     path = tmp_path / "multi.safetensors"
     tensors = {"embed.trellis": torch.ones(4, 16, dtype=torch.int16)}
     shapes = {"a": (128, 256, "trellis", 3), "b": (256, 128, "trellis", 6),
-              "c": (128, 128, "trellis_ext", 4.5), "d": (256, 256, "trellis_ext", 3),
-              "e": (128, 128, "trellis_ext", 3.0625)}
+              "c": (128, 128, "ext.trellis", 4.5), "d": (256, 256, "ext.trellis", 3),
+              "e": (128, 128, "ext.trellis", 3.0625)}
     for name, (m, n, suffix, k) in shapes.items():
         tensors[f"{name}.{suffix}"] = torch.ones(m // 16, n // 16, int(16 * k), dtype=torch.int16)
         tensors[name + ".mul1"] = torch.tensor(0, dtype=torch.int32)
@@ -825,8 +825,9 @@ def check_fit(tmp_path, moe):
     assert old_head == new_head
     assert set(old) == set(new)
     assert len(receipt.per_layer_balance_stats) == (12 if moe else 3)
-    frozen = {k: digest(b) for k, b in old.items() if k.endswith((".trellis", ".trellis_ext", ".mul1"))}
-    assert all(any(k.endswith(s) for k in frozen) for s in (".trellis", ".trellis_ext", ".mul1"))
+    frozen = {k: digest(b) for k, b in old.items() if k.endswith((".trellis", ".ext.trellis", ".mul1"))}
+    assert any(k.endswith(".trellis") and not k.endswith(".ext.trellis") for k in frozen)
+    assert all(any(k.endswith(s) for k in frozen) for s in (".ext.trellis", ".mul1"))
     assert receipt.frozen_trellis_mul1_sha256 == frozen
     for k in old:
         if k.endswith((".suh", ".svh", "layernorm.weight")):
