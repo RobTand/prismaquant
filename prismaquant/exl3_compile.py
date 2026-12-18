@@ -4,7 +4,7 @@ exllamav3 1.7.4 ``compile_model`` runs with ``model_stc=True``, which skips its 
 (compile.py:139), so every emitted tensor is checked here against the source and pool inventory. The release
 rewrites each shard with a 4096 B aligned header and tiered tensor order in one ``pq-io-rs`` ``write_concat``
 pass, rebuilds ``config.json`` and the quantization sidecar from the emitted headers, classifies the result
-strict or extended and publishes it with one rename. No tensor payload is read except each four-byte ``.mul1``.
+strict or extended and publishes it with one rename. By default, each tensor must match its input SHA-256.
 """
 import json
 import os
@@ -15,8 +15,8 @@ from tempfile import TemporaryDirectory
 import threading
 
 from . import io_rs
-from .digests import DIRECT_ASCII_INDENT2_STRICT as doc_codec, DIRECT_ASCII_STRICT as codec, bytes_sha256hex
-from .exl3_pool import CacheKey, Exl3Reader, require_exl3_version
+from .digests import DIRECT_ASCII_INDENT2_STRICT as doc_codec, DIRECT_ASCII_STRICT as codec, bytes_sha256hex, is_sha256hex
+from .exl3_pool import CacheKey, Exl3Reader, hash_safetensors_fd, require_exl3_version
 from .exl3_spec import (ALIGN_4K, ALIGN_128, CODEBOOK, COMPAT_EXTENDED, COMPAT_STRICT, DEFAULT_EXL3_ROTATION,
                         DEFAULT_NATIVE_ROTATION, EXTENDED_FORMAT, EXT_TRELLIS_SUFFIX, FORMAT_VERSION,
                         MAX_SAFETENSORS_HEADER_BYTES, MUL1_MARKER_BYTES, MUL1_MULTIPLIER,
@@ -147,15 +147,122 @@ def read_checkpoint_headers(directory):
     return shards, markers, starts, sizes
 
 
-def _replaced_packed_keys(src_headers, leaves, entries, explicit=None):
+def _model_records(src_headers):
+    records = {}
+    for name, shard in src_headers.items():
+        if name != SIDECAR:
+            if not records.keys().isdisjoint(shard["tensors"]):
+                raise ValueError(f"duplicate source tensor in {name}")
+            records.update(shard["tensors"])
+    return records
+
+
+def _checked_source_keys(keys, records, where):
+    if (not isinstance(keys, (list, type(()), set, frozenset)) or
+            any(type(k) is not str or k not in records for k in keys) or len(set(keys)) != len(keys)):
+        raise ValueError(f"unknown, invalid or duplicate {where}")
+    return set(keys)
+
+
+def build_physical_owner_map(plan, src_headers, *, excluded_keys=frozenset(), replaced_keys=frozenset()) -> dict:
+    """Bind Stage 0 recipes to physical leaves and account for every packed expert slice."""
+    if not isinstance(plan, dict) or not all(isinstance(plan.get(k), dict) for k in ("source_keys", "expert_units", "units")):
+        raise ValueError("invalid EXL3 plan")
+    sources, experts, units = plan["source_keys"], plan["expert_units"], plan["units"]
+    gated, head = plan.get("gated", True), plan.get("output_head_tensor")
+    if (type(gated) is not bool or head is not None and type(head) is not str or
+            not sources.keys().isdisjoint(experts) or sources.keys() | experts.keys() != units.keys() or
+            any(type(r) is not str or not isinstance(u, dict) for r, u in units.items())):
+        raise ValueError("invalid EXL3 plan units or head")
+    records = _model_records(src_headers)
+    excluded = _checked_source_keys(excluded_keys, records, "excluded_keys")
+    replaced = _checked_source_keys(replaced_keys, records, "replaced_keys")
+    if excluded & replaced:
+        raise ValueError("excluded and replaced keys overlap")
+    hidden = excluded | replaced
+    leaves, recipe_to_leaf, leaf_to_recipe = {}, {}, {}
+    direct, packed, slices = set(), {}, {}
+    for recipe in sorted(sources) + sorted(experts):
+        unit, rec = units[recipe], experts.get(recipe, {})
+        if not isinstance(rec, dict):
+            raise ValueError(f"invalid expert record for {recipe}")
+        raw = sources[recipe] if recipe in sources else rec.get("tensor")
+        if type(raw) is not str or not raw.endswith(".weight"):
+            raise ValueError(f"invalid source weight for {recipe}")
+        leaf = raw.removesuffix(".weight")
+        validate_trellis_leaf_name(leaf)
+        if leaf in leaves:
+            raise ValueError(f"duplicate physical leaf {leaf}")
+        i, o = unit.get("in_features"), unit.get("out_features")
+        if not all(type(d) is int and d > 0 for d in (i, o)):
+            raise ValueError(f"invalid dimensions for {recipe}")
+        entry = dict(in_f=i, out_f=o, structure=unit.get("structure", "dense"),
+                     allow_half_bits=unit.get("allow_half_bits", True))
+        if recipe in experts:
+            e, proj = rec.get("expert"), rec.get("projection")
+            if (".experts." not in raw or type(e) is not int or e < 0 or type(proj) is not str or
+                    type(rec.get("rows")) is not int or type(rec.get("cols")) is not int or
+                    (rec["rows"], rec["cols"]) != (o, i)):
+                raise ValueError(f"invalid expert dimensions or role for {recipe}")
+            entry.update(structure="routed_moe", moe_role=(raw.rpartition(".experts.")[0] + ".experts", e, proj))
+        elif (bias := leaf + ".bias") in records:
+            if bias in hidden:
+                raise ValueError(f"cannot hide bias {bias}")
+            entry["has_bias"] = True
+        leaves[leaf], recipe_to_leaf[recipe], leaf_to_recipe[leaf] = entry, leaf, recipe
+        source = rec.get("source_tensor", raw)
+        if type(source) is not str or source not in records or source in hidden or source in direct:
+            raise ValueError(f"invalid or duplicate source tensor for {recipe}")
+        shape = records[source].get("shape")
+        if not isinstance(shape, list) or not all(type(d) is int and d > 0 for d in shape):
+            raise ValueError(f"invalid source shape for {source}")
+        if "source_tensor" not in rec:
+            if source in packed or shape != [o, i] or "source_slice" in rec:
+                raise ValueError(f"invalid direct source for {recipe}")
+            direct.add(source)
+            continue
+        sl = rec.get("source_slice")
+        if (raw in records or not isinstance(sl, dict) or sl.get("transpose", False) is not False or
+                type(sl.get("expert")) is not int or sl["expert"] != e or
+                sl.get("selector") not in ("first_half", "second_half", "whole")):
+            raise ValueError(f"invalid packed source slice for {recipe}")
+        selector = sl["selector"]
+        if len(shape) != 3 or e >= shape[0] or shape[2] != i or shape[1] != (o if selector == "whole" else 2 * o):
+            raise ValueError(f"invalid packed source shape for {recipe}")
+        owners = slices.setdefault(source, set())
+        if (e, selector) in owners:
+            raise ValueError(f"duplicate packed slice for {recipe}")
+        owners.add((e, selector))
+        packed.setdefault(source, []).append(leaf)
+    for source, owners in slices.items():
+        selectors = {s for _, s in owners}
+        # Each pair is unique and in range, so the count proves coverage.
+        if (selectors not in ({"whole"}, {"first_half", "second_half"}) or
+                len(owners) != records[source]["shape"][0] * len(selectors) or owning_leaf(source, leaves) is not None):
+            raise ValueError(f"invalid packed slice coverage or owner for {source}")
+        packed[source].sort()
+    copied = []
+    for k in sorted(records.keys() - direct - packed.keys() - hidden):
+        if owning_leaf(k, leaves) is not None:
+            continue
+        if k in leaves:
+            raise ValueError(f"source tensor conflicts with leaf {k}")
+        leaves[k] = dict(kind="tensor", shape=list(records[k]["shape"]), dtype=records[k]["dtype"])
+        copied.append(k)
+    return dict(expected_leaves=leaves, recipe_to_leaf=recipe_to_leaf, leaf_to_recipe=leaf_to_recipe,
+                packed_source_tensors=packed, direct_source_keys=sorted(direct), copied_source_keys=copied,
+                gated=gated, has_separate_lm_head=bool(head and head.endswith(".weight")
+                                                      and head.removesuffix(".weight") in leaves))
+
+
+def _replaced_packed_keys(records, leaves, entries, explicit=None):
     explicit = explicit or {}
     if not isinstance(explicit, dict):
         raise ValueError("packed_source_tensors must be a mapping")
-    src_shapes = {k: r["shape"] for f, s in src_headers.items() if f != SIDECAR for k, r in s["tensors"].items()}
-    if unknown := set(explicit) - src_shapes.keys():
+    if unknown := set(explicit) - records.keys():
         raise ValueError(f"packed_source_tensors names absent keys: {sorted(unknown)[:5]}")
     replaced = set()
-    for key, shape in src_shapes.items():
+    for key, record in records.items():
         derived = None
         if (m := _PACKED_EXPERT.fullmatch(key)):
             prefix, kind = m[1], m[2]
@@ -163,7 +270,7 @@ def _replaced_packed_keys(src_headers, leaves, entries, explicit=None):
             pat = re.compile(rf"{re.escape(prefix)}\.(\d+)\.(?:{'|'.join(projs)})")
             found = [(int(lm[1]), leaf) for leaf in leaves
                      if (lm := pat.fullmatch(leaf)) and "in_f" in leaves[leaf] and "out_f" in leaves[leaf]]
-            base_shape = src_shapes.get(f"{prefix}.{kind}_proj", shape)
+            base_shape = records.get(f"{prefix}.{kind}_proj", record)["shape"]
             if found or (key in explicit and len(base_shape) == 3):
                 n_experts = base_shape[0] if len(base_shape) == 3 else max(i for i, _ in found) + 1
                 derived = {f"{prefix}.{i}.{p}" for i in range(n_experts) for p in projs}
@@ -240,6 +347,131 @@ def _whole(rate):
     return int(rate) if rate == int(rate) else rate
 
 
+def _source_bytes(records, keys):
+    return sum(end - begin for k in keys for begin, end in (records[k]["data_offsets"],))
+
+
+def _component_exclusions(selection, records, cfg, source_dir, auxiliary):
+    if not isinstance(selection, dict) or selection.keys() - {"mode", "excluded_groups"}:
+        raise ValueError("invalid component_selection")
+    mode, groups = selection.get("mode"), selection.get("excluded_groups", {})
+    if mode not in ("full", "text") or not isinstance(groups, dict) or mode == "full" and groups:
+        raise ValueError("invalid component_selection mode or excluded_groups")
+    if mode == "text" and auxiliary:
+        raise ValueError("text mode forbids draft and vision modules")
+    protected = {"quantization_config", "architectures", "tie_word_embeddings", "text_config", "model_type"}
+    excluded, config_keys, assets, ledger = set(), set(), set(), {}
+    for group, spec in groups.items():
+        if (type(group) is not str or not group or not isinstance(spec, dict) or not any(spec.values()) or
+                spec.keys() - {"keys", "prefixes", "config_keys", "asset_files"}):
+            raise ValueError("invalid excluded group")
+        for field, names in spec.items():
+            if (not isinstance(names, list) or any(type(n) is not str or not n for n in names)
+                    or len(set(names)) != len(names)):
+                raise ValueError(f"invalid or duplicate {field} in {group}")
+        keys = _checked_source_keys(spec.get("keys", []), records, "excluded keys")
+        for p in spec.get("prefixes", []):
+            matches = {k for k in records if (k.startswith(p) if p.endswith(".") else k == p or k.startswith(p + "."))}
+            if not matches:
+                raise ValueError(f"unmatched excluded prefix {p}")
+            keys.update(matches)
+        config, files = set(spec.get("config_keys", [])), set(spec.get("asset_files", []))
+        if config & protected or config - cfg.keys():
+            raise ValueError(f"protected or missing config key in {group}")
+        for name in files:
+            path = source_dir / name
+            if (Path(name).name != name or name in _REGENERATED or name.endswith(_WEIGHT_SUFFIXES) or
+                    os.path.lexists(path) and (path.is_symlink() or not path.is_file())):
+                raise ValueError(f"invalid excluded asset file {name}")
+        if excluded & keys or config_keys & config or assets & files:
+            raise ValueError(f"overlapping excluded groups at {group}")
+        excluded.update(keys)
+        config_keys.update(config)
+        assets.update(files)
+        ledger[group] = dict(keys=sorted(keys), config_keys=sorted(config), asset_files=sorted(files))
+    for key in config_keys:
+        del cfg[key]
+    return excluded, assets, dict(mode=mode, excluded_groups=ledger, excluded_key_count=len(excluded),
+                                  excluded_bytes=_source_bytes(records, excluded))
+
+
+def _drop_source_leaves(leaves, records, hidden, entries, reserved, head_leaf, *, keep=None):
+    if not hidden:
+        return
+    for k in hidden:
+        if k in reserved or k == head_leaf or k.startswith(head_leaf + ".") or owning_leaf(k, entries) is not None:
+            raise ValueError(f"cannot exclude or replace protected tensor {k}")
+    owners = {owning_leaf(k, leaves) for k in hidden} - {None, keep}
+    for k in records.keys() - hidden:
+        if (owner := owning_leaf(k, leaves)) in owners:
+            raise ValueError(f"partial exclusion or replacement of {owner}")
+    for leaf in owners:
+        del leaves[leaf]
+
+
+def _read_ring(spec, source_dir, leaves, records):
+    required = {"leaf", "sha256", "replaced_keys"}
+    if not isinstance(spec, dict) or not required <= spec.keys() <= required | {"path", "row_count"}:
+        raise ValueError("invalid ring_replacement fields")
+    leaf, want, rows = spec["leaf"], spec["sha256"], spec.get("row_count")
+    if type(leaf) is not str or not leaf or leaf not in leaves or not is_sha256hex(want):
+        raise ValueError("invalid ring leaf or sha256")
+    replaced = _checked_source_keys(spec["replaced_keys"], records, "replaced_keys")
+    if not replaced:
+        raise ValueError("empty ring replaced_keys")
+    if rows is not None and (type(rows) is not int or rows <= 0 or rows != leaves[leaf].get("rows")):
+        raise ValueError("invalid ring row_count")
+    default, path = source_dir / SIDECAR, spec.get("path")
+    if path is None:
+        path = default
+    if not isinstance(path, (str, os.PathLike)):
+        raise ValueError("invalid ring sidecar path")
+    try:
+        if default.exists() and not os.path.samefile(path, default):
+            raise ValueError(f"ambiguous ring sidecar {SIDECAR}")
+        fd = os.open(path, _OPEN)
+    except OSError as error:
+        raise ValueError(f"cannot open ring sidecar {path}") from error
+    try:
+        blob = []
+        header, start, size = read_descriptor_header(fd, consume=lambda _, raw: blob.append(raw))
+        safetensors_header_spans(blob[0], data_bytes=size - start, where=SIDECAR)
+        meta = header.pop("__metadata__", {})
+        if rows is not None and int(meta.get("rows", "0")) != rows:
+            raise ValueError("ring row_count differs from sidecar")
+        if not header or any(owning_leaf(k, {leaf: leaves[leaf]}) != leaf for k in header):
+            raise ValueError(f"ring sidecar has a tensor outside {leaf}")
+        _, digests = hash_safetensors_fd(fd, size, start, header, expected_sha256=want, where=SIDECAR)
+    finally:
+        os.close(fd)
+    return path, start, dict(tensors=header, __metadata__=meta), digests, replaced
+
+
+def _shard_digests(path, size, start, shard, want, keys=None):
+    with os.fdopen(os.open(path, _OPEN), "rb") as handle:
+        fd = handle.fileno()
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+            raise ValueError(f"{path.name} is not a regular file of the expected size")
+        return hash_safetensors_fd(fd, size, start, shard["tensors"], expected_sha256=want,
+                                   tensor_keys=keys, where=path.name)[1]
+
+
+def _source_config(source_dir, headers, pins):
+    raw_cfg_bytes = _read_regular(source_dir / "config.json")
+    for name, want in pins.items():
+        if name in headers:
+            continue
+        path = source_dir / name
+        if name.endswith(_WEIGHT_SUFFIXES) or path.is_symlink() or not path.is_file():
+            raise ValueError(f"unknown source_sha256 file {name}")
+        if name in _REGENERATED:
+            data = raw_cfg_bytes if name == "config.json" else _read_regular(path)
+            if bytes_sha256hex(data) != want:
+                raise ValueError(f"{name}: sha256 mismatch")
+    return json.loads(raw_cfg_bytes)
+
+
 def _release_renames(entries, allocation, leaves, gated, expected_model, sidecar_keys):
     for leaf in leaves:
         validate_trellis_leaf_name(leaf)
@@ -269,14 +501,20 @@ def _release_renames(entries, allocation, leaves, gated, expected_model, sidecar
 def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, shard_size_mb=4096, head_leaf="lm_head",
                        codebook=CODEBOOK, out_scales="auto", mtp_bits=None, strict_only=False,
                        expected_exl3_version=None, mtp_model=False, vision_model=False, write_sha256sums=True,
-                       sidecar_compression="none", compact_leaves=False, backend=None):
-    """Compile ``allocation`` ``{leaf: {"cache_key", "size"?, "rotation"?, "compute_hint"?, "period16_mask"?,
+                       sidecar_compression="none", compact_leaves=False, backend=None, component_selection=None,
+                       ring_replacement=None, source_sha256=None, verify_payload_hashes=True):
+    """Compile ``allocation`` ``{leaf: {"cache_key", "size"?, "sha256"?, "rotation"?, "compute_hint"?, "period16_mask"?,
     "ka"?}}`` from ``pool`` over ``source_dir`` and publish ``output_dir``. Returns the compile receipt.
 
     ``backend.compile(args, pool, keys, mtp_model=, vision_model=)`` writes the raw checkpoint to
     ``args["out_dir"]``; the default runs exllamav3. ``bits`` is ``8 * resident bytes / weights`` over the
     allocated leaves, the head included. The untie delta is in the receipt only, never on the wire.
     """
+    if type(verify_payload_hashes) is not bool:
+        raise ValueError("verify_payload_hashes must be a boolean")
+    if source_sha256 is not None and (not isinstance(source_sha256, dict) or any(
+            type(k) is not str or not k or Path(k).name != k or not is_sha256hex(v) for k, v in source_sha256.items())):
+        raise ValueError("invalid source_sha256")
     if type(sidecar_compression) is not str or type(compact_leaves) is not bool:
         raise ValueError("EXL3 requires a sidecar_compression string and a compact_leaves boolean")
     extended_sidecar = sidecar_compression != "none" or compact_leaves
@@ -288,7 +526,13 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
         raise FileExistsError(f"{output_dir} exists or has a symlinked parent")
     if codebook != CODEBOOK or out_scales not in ("auto", "always", "never") or not allocation:
         raise ValueError("EXL3 compile takes the mul1 codebook, an out_scales mode and a non-empty allocation")
-    leaves, reader, entries = arch_info["expected_leaves"], Exl3Reader(pool), {}
+    pool_digests = {leaf: entry["sha256"] for leaf, entry in allocation.items() if "sha256" in entry}
+    if not all(is_sha256hex(v) for v in pool_digests.values()):
+        raise ValueError("invalid allocation sha256")
+    if not verify_payload_hashes and (source_sha256 is not None or pool_digests or ring_replacement is not None):
+        raise ValueError("cannot disable verify_payload_hashes when digests are pinned")
+    pins = source_sha256 or {}
+    leaves, reader, entries = dict(arch_info["expected_leaves"]), Exl3Reader(pool), {}
     for leaf, entry in allocation.items():
         key = entry["cache_key"] if isinstance(entry["cache_key"], CacheKey) else CacheKey(**entry["cache_key"])
         if key.unit != leaf or leaf not in leaves or "in_f" not in leaves[leaf] or "out_f" not in leaves[leaf]:
@@ -301,38 +545,69 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
     if len(versions) != 1 or expected_exl3_version not in (None, *versions):
         raise ValueError(f"EXL3 pool versions {sorted(versions)} differ from {expected_exl3_version!r}")
     (version,) = versions
-    src_headers, src_markers, src_starts, _ = read_checkpoint_headers(source_dir)
+    src_headers, src_markers, src_starts, src_sizes = read_checkpoint_headers(source_dir)
+    records = _model_records(src_headers)
+    cfg = _source_config(source_dir, src_headers, pins)
+    replaced_packed = _replaced_packed_keys(records, leaves, entries, arch_info.get("packed_source_tensors"))
+    excluded_keys, excluded_assets, replaced_ring_keys = set(), set(), set()
+    ledgers, expected_tensor_sha256 = {}, {}
+    if component_selection is not None:
+        excluded_keys, excluded_assets, ledgers["component_selection"] = _component_exclusions(
+            component_selection, records, cfg, source_dir, mtp_model or vision_model)
+    sidecar_path, sidecar_start = source_dir / SIDECAR, src_starts.get(SIDECAR)
     sidecar_src = src_headers.get(SIDECAR)
+    if ring_replacement is not None:
+        sidecar_path, sidecar_start, sidecar_src, expected_tensor_sha256, replaced_ring_keys = _read_ring(
+            ring_replacement, source_dir, leaves, records)
+        if SIDECAR in pins and pins[SIDECAR] != ring_replacement["sha256"]:
+            raise ValueError(f"{SIDECAR}: sha256 mismatch")
+        _drop_source_leaves(leaves, records, replaced_ring_keys, entries, replaced_packed | excluded_keys, head_leaf,
+                            keep=ring_replacement["leaf"])
     sidecar_keys = frozenset(sidecar_src["tensors"]) if sidecar_src is not None else frozenset()
-    replaced_packed = _replaced_packed_keys(src_headers, leaves, entries, arch_info.get("packed_source_tensors"))
-    expected_model = set()
-    for file, shard in src_headers.items():
-        is_sidecar = file == SIDECAR
-        for key in shard["tensors"]:
-            owner = owning_leaf(key, leaves)
-            if owner in entries:
-                if is_sidecar:
-                    raise ValueError(f"{SIDECAR} cannot contain allocated unit {owner}")
-                continue
-            if not is_sidecar and key in replaced_packed:
-                continue
-            if owner is None:
-                raise ValueError(f"unexplained source tensor {key} in {file}")
-            if not is_sidecar:
-                expected_model.add(key)
-    for leaf, (_, header, _) in entries.items():
-        expected_model.update(f"{leaf}.{name}" for name in header)
+    _drop_source_leaves(leaves, records, excluded_keys, entries, replaced_packed | sidecar_keys, head_leaf)
+    ring_leaves = {owning_leaf(k, leaves) for k in sidecar_keys}
+    if None in ring_leaves or ring_leaves & entries.keys():
+        raise ValueError(f"{SIDECAR} contains an unexplained source tensor or an allocated unit")
+    if ring_replacement is not None:
+        ring_leaves.add(ring_replacement["leaf"])
+    hidden = replaced_packed | replaced_ring_keys | excluded_keys
+    pool_expected_keys = {f"{leaf}.{name}" for leaf, (_, header, _) in entries.items() for name in header}
+    expected_model = pool_expected_keys.copy()
+    for key in sorted(records.keys() - hidden):
+        owner = owning_leaf(key, leaves)
+        if owner is None and key not in ring_leaves:
+            raise ValueError(f"unexplained source tensor {key}")
+        if owner not in entries:
+            expected_model.add(key)
+    if ring_leaves:
+        for k in sorted(expected_model):
+            if any(k == leaf or k.startswith(leaf + ".") for leaf in ring_leaves):
+                raise ValueError(f"double ownership: raw tensor {k} coexists with {SIDECAR}")
     gated = arch_info.get("gated", True)
     rename_map, is_extended_release = _release_renames(entries, allocation, leaves, gated, expected_model, sidecar_keys)
+    if verify_payload_hashes:
+        needed_source_keys = expected_model - pool_expected_keys
+        for name, shard in sorted(src_headers.items()):
+            if name == SIDECAR and ring_replacement is not None:
+                continue
+            want = pins.get(name)
+            want_keys = shard["tensors"].keys() if name == SIDECAR else shard["tensors"].keys() & needed_source_keys
+            if want is not None or want_keys:
+                expected_tensor_sha256.update(_shard_digests(source_dir / name, src_sizes[name], src_starts[name],
+                                                            shard, want, want_keys))
+        for leaf, (key, _, size) in sorted(entries.items()):
+            found = reader.entry_digests(key, size=size, sha256=pool_digests.get(leaf))
+            if found is None:
+                raise FileNotFoundError(key.path)
+            expected_tensor_sha256.update({f"{leaf}.{n}": d for n, d in found[1].items()})
     if backend is None:
         backend = _Exllamav3Backend(require_exl3_version(version), {leaf: sz for leaf, (_, _, sz) in entries.items()},
-                                    sidecar_keys | replaced_packed)
+                                    sidecar_keys | hidden, pool_digests)
     params = sum(leaves[leaf]["in_f"] * leaves[leaf]["out_f"] for leaf in entries)
     disk = sum(end - begin for _, header, _ in entries.values() for begin, end in (h["data_offsets"] for h in header.values()))
     bits = 8 * (disk - MUL1_MARKER_BYTES * len(entries)) / params
     separate = bool(arch_info.get("has_separate_lm_head")) or head_leaf in leaves
     head_bits = _whole(entries[head_leaf][0].rate) if head_leaf in entries else 16 if separate else None
-    cfg = json.loads(_read_regular(source_dir / "config.json"))
     text = cfg["text_config"] if isinstance(cfg.get("text_config"), dict) else {}
     was_tied = cfg.get("tie_word_embeddings") is True or text.get("tie_word_embeddings") is True
     with TemporaryDirectory(dir=output_dir.parent, prefix=f".{output_dir.name}-") as tmp:
@@ -344,12 +619,21 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
                     apply_out_scales={"auto": None, "always": True, "never": False}[out_scales])
         if mtp_model:
             args["mtp_bits"] = mtp_bits
+        if excluded_keys:
+            args["excluded_keys"] = sorted(excluded_keys)
+        if replaced_ring_keys:
+            args["replaced_ring_keys"] = sorted(replaced_ring_keys)
         backend.compile(args, pool, {leaf: key for leaf, (key, _, _) in entries.items()},
                         mtp_model=mtp_model, vision_model=vision_model)
+        for name in excluded_assets:
+            if not any(p.is_file() and not p.is_symlink() for p in (source_dir / name, raw / name)):
+                raise ValueError(f"missing excluded asset file {name}")
         headers, markers, starts, _ = read_checkpoint_headers(raw)
         if SIDECAR in headers:
             raise RuntimeError(f"EXL3 compile backend must not emit {SIDECAR} directly")
         got_model = {k for shard in headers.values() for k in shard["tensors"]}
+        if got_model & replaced_ring_keys or got_model & sidecar_keys:
+            raise RuntimeError(f"double ownership: backend emitted a tensor replaced by {SIDECAR}")
         if got_model != expected_model:
             raise RuntimeError(f"EXL3 compile emitted a different tensor set: missing {sorted(expected_model - got_model)[:5]}, "
                                f"unexpected {sorted(got_model - expected_model)[:5]}")
@@ -369,14 +653,20 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
             shards[name] = dict(header_len=length, data_size=payload, __metadata__=header.pop("__metadata__"),
                                 tensors=header)
         if sidecar_src is not None:
-            start = src_starts[SIDECAR]
-            parts = {k: (h, (str(source_dir / SIDECAR), start + h["data_offsets"][0], start + h["data_offsets"][1]))
+            start = sidecar_start
+            parts = {k: (h, (str(sidecar_path), start + h["data_offsets"][0], start + h["data_offsets"][1]))
                      for k, h in sidecar_src["tensors"].items()}
             metadata = dict(sidecar_src.get("__metadata__") or {}) | {"source": ""}
             payload, header, length, files[SIDECAR] = write_aligned_shard(release / SIDECAR, parts, metadata=metadata)
             shards[SIDECAR] = dict(header_len=length, data_size=payload, __metadata__=header.pop("__metadata__"),
                                    tensors=header)
             markers |= {k: v for k, v in src_markers.items() if k in sidecar_keys}
+            if ring_replacement is not None:
+                replaced_bytes = _source_bytes(records, replaced_ring_keys)
+                n_bytes = files[SIDECAR]["bytes"]
+                ledgers["ring_replacement"] = dict(leaf=ring_replacement["leaf"], source_sha256=ring_replacement["sha256"],
+                    replaced_keys=sorted(replaced_ring_keys), replaced_bytes=replaced_bytes,
+                    sidecar_bytes=n_bytes, fixed_bytes_delta=n_bytes - replaced_bytes)
         sizes = {k: h["data_offsets"][1] - h["data_offsets"][0] for shard in shards.values() for k, h in shard["tensors"].items()}
         storage = {leaf: {"stored_tensors": {}} for leaf in leaves}
         for shard in shards.values():
@@ -420,7 +710,7 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
         cfg["quantization_config"] = summary
         emit_index = set(shards) != {"model.safetensors"}
         index = dict(metadata=dict(total_size=sum(shards[f]["data_size"] for f in model_files)), weight_map=weight_map)
-        arch = dict(arch_info, index=index if emit_index else None, has_separate_lm_head=separate)
+        arch = dict(arch_info, expected_leaves=leaves, index=index if emit_index else None, has_separate_lm_head=separate)
         strict = validate_strict_exllamav3_1_7(cfg, summary | {"tensor_storage": storage}, shards, markers, arch)
         if strict_only and strict:
             raise ValueError(f"strict EXL3 compile refuses {strict}")
@@ -441,8 +731,11 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
         if emit_index:
             files[INDEX] = _publish_bytes(release / INDEX, doc_codec.encoded(index) + b"\n")
         for name in sorted(os.listdir(raw)):
-            if name not in _REGENERATED and not name.endswith(_WEIGHT_SUFFIXES):
+            if name not in _REGENERATED and name not in excluded_assets and not name.endswith(_WEIGHT_SUFFIXES):
                 files[name] = _publish_copy(raw / name, release / name)
+        for name in pins.keys() - src_headers.keys() - _REGENERATED - excluded_assets:
+            if files.get(name, {}).get("sha256") != pins[name]:
+                raise ValueError(f"{name}: sha256 mismatch or missing asset")
         sums = "".join(f"{files[name]['sha256']}  {name}\n" for name in sorted(files)).encode()
         sums_sha256 = _publish_bytes(release / SUMS, sums)["sha256"] if write_sha256sums else None
         head_keys = [k for k in sizes if k.startswith(head_leaf + ".")]
@@ -451,6 +744,14 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
         untied = was_tied and separate
         head_disk = sum(sizes[k] for k in head_keys) if untied else 0
         head_resident = head_disk - (MUL1_MARKER_BYTES if untied and f"{head_leaf}.mul1" in sizes else 0)
+        if verify_payload_hashes:
+            inv_rename = {v: k for k, v in rename_map.items()}
+            for name, shard in sorted(shards.items()):
+                actual = _shard_digests(release / name, files[name]["bytes"], 8 + shard["header_len"],
+                                        shard, files[name]["sha256"])
+                for key, digest in actual.items():
+                    if expected_tensor_sha256.get(inv_rename.get(key, key)) != digest:
+                        raise ValueError(f"EXL3 payload sha256 mismatch for {key}")
         _fsync_dir(release)
         if os.path.lexists(output_dir):
             raise FileExistsError(f"{output_dir} appeared during the compile")
@@ -461,25 +762,27 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
                 files=files, untie_delta=dict(untied=untied, disk_bytes=head_disk, resident_bytes=head_resident),
                 quantizable_params=params, quantizable_disk_bytes=disk,
                 quantizable_resident_bytes=disk - MUL1_MARKER_BYTES * len(entries), emitted_tensor_count=len(sizes),
-                sha256sums_sha256=sums_sha256)
+                sha256sums_sha256=sums_sha256, **ledgers)
 
 
 class _Exllamav3Backend:
     """exllamav3 ``compile_model`` over the source checkpoint, with each allocated unit served from the pool."""
 
-    def __init__(self, version, sizes=None, hidden_keys=frozenset()):
+    def __init__(self, version, sizes=None, hidden_keys=frozenset(), pool_digests=None):
         self.version = version
         self.sizes = sizes
         self.hidden_keys = frozenset(hidden_keys)
+        self.pool_digests = pool_digests
 
     def compile(self, args, pool, keys, *, mtp_model, vision_model):
+        if mtp_model or vision_model:
+            raise ValueError("draft or vision modules require a backend that constructs them. "
+                             "The default backend compiles text only and hides excluded keys in the pool collection.")
         from exllamav3 import Config, Model, Tokenizer
         from exllamav3.conversion import compile as upstream
 
-        if mtp_model or vision_model:
-            raise ValueError("the default EXL3 compile backend compiles the text model only")
         config = Config.from_directory(args["in_dir"])
-        config.stc = _pool_collection(config.stc, Exl3Reader(pool), keys, self.sizes, self.hidden_keys)
+        config.stc = _pool_collection(config.stc, Exl3Reader(pool), keys, self.sizes, self.hidden_keys, self.pool_digests)
         model = Model.from_config(config)
         # compile_checkpoint writes the config so it can describe .ext.trellis keys.
         with _QCFG_HOOK:
@@ -490,12 +793,13 @@ class _Exllamav3Backend:
                 upstream.create_quantization_config_json = original
 
 
-def _pool_collection(main, reader, keys, sizes=None, hidden_keys=frozenset()):
+def _pool_collection(main, reader, keys, sizes=None, hidden_keys=frozenset(), pool_digests=None):
     """Overlay pool tensors on ``main``. Upstream ``get_tensor_sizes`` and ``get_tensors`` enumerate ``main`` only
     (safetensors.py:1160-1171, 1224-1235), so all lookup methods answer replaced units from the pool and hide theirs."""
     from exllamav3.loader.safetensors import VariantSafetensorsCollection, convert_dtype
 
     hidden = frozenset(hidden_keys)
+    pool_digests = pool_digests or {}
     headers, pool_keys = {}, {}
     for unit, key in keys.items():
         found = reader.tensor_header(key, size=None if sizes is None else sizes.get(unit))
@@ -510,7 +814,8 @@ def _pool_collection(main, reader, keys, sizes=None, hidden_keys=frozenset()):
         return key in hidden or owning_leaf(key, keys) is not None
 
     def _load(unit):
-        found = reader.read_tensors(keys[unit], size=None if sizes is None else sizes.get(unit))
+        found = reader.read_tensors(keys[unit], size=None if sizes is None else sizes.get(unit),
+                                    sha256=pool_digests.get(unit))
         if found is None:
             raise FileNotFoundError(keys[unit].path)
         return found[1]
