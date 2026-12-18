@@ -252,13 +252,28 @@ def test_allocator_identity_and_fingerprint(arm):
         assert ev.exl3_eval(**arm)["serve_fingerprint"] != base["serve_fingerprint"]
 
 
+def test_overlay_indexes_second_pool(arm, tmp_path):
+    drive0, drive1 = tmp_path / "drive0", tmp_path / "drive1"
+    drive0.mkdir()
+    key = CacheKey(LAYER, 2, "mul1", SOURCE, "cal", "1.7.4", 0.05, 1, "auto", "ieee_fp32")
+    pin = Exl3Cache(drive1).put_tensors(key, encoded(2))
+    runtime = arm["backend"]
+    cfg = runtime.config(None)
+    ev._overlay(cfg, runtime, [drive0, drive1], {LAYER: dict(cache_key=key, size=pin["size"])}, SOURCE)
+    name = LAYER + ".trellis"
+    selected = cfg.stc.find_stc(name)
+    path = str(drive1.resolve() / key.path)
+    assert selected.tensor_file_map[name] == path and list(selected.file_headers) == [path]
+    assert selected.file_headers[path][name]["shape"] == [8, 8, 32]
+
+
 @pytest.mark.parametrize("tied", [False, True])
 def test_pool(arm, tmp_path, tied):
     pool = tmp_path / "pool"
     allocation = arm["plan"]["allocation"] = {}
     rates = arm["plan"]["assignment"] | ({"lm_head": 6} if tied else {})
     for leaf, rate in rates.items():
-        key = CacheKey(leaf, rate, "mul1", SOURCE, "cal", "1.7.4", 0.05, 1, "auto")
+        key = CacheKey(leaf, rate, "mul1", SOURCE, "cal", "1.7.4", 0.05, 1, "auto", "ieee_fp32")
         path = pool / key.path
         path.parent.mkdir(parents=True)
         save_file(encoded(rate), path, metadata=Exl3Cache.metadata(key))

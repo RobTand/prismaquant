@@ -1,20 +1,27 @@
-"""Encoded EXL3 pool: ``<pool>/<unit>/<EXL3_K...>.safetensors``, one file for each linear and rate.
+"""EXL3 pools hold one file per linear, rate and precision.
 
-The safetensors ``__metadata__`` binds the schema and the exact ``CacheKey``. A lookup opens each path below the
+The safetensors ``__metadata__`` binds the schema and the exact ``CacheKey``. A lookup opens each path below a
 pool with ``O_NOFOLLOW`` and reads only the header of a regular file whose size is ``8 + header_len + data end``.
 A published file is complete: it is staged, synced and linked without replacement. Nothing here hashes payload
 bytes; SHA-256 belongs to release publication.
+
+Readers check directories in descending bandwidth order. They skip unavailable pools and changed RDMA mounts.
 """
 from dataclasses import asdict, dataclass
 import json
 import math
 import os
 import stat
+import threading
 
 from .digests import DIRECT_ASCII_STRICT as codec
+from .exl3_backend import _exl3_decoder, exl3_device, require_exl3_version as require_exl3_version
 from .exl3_spec import CODEBOOK, MAX_SAFETENSORS_HEADER_BYTES, format_exl3_name, validate_exl3_rate
 
-SCHEMA = "prismaquant.exl3_cache.v1"
+SCHEMA = "prismaquant.exl3_cache.v2"
+PRECISIONS = frozenset({"ieee_fp32", "tf32", "fp64"})
+_PINNED_LOCK = threading.Lock()
+_PINNED_HELD = 0
 
 
 @dataclass(frozen=True)
@@ -28,11 +35,12 @@ class CacheKey:
     sigma_reg: float
     seed: int
     out_scales_mode: str
+    precision: str
 
     def __post_init__(self):
         validate_exl3_rate(self.rate)
-        texts = (self.unit, self.codebook, self.source_id, self.cal_id, self.exl3_version, self.out_scales_mode)
-        if (not all(type(t) is str and t for t in texts) or self.unit.startswith(".")
+        texts = (self.unit, self.codebook, self.source_id, self.cal_id, self.exl3_version, self.out_scales_mode, self.precision)
+        if (not all(type(t) is str and t for t in texts) or self.precision not in PRECISIONS or self.unit.startswith(".")
                 or set(self.unit) & {"/", "\\", "\0"} or self.codebook != CODEBOOK or type(self.seed) is not int
                 or type(self.sigma_reg) is not float or not math.isfinite(self.sigma_reg) or self.sigma_reg < 0):
             raise ValueError(f"invalid EXL3 cache key {self!r}")
@@ -41,7 +49,7 @@ class CacheKey:
 
     @property
     def path(self):
-        return f"{self.unit}/{format_exl3_name(self.rate)}.safetensors"
+        return f"{self.unit}/{format_exl3_name(self.rate)}-{self.precision}.safetensors"
 
     def text(self):
         return codec.text(asdict(self))
@@ -103,47 +111,11 @@ def _safetensors_metadata(read, size, key, where, shape=None):
         if meta["schema"] != SCHEMA or type(meta["key"]) is not str:
             raise ValueError("schema or key")
         if meta["key"] != key.text():
-            return None
+            return False
         check_exl3_header(header, key.rate, shape)
         return meta, header
     except (KeyError, IndexError, TypeError, ValueError, AttributeError) as error:
         raise ValueError(f"corrupt EXL3 cache entry: {error}") from error
-
-
-def exl3_device(device):
-    """Resolve an unindexed CUDA device so upstream ``tensor.device == torch.device(devices[0])`` holds."""
-    import torch
-
-    if type(device) is bool:
-        raise ValueError(f"EXL3 invalid device {device!r}")
-    try:
-        dev = torch.device(device)
-        if dev.type == "cuda" and dev.index is None:
-            dev = torch.device("cuda", torch.cuda.current_device())
-    except (RuntimeError, TypeError, ValueError) as error:
-        raise ValueError(f"EXL3 invalid device {device!r}: {error}") from error
-    return dev
-
-
-def require_exl3_version(expected_version, actual_version=None):
-    """The installed exllamav3 version, which must equal ``expected_version`` when one is given."""
-    if expected_version is None:
-        return actual_version
-    if actual_version is None:
-        from exllamav3.version import __version__ as actual_version
-    if type(expected_version) is not str or actual_version != expected_version:
-        raise ValueError(f"EXL3 version mismatch: installed {actual_version!r}, expected {expected_version!r}")
-    return actual_version
-
-
-def _exl3_decoder(expected_version=None):
-    from types import SimpleNamespace
-    require_exl3_version(expected_version)
-    from exllamav3.ext import exllamav3_ext as ext
-    from exllamav3.modules.quant.exl3_lib.quantize import had_k, had_n, preapply_had_l_, preapply_had_r_
-
-    return SimpleNamespace(reconstruct=ext.reconstruct, had_k=had_k, had_n=had_n,
-                           preapply_had_l_=preapply_had_l_, preapply_had_r_=preapply_had_r_)
 
 
 def decode_linear_tensors(tensors, in_features, out_features, rate, *, dtype=None, device=None, backend=None,
@@ -173,14 +145,112 @@ def decode_linear_tensors(tensors, in_features, out_features, rate, *, dtype=Non
     return w.t()[:out_features, :in_features].to(device=target, dtype=dtype).contiguous()
 
 
-class Exl3Reader:
-    def __init__(self, pool):
-        self.pool = os.path.realpath(pool)  # The pool may sit behind a symlink. Nothing below it may.
+def _rdma_mount_id(path):
+    """Return the verified Linux mount ID for an NFS directory over RDMA."""
+    from .mount_facts import require_scratch_root
 
-    def _entry(self, key, size, payload, shape=None):
-        fds = []
+    _, mount_id = require_scratch_root(path, rdma=True)
+    if type(mount_id) is not int:
+        raise ValueError(f"rdma pool {path} has no mount ID from its check")
+    return mount_id
+
+
+def _pool_mount_id(fd):
+    from .mount_facts import descriptor_mount_id
+
+    return descriptor_mount_id(fd)
+
+
+def _read_into(fd, view):
+    """Read into the caller's buffer. The prefetch thread releases the GIL during preadv."""
+    done = 0
+    while done < len(view):
+        n = os.preadv(fd, [view[done:]], done)
+        if not n:
+            raise ValueError("EXL3 cache entry is truncated")
+        done += n
+
+
+class Exl3Reader:
+    def __init__(self, tiers):
+        """Accept a directory or a sequence of paths and scratch tiers. Only a pinned tier enables pinned reads."""
+        def path(t):
+            return isinstance(t, (str, os.PathLike))
+        tiers = [tiers] if path(tiers) else list(tiers)
+        self.pin = any(not path(t) and t.name == "pinned" for t in tiers)
+        self._host_fits = next((t.host_fits for t in tiers if not path(t) and getattr(t, "host_fits", None)), None)
+        self.pools = []
+        seen = set()
+        for t in tiers:
+            if not path(t) and t.name in ("device", "pinned"):
+                continue
+            tier = None if path(t) else t
+            where = os.path.realpath(t if tier is None else tier.name)
+            if where in seen:
+                raise ValueError(f"duplicate EXL3 pool {where}")
+            seen.add(where)
+            expected_mount_id = None
+            if getattr(tier, "rdma", False):
+                try:
+                    expected_mount_id = _rdma_mount_id(where)
+                except (OSError, ValueError) as error:
+                    print(f"[exl3-pool] skips rdma pool {where}: {error}", flush=True)
+                    continue
+            self.pools.append((where, tier, expected_mount_id))
+        self.pools.sort(key=lambda pool: getattr(pool[1], "bytes_per_second", math.inf), reverse=True)
+        self.pool = self.pools[0][0] if self.pools else None
+
+    def _pool_fd(self, i):
+        """A descriptor of pool ``i``, or ``None`` when it is absent, stale or no longer its RDMA mount."""
+        where, _, expected_mount_id = self.pools[i]
+        fd = None
         try:
-            fds.append(os.open(self.pool, os.O_RDONLY | os.O_DIRECTORY))
+            fd = os.open(where, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+            if expected_mount_id is not None and _pool_mount_id(fd) != expected_mount_id:
+                raise ValueError("its RDMA mount changed")
+        except (OSError, ValueError) as error:
+            if fd is not None:
+                os.close(fd)
+            print(f"[exl3-pool] skips pool {where}: {error}", flush=True)
+            return None
+        return fd
+
+    @property
+    def _pinned(self):
+        with _PINNED_LOCK:
+            return _PINNED_HELD
+
+    def _host_buffer(self, size):
+        global _PINNED_HELD
+        import torch
+
+        if not self.pin:
+            return torch.empty(size, dtype=torch.uint8), 0
+        from .memory_management import pinned_allocation_bytes
+        held = pinned_allocation_bytes(size)
+        with _PINNED_LOCK:
+            if self._host_fits is not None and not self._host_fits(_PINNED_HELD + held):
+                raise MemoryError(f"the host refuses a {held}-byte pinned EXL3 load buffer")
+            _PINNED_HELD += held
+        try:
+            return torch.empty(size, dtype=torch.uint8, pin_memory=True), held
+        except BaseException:
+            self._release_pinned(held)
+            raise
+
+    def _release_pinned(self, held):
+        global _PINNED_HELD
+        if held:
+            with _PINNED_LOCK:
+                _PINNED_HELD -= held
+
+    def _entry(self, i, key, size, payload, shape=None):
+        """Return the entry, None for a miss or False if this path holds another key."""
+        pool_fd = self._pool_fd(i)
+        if pool_fd is None:
+            return None
+        fds = [pool_fd]
+        try:
             for name, flags in ((key.unit, os.O_DIRECTORY), (key.path.rpartition("/")[2], os.O_NONBLOCK)):
                 fds.append(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | flags, dir_fd=fds[-1]))
             fd = fds[-1]
@@ -188,9 +258,17 @@ class Exl3Reader:
             if not stat.S_ISREG(info.st_mode) or size is not None and (type(size) is not int or info.st_size != size):
                 raise ValueError(f"{key.path} is not a regular file of the pinned size")
             found = _safetensors_metadata(lambda offset, n: _cache_entry_bytes(fd, offset, n), info.st_size, key, key.path, shape)
-            if found is None:
-                return None
-            data = _cache_entry_bytes(fd, 0, info.st_size) if payload else None
+            if not found:
+                return found
+            data = None
+            if payload:
+                import numpy as np
+
+                data, held = self._host_buffer(info.st_size)
+                try:
+                    _read_into(fd, memoryview(np.asarray(data)))
+                finally:
+                    self._release_pinned(held)  # Charge only reads in flight.
             return dict(path=key.path, size=info.st_size), *found, data
         except FileNotFoundError:
             return None
@@ -200,24 +278,50 @@ class Exl3Reader:
             for fd in fds:
                 os.close(fd)
 
+    def _first_with_pool(self, key, size, payload, shape=None):
+        conflict = None
+        for i, (where, _, _) in enumerate(self.pools):
+            entry = self._entry(i, key, size, payload and conflict is None, shape)
+            if entry is False:
+                conflict = where
+            elif entry:
+                if conflict is not None:
+                    raise ValueError(f"{key.path} holds a different EXL3 cache entry on {conflict}")
+                return where, entry
+        return None
+
+    def _first(self, key, size, payload, shape=None):
+        found = self._first_with_pool(key, size, payload, shape)
+        return found[1] if found else None
+
+    def locate_header(self, key, *, size=None):
+        """Return the directory, pin and tensor header for the first hit."""
+        found = self._first_with_pool(key, size, False)
+        if found:
+            where, (pin, _, header, _) = found
+            return where, pin, header
+        return None
+
     def get(self, key, *, size=None, shape=None):
         """The pin record ``{"path", "size"}`` from the header alone, or ``None`` for an absent or other entry."""
-        entry = self._entry(key, size, False, shape)
-        return entry and entry[0]
+        entry = self._first(key, size, False, shape)
+        return entry[0] if entry else None
 
     def tensor_header(self, key, *, size=None):
         """The pin record and ``{name: {dtype, shape, data_offsets}}`` from the header alone, or ``None``."""
-        entry = self._entry(key, size, False)
-        return entry and (entry[0], entry[2])
+        found = self.locate_header(key, size=size)
+        return found[1:] if found else None
 
     def read_tensors(self, key, *, size=None, shape=None):
-        """Load the pin and tensors from one descriptor. A miss returns None."""
-        import torch  # noqa: F401 -- safetensors.torch imports torch at runtime.
-        import numpy  # noqa: F401 -- safetensors may convert through numpy.
-        from safetensors.torch import load
+        """Return views into one buffer from one descriptor. A miss returns None."""
+        import torch
+        from .exl3_spec import TORCH_TO_WIRE_DTYPE
 
-        entry = self._entry(key, size, True, shape)
+        entry = self._first(key, size, True, shape)
         if entry is None:
             return None
-        pin, meta, _, data = entry
-        return pin, load(data), meta
+        pin, meta, header, data = entry
+        base = pin["size"] - max((h["data_offsets"][1] for h in header.values()), default=0)
+        dtypes = {wire: getattr(torch, name.rpartition(".")[2]) for name, wire in TORCH_TO_WIRE_DTYPE.items()}
+        return pin, {n: data[base + h["data_offsets"][0]:base + h["data_offsets"][1]].view(dtypes[h["dtype"]])
+                     .reshape(h["shape"]) for n, h in header.items()}, meta

@@ -101,6 +101,7 @@ def _overlay(cfg, runtime, pool, allocation, source):
                 raise ValueError(f"packed MoE source tensor {name}: compile the checkpoint first")
 
     reader = Exl3Reader(pool)
+    require(reader.pool is not None, "missing EXL3 pool directory")
     stc = runtime.collection(reader.pool)
     require(not stc.tensor_file_map and allocation, "expected per-unit EXL3 pool")
     for leaf, item in allocation.items():
@@ -108,11 +109,11 @@ def _overlay(cfg, runtime, pool, allocation, source):
         if isinstance(key, dict):
             key = CacheKey(**key)
         require((key.unit, key.source_id, key.exl3_version) == (leaf, source, runtime.version), "wrong pool key")
-        found = reader.tensor_header(key, size=item.get("size"))
+        found = reader.locate_header(key, size=item.get("size"))
         require(found, "missing strict EXL3 entry")
-        pin, header = found
+        where, pin, header = found
         require("trellis" in header, "strict EXL3 eval refuses .trellis_ext")
-        path = str(Path(reader.pool) / pin["path"])
+        path = str(Path(where) / pin["path"])
         names = {f"{leaf}.{k}": v for k, v in header.items()}
         start = pin["size"] - max(v["data_offsets"][1] for v in header.values())
         stc.file_headers[path] = dict(names, _header_offset=start)
