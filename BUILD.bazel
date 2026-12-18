@@ -2715,6 +2715,26 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/exl3_eval",
+    srcs = [
+        "prismaquant/exl3_eval.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/exl3_compile",
+        ":prismaquant/exl3_pool",
+        ":prismaquant/exl3_spec",
+        ":prismaquant/on_policy_verify",
+        ":prismaquant/pact_campaign_gold",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/shipcard",
+        ":prismaquant/shipcard_slots",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/pact_campaign_control",
     srcs = [
         "prismaquant/pact_campaign_control.py",

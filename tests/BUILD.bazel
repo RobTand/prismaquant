@@ -8589,6 +8589,24 @@ pq_py_library(
 )
 
 pq_py_test(
+    name = "test_exl3_eval",
+    path = "tests/test_exl3_eval.py",
+    library = ":test_exl3_eval_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_quality_prefill_knee",
     path = "tests/test_quality_prefill_knee.py",
     library = ":test_quality_prefill_knee_lib",
@@ -34418,6 +34436,26 @@ pq_py_library(
         "//:prismaquant/rust_engines",
         "//:prismaquant/rust_env",
         "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "test_exl3_eval_lib",
+    srcs = [
+        "test_exl3_eval.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/exl3_cache",
+        "//:prismaquant/exl3_eval",
+        "//:prismaquant/exl3_spec",
+        "//:prismaquant/pact_campaign_gold",
+        "//:prismaquant/shipcard",
+        "//:prismaquant/shipcard_slots",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
     ],
 )
 
