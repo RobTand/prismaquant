@@ -970,6 +970,16 @@ def _stage1_observation(plan, spec, model, modules, device):
     return {"numeric_class": observed.to_dict()}
 
 
+def _check_hout_token_scope(spec, base, token_scope):
+    if "hout_diags" not in spec or "hessian_reference" not in spec:
+        return
+    ref_path = pin(base, spec["hessian_reference"]).path.resolve().parent
+    capture_id = read_pin(ref_path, read_pin(base, spec["hessian_reference"])["canonical_capture"])["identity"]
+    hout_scope = (capture_id.get("hout_diag_provenance") or {}).get("token_scope", "all")
+    require(capture_id.get("hout_diag_sha256") == spec["hout_diags"]["sha256"] and hout_scope == token_scope,
+            f"hout_diags token_scope {hout_scope!r} differs from Stage 1 token_scope {token_scope!r}")
+
+
 def stage1(spec, base, output, *, device="cuda"):
     with ExitStack() as lifetime:
         return _stage1(spec, base, output, device, lifetime)
@@ -1036,6 +1046,7 @@ def _stage1(spec, base, output, device, lifetime):
                   for name, fmts in static.items()}
     fit, fit_mask = stage1_fit_draw(spec, base, device, plan)
     token_scope = stage1_token_scope(spec, fit_mask is not None)
+    _check_hout_token_scope(spec, base, token_scope)
     logit_mask = completion_logit_mask(fit_mask, fit.shape) if token_scope == "completion" else None
     input_globals = {}
     if any(static.values()):

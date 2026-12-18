@@ -10,12 +10,15 @@ linear, so the linears that share it must agree on ``sigma_reg``, ``seed`` and `
 """
 import copy
 from dataclasses import dataclass
+import math
 import threading
 
 from .exl3_spec import (CODEBOOK, FP16_MAX, FP16_NORMAL_MIN, MUL1_MULTIPLIER, balance_fp16_scales,
                         exl3_linear_bytes)
 
 _NO_SWAP = threading.Lock()
+FACTOR_KEY = "_pq_exl3_factor"
+_DEFAULT_SIGMA_REG = 0.025
 _OPTIONAL_ARGS = frozenset({"seed", "sigma_reg", "sigma_reg_out", "out_sensitivity", "scaled_hessian", "key",
                             "no_pack", "buf_size_k", "device_ratios"})
 _FACTOR_ARGS = ("sigma_reg", "seed", "scaled_hessian")
@@ -45,6 +48,10 @@ class _Linear:
     bias: object
     in_features: int
     out_features: int
+    device: object
+    factor: tuple
+    live_in: object
+    live_out: object
 
 
 def _load_quantize_backend(backend=None):
@@ -68,25 +75,69 @@ def resolve_no_swap(devices, no_swap=None):
     return no_swap
 
 
-def clone_h_data(h_data, memo=None):
-    """Deep copy. One ``memo`` across a batch keeps a shared Hessian shared, as upstream tests ``hd is H_datas[0]``."""
-    return copy.deepcopy(h_data, {} if memo is None else memo)
+def _normalize_device(device):
+    """Resolve an unindexed CUDA device so upstream ``tensor.device == torch.device(devices[0])`` holds."""
+    import torch
+
+    if type(device) is bool:
+        raise ValueError(f"EXL3 encode invalid device {device!r}")
+    try:
+        dev = torch.device(device)
+        if dev.type == "cuda" and dev.index is None:
+            dev = torch.device("cuda", torch.cuda.current_device())
+    except (RuntimeError, TypeError, ValueError) as error:
+        raise ValueError(f"EXL3 encode invalid device {device!r}: {error}") from error
+    return dev
 
 
-def _pad_h(h_data, in_features, in_pad):
+def _factor_key(args):
+    sigma = args.get("sigma_reg", _DEFAULT_SIGMA_REG)
+    if type(sigma) not in (int, float) or not math.isfinite(sigma) or sigma < 0:
+        raise ValueError(f"EXL3 encode invalid sigma_reg {sigma!r}")
+    return (0.0 if sigma == 0 else float(sigma), args.get("seed"), bool(args.get("scaled_hessian", False)))
+
+
+def clone_h_data(h_data):
+    """Deep copy one Hessian capture so distinct dicts never share tensor storage with each other or the caller."""
+    return copy.deepcopy(h_data)
+
+
+def _pad_and_stage_h(h_data, in_features, in_pad, device):
     import torch
     import torch.nn.functional as F
 
     H = h_data.get("H") if isinstance(h_data, dict) else None
     if not isinstance(H, torch.Tensor):
         raise ValueError("EXL3 H_data needs a tensor H")
-    if H.is_meta or h_data.get("packed"):
+    if H.is_meta:
+        if H.ndim != 2 or H.shape[0] != H.shape[1] or H.shape[0] != in_pad:
+            raise ValueError(f"EXL3 meta Hessian shape {tuple(H.shape)} must be ({in_pad}, {in_pad})")
+        h_data["device"] = device
         return
-    sides = (in_pad,) if h_data.get("finalized") else (in_features, in_pad)
-    if H.ndim != 2 or H.shape[0] != H.shape[1] or H.shape[0] not in sides:
-        raise ValueError(f"EXL3 Hessian shape {tuple(H.shape)} does not fit {in_features} inputs")
-    if H.shape[0] < in_pad:
-        h_data["H"] = F.pad(H, (0, in_pad - H.shape[0]) * 2)
+    packed = bool(h_data.get("packed"))
+    if packed:
+        n = h_data.get("n")
+        if type(n) is not int or n != in_pad:
+            raise ValueError(f"EXL3 packed Hessian n={n!r} must be {in_pad}")
+    else:
+        sides = (in_pad,) if h_data.get("finalized") else (in_features, in_pad)
+        if H.ndim != 2 or H.shape[0] != H.shape[1] or H.shape[0] not in sides:
+            raise ValueError(f"EXL3 Hessian shape {tuple(H.shape)} does not fit {in_features} inputs")
+    h_data.pop("H_swap_device", None)
+    for field in ("H", "L", "su", "diag"):
+        tensor = h_data.get(field)
+        if isinstance(tensor, torch.Tensor) and not tensor.is_meta and tensor.device != device:
+            h_data[field] = tensor.to(device)
+    if not packed and h_data["H"].shape[0] < in_pad:
+        pad = in_pad - h_data["H"].shape[0]
+        h_data["H"] = F.pad(h_data["H"], (0, pad, 0, pad))
+
+
+def _check_finalized_h(h_data, factor):
+    if FACTOR_KEY in h_data and h_data[FACTOR_KEY] != factor:
+        raise ValueError(f"finalized Hessian factor {h_data[FACTOR_KEY]!r} differs from {factor!r}")
+    if h_data.get("finalized") and not h_data.get("q_fallback") and not factor[2] and h_data.get("L") is None:
+        raise ValueError("finalized unscaled Hessian is missing factor L")
 
 
 def _finite_side(value, ndim, sides, name):
@@ -99,38 +150,57 @@ def _finite_side(value, ndim, sides, name):
 
 
 def _prepare_linear(weight, H_data, rate, devices, *, bias=None, refit_scales=True, apply_out_scales=None,
-             out_hessian_diag=None, H_out=None, codebook=CODEBOOK, allow_mutate_h=False, memo=None, **extra):
+             out_hessian_diag=None, H_out=None, codebook=CODEBOOK, allow_mutate_h=False, clones=None,
+             keep_alive=None, **extra):
     import torch
     import torch.nn.functional as F
 
     if codebook != CODEBOOK or not extra.keys() <= _OPTIONAL_ARGS or type(refit_scales) is not bool \
+            or type(allow_mutate_h) is not bool \
             or apply_out_scales is not None and type(apply_out_scales) is not bool:
         raise ValueError(f"EXL3 encode takes codebook {CODEBOOK!r}, boolean switches and {sorted(_OPTIONAL_ARGS)}")
     if type(devices) is not list or not devices:
         raise ValueError("EXL3 encode needs a non-empty device list")
+    if not isinstance(H_data, dict) or not isinstance(H_data.get("H"), torch.Tensor):
+        raise ValueError("EXL3 H_data needs a tensor H")
+    resolved_devices = [_normalize_device(d) for d in devices]
+    primary = resolved_devices[0]
     if (not isinstance(weight, torch.Tensor) or weight.ndim != 2 or not weight.is_floating_point()
             or not weight.isfinite().all()):
         raise ValueError("EXL3 encode needs a finite floating nn.Linear weight (out_features, in_features)")
     out_features, in_features = weight.shape
     layout = exl3_linear_bytes(in_features, out_features, rate, has_bias=bias is not None)
-    dense = torch.zeros(layout.in_pad, layout.out_pad, dtype=torch.float32, device=devices[0])
-    dense[:in_features, :out_features] = weight.detach().t()
+    args = dict(extra, K=rate, devices=[str(d) for d in resolved_devices], mul1=True,
+                apply_out_scales=apply_out_scales, no_refit=not refit_scales)
+    factor = _factor_key(args)
+    _check_finalized_h(H_data, factor)
+    if out_hessian_diag is not None:
+        args["out_hessian_diag"] = _finite_side(out_hessian_diag, 1, (out_features, layout.out_pad), "out_hessian_diag")
+    if H_out is not None:
+        n = _finite_side(H_out, 2, (out_features, layout.out_pad), "H_out").shape[0]
+        args["H_out"] = F.pad(H_out, (0, layout.out_pad - n) * 2)
     if bias is not None:
         if not isinstance(bias, torch.Tensor) or bias.shape != (out_features,) or not bias.isfinite().all():
             raise ValueError("EXL3 bias must be a finite (out_features,) vector")
         bias = F.pad(bias.detach().half(), (0, layout.out_pad - out_features))
         if not bias.isfinite().all():
             raise ValueError("EXL3 bias overflows FP16")
-    args = dict(extra, K=rate, devices=list(devices), mul1=True, apply_out_scales=apply_out_scales,
-                no_refit=not refit_scales)
-    if out_hessian_diag is not None:
-        args["out_hessian_diag"] = _finite_side(out_hessian_diag, 1, (out_features, layout.out_pad), "out_hessian_diag")
-    if H_out is not None:
-        n = _finite_side(H_out, 2, (out_features, layout.out_pad), "H_out").shape[0]
-        args["H_out"] = F.pad(H_out, (0, layout.out_pad - n) * 2)
-    h_data = H_data if allow_mutate_h else clone_h_data(H_data, memo)
-    _pad_h(h_data, in_features, layout.in_pad)
-    return _Linear(dense, h_data, args, layout, bias, in_features, out_features)
+    raw = weight.detach()
+    live_in, live_out = (raw != 0).any(dim=0), (raw != 0).any(dim=1)
+    dense = torch.zeros(layout.in_pad, layout.out_pad, dtype=torch.float32, device=primary)
+    dense[:in_features, :out_features] = raw.t()
+    if allow_mutate_h:
+        h_data = H_data
+    elif clones is not None and id(H_data) in clones:
+        h_data = clones[id(H_data)]
+    else:
+        h_data = clone_h_data(H_data)
+        if clones is not None:
+            clones[id(H_data)] = h_data
+            if keep_alive is not None:
+                keep_alive.append(H_data)
+    _pad_and_stage_h(h_data, in_features, layout.in_pad, primary)
+    return _Linear(dense, h_data, args, layout, bias, in_features, out_features, primary, factor, live_in, live_out)
 
 
 def _within_fp16(x):
@@ -187,7 +257,15 @@ def _encoded(item, out_tensors, proxy_error, weight_q, version, allow_bf16):
             trellis.dtype != torch.int16 or tuple(trellis.shape) != layout.trellis_shape):
         raise ValueError("EXL3 encoder tensors differ from the priced layout")
     suh, svh, scale_dtype, alpha = balance_and_cast_scales(suh, svh, allow_bf16=allow_bf16)
-    tensors = dict(out_tensors, suh=suh, svh=svh) | ({} if item.bias is None else {"bias": item.bias})
+    if bool((suh[:item.in_features][item.live_in.to(suh.device)] == 0).any()):
+        raise ValueError("EXL3 suh is zero on a live input channel")
+    if bool((svh[:item.out_features][item.live_out.to(svh.device)] == 0).any()):
+        raise ValueError("EXL3 svh is zero on a live output channel")
+    tensors = dict(out_tensors, suh=suh, svh=svh)
+    if scale_dtype == "bf16" and not args.get("no_pack"):
+        tensors["trellis_ext"] = tensors.pop("trellis")
+    if item.bias is not None:
+        tensors["bias"] = item.bias
     meta = {k: args[k] for k in ("apply_out_scales", "out_scales_hessian", "g_scale", "q_fallback") if k in args}
     return EncodedLinear(tensors, proxy_error, scale_dtype, item.in_features, item.out_features, args["K"],
                          meta | {"scale_alpha": alpha}, weight_q, version)
@@ -219,28 +297,49 @@ def encode_linear_batch(requests, *, return_weight_q=False, allow_bf16=False, no
     One ``quantize_exl3_batch`` call runs when it honours every request. Otherwise each linear runs through
     ``quantize_exl3``, which alone implements ``H_out``, ``no_pack`` and ``return_weight_q``."""
     backend, version = _load_quantize_backend(backend)
-    memo, factors = {}, {}
-    items = [_prepare_linear(memo=memo, **request) for request in requests]
+    clones, keep_alive, factors, owners = {}, [], {}, {}
+    items = [_prepare_linear(clones=clones, keep_alive=keep_alive, **request) for request in requests]
     if not items:
         return []
     for item in items:
-        factor = [item.args.get(k) for k in _FACTOR_ARGS]
-        if factors.setdefault(id(item.h_data), factor) != factor:
+        hid = id(item.h_data)
+        if factors.setdefault(hid, item.factor) != item.factor:
             raise ValueError(f"linears that share a Hessian must share {_FACTOR_ARGS}")
+        if owners.setdefault(hid, item.device) != item.device:
+            raise ValueError("linears that share a Hessian must target the same primary device")
     no_swap = resolve_no_swap([d for item in items for d in item.args["devices"]], no_swap)
     first = items[0]
     shared = all(item.h_data is first.h_data for item in items)
-    if len(items) > 1 and not return_weight_q and all(
-            [item.args.get(k) for k in _BATCH_ARGS] == [first.args.get(k) for k in _BATCH_ARGS]
-            and item.args.get("H_out") is None and not item.args.get("no_pack")
-            and (item.weight.shape == first.weight.shape or shared and item.layout.in_pad == first.layout.in_pad)
-            for item in items):
-        results = _with_no_swap(backend, no_swap, backend.quantize_exl3_batch, [i.weight for i in items],
-                        [i.h_data for i in items], [i.args for i in items])
-        return [_encoded(i, out, proxy, None, version, allow_bf16) for i, (proxy, out) in zip(items, results, strict=True)]
-    encoded = []
-    for item in items:
-        weight_q, proxy, out = _with_no_swap(backend, no_swap, backend.quantize_exl3, item.weight, item.h_data, item.args,
-                                     return_weight_q)
-        encoded.append(_encoded(item, out, proxy, weight_q if return_weight_q else None, version, allow_bf16))
-    return encoded
+    use_batch = len(items) > 1 and not return_weight_q and all(
+        [item.args.get(k) for k in _BATCH_ARGS] == [first.args.get(k) for k in _BATCH_ARGS]
+        and item.args.get("H_out") is None and not item.args.get("no_pack")
+        and (item.weight.shape == first.weight.shape or shared and item.layout.in_pad == first.layout.in_pad)
+        for item in items)
+
+    def _run():
+        import torch
+
+        # Pre-finalize every unfinalized capture once so single and batch paths share the same RNG schedule
+        # (quantize_exl3 seeds once before finalize+sv; quantize_exl3_batch re-seeds before sv).
+        finalized = set()
+        for item in items:
+            hid = id(item.h_data)
+            if hid in finalized:
+                continue
+            finalized.add(hid)
+            if not item.h_data.get("finalized"):
+                if "seed" in item.args:
+                    torch.manual_seed(item.args["seed"])
+                backend.finalize_capture_H(item.h_data, item.args, False)
+                if item.h_data.get("finalized"):
+                    item.h_data[FACTOR_KEY] = item.factor
+            _check_finalized_h(item.h_data, item.factor)
+        if use_batch:
+            results = backend.quantize_exl3_batch([i.weight for i in items], [i.h_data for i in items],
+                                                  [i.args for i in items])
+            return [(None, proxy, out) for proxy, out in results]
+        return [backend.quantize_exl3(item.weight, item.h_data, item.args, return_weight_q) for item in items]
+
+    raw_results = _with_no_swap(backend, no_swap, _run)
+    return [_encoded(i, out, proxy, wq if return_weight_q else None, version, allow_bf16)
+            for i, (wq, proxy, out) in zip(items, raw_results, strict=True)]

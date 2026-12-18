@@ -125,6 +125,8 @@ def test_bidirectional_requirements():
     meta = dict(quant_format="exl3", bits_per_weight=2.5, period16_mask=0x5555)
     tokens = ex.derive_required_must_understand({"q": meta})
     assert tokens == {"period16_mask"} and ex.trellis_tensor_suffix(2.5, period16_mask=0x5555) == ".trellis_ext"
+    with pytest.raises(ValueError, match="rate"):
+        ex.trellis_tensor_suffix(4.0, period16_mask=0)
     assert ex.trellis_tensor_suffix(2.5) == ".trellis"
     assert ex.trellis_tensor_suffix(2, {"sides": "in_only"}) == ".trellis_ext"
     for k in (4.5, 5.5, 6.5):

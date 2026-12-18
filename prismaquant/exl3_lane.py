@@ -29,7 +29,7 @@ def _exl3_render(*args, **kwargs):
 
 @dataclass(frozen=True, slots=True)
 class Exl3ShapeBits:
-    """``FormatSpec.bits_for_shape_fn`` of one rate. Two synthesized specs compare equal and pickle."""
+    """``FormatSpec.bits_for_shape_fn`` of one rate. Two synthesized specs compare equal; this callable pickles."""
     rate: int | float
 
     def __call__(self, shape):

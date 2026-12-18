@@ -45,7 +45,8 @@ def validate_exl3_rate(rate, *, allow_half_bits=True, allow_extended=False):
     rates = STRICT_RATES if allow_half_bits else STRICT_INT_RATES
     if allow_half_bits and allow_extended:
         rates += EXTENDED_HALF_RATES
-    _wire_ok(type(rate) is (int if rate in STRICT_INT_RATES else float) and rate in rates, f"rate {rate!r}")
+    _wire_ok(type(rate) in (int, float) and type(rate) is (int if rate in STRICT_INT_RATES else float) and rate in rates,
+             f"rate {rate!r}")
     return rate
 
 def format_exl3_name(rate, *, allow_extended=False):
@@ -179,7 +180,8 @@ def _rotation(default, override):
 def trellis_tensor_suffix(rate, rotation=None, period16_mask=HALF_MASK):
     _wire_ok(type(period16_mask) is int and 0 <= period16_mask <= 65535, "period16_mask")
     rot = _rotation(DEFAULT_EXL3_ROTATION, {} if rotation is None else rotation)
-    _wire_ok(type(rate) in (int, float) and 1 <= rate <= 8, "rate")
+    _wire_ok(type(rate) in (int, float) and math.isfinite(rate) and 1 <= rate <= 8
+             and (type(rate) is int or rate != int(rate)), "rate")
     if period16_mask == HALF_MASK:
         validate_exl3_rate(rate, allow_extended=True)
     standard = period16_mask == HALF_MASK and rate in STRICT_RATES and rot == DEFAULT_EXL3_ROTATION
