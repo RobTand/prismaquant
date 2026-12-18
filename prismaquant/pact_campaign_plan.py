@@ -39,10 +39,13 @@ from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256h
 
 
 def format_entry(fmt):
-    from .tessera_formats import get_tessera_family
+    from .exl3_lane import FAMILY
 
     fmt = candidate_format(fmt)
     family, _, rung = format_lane(fmt)
+    if family == FAMILY:
+        return {"grid": "mul1", "q256": rung}
+    from .tessera_formats import get_tessera_family
     spec = get_tessera_family(family)
     grid = spec.base if spec.arity == 1 else f"{spec.base}x{spec.arity}"
     result = {"grid": grid, "q256": rung}
@@ -741,9 +744,7 @@ def build_campaign_plan(spec, base, output):
 
 def campaign_plan_documents(spec, base):
     if spec.get("lane") == "exl3":
-        from .exl3_lane import require_pact_binding
-
-        require_pact_binding()
+        raise ValueError("EXL3 Stage 0 campaign planning is not yet implemented")
     from .model_profiles import detect_profile
 
     plan_extra = wire_scale_policy(spec)

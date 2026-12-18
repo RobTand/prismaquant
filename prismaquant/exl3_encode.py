@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import math
 import threading
 
+from .exl3_pool import exl3_device as _normalize_device
 from .exl3_spec import (CODEBOOK, FP16_MAX, FP16_NORMAL_MIN, MUL1_MULTIPLIER, balance_fp16_scales,
                         exl3_linear_bytes)
 
@@ -73,21 +74,6 @@ def resolve_no_swap(devices, no_swap=None):
     if type(no_swap) is not bool or unified and not no_swap:
         raise ValueError(f"EXL3 encode refuses NO_SWAP={no_swap!r} on these devices")
     return no_swap
-
-
-def _normalize_device(device):
-    """Resolve an unindexed CUDA device so upstream ``tensor.device == torch.device(devices[0])`` holds."""
-    import torch
-
-    if type(device) is bool:
-        raise ValueError(f"EXL3 encode invalid device {device!r}")
-    try:
-        dev = torch.device(device)
-        if dev.type == "cuda" and dev.index is None:
-            dev = torch.device("cuda", torch.cuda.current_device())
-    except (RuntimeError, TypeError, ValueError) as error:
-        raise ValueError(f"EXL3 encode invalid device {device!r}: {error}") from error
-    return dev
 
 
 def _factor_key(args):

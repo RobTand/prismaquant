@@ -65,6 +65,10 @@ def static_activation_contract_for(fmt, *, structure: str | None = None):
     family = format_family_for_name(upper_base)
     canonical = f"{upper_base}{sep}{operator}" if family is not None else resolved
     if family is not None:
+        if family.id == "exl3":
+            from .exl3_rates import parse_exl3_format_name
+            parse_exl3_format_name(canonical)
+            return None
         if family.id != "tessera":
             raise KeyError(
                 f"Unsupported format family {family.id!r} for served activation contract: {fmt!r}"

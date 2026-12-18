@@ -11,21 +11,23 @@ def _mul1_rung(fmt):
     from .exl3_spec import parse_exl3_format_name, rate_to_q256
     return FAMILY, rate_to_q256(parse_exl3_format_name(fmt))
 
-def exl3_format_lane(fmt, *, bind=False):
+def exl3_format_lane(fmt):
     family, rate = _mul1_rung(fmt)
-    if bind:
-        require_pact_binding()
     return family, "fp16_unquantized", rate
 
 def raw_passthrough_rate():
     from .exl3_spec import RAW_PASSTHROUGH_Q256
     return FAMILY, RAW_PASSTHROUGH_Q256
 
-def require_pact_binding():
-    raise ValueError("EXL3 physical binding requires #6494 PR 3")
+def _exl3_render(weight, fmt=None, *, qname=None, activations=None, levers=None):
+    from .exl3_pool import decode_linear_tensors
+    from .exl3_spec import parse_exl3_format_name
 
-def _exl3_render(*args, **kwargs):
-    raise NotImplementedError("EXL3 production render hook requires #6494 PR 3")
+    if not levers or "exl3_tensors" not in levers:
+        raise ValueError(f"{qname}: EXL3 render requires the encoded exl3_tensors")
+    return decode_linear_tensors(levers["exl3_tensors"], *reversed(weight.shape), parse_exl3_format_name(fmt),
+                                 dtype=weight.dtype, device=weight.device, backend=levers.get("exl3_backend"))
+
 
 @dataclass(frozen=True, slots=True)
 class Exl3ShapeBits:

@@ -803,6 +803,7 @@ def _chmod_tree_writable(root: Path) -> None:
 
 def _prepare_pact_built_bank(spec: dict, command: list[str], cwd: str) -> Path | None:
     """Copy and single-read verify a pinned TESSERA_LOAD_BUILT bank into a private sibling directory (#5973)."""
+    _spec_contract["pact_container_lane"](spec)
     stage = _spec_contract["pact_container_stage"](spec, command)
     built = spec.get("tessera_built")
     if not stage or built is None:

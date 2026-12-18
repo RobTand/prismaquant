@@ -1,11 +1,10 @@
 """Bind campaign wire records to physical roles and modeled schedule options."""
 from collections import defaultdict
-from dataclasses import replace
+from dataclasses import asdict, replace
+from fractions import Fraction
 from functools import cache
 from itertools import groupby
 from pathlib import Path
-
-from tessera.fused_frame import frame_bytes
 
 from .activation_operators import family_default_scale_group_k, validate_routed_formats
 from .digests import file_sha256hex, is_sha256hex
@@ -15,9 +14,34 @@ from .pact_embedding import (
     HOST_BF16_FORMAT, embedding_menu, has_variable_resident_bytes, is_raw_embedding_format, lookup_bytes, lookup_cost,
     lookup_wire_bytes, lookup_world_bytes, lookup_world_host_bytes, rank_bytes, recipe_states_format, stock_lookup_owners,
 )
+from .pact_exact_v2 import exact_column
 from .pact_v2_block import BlockOption, OperatorUse
+from .pact_v2_binder import exl3_cohorts, validate_exl3_assignment
 from .pact_wire_catalog import stored_bytes
 from .pact_campaign_roles import modeled_roles_digest, role_expert_metadata, role_shape
+
+
+def exl3_block_options(units, costs, *, gated, degree, phase_ms):
+    """Intersect menus only for rates that the strict reader must share."""
+    groups, roles = exl3_cohorts(units, gated)
+    zero = (0,) * degree
+    for members in groups:
+        menu = []
+        for fmt in sorted(set.intersection(*(set(costs[n]) for n in members))):
+            assignment = dict.fromkeys(members, fmt)
+            wire, resident = validate_exl3_assignment(assignment, units, roles, gated, degree)
+            rows = [costs[n][fmt] for n in members]
+            times = [row.get("phase_ms", phase_ms) for row in rows]
+            require(times[0] and all(t.keys() == times[0].keys() for t in times), "different EXL3 workload phases")
+            durations = {}
+            for p in times[0]:
+                ticks, scale = exact_column(t[p] for t in times)
+                require(min(ticks) >= 0, "negative EXL3 duration")
+                durations[p] = Fraction(sum(ticks), scale)
+            loss = sum(Fraction(row["b2"]) for row in rows)
+            menu.append(asdict(BlockOption(assignment, loss, wire, durations, (), resident, zero, zero)))
+        require(menu, f"no common EXL3 rate for {members}")
+        yield menu
 
 
 def campaign_mixed_specs(raw, planned, order):
@@ -40,6 +64,7 @@ def campaign_mixed_specs(raw, planned, order):
 
 def check_anchor_roles(info, choices, catalog, template):
     """Check each measured wire slice, including the header on each routed projection."""
+    from tessera.fused_frame import frame_bytes
     roles = info["roles"]
     def geometry(rows):
         return [{k: v for k, v in role_shape(r).items() if k != "scale_group_k"} for r in rows]
@@ -62,6 +87,8 @@ def require_producer_catalog(receipt, ref):
 
 def wire_cells(module, info, block, specs, catalog, costs, wire, blobs, *, directory=Path("."), degree=1, anchor_ranks=None):
     """Read each catalog cell once. Anchor container lengths check the framing basis."""
+    from tessera.fused_frame import frame_bytes
+
     @cache
     def verify(path, size, digest):
         total = 0

@@ -20126,6 +20126,34 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_library(
+    name = "test_exl3_stage1_pricing_lib",
+    srcs = [
+        "test_exl3_stage1_pricing.py",
+    ],
+    data = [
+        "test_exl3_stage1_pricing.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/exl3_cache",
+        "//:prismaquant/joint_served_activation",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_campaign_mixed",
+        "//:prismaquant/pact_campaign_plan",
+        "//:prismaquant/pact_campaign_prices",
+        "//:prismaquant/pact_campaign_probe",
+        "//:prismaquant/pact_campaign_wire",
+        "//:prismaquant/pact_campaign_workspace",
+        "//:prismaquant/pact_planning_contracts",
+        "//:prismaquant/pact_v2_binder",
+        "//:prismaquant/pact_v2_cli",
+        "@pq_pip//pytest",
+        "@pq_pip//torch",
+    ],
+)
+
 pq_py_test(
     name = "test_allocator_expert_projection",
     path = "tests/test_allocator_expert_projection.py",
@@ -31942,6 +31970,7 @@ pq_py_library(
     ],
     data = [
         "//:prismaquant/__init__.py",
+        "//:prismaquant/rust_bins_manifests.json",
         "test_tessera_campaign_container.py",
     ],
     deps = [
@@ -32670,12 +32699,6 @@ pq_py_test(
     path = "tests/test_exl3_encode.py",
     library = ":test_exl3_encode_lib",
     deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
     timeout = "moderate",
@@ -33398,6 +33421,24 @@ pq_py_test(
         "//:prismaquant/serve_checkpoint",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_exl3_stage1_pricing",
+    path = "tests/test_exl3_stage1_pricing.py",
+    library = ":test_exl3_stage1_pricing_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],

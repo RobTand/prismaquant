@@ -47,7 +47,7 @@ def _candidate_pairs(value, *, where) -> tuple[tuple[str, str], ...]:
 
 def _schedule_family(fmt, structure, *, bind):
     if exl3_lane.is_exl3_format_name(fmt):
-        return exl3_lane.format_lane(fmt, bind=bind)[0]
+        return exl3_lane.format_lane(fmt)[0]
     parsed = _parse_tessera_rung(fmt, structure)
     return parsed[0].name if parsed else None
 

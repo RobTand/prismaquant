@@ -1052,3 +1052,51 @@ def test_wire_producer_rocm_argv(monkeypatch):
             create(bad, 4)
     with pytest.raises(RuntimeError, match="GPU shares"):
         create(mapped | {"FLUX_GPU_SHARES": "0"})
+
+
+@pytest.mark.parametrize("stage", ["stage1", "stage2"])
+def test_exl3_checkout_without_tessera(tmp_path, stage):
+    runner = _runner()
+    contract = runner._spec_contract
+    pkg = tmp_path / "prismaquant"
+    pkg.mkdir()
+    (pkg / "__init__.py").touch()
+    engines = {"cpu": {"crates": {"solver": {"path": "/engines/bin/solver"}}}}
+    (pkg / "rust_bins_manifests.json").write_text(json.dumps(
+        dict(schema="prismaquant.rust_bins_manifests.v1", architectures=engines)))
+    source = ADMISSION["source"] | dict(checkout=str(tmp_path))
+    checkout = dict(source=str(tmp_path), target="/workspace", readonly=True, commit=source["commit"])
+    image = "fixture@sha256:" + "a" * 64
+    command = ["python3", "-m", contract["PACT_MODULE"], stage, "/job", "/result"]
+    environment = contract["pact_container_environment"]
+    env = environment(stage, image, lane="exl3")
+    request = dict(pact_stage=stage, pact_lane="exl3", checkout_mount=checkout, env=env, container=dict(image=image))
+    assert env == dict(PYTHONPATH="/workspace", PACT_IMAGE_DIGEST=image.split("@")[1]) | (
+        {"FLA_CACHE_MODE": "strict"} if stage == "stage1" else {})
+    assert runner._prepare_pact_built_bank(request, command, str(tmp_path)) is None
+    assert runner.verify_pinned_import(request, cwd=str(tmp_path))["pinned_by_default"]
+    argv = runner.podman_command(request, command, cwd=str(tmp_path), admission=ADMISSION | dict(source=source),
+                                 cidfile=CIDFILE, image_id=image.split("@")[1])
+    assert "PYTHONPATH=/workspace" in argv and all("/tessera-" not in arg and "TESSERA_" not in arg for arg in argv)
+    check = contract["validate_pact_mounts"]
+    for target in ("TESSERA_PRODUCER_TARGET", "TESSERA_CONTRACT_TARGET", "TESSERA_LOAD_BUILT_TARGET"):
+        with pytest.raises(RuntimeError, match="overlaps"):
+            check(request, stage, [dict(source="/data", target=str(contract[target]), readonly=True)], tmp_path)
+    for path in (str(contract["TESSERA_PINS_ROOT"]), "/engines/bin"):
+        with pytest.raises(RuntimeError, match="overlaps"):
+            check(request, stage, [dict(source=path, target="/scratch", readonly=False)], tmp_path)
+    for extra in (dict(tessera_built={}), dict(tessera_cached_producer="commit"),
+                  *(dict(pact_lane=v) for v in (None, "foo", 123, []))):
+        with pytest.raises(RuntimeError):
+            runner.validate_container(request | extra)
+        with pytest.raises(RuntimeError):
+            check(request | extra, stage, [], tmp_path)
+        with pytest.raises(RuntimeError):
+            runner._prepare_pact_built_bank(request | extra, command, str(tmp_path))
+    for flag in (dict(built_extensions=True), dict(cached_producer="commit")):
+        with pytest.raises(RuntimeError):
+            environment(stage, image, lane="exl3", **flag)
+    request.pop("pact_lane")
+    for fields in ({}, dict(pact_lane="tessera")):
+        with pytest.raises(FileNotFoundError, match="runtime_pin"):
+            check(request | fields, stage, [], tmp_path)

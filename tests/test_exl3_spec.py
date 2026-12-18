@@ -42,7 +42,7 @@ def test_format_only_lane():
     assert spec.render_owner == "exl3" and spec.memory_bytes_for_shape((257, 129)) == 32004
     assert not spec.producer_eligible and not registry.format_is_producer_eligible(fmt, context_by_unit={})
     assert not registry.output_head_formats(None, None, export_container="exl3")
-    with pytest.raises(NotImplementedError, match="#6494 PR 3"):
+    with pytest.raises(ValueError, match="encoded exl3_tensors"):
         spec.quantize_dequantize(None)
     # FormatSpec's own lambda defaults do not pickle; its EXL3 accountant does.
     assert spec == registry.get_format(fmt)
@@ -378,7 +378,7 @@ assert _validated_menu([("a", "EXL3_K2")], structure="dense", where="test") == {
 try:
     campaign_plan_documents({"lane": "exl3"}, None)
 except ValueError as exc:
-    assert "#6494 PR 3" in str(exc), exc
+    assert "EXL3 Stage 0" in str(exc), exc
 else:
     raise AssertionError("accepted physical plan")
 """], check=True)
@@ -387,15 +387,14 @@ else:
         _validated_menu([("a", "BF16")], structure="dense", where="test")
     with pytest.raises(ValueError, match="invalid EXL3"):
         _validated_menu([("a", "EXL3_K01")], structure="dense", where="test")
-    with pytest.raises(ValueError, match="#6494 PR 3"):
-        _validated_menu([("a", "EXL3_K3")], structure="dense", where="test", bind=True)
+    assert _validated_menu([("a", "EXL3_K3")], structure="dense", where="test", bind=True) == {"EXL3_K3": "a"}
     (tmp_path / "config.json").write_text('{"model_type":"qwen3","architectures":["Qwen3ForCausalLM"]}')
     for lane in ("gguf", "compressed_tensors"):
         with pytest.raises(ValueError, match=f"unsupported PACT campaign lane {lane}"):
             campaign_plan_documents(dict(lane=lane, model=".", tensor_parallel=1), tmp_path)
 
 
-def test_cli_rejects_physical_binding_before_tessera_detection(monkeypatch, capsys):
+def test_cli_refuses_tessera_inputs_on_exl3_and_requires_tessera_by_default(monkeypatch, capsys):
     from prismaquant import pact_v2_cli as cli
 
     monkeypatch.setattr(cli, "find_spec", lambda name: None)
@@ -403,7 +402,7 @@ def test_cli_rejects_physical_binding_before_tessera_detection(monkeypatch, caps
             "--pact-latency-cap-ms", "1"]
     for flag in cli._FILE_FLAGS.values():
         args.extend([f"--pact-{flag}", "in", f"--pact-{flag}-sha256", "0" * 64])
-    for flags, reason in ((["--pact-lane", "exl3"], "#6494 PR 3"), ([], "PACT solve and replay require Tessera")):
+    for flags, reason in ((["--pact-lane", "exl3"], "EXL3 refuses"), ([], "PACT solve and replay require Tessera")):
         with pytest.raises(SystemExit) as exc:
             cli.main(args + flags)
         assert exc.value.code == 2 and reason in capsys.readouterr().err

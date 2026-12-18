@@ -9,10 +9,12 @@ from functools import lru_cache
 from itertools import chain, islice, product
 from math import ceil, lcm, prod
 from pathlib import Path
+import re
 from threading import Lock
 
+from . import exl3_lane, exl3_spec
 from .commingling_receipt import (
-    ComminglingReceipt, LaunchPair, rate_of, check as receipt_check, exact_receipt_json, load_commingling_penalties, role_names_match, verify_coverage,
+    ComminglingReceipt, LaunchPair, expert_projection_name, rate_of, check as receipt_check, exact_receipt_json, load_commingling_penalties, role_names_match, verify_coverage,
 )
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, canonical_json
@@ -190,14 +192,82 @@ def _parse_tessera_rung(fmt, structure):
 
 
 @lru_cache(maxsize=4096)
-def _bound_tessera_rate(fmt, structure):
+def _bound_format_rate(fmt, structure):
     try:
+        if exl3_lane.is_exl3_format_name(fmt):
+            family, _, rate = exl3_lane.format_lane(fmt)
+            return family, rate
         parsed = _parse_tessera_rung(fmt, structure)
         if parsed is not None:
             validate_pact_rate(parsed[0].name, parsed[1])
-        return parsed
+            return parsed[0].name, parsed[1]
     except ValueError as exc:
         raise CoverageError(f"{fmt}: {exc}") from exc
+
+
+EXL3_BYTE_SCOPE = "exl3_safetensors_v1_payload_bytes"
+_EXL3_ROUTED_NAME = re.compile(r"(?:^|\.)\d+\.(?:gate|up|down|w1|w2|w3)(?:_proj)?$")
+
+
+def exl3_cohorts(units, gated):
+    """One menu per dense linear, one per tied projection group in each expert layer."""
+    coverage.require(isinstance(units, Mapping) and units and type(gated) is bool, "invalid EXL3 units or gating")
+    groups, roles = defaultdict(list), {}
+    for name, unit in units.items():
+        coverage.require(isinstance(name, str) and isinstance(unit, Mapping) and "structure" in unit,
+                         f"{name}: missing EXL3 structure")
+        structure = unit["structure"]
+        coverage.require(type(structure) is str and structure in ("dense", "routed_moe"), f"{name}: invalid EXL3 structure")
+        group = name
+        if structure == "routed_moe":
+            layer, expert, leaf = name.rsplit(".", 2)
+            projection = expert_projection_name(leaf).removesuffix("_proj")
+            coverage.require(expert.isdecimal() and str(int(expert)) == expert, f"{name}: invalid expert")
+            roles[name] = layer, expert, projection
+            group = layer, "up" if gated and projection == "gate" else projection
+        else:
+            coverage.require(_EXL3_ROUTED_NAME.search(name) is None, f"{name}: expert-named unit cannot be dense")
+        groups[group].append(name)
+    coverage.require(len(set(roles.values())) == len(roles), "duplicate EXL3 expert projection")
+    return groups.values(), roles
+
+
+def validate_exl3_assignment(assignment, units, roles, gated, degree):
+    wire = resident = 0
+    projections = {}
+    for name, fmt in assignment.items():
+        unit = units[name]
+        coverage.require(exl3_lane.is_exl3_format_name(fmt), f"{name}: expected EXL3 format")
+        rate = exl3_spec.q256_to_rate(_bound_format_rate(fmt, unit["structure"])[1])
+        if name in roles:
+            projections[roles[name]] = rate
+        i, o = unit["in_features"], unit["out_features"]
+        half = unit.get("allow_half_bits", True)
+        axis = unit.get("tp_axis", "replicated")
+        coverage.require(type(half) is bool and axis in ("row", "column", "replicated"), f"{name}: invalid EXL3 geometry")
+        fields = dict(has_bias=unit.get("has_bias", False), allow_half_bits=half)
+        layout = exl3_spec.exl3_linear_bytes(i, o, rate, **fields)
+        wire += layout.disk_bytes
+        if degree > 1 and axis != "replicated":
+            coverage.require((i if axis == "row" else o) % degree == 0, f"{name}: uneven EXL3 partition")
+            layout = exl3_spec.exl3_linear_bytes(i // degree if axis == "row" else i,
+                                                 o // degree if axis == "column" else o, rate, **fields)
+        resident += layout.resident_bytes
+    exl3_spec.validate_moe_projection_cohorts(projections, gated=gated, compat_profile=exl3_spec.COMPAT_STRICT)
+    return wire, (resident,) * degree
+
+
+def exl3_fixed_bytes(spec):
+    wire = coverage.integer(spec.get("fixed_wire", 0), where="fixed_wire", minimum=0)
+    ranks = spec.get("fixed_resident", [0])
+    coverage.require(isinstance(ranks, (list, tuple)) and ranks, "invalid EXL3 fixed_resident")
+    resident = tuple(coverage.integer(n, where="fixed_resident", minimum=0) for n in ranks)
+    for name, price in (("embedding", exl3_spec.exl3_embedding_bytes), ("ngram", exl3_spec.exl3_ngram_bytes)):
+        if name in spec:
+            table = price(**spec[name])
+            wire += table.disk_bytes
+            resident = tuple(n + table.resident_bytes for n in resident)
+    return wire, resident
 
 
 class _Inventory:
@@ -314,7 +384,7 @@ class _Inventory:
             by_module[m].add(op.format_scope)
             if op.family != "stock":
                 for fmt in set(op.formats):
-                    _bound_tessera_rate(fmt, op.structure)
+                    _bound_format_rate(fmt, op.structure)
                 owner_families.add(op.family)
         for m, specs in by_module.items():
             coverage.require(len(specs) == 1, f"fixed owner format mismatch across ranks for {m}")
@@ -377,8 +447,8 @@ def _bind_option(receipt, labels, option, whole_ticks, rank_owners, inventory, l
         rungs = []
         for member in binding.members:
             fmt = option.assignment[member]
-            parsed = _bound_tessera_rate(fmt, op.structure)
-            coverage.require((parsed[0].name if parsed else "stock") == op.family, f"{member}/{fmt}: operator family mismatch")
+            parsed = _bound_format_rate(fmt, op.structure)
+            coverage.require((parsed[0] if parsed else "stock") == op.family, f"{member}/{fmt}: operator family mismatch")
             if parsed:
                 coverage.require(resolve_activation_contract(op.family, candidate_activation(fmt)) == op.activation_contract,
                                  f"{member}/{fmt}: operator activation_contract mismatch")
@@ -529,6 +599,66 @@ class _Binding:
     problem: PactV2Problem
     phases: tuple[str, ...]
     block_components: Mapping[Assignment, dict]
+
+
+def _bind_exl3(schedule, caps, workload):
+    coverage.require(schedule["lane"] == "exl3" and schedule["byte_scope"] == EXL3_BYTE_SCOPE, "wrong EXL3 scope")
+    units, gated = schedule["units"], schedule.get("gated", True)
+    cohorts, roles = exl3_cohorts(units, gated)
+    fixed = exl3_fixed_bytes(schedule)
+    coverage.require(fixed == exl3_fixed_bytes(schedule["fixed"]), "EXL3 fixed bytes differ")
+    wire, resident = fixed
+    menus = tuple(tuple(map(BlockOption.from_json, menu)) for menu in schedule["blocks"])
+    coverage.require(menus and all(menus), "empty EXL3 menu")
+    owners = {n: i for i, menu in enumerate(menus) for n in menu[0].assignment}
+    coverage.require(owners.keys() == units.keys(), "EXL3 schedule differs from the unit roster")
+    coverage.require(all(len({owners[n] for n in group}) == 1 for group in cohorts), "split EXL3 cohort")
+    options = tuple(chain.from_iterable(menus))
+    phases = tuple(options[0].phase_ms)
+    coverage.require(phases and all(o.phase_ms.keys() == set(phases) for o in options), "different EXL3 phases")
+    weights = (Fraction(1),) * len(phases)
+    if workload is not None and phases != ("capacity",):
+        active = {str(m): w for m, w in workload.active}
+        coverage.require(active.keys() == set(phases), "EXL3 phases must match workload M values")
+        weights = tuple(active[p] for p in phases)
+    losses, loss_scale = exact_column(o.loss for o in options)
+    times, scale = exact_column(chain([0 if caps.latency_ms is None else caps.latency_ms],
+                                      (o.phase_ms[p] for o in options for p in phases)), weights=weights)
+    coverage.require(min(losses) >= 0 and min(times) >= 0 and ("capacity" not in phases or
+                     phases == ("capacity",) and not any(times[1:])), "invalid EXL3 loss or duration")
+    loss, ticks = iter(losses), iter(times[1:])
+    launches = (("exl3", "mul1"),) * len(phases)
+    components = {}
+
+    def price(o):
+        expected = validate_exl3_assignment(o.assignment, units, roles, gated, len(resident))
+        coverage.require((o.wire_bytes, tuple(o.resident_bytes)) == expected, "EXL3 wire or resident bytes differ")
+        coverage.require(not (o.operators or o.sites or o.non_decoded_resident is not None)
+                         and o.time_source == "isolated", "unexpected EXL3 operator binding")
+        assignment = tuple(sorted(o.assignment.items()))
+        components[assignment] = dict(time_source="capacity" if phases == ("capacity",) else "isolated")
+        return PricedBlockOption(assignment, next(loss), o.wire_bytes, tuple(o.resident_bytes), tuple(o.scratch_peak),
+                                 tuple(o.activation_peak), frozenset(), tuple(next(ticks) for _ in phases), launches, launches)
+
+    blocks = tuple(tuple(map(price, menu)) for menu in menus)
+    edges = tuple(EdgeFactor(p, str(i), i, i + 1, {}, True) for p in range(len(phases)) for i in range(len(blocks) - 1))
+    plan = PricedExecutionPlan(blocks, edges, frozenset(), {}, {frozenset(): (0,) * len(phases)}, wire, resident,
+                               PlacementRule((0,) * len(resident)), weights, DIRECT_ASCII_STRICT.sha256(units))
+    problem = PactV2Problem(plan, _bind_resource_caps(plan, caps, times[0]), loss_scale, scale)
+    validate_problem(problem)
+    return _Binding(problem, phases, components)
+
+
+def bind_exl3_problem(schedule, caps, *, workload=None):
+    """Reconcile each payload byte against declared geometry before search."""
+    try:
+        return _bind_exl3(schedule, caps, workload).problem
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise CoverageError(f"invalid EXL3 schedule: {exc}") from exc
+
+
+def solve_exl3_schedule(schedule, caps, *, workload=None, goal="optimum", limits=Limits()):
+    return solve_pact_v2(bind_exl3_problem(schedule, caps, workload=workload), goal=goal, limits=limits, backend="rust")
 
 
 def _bind_problem(receipt, schedule, workload, caps, *, objective="workload_ms", require_positive_times=False):
@@ -760,7 +890,7 @@ class ReplayBindingCache:
 @dataclass
 class _Case:
     """One bound case: what its document records, and its search result once solved."""
-    receipt: PinnedFile
+    receipt: PinnedFile | None
     schedule: PinnedFile
     workload: WorkloadSpec | PinnedFile
     caps: WorkloadCaps
@@ -771,15 +901,16 @@ class _Case:
     max_loss_rel: Fraction | None
     balanced_selection: BalancedSelectionPolicy | None
     selection: dict
-    prices: ComminglingReceipt
+    mode: str | None
     scope_digest: str
-    bound: PhysicalSchedule
+    byte_scope: str
+    fixed_launches: Mapping
     spec: WorkloadSpec
     binding: _Binding | None
     result: SolveResult | None
 
 
-def _bind_case(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile, workload: WorkloadSpec | PinnedFile,
+def _bind_case(*, receipt: PinnedFile | None, expected_scope, lane="tessera", schedule: PinnedFile, workload: WorkloadSpec | PinnedFile,
                caps: WorkloadCaps, objective: str, goal="optimum", mode=None, limits=Limits(),
                backend=None, max_loss_rel: Number | None = None, format_check=None,
                balanced_selection: BalancedSelectionPolicy | None = None,
@@ -807,6 +938,22 @@ def _bind_case(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile, wor
             raise ValueError("max_loss_rel requires goal='frontier' and a nonnegative tolerance")
         max_loss_rel = Fraction(ticks, scale)
         selection = dict(rule="min_workload_ticks_within_relative_loss", max_loss_rel=str(max_loss_rel))
+    spec = load_workload_spec(workload.path, expected_sha256=workload.sha256) if isinstance(workload, PinnedFile) else workload
+    weights = spec.active
+    if objective != "workload_ms" and (len(weights) != 1 or weights[0][1] != 1):
+        raise ValueError(f"{objective} requires one phase with unit weight")
+    if objective == "prefill_ms" and spec.decode_only:
+        raise ValueError("prefill_ms requires a workload that permits prefill")
+    if lane == "exl3":
+        if any(x is not None for x in (mode, receipt, expected_scope, replay_cache, format_check)):
+            raise ValueError("EXL3 refuses Tessera scope, mode and receipt inputs")
+        binding = _bind_exl3(schedule.read_json(), caps, spec)
+        if selection and any(min(o.block_ticks) <= 0 for menu in binding.problem.plan.blocks for o in menu):
+            raise ValueError("latency-aware selection requires positive active phase timings")
+        return _Case(None, schedule, workload, caps, objective, goal, limits, backend, max_loss_rel, balanced_selection,
+                     selection, None, binding.problem.plan.scope_digest, EXL3_BYTE_SCOPE, {}, spec, binding, None)
+    if lane != "tessera" or receipt is None:
+        raise ValueError("a Tessera solve requires a commingling receipt")
     if replay_cache is None:
         if isinstance(expected_scope, PinnedFile):
             expected_scope = expected_scope.read_json()
@@ -816,12 +963,6 @@ def _bind_case(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile, wor
     if mode is not None and mode != prices.scope.execution_mode:
         raise ValueError(f"unattested execution mode {mode!r}")
     bound = PhysicalSchedule.read(schedule) if replay_cache is None else replay_cache.physical
-    spec = load_workload_spec(workload.path, expected_sha256=workload.sha256) if isinstance(workload, PinnedFile) else workload
-    weights = spec.active
-    if objective != "workload_ms" and (len(weights) != 1 or weights[0][1] != 1):
-        raise ValueError(f"{objective} requires one phase with unit weight")
-    if objective == "prefill_ms" and spec.decode_only:
-        raise ValueError("prefill_ms requires a workload that permits prefill")
     binding = result = None
     try:
         if replay_cache is None:
@@ -833,7 +974,8 @@ def _bind_case(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile, wor
         binding, result = None, SolveResult("coverage_error", False, (), 0, 0, bound.tuple_extensions, 0, str(exc), 0, 0)
     scope_digest = prices.scope_digest if replay_cache is None else replay_cache.scope_digest
     return _Case(receipt, schedule, workload, caps, objective, goal, limits, backend, max_loss_rel, balanced_selection,
-                 selection, prices, scope_digest, bound, spec, binding, result)
+                 selection, prices.scope.execution_mode, scope_digest, bound.byte_scope, bound.fixed_launches,
+                 spec, binding, result)
 
 
 def _solve_document(**inputs) -> tuple[dict, _Binding | None, SolveResult]:
@@ -855,10 +997,10 @@ def _solve_documents(cases) -> list[tuple[dict, _Binding | None, SolveResult]]:
 
 
 def _frontier_document(case: _Case) -> tuple[dict, _Binding | None, SolveResult]:
-    result, binding, bound, spec, selection = case.result, case.binding, case.bound, case.spec, dict(case.selection)
+    result, binding, spec, selection = case.result, case.binding, case.spec, dict(case.selection)
     goal, objective, caps, workload = case.goal, case.objective, case.caps, case.workload
     max_loss_rel, balanced_selection = case.max_loss_rel, case.balanced_selection
-    points = [_published_point(point, binding, bound.fixed_launches) for point in result.points]
+    points = [_published_point(point, binding, case.fixed_launches) for point in result.points]
     selected_point_id = points[0]["point_id"] if points and goal == "optimum" else None
     if points and selection:
         delta_keys = ("loss", "workload_ticks", "wire_bytes")
@@ -883,12 +1025,13 @@ def _frontier_document(case: _Case) -> tuple[dict, _Binding | None, SolveResult]
     del resource_caps["max_loss_rel"]  # Published v2 documents carry the tolerance in latency_selection.
     document = canonical_json(dict(
         schema=SCHEMA, objective=objective, goal=goal, status=result.status, complete=result.complete,
-        selection_status="proposal", time_claim="operator_sum_proposal", research_only=True,
+        selection_status="proposal", research_only=True,
+        time_claim="capacity_only" if case.receipt is None and binding.phases == ("capacity",) else "operator_sum_proposal",
         certifies_placement=False, certifies_p95=False,
-        mode=case.prices.scope.execution_mode, receipt_sha256=case.receipt.sha256,
+        mode=case.mode, receipt_sha256=case.receipt.sha256 if case.receipt else None,
         scope_digest=case.scope_digest, schedule_sha256=case.schedule.sha256, workload=workload_spec, workload_sha256=DIRECT_ASCII_STRICT.sha256(workload_spec),
         workload_file_sha256=workload.sha256 if isinstance(workload, PinnedFile) else None,
-        byte_scope=bound.byte_scope, caps=resource_caps,
+        byte_scope=case.byte_scope, caps=resource_caps,
         phase_labels=binding.phases if binding else (), loss_scale=binding.problem.loss_scale if binding else None,
         ticks_per_ms=binding.problem.ticks_per_ms if binding else None,
         points=points, selected_point_id=selected_point_id,

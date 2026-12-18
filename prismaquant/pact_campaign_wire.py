@@ -11,6 +11,9 @@ from .activation_operators import ACTIVATION_OPERATORS, grid_activation_contract
 from .wire_producer_contract import PRODUCER_IMAGE_ENV, TESSERA_PRODUCER_TARGET, probed_wire_gpu_arch, wire_producer_images
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .io_engine import ENGINE, ordered_io_windows
+from .exl3_lane import is_exl3_format_name, render_production as render_exl3
+from .exl3_pool import CacheKey, Exl3Reader
+from .exl3_spec import exl3_linear_bytes, parse_exl3_format_name
 from .pact_campaign_io import bind_source, campaign_fit_draw, campaign_json, require_fit_calibration, shard_suffix, require_hessian_source, measured_environment, pin, read_pin, require, routed_hessian_policy, write, require_spark_host
 from .pact_campaign_plan import (
     WINDOW_POLICY_KEYS, expected_recipe_window_source, output_head_tensor, refinement_blocks, requested_formats,
@@ -1058,21 +1061,32 @@ def stage1_wire_catalog(spec, base, plan, *, diags=None):
     ref = spec["wire_shard"]
     root = pin(base, ref).path.resolve().parent
     shard = read_pin(base, ref)
-    wire_scale_policy(plan, spec, shard["inputs"])
-    wire_damping_policy(plan, spec, shard["inputs"])
-    wire_window_policy(plan, spec, shard["inputs"])
     for key in ("block", "start", "end", "plan_inputs", "topology", "source_files", "fit_ids", "calibration",
                 "hessian_reference", "input_scales", "environment", "fit_trace", "gate_trace", "hout_diags"):
         require(spec.get(key) == shard["inputs"].get(key), f"wire producer and B2 differ on {key}")
     require(routed_hessian_policy(spec) == routed_hessian_policy(shard["inputs"]),
             "wire producer and B2 differ on the routed Hessian policy")
+    if plan["stacks"]:
+        for key in ("route_capture", "routing_traces"):
+            require(spec[key]["sha256"] == shard["inputs"][key]["sha256"], f"wire producer and B2 differ on {key}")
+    if plan.get("lane") == "exl3":
+        pool = Exl3Reader(root)
+        for fmt, group in shard["catalog"].items():
+            for name, record in group.items():
+                key = _exl3_wire_key(name, fmt, record)
+                if "size" not in record:
+                    pin_record = pool.get(key)
+                    if pin_record is None:
+                        raise FileNotFoundError(key.path)
+                    record["size"] = pin_record["size"]
+        return root, shard["catalog"]
+    wire_scale_policy(plan, spec, shard["inputs"])
+    wire_damping_policy(plan, spec, shard["inputs"])
+    wire_window_policy(plan, spec, shard["inputs"])
     require_wire_producer_receipt(plan, shard)
     check_wire_origins(plan, shard, expected_wire_producer)
     require_wire_damping(plan, shard["catalog"])
     require_wire_window_source(plan, shard["catalog"])
-    if plan["stacks"]:
-        for key in ("route_capture", "routing_traces"):
-            require(spec[key]["sha256"] == shard["inputs"][key]["sha256"], f"wire producer and B2 differ on {key}")
     from tessera.tensor_digest import tensor_identity
     if "hout_diags" in spec and diags is None:
         units = (_hout_unit(plan, member) for group in shard["catalog"].values() for member in group)
@@ -1143,14 +1157,59 @@ def render_groups(catalog, formats, name, root):
     """Formats that read the same ordered files can share one native projection."""
     groups = defaultdict(list)
     for fmt in formats:
+        if is_exl3_format_name(fmt):
+            record = catalog[fmt][name]
+            groups[fmt, _exl3_wire_key(name, fmt, record)].append((fmt, [record]))
+            continue
         parts = catalog_roles(catalog, fmt, name)
         files = tuple(_role_file(root, p) for p in parts)
         groups[weight_format(fmt), files].append((fmt, parts))
     return groups.values()
 
 
-def scored_wires(weights, formats, root, catalog, source_keys, identities, role_views=None):
+def _exl3_wire_key(name, fmt, record):
+    key = CacheKey(**record["cache_key"])
+    require(key.unit == name and key.rate == parse_exl3_format_name(fmt) and record.get("file", key.path) == key.path,
+            f"{name}/{fmt}: different EXL3 cache key or file")
+    if "size" in record:
+        require(type(record["size"]) is int and record["size"] > 0, f"{name}: invalid EXL3 file size")
+    return key
+
+
+def exl3_wires(weights, formats, root, catalog, *, backend=None, header_only=False):
+    pool = Exl3Reader(root)
+    renders, cells = {}, defaultdict(dict)
+
+    def read(pair):
+        name, fmt = pair
+        record = catalog[fmt][name]
+        key = _exl3_wire_key(name, fmt, record)
+        shape = list(weights[name].shape)
+        layout = exl3_linear_bytes(*reversed(shape), key.rate)
+        require(record.get("shape", shape) == shape and record.get("in_pad", layout.in_pad) == layout.in_pad
+                and record.get("out_pad", layout.out_pad) == layout.out_pad, f"{name}: different EXL3 source shape")
+        fields = dict(size=record.get("size"), shape=shape)
+        entry = pool.get(key, **fields) if header_only else pool.read_tensors(key, **fields)
+        if entry is None:
+            raise FileNotFoundError(key.path)
+        pin, tensors = (entry, None) if header_only else entry[:2]
+        return name, fmt, dict(shape=shape, cache_path=key.path, cache_size=pin["size"], wire_sha256=None), tensors
+
+    pairs = ((n, f) for n in weights for f in formats)
+    with closing(_prefetch_chunks(pairs, read, "cpu")) as entries:
+        for name, fmt, cell, tensors in entries:
+            cells[name][fmt] = cell
+            if not header_only:
+                renders[name, fmt] = render_exl3(weights[name], fmt, qname=name,
+                                                  levers=dict(exl3_tensors=tensors, exl3_backend=backend))
+            del tensors
+    return renders, cells
+
+
+def scored_wires(weights, formats, root, catalog, source_keys, identities, role_views=None, *, exl3_backend=None):
     """Read and decode each verified role once in the current wave, in first-use order."""
+    if all(map(is_exl3_format_name, formats)):
+        return exl3_wires(weights, formats, root, catalog, backend=exl3_backend)
     import torch
     from tessera.tensor_digest import tensor_identity
     from .io_engine import FixedBudget, ReadEntry, read_stream

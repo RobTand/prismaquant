@@ -35603,8 +35603,7 @@ PR 4 will read the shard files. A malformed checkpoint fails both profiles.
 The strict profile requires integer DSV4 attention rates and one rate per
 MoE layer and projection. Gate and up share a rate. Down is independent.
 Extended checkpoints must declare all required extensions in `must_understand`.
-Compute hints are advisory. `prismaquant/exl3_lane.py:1` refuses the production
-render hook and physical binding until PR 3.
+Compute hints are advisory. Stage 0 campaign planning remains unavailable for EXL3.
 
 PR 2 adds the encoder and its pool. `prismaquant/exl3_encode.py:1` calls the
 unmodified exllamav3 1.7.4 quantizer with `NO_SWAP` set on unified memory. It
@@ -35616,6 +35615,18 @@ for each linear and rate, without replacement. A lookup reads only the header,
 which binds the cache key, and the pool hashes no payload. When the fit draw is
 completion-scoped, `OutputFisher` samples and normalizes only completion
 targets. Its provenance then records `token_scope`.
+
+PR 3 lets Stage 1 read a pinned EXL3 pool. It checks the cache key and
+padded dimensions before it decodes the weight in the teacher dtype.
+Unrouted experts need only a header check. The existing B2 projections use
+the same full or completion-only draw. Each dense linear has its own menu.
+Within each MoE layer, all experts share one rate for gate and up and a
+separate rate for down. The binder checks each payload and rank against the
+declared geometry. Only the disk price includes the four-byte marker.
+`--pact-lane exl3` sends these prices to `pact-solve-rs` without a commingling
+receipt. A capacity-only schedule makes no latency claim. Container specs
+with `pact_lane="exl3"` omit Tessera mounts. The default still requires the
+pinned read-only mount.
 
 Three artifact containers, one allocator (a fourth, the Gridbook codebook lane,
 was retired 2026-09-02 — §9.2). `EXPORT_CONTAINER` picks the lane (§3.3) and
