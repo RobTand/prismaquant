@@ -1,8 +1,17 @@
 """EXL3 safetensors 1.0 wire grammar, byte counts and compatibility checks."""
+import copy
+import gzip
+import json
 import math
+import os
 import re
-from collections.abc import Mapping
+import stat
+import zlib
+from collections import Counter
+from collections.abc import Iterable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from types import MappingProxyType
 
 from .exl3_rates import (EXTENDED_HALF_RATES, EXTENDED_RATES_Q16, HALF_MASK, STRICT_HALF_RATES, STRICT_INT_RATES,
@@ -16,6 +25,15 @@ INT8_PREFILL_MAX_K = 5.0
 MUL1_MULTIPLIER, MUL1_MARKER_BYTES = 0x83DCD12D, 4
 PAD_TO, Q256_UNIT = 128, 256
 MAX_SAFETENSORS_HEADER_BYTES = 100_000_000
+MAX_METADATA_BYTES = 256 * 1024 * 1024
+SIDECAR_ONLY_KEYS = frozenset({"tensor_storage", "leaf_defaults", "leaf_overrides"})
+_PER_LEAF_FIELDS = frozenset({"stored_tensors", "logical_shape"})
+_MERGED_LEAF_FIELDS = ("rotation", "compute_hint")
+SIDECAR_CONFIG_NAMES = ("quantization_config.json", "quantization_config.json.zst", "quantization_config.json.gz")
+SIDECAR_COMPRESSIONS = ("none", "gzip", "zstd")
+SIDECAR_NAME_BY_COMPRESSION = MappingProxyType({
+    "none": SIDECAR_CONFIG_NAMES[0], "gzip": SIDECAR_CONFIG_NAMES[2], "zstd": SIDECAR_CONFIG_NAMES[1],
+})
 ALIGN_4K, ALIGN_128, PAD_TENSOR_PREFIX = 4096, 128, "__exl3_pad__."
 EMBED_GROUP_DIM, PLE_MAX_DIM, NGRAM_FORMAT_VERSION = 256, 256, "1"
 FP16_NORMAL_MIN, FP16_MAX = 2.0 ** -14, 65504.0
@@ -51,6 +69,124 @@ _MOE_PROJ_ALIAS = {"gate": "gate", "gate_proj": "gate", "w1": "gate", "up": "up"
                    "down": "down", "down_proj": "down", "w2": "down"}
 _ANY_EXPERT_LEAF_RE = re.compile(r"(.+\.experts)\.(\d+)\.(.+)")
 _ROUTED_NAME_RE = re.compile(r"(?:^|\.)\d+\.(?:gate|up|down|w1|w2|w3)(?:_proj)?$")
+
+def _load_zstd():
+    try:
+        from compression import zstd
+    except ImportError:
+        try:
+            import zstandard as zstd
+        except ImportError as exc:
+            raise ImportError("zstd sidecar support requires Python 3.14+ compression.zstd or zstandard") from exc
+    return zstd
+
+def require_sidecar_compression(compression: str) -> str:
+    _wire_ok(type(compression) is str and compression in SIDECAR_COMPRESSIONS, "sidecar_compression")
+    if compression == "zstd":
+        _load_zstd()
+    return compression
+
+def compress_exl3_sidecar(payload: bytes, compression: str) -> bytes:
+    if require_sidecar_compression(compression) == "zstd":
+        return _load_zstd().compress(payload)
+    return gzip.compress(payload, mtime=0) if compression == "gzip" else payload
+
+def _unique_json_object(pairs):
+    data = {}
+    for key, value in pairs:
+        _wire_ok(key not in data, f"duplicate JSON key {key!r}")
+        data[key] = value
+    return data
+
+def _reject_json_constant(value):
+    raise ValueError(f"invalid JSON constant {value}")
+
+def _check_zstd_frames(raw, zstd):
+    """The zstandard stream reader can return EOF inside a frame. Check RFC 8878 block boundaries."""
+    fd, pos = raw.fileno(), 0
+    size = os.fstat(fd).st_size
+    while pos < size:
+        header = os.pread(fd, 18, pos)
+        if 0x184D2A50 <= int.from_bytes(header[:4], "little") <= 0x184D2A5F:  # Skippable frame.
+            pos += 8 + int.from_bytes(header[4:8], "little")
+            continue
+        checksum = zstd.get_frame_parameters(header).has_checksum
+        pos += zstd.frame_header_size(header)
+        while True:
+            block = os.pread(fd, 3, pos)
+            _wire_ok(len(block) == 3, "truncated zstd block")
+            flags = int.from_bytes(block, "little")
+            pos += 3 + (1 if flags & 6 == 2 else flags >> 3)  # A run-length block stores one byte.
+            if flags & 1:
+                break
+        if checksum:
+            pos += 4
+    _wire_ok(pos == size, "truncated zstd frame")
+
+def read_exl3_metadata(path, *, max_bytes=MAX_METADATA_BYTES, _dir_fd=None) -> dict:
+    """Read one regular JSON file. The limit applies to decoded bytes."""
+    _wire_ok(type(max_bytes) is int and max_bytes > 0, "max_bytes")
+    name = Path(path).name
+    _wire_ok(name.endswith((".json", ".json.gz", ".json.zst")), f"metadata file {name}")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    errors = (OSError, UnicodeDecodeError, json.JSONDecodeError, EOFError, zlib.error)
+    try:
+        with open(path, "rb", opener=lambda p, _: os.open(p, flags, dir_fd=_dir_fd)) as raw:
+            _wire_ok(stat.S_ISREG(os.fstat(raw.fileno()).st_mode), f"metadata file {name}")
+            stream, fallback = raw, False
+            if name.endswith(".gz"):
+                stream = gzip.open(raw, "rb")
+            elif name.endswith(".zst"):
+                zstd = _load_zstd()
+                errors += (zstd.ZstdError,)
+                fallback = not hasattr(zstd, "ZstdFile")
+                stream = (zstd.ZstdDecompressor().stream_reader(raw, read_across_frames=True, closefd=False)
+                          if fallback else zstd.open(raw, "rb"))
+            buf = bytearray()
+            with stream:
+                while chunk := stream.read(min(65536, max_bytes + 1 - len(buf))):
+                    buf.extend(chunk)
+                    _wire_ok(len(buf) <= max_bytes, f"{name} exceeds metadata limit of {max_bytes} bytes")
+            if fallback:
+                _check_zstd_frames(raw, zstd)
+        data = json.loads(buf.decode("utf-8"), object_pairs_hook=_unique_json_object, parse_constant=_reject_json_constant)
+    except errors as exc:
+        raise ValueError(f"invalid EXL3 metadata {name}: {exc}") from exc
+    _wire_ok(isinstance(data, dict), "metadata root")
+    return data
+
+@contextmanager
+def _exl3_sidecar(directory):
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            found = {}
+            for name in SIDECAR_CONFIG_NAMES:
+                try:
+                    found[name] = os.lstat(name, dir_fd=fd)
+                except FileNotFoundError:
+                    pass
+            if len(found) != 1:
+                reason = "multiple" if found else "missing"
+                raise ValueError(f"{directory}: {reason} quantization_config sidecar files")
+            name, = found
+            _wire_ok(stat.S_ISREG(found[name].st_mode), f"sidecar {name}")
+            yield fd, name
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise ValueError(f"invalid EXL3 sidecar directory {directory}") from exc
+
+def find_exl3_sidecar(directory) -> Path:
+    with _exl3_sidecar(directory) as (_, name):
+        return Path(directory) / name
+
+def read_exl3_sidecar(directory, *, max_bytes=MAX_METADATA_BYTES) -> dict:
+    with _exl3_sidecar(directory) as (fd, name):
+        data = read_exl3_metadata(name, max_bytes=max_bytes, _dir_fd=fd)
+    _wire_ok(name == SIDECAR_CONFIG_NAMES[0] or data.get("compat_profile") == COMPAT_EXTENDED,
+             "compressed sidecar requires extended profile")
+    return data
 
 def _wire_dims(*dims):
     _wire_ok(all(type(d) is int and d > 0 for d in dims), f"dimensions {dims}")
@@ -460,6 +596,20 @@ def validate_must_understand(declared, required, *, supported=RESERVED_MUST_UNDE
 class MalformedExl3CheckpointError(ValueError):
     """The checkpoint cannot represent a valid strict or extended model."""
 
+def owning_leaf(key, leaves):
+    """Match an exact tensor leaf or the longest enclosing module path."""
+    spec = leaves.get(key) if isinstance(leaves, dict) else None
+    if isinstance(spec, dict) and spec.get("kind") == "tensor":
+        return key
+    head = key
+    while "." in head:
+        head = head.rpartition(".")[0]
+        if head in leaves:
+            cand = leaves[head] if isinstance(leaves, dict) else None
+            if not (isinstance(cand, dict) and cand.get("kind") == "tensor"):
+                return head
+    return None
+
 def _physical(shards, index):
     tensors, files, pads, total = {}, {}, set(), 0
     for file, shard in shards.items():
@@ -606,14 +756,100 @@ def _native_shapes(fmt, spec, meta, entries, defaults):
     return shapes
 
 def _typed_setting(value):
-    """Compare unordered JSON objects without equating true, 1 and 1.0."""
+    """Count and compare unordered JSON objects without equating true, 1 and 1.0."""
     if isinstance(value, dict):
-        return {key: _typed_setting(v) for key, v in value.items()}
+        return dict, frozenset((key, _typed_setting(v)) for key, v in value.items())
     if isinstance(value, list):
-        return [_typed_setting(v) for v in value]
+        return list, tuple(map(_typed_setting, value))
     _wire_ok(value is None or type(value) in (bool, str, int) or type(value) is float and math.isfinite(value),
              "JSON config value")
     return type(value), value
+
+def _leaf_mapping(data):
+    return isinstance(data, dict) and all(isinstance(v, dict) for v in data.values())
+
+def expand_leaf_storage(leaf_defaults, leaf_overrides, leaf_names) -> dict:
+    """Expand one independent record per leaf. A format change replaces the entire record."""
+    _wire_ok(isinstance(leaf_defaults, dict) and not _PER_LEAF_FIELDS & leaf_defaults.keys(), "leaf_defaults")
+    _wire_ok(_leaf_mapping(leaf_overrides), "leaf_overrides")
+    _wire_ok(isinstance(leaf_names, Iterable) and not isinstance(leaf_names, str), "leaf names")
+    fmt = _typed_setting(leaf_defaults.get("quant_format"))
+    storage = {}
+    for leaf in leaf_names:
+        validate_trellis_leaf_name(leaf)
+        override = leaf_overrides.get(leaf, {})
+        if "quant_format" in override and _typed_setting(override["quant_format"]) != fmt:
+            merged = override
+        else:
+            merged = leaf_defaults | override
+            for key in _MERGED_LEAF_FIELDS:
+                if isinstance(leaf_defaults.get(key), dict) and isinstance(override.get(key), dict):
+                    merged[key] = leaf_defaults[key] | override[key]
+        storage[leaf] = copy.deepcopy(merged)
+    _wire_ok(storage and leaf_overrides.keys() <= storage.keys(), "leaf inventory or unknown leaf_overrides")
+    return storage
+
+def _modal_setting(values, *, prefer_format=False):
+    counts, choices = Counter(), {}
+    for value in values:
+        key = _typed_setting(value)
+        counts[key] += 1
+        choices[key] = value
+
+    def rank(key):
+        value = choices[key]
+        order = json.dumps(value, sort_keys=isinstance(value, (dict, list)))
+        return -counts[key], prefer_format and value is None, order
+
+    return choices[min(counts, key=rank)]
+
+def _leaf_defaults(rows, *, nested=False):
+    # An override cannot delete a default, so only common fields can move here.
+    common = set(rows[0])
+    for row in rows:
+        common.intersection_update(row)
+    if not nested:
+        common -= _PER_LEAF_FIELDS
+    defaults = {}
+    for key in sorted(common):
+        values = [row[key] for row in rows]
+        if not nested and key in _MERGED_LEAF_FIELDS and all(isinstance(v, dict) for v in values):
+            if fields := _leaf_defaults(values, nested=True):
+                defaults[key] = fields
+        else:
+            defaults[key] = _modal_setting(values)
+    return defaults
+
+def _leaf_diff(meta, defaults, *, nested=False):
+    diff = {}
+    for key, value in meta.items():
+        if (not nested and key in _MERGED_LEAF_FIELDS and isinstance(value, dict)
+                and isinstance(defaults.get(key), dict)):
+            if fields := _leaf_diff(value, defaults[key], nested=True):
+                diff[key] = fields
+        elif key not in defaults or _typed_setting(value) != _typed_setting(defaults[key]):
+            diff[key] = value
+    return diff
+
+def compact_leaf_storage(storage, *, omit_stored_tensors=True) -> dict:
+    """Factor shared fields of the most frequent format into extended sidecar defaults."""
+    _wire_ok(_leaf_mapping(storage) and storage, "tensor_storage")
+    _wire_ok(type(omit_stored_tensors) is bool, "omit_stored_tensors")
+    cleaned = {}
+    for leaf, meta in storage.items():
+        validate_trellis_leaf_name(leaf)
+        cleaned[leaf] = copy.deepcopy({k: v for k, v in meta.items() if not omit_stored_tensors or k != "stored_tensors"})
+    mode = _modal_setting((m.get("quant_format") for m in cleaned.values()), prefer_format=True)
+    fmt = _typed_setting(mode)
+    defaults = _leaf_defaults([m for m in cleaned.values() if _typed_setting(m.get("quant_format")) == fmt])
+    overrides = {}
+    for leaf in sorted(cleaned):
+        meta = cleaned[leaf]
+        if _typed_setting(meta.get("quant_format")) != fmt:
+            overrides[leaf] = {"quant_format": meta.get("quant_format")} | meta
+        elif diff := _leaf_diff(meta, defaults):
+            overrides[leaf] = diff
+    return dict(leaf_defaults=defaults, leaf_overrides=overrides)
 
 def _exl3_summary(config):
     data = dict(config)
@@ -623,6 +859,22 @@ def _exl3_summary(config):
     for key in data.keys() & {"bits", "head_bits", "mtp_bits"}:
         _wire_ok(type(data[key]) in (float, int) and data[key] > 0, key)
     return _typed_setting(data)
+
+def _resolve_stored_tensors(storage, expected, tensors, pads, profile):
+    """Derive only omitted inventories. Explicit descriptors must pass all physical checks."""
+    owned = {leaf: {} for leaf, meta in storage.items() if "stored_tensors" not in meta}
+    if owned:
+        _wire_ok(profile == COMPAT_EXTENDED, "strict profile requires stored_tensors")
+        for key, (dtype, shape, count) in tensors.items():
+            if key not in pads and (leaf := owning_leaf(key, expected)) in owned:
+                owned[leaf][key] = dict(dtype=dtype, shape=list(shape), n_bytes=count)
+    resolved = dict(storage)
+    for leaf, meta in storage.items():
+        stored = owned.get(leaf, meta.get("stored_tensors"))
+        _wire_ok(_leaf_mapping(stored) and stored, f"{leaf} stored_tensors")
+        if leaf in owned:
+            resolved[leaf] = meta | {"stored_tensors": stored}
+    return resolved
 
 def validate_strict_exllamav3_1_7(cfg, qcfg, shard_headers, marker_bytes_map, arch_info, *,
                                   allow_missing_config_qcfg=False) -> list[str]:
@@ -636,19 +888,34 @@ def validate_strict_exllamav3_1_7(cfg, qcfg, shard_headers, marker_bytes_map, ar
     With ``allow_missing_config_qcfg`` a cfg without ``quantization_config`` skips the parity check.
     """
     try:
+        _wire_ok(isinstance(cfg, dict) and isinstance(qcfg, dict), "config objects")
+        if "quantization_config" in cfg:
+            config = cfg["quantization_config"]
+            _wire_ok(isinstance(config, dict) and not SIDECAR_ONLY_KEYS & config.keys(), "config.json quantization_config")
         summary = dict(qcfg)
-        storage = summary.pop("tensor_storage")
+        has_ts, has_ld, has_lo = "tensor_storage" in summary, "leaf_defaults" in summary, "leaf_overrides" in summary
+        _wire_ok(has_ts != has_ld and not (has_ts and has_lo), "leaf metadata form")
+        raw_ts = summary.pop("tensor_storage", None)
+        raw_ld = summary.pop("leaf_defaults", None)
+        raw_lo = summary.pop("leaf_overrides", {})
         own = _exl3_summary(summary)
         _wire_ok(type(allow_missing_config_qcfg) is bool and (allow_missing_config_qcfg and "quantization_config" not in cfg
                  or _exl3_summary(cfg["quantization_config"]) == own), "config parity")
         _wire_ok(qcfg["format_version"] == FORMAT_VERSION and qcfg["compat_profile"] in VALID_COMPAT_PROFILES
                  and qcfg["quant_method"] == QUANT_METHOD and qcfg["codebook"] == CODEBOOK, "format or profile")
-        expected = arch_info["expected_leaves"]
+        profile, expected = qcfg["compat_profile"], arch_info["expected_leaves"]
+        if has_ld:
+            _wire_ok(profile == COMPAT_EXTENDED, "leaf_defaults requires extended profile")
+            storage = expand_leaf_storage(raw_ld, raw_lo, expected.keys())
+        else:
+            _wire_ok(_leaf_mapping(raw_ts) and raw_ts, "tensor_storage")
+            storage = raw_ts
         _wire_ok(storage.keys() == expected.keys(), "leaf inventory")
         tensors, indexed, pads = _physical(shard_headers, arch_info.get("index"))
+        resolved_storage = _resolve_stored_tensors(storage, expected, tensors, pads, profile)
         defaults = qcfg.get("rotation_defaults", {})
         pad = qcfg.get("shard_alignment", {}).get("pad_tensors", False)
-        required = derive_required_must_understand(storage, rotation_defaults=defaults, tensor_keys=tensors,
+        required = derive_required_must_understand(resolved_storage, rotation_defaults=defaults, tensor_keys=tensors,
                                                   pad_tensors=pad, gated=arch_info.get("gated", True), expected_leaves=expected)
         declared = qcfg["must_understand"]
         _wire_ok(type(declared) is list and (not pads or pad), "extension metadata")
@@ -661,8 +928,8 @@ def validate_strict_exllamav3_1_7(cfg, qcfg, shard_headers, marker_bytes_map, ar
                 scope.get("tie_word_embeddings") is not False for scope in (cfg, cfg.get("text_config", cfg))):
             errors.append("tie_word_embeddings must be false")
         for group in arch_info.get("fused_groups", ()):
-            _wire_ok(len({storage[leaf].get("quant_format") for leaf in group}) == 1, "fused codebook")
-        for leaf, meta in storage.items():
+            _wire_ok(len({resolved_storage[leaf].get("quant_format") for leaf in group}) == 1, "fused codebook")
+        for leaf, meta in resolved_storage.items():
             _wire_ok(meta.get("codebook", CODEBOOK) == CODEBOOK, f"{leaf} codebook")
             spec = expected[leaf]
             shapes = _leaf_shapes(leaf, meta, spec, shard_headers, marker_bytes_map, errors, defaults)
@@ -679,8 +946,13 @@ def validate_strict_exllamav3_1_7(cfg, qcfg, shard_headers, marker_bytes_map, ar
                 if dtype not in STRICT_DTYPES:
                     errors.append(f"{key}: {dtype}")
         _wire_ok(tensors.keys() == pads, "unclaimed tensors")
-        if not errors and any(m.get("quant_format") == EXTENDED_FORMAT for m in storage.values()):
-            errors.append(f"quant_format: {EXTENDED_FORMAT}")
+        if not errors:
+            if any(m.get("quant_format") == EXTENDED_FORMAT for m in storage.values()):
+                errors.append(f"quant_format: {EXTENDED_FORMAT}")
+            elif has_ld:
+                errors.append("leaf_defaults: extended sidecar")
+            elif any("stored_tensors" not in m for m in storage.values()):
+                errors.append("stored_tensors: omitted in extended sidecar")
         return errors
     except (KeyError, IndexError, TypeError, AttributeError, ValueError, ArithmeticError) as exc:
         raise MalformedExl3CheckpointError(str(exc)) from exc

@@ -35682,18 +35682,31 @@ PR 7 lets extended EXL3 schedules declare `per_expert_mixed_k` and
 `split_gate_up_k` independently. `prismaquant/pact_v2_binder.py:236` keeps
 gate and up together unless the schedule declares the split. A bucket limit
 on mixed rates requires one block per MoE layer. The 11 rates stay the same.
-`prismaquant/exl3_compile.py:255` writes `.ext.trellis` for every expert in
+`prismaquant/exl3_compile.py:262` writes `.ext.trellis` for every expert in
 each mixed projection, including expert zero. The pool keeps its original keys.
 `prismaquant/exl3_spec.py:1` checks both expert naming schemes, integer masks,
 half-bit flags and the inverse scales for 128 by 128 FP8 blocks.
 
 PR 8 adds 4.5, 5.5 and 6.5 bits per weight to the extended profile.
-`prismaquant/exl3_spec.py:295` requires `exl3_ext` for these rates, custom
+`prismaquant/exl3_spec.py:431` requires `exl3_ext` for these rates, custom
 period-16 masks, custom rotations and BF16 scales. The descriptor binds the
 mask, rotation and scale type to the cache key and the release. The encoder
-checks backend support before it factors the Hessian (`prismaquant/exl3_encode.py:146`).
+checks backend support before it factors the Hessian (`prismaquant/exl3_encode.py:156`).
 PACT prices `EXL3_EXT` separately from `EXL3_MUL1` (`prismaquant/pact_v2_binder.py:260`).
 Both profiles keep the `exl3` method and `mul1` codebook. Serving stays disabled.
+
+PR 8b adds two options to `compile_checkpoint` (`prismaquant/exl3_compile.py:269`).
+Only the `extended` profile accepts `sidecar_compression="gzip"` or `"zstd"`
+and `compact_leaves=True`. The options work independently. Compact sidecars
+use `leaf_defaults` and `leaf_overrides`. The validator derives omitted
+`stored_tensors` from shard headers. The reader accepts one sidecar and limits
+decoded metadata to 256 MiB (`prismaquant/exl3_spec.py:126`). The defaults
+remain `"none"` and `False`. The `exllamav3-1.7-strict` profile requires
+uncompressed `tensor_storage` with explicit `stored_tensors` for each leaf.
+`config.json` and the index stay uncompressed. The `quantization_config` field
+in `config.json` contains only the summary. Hessian reuse requires the same input
+rotation (`prismaquant/exl3_encode.py:93`). Strict wire lookups require a `mul1`
+cache key (`prismaquant/pact_campaign_wire.py:1199`).
 
 Three artifact containers, one allocator (a fourth, the Gridbook codebook lane,
 was retired 2026-09-02 — §9.2). `EXPORT_CONTAINER` picks the lane (§3.3) and
