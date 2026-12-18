@@ -25,8 +25,11 @@ from .safetensors_header import read_descriptor_header, safetensors_header_spans
 
 SIDECAR, INDEX, SUMS = "ngram_embedding.safetensors", "model.safetensors.index.json", "SHA256SUMS"
 _RING = re.compile(r"(.+)\.shard_(\d+)\.trellis")
+_PACKED_EXPERT = re.compile(
+    r"(.+\.experts)\.(gate_up|gate|up|down)_proj(?:_(?:scale|scale_inv|blocks|amax|outer_scale_denominator))?")
 _TORCH_DTYPE = {wire: name for name, wire in TORCH_TO_WIRE_DTYPE.items()}
 _REGENERATED = frozenset({"config.json", "quantization_config.json", INDEX, SUMS})
+_STRIPPED_CFG_KEYS = frozenset({"_name_or_path", "original_quantization_config", "quantization_config"})
 _WEIGHT_SUFFIXES = (".safetensors", ".bin", ".ckpt", ".pth", ".pt")
 _OPEN = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
 _QCFG_HOOK = threading.Lock()
@@ -42,11 +45,22 @@ def tier_sort_key(name, n_bytes):
 
 
 def tiered_tensor_order(spans):
-    """Names of ``{name: n_bytes}`` in tier order. ``<leaf>.shard_<N>.trellis`` rings lead, adjacent, by N."""
-    rings = sorted((m[1], int(m[2]), name) for name in spans if (m := _RING.fullmatch(name)))
-    ring_names = [name for *_, name in rings]
-    rest = sorted(set(spans) - set(ring_names), key=lambda name: tier_sort_key(name, spans[name]))
-    return ring_names + rest
+    """Names of ``{name: n_bytes}`` in tier order. ``<leaf>.shard_<N>.trellis`` rings stay contiguous by N."""
+    grouped, groups = set(), {}
+    for name in spans:
+        if (m := _RING.fullmatch(name)):
+            groups.setdefault(m[1], []).append((int(m[2]), name))
+            grouped.add(name)
+    items = []
+    for members in groups.values():
+        members.sort()
+        names = [name for _, name in members]
+        items.append((tier_sort_key(names[0], sum(spans[n] for n in names)), names))
+    for name in spans:
+        if name not in grouped:
+            items.append((tier_sort_key(name, spans[name]), [name]))
+    items.sort(key=lambda item: item[0])
+    return [name for _, names in items for name in names]
 
 
 def write_aligned_shard(destination, parts, *, metadata=None, align_bytes=ALIGN_4K):
@@ -130,12 +144,64 @@ def read_checkpoint_headers(directory):
 
 
 def _owning_leaf(key, leaves):
+    spec = leaves.get(key) if isinstance(leaves, dict) else None
+    if isinstance(spec, dict) and spec.get("kind") == "tensor":
+        return key
     head = key
     while "." in head:
         head = head.rpartition(".")[0]
         if head in leaves:
-            return head
+            cand = leaves[head] if isinstance(leaves, dict) else None
+            if not (isinstance(cand, dict) and cand.get("kind") == "tensor"):
+                return head
     return None
+
+
+def _replaced_packed_keys(src_headers, leaves, entries, explicit=None):
+    explicit = explicit or {}
+    if not isinstance(explicit, dict):
+        raise ValueError("packed_source_tensors must be a mapping")
+    src_shapes = {k: r["shape"] for f, s in src_headers.items() if f != SIDECAR for k, r in s["tensors"].items()}
+    if unknown := set(explicit) - src_shapes.keys():
+        raise ValueError(f"packed_source_tensors names absent keys: {sorted(unknown)[:5]}")
+    replaced = set()
+    for key, shape in src_shapes.items():
+        if key not in explicit and _owning_leaf(key, leaves) is not None:
+            continue
+        if key in explicit:
+            raw_members = explicit[key]
+            if not isinstance(raw_members, (list, tuple, set, frozenset)) or not raw_members:
+                raise ValueError(f"invalid packed_source_tensors mapping for {key}")
+            members = set(raw_members)
+            if not members <= leaves.keys() or not all("in_f" in leaves[m] and "out_f" in leaves[m] for m in members):
+                raise ValueError(f"invalid packed_source_tensors mapping for {key}")
+        elif (m := _PACKED_EXPERT.fullmatch(key)):
+            prefix, kind = m[1], m[2]
+            projs = ("gate_proj", "up_proj") if kind == "gate_up" else (f"{kind}_proj",)
+            pat = re.compile(rf"{re.escape(prefix)}\.(\d+)\.(?:{'|'.join(projs)})")
+            found = [(int(lm[1]), leaf) for leaf in leaves
+                     if (lm := pat.fullmatch(leaf)) and "in_f" in leaves[leaf] and "out_f" in leaves[leaf]]
+            if not found:
+                continue
+            base_shape = src_shapes.get(f"{prefix}.{kind}_proj", shape)
+            n_experts = base_shape[0] if len(base_shape) == 3 else max(i for i, _ in found) + 1
+            members = {f"{prefix}.{i}.{p}" for i in range(n_experts) for p in projs}
+            if {leaf for _, leaf in found} != members:
+                raise ValueError(f"packed source tensor {key} does not match expected expert leaves")
+        else:
+            continue
+        if not members <= entries.keys():
+            raise ValueError(f"packed source tensor {key} is missing replacement leaves: {sorted(members - entries)[:5]}")
+        replaced.add(key)
+    return frozenset(replaced)
+
+
+def _strip_provenance(node):
+    if isinstance(node, dict):
+        return {k: _strip_provenance(v) for k, v in node.items() if k not in _STRIPPED_CFG_KEYS}
+    if isinstance(node, list):
+        return [_strip_provenance(item) for item in node]
+    return node
 
 
 def _read_regular(path):
@@ -198,7 +264,7 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
     leaves, reader, entries = arch_info["expected_leaves"], Exl3Reader(pool), {}
     for leaf, entry in allocation.items():
         key = entry["cache_key"] if isinstance(entry["cache_key"], CacheKey) else CacheKey(**entry["cache_key"])
-        if key.unit != leaf or leaf not in leaves:
+        if key.unit != leaf or leaf not in leaves or "in_f" not in leaves[leaf] or "out_f" not in leaves[leaf]:
             raise ValueError(f"allocation {leaf} names cache unit {key.unit}")
         found = reader.tensor_header(key, size=entry.get("size"))
         if found is None:
@@ -208,13 +274,29 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
     if len(versions) != 1 or expected_exl3_version not in (None, *versions):
         raise ValueError(f"EXL3 pool versions {sorted(versions)} differ from {expected_exl3_version!r}")
     (version,) = versions
-    backend = (_Exllamav3Backend(require_exl3_version(version), {leaf: sz for leaf, (_, _, sz) in entries.items()})
-               if backend is None else backend)
-    expected = {False: set(), True: set()}  # model keys, sidecar keys
-    for file, shard in read_checkpoint_headers(source_dir)[0].items():
-        expected[file == SIDECAR].update(k for k in shard["tensors"] if _owning_leaf(k, leaves) not in (None, *entries))
+    src_headers, src_markers, src_starts, _ = read_checkpoint_headers(source_dir)
+    sidecar_src = src_headers.get(SIDECAR)
+    sidecar_keys = frozenset(sidecar_src["tensors"]) if sidecar_src is not None else frozenset()
+    replaced_packed = _replaced_packed_keys(src_headers, leaves, entries, arch_info.get("packed_source_tensors"))
+    backend = (_Exllamav3Backend(require_exl3_version(version), {leaf: sz for leaf, (_, _, sz) in entries.items()},
+                                 sidecar_keys | replaced_packed) if backend is None else backend)
+    expected_model = set()
+    for file, shard in src_headers.items():
+        is_sidecar = file == SIDECAR
+        for key in shard["tensors"]:
+            owner = _owning_leaf(key, leaves)
+            if owner in entries:
+                if is_sidecar:
+                    raise ValueError(f"{SIDECAR} cannot contain allocated unit {owner}")
+                continue
+            if not is_sidecar and key in replaced_packed:
+                continue
+            if owner is None:
+                raise ValueError(f"unexplained source tensor {key} in {file}")
+            if not is_sidecar:
+                expected_model.add(key)
     for leaf, (_, header, _) in entries.items():
-        expected[False].update(f"{leaf}.{name}" for name in header)
+        expected_model.update(f"{leaf}.{name}" for name in header)
     params = sum(leaves[leaf]["in_f"] * leaves[leaf]["out_f"] for leaf in entries)
     disk = sum(end - begin for _, header, _ in entries.values() for begin, end in (h["data_offsets"] for h in header.values()))
     bits = 8 * (disk - MUL1_MARKER_BYTES * len(entries)) / params
@@ -235,12 +317,13 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
         backend.compile(args, pool, {leaf: key for leaf, (key, _, _) in entries.items()},
                         mtp_model=mtp_model, vision_model=vision_model)
         headers, markers, starts, _ = read_checkpoint_headers(raw)
-        for sidecar, want in expected.items():
-            got = {k for file, shard in headers.items() if (file == SIDECAR) == sidecar for k in shard["tensors"]}
-            if got != want:
-                raise RuntimeError(f"EXL3 compile emitted a different tensor set: missing {sorted(want - got)[:5]}, "
-                                   f"unexpected {sorted(got - want)[:5]}")
-        model_files = sorted(set(headers) - {SIDECAR})
+        if SIDECAR in headers:
+            raise RuntimeError(f"EXL3 compile backend must not emit {SIDECAR} directly")
+        got_model = {k for shard in headers.values() for k in shard["tensors"]}
+        if got_model != expected_model:
+            raise RuntimeError(f"EXL3 compile emitted a different tensor set: missing {sorted(expected_model - got_model)[:5]}, "
+                               f"unexpected {sorted(got_model - expected_model)[:5]}")
+        model_files = sorted(headers)
         weight_map = {k: file for file in model_files for k in headers[file]["tensors"]}
         if os.path.lexists(raw / INDEX) and json.loads(_read_regular(raw / INDEX)).get("weight_map") != weight_map:
             raise RuntimeError("EXL3 compile index differs from the emitted shards")
@@ -249,10 +332,19 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
             start = starts[name]
             parts = {k: (h, (str(raw / name), start + h["data_offsets"][0], start + h["data_offsets"][1]))
                      for k, h in shard["tensors"].items()}
-            metadata = dict(shard.get("__metadata__") or {}) | ({"source": ""} if name == SIDECAR else {})
-            payload, header, length, files[name] = write_aligned_shard(release / name, parts, metadata=metadata)
+            payload, header, length, files[name] = write_aligned_shard(
+                release / name, parts, metadata=shard.get("__metadata__"))
             shards[name] = dict(header_len=length, data_size=payload, __metadata__=header.pop("__metadata__"),
                                 tensors=header)
+        if sidecar_src is not None:
+            start = src_starts[SIDECAR]
+            parts = {k: (h, (str(source_dir / SIDECAR), start + h["data_offsets"][0], start + h["data_offsets"][1]))
+                     for k, h in sidecar_src["tensors"].items()}
+            metadata = dict(sidecar_src.get("__metadata__") or {}) | {"source": ""}
+            payload, header, length, files[SIDECAR] = write_aligned_shard(release / SIDECAR, parts, metadata=metadata)
+            shards[SIDECAR] = dict(header_len=length, data_size=payload, __metadata__=header.pop("__metadata__"),
+                                   tensors=header)
+            markers |= {k: v for k, v in src_markers.items() if k in sidecar_keys}
         sizes = {k: h["data_offsets"][1] - h["data_offsets"][0] for shard in shards.values() for k, h in shard["tensors"].items()}
         storage = {leaf: {"stored_tensors": {}} for leaf in leaves}
         for shard in shards.values():
@@ -278,7 +370,7 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
         required = sorted(derive_required_must_understand(storage, rotation_defaults=summary.get("rotation_defaults"),
                                                           tensor_keys=sizes, gated=arch_info.get("gated", True)))
         summary.update(must_understand=required, compat_profile=COMPAT_EXTENDED if required else COMPAT_STRICT)
-        cfg.pop("quantization_config", None)
+        cfg = _strip_provenance(cfg)
         if separate:
             scopes = (cfg, cfg["text_config"]) if isinstance(cfg.get("text_config"), dict) else (cfg,)
             for scope in scopes:
@@ -325,9 +417,10 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
 class _Exllamav3Backend:
     """exllamav3 ``compile_model`` over the source checkpoint, with each allocated unit served from the pool."""
 
-    def __init__(self, version, sizes=None):
+    def __init__(self, version, sizes=None, hidden_keys=frozenset()):
         self.version = version
         self.sizes = sizes
+        self.hidden_keys = frozenset(hidden_keys)
 
     def compile(self, args, pool, keys, *, mtp_model, vision_model):
         from exllamav3 import Config, Model, Tokenizer
@@ -336,7 +429,7 @@ class _Exllamav3Backend:
         if mtp_model or vision_model:
             raise ValueError("the default EXL3 compile backend compiles the text model only")
         config = Config.from_directory(args["in_dir"])
-        config.stc = _pool_collection(config.stc, Exl3Reader(pool), keys, self.sizes)
+        config.stc = _pool_collection(config.stc, Exl3Reader(pool), keys, self.sizes, self.hidden_keys)
         model = Model.from_config(config)
         # quant_config.py:39 raises KeyError on .trellis_ext; compile_checkpoint writes that file itself.
         with _QCFG_HOOK:
@@ -347,11 +440,12 @@ class _Exllamav3Backend:
                 upstream.create_quantization_config_json = original
 
 
-def _pool_collection(main, reader, keys, sizes=None):
+def _pool_collection(main, reader, keys, sizes=None, hidden_keys=frozenset()):
     """Overlay pool tensors on ``main``. Upstream ``get_tensor_sizes`` and ``get_tensors`` enumerate ``main`` only
     (safetensors.py:1160-1171, 1224-1235), so all lookup methods answer replaced units from the pool and hide theirs."""
     from exllamav3.loader.safetensors import VariantSafetensorsCollection, convert_dtype
 
+    hidden = frozenset(hidden_keys)
     headers, pool_keys = {}, {}
     for unit, key in keys.items():
         found = reader.tensor_header(key, size=None if sizes is None else sizes.get(unit))
@@ -361,6 +455,9 @@ def _pool_collection(main, reader, keys, sizes=None):
         for name, record in found[1].items():
             begin, end = record["data_offsets"]
             pool_keys[f"{unit}.{name}"] = (unit, name, record["dtype"], record["shape"], end - begin)
+
+    def _is_hidden(key):
+        return key in hidden or _owning_leaf(key, keys) is not None
 
     def _load(unit):
         found = reader.read_tensors(keys[unit], size=None if sizes is None else sizes.get(unit))
@@ -372,12 +469,12 @@ def _pool_collection(main, reader, keys, sizes=None):
         def _split(self, prefix):
             units = [u for u in keys if u == prefix or u.startswith(prefix + ".")]
             return units, [k for k in self.main.tensor_file_map
-                           if (k == prefix or k.startswith(prefix + ".")) and _owning_leaf(k, keys) is None]
+                           if (k == prefix or k.startswith(prefix + ".")) and not _is_hidden(k)]
 
         def has_tensor(self, key):
             if key in pool_keys:
                 return True
-            return False if _owning_leaf(key, keys) is not None else super().has_tensor(key)
+            return False if _is_hidden(key) else super().has_tensor(key)
 
         def has_tensor_group(self, key, subkeys):
             if isinstance(key, list):
@@ -391,10 +488,10 @@ def _pool_collection(main, reader, keys, sizes=None):
         def get_tensor_size(self, key, optional=False):
             if key in pool_keys:
                 return pool_keys[key][4]
-            if _owning_leaf(key, keys) is not None:
+            if _is_hidden(key):
                 if optional:
                     return 0
-                raise ValueError(f"Required tensor {key} was replaced by the EXL3 pool")
+                raise ValueError(f"Required tensor {key} was hidden or replaced by the EXL3 pool")
             return super().get_tensor_size(key, optional)
 
         def get_tensor_sizes(self, prefix):
@@ -407,10 +504,10 @@ def _pool_collection(main, reader, keys, sizes=None):
                 unit, name, *_ = pool_keys[key]
                 tensor = _load(unit)[name]
                 return tensor if device is None else tensor.to(device)
-            if _owning_leaf(key, keys) is not None:
+            if _is_hidden(key):
                 if optional:
                     return None
-                raise ValueError(f"Required tensor {key} was replaced by the EXL3 pool")
+                raise ValueError(f"Required tensor {key} was hidden or replaced by the EXL3 pool")
             return super().get_tensor(key, device, optional, allow_bf16, *args, **kwargs)
 
         def get_tensors(self, prefix, device=None, allow_bf16=False):
@@ -423,7 +520,7 @@ def _pool_collection(main, reader, keys, sizes=None):
         def list_tensors(self, prefix, only_serializable=False):
             clean = prefix.rstrip(".")
             out = {k: v for k, v in super().list_tensors(clean, only_serializable=only_serializable).items()
-                   if _owning_leaf(k, keys) is None}
+                   if not _is_hidden(k)}
             for full, (_, _, dtype, shape, n_bytes) in pool_keys.items():
                 if full == clean or full.startswith(clean + "."):
                     torch_dtype, _, _ = convert_dtype(dtype)

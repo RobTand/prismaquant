@@ -284,6 +284,14 @@ def _ple_shapes(leaf, spec, shard):
 def _leaf_shapes(leaf, meta, spec, shards, markers, errors, defaults):
     fmt = meta.get("quant_format")
     entries = {key.removeprefix(leaf + "."): value for key, value in meta["stored_tensors"].items()}
+    if fmt is None and spec.get("kind") == "tensor":
+        shape = spec["shape"]
+        _wire_ok(type(shape) is list, f"{leaf} shape")
+        _wire_dims(*shape)
+        dtype = spec.get("dtype")
+        tag = None if dtype is None else TORCH_TO_WIRE_DTYPE.get(dtype, dtype)
+        _wire_ok(tag is None or tag in _WIDTH, f"{leaf} dtype")
+        return {"": (tag, shape)}
     if fmt is None and spec.get("kind") == "ple":
         return _ple_shapes(leaf, spec, shards[_SIDECAR])
     if fmt is None and spec.get("kind") == "embed_tokens":
@@ -415,9 +423,9 @@ def validate_strict_exllamav3_1_7(cfg, qcfg, shard_headers, marker_bytes_map, ar
             spec = expected[leaf]
             shapes = _leaf_shapes(leaf, meta, spec, shard_headers, marker_bytes_map, errors, defaults)
             stored = meta["stored_tensors"]
-            _wire_ok(stored.keys() == {f"{leaf}.{s}" for s in shapes}, f"{leaf} suffixes")
+            _wire_ok(stored.keys() == {f"{leaf}.{s}" if s else leaf for s in shapes}, f"{leaf} suffixes")
             for suffix, (tag, dims) in shapes.items():
-                key = f"{leaf}.{suffix}"
+                key = f"{leaf}.{suffix}" if suffix else leaf
                 dtype, shape, count = tensors.pop(key)
                 desc = stored[key]
                 _wire_dims(*desc["shape"], desc["n_bytes"])

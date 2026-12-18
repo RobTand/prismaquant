@@ -382,9 +382,16 @@ def main(argv=None):
         if container_stage():
             lane = os.environ.get(PACT_LANE_ENV, "tessera")
             require(lane in PACT_LANES, f"invalid container pact_lane {lane!r}")
-            plan = read_pin(base, spec["plan_inputs"]) if "plan_inputs" in spec else {"lane": lane} | spec
-            plan_lane = "exl3" if plan.get("lane", "tessera") == "exl3" else "tessera"
-            require(plan_lane == lane, f"container pact_lane {lane!r} differs from plan lane {plan_lane!r}")
+            if "lane" in spec:
+                spec_lane = spec["lane"]
+                require(type(spec_lane) is str and spec_lane in PACT_LANES, f"invalid spec lane {spec_lane!r}")
+                require(spec_lane == lane, f"container pact_lane {lane!r} differs from spec lane {spec_lane!r}")
+            if "plan_inputs" in spec:
+                plan = read_pin(base, spec["plan_inputs"])
+                require(isinstance(plan, dict), "plan_inputs must be a JSON object")
+                plan_lane = plan.get("lane", "tessera")
+                require(type(plan_lane) is str and plan_lane in PACT_LANES, f"invalid plan lane {plan_lane!r}")
+                require(plan_lane == lane, f"container pact_lane {lane!r} differs from plan lane {plan_lane!r}")
         if args.stage in PACT_HOST_STAGES and not container_stage():
             _require_pinned_producer(args.stage)
         with _staging_dir(output.parent, f".{output.name}-") as tmp, _stage_scratch(
