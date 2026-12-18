@@ -13,7 +13,7 @@ from safetensors.torch import save_file
 from prismaquant import exl3_eval as ev, pact_campaign_gold as gold
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from prismaquant.exl3_cache import CacheKey, Exl3Cache
-from prismaquant.exl3_spec import MUL1_MULTIPLIER
+from prismaquant.exl3_spec import MUL1_MULTIPLIER, exl3_linear_bytes
 from prismaquant.shipcard_slots import _replay_byte_match, parse_uniform_control_block, ship_slot
 
 LAYER = "model.layers.0.mlp.gate_proj"
@@ -116,8 +116,13 @@ class Gather:
 
 class Fake:
     def __init__(self, tmp):
-        self.cache = NS(cache={})
-        self.cache.drop_all = self.cache.cache.clear
+        self.cache = NS(cache={}, gen=0)
+
+        def drop_all():
+            self.cache.cache.clear()
+            self.cache.gen += 1
+
+        self.cache.drop_all = drop_all
         self.allocs = {1: (256, 512)}
         self.main = Collection(tmp)
         dtypes = {torch.int16: "I16", torch.int32: "I32", torch.half: "F16"}
@@ -129,6 +134,7 @@ class Fake:
                 self.main.file_headers[name][key] = dict(data_offsets=[0, t.nbytes], shape=list(t.shape), dtype=dtypes[t.dtype])
         self.cfg = NS(stc=self.main)
         self.rt = NS(config=lambda _: self.cfg, model=lambda cfg: self, cuda=self, cache=self.cache, version="1.7.4",
+                     extension_sha256="6" * 64, expandable_segments=True, allocator_conf="",
                      collection=Collection, variant=Variant, prefill=0,
                      snapshot=lambda *a, **kw: nullcontext(dict(SNAP, check_unchanged=lambda: [])))
         self.extra, self.unloaded = False, False
@@ -211,6 +217,39 @@ def test_stage4(arm, tmp_path):
     assert result["metrics"]["kl_mean"] == m["all_token_kl_mean"] and result["metrics"]["n_positions"] == 34
     assert not ship_slot("gold.kl").replay(result, checkpoint_snapshot=SNAP)
     assert not any(k == "exllamav3" or k.startswith("exllamav3.") for k in sys.modules)
+
+
+def test_reused_process_cache_gen_refused(arm):
+    ev.exl3_eval(**arm)
+    assert arm["backend"].cache.gen == 1
+    with pytest.raises(ValueError, match="fresh EXL3 process"):
+        ev.exl3_eval(**arm)
+
+
+def test_allocator_identity_and_fingerprint(arm):
+    cuda_torch = NS(version=NS(hip=None))
+    hip_torch = NS(version=NS(hip="7.0"))
+    assert ev._allocator_identity(cuda_torch, {}, platform="linux") == (True, "")
+    assert ev._allocator_identity(cuda_torch, {"EXL3_EXPANDABLE_SEGMENTS": "0"}, platform="linux") == (
+        False, "EXL3_EXPANDABLE_SEGMENTS=0")
+    assert ev._allocator_identity(cuda_torch, {"PYTORCH_CUDA_ALLOC_CONF": ""}, platform="linux") == (
+        False, "PYTORCH_CUDA_ALLOC_CONF=")
+    assert ev._allocator_identity(
+        cuda_torch, {"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:512,expandable_segments:True"}, platform="linux"
+    ) == (True, "PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:512,expandable_segments:True")
+    assert ev._allocator_identity(hip_torch, {}, platform="linux") == (False, "")
+    assert ev._allocator_identity(hip_torch, {"EXL3_EXPANDABLE_SEGMENTS": "1"}, platform="linux") == (
+        True, "EXL3_EXPANDABLE_SEGMENTS=1")
+    assert ev._allocator_identity(
+        hip_torch, {"EXL3_EXPANDABLE_SEGMENTS": "1", "PYTORCH_HIP_ALLOC_CONF": "expandable_segments:False"},
+        platform="linux") == (False, "EXL3_EXPANDABLE_SEGMENTS=1;PYTORCH_HIP_ALLOC_CONF=expandable_segments:False")
+    assert ev._allocator_identity(cuda_torch, {}, platform="win32") == (False, "")
+    base = ev.exl3_eval(**arm)
+    for field, value in (("expandable_segments", False), ("allocator_conf", "PYTORCH_CUDA_ALLOC_CONF="),
+                         ("extension_sha256", "7" * 64)):
+        arm["backend"].cache.gen = 0
+        setattr(arm["backend"], field, value)
+        assert ev.exl3_eval(**arm)["serve_fingerprint"] != base["serve_fingerprint"]
 
 
 @pytest.mark.parametrize("tied", [False, True])
@@ -324,6 +363,8 @@ def test_corruption(arm, tmp_path):
         card(dict(e, load_arena=0), tmp_path, digest=codec.sha256(e))
     with pytest.raises(ValueError):
         card(dict(e, int8_prefill=1), tmp_path)
+    with pytest.raises(ValueError, match="wrong EXL3 evidence"):
+        card(dict(e, git_commit="7" * 40), tmp_path)
     with pytest.raises(ValueError):
         card(dict(e, metrics=dict(e["metrics"], kl_max=-1)), tmp_path)
 
@@ -345,24 +386,46 @@ def test_gate_and_control(arm):
     nested, match, error = parse_uniform_control_block(block)
     assert not error and nested["q256"] == 512 and match["varying_params"] == 16384
     assert _replay_byte_match("uniform_control", match) == ([], True)
+    assert "matched_within_0p1pct" not in block
     assert block["bytes_ok"] and block["verdict"]["candidate"] == e["metrics"]["all_token_kl_mean"]
     assert not block["verdict"]["beat_control"] and block["verdict"]["candidate_over_control"] == 1
     bigger = dict(control, assignment={LAYER: 3}, body_bytes=e["body_bytes"] + 2048)
     unmatched = ev.uniform_control(e, bigger)
     assert unmatched["bytes_ok"] and not unmatched["control"]["match"]["byte_matched"]
     assert not _replay_byte_match("uniform_control", unmatched["control"]["match"])[1]
+    worse_ctrl = dict(control, metrics=dict(control["metrics"], kl_mean=1.0, kl_max=1.5, all_token_kl_mean=1.0,
+                                            kl_per_sample=[0.0, 1.5], prompt_kl_mean=1.0))
+    big = "model.layers.0.mlp.up_proj"
+    big_bytes = exl3_linear_bytes(4096, 4096, 2).disk_bytes
+    big_shapes = e["body_shapes"] | {big: [4096, 4096, False]}
+    ctrl_body = e["body_bytes"] + big_bytes
+    cand_body = ctrl_body + 2048
+    ctrl_rec = dict(e["resident_reconciliation"], disk_tensor_bytes=cand_body + 1, predicted_whole_model_bytes=cand_body + 1)
+    worse_ctrl = dict(worse_ctrl, assignment={LAYER: 2, big: 2}, body_shapes=big_shapes, body_bytes=ctrl_body,
+                      resident_reconciliation=ctrl_rec)
+    larger_cand = dict(e, assignment={LAYER: 3, big: 2}, body_shapes=big_shapes, body_bytes=cand_body,
+                       resident_reconciliation=ctrl_rec)
+    overshoot = ev.uniform_control(larger_cand, worse_ctrl)
+    assert overshoot["control"]["match"]["byte_matched"] and not overshoot["bytes_ok"]
+    assert overshoot["verdict"]["candidate"] < overshoot["verdict"]["control"] and not overshoot["verdict"]["beat_control"]
     with pytest.raises(ValueError):
         ev.uniform_control(e, e)
     with pytest.raises(ValueError):
         ev.uniform_control(e, dict(control, assignment={LAYER: 2, "x": 3}))
+    with pytest.raises(TypeError):
+        ev.size_gate(1000, 1000)
     with pytest.raises(ValueError):
-        ev.size_gate(True, 1)
-    assert ev.size_gate(1472627696, 1480082416) == dict(delta_bytes=-7454720, bytes_ok=True, matched_within_0p1pct=False)
-    assert not ev.size_gate(1252672496, 1252508656)["bytes_ok"]
-    assert ev.size_gate(1000, 1000)["bytes_ok"] and ev.size_gate(999, 1000)["matched_within_0p1pct"]
-    assert not ev.size_gate(1001, 1000)["bytes_ok"]
+        ev.size_gate(1000, 1000, require_match=0)
+    with pytest.raises(ValueError):
+        ev.size_gate(True, 1, require_match=False)
+    assert ev.size_gate(1472627696, 1480082416, require_match=False) == dict(
+        delta_bytes=-7454720, bytes_ok=True, matched_within_0p1pct=False)
+    assert not ev.size_gate(1252672496, 1252508656, require_match=False)["bytes_ok"]
+    assert ev.size_gate(1000, 1000, require_match=False)["bytes_ok"]
+    assert ev.size_gate(999, 1000, require_match=True)["matched_within_0p1pct"]
+    assert not ev.size_gate(1001, 1000, require_match=False)["bytes_ok"]
     assert not ev.size_gate(998, 1000, require_match=True)["bytes_ok"]
-    assert ev.size_gate(998, 1000)["bytes_ok"]
+    assert ev.size_gate(998, 1000, require_match=False)["bytes_ok"]
 
 
 def test_real_pin(arm, tmp_path):
@@ -421,9 +484,11 @@ def test_malformed_evidence(arm, tmp_path):
     r = e["resident_reconciliation"]
     with pytest.raises(ValueError):
         card(dict(e, resident_reconciliation=dict(r, unowned_blocks=False)), tmp_path)
+    arm["backend"].cache.gen = 0
     arm["backend"].prefill = 1
     with pytest.raises(ValueError):
         card(ev.exl3_eval(**arm), tmp_path)
+    arm["backend"].cache.gen = 0
     arm["backend"].config(None).tie_word_embeddings = True
     with pytest.raises(ValueError, match="tied head"):
         ev.exl3_eval(**arm)
@@ -452,7 +517,8 @@ def test_strict_evidence_types(arm, tmp_path):
     e = ev.exl3_eval(**arm)
     r, m = e["resident_reconciliation"], e["metrics"]
     for field, value in (("git_commit", " "), ("model", ""), ("variant", 0), ("spec_decode_detected", 0),
-                         ("load_arena", True), ("int8_prefill", False), ("teacher_dtype", "float16"),
+                         ("load_arena", True), ("expandable_segments", 1), ("allocator_conf", None),
+                         ("extension_sha256", "not-hex"), ("int8_prefill", False), ("teacher_dtype", "float16"),
                          ("exllamav3_version", "1.7.5"), ("head_bits", 4.5), ("assignment", {LAYER: 2.0})):
         bad = dict(e, **{field: value})
         bad["serve_fingerprint"] = codec.sha256({k: bad[k] for k in ev.SCOPE})
@@ -478,6 +544,7 @@ def test_strict_evidence_types(arm, tmp_path):
 
 def test_arena_identity(arm):
     e = ev.exl3_eval(**arm)
+    arm["backend"].cache.gen = 0
     arm["backend"].config(None).stc.arena_enable = False
     other = ev.exl3_eval(**arm)
     assert other["load_arena"] == 0 and other["serve_fingerprint"] != e["serve_fingerprint"]

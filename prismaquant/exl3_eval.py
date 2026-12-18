@@ -2,15 +2,19 @@
 from collections import Counter
 from contextlib import ExitStack
 from math import fsum, isclose, isfinite
+import os
 from pathlib import Path
 import re
+import sys
 from types import SimpleNamespace
-from unittest.mock import patch
 
 SCHEMA = "exl3.serve_evidence.v1"
 EXPECTED_EXLLAMAV3_VERSION = "1.7.4"
-SCOPE = ("exllamav3_version", "load_arena", "int8_prefill", "gate_ids_sha256", "teacher_logits_sha256",
-         "teacher_dtype", "source_sha256", "git_commit", "variant", "head_bits", "spec_decode_detected")
+SCOPE = ("exllamav3_version", "extension_sha256", "load_arena", "expandable_segments", "allocator_conf",
+         "int8_prefill", "gate_ids_sha256", "teacher_logits_sha256", "teacher_dtype", "source_sha256",
+         "git_commit", "variant", "head_bits", "spec_decode_detected")
+_ALLOC_ENV_KEYS = ("EXL3_EXPANDABLE_SEGMENTS", "PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF",
+                   "PYTORCH_HIP_ALLOC_CONF")
 
 
 def dense_retained_cache_bytes(hidden_size, intermediate_size, q_dim):
@@ -25,25 +29,64 @@ def dense_retained_cache_bytes(hidden_size, intermediate_size, q_dim):
     return 134 * hidden_size + 260 * intermediate_size + 4 * q_dim
 
 
+def _allocator_identity(torch_mod, environ=None, *, platform=None):
+    """Mirror exllamav3.__init__._default_allocator_settings and capture allocator env strings."""
+    env = os.environ if environ is None else environ
+    plat = sys.platform if platform is None else platform
+    is_hip = bool(getattr(getattr(torch_mod, "version", None), "hip", None))
+    conf = ";".join(f"{k}={env[k]}" for k in _ALLOC_ENV_KEYS if k in env)
+    if "PYTORCH_CUDA_ALLOC_CONF" in env:
+        raw = env["PYTORCH_CUDA_ALLOC_CONF"]
+    elif is_hip and ("PYTORCH_HIP_ALLOC_CONF" in env or "PYTORCH_ALLOC_CONF" in env):
+        raw = env["PYTORCH_HIP_ALLOC_CONF"] if "PYTORCH_HIP_ALLOC_CONF" in env else env["PYTORCH_ALLOC_CONF"]
+    else:
+        raw = None
+    if raw is not None:
+        expandable = False
+        for item in raw.split(","):
+            key, sep, val = item.partition(":")
+            if sep and key.strip() == "expandable_segments":
+                expandable = val.strip().lower() == "true"
+    elif plat == "win32":
+        expandable = False
+    elif is_hip:
+        expandable = env.get("EXL3_EXPANDABLE_SEGMENTS") == "1"
+    else:
+        expandable = env.get("EXL3_EXPANDABLE_SEGMENTS", "1") != "0"
+    return expandable, conf
+
+
 def _exl3_runtime():
     """Set EXL3_INT8_PREFILL=0 and EXL3_LOAD_ARENA in a fresh process before importing exllamav3.
     backend.py:47 and blocksparse_mlp.cpp:795 cache the prefill setting.
     """
     from exllamav3 import Config, Model
+    from exllamav3.ext import exllamav3_ext
     from exllamav3.loader.safetensors import SafetensorsCollection, VariantSafetensorsCollection
     from exllamav3.modules.quant.exl3 import int8_prefill_mode
     from exllamav3.util.tensor import g_tensor_cache
     from exllamav3.version import __version__
+    from prismaquant.digests import file_sha256hex
     from prismaquant.shipcard import open_checkpoint_snapshot
-    from torch import cuda
+    import torch
 
+    ext_file = getattr(exllamav3_ext, "__file__", None)
+    if not ext_file:
+        raise ValueError("exllamav3_ext has no backing shared library path")
+    expandable, allocator_conf = _allocator_identity(torch)
     return SimpleNamespace(config=Config.from_directory, model=Model.from_config, collection=SafetensorsCollection,
-                           variant=VariantSafetensorsCollection, cache=g_tensor_cache, cuda=cuda,
-                           version=__version__, prefill=int8_prefill_mode, snapshot=open_checkpoint_snapshot)
+                           variant=VariantSafetensorsCollection, cache=g_tensor_cache, cuda=torch.cuda,
+                           version=__version__, extension_sha256=file_sha256hex(Path(ext_file)),
+                           expandable_segments=expandable, allocator_conf=allocator_conf,
+                           prefill=int8_prefill_mode, snapshot=open_checkpoint_snapshot)
 
 
 def _overlay(cfg, runtime, pool, allocation, source):
-    """Index strict pool spans under their full names. Share one arena across all chosen units."""
+    """Index strict pool spans under their full names. Share one arena across all chosen units.
+
+    Screening only: requires an immutable pool because exllamav3 reopens selected files by path, and upstream
+    VariantSafetensorsCollection.get_tensor_sizes enumerates only the base collection (single-device load only).
+    """
     from prismaquant.exl3_compile import _PACKED_EXPERT
     from prismaquant.exl3_pool import CacheKey, Exl3Reader
     from prismaquant.pact_campaign_io import require
@@ -116,11 +159,13 @@ def _load_and_reconcile(model, runtime, before, disk, predicted, *, max_output_s
             remember(tensor, "cache")
         drop()
 
-    require(not cache.cache, "use a fresh EXL3 process")
+    gen = getattr(cache, "gen", None)
+    require(type(gen) is int and gen == 0 and not cache.cache, "use a fresh EXL3 process")
+    cache.drop_all = capture
     try:
-        with patch.object(cache, "drop_all", capture):
-            model.load(device="cuda:0", max_output_size=max_output_size, max_output_factor=max_output_factor)
+        model.load(device="cuda:0", max_output_size=max_output_size, max_output_factor=max_output_factor)
     finally:
+        cache.drop_all = drop
         if cache.cache:
             drop()
     allocated, blocks = _cuda_allocation_snapshot(runtime.cuda)
@@ -243,7 +288,9 @@ def exl3_eval(directory, *, base, spec, scope, plan, git_commit, pool=None, back
         rec = _load(model, rt, before, sum(sizes.values()), plan["bytes"]["whole_model_tensor_bytes"],
                     max_output_size=max_output_size, max_output_factor=max_output_factor)
         metrics, dtype = _score(model, Path(base), spec, scope, plan)
-        identity = dict(exllamav3_version=rt.version, load_arena=int(main.arena_enable), int8_prefill=rt.prefill,
+        identity = dict(exllamav3_version=rt.version, extension_sha256=rt.extension_sha256,
+                        load_arena=int(main.arena_enable), expandable_segments=rt.expandable_segments,
+                        allocator_conf=rt.allocator_conf, int8_prefill=rt.prefill,
                         gate_ids_sha256=spec["gate_ids"]["sha256"], teacher_logits_sha256=spec["teacher_logits"]["sha256"],
                         source_sha256=scope.checkpoint_sha256, git_commit=git_commit, variant=pool is not None,
                         teacher_dtype=dtype, head_bits=rates["lm_head"], spec_decode_detected=False)
@@ -262,16 +309,21 @@ def stock_u(model, body, bpw, *, strategy=None):
     return {k: rates[k] for k in body}
 
 
-def size_gate(candidate, baseline, *, require_match=False):
+def size_gate(candidate, baseline, *, require_match):
     if any(type(n) is not int or n <= 0 for n in (candidate, baseline)):
         raise ValueError("invalid body byte count")
+    if type(require_match) is not bool:
+        raise ValueError("require_match must be a bool")
     delta = candidate - baseline
     matched = abs(delta) * 1000 <= baseline
     return dict(delta_bytes=delta, bytes_ok=delta <= 0 and (matched or not require_match), matched_within_0p1pct=matched)
 
 
 def uniform_control(candidate, control):
-    """Compare two release records. Only a byte match qualifies for the uniform-control slot."""
+    """Compare two release records. Only a byte match qualifies for the uniform-control slot.
+
+    ``verdict["beat_control"]`` requires both strictly lower KL and ``bytes_ok`` (``delta_bytes <= 0``).
+    """
     from prismaquant.exl3_spec import rate_to_q256
     from prismaquant.pact_campaign_io import require
     from prismaquant.shipcard_slots import compute_kl_ratio
@@ -282,14 +334,16 @@ def uniform_control(candidate, control):
             candidate["body_shapes"] == control["body_shapes"] and len(set(control["assignment"].values())) == 1 and
             candidate["weight_content_sha256"] != control["weight_content_sha256"], "wrong uniform control")
     a, b = candidate["body_bytes"], control["body_bytes"]
+    gate = size_gate(a, b, require_match=False)
     match = dict(candidate_bits=8 * a, control_bits=8 * b,
                  varying_params=sum(i * o for i, o, _ in control["body_shapes"].values()),
                  max_relative_slack=[1, 1000], byte_matched=abs(a - b) * 1000 <= a, slack_bits=8 * (b - a))
     x, y = (arm["metrics"]["all_token_kl_mean"] for arm in (candidate, control))
     ratio, status, beat = compute_kl_ratio(x, y)
-    return dict(schema="exl3.uniform_control.v1", **size_gate(a, b),
+    return dict(schema="exl3.uniform_control.v1", delta_bytes=gate["delta_bytes"], bytes_ok=gate["bytes_ok"],
                 control=dict(grid="mul1", q256=rate_to_q256(next(iter(control["assignment"].values()))), match=match),
-                verdict=dict(measured=True, metric="kl_vs_bf16", candidate=x, control=y, beat_control=beat,
+                verdict=dict(measured=True, metric="kl_vs_bf16", candidate=x, control=y,
+                             beat_control=bool(beat and gate["bytes_ok"]),
                              candidate_over_control=ratio, candidate_over_control_status=status))
 
 
@@ -302,11 +356,12 @@ def _validate_exl3_evidence(e):
         require(e["schema"] == SCHEMA and e["variant"] is False and e["spec_decode_detected"] is False and
                 all(type(e[k]) is str and e[k].strip() for k in ("git_commit", "model")) and
                 type(e["load_arena"]) is int and e["load_arena"] in (0, 1) and
+                type(e["expandable_segments"]) is bool and type(e["allocator_conf"]) is str and
                 type(e["int8_prefill"]) is int and e["int8_prefill"] == 0 and e["teacher_dtype"] == "bfloat16" and
                 e["exllamav3_version"] == EXPECTED_EXLLAMAV3_VERSION and
                 e["serve_fingerprint"] == codec.sha256({k: e[k] for k in SCOPE}) and
-                all(is_sha256hex(e[k]) for k in ("weight_content_sha256", "model_sha", "gate_ids_sha256",
-                                                 "teacher_logits_sha256", "source_sha256")), "wrong EXL3 evidence")
+                all(is_sha256hex(e[k]) for k in ("extension_sha256", "weight_content_sha256", "model_sha",
+                                                 "gate_ids_sha256", "teacher_logits_sha256", "source_sha256")), "wrong EXL3 evidence")
         validate_exl3_rate(e["head_bits"])
         rates, shapes = e["assignment"], e["body_shapes"]
         require(isinstance(rates, dict) and rates and "lm_head" not in rates and isinstance(shapes, dict)
