@@ -35648,6 +35648,15 @@ pool key. `tools/flux/exl3/Containerfile.spark` and
 `tools/flux/exl3/Containerfile.celestia` install a hash-checked exllamav3 wheel
 on a base image pinned by digest.
 
+PR 5 adds Stage 4 in `prismaquant/exl3_eval.py:1`. `exl3_eval` scores a verified
+checkpoint or a zero-copy pool overlay with `VariantSafetensorsCollection`.
+It records FP64 forward KL and live CUDA storage in `exl3.serve_evidence.v1`.
+It counts shared buffers before `g_tensor_cache.drop_all` and requires a 0 B
+difference from the allocation delta. The eight dense buffers use
+`134H + 260M + 4Q` bytes for distinct hidden, intermediate and query widths.
+`size_gate` caps body bytes, `uniform_control` checks a fixed-rate baseline,
+and `validate_shipcard` replays only compiled evidence for `gold.kl`.
+
 Three artifact containers, one allocator (a fourth, the Gridbook codebook lane,
 was retired 2026-09-02 — §9.2). `EXPORT_CONTAINER` picks the lane (§3.3) and
 constrains the whole run: the GGUF lane hard-gates `PRODUCTION_CACHE=0` and a matching

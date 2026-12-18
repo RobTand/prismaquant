@@ -58,7 +58,7 @@ def _cache_entry_bytes(fd, offset, size):
     return b"".join(chunks)
 
 
-def _check_exl3_header(header, rate, shape=None):
+def check_exl3_header(header, rate, shape=None):
     from .exl3_spec import EXTENDED_HALF_RATES, PAD_TO, exl3_linear_bytes
 
     names = set(header)
@@ -104,7 +104,7 @@ def _safetensors_metadata(read, size, key, where, shape=None):
             raise ValueError("schema or key")
         if meta["key"] != key.text():
             return None
-        _check_exl3_header(header, key.rate, shape)
+        check_exl3_header(header, key.rate, shape)
         return meta, header
     except (KeyError, IndexError, TypeError, ValueError, AttributeError) as error:
         raise ValueError(f"corrupt EXL3 cache entry: {error}") from error
@@ -155,7 +155,7 @@ def decode_linear_tensors(tensors, in_features, out_features, rate, *, dtype=Non
     if not all(isinstance(t, torch.Tensor) for t in tensors.values()):
         raise ValueError("invalid EXL3 tensor")
     header = {k: dict(dtype=TORCH_TO_WIRE_DTYPE.get(str(t.dtype)), shape=list(t.shape)) for k, t in tensors.items()}
-    _check_exl3_header(header, rate, (out_features, in_features))
+    check_exl3_header(header, rate, (out_features, in_features))
     if tensors["mul1"].item() & 0xffffffff != MUL1_MULTIPLIER:
         raise ValueError("invalid EXL3 mul1 marker")
     target = exl3_device(tensors["trellis"].device if device is None else device)
