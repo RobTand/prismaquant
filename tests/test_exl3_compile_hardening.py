@@ -551,3 +551,177 @@ def test_compressor_object_api(monkeypatch):
     monkeypatch.setitem(sys.modules, "compression", None)
     monkeypatch.setitem(sys.modules, "zstandard", Namespace(ZstdCompressor=Compressor))
     assert wire.compress_exl3_sidecar(b"data", "zstd") == b"framedata"
+
+
+def _nested_cfg():
+    return dict(
+        architectures=[],
+        model_type="generic",
+        aux_config={"width": 4},
+        text_config={
+            "width": 128,
+            "hidden_size": 128,
+            "vocab_size": 32,
+            "model_type": "generic_text",
+            "aux_head": True,
+            "aux_num_hidden_layers": 2,
+            "a": {"c": 1, "keep": 2},
+            "a-b": 3,
+            "ab": 4,
+            "sibling": {"nested": [1, 2]},
+        },
+        untouched={"flag": False},
+    )
+
+
+def test_nested_config_keys_and_overrides_in_compile(auxiliary):
+    src, out = auxiliary["source_dir"], auxiliary["output_dir"]
+    (src / CONFIG).write_text(json.dumps(_nested_cfg()))
+    nested_override = {"enabled": False}
+    selection = dict(
+        mode="text",
+        excluded_groups={
+            "aux": dict(
+                keys=["extra"],
+                prefixes=["aux"],
+                config_keys=["aux_config", "text_config.aux_head", "text_config.aux_num_hidden_layers",
+                             "text_config.a.c", "text_config.ab"],
+                asset_files=["aux.json"],
+            ),
+        },
+        config_overrides={
+            "language_model_only": True,
+            "text_config.aux_state": nested_override,
+            "text_config.width": 64,
+        },
+    )
+    snapshot = deepcopy(selection)
+    receipt = xc.compile_checkpoint(**auxiliary, component_selection=selection)
+    nested_override["enabled"] = True
+    assert selection["excluded_groups"] == snapshot["excluded_groups"]
+    cfg = json.loads((out / CONFIG).read_bytes())
+    assert cfg["language_model_only"] is True
+    assert "aux_config" not in cfg and cfg["untouched"] == {"flag": False}
+    text_cfg = cfg["text_config"]
+    assert "aux_head" not in text_cfg and "aux_num_hidden_layers" not in text_cfg and "ab" not in text_cfg
+    assert text_cfg["a"] == {"keep": 2} and text_cfg["a-b"] == 3 and text_cfg["sibling"] == {"nested": [1, 2]}
+    assert text_cfg["aux_state"] == {"enabled": False} and text_cfg["width"] == 64
+    assert text_cfg["hidden_size"] == 128 and text_cfg["vocab_size"] == 32
+    assert receipt["component_selection"] == dict(
+        mode="text",
+        excluded_groups={"aux": dict(
+            keys=HIDDEN,
+            config_keys=["aux_config", "text_config.a.c", "text_config.ab", "text_config.aux_head",
+                         "text_config.aux_num_hidden_layers"],
+            asset_files=["aux.json"],
+        )},
+        excluded_key_count=3,
+        excluded_bytes=24,
+        config_overrides={
+            "language_model_only": True,
+            "text_config.aux_state": {"enabled": False},
+            "text_config.width": 64,
+        },
+    )
+
+
+def test_component_exclusions_deep_copies_edited_branch_without_mutation(tmp_path):
+    source_cfg = _nested_cfg()
+    original = deepcopy(source_cfg)
+    selection = dict(
+        mode="text",
+        excluded_groups={"aux": dict(config_keys=["text_config.aux_head"])},
+        config_overrides={"language_model_only": True, "text_config.aux_note": None},
+    )
+    updated, excluded, assets, ledger = xc._component_exclusions(selection, {}, source_cfg, tmp_path, False)
+    assert excluded == set() and assets == set()
+    assert source_cfg == original and "aux_head" in source_cfg["text_config"]
+    assert updated is not source_cfg and updated["text_config"] is not source_cfg["text_config"]
+    assert updated["text_config"]["sibling"] is not source_cfg["text_config"]["sibling"]
+    updated["text_config"]["sibling"]["nested"].append(99)
+    assert source_cfg["text_config"]["sibling"]["nested"] == [1, 2]
+    assert updated["language_model_only"] is True and updated["text_config"]["aux_note"] is None
+    assert ledger["config_overrides"] == {"language_model_only": True, "text_config.aux_note": None}
+
+
+def test_component_selection_override_only_and_empty_override(tmp_path):
+    case = base_case(tmp_path)
+    (case["source_dir"] / CONFIG).write_text(json.dumps(_nested_cfg()))
+    empty = xc.compile_checkpoint(**(case | dict(output_dir=tmp_path / "empty")),
+                                  component_selection=dict(mode="text", config_overrides={}))
+    assert "config_overrides" not in empty["component_selection"]
+    only = xc.compile_checkpoint(**(case | dict(output_dir=tmp_path / "only")),
+                                 component_selection=dict(mode="text", config_overrides={"language_model_only": True}))
+    assert only["component_selection"]["config_overrides"] == {"language_model_only": True}
+    assert json.loads((tmp_path / "only" / CONFIG).read_bytes())["language_model_only"] is True
+    full_empty = xc.compile_checkpoint(**(case | dict(output_dir=tmp_path / "full")),
+                                       component_selection=dict(mode="full", config_overrides={}))
+    assert full_empty["component_selection"] == dict(mode="full", excluded_groups={}, excluded_key_count=0,
+                                                     excluded_bytes=0)
+
+
+@pytest.mark.parametrize("selection,match", [
+    (dict(mode="full", config_overrides={"language_model_only": True}), "mode"),
+    (dict(mode="text", config_overrides=[]), "config_overrides"),
+    (dict(mode="text", config_overrides={"": True}), "invalid config key"),
+    (dict(mode="text", config_overrides={1: True}), "invalid config key"),
+    (dict(mode="text", config_overrides={"text_config..x": True}), "invalid config key"),
+    (dict(mode="text", config_overrides={".x": True}), "invalid config key"),
+    (dict(mode="text", config_overrides={"x.": True}), "invalid config key"),
+    (text(config_keys=["text_config..aux_head"]), "invalid config key"),
+    (text(config_keys=["text_config."]), "invalid config key"),
+    (text(config_keys=[".aux_config"]), "invalid config key"),
+    (text(config_keys=["text_config"]), "protected"),
+    (text(config_keys=["text_config.hidden_size"]), "protected"),
+    (text(config_keys=["text_config.vocab_size"]), "protected"),
+    (text(config_keys=["text_config.model_type"]), "protected"),
+    (text(config_keys=["quantization_config"]), "protected"),
+    (text(config_keys=["text_config.missing"]), "missing"),
+    (text(config_keys=["missing.child"]), "missing"),
+    (text(config_keys=["text_config.width.child"]), "non-dict"),
+    (text(config_keys=["text_config.a", "text_config.a-b", "text_config.a.c"]), "overlapping"),
+    (dict(mode="text", excluded_groups={"g1": dict(config_keys=["text_config.a"]),
+                                        "g2": dict(config_keys=["text_config.a.c"])}), "overlapping"),
+    (dict(mode="text", config_overrides={"text_config": {"width": 64}}), "protected"),
+    (dict(mode="text", config_overrides={"model_type": "x"}), "protected"),
+    (dict(mode="text", config_overrides={"architectures": ["X"]}), "protected"),
+    (dict(mode="text", config_overrides={"tie_word_embeddings": True}), "protected"),
+    (dict(mode="text", config_overrides={"text_config.tie_word_embeddings": True}), "protected"),
+    (dict(mode="text", config_overrides={"text_config.tie_embedding": True}), "protected"),
+    (dict(mode="text", config_overrides={"text_config.hidden_size": 64}), "protected"),
+    (dict(mode="text", config_overrides={"text_config.vocab_size": 16}), "protected"),
+    (dict(mode="text", config_overrides={"text_config.model_type": "x"}), "protected"),
+    (dict(mode="text", config_overrides={"quantization_config.bits": 4}), "protected"),
+    (dict(mode="text", config_overrides={"text_config.quantization_config.bits": 4}), "protected"),
+    (dict(mode="text", config_overrides={"_name_or_path": "x"}), "protected"),
+    (dict(mode="text", config_overrides={"aux_nested": {"_name_or_path": "x"}}), "protected"),
+    (dict(mode="text", config_overrides={"aux_nested": {"original_quantization_config": {}}}), "protected"),
+    (dict(mode="text", config_overrides={"missing.child": True}), "missing"),
+    (dict(mode="text", config_overrides={"text_config.missing.child": True}), "missing"),
+    (dict(mode="text", config_overrides={"text_config.width.child": True}), "non-dict"),
+    (dict(mode="text", config_overrides={"text_config.a": {}, "text_config.a-b": 1, "text_config.a.c": 2}), "overlapping"),
+    (dict(mode="text", excluded_groups={"g": dict(config_keys=["text_config.aux_head"])},
+          config_overrides={"text_config.aux_head": False}), "conflicting"),
+    (dict(mode="text", excluded_groups={"g": dict(config_keys=["text_config.a"])},
+          config_overrides={"text_config.a.c": 2}), "conflicting"),
+    (dict(mode="text", excluded_groups={"g": dict(config_keys=["text_config.a.c"])},
+          config_overrides={"text_config.a": {}}), "conflicting"),
+    (dict(mode="text", config_overrides={"flag": float("nan")}), "non-finite"),
+    (dict(mode="text", config_overrides={"flag": float("inf")}), "non-finite"),
+    (dict(mode="text", config_overrides={"flag": (1, 2)}), "invalid config override value"),
+    (dict(mode="text", config_overrides={"flag": {1: "a"}}), "invalid or protected"),
+])
+def test_invalid_nested_config_selection_fails_closed(tmp_path, selection, match):
+    source_cfg = _nested_cfg()
+    original = deepcopy(source_cfg)
+    with pytest.raises(ValueError, match=match):
+        xc._component_exclusions(selection, {}, source_cfg, tmp_path, False)
+    assert source_cfg == original
+
+
+def test_cyclic_config_override_fails_closed(tmp_path):
+    cyc = {}
+    cyc["self"] = cyc
+    source_cfg = _nested_cfg()
+    with pytest.raises(ValueError, match="cyclic"):
+        xc._component_exclusions(dict(mode="text", config_overrides={"loop": cyc}), {}, source_cfg, tmp_path, False)
