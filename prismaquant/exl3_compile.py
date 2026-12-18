@@ -6,7 +6,9 @@ rewrites each shard with a 4096 B aligned header and tiered tensor order in one 
 pass, rebuilds ``config.json`` and the quantization sidecar from the emitted headers, classifies the result
 strict or extended and publishes it with one rename. By default, each tensor must match its input SHA-256.
 """
+import copy
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -34,6 +36,10 @@ _TORCH_DTYPE = {wire: name for name, wire in TORCH_TO_WIRE_DTYPE.items()}
 _REGENERATED = frozenset({"config.json", *SIDECAR_CONFIG_NAMES, INDEX, SUMS})
 _STRICT_SIDECAR = "strict EXL3 compile requires uncompressed tensor_storage sidecar"
 _STRIPPED_CFG_KEYS = frozenset({"_name_or_path", "original_quantization_config", "quantization_config"})
+_PROTECTED_CONFIG_ROOT = frozenset({"text_config"})
+_PROTECTED_CONFIG_LEAF = _STRIPPED_CFG_KEYS | frozenset({
+    "architectures", "hidden_size", "model_type", "tie_embedding", "tie_word_embeddings", "vocab_size",
+})
 _WEIGHT_SUFFIXES = (".safetensors", ".bin", ".ckpt", ".pth", ".pt")
 _OPEN = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
 _QCFG_HOOK = threading.Lock()
@@ -351,15 +357,89 @@ def _source_bytes(records, keys):
     return sum(end - begin for k in keys for begin, end in (records[k]["data_offsets"],))
 
 
+def _parse_config_path(path, where):
+    if type(path) is not str or not path:
+        raise ValueError(f"invalid config key in {where}")
+    parts = tuple(path.split("."))
+    if not all(parts):
+        raise ValueError(f"invalid config key {path!r} in {where}")
+    if len(parts) == 1 and parts[0] in _PROTECTED_CONFIG_ROOT or any(p in _PROTECTED_CONFIG_LEAF for p in parts):
+        raise ValueError(f"protected config key {path} in {where}")
+    return parts
+
+
+def _resolve_config_parent(cfg, parts, path, where, *, require_leaf):
+    cur = cfg
+    for seg in parts[:-1]:
+        if not isinstance(cur, dict) or seg not in cur or not isinstance(cur[seg], dict):
+            raise ValueError(f"missing or non-dict config parent for {path} in {where}")
+        cur = cur[seg]
+    if not isinstance(cur, dict) or (require_leaf and parts[-1] not in cur):
+        raise ValueError(f"missing config key {path} in {where}")
+
+
+def _check_config_paths_disjoint(paths, label):
+    ordered = sorted((tuple(p.split(".")), p) for p in paths)
+    for (prev_parts, prev), (curr_parts, curr) in zip(ordered, ordered[1:]):
+        if curr_parts[:len(prev_parts)] == prev_parts:
+            raise ValueError(f"{label}: {prev} and {curr}")
+
+
+def _check_override_value(value, path, seen=None):
+    if value is None or type(value) in (bool, int, str):
+        return
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite config override for {path}")
+        return
+    if type(value) not in (list, dict):
+        raise ValueError(f"invalid config override value for {path}")
+    seen = set() if seen is None else seen
+    if id(value) in seen:
+        raise ValueError(f"cyclic config override value for {path}")
+    seen.add(id(value))
+    try:
+        if type(value) is list:
+            for item in value:
+                _check_override_value(item, path, seen)
+        else:
+            for k, v in value.items():
+                if type(k) is not str or k in _STRIPPED_CFG_KEYS:
+                    raise ValueError(f"invalid or protected config override key {k!r} in {path}")
+                _check_override_value(v, path, seen)
+    finally:
+        seen.remove(id(value))
+
+
+def _edit_config(cfg, deletes, overrides):
+    out, copied = dict(cfg), set()
+    for path, remove in [(p, True) for p in sorted(deletes)] + [(p, False) for p in sorted(overrides)]:
+        parts = path.split(".")
+        if len(parts) > 1 and parts[0] not in copied:
+            out[parts[0]] = copy.deepcopy(out[parts[0]])
+            copied.add(parts[0])
+        cur = out
+        for seg in parts[:-1]:
+            cur = cur[seg]
+        if remove:
+            del cur[parts[-1]]
+        else:
+            cur[parts[-1]] = copy.deepcopy(overrides[path])
+    return out
+
+
 def _component_exclusions(selection, records, cfg, source_dir, auxiliary):
-    if not isinstance(selection, dict) or selection.keys() - {"mode", "excluded_groups"}:
+    if not isinstance(selection, dict) or selection.keys() - {"mode", "excluded_groups", "config_overrides"}:
         raise ValueError("invalid component_selection")
-    mode, groups = selection.get("mode"), selection.get("excluded_groups", {})
-    if mode not in ("full", "text") or not isinstance(groups, dict) or mode == "full" and groups:
-        raise ValueError("invalid component_selection mode or excluded_groups")
+    mode = selection.get("mode")
+    groups = selection.get("excluded_groups", {})
+    overrides = selection.get("config_overrides", {})
+    if mode not in ("full", "text") or not isinstance(groups, dict) or not isinstance(overrides, dict):
+        raise ValueError("invalid component_selection mode, excluded_groups or config_overrides")
+    if mode == "full" and (groups or overrides):
+        raise ValueError("invalid component_selection mode, excluded_groups or config_overrides")
     if mode == "text" and auxiliary:
         raise ValueError("text mode forbids draft and vision modules")
-    protected = {"quantization_config", "architectures", "tie_word_embeddings", "text_config", "model_type"}
     excluded, config_keys, assets, ledger = set(), set(), set(), {}
     for group, spec in groups.items():
         if (type(group) is not str or not group or not isinstance(spec, dict) or not any(spec.values()) or
@@ -376,8 +456,8 @@ def _component_exclusions(selection, records, cfg, source_dir, auxiliary):
                 raise ValueError(f"unmatched excluded prefix {p}")
             keys.update(matches)
         config, files = set(spec.get("config_keys", [])), set(spec.get("asset_files", []))
-        if config & protected or config - cfg.keys():
-            raise ValueError(f"protected or missing config key in {group}")
+        for path in sorted(config):
+            _resolve_config_parent(cfg, _parse_config_path(path, group), path, group, require_leaf=True)
         for name in files:
             path = source_dir / name
             if (Path(name).name != name or name in _REGENERATED or name.endswith(_WEIGHT_SUFFIXES) or
@@ -389,10 +469,19 @@ def _component_exclusions(selection, records, cfg, source_dir, auxiliary):
         config_keys.update(config)
         assets.update(files)
         ledger[group] = dict(keys=sorted(keys), config_keys=sorted(config), asset_files=sorted(files))
-    for key in config_keys:
-        del cfg[key]
-    return excluded, assets, dict(mode=mode, excluded_groups=ledger, excluded_key_count=len(excluded),
-                                  excluded_bytes=_source_bytes(records, excluded))
+    _check_config_paths_disjoint(config_keys, "overlapping config_keys")
+    for path in sorted(overrides, key=str):
+        parts = _parse_config_path(path, "config_overrides")
+        _resolve_config_parent(cfg, parts, path, "config_overrides", require_leaf=False)
+        _check_override_value(overrides[path], path)
+    _check_config_paths_disjoint(overrides, "overlapping config_overrides")
+    _check_config_paths_disjoint(list(config_keys) + list(overrides), "conflicting config_keys and config_overrides")
+    updated = _edit_config(cfg, config_keys, overrides) if (config_keys or overrides) else cfg
+    receipt = dict(mode=mode, excluded_groups=ledger, excluded_key_count=len(excluded),
+                   excluded_bytes=_source_bytes(records, excluded))
+    if overrides:
+        receipt["config_overrides"] = {k: copy.deepcopy(overrides[k]) for k in sorted(overrides)}
+    return updated, excluded, assets, receipt
 
 
 def _drop_source_leaves(leaves, records, hidden, entries, reserved, head_leaf, *, keep=None):
@@ -552,7 +641,7 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
     excluded_keys, excluded_assets, replaced_ring_keys = set(), set(), set()
     ledgers, expected_tensor_sha256 = {}, {}
     if component_selection is not None:
-        excluded_keys, excluded_assets, ledgers["component_selection"] = _component_exclusions(
+        cfg, excluded_keys, excluded_assets, ledgers["component_selection"] = _component_exclusions(
             component_selection, records, cfg, source_dir, mtp_model or vision_model)
     sidecar_path, sidecar_start = source_dir / SIDECAR, src_starts.get(SIDECAR)
     sidecar_src = src_headers.get(SIDECAR)
