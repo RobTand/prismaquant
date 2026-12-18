@@ -513,8 +513,10 @@ def routed_hessian_policy(spec):
     return dict(moe_hessian_mode=MOE_HESSIAN_MODE, moe_hessian_eps=eps)
 
 
-def campaign_fit_draw(plan, spec, base):
-    """Bind both the token population and its window boundaries to the producing checkpoint."""
+def campaign_fit_draw(plan, spec, base, *, include_mask=False):
+    """Bind both the token population and its window boundaries to the producing checkpoint.
+
+    ``include_mask`` also returns the file's ``completion_mask`` (None when it holds none) from the same read."""
     import torch
     from tessera.export import HESSIAN_IDENTITY
     from .digests import is_sha256hex
@@ -545,6 +547,8 @@ def campaign_fit_draw(plan, spec, base):
                         routing_traces_sha256=spec["routing_traces"]["sha256"])
     require(all(k not in calibration or calibration[k] == v for k, v in (experts | bindings).items()),
             "Hessian calibration conflicts with campaign bindings")
+    if include_mask:
+        return fit, calibration | bindings, tensors.get("completion_mask")
     return fit, calibration | bindings
 
 

@@ -35603,8 +35603,19 @@ PR 4 will read the shard files. A malformed checkpoint fails both profiles.
 The strict profile requires integer DSV4 attention rates and one rate per
 MoE layer and projection. Gate and up share a rate. Down is independent.
 Extended checkpoints must declare all required extensions in `must_understand`.
-Compute hints are advisory. `prismaquant/exl3_lane.py:1` refuses production
-rendering and physical binding pending PR 2 and PR 3 respectively.
+Compute hints are advisory. `prismaquant/exl3_lane.py:1` refuses the production
+render hook and physical binding until PR 3.
+
+PR 2 adds the encoder and its pool. `prismaquant/exl3_encode.py:1` calls the
+unmodified exllamav3 1.7.4 quantizer with `NO_SWAP` set on unified memory. It
+clones each Hessian and builds new quantizer arguments for each linear. It
+checks the returned marker, layout and FP16 scales, and it refuses BF16 scales
+in the strict profile. Upstream `refit_scales` does not weight `su`. We do not
+fork exllamav3. `prismaquant/exl3_cache.py:1` publishes one safetensors file
+for each linear and rate, without replacement. A lookup reads only the header,
+which binds the cache key, and the pool hashes no payload. When the fit draw is
+completion-scoped, `OutputFisher` samples and normalizes only completion
+targets. Its provenance then records `token_scope`.
 
 Three artifact containers, one allocator (a fourth, the Gridbook codebook lane,
 was retired 2026-09-02 — §9.2). `EXPORT_CONTAINER` picks the lane (§3.3) and

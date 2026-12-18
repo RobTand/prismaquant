@@ -2215,13 +2215,8 @@ def test_output_fisher_uses_routed_population_and_preserves_active_rows():
         broken.finish(keys, dict.fromkeys(keys, (3, 2)), 2)
 
 
-def test_capture_hout_diags_and_open_exact_wire_source(tmp_path, monkeypatch):
-    from tessera import export
-    from prismaquant.pact_campaign_io import read_tensors
-    from prismaquant.pact_campaign_wire import _wire_activation
-    from prismaquant.pact_frontier_acquisition import propose
-
-    model, fit, _ = fit_fixture(tmp_path, monkeypatch, "", 1)
+def grad_forward(model, monkeypatch):
+    """The fit fixture's teacher, made differentiable token by token for the output Fisher."""
     native = model.forward
     def forward(input_ids, use_cache):
         if not torch.is_grad_enabled():
@@ -2234,6 +2229,122 @@ def test_capture_hout_diags_and_open_exact_wire_source(tmp_path, monkeypatch):
             x = layer.mlp.experts(x, index, torch.ones_like(index).float())
         return SimpleNamespace(logits=model.lm_head(x) / 9)
     monkeypatch.setattr(model, "forward", forward)
+
+
+def test_completion_mask_zeroes_and_skips_prompt_positions():
+    from prismaquant.pact_campaign_fisher import OutputFisher
+
+    logits = torch.randn(2, 4, 5, generator=torch.Generator().manual_seed(3))
+    mask = torch.tensor([[False, True, True, False], [False] * 4])
+    p = logits[mask].softmax(-1)
+    label = torch.multinomial(p, 1, generator=torch.Generator().manual_seed(1))[:, 0]
+    expected = torch.zeros_like(logits)
+    expected[mask] = p - torch.nn.functional.one_hot(label, 5)
+    fisher = OutputFisher()
+    assert torch.equal(fisher.cotangent(logits, logit_mask=mask), expected) and fisher.tokens == 2
+    leaf = logits.clone().requires_grad_(True)
+    rows = OutputFisher()
+    rows.backward(leaf, 2, logit_mask=mask)  # Its second row is a prompt and draws nothing.
+    assert torch.equal(leaf.grad, expected) and rows.tokens == 2
+    head, empty = torch.nn.Linear(3, 5), torch.zeros_like(mask)
+    for call in (lambda f: f.cotangent(logits, logit_mask=empty),
+                 lambda f: f.backward(logits.clone().requires_grad_(True), 2, logit_mask=empty),
+                 lambda f: f.pull_head(torch.zeros(2, 4, 3), head, logit_mask=empty),
+                 lambda f: f.pull_head_chunks(torch.zeros(2, 4, 3), head, logit_mask=empty),
+                 lambda f: f.cotangent(logits, logit_mask=mask.int()),
+                 lambda f: f.cotangent(logits, logit_mask=mask[:, :3])):
+        with pytest.raises(ValueError, match="logit_mask"):
+            call(OutputFisher())
+    for tokens in (0, -1, True, 2.0):
+        with pytest.raises(ValueError, match="positive token count"):
+            OutputFisher().finish({}, {}, tokens)
+
+
+def test_completion_layer_fisher_matches_masked_cross_entropy(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
+    from transformers.models.qwen3.modeling_qwen3 import Qwen3ForCausalLM
+    from prismaquant.model_runtime import genuine_weight_initialization
+    from prismaquant import pact_campaign_fisher
+    from tests.native_source_contract_fixtures import producer_cpu_guard
+
+    with torch.random.fork_rng(), genuine_weight_initialization():
+        torch.manual_seed(761)
+        model = Qwen3ForCausalLM(Qwen3Config(vocab_size=32, hidden_size=16, intermediate_size=32,
+            num_attention_heads=2, num_key_value_heads=1, head_dim=8, num_hidden_layers=2,
+            attn_implementation="eager")).eval().requires_grad_(False)
+    ids = torch.tensor([[1, 4, 2, 7, 9, 3, 8], [6, 0, 9, 2, 1, 5, 4]])
+    # The first sequence is all prompt: with one sequence per group, its whole group pulls a zero cotangent.
+    mask = torch.tensor([[False] * 7, [False, False, True, True, False, True, False]])
+    blocks = [{f"{i}.{n}": m for n, m in layer.named_modules() if isinstance(m, torch.nn.Linear)}
+              for i, layer in enumerate(model.model.layers)] + [{"lm_head": model.lm_head}]
+    expected = {}
+    def observe(name, module, args, out):
+        def received(g):
+            expected[name] = g.detach().reshape(-1, g.shape[-1]).float().square().sum(0)
+        out.requires_grad_(True).register_hook(received)
+    with ExitStack() as scope:
+        for block in blocks:
+            for name, module in block.items():
+                scope.enter_context(module.register_forward_hook(partial(observe, name)))
+        active = model(input_ids=ids, use_cache=False).logits.float()[mask]
+        labels = torch.multinomial(active.detach().softmax(-1), 1, generator=torch.Generator().manual_seed(1))
+        torch.nn.functional.cross_entropy(active, labels.flatten(), reduction="sum").backward()
+    monkeypatch.setattr(pact_campaign_fisher, "HEAD_CHUNK", 3)  # One head chunk of the second row is prompt only.
+    native, guard = stage._replay_layers(model), producer_cpu_guard(tmp_path, monkeypatch)
+    monkeypatch.setattr(stage, "_replay_layers", lambda _: native)
+    fisher = stage._fit_fisher(model, ids, {i: [(b, None)] for i, b in enumerate(blocks)}, {}, 1, guard, logit_mask=mask)
+    assert fisher.tokens == int(mask.sum()) == 3 and fisher.provenance["token_scope"] == "completion"
+    assert fisher.sums.keys() == expected.keys() and all(v.any() for v in expected.values())
+    for name, target in expected.items():
+        torch.testing.assert_close(fisher.sums[name] / 3, target / 3, rtol=1e-5, atol=1e-6)
+    with pytest.raises(ValueError, match="logit_mask"):
+        stage._fit_fisher(model, ids, {i: [(b, None)] for i, b in enumerate(blocks)}, {}, 1, guard,
+                          logit_mask=torch.zeros_like(mask))
+
+
+def test_capture_hout_diags_prices_only_completion_targets(tmp_path, monkeypatch):
+    model, fit, _ = fit_fixture(tmp_path, monkeypatch, "", 1)
+    grad_forward(model, monkeypatch)
+    spec = campaign_json((tmp_path / "spec.json").read_bytes()) | {"capture_hout_diag": True}
+    # Logit t predicts token t + 1: the completion targets are positions 0 and 1 of the first row.
+    mask = torch.tensor([[False, True, True], [False, False, False]])
+    ids = write(tmp_path, "fit-masked.safetensors", save(dict(input_ids=fit, completion_mask=mask)))
+    routes = read_pin(tmp_path, spec["route_capture"])  # The route capture binds the fit file too.
+    routes["inputs"]["fit_ids"] = ids
+    masked = spec | {"fit_ids": ids, "route_capture": write(tmp_path, "routes-masked.json", codec.encoded(routes))}
+    published, publish = [], stage._publish_fisher
+    monkeypatch.setattr(stage, "_publish_fisher",
+                        lambda fisher, *args: published.append((fisher.tokens, args[-1])) or publish(fisher, *args))
+
+    def capture(name, inputs):
+        out = tmp_path / name
+        out.mkdir()
+        stage.capture_hessians(inputs, tmp_path, out, final_output=out)
+        receipt = campaign_json((out / "hessians.json").read_bytes())
+        return receipt["hout_diags"]["sha256"], read_pin(out, receipt["capture_manifest"])["identity"]["hout_diag_provenance"]
+
+    plain = capture("plain", spec)
+    assert capture("all", masked | {"token_scope": "all"}) == plain and "token_scope" not in plain[1]
+    digest, provenance = capture("completion", masked)
+    assert digest != plain[0] and provenance["token_scope"] == "completion"
+    assert published == [(6, 6), (6, 6), (2, 2)]
+    # Both completion targets route to expert 0, so every expert 1 projection sees a zero cotangent.
+    silent = {f"model.language_model.layers.{i}.mlp.experts.1.{role}" for i in (0, 1)
+              for role in ("gate_proj", "up_proj", "down_proj")}
+    assert silent <= set(provenance["zero_grad_fallback_units"]) and not silent & set(plain[1]["zero_grad_fallback_units"])
+    with pytest.raises(ValueError, match="token_scope"):
+        capture("unmasked", spec | {"token_scope": "completion"})
+
+
+def test_capture_hout_diags_and_open_exact_wire_source(tmp_path, monkeypatch):
+    from tessera import export
+    from prismaquant.pact_campaign_io import read_tensors
+    from prismaquant.pact_campaign_wire import _wire_activation
+    from prismaquant.pact_frontier_acquisition import propose
+
+    model, fit, _ = fit_fixture(tmp_path, monkeypatch, "", 1)
+    grad_forward(model, monkeypatch)
     spec = campaign_json((tmp_path / "spec.json").read_bytes()) | {"capture_hout_diag": True}
     out = tmp_path / "out"
     out.mkdir()

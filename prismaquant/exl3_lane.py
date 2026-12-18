@@ -1,10 +1,11 @@
 """EXL3 format hooks. No runtime or export profile is active."""
+from dataclasses import dataclass
 
 FAMILY = "EXL3_MUL1"
 
 
 def is_exl3_format_name(fmt):
-    return isinstance(fmt, str) and fmt.strip().upper().startswith("EXL3_")
+    return isinstance(fmt, str) and fmt.startswith("EXL3_")
 
 def _mul1_rung(fmt):
     from .exl3_spec import parse_exl3_format_name, rate_to_q256
@@ -24,15 +25,24 @@ def require_pact_binding():
     raise ValueError("EXL3 physical binding requires #6494 PR 3")
 
 def _exl3_render(*args, **kwargs):
-    raise NotImplementedError("EXL3 production render requires #6494 PR 2")
+    raise NotImplementedError("EXL3 production render hook requires #6494 PR 3")
+
+@dataclass(frozen=True, slots=True)
+class Exl3ShapeBits:
+    """``FormatSpec.bits_for_shape_fn`` of one rate. Two synthesized specs compare equal and pickle."""
+    rate: int | float
+
+    def __call__(self, shape):
+        from .exl3_spec import exl3_linear_bytes
+        return 8 * exl3_linear_bytes(*reversed(shape), self.rate).disk_bytes
 
 def _exl3_format(canonical, *, structure=None):
-    from .exl3_spec import PAD_TO, CODEBOOK, exl3_linear_bytes, parse_exl3_format_name
+    from .exl3_spec import PAD_TO, CODEBOOK, parse_exl3_format_name
     from .stock_formats import FormatSpec
 
     rate = parse_exl3_format_name(canonical)
     return FormatSpec(canonical, rate, PAD_TO, 16, "fp16", CODEBOOK, family="exl3",
-                      bits_for_shape_fn=lambda shape: 8 * exl3_linear_bytes(*reversed(shape), rate).disk_bytes,
+                      bits_for_shape_fn=Exl3ShapeBits(rate),
                       producer_eligible=False, render_owner="exl3", requires_production_render=True,
                       quantize_dequantize=render_production)
 

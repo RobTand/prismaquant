@@ -44,8 +44,9 @@ from .memory_management import ResourceRefusal, capability, reserve_allocation
 from .model_profiles import profile_from_config
 from .mtp_draft import mtp_draft_hidden
 from .pact_campaign_io import INDEX, campaign_experts, campaign_fit_draw, campaign_json, require_hessian_source, require_spark_host, captured_trace, measured_environment, pin, pinned_snapshot, read_pin, require, routed_hessian_policy, write
-from .pact_campaign_fisher import OutputFisher
+from .pact_campaign_fisher import OutputFisher, check_logit_mask
 from .pact_campaign_plan import producer_blocks
+from .pact_planning_contracts import completion_logit_mask, stage1_token_scope
 from .pact_campaign_probe import block_projections, campaign_capture_guard, capture_teacher, native_teacher, projection_taps, require_fit_routes
 from .source_read_plan import read_artifact_header, source_descriptor
 from .streaming_initialization import _prefix_layer_index
@@ -989,7 +990,7 @@ def _fisher_planes(place, budget):
     return allocate
 
 
-def _fit_fisher(model, fit, roster, traces, batch, guard, stream=None, *, sweep_budget_bytes=None):
+def _fit_fisher(model, fit, roster, traces, batch, guard, stream=None, *, sweep_budget_bytes=None, logit_mask=None):
     import tempfile
     from .hardware_tiers import planes, scratch_tiers
     from .layer_major import reverse_fisher_sweep
@@ -1005,6 +1006,9 @@ def _fit_fisher(model, fit, roster, traces, batch, guard, stream=None, *, sweep_
                 for parent, experts in groups.items():
                     packed.setdefault(module, {}).setdefault(parent, {}).update(experts)
     fisher = OutputFisher()
+    if logit_mask is not None:
+        check_logit_mask(logit_mask, fit.shape)
+        fisher.provenance["token_scope"] = "completion"
     require(packed.keys() == traces.keys(), "Fisher capture requires a trace for each routed stack")
     for module, (ids, _) in traces.items():
         fisher.record_routes(packed[module], ids, module.gate_up_proj.shape[0])
@@ -1047,7 +1051,8 @@ def _fit_fisher(model, fit, roster, traces, batch, guard, stream=None, *, sweep_
         for sequence, b in enumerate(batches):
             with torch.enable_grad(), taps(None, sequence):
                 out = model(input_ids=fit[b.start:b.stop], use_cache=False)
-                fisher.backward(out.logits, len(b))
+                fisher.backward(out.logits, len(b), allow_empty=True,
+                                logit_mask=None if logit_mask is None else logit_mask[b.start:b.stop])
         return fisher
 
     streams, length = profile.hidden_streams(config), fit.shape[1]
@@ -1077,11 +1082,20 @@ def _fit_fisher(model, fit, roster, traces, batch, guard, stream=None, *, sweep_
     declared = campaign_json(os.environ.get("PRISMAQUANT_SCRATCH_TIERS", "[]").encode())
     tiers = scratch_tiers(cap, declared or [dict(path=tempfile.gettempdir())], fits=fits)
     for first, rows in _fisher_slices(batches, tiers, row_bytes, sweep_budget_bytes):
+        pull_head, pulled = fisher.pull_head_chunks, []
+        if logit_mask is not None:
+            def pull_head(hidden, lm_head, mask=logit_mask[rows], pulled=pulled):
+                # The sweep pulls the head once per group, in fit order.
+                start = sum(pulled)
+                pulled.append(len(hidden))
+                return fisher.pull_head_chunks(hidden, lm_head, logit_mask=mask[start:start + len(hidden)],
+                                               allow_empty=True)
         with ExitStack() as scope:
             place = _fisher_planes(planes(tiers, scope, fit.device, stages=batch + 2), sweep_budget_bytes)
             reverse_fisher_sweep(model, fit[rows], layers, lambda i, j: taps(i, first + j), place,
-                                 fisher.pull_head_chunks, batch=batch, stream=stream, workspace=workspace,
+                                 pull_head, batch=batch, stream=stream, workspace=workspace,
                                  reserve=partial(_reserve_head, guard))
+        require(logit_mask is None or sum(pulled) == rows.stop - rows.start, "Fisher head pulls differ from fit rows")
     return fisher
 
 
@@ -1089,6 +1103,13 @@ def _fisher_requested(spec):
     enabled = spec.get("capture_hout_diag", False)
     require(type(enabled) is bool, "capture_hout_diag must be boolean")
     return enabled
+
+
+def _fisher_logit_mask(spec, fit_mask, shape):
+    """The output Fisher prices the B2 positions: completion targets when the draw is completion-scoped."""
+    if not _fisher_requested(spec) or stage1_token_scope(spec, fit_mask is not None) == "all":
+        return None
+    return completion_logit_mask(fit_mask, shape)
 
 
 def _publish_fisher(fisher, output, keys, shapes, tokens):
@@ -1362,7 +1383,7 @@ def _fit_inputs(plan, spec, base, device):
     measured_environment(plan, spec, "capture", capture_only=True)
     width, max_rows = spec.get("layers_per_pass", 2), spec.get("max_act_rows", 1)
     require(all(type(v) is int and v > 0 for v in (width, max_rows)), "invalid layers_per_pass or max_act_rows")
-    fit, calibration = campaign_fit_draw(plan, spec, base)
+    fit, calibration, fit_mask = campaign_fit_draw(plan, spec, base, include_mask=True)
     fit = fit.to(device=device, dtype=torch.long)
     guard = campaign_capture_guard(fit.device)
     source = Path(plan["model"])
@@ -1373,7 +1394,7 @@ def _fit_inputs(plan, spec, base, device):
         path = Path(row["source"])
         for item in (path, path.parent / "row-binding.json", path.parent / "ngram.index.json"):
             lease.watch(item)
-    return width, max_rows, fit, calibration, guard, lease
+    return width, max_rows, fit, fit_mask, calibration, guard, lease
 
 
 def capture_hessians(spec, base, output, *, final_output, device="cuda"):
@@ -1382,7 +1403,8 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
     plan = read_pin(base, spec["plan_inputs"])
     topology = read_pin(base, spec["topology"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different Hessian topology")
-    width, max_rows, fit, calibration, guard, lease = _fit_inputs(plan, spec, base, device)
+    width, max_rows, fit, fit_mask, calibration, guard, lease = _fit_inputs(plan, spec, base, device)
+    logit_mask = _fisher_logit_mask(spec, fit_mask, fit.shape)
     source = Path(plan["model"])
     blocks = producer_blocks(plan, topology)
     keys, shapes, limit, required_clones = _fit_preflight(source, plan, (b["members"] for b in blocks), spec, output)
@@ -1409,8 +1431,9 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
         hout = None
         if _fisher_requested(spec):
             fisher = _fit_fisher(model, fit, layers, traces, campaign_experts(plan)[1], guard, stream,
-                                 sweep_budget_bytes=spec.get("fisher_sweep_budget_bytes"))
-            hout = _publish_fisher(fisher, output, keys, shapes, fit.numel())
+                                 sweep_budget_bytes=spec.get("fisher_sweep_budget_bytes"), logit_mask=logit_mask)
+            hout = _publish_fisher(fisher, output, keys, shapes,
+                                   fit.numel() if logit_mask is None else int(logit_mask.sum()))
         lease.require_unchanged()
     runtime = dict(torch=torch.__version__, cuda=torch.version.cuda, transformers=version("transformers"))
     fields = dict(model_load_contract=model._prismaquant_resident_source_initialization,
@@ -1656,7 +1679,7 @@ def capture_mtp_hessians(spec, base, output, *, final_output, device="cuda"):
     require(plan.get("mtp_plan"), "capture-mtp-hessians requires mtp_plan in plan_inputs")
     read_pin(base, spec["topology"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different MTP Hessian topology")
-    width, max_rows, fit, calibration, guard, lease = _fit_inputs(plan, spec, base, device)
+    width, max_rows, fit, _, calibration, guard, lease = _fit_inputs(plan, spec, base, device)
     source = Path(plan["model"])
     mtp_plan = plan["mtp_plan"]
     keys, shapes, limit, required_clones = _fit_preflight(source, mtp_plan, mtp_plan["members"].values(), spec, output)
