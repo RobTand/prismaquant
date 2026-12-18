@@ -10771,6 +10771,23 @@ pq_py_library(
 )
 
 pq_py_test(
+    name = "test_exl3_spec",
+    path = "tests/test_exl3_spec.py",
+    library = ":test_exl3_spec_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_diff_entry_missing_nested_key_audit",
     path = "tests/test_diff_entry_missing_nested_key_audit.py",
     library = ":test_diff_entry_missing_nested_key_audit_lib",
@@ -22395,6 +22412,28 @@ pq_py_library(
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "test_exl3_spec_lib",
+    srcs = [
+        "test_exl3_spec.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/exl3_lane",
+        "//:prismaquant/exl3_spec",
+        "//:prismaquant/format_registry",
+        "//:prismaquant/lane_spec",
+        "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/structure/__init__",
+        "//:prismaquant/pact_campaign_plan",
+        "//:prismaquant/pact_campaign_roles",
+        "//:prismaquant/pact_release_schedule",
+        "//:prismaquant/pact_v2_cli",
+        "//:prismaquant/pact_v2_schedule_builder",
+        "@pq_pip//pytest",
     ],
 )
 

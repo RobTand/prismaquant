@@ -146,20 +146,15 @@ def test_command_matches_the_documented_lane_harness():
 # --------------------------------------------------------------------------
 # LaneSpec
 # --------------------------------------------------------------------------
-def test_three_lanes_are_declared():
-    """Three sanctioned lanes since 2026-09-02, when Tessera started serving
-    itself through its own vLLM plugin (AGENTS.md rule 5) and the Gridbook
-    codebook lane was retired (archive/gridbook_lane_2026-09-02/). None of them
-    is a forked runtime: one is vanilla vLLM, one is llama.cpp, and the plugin
-    lane installs a separately released plugin into an unpatched image."""
+def test_export_and_format_only_lanes_are_declared():
     assert set(lane_spec_names()) == {
-        "compressed_tensors", "gguf", "tessera"}
+        "compressed_tensors", "gguf", "tessera", "exl3"}
     containers = {s.export_container for s in all_lane_specs()}
-    assert containers == {"compressed-tensors", "gguf", "tessera"}
+    assert containers == {"compressed-tensors", "gguf", "tessera", "exl3"}
 
 
 @pytest.mark.parametrize(
-    "container", ["compressed-tensors", "gguf", "tessera"])
+    "container", ["compressed-tensors", "gguf", "tessera", "exl3"])
 def test_every_lane_declares_the_four_things(container):
     spec = lane_spec_for_container(container)
     assert spec.endpoint.kind in {"openai", "llama_server", "none"}

@@ -1,0 +1,32 @@
+{
+  "schema": "prismaquant.lane_spec.v1",
+  "id": "exl3",
+  "export_container": "exl3",
+  "runtime": "exl3",
+  "plugin": "prismaquant.exl3_lane",
+  "quant_method": "exl3",
+  "format_version": "1.0",
+  "format_only": true,
+  "description": "EXL3 safetensors. No profile can export this format yet (#6494).",
+  "wired_architectures": {"from": "profile_supported_lanes"},
+  "format_families": [{
+    "id": "exl3", "label": "EXL3", "name_prefix": "EXL3_",
+    "requires_production_render": true, "rate_axis": true,
+    "uniform_control_schema": "exl3.uniform_control.v1"
+  }],
+  "endpoint": {"kind": "none"},
+  "serve": {"command": ["${EXL3_SERVER}", "${MODEL}"]},
+  "advisory_gates": true,
+  "gates": [{
+    "id": "gold.kl", "shipcard_slot": "gold.kl",
+    "runner": "tools/measure_vllm_full_kl.py",
+    "description": "The serving gate requires a qualified runtime and a matched teacher."
+  }],
+  "kl_evaluator": {"kind": "validate_assignments_kl", "entrypoint": "prismaquant.validate_assignments_kl:main",
+                   "note": "The evaluator requires the production render. EXL3 evaluation is unavailable."},
+  "served_activation_quantization": {"executes": [], "rationale": "EXL3 stores weights only. Compute hints are advisory."},
+  "notes": [
+    "exllamav3-1.7-strict uses mul1 at K in {1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8}. DSV4 attention requires q_half_bits=False.",
+    "Only strict MoE requires one K per layer and projection and K_gate == K_up. K_down is independent. The extended profile declares exceptions in must_understand."
+  ]
+}

@@ -16,7 +16,6 @@ from .commingling_receipt import (
 )
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, canonical_json
-from tessera.errors import GrammarError
 
 from .pact_v2_block import BlockOption, OperatorUse, _check_fused_timing, coverage
 from .pact_exact_v2 import (
@@ -28,7 +27,6 @@ from .pact_exact_v2 import (
 from .activation_operators import (
     candidate_activation, candidate_scale_group_k, resolve_activation_contract, validate_pact_rate, validate_routed_formats,
 )
-from .tessera_formats import parse_tessera_format_name
 
 SCHEMA = "prismaquant.pact_frontier.v2"
 _PROVENANCE = ("solver_backend", "solver_binary_sha256", "replay_backend", "independent_python_verified")
@@ -185,10 +183,16 @@ def _active_labels(receipt, workload, objective):
     return tuple(labels)
 
 
+def _parse_tessera_rung(fmt, structure):
+    from .tessera_formats import parse_tessera_format_name
+
+    return parse_tessera_format_name(fmt, structure=structure)
+
+
 @lru_cache(maxsize=4096)
 def _bound_tessera_rate(fmt, structure):
     try:
-        parsed = parse_tessera_format_name(fmt, structure=structure)
+        parsed = _parse_tessera_rung(fmt, structure)
         if parsed is not None:
             validate_pact_rate(parsed[0].name, parsed[1])
         return parsed
@@ -397,6 +401,7 @@ def _bind_option(receipt, labels, option, whole_ticks, rank_owners, inventory, l
         if receipt.inventory_basis == "resident_tensors" and (other_rungs or modeled or mixed):
             coverage.require((modeled or source == "measured_whole_tuple") and option.resident_bytes is not None
                              and len(binding.members) == len(option.assignment), f"{key}: full census does not cover {rungs}")
+            from tessera.errors import GrammarError
             from .pact_v2_mixed_domain import UniformCensuses, modeled_use
             try:
                 if (key, module) not in inventory.censuses:

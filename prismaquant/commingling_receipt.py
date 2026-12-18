@@ -24,7 +24,6 @@ from .contract_checks import Contract, unique_json_object
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex
 from .staged_manifest import open_regular
 from .activation_operators import FP8_T2, candidate_format, e2m1_multiclass_supported, resolve_activation_contract
-from .tessera_legal_domain import CONTROL_FAMILIES, PRIMARY_FAMILIES
 
 __all__ = [
     "COMMINGLING_RECEIPT_SCHEMA", "E4M3_LAYOUT_EVIDENCE", "EdgeKey", "LaunchPair", "PhaseKeys", "SiteKey",
@@ -42,7 +41,6 @@ K = TypeVar("K")
 PhaseKeys = Mapping[str, Iterable[K]] | Iterable[K]
 check = Contract(prefix="commingling: ")
 _E4M3 = "TESSERA_E4M3_K1"
-_FAMILIES = (*PRIMARY_FAMILIES, *CONTROL_FAMILIES, "stock")
 _DECODED = ("decoded.weight", "decoded.scale")
 _LAYOUT_COMMIT = "e89757b9e39866dd253ca76215c112226724921f"
 E4M3_LAYOUT_EVIDENCE = f"pinned_e4m3_prefill_layout@{_LAYOUT_COMMIT[:8]}"
@@ -158,7 +156,7 @@ def _normalize_raw_scope(value):
         if isinstance(op, Mapping) and "activation_contract" in op:
             family = op.get("family")
             contract = op.get("activation_contract")
-            if contract is None or (family in (*PRIMARY_FAMILIES, *CONTROL_FAMILIES)
+            if contract is None or (family in _receipt_families()
                                     and contract == resolve_activation_contract(family)):
                 op = {k: v for k, v in op.items() if k != "activation_contract"}
         normalized[label] = op
@@ -343,7 +341,7 @@ class OperatorScope:
         d = _record_fields(cls, {"activation_contract": None, "reference_scale_group_k": (),
                                  "default_scale_group_k": None, **check.mapping(raw, where=cls.__name__)})
         check.require(d["structure"] in ("dense", "routed_moe"), "invalid operator structure")
-        family = _bound_label(d["family"], _FAMILIES, "operator family")
+        family = _bound_label(d["family"], (*_receipt_families(), "stock"), "operator family")
         operator = d["activation_contract"]
         if family == "stock":
             check.require(operator is None, "stock operator cannot declare Tessera activation_contract")
@@ -795,6 +793,13 @@ def _pricing_metadata():
 
 def _admit_rungs(op, domain):
     admit_family_rungs(op.family, op.structure, getattr(op, "activation_contract", None), domain)
+
+
+@lru_cache(maxsize=1)
+def _receipt_families():
+    from .tessera_legal_domain import CONTROL_FAMILIES, PRIMARY_FAMILIES
+
+    return (*PRIMARY_FAMILIES, *CONTROL_FAMILIES)
 
 
 def admit_family_rungs(family, structure, activation_contract, domain):

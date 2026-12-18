@@ -5,6 +5,7 @@ import os
 import re
 from types import MappingProxyType
 
+from . import exl3_lane
 from .activation_operators import (
     MCW1_FAMILY, candidate_format, e2m1_multiclass_supported, family_default_scale_group_k, grid_family, is_mcw1_format,
     mcw1_fields_format, resolve_activation_contract, validate_routed_formats,
@@ -449,6 +450,8 @@ def optional_component(tensor, config=None):
 def format_lane(fmt):
     match = _FORMAT.fullmatch(fmt) if isinstance(fmt, str) else None
     if match is None:
+        if exl3_lane.is_exl3_format_name(fmt):
+            return exl3_lane.format_lane(fmt)
         raise ValueError(f"unknown Tessera catalog format {fmt!r}")
     family, q256, operator = match.groups()
     if candidate_format(fmt) != fmt:
