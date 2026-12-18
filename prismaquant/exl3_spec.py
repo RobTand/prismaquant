@@ -1,6 +1,7 @@
 """EXL3 safetensors 1.0 wire grammar, byte counts and compatibility checks."""
 import math
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -15,6 +16,8 @@ ALIGN_4K, ALIGN_128, PAD_TENSOR_PREFIX = 4096, 128, "__exl3_pad__."
 EMBED_GROUP_DIM, PLE_MAX_DIM, NGRAM_FORMAT_VERSION = 256, 256, "1"
 FP16_NORMAL_MIN, FP16_MAX = 2.0 ** -14, 65504.0
 COMPAT_STRICT, COMPAT_EXTENDED = "exllamav3-1.7-strict", "extended"
+VALID_COMPAT_PROFILES = frozenset({COMPAT_STRICT, COMPAT_EXTENDED})
+TRELLIS_SUFFIX, EXT_TRELLIS_SUFFIX, LEGACY_EXT_TRELLIS_SUFFIX = ".trellis", ".ext.trellis", ".trellis_ext"
 STRICT_DTYPES = frozenset({"I8", "U8", "I16", "I32", "I64", "F16", "BF16", "F32"})
 TORCH_TO_WIRE_DTYPE = {
     "torch.int8": "I8", "torch.uint8": "U8", "torch.int16": "I16", "torch.int32": "I32",
@@ -27,12 +30,19 @@ RESERVED_MUST_UNDERSTAND_TOKENS = frozenset({
     "custom_rotation", "native_fp8_fp4", "bf16_scales", "pad_tensors",
 })
 DAY1_SUPPORTED_TOKENS = frozenset({"pad_tensors"})
+EXTENDED_MOE_SUPPORTED_TOKENS = DAY1_SUPPORTED_TOKENS | frozenset({"per_expert_mixed_k"})
+STRICT_K2_RATES = tuple(round(2 * k) for k in STRICT_RATES)
+EXTENDED_K2_RATES = tuple(round(2 * k) for k in EXTENDED_HALF_RATES)
 STRICT_Q256_RATES = tuple(int(k * Q256_UNIT) for k in STRICT_RATES)
 RAW_PASSTHROUGH_Q256 = 16 * Q256_UNIT
 DEFAULT_EXL3_ROTATION = MappingProxyType(dict(kind="hadamard", block_size=128, sides="in_out", scale_dtype="fp16"))
 DEFAULT_NATIVE_ROTATION = MappingProxyType(dict(kind="none", block_size=0, sides="none", scale_dtype="none"))
 _NATIVE = ("fp8_e4m3", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4", "nvfp4")
 _SIDECAR = "ngram_embedding.safetensors"
+_MOE_PROJ_ALIAS = {"gate": "gate", "gate_proj": "gate", "w1": "gate", "up": "up", "up_proj": "up", "w3": "up",
+                   "down": "down", "down_proj": "down", "w2": "down"}
+_ANY_EXPERT_LEAF_RE = re.compile(r"(.+\.experts)\.(\d+)\.(.+)")
+_ROUTED_NAME_RE = re.compile(r"(?:^|\.)\d+\.(?:gate|up|down|w1|w2|w3)(?:_proj)?$")
 
 def _wire_dims(*dims):
     _wire_ok(all(type(d) is int and d > 0 for d in dims), f"dimensions {dims}")
@@ -44,6 +54,13 @@ def q256_to_rate(q256, *, allow_extended=False):
     _wire_ok(type(q256) is int and 0 < q256 <= 8 * Q256_UNIT, "q256")
     whole, part = divmod(q256, Q256_UNIT)
     return validate_exl3_rate(q256 / Q256_UNIT if part else whole, allow_extended=allow_extended)
+
+def rate_to_k2(rate, *, allow_extended=False) -> int:
+    return rate_to_q256(rate, allow_extended=allow_extended) // (Q256_UNIT // 2)
+
+def k2_to_rate(k2, *, allow_extended=False) -> int | float:
+    _wire_ok(type(k2) is int and 2 <= k2 <= 16, "k2")
+    return q256_to_rate(k2 * (Q256_UNIT // 2), allow_extended=allow_extended)
 
 
 @dataclass(frozen=True)
@@ -154,43 +171,120 @@ def _rotation(default, override):
              and rot["scale_dtype"] in ("none", "fp16", "bf16"), "rotation")
     return rot
 
-def trellis_tensor_suffix(rate, rotation=None, period16_mask=HALF_MASK):
-    _wire_ok(type(period16_mask) is int and 0 <= period16_mask <= 65535, "period16_mask")
-    rot = _rotation(DEFAULT_EXL3_ROTATION, {} if rotation is None else rotation)
-    _wire_ok(type(rate) in (int, float) and math.isfinite(rate) and 1 <= rate <= 8
+def canonical_period16_mask(rate) -> int:
+    _wire_ok(type(rate) in (int, float) and 1 <= rate <= 8 and math.isfinite(rate)
              and (type(rate) is int or rate != int(rate)), "rate")
-    if period16_mask == HALF_MASK:
-        validate_exl3_rate(rate, allow_extended=True)
-    standard = period16_mask == HALF_MASK and rate in STRICT_RATES and rot == DEFAULT_EXL3_ROTATION
-    return ".trellis" if standard else ".trellis_ext"
+    return 0 if type(rate) is int else HALF_MASK
 
-def _cohort_tokens(assignments, gated):
+def _check_mask(rate, ka, mask, canon_mask, where):
+    _wire_ok(type(ka) is int and 1 <= ka <= 8 and type(mask) is int and 0 <= mask <= 0xFFFE
+             and (ka != 8 or mask == 0), f"{where} mask canonical")
+    _wire_ok(TILE * rate == TILE * ka + mask.bit_count(), f"{where} mask rate")
+    if mask == canon_mask:
+        validate_exl3_rate(rate, allow_extended=True)
+
+def trellis_tensor_suffix(rate, rotation=None, period16_mask=None, *, in_mixed_cohort=False):
+    _wire_ok(type(in_mixed_cohort) is bool, "in_mixed_cohort")
+    rot = _rotation(DEFAULT_EXL3_ROTATION, {} if rotation is None else rotation)
+    canon_mask = canonical_period16_mask(rate)
+    mask = canon_mask if period16_mask is None else period16_mask
+    _check_mask(rate, math.floor(rate), mask, canon_mask, "period16_mask")
+    standard = not in_mixed_cohort and mask == canon_mask and rate in STRICT_RATES and rot == DEFAULT_EXL3_ROTATION
+    return TRELLIS_SUFFIX if standard else EXT_TRELLIS_SUFFIX
+
+def _canonical_expert_id(expert) -> int:
+    if type(expert) is int and expert >= 0:
+        return expert
+    _wire_ok(type(expert) is str and expert.isdecimal() and str(int(expert)) == expert, "expert id")
+    return int(expert)
+
+def resolve_moe_expert_role(leaf: str, spec: Mapping | None = None):
+    """Use the declared role if available. Otherwise resolve the expert name."""
+    match = _ANY_EXPERT_LEAF_RE.fullmatch(leaf)
+    role = None
+    if spec is not None:
+        _wire_ok(isinstance(spec, Mapping), f"{leaf} specification")
+        structure = spec.get("structure")
+        if structure == "dense":
+            _wire_ok(_ROUTED_NAME_RE.search(leaf) is None and match is None,
+                     f"{leaf}: expert-named unit cannot be dense")
+            return None
+        if structure == "routed_moe" or "moe_role" in spec:
+            role = spec.get("moe_role")
+            if role is None and {"layer", "expert", "projection"} <= spec.keys():
+                role = spec["layer"], spec["expert"], spec["projection"]
+            _wire_ok(role is not None or match is not None, f"{leaf} routed leaf missing moe_role")
+    if role is None:
+        if match is None:
+            return None
+        role = match.groups()
+    _wire_ok(isinstance(role, (tuple, list)) and len(role) == 3, f"{leaf} moe_role")
+    layer, expert, proj_raw = role
+    _wire_ok(type(layer) is str and layer, f"{leaf} moe_role")
+    proj = _MOE_PROJ_ALIAS.get(proj_raw) if type(proj_raw) is str else None
+    _wire_ok(proj is not None, f"{leaf} unrecognized MoE projection {proj_raw!r}")
+    return layer, _canonical_expert_id(expert), proj
+
+def resolve_cohort_capabilities(compat_profile, must_understand=(), *,
+                                allow_per_expert_mixed=None, allow_split_gate_up=None) -> tuple[bool, bool]:
+    _wire_ok(type(compat_profile) is str and compat_profile in VALID_COMPAT_PROFILES, "compat_profile")
+    validate_must_understand(must_understand, ())
+    _wire_ok(compat_profile != COMPAT_STRICT or not must_understand, "strict profile forbids must_understand")
+    for token, flag in (("per_expert_mixed_k", allow_per_expert_mixed), ("split_gate_up_k", allow_split_gate_up)):
+        _wire_ok(flag is None or type(flag) is bool and flag == (token in must_understand),
+                 f"{token} conflicts with must_understand")
+    return "per_expert_mixed_k" in must_understand, "split_gate_up_k" in must_understand
+
+def moe_cohort_tokens(assignments, gated):
+    _wire_ok(type(gated) is bool, "gated")
     projections, experts = {}, {}
     for (layer, expert, projection), k in assignments.items():
-        proj = projection.removesuffix("_proj")
-        _wire_ok(proj in ("gate", "up", "down"), "MoE projection")
+        proj = _MOE_PROJ_ALIAS.get(projection) if type(projection) is str else None
+        _wire_ok(proj is not None, "MoE projection")
+        row = experts.setdefault((layer, _canonical_expert_id(expert)), {})
+        _wire_ok(proj not in row, "duplicate MoE projection")
+        row[proj] = k
         projections.setdefault((layer, proj), set()).add(k)
-        experts.setdefault((layer, expert), {})[proj] = k
-    if any(len(rates) > 1 for rates in projections.values()):
-        yield "per_expert_mixed_k"
+    mixed_cohorts = frozenset(lp for lp, rates in projections.items() if len(rates) > 1)
+    tokens = []
+    if mixed_cohorts:
+        tokens.append("per_expert_mixed_k")
     if gated and any(r.get("gate") != r.get("up") for r in experts.values()):
-        yield "split_gate_up_k"
+        tokens.append("split_gate_up_k")
+    return tuple(tokens), experts, mixed_cohorts
 
-def validate_moe_projection_cohorts(assignments, *, gated=True, compat_profile=COMPAT_STRICT,
-                                    allow_per_expert_mixed=False, allow_split_gate_up=False):
+_cohort_tokens = moe_cohort_tokens
+
+def validate_bucket_limit(compat_profile, limit):
+    if limit is not None:
+        _wire_ok(type(limit) is int and limit >= 1, "max_buckets_per_layer")
+        _wire_ok(compat_profile != COMPAT_STRICT or limit == 1, "strict max_buckets_per_layer")
+
+def validate_moe_projection_cohorts(assignments, *, gated=True, compat_profile=COMPAT_STRICT, must_understand=(),
+                                    allow_per_expert_mixed=None, allow_split_gate_up=None,
+                                    allow_half_bits=True, max_buckets_per_layer=None):
     """Check a map from (layer, expert, projection) to K."""
-    _wire_ok(compat_profile in (COMPAT_STRICT, COMPAT_EXTENDED), "compat_profile")
+    _wire_ok(type(gated) is bool and type(allow_half_bits) is bool, "cohort flags")
+    mixed_ok, split_ok = resolve_cohort_capabilities(compat_profile, must_understand,
+        allow_per_expert_mixed=allow_per_expert_mixed, allow_split_gate_up=allow_split_gate_up)
+    validate_bucket_limit(compat_profile, max_buckets_per_layer)
     for k in assignments.values():
-        validate_exl3_rate(k, allow_extended=compat_profile == COMPAT_EXTENDED)
-    for token in _cohort_tokens(assignments, gated):
-        allowed = allow_per_expert_mixed if token == "per_expert_mixed_k" else allow_split_gate_up
-        _wire_ok(compat_profile == COMPAT_EXTENDED or allowed, token)
+        validate_exl3_rate(k, allow_half_bits=allow_half_bits, allow_extended=False)
+    tokens, experts, _ = moe_cohort_tokens(assignments, gated)
+    _wire_ok(mixed_ok or "per_expert_mixed_k" not in tokens, "per_expert_mixed_k")
+    _wire_ok(split_ok or "split_gate_up_k" not in tokens, "split_gate_up_k")
+    if max_buckets_per_layer is not None:
+        buckets = {}
+        fields = ("gate", "up", "down") if gated else ("up", "down")
+        for (layer, _), row in experts.items():
+            buckets.setdefault(layer, set()).add(tuple(row.get(p) for p in fields))
+            _wire_ok(len(buckets[layer]) <= max_buckets_per_layer, f"{layer} max_buckets_per_layer")
 
 def derive_required_must_understand(tensor_storage, *, rotation_defaults=None, tensor_keys=(),
-                                    pad_tensors=False, gated=True) -> frozenset[str]:
+                                    pad_tensors=False, gated=True, expected_leaves=None) -> frozenset[str]:
     defaults = {} if rotation_defaults is None else rotation_defaults
-    tokens, assignments = set(), {}
-    _wire_ok(type(pad_tensors) is bool, "pad_tensors")
+    tokens, assignments, trellis_leaves = set(), {}, []
+    _wire_ok(type(pad_tensors) is bool and type(gated) is bool, "pad_tensors or gated")
     if pad_tensors or any(key.startswith(PAD_TENSOR_PREFIX) for key in tensor_keys):
         tokens.add("pad_tensors")
     for leaf, meta in tensor_storage.items():
@@ -209,20 +303,29 @@ def derive_required_must_understand(tensor_storage, *, rotation_defaults=None, t
         if native:
             tokens.add("native_fp8_fp4")
             continue
-        k, mask = meta["bits_per_weight"], meta.get("period16_mask", HALF_MASK)
-        suffix = trellis_tensor_suffix(k, rot, mask)
-        if "stored_tensors" in meta:
-            keys = {leaf + ".trellis", leaf + ".trellis_ext"} & meta["stored_tensors"].keys()
-            _wire_ok(keys == {leaf + suffix}, leaf + suffix)
-        if mask != HALF_MASK:
-            ka = meta.get("ka", math.floor(k))
-            _wire_ok(type(ka) is int and TILE * k == TILE * ka + mask.bit_count(), f"{leaf} mask rate")
+        _wire_ok(not leaf.endswith(".ext"), f"{leaf} cannot end with .ext")
+        k = meta["bits_per_weight"]
+        canon_mask = canonical_period16_mask(k)
+        mask = meta.get("period16_mask", canon_mask)
+        _check_mask(k, meta.get("ka", math.floor(k)), mask, canon_mask, leaf)
+        if mask != canon_mask:
             tokens.add("period16_mask")
         if k in EXTENDED_HALF_RATES:
             tokens.add("extended_half_rates")
-        if match := re.fullmatch(r"(.+\.experts)\.(\d+)\.(gate|up|down)_proj", leaf):
-            assignments[match.groups()] = k
-    return frozenset(tokens.union(_cohort_tokens(assignments, gated)))
+        role = resolve_moe_expert_role(leaf, expected_leaves.get(leaf) if expected_leaves else None)
+        if role is not None:
+            _wire_ok(role not in assignments, f"{leaf} duplicate MoE projection")
+            assignments[role] = k
+        trellis_leaves.append((leaf, meta, k, rot, mask, role))
+    cohort_tokens, _, mixed_cohorts = moe_cohort_tokens(assignments, gated)
+    tokens.update(cohort_tokens)
+    for leaf, meta, k, rot, mask, role in trellis_leaves:
+        in_mixed = role is not None and (role[0], role[2]) in mixed_cohorts
+        suffix = trellis_tensor_suffix(k, rot, mask, in_mixed_cohort=in_mixed)
+        if "stored_tensors" in meta:
+            present = {leaf + TRELLIS_SUFFIX, leaf + EXT_TRELLIS_SUFFIX, leaf + LEGACY_EXT_TRELLIS_SUFFIX}
+            _wire_ok(present & meta["stored_tensors"].keys() == {leaf + suffix}, leaf + suffix)
+    return frozenset(tokens)
 
 def validate_must_understand(declared, required, *, supported=RESERVED_MUST_UNDERSTAND_TOKENS):
     _wire_ok(isinstance(declared, (list, tuple, set, frozenset)) and all(type(t) is str for t in declared)
@@ -281,6 +384,13 @@ def _ple_shapes(leaf, spec, shard):
         shapes[name] = "I16", [min(chunk, rows - start), price.row_words]
     return shapes
 
+def unit_allows_half_bits(unit, name, *, require=_wire_ok):
+    q, a = unit.get("q_half_bits", True), unit.get("allow_half_bits", True)
+    require(type(q) is bool and type(a) is bool, f"{name}: invalid EXL3 half-bit flag")
+    require("q_half_bits" not in unit or "allow_half_bits" not in unit or q == a,
+            f"{name}: allow_half_bits disagrees with q_half_bits")
+    return q and a
+
 def _leaf_shapes(leaf, meta, spec, shards, markers, errors, defaults):
     fmt = meta.get("quant_format")
     entries = {key.removeprefix(leaf + "."): value for key, value in meta["stored_tensors"].items()}
@@ -315,12 +425,13 @@ def _leaf_shapes(leaf, meta, spec, shards, markers, errors, defaults):
     logical = meta.get("logical_shape", [i, o])
     _wire_ok(logical == [i, o] and all(type(d) is int for d in logical), f"{leaf} logical_shape")
     i, o = _padded(i, o)
-    if spec.get("is_dsv4_attn") and k not in STRICT_INT_RATES:
-        errors.append(f"{leaf}: DSV4 attention requires integer K")
+    half = unit_allows_half_bits(spec, leaf)
+    if (spec.get("is_dsv4_attn") or not half) and k not in STRICT_INT_RATES:
+        errors.append(f"{leaf}: DSV4 attention or q_half_bits=False requires integer K")
     marker = markers[leaf + ".mul1"]
     _wire_ok(type(meta["mul1_multiplier"]) is int and meta["mul1_multiplier"] == MUL1_MULTIPLIER
              and type(marker) is bytes and marker == MUL1_MULTIPLIER.to_bytes(4, "little"), leaf + ".mul1")
-    suffix = "trellis_ext" if "trellis_ext" in entries else "trellis"
+    suffix = "ext.trellis" if "ext.trellis" in entries else "trellis"
     shapes = {suffix: ("I16", [i // TILE, o // TILE, int(TILE * k)]), "mul1": ("I32", [])}
     scale = {**DEFAULT_EXL3_ROTATION, **defaults.get("exl3", {}), **meta.get("rotation", {})}["scale_dtype"]
     for name, d in (("su", i), ("sv", o)):
@@ -342,8 +453,8 @@ def _native_shapes(fmt, spec, meta, entries, defaults):
             shapes["weight_scale"] = "F32", [o, 1]
         else:
             _wire_ok(meta["scale_strategy"] == "block" and meta["block_structure"] == [128, 128], "FP8 block")
-            name = "weight_scale_inv" if "weight_scale_inv" in entries else "weight_scale"
-            shapes[name] = "F32", [-(-o // 128), -(-i // 128)]
+            _wire_ok("weight_scale" not in entries, "FP8 block forbids weight_scale")
+            shapes["weight_scale_inv"] = "F32", [-(-o // 128), -(-i // 128)]
     else:
         group = 16 if fmt == "nvfp4" else 32
         _wire_ok(type(meta["group_size"]) is int and meta["group_size"] == group and i % group == 0, "native group")
@@ -398,7 +509,7 @@ def validate_strict_exllamav3_1_7(cfg, qcfg, shard_headers, marker_bytes_map, ar
         own = _exl3_summary(summary)
         _wire_ok(type(allow_missing_config_qcfg) is bool and (allow_missing_config_qcfg and "quantization_config" not in cfg
                  or _exl3_summary(cfg["quantization_config"]) == own), "config parity")
-        _wire_ok(qcfg["format_version"] == FORMAT_VERSION and qcfg["compat_profile"] in (COMPAT_STRICT, COMPAT_EXTENDED)
+        _wire_ok(qcfg["format_version"] == FORMAT_VERSION and qcfg["compat_profile"] in VALID_COMPAT_PROFILES
                  and qcfg["quant_method"] == QUANT_METHOD and qcfg["codebook"] == CODEBOOK, "format or profile")
         expected = arch_info["expected_leaves"]
         _wire_ok(storage.keys() == expected.keys(), "leaf inventory")
@@ -406,7 +517,7 @@ def validate_strict_exllamav3_1_7(cfg, qcfg, shard_headers, marker_bytes_map, ar
         defaults = qcfg.get("rotation_defaults", {})
         pad = qcfg.get("shard_alignment", {}).get("pad_tensors", False)
         required = derive_required_must_understand(storage, rotation_defaults=defaults, tensor_keys=tensors,
-                                                  pad_tensors=pad, gated=arch_info.get("gated", True))
+                                                  pad_tensors=pad, gated=arch_info.get("gated", True), expected_leaves=expected)
         declared = qcfg["must_understand"]
         _wire_ok(type(declared) is list and (not pads or pad), "extension metadata")
         validate_must_understand(declared, required)

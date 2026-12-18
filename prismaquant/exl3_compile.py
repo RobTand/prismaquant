@@ -20,7 +20,7 @@ from .exl3_pool import CacheKey, Exl3Reader, require_exl3_version
 from .exl3_spec import (ALIGN_4K, ALIGN_128, CODEBOOK, COMPAT_EXTENDED, COMPAT_STRICT, DEFAULT_EXL3_ROTATION,
                         DEFAULT_NATIVE_ROTATION, FORMAT_VERSION, MAX_SAFETENSORS_HEADER_BYTES, MUL1_MARKER_BYTES,
                         MUL1_MULTIPLIER, PAD_TO, QUANT_METHOD, TORCH_TO_WIRE_DTYPE, derive_required_must_understand,
-                        validate_compute_hint, validate_strict_exllamav3_1_7)
+                        moe_cohort_tokens, resolve_moe_expert_role, validate_compute_hint, validate_strict_exllamav3_1_7)
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
 
 SIDECAR, INDEX, SUMS = "ngram_embedding.safetensors", "model.safetensors.index.json", "SHA256SUMS"
@@ -250,6 +250,25 @@ def _whole(rate):
     return int(rate) if rate == int(rate) else rate
 
 
+def _release_renames(entries, leaves, gated, expected_model, sidecar_keys):
+    if any(leaf.endswith(".ext") for leaf in leaves):
+        raise ValueError("EXL3 leaf name cannot end with .ext")
+    assignments, leaf_roles = {}, {}
+    for leaf, (key, _, _) in entries.items():
+        role = resolve_moe_expert_role(leaf, leaves[leaf])
+        if role is not None:
+            if role in assignments:
+                raise ValueError(f"{leaf} duplicate MoE projection")
+            assignments[role] = _whole(key.rate)
+            leaf_roles[leaf] = role
+    _, _, mixed_cohorts = moe_cohort_tokens(assignments, gated)
+    rename_map = {f"{leaf}.trellis": f"{leaf}.ext.trellis" for leaf, (layer, _, proj) in leaf_roles.items()
+                  if (layer, proj) in mixed_cohorts and "trellis" in entries[leaf][1]}
+    if rename_map and set(rename_map.values()) & ((expected_model - rename_map.keys()) | sidecar_keys):
+        raise ValueError("EXL3 .ext.trellis rename collides with an existing tensor")
+    return rename_map
+
+
 def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, shard_size_mb=4096, head_leaf="lm_head",
                        codebook=CODEBOOK, out_scales="auto", mtp_bits=None, strict_only=False,
                        expected_exl3_version=None, mtp_model=False, vision_model=False, write_sha256sums=True,
@@ -283,8 +302,6 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
     sidecar_src = src_headers.get(SIDECAR)
     sidecar_keys = frozenset(sidecar_src["tensors"]) if sidecar_src is not None else frozenset()
     replaced_packed = _replaced_packed_keys(src_headers, leaves, entries, arch_info.get("packed_source_tensors"))
-    backend = (_Exllamav3Backend(require_exl3_version(version), {leaf: sz for leaf, (_, _, sz) in entries.items()},
-                                 sidecar_keys | replaced_packed) if backend is None else backend)
     expected_model = set()
     for file, shard in src_headers.items():
         is_sidecar = file == SIDECAR
@@ -302,6 +319,11 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
                 expected_model.add(key)
     for leaf, (_, header, _) in entries.items():
         expected_model.update(f"{leaf}.{name}" for name in header)
+    gated = arch_info.get("gated", True)
+    rename_map = _release_renames(entries, leaves, gated, expected_model, sidecar_keys)
+    if backend is None:
+        backend = _Exllamav3Backend(require_exl3_version(version), {leaf: sz for leaf, (_, _, sz) in entries.items()},
+                                    sidecar_keys | replaced_packed)
     params = sum(leaves[leaf]["in_f"] * leaves[leaf]["out_f"] for leaf in entries)
     disk = sum(end - begin for _, header, _ in entries.values() for begin, end in (h["data_offsets"] for h in header.values()))
     bits = 8 * (disk - MUL1_MARKER_BYTES * len(entries)) / params
@@ -332,10 +354,12 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
         weight_map = {k: file for file in model_files for k in headers[file]["tensors"]}
         if os.path.lexists(raw / INDEX) and json.loads(_read_regular(raw / INDEX)).get("weight_map") != weight_map:
             raise RuntimeError("EXL3 compile index differs from the emitted shards")
+        if rename_map:
+            weight_map = {rename_map.get(k, k): file for k, file in weight_map.items()}
         files, shards = {}, {}
         for name, shard in sorted(headers.items()):
             start = starts[name]
-            parts = {k: (h, (str(raw / name), start + h["data_offsets"][0], start + h["data_offsets"][1]))
+            parts = {rename_map.get(k, k): (h, (str(raw / name), start + h["data_offsets"][0], start + h["data_offsets"][1]))
                      for k, h in shard["tensors"].items()}
             payload, header, length, files[name] = write_aligned_shard(
                 release / name, parts, metadata=shard.get("__metadata__"))
@@ -373,7 +397,7 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
         summary.update(({"head_bits": head_bits} if head_bits is not None else {})
                        | ({"mtp_bits": mtp_bits} if mtp_model and mtp_bits is not None else {}))
         required = sorted(derive_required_must_understand(storage, rotation_defaults=summary.get("rotation_defaults"),
-                                                          tensor_keys=sizes, gated=arch_info.get("gated", True)))
+                                                          tensor_keys=sizes, gated=gated, expected_leaves=leaves))
         summary.update(must_understand=required, compat_profile=COMPAT_EXTENDED if required else COMPAT_STRICT)
         cfg = _strip_provenance(cfg)
         if separate:
@@ -436,7 +460,7 @@ class _Exllamav3Backend:
         config = Config.from_directory(args["in_dir"])
         config.stc = _pool_collection(config.stc, Exl3Reader(pool), keys, self.sizes, self.hidden_keys)
         model = Model.from_config(config)
-        # quant_config.py:39 raises KeyError on .trellis_ext; compile_checkpoint writes that file itself.
+        # compile_checkpoint writes the config so it can describe .ext.trellis keys.
         with _QCFG_HOOK:
             original, upstream.create_quantization_config_json = upstream.create_quantization_config_json, lambda _: None
             try:

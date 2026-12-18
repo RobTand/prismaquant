@@ -4,9 +4,9 @@ from .exl3_spec import EXTENDED_HALF_RATES, PAD_TO, exl3_linear_bytes
 
 def check_exl3_header(header, rate, shape=None):
     names = set(header)
-    has_ext, has_std = "trellis_ext" in names, "trellis" in names
+    has_ext, has_std = "ext.trellis" in names, "trellis" in names
     if (has_ext == has_std or not {"suh", "svh", "mul1"} <= names
-            or not names <= {"trellis", "trellis_ext", "suh", "svh", "mul1", "bias"}):
+            or not names <= {"trellis", "ext.trellis", "suh", "svh", "mul1", "bias"}):
         raise ValueError("unexpected EXL3 tensor inventory")
     suh, svh, mul1 = header["suh"], header["svh"], header["mul1"]
     scale_dtype = suh["dtype"]
@@ -20,7 +20,7 @@ def check_exl3_header(header, rate, shape=None):
     need_ext = scale_dtype == "BF16" or rate in EXTENDED_HALF_RATES
     if has_ext != need_ext:
         raise ValueError("trellis suffix disagrees with scale dtype or rate")
-    trellis = header["trellis_ext" if has_ext else "trellis"]
+    trellis = header["ext.trellis" if has_ext else "trellis"]
     layout = exl3_linear_bytes(*(reversed(shape) if shape is not None else (in_pad, out_pad)), rate)
     if shape is not None and (has_ext or (in_pad, out_pad) != (layout.in_pad, layout.out_pad)):
         raise ValueError("EXL3 requires strict FP16 scales padded to the native shape")

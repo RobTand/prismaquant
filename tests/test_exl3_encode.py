@@ -267,12 +267,12 @@ def test_zero_scale_refused_on_live_channel_and_allowed_on_dead_or_padded(unifie
     assert res.tensors["svh"][0] == 0 and res.tensors["svh"][120] == 0
 
 
-def test_bf16_fallback_emits_trellis_ext(unified):
+def test_bf16_fallback_emits_ext_trellis(unified):
     wide = torch.ones(128, dtype=torch.float32)
     wide[0] = 2.0 ** -30
     res = exl3_encode.encode_linear(torch.ones(128, 128), hessian(128), 4, ["cpu"], allow_bf16=True,
                                     backend=FakeQuantize(suh=wide, svh=torch.ones(128, dtype=torch.float32)))
-    assert res.scale_dtype == "bf16" and "trellis_ext" in res.tensors and "trellis" not in res.tensors
+    assert res.scale_dtype == "bf16" and "ext.trellis" in res.tensors and "trellis" not in res.tensors
 
 
 def test_batch_keeps_a_cloned_shared_hessian_shared(unified):

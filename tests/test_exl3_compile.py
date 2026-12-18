@@ -31,7 +31,7 @@ def pool_tensors(in_f, out_f, rate, bf16):
     i, o = -(-in_f // 128) * 128, -(-out_f // 128) * 128
     g = torch.Generator().manual_seed(in_f * 7 + out_f)
     scale = torch.bfloat16 if bf16 else torch.float16
-    return {"trellis_ext" if bf16 else "trellis": torch.randint(0, 999, (i // 16, o // 16, int(16 * rate)), generator=g,
+    return {"ext.trellis" if bf16 else "trellis": torch.randint(0, 999, (i // 16, o // 16, int(16 * rate)), generator=g,
                                                                 dtype=torch.int16),
             "suh": (torch.rand(i, generator=g) + 1).to(scale), "svh": (torch.rand(o, generator=g) + 1).to(scale),
             "mul1": torch.tensor(MARK, dtype=torch.int32)}
@@ -498,7 +498,7 @@ def test_pool_collection_overlays_and_hides_replaced_unit(tmp_path, monkeypatch)
     assert all(not stc.has_tensor(k) and stc.get_tensor(k, optional=True) is None for k in hidden)
     assert not (hidden & stc.list_tensors("model", only_serializable=True).keys())
     assert not (hidden & stc.get_tensors("model").keys())
-    assert stc.has_tensor_group(Q, [["trellis", "trellis_ext"], "suh", "svh", "mul1"])
+    assert stc.has_tensor_group(Q, [["trellis", "ext.trellis"], "suh", "svh", "mul1"])
     assert not stc.has_tensor_group(Q, ["weight"])
     assert stc.get_tensor_size(f"{Q}.weight", optional=True) == 0 and stc.get_tensor(f"{Q}.weight", optional=True) is None
     with pytest.raises(ValueError, match="replaced"):

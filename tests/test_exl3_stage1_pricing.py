@@ -88,11 +88,11 @@ def test_strict_decode_inventory():
     data = tensors(2)
     marker, trellis, suh = (data[n] for n in ("mul1", "trellis", "suh"))
     for fields in (dict(mul1=marker + 1), dict(mul1=marker.long()), dict(mul1=marker[None]), dict(mcg=marker),
-                   dict(trellis_ext=trellis), dict(trellis=trellis.int()), dict(trellis=trellis[:, :-1]),
+                   {"ext.trellis": trellis}, dict(trellis=trellis.int()), dict(trellis=trellis[:, :-1]),
                    dict(suh=suh.bfloat16()), dict(svh=suh), dict(suh=suh[None])):
         with pytest.raises(ValueError):
             cache.decode_linear_tensors(data | fields, 129, 257, 2, backend=Decoder(2))
-    extended = dict(trellis_ext=trellis, mul1=marker, suh=suh.bfloat16(), svh=data["svh"].bfloat16())
+    extended = {"ext.trellis": trellis, "mul1": marker, "suh": suh.bfloat16(), "svh": data["svh"].bfloat16()}
     with pytest.raises(ValueError, match="strict FP16"):
         cache.decode_linear_tensors(extended, 129, 257, 2, backend=Decoder(2))
     for i, o in [(0, 257), (129, -1), (128, 257), (257, 257), (129, 385), (129, 256)]:

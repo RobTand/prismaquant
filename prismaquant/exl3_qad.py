@@ -21,12 +21,12 @@ from torch.nn import functional as F
 
 from .digests import IncrementalSha256, bytes_sha256hex
 from .exl3_header import check_exl3_header
-from .exl3_spec import FP16_MAX, FP16_NORMAL_MIN, MUL1_MULTIPLIER, PAD_TO, STRICT_RATES, TILE
+from .exl3_spec import FP16_MAX, FP16_NORMAL_MIN, LEGACY_EXT_TRELLIS_SUFFIX, MUL1_MULTIPLIER, PAD_TO, STRICT_RATES, TILE
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
 
 PathLike = str | Path
 _QAD_FLOATS = {"F16": torch.float16, "BF16": torch.bfloat16, "F32": torch.float32}
-_QAD_FROZEN = (".trellis", ".trellis_ext", ".mul1")
+_QAD_FROZEN = (".trellis", ".ext.trellis", ".mul1")
 
 
 def _qad_require(ok: object, message: str) -> None:
@@ -266,6 +266,12 @@ class Mul1ScaleAdapter(nn.Module):
         return materialize_scales(suh_f16, svh_f16, self.r_u, self.r_v)
 
 
+def _split_mul1_key(key: str) -> tuple[str, str]:
+    if key.endswith(".ext.trellis"):
+        return key[:-len(".ext.trellis")], "ext.trellis"
+    return key.rpartition(".")[::2]
+
+
 def resolve_norm_consumers(norm_key: str, keys: Iterable[str], *, layout: str = "ungrouped",
                            expert_count: int = 0, shared_expert: bool = False,
                            shared_gate: bool = False) -> tuple[str, ...]:
@@ -300,7 +306,7 @@ def resolve_norm_consumers(norm_key: str, keys: Iterable[str], *, layout: str = 
         if shared_gate:
             routers.append("shared_expert_gate")
     prefix = (layer + "." if layer else "") + branch + "."
-    present = {key[len(prefix):].rsplit(".", 1)[0] for key in keys if key.startswith(prefix)
+    present = {_split_mul1_key(key[len(prefix):])[0] for key in keys if key.startswith(prefix)
                and key.endswith((".suh", ".svh", ".weight", *_QAD_FROZEN))}
     _qad_require(present - excluded == set(names + routers), f"incomplete or mixed consumers of {norm_key}")
     result = []
@@ -417,15 +423,17 @@ def _qad_leaves(header: ShardHeader) -> dict[str, Mul1Leaf]:
     entries = header.tensors
     inventory: dict[str, dict[str, str]] = {}
     for key in entries:
-        prefix, _, suffix = key.rpartition(".")
+        _qad_require(not key.endswith(LEGACY_EXT_TRELLIS_SUFFIX), f"invalid trellis suffix at {key}")
+        prefix, suffix = _split_mul1_key(key)
         inventory.setdefault(prefix, {})[suffix] = key
     leaves = {}
     for prefix, names in sorted(inventory.items()):
-        if not names.keys() & {"suh", "svh", "mul1", "trellis_ext"}:
+        if not names.keys() & {"suh", "svh", "mul1", "ext.trellis"}:
             if "trellis" not in names or len(entries[names["trellis"]]["shape"]) == 2:
                 continue
-        trellises = names.keys() & {"trellis", "trellis_ext"}
-        _qad_require(prefix and len(trellises) == 1 and names.keys() - trellises - {"bias"} == {"suh", "svh", "mul1"},
+        trellises = names.keys() & {"trellis", "ext.trellis"}
+        _qad_require(prefix and not prefix.endswith(".ext") and len(trellises) == 1
+                     and names.keys() - trellises - {"bias"} == {"suh", "svh", "mul1"},
                      f"missing or mixed mul1 tensors at {prefix}")
         suffix, = trellises
         t, u, v, marker = (entries[names[k]] for k in (suffix, "suh", "svh", "mul1"))
@@ -434,7 +442,7 @@ def _qad_leaves(header: ShardHeader) -> dict[str, Mul1Leaf]:
         m, n = rows * TILE, cols * TILE
         k = words // TILE if words % TILE == 0 else words / TILE
         if suffix == "trellis":
-            _qad_require(k in STRICT_RATES, f"requires trellis_ext at {prefix}")
+            _qad_require(k in STRICT_RATES, f"requires ext.trellis at {prefix}")
             check_exl3_header({s: entries[key] for s, key in names.items()}, k)
         else:
             # Custom rotations and masks can require the extension even at a strict rate.

@@ -308,8 +308,8 @@ def test_packed_source_needs_compilation(arm, tmp_path, name):
 
 
 def test_extended_tensor(arm):
-    arm["backend"].config(None).stc.tensor_file_map["other.trellis_ext"] = "extra"
-    with pytest.raises(ValueError, match=r"strict EXL3 eval refuses \.trellis_ext"):
+    arm["backend"].config(None).stc.tensor_file_map["other.ext.trellis"] = "extra"
+    with pytest.raises(ValueError, match=r"strict EXL3 eval refuses \.ext\.trellis"):
         ev.exl3_eval(**arm)
 
 

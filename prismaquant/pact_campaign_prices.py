@@ -234,8 +234,9 @@ def allowed_decoder_rates(allowed_formats, family, contract):
 def assemble_exl3_prices(spec, base, output):
     from .exl3_spec import parse_exl3_format_name
     from .pact_continuous_surface import measurement_protocol, require_b2_measurement
-    from .pact_v2_binder import EXL3_BYTE_SCOPE, exl3_fixed_bytes
+    from .pact_v2_binder import EXL3_BYTE_SCOPE, EXL3_COMPAT_STRICT, _unit_allows_half_bits, exl3_fixed_bytes, exl3_schedule_policy
 
+    compat_profile, must_understand, max_buckets, _ = exl3_schedule_policy(spec)
     units, costs, protocol = spec["units"], {}, None
     for ref in spec["sensitivity"]:
         doc = read_pin(base, ref)
@@ -250,6 +251,7 @@ def assemble_exl3_prices(spec, base, output):
         for name, menu in doc["per_unit"].items():
             require(name in units and name not in costs, f"unknown or duplicate B2 unit {name}")
             unit = units[name]
+            half = _unit_allows_half_bits(unit, name)
             shape = [unit["out_features"], unit["in_features"]]
             costs[name] = {}
             for fmt, row in menu.items():
@@ -258,15 +260,20 @@ def assemble_exl3_prices(spec, base, output):
                 b2 = row["b2"]
                 require(type(b2) in (int, float) and isfinite(b2) and b2 >= 0 and row.get("shape", shape) == shape,
                         f"invalid B2 at {name}/{fmt}")
-                if unit.get("allow_half_bits", True) or type(rate) is int:
+                if half or type(rate) is int:
                     costs[name][fmt] = row
     require(costs.keys() == units.keys() and costs, "incomplete EXL3 B2 unit roster")
     fixed = {k: spec[k] for k in ("fixed_wire", "fixed_resident", "embedding", "ngram") if k in spec}
     wire, resident = exl3_fixed_bytes(fixed)
     gated = spec.get("gated", True)
-    blocks = exl3_block_options(units, costs, gated=gated, degree=len(resident), phase_ms=spec.get("phase_ms", {"capacity": 0}))
+    blocks = exl3_block_options(units, costs, gated=gated, degree=len(resident), phase_ms=spec.get("phase_ms", {"capacity": 0}),
+                                compat_profile=compat_profile, must_understand=must_understand)
     schedule = dict(lane="exl3", byte_scope=EXL3_BYTE_SCOPE, units=units, gated=gated, blocks=list(blocks),
                     fixed=fixed, fixed_wire=wire, fixed_resident=resident, token_scope=protocol[0])
+    if compat_profile != EXL3_COMPAT_STRICT or must_understand:
+        schedule.update(compat_profile=compat_profile, must_understand=must_understand)
+    if max_buckets is not None:
+        schedule["max_buckets_per_layer"] = max_buckets
     if "allowed_formats" in spec:
         schedule = subset_priced_schedule(schedule, spec["allowed_formats"])
     ref = write(output, "schedule.json", codec.encoded(schedule))

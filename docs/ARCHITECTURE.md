@@ -35675,8 +35675,17 @@ channels in FP64 before the F16 cast. `resolve_norm_consumers` and
 `fold_rmsnorm_scales` apply the RMSNorm fold across all declared inputs.
 `inspect_mul1_header` checks leaf layouts, and `rewrite_mul1_scales_safetensors`
 stages paired scales and explicit RMSNorm updates while preserving header,
-padding tail, `.trellis`, `.trellis_ext` and `.mul1` bytes. The writer keeps
+padding tail, `.trellis`, `.ext.trellis` and `.mul1` bytes. The writer keeps
 BF16 scales read-only and rejects `bf16_escalation` and diagnostic clamps.
+
+PR 7 lets extended EXL3 schedules declare `per_expert_mixed_k` and
+`split_gate_up_k` independently. `prismaquant/pact_v2_binder.py:225` keeps
+gate and up together unless the schedule declares the split. A bucket limit
+on mixed rates requires one block per MoE layer. The 11 rates stay the same.
+`prismaquant/exl3_compile.py:253` writes `.ext.trellis` for every expert in
+each mixed projection, including expert zero. The pool keeps its original keys.
+`prismaquant/exl3_spec.py:1` checks both expert naming schemes, integer masks,
+half-bit flags and the inverse scales for 128 by 128 FP8 blocks.
 
 Three artifact containers, one allocator (a fourth, the Gridbook codebook lane,
 was retired 2026-09-02 — §9.2). `EXPORT_CONTAINER` picks the lane (§3.3) and
