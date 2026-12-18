@@ -2817,6 +2817,17 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/exl3_header",
+    srcs = [
+        "prismaquant/exl3_header.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/exl3_spec",
+    ],
+)
+
+pq_py_library(
     name = "archive/refactor_2026-10-16/tools/refactor_routed_replay_owner",
     srcs = [
         "archive/refactor_2026-10-16/tools/refactor_routed_replay_owner.py",
@@ -6853,7 +6864,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
-        ":prismaquant/exl3_pool",
+        ":prismaquant/exl3_header",
         ":prismaquant/exl3_spec",
         ":prismaquant/safetensors_header",
         "@pq_pip//torch",
@@ -10712,8 +10723,8 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/digests",
         ":prismaquant/exl3_backend",
+        ":prismaquant/exl3_header",
         ":prismaquant/exl3_spec",
-        ":prismaquant/memory_management",
         ":prismaquant/mount_facts",
         ":prismaquant/safetensors_header",
         "@pq_pip//numpy",
@@ -16953,7 +16964,6 @@ pq_py_library(
         ":prismaquant/exl3_pool",
         ":prismaquant/exl3_spec",
         ":prismaquant/fp8_block_decode",
-        ":prismaquant/hardware_tiers",
         ":prismaquant/io_engine",
         ":prismaquant/pact_campaign_fisher",
         ":prismaquant/pact_campaign_io",

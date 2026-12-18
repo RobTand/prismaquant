@@ -20,7 +20,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from .digests import IncrementalSha256, bytes_sha256hex
-from .exl3_pool import check_exl3_header
+from .exl3_header import check_exl3_header
 from .exl3_spec import FP16_MAX, FP16_NORMAL_MIN, MUL1_MULTIPLIER, PAD_TO, STRICT_RATES, TILE
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
 

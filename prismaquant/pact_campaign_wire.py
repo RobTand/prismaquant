@@ -1070,10 +1070,11 @@ def _exl3_wire_pools(spec, base, shard, root):
                 entry = (directory / entry).resolve()
                 paths.append(str(entry))
             else:
-                from .hardware_tiers import MEMORY, Tier
-                require(owner is spec and isinstance(entry, Tier) and entry.name, "invalid EXL3 pool")
-                if entry.name not in MEMORY:
-                    paths.append(os.path.realpath(entry.name))
+                name = getattr(entry, "name", None)
+                require(owner is spec and type(name) is str and name and callable(getattr(entry, "admits", None))
+                        and hasattr(entry, "bytes_per_second"), "invalid EXL3 pool")
+                if name not in ("device", "pinned"):
+                    paths.append(os.path.realpath(name))
             pools.append(entry)
         return pools, paths
 

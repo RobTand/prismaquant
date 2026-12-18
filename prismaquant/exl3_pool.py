@@ -16,6 +16,7 @@ import threading
 
 from .digests import DIRECT_ASCII_STRICT as codec
 from .exl3_backend import _exl3_decoder, exl3_device, require_exl3_version as require_exl3_version
+from .exl3_header import check_exl3_header as check_exl3_header
 from .exl3_spec import CODEBOOK, MAX_SAFETENSORS_HEADER_BYTES, format_exl3_name, validate_exl3_rate
 
 SCHEMA = "prismaquant.exl3_cache.v2"
@@ -64,36 +65,6 @@ def _cache_entry_bytes(fd, offset, size):
         chunks.append(chunk)
         offset, size = offset + len(chunk), size - len(chunk)
     return b"".join(chunks)
-
-
-def check_exl3_header(header, rate, shape=None):
-    from .exl3_spec import EXTENDED_HALF_RATES, PAD_TO, exl3_linear_bytes
-
-    names = set(header)
-    has_ext, has_std = "trellis_ext" in names, "trellis" in names
-    if (has_ext == has_std or not {"suh", "svh", "mul1"} <= names
-            or not names <= {"trellis", "trellis_ext", "suh", "svh", "mul1", "bias"}):
-        raise ValueError("unexpected EXL3 tensor inventory")
-    suh, svh, mul1 = header["suh"], header["svh"], header["mul1"]
-    scale_dtype = suh["dtype"]
-    if (scale_dtype not in ("F16", "BF16") or svh["dtype"] != scale_dtype
-            or mul1["dtype"] != "I32" or mul1["shape"] != []
-            or len(suh["shape"]) != 1 or len(svh["shape"]) != 1):
-        raise ValueError("invalid EXL3 scale or marker header")
-    in_pad, out_pad = suh["shape"][0], svh["shape"][0]
-    if not in_pad or not out_pad or in_pad % PAD_TO or out_pad % PAD_TO:
-        raise ValueError("unpadded EXL3 scale dimensions")
-    need_ext = scale_dtype == "BF16" or rate in EXTENDED_HALF_RATES
-    if has_ext != need_ext:
-        raise ValueError("trellis suffix disagrees with scale dtype or rate")
-    trellis = header["trellis_ext" if has_ext else "trellis"]
-    layout = exl3_linear_bytes(*(reversed(shape) if shape is not None else (in_pad, out_pad)), rate)
-    if shape is not None and (has_ext or (in_pad, out_pad) != (layout.in_pad, layout.out_pad)):
-        raise ValueError("EXL3 requires strict FP16 scales padded to the native shape")
-    if trellis["dtype"] != "I16" or trellis["shape"] != list(layout.trellis_shape):
-        raise ValueError("trellis header disagrees with cache key rate or shape")
-    if "bias" in header and (header["bias"]["dtype"] != "F16" or header["bias"]["shape"] != [out_pad]):
-        raise ValueError("invalid EXL3 bias header")
 
 
 def _safetensors_metadata(read, size, key, where, shape=None):
@@ -226,8 +197,8 @@ class Exl3Reader:
 
         if not self.pin:
             return torch.empty(size, dtype=torch.uint8), 0
-        from .memory_management import pinned_allocation_bytes
-        held = pinned_allocation_bytes(size)
+        # Torch's pinned allocator rounds every request up to a power of two.
+        held = 1 << (size - 1).bit_length()
         with _PINNED_LOCK:
             if self._host_fits is not None and not self._host_fits(_PINNED_HELD + held):
                 raise MemoryError(f"the host refuses a {held}-byte pinned EXL3 load buffer")
