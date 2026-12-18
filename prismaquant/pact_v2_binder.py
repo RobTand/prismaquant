@@ -212,6 +212,17 @@ def _unit_allows_half_bits(unit, name):
     return exl3_spec.unit_allows_half_bits(unit, name, require=coverage.require)
 
 
+unit_allows_half_bits = _unit_allows_half_bits
+
+
+def extended_assignment_rate(fmt, compat_profile, tokens):
+    coverage.require(compat_profile == exl3_spec.COMPAT_EXTENDED, f"{fmt} requires the extended profile")
+    r = exl3_lane.parse_extended_format_name(fmt)
+    required = exl3_spec.extended_leaf_tokens(exl3_spec.EXTENDED_FORMAT, r.k, r.mask)
+    coverage.require(required <= tokens, f"{fmt} requires {sorted(required)}")
+    return r
+
+
 def exl3_schedule_policy(spec):
     profile = spec.get("compat_profile", EXL3_COMPAT_STRICT)
     tokens = spec.get("must_understand", [])
@@ -249,25 +260,33 @@ def exl3_cohorts(units, gated, *, compat_profile=EXL3_COMPAT_STRICT, must_unders
 def validate_exl3_assignment(assignment, units, roles, gated, degree, *, compat_profile=EXL3_COMPAT_STRICT,
                              must_understand=(), max_buckets_per_layer=None):
     exl3_spec.resolve_cohort_capabilities(compat_profile, must_understand)
+    tokens = frozenset(must_understand)
     wire = resident = 0
     projections = {}
     for name, fmt in assignment.items():
         unit = units[name]
         coverage.require(exl3_lane.is_exl3_format_name(fmt), f"{name}: expected EXL3 format")
-        rate = exl3_spec.q256_to_rate(_bound_format_rate(fmt, unit["structure"])[1])
+        family, q256 = _bound_format_rate(fmt, unit["structure"])
+        half = unit_allows_half_bits(unit, name)
+        fields = dict(has_bias=unit.get("has_bias", False))
+        if family == exl3_lane.EXTENDED_FAMILY:
+            r = extended_assignment_rate(fmt, compat_profile, tokens)
+            coverage.require(half or not r.mask, f"{name}: fractional EXL3 rate disabled")
+            rate, price = r.k, exl3_spec.trellis_linear_bytes
+            fields["tile_words"] = r.words
+        else:
+            rate, price = exl3_spec.q256_to_rate(q256), exl3_spec.exl3_linear_bytes
+            fields.update(rate=rate, allow_half_bits=half)
         if name in roles:
             projections[roles[name]] = rate
         i, o = unit["in_features"], unit["out_features"]
-        half = _unit_allows_half_bits(unit, name)
         axis = unit.get("tp_axis", "replicated")
         coverage.require(axis in ("row", "column", "replicated"), f"{name}: invalid EXL3 geometry")
-        fields = dict(has_bias=unit.get("has_bias", False), allow_half_bits=half)
-        layout = exl3_spec.exl3_linear_bytes(i, o, rate, **fields)
+        layout = price(i, o, **fields)
         wire += layout.disk_bytes
         if degree > 1 and axis != "replicated":
             coverage.require((i if axis == "row" else o) % degree == 0, f"{name}: uneven EXL3 partition")
-            layout = exl3_spec.exl3_linear_bytes(i // degree if axis == "row" else i,
-                                                 o // degree if axis == "column" else o, rate, **fields)
+            layout = price(i // degree if axis == "row" else i, o // degree if axis == "column" else o, **fields)
         resident += layout.resident_bytes
     exl3_spec.validate_moe_projection_cohorts(projections, gated=gated, compat_profile=compat_profile,
                                              must_understand=must_understand, max_buckets_per_layer=max_buckets_per_layer)

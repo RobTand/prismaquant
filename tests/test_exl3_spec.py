@@ -122,18 +122,19 @@ def test_scale_interval_and_advisory_hints():
 
 
 def test_bidirectional_requirements():
-    meta = dict(quant_format="exl3", bits_per_weight=2.5, period16_mask=0x5555)
+    meta = dict(quant_format="exl3_ext", bits_per_weight=2.5, period16_mask=0x5555)
     tokens = ex.derive_required_must_understand({"q": meta})
-    assert tokens == {"period16_mask"} and ex.trellis_tensor_suffix(2.5, period16_mask=0x5555) == ".ext.trellis"
+    assert tokens == {"period16_mask"} and ex.trellis_tensor_suffix("exl3_ext") == ".ext.trellis"
     with pytest.raises(ValueError, match="rate"):
-        ex.trellis_tensor_suffix(4.0, period16_mask=0)
-    assert ex.trellis_tensor_suffix(2.5) == ".trellis"
-    assert ex.trellis_tensor_suffix(2, {"sides": "in_only"}) == ".ext.trellis"
+        ex.resolve_extended_rate(4.0, 0)
+    assert ex.trellis_tensor_suffix("mul1") == ".trellis"
+    assert ex.extended_leaf_tokens("exl3_ext", 2, rotation={"sides": "in_only"}) == {"custom_rotation"}
     for k in (4.5, 5.5, 6.5):
         name = ex.format_exl3_name(k, allow_extended=True)
         assert ex.parse_exl3_format_name(name, allow_extended=True) == k
-        assert ex.trellis_tensor_suffix(k) == ".ext.trellis"
-        assert ex.derive_required_must_understand({"k": dict(quant_format="exl3", bits_per_weight=k)}) == {"extended_half_rates"}
+        assert ex.trellis_tensor_suffix("exl3_ext") == ".ext.trellis"
+        leaf = dict(quant_format="exl3_ext", bits_per_weight=k)
+        assert ex.derive_required_must_understand({"k": leaf}) == {"extended_half_rates"}
     ex.validate_must_understand(["pad_tensors"], set(), supported=ex.DAY1_SUPPORTED_TOKENS)
     for declared, supported in (([], tokens), (["period16_mask", "unknown"], ex.RESERVED_MUST_UNDERSTAND_TOKENS),
                                 (["period16_mask"], ex.DAY1_SUPPORTED_TOKENS)):
@@ -187,14 +188,14 @@ def add_leaf(case, name, spec, tensors, *, file=MODEL, **meta):
         qcfg["tensor_storage"][name] = dict(stored_tensors=stored, **meta)
 
 
-def checkpoint(*tokens, suffix="trellis", words=40, rate=2.5, scales="F16", extras=None, **meta):
+def checkpoint(*tokens, suffix="trellis", words=40, rate=2.5, scales="F16", extras=None, quant_format="exl3", **meta):
     summary = dict(quant_method="exl3", format_version="1.0", codebook="mul1", bits=2.61,
                    compat_profile="extended" if tokens else ex.COMPAT_STRICT, must_understand=list(tokens))
     cfg = dict(quantization_config=copy.deepcopy(summary), tie_word_embeddings=False,
                text_config=dict(tie_word_embeddings=False))
     case = cfg, dict(summary, tensor_storage={}), {}, {}, dict(expected_leaves={}, has_separate_lm_head=True)
     layout = {suffix: ("I16", [8, 16, words]), "suh": (scales, [128]), "svh": (scales, [256]), "mul1": ("I32", [])}
-    add_leaf(case, "lm_head", dict(in_f=120, out_f=250), layout | (extras or {}), quant_format="exl3",
+    add_leaf(case, "lm_head", dict(in_f=120, out_f=250), layout | (extras or {}), quant_format=quant_format,
              bits_per_weight=rate, mul1_multiplier=2212286765, **meta)
     return case
 
@@ -298,11 +299,12 @@ def test_extensions_require_both_declarations_and_physical_suffixes():
     for rate in (True, math.nan, math.inf):
         malformed(checkpoint(rate=rate))
     malformed(checkpoint(suffix="ext.trellis"))
-    malformed(checkpoint("period16_mask", period16_mask=0x5555))
-    malformed(checkpoint(suffix="ext.trellis", period16_mask=0x5555))
-    for case in (checkpoint("period16_mask", suffix="ext.trellis", period16_mask=0x5555),
-                 checkpoint("extended_half_rates", rate=4.5, words=72, suffix="ext.trellis"),
-                 checkpoint("custom_rotation", "bf16_scales", scales="BF16", suffix="ext.trellis",
+    malformed(checkpoint("period16_mask", period16_mask=0x5555, quant_format="exl3_ext"))
+    malformed(checkpoint(suffix="ext.trellis", period16_mask=0x5555, quant_format="exl3_ext"))
+    ext = dict(quant_format="exl3_ext", suffix="ext.trellis")
+    for case in (checkpoint("period16_mask", period16_mask=0x5555, **ext),
+                 checkpoint("extended_half_rates", rate=4.5, words=72, **ext),
+                 checkpoint("custom_rotation", "bf16_scales", scales="BF16", **ext,
                             rotation={"scale_dtype": "bf16"})):
         assert ex.validate_strict_exllamav3_1_7(*case)
     case = checkpoint("pad_tensors", "native_fp8_fp4")
@@ -318,7 +320,7 @@ def test_extensions_require_both_declarations_and_physical_suffixes():
 
 
 def test_inherited_rotation_and_legacy_packed_signs():
-    case = checkpoint("custom_rotation", "bf16_scales", scales="BF16", suffix="ext.trellis")
+    case = checkpoint("custom_rotation", "bf16_scales", scales="BF16", suffix="ext.trellis", quant_format="exl3_ext")
     for cfg in (case[0]["quantization_config"], case[1]):
         cfg["rotation_defaults"] = {"exl3": {"scale_dtype": "bf16"}}
     assert "non-default rotation_defaults.exl3" in ex.validate_strict_exllamav3_1_7(*case)

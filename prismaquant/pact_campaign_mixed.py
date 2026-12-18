@@ -22,7 +22,7 @@ from .pact_campaign_roles import modeled_roles_digest, role_expert_metadata, rol
 
 
 def exl3_block_options(units, costs, *, gated, degree, phase_ms, compat_profile=EXL3_COMPAT_STRICT, must_understand=()):
-    """Intersect menus for the projections that must share a rate."""
+    """Intersect exact format names so each group shares the family, rate and mask."""
     groups, roles = exl3_cohorts(units, gated, compat_profile=compat_profile, must_understand=must_understand)
     zero = (0,) * degree
     for members in groups:

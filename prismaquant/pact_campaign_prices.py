@@ -225,18 +225,21 @@ def slowest_rank_isolated(rank_trials, phases):
 def allowed_decoder_rates(allowed_formats, family, contract):
     """The decoder rates of one lane in an allowed-format list. A raw or MCW1 lookup format has no decoder rate."""
     from .pact_campaign_roles import format_lane
-    from .exl3_lane import FAMILY
-    prefix = "EXL3_" if family == FAMILY else "TESSERA_"
-    return {rate for f in allowed_formats if f.startswith(prefix) and not is_mcw1_format(f)
+    from .exl3_lane import EXTENDED_FAMILY, FAMILY
+    prefix = {FAMILY: "EXL3_", EXTENDED_FAMILY: "EXL3_EXT_"}.get(family, "TESSERA_")
+    return {rate for f in allowed_formats if f.startswith(prefix) and not (family == FAMILY and f.startswith("EXL3_EXT_"))
+            and not is_mcw1_format(f)
             for owner, activation, rate in [format_lane(f)] if (owner, activation) == (family, contract)}
 
 
 def assemble_exl3_prices(spec, base, output):
     from .exl3_spec import parse_exl3_format_name
     from .pact_continuous_surface import measurement_protocol, require_b2_measurement
-    from .pact_v2_binder import EXL3_BYTE_SCOPE, EXL3_COMPAT_STRICT, _unit_allows_half_bits, exl3_fixed_bytes, exl3_schedule_policy
+    from .pact_v2_binder import (EXL3_BYTE_SCOPE, EXL3_COMPAT_STRICT, exl3_fixed_bytes, exl3_schedule_policy,
+                                 extended_assignment_rate, unit_allows_half_bits)
 
     compat_profile, must_understand, max_buckets, _ = exl3_schedule_policy(spec)
+    tokens = frozenset(must_understand)
     units, costs, protocol = spec["units"], {}, None
     for ref in spec["sensitivity"]:
         doc = read_pin(base, ref)
@@ -251,11 +254,12 @@ def assemble_exl3_prices(spec, base, output):
         for name, menu in doc["per_unit"].items():
             require(name in units and name not in costs, f"unknown or duplicate B2 unit {name}")
             unit = units[name]
-            half = _unit_allows_half_bits(unit, name)
+            half = unit_allows_half_bits(unit, name)
             shape = [unit["out_features"], unit["in_features"]]
             costs[name] = {}
             for fmt, row in menu.items():
-                rate = parse_exl3_format_name(fmt)
+                rate = (extended_assignment_rate(fmt, compat_profile, tokens).k if fmt.startswith("EXL3_EXT_")
+                        else parse_exl3_format_name(fmt))
                 require_b2_measurement(row)
                 b2 = row["b2"]
                 require(type(b2) in (int, float) and isfinite(b2) and b2 >= 0 and row.get("shape", shape) == shape,

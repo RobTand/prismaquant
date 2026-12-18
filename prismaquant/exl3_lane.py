@@ -1,7 +1,11 @@
 """EXL3 format hooks. No runtime or export profile is active."""
 from dataclasses import dataclass
+import re
+
+from .exl3_spec import ResolvedRate
 
 FAMILY = "EXL3_MUL1"
+EXTENDED_FAMILY = "EXL3_EXT"
 
 
 def is_exl3_format_name(fmt):
@@ -11,8 +15,26 @@ def _mul1_rung(fmt):
     from .exl3_spec import parse_exl3_format_name, rate_to_q256
     return FAMILY, rate_to_q256(parse_exl3_format_name(fmt))
 
+def format_extended_name(ka, mask) -> str:
+    r = ResolvedRate(ka, mask)
+    return f"{EXTENDED_FAMILY}_KA{r.ka}_M{r.mask:04X}"
+
+def parse_extended_format_name(fmt) -> ResolvedRate:
+    match = isinstance(fmt, str) and re.fullmatch(r"EXL3_EXT_KA([1-8])_M([0-9A-F]{4})", fmt)
+    if not match:
+        raise ValueError(f"invalid extended EXL3 format {fmt!r}")
+    return ResolvedRate(int(match[1]), int(match[2], 16))
+
+def extended_format_lane(ka, mask) -> tuple[str, str, int]:
+    return EXTENDED_FAMILY, "fp16_unquantized", 16 * ResolvedRate(ka, mask).words
+
+def _parse_rung(fmt):
+    if isinstance(fmt, str) and fmt.startswith("EXL3_EXT_"):
+        return EXTENDED_FAMILY, 16 * parse_extended_format_name(fmt).words
+    return _mul1_rung(fmt)
+
 def exl3_format_lane(fmt):
-    family, rate = _mul1_rung(fmt)
+    family, rate = _parse_rung(fmt)
     return family, "fp16_unquantized", rate
 
 def raw_passthrough_rate():
@@ -34,18 +56,25 @@ def _exl3_render(weight, fmt=None, *, qname=None, activations=None, levers=None)
 class Exl3ShapeBits:
     """``FormatSpec.bits_for_shape_fn`` of one rate. Two synthesized specs compare equal; this callable pickles."""
     rate: int | float
+    tile_words: int | None = None
 
     def __call__(self, shape):
-        from .exl3_spec import exl3_linear_bytes
+        from .exl3_spec import exl3_linear_bytes, trellis_linear_bytes
+        if self.tile_words is not None:
+            return 8 * trellis_linear_bytes(*reversed(shape), self.tile_words).disk_bytes
         return 8 * exl3_linear_bytes(*reversed(shape), self.rate).disk_bytes
 
 def _exl3_format(canonical, *, structure=None):
     from .exl3_spec import PAD_TO, CODEBOOK, parse_exl3_format_name
     from .stock_formats import FormatSpec
 
-    rate = parse_exl3_format_name(canonical)
+    if isinstance(canonical, str) and canonical.startswith("EXL3_EXT_"):
+        r = parse_extended_format_name(canonical)
+        rate, words = r.k, r.words
+    else:
+        rate, words = parse_exl3_format_name(canonical), None
     return FormatSpec(canonical, rate, PAD_TO, 16, "fp16", CODEBOOK, family="exl3",
-                      bits_for_shape_fn=Exl3ShapeBits(rate),
+                      bits_for_shape_fn=Exl3ShapeBits(rate, words),
                       producer_eligible=False, render_owner="exl3", requires_production_render=True,
                       quantize_dequantize=render_production)
 
@@ -55,13 +84,13 @@ def _exl3_admitted(canonical, contexts):
 def _exl3_serving(fmt, *, runtime_version, serving_context=None):
     return None
 
-def _require_mul1(value, *, owner):
-    if value != FAMILY:
+def _require_family(value, *, owner):
+    if value not in (FAMILY, EXTENDED_FAMILY):
         raise ValueError(f"{owner}: invalid EXL3 family {value!r}")
     return value
 
-def _mul1_family(fmt):
-    return _mul1_rung(fmt)[0]
+def _format_family(fmt):
+    return _parse_rung(fmt)[0]
 
 def _exl3_group_option(fmt):
     return False
@@ -72,13 +101,13 @@ def _mul1_signature(fmt, shared_fields, *, structure=None):
     return tuple((k, v) for k, v in fields.items() if k in shared_fields)
 
 
-parse_format_name = _mul1_rung
+parse_format_name = _parse_rung
 format_lane = exl3_format_lane
 render_production = _exl3_render
 synthesize_format = _exl3_format
 format_admitted_in_contexts = _exl3_admitted
 resolved_serving_lane = _exl3_serving
-require_canonical_subfamily = _require_mul1
-promotion_class = format_subfamily = _mul1_family
+require_canonical_subfamily = _require_family
+promotion_class = format_subfamily = _format_family
 is_group_option = _exl3_group_option
 fused_signature = _mul1_signature

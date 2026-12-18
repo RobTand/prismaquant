@@ -208,9 +208,11 @@ class Exl3Cache(Exl3Reader):
         return dict(schema=SCHEMA, key=key.text()) | ({} if meta is None else {"meta": codec.text(meta)})
 
     def put_encoded(self, key, encoded, meta=None):
-        """Require the key to match the precision of the encoder."""
+        """Check the precision and the final descriptor before publication."""
         if key.precision != encoded.precision:
             raise ValueError(f"EXL3 cache key precision {key.precision!r} differs from the encode's {encoded.precision!r}")
+        if getattr(encoded, "descriptor", None) is not None and key.descriptor != encoded.descriptor:
+            raise ValueError("EXL3 cache key differs from the encoded descriptor")
         return self.put_tensors(key, encoded.tensors, meta)
 
     def put_tensors(self, key, tensors, meta=None):

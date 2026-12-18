@@ -87,22 +87,23 @@ def test_masks_and_required_tokens():
     derive = ex.derive_required_must_understand
     meta = dict(quant_format="exl3", bits_per_weight=4)
     assert ex.canonical_period16_mask(4) == 0 and ex.canonical_period16_mask(2.5) == 0xAAAA
-    assert ex.trellis_tensor_suffix(4, period16_mask=0) == ".trellis"
-    assert ex.trellis_tensor_suffix(4, in_mixed_cohort=True) == ".ext.trellis"
+    assert ex.trellis_tensor_suffix("exl3") == ".trellis"
+    assert ex.trellis_tensor_suffix("exl3", mixed_cohort=True) == ".ext.trellis"
     assert derive({"p": meta}) == derive({"p": dict(meta, period16_mask=0)}) == frozenset()
     for rate in (True, 4.0, float("nan"), float("inf"), 0, 9):
         with pytest.raises(ValueError):
             ex.canonical_period16_mask(rate)
     for rate, mask in ((4, 0xAAAA), (8, 1), (4.0, 0), (2, False), (3, 0xFFFF)):
         with pytest.raises(ValueError):
-            ex.trellis_tensor_suffix(rate, period16_mask=mask)
+            ex.resolve_extended_rate(rate, mask)
     for changes in (dict(ka=8, period16_mask=1), dict(ka=3), dict(quant_format="unknown"),
                     dict(stored_tensors={"p.trellis": {}, "p.trellis_ext": {}})):
         with pytest.raises(ValueError):
             derive({"p": meta | changes})
+    meta["quant_format"] = "exl3_ext"
     assert derive({"p": dict(meta, bits_per_weight=4.5)}) == {"extended_half_rates"}
     assert derive({"p": dict(meta, bits_per_weight=2.5, period16_mask=0x5555)}) == {"period16_mask"}
-    native = dict(quant_format="fp8_e4m3", rotation=dict(kind="hadamard", block_size=128, scale_dtype="bf16"))
+    native = dict(quant_format="fp8_e4m3", rotation=dict(kind="hadamard", block_size=128, sides="in_out", scale_dtype="bf16"))
     assert derive({"p": native}) == {"native_fp8_fp4", "custom_rotation", "bf16_scales"}
 
 
@@ -123,9 +124,11 @@ def test_capabilities_require_explicit_tokens():
         with pytest.raises(ValueError):
             resolve("extended", [MIXED], **kwargs)
     for rate in (4.5, 5.5, 6.5):
-        with pytest.raises(ValueError, match="rate"):
-            ex.validate_moe_projection_cohorts({(0, 0, "w2"): rate}, compat_profile="extended",
-                                               must_understand=["extended_half_rates"])
+        rates = {(0, 0, "w2"): rate}
+        for profile in (ex.COMPAT_STRICT, "extended"):
+            with pytest.raises(ValueError, match="rate"):
+                ex.validate_moe_projection_cohorts(rates, compat_profile=profile)
+        ex.validate_moe_projection_cohorts(rates, compat_profile="extended", must_understand=["extended_half_rates"])
     with pytest.raises(ValueError, match="rate"):
         ex.validate_moe_projection_cohorts({(0, 0, "w2"): 1.5}, allow_half_bits=False)
 

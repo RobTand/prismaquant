@@ -159,7 +159,7 @@ def test_cache_publication_leaves_no_partial_file(tmp_path, monkeypatch):
 
 
 def test_cache_accepts_bf16_ext_trellis(tmp_path):
-    cache, k = exl3_cache.Exl3Cache(tmp_path), key(rate=4)
+    cache, k = exl3_cache.Exl3Cache(tmp_path), key(rate=4, quant_format="exl3_ext", scale_dtype="bf16")
     pin = cache.put_tensors(k, _valid_tensors(4, bf16=True))
     assert cache.get(k) == pin
 

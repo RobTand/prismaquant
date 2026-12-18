@@ -18,9 +18,11 @@ from . import io_rs
 from .digests import DIRECT_ASCII_INDENT2_STRICT as doc_codec, DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .exl3_pool import CacheKey, Exl3Reader, require_exl3_version
 from .exl3_spec import (ALIGN_4K, ALIGN_128, CODEBOOK, COMPAT_EXTENDED, COMPAT_STRICT, DEFAULT_EXL3_ROTATION,
-                        DEFAULT_NATIVE_ROTATION, FORMAT_VERSION, MAX_SAFETENSORS_HEADER_BYTES, MUL1_MARKER_BYTES,
-                        MUL1_MULTIPLIER, PAD_TO, QUANT_METHOD, TORCH_TO_WIRE_DTYPE, derive_required_must_understand,
-                        moe_cohort_tokens, resolve_moe_expert_role, validate_compute_hint, validate_strict_exllamav3_1_7)
+                        DEFAULT_NATIVE_ROTATION, EXTENDED_FORMAT, EXT_TRELLIS_SUFFIX, FORMAT_VERSION,
+                        MAX_SAFETENSORS_HEADER_BYTES, MUL1_MARKER_BYTES, MUL1_MULTIPLIER,
+                        PAD_TO, QUANT_METHOD, TORCH_TO_WIRE_DTYPE, compute_hint_for, derive_required_must_understand,
+                        moe_cohort_tokens, resolve_moe_expert_role, validate_compute_hint, validate_strict_exllamav3_1_7,
+                        validate_trellis_leaf_name)
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
 
 SIDECAR, INDEX, SUMS = "ngram_embedding.safetensors", "model.safetensors.index.json", "SHA256SUMS"
@@ -250,23 +252,30 @@ def _whole(rate):
     return int(rate) if rate == int(rate) else rate
 
 
-def _release_renames(entries, leaves, gated, expected_model, sidecar_keys):
-    if any(leaf.endswith(".ext") for leaf in leaves):
-        raise ValueError("EXL3 leaf name cannot end with .ext")
+def _release_renames(entries, allocation, leaves, gated, expected_model, sidecar_keys):
+    for leaf in leaves:
+        validate_trellis_leaf_name(leaf)
     assignments, leaf_roles = {}, {}
-    for leaf, (key, _, _) in entries.items():
+    for leaf, (key, header, _) in entries.items():
+        entry, desc = allocation[leaf], key.descriptor
+        if header["suh"]["dtype"] != ("BF16" if desc.scale_dtype == "bf16" else "F16"):
+            raise ValueError(f"{leaf}: EXL3 scale dtype differs from the cache key")
+        if key.quant_format == CODEBOOK and entry.get("quant_format") == QUANT_METHOD:
+            entry = dict(entry, quant_format=CODEBOOK)
+        desc.check_fields(entry)
         role = resolve_moe_expert_role(leaf, leaves[leaf])
         if role is not None:
             if role in assignments:
                 raise ValueError(f"{leaf} duplicate MoE projection")
             assignments[role] = _whole(key.rate)
             leaf_roles[leaf] = role
-    _, _, mixed_cohorts = moe_cohort_tokens(assignments, gated)
-    rename_map = {f"{leaf}.trellis": f"{leaf}.ext.trellis" for leaf, (layer, _, proj) in leaf_roles.items()
+    cohort_tokens, _, mixed_cohorts = moe_cohort_tokens(assignments, gated)
+    has_ext_leaf = any(key.quant_format == EXTENDED_FORMAT for key, _, _ in entries.values())
+    rename_map = {f"{leaf}.trellis": leaf + EXT_TRELLIS_SUFFIX for leaf, (layer, _, proj) in leaf_roles.items()
                   if (layer, proj) in mixed_cohorts and "trellis" in entries[leaf][1]}
     if rename_map and set(rename_map.values()) & ((expected_model - rename_map.keys()) | sidecar_keys):
         raise ValueError("EXL3 .ext.trellis rename collides with an existing tensor")
-    return rename_map
+    return rename_map, has_ext_leaf or bool(cohort_tokens)
 
 
 def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, shard_size_mb=4096, head_leaf="lm_head",
@@ -320,7 +329,7 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
     for leaf, (_, header, _) in entries.items():
         expected_model.update(f"{leaf}.{name}" for name in header)
     gated = arch_info.get("gated", True)
-    rename_map = _release_renames(entries, leaves, gated, expected_model, sidecar_keys)
+    rename_map, is_extended_release = _release_renames(entries, allocation, leaves, gated, expected_model, sidecar_keys)
     if backend is None:
         backend = _Exllamav3Backend(require_exl3_version(version), {leaf: sz for leaf, (_, _, sz) in entries.items()},
                                     sidecar_keys | replaced_packed)
@@ -380,20 +389,29 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
             for k, h in shard["tensors"].items():
                 storage[_owning_leaf(k, leaves)]["stored_tensors"][k] = dict(
                     shape=h["shape"], n_bytes=sizes[k], dtype=_TORCH_DTYPE.get(h["dtype"], h["dtype"]))
-        for leaf, (key, header, _) in entries.items():
+        for leaf, (key, _, _) in entries.items():
             entry, spec, meta = allocation[leaf], leaves[leaf], storage[leaf]
-            meta.update(quant_format=QUANT_METHOD, bits_per_weight=_whole(key.rate), mul1_multiplier=MUL1_MULTIPLIER)
+            desc = key.descriptor
+            extended = desc.quant_format == EXTENDED_FORMAT
+            meta.update(quant_format=EXTENDED_FORMAT if extended else QUANT_METHOD,
+                        bits_per_weight=_whole(key.rate), mul1_multiplier=MUL1_MULTIPLIER)
+            if extended:
+                meta.update(ka=desc.ka, period16_mask=desc.period16_mask, tile_words=desc.tile_words)
             if spec["in_f"] % PAD_TO or spec["out_f"] % PAD_TO:
                 meta["logical_shape"] = [spec["in_f"], spec["out_f"]]
-            rotation = dict(entry.get("rotation", {})) | ({"scale_dtype": "bf16"} if header["suh"]["dtype"] == "BF16" else {})
-            meta.update({"rotation": rotation} if rotation else {}, **{f: entry[f] for f in ("period16_mask", "ka") if f in entry})
+            rot = desc.rotation_dict
+            if rot != DEFAULT_EXL3_ROTATION:
+                meta["rotation"] = rot
             if "compute_hint" in entry:
                 meta["compute_hint"] = validate_compute_hint(entry["compute_hint"], strict_values=True)
+            elif is_extended_release:
+                meta["compute_hint"] = compute_hint_for(_whole(key.rate), leaf)
         summary = dict(quant_method=QUANT_METHOD, version=version, format_version=FORMAT_VERSION, bits=bits,
                        codebook=CODEBOOK, out_scales=out_scales,
                        shard_alignment=dict(header_align_bytes=ALIGN_4K, tensor_ordering="tiered_desc", pad_tensors=False))
         if any("rotation" in meta for meta in storage.values()):
-            summary["rotation_defaults"] = dict(exl3=dict(DEFAULT_EXL3_ROTATION), native=dict(DEFAULT_NATIVE_ROTATION))
+            rot_key = "trellis" if is_extended_release else "exl3"
+            summary["rotation_defaults"] = {rot_key: dict(DEFAULT_EXL3_ROTATION), "native": dict(DEFAULT_NATIVE_ROTATION)}
         summary.update(({"head_bits": head_bits} if head_bits is not None else {})
                        | ({"mtp_bits": mtp_bits} if mtp_model and mtp_bits is not None else {}))
         required = sorted(derive_required_must_understand(storage, rotation_defaults=summary.get("rotation_defaults"),

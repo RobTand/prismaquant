@@ -16,11 +16,14 @@ import threading
 
 from .digests import DIRECT_ASCII_STRICT as codec
 from .exl3_backend import _exl3_decoder, exl3_device, require_exl3_version as require_exl3_version
-from .exl3_header import check_exl3_header as check_exl3_header
-from .exl3_spec import CODEBOOK, MAX_SAFETENSORS_HEADER_BYTES, format_exl3_name, validate_exl3_rate
+from .exl3_header import check_exl3_header as check_exl3_header, check_exl3_header_key
+from .exl3_spec import (CODEBOOK, DEFAULT_EXL3_ROTATION, EXTENDED_FORMAT, MAX_SAFETENSORS_HEADER_BYTES,
+                        ExtendedEncodeDescriptor, format_exl3_name, validate_exl3_rate)
 
 SCHEMA = "prismaquant.exl3_cache.v2"
 PRECISIONS = frozenset({"ieee_fp32", "tf32", "fp64"})
+_STRICT_FIELDS = ("unit", "rate", "codebook", "source_id", "cal_id", "exl3_version", "sigma_reg", "seed",
+                  "out_scales_mode", "precision")
 _PINNED_LOCK = threading.Lock()
 _PINNED_HELD = 0
 
@@ -37,23 +40,50 @@ class CacheKey:
     seed: int
     out_scales_mode: str
     precision: str
+    quant_format: str = CODEBOOK
+    period16_mask: int | None = None
+    rotation: tuple | None = None
+    scale_dtype: str = "fp16"
 
     def __post_init__(self):
-        validate_exl3_rate(self.rate)
         texts = (self.unit, self.codebook, self.source_id, self.cal_id, self.exl3_version, self.out_scales_mode, self.precision)
         if (not all(type(t) is str and t for t in texts) or self.precision not in PRECISIONS or self.unit.startswith(".")
+                or self.quant_format not in (CODEBOOK, EXTENDED_FORMAT) or self.scale_dtype not in ("fp16", "bf16")
                 or set(self.unit) & {"/", "\\", "\0"} or self.codebook != CODEBOOK or type(self.seed) is not int
                 or type(self.sigma_reg) is not float or not math.isfinite(self.sigma_reg) or self.sigma_reg < 0):
             raise ValueError(f"invalid EXL3 cache key {self!r}")
+        if self.quant_format == CODEBOOK:
+            validate_exl3_rate(self.rate)
+            if self.period16_mask is not None or self.rotation not in (None, (), []) or self.scale_dtype != "fp16":
+                raise ValueError("strict EXL3 cache key has extended fields")
+            object.__setattr__(self, "rotation", None)
+        else:
+            desc = self.descriptor
+            default_rot = {**DEFAULT_EXL3_ROTATION, "scale_dtype": self.scale_dtype}
+            object.__setattr__(self, "period16_mask", desc.period16_mask)
+            object.__setattr__(self, "rotation", None if desc.rotation_dict == default_rot else desc.rotation)
         if self.sigma_reg == 0.0:
             object.__setattr__(self, "sigma_reg", 0.0)
 
     @property
+    def descriptor(self) -> ExtendedEncodeDescriptor:
+        return ExtendedEncodeDescriptor.from_params(self.rate, quant_format=self.quant_format, rotation=self.rotation,
+                                                     period16_mask=self.period16_mask, scale_dtype=self.scale_dtype)
+
+    @property
     def path(self):
-        return f"{self.unit}/{format_exl3_name(self.rate)}-{self.precision}.safetensors"
+        if self.quant_format == EXTENDED_FORMAT:
+            d = self.descriptor
+            rot = d.rotation_dict
+            name = (f"EXL3_EXT_KA{d.ka}_M{d.period16_mask:04X}_{rot['kind']}{rot['block_size']}"
+                    f"_{rot['sides']}_{self.scale_dtype}")
+        else:
+            name = format_exl3_name(self.rate)
+        return f"{self.unit}/{name}-{self.precision}.safetensors"
 
     def text(self):
-        return codec.text(asdict(self))
+        data = asdict(self)
+        return codec.text(data if self.quant_format == EXTENDED_FORMAT else {k: data[k] for k in _STRICT_FIELDS})
 
 
 def _cache_entry_bytes(fd, offset, size):
@@ -83,7 +113,7 @@ def _safetensors_metadata(read, size, key, where, shape=None):
             raise ValueError("schema or key")
         if meta["key"] != key.text():
             return False
-        check_exl3_header(header, key.rate, shape)
+        check_exl3_header_key(header, key, shape)
         return meta, header
     except (KeyError, IndexError, TypeError, ValueError, AttributeError) as error:
         raise ValueError(f"corrupt EXL3 cache entry: {error}") from error

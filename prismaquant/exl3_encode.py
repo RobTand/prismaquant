@@ -1,4 +1,4 @@
-"""Encode nn.Linear weights with the unmodified exllamav3 1.7.4 quantizer (``exl3_lib.quantize``).
+"""Encode nn.Linear weights with exllamav3. Extended operations require backend support.
 
 Upstream mutates ``H_data`` (``finalize_capture_H``) and ``quant_args`` in place. This adapter clones the
 Hessian unless the caller opts in, and builds new ``quant_args`` for each linear. Upstream ``refit_scales``
@@ -14,8 +14,9 @@ import math
 import threading
 
 from .exl3_backend import _load_quantize_backend, exl3_device as _normalize_device
-from .exl3_spec import (CODEBOOK, FP16_MAX, FP16_NORMAL_MIN, MUL1_MULTIPLIER, balance_fp16_scales,
-                        exl3_linear_bytes)
+from .exl3_spec import (CODEBOOK, EXTENDED_FORMAT, EXTENDED_HALF_RATES, EXT_TRELLIS_SUFFIX, FP16_MAX,
+                        FP16_NORMAL_MIN, HALF_MASK, MUL1_MULTIPLIER, ExtendedEncodeDescriptor,
+                        balance_fp16_scales, trellis_linear_bytes)
 
 _NO_SWAP = threading.Lock()
 FACTOR_KEY = "_pq_exl3_factor"
@@ -39,6 +40,11 @@ class EncodedLinear:
     weight_q: object = None
     exl3_version: str | None = None
     precision: str | None = None
+    quant_format: str = CODEBOOK
+    ka: int | None = None
+    period16_mask: int | None = None
+    rotation: dict | None = None
+    descriptor: ExtendedEncodeDescriptor | None = None
 
 
 @dataclass(frozen=True)
@@ -54,6 +60,7 @@ class _Linear:
     factor: tuple
     live_in: object
     live_out: object
+    descriptor: ExtendedEncodeDescriptor
 
 
 def precision_mode():
@@ -136,12 +143,45 @@ def _finite_side(value, ndim, sides, name):
     return value
 
 
-def _prepare_linear(weight, H_data, rate, devices, *, bias=None, refit_scales=True, apply_out_scales=None,
-             out_hessian_diag=None, H_out=None, codebook=CODEBOOK, allow_mutate_h=False, clones=None,
-             keep_alive=None, precision, **extra):
+def _check_backend_descriptor(backend, desc):
+    caps = getattr(backend, "EXL3_EXTENDED_CAPABILITIES", None)
+    if caps is None:
+        caps = frozenset()
+    if not isinstance(caps, (set, frozenset)):
+        raise ValueError("invalid EXL3_EXTENDED_CAPABILITIES")
+    rot = desc.rotation_dict
+    if (rot["sides"], rot["kind"], rot["block_size"]) != ("in_out", "hadamard", 128) and "custom_rotation" not in caps:
+        raise ValueError("EXL3 backend lacks custom_rotation")
+    if desc.ka == 7 and desc.period16_mask == HALF_MASK:
+        required = "ka7_half"
+    elif desc.period16_mask not in (0, HALF_MASK):
+        required = "period16_mask"
+    elif desc.rate in EXTENDED_HALF_RATES:
+        required = "extended_half_rates"
+    else:
+        return
+    if required not in caps:
+        raise ValueError(f"EXL3 backend lacks {required}")
+
+
+def _prepare_linear(weight, H_data, rate=None, devices=None, *, bias=None, refit_scales=True, apply_out_scales=None,
+                    out_hessian_diag=None, H_out=None, codebook=CODEBOOK, allow_mutate_h=False, clones=None,
+                    keep_alive=None, precision, descriptor=None, quant_format=None, period16_mask=None, ka=None,
+                    rotation=None, scale_dtype=None, allow_bf16=False, **extra):
     import torch
     import torch.nn.functional as F
 
+    fields = dict(rate=rate, quant_format=quant_format, period16_mask=period16_mask, ka=ka,
+                  rotation=rotation, scale_dtype=scale_dtype)
+    if descriptor is None:
+        fields["quant_format"] = CODEBOOK if quant_format is None else quant_format
+        descriptor = ExtendedEncodeDescriptor.from_params(**fields)
+    elif isinstance(descriptor, ExtendedEncodeDescriptor):
+        descriptor.check_fields({k: v for k, v in fields.items() if v is not None})
+    else:
+        raise ValueError("invalid EXL3 descriptor")
+    if type(allow_bf16) is not bool or descriptor.scale_dtype == "bf16" and not allow_bf16:
+        raise ValueError("EXL3 BF16 scales require allow_bf16=True")
     if codebook != CODEBOOK or not extra.keys() <= _OPTIONAL_ARGS or type(refit_scales) is not bool \
             or type(allow_mutate_h) is not bool \
             or apply_out_scales is not None and type(apply_out_scales) is not bool:
@@ -156,9 +196,11 @@ def _prepare_linear(weight, H_data, rate, devices, *, bias=None, refit_scales=Tr
             or not weight.isfinite().all()):
         raise ValueError("EXL3 encode needs a finite floating nn.Linear weight (out_features, in_features)")
     out_features, in_features = weight.shape
-    layout = exl3_linear_bytes(in_features, out_features, rate, has_bias=bias is not None)
-    args = dict(extra, K=rate, devices=[str(d) for d in resolved_devices], mul1=True,
+    layout = trellis_linear_bytes(in_features, out_features, descriptor.tile_words, has_bias=bias is not None)
+    args = dict(extra, K=descriptor.rate, devices=[str(d) for d in resolved_devices], mul1=True,
                 apply_out_scales=apply_out_scales, no_refit=not refit_scales)
+    if descriptor.quant_format == EXTENDED_FORMAT:
+        args["descriptor"] = descriptor
     factor = _factor_key(args, precision)
     _check_finalized_h(H_data, factor)
     if out_hessian_diag is not None:
@@ -187,7 +229,7 @@ def _prepare_linear(weight, H_data, rate, devices, *, bias=None, refit_scales=Tr
             if keep_alive is not None:
                 keep_alive.append(H_data)
     _pad_and_stage_h(h_data, in_features, layout.in_pad, primary)
-    return _Linear(dense, h_data, args, layout, bias, in_features, out_features, primary, factor, live_in, live_out)
+    return _Linear(dense, h_data, args, layout, bias, in_features, out_features, primary, factor, live_in, live_out, descriptor)
 
 
 def _within_fp16(x):
@@ -200,13 +242,15 @@ def _kept(cast, wide):
     return bool(cast.isfinite().all()) and bool((cast.double().sign() == wide.sign()).all())
 
 
-def balance_and_cast_scales(su, sv, *, allow_bf16=False):
+def balance_and_cast_scales(su, sv, *, allow_bf16=False, require_wide=False):
     """Return ``(su, sv, scale_dtype, alpha)``: each nonzero scale a normal FP16, signs and exact zeros kept.
 
     ``(su, sv) -> (alpha * su, sv / alpha)`` leaves the weight unchanged. Without a normal FP16 pair the strict
     profile refuses. ``allow_bf16`` stores the unbalanced scales as BF16 (extended ``bf16_scales``)."""
     import torch
 
+    if require_wide and torch.float16 in (su.dtype, sv.dtype):
+        raise ValueError("EXL3 range recovery requires uncast FP32/FP64 scales")
     if not (su.isfinite().all() and sv.isfinite().all()):
         raise ValueError("EXL3 scales are not finite")
     if su.dtype == sv.dtype == torch.float16 and _within_fp16(su) and _within_fp16(sv):
@@ -249,13 +293,18 @@ def _encoded(item, out_tensors, proxy_error, weight_q, version, allow_bf16, prec
     if bool((svh[:item.out_features][item.live_out.to(svh.device)] == 0).any()):
         raise ValueError("EXL3 svh is zero on a live output channel")
     tensors = dict(out_tensors, suh=suh, svh=svh)
-    if scale_dtype == "bf16" and not args.get("no_pack"):
-        tensors["ext.trellis"] = tensors.pop("trellis")
+    desc = item.descriptor
+    extended = scale_dtype == "bf16" or not desc.is_strict or desc.quant_format == EXTENDED_FORMAT
+    final = ExtendedEncodeDescriptor(EXTENDED_FORMAT if extended else CODEBOOK, desc.ka, desc.period16_mask,
+                                     dict(desc.rotation_dict, scale_dtype=scale_dtype), scale_dtype)
+    if extended and not args.get("no_pack"):
+        tensors[EXT_TRELLIS_SUFFIX.lstrip(".")] = tensors.pop("trellis")
     if item.bias is not None:
         tensors["bias"] = item.bias
     meta = {k: args[k] for k in ("apply_out_scales", "out_scales_hessian", "g_scale", "q_fallback") if k in args}
-    return EncodedLinear(tensors, proxy_error, scale_dtype, item.in_features, item.out_features, args["K"],
-                         meta | {"scale_alpha": alpha}, weight_q, version, precision)
+    return EncodedLinear(tensors, proxy_error, scale_dtype, item.in_features, item.out_features, final.rate,
+                         meta | {"scale_alpha": alpha}, weight_q, version, precision, quant_format=final.quant_format,
+                         ka=final.ka, period16_mask=final.period16_mask, rotation=final.rotation_dict, descriptor=final)
 
 
 def _with_no_swap(backend, no_swap, fn, *args):
@@ -273,7 +322,7 @@ def _with_no_swap(backend, no_swap, fn, *args):
             backend.NO_SWAP = prior
 
 
-def encode_linear(weight, H_data, rate, devices, *, return_weight_q=False, allow_bf16=False, no_swap=None,
+def encode_linear(weight, H_data, rate=None, devices=None, *, return_weight_q=False, allow_bf16=False, no_swap=None,
                   backend=None, **options):
     """Encode ``weight`` (nn.Linear layout ``(out_features, in_features)``) at rate ``K`` with an upstream
     Hessian capture ``H_data``. ``allow_mutate_h`` lets a caller reuse one finalized factor across rates at a
@@ -290,10 +339,12 @@ def encode_linear_batch(requests, *, return_weight_q=False, allow_bf16=False, no
     ``quantize_exl3``, which alone implements ``H_out``, ``no_pack`` and ``return_weight_q``."""
     backend, version = _load_quantize_backend(backend)
     clones, keep_alive, factors, owners, mode = {}, [], {}, {}, precision_mode()
-    items = [_prepare_linear(clones=clones, keep_alive=keep_alive, precision=mode, **request) for request in requests]
+    items = [_prepare_linear(clones=clones, keep_alive=keep_alive, precision=mode, allow_bf16=allow_bf16, **request)
+             for request in requests]
     if not items:
         return []
     for item in items:
+        _check_backend_descriptor(backend, item.descriptor)
         hid = id(item.h_data)
         if factors.setdefault(hid, item.factor) != item.factor:
             raise ValueError(f"linears that share a Hessian must share {_FACTOR_ARGS}")
@@ -303,7 +354,8 @@ def encode_linear_batch(requests, *, return_weight_q=False, allow_bf16=False, no
     first = items[0]
     shared = all(item.h_data is first.h_data for item in items)
     use_batch = len(items) > 1 and not return_weight_q and all(
-        [item.args.get(k) for k in _BATCH_ARGS] == [first.args.get(k) for k in _BATCH_ARGS]
+        item.descriptor == first.descriptor
+        and [item.args.get(k) for k in _BATCH_ARGS] == [first.args.get(k) for k in _BATCH_ARGS]
         and item.args.get("H_out") is None and not item.args.get("no_pack")
         and (item.weight.shape == first.weight.shape or shared and item.layout.in_pad == first.layout.in_pad)
         for item in items)
