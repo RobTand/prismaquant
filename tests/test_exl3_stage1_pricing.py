@@ -1,0 +1,271 @@
+"""CPU only. One worker and one child use two cores and at most 3 GiB together."""
+from copy import deepcopy
+from dataclasses import asdict, replace
+from fractions import Fraction
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from unittest.mock import patch
+
+import pytest
+import torch
+
+from prismaquant import exl3_cache as cache, pact_campaign_mixed, pact_v2_cli as cli
+from prismaquant.digests import DIRECT_ASCII_STRICT as codec
+from prismaquant.joint_served_activation import static_activation_contract_for
+from prismaquant.pact_campaign_io import read_pin, write
+from prismaquant.pact_campaign_plan import format_entry
+from prismaquant.pact_campaign_prices import allowed_decoder_rates, assemble_exl3_prices, assemble_prices
+from prismaquant.pact_campaign_probe import _unrouted_cells, measure_b2
+from prismaquant.pact_campaign_wire import render_groups, scored_wires, stage1_wire_catalog
+from prismaquant.pact_campaign_workspace import stage1_space
+from prismaquant.pact_planning_contracts import completion_logit_mask, stage1_token_scope
+from prismaquant.pact_v2_binder import (
+    CoverageError, WorkloadCaps, balanced_workload_spec, bind_exl3_problem, solve_exl3_schedule,
+)
+
+K1, K2, K3 = "EXL3_K1", "EXL3_K2", "EXL3_K3"
+HALF = "EXL3_K1P5"
+CAPS = WorkloadCaps(None, None, None, None)
+
+
+def key(rate=2):
+    return cache.CacheKey("q_proj", rate, "mul1", "source", "draw", "1.7.4", 0.025, 7, "auto")
+
+
+def tensors(rate):
+    return dict(trellis=torch.full((16, 24, int(16 * rate)), 3, dtype=torch.int16),
+                suh=(torch.arange(256) % 3 - 1).half(), svh=(torch.arange(384) % 5 - 2).half(),
+                mul1=torch.tensor(0x83DCD12D - 2**32, dtype=torch.int32))
+
+
+class Decoder:
+    had_k, had_n = 7, 11
+
+    def __init__(self, rate):
+        self.rate = rate
+
+    def reconstruct(self, w, wire, rate, first, second):
+        assert type(rate) is type(self.rate) and rate == self.rate and first is False and second is True
+        assert w.shape == (256, 384) and w.dtype == torch.half and w.device == wire.device
+        w.copy_(torch.arange(256)[:, None] % 7 + torch.arange(384) % 13 + wire[0, 0, 0])
+
+    def preapply_had_l_(self, w, k):
+        return w.flip(0) + k
+
+    def preapply_had_r_(self, w, n):
+        return w.flip(1) - n
+
+
+def expected():
+    out, inp = torch.arange(257)[:, None], torch.arange(129)
+    values = (255 - inp) % 7 + (383 - out) % 13 + 10
+    return ((values * (inp % 3 - 1) - 11) * (out % 5 - 2)).bfloat16()
+
+
+@pytest.mark.parametrize("rate", [2, 1.5])
+def test_decode_exact_padded_layout_and_misses(tmp_path, rate):
+    pool, k, data = cache.Exl3Cache(tmp_path), key(rate), tensors(rate)
+    decoder = Decoder(rate)
+    pin = pool.put_tensors(k, data)
+    with patch.object(hashlib, "sha256", side_effect=AssertionError("hashed a pool hit")):
+        rendered = pool.decode_linear(k, 129, 257, size=pin["size"], dtype=torch.bfloat16, backend=decoder)
+        assert rendered.is_contiguous() and rendered.dtype == torch.bfloat16 and torch.equal(rendered, expected())
+    assert torch.equal(cache.decode_linear_tensors(data, 129, 257, rate, backend=decoder), expected().half())
+    for miss in (replace(k, seed=1), replace(k, unit="missing")):
+        with pytest.raises(FileNotFoundError):
+            pool.decode_linear(miss, 129, 257, backend=decoder)
+    with pytest.raises(ValueError, match="CUDA"):
+        cache.decode_linear_tensors(data, 129, 257, rate, device="cpu")
+    with pytest.raises(ValueError, match="device"):
+        cache.decode_linear_tensors(data, 129, 257, rate, device=True, backend=decoder)
+
+
+def test_strict_decode_inventory():
+    data = tensors(2)
+    marker, trellis, suh = (data[n] for n in ("mul1", "trellis", "suh"))
+    for fields in (dict(mul1=marker + 1), dict(mul1=marker.long()), dict(mul1=marker[None]), dict(mcg=marker),
+                   dict(trellis_ext=trellis), dict(trellis=trellis.int()), dict(trellis=trellis[:, :-1]),
+                   dict(suh=suh.bfloat16()), dict(svh=suh), dict(suh=suh[None])):
+        with pytest.raises(ValueError):
+            cache.decode_linear_tensors(data | fields, 129, 257, 2, backend=Decoder(2))
+    extended = dict(trellis_ext=trellis, mul1=marker, suh=suh.bfloat16(), svh=data["svh"].bfloat16())
+    with pytest.raises(ValueError, match="strict FP16"):
+        cache.decode_linear_tensors(extended, 129, 257, 2, backend=Decoder(2))
+    for i, o in [(0, 257), (129, -1), (128, 257), (257, 257), (129, 385), (129, 256)]:
+        with pytest.raises(ValueError):
+            cache.decode_linear_tensors(data, i, o, 2, backend=Decoder(2))
+
+
+def stage_prices(root):
+    assert static_activation_contract_for("EXL3_K4") is None
+    for fmt in ("EXL3_K01", K1 + "@fp16_unquantized"):
+        with pytest.raises((ValueError, KeyError)):
+            static_activation_contract_for(fmt)
+    assert format_entry(HALF) == dict(grid="mul1", q256=384)
+    assert allowed_decoder_rates([K1, HALF, "TESSERA_BF16_K1_R512"], "EXL3_MUL1", "fp16_unquantized") == {256, 384}
+    k = key()
+    size = cache.Exl3Cache(root).put_tensors(k, tensors(2))["size"]
+    record = dict(cache_key=asdict(k), size=size, file=k.path)
+    shard = dict(inputs={}, catalog={K2: {k.unit: record}})
+    ref = write(root, "wire.json", codec.encoded(shard))
+    path, catalog = stage1_wire_catalog(dict(wire_shard=ref), root, dict(lane="exl3", stacks={}))
+    assert list(render_groups(catalog, [K2], k.unit, path)) == [[(K2, [record])]]
+    weight = torch.ones(257, 129, dtype=torch.bfloat16)
+    weights = {k.unit: weight}
+    space = stage1_space(weights, catalog[K2], cuda=True, sigma_bytes=0, graph_bytes=1)
+    assert space.renders == weight.nbytes and space.decode >= 256 * 384 * 2 and space.host >= size
+    renders, cells = scored_wires(weights, [K2], path, catalog, {}, {}, exl3_backend=Decoder(2))
+    assert cells[k.unit][K2] == dict(shape=[257, 129], wire_sha256=None, cache_path=k.path, cache_size=size)
+    assert torch.equal(renders[k.unit, K2], expected())
+    with patch.object(os, "pread", wraps=os.pread) as reads:
+        assert _unrouted_cells(weights, [K2], path, catalog, {}) == cells
+        assert [(c.args[1], c.args[2]) for c in reads.call_args_list] == [(8, 0), (size - 25860 - 8, 8)]
+    with pytest.raises(ValueError):
+        _unrouted_cells({k.unit: weight[:2]}, [K2], path, catalog, {})
+    for change in (dict(file="other"), dict(size=size + 1), dict(in_pad=128), dict(out_pad=256),
+                   dict(cache_key=asdict(replace(k, rate=1))),
+                   dict(cache_key=asdict(replace(k, unit="other")))):
+        with pytest.raises(ValueError):
+            scored_wires(weights, [K2], path, {K2: {k.unit: record | change}}, {}, {}, exl3_backend=Decoder(2))
+    gen = torch.Generator().manual_seed(37)
+    x = torch.randint(-2, 3, (4, 129), generator=gen).bfloat16()
+    g = torch.randint(-1, 2, (3, 4, 257), generator=gen).bfloat16()
+    fit = torch.tensor([[2, 4, 0, 1]])
+    mask = torch.tensor([[False, False, True, True]])
+    for completion in (False, True):
+        scope = stage1_token_scope({}, completion)
+        grad = g * completion_logit_mask(mask, fit.shape).T if scope == "completion" else g
+        taps = [[((k.unit,), x, (weight,), grad)]]
+        result, seen = measure_b2(fit, {}, renders, [K2], {}, 3, windows=taps)
+        delta = x.double() @ (expected().double() - weight.double()).T
+        z = (g.double() * delta).sum(-1)[:, 1:3] if completion else (g.double() * delta).sum(-1)
+        assert result[k.unit, K2] == pytest.approx(float(z.sum(1).square().mean() / 2), rel=1e-12)
+        assert seen == {k.unit: 1}
+
+
+def prices(root, units, costs, **options):
+    pin = write(root, "costs.json", codec.encoded(dict(per_unit=costs, token_scope="all")))
+    spec = dict(lane="exl3", units=units, sensitivity=[pin], **options)
+    ref = assemble_prices(spec, root, root)
+    return read_pin(root, read_pin(root, ref)["schedule"])
+
+
+def dense_prices(root):
+    units = {n: dict(in_features=129, out_features=130, has_bias=n == "q_proj") for n in ("q_proj", "k_proj", "v_proj")}
+    costs = {n: {fmt: dict(b2=v) for fmt, v in zip((K1, K2, K3), values)}
+             for n, values in zip(units, [(20, 8, 0), (6, 1, 0), (2, 1, 0)])}
+    return prices(root, units, costs)
+
+
+def rust_allocation(root):
+    schedule = dense_prices(root)
+    assert len(schedule["blocks"]) == 3
+    for menu in schedule["blocks"]:
+        for rate, row in enumerate(menu, 1):
+            size = 8192 * rate + 1024 + (512 if "q_proj" in row["assignment"] else 0)
+            assert row["wire_bytes"] == size + 4 and row["resident_bytes"] == [size]
+    cap = 52736
+    result = solve_exl3_schedule(schedule, replace(CAPS, resident=(cap,)))
+    assert result.status == "complete" and result.solver_binary_sha256
+    winner, = result.points
+    expected_rates = dict(q_proj=K3, k_proj=K2, v_proj=K1)
+    assert dict(winner.assignment) == expected_rates and winner.totals.loss == 3
+    assert winner.totals.resident_by_rank == (cap,) and winner.totals.wire == cap + 12
+    output = root / "frontier.json"
+    args = ["--pact-lane", "exl3", "--pact-objective", "workload_ms", "--pact-resident-cap-bytes", str(cap),
+            "--pact-wire-cap-bytes", "99999", "--pact-latency-cap-ms", "0"]
+    workload = write(root, "workload.json", codec.encoded(dict(unit="step", denominator=1, phases=[[1, 1]])))
+    for name, ref in (("workload", workload), ("physical-schedule", json.loads((root / "prices.json").read_bytes())["schedule"])):
+        args += ["--pact-" + name, str(root / ref["path"]), "--pact-" + name + "-sha256", ref["sha256"]]
+    assert cli.find_spec("tessera") is None
+    assert cli.main(["--output", str(output), *args]) == 0
+    doc = json.loads(output.read_bytes())
+    assert doc["independent_python_verified"] and doc["receipt_sha256"] is None and doc["time_claim"] == "capacity_only"
+    assert doc["points"][0]["assignment"] == expected_rates
+    replay = root / "replayed.json"
+    assert cli.replay_main(["--frontier", str(output), "--layer-config", str(replay), *args]) == 0
+    assert json.loads(replay.read_bytes()).items() >= expected_rates.items()
+
+
+def test_stage_and_rust_without_optional_packages(tmp_path):
+    subprocess.run([sys.executable, "-c", """
+import sys, runpy
+sys.modules['tessera'] = sys.modules['exllamav3'] = None
+ns = runpy.run_path(sys.argv[1])
+ns['torch'].set_num_threads(1)
+for check in ('stage_prices', 'rust_allocation'):
+    ns[check](ns['Path'](sys.argv[2]))
+""", __file__, str(tmp_path)], check=True, timeout=120)
+
+
+def test_bind_rejects_changed_ownership_and_one_byte(tmp_path):
+    original = dense_prices(tmp_path)
+    for field in ("wire_bytes", "resident_bytes"):
+        option = original["blocks"][0][0]
+        exact = option[field] if field == "wire_bytes" else option[field][0]
+        for value in (exact + 1, exact - 1, True, -1, float(exact)):
+            schedule = deepcopy(original)
+            schedule["blocks"][0][0][field] = value if field == "wire_bytes" else [value]
+            with pytest.raises(CoverageError):
+                bind_exl3_problem(schedule, CAPS)
+    for blocks in (original["blocks"][:-1], original["blocks"] * 2):
+        with pytest.raises(CoverageError):
+            bind_exl3_problem(original | dict(blocks=blocks), CAPS)
+
+
+def test_fixed_tables_and_two_rank_prices(tmp_path):
+    unit = dict(in_features=129, out_features=130, has_bias=True, allow_half_bits=False, tp_axis="column")
+    times = {"1": "0.05", "32": "0.2"}
+    schedule = prices(tmp_path, {"q": unit}, {"q": {f: dict(b2=0.5, phase_ms=times) for f in (K1, HALF, K2)}},
+                      fixed_wire=7, fixed_resident=[1, 3], allowed_formats=[K2],
+                      embedding=dict(vocab_size=3, hidden_size=257), ngram=dict(rows=2, dim=16, bits=3))
+    assert schedule["fixed_wire"] == 1565 and schedule["fixed_resident"] == [1543, 1545]
+    workload = balanced_workload_spec(1, 32)
+    caps = replace(CAPS, latency_ms="0.125")
+    problem = bind_exl3_problem(schedule, caps, workload=workload)
+    (option,), = problem.plan.blocks
+    assert option.assignment == (("q", K2),)
+    assert option.wire == 17924 and option.resident == (9216, 9216)
+    assert Fraction(option.loss, problem.loss_scale) == Fraction(1, 2)
+    assert Fraction(problem.caps.latency, problem.ticks_per_ms) == Fraction(1, 8)
+    assert solve_exl3_schedule(schedule, caps, workload=workload).status == "complete"
+    assert solve_exl3_schedule(schedule, replace(caps, latency_ms="0.124"), workload=workload).status == "infeasible"
+    schedule["fixed"]["ngram"]["rows"] += 1
+    with pytest.raises(CoverageError, match="fixed bytes"):
+        bind_exl3_problem(schedule, caps)
+
+
+def test_moe_day_one_cohorts(tmp_path):
+    units = {f"layer.experts.{e}.{role}_proj": dict(in_features=32, out_features=32, structure="routed_moe")
+             for e in range(2) for role in ("gate", "up", "down")}
+    wanted = {n: K3 if n.endswith("down_proj") else K2 for n in units}
+    costs = {n: {fmt: dict(b2=int(fmt != wanted[n])) for fmt in (K2, K3)} for n in units}
+    schedule = prices(tmp_path, units, costs)
+    assert len(schedule["blocks"]) == 2
+    winner, = solve_exl3_schedule(schedule, CAPS).points
+    assert dict(winner.assignment) == wanted and winner.totals.loss == 0
+    for error, names in (("split_gate_up_k", ["0.gate", "1.gate"]),
+                         ("per_expert_mixed_k", ["0.gate", "0.up"])):
+        copy = deepcopy(schedule)
+        row = next(menu[0] for menu in copy["blocks"] if len(menu[0]["assignment"]) == 4)
+        for n in names:
+            row["assignment"][f"layer.experts.{n}_proj"] = K3
+        with pytest.raises(CoverageError, match=error):
+            bind_exl3_problem(copy, CAPS)
+
+
+def test_refuse_bad_sensitivity_inputs(tmp_path):
+    units = {n: dict(in_features=8, out_features=4) for n in "ab"}
+    def sensitivity(name, unit, value, scope="all"):
+        raw = json.dumps(dict(token_scope=scope, per_unit={unit: {K1: dict(b2=value)}})).encode()
+        return write(tmp_path, name, raw)
+    a = sensitivity("a", "a", 1)
+    for refs in ([a], [a, a], [a, sensitivity("scope", "b", 1, "completion")],
+                 [a, sensitivity("negative", "b", -1)], [a, sensitivity("nan", "b", float("nan"))]):
+        with pytest.raises(ValueError):
+            assemble_exl3_prices(dict(units=units, sensitivity=refs), tmp_path, tmp_path)
+    assert not (tmp_path / "schedule.json").exists()

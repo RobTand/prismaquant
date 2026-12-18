@@ -152,6 +152,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/exl3_spec",
         ":prismaquant/memory_management",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_wire",
@@ -718,6 +719,13 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/exl3_rates",
+    srcs = [
+        "prismaquant/exl3_rates.py",
     ],
 )
 
@@ -5642,6 +5650,7 @@ pq_py_library(
         ":prismaquant/lane_declarations",
         ":prismaquant/layer_config",
         ":prismaquant/mount_facts",
+        ":prismaquant/safetensors_header",
         ":prismaquant/serving_profile_data",
         ":prismaquant/shipcard_evidence",
         ":prismaquant/shipcard_rs",
@@ -6851,7 +6860,6 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
-        ":prismaquant/exl3_lane",
         ":prismaquant/layer_config",
         ":prismaquant/pact_exact_v2",
         ":prismaquant/pact_v2_binder",
@@ -8667,6 +8675,8 @@ pq_py_library(
         ":prismaquant/activation_operators",
         ":prismaquant/commingling_receipt",
         ":prismaquant/digests",
+        ":prismaquant/exl3_lane",
+        ":prismaquant/exl3_spec",
         ":prismaquant/nvfp4_activation_contract",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_mixed",
@@ -8679,6 +8689,7 @@ pq_py_library(
         ":prismaquant/pact_platform_tiers",
         ":prismaquant/pact_release_schedule",
         ":prismaquant/pact_stage2_affine",
+        ":prismaquant/pact_v2_binder",
         ":prismaquant/pact_v2_block",
         ":prismaquant/pact_v2_mixed_domain",
         ":prismaquant/pact_v2_schedule_builder",
@@ -9221,6 +9232,10 @@ pq_py_library(
     name = "prismaquant/exl3_spec",
     srcs = [
         "prismaquant/exl3_spec.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/exl3_rates",
     ],
 )
 
@@ -10634,6 +10649,22 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/exl3_pool",
+    srcs = [
+        "prismaquant/exl3_pool.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/exl3_spec",
+        ":prismaquant/safetensors_header",
+        "@pq_pip//numpy",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "archive/foldscale_orthog_2026-05-13/tools/joint_smoothquant_format_summary",
     srcs = [
         "archive/foldscale_orthog_2026-05-13/tools/joint_smoothquant_format_summary.py",
@@ -11752,8 +11783,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
-        ":prismaquant/exl3_spec",
-        ":prismaquant/shipcard",
+        ":prismaquant/exl3_pool",
         "@pq_pip//numpy",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
@@ -13543,6 +13573,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/exl3_pool",
         ":prismaquant/exl3_spec",
         ":prismaquant/memory_management",
         "@pq_pip//torch",
@@ -15482,6 +15513,8 @@ pq_py_library(
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_embedding",
+        ":prismaquant/pact_exact_v2",
+        ":prismaquant/pact_v2_binder",
         ":prismaquant/pact_v2_block",
         ":prismaquant/pact_v2_mixed_domain",
         ":prismaquant/pact_wire_catalog",
@@ -16219,6 +16252,7 @@ pq_py_library(
         ":prismaquant/activation_operators",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
+        ":prismaquant/exl3_rates",
         ":prismaquant/lane_declarations",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
@@ -16471,6 +16505,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/exl3_pool",
         ":prismaquant/exl3_spec",
         ":prismaquant/stock_formats",
     ],
@@ -16846,6 +16881,9 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
         ":prismaquant/digests",
+        ":prismaquant/exl3_lane",
+        ":prismaquant/exl3_pool",
+        ":prismaquant/exl3_spec",
         ":prismaquant/fp8_block_decode",
         ":prismaquant/io_engine",
         ":prismaquant/pact_campaign_fisher",
@@ -19124,6 +19162,8 @@ pq_py_library(
         ":prismaquant/commingling_receipt",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
+        ":prismaquant/exl3_lane",
+        ":prismaquant/exl3_spec",
         ":prismaquant/pact_embedding",
         ":prismaquant/pact_exact_v2",
         ":prismaquant/pact_v2_block",

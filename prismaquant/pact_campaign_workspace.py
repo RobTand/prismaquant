@@ -3,6 +3,7 @@ from collections import defaultdict
 from functools import cache
 from typing import NamedTuple
 
+from .exl3_spec import MAX_SAFETENSORS_HEADER_BYTES, exl3_linear_bytes
 from .memory_management import reserve_allocation
 from .pact_campaign_io import wire_roles
 from .pact_campaign_wire import STAGE1_TILE_ELEMENTS, STAGE1_WIRE_READ_AHEAD
@@ -34,7 +35,14 @@ def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack
     host = decode = score = wires = 0
     for name, w in weights.items():
         host = max(host, w.nbytes * (1 if w.is_contiguous() else 2) if cuda else 0)
-        parts = wire_roles(records[name])
+        record = records[name]
+        parts = wire_roles(record)
+        if "cache_key" in record:
+            layout = exl3_linear_bytes(*reversed(w.shape), record["cache_key"]["rate"], has_bias=True)
+            # One prefetched entry, the current load and its byte copies. Hadamard uses two FP32 tiles.
+            host = max(host, 4 * record.get("size", layout.disk_bytes + 8 + MAX_SAFETENSORS_HEADER_BYTES))
+            decode = max(decode, layout.resident_bytes + 10 * layout.in_pad * layout.out_pad)
+            parts = ()
         wires += sum(part["blob_bytes"] for part in parts)
         for part in parts:
             identity = part["identity"]

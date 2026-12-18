@@ -10,7 +10,7 @@ from .pact_campaign_io import (
     Wave2CRecords, campaign_experts, catalog_roles, cell_attests_launch, pin, pinned_bytes, read_pin, recorded_wave2c, recorded_wave2c_runtime,
     require, require_campaign_runtime, require_plan_serving_image, role_digest, sensitivity_shards_digest, source_model_accounting, write,
 )
-from .pact_campaign_mixed import lookup_prices, campaign_mixed_specs, check_anchor_roles, wire_cells, modeled_frame, modeled_roles_digest, frame_key, require_producer_catalog
+from .pact_campaign_mixed import exl3_block_options, lookup_prices, campaign_mixed_specs, check_anchor_roles, wire_cells, modeled_frame, modeled_roles_digest, frame_key, require_producer_catalog
 from .pact_platform_tiers import allowed_formats_for_tier, resolve_unified_memory
 from .pact_checkpoint_files import (
     catalog_stored_blobs, frame_identity, frame_price_identity, require_stored_blobs, sidecar_frame_identity,
@@ -225,11 +225,57 @@ def slowest_rank_isolated(rank_trials, phases):
 def allowed_decoder_rates(allowed_formats, family, contract):
     """The decoder rates of one lane in an allowed-format list. A raw or MCW1 lookup format has no decoder rate."""
     from .pact_campaign_roles import format_lane
-    return {format_lane(f)[2] for f in allowed_formats if f.startswith("TESSERA_") and not is_mcw1_format(f)
-            and format_lane(f)[:2] == (family, contract)}
+    from .exl3_lane import FAMILY
+    prefix = "EXL3_" if family == FAMILY else "TESSERA_"
+    return {rate for f in allowed_formats if f.startswith(prefix) and not is_mcw1_format(f)
+            for owner, activation, rate in [format_lane(f)] if (owner, activation) == (family, contract)}
+
+
+def assemble_exl3_prices(spec, base, output):
+    from .exl3_spec import parse_exl3_format_name
+    from .pact_continuous_surface import measurement_protocol, require_b2_measurement
+    from .pact_v2_binder import EXL3_BYTE_SCOPE, exl3_fixed_bytes
+
+    units, costs, protocol = spec["units"], {}, None
+    for ref in spec["sensitivity"]:
+        doc = read_pin(base, ref)
+        scope = doc.get("token_scope", "all")
+        require(scope in ("all", "completion") and scope == spec.get("token_scope", scope), "different B2 token_scope")
+        draw = (scope, *(doc.get(k) for k in ("plan_inputs_sha256", "weights_sha256", "routing_traces_sha256",
+                                               "fit_ids_sha256", "sequence_batch")))
+        if "k_probes" in doc:
+            draw += measurement_protocol(doc)
+        require(protocol in (None, draw), "different EXL3 B2 draw or token_scope")
+        protocol = draw
+        for name, menu in doc["per_unit"].items():
+            require(name in units and name not in costs, f"unknown or duplicate B2 unit {name}")
+            unit = units[name]
+            shape = [unit["out_features"], unit["in_features"]]
+            costs[name] = {}
+            for fmt, row in menu.items():
+                rate = parse_exl3_format_name(fmt)
+                require_b2_measurement(row)
+                b2 = row["b2"]
+                require(type(b2) in (int, float) and isfinite(b2) and b2 >= 0 and row.get("shape", shape) == shape,
+                        f"invalid B2 at {name}/{fmt}")
+                if unit.get("allow_half_bits", True) or type(rate) is int:
+                    costs[name][fmt] = row
+    require(costs.keys() == units.keys() and costs, "incomplete EXL3 B2 unit roster")
+    fixed = {k: spec[k] for k in ("fixed_wire", "fixed_resident", "embedding", "ngram") if k in spec}
+    wire, resident = exl3_fixed_bytes(fixed)
+    gated = spec.get("gated", True)
+    blocks = exl3_block_options(units, costs, gated=gated, degree=len(resident), phase_ms=spec.get("phase_ms", {"capacity": 0}))
+    schedule = dict(lane="exl3", byte_scope=EXL3_BYTE_SCOPE, units=units, gated=gated, blocks=list(blocks),
+                    fixed=fixed, fixed_wire=wire, fixed_resident=resident, token_scope=protocol[0])
+    if "allowed_formats" in spec:
+        schedule = subset_priced_schedule(schedule, spec["allowed_formats"])
+    ref = write(output, "schedule.json", codec.encoded(schedule))
+    return write(output, "prices.json", codec.encoded(dict(lane="exl3", schedule=ref, inputs=spec)))
 
 
 def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=None, *, replay_recipe=None):
+    if spec.get("lane") == "exl3":
+        return assemble_exl3_prices(spec, base, output)
     topo_doc = read_pin(base, spec["topology"]) if "topology" in spec else None
     planned = ModelTopology.from_json(topo_doc) if "topology" in spec else None
     pinned = {m: fmt for m, fmt in planned.fixed_wire_manifest.items() if fmt != "PASSTHROUGH"} if planned else {}

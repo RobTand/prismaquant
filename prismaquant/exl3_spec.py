@@ -4,6 +4,9 @@ import re
 from dataclasses import dataclass
 from types import MappingProxyType
 
+from .exl3_rates import (EXTENDED_HALF_RATES, STRICT_HALF_RATES, STRICT_INT_RATES, STRICT_RATES, _wire_ok,
+                         format_exl3_name, parse_exl3_format_name, validate_exl3_rate)
+
 QUANT_METHOD, FORMAT_VERSION, CODEBOOK = "exl3", "1.0", "mul1"
 MUL1_MULTIPLIER, MUL1_MARKER_BYTES = 0x83DCD12D, 4
 PAD_TO, TILE, Q256_UNIT, HALF_MASK = 128, 16, 256, 0xAAAA
@@ -24,9 +27,6 @@ RESERVED_MUST_UNDERSTAND_TOKENS = frozenset({
     "custom_rotation", "native_fp8_fp4", "bf16_scales", "pad_tensors",
 })
 DAY1_SUPPORTED_TOKENS = frozenset({"pad_tensors"})
-STRICT_INT_RATES, STRICT_HALF_RATES = tuple(range(1, 9)), (1.5, 2.5, 3.5)
-STRICT_RATES = tuple(sorted(STRICT_INT_RATES + STRICT_HALF_RATES))
-EXTENDED_HALF_RATES = (4.5, 5.5, 6.5)
 STRICT_Q256_RATES = tuple(int(k * Q256_UNIT) for k in STRICT_RATES)
 RAW_PASSTHROUGH_Q256 = 16 * Q256_UNIT
 DEFAULT_EXL3_ROTATION = MappingProxyType(dict(kind="hadamard", block_size=128, sides="in_out", scale_dtype="fp16"))
@@ -34,31 +34,8 @@ DEFAULT_NATIVE_ROTATION = MappingProxyType(dict(kind="none", block_size=0, sides
 _NATIVE = ("fp8_e4m3", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4", "nvfp4")
 _SIDECAR = "ngram_embedding.safetensors"
 
-def _wire_ok(condition, where):
-    if not condition:
-        raise ValueError(f"invalid EXL3 {where}")
-
 def _wire_dims(*dims):
     _wire_ok(all(type(d) is int and d > 0 for d in dims), f"dimensions {dims}")
-
-def validate_exl3_rate(rate, *, allow_half_bits=True, allow_extended=False):
-    rates = STRICT_RATES if allow_half_bits else STRICT_INT_RATES
-    if allow_half_bits and allow_extended:
-        rates += EXTENDED_HALF_RATES
-    _wire_ok(type(rate) in (int, float) and type(rate) is (int if rate in STRICT_INT_RATES else float) and rate in rates,
-             f"rate {rate!r}")
-    return rate
-
-def format_exl3_name(rate, *, allow_extended=False):
-    k = validate_exl3_rate(rate, allow_extended=allow_extended)
-    return f"EXL3_K{k}".replace(".", "P")
-
-
-_NAMES = {format_exl3_name(k, allow_extended=True): k for k in STRICT_RATES + EXTENDED_HALF_RATES}
-
-def parse_exl3_format_name(name, *, allow_extended=False):
-    _wire_ok(type(name) is str and name in _NAMES, f"format {name!r}")
-    return validate_exl3_rate(_NAMES[name], allow_extended=allow_extended)
 
 def rate_to_q256(rate, *, allow_extended=False):
     return int(validate_exl3_rate(rate, allow_extended=allow_extended) * Q256_UNIT)

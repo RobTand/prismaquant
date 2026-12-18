@@ -90,6 +90,7 @@ from typing import Any, Callable, Iterable, Mapping
 from .checkpoint_identity import check_checkpoint_load_config
 from .digests import DIRECT_UTF8_LAX, IncrementalSha256, bytes_sha256hex, canonical_json_sha256, file_sha256hex
 from .mount_facts import MOUNTINFO_PATH, descriptor_mount_id, find_mount
+from .safetensors_header import _strict_json_object, safetensors_header_spans
 from . import shipcard_rs
 from .shipcard_evidence import is_route_census_evidence_file, route_census_evidence_name
 from .shipcard_slots import (
@@ -237,31 +238,6 @@ SAFETENSORS_CONTENT_RECEIPT_SCHEMA = (
     "prismaquant.safetensors_content_receipt/1"
 )
 _MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
-_SAFETENSORS_DTYPE_BITS = {
-    "BOOL": 8,
-    "U8": 8,
-    "I8": 8,
-    "F8_E4M3": 8,
-    "F8_E4M3FN": 8,
-    "F8_E4M3FNUZ": 8,
-    "F8_E5M2": 8,
-    "F8_E5M2FNUZ": 8,
-    "F8_E8M0": 8,
-    "F4": 4,
-    "F4_E2M1": 4,
-    "F6_E2M3": 6,
-    "F6_E3M2": 6,
-    "U16": 16,
-    "I16": 16,
-    "F16": 16,
-    "BF16": 16,
-    "U32": 32,
-    "I32": 32,
-    "F32": 32,
-    "U64": 64,
-    "I64": 64,
-    "F64": 64,
-}
 SERVED_ARTIFACT_BINDING_SCHEMA = "prismaquant.served_artifact_binding/1"
 SERVE_MANIFEST_SCHEMA = "prismaquant.serve_manifest/1"
 # The filename reserved for legacy manifests inside an artifact.
@@ -1599,104 +1575,6 @@ def _closed_tensor_digest_ledger(
     ):
         raise ValueError(f"invalid tensor digest ledger in {where}")
     return dict(sorted(normalized.items()))
-
-
-def _strict_json_object(raw: bytes, *, where: str, parse_float=float) -> Mapping[str, Any]:
-    def _pairs(pairs):
-        out = {}
-        for key, value in pairs:
-            if key in out:
-                raise ValueError(f"{where}: duplicate JSON key {key!r}")
-            out[key] = value
-        return out
-
-    def _constant(value: str) -> None:
-        raise ValueError(f"{where}: nonfinite JSON constant {value!r}")
-
-    try:
-        payload = json.loads(
-            raw.decode("utf-8"),
-            object_pairs_hook=_pairs,
-            parse_constant=_constant,
-            parse_float=parse_float,
-        )
-    except (UnicodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"{where}: invalid safetensors header JSON: {exc}") from exc
-    if not isinstance(payload, Mapping):
-        raise ValueError(f"{where}: safetensors header must be an object")
-    return payload
-
-
-def safetensors_header_spans(
-    raw_header: bytes,
-    *,
-    data_bytes: int,
-    where: str,
-) -> tuple[tuple[int, int, str], ...]:
-    """Validate one header and return its exact contiguous payload geometry."""
-
-    header = _strict_json_object(raw_header, where=where)
-    spans: list[tuple[int, int, str]] = []
-    for tensor_name, descriptor in header.items():
-        if tensor_name == "__metadata__":
-            if not isinstance(descriptor, Mapping) or any(
-                not isinstance(key, str) or not isinstance(value, str)
-                for key, value in descriptor.items()
-            ):
-                raise ValueError(
-                    f"{where}: __metadata__ must be a string-to-string object"
-                )
-            continue
-        offsets = descriptor.get("data_offsets") if isinstance(
-            descriptor, Mapping
-        ) else None
-        dtype = descriptor.get("dtype") if isinstance(
-            descriptor, Mapping
-        ) else None
-        shape = descriptor.get("shape") if isinstance(
-            descriptor, Mapping
-        ) else None
-        if (
-            not isinstance(tensor_name, str)
-            or not tensor_name
-            or not isinstance(descriptor, Mapping)
-            or set(descriptor) != {"dtype", "shape", "data_offsets"}
-            or dtype not in _SAFETENSORS_DTYPE_BITS
-            or not isinstance(shape, list)
-            or any(type(dim) is not int or dim < 0 for dim in shape)
-            or not isinstance(offsets, list)
-            or len(offsets) != 2
-            or any(type(offset) is not int for offset in offsets)
-        ):
-            raise ValueError(f"{where}: invalid tensor header {tensor_name!r}")
-        start, end = offsets
-        if not 0 <= start <= end <= data_bytes:
-            raise ValueError(f"{where}: invalid data span for {tensor_name!r}")
-        expected_bits = math.prod(shape) * _SAFETENSORS_DTYPE_BITS[dtype]
-        if (end - start) * 8 != expected_bits:
-            raise ValueError(
-                f"{where}: tensor {tensor_name!r} span is {end - start}B but "
-                f"{dtype}{tuple(shape)} requires {expected_bits} bits"
-            )
-        spans.append((start, end, tensor_name))
-    spans.sort()
-    if not spans:
-        raise ValueError(f"{where}: safetensors container has no tensors")
-    cursor = 0
-    for start, end, tensor_name in spans:
-        if start != cursor:
-            relation = "overlaps" if start < cursor else "leaves a gap after"
-            raise ValueError(
-                f"{where}: tensor {tensor_name!r} {relation} the preceding "
-                f"data span (expected offset {cursor}, got {start})"
-            )
-        cursor = end
-    if cursor != data_bytes:
-        raise ValueError(
-            f"{where}: tensor spans end at {cursor}B but data area is "
-            f"{data_bytes}B"
-        )
-    return tuple(spans)
 
 
 def _open_artifact_directory(root: Path) -> tuple[int, dict[str, int]]:

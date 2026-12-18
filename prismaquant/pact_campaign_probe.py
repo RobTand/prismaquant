@@ -1,4 +1,4 @@
-"""Price native teacher projections against the exact Tessera wires they export."""
+"""Price native teacher projections against the exact wires they export."""
 from collections import defaultdict
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from functools import cache, partial
@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from .digests import DIRECT_ASCII_STRICT as codec
 from .layer_major import LayerMajor, auxiliary_bytes, call_batch, decoder_output
-from .pact_campaign_wire import STAGE1_TILE_ELEMENTS, rank_local_activation
+from .pact_campaign_wire import STAGE1_TILE_ELEMENTS, exl3_wires, is_exl3_format_name, rank_local_activation
 from .pact_embedding import is_raw_embedding_format
 from .pact_campaign_io import shard_suffix, captured_trace, read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, require_trace_pair, trace_digests, write
 
@@ -440,12 +440,21 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
 
     load = load or partial(load_resident_source_model, prefetch_headroom=prefetch_headroom)
     source = Path(plan["model"])
-    loader_inventory(source, readonly=True)
+    exl3 = plan.get("lane") == "exl3"
+    if exl3:
+        files = read_pin(base, spec["source_files"])
+        require(files and set(files) == {path.name for path in source.glob("*.safetensors")},
+                "EXL3 teacher differs from the pinned checkpoint inventory")
+        require(os.path.lexists(source / INDEX) == (plan["index_sha256"] is not None), "EXL3 checkpoint index differs")
+        readonly_files(source / name for name in set(files) | {"config.json"} | ({INDEX} if plan["index_sha256"] else set()))
+    else:
+        loader_inventory(source, readonly=True)
     target = torch.device(device)
     with ExitStack() as local:
         owner = source_authentication
         if owner is None:
-            identity = campaign_source(plan, spec, base, output, receipt=not reload)
+            identity = (dict(files=files, config_sha256=plan["config_sha256"]) if exl3 else
+                        campaign_source(plan, spec, base, output, receipt=not reload))
             source_files = identity["files"]
             config_sha256 = identity.get("config_sha256") or plan.get("config_sha256")
             index_sha256 = (plan["index_sha256"] if "index_sha256" in plan
@@ -877,6 +886,8 @@ def _trace_unrouted(stacks, traces):
 
 def _unrouted_cells(weights, aliases, root, catalog, identities):
     """Verify the single producer role of each absent expert without reconstructing its weight."""
+    if all(map(is_exl3_format_name, aliases)):
+        return exl3_wires(weights, aliases, root, catalog, header_only=True)[1]
     from tessera.tensor_digest import tensor_identity
     from tessera.unit_artifact import parse_unit_metadata
     from .io_engine import load_file
@@ -980,12 +991,12 @@ def _check_hout_token_scope(spec, base, token_scope):
             f"hout_diags token_scope {hout_scope!r} differs from Stage 1 token_scope {token_scope!r}")
 
 
-def stage1(spec, base, output, *, device="cuda"):
+def stage1(spec, base, output, *, device="cuda", exl3_backend=None):
     with ExitStack() as lifetime:
-        return _stage1(spec, base, output, device, lifetime)
+        return _stage1(spec, base, output, device, lifetime, exl3_backend=exl3_backend)
 
 
-def _stage1(spec, base, output, device, lifetime):
+def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None):
     import os
     import tempfile
     from time import monotonic
@@ -996,12 +1007,13 @@ def _stage1(spec, base, output, device, lifetime):
     from .pact_campaign_io import stage1_sequence_batch
     from .joint_served_activation import bind_joint_served_quantizer, static_activation_contract_for
     from importlib.util import find_spec
-    from tessera.alphabet import BF16_GRID
     from .memory_management import release_streamed_anchor_allocator_cache, reserve_allocation
     from .pact_campaign_wire import campaign_rosters, render_groups, scored_wires, stage1_wire_catalog
     from .pact_campaign_workspace import stage1_space, stage1_waves, reserve_stage1_wave
     from .pact_planning_contracts import completion_logit_mask, stage1_token_scope
 
+    if exl3_backend is not None:
+        scored_wires = partial(scored_wires, exl3_backend=exl3_backend)
     plan = read_pin(base, spec["plan_inputs"])
     measured_environment(plan, spec, "capture")
     default_batch = stage1_sequence_batch(plan, {})
@@ -1134,7 +1146,10 @@ def _stage1(spec, base, output, device, lifetime):
     def layer_bytes(layer):
         return _stage1_layer_bytes(config, layer, fit.shape[1], width, *taps_at.get(layer, ({}, [])), traces,
                                    spec["k_probes"], boundary, batch, streams)
-    sigma = 16 * len(set(BF16_GRID.values)) + 8
+    sigma = 0
+    if any(not is_exl3_format_name(f) for *_, menu in rosters for f in menu) or (emb and emb_catalog):
+        from tessera.alphabet import BF16_GRID
+        sigma = 16 * len(set(BF16_GRID.values)) + 8
     spaces, fixed_work = {}, {}
     gpu_unpack = fit.device.type == "cuda" and find_spec("triton") is not None
     def space(i, aliases, names):

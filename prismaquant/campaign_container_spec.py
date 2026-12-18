@@ -18,6 +18,7 @@ import runpy
 import stat
 
 
+PACT_LANES = frozenset(("tessera", "exl3"))
 PACT_HOST_STAGES = frozenset(("wire-embedding", "export-arm"))
 PACT_PRODUCER_STAGES = PACT_HOST_STAGES | {"capture-routes", "capture-hessians", "capture-mtp-hessians", "stage1", "wire-shard", "wire-mtp"}
 PACT_SERVING_STAGES = frozenset(("stage2", "stage4"))
@@ -330,15 +331,28 @@ def stage_verified_built_extensions(
     return dest
 
 
-def pact_container_environment(stage, image, scratch_tiers=None, *, built_extensions=False, cached_producer=None):
+def pact_container_lane(spec):
+    lane = spec.get("pact_lane", "tessera")
+    if not isinstance(lane, str) or lane not in PACT_LANES:
+        raise RuntimeError(f"invalid pact_lane {lane!r}")
+    if lane == "exl3" and {"tessera_built", "tessera_cached_producer"} & spec.keys():
+        raise RuntimeError("EXL3 refuses Tessera extensions and cached producers")
+    return lane
+
+
+def pact_container_environment(stage, image, scratch_tiers=None, *, built_extensions=False, cached_producer=None,
+                               lane="tessera"):
     """``scratch_tiers`` is the planner's encoded tier list, passed through unchanged."""
+    pact_container_lane({"pact_lane": lane})
+    if lane == "exl3" and (built_extensions or cached_producer is not None):
+        raise RuntimeError("EXL3 refuses Tessera extensions and cached producers")
     path = "/workspace"
-    if stage in PACT_PRODUCER_STAGES:
+    if lane == "tessera" and stage in PACT_PRODUCER_STAGES:
         path += f":{TESSERA_PRODUCER_TARGET}"
     env = dict(PYTHONPATH=path, PACT_IMAGE_DIGEST=image.rpartition("@")[2])
     if stage in PACT_CAPTURE_STAGES:
         env["FLA_CACHE_MODE"] = "strict"
-    if stage in PACT_SERVING_STAGES:
+    if lane == "tessera" and stage in PACT_SERVING_STAGES:
         env["TESSERA_SERVE_MODE"] = "resident"
     if built_extensions:
         if stage not in PACT_SERVING_STAGES:
@@ -419,9 +433,12 @@ def validate_pact_mounts(spec, stage, mounts, checkout, *, staged_built_dir=None
     image = spec["container"]["image"]
     if not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image):
         raise RuntimeError("PACT container image must have a digest")
-    expected = pinned_tessera_mount(checkout, stage)
-    if expected not in spec["container"].get("mounts", []) or mounts.count(expected) != 1:
-        raise RuntimeError("missing read-only pinned Tessera mount")
+    lane = pact_container_lane(spec)
+    expected = None
+    if lane == "tessera":
+        expected = pinned_tessera_mount(checkout, stage)
+        if expected not in spec["container"].get("mounts", []) or mounts.count(expected) != 1:
+            raise RuntimeError("missing read-only pinned Tessera mount")
     expected_cached = None
     if "tessera_cached_producer" in spec:
         if stage != "export-arm":
@@ -449,7 +466,7 @@ def validate_pact_mounts(spec, stage, mounts, checkout, *, staged_built_dir=None
             bank_roots.append(Path(staged_built_dir).resolve(strict=True))
     tiers = (spec.get("env") or {}).get(SCRATCH_TIERS_ENV)
     if spec.get("env") != pact_container_environment(stage, image, tiers, built_extensions=expected_built is not None,
-                                                     cached_producer=spec.get("tessera_cached_producer")):
+                                                     cached_producer=spec.get("tessera_cached_producer"), lane=lane):
         raise RuntimeError("PACT container environment or PYTHONPATH differs from the stage")
     for tier in json.loads(tiers or "[]"):
         path = Path(tier["path"])
@@ -598,6 +615,7 @@ def validate_container(spec: dict, *, bounded: bool = False) -> None:
     not fall under. The dispatch path already knows which it is building and
     passes it.
     """
+    pact_container_lane(spec)
     if "producer_platform" in spec and (spec.get("pact_stage") != "wire-shard"
             or spec["producer_platform"] not in _wire_producer["WIRE_GPU_ARCH"]):
         raise RuntimeError("producer_platform requires a supported wire-shard producer")
