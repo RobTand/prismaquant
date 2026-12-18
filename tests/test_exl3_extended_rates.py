@@ -155,7 +155,7 @@ def test_header_and_checkpoint_bias(dtype, length):
               "suh": dict(dtype="F16", shape=[128]), "svh": dict(dtype="F16", shape=[128]),
               "bias": dict(dtype=dtype, shape=[length])}
     check_exl3_header_key(header, key, (120, 100))
-    for bad in (STRICT, replace(key, scale_dtype="bf16"), replace(key, rate=4.5)):
+    for bad in (STRICT, replace(key, scale_dtype="bf16"), replace(key, rate=4.5, period16_mask=None)):
         with pytest.raises(ValueError):
             check_exl3_header_key(header, bad, (120, 100))
     with pytest.raises(ValueError):

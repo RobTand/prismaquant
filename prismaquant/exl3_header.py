@@ -42,7 +42,7 @@ def _check_header(header, rate, shape, key):
     if shape is not None and has_ext and not extended:
         raise ValueError("EXL3 requires strict FP16 scales padded to the native shape")
     if (in_pad, out_pad) != (layout.in_pad, layout.out_pad):
-        raise ValueError("EXL3 scale dimensions disagree with the native shape")
+        raise ValueError("EXL3 scale dimensions are not padded to the native shape")
     if trellis["dtype"] != "I16" or trellis["shape"] != list(layout.trellis_shape):
         raise ValueError("trellis header disagrees with cache key rate or shape")
     if "bias" in header:

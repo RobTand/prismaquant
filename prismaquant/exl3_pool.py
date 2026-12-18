@@ -17,8 +17,8 @@ import threading
 from .digests import DIRECT_ASCII_STRICT as codec
 from .exl3_backend import _exl3_decoder, exl3_device, require_exl3_version as require_exl3_version
 from .exl3_header import check_exl3_header as check_exl3_header, check_exl3_header_key
-from .exl3_spec import (CODEBOOK, EXTENDED_FORMAT, MAX_SAFETENSORS_HEADER_BYTES, ExtendedEncodeDescriptor,
-                        format_exl3_name, validate_exl3_rate)
+from .exl3_spec import (CODEBOOK, DEFAULT_EXL3_ROTATION, EXTENDED_FORMAT, MAX_SAFETENSORS_HEADER_BYTES,
+                        ExtendedEncodeDescriptor, format_exl3_name, validate_exl3_rate)
 
 SCHEMA = "prismaquant.exl3_cache.v2"
 PRECISIONS = frozenset({"ieee_fp32", "tf32", "fp64"})
@@ -42,7 +42,7 @@ class CacheKey:
     precision: str
     quant_format: str = CODEBOOK
     period16_mask: int | None = None
-    rotation: tuple = ()
+    rotation: tuple | None = None
     scale_dtype: str = "fp16"
 
     def __post_init__(self):
@@ -54,13 +54,14 @@ class CacheKey:
             raise ValueError(f"invalid EXL3 cache key {self!r}")
         if self.quant_format == CODEBOOK:
             validate_exl3_rate(self.rate)
-            if self.period16_mask is not None or self.rotation not in ((), []) or self.scale_dtype != "fp16":
+            if self.period16_mask is not None or self.rotation not in (None, (), []) or self.scale_dtype != "fp16":
                 raise ValueError("strict EXL3 cache key has extended fields")
-            object.__setattr__(self, "rotation", ())
+            object.__setattr__(self, "rotation", None)
         else:
             desc = self.descriptor
+            default_rot = {**DEFAULT_EXL3_ROTATION, "scale_dtype": self.scale_dtype}
             object.__setattr__(self, "period16_mask", desc.period16_mask)
-            object.__setattr__(self, "rotation", desc.rotation)
+            object.__setattr__(self, "rotation", None if desc.rotation_dict == default_rot else desc.rotation)
         if self.sigma_reg == 0.0:
             object.__setattr__(self, "sigma_reg", 0.0)
 
