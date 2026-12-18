@@ -2335,15 +2335,6 @@ def test_capture_hout_diags_prices_only_completion_targets(tmp_path, monkeypatch
     assert silent <= set(provenance["zero_grad_fallback_units"]) and not silent & set(plain[1]["zero_grad_fallback_units"])
     with pytest.raises(ValueError, match="token_scope"):
         capture("unmasked", spec | {"token_scope": "completion"})
-    from prismaquant.pact_campaign_reconcile import _draw_options
-    draw = dict(capture=dict(measurement=dict(capture_hout_diag=True)),
-                stage1=dict(measurement=dict(token_scope="all")))
-    assert _draw_options(draw, "capture")["measurement"]["token_scope"] == "all"
-    assert "token_scope" not in _draw_options(dict(capture=dict(measurement=dict()),
-                                                   stage1=dict(measurement=dict(token_scope="all"))),
-                                              "capture").get("measurement", {})
-    with pytest.raises(ValueError, match="conflicting token_scope"):
-        _draw_options(dict(token_scope="completion", stage1=dict(measurement=dict(token_scope="all"))), "capture")
     from prismaquant import pact_campaign_probe as probe
     comp_out = tmp_path / "completion"
     comp_rcpt = campaign_json((comp_out / "hessians.json").read_bytes())

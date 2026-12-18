@@ -943,3 +943,15 @@ def test_package_template_binds_accepted_pins_and_revision_tree(tmp_path, monkey
         controller.accept("package", request, output)
     with pytest.raises(ValueError, match="revision tree changed"):
         controller._execute(None, "verify", verify, tmp_path / "replay")
+
+
+def test_draw_options_propagates_and_checks_token_scope():
+    from prismaquant.pact_campaign_reconcile import _draw_options
+    draw = dict(capture=dict(measurement=dict(capture_hout_diag=True)),
+                stage1=dict(measurement=dict(token_scope="all")))
+    assert _draw_options(draw, "capture")["measurement"]["token_scope"] == "all"
+    assert "token_scope" not in _draw_options(dict(capture=dict(measurement=dict()),
+                                                   stage1=dict(measurement=dict(token_scope="all"))),
+                                              "capture").get("measurement", {})
+    with pytest.raises(ValueError, match="conflicting token_scope"):
+        _draw_options(dict(token_scope="completion", stage1=dict(measurement=dict(token_scope="all"))), "capture")
