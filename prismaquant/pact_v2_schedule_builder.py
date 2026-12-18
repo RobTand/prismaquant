@@ -11,6 +11,7 @@ from itertools import chain, pairwise
 from math import ceil, floor
 from pathlib import Path
 
+from . import exl3_lane
 from .commingling_receipt import (
     COMMINGLING_RECEIPT_SCHEMA, BoundaryRow, CheckpointRow, ComminglingReceipt, ComminglingScope,
     EvidenceRef, FusedAdditiveModel, LatencyPrice, RateBracketModel, ResidentInventoryRow, RoutedClassAdditiveModel,
@@ -21,7 +22,7 @@ from .contract_checks import Contract
 from .cost_stage_checkpoint import publish_new_bytes
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex
 from .pact_v2_binder import (
-    BlockOption, Number, OperatorUse, PinnedFile, _Inventory, _bind_option, _check_site_bindings, exact_column, parse_tessera_format_name,
+    BlockOption, Number, OperatorUse, PinnedFile, _Inventory, _bind_option, _check_site_bindings, _parse_tessera_rung, exact_column,
 )
 
 from typing import TYPE_CHECKING
@@ -44,13 +45,20 @@ def _candidate_pairs(value, *, where) -> tuple[tuple[str, str], ...]:
     return tuple(pairs)
 
 
-def _validated_menu(value, *, structure, where, allow_empty: bool = False) -> dict[str, str]:
+def _schedule_family(fmt, structure, *, bind):
+    if exl3_lane.is_exl3_format_name(fmt):
+        return exl3_lane.format_lane(fmt, bind=bind)[0]
+    parsed = _parse_tessera_rung(fmt, structure)
+    return parsed[0].name if parsed else None
+
+
+def _validated_menu(value, *, structure, where, allow_empty: bool = False, bind=False) -> dict[str, str]:
     pairs = _candidate_pairs(value, where=where)
     check.require(allow_empty or pairs, f"{where} is empty or missing")
     menu = {fmt: tag for tag, fmt in pairs}
     check.require(len(menu) == len(pairs) == len(set(menu.values())), f"{where} has duplicate candidates")
     for fmt in menu:
-        check.require(parse_tessera_format_name(fmt, structure=structure) is not None, f"invalid Tessera format {fmt!r}")
+        check.require(_schedule_family(fmt, structure, bind=bind) is not None, f"invalid Tessera format {fmt!r}")
     return menu
 
 
@@ -200,10 +208,10 @@ class _MeasuredOptions:
         families = set()
         owners = []
         for module, fmt in manifest.items():
-            parsed = parse_tessera_format_name(fmt, structure=self.scope.structure)
+            family = _schedule_family(fmt, self.scope.structure, bind=True)
             ranks = self.shards.get(module)
-            check.require(parsed and ranks, f"unattested fixed Tessera frame {module}/{fmt}")
-            families.add(parsed[0].name)
+            check.require(family and ranks, f"unattested fixed Tessera frame {module}/{fmt}")
+            families.add(family)
             for choices in ranks.values():
                 matches = [key for key in choices.values() if set(self.scope.operators[key].formats) == {fmt}]
                 check.require(len(matches) == 1, f"unattested or ambiguous fixed Tessera frame {module}/{fmt}")
@@ -347,7 +355,7 @@ def build_physical_schedule(
     default_menu = (
         None
         if candidate_formats is None
-        else _validated_menu(candidate_formats, structure=scope.structure, where="candidate_formats", allow_empty=True)
+        else _validated_menu(candidate_formats, structure=scope.structure, where="candidate_formats", allow_empty=True, bind=True)
     )
     menus = []
     for i, block in enumerate(topology.blocks):
@@ -356,7 +364,7 @@ def build_physical_schedule(
             check.require(default_menu, f"{where} is empty or missing")
             menus.append(default_menu)
         else:
-            menus.append(_validated_menu(block.candidate_formats, structure=scope.structure, where=where))
+            menus.append(_validated_menu(block.candidate_formats, structure=scope.structure, where=where, bind=True))
     extras = defaultdict(list)
     extra_formats = defaultdict(set)
     model_wire_cells = set()

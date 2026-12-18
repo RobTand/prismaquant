@@ -77,6 +77,10 @@ class PactV2Sweep:
 
     @classmethod
     def from_args(cls, args):
+        if getattr(args, "pact_lane", "tessera") == "exl3":
+            from .exl3_lane import require_pact_binding
+
+            require_pact_binding()
         if find_spec("tessera") is None:
             from .tessera_serving_pin_core import tessera_install_command
 
@@ -177,6 +181,7 @@ def build_parser(*, replay: bool = False) -> argparse.ArgumentParser:
     for dest, name in _FILE_FLAGS.items():
         parser.add_argument(f"--pact-{name}", dest=dest, type=Path, required=True, metavar="PATH")
         parser.add_argument(f"--pact-{name}-sha256", dest=dest + "_sha256", type=sha256_pin, required=True, metavar="SHA256")
+    parser.add_argument("--pact-lane", choices=("tessera", "exl3"), default="tessera")
     parser.add_argument("--pact-objective", choices=("decode_ms", "prefill_ms", "workload_ms"), required=True)
     parser.add_argument("--pact-backend", choices=("rust",), default=None if replay else "rust",
                         help="Use the pinned pact-solve-rs engine for solve and replay.")

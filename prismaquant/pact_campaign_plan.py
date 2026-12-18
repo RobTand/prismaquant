@@ -740,6 +740,10 @@ def build_campaign_plan(spec, base, output):
 
 
 def campaign_plan_documents(spec, base):
+    if spec.get("lane") == "exl3":
+        from .exl3_lane import require_pact_binding
+
+        require_pact_binding()
     from .model_profiles import detect_profile
 
     plan_extra = wire_scale_policy(spec)

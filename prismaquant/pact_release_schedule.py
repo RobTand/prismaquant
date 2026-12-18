@@ -3,6 +3,7 @@ from fractions import Fraction
 
 from .commingling_receipt import expert_role_indices
 from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
+from .exl3_lane import raw_passthrough_rate
 from .pact_campaign_plan import sidecar_formats
 from .pact_campaign_roles import block_format_key, format_lane, routed_class_limit
 from .pact_embedding import MCW1_FAMILY, RAW_EMBEDDING_FORMATS, is_mcw1_format
@@ -71,7 +72,7 @@ def _release_problem(policy, schedule, catalog, plan, *, members, frames):
                 if measured_class_count(units, formats) > max_classes:
                     continue
             if lookup and label in RAW_EMBEDDING_FORMATS:
-                rates = (("TESSERA_BF16_K1", 4096),)
+                rates = (raw_passthrough_rate() if plan.get("lane") == "exl3" else ("TESSERA_BF16_K1", 4096),)
                 roles = [(codec.sha256([frames[f"{label}/{name}"]["source_sha256"], name, label]), row["wire_bytes"])]
             else:
                 # An MCW1 lookup has no catalog lane; key it by its lexicographical rank-vector order (matching ReleaseBlock).

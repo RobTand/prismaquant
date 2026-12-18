@@ -35590,6 +35590,22 @@ and this gate does not scan it.
 
 ## 9. Serving lanes
 
+**EXL3 format declaration (#6494, PR 1).** `prismaquant/lane_specs/exl3.json:1`
+declares EXL3 safetensors 1.0. The profile vocabulary includes `exl3`.
+Its derived export roster must stay empty while `format_only` is true.
+No EXL3 export, serving route or uniform control schema is active.
+The three export paths below are unchanged.
+
+`prismaquant/exl3_spec.py:1` prices each padded linear, token embedding and
+PLE ring. The validator checks parsed physical headers, the model index and
+each four-byte marker. A PLE sidecar requires an index even for one model shard.
+PR 4 will read the shard files. A malformed checkpoint fails both profiles.
+The strict profile requires integer DSV4 attention rates and one rate per
+MoE layer and projection. Gate and up share a rate. Down is independent.
+Extended checkpoints must declare all required extensions in `must_understand`.
+Compute hints are advisory. `prismaquant/exl3_lane.py:1` refuses production
+rendering and physical binding pending PR 2 and PR 3 respectively.
+
 Three artifact containers, one allocator (a fourth, the Gridbook codebook lane,
 was retired 2026-09-02 — §9.2). `EXPORT_CONTAINER` picks the lane (§3.3) and
 constrains the whole run: the GGUF lane hard-gates `PRODUCTION_CACHE=0` and a matching

@@ -178,7 +178,7 @@ def output_head_formats(model_path, profile, *, export_container=_UNSET_CONTAINE
 
         return lane_plugin("tessera").assignment_output_head_formats(
             model_path, profile, tessera_scope, assignment=assignment, requested_formats=requested_formats)
-    if export_container == "gguf":
+    if export_container in ("gguf", "exl3"):
         return frozenset()
     from .output_head import native_output_head_formats
 

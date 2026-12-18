@@ -491,6 +491,10 @@ def _wired_architectures(payload: Mapping[str, Any]) -> frozenset[str]:
         lane = str(payload["export_container"])
         names = frozenset(spec.id for spec in iter_structure_specs()
                           if lane in spec.supported_lanes)
+        if payload.get("format_only") is True:
+            if names:
+                raise ValueError(f"format-only lane {lane!r} has export profiles")
+            return names
     else:
         if isinstance(wired, str) or not isinstance(wired, (list, tuple, set, frozenset)):
             raise ValueError("wired_architectures must be a list of model-profile names")
@@ -598,6 +602,6 @@ def format_family_by_id(family_id: str) -> LaneFormatFamily:
 
 
 def rate_axis_lanes() -> tuple[LaneSpec, ...]:
-    """Every lane that declares a rate-axis format family."""
+    """Export lanes whose uniform controls the shipcard can accept."""
     return tuple(spec for spec in declared_lane_specs()
-                 if any(family.rate_axis for family in spec.format_families))
+                 if spec.wired_architectures and any(family.rate_axis for family in spec.format_families))

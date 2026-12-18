@@ -180,6 +180,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/exl3_lane",
         ":prismaquant/lane_declarations",
         ":prismaquant/tessera_glm_ownership",
         ":prismaquant/tessera_lane",
@@ -4472,6 +4473,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
         ":prismaquant/digests",
+        ":prismaquant/exl3_lane",
         ":prismaquant/model_structure_metadata",
         ":prismaquant/pact_embedding",
         ":prismaquant/pact_platform_tiers",
@@ -6848,6 +6850,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
+        ":prismaquant/exl3_lane",
         ":prismaquant/layer_config",
         ":prismaquant/pact_exact_v2",
         ":prismaquant/pact_v2_binder",
@@ -7174,6 +7177,7 @@ pq_py_library(
         ":prismaquant/contract_checks",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
+        ":prismaquant/exl3_lane",
         ":prismaquant/pact_v2_binder",
         ":prismaquant/pact_v2_mixed_domain",
     ],
@@ -9209,6 +9213,13 @@ pq_py_library(
         ":prismaquant/stage_a_chain_resume",
         ":prismaquant/stage_a_checkpoint_files",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/exl3_spec",
+    srcs = [
+        "prismaquant/exl3_spec.py",
     ],
 )
 
@@ -12617,6 +12628,7 @@ pq_py_library(
         ":prismaquant/activation_operators",
         ":prismaquant/commingling_receipt",
         ":prismaquant/digests",
+        ":prismaquant/exl3_lane",
         ":prismaquant/lane_declarations",
         ":prismaquant/lane_eligibility",
         ":prismaquant/model_profiles/__init__",
@@ -16422,6 +16434,18 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/exl3_lane",
+    srcs = [
+        "prismaquant/exl3_lane.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/exl3_spec",
+        ":prismaquant/stock_formats",
+    ],
+)
+
+pq_py_library(
     name = "experiments/glm_menu_extent_profile",
     srcs = [
         "experiments/glm_menu_extent_profile.py",
@@ -16533,6 +16557,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/commingling_receipt",
         ":prismaquant/digests",
+        ":prismaquant/exl3_lane",
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_embedding",
