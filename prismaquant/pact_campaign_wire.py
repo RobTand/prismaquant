@@ -17,8 +17,8 @@ from .exl3_spec import exl3_linear_bytes, parse_exl3_format_name
 from .pact_campaign_io import bind_source, campaign_fit_draw, campaign_json, require_fit_calibration, shard_suffix, require_hessian_source, measured_environment, pin, read_pin, require, routed_hessian_policy, write, require_spark_host
 from .pact_campaign_plan import (
     WINDOW_POLICY_KEYS, expected_recipe_window_source, output_head_tensor, refinement_blocks, requested_formats,
-    require_window_fields, require_wire_damping, require_wire_window_source, wire_damping_policy, wire_scale_policy,
-    wire_window_policy,
+    require_tessera_plan, require_window_fields, require_wire_damping, require_wire_window_source,
+    wire_damping_policy, wire_scale_policy, wire_window_policy,
 )
 from .pact_wire_catalog import allowed_producers, check_origin, check_wire_origins, physical_identity, physical_wire_copies, producer_ref
 from .pact_campaign_io import WIRE_PLACEMENT, catalog_roles, expected_wire_producer, require_wire_producer_receipt, publish_wire, qualified_image, require_worker_host, role_digest, wire_roles
@@ -772,6 +772,7 @@ def _encode_wire_shard(plan, spec, base, output, device, block, members, formats
 
 def _encode_module(plan, spec, base, output, device, module, members, formats, activation, checkpoint, *,
                    mtp=False, block_members=(), prior=None, producer=None):
+    require_tessera_plan(plan, "wire_shard")
     from tessera.export_serving import MOE_SOURCE_UNPACKED, grid_for, packed_expert_weight
     from .activation_operators import grid_family
     from .tessera_formats import tessera_served_wire_recipe

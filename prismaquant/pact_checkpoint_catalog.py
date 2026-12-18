@@ -1150,6 +1150,8 @@ def _verify_catalog_revisions(roots, frozen, revisions, spec, reuse, shipcard, s
                 "loader assets differ from the spec")
         priced = read_pin(Path(spec).resolve().parent, source["variants"]["blackwell"]["prices"])
         plan = read_pin(Path(priced["input_directory"]), priced["inputs"]["plan_inputs"])
+        require((lane := plan.get("lane", "tessera")) == "tessera",
+                f"checkpoint catalog verification requires a tessera plan, got lane={lane!r}")
         publication = publication_fields(source, priced, plan, recipe["config"])
         merged_options = merge_engine_options(plan["engine_options"], source)
         expected_options = engine_options(merged_options)

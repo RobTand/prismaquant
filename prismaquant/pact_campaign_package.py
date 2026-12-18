@@ -158,8 +158,9 @@ def _mtp_source_parts(spec, base, plan, scratch):
 def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pruned, fixed, extra_fixed, fixed_floor, residency,
                   fixed_source, config, scratch, catalog, stored_blobs):
     from .pact_campaign_offload import each_on_io_pool, passthrough_identity
-    from .pact_campaign_plan import deployed, is_output_head, require_export_damping, require_export_window_source
+    from .pact_campaign_plan import deployed, is_output_head, require_export_damping, require_export_window_source, require_tessera_plan
 
+    require_tessera_plan(plan, "package_campaign")
     # _catalog_source verified each pinned MTP source shard; the copy passes the same file digests.
     mtp_parts = _mtp_source_parts(spec, base, plan, scratch)
     inputs = priced["inputs"]
@@ -546,7 +547,7 @@ def _publish_revisions(output, catalog_root, catalog, recipe, choices, companion
 
 def package_campaign(spec, base, output, *, shipcard=None):
     """Stage the frontier catalog and exact loader files for each published revision."""
-    from .pact_campaign_plan import block_owners, output_head_tensor
+    from .pact_campaign_plan import block_owners, output_head_tensor, require_tessera_plan
 
     require("repo_id" not in spec or shipcard is not None, "use the campaign package command for Hub publication")
     required_assets = {"tokenizer_config.json", *spec.get("required_loader_assets", [])}
@@ -643,6 +644,7 @@ def package_campaign(spec, base, output, *, shipcard=None):
             and config["architectures"] == plan["architectures"], "export and price population differ from the plan")
     text_args = required_engine_args(config, False)
     common_args = launch_args(spec, config, components["ple"], manifest["pricing_backend"])
+    require_tessera_plan(plan, "package_campaign")
     merged_options = merge_engine_options(plan["engine_options"], spec)
     options = engine_options(merged_options)
     serve_env, eager = serving_launch(spec, merged_options)

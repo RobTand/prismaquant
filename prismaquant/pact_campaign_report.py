@@ -14,7 +14,7 @@ from .pact_campaign_io import (
     recorded_trace_digests, require, role_digest, source_model_accounting, trace_digests, write,
 )
 from .pact_campaign_mixed import require_producer_catalog, frame_key, modeled_frame, wire_cells
-from .pact_campaign_plan import block_owners, deployed, manifest_format, require_merged_partition, sidecar_formats
+from .pact_campaign_plan import block_owners, deployed, manifest_format, require_merged_partition, require_tessera_plan, sidecar_formats
 from .pact_campaign_ranks import campaign_rank_count, producer_fit, require_campaign_fit_ranks
 from .pact_campaign_receipt import (
     _matches_prime, _phase_trials, combined_backings, compiled_decode_phase_names, ep_arm_evidence, slowest_rank_trials,
@@ -1171,6 +1171,7 @@ def _catalog_source(spec, spec_base, priced):
     base = Path(priced["input_directory"])
     inputs = priced["inputs"]
     plan = read_pin(base, inputs["plan_inputs"])
+    require_tessera_plan(plan, "catalog packaging")
     _catalog_parallelism(plan, read_pin(base, inputs["topology"]))
     require(plan["topology_sha256"] == inputs["topology"]["sha256"]
             and plan["engine_options"].get("language_model_only") is True
