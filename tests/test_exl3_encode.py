@@ -1,19 +1,25 @@
-"""CPU only, fake exllamav3 backend. One worker and one child use at most 2 GiB."""
-import hashlib
-import inspect
-import os
+"""CPU only, fake encoder. Budget one core and 1 GiB per worker."""
 import subprocess
 import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
-from safetensors.torch import save
 
-from prismaquant import exl3_cache, exl3_encode, memory_management
+from prismaquant import exl3_encode, memory_management
 from prismaquant.exl3_spec import MUL1_MULTIPLIER
 
 MARKER = torch.tensor(MUL1_MULTIPLIER - (1 << 32), dtype=torch.int32)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def limit_cpu_threads():
+    previous = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        yield
+    finally:
+        torch.set_num_threads(previous)
 
 
 class FakeQuantize:
@@ -101,7 +107,7 @@ def test_modules_import_without_torch_exllamav3_safetensors_or_tessera():
 import sys
 for name in ('torch', 'exllamav3', 'safetensors', 'numpy', 'tessera'):
     sys.modules[name] = None
-from prismaquant import exl3_cache, exl3_encode
+from prismaquant import exl3_backend, exl3_encode
 assert not any(m.startswith('prismaquant.tessera') for m in sys.modules)
 """], check=True)
 
@@ -172,7 +178,7 @@ def test_mutation_is_opt_in_and_binds_factor_across_calls(unified):
     scaled_h.pop(exl3_encode.FACTOR_KEY)
     with pytest.raises(ValueError, match="missing verified"):
         exl3_encode.encode_linear(w, scaled_h, 4, ["cpu"], allow_mutate_h=True, backend=backend)
-    scaled_h[exl3_encode.FACTOR_KEY] = (0.025, None, False)
+    scaled_h[exl3_encode.FACTOR_KEY] = (0.025, None, False, exl3_encode.precision_mode())
     with pytest.raises(ValueError, match="missing factor L"):
         exl3_encode.encode_linear(w, scaled_h, 4, ["cpu"], allow_mutate_h=True, backend=backend)
     external_h = dict(hessian(128), finalized=True, q_fallback=False, L=torch.eye(128), su=torch.ones(128, 1))
@@ -261,15 +267,12 @@ def test_zero_scale_refused_on_live_channel_and_allowed_on_dead_or_padded(unifie
     assert res.tensors["svh"][0] == 0 and res.tensors["svh"][120] == 0
 
 
-def test_bf16_fallback_emits_trellis_ext(unified, tmp_path):
+def test_bf16_fallback_emits_trellis_ext(unified):
     wide = torch.ones(128, dtype=torch.float32)
     wide[0] = 2.0 ** -30
     res = exl3_encode.encode_linear(torch.ones(128, 128), hessian(128), 4, ["cpu"], allow_bf16=True,
                                     backend=FakeQuantize(suh=wide, svh=torch.ones(128, dtype=torch.float32)))
     assert res.scale_dtype == "bf16" and "trellis_ext" in res.tensors and "trellis" not in res.tensors
-    cache, k = exl3_cache.Exl3Cache(tmp_path), key(rate=4)
-    pin = cache.put_tensors(k, res.tensors)
-    assert cache.get(k) == pin
 
 
 def test_batch_keeps_a_cloned_shared_hessian_shared(unified):
@@ -373,114 +376,19 @@ def test_subnormal_encoder_scales_are_rebalanced(unified):
     assert torch.equal(result.tensors["svh"], torch.full((128,), 2.**-9, dtype=torch.half))
 
 
-def key(**changes):
-    return exl3_cache.CacheKey(**dict(unit="model.layers.0.mlp.down_proj", rate=2.5, codebook="mul1", source_id="src",
-                                      cal_id="cal", exl3_version="1.7.4", sigma_reg=0.025, seed=0,
-                                      out_scales_mode="auto") | changes)
-
-
-@pytest.mark.parametrize("bad", [dict(unit=u) for u in ("", ".", "..", "../x", "a/b", "a\\b", ".hidden", "a\0b")]
-                         + [dict(rate=4.0), dict(rate=True), dict(sigma_reg=0), dict(sigma_reg=float("nan")),
-                            dict(sigma_reg=float("inf")), dict(seed=True), dict(codebook="mcg"), dict(cal_id="")])
-def test_cache_key_is_strict(bad):
-    with pytest.raises(ValueError):
-        key(**bad)
-
-
-def _valid_tensors(rate=2.5, in_pad=128, out_pad=128, *, bf16=False, bias=False):
-    dtype = torch.bfloat16 if bf16 else torch.half
-    name = "trellis_ext" if bf16 else "trellis"
-    out = {name: torch.arange((in_pad // 16) * (out_pad // 16) * int(16 * rate), dtype=torch.int16).reshape(
-        in_pad // 16, out_pad // 16, int(16 * rate)),
-        "suh": torch.ones(in_pad, dtype=dtype), "svh": -torch.ones(out_pad, dtype=dtype), "mul1": MARKER}
-    if bias:
-        out["bias"] = torch.zeros(out_pad, dtype=torch.half)
-    return out
-
-
-def test_cache_publishes_once_and_reads_only_the_header(tmp_path, monkeypatch):
-    assert key(sigma_reg=-0.0).text() == key(sigma_reg=0.0).text()
-    cache, k = exl3_cache.Exl3Cache(tmp_path), key()
-    tensors = _valid_tensors(2.5)
-    assert cache.get(k) is None and cache.load_tensors(k) is None
-    pin = cache.put_tensors(k, tensors, meta=dict(proxy_error=.25))
-    path = tmp_path / k.path
-    assert pin == dict(path="model.layers.0.mlp.down_proj/EXL3_K2P5.safetensors", size=path.stat().st_size)
-    assert os.listdir(path.parent) == [path.name]
-    inode = path.stat().st_ino
-    assert cache.put_tensors(k, tensors, meta=dict(proxy_error=.25)) == pin and path.stat().st_ino == inode
-    with pytest.raises(ValueError, match="pinned size"):
-        cache.put_tensors(k, _valid_tensors(2.5, 256, 128))
-    other = key(source_id="oth")
-    assert cache.get(other) is None
-    with pytest.raises(ValueError, match="different EXL3 cache entry"):
-        cache.put_tensors(other, tensors, meta=dict(proxy_error=.25))
-    reads = []
-    pread = os.pread
-    monkeypatch.setattr(os, "pread", lambda fd, n, offset: reads.append(n) or pread(fd, n, offset))
-    assert cache.get(k, size=pin["size"]) == pin
-    header = int.from_bytes(path.read_bytes()[:8], "little")
-    assert reads == [8, header] and sum(reads) < pin["size"] - 4096
-    loaded, meta = cache.load_tensors(k)
-    assert meta == dict(proxy_error=.25) and loaded.keys() == tensors.keys()
-    assert all(torch.equal(loaded[n], t) for n, t in tensors.items())
-    with pytest.raises(ValueError, match="pinned size"):
-        cache.get(k, size=pin["size"] + 1)
-
-
-def test_cache_hashes_no_payload(tmp_path, monkeypatch):
-    source = inspect.getsource(exl3_cache)
-    assert "hashlib" not in source and "sha256" not in source.lower()
-    def refuse(*args, **kwargs):
-        raise AssertionError("payload hashed")
-    for name in ("sha256", "new", "file_digest"):
-        monkeypatch.setattr(hashlib, name, refuse)
-    cache, k = exl3_cache.Exl3Cache(tmp_path), key()
-    pin = cache.put_tensors(k, _valid_tensors(2.5, bias=True))
-    assert cache.get(k) == pin and cache.load_tensors(k)[1] is None
-
-
-def test_cache_refuses_symlinks_and_corrupt_files(tmp_path):
-    cache, k = exl3_cache.Exl3Cache(tmp_path / "pool"), key()
-    pin = cache.put_tensors(k, _valid_tensors(2.5))
-    real = tmp_path / "pool" / pin["path"]
-    (tmp_path / "pool" / "linked").symlink_to(real.parent)
-    with pytest.raises(ValueError, match="regular path"):
-        cache.get(key(unit="linked"))
-    (tmp_path / "pool" / "file").mkdir()
-    (tmp_path / "pool" / "file" / real.name).symlink_to(real)
-    with pytest.raises(ValueError, match="regular path"):
-        cache.get(key(unit="file"))
-    payload = real.read_bytes()
-    dup_hdr = b'{"__metadata__":{"schema":"prismaquant.exl3_cache.v1","key":"' + key(unit="dup").text().encode().replace(b'"', b'\\"') + b'"},"mul1":{"dtype":"I32","shape":[],"data_offsets":[0,4]},"mul1":{"dtype":"I32","shape":[],"data_offsets":[0,4]}}'
-    gap_hdr = b'{"__metadata__":{"schema":"prismaquant.exl3_cache.v1","key":"' + key(unit="gap").text().encode().replace(b'"', b'\\"') + b'"},"mul1":{"dtype":"I32","shape":[],"data_offsets":[4,8]}}'
-    empty_hdr = b'{"__metadata__":{"schema":"prismaquant.exl3_cache.v1","key":"' + key(unit="empty_inv").text().encode().replace(b'"', b'\\"') + b'"}}'
-    wrong_suffix = _valid_tensors(2.5)
-    wrong_suffix["trellis_ext"] = wrong_suffix.pop("trellis")
-    for unit, data in (
-        ("short", payload[:-1]), ("long", payload + b"\0"), ("garbage", b"\xff" * 64),
-        ("huge", (10**9).to_bytes(8, "little") + payload[8:]), ("empty", b""),
-        ("schema", save(_valid_tensors(2.5), metadata=dict(schema="v0", key=key(unit="schema").text()))),
-        ("wrong_rate", save(_valid_tensors(4), metadata=cache.metadata(key(unit="wrong_rate")))),
-        ("missing_scales", save(dict(mul1=MARKER), metadata=cache.metadata(key(unit="missing_scales")))),
-        ("wrong_suffix", save(wrong_suffix, metadata=cache.metadata(key(unit="wrong_suffix")))),
-        ("dup", len(dup_hdr).to_bytes(8, "little") + dup_hdr + b"\0" * 4),
-        ("gap", len(gap_hdr).to_bytes(8, "little") + gap_hdr + b"\0" * 8),
-        ("empty_inv", len(empty_hdr).to_bytes(8, "little") + empty_hdr),
-    ):
-        (tmp_path / "pool" / unit).mkdir()
-        (tmp_path / "pool" / unit / real.name).write_bytes(data)
-        with pytest.raises(ValueError, match="corrupt"):
-            cache.get(key(unit=unit))
-
-
-def test_cache_publication_leaves_no_partial_file(tmp_path, monkeypatch):
-    cache, k = exl3_cache.Exl3Cache(tmp_path), key()
-    def fail(*args, **kwargs):
-        raise OSError("link failed")
-    monkeypatch.setattr(os, "link", fail)
-    with pytest.raises(OSError, match="link failed"):
-        cache.put_tensors(k, _valid_tensors(2.5))
-    assert os.listdir(tmp_path / k.unit) == []
-    with pytest.raises(ValueError, match="does not bind"):
-        cache.put_bytes(k, save(_valid_tensors(2.5), metadata=cache.metadata(key(seed=1))))
+def test_precision_scopes_the_factor_and_the_encode(unified, monkeypatch):
+    w, backend = torch.ones(128, 128), FakeQuantize()
+    h_data, prior = hessian(128), torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("high")
+        tf32 = exl3_encode.encode_linear(w, h_data, 3, ["cpu"], seed=7, allow_mutate_h=True, backend=backend)
+        assert tf32.precision == "tf32" and h_data[exl3_encode.FACTOR_KEY][-1] == "tf32"
+        torch.set_float32_matmul_precision("highest")
+        with pytest.raises(ValueError, match="factor"):  # a TF32 factor never serves an IEEE encode
+            exl3_encode.encode_linear(w, h_data, 4, ["cpu"], seed=7, allow_mutate_h=True, backend=backend)
+    finally:
+        torch.set_float32_matmul_precision(prior)
+    for samples in (["ieee_fp32", "tf32"], ["ieee_fp32", "ieee_fp32", "tf32"]):
+        monkeypatch.setattr(exl3_encode, "precision_mode", iter(samples).__next__)
+        with pytest.raises(ValueError, match="matmul mode changed"):
+            exl3_encode.encode_linear(w, hessian(128), 3, ["cpu"], seed=7, backend=FakeQuantize())

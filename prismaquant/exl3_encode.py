@@ -6,14 +6,14 @@ Hessian unless the caller opts in, and builds new ``quant_args`` for each linear
 ``isfinite(c)`` (quantize.py:1735). We do not fork exllamav3, so every returned scale pair is checked here.
 Upstream casts ``suh``/``svh`` to FP16 itself (quantize.py:1980-1981): an overflow arrives as ``inf`` and is
 refused, and the FP16 balance can only repair subnormal scales. A shared Hessian is factored once, by its first
-linear, so the linears that share it must agree on ``sigma_reg``, ``seed`` and ``scaled_hessian``.
+linear, so the linears that share it must agree on ``sigma_reg``, ``seed``, ``scaled_hessian`` and matmul precision.
 """
 import copy
 from dataclasses import dataclass
 import math
 import threading
 
-from .exl3_pool import exl3_device as _normalize_device
+from .exl3_backend import _load_quantize_backend, exl3_device as _normalize_device
 from .exl3_spec import (CODEBOOK, FP16_MAX, FP16_NORMAL_MIN, MUL1_MULTIPLIER, balance_fp16_scales,
                         exl3_linear_bytes)
 
@@ -38,6 +38,7 @@ class EncodedLinear:
     quant_meta: dict
     weight_q: object = None
     exl3_version: str | None = None
+    precision: str | None = None
 
 
 @dataclass(frozen=True)
@@ -55,13 +56,11 @@ class _Linear:
     live_out: object
 
 
-def _load_quantize_backend(backend=None):
-    """The upstream quantizer module and its version. A test passes a fake ``backend`` and gets no version."""
-    if backend is not None:
-        return backend, None
-    from exllamav3.modules.quant.exl3_lib import quantize
-    from exllamav3.version import __version__
-    return quantize, __version__
+def precision_mode():
+    """Return ``tf32`` if CUDA matmuls may use TF32, otherwise ``ieee_fp32``."""
+    import torch
+    reduced = torch.backends.cuda.matmul.allow_tf32 or torch.get_float32_matmul_precision() != "highest"
+    return "tf32" if reduced else "ieee_fp32"
 
 
 def resolve_no_swap(devices, no_swap=None):
@@ -76,11 +75,11 @@ def resolve_no_swap(devices, no_swap=None):
     return no_swap
 
 
-def _factor_key(args):
+def _factor_key(args, precision):
     sigma = args.get("sigma_reg", _DEFAULT_SIGMA_REG)
     if type(sigma) not in (int, float) or not math.isfinite(sigma) or sigma < 0:
         raise ValueError(f"EXL3 encode invalid sigma_reg {sigma!r}")
-    return (0.0 if sigma == 0 else float(sigma), args.get("seed"), bool(args.get("scaled_hessian", False)))
+    return (0.0 if sigma == 0 else float(sigma), args.get("seed"), bool(args.get("scaled_hessian", False)), precision)
 
 
 def clone_h_data(h_data):
@@ -139,7 +138,7 @@ def _finite_side(value, ndim, sides, name):
 
 def _prepare_linear(weight, H_data, rate, devices, *, bias=None, refit_scales=True, apply_out_scales=None,
              out_hessian_diag=None, H_out=None, codebook=CODEBOOK, allow_mutate_h=False, clones=None,
-             keep_alive=None, **extra):
+             keep_alive=None, precision, **extra):
     import torch
     import torch.nn.functional as F
 
@@ -160,7 +159,7 @@ def _prepare_linear(weight, H_data, rate, devices, *, bias=None, refit_scales=Tr
     layout = exl3_linear_bytes(in_features, out_features, rate, has_bias=bias is not None)
     args = dict(extra, K=rate, devices=[str(d) for d in resolved_devices], mul1=True,
                 apply_out_scales=apply_out_scales, no_refit=not refit_scales)
-    factor = _factor_key(args)
+    factor = _factor_key(args, precision)
     _check_finalized_h(H_data, factor)
     if out_hessian_diag is not None:
         args["out_hessian_diag"] = _finite_side(out_hessian_diag, 1, (out_features, layout.out_pad), "out_hessian_diag")
@@ -230,7 +229,7 @@ def balance_and_cast_scales(su, sv, *, allow_bf16=False):
     return *cast, "bf16", 1.0
 
 
-def _encoded(item, out_tensors, proxy_error, weight_q, version, allow_bf16):
+def _encoded(item, out_tensors, proxy_error, weight_q, version, allow_bf16, precision):
     import torch
 
     layout, args = item.layout, item.args
@@ -256,11 +255,16 @@ def _encoded(item, out_tensors, proxy_error, weight_q, version, allow_bf16):
         tensors["bias"] = item.bias
     meta = {k: args[k] for k in ("apply_out_scales", "out_scales_hessian", "g_scale", "q_fallback") if k in args}
     return EncodedLinear(tensors, proxy_error, scale_dtype, item.in_features, item.out_features, args["K"],
-                         meta | {"scale_alpha": alpha}, weight_q, version)
+                         meta | {"scale_alpha": alpha}, weight_q, version, precision)
 
 
 def _with_no_swap(backend, no_swap, fn, *args):
-    """``NO_SWAP`` is a process global: hold it for the whole call and restore it after."""
+    """Hold the process lock through the quantizer call and restore ``NO_SWAP`` on exit.
+
+    Both quantizers call ``torch.manual_seed``. Upstream ``quantize_tiles_multigpu`` also shares the pinned
+    tile buffers from ``get_pinned`` without a lock. Concurrent calls can mix seeds or overwrite tiles
+    even with the same ``NO_SWAP`` setting. Use one process per device for parallel encoding.
+    """
     with _NO_SWAP:
         prior, backend.NO_SWAP = backend.NO_SWAP, no_swap
         try:
@@ -273,7 +277,7 @@ def encode_linear(weight, H_data, rate, devices, *, return_weight_q=False, allow
                   backend=None, **options):
     """Encode ``weight`` (nn.Linear layout ``(out_features, in_features)``) at rate ``K`` with an upstream
     Hessian capture ``H_data``. ``allow_mutate_h`` lets a caller reuse one finalized factor across rates at a
-    fixed ``(sigma_reg, seed)``."""
+    fixed regularization, seed, Hessian scaling and matmul precision."""
     return encode_linear_batch([dict(options, weight=weight, H_data=H_data, rate=rate, devices=devices)],
                                return_weight_q=return_weight_q, allow_bf16=allow_bf16, no_swap=no_swap,
                                backend=backend)[0]
@@ -285,8 +289,8 @@ def encode_linear_batch(requests, *, return_weight_q=False, allow_bf16=False, no
     One ``quantize_exl3_batch`` call runs when it honours every request. Otherwise each linear runs through
     ``quantize_exl3``, which alone implements ``H_out``, ``no_pack`` and ``return_weight_q``."""
     backend, version = _load_quantize_backend(backend)
-    clones, keep_alive, factors, owners = {}, [], {}, {}
-    items = [_prepare_linear(clones=clones, keep_alive=keep_alive, **request) for request in requests]
+    clones, keep_alive, factors, owners, mode = {}, [], {}, {}, precision_mode()
+    items = [_prepare_linear(clones=clones, keep_alive=keep_alive, precision=mode, **request) for request in requests]
     if not items:
         return []
     for item in items:
@@ -306,6 +310,9 @@ def encode_linear_batch(requests, *, return_weight_q=False, allow_bf16=False, no
 
     def _run():
         import torch
+
+        if precision_mode() != mode:  # checked again under the lock, and after the quantizer returns
+            raise ValueError("the FP32 matmul mode changed during the EXL3 encode")
 
         # Pre-finalize every unfinalized capture once so single and batch paths share the same RNG schedule
         # (quantize_exl3 seeds once before finalize+sv; quantize_exl3_batch re-seeds before sv).
@@ -329,5 +336,7 @@ def encode_linear_batch(requests, *, return_weight_q=False, allow_bf16=False, no
         return [backend.quantize_exl3(item.weight, item.h_data, item.args, return_weight_q) for item in items]
 
     raw_results = _with_no_swap(backend, no_swap, _run)
-    return [_encoded(i, out, proxy, wq if return_weight_q else None, version, allow_bf16)
+    if precision_mode() != mode:
+        raise ValueError("the FP32 matmul mode changed during the EXL3 encode")
+    return [_encoded(i, out, proxy, wq if return_weight_q else None, version, allow_bf16, mode)
             for i, (wq, proxy, out) in zip(items, raw_results, strict=True)]

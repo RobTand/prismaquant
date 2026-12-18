@@ -33,7 +33,7 @@ CAPS = WorkloadCaps(None, None, None, None)
 
 
 def key(rate=2):
-    return cache.CacheKey("q_proj", rate, "mul1", "source", "draw", "1.7.4", 0.025, 7, "auto")
+    return cache.CacheKey("q_proj", rate, "mul1", "source", "draw", "1.7.4", 0.025, 7, "auto", "ieee_fp32")
 
 
 def tensors(rate):
@@ -113,6 +113,7 @@ def stage_prices(root):
     shard = dict(inputs={}, catalog={K2: {k.unit: record}})
     ref = write(root, "wire.json", codec.encoded(shard))
     path, catalog = stage1_wire_catalog(dict(wire_shard=ref), root, dict(lane="exl3", stacks={}))
+    assert path == root.resolve()
     assert list(render_groups(catalog, [K2], k.unit, path)) == [[(K2, [record])]]
     weight = torch.ones(257, 129, dtype=torch.bfloat16)
     weights = {k.unit: weight}
@@ -145,6 +146,60 @@ def stage_prices(root):
         z = (g.double() * delta).sum(-1)[:, 1:3] if completion else (g.double() * delta).sum(-1)
         assert result[k.unit, K2] == pytest.approx(float(z.sum(1).square().mean() / 2), rel=1e-12)
         assert seen == {k.unit: 1}
+
+
+@pytest.mark.parametrize("owner", ["spec", "shard", "both"])
+@pytest.mark.parametrize("pinned", [False, True])
+def test_stage1_reads_second_pool(tmp_path, owner, pinned):
+    from prismaquant.hardware_tiers import Tier
+
+    k, drive0, drive1 = key(), tmp_path / "drive0", tmp_path / "drive1"
+    drive0.mkdir()
+    pin = cache.Exl3Cache(drive1).put_tensors(k, tensors(2))
+    record = dict(cache_key=asdict(k), file=k.path)
+    if pinned:
+        record["size"] = pin["size"]
+    shard = dict(inputs={}, catalog={K2: {k.unit: record}})
+    if owner != "spec":
+        shard["pools"] = ["../drive0", "../drive1"]
+    spec = dict(wire_shard=write(tmp_path, "meta/wire.json", codec.encoded(shard)))
+    if owner == "spec":
+        spec["pools"] = ("drive0", Path("drive1"))
+    elif owner == "both":
+        spec["pools"] = [Tier("device", 1e12, bool), Tier(str(drive0), 1e10, bool), Tier(str(drive1), 1e9, bool)]
+    plan = dict(lane="exl3", stacks={})
+    pools, catalog = stage1_wire_catalog(spec, tmp_path, plan)
+    if owner == "both":
+        assert all(t is s for t, s in zip(pools, spec["pools"], strict=True))
+    else:
+        assert pools == [drive0.resolve(), drive1.resolve()]
+    assert list(render_groups(catalog, [K2], k.unit, pools)) == [[(K2, [record | dict(size=pin["size"])])]]
+    weights = {k.unit: torch.ones(257, 129, dtype=torch.bfloat16)}
+    renders, cells = scored_wires(weights, [K2], pools, catalog, {}, {}, exl3_backend=Decoder(2))
+    assert torch.equal(renders[k.unit, K2], expected())
+    assert cells[k.unit][K2]["cache_size"] == pin["size"]
+    assert _unrouted_cells(weights, [K2], pools, catalog, {}) == cells
+    assert not list(drive0.iterdir())
+    if owner != "spec":
+        with pytest.raises(ValueError, match="wire producer and B2 differ on pools"):
+            stage1_wire_catalog(dict(spec, pools=["drive1", "drive0"]), tmp_path, plan)
+
+
+def test_stage1_checks_pool_declarations_and_pinned_size(tmp_path):
+    k = key()
+    size = cache.Exl3Cache(tmp_path).put_tensors(k, tensors(2))["size"]
+    shard = dict(inputs={}, catalog={K2: {k.unit: dict(cache_key=asdict(k), size=size + 1)}})
+    spec = dict(wire_shard=write(tmp_path, "wire.json", codec.encoded(shard)))
+    plan = dict(lane="exl3", stacks={})
+    with pytest.raises(ValueError, match="pinned size"):
+        stage1_wire_catalog(spec, tmp_path, plan)
+    for i, bad in enumerate(("drive", b"drive", {}, [], (), [""], [1])):
+        with pytest.raises(ValueError, match="pool"):
+            stage1_wire_catalog(dict(spec, pools=bad), tmp_path, plan)
+        if not isinstance(bad, bytes):
+            ref = write(tmp_path, f"bad{i}.json", codec.encoded(dict(shard, pools=bad)))
+            with pytest.raises(ValueError, match="pool"):
+                stage1_wire_catalog(dict(wire_shard=ref), tmp_path, plan)
 
 
 def prices(root, units, costs, **options):

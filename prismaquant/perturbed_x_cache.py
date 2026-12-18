@@ -53,7 +53,10 @@ from .activation_cache_io import (
 )
 from .digests import DIRECT_ASCII_STRICT
 from .file_identity import file_stat_signature
-from .mount_facts import MOUNTINFO_PATH as MOUNTINFO, descriptor_mount_id, find_mount
+from .mount_facts import (
+    MOUNTINFO_PATH as MOUNTINFO, descriptor_mount_id, mount_for_directory,
+    nfs_over_rdma as _nfs_over_rdma, require_scratch_root,
+)
 from .recipe_names import recipe_owner_name
 from .tensor_digests import tensor_hash_update as _tensor_hash_update
 
@@ -368,16 +371,7 @@ class ExactCotangentScratch:
 
     @staticmethod
     def _require_scratch_root(root, rdma=False):
-        """``(root, mount ID)`` of a local disk; with ``rdma``, only of an NFS mount over RDMA."""
-        root = Path(root)
-        if not root.is_absolute() or not root.is_dir() or root.is_symlink():
-            raise ValueError("cotangent scratch requires an existing absolute local directory")
-        resolved = root.resolve(strict=True)
-        fstype, options, mount_id = _mount(resolved)
-        if _nfs_over_rdma(fstype, options) if rdma else fstype in {'ext4', 'xfs', 'btrfs', 'zfs'}:
-            return resolved, mount_id
-        raise ValueError("cotangent scratch requires local disk, or for a tier declared rdma an NFS mount over "
-                         "RDMA (other NFS, tmpfs and overlay refused)")
+        return require_scratch_root(root, rdma=rdma, table=MOUNTINFO, read_mount_id=descriptor_mount_id)
 
     def __init__(self, records, *, directory, max_bytes, max_tensor_bytes=None, rdma=False):
         if type(max_bytes) is not int or max_bytes <= 0:
@@ -932,25 +926,7 @@ def _direct_io_block(fd):
 
 
 def _mount(resolved):
-    """``(fstype, options, mount ID)`` of the mount that the open directory ``resolved`` is on.
-
-    The mount table entry is the one with the descriptor's mount ID. A path
-    name is not enough: it also matches an older mount that a later mount
-    hides, while a file made in the directory lands on the later one. With
-    no mount ID, or no single entry that has it and holds the path, the
-    answer is empty and the caller refuses.
-    """
-    mount_id = None
-    try:
-        fd = os.open(resolved, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            mount_id = descriptor_mount_id(fd)
-            facts = find_mount(resolved, table=MOUNTINFO, mount_id=mount_id, read_mount_id=descriptor_mount_id)
-        finally:
-            os.close(fd)
-    except (OSError, ValueError):
-        facts = None
-    return ('', {}, None) if facts is None else (facts.filesystem, facts.options, mount_id)
+    return mount_for_directory(resolved, table=MOUNTINFO, read_mount_id=descriptor_mount_id)
 
 
 def _scratch_file(prefix, root, mount_id):
@@ -971,10 +947,6 @@ def _scratch_file(prefix, root, mount_id):
         file.close()
         raise
     return file
-
-
-def _nfs_over_rdma(fstype, options):
-    return fstype in {'nfs', 'nfs4'} and options.get('proto') == 'rdma'
 
 
 def declared_scratch_tiers(declared):

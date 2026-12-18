@@ -35651,6 +35651,13 @@ pool key. `tools/flux/exl3/Containerfile.spark` and
 `tools/flux/exl3/Containerfile.celestia` install a hash-checked exllamav3 wheel
 on a base image pinned by digest.
 
+PR 4b adds `CacheKey.precision` to the v2 cache key and file name in
+`prismaquant/exl3_pool.py:1`. Readers check pools in descending bandwidth order
+and verify RDMA mount IDs with `prismaquant/mount_facts.py:1`.
+`prismaquant/exl3_cache.py:1` streams writes and prefetches reads through the I/O engine.
+Writers in one process share cumulative limits per pool and publish one entry per path.
+Stage 1, compilation and evaluation can find each linear on a different drive.
+
 PR 5 adds Stage 4 in `prismaquant/exl3_eval.py:1`. `exl3_eval` scores a verified
 checkpoint or a zero-copy pool overlay with `VariantSafetensorsCollection`.
 It records FP64 forward KL and live CUDA storage in `exl3.serve_evidence.v1`.

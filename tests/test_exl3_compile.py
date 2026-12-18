@@ -50,7 +50,7 @@ def build(tmp, rates, *, tied=False, bf16=(), ple=False):
         leaves[leaf] = dict(in_f=in_f, out_f=out_f)
         if leaf != HEAD or not tied:
             source[f"{leaf}.weight"] = torch.zeros(out_f, in_f, dtype=torch.float16)
-        key = exl3_pool.CacheKey(leaf, rate, "mul1", "source", "draw", "1.7.4", 0.025, 7, "auto")
+        key = exl3_pool.CacheKey(leaf, rate, "mul1", "source", "draw", "1.7.4", 0.025, 7, "auto", "ieee_fp32")
         Exl3Cache(pool).put_tensors(key, pool_tensors(in_f, out_f, rate, leaf in bf16))
         allocation[leaf] = {"cache_key": asdict(key)}
     save_file(source, src / "model.safetensors")
@@ -125,6 +125,17 @@ def physical(out, arch):
 
 def configs(out):
     return [json.loads((out / name).read_text()) for name in ("config.json", "quantization_config.json")]
+
+
+def test_compile_reads_second_pool(tmp_path):
+    src, drive1, allocation, arch = build(tmp_path, {Q: 2, HEAD: 4})
+    drive0, out = tmp_path / "drive0", tmp_path / "out"
+    drive0.mkdir()
+    receipt = xc.compile_checkpoint(src, [drive0, drive1], allocation, out, arch_info=arch, backend=FakeCompiler())
+    assert receipt["compat_profile"] == COMPAT_STRICT and not list(drive0.iterdir())
+    compiled = load_file(out / "model.safetensors")
+    for name, tensor in pool_tensors(128, 256, 2, False).items():
+        assert torch.equal(compiled[f"{Q}.{name}"], tensor)
 
 
 @pytest.mark.parametrize("shards", [1, 3])
@@ -284,7 +295,7 @@ def test_packed_moe_source_replacement_and_partial_refusal(tmp_path):
         for proj in ("gate_proj", "up_proj", "down_proj"):
             leaf = f"{prefix}.{e}.{proj}"
             leaves[leaf] = dict(in_f=128, out_f=128)
-            key = exl3_pool.CacheKey(leaf, 2, "mul1", "source", "draw", "1.7.4", 0.025, 7, "auto")
+            key = exl3_pool.CacheKey(leaf, 2, "mul1", "source", "draw", "1.7.4", 0.025, 7, "auto", "ieee_fp32")
             Exl3Cache(pool).put_tensors(key, pool_tensors(128, 128, 2, False))
             allocation[leaf] = {"cache_key": asdict(key)}
     save_file({"model.embed_tokens.weight": torch.ones(64, 128, dtype=torch.float16),

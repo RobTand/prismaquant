@@ -6229,6 +6229,16 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_test(
+    name = "test_exl3_cache",
+    path = "tests/test_exl3_cache.py",
+    library = ":test_exl3_cache_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_pact_pareto_v2_cli_lib",
     srcs = [
@@ -20206,6 +20216,7 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/digests",
         "//:prismaquant/exl3_cache",
+        "//:prismaquant/hardware_tiers",
         "//:prismaquant/joint_served_activation",
         "//:prismaquant/pact_campaign_io",
         "//:prismaquant/pact_campaign_mixed",
@@ -38581,12 +38592,11 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
-        "//:prismaquant/exl3_cache",
+        "//:prismaquant/exl3_backend",
         "//:prismaquant/exl3_encode",
         "//:prismaquant/exl3_spec",
         "//:prismaquant/memory_management",
         "@pq_pip//pytest",
-        "@pq_pip//safetensors",
         "@pq_pip//torch",
     ],
 )
@@ -44158,6 +44168,30 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_exl3_cache_lib",
+    srcs = [
+        "test_exl3_cache.py",
+    ],
+    data = [
+        "test_exl3_cache.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/exl3_cache",
+        "//:prismaquant/exl3_encode",
+        "//:prismaquant/exl3_header",
+        "//:prismaquant/exl3_pool",
+        "//:prismaquant/exl3_spec",
+        "//:prismaquant/io_engine",
+        "//:prismaquant/memory_management",
+        "//:prismaquant/mount_facts",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+    ],
 )
 
 filegroup(

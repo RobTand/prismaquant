@@ -1058,6 +1058,34 @@ def wire_mtp(spec, base, output, *, device="cuda"):
     return result
 
 
+def _exl3_wire_pools(spec, base, shard, root):
+    """Resolve each declaration relative to its owner. Keep the consumer's tier policies."""
+    def resolve(owner, directory):
+        entries = owner["pools"]
+        require(isinstance(entries, (list, tuple)) and entries, "expected non-empty EXL3 pools")
+        pools, paths = [], []
+        for entry in entries:
+            if isinstance(entry, str) or owner is spec and isinstance(entry, os.PathLike):
+                require(os.fspath(entry), "empty EXL3 pool path")
+                entry = (directory / entry).resolve()
+                paths.append(str(entry))
+            else:
+                name = getattr(entry, "name", None)
+                require(owner is spec and type(name) is str and name and callable(getattr(entry, "admits", None))
+                        and hasattr(entry, "bytes_per_second"), "invalid EXL3 pool")
+                if name not in ("device", "pinned"):
+                    paths.append(os.path.realpath(name))
+            pools.append(entry)
+        return pools, paths
+
+    if "pools" not in spec:
+        return resolve(shard, root)[0] if "pools" in shard else root
+    pools, paths = resolve(spec, base)
+    if "pools" in shard:
+        require(paths == resolve(shard, root)[1], "wire producer and B2 differ on pools")
+    return pools
+
+
 def stage1_wire_catalog(spec, base, plan, *, diags=None):
     ref = spec["wire_shard"]
     root = pin(base, ref).path.resolve().parent
@@ -1071,16 +1099,16 @@ def stage1_wire_catalog(spec, base, plan, *, diags=None):
         for key in ("route_capture", "routing_traces"):
             require(spec[key]["sha256"] == shard["inputs"][key]["sha256"], f"wire producer and B2 differ on {key}")
     if plan.get("lane") == "exl3":
-        pool = Exl3Reader(root)
+        pools = _exl3_wire_pools(spec, base, shard, root)
+        pool = Exl3Reader(pools)
         for fmt, group in shard["catalog"].items():
             for name, record in group.items():
                 key = _exl3_wire_key(name, fmt, record)
-                if "size" not in record:
-                    pin_record = pool.get(key)
-                    if pin_record is None:
-                        raise FileNotFoundError(key.path)
-                    record["size"] = pin_record["size"]
-        return root, shard["catalog"]
+                pin_record = pool.get(key, size=record.get("size"))
+                if pin_record is None:
+                    raise FileNotFoundError(key.path)
+                record["size"] = pin_record["size"]
+        return pools, shard["catalog"]
     wire_scale_policy(plan, spec, shard["inputs"])
     wire_damping_policy(plan, spec, shard["inputs"])
     wire_window_policy(plan, spec, shard["inputs"])
