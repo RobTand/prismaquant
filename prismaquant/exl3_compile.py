@@ -177,7 +177,7 @@ def _exl3_direct_source_ok(w_rec, s_rec, o, i, *, block=None, require_block=Fals
             and isinstance(shape, list) and all(type(d) is int and d > 0 for d in shape)):
         return False
     if s_rec is None:
-        return shape == [o, i] and dtype not in _PACKED_FP4 + _BLOCK_FP8
+        return shape == [o, i] and dtype in ("BF16", "F16", "F32", "F64")
     grid, encoding = s_rec.get("shape"), s_rec.get("dtype")
     if not (isinstance(grid, list) and len(grid) == 2 and all(type(d) is int and d > 0 for d in grid)):
         return False
@@ -221,7 +221,8 @@ def _check_surviving_scales(keys, records):
             companion = ...
         if companion is not ...:
             if (companion is None or companion not in key_set or companion in seen
-                    or companion.endswith((".scale", "_scale_inv")) or records[companion].get("dtype") == "F8_E8M0"):
+                    or companion.endswith((".scale", "_scale_inv"))
+                    or records[companion].get("dtype") not in _PACKED_FP4 + _BLOCK_FP8):
                 raise ValueError(f"orphan or duplicate source scale {k}")
             seen.add(companion)
         elif records[k].get("dtype") in _PACKED_FP4 + _BLOCK_FP8:
@@ -827,11 +828,11 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
         if leaf not in paired and (weight := leaf + ".weight") in records and weight not in replaced_packed:
             if not _exl3_direct_source_ok(records[weight], None, leaves[leaf]["out_f"], leaves[leaf]["in_f"]):
                 raise ValueError(f"invalid direct source weight {weight} for {leaf}")
-    _check_surviving_scales(expected_model - pool_expected_keys, records)
     if ring_leaves:
         for k in sorted(expected_model):
             if any(k == leaf or k.startswith(leaf + ".") for leaf in ring_leaves):
                 raise ValueError(f"double ownership: raw tensor {k} coexists with {SIDECAR}")
+    _check_surviving_scales(expected_model - pool_expected_keys, records)
     gated = arch_info.get("gated", True)
     rename_map, is_extended_release = _release_renames(entries, allocation, leaves, gated, expected_model, sidecar_keys)
     if verify_payload_hashes:

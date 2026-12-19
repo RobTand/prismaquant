@@ -787,6 +787,8 @@ def test_paired_scales_and_planned_exclusions_release(tmp_path):
     (lambda p, h: p["source_scales"].update({"layers.0.f8_proj": "net.mtp.w.scale"}), "source_scales"),
     (lambda p, h: h[MODEL]["tensors"].update({MX + ".scale_inv": h[MODEL]["tensors"][EMBED]}), "unclaimed source"),
     (lambda p, h: h[MODEL]["tensors"].update({"net.ghost.scale": dict(shape=[1, 1], dtype="F32")}), "orphan"),
+    (lambda p, h: h[MODEL]["tensors"][FIX + ".weight"].update(dtype="BF16"), "orphan"),
+    (lambda p, h: (p["source_scales"].pop("layers.0.f8_proj"), h[MODEL]["tensors"][F8 + ".weight"].update(dtype="F8_E4M3FNUZ")), "direct source"),
     (lambda p, h: h[MODEL]["tensors"].update({"net.vision.block.weight": dict(shape=[4], dtype="F32")}), "partial component exclusion"),
     (lambda p, h: p["excluded_source_bytes"].pop("net.mtp.w.scale"), "partial component exclusion"),
     (lambda p, h: p["excluded_source_bytes"].pop("net.mtp.w.weight"), "partial component exclusion"),
@@ -821,6 +823,11 @@ def test_compile_refuses_unclaimed_or_stale_scales(tmp_path):
                 arch_info=dict(bf_case["arch_info"], paired_source_scales={LINEAR: bad}))
     save_file(load_file(root / MODEL) | {MX + ".scale": torch.ones(4, 128, dtype=torch.uint8)}, root / MODEL)
     refuses(case, "paired source scale", backend=object())
+    save_file(load_file(root / MODEL) | {FIX + ".weight": torch.zeros(8, 32, dtype=torch.bfloat16), MX + ".scale": torch.ones(128, 4, dtype=torch.uint8)}, root / MODEL)
+    refuses(case, "orphan", backend=object())
+    fnuz = json.dumps({LINEAR + ".weight": dict(dtype="F8_E4M3FNUZ", shape=[128, 128], data_offsets=[0, 16384]), EMBED: dict(dtype="BF16", shape=[5, 128], data_offsets=[16384, 17664])}).encode()
+    (bf_case["source_dir"] / MODEL).write_bytes(len(fnuz).to_bytes(8, "little") + fnuz + bytes(17664))
+    refuses(bf_case, "direct source weight", backend=object())
 
 
 @pytest.mark.parametrize("cfg,grid,match", [
