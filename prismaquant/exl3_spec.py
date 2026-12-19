@@ -687,7 +687,8 @@ def _leaf_shapes(leaf, meta, spec, shards, markers, errors, defaults):
         tag = None if dtype is None else TORCH_TO_WIRE_DTYPE.get(dtype, dtype)
         _wire_ok(tag is None or tag in _WIDTH, f"{leaf} dtype")
         return {"": (tag, shape)}
-    if fmt is None and spec.get("kind") in ("ple", "mul1_ring"):
+    if spec.get("kind") in ("ple", "mul1_ring"):
+        _wire_ok(fmt is None, f"{leaf} quant_format")
         sidecar = spec.get("sidecar", _SIDECAR)
         _wire_ok(is_ring_sidecar(sidecar), f"{leaf} sidecar")
         if spec["kind"] != "ple" or sidecar != _SIDECAR:
@@ -943,12 +944,18 @@ def validate_strict_exllamav3_1_7(cfg, qcfg, shard_headers, marker_bytes_map, ar
             errors.append("tie_word_embeddings must be false")
         for group in arch_info.get("fused_groups", ()):
             _wire_ok(len({resolved_storage[leaf].get("quant_format") for leaf in group}) == 1, "fused codebook")
+        used_rings = set()
         for leaf, meta in resolved_storage.items():
             _wire_ok(meta.get("codebook", CODEBOOK) == CODEBOOK, f"{leaf} codebook")
             spec = expected[leaf]
             shapes = _leaf_shapes(leaf, meta, spec, shard_headers, marker_bytes_map, errors, defaults)
             stored = meta["stored_tensors"]
             _wire_ok(stored.keys() == {f"{leaf}.{s}" if s else leaf for s in shapes}, f"{leaf} suffixes")
+            if spec.get("kind") in ("ple", "mul1_ring"):
+                sidecar = spec.get("sidecar", _SIDECAR)
+                _wire_ok(sidecar not in used_rings and shard_headers[sidecar]["tensors"].keys() == stored.keys(),
+                         f"{leaf} sidecar {sidecar}")
+                used_rings.add(sidecar)
             for suffix, (tag, dims) in shapes.items():
                 key = f"{leaf}.{suffix}" if suffix else leaf
                 dtype, shape, count = tensors.pop(key)
@@ -959,7 +966,8 @@ def validate_strict_exllamav3_1_7(cfg, qcfg, shard_headers, marker_bytes_map, ar
                          and shape == dims == desc["shape"] and count == desc["n_bytes"], key)
                 if dtype not in STRICT_DTYPES:
                     errors.append(f"{key}: {dtype}")
-        _wire_ok(tensors.keys() == pads, "unclaimed tensors")
+        _wire_ok(tensors.keys() == pads and used_rings == {f for f in shard_headers if is_ring_sidecar(f)},
+                 "unclaimed tensors or ring sidecars")
         if not errors:
             if any(m.get("quant_format") == EXTENDED_FORMAT for m in storage.values()):
                 errors.append(f"quant_format: {EXTENDED_FORMAT}")

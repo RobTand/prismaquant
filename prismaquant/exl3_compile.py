@@ -171,6 +171,75 @@ def _checked_source_keys(keys, records, where):
     return set(keys)
 
 
+def _exl3_direct_source_ok(w_rec, s_rec, o, i, *, block=None, require_block=False):
+    shape, dtype = w_rec.get("shape"), w_rec.get("dtype")
+    if not (type(o) is int and type(i) is int and o > 0 and i > 0
+            and isinstance(shape, list) and all(type(d) is int and d > 0 for d in shape)):
+        return False
+    if s_rec is None:
+        return shape == [o, i] and dtype not in _PACKED_FP4 + _BLOCK_FP8
+    grid, encoding = s_rec.get("shape"), s_rec.get("dtype")
+    if not (isinstance(grid, list) and len(grid) == 2 and all(type(d) is int and d > 0 for d in grid)):
+        return False
+    if dtype in _PACKED_FP4:
+        return not i % 32 and shape == [o, i // 2] and encoding in ("F8_E8M0", "U8") and grid == [o, i // 32]
+    if dtype in _BLOCK_FP8:
+        if shape != [o, i] or encoding not in ("F8_E8M0", "U8", "F32", "BF16"):
+            return False
+        if block is None:
+            return not require_block and 1 <= grid[0] <= o and 1 <= grid[1] <= i
+        return grid == [-(-o // block[0]), -(-i // block[1])]
+    return False
+
+
+def _exl3_weight_block_size(cfg):
+    blocks = set()
+    for scope in (cfg, cfg.get("text_config")):
+        if not isinstance(scope, dict):
+            continue
+        for section in (scope, scope.get("quantization_config")):
+            if isinstance(section, dict) and "weight_block_size" in section and section["weight_block_size"] is not None:
+                val = section["weight_block_size"]
+                if not (type(val) is list and len(val) == 2 and all(type(b) is int and b > 0 for b in val)):
+                    raise ValueError(f"invalid weight_block_size {val!r}")
+                blocks.add(tuple(val))
+    if len(blocks) > 1:
+        raise ValueError(f"conflicting weight_block_size declarations: {sorted(blocks)}")
+    return next(iter(blocks), None)
+
+
+def _check_surviving_scales(keys, records):
+    key_set, seen = set(keys), set()
+    for k in sorted(key_set):
+        if k.endswith(".scale"):
+            companion = k.removesuffix(".scale") + ".weight"
+        elif k.endswith("_scale_inv"):
+            companion = k.removesuffix("_scale_inv")
+        elif records[k].get("dtype") == "F8_E8M0":
+            companion = None
+        else:
+            companion = ...
+        if companion is not ...:
+            if (companion is None or companion not in key_set or companion in seen
+                    or companion.endswith((".scale", "_scale_inv")) or records[companion].get("dtype") == "F8_E8M0"):
+                raise ValueError(f"orphan or duplicate source scale {k}")
+            seen.add(companion)
+        elif records[k].get("dtype") in _PACKED_FP4 + _BLOCK_FP8:
+            cands = (k + "_scale_inv", *([k.removesuffix(".weight") + ".scale"] if k.endswith(".weight") else ()))
+            if sum(c in key_set for c in cands) != 1:
+                raise ValueError(f"unpaired scaled source tensor {k}")
+
+
+def _mul1_ring_source_keys(leaf, records):
+    weight = leaf + ".weight"
+    if weight not in records:
+        raise ValueError(f"mul1_ring {leaf} requires source tensor {weight}")
+    scales = [k for k in (leaf + ".scale", weight + "_scale_inv") if k in records]
+    if len(scales) > 1 or not scales and records[weight].get("dtype") in _PACKED_FP4 + _BLOCK_FP8:
+        raise ValueError(f"invalid mul1_ring source scales for {leaf}")
+    return {weight, *scales}
+
+
 def build_physical_owner_map(plan, src_headers, *, excluded_keys=None, replaced_keys=frozenset()) -> dict:
     """Bind Stage 0 recipes to physical leaves and account for every source tensor.
 
@@ -239,15 +308,8 @@ def build_physical_owner_map(plan, src_headers, *, excluded_keys=None, replaced_
         if not isinstance(shape, list) or not all(type(d) is int and d > 0 for d in shape):
             raise ValueError(f"invalid source shape for {source}")
         if "source_tensor" not in rec:
-            dtype, scale = records[source].get("dtype"), scales.get(recipe)
-            grid, encoding = (records[scale].get("shape"), records[scale].get("dtype")) if scale else (None, None)
-            if scale is None:
-                ok = shape == [o, i] and dtype not in _PACKED_FP4 + _BLOCK_FP8
-            elif dtype in _PACKED_FP4:
-                ok = not i % 32 and shape == [o, i // 2] and encoding in ("F8_E8M0", "U8") and grid == [o, i // 32]
-            else:
-                ok = (dtype in _BLOCK_FP8 and shape == [o, i] and encoding in ("F8_E8M0", "U8", "F32", "BF16")
-                      and len(grid) == 2 and 1 <= grid[0] <= o and 1 <= grid[1] <= i)
+            scale = scales.get(recipe)
+            ok = _exl3_direct_source_ok(records[source], records[scale] if scale else None, o, i)
             if source in packed or "source_slice" in rec or not ok:
                 raise ValueError(f"invalid direct source for {recipe}")
             direct.add(source)
@@ -276,10 +338,11 @@ def build_physical_owner_map(plan, src_headers, *, excluded_keys=None, replaced_
         packed[source].sort()
     claimed = set(paired.values())
     if claimed & (hidden | direct | packed.keys()) or any(
-            owning_leaf(s, leaves) != leaf or s == leaf + ".bias" for leaf, s in paired.items()):
+            owning_leaf(s, leaves) != leaf or s not in (leaf + ".scale", leaf + ".weight_scale_inv")
+            for leaf, s in paired.items()):
         raise ValueError("invalid source_scales")
-    parents = {k.rpartition(".")[0] for k in excluded} - {""}
-    if split := sorted(k for k in records.keys() - excluded if k.rpartition(".")[0] in parents):
+    parents = tuple(p + "." for p in ({k.rpartition(".")[0] for k in excluded} - {""}))
+    if parents and (split := sorted(k for k in records.keys() - excluded if k.startswith(parents))):
         raise ValueError(f"partial component exclusion at {split[:3]}")
     copied = []
     for k in sorted(records.keys() - direct - packed.keys() - hidden - claimed):
@@ -291,6 +354,7 @@ def build_physical_owner_map(plan, src_headers, *, excluded_keys=None, replaced_
             raise ValueError(f"source tensor conflicts with leaf {k}")
         leaves[k] = dict(kind="tensor", shape=list(records[k]["shape"]), dtype=records[k]["dtype"])
         copied.append(k)
+    _check_surviving_scales(copied, records)
     return dict(expected_leaves=leaves, recipe_to_leaf=recipe_to_leaf, leaf_to_recipe=leaf_to_recipe,
                 packed_source_tensors=packed, direct_source_keys=sorted(direct), copied_source_keys=copied,
                 gated=gated, has_separate_lm_head=bool(head and head.endswith(".weight")
@@ -528,6 +592,14 @@ def _drop_source_leaves(leaves, records, hidden, entries, reserved, head_leaf, *
     for k in hidden:
         if k in reserved or k == head_leaf or k.startswith(head_leaf + ".") or owning_leaf(k, entries) is not None:
             raise ValueError(f"cannot exclude or replace protected tensor {k}")
+    if keep is not None:
+        if leaves[keep].get("kind") == "mul1_ring":
+            if hidden != _mul1_ring_source_keys(keep, records):
+                raise ValueError(f"mul1_ring {keep} replaced_keys must match its exact source pair")
+        elif any(k != keep and not k.startswith(keep + ".")
+                 or (o := owning_leaf(k, leaves)) not in (None, keep) and leaves[o].get("kind") != "tensor"
+                 for k in hidden):
+            raise ValueError(f"ring replaced_keys outside {keep}")
     owners = {owning_leaf(k, leaves) for k in hidden} - {None, keep}
     for k in records.keys() - hidden:
         if (owner := owning_leaf(k, leaves)) in owners:
@@ -678,14 +750,17 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
     src_headers, src_markers, src_starts, src_sizes = read_checkpoint_headers(source_dir)
     records = _model_records(src_headers)
     cfg = _source_config(source_dir, src_headers, pins)
+    block = _exl3_weight_block_size(cfg)
     replaced_packed = _replaced_packed_keys(records, leaves, entries, arch_info.get("packed_source_tensors"))
     excluded_keys, excluded_assets, replaced_ring_keys = set(), set(), set()
     ledgers, expected_tensor_sha256 = {}, {}
     if component_selection is not None:
         cfg, excluded_keys, excluded_assets, ledgers["component_selection"] = _component_exclusions(
             component_selection, records, cfg, source_dir, mtp_model or vision_model)
-    if (planned := arch_info.get("excluded_source_keys")) and set(planned) != excluded_keys:
-        raise ValueError("component_selection must exclude exactly the plan's excluded source keys")
+    if "excluded_source_keys" in arch_info:
+        planned = _checked_source_keys(arch_info["excluded_source_keys"], records, "excluded_source_keys")
+        if planned != excluded_keys:
+            raise ValueError("component_selection must exclude exactly the plan's excluded source keys")
     specs = [ring_replacement] if isinstance(ring_replacement, dict) else ring_replacement or ()
     if not isinstance(specs, (list, tuple)) or ring_replacement is not None and not specs:
         raise ValueError("invalid ring_replacement")
@@ -708,24 +783,34 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
     if len(sidecar_keys) != sum(len(src["tensors"]) for _, _, src in rings.values()):
         raise ValueError("ring sidecars share a tensor")
     _drop_source_leaves(leaves, records, excluded_keys, entries, replaced_packed | sidecar_keys, head_leaf)
-    ring_leaves = {owning_leaf(k, leaves) for k in sidecar_keys}
-    if None in ring_leaves or ring_leaves & entries.keys():
-        raise ValueError("a ring sidecar contains an unexplained source tensor or an allocated unit")
+    ring_leaves = set()
+    for name, (_, _, src) in rings.items():
+        owners = {owning_leaf(k, leaves) for k in src["tensors"]}
+        if len(owners) != 1 or None in owners:
+            raise ValueError(f"ring sidecar {name} must belong to one declared ring leaf")
+        (owner,) = owners
+        if (owner in entries or owner in ring_leaves or leaves[owner].get("kind") not in ("ple", "mul1_ring")
+                or leaves[owner].get("sidecar", SIDECAR) != name):
+            raise ValueError(f"ring sidecar {name} violates exclusive ring leaf ownership for {owner}")
+        ring_leaves.add(owner)
     ring_leaves |= {spec["leaf"] for spec in specs}
-    paired = arch_info.get("paired_source_scales") or {}
+    raw_paired = arch_info.get("paired_source_scales")
+    if raw_paired is None:
+        paired = {}
+    elif not isinstance(raw_paired, dict) or any(type(k) is not str or type(v) is not str for k, v in raw_paired.items()):
+        raise ValueError("invalid paired_source_scales")
+    else:
+        paired = raw_paired
     replaced_scales = set(paired.values())
     if len(replaced_scales) != len(paired) or replaced_scales & (replaced_packed | excluded_keys | replaced_ring_keys):
         raise ValueError("reused paired source scale, or one that is also excluded or replaced")
     if dangling := sorted(paired.keys() - entries.keys()):
         raise ValueError(f"scaled source linears must be allocated: {dangling[:3]}")
-    block = next((q["weight_block_size"] for c in (cfg, cfg.get("text_config")) if isinstance(c, dict)
-                  for q in [c.get("quantization_config")] if isinstance(q, dict) and "weight_block_size" in q), None)
-    if block is not None and not (type(block) is list and len(block) == 2 and all(type(b) is int and b > 0 for b in block)):
-        raise ValueError(f"invalid weight_block_size {block!r}")
     for leaf, s in paired.items():
         weight, o, i = leaf + ".weight", leaves[leaf]["out_f"], leaves[leaf]["in_f"]
-        if (owning_leaf(s, leaves) != leaf or s in (weight, leaf + ".bias") or not {s, weight} <= records.keys() or block
-                and records[weight]["dtype"] in _BLOCK_FP8 and records[s]["shape"] != [-(-o // block[0]), -(-i // block[1])]):
+        if (owning_leaf(s, leaves) != leaf or s not in (leaf + ".scale", weight + "_scale_inv")
+                or not {s, weight} <= records.keys()
+                or not _exl3_direct_source_ok(records[weight], records[s], o, i, block=block, require_block=True)):
             raise ValueError(f"invalid paired source scale {s} for {leaf} at weight_block_size {block}")
     hidden = replaced_packed | replaced_ring_keys | excluded_keys | replaced_scales
     pool_expected_keys = {f"{leaf}.{name}" for leaf, (_, header, _) in entries.items() for name in header}
@@ -738,6 +823,11 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
             expected_model.add(key)
         elif key != owner + ".weight" and (key != owner + ".bias" or not leaves[owner].get("has_bias")):
             raise ValueError(f"unclaimed source tensor {key} under allocated {owner}")
+    for leaf in entries:
+        if leaf not in paired and (weight := leaf + ".weight") in records and weight not in replaced_packed:
+            if not _exl3_direct_source_ok(records[weight], None, leaves[leaf]["out_f"], leaves[leaf]["in_f"]):
+                raise ValueError(f"invalid direct source weight {weight} for {leaf}")
+    _check_surviving_scales(expected_model - pool_expected_keys, records)
     if ring_leaves:
         for k in sorted(expected_model):
             if any(k == leaf or k.startswith(leaf + ".") for leaf in ring_leaves):

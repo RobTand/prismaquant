@@ -35631,7 +35631,7 @@ receipt. A capacity-only schedule makes no latency claim. Container specs
 with `pact_lane="exl3"` omit Tessera mounts. The default still requires the
 pinned read-only mount.
 
-PR 4 compiles a pool into a release. `prismaquant/exl3_compile.py:931` runs the
+PR 4 compiles a pool into a release. `prismaquant/exl3_compile.py:1021` runs the
 exllamav3 1.7.4 `compile_model` with `model_stc=True` over a
 `VariantSafetensorsCollection` that serves each allocated linear from the pool.
 That mode skips the upstream dropped-tensor guard, so the compiler compares the
@@ -35682,7 +35682,7 @@ PR 7 lets extended EXL3 schedules declare `per_expert_mixed_k` and
 `split_gate_up_k` independently. `prismaquant/pact_v2_binder.py:236` keeps
 gate and up together unless the schedule declares the split. A bucket limit
 on mixed rates requires one block per MoE layer. The 11 rates stay the same.
-`prismaquant/exl3_compile.py:605` writes `.ext.trellis` for every expert in
+`prismaquant/exl3_compile.py:677` writes `.ext.trellis` for every expert in
 each mixed projection, including expert zero. The pool keeps its original keys.
 `prismaquant/exl3_spec.py:1` checks both expert naming schemes, integer masks,
 half-bit flags and the inverse scales for 128 by 128 FP8 blocks.
@@ -35695,7 +35695,7 @@ checks backend support before it factors the Hessian (`prismaquant/exl3_encode.p
 PACT prices `EXL3_EXT` separately from `EXL3_MUL1` (`prismaquant/pact_v2_binder.py:260`).
 Both profiles keep the `exl3` method and `mul1` codebook. Serving stays disabled.
 
-PR 8b adds two options to `compile_checkpoint` (`prismaquant/exl3_compile.py:631`).
+PR 8b adds two options to `compile_checkpoint` (`prismaquant/exl3_compile.py:703`).
 Only the `extended` profile accepts `sidecar_compression="gzip"` or `"zstd"`
 and `compact_leaves=True`. The options work independently. Compact sidecars
 use `leaf_defaults` and `leaf_overrides`. The validator derives omitted
@@ -35711,16 +35711,16 @@ cache key (`prismaquant/pact_campaign_wire.py:1208`).
 PR 8c rejects every extended format in strict Stage 0 menus, including
 integer rates (`prismaquant/pact_campaign_plan.py:791`).
 `build_physical_owner_map` binds recipes to source leaves and requires one
-owner per packed expert slice (`prismaquant/exl3_compile.py:174`).
+owner per packed expert slice (`prismaquant/exl3_compile.py:243`).
 The compiler can omit declared groups in text mode or replace raw ring
 embedding tensors with one pinned sidecar outside the model index.
 It rejects dual ownership and records each requested change in the receipt.
 By default, the compiler checks each output tensor against its source or pool
-SHA-256 before publication, even after a rename (`prismaquant/exl3_compile.py:910`).
+SHA-256 before publication, even after a rename (`prismaquant/exl3_compile.py:1000`).
 Digest pins require this check. File and tensor hashes share one pass in
 blocks of at most 4 MiB (`prismaquant/exl3_pool.py:222`).
 
-PR 8d extends `component_selection` (`prismaquant/exl3_compile.py:469`) so text
+PR 8d extends `component_selection` (`prismaquant/exl3_compile.py:533`) so text
 mode can delete nested dotted `config_keys` inside `text_config` and other dicts
 (still forbidding deletion of protected core keys or `text_config` itself) and
 apply opt-in `config_overrides` (recording non-empty overrides in the receipt).
@@ -35749,32 +35749,39 @@ tensors from fixed bytes and from `total_unique_params`, refuses overlap with
 keep their bytes.
 
 The compiler takes this plan with no new wire field. `build_physical_owner_map`
-binds each `source_scales` plane to its direct linear (`prismaquant/exl3_compile.py:174`).
+binds each `source_scales` plane to its direct linear (`prismaquant/exl3_compile.py:243`).
 A packed MXFP4 weight needs half the logical width and a 1 x 32 E8M0 or U8 scale grid.
 A block FP8 weight needs its logical shape and a 2D scale grid. An I8, U8 or FP8
-weight without a scale stops the map (`prismaquant/exl3_compile.py:246`). Any other
-tensor under a linear leaf, except a declared bias, also stops the map. The plan's
-`excluded_source_bytes` sets the excluded keys and their sizes. An exclusion that
-splits a module stops the map (`prismaquant/exl3_compile.py:281`).
-`compile_checkpoint` requires `component_selection` to exclude the same keys
-(`prismaquant/exl3_compile.py:687`). Each paired scale must belong to an allocated
-linear. A declared `weight_block_size` sets the FP8 scale grid, so a transposed grid
-stops the compile (`prismaquant/exl3_compile.py:715`). The scales leave with their
-weights. The backend gets them as `replaced_scale_keys`, and the receipt counts
-them. A source tensor under an allocated linear, other than its weight or declared
-bias, stops the compile.
+weight without a scale, a forged scale under a BF16 linear, or an orphan scale stops
+the map and compile (`prismaquant/exl3_compile.py:174`, `prismaquant/exl3_compile.py:211`).
+Any other tensor under a linear leaf, except a declared bias, also stops the map. The
+plan's `excluded_source_bytes` sets the excluded keys and their sizes, including empty
+exclusion sets. An exclusion that splits a module or sub-prefix stops the map
+(`prismaquant/exl3_compile.py:346`). `compile_checkpoint` requires `component_selection`
+to exclude the exact same keys (`prismaquant/exl3_compile.py:760`). Each paired scale
+must belong to an allocated linear. All supported `weight_block_size` declarations must
+agree and fix the live FP8 scale grid (`prismaquant/exl3_compile.py:195`), and live
+weight and scale planes are revalidated before compile (`prismaquant/exl3_compile.py:810`).
+The scales leave with their weights. The backend gets them as `replaced_scale_keys`, and
+the receipt counts them. A source tensor under an allocated linear, other than its weight
+or declared bias, stops the compile.
 
 `ring_replacement` also takes a list of tables, for example the two Engram tables
-of layers 1 and 14 (`prismaquant/exl3_compile.py:693`). Each table names its own leaf
+of layers 1 and 14 (`prismaquant/exl3_compile.py:764`). Each table names its own leaf
 and sidecar file, `ngram_embedding-<table>.safetensors` (`prismaquant/exl3_spec.py:74`).
-The replaced keys of the tables must be disjoint. The compiler checks the digest,
-pin and row count of each file. It writes each sidecar outside the model index
-(`prismaquant/exl3_compile.py:818`) and lists each table in `ring_replacements`.
-One table in a dict keeps the `ring_replacement` receipt. A `mul1_ring` table has
-no PLE head tensors (`prismaquant/exl3_spec.py:648`). A `mul1_ring` table or a named
-sidecar makes the release `extended` (`prismaquant/exl3_spec.py:690`). One PLE table
-in `ngram_embedding.safetensors` stays strict. The validator knows the one-byte
-width of `F8_E8M0` and keeps it out of the strict dtypes (`prismaquant/exl3_spec.py:49`).
+Each `mul1_ring` replacement must replace its leaf's exact source pair and each `ple`
+replacement stays under its leaf (`prismaquant/exl3_compile.py:589`); replaced keys
+across tables must be disjoint. The compiler checks the digest, pin, row count and
+exclusive 1-to-1 leaf/sidecar ownership of each file (`prismaquant/exl3_compile.py:786`),
+writes each sidecar outside the model index (`prismaquant/exl3_compile.py:908`) and lists
+each table in `ring_replacements`. One table in a dict keeps the `ring_replacement`
+receipt. A `mul1_ring` table has no PLE head tensors (`prismaquant/exl3_spec.py:648`). A
+`mul1_ring` table or a named sidecar makes the release `extended`
+(`prismaquant/exl3_spec.py:690`). One PLE table in `ngram_embedding.safetensors` stays
+strict. The validator enforces exclusive 1-to-1 ring sidecar ownership and exact
+file-local tensor coverage (`prismaquant/exl3_spec.py:954`,
+`prismaquant/exl3_spec.py:970`), knows the one-byte width of `F8_E8M0` and keeps it out
+of the strict dtypes (`prismaquant/exl3_spec.py:49`).
 
 The EXL3 encoder takes a DeepSeek-V4.1 source only after it decodes the paired
 planes. `authenticate_source_map` pairs every scale plane before it decodes a

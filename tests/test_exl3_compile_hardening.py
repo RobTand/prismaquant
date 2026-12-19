@@ -786,6 +786,8 @@ def test_paired_scales_and_planned_exclusions_release(tmp_path):
     (lambda p, h: p["source_scales"].update({"layers.0.f8_proj": EMBED}), "direct source"),
     (lambda p, h: p["source_scales"].update({"layers.0.f8_proj": "net.mtp.w.scale"}), "source_scales"),
     (lambda p, h: h[MODEL]["tensors"].update({MX + ".scale_inv": h[MODEL]["tensors"][EMBED]}), "unclaimed source"),
+    (lambda p, h: h[MODEL]["tensors"].update({"net.ghost.scale": dict(shape=[1, 1], dtype="F32")}), "orphan"),
+    (lambda p, h: h[MODEL]["tensors"].update({"net.vision.block.weight": dict(shape=[4], dtype="F32")}), "partial component exclusion"),
     (lambda p, h: p["excluded_source_bytes"].pop("net.mtp.w.scale"), "partial component exclusion"),
     (lambda p, h: p["excluded_source_bytes"].pop("net.mtp.w.weight"), "partial component exclusion"),
     (lambda p, h: p["excluded_source_bytes"].update({"net.vision.x": 9}), "excluded_source_bytes"),
@@ -807,12 +809,32 @@ def test_compile_refuses_unclaimed_or_stale_scales(tmp_path):
     refuses(case, "paired source scale", arch_info=dict(arch, paired_source_scales={MX: F8 + ".scale"}))
     refuses(case, "unclaimed source tensor net.layers.0.mx_proj.scale",
             arch_info=dict(arch, paired_source_scales={F8: F8 + ".scale"}))
+    empty_arch = xc.build_physical_owner_map(deepcopy(plan) | dict(excluded_source_bytes={}), headers)
+    assert empty_arch["excluded_source_keys"] == []
+    refuses(case, "exactly the plan", backend=object(), arch_info=empty_arch, component_selection=text(keys=[FIX + ".scale"]))
+    refuses(case, "unpaired scaled", backend=object(), component_selection=text(keys=[FIX + ".scale"]),
+            arch_info={k: v for k, v in empty_arch.items() if k != "excluded_source_keys"})
+    (bf_dir := tmp_path / "bf").mkdir()
+    bf_case = base_case(bf_dir, extra={LINEAR + ".extra": torch.ones(4), LINEAR + ".scale": torch.ones(4, 4)})
+    for bad in (LINEAR + ".extra", LINEAR + ".scale"):
+        refuses(bf_case, "paired source scale", backend=object(),
+                arch_info=dict(bf_case["arch_info"], paired_source_scales={LINEAR: bad}))
+    save_file(load_file(root / MODEL) | {MX + ".scale": torch.ones(4, 128, dtype=torch.uint8)}, root / MODEL)
+    refuses(case, "paired source scale", backend=object())
 
 
-def test_compile_refuses_transposed_fp8_grid(tmp_path):
-    plan, headers, root = scaled_case(tmp_path, grid=(4, 2))
-    refuses(inputs(root, xc.build_physical_owner_map(plan, headers), {F8: 2, MX: 2}), "paired source scale",
-            component_selection=SIDE_TEXT)
+@pytest.mark.parametrize("cfg,grid,match", [
+    (dict(architectures=[], quantization_config=dict(weight_block_size=[32, 32])), (4, 2), "paired source scale"),
+    (dict(architectures=[], weight_block_size=[32, 32]), (4, 2), "paired source scale"),
+    (dict(architectures=[]), (2, 4), "paired source scale"),
+    (dict(architectures=[], weight_block_size=[32, 32],
+          text_config=dict(quantization_config=dict(weight_block_size=[64, 64]))), (2, 4), "conflicting weight_block_size"),
+])
+def test_compile_refuses_bad_fp8_block_declarations(tmp_path, cfg, grid, match):
+    plan, headers, root = scaled_case(tmp_path, grid=grid)
+    (root / CONFIG).write_text(json.dumps(cfg))
+    refuses(inputs(root, xc.build_physical_owner_map(plan, headers), {F8: 2, MX: 2}), match,
+            backend=object(), component_selection=SIDE_TEXT)
 
 
 def test_routed_mxfp4_pairs_release_strict(tmp_path):
@@ -888,6 +910,10 @@ def test_dual_ring_tables_release(tables):
     (lambda s: s[1].update(sidecar=s[0]["sidecar"]), "sidecar for"),
     (lambda s: s[1].update(sidecar="../ngram_embedding-l14.safetensors"), "sidecar for"),
     (lambda s: s[1]["replaced_keys"].append(E1 + ".scale"), "overlapping"),
+    (lambda s: s[0]["replaced_keys"].append(EMBED), "exact source pair"),
+    (lambda s: (s[0].update(replaced_keys=[E1 + ".weight", E14 + ".scale"]),
+                s[1].update(replaced_keys=[E14 + ".weight", E1 + ".scale"])), "exact source pair"),
+    (lambda s: s[0]["replaced_keys"].remove(E1 + ".scale"), "exact source pair"),
     (lambda s: s[1].update(row_count=7), "row_count"),
     (lambda s: flip_last_byte(s[1]["path"]), "sha256 mismatch"),
     (lambda s: s.clear(), "invalid ring_replacement"),
@@ -896,6 +922,45 @@ def test_dual_ring_refusals(tables, edit, match):
     case, specs = tables
     edit(specs)
     refuses(case, match, backend=object(), ring_replacement=specs)
+
+
+def test_ring_ownership_and_exclusive_sidecar_enforcement(ring, tmp_path):
+    case, spec = ring
+    refuses(case, "outside", backend=object(), ring_replacement=dict(spec, replaced_keys=[TABLE, AUX, EMBED]))
+    xc.compile_checkpoint(**case, ring_replacement=spec)
+    out, ple_data = case["output_dir"], load_file(case["output_dir"] / xc.SIDECAR)
+    meta = xc.read_checkpoint_headers(out)[0][xc.SIDECAR]["__metadata__"]
+    split_src = tmp_path / "split_src"
+    split_src.mkdir()
+    for name in (CONFIG, ASSET, MODEL):
+        (split_src / name).write_bytes((out / name).read_bytes())
+    save_file({k: v for k, v in ple_data.items() if k != RING + ".head_bias"}, split_src / xc.SIDECAR, metadata=meta)
+    save_file({RING + ".head_bias": ple_data[RING + ".head_bias"]},
+              split_src / "ngram_embedding-extra.safetensors", metadata=meta)
+    arch = deepcopy(case["arch_info"])
+    del arch["expected_leaves"][TABLE]
+    refuses(case | dict(source_dir=split_src, output_dir=tmp_path / "split_out", arch_info=arch),
+            "exclusive ring leaf", backend=object())
+    headers, markers, _, _ = xc.read_checkpoint_headers(split_src)
+    out_cfg, out_qcfg, out_idx = (json.loads((out / CONFIG).read_bytes()), wire.read_exl3_sidecar(out),
+                                  json.loads((out / xc.INDEX).read_bytes()))
+    with pytest.raises(wire.MalformedExl3CheckpointError, match="sidecar"):
+        wire.validate_strict_exllamav3_1_7(out_cfg, out_qcfg, headers, markers, dict(arch, index=out_idx))
+    shared, meta2 = "ngram_embedding-shared.safetensors", dict(
+        format="exl3_ngram_trellis", version="1", codebook="mul1", K="2", rows="4", row_dim="16", shard_rows="4", source="")
+    (shared_dir := tmp_path / "shared").mkdir()
+    c2 = base_case(shared_dir, leaves={
+        E1: dict(kind="mul1_ring", rows=4, dim=16, sidecar=shared), E14: dict(kind="mul1_ring", rows=4, dim=16, sidecar=shared)})
+    save_file({E1 + ".shard_0.trellis": torch.zeros(4, 3, dtype=torch.int16),
+               E14 + ".shard_0.trellis": torch.zeros(4, 3, dtype=torch.int16)}, c2["source_dir"] / shared, metadata=meta2)
+    refuses(c2, "one declared ring leaf", backend=object())
+    (c2["source_dir"] / MODEL).write_bytes((out / MODEL).read_bytes())
+    h2, m2, _, _ = xc.read_checkpoint_headers(c2["source_dir"])
+    storage = {k: out_qcfg["tensor_storage"][k] for k in (LINEAR, EMBED)} | {
+        leaf: dict(stored_tensors={leaf + ".shard_0.trellis": dict(shape=[4, 3], n_bytes=24, dtype="I16")}) for leaf in (E1, E14)}
+    with pytest.raises(wire.MalformedExl3CheckpointError, match="sidecar"):
+        wire.validate_strict_exllamav3_1_7(out_cfg, out_qcfg | dict(tensor_storage=storage), h2, m2,
+                                           dict(c2["arch_info"], index=out_idx))
 
 
 def test_ring_sidecar_names_and_e8m0_width():
