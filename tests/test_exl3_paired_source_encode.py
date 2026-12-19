@@ -7,8 +7,8 @@ import torch
 
 from prismaquant import exl3_cache, exl3_encode, memory_management, source_read_plan
 from prismaquant.exl3_spec import MUL1_MULTIPLIER
-from prismaquant.fp8_block_decode import (authenticate_source_map, authenticate_source_weight, combine_source_ids,
-                                          dequant_fp8_block_weight)
+from prismaquant.fp8_block_decode import (AuthenticatedSourceWeight, SharedSourceIdentity, authenticate_source_map,
+                                          authenticate_source_weight, combine_source_ids, dequant_fp8_block_weight)
 from prismaquant.mxfp4_widen import dequantize_mxfp4_source
 from prismaquant.tensor_digests import tensor_sha256
 
@@ -145,7 +145,8 @@ def test_scale_bit_flip_changes_the_id_and_invalidates_cache_and_hessian(tmp_pat
 
 
 def test_shared_hessian_sibling_pair_keeps_unit_ids():
-    w1, w3 = auth(W1, *mxfp4(0)), auth(W3, *mxfp4(5))
+    w1, (c3, s3) = auth(W1, *mxfp4(0)), mxfp4(5)
+    w3, w3_mut = auth(W3, c3, s3), auth(W3, c3, first_byte(s3))
     shared = combine_source_ids(w1.source_id, w3.source_id, digest=tensor_sha256)
     assert shared == combine_source_ids(w3.source_id, w1.source_id, digest=tensor_sha256)
     for bad in ((w1.source_id,), (w1.source_id, w1.source_id), (w1.source_id, "")):
@@ -155,13 +156,28 @@ def test_shared_hessian_sibling_pair_keeps_unit_ids():
     pair = [dict(weight=w, H_data=h_data, rate=3, devices=CPU, hessian_source_id=shared) for w in (w1, w3)]
     results = exl3_encode.encode_linear_batch(pair, backend=backend)
     assert [r.source_id for r in results] == [w1.source_id, w3.source_id] and backend.calls[0][0] == "batch"
-    for change in (dict(hessian_source_id=w1.source_id), dict(hessian_source_id=None)):
+    for change in (dict(hessian_source_id=w1.source_id), dict(hessian_source_id=None),
+                   dict(hessian_source_id=shared.source_id)):
         with pytest.raises(ValueError, match="hessian_source_id"):
             exl3_encode.encode_linear_batch([pair[0], dict(pair[1], **change)], backend=backend)
     reused = exl3_encode.encode_linear_batch([dict(p, allow_mutate_h=True) for p in pair], backend=backend)
-    assert h_data[exl3_encode.SOURCE_KEY] == shared and [r.source_id for r in reused] == [w1.source_id, w3.source_id]
+    assert h_data[exl3_encode.SOURCE_KEY] == shared.source_id
+    assert [r.source_id for r in reused] == [w1.source_id, w3.source_id]
     with pytest.raises(ValueError, match="Hessian source"):
         exl3_encode.encode_linear(w1, h_data, 4, CPU, allow_mutate_h=True, backend=backend)
+    with pytest.raises(ValueError, match="does not contain"):
+        exl3_encode.encode_linear(w3_mut, h_data, 4, CPU, allow_mutate_h=True, hessian_source_id=shared, backend=backend)
+    with pytest.raises(ValueError, match="does not contain"):
+        exl3_encode.encode_linear_batch([dict(pair[0], allow_mutate_h=True),
+                                         dict(pair[1], weight=w3_mut, allow_mutate_h=True)], backend=backend)
+    for forged in (shared.source_id, SharedSourceIdentity(shared.source_id, frozenset({w1.source_id, w3_mut.source_id})),
+                   SimpleNamespace(source_id=shared.source_id, member_ids=frozenset({w1.source_id, w3_mut.source_id}))):
+        with pytest.raises(ValueError, match="hessian_source_id"):
+            exl3_encode.encode_linear(w3_mut, h_data, 4, CPU, allow_mutate_h=True, hessian_source_id=forged,
+                                      backend=backend)
+    rebound = combine_source_ids(w1.source_id, w3_mut.source_id, digest=tensor_sha256)
+    with pytest.raises(ValueError, match="Hessian source"):
+        exl3_encode.encode_linear(w3_mut, h_data, 4, CPU, allow_mutate_h=True, hessian_source_id=rebound, backend=backend)
 
 
 def test_authentication_refuses_unpaired_corrupt_or_unattested_planes(monkeypatch):
@@ -194,8 +210,25 @@ def test_authentication_refuses_unpaired_corrupt_or_unattested_planes(monkeypatc
             authenticate_source_map(**(dict(config=FP4, digest=tensor_sha256) | kwargs))
     with pytest.raises(ValueError, match="together"):
         authenticate_source_weight(DENSE, fcodes, fscale, digest=tensor_sha256, config=FP4)
+    with pytest.raises(ValueError, match="scale key must differ"):
+        authenticate_source_weight(DENSE, fcodes, fscale, scale_key=DENSE, digest=tensor_sha256, config=FP4)
+    with pytest.raises(ValueError, match="scale plane"):
+        authenticate_source_map({DENSE: fcodes, scale_of(DENSE): torch.ones(4, 4)}, config=FP4,
+                                selected_keys=[scale_of(DENSE)], digest=tensor_sha256)
     with pytest.raises(ValueError, match="SHA-256"):
         authenticate_source_weight(DENSE, fcodes, fscale, scale_key=scale_of(DENSE), config=FP4, digest=lambda t: "x")
+    genuine = auth(W1, codes, scale)
+    spoof = SimpleNamespace(authenticated=True, weight=torch.zeros(128, 128, dtype=torch.bfloat16),
+                            source_id=genuine.source_id, logical_shape=(128, 128))
+    unsealed = AuthenticatedSourceWeight(torch.zeros(128, 128, dtype=torch.bfloat16), genuine.source_id,
+                                         genuine.descriptor)
+    for bad_src in (spoof, unsealed):
+        with pytest.raises(ValueError, match="authenticated source"):
+            exl3_encode.encode_linear(bad_src, hessian(128), 3, CPU, backend=backend)
+    genuine.weight[0, 0] = 0.0 if genuine.weight[0, 0] != 0.0 else 1.0
+    with pytest.raises(ValueError, match="modified after authentication"):
+        exl3_encode.encode_linear(genuine, hessian(128), 3, CPU, backend=backend)
+    assert not backend.calls
     pair = source_read_plan.source_scale_key
     monkeypatch.setattr(source_read_plan, "source_scale_key",
                         lambda key, inv: pair(DENSE if key == "layers.0.attn.wo_a.weight" else key, inv))
@@ -218,3 +251,5 @@ def test_unscaled_sources_encode_exactly_as_raw_tensors(dtype):
     assert raw.source_id is None and auth_out.source_id == src.source_id
     assert torch.equal(backend.calls[0][1][0], backend.calls[1][1][0]) and raw.tensors.keys() == auth_out.tensors.keys()
     assert all(torch.equal(raw.tensors[k], auth_out.tensors[k]) for k in raw.tensors)
+    col = torch.randn(1, 4, generator=torch.Generator().manual_seed(3), dtype=torch.bfloat16).t()
+    assert col.stride(-1) == 4 and auth("col.weight", col).logical_shape == (4, 1)

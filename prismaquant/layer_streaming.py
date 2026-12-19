@@ -590,14 +590,19 @@ def _build_fp8_scale_inv_map(model_path: str, *,
 def load_authenticated_source_weight(shard, key, *, digest, scale_map=None, live_name=None, device=None,
                                      source_authentication=None):
     """Read one checkpoint matrix and the scale plane that ``scale_map`` pairs with it, then authenticate both."""
-    scale_shard, scale_key = (scale_map or {}).get(live_name or key, (None, None))
+    if getattr(source_authentication, "is_qualified_original_material", False):
+        source_authentication.require_material_device("cpu" if device is None else device)
+    lookup = live_name or key
+    scale_shard, scale_key = (scale_map or {}).get(lookup, (None, None))
+    packed = getattr(scale_map, "mxfp4_names", None)
+    mxfp4 = (lookup in packed) if packed is not None else None
     planes = {}
     for path, name in ((shard, key), (scale_shard, scale_key)):
         if name is not None:
             with _source_safe_open(path, framework="pt", source_authentication=source_authentication) as f:
                 planes[name] = f.get_tensor(name)
     return authenticate_source_weight(key, planes[key], planes.get(scale_key), scale_key=scale_key, digest=digest,
-                                      config=getattr(scale_map, "config", None), device=device)
+                                      config=getattr(scale_map, "config", None), device=device, mxfp4=mxfp4)
 
 
 def _check_mxfp4_packed_grid(name, weight, scale):

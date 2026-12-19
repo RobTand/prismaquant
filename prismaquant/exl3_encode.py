@@ -11,6 +11,7 @@ All users of that Hessian must agree on ``sigma_reg``, ``seed``, ``scaled_hessia
 import copy
 from dataclasses import dataclass
 import math
+import sys
 import threading
 
 from .exl3_backend import _load_quantize_backend, check_exl3_backend_capabilities, exl3_device as _normalize_device
@@ -148,21 +149,36 @@ def _check_finalized_h(h_data, factor):
         raise ValueError("finalized unscaled Hessian is missing factor L")
 
 
+def _source_auth_module():
+    return sys.modules.get(f"{__package__}.fp8_block_decode")
+
+
 def _source_weight(weight, source_id, hessian_source_id):
-    """Unwrap an authenticated source. A Hessian with a stamped source serves only that source."""
+    """Verify an authenticated source and bind any shared Hessian id to its members."""
     import torch
 
     if not isinstance(weight, torch.Tensor):
-        tensor, sid = getattr(weight, "weight", None), getattr(weight, "source_id", None)
-        if (getattr(weight, "authenticated", None) is not True or not isinstance(tensor, torch.Tensor)
-                or type(sid) is not str or tuple(getattr(weight, "logical_shape", ())) != tuple(tensor.shape)):
+        mod = _source_auth_module()
+        if mod is None:
             raise ValueError("EXL3 encode needs a weight tensor or an authenticated source weight")
+        tensor, sid = mod.verify_authenticated_source_weight(weight)
         if source_id not in (None, sid):
             raise ValueError("EXL3 source_id differs from the authenticated source")
         weight, source_id = tensor, sid
-    if any(s is not None and (type(s) is not str or not s) for s in (source_id, hessian_source_id)):
+    if source_id is not None and (type(source_id) is not str or not source_id):
         raise ValueError("EXL3 source ids must be non-empty strings")
-    return weight, source_id, source_id if hessian_source_id is None else hessian_source_id
+    if hessian_source_id is None:
+        h_source = source_id
+    elif type(hessian_source_id) is str:
+        if not hessian_source_id or hessian_source_id != source_id:
+            raise ValueError("EXL3 hessian_source_id must match source_id or be a verified shared identity")
+        h_source = hessian_source_id
+    else:
+        mod = _source_auth_module()
+        if mod is None:
+            raise ValueError("EXL3 hessian_source_id must match source_id or be a verified shared identity")
+        h_source = mod.verify_shared_source_identity(hessian_source_id, source_id)
+    return weight, source_id, h_source
 
 
 def _check_source_h(h_data, h_source):

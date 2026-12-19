@@ -411,3 +411,34 @@ def test_authenticated_checkpoint_sources_match_the_streaming_decode(tmp_path):
         source = load_authenticated_source_weight(shard, name, scale_map=mapping, digest=digest)
         assert source.weight.dtype == torch.bfloat16 and source.logical_shape == tuple(expected.shape)
         assert torch.equal(source.weight.view(torch.int16), expected.view(torch.int16)), name
+
+
+def test_load_authenticated_source_weight_honours_mxfp4_names_and_device_admission(tmp_path, monkeypatch):
+    """Explicit ``mxfp4_names`` match the teacher, and qualified original owners refuse CUDA before any read."""
+    from types import SimpleNamespace
+    from prismaquant import layer_streaming
+    from prismaquant.digests import bytes_sha256hex
+
+    gen = torch.Generator().manual_seed(7)
+    packed_key, scale_key = "p.weight", "p.scale"
+    codes = torch.randint(-128, 128, (64, 64), generator=gen, dtype=torch.int8)
+    scale = torch.randint(118, 130, (64, 4), generator=gen, dtype=torch.uint8)
+    shard = str(tmp_path / "explicit.safetensors")
+    save_file({packed_key: codes, scale_key: scale}, shard)
+    mapping = Fp8ScaleInvMap({packed_key: (shard, scale_key)}, block=(1, 32), mxfp4_names=frozenset({packed_key}))
+    teacher = {packed_key: codes}
+    copies = SimpleNamespace(enabled=False, retain=lambda tensor: None, copy=lambda tensor, **kwargs: tensor)
+    assert _apply_source_scale_values(teacher, mapping, CPU, source_authentication=None, copies=copies) == 1
+    digest = lambda tensor: bytes_sha256hex(tensor.contiguous().view(torch.uint8).numpy().tobytes())  # noqa: E731
+    src = load_authenticated_source_weight(shard, packed_key, scale_map=mapping, digest=digest)
+    assert src.logical_shape == (64, 128) and torch.equal(src.weight.view(torch.int16), teacher[packed_key].view(torch.int16))
+    opens = []
+    monkeypatch.setattr(layer_streaming, "_source_safe_open", lambda *a, **kw: opens.append((a, kw)))
+    owner = SimpleNamespace(
+        is_qualified_original_material=True,
+        require_material_device=lambda dev: (_ for _ in ()).throw(RuntimeError(f"refused {dev}")),
+    )
+    with pytest.raises(RuntimeError, match="refused cuda"):
+        load_authenticated_source_weight(shard, packed_key, scale_map=mapping, digest=digest,
+                                         device="cuda", source_authentication=owner)
+    assert opens == []

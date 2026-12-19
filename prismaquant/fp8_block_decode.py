@@ -1,6 +1,8 @@
 """Decode native FP8 source matrices with the checkpoint's block scales."""
 from dataclasses import astuple, dataclass
 import json
+import threading
+import weakref
 
 import torch
 
@@ -24,8 +26,14 @@ FLOAT8_DTYPES = frozenset(
 SAFETENSORS_DTYPE_TO_TORCH = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32,
                               "F64": torch.float64, "F8_E4M3": torch.float8_e4m3fn, "F8_E5M2": torch.float8_e5m2}
 _SOURCE_DTYPES = {value: name for name, value in SAFETENSORS_DTYPE_TO_TORCH.items()}
-_SOURCE_DTYPES.update({torch.uint8: "U8", torch.int8: "I8", torch.float8_e8m0fnu: "F8_E8M0"})
+_SOURCE_DTYPES.update({torch.uint8: "U8", torch.int8: "I8"})
+if (e8m0 := getattr(torch, "float8_e8m0fnu", None)) is not None:
+    _SOURCE_DTYPES[e8m0] = "F8_E8M0"
+_FLOATING_WEIGHT_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 SOURCE_ID_SCHEMA = "pq.source_weight.v1"
+_SEAL_LOCK = threading.Lock()
+_VERIFIED_SOURCES: dict[int, tuple] = {}
+_VERIFIED_SHARED: dict[int, tuple] = {}
 
 
 def source_plane_header(tensor):
@@ -129,9 +137,46 @@ class AuthenticatedSourceWeight:
     logical_shape = property(lambda self: self.descriptor.logical_shape)
 
 
+@dataclass(frozen=True)
+class SharedSourceIdentity:
+    """A shared Hessian identity bound to the exact member source ids that produced it."""
+    source_id: str
+    member_ids: frozenset[str]
+
+
+def _seal_source_object(registry, obj, payload):
+    obj_id, ref = id(obj), weakref.ref(obj)
+
+    def _drop(key=obj_id, weak=ref):
+        with _SEAL_LOCK:
+            if registry.get(key, (None,))[0] is weak:
+                registry.pop(key, None)
+
+    with _SEAL_LOCK:
+        registry[obj_id] = (ref, payload)
+    weakref.finalize(obj, _drop)
+
+
+def _lookup_sealed(registry, cls, obj):
+    if type(obj) is not cls:
+        return None
+    with _SEAL_LOCK:
+        entry = registry.get(id(obj))
+    return entry[1] if entry is not None and entry[0]() is obj else None
+
+
+def _plane_bytes_tensor(tensor):
+    t = tensor.detach()
+    if t.device.type != "cpu":
+        t = t.to("cpu")
+    if not t.is_contiguous() or (t.ndim > 0 and t.stride(-1) != 1):
+        t = t.contiguous().reshape(-1)
+    return t
+
+
 def _plane_sha256(digest, tensor):
     """``digest`` hashes a tensor's exact host bytes, for example ``tensor_digests.tensor_sha256``."""
-    value = digest(tensor)
+    value = digest(_plane_bytes_tensor(tensor))
     if type(value) is not str or len(value) != 64 or set(value) - set("0123456789abcdef"):
         raise ValueError("the source digest must return a lowercase SHA-256 hex string")
     return value
@@ -149,10 +194,41 @@ def source_weight_identity(descriptor, weight, scale=None, *, digest):
 
 
 def combine_source_ids(*source_ids, digest):
-    """One identity for a Hessian that two or more distinct source units share."""
+    """One verified identity for a Hessian that two or more distinct source units share."""
     if not all(type(s) is str and s for s in source_ids) or len(set(source_ids)) < max(2, len(source_ids)):
         raise ValueError("a shared source identity needs two or more distinct source ids")
-    return _record_id([SOURCE_ID_SCHEMA, "shared", sorted(source_ids)], digest)
+    sid = _record_id([SOURCE_ID_SCHEMA, "shared", sorted(source_ids)], digest)
+    shared = SharedSourceIdentity(sid, frozenset(source_ids))
+    _seal_source_object(_VERIFIED_SHARED, shared, (sid, shared.member_ids))
+    return shared
+
+
+def verify_shared_source_identity(shared, member_id):
+    """Verify ``shared`` was created by ``combine_source_ids`` and includes ``member_id``."""
+    entry = _lookup_sealed(_VERIFIED_SHARED, SharedSourceIdentity, shared)
+    if entry is None:
+        raise ValueError("EXL3 hessian_source_id must match source_id or be a verified shared identity")
+    sid, members = entry
+    if shared.source_id != sid or shared.member_ids != members or member_id not in members:
+        raise ValueError("EXL3 hessian_source_id does not contain this source_id")
+    return sid
+
+
+def verify_authenticated_source_weight(source):
+    """Verify an authenticated source weight was not forged or mutated in place after authentication."""
+    entry = _lookup_sealed(_VERIFIED_SOURCES, AuthenticatedSourceWeight, source)
+    if entry is None:
+        raise ValueError("EXL3 encode needs a weight tensor or an authenticated source weight")
+    source_id, logical_shape, dtype, decoded_sha256, digest = entry
+    tensor = source.weight
+    if (source.authenticated is not True or source.source_id != source_id
+            or not isinstance(tensor, torch.Tensor) or tensor.dtype != dtype
+            or tuple(tensor.shape) != logical_shape):
+        raise ValueError("EXL3 authenticated source weight does not match its sealed record")
+    snap = tensor.detach().clone()
+    if _plane_sha256(digest, snap) != decoded_sha256:
+        raise ValueError("EXL3 authenticated source weight was modified after authentication")
+    return snap, source_id
 
 
 def _authenticated(desc, weight, scale, digest, device):
@@ -166,30 +242,45 @@ def _authenticated(desc, weight, scale, digest, device):
         rule = dict(cast_multiply_order=desc.cast_multiply_order, scale_direction=desc.scale_direction)
         weight = (dequant_mxfp4_block_weight(weight, scale, **rule) if desc.packing_axis is not None else
                   dequant_fp8_block_weight(weight, scale, desc.block_shape, desc.weight_key, **rule))
-    if len(desc.logical_shape) != 2 or tuple(weight.shape) != desc.logical_shape or not weight.isfinite().all():
+    if (len(desc.logical_shape) != 2 or tuple(weight.shape) != desc.logical_shape
+            or weight.dtype not in _FLOATING_WEIGHT_DTYPES or not weight.isfinite().all()):
         raise ValueError(f"{desc.weight_key}: decoded source is not a finite {desc.logical_shape} matrix")
-    return AuthenticatedSourceWeight(weight, source_id, desc)
+    decoded_sha256 = _plane_sha256(digest, weight)
+    source = AuthenticatedSourceWeight(weight, source_id, desc)
+    _seal_source_object(_VERIFIED_SOURCES, source, (source_id, desc.logical_shape, weight.dtype, decoded_sha256, digest))
+    return source
 
 
 def authenticate_source_map(tensors, *, digest, config=None, file_backed=frozenset(), scale_suffix=None,
-                            selected_keys=None, device=None):
+                            selected_keys=None, device=None, mxfp4_keys=None):
     """Pair every scale plane in ``tensors``, then decode the selected matrices. No unpaired plane is decoded."""
     header = {key: source_plane_header(t) for key, t in tensors.items()}
-    pairs, scales = bind_source_scales(header, config, file_backed=file_backed, scale_suffix=scale_suffix)
+    pairs, scales = bind_source_scales(header, config, file_backed=file_backed, scale_suffix=scale_suffix,
+                                       mxfp4_keys=mxfp4_keys)
     keys = [key for key in tensors if key not in scales] if selected_keys is None else selected_keys
     out = {}
     for key in keys:
-        desc = pairs.get(key) or source_descriptor(key, header, config)
+        if key in scales:
+            raise ValueError(f"{key}: cannot authenticate a scale plane as a source weight")
+        desc = pairs.get(key) or source_descriptor(key, header, config,
+                                                   mxfp4=None if mxfp4_keys is None else key in mxfp4_keys)
         out[key] = _authenticated(desc, tensors[key], desc.scale_key and tensors[desc.scale_key], digest, device)
     return out
 
 
-def authenticate_source_weight(key, weight, scale=None, *, digest, scale_key=None, config=None, device=None):
+def authenticate_source_weight(key, weight, scale=None, *, digest, scale_key=None, config=None, device=None,
+                               mxfp4=None):
     """Authenticate one matrix. A scale plane must be the checkpoint companion that ``key`` names."""
     if (scale is None) != (scale_key is None):
         raise ValueError(f"{key}: pass a scale plane together with its key")
+    if scale_key is not None and scale_key == key:
+        raise ValueError(f"{key}: scale key must differ from weight key")
+    if mxfp4 is True and scale is None:
+        raise ValueError(f"{key}: declared MXFP4 requires a scale plane")
     tensors = {key: weight} if scale is None else {key: weight, scale_key: scale}
-    source = authenticate_source_map(tensors, digest=digest, config=config, selected_keys=(key,), device=device)[key]
+    mxfp4_keys = None if mxfp4 is None else (frozenset({key}) if mxfp4 else frozenset())
+    source = authenticate_source_map(tensors, digest=digest, config=config, selected_keys=(key,), device=device,
+                                     mxfp4_keys=mxfp4_keys)[key]
     if source.scale_key != scale_key:
         raise ValueError(f"{key}: scale plane {scale_key!r} is not paired with this matrix")
     return source
