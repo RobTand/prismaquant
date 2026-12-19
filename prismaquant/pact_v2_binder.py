@@ -263,7 +263,7 @@ def validate_exl3_assignment(assignment, units, roles, gated, degree, *, compat_
     tokens = frozenset(must_understand)
     coverage.require(type(degree) is int and degree > 0, "invalid EXL3 degree")
     wire, resident = 0, [0] * degree
-    projections = {}
+    projections, stacks = {}, {}
     for name, fmt in assignment.items():
         unit = units[name]
         coverage.require(exl3_lane.is_exl3_format_name(fmt), f"{name}: expected EXL3 format")
@@ -278,13 +278,14 @@ def validate_exl3_assignment(assignment, units, roles, gated, degree, *, compat_
         else:
             rate, price = exl3_spec.q256_to_rate(q256), exl3_spec.exl3_linear_bytes
             fields.update(rate=rate, allow_half_bits=half)
+        # A unit without owners keeps every rank. One owner holds a whole stage unit; several split or replicate it.
+        owners = exl3_spec.exl3_owner_ranks(unit, degree, name, require=_exl3_require)
         if name in roles:
             projections[roles[name]] = rate
+            coverage.require(stacks.setdefault(roles[name][0], owners) == owners, f"{name}: split EXL3 stage cohort")
         i, o = unit["in_features"], unit["out_features"]
         axis = unit.get("tp_axis", "replicated")
         coverage.require(axis in ("row", "column", "replicated"), f"{name}: invalid EXL3 geometry")
-        # A unit without owners keeps every rank. One owner holds a whole stage unit; several split or replicate it.
-        owners = exl3_spec.exl3_owner_ranks(unit, degree, name, require=_exl3_require)
         coverage.require(owners is None or len(owners) > 1 or axis == "replicated", f"{name}: a single-owner unit must be replicated")
         ranks = owners or range(degree)
         layout = price(i, o, **fields)
@@ -642,9 +643,15 @@ def _bind_exl3(schedule, caps, workload):
     units, gated = schedule["units"], schedule.get("gated", True)
     compat_profile, must_understand, max_buckets, mixed_ok = exl3_schedule_policy(schedule)
     cohorts, roles = exl3_cohorts(units, gated, compat_profile=compat_profile, must_understand=must_understand)
-    fixed = exl3_fixed_bytes(schedule)
-    coverage.require(fixed == exl3_fixed_bytes(schedule["fixed"]), "EXL3 fixed bytes differ")
-    wire, resident = fixed
+    # Tables and the memory model live only in "fixed"; the top-level totals must restate its prices.
+    coverage.require(not {"tables", "unified_memory", "embedding", "ngram"} & schedule.keys(),
+                     "top-level EXL3 fixed table or memory declaration")
+    wire, resident = exl3_fixed_bytes(schedule["fixed"])
+    totals = schedule["fixed_wire"], schedule["fixed_resident"]
+    coverage.require(type(totals[0]) is int and isinstance(totals[1], (list, tuple)) and all(type(n) is int for n in totals[1])
+                     and (totals[0], tuple(totals[1])) == (wire, resident), "EXL3 fixed bytes differ")
+    if "partition" in schedule:
+        exl3_spec.exl3_check_partition(schedule["partition"], units, len(resident))
     menus = tuple(tuple(map(BlockOption.from_json, menu)) for menu in schedule["blocks"])
     coverage.require(menus and all(menus), "empty EXL3 menu")
     owners = {n: i for i, menu in enumerate(menus) for n in menu[0].assignment}
@@ -654,7 +661,8 @@ def _bind_exl3(schedule, caps, workload):
         for name, (layer, _, _) in roles.items():
             coverage.require(layer_owners.setdefault(layer, owners[name]) == owners[name],
                              "max_buckets_per_layer requires whole-layer MoE blocks")
-    coverage.require(all(len({owners[n] for n in group}) == 1 for group in cohorts), "split EXL3 cohort")
+    coverage.require(all(len({(owners[n], exl3_spec.exl3_owner_ranks(units[n], len(resident), n)) for n in group}) == 1
+                         for group in cohorts), "split EXL3 cohort")
     options = tuple(chain.from_iterable(menus))
     phases = tuple(options[0].phase_ms)
     coverage.require(phases and all(o.phase_ms.keys() == set(phases) for o in options), "different EXL3 phases")
@@ -686,10 +694,15 @@ def _bind_exl3(schedule, caps, workload):
 
     blocks = tuple(tuple(map(price, menu)) for menu in menus)
     edges = tuple(EdgeFactor(p, str(i), i, i + 1, {}, True) for p in range(len(phases)) for i in range(len(blocks) - 1))
-    scope, placed = units, {k: schedule["fixed"][k] for k in ("tables", "unified_memory") if k in schedule["fixed"]}
+    # A placed, partitioned or multi-rank schedule binds its whole fixed declaration into the scope.
+    placed = ({"tables", "unified_memory"} & schedule["fixed"].keys() or "partition" in schedule or len(resident) > 1
+              or any({"rank", "ranks"} & unit.keys() for unit in units.values()))
+    scope = units
     if compat_profile != EXL3_COMPAT_STRICT or must_understand or max_buckets is not None or placed:
         scope = dict(units=units, compat_profile=compat_profile, must_understand=sorted(set(must_understand)),
-                     max_buckets_per_layer=max_buckets, **placed)
+                     max_buckets_per_layer=max_buckets)
+    if placed:
+        scope |= {k: schedule[k] for k in ("fixed", "partition") if k in schedule}
     plan = PricedExecutionPlan(blocks, edges, frozenset(), {}, {frozenset(): (0,) * len(phases)}, wire, resident,
                                PlacementRule((0,) * len(resident)), weights, DIRECT_ASCII_STRICT.sha256(scope))
     problem = PactV2Problem(plan, _bind_resource_caps(plan, caps, times[0]), loss_scale, scale)

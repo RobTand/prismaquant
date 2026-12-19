@@ -332,6 +332,13 @@ def test_rank_owners_and_offload_tiers():
                 dict(embedding=dict(legacy["embedding"], kind="ngram"))):
         with pytest.raises((ValueError, TypeError)):
             exl3_fixed_bytes(bad)
+    # A named table is priced once, a name is not empty, a kind is a string, and the totals stay below 2**63.
+    for bad in (dict(tables=[ring, ring]), dict(ngram=dict(legacy["ngram"], tensor="t"), tables=[ring]),
+                dict(tables=[dict(ring, tensor="")]), dict(fixed_wire=2**63 - 1, tables=[remote[0]]),
+                dict(fixed_resident=[2**63 - 100], tables=[dict(raw, rank=0)]),
+                *(dict(tables=[dict(remote[0], kind=k)]) for k in ([], {}))):
+        with pytest.raises(ValueError, match="repeated table tensor|table kind or tier|fixed bytes total"):
+            exl3_fixed_bytes(bad)
 
 
 def test_moe_day_one_cohorts(tmp_path):

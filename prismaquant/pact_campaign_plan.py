@@ -754,30 +754,11 @@ def build_campaign_plan(spec, base, output):
     write(output, "plan_inputs.json", codec.encoded(plan))
 
 
-def _exl3_stages(spec, count, head):
-    """Check an opt-in stage partition before source reads. Map each decoder layer to its stage."""
-    part = spec["partition"]
-    stages = part.get("stages") if isinstance(part, dict) and part.keys() == {"stages"} else None
-    require(type(stages) is list and stages, "invalid EXL3 partition")
-    owner, heads = {}, []
-    for s, stage in enumerate(stages):
-        require(isinstance(stage, dict) and stage.keys() <= {"layers", "lm_head", "fixed"} and type(stage.get("layers")) is list
-                and stage["layers"] and type(stage.get("lm_head", False)) is bool and type(stage.get("fixed", [])) is list
-                and all(type(k) is str for k in stage.get("fixed", [])), f"invalid EXL3 partition stage {s}")
-        for n in stage["layers"]:
-            require(type(n) is int and 0 <= n < count and n not in owner, f"invalid or repeated EXL3 stage layer {n!r}")
-            owner[n] = s
-        heads += [s] * stage.get("lm_head", False)
-    require(len(owner) == count, "EXL3 partition must cover every decoder layer")
-    require(len(heads) == int(head), "EXL3 partition must place the output head on exactly one stage")
-    return stages, owner, heads[0] if heads else None
-
-
 def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
     """Plan mul1 measurements from source headers. No runtime owner is qualified here."""
     from .exl3_spec import (
         _MOE_PROJ_ALIAS, COMPAT_STRICT, EXTENDED_SUPPORTED_TOKENS, PLE_MAX_DIM, VALID_COMPAT_PROFILES, exl3_fixed_bytes,
-        resolve_cohort_capabilities,
+        exl3_stage_owners, resolve_cohort_capabilities,
     )
     from .source_read_plan import read_tensor_header
 
@@ -824,10 +805,11 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
     require(type(components) is list and len(set(components)) == len(components) and set(components) <= optional.keys(),
             "invalid EXL3 excluded_components")
     # Stage ownership and table placement are opt-in. Check their shape and prices before any source read.
-    stages, owner, head_stage = _exl3_stages(spec, count, "lm_head" in menus) if "partition" in spec else ([None], None, None)
+    stages, owner, head_stage = (exl3_stage_owners(spec["partition"], count, "lm_head" in menus) if "partition" in spec
+                                 else ([None], None, None))
     placements, uma = spec.get("table_placements", []), {k: spec[k] for k in ("unified_memory",) if k in spec}
-    require(type(placements) is list and all(isinstance(p, dict) and type(p.get("tensor")) is str and p.keys() <= {
-        "tensor", "kind", "tier", "rank", "ranks", "bits", "mode"} for p in placements)
+    require(type(placements) is list and all(isinstance(p, dict) and type(p.get("tensor")) is str and type(p.get("kind")) is str
+        and p.keys() <= {"tensor", "kind", "tier", "rank", "ranks", "bits", "mode"} for p in placements)
         and len({p["tensor"] for p in placements}) == len(placements), "invalid EXL3 table_placements")
 
     def fixed_bytes(base, derive):
@@ -969,14 +951,19 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
         return int(name.removeprefix(prefix).split(".", 1)[0]) if name.startswith(prefix) else None
 
     def table_shape(p):
-        t = p["tensor"]
-        if p.get("kind") == "raw":
-            return dict(disk_bytes=sum(spans[k] for k in plane(t)))
+        t, kind, recipe = p["tensor"], p["kind"], profile.live_to_recipe_name
         shape = list(pairs[t].logical_shape) if t in pairs else header[t]["shape"]
-        require(len(shape) == 2, f"EXL3 table {t} is not a matrix")
-        return dict(zip(("vocab_size", "hidden_size") if p.get("kind") == "embedding" else ("rows", "dim"), shape))
+        # Only a profile-declared lookup table or the input embedding at model width can leave the fixed bytes.
+        lookup = t in backed and len(shape) == 2 and min(shape) > 0
+        embed = recipe(t) == recipe(profile.embedding_name() + ".weight") and shape == [text.get("vocab_size"), text.get("hidden_size")]
+        require(dict(raw=lookup or embed, ngram=lookup, embedding=embed and t not in pairs and header[t]["dtype"] in (
+            "BF16", "F16"))[kind], f"EXL3 {kind} table {t} is not an eligible lookup table")
+        if kind == "raw":
+            return dict(disk_bytes=sum(spans[k] for k in plane(t)))
+        return dict(zip(("vocab_size", "hidden_size") if kind == "embedding" else ("rows", "dim"), shape))
 
-    require(all(p["tensor"] in header.keys() - selected - excluded - scales - fixed.keys() for p in placements),
+    taken = selected | excluded | set(fixed)
+    require(all(p["tensor"] in header.keys() - scales and not plane(p["tensor"]) & taken for p in placements),
             "EXL3 table tensor is absent, selected, excluded, fixed or a scale")
     tabled = {k for p in placements for k in plane(p["tensor"])}
     sizes = {k: n for k, n in spans.items() if k not in selected and k not in excluded and k not in tabled}

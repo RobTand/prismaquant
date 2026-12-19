@@ -35709,7 +35709,7 @@ rotation (`prismaquant/exl3_encode.py:98`). Strict wire lookups require a `mul1`
 cache key (`prismaquant/pact_campaign_wire.py:1208`).
 
 PR 8c rejects every extended format in strict Stage 0 menus, including
-integer rates (`prismaquant/pact_campaign_plan.py:812`).
+integer rates (`prismaquant/pact_campaign_plan.py:793`).
 `build_physical_owner_map` binds recipes to source leaves and requires one
 owner per packed expert slice (`prismaquant/exl3_compile.py:243`).
 The compiler can omit declared groups in text mode or replace raw ring
@@ -35730,22 +35730,22 @@ missing or non-dict parents, and reject overlapping or conflicting paths.
 Stage 0 plans DeepSeek-V4.1 text sources from unbuffered shard headers
 (`prismaquant/source_read_plan.py:413`). The planner reads `text_config` and
 requires one explicit untied head across both config levels
-(`prismaquant/pact_campaign_plan.py:841`). `num_experts` and `n_routed_experts`
-must agree (`prismaquant/pact_campaign_plan.py:819`).
+(`prismaquant/pact_campaign_plan.py:823`). `num_experts` and `n_routed_experts`
+must agree (`prismaquant/pact_campaign_plan.py:800`).
 `bind_source_scales` pairs each FP8, I8 or U8 tensor with one scale plane and
 rejects missing, reused and orphan scales (`prismaquant/source_read_plan.py:198`).
 Units use logical shapes. Each unit and its scale leave the fixed bytes, and
-`source_scales` records each pair (`prismaquant/pact_campaign_plan.py:941`).
+`source_scales` records each pair (`prismaquant/pact_campaign_plan.py:923`).
 Routed units keep the checkpoint `w1`, `w3` and `w2` keys. `exl3_spec` maps
-them to gate, up and down (`prismaquant/pact_campaign_plan.py:901`).
+them to gate, up and down (`prismaquant/pact_campaign_plan.py:883`).
 A profile can declare `linear_leaves` in addition to `proj` leaves. With a
 declared list, any undeclared 2D body matrix stops the plan
-(`prismaquant/pact_campaign_plan.py:928`). DeepSeek-V4.1 declares its attention
+(`prismaquant/pact_campaign_plan.py:910`). DeepSeek-V4.1 declares its attention
 and shared-expert leaves (`prismaquant/model_profiles/specs/deepseek_v41.json:46`).
 The optional `excluded_components` spec key removes declared vision and MTP
 tensors from fixed bytes and from `total_unique_params`, refuses overlap with
 `fixed_bf16`, and lists them in `excluded_source_bytes`
-(`prismaquant/pact_campaign_plan.py:1017`). Plans without scales or this key
+(`prismaquant/pact_campaign_plan.py:1004`). Plans without scales or this key
 keep their bytes.
 
 The compiler takes this plan with no new wire field. `build_physical_owner_map`
@@ -35815,24 +35815,37 @@ optional SHA-256 pins on catalog and payload reads. The stock decoder
 declares no extended capabilities. Serving stays disabled.
 
 Stage 0 accepts three opt-in placement keys for EXL3. `partition` gives each
-decoder layer to one stage and the output head to exactly one stage
-(`prismaquant/pact_campaign_plan.py:757`). A stage owns the fixed tensors of
-its layers. Each other fixed tensor needs one stage claim in a `fixed` list,
-and the claim takes its scale too. Each unit gets the `rank` of its stage
-(`prismaquant/pact_campaign_plan.py:998`). `table_placements` binds a header
-tensor and its scale to one `raw`, `embedding` or `ngram` table, and removes
-both from the fixed bytes (`prismaquant/pact_campaign_plan.py:981`). A
-`resident` table names its owner ranks. A `remote_rdma` table adds wire bytes
-only. A `host_pinned` table also adds wire bytes only, and it requires
-`unified_memory=false` because host spill frees no device memory on unified
-memory (`prismaquant/exl3_spec.py:1015`). The plan records the base
-`fixed_wire`, the base `fixed_resident` of each rank and the tables. The
-topology records the totals from `exl3_fixed_bytes`
-(`prismaquant/exl3_spec.py:1030`). `validate_exl3_assignment` charges the
+decoder layer to one stage. When the head has a menu, `partition` also gives
+the output head to exactly one stage (`prismaquant/exl3_spec.py:1000`). A stage
+owns the fixed tensors of its layers. Each other fixed tensor needs one stage
+claim in a `fixed` list, and the claim takes its scale too. Each unit gets the
+`rank` of its stage (`prismaquant/pact_campaign_plan.py:985`).
+`table_placements` binds a header tensor and its scale to one `raw`,
+`embedding` or `ngram` table, and removes both from the fixed bytes
+(`prismaquant/pact_campaign_plan.py:968`). An `ngram` table must be a
+profile-declared lookup table. An `embedding` table must be the profile input
+embedding with the model vocabulary and width, in BF16 or F16 with no scale. A
+`raw` table can be either. A table tensor or its scale cannot be a selected,
+excluded or `fixed_bf16` tensor (`prismaquant/pact_campaign_plan.py:953`,
+`prismaquant/pact_campaign_plan.py:965`). A `resident` table names its owner
+ranks. A `remote_rdma` table adds wire bytes only. A `host_pinned` table also
+adds wire bytes only, and it requires `unified_memory=false` because host spill
+frees no device memory on unified memory (`prismaquant/exl3_spec.py:1044`). The
+plan records the base `fixed_wire`, the base `fixed_resident` of each rank and
+the tables. The topology records the totals from `exl3_fixed_bytes`, which
+refuses a repeated table tensor and a total of 2^63 bytes or more
+(`prismaquant/exl3_spec.py:1059`). `validate_exl3_assignment` charges the
 resident bytes of a unit only to its `rank` or `ranks`, and splits a row or
-column unit across several owners (`prismaquant/pact_v2_binder.py:287`). A unit
-without owners keeps every rank. Plans without these keys keep their bytes,
-and `tensor_parallel` stays 1.
+column unit across several owners. All units of one expert stack must have the
+same owners (`prismaquant/pact_v2_binder.py:282`). A unit without owners keeps
+every rank. Pricing keeps `partition` in `schedule.json`. Pricing and binding
+both require each unit `rank` to be the stage of its layer, or the head stage
+for the head (`prismaquant/exl3_spec.py:1018`). Binding refuses tables or a
+memory model outside `fixed`, and requires the top-level totals to equal the
+prices of `fixed` (`prismaquant/pact_v2_binder.py:647`). The scope digest of a
+placed, partitioned or multi-rank schedule includes `fixed` and `partition`
+(`prismaquant/pact_v2_binder.py:698`).
+Plans without these keys keep their bytes, and `tensor_parallel` stays 1.
 
 Three artifact containers, one allocator (a fourth, the Gridbook codebook lane,
 was retired 2026-09-02 — §9.2). `EXPORT_CONTAINER` picks the lane (§3.3) and
