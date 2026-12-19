@@ -32,10 +32,12 @@ import torch
 import torch.nn as nn
 
 from .fp8_block_decode import (
-    FLOAT8_DTYPES,
+    FLOAT8_DTYPES, SAFETENSORS_DTYPE_TO_TORCH as _SAFETENSORS_DTYPE_TO_TORCH,
+    authenticate_source_weight,
     check_fp8_scale_grid as _check_fp8_scale_grid,
     dequant_fp8_block_weight as _dequant_fp8_block_weight,
     dequant_mxfp4_block_weight, multiply_full_blocks, weight_block_size,
+    source_plane_header as _source_plane_header,
 )
 from .io_spans import mem_available_bytes
 from .mxfp4_widen import mxfp4_pair_table
@@ -259,16 +261,6 @@ def _build_weight_map(model_path: str, *,
         raw, model_path,
         live_name if live_name is not None else
         (lambda ck: profile.checkpoint_to_live_name(ck, multimodal=multimodal)))
-
-
-_SAFETENSORS_DTYPE_TO_TORCH = {
-    "BF16": torch.bfloat16,
-    "F16": torch.float16,
-    "F32": torch.float32,
-    "F64": torch.float64,
-    "F8_E4M3": torch.float8_e4m3fn,
-    "F8_E5M2": torch.float8_e5m2,
-}
 
 
 def _build_source_dtype_map(
@@ -595,12 +587,17 @@ def _build_fp8_scale_inv_map(model_path: str, *,
     return Fp8ScaleInvMap(explicit, block, packed, config=cfg)
 
 
-_SOURCE_DTYPES = {value: name for name, value in _SAFETENSORS_DTYPE_TO_TORCH.items()}
-_SOURCE_DTYPES.update({torch.uint8: "U8", torch.int8: "I8", torch.float8_e8m0fnu: "F8_E8M0"})
-
-
-def _source_plane_header(tensor):
-    return dict(shape=tensor.shape, dtype=_SOURCE_DTYPES.get(tensor.dtype, str(tensor.dtype)))
+def load_authenticated_source_weight(shard, key, *, digest, scale_map=None, live_name=None, device=None,
+                                     source_authentication=None):
+    """Read one checkpoint matrix and the scale plane that ``scale_map`` pairs with it, then authenticate both."""
+    scale_shard, scale_key = (scale_map or {}).get(live_name or key, (None, None))
+    planes = {}
+    for path, name in ((shard, key), (scale_shard, scale_key)):
+        if name is not None:
+            with _source_safe_open(path, framework="pt", source_authentication=source_authentication) as f:
+                planes[name] = f.get_tensor(name)
+    return authenticate_source_weight(key, planes[key], planes.get(scale_key), scale_key=scale_key, digest=digest,
+                                      config=getattr(scale_map, "config", None), device=device)
 
 
 def _check_mxfp4_packed_grid(name, weight, scale):

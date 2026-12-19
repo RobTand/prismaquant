@@ -214,6 +214,8 @@ class Exl3Cache(Exl3Reader):
             raise ValueError(f"EXL3 cache key precision {key.precision!r} differs from the encode's {encoded.precision!r}")
         if getattr(encoded, "descriptor", None) is not None and key.descriptor != encoded.descriptor:
             raise ValueError("EXL3 cache key differs from the encoded descriptor")
+        if getattr(encoded, "source_id", None) not in (None, key.source_id):
+            raise ValueError(f"EXL3 cache key source_id {key.source_id!r} differs from {encoded.source_id!r}")
         return self.put_tensors(key, encoded.tensors, meta)
 
     def put_tensors(self, key, tensors, meta=None):

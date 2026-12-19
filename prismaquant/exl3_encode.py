@@ -20,6 +20,7 @@ from .exl3_spec import (CODEBOOK, EXTENDED_FORMAT, EXT_TRELLIS_SUFFIX, FP16_MAX,
 
 _NO_SWAP = threading.Lock()
 FACTOR_KEY = "_pq_exl3_factor"
+SOURCE_KEY = "_pq_exl3_source_id"
 _DEFAULT_SIGMA_REG = 0.025
 _DEFAULT_INPUT_ROTATION = ("hadamard", 128, True)
 _OPTIONAL_ARGS = frozenset({"seed", "sigma_reg", "sigma_reg_out", "out_sensitivity", "scaled_hessian", "key",
@@ -46,6 +47,7 @@ class EncodedLinear:
     period16_mask: int | None = None
     rotation: dict | None = None
     descriptor: ExtendedEncodeDescriptor | None = None
+    source_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -62,6 +64,8 @@ class _Linear:
     live_in: object
     live_out: object
     descriptor: ExtendedEncodeDescriptor
+    source_id: str | None
+    h_source: str | None
 
 
 def precision_mode():
@@ -144,6 +148,30 @@ def _check_finalized_h(h_data, factor):
         raise ValueError("finalized unscaled Hessian is missing factor L")
 
 
+def _source_weight(weight, source_id, hessian_source_id):
+    """Unwrap an authenticated source. A Hessian with a stamped source serves only that source."""
+    import torch
+
+    if not isinstance(weight, torch.Tensor):
+        tensor, sid = getattr(weight, "weight", None), getattr(weight, "source_id", None)
+        if (getattr(weight, "authenticated", None) is not True or not isinstance(tensor, torch.Tensor)
+                or type(sid) is not str or tuple(getattr(weight, "logical_shape", ())) != tuple(tensor.shape)):
+            raise ValueError("EXL3 encode needs a weight tensor or an authenticated source weight")
+        if source_id not in (None, sid):
+            raise ValueError("EXL3 source_id differs from the authenticated source")
+        weight, source_id = tensor, sid
+    if any(s is not None and (type(s) is not str or not s) for s in (source_id, hessian_source_id)):
+        raise ValueError("EXL3 source ids must be non-empty strings")
+    return weight, source_id, source_id if hessian_source_id is None else hessian_source_id
+
+
+def _check_source_h(h_data, h_source):
+    if SOURCE_KEY in h_data and h_data[SOURCE_KEY] != h_source:
+        raise ValueError(f"EXL3 Hessian source {h_data[SOURCE_KEY]!r} differs from {h_source!r}")
+    if h_data.get("finalized") and h_source is not None and SOURCE_KEY not in h_data:
+        raise ValueError(f"finalized Hessian is missing verified {SOURCE_KEY} metadata")
+
+
 def _finite_side(value, ndim, sides, name):
     import torch
 
@@ -160,7 +188,7 @@ def _check_backend_descriptor(backend, desc):
 def _prepare_linear(weight, H_data, rate=None, devices=None, *, bias=None, refit_scales=True, apply_out_scales=None,
                     out_hessian_diag=None, H_out=None, codebook=CODEBOOK, allow_mutate_h=False, clones=None,
                     keep_alive=None, precision, descriptor=None, quant_format=None, period16_mask=None, ka=None,
-                    rotation=None, scale_dtype=None, allow_bf16=False, **extra):
+                    rotation=None, scale_dtype=None, allow_bf16=False, source_id=None, hessian_source_id=None, **extra):
     import torch
     import torch.nn.functional as F
 
@@ -185,9 +213,12 @@ def _prepare_linear(weight, H_data, rate=None, devices=None, *, bias=None, refit
         raise ValueError("EXL3 H_data needs a tensor H")
     resolved_devices = [_normalize_device(d) for d in devices]
     primary = resolved_devices[0]
-    if (not isinstance(weight, torch.Tensor) or weight.ndim != 2 or not weight.is_floating_point()
+    weight, source_id, h_source = _source_weight(weight, source_id, hessian_source_id)
+    if (not isinstance(weight, torch.Tensor) or weight.ndim != 2
+            or weight.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
             or not weight.isfinite().all()):
-        raise ValueError("EXL3 encode needs a finite floating nn.Linear weight (out_features, in_features)")
+        raise ValueError("EXL3 encode needs a finite FP16, BF16, FP32 or FP64 nn.Linear weight "
+                         "(out_features, in_features). Decode FP8 and packed sources with their scale planes first.")
     out_features, in_features = weight.shape
     layout = trellis_linear_bytes(in_features, out_features, descriptor.tile_words, has_bias=bias is not None)
     args = dict(extra, K=descriptor.rate, devices=[str(d) for d in resolved_devices], mul1=True,
@@ -196,6 +227,7 @@ def _prepare_linear(weight, H_data, rate=None, devices=None, *, bias=None, refit
         args["descriptor"] = descriptor
     factor = _factor_key(args, precision, descriptor)
     _check_finalized_h(H_data, factor)
+    _check_source_h(H_data, h_source)
     if out_hessian_diag is not None:
         args["out_hessian_diag"] = _finite_side(out_hessian_diag, 1, (out_features, layout.out_pad), "out_hessian_diag")
     if H_out is not None:
@@ -222,7 +254,8 @@ def _prepare_linear(weight, H_data, rate=None, devices=None, *, bias=None, refit
             if keep_alive is not None:
                 keep_alive.append(H_data)
     _pad_and_stage_h(h_data, in_features, layout.in_pad, primary)
-    return _Linear(dense, h_data, args, layout, bias, in_features, out_features, primary, factor, live_in, live_out, descriptor)
+    return _Linear(dense, h_data, args, layout, bias, in_features, out_features, primary, factor, live_in, live_out,
+                   descriptor, source_id, h_source)
 
 
 def _within_fp16(x):
@@ -297,7 +330,8 @@ def _encoded(item, out_tensors, proxy_error, weight_q, version, allow_bf16, prec
     meta = {k: args[k] for k in ("apply_out_scales", "out_scales_hessian", "g_scale", "q_fallback") if k in args}
     return EncodedLinear(tensors, proxy_error, scale_dtype, item.in_features, item.out_features, final.rate,
                          meta | {"scale_alpha": alpha}, weight_q, version, precision, quant_format=final.quant_format,
-                         ka=final.ka, period16_mask=final.period16_mask, rotation=final.rotation_dict, descriptor=final)
+                         ka=final.ka, period16_mask=final.period16_mask, rotation=final.rotation_dict, descriptor=final,
+                         source_id=item.source_id)
 
 
 def _with_no_swap(backend, no_swap, fn, *args):
@@ -319,7 +353,10 @@ def encode_linear(weight, H_data, rate=None, devices=None, *, return_weight_q=Fa
                   backend=None, **options):
     """Encode ``weight`` (nn.Linear layout ``(out_features, in_features)``) at rate ``K`` with an upstream
     Hessian capture ``H_data``. ``allow_mutate_h`` lets a caller reuse one finalized factor across rates at a
-    fixed regularization, seed, Hessian scaling, input rotation and matmul precision."""
+    fixed regularization, seed, Hessian scaling, input rotation and matmul precision. ``weight`` can be an
+    authenticated source (``fp8_block_decode.authenticate_source_weight``). Its ``source_id``, or the one the
+    caller passes, goes to ``EncodedLinear.source_id``. The Hessian is stamped with ``hessian_source_id``, or
+    else the unit's own id, and refuses any other source."""
     return encode_linear_batch([dict(options, weight=weight, H_data=H_data, rate=rate, devices=devices)],
                                return_weight_q=return_weight_q, allow_bf16=allow_bf16, no_swap=no_swap,
                                backend=backend)[0]
@@ -331,7 +368,7 @@ def encode_linear_batch(requests, *, return_weight_q=False, allow_bf16=False, no
     One ``quantize_exl3_batch`` call runs when it honours every request. Otherwise each linear runs through
     ``quantize_exl3``, which alone implements ``H_out``, ``no_pack`` and ``return_weight_q``."""
     backend, version = _load_quantize_backend(backend)
-    clones, keep_alive, factors, owners, mode = {}, [], {}, {}, precision_mode()
+    clones, keep_alive, factors, owners, sources, mode = {}, [], {}, {}, {}, precision_mode()
     items = [_prepare_linear(clones=clones, keep_alive=keep_alive, precision=mode, allow_bf16=allow_bf16, **request)
              for request in requests]
     if not items:
@@ -343,6 +380,8 @@ def encode_linear_batch(requests, *, return_weight_q=False, allow_bf16=False, no
             raise ValueError(f"linears that share a Hessian must share {_FACTOR_ARGS}, input rotation and matmul precision")
         if owners.setdefault(hid, item.device) != item.device:
             raise ValueError("linears that share a Hessian must target the same primary device")
+        if sources.setdefault(hid, item.h_source) != item.h_source:
+            raise ValueError("linears that share a Hessian must share its hessian_source_id")
     no_swap = resolve_no_swap([d for item in items for d in item.args["devices"]], no_swap)
     first = items[0]
     shared = all(item.h_data is first.h_data for item in items)
@@ -373,6 +412,8 @@ def encode_linear_batch(requests, *, return_weight_q=False, allow_bf16=False, no
                 backend.finalize_capture_H(item.h_data, item.args, False)
                 if item.h_data.get("finalized"):
                     item.h_data[FACTOR_KEY] = item.factor
+                    if item.h_source is not None:
+                        item.h_data[SOURCE_KEY] = item.h_source
             _check_finalized_h(item.h_data, item.factor)
         if use_batch:
             results = backend.quantize_exl3_batch([i.weight for i in items], [i.h_data for i in items],

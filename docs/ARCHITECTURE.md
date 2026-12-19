@@ -35691,7 +35691,7 @@ PR 8 adds 4.5, 5.5 and 6.5 bits per weight to the extended profile.
 `prismaquant/exl3_spec.py:432` requires `exl3_ext` for these rates, custom
 period-16 masks, custom rotations and BF16 scales. The descriptor binds the
 mask, rotation and scale type to the cache key and the release. The encoder
-checks backend support before it factors the Hessian (`prismaquant/exl3_encode.py:156`).
+checks backend support before it factors the Hessian (`prismaquant/exl3_encode.py:184`).
 PACT prices `EXL3_EXT` separately from `EXL3_MUL1` (`prismaquant/pact_v2_binder.py:260`).
 Both profiles keep the `exl3` method and `mul1` codebook. Serving stays disabled.
 
@@ -35705,7 +35705,7 @@ remain `"none"` and `False`. The `exllamav3-1.7-strict` profile requires
 uncompressed `tensor_storage` with explicit `stored_tensors` for each leaf.
 `config.json` and the index stay uncompressed. The `quantization_config` field
 in `config.json` contains only the summary. Hessian reuse requires the same input
-rotation (`prismaquant/exl3_encode.py:93`). Strict wire lookups require a `mul1`
+rotation (`prismaquant/exl3_encode.py:97`). Strict wire lookups require a `mul1`
 cache key (`prismaquant/pact_campaign_wire.py:1208`).
 
 PR 8c rejects every extended format in strict Stage 0 menus, including
@@ -35747,6 +35747,23 @@ tensors from fixed bytes and from `total_unique_params`, refuses overlap with
 `fixed_bf16`, and lists them in `excluded_source_bytes`
 (`prismaquant/pact_campaign_plan.py:947`). Plans without scales or this key
 keep their bytes.
+
+The EXL3 encoder takes a DeepSeek-V4.1 source only after it decodes the paired
+planes. `authenticate_source_map` pairs every scale plane before it decodes a
+selected matrix (`prismaquant/fp8_block_decode.py:174`). MXFP4 and block FP8
+use the streaming decode arithmetic. The decoder refuses NaN exponents, zero
+divisors and nonfinite results (`prismaquant/fp8_block_decode.py:158`). The
+source id hashes both stored planes and every descriptor field
+(`prismaquant/fp8_block_decode.py:145`). The caller supplies the digest, for
+example `tensor_digests.tensor_sha256`, so the decoder adds no import.
+`load_authenticated_source_weight` reads a checkpoint pair through the
+streaming scale map (`prismaquant/layer_streaming.py:590`). The encoder takes
+FP16, BF16, FP32 and FP64 weights only, so raw FP8 and packed planes stop
+(`prismaquant/exl3_encode.py:217`). A finalized Hessian records its source id
+and serves no other source (`prismaquant/exl3_encode.py:168`). Gate and up
+share one id from `combine_source_ids` (`prismaquant/fp8_block_decode.py:151`).
+`Exl3Cache.put_encoded` refuses a key
+whose `source_id` differs from the encode (`prismaquant/exl3_cache.py:217`).
 
 Stage 0 accepts mixed strict and extended EXL3 menus only with
 `compat_profile="extended"` and an explicit `must_understand` list.
