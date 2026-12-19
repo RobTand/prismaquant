@@ -37,14 +37,15 @@ class Scope:
     dense_layer_end: int = 0
 
 
-def plan_for(root, cfg, menus, *, packed=False, half=True):
+def plan_for(root, cfg, menus, *, packed=False, half=True, components=None):
     profile = Namespace(name="generic", pact_layer_count=lambda _: 1, body_layer_prefix=lambda: "net.layers",
                         live_to_recipe_name=lambda k: k.removeprefix("net."), is_pinned_name=lambda _: False,
                         source_passthrough_prefixes=lambda: (), linear_leaves=lambda: (),
                         packed_expert_projection_names=lambda p: ("gate_proj", "up_proj") if p == "gate_up_proj" else (p,))
     structure = Namespace(id="generic", pact=Scope(), packed_experts=Namespace(param_names=("gate_up_proj", "down_proj")),
-                          optional_components=None, file_backed_tables=None, scale_suffix=None, unpacked_expert_projection_names=())
-    spec = dict(candidate_formats=menus, q_half_bits=half)
+                          optional_components=components, file_backed_tables=None, scale_suffix=None,
+                          unpacked_expert_projection_names=())
+    spec = dict(candidate_formats=menus, q_half_bits=half) | ({"excluded_components": sorted(components)} if components else {})
     if packed:
         spec["packed_source_layout"] = "out_first_chunked"
     return planner._exl3_plan(spec, root, cfg, json.dumps(cfg).encode(), profile, structure,
@@ -82,7 +83,7 @@ class Writer:
     def compile(self, args, pool, keys, **options):
         self.args = args
         src, out = Path(args["in_dir"]), Path(args["out_dir"])
-        hidden = self.hidden | set(args.get("excluded_keys", [])) | set(args.get("replaced_ring_keys", []))
+        hidden = self.hidden.union(*(args.get(k, ()) for k in ("excluded_keys", "replaced_ring_keys", "replaced_scale_keys")))
         data = {k: t for k, t in load_file(src / self.shard).items()
                 if k not in hidden and k.removesuffix(".weight") not in keys}
         for leaf, key in keys.items():
@@ -726,3 +727,180 @@ def test_cyclic_config_override_fails_closed(tmp_path):
     source_cfg = _nested_cfg()
     with pytest.raises(ValueError, match="cyclic"):
         xc._component_exclusions(dict(mode="text", config_overrides={"loop": cyc}), {}, source_cfg, tmp_path, False)
+
+
+MX, F8, FIX = "net.layers.0.mx_proj", "net.layers.0.f8_proj", "net.layers.0.fix"
+SIDE = {"mtp": ["net.mtp."], "vision": ["net.vision."]}
+SIDE_KEYS = ["net.mtp.w.scale", "net.mtp.w.weight", "net.vision.x"]
+SIDE_TEXT = dict(mode="text", excluded_groups={group: dict(prefixes=p) for group, p in SIDE.items()})
+
+
+def fp8(rows, cols):
+    return torch.zeros(rows, cols, dtype=torch.float8_e4m3fn)
+
+
+def scaled_case(tmp_path, grid=(2, 4)):
+    """Plan a block-FP8 linear with partial 32 x 32 blocks, then add a packed MXFP4 linear and its 1 x 32 scales."""
+    root = tmp_path / "src"
+    root.mkdir()
+    cfg = dict(architectures=[], quantization_config=dict(weight_block_size=[32, 32]))
+    (root / CONFIG).write_text(json.dumps(cfg))
+    data = {F8 + ".weight": fp8(48, 100), F8 + ".scale": torch.ones(2, 4), FIX + ".weight": fp8(8, 32),
+            FIX + ".scale": torch.ones(1, 1), EMBED: torch.ones(5, 128, dtype=torch.bfloat16),
+            "net.mtp.w.weight": fp8(32, 32), "net.mtp.w.scale": torch.ones(1, 1), "net.vision.x": torch.ones(4)}
+    save_file(data, root / MODEL)
+    plan = plan_for(root, cfg, dict(dense=STRICT), components=SIDE)
+    save_file(data | {F8 + ".scale": torch.ones(grid), MX + ".weight": torch.zeros(128, 64, dtype=torch.uint8),
+                      MX + ".scale": torch.ones(128, 4, dtype=torch.uint8)}, root / MODEL)
+    plan["source_keys"]["layers.0.mx_proj"], plan["source_scales"]["layers.0.mx_proj"] = MX + ".weight", MX + ".scale"
+    plan["units"]["layers.0.mx_proj"] = dict(in_features=128, out_features=128)
+    return plan, xc.read_checkpoint_headers(root)[0], root
+
+
+def test_paired_scales_and_planned_exclusions_release(tmp_path):
+    plan, headers, root = scaled_case(tmp_path)
+    assert plan["source_scales"] == {"layers.0.f8_proj": F8 + ".scale", "layers.0.mx_proj": MX + ".scale"}
+    with pytest.raises(ValueError, match="differ from the plan"):
+        xc.build_physical_owner_map(plan, headers, excluded_keys=SIDE_KEYS[1:])
+    arch = xc.build_physical_owner_map(plan, headers, excluded_keys=SIDE_KEYS)
+    assert arch["paired_source_scales"] == {F8: F8 + ".scale", MX: MX + ".scale"}
+    assert arch["excluded_source_keys"] == SIDE_KEYS and arch["copied_source_keys"] == [EMBED, FIX + ".scale", FIX + ".weight"]
+    case = inputs(root, arch, {F8: 2, MX: 2})
+    for selection in (None, text(prefixes=["net.mtp."]), text(keys=SIDE_KEYS[1:])):
+        refuses(case, "exactly the plan", component_selection=selection)
+    refuses(case, "strict EXL3 compile refuses", component_selection=SIDE_TEXT, strict_only=True)
+    receipt = xc.compile_checkpoint(**case, component_selection=SIDE_TEXT)
+    assert receipt["compat_profile"] == wire.COMPAT_EXTENDED and receipt["strict_violations"] == [FIX + ".weight: F8_E4M3"]
+    assert receipt["paired_source_scales"] == dict(count=2, bytes=32 + 512)
+    assert case["backend"].args["replaced_scale_keys"] == [F8 + ".scale", MX + ".scale"]
+    tensors = load_file(case["output_dir"] / MODEL)
+    assert {MX + ".trellis", FIX + ".scale", EMBED} <= tensors.keys()
+    assert tensors.keys().isdisjoint([F8 + ".scale", F8 + ".weight", MX + ".scale", MX + ".weight", *SIDE_KEYS])
+
+
+@pytest.mark.parametrize("edit,match", [
+    (lambda p, h: p["source_scales"].pop("layers.0.mx_proj"), "direct source"),
+    (lambda p, h: p["source_scales"].update({"layers.0.mx_proj": FIX + ".scale"}), "direct source"),
+    (lambda p, h: p["source_scales"].update({"layers.0.mx_proj": F8 + ".scale"}), "source_scales"),
+    (lambda p, h: p["source_scales"].update({"layers.0.mx_proj": "missing"}), "source_scales"),
+    (lambda p, h: p["source_scales"].update({"layers.0.f8_proj": EMBED}), "direct source"),
+    (lambda p, h: p["source_scales"].update({"layers.0.f8_proj": "net.mtp.w.scale"}), "source_scales"),
+    (lambda p, h: h[MODEL]["tensors"].update({MX + ".scale_inv": h[MODEL]["tensors"][EMBED]}), "unclaimed source"),
+    (lambda p, h: p["excluded_source_bytes"].pop("net.mtp.w.scale"), "partial component exclusion"),
+    (lambda p, h: p["excluded_source_bytes"].pop("net.mtp.w.weight"), "partial component exclusion"),
+    (lambda p, h: p["excluded_source_bytes"].update({"net.vision.x": 9}), "excluded_source_bytes"),
+])
+def test_owner_map_refuses_unpaired_or_split_sources(tmp_path, edit, match):
+    plan, headers, _ = scaled_case(tmp_path)
+    edit(plan, headers)
+    with pytest.raises(ValueError, match=match):
+        xc.build_physical_owner_map(plan, headers)
+
+
+def test_compile_refuses_unclaimed_or_stale_scales(tmp_path):
+    plan, headers, root = scaled_case(tmp_path)
+    arch = xc.build_physical_owner_map(plan, headers)
+    case = inputs(root, arch, {F8: 2, MX: 2}) | dict(component_selection=SIDE_TEXT)
+    refuses(case, "different tensor set", RuntimeError, backend=Writer(leak=F8 + ".scale"))
+    refuses(case, "must be allocated", allocation={F8: case["allocation"][F8]})
+    refuses(case, "reused paired", arch_info=dict(arch, paired_source_scales={F8: F8 + ".scale", MX: F8 + ".scale"}))
+    refuses(case, "paired source scale", arch_info=dict(arch, paired_source_scales={MX: F8 + ".scale"}))
+    refuses(case, "unclaimed source tensor net.layers.0.mx_proj.scale",
+            arch_info=dict(arch, paired_source_scales={F8: F8 + ".scale"}))
+
+
+def test_compile_refuses_transposed_fp8_grid(tmp_path):
+    plan, headers, root = scaled_case(tmp_path, grid=(4, 2))
+    refuses(inputs(root, xc.build_physical_owner_map(plan, headers), {F8: 2, MX: 2}), "paired source scale",
+            component_selection=SIDE_TEXT)
+
+
+def test_routed_mxfp4_pairs_release_strict(tmp_path):
+    cfg = dict(architectures=[], tie_word_embeddings=False, vocab_size=128, hidden_size=128, num_experts=2,
+               moe_intermediate_size=128, expert_dtype="fp4")
+    experts = [f"{STACK}.{e}.{p}_proj" for e in (0, 1) for p in ("gate", "up", "down")]
+    data = {k: torch.zeros(128, 128, dtype=torch.bfloat16) for k in (LINEAR + ".weight", "lm_head.weight", EMBED)}
+    for leaf in experts:
+        data |= {leaf + ".weight": torch.zeros(128, 64, dtype=torch.int8 if ".1." in leaf else torch.uint8),
+                 leaf + ".scale": torch.ones(128, 4, dtype=torch.uint8)}
+    save_file(data, tmp_path / MODEL)
+    (tmp_path / CONFIG).write_text(json.dumps(cfg))
+    plan = plan_for(tmp_path, cfg, dict(dense=STRICT, routed_moe=STRICT, lm_head=STRICT))
+    arch = xc.build_physical_owner_map(plan, xc.read_checkpoint_headers(tmp_path)[0])
+    assert arch["paired_source_scales"] == {leaf: leaf + ".scale" for leaf in experts}
+    case = inputs(tmp_path, arch, dict.fromkeys(arch["leaf_to_recipe"], 2))
+    receipt = xc.compile_checkpoint(**case)
+    assert receipt["compat_profile"] == wire.COMPAT_STRICT and receipt["paired_source_scales"] == dict(count=6, bytes=3072)
+    tensors = load_file(case["output_dir"] / MODEL)
+    assert all(leaf + ".trellis" in tensors and not {leaf + ".weight", leaf + ".scale"} & tensors.keys() for leaf in experts)
+
+
+E1, E14 = "net.layers.1.engram.embed", "net.layers.14.engram.embed"
+
+
+@pytest.fixture
+def tables(tmp_path):
+    raw, leaves, sidecars = {}, {}, {E1: ("ngram_embedding-l1.safetensors", 8), E14: ("ngram_embedding-l14.safetensors", 6)}
+    for leaf, (name, rows) in sidecars.items():
+        raw |= {leaf + ".weight": torch.ones(rows, 16, dtype=torch.bfloat16), leaf + ".scale": torch.ones(rows, 1)}
+        leaves |= {leaf: dict(kind="mul1_ring", rows=rows, dim=16, sidecar=name),
+                   leaf + ".weight": dict(kind="tensor", shape=[rows, 16]), leaf + ".scale": dict(kind="tensor", shape=[rows, 1])}
+    case, specs = base_case(tmp_path, extra=raw, leaves=leaves), []
+    for leaf, (name, rows) in sidecars.items():
+        path = case["source_dir"] / name
+        save_file({f"{leaf}.shard_{n}.trellis": torch.full((min(4, rows - 4 * n), 3), n, dtype=torch.int16)
+                   for n in range(-(-rows // 4))}, path, metadata=dict(format="exl3_ngram_trellis", version="1",
+                  codebook="mul1", K="2", rows=str(rows), row_dim="16", shard_rows="4", source="raw"))
+        specs.append(dict(leaf=leaf, sidecar=name, path=path, sha256=bytes_sha256hex(path.read_bytes()), row_count=rows,
+                          replaced_keys=[leaf + ".weight", leaf + ".scale"]))
+    return case, specs
+
+
+def test_dual_ring_tables_release(tables):
+    case, specs = tables
+    out, names = case["output_dir"], [s["sidecar"] for s in specs]
+    refuses(case, "strict EXL3 compile refuses", ring_replacement=specs, strict_only=True)
+    refuses(case, "double ownership", RuntimeError, ring_replacement=specs, backend=Writer(leak=E14 + ".scale"))
+    refuses(case, "no ring_replacement", backend=object(), ring_replacement=specs[:1])
+    refuses(case, "double ownership", backend=object())
+    receipt = xc.compile_checkpoint(**case, ring_replacement=tuple(specs),
+                                    source_sha256={s["sidecar"]: s["sha256"] for s in specs})
+    assert receipt["compat_profile"] == wire.COMPAT_EXTENDED and "ring_replacement" not in receipt
+    assert [(r["leaf"], r["sidecar"], r["source_sha256"], r["replaced_keys"]) for r in receipt["ring_replacements"]] == [
+        (s["leaf"], s["sidecar"], s["sha256"], sorted(s["replaced_keys"])) for s in specs]
+    index = json.loads((out / xc.INDEX).read_bytes())
+    assert set(index["weight_map"].values()) == {MODEL} and not any(".engram." in k for k in index["weight_map"])
+    headers, markers, _, _ = xc.read_checkpoint_headers(out)
+    for name in names:
+        assert headers[name]["__metadata__"]["source"] == ""
+        assert all(torch.equal(load_file(out / name)[k], t) for k, t in load_file(case["source_dir"] / name).items())
+    dropped = {k for s in specs for k in s["replaced_keys"]}
+    leaves = {k: v for k, v in case["arch_info"]["expected_leaves"].items() if k not in dropped}
+    arch = dict(case["arch_info"], expected_leaves=leaves, index=index)
+    violations = wire.validate_strict_exllamav3_1_7(json.loads((out / CONFIG).read_bytes()), wire.read_exl3_sidecar(out),
+                                                    headers, markers, arch)
+    assert sorted(violations) == sorted(receipt["strict_violations"]) == sorted(
+        f"{s['leaf']}: mul1_ring table in {s['sidecar']}" for s in specs)
+
+
+@pytest.mark.parametrize("edit,match", [
+    (lambda s: s.append(s[0]), "duplicate ring sidecar"),
+    (lambda s: s[1].update(sidecar=s[0]["sidecar"]), "sidecar for"),
+    (lambda s: s[1].update(sidecar="../ngram_embedding-l14.safetensors"), "sidecar for"),
+    (lambda s: s[1]["replaced_keys"].append(E1 + ".scale"), "overlapping"),
+    (lambda s: s[1].update(row_count=7), "row_count"),
+    (lambda s: flip_last_byte(s[1]["path"]), "sha256 mismatch"),
+    (lambda s: s.clear(), "invalid ring_replacement"),
+])
+def test_dual_ring_refusals(tables, edit, match):
+    case, specs = tables
+    edit(specs)
+    refuses(case, match, backend=object(), ring_replacement=specs)
+
+
+def test_ring_sidecar_names_and_e8m0_width():
+    names = (xc.SIDECAR, "ngram_embedding-l1.safetensors", "ngram_embedding-..safetensors", "ngram_embedding-a/b.safetensors")
+    assert [wire.is_ring_sidecar(n) for n in names] == [True, True, False, False]
+    shard = dict(header_len=8, data_size=12, tensors={"s": dict(dtype="F8_E8M0", shape=[3, 4], data_offsets=[0, 12])})
+    assert wire._physical({MODEL: shard}, None)[0] == {"s": ("F8_E8M0", [3, 4], 12)}
+    assert "F8_E8M0" not in wire.STRICT_DTYPES
