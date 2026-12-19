@@ -372,6 +372,17 @@ def check_sealed_selection(selection: Mapping[str, Sequence[tuple[str, str]]],
             "refusing before the first read (PQ #1095)")
 
 
+def _read_exact(handle, nbytes: int) -> bytes:
+    """Read up to ``nbytes`` from buffered or unbuffered binary streams."""
+    chunks = bytearray()
+    while len(chunks) < nbytes:
+        chunk = handle.read(nbytes - len(chunks))
+        if not chunk:
+            break
+        chunks.extend(chunk)
+    return bytes(chunks)
+
+
 def safetensors_header_length(handle, path: str, size: int) -> int:
     """Read a safetensors file's 8-byte length prefix and check it."""
     return safetensors_prefix_length(
@@ -396,9 +407,9 @@ def read_safetensors_header(path: str, *, source_reads=None, loads=json.loads) -
             return owner.read_header(path, loads=loads)
     size = os.path.getsize(path)
     if source_reads is None:
-        with open(path, "rb") as handle:
+        with open(path, "rb", buffering=0) as handle:
             length = safetensors_header_length(handle, path, size)
-            raw_header = handle.read(length)
+            raw_header = _read_exact(handle, length)
     else:
         raw = source_reads.prefix(path, nbytes=8, where="safetensors header")
         length = safetensors_header_length(io.BytesIO(raw), path, size)

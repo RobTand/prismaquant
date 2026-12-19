@@ -35727,9 +35727,10 @@ apply opt-in `config_overrides` (recording non-empty overrides in the receipt).
 Both deep-copy edited branches without mutating the source mapping, reject
 missing or non-dict parents, and reject overlapping or conflicting paths.
 
-Stage 0 plans DeepSeek-V4.1 text sources from headers only. The planner reads
-`text_config` and requires one explicit untied head across both config levels
-(`prismaquant/pact_campaign_plan.py:796`). `num_experts` and `n_routed_experts`
+Stage 0 plans DeepSeek-V4.1 text sources from unbuffered shard headers
+(`prismaquant/source_read_plan.py:410`). The planner reads `text_config` and
+requires one explicit untied head across both config levels
+(`prismaquant/pact_campaign_plan.py:807`). `num_experts` and `n_routed_experts`
 must agree (`prismaquant/pact_campaign_plan.py:798`).
 `bind_source_scales` pairs each FP8, I8 or U8 tensor with one scale plane and
 rejects missing, reused and orphan scales (`prismaquant/source_read_plan.py:196`).
@@ -35738,13 +35739,14 @@ Units use logical shapes. Each unit and its scale leave the fixed bytes, and
 Routed units keep the checkpoint `w1`, `w3` and `w2` keys. `exl3_spec` maps
 them to gate, up and down (`prismaquant/pact_campaign_plan.py:867`).
 A profile can declare `linear_leaves` in addition to `proj` leaves. With a
-declared list, an unknown body matrix stops the plan
-(`prismaquant/pact_campaign_plan.py:892`). DeepSeek-V4.1 declares its attention
+declared list, any undeclared 2D body matrix stops the plan
+(`prismaquant/pact_campaign_plan.py:894`). DeepSeek-V4.1 declares its attention
 and shared-expert leaves (`prismaquant/model_profiles/specs/deepseek_v41.json:46`).
 The optional `excluded_components` spec key removes declared vision and MTP
-tensors from fixed bytes and from `total_unique_params`. The plan lists them in
-`excluded_source_bytes` (`prismaquant/pact_campaign_plan.py:838`). Plans without
-scales or this key keep their bytes.
+tensors from fixed bytes and from `total_unique_params`, refuses overlap with
+`fixed_bf16`, and lists them in `excluded_source_bytes`
+(`prismaquant/pact_campaign_plan.py:947`). Plans without scales or this key
+keep their bytes.
 
 Stage 0 accepts mixed strict and extended EXL3 menus only with
 `compat_profile="extended"` and an explicit `must_understand` list.

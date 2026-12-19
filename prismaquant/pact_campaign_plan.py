@@ -821,10 +821,12 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
     if head:
         require(head in header and header[head]["shape"] == [text.get("vocab_size"), text.get("hidden_size")],
                 "EXL3 head differs from model dimensions")
+    cut = tuple(p for c in components for p in optional[c])
+    excluded = {k for k in header if k.startswith(cut)}
     fixed = {}
     for pattern in spec.get("fixed_bf16", ()):
         matches = {k for k in header if fnmatchcase(k, pattern)}
-        require(matches and head not in matches and not fixed.keys() & matches
+        require(matches and head not in matches and not fixed.keys() & matches and not excluded & matches
                 and all(header[k]["dtype"] == "BF16" for k in matches), f"invalid fixed_bf16 group {pattern}")
         fixed.update(dict.fromkeys(matches, "PASSTHROUGH"))
 
@@ -834,8 +836,6 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
     width, inner, experts = text.get("hidden_size"), text.get("moe_intermediate_size"), next(iter(counts), None)
     layout = spec.get("packed_source_layout")
     require("packed_source_layout" not in spec or layout == "out_first_chunked", "unsupported packed layout")
-    cut = tuple(p for c in components for p in optional[c])
-    excluded = {k for k in header if k.startswith(cut)}
     backed = {k for k in header if any(fnmatchcase(k.removesuffix(".weight"), p) for p in structure.file_backed_tables or ())}
     pairs, scales = bind_source_scales(header, config, file_backed=backed, scale_suffix=structure.scale_suffix)
     skip = scales | excluded | backed
@@ -891,7 +891,7 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
                 continue
             roster = profile.linear_leaves()
             if key != head and not (key.endswith(".weight") and ("proj" in leaf.split("_") or leaf in roster)):
-                require(not (roster and key.endswith(".weight") and len(shape) == 2), f"unrecognized EXL3 matrix {key}")
+                require(not (roster and len(shape) == 2), f"unrecognized EXL3 matrix {key}")
                 continue
             require((row["dtype"] in ("BF16", "F16") or desc) and len(shape) == 2 and min(shape) > 0
                     and name not in units and source + ".bias" not in header, f"invalid EXL3 linear {key}")

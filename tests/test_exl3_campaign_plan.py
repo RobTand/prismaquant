@@ -407,7 +407,7 @@ def test_dsv41_text_plan_binds_paired_sources(tmp_path, monkeypatch):
     assert {"layers.0.engram.embed.scale", "layers.0.engram.wkv.scale", "layers.0.ffn.gate.weight"} <= plan["fixed_source_bytes"].keys()
     assert topo["fixed_wire"] == sum(plan["fixed_source_bytes"].values()) == sum(
         b - a for k, row in header.items() if k in plan["fixed_source_bytes"] for a, b in (row["data_offsets"],))
-    assert plan["quantizable_params"] <= plan["total_unique_params"]
+    assert plan["total_unique_params"] == 146711 and plan["unquantizable_unique_params"] == 26903
     groups, roles = exl3_cohorts(plan["units"], plan["gated"])
     assert sorted(map(len, groups)) == [1] * 9 + [2, 4]
     assignment = {n: K3 if n.endswith("w2") else K2 for n in plan["expert_units"]}
@@ -422,6 +422,7 @@ def test_dsv41_text_plan_binds_paired_sources(tmp_path, monkeypatch):
     spec.pop("excluded_components")
     plan, _ = planner.campaign_plan_documents(dict(spec, **EXT), tmp_path)
     assert "excluded_source_bytes" not in plan and "mtp.0.attn.wq_a.scale" in plan["fixed_source_bytes"]
+    assert plan["total_unique_params"] == 260150 and plan["unquantizable_unique_params"] == 140342
 
 
 @pytest.mark.parametrize("text,root,pattern", [
@@ -457,6 +458,7 @@ def test_dsv41_accepts_agreeing_declarations(tmp_path):
     (lambda r: r.update({f"{ROUTED}.0.w1.scale": ("F8_E8M0", (64, 2))}), "declared MXFP4 requires packed I8/U8"),
     (lambda r: r.update({"layers.0.engram.embed.scale": ("F8_E8M0", (1, 2))}), "transposed scale grid"),
     (lambda r: r.update({"layers.0.attn.mystery.weight": ("BF16", (8, 128))}), r"unrecognized EXL3 matrix layers\.0\.attn\.mystery"),
+    (lambda r: r.update({"layers.0.attn.mystery": ("BF16", (8, 128))}), r"unrecognized EXL3 matrix layers\.0\.attn\.mystery"),
     (lambda r: r.update({"layers.0.attn.wo_b.bias": ("BF16", (128,))}), r"invalid EXL3 linear layers\.0\.attn\.wo_b\.weight"),
     (lambda r: r.update({"layers.0.attn.wo_b.weight": ("F32", (128, 64))}), "orphan source scales"),
     (lambda r: r.update({"layers.0.attn.wo_b.weight": ("F32", (128, 64))}) or r.pop("layers.0.attn.wo_b.scale"),
@@ -475,6 +477,37 @@ def test_dsv41_reused_scale_and_text_scope(tmp_path, monkeypatch):
     for value in (["audio"], ["vision", "vision"], "vision"):
         with pytest.raises(ValueError, match="invalid EXL3 excluded_components"):
             planner.campaign_plan_documents(dict(spec, excluded_components=value), tmp_path)
+    with pytest.raises(ValueError, match=r"invalid fixed_bf16 group aligner\.w1\.weight"):
+        planner.campaign_plan_documents(dict(spec, fixed_bf16=["aligner.w1.weight"]), tmp_path)
+    # Verify unbuffered header reads stop at the exact 8 + header_len kernel offset on small headers.
+    shard = tmp_path / "small.safetensors"
+    raw = json.dumps({"t": dict(dtype="BF16", shape=[64, 128], data_offsets=[0, 16384])}).encode()
+    raw += b" " * (-len(raw) % 8)
+    shard.write_bytes(len(raw).to_bytes(8, "little") + raw + bytes(16384))
+    offsets, real_open = [], open
+
+    class RawProbe:
+        def __init__(self, fh):
+            self._fh = fh
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            offsets.append(self._fh.tell())
+            self._fh.close()
+
+        def read(self, n):
+            return self._fh.read(n)
+
+    def checked_open(path, mode="r", *args, **kwargs):
+        assert mode == "rb" and kwargs.get("buffering") == 0
+        return RawProbe(real_open(path, mode, *args, **kwargs))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(source_read_plan, "open", checked_open, raising=False)
+        header, base, _size = source_read_plan.read_safetensors_header(str(shard))
+    assert base == 8 + len(raw) and "t" in header and offsets == [8 + len(raw)]
     pair = source_read_plan.source_scale_key
     monkeypatch.setattr(source_read_plan, "source_scale_key",
                         lambda key, inventory: pair("layers.0.attn.wq_a.weight" if key == "layers.0.attn.wo_a.weight" else key, inventory))
