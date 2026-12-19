@@ -978,3 +978,65 @@ def validate_strict_exllamav3_1_7(cfg, qcfg, shard_headers, marker_bytes_map, ar
         return errors
     except (KeyError, IndexError, TypeError, AttributeError, ValueError, ArithmeticError) as exc:
         raise MalformedExl3CheckpointError(str(exc)) from exc
+
+
+
+FIXED_TABLE_TIERS = ("resident", "remote_rdma", "host_pinned")
+_TABLE_FIELDS = {"raw": ({"disk_bytes"}, set()), "embedding": ({"vocab_size", "hidden_size"}, {"mode", "bits"}),
+                 "ngram": ({"rows", "dim", "bits"}, {"streamed"})}
+
+
+def exl3_owner_ranks(entry, degree, where, *, require=_wire_ok):
+    """The declared owner ranks of a unit or table, or None. Refuse bools, repeats and ranks outside the degree."""
+    require(type(degree) is int and degree > 0 and not {"rank", "ranks"} <= entry.keys(), f"{where} degree or owners")
+    if "rank" not in entry and "ranks" not in entry:
+        return None
+    ranks = [entry["rank"]] if "rank" in entry else entry["ranks"]
+    require(isinstance(ranks, (list, tuple)) and ranks and all(type(r) is int and 0 <= r < degree for r in ranks)
+            and len(set(ranks)) == len(ranks), f"{where} owner ranks")
+    return tuple(ranks)
+
+
+def _exl3_fixed_table(entry, slot, degree, unified_memory, require):
+    """Price one table as (disk bytes, local bytes, owner ranks). A legacy slot without a tier keeps all ranks."""
+    require(isinstance(entry, Mapping), f"{slot} table")
+    kind, tier = entry.get("kind", slot), entry.get("tier")
+    owners = exl3_owner_ranks(entry, degree, f"{kind} table", require=require)
+    args = {k: v for k, v in entry.items() if k not in ("kind", "tier", "rank", "ranks", "tensor")}
+    require(kind in ((slot,) if slot else _TABLE_FIELDS) and type(entry.get("tensor", "")) is str
+            and (tier in FIXED_TABLE_TIERS or tier is None and slot is not None), f"{kind} table kind or tier")
+    need, extra = _TABLE_FIELDS[kind]
+    require(need <= args.keys() <= need | extra, f"{kind} table fields")
+    if tier is None:
+        table = (exl3_embedding_bytes if kind == "embedding" else exl3_ngram_bytes)(**args)
+        return table.disk_bytes, table.resident_bytes, owners or range(degree)
+    local = tier == "resident"
+    # Host spill frees no device bytes on unified memory, so an unknown memory model refuses it.
+    require(local == (owners is not None) and (tier != "host_pinned" or unified_memory is False),
+            f"{kind} table placement {tier}")
+    if kind == "raw":
+        require(type(args["disk_bytes"]) is int and args["disk_bytes"] > 0, "raw table bytes")
+        return args["disk_bytes"], args["disk_bytes"] if local else 0, owners or ()
+    if kind == "embedding":
+        mode = "resident" if local else "streamed"
+        require(args.get("mode", mode) in (mode, "trellis"), f"embedding mode for {tier}")
+        table = exl3_embedding_bytes(**{"mode": mode, **args})
+    else:
+        require(args.get("streamed", not local) is (not local), f"ngram streaming for {tier}")
+        table = exl3_ngram_bytes(**{**args, "streamed": not local})
+    return table.disk_bytes, table.resident_bytes if local else 0, owners or ()
+
+
+def exl3_fixed_bytes(spec, *, require=_wire_ok):
+    """Total fixed wire bytes and device-resident bytes per rank. An offload tier adds wire bytes only."""
+    wire, ranks, tables = spec.get("fixed_wire", 0), spec.get("fixed_resident", [0]), spec.get("tables", [])
+    uma = spec.get("unified_memory")
+    require(isinstance(ranks, (list, tuple)) and ranks and all(type(n) is int and 0 <= n < 2**63 for n in (wire, *ranks))
+            and type(tables) is list and (type(uma) is bool or "unified_memory" not in spec), "fixed bytes")
+    resident = list(ranks)
+    for entry, slot in [*((spec[k], k) for k in ("embedding", "ngram") if k in spec), *((t, None) for t in tables)]:
+        disk, local, owners = _exl3_fixed_table(entry, slot, len(resident), uma, require)
+        wire += disk
+        for r in owners:
+            resident[r] += local
+    return wire, tuple(resident)

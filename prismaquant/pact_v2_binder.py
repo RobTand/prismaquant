@@ -5,7 +5,7 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 from fractions import Fraction
-from functools import lru_cache
+from functools import lru_cache, partial
 from itertools import chain, islice, product
 from math import ceil, lcm, prod
 from pathlib import Path
@@ -261,7 +261,8 @@ def validate_exl3_assignment(assignment, units, roles, gated, degree, *, compat_
                              must_understand=(), max_buckets_per_layer=None):
     exl3_spec.resolve_cohort_capabilities(compat_profile, must_understand)
     tokens = frozenset(must_understand)
-    wire = resident = 0
+    coverage.require(type(degree) is int and degree > 0, "invalid EXL3 degree")
+    wire, resident = 0, [0] * degree
     projections = {}
     for name, fmt in assignment.items():
         unit = units[name]
@@ -282,28 +283,27 @@ def validate_exl3_assignment(assignment, units, roles, gated, degree, *, compat_
         i, o = unit["in_features"], unit["out_features"]
         axis = unit.get("tp_axis", "replicated")
         coverage.require(axis in ("row", "column", "replicated"), f"{name}: invalid EXL3 geometry")
+        # A unit without owners keeps every rank. One owner holds a whole stage unit; several split or replicate it.
+        owners = exl3_spec.exl3_owner_ranks(unit, degree, name, require=_exl3_require)
+        coverage.require(owners is None or len(owners) > 1 or axis == "replicated", f"{name}: a single-owner unit must be replicated")
+        ranks = owners or range(degree)
         layout = price(i, o, **fields)
         wire += layout.disk_bytes
-        if degree > 1 and axis != "replicated":
-            coverage.require((i if axis == "row" else o) % degree == 0, f"{name}: uneven EXL3 partition")
-            layout = price(i // degree if axis == "row" else i, o // degree if axis == "column" else o, **fields)
-        resident += layout.resident_bytes
+        if (n := len(ranks)) > 1 and axis != "replicated":
+            coverage.require((i if axis == "row" else o) % n == 0, f"{name}: uneven EXL3 partition")
+            layout = price(i // n if axis == "row" else i, o // n if axis == "column" else o, **fields)
+        for r in ranks:
+            resident[r] += layout.resident_bytes
     exl3_spec.validate_moe_projection_cohorts(projections, gated=gated, compat_profile=compat_profile,
                                              must_understand=must_understand, max_buckets_per_layer=max_buckets_per_layer)
-    return wire, (resident,) * degree
+    return wire, tuple(resident)
 
 
-def exl3_fixed_bytes(spec):
-    wire = coverage.integer(spec.get("fixed_wire", 0), where="fixed_wire", minimum=0)
-    ranks = spec.get("fixed_resident", [0])
-    coverage.require(isinstance(ranks, (list, tuple)) and ranks, "invalid EXL3 fixed_resident")
-    resident = tuple(coverage.integer(n, where="fixed_resident", minimum=0) for n in ranks)
-    for name, price in (("embedding", exl3_spec.exl3_embedding_bytes), ("ngram", exl3_spec.exl3_ngram_bytes)):
-        if name in spec:
-            table = price(**spec[name])
-            wire += table.disk_bytes
-            resident = tuple(n + table.resident_bytes for n in resident)
-    return wire, resident
+def _exl3_require(ok, where):
+    coverage.require(ok, f"invalid EXL3 {where}")
+
+
+exl3_fixed_bytes = partial(exl3_spec.exl3_fixed_bytes, require=_exl3_require)
 
 
 class _Inventory:
@@ -686,10 +686,10 @@ def _bind_exl3(schedule, caps, workload):
 
     blocks = tuple(tuple(map(price, menu)) for menu in menus)
     edges = tuple(EdgeFactor(p, str(i), i, i + 1, {}, True) for p in range(len(phases)) for i in range(len(blocks) - 1))
-    scope = units
-    if compat_profile != EXL3_COMPAT_STRICT or must_understand or max_buckets is not None:
+    scope, placed = units, {k: schedule["fixed"][k] for k in ("tables", "unified_memory") if k in schedule["fixed"]}
+    if compat_profile != EXL3_COMPAT_STRICT or must_understand or max_buckets is not None or placed:
         scope = dict(units=units, compat_profile=compat_profile, must_understand=sorted(set(must_understand)),
-                     max_buckets_per_layer=max_buckets)
+                     max_buckets_per_layer=max_buckets, **placed)
     plan = PricedExecutionPlan(blocks, edges, frozenset(), {}, {frozenset(): (0,) * len(phases)}, wire, resident,
                                PlacementRule((0,) * len(resident)), weights, DIRECT_ASCII_STRICT.sha256(scope))
     problem = PactV2Problem(plan, _bind_resource_caps(plan, caps, times[0]), loss_scale, scale)

@@ -267,7 +267,7 @@ def assemble_exl3_prices(spec, base, output):
                 if half or type(rate) is int:
                     costs[name][fmt] = row
     require(costs.keys() == units.keys() and costs, "incomplete EXL3 B2 unit roster")
-    fixed = {k: spec[k] for k in ("fixed_wire", "fixed_resident", "embedding", "ngram") if k in spec}
+    fixed = {k: spec[k] for k in ("fixed_wire", "fixed_resident", "embedding", "ngram", "tables", "unified_memory") if k in spec}
     wire, resident = exl3_fixed_bytes(fixed)
     gated = spec.get("gated", True)
     blocks = exl3_block_options(units, costs, gated=gated, degree=len(resident), phase_ms=spec.get("phase_ms", {"capacity": 0}),
