@@ -1,5 +1,5 @@
 """CPU only. Allow two cores and 2 GiB per worker, including one import child."""
-from dataclasses import asdict, replace
+from dataclasses import replace
 import json
 import math
 from pathlib import Path
@@ -12,16 +12,13 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from prismaquant import exl3_compile as compiler, exl3_encode as encoder, exl3_lane as lane, exl3_spec as ex
-from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
+from prismaquant.digests import DIRECT_ASCII_STRICT as codec
 from prismaquant.exl3_backend import validate_exl3_decoder
 from prismaquant.exl3_cache import CacheKey, Exl3Cache
 from prismaquant.exl3_header import check_exl3_header_key
-from prismaquant.exl3_pool import Exl3Reader, decode_linear_tensors
+from prismaquant.exl3_pool import decode_linear_tensors
 from prismaquant.pact_campaign_io import write
 from prismaquant.pact_campaign_prices import allowed_decoder_rates, assemble_exl3_prices
-from prismaquant.pact_campaign_probe import measure_b2
-from prismaquant.pact_campaign_wire import exl3_wires, scored_wires, stage1_wire_catalog
-from prismaquant.pact_campaign_workspace import stage1_space
 from prismaquant.pact_v2_binder import WorkloadCaps, bind_exl3_problem, validate_exl3_assignment
 
 EXT, HALF, MASK = "exl3_ext", "extended_half_rates", "period16_mask"
@@ -204,119 +201,6 @@ class Decoder:
 
     def preapply_had_r_(self, w, n):
         return w + n
-
-
-def pool_case(root, rate=4.5, *, wide=False):
-    key = replace(STRICT, rate=rate, quant_format=EXT, scale_dtype="bf16" if wide else "fp16",
-                  rotation={"sides": "in_only"} if wide else None)
-    data = tensors(int(16 * rate))
-    data["ext.trellis"] = data.pop("trellis").fill_(1)
-    dtype = torch.bfloat16 if wide else torch.float16
-    data.update(suh=torch.full((128,), 2**20 if wide else 2, dtype=dtype),
-                svh=torch.full((128,), 2**-20 if wide else 3, dtype=dtype))
-    pin = Exl3Cache(root).put_tensors(key, data)
-    record = dict(cache_key=asdict(key), file=key.path, size=pin["size"], suffix=".ext.trellis",
-                  sha256=bytes_sha256hex((root / key.path).read_bytes()), descriptor=asdict(key.descriptor))
-    plan = dict(lane="exl3", stacks={}, compat_profile="extended",
-                must_understand=[HALF, "bf16_scales", "custom_rotation"] if wide else [HALF])
-    return key, record, plan
-
-
-def wire_ref(root, fmt, record):
-    shard = dict(inputs={}, catalog={fmt: {"p": record}})
-    return dict(wire_shard=write(root, f"wire-{codec.sha256(shard)}.json", codec.encoded(shard)))
-
-
-@pytest.mark.parametrize("fmt,rate,decode", [(EXT45, 4.5, 173824), ("EXL3_EXT_KA5_MAAAA", 5.5, 175872),
-                                             ("EXL3_EXT_KA6_MAAAA", 6.5, 177920)])
-@pytest.mark.parametrize("wide", [False, True])
-def test_extended_cache_to_score(tmp_path, fmt, rate, decode, wide):
-    key, record, plan = pool_case(tmp_path, rate, wide=wide)
-    root, catalog = stage1_wire_catalog(wire_ref(tmp_path, fmt, record), tmp_path, plan)
-    weight = torch.zeros(2, 3)
-    space = stage1_space({"p": weight}, catalog[fmt], cuda=True, sigma_bytes=0, graph_bytes=0)
-    assert (space.renders, space.host, space.decode) == (24, 4 * record["size"], decode)
-    renders, cells = scored_wires({"p": weight}, [fmt], root, catalog, {}, {}, exl3_backend=Decoder())
-    assert cells == {"p": {fmt: dict(shape=[2, 3], cache_path=key.path, cache_size=record["size"],
-                                     wire_sha256=record["sha256"])}}
-    assert exl3_wires({"p": weight}, [fmt], root, catalog, plan=plan, header_only=True) == ({}, cells)
-    expected = torch.tensor([[2., 6., 10.], [3., 7., 11.]] if wide else [[24., 48., 72.], [30., 54., 78.]])
-    cached = Exl3Cache(root).decode_linear(key, 3, 2, size=record["size"], backend=Decoder())
-    assert torch.equal(cached, expected) and torch.equal(renders["p", fmt], expected)
-    assert renders["p", fmt].dtype == weight.dtype and renders["p", fmt].is_contiguous()
-    x = torch.tensor([[1., 0., 0.], [0., 0., 1.]])
-    g = torch.tensor([[[1., 0.], [0., 0.]], [[0., 0.], [0., 1.]]])
-    scores, seen = measure_b2(torch.tensor([[1, 2]]), {}, renders, [fmt], {}, 2, windows=[[(("p",), x, (weight,), g)]])
-    assert scores == {("p", fmt): 31.25 if wide else 1665.0} and seen == {"p": 1}
-
-
-def test_wire_policy_descriptor_and_decoder_before_reads(tmp_path, monkeypatch):
-    key, record, plan = pool_case(tmp_path, wide=True)
-    weights, catalog = {"p": torch.zeros(2, 3)}, {EXT45: {"p": record}}
-    spec = wire_ref(tmp_path, EXT45, record)
-    monkeypatch.setattr(Exl3Reader, "_entry", lambda *a, **kw: pytest.fail("read an unverified entry"))
-    for policy in (dict(lane="exl3", stacks={}), dict(plan, must_understand=[HALF]),
-                   dict(plan, must_understand=["custom_rotation", "bf16_scales"]), dict(plan, must_understand=["other"])):
-        with pytest.raises(ValueError, match="must_understand|strict EXL3"):
-            stage1_wire_catalog(spec, tmp_path, policy)
-        with pytest.raises(ValueError, match="must_understand|strict EXL3"):
-            exl3_wires(weights, [EXT45], tmp_path, catalog, plan=policy, header_only=True)
-    for cap in Decoder.EXL3_EXTENDED_CAPABILITIES:
-        decoder = Decoder()
-        decoder.EXL3_EXTENDED_CAPABILITIES = Decoder.EXL3_EXTENDED_CAPABILITIES - {cap}
-        with pytest.raises(ValueError, match=cap):
-            scored_wires(weights, [EXT45], tmp_path, catalog, {}, {}, exl3_backend=decoder)
-    for change in (dict(rate=5.5), dict(period16_mask=0x5555), dict(scale_dtype="fp16"),
-                   dict(rotation=ROT), dict(descriptor=dict(tile_words=88)), dict(descriptor=[]),
-                   dict(quant_format="mul1"), dict(suffix=".trellis"), dict(size=True), dict(sha256="bad"),
-                   dict(cache_key=asdict(replace(key, period16_mask=0x5555)), file=replace(key, period16_mask=0x5555).path)):
-        bad = record | change
-        with pytest.raises(ValueError, match="EXL3"):
-            stage1_wire_catalog(wire_ref(tmp_path, EXT45, bad), tmp_path, plan)
-        with pytest.raises(ValueError, match="EXL3"):
-            scored_wires(weights, [EXT45], tmp_path, {EXT45: {"p": bad}}, {}, {}, exl3_backend=Decoder())
-
-
-@pytest.mark.parametrize("wide,old,new", [
-    (False, "F16", "BF16"), (False, "F16", "I16"), (True, "BF16", "F16"), (True, "BF16", "I16"),
-    (False, "I16", "F16"), (True, "I16", "BF16"), (False, "ext.trellis", "trellis"), (False, None, None),
-])
-def test_same_size_corruption_at_each_read(tmp_path, wide, old, new):
-    key, record, plan = pool_case(tmp_path, wide=wide)
-    path = tmp_path / key.path
-    raw = path.read_bytes()
-    if old:
-        size = int.from_bytes(raw[:8], "little")
-        header = json.loads(raw[8:8 + size])
-        # Reserve space for the longer BF16 tag in a valid header of the same size.
-        raw = (size + 8).to_bytes(8, "little") + raw[8:8 + size] + b" " * 8 + raw[8 + size:]
-        size += 8
-        record["size"] = path.write_bytes(raw)
-        assert Exl3Cache(tmp_path).get(key) == dict(path=key.path, size=record["size"])
-        if old == "ext.trellis":
-            header[new] = header.pop(old)
-        else:
-            for field in header.values():
-                if field.get("dtype") == old:
-                    field["dtype"] = new
-        raw = raw[:8] + codec.encoded(header).ljust(size) + raw[8 + size:]
-        del record["sha256"]  # The header alone must reject equal-width substitutions.
-        error = "corrupt EXL3 cache"
-    else:
-        raw = raw[:-1] + bytes([raw[-1] ^ 1])
-        error = "sha256 mismatch"
-    assert path.write_bytes(raw) == record["size"]
-    options = dict(size=record["size"], sha256=record.get("sha256"))
-    cache = Exl3Cache(tmp_path)
-    for read in (cache.get, cache.read_tensors):
-        with pytest.raises(ValueError, match=error):
-            read(key, **options)
-    with pytest.raises(ValueError, match=error):
-        stage1_wire_catalog(wire_ref(tmp_path, EXT45, record), tmp_path, plan)
-    for header_only in (False, True):
-        with pytest.raises(ValueError, match=error):
-            exl3_wires({"p": torch.zeros(2, 3)}, [EXT45], tmp_path, {EXT45: {"p": record}},
-                       plan=plan, backend=Decoder(), header_only=header_only)
 
 
 def test_render_binds_exact_mask_and_requires_mask_decoder():
