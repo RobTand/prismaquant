@@ -1,5 +1,6 @@
 """CPU only. One worker uses at most 1 GiB. Uses synthetic checkpoints only."""
 import json
+from pathlib import Path
 import sys
 from types import SimpleNamespace
 
@@ -7,16 +8,20 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from prismaquant import exl3_lane, exl3_spec, pact_campaign_plan as planner
+from prismaquant import exl3_lane, exl3_spec, pact_campaign_plan as planner, source_read_plan
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from prismaquant.pact_campaign_io import runtime_reply, write
-from prismaquant.pact_v2_binder import exl3_cohorts, validate_exl3_assignment
+from prismaquant.pact_campaign_prices import assemble_exl3_prices
+from prismaquant.pact_v2_binder import WorkloadCaps, bind_exl3_problem, exl3_cohorts, validate_exl3_assignment
 from prismaquant.pact_v2_schedule_builder import ModelTopology
 
 DENSE = "model.layers.0.self_attn.o_proj"
 STACK = "model.layers.0.mlp.experts"
 GATE, DOWN = STACK + ".0.gate_proj", STACK + ".0.down_proj"
 K2, HALF, K3, HEAD = "EXL3_K2", "EXL3_K2P5", "EXL3_K3", "EXL3_K6"
+EXT45, EXT55, EXT65 = (f"EXL3_EXT_KA{k}_MAAAA" for k in (4, 5, 6))
+MENU = [K2, HALF, K3, "EXL3_K3P5", "EXL3_K4", EXT45, "EXL3_K5", EXT55, HEAD, EXT65]
+EXT = dict(compat_profile="extended", must_understand=["extended_half_rates"])
 
 
 def checkpoint(root, *, packed=None, shards=None):
@@ -52,8 +57,14 @@ def test_strict_plan_pricing_and_serialization(tmp_path, monkeypatch, packed):
     spec = checkpoint(tmp_path, packed=packed)
     monkeypatch.setitem(sys.modules, "tessera", None)
     planner.build_campaign_plan(spec, tmp_path, tmp_path / "output")
-    plan = json.loads((tmp_path / "output/plan_inputs.json").read_bytes())
+    data = (tmp_path / "output/plan_inputs.json").read_bytes()
+    plan = json.loads(data)
     raw = (tmp_path / "output/topology.json").read_bytes()
+    # The strict fixture at bcff62ef19c0. Only the absolute model path varies.
+    digest = ("88306a86f92df0432bc0a6442befc5563dc83ce1e16674ee8674127d633745fd" if packed else
+              "9425753e9346931a889a1c154acb70b63b50fe2a2fc46b0f76c319c9621dd3f7")
+    assert bytes_sha256hex(data.replace(codec.encoded(str(tmp_path.resolve())), b'"MODEL"')) == digest
+    assert bytes_sha256hex(raw) == "b6216bae9a25e11f295361200b45d77343562fc83d39fef3e65e904ae72f9ad5"
     assert plan["topology_sha256"] == bytes_sha256hex(raw)
     assert plan["config_sha256"] == bytes_sha256hex((tmp_path / "config.json").read_bytes())
     assert plan["index_sha256"] is None
@@ -154,6 +165,8 @@ def test_dsv4_integer_attention(tmp_path):
     plan, topology = planner.campaign_plan_documents(spec, tmp_path)
     assert topology["blocks"][0]["candidate_formats"] == ((K2, K2),)
     assert not plan["units"]["layers.0.attn.q_proj"]["allow_half_bits"]
+    _, mixed = planner.campaign_plan_documents(dict(spec, **EXT, candidate_formats=dict(dense=MENU)), tmp_path)
+    assert mixed["blocks"][0]["candidate_formats"] == tuple((f, f) for f in MENU[::2])
     tensors["layers.0.attn.q_proj.bias"] = torch.zeros(128, dtype=torch.bfloat16)
     save_file(tensors, tmp_path / "model.safetensors")
     with pytest.raises(ValueError, match=r"invalid EXL3 linear layers\.0\.attn\.q_proj\.weight"):
@@ -203,6 +216,61 @@ def test_exl3_unavailable_extensions(tmp_path):
 def test_incomplete_spec_still_names_exl3_stage0():
     with pytest.raises(ValueError, match="incomplete EXL3 Stage 0 spec"):
         planner.campaign_plan_documents({"lane": "exl3"}, None)
+
+
+@pytest.mark.parametrize("fmt", [EXT45, EXT55, EXT65, "EXL3_EXT_KA2_M000F", "EXL3_EXT_KA7_MAAAA", "EXL3_EXT_KA3_M0000"])
+def test_extensions_checked_before_source_io(tmp_path, monkeypatch, fmt):
+    spec = dict(checkpoint(tmp_path), candidate_formats=dict(dense=[K2, fmt]))
+    index = tmp_path / "model.safetensors.index.json"
+    index.write_text("{}")
+    original = Path.open
+
+    def no_index(path, *args, **kwargs):
+        assert path != index, "read the index before checking capabilities"
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", no_index)
+    monkeypatch.setattr(source_read_plan, "read_tensor_header", lambda *_: pytest.fail("opened source shard"))
+    with pytest.raises(ValueError, match=f"strict EXL3 forbids extended format {fmt}"):
+        planner.campaign_plan_documents(spec, tmp_path)
+    spec["compat_profile"] = "extended"
+    with pytest.raises(ValueError, match="must_understand"):
+        planner.campaign_plan_documents(spec, tmp_path)
+    invalid = [None, (), ["unknown"], [1], ["native_fp8_fp4"], ["extended_half_rates"] * 2]
+    if fmt != "EXL3_EXT_KA3_M0000":
+        invalid += [[], ["period16_mask" if fmt in (EXT45, EXT55, EXT65) else "extended_half_rates"]]
+    for tokens in invalid:
+        with pytest.raises(ValueError, match="must_understand"):
+            planner.campaign_plan_documents(dict(spec, must_understand=tokens), tmp_path)
+
+
+def test_extended_menu_prices_and_binding(tmp_path):
+    spec = dict(checkpoint(tmp_path), **EXT, candidate_formats=dict(dense=MENU))
+    plan, topology = planner.campaign_plan_documents(spec, tmp_path)
+    assert plan.items() >= EXT.items()
+    assert topology["blocks"][0]["candidate_formats"] == tuple((f, f) for f in MENU)
+    assert plan["format_entries"] == {f: planner.format_entry(f) for f in MENU}
+    assert plan["format_entries"][EXT45] == dict(
+        grid="mul1", q256=1152, quant_format="exl3_ext", ka=4, period16_mask=0xAAAA, tile_words=72,
+        scale_dtype="fp16", rotation=dict(kind="hadamard", block_size=128, sides="in_out", scale_dtype="fp16"))
+    costs = {DENSE: {f: dict(b2=i) for i, f in enumerate(MENU)}}
+    pin = write(tmp_path, "costs.json", codec.encoded(dict(per_unit=costs)))
+    assemble_exl3_prices(dict(plan, sensitivity=[pin]), tmp_path, tmp_path)
+    schedule = json.loads((tmp_path / "schedule.json").read_bytes())
+    # A 256 by 128 padded matrix has 768 scale bytes and a four-byte disk marker.
+    expected = dict(zip(MENU, [8960, 11008, 13056, 15104, 17152, 19200, 21248, 23296, 25344, 27392], strict=True))
+    rows, = schedule["blocks"]
+    assert {r["assignment"][DENSE]: (r["wire_bytes"], r["resident_bytes"]) for r in rows} == {
+        f: (n + 4, [n]) for f, n in expected.items()}
+    options, = bind_exl3_problem(schedule, WorkloadCaps(None, None, None, None)).plan.blocks
+    assert {dict(o.assignment)[DENSE]: (o.wire, o.resident) for o in options} == {
+        f: (n + 4, (n,)) for f, n in expected.items()}
+
+    custom, last, whole = "EXL3_EXT_KA2_M000F", "EXL3_EXT_KA7_MAAAA", "EXL3_EXT_KA3_M0000"
+    spec.update(candidate_formats=dict(dense=[*MENU, custom, last, whole]), must_understand=["period16_mask", "extended_half_rates"])
+    plan, topology = planner.campaign_plan_documents(dict(spec, q_half_bits=False), tmp_path)
+    assert [plan["format_entries"][f]["q256"] for f in (custom, last, whole)] == [576, 1920, 768]
+    assert topology["blocks"][0]["candidate_formats"] == tuple((f, f) for f in [*MENU[::2], whole])
 
 
 def test_tessera_lane_does_not_enter_exl3_plan(tmp_path, monkeypatch):

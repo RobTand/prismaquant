@@ -38,13 +38,25 @@ from .pact_campaign_roles import (
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex, indent2_json_file_bytes, is_sha256hex
 
 
+def _exl3_format_entry(fmt, **policy):
+    from .exl3_lane import EXTENDED_FAMILY, descriptor_for_format, format_lane
+
+    family, _, rung = format_lane(fmt)
+    entry = dict(grid="mul1", q256=rung)
+    if family == EXTENDED_FAMILY:
+        d = descriptor_for_format(fmt, **policy)
+        entry.update(quant_format=d.quant_format, ka=d.ka, period16_mask=d.period16_mask, tile_words=d.tile_words,
+                     scale_dtype=d.scale_dtype, rotation=d.rotation_dict)
+    return entry
+
+
 def format_entry(fmt):
-    from .exl3_lane import FAMILY
+    from .exl3_lane import is_exl3_format_name
 
     fmt = candidate_format(fmt)
+    if is_exl3_format_name(fmt):
+        return _exl3_format_entry(fmt)
     family, _, rung = format_lane(fmt)
-    if family == FAMILY:
-        return {"grid": "mul1", "q256": rung}
     from .tessera_formats import get_tessera_family
     spec = get_tessera_family(family)
     grid = spec.base if spec.arity == 1 else f"{spec.base}x{spec.arity}"
@@ -743,14 +755,18 @@ def build_campaign_plan(spec, base, output):
 
 
 def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
-    """Plan strict mul1 measurements from source headers. No runtime owner is qualified here."""
-    from .exl3_lane import FAMILY as EXL3_STRICT_FAMILY, format_lane as exl3_format_lane
+    """Plan mul1 measurements from source headers. No runtime owner is qualified here."""
+    from .exl3_spec import COMPAT_STRICT, EXTENDED_SUPPORTED_TOKENS, VALID_COMPAT_PROFILES, resolve_cohort_capabilities
     from .source_read_plan import read_tensor_header
 
-    strict = "exllamav3-1.7-strict"
-    require(lane.export_container == "exl3" and spec.get("compat_profile", strict) == strict,
+    compat_profile = spec.get("compat_profile", COMPAT_STRICT)
+    must_understand = spec.get("must_understand", [] if compat_profile == COMPAT_STRICT else None)
+    require(lane.export_container == "exl3" and type(compat_profile) is str and compat_profile in VALID_COMPAT_PROFILES,
             "unsupported EXL3 compat_profile")
-    require(spec.get("must_understand", []) == [], "strict EXL3 requires empty must_understand")
+    require(compat_profile != COMPAT_STRICT or must_understand == [], "strict EXL3 requires empty must_understand")
+    resolve_cohort_capabilities(compat_profile, must_understand)
+    require(type(must_understand) is list and len(must_understand) == len(set(must_understand))
+            and set(must_understand) <= EXTENDED_SUPPORTED_TOKENS, "invalid or unsupported EXL3 must_understand")
     allowed = {"lane", "model", "tensor_parallel", "candidate_formats", "fixed_bf16", "packed_source_layout",
                "compat_profile", "must_understand", "experts", "output_head_formats", "q_half_bits"}
     require(spec.keys() <= allowed, f"unsupported EXL3 options: {sorted(spec.keys() - allowed)}")
@@ -770,9 +786,7 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
         require(type(menu) is list and menu and all(type(f) is str for f in menu) and len(set(menu)) == len(menu),
                 "empty, invalid or duplicate EXL3 candidates")
         for fmt in menu:
-            family, _, q256 = exl3_format_lane(fmt)
-            require(family == EXL3_STRICT_FAMILY, f"strict EXL3 forbids extended format {fmt}")
-            entries[fmt] = dict(grid="mul1", q256=q256)
+            entries[fmt] = _exl3_format_entry(fmt, compat_profile=compat_profile, must_understand=must_understand)
     count = profile.pact_layer_count(config)
     require(type(count) is int and count > 0, "EXL3 requires the decoder layer count")
     prefix = profile.live_to_recipe_name(profile.body_layer_prefix() + ".")
@@ -893,7 +907,7 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
     require(params <= total, "EXL3 units exceed checkpoint inventory")
     topology = asdict(build_sequential_topology(layers.values(), lambda a, b: f"{a.module}->{b.module}",
                                                fixed_resident=(sum(sizes.values()),), fixed_wire=sum(sizes.values())))
-    return dict(lane=lane.id, compat_profile=strict, must_understand=[], q_half_bits=half, gated=True,
+    return dict(lane=lane.id, compat_profile=compat_profile, must_understand=list(must_understand), q_half_bits=half, gated=True,
                 profile=profile.name, pact=asdict(structure.pact), model=str(model.resolve()), tensor_parallel=1,
                 architectures=config["architectures"], model_type=config.get("model_type"), config_sha256=bytes_sha256hex(config_bytes),
                 index_sha256=bytes_sha256hex(index_bytes) if index_bytes is not None else None, topology_sha256=codec.sha256(topology),

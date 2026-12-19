@@ -35727,6 +35727,14 @@ apply opt-in `config_overrides` (recording non-empty overrides in the receipt).
 Both deep-copy edited branches without mutating the source mapping, reject
 missing or non-dict parents, and reject overlapping or conflicting paths.
 
+Stage 0 accepts mixed strict and extended EXL3 menus only with
+`compat_profile="extended"` and an explicit `must_understand` list.
+It checks each rate before it reads the source index or tensor headers.
+Integer-only units exclude all fractional rates. Stage 1 uses the cache
+descriptor for the mask, tile size, rotation and scale type. It checks
+optional SHA-256 pins on catalog and payload reads. The stock decoder
+declares no extended capabilities. Serving stays disabled.
+
 Three artifact containers, one allocator (a fourth, the Gridbook codebook lane,
 was retired 2026-09-02 — §9.2). `EXPORT_CONTAINER` picks the lane (§3.3) and
 constrains the whole run: the GGUF lane hard-gates `PRODUCTION_CACHE=0` and a matching

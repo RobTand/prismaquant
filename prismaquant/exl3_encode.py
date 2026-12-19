@@ -13,9 +13,9 @@ from dataclasses import dataclass
 import math
 import threading
 
-from .exl3_backend import _load_quantize_backend, exl3_device as _normalize_device
-from .exl3_spec import (CODEBOOK, EXTENDED_FORMAT, EXTENDED_HALF_RATES, EXT_TRELLIS_SUFFIX, FP16_MAX,
-                        FP16_NORMAL_MIN, HALF_MASK, MUL1_MULTIPLIER, ExtendedEncodeDescriptor,
+from .exl3_backend import _load_quantize_backend, check_exl3_backend_capabilities, exl3_device as _normalize_device
+from .exl3_spec import (CODEBOOK, EXTENDED_FORMAT, EXT_TRELLIS_SUFFIX, FP16_MAX,
+                        FP16_NORMAL_MIN, MUL1_MULTIPLIER, ExtendedEncodeDescriptor,
                         balance_fp16_scales, trellis_linear_bytes)
 
 _NO_SWAP = threading.Lock()
@@ -154,24 +154,7 @@ def _finite_side(value, ndim, sides, name):
 
 
 def _check_backend_descriptor(backend, desc):
-    caps = getattr(backend, "EXL3_EXTENDED_CAPABILITIES", None)
-    if caps is None:
-        caps = frozenset()
-    if not isinstance(caps, (set, frozenset)):
-        raise ValueError("invalid EXL3_EXTENDED_CAPABILITIES")
-    rot = desc.rotation_dict
-    if (rot["sides"], rot["kind"], rot["block_size"]) != ("in_out", "hadamard", 128) and "custom_rotation" not in caps:
-        raise ValueError("EXL3 backend lacks custom_rotation")
-    if desc.ka == 7 and desc.period16_mask == HALF_MASK:
-        required = "ka7_half"
-    elif desc.period16_mask not in (0, HALF_MASK):
-        required = "period16_mask"
-    elif desc.rate in EXTENDED_HALF_RATES:
-        required = "extended_half_rates"
-    else:
-        return
-    if required not in caps:
-        raise ValueError(f"EXL3 backend lacks {required}")
+    check_exl3_backend_capabilities(backend, desc)
 
 
 def _prepare_linear(weight, H_data, rate=None, devices=None, *, bias=None, refit_scales=True, apply_out_scales=None,

@@ -1,4 +1,50 @@
 """Resolve EXL3 devices and load the optional encoder and decoder on demand."""
+from .exl3_spec import EXTENDED_FORMAT, EXTENDED_HALF_RATES, HALF_MASK
+
+
+def check_exl3_backend_capabilities(backend, descriptor, *, require_bf16_scales=False):
+    caps = getattr(backend, "EXL3_EXTENDED_CAPABILITIES", None)
+    if caps is None:
+        caps = frozenset()
+    if not isinstance(caps, (set, frozenset)):
+        raise ValueError("invalid EXL3_EXTENDED_CAPABILITIES")
+    rot = descriptor.rotation_dict
+    if (rot["sides"], rot["kind"], rot["block_size"]) != ("in_out", "hadamard", 128) and "custom_rotation" not in caps:
+        raise ValueError("EXL3 backend lacks custom_rotation")
+    if require_bf16_scales and descriptor.scale_dtype == "bf16" and "bf16_scales" not in caps:
+        raise ValueError("EXL3 backend lacks bf16_scales")
+    if descriptor.ka == 7 and descriptor.period16_mask == HALF_MASK:
+        required = "ka7_half"
+    elif descriptor.period16_mask not in (0, HALF_MASK):
+        required = "period16_mask"
+    elif descriptor.rate in EXTENDED_HALF_RATES:
+        required = "extended_half_rates"
+    else:
+        return
+    if required not in caps:
+        raise ValueError(f"EXL3 backend lacks {required}")
+
+
+def validate_exl3_decoder(backend, descriptor):
+    """Reject an unsupported operation before a pool read or device transfer."""
+    def provides(name):
+        return callable(getattr(backend, name, None))
+
+    rot = descriptor.rotation_dict
+    extended = descriptor.quant_format == EXTENDED_FORMAT
+    if extended:
+        check_exl3_backend_capabilities(backend, descriptor, require_bf16_scales=True)
+        if provides("decode_extended"):
+            return
+        if rot["kind"] != "none" and (rot["kind"], rot["block_size"]) != ("hadamard", 128):
+            raise ValueError("EXL3 rotation requires decode_extended")
+        if descriptor.period16_mask not in (0, HALF_MASK) and not provides("reconstruct_extended"):
+            raise ValueError("EXL3 period16_mask requires reconstruct_extended or decode_extended")
+    if not (extended and provides("reconstruct_extended")) and not provides("reconstruct"):
+        raise ValueError("EXL3 decoder requires reconstruct")
+    for side, apply, size in (("in_only", "preapply_had_l_", "had_k"), ("out_only", "preapply_had_r_", "had_n")):
+        if rot["sides"] in (side, "in_out") and (not provides(apply) or getattr(backend, size, None) is None):
+            raise ValueError(f"EXL3 decoder requires {apply} and {size}")
 
 
 def exl3_device(device):
@@ -33,7 +79,7 @@ def _exl3_decoder(expected_version=None):
     from exllamav3.ext import exllamav3_ext as ext
     from exllamav3.modules.quant.exl3_lib.quantize import had_k, had_n, preapply_had_l_, preapply_had_r_
 
-    return SimpleNamespace(reconstruct=ext.reconstruct, had_k=had_k, had_n=had_n,
+    return SimpleNamespace(EXL3_EXTENDED_CAPABILITIES=frozenset(), reconstruct=ext.reconstruct, had_k=had_k, had_n=had_n,
                            preapply_had_l_=preapply_had_l_, preapply_had_r_=preapply_had_r_)
 
 
