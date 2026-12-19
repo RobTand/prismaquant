@@ -36,6 +36,7 @@ import io
 import json
 import os
 import re
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -52,6 +53,7 @@ _LAYER_NAME = re.compile(r"^((?:[^.]+\.)*?layers\.)[0-9]+(?:\.|$)")
 _EXPERT_TENSOR_RE = re.compile(r"(?:^|\.)experts\.\d+\.")
 _PACKED_BYTE_DTYPES = frozenset({"I8", "U8"})
 _E8M0_DTYPES = _PACKED_BYTE_DTYPES | {"F8_E8M0"}
+_SCALED_DTYPES = _PACKED_BYTE_DTYPES | {"F8_E4M3", "F8_E5M2"}
 
 
 def declared_expert_dtype_covers(name: str) -> bool:
@@ -189,6 +191,21 @@ def scaled_source_descriptor(key, row, scale_key, scale, config, *, quantizable=
                                   zero_sign_policy="normalize" if mxfp4 else "preserve",
                                   block_shape=block, scale_key=scale_key, scale_dtype=encoding,
                                   scale_direction=direction, cast_multiply_order=order)
+
+
+def bind_source_scales(header, config=None, *, file_backed=frozenset(), scale_suffix=None):
+    """Pair each scaled source tensor with one scale plane. Refuse missing, reused and orphan scales."""
+    suffixes = (".scale", "_scale_inv", *([scale_suffix] if scale_suffix else []))
+    scales = {k for k, row in header.items() if k.endswith(suffixes) or row["dtype"] == "F8_E8M0"}
+    pairs = {k: source_descriptor(k, header, config, quantizable=k not in file_backed)
+             for k, row in header.items() if k not in scales
+             and (row["dtype"] in _SCALED_DTYPES or source_scale_key(k, header))}
+    claimed = Counter(d.scale_key for d in pairs.values() if d.scale_key)
+    if reused := sorted(k for k, n in claimed.items() if n > 1):
+        raise ValueError(f"reused source scales {reused[:3]}")
+    if orphans := sorted(scales - claimed.keys()):
+        raise ValueError(f"orphan source scales {orphans[:3]}")
+    return {k: d for k, d in pairs.items() if d.scale_key}, scales
 
 
 def resident_head_prefixes(base_prefix: str,

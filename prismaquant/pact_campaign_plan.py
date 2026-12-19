@@ -14,7 +14,7 @@ from .activation_operators import (
     candidate_activation, candidate_format, candidate_scale_group_k, family_default_scale_group_k,
     grid_activation_contract, grid_family, validate_routed_formats,
 )
-from .source_read_plan import _PACKED_BYTE_DTYPES, read_artifact_header, source_descriptor
+from .source_read_plan import _PACKED_BYTE_DTYPES, bind_source_scales, read_artifact_header, source_descriptor
 from .lane_declarations import load_lane_spec
 from .model_runtime import registered_model_buffers as _registered_model_buffers
 from .pact_embedding import (
@@ -756,7 +756,9 @@ def build_campaign_plan(spec, base, output):
 
 def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
     """Plan mul1 measurements from source headers. No runtime owner is qualified here."""
-    from .exl3_spec import COMPAT_STRICT, EXTENDED_SUPPORTED_TOKENS, VALID_COMPAT_PROFILES, resolve_cohort_capabilities
+    from .exl3_spec import (
+        _MOE_PROJ_ALIAS, COMPAT_STRICT, EXTENDED_SUPPORTED_TOKENS, VALID_COMPAT_PROFILES, resolve_cohort_capabilities,
+    )
     from .source_read_plan import read_tensor_header
 
     compat_profile = spec.get("compat_profile", COMPAT_STRICT)
@@ -768,7 +770,7 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
     require(type(must_understand) is list and len(must_understand) == len(set(must_understand))
             and set(must_understand) <= EXTENDED_SUPPORTED_TOKENS, "invalid or unsupported EXL3 must_understand")
     allowed = {"lane", "model", "tensor_parallel", "candidate_formats", "fixed_bf16", "packed_source_layout",
-               "compat_profile", "must_understand", "experts", "output_head_formats", "q_half_bits"}
+               "compat_profile", "must_understand", "experts", "output_head_formats", "q_half_bits", "excluded_components"}
     require(spec.keys() <= allowed, f"unsupported EXL3 options: {sorted(spec.keys() - allowed)}")
     half = spec.get("q_half_bits", True)
     require(type(half) is bool, "invalid q_half_bits")
@@ -791,9 +793,18 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
     require(type(count) is int and count > 0, "EXL3 requires the decoder layer count")
     prefix = profile.live_to_recipe_name(profile.body_layer_prefix() + ".")
     text = config.get("text_config", config)
+    require(isinstance(text, dict), "invalid EXL3 text_config")
+    ties = tie_word_embeddings_flags(config)
+    counts = [c[k] for c in (config, text) for k in ("num_experts", "n_routed_experts") if c.get(k) is not None]
+    require(all(type(n) is int and n > 0 for n in counts) and len(set(counts)) <= 1,
+            "invalid or conflicting EXL3 expert counts")
+    optional = dict(structure.optional_components or ())
+    components = spec.get("excluded_components", [])
+    require(type(components) is list and len(set(components)) == len(components) and set(components) <= optional.keys(),
+            "invalid EXL3 excluded_components")
     head = None
     if "lm_head" in menus:
-        require(all(c.get("tie_word_embeddings") is False for c in (config, text)), "expected an untied head")
+        require(ties and not any(ties), "expected an untied head")
         head = _head_source(model, profile)
         require(not profile.is_pinned_name(head), "pinned output head")
     index = model / "model.safetensors.index.json"
@@ -817,22 +828,28 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
                 and all(header[k]["dtype"] == "BF16" for k in matches), f"invalid fixed_bf16 group {pattern}")
         fixed.update(dict.fromkeys(matches, "PASSTHROUGH"))
 
-    groups, units, sources, routed, stacks = defaultdict(list), {}, {}, {}, {}
+    groups, units, sources, routed, stacks, leaves, bound = defaultdict(list), {}, {}, {}, {}, defaultdict(dict), {}
     selected = set()
     passthrough = profile.source_passthrough_prefixes()
-    width = text.get("hidden_size")
-    experts, inner = text.get("num_experts"), text.get("moe_intermediate_size")
+    width, inner, experts = text.get("hidden_size"), text.get("moe_intermediate_size"), next(iter(counts), None)
     layout = spec.get("packed_source_layout")
     require("packed_source_layout" not in spec or layout == "out_first_chunked", "unsupported packed layout")
+    cut = tuple(p for c in components for p in optional[c])
+    excluded = {k for k in header if k.startswith(cut)}
+    backed = {k for k in header if any(fnmatchcase(k.removesuffix(".weight"), p) for p in structure.file_backed_tables or ())}
+    pairs, scales = bind_source_scales(header, config, file_backed=backed, scale_suffix=structure.scale_suffix)
+    skip = scales | excluded | backed
+    expert_leaves = structure.unpacked_expert_projection_names or ("gate_proj", "up_proj", "down_proj")
     for key, row in sorted(header.items()):
         source = key.removesuffix(".weight")
         name = profile.live_to_recipe_name(source)
-        if key != head and (not name.startswith(prefix) or key.startswith(passthrough)):
+        if key != head and (not name.startswith(prefix) or key.startswith(passthrough) or key in skip):
             continue
-        shape = row["shape"]
+        desc = pairs.get(key)
+        shape = list(desc.logical_shape) if desc else row["shape"]
         stack, _, leaf = name.rpartition(".")
         if ".experts." in name:
-            require(key not in fixed and row["dtype"] in ("BF16", "F16") and "routed_moe" in menus,
+            require(key not in fixed and (row["dtype"] in ("BF16", "F16") or desc) and "routed_moe" in menus,
                     f"invalid EXL3 expert source or menu at {key}")
             require(all(type(d) is int and d > 0 for d in (experts, inner, width)), "invalid expert dimensions")
             packed = len(shape) == 3
@@ -847,21 +864,23 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
                         and key.endswith(".weight"), f"invalid unpacked source {key}")
                 projections, ids = (leaf,), (int(expert_id),)
                 native = source.rsplit(".", 2)[0]
-            require(stack.endswith(".experts") and projections in (("gate_proj", "up_proj"), ("gate_proj",),
-                    ("up_proj",), ("down_proj",)), f"unsupported expert layout {key}")
-            rows, cols = (width, inner) if leaf == "down_proj" else (inner, width)
+            roles = tuple(_MOE_PROJ_ALIAS.get(p) for p in projections)
+            require(stack.endswith(".experts") and roles in (("gate", "up"), ("gate",), ("up",), ("down",))
+                    and (packed or leaf in expert_leaves), f"unsupported expert layout {key}")
+            rows, cols = (width, inner) if roles == ("down",) else (inner, width)
             require(shape == ([experts, rows * len(projections), cols] if packed else [rows, cols]),
                     f"wrong expert shape at {key}")
             layer = int(stack.removeprefix(prefix).split(".", 1)[0])
             record = dict(source=native, layer=layer, experts=experts, source_layout=layout or "unpacked")
             require(stacks.setdefault(stack, record) == record, f"mixed expert sources at {stack}")
             for e in ids:
-                for j, role in enumerate(projections):
-                    unit = f"{stack}.{e}.{role}"
-                    require(unit not in routed, f"duplicate expert projection {unit}")
+                for j, (projection, role) in enumerate(zip(projections, roles)):
+                    unit = f"{stack}.{e}.{projection}"
+                    require(unit not in routed and leaves[stack].setdefault(role, projection) == projection,
+                            f"duplicate expert projection {unit}")
                     selector = ("first_half", "second_half")[j] if len(projections) == 2 else "whole"
-                    routed[unit] = dict(tensor=f"{native}.{e}.{role}.weight", rows=rows, cols=cols, expert=e,
-                                        projection=role, group="w2" if role == "down_proj" else "w13",
+                    routed[unit] = dict(tensor=f"{native}.{e}.{projection}.weight" if packed else key, rows=rows, cols=cols,
+                                        expert=e, projection=projection, group="w2" if role == "down" else "w13",
                                         source_layout=record["source_layout"])
                     if packed:
                         routed[unit].update(source_tensor=key, source_slice=dict(expert=e, selector=selector, transpose=False))
@@ -870,16 +889,22 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
         else:
             if key in fixed or profile.is_pinned_name(name):
                 continue
-            if key != head and (not key.endswith(".weight") or "proj" not in leaf.split("_")):
+            roster = profile.linear_leaves()
+            if key != head and not (key.endswith(".weight") and ("proj" in leaf.split("_") or leaf in roster)):
+                require(not (roster and key.endswith(".weight") and len(shape) == 2), f"unrecognized EXL3 matrix {key}")
                 continue
-            require(row["dtype"] in ("BF16", "F16") and len(shape) == 2 and min(shape) > 0
+            require((row["dtype"] in ("BF16", "F16") or desc) and len(shape) == 2 and min(shape) > 0
                     and name not in units and source + ".bias" not in header, f"invalid EXL3 linear {key}")
+            unit = name
             layer = count if key == head else int(name.removeprefix(prefix).split(".", 1)[0])
             sources[name] = key
             groups[layer, name].append(name)
             allow = half and not (structure.id.startswith("deepseek_v4") and (".self_attn." in name or ".attn." in name))
             units[name] = dict(structure="dense", in_features=shape[1], out_features=shape[0], allow_half_bits=allow)
         selected.add(key)
+        if desc:
+            selected.add(desc.scale_key)
+            bound[unit] = desc.scale_key
 
     require(bool(stacks) == ("routed_moe" in menus) and (stacks or not layout), "unmatched EXL3 expert menu")
     if experts:
@@ -893,16 +918,17 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
         role = "lm_head" if is_head else units[members[0]]["structure"]
         if module in stacks:
             require(len(members) == 3 * experts, f"incomplete EXL3 stack {module}")
-            members = [f"{module}.{e}.{p}_proj" for e in range(experts) for p in ("gate", "up", "down")]
+            members = [f"{module}.{e}.{leaves[module].get(p)}" for e in range(experts) for p in ("gate", "up", "down")]
             require(all(u in routed for u in members), f"missing expert projections at {module}")
         formats = tuple((f, f) for f in menus[role] if units[members[0]]["allow_half_bits"]
                         or entries[f]["q256"] % 256 == 0)
         require(formats, f"no eligible EXL3 candidates at {module}")
         layers[layer].append(BlockTopology(layer, module, module, tuple(members), module, module, candidate_formats=formats))
     require(set(layers) == set(range(count + int(head is not None))), "incomplete EXL3 decoder")
-    sizes = {k: b - a for k, row in header.items() if k not in selected for a, b in (row["data_offsets"],)}
-    total = sum(checkpoint_parameter_counts(header, config=config, tied=text.get("tie_word_embeddings") is True,
-                head_aliases=output_head_aliases(profile)).values())
+    spans = {k: b - a for k, row in header.items() for a, b in (row["data_offsets"],)}
+    sizes = {k: n for k, n in spans.items() if k not in selected and k not in excluded}
+    total = sum(checkpoint_parameter_counts({k: row for k, row in header.items() if k not in excluded}, config=config,
+                file_backed=backed, tied=any(ties), head_aliases=output_head_aliases(profile)).values())
     params = sum(u["in_features"] * u["out_features"] for u in units.values())
     require(params <= total, "EXL3 units exceed checkpoint inventory")
     topology = asdict(build_sequential_topology(layers.values(), lambda a, b: f"{a.module}->{b.module}",
@@ -916,7 +942,9 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
                 producer_modules={n: k.removesuffix(".weight") for n, k in sources.items()},
                 output_head_tensor=head, source_keys=sources, format_entries=entries, passthrough=fixed,
                 fixed_members={}, fixed_entries={}, shared_files={}, fixed_source_bytes=sizes,
-                quantizable_params=params, total_unique_params=total, unquantizable_unique_params=total - params), topology
+                quantizable_params=params, total_unique_params=total, unquantizable_unique_params=total - params,
+                **dict(source_scales=bound) if bound else {},
+                **dict(excluded_source_bytes={k: spans[k] for k in header if k in excluded}) if components else {}), topology
 
 
 def campaign_plan_documents(spec, base):

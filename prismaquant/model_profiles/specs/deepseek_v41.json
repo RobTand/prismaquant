@@ -43,6 +43,7 @@
     "per_expert_regex": "re:^(model[.])?layers[.][0-9]+[.]ffn[.]experts[.][0-9]+[.]w[123]$"
   },
   "pinned_names": ["ffn.gate"],
+  "linear_leaves": ["wq_a", "wq_b", "wkv", "wo_a", "wo_b", "w1", "w2", "w3"],
   "probe": {"grouped_module_class_names": ["DeepseekV41GroupedLinear"]},
   "pact": {
     "dense_layer_end": 0,

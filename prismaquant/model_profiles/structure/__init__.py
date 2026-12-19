@@ -409,6 +409,7 @@ class ModelStructureSpec(CheckpointCapabilities):
     concat_merges: tuple[ConcatMergeSpec, ...] = ()
     packed_experts: PackedExpertSpec = field(default_factory=PackedExpertSpec)
     unpacked_expert_projection_names: tuple[str, ...] = ()
+    linear_leaves: tuple[str, ...] = ()
     per_expert_moe_regex: str | None = None
     per_expert_mtp_regex: str | None = None
     default_serving_profile: str | None = None
@@ -513,6 +514,7 @@ class ModelStructureSpec(CheckpointCapabilities):
             unpacked_expert_projection_names=tuple(
                 str(v) for v in moe.get("unpacked_expert_projection_names", ())
             ),
+            linear_leaves=tuple(str(v) for v in payload.get("linear_leaves", ())),
             per_expert_moe_regex=_optional_str(moe.get("per_expert_regex")),
             per_expert_mtp_regex=_optional_str(moe.get("per_expert_mtp_regex")),
             default_serving_profile=_optional_str(payload.get("default_serving_profile")),

@@ -40,9 +40,10 @@ class Scope:
 def plan_for(root, cfg, menus, *, packed=False, half=True):
     profile = Namespace(name="generic", pact_layer_count=lambda _: 1, body_layer_prefix=lambda: "net.layers",
                         live_to_recipe_name=lambda k: k.removeprefix("net."), is_pinned_name=lambda _: False,
-                        source_passthrough_prefixes=lambda: (),
+                        source_passthrough_prefixes=lambda: (), linear_leaves=lambda: (),
                         packed_expert_projection_names=lambda p: ("gate_proj", "up_proj") if p == "gate_up_proj" else (p,))
-    structure = Namespace(id="generic", pact=Scope(), packed_experts=Namespace(param_names=("gate_up_proj", "down_proj")))
+    structure = Namespace(id="generic", pact=Scope(), packed_experts=Namespace(param_names=("gate_up_proj", "down_proj")),
+                          optional_components=None, file_backed_tables=None, scale_suffix=None, unpacked_expert_projection_names=())
     spec = dict(candidate_formats=menus, q_half_bits=half)
     if packed:
         spec["packed_source_layout"] = "out_first_chunked"
