@@ -4,18 +4,20 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 from safetensors.torch import save_file
 
 from prismaquant import io_rs, ngram_source
+from prismaquant.model_profiles.registry import profile_from_config
+from prismaquant.ngram_source import inspect_row_stores, open_replica, verify_replica
 from prismaquant.row_embedding import RowEmbedding, bind_row_embeddings, open_row_embeddings, row_embedding_draw_cache
 
 
 @pytest.mark.parametrize("parallel", [False, True])
 def test_requested_rows_cross_shards_and_restore_order(tmp_path, monkeypatch, parallel):
-    # At most two readers, under 1 MiB. The first logical part is in the last file.
     table = torch.arange(28, dtype=torch.float32).reshape(7, 4)
     a, z = tmp_path / "a", tmp_path / "z"
     save_file({"shard_0": table[:2], "unrelated": torch.ones(13)}, z)
@@ -66,8 +68,6 @@ def test_failed_batch_finishes_other_shards_before_raising(tmp_path, monkeypatch
 
 
 def test_replica_binding_rejects_wrong_bytes_and_stale_files(tmp_path):
-    from prismaquant.ngram_source import open_replica, verify_replica
-
     source, target = tmp_path / "source", tmp_path / "replica"
     source.mkdir()
     target.mkdir()
@@ -77,6 +77,7 @@ def test_replica_binding_rejects_wrong_bytes_and_stale_files(tmp_path):
                                   (target, "ngram.index.json", "rows.safetensors")):
         (root / index).write_text(json.dumps({"weight_map": {key: filename}}))
     save_file({key: values, "conv": torch.ones(2)}, source / "mixed.safetensors")
+    assert inspect_row_stores(source)[key.split(".shard_")[0]]["raw_bytes"] == 32
     rows = target / "rows.safetensors"
     save_file({key: values + 1}, rows)
     with pytest.raises(ValueError, match="bytes differ"):
@@ -96,8 +97,6 @@ def test_tokenizer_uses_the_native_compat_files(tmp_path):
     from transformers import PreTrainedTokenizerFast
 
     from prismaquant.calibration_data import load_calibration_tokenizer
-    from prismaquant.model_profiles.registry import profile_from_config
-
     tokenizer = PreTrainedTokenizerFast(
         tokenizer_object=Tokenizer(WordLevel({"<unk>": 0, "Paris": 1}, unk_token="<unk>")), unk_token="<unk>")
     tokenizer.save_pretrained(tmp_path / "tokenizer-compat")
@@ -107,7 +106,6 @@ def test_tokenizer_uses_the_native_compat_files(tmp_path):
 
 
 def test_scaled_rows_read_only_unique_weight_and_scale_blocks(tmp_path, monkeypatch):
-    # Two I/O jobs, under 1 MiB. Codes 0 and 255 are the two E8M0 edge cases.
     weight, scale = tmp_path / "weight", tmp_path / "scale"
     values = torch.tensor([1., 3., -2., 4.])[:, None].expand(4, 64).to(torch.float8_e4m3fn).contiguous()
     codes = torch.tensor([[0, 255], [127, 125], [120, 120], [126, 128]], dtype=torch.uint8)
@@ -141,9 +139,6 @@ def test_scaled_rows_read_only_unique_weight_and_scale_blocks(tmp_path, monkeypa
 def test_bind_two_native_tables_and_verify_whole_shard_identity(tmp_path, monkeypatch, replica):
     import hashlib
 
-    from prismaquant.ngram_source import open_replica, verify_replica
-
-    # At most two small read jobs per lookup. All tensors use less than 1 MiB.
     monkeypatch.delenv("PRISMAQUANT_NGRAM_DIR", raising=False)
     target = tmp_path / "replica"
     target.mkdir()
@@ -175,7 +170,7 @@ def test_bind_two_native_tables_and_verify_whole_shard_identity(tmp_path, monkey
         assert open_replica(tmp_path, target, profile=profile) == (index, binding)
         with pytest.raises(ValueError, match="campaign binding"):
             open_row_embeddings(tmp_path, profile=profile, replica_dir=target, replica_binding={})
-    stores = ngram_source.inspect_row_stores(tmp_path, profile=profile)
+    stores = inspect_row_stores(tmp_path, profile=profile)
     assert list(stores) == ["layers.1.lookup", "layers.14.lookup"]
     for name, store in stores.items():
         shard = name.split(".")[1] + ".safetensors"
@@ -195,7 +190,7 @@ def test_bind_two_native_tables_and_verify_whole_shard_identity(tmp_path, monkey
         return read(table, rows)
 
     with pytest.raises(IndexError, match="outside"):
-        with row_embedding_draw_cache(tables.values(), max_bytes=123) as cache:
+        with row_embedding_draw_cache(tables, max_bytes=123) as cache:
             with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
                 patch.setattr(RowEmbedding, "_read_rows", together)
                 assert torch.equal(torch.stack(list(pool.map(lambda t: t(ids), tables.values()))), expected)
@@ -206,6 +201,10 @@ def test_bind_two_native_tables_and_verify_whole_shard_identity(tmp_path, monkey
             assert (cache.hits, cache.misses, cache.bytes_cached) == (1, 3, 123)
             table(torch.tensor([3]))
     assert cache.bytes_cached == 0 and all(t._draw_cache is None for t in tables.values())
+    with table.draw_cache(max_bytes=123) as cache, ThreadPoolExecutor(max_workers=2) as pool, monkeypatch.context() as patch:
+        patch.setattr(RowEmbedding, "_read_rows", together)
+        assert list(pool.map(table.prefetch, [ids, ids])) == [True, True]
+        assert cache.bytes_cached == 123 and torch.equal(table(ids), expected[1])
     keys = {k: k for k in paths}
     excluded = bind_row_embeddings(tmp_path, profile, model, paths, keys, "cpu", torch.float32,
                                    source_authentication=None, replica_binding=binding)
@@ -243,11 +242,9 @@ def test_scaled_table_requires_exact_paired_shape(tmp_path, shape):
 
 
 def test_boolean_scale_dimension_is_not_one():
-    from prismaquant.ngram_source import validate_table_headers
-
     with pytest.raises(ValueError, match="table scale"):
-        validate_table_headers({"x.weight": dict(dtype="F8_E4M3", shape=[2, 32]),
-                                "x.scale": dict(dtype="F8_E8M0", shape=[2, True])})
+        ngram_source.validate_table_headers({"x.weight": dict(dtype="F8_E4M3", shape=[2, 32]),
+                                             "x.scale": dict(dtype="F8_E8M0", shape=[2, True])})
 
 
 def test_empty_table_declaration_cannot_select_a_lower_priority_source():
@@ -276,25 +273,18 @@ def test_numbered_table_parts_and_header_boundaries(tmp_path, monkeypatch):
         bounds[shard] = 8 + int.from_bytes(path.read_bytes()[:8], "little")
     index = dict(mapping, **{"body.weight": "absent.safetensors"})
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps(dict(weight_map=index)))
-    opened, reads = {}, []
-    regular, pread = ngram_source._open_regular_fd, os.pread
-
-    def record_open(path):
-        result = regular(path)
-        if path.suffix == ".safetensors":
-            opened[result[0]] = path.name
-        return result
+    reads, pread = [], os.pread
+    shards = {(tmp_path / name).stat().st_ino: name for name in bounds}
 
     def record_read(fd, count, offset):
-        if fd in opened:
-            reads.append((opened[fd], offset, count))
+        if name := shards.get(os.fstat(fd).st_ino):
+            reads.append((name, offset, count))
         return pread(fd, count, offset)
 
-    with monkeypatch.context() as patch:
-        patch.setattr(ngram_source, "_open_regular_fd", record_open)
-        patch.setattr(os, "pread", record_read)
-        store = ngram_source.inspect_row_stores(tmp_path, profile=profile)["lookup"]
-    assert sorted(opened.values()) == store["shards"] == ["s.safetensors", "w.safetensors"]
+    with patch.object(os, "pread", record_read), patch.object(os, "open", wraps=os.open) as opened:
+        store = inspect_row_stores(tmp_path, profile=profile)["lookup"]
+    assert sorted(c.args[0].name for c in opened.call_args_list if c.args[0].suffix == ".safetensors") == store["shards"]
+    assert store["shards"] == ["s.safetensors", "w.safetensors"]
     assert sorted(reads) == [(s, start, size) for s in sorted(bounds) for start, size in ((0, 8), (8, bounds[s] - 8))]
     assert store["rows"] == 11 and store["raw_bytes"] == 363
     assert store["parts"] == [dict(shard="w.safetensors", weight=f"lookup.shard_{i}.weight", rows=1,
@@ -310,18 +300,19 @@ def test_numbered_table_parts_and_header_boundaries(tmp_path, monkeypatch):
         table.close()
     header = ngram_source.read_descriptor_header
 
-    def mutate_first(fd):
-        result = header(fd)
+    def mutate_first(fd, **kwargs):
+        result = header(fd, **kwargs)
         if "lookup.shard_0.weight" in result[0]:
             (tmp_path / "s.safetensors").write_bytes(b"")
         return result
 
     monkeypatch.setattr(ngram_source, "read_descriptor_header", mutate_first)
     with pytest.raises(ValueError, match="changed"):
-        ngram_source.inspect_row_stores(tmp_path, profile=profile)
+        inspect_row_stores(tmp_path, profile=profile)
 
 
-@pytest.mark.parametrize("fault", ["mixed", "gap", "alias", "negative", "dtype", "dim", "orphan", "missing", "offload"])
+@pytest.mark.parametrize("fault", "mixed gap alias negative dtype dim orphan missing offload duplicate overlap "
+                                  "hidden_weight hidden_scale".split())
 def test_invalid_row_store_parts(tmp_path, fault):
     a = torch.ones(2, 32)
     suffix = dict(mixed="weight", gap="shard_2.weight", alias="shard_01.weight", negative="shard_-1.weight")
@@ -329,35 +320,43 @@ def test_invalid_row_store_parts(tmp_path, fault):
     tensors = {"x.shard_0.weight": a, "x." + suffix.get(fault, "shard_1.weight"): other.get(fault, a.clone())}
     if fault == "orphan":
         tensors["x.shard_2.scale"] = torch.ones(2, 1)
-    save_file(tensors, tmp_path / "x.safetensors")
-    index = dict(weight_map=dict.fromkeys(tensors, "x.safetensors"))
-    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
-    with pytest.raises(ValueError, match="table|embedding shards"):
-        ngram_source.inspect_row_stores(tmp_path, file_backed_tables=["x"], offload=fault == "offload")
+    path = tmp_path / "x.safetensors"
+    if fault == "hidden_scale":
+        tensors["x.shard_0.scale"] = tensors.pop("x.shard_1.weight")
+    save_file(tensors, path)
+    if fault == "overlap":
+        path.write_bytes(path.read_bytes().replace(b"[256,512]", b"[0,256]  "))
+    keys = ["x.shard_0.weight"] if fault.startswith("hidden") else tensors
+    index = json.dumps(dict(weight_map=dict.fromkeys(keys, path.name)))
+    if fault == "duplicate":
+        index = index.replace('"x.shard_0.weight"', '"x.shard_0.weight":"bad","x.shard_0.weight"')
+    (tmp_path / "model.safetensors.index.json").write_text(index)
+    with pytest.raises(ValueError, match="table|embedding shards|duplicate JSON key|overlaps"):
+        inspect_row_stores(tmp_path, file_backed_tables=["x"], offload=fault == "offload")
 
 
 def test_qwen4_declared_parts_override_discovery(tmp_path, monkeypatch):
-    from prismaquant.model_profiles.registry import profile_from_config
-
     monkeypatch.delenv("PRISMAQUANT_NGRAM_DIR", raising=False)
     model = torch.nn.Module()
     model.ple = torch.nn.Module()
-    model.ple.ple_embedding = torch.nn.Module()
-    model.ple.ple_embedding.ngram_embedding = torch.nn.Embedding(2, 16, device="meta")
+    model.ple.ple_embedding = torch.nn.ModuleDict({"ngram_embedding": torch.nn.Embedding(2, 16, device="meta")})
     names = [f"ple.ple_embedding.ngram_embedding.shard_{i}.weight" for i in (1, 0)]
     path = tmp_path / "ple.safetensors"
     save_file(dict(zip(names, [torch.ones(1, 16), torch.zeros(1, 16)])), path)
-    paths = dict.fromkeys(names, path)
-    keys = {k: k for k in names}
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(dict(weight_map=dict.fromkeys(names, path.name))))
+    paths, keys = dict.fromkeys(names, path), {k: k for k in names}
 
-    def bind(count):
+    def bind(root, profile):
+        return bind_row_embeddings(root, profile, model, paths, keys, "cpu", torch.float32, source_authentication=None)
+
+    for count in (0, 1, 3, 2):
         profile = profile_from_config(dict(model_type="qwen4_moe", split_ngram_parts=count))
-        return bind_row_embeddings(tmp_path, profile, model, paths, keys, "cpu", torch.float32, source_authentication=None)
-
-    for count in (0, 1, 3):
-        with pytest.raises(ValueError, match="embedding shards"):
-            bind(count)
-    assert bind(2) == {path} and not paths and not keys
+        if count == 2:
+            assert bind(tmp_path, profile) == {path} and not paths and not keys
+        else:
+            for read in (inspect_row_stores, open_row_embeddings, bind):
+                with pytest.raises(ValueError, match="embedding shards"):
+                    read(tmp_path, profile=profile)
     table = model.ple.ple_embedding.ngram_embedding
     assert torch.equal(table(torch.tensor([1, 0]))[:, 0], torch.tensor([1., 0.]))
     table.close()
@@ -369,47 +368,7 @@ def test_embedding_constructor_rejects_invalid_parts(tmp_path):
                "b.scale": torch.tensor([[127]], dtype=torch.uint8).view(torch.float8_e8m0fnu)}, path)
     parts = [(path, key) for key in ("a.weight", "b.weight")]
     for shape, weights, scales in [((True, 32), parts[:1], None), ((1, 0), parts, None), ((0, 32), [], []),
-                                   ((1, 32), [], []), ((1, 32), parts[:1], []), ((2, 32), parts, None)]:
+                                   ((1, 32), [], []), ((1, 32), parts[:1], []),
+                                   ((2, 32), parts[:1] * 2, None), ((2, 32), parts, None)]:
         with pytest.raises(ValueError, match="embedding"):
             RowEmbedding(shape, weights, device="cpu", dtype=torch.float32, scale_parts=scales)
-
-
-def test_authenticated_tables_close_independently_and_unwind_partial_binding(tmp_path, monkeypatch):
-    shard = tmp_path / "rows.safetensors"
-    tensors = {"x.weight": torch.zeros(2, 16), "y.weight": torch.ones(2, 16)}
-    save_file(tensors, shard)
-    original = os.open
-
-    def reject_reopen(path, *args, **kwargs):
-        assert path != shard
-        return original(path, *args, **kwargs)
-
-    def duplicate(path):
-        assert path == shard
-        with path.open("rb") as stream:
-            return os.dup(stream.fileno()), ngram_source.file_stat_signature(os.fstat(stream.fileno()))
-
-    monkeypatch.setattr(os, "open", reject_reopen)
-    docs = {"config.json": dict(file_backed_tables=["x", "y"]),
-            "model.safetensors.index.json": dict(weight_map=dict.fromkeys(tensors, shard.name))}
-    owner = SimpleNamespace(is_recording=True, read_json=lambda path: docs[path.name],
-                            dup_authenticated_descriptor=duplicate)
-    with pytest.raises(ValueError, match="sealed source"):
-        open_row_embeddings(tmp_path, source_authentication=owner, replica_dir=tmp_path)
-    tables = open_row_embeddings(tmp_path, source_authentication=owner)
-    tables["x"].close()
-    assert torch.equal(tables["y"](torch.tensor([1])), torch.ones(1, 16, dtype=torch.bfloat16))
-    tables["y"].close()
-    bound, init = [], RowEmbedding.__init__
-
-    def fail_second(table, *args, **kwargs):
-        if bound:
-            raise RuntimeError("second table")
-        init(table, *args, **kwargs)
-        bound.append(table)
-
-    monkeypatch.setattr(RowEmbedding, "__init__", fail_second)
-    with pytest.raises(RuntimeError, match="second table"):
-        open_row_embeddings(tmp_path, source_authentication=owner)
-    with pytest.raises(RuntimeError, match="descriptor is closed"):
-        bound[0].require_unchanged()

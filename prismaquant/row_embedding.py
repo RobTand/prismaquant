@@ -1,9 +1,9 @@
 """Read the requested embedding rows from immutable safetensors files."""
 from bisect import bisect_left
+from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
-import stat
 from threading import Lock
 import weakref
 
@@ -51,21 +51,12 @@ class _BoundDescriptor:
         self._finalizer()
 
 
-def _open_bound_descriptor(path: Path) -> _BoundDescriptor:
-    path = Path(path)
-    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(path, flags)
+def _bind_descriptor(path, fd, signature):
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError(f"embedding shard is not a regular file: {path}")
-        signature = file_stat_signature(info)
-        if file_stat_signature(os.stat(path)) != signature:
-            raise RuntimeError(f"embedding shard changed while opening: {path}")
+        return _BoundDescriptor(path, fd, signature)
     except BaseException:
         os.close(fd)
         raise
-    return _BoundDescriptor(path, fd, signature)
 
 
 def _plane_spans(groups, rows, plane, width):
@@ -105,10 +96,13 @@ class RowEmbedding(nn.Module):
         descriptors = []
         total = 0
         with ExitStack() as owned:
-            readers = {}
+            readers, seen = {}, set()
 
             def span(raw_path, name):
                 path = Path(raw_path)
+                if (path, name) in seen:
+                    raise ValueError("duplicate embedding part")
+                seen.add((path, name))
                 if path not in readers:
                     if handles is not None:
                         if path not in handles:
@@ -116,9 +110,9 @@ class RowEmbedding(nn.Module):
                         bound = handles[path]
                         fd = bound.require_unchanged(phase="after binding")
                     else:
-                        bound = _open_bound_descriptor(path)
+                        fd, _, signature = ngram_source._open_regular_fd(path)
+                        bound = _bind_descriptor(path, fd, signature)
                         owned.callback(bound.close)
-                        fd = bound.fd
                     reader = DescriptorShardReader(fd, "pt")
                     bound.require_unchanged(phase="after binding")
                     os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
@@ -165,9 +159,9 @@ class RowEmbedding(nn.Module):
             try:
                 live = file_stat_signature(os.stat(path))
             except OSError as exc:
-                raise RuntimeError(f"embedding replica metadata changed {phase}: {path}") from exc
+                raise RuntimeError(f"embedding metadata changed {phase}: {path}") from exc
             if live != signature:
-                raise RuntimeError(f"embedding replica metadata changed {phase}: {path}")
+                raise RuntimeError(f"embedding metadata changed {phase}: {path}")
 
     def require_unchanged(self, *, phase: str = "after binding") -> None:
         for bound in self._descriptors:
@@ -266,6 +260,7 @@ class _DrawCache:
         with self._lock:
             identity, batches = self._entries[table]
             draw = batches.get(None)
+            remaining = self.max_bytes - self.bytes_cached
         if identity != table._table_identity():
             raise RuntimeError("embedding table identity changed during draw")
         if draw is not None:
@@ -291,8 +286,7 @@ class _DrawCache:
         size = unique.nbytes + len(unique) * sum(cols * dtype.itemsize for cols, dtype in table._row_layout())
         with self._lock:
             self.misses += 1
-            over_budget = self.bytes_cached + size > self.max_bytes
-        if prefetch and over_budget:
+        if prefetch and size > remaining:
             table.require_unchanged()
             return None
         buffers = table._read_rows(unique)
@@ -301,7 +295,8 @@ class _DrawCache:
                 batches[key] = (unique.clone(), buffers) if prefetch else buffers
                 self.bytes_cached += size
             elif prefetch:
-                return None
+                draw = batches.get(key)
+                return draw[1] if table._draw_cache is self and draw and torch.equal(draw[0], unique) else None
         return buffers
 
 
@@ -309,6 +304,8 @@ class _DrawCache:
 def row_embedding_draw_cache(model_or_tables, *, max_bytes=_DRAW_BYTES):
     """Share one byte budget across the model's row tables for this draw."""
     modules = model_or_tables.modules() if isinstance(model_or_tables, nn.Module) else model_or_tables
+    if isinstance(modules, Mapping):
+        modules = modules.values()
     tables = {table for table in modules if isinstance(table, RowEmbedding)}
     if any(table._draw_cache is not None for table in tables):
         raise RuntimeError("embedding draw cache already active")
@@ -337,14 +334,15 @@ def _check_row_source(directory, source_authentication, replica_binding):
 
 
 def _open_row_tables(owned, checkpoint, layout, paths, *, device, dtype, profile, patterns,
-                     directory, source_authentication, replica_binding, submit_read=None):
-    tables, receipt, watched = {}, None, ()
+                     directory, source_authentication, replica_binding, submit_read=None, inspected=None):
+    tables, receipt = {}, None
+    watched = inspected.watched if inspected is not None else ()
     excluded = set(paths.values())
     with ExitStack() as replicas:
         if directory:
             directory = Path(directory)
             external, binding, fds, watched = ngram_source.open_replica_descriptors(
-                checkpoint, directory, profile=profile, file_backed_tables=patterns,
+                checkpoint, directory, profile=profile, file_backed_tables=patterns, inspected=inspected,
                 source_authentication=source_authentication, expected_binding=replica_binding,
                 verify_content=(source_authentication is not None or replica_binding is not None))
             for fd, _ in fds.values():
@@ -361,15 +359,19 @@ def _open_row_tables(owned, checkpoint, layout, paths, *, device, dtype, profile
                 if directory:
                     fd, signature = fds[path]
                     fd = os.dup(fd)
+                elif source_authentication is None:
+                    fd, signature = inspected.take_descriptor(path)
                 else:
                     fd, signature = source_authentication.dup_authenticated_descriptor(path)
-                handles[path] = _BoundDescriptor(path, fd, signature)
+                handles[path] = _bind_descriptor(path, fd, signature)
                 owned.callback(handles[path].close)
+                if not directory and inspected is not None and signature != inspected.shards[path][1]:
+                    raise ValueError(f"embedding shard changed after inspection: {path}")
             return path, key
 
         for name, (shape, pairs) in layout.items():
             # Each table can close independently, even when two tables share a shard.
-            handles = {} if directory or source_authentication is not None else None
+            handles = {} if directory or inspected is not None or source_authentication is not None else None
             table = RowEmbedding(shape, [part(w) for w, _ in pairs], device=device, dtype=dtype,
                                  scale_parts=[part(s) if s is not None else None for _, s in pairs],
                                  handles=handles, watched_metadata=watched, submit_read=submit_read)
@@ -383,21 +385,20 @@ def open_row_embeddings(checkpoint, *, device="cpu", dtype=torch.bfloat16, file_
     """Open the checkpoint's row tables without a model. The caller closes each table."""
     _check_row_source(replica_dir, source_authentication, replica_binding)
     checkpoint = Path(checkpoint)
-    stores = ngram_source.inspect_row_stores(checkpoint, profile=profile, file_backed_tables=file_backed_tables,
-                                             source_authentication=source_authentication)
-    layout, paths = {}, {}
-    for name, store in stores.items():
-        pairs = []
-        for p in store["parts"]:
-            pairs.append((p["weight"], p["scale"]))
-            paths[p["weight"]] = checkpoint / p["shard"]
-            if p["scale"] is not None:
-                paths[p["scale"]] = checkpoint / p["scale_shard"]
-        layout[name] = (store["rows"], store["dim"]), pairs
     with ExitStack() as owned:
-        tables, _, _ = _open_row_tables(
-            owned, checkpoint, layout, paths, device=device, dtype=dtype, profile=profile, patterns=file_backed_tables,
-            directory=replica_dir, source_authentication=source_authentication, replica_binding=replica_binding)
+        with ExitStack() as held:
+            source = ngram_source.RowStoreFiles(checkpoint, file_backed_tables, profile, source_authentication)
+            stores = source.inspect(held)
+            paths = {key: checkpoint / name for key, name in source.files.items()}
+            layout = {name: ((s["rows"], s["dim"]), [(p["weight"], p["scale"]) for p in s["parts"]])
+                      for name, s in stores.items()}
+            tables, _, _ = _open_row_tables(
+                owned, checkpoint, layout, paths, device=device, dtype=dtype, profile=profile, patterns=source.patterns,
+                directory=replica_dir, source_authentication=source_authentication, replica_binding=replica_binding,
+                inspected=source)
+            source.check()
+        for table in tables.values():
+            table.require_unchanged()
         owned.pop_all()
         return tables
 

@@ -1304,7 +1304,7 @@ class CaptureSourceAuthentication:
         self.require_unchanged()
         return dict(self._source_files)
 
-    def read_json(self, path):
+    def read_json(self, path, *, loads=None):
         with self._lock:
             name, state = self._file(path)
             if name.endswith('.safetensors'):
@@ -1329,8 +1329,11 @@ class CaptureSourceAuthentication:
                             state.setdefault('live_lease_sha256', digest)
                         self._verify_content(name, state, digest,
                                              state.get('live_lease_sha256', state['sha256']), len(raw))
-                text = raw.decode('utf-8')
-                value = _original_bootstrap_json(text) if self._original is not None else json.loads(text)
+                if loads is not None and self._original is None:
+                    value = loads(raw)
+                else:
+                    text = raw.decode('utf-8')
+                    value = _original_bootstrap_json(text) if self._original is not None else json.loads(text)
                 self._check_file(name, state)
                 return value
         finally:
