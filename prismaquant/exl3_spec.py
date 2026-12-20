@@ -46,7 +46,7 @@ TORCH_TO_WIRE_DTYPE = {
     "torch.int64": "I64", "torch.float16": "F16", "torch.bfloat16": "BF16", "torch.float32": "F32",
     "torch.float8_e4m3fn": "F8_E4M3", "torch.float8_e5m2": "F8_E5M2", "torch.bool": "BOOL", "torch.float64": "F64",
 }
-_WIDTH = dict(I8=1, U8=1, I16=2, I32=4, I64=8, F16=2, BF16=2, F32=4, BOOL=1, F64=8, F8_E4M3=1, F8_E5M2=1)
+_WIDTH = dict(I8=1, U8=1, I16=2, I32=4, I64=8, F16=2, BF16=2, F32=4, BOOL=1, F64=8, F8_E4M3=1, F8_E5M2=1, F8_E8M0=1)
 RESERVED_MUST_UNDERSTAND_TOKENS = frozenset({
     "per_expert_mixed_k", "split_gate_up_k", "extended_half_rates", "period16_mask",
     "custom_rotation", "native_fp8_fp4", "bf16_scales", "pad_tensors",
@@ -65,10 +65,15 @@ R_IN_ONLY = MappingProxyType(dict(DEFAULT_EXL3_ROTATION, sides="in_only"))
 DEFAULT_NATIVE_ROTATION = MappingProxyType(dict(kind="none", block_size=0, sides="none", scale_dtype="none"))
 _NATIVE = ("fp8_e4m3", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4", "nvfp4")
 _SIDECAR = "ngram_embedding.safetensors"
+_RING_SIDECAR = re.compile(r"ngram_embedding(?:-[A-Za-z0-9_.-]+)?\.safetensors")
 _MOE_PROJ_ALIAS = {"gate": "gate", "gate_proj": "gate", "w1": "gate", "up": "up", "up_proj": "up", "w3": "up",
                    "down": "down", "down_proj": "down", "w2": "down"}
 _ANY_EXPERT_LEAF_RE = re.compile(r"(.+\.experts)\.(\d+)\.(.+)")
 _ROUTED_NAME_RE = re.compile(r"(?:^|\.)\d+\.(?:gate|up|down|w1|w2|w3)(?:_proj)?$")
+
+def is_ring_sidecar(name) -> bool:
+    """A ring table file: the PLE sidecar or ``ngram_embedding-<table>.safetensors``. Never in the model index."""
+    return type(name) is str and _RING_SIDECAR.fullmatch(name) is not None and ".." not in name
 
 def _load_zstd():
     try:
@@ -614,7 +619,7 @@ def owning_leaf(key, leaves):
 def _physical(shards, index):
     tensors, files, pads, total = {}, {}, set(), 0
     for file, shard in shards.items():
-        length, size = shard["header_len"], shard["data_size"]
+        length, size, ring = shard["header_len"], shard["data_size"], is_ring_sidecar(file)
         _wire_dims(length, size)
         _wire_ok(length <= MAX_SAFETENSORS_HEADER_BYTES, f"{file} header_len")
         cursor = 0
@@ -628,12 +633,12 @@ def _physical(shards, index):
             tensors[key] = dtype, shape, count
             cursor = end
             if key.startswith(PAD_TENSOR_PREFIX):
-                _wire_ok(file != _SIDECAR and dtype == "U8" and len(shape) == 1, key)
+                _wire_ok(not ring and dtype == "U8" and len(shape) == 1, key)
                 pads.add(key)
-            if file != _SIDECAR:
+            if not ring:
                 files[key] = file
         _wire_ok(cursor == size, f"{file} data size")
-        total += size if file != _SIDECAR else 0
+        total += 0 if ring else size
     _wire_ok(files and (index is not None or (set(shards) == {"model.safetensors"} and not pads)), "model index")
     if index is not None:
         n = index["metadata"]["total_size"]
@@ -641,16 +646,20 @@ def _physical(shards, index):
     return tensors, files, pads
 
 def _ple_shapes(leaf, spec, shard):
-    md = shard["__metadata__"]
-    rows, dim, heads, layers = (spec[k] for k in ("rows", "dim", "heads", "layers"))
+    """A ``mul1_ring`` table is a PLE ring without the PLE head and layer tensors."""
+    md, rows, dim = shard["__metadata__"], spec["rows"], spec["dim"]
     bits, chunk = int(md["K"]), int(md["shard_rows"])
-    _wire_dims(heads, layers, chunk)
+    _wire_dims(chunk)
     price = exl3_ngram_bytes(rows, dim, bits)
     required = dict(format="exl3_ngram_trellis", version=NGRAM_FORMAT_VERSION, codebook=CODEBOOK,
                     K=str(bits), rows=str(rows), row_dim=str(dim), shard_rows=str(chunk), source="")
     _wire_ok(required.items() <= md.items(), "PLE metadata")
-    shapes = {"head_bias": ("F16", [heads, dim]), "head_offsets": ("I64", [heads]),
-              "head_vocab_sizes": ("I64", [heads]), "layer_multipliers": ("I64", [layers])}
+    shapes = {}
+    if spec["kind"] == "ple":
+        heads, layers = spec["heads"], spec["layers"]
+        _wire_dims(heads, layers)
+        shapes = {"head_bias": ("F16", [heads, dim]), "head_offsets": ("I64", [heads]),
+                  "head_vocab_sizes": ("I64", [heads]), "layer_multipliers": ("I64", [layers])}
     previous = None
     for n, start in enumerate(range(0, rows, chunk)):
         name = "trellis" if chunk >= rows and leaf + ".trellis" in shard["tensors"] else f"shard_{n}.trellis"
@@ -678,8 +687,13 @@ def _leaf_shapes(leaf, meta, spec, shards, markers, errors, defaults):
         tag = None if dtype is None else TORCH_TO_WIRE_DTYPE.get(dtype, dtype)
         _wire_ok(tag is None or tag in _WIDTH, f"{leaf} dtype")
         return {"": (tag, shape)}
-    if fmt is None and spec.get("kind") == "ple":
-        return _ple_shapes(leaf, spec, shards[_SIDECAR])
+    if spec.get("kind") in ("ple", "mul1_ring"):
+        _wire_ok(fmt is None, f"{leaf} quant_format")
+        sidecar = spec.get("sidecar", _SIDECAR)
+        _wire_ok(is_ring_sidecar(sidecar), f"{leaf} sidecar")
+        if spec["kind"] != "ple" or sidecar != _SIDECAR:
+            errors.append(f"{leaf}: {spec['kind']} table in {sidecar}")
+        return _ple_shapes(leaf, spec, shards[sidecar])
     if fmt is None and spec.get("kind") == "embed_tokens":
         v, h = spec["vocab_size"], spec["hidden_size"]
         if "trellis" not in entries:
@@ -930,23 +944,30 @@ def validate_strict_exllamav3_1_7(cfg, qcfg, shard_headers, marker_bytes_map, ar
             errors.append("tie_word_embeddings must be false")
         for group in arch_info.get("fused_groups", ()):
             _wire_ok(len({resolved_storage[leaf].get("quant_format") for leaf in group}) == 1, "fused codebook")
+        used_rings = set()
         for leaf, meta in resolved_storage.items():
             _wire_ok(meta.get("codebook", CODEBOOK) == CODEBOOK, f"{leaf} codebook")
             spec = expected[leaf]
             shapes = _leaf_shapes(leaf, meta, spec, shard_headers, marker_bytes_map, errors, defaults)
             stored = meta["stored_tensors"]
             _wire_ok(stored.keys() == {f"{leaf}.{s}" if s else leaf for s in shapes}, f"{leaf} suffixes")
+            if spec.get("kind") in ("ple", "mul1_ring"):
+                sidecar = spec.get("sidecar", _SIDECAR)
+                _wire_ok(sidecar not in used_rings and shard_headers[sidecar]["tensors"].keys() == stored.keys(),
+                         f"{leaf} sidecar {sidecar}")
+                used_rings.add(sidecar)
             for suffix, (tag, dims) in shapes.items():
                 key = f"{leaf}.{suffix}" if suffix else leaf
                 dtype, shape, count = tensors.pop(key)
                 desc = stored[key]
                 _wire_dims(*desc["shape"], desc["n_bytes"])
                 wire = TORCH_TO_WIRE_DTYPE.get(desc["dtype"], desc["dtype"])
-                _wire_ok((key in indexed) == (spec.get("kind") != "ple") and dtype == wire and tag in (None, dtype)
+                _wire_ok((key in indexed) == (spec.get("kind") not in ("ple", "mul1_ring")) and dtype == wire and tag in (None, dtype)
                          and shape == dims == desc["shape"] and count == desc["n_bytes"], key)
                 if dtype not in STRICT_DTYPES:
                     errors.append(f"{key}: {dtype}")
-        _wire_ok(tensors.keys() == pads, "unclaimed tensors")
+        _wire_ok(tensors.keys() == pads and used_rings == {f for f in shard_headers if is_ring_sidecar(f)},
+                 "unclaimed tensors or ring sidecars")
         if not errors:
             if any(m.get("quant_format") == EXTENDED_FORMAT for m in storage.values()):
                 errors.append(f"quant_format: {EXTENDED_FORMAT}")
