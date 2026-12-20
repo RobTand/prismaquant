@@ -41545,6 +41545,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/digests",
         "//:prismaquant/layer_streaming",
         "//:prismaquant/source_read_plan",
         "@pq_pip//pytest",
@@ -41841,6 +41842,16 @@ pq_py_test(
     name = "test_concentration_shared_expert_wire",
     path = "tests/test_concentration_shared_expert_wire.py",
     library = ":test_concentration_shared_expert_wire_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_exl3_paired_source_encode",
+    path = "tests/test_exl3_paired_source_encode.py",
+    library = ":test_exl3_paired_source_encode_lib",
     deps = [
         ":conftest",
     ],
@@ -43139,6 +43150,26 @@ pq_py_library(
         "//:prismaquant/measured_prices_rs",
         "//:prismaquant/measured_runtime_prices",
         "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "test_exl3_paired_source_encode_lib",
+    srcs = [
+        "test_exl3_paired_source_encode.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/exl3_cache",
+        "//:prismaquant/exl3_encode",
+        "//:prismaquant/exl3_spec",
+        "//:prismaquant/fp8_block_decode",
+        "//:prismaquant/memory_management",
+        "//:prismaquant/mxfp4_widen",
+        "//:prismaquant/source_read_plan",
+        "//:prismaquant/tensor_digests",
+        "@pq_pip//pytest",
+        "@pq_pip//torch",
     ],
 )
 

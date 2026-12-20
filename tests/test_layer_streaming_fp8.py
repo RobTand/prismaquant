@@ -25,6 +25,7 @@ from prismaquant.layer_streaming import (
     _build_fp8_scale_inv_map,
     _dequant_fp8_block_weight,
     _read_layer_to_device,
+    load_authenticated_source_weight,
 )
 
 CPU = torch.device("cpu")
@@ -382,3 +383,62 @@ def test_fp8_cast_order_and_exponent_rails_preserve_inputs():
     assert exponents.tolist() == [[0, 255]]
     with pytest.raises(ValueError, match="cast_multiply_order"):
         _dequant_fp8_block_weight(codes, scales, (32, 32), cast_multiply_order="guess")
+
+
+
+def test_authenticated_checkpoint_sources_match_the_streaming_decode(tmp_path):
+    """Paired MXFP4 and partial-block FP8 planes decode to the same BF16 words as the streaming teacher."""
+    from types import SimpleNamespace
+    from prismaquant.digests import bytes_sha256hex
+
+    gen = torch.Generator().manual_seed(4)
+    expert, dense, plain = (f"model.layers.0.{n}.weight" for n in ("mlp.experts.0.w1", "attn.o_proj", "attn.q_proj"))
+    tensors = {expert: torch.randint(-128, 128, (64, 64), generator=gen, dtype=torch.int8),
+               dense: torch.randn(80, 72, generator=gen).mul(8).to(torch.float8_e4m3fn),
+               plain: torch.randn(16, 32, generator=gen).bfloat16()}
+    scales = {name.removesuffix("weight") + "scale": torch.randint(118, 130, shape, generator=gen, dtype=torch.uint8)
+              .view(torch.float8_e8m0fnu) for name, shape in ((expert, (64, 4)), (dense, (3, 3)))}
+    shard = str(tmp_path / "model.safetensors")
+    save_file(tensors | scales, shard)
+    mapping = Fp8ScaleInvMap({name: (shard, name.removesuffix("weight") + "scale") for name in (expert, dense)},
+                             block=(32, 32), mxfp4_names=frozenset({expert}),
+                             config=dict(quantization_config=dict(expert_dtype="fp4", weight_block_size=[32, 32])))
+    teacher = {name: tensors[name] for name in (expert, dense)}
+    copies = SimpleNamespace(enabled=False, retain=lambda tensor: None, copy=lambda tensor, **kwargs: tensor)
+    assert _apply_source_scale_values(teacher, mapping, CPU, source_authentication=None, copies=copies) == 2
+    digest = lambda tensor: bytes_sha256hex(tensor.contiguous().view(torch.uint8).numpy().tobytes())  # noqa: E731
+    for name, expected in (teacher | {plain: tensors[plain]}).items():
+        source = load_authenticated_source_weight(shard, name, scale_map=mapping, digest=digest)
+        assert source.weight.dtype == torch.bfloat16 and source.logical_shape == tuple(expected.shape)
+        assert torch.equal(source.weight.view(torch.int16), expected.view(torch.int16)), name
+
+
+def test_load_authenticated_source_weight_honours_mxfp4_names_and_device_admission(tmp_path, monkeypatch):
+    """Explicit ``mxfp4_names`` match the teacher, and qualified original owners refuse CUDA before any read."""
+    from types import SimpleNamespace
+    from prismaquant import layer_streaming
+    from prismaquant.digests import bytes_sha256hex
+
+    gen = torch.Generator().manual_seed(7)
+    packed_key, scale_key = "p.weight", "p.scale"
+    codes = torch.randint(-128, 128, (64, 64), generator=gen, dtype=torch.int8)
+    scale = torch.randint(118, 130, (64, 4), generator=gen, dtype=torch.uint8)
+    shard = str(tmp_path / "explicit.safetensors")
+    save_file({packed_key: codes, scale_key: scale}, shard)
+    mapping = Fp8ScaleInvMap({packed_key: (shard, scale_key)}, block=(1, 32), mxfp4_names=frozenset({packed_key}))
+    teacher = {packed_key: codes}
+    copies = SimpleNamespace(enabled=False, retain=lambda tensor: None, copy=lambda tensor, **kwargs: tensor)
+    assert _apply_source_scale_values(teacher, mapping, CPU, source_authentication=None, copies=copies) == 1
+    digest = lambda tensor: bytes_sha256hex(tensor.contiguous().view(torch.uint8).numpy().tobytes())  # noqa: E731
+    src = load_authenticated_source_weight(shard, packed_key, scale_map=mapping, digest=digest)
+    assert src.logical_shape == (64, 128) and torch.equal(src.weight.view(torch.int16), teacher[packed_key].view(torch.int16))
+    opens = []
+    monkeypatch.setattr(layer_streaming, "_source_safe_open", lambda *a, **kw: opens.append((a, kw)))
+    owner = SimpleNamespace(
+        is_qualified_original_material=True,
+        require_material_device=lambda dev: (_ for _ in ()).throw(RuntimeError(f"refused {dev}")),
+    )
+    with pytest.raises(RuntimeError, match="refused cuda"):
+        load_authenticated_source_weight(shard, packed_key, scale_map=mapping, digest=digest,
+                                         device="cuda", source_authentication=owner)
+    assert opens == []

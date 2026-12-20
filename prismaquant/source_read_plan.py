@@ -143,17 +143,19 @@ class SourceTensorDescriptor:
     cast_multiply_order: str = "f32_before_cast"
 
 
-def source_descriptor(key, header, config=None, *, quantizable=True, metadata=None):
+def source_descriptor(key, header, config=None, *, quantizable=True, metadata=None, mxfp4=None):
     """Resolve a source view from safetensors metadata. No payload reads."""
     read = metadata or header.__getitem__
     row = read(key)
     shape, dtype = tuple(row["shape"]), row["dtype"]
     if dtype in ("BF16", "F16", "F32", "F64"):
+        if mxfp4 is True:
+            raise ValueError(f"{key}: declared MXFP4 requires packed I8/U8, got {dtype}")
         return SourceTensorDescriptor(key, dtype, shape, shape, quantizable)
     scale_key = source_scale_key(key, header)
     if scale_key is None:
         raise ValueError(f"missing checkpoint tensor {key}_scale_inv or sibling .scale for {dtype}")
-    return scaled_source_descriptor(key, row, scale_key, read(scale_key), config, quantizable=quantizable)
+    return scaled_source_descriptor(key, row, scale_key, read(scale_key), config, quantizable=quantizable, mxfp4=mxfp4)
 
 
 def scaled_source_descriptor(key, row, scale_key, scale, config, *, quantizable=True, mxfp4=None):
@@ -193,11 +195,12 @@ def scaled_source_descriptor(key, row, scale_key, scale, config, *, quantizable=
                                   scale_direction=direction, cast_multiply_order=order)
 
 
-def bind_source_scales(header, config=None, *, file_backed=frozenset(), scale_suffix=None):
+def bind_source_scales(header, config=None, *, file_backed=frozenset(), scale_suffix=None, mxfp4_keys=None):
     """Pair each scaled source tensor with one scale plane. Refuse missing, reused and orphan scales."""
     suffixes = (".scale", "_scale_inv", *([scale_suffix] if scale_suffix else []))
     scales = {k for k, row in header.items() if k.endswith(suffixes) or row["dtype"] == "F8_E8M0"}
-    pairs = {k: source_descriptor(k, header, config, quantizable=k not in file_backed)
+    pairs = {k: source_descriptor(k, header, config, quantizable=k not in file_backed,
+                                  mxfp4=None if mxfp4_keys is None else k in mxfp4_keys)
              for k, row in header.items() if k not in scales
              and (row["dtype"] in _SCALED_DTYPES or source_scale_key(k, header))}
     claimed = Counter(d.scale_key for d in pairs.values() if d.scale_key)

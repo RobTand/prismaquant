@@ -35691,7 +35691,7 @@ PR 8 adds 4.5, 5.5 and 6.5 bits per weight to the extended profile.
 `prismaquant/exl3_spec.py:432` requires `exl3_ext` for these rates, custom
 period-16 masks, custom rotations and BF16 scales. The descriptor binds the
 mask, rotation and scale type to the cache key and the release. The encoder
-checks backend support before it factors the Hessian (`prismaquant/exl3_encode.py:156`).
+checks backend support before it factors the Hessian (`prismaquant/exl3_encode.py:200`).
 PACT prices `EXL3_EXT` separately from `EXL3_MUL1` (`prismaquant/pact_v2_binder.py:260`).
 Both profiles keep the `exl3` method and `mul1` codebook. Serving stays disabled.
 
@@ -35705,7 +35705,7 @@ remain `"none"` and `False`. The `exllamav3-1.7-strict` profile requires
 uncompressed `tensor_storage` with explicit `stored_tensors` for each leaf.
 `config.json` and the index stay uncompressed. The `quantization_config` field
 in `config.json` contains only the summary. Hessian reuse requires the same input
-rotation (`prismaquant/exl3_encode.py:93`). Strict wire lookups require a `mul1`
+rotation (`prismaquant/exl3_encode.py:98`). Strict wire lookups require a `mul1`
 cache key (`prismaquant/pact_campaign_wire.py:1208`).
 
 PR 8c rejects every extended format in strict Stage 0 menus, including
@@ -35728,12 +35728,12 @@ Both deep-copy edited branches without mutating the source mapping, reject
 missing or non-dict parents, and reject overlapping or conflicting paths.
 
 Stage 0 plans DeepSeek-V4.1 text sources from unbuffered shard headers
-(`prismaquant/source_read_plan.py:410`). The planner reads `text_config` and
+(`prismaquant/source_read_plan.py:413`). The planner reads `text_config` and
 requires one explicit untied head across both config levels
 (`prismaquant/pact_campaign_plan.py:807`). `num_experts` and `n_routed_experts`
 must agree (`prismaquant/pact_campaign_plan.py:798`).
 `bind_source_scales` pairs each FP8, I8 or U8 tensor with one scale plane and
-rejects missing, reused and orphan scales (`prismaquant/source_read_plan.py:196`).
+rejects missing, reused and orphan scales (`prismaquant/source_read_plan.py:198`).
 Units use logical shapes. Each unit and its scale leave the fixed bytes, and
 `source_scales` records each pair (`prismaquant/pact_campaign_plan.py:907`).
 Routed units keep the checkpoint `w1`, `w3` and `w2` keys. `exl3_spec` maps
@@ -35747,6 +35747,29 @@ tensors from fixed bytes and from `total_unique_params`, refuses overlap with
 `fixed_bf16`, and lists them in `excluded_source_bytes`
 (`prismaquant/pact_campaign_plan.py:947`). Plans without scales or this key
 keep their bytes.
+
+The EXL3 encoder takes a DeepSeek-V4.1 source only after it decodes the paired
+planes. `authenticate_source_map` pairs every scale plane before it decodes a
+selected matrix and refuses to authenticate a scale plane directly
+(`prismaquant/fp8_block_decode.py:254`). MXFP4 and block FP8 use the streaming
+decode arithmetic. The decoder refuses NaN exponents, zero divisors and
+nonfinite results, then seals the decoded matrix digest
+(`prismaquant/fp8_block_decode.py:234`). The source id hashes both stored
+planes and every descriptor field (`prismaquant/fp8_block_decode.py:190`). The
+caller supplies the digest, for example `tensor_digests.tensor_sha256`, so the
+decoder adds no import. `load_authenticated_source_weight` enforces original
+material device admission before reading, forwards `mxfp4_names`, and reads a
+checkpoint pair through the streaming scale map
+(`prismaquant/layer_streaming.py:590`). The encoder verifies sealed sources
+against forgery and post-decode mutation (`prismaquant/fp8_block_decode.py:217`)
+and takes FP16, BF16, FP32 and FP64 weights only, so raw FP8 and packed planes
+stop (`prismaquant/exl3_encode.py:234`). A finalized Hessian records its source
+id and serves no other source (`prismaquant/exl3_encode.py:184`). Gate and up
+share one sealed `SharedSourceIdentity` from `combine_source_ids`
+(`prismaquant/fp8_block_decode.py:196`) whose membership is verified per unit
+(`prismaquant/fp8_block_decode.py:206`). When an encode carries a `source_id`,
+`Exl3Cache.put_encoded` refuses a cache key whose `source_id` differs
+(`prismaquant/exl3_cache.py:217`).
 
 Stage 0 accepts mixed strict and extended EXL3 menus only with
 `compat_profile="extended"` and an explicit `must_understand` list.
