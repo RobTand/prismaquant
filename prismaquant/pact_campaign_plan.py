@@ -955,9 +955,9 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
         shape = list(pairs[t].logical_shape) if t in pairs else header[t]["shape"]
         # Only a profile-declared lookup table or the input embedding at model width can leave the fixed bytes.
         lookup = t in backed and len(shape) == 2 and min(shape) > 0
-        embed = recipe(t) == recipe(profile.embedding_name() + ".weight") and shape == [text.get("vocab_size"), text.get("hidden_size")]
-        require(dict(raw=lookup or embed, ngram=lookup, embedding=embed and t not in pairs and header[t]["dtype"] in (
-            "BF16", "F16"))[kind], f"EXL3 {kind} table {t} is not an eligible lookup table")
+        embed = (recipe(t) == recipe(profile.embedding_name() + ".weight") and shape == [text.get("vocab_size"), text.get("hidden_size")]
+                 and t not in pairs and header[t]["dtype"] in ("BF16", "F16"))
+        require(dict(raw=lookup or embed, ngram=lookup, embedding=embed)[kind], f"EXL3 {kind} table {t} is not an eligible lookup table")
         if kind == "raw":
             return dict(disk_bytes=sum(spans[k] for k in plane(t)))
         return dict(zip(("vocab_size", "hidden_size") if kind == "embedding" else ("rows", "dim"), shape))

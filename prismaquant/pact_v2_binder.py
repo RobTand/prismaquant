@@ -663,6 +663,10 @@ def _bind_exl3(schedule, caps, workload):
                              "max_buckets_per_layer requires whole-layer MoE blocks")
     coverage.require(all(len({(owners[n], exl3_spec.exl3_owner_ranks(units[n], len(resident), n)) for n in group}) == 1
                          for group in cohorts), "split EXL3 cohort")
+    stack_owners = {}
+    for name, (stack, _, _) in roles.items():
+        ranks = exl3_spec.exl3_owner_ranks(units[name], len(resident), name, require=_exl3_require)
+        coverage.require(stack_owners.setdefault(stack, ranks) == ranks, f"{name}: split EXL3 stage cohort")
     options = tuple(chain.from_iterable(menus))
     phases = tuple(options[0].phase_ms)
     coverage.require(phases and all(o.phase_ms.keys() == set(phases) for o in options), "different EXL3 phases")

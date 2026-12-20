@@ -364,6 +364,13 @@ def test_moe_day_one_cohorts(tmp_path):
     del missing["units"]["layer.experts.0.gate_proj"]["structure"]
     with pytest.raises(CoverageError, match="missing EXL3 structure"):
         bind_exl3_problem(missing, CAPS)
+    # Cross-block routed stack rank splits must be rejected before per-block pricing.
+    split_units = {f"layers.0.ffn.experts.0.{p}": dict(in_features=256, out_features=256, structure="routed_moe",
+                                                       rank=1 if p == "w2" else 0) for p in ("w1", "w3", "w2")}
+    split_costs = {n: {K2: dict(b2=0.1, phase_ms={"capacity": "0"})} for n in split_units}
+    split_sched = prices(tmp_path / "split_stack", split_units, split_costs, fixed_wire=0, fixed_resident=[0, 0])
+    with pytest.raises(CoverageError, match="split EXL3 stage cohort"):
+        solve_exl3_schedule(split_sched, replace(CAPS, resident=(34816, 17408)))
     mislabeled = deepcopy(schedule)
     mislabeled["units"]["layer.experts.0.gate_proj"]["structure"] = "dense"
     with pytest.raises(CoverageError, match="expert-named unit cannot be dense"):

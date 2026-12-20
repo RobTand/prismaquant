@@ -647,8 +647,12 @@ def test_embedding_table_is_the_model_embedding(tmp_path):
     (dict(tensor="norm.weight", kind="raw"), {}, {}, "raw table norm.weight is not"),
     (dict(tensor="layers.0.ffn.gate.weight", kind="ngram", bits=4), {}, {}, "ngram table layers.0.ffn.gate.weight is not"),
     (dict(tensor="layers.0.engram.embed.weight", kind="embedding"), {}, {}, "embedding table layers.0.engram"),
-    *((dict(tensor="embed.weight", kind=k), dict(edit=lambda rows: rows.update({"embed.weight": ("BF16", (64, 64))})), {},
-       f"{k} table embed.weight is not") for k in ("raw", "embedding")),
+    *((dict(tensor="embed.weight", kind=k), dict(edit=edit), {}, f"{k} table embed.weight is not")
+      for k in ("raw", "embedding") for edit in (
+          lambda rows: rows.update({"embed.weight": ("BF16", (64, 64))}),
+          lambda rows: rows.update({"embed.weight": ("F32", (64, 128))}),
+          lambda rows: rows.update(fp8("embed", 64, 128)),
+      )),
     (dict(tensor="embed.weight", kind="raw"), {}, dict(fixed_bf16=["embed.weight"]), "fixed or a scale"),
 ])
 def test_only_lookup_tables_leave_fixed_bytes(tmp_path, table, fixture, change, pattern):

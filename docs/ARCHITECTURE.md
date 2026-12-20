@@ -35844,7 +35844,7 @@ for the head (`prismaquant/exl3_spec.py:1018`). Binding refuses tables or a
 memory model outside `fixed`, and requires the top-level totals to equal the
 prices of `fixed` (`prismaquant/pact_v2_binder.py:647`). The scope digest of a
 placed, partitioned or multi-rank schedule includes `fixed` and `partition`
-(`prismaquant/pact_v2_binder.py:698`).
+(`prismaquant/pact_v2_binder.py:702`).
 Plans without these keys keep their bytes, and `tensor_parallel` stays 1.
 
 Three artifact containers, one allocator (a fourth, the Gridbook codebook lane,
