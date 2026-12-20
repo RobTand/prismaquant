@@ -39,22 +39,26 @@ from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256h
 
 
 def _exl3_format_entry(fmt, **policy):
-    from .exl3_lane import EXTENDED_FAMILY, descriptor_for_format, format_lane
+    from . import atgq_spec, exl3_lane
+    from .atgq_lane import trellis_lane
 
-    family, _, rung = format_lane(fmt)
+    family, _, rung = (trellis_lane(fmt) or exl3_lane).format_lane(fmt)
+    if family == atgq_spec.FAMILY:
+        words = atgq_spec.atgq_rate(atgq_spec.parse_atgq_format_name(fmt)).words
+        return dict(grid=atgq_spec.CODEBOOK, q256=rung, quant_format=atgq_spec.QUANT_FORMAT, tile_words=words)
     entry = dict(grid="mul1", q256=rung)
-    if family == EXTENDED_FAMILY:
-        d = descriptor_for_format(fmt, **policy)
+    if family == exl3_lane.EXTENDED_FAMILY:
+        d = exl3_lane.descriptor_for_format(fmt, **policy)
         entry.update(quant_format=d.quant_format, ka=d.ka, period16_mask=d.period16_mask, tile_words=d.tile_words,
                      scale_dtype=d.scale_dtype, rotation=d.rotation_dict)
     return entry
 
 
 def format_entry(fmt):
-    from .exl3_lane import is_exl3_format_name
+    from .atgq_lane import trellis_lane
 
     fmt = candidate_format(fmt)
-    if is_exl3_format_name(fmt):
+    if trellis_lane(fmt) is not None:
         return _exl3_format_entry(fmt)
     family, _, rung = format_lane(fmt)
     from .tessera_formats import get_tessera_family

@@ -11,7 +11,8 @@ from math import ceil, lcm, prod
 from pathlib import Path
 from threading import Lock
 
-from . import exl3_lane, exl3_spec
+from . import atgq_spec, exl3_lane, exl3_spec
+from .atgq_lane import trellis_lane
 from .commingling_receipt import (
     ComminglingReceipt, LaunchPair, rate_of, check as receipt_check, exact_receipt_json, load_commingling_penalties, role_names_match, verify_coverage,
 )
@@ -193,8 +194,8 @@ def _parse_tessera_rung(fmt, structure):
 @lru_cache(maxsize=4096)
 def _bound_format_rate(fmt, structure):
     try:
-        if exl3_lane.is_exl3_format_name(fmt):
-            family, _, rate = exl3_lane.format_lane(fmt)
+        if (lane := trellis_lane(fmt)) is not None:
+            family, _, rate = lane.format_lane(fmt)
             return family, rate
         parsed = _parse_tessera_rung(fmt, structure)
         if parsed is not None:
@@ -253,16 +254,30 @@ def pqx_cohorts(units, gated, *, compat_profile=EXL3_COMPAT_STRICT, must_underst
     return groups.values(), roles
 
 
-def _trellis_words(fmt, unit, name, compat_profile, tokens):
-    """The rate and 16-bit words per tile of a trellis format. Each codec family owns one branch."""
+def _atgq_shard_bytes(in_features, out_features, *, rate, has_bias, name):
+    try:
+        return atgq_spec.atgq_linear_bytes(in_features, out_features, rate, has_bias=has_bias)
+    except atgq_spec.AtgqUnalignedShard as exc:
+        raise CoverageError(f"{name}: {exc}") from exc
+
+
+def _trellis_price(fmt, unit, name, compat_profile, tokens):
+    """The rate and shard byte function of a trellis format. Each codec family owns one branch."""
     family, q256 = _bound_format_rate(fmt, unit["structure"])
-    half = unit_allows_half_bits(unit, name)
+    half, bias = unit_allows_half_bits(unit, name), unit.get("has_bias", False)
+    if family == atgq_spec.FAMILY:
+        coverage.require(compat_profile == exl3_spec.COMPAT_EXTENDED, f"{fmt} requires the extended profile")
+        rate = atgq_spec.parse_atgq_format_name(fmt)
+        coverage.require(half or type(rate) is int, f"{name}: fractional ATGQ1 rate disabled")
+        return rate, partial(_atgq_shard_bytes, rate=rate, has_bias=bias, name=name)
     if family == exl3_lane.EXTENDED_FAMILY:
         r = extended_assignment_rate(fmt, compat_profile, tokens)
         coverage.require(half or not r.mask, f"{name}: fractional EXL3 rate disabled")
-        return r.k, r.words
-    rate = exl3_spec.validate_exl3_rate(exl3_spec.q256_to_rate(q256), allow_half_bits=half)
-    return rate, int(exl3_spec.TILE * rate)
+        rate, words = r.k, r.words
+    else:
+        rate = exl3_spec.validate_exl3_rate(exl3_spec.q256_to_rate(q256), allow_half_bits=half)
+        words = int(exl3_spec.TILE * rate)
+    return rate, partial(exl3_spec.trellis_linear_bytes, tile_words=words, has_bias=bias)
 
 
 def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_profile=EXL3_COMPAT_STRICT,
@@ -271,16 +286,15 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
     tokens = frozenset(must_understand)
     coverage.require(type(degree) is int and degree > 0, "invalid EXL3 degree")
     wire, resident = 0, [0] * degree
-    projections, stacks = {}, {}
+    projections, stacks, atgq = {}, {}, {}
     for name, fmt in assignment.items():
         unit = units[name]
-        coverage.require(exl3_lane.is_exl3_format_name(fmt), f"{name}: expected EXL3 format")
-        rate, words = _trellis_words(fmt, unit, name, compat_profile, tokens)
-        price = partial(exl3_spec.trellis_linear_bytes, tile_words=words, has_bias=unit.get("has_bias", False))
+        coverage.require(trellis_lane(fmt) is not None, f"{name}: expected EXL3 or ATGQ1 format")
+        rate, price = _trellis_price(fmt, unit, name, compat_profile, tokens)
         # A unit without owners keeps every rank. One owner holds a whole stage unit; several split or replicate it.
         owners = exl3_spec.exl3_owner_ranks(unit, degree, name, require=_exl3_require)
         if name in roles:
-            projections[roles[name]] = rate
+            (atgq if atgq_spec.is_atgq_format_name(fmt) else projections)[roles[name]] = rate
             coverage.require(stacks.setdefault(roles[name][0], owners) == owners, f"{name}: split EXL3 stage cohort")
         i, o = unit["in_features"], unit["out_features"]
         axis = unit.get("tp_axis", "replicated")
@@ -296,6 +310,9 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
             resident[r] += layout.resident_bytes
     exl3_spec.validate_moe_projection_cohorts(projections, gated=gated, compat_profile=compat_profile,
                                              must_understand=must_understand, max_buckets_per_layer=max_buckets_per_layer)
+    if atgq:  # The atgq1 token covers every ATGQ1 rate. Cohort tokens still follow the rates, whatever the codec.
+        needed, _, _ = exl3_spec.moe_cohort_tokens(projections | atgq, gated)
+        coverage.require(set(needed) <= tokens, f"routed ATGQ1 cohorts require {sorted(needed)}")
     return wire, tuple(resident)
 
 

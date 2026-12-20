@@ -35741,6 +35741,23 @@ apply opt-in `config_overrides` (recording non-empty overrides in the receipt).
 Both deep-copy edited branches without mutating the source mapping, reject
 missing or non-dict parents, and reject overlapping or conflicting paths.
 
+**ATGQ1 codec (research, not default).** `prismaquant/atgq_spec.py:1` defines the
+rotation-free `atgq1` trellis codec of the PQX 1.0 wire. Its 12 rates are 2 to 8
+bits per weight in half steps, including 6.5 (104 words per tile), without 7.5.
+The PACT names are `ATGQ1_KA{ka}_M{mask}`. The family `ATGQ1` is separate from
+`EXL3_*`, and `is_exl3_format_name` stays false for it. A leaf stores
+`L.ext.trellis` I16 `[K/16, N/16, T]`, the `L.atgq1` marker `0x31475441`, and
+`L.su [K]` and `L.sv [N]` scales. Wire bytes are `K*N*k2/16 + 2*(K+N) + 4`.
+Resident bytes omit the marker. ATGQ1 has no padding mode: each physical TP shard
+needs `K % 16 == 0` and `N % 16 == 0`, else `validate_pqx_assignment` refuses
+the cell with `atgq1_unaligned_shard` (`prismaquant/pact_v2_binder.py:264`).
+The reference render evaluates `RN32(RN32(C*su)*sv)` from the cubic book, and a
+SHA-256 pin checks the 1,021 codewords. The `atgq1` family in
+`prismaquant/lane_specs/exl3.json:1` names its own hook module,
+`prismaquant/atgq_lane.py:1`. A family-level `plugin` overrides the lane plugin
+(`prismaquant/lane_spec.py:65`). ATGQ1 has the `fp16_unquantized` activation
+contract, no INT8 prefill hint and no Tessera import. No profile exports it.
+
 Stage 0 plans DeepSeek-V4.1 text sources from unbuffered shard headers
 (`prismaquant/source_read_plan.py:413`). The planner reads `text_config` and
 requires one explicit untied head across both config levels

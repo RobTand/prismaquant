@@ -68,7 +68,7 @@ def family_hook(family: LaneFormatFamily, name: str):
     A declared family whose plugin lacks the hook is a defect in the lane,
     not an absence to route around, so this raises.
     """
-    plugin = lane_plugin(family.lane)
+    plugin = import_module(family.plugin) if family.plugin else lane_plugin(family.lane)
     hook = None if plugin is None else getattr(plugin, name, None)
     if hook is None:
         raise LookupError(

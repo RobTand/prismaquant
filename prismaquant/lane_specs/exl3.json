@@ -13,6 +13,10 @@
     "id": "exl3", "label": "EXL3", "name_prefix": "EXL3_",
     "requires_production_render": true, "rate_axis": true,
     "uniform_control_schema": "exl3.uniform_control.v1"
+  }, {
+    "id": "atgq1", "label": "ATGQ1", "name_prefix": "ATGQ1_", "plugin": "prismaquant.atgq_lane",
+    "requires_production_render": true, "rate_axis": true,
+    "uniform_control_schema": "exl3.uniform_control.v1"
   }],
   "endpoint": {"kind": "none"},
   "serve": {"command": ["${EXL3_SERVER}", "${MODEL}"]},

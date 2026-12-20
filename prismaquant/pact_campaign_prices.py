@@ -225,8 +225,9 @@ def slowest_rank_isolated(rank_trials, phases):
 def allowed_decoder_rates(allowed_formats, family, contract):
     """The decoder rates of one lane in an allowed-format list. A raw or MCW1 lookup format has no decoder rate."""
     from .pact_campaign_roles import format_lane
+    from .atgq_spec import FAMILY as ATGQ_FAMILY
     from .exl3_lane import EXTENDED_FAMILY, FAMILY
-    prefix = {FAMILY: "EXL3_", EXTENDED_FAMILY: "EXL3_EXT_"}.get(family, "TESSERA_")
+    prefix = {FAMILY: "EXL3_", EXTENDED_FAMILY: "EXL3_EXT_", ATGQ_FAMILY: "ATGQ1_"}.get(family, "TESSERA_")
     return {rate for f in allowed_formats if f.startswith(prefix) and not (family == FAMILY and f.startswith("EXL3_EXT_"))
             and not is_mcw1_format(f)
             for owner, activation, rate in [format_lane(f)] if (owner, activation) == (family, contract)}
