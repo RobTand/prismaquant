@@ -996,6 +996,11 @@ class ModelProfile(ABC):
                 return tuple(names)
         return ("w1", "w2", "w3")
 
+    def linear_leaves(self) -> tuple[str, ...]:
+        """Body matrix leaves that are linear layers in addition to `*proj*` leaves. Empty when undeclared."""
+        spec = self.structure_spec()
+        return tuple(getattr(spec, "linear_leaves", ()))
+
     def _fallback_packed_expert_format_groups(self) -> tuple[tuple[str, ...], ...]:
         """Common legacy packed-MoE coupling groups for profiles without specs.
 

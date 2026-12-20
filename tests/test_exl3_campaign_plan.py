@@ -1,5 +1,6 @@
 """CPU only. One worker uses at most 1 GiB. Uses synthetic checkpoints only."""
 import json
+from math import prod
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -330,3 +331,191 @@ def test_tessera_only_stages_refuse_exl3_plan(tmp_path, monkeypatch):
     monkeypatch.setattr(pact_campaign_report, "authenticate_catalog_recipe", lambda *args: {})
     with pytest.raises(ValueError, match=r"checkpoint catalog verification requires a tessera plan, got lane='exl3'"):
         catalog._verify_catalog_revisions(dict(catalog=tmp_path), {}, {}, spec, {}, None, {})
+
+
+ROUTED, SHARED = "layers.0.ffn.experts", "layers.0.ffn.shared_experts"
+ATTN = dict(wq_a=(64, 128), wq_b=(128, 64), wkv=(40, 128), wo_a=(64, 128), wo_b=(128, 64))
+WIDTH = dict(BF16=2, F32=4, F8_E4M3=1, F8_E8M0=1, I8=1, U8=1)
+
+
+def fp8(name, rows, cols, dtype="F8_E4M3"):
+    return {f"{name}.weight": (dtype, (rows, cols)), f"{name}.scale": ("F8_E8M0", (-(-rows // 32), -(-cols // 32)))}
+
+
+def dsv41(root, *, edit=lambda rows: None, config_edit=lambda config: None, **text):
+    """A header-only DeepSeek-V4.1 layout: MXFP4 routed pairs, 32x32 FP8 pairs, a 1x32 FP8 table and side modules."""
+    text = dict(model_type="deepseek_v41_text", num_hidden_layers=1, num_nextn_predict_layers=1, hidden_size=128,
+                moe_intermediate_size=64, n_routed_experts=2, vocab_size=64, tie_word_embeddings=False) | text
+    config = dict(model_type="deepseek_v41", architectures=["DeepseekV41ForCausalLM"], text_config=text,
+                  quantization_config=dict(weight_block_size=[32, 32], scale_fmt="ue8m0", expert_dtype="fp4"))
+    rows = {"embed.weight": ("BF16", (64, 128)), "head.weight": ("BF16", (64, 128)), "norm.weight": ("BF16", (128,)),
+            "image_start": ("BF16", (128,)), "image_newline": ("BF16", (128,)), "aligner.w1.weight": ("BF16", (16, 16)),
+            "aligner.w1.bias": ("BF16", (16,)), "vision.blocks.0.attn.wqkv.weight": ("BF16", (48, 16))}
+    for layer in ("layers.0", "mtp.0"):
+        for leaf, shape in ATTN.items():
+            rows |= fp8(f"{layer}.attn.{leaf}", *shape)
+        for leaf, shape in dict(w1=(64, 128), w2=(128, 64), w3=(64, 128)).items():
+            rows |= fp8(f"{layer}.ffn.shared_experts.{leaf}", *shape)
+            for e, dtype in enumerate(("I8", "U8")):
+                rows |= {f"{layer}.ffn.experts.{e}.{leaf}.weight": (dtype, (shape[0], shape[1] // 2)),
+                         f"{layer}.ffn.experts.{e}.{leaf}.scale": ("F8_E8M0", (shape[0], shape[1] // 32))}
+        rows |= {f"{layer}.{k}": (dtype, shape) for k, dtype, shape in (
+            ("attn_norm.weight", "BF16", (128,)), ("attn.q_norm.weight", "BF16", (64,)), ("attn.attn_sink", "F32", (8,)),
+            ("ffn.gate.weight", "BF16", (2, 128)), ("ffn.gate.bias", "F32", (2,)), ("ffn.gate.bias_vl", "F32", (2,)),
+            ("hc_attn_fn", "F32", (4, 16)), ("hc_attn_scale", "F32", (3,)))}
+    rows |= fp8("layers.0.engram.embed", 10, 64) | {"layers.0.engram.embed.scale": ("F8_E8M0", (10, 2))}
+    rows |= fp8("layers.0.engram.wkv", 64, 128) | fp8("layers.0.attn.indexer.wq_b", 64, 64)
+    rows |= {"layers.0.engram.k_weight": ("BF16", (8,)), "layers.0.attn.indexer.weights_proj.weight": ("BF16", (8, 128)),
+             "layers.0.attn.compressor.wkv.weight": ("BF16", (32, 128))}
+    edit(rows)
+    config_edit(config)
+    header, end = {}, 0
+    for name, (dtype, shape) in rows.items():
+        header[name] = dict(dtype=dtype, shape=list(shape), data_offsets=[end, end := end + WIDTH[dtype] * prod(shape)])
+    raw = json.dumps(header).encode()
+    raw += b" " * (-len(raw) % 8)
+    (root / "model.safetensors").write_bytes(len(raw).to_bytes(8, "little") + raw + bytes(end))
+    (root / "model.safetensors.index.json").write_text(json.dumps(dict(weight_map=dict.fromkeys(rows, "model.safetensors"))))
+    (root / "config.json").write_text(json.dumps(config))
+    return dict(model=".", lane="exl3", tensor_parallel=1, excluded_components=["vision", "mtp"],
+                candidate_formats=dict(dense=[K2, HALF, K3], routed_moe=[K2, K3], lm_head=[HEAD])), header
+
+
+def test_dsv41_text_plan_binds_paired_sources(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "tessera", None)
+    spec, header = dsv41(tmp_path)
+    plan, topo = planner.campaign_plan_documents(spec, tmp_path)
+    attention = [f"layers.0.attn.{leaf}" for leaf in ATTN]
+    members = [f"{ROUTED}.{e}.{leaf}" for e in (0, 1) for leaf in ("w1", "w3", "w2")]
+    assert sorted(plan["units"]) == sorted([*attention, *(f"{SHARED}.{w}" for w in ("w1", "w2", "w3")), *members, "head"])
+    assert plan["output_head_tensor"] == "head.weight" and plan["source_keys"]["head"] == "head.weight"
+    assert plan["rank_shapes"][f"{ROUTED}.1.w1"] == [64, 128] and plan["rank_shapes"][f"{ROUTED}.1.w2"] == [128, 64]
+    assert plan["rank_shapes"]["layers.0.attn.wkv"] == [40, 128] and plan["quantizable_params"] == 119808
+    assert plan["expert_units"][f"{ROUTED}.0.w2"] == dict(tensor=f"{ROUTED}.0.w2.weight", rows=128, cols=64, expert=0,
+                                                          projection="w2", group="w2", source_layout="unpacked")
+    assert plan["source_scales"] == {u: (plan["source_keys"].get(u) or plan["expert_units"][u]["tensor"]).removesuffix(
+        "weight") + "scale" for u in plan["units"] if u != "head"}
+    blocks = {b["module"]: b for b in topo["blocks"]}
+    assert blocks[ROUTED]["members"] == tuple(members)
+    assert all(blocks[m]["candidate_formats"] == ((K2, K2), (K3, K3)) for m in attention)
+    assert blocks[f"{SHARED}.w1"]["candidate_formats"] == ((K2, K2), (HALF, HALF), (K3, K3))
+    assert plan["units"][f"{ROUTED}.0.w1"]["allow_half_bits"] and not plan["units"]["layers.0.attn.wq_a"]["allow_half_bits"]
+    weights = {*plan["source_keys"].values(), *(u["tensor"] for u in plan["expert_units"].values())}
+    parts = [weights, set(plan["source_scales"].values()), set(plan["fixed_source_bytes"]), set(plan["excluded_source_bytes"])]
+    assert sum(map(len, parts)) == len(header) and set().union(*parts) == header.keys()
+    assert set(plan["excluded_source_bytes"]) == {k for k in header if k.startswith(("mtp.", "vision.", "aligner.", "image_"))}
+    assert {"layers.0.engram.embed.scale", "layers.0.engram.wkv.scale", "layers.0.ffn.gate.weight"} <= plan["fixed_source_bytes"].keys()
+    assert topo["fixed_wire"] == sum(plan["fixed_source_bytes"].values()) == sum(
+        b - a for k, row in header.items() if k in plan["fixed_source_bytes"] for a, b in (row["data_offsets"],))
+    assert plan["total_unique_params"] == 146711 and plan["unquantizable_unique_params"] == 26903
+    groups, roles = exl3_cohorts(plan["units"], plan["gated"])
+    assert sorted(map(len, groups)) == [1] * 9 + [2, 4]
+    assignment = {n: K3 if n.endswith("w2") else K2 for n in plan["expert_units"]}
+    validate_exl3_assignment(assignment, plan["units"], roles, True, 1)
+    with pytest.raises(ValueError, match="split_gate_up_k"):
+        validate_exl3_assignment(assignment | {f"{ROUTED}.{e}.w1": K3 for e in (0, 1)}, plan["units"], roles, True, 1)
+    spec["candidate_formats"]["dense"] = MENU
+    plan, topo = planner.campaign_plan_documents(dict(spec, **EXT), tmp_path)
+    blocks = {b["module"]: b for b in topo["blocks"]}
+    assert all(blocks[m]["candidate_formats"] == tuple((f, f) for f in MENU[::2]) for m in attention)
+    assert blocks[f"{SHARED}.w2"]["candidate_formats"] == tuple((f, f) for f in MENU)
+    spec.pop("excluded_components")
+    plan, _ = planner.campaign_plan_documents(dict(spec, **EXT), tmp_path)
+    assert "excluded_source_bytes" not in plan and "mtp.0.attn.wq_a.scale" in plan["fixed_source_bytes"]
+    assert plan["total_unique_params"] == 260150 and plan["unquantizable_unique_params"] == 140342
+
+
+@pytest.mark.parametrize("text,root,pattern", [
+    (dict(tie_word_embeddings=None), {}, "expected an untied head"),
+    (dict(tie_word_embeddings=True), {}, "expected an untied head"),
+    ({}, dict(tie_word_embeddings=True), "expected an untied head"),
+    (dict(tie_word_embeddings="false"), {}, "tie_word_embeddings must be a boolean"),
+    (dict(num_experts=3), {}, "conflicting EXL3 expert counts"),
+    ({}, dict(num_experts=3), "conflicting EXL3 expert counts"),
+    *((dict(n_routed_experts=n), {}, "conflicting EXL3 expert counts") for n in (True, 0, "2")),
+])
+def test_dsv41_config_refusals(tmp_path, text, root, pattern):
+    def config_edit(config):
+        config.update(root)
+        config["text_config"] = {k: v for k, v in (config["text_config"] | text).items() if v is not None}
+
+    spec, _ = dsv41(tmp_path, config_edit=config_edit)
+    with pytest.raises(ValueError, match=pattern):
+        planner.campaign_plan_documents(spec, tmp_path)
+
+
+def test_dsv41_accepts_agreeing_declarations(tmp_path):
+    spec, _ = dsv41(tmp_path, num_experts=2, config_edit=lambda c: c.update(tie_word_embeddings=False, num_experts=2))
+    plan, _ = planner.campaign_plan_documents(spec, tmp_path)
+    assert plan["stacks"][ROUTED]["experts"] == 2
+
+
+@pytest.mark.parametrize("edit,pattern", [
+    (lambda r: r.pop("layers.0.attn.wq_a.scale"), r"missing checkpoint tensor layers\.0\.attn\.wq_a\.weight_scale_inv"),
+    (lambda r: r.update({"layers.0.attn.ghost.scale": ("F8_E8M0", (1, 1))}), r"orphan source scales \['layers\.0\.attn\.ghost"),
+    (lambda r: r.update({"layers.0.attn.q_norm.scale": ("F8_E8M0", (2,))}), "orphan source scales"),
+    (lambda r: r.update({"layers.0.attn.wq_a.scale": ("F8_E8M0", (4, 2))}), "transposed scale grid"),
+    (lambda r: r.update({f"{ROUTED}.0.w1.scale": ("F8_E8M0", (64, 2))}), "declared MXFP4 requires packed I8/U8"),
+    (lambda r: r.update({"layers.0.engram.embed.scale": ("F8_E8M0", (1, 2))}), "transposed scale grid"),
+    (lambda r: r.update({"layers.0.attn.mystery.weight": ("BF16", (8, 128))}), r"unrecognized EXL3 matrix layers\.0\.attn\.mystery"),
+    (lambda r: r.update({"layers.0.attn.mystery": ("BF16", (8, 128))}), r"unrecognized EXL3 matrix layers\.0\.attn\.mystery"),
+    (lambda r: r.update({"layers.0.attn.wo_b.bias": ("BF16", (128,))}), r"invalid EXL3 linear layers\.0\.attn\.wo_b\.weight"),
+    (lambda r: r.update({"layers.0.attn.wo_b.weight": ("F32", (128, 64))}), "orphan source scales"),
+    (lambda r: r.update({"layers.0.attn.wo_b.weight": ("F32", (128, 64))}) or r.pop("layers.0.attn.wo_b.scale"),
+     r"invalid EXL3 linear layers\.0\.attn\.wo_b\.weight"),
+    (lambda r: r.update({f"{ROUTED}.0.gate_proj.weight": r.pop(f"{ROUTED}.0.w1.weight"),
+                         f"{ROUTED}.0.gate_proj.scale": r.pop(f"{ROUTED}.0.w1.scale")}), "unsupported expert layout"),
+])
+def test_dsv41_source_refusals(tmp_path, edit, pattern):
+    spec, _ = dsv41(tmp_path, edit=edit)
+    with pytest.raises(ValueError, match=pattern):
+        planner.campaign_plan_documents(spec, tmp_path)
+
+
+def test_dsv41_reused_scale_and_text_scope(tmp_path, monkeypatch):
+    spec, _ = dsv41(tmp_path)
+    for value in (["audio"], ["vision", "vision"], "vision"):
+        with pytest.raises(ValueError, match="invalid EXL3 excluded_components"):
+            planner.campaign_plan_documents(dict(spec, excluded_components=value), tmp_path)
+    with pytest.raises(ValueError, match=r"invalid fixed_bf16 group aligner\.w1\.weight"):
+        planner.campaign_plan_documents(dict(spec, fixed_bf16=["aligner.w1.weight"]), tmp_path)
+    # Verify unbuffered header reads stop at the exact 8 + header_len kernel offset on small headers.
+    shard = tmp_path / "small.safetensors"
+    raw = json.dumps({"t": dict(dtype="BF16", shape=[64, 128], data_offsets=[0, 16384])}).encode()
+    raw += b" " * (-len(raw) % 8)
+    shard.write_bytes(len(raw).to_bytes(8, "little") + raw + bytes(16384))
+    offsets, real_open = [], open
+
+    class RawProbe:
+        def __init__(self, fh):
+            self._fh = fh
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            offsets.append(self._fh.tell())
+            self._fh.close()
+
+        def read(self, n):
+            return self._fh.read(n)
+
+    def checked_open(path, mode="r", *args, **kwargs):
+        assert mode == "rb" and kwargs.get("buffering") == 0
+        return RawProbe(real_open(path, mode, *args, **kwargs))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(source_read_plan, "open", checked_open, raising=False)
+        header, base, _size = source_read_plan.read_safetensors_header(str(shard))
+    assert base == 8 + len(raw) and "t" in header and offsets == [8 + len(raw)]
+    pair = source_read_plan.source_scale_key
+    monkeypatch.setattr(source_read_plan, "source_scale_key",
+                        lambda key, inventory: pair("layers.0.attn.wq_a.weight" if key == "layers.0.attn.wo_a.weight" else key, inventory))
+    with pytest.raises(ValueError, match=r"reused source scales \['layers\.0\.attn\.wq_a\.scale'\]"):
+        planner.campaign_plan_documents(spec, tmp_path)
+    qwen = tmp_path / "qwen"
+    qwen.mkdir()
+    spec = checkpoint(qwen)
+    (qwen / "config.json").write_text(json.dumps(json.loads((qwen / "config.json").read_bytes()) | dict(text_config=[1])))
+    with pytest.raises(ValueError, match="invalid EXL3 text_config"):
+        planner.campaign_plan_documents(spec, qwen)
