@@ -1071,3 +1071,25 @@ def exl3_fixed_bytes(spec, *, require=_wire_ok):
     names = [entry["tensor"] for entry, _ in entries if "tensor" in entry]
     require(len(set(names)) == len(names) and max(wire, *resident) < 2**63, "fixed bytes total or repeated table tensor")
     return wire, tuple(resident)
+
+
+def price_row_stores(stores, bits, *, streamed=True) -> dict:
+    """Price each ring table. The raw total requires a byte count for every source table."""
+    _wire_ok(isinstance(stores, Mapping) and stores and all(type(k) is str and k for k in stores), "row stores")
+    rates = bits if isinstance(bits, Mapping) else dict.fromkeys(stores, bits)
+    _wire_ok(rates.keys() == stores.keys(), "row store rates")
+    tables = {}
+    for name in sorted(stores):
+        store = stores[name]
+        _wire_ok(isinstance(store, Mapping), f"{name} row store")
+        rows, dim, rate = store.get("rows"), store.get("dim"), rates[name]
+        price = exl3_ngram_bytes(rows, dim, rate, streamed=streamed)
+        tables[name] = dict(rows=rows, dim=dim, bits=rate, streamed=streamed, **vars(price))
+        if "raw_bytes" in store:
+            raw = store["raw_bytes"]
+            _wire_ok(type(raw) is int and raw >= 0, f"{name} raw_bytes")
+            tables[name]["raw_bytes"] = raw
+    return dict(tables=tables, total_disk_bytes=sum(t["disk_bytes"] for t in tables.values()),
+                total_resident_bytes=sum(t["resident_bytes"] for t in tables.values()),
+                total_raw_bytes=sum(t["raw_bytes"] for t in tables.values())
+                if all("raw_bytes" in t for t in tables.values()) else None)

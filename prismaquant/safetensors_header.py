@@ -124,7 +124,11 @@ def safetensors_header_spans(
 ) -> tuple[tuple[int, int, str], ...]:
     """Validate one header and return its exact contiguous payload geometry."""
 
-    header = _strict_json_object(raw_header, where=where)
+    return validate_header_spans(_strict_json_object(raw_header, where=where), data_bytes=data_bytes, where=where)
+
+
+def validate_header_spans(header: Mapping, *, data_bytes: int, where: str) -> tuple[tuple[int, int, str], ...]:
+    """Check every tensor in a decoded header against the same payload."""
     spans: list[tuple[int, int, str]] = []
     for tensor_name, descriptor in header.items():
         if tensor_name == "__metadata__":

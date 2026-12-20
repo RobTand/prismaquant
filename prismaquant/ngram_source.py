@@ -1,5 +1,5 @@
 """Bind a row-only safetensors replica to its original checkpoint on the staging host."""
-from contextlib import ExitStack
+from contextlib import AbstractContextManager, ExitStack
 from fnmatch import fnmatchcase
 import json
 import os
@@ -8,7 +8,7 @@ import stat
 
 from .digests import DIRECT_ASCII_SPACED_STRICT, IncrementalSha256, chunks_sha256hex, is_sha256hex
 from .file_identity import file_stat_signature
-from .safetensors_header import read_descriptor_header
+from .safetensors_header import _strict_json_object, read_descriptor_header, validate_header_spans
 from .source_read_plan import tensor_span
 
 
@@ -40,16 +40,33 @@ def table_modules(names, patterns, *, required=True):
     return selected
 
 
+def _table_module(key):
+    name, _, leaf = key.rpartition(".")
+    if leaf in ("weight", "scale"):
+        stem, _, part = name.rpartition(".")
+        return stem if part.startswith("shard_") and part[6:].isdigit() else name
+
+
 def table_tensors(table, patterns=None, *, required=True):
-    modules = {}
-    for key in table:
-        name, _, leaf = key.rpartition(".")
-        if leaf in ("weight", "scale"):
-            stem, _, part = name.rpartition(".")
-            modules[key] = stem if part.startswith("shard_") and part[6:].isdigit() else name
+    modules = {key: name for key in table if (name := _table_module(key)) is not None}
     selected = table_modules(set(modules.values()), ("ngram_embedding",) if patterns is None else patterns,
                              required=required)
     return {key: table[key] for key, name in modules.items() if name in selected}
+
+
+def table_parts(table, keys, profile=None):
+    """Return weight and scale keys in row order. Match the complete roster."""
+    if table + ".weight" in keys:
+        names = [table + ".weight"]
+    elif hasattr(profile, "embedding_shards"):
+        names = [f"{table}.{suffix}" for suffix in profile.embedding_shards()]
+    else:
+        count = sum(key.endswith(".weight") for key in keys)
+        names = [f"{table}.shard_{i}.weight" for i in range(count)]
+    scales = [name.removesuffix(".weight") + ".scale" for name in names]
+    if not names or keys not in (set(names), set(names + scales)):
+        raise ValueError(f"incomplete or extra embedding shards for {table}")
+    return [(name, scale if scale in keys else None) for name, scale in zip(names, scales)]
 
 
 def validate_table_headers(headers, *, offload=False):
@@ -76,14 +93,25 @@ def validate_table_headers(headers, *, offload=False):
                 raise ValueError(f"invalid table payload for {key}")
 
 
-def _patterns(checkpoint, patterns, owner=None):
-    path = checkpoint / "config.json"
+def _metadata(path, owner, watched):
+    if owner is None:
+        value, signature = _read_checked_json(path)
+    else:
+        value = owner.read_json(path, loads=lambda raw: _strict_json_object(raw, where=str(path)))
+        signature = file_stat_signature(owner.file_stat(path))
+    if watched is not None:
+        watched.append((path, signature))
+    return value
+
+
+def _patterns(checkpoint, patterns, owner=None, profile=None, watched=None):
     if patterns is not None:
         return patterns
-    if owner is None and not path.exists():
-        return None
-    config = owner.read_json(path) if owner is not None else _read_checked_json(path)[0]
-    return table_patterns(None, config)
+    path = checkpoint / "config.json"
+    config = None
+    if owner is not None or path.exists():
+        config = _metadata(path, owner, watched)
+    return table_patterns(None, config, profile)
 
 
 def _shards_from_table(table, root, patterns):
@@ -125,7 +153,119 @@ def _read_checked_json(path: Path):
             raise ValueError(f"n-gram metadata changed during read: {path}")
     finally:
         os.close(fd)
-    return json.loads(raw), signature
+    return _strict_json_object(raw, where=str(path)), signature
+
+
+class _RowHeader(AbstractContextManager):
+    """Read a borrowed descriptor and supply the capture owner's header proof."""
+
+    def __init__(self, fd, where):
+        def digest(prefix, blob):
+            self.header_digest = chunks_sha256hex((prefix, blob)), len(prefix) + len(blob)
+
+        self.layout = read_descriptor_header(
+            fd, loads=lambda raw: _strict_json_object(raw, where=str(where)), consume=digest)
+        header, base, size = self.layout
+        validate_header_spans(header, data_bytes=size - base, where=str(where))
+
+    def metadata(self):
+        return self.layout[0]
+
+    def __exit__(self, *exc):
+        pass
+
+
+class RowStoreFiles:
+    """Hold the selected checkpoint generation until the last table binds."""
+
+    def __init__(self, checkpoint, patterns, profile, owner):
+        self.checkpoint, self.profile, self.owner = checkpoint, profile, owner
+        self.watched, self.shards, self.pending = [], {}, {}
+        self.patterns = _patterns(checkpoint, patterns, owner, profile, self.watched)
+        index = _metadata(checkpoint / "model.safetensors.index.json", owner, self.watched)["weight_map"]
+        self.files = _shards_from_table(index, checkpoint, self.patterns)
+        self.groups = {}
+        for key in self.files:
+            self.groups.setdefault(_table_module(key), set()).add(key)
+        self.prefixes = tuple(table + "." for table in self.groups)
+        if any(key.startswith(self.prefixes) and key not in self.files for key in index):
+            raise ValueError("unexpected tensor under a file-backed table")
+
+    def table_keys(self, files, name, header):
+        keys = {k for k, shard in files.items() if shard == name}
+        if keys != {k for k in header if k.startswith(self.prefixes)}:
+            raise ValueError(f"table tensors differ from the index in {name}")
+        return keys
+
+    def inspect(self, owned, offload=False):
+        headers, sizes = {}, {}
+        for name in sorted(set(self.files.values())):
+            path = self.checkpoint / name
+            if self.owner is None:
+                cleanup = self.pending[path] = owned.enter_context(ExitStack())
+                fd, _, signature = _open_regular_fd(path)
+                cleanup.callback(os.close, fd)
+                header = _RowHeader(fd, path).metadata()
+            else:
+                fd, signature = None, file_stat_signature(self.owner.file_stat(path))
+                with self.owner.safe_open(_RowHeader, path, where=path) as reader:
+                    header = reader.metadata()
+            self.shards[path] = fd, signature
+            for key in self.table_keys(self.files, name, header):
+                headers[key] = header[key]
+                start, end = header[key]["data_offsets"]
+                sizes[key] = end - start
+        validate_table_headers(headers, offload=offload)
+        stores = _stores(self.files, self.groups, headers, sizes, self.profile)
+        self.check()
+        return stores
+
+    def take_descriptor(self, path):
+        """Transfer the inspected descriptor once. Duplicate it for each additional table."""
+        fd, signature = self.shards[path]
+        if path in self.pending:
+            self.pending.pop(path).pop_all()
+            return fd, signature
+        return os.dup(fd), signature
+
+    def check(self):
+        for path, (fd, signature) in self.shards.items():
+            if (fd is not None and file_stat_signature(os.fstat(fd)) != signature
+                    or file_stat_signature(path.stat()) != signature):
+                raise ValueError(f"embedding shard changed during inspection: {path}")
+        for path, signature in self.watched:
+            if file_stat_signature(path.stat()) != signature:
+                raise ValueError(f"embedding metadata changed during inspection: {path}")
+
+
+def inspect_row_stores(checkpoint, *, file_backed_tables=None, profile=None,
+                       source_authentication=None, offload=False) -> dict[str, dict]:
+    """Read only table shard headers. Report logical row order and both planes' byte counts."""
+    checkpoint = Path(checkpoint)
+    with ExitStack() as owned:
+        return RowStoreFiles(checkpoint, file_backed_tables, profile, source_authentication).inspect(owned, offload)
+
+
+def _stores(files, groups, headers, sizes, profile):
+    stores = {}
+    for table, keys in sorted(groups.items()):
+        parts = []
+        weight_bytes = scale_bytes = 0
+        formats = set()
+        for weight, scale in table_parts(table, keys, profile):
+            rows, dim = headers[weight]["shape"]
+            formats.add((headers[weight]["dtype"], dim, headers[scale]["dtype"] if scale else None))
+            weight_bytes += sizes[weight]
+            scale_bytes += sizes.get(scale, 0)
+            parts.append(dict(shard=files[weight], weight=weight, rows=rows, scale_shard=files.get(scale), scale=scale))
+        if len(formats) != 1:
+            raise ValueError(f"inconsistent embedding shards for {table}")
+        dtype, dim, scale_dtype = formats.pop()
+        stores[table] = dict(rows=sum(p["rows"] for p in parts), dim=dim, dtype=dtype, scale_dtype=scale_dtype,
+                             scale_cols=dim // 32 if scale_dtype else 0, weight_bytes=weight_bytes,
+                             scale_bytes=scale_bytes, raw_bytes=weight_bytes + scale_bytes,
+                             shards=sorted({files[key] for key in keys}), parts=parts)
+    return stores
 
 
 def _file_generations(root, files):
@@ -144,12 +284,11 @@ def _ngram_layout(checkpoint, directory, patterns):
     return source, replica, digest
 
 
-def _verify_replica_content_on_fds(replica, directory, fds, receipt, *, source_authentication=None):
+def _verify_replica_content_on_fds(replica, directory, fds, receipt, headers, *, source_authentication=None):
     resource_check = getattr(source_authentication, "resource_check", None)
     release_pages = bool(getattr(source_authentication, "release_read_pages", False))
     page = os.sysconf("SC_PAGE_SIZE") if release_pages else 0
     hashes = receipt.get("shard_sha256")
-    headers = {}
     content = IncrementalSha256()
     for key in sorted(hashes if hashes else replica):
         path = directory / (key if hashes else replica[key])
@@ -158,8 +297,6 @@ def _verify_replica_content_on_fds(replica, directory, fds, receipt, *, source_a
             start, end = 0, signature[2]
             content = IncrementalSha256()
         else:
-            if path not in headers:
-                headers[path] = read_descriptor_header(fd)
             _, start, end = tensor_span(*headers[path], path, key)
             content.update(key.encode() + b"\0")
         offset = start
@@ -189,9 +326,10 @@ def _verify_replica_content_on_fds(replica, directory, fds, receipt, *, source_a
         raise ValueError("n-gram binding differs from replica content")
 
 
-def verify_replica(checkpoint, directory, *, file_backed_tables=None):
+def verify_replica(checkpoint, directory, *, file_backed_tables=None, profile=None):
     """Compare every tensor once before publishing the read-only NFS export."""
-    patterns = _patterns(checkpoint, file_backed_tables)
+    checkpoint, directory = Path(checkpoint), Path(directory)
+    patterns = _patterns(checkpoint, file_backed_tables, profile=profile)
     source, replica, layout = _ngram_layout(checkpoint, directory, patterns)
     hashes = {}
     headers = {}
@@ -204,7 +342,7 @@ def verify_replica(checkpoint, directory, *, file_backed_tables=None):
                 path = root / files[key]
                 if path not in opened:
                     stream = stack.enter_context(path.open("rb"))
-                    opened[path] = (stream, read_descriptor_header(stream.fileno()))
+                    opened[path] = (stream, _RowHeader(stream.fileno(), path).layout)
                 stream, (header, base, size) = opened[path]
                 _, start, end = tensor_span(header, base, size, path, key)
                 stream.seek(start)
@@ -246,26 +384,22 @@ def verify_replica(checkpoint, directory, *, file_backed_tables=None):
     return {"layout_sha256": layout, "content_sha256": content.hexdigest()}
 
 
-def open_replica_descriptors(checkpoint, directory, *, source_authentication=None,
-                             expected_binding=None, verify_content=False, file_backed_tables=None):
+def open_replica_descriptors(checkpoint, directory, *, source_authentication=None, inspected=None,
+                             expected_binding=None, verify_content=False, file_backed_tables=None, profile=None):
     """Open replica shard descriptors and verify layout/binding on those exact held FDs."""
     checkpoint, directory = Path(checkpoint), Path(directory)
-    if source_authentication is not None:
-        source_table = source_authentication.read_json(checkpoint / "model.safetensors.index.json")["weight_map"]
-    else:
-        source_table = _read_checked_json(checkpoint / "model.safetensors.index.json")[0]["weight_map"]
-    patterns = _patterns(checkpoint, file_backed_tables, source_authentication)
-    source = _shards_from_table(source_table, checkpoint, patterns)
+    snapshot = inspected or RowStoreFiles(checkpoint, file_backed_tables, profile, source_authentication)
+    patterns, source = snapshot.patterns, snapshot.files
     replica_doc, index_sig = _read_checked_json(directory / "ngram.index.json")
     replica = _shards_from_table(replica_doc["weight_map"], directory, patterns)
     receipt, binding_sig = _read_checked_json(directory / "row-binding.json")
     if source.keys() != replica.keys():
         raise ValueError("n-gram replica tensor names differ from the checkpoint")
-    if source_authentication is not None:
-        source_stats = {name: source_authentication.file_stat(checkpoint / name)
-                        for name in sorted(set(source.values()))}
-    else:
-        source_stats = {name: (checkpoint / name).stat() for name in sorted(set(source.values()))}
+    if inspected is None:
+        for name in sorted(set(source.values())):
+            path = checkpoint / name
+            info = source_authentication.file_stat(path) if source_authentication is not None else path.stat()
+            snapshot.shards[path] = None, file_stat_signature(info)
     with ExitStack() as owned:
         fds = {}
         replica_generations = {}
@@ -276,8 +410,7 @@ def open_replica_descriptors(checkpoint, directory, *, source_authentication=Non
             fds[path] = (fd, signature)
             replica_generations[name] = list(signature[1:])
         identity = {
-            "0": {"map": source, "stat": {name: list(file_stat_signature(st)[1:])
-                                          for name, st in source_stats.items()}},
+            "0": {"map": source, "stat": {path.name: list(sig[1:]) for path, (_, sig) in snapshot.shards.items()}},
             "1": {"map": replica, "stat": replica_generations},
         }
         layout = DIRECT_ASCII_SPACED_STRICT.sha256(identity)
@@ -292,27 +425,29 @@ def open_replica_descriptors(checkpoint, directory, *, source_authentication=Non
             if (hashes.keys() != replica_generations.keys() or not all(map(is_sha256hex, hashes.values()))
                     or DIRECT_ASCII_SPACED_STRICT.sha256(hashes) != receipt["content_sha256"]):
                 raise ValueError("invalid file-backed table shard hashes")
-            headers = {path.name: read_descriptor_header(fd)[0] for path, (fd, _) in fds.items()}
-            validate_table_headers({k: headers[name][k] for k, name in replica.items()})
+        headers = {path: _RowHeader(fd, path).layout for path, (fd, _) in fds.items()}
+        validate_table_headers({k: header[k] for path, (header, _, _) in headers.items()
+                                for k in snapshot.table_keys(replica, path.name, header)})
         if verify_content:
-            _verify_replica_content_on_fds(replica, directory, fds, receipt,
+            _verify_replica_content_on_fds(replica, directory, fds, receipt, headers,
                                            source_authentication=source_authentication)
         for path, (fd, signature) in fds.items():
             if (file_stat_signature(os.fstat(fd)) != signature
                     or file_stat_signature(path.stat()) != signature):
                 raise ValueError(f"n-gram replica changed during verification: {path}")
-        watched = ((directory / "ngram.index.json", index_sig),
-                   (directory / "row-binding.json", binding_sig))
+        snapshot.check()
+        watched = ((directory / "ngram.index.json", index_sig), (directory / "row-binding.json", binding_sig))
         for meta_path, meta_sig in watched:
             if file_stat_signature(meta_path.stat()) != meta_sig:
                 raise ValueError(f"n-gram replica metadata changed during verification: {meta_path}")
         owned.pop_all()
-        return replica, receipt, fds, watched
+        return replica, receipt, fds, (*snapshot.watched, *watched)
 
 
-def open_replica(checkpoint, directory, *, source_authentication=None, file_backed_tables=None):
+def open_replica(checkpoint, directory, *, source_authentication=None, file_backed_tables=None, profile=None):
     files, receipt, fds, _ = open_replica_descriptors(
-        checkpoint, directory, source_authentication=source_authentication, file_backed_tables=file_backed_tables)
+        checkpoint, directory, source_authentication=source_authentication, file_backed_tables=file_backed_tables,
+        profile=profile)
     for fd, _ in fds.values():
         os.close(fd)
     return files, receipt

@@ -427,3 +427,36 @@ def test_raw_embedding_release_rate(lane, family):
                                     dict(blocks=[[row]], fixed_wire=0, fixed_resident=[0]), {}, plan,
                                     members={"lookup": ["unit"]}, frames={"BF16/lookup": {"source_sha256": "0" * 64}})
     assert master.blocks["lookup"].menus[0][0].rates == ((family, 4096),)
+
+
+def test_row_store_ring_prices():
+    stores = {"z": dict(rows=3, dim=128, raw_bytes=768), "a": dict(rows=2, dim=256, raw_bytes=528)}
+    streamed = ex.price_row_stores(stores, 4)
+    assert list(streamed["tables"]) == ["a", "z"]
+    assert streamed == dict(total_disk_bytes=458, total_resident_bytes=0, total_raw_bytes=1296, tables={
+        "a": dict(rows=2, dim=256, bits=4, streamed=True, row_words=65, row_bytes=130,
+                  disk_bytes=260, resident_bytes=0, raw_bytes=528),
+        "z": dict(rows=3, dim=128, bits=4, streamed=True, row_words=33, row_bytes=66,
+                  disk_bytes=198, resident_bytes=0, raw_bytes=768)})
+    del stores["z"]["raw_bytes"]
+    resident = ex.price_row_stores(stores, {"z": 2, "a": 4}, streamed=False)
+    assert resident["total_raw_bytes"] is None
+    assert resident["total_disk_bytes"] == resident["total_resident_bytes"] == 362
+    assert resident["tables"]["z"] == dict(rows=3, dim=128, bits=2, streamed=False, row_words=17, row_bytes=34,
+                                           disk_bytes=102, resident_bytes=102)
+
+
+def test_invalid_row_store_prices():
+    store = dict(rows=1, dim=32, raw_bytes=0)
+    for invalid in (None, [], {}, {1: store}, {"": store}, {"a": []}, {"a": {}}):
+        with pytest.raises(ValueError):
+            ex.price_row_stores(invalid, 2)
+    for field, bad in (("rows", True), ("rows", 0), ("dim", 272), ("dim", 8), ("dim", False),
+                       ("raw_bytes", True), ("raw_bytes", -1), ("raw_bytes", None), ("raw_bytes", 1.5)):
+        with pytest.raises(ValueError):
+            ex.price_row_stores({"a": {**store, field: bad}}, 2)
+    for bits in (True, 4., 9, {}, {"b": 4}, {"a": 4, "b": 2}, {"a": True}):
+        with pytest.raises(ValueError):
+            ex.price_row_stores({"a": store}, bits)
+    with pytest.raises(ValueError):
+        ex.price_row_stores({"a": store}, 4, streamed=1)
