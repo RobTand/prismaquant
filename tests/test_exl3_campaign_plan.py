@@ -14,7 +14,7 @@ from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from prismaquant.pact_campaign_io import runtime_reply, write
 from prismaquant.pact_campaign_prices import assemble_exl3_prices
 from prismaquant.pact_v2_binder import (
-    CoverageError, WorkloadCaps, bind_exl3_problem, exl3_cohorts, solve_exl3_schedule, validate_exl3_assignment,
+    CoverageError, WorkloadCaps, bind_exl3_problem, pqx_cohorts, solve_exl3_schedule, validate_pqx_assignment,
 )
 from prismaquant.pact_v2_schedule_builder import ModelTopology
 
@@ -92,14 +92,14 @@ def test_strict_plan_pricing_and_serialization(tmp_path, monkeypatch, packed):
     else:
         assert plan["expert_units"][GATE]["tensor"] == GATE + ".weight"
         assert "source_slice" not in plan["expert_units"][GATE]
-    groups, roles = exl3_cohorts(plan["units"], plan["gated"])
+    groups, roles = pqx_cohorts(plan["units"], plan["gated"])
     assert sorted(map(len, groups)) == [1, 1, 2, 4]
     assignment = {n: K3 if n.endswith("down_proj") else K2 for n in plan["expert_units"]}
-    assert validate_exl3_assignment(assignment, plan["units"], roles, True, 1) == (61976, (61952,))
+    assert validate_pqx_assignment(assignment, plan["units"], roles, True, 1) == (61976, (61952,))
     with pytest.raises(ValueError, match="per_expert_mixed_k"):
-        validate_exl3_assignment(assignment | {GATE: K3}, plan["units"], roles, True, 1)
+        validate_pqx_assignment(assignment | {GATE: K3}, plan["units"], roles, True, 1)
     with pytest.raises(ValueError, match="split_gate_up_k"):
-        validate_exl3_assignment(assignment | {n: K3 for n in assignment if n.endswith("gate_proj")},
+        validate_pqx_assignment(assignment | {n: K3 for n in assignment if n.endswith("gate_proj")},
                                  plan["units"], roles, True, 1)
     assert not exl3_lane.format_admitted_in_contexts(K2, [object()])
     assert not planner.load_lane_spec("exl3").wired_architectures
@@ -410,12 +410,12 @@ def test_dsv41_text_plan_binds_paired_sources(tmp_path, monkeypatch):
     assert topo["fixed_wire"] == sum(plan["fixed_source_bytes"].values()) == sum(
         b - a for k, row in header.items() if k in plan["fixed_source_bytes"] for a, b in (row["data_offsets"],))
     assert plan["total_unique_params"] == 146711 and plan["unquantizable_unique_params"] == 26903
-    groups, roles = exl3_cohorts(plan["units"], plan["gated"])
+    groups, roles = pqx_cohorts(plan["units"], plan["gated"])
     assert sorted(map(len, groups)) == [1] * 9 + [2, 4]
     assignment = {n: K3 if n.endswith("w2") else K2 for n in plan["expert_units"]}
-    validate_exl3_assignment(assignment, plan["units"], roles, True, 1)
+    validate_pqx_assignment(assignment, plan["units"], roles, True, 1)
     with pytest.raises(ValueError, match="split_gate_up_k"):
-        validate_exl3_assignment(assignment | {f"{ROUTED}.{e}.w1": K3 for e in (0, 1)}, plan["units"], roles, True, 1)
+        validate_pqx_assignment(assignment | {f"{ROUTED}.{e}.w1": K3 for e in (0, 1)}, plan["units"], roles, True, 1)
     spec["candidate_formats"]["dense"] = MENU
     plan, topo = planner.campaign_plan_documents(dict(spec, **EXT), tmp_path)
     blocks = {b["module"]: b for b in topo["blocks"]}
@@ -573,7 +573,7 @@ def test_stage_partition_prices_each_rank(tmp_path, monkeypatch):
     moved, bare = dict(units, **{w1: dict(units[w1], rank=1)}), {k: v for k, v in schedule.items() if k != "partition"}
     routed = {u: K3 for u in units if u.startswith(ROUTED + ".")}
     with pytest.raises(CoverageError, match="split EXL3 stage cohort"):
-        validate_exl3_assignment(routed, moved, exl3_cohorts(units, True)[1], True, 2)
+        validate_pqx_assignment(routed, moved, pqx_cohorts(units, True)[1], True, 2)
     one_stage = dict(stages=[dict(layers=[0, 1], lm_head=True)])
     for doc, pattern in ((dict(schedule, units=moved), "w1 partition rank"), (dict(bare, units=moved), "split EXL3 cohort"),
                          (dict(schedule, units=layer0), "partition rank"), (dict(schedule, partition=one_stage), "degree"),

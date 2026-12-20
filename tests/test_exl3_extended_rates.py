@@ -19,7 +19,7 @@ from prismaquant.exl3_header import check_exl3_header_key
 from prismaquant.exl3_pool import decode_linear_tensors
 from prismaquant.pact_campaign_io import write
 from prismaquant.pact_campaign_prices import allowed_decoder_rates, assemble_exl3_prices
-from prismaquant.pact_v2_binder import WorkloadCaps, bind_exl3_problem, validate_exl3_assignment
+from prismaquant.pact_v2_binder import WorkloadCaps, bind_exl3_problem, validate_pqx_assignment
 
 EXT, HALF, MASK = "exl3_ext", "extended_half_rates", "period16_mask"
 K3, EXT3, EXT45, EXT225 = "EXL3_K3", "EXL3_EXT_KA3_M0000", "EXL3_EXT_KA4_MAAAA", "EXL3_EXT_KA2_M000F"
@@ -454,7 +454,7 @@ def test_extended_policy_at_price_and_bind(tmp_path, fmt, token, wire):
     policy = dict(compat_profile="extended", must_understand=[token])
     for i, bad in enumerate(({}, dict(compat_profile="extended"), dict(policy, must_understand=[MASK if token == HALF else HALF]))):
         with pytest.raises(ValueError):
-            validate_exl3_assignment({"p": fmt}, {"p": DENSE}, {}, True, 1, **bad)
+            validate_pqx_assignment({"p": fmt}, {"p": DENSE}, {}, True, 1, **bad)
         with pytest.raises(ValueError):
             prices(tmp_path / str(i), DENSE, [fmt], **bad)
     schedule = prices(tmp_path, DENSE, [fmt], **policy)
@@ -465,21 +465,21 @@ def test_extended_policy_at_price_and_bind(tmp_path, fmt, token, wire):
         filtered = prices(tmp_path / flag, unit, [fmt, EXT3], **policy)
         assert [row["assignment"] for row in filtered["blocks"][0]] == [{"p": EXT3}]
         with pytest.raises(ValueError, match="rate"):
-            validate_exl3_assignment({"p": fmt}, {"p": unit}, {}, True, 1, **policy)
+            validate_pqx_assignment({"p": fmt}, {"p": unit}, {}, True, 1, **policy)
 
 
 def test_partitioned_bytes_and_equal_rate_experts():
     unit = dict(DENSE, in_features=256, tp_axis="row")
-    assert validate_exl3_assignment({"p": EXT45}, {"p": unit}, {}, True, 2, compat_profile="extended",
+    assert validate_pqx_assignment({"p": EXT45}, {"p": unit}, {}, True, 2, compat_profile="extended",
                                     must_understand=[HALF]) == (19204, (9728, 9728))
     roles = {"a": ("layer", 0, "down"), "b": ("layer", 1, "down")}
     units = {n: dict(DENSE, structure="routed_moe", moe_role=r) for n, r in roles.items()}
-    assert validate_exl3_assignment({"a": K3, "b": EXT3}, units, roles, True, 1,
+    assert validate_pqx_assignment({"a": K3, "b": EXT3}, units, roles, True, 1,
                                     compat_profile="extended") == (13320, (13312,))
     with pytest.raises(ValueError, match="extended"):
-        validate_exl3_assignment({"p": EXT3}, {"p": DENSE}, {}, True, 1)
+        validate_pqx_assignment({"p": EXT3}, {"p": DENSE}, {}, True, 1)
     with pytest.raises(ValueError, match="rate"):
-        validate_exl3_assignment({"p": "EXL3_K4P5"}, {"p": DENSE}, {}, True, 1, compat_profile="extended",
+        validate_pqx_assignment({"p": "EXL3_K4P5"}, {"p": DENSE}, {}, True, 1, compat_profile="extended",
                                   must_understand=[HALF])
 
 

@@ -208,11 +208,7 @@ EXL3_BYTE_SCOPE = "exl3_safetensors_v1_payload_bytes"
 EXL3_COMPAT_STRICT = exl3_spec.COMPAT_STRICT
 
 
-def _unit_allows_half_bits(unit, name):
-    return exl3_spec.unit_allows_half_bits(unit, name, require=coverage.require)
-
-
-unit_allows_half_bits = _unit_allows_half_bits
+unit_allows_half_bits = partial(exl3_spec.unit_allows_half_bits, require=coverage.require)
 
 
 def extended_assignment_rate(fmt, compat_profile, tokens):
@@ -233,8 +229,8 @@ def exl3_schedule_policy(spec):
     return profile, tokens, limit, mixed_ok
 
 
-def exl3_cohorts(units, gated, *, compat_profile=EXL3_COMPAT_STRICT, must_understand=()):
-    """Use one menu for each dense unit or group of projections that must share a rate."""
+def pqx_cohorts(units, gated, *, compat_profile=EXL3_COMPAT_STRICT, must_understand=()):
+    """One menu for each dense unit or group of projections that must share a format: one codec family and rate."""
     coverage.require(isinstance(units, Mapping) and units and type(gated) is bool, "invalid EXL3 units or gating")
     mixed_ok, split_ok = exl3_spec.resolve_cohort_capabilities(compat_profile, must_understand)
     groups, roles = defaultdict(list), {}
@@ -257,8 +253,20 @@ def exl3_cohorts(units, gated, *, compat_profile=EXL3_COMPAT_STRICT, must_unders
     return groups.values(), roles
 
 
-def validate_exl3_assignment(assignment, units, roles, gated, degree, *, compat_profile=EXL3_COMPAT_STRICT,
-                             must_understand=(), max_buckets_per_layer=None):
+def _trellis_words(fmt, unit, name, compat_profile, tokens):
+    """The rate and 16-bit words per tile of a trellis format. Each codec family owns one branch."""
+    family, q256 = _bound_format_rate(fmt, unit["structure"])
+    half = unit_allows_half_bits(unit, name)
+    if family == exl3_lane.EXTENDED_FAMILY:
+        r = extended_assignment_rate(fmt, compat_profile, tokens)
+        coverage.require(half or not r.mask, f"{name}: fractional EXL3 rate disabled")
+        return r.k, r.words
+    rate = exl3_spec.validate_exl3_rate(exl3_spec.q256_to_rate(q256), allow_half_bits=half)
+    return rate, int(exl3_spec.TILE * rate)
+
+
+def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_profile=EXL3_COMPAT_STRICT,
+                            must_understand=(), max_buckets_per_layer=None):
     exl3_spec.resolve_cohort_capabilities(compat_profile, must_understand)
     tokens = frozenset(must_understand)
     coverage.require(type(degree) is int and degree > 0, "invalid EXL3 degree")
@@ -267,17 +275,8 @@ def validate_exl3_assignment(assignment, units, roles, gated, degree, *, compat_
     for name, fmt in assignment.items():
         unit = units[name]
         coverage.require(exl3_lane.is_exl3_format_name(fmt), f"{name}: expected EXL3 format")
-        family, q256 = _bound_format_rate(fmt, unit["structure"])
-        half = unit_allows_half_bits(unit, name)
-        fields = dict(has_bias=unit.get("has_bias", False))
-        if family == exl3_lane.EXTENDED_FAMILY:
-            r = extended_assignment_rate(fmt, compat_profile, tokens)
-            coverage.require(half or not r.mask, f"{name}: fractional EXL3 rate disabled")
-            rate, price = r.k, exl3_spec.trellis_linear_bytes
-            fields["tile_words"] = r.words
-        else:
-            rate, price = exl3_spec.q256_to_rate(q256), exl3_spec.exl3_linear_bytes
-            fields.update(rate=rate, allow_half_bits=half)
+        rate, words = _trellis_words(fmt, unit, name, compat_profile, tokens)
+        price = partial(exl3_spec.trellis_linear_bytes, tile_words=words, has_bias=unit.get("has_bias", False))
         # A unit without owners keeps every rank. One owner holds a whole stage unit; several split or replicate it.
         owners = exl3_spec.exl3_owner_ranks(unit, degree, name, require=_exl3_require)
         if name in roles:
@@ -288,11 +287,11 @@ def validate_exl3_assignment(assignment, units, roles, gated, degree, *, compat_
         coverage.require(axis in ("row", "column", "replicated"), f"{name}: invalid EXL3 geometry")
         coverage.require(owners is None or len(owners) > 1 or axis == "replicated", f"{name}: a single-owner unit must be replicated")
         ranks = owners or range(degree)
-        layout = price(i, o, **fields)
+        layout = price(i, o)
         wire += layout.disk_bytes
         if (n := len(ranks)) > 1 and axis != "replicated":
             coverage.require((i if axis == "row" else o) % n == 0, f"{name}: uneven EXL3 partition")
-            layout = price(i // n if axis == "row" else i, o // n if axis == "column" else o, **fields)
+            layout = price(i // n if axis == "row" else i, o // n if axis == "column" else o)
         for r in ranks:
             resident[r] += layout.resident_bytes
     exl3_spec.validate_moe_projection_cohorts(projections, gated=gated, compat_profile=compat_profile,
@@ -642,7 +641,7 @@ def _bind_exl3(schedule, caps, workload):
     coverage.require(schedule["lane"] == "exl3" and schedule["byte_scope"] == EXL3_BYTE_SCOPE, "wrong EXL3 scope")
     units, gated = schedule["units"], schedule.get("gated", True)
     compat_profile, must_understand, max_buckets, mixed_ok = exl3_schedule_policy(schedule)
-    cohorts, roles = exl3_cohorts(units, gated, compat_profile=compat_profile, must_understand=must_understand)
+    cohorts, roles = pqx_cohorts(units, gated, compat_profile=compat_profile, must_understand=must_understand)
     # Tables and the memory model live only in "fixed"; the top-level totals must restate its prices.
     coverage.require(not {"tables", "unified_memory", "embedding", "ngram"} & schedule.keys(),
                      "top-level EXL3 fixed table or memory declaration")
@@ -685,7 +684,7 @@ def _bind_exl3(schedule, caps, workload):
     components = {}
 
     def price(o):
-        expected = validate_exl3_assignment(o.assignment, units, roles, gated, len(resident),
+        expected = validate_pqx_assignment(o.assignment, units, roles, gated, len(resident),
                                             compat_profile=compat_profile, must_understand=must_understand,
                                             max_buckets_per_layer=max_buckets)
         coverage.require((o.wire_bytes, tuple(o.resident_bytes)) == expected, "EXL3 wire or resident bytes differ")

@@ -25,7 +25,7 @@ from prismaquant.pact_campaign_workspace import stage1_space
 from prismaquant.pact_planning_contracts import completion_logit_mask, stage1_token_scope
 from prismaquant.pact_v2_binder import (
     CoverageError, WorkloadCaps, balanced_workload_spec, bind_exl3_problem, exl3_fixed_bytes, solve_exl3_schedule,
-    validate_exl3_assignment,
+    validate_pqx_assignment,
 )
 
 K1, K2, K3 = "EXL3_K1", "EXL3_K2", "EXL3_K3"
@@ -302,7 +302,7 @@ def test_rank_owners_and_offload_tiers():
     disk, whole, half = 17412, 17408, 8960
 
     def price(change, degree=2):
-        return validate_exl3_assignment({"p": K2}, {"p": dict(unit, **change)}, {}, True, degree)
+        return validate_pqx_assignment({"p": K2}, {"p": dict(unit, **change)}, {}, True, degree)
 
     assert price({}) == price(dict(ranks=(1, 0))) == (disk, (whole, whole))
     assert price(dict(tp_axis="column")) == (disk, (half, half)) and price(dict(rank=1)) == (disk, (0, whole))

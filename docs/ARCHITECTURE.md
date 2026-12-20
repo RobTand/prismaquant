@@ -35693,7 +35693,7 @@ padding tail, `.trellis`, `.ext.trellis` and `.mul1` bytes. The writer keeps
 BF16 scales read-only and rejects `bf16_escalation` and diagnostic clamps.
 
 PR 7 lets extended EXL3 schedules declare `per_expert_mixed_k` and
-`split_gate_up_k` independently. `prismaquant/pact_v2_binder.py:236` keeps
+`split_gate_up_k` independently. `prismaquant/pact_v2_binder.py:232` keeps
 gate and up together unless the schedule declares the split. A bucket limit
 on mixed rates requires one block per MoE layer. The 11 rates stay the same.
 `prismaquant/exl3_compile.py:677` writes `.ext.trellis` for every expert in
@@ -35706,7 +35706,7 @@ PR 8 adds 4.5, 5.5 and 6.5 bits per weight to the extended profile.
 period-16 masks, custom rotations and BF16 scales. The descriptor binds the
 mask, rotation and scale type to the cache key and the release. The encoder
 checks backend support before it factors the Hessian (`prismaquant/exl3_encode.py:200`).
-PACT prices `EXL3_EXT` separately from `EXL3_MUL1` (`prismaquant/pact_v2_binder.py:260`).
+PACT prices `EXL3_EXT` separately from `EXL3_MUL1` (`prismaquant/pact_v2_binder.py:256`).
 Both profiles keep the `exl3` method and `mul1` codebook. Serving stays disabled.
 
 PR 8b adds two options to `compile_checkpoint` (`prismaquant/exl3_compile.py:703`).
@@ -35852,10 +35852,10 @@ frees no device memory on unified memory (`prismaquant/exl3_spec.py:1044`). The
 plan records the base `fixed_wire`, the base `fixed_resident` of each rank and
 the tables. The topology records the totals from `exl3_fixed_bytes`, which
 refuses a repeated table tensor and a total of 2^63 bytes or more
-(`prismaquant/exl3_spec.py:1059`). `validate_exl3_assignment` charges the
+(`prismaquant/exl3_spec.py:1059`). `validate_pqx_assignment` charges the
 resident bytes of a unit only to its `rank` or `ranks`, and splits a row or
 column unit across several owners. All units of one expert stack must have the
-same owners (`prismaquant/pact_v2_binder.py:282`). A unit without owners keeps
+same owners (`prismaquant/pact_v2_binder.py:281`). A unit without owners keeps
 every rank. Pricing keeps `partition` in `schedule.json`. Pricing and binding
 both require each unit `rank` to be the stage of its layer, or the head stage
 for the head (`prismaquant/exl3_spec.py:1018`). Binding refuses tables or a

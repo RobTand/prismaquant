@@ -16,20 +16,20 @@ from .pact_embedding import (
 )
 from .pact_exact_v2 import exact_column
 from .pact_v2_block import BlockOption, OperatorUse
-from .pact_v2_binder import EXL3_COMPAT_STRICT, exl3_cohorts, validate_exl3_assignment
+from .pact_v2_binder import EXL3_COMPAT_STRICT, pqx_cohorts, validate_pqx_assignment
 from .pact_wire_catalog import stored_bytes
 from .pact_campaign_roles import modeled_roles_digest, role_expert_metadata, role_shape
 
 
 def exl3_block_options(units, costs, *, gated, degree, phase_ms, compat_profile=EXL3_COMPAT_STRICT, must_understand=()):
     """Intersect exact format names so each group shares the family, rate and mask."""
-    groups, roles = exl3_cohorts(units, gated, compat_profile=compat_profile, must_understand=must_understand)
+    groups, roles = pqx_cohorts(units, gated, compat_profile=compat_profile, must_understand=must_understand)
     zero = (0,) * degree
     for members in groups:
         menu = []
         for fmt in sorted(set.intersection(*(set(costs[n]) for n in members))):
             assignment = dict.fromkeys(members, fmt)
-            wire, resident = validate_exl3_assignment(assignment, units, roles, gated, degree,
+            wire, resident = validate_pqx_assignment(assignment, units, roles, gated, degree,
                                                       compat_profile=compat_profile, must_understand=must_understand)
             rows = [costs[n][fmt] for n in members]
             times = [row.get("phase_ms", phase_ms) for row in rows]

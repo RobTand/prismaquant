@@ -15,7 +15,7 @@ from prismaquant.exl3_cache import CacheKey, Exl3Cache
 from prismaquant.pact_campaign_io import write
 from prismaquant.pact_campaign_prices import assemble_exl3_prices
 from prismaquant.pact_v2_binder import (
-    CoverageError, WorkloadCaps, bind_exl3_problem, exl3_cohorts, validate_exl3_assignment,
+    CoverageError, WorkloadCaps, bind_exl3_problem, pqx_cohorts, validate_pqx_assignment,
 )
 
 STACK = "model.layers.0.feed_forward.experts"
@@ -327,15 +327,15 @@ def test_extended_price_groups_and_binding(tmp_path, tokens, count):
     assert plan.scope_digest == codec.sha256(dict(units=units, max_buckets_per_layer=None, **policy))
     reordered = dict(schedule, must_understand=tokens[::-1] + tokens)
     assert bind_exl3_problem(reordered, CAPS).plan.scope_digest == plan.scope_digest
-    _, roles = exl3_cohorts(units, True, **policy)
+    _, roles = pqx_cohorts(units, True, **policy)
     chosen = {n: K3 if ".1." in n else K2 for n in units}
     if tokens == [MIXED]:
-        assert validate_exl3_assignment(chosen, units, roles, True, 1, **policy) == (33816, (33792,))
+        assert validate_pqx_assignment(chosen, units, roles, True, 1, **policy) == (33816, (33792,))
         with pytest.raises(ValueError, match=SPLIT):
-            validate_exl3_assignment(chosen | {f"{STACK}.1.w1": K2}, units, roles, True, 1, **policy)
+            validate_pqx_assignment(chosen | {f"{STACK}.1.w1": K2}, units, roles, True, 1, **policy)
     elif tokens == [SPLIT]:
         with pytest.raises(ValueError, match=MIXED):
-            validate_exl3_assignment(chosen, units, roles, True, 1, **policy)
+            validate_pqx_assignment(chosen, units, roles, True, 1, **policy)
 
 
 def test_strict_schedule_and_scope_bytes(tmp_path):
@@ -383,11 +383,11 @@ def test_half_bit_flags_in_prices_and_assignments(tmp_path):
     schedule = _prices(tmp_path, units, (K2, HALF), **policy)
     assert [r["assignment"] for r in schedule["blocks"][0]] == [{"p": K2}]
     with pytest.raises(ValueError, match="rate"):
-        validate_exl3_assignment({"p": HALF}, units, {}, True, 1, **policy)
+        validate_pqx_assignment({"p": HALF}, units, {}, True, 1, **policy)
     allowed = {"p": dict(units["p"], q_half_bits=True)}
     for fmt in ("EXL3_K4P5", "EXL3_K5P5", "EXL3_K6P5"):
         with pytest.raises(ValueError, match="rate"):
-            validate_exl3_assignment({"p": fmt}, allowed, {}, True, 1, **policy)
+            validate_pqx_assignment({"p": fmt}, allowed, {}, True, 1, **policy)
         with pytest.raises(ValueError, match="rate"):
             _prices(tmp_path / fmt, allowed, (K2, fmt), **policy)
     for i, change in enumerate((dict(allow_half_bits=True), dict(q_half_bits=0), dict(allow_half_bits=1))):
