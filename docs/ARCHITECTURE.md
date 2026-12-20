@@ -27874,6 +27874,16 @@ The resident loader can prefetch two layers when the capture guard admits both s
 `file_backed_tables` lists dotted embedding module names or globs (#6378).
 The planner and loaders use the first non-null declaration in the spec or plan, checkpoint config, `text_config`, then profile.
 They reject an empty list. Without a declaration, the loader keeps the PLE suffix and numeric shard order.
+`inspect_row_stores` reads the index and only the headers of shards that contain table tensors
+(`prismaquant/ngram_source.py:154`). It checks each weight and scale against the file size.
+It returns the ordered parts and source byte counts for each table. It rejects gaps, aliases and inconsistent part formats.
+`open_row_embeddings` opens these tables without a model (`prismaquant/row_embedding.py:381`).
+`bind_row_embeddings` replaces all matching model embeddings after it checks the complete set
+(`prismaquant/row_embedding.py:405`). It uses the profile's shard list when present.
+Otherwise, it accepts one weight or consecutive parts from `shard_0`.
+Both paths bind checkpoint or replica descriptors and watch the replica index and receipt for changes.
+`_DrawCache.lookup` locks the batch maps, counters and shared byte budget across tables
+(`prismaquant/row_embedding.py:265`). It releases the lock for row reads and checks the budget again before it saves a batch.
 `RowEmbedding` reads each distinct requested row from the bound descriptors on the shared I/O pool.
 It reads BF16, F16 and F32 weights directly. For F8_E4M3 weights it also reads the matching F8_E8M0 scale row.
 Each exponent scales 32 columns in FP32 before the output cast. The lookup then restores token order.
@@ -35765,6 +35775,10 @@ weight and scale planes are revalidated before compile (`prismaquant/exl3_compil
 The scales leave with their weights. The backend gets them as `replaced_scale_keys`, and
 the receipt counts them. A source tensor under an allocated linear, other than its weight
 or declared bias, stops the compile.
+
+`price_row_stores` applies `exl3_ngram_bytes` to each logical table at a common bit rate or one rate per table
+(`prismaquant/exl3_spec.py:1076`). It counts the ring bytes on disk and charges resident bytes only for resident tables.
+It reports the source total only when all tables supply `raw_bytes`.
 
 `ring_replacement` also takes a list of tables, for example the two Engram tables
 of layers 1 and 14 (`prismaquant/exl3_compile.py:764`). Each table names its own leaf
