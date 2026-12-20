@@ -13,7 +13,9 @@ from prismaquant import exl3_lane, exl3_spec, pact_campaign_plan as planner, sou
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from prismaquant.pact_campaign_io import runtime_reply, write
 from prismaquant.pact_campaign_prices import assemble_exl3_prices
-from prismaquant.pact_v2_binder import WorkloadCaps, bind_exl3_problem, exl3_cohorts, validate_exl3_assignment
+from prismaquant.pact_v2_binder import (
+    CoverageError, WorkloadCaps, bind_exl3_problem, exl3_cohorts, solve_exl3_schedule, validate_exl3_assignment,
+)
 from prismaquant.pact_v2_schedule_builder import ModelTopology
 
 DENSE = "model.layers.0.self_attn.o_proj"
@@ -351,7 +353,7 @@ def dsv41(root, *, edit=lambda rows: None, config_edit=lambda config: None, **te
     rows = {"embed.weight": ("BF16", (64, 128)), "head.weight": ("BF16", (64, 128)), "norm.weight": ("BF16", (128,)),
             "image_start": ("BF16", (128,)), "image_newline": ("BF16", (128,)), "aligner.w1.weight": ("BF16", (16, 16)),
             "aligner.w1.bias": ("BF16", (16,)), "vision.blocks.0.attn.wqkv.weight": ("BF16", (48, 16))}
-    for layer in ("layers.0", "mtp.0"):
+    for layer in (*(f"layers.{n}" for n in range(text["num_hidden_layers"])), "mtp.0"):
         for leaf, shape in ATTN.items():
             rows |= fp8(f"{layer}.attn.{leaf}", *shape)
         for leaf, shape in dict(w1=(64, 128), w2=(128, 64), w3=(64, 128)).items():
@@ -519,3 +521,141 @@ def test_dsv41_reused_scale_and_text_scope(tmp_path, monkeypatch):
     (qwen / "config.json").write_text(json.dumps(json.loads((qwen / "config.json").read_bytes()) | dict(text_config=[1])))
     with pytest.raises(ValueError, match="invalid EXL3 text_config"):
         planner.campaign_plan_documents(spec, qwen)
+
+
+STAGES = dict(stages=[dict(layers=[0]), dict(layers=[1], lm_head=True, fixed=["norm.weight"])])
+TABLES = [dict(tensor="embed.weight", kind="raw", tier="resident", rank=0),
+          dict(tensor="layers.0.engram.embed.weight", kind="ngram", tier="remote_rdma", bits=4)]
+
+
+def test_stage_partition_prices_each_rank(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "tessera", None)
+    spec, header = dsv41(tmp_path, num_hidden_layers=2)
+    plan, topo = planner.campaign_plan_documents(dict(spec, partition=STAGES, table_placements=TABLES,
+                                                      unified_memory=True), tmp_path)
+    assert {u: plan["units"][u]["rank"] for u in plan["units"]} == {
+        u: int(u.startswith("layers.1.") or u == "head") for u in plan["units"]}
+    fixed = plan["fixed_source_bytes"]
+    spans = {k: b - a for k, row in header.items() for a, b in (row["data_offsets"],)}
+    tabled = {"embed.weight", "layers.0.engram.embed.weight", "layers.0.engram.embed.scale"}
+    assert not tabled & fixed.keys() and {"norm.weight", "layers.0.engram.wkv.scale"} <= fixed.keys()
+    base = [sum(n for k, n in fixed.items() if k.startswith("layers.0.")), 0]
+    base[1] = sum(fixed.values()) - base[0]
+    assert sum(spans[k] for k in fixed if k.startswith("layers.1.")) + spans["norm.weight"] == base[1]
+    assert plan["fixed_resident"] == base and plan["fixed_wire"] == sum(base) and plan["unified_memory"] is True
+    # The raw table keeps 64 x 128 BF16 values; the K4 ring keeps 10 rows of 1 + 64 x 4 / 16 words.
+    assert plan["tables"] == [TABLES[0] | dict(disk_bytes=16384), TABLES[1] | dict(rows=10, dim=64)]
+    assert plan["partition"] == STAGES and plan["tensor_parallel"] == 1
+    assert topo["fixed_wire"] == sum(base) + 16384 + 340 and topo["fixed_resident"] == (base[0] + 16384, base[1])
+    costs = {u: {f: dict(b2=10 - int(f[-1])) for f in ((HEAD,) if u == "head" else (K2, K3))} for u in plan["units"]}
+    pin = write(tmp_path, "costs.json", codec.encoded(dict(per_unit=costs)))
+    assemble_exl3_prices(dict(plan, sensitivity=[pin]), tmp_path, tmp_path)
+    schedule = json.loads((tmp_path / "schedule.json").read_bytes())
+    assert not {"tables", "unified_memory"} & schedule.keys() and schedule["partition"] == STAGES
+    assert schedule["fixed"]["tables"] == plan["tables"]
+    assert (schedule["fixed_wire"], tuple(schedule["fixed_resident"])) == (topo["fixed_wire"], topo["fixed_resident"])
+    best = solve_exl3_schedule(schedule, WorkloadCaps(None, None, None, None)).points[0]
+    assert set(dict(best.assignment).values()) == {K3, HEAD}
+    top = best.totals.resident_by_rank
+    for rank in (0, 1):
+        caps = tuple(n - (r == rank) for r, n in enumerate(top))
+        point = solve_exl3_schedule(schedule, WorkloadCaps(None, caps, None, None)).points[0]
+        lowered = {u for u, f in dict(point.assignment).items() if f == K2}
+        assert lowered and {plan["units"][u]["rank"] for u in lowered} == {rank}
+        assert point.totals.resident_by_rank[1 - rank] == top[1 - rank] and point.totals.resident_by_rank[rank] < top[rank]
+    floor = tuple(n - (r == 0) for r, n in enumerate(schedule["fixed_resident"]))
+    assert solve_exl3_schedule(schedule, WorkloadCaps(None, floor, None, None)).status == "infeasible"
+    # Each unit keeps the rank of its stage, a cohort keeps one owner, and tables and memory stay inside "fixed".
+    caps, units, w1 = WorkloadCaps(None, None, None, None), plan["units"], f"{ROUTED}.0.w1"
+    layer0 = {u: dict(n, rank=1) if u.startswith("layers.0.") else n for u, n in units.items()}
+    with pytest.raises(ValueError, match="partition rank"):
+        assemble_exl3_prices(dict(plan, units=layer0, sensitivity=[pin]), tmp_path, tmp_path / "unwritten")
+    moved, bare = dict(units, **{w1: dict(units[w1], rank=1)}), {k: v for k, v in schedule.items() if k != "partition"}
+    routed = {u: K3 for u in units if u.startswith(ROUTED + ".")}
+    with pytest.raises(CoverageError, match="split EXL3 stage cohort"):
+        validate_exl3_assignment(routed, moved, exl3_cohorts(units, True)[1], True, 2)
+    one_stage = dict(stages=[dict(layers=[0, 1], lm_head=True)])
+    for doc, pattern in ((dict(schedule, units=moved), "w1 partition rank"), (dict(bare, units=moved), "split EXL3 cohort"),
+                         (dict(schedule, units=layer0), "partition rank"), (dict(schedule, partition=one_stage), "degree"),
+                         *((dict(schedule, **{k: v}), "top-level EXL3") for k, v in (
+                             ("unified_memory", True), ("tables", []), ("embedding", {}), ("ngram", {}))),
+                         (dict(schedule, fixed_wire=True), "fixed bytes differ"), (dict(bare, fixed_resident=None), "differ")):
+        with pytest.raises(CoverageError, match=pattern):
+            bind_exl3_problem(doc, caps)
+    digest = bind_exl3_problem(schedule, caps).plan.scope_digest
+    for doc in (schedule["fixed"], schedule):
+        doc["fixed_resident"][0] += 1
+    assert bind_exl3_problem(schedule, caps).plan.scope_digest != digest
+    schedule["fixed"]["tables"][1]["rows"] += 1
+    with pytest.raises(CoverageError, match="fixed bytes"):
+        bind_exl3_problem(schedule, caps)
+
+
+@pytest.mark.parametrize("change,pattern", [
+    *((dict(partition=p), "invalid EXL3 partition") for p in (dict(stages=[]), [], dict(STAGES, extra=1))),
+    (dict(partition=dict(stages=[dict(layers=[0]), dict(layers=[0], lm_head=True)])), "partition stage layer 0"),
+    (dict(partition=dict(stages=[dict(layers=[True, 1], lm_head=True)])), "stage layer True"),
+    (dict(partition=dict(stages=[dict(layers=[0], lm_head=True)])), "a decoder layer has no stage"),
+    *((dict(partition=dict(stages=[dict(layers=[0], lm_head=h), dict(layers=[1], lm_head=h)])), "output head")
+      for h in (True, False)),
+    (dict(partition=dict(stages=[dict(layers=[0, 1], lm_head=1)])), "partition stage 0"),
+    *((dict(table_placements=[dict(TABLES[0], **o)]), "owner") for o in (dict(rank=1), dict(rank=True), dict(ranks=[0]))),
+    (dict(table_placements=[{k: v for k, v in TABLES[0].items() if k != "rank"}]), "placement resident"),
+    (dict(table_placements=[dict(TABLES[1], rank=0)]), "placement remote_rdma"),
+    *((dict(table_placements=[dict(TABLES[1], tier="host_pinned")], **u), "placement host_pinned")
+      for u in ({}, dict(unified_memory=True))),
+    (dict(unified_memory="false"), "fixed bytes"),
+    (dict(table_placements=[dict(TABLES[0], kind="blob")]), "kind or tier"),
+    (dict(table_placements=[dict(TABLES[0], bits=4)]), "raw table fields"),
+    (dict(table_placements=[{k: v for k, v in TABLES[1].items() if k != "bits"}]), "ngram table fields"),
+    (dict(table_placements=[dict(tensor="embed.weight", kind="embedding", tier="remote_rdma", mode="resident")]), "mode"),
+    *((dict(table_placements=t), "invalid EXL3 table_placements")
+      for t in ([TABLES[0]] * 2, [dict(TABLES[0], disk_bytes=1)], [dict(TABLES[1], streamed=False)], TABLES[0],
+                *([dict(TABLES[0], kind=k)] for k in ([], {})))),
+])
+def test_partition_and_table_refusals_before_source_reads(tmp_path, monkeypatch, change, pattern):
+    spec, _ = dsv41(tmp_path, num_hidden_layers=2)
+    monkeypatch.setattr(source_read_plan, "read_tensor_header", lambda *_: pytest.fail("opened source shard"))
+    with pytest.raises(ValueError, match=pattern):
+        planner.campaign_plan_documents(spec | change, tmp_path)
+
+
+@pytest.mark.parametrize("tensor,claims,pattern", [
+    *((t, ["norm.weight"], "EXL3 table tensor is absent") for t in
+      ("head.weight", "layers.0.engram.embed.scale", "mtp.0.attn.attn_sink", "missing.weight")),
+    *((TABLES[0]["tensor"], c, "invalid EXL3 stage fixed tensor") for c in (
+        ["norm.weight", "norm.weight"], ["layers.1.attn_norm.weight"], ["embed.weight"], ["head.weight"],
+        ["layers.0.engram.wkv.scale"], ["unknown"])),
+    (TABLES[0]["tensor"], [], "unowned EXL3 fixed tensor norm.weight"),
+])
+def test_partition_and_table_refusals_after_header_reads(tmp_path, tensor, claims, pattern):
+    spec, _ = dsv41(tmp_path, num_hidden_layers=2)
+    stages = dict(stages=[STAGES["stages"][0], dict(STAGES["stages"][1], fixed=claims)])
+    with pytest.raises(ValueError, match=pattern):
+        planner.campaign_plan_documents(dict(spec, partition=stages, table_placements=[dict(TABLES[0], tensor=tensor)]),
+                                        tmp_path)
+
+
+def test_embedding_table_is_the_model_embedding(tmp_path):
+    spec, _ = dsv41(tmp_path, num_hidden_layers=2)
+    embed = dict(tensor="embed.weight", kind="embedding", tier="remote_rdma")
+    plan, _ = planner.campaign_plan_documents(dict(spec, table_placements=[embed]), tmp_path)
+    assert plan["tables"] == [embed | dict(vocab_size=64, hidden_size=128)] and "embed.weight" not in plan["fixed_source_bytes"]
+
+
+@pytest.mark.parametrize("table,fixture,change,pattern", [
+    (dict(tensor="norm.weight", kind="raw"), {}, {}, "raw table norm.weight is not"),
+    (dict(tensor="layers.0.ffn.gate.weight", kind="ngram", bits=4), {}, {}, "ngram table layers.0.ffn.gate.weight is not"),
+    (dict(tensor="layers.0.engram.embed.weight", kind="embedding"), {}, {}, "embedding table layers.0.engram"),
+    *((dict(tensor="embed.weight", kind=k), dict(edit=edit), {}, f"{k} table embed.weight is not")
+      for k in ("raw", "embedding") for edit in (
+          lambda rows: rows.update({"embed.weight": ("BF16", (64, 64))}),
+          lambda rows: rows.update({"embed.weight": ("F32", (64, 128))}),
+          lambda rows: rows.update(fp8("embed", 64, 128)),
+      )),
+    (dict(tensor="embed.weight", kind="raw"), {}, dict(fixed_bf16=["embed.weight"]), "fixed or a scale"),
+])
+def test_only_lookup_tables_leave_fixed_bytes(tmp_path, table, fixture, change, pattern):
+    spec, _ = dsv41(tmp_path, num_hidden_layers=2, **fixture)
+    with pytest.raises(ValueError, match=pattern):
+        planner.campaign_plan_documents(spec | change | dict(table_placements=[dict(table, tier="remote_rdma")]), tmp_path)

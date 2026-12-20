@@ -24,7 +24,8 @@ from prismaquant.pact_campaign_wire import exl3_wires, render_groups, scored_wir
 from prismaquant.pact_campaign_workspace import stage1_space
 from prismaquant.pact_planning_contracts import completion_logit_mask, stage1_token_scope
 from prismaquant.pact_v2_binder import (
-    CoverageError, WorkloadCaps, balanced_workload_spec, bind_exl3_problem, solve_exl3_schedule,
+    CoverageError, WorkloadCaps, balanced_workload_spec, bind_exl3_problem, exl3_fixed_bytes, solve_exl3_schedule,
+    validate_exl3_assignment,
 )
 
 K1, K2, K3 = "EXL3_K1", "EXL3_K2", "EXL3_K3"
@@ -295,6 +296,51 @@ def test_fixed_tables_and_two_rank_prices(tmp_path):
         bind_exl3_problem(schedule, caps)
 
 
+def test_rank_owners_and_offload_tiers():
+    unit = dict(in_features=256, out_features=256, structure="dense")
+    # K2 at 256 x 256: 16384 trellis and 1024 scale bytes plus a 4-byte marker; a 128-wide column half keeps 8960.
+    disk, whole, half = 17412, 17408, 8960
+
+    def price(change, degree=2):
+        return validate_exl3_assignment({"p": K2}, {"p": dict(unit, **change)}, {}, True, degree)
+
+    assert price({}) == price(dict(ranks=(1, 0))) == (disk, (whole, whole))
+    assert price(dict(tp_axis="column")) == (disk, (half, half)) and price(dict(rank=1)) == (disk, (0, whole))
+    assert price(dict(ranks=[0, 2], tp_axis="column"), 3) == (disk, (half, 0, half))
+    for change, degree in ((dict(rank=2), 2), (dict(rank=True), 2), (dict(ranks=[]), 2), (dict(ranks=[1, 1]), 2),
+                           (dict(rank=0, ranks=[0]), 2), (dict(rank=0, tp_axis="row"), 2), (dict(ranks="01"), 2),
+                           ({}, 0), ({}, True), (dict(rank=0), 1.0)):
+        with pytest.raises(ValueError):
+            price(change, degree)
+    legacy = dict(fixed_wire=7, fixed_resident=[1, 3], embedding=dict(vocab_size=3, hidden_size=257),
+                  ngram=dict(rows=2, dim=16, bits=3))
+    assert exl3_fixed_bytes(legacy) == (1565, (1543, 1545))
+    raw = dict(kind="raw", tier="resident", rank=1, disk_bytes=100)
+    ring = dict(kind="ngram", tier="remote_rdma", rows=2, dim=16, bits=4, tensor="t")
+    # K6 trellis: 3 rows of 1 + 16 x 6 words and one 256-wide sign group, at two bytes each.
+    trellis = dict(kind="embedding", tier="resident", ranks=[0, 1], vocab_size=3, hidden_size=256, mode="trellis", bits=6)
+    pinned = dict(kind="embedding", tier="host_pinned", vocab_size=3, hidden_size=4)
+    spec = dict(fixed_wire=7, fixed_resident=[1, 3], unified_memory=False, tables=[raw, ring, trellis, pinned])
+    assert exl3_fixed_bytes(spec) == (7 + 100 + 20 + 1094 + 24, (1 + 1094, 3 + 100 + 1094))
+    remote = [dict({k: v for k, v in t.items() if k not in ("rank", "ranks")}, tier="remote_rdma") for t in (raw, trellis)]
+    assert exl3_fixed_bytes(dict(tables=remote)) == (100 + 1094, (0,))
+    tables = (dict(raw, rank=2), dict(ring, rank=0), remote[0] | dict(tier="resident"), dict(raw, disk_bytes=0),
+              dict(raw, disk_bytes=True), dict(ring, streamed=False), dict(remote[1], mode="resident"), dict(raw, kind="blob"),
+              dict(raw, tier="disk"), dict(raw, extra=1), dict(ring, tensor=1), dict(ring, tier=None))
+    for bad in (*(dict(spec, unified_memory=u) for u in (True, None, 0)), {k: v for k, v in spec.items() if k != "unified_memory"},
+                dict(spec, fixed_wire=True), *(dict(tables=[t]) for t in tables),
+                dict(embedding=dict(legacy["embedding"], kind="ngram"))):
+        with pytest.raises((ValueError, TypeError)):
+            exl3_fixed_bytes(bad)
+    # A named table is priced once, a name is not empty, a kind is a string, and the totals stay below 2**63.
+    for bad in (dict(tables=[ring, ring]), dict(ngram=dict(legacy["ngram"], tensor="t"), tables=[ring]),
+                dict(tables=[dict(ring, tensor="")]), dict(fixed_wire=2**63 - 1, tables=[remote[0]]),
+                dict(fixed_resident=[2**63 - 100], tables=[dict(raw, rank=0)]),
+                *(dict(tables=[dict(remote[0], kind=k)]) for k in ([], {}))):
+        with pytest.raises(ValueError, match="repeated table tensor|table kind or tier|fixed bytes total"):
+            exl3_fixed_bytes(bad)
+
+
 def test_moe_day_one_cohorts(tmp_path):
     units = {f"layer.experts.{e}.{role}_proj": dict(in_features=32, out_features=32, structure="routed_moe")
              for e in range(2) for role in ("gate", "up", "down")}
@@ -318,6 +364,13 @@ def test_moe_day_one_cohorts(tmp_path):
     del missing["units"]["layer.experts.0.gate_proj"]["structure"]
     with pytest.raises(CoverageError, match="missing EXL3 structure"):
         bind_exl3_problem(missing, CAPS)
+    # Cross-block routed stack rank splits must be rejected before per-block pricing.
+    split_units = {f"layers.0.ffn.experts.0.{p}": dict(in_features=256, out_features=256, structure="routed_moe",
+                                                       rank=1 if p == "w2" else 0) for p in ("w1", "w3", "w2")}
+    split_costs = {n: {K2: dict(b2=0.1, phase_ms={"capacity": "0"})} for n in split_units}
+    split_sched = prices(tmp_path / "split_stack", split_units, split_costs, fixed_wire=0, fixed_resident=[0, 0])
+    with pytest.raises(CoverageError, match="split EXL3 stage cohort"):
+        solve_exl3_schedule(split_sched, replace(CAPS, resident=(34816, 17408)))
     mislabeled = deepcopy(schedule)
     mislabeled["units"]["layer.experts.0.gate_proj"]["structure"] = "dense"
     with pytest.raises(CoverageError, match="expert-named unit cannot be dense"):

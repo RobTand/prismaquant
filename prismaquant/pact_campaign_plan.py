@@ -757,7 +757,8 @@ def build_campaign_plan(spec, base, output):
 def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
     """Plan mul1 measurements from source headers. No runtime owner is qualified here."""
     from .exl3_spec import (
-        _MOE_PROJ_ALIAS, COMPAT_STRICT, EXTENDED_SUPPORTED_TOKENS, VALID_COMPAT_PROFILES, resolve_cohort_capabilities,
+        _MOE_PROJ_ALIAS, COMPAT_STRICT, EXTENDED_SUPPORTED_TOKENS, PLE_MAX_DIM, VALID_COMPAT_PROFILES, exl3_fixed_bytes,
+        exl3_stage_owners, resolve_cohort_capabilities,
     )
     from .source_read_plan import read_tensor_header
 
@@ -770,7 +771,8 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
     require(type(must_understand) is list and len(must_understand) == len(set(must_understand))
             and set(must_understand) <= EXTENDED_SUPPORTED_TOKENS, "invalid or unsupported EXL3 must_understand")
     allowed = {"lane", "model", "tensor_parallel", "candidate_formats", "fixed_bf16", "packed_source_layout",
-               "compat_profile", "must_understand", "experts", "output_head_formats", "q_half_bits", "excluded_components"}
+               "compat_profile", "must_understand", "experts", "output_head_formats", "q_half_bits", "excluded_components",
+               "partition", "table_placements", "unified_memory"}
     require(spec.keys() <= allowed, f"unsupported EXL3 options: {sorted(spec.keys() - allowed)}")
     half = spec.get("q_half_bits", True)
     require(type(half) is bool, "invalid q_half_bits")
@@ -802,6 +804,20 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
     components = spec.get("excluded_components", [])
     require(type(components) is list and len(set(components)) == len(components) and set(components) <= optional.keys(),
             "invalid EXL3 excluded_components")
+    # Stage ownership and table placement are opt-in. Check their shape and prices before any source read.
+    stages, owner, head_stage = (exl3_stage_owners(spec["partition"], count, "lm_head" in menus) if "partition" in spec
+                                 else ([None], None, None))
+    placements, uma = spec.get("table_placements", []), {k: spec[k] for k in ("unified_memory",) if k in spec}
+    require(type(placements) is list and all(isinstance(p, dict) and type(p.get("tensor")) is str and type(p.get("kind")) is str
+        and p.keys() <= {"tensor", "kind", "tier", "rank", "ranks", "bits", "mode"} for p in placements)
+        and len({p["tensor"] for p in placements}) == len(placements), "invalid EXL3 table_placements")
+
+    def fixed_bytes(base, derive):
+        tables = [{**p, **derive(p)} for p in placements]
+        return exl3_fixed_bytes(dict(fixed_wire=sum(base), fixed_resident=base, tables=tables, **uma)), tables
+
+    probe = dict(raw=dict(disk_bytes=1), embedding=dict(vocab_size=1, hidden_size=1), ngram=dict(rows=1, dim=PLE_MAX_DIM))
+    fixed_bytes([0] * len(stages), lambda p: probe.get(p.get("kind"), {}))
     head = None
     if "lm_head" in menus:
         require(ties and not any(ties), "expected an untied head")
@@ -926,13 +942,54 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
         layers[layer].append(BlockTopology(layer, module, module, tuple(members), module, module, candidate_formats=formats))
     require(set(layers) == set(range(count + int(head is not None))), "incomplete EXL3 decoder")
     spans = {k: b - a for k, row in header.items() for a, b in (row["data_offsets"],)}
-    sizes = {k: n for k, n in spans.items() if k not in selected and k not in excluded}
+
+    def plane(key):
+        return {key, *([pairs[key].scale_key] if key in pairs else [])}
+
+    def layer_of(key):
+        name = profile.live_to_recipe_name(key.removesuffix(".weight"))
+        return int(name.removeprefix(prefix).split(".", 1)[0]) if name.startswith(prefix) else None
+
+    def table_shape(p):
+        t, kind, recipe = p["tensor"], p["kind"], profile.live_to_recipe_name
+        shape = list(pairs[t].logical_shape) if t in pairs else header[t]["shape"]
+        # Only a profile-declared lookup table or the input embedding at model width can leave the fixed bytes.
+        lookup = t in backed and len(shape) == 2 and min(shape) > 0
+        embed = (recipe(t) == recipe(profile.embedding_name() + ".weight") and shape == [text.get("vocab_size"), text.get("hidden_size")]
+                 and t not in pairs and header[t]["dtype"] in ("BF16", "F16"))
+        require(dict(raw=lookup or embed, ngram=lookup, embedding=embed)[kind], f"EXL3 {kind} table {t} is not an eligible lookup table")
+        if kind == "raw":
+            return dict(disk_bytes=sum(spans[k] for k in plane(t)))
+        return dict(zip(("vocab_size", "hidden_size") if kind == "embedding" else ("rows", "dim"), shape))
+
+    taken = selected | excluded | set(fixed)
+    require(all(p["tensor"] in header.keys() - scales and not plane(p["tensor"]) & taken for p in placements),
+            "EXL3 table tensor is absent, selected, excluded, fixed or a scale")
+    tabled = {k for p in placements for k in plane(p["tensor"])}
+    sizes = {k: n for k, n in spans.items() if k not in selected and k not in excluded and k not in tabled}
+    base, claims = [sum(sizes.values())], {}
+    if owner is not None:
+        # Each layer's fixed tensors follow its stage. A stage claims each other tensor and its scale explicitly.
+        base = [0] * len(stages)
+        for s, stage in enumerate(stages):
+            for k in stage.get("fixed", []):
+                require(k in sizes and k not in scales and layer_of(k) is None and k not in claims,
+                        f"invalid EXL3 stage fixed tensor {k}")
+                claims |= dict.fromkeys(plane(k), s)
+        for k, n in sizes.items():
+            s = claims.get(k) if (layer := layer_of(k)) is None else owner.get(layer)
+            require(s is not None, f"unowned EXL3 fixed tensor {k}")
+            base[s] += n
+        for (layer, _), members in groups.items():
+            for unit in members:
+                units[unit]["rank"] = head_stage if layer == count else owner[layer]
+    (fixed_wire, fixed_resident), tables = fixed_bytes(base, table_shape)
     total = sum(checkpoint_parameter_counts({k: row for k, row in header.items() if k not in excluded}, config=config,
                 file_backed=backed, tied=any(ties), head_aliases=output_head_aliases(profile)).values())
     params = sum(u["in_features"] * u["out_features"] for u in units.values())
     require(params <= total, "EXL3 units exceed checkpoint inventory")
     topology = asdict(build_sequential_topology(layers.values(), lambda a, b: f"{a.module}->{b.module}",
-                                               fixed_resident=(sum(sizes.values()),), fixed_wire=sum(sizes.values())))
+                                               fixed_resident=fixed_resident, fixed_wire=fixed_wire))
     return dict(lane=lane.id, compat_profile=compat_profile, must_understand=list(must_understand), q_half_bits=half, gated=True,
                 profile=profile.name, pact=asdict(structure.pact), model=str(model.resolve()), tensor_parallel=1,
                 architectures=config["architectures"], model_type=config.get("model_type"), config_sha256=bytes_sha256hex(config_bytes),
@@ -944,7 +1001,10 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
                 fixed_members={}, fixed_entries={}, shared_files={}, fixed_source_bytes=sizes,
                 quantizable_params=params, total_unique_params=total, unquantizable_unique_params=total - params,
                 **dict(source_scales=bound) if bound else {},
-                **dict(excluded_source_bytes={k: spans[k] for k in header if k in excluded}) if components else {}), topology
+                **dict(excluded_source_bytes={k: spans[k] for k in header if k in excluded}) if components else {},
+                **dict(fixed_wire=sum(base), fixed_resident=base, **uma, **dict(tables=tables) if tables else {},
+                       **dict(partition=spec["partition"]) if owner is not None else {}) if owner is not None or tables or uma
+                else {}), topology
 
 
 def campaign_plan_documents(spec, base):

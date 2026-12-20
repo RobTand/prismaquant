@@ -978,3 +978,96 @@ def validate_strict_exllamav3_1_7(cfg, qcfg, shard_headers, marker_bytes_map, ar
         return errors
     except (KeyError, IndexError, TypeError, AttributeError, ValueError, ArithmeticError) as exc:
         raise MalformedExl3CheckpointError(str(exc)) from exc
+
+
+
+FIXED_TABLE_TIERS = ("resident", "remote_rdma", "host_pinned")
+_TABLE_FIELDS = {"raw": ({"disk_bytes"}, set()), "embedding": ({"vocab_size", "hidden_size"}, {"mode", "bits"}),
+                 "ngram": ({"rows", "dim", "bits"}, {"streamed"})}
+
+
+def exl3_owner_ranks(entry, degree, where, *, require=_wire_ok):
+    """The declared owner ranks of a unit or table, or None. Refuse bools, repeats and ranks outside the degree."""
+    require(type(degree) is int and degree > 0 and not {"rank", "ranks"} <= entry.keys(), f"{where} degree or owners")
+    if "rank" not in entry and "ranks" not in entry:
+        return None
+    ranks = [entry["rank"]] if "rank" in entry else entry["ranks"]
+    require(isinstance(ranks, (list, tuple)) and ranks and all(type(r) is int and 0 <= r < degree for r in ranks)
+            and len(set(ranks)) == len(ranks), f"{where} owner ranks")
+    return tuple(ranks)
+
+
+def exl3_stage_owners(partition, count=None, head=None, *, require=_wire_ok):
+    """Check a stage partition. Return its stages, the stage of each decoder layer and the head stage or None."""
+    stages = partition.get("stages") if isinstance(partition, Mapping) and partition.keys() == {"stages"} else None
+    require(type(stages) is list and stages, "partition")
+    owner, heads = {}, []
+    for s, stage in enumerate(stages):
+        require(isinstance(stage, Mapping) and stage.keys() <= {"layers", "lm_head", "fixed"} and type(stage.get("layers")) is list
+                and stage["layers"] and type(stage.get("lm_head", False)) is bool and type(stage.get("fixed", [])) is list
+                and all(type(k) is str for k in stage.get("fixed", [])), f"partition stage {s}")
+        for n in stage["layers"]:
+            require(type(n) is int and n >= 0 and (count is None or n < count) and n not in owner, f"partition stage layer {n!r}")
+            owner[n] = s
+        heads += [s] * stage.get("lm_head", False)
+    require(count is None or len(owner) == count, "partition: a decoder layer has no stage")
+    require(len(heads) <= 1 and (head is None or head == bool(heads)), "partition: the output head needs one stage")
+    return stages, owner, heads[0] if heads else None
+
+
+def exl3_check_partition(partition, units, degree, *, require=_wire_ok):
+    """Each unit has one rank: the stage of its decoder layer, or the head stage for a unit outside each layer."""
+    stages, owner, head = exl3_stage_owners(partition, require=require)
+    require(len(stages) == degree, "partition degree")
+    for name, unit in units.items():
+        layer = re.search(r"(?:^|\.)layers\.(\d+)\.", name)
+        stage = head if layer is None else owner.get(int(layer[1]))
+        require(stage is not None and "ranks" not in unit and type(unit.get("rank")) is int and unit["rank"] == stage,
+                f"{name} partition rank")
+
+
+def _exl3_fixed_table(entry, slot, degree, unified_memory, require):
+    """Price one table as (disk bytes, local bytes, owner ranks). A legacy slot without a tier keeps all ranks."""
+    require(isinstance(entry, Mapping), f"{slot} table")
+    kind, tier = entry.get("kind", slot), entry.get("tier")
+    owners = exl3_owner_ranks(entry, degree, f"{kind} table", require=require)
+    args = {k: v for k, v in entry.items() if k not in ("kind", "tier", "rank", "ranks", "tensor")}
+    require(type(kind) is str and kind in ((slot,) if slot else _TABLE_FIELDS) and type(t := entry.get("tensor", kind)) is str
+            and t and (tier in FIXED_TABLE_TIERS or tier is None and slot is not None), f"{kind} table kind or tier")
+    need, extra = _TABLE_FIELDS[kind]
+    require(need <= args.keys() <= need | extra, f"{kind} table fields")
+    if tier is None:
+        table = (exl3_embedding_bytes if kind == "embedding" else exl3_ngram_bytes)(**args)
+        return table.disk_bytes, table.resident_bytes, owners or range(degree)
+    local = tier == "resident"
+    # Host spill frees no device bytes on unified memory, so an unknown memory model refuses it.
+    require(local == (owners is not None) and (tier != "host_pinned" or unified_memory is False),
+            f"{kind} table placement {tier}")
+    if kind == "raw":
+        require(type(args["disk_bytes"]) is int and args["disk_bytes"] > 0, "raw table bytes")
+        return args["disk_bytes"], args["disk_bytes"] if local else 0, owners or ()
+    if kind == "embedding":
+        mode = "resident" if local else "streamed"
+        require(args.get("mode", mode) in (mode, "trellis"), f"embedding mode for {tier}")
+        table = exl3_embedding_bytes(**{"mode": mode, **args})
+    else:
+        require(args.get("streamed", not local) is (not local), f"ngram streaming for {tier}")
+        table = exl3_ngram_bytes(**{**args, "streamed": not local})
+    return table.disk_bytes, table.resident_bytes if local else 0, owners or ()
+
+
+def exl3_fixed_bytes(spec, *, require=_wire_ok):
+    """Total fixed wire bytes and device-resident bytes per rank. An offload tier adds wire bytes only."""
+    wire, ranks, tables = spec.get("fixed_wire", 0), spec.get("fixed_resident", [0]), spec.get("tables", [])
+    uma = spec.get("unified_memory")
+    require(isinstance(ranks, (list, tuple)) and ranks and all(type(n) is int and 0 <= n < 2**63 for n in (wire, *ranks))
+            and type(tables) is list and (type(uma) is bool or "unified_memory" not in spec), "fixed bytes")
+    resident, entries = list(ranks), [*((spec[k], k) for k in ("embedding", "ngram") if k in spec), *((t, None) for t in tables)]
+    for entry, slot in entries:
+        disk, local, owners = _exl3_fixed_table(entry, slot, len(resident), uma, require)
+        wire += disk
+        for r in owners:
+            resident[r] += local
+    names = [entry["tensor"] for entry, _ in entries if "tensor" in entry]
+    require(len(set(names)) == len(names) and max(wire, *resident) < 2**63, "fixed bytes total or repeated table tensor")
+    return wire, tuple(resident)
