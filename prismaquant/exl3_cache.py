@@ -18,6 +18,7 @@ import weakref
 import zlib
 
 from .digests import DIRECT_ASCII_STRICT as codec
+from .exl3_backend import validate_exl3_decoder
 from .exl3_pool import SCHEMA, CacheKey, Exl3Reader, _safetensors_metadata, decode_linear_tensors  # noqa: F401
 from .exl3_spec import TORCH_TO_WIRE_DTYPE
 
@@ -348,8 +349,8 @@ class Exl3Cache(Exl3Reader):
             if made and budget.used is not None:
                 budget.used += size
 
-    def load_tensors(self, key, *, size=None):
-        entry = self.read_tensors(key, size=size)
+    def load_tensors(self, key, *, size=None, shape=None):
+        entry = self.read_tensors(key, size=size, shape=shape)
         if entry is None:
             return None
         _, tensors, meta = entry
@@ -374,8 +375,11 @@ class Exl3Cache(Exl3Reader):
                 future.cancel()
 
     def decode_linear(self, key, in_features, out_features, *, size=None, dtype=None, device=None, backend=None):
-        entry = self.load_tensors(key, size=size)
+        descriptor = key.descriptor
+        if backend is not None:
+            validate_exl3_decoder(backend, descriptor)
+        entry = self.load_tensors(key, size=size, shape=(out_features, in_features))
         if entry is None:
             raise FileNotFoundError(key.path)
         return decode_linear_tensors(entry[0], in_features, out_features, key.rate, dtype=dtype, device=device,
-                                     backend=backend, exl3_version=key.exl3_version)
+                                     backend=backend, exl3_version=key.exl3_version, descriptor=descriptor)

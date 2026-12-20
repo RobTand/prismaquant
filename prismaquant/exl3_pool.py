@@ -7,6 +7,7 @@ The compiler also requests a digest for each tensor. Publication stages, syncs a
 Readers check directories in descending bandwidth order. They skip unavailable pools and changed RDMA mounts.
 """
 from dataclasses import asdict, dataclass
+from functools import cached_property
 import json
 import math
 import os
@@ -14,8 +15,8 @@ import stat
 import threading
 
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, bytes_sha256hex, is_sha256hex
-from .exl3_backend import _exl3_decoder, exl3_device, require_exl3_version as require_exl3_version
-from .exl3_header import check_exl3_header as check_exl3_header, check_exl3_header_key
+from .exl3_backend import _exl3_decoder, exl3_device, require_exl3_version as require_exl3_version, validate_exl3_decoder
+from .exl3_header import check_exl3_header as check_exl3_header, check_exl3_header_descriptor, check_exl3_header_key
 from .exl3_spec import (CODEBOOK, DEFAULT_EXL3_ROTATION, EXTENDED_FORMAT, MAX_SAFETENSORS_HEADER_BYTES,
                         ExtendedEncodeDescriptor, format_exl3_name, validate_exl3_rate)
 
@@ -64,7 +65,7 @@ class CacheKey:
         if self.sigma_reg == 0.0:
             object.__setattr__(self, "sigma_reg", 0.0)
 
-    @property
+    @cached_property
     def descriptor(self) -> ExtendedEncodeDescriptor:
         return ExtendedEncodeDescriptor.from_params(self.rate, quant_format=self.quant_format, rotation=self.rotation,
                                                      period16_mask=self.period16_mask, scale_dtype=self.scale_dtype)
@@ -118,30 +119,53 @@ def _safetensors_metadata(read, size, key, where, shape=None):
         raise ValueError(f"corrupt EXL3 cache entry: {error}") from error
 
 
-def decode_linear_tensors(tensors, in_features, out_features, rate, *, dtype=None, device=None, backend=None,
-                          exl3_version=None):
-    """Reconstruct the strict mul1 wire in Linear layout without constructing an upstream module."""
+def decode_linear_tensors(tensors, in_features, out_features, rate=None, *, dtype=None, device=None, backend=None,
+                          exl3_version=None, descriptor=None):
+    """Reconstruct a mul1 wire in Linear layout. A rate alone selects strict decoding."""
     import torch
     from .exl3_spec import MUL1_MULTIPLIER, TORCH_TO_WIRE_DTYPE
 
+    if descriptor is None:
+        descriptor = ExtendedEncodeDescriptor.from_params(validate_exl3_rate(rate))
+    elif not isinstance(descriptor, ExtendedEncodeDescriptor):
+        raise ValueError("invalid EXL3 descriptor")
+    elif rate is not None:
+        descriptor.check_fields(dict(rate=rate))
     if not all(isinstance(t, torch.Tensor) for t in tensors.values()):
         raise ValueError("invalid EXL3 tensor")
     header = {k: dict(dtype=TORCH_TO_WIRE_DTYPE.get(str(t.dtype)), shape=list(t.shape)) for k, t in tensors.items()}
-    check_exl3_header(header, rate, (out_features, in_features))
+    check_exl3_header_descriptor(header, descriptor, (out_features, in_features))
     if tensors["mul1"].item() & 0xffffffff != MUL1_MULTIPLIER:
         raise ValueError("invalid EXL3 mul1 marker")
-    target = exl3_device(tensors["trellis"].device if device is None else device)
+    suffix = descriptor.suffix.lstrip(".")
+    target = exl3_device(tensors[suffix].device if device is None else device)
     if backend is None:
         if target.type != "cuda":
             raise ValueError("EXL3 reconstruction requires CUDA")
         backend = _exl3_decoder(exl3_version)
-    trellis, suh, svh = (tensors[k].to(target).contiguous() for k in ("trellis", "suh", "svh"))
-    w = torch.empty((len(suh), len(svh)), dtype=torch.half, device=target)
-    backend.reconstruct(w, trellis, rate, False, True)
-    w = backend.preapply_had_l_(w, backend.had_k)
-    w *= suh.unsqueeze(1)
-    w = backend.preapply_had_r_(w, backend.had_n)
-    w *= svh.unsqueeze(0)
+    validate_exl3_decoder(backend, descriptor)
+    trellis, suh, svh = (tensors[k].to(target).contiguous() for k in (suffix, "suh", "svh"))
+    shape = (len(suh), len(svh))
+    extended = descriptor.quant_format == EXTENDED_FORMAT
+    if extended and callable(getattr(backend, "decode_extended", None)):
+        w = backend.decode_extended(trellis, suh, svh, descriptor)
+        if not isinstance(w, torch.Tensor) or w.shape != shape or w.device != trellis.device:
+            raise ValueError("invalid EXL3 decode_extended result shape or device")
+    else:
+        w = torch.empty(shape, dtype=torch.half, device=target)
+        if extended and callable(getattr(backend, "reconstruct_extended", None)):
+            backend.reconstruct_extended(w, trellis, descriptor)
+        else:
+            backend.reconstruct(w, trellis, descriptor.rate, False, True)
+        sides = descriptor.rotation_dict["sides"]
+        if sides in ("in_out", "in_only"):
+            w = backend.preapply_had_l_(w, backend.had_k)
+        if descriptor.scale_dtype == "bf16":
+            w = w.float()
+        w *= suh.unsqueeze(1)
+        if sides in ("in_out", "out_only"):
+            w = backend.preapply_had_r_(w, backend.had_n)
+        w *= svh.unsqueeze(0)
     return w.t()[:out_features, :in_features].to(device=target, dtype=dtype).contiguous()
 
 

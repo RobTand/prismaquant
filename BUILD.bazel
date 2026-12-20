@@ -11163,6 +11163,8 @@ pq_py_library(
         "prismaquant/exl3_backend.py",
     ],
     deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/exl3_spec",
         "@pq_pip//torch",
     ],
 )
@@ -11860,6 +11862,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/exl3_backend",
         ":prismaquant/exl3_pool",
         ":prismaquant/exl3_spec",
         ":prismaquant/io_engine",
@@ -12756,6 +12759,7 @@ pq_py_library(
         ":prismaquant/commingling_receipt",
         ":prismaquant/digests",
         ":prismaquant/exl3_lane",
+        ":prismaquant/exl3_spec",
         ":prismaquant/lane_declarations",
         ":prismaquant/lane_eligibility",
         ":prismaquant/model_profiles/__init__",
@@ -16960,6 +16964,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
         ":prismaquant/digests",
+        ":prismaquant/exl3_backend",
         ":prismaquant/exl3_lane",
         ":prismaquant/exl3_pool",
         ":prismaquant/exl3_spec",

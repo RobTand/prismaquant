@@ -35706,10 +35706,10 @@ uncompressed `tensor_storage` with explicit `stored_tensors` for each leaf.
 `config.json` and the index stay uncompressed. The `quantization_config` field
 in `config.json` contains only the summary. Hessian reuse requires the same input
 rotation (`prismaquant/exl3_encode.py:93`). Strict wire lookups require a `mul1`
-cache key (`prismaquant/pact_campaign_wire.py:1199`).
+cache key (`prismaquant/pact_campaign_wire.py:1208`).
 
 PR 8c rejects every extended format in strict Stage 0 menus, including
-integer rates (`prismaquant/pact_campaign_plan.py:774`).
+integer rates (`prismaquant/pact_campaign_plan.py:789`).
 `build_physical_owner_map` binds recipes to source leaves and requires one
 owner per packed expert slice (`prismaquant/exl3_compile.py:173`).
 The compiler can omit declared groups in text mode or replace raw ring
@@ -35718,7 +35718,7 @@ It rejects dual ownership and records each requested change in the receipt.
 By default, the compiler checks each output tensor against its source or pool
 SHA-256 before publication, even after a rename (`prismaquant/exl3_compile.py:836`).
 Digest pins require this check. File and tensor hashes share one pass in
-blocks of at most 4 MiB (`prismaquant/exl3_pool.py:198`).
+blocks of at most 4 MiB (`prismaquant/exl3_pool.py:222`).
 
 PR 8d extends `component_selection` (`prismaquant/exl3_compile.py:431`) so text
 mode can delete nested dotted `config_keys` inside `text_config` and other dicts
@@ -35726,6 +35726,14 @@ mode can delete nested dotted `config_keys` inside `text_config` and other dicts
 apply opt-in `config_overrides` (recording non-empty overrides in the receipt).
 Both deep-copy edited branches without mutating the source mapping, reject
 missing or non-dict parents, and reject overlapping or conflicting paths.
+
+Stage 0 accepts mixed strict and extended EXL3 menus only with
+`compat_profile="extended"` and an explicit `must_understand` list.
+It checks each rate before it reads the source index or tensor headers.
+Integer-only units exclude all fractional rates. Stage 1 uses the cache
+descriptor for the mask, tile size, rotation and scale type. It checks
+optional SHA-256 pins on catalog and payload reads. The stock decoder
+declares no extended capabilities. Serving stays disabled.
 
 Three artifact containers, one allocator (a fourth, the Gridbook codebook lane,
 was retired 2026-09-02 — §9.2). `EXPORT_CONTAINER` picks the lane (§3.3) and

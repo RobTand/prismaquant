@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import threading
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -39,7 +40,7 @@ def test_cache_modules_import_without_torch_exllamav3_safetensors_or_tessera():
 import sys
 for name in ('torch', 'exllamav3', 'safetensors', 'numpy', 'tessera'):
     sys.modules[name] = None
-from prismaquant import exl3_cache, exl3_header, exl3_pool
+from prismaquant import exl3_backend, exl3_cache, exl3_encode, exl3_header, exl3_pool
 assert not any(m.startswith('prismaquant.tessera') for m in sys.modules)
 """], check=True)
 
@@ -162,6 +163,53 @@ def test_cache_accepts_bf16_ext_trellis(tmp_path):
     cache, k = exl3_cache.Exl3Cache(tmp_path), key(rate=4, quant_format="exl3_ext", scale_dtype="bf16")
     pin = cache.put_tensors(k, _valid_tensors(4, bf16=True))
     assert cache.get(k) == pin
+
+
+@pytest.mark.parametrize("fields,missing", [
+    (dict(rate=4.5), "extended_half_rates"), (dict(rate=7.5), "ka7_half"),
+    (dict(period16_mask=0x5555), "period16_mask"), (dict(rotation=dict(sides="in_only")), "custom_rotation"),
+    (dict(scale_dtype="bf16"), "bf16_scales"),
+])
+def test_decoder_refuses_before_read_or_transfer(tmp_path, monkeypatch, fields, missing):
+    cache, k = exl3_cache.Exl3Cache(tmp_path), key(quant_format="exl3_ext", **fields)
+    data = _valid_tensors(k.rate, bf16=k.scale_dtype == "bf16")
+    if "trellis" in data:
+        data["ext.trellis"] = data.pop("trellis")
+    cache.put_tensors(k, data)
+
+    class Stock:
+        had_k = had_n = 128
+
+        def reconstruct(self, *args):
+            pytest.fail("launched an unsupported kernel")
+
+        preapply_had_l_ = preapply_had_r_ = reconstruct
+
+    monkeypatch.setitem(sys.modules, "exllamav3.ext", SimpleNamespace(exllamav3_ext=Stock()))
+    monkeypatch.setitem(sys.modules, "exllamav3.modules.quant.exl3_lib.quantize", Stock())
+    decoder = exl3_pool._exl3_decoder()
+    assert decoder.EXL3_EXTENDED_CAPABILITIES == frozenset()
+    monkeypatch.setattr(cache, "read_tensors", lambda *a, **kw: pytest.fail("read an unsupported wire"))
+    monkeypatch.setattr(torch.Tensor, "to", lambda *a, **kw: pytest.fail("copied an unsupported wire"))
+    with pytest.raises(ValueError, match=missing):
+        cache.decode_linear(k, 128, 128, backend=decoder)
+    with pytest.raises(ValueError, match=missing):
+        exl3_pool.decode_linear_tensors(data, 128, 128, descriptor=k.descriptor, backend=decoder)
+
+
+def test_pool_binds_shape_marker_and_rate_before_decode(tmp_path, monkeypatch):
+    cache, k = exl3_cache.Exl3Cache(tmp_path), key(rate=3, quant_format="exl3_ext", scale_dtype="bf16")
+    data = _valid_tensors(3, bf16=True)
+    cache.put_tensors(k, data)
+    monkeypatch.setattr(cache, "_host_buffer", lambda *_: pytest.fail("allocated for a wrong shape"))
+    with pytest.raises(ValueError, match="native shape"):
+        cache.load_tensors(k, shape=(129, 128))
+    for change, error in ((dict(rate=3.0), "descriptor rate"), (dict(rate=2), "descriptor rate"),
+                          (dict(descriptor={}), "invalid EXL3 descriptor")):
+        with pytest.raises(ValueError, match=error):
+            exl3_pool.decode_linear_tensors(data, 128, 128, **(dict(descriptor=k.descriptor) | change))
+    with pytest.raises(ValueError, match="mul1 marker"):
+        exl3_pool.decode_linear_tensors(dict(data, mul1=MARKER + 1), 128, 128, descriptor=k.descriptor)
 
 
 def test_precision_scopes_the_cache_key_and_put_encoded(tmp_path):

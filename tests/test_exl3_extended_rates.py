@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -12,8 +13,10 @@ from safetensors.torch import load_file, save_file
 
 from prismaquant import exl3_compile as compiler, exl3_encode as encoder, exl3_lane as lane, exl3_spec as ex
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
+from prismaquant.exl3_backend import validate_exl3_decoder
 from prismaquant.exl3_cache import CacheKey, Exl3Cache
 from prismaquant.exl3_header import check_exl3_header_key
+from prismaquant.exl3_pool import decode_linear_tensors
 from prismaquant.pact_campaign_io import write
 from prismaquant.pact_campaign_prices import allowed_decoder_rates, assemble_exl3_prices
 from prismaquant.pact_v2_binder import WorkloadCaps, bind_exl3_problem, validate_exl3_assignment
@@ -183,6 +186,77 @@ def tensors(words, *, wide=False):
         su[0] = 2.0 ** -30
     return dict(trellis=torch.zeros(8, 8, words, dtype=torch.int16), suh=su, svh=torch.ones(128),
                 mul1=torch.tensor(2212286765 - 2**32, dtype=torch.int32))
+
+
+class Decoder:
+    EXL3_EXTENDED_CAPABILITIES = {HALF, "custom_rotation", "bf16_scales"}
+    had_k, had_n = 1, 4
+
+    def reconstruct(self, w, wire, rate, first, second):
+        assert not first and second and wire.shape == (8, 8, int(rate * 16))
+        w.copy_(4 * torch.arange(128)[:, None] + torch.arange(128) + wire[0, 0, 0])
+
+    def preapply_had_l_(self, w, k):
+        return w + k
+
+    def preapply_had_r_(self, w, n):
+        return w + n
+
+
+def test_render_binds_exact_mask_and_requires_mask_decoder():
+    desc = ex.ExtendedEncodeDescriptor.from_params(2.25, quant_format=EXT, period16_mask=15)
+    data = tensors(36)
+    data["ext.trellis"] = data.pop("trellis").fill_(2)
+    data.update(suh=data["suh"].half() * 2, svh=data["svh"].half() * 3)
+    decoder = Decoder()
+    decoder.EXL3_EXTENDED_CAPABILITIES = {MASK}
+    levers = dict(exl3_tensors=data, exl3_backend=decoder)
+    for fmt, other in ((EXT225, replace(desc, period16_mask=0xF0)), (K3, replace(STRICT, quant_format=EXT).descriptor),
+                       (EXT3, STRICT.descriptor), (EXT45, desc)):
+        with pytest.raises(ValueError, match="descriptor"):
+            lane.render_production(torch.zeros(2, 3), fmt, levers=dict(levers, exl3_descriptor=other))
+    with pytest.raises(ValueError, match="reconstruct_extended"):
+        lane.render_production(torch.zeros(2, 3), EXT225, levers=levers)
+    decoder.reconstruct_extended = lambda w, t, d: w.fill_(t[0, 0, 0] + d.period16_mask)
+    actual = lane.render_production(torch.zeros(2, 3), EXT225, levers=levers)
+    assert torch.equal(actual, torch.full((2, 3), 120.))
+
+
+@pytest.mark.parametrize("rotation", [dict(kind="dct"), dict(block_size=64)])
+def test_full_decoder_owns_custom_rotation_and_result(rotation):
+    d = ex.ExtendedEncodeDescriptor.from_params(3, quant_format=EXT, rotation=rotation)
+    data = tensors(48)
+    data["ext.trellis"] = data.pop("trellis").fill_(3)
+    data.update(suh=data["suh"].half() * 2, svh=data["svh"].half() * 5)
+    with pytest.raises(ValueError, match="decode_extended"):
+        validate_exl3_decoder(Decoder(), d)
+    backend = SimpleNamespace(EXL3_EXTENDED_CAPABILITIES={"custom_rotation"})
+    for result in (None, torch.empty(2, 3), torch.empty(128, 128, device="meta")):
+        backend.decode_extended = lambda *args: result
+        with pytest.raises(ValueError, match="shape or device"):
+            decode_linear_tensors(data, 3, 2, backend=backend, descriptor=d)
+    backend.decode_extended = lambda t, u, v, desc: u[:, None] * v * t[0, 0, 0] + desc.rotation_dict["block_size"]
+    actual = decode_linear_tensors(data, 3, 2, backend=backend, descriptor=d)
+    assert torch.equal(actual, torch.full((2, 3), 94. if "block_size" in rotation else 158.))
+
+
+@pytest.mark.parametrize("sides,value", [("none", 6), ("in_only", 12), ("out_only", 18), ("in_out", 24)])
+def test_rotation_sides_and_decoder_contract(sides, value):
+    rot = dict(kind="none", sides=sides, block_size=0) if sides == "none" else dict(sides=sides)
+    d = ex.ExtendedEncodeDescriptor.from_params(7.5, quant_format=EXT, rotation=rot)
+    data = tensors(120)
+    data["ext.trellis"] = data.pop("trellis").fill_(1)
+    data.update(suh=data["suh"].half() * 2, svh=data["svh"].half() * 3)
+    backend = SimpleNamespace(EXL3_EXTENDED_CAPABILITIES={"custom_rotation", "ka7_half"})
+    for name in ("reconstruct", "preapply_had_l_", "had_k", "preapply_had_r_", "had_n"):
+        if name in ("preapply_had_l_", "had_k") and sides not in ("in_only", "in_out"):
+            continue
+        if name in ("preapply_had_r_", "had_n") and sides not in ("out_only", "in_out"):
+            continue
+        with pytest.raises(ValueError, match=name):
+            validate_exl3_decoder(backend, d)
+        setattr(backend, name, getattr(Decoder(), name))
+    assert decode_linear_tensors(data, 1, 1, backend=backend, descriptor=d).item() == value
 
 
 class Backend:

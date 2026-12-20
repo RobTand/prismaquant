@@ -2,7 +2,8 @@
 from dataclasses import dataclass
 import re
 
-from .exl3_spec import ResolvedRate
+from .exl3_spec import (CODEBOOK, COMPAT_EXTENDED, EXTENDED_FORMAT, ExtendedEncodeDescriptor, ResolvedRate,
+                        extended_leaf_tokens, parse_exl3_format_name)
 
 FAMILY = "EXL3_MUL1"
 EXTENDED_FAMILY = "EXL3_EXT"
@@ -12,7 +13,7 @@ def is_exl3_format_name(fmt):
     return isinstance(fmt, str) and fmt.startswith("EXL3_")
 
 def _mul1_rung(fmt):
-    from .exl3_spec import parse_exl3_format_name, rate_to_q256
+    from .exl3_spec import rate_to_q256
     return FAMILY, rate_to_q256(parse_exl3_format_name(fmt))
 
 def format_extended_name(ka, mask) -> str:
@@ -24,6 +25,30 @@ def parse_extended_format_name(fmt) -> ResolvedRate:
     if not match:
         raise ValueError(f"invalid extended EXL3 format {fmt!r}")
     return ResolvedRate(int(match[1]), int(match[2], 16))
+
+def descriptor_for_format(fmt, descriptor=None, *, compat_profile=None, must_understand=()):
+    """Bind the format name to the exact mask. A pool descriptor supplies the rotation and scale type."""
+    if descriptor is not None and not isinstance(descriptor, ExtendedEncodeDescriptor):
+        raise ValueError("invalid EXL3 descriptor")
+    if isinstance(fmt, str) and fmt.startswith("EXL3_EXT_"):
+        r = parse_extended_format_name(fmt)
+        if descriptor is None:
+            descriptor = ExtendedEncodeDescriptor.from_params(r.k, quant_format=EXTENDED_FORMAT, period16_mask=r.mask)
+        matches = descriptor.quant_format == EXTENDED_FORMAT and descriptor.resolved == r
+        if compat_profile is not None:
+            if compat_profile != COMPAT_EXTENDED:
+                raise ValueError(f"strict EXL3 forbids extended format {fmt}")
+            required = extended_leaf_tokens(EXTENDED_FORMAT, r.k, r.mask, descriptor.rotation_dict)
+            if not required <= frozenset(must_understand):
+                raise ValueError(f"{fmt} requires must_understand {sorted(required)}")
+    else:
+        rate = parse_exl3_format_name(fmt)
+        if descriptor is None:
+            descriptor = ExtendedEncodeDescriptor.from_params(rate)
+        matches = descriptor.quant_format == CODEBOOK and descriptor.rate == rate
+    if not matches:
+        raise ValueError(f"{fmt}: different EXL3 cache key or descriptor")
+    return descriptor
 
 def extended_format_lane(ka, mask) -> tuple[str, str, int]:
     return EXTENDED_FAMILY, "fp16_unquantized", 16 * ResolvedRate(ka, mask).words
@@ -43,11 +68,11 @@ def raw_passthrough_rate():
 
 def _exl3_render(weight, fmt=None, *, qname=None, activations=None, levers=None):
     from .exl3_pool import decode_linear_tensors
-    from .exl3_spec import parse_exl3_format_name
 
     if not levers or "exl3_tensors" not in levers:
         raise ValueError(f"{qname}: EXL3 render requires the encoded exl3_tensors")
-    return decode_linear_tensors(levers["exl3_tensors"], *reversed(weight.shape), parse_exl3_format_name(fmt),
+    desc = descriptor_for_format(fmt, levers.get("exl3_descriptor"))
+    return decode_linear_tensors(levers["exl3_tensors"], *reversed(weight.shape), descriptor=desc,
                                  dtype=weight.dtype, device=weight.device, backend=levers.get("exl3_backend"),
                                  exl3_version=levers.get("exl3_version"))
 
@@ -65,7 +90,7 @@ class Exl3ShapeBits:
         return 8 * exl3_linear_bytes(*reversed(shape), self.rate).disk_bytes
 
 def _exl3_format(canonical, *, structure=None):
-    from .exl3_spec import PAD_TO, CODEBOOK, parse_exl3_format_name
+    from .exl3_spec import PAD_TO
     from .stock_formats import FormatSpec
 
     if isinstance(canonical, str) and canonical.startswith("EXL3_EXT_"):
