@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .contract_checks import Contract, strict_json_loads
 from .cost_stage_checkpoint import publish_new_bytes
-from .atgq_lane import pqx_format, trellis_lane
+from .utq_lane import pqx_format, trellis_lane
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, is_sha256hex
 from .layer_config import (
     EMBEDDING_LOOKUP_OWNERS as _LOOKUP_OWNERS,
@@ -433,7 +433,7 @@ def _validated_config(proposal: bytes, receipt: PactV2ServedValidation, receipt_
         _check.string(layer, where="assignment layer name")
         # A host lookup is the input embedding only, never a decoder Linear.
         fmt = _check.string(fmt, where=f"format for {layer}")
-        # A PQX trellis name (EXL3_* or ATGQ1_*) is never a host lookup; every other name canonicalizes first.
+        # A PQX trellis name (EXL3_* or UTQ1_*) is never a host lookup; every other name canonicalizes first.
         require_embedding_owner_for_host_format(layer, fmt if trellis_lane(fmt) else canonicalize_format(fmt))
     for field in ("point_id", "assignment_sha256", "scope_digest", "frontier_sha256"):
         if field != "frontier_sha256" or field in stamp:
@@ -450,9 +450,9 @@ def _validated_config(proposal: bytes, receipt: PactV2ServedValidation, receipt_
     _receipt_count(tolerance, "max_resident_delta_bytes")
     if receipt.pqx is not None:
         _check.require(tolerance == 0, "PQX standing admits no resident byte tolerance")
-        if any(str(fmt).startswith("ATGQ1_") for fmt in assignment.values()):
-            _check.require(receipt.pqx["route_census"].get("atgq1", {}).get("native", 0) >= 1,
-                           "an ATGQ1 assignment has no native ATGQ1 route")
+        if any(str(fmt).startswith("UTQ1_") for fmt in assignment.values()):
+            _check.require(receipt.pqx["route_census"].get("utq1", {}).get("native", 0) >= 1,
+                           "an UTQ1 assignment has no native UTQ1 route")
     for rank, (live, solver) in enumerate(zip(receipt.live_resident_bytes, receipt.solver_resident_by_rank)):
         cap = receipt.resident_cap_bytes
         _check.require(cap is None or live <= cap[rank], f"rank {rank} exceeds resident_cap_bytes")

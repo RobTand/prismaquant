@@ -6,9 +6,9 @@ import pytest
 import torch
 from safetensors.torch import save
 
-from prismaquant import atgq_spec
+from prismaquant import utq_spec
 from prismaquant.activation_cache_io import write_activation_cache_entry
-from prismaquant.atgq_lane import render_production as render_atgq
+from prismaquant.utq_lane import render_production as render_utq
 from prismaquant.digests import file_sha256hex
 from prismaquant.exl3_cache import Exl3Cache
 from prismaquant.exl3_pool import CacheKey
@@ -21,7 +21,7 @@ from prismaquant.fold_alias import fold_alias, is_fold
 from prismaquant.pact_stage1b import EncoderMetric, Folder, allocation_from_prices
 from prismaquant.tensor_digests import token_ids_int32_sha256
 
-FMT = "ATGQ1_KA4_M0000"
+FMT = "UTQ1_KA4_M0000"
 ALIAS = fold_alias(FMT, "full")
 N, K, S, T, P = 32, 64, 6, 8, 2
 UNIT = {"p": "model.p"}.__getitem__  # Projection name to capture unit.
@@ -37,13 +37,13 @@ CAL_ID = token_ids_int32_sha256([ENCODER_ROWS])  # An entry encoded on the encod
 
 def _pool(root, seed=3, cal_id=CAL_ID):
     g = _gen(seed)
-    key = CacheKey("p", 4, "atgq1_cubic", "src", cal_id, "enc", 0.025, 19021, "refit_p2", "ieee_fp32", quant_format="atgq1")
+    key = CacheKey("p", 4, "utq1_cubic", "src", cal_id, "enc", 0.025, 19021, "refit_p2", "ieee_fp32", quant_format="utq1")
     tensors = {"ext.trellis": torch.randint(-2**15, 2**15, (K // 16, N // 16, 64), dtype=torch.int16, generator=g),
-               "atgq1": torch.tensor(atgq_spec.MARKER, dtype=torch.int32),
+               "utq1": torch.tensor(utq_spec.MARKER, dtype=torch.int32),
                "su": (0.01 * (1 + torch.rand(K, generator=g))).half(), "sv": (1 + torch.rand(N, generator=g)).half()}
     cache = Exl3Cache(root)
     cache.put_tensors(key, tensors)
-    w_hat = render_atgq(torch.zeros(N, K), FMT, qname="p", levers=dict(atgq_tensors=tensors))
+    w_hat = render_utq(torch.zeros(N, K), FMT, qname="p", levers=dict(utq_tensors=tensors))
     # The source differs from the render by output and input scale errors and a small residual.
     weight = (w_hat * (1 + 0.1 * torch.randn(N, 1, generator=g)) * (1 + 0.1 * torch.randn(1, K, generator=g))
               + 1e-3 * w_hat.std() * torch.randn(N, K, generator=g))
@@ -123,7 +123,7 @@ def test_stored_fold_is_the_scaled_encoder_render_with_the_same_trellis(tmp_path
     fold_key = CacheKey(**folder.records["p", FMT]["fold"]["cache_key"])
     assert fold_key.scale_fit == "kl_kfac_full" and fold_key.path != key.path
     _, stored, header = Exl3Cache(tmp_path / "pool").read_tensors(fold_key)
-    assert torch.equal(stored["ext.trellis"], tensors["ext.trellis"]) and torch.equal(stored["atgq1"], tensors["atgq1"])
+    assert torch.equal(stored["ext.trellis"], tensors["ext.trellis"]) and torch.equal(stored["utq1"], tensors["utq1"])
     # Independent oracle: the stored scales are the encoder scales times the solve, rounded once to the stored dtype.
     from prismaquant.pact_scale_projection import project_scales
     metric = folder.metric("p")

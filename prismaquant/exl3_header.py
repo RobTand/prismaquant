@@ -1,5 +1,5 @@
 """Validate EXL3 safetensors tensor inventory and padded shapes from header metadata."""
-from .atgq_spec import QUANT_FORMAT, check_atgq_tensors
+from .utq_spec import QUANT_FORMAT, check_utq_tensors
 from .exl3_spec import (EXTENDED_FORMAT, EXT_TRELLIS_SUFFIX, PAD_TO, ExtendedEncodeDescriptor,
                         trellis_linear_bytes, validate_exl3_rate)
 
@@ -10,7 +10,7 @@ def check_exl3_header(header, rate, shape=None):
 
 def check_exl3_header_key(header, key, shape=None):
     if key.quant_format == QUANT_FORMAT:
-        check_atgq_tensors(header, key.rate, key.scale_dtype, shape)
+        check_utq_tensors(header, key.rate, key.scale_dtype, shape)
         return
     _check_header(header, key.descriptor, shape)
 

@@ -8,7 +8,7 @@ import torch
 from prismaquant.pact_b2_rows import B2Rows, joint_b2, sequence_tails
 from prismaquant.pact_campaign_probe import measure_b2
 
-A4, A2 = "ATGQ1_KA4_M0000", "ATGQ1_KA2_M0000"
+A4, A2 = "UTQ1_KA4_M0000", "UTQ1_KA2_M0000"
 U = 2.0 ** -24  # FP32 unit roundoff
 
 
@@ -288,7 +288,7 @@ def test_stage1_space_reserves_retained_rows_and_projection_scratch():
     from prismaquant.pact_campaign_workspace import stage1_space
 
     weight = torch.zeros(48, 32, dtype=torch.bfloat16)
-    record = {"cache_key": dict(rate=4, quant_format="atgq1")}
+    record = {"cache_key": dict(rate=4, quant_format="utq1")}
     rows = B2Rows(256, 16, keep_v=True)
     plain = stage1_space({"p": weight}, {"p": record}, cuda=True, sigma_bytes=0, graph_bytes=0)
     kept = stage1_space({"p": weight}, {"p": record}, cuda=True, sigma_bytes=0, graph_bytes=0, sequence_rows=rows)
@@ -297,12 +297,12 @@ def test_stage1_space_reserves_retained_rows_and_projection_scratch():
 
 
 def test_stage1_space_reserves_the_fold_projection_scratch():
-    """R2 #6: K = 5120, N = 48. One FP64 K x K Gram alone is 209,715,200 B, far above the ATGQ1 decode workspace; a
+    """R2 #6: K = 5120, N = 48. One FP64 K x K Gram alone is 209,715,200 B, far above the UTQ1 decode workspace; a
     fold group reserves every live projection temporary during decode."""
     from prismaquant.pact_campaign_workspace import FOLD_KK_TENSORS, fold_workspace_bytes, stage1_space
 
     w = torch.empty(48, 5120, dtype=torch.bfloat16, device="meta")
-    record = dict(cache_key=dict(quant_format="atgq1", rate=4), size=1)
+    record = dict(cache_key=dict(quant_format="utq1", rate=4), size=1)
     plain = stage1_space({"p": w}, {"p": record}, cuda=True, sigma_bytes=0, graph_bytes=0)
     folded = stage1_space({"p": w}, {"p": record}, cuda=True, sigma_bytes=0, graph_bytes=0, fold=True)
     gram = 8 * 5120 * 5120
@@ -330,7 +330,7 @@ def test_full_fold_live_storage_stays_within_stage1_wave_request(n, k, coupled):
         gram = torch.eye(k, dtype=torch.float64)
     fisher = torch.ones(n, dtype=torch.float64)
     rows = B2Rows(256, 16)
-    record = dict(cache_key=dict(quant_format="atgq1", rate=4), size=k * n // 2 + 2 * (k + n) + 4 + 4096)
+    record = dict(cache_key=dict(quant_format="utq1", rate=4), size=k * n // 2 + 2 * (k + n) + 4 + 4096)
     space = stage1_space({"gate": weight}, {"gate": record}, cuda=True, sigma_bytes=0, graph_bytes=1 << 20,
                          sequence_rows=rows, fold=True)
     space = space._replace(renders=space.renders + 4 * weight.numel() + rows.retained_bytes(n))
@@ -376,7 +376,7 @@ def test_full_fold_live_storage_stays_within_stage1_wave_request(n, k, coupled):
 
     # Exact Qwen3.8-27B gate/up (17408 x 5120) admission boundary: admits at request, refuses below it.
     big_w = torch.empty(17408, 5120, dtype=torch.bfloat16, device="meta")
-    big_rec = dict(cache_key=dict(quant_format="atgq1", rate=4), size=5120 * 17408 // 2 + 2 * (5120 + 17408) + 4100)
+    big_rec = dict(cache_key=dict(quant_format="utq1", rate=4), size=5120 * 17408 // 2 + 2 * (5120 + 17408) + 4100)
     big_space = stage1_space({"gate": big_w}, {"gate": big_rec}, cuda=True, sigma_bytes=0, graph_bytes=1 << 30,
                              sequence_rows=rows, fold=True)
     big_space = big_space._replace(renders=big_space.renders + 4 * big_w.numel() + rows.retained_bytes(17408))

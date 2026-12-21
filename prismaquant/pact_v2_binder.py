@@ -11,8 +11,8 @@ from math import ceil, lcm, prod
 from pathlib import Path
 from threading import Lock
 
-from . import atgq_spec, exl3_lane, exl3_spec
-from .atgq_lane import trellis_lane
+from . import utq_spec, exl3_lane, exl3_spec
+from .utq_lane import trellis_lane
 from .commingling_receipt import (
     ComminglingReceipt, LaunchPair, rate_of, check as receipt_check, exact_receipt_json, load_commingling_penalties, role_names_match, verify_coverage,
 )
@@ -261,10 +261,10 @@ def pqx_cohorts(units, gated, *, compat_profile=EXL3_COMPAT_STRICT, must_underst
     return groups.values(), roles
 
 
-def _atgq_shard_bytes(in_features, out_features, *, rate, has_bias, name):
+def _utq_shard_bytes(in_features, out_features, *, rate, has_bias, name):
     try:
-        return atgq_spec.atgq_linear_bytes(in_features, out_features, rate, has_bias=has_bias)
-    except atgq_spec.AtgqUnalignedShard as exc:
+        return utq_spec.utq_linear_bytes(in_features, out_features, rate, has_bias=has_bias)
+    except utq_spec.UtqUnalignedShard as exc:
         raise CoverageError(f"{name}: {exc}") from exc
 
 
@@ -276,11 +276,11 @@ def _leaf_price(fmt, unit, name, compat_profile, tokens):
         return None, partial(exl3_spec.native_linear_bytes, fmt, has_bias=bias)
     family, q256 = _bound_format_rate(fmt, unit["structure"])
     half = unit_allows_half_bits(unit, name)
-    if family == atgq_spec.FAMILY:
+    if family == utq_spec.FAMILY:
         coverage.require(compat_profile == exl3_spec.COMPAT_EXTENDED, f"{fmt} requires the extended profile")
-        rate = atgq_spec.parse_atgq_format_name(fmt)
-        coverage.require(half or type(rate) is int, f"{name}: fractional ATGQ1 rate disabled")
-        return rate, partial(_atgq_shard_bytes, rate=rate, has_bias=bias, name=name)
+        rate = utq_spec.parse_utq_format_name(fmt)
+        coverage.require(half or type(rate) is int, f"{name}: fractional UTQ1 rate disabled")
+        return rate, partial(_utq_shard_bytes, rate=rate, has_bias=bias, name=name)
     if family == exl3_lane.EXTENDED_FAMILY:
         r = extended_assignment_rate(fmt, compat_profile, tokens)
         coverage.require(half or not r.mask, f"{name}: fractional EXL3 rate disabled")
@@ -297,23 +297,23 @@ PQX_RUNTIME = "vllm-pqx"
 def _vllm_pqx_layout(layout, fmt, unit, name, routed, slab, i, o):
     """Resident bytes of one shard on the pinned vllm-pqx runtime, from its contract (principle 14).
 
-    ATGQ1 leaves use the contract's leaf formula with the actual bias item size. A routed expert of a layer with an
-    ATGQ1 expert (``slab``) holds each plane in a 256 B slab slot, legacy planes included. A routed expert stores no
+    UTQ1 leaves use the contract's leaf formula with the actual bias item size. A routed expert of a layer with an
+    UTQ1 expert (``slab``) holds each plane in a 256 B slab slot, legacy planes included. A routed expert stores no
     marker (the MoE loader validates and drops both marker kinds). A linear legacy leaf adds the live 4 B mul1 marker
     and the actual bias item size."""
     from dataclasses import replace
     from . import pqx_runtime
 
     bias = pqx_runtime.bias_itemsize(unit)
-    if atgq_spec.is_atgq_format_name(fmt):
-        k2 = atgq_spec.k2_of(atgq_spec.parse_atgq_format_name(fmt))
+    if utq_spec.is_utq_format_name(fmt):
+        k2 = utq_spec.k2_of(utq_spec.parse_utq_format_name(fmt))
         rc = pqx_runtime.contract()
-        wire = rc.atgq1_leaf_bytes(i, o, k2, bias_itemsize=bias, wire=True)
+        wire = rc.utq1_leaf_bytes(i, o, k2, bias_itemsize=bias, wire=True)
         if routed:
-            coverage.require(not bias, f"{name}: a routed ATGQ1 expert has no bias")
+            coverage.require(not bias, f"{name}: a routed UTQ1 expert has no bias")
             resident = sum(map(rc.aligned_slab_slot, (i * o * k2 // 16, 2 * i, 2 * o)))
         else:
-            resident = pqx_runtime.atgq_leaf_resident(i, o, k2, bias)
+            resident = pqx_runtime.utq_leaf_resident(i, o, k2, bias)
         return replace(layout, resident_bytes=resident, disk_bytes=wire)
     if trellis_lane(fmt) is not None and routed:
         planes = (layout.trellis_bytes, layout.suh_bytes, layout.svh_bytes)
@@ -355,18 +355,18 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
     tokens = frozenset(must_understand)
     coverage.require(type(degree) is int and degree > 0, "invalid EXL3 degree")
     wire, resident = 0, [0] * degree
-    projections, stacks, atgq, k_pads = {}, {}, {}, {}
-    slab_layers = {roles[n][0] for n, f in assignment.items() if n in roles and atgq_spec.is_atgq_format_name(f)}
+    projections, stacks, utq, k_pads = {}, {}, {}, {}
+    slab_layers = {roles[n][0] for n, f in assignment.items() if n in roles and utq_spec.is_utq_format_name(f)}
     for name, fmt in assignment.items():
         unit = units[name]
         coverage.require(trellis_lane(fmt) is not None or fmt in exl3_spec.NATIVE_LEAF_FORMATS,
-                         f"{name}: expected an EXL3, ATGQ1, native or BF16 format")
+                         f"{name}: expected an EXL3, UTQ1, native or BF16 format")
         rate, price = _leaf_price(fmt, unit, name, compat_profile, tokens)
         coverage.require(rate is not None or name not in roles, f"{name}: a routed expert needs a trellis format")
         # A unit without owners keeps every rank. One owner holds a whole stage unit; several split or replicate it.
         owners = exl3_spec.exl3_owner_ranks(unit, degree, name, require=_exl3_require)
         if name in roles:
-            (atgq if atgq_spec.is_atgq_format_name(fmt) else projections)[roles[name]] = rate
+            (utq if utq_spec.is_utq_format_name(fmt) else projections)[roles[name]] = rate
             coverage.require(stacks.setdefault(roles[name][0], owners) == owners, f"{name}: split EXL3 stage cohort")
         i, o = unit["in_features"], unit["out_features"]
         axis = unit.get("tp_axis", "replicated")
@@ -392,9 +392,9 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
         resident[r] += extra
     exl3_spec.validate_moe_projection_cohorts(projections, gated=gated, compat_profile=compat_profile,
                                              must_understand=must_understand, max_buckets_per_layer=max_buckets_per_layer)
-    if atgq:  # The atgq1 token covers every ATGQ1 rate. Cohort tokens still follow the rates, whatever the codec.
-        needed, _, _ = exl3_spec.moe_cohort_tokens(projections | atgq, gated)
-        coverage.require(set(needed) <= tokens, f"routed ATGQ1 cohorts require {sorted(needed)}")
+    if utq:  # The utq1 token covers every UTQ1 rate. Cohort tokens still follow the rates, whatever the codec.
+        needed, _, _ = exl3_spec.moe_cohort_tokens(projections | utq, gated)
+        coverage.require(set(needed) <= tokens, f"routed UTQ1 cohorts require {sorted(needed)}")
     return wire, tuple(resident)
 
 
@@ -402,10 +402,10 @@ def _exl3_require(ok, where):
     coverage.require(ok, f"invalid EXL3 {where}")
 
 
-def atgq1_moe_plan_tables(units, roles, gated, degree, runtime=None):
-    """``first_use`` identities of each routed layer: the ``Atgq1MoePlan`` device tables on each owning rank.
+def utq1_moe_plan_tables(units, roles, gated, degree, runtime=None):
+    """``first_use`` identities of each routed layer: the ``Utq1MoePlan`` device tables on each owning rank.
 
-    They are charged once, and only when an option of that layer selects an ATGQ1 expert. Their kind is not
+    They are charged once, and only when an option of that layer selects an UTQ1 expert. Their kind is not
     ``family``, so no checkpoint price depends on them. On the pinned vllm-pqx runtime the tables come from its
     contract, plus one slab's base slack; a layer whose largest possible expert slots exceed one shared slab would
     need whole-layer pricing and is refused."""
@@ -423,11 +423,11 @@ def atgq1_moe_plan_tables(units, roles, gated, degree, runtime=None):
             largest = sum(rc.aligned_slab_slot(units[n]["in_features"] * units[n]["out_features"]) + rc.aligned_slab_slot(
                 2 * units[n]["in_features"]) + rc.aligned_slab_slot(2 * units[n]["out_features"]) for n in names)
             coverage.require(largest <= rc.SHARED_SLAB_BYTES,
-                             f"{layer}: ATGQ1 expert slots can exceed one shared slab; price the layer as one block")
+                             f"{layer}: UTQ1 expert slots can exceed one shared slab; price the layer as one block")
             price = lambda n: pqx_runtime.moe_table_bytes(n, roles_n, len(owners)) + (rc.SLAB_ALIGNMENT if n else 0)
         else:
-            price = lambda n: atgq_spec.moe_plan_table_bytes(n, roles_n, len(owners))
-        tables[layer] = {("table", r, f"atgq1_moe_plan:{layer}"): (0, tuple(price(n) if q == r else 0 for q in range(degree)))
+            price = lambda n: utq_spec.moe_plan_table_bytes(n, roles_n, len(owners))
+        tables[layer] = {("table", r, f"utq1_moe_plan:{layer}"): (0, tuple(price(n) if q == r else 0 for q in range(degree)))
                          for r, n in enumerate(local) if n}
     return tables
 
@@ -813,7 +813,7 @@ def _bind_exl3(schedule, caps, workload):
     launches = (("exl3", "mul1"),) * len(phases)
     components = {}
     runtime = schedule.get("runtime")
-    tables = atgq1_moe_plan_tables(units, roles, gated, len(resident), runtime)
+    tables = utq1_moe_plan_tables(units, roles, gated, len(resident), runtime)
 
     def price(o):
         expected = validate_pqx_assignment(o.assignment, units, roles, gated, len(resident),
@@ -828,7 +828,7 @@ def _bind_exl3(schedule, caps, workload):
                          "an isolated time in a declared fused group: the group residual is unmeasured")
         assignment = tuple(sorted(o.assignment.items()))
         components[assignment] = dict(time_source="capacity" if phases == ("capacity",) else o.time_source)
-        needs = frozenset(i for n, f in assignment if n in roles and atgq_spec.is_atgq_format_name(f)
+        needs = frozenset(i for n, f in assignment if n in roles and utq_spec.is_utq_format_name(f)
                           for i in tables[roles[n][0]])
         return PricedBlockOption(assignment, next(loss), o.wire_bytes, tuple(o.resident_bytes), tuple(o.scratch_peak),
                                  tuple(o.activation_peak), needs, tuple(next(ticks) for _ in phases), launches, launches)

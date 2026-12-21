@@ -3,7 +3,7 @@ import json
 
 import torch
 
-from prismaquant.atgq_spec import MARKER, leaf_descriptor
+from prismaquant.utq_spec import MARKER, leaf_descriptor
 from prismaquant.exl3_compile import PqxLeaf, compile_pqx_release, plane_sha256, pqx_leaf, read_checkpoint_headers
 from prismaquant.exl3_pool import CacheKey
 from prismaquant.exl3_spec import MUL1_MULTIPLIER, read_exl3_sidecar
@@ -20,10 +20,10 @@ def pinned_leaf(descriptor, tensors, params):
     return PqxLeaf(descriptor, tensors, {k: plane_sha256(t) for k, t in tensors.items()}, params)
 
 
-def atgq(rate, k=32, n=16, dtype=torch.float16):
+def utq(rate, k=32, n=16, dtype=torch.float16):
     tensors = {"ext.trellis": torch.randint(-2 ** 15, 2 ** 15, (k // 16, n // 16, int(16 * rate)), generator=GEN,
                                             dtype=torch.int16),
-               "atgq1": torch.tensor(MARKER, dtype=torch.int32),
+               "utq1": torch.tensor(MARKER, dtype=torch.int32),
                "su": (torch.rand(k, generator=GEN) + 0.5).to(dtype), "sv": (torch.rand(n, generator=GEN) + 0.5).to(dtype)}
     return pinned_leaf(leaf_descriptor(rate, "bf16" if dtype == torch.bfloat16 else "fp16"), tensors, k * n)
 

@@ -35741,31 +35741,31 @@ apply opt-in `config_overrides` (recording non-empty overrides in the receipt).
 Both deep-copy edited branches without mutating the source mapping, reject
 missing or non-dict parents, and reject overlapping or conflicting paths.
 
-**ATGQ1 codec and the PQX menu (research, not default).** `prismaquant/atgq_spec.py:1`
-defines the rotation-free `atgq1` trellis codec of the PQX 1.0 wire. Its 12 rates
+**UTQ1 codec and the PQX menu (research, not default).** `prismaquant/utq_spec.py:1`
+defines the rotation-free `utq1` trellis codec of the PQX 1.0 wire. Its 12 rates
 are 2 to 8 bits per weight in half steps, including 6.5 (104 words per tile),
-without 7.5. The PACT names are `ATGQ1_KA{ka}_M{mask}`. The family `ATGQ1` is
+without 7.5. The PACT names are `UTQ1_KA{ka}_M{mask}`. The family `UTQ1` is
 separate from `EXL3_*`, and `is_exl3_format_name` stays false for it. A leaf
-stores `L.ext.trellis` I16 `[K/16, N/16, T]`, the `L.atgq1` marker `0x31475441`,
+stores `L.ext.trellis` I16 `[K/16, N/16, T]`, the `L.utq1` marker `0x31515455`,
 and `L.su [K]` and `L.sv [N]` scales. Wire bytes are `K*N*k2/16 + 2*(K+N) + 4`.
 Each physical TP shard needs `K % 16 == 0` and `N % 16 == 0`, else
-`validate_pqx_assignment` refuses the cell with `atgq1_unaligned_shard`. The
+`validate_pqx_assignment` refuses the cell with `utq1_unaligned_shard`. The
 reference render evaluates `RN32(RN32(C*su)*sv)` from the cubic book, and a
-SHA-256 pin checks the codewords. The `atgq1` family in
+SHA-256 pin checks the codewords. The `utq1` family in
 `prismaquant/lane_specs/exl3.json:1` names its own hook module,
-`prismaquant/atgq_lane.py:1`. One PQX dispatch, `pqx_format`, covers ATGQ1 and
+`prismaquant/utq_lane.py:1`. One PQX dispatch, `pqx_format`, covers UTQ1 and
 the native leaves `BF16`, `FP8_E4M3` and `NVFP4` in the plan
 (`_exl3_format_entry`), the wire reader (`scored_wires`, `native_renders`), the
 activation contracts (`stage1_quantizers`) and the price. A native leaf renders
 through its stock quantizer in the source dtype and has no producer file. A
-mixed ATGQ1 and native menu plans, renders and scores with every Tessera import
+mixed UTQ1 and native menu plans, renders and scores with every Tessera import
 blocked (`tests/test_pqx_native_menu.py`). The capture module has no
 module-level Tessera import, but the capture run still publishes a Tessera fit
-reference, so Stage 0 needs Tessera. The product direction is ATGQ1 plus native
+reference, so Stage 0 needs Tessera. The product direction is UTQ1 plus native
 leaves. Legacy `EXL3_*` (mul1, and `rtq1` in a `pqx-1.0` release) is a temporary
 comparison control for explicit qualification runs only.
 
-**Stage 1 B2 precision and per-sequence rows (ATGQ step 3).** `_tiled_scores`
+**Stage 1 B2 precision and per-sequence rows (UTQ step 3).** `_tiled_scores`
 subtracts in FP32 only for an FP32 render (both trellis families) and keeps the
 source-dtype subtraction for every other render
 (`prismaquant/pact_campaign_probe.py:198`). The sensitivity document names its
@@ -35778,7 +35778,7 @@ contract (`require_one_weight_delta`). `measure_b2(..., sequence_rows=B2Rows(S, 
 gradient in the output scales of each weight-only owner. It needs every global
 window, and it writes explicit zero rows for each verified absence.
 
-**Stage 1b fold and measured selection (ATGQ step 4).** `project_scales`
+**Stage 1b fold and measured selection (UTQ step 4).** `project_scales`
 (`prismaquant/pact_scale_projection.py:1`) projects `dW` of a scale-bearing
 render onto the scale tangent under the Kronecker metric of the undamped input
 Gram and the output Fisher diagonal: an FP64 Schur-Cholesky solve with one gauge
@@ -35814,30 +35814,30 @@ order `_stage1` calls them), and no test joins a Stage 1b shard;
 `V` of every window and Stage 1 keeps only `z`; `encode_pool` needs the real
 `pqx_ext` wheel and the legacy mul1/RTQ1 fold needs an EXL3 decoder, which the
 silicon end-to-end run exercises. The PQX contract tests
-(`tests/test_pqx_vllm_pqx_contract.py`, `tests/test_pact_atgq_solve.py`)
+(`tests/test_pqx_vllm_pqx_contract.py`, `tests/test_pact_utq_solve.py`)
 import `vllm_pqx`. It becomes a declared input when its merge commit is pinned
 like `tessera-quant`: an archive URL with a SHA-256 hash in
 `tools/bazel/requirements.py`, `"vllm_pqx": ["vllm-pqx"]` in
 `tools/bazel/pip_modules.json`, installed with `--no-deps`.
 
-**Stage 1a ATGQ1 encoder (ATGQ step 5).** `prismaquant/atgq_encode.py:1` runs the
-frozen ATGQ1 encoder contract around the `pqx_ext.encode` search and packer
+**Stage 1a UTQ1 encoder (UTQ step 5).** `prismaquant/utq_encode.py:1` runs the
+frozen UTQ1 encoder contract around the `pqx_ext.encode` search and packer
 with the exact tensor ABI (FP32 targets, FP16 gains, I16 codes, FP32 values,
 `[T, 256]`; packer `[T, 256]` to `[T, 8*k2]`). It handles dead channels, a zero
 weight or Gram, and a routed candidate with a coverage floor. `encode_pool`
 refuses a B2 fit row that is also an encoder row, and gives every rate one pool
 identity. `encode_pool` returns entries in memory: no campaign stage runs it or
-publishes its entries yet, so ATGQ1 encoder entries come from an external
-producer. `CacheKey` (`prismaquant/exl3_pool.py:1`) accepts `quant_format="atgq1"`.
+publishes its entries yet, so UTQ1 encoder entries come from an external
+producer. `CacheKey` (`prismaquant/exl3_pool.py:1`) accepts `quant_format="utq1"`.
 CPU tests use a fake backend that enforces the ABI checks of the C++ entry
 points; the real wheel is not in the CPU test image.
 
-**Stage 2 PQX prices (ATGQ step 6).** `assemble_exl3_prices` is the PQX lane. It
+**Stage 2 PQX prices (UTQ step 6).** `assemble_exl3_prices` is the PQX lane. It
 prices each row by measured `b2`. `validate_pqx_assignment` prices resident
 bytes from the pinned `vllm-pqx` runtime contract (`prismaquant/pqx_runtime.py:1`,
 commit and contract digest pinned), including the legacy rescale buffers and
-markers of linear modules and the ATGQ1 MoE tables. A routed expert of a layer
-with an ATGQ1 expert holds every plane, legacy planes included, in 256 B slab
+markers of linear modules and the UTQ1 MoE tables. A routed expert of a layer
+with an UTQ1 expert holds every plane, legacy planes included, in 256 B slab
 slots; a routed expert has no marker and no rescale buffer. A multi-slab MoE
 layer is refused, not priced.
 `census` and `require_census` read live resident bytes through the runtime ops,
@@ -35847,7 +35847,7 @@ group one E-tuple block in its declared order
 admits as a stacked launch enters the block, and its `psi_ms` binds the site,
 workload, silicon and image of its timing.
 
-**Stage 3 `pqx-1.0` emission (ATGQ step 7).** `compile_pqx_release`
+**Stage 3 `pqx-1.0` emission (UTQ step 7).** `compile_pqx_release`
 (`prismaquant/exl3_compile.py:1250`) writes a `pqx-1.0` release from `pqx_leaf`
 records with a complete owner map, an allowlisted descriptor per leaf, and pins
 checked before the write and again on the written spans. `scan_provenance`
@@ -35859,8 +35859,8 @@ and the selected file digest before it reads it, reads the entries into host
 memory and has no producer for native leaves. A shard never splits a leaf, so
 Stage 4 reads each leaf from one file.
 
-**Stage 4 SVH-QAD and promotion (ATGQ step 8).** The QAD leaf inventory
-(`prismaquant/exl3_qad.py:1`) dispatches on the `.atgq1` marker before any mul1
+**Stage 4 SVH-QAD and promotion (UTQ step 8).** The QAD leaf inventory
+(`prismaquant/exl3_qad.py:1`) dispatches on the `.utq1` marker before any mul1
 rule. Fitting is SV-only by default; joint input and output scale fitting needs
 explicit balances. Scale rewrites keep the dtype of each leaf.
 `fit_selected_and_uniform_arms` fits the selected arm and its matched-byte
@@ -35874,7 +35874,7 @@ and on replay: a PQX trellis needs the PQX schema, and only a PQX assignment
 may use it. The published PPL, KL, `kl_max`, payload bytes and runtime digest
 must be the selected arm's and the pin's, and the pinned frontier must name the
 receipt's byte scope and the selected payload. The Tessera receipt fields stay
-optional on PQX. ATGQ1 stays
+optional on PQX. UTQ1 stays
 research until those gates pass on served `vllm-pqx` evidence; no served
 evidence exists yet.
 

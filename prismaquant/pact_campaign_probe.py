@@ -261,7 +261,7 @@ def _tiled_scores(name, weight, visits, renders, contracts):
     return [{fmt: w[fmt] + a[fmt] if fmt in a else w[fmt] for fmt in w} for w, a in sums]
 
 
-#: The two B2 weight-delta contracts. A trellis render (EXL3 or ATGQ1) is the FP32 decode and subtracts in FP32; every
+#: The two B2 weight-delta contracts. A trellis render (EXL3 or UTQ1) is the FP32 decode and subtracts in FP32; every
 #: other render keeps the source dtype, whose subtraction rounds dW to that dtype before the FP32 accumulation.
 SOURCE_DTYPE_DELTA = "source_dtype_render_and_delta_with_fp32_accumulation"
 FP32_DELTA = "fp32_render_and_delta_with_fp32_accumulation"

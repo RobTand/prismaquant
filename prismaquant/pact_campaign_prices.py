@@ -228,17 +228,17 @@ def slowest_rank_isolated(rank_trials, phases):
 def allowed_decoder_rates(allowed_formats, family, contract):
     """The decoder rates of one lane in an allowed-format list. A raw or MCW1 lookup format has no decoder rate."""
     from .pact_campaign_roles import format_lane
-    from .atgq_spec import FAMILY as ATGQ_FAMILY
+    from .utq_spec import FAMILY as UTQ_FAMILY
     from .exl3_lane import EXTENDED_FAMILY, FAMILY
-    prefix = {FAMILY: "EXL3_", EXTENDED_FAMILY: "EXL3_EXT_", ATGQ_FAMILY: "ATGQ1_"}.get(family, "TESSERA_")
+    prefix = {FAMILY: "EXL3_", EXTENDED_FAMILY: "EXL3_EXT_", UTQ_FAMILY: "UTQ1_"}.get(family, "TESSERA_")
     return {rate for f in allowed_formats if f.startswith(prefix) and not (family == FAMILY and f.startswith("EXL3_EXT_"))
             and not is_mcw1_format(f)
             for owner, activation, rate in [format_lane(f)] if (owner, activation) == (family, contract)}
 
 
 def assemble_exl3_prices(spec, base, output):
-    """The PQX lane: EXL3 (mul1/RTQ1), ATGQ1, native FP8/NVFP4 and BF16 rows, all priced by measured B2."""
-    from .atgq_spec import is_atgq_format_name, parse_atgq_format_name
+    """The PQX lane: EXL3 (mul1/RTQ1), UTQ1, native FP8/NVFP4 and BF16 rows, all priced by measured B2."""
+    from .utq_spec import is_utq_format_name, parse_utq_format_name
     from .exl3_spec import NATIVE_LEAF_FORMATS, exl3_check_partition, parse_exl3_format_name
     from .pact_continuous_surface import measurement_protocol, require_b2_measurement, require_one_weight_delta
     from .pact_v2_binder import (EXL3_BYTE_SCOPE, EXL3_COMPAT_STRICT, exl3_fixed_bytes, exl3_schedule_policy,
@@ -265,7 +265,7 @@ def assemble_exl3_prices(spec, base, output):
             shape = [unit["out_features"], unit["in_features"]]
             costs[name] = {}
             for fmt, row in menu.items():
-                rate = (None if fmt in NATIVE_LEAF_FORMATS else parse_atgq_format_name(fmt) if is_atgq_format_name(fmt)
+                rate = (None if fmt in NATIVE_LEAF_FORMATS else parse_utq_format_name(fmt) if is_utq_format_name(fmt)
                         else extended_assignment_rate(fmt, compat_profile, tokens).k if fmt.startswith("EXL3_EXT_")
                         else parse_exl3_format_name(fmt))
                 require_b2_measurement(row)

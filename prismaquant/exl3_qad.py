@@ -20,7 +20,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from .digests import IncrementalSha256, bytes_sha256hex
-from .atgq_spec import MARKER as ATGQ1_MARKER, check_atgq_tensors
+from .utq_spec import MARKER as UTQ1_MARKER, check_utq_tensors
 from .exl3_header import check_exl3_header
 from .exl3_spec import FP16_MAX, FP16_NORMAL_MIN, LEGACY_EXT_TRELLIS_SUFFIX, MUL1_MULTIPLIER, PAD_TO, STRICT_RATES, TILE
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
@@ -28,8 +28,8 @@ from .ieee_matmul import ieee_matmul_ctx
 
 PathLike = str | Path
 _QAD_FLOATS = {"F16": torch.float16, "BF16": torch.bfloat16, "F32": torch.float32}
-_QAD_FROZEN = (".trellis", ".ext.trellis", ".mul1", ".atgq1")
-_MARKERS = {".mul1": struct.pack("<I", MUL1_MULTIPLIER), ".atgq1": struct.pack("<I", ATGQ1_MARKER)}
+_QAD_FROZEN = (".trellis", ".ext.trellis", ".mul1", ".utq1")
+_MARKERS = {".mul1": struct.pack("<I", MUL1_MULTIPLIER), ".utq1": struct.pack("<I", UTQ1_MARKER)}
 
 
 def _qad_require(ok: object, message: str) -> None:
@@ -404,7 +404,7 @@ read_safetensors_header = _qad_read_safetensors_header
 @dataclass(frozen=True)
 class Mul1Leaf:
     """A trellis leaf whose two scales QAD may rewrite. ``codec`` is ``mul1`` (``suh``/``svh``, padded to 128) or
-    ``atgq1`` (``su``/``sv``, unpadded). ``scale_gradients`` supports both derivatives on every codec; the default
+    ``utq1`` (``su``/``sv``, unpadded). ``scale_gradients`` supports both derivatives on every codec; the default
     Stage 4 policy trains ``rho_v`` (``sv``) only and keeps the stored input scale bits. A joint fit is opt-in."""
     keys: dict[str, str]
     in_pad: int
@@ -416,7 +416,7 @@ class Mul1Leaf:
 
     @property
     def scale_suffixes(self) -> tuple[str, str]:
-        return ("su", "sv") if self.codec == "atgq1" else ("suh", "svh")
+        return ("su", "sv") if self.codec == "utq1" else ("suh", "svh")
 
     @property
     def suh_shape(self) -> tuple[int]:
@@ -436,13 +436,13 @@ def _qad_leaves(header: ShardHeader) -> dict[str, Mul1Leaf]:
         inventory.setdefault(prefix, {})[suffix] = key
     leaves = {}
     for prefix, names in sorted(inventory.items()):
-        if "atgq1" in names:  # Dispatch on the codec marker before any mul1 scale rule.
+        if "utq1" in names:  # Dispatch on the codec marker before any mul1 scale rule.
             header = {s: entries[key] for s, key in names.items()}
             t = header["ext.trellis"]
             k = t["shape"][2] / TILE if t["shape"][2] % TILE else t["shape"][2] // TILE
-            check_atgq_tensors(header, k, {"F16": "fp16", "BF16": "bf16"}.get(header["su"]["dtype"], "?"))
+            check_utq_tensors(header, k, {"F16": "fp16", "BF16": "bf16"}.get(header["su"]["dtype"], "?"))
             leaves[prefix] = Mul1Leaf(names, *header["su"]["shape"], *header["sv"]["shape"], k,
-                                      header["su"]["dtype"], header["sv"]["dtype"], "atgq1")
+                                      header["su"]["dtype"], header["sv"]["dtype"], "utq1")
             continue
         if not names.keys() & {"suh", "svh", "mul1", "ext.trellis"}:
             if "trellis" not in names or len(entries[names["trellis"]]["shape"]) == 2:
@@ -645,7 +645,7 @@ def rewrite_mul1_scales_safetensors(
             leaf = leaves[name]
             _qad_require(leaf.suh_dtype == leaf.svh_dtype in _QAD_FLOATS, f"unsupported scale dtype at {name}")
             _qad_require(isinstance(dims, (tuple, list)) and len(dims) == 2, f"invalid shape at {name}")
-            slack = 1 if leaf.codec == "atgq1" else PAD_TO  # ATGQ1 has no padding.
+            slack = 1 if leaf.codec == "utq1" else PAD_TO  # UTQ1 has no padding.
             for suffix, count, pad in zip(leaf.scale_suffixes, dims, (leaf.in_pad, leaf.out_pad)):
                 _qad_require(type(count) is int and pad - slack < count <= pad, f"bad logical size at {name}")
                 if joint or suffix == leaf.scale_suffixes[1]:

@@ -7,10 +7,10 @@ contract whose canonical digest, schema or dispatch scope differs from the pin.
 
 from .digests import DIRECT_ASCII_LAX
 
-PIN = dict(package="vllm_pqx", commit="57954a80a10f67e1fc7e49c1b1fd007a8fa9c228",
-           schema="vllm_pqx.atgq1_runtime_contract.v1",
-           contract_sha256="5897ed267e59a9b0ad5d21463a849158e980a1f4c79a1ca55f39a65430c7519e")
-GATE_SCOPE, ROUTE_CENSUS_API = "bind_time_static_route_census", "vllm_pqx.ops.atgq1_route_census"
+PIN = dict(package="vllm_pqx", commit="7114c71a8e788a8ae145dfa48d7457ce123a497d",
+           schema="vllm_pqx.utq1_runtime_contract.v1",
+           contract_sha256="dc2c9c02f1488042578154cd428b112d6e0c46534c298a48e3b2a2a64c8edfc0")
+GATE_SCOPE, ROUTE_CENSUS_API = "bind_time_static_route_census", "vllm_pqx.ops.utq1_route_census"
 
 
 def _check_contract(ok, where):
@@ -26,7 +26,7 @@ def contract():
     """The pinned ``vllm_pqx.runtime_contract`` module, after the digest, schema and dispatch-scope checks."""
     from vllm_pqx import runtime_contract as rc
 
-    table = rc.ATGQ1_RUNTIME_CONTRACT
+    table = rc.UTQ1_RUNTIME_CONTRACT
     _check_contract(contract_digest(table) == PIN["contract_sha256"] and table["schema"] == PIN["schema"]
              and table["abi_version"] == 1, "the installed contract differs from the pin")
     _check_contract(table["dispatch"]["gate_scope"] == GATE_SCOPE and table["dispatch"]["route_census_api"] == ROUTE_CENSUS_API,
@@ -38,17 +38,17 @@ def bias_itemsize(unit):
     """Bias bytes per output from the contract table; a unit without a bias has none."""
     if not unit.get("has_bias", False):
         return 0
-    sizes = contract().ATGQ1_RUNTIME_CONTRACT["leaf"]["bias_itemsize_by_dtype"]
+    sizes = contract().UTQ1_RUNTIME_CONTRACT["leaf"]["bias_itemsize_by_dtype"]
     _check_contract(unit.get("bias_dtype") in sizes, f"bias_dtype {unit.get('bias_dtype')!r}")
     return sizes[unit["bias_dtype"]]
 
 
-def atgq_leaf_resident(in_features, out_features, k2, bias):
-    return contract().atgq1_leaf_bytes(in_features, out_features, k2, bias_itemsize=bias)
+def utq_leaf_resident(in_features, out_features, k2, bias):
+    return contract().utq1_leaf_bytes(in_features, out_features, k2, bias_itemsize=bias)
 
 
 def legacy_leaf_marker_bytes():
-    """The live ``_pqx_mul1_{i}`` marker each legacy linear leaf keeps resident (0 B for ATGQ1)."""
+    """The live ``_pqx_mul1_{i}`` marker each legacy linear leaf keeps resident (0 B for UTQ1)."""
     return contract().LEGACY_LINEAR_RESIDENT_MARKER_BYTES
 
 
@@ -58,12 +58,12 @@ def legacy_rescale_bytes(k_pad):
 
 
 def moe_table_bytes(local_experts, roles, global_experts):
-    return contract().atgq1_moe_table_bytes(local_experts, roles, global_experts)
+    return contract().utq1_moe_table_bytes(local_experts, roles, global_experts)
 
 
 def moe_slab_bytes(plane_sizes):
     """Full slab backing of ordered plane lengths: 256 B slots, 256 B base slack per slab, the shared cap."""
-    return contract().atgq1_moe_slab_bytes(plane_sizes)
+    return contract().utq1_moe_slab_bytes(plane_sizes)
 
 
 def stacked_admitted(codecs):
@@ -79,13 +79,13 @@ def census(root):
 
     contract()
     tensors = ops.resident_tensors(root, recurse=True)
-    return sum(t.untyped_storage().nbytes() for t in tensors), ops.atgq1_route_census(root)
+    return sum(t.untyped_storage().nbytes() for t in tensors), ops.utq1_route_census(root)
 
 
-def require_census(resident, routes, expected_resident, *, atgq_selected):
-    """The 0 B gate: exact resident equality, native ATGQ1 routes for an ATGQ1 assignment and no fallback route."""
+def require_census(resident, routes, expected_resident, *, utq_selected):
+    """The 0 B gate: exact resident equality, native UTQ1 routes for an UTQ1 assignment and no fallback route."""
     _check_contract(resident == expected_resident, f"resident delta {resident - expected_resident} B")
     fallback = sum(counts.get("fallback", 0) for counts in routes.values())
-    native = routes.get("atgq1", {}).get("native", 0)
+    native = routes.get("utq1", {}).get("native", 0)
     _check_contract(fallback == 0, f"{fallback} fallback routes")
-    _check_contract(not atgq_selected or native >= 1, "an ATGQ1 assignment has no native ATGQ1 route")
+    _check_contract(not utq_selected or native >= 1, "an UTQ1 assignment has no native UTQ1 route")

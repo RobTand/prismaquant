@@ -661,12 +661,12 @@ def test_only_lookup_tables_leave_fixed_bytes(tmp_path, table, fixture, change, 
         planner.campaign_plan_documents(spec | change | dict(table_placements=[dict(table, tier="remote_rdma")]), tmp_path)
 
 
-def test_a_mixed_atgq1_and_native_menu_plans_on_the_pqx_lane(tmp_path):
-    """R1 P1-02: the PQX plan admits ATGQ1 beside the native leaves and gives each native leaf its native entry."""
-    menu = ["ATGQ1_KA4_M0000", "BF16", "FP8_E4M3", "NVFP4"]
+def test_a_mixed_utq1_and_native_menu_plans_on_the_pqx_lane(tmp_path):
+    """R1 P1-02: the PQX plan admits UTQ1 beside the native leaves and gives each native leaf its native entry."""
+    menu = ["UTQ1_KA4_M0000", "BF16", "FP8_E4M3", "NVFP4"]
     plan, _ = planner.campaign_plan_documents(checkpoint(tmp_path) | EXT | dict(candidate_formats=dict(dense=menu)),
                                               tmp_path)
     entries = plan["format_entries"]
-    assert set(menu) <= entries.keys() and entries["ATGQ1_KA4_M0000"]["q256"] == 1024
+    assert set(menu) <= entries.keys() and entries["UTQ1_KA4_M0000"]["q256"] == 1024
     assert {f: (entries[f]["grid"], entries[f]["q256"]) for f in menu[1:]} == {
         "BF16": ("native", 4096), "FP8_E4M3": ("native", 2048), "NVFP4": ("native", 1024)}

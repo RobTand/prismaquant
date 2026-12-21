@@ -152,11 +152,11 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/atgq_spec",
         ":prismaquant/exl3_spec",
         ":prismaquant/memory_management",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_wire",
+        ":prismaquant/utq_spec",
     ],
 )
 
@@ -182,11 +182,11 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/atgq_lane",
         ":prismaquant/exl3_lane",
         ":prismaquant/lane_declarations",
         ":prismaquant/tessera_glm_ownership",
         ":prismaquant/tessera_lane",
+        ":prismaquant/utq_lane",
     ],
 )
 
@@ -1424,6 +1424,17 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/utq_names",
+    srcs = [
+        "prismaquant/utq_names.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/exl3_rates",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/priced_cell",
     srcs = [
         "prismaquant/priced_cell.py",
@@ -2177,17 +2188,6 @@ filegroup(
 )
 
 pq_py_library(
-    name = "prismaquant/atgq_names",
-    srcs = [
-        "prismaquant/atgq_names.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/exl3_rates",
-    ],
-)
-
-pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/prismaquant/rotation_ldlq_pilot",
     srcs = [
         "archive/gridbook_lane_2026-09-02/prismaquant/rotation_ldlq_pilot.py",
@@ -2843,8 +2843,8 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/atgq_spec",
         ":prismaquant/exl3_spec",
+        ":prismaquant/utq_spec",
     ],
 )
 
@@ -3859,12 +3859,12 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/atgq_spec",
         ":prismaquant/digests",
         ":prismaquant/exl3_pool",
         ":prismaquant/exl3_spec",
         ":prismaquant/io_rs",
         ":prismaquant/safetensors_header",
+        ":prismaquant/utq_spec",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
     ],
@@ -4565,12 +4565,12 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
-        ":prismaquant/atgq_lane",
         ":prismaquant/digests",
         ":prismaquant/model_structure_metadata",
         ":prismaquant/pact_embedding",
         ":prismaquant/pact_platform_tiers",
         ":prismaquant/tessera_formats",
+        ":prismaquant/utq_lane",
         "@pq_pip//tessera_quant",
     ],
 )
@@ -6504,13 +6504,13 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/atgq_lane",
         ":prismaquant/contract_checks",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
         ":prismaquant/layer_config",
         ":prismaquant/pqx_runtime",
         ":prismaquant/tessera_serving_scope",
+        ":prismaquant/utq_lane",
         "@pq_pip//tessera_quant",
     ],
 )
@@ -6904,12 +6904,12 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/atgq_spec",
         ":prismaquant/digests",
         ":prismaquant/exl3_header",
         ":prismaquant/exl3_spec",
         ":prismaquant/ieee_matmul",
         ":prismaquant/safetensors_header",
+        ":prismaquant/utq_spec",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
     ],
@@ -7292,13 +7292,13 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/atgq_lane",
         ":prismaquant/commingling_receipt",
         ":prismaquant/contract_checks",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
         ":prismaquant/pact_v2_binder",
         ":prismaquant/pact_v2_mixed_domain",
+        ":prismaquant/utq_lane",
     ],
 )
 
@@ -8783,7 +8783,6 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
-        ":prismaquant/atgq_spec",
         ":prismaquant/commingling_receipt",
         ":prismaquant/digests",
         ":prismaquant/exl3_lane",
@@ -8804,6 +8803,7 @@ pq_py_library(
         ":prismaquant/pact_v2_block",
         ":prismaquant/pact_v2_mixed_domain",
         ":prismaquant/pact_v2_schedule_builder",
+        ":prismaquant/utq_spec",
         "@pq_pip//tessera_quant",
     ],
 )
@@ -8873,9 +8873,9 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/atgq_encode",
         ":prismaquant/exl3_spec",
         ":prismaquant/ieee_matmul",
+        ":prismaquant/utq_encode",
         "@pq_pip//torch",
     ],
 )
@@ -9010,6 +9010,22 @@ pq_py_library(
         "experiments/alloc_lead_asd/analyze_tiny_glm.py",
     ],
     deps = [
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/utq_spec",
+    srcs = [
+        "prismaquant/utq_spec.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/exl3_rates",
+        ":prismaquant/exl3_spec",
+        ":prismaquant/utq_names",
+        "@pq_pip//numpy",
         "@pq_pip//torch",
     ],
 )
@@ -10358,14 +10374,14 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/atgq_lane",
-        ":prismaquant/atgq_spec",
         ":prismaquant/digests",
         ":prismaquant/fold_alias",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_scale_projection",
         ":prismaquant/tensor_digests",
         ":prismaquant/trace_disjointness",
+        ":prismaquant/utq_lane",
+        ":prismaquant/utq_spec",
         "@pq_pip//torch",
     ],
 )
@@ -10800,13 +10816,13 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/atgq_spec",
         ":prismaquant/digests",
         ":prismaquant/exl3_backend",
         ":prismaquant/exl3_header",
         ":prismaquant/exl3_spec",
         ":prismaquant/mount_facts",
         ":prismaquant/safetensors_header",
+        ":prismaquant/utq_spec",
         "@pq_pip//numpy",
         "@pq_pip//torch",
     ],
@@ -12597,23 +12613,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/atgq_encode",
-    srcs = [
-        "prismaquant/atgq_encode.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/atgq_spec",
-        ":prismaquant/exl3_pool",
-        ":prismaquant/exl3_spec",
-        ":prismaquant/ieee_matmul",
-        ":prismaquant/tensor_digests",
-        ":prismaquant/trace_disjointness",
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
     name = "tools/bench_exposed_wait_overhead",
     srcs = [
         "tools/bench_exposed_wait_overhead.py",
@@ -12860,8 +12859,6 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
-        ":prismaquant/atgq_lane",
-        ":prismaquant/atgq_spec",
         ":prismaquant/commingling_receipt",
         ":prismaquant/digests",
         ":prismaquant/exl3_lane",
@@ -12887,6 +12884,8 @@ pq_py_library(
         ":prismaquant/tessera_menu",
         ":prismaquant/tessera_runtime_contract",
         ":prismaquant/tessera_serving_runtime_pin",
+        ":prismaquant/utq_lane",
+        ":prismaquant/utq_spec",
         "@pq_pip//tessera_quant",
     ],
 )
@@ -13634,6 +13633,20 @@ pq_py_library(
         ":tools/g3job/g3_residency",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/utq_lane",
+    srcs = [
+        "prismaquant/utq_lane.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/exl3_lane",
+        ":prismaquant/exl3_spec",
+        ":prismaquant/stock_formats",
+        ":prismaquant/utq_spec",
     ],
 )
 
@@ -16442,7 +16455,6 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
-        ":prismaquant/atgq_names",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
         ":prismaquant/exl3_rates",
@@ -16456,6 +16468,7 @@ pq_py_library(
         ":prismaquant/tessera_formats",
         ":prismaquant/tessera_render",
         ":prismaquant/tessera_runtime_contract",
+        ":prismaquant/utq_names",
     ],
 )
 
@@ -17074,8 +17087,6 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
-        ":prismaquant/atgq_lane",
-        ":prismaquant/atgq_spec",
         ":prismaquant/digests",
         ":prismaquant/exl3_backend",
         ":prismaquant/exl3_lane",
@@ -17095,6 +17106,8 @@ pq_py_library(
         ":prismaquant/tessera_formats",
         ":prismaquant/tessera_reuse_authority",
         ":prismaquant/tessera_serving_runtime_pin",
+        ":prismaquant/utq_lane",
+        ":prismaquant/utq_spec",
         ":prismaquant/wire_producer_contract",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
@@ -17623,22 +17636,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/atgq_spec",
-    srcs = [
-        "prismaquant/atgq_spec.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/atgq_names",
-        ":prismaquant/digests",
-        ":prismaquant/exl3_rates",
-        ":prismaquant/exl3_spec",
-        "@pq_pip//numpy",
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/tests/test_per_expert_cb_export",
     srcs = [
         "archive/gridbook_lane_2026-09-02/tests/test_per_expert_cb_export.py",
@@ -17832,6 +17829,23 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/format_registry",
         ":prismaquant/joint_aura",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/utq_encode",
+    srcs = [
+        "prismaquant/utq_encode.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/exl3_pool",
+        ":prismaquant/exl3_spec",
+        ":prismaquant/ieee_matmul",
+        ":prismaquant/tensor_digests",
+        ":prismaquant/trace_disjointness",
+        ":prismaquant/utq_spec",
         "@pq_pip//torch",
     ],
 )
@@ -19057,20 +19071,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/atgq_lane",
-    srcs = [
-        "prismaquant/atgq_lane.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/atgq_spec",
-        ":prismaquant/exl3_lane",
-        ":prismaquant/exl3_spec",
-        ":prismaquant/stock_formats",
-    ],
-)
-
-pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/tests/test_dsv4_w8a16_export_handoff",
     srcs = [
         "archive/gridbook_lane_2026-09-02/tests/test_dsv4_w8a16_export_handoff.py",
@@ -19421,8 +19421,6 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
-        ":prismaquant/atgq_lane",
-        ":prismaquant/atgq_spec",
         ":prismaquant/commingling_receipt",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
@@ -19434,6 +19432,8 @@ pq_py_library(
         ":prismaquant/pact_v2_mixed_domain",
         ":prismaquant/pqx_runtime",
         ":prismaquant/tessera_formats",
+        ":prismaquant/utq_lane",
+        ":prismaquant/utq_spec",
         "@pq_pip//tessera_quant",
     ],
 )

@@ -48,7 +48,7 @@ def served(tmp_path, request):
                  wire_bytes=149, resident_by_rank=[120, 80], placement_by_rank=[138, 94])
     point["point_id"] = _sha(_canonical(point))
     frontier = tmp_path / "frontier.json"
-    scope = (promotion.PQX_PAYLOAD_BPP_SCOPE if any(f.startswith("ATGQ1_") for f in assignment.values())
+    scope = (promotion.PQX_PAYLOAD_BPP_SCOPE if any(f.startswith("UTQ1_") for f in assignment.values())
              else promotion.PACT_V2_PAYLOAD_BPP_SCOPE)
     frontier.write_bytes(_canonical(dict(schema="prismaquant.pact_frontier.v2", status="complete", scope_digest="1" * 64,
                                          byte_scope=scope, caps={"resident": [128, 90], "placement": [144, 100]},
@@ -772,7 +772,7 @@ def _pqx(receipt, **changes):
     block = dict(lane="pqx", byte_population=promotion.PQX_PAYLOAD_BPP_SCOPE,
                  runtime=dict((k, RUNTIME[k]) for k in ("package", "commit", "contract_sha256")) | {"wheel_sha256": "6" * 64},
                  fit_draw_sha256="7" * 64, eval_draw_sha256="8" * 64, draws_disjoint=True,
-                 gate_scope="bind_time_static_route_census", route_census={"atgq1": dict(native=3, fallback=0, plain=1)},
+                 gate_scope="bind_time_static_route_census", route_census={"utq1": dict(native=3, fallback=0, plain=1)},
                  selected=arm | dict(artifact_sha256="3" * 64, assignment_sha256=receipt["assignment_sha256"],
                                      nll=2.0, ppl=receipt["ppl"], kl=receipt["full_vocab_kl_mean"],
                                      kl_max=receipt["kl_tail"]["kl_max"]),
@@ -789,7 +789,7 @@ def _pqx(receipt, **changes):
                       pqx=block)
 
 
-PQX = {f"model.layers.{i}.mlp.down_proj": "ATGQ1_KA4_M0000" for i in (0, 1)}
+PQX = {f"model.layers.{i}.mlp.down_proj": "UTQ1_KA4_M0000" for i in (0, 1)}
 
 
 @pytest.mark.parametrize("served", [PQX], indirect=True)
@@ -802,8 +802,8 @@ def test_pqx_standing_admits_a_non_regressing_point_and_binds_its_scope(tmp_path
 
 
 @pytest.mark.parametrize("served", [PQX], indirect=True)
-def test_an_atgq1_assignment_never_takes_the_tessera_receipt_schema(tmp_path, served):
-    """R2 #2: the ATGQ1 proposal with its original (Tessera) receipt, pins and stamps consistent, is refused."""
+def test_an_utq1_assignment_never_takes_the_tessera_receipt_schema(tmp_path, served):
+    """R2 #2: the UTQ1 proposal with its original (Tessera) receipt, pins and stamps consistent, is refused."""
     proposal, receipt, frontier = served
     args = _write_inputs(tmp_path, proposal, receipt, frontier)
     with pytest.raises(ValueError, match="needs the PQX receipt schema"):
@@ -870,7 +870,7 @@ def test_pqx_receipt_publishes_only_the_selected_arm(tmp_path, served, change, e
     ({"selected.ppl": 7.4}, "published metrics"),
     ({"draws_disjoint": False}, "not disjoint"), ({"eval_draw_sha256": "7" * 64}, "not disjoint"),
     ({"runtime.commit": "0" * 40}, "differs from the pin"), ({"runtime.wheel_sha256": None}, "wheel digest"),
-    ({"route_census": {"atgq1": dict(native=3, fallback=1, plain=0)}}, "fallback route"),
+    ({"route_census": {"utq1": dict(native=3, fallback=1, plain=0)}}, "fallback route"),
     ({"gate_scope": "eager_counters"}, "route census"), ({"byte_population": promotion.PACT_V2_PAYLOAD_BPP_SCOPE}, "population"),
     ({"control.assignment_sha256": None}, "assignment_sha256"),
 ])
@@ -883,7 +883,7 @@ def test_pqx_standing_refuses_every_missing_or_losing_proof(tmp_path, served, ch
 
 
 @pytest.mark.parametrize("served", [PQX], indirect=True)
-def test_pqx_standing_requires_exact_residency_and_native_atgq1_routes(tmp_path, served):
+def test_pqx_standing_requires_exact_residency_and_native_utq1_routes(tmp_path, served):
     proposal, receipt, frontier = served
     with pytest.raises(ValueError, match="no resident byte tolerance"):
         promotion.admit_served_pact_v2_proposal(**_write_inputs(tmp_path, proposal, _pqx(receipt), frontier),
@@ -896,11 +896,11 @@ def test_pqx_standing_requires_exact_residency_and_native_atgq1_routes(tmp_path,
 
 
 @pytest.mark.parametrize("served", [PQX], indirect=True)
-def test_an_atgq1_assignment_needs_a_native_atgq1_route(tmp_path, served):
+def test_an_utq1_assignment_needs_a_native_utq1_route(tmp_path, served):
     proposal, receipt, frontier = served
     args = _write_inputs(tmp_path, proposal, _pqx(receipt, route_census={"rtq1": dict(native=2, fallback=0, plain=0)}),
                          frontier)
-    with pytest.raises(ValueError, match="no native ATGQ1 route"):
+    with pytest.raises(ValueError, match="no native UTQ1 route"):
         promotion.admit_served_pact_v2_proposal(**args)
 
 

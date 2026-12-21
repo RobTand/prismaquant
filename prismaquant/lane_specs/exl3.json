@@ -14,7 +14,7 @@
     "requires_production_render": true, "rate_axis": true,
     "uniform_control_schema": "exl3.uniform_control.v1"
   }, {
-    "id": "atgq1", "label": "ATGQ1", "name_prefix": "ATGQ1_", "plugin": "prismaquant.atgq_lane",
+    "id": "utq1", "label": "UTQ1", "name_prefix": "UTQ1_", "plugin": "prismaquant.utq_lane",
     "requires_production_render": true, "rate_axis": true,
     "uniform_control_schema": "exl3.uniform_control.v1"
   }],

@@ -14,8 +14,8 @@ from .wire_producer_contract import PRODUCER_IMAGE_ENV, TESSERA_PRODUCER_TARGET,
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex, is_sha256hex
 from .io_engine import ENGINE, ordered_io_windows
 from .exl3_backend import validate_exl3_decoder
-from .atgq_lane import pqx_format, render_production as render_atgq, trellis_lane
-from .atgq_spec import QUANT_FORMAT as ATGQ_FORMAT, atgq_linear_bytes, format_atgq_name, is_atgq_format_name
+from .utq_lane import pqx_format, render_production as render_utq, trellis_lane
+from .utq_spec import QUANT_FORMAT as UTQ_FORMAT, utq_linear_bytes, format_utq_name, is_utq_format_name
 from .exl3_lane import descriptor_for_format, render_production as render_exl3
 from .exl3_pool import CacheKey, Exl3Reader
 from .exl3_spec import COMPAT_STRICT, NATIVE_LEAF_FORMATS, resolve_cohort_capabilities, trellis_linear_bytes
@@ -1216,8 +1216,8 @@ def _exl3_wire_policy(plan):
 def _exl3_wire_key(name, fmt, record, *, compat_profile=None, must_understand=()):
     key = CacheKey(**record["cache_key"])
     require(key.unit == name and record.get("file", key.path) == key.path, f"{name}/{fmt}: different EXL3 cache key or file")
-    if is_atgq_format_name(fmt):
-        require(key.quant_format == ATGQ_FORMAT and format_atgq_name(key.rate) == fmt, f"{name}/{fmt}: different ATGQ1 key")
+    if is_utq_format_name(fmt):
+        require(key.quant_format == UTQ_FORMAT and format_utq_name(key.rate) == fmt, f"{name}/{fmt}: different UTQ1 key")
         desc = None
     else:
         desc = descriptor_for_format(fmt, key.descriptor, compat_profile=compat_profile, must_understand=must_understand)
@@ -1246,11 +1246,11 @@ def exl3_wires(weights, formats, root, catalog, *, backend=None, header_only=Fal
         fmt = base_format(alias)
         record = catalog[fmt][name]
         key = _exl3_wire_key(name, fmt, record, **policy)
-        desc = None if key.quant_format == ATGQ_FORMAT else key.descriptor
+        desc = None if key.quant_format == UTQ_FORMAT else key.descriptor
         if not header_only and backend is not None and desc is not None:
             validate_exl3_decoder(backend, desc)
         shape = list(weights[name].shape)
-        layout = (atgq_linear_bytes(*reversed(shape), key.rate) if desc is None
+        layout = (utq_linear_bytes(*reversed(shape), key.rate) if desc is None
                   else trellis_linear_bytes(*reversed(shape), desc.tile_words))
         require(record.get("shape", shape) == shape and record.get("in_pad", layout.in_pad) == layout.in_pad
                 and record.get("out_pad", layout.out_pad) == layout.out_pad, f"{name}: different EXL3 source shape")
@@ -1265,7 +1265,7 @@ def exl3_wires(weights, formats, root, catalog, *, backend=None, header_only=Fal
 
     def render(name, fmt, key, tensors, desc):
         if desc is None:
-            return render_atgq(weights[name], fmt, qname=name, levers=dict(atgq_tensors=tensors))
+            return render_utq(weights[name], fmt, qname=name, levers=dict(utq_tensors=tensors))
         return render_exl3(weights[name], fmt, qname=name, levers=dict(
             exl3_tensors=tensors, exl3_backend=backend, exl3_version=key.exl3_version, exl3_descriptor=desc))
 

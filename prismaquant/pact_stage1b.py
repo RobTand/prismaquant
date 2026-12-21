@@ -1,6 +1,6 @@
 """Stage 1b: fold the scales of each stored trellis render inside Stage 1 and price the lower measured render.
 
-With an ``encoder_capture`` in its spec, Stage 1 does these steps for each scale-bearing cell (ATGQ1, and the
+With an ``encoder_capture`` in its spec, Stage 1 does these steps for each scale-bearing cell (UTQ1, and the
 legacy mul1/RTQ1 comparison family):
 
 1. It reads the undamped Gram ``H`` and the completion-masked output Fisher ``h`` from the capture of the encoder
@@ -75,18 +75,18 @@ class Folder:
     def __call__(self, name, fmt, weight, key, tensors, w_hat):
         """The folded ``(key, tensors)`` read back from the pool, or None when the fold does not exist."""
         import torch
-        from . import atgq_spec
+        from . import utq_spec
         from .pact_scale_projection import codec_health, project_scales, stored_fold
 
         require(key.cal_id == self.metric.cal_id, f"{name}/{fmt}: the encoder entry is not of the encoder draw")
-        atgq = key.quant_format == atgq_spec.QUANT_FORMAT
-        names = ("su", "sv") if atgq else ("suh", "svh")
+        utq = key.quant_format == utq_spec.QUANT_FORMAT
+        names = ("su", "sv") if utq else ("suh", "svh")
         hess, h = (t.to(weight.device) for t in self.metric(name))
         n, k = weight.shape
         su, sv = (tensors[s].to(weight.device) for s in names)
         extrema = None
-        if atgq:  # A rotated legacy code has no per-entry clipping interval.
-            book = atgq_spec.codeword_values(torch.arange(65536, device=weight.device))
+        if utq:  # A rotated legacy code has no per-entry clipping interval.
+            book = utq_spec.codeword_values(torch.arange(65536, device=weight.device))
             extrema = float(book.min()), float(book.max())
         fold = project_scales(weight.double(), w_hat.double(), hess, h, sigma=self.sigma)
         raw_sha256 = self.cache.entry_digests(key)[0]
@@ -98,7 +98,7 @@ class Folder:
             return None
         pad = lambda s, t: torch.cat((s, s.new_ones(len(t) - len(s))))
         new_su, new_sv, dtype = stored_fold(su, sv, replace(fold, in_scale=pad(fold.in_scale, su), out_scale=pad(fold.out_scale, sv)))
-        if not atgq and dtype != key.scale_dtype:  # The legacy descriptor fixes the scale dtype.
+        if not utq and dtype != key.scale_dtype:  # The legacy descriptor fixes the scale dtype.
             record["reason"] = "scale_dtype_escalation"
             return None
         theta = tensor_sha256(torch.cat((fold.out_scale, fold.in_scale)).double())
@@ -163,7 +163,7 @@ def _health(record, b2_raw, rows):
 
 def allocation_from_prices(assignment, costs):
     """The export allocation of a solved assignment: a trellis cell carries the pool key of the render it priced."""
-    from .atgq_lane import trellis_lane
+    from .utq_lane import trellis_lane
 
     allocation = {}
     for unit, fmt in assignment.items():

@@ -1,4 +1,4 @@
-"""Closed-form scale projection of one linear, for every scale-bearing codec (RTQ1/mul1 and ATGQ1 alike).
+"""Closed-form scale projection of one linear, for every scale-bearing codec (RTQ1/mul1 and UTQ1 alike).
 
 A scale-bearing render is ``W_hat = diag(a) M diag(b)`` with the scales outermost. Its log-scale tangent is
 ``diag(alpha) W_hat + W_hat diag(beta)``, with the null direction ``(1_N, -1_K)``. Under the Kronecker metric
@@ -245,7 +245,7 @@ def _row_refit(w, wb, hess, rows, dtype):
 
 def stored_fold(su, sv, fold):
     """The stored scales of a fold: ``su * in_scale`` and ``sv * out_scale`` balanced and cast by the PQX 6.3 rule."""
-    from .atgq_encode import store_scales
+    from .utq_encode import store_scales
 
     return store_scales(su.double() * fold.in_scale, sv.double() * fold.out_scale, su != 0, sv != 0)
 

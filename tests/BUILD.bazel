@@ -3598,23 +3598,6 @@ pq_py_test(
 )
 
 pq_py_library(
-    name = "test_pact_atgq_solve_lib",
-    srcs = [
-        "test_pact_atgq_solve.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/atgq_spec",
-        "//:prismaquant/exl3_spec",
-        "//:prismaquant/fused_tuple_pruner",
-        "//:prismaquant/pact_campaign_mixed",
-        "//:prismaquant/pact_exact_v2",
-        "//:prismaquant/pact_v2_binder",
-        "@pq_pip//pytest",
-    ],
-)
-
-pq_py_library(
     name = "test_graph_impact_imports_library_lib",
     srcs = [
         "test_graph_impact_imports_library.py",
@@ -4414,22 +4397,6 @@ pq_py_library(
     ],
 )
 
-pq_py_test(
-    name = "test_atgq_qad",
-    path = "tests/test_atgq_qad.py",
-    library = ":test_atgq_qad_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
 pq_py_library(
     name = "test_tessera_plan_writer_lib",
     srcs = [
@@ -4907,6 +4874,23 @@ pq_py_library(
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
+)
+
+pq_py_test(
+    name = "test_pact_utq_solve",
+    path = "tests/test_pact_utq_solve.py",
+    library = ":test_pact_utq_solve_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_library(
@@ -8762,8 +8746,6 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_cache_io",
-        "//:prismaquant/atgq_lane",
-        "//:prismaquant/atgq_spec",
         "//:prismaquant/digests",
         "//:prismaquant/exl3_cache",
         "//:prismaquant/exl3_compile",
@@ -8777,6 +8759,8 @@ pq_py_library(
         "//:prismaquant/pact_stage1b",
         "//:prismaquant/tensor_digests",
         "//:prismaquant/trace_disjointness",
+        "//:prismaquant/utq_lane",
+        "//:prismaquant/utq_spec",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
@@ -13919,6 +13903,23 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "test_utq_qad_lib",
+    srcs = [
+        "test_utq_qad.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/exl3_qad",
+        "//:prismaquant/pact_v2_binder",
+        "//:prismaquant/pact_v2_promotion",
+        "//:prismaquant/utq_spec",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+    ],
+)
+
 pq_py_test(
     name = "test_tessera_runtime_contract_v72",
     path = "tests/test_tessera_runtime_contract_v72.py",
@@ -15078,6 +15079,23 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_pact_utq_solve_lib",
+    srcs = [
+        "test_pact_utq_solve.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/exl3_spec",
+        "//:prismaquant/fused_tuple_pruner",
+        "//:prismaquant/pact_campaign_mixed",
+        "//:prismaquant/pact_exact_v2",
+        "//:prismaquant/pact_v2_binder",
+        "//:prismaquant/utq_spec",
+        "@pq_pip//pytest",
+    ],
 )
 
 pq_py_library(
@@ -17168,6 +17186,24 @@ pq_py_test(
     path = "tests/test_cost_stage_checkpoint_manifest.py",
     library = ":test_cost_stage_checkpoint_manifest_lib",
     deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_utq_spec",
+    path = "tests/test_utq_spec.py",
+    library = ":test_utq_spec_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
     timeout = "moderate",
@@ -22021,6 +22057,33 @@ pq_py_library(
         "@pq_pip//safetensors",
         "@pq_pip//torch",
         "@pq_pip//transformers",
+    ],
+)
+
+pq_py_library(
+    name = "test_utq_spec_lib",
+    srcs = [
+        "test_utq_spec.py",
+    ],
+    data = [
+        ":files/fixtures",
+        "test_utq_spec.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/exl3_lane",
+        "//:prismaquant/format_registry",
+        "//:prismaquant/joint_served_activation",
+        "//:prismaquant/pact_campaign_probe",
+        "//:prismaquant/pact_exact_v2",
+        "//:prismaquant/pact_v2_binder",
+        "//:prismaquant/utq_lane",
+        "//:prismaquant/utq_spec",
+        "@pq_pip//numpy",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
     ],
 )
 
@@ -29905,7 +29968,6 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
-        "//:prismaquant/atgq_spec",
         "//:prismaquant/digests",
         "//:prismaquant/exl3_cache",
         "//:prismaquant/exl3_pool",
@@ -29915,6 +29977,7 @@ pq_py_library(
         "//:prismaquant/pact_campaign_probe",
         "//:prismaquant/pact_campaign_wire",
         "//:prismaquant/pact_campaign_workspace",
+        "//:prismaquant/utq_spec",
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
@@ -32068,27 +32131,6 @@ pq_py_library(
     ],
 )
 
-pq_py_library(
-    name = "test_atgq_encode_lib",
-    srcs = [
-        "test_atgq_encode.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/atgq_encode",
-        "//:prismaquant/atgq_spec",
-        "//:prismaquant/exl3_cache",
-        "//:prismaquant/exl3_pool",
-        "//:prismaquant/pact_campaign_wire",
-        "//:prismaquant/pact_campaign_workspace",
-        "//:prismaquant/tensor_digests",
-        "//:prismaquant/trace_disjointness",
-        "@pq_pip//numpy",
-        "@pq_pip//pytest",
-        "@pq_pip//torch",
-    ],
-)
-
 pq_py_test(
     name = "test_stock_formats_acyclic",
     path = "tests/test_stock_formats_acyclic.py",
@@ -32899,6 +32941,23 @@ pq_py_test(
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_utq_encode",
+    path = "tests/test_utq_encode.py",
+    library = ":test_utq_encode_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -34129,23 +34188,6 @@ pq_py_test(
 )
 
 pq_py_library(
-    name = "test_atgq_qad_lib",
-    srcs = [
-        "test_atgq_qad.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/atgq_spec",
-        "//:prismaquant/exl3_qad",
-        "//:prismaquant/pact_v2_binder",
-        "//:prismaquant/pact_v2_promotion",
-        "@pq_pip//pytest",
-        "@pq_pip//safetensors",
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
     name = "test_tool_imports_1304_lib",
     srcs = [
         "test_tool_imports_1304.py",
@@ -34200,24 +34242,6 @@ pq_py_test(
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/pq_profile_child",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
-pq_py_test(
-    name = "test_atgq_spec",
-    path = "tests/test_atgq_spec.py",
-    library = ":test_atgq_spec_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_rank_frames",
-        "//:tools/pact_runtime_scales",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -34491,6 +34515,27 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_utq_encode_lib",
+    srcs = [
+        "test_utq_encode.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/exl3_cache",
+        "//:prismaquant/exl3_pool",
+        "//:prismaquant/pact_campaign_wire",
+        "//:prismaquant/pact_campaign_workspace",
+        "//:prismaquant/tensor_digests",
+        "//:prismaquant/trace_disjointness",
+        "//:prismaquant/utq_encode",
+        "//:prismaquant/utq_spec",
+        "@pq_pip//numpy",
+        "@pq_pip//pytest",
+        "@pq_pip//torch",
+    ],
 )
 
 pq_py_library(
@@ -35763,11 +35808,11 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
-        "//:prismaquant/atgq_spec",
         "//:prismaquant/exl3_cache",
         "//:prismaquant/exl3_compile",
         "//:prismaquant/exl3_pool",
         "//:prismaquant/exl3_spec",
+        "//:prismaquant/utq_spec",
         ":pqx_release_fixtures",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
@@ -35845,33 +35890,6 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
-)
-
-pq_py_library(
-    name = "test_atgq_spec_lib",
-    srcs = [
-        "test_atgq_spec.py",
-    ],
-    data = [
-        ":files/fixtures",
-        "test_atgq_spec.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/atgq_lane",
-        "//:prismaquant/atgq_spec",
-        "//:prismaquant/digests",
-        "//:prismaquant/exl3_lane",
-        "//:prismaquant/format_registry",
-        "//:prismaquant/joint_served_activation",
-        "//:prismaquant/pact_campaign_probe",
-        "//:prismaquant/pact_exact_v2",
-        "//:prismaquant/pact_v2_binder",
-        "@pq_pip//numpy",
-        "@pq_pip//pytest",
-        "@pq_pip//safetensors",
-        "@pq_pip//torch",
-    ],
 )
 
 pq_py_library(
@@ -36208,23 +36226,6 @@ pq_py_library(
         ":container_admission",
         "@pq_pip//pytest",
     ],
-)
-
-pq_py_test(
-    name = "test_atgq_encode",
-    path = "tests/test_atgq_encode.py",
-    library = ":test_atgq_encode_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_rank_frames",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
 )
 
 pq_py_test(
@@ -37410,23 +37411,6 @@ pq_py_test(
     ],
     data = [
         "//:files/prismaquant/lane_specs",
-    ],
-    timeout = "moderate",
-)
-
-pq_py_test(
-    name = "test_pact_atgq_solve",
-    path = "tests/test_pact_atgq_solve.py",
-    library = ":test_pact_atgq_solve_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_rank_frames",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
     ],
     timeout = "moderate",
 )
@@ -41354,6 +41338,22 @@ pq_py_test(
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
         "//:prismaquant/kernels/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_utq_qad",
+    path = "tests/test_utq_qad.py",
+    library = ":test_utq_qad_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -47899,10 +47899,10 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
-        "//:prismaquant/atgq_spec",
         "//:prismaquant/exl3_compile",
         "//:prismaquant/exl3_pool",
         "//:prismaquant/exl3_spec",
+        "//:prismaquant/utq_spec",
         "@pq_pip//torch",
     ],
 )
