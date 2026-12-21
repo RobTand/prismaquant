@@ -1,7 +1,7 @@
 """ATGQ1 rate table, exact bytes, codeword book and reference render (T-BYTES-1..3, T-RENDER-1).
 
 The oracles are independent of ``atgq_spec``: measured body bytes of a 0.6B inventory, the frozen ABI byte examples,
-a scalar ``struct`` evaluation of the cubic book, and the WS0 12-rate fixtures pinned by SHA-256."""
+a scalar ``struct`` evaluation of the cubic book, and the 12-rate encoder-contract reference fixtures pinned by SHA-256."""
 import struct
 from pathlib import Path
 
@@ -18,9 +18,9 @@ from prismaquant.format_registry import get_format
 from prismaquant.pact_exact_v2 import CoverageError
 from prismaquant.pact_v2_binder import validate_pqx_assignment
 
-FIXTURES = Path(__file__).parent / "fixtures" / "atgq1_ws0"
-# SHA-256 of model.safetensors and expected.npz from the WS0 fixture receipt, and the wire payload bytes of [16, 32].
-WS0 = {
+FIXTURES = Path(__file__).parent / "fixtures" / "atgq1_reference"
+# SHA-256 of model.safetensors and expected.npz from the reference fixture receipt, and the wire payload bytes of [16, 32].
+REFERENCE = {
     "K2": (2, "86007d22070c56def0e265a158551e3bb4325ae8b70f5e20778c488dcedf8fd6",
            "b5feb2c34778eef8c452af73a62f53585846801745bb0ebf8c504e97677cdd30", 228),
     "K2p5": (2.5, "25f19fc35cadfa07e2ea2b040bf5293d6753782537030ef91599bd78d96ed626",
@@ -135,10 +135,10 @@ def test_codeword_book_matches_a_scalar_evaluation_and_the_pin():
     assert bytes_sha256hex(atgq_spec.codeword_table().tobytes()) == atgq_spec.BOOK_SHA256
 
 
-@pytest.mark.parametrize("key", list(WS0))
-def test_render_matches_the_ws0_fixture_bit_for_bit(key):
+@pytest.mark.parametrize("key", list(REFERENCE))
+def test_render_matches_the_reference_fixture_bit_for_bit(key):
     """T-RENDER-1, wire half: unscaled C and the FP32 weight oracle, including signed zeros."""
-    rate, model_sha, expected_sha, payload = WS0[key]
+    rate, model_sha, expected_sha, payload = REFERENCE[key]
     model, expected = FIXTURES / key / "model.safetensors", FIXTURES / key / "expected.npz"
     assert (bytes_sha256hex(model.read_bytes()), bytes_sha256hex(expected.read_bytes())) == (model_sha, expected_sha)
     leaf, oracle = load_file(model), np.load(expected)

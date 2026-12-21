@@ -8,7 +8,7 @@ diagonal) the least-squares step is exact: a diagonal block in ``alpha`` and one
 one is the FP32 unit roundoff used as Cholesky jitter.
 
 The metric chooses a direction. Measured B2 of the folded render decides whether a fold ships, so this module prices
-nothing. ``heldout_recovery`` is the WS0 dual-Woodbury held-out diagnostic on signed probe rows; it is a receipt
+nothing. ``heldout_recovery`` is the dual-Woodbury held-out diagnostic on signed probe rows; it is a receipt
 field, never a discount.
 """
 import math

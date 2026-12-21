@@ -35788,7 +35788,7 @@ chooses a direction only. Measured B2 of the folded render decides whether a
 fold ships, at 0 extra bytes, and no projection value discounts a price.
 
 **Stage 1a ATGQ1 pool (ATGQ step 5).** `prismaquant/atgq_encode.py:1` runs one
-pass of the WS0 encoder contract around the `pqx_ext.encode` search and packer,
+pass of the frozen ATGQ1 encoder contract around the `pqx_ext.encode` search and packer,
 which it imports lazily or receives as an injected backend: a damped Gram,
 `p`-mean axis scales, a gain from the contract grid, a reverse-order LDL search,
 a scale refit, and the PQX 6.3 FP16 balance. With no FP16 gauge, both scales are

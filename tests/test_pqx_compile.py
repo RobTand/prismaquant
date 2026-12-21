@@ -75,11 +75,8 @@ def test_legacy_readers_and_relabels_fail_closed(tmp_path):
     """T-WIRE-2."""
     leaves = {Q: (leaf_descriptor(4), _atgq(4)), V: _rtq1()}
     _, cfg, sidecar, shards, markers, _ = _release(tmp_path, leaves)
-    try:
-        verdict = validate_strict_exllamav3_1_7(cfg, sidecar, shards, markers, dict(expected_leaves={}))
-    except ValueError:
-        verdict = "refused"
-    assert verdict
+    with pytest.raises(ValueError, match="format or profile"):  # quant_method pqx, compat_profile pqx-1.0
+        validate_strict_exllamav3_1_7(cfg, sidecar, shards, markers, dict(expected_leaves={}))
     relabeled = copy.deepcopy(sidecar)
     relabeled.setdefault("leaf_overrides", {})[Q] = dict(_rtq1()[0])
     with pytest.raises(ValueError):

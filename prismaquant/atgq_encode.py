@@ -2,7 +2,7 @@
 
 The trellis search and the packer run in ``pqx_ext.encode`` (frozen ABI v1: ``atgq_trellis_search``,
 ``atgq_trellis_search_workspace_bytes``, ``atgq_pack``), imported lazily or injected. This module owns the math
-around them, one pass of the WS0 encoder contract:
+around them, one pass of the frozen ATGQ1 encoder contract:
 
 1. damp the input Gram by ``0.025 * (0.9 H_ii + 0.1 mean(diag H))``;
 2. take column and row ``p``-mean scales, normalized to unit residual RMS;
