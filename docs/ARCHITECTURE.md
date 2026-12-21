@@ -35771,6 +35771,22 @@ signed probe projections `z`, the online B2 gradient in the output scales, and
 the B2 of a `sigma = out` fold `z + V alpha`. `sequence_tails` and `joint_b2`
 replay predicted tails and the cross-unit second-order B2 for one assignment.
 
+**Stage 1b scale projection (ATGQ step 4).** `project_scales`
+(`prismaquant/pact_scale_projection.py:1`) projects `dW` of any scale-bearing
+render (RTQ1/mul1 or ATGQ1) onto the `(N + K - 1)`-dimensional scale tangent
+under the Kronecker metric of the undamped input Gram and the output Fisher
+diagonal. The solve is closed form: a diagonal block, one FP64 Cholesky of the
+`K x K` Schur complement with the rank-one gauge term `tr(S_K)/K^2 1 1^T`, and
+FP32 IEEE GEMMs. `sigma = "out"` is exact. `sigma = "full"` adds one exact
+alternating pass on the bilinear fold. Scale changes are clipped to the Stage 4
+interval `[0.8, 1.25]` and the clipped fraction is recorded. The only constant
+is the FP32 unit roundoff, used as Cholesky jitter. `heldout_recovery` is the
+dual-Woodbury held-out ridge diagnostic on signed probe rows, and
+`codec_health` reports `clip_frac`, `clip_energy_frac`, `fp16_margin_log2`,
+`bf16_escalation` and `b2_kfac_ratio`. These are receipt fields. The metric
+chooses a direction only. Measured B2 of the folded render decides whether a
+fold ships, at 0 extra bytes, and no projection value discounts a price.
+
 Stage 0 plans DeepSeek-V4.1 text sources from unbuffered shard headers
 (`prismaquant/source_read_plan.py:413`). The planner reads `text_config` and
 requires one explicit untied head across both config levels
