@@ -46,16 +46,17 @@ def test_fp32_render_subtracts_in_fp32_and_a_source_dtype_render_keeps_its_contr
 
 def test_weight_delta_contract_is_versioned_per_format_and_mixed_versions_are_different_draws():
     from prismaquant.pact_campaign_probe import FP32_DELTA, SOURCE_DTYPE_DELTA, weight_delta_fields
-    from prismaquant.pact_continuous_surface import measurement_protocol, weight_delta_version
+    from prismaquant.pact_continuous_surface import measurement_protocol, weight_delta_contracts
 
     assert weight_delta_fields(["BF16", "TESSERA_BF16_K1_R1024"]) == dict(weight_delta_contract=SOURCE_DTYPE_DELTA)
     fields = weight_delta_fields([A4, "EXL3_K3", "BF16"])
     assert fields == dict(weight_delta_contracts={A4: FP32_DELTA, "BF16": SOURCE_DTYPE_DELTA, "EXL3_K3": FP32_DELTA})
     doc = dict(total_seqs=2, k_probes=4, seed_base=7, seq_len=8, token_scope="all", probe_distribution="rademacher",
                temperature=1.0, components=["W", "A", "WA"])
-    old, new = dict(doc, weight_delta_contract=SOURCE_DTYPE_DELTA), dict(doc, **fields)
+    old, new = (dict(doc, per_unit={"u": {"EXL3_K3": {}}}, **f) for f in (dict(weight_delta_contract=SOURCE_DTYPE_DELTA),
+                                                                         fields))
     assert measurement_protocol(old) == measurement_protocol(new)  # One probe draw ...
-    assert weight_delta_version(old) != weight_delta_version(new)  # ... priced under two precision contracts.
+    assert weight_delta_contracts(old) != weight_delta_contracts(new)  # ... priced under two precision contracts.
 
 
 def test_exl3_decode_applies_scales_in_fp32_when_fp32_is_requested():
@@ -199,6 +200,32 @@ def test_pqx_prices_refuse_shards_with_different_precision_contracts(tmp_path):
     run(tmp_path / "ok", dict(weight_delta_contracts={"EXL3_K3": FP32_DELTA}))
     with pytest.raises(ValueError, match="different EXL3 B2 draw"):
         run(tmp_path / "mixed", dict(weight_delta_contract=SOURCE_DTYPE_DELTA))
+
+
+def test_pqx_prices_accept_per_block_menus_that_share_each_contract(tmp_path):
+    """R2 #7: a body shard with {K3, K4} and a head shard with {K3}, all FP32, are one valid decision; a common format
+    with another contract is still refused."""
+    from prismaquant.digests import DIRECT_ASCII_STRICT as codec
+    from prismaquant.pact_campaign_io import write
+    from prismaquant.pact_campaign_prices import assemble_exl3_prices
+    from prismaquant.pact_campaign_probe import FP32_DELTA, SOURCE_DTYPE_DELTA
+
+    protocol = dict(total_seqs=2, k_probes=4, seed_base=7, seq_len=8, token_scope="all", probe_distribution="rademacher",
+                    temperature=1.0, components=["W", "A", "WA"])
+    units = {n: dict(structure="dense", in_features=128, out_features=128) for n in ("body", "head")}
+
+    def run(root, head_contract):
+        body = dict(protocol, per_unit={"body": {"EXL3_K3": {"b2": 2.0}, "EXL3_K4": {"b2": 1.0}}},
+                    weight_delta_contracts={"EXL3_K3": FP32_DELTA, "EXL3_K4": FP32_DELTA})
+        head = dict(protocol, per_unit={"head": {"EXL3_K3": {"b2": 1.0}}}, weight_delta_contracts={"EXL3_K3": head_contract})
+        pins = [write(root, f"{n}.json", codec.encoded(d)) for n, d in (("body", body), ("head", head))]
+        return assemble_exl3_prices(dict(units=units, sensitivity=pins), root, root)
+
+    (tmp_path / "ok").mkdir()
+    (tmp_path / "mixed").mkdir()
+    run(tmp_path / "ok", FP32_DELTA)
+    with pytest.raises(ValueError, match="different EXL3 B2 draw"):
+        run(tmp_path / "mixed", SOURCE_DTYPE_DELTA)
 
 
 def test_one_probe_keeps_its_probe_axis():

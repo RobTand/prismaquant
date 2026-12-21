@@ -1354,7 +1354,7 @@ def join_stage1(spec, base, output, *, final_output=None):
     units = {unit: {f for _, f in b["candidate_formats"]}
              for b in blocks for unit in b["members"]}
     from .pact_campaign_plan import requested_formats
-    from .pact_continuous_surface import observation_lower, require_b2_measurement, measurement_protocol, weight_delta_version
+    from .pact_continuous_surface import observation_lower, require_b2_measurement, measurement_protocol, require_one_weight_delta
     from .pact_campaign_io import role_digest
 
     emb = plan.get("embedding", {})
@@ -1436,11 +1436,10 @@ def join_stage1(spec, base, output, *, final_output=None):
     weights = next(iter(files.values())) if len(files) == 1 else codec.sha256(files)
     protocol = (seqs, draw_inputs["k_probes"], draw_inputs["seed_base"], length, scope, "rademacher", 1., ["W", "A", "WA"],
                 *completion)
-    docs, owners, versions = [], {}, set()
+    docs, owners, contracts = [], {}, {}
     has_expected_batch = batch != default_batch
     def add_cost(ref, doc):
-        versions.add(weight_delta_version(doc))
-        require(len(versions) == 1, "B2 shards mix weight-delta precision contracts")
+        require_one_weight_delta(contracts, doc, "B2 shards mix weight-delta precision contracts")
         recorded_batch = doc.get("sequence_batch")
         valid_batch = ((type(recorded_batch) is int and recorded_batch == batch)
                        if has_expected_batch else "sequence_batch" not in doc)
