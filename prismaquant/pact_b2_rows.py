@@ -22,18 +22,31 @@ def ordered_sum(values):
 
 
 class B2Rows:
+    """Signed rows of one draw. ``measure_b2`` binds the device of the draw, then visits every global window once.
+
+    A key that a window never visits (an inactive expert, a trace-unrouted owner) has explicit zero rows on that
+    device. Scale rows ``V`` exist only for weight-only, ungrouped owners, where the output-scale fold is defined;
+    every other key keeps its signed ``z`` and per-sequence B2."""
+
     def __init__(self, sequences, probes, *, folds=None, keep_v=False):
         require(type(sequences) is int and sequences > 0 and type(probes) is int and probes > 0, "invalid B2 row shape")
         self.sequences, self.probes, self.folds, self.keep_v = sequences, probes, dict(folds or {}), keep_v
-        self._z, self._v, self._fold, self._grad = {}, {}, {}, {}
+        self._z, self._v, self._fold, self._grad, self.device, self.zero_keys = {}, {}, {}, {}, None, set()
 
-    def add(self, key, sequence, z, v):
+    def bind(self, device):
+        self.device = device
+
+    def add(self, key, sequence, z, v=None):
         """Record one visit. A unit visits each sequence at most once, so its signed row is complete."""
-        z, v = z.double(), v.double()
+        z = z.double().reshape(self.probes)  # One probe keeps its probe axis.
         rows = self._z.setdefault(key, {})
         require(0 <= sequence < self.sequences and sequence not in rows, f"{key}: sequence {sequence} visits twice")
-        require(z.shape == (self.probes,) and v.shape[0] == self.probes, f"{key}: invalid B2 row shape")
         rows[sequence] = z
+        if v is None:
+            require(key not in self.folds and key not in self._grad, f"{key}: scale rows on some visits only")
+            return
+        v = v.double().reshape(self.probes, -1)
+        require(key not in self._z or len(rows) == 1 or key in self._grad, f"{key}: scale rows on some visits only")
         grad = (z[:, None] * v).sum(0) / self.probes
         self._grad[key] = self._grad[key] + grad if key in self._grad else grad
         if key in self.folds:
@@ -41,28 +54,56 @@ class B2Rows:
         if self.keep_v:
             self._v.setdefault(key, {})[sequence] = v
 
+    def mark_zero(self, key):
+        """A verified absence: every window of ``key`` received an exact zero cotangent."""
+        self.zero_keys.add(key)
+
     def result(self):
-        """``{key: {"b2_seq", "z", "b2_grad_out", ["b2_fold", "b2_fold_seq"], ["v"]}}`` in FP64."""
+        """``{key: {"b2_seq", "z", ["b2_grad_out"], ["b2_fold", "b2_fold_seq"], ["v"]}}`` in FP64 on the draw device."""
         import torch
 
         out = {}
-        for key, rows in self._z.items():
-            zero = torch.zeros(self.probes, dtype=torch.float64)
+        for key in sorted(set(self._z) | self.zero_keys, key=repr):
+            rows = self._z.get(key, {})
+            device = next(iter(rows.values())).device if rows else self.device
+            zero = torch.zeros(self.probes, dtype=torch.float64, device=device)
             z = torch.stack([rows.get(n, zero) for n in range(self.sequences)])
             # The same expression and order as the measure_b2 total, so the sum is bit-identical.
             seq = torch.tensor([(rows[n].square().sum() / (2 * self.probes)).item() if n in rows else 0.0
-                                for n in range(self.sequences)], dtype=torch.float64)
-            row = dict(b2_seq=seq, z=z, b2_grad_out=self._grad[key])
+                                for n in range(self.sequences)], dtype=torch.float64, device=device)
+            row = dict(b2_seq=seq, z=z)
+            if key in self._grad:
+                row["b2_grad_out"] = self._grad[key]
             if key in self._fold:
                 folded = torch.stack([self._fold[key].get(n, zero) for n in range(self.sequences)])
                 row["b2_fold_seq"] = folded.square().sum(1) / (2 * self.probes)
                 row["b2_fold"] = ordered_sum(row["b2_fold_seq"].tolist())
-            if self.keep_v:
+            if self.keep_v and key in self._v:
                 width = next(iter(self._v[key].values())).shape
-                row["v"] = torch.stack([self._v[key].get(n, torch.zeros(width, dtype=torch.float64))
+                row["v"] = torch.stack([self._v[key].get(n, torch.zeros(width, dtype=torch.float64, device=device))
                                         for n in range(self.sequences)])
             out[key] = row
         return out
+
+    def retained_bytes(self, outputs):
+        """Device bytes the rows of one key hold: z, the sequence vector, the gradient, and V when kept."""
+        return 8 * (self.sequences * self.probes + self.sequences + outputs
+                    + (self.sequences * self.probes * outputs if self.keep_v else 0))
+
+
+def scale_rows(g, x, rendered, probes, budget):
+    """``V[p, o] = sum_t g[p, t, o] (W_hat x)[t, o]`` tiled over output rows within ``budget`` FP32 elements."""
+    import torch
+
+    rows = x.reshape(-1, x.shape[-1]).float()
+    grad = g.reshape(probes, -1, rendered.shape[0])
+    step = max(1, budget // max(1, rows.shape[0] * (probes + 1)))
+    parts = []
+    for start in range(0, rendered.shape[0], step):
+        tile = slice(start, start + step)
+        y = rows @ rendered[tile].float().T
+        parts.append((grad[..., tile].float() * y).sum(1))
+    return torch.cat(parts, 1)
 
 
 def sequence_tails(b2_seq, assignment, counts):

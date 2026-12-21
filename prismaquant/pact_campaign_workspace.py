@@ -31,8 +31,11 @@ class Stage1Space(NamedTuple):
                                cpu_bytes=self.score_host, device_bytes=self.renders + self.score))
 
 
-def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack=True, lookup=False):
-    """Charge source hashing and one producer role decode at a time."""
+def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack=True, lookup=False, sequence_rows=None):
+    """Charge source hashing and one producer role decode at a time.
+
+    ``sequence_rows`` (a ``pact_b2_rows.B2Rows``) adds the rows each key retains for the whole draw to the render bytes
+    and the tiled scale-row scratch (two FP32 tiles) to the scoring workspace."""
     host = decode = score = wires = 0
     for name, w in weights.items():
         host = max(host, w.nbytes * (1 if w.is_contiguous() else 2) if cuda else 0)
@@ -90,6 +93,9 @@ def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack
         host = 0
     # A trellis render is the FP32 decode (dW is scored in FP32), whatever the source dtype.
     renders = sum(4 * w.numel() if "cache_key" in records[name] else w.nbytes for name, w in weights.items())
+    if sequence_rows is not None:
+        renders += sum(sequence_rows.retained_bytes(w.shape[0]) for w in weights.values())
+        score += 8 * STAGE1_TILE_ELEMENTS
     return Stage1Space(renders, host, decode, score)
 
 

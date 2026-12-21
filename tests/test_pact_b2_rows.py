@@ -199,3 +199,71 @@ def test_pqx_prices_refuse_shards_with_different_precision_contracts(tmp_path):
     run(tmp_path / "ok", dict(weight_delta_contracts={"EXL3_K3": FP32_DELTA}))
     with pytest.raises(ValueError, match="different EXL3 B2 draw"):
         run(tmp_path / "mixed", dict(weight_delta_contract=SOURCE_DTYPE_DELTA))
+
+
+def test_one_probe_keeps_its_probe_axis():
+    """P1-07: a single probe is a [S, 1] row, not a scalar."""
+    weight, renders, xs, gs, windows = _case(31, probes=1, skip=())
+    rows = B2Rows(5, 1)
+    b2 = _b2({("p", A4): renders["p", A4]}, windows, 1, (A4,), rows)
+    row = rows.result()["p", A4]
+    assert row["z"].shape == (5, 1) and _sequential(row["b2_seq"].tolist()) == b2["p", A4] and "b2_grad_out" in row
+
+
+def test_a_truncated_window_iterator_fails_closed():
+    weight, renders, xs, gs, windows = _case(32, skip=())
+    fit = torch.zeros(5, 1, dtype=torch.long)
+    with pytest.raises(ValueError, match="incomplete Stage 1 window schedule"):
+        measure_b2(fit, {}, {("p", A4): renders["p", A4]}, [A4], {}, 3, windows=iter(windows[:4]),
+                   sequence_rows=B2Rows(5, 3))
+
+
+def test_sparse_routing_and_unrouted_owners_get_explicit_zero_rows():
+    weight, renders, xs, gs, windows = _case(33, skip=(1, 3))
+    rows = B2Rows(5, 3)
+    fit = torch.zeros(5, 1, dtype=torch.long)
+    result, seen = measure_b2(fit, {}, {("p", A4): renders["p", A4], ("idle", A4): renders["p", A4]},
+                              {"p": [A4], "idle": [A4]}, {}, 3, frozenset({"idle"}), windows=windows, sequence_rows=rows)
+    out = rows.result()
+    assert not out["p", A4]["z"][[1, 3]].any() and out["p", A4]["z"][[0, 2, 4]].any()
+    assert result["idle", A4] == 0.0 and not out["idle", A4]["z"].any() and out["idle", A4]["z"].shape == (5, 3)
+    assert out["idle", A4]["z"].device == fit.device and "b2_grad_out" not in out["idle", A4]
+
+
+def test_activation_changing_formats_keep_signed_rows_without_scale_rows():
+    from prismaquant.format_registry import get_format
+
+    fmt = "FP8_E4M3"
+    assert get_format(fmt).act_quant_changes_input
+    weight, renders, xs, gs, windows = _case(34, skip=())
+    rows = B2Rows(5, 3)
+    b2 = _b2({("p", fmt): renders["p", A4].bfloat16()}, windows, 3, (fmt,), rows)
+    row = rows.result()["p", fmt]
+    assert _sequential(row["b2_seq"].tolist()) == b2["p", fmt] and "b2_grad_out" not in row
+    with pytest.raises(ValueError, match="scale rows on some visits only"):
+        B2Rows(5, 3, folds={("p", fmt): torch.zeros(6)}).add(("p", fmt), 0, torch.zeros(3))
+
+
+def test_two_bundles_reproduce_one_global_row_bit_for_bit():
+    """T-JOINT-1 probe identity: a row's probes depend on its global index, not on the bundle that holds it."""
+    from prismaquant.kl_fisher import fisher_probe_logit_gradients
+
+    logits = torch.randn(3, 5, 11, generator=torch.Generator().manual_seed(35))
+    kw = dict(seeds=range(7000, 7004), token_scope="all", distribution="rademacher", token_count_override=15)
+    whole = list(fisher_probe_logit_gradients(logits, global_row_offset=0, **kw))
+    alone = list(fisher_probe_logit_gradients(logits[1:2], global_row_offset=1, **kw))
+    for a, b in zip(whole, alone, strict=True):
+        assert torch.equal(a[1:2].view(torch.int32), b.view(torch.int32))
+
+
+def test_stage1_space_reserves_retained_rows_and_projection_scratch():
+    from prismaquant.pact_campaign_wire import STAGE1_TILE_ELEMENTS
+    from prismaquant.pact_campaign_workspace import stage1_space
+
+    weight = torch.zeros(48, 32, dtype=torch.bfloat16)
+    record = {"cache_key": dict(rate=4, quant_format="atgq1")}
+    rows = B2Rows(256, 16, keep_v=True)
+    plain = stage1_space({"p": weight}, {"p": record}, cuda=True, sigma_bytes=0, graph_bytes=0)
+    kept = stage1_space({"p": weight}, {"p": record}, cuda=True, sigma_bytes=0, graph_bytes=0, sequence_rows=rows)
+    assert kept.renders - plain.renders == 8 * (256 * 16 + 256 + 48 + 256 * 16 * 48)
+    assert kept.score - plain.score == 8 * STAGE1_TILE_ELEMENTS

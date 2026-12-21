@@ -10,6 +10,7 @@ from unittest.mock import patch
 from .digests import DIRECT_ASCII_STRICT as codec
 from .layer_major import LayerMajor, auxiliary_bytes, call_batch, decoder_output
 from .pact_campaign_wire import STAGE1_TILE_ELEMENTS, exl3_wires, rank_local_activation, trellis_lane
+from .pact_b2_rows import scale_rows
 from .pact_embedding import is_raw_embedding_format
 from .pact_campaign_io import shard_suffix, captured_trace, read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, require_trace_pair, trace_digests, write
 
@@ -322,6 +323,8 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
     require(sequence_rows is None or not thresholds and sequence_rows.sequences == len(fit_ids)
             and sequence_rows.probes == probes,
             "per-sequence B2 rows need every window of the draw")
+    if sequence_rows is not None:
+        sequence_rows.bind(fit_ids.device)
 
     def accumulate(windows, start):
         deltas, uses, visits = {}, defaultdict(int), defaultdict(list)
@@ -342,6 +345,8 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
                             delta = renders[key].index_select(0, ids).float() - source
                             z = grad @ delta.flatten()
                             totals[key] = totals.get(key, 0) + z.double().square().sum() / (2 * probes)
+                            if sequence_rows is not None:
+                                sequence_rows.add(key, n, z)
                     continue
                 parts = (gradient,) if grouped.get(names[0]) else gradient.split([w.shape[0] for w in weights], -1)
                 for name, w, g in zip(names, weights, parts, strict=True):
@@ -354,8 +359,7 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
                         uses[x] += 1
 
         for (name, weight), active in visits.items():
-            require(sequence_rows is None or not grouped.get(name) and list(contracts[name]) == [None],
-                    f"per-sequence B2 rows need a weight-only, ungrouped owner: {name}")
+            scaled = not grouped.get(name) and list(contracts[name]) == [None]
             samples = [(g, x, x.reshape(-1, x.shape[-1]).float(), deltas.setdefault(x, {})) for g, x, _ in active]
             k = rank_k[name] if rank_k is not None else None
             if len(samples) == 1:
@@ -370,8 +374,8 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
                     key = name, fmt
                     totals[key] = totals.get(key, 0) + z.double().square().sum() / (2 * probes)
                     if sequence_rows is not None:
-                        y = x.reshape(-1, x.shape[-1]).float() @ renders[key].float().T
-                        sequence_rows.add(key, n, z, (g.float().reshape(probes, -1, y.shape[-1]) * y).sum(1))
+                        sequence_rows.add(key, n, z, scale_rows(g, x, renders[key], probes, STAGE1_TILE_ELEMENTS)
+                                          if scaled else None)
                 uses[x] -= 1
                 if not uses[x]:
                     del deltas[x]
@@ -399,7 +403,7 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
                             if not active:
                                 del contracts[name][key]
                             break
-    if early_stop_bounds:
+    if early_stop_bounds or sequence_rows is not None:
         require(completed == len(fit_ids), "incomplete Stage 1 window schedule")
     seen = {name:count.item() for name,count in seen.items()}
     require(unrouted.isdisjoint(seen) and not any(n in unrouted for n, _ in totals),
@@ -408,6 +412,10 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
     for name in unrouted.intersection(menus):
         seen[name] = 0
         result.update(((name, fmt), 0.0) for fmt in menus[name])
+    if sequence_rows is not None:  # Explicit zero rows for every priced key that no window visited.
+        for key in result.keys() - sequence_rows._z.keys():
+            require(result[key] == 0.0, f"{key}: a priced key with B2 has no sequence rows")
+            sequence_rows.mark_zero(key)
     missing = set(renders) - result.keys()
     require(not missing, f"priced owners received no gradient: {sorted(missing)[:3]}")
     inactive = [n for n, count in seen.items() if not count and n not in unrouted | unscored]
