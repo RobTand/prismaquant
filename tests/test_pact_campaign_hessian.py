@@ -2901,8 +2901,10 @@ def test_stage1b_encoder_metric_reads_a_real_capture_by_projection_name(tmp_path
     b2 = write(tmp_path, "b2_ids.safetensors", save({"input_ids": encoder + int(encoder.max()) + 1}))
     receipt = dict(path="out/hessians.json", sha256=file_sha256hex(out / "hessians.json"))
     unit_of = partial(_hout_unit, plan)
-    metric = EncoderMetric(tmp_path, dict(encoder_capture=receipt, encoder_ids=spec["fit_ids"], fit_ids=b2), unit_of,
-                           read_tensors(tmp_path, b2)["input_ids"])
+    draws = dict(encoder_capture=receipt, encoder_ids=spec["fit_ids"], fit_ids=b2)
+    metric = EncoderMetric(tmp_path, draws, unit_of, read_tensors(tmp_path, b2)["input_ids"], "all")
+    with pytest.raises(ValueError, match="not of the B2 scope 'completion'"):  # R2 #5: an all-token Fisher.
+        EncoderMetric(tmp_path, draws, unit_of, read_tensors(tmp_path, b2)["input_ids"], "completion")
     captured = campaign_json((out / "hessians.json").read_bytes())
     counts = read_pin(out, captured["census"])["counts"]
     fisher = read_tensors(out, captured["hout_diags"])
@@ -2916,4 +2918,4 @@ def test_stage1b_encoder_metric_reads_a_real_capture_by_projection_name(tmp_path
             assert torch.equal(h, fisher[unit].double())
     from prismaquant.trace_disjointness import TraceDisjointnessError
     with pytest.raises(TraceDisjointnessError, match="encoder rows"):  # The capture's own draw cannot be the B2 draw.
-        EncoderMetric(tmp_path, dict(encoder_capture=receipt, encoder_ids=spec["fit_ids"], fit_ids=b2), unit_of, encoder)
+        EncoderMetric(tmp_path, draws, unit_of, encoder, "all")

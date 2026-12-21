@@ -15,8 +15,8 @@ def stage1b(spec, base, output, *, device="cuda", exl3_backend=None):
 
     sigma = spec.get("fold_sigma", "full")
 
-    def folds(plan, fit, wires):
-        metric = EncoderMetric(base, spec, partial(_hout_unit, plan), fit)
+    def folds(plan, fit, wires, token_scope):
+        metric = EncoderMetric(base, spec, partial(_hout_unit, plan), fit, token_scope)
         return {i: Folder(Exl3Cache(root), metric, sigma) for i, (root, _) in enumerate(wires)}
 
     return stage1(spec, base, output, device=device, exl3_backend=exl3_backend, folds=folds)

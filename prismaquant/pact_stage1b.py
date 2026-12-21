@@ -30,7 +30,7 @@ class EncoderMetric:
     completion-masked output Fisher. ``unit_of`` maps a projection name to its capture unit. Each read verifies its
     pinned digest."""
 
-    def __init__(self, base, spec, unit_of, fit):
+    def __init__(self, base, spec, unit_of, fit, token_scope):
         from .trace_disjointness import require_disjoint_rows
 
         receipt = read_pin(base, spec["encoder_capture"])
@@ -43,7 +43,13 @@ class EncoderMetric:
         require_disjoint_rows(encoder, fit)
         self.cal_id = token_ids_int32_sha256([encoder])  # The cal_id of an entry encoded on this draw.
         self.root = pin(base, spec["encoder_capture"]).path.resolve().parent
-        self.entries = read_pin(self.root, receipt["capture_manifest"])["entries"]
+        manifest = read_pin(self.root, receipt["capture_manifest"])
+        identity = manifest["identity"]
+        scope = (identity.get("hout_diag_provenance") or {}).get("token_scope", "all")
+        require(identity.get("hout_diag_sha256") == receipt["hout_diags"]["sha256"] and scope == token_scope,
+                f"the encoder Fisher (token_scope {scope!r}) is not the capture's own or not of the B2 scope "
+                f"{token_scope!r}")
+        self.entries = manifest["entries"]
         self.hout = read_tensors(self.root, receipt["hout_diags"])
         self.unit_of = unit_of
         self.digests = dict(encoder_capture_sha256=spec["encoder_capture"]["sha256"],

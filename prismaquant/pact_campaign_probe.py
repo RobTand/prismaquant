@@ -1074,7 +1074,8 @@ def stage1_wires(rosters, base, plan, diags=None):
 
 
 def stage1(spec, base, output, *, device="cuda", exl3_backend=None, folds=None):
-    """``folds(plan, fit, wires) -> {shard: folder}`` is the Stage 1b hook (``pact_stage1b.stage1b``)."""
+    """``folds(plan, fit, wires, token_scope) -> {shard: folder}`` is the Stage 1b hook
+    (``pact_stage1b_run.stage1b``)."""
     with ExitStack() as lifetime:
         return _stage1(spec, base, output, device, lifetime, exl3_backend=exl3_backend, folds=folds)
 
@@ -1124,20 +1125,21 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
     rank_k = {m: plan["rank_shapes"][m][-1] for m in member_structures} if plan.get("tensor_parallel", 1) > 1 else None
     static, quantizers = stage1_quantizers(block_menus, structures)
     fit, fit_mask = stage1_fit_draw(spec, base, device, plan)
+    seq_rows = {}
+    token_scope = stage1_token_scope(spec, fit_mask is not None)
+    _check_hout_token_scope(spec, base, token_scope)
+    logit_mask = completion_logit_mask(fit_mask, fit.shape) if token_scope == "completion" else None
     folders, sigma_fold = {}, spec.get("fold_sigma", "full")
-    require(("encoder_capture" in spec) == (folds is not None), "an encoder_capture spec runs through pact_stage1b.stage1b")
+    require(("encoder_capture" in spec) == (folds is not None),
+            "an encoder_capture spec runs through pact_stage1b_run.stage1b")
     if folds is not None:  # Stage 1b: fold every stored trellis render on the encoder draw.
         from .pact_b2_rows import B2Rows
 
         require(plan.get("lane") == "exl3" and "early_stop_bounds" not in spec and not emb,
                 "Stage 1b folds need a PQX trellis lane, every B2 window and no embedding menu")
-        folders = folds(plan, fit, wires)
+        folders = folds(plan, fit, wires, token_scope)
         require(folders.keys() == set(range(len(wires))) and all(f.sigma == sigma_fold for f in folders.values()),
                 "Stage 1b needs one folder per wire shard at the spec's sigma")
-    seq_rows = {}
-    token_scope = stage1_token_scope(spec, fit_mask is not None)
-    _check_hout_token_scope(spec, base, token_scope)
-    logit_mask = completion_logit_mask(fit_mask, fit.shape) if token_scope == "completion" else None
     input_globals = {}
     if any(static.values()):
         from .nvfp4_activation_contract import NVFP4_SERVED_ACTIVATION_CONTRACT as contract

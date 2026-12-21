@@ -51,21 +51,26 @@ def _pool(root, seed=3, cal_id=CAL_ID):
     return key, tensors, weight, w_hat, catalog
 
 
-def _capture(root, *, count=64, fisher=True, encoder_rows=None, fit_rows=None, mixing=None, seed=5):
-    """An encoder-draw capture written by the real capture entry writer, and the spec pins of both draws."""
+def _capture(root, *, count=64, fisher=True, encoder_rows=None, fit_rows=None, mixing=None, seed=5, scope="all",
+             fisher_sha256=None):
+    """An encoder-draw capture written by the real capture entry writer, and the spec pins of both draws. The capture
+    identity names its Fisher digest and the token scope of that Fisher."""
     g = _gen(seed)
     x = torch.randn(count, K, generator=g) @ (mixing if mixing is not None else torch.eye(K))
     entry = write_activation_cache_entry(root / "inputs", "model.p", x[:1], source="test", hessian=x.T @ x,
                                          count=count, max_abs=float(x.abs().max()))
     record = dict(path=str(entry.relative_to(root)), sha256=file_sha256hex(entry))
-    manifest = write(root, "capture_manifest.json", json.dumps(dict(entries={"model.p": record})).encode())
+    receipt = {}
+    if fisher:
+        receipt["hout_diags"] = write(root, "hout_diags.safetensors", save({"model.p": 1 + torch.rand(N, generator=g)}))
+    identity = dict(hout_diag_sha256=fisher_sha256 or receipt.get("hout_diags", {}).get("sha256"),
+                    hout_diag_provenance=dict(token_scope=scope))
+    manifest = write(root, "capture_manifest.json", json.dumps(dict(entries={"model.p": record}, identity=identity)).encode())
     encoder = encoder_rows if encoder_rows is not None else ENCODER_ROWS
     fit = fit_rows if fit_rows is not None else 1000 + torch.arange(S * T).reshape(S, T)
     enc_ref = write(root, "encoder_ids.safetensors", save({"input_ids": encoder}))
     fit_ref = write(root, "fit_ids.safetensors", save({"input_ids": fit}))
-    receipt = dict(inputs=dict(fit_ids=dict(enc_ref)), capture_manifest=manifest)
-    if fisher:
-        receipt["hout_diags"] = write(root, "hout_diags.safetensors", save({"model.p": 1 + torch.rand(N, generator=g)}))
+    receipt |= dict(inputs=dict(fit_ids=dict(enc_ref)), capture_manifest=manifest)
     receipt_ref = write(root, "hessians.json", json.dumps(receipt).encode())
     return dict(encoder_capture=receipt_ref, encoder_ids=enc_ref, fit_ids=fit_ref), fit
 
@@ -79,7 +84,7 @@ def _chain(tmp_path, *, count=64):
     """The Stage 1 order: decode with the folder, menus of rendered aliases, one scored call with rows, rows, select."""
     key, tensors, weight, w_hat, catalog = _pool(tmp_path / "pool")
     spec, fit = _capture(tmp_path / "capture", count=count)
-    folder = Folder(Exl3Cache(tmp_path / "pool"), EncoderMetric(tmp_path / "capture", spec, UNIT, fit), "full")
+    folder = Folder(Exl3Cache(tmp_path / "pool"), EncoderMetric(tmp_path / "capture", spec, UNIT, fit, "all"), "full")
     menu = [FMT, ALIAS]
     groups = [[f for f, _ in group] for group in render_groups(catalog, menu, "p", tmp_path / "pool")]
     assert groups == [menu]  # The fold alias decodes with its encoder wire.
@@ -133,20 +138,20 @@ def test_encoder_metric_refuses_a_shared_row_a_missing_fisher_and_another_draw(t
     shared = 1000 + torch.arange(S * T).reshape(S, T)
     spec, fit = _capture(tmp_path / "a", encoder_rows=shared[:2])
     with pytest.raises(TraceDisjointnessError, match="encoder rows"):
-        EncoderMetric(tmp_path / "a", spec, UNIT, fit)
+        EncoderMetric(tmp_path / "a", spec, UNIT, fit, "all")
     spec, fit = _capture(tmp_path / "b", fisher=False)
     with pytest.raises(ValueError, match="capture_hout_diag"):
-        EncoderMetric(tmp_path / "b", spec, UNIT, fit)
+        EncoderMetric(tmp_path / "b", spec, UNIT, fit, "all")
     spec, fit = _capture(tmp_path / "c")
     with pytest.raises(ValueError, match="not of the encoder draw"):
-        EncoderMetric(tmp_path / "c", dict(spec, encoder_ids=spec["fit_ids"]), UNIT, fit)
-    EncoderMetric(tmp_path / "c", spec, UNIT, fit)  # The same capture with its own draw is admitted.
+        EncoderMetric(tmp_path / "c", dict(spec, encoder_ids=spec["fit_ids"]), UNIT, fit, "all")
+    EncoderMetric(tmp_path / "c", spec, UNIT, fit, "all")  # The same capture with its own draw is admitted.
 
 
 def test_a_stale_fold_entry_is_refused(tmp_path):
     key, tensors, weight, w_hat, catalog = _pool(tmp_path / "pool")
     spec, fit = _capture(tmp_path / "capture")
-    folder = Folder(Exl3Cache(tmp_path / "pool"), EncoderMetric(tmp_path / "capture", spec, UNIT, fit), "full")
+    folder = Folder(Exl3Cache(tmp_path / "pool"), EncoderMetric(tmp_path / "capture", spec, UNIT, fit, "all"), "full")
     first = folder("p", FMT, weight, key, tensors, w_hat)
     assert first is not None
     # Another solve (a different source) of the same cell finds the first entry at its key and must refuse it.
@@ -157,7 +162,7 @@ def test_a_stale_fold_entry_is_refused(tmp_path):
 def test_a_null_metric_writes_no_fold_and_prices_the_encoder_render(tmp_path):
     key, tensors, weight, w_hat, catalog = _pool(tmp_path / "pool")
     spec, fit = _capture(tmp_path / "capture", mixing=torch.zeros(K, K))  # Zero Gram: no curvature.
-    folder = Folder(Exl3Cache(tmp_path / "pool"), EncoderMetric(tmp_path / "capture", spec, UNIT, fit), "full")
+    folder = Folder(Exl3Cache(tmp_path / "pool"), EncoderMetric(tmp_path / "capture", spec, UNIT, fit, "all"), "full")
     renders, cells = scored_wires({"p": weight}, [FMT, ALIAS], tmp_path / "pool", catalog, {}, {}, fold=folder)
     assert set(renders) == {("p", FMT)} and folder.records["p", FMT]["reason"] == "null_metric"
     rows = B2Rows(S, P)
@@ -186,7 +191,7 @@ def test_a_losing_or_tied_fold_keeps_the_encoder_key(tmp_path, fold_b2):
 def test_an_entry_of_another_draw_and_a_keyless_trellis_row_are_refused(tmp_path):
     key, tensors, weight, w_hat, catalog = _pool(tmp_path / "pool", cal_id="another-draw")
     spec, fit = _capture(tmp_path / "capture")
-    folder = Folder(Exl3Cache(tmp_path / "pool"), EncoderMetric(tmp_path / "capture", spec, UNIT, fit), "full")
+    folder = Folder(Exl3Cache(tmp_path / "pool"), EncoderMetric(tmp_path / "capture", spec, UNIT, fit, "all"), "full")
     with pytest.raises(ValueError, match="not of the encoder draw"):
         folder("p", FMT, weight, key, tensors, w_hat)
     with pytest.raises(ValueError, match="names no pool entry"):
@@ -231,3 +236,17 @@ def test_every_stage1b_row_and_entry_key_is_denied_in_a_release(tmp_path):
     keys = set(cells[FMT]) - {"shape", "cache_path", "cache_size", "codec"}
     meta = {"raw_sha256", "theta_sha256", *folder.metric.digests}
     assert keys | meta <= PROVENANCE_DENIED_KEYS, sorted((keys | meta) - PROVENANCE_DENIED_KEYS)
+
+
+def test_the_encoder_fisher_must_be_the_captures_own_and_of_the_b2_scope(tmp_path):
+    """R2 #5: a completion-scoped B2 draw refuses an all-token encoder Fisher, and a Fisher that is not the one the
+    capture identity names is refused."""
+    spec, fit = _capture(tmp_path / "all")
+    EncoderMetric(tmp_path / "all", spec, UNIT, fit, "all")
+    with pytest.raises(ValueError, match="not of the B2 scope 'completion'"):
+        EncoderMetric(tmp_path / "all", spec, UNIT, fit, "completion")
+    spec, fit = _capture(tmp_path / "other", fisher_sha256="0" * 64)
+    with pytest.raises(ValueError, match="not the capture's own"):
+        EncoderMetric(tmp_path / "other", spec, UNIT, fit, "all")
+    spec, fit = _capture(tmp_path / "completion", scope="completion")
+    EncoderMetric(tmp_path / "completion", spec, UNIT, fit, "completion")
