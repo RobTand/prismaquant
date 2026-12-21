@@ -124,6 +124,7 @@ class PhysicalSchedule:
     tuple_extensions: int = 0
     fixed_owners: tuple[tuple[str, str], ...] | None = None
     embedding: Mapping | None = None
+    decode_always_a16: bool = False
 
     @classmethod
     def read(cls, source: PinnedFile, *, raw=None):
@@ -132,6 +133,8 @@ class PhysicalSchedule:
             raise ValueError("physical schedule must be a JSON object")
 
         extra = {}
+        if "decode_always_a16" in data:
+            coverage.require(type(data["decode_always_a16"]) is bool, "decode_always_a16 must be a bool")
         if data.get("fixed_owners") is not None:
             raw_owners = data["fixed_owners"]
             coverage.require(

@@ -10,7 +10,7 @@ from unittest.mock import patch
 from .digests import DIRECT_ASCII_STRICT as codec
 from .layer_major import LayerMajor, auxiliary_bytes, call_batch, decoder_output
 from .pact_campaign_wire import STAGE1_TILE_ELEMENTS, exl3_wires, native_cell, pqx_format, rank_local_activation, trellis_lane
-from .pact_b2_rows import scale_rows
+from .pact_b2_rows import ordered_sum, scale_rows
 from .fold_alias import base_format, fold_alias, is_fold
 from .pact_embedding import is_raw_embedding_format
 from .pact_campaign_io import shard_suffix, captured_trace, read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, require_trace_pair, trace_digests, write
@@ -157,56 +157,124 @@ def projection_taps(dense, packed, observe, *, capture_packed=None):
         yield
 
 
-def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, deltas=None, rank_k=None, groups=None):
-    sample = g, x, rows, {} if deltas is None else deltas
-    return _projection_batch(name, weight, [sample], renders, contracts, maxima, rank_k, groups)[0]
+def _decode_row_mask(decode_mask, rows, groups, name):
+    import torch
+
+    if decode_mask is None:
+        return None
+    require(isinstance(decode_mask, torch.Tensor) and decode_mask.dtype == torch.bool,
+            f"decode_mask must be a bool tensor for {name}")
+    mask = decode_mask.reshape(-1)
+    if groups is not None and mask.numel() * groups == rows.shape[0]:
+        mask = mask.repeat_interleave(groups)
+    require(mask.numel() == rows.shape[0],
+            f"decode_mask length {mask.numel()} does not match activation rows {rows.shape[0]} for {name}")
+    return mask.to(device=rows.device)
 
 
-def _projection_batch(name, weight, samples, renders, contracts, maxima, rank_k, groups):
+def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, deltas=None, rank_k=None, groups=None,
+                       decode_mask=None, return_parts=False, upgrade_contracts=None):
+    sample = g, x, rows, {} if deltas is None else deltas, decode_mask
+    return _projection_batch(name, weight, [sample], renders, contracts, maxima, rank_k, groups,
+                             return_parts=return_parts, upgrade_contracts=upgrade_contracts)[0]
+
+
+def _projection_batch(name, weight, samples, renders, contracts, maxima, rank_k, groups, *,
+                      return_parts=False, upgrade_contracts=None):
+    import torch
     from .perturbed_x_cache import _activation_qdq
 
+    all_contracts = dict(contracts)
+    if upgrade_contracts:
+        for up_key, up_val in upgrade_contracts.items():
+            all_contracts.setdefault(up_key, up_val)
     visits = []
-    for g, x, rows, dx in samples:
+    for sample in samples:
+        if len(sample) == 4:
+            g, x, rows, dx = sample
+            decode_mask = None
+        elif len(sample) == 5:
+            g, x, rows, dx, decode_mask = sample
+        else:
+            raise ValueError(f"unexpected projection sample arity {len(sample)} for {name}")
         if rank_k is not None:
             require(type(rank_k) is int and rank_k > 0 and x.shape[-1] % rank_k == 0, f"invalid rank K for {name}")
             dx = dx.setdefault(rank_k, {})
-        for key, (spec, _) in contracts.items():
-            if key is not None and key not in dx:
-                inputs = x.reshape(-1, rank_k) if rank_k is not None and rank_local_activation(spec) else x
-                qx = _activation_qdq(inputs, spec, maxima if spec.static_activation_contract else {}, name, fp32=True)
-                dx[key] = qx.reshape_as(rows).float() - rows
+        row_mask = _decode_row_mask(decode_mask, rows, groups, name)
+        if row_mask is None:
+            slot = dx
+        else:
+            masked_cache = dx.setdefault("_decode_masked", [])
+            slot = None
+            for cached_mask, cached_slot in masked_cache:
+                if (cached_mask.shape == row_mask.shape and cached_mask.device == row_mask.device
+                        and bool(torch.equal(cached_mask, row_mask))):
+                    slot = cached_slot
+                    break
+            if slot is None:
+                slot = {}
+                masked_cache.append((row_mask.clone(), slot))
+        for key, (spec, _) in all_contracts.items():
+            if key is not None and key not in slot:
+                if row_mask is None or not bool(row_mask.any()):
+                    inputs = x.reshape(-1, rank_k) if rank_k is not None and rank_local_activation(spec) else x
+                    qx = _activation_qdq(inputs, spec, maxima if spec.static_activation_contract else {}, name, fp32=True)
+                    slot[key] = qx.reshape_as(rows).float() - rows
+                elif bool(row_mask.all()):
+                    slot[key] = torch.zeros_like(rows)
+                else:
+                    prompt_rows = ~row_mask
+                    prompt_x = x.reshape(-1, x.shape[-1])[prompt_rows]
+                    prompt_inputs = (prompt_x.reshape(-1, rank_k)
+                                     if rank_k is not None and rank_local_activation(spec) else prompt_x)
+                    qx = _activation_qdq(prompt_inputs, spec, maxima if spec.static_activation_contract else {},
+                                         name, fp32=True)
+                    delta = torch.zeros_like(rows)
+                    delta[prompt_rows] = qx.reshape_as(prompt_x).float() - rows[prompt_rows]
+                    slot[key] = delta
         if groups is not None:
             width = g.shape[-1]
             require(x.shape[-2] == groups and groups * width == weight.shape[0], f"grouped projection differs for {name}")
-        visits.append((g, rows, dx))
+        visits.append((g, rows, slot))
     if groups is None:
-        return _tiled_scores(name, weight, visits, renders, contracts)
+        return _tiled_scores(name, weight, visits, renders, contracts,
+                             return_parts=return_parts, upgrade_contracts=upgrade_contracts)
     # Apply activation quantization once. Sum signed group contributions before the per-probe square.
-    totals = [{} for _ in visits]
+    totals = [({}, {}, {}) if return_parts else {} for _ in visits]
     for i in range(groups):
         part = slice(i * width, (i + 1) * width)
         views = {(name, fmt): renders[name, fmt][part] for _, formats in contracts.values() for fmt in formats}
-        sliced = [(g[..., i::groups, :], rows[i::groups], {k: dx[k][i::groups] for k in contracts if k is not None})
+        sliced = [(g[..., i::groups, :], rows[i::groups], {k: dx[k][i::groups] for k in all_contracts if k is not None})
                   for g, rows, dx in visits]
-        scores = _tiled_scores(name, weight[part], sliced, views, contracts)
-        for total, values in zip(totals, scores, strict=True):
-            for fmt, score in values.items():
-                total[fmt] = total.get(fmt, 0) + score
+        scores = _tiled_scores(name, weight[part], sliced, views, contracts,
+                               return_parts=return_parts, upgrade_contracts=upgrade_contracts)
+        if return_parts:
+            for (tot_j, tot_w, tot_u), (val_j, val_w, val_u) in zip(totals, scores, strict=True):
+                for fmt, score in val_j.items():
+                    tot_j[fmt] = tot_j.get(fmt, 0) + score
+                for fmt, score in val_w.items():
+                    tot_w[fmt] = tot_w.get(fmt, 0) + score
+                for fmt, score in val_u.items():
+                    tot_u[fmt] = tot_u.get(fmt, 0) + score
+        else:
+            for total, values in zip(totals, scores, strict=True):
+                for fmt, score in values.items():
+                    total[fmt] = total.get(fmt, 0) + score
     return totals
 
 
-def _tiled_scores(name, weight, visits, renders, contracts):
+def _tiled_scores(name, weight, visits, renders, contracts, *, return_parts=False, upgrade_contracts=None):
     import torch
 
     budget = min(weight.numel(), max(weight.shape[1], STAGE1_TILE_ELEMENTS))
     single = visits[0][0].ndim == 2
-    sums = [({}, {}) for _ in visits]
+    sums = [({}, {}, {}) for _ in visits]
     layouts = defaultdict(list)
-    for (g, rows, dx), (w_sum, a_sum) in zip(visits, sums, strict=True):
+    for (g, rows, dx), (w_sum, a_sum, up_sum) in zip(visits, sums, strict=True):
         # A different routed row count can change the original reduction boundaries.
         width = g.numel() // g.shape[-1]
         step = max(1, budget // max(weight.shape[1], width))
-        layouts[step].append((g, rows, dx, w_sum, a_sum))
+        layouts[step].append((g, rows, dx, w_sum, a_sum, up_sum))
 
     def score_tile(batch, tile, step):
         source = weight[tile].detach()
@@ -238,18 +306,37 @@ def _tiled_scores(name, weight, visits, renders, contracts):
                     torch.sub(work, source, out=work)
                 else:  # SOURCE_DTYPE_DELTA: the source-dtype subtraction rounds dW before the FP32 cast.
                     torch.sub(rendered, source, out=work)
-                for i, (g, rows, _, w_sum, _) in enumerate(batch):
+                for i, (g, rows, _, w_sum, _, _) in enumerate(batch):
                     w = (gw[i] * work).sum() if single else project(i, g, rows)
                     w_sum[fmt] = w_sum[fmt] + w if fmt in w_sum else w
                 if key is not None:
                     if not single:
                         work.copy_(rendered)
-                    for i, (g, _, dx, _, a_sum) in enumerate(batch):
+                    for i, (g, _, dx, _, a_sum, _) in enumerate(batch):
                         a = (ga[i] * rendered).sum() if single else project(i, g, dx[key])
                         a_sum[fmt] = a_sum[fmt] + a if fmt in a_sum else a
                 del work
             if single and key is not None:
                 del ga
+
+        if upgrade_contracts:
+            for up_key, (_, up_formats) in upgrade_contracts.items():
+                if not up_formats:
+                    continue
+                if single:
+                    ga_up = [grad.T @ dx[up_key] for grad, (_, _, dx, *_) in zip(grads, batch)]
+                for fmt in up_formats:
+                    rendered = renders[name, fmt][tile].detach()
+                    if not single:
+                        work = torch.empty_like(rendered, dtype=torch.float32)
+                        work.copy_(rendered)
+                    for i, (g, _, dx, _, _, up_sum) in enumerate(batch):
+                        a = (ga_up[i] * rendered).sum() if single else project(i, g, dx[up_key])
+                        up_sum[fmt] = up_sum[fmt] + a if fmt in up_sum else a
+                    if not single:
+                        del work
+                if single:
+                    del ga_up
 
     for step, compatible in layouts.items():
         # Two sets of grad, gw, ga plus work and one product fit the eight FP32 tiles in stage1_space.
@@ -258,7 +345,14 @@ def _tiled_scores(name, weight, visits, renders, contracts):
         for batch in batched(compatible, min(len(compatible), limit)):
             for start in range(0, weight.shape[0], step):
                 score_tile(batch, slice(start, start + step), step)
-    return [{fmt: w[fmt] + a[fmt] if fmt in a else w[fmt] for fmt in w} for w, a in sums]
+    if return_parts:
+        return [
+            ({fmt: w[fmt] + a[fmt] if fmt in a else w[fmt] for fmt in w},
+             w,
+             {fmt: w[fmt] + u for fmt, u in up.items()})
+            for w, a, up in sums
+        ]
+    return [{fmt: w[fmt] + a[fmt] if fmt in a else w[fmt] for fmt in w} for w, a, _ in sums]
 
 
 #: The two B2 weight-delta contracts. A trellis render (EXL3 or UTQ1) is the FP32 decode and subtracts in FP32; every
@@ -281,7 +375,7 @@ def weight_delta_fields(formats):
 
 def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozenset(), *,
                structures=None, windows, early_stop_bounds=None, rank_k=None, profile=None, batch=1,
-               unscored=frozenset(), sequence_rows=None):
+               unscored=frozenset(), sequence_rows=None, decode_always_a16=False, completion_mask=None):
     """Accumulate half the squared joint W+A+WA projection per sequence and probe over tap ``windows``.
 
     Each window is one fit sequence, in ``fit_ids`` order. ``sequence_rows`` (a ``pact_b2_rows.B2Rows``) also keeps the
@@ -293,6 +387,7 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
     import torch
     from .format_registry import get_format
     from .joint_served_activation import format_activation_maxima
+    from .pact_act_contract_guard import A16_BITS, CONTRACT_EXECUTABLE_ACT_BITS, monotonic_activation_losses
     from .perturbed_x_cache import _activation_max_abs_lookup
     from .sensitivity_probe import grouped_linear_groups
 
@@ -300,11 +395,16 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
     menus = formats if isinstance(formats, dict) else dict.fromkeys((name for name, _ in renders), formats)
     spec_for = cache(get_format)
     require((unrouted | unscored).isdisjoint(dense), "dense owner marked unrouted or causally unscored")
+    require(probes > 0 and fit_ids.ndim == 2 and fit_ids.numel() > 0, "empty B2 calibration")
+    require(type(decode_always_a16) is bool, "decode_always_a16 must be a bool")
     contracts = {}
+    upgrade_contracts = {}
+    act_bits_by_key = {}
     for name, menu in menus.items():
         if name in unrouted or structures and structures[name] == "embedding":
             continue
         groups = {}
+        upgrades = {}
         for fmt in dict.fromkeys(menu):
             spec = spec_for(base_format(fmt), structure=structures[name] if structures is not None else None)
             maximum = (_activation_max_abs_lookup(format_activation_maxima(maxima, spec), name)
@@ -312,9 +412,31 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
             key = (spec.activation_contract or spec.activation_quantize_dequantize, spec.act_bits,
                    spec.act_group_size, spec.static_activation_contract, maximum) if spec.act_quant_changes_input else None
             groups.setdefault(key, (spec, []))[1].append(fmt)
+            if decode_always_a16 and spec.act_quant_changes_input:
+                ab = int(spec.act_bits)
+                require(ab in (4, 8),
+                        f"decode_always_a16 supports only 4-bit or 8-bit activation contracts, got act_bits={ab} for {fmt}")
+                act_bits_by_key[name, fmt] = ab
+                if ab == 4:
+                    up_spec = spec_for("MXFP8_E4M3" if spec.family == "mx" else "FP8_E4M3")
+                    up_key = (up_spec.activation_contract or up_spec.activation_quantize_dequantize, up_spec.act_bits,
+                              up_spec.act_group_size, up_spec.static_activation_contract, None)
+                    upgrades.setdefault(up_key, (up_spec, []))[1].append(fmt)
         contracts[name] = groups
-    totals, seen = {}, {}
-    require(probes > 0 and fit_ids.ndim == 2 and fit_ids.numel() > 0, "empty B2 calibration")
+        if upgrades:
+            upgrade_contracts[name] = upgrades
+    totals, a16_totals, a8_totals, seen = {}, {}, {}, {}
+    if decode_always_a16:
+        require(isinstance(completion_mask, torch.Tensor) and completion_mask.dtype == torch.bool
+                and tuple(completion_mask.shape) == tuple(fit_ids.shape),
+                "decode_always_a16 requires a bool completion_mask matching fit_ids.shape")
+        if structures:
+            bad_routed = sorted(
+                n for n, groups in contracts.items()
+                if structures.get(n) == "routed_moe" and any(k is not None for k in groups)
+            )
+            require(not bad_routed,
+                    f"decode_always_a16 cannot mask activation-quantized routed_moe without per-token route indices: {bad_routed[:3]}")
 
     thresholds = dict(early_stop_bounds or {})
     require(all(n in unrouted and f in menus.get(n, ()) for n, f in thresholds.keys() - renders.keys())
@@ -326,6 +448,7 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
             "per-sequence B2 rows need every window of the draw")
     if sequence_rows is not None:
         sequence_rows.bind(fit_ids.device)
+    seq_z_by_bits = {}
 
     def accumulate(windows, start):
         deltas, uses, visits = {}, defaultdict(int), defaultdict(list)
@@ -361,26 +484,65 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
 
         for (name, weight), active in visits.items():
             scaled = not grouped.get(name) and list(contracts[name]) == [None]
-            samples = [(g, x, x.reshape(-1, x.shape[-1]).float(), deltas.setdefault(x, {})) for g, x, _ in active]
+            mask_active = decode_always_a16 and any(k is not None for k in contracts[name])
+            samples = [
+                (g, x, x.reshape(-1, x.shape[-1]).float(), deltas.setdefault(x, {}),
+                 completion_mask[n] if mask_active else None)
+                for g, x, n in active
+            ]
             k = rank_k[name] if rank_k is not None else None
+            up = upgrade_contracts.get(name) if mask_active else None
             if len(samples) == 1:
-                g, x, rows, dx = samples[0]
+                g, x, rows, dx, dmask = samples[0]
                 scores = [_projection_scores(name, weight, g, x, rows, renders, contracts[name], maxima,
-                                             deltas=dx, groups=grouped.get(name), rank_k=k)]
+                                             deltas=dx, groups=grouped.get(name), rank_k=k, decode_mask=dmask,
+                                             return_parts=mask_active, upgrade_contracts=up)]
                 del rows, dx
             else:
-                scores = _projection_batch(name, weight, samples, renders, contracts[name], maxima, k, grouped.get(name))
-            for (g, x, n), values in zip(active, scores, strict=True):
+                scores = _projection_batch(name, weight, samples, renders, contracts[name], maxima, k, grouped.get(name),
+                                           return_parts=mask_active, upgrade_contracts=up)
+            for (g, x, n), entry in zip(active, scores, strict=True):
+                values, w_values, up_values = entry if mask_active else (entry, None, None)
                 for fmt, z in values.items():
                     key = name, fmt
                     totals[key] = totals.get(key, 0) + z.double().square().sum() / (2 * probes)
-                    if sequence_rows is not None:
+                    if mask_active and key in act_bits_by_key:
+                        w_z = w_values[fmt]
+                        a16_totals[key] = a16_totals.get(key, 0) + w_z.double().square().sum() / (2 * probes)
+                        up_z = up_values[fmt] if (up_values is not None and fmt in up_values) else None
+                        if up_z is not None:
+                            a8_totals[key] = a8_totals.get(key, 0) + up_z.double().square().sum() / (2 * probes)
+                        if sequence_rows is not None:
+                            ab = act_bits_by_key[key]
+                            by_bits = seq_z_by_bits.setdefault(key, {})
+                            raw_slot = by_bits.setdefault(ab, {})
+                            require(n not in raw_slot, f"{key}: sequence {n} visits twice")
+                            raw_slot[n] = z.double().reshape(probes)
+                            by_bits.setdefault(A16_BITS, {})[n] = w_z.double().reshape(probes)
+                            if up_z is not None:
+                                by_bits.setdefault(8, {})[n] = up_z.double().reshape(probes)
+                    elif sequence_rows is not None:
                         sequence_rows.add(key, n, z, scale_rows(g, x, renders[key], probes, STAGE1_TILE_ELEMENTS)
                                           if scaled else None)
                 uses[x] -= 1
                 if not uses[x]:
                     del deltas[x]
             del samples
+
+    def _envelope_choice(key, raw_val):
+        ab = act_bits_by_key.get(key)
+        if ab is None or key not in a16_totals:
+            return raw_val, None
+        losses = {ab: raw_val, A16_BITS: float(a16_totals[key].item())}
+        if ab == 4:
+            require(key in a8_totals, f"{key}: missing paired A8 upgrade loss for decode_always_a16 envelope")
+            losses[8] = float(a8_totals[key].item())
+        env_val = monotonic_activation_losses(
+            losses, a16_bits=A16_BITS, require_a16=True, executable_bits=CONTRACT_EXECUTABLE_ACT_BITS,
+        )[ab]
+        winners = [bits for bits in sorted(losses) if losses[bits] == env_val]
+        require(bool(winners), f"{key}: envelope price {env_val!r} does not match any candidate precision")
+        return env_val, winners[0]
 
     completed = 0
     # Do not score past a possible stopping boundary or read into the next reverse call.
@@ -391,7 +553,8 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
         if thresholds and completed < len(fit_ids):
             keys = [key for key in thresholds if key in totals]
             partial = torch.stack([totals[key] for key in keys]).tolist() if keys else ()
-            for (name, fmt), value in zip(keys, partial, strict=True):
+            for (name, fmt), raw_value in zip(keys, partial, strict=True):
+                value = _envelope_choice((name, fmt), raw_value)[0] if decode_always_a16 else raw_value
                 require(isfinite(value), "nonfinite partial B2")
                 lower = nextafter(value, -inf)
                 if lower > thresholds[name, fmt]:
@@ -404,12 +567,36 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
                             if not active:
                                 del contracts[name][key]
                             break
+                    if name in upgrade_contracts:
+                        for up_key, (_, up_active) in list(upgrade_contracts[name].items()):
+                            if fmt in up_active:
+                                up_active.remove(fmt)
+                                if not up_active:
+                                    del upgrade_contracts[name][up_key]
+                                break
     if early_stop_bounds or sequence_rows is not None:
         require(completed == len(fit_ids), "incomplete Stage 1 window schedule")
     seen = {name:count.item() for name,count in seen.items()}
     require(unrouted.isdisjoint(seen) and not any(n in unrouted for n, _ in totals),
             "trace-unrouted owner received a gradient")
     result = {key: value.item() for key, value in totals.items()}
+    if decode_always_a16:
+        for key in list(result):
+            if key in act_bits_by_key and key not in stopped:
+                env_val, winner_bits = _envelope_choice(key, result[key])
+                result[key] = env_val
+                if sequence_rows is not None and winner_bits is not None:
+                    winning_rows = seq_z_by_bits.get(key, {}).get(winner_bits)
+                    require(winning_rows is not None,
+                            f"{key}: missing sequence rows for winning envelope precision A{winner_bits}")
+                    for seq_idx in sorted(winning_rows):
+                        sequence_rows.add(key, seq_idx, winning_rows[seq_idx])
+                    replayed = ordered_sum(
+                        (winning_rows[seq_idx].square().sum() / (2 * probes)).item()
+                        for seq_idx in sorted(winning_rows)
+                    )
+                    require(replayed == env_val,
+                            f"{key}: sequence_rows replay ({replayed!r}) differs from guarded B2 ({env_val!r})")
     # Unrouted experts carry seen[name] == 0 and raw b2 == 0.0 as a sentinel; price assembly
     # (assemble_exl3_prices) applies the beta=0.15 uniform + layer-median sensitivity prior and
     # refuses unpriored zero prices when visit/prior provenance is absent.
@@ -1096,7 +1283,7 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
     from .memory_management import release_streamed_anchor_allocator_cache, reserve_allocation
     from .pact_campaign_wire import campaign_rosters, render_groups, scored_wires
     from .pact_campaign_workspace import stage1_space, stage1_waves, reserve_stage1_wave
-    from .pact_planning_contracts import completion_logit_mask, stage1_token_scope
+    from .pact_planning_contracts import completion_logit_mask, stage1_decode_always_a16, stage1_token_scope
 
     if exl3_backend is not None:
         scored_wires = partial(scored_wires, exl3_backend=exl3_backend)
@@ -1131,6 +1318,7 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
     seq_rows = {}
     token_scope = stage1_token_scope(spec, fit_mask is not None)
     _check_hout_token_scope(spec, base, token_scope)
+    decode_always_a16 = stage1_decode_always_a16(spec, fit_mask is not None)
     logit_mask = completion_logit_mask(fit_mask, fit.shape) if token_scope == "completion" else None
     folders, sigma_fold = {}, spec.get("fold_sigma", "full")
     require(("encoder_capture" in spec) == (folds is not None),
@@ -1422,6 +1610,8 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
                                                 sequence_rows=rows_at,
                                                 structures=member_structures, windows=windows, rank_k=rank_k, profile=profile,
                                                 batch=call_batch(layer, sweep.count, batch), unscored=unscored,
+                                                decode_always_a16=decode_always_a16,
+                                                completion_mask=fit_mask if decode_always_a16 else None,
                                                 early_stop_bounds={k: v for k, v in thresholds.items()
                                                                    if k[1] in menus.get(k[0], ())} if thresholds else None)
                     progress(f"layer {layer}: scored wave, {len(waves)} waves left")
@@ -1497,6 +1687,7 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
                 routing_traces_sha256=trace_ref["sha256"] if trace_ref else None, token_scope=token_scope, temperature=1.0,
                 **({} if logit_mask is None else {"completion_tokens": int(logit_mask.sum())}),
                 **({} if configured_batch == default_batch else {"sequence_batch": configured_batch}),
+                **({"decode_always_a16": True} if decode_always_a16 else {}),
                 probe_distribution="rademacher", components=["W", "A", "WA"],
                 **weight_delta_fields(fmt for menu in cells.values() for fmt in menu), **cost_ref)
             cost_ref["sensitivity"] = write(directory, "sensitivity.json", codec.encoded(cost))

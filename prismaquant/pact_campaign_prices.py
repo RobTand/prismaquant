@@ -71,7 +71,7 @@ def require_price_traces(record, receipt):
     require(_trace_pair(record) == _trace_pair(receipt.evidence), "Stage 1 traces differ from Stage 2")
 
 
-def cost_table(spec, base, receipt, *, replay_recipe=None, plan=None):
+def _cost_table_with_policy(spec, base, receipt, *, replay_recipe=None, plan=None):
     from .pact_continuous_surface import (measurement_protocol, observation_lower, require_b2_measurement,
                                           require_one_weight_delta)
     from .activation_operators import grid_activation_contract, requires_input_global_scale
@@ -94,7 +94,15 @@ def cost_table(spec, base, receipt, *, replay_recipe=None, plan=None):
                     and (plan is None or current_batch < campaign_experts(plan)[1]), "invalid B2 sequence_batch")
         else:
             current_batch = None
-        current = (measurement_protocol(doc), current_batch)
+        if "decode_always_a16" in doc:
+            current_decode_a16 = doc["decode_always_a16"]
+            require(current_decode_a16 is True, "invalid B2 decode_always_a16")
+        else:
+            current_decode_a16 = False
+        if "decode_always_a16" in spec:
+            require(type(spec["decode_always_a16"]) is bool and current_decode_a16 == spec["decode_always_a16"],
+                    "B2 decode_always_a16 differs from spec")
+        current = (measurement_protocol(doc), current_batch, current_decode_a16)
         require(protocol in (None, current), "B2 components used different probes")
         require_one_weight_delta(contracts, doc, "B2 components used different probes")
         protocol = current
@@ -116,7 +124,11 @@ def cost_table(spec, base, receipt, *, replay_recipe=None, plan=None):
                 value = row["b2"]
                 require(type(value) in (int, float) and isfinite(value) and value >= 0, f"invalid B2 at {unit}/{fmt}")
             costs[unit].update(formats)
-    return costs
+    return costs, bool(protocol is not None and protocol[2])
+
+
+def cost_table(spec, base, receipt, *, replay_recipe=None, plan=None):
+    return _cost_table_with_policy(spec, base, receipt, replay_recipe=replay_recipe, plan=plan)[0]
 
 
 def subset_priced_schedule(schedule, allowed, *, fixed_formats=()):
@@ -435,8 +447,17 @@ def assemble_exl3_prices(spec, base, output):
         doc = read_pin(base, ref)
         scope = doc.get("token_scope", "all")
         require(scope in ("all", "completion") and scope == spec.get("token_scope", scope), "different B2 token_scope")
-        draw = (scope, *(doc.get(k) for k in ("plan_inputs_sha256", "weights_sha256", "routing_traces_sha256",
-                                               "fit_ids_sha256", "sequence_batch")))
+        if "decode_always_a16" in doc:
+            doc_decode_a16 = doc["decode_always_a16"]
+            require(doc_decode_a16 is True, "invalid B2 decode_always_a16")
+        else:
+            doc_decode_a16 = False
+        if "decode_always_a16" in spec:
+            require(type(spec["decode_always_a16"]) is bool and doc_decode_a16 == spec["decode_always_a16"],
+                    "different B2 decode_always_a16")
+        draw = (scope, doc_decode_a16, *(doc.get(k) for k in ("plan_inputs_sha256", "weights_sha256",
+                                                              "routing_traces_sha256", "fit_ids_sha256",
+                                                              "sequence_batch")))
         if "k_probes" in doc:
             draw += measurement_protocol(doc)
             require_one_weight_delta(contracts, doc, "different EXL3 B2 draw or token_scope")
@@ -494,6 +515,8 @@ def assemble_exl3_prices(spec, base, output):
         exl3_check_partition(part["partition"], units, len(resident))
     schedule = dict(lane="exl3", byte_scope=EXL3_BYTE_SCOPE, units=units, gated=gated, blocks=list(blocks),
                     fixed=fixed, fixed_wire=wire, fixed_resident=resident, token_scope=protocol[0], **part)
+    if protocol[1]:
+        schedule["decode_always_a16"] = True
     if zero_visit_prior is not None:
         schedule["zero_visit_prior"] = zero_visit_prior
     if compat_profile != EXL3_COMPAT_STRICT or must_understand:
@@ -550,9 +573,31 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         require_plan_serving_image(inputs, image, contract=contract)
     if planned:
         require(inputs["topology_sha256"] == spec["topology"]["sha256"], "price inputs differ from topology")
-    costs = cost_table(spec, base, receipt, replay_recipe=replay_recipe, plan=inputs if plan_ref is not None else None)
+    costs, sensitivity_decode_a16 = _cost_table_with_policy(
+        spec, base, receipt, replay_recipe=replay_recipe, plan=inputs if plan_ref is not None else None,
+    )
     catalog_doc = read_pin(base, spec["catalog"])
     require_price_traces(catalog_doc, receipt)
+    if historical:
+        require(not sensitivity_decode_a16, "historical Wave 2C prices cannot use decode_always_a16")
+    else:
+        if "stage1_draw_sha256" in catalog_doc or "sensitivity_shards_sha256" in catalog_doc:
+            require(is_sha256hex(catalog_doc.get("sensitivity_shards_sha256"))
+                    and catalog_doc["sensitivity_shards_sha256"] == sensitivity_shards_digest(spec["sensitivity"]),
+                    "prices differ from joined sensitivity shards")
+        if "stage1_inputs" in catalog_doc:
+            stage1_inputs = catalog_doc["stage1_inputs"]
+            require(isinstance(stage1_inputs, dict), "invalid catalog stage1_inputs")
+            if "decode_always_a16" in stage1_inputs:
+                catalog_decode_a16 = stage1_inputs["decode_always_a16"]
+                require(catalog_decode_a16 is True, "invalid catalog stage1_inputs decode_always_a16")
+            else:
+                catalog_decode_a16 = False
+            require(catalog_decode_a16 == sensitivity_decode_a16,
+                    "B2 decode_always_a16 differs from joined catalog")
+        elif "stage1_draw_sha256" in catalog_doc or sensitivity_decode_a16:
+            require(not sensitivity_decode_a16,
+                    "B2 decode_always_a16 differs from joined catalog")
     catalog = Wave2CRecords(catalog_doc) if historical else catalog_doc["catalog"]
     protocol = evidence("protocol")
     if not historical:
@@ -918,6 +963,10 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         affine_rows = replay_affine_prices(affine_records, receipt, evidence, synchronous, affine_grids)
         accounting["affine_latency"] = affine_rows
     raw_schedule = priced.raw_bytes
+    if sensitivity_decode_a16:
+        priced.schedule["decode_always_a16"] = True
+        accounting["decode_always_a16"] = True
+        raw_schedule = codec.encoded(priced.schedule)
     all_fixed_owners = fixed_owners
     if dynamic:
         name, fmt = emb["owner"], reference_format(emb)
@@ -1035,7 +1084,8 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                 draw = codec.sha256([first[k] for k in ("fit_ids_sha256", "k_probes", "seed_base", "weights_sha256",
                                                         "routing_traces_sha256", "components", "probe_distribution",
                                                         "temperature", "seq_len", "total_seqs")]
-                                    + ([["sequence_batch", first["sequence_batch"]]] if "sequence_batch" in first else []))
+                                    + ([["sequence_batch", first["sequence_batch"]]] if "sequence_batch" in first else [])
+                                    + ([["decode_always_a16", True]] if first.get("decode_always_a16") is True else []))
             adaptive = dict(continuous["adaptive"])
             require(is_sha256hex(draw), "invalid Stage 1 fit identity")
             adaptive["candidate_formats"] = {n: [f for _, f in b.candidate_formats
