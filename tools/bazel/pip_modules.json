@@ -346,5 +346,8 @@
  ],
  "yarl": [
   "yarl"
+ ],
+ "zstandard": [
+  "zstandard"
  ]
 }

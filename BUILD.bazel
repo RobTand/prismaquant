@@ -9327,6 +9327,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/exl3_rates",
+        "@pq_pip//zstandard",
     ],
 )
 

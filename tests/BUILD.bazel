@@ -9847,6 +9847,7 @@ pq_py_library(
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
+        "@pq_pip//zstandard",
     ],
 )
 
@@ -44067,6 +44068,7 @@ pq_py_library(
         ":test_pqx_compile_lib",
         "@pq_pip//pytest",
         "@pq_pip//torch",
+        "@pq_pip//zstandard",
     ],
 )
 
