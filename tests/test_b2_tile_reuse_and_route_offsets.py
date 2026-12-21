@@ -32,7 +32,7 @@ def reference(x, g, source, rendered, groups, joint):
         for start, end in ((0, 3), (3, 6), (6, 7)):
             tile = slice(7 * i + start, 7 * i + end)
             r = rendered[tile].float()
-            dw = (r - source[tile].float()).to(source.dtype).float()
+            dw = r - source[tile].float()  # dW in FP32, not rounded to the source dtype
             grad = g[:, i::groups, start:end].float()
 
             def dot(inputs, matrix):

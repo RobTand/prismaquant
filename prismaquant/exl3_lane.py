@@ -67,13 +67,15 @@ def raw_passthrough_rate():
     return FAMILY, RAW_PASSTHROUGH_Q256
 
 def _exl3_render(weight, fmt=None, *, qname=None, activations=None, levers=None):
+    """The decoded operator in FP32, so Stage 1 prices the served weight and not a source-dtype rounding of it."""
+    import torch
     from .exl3_pool import decode_linear_tensors
 
     if not levers or "exl3_tensors" not in levers:
         raise ValueError(f"{qname}: EXL3 render requires the encoded exl3_tensors")
     desc = descriptor_for_format(fmt, levers.get("exl3_descriptor"))
     return decode_linear_tensors(levers["exl3_tensors"], *reversed(weight.shape), descriptor=desc,
-                                 dtype=weight.dtype, device=weight.device, backend=levers.get("exl3_backend"),
+                                 dtype=torch.float32, device=weight.device, backend=levers.get("exl3_backend"),
                                  exl3_version=levers.get("exl3_version"))
 
 

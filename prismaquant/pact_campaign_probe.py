@@ -229,9 +229,10 @@ def _tiled_scores(name, weight, visits, renders, contracts):
                 ga = [grad.T @ dx[key] for grad, (_, _, dx, *_) in zip(grads, batch)]
             for fmt in formats:
                 rendered = renders[name, fmt][tile].detach()
-                require(rendered.dtype == source.dtype, f"render dtype differs from source for {name}")
-                work = torch.empty_like(rendered, dtype=torch.float32)
-                torch.sub(rendered, source, out=work)
+                require(rendered.dtype in (source.dtype, torch.float32), f"render dtype differs from source for {name}")
+                # Subtract in FP32. A subtraction in the source dtype rounds dW to BF16 or FP16 before the cast.
+                work = torch.empty_like(rendered, dtype=torch.float32).copy_(rendered)
+                torch.sub(work, source, out=work)
                 for i, (g, rows, _, w_sum, _) in enumerate(batch):
                     w = (gw[i] * work).sum() if single else project(i, g, rows)
                     w_sum[fmt] = w_sum[fmt] + w if fmt in w_sum else w
@@ -257,8 +258,11 @@ def _tiled_scores(name, weight, visits, renders, contracts):
 
 def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozenset(), *,
                structures=None, windows, early_stop_bounds=None, rank_k=None, profile=None, batch=1,
-               unscored=frozenset()):
+               unscored=frozenset(), sequence_rows=None):
     """Accumulate half the squared joint W+A+WA projection per sequence and probe over tap ``windows``.
+
+    Each window is one fit sequence, in ``fit_ids`` order. ``sequence_rows`` (a ``pact_b2_rows.B2Rows``) also keeps the
+    per-sequence B2, the signed projections and the output-scale rows of each weight-only projection owner.
 
     ``unscored`` (``_causally_unscored``) names the routed experts that a position-masked draw routes only where no
     priced logit reads them. Each must receive an exact zero cotangent, its measured zero B2 with no sequence with
@@ -294,10 +298,13 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
             and all(type(v) in (int, float) and isfinite(v) and v >= 0 for v in thresholds.values()),
             "invalid Stage 1 early-stop threshold")
     stopped = {}
+    require(sequence_rows is None or not thresholds and sequence_rows.sequences == len(fit_ids)
+            and sequence_rows.probes == probes,
+            "per-sequence B2 rows need every window of the draw")
 
-    def accumulate(windows):
+    def accumulate(windows, start):
         deltas, uses, visits = {}, defaultdict(int), defaultdict(list)
-        for window in windows:
+        for n, window in enumerate(windows, start):
             for names, x, weights, gradient in window:
                 if len(names) == 1 and structures and structures.get(names[0]) == "embedding":
                     name, = names
@@ -322,11 +329,13 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
                     require(name not in unrouted, "trace-unrouted owner received a gradient")
                     seen[name] = seen.get(name, 0) + g.any()
                     if contracts[name]:
-                        visits[name, w].append((g.squeeze(0), x))
+                        visits[name, w].append((g.squeeze(0), x, n))
                         uses[x] += 1
 
         for (name, weight), active in visits.items():
-            samples = [(g, x, x.reshape(-1, x.shape[-1]).float(), deltas.setdefault(x, {})) for g, x in active]
+            require(sequence_rows is None or not grouped.get(name) and list(contracts[name]) == [None],
+                    f"per-sequence B2 rows need a weight-only, ungrouped owner: {name}")
+            samples = [(g, x, x.reshape(-1, x.shape[-1]).float(), deltas.setdefault(x, {})) for g, x, _ in active]
             k = rank_k[name] if rank_k is not None else None
             if len(samples) == 1:
                 g, x, rows, dx = samples[0]
@@ -335,10 +344,13 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
                 del rows, dx
             else:
                 scores = _projection_batch(name, weight, samples, renders, contracts[name], maxima, k, grouped.get(name))
-            for (_, x), values in zip(active, scores, strict=True):
+            for (g, x, n), values in zip(active, scores, strict=True):
                 for fmt, z in values.items():
                     key = name, fmt
                     totals[key] = totals.get(key, 0) + z.double().square().sum() / (2 * probes)
+                    if sequence_rows is not None:
+                        y = x.reshape(-1, x.shape[-1]).float() @ renders[key].float().T
+                        sequence_rows.add(key, n, z, (g.float().reshape(probes, -1, y.shape[-1]) * y).sum(1))
                 uses[x] -= 1
                 if not uses[x]:
                     del deltas[x]
@@ -347,7 +359,7 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
     completed = 0
     # Do not score past a possible stopping boundary or read into the next reverse call.
     for group in batched(windows, 1 if thresholds else batch):
-        accumulate(group)
+        accumulate(group, completed)
         completed += len(group)
         del group
         if thresholds and completed < len(fit_ids):

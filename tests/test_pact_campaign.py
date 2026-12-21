@@ -4230,7 +4230,7 @@ def test_b2_row_tiles_share_activation_matmuls(monkeypatch):
     reference = {}
     for fmt in formats:
         spec, rendered = get_format(fmt), renders["p", fmt].float()
-        delta = (rendered - proj.weight.float()).bfloat16().float()
+        delta = rendered - proj.weight.float()  # dW in FP32, not rounded to the source dtype
         dx = qdq(x, spec, maxima if spec.static_activation_contract else {}, "p", fp32=True).float() - x.float()
         gw, ga = g.float().T @ x.float(), g.float().T @ dx
         reference["p", fmt] = float(((gw * delta).sum() + (ga * rendered).sum()).double().square() / 2)
@@ -4350,11 +4350,11 @@ def test_b2_delta_tile_keeps_each_render_layout():
         with Layouts():
             return score(), layouts
 
-    def reference():  # The FP32 round trip at ab7348b7d8 keeps the render's layout.
+    def reference():  # The FP32 dW keeps the render's layout and is not rounded to the source dtype.
         expected = {}
         for fmt in "wa":
             rendered = renders["p", fmt].float()
-            dw = (rendered - weight.float()).to(weight.dtype).float()
+            dw = rendered - weight.float()
             expected[fmt] = g.reshape(3, -1) @ (rows @ dw.T).reshape(-1)
             if fmt == "a":
                 expected[fmt] = expected[fmt] + g.reshape(3, -1) @ (dx @ rendered.T).reshape(-1)
@@ -8420,7 +8420,7 @@ def test_multiprobe_b2_scoring_stays_within_wave_tile_budget():
         scored = probe._projection_scores("head", weight, grad, rows, rows, {("head", "fmt"): rendered}, contracts, {})
     assert max_temp_bytes <= 4 * weight.numel()
     assert grad.nbytes + max_temp_bytes < space.renders + space.score
-    dw = (rendered.float() - weight.float()).bfloat16().float()
+    dw = rendered.float() - weight.float()  # FP32 dW
     expected = torch.stack([((grad[p].float().T @ rows) * dw).sum() for p in range(probes)])
     assert torch.allclose(scored["fmt"], expected, rtol=1e-4, atol=1e-4)
 
@@ -8431,7 +8431,7 @@ def test_multiprobe_b2_scoring_stays_within_wave_tile_budget():
     tiny_g = torch.randn(16, 64, 2, generator=gen, dtype=torch.bfloat16)
     tiny_scored = probe._projection_scores("tiny", tiny_w, tiny_g, tiny_x, tiny_x,
                                            {("tiny", "fmt"): tiny_r}, contracts, {})
-    tiny_dw = (tiny_r.float() - tiny_w.float()).bfloat16().float()
+    tiny_dw = tiny_r.float() - tiny_w.float()  # FP32 dW
     tiny_expected = torch.stack([((tiny_g[p].float().T @ tiny_x) * tiny_dw).sum() for p in range(16)])
     assert torch.allclose(tiny_scored["fmt"], tiny_expected, rtol=1e-4, atol=1e-4)
 

@@ -35758,6 +35758,19 @@ SHA-256 pin checks the 1,021 codewords. The `atgq1` family in
 (`prismaquant/lane_spec.py:65`). ATGQ1 has the `fp16_unquantized` activation
 contract, no INT8 prefill hint and no Tessera import. No profile exports it.
 
+**Stage 1 B2 precision and per-sequence rows (ATGQ step 3).** `_tiled_scores`
+accepts an FP32 render beside a source-dtype one and subtracts in FP32
+(`prismaquant/pact_campaign_probe.py:235`). The old subtraction ran in the
+source dtype and rounded `dW` to BF16 or FP16 for every lane. The EXL3 render
+now returns its FP32 decode, and the ATGQ1 render is FP32 by construction, so
+both trellis codecs are priced on the same basis. This moves B2 values on
+BF16 and FP16 sources. `measure_b2(..., sequence_rows=B2Rows(S, P))`
+(`prismaquant/pact_b2_rows.py:1`) is opt-in and keeps, from the same draw, the
+per-sequence `b2_seq` (the R9 basis, whose left-to-right sum equals `b2`), the
+signed probe projections `z`, the online B2 gradient in the output scales, and
+the B2 of a `sigma = out` fold `z + V alpha`. `sequence_tails` and `joint_b2`
+replay predicted tails and the cross-unit second-order B2 for one assignment.
+
 Stage 0 plans DeepSeek-V4.1 text sources from unbuffered shard headers
 (`prismaquant/source_read_plan.py:413`). The planner reads `text_config` and
 requires one explicit untied head across both config levels
