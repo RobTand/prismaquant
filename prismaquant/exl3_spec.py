@@ -770,6 +770,25 @@ def _native_shapes(fmt, spec, meta, entries, defaults):
         shapes.update(suh=(dtype, [i]), svh=(dtype, [o]))
     return shapes
 
+#: PACT names of the native PQX leaves and their wire metadata. BF16 is a plain weight.
+NATIVE_LEAF_FORMATS = MappingProxyType({"BF16": None, "FP8_E4M3": ("fp8_e4m3", {"scale_strategy": "channel"}),
+                                        "NVFP4": ("nvfp4", {"group_size": 16})})
+
+
+def native_linear_bytes(fmt, in_features, out_features, *, has_bias=False) -> LinearBytes:
+    """Bytes of one native or BF16 leaf, summed from the tensor shapes that the validator requires."""
+    _wire_ok(fmt in NATIVE_LEAF_FORMATS and type(has_bias) is bool, f"native format {fmt!r}")
+    _wire_dims(in_features, out_features)
+    if NATIVE_LEAF_FORMATS[fmt] is None:
+        shapes = {"weight": ("BF16", [out_features, in_features])}
+    else:
+        kind, meta = NATIVE_LEAF_FORMATS[fmt]
+        shapes = _native_shapes(kind, dict(in_f=in_features, out_f=out_features), meta, {}, {})
+    size = sum(_WIDTH[dtype] * math.prod(shape) for dtype, shape in shapes.values())
+    bias = 2 * out_features if has_bias else 0
+    return LinearBytes(in_features, out_features, (), size, 0, 0, bias, size + bias, size + bias, 0)
+
+
 def _typed_setting(value):
     """Count and compare unordered JSON objects without equating true, 1 and 1.0."""
     if isinstance(value, dict):

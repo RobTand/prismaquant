@@ -234,7 +234,9 @@ def allowed_decoder_rates(allowed_formats, family, contract):
 
 
 def assemble_exl3_prices(spec, base, output):
-    from .exl3_spec import exl3_check_partition, parse_exl3_format_name
+    """The PQX lane: EXL3 (mul1/RTQ1), ATGQ1, native FP8/NVFP4 and BF16 rows, all priced by measured B2."""
+    from .atgq_spec import is_atgq_format_name, parse_atgq_format_name
+    from .exl3_spec import NATIVE_LEAF_FORMATS, exl3_check_partition, parse_exl3_format_name
     from .pact_continuous_surface import measurement_protocol, require_b2_measurement
     from .pact_v2_binder import (EXL3_BYTE_SCOPE, EXL3_COMPAT_STRICT, exl3_fixed_bytes, exl3_schedule_policy,
                                  extended_assignment_rate, unit_allows_half_bits)
@@ -259,20 +261,25 @@ def assemble_exl3_prices(spec, base, output):
             shape = [unit["out_features"], unit["in_features"]]
             costs[name] = {}
             for fmt, row in menu.items():
-                rate = (extended_assignment_rate(fmt, compat_profile, tokens).k if fmt.startswith("EXL3_EXT_")
+                rate = (None if fmt in NATIVE_LEAF_FORMATS else parse_atgq_format_name(fmt) if is_atgq_format_name(fmt)
+                        else extended_assignment_rate(fmt, compat_profile, tokens).k if fmt.startswith("EXL3_EXT_")
                         else parse_exl3_format_name(fmt))
                 require_b2_measurement(row)
                 b2 = row["b2"]
                 require(type(b2) in (int, float) and isfinite(b2) and b2 >= 0 and row.get("shape", shape) == shape,
                         f"invalid B2 at {name}/{fmt}")
-                if half or type(rate) is int:
+                if half or type(rate) is not float:
                     costs[name][fmt] = row
     require(costs.keys() == units.keys() and costs, "incomplete EXL3 B2 unit roster")
     fixed = {k: spec[k] for k in ("fixed_wire", "fixed_resident", "embedding", "ngram", "tables", "unified_memory") if k in spec}
     wire, resident = exl3_fixed_bytes(fixed)
     gated = spec.get("gated", True)
+    fused = spec.get("fused_groups", [])
+    if fused and "allowed_formats" in spec:  # Prune whole tuples only inside the allowed menu, so pruning stays exact.
+        for name in {m for g in fused for m in g["members"]}:
+            costs[name] = {f: row for f, row in costs[name].items() if f in spec["allowed_formats"]}
     blocks = exl3_block_options(units, costs, gated=gated, degree=len(resident), phase_ms=spec.get("phase_ms", {"capacity": 0}),
-                                compat_profile=compat_profile, must_understand=must_understand)
+                                compat_profile=compat_profile, must_understand=must_understand, fused_groups=fused)
     part = {k: spec[k] for k in ("partition",) if k in spec}
     if part:
         exl3_check_partition(part["partition"], units, len(resident))
@@ -282,6 +289,11 @@ def assemble_exl3_prices(spec, base, output):
         schedule.update(compat_profile=compat_profile, must_understand=must_understand)
     if max_buckets is not None:
         schedule["max_buckets_per_layer"] = max_buckets
+    if fused:
+        schedule["fused_groups"] = fused
+        if any(o["time_source"] == "isolated" for menu in schedule["blocks"] for o in menu if len(o["assignment"]) > 1
+               and any(set(o["assignment"]) == set(g["members"]) for g in fused)):
+            schedule["latency"] = "UNMEASURED"
     if "allowed_formats" in spec:
         schedule = subset_priced_schedule(schedule, spec["allowed_formats"])
     ref = write(output, "schedule.json", codec.encoded(schedule))

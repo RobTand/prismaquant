@@ -35802,6 +35802,25 @@ existing pools still match. The header check dispatches on `quant_format`
 first. Stage 1 wire reads render ATGQ1 cells with the FP32 reference render.
 No Hadamard or EXL3 decoder runs for them.
 
+**Stage 2 PQX prices (ATGQ step 6).** `assemble_exl3_prices` is the PQX lane:
+it accepts `EXL3_*`, `ATGQ1_*`, native `FP8_E4M3` and `NVFP4`, and `BF16` B2
+rows, and prices each row by measured `b2`. `validate_pqx_assignment` has one
+byte function per family. Native leaf bytes come from the validator's own
+tensor shapes (`native_linear_bytes`, `prismaquant/exl3_spec.py:1`). A routed
+expert must use a trellis format. A layer with an ATGQ1 expert charges its
+`Atgq1MoePlan` device tables, `48*E*R + 4*E + 8*E_global` per owning rank,
+once, through a `first_use` identity of kind `table`
+(`atgq1_moe_plan_tables`, `prismaquant/pact_v2_binder.py:1`). That kind is not
+`family`, so no checkpoint price depends on it. A spec `fused_groups` entry
+makes a stacked QKV or gate/up group one E-tuple block
+(`prismaquant/pact_campaign_mixed.py:1`). Each option is a whole member tuple
+with summed isolated times plus the measured signed `psi_ms` of its codec set.
+A codec set without `psi_ms` is admitted on capacity phases only, and the
+schedule records `latency: UNMEASURED`. `prune_dominated`
+(`prismaquant/fused_tuple_pruner.py:1`) removes dominated tuples, first within
+one codec per member and then across tuples, which keeps every capped optimum.
+`pact-solve-rs` has no schema change.
+
 Stage 0 plans DeepSeek-V4.1 text sources from unbuffered shard headers
 (`prismaquant/source_read_plan.py:413`). The planner reads `text_config` and
 requires one explicit untied head across both config levels

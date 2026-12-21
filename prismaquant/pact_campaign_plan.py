@@ -44,6 +44,7 @@ def _exl3_format_entry(fmt, **policy):
 
     family, _, rung = (trellis_lane(fmt) or exl3_lane).format_lane(fmt)
     if family == atgq_spec.FAMILY:
+        require(policy.get("compat_profile", "extended") == "extended", f"{fmt} requires the extended profile")
         words = atgq_spec.atgq_rate(atgq_spec.parse_atgq_format_name(fmt)).words
         return dict(grid=atgq_spec.CODEBOOK, q256=rung, quant_format=atgq_spec.QUANT_FORMAT, tile_words=words)
     entry = dict(grid="mul1", q256=rung)
@@ -940,8 +941,10 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
             require(len(members) == 3 * experts, f"incomplete EXL3 stack {module}")
             members = [f"{module}.{e}.{leaves[module].get(p)}" for e in range(experts) for p in ("gate", "up", "down")]
             require(all(u in routed for u in members), f"missing expert projections at {module}")
-        formats = tuple((f, f) for f in menus[role] if units[members[0]]["allow_half_bits"]
-                        or entries[f]["q256"] % 256 == 0)
+        # An ATGQ1 cell needs 16-aligned dimensions (atgq1_unaligned_shard); the binder checks each TP shard.
+        aligned = all(units[m]["in_features"] % 16 == 0 and units[m]["out_features"] % 16 == 0 for m in members)
+        formats = tuple((f, f) for f in menus[role] if (units[members[0]]["allow_half_bits"] or entries[f]["q256"] % 256 == 0)
+                        and (aligned or entries[f]["grid"] != "atgq1_cubic"))
         require(formats, f"no eligible EXL3 candidates at {module}")
         layers[layer].append(BlockTopology(layer, module, module, tuple(members), module, module, candidate_formats=formats))
     require(set(layers) == set(range(count + int(head is not None))), "incomplete EXL3 decoder")

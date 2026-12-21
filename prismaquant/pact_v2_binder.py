@@ -230,17 +230,22 @@ def exl3_schedule_policy(spec):
     return profile, tokens, limit, mixed_ok
 
 
-def pqx_cohorts(units, gated, *, compat_profile=EXL3_COMPAT_STRICT, must_understand=()):
-    """One menu for each dense unit or group of projections that must share a format: one codec family and rate."""
+def pqx_cohorts(units, gated, *, compat_profile=EXL3_COMPAT_STRICT, must_understand=(), fused=()):
+    """One menu for each dense unit or group of projections that must share a format: one codec family and rate.
+
+    A ``fused`` group of dense units (stacked QKV or gate/up) is one block whose options are whole member tuples."""
     coverage.require(isinstance(units, Mapping) and units and type(gated) is bool, "invalid EXL3 units or gating")
     mixed_ok, split_ok = exl3_spec.resolve_cohort_capabilities(compat_profile, must_understand)
+    stacked = {m: tuple(members) for members in fused for m in members}
+    coverage.require(len(stacked) == sum(map(len, fused)) and all(len(g) > 1 for g in fused)
+                     and all(units.get(m, {}).get("structure") == "dense" for m in stacked), "invalid fused EXL3 group")
     groups, roles = defaultdict(list), {}
     for name, unit in units.items():
         coverage.require(isinstance(name, str) and isinstance(unit, Mapping) and "structure" in unit,
                          f"{name}: missing EXL3 structure")
         structure = unit["structure"]
         coverage.require(type(structure) is str and structure in ("dense", "routed_moe"), f"{name}: invalid EXL3 structure")
-        group = name
+        group = stacked.get(name, name)
         try:
             role = exl3_spec.resolve_moe_expert_role(name, unit)
         except ValueError as exc:
@@ -261,10 +266,14 @@ def _atgq_shard_bytes(in_features, out_features, *, rate, has_bias, name):
         raise CoverageError(f"{name}: {exc}") from exc
 
 
-def _trellis_price(fmt, unit, name, compat_profile, tokens):
-    """The rate and shard byte function of a trellis format. Each codec family owns one branch."""
+def _leaf_price(fmt, unit, name, compat_profile, tokens):
+    """The rate (None for a native leaf) and shard byte function of a format. Each codec family owns one branch."""
+    bias = unit.get("has_bias", False)
+    if fmt in exl3_spec.NATIVE_LEAF_FORMATS:
+        coverage.require(compat_profile == exl3_spec.COMPAT_EXTENDED, f"{fmt} requires the extended profile")
+        return None, partial(exl3_spec.native_linear_bytes, fmt, has_bias=bias)
     family, q256 = _bound_format_rate(fmt, unit["structure"])
-    half, bias = unit_allows_half_bits(unit, name), unit.get("has_bias", False)
+    half = unit_allows_half_bits(unit, name)
     if family == atgq_spec.FAMILY:
         coverage.require(compat_profile == exl3_spec.COMPAT_EXTENDED, f"{fmt} requires the extended profile")
         rate = atgq_spec.parse_atgq_format_name(fmt)
@@ -289,8 +298,10 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
     projections, stacks, atgq = {}, {}, {}
     for name, fmt in assignment.items():
         unit = units[name]
-        coverage.require(trellis_lane(fmt) is not None, f"{name}: expected EXL3 or ATGQ1 format")
-        rate, price = _trellis_price(fmt, unit, name, compat_profile, tokens)
+        coverage.require(trellis_lane(fmt) is not None or fmt in exl3_spec.NATIVE_LEAF_FORMATS,
+                         f"{name}: expected an EXL3, ATGQ1, native or BF16 format")
+        rate, price = _leaf_price(fmt, unit, name, compat_profile, tokens)
+        coverage.require(rate is not None or name not in roles, f"{name}: a routed expert needs a trellis format")
         # A unit without owners keeps every rank. One owner holds a whole stage unit; several split or replicate it.
         owners = exl3_spec.exl3_owner_ranks(unit, degree, name, require=_exl3_require)
         if name in roles:
@@ -318,6 +329,24 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
 
 def _exl3_require(ok, where):
     coverage.require(ok, f"invalid EXL3 {where}")
+
+
+def atgq1_moe_plan_tables(units, roles, gated, degree):
+    """``first_use`` identities of each routed layer: the ``Atgq1MoePlan`` device tables on each owning rank.
+
+    They are charged once, and only when an option of that layer selects an ATGQ1 expert. Their kind is not
+    ``family``, so no checkpoint price depends on them."""
+    experts = defaultdict(dict)
+    for name, (layer, expert, _) in roles.items():
+        owners = exl3_spec.exl3_owner_ranks(units[name], degree, name, require=_exl3_require) or tuple(range(degree))
+        experts[layer].setdefault(expert, set()).update(owners)
+    tables = {}
+    for layer, owners in experts.items():
+        local = [sum(r in ranks for ranks in owners.values()) for r in range(degree)]
+        tables[layer] = {("table", r, f"atgq1_moe_plan:{layer}"): (0, tuple(
+            atgq_spec.moe_plan_table_bytes(n, 3 if gated else 2, len(owners)) if q == r else 0 for q in range(degree)))
+            for r, n in enumerate(local) if n}
+    return tables
 
 
 exl3_fixed_bytes = partial(exl3_spec.exl3_fixed_bytes, require=_exl3_require)
@@ -658,7 +687,8 @@ def _bind_exl3(schedule, caps, workload):
     coverage.require(schedule["lane"] == "exl3" and schedule["byte_scope"] == EXL3_BYTE_SCOPE, "wrong EXL3 scope")
     units, gated = schedule["units"], schedule.get("gated", True)
     compat_profile, must_understand, max_buckets, mixed_ok = exl3_schedule_policy(schedule)
-    cohorts, roles = pqx_cohorts(units, gated, compat_profile=compat_profile, must_understand=must_understand)
+    fused = tuple(tuple(g["members"]) for g in schedule.get("fused_groups", ()))
+    cohorts, roles = pqx_cohorts(units, gated, compat_profile=compat_profile, must_understand=must_understand, fused=fused)
     # Tables and the memory model live only in "fixed"; the top-level totals must restate its prices.
     coverage.require(not {"tables", "unified_memory", "embedding", "ngram"} & schedule.keys(),
                      "top-level EXL3 fixed table or memory declaration")
@@ -699,6 +729,7 @@ def _bind_exl3(schedule, caps, workload):
     loss, ticks = iter(losses), iter(times[1:])
     launches = (("exl3", "mul1"),) * len(phases)
     components = {}
+    tables = atgq1_moe_plan_tables(units, roles, gated, len(resident))
 
     def price(o):
         expected = validate_pqx_assignment(o.assignment, units, roles, gated, len(resident),
@@ -706,11 +737,15 @@ def _bind_exl3(schedule, caps, workload):
                                             max_buckets_per_layer=max_buckets)
         coverage.require((o.wire_bytes, tuple(o.resident_bytes)) == expected, "EXL3 wire or resident bytes differ")
         coverage.require(not (o.operators or o.sites or o.non_decoded_resident is not None)
-                         and o.time_source == "isolated", "unexpected EXL3 operator binding")
+                         and o.time_source in ("isolated", "measured_whole_tuple"), "unexpected EXL3 operator binding")
+        coverage.require(o.time_source == "isolated" or set(o.assignment) in map(set, fused),
+                         "a whole-tuple time needs a fused group")
         assignment = tuple(sorted(o.assignment.items()))
-        components[assignment] = dict(time_source="capacity" if phases == ("capacity",) else "isolated")
+        components[assignment] = dict(time_source="capacity" if phases == ("capacity",) else o.time_source)
+        needs = frozenset(i for n, f in assignment if n in roles and atgq_spec.is_atgq_format_name(f)
+                          for i in tables[roles[n][0]])
         return PricedBlockOption(assignment, next(loss), o.wire_bytes, tuple(o.resident_bytes), tuple(o.scratch_peak),
-                                 tuple(o.activation_peak), frozenset(), tuple(next(ticks) for _ in phases), launches, launches)
+                                 tuple(o.activation_peak), needs, tuple(next(ticks) for _ in phases), launches, launches)
 
     blocks = tuple(tuple(map(price, menu)) for menu in menus)
     edges = tuple(EdgeFactor(p, str(i), i, i + 1, {}, True) for p in range(len(phases)) for i in range(len(blocks) - 1))
@@ -718,12 +753,13 @@ def _bind_exl3(schedule, caps, workload):
     placed = ({"tables", "unified_memory"} & schedule["fixed"].keys() or "partition" in schedule or len(resident) > 1
               or any({"rank", "ranks"} & unit.keys() for unit in units.values()))
     scope = units
-    if compat_profile != EXL3_COMPAT_STRICT or must_understand or max_buckets is not None or placed:
+    if compat_profile != EXL3_COMPAT_STRICT or must_understand or max_buckets is not None or placed or fused:
         scope = dict(units=units, compat_profile=compat_profile, must_understand=sorted(set(must_understand)),
-                     max_buckets_per_layer=max_buckets)
+                     max_buckets_per_layer=max_buckets) | ({"fused_groups": [list(g) for g in fused]} if fused else {})
     if placed:
         scope |= {k: schedule[k] for k in ("fixed", "partition") if k in schedule}
-    plan = PricedExecutionPlan(blocks, edges, frozenset(), {}, {frozenset(): (0,) * len(phases)}, wire, resident,
+    first_use = {identity: price for layer in tables.values() for identity, price in layer.items()}
+    plan = PricedExecutionPlan(blocks, edges, frozenset(), first_use, {frozenset(): (0,) * len(phases)}, wire, resident,
                                PlacementRule((0,) * len(resident)), weights, DIRECT_ASCII_STRICT.sha256(scope))
     problem = PactV2Problem(plan, _bind_resource_caps(plan, caps, times[0]), loss_scale, scale)
     validate_problem(problem)

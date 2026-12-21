@@ -94,6 +94,13 @@ def check_atgq_tensors(header, rate, scale_dtype, shape=None):
     return layout
 
 
+def moe_plan_table_bytes(local_experts, roles, global_experts) -> int:
+    """``Atgq1MoePlan`` device tables of one layer and rank: ``48*E*R + 4*E`` plus the ``8*E_global`` map."""
+    _require(all(type(n) is int and n >= 0 for n in (local_experts, roles, global_experts))
+             and roles in (2, 3) and local_experts <= global_experts, "MoE plan table")
+    return 48 * local_experts * roles + 4 * local_experts + 8 * global_experts
+
+
 def required_tokens(scale_dtype) -> frozenset[str]:
     _require(scale_dtype in SCALE_WIRE_DTYPES, f"scale_dtype {scale_dtype!r}")
     return frozenset({"atgq1", "custom_rotation"} | ({"bf16_scales"} if scale_dtype == "bf16" else set()))
@@ -174,3 +181,4 @@ def render_atgq1(trellis, su, sv, rate, *, dtype=None):
              and su.dtype in (torch.float16, torch.bfloat16), "scale tensors")
     w = (c.float() * su.float()[:, None] * sv.float()).t()
     return w if dtype is None else w.to(dtype)
+

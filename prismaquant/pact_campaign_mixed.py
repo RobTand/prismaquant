@@ -3,7 +3,7 @@ from collections import defaultdict
 from dataclasses import asdict, replace
 from fractions import Fraction
 from functools import cache
-from itertools import groupby
+from itertools import groupby, product
 from pathlib import Path
 
 from .activation_operators import family_default_scale_group_k, validate_routed_formats
@@ -17,32 +17,78 @@ from .pact_embedding import (
 from .pact_exact_v2 import exact_column
 from .pact_v2_block import BlockOption, OperatorUse
 from .pact_v2_binder import EXL3_COMPAT_STRICT, pqx_cohorts, validate_pqx_assignment
+from .fused_tuple_pruner import prune_dominated
 from .pact_wire_catalog import stored_bytes
 from .pact_campaign_roles import modeled_roles_digest, role_expert_metadata, role_shape
 
 
-def exl3_block_options(units, costs, *, gated, degree, phase_ms, compat_profile=EXL3_COMPAT_STRICT, must_understand=()):
-    """Intersect exact format names so each group shares the family, rate and mask."""
-    groups, roles = pqx_cohorts(units, gated, compat_profile=compat_profile, must_understand=must_understand)
+def pqx_codec(fmt):
+    """The codec of a PQX leaf format: ``atgq1``, ``rtq1`` (extended legacy), ``mul1`` or a native name."""
+    return "atgq1" if fmt.startswith("ATGQ1_") else "rtq1" if fmt.startswith("EXL3_EXT_") else (
+        "mul1" if fmt.startswith("EXL3_") else fmt.lower())
+
+
+def codec_set(formats):
+    return "+".join(sorted({pqx_codec(f) for f in formats}))
+
+
+def _fused_tuples(members, costs, price):
+    """Whole tuples of a fused group. Within one codec, a member format that another of the same codec dominates
+    is dropped first: the swap keeps the tuple's codec set, so its group residual, and stays exact."""
+    menus = []
+    for member in members:
+        by_codec = defaultdict(list)
+        for fmt in sorted(costs[member]):
+            by_codec[pqx_codec(fmt)].append(fmt)
+        menus.append([f for fmts in by_codec.values() for f in prune_dominated(fmts, lambda f, m=member: price(m, f))])
+    return [dict(zip(members, choice)) for choice in product(*menus)]
+
+
+def exl3_block_options(units, costs, *, gated, degree, phase_ms, compat_profile=EXL3_COMPAT_STRICT, must_understand=(),
+                       fused_groups=()):
+    """Intersect exact format names so each cohort shares the family, rate and mask.
+
+    A fused group lists whole member tuples (E-tuple): isolated member times plus the measured signed residual
+    ``psi_ms`` of the tuple's codec set. A codec set with no measured residual is priced only on capacity phases
+    (latency UNMEASURED). Dominated tuples are removed, which keeps every capped optimum."""
+    fused = {tuple(g["members"]): g.get("psi_ms", {}) for g in fused_groups}
+    policy = dict(compat_profile=compat_profile, must_understand=must_understand)
+    groups, roles = pqx_cohorts(units, gated, fused=tuple(fused), **policy)
     zero = (0,) * degree
+
+    def member_price(member, fmt):
+        wire, resident = validate_pqx_assignment({member: fmt}, units, roles, gated, degree, **policy)
+        times = costs[member][fmt].get("phase_ms", phase_ms)
+        return (Fraction(costs[member][fmt]["b2"]), wire, *resident, *(Fraction(times[p]) for p in sorted(times)))
+
     for members in groups:
+        key = tuple(members)
+        tuples = (_fused_tuples(key, costs, member_price) if key in fused else
+                  [dict.fromkeys(members, fmt) for fmt in sorted(set.intersection(*(set(costs[n]) for n in members)))])
         menu = []
-        for fmt in sorted(set.intersection(*(set(costs[n]) for n in members))):
-            assignment = dict.fromkeys(members, fmt)
-            wire, resident = validate_pqx_assignment(assignment, units, roles, gated, degree,
-                                                      compat_profile=compat_profile, must_understand=must_understand)
-            rows = [costs[n][fmt] for n in members]
+        for assignment in tuples:
+            wire, resident = validate_pqx_assignment(assignment, units, roles, gated, degree, **policy)
+            rows = [costs[n][assignment[n]] for n in members]
             times = [row.get("phase_ms", phase_ms) for row in rows]
             require(times[0] and all(t.keys() == times[0].keys() for t in times), "different EXL3 workload phases")
+            source = "isolated"
+            if key in fused and (psi := fused[key].get(codec_set(assignment.values()))) is not None:
+                require(psi.keys() == times[0].keys(), f"{key}: psi_ms phases differ")
+                times, source = [*times, psi], "measured_whole_tuple"
+            require(key not in fused or source != "isolated" or set(times[0]) == {"capacity"},
+                    f"{key}: no measured psi_ms for {codec_set(assignment.values())}")
             durations = {}
             for p in times[0]:
                 ticks, scale = exact_column(t[p] for t in times)
-                require(min(ticks) >= 0, "negative EXL3 duration")
                 durations[p] = Fraction(sum(ticks), scale)
+                require(durations[p] >= 0 and min(ticks[:len(rows)]) >= 0, "negative EXL3 duration")
             loss = sum(Fraction(row["b2"]) for row in rows)
-            menu.append(asdict(BlockOption(assignment, loss, wire, durations, (), resident, zero, zero)))
+            menu.append(BlockOption(assignment, loss, wire, durations, (), resident, zero, zero, time_source=source))
+        if key in fused:
+            menu = prune_dominated(menu, lambda o: (Fraction(o.loss), o.wire_bytes, *o.resident_bytes,
+                                                    *(Fraction(o.phase_ms[p]) for p in sorted(o.phase_ms))))
         require(menu, f"no common EXL3 rate for {members}")
-        yield menu
+        yield [asdict(o) for o in menu]
 
 
 def campaign_mixed_specs(raw, planned, order):
