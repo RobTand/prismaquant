@@ -216,25 +216,28 @@ def codec_health(weight, w_hat, su, sv, extrema, hess, h, *, b2_raw=None):
     """Range diagnostics of a stored render: the price row ``health`` fields. None enters the DP.
 
     ``extrema`` are the smallest and largest unscaled code values. An entry clips when the source weight lies outside
-    the interval its two scales and the code extrema span (signed scales can reverse the endpoints)."""
+    the interval its two scales and the code extrema span (signed scales can reverse the endpoints). A rotated code
+    (``extrema=None``) has no such interval for one entry, so its clip fields are None."""
     import torch
 
     w, wh, u, v = weight.double(), w_hat.double(), su.double(), sv.double()
-    lo, hi = map(float, extrema)
-    _require(lo < 0 < hi and u.shape == (w.shape[1],) and v.shape == (w.shape[0],), "health inputs")
-    scale = v[:, None] * u[None, :]
-    ends = torch.stack((scale * lo, scale * hi))
-    outside = (w < ends.min(0).values) | (w > ends.max(0).values)
+    _require((extrema is None or extrema[0] < 0 < extrema[1]) and u.shape == (w.shape[1],) and v.shape == (w.shape[0],),
+             "health inputs")
     dw = wh - w
     total = kronecker_loss(dw, hess.double(), h.double())
+    clip_frac = clip_energy_frac = None
+    if extrema is not None:
+        scale = v[:, None] * u[None, :]
+        ends = torch.stack((scale * float(extrema[0]), scale * float(extrema[1])))
+        outside = (w < ends.min(0).values) | (w > ends.max(0).values)
+        clip_frac = float(outside.double().mean())
+        clip_energy_frac = kronecker_loss(dw * outside, hess.double(), h.double()) / total if total else 0.0
     live = torch.cat((u[u != 0], v[v != 0])).abs()
     margin = math.log2(min(float(live.min()) / FP16_NORMAL_MIN, FP16_MAX / float(live.max()))) if live.numel() else None
     extreme = [None if not len(t) else (float(t.min()), float(t.max())) for t in (u[u != 0].abs(), v[v != 0].abs())]
     balance = balance_fp16_scales(*(extreme[0] or (None, None)), *(extreme[1] or (None, None)))
-    return dict(clip_frac=float(outside.double().mean()),
-                clip_energy_frac=kronecker_loss(dw * outside, hess.double(), h.double()) / total if total else 0.0,
-                fp16_margin_log2=margin, bf16_escalation=not balance.feasible,
-                b2_kfac_ratio=None if b2_raw is None or not total else b2_raw / total)
+    return dict(clip_frac=clip_frac, clip_energy_frac=clip_energy_frac, fp16_margin_log2=margin,
+                bf16_escalation=not balance.feasible, b2_kfac_ratio=None if b2_raw is None or not total else b2_raw / total)
 
 
 def _tails(cost, counts):

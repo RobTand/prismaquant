@@ -9,8 +9,9 @@ from unittest.mock import patch
 
 from .digests import DIRECT_ASCII_STRICT as codec
 from .layer_major import LayerMajor, auxiliary_bytes, call_batch, decoder_output
-from .pact_campaign_wire import STAGE1_TILE_ELEMENTS, exl3_wires, native_cell, pqx_format, rank_local_activation, trellis_lane
+from .pact_campaign_wire import STAGE1_TILE_ELEMENTS, _hout_unit, exl3_wires, native_cell, pqx_format, rank_local_activation, trellis_lane
 from .pact_b2_rows import scale_rows
+from .pact_stage1b import base_format, fold_alias, is_fold
 from .pact_embedding import is_raw_embedding_format
 from .pact_campaign_io import shard_suffix, captured_trace, read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, require_trace_pair, trace_digests, write
 
@@ -305,7 +306,7 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
             continue
         groups = {}
         for fmt in dict.fromkeys(menu):
-            spec = spec_for(fmt, structure=structures[name] if structures is not None else None)
+            spec = spec_for(base_format(fmt), structure=structures[name] if structures is not None else None)
             maximum = (_activation_max_abs_lookup(format_activation_maxima(maxima, spec), name)
                        if spec.static_activation_contract else None)
             key = (spec.activation_contract or spec.activation_quantize_dequantize, spec.act_bits,
@@ -1108,6 +1109,16 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None):
     rank_k = {m: plan["rank_shapes"][m][-1] for m in member_structures} if plan.get("tensor_parallel", 1) > 1 else None
     static, quantizers = stage1_quantizers(block_menus, structures)
     fit, fit_mask = stage1_fit_draw(spec, base, device, plan)
+    folders, sigma_fold = {}, spec.get("fold_sigma", "full")
+    if "encoder_capture" in spec:  # Stage 1b (pact_stage1b): fold every stored trellis render on the encoder draw.
+        from .pact_b2_rows import B2Rows
+        from .pact_stage1b import EncoderMetric, Folder
+
+        require(plan.get("lane") == "exl3" and "early_stop_bounds" not in spec and not emb,
+                "Stage 1b folds need a PQX trellis lane, every B2 window and no embedding menu")
+        metric = EncoderMetric(base, spec, partial(_hout_unit, plan), fit)
+        folders = {i: Folder(root, metric, sigma_fold) for i, (root, _) in enumerate(wires)}
+    seq_rows = {}
     token_scope = stage1_token_scope(spec, fit_mask is not None)
     _check_hout_token_scope(spec, base, token_scope)
     logit_mask = completion_logit_mask(fit_mask, fit.shape) if token_scope == "completion" else None
@@ -1206,9 +1217,14 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None):
     def space(i, aliases, names):
         fixed_block = rosters[i][1]["module"] in fixed
         weights = {n: weights_by_shard[i][n] for n in names}
+        rows = B2Rows(len(fit), spec["k_probes"]) if folders else None
         charge = stage1_space(weights, wires[i][1][aliases[0]], cuda=fit.device.type != "cpu", sigma_bytes=sigma,
-                              gpu_unpack=gpu_unpack, graph_bytes=0 if fixed_block else layer_bytes(layer_of[i]))
-        return charge._replace(renders=charge.renders - sum(weights[n].nbytes for n in absent.intersection(weights)))
+                              gpu_unpack=gpu_unpack, graph_bytes=0 if fixed_block else layer_bytes(layer_of[i]),
+                              sequence_rows=rows)
+        # Each fold alias holds a second FP32 render; every alias keeps its own sequence rows.
+        extra = sum(map(is_fold, aliases)) * sum(4 * w.numel() for w in weights.values()) + (len(aliases) - 1) * sum(
+            rows.retained_bytes(w.shape[0]) for w in weights.values()) if rows else 0
+        return charge._replace(renders=charge.renders + extra - sum(weights[n].nbytes for n in absent.intersection(weights)))
 
     def partition(work, device_bytes, cpu_bytes):
         """Split only a refused routed group. Keep each expert's projections and all wire aliases together."""
@@ -1232,6 +1248,8 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None):
     for i, ((sub_spec, block, _, formats), weights) in enumerate(zip(rosters, weights_by_shard, strict=True)):
         root, catalog = wires[i]
         menus = sub_spec.get("unit_formats", dict.fromkeys(weights, formats))
+        if folders:
+            menus = {n: [*m, *(fold_alias(f, sigma_fold) for f in m if trellis_lane(f))] for n, m in menus.items()}
         groups = defaultdict(list)
         for name in weights:
             for group in render_groups(catalog, menus[name], name, root):
@@ -1265,11 +1283,13 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None):
         selected = block_projections(plan, block, names, modules, profile, sparse=True)[0]
         if not absent.isdisjoint(selected):
             skipped = {n: selected.pop(n) for n in names if n in absent}
-            for member, candidates in _unrouted_cells(skipped, aliases, root, catalog, identities[i]).items():
+            kept = [a for a in aliases if not is_fold(a)]  # An absent expert has no render to fold.
+            for member, candidates in _unrouted_cells(skipped, kept, root, catalog, identities[i]).items():
                 cells_by_shard[i][member].update(candidates)
             if not selected:
                 return {}
-        rendered, cells = scored_wires(selected, aliases, root, catalog, plan["source_keys"], identities[i], role_views)
+        rendered, cells = scored_wires(selected, aliases, root, catalog, plan["source_keys"], identities[i], role_views,
+                                       **({"fold": folders[i]} if folders else {}))
         for member, candidates in cells.items():
             cells_by_shard[i][member].update(candidates)
         return rendered
@@ -1370,12 +1390,15 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None):
                              if layer_of[i] == layer and block["module"] not in fixed for member in members}
                     progress(f"layer {layer}: decode {len(wave)} groups of physical wires")
                     for i, aliases, names in wave:
-                        renders.update(decode(i, aliases, names, role_views))
-                        for member in names:
-                            menus[member].extend(aliases)
-                    del role_views
+                        rendered = decode(i, aliases, names, role_views)
+                        renders.update(rendered)
+                        for member in names:  # A fold alias is scored only where its fold exists.
+                            menus[member].extend(a for a in aliases if not is_fold(a) or (member, a) in rendered)
+                    del role_views, rendered  # No reference may outlive the wave's renders.
                     progress(f"layer {layer}: decoded {len(renders)} renders")
+                    rows_at = B2Rows(len(fit), spec["k_probes"]) if folders else None
                     scores, counts = measure_b2(fit, dense_at, renders, menus, maxima, spec["k_probes"], unrouted,
+                                                sequence_rows=rows_at,
                                                 structures=member_structures, windows=windows, rank_k=rank_k, profile=profile,
                                                 batch=call_batch(layer, sweep.count, batch), unscored=unscored,
                                                 early_stop_bounds={k: v for k, v in thresholds.items()
@@ -1385,6 +1408,9 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None):
                     require(counts_at is None or counts_at == counts, "gradient counts differ across Stage 1 waves")
                     counts_at = counts
                     result.update(scores)
+                    if rows_at is not None:  # Both renders of each fold keep their rows for the price row.
+                        seq_rows.update({key: {f: t.cpu() for f, t in row.items() if f in ("b2_seq", "z", "b2_grad_out")}
+                                         for key, row in rows_at.result().items()})
                     del renders
                     release_streamed_anchor_allocator_cache(fit.device)
                 seen.update(counts_at or {})
@@ -1394,7 +1420,7 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None):
     bundled = "shards" in spec
     refs = []
     trace_ref = spec.get("routing_traces")
-    for (sub_spec, block, members, _), cells, (_, cache) in zip(rosters, cells_by_shard, wires, strict=True):
+    for i, ((sub_spec, block, members, _), cells, (_, cache)) in enumerate(zip(rosters, cells_by_shard, wires, strict=True)):
         name, start, end = block["module"], sub_spec["start"], sub_spec["end"]
         directory = output / shard_suffix(sub_spec) if bundled else output
         cost_ref = {}
@@ -1406,6 +1432,15 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None):
                     if fmt in static[name]:
                         row.update(input_scales_sha256=spec["input_scales"]["sha256"],
                                    input_global_scale=input_globals[member])
+            if folders:
+                from safetensors.torch import save
+                from .pact_stage1b import select
+
+                rows = {}
+                for member, candidates in cells.items():
+                    rows |= select(member, candidates, result, seq_rows, folders[i])
+                if rows:
+                    cost_ref["b2_rows"] = write(directory, "b2_rows.safetensors", save(rows))
             if emb and owns_lookup(topology, sub_spec):
                 cells[emb_name] = emb_cells
                 for fmt, records in emb_catalog.items():
@@ -1420,7 +1455,7 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None):
                 **({} if logit_mask is None else {"completion_tokens": int(logit_mask.sum())}),
                 **({} if configured_batch == default_batch else {"sequence_batch": configured_batch}),
                 probe_distribution="rademacher", components=["W", "A", "WA"],
-                **weight_delta_fields(fmt for menu in cells.values() for fmt in menu))
+                **weight_delta_fields(fmt for menu in cells.values() for fmt in menu), **cost_ref)
             cost_ref["sensitivity"] = write(directory, "sensitivity.json", codec.encoded(cost))
         manifest = dict(block=name, start=start, end=end, inputs=sub_spec, **observation,
             hessian_sha256=spec["hessian_reference"]["sha256"], **cost_ref,

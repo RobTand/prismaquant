@@ -26,6 +26,7 @@ from .pact_campaign_plan import (
 )
 from .pact_wire_catalog import allowed_producers, check_origin, check_wire_origins, physical_identity, physical_wire_copies, producer_ref
 from .pact_campaign_io import WIRE_PLACEMENT, catalog_roles, expected_wire_producer, require_wire_producer_receipt, publish_wire, qualified_image, require_worker_host, role_digest, wire_roles
+from .pact_stage1b import base_format, is_fold
 
 
 def shard_roster(plan, topo, spec, *, blocks=None):
@@ -1194,9 +1195,9 @@ def render_groups(catalog, formats, name, root):
         if pqx_format(fmt) and not trellis_lane(fmt):  # A native PQX leaf renders alone, with no producer file.
             groups[fmt, "native"].append((fmt, []))
             continue
-        if trellis_lane(fmt):
-            record = catalog[fmt][name]
-            groups[fmt, _exl3_wire_key(name, fmt, record)].append((fmt, [record]))
+        if trellis_lane(base := base_format(fmt)):  # A Stage 1b fold alias decodes with its encoder wire.
+            record = catalog[base][name]
+            groups[base, _exl3_wire_key(name, base, record)].append((fmt, [record]))
             continue
         parts = catalog_roles(catalog, fmt, name)
         files = tuple(_role_file(root, p) for p in parts)
@@ -1229,13 +1230,18 @@ def _exl3_wire_key(name, fmt, record, *, compat_profile=None, must_understand=()
     return key
 
 
-def exl3_wires(weights, formats, root, catalog, *, backend=None, header_only=False, plan=None):
+def exl3_wires(weights, formats, root, catalog, *, backend=None, header_only=False, plan=None, fold=None):
+    """Read and render each trellis cell. A Stage 1b alias (``pact_stage1b.fold_alias``) renders the entry that
+    ``fold`` publishes from the encoder render, or nothing when that fold does not exist."""
     policy = _exl3_wire_policy(plan) if plan is not None else {}
     pool = Exl3Reader(root)
     renders, cells = {}, defaultdict(dict)
+    require(fold is not None or not any(map(is_fold, formats)), "a fold alias needs a Stage 1b folder")
+    formats = sorted(formats, key=is_fold)  # Each encoder render precedes its fold.
 
     def read(pair):
-        name, fmt = pair
+        name, alias = pair
+        fmt = base_format(alias)
         record = catalog[fmt][name]
         key = _exl3_wire_key(name, fmt, record, **policy)
         desc = None if key.quant_format == ATGQ_FORMAT else key.descriptor
@@ -1252,18 +1258,27 @@ def exl3_wires(weights, formats, root, catalog, *, backend=None, header_only=Fal
             raise FileNotFoundError(key.path)
         pin, tensors = (entry, None) if header_only else entry[:2]
         cell = dict(shape=shape, cache_path=key.path, cache_size=pin["size"], wire_sha256=record.get("sha256"))
-        return name, fmt, cell, tensors, key.exl3_version, desc
+        return name, alias, cell, tensors, key, desc
+
+    def render(name, fmt, key, tensors, desc):
+        if desc is None:
+            return render_atgq(weights[name], fmt, qname=name, levers=dict(atgq_tensors=tensors))
+        return render_exl3(weights[name], fmt, qname=name, levers=dict(
+            exl3_tensors=tensors, exl3_backend=backend, exl3_version=key.exl3_version, exl3_descriptor=desc))
 
     pairs = ((n, f) for n in weights for f in formats)
     with closing(_prefetch_chunks(pairs, read, "cpu")) as entries:
-        for name, fmt, cell, tensors, version, desc in entries:
-            cells[name][fmt] = cell
-            if not header_only and desc is None:
-                renders[name, fmt] = render_atgq(weights[name], fmt, qname=name, levers=dict(atgq_tensors=tensors))
-            elif not header_only:
-                renders[name, fmt] = render_exl3(weights[name], fmt, qname=name,
-                                                  levers=dict(exl3_tensors=tensors, exl3_backend=backend,
-                                                              exl3_version=version, exl3_descriptor=desc))
+        for name, alias, cell, tensors, key, desc in entries:
+            fmt = base_format(alias)
+            if header_only:
+                cells[name][alias] = cell
+            elif alias == fmt:
+                cells[name][fmt], renders[name, fmt] = cell, render(name, fmt, key, tensors, desc)
+            elif folded := fold(name, fmt, weights[name], key, tensors, renders[name, fmt]):
+                fold_key, fold_tensors = folded
+                renders[name, alias] = render(name, fmt, fold_key, fold_tensors, desc)
+                cells[name][alias] = dict(cell, cache_path=fold_key.path, cache_size=fold.records[name, fmt]["fold"]["size"],
+                                          wire_sha256=fold.records[name, fmt]["fold"]["sha256"])
             del tensors
     return renders, cells
 
@@ -1288,14 +1303,16 @@ def native_renders(weights, formats):
     return renders, cells
 
 
-def scored_wires(weights, formats, root, catalog, source_keys, identities, role_views=None, *, exl3_backend=None):
+def scored_wires(weights, formats, root, catalog, source_keys, identities, role_views=None, *, exl3_backend=None,
+                 fold=None):
     """Read and decode each verified role once in the current wave, in first-use order.
 
-    A PQX menu (trellis and native names only) never reaches the Tessera reader."""
-    if all(map(pqx_format, formats)):
-        trellis = [f for f in formats if trellis_lane(f)]
-        renders, cells = exl3_wires(weights, trellis, root, catalog, backend=exl3_backend) if trellis else ({}, {})
-        native, native_cells = native_renders(weights, [f for f in formats if not trellis_lane(f)])
+    A PQX menu (trellis names, their Stage 1b fold aliases and native names) never reaches the Tessera reader."""
+    if all(pqx_format(base_format(f)) for f in formats):
+        trellis = [f for f in formats if trellis_lane(base_format(f))]
+        renders, cells = (exl3_wires(weights, trellis, root, catalog, backend=exl3_backend, fold=fold)
+                          if trellis else ({}, {}))
+        native, native_cells = native_renders(weights, [f for f in formats if not trellis_lane(base_format(f))])
         merged = defaultdict(dict)
         for source in (cells, native_cells):
             for name, row in source.items():
