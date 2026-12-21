@@ -35797,8 +35797,13 @@ encoder render) and records `render`, the winning `cache_key` and
 draw digests. The signed rows of both renders go to `b2_rows.safetensors`.
 `allocation_from_prices` carries the winning key to the export. A null metric
 or a legacy scale-dtype escalation writes no fold. Early stopping and an
-embedding menu are refused in a fold run. The components are tested in the
-order `_stage1` calls them, not through a complete EXL3-lane Stage 1 fixture.
+embedding menu are refused in a fold run. An encoder entry must carry the token
+digest of the encoder draw as its `cal_id`. Open: no complete EXL3-lane Stage 1
+fixture runs this branch (the components are tested in the order `_stage1`
+calls them); `heldout_recovery` has no production caller; the legacy
+mul1/RTQ1 fold is not executed on CPU; and no test joins a Stage 1b shard and
+prices it. The PQX contract tests import `vllm_pqx`, which is not a declared
+hermetic input.
 
 **Stage 1a ATGQ1 encoder (ATGQ step 5).** `prismaquant/atgq_encode.py:1` runs the
 frozen ATGQ1 encoder contract around the `pqx_ext.encode` search and packer
