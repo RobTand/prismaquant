@@ -13,12 +13,19 @@ from dataclasses import asdict
 from prismaquant import atgq_spec, pact_campaign_hessian, pact_campaign_probe  # noqa: F401  import without Tessera
 from prismaquant.exl3_cache import Exl3Cache
 from prismaquant.exl3_pool import CacheKey
-from prismaquant.pact_campaign_plan import format_entry
+from prismaquant.pact_campaign_plan import _exl3_format_entry, format_entry
 from prismaquant.pact_campaign_probe import measure_b2, stage1_quantizers
 from prismaquant.pact_campaign_wire import render_groups, scored_wires
 
 menu = ["ATGQ1_KA4_M0000", "BF16", "FP8_E4M3", "NVFP4"]
-assert [format_entry(f)["q256"] for f in menu] == [1024, 4096, 2048, 1024]
+assert [_exl3_format_entry(f)["q256"] for f in menu] == [1024, 4096, 2048, 1024]  # The PQX plan's entries.
+for native in menu[1:]:  # Outside the PQX plan a native name is no trellis or Tessera format.
+    try:
+        format_entry(native)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(native)
 weight = torch.randn(32, 64, generator=torch.Generator().manual_seed(3)).bfloat16()
 key = CacheKey("p", 4, "atgq1_cubic", "src", "cal", "enc", 0.025, 19021, "refit_p2", "ieee_fp32", quant_format="atgq1")
 tensors = {"ext.trellis": torch.randint(-2**15, 2**15, (4, 2, 64), dtype=torch.int16),

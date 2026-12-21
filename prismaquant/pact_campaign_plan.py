@@ -60,10 +60,10 @@ def _exl3_format_entry(fmt, **policy):
 
 
 def format_entry(fmt):
-    from .atgq_lane import pqx_format
+    from .atgq_lane import trellis_lane
 
     fmt = candidate_format(fmt)
-    if pqx_format(fmt):
+    if trellis_lane(fmt) is not None:  # A native PQX leaf is an entry of the PQX plan only (_exl3_format_entry).
         return _exl3_format_entry(fmt)
     family, _, rung = format_lane(fmt)
     from .tessera_formats import get_tessera_family
