@@ -13,7 +13,7 @@ from .wire_producer_contract import PRODUCER_IMAGE_ENV, TESSERA_PRODUCER_TARGET,
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex, is_sha256hex
 from .io_engine import ENGINE, ordered_io_windows
 from .exl3_backend import validate_exl3_decoder
-from .atgq_lane import render_production as render_atgq, trellis_lane
+from .atgq_lane import pqx_format, render_production as render_atgq, trellis_lane
 from .atgq_spec import QUANT_FORMAT as ATGQ_FORMAT, atgq_linear_bytes, format_atgq_name, is_atgq_format_name
 from .exl3_lane import descriptor_for_format, render_production as render_exl3
 from .exl3_pool import CacheKey, Exl3Reader
@@ -1191,6 +1191,9 @@ def render_groups(catalog, formats, name, root):
     """Formats that read the same ordered files can share one native projection."""
     groups = defaultdict(list)
     for fmt in formats:
+        if pqx_format(fmt) and not trellis_lane(fmt):  # A native PQX leaf renders alone, with no producer file.
+            groups[fmt, "native"].append((fmt, []))
+            continue
         if trellis_lane(fmt):
             record = catalog[fmt][name]
             groups[fmt, _exl3_wire_key(name, fmt, record)].append((fmt, [record]))
@@ -1265,10 +1268,39 @@ def exl3_wires(weights, formats, root, catalog, *, backend=None, header_only=Fal
     return renders, cells
 
 
+def native_cell(weight):
+    return dict(shape=list(weight.shape), render="stock_quantizer")
+
+
+def native_renders(weights, formats):
+    """PQX native leaves (``BF16``, ``FP8_E4M3``, ``NVFP4``) render through their stock quantizer in the source dtype.
+
+    No producer wire exists for them in Stage 1; Stage 3 encodes the same quantizer's bytes."""
+    from .format_registry import get_format
+
+    renders, cells = {}, defaultdict(dict)
+    for name, weight in weights.items():
+        for fmt in formats:
+            spec = get_format(fmt)
+            renders[name, fmt] = weight.detach().clone() if fmt == "BF16" else spec.quantize_dequantize(
+                weight.detach()).to(weight.dtype)
+            cells[name][fmt] = native_cell(weight)
+    return renders, cells
+
+
 def scored_wires(weights, formats, root, catalog, source_keys, identities, role_views=None, *, exl3_backend=None):
-    """Read and decode each verified role once in the current wave, in first-use order."""
-    if all(map(trellis_lane, formats)):
-        return exl3_wires(weights, formats, root, catalog, backend=exl3_backend)
+    """Read and decode each verified role once in the current wave, in first-use order.
+
+    A PQX menu (trellis and native names only) never reaches the Tessera reader."""
+    if all(map(pqx_format, formats)):
+        trellis = [f for f in formats if trellis_lane(f)]
+        renders, cells = exl3_wires(weights, trellis, root, catalog, backend=exl3_backend) if trellis else ({}, {})
+        native, native_cells = native_renders(weights, [f for f in formats if not trellis_lane(f)])
+        merged = defaultdict(dict)
+        for source in (cells, native_cells):
+            for name, row in source.items():
+                merged[name] |= row
+        return renders | native, merged
     import torch
     from tessera.tensor_digest import tensor_identity
     from .io_engine import FixedBudget, ReadEntry, read_stream

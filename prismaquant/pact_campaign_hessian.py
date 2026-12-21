@@ -25,10 +25,6 @@ import numpy as np
 import torch
 from torch.nn.modules import module as nn_module
 from safetensors import safe_open
-from tessera.checkpoint_identity import SourceSnapshot
-from tessera.errors import GrammarError
-from tessera.hessian_capture import LOAD_SCHEMA, MAX_METADATA_BYTES
-from tessera.tensor_digest import tensor_identity
 
 from . import grouped_experts, tessera_calibration_cache as cache
 from .activation_cache_io import SerializedEntryDigest, bounded_cpu_float32_isfinite, release_activation_cache_file_pages, write_activation_cache_entry
@@ -1193,6 +1189,7 @@ def _fit_alignment(*, worker=False):
 
 
 def _write_fit_groups(output, groups, require_clone=False):
+    from tessera.tensor_digest import tensor_identity  # The fit reference grammar binds Tessera's identity recipe.
     records = []
     while groups:
         keys, count, (hessian, inputs, maximum) = groups.pop()
@@ -1346,6 +1343,9 @@ def _routed_coverage(stacks, members, keys, counts):
 
 def _publish_fit_reference(output, final_output, *, spec, calibration, counts, identities, census, manifest, max_file,
                            coverage, hout=None):
+    from tessera.errors import GrammarError
+    from tessera.hessian_capture import LOAD_SCHEMA, MAX_METADATA_BYTES
+
     output = output.resolve()
     meta = {name: torch.empty(item["shape"], dtype=torch.float32, device="meta") for name, item in identities.items()}
     policy = dict(schema=LOAD_SCHEMA, max_metadata_bytes=MAX_METADATA_BYTES, max_file_bytes=max_file,
@@ -1380,6 +1380,8 @@ def _publish_fit_reference(output, final_output, *, spec, calibration, counts, i
 
 
 def _fit_inputs(plan, spec, base, device):
+    from tessera.checkpoint_identity import SourceSnapshot
+
     measured_environment(plan, spec, "capture", capture_only=True)
     width, max_rows = spec.get("layers_per_pass", 2), spec.get("max_act_rows", 1)
     require(all(type(v) is int and v > 0 for v in (width, max_rows)), "invalid layers_per_pass or max_act_rows")

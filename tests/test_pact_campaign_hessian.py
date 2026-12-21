@@ -13,6 +13,8 @@ from safetensors import safe_open
 import pytest
 import torch
 from safetensors.torch import save
+from tessera.errors import GrammarError  # The capture module imports Tessera names lazily (R1 P1-02).
+from tessera.tensor_digest import tensor_identity
 
 from prismaquant import memory_management, pact_campaign, pact_campaign_hessian as stage
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
@@ -1882,7 +1884,7 @@ def test_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monke
         raw = bytearray(path.read_bytes())
         raw[torch._C.PyTorchFileReader(str(path)).get_record_offset("data/0") + 8192] ^= 1
         path.write_bytes(raw)
-        with open_hessian_reference(mtp_ref_path) as owner, pytest.raises(stage.GrammarError, match="differs from its commitment"):
+        with open_hessian_reference(mtp_ref_path) as owner, pytest.raises(GrammarError, match="differs from its commitment"):
             owner[key]
 
 
@@ -2396,7 +2398,7 @@ def test_capture_hout_diags_and_open_exact_wire_source(tmp_path, monkeypatch):
         # T#2909 passes **settings to the ActivationSource constructor.
         class Producer:
             def hout_identity(self, name):
-                return stage.tensor_identity(self.hout_diags[name])
+                return tensor_identity(self.hout_diags[name])
 
             @classmethod
             def from_capture(cls, path, *, canonical_capture, hout_diags=None):
@@ -2407,7 +2409,7 @@ def test_capture_hout_diags_and_open_exact_wire_source(tmp_path, monkeypatch):
                 return source
         monkeypatch.setattr(export, "ActivationSource", Producer)
     with _wire_activation(plan, spec, tmp_path) as source:
-        assert source.hout_identity("lm_head") == stage.tensor_identity(weights["lm_head"])
+        assert source.hout_identity("lm_head") == tensor_identity(weights["lm_head"])
     for wrong in ({"hout_diags": dict(spec["hout_diags"], sha256="0"*64)},
                   {"hout_diags": write(tmp_path, "wrong.safetensors", save({"lm_head": weights["lm_head"]}))}):
         with pytest.raises(ValueError, match="SHA-256|differ from the Hessian"):
@@ -2433,7 +2435,7 @@ def test_weighted_slice_requires_producer_to_attest_the_selected_rows():
         def hout_identity(self, key, *, row_slice=None, parent_rows=None):
             assert parent_rows == len(parent) and key == "layer.qkv"
             off, n = row_slice
-            return stage.tensor_identity(parent[off:off+n])
+            return tensor_identity(parent[off:off+n])
 
         for_unit = hout_identity
 
@@ -2486,7 +2488,7 @@ def test_stage1_wires_verify_output_weight_of_each_dense_slice(tmp_path):
     def shard(label, second):
         roles = [dict(blob_bytes=1, blob_sha256="a"*64, source_wire_sha256="a"*64,
                       identity=dict(dense_slice=dict(row_offset=i, source_rows=2),
-                                    calibration=dict(hout_diag=stage.tensor_identity(vector))))
+                                    calibration=dict(hout_diag=tensor_identity(vector))))
                  for i, vector in ((0, parent[:2]), (2, second))]
         return write(tmp_path, label, codec.encoded(dict(inputs=spec, catalog={"fmt": {"qkv": roles}})))
     good = dict(spec, wire_shard=shard("good", parent[2:]))

@@ -41,7 +41,11 @@ from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256h
 def _exl3_format_entry(fmt, **policy):
     from . import atgq_spec, exl3_lane
     from .atgq_lane import trellis_lane
+    from .exl3_spec import NATIVE_LEAF_FORMATS
 
+    if fmt in NATIVE_LEAF_FORMATS:  # A native PQX leaf: rendered by its stock quantizer, priced by its wire shapes.
+        bits = {"BF16": 16, "FP8_E4M3": 8, "NVFP4": 4}[fmt]
+        return dict(grid="native", q256=256 * bits, quant_format=fmt.lower())
     family, _, rung = (trellis_lane(fmt) or exl3_lane).format_lane(fmt)
     if family == atgq_spec.FAMILY:
         require(policy.get("compat_profile", "extended") == "extended", f"{fmt} requires the extended profile")
@@ -56,10 +60,10 @@ def _exl3_format_entry(fmt, **policy):
 
 
 def format_entry(fmt):
-    from .atgq_lane import trellis_lane
+    from .atgq_lane import pqx_format
 
     fmt = candidate_format(fmt)
-    if trellis_lane(fmt) is not None:
+    if pqx_format(fmt):
         return _exl3_format_entry(fmt)
     family, _, rung = format_lane(fmt)
     from .tessera_formats import get_tessera_family

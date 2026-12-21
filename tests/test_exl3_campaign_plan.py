@@ -189,7 +189,7 @@ def test_dsv4_integer_attention(tmp_path):
     (dict(q_half_bits="false"), "invalid q_half_bits"),
     (dict(candidate_formats=dict(dense=[K2], embedding=["mcw1"])), "unsupported EXL3 menu"),
     (dict(candidate_formats=dict(dense=[K2, K2])), "empty, invalid or duplicate EXL3 candidates"),
-    (dict(candidate_formats=dict(dense=["BF16"])), "invalid EXL3 format 'BF16'"),
+    (dict(candidate_formats=dict(dense=["MXFP4"])), "invalid EXL3 format 'MXFP4'"),
     (dict(candidate_formats={"dense": [K2], GATE: [K3]}), "unsupported EXL3 menu"),
     *((dict(candidate_formats=dict(dense=[f"EXL3_K{k}P5"])), rf"invalid EXL3 rate {k}\.5") for k in (4, 5, 6)),
 ])

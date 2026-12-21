@@ -14,6 +14,13 @@ def trellis_lane(fmt):
     return sys.modules[__name__] if is_atgq_format_name(fmt) else None
 
 
+def pqx_format(fmt):
+    """True for every format of the PQX lane: a trellis name or a native leaf (``BF16``, ``FP8_E4M3``, ``NVFP4``)."""
+    from .exl3_spec import NATIVE_LEAF_FORMATS
+
+    return trellis_lane(fmt) is not None or fmt in NATIVE_LEAF_FORMATS
+
+
 def _parse_rung(fmt):
     return FAMILY, 16 * atgq_rate(parse_atgq_format_name(fmt)).words
 
