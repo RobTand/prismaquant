@@ -2,7 +2,7 @@
 from collections import defaultdict
 from dataclasses import asdict, replace
 from fractions import Fraction
-from math import isfinite, prod
+from math import isclose, isfinite, prod
 
 from .commingling_receipt import load_commingling_penalties
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, is_sha256hex
@@ -236,6 +236,189 @@ def allowed_decoder_rates(allowed_formats, family, contract):
             for owner, activation, rate in [format_lane(f)] if (owner, activation) == (family, contract)}
 
 
+_ZERO_VISIT_PRIOR_SOURCE = "layer_median_sensitivity"
+_ZERO_VISIT_PRIOR_KEYS = frozenset({
+    "visit_count", "routing_mass", "prior_beta", "prior_source", "zero_visit", "raw_b2",
+})
+
+
+def _validate_row_zero_visit_prior(name, fmt, row, expected_beta):
+    if "zero_visit_prior" not in row:
+        return None
+    require(fmt != "BF16", f"{name}/{fmt}: BF16 rows must not carry zero_visit_prior")
+    prior = row["zero_visit_prior"]
+    require(isinstance(prior, dict) and set(prior.keys()) == _ZERO_VISIT_PRIOR_KEYS,
+            f"{name}/{fmt}: invalid zero_visit_prior provenance keys")
+    vc = prior["visit_count"]
+    rm = prior["routing_mass"]
+    beta = prior["prior_beta"]
+    src = prior["prior_source"]
+    zv = prior["zero_visit"]
+    raw_b2 = prior["raw_b2"]
+    require(type(zv) is bool, f"{name}/{fmt}: zero_visit_prior.zero_visit must be a bool")
+    require(type(rm) in (int, float) and isfinite(rm) and rm >= 0.0,
+            f"{name}/{fmt}: zero_visit_prior.routing_mass must be finite and nonnegative")
+    require(type(raw_b2) in (int, float) and isfinite(raw_b2) and raw_b2 >= 0.0,
+            f"{name}/{fmt}: zero_visit_prior.raw_b2 must be finite and nonnegative")
+    require(type(beta) in (int, float) and isfinite(beta) and isclose(float(beta), expected_beta, rel_tol=0.0, abs_tol=1e-12),
+            f"{name}/{fmt}: zero_visit_prior.prior_beta ({beta}) differs from spec prior_beta ({expected_beta})")
+    require(src == _ZERO_VISIT_PRIOR_SOURCE,
+            f"{name}/{fmt}: zero_visit_prior.prior_source must be {_ZERO_VISIT_PRIOR_SOURCE!r}")
+    if zv:
+        require(type(vc) is int and vc == 0, f"{name}/{fmt}: zero_visit_prior.visit_count must be 0 when zero_visit is True")
+        require(float(rm) == 0.0, f"{name}/{fmt}: zero_visit_prior.routing_mass must be 0.0 when zero_visit is True")
+        require(float(raw_b2) == 0.0, f"{name}/{fmt}: zero_visit_prior.raw_b2 must be 0.0 when zero_visit is True")
+        require(row["b2"] > 0.0, f"{name}/{fmt}: priored zero-visit expert cannot keep b2 == 0")
+    else:
+        require(vc is None or (type(vc) is int and vc > 0),
+                f"{name}/{fmt}: zero_visit_prior.visit_count must be None or a positive int when zero_visit is False")
+        require(float(rm) > 0.0, f"{name}/{fmt}: zero_visit_prior.routing_mass must be positive when zero_visit is False")
+    return prior
+
+
+def _apply_pqx_zero_visit_prior(units, costs, visits, routing_mass, unrouted, spec):
+    """Apply the ``pact_routed_tiered_dp`` ``beta = 0.15`` uniform + layer-median prior to zero-visit MoE experts.
+
+    Refuses unpriored zero prices across all quantized rates on any ``routed_moe`` unit unless visit count and
+    prior provenance are recorded, preserves full layer cohort ``routing_mass`` and expert count ``E`` across mixed
+    menus, and reconstructs every cohort in a single pass from raw observations so pre-priored rows are verified
+    without double-application.
+    """
+    from .exl3_spec import resolve_moe_expert_role
+    from .pact_routed_tiered_dp import DEFAULT_PRIOR_BETA, apply_zero_visit_prior
+
+    prior_beta = spec.get("zero_visit_prior_beta", DEFAULT_PRIOR_BETA)
+    require(type(prior_beta) in (int, float) and isfinite(prior_beta) and 0.0 < prior_beta < 1.0,
+            "zero_visit_prior_beta must lie in (0, 1)")
+    prior_beta = float(prior_beta)
+
+    cohorts = defaultdict(list)
+    needs_prior = set()
+    pre_priored_units = {}
+    for name, unit in units.items():
+        if unit.get("structure") != "routed_moe":
+            continue
+        quant_fmts = [f for f in costs[name] if f != "BF16"]
+        row_priors = {f: _validate_row_zero_visit_prior(name, f, costs[name][f], prior_beta) for f in costs[name]}
+        has_any_prior = any(v is not None for v in row_priors.values())
+        pre_priored = bool(quant_fmts) and all(row_priors[f] is not None for f in quant_fmts)
+        require(not has_any_prior or pre_priored, f"{name}: partial zero_visit_prior provenance across formats")
+
+        visit = visits.get(name)
+        mass = routing_mass.get(name)
+        if visit is not None and mass is not None:
+            require((visit == 0) == (mass == 0.0),
+                    f"{name}: inconsistent sequences_with_gradient={visit} and routing_mass={mass}")
+        if name in unrouted:
+            require(visit in (None, 0) and mass in (None, 0.0),
+                    f"{name}: unrouted expert cannot have positive visits or routing_mass")
+            visit = 0
+        is_zero_visit = (visit == 0) or (mass == 0.0)
+        all_zero_b2 = bool(quant_fmts) and all(costs[name][f]["b2"] == 0 for f in quant_fmts)
+
+        if pre_priored:
+            first = row_priors[quant_fmts[0]]
+            vc = first["visit_count"]
+            rm = float(first["routing_mass"])
+            zv = first["zero_visit"]
+            require(all(row_priors[f]["visit_count"] == vc
+                        and isclose(float(row_priors[f]["routing_mass"]), rm, rel_tol=1e-9, abs_tol=1e-12)
+                        and row_priors[f]["zero_visit"] is zv for f in quant_fmts),
+                    f"{name}: conflicting zero_visit_prior metadata across formats")
+            require(visit is None or vc == visit,
+                    f"{name}: sequences_with_gradient disagrees with zero_visit_prior.visit_count")
+            require(mass is None or isclose(float(mass), rm, rel_tol=1e-9, abs_tol=1e-12),
+                    f"{name}: routing_mass disagrees with zero_visit_prior.routing_mass")
+            require((visit is None or (visit == 0) == zv) and (mass is None or (mass == 0.0) == zv)
+                    and ((name not in unrouted) or zv),
+                    f"{name}: zero_visit_prior.zero_visit disagrees with observed visit/mass evidence")
+            pre_priored_units[name] = dict(visit_count=vc, routing_mass=rm, prior_beta=prior_beta,
+                                           prior_source=_ZERO_VISIT_PRIOR_SOURCE, prior_applied=True,
+                                           zero_visit=zv)
+        elif is_zero_visit:
+            require(all_zero_b2, f"{name}: zero-visit routed MoE expert has nonzero raw B2 without prior provenance")
+            needs_prior.add(name)
+        elif all_zero_b2:
+            require(visit is not None and visit > 0,
+                    f"{name}: unpriored zero B2 across all rates for routed MoE expert without visit count or prior provenance")
+
+        role = resolve_moe_expert_role(name, unit)
+        require(role is not None, f"{name}: routed_moe unit cannot resolve MoE expert role")
+        stack, expert_id, proj = role
+        cohorts[stack, proj].append((expert_id, name))
+
+    if not needs_prior and not pre_priored_units:
+        return None
+
+    provenance_units = {}
+    for (stack, proj), entries in sorted(cohorts.items()):
+        members = [name for _, name in sorted(entries)]
+        zero_members = [m for m in members if m in needs_prior]
+        pre_members = [m for m in members if m in pre_priored_units]
+        if not zero_members and not pre_members:
+            continue
+        require(len(members) >= 2,
+                f"{stack}.{proj}: cannot derive zero-visit prior for a single-expert cohort ({(zero_members or pre_members)[0]})")
+
+        use_mass = all(m in routing_mass or m in pre_priored_units for m in members)
+        if not use_mass:
+            require(all(m in visits or m in unrouted for m in members),
+                    f"{stack}.{proj}: missing visit counts for routed MoE siblings needed by zero-visit prior")
+        mass_vec = [
+            (float(routing_mass[m]) if m in routing_mass else float(pre_priored_units[m]["routing_mass"]))
+            if use_mass else float(0 if m in unrouted else visits[m])
+            for m in members
+        ]
+        require(any(v > 0.0 for v in mass_vec),
+                f"{stack}.{proj}: all routed MoE experts have zero visits; cannot derive layer median sensitivity prior")
+
+        quant_by_member = {m: {f for f in costs[m] if f != "BF16"} for m in members}
+        target_fmts = sorted({f for m in (zero_members + pre_members) for f in quant_by_member[m]})
+        require(bool(target_fmts), f"{stack}.{proj}: zero-visit routed MoE expert has no quantized formats to price")
+
+        avail_mask = [[fmt in costs[m] for fmt in target_fmts] for m in members]
+        raw_matrix = [
+            [
+                (float(costs[m][fmt]["zero_visit_prior"]["raw_b2"]) if m in pre_priored_units
+                 else float(costs[m][fmt]["b2"]))
+                if fmt in costs[m] else 0.0
+                for fmt in target_fmts
+            ]
+            for m in members
+        ]
+        _, _, _, _, planned = apply_zero_visit_prior(
+            mass_vec, raw_matrix, prior_beta=prior_beta, available_mask=avail_mask,
+        )
+
+        for idx, m in enumerate(members):
+            is_zero = mass_vec[idx] == 0.0
+            vc = (pre_priored_units[m]["visit_count"] if m in pre_priored_units
+                  else (0 if m in unrouted else int(visits[m]) if m in visits else (0 if is_zero else None)))
+            touched = False
+            for j, fmt in enumerate(target_fmts):
+                if not avail_mask[idx][j]:
+                    continue
+                touched = True
+                adj = float(planned[idx, j])
+                if is_zero:
+                    require(adj > 0.0,
+                            f"{m}/{fmt}: cannot derive nonzero zero-visit prior when active cohort siblings have zero B2")
+                if m in pre_priored_units:
+                    require(isclose(float(costs[m][fmt]["b2"]), adj, rel_tol=1e-9, abs_tol=1e-12),
+                            f"{m}/{fmt}: pre-priored b2 ({costs[m][fmt]['b2']}) disagrees with single-pass zero-visit prior ({adj})")
+                else:
+                    prior_rec = dict(visit_count=vc, routing_mass=mass_vec[idx], prior_beta=prior_beta,
+                                     prior_source=_ZERO_VISIT_PRIOR_SOURCE, zero_visit=is_zero,
+                                     raw_b2=raw_matrix[idx][j])
+                    costs[m][fmt] = dict(costs[m][fmt], b2=adj, zero_visit_prior=prior_rec)
+            if touched:
+                provenance_units[m] = dict(visit_count=vc, routing_mass=mass_vec[idx], prior_beta=prior_beta,
+                                           prior_source=_ZERO_VISIT_PRIOR_SOURCE, prior_applied=True,
+                                           zero_visit=is_zero)
+
+    return dict(beta=prior_beta, source=_ZERO_VISIT_PRIOR_SOURCE, units=provenance_units)
+
+
 def assemble_exl3_prices(spec, base, output):
     """The PQX lane: EXL3 (mul1/RTQ1), UTQ1, native FP8/NVFP4 and BF16 rows, all priced by measured B2."""
     from .utq_spec import is_utq_format_name, parse_utq_format_name
@@ -247,6 +430,7 @@ def assemble_exl3_prices(spec, base, output):
     compat_profile, must_understand, max_buckets, _ = exl3_schedule_policy(spec)
     tokens = frozenset(must_understand)
     units, costs, protocol, contracts = spec["units"], {}, None, {}
+    visits, routing_mass, unrouted = {}, {}, set()
     for ref in spec["sensitivity"]:
         doc = read_pin(base, ref)
         scope = doc.get("token_scope", "all")
@@ -258,8 +442,27 @@ def assemble_exl3_prices(spec, base, output):
             require_one_weight_delta(contracts, doc, "different EXL3 B2 draw or token_scope")
         require(protocol in (None, draw), "different EXL3 B2 draw or token_scope")
         protocol = draw
+        doc_visits = doc.get("sequences_with_gradient")
+        if doc_visits is not None:
+            require(isinstance(doc_visits, dict), "invalid sequences_with_gradient")
+        doc_mass = doc.get("routing_mass")
+        if doc_mass is not None:
+            require(isinstance(doc_mass, dict), "invalid routing_mass")
+        doc_unrouted = doc.get("unrouted_units")
+        if doc_unrouted is not None:
+            require(isinstance(doc_unrouted, list) and all(isinstance(n, str) for n in doc_unrouted),
+                    "invalid unrouted_units")
+            unrouted.update(doc_unrouted)
         for name, menu in doc["per_unit"].items():
             require(name in units and name not in costs, f"unknown or duplicate B2 unit {name}")
+            if doc_visits is not None and name in doc_visits:
+                v = doc_visits[name]
+                require(type(v) is int and v >= 0, f"invalid sequences_with_gradient at {name}")
+                visits[name] = v
+            if doc_mass is not None and name in doc_mass:
+                m = doc_mass[name]
+                require(type(m) in (int, float) and isfinite(m) and m >= 0, f"invalid routing_mass at {name}")
+                routing_mass[name] = float(m)
             unit = units[name]
             half = unit_allows_half_bits(unit, name)
             shape = [unit["out_features"], unit["in_features"]]
@@ -275,6 +478,7 @@ def assemble_exl3_prices(spec, base, output):
                 if half or type(rate) is not float:
                     costs[name][fmt] = row
     require(costs.keys() == units.keys() and costs, "incomplete EXL3 B2 unit roster")
+    zero_visit_prior = _apply_pqx_zero_visit_prior(units, costs, visits, routing_mass, unrouted, spec)
     fixed = {k: spec[k] for k in ("fixed_wire", "fixed_resident", "embedding", "ngram", "tables", "unified_memory") if k in spec}
     wire, resident = exl3_fixed_bytes(fixed)
     gated = spec.get("gated", True)
@@ -290,6 +494,8 @@ def assemble_exl3_prices(spec, base, output):
         exl3_check_partition(part["partition"], units, len(resident))
     schedule = dict(lane="exl3", byte_scope=EXL3_BYTE_SCOPE, units=units, gated=gated, blocks=list(blocks),
                     fixed=fixed, fixed_wire=wire, fixed_resident=resident, token_scope=protocol[0], **part)
+    if zero_visit_prior is not None:
+        schedule["zero_visit_prior"] = zero_visit_prior
     if compat_profile != EXL3_COMPAT_STRICT or must_understand:
         schedule.update(compat_profile=compat_profile, must_understand=must_understand)
     if max_buckets is not None:

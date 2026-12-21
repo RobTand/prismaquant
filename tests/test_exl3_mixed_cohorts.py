@@ -301,7 +301,8 @@ def _units():
 
 def _prices(root, units, formats=(K2, K3), **policy):
     costs = {n: {fmt: dict(b2=0) for fmt in formats} for n in units}
-    pin = write(root, "costs.json", codec.encoded(dict(per_unit=costs)))
+    visits = {n: 1 for n in units}
+    pin = write(root, "costs.json", codec.encoded(dict(per_unit=costs, sequences_with_gradient=visits)))
     assemble_exl3_prices(dict(units=units, sensitivity=[pin], **policy), root, root)
     return json.loads((root / "schedule.json").read_bytes())
 

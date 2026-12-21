@@ -410,6 +410,9 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
     require(unrouted.isdisjoint(seen) and not any(n in unrouted for n, _ in totals),
             "trace-unrouted owner received a gradient")
     result = {key: value.item() for key, value in totals.items()}
+    # Unrouted experts carry seen[name] == 0 and raw b2 == 0.0 as a sentinel; price assembly
+    # (assemble_exl3_prices) applies the beta=0.15 uniform + layer-median sensitivity prior and
+    # refuses unpriored zero prices when visit/prior provenance is absent.
     for name in unrouted.intersection(menus):
         seen[name] = 0
         result.update(((name, fmt), 0.0) for fmt in menus[name])
@@ -1463,8 +1466,31 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
                 for fmt, records in emb_catalog.items():
                     cache.setdefault(fmt, {}).update(records)
                 emb = None
+            expert_units = plan.get("expert_units") or {}
+            shard_mass = {}
+            if layer_of[i] in traces:
+                trace = traces[layer_of[i]]
+                ids = trace["topk_ids"].reshape(-1).long()
+                w = trace["topk_weights"].reshape(-1).double()
+                routed_members = [m for m in cells if m in expert_units]
+                if routed_members:
+                    max_e = max(int(expert_units[m]["expert"]) for m in routed_members)
+                    valid = ids >= 0
+                    if valid.any():
+                        max_e = max(max_e, int(ids[valid].max().item()))
+                        per_expert = torch.bincount(ids[valid], weights=w[valid], minlength=max_e + 1)
+                    else:
+                        per_expert = torch.zeros(max_e + 1, dtype=torch.float64, device=ids.device)
+                    for member in routed_members:
+                        if member in unrouted or member in unscored:
+                            shard_mass[member] = 0.0
+                        else:
+                            shard_mass[member] = float(per_expert[int(expert_units[member]["expert"])].item())
+            unrouted_in_shard = sorted((unrouted | unscored) & cells.keys())
             cost = dict(served_quantizer=quantizers[name], plan_inputs_sha256=spec["plan_inputs"]["sha256"],
                 per_unit=cells, sequences_with_gradient={member: seen.get(member, 0) for member in cells},
+                **({"routing_mass": shard_mass} if shard_mass else {}),
+                **({"unrouted_units": unrouted_in_shard} if unrouted_in_shard else {}),
                 total_seqs=len(fit), seq_len=fit.shape[1], k_probes=spec["k_probes"], seed_base=spec["seed_base"],
                 fit_ids_sha256=spec["fit_ids"]["sha256"], **trace_digests(spec),
                 weights_sha256=next(iter(source_files.values())) if len(source_files) == 1 else codec.sha256(source_files),
