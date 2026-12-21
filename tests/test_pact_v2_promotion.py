@@ -48,8 +48,11 @@ def served(tmp_path, request):
                  wire_bytes=149, resident_by_rank=[120, 80], placement_by_rank=[138, 94])
     point["point_id"] = _sha(_canonical(point))
     frontier = tmp_path / "frontier.json"
+    scope = (promotion.PQX_PAYLOAD_BPP_SCOPE if any(f.startswith("ATGQ1_") for f in assignment.values())
+             else promotion.PACT_V2_PAYLOAD_BPP_SCOPE)
     frontier.write_bytes(_canonical(dict(schema="prismaquant.pact_frontier.v2", status="complete", scope_digest="1" * 64,
-                                         caps={"resident": [128, 90], "placement": [144, 100]}, points=[point])))
+                                         byte_scope=scope, caps={"resident": [128, 90], "placement": [144, 100]},
+                                         points=[point])))
     stamp = dict(frontier_sha256=_sha(frontier.read_bytes()), point_id=point["point_id"],
                  assignment_sha256=point["assignment_sha256"], scope_digest="1" * 64)
     proposal = assignment | {META: dict(
@@ -79,7 +82,7 @@ def _write_inputs(tmp_path, proposal, receipt, frontier):
     return dict(proposal_config=proposal_path, proposal_config_sha256=_sha(raw_proposal),
                 served_validation_receipt=receipt_path, served_validation_receipt_sha256=_sha(raw_receipt),
                 frontier=frontier, frontier_sha256=_sha(frontier.read_bytes()), expected_teacher_sha256="5" * 64,
-                expected_runtime_contract_sha256="4" * 64, expected_exported_wire_sha256="3" * 64,
+                expected_runtime_contract_sha256=receipt["runtime_contract_sha256"], expected_exported_wire_sha256="3" * 64,
                 output=tmp_path / "validated.json")
 
 
@@ -771,8 +774,9 @@ def _pqx(receipt, **changes):
                  fit_draw_sha256="7" * 64, eval_draw_sha256="8" * 64, draws_disjoint=True,
                  gate_scope="bind_time_static_route_census", route_census={"atgq1": dict(native=3, fallback=0, plain=1)},
                  selected=arm | dict(artifact_sha256="3" * 64, assignment_sha256=receipt["assignment_sha256"],
-                                     nll=2.0, ppl=7.4, kl=.030, kl_max=.16),
-                 control=arm | dict(artifact_sha256="9" * 64, assignment_sha256="a" * 64, nll=2.01, ppl=7.5, kl=.031,
+                                     nll=2.0, ppl=receipt["ppl"], kl=receipt["full_vocab_kl_mean"],
+                                     kl_max=receipt["kl_tail"]["kl_max"]),
+                 control=arm | dict(artifact_sha256="9" * 64, assignment_sha256="a" * 64, nll=2.01, ppl=7.6, kl=.032,
                                     kl_max=.17))
     for path, value in changes.items():
         *parents, leaf = path.split(".")
@@ -781,27 +785,89 @@ def _pqx(receipt, **changes):
             node = node[parent]
         node[leaf] = value
     out = {k: v for k, v in receipt.items() if k != "tessera_e4m3_decode_once"}
-    return out | dict(schema=promotion.PQX_SERVED_VALIDATION_SCHEMA, pqx=block)
+    return out | dict(schema=promotion.PQX_SERVED_VALIDATION_SCHEMA, runtime_contract_sha256=RUNTIME["contract_sha256"],
+                      pqx=block)
 
 
+PQX = {f"model.layers.{i}.mlp.down_proj": "ATGQ1_KA4_M0000" for i in (0, 1)}
+
+
+@pytest.mark.parametrize("served", [PQX], indirect=True)
 def test_pqx_standing_admits_a_non_regressing_point_and_binds_its_scope(tmp_path, served):
     proposal, receipt, frontier = served
     args = _write_inputs(tmp_path, proposal, _pqx(receipt), frontier)
     promotion.admit_served_pact_v2_proposal(**args)
     row = _frontier_row(args)
-    assert row["bpp_scope"] == promotion.PQX_PAYLOAD_BPP_SCOPE
-    (tmp_path / "t").mkdir()
-    tessera_args = _write_inputs(tmp_path / "t", proposal, receipt, frontier)
-    promotion.admit_served_pact_v2_proposal(**tessera_args)
-    assert _frontier_row(tessera_args)["bpp_scope"] == promotion.PACT_V2_PAYLOAD_BPP_SCOPE
+    assert row["bpp_scope"] == promotion.PQX_PAYLOAD_BPP_SCOPE and (row["ppl"], row["kl"]) == (7.5, .031)
 
 
+@pytest.mark.parametrize("served", [PQX], indirect=True)
+def test_an_atgq1_assignment_never_takes_the_tessera_receipt_schema(tmp_path, served):
+    """R2 #2: the ATGQ1 proposal with its original (Tessera) receipt, pins and stamps consistent, is refused."""
+    proposal, receipt, frontier = served
+    args = _write_inputs(tmp_path, proposal, receipt, frontier)
+    with pytest.raises(ValueError, match="needs the PQX receipt schema"):
+        promotion.admit_served_pact_v2_proposal(**args)
+    assert not args["output"].exists()
+
+
+def test_a_tessera_assignment_never_takes_the_pqx_receipt_schema(tmp_path, served):
+    proposal, receipt, frontier = served
+    tessera = _write_inputs(tmp_path, proposal, receipt, frontier)
+    promotion.admit_served_pact_v2_proposal(**tessera)
+    assert _frontier_row(tessera)["bpp_scope"] == promotion.PACT_V2_PAYLOAD_BPP_SCOPE
+    (tmp_path / "p").mkdir()
+    with pytest.raises(ValueError, match="only a PQX assignment may use it"):
+        promotion.admit_served_pact_v2_proposal(**_write_inputs(tmp_path / "p", proposal, _pqx(receipt), frontier))
+
+
+@pytest.mark.parametrize("served", [PQX], indirect=True)
+def test_pqx_admission_binds_the_frontier_byte_scope_and_payload(tmp_path, served):
+    """R2 #2/#3: the pinned frontier's byte scope and point payload must be the receipt's."""
+    proposal, receipt, frontier = served
+    doc = json.loads(frontier.read_bytes())
+    for name, edit, error in (("scope", dict(byte_scope=promotion.PACT_V2_PAYLOAD_BPP_SCOPE), "byte_scope differs"),
+                              ("bytes", None, "payload bytes differ from the pinned frontier point")):
+        bad = dict(doc, **(edit or {}))
+        if edit is None:  # The same point with a different payload count, re-identified so that its pins agree.
+            point = {k: v for k, v in doc["points"][0].items() if k != "point_id"} | dict(wire_bytes=148)
+            point["point_id"] = _sha(_canonical(point))
+            bad["points"] = [point]
+        path = tmp_path / f"frontier-{name}.json"
+        path.write_bytes(_canonical(bad))
+        stamped = dict(receipt, frontier_sha256=_sha(path.read_bytes()), point_id=bad["points"][0]["point_id"])
+        proposal_meta = dict(proposal[META], prefill_frontier_replay=dict(
+            proposal[META]["prefill_frontier_replay"], frontier_sha256=stamped["frontier_sha256"],
+            point_id=stamped["point_id"]))
+        (tmp_path / name).mkdir()
+        args = _write_inputs(tmp_path / name, proposal | {META: proposal_meta}, _pqx(stamped), path)
+        with pytest.raises(ValueError, match=error):
+            promotion.admit_served_pact_v2_proposal(**args)
+
+
+@pytest.mark.parametrize("served", [PQX], indirect=True)
+@pytest.mark.parametrize("change,error", [
+    ({"ppl": 7.6}, "published metrics"), ({"full_vocab_kl_mean": .033}, "published metrics"),
+    ({"kl_tail": dict(kl_p95=.08, kl_p99=.12, kl_max=.18)}, "published metrics"),
+    ({"wire_bytes": 150}, "published metrics or payload"), ({"runtime_contract_sha256": "4" * 64}, "runtime digest"),
+])
+def test_pqx_receipt_publishes_only_the_selected_arm(tmp_path, served, change, error):
+    """R2 #3: a top-level copy that differs from the gated arm (a published regression) is refused."""
+    proposal, receipt, frontier = served
+    args = _write_inputs(tmp_path, proposal, _pqx(receipt) | change, frontier)
+    with pytest.raises(ValueError, match=error):
+        promotion.admit_served_pact_v2_proposal(**args)
+    assert not args["output"].exists()
+
+
+@pytest.mark.parametrize("served", [PQX], indirect=True)
 @pytest.mark.parametrize("change,error", [
     ({"control.fitted": False}, "not fitted and reloaded"),
     ({"selected.reloaded": False}, "not fitted and reloaded"),
     ({"control.payload_bytes": 150}, "not at matched bytes"),
-    ({"selected.nll": 2.02}, "regresses"), ({"selected.ppl": 7.6}, "regresses"),
-    ({"selected.kl": .032}, "regresses"), ({"selected.kl_max": .18}, "regresses"),
+    ({"control.nll": 1.99}, "regresses"), ({"control.ppl": 7.4}, "regresses"),
+    ({"control.kl": .030}, "regresses"), ({"control.kl_max": .15}, "regresses"),
+    ({"selected.ppl": 7.4}, "published metrics"),
     ({"draws_disjoint": False}, "not disjoint"), ({"eval_draw_sha256": "7" * 64}, "not disjoint"),
     ({"runtime.commit": "0" * 40}, "differs from the pin"), ({"runtime.wheel_sha256": None}, "wheel digest"),
     ({"route_census": {"atgq1": dict(native=3, fallback=1, plain=0)}}, "fallback route"),
@@ -816,6 +882,7 @@ def test_pqx_standing_refuses_every_missing_or_losing_proof(tmp_path, served, ch
     assert not args["output"].exists()
 
 
+@pytest.mark.parametrize("served", [PQX], indirect=True)
 def test_pqx_standing_requires_exact_residency_and_native_atgq1_routes(tmp_path, served):
     proposal, receipt, frontier = served
     with pytest.raises(ValueError, match="no resident byte tolerance"):
@@ -828,7 +895,7 @@ def test_pqx_standing_requires_exact_residency_and_native_atgq1_routes(tmp_path,
         promotion.admit_served_pact_v2_proposal(**_write_inputs(tmp_path, proposal, dict(receipt, pqx={}), frontier))
 
 
-@pytest.mark.parametrize("served", [{"model.layers.0.mlp.down_proj": "ATGQ1_KA4_M0000"}], indirect=True)
+@pytest.mark.parametrize("served", [PQX], indirect=True)
 def test_an_atgq1_assignment_needs_a_native_atgq1_route(tmp_path, served):
     proposal, receipt, frontier = served
     args = _write_inputs(tmp_path, proposal, _pqx(receipt, route_census={"rtq1": dict(native=2, fallback=0, plain=0)}),

@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .contract_checks import Contract, strict_json_loads
 from .cost_stage_checkpoint import publish_new_bytes
-from .atgq_lane import trellis_lane
+from .atgq_lane import pqx_format, trellis_lane
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, is_sha256hex
 from .layer_config import (
     EMBEDDING_LOOKUP_OWNERS as _LOOKUP_OWNERS,
@@ -296,6 +296,13 @@ def _validate_pqx_block(value, receipt) -> dict:
     _check.require(control["payload_bytes"] <= selected["payload_bytes"], "the uniform control is not at matched bytes")
     regressed = [k for k in ("nll", "ppl", "kl", "kl_max") if selected[k] > control[k]]
     _check.require(not regressed, f"the selected arm regresses {regressed} against the matched uniform control")
+    # One set of selected values: what the receipt publishes and ranks is the arm the gate compared.
+    published = dict(ppl=receipt["ppl"], kl=receipt["full_vocab_kl_mean"], kl_max=receipt["kl_tail"]["kl_max"])
+    _check.require(all(selected[k] == v for k, v in published.items())
+                   and receipt.get("wire_bytes") in (None, selected["payload_bytes"]),
+                   "the published metrics or payload bytes differ from the selected arm")
+    _check.require(receipt["runtime_contract_sha256"] == PIN["contract_sha256"],
+                   "the published runtime digest differs from the pinned runtime contract")
     return block | arms
 _SUMMARY_FIELDS = _REQUIRED_RECEIPT_FIELDS - {
     "proposal_config_sha256", "serve_mode", "tessera_e4m3_decode_once", "eval_window_count",
@@ -432,6 +439,12 @@ def _validated_config(proposal: bytes, receipt: PactV2ServedValidation, receipt_
         if field != "frontier_sha256" or field in stamp:
             _check.require(stamp.get(field) == getattr(receipt, field), f"proposal {field} mismatch")
     _check.require(DIRECT_ASCII_STRICT.sha256(assignment) == receipt.assignment_sha256, "assignment_sha256 mismatch")
+    # The schema is bound to the assignment, at admission and on every replay: a PQX trellis needs the PQX gate, and
+    # only a PQX assignment may use it.
+    trellis = any(trellis_lane(fmt) for fmt in assignment.values())
+    _check.require(trellis == (receipt.pqx is not None)
+                   and (receipt.pqx is None or all(pqx_format(fmt) for fmt in assignment.values())),
+                   "a PQX trellis assignment needs the PQX receipt schema, and only a PQX assignment may use it")
     _validate_export_metadata(export, receipt, assignment)
 
     _receipt_count(tolerance, "max_resident_delta_bytes")
@@ -485,6 +498,11 @@ def _check_frontier(path: str | Path, sha256: str, receipt: PactV2ServedValidati
     matches = [p for p in points if _check.mapping(p, where="frontier point").get("point_id") == receipt.point_id]
     _check.require(len(matches) == 1, "frontier must contain exactly one matching point_id")
     point, = matches
+    scope = doc.get("byte_scope")
+    _check.require(scope == receipt.payload_scope if receipt.pqx is not None else scope in (None, receipt.payload_scope),
+                   "frontier byte_scope differs from the receipt's payload scope")
+    _check.require(receipt.pqx is None or point.get("wire_bytes") == receipt.pqx["selected"]["payload_bytes"],
+                   "the selected arm's payload bytes differ from the pinned frontier point")
     _check.require(DIRECT_ASCII_STRICT.sha256({k: v for k, v in point.items() if k != "point_id"}) == receipt.point_id
                    and point.get("assignment_sha256") == receipt.assignment_sha256
                    and DIRECT_ASCII_STRICT.sha256(point.get("assignment")) == receipt.assignment_sha256,
