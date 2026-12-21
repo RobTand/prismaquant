@@ -35693,7 +35693,7 @@ padding tail, `.trellis`, `.ext.trellis` and `.mul1` bytes. The writer keeps
 BF16 scales read-only and rejects `bf16_escalation` and diagnostic clamps.
 
 PR 7 lets extended EXL3 schedules declare `per_expert_mixed_k` and
-`split_gate_up_k` independently. `prismaquant/pact_v2_binder.py:232` keeps
+`split_gate_up_k` independently. `prismaquant/pact_v2_binder.py:233` keeps
 gate and up together unless the schedule declares the split. A bucket limit
 on mixed rates requires one block per MoE layer. The 11 rates stay the same.
 `prismaquant/exl3_compile.py:677` writes `.ext.trellis` for every expert in
@@ -35706,7 +35706,7 @@ PR 8 adds 4.5, 5.5 and 6.5 bits per weight to the extended profile.
 period-16 masks, custom rotations and BF16 scales. The descriptor binds the
 mask, rotation and scale type to the cache key and the release. The encoder
 checks backend support before it factors the Hessian (`prismaquant/exl3_encode.py:200`).
-PACT prices `EXL3_EXT` separately from `EXL3_MUL1` (`prismaquant/pact_v2_binder.py:256`).
+PACT prices `EXL3_EXT` separately from `EXL3_MUL1` (`prismaquant/pact_v2_binder.py:269`).
 Both profiles keep the `exl3` method and `mul1` codebook. Serving stays disabled.
 
 PR 8b adds two options to `compile_checkpoint` (`prismaquant/exl3_compile.py:703`).
@@ -35750,7 +35750,7 @@ The PACT names are `ATGQ1_KA{ka}_M{mask}`. The family `ATGQ1` is separate from
 `L.su [K]` and `L.sv [N]` scales. Wire bytes are `K*N*k2/16 + 2*(K+N) + 4`.
 Resident bytes omit the marker. ATGQ1 has no padding mode: each physical TP shard
 needs `K % 16 == 0` and `N % 16 == 0`, else `validate_pqx_assignment` refuses
-the cell with `atgq1_unaligned_shard` (`prismaquant/pact_v2_binder.py:264`).
+the cell with `atgq1_unaligned_shard` (`prismaquant/pact_v2_binder.py:269`).
 The reference render evaluates `RN32(RN32(C*su)*sv)` from the cubic book, and a
 SHA-256 pin checks the 1,021 codewords. The `atgq1` family in
 `prismaquant/lane_specs/exl3.json:1` names its own hook module,
@@ -35810,7 +35810,7 @@ tensor shapes (`native_linear_bytes`, `prismaquant/exl3_spec.py:1`). A routed
 expert must use a trellis format. A layer with an ATGQ1 expert charges its
 `Atgq1MoePlan` device tables, `48*E*R + 4*E + 8*E_global` per owning rank,
 once, through a `first_use` identity of kind `table`
-(`atgq1_moe_plan_tables`, `prismaquant/pact_v2_binder.py:1`). That kind is not
+(`atgq1_moe_plan_tables`, `prismaquant/pact_v2_binder.py:334`). That kind is not
 `family`, so no checkpoint price depends on it. A spec `fused_groups` entry
 makes a stacked QKV or gate/up group one E-tuple block
 (`prismaquant/pact_campaign_mixed.py:1`). Each option is a whole member tuple
@@ -35837,6 +35837,23 @@ tensor set or marker. The strict mul1 validator refuses the release.
 paths, IPv4 addresses and caller deny strings in `config.json`, the sidecar,
 the index and every shard `__metadata__`. This emitter takes in-memory leaves;
 `compile_checkpoint` keeps the `exl3`/`extended` profiles.
+
+**Stage 4 mixed-codec SVH-QAD and promotion scope (ATGQ step 8).** The QAD leaf
+inventory (`prismaquant/exl3_qad.py:1`) dispatches on the `.atgq1` marker
+before any mul1 rule. An ATGQ1 leaf exposes `su`/`sv` with no padding, and both
+scales are writable. Every rewrite keeps the trellis and marker spans frozen,
+and the sign, zero mask and FP16 normal range of each scale. The stream check
+verifies both marker kinds. `scale_gradients` is the closed-form
+`dL/d rho_u` and `dL/d rho_v` of `y = r_v * (W (r_u * x))`, the same for every
+trellis codec. `Mul1ScaleAdapter` serves ATGQ1 and RTQ1 unchanged. Promotion
+names the PQX payload byte scope `PQX_PAYLOAD_BPP_SCOPE`, which equals
+`EXL3_BYTE_SCOPE` (`prismaquant/pact_v2_promotion.py:44`).
+`build_validated_frontier_row(..., lane="pqx")` stamps it, and selection admits
+it beside the Tessera scope. The Tessera receipt fields stay optional: a PQX
+receipt sets `tessera_e4m3_decode_once: "unset"` and omits `tessera_hessian`
+and `tessera_serving_scope`. ATGQ1 stays research until the promotion gates in
+`docs/design/design_guidelines.md` pass on served `vllm-pqx` KL, PPL and R9
+`kl_max`.
 
 Stage 0 plans DeepSeek-V4.1 text sources from unbuffered shard headers
 (`prismaquant/source_read_plan.py:413`). The planner reads `text_config` and
@@ -35952,7 +35969,7 @@ refuses a repeated table tensor and a total of 2^63 bytes or more
 (`prismaquant/exl3_spec.py:1059`). `validate_pqx_assignment` charges the
 resident bytes of a unit only to its `rank` or `ranks`, and splits a row or
 column unit across several owners. All units of one expert stack must have the
-same owners (`prismaquant/pact_v2_binder.py:281`). A unit without owners keeps
+same owners (`prismaquant/pact_v2_binder.py:306`). A unit without owners keeps
 every rank. Pricing keeps `partition` in `schedule.json`. Pricing and binding
 both require each unit `rank` to be the stage of its layer, or the head stage
 for the head (`prismaquant/exl3_spec.py:1018`). Binding refuses tables or a

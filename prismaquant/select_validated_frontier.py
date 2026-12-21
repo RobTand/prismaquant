@@ -47,7 +47,7 @@ from .serving_scope_metadata import recipe_serving_metadata
 from .contract_checks import strict_json_loads
 from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_STRICT
 from .pact_v2_promotion import (
-    ACCOUNTING_FIELDS, DECODE_METRICS, PACT_V2_PAYLOAD_BPP_SCOPE, canonical_decode_workload,
+    ACCOUNTING_FIELDS, DECODE_METRICS, PACT_V2_PAYLOAD_BPP_SCOPE, PAYLOAD_BPP_SCOPES, canonical_decode_workload,
     frontier_observations, validated_pact_v2_receipt, whole_model_bpp,
 )
 
@@ -268,7 +268,10 @@ def _measured_bpp_accounting(row: Mapping, *, pact: bool) -> tuple[str, int | No
         raise ValueError("invalid or conflicting measured quantizable_params; remeasure")
     count = fields[0] if fields else None
     if pact:
-        return PACT_V2_PAYLOAD_BPP_SCOPE, count
+        pact_scope = row.get("bpp_scope", PACT_V2_PAYLOAD_BPP_SCOPE)
+        if pact_scope not in PAYLOAD_BPP_SCOPES.values():
+            raise ValueError(f"unknown PACT payload bpp scope {pact_scope!r}")
+        return pact_scope, count
     if scope == PACT_V2_PAYLOAD_BPP_SCOPE:
         if row.get("comparison_only"):
             raise ValueError(_MIXED_REFERENCE_REFUSAL)

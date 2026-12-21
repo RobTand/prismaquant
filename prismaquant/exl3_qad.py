@@ -20,13 +20,15 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from .digests import IncrementalSha256, bytes_sha256hex
+from .atgq_spec import MARKER as ATGQ1_MARKER, check_atgq_tensors
 from .exl3_header import check_exl3_header
 from .exl3_spec import FP16_MAX, FP16_NORMAL_MIN, LEGACY_EXT_TRELLIS_SUFFIX, MUL1_MULTIPLIER, PAD_TO, STRICT_RATES, TILE
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
 
 PathLike = str | Path
 _QAD_FLOATS = {"F16": torch.float16, "BF16": torch.bfloat16, "F32": torch.float32}
-_QAD_FROZEN = (".trellis", ".ext.trellis", ".mul1")
+_QAD_FROZEN = (".trellis", ".ext.trellis", ".mul1", ".atgq1")
+_MARKERS = {".mul1": struct.pack("<I", MUL1_MULTIPLIER), ".atgq1": struct.pack("<I", ATGQ1_MARKER)}
 
 
 def _qad_require(ok: object, message: str) -> None:
@@ -213,6 +215,18 @@ def materialize_scales(
     out_u, out_v = suh.clone(), svh.clone()
     out_u[:len(u)], out_v[:len(v)] = u, v
     return out_u, out_v, stats
+
+
+def scale_gradients(x: Tensor, grad_out: Tensor, weight: Tensor, r_u: Tensor, r_v: Tensor) -> tuple[Tensor, Tensor]:
+    """Closed-form ``dL/d rho_u`` and ``dL/d rho_v`` of ``y = r_v * (W (r_u * x))``, the same for every trellis codec.
+
+    ``dL/d rho_v[o] = sum_t G[t, o] y[t, o]`` needs the forward output. ``w = (r_v * G) W`` is the GEMM that the input
+    gradient needs anyway, and ``dL/d rho_u[i] = sum_t (r_u * x)[t, i] w[t, i]``."""
+    s = x * r_u
+    y = F.linear(s, weight) * r_v
+    w = (grad_out * r_v) @ weight
+    dims = tuple(range(x.dim() - 1))
+    return (s * w).sum(dims), (grad_out * y).sum(dims)
 
 
 class Mul1ScaleAdapter(nn.Module):
@@ -403,12 +417,19 @@ read_safetensors_header = _qad_read_safetensors_header
 
 @dataclass(frozen=True)
 class Mul1Leaf:
+    """A trellis leaf whose two scales QAD may rewrite. ``codec`` is ``mul1`` (``suh``/``svh``, padded to 128) or
+    ``atgq1`` (``su``/``sv``, unpadded): Stage 4 trains ``rho_v`` on every trellis leaf and ``rho_u`` on ATGQ1."""
     keys: dict[str, str]
     in_pad: int
     out_pad: int
     k_bits: int | float
     suh_dtype: str
     svh_dtype: str
+    codec: str = "mul1"
+
+    @property
+    def scale_suffixes(self) -> tuple[str, str]:
+        return ("su", "sv") if self.codec == "atgq1" else ("suh", "svh")
 
     @property
     def suh_shape(self) -> tuple[int]:
@@ -428,6 +449,14 @@ def _qad_leaves(header: ShardHeader) -> dict[str, Mul1Leaf]:
         inventory.setdefault(prefix, {})[suffix] = key
     leaves = {}
     for prefix, names in sorted(inventory.items()):
+        if "atgq1" in names:  # Dispatch on the codec marker before any mul1 scale rule.
+            header = {s: entries[key] for s, key in names.items()}
+            t = header["ext.trellis"]
+            k = t["shape"][2] / TILE if t["shape"][2] % TILE else t["shape"][2] // TILE
+            check_atgq_tensors(header, k, {"F16": "fp16", "BF16": "bf16"}.get(header["su"]["dtype"], "?"))
+            leaves[prefix] = Mul1Leaf(names, *header["su"]["shape"], *header["sv"]["shape"], k,
+                                      header["su"]["dtype"], header["sv"]["dtype"], "atgq1")
+            continue
         if not names.keys() & {"suh", "svh", "mul1", "ext.trellis"}:
             if "trellis" not in names or len(entries[names["trellis"]]["shape"]) == 2:
                 continue
@@ -562,8 +591,8 @@ def _qad_stream(f: BinaryIO, header: ShardHeader, dst: BinaryIO | None = None,
             data = _qad_read_exact(f, count, name)
             digest.update(data)
             whole.update(data)
-            if name.endswith(".mul1"):
-                _qad_require(data == struct.pack("<I", MUL1_MULTIPLIER), f"wrong mul1 marker at {name}")
+            if marker := next((m for m in _MARKERS if name.endswith(m)), None):
+                _qad_require(data == _MARKERS[marker], f"wrong {marker[1:]} marker at {name}")
             if active and name in active:
                 _qad_check_scale(name, data, update, active[name])
             if dst is not None:
@@ -593,8 +622,9 @@ def rewrite_mul1_scales_safetensors(
             _qad_require(leaf.suh_dtype == "F16", "fixed-span scale updates require F16")
             dims = logical_shapes[name]
             _qad_require(isinstance(dims, (tuple, list)) and len(dims) == 2, f"invalid shape at {name}")
-            for suffix, count, pad in (("suh", dims[0], leaf.in_pad), ("svh", dims[1], leaf.out_pad)):
-                _qad_require(type(count) is int and pad - PAD_TO < count <= pad, f"bad logical size at {name}")
+            slack = 1 if leaf.codec == "atgq1" else PAD_TO  # ATGQ1 has no padding.
+            for suffix, count, pad in zip(leaf.scale_suffixes, dims, (leaf.in_pad, leaf.out_pad)):
+                _qad_require(type(count) is int and pad - slack < count <= pad, f"bad logical size at {name}")
                 active[leaf.keys[suffix]] = count
         norms = tuple(norm_keys)
         _qad_require(all(type(k) is str and k.lower().endswith("norm.weight") for k in norms), "unexpected norm key")

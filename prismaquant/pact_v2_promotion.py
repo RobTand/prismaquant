@@ -6,6 +6,7 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
+from types import MappingProxyType
 from pathlib import Path
 
 from .contract_checks import Contract, strict_json_loads
@@ -39,6 +40,9 @@ _DIGEST_FIELDS = (
 _TAIL_FIELDS = frozenset({"kl_p95", "kl_p99", "kl_max"})
 _METRICS = {"bpp": "payload_bpp", "kl": "full_vocab_kl_mean", "kl_stderr": "full_vocab_kl_stderr", "ppl": "ppl"}
 PACT_V2_PAYLOAD_BPP_SCOPE = "tsrfuse1_quantizable_container_bytes"
+#: The PQX lane counts the payload bytes that ``validate_pqx_assignment`` prices (``EXL3_BYTE_SCOPE``).
+PQX_PAYLOAD_BPP_SCOPE = "exl3_safetensors_v1_payload_bytes"
+PAYLOAD_BPP_SCOPES = MappingProxyType({"tessera": PACT_V2_PAYLOAD_BPP_SCOPE, "pqx": PQX_PAYLOAD_BPP_SCOPE})
 DECODE_METRICS = ("itl_p50_ms", "itl_p95_ms", "decode_tok_s", "decode_tok_per_j")
 WHOLE_MODEL_COUNTS = ("total_unique_params", "total_disk_bytes", "total_resident_bytes")
 ACCOUNTING_COUNTS = ("wire_bytes", "quantizable_params", "unquantizable_unique_params", "fixed_resident_bytes")
@@ -481,7 +485,11 @@ def validated_pact_v2_receipt(payload) -> PactV2ServedValidation | None:
     return receipt
 
 
-def build_validated_frontier_row(admitted_config_path: str | Path, *, label: str, expected_receipt_sha256: str) -> dict:
+def build_validated_frontier_row(admitted_config_path: str | Path, *, label: str, expected_receipt_sha256: str,
+                                 lane: str = "tessera") -> dict:
+    """A frontier row of an admitted proposal. ``lane`` names its payload byte scope; Tessera fields stay optional,
+    so a PQX receipt carries ``tessera_e4m3_decode_once: "unset"`` and neither Tessera export block."""
+    _check.require(lane in PAYLOAD_BPP_SCOPES, f"unknown payload lane {lane!r}")
     payload = _validation_json(Path(admitted_config_path).read_bytes())
     receipt = validated_pact_v2_receipt(payload)
     _check.require(receipt is not None, "layer config requires admitted PACT v2 standing")
@@ -489,7 +497,8 @@ def build_validated_frontier_row(admitted_config_path: str | Path, *, label: str
     _check.require(payload[LAYER_CONFIG_META_KEY][SERVED_VALIDATION_KEY]["receipt_sha256"] == expected,
                    "admitted receipt SHA-256 mismatch")
     return {"label": label, "path": str(admitted_config_path), "assignment_sha256": receipt.assignment_sha256,
-            PACT_V2_RECEIPT_PIN: expected, **receipt.frontier_metrics()}
+            PACT_V2_RECEIPT_PIN: expected, **receipt.frontier_metrics()} | (
+        {"bpp_scope": PQX_PAYLOAD_BPP_SCOPE} if lane == "pqx" else {})
 
 
 def main(argv: Sequence[str] | None = None) -> int:
