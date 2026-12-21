@@ -151,9 +151,9 @@ def select(name, cells, scores, rows, folder):
         b2_fold = scores[name, alias] if fold_cell else None
         won = b2_fold is not None and b2_fold < b2_raw
         renders = {"encoder": fmt} | ({f"kl_fold_{folder.sigma}": alias} if fold_cell else {})
-        for render, key in renders.items():
-            for field in ("b2_seq", "z"):
-                tensors[f"{name}|{fmt}|{render}|{field}"] = rows[name, key][field].cpu()
+        for render, key in renders.items():  # b2_seq stays FP64 (its sum is the price); z is stored in FP32.
+            tensors[f"{name}|{fmt}|{render}|b2_seq"] = rows[name, key]["b2_seq"].cpu()
+            tensors[f"{name}|{fmt}|{render}|z"] = rows[name, key]["z"].float().cpu()
         render = f"kl_fold_{folder.sigma}" if won else "encoder"
         chosen, winner = (fold_cell, record["fold"]) if won else (cell, record["raw"])
         measured = None if b2_fold is None else dict(total=b2_raw, irreducible=b2_fold, recoverable=b2_raw - b2_fold)
@@ -162,7 +162,7 @@ def select(name, cells, scores, rows, folder):
             b2=b2_fold if won else b2_raw, b2_raw=b2_raw, b2_fold=b2_fold, render=render, codec=record["codec"],
             cache_key=winner["cache_key"], cache_path=chosen["cache_path"], cache_size=chosen["cache_size"],
             wire_sha256=winner["sha256"], b2_seq=_sha256(rows[name, renders[render]]["b2_seq"]),
-            b2_z=_sha256(rows[name, renders[render]]["z"]),
+            b2_z=_sha256(rows[name, renders[render]]["z"].float()),
             recoverable=dict(sigma=folder.sigma, solver="schur_cholesky_fp64", predicted=record["predicted"],
                              measured=measured, theta_sha256=record.get("theta_sha256"),
                              clamp_fraction=diagnostics.get("clamp_fraction"), cond_SK=diagnostics["cond_pivot_ratio"],
@@ -181,8 +181,11 @@ def allocation_from_prices(assignment, costs):
         allocation[unit] = dict(format=fmt)
         require(not trellis_lane(fmt) or "cache_key" in row, f"{unit}/{fmt}: a trellis price row names no pool entry")
         if "cache_key" in row:
-            measured = [v for v in (row["b2_raw"], row["b2_fold"]) if v is not None]
-            require(row["b2"] == (row["b2_raw"] if row["render"] == "encoder" else row["b2_fold"]) == min(measured),
-                    f"{unit}/{fmt}: the price row does not price its measured minimum")
-            allocation[unit].update(cache_key=row["cache_key"], size=row["cache_size"], sha256=row["wire_sha256"])
+            if "render" in row:  # A Stage 1b row prices the lower of its two measured renders.
+                measured = [v for v in (row["b2_raw"], row["b2_fold"]) if v is not None]
+                require(row["b2"] == (row["b2_raw"] if row["render"] == "encoder" else row["b2_fold"]) == min(measured),
+                        f"{unit}/{fmt}: the price row does not price its measured minimum")
+            allocation[unit].update(cache_key=row["cache_key"], size=row["cache_size"])
+            if row.get("wire_sha256") is not None:
+                allocation[unit]["sha256"] = row["wire_sha256"]
     return allocation

@@ -122,7 +122,7 @@ def stage_prices(root):
     assert space.renders == 4 * weight.numel() and space.decode >= 256 * 384 * 2 and space.host >= size
     renders, cells = scored_wires(weights, [K2], path, catalog, {}, {}, exl3_backend=Decoder(2))
     assert renders[k.unit, K2].dtype == torch.float32 and renders[k.unit, K2].nbytes == space.renders
-    assert cells[k.unit][K2] == dict(shape=[257, 129], wire_sha256=None, cache_path=k.path, cache_size=size)
+    assert cells[k.unit][K2] == dict(shape=[257, 129], wire_sha256=None, cache_key=asdict(k), cache_path=k.path, cache_size=size)
     assert torch.equal(renders[k.unit, K2], expected())
     with patch.object(os, "pread", wraps=os.pread) as reads:
         assert _unrouted_cells(weights, [K2], path, catalog, {}) == cells
@@ -468,7 +468,7 @@ def test_extended_cache_to_score(tmp_path, fmt, rate, decode, wide):
     space = stage1_space({"p": weight}, catalog[fmt], cuda=True, sigma_bytes=0, graph_bytes=0)
     assert (space.renders, space.host, space.decode) == (24, 4 * record["size"], decode)
     renders, cells = scored_wires({"p": weight}, [fmt], root, catalog, {}, {}, exl3_backend=ExtendedDecoder())
-    assert cells == {"p": {fmt: dict(shape=[2, 3], cache_path=k.path, cache_size=record["size"],
+    assert cells == {"p": {fmt: dict(shape=[2, 3], cache_key=asdict(k), cache_path=k.path, cache_size=record["size"],
                                      wire_sha256=record["sha256"])}}
     assert exl3_wires({"p": weight}, [fmt], root, catalog, plan=plan, header_only=True) == ({}, cells)
     expected = torch.tensor([[2., 6., 10.], [3., 7., 11.]] if wide else [[24., 48., 72.], [30., 54., 78.]])

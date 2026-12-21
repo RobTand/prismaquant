@@ -220,3 +220,13 @@ def test_a_fold_winning_allocation_compiles_its_pinned_fold_entry(tmp_path):
     with pytest.raises(ValueError):  # A pin that is not the fold entry's file is refused before publication.
         compile_pqx_checkpoint(src, tmp_path / "pool", {"p": dict(allocation["p"], sha256="0" * 64)}, tmp_path / "bad",
                                private=folder.metric.digests, sidecar_compression="gzip")
+
+
+def test_every_stage1b_row_and_entry_key_is_denied_in_a_release(tmp_path):
+    """A Stage 1b price row or fold entry key never reaches a published release (R1 P1-14 scope)."""
+    from prismaquant.exl3_compile import PROVENANCE_DENIED_KEYS
+
+    *_, folder, renders, scores, cells, _ = _chain(tmp_path)
+    keys = set(cells[FMT]) - {"shape", "cache_path", "cache_size", "codec"}
+    meta = {"raw_sha256", "theta_sha256", *folder.metric.digests}
+    assert keys | meta <= PROVENANCE_DENIED_KEYS, sorted((keys | meta) - PROVENANCE_DENIED_KEYS)

@@ -1,5 +1,6 @@
 """Encode a bounded wire shard and verify its receipt in the capture image."""
 from collections import defaultdict
+from dataclasses import asdict
 from collections.abc import Mapping
 from concurrent.futures import FIRST_COMPLETED, wait
 from contextlib import ExitStack, closing, contextmanager
@@ -1257,7 +1258,8 @@ def exl3_wires(weights, formats, root, catalog, *, backend=None, header_only=Fal
         if entry is None:
             raise FileNotFoundError(key.path)
         pin, tensors = (entry, None) if header_only else entry[:2]
-        cell = dict(shape=shape, cache_path=key.path, cache_size=pin["size"], wire_sha256=record.get("sha256"))
+        cell = dict(shape=shape, cache_key=asdict(key), cache_path=key.path, cache_size=pin["size"],
+                    wire_sha256=record.get("sha256"))
         return name, alias, cell, tensors, key, desc
 
     def render(name, fmt, key, tensors, desc):
@@ -1277,8 +1279,9 @@ def exl3_wires(weights, formats, root, catalog, *, backend=None, header_only=Fal
             elif folded := fold(name, fmt, weights[name], key, tensors, renders[name, fmt]):
                 fold_key, fold_tensors = folded
                 renders[name, alias] = render(name, fmt, fold_key, fold_tensors, desc)
-                cells[name][alias] = dict(cell, cache_path=fold_key.path, cache_size=fold.records[name, fmt]["fold"]["size"],
-                                          wire_sha256=fold.records[name, fmt]["fold"]["sha256"])
+                record = fold.records[name, fmt]["fold"]
+                cells[name][alias] = dict(cell, cache_key=record["cache_key"], cache_path=fold_key.path,
+                                          cache_size=record["size"], wire_sha256=record["sha256"])
             del tensors
     return renders, cells
 
