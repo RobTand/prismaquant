@@ -11,7 +11,8 @@ from pathlib import Path
 
 from .contract_checks import Contract, strict_json_loads
 from .cost_stage_checkpoint import publish_new_bytes
-from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex
+from .atgq_lane import trellis_lane
+from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, is_sha256hex
 from .layer_config import (
     EMBEDDING_LOOKUP_OWNERS as _LOOKUP_OWNERS,
     LAYER_CONFIG_META_KEY,
@@ -43,6 +44,13 @@ PACT_V2_PAYLOAD_BPP_SCOPE = "tsrfuse1_quantizable_container_bytes"
 #: The PQX lane counts the payload bytes that ``validate_pqx_assignment`` prices (``EXL3_BYTE_SCOPE``).
 PQX_PAYLOAD_BPP_SCOPE = "exl3_safetensors_v1_payload_bytes"
 PAYLOAD_BPP_SCOPES = MappingProxyType({"tessera": PACT_V2_PAYLOAD_BPP_SCOPE, "pqx": PQX_PAYLOAD_BPP_SCOPE})
+#: A PQX served receipt. Its ``pqx`` block binds the lane and population, the runtime pin, the assignment, the fitted
+#: artifact, the evaluation and fit draws, the bind-time route census and the fitted matched-byte uniform control.
+PQX_SERVED_VALIDATION_SCHEMA = "prismaquant.pact_v2_served_validation.pqx.v1"
+_PQX_ARM = frozenset({"fitted", "reloaded", "artifact_sha256", "assignment_sha256", "payload_bytes", "nll", "ppl", "kl",
+                      "kl_max"})
+_PQX_BLOCK = frozenset({"lane", "byte_population", "runtime", "fit_draw_sha256", "eval_draw_sha256", "draws_disjoint",
+                        "gate_scope", "route_census", "selected", "control"})
 DECODE_METRICS = ("itl_p50_ms", "itl_p95_ms", "decode_tok_s", "decode_tok_per_j")
 WHOLE_MODEL_COUNTS = ("total_unique_params", "total_disk_bytes", "total_resident_bytes")
 ACCOUNTING_COUNTS = ("wire_bytes", "quantizable_params", "unquantizable_unique_params", "fixed_resident_bytes")
@@ -181,17 +189,27 @@ class PactV2ServedValidation:
     whole_model_resident_by_rank: tuple[int, ...] | None = None
     # A served arm scored against a streamed teacher names its mode (pact_campaign_gold.TEACHER_REFERENCE_*).
     teacher_reference_mode: str | None = None
+    pqx: Mapping | None = None
+
+    @property
+    def payload_scope(self) -> str:
+        """The byte population, from the receipt itself: the PQX schema binds it; v1 receipts are Tessera."""
+        return PQX_PAYLOAD_BPP_SCOPE if self.schema == PQX_SERVED_VALIDATION_SCHEMA else PACT_V2_PAYLOAD_BPP_SCOPE
 
     @classmethod
     def parse(cls, raw: bytes) -> PactV2ServedValidation:
-        document = _check.mapping(_validation_json(raw), where="receipt")
-        optional = _OPTIONAL_METRICS | _OPTIONAL_DIGEST_FIELDS | {"teacher_reference_mode"}
+        document = dict(_check.mapping(_validation_json(raw), where="receipt"))
+        pqx = document.get("schema") == PQX_SERVED_VALIDATION_SCHEMA
+        _check.require(pqx == ("pqx" in document), "a PQX receipt, and only one, carries the pqx block")
+        if pqx:  # Tessera fields are optional on the PQX lane.
+            document.setdefault("tessera_e4m3_decode_once", "unset")
+        optional = _OPTIONAL_METRICS | _OPTIONAL_DIGEST_FIELDS | {"teacher_reference_mode", "pqx"}
         values = dict(_check.exact_mapping(document, keys=_REQUIRED_RECEIPT_FIELDS | (document.keys() & optional),
                                            where="receipt"))
         _check.require(values.get("teacher_reference_mode", TEACHER_REFERENCE_MODES[0]) in TEACHER_REFERENCE_MODES,
                        "invalid teacher_reference_mode")
         for name, allowed in (
-            ("schema", (PACT_V2_SERVED_VALIDATION_SCHEMA,)), ("verdict", ("pass",)),
+            ("schema", (PACT_V2_SERVED_VALIDATION_SCHEMA, PQX_SERVED_VALIDATION_SCHEMA)), ("verdict", ("pass",)),
             ("serve_mode", ("resident", "streamed")), ("tessera_e4m3_decode_once", ("unset", "0", "1")),
         ):
             _check.require(values[name] in allowed, f"invalid {name}")
@@ -215,13 +233,16 @@ class PactV2ServedValidation:
                 _check.require(len(values[name]) == len(values["live_resident_bytes"]),
                                f"{name} has a different rank count")
         values.update(frontier_observations(document, resident_by_rank=values["live_resident_bytes"]))
+        if pqx:
+            values["pqx"] = _validate_pqx_block(values["pqx"], values)
         return cls(**values)
 
     def _optional_metrics(self) -> dict:
         return {name: value for name in _OPTIONAL_METRICS if (value := getattr(self, name)) is not None}
 
     def frontier_metrics(self) -> dict:
-        return {name: getattr(self, field) for name, field in _METRICS.items()} | dict(self.kl_tail) | self._optional_metrics()
+        return ({name: getattr(self, field) for name, field in _METRICS.items()} | dict(self.kl_tail)
+                | self._optional_metrics() | {"bpp_scope": self.payload_scope})
 
     def _summary(self, receipt_sha256: str) -> dict:
         return {name: getattr(self, name) for name in _SUMMARY_FIELDS} | self._optional_metrics() | {"receipt_sha256": receipt_sha256}
@@ -229,7 +250,53 @@ class PactV2ServedValidation:
 
 _OPTIONAL_DIGEST_FIELDS = frozenset({"export_metadata_sha256", "workload_dispatch_sha256"})
 _REQUIRED_RECEIPT_FIELDS = (frozenset(field.name for field in fields(PactV2ServedValidation)) - _OPTIONAL_METRICS
-                            - _OPTIONAL_DIGEST_FIELDS - {"teacher_reference_mode"})
+                            - _OPTIONAL_DIGEST_FIELDS - {"teacher_reference_mode", "pqx"})
+
+
+def _validate_pqx_block(value, receipt) -> dict:
+    """PQX standing: pinned runtime, exact residency, native routes, disjoint draws and a fitted matched-byte control.
+
+    Both arms must be fitted and reloaded; the uniform control must use at most the selected arm's payload bytes; on
+    the same disjoint evaluation draw the selected arm must not regress next-token NLL, PPL, teacher KL or the R9
+    ``kl_max`` over per-sequence window means against it. A control acknowledgment is not accepted."""
+    from .pqx_runtime import GATE_SCOPE, PIN
+
+    block = dict(_check.exact_mapping(value, keys=_PQX_BLOCK, where="pqx"))
+    _check.require(block["lane"] == "pqx" and block["byte_population"] == PQX_PAYLOAD_BPP_SCOPE, "pqx lane or population")
+    runtime = _check.mapping(block["runtime"], where="pqx.runtime")
+    _check.require({k: runtime.get(k) for k in ("package", "commit", "contract_sha256")} == {
+        k: PIN[k] for k in ("package", "commit", "contract_sha256")} and is_sha256hex(runtime.get("wheel_sha256")),
+        "pqx runtime differs from the pin or names no wheel digest")
+    for key in ("fit_draw_sha256", "eval_draw_sha256"):
+        _check.sha256(block[key], where=f"pqx.{key}")
+    _check.require(block["draws_disjoint"] is True and block["fit_draw_sha256"] != block["eval_draw_sha256"],
+                   "the evaluation draw is not disjoint from the fit draw")
+    _check.require(block["gate_scope"] == GATE_SCOPE, "pqx dispatch gate is not the bind-time static route census")
+    census = _check.mapping(block["route_census"], where="pqx.route_census")
+    for codec, counts in census.items():
+        counts = _check.exact_mapping(counts, keys=frozenset({"native", "fallback", "plain"}), where=f"route {codec}")
+        _check.require(all(type(n) is int and n >= 0 for n in counts.values()) and counts["fallback"] == 0,
+                       f"{codec} has a fallback route")
+    _check.require(receipt["live_resident_bytes"] == receipt["solver_resident_by_rank"],
+                   "PQX standing requires exact per-rank resident equality")
+    arms = {}
+    for name in ("selected", "control"):
+        arm = dict(_check.exact_mapping(block[name], keys=_PQX_ARM, where=f"pqx.{name}"))
+        _check.require(arm["fitted"] is True and arm["reloaded"] is True, f"the {name} arm was not fitted and reloaded")
+        for key in ("artifact_sha256", "assignment_sha256"):
+            _check.sha256(arm[key], where=f"pqx.{name}.{key}")
+        _receipt_count(arm["payload_bytes"], f"pqx.{name}.payload_bytes", minimum=1)
+        for key in ("nll", "ppl", "kl", "kl_max"):
+            arm[key] = _receipt_metric(arm[key], f"pqx.{name}.{key}", positive=key == "ppl")
+        arms[name] = arm
+    selected, control = arms["selected"], arms["control"]
+    _check.require(selected["assignment_sha256"] == receipt["assignment_sha256"]
+                   and selected["artifact_sha256"] == receipt["exported_wire_sha256"]
+                   and control["assignment_sha256"] != selected["assignment_sha256"], "pqx arm digests")
+    _check.require(control["payload_bytes"] <= selected["payload_bytes"], "the uniform control is not at matched bytes")
+    regressed = [k for k in ("nll", "ppl", "kl", "kl_max") if selected[k] > control[k]]
+    _check.require(not regressed, f"the selected arm regresses {regressed} against the matched uniform control")
+    return block | arms
 _SUMMARY_FIELDS = _REQUIRED_RECEIPT_FIELDS - {
     "proposal_config_sha256", "serve_mode", "tessera_e4m3_decode_once", "eval_window_count",
     "solver_resident_by_rank", "resident_cap_bytes", "verdict",
@@ -358,7 +425,9 @@ def _validated_config(proposal: bytes, receipt: PactV2ServedValidation, receipt_
     for layer, fmt in assignment.items():
         _check.string(layer, where="assignment layer name")
         # A host lookup is the input embedding only, never a decoder Linear.
-        require_embedding_owner_for_host_format(layer, canonicalize_format(_check.string(fmt, where=f"format for {layer}")))
+        fmt = _check.string(fmt, where=f"format for {layer}")
+        # A PQX trellis name (EXL3_* or ATGQ1_*) is never a host lookup; every other name canonicalizes first.
+        require_embedding_owner_for_host_format(layer, fmt if trellis_lane(fmt) else canonicalize_format(fmt))
     for field in ("point_id", "assignment_sha256", "scope_digest", "frontier_sha256"):
         if field != "frontier_sha256" or field in stamp:
             _check.require(stamp.get(field) == getattr(receipt, field), f"proposal {field} mismatch")
@@ -366,6 +435,11 @@ def _validated_config(proposal: bytes, receipt: PactV2ServedValidation, receipt_
     _validate_export_metadata(export, receipt, assignment)
 
     _receipt_count(tolerance, "max_resident_delta_bytes")
+    if receipt.pqx is not None:
+        _check.require(tolerance == 0, "PQX standing admits no resident byte tolerance")
+        if any(str(fmt).startswith("ATGQ1_") for fmt in assignment.values()):
+            _check.require(receipt.pqx["route_census"].get("atgq1", {}).get("native", 0) >= 1,
+                           "an ATGQ1 assignment has no native ATGQ1 route")
     for rank, (live, solver) in enumerate(zip(receipt.live_resident_bytes, receipt.solver_resident_by_rank)):
         cap = receipt.resident_cap_bytes
         _check.require(cap is None or live <= cap[rank], f"rank {rank} exceeds resident_cap_bytes")
@@ -485,11 +559,8 @@ def validated_pact_v2_receipt(payload) -> PactV2ServedValidation | None:
     return receipt
 
 
-def build_validated_frontier_row(admitted_config_path: str | Path, *, label: str, expected_receipt_sha256: str,
-                                 lane: str = "tessera") -> dict:
-    """A frontier row of an admitted proposal. ``lane`` names its payload byte scope; Tessera fields stay optional,
-    so a PQX receipt carries ``tessera_e4m3_decode_once: "unset"`` and neither Tessera export block."""
-    _check.require(lane in PAYLOAD_BPP_SCOPES, f"unknown payload lane {lane!r}")
+def build_validated_frontier_row(admitted_config_path: str | Path, *, label: str, expected_receipt_sha256: str) -> dict:
+    """A frontier row of an admitted proposal. Its byte scope comes from the receipt, never from the caller."""
     payload = _validation_json(Path(admitted_config_path).read_bytes())
     receipt = validated_pact_v2_receipt(payload)
     _check.require(receipt is not None, "layer config requires admitted PACT v2 standing")
@@ -497,8 +568,7 @@ def build_validated_frontier_row(admitted_config_path: str | Path, *, label: str
     _check.require(payload[LAYER_CONFIG_META_KEY][SERVED_VALIDATION_KEY]["receipt_sha256"] == expected,
                    "admitted receipt SHA-256 mismatch")
     return {"label": label, "path": str(admitted_config_path), "assignment_sha256": receipt.assignment_sha256,
-            PACT_V2_RECEIPT_PIN: expected, **receipt.frontier_metrics()} | (
-        {"bpp_scope": PQX_PAYLOAD_BPP_SCOPE} if lane == "pqx" else {})
+            PACT_V2_RECEIPT_PIN: expected, **receipt.frontier_metrics()}
 
 
 def main(argv: Sequence[str] | None = None) -> int:

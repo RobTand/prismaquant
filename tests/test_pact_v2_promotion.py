@@ -150,7 +150,8 @@ def test_served_metrics_reach_saturation_and_r9(tmp_path, served, replayed):
     )} | {"receipt_sha256": args["served_validation_receipt_sha256"]}
     row = _frontier_row(args)
     assert row == dict(label="served", path=str(output), assignment_sha256=receipt["assignment_sha256"],
-                       **{PIN: _sha(args["served_validation_receipt"].read_bytes())}, **METRICS)
+                       **{PIN: _sha(args["served_validation_receipt"].read_bytes())}, **METRICS,
+                       bpp_scope=promotion.PACT_V2_PAYLOAD_BPP_SCOPE)  # bound by the v1 receipt schema
     measured, = selector.measured_rows([row | {"last_token_kl": 0, "bpp": 1, "kl_max": .01}])
     assert {k: measured[k] for k in METRICS} == METRICS
     rows = [row]
@@ -758,3 +759,86 @@ def test_host_lookup_is_promoted_and_selected_for_the_input_embedding_only(tmp_p
     (tmp_path / "bad").mkdir()
     with pytest.raises(ValueError, match="not an input embedding"):
         promotion.admit_served_pact_v2_proposal(**_write_inputs(tmp_path / "bad", bad, receipt, frontier))
+
+
+# R1 P0-02: PQX standing binds lane, runtime, draws, route census and a fitted matched-byte uniform control.
+def _pqx(receipt, **changes):
+    from prismaquant.pqx_runtime import PIN as RUNTIME
+
+    arm = dict(fitted=True, reloaded=True, payload_bytes=149)
+    block = dict(lane="pqx", byte_population=promotion.PQX_PAYLOAD_BPP_SCOPE,
+                 runtime=dict((k, RUNTIME[k]) for k in ("package", "commit", "contract_sha256")) | {"wheel_sha256": "6" * 64},
+                 fit_draw_sha256="7" * 64, eval_draw_sha256="8" * 64, draws_disjoint=True,
+                 gate_scope="bind_time_static_route_census", route_census={"atgq1": dict(native=3, fallback=0, plain=1)},
+                 selected=arm | dict(artifact_sha256="3" * 64, assignment_sha256=receipt["assignment_sha256"],
+                                     nll=2.0, ppl=7.4, kl=.030, kl_max=.16),
+                 control=arm | dict(artifact_sha256="9" * 64, assignment_sha256="a" * 64, nll=2.01, ppl=7.5, kl=.031,
+                                    kl_max=.17))
+    for path, value in changes.items():
+        *parents, leaf = path.split(".")
+        node = block
+        for parent in parents:
+            node = node[parent]
+        node[leaf] = value
+    out = {k: v for k, v in receipt.items() if k != "tessera_e4m3_decode_once"}
+    return out | dict(schema=promotion.PQX_SERVED_VALIDATION_SCHEMA, pqx=block)
+
+
+def test_pqx_standing_admits_a_non_regressing_point_and_binds_its_scope(tmp_path, served):
+    proposal, receipt, frontier = served
+    args = _write_inputs(tmp_path, proposal, _pqx(receipt), frontier)
+    promotion.admit_served_pact_v2_proposal(**args)
+    row = _frontier_row(args)
+    assert row["bpp_scope"] == promotion.PQX_PAYLOAD_BPP_SCOPE
+    (tmp_path / "t").mkdir()
+    tessera_args = _write_inputs(tmp_path / "t", proposal, receipt, frontier)
+    promotion.admit_served_pact_v2_proposal(**tessera_args)
+    assert _frontier_row(tessera_args)["bpp_scope"] == promotion.PACT_V2_PAYLOAD_BPP_SCOPE
+
+
+@pytest.mark.parametrize("change,error", [
+    ({"control.fitted": False}, "not fitted and reloaded"),
+    ({"selected.reloaded": False}, "not fitted and reloaded"),
+    ({"control.payload_bytes": 150}, "not at matched bytes"),
+    ({"selected.nll": 2.02}, "regresses"), ({"selected.ppl": 7.6}, "regresses"),
+    ({"selected.kl": .032}, "regresses"), ({"selected.kl_max": .18}, "regresses"),
+    ({"draws_disjoint": False}, "not disjoint"), ({"eval_draw_sha256": "7" * 64}, "not disjoint"),
+    ({"runtime.commit": "0" * 40}, "differs from the pin"), ({"runtime.wheel_sha256": None}, "wheel digest"),
+    ({"route_census": {"atgq1": dict(native=3, fallback=1, plain=0)}}, "fallback route"),
+    ({"gate_scope": "eager_counters"}, "route census"), ({"byte_population": promotion.PACT_V2_PAYLOAD_BPP_SCOPE}, "population"),
+    ({"control.assignment_sha256": None}, "assignment_sha256"),
+])
+def test_pqx_standing_refuses_every_missing_or_losing_proof(tmp_path, served, change, error):
+    proposal, receipt, frontier = served
+    args = _write_inputs(tmp_path, proposal, _pqx(receipt, **change), frontier)
+    with pytest.raises(ValueError, match=error):
+        promotion.admit_served_pact_v2_proposal(**args)
+    assert not args["output"].exists()
+
+
+def test_pqx_standing_requires_exact_residency_and_native_atgq1_routes(tmp_path, served):
+    proposal, receipt, frontier = served
+    with pytest.raises(ValueError, match="no resident byte tolerance"):
+        promotion.admit_served_pact_v2_proposal(**_write_inputs(tmp_path, proposal, _pqx(receipt), frontier),
+                                                max_resident_delta_bytes=1)
+    shifted = _pqx(dict(receipt, live_resident_bytes=[119, 80]))
+    with pytest.raises(ValueError, match="exact per-rank resident equality"):
+        promotion.admit_served_pact_v2_proposal(**_write_inputs(tmp_path, proposal, shifted, frontier))
+    with pytest.raises(ValueError, match="pqx block"):
+        promotion.admit_served_pact_v2_proposal(**_write_inputs(tmp_path, proposal, dict(receipt, pqx={}), frontier))
+
+
+@pytest.mark.parametrize("served", [{"model.layers.0.mlp.down_proj": "ATGQ1_KA4_M0000"}], indirect=True)
+def test_an_atgq1_assignment_needs_a_native_atgq1_route(tmp_path, served):
+    proposal, receipt, frontier = served
+    args = _write_inputs(tmp_path, proposal, _pqx(receipt, route_census={"rtq1": dict(native=2, fallback=0, plain=0)}),
+                         frontier)
+    with pytest.raises(ValueError, match="no native ATGQ1 route"):
+        promotion.admit_served_pact_v2_proposal(**args)
+
+
+def test_frontier_selection_never_defaults_a_pact_scope():
+    with pytest.raises(ValueError, match="receipt-bound payload bpp scope"):
+        selector._measured_bpp_accounting({"quantizable_params": 10}, pact=True)
+    assert selector._measured_bpp_accounting({"bpp_scope": promotion.PQX_PAYLOAD_BPP_SCOPE}, pact=True)[0] == (
+        promotion.PQX_PAYLOAD_BPP_SCOPE)

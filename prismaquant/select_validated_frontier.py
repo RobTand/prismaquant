@@ -267,11 +267,10 @@ def _measured_bpp_accounting(row: Mapping, *, pact: bool) -> tuple[str, int | No
     if any(type(value) is not int or value <= 0 for value in fields) or len(set(fields)) > 1:
         raise ValueError("invalid or conflicting measured quantizable_params; remeasure")
     count = fields[0] if fields else None
-    if pact:
-        pact_scope = row.get("bpp_scope", PACT_V2_PAYLOAD_BPP_SCOPE)
-        if pact_scope not in PAYLOAD_BPP_SCOPES.values():
-            raise ValueError(f"unknown PACT payload bpp scope {pact_scope!r}")
-        return pact_scope, count
+    if pact:  # The receipt binds the scope; a missing scope is not Tessera by default.
+        if row.get("bpp_scope") not in PAYLOAD_BPP_SCOPES.values():
+            raise ValueError(f"PACT row without a receipt-bound payload bpp scope: {row.get('bpp_scope')!r}")
+        return row["bpp_scope"], count
     if scope == PACT_V2_PAYLOAD_BPP_SCOPE:
         if row.get("comparison_only"):
             raise ValueError(_MIXED_REFERENCE_REFUSAL)
