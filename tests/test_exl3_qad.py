@@ -431,8 +431,9 @@ def test_adapter_linear_and_callable():
     x = torch.randn(4, 3, 5)
     for bias in (False, True):
         base = nn.Linear(5, 7, bias=bias)
-        for layer in (qad.Mul1ScaleAdapter(base),
-                      qad.Mul1ScaleAdapter(lambda z: z @ base.weight.T, 5, 7, bias=base.bias)):
+        # train_input=True: this test checks both derivatives; the default Stage 4 policy trains sv only.
+        for layer in (qad.Mul1ScaleAdapter(base, train_input=True),
+                      qad.Mul1ScaleAdapter(lambda z: z @ base.weight.T, 5, 7, bias=base.bias, train_input=True)):
             params = list(layer.parameters())
             assert sum(p.numel() for p in params) == 12
             assert all(p.ndim == 1 and p.dtype == torch.float32 and p.device == base.weight.device for p in params)

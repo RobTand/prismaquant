@@ -233,7 +233,7 @@ class Mul1ScaleAdapter(nn.Module):
     """Wrap a Linear or a bias-free callable. Register only two trainable vectors."""
 
     def __init__(self, base: nn.Linear | Callable[[Tensor], Tensor], in_f: int | None = None,
-                 out_f: int | None = None, *, bias: Tensor | None = None):
+                 out_f: int | None = None, *, bias: Tensor | None = None, train_input: bool = False):
         super().__init__()
         if isinstance(base, nn.Linear):
             _qad_require(bias is None and in_f in (None, base.in_features) and out_f in (None, base.out_features),
@@ -255,7 +255,8 @@ class Mul1ScaleAdapter(nn.Module):
         if isinstance(base, nn.Module):
             base.requires_grad_(False)
         self.register_buffer("bias", None if bias is None else bias.detach())
-        self.log_r_u = nn.Parameter(torch.zeros(in_f, dtype=torch.float32, device=device))
+        # The locked Stage 4 policy trains the output scale only; train_input=True is the opt-in joint fit.
+        self.log_r_u = nn.Parameter(torch.zeros(in_f, dtype=torch.float32, device=device), requires_grad=train_input)
         self.log_r_v = nn.Parameter(torch.zeros(out_f, dtype=torch.float32, device=device))
 
     @property
@@ -558,19 +559,45 @@ def _qad_read_exact(f: BinaryIO, count: int, name: str) -> bytes:
     return b"".join(chunks)
 
 
-def _qad_check_scale(name: str, data: bytes, update: bytes, count: int) -> None:
-    old = torch.frombuffer(bytearray(data), dtype=torch.float16)
-    _qad_finite(old, name)
+def _qad_check_scale(name: str, data: bytes, update: bytes, count: int, dtype: torch.dtype = torch.float16) -> None:
+    old = torch.frombuffer(bytearray(data), dtype=dtype)
+    _qad_finite(old.float(), name)
     size = count * old.element_size()
     _qad_require(data[size:] == update[size:], f"padding changed at {name}")
-    new = torch.frombuffer(bytearray(update[:size]), dtype=torch.float16)
-    _qad_require(_qad_same_sign(old[:count], new) and _qad_normal(new),
+    new = torch.frombuffer(bytearray(update[:size]), dtype=dtype)
+    _qad_require(_qad_same_sign(old[:count].float(), new.float()) and _qad_normal_for(new),
                  f"sign, zero mask or normal range changed at {name}")
+
+
+def _qad_normal_for(x: Tensor) -> bool:
+    """FP16 keeps the FP16 normal range; BF16 keeps a finite, normal BF16 value on every live entry."""
+    if x.dtype == torch.float16:
+        return _qad_normal(x)
+    live = x.float()[x != 0].abs()
+    return bool(torch.isfinite(live).all() and (live >= torch.finfo(torch.bfloat16).tiny).all())
+
+
+@torch.no_grad()
+def materialize_output_scales(sv: Tensor, r_v: Tensor) -> Tensor:
+    """The default ``sv``-only Stage 4 update: ``sv * r_v`` in FP64, cast once to the stored dtype.
+
+    The input scale keeps its stored bits, so no rebalancing is possible: an output scale that leaves the stored
+    dtype's normal range, changes sign or loses a live value needs a full repack and rescore instead."""
+    _qad_require(sv.dtype in (torch.float16, torch.bfloat16), "expected an F16 or BF16 output scale")
+    _qad_positive(r_v, sv[:r_v.numel()].shape)
+    value = sv[:r_v.numel()].double() * r_v.double()
+    out = sv.clone()
+    out[:r_v.numel()] = value.to(sv.dtype)
+    _qad_require(_qad_same_sign(sv[:r_v.numel()].float(), out[:r_v.numel()].float())
+                 and _qad_normal_for(out[:r_v.numel()]),
+                 "the output-only update needs rebalancing; require a full repack and rescore")
+    return out
 
 
 def _qad_stream(f: BinaryIO, header: ShardHeader, dst: BinaryIO | None = None,
                 replacements: Mapping[str, bytes] | None = None,
-                active: Mapping[str, int] | None = None) -> tuple[str, dict[str, str]]:
+                active: Mapping[str, int] | None = None,
+                dtypes: Mapping[str, torch.dtype] | None = None) -> tuple[str, dict[str, str]]:
     """Hash the source while copying. Read back the staged file when dst is absent."""
     prefix = header.prefix
     payload_offset = len(prefix)
@@ -595,7 +622,7 @@ def _qad_stream(f: BinaryIO, header: ShardHeader, dst: BinaryIO | None = None,
             if marker := next((m for m in _MARKERS if name.endswith(m)), None):
                 _qad_require(data == _MARKERS[marker], f"wrong {marker[1:]} marker at {name}")
             if active and name in active:
-                _qad_check_scale(name, data, update, active[name])
+                _qad_check_scale(name, data, update, active[name], (dtypes or {}).get(name, torch.float16))
             if dst is not None:
                 _qad_write(dst, data if update is None else update)
             left -= count
@@ -609,24 +636,36 @@ def rewrite_mul1_scales_safetensors(
     balances: Mapping[str, PeakBalanceResult] | None = None,
     logical_shapes: Mapping[str, tuple[int, int]] | None = None,
     norm_keys: Iterable[str] = (),
+    joint: bool | None = None,
 ) -> RewriteReceipt:
-    """Stage one shard. Require both scales, a plan and independent logical dimensions per leaf."""
+    """Stage one shard with independent logical dimensions per leaf.
+
+    The default is the locked ``sv``-only policy: only output scales change, and the input scale streams verbatim
+    as a frozen span. A joint update is opt-in: ``joint=True``, or balance plans for every leaf (the explicit legacy
+    request), also rewrites the input scale. F16 and BF16 scale leaves keep their dtype, sign, zero mask and normal
+    range."""
     balances, logical_shapes = balances or {}, logical_shapes or {}
-    _qad_require(updates and balances.keys() == logical_shapes.keys(), "missing updates or logical shapes")
+    joint = bool(balances) if joint is None else joint
+    _qad_require(updates and type(joint) is bool, "missing updates or logical shapes")
+    _qad_require(not joint or balances.keys() == logical_shapes.keys(), "a joint update needs a balance plan per leaf")
+    _qad_require(joint or not balances, "an sv-only update has no balance plan")
     with _qad_open_readonly(src_path) as (fd, header):
         leaves = _qad_leaves(header)
         active: dict[str, int] = {}
-        for name, plan in balances.items():
-            _qad_check_plan(plan)
+        dtypes: dict[str, torch.dtype] = {}
+        for name, dims in logical_shapes.items():
+            if joint:
+                _qad_check_plan(balances[name])
             _qad_require(name in leaves, f"unknown leaf at {name}")
             leaf = leaves[name]
-            _qad_require(leaf.suh_dtype == "F16", "fixed-span scale updates require F16")
-            dims = logical_shapes[name]
+            _qad_require(leaf.suh_dtype == leaf.svh_dtype in _QAD_FLOATS, f"unsupported scale dtype at {name}")
             _qad_require(isinstance(dims, (tuple, list)) and len(dims) == 2, f"invalid shape at {name}")
             slack = 1 if leaf.codec == "atgq1" else PAD_TO  # ATGQ1 has no padding.
             for suffix, count, pad in zip(leaf.scale_suffixes, dims, (leaf.in_pad, leaf.out_pad)):
                 _qad_require(type(count) is int and pad - slack < count <= pad, f"bad logical size at {name}")
-                active[leaf.keys[suffix]] = count
+                if joint or suffix == leaf.scale_suffixes[1]:
+                    active[leaf.keys[suffix]] = count
+                    dtypes[leaf.keys[suffix]] = _QAD_FLOATS[leaf.suh_dtype]
         norms = tuple(norm_keys)
         _qad_require(all(type(k) is str and k.lower().endswith("norm.weight") for k in norms), "unexpected norm key")
         _qad_require(updates.keys() == active.keys() | set(norms) and updates.keys() <= header.tensors.keys(),
@@ -642,16 +681,48 @@ def rewrite_mul1_scales_safetensors(
             _qad_require(len(raw) == end - start, f"length mismatch at {key}")
             replacements[key] = raw
         with os.fdopen(fd, "rb", closefd=False) as src, _qad_atomic(Path(dst_path)) as dst:
-            before, old = _qad_stream(src, header, dst, replacements, active)
+            before, old = _qad_stream(src, header, dst, replacements, active, dtypes)
             dst.flush()
             after, observed = _qad_stream(dst, header)
             changed = {k: bytes_sha256hex(data) for k, data in replacements.items()}
             _qad_require(observed == old | changed, "updated or frozen tensor digest differs")
             changed = {k: h for k, h in changed.items() if old[k] != h}
             receipt = RewriteReceipt(
-                before, after, changed, {k: h for k, h in old.items() if k.endswith(_QAD_FROZEN)},
+                before, after, changed, {k: h for k, h in old.items() if k.endswith(_QAD_FROZEN) or (
+                    not joint and any(k == leaves[n].keys[leaves[n].scale_suffixes[0]] for n in logical_shapes))},
                 {k: asdict(p) for k, p in balances.items()}, (), bytes_sha256hex(header.raw),
                 {k: h for k, h in old.items() if k not in changed},
             )
             json.dumps(asdict(receipt), allow_nan=False)
     return receipt
+
+
+def fit_output_scales(src_path: PathLike, dst_path: PathLike, ratios: Mapping[str, Tensor],
+                      logical_shapes: Mapping[str, tuple[int, int]]) -> RewriteReceipt:
+    """Apply ``sv``-only Stage 4 ratios to the leaves of one shard and verify the reloaded file independently.
+
+    Each new output scale is ``materialize_output_scales(sv, r_v)``. After the rewrite, the written file is read back:
+    every frozen span (trellis, marker, input scale) must equal the source bytes and every output scale the bytes
+    computed here."""
+    from safetensors.torch import load_file
+
+    source = load_file(str(src_path))
+    leaves = inspect_mul1_header(src_path)
+    updates = {}
+    for name, r_v in ratios.items():
+        leaf = leaves[name]
+        key = leaf.keys[leaf.scale_suffixes[1]]
+        updates[key] = materialize_output_scales(source[key], r_v)
+    receipt = rewrite_mul1_scales_safetensors(src_path, dst_path, updates, logical_shapes=logical_shapes)
+    written = load_file(str(dst_path))
+    _qad_require(written.keys() == source.keys(), "the rewrite changed the tensor inventory")
+    for key, tensor in written.items():
+        expected = updates.get(key, source[key])
+        _qad_require(_qad_tensor_bytes(tensor) == _qad_tensor_bytes(expected), f"reloaded bytes differ at {key}")
+    return receipt
+
+
+def fit_selected_and_uniform_arms(arms: Mapping[str, tuple]) -> dict[str, RewriteReceipt]:
+    """Fit the selected arm and its matched-byte uniform control the same way; standing needs both receipts."""
+    _qad_require(arms.keys() == {"selected", "control"}, "fit both the selected arm and the uniform control")
+    return {name: fit_output_scales(*arm) for name, arm in arms.items()}
