@@ -722,19 +722,24 @@ def test_files_a_module_globs_below_its_own_directory_are_library_data(tmp_path)
     assert 'prismaquant/other.py' not in data
 
 
+PLUGINS = {'prismaquant/tessera_lane.py', 'prismaquant/family_lane.py'}
+
+
 @pytest.mark.parametrize('operand,expected', [
-    ('spec.plugin', {'prismaquant/tessera_lane.py'}),
-    ('name', {'prismaquant/tessera_lane.py', 'prismaquant/evaluator.py'}),
+    ('spec.plugin', PLUGINS),
+    ('family.plugin', PLUGINS),  # A format family's own plugin (the ATGQ1 family of the exl3 lane).
+    ('name', PLUGINS | {'prismaquant/evaluator.py'}),
 ])
 def test_lane_plugin_reads_only_its_field_and_other_loaders_keep_all_data_names(tmp_path, operand, expected):
     found = evidence(tmp_path, {
         'prismaquant/lane_spec.py': ('from importlib import import_module\nfrom pathlib import Path\n'
                                      '_SPEC_DIR = Path(__file__).resolve().parent / "lane_specs"\n'
                                      'SPECS = list(_SPEC_DIR.glob("*.json"))\n'
-                                     f'def plugin(spec, name): return import_module({operand})\n'),
+                                     f'def plugin(spec, family, name): return import_module({operand})\n'),
         'prismaquant/lane_specs/tessera.json': ('{"plugin":"prismaquant.tessera_lane",'
+                                                '"format_families":[{"id":"f","plugin":"prismaquant.family_lane"}],'
                                                 '"kl_evaluator":{"entrypoint":"prismaquant.evaluator:main"}}'),
-        'prismaquant/tessera_lane.py': '', 'prismaquant/evaluator.py': ''})
+        'prismaquant/tessera_lane.py': '', 'prismaquant/family_lane.py': '', 'prismaquant/evaluator.py': ''})
     assert found.of('prismaquant/lane_spec.py')[0] == expected
 
 
