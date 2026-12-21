@@ -184,41 +184,77 @@ def render_atgq1(trellis, su, sv, rate, *, dtype=None):
 
 
 PQX_SUMMARY = dict(quant_method="pqx", format_version="1.0", compat_profile="pqx-1.0")
-_ATGQ_FIELDS = frozenset({"quant_format", "codebook", "bits_per_weight", "rotation", "tile_words", "logical_shape",
-                          "stored_tensors", "compute_hint"})
+#: Public descriptor fields per leaf format. A publisher writes only these; the validator refuses any other field.
+DESCRIPTOR_FIELDS = {
+    QUANT_FORMAT: frozenset({"quant_format", "codebook", "bits_per_weight", "rotation", "tile_words", "logical_shape",
+                             "stored_tensors", "compute_hint"}),
+    "rtq1": frozenset({"quant_format", "codebook", "bits_per_weight", "ka", "period16_mask", "tile_words", "rotation",
+                       "mul1_multiplier", "logical_shape", "stored_tensors", "compute_hint"}),
+    "mul1": frozenset({"quant_format", "codebook", "bits_per_weight", "mul1_multiplier", "logical_shape",
+                       "stored_tensors", "compute_hint", "rotation"}),
+    "fp8_e4m3": frozenset({"quant_format", "scale_strategy", "block_structure", "rotation", "stored_tensors"}),
+    "nvfp4": frozenset({"quant_format", "scale_strategy", "group_size", "rotation", "stored_tensors"}),
+    "bf16": frozenset({"quant_format", "stored_tensors"}),
+    "fp16": frozenset({"quant_format", "stored_tensors"}),
+}
+PQX_TOKENS = frozenset({"atgq1", "custom_rotation", "bf16_scales", "rtq1", "extended_half_rates", "period16_mask",
+                        "arbitrary_period16_mask", "per_expert_mixed_k", "split_gate_up_k", "native_fp8_fp4"})
 _LEGACY_SUFFIX = {"mul1": "trellis", "rtq1": "ext.trellis"}
-_NATIVE_FORMATS = frozenset({"fp8_e4m3", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4", "nvfp4", "fp16", "bf16"})
-_LEAF_SUFFIXES = frozenset({"ext.trellis", "trellis", "atgq1", "su", "sv", "mul1", "suh", "svh", "bias"})
+_PLAIN_FORMATS = ("bf16", "fp16")
+_FLOAT_DTYPES = ("F16", "BF16", "F32")
+
+
+def tensor_owner(key):
+    """The leaf that owns a physical tensor key: ``<leaf>.ext.<x>`` or ``<leaf>.<suffix>``."""
+    if ".ext." in key:
+        leaf, _, suffix = key.partition(".ext.")
+        return leaf, "ext." + suffix
+    leaf, _, suffix = key.rpartition(".")
+    _require(leaf and suffix, f"tensor key {key!r}")
+    return leaf, suffix
+
+
+def _native_planes(fmt, meta, own):
+    from .exl3_spec import _native_shapes
+
+    weight = own.get("weight_packed", own.get("weight"))
+    _require(weight is not None and len(weight["shape"]) == 2, "native weight plane")
+    out_f, cols = weight["shape"]
+    in_f = 2 * cols if "weight_packed" in own else cols
+    shapes = _native_shapes(fmt, dict(in_f=in_f, out_f=out_f), meta, own, {})
+    return {k: dict(dtype=d, shape=list(shape)) for k, (d, shape) in shapes.items()}
 
 
 def derive_pqx_tokens(qcfg, shard_headers, markers):
-    """Check every leaf of a ``pqx-1.0`` release and return ``(must_understand, trellis codecs)`` from the tensors.
+    """Check every physical owner of a ``pqx-1.0`` release; return ``(must_understand, trellis codecs)``.
 
-    Each leaf dispatches on ``quant_format`` before any tensor check, so the F16/BF16 ``.su``/``.sv`` of an ATGQ1
-    leaf never meet the packed mul1 scale rules, and a relabeled leaf fails on its tensor set or marker.
-    ``markers`` maps each ``.atgq1`` and ``.mul1`` key to its four stored bytes."""
+    Each owner dispatches on ``quant_format`` before any tensor check, so the F16/BF16 ``.su``/``.sv`` of an ATGQ1
+    leaf never meet the packed mul1 scale rules and a relabeled leaf fails on its tensor set or marker. Defaults apply
+    to every owner, so a plain tensor needs an explicit plain override. Every plane must be expected: no unknown
+    suffix is filtered out. ``markers`` maps each ``.atgq1`` and ``.mul1`` key to its four stored bytes."""
     from .exl3_spec import (EXTENDED_FORMAT, MUL1_MULTIPLIER, expand_leaf_storage, extended_leaf_tokens,
                             moe_cohort_tokens, resolve_moe_expert_role)
 
     tensors = {k: h for shard in shard_headers.values() for k, h in shard["tensors"].items()}
-    trellis = sorted({k.removesuffix(".ext.trellis") if k.endswith(".ext.trellis") else k.removesuffix(".trellis")
-                      for k in tensors if k.endswith(".trellis")})
+    owners = {}
+    for key, header in tensors.items():
+        leaf, suffix = tensor_owner(key)
+        owners.setdefault(leaf, {})[suffix] = header
     if "tensor_storage" in qcfg:
         storage = qcfg["tensor_storage"]
     else:
-        storage = expand_leaf_storage(qcfg.get("leaf_defaults", {}), qcfg.get("leaf_overrides", {}),
-                                      sorted(set(trellis) | set(qcfg.get("leaf_overrides", {}))))
-    _require(set(trellis) <= storage.keys(), "a trellis leaf has no descriptor")
-    required, codecs, experts = set(), set(), {}
+        storage = expand_leaf_storage(qcfg.get("leaf_defaults", {}), qcfg.get("leaf_overrides", {}), sorted(owners))
+    _require(storage.keys() == owners.keys(), f"owners without descriptors {sorted(owners.keys() ^ storage.keys())[:3]}")
+    required, codecs, experts, suffixes = set(), set(), {}, {}
     for leaf, meta in storage.items():
-        own = {k[len(leaf) + 1:]: h for k, h in tensors.items()
-               if k.startswith(leaf + ".") and k[len(leaf) + 1:] in _LEAF_SUFFIXES}
-        fmt = meta.get("quant_format")
+        own, fmt = owners[leaf], meta.get("quant_format")
+        _require(fmt in DESCRIPTOR_FIELDS and meta.keys() <= DESCRIPTOR_FIELDS[fmt], f"{leaf} descriptor {sorted(meta)}")
+        rate = None
         if fmt == QUANT_FORMAT:
-            _require(meta.keys() <= _ATGQ_FIELDS and meta.get("codebook") == CODEBOOK, f"{leaf} descriptor")
             rate, rot = meta.get("bits_per_weight"), meta.get("rotation")
             atgq_rate(rate)
-            _require(isinstance(rot, dict) and rot.keys() == {"kind", "block_size", "sides", "scale_dtype"}
+            _require(meta.get("codebook") == CODEBOOK and isinstance(rot, dict)
+                     and rot.keys() == {"kind", "block_size", "sides", "scale_dtype"}
                      and (rot["kind"], rot["block_size"], rot["sides"]) == ("none", 0, "none"), f"{leaf} rotation")
             shape = meta.get("logical_shape")
             layout = check_atgq_tensors(own, rate, rot["scale_dtype"], None if shape is None else shape[::-1])
@@ -226,22 +262,38 @@ def derive_pqx_tokens(qcfg, shard_headers, markers):
             _require(markers.get(f"{leaf}.atgq1") == MARKER.to_bytes(4, "little"), f"{leaf} marker")
             required |= required_tokens(rot["scale_dtype"])
         elif fmt in _LEGACY_SUFFIX:
-            _require({_LEGACY_SUFFIX[fmt], "mul1", "suh", "svh"} <= own.keys()
-                     <= {_LEGACY_SUFFIX[fmt], "mul1", "suh", "svh", "bias"}, f"{leaf} legacy tensor set")
+            trellis = "ext.trellis" if "ext.trellis" in own else "trellis"
+            _require(fmt == "mul1" or trellis == "ext.trellis", f"{leaf} rtq1 requires .ext.trellis")
+            _require({trellis, "mul1", "suh", "svh"} <= own.keys() <= {trellis, "mul1", "suh", "svh", "bias"}
+                     and meta.get("mul1_multiplier") == MUL1_MULTIPLIER, f"{leaf} legacy tensor set")
             _require(markers.get(f"{leaf}.mul1") == MUL1_MULTIPLIER.to_bytes(4, "little"), f"{leaf} mul1 marker")
             rate = meta.get("bits_per_weight")
+            suffixes[leaf] = trellis
             if fmt == "rtq1":
                 required |= {"rtq1"} | extended_leaf_tokens(EXTENDED_FORMAT, rate, meta.get("period16_mask"),
                                                             meta.get("rotation"))
+        elif fmt in _PLAIN_FORMATS:
+            _require("weight" in own and own.keys() <= {"weight", "bias", "e_score_correction_bias"}
+                     or len(own) == 1 and own.keys() <= {"bias", "expert_bias", "e_score_correction_bias"},
+                     f"{leaf} plain tensor set {sorted(own)}")
+            _require(all(h["dtype"] in _FLOAT_DTYPES for h in own.values()), f"{leaf} plain dtype")
         else:
-            _require(fmt in _NATIVE_FORMATS and not own.keys() & {"ext.trellis", "trellis", "atgq1", "mul1"},
-                     f"{leaf} format {fmt!r}")
-            rate = None
-            required |= {"native_fp8_fp4"} if fmt not in ("fp16", "bf16") else set()
+            layout = meta.get("scale_strategy"), meta.get("group_size")
+            _require(layout == ("tensor_group", 16) if fmt == "nvfp4" else
+                     layout[0] in ("block", "channel") and layout[1] is None, f"{leaf} native scale layout")
+            expected = _native_planes(fmt, meta, own)
+            _require({k: dict(dtype=h["dtype"], shape=list(h["shape"])) for k, h in own.items()} == expected,
+                     f"{leaf} native planes")
+            required.add("native_fp8_fp4")
         codecs.add(fmt)
         if rate is not None and (role := resolve_moe_expert_role(leaf)) is not None:
-            experts[role] = rate
-    required |= set(moe_cohort_tokens(experts, True)[0]) if experts else set()
+            experts[leaf] = role, rate
+    if experts:
+        tokens, _, mixed = moe_cohort_tokens({role: rate for role, rate in experts.values()}, True)
+        required |= set(tokens)
+        for leaf, (role, _) in experts.items():
+            _require(leaf not in suffixes or (role[0], role[2]) not in mixed or suffixes[leaf] == "ext.trellis",
+                     f"{leaf} in a mixed-rate cohort requires .ext.trellis")
     return sorted(required), codecs & {QUANT_FORMAT, *_LEGACY_SUFFIX}
 
 
@@ -255,5 +307,7 @@ def validate_pqx_1_0(cfg, qcfg, shard_headers, markers):
              "pqx-1.0 summary or sidecar parity")
     required, codecs = derive_pqx_tokens(qcfg, shard_headers, markers)
     _require(summary.get("codebook") == (CODEBOOK if codecs == {QUANT_FORMAT} else "mul1"), "summary codebook")
-    _require(set(required) <= set(summary.get("must_understand", ())), f"must_understand lacks {required}")
+    declared = set(summary.get("must_understand", ()))
+    _require(declared <= PQX_TOKENS, f"unsupported must_understand {sorted(declared - PQX_TOKENS)}")
+    _require(set(required) <= declared, f"must_understand lacks {required}")
     return required

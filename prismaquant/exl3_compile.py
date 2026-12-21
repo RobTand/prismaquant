@@ -7,6 +7,7 @@ pass, rebuilds ``config.json`` and the quantization sidecar from the emitted hea
 strict or extended and publishes it with one rename. By default, each tensor must match its input SHA-256.
 """
 import copy
+from dataclasses import dataclass
 import json
 import math
 import os
@@ -1144,32 +1145,48 @@ def _pool_collection(main, reader, keys, sizes=None, hidden_keys=frozenset(), po
 
 #: Price-row, pool and solve fields that must never reach a published checkpoint.
 PROVENANCE_DENIED_KEYS = frozenset({
-    "cache_key", "cal_id", "source_id", "exl3_version", "sigma_reg", "seed", "scale_fit", "b2", "b2_seq", "b2_raw",
-    "b2_fold", "wire_sha256", "assignment_sha256", "solve_sha256", "receipt", "receipts", "calibration", "fit_ids",
-    "encoder", "hostname", "host", "pool", "proxy_error", "recoverable", "health"})
+    "cache_key", "cal_id", "source_id", "exl3_version", "encoder_version", "sigma_reg", "seed", "scale_fit", "b2",
+    "b2_seq", "b2_raw", "b2_fold", "b2_z", "theta_sha256", "fit_ids_sha256", "wire_sha256", "assignment_sha256",
+    "solve_sha256", "receipt", "receipts", "calibration", "fit_ids", "encoder", "hostname", "host", "pool",
+    "proxy_error", "recoverable", "health"})
 _IPV4 = re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])")
 
 
-def scan_provenance(release, deny=()):
-    """Refuse encoder provenance in every metadata document of a release.
+def _private_values(private):
+    """Every string value of the run's private identifiers (a calibration id, a digest, a path, a host name)."""
+    values = []
+    for value in private.values():
+        values.extend(value if isinstance(value, (list, tuple, set, frozenset)) else [value])
+    return [str(v) for v in values if v is not None and len(str(v)) >= 4]
 
-    The scan reads ``config.json``, the decoded sidecar, the index and each shard ``__metadata__``. It refuses a
-    denied key, an absolute or ``file:`` path, an IPv4 address and any caller ``deny`` string (a calibration id,
-    a solve digest, a host name). Receipts stay in the run directory."""
+
+def scan_provenance(release, private):
+    """Refuse encoder provenance in every metadata surface of a release.
+
+    The scan reads ``config.json``, the decoded sidecar, the index, each shard ``__metadata__`` and every tensor name.
+    It refuses a denied or private field name, an absolute or ``file:`` path, an IPv4 address and every value of
+    ``private``, the run's own identifiers. Receipts stay in the run directory."""
     from .exl3_spec import read_exl3_sidecar
 
     release = Path(release)
-    docs = {"config.json": json.loads(_read_regular(release / "config.json")),
-            "sidecar": read_exl3_sidecar(release)}
+    docs = {"config.json": json.loads(_read_regular(release / "config.json")), "sidecar": read_exl3_sidecar(release)}
     if (release / INDEX).exists():
         docs[INDEX] = json.loads(_read_regular(release / INDEX))
     shards, _, _, _ = read_checkpoint_headers(release)
-    docs |= {name: shard.get("__metadata__", {}) for name, shard in shards.items()}
+    for name, shard in shards.items():
+        docs[f"{name} __metadata__"] = shard.get("__metadata__", {})
+        docs[f"{name} tensor names"] = sorted(shard["tensors"])
+    refuse_provenance(docs, private)
+
+
+def refuse_provenance(docs, private):
+    """Walk metadata documents; refuse denied or private field names and private, path or IPv4 values."""
+    denied_keys, denied_values = PROVENANCE_DENIED_KEYS | set(private), _private_values(private)
 
     def walk(node, where):
         if isinstance(node, dict):
             for key, value in node.items():
-                if key in PROVENANCE_DENIED_KEYS:
+                if key in denied_keys:
                     raise ValueError(f"provenance field {key!r} in {where}")
                 walk(key, where)
                 walk(value, where)
@@ -1177,46 +1194,108 @@ def scan_provenance(release, deny=()):
             for item in node:
                 walk(item, where)
         elif isinstance(node, str):
-            if node.startswith(("/", "file:", "~")) or _IPV4.search(node) or any(d and d in node for d in deny):
+            if node.startswith(("/", "file:", "~")) or _IPV4.search(node) or any(v in node for v in denied_values):
                 raise ValueError(f"provenance value {node[:40]!r} in {where}")
 
     for where, doc in docs.items():
         walk(doc, where)
 
 
-def pqx_leaf(key, tensors):
-    """The ``pqx-1.0`` descriptor and wire tensors of one pool entry. Extended legacy leaves become ``rtq1``."""
+def tensor_sha256(tensor):
+    """SHA-256 of a tensor's stored bytes, the pin form of pool and source digests."""
+    import torch
+
+    return bytes_sha256hex(tensor.detach().contiguous().cpu().reshape(-1).view(torch.uint8).numpy().tobytes())
+
+
+@dataclass(frozen=True)
+class PqxLeaf:
+    """One selected leaf: its public descriptor, wire planes by suffix, the pin of every plane, and its logical
+    quantizable parameter count (the bpp denominator)."""
+    descriptor: dict
+    tensors: dict
+    pins: dict
+    params: int
+
+
+def pqx_leaf(key, tensors, pins, params):
+    """The ``pqx-1.0`` leaf of one pool entry. Extended legacy leaves become ``rtq1``; both legacy forms carry the
+    integer ``mul1_multiplier`` the reader requires."""
     from . import atgq_spec
 
     if key.quant_format == atgq_spec.QUANT_FORMAT:
-        return atgq_spec.leaf_descriptor(key.rate, key.scale_dtype), dict(tensors)
-    desc = key.descriptor
-    if desc.quant_format != EXTENDED_FORMAT:
-        return dict(quant_format="mul1", bits_per_weight=_whole(key.rate)), dict(tensors)
-    return dict(quant_format="rtq1", codebook=CODEBOOK, bits_per_weight=_whole(key.rate), ka=desc.ka,
-                period16_mask=desc.period16_mask, tile_words=desc.tile_words, rotation=desc.rotation_dict), dict(tensors)
+        desc = atgq_spec.leaf_descriptor(key.rate, key.scale_dtype)
+    elif key.descriptor.quant_format != EXTENDED_FORMAT:
+        desc = dict(quant_format="mul1", bits_per_weight=_whole(key.rate), mul1_multiplier=MUL1_MULTIPLIER)
+    else:
+        d = key.descriptor
+        desc = dict(quant_format="rtq1", codebook=CODEBOOK, bits_per_weight=_whole(key.rate), ka=d.ka,
+                    period16_mask=d.period16_mask, tile_words=d.tile_words, rotation=d.rotation_dict,
+                    mul1_multiplier=MUL1_MULTIPLIER)
+    return PqxLeaf(desc, dict(tensors), dict(pins), params)
 
 
-def compile_pqx_release(output_dir, leaves, *, config, passthrough=None, sidecar_compression="zstd", deny=()):
+def _shard_plan(sizes, shard_bytes):
+    """Consecutive tensor groups of at most ``shard_bytes`` (one oversized tensor fills a shard alone)."""
+    shards, current, used = [], [], 0
+    for name, size in sizes:
+        if current and used + size > shard_bytes:
+            shards.append(current)
+            current, used = [], 0
+        current.append(name)
+        used += size
+    return shards + ([current] if current else [])
+
+
+def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None, sidecar_compression="zstd",
+                        shard_size_mb=4096, assets=None):
     """Publish a native ``pqx-1.0`` release: ``quant_method: "pqx"``, ``compat_profile: "pqx-1.0"``.
 
-    ``leaves`` maps a leaf to ``(descriptor, {suffix: tensor})`` (``pqx_leaf`` builds them from pool entries);
-    ``passthrough`` maps plain tensor names to tensors. ``must_understand``, ``bits`` and the summary codebook are
-    derived from the emitted tensors. The sidecar is compact UTF-8 JSON with ``leaf_defaults``/``leaf_overrides``.
-    The release is validated by ``validate_pqx_1_0`` and the provenance scan before its atomic rename."""
+    ``leaves`` maps each selected leaf to a ``PqxLeaf``; ``passthrough`` maps plain tensor names to tensors;
+    ``assets`` maps file names to source paths. Fail-closed rules: a physical name may come from one place only; every
+    selected plane must match its pin before the write and again in the written shard before the atomic rename; every
+    descriptor uses its public field allowlist; every physical owner gets a descriptor (plain owners an explicit
+    ``bf16``/``fp16`` override); ``must_understand``, the codebook and ``bits`` (payload bytes over logical quantizable
+    parameters, BF16 leaves included) derive from the emitted tensors; and the metadata scan refuses ``private``."""
+    import torch
     from safetensors.torch import save_file
-    from .atgq_spec import CODEBOOK as ATGQ_CODEBOOK, PQX_SUMMARY, QUANT_FORMAT, derive_pqx_tokens, validate_pqx_1_0
+    from .atgq_spec import (CODEBOOK as ATGQ_CODEBOOK, DESCRIPTOR_FIELDS, PQX_SUMMARY, QUANT_FORMAT, derive_pqx_tokens,
+                            tensor_owner, validate_pqx_1_0)
 
-    output_dir = Path(output_dir)
+    output_dir, passthrough = Path(output_dir), dict(passthrough or {})
     sidecar = SIDECAR_NAME_BY_COMPRESSION[require_sidecar_compression(sidecar_compression)]
     if os.path.lexists(output_dir) or not leaves:
         raise FileExistsError(f"{output_dir} exists or the release has no leaves")
-    tensors = {f"{leaf}.{suffix}": t.contiguous() for leaf, (_, ts) in leaves.items() for suffix, t in ts.items()}
-    tensors |= {k: t.contiguous() for k, t in (passthrough or {}).items()}
-    codecs = {desc["quant_format"] for desc, _ in leaves.values()} & {QUANT_FORMAT, "rtq1", "mul1"}
-    trellis = [ts for _, ts in leaves.values() if {"ext.trellis", "trellis"} & ts.keys()]
-    payload = sum(t.numel() * t.element_size() for ts in trellis for s, t in ts.items() if s not in ("atgq1", "mul1"))
-    params = sum(math.prod(t.shape[:2]) * 256 for ts in trellis for s, t in ts.items() if s.endswith("trellis"))
+    if not isinstance(private, dict) or not private:
+        raise ValueError("the provenance scan needs the run's private identifiers")
+    planes = {}
+    for leaf, entry in leaves.items():
+        fmt = entry.descriptor.get("quant_format")
+        if fmt not in DESCRIPTOR_FIELDS or not entry.descriptor.keys() <= DESCRIPTOR_FIELDS[fmt]:
+            raise ValueError(f"{leaf}: descriptor field outside the public allowlist")
+        if entry.pins.keys() != entry.tensors.keys() or type(entry.params) is not int or entry.params <= 0:
+            raise ValueError(f"{leaf}: every plane needs a pin and the leaf a parameter count")
+        for suffix, tensor in entry.tensors.items():
+            if tensor_sha256(tensor) != entry.pins[suffix]:
+                raise ValueError(f"{leaf}.{suffix}: plane differs from its selected pin")
+            planes[f"{leaf}.{suffix}"] = tensor
+    plain = {}
+    for name, tensor in passthrough.items():
+        owner = tensor_owner(name)[0]
+        if name in planes or owner in leaves:
+            raise ValueError(f"duplicate physical tensor {name}: passthrough cannot replace a selected plane")
+        plain.setdefault(owner, set()).add("fp16" if tensor.dtype == torch.float16 else "bf16")
+    if any(len(formats) > 1 for formats in plain.values()):
+        raise ValueError("a plain owner mixes FP16 and other float planes")
+    storage = {leaf: copy.deepcopy(entry.descriptor) for leaf, entry in leaves.items()}
+    storage |= {owner: dict(quant_format=formats.pop()) for owner, formats in plain.items()}
+    # Refuse before any write; the scan of the written release below covers every published surface again.
+    refuse_provenance({"config": _strip_provenance(config), "descriptors": storage,
+                       "tensor names": sorted(planes | passthrough)}, private)
+    codecs = {e.descriptor["quant_format"] for e in leaves.values()} & {QUANT_FORMAT, "rtq1", "mul1"}
+    payload = sum(t.numel() * t.element_size() for e in leaves.values() for s, t in e.tensors.items()
+                  if s not in ("atgq1", "mul1"))
+    tensors = {k: t.detach().contiguous().cpu() for k, t in (planes | passthrough).items()}
     with TemporaryDirectory(dir=output_dir.parent, prefix=f".{output_dir.name}-") as tmp:
         raw, release = Path(tmp, "raw.safetensors"), Path(tmp, "release")
         release.mkdir()
@@ -1227,12 +1306,27 @@ def compile_pqx_release(output_dir, leaves, *, config, passthrough=None, sidecar
         header.pop("__metadata__", None)
         parts = {k: (h, (str(raw), 8 + length + h["data_offsets"][0], 8 + length + h["data_offsets"][1]))
                  for k, h in header.items()}
-        files = {}
-        _, _, _, files["model.safetensors"] = write_aligned_shard(release / "model.safetensors", parts)
-        storage = compact_leaf_storage({leaf: copy.deepcopy(desc) for leaf, (desc, _) in leaves.items()})
-        shards, markers, _, _ = read_checkpoint_headers(release)
+        order = tiered_tensor_order({k: end - begin for k, (_, (_, begin, end)) in parts.items()})
+        groups = _shard_plan([(k, parts[k][1][2] - parts[k][1][1]) for k in order], shard_size_mb << 20)
+        names = (["model.safetensors"] if len(groups) == 1
+                 else [f"model-{i:05}-of-{len(groups):05}.safetensors" for i in range(1, len(groups) + 1)])
+        files, weight_map = {}, {}
+        for name, group in zip(names, groups, strict=True):
+            _, _, _, files[name] = write_aligned_shard(release / name, {k: parts[k] for k in group})
+            weight_map |= dict.fromkeys(group, name)
+        shards, markers, starts, _ = read_checkpoint_headers(release)
+        for name, shard in shards.items():  # The written spans of every selected plane match their pins.
+            data = (release / name).read_bytes()
+            for key, h in shard["tensors"].items():
+                if key in planes:
+                    leaf, suffix = key.rsplit(".ext.", 1) if ".ext." in key else key.rsplit(".", 1)
+                    suffix = "ext." + suffix if ".ext." in key else suffix
+                    begin, end = h["data_offsets"]
+                    if bytes_sha256hex(data[starts[name] + begin:starts[name] + end]) != leaves[leaf].pins[suffix]:
+                        raise ValueError(f"{key}: written span differs from its selected pin")
+        storage = compact_leaf_storage(storage)
         required, _ = derive_pqx_tokens(storage, shards, markers)
-        summary = dict(PQX_SUMMARY, bits=8 * payload / params if params else 16.0,
+        summary = dict(PQX_SUMMARY, bits=8 * payload / sum(e.params for e in leaves.values()),
                        codebook=ATGQ_CODEBOOK if codecs == {QUANT_FORMAT} else CODEBOOK, must_understand=required)
         cfg = _strip_provenance(config) | {"quantization_config": summary}
         qcfg = summary | storage
@@ -1242,10 +1336,77 @@ def compile_pqx_release(output_dir, leaves, *, config, passthrough=None, sidecar
         body = codec.encoded(qcfg)
         files[sidecar] = _publish_bytes(release / sidecar, body + b"\n" if sidecar_compression == "none"
                                         else compress_exl3_sidecar(body, sidecar_compression))
-        scan_provenance(release, deny)
+        if len(names) > 1:
+            index = dict(metadata=dict(total_size=sum(shards[n]["data_size"] for n in names)), weight_map=weight_map)
+            files[INDEX] = _publish_bytes(release / INDEX, doc_codec.encoded(index) + b"\n")
+        for name, source in sorted((assets or {}).items()):
+            if name in files or Path(name).name != name:
+                raise ValueError(f"asset {name} collides with a release file or is not a file name")
+            files[name] = _publish_copy(source, release / name)
+        scan_provenance(release, private)
         sums = "".join(f"{files[name]['sha256']}  {name}\n" for name in sorted(files)).encode()
         _publish_bytes(release / SUMS, sums)
         _fsync_dir(release)
+        if os.path.lexists(output_dir):
+            raise FileExistsError(f"{output_dir} appeared during the compile")
         os.rename(release, output_dir)
         _fsync_dir(output_dir.parent)
-    return dict(output_dir=str(output_dir), summary=summary, files=files)
+    return dict(output_dir=str(output_dir), summary=summary, files=files, shards=names)
+
+
+def compile_pqx_checkpoint(source_dir, pool, allocation, output_dir, *, private, sidecar_compression="zstd",
+                           shard_size_mb=4096):
+    """Compile a selected PQX allocation over a source checkpoint into a ``pqx-1.0`` release.
+
+    ``allocation`` maps each selected leaf to ``{"format", "cache_key"?, "size"?, "sha256"?}``. A trellis leaf (ATGQ1
+    or the mul1/RTQ1 comparison control) reads its winning pool entry, the Stage 1b fold included, and pins each plane
+    to the pool's own digests; a ``BF16`` leaf pins its source planes. Every other source tensor passes through as a
+    plain owner, and non-weight source files are copied as assets. Native leaves need an encoded producer and are
+    refused here."""
+    import torch
+    from safetensors import safe_open
+    from .exl3_pool import Exl3Reader
+
+    source_dir = Path(source_dir)
+    config = json.loads(_read_regular(source_dir / "config.json"))
+    src_headers, _, _, _ = read_checkpoint_headers(source_dir)
+    owner_file = {k: name for name, shard in src_headers.items() for k in shard["tensors"]}
+
+    def source(key):
+        with safe_open(str(source_dir / owner_file[key]), framework="pt") as handle:
+            return handle.get_tensor(key)
+
+    reader, leaves, consumed = Exl3Reader(pool), {}, set()
+    for leaf, entry in sorted(allocation.items()):
+        weight_key = f"{leaf}.weight"
+        if weight_key not in owner_file:
+            raise ValueError(f"{leaf}: no source weight")
+        shape = src_headers[owner_file[weight_key]]["tensors"][weight_key]["shape"]
+        params = shape[0] * shape[1]
+        bias = {"bias": source(f"{leaf}.bias")} if f"{leaf}.bias" in owner_file else {}
+        consumed |= {weight_key} | ({f"{leaf}.bias"} if bias else set())
+        if entry["format"] == "BF16":
+            tensors = {"weight": source(weight_key)} | bias
+            leaves[leaf] = PqxLeaf(dict(quant_format="bf16"), tensors, {k: tensor_sha256(t) for k, t in tensors.items()},
+                                   params)
+            continue
+        if "cache_key" not in entry:
+            raise ValueError(f"{leaf}: {entry['format']} needs a pool entry; native leaves need an encoded producer")
+        key = CacheKey(**entry["cache_key"])
+        fields = dict(size=entry.get("size"), sha256=entry.get("sha256"))
+        loaded = reader.read_tensors(key, shape=list(shape), **fields)
+        found = reader.entry_digests(key, **fields)
+        if loaded is None or found is None:
+            raise FileNotFoundError(key.path)
+        tensors = {k: t.clone() for k, t in loaded[1].items()}
+        pins = dict(found[1])
+        if bias:
+            tensors |= bias
+            pins["bias"] = tensor_sha256(bias["bias"])
+        leaves[leaf] = pqx_leaf(key, tensors, pins, params)
+    passthrough = {k: source(k) for k in owner_file if k not in consumed}
+    skip = {"config.json", INDEX, SUMS, *SIDECAR_CONFIG_NAMES}
+    assets = {f.name: f for f in source_dir.iterdir()
+              if f.is_file() and not f.is_symlink() and f.name not in skip and not f.name.endswith(_WEIGHT_SUFFIXES)}
+    return compile_pqx_release(output_dir, leaves, config=config, private=private, passthrough=passthrough,
+                               sidecar_compression=sidecar_compression, shard_size_mb=shard_size_mb, assets=assets)

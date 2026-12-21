@@ -772,7 +772,7 @@ def _native_shapes(fmt, spec, meta, entries, defaults):
 
 #: PACT names of the native PQX leaves and their wire metadata. BF16 is a plain weight.
 NATIVE_LEAF_FORMATS = MappingProxyType({"BF16": None, "FP8_E4M3": ("fp8_e4m3", {"scale_strategy": "channel"}),
-                                        "NVFP4": ("nvfp4", {"group_size": 16})})
+                                        "NVFP4": ("nvfp4", {"scale_strategy": "tensor_group", "group_size": 16})})
 
 
 def native_linear_bytes(fmt, in_features, out_features, *, has_bias=False) -> LinearBytes:
