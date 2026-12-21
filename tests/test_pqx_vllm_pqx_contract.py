@@ -140,6 +140,22 @@ def test_moe_tables_use_the_contract_with_zero_bytes_on_an_empty_rank():
     assert rc.atgq1_moe_slab_bytes(planes) == resident[0] + 256  # one slab: slots plus its base slack
 
 
+def test_a_hybrid_moe_layer_prices_exactly_the_runtime_slab_inventory():
+    """R2 #8: ATGQ1 K4 gate/up beside strict mul1 K3 down, two gated experts, K = N = 128, one rank. The runtime puts
+    every routed plane in the slab and drops both marker kinds, so no routed legacy plane carries a linear marker or
+    rescale buffer: 48,696 B, as the pinned runtime's own slab and table formulas count it."""
+    units, roles = _experts("L0", 2, 128, 128)
+    assignment = {n: "EXL3_K3" if n.endswith("down_proj") else "ATGQ1_KA4_M0000" for n in units}
+    _, resident = validate_pqx_assignment(assignment, units, roles, True, 1, **PQX)
+    (_, (tables,)), = dict(atgq1_moe_plan_tables(units, roles, True, 1, PQX_RUNTIME)["L0"]).values()
+    planes = [b for n in sorted(units) for b in ((6144, 256, 256) if n.endswith("down_proj") else (8192, 256, 256))]
+    runtime = rc.atgq1_moe_slab_bytes(planes) + rc.atgq1_moe_table_bytes(2, 3, 2)
+    assert runtime == 48696 and resident[0] + tables == runtime  # 0 B against the runtime inventory
+    linear = {"L0.dense.down_proj": _dense(128, 128)}
+    _, alone = validate_pqx_assignment({"L0.dense.down_proj": "EXL3_K3"}, linear, {}, True, 1, **PQX)
+    assert alone[0] == 6144 + 256 + 256 + 4  # A linear legacy leaf keeps its live 4 B marker.
+
+
 def test_a_layer_that_can_exceed_one_shared_slab_is_refused():
     units, roles = _experts("L1", 8, 4096, 2048)
     with pytest.raises(ValueError, match="exceed one shared slab"):

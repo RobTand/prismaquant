@@ -294,11 +294,13 @@ def _leaf_price(fmt, unit, name, compat_profile, tokens):
 PQX_RUNTIME = "vllm-pqx"
 
 
-def _vllm_pqx_layout(layout, fmt, unit, name, roles, i, o):
+def _vllm_pqx_layout(layout, fmt, unit, name, routed, slab, i, o):
     """Resident bytes of one shard on the pinned vllm-pqx runtime, from its contract (principle 14).
 
-    ATGQ1 leaves use the contract's leaf formula with the actual bias item size, routed ATGQ1 experts their 256 B slab
-    slots; legacy leaves add the live 4 B mul1 marker and the actual bias item size."""
+    ATGQ1 leaves use the contract's leaf formula with the actual bias item size. A routed expert of a layer with an
+    ATGQ1 expert (``slab``) holds each plane in a 256 B slab slot, legacy planes included. A routed expert stores no
+    marker (the MoE loader validates and drops both marker kinds). A linear legacy leaf adds the live 4 B mul1 marker
+    and the actual bias item size."""
     from dataclasses import replace
     from . import pqx_runtime
 
@@ -307,12 +309,16 @@ def _vllm_pqx_layout(layout, fmt, unit, name, roles, i, o):
         k2 = atgq_spec.k2_of(atgq_spec.parse_atgq_format_name(fmt))
         rc = pqx_runtime.contract()
         wire = rc.atgq1_leaf_bytes(i, o, k2, bias_itemsize=bias, wire=True)
-        if name in roles:
+        if routed:
             coverage.require(not bias, f"{name}: a routed ATGQ1 expert has no bias")
             resident = sum(map(rc.aligned_slab_slot, (i * o * k2 // 16, 2 * i, 2 * o)))
         else:
             resident = pqx_runtime.atgq_leaf_resident(i, o, k2, bias)
         return replace(layout, resident_bytes=resident, disk_bytes=wire)
+    if trellis_lane(fmt) is not None and routed:
+        planes = (layout.trellis_bytes, layout.suh_bytes, layout.svh_bytes)
+        rc = pqx_runtime.contract()
+        return replace(layout, resident_bytes=sum(map(rc.aligned_slab_slot, planes)) if slab else sum(planes))
     if trellis_lane(fmt) is not None:
         bias_delta = (bias - 2) * layout.out_pad if bias else 0
         return replace(layout, resident_bytes=layout.resident_bytes + pqx_runtime.legacy_leaf_marker_bytes() + bias_delta,
@@ -320,15 +326,16 @@ def _vllm_pqx_layout(layout, fmt, unit, name, roles, i, o):
     return layout
 
 
-def _legacy_rescale(assignment, units, fused, runtime, layouts):
-    """``8*K_pad + 4`` per linear module that runs a legacy leaf on the fused or ext path, on its owner ranks."""
+def _legacy_rescale(assignment, roles, fused, runtime, layouts):
+    """``8*K_pad + 4`` per linear module that runs a legacy leaf on the fused or ext path, on its owner ranks. A routed
+    expert is no linear module: the MoE slab holds no rescale buffer."""
     from . import pqx_runtime
 
     if runtime != PQX_RUNTIME:
         return {}
     modules = [tuple(g) for g in fused if set(g) <= assignment.keys()]
     grouped = {m for g in modules for m in g}
-    modules += [(n,) for n in assignment if n not in grouped]
+    modules += [(n,) for n in assignment if n not in grouped and n not in roles]
     extra = defaultdict(int)
     for module in modules:
         legacy = [m for m in module if exl3_lane.is_exl3_format_name(assignment[m])]
@@ -349,6 +356,7 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
     coverage.require(type(degree) is int and degree > 0, "invalid EXL3 degree")
     wire, resident = 0, [0] * degree
     projections, stacks, atgq, k_pads = {}, {}, {}, {}
+    slab_layers = {roles[n][0] for n, f in assignment.items() if n in roles and atgq_spec.is_atgq_format_name(f)}
     for name, fmt in assignment.items():
         unit = units[name]
         coverage.require(trellis_lane(fmt) is not None or fmt in exl3_spec.NATIVE_LEAF_FORMATS,
@@ -366,8 +374,9 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
         coverage.require(owners is None or len(owners) > 1 or axis == "replicated", f"{name}: a single-owner unit must be replicated")
         ranks = owners or range(degree)
         layout = price(i, o)
+        slab = name in roles and roles[name][0] in slab_layers
         if runtime == PQX_RUNTIME:
-            layout = _vllm_pqx_layout(layout, fmt, unit, name, roles, i, o)
+            layout = _vllm_pqx_layout(layout, fmt, unit, name, name in roles, slab, i, o)
         wire += layout.disk_bytes
         i_l, o_l = i, o
         if (n := len(ranks)) > 1 and axis != "replicated":
@@ -375,11 +384,11 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
             i_l, o_l = i // n if axis == "row" else i, o // n if axis == "column" else o
             layout = price(i_l, o_l)
             if runtime == PQX_RUNTIME:
-                layout = _vllm_pqx_layout(layout, fmt, unit, name, roles, i_l, o_l)
+                layout = _vllm_pqx_layout(layout, fmt, unit, name, name in roles, slab, i_l, o_l)
         k_pads[name] = layout.in_pad, tuple(ranks)
         for r in ranks:
             resident[r] += layout.resident_bytes
-    for r, extra in _legacy_rescale(assignment, units, fused, runtime, k_pads).items():
+    for r, extra in _legacy_rescale(assignment, roles, fused, runtime, k_pads).items():
         resident[r] += extra
     exl3_spec.validate_moe_projection_cohorts(projections, gated=gated, compat_profile=compat_profile,
                                              must_understand=must_understand, max_buckets_per_layer=max_buckets_per_layer)
