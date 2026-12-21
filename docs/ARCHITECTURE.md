@@ -35770,8 +35770,9 @@ subtracts in FP32 only for an FP32 render (both trellis families) and keeps the
 source-dtype subtraction for every other render
 (`prismaquant/pact_campaign_probe.py:198`). The sensitivity document names its
 weight-delta contract (`SOURCE_DTYPE_DELTA` or `FP32_DELTA`, per format), and
-prices and the job join refuse shards that mix contracts
-(`weight_delta_version`). `measure_b2(..., sequence_rows=B2Rows(S, P))`
+prices and the job join check it per format: shards may price different
+formats (a head menu and a body menu), and a format they share has one
+contract (`require_one_weight_delta`). `measure_b2(..., sequence_rows=B2Rows(S, P))`
 (`prismaquant/pact_b2_rows.py:1`) keeps, from the same draw, the per-sequence
 `b2_seq`, the signed probe projections `z` with their probe axis, and the B2
 gradient in the output scales of each weight-only owner. It needs every global
@@ -35787,8 +35788,13 @@ With `encoder_capture` and `encoder_ids` in its spec, Stage 1 runs the fold
 (`prismaquant/pact_stage1b.py:1`) through its own entry point,
 `python -m prismaquant.pact_stage1b_run SPEC OUTPUT`, which passes the folders
 to `pact_campaign_probe.stage1`; plain `stage1` refuses such a spec. `EncoderMetric` reads `H` and `h` from the
-capture of the encoder draw, requires `hout_diags` in that capture, and refuses
-an encoder draw that shares a token row with the B2 draw. `Folder` balances the
+capture of the encoder draw, requires `hout_diags` in that capture, binds its
+Fisher digest and token scope to the capture identity and to the B2 token
+scope, and refuses an encoder draw that shares a token row with the B2 draw.
+`stage1_wires` checks only the physical trellis records of the PQX lane against
+the pool; a native leaf has no producer record. `stage1_space` charges a native
+leaf's stock-quantizer work and, for a fold group, the live FP64 `K x K` and
+`N x K` projection temporaries during decode (`fold_workspace_bytes`). `Folder` balances the
 folded scales by the PQX 6.3 rule, publishes the same trellis bytes as a second
 pool entry (`CacheKey.scale_fit = kl_kfac_<sigma>`), reads it back, and refuses
 an entry that is not this solve. The alias `<format>#kl_kfac_<sigma>` renders the
@@ -35830,7 +35836,10 @@ points; the real wheel is not in the CPU test image.
 prices each row by measured `b2`. `validate_pqx_assignment` prices resident
 bytes from the pinned `vllm-pqx` runtime contract (`prismaquant/pqx_runtime.py:1`,
 commit and contract digest pinned), including the legacy rescale buffers and
-markers and the ATGQ1 MoE tables. A multi-slab MoE layer is refused, not priced.
+markers of linear modules and the ATGQ1 MoE tables. A routed expert of a layer
+with an ATGQ1 expert holds every plane, legacy planes included, in 256 B slab
+slots; a routed expert has no marker and no rescale buffer. A multi-slab MoE
+layer is refused, not priced.
 `census` and `require_census` read live resident bytes through the runtime ops,
 tested on synthetic modules only. A spec `fused_groups` entry makes a stacked
 group one E-tuple block in its declared order
@@ -35845,8 +35854,10 @@ checked before the write and again on the written spans. `scan_provenance`
 refuses private keys, paths, addresses and caller deny strings in every written
 document before the atomic rename. The `vllm-pqx` reader accepts the release in
 `tests/test_pqx_vllm_pqx_contract.py`, including the `.json.zst` sidecar.
-`compile_pqx_checkpoint` reads selected pool entries into host memory and has
-no producer for native leaves.
+`compile_pqx_checkpoint` binds each selected entry to its own owner, its format
+and the selected file digest before it reads it, reads the entries into host
+memory and has no producer for native leaves. A shard never splits a leaf, so
+Stage 4 reads each leaf from one file.
 
 **Stage 4 SVH-QAD and promotion (ATGQ step 8).** The QAD leaf inventory
 (`prismaquant/exl3_qad.py:1`) dispatches on the `.atgq1` marker before any mul1
@@ -35858,7 +35869,12 @@ uniform control, and verifies the reloaded bytes of both. Promotion of a PQX row
 runtime and wheel digest, disjoint draws, the bind-time route census with no
 fallback, exact resident bytes, both arms fitted and reloaded, a control payload
 no larger than the selected one, and no regression in NLL, PPL, KL or `kl_max`
-at zero tolerance. The Tessera receipt fields stay optional on PQX. ATGQ1 stays
+at zero tolerance. The receipt schema is bound to the assignment at admission
+and on replay: a PQX trellis needs the PQX schema, and only a PQX assignment
+may use it. The published PPL, KL, `kl_max`, payload bytes and runtime digest
+must be the selected arm's and the pin's, and the pinned frontier must name the
+receipt's byte scope and the selected payload. The Tessera receipt fields stay
+optional on PQX. ATGQ1 stays
 research until those gates pass on served `vllm-pqx` evidence; no served
 evidence exists yet.
 
