@@ -75,6 +75,25 @@ def atgq_linear_bytes(in_features, out_features, rate, *, has_bias=False) -> Lin
                        resident + MARKER_BYTES, MARKER_BYTES)
 
 
+def check_atgq_tensors(header, rate, scale_dtype, shape=None):
+    """The exact tensor set of one leaf from ``{suffix: {dtype, shape}}``. ``shape`` is the Linear ``[N, K]``."""
+    names = set(header)
+    _require({"ext.trellis", "atgq1", "su", "sv"} <= names <= {"ext.trellis", "atgq1", "su", "sv", "bias"},
+             f"tensor inventory {sorted(names)}")
+    su, sv = header["su"], header["sv"]
+    _require(scale_dtype in SCALE_WIRE_DTYPES and su["dtype"] == sv["dtype"] == SCALE_WIRE_DTYPES[scale_dtype]
+             and len(su["shape"]) == len(sv["shape"]) == 1, "scale header")
+    k, n = su["shape"][0], sv["shape"][0]
+    _require(shape is None or list(shape) == [n, k], "logical shape")
+    layout = atgq_linear_bytes(k, n, rate)
+    _require(header["ext.trellis"]["dtype"] == "I16" and list(header["ext.trellis"]["shape"]) == list(layout.trellis_shape),
+             "trellis header")
+    _require(header["atgq1"]["dtype"] == "I32" and list(header["atgq1"]["shape"]) == [], "marker header")
+    _require("bias" not in header or header["bias"]["dtype"] in ("F16", "BF16", "F32")
+             and list(header["bias"]["shape"]) == [n], "bias header")
+    return layout
+
+
 def required_tokens(scale_dtype) -> frozenset[str]:
     _require(scale_dtype in SCALE_WIRE_DTYPES, f"scale_dtype {scale_dtype!r}")
     return frozenset({"atgq1", "custom_rotation"} | ({"bf16_scales"} if scale_dtype == "bf16" else set()))
@@ -113,7 +132,7 @@ def codeword_values(states):
 
 
 @cache
-def _ring_slots():
+def ring_slots():
     """Ring position ``p(r, c)`` of tile row (input) ``r`` and column (output) ``c``."""
     import torch
 
@@ -142,7 +161,7 @@ def atgq_windows(trellis, rate):
 def atgq_decode(trellis, rate):
     """The unscaled FP16 matrix ``C`` in wire layout ``[K, N]``."""
     m, n, _ = trellis.shape
-    values = codeword_values(atgq_windows(trellis, rate))[..., _ring_slots().to(trellis.device)]
+    values = codeword_values(atgq_windows(trellis, rate))[..., ring_slots().to(trellis.device)]
     return values.permute(0, 2, 1, 3).reshape(TILE * m, TILE * n)
 
 

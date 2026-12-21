@@ -13,7 +13,9 @@ from .wire_producer_contract import PRODUCER_IMAGE_ENV, TESSERA_PRODUCER_TARGET,
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex, is_sha256hex
 from .io_engine import ENGINE, ordered_io_windows
 from .exl3_backend import validate_exl3_decoder
-from .exl3_lane import descriptor_for_format, is_exl3_format_name, render_production as render_exl3
+from .atgq_lane import render_production as render_atgq, trellis_lane
+from .atgq_spec import QUANT_FORMAT as ATGQ_FORMAT, atgq_linear_bytes, format_atgq_name, is_atgq_format_name
+from .exl3_lane import descriptor_for_format, render_production as render_exl3
 from .exl3_pool import CacheKey, Exl3Reader
 from .exl3_spec import COMPAT_STRICT, resolve_cohort_capabilities, trellis_linear_bytes
 from .pact_campaign_io import bind_source, campaign_fit_draw, campaign_json, require_fit_calibration, shard_suffix, require_hessian_source, measured_environment, pin, read_pin, require, routed_hessian_policy, write, require_spark_host
@@ -1189,7 +1191,7 @@ def render_groups(catalog, formats, name, root):
     """Formats that read the same ordered files can share one native projection."""
     groups = defaultdict(list)
     for fmt in formats:
-        if is_exl3_format_name(fmt):
+        if trellis_lane(fmt):
             record = catalog[fmt][name]
             groups[fmt, _exl3_wire_key(name, fmt, record)].append((fmt, [record]))
             continue
@@ -1208,8 +1210,12 @@ def _exl3_wire_policy(plan):
 def _exl3_wire_key(name, fmt, record, *, compat_profile=None, must_understand=()):
     key = CacheKey(**record["cache_key"])
     require(key.unit == name and record.get("file", key.path) == key.path, f"{name}/{fmt}: different EXL3 cache key or file")
-    desc = descriptor_for_format(fmt, key.descriptor, compat_profile=compat_profile, must_understand=must_understand)
-    for fields in (record, record.get("descriptor", {})):
+    if is_atgq_format_name(fmt):
+        require(key.quant_format == ATGQ_FORMAT and format_atgq_name(key.rate) == fmt, f"{name}/{fmt}: different ATGQ1 key")
+        desc = None
+    else:
+        desc = descriptor_for_format(fmt, key.descriptor, compat_profile=compat_profile, must_understand=must_understand)
+    for fields in (record, record.get("descriptor", {})) if desc is not None else ():
         require(isinstance(fields, Mapping), f"{name}: invalid EXL3 descriptor")
         desc.check_fields(fields)
         require(fields.get("suffix", desc.suffix) == desc.suffix, f"{name}: different EXL3 suffix")
@@ -1229,11 +1235,12 @@ def exl3_wires(weights, formats, root, catalog, *, backend=None, header_only=Fal
         name, fmt = pair
         record = catalog[fmt][name]
         key = _exl3_wire_key(name, fmt, record, **policy)
-        desc = key.descriptor
-        if not header_only and backend is not None:
+        desc = None if key.quant_format == ATGQ_FORMAT else key.descriptor
+        if not header_only and backend is not None and desc is not None:
             validate_exl3_decoder(backend, desc)
         shape = list(weights[name].shape)
-        layout = trellis_linear_bytes(*reversed(shape), desc.tile_words)
+        layout = (atgq_linear_bytes(*reversed(shape), key.rate) if desc is None
+                  else trellis_linear_bytes(*reversed(shape), desc.tile_words))
         require(record.get("shape", shape) == shape and record.get("in_pad", layout.in_pad) == layout.in_pad
                 and record.get("out_pad", layout.out_pad) == layout.out_pad, f"{name}: different EXL3 source shape")
         fields = dict(size=record.get("size"), shape=shape, sha256=record.get("sha256"))
@@ -1248,7 +1255,9 @@ def exl3_wires(weights, formats, root, catalog, *, backend=None, header_only=Fal
     with closing(_prefetch_chunks(pairs, read, "cpu")) as entries:
         for name, fmt, cell, tensors, version, desc in entries:
             cells[name][fmt] = cell
-            if not header_only:
+            if not header_only and desc is None:
+                renders[name, fmt] = render_atgq(weights[name], fmt, qname=name, levers=dict(atgq_tensors=tensors))
+            elif not header_only:
                 renders[name, fmt] = render_exl3(weights[name], fmt, qname=name,
                                                   levers=dict(exl3_tensors=tensors, exl3_backend=backend,
                                                               exl3_version=version, exl3_descriptor=desc))
@@ -1258,7 +1267,7 @@ def exl3_wires(weights, formats, root, catalog, *, backend=None, header_only=Fal
 
 def scored_wires(weights, formats, root, catalog, source_keys, identities, role_views=None, *, exl3_backend=None):
     """Read and decode each verified role once in the current wave, in first-use order."""
-    if all(map(is_exl3_format_name, formats)):
+    if all(map(trellis_lane, formats)):
         return exl3_wires(weights, formats, root, catalog, backend=exl3_backend)
     import torch
     from tessera.tensor_digest import tensor_identity

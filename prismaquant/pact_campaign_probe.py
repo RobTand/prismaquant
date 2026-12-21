@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from .digests import DIRECT_ASCII_STRICT as codec
 from .layer_major import LayerMajor, auxiliary_bytes, call_batch, decoder_output
-from .pact_campaign_wire import STAGE1_TILE_ELEMENTS, exl3_wires, is_exl3_format_name, rank_local_activation
+from .pact_campaign_wire import STAGE1_TILE_ELEMENTS, exl3_wires, rank_local_activation, trellis_lane
 from .pact_embedding import is_raw_embedding_format
 from .pact_campaign_io import shard_suffix, captured_trace, read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, require_trace_pair, trace_digests, write
 
@@ -898,7 +898,7 @@ def _trace_unrouted(stacks, traces):
 
 def _unrouted_cells(weights, aliases, root, catalog, identities):
     """Verify the single producer role of each absent expert without reconstructing its weight."""
-    if all(map(is_exl3_format_name, aliases)):
+    if all(map(trellis_lane, aliases)):
         return exl3_wires(weights, aliases, root, catalog, header_only=True)[1]
     from tessera.tensor_digest import tensor_identity
     from tessera.unit_artifact import parse_unit_metadata
@@ -1159,7 +1159,7 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None):
         return _stage1_layer_bytes(config, layer, fit.shape[1], width, *taps_at.get(layer, ({}, [])), traces,
                                    spec["k_probes"], boundary, batch, streams)
     sigma = 0
-    if any(not is_exl3_format_name(f) for *_, menu in rosters for f in menu) or (emb and emb_catalog):
+    if any(not trellis_lane(f) for *_, menu in rosters for f in menu) or (emb and emb_catalog):
         from tessera.alphabet import BF16_GRID
         sigma = 16 * len(set(BF16_GRID.values)) + 8
     spaces, fixed_work = {}, {}

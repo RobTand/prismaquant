@@ -17,6 +17,7 @@ import threading
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, bytes_sha256hex, is_sha256hex
 from .exl3_backend import _exl3_decoder, exl3_device, require_exl3_version as require_exl3_version, validate_exl3_decoder
 from .exl3_header import check_exl3_header as check_exl3_header, check_exl3_header_descriptor, check_exl3_header_key
+from . import atgq_spec
 from .exl3_spec import (CODEBOOK, DEFAULT_EXL3_ROTATION, EXTENDED_FORMAT, MAX_SAFETENSORS_HEADER_BYTES,
                         ExtendedEncodeDescriptor, format_exl3_name, validate_exl3_rate)
 
@@ -24,6 +25,8 @@ SCHEMA = "prismaquant.exl3_cache.v2"
 PRECISIONS = frozenset({"ieee_fp32", "tf32", "fp64"})
 _STRICT_FIELDS = ("unit", "rate", "codebook", "source_id", "cal_id", "exl3_version", "sigma_reg", "seed",
                   "out_scales_mode", "precision")
+#: ``encoder`` is the encoder's own scale fit; ``kl_kfac_<sigma>`` is a Stage 1b fold of the same trellis bytes.
+SCALE_FITS = ("encoder", "kl_kfac_out", "kl_kfac_full")
 _PINNED_LOCK = threading.Lock()
 _PINNED_HELD = 0
 
@@ -44,15 +47,24 @@ class CacheKey:
     period16_mask: int | None = None
     rotation: tuple | None = None
     scale_dtype: str = "fp16"
+    scale_fit: str = "encoder"
 
     def __post_init__(self):
         texts = (self.unit, self.codebook, self.source_id, self.cal_id, self.exl3_version, self.out_scales_mode, self.precision)
+        atgq = self.quant_format == atgq_spec.QUANT_FORMAT
         if (not all(type(t) is str and t for t in texts) or self.precision not in PRECISIONS or self.unit.startswith(".")
-                or self.quant_format not in (CODEBOOK, EXTENDED_FORMAT) or self.scale_dtype not in ("fp16", "bf16")
-                or set(self.unit) & {"/", "\\", "\0"} or self.codebook != CODEBOOK or type(self.seed) is not int
+                or self.quant_format not in (CODEBOOK, EXTENDED_FORMAT, atgq_spec.QUANT_FORMAT)
+                or self.scale_dtype not in ("fp16", "bf16") or self.scale_fit not in SCALE_FITS
+                or set(self.unit) & {"/", "\\", "\0"} or self.codebook != (atgq_spec.CODEBOOK if atgq else CODEBOOK)
+                or type(self.seed) is not int
                 or type(self.sigma_reg) is not float or not math.isfinite(self.sigma_reg) or self.sigma_reg < 0):
             raise ValueError(f"invalid EXL3 cache key {self!r}")
-        if self.quant_format == CODEBOOK:
+        if atgq:
+            atgq_spec.atgq_rate(self.rate)
+            if self.period16_mask is not None or self.rotation not in (None, (), []):
+                raise ValueError("ATGQ1 cache key has a mask or rotation")
+            object.__setattr__(self, "rotation", None)
+        elif self.quant_format == CODEBOOK:
             validate_exl3_rate(self.rate)
             if self.period16_mask is not None or self.rotation not in (None, (), []) or self.scale_dtype != "fp16":
                 raise ValueError("strict EXL3 cache key has extended fields")
@@ -72,6 +84,9 @@ class CacheKey:
 
     @property
     def path(self):
+        fit = "" if self.scale_fit == "encoder" else f"-{self.scale_fit}"
+        if self.quant_format == atgq_spec.QUANT_FORMAT:
+            return f"{self.unit}/{atgq_spec.format_atgq_name(self.rate)}_{self.scale_dtype}{fit}-{self.precision}.safetensors"
         if self.quant_format == EXTENDED_FORMAT:
             d = self.descriptor
             rot = d.rotation_dict
@@ -79,11 +94,26 @@ class CacheKey:
                     f"_{rot['sides']}_{self.scale_dtype}")
         else:
             name = format_exl3_name(self.rate)
-        return f"{self.unit}/{name}-{self.precision}.safetensors"
+        return f"{self.unit}/{name}{fit}-{self.precision}.safetensors"
 
     def text(self):
+        """An encoder fit keeps the legacy key text, so existing pools still match."""
         data = asdict(self)
-        return codec.text(data if self.quant_format == EXTENDED_FORMAT else {k: data[k] for k in _STRICT_FIELDS})
+        if self.scale_fit == "encoder" and self.quant_format != atgq_spec.QUANT_FORMAT:
+            del data["scale_fit"]
+        if self.quant_format == CODEBOOK:
+            data = {k: data[k] for k in (*_STRICT_FIELDS, "scale_fit") if k in data}
+        return codec.text(data)
+
+
+def require_disjoint_rows(encode_rows, fit_rows):
+    """H2: no B2 fit sequence may be an encoder calibration or edit row. Rows compare by token content."""
+    from .on_policy_verify import TraceDisjointnessError
+
+    seen = {tuple(row) for row in encode_rows.tolist()}
+    shared = [i for i, row in enumerate(fit_rows.tolist()) if tuple(row) in seen]
+    if shared:
+        raise TraceDisjointnessError("rows", f"{len(shared)} B2 fit rows are encoder rows, first fit row {shared[0]}")
 
 
 def _cache_entry_bytes(fd, offset, size):

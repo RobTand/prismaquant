@@ -3,8 +3,8 @@ import sys
 from dataclasses import dataclass
 
 from . import exl3_lane
-from .atgq_spec import (ACTIVATION_CONTRACT, CODEBOOK, FAMILY, atgq_linear_bytes, atgq_rate, is_atgq_format_name,
-                        parse_atgq_format_name, render_atgq1)
+from .atgq_spec import (ACTIVATION_CONTRACT, CODEBOOK, FAMILY, MARKER, atgq_linear_bytes, atgq_rate,
+                        is_atgq_format_name, parse_atgq_format_name, render_atgq1)
 
 
 def trellis_lane(fmt):
@@ -28,6 +28,8 @@ def _atgq_render(weight, fmt=None, *, qname=None, activations=None, levers=None)
     if not levers or "atgq_tensors" not in levers:
         raise ValueError(f"{qname}: ATGQ1 render requires the encoded atgq_tensors")
     t = levers["atgq_tensors"]
+    if "atgq1" in t and int(t["atgq1"]) != MARKER:
+        raise ValueError(f"{qname}: invalid ATGQ1 marker")
     w = render_atgq1(*(t[k].to(weight.device) for k in ("ext.trellis", "su", "sv")), parse_atgq_format_name(fmt))
     if w.shape != weight.shape:
         raise ValueError(f"{qname}: ATGQ1 render shape {tuple(w.shape)} differs from {tuple(weight.shape)}")

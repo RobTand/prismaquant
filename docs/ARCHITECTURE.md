@@ -35787,6 +35787,21 @@ dual-Woodbury held-out ridge diagnostic on signed probe rows, and
 chooses a direction only. Measured B2 of the folded render decides whether a
 fold ships, at 0 extra bytes, and no projection value discounts a price.
 
+**Stage 1a ATGQ1 pool (ATGQ step 5).** `prismaquant/atgq_encode.py:1` runs one
+pass of the WS0 encoder contract around the `pqx_ext.encode` search and packer,
+which it imports lazily or receives as an injected backend: a damped Gram,
+`p`-mean axis scales, a gain from the contract grid, a reverse-order LDL search,
+a scale refit, and the PQX 6.3 FP16 balance. With no FP16 gauge, both scales are
+stored as BF16 and the leaf stays `atgq1` (`bf16_scales`). `encode_pool` refuses
+a B2 fit row that is also an encoder row (`require_disjoint_rows`,
+`TraceDisjointnessError`), and gives every rate one pool identity.
+`CacheKey` (`prismaquant/exl3_pool.py:1`) accepts `quant_format="atgq1"` with
+codebook `atgq1_cubic`. Its `scale_fit` field names a Stage 1b fold
+(`kl_kfac_out` or `kl_kfac_full`). An encoder fit keeps the legacy key text, so
+existing pools still match. The header check dispatches on `quant_format`
+first. Stage 1 wire reads render ATGQ1 cells with the FP32 reference render.
+No Hadamard or EXL3 decoder runs for them.
+
 Stage 0 plans DeepSeek-V4.1 text sources from unbuffered shard headers
 (`prismaquant/source_read_plan.py:413`). The planner reads `text_config` and
 requires one explicit untied head across both config levels
