@@ -180,3 +180,23 @@ def test_live_census_gate_is_exact_and_requires_native_atgq1_routes():
                                    atgq_selected=True)
     with pytest.raises(ValueError, match="no native ATGQ1 route"):
         pqx_runtime.require_census(resident, {}, 160, atgq_selected=True)
+
+
+def test_a_sharded_release_keeps_each_leaf_whole_for_stage4_and_the_reader(tmp_path):
+    """R2 #9: K = 2048, N = 1024 at 1 MiB shards. The 1,048,576 B trellis fills a shard and its scales and marker stay
+    in it, so both Stage 4 fit arms enter that shard, and the pinned reader loads the sharded release."""
+    from prismaquant.exl3_qad import fit_selected_and_uniform_arms
+
+    out = tmp_path / "release"
+    compile_pqx_release(out, {Q: atgq(4, k=2048, n=1024)}, config=CONFIG, private=PRIVATE, sidecar_compression="zstd",
+                        passthrough={"model.norm.weight": torch.ones(32, dtype=torch.bfloat16)}, shard_size_mb=1)
+    index, = out.glob("*.index.json")
+    weight_map = json.loads(index.read_text())["weight_map"]
+    assert len(set(weight_map.values())) == 2  # The leaf alone, the norm in the other shard.
+    shard, = {weight_map[f"{Q}.{s}"] for s in ("ext.trellis", "su", "sv", "atgq1")}
+    _load(out)
+    r_v = torch.full((1024,), 1.125)
+    arms = {name: (out / shard, tmp_path / f"{name}.safetensors", {Q: r_v}, {Q: (2048, 1024)})
+            for name in ("selected", "control")}
+    receipts = fit_selected_and_uniform_arms(arms)
+    assert all(r.updated_tensors == (f"{Q}.sv",) or set(r.updated_tensors) == {f"{Q}.sv"} for r in receipts.values())

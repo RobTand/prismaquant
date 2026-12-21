@@ -1228,14 +1228,15 @@ def pqx_leaf(key, tensors, pins, params):
     return PqxLeaf(desc, dict(tensors), dict(pins), params)
 
 
-def _shard_plan(sizes, shard_bytes):
-    """Consecutive tensor groups of at most ``shard_bytes`` (one oversized tensor fills a shard alone)."""
+def _shard_plan(owners, shard_bytes):
+    """Consecutive owner groups of at most ``shard_bytes``. An owner (every tensor of one leaf) never splits: Stage 4
+    and the per-shard checks read a leaf from one file. One oversized owner fills a shard alone."""
     shards, current, used = [], [], 0
-    for name, size in sizes:
+    for names, size in owners:
         if current and used + size > shard_bytes:
             shards.append(current)
             current, used = [], 0
-        current.append(name)
+        current.extend(names)
         used += size
     return shards + ([current] if current else [])
 
@@ -1307,7 +1308,11 @@ def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None
         parts = {k: (h, (str(raw), 8 + length + h["data_offsets"][0], 8 + length + h["data_offsets"][1]))
                  for k, h in header.items()}
         order = tiered_tensor_order({k: end - begin for k, (_, (_, begin, end)) in parts.items()})
-        groups = _shard_plan([(k, parts[k][1][2] - parts[k][1][1]) for k in order], shard_size_mb << 20)
+        owners = {}
+        for k in order:  # Each owner at the tier position of its first tensor, with all of its tensors.
+            owners.setdefault(tensor_owner(k)[0], []).append(k)
+        groups = _shard_plan([(names, sum(parts[k][1][2] - parts[k][1][1] for k in names)) for names in owners.values()],
+                             shard_size_mb << 20)
         names = (["model.safetensors"] if len(groups) == 1
                  else [f"model-{i:05}-of-{len(groups):05}.safetensors" for i in range(1, len(groups) + 1)])
         files, weight_map = {}, {}
@@ -1354,6 +1359,19 @@ def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None
     return dict(output_dir=str(output_dir), summary=summary, files=files, shards=names)
 
 
+def _key_format(key):
+    """The PACT format name that a pool key encodes."""
+    from .atgq_spec import QUANT_FORMAT, format_atgq_name
+    from .exl3_spec import format_exl3_name
+
+    if key.quant_format == QUANT_FORMAT:
+        return format_atgq_name(key.rate)
+    if key.quant_format == EXTENDED_FORMAT:
+        r = key.descriptor.resolved
+        return f"EXL3_EXT_KA{r.ka}_M{r.mask:04X}"
+    return format_exl3_name(key.rate)
+
+
 def compile_pqx_checkpoint(source_dir, pool, allocation, output_dir, *, private, sidecar_compression="zstd",
                            shard_size_mb=4096):
     """Compile a selected PQX allocation over a source checkpoint into a ``pqx-1.0`` release.
@@ -1393,7 +1411,11 @@ def compile_pqx_checkpoint(source_dir, pool, allocation, output_dir, *, private,
         if "cache_key" not in entry:
             raise ValueError(f"{leaf}: {entry['format']} needs a pool entry; native leaves need an encoded producer")
         key = CacheKey(**entry["cache_key"])
-        fields = dict(size=entry.get("size"), sha256=entry.get("sha256"))
+        # Bind the selection before any read: its own owner, its own format and the selected file's digest.
+        if key.unit != leaf or _key_format(key) != entry["format"] or not is_sha256hex(entry.get("sha256")):
+            raise ValueError(f"{leaf}: the pool entry is not the selected {entry['format']} of this leaf, "
+                             "or the selection pins no file digest")
+        fields = dict(size=entry.get("size"), sha256=entry["sha256"])
         loaded = reader.read_tensors(key, shape=list(shape), **fields)
         found = reader.entry_digests(key, **fields)
         if loaded is None or found is None:

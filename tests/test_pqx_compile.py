@@ -176,7 +176,8 @@ def test_source_checkpoint_compiles_a_pool_allocation_with_pinned_planes(tmp_pat
     pool = tmp_path / "pool"
     cache = Exl3Cache(pool)
     cache.put_tensors(key, leaf.tensors)
-    allocation = {Q: dict(format="ATGQ1_KA4_M0000", cache_key=asdict(key), size=cache.get(key)["size"]),
+    allocation = {Q: dict(format="ATGQ1_KA4_M0000", cache_key=asdict(key), size=cache.get(key)["size"],
+                          sha256=cache.entry_digests(key)[0]),
                   K: dict(format="BF16")}
     result = compile_pqx_checkpoint(src, pool, allocation, tmp_path / "out", private=PRIVATE, sidecar_compression="gzip")
     out = tmp_path / "out"
@@ -208,3 +209,27 @@ def test_strict_legacy_reader_refuses_a_pqx_release(tmp_path):
     _, cfg, sidecar, shards, markers, _ = release(tmp_path, {Q: atgq(4)})
     with pytest.raises(ValueError, match="format or profile"):
         validate_strict_exllamav3_1_7(cfg, sidecar, shards, markers, dict(expected_leaves={}))
+
+
+def test_the_compiler_reads_only_the_selected_owner_format_and_pinned_file(tmp_path):
+    """R2 #1: an allocation may not hand one leaf another owner's entry, another rate, or an unpinned file."""
+    src = tmp_path / "src"
+    src.mkdir()
+    save_file({Q + ".weight": torch.randn(16, 32, generator=GEN).bfloat16(),
+               K + ".weight": torch.randn(16, 32, generator=GEN).bfloat16()}, str(src / "model.safetensors"))
+    (src / "config.json").write_text(json.dumps(CONFIG))
+    pool = tmp_path / "pool"
+    cache = Exl3Cache(pool)
+    key = CacheKey(Q, 4, "atgq1_cubic", "src", "cal", "enc", 0.025, 19021, "refit_p2", "ieee_fp32", quant_format="atgq1")
+    cache.put_tensors(key, atgq(4).tensors)
+    pinned = dict(format="ATGQ1_KA4_M0000", cache_key=asdict(key), size=cache.get(key)["size"],
+                  sha256=cache.entry_digests(key)[0])
+    cases = {"swapped owner": {Q: dict(format="BF16"), K: pinned},  # K gets Q's entry with Q's valid pins.
+             "wrong rate": {Q: dict(pinned, format="ATGQ1_KA6_M0000")},
+             "unpinned": {Q: {k: v for k, v in pinned.items() if k != "sha256"}}}
+    for i, allocation in enumerate(cases.values()):
+        with pytest.raises(ValueError, match="not the selected"):
+            compile_pqx_checkpoint(src, pool, allocation, tmp_path / f"bad{i}", private=PRIVATE,
+                                   sidecar_compression="gzip")
+        assert not (tmp_path / f"bad{i}").exists()
+    compile_pqx_checkpoint(src, pool, {Q: pinned}, tmp_path / "out", private=PRIVATE, sidecar_compression="gzip")
