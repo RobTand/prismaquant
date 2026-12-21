@@ -191,8 +191,11 @@ def test_source_checkpoint_compiles_a_pool_allocation_with_pinned_planes(tmp_pat
     cfg, sidecar = json.loads((out / "config.json").read_text()), read_exl3_sidecar(out)
     assert sidecar.get("leaf_overrides", {}).get(K, sidecar["leaf_defaults"]) == {"quant_format": "bf16"}
     assert validate_pqx_1_0(cfg, sidecar, shards, markers)
-    with pytest.raises(ValueError, match="encoded producer"):
-        compile_pqx_checkpoint(src, pool, {K: dict(format="FP8_E4M3")}, tmp_path / "native", private=PRIVATE,
+    native_res = compile_pqx_checkpoint(src, pool, {K: dict(format="FP8_E4M3")}, tmp_path / "native", private=PRIVATE,
+                                        sidecar_compression="gzip")
+    assert "native_fp8_fp4" in native_res["summary"]["must_understand"]
+    with pytest.raises(ValueError, match="needs a pool entry or supported native format"):
+        compile_pqx_checkpoint(src, pool, {K: dict(format="UNKNOWN_FMT")}, tmp_path / "bad_native", private=PRIVATE,
                                sidecar_compression="gzip")
 
 

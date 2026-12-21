@@ -1378,12 +1378,14 @@ def compile_pqx_checkpoint(source_dir, pool, allocation, output_dir, *, private,
 
     ``allocation`` maps each selected leaf to ``{"format", "cache_key"?, "size"?, "sha256"?}``. A trellis leaf (UTQ1
     or the mul1/RTQ1 comparison control) reads its winning pool entry, the Stage 1b fold included, and pins each plane
-    to the pool's own digests; a ``BF16`` leaf pins its source planes. Every other source tensor passes through as a
-    plain owner, and non-weight source files are copied as assets. Native leaves need an encoded producer and are
-    refused here."""
+    to the pool's own digests; a native leaf (``BF16``, ``FP8_E4M3``, ``FP8_E4M3_BLOCK``, ``MXFP8_E4M3``, ``NVFP4``,
+    ``MXFP4``) encodes deterministically from the source weight and pins every emitted plane. Every other source tensor
+    passes through as a plain owner, and non-weight source files are copied as assets."""
     import torch
     from safetensors import safe_open
     from .exl3_pool import Exl3Reader
+    from .exl3_spec import NATIVE_LEAF_FORMATS
+    from .pqx_native_encode import encode_native_pqx_leaf
 
     source_dir = Path(source_dir)
     config = json.loads(_read_regular(source_dir / "config.json"))
@@ -1403,13 +1405,20 @@ def compile_pqx_checkpoint(source_dir, pool, allocation, output_dir, *, private,
         params = shape[0] * shape[1]
         bias = {"bias": source(f"{leaf}.bias")} if f"{leaf}.bias" in owner_file else {}
         consumed |= {weight_key} | ({f"{leaf}.bias"} if bias else set())
-        if entry["format"] == "BF16":
+        fmt = entry["format"]
+        if fmt == "BF16":
             tensors = {"weight": source(weight_key)} | bias
             leaves[leaf] = PqxLeaf(dict(quant_format="bf16"), tensors, {k: plane_sha256(t) for k, t in tensors.items()},
                                    params)
             continue
+        if fmt in NATIVE_LEAF_FORMATS:
+            if "cache_key" in entry:
+                raise ValueError(f"{leaf}: native leaf {fmt} takes no pool cache_key")
+            desc, tensors, pins = encode_native_pqx_leaf(fmt, source(weight_key), bias=bias.get("bias"))
+            leaves[leaf] = PqxLeaf(desc, tensors, pins, params)
+            continue
         if "cache_key" not in entry:
-            raise ValueError(f"{leaf}: {entry['format']} needs a pool entry; native leaves need an encoded producer")
+            raise ValueError(f"{leaf}: {fmt} needs a pool entry or supported native format")
         key = CacheKey(**entry["cache_key"])
         # Bind the selection before any read: its own owner, its own format and the selected file's digest.
         if key.unit != leaf or _key_format(key) != entry["format"] or not is_sha256hex(entry.get("sha256")):

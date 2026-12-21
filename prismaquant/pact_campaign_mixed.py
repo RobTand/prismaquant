@@ -24,8 +24,15 @@ from .pact_campaign_roles import modeled_roles_digest, role_expert_metadata, rol
 
 def pqx_codec(fmt):
     """The codec of a PQX leaf format: ``utq1``, ``rtq1`` (extended legacy), ``mul1`` or a native name."""
-    return "utq1" if fmt.startswith("UTQ1_") else "rtq1" if fmt.startswith("EXL3_EXT_") else (
-        "mul1" if fmt.startswith("EXL3_") else fmt.lower())
+    if fmt.startswith("UTQ1_"):
+        return "utq1"
+    if fmt.startswith("EXL3_EXT_"):
+        return "rtq1"
+    if fmt.startswith("EXL3_"):
+        return "mul1"
+    if fmt == "FP8_E4M3_BLOCK":
+        return "fp8_e4m3"
+    return fmt.lower()
 
 
 def codec_set(formats):

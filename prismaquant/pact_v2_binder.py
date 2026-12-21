@@ -363,18 +363,27 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
     tokens = frozenset(must_understand)
     coverage.require(type(degree) is int and degree > 0, "invalid EXL3 degree")
     wire, resident = 0, [0] * degree
-    projections, stacks, utq, k_pads = {}, {}, {}, {}
+    projections, stacks, utq, routed_native, k_pads = {}, {}, {}, {}, {}
     slab_layers = {roles[n][0] for n, f in assignment.items() if n in roles and utq_spec.is_utq_format_name(f)}
     for name, fmt in assignment.items():
         unit = units[name]
         coverage.require(trellis_lane(fmt) is not None or fmt in exl3_spec.NATIVE_LEAF_FORMATS,
                          f"{name}: expected an EXL3, UTQ1, native or BF16 format")
         rate, price = _leaf_price(fmt, unit, name, compat_profile, tokens)
-        coverage.require(rate is not None or name not in roles, f"{name}: a routed expert needs a trellis format")
+        if name in roles and rate is None:
+            coverage.require(fmt in exl3_spec.NATIVE_LEAF_FORMATS, f"{name}: unsupported routed expert format {fmt!r}")
+            if fmt != "BF16":
+                coverage.require("native_fp8_fp4" in tokens,
+                                 f"{name}: routed native expert {fmt} requires must_understand token 'native_fp8_fp4'")
         # A unit without owners keeps every rank. One owner holds a whole stage unit; several split or replicate it.
         owners = exl3_spec.exl3_owner_ranks(unit, degree, name, require=_exl3_require)
         if name in roles:
-            (utq if utq_spec.is_utq_format_name(fmt) else projections)[roles[name]] = rate
+            if rate is None:
+                routed_native[roles[name]] = fmt
+            elif utq_spec.is_utq_format_name(fmt):
+                utq[roles[name]] = rate
+            else:
+                projections[roles[name]] = rate
             coverage.require(stacks.setdefault(roles[name][0], owners) == owners, f"{name}: split EXL3 stage cohort")
         i, o = unit["in_features"], unit["out_features"]
         axis = unit.get("tp_axis", "replicated")
@@ -403,9 +412,9 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
         resident[r] += extra
     exl3_spec.validate_moe_projection_cohorts(projections, gated=gated, compat_profile=compat_profile,
                                              must_understand=must_understand, max_buckets_per_layer=max_buckets_per_layer)
-    if utq:  # The utq1 token covers every UTQ1 rate. Cohort tokens still follow the rates, whatever the codec.
-        needed, _, _ = exl3_spec.moe_cohort_tokens(projections | utq, gated)
-        coverage.require(set(needed) <= tokens, f"routed UTQ1 cohorts require {sorted(needed)}")
+    if utq or routed_native:  # Cohort tokens follow mixed rates or mixed native/trellis codecs across experts.
+        needed, _, _ = exl3_spec.moe_cohort_tokens(projections | utq | routed_native, gated)
+        coverage.require(set(needed) <= tokens, f"routed PQX cohorts require {sorted(needed)}")
     return wire, tuple(resident)
 
 

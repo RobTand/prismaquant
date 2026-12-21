@@ -43,9 +43,21 @@ def _exl3_format_entry(fmt, **policy):
     from .utq_lane import trellis_lane
     from .exl3_spec import NATIVE_LEAF_FORMATS
 
-    if fmt in NATIVE_LEAF_FORMATS:  # A native PQX leaf: rendered by its stock quantizer, priced by its wire shapes.
-        bits = {"BF16": 16, "FP8_E4M3": 8, "NVFP4": 4}[fmt]
-        return dict(grid="native", q256=256 * bits, quant_format=fmt.lower())
+    if fmt in NATIVE_LEAF_FORMATS:  # A native PQX leaf: rendered by its wire-exact quantizer, priced by its wire shapes.
+        bits = {
+            "BF16": 16,
+            "FP8_E4M3": 8,
+            "FP8_E4M3_BLOCK": 8,
+            "MXFP8_E4M3": 8,
+            "NVFP4": 4,
+            "MXFP4": 4,
+        }[fmt]
+        native_meta = NATIVE_LEAF_FORMATS[fmt]
+        qfmt = "bf16" if native_meta is None else native_meta[0]
+        entry = dict(grid="native", q256=256 * bits, quant_format=qfmt)
+        if native_meta is not None:
+            entry["scale_strategy"] = native_meta[1]["scale_strategy"]
+        return entry
     family, _, rung = (trellis_lane(fmt) or exl3_lane).format_lane(fmt)
     if family == utq_spec.FAMILY:
         require(policy.get("compat_profile", "extended") == "extended", f"{fmt} requires the extended profile")

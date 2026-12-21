@@ -146,8 +146,15 @@ def test_native_leaf_bytes_follow_the_wire_shapes():
     nvfp4 = 64 * 64 // 2 + 64 * 64 // 16 + 4
     assert validate_pqx_assignment({"p": "NVFP4"}, {"p": UNITS["l0.q_proj"]}, {}, True, 1, **EXT) == (nvfp4, (nvfp4,))
     units = _moe_units()
-    with pytest.raises(CoverageError, match="routed expert needs a trellis format"):
-        validate_pqx_assignment({"L0.experts.0.down": BF16}, units, {"L0.experts.0.down": ("L0", 0, "down")}, True, 1, **EXT)
+    bf16_down = native_linear_bytes(BF16, units["L0.experts.0.down"]["in_features"],
+                                    units["L0.experts.0.down"]["out_features"]).resident_bytes
+    assert validate_pqx_assignment(
+        {"L0.experts.0.down": BF16}, units, {"L0.experts.0.down": ("L0", 0, "down")}, True, 1, **EXT
+    ) == (bf16_down, (bf16_down,))
+    with pytest.raises(CoverageError, match="native_fp8_fp4"):
+        validate_pqx_assignment(
+            {"L0.experts.0.down": "NVFP4"}, units, {"L0.experts.0.down": ("L0", 0, "down")}, True, 1, **EXT
+        )
 
 
 def test_runtime_refused_codec_tuples_never_enter_the_menu():

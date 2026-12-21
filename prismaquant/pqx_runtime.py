@@ -7,9 +7,9 @@ contract whose canonical digest, schema or dispatch scope differs from the pin.
 
 from .digests import DIRECT_ASCII_LAX
 
-PIN = dict(package="vllm_pqx", commit="7114c71a8e788a8ae145dfa48d7457ce123a497d",
+PIN = dict(package="vllm_pqx", commit="bf685bd21cd71b6c8b67edaa0893fdcfa6aace60",
            schema="vllm_pqx.utq1_runtime_contract.v1",
-           contract_sha256="dc2c9c02f1488042578154cd428b112d6e0c46534c298a48e3b2a2a64c8edfc0")
+           contract_sha256="dfee9be7d8292dbbaae87482868a84a907f7a7e52fcc9caa415ca69eaaf2b754")
 GATE_SCOPE, ROUTE_CENSUS_API = "bind_time_static_route_census", "vllm_pqx.ops.utq1_route_census"
 
 

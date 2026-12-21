@@ -165,7 +165,10 @@ DESCRIPTOR_FIELDS = {
     "mul1": frozenset({"quant_format", "codebook", "bits_per_weight", "mul1_multiplier", "logical_shape",
                        "stored_tensors", "compute_hint", "rotation"}),
     "fp8_e4m3": frozenset({"quant_format", "scale_strategy", "block_structure", "rotation", "stored_tensors"}),
+    "mxfp8_e4m3": frozenset({"quant_format", "scale_strategy", "group_size", "rotation", "stored_tensors"}),
+    "mxfp8_e5m2": frozenset({"quant_format", "scale_strategy", "group_size", "rotation", "stored_tensors"}),
     "nvfp4": frozenset({"quant_format", "scale_strategy", "group_size", "rotation", "stored_tensors"}),
+    "mxfp4": frozenset({"quant_format", "scale_strategy", "group_size", "rotation", "stored_tensors"}),
     "bf16": frozenset({"quant_format", "stored_tensors"}),
     "fp16": frozenset({"quant_format", "stored_tensors"}),
 }
@@ -189,10 +192,11 @@ def tensor_owner(key):
 def _native_planes(fmt, meta, own):
     from .exl3_spec import _native_shapes
 
-    weight = own.get("weight_packed", own.get("weight"))
+    weight = own.get("weight_packed", own.get("ext.weight_packed", own.get("weight", own.get("ext.weight"))))
     _check_utq(weight is not None and len(weight["shape"]) == 2, "native weight plane")
     out_f, cols = weight["shape"]
-    in_f = 2 * cols if "weight_packed" in own else cols
+    is_packed = "weight_packed" in own or "ext.weight_packed" in own
+    in_f = 2 * cols if is_packed else cols
     shapes = _native_shapes(fmt, dict(in_f=in_f, out_f=out_f), meta, own, {})
     return {k: dict(dtype=d, shape=list(shape)) for k, (d, shape) in shapes.items()}
 
@@ -259,12 +263,22 @@ def derive_pqx_tokens(qcfg, shard_headers, markers):
                      f"{leaf} plain tensor set {sorted(own)}")
             _check_utq(all(h["dtype"] in _FLOAT_DTYPES for h in own.values()), f"{leaf} plain dtype")
         else:
+            from .exl3_spec import DEFAULT_NATIVE_ROTATION
             layout = meta.get("scale_strategy"), meta.get("group_size")
-            _check_utq(layout == ("tensor_group", 16) if fmt == "nvfp4" else
-                     layout[0] in ("block", "channel") and layout[1] is None, f"{leaf} native scale layout")
+            if fmt == "nvfp4":
+                _check_utq(layout == ("tensor_group", 16), f"{leaf} native scale layout")
+            elif fmt in ("mxfp4", "mxfp8_e4m3", "mxfp8_e5m2"):
+                _check_utq(layout == ("group", 32), f"{leaf} native scale layout")
+            else:
+                _check_utq(layout[0] in ("block", "channel") and layout[1] is None, f"{leaf} native scale layout")
             expected = _native_planes(fmt, meta, own)
             _check_utq({k: dict(dtype=h["dtype"], shape=list(h["shape"])) for k, h in own.items()} == expected,
                      f"{leaf} native planes")
+            rot = {**DEFAULT_NATIVE_ROTATION, **meta.get("rotation", {})}
+            if rot != DEFAULT_NATIVE_ROTATION:
+                required.add("custom_rotation")
+                if rot.get("scale_dtype") == "bf16":
+                    required.add("bf16_scales")
             required.add("native_fp8_fp4")
         codecs.add(fmt)
         if rate is not None and (role := resolve_moe_expert_role(leaf)) is not None:

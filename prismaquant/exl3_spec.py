@@ -731,8 +731,12 @@ def _leaf_shapes(leaf, meta, spec, shards, markers, errors, defaults):
 def _native_shapes(fmt, spec, meta, entries, defaults):
     i, o = spec["in_f"], spec["out_f"]
     _wire_dims(i, o)
+    rot = {**DEFAULT_NATIVE_ROTATION, **defaults.get("native", {}), **meta.get("rotation", {})}
+    is_rot = rot["kind"] != "none"
+    w_key = "ext.weight" if is_rot else "weight"
+    wp_key = "ext.weight_packed" if is_rot else "weight_packed"
     if fmt == "fp8_e4m3":
-        shapes = {"weight": ("F8_E4M3", [o, i])}
+        shapes = {w_key: ("F8_E4M3", [o, i])}
         if meta["scale_strategy"] == "channel":
             shapes["weight_scale"] = "F32", [o, 1]
         else:
@@ -744,22 +748,34 @@ def _native_shapes(fmt, spec, meta, entries, defaults):
         _wire_ok(type(meta["group_size"]) is int and meta["group_size"] == group and i % group == 0, "native group")
         shapes = {"weight_scale": ("F8_E4M3" if group == 16 else "U8", [o, i // group])}
         if fmt.endswith("fp4"):
-            shapes["weight_packed"] = "U8", [o, i // 2]
+            shapes[wp_key] = "U8", [o, i // 2]
         else:
-            shapes["weight"] = ("F8_E5M2" if fmt.endswith("e5m2") else "F8_E4M3"), [o, i]
+            shapes[w_key] = ("F8_E5M2" if fmt.endswith("e5m2") else "F8_E4M3"), [o, i]
         if group == 16:
             shapes["weight_global_scale"] = "F32", [1]
             if "input_global_scale" in entries:
                 shapes["input_global_scale"] = "F32", [1]
-    rot = {**DEFAULT_NATIVE_ROTATION, **defaults.get("native", {}), **meta.get("rotation", {})}
-    if rot["kind"] != "none":
+    if is_rot:
         dtype = {"fp16": "F16", "bf16": "BF16"}[rot["scale_dtype"]]
-        shapes.update(suh=(dtype, [i]), svh=(dtype, [o]))
+        if rot["sides"] in ("in_only", "in_out"):
+            shapes["suh"] = (dtype, [i])
+        if rot["sides"] in ("out_only", "in_out"):
+            shapes["svh"] = (dtype, [o])
+    if "bias" in entries:
+        bias_dtype = entries["bias"]["dtype"]
+        _wire_ok(bias_dtype in ("F16", "BF16", "F32"), "native bias dtype")
+        shapes["bias"] = (bias_dtype, [o])
     return shapes
 
 #: PACT names of the native PQX leaves and their wire metadata. BF16 is a plain weight.
-NATIVE_LEAF_FORMATS = MappingProxyType({"BF16": None, "FP8_E4M3": ("fp8_e4m3", {"scale_strategy": "channel"}),
-                                        "NVFP4": ("nvfp4", {"scale_strategy": "tensor_group", "group_size": 16})})
+NATIVE_LEAF_FORMATS = MappingProxyType({
+    "BF16": None,
+    "FP8_E4M3": ("fp8_e4m3", {"scale_strategy": "channel"}),
+    "FP8_E4M3_BLOCK": ("fp8_e4m3", {"scale_strategy": "block", "block_structure": [128, 128]}),
+    "MXFP8_E4M3": ("mxfp8_e4m3", {"scale_strategy": "group", "group_size": 32}),
+    "NVFP4": ("nvfp4", {"scale_strategy": "tensor_group", "group_size": 16}),
+    "MXFP4": ("mxfp4", {"scale_strategy": "group", "group_size": 32}),
+})
 
 
 def native_linear_bytes(fmt, in_features, out_features, *, has_bias=False) -> LinearBytes:

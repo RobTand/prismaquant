@@ -1292,17 +1292,16 @@ def native_cell(weight):
 
 
 def native_renders(weights, formats):
-    """PQX native leaves (``BF16``, ``FP8_E4M3``, ``NVFP4``) render through their stock quantizer in the source dtype.
+    """PQX native leaves (``BF16``, ``FP8_E4M3``, ``FP8_E4M3_BLOCK``, ``MXFP8_E4M3``, ``NVFP4``, ``MXFP4``)
+    render through the exact Stage-3 wire encoder in the source dtype.
 
-    No producer wire exists for them in Stage 1; Stage 3 encodes the same quantizer's bytes."""
-    from .format_registry import get_format
+    No producer wire exists for them in Stage 1; Stage 3 emits the same wire-exact bytes."""
+    from .pqx_native_encode import render_native_pqx_weight
 
     renders, cells = {}, defaultdict(dict)
     for name, weight in weights.items():
         for fmt in formats:
-            spec = get_format(fmt)
-            renders[name, fmt] = weight.detach().clone() if fmt == "BF16" else spec.quantize_dequantize(
-                weight.detach()).to(weight.dtype)
+            renders[name, fmt] = render_native_pqx_weight(fmt, weight)
             cells[name][fmt] = native_cell(weight)
     return renders, cells
 
