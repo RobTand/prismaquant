@@ -548,3 +548,24 @@ def test_same_size_corruption_at_each_read(tmp_path, wide, old, new):
         with pytest.raises(ValueError, match=error):
             exl3_wires({"p": torch.zeros(2, 3)}, [EXT45], tmp_path, {EXT45: {"p": record}},
                        plan=plan, backend=ExtendedDecoder(), header_only=header_only)
+
+
+def test_a_stage1b_row_is_priced_by_its_measured_minimum_and_exports_its_fold_key(tmp_path):
+    """R1 P1-05: a fold-winning Stage 1b row, beside its b2_rows pin, is priced by its measured minimum, and the
+    solved allocation carries the fold entry's pool key and wire digest."""
+    from prismaquant.pact_stage1b import allocation_from_prices
+
+    fold = asdict(replace(key(), scale_fit="kl_kfac_full"))
+    row = dict(b2=1.0, b2_raw=3.0, b2_fold=1.0, render="kl_fold_full", codec="mul1", cache_key=fold,
+               cache_path="p/fold.safetensors", cache_size=1234, wire_sha256="a" * 64, b2_seq="b" * 64, b2_z="c" * 64)
+    costs = {"q_proj": {K2: row}}
+    rows = write(tmp_path, "b2_rows.safetensors", b"rows")
+    doc = write(tmp_path, "costs.json", codec.encoded(dict(per_unit=costs, token_scope="all", b2_rows=rows)))
+    units = {"q_proj": dict(in_features=129, out_features=130, has_bias=False, structure="dense")}
+    ref = assemble_prices(dict(lane="exl3", units=units, sensitivity=[doc]), tmp_path, tmp_path)
+    winner, = solve_exl3_schedule(read_pin(tmp_path, read_pin(tmp_path, ref)["schedule"]), CAPS).points
+    assert dict(winner.assignment) == {"q_proj": K2} and winner.totals.loss == 1.0
+    allocation = allocation_from_prices(dict(winner.assignment), costs)
+    assert allocation == {"q_proj": dict(format=K2, cache_key=fold, size=1234, sha256="a" * 64)}
+    with pytest.raises(ValueError, match="measured minimum"):  # A row that prices its losing render is refused.
+        allocation_from_prices(dict(winner.assignment), {"q_proj": {K2: dict(row, b2=3.0)}})

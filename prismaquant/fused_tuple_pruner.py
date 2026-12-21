@@ -406,7 +406,7 @@ def compose_quality_and_bytes_frontier(members, menus, label, *, preserve_assign
     return sorted(frontier), work
 
 
-def prune_dominated(options, axes):
+def prune_dominated_tuples(options, axes):
     """Keep the options that no other option weakly beats on every axis and strictly beats on one.
 
     Every PACT cap and goal is monotone in additive axes (loss, wire, resident by rank, signed phase ticks), so a

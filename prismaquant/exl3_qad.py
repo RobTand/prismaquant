@@ -24,6 +24,7 @@ from .atgq_spec import MARKER as ATGQ1_MARKER, check_atgq_tensors
 from .exl3_header import check_exl3_header
 from .exl3_spec import FP16_MAX, FP16_NORMAL_MIN, LEGACY_EXT_TRELLIS_SUFFIX, MUL1_MULTIPLIER, PAD_TO, STRICT_RATES, TILE
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
+from .ieee_matmul import ieee_matmul_ctx
 
 PathLike = str | Path
 _QAD_FLOATS = {"F16": torch.float16, "BF16": torch.bfloat16, "F32": torch.float32}
@@ -39,22 +40,6 @@ def _qad_require(ok: object, message: str) -> None:
 def _qad_finite(x: Tensor, name: str, ndim: int = 1, *, cpu_only: bool = True) -> None:
     _qad_require(isinstance(x, Tensor) and (not cpu_only or x.device.type == "cpu") and x.is_floating_point()
                  and x.ndim == ndim and x.numel() and x.isfinite().all(), f"invalid or non-finite {name}")
-
-
-@contextmanager
-def ieee_matmul_ctx() -> Iterator[None]:
-    """Keep the FP32 Hadamard factors at IEEE precision. Restore state even on failure."""
-    backends = torch.backends.cuda.matmul, torch.backends.mkldnn.matmul
-    old = [backend.fp32_precision for backend in backends]
-    try:
-        for backend in backends:
-            backend.fp32_precision = "ieee"
-        yield
-    finally:
-        try:
-            backends[0].fp32_precision = old[0]
-        finally:
-            backends[1].fp32_precision = old[1]
 
 
 def hadamard(block_size: int = PAD_TO, dtype: torch.dtype = torch.float64) -> Tensor:

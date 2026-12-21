@@ -4,9 +4,8 @@ PrismaQuant derives every resident byte and dispatch rule of the PQX lane from `
 restates none of them. ``contract()`` imports the pinned module lazily (only the PQX lane needs it) and refuses a
 contract whose canonical digest, schema or dispatch scope differs from the pin.
 """
-import json
 
-from .digests import bytes_sha256hex
+from .digests import DIRECT_ASCII_LAX
 
 PIN = dict(package="vllm_pqx", commit="57954a80a10f67e1fc7e49c1b1fd007a8fa9c228",
            schema="vllm_pqx.atgq1_runtime_contract.v1",
@@ -14,13 +13,13 @@ PIN = dict(package="vllm_pqx", commit="57954a80a10f67e1fc7e49c1b1fd007a8fa9c228"
 GATE_SCOPE, ROUTE_CENSUS_API = "bind_time_static_route_census", "vllm_pqx.ops.atgq1_route_census"
 
 
-def _require(ok, where):
+def _check_contract(ok, where):
     if not ok:
         raise ValueError(f"PQX runtime contract: {where}")
 
 
 def contract_digest(table):
-    return bytes_sha256hex(json.dumps(table, sort_keys=True, separators=(",", ":"), default=list).encode())
+    return DIRECT_ASCII_LAX.sha256(table)  # sorted keys, compact separators: the pinned recipe
 
 
 def contract():
@@ -28,9 +27,9 @@ def contract():
     from vllm_pqx import runtime_contract as rc
 
     table = rc.ATGQ1_RUNTIME_CONTRACT
-    _require(contract_digest(table) == PIN["contract_sha256"] and table["schema"] == PIN["schema"]
+    _check_contract(contract_digest(table) == PIN["contract_sha256"] and table["schema"] == PIN["schema"]
              and table["abi_version"] == 1, "the installed contract differs from the pin")
-    _require(table["dispatch"]["gate_scope"] == GATE_SCOPE and table["dispatch"]["route_census_api"] == ROUTE_CENSUS_API,
+    _check_contract(table["dispatch"]["gate_scope"] == GATE_SCOPE and table["dispatch"]["route_census_api"] == ROUTE_CENSUS_API,
              "the dispatch gate is not the bind-time static route census")
     return rc
 
@@ -40,7 +39,7 @@ def bias_itemsize(unit):
     if not unit.get("has_bias", False):
         return 0
     sizes = contract().ATGQ1_RUNTIME_CONTRACT["leaf"]["bias_itemsize_by_dtype"]
-    _require(unit.get("bias_dtype") in sizes, f"bias_dtype {unit.get('bias_dtype')!r}")
+    _check_contract(unit.get("bias_dtype") in sizes, f"bias_dtype {unit.get('bias_dtype')!r}")
     return sizes[unit["bias_dtype"]]
 
 
@@ -85,8 +84,8 @@ def census(root):
 
 def require_census(resident, routes, expected_resident, *, atgq_selected):
     """The 0 B gate: exact resident equality, native ATGQ1 routes for an ATGQ1 assignment and no fallback route."""
-    _require(resident == expected_resident, f"resident delta {resident - expected_resident} B")
+    _check_contract(resident == expected_resident, f"resident delta {resident - expected_resident} B")
     fallback = sum(counts.get("fallback", 0) for counts in routes.values())
     native = routes.get("atgq1", {}).get("native", 0)
-    _require(fallback == 0, f"{fallback} fallback routes")
-    _require(not atgq_selected or native >= 1, "an ATGQ1 assignment has no native ATGQ1 route")
+    _check_contract(fallback == 0, f"{fallback} fallback routes")
+    _check_contract(not atgq_selected or native >= 1, "an ATGQ1 assignment has no native ATGQ1 route")

@@ -13,7 +13,7 @@ from prismaquant import atgq_encode, atgq_spec
 from prismaquant.exl3_cache import Exl3Cache
 from prismaquant.tensor_digests import token_ids_int32_sha256
 from prismaquant.exl3_pool import CacheKey
-from prismaquant.on_policy_verify import TraceDisjointnessError
+from prismaquant.trace_disjointness import TraceDisjointnessError
 from prismaquant.pact_campaign_wire import scored_wires
 from prismaquant.pact_campaign_workspace import stage1_space
 
@@ -104,7 +104,7 @@ def test_encoder_rows_are_disjoint_and_one_pool_identity_spans_every_rate():
 @pytest.mark.parametrize("rate", [2, 4.5, 6.5, 8])
 def test_encoded_wire_decodes_to_the_operator_the_encoder_scored(rate):
     weights, grams = _inputs(3)
-    encoded = atgq_encode.encode_linear(weights["a"], grams["a"], rate, backend=StreamBackend(4))
+    encoded = atgq_encode.encode_atgq_linear(weights["a"], grams["a"], rate, backend=StreamBackend(4))
     t = encoded.tensors
     header = {k: dict(dtype={torch.int16: "I16", torch.int32: "I32", torch.float16: "F16", torch.bfloat16: "BF16"}[v.dtype],
                       shape=list(v.shape)) for k, v in t.items()}
@@ -181,7 +181,7 @@ def test_encoder_runs_at_ieee_fp32_and_matches_the_abi(monkeypatch):
     """P1-03: the fake refuses any dtype, shape, workspace or overlap that the C++ entry points refuse."""
     weights, grams = _inputs(9)
     backend = StreamBackend(1)
-    encoded = atgq_encode.encode_linear(weights["a"], grams["a"], 2.5, backend=backend)
+    encoded = atgq_encode.encode_atgq_linear(weights["a"], grams["a"], 2.5, backend=backend)
     assert backend.precisions == {"ieee"} and encoded.precision == "ieee_fp32" and encoded.candidate == "ldl"
     assert encoded.tensors["ext.trellis"].shape == (3, 2, 40)
 
@@ -192,13 +192,13 @@ def test_dead_channels_store_exact_zeros_and_live_ones_stay_normal():
     w = weights["a"].clone()
     w[:, 5] = 0  # input channel 5 is dead
     w[7] = 0  # output channel 7 is dead
-    encoded = atgq_encode.encode_linear(w, grams["a"], 4, backend=StreamBackend(2))
+    encoded = atgq_encode.encode_atgq_linear(w, grams["a"], 4, backend=StreamBackend(2))
     su, sv = encoded.tensors["su"], encoded.tensors["sv"]
     assert su[5] == 0 and sv[7] == 0 and (su[torch.arange(48) != 5] != 0).all() and (sv[torch.arange(32) != 7] != 0).all()
     assert (su[su != 0].abs().float() >= 2 ** -14).all()
-    zero = atgq_encode.encode_linear(torch.zeros(32, 48), grams["a"], 4, backend=StreamBackend(3))
+    zero = atgq_encode.encode_atgq_linear(torch.zeros(32, 48), grams["a"], 4, backend=StreamBackend(3))
     assert not zero.tensors["su"].any() and not zero.tensors["sv"].any() and zero.proxy_error == 0
-    silent = atgq_encode.encode_linear(weights["a"], torch.zeros(48, 48), 4, backend=StreamBackend(4))
+    silent = atgq_encode.encode_atgq_linear(weights["a"], torch.zeros(48, 48), 4, backend=StreamBackend(4))
     assert silent.metric == "identity" and silent.tensors["su"].all()
 
 
@@ -215,7 +215,7 @@ def test_invalid_inputs_fail_closed(change):
     else:
         h[2, 2] = -1.0
     with pytest.raises(ValueError, match="nonfinite weight or invalid Gram"):
-        atgq_encode.encode_linear(w, h, 4, backend=StreamBackend(5))
+        atgq_encode.encode_atgq_linear(w, h, 4, backend=StreamBackend(5))
 
 
 def test_store_scales_refuses_unverified_zeros_and_sign_changes():
@@ -235,7 +235,7 @@ def test_routed_candidate_covers_every_weight_and_records_its_choice():
     h = atgq_encode.routed_gram(x, p)
     expected = torch.einsum("ti,tj,t->ij", x.double(), x.double(), p.double() ** 2)
     assert torch.allclose(h.double(), expected, rtol=0, atol=2 ** -20 * float(expected.abs().max()))  # one FP32 cast
-    encoded = atgq_encode.encode_linear(w, h, 6, backend=StreamBackend(6), routed=True)
+    encoded = atgq_encode.encode_atgq_linear(w, h, 6, backend=StreamBackend(6), routed=True)
     assert encoded.candidate in ("routed_p4_cover_tile", "routed_p6_cover_tile") and encoded.metric == "routed_gram"
     book = atgq_spec.codeword_values(torch.arange(65536)).float()
     assert atgq_encode.clip_count(w.T, encoded.tensors["su"], encoded.tensors["sv"], book) == 0

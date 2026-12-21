@@ -10,7 +10,7 @@ from vllm_pqx.spec import load_and_validate_checkpoint
 
 from prismaquant.exl3_compile import compile_pqx_release
 from prismaquant.exl3_spec import read_exl3_sidecar
-from tests.test_pqx_compile import CONFIG, PRIVATE, Q, K, V, _pinned, atgq, rtq1
+from tests.pqx_release_fixtures import CONFIG, PRIVATE, Q, K, V, atgq, pinned_leaf, rtq1
 
 EXPERTS = "model.layers.0.mlp.experts"
 
@@ -30,14 +30,14 @@ def _load(out):
 
 def _native_fp8():
     tensors = {"weight": torch.randn(16, 32).to(torch.float8_e4m3fn), "weight_scale": torch.rand(16, 1) + 0.5}
-    return _pinned(dict(quant_format="fp8_e4m3", scale_strategy="channel"), tensors, 512)
+    return pinned_leaf(dict(quant_format="fp8_e4m3", scale_strategy="channel"), tensors, 512)
 
 
 def _native_nvfp4():
     tensors = {"weight_packed": torch.randint(0, 255, (16, 16), dtype=torch.uint8),
                "weight_scale": (torch.rand(16, 2) + 0.5).to(torch.float8_e4m3fn),
                "weight_global_scale": torch.ones(1)}
-    return _pinned(dict(quant_format="nvfp4", scale_strategy="tensor_group", group_size=16), tensors, 512)
+    return pinned_leaf(dict(quant_format="nvfp4", scale_strategy="tensor_group", group_size=16), tensors, 512)
 
 
 def test_pure_atgq1_release_loads_through_vllm_pqx(tmp_path):
@@ -53,7 +53,7 @@ def test_hybrid_atgq1_rtq1_and_bf16_scale_releases_load(tmp_path):
 
 
 def test_native_and_bf16_leaf_releases_load(tmp_path):
-    bf16 = _pinned(dict(quant_format="bf16"), {"weight": torch.ones(16, 32, dtype=torch.bfloat16)}, 512)
+    bf16 = pinned_leaf(dict(quant_format="bf16"), {"weight": torch.ones(16, 32, dtype=torch.bfloat16)}, 512)
     _load(_publish(tmp_path, {Q: atgq(4), K: _native_fp8(), V: _native_nvfp4(), "model.layers.0.mlp.down_proj": bf16}))
 
 

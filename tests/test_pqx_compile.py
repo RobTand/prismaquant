@@ -10,50 +10,14 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from prismaquant.atgq_spec import MARKER, leaf_descriptor, validate_pqx_1_0
+from prismaquant.atgq_spec import validate_pqx_1_0
 from prismaquant.exl3_cache import Exl3Cache
-from prismaquant.exl3_compile import (PqxLeaf, compile_pqx_checkpoint, compile_pqx_release, pqx_leaf,
-                                      read_checkpoint_headers, scan_provenance, tensor_sha256)
+from prismaquant.exl3_compile import (plane_sha256, compile_pqx_checkpoint, compile_pqx_release, pqx_leaf,
+                                      read_checkpoint_headers, scan_provenance)
 from prismaquant.exl3_pool import CacheKey
 from prismaquant.exl3_spec import MUL1_MULTIPLIER, read_exl3_sidecar, validate_strict_exllamav3_1_7
 
-GEN = torch.Generator().manual_seed(17)
-Q, K, V = (f"model.layers.0.self_attn.{p}_proj" for p in "qkv")
-CONFIG = {"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "hidden_size": 32,
-          "_name_or_path": "/srv/models/source"}
-PRIVATE = dict(fit_ids_sha256="f1" * 32, theta_sha256="7e" * 32, b2_z="b2z-d41d8cd9", encoder_version="enc-0.9.7",
-               calibration_path="/data/cal/wikitext-fit", hostname="worker-node-3")
-
-
-def _pinned(descriptor, tensors, params):
-    return PqxLeaf(descriptor, tensors, {k: tensor_sha256(t) for k, t in tensors.items()}, params)
-
-
-def atgq(rate, k=32, n=16, dtype=torch.float16):
-    tensors = {"ext.trellis": torch.randint(-2 ** 15, 2 ** 15, (k // 16, n // 16, int(16 * rate)), generator=GEN,
-                                            dtype=torch.int16),
-               "atgq1": torch.tensor(MARKER, dtype=torch.int32),
-               "su": (torch.rand(k, generator=GEN) + 0.5).to(dtype), "sv": (torch.rand(n, generator=GEN) + 0.5).to(dtype)}
-    return _pinned(leaf_descriptor(rate, "bf16" if dtype == torch.bfloat16 else "fp16"), tensors, k * n)
-
-
-def rtq1(k=32, n=16):
-    key = CacheKey("v", 4.5, "mul1", "s", "c", "v1", 0.0, 0, "refit", "ieee_fp32", quant_format="exl3_ext")
-    tensors = {"ext.trellis": torch.randint(-2 ** 15, 2 ** 15, (8, 8, 72), generator=GEN, dtype=torch.int16),
-               "suh": torch.ones(128, dtype=torch.float16), "svh": torch.ones(128, dtype=torch.float16),
-               "mul1": torch.tensor(MUL1_MULTIPLIER - 2 ** 32, dtype=torch.int32)}
-    return pqx_leaf(key, tensors, {s: tensor_sha256(t) for s, t in tensors.items()}, k * n)
-
-
-def release(tmp_path, leaves, **kwargs):
-    """The gate venv has no zstd codec, so these releases use the gzip sidecar; the vllm-pqx lane checks Zstd."""
-    out = tmp_path / "release"
-    compile_pqx_release(out, leaves, config=CONFIG, private=PRIVATE,
-                        passthrough={"model.norm.weight": torch.ones(32, dtype=torch.bfloat16)},
-                        **dict(dict(sidecar_compression="gzip"), **kwargs))
-    cfg = json.loads((out / "config.json").read_text())
-    shards, markers, starts, _ = read_checkpoint_headers(out)
-    return out, cfg, read_exl3_sidecar(out), shards, markers, starts
+from tests.pqx_release_fixtures import CONFIG, GEN, K, PRIVATE, Q, V, atgq, pinned_leaf, release, rtq1
 
 
 def test_pure_atgq1_release_matches_the_wire_contract(tmp_path):
@@ -77,7 +41,7 @@ def test_pure_atgq1_release_matches_the_wire_contract(tmp_path):
 
 
 def test_hybrid_bf16_scale_and_bf16_leaf_releases_derive_their_tokens(tmp_path):
-    bf16_leaf = _pinned(dict(quant_format="bf16"), {"weight": torch.ones(16, 32, dtype=torch.bfloat16)}, 512)
+    bf16_leaf = pinned_leaf(dict(quant_format="bf16"), {"weight": torch.ones(16, 32, dtype=torch.bfloat16)}, 512)
     leaves = {Q: atgq(4.5, dtype=torch.bfloat16), V: rtq1(), K: bf16_leaf}
     _, cfg, sidecar, shards, markers, _ = release(tmp_path, leaves)
     summary = cfg["quantization_config"]
@@ -140,7 +104,7 @@ def test_mixed_rate_legacy_cohort_requires_the_extended_suffix(tmp_path):
         tensors = {suffix: torch.zeros(8, 8, 16 * rate, dtype=torch.int16), "suh": torch.ones(128, dtype=torch.float16),
                    "svh": torch.ones(128, dtype=torch.float16), "mul1": torch.tensor(MUL1_MULTIPLIER - 2 ** 32,
                                                                                     dtype=torch.int32)}
-        return pqx_leaf(key, tensors, {s: tensor_sha256(t) for s, t in tensors.items()}, 128 * 128)
+        return pqx_leaf(key, tensors, {s: plane_sha256(t) for s, t in tensors.items()}, 128 * 128)
 
     experts = "model.layers.0.mlp.experts"
     (tmp_path / "a").mkdir()
@@ -231,19 +195,16 @@ def test_source_checkpoint_compiles_a_pool_allocation_with_pinned_planes(tmp_pat
                                sidecar_compression="gzip")
 
 
-def test_strict_legacy_reader_accepts_its_control_and_refuses_a_pqx_release(tmp_path):
-    """T-WIRE-2 control: the same strict reader accepts a known-good legacy case."""
-    from tests.test_exl3_spec import checkpoint
-
-    assert validate_strict_exllamav3_1_7(*checkpoint()) == []
-    _, cfg, sidecar, shards, markers, _ = release(tmp_path, {Q: atgq(4)})
-    with pytest.raises(ValueError, match="format or profile"):
-        validate_strict_exllamav3_1_7(cfg, sidecar, shards, markers, dict(expected_leaves={}))
-
-
 def test_malformed_native_leaf_is_refused_before_publication(tmp_path):
-    bad = _pinned(dict(quant_format="fp8_e4m3", scale_strategy="channel"),
+    bad = pinned_leaf(dict(quant_format="fp8_e4m3", scale_strategy="channel"),
                   {"weight": torch.zeros(16, 32).to(torch.float8_e4m3fn)}, 512)
     with pytest.raises(ValueError, match="native planes"):
         release(tmp_path, {Q: atgq(4), K: bad})
     assert not (tmp_path / "release").exists()
+
+
+def test_strict_legacy_reader_refuses_a_pqx_release(tmp_path):
+    """T-WIRE-2: the strict mul1 reader refuses a pqx-1.0 release. tests/test_exl3_spec.py holds its legacy controls."""
+    _, cfg, sidecar, shards, markers, _ = release(tmp_path, {Q: atgq(4)})
+    with pytest.raises(ValueError, match="format or profile"):
+        validate_strict_exllamav3_1_7(cfg, sidecar, shards, markers, dict(expected_leaves={}))

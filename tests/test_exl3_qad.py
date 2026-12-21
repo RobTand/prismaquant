@@ -241,7 +241,9 @@ def test_ieee_restores_cpu_when_cuda_restore_fails(monkeypatch):
 
     cpu = SimpleNamespace(fp32_precision="bf16")
     backends = SimpleNamespace(cuda=SimpleNamespace(matmul=Matmul()), mkldnn=SimpleNamespace(matmul=cpu))
-    monkeypatch.setattr(qad, "torch", SimpleNamespace(backends=backends))
+    from prismaquant import ieee_matmul
+
+    monkeypatch.setattr(ieee_matmul, "torch", SimpleNamespace(backends=backends))
     with pytest.raises(RuntimeError, match="restore failed"):
         with qad.ieee_matmul_ctx():
             assert cpu.fp32_precision == "ieee"

@@ -12,12 +12,13 @@ from prismaquant.atgq_lane import render_production as render_atgq
 from prismaquant.digests import file_sha256hex
 from prismaquant.exl3_cache import Exl3Cache
 from prismaquant.exl3_pool import CacheKey
-from prismaquant.on_policy_verify import TraceDisjointnessError
+from prismaquant.trace_disjointness import TraceDisjointnessError
 from prismaquant.pact_b2_rows import B2Rows
 from prismaquant.pact_campaign_io import write
 from prismaquant.pact_campaign_probe import measure_b2
 from prismaquant.pact_campaign_wire import render_groups, scored_wires
-from prismaquant.pact_stage1b import (EncoderMetric, Folder, allocation_from_prices, fold_alias, is_fold, select)
+from prismaquant.fold_alias import fold_alias, is_fold
+from prismaquant.pact_stage1b import EncoderMetric, Folder, allocation_from_prices
 from prismaquant.tensor_digests import token_ids_int32_sha256
 
 FMT = "ATGQ1_KA4_M0000"
@@ -78,7 +79,7 @@ def _chain(tmp_path, *, count=64):
     """The Stage 1 order: decode with the folder, menus of rendered aliases, one scored call with rows, rows, select."""
     key, tensors, weight, w_hat, catalog = _pool(tmp_path / "pool")
     spec, fit = _capture(tmp_path / "capture", count=count)
-    folder = Folder(tmp_path / "pool", EncoderMetric(tmp_path / "capture", spec, UNIT, fit), "full")
+    folder = Folder(Exl3Cache(tmp_path / "pool"), EncoderMetric(tmp_path / "capture", spec, UNIT, fit), "full")
     menu = [FMT, ALIAS]
     groups = [[f for f, _ in group] for group in render_groups(catalog, menu, "p", tmp_path / "pool")]
     assert groups == [menu]  # The fold alias decodes with its encoder wire.
@@ -87,7 +88,7 @@ def _chain(tmp_path, *, count=64):
     rows = B2Rows(S, P)
     scores, _ = measure_b2(fit, {}, renders, menus, {}, P, windows=_windows(weight), sequence_rows=rows)
     cells = {fmt: dict(row, b2=scores["p", fmt]) for fmt, row in cells["p"].items()}
-    tensors_out = select("p", cells, scores, rows.result(), folder)
+    tensors_out = folder.select("p", cells, scores, rows.result())
     return key, tensors, weight, w_hat, folder, renders, scores, cells, tensors_out
 
 
@@ -145,7 +146,7 @@ def test_encoder_metric_refuses_a_shared_row_a_missing_fisher_and_another_draw(t
 def test_a_stale_fold_entry_is_refused(tmp_path):
     key, tensors, weight, w_hat, catalog = _pool(tmp_path / "pool")
     spec, fit = _capture(tmp_path / "capture")
-    folder = Folder(tmp_path / "pool", EncoderMetric(tmp_path / "capture", spec, UNIT, fit), "full")
+    folder = Folder(Exl3Cache(tmp_path / "pool"), EncoderMetric(tmp_path / "capture", spec, UNIT, fit), "full")
     first = folder("p", FMT, weight, key, tensors, w_hat)
     assert first is not None
     # Another solve (a different source) of the same cell finds the first entry at its key and must refuse it.
@@ -156,13 +157,13 @@ def test_a_stale_fold_entry_is_refused(tmp_path):
 def test_a_null_metric_writes_no_fold_and_prices_the_encoder_render(tmp_path):
     key, tensors, weight, w_hat, catalog = _pool(tmp_path / "pool")
     spec, fit = _capture(tmp_path / "capture", mixing=torch.zeros(K, K))  # Zero Gram: no curvature.
-    folder = Folder(tmp_path / "pool", EncoderMetric(tmp_path / "capture", spec, UNIT, fit), "full")
+    folder = Folder(Exl3Cache(tmp_path / "pool"), EncoderMetric(tmp_path / "capture", spec, UNIT, fit), "full")
     renders, cells = scored_wires({"p": weight}, [FMT, ALIAS], tmp_path / "pool", catalog, {}, {}, fold=folder)
     assert set(renders) == {("p", FMT)} and folder.records["p", FMT]["reason"] == "null_metric"
     rows = B2Rows(S, P)
     scores, _ = measure_b2(fit, {}, renders, {"p": [FMT]}, {}, P, windows=_windows(weight), sequence_rows=rows)
     cells = {FMT: dict(cells["p"][FMT], b2=scores["p", FMT])}
-    select("p", cells, scores, rows.result(), folder)
+    folder.select("p", cells, scores, rows.result())
     assert cells[FMT]["render"] == "encoder" and cells[FMT]["b2_fold"] is None and cells[FMT]["b2"] == scores["p", FMT]
     assert cells[FMT]["cache_key"] == asdict(key) and cells[FMT]["recoverable"]["reason"] == "null_metric"
 
@@ -174,7 +175,7 @@ def test_a_losing_or_tied_fold_keeps_the_encoder_key(tmp_path, fold_b2):
     measure_b2(torch.zeros(S, T, dtype=torch.long), {}, renders, {"p": [FMT, ALIAS]}, {}, P, windows=_windows(weight),
                sequence_rows=rows)
     cells = {FMT: dict(cache_path=key.path, cache_size=1, b2=1.0), ALIAS: dict(cache_path="x", cache_size=2, b2=fold_b2)}
-    select("p", cells, {("p", FMT): 1.0, ("p", ALIAS): fold_b2}, rows.result(), folder)
+    folder.select("p", cells, {("p", FMT): 1.0, ("p", ALIAS): fold_b2}, rows.result())
     row = cells[FMT]
     assert row["render"] == "encoder" and row["b2"] == 1.0 and row["cache_key"] == asdict(key)
     assert allocation_from_prices({"p": FMT}, {"p": cells})["p"]["cache_key"] == asdict(key)
@@ -185,7 +186,7 @@ def test_a_losing_or_tied_fold_keeps_the_encoder_key(tmp_path, fold_b2):
 def test_an_entry_of_another_draw_and_a_keyless_trellis_row_are_refused(tmp_path):
     key, tensors, weight, w_hat, catalog = _pool(tmp_path / "pool", cal_id="another-draw")
     spec, fit = _capture(tmp_path / "capture")
-    folder = Folder(tmp_path / "pool", EncoderMetric(tmp_path / "capture", spec, UNIT, fit), "full")
+    folder = Folder(Exl3Cache(tmp_path / "pool"), EncoderMetric(tmp_path / "capture", spec, UNIT, fit), "full")
     with pytest.raises(ValueError, match="not of the encoder draw"):
         folder("p", FMT, weight, key, tensors, w_hat)
     with pytest.raises(ValueError, match="names no pool entry"):

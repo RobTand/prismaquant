@@ -14,15 +14,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 
-from .exl3_rates import (EXTENDED_HALF_RATES, EXTENDED_RATES_Q16, HALF_MASK, STRICT_HALF_RATES, STRICT_INT_RATES,
-                         STRICT_RATES, TILE, ResolvedRate, _wire_ok, format_exl3_name, parse_exl3_format_name,
-                         resolve_extended_rate, validate_exl3_rate)
+from .exl3_rates import (EXTENDED_HALF_RATES, EXTENDED_RATES_Q16, HALF_MASK, MUL1_MARKER_BYTES, STRICT_HALF_RATES,
+                         STRICT_INT_RATES, STRICT_RATES, TILE, LinearBytes, ResolvedRate, _wire_ok, format_exl3_name,
+                         parse_exl3_format_name, resolve_extended_rate, validate_exl3_rate)
 
 QUANT_METHOD, FORMAT_VERSION, CODEBOOK = "exl3", "1.0", "mul1"
 EXTENDED_FORMAT = "exl3_ext"
 STRICT_FORMATS = (QUANT_METHOD, CODEBOOK)
 INT8_PREFILL_MAX_K = 5.0
-MUL1_MULTIPLIER, MUL1_MARKER_BYTES = 0x83DCD12D, 4
+MUL1_MULTIPLIER = 0x83DCD12D
 PAD_TO, Q256_UNIT = 128, 256
 MAX_SAFETENSORS_HEADER_BYTES = 100_000_000
 MAX_METADATA_BYTES = 256 * 1024 * 1024
@@ -212,19 +212,6 @@ def k2_to_rate(k2, *, allow_extended=False) -> int | float:
     _wire_ok(type(k2) is int and 2 <= k2 <= 16, "k2")
     return q256_to_rate(k2 * (Q256_UNIT // 2), allow_extended=allow_extended)
 
-
-@dataclass(frozen=True)
-class LinearBytes:
-    in_pad: int
-    out_pad: int
-    trellis_shape: tuple[int, int, int]
-    trellis_bytes: int
-    suh_bytes: int
-    svh_bytes: int
-    bias_bytes: int
-    resident_bytes: int
-    disk_bytes: int
-    marker_bytes: int = MUL1_MARKER_BYTES
 
 def _padded(in_features, out_features):
     _wire_dims(in_features, out_features)

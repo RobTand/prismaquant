@@ -21,7 +21,7 @@ TRUST_REGION = (0.8, 1.25)
 _EPS = 2.0 ** -24
 
 
-def _require(ok, where):
+def _check_projection(ok, where):
     if not ok:
         raise ValueError(f"invalid scale projection: {where}")
 
@@ -43,33 +43,33 @@ def kronecker_loss(d, hess, h):
     return 0.5 * float((h * ((d @ hess) * d).sum(1)).sum())
 
 
-def _gemm(a, b, dtype):
+def _ieee_gemm(a, b, dtype):
     import torch
-    from .exl3_qad import ieee_matmul_ctx
+    from .ieee_matmul import ieee_matmul_ctx
 
     with ieee_matmul_ctx():
         return (a.to(dtype) @ b.to(dtype)).double()
 
 
-def _validate(weight, w_hat, hess, h):
+def _validate_metric(weight, w_hat, hess, h):
     """Finite operands, a symmetric PSD Gram and a nonnegative Fisher diagonal, all on one device."""
     import torch
 
     n, k = weight.shape
-    _require(w_hat.shape == (n, k) and hess.shape == (k, k) and h.shape == (n,), "shapes")
-    _require(len({t.device for t in (weight, w_hat, hess, h)}) == 1, "operands on different devices")
-    _require(all(bool(torch.isfinite(t).all()) for t in (weight, w_hat, hess, h)), "nonfinite operand")
-    _require(bool((h >= 0).all()), "negative output Fisher")
+    _check_projection(w_hat.shape == (n, k) and hess.shape == (k, k) and h.shape == (n,), "shapes")
+    _check_projection(len({t.device for t in (weight, w_hat, hess, h)}) == 1, "operands on different devices")
+    _check_projection(all(bool(torch.isfinite(t).all()) for t in (weight, w_hat, hess, h)), "nonfinite operand")
+    _check_projection(bool((h >= 0).all()), "negative output Fisher")
     hd = hess.double()
     scale = float(hd.diagonal().abs().max()) if k else 0.0
     tol = k * torch.finfo(hess.dtype).eps * max(scale, 1.0)
-    _require(bool(torch.allclose(hd, hd.T, rtol=0, atol=tol)), "asymmetric Gram")
+    _check_projection(bool(torch.allclose(hd, hd.T, rtol=0, atol=tol)), "asymmetric Gram")
     if scale:
         _, info = torch.linalg.cholesky_ex(hd + tol * torch.eye(k, dtype=torch.float64, device=hd.device))
-        _require(not int(info), "the Gram is not positive semidefinite")
+        _check_projection(not int(info), "the Gram is not positive semidefinite")
 
 
-def _components(coupling, live_cols):
+def _coupled_components(coupling, live_cols):
     """Connected components of the live columns of a bipartite coupling ``[rows, cols]`` by label propagation."""
     import torch
 
@@ -103,7 +103,7 @@ def _gauged_solve(s_k, s, d_ref, eps):
     if not len(idx):
         return beta, status
     sub, rhs, ref = s_k[idx][:, idx], s[idx], d_ref[idx]
-    lab = _components(sub.abs() > tol * (ref[:, None] * ref[None, :]).sqrt(),
+    lab = _coupled_components(sub.abs() > tol * (ref[:, None] * ref[None, :]).sqrt(),
                       torch.ones(len(idx), dtype=torch.bool, device=sub.device))
     groups = lab.unique()
     onehot = (lab[:, None] == groups[None, :]).to(sub.dtype)
@@ -115,9 +115,9 @@ def _gauged_solve(s_k, s, d_ref, eps):
         status["jitter"] = True
         gauged = gauged + eps * len(idx) * sub.diagonal().mean() * torch.eye(len(idx), dtype=sub.dtype, device=sub.device)
         factor, info = torch.linalg.cholesky_ex(gauged)
-        _require(not int(info), "the Schur system is not positive definite after the gauge and the dtype jitter")
+        _check_projection(not int(info), "the Schur system is not positive definite after the gauge and the dtype jitter")
     solved = torch.cholesky_solve(-rhs[:, None], factor)[:, 0]
-    _require(bool(torch.isfinite(solved).all()), "nonfinite Schur solve")
+    _check_projection(bool(torch.isfinite(solved).all()), "nonfinite Schur solve")
     beta[idx] = solved
     pivots = factor.diagonal().square()
     status.update(rank=len(idx) - len(groups), components=len(groups),
@@ -135,19 +135,19 @@ def project_scales(weight, w_hat, hess, h, *, sigma="full", gemm_dtype=None):
     ``sigma = "full"`` takes the Gauss-Newton step and then one exact alternating pass on the bilinear fold."""
     import torch
 
-    _require(sigma in ("out", "full"), f"sigma {sigma!r}")
-    _validate(weight, w_hat, hess, h)
+    _check_projection(sigma in ("out", "full"), f"sigma {sigma!r}")
+    _validate_metric(weight, w_hat, hess, h)
     dtype = torch.float32 if gemm_dtype is None else gemm_dtype
     eps = torch.finfo(dtype).eps
     n, k = weight.shape
     w, wh, hd, hs = weight.double(), w_hat.double(), h.double(), hess.double()
     dw = wh - w
-    p, q = _gemm(dw, hess, dtype), _gemm(wh, hess, dtype)
+    p, q = _ieee_gemm(dw, hess, dtype), _ieee_gemm(wh, hess, dtype)
     total = 0.5 * float((hd * (p * dw).sum(1)).sum())
     a = hd * (q * wh).sum(1)
     r_a = hd * (p * wh).sum(1)
     hw = hd[:, None] * wh
-    d = _gemm(wh.T, hw, dtype) * hs
+    d = _ieee_gemm(wh.T, hw, dtype) * hs
     d = (d + d.T) / 2
     rows, cols = a > 0, d.diagonal() > 0
     alpha, beta = torch.zeros_like(r_a), torch.zeros(k, dtype=torch.float64, device=wh.device)
@@ -175,18 +175,18 @@ def project_scales(weight, w_hat, hess, h, *, sigma="full", gemm_dtype=None):
         out_scale = _row_refit(w, wh * in_scale, hess, rows, dtype)
         wa = wh * out_scale[:, None]
         hwa = hd[:, None] * wa
-        dd = (_gemm(wa.T, hwa, dtype) * hs)[cols][:, cols]
+        dd = (_ieee_gemm(wa.T, hwa, dtype) * hs)[cols][:, cols]
         dd = (dd + dd.T) / 2
-        rhs = (hwa * _gemm(w, hess, dtype)).sum(0)[cols]
+        rhs = (hwa * _ieee_gemm(w, hess, dtype)).sum(0)[cols]
         factor, info = torch.linalg.cholesky_ex(dd)
         if int(info):
             diagnostics["jitter"] = True
             dd = dd + eps * len(dd) * dd.diagonal().mean() * torch.eye(len(dd), dtype=dd.dtype, device=dd.device)
             factor, info = torch.linalg.cholesky_ex(dd)
-        _require(not int(info), "the alternating input-scale solve failed")
+        _check_projection(not int(info), "the alternating input-scale solve failed")
         in_scale = in_scale.clone()
         in_scale[cols] = torch.cholesky_solve(rhs[:, None], factor)[:, 0]
-        _require(bool(torch.isfinite(in_scale).all() and torch.isfinite(out_scale).all()), "nonfinite fold")
+        _check_projection(bool(torch.isfinite(in_scale).all() and torch.isfinite(out_scale).all()), "nonfinite fold")
     lo, hi = TRUST_REGION
     clipped = torch.cat((out_scale, in_scale))
     diagnostics["clamp_fraction"] = float(((clipped < lo) | (clipped > hi)).double().mean())
@@ -200,7 +200,7 @@ def _row_refit(w, wb, hess, rows, dtype):
     """Per-row least squares of ``(1 + alpha_o) wb_o`` to ``w_o`` under ``H``. ``h_o`` cancels."""
     import torch
 
-    q = _gemm(wb, hess, dtype)
+    q = _ieee_gemm(wb, hess, dtype)
     num, den = (q * w).sum(1), (q * wb).sum(1)
     return torch.where(rows, num / torch.where(rows, den, 1.0), torch.ones_like(num))
 
@@ -221,7 +221,7 @@ def codec_health(weight, w_hat, su, sv, extrema, hess, h, *, b2_raw=None):
     import torch
 
     w, wh, u, v = weight.double(), w_hat.double(), su.double(), sv.double()
-    _require((extrema is None or extrema[0] < 0 < extrema[1]) and u.shape == (w.shape[1],) and v.shape == (w.shape[0],),
+    _check_projection((extrema is None or extrema[0] < 0 < extrema[1]) and u.shape == (w.shape[1],) and v.shape == (w.shape[0],),
              "health inputs")
     dw = wh - w
     total = kronecker_loss(dw, hess.double(), h.double())
@@ -244,7 +244,7 @@ def _tails(cost, counts):
     import torch
 
     live = counts > 0
-    _require(not cost[~live].any(), "a sequence without targets carries cost")
+    _check_projection(not cost[~live].any(), "a sequence without targets carries cost")
     per = cost[live] * counts.sum() / counts[live]
     return dict(zip(("b2_p95", "b2_p99", "b2_max"),
                     torch.quantile(per, torch.tensor([.95, .99, 1.], dtype=per.dtype, device=per.device)).tolist()))
@@ -260,7 +260,7 @@ def heldout_recovery(z, v, folds, counts, *, ridge, max_norm):
 
     z, v, folds, counts = z.double(), v.double(), torch.as_tensor(folds), torch.as_tensor(counts)
     s, p = z.shape
-    _require(v.shape[:2] == (s, p) and folds.shape == (s,) == counts.shape and not folds.is_floating_point()
+    _check_projection(v.shape[:2] == (s, p) and folds.shape == (s,) == counts.shape and not folds.is_floating_point()
              and not counts.is_floating_point() and len(folds.unique()) >= 2 and 0 < ridge < math.inf
              and 0 < max_norm < 1 and torch.isfinite(z).all() and torch.isfinite(v).all(), "held-out inputs")
     a, zf = v.reshape(s * p, -1), z.reshape(-1)
@@ -269,7 +269,7 @@ def heldout_recovery(z, v, folds, counts, *, ridge, max_norm):
     for fold in folds.unique().tolist():
         train = folds != fold
         tokens = int(counts[train].sum())
-        _require(0 < tokens < int(counts.sum()), "every fold needs completion targets")
+        _check_projection(0 < tokens < int(counts.sum()), "every fold needs completion targets")
         active = train.repeat_interleave(p)
         y = -zf[active]
         rho = max(ridge * p * tokens / int(counts.sum()), float(y @ y) / (4 * max_norm ** 2))
@@ -280,7 +280,7 @@ def heldout_recovery(z, v, folds, counts, *, ridge, max_norm):
             g = gram[active][:, active]
             step = a[active].T @ torch.linalg.solve(g + rho * torch.eye(len(g), dtype=g.dtype, device=g.device), y)
         norm = float(step.norm())
-        _require(norm <= max_norm * (1 + 1e-10), "the ridge step exceeds its bound")
+        _check_projection(norm <= max_norm * (1 + 1e-10), "the ridge step exceeds its bound")
         pred[~active] = zf[~active] + a[~active] @ step
         fits.append(dict(fold=fold, train_tokens=tokens, rho=rho, step_norm=norm))
     raw = z.square().mean(1) / 2

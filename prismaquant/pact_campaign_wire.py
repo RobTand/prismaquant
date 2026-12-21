@@ -27,7 +27,7 @@ from .pact_campaign_plan import (
 )
 from .pact_wire_catalog import allowed_producers, check_origin, check_wire_origins, physical_identity, physical_wire_copies, producer_ref
 from .pact_campaign_io import WIRE_PLACEMENT, catalog_roles, expected_wire_producer, require_wire_producer_receipt, publish_wire, qualified_image, require_worker_host, role_digest, wire_roles
-from .pact_stage1b import base_format, is_fold
+from .fold_alias import base_format, is_fold
 
 
 def shard_roster(plan, topo, spec, *, blocks=None):

@@ -349,7 +349,8 @@ def _cached_producer_tree(spec):
     return None if commit is None else Path(pinned_cached_producer_mount(Path(__file__).resolve().parents[1], commit)["source"])
 
 
-def main(argv=None):
+def main(argv=None, *, stage1=None):
+    """``stage1`` replaces Stage 1 (``pact_stage1b_run`` passes the folding Stage 1)."""
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] and argv[0] in ("run", "status", "resolve"):
         sys.dont_write_bytecode = True
@@ -432,7 +433,8 @@ def main(argv=None):
                 from .pact_campaign_wire import wire_embedding
                 wire_embedding(spec, base, staged)
             elif args.stage == "stage1":
-                from .pact_campaign_probe import stage1
+                if stage1 is None:
+                    from .pact_campaign_probe import stage1
                 stage1(spec, base, staged)
             elif args.stage == "replay":
                 replay_campaign(spec, base, staged)

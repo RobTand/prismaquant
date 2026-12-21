@@ -68,3 +68,20 @@ _NAMES = {format_exl3_name(k, allow_extended=True): k for k in STRICT_RATES + EX
 def parse_exl3_format_name(name, *, allow_extended=False):
     _wire_ok(type(name) is str and name in _NAMES, f"format {name!r}")
     return validate_exl3_rate(_NAMES[name], allow_extended=allow_extended)
+
+
+MUL1_MARKER_BYTES = 4  # The L.mul1 I32 marker of a legacy trellis leaf.
+
+
+@dataclass(frozen=True)
+class LinearBytes:
+    in_pad: int
+    out_pad: int
+    trellis_shape: tuple[int, int, int]
+    trellis_bytes: int
+    suh_bytes: int
+    svh_bytes: int
+    bias_bytes: int
+    resident_bytes: int
+    disk_bytes: int
+    marker_bytes: int = MUL1_MARKER_BYTES

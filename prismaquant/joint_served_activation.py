@@ -70,7 +70,7 @@ def static_activation_contract_for(fmt, *, structure: str | None = None):
             parse_exl3_format_name(canonical)
             return None
         if family.id == "atgq1":  # fp16_unquantized: a valid ATGQ1 name has no static activation scale.
-            from .atgq_spec import parse_atgq_format_name
+            from .atgq_names import parse_atgq_format_name
             parse_atgq_format_name(canonical)
             return None
         if family.id != "tessera":

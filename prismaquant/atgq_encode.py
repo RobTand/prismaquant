@@ -31,7 +31,8 @@ All GEMMs run at IEEE FP32 precision, which the recorded ``precision="ieee_fp32"
 from dataclasses import dataclass
 
 from . import atgq_spec
-from .exl3_pool import CacheKey, require_disjoint_rows
+from .exl3_pool import CacheKey
+from .trace_disjointness import require_disjoint_rows
 from .exl3_spec import FP16_MAX, FP16_NORMAL_MIN, balance_fp16_scales
 
 ENCODER_ABI = ("atgq_trellis_search", "atgq_trellis_search_workspace_bytes", "atgq_pack")
@@ -42,7 +43,7 @@ BF16_NORMAL_MIN = 2.0 ** -126
 COVERAGE_MARGIN = (1 - 2.0 ** -8) ** 2  # Two BF16 roundings of the scales at the code extrema.
 
 
-def _require(ok, where):
+def _check_encode(ok, where):
     if not ok:
         raise ValueError(f"invalid ATGQ1 encode: {where}")
 
@@ -52,7 +53,7 @@ def encoder_backend(backend=None):
     if backend is None:
         import pqx_ext.encode as backend
     missing = [name for name in ENCODER_ABI if not callable(getattr(backend, name, None))]
-    _require(not missing, f"backend lacks {missing}")
+    _check_encode(not missing, f"backend lacks {missing}")
     return backend
 
 
@@ -97,7 +98,7 @@ def routed_gram(x, route_prob):
     """``H = (p X)^T (p X)`` with each routed input row scaled by its route probability, accumulated in FP64."""
     import torch
 
-    _require(x.ndim == 2 and route_prob.shape == (x.shape[0],) and torch.isfinite(x).all()
+    _check_encode(x.ndim == 2 and route_prob.shape == (x.shape[0],) and torch.isfinite(x).all()
              and torch.isfinite(route_prob).all() and (route_prob >= 0).all(), "routed inputs")
     xp = x.double() * route_prob.double()[:, None]
     return (xp.T @ xp).float()
@@ -195,8 +196,8 @@ def store_scales(u, v, live_in=None, live_out=None):
     u, v = u.double().flatten(), v.double().flatten()
     live_in = (u != 0) if live_in is None else live_in.flatten()
     live_out = (v != 0) if live_out is None else live_out.flatten()
-    _require(torch.isfinite(u).all() and torch.isfinite(v).all(), "nonfinite scales")
-    _require(torch.equal(u != 0, live_in) and torch.equal(v != 0, live_out), "a zero scale on an unverified channel")
+    _check_encode(torch.isfinite(u).all() and torch.isfinite(v).all(), "nonfinite scales")
+    _check_encode(torch.equal(u != 0, live_in) and torch.equal(v != 0, live_out), "a zero scale on an unverified channel")
     ends = [(float(t.min()), float(t.max())) if len(t) else (None, None) for t in (u[live_in].abs(), v[live_out].abs())]
     balance = balance_fp16_scales(*ends[0], *ends[1])
     if balance.feasible:
@@ -204,7 +205,7 @@ def store_scales(u, v, live_in=None, live_out=None):
         if _check_stored(su, u, live_in, "fp16") and _check_stored(sv, v, live_out, "fp16"):
             return su, sv, "fp16"
     su, sv = u.bfloat16(), v.bfloat16()
-    _require(_check_stored(su, u, live_in, "bf16") and _check_stored(sv, v, live_out, "bf16"),
+    _check_encode(_check_stored(su, u, live_in, "bf16") and _check_stored(sv, v, live_out, "bf16"),
              "a live scale leaves the BF16 range")
     return su, sv, "bf16"
 
@@ -265,10 +266,10 @@ def _direct_codes(backend, w, h, u, v, k2):
     return unpack_tiles(y, m), codes
 
 
-def encode_linear(weight, hess, rate, *, backend=None, order=2, sigma_reg=SIGMA_REG, routed=False):
+def encode_atgq_linear(weight, hess, rate, *, backend=None, order=2, sigma_reg=SIGMA_REG, routed=False):
     """Encode one Linear ``weight [N, K]`` with its raw input Gram ``hess [K, K]`` on the encoder rows."""
     import torch
-    from .exl3_qad import ieee_matmul_ctx
+    from .ieee_matmul import ieee_matmul_ctx
 
     backend = encoder_backend(backend)
     k2 = atgq_spec.k2_of(rate)
@@ -276,7 +277,7 @@ def encode_linear(weight, hess, rate, *, backend=None, order=2, sigma_reg=SIGMA_
     m, n = w.shape
     atgq_spec.require_aligned(m, n)
     hess = hess.detach().float()
-    _require(hess.shape == (m, m) and torch.isfinite(w).all() and torch.isfinite(hess).all()
+    _check_encode(hess.shape == (m, m) and torch.isfinite(w).all() and torch.isfinite(hess).all()
              and torch.allclose(hess, hess.T) and (hess.diagonal() >= 0).all(), "nonfinite weight or invalid Gram")
     live_in, live_out = (w != 0).any(1), (w != 0).any(0)
     with ieee_matmul_ctx():
@@ -301,7 +302,7 @@ def encode_linear(weight, hess, rate, *, backend=None, order=2, sigma_reg=SIGMA_
             u = torch.where(live_in[:, None], torch.maximum(u.double(), floor), u.double()).float()
             inner, codes = _direct_codes(backend, w, hess if not silent else h, u, v, k2)
             su, sv, scale_dtype = store_scales(*_dead_zero(u, v, live_in, live_out), live_in, live_out)
-            _require(clip_count(w, su, sv, book) == 0, "the routed candidate clips after storage")
+            _check_encode(clip_count(w, su, sv, book) == 0, "the routed candidate clips after storage")
             candidate = f"routed_{candidate}_cover_tile"
         else:
             u, v = _axis(w, order, live_in, live_out)
@@ -330,7 +331,7 @@ def encode_pool(weights, grams, rates, *, encode_rows, fit_rows, source_id, enco
     pool = {}
     for unit, weight in weights.items():
         for rate in rates:
-            encoded = encode_linear(weight, grams[unit], rate, backend=backend, order=order, routed=routed)
+            encoded = encode_atgq_linear(weight, grams[unit], rate, backend=backend, order=order, routed=routed)
             key = CacheKey(unit, rate, atgq_spec.CODEBOOK, source_id, cal_id, encoder_version, SIGMA_REG, GAIN_SEED,
                            "routed_cover_tile" if routed else f"refit_p{order}", encoded.precision,
                            quant_format=atgq_spec.QUANT_FORMAT, scale_dtype=encoded.scale_dtype)

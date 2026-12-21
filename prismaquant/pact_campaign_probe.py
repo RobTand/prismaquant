@@ -9,9 +9,9 @@ from unittest.mock import patch
 
 from .digests import DIRECT_ASCII_STRICT as codec
 from .layer_major import LayerMajor, auxiliary_bytes, call_batch, decoder_output
-from .pact_campaign_wire import STAGE1_TILE_ELEMENTS, _hout_unit, exl3_wires, native_cell, pqx_format, rank_local_activation, trellis_lane
+from .pact_campaign_wire import STAGE1_TILE_ELEMENTS, exl3_wires, native_cell, pqx_format, rank_local_activation, trellis_lane
 from .pact_b2_rows import scale_rows
-from .pact_stage1b import base_format, fold_alias, is_fold
+from .fold_alias import base_format, fold_alias, is_fold
 from .pact_embedding import is_raw_embedding_format
 from .pact_campaign_io import shard_suffix, captured_trace, read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, require_trace_pair, trace_digests, write
 
@@ -1047,12 +1047,13 @@ def _check_hout_token_scope(spec, base, token_scope):
             f"hout_diags token_scope {hout_scope!r} differs from Stage 1 token_scope {token_scope!r}")
 
 
-def stage1(spec, base, output, *, device="cuda", exl3_backend=None):
+def stage1(spec, base, output, *, device="cuda", exl3_backend=None, folds=None):
+    """``folds(plan, fit, wires) -> {shard: folder}`` is the Stage 1b hook (``pact_stage1b.stage1b``)."""
     with ExitStack() as lifetime:
-        return _stage1(spec, base, output, device, lifetime, exl3_backend=exl3_backend)
+        return _stage1(spec, base, output, device, lifetime, exl3_backend=exl3_backend, folds=folds)
 
 
-def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None):
+def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=None):
     import os
     import tempfile
     from time import monotonic
@@ -1110,14 +1111,15 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None):
     static, quantizers = stage1_quantizers(block_menus, structures)
     fit, fit_mask = stage1_fit_draw(spec, base, device, plan)
     folders, sigma_fold = {}, spec.get("fold_sigma", "full")
-    if "encoder_capture" in spec:  # Stage 1b (pact_stage1b): fold every stored trellis render on the encoder draw.
+    require(("encoder_capture" in spec) == (folds is not None), "an encoder_capture spec runs through pact_stage1b.stage1b")
+    if folds is not None:  # Stage 1b: fold every stored trellis render on the encoder draw.
         from .pact_b2_rows import B2Rows
-        from .pact_stage1b import EncoderMetric, Folder
 
         require(plan.get("lane") == "exl3" and "early_stop_bounds" not in spec and not emb,
                 "Stage 1b folds need a PQX trellis lane, every B2 window and no embedding menu")
-        metric = EncoderMetric(base, spec, partial(_hout_unit, plan), fit)
-        folders = {i: Folder(root, metric, sigma_fold) for i, (root, _) in enumerate(wires)}
+        folders = folds(plan, fit, wires)
+        require(folders.keys() == set(range(len(wires))) and all(f.sigma == sigma_fold for f in folders.values()),
+                "Stage 1b needs one folder per wire shard at the spec's sigma")
     seq_rows = {}
     token_scope = stage1_token_scope(spec, fit_mask is not None)
     _check_hout_token_scope(spec, base, token_scope)
@@ -1434,11 +1436,10 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None):
                                    input_global_scale=input_globals[member])
             if folders:
                 from safetensors.torch import save
-                from .pact_stage1b import select
 
                 rows = {}
                 for member, candidates in cells.items():
-                    rows |= select(member, candidates, result, seq_rows, folders[i])
+                    rows |= folders[i].select(member, candidates, result, seq_rows)
                 if rows:
                     cost_ref["b2_rows"] = write(directory, "b2_rows.safetensors", save(rows))
             if emb and owns_lookup(topology, sub_spec):

@@ -2914,6 +2914,6 @@ def test_stage1b_encoder_metric_reads_a_real_capture_by_projection_name(tmp_path
             reference = owner[unit].double()  # Tessera's reader of the same commitment.
             assert torch.allclose(hess * max(counts[unit], 1), reference, rtol=1e-12, atol=0)
             assert torch.equal(h, fisher[unit].double())
-    from prismaquant.on_policy_verify import TraceDisjointnessError
+    from prismaquant.trace_disjointness import TraceDisjointnessError
     with pytest.raises(TraceDisjointnessError, match="encoder rows"):  # The capture's own draw cannot be the B2 draw.
         EncoderMetric(tmp_path, dict(encoder_capture=receipt, encoder_ids=spec["fit_ids"], fit_ids=b2), unit_of, encoder)

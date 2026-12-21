@@ -1201,13 +1201,6 @@ def refuse_provenance(docs, private):
         walk(doc, where)
 
 
-def tensor_sha256(tensor):
-    """SHA-256 of a tensor's stored bytes, the pin form of pool and source digests."""
-    import torch
-
-    return bytes_sha256hex(tensor.detach().contiguous().cpu().reshape(-1).view(torch.uint8).numpy().tobytes())
-
-
 @dataclass(frozen=True)
 class PqxLeaf:
     """One selected leaf: its public descriptor, wire planes by suffix, the pin of every plane, and its logical
@@ -1247,6 +1240,13 @@ def _shard_plan(sizes, shard_bytes):
     return shards + ([current] if current else [])
 
 
+def plane_sha256(tensor):
+    """SHA-256 of a tensor's stored bytes, the pin form of pool and source planes (a 0-dim marker included)."""
+    import torch
+
+    return bytes_sha256hex(tensor.detach().contiguous().cpu().reshape(-1).view(torch.uint8).numpy().tobytes())
+
+
 def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None, sidecar_compression="zstd",
                         shard_size_mb=4096, assets=None):
     """Publish a native ``pqx-1.0`` release: ``quant_method: "pqx"``, ``compat_profile: "pqx-1.0"``.
@@ -1276,7 +1276,7 @@ def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None
         if entry.pins.keys() != entry.tensors.keys() or type(entry.params) is not int or entry.params <= 0:
             raise ValueError(f"{leaf}: every plane needs a pin and the leaf a parameter count")
         for suffix, tensor in entry.tensors.items():
-            if tensor_sha256(tensor) != entry.pins[suffix]:
+            if plane_sha256(tensor) != entry.pins[suffix]:
                 raise ValueError(f"{leaf}.{suffix}: plane differs from its selected pin")
             planes[f"{leaf}.{suffix}"] = tensor
     plain = {}
@@ -1387,7 +1387,7 @@ def compile_pqx_checkpoint(source_dir, pool, allocation, output_dir, *, private,
         consumed |= {weight_key} | ({f"{leaf}.bias"} if bias else set())
         if entry["format"] == "BF16":
             tensors = {"weight": source(weight_key)} | bias
-            leaves[leaf] = PqxLeaf(dict(quant_format="bf16"), tensors, {k: tensor_sha256(t) for k, t in tensors.items()},
+            leaves[leaf] = PqxLeaf(dict(quant_format="bf16"), tensors, {k: plane_sha256(t) for k, t in tensors.items()},
                                    params)
             continue
         if "cache_key" not in entry:
@@ -1402,7 +1402,7 @@ def compile_pqx_checkpoint(source_dir, pool, allocation, output_dir, *, private,
         pins = dict(found[1])
         if bias:
             tensors |= bias
-            pins["bias"] = tensor_sha256(bias["bias"])
+            pins["bias"] = plane_sha256(bias["bias"])
         leaves[leaf] = pqx_leaf(key, tensors, pins, params)
     passthrough = {k: source(k) for k in owner_file if k not in consumed}
     skip = {"config.json", INDEX, SUMS, *SIDECAR_CONFIG_NAMES}

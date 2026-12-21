@@ -12,7 +12,7 @@ from vllm_pqx.runtime_contract import stacked_codec_set_admitted
 
 from prismaquant import atgq_spec
 from prismaquant.exl3_spec import native_linear_bytes
-from prismaquant.fused_tuple_pruner import prune_dominated
+from prismaquant.fused_tuple_pruner import prune_dominated_tuples
 from prismaquant.pact_campaign_mixed import codec_set, exl3_block_options
 from prismaquant.pact_exact_v2 import CoverageError, price_assignment
 from prismaquant.pact_v2_binder import (EXL3_BYTE_SCOPE, WorkloadCaps, bind_exl3_problem, solve_exl3_schedule,
@@ -95,7 +95,7 @@ def test_pruning_keeps_every_capped_optimum():
 
 
 def test_dominance_filter_is_exact_on_ties_and_strict_points():
-    assert prune_dominated([(1, 2), (1, 2), (2, 2), (0, 3)], lambda v: v) == [(1, 2), (1, 2), (0, 3)]
+    assert prune_dominated_tuples([(1, 2), (1, 2), (2, 2), (0, 3)], lambda v: v) == [(1, 2), (1, 2), (0, 3)]
 
 
 def test_unmeasured_codec_set_is_capacity_only():

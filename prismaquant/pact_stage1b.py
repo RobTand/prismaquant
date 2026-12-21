@@ -15,30 +15,14 @@ legacy mul1/RTQ1 comparison family):
    ``wire_sha256`` name that render. The signed rows of both renders go to the shard tensors.
 
 No prediction discounts a price. ``allocation_from_prices`` carries the winning pool key of each selected cell to
-the export.
+the export. ``pact_stage1b_run`` is the campaign entry point.
 """
 from dataclasses import asdict, replace
 
-from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
+from .digests import DIRECT_ASCII_STRICT as codec
+from .fold_alias import fold_alias
 from .pact_campaign_io import pin, pinned_bytes, read_pin, read_tensors, require
-
-SEP = "#"  # Not a format-name character: Tessera names already use "@".
-
-
-def fold_alias(fmt, sigma):
-    return f"{fmt}{SEP}kl_kfac_{sigma}"
-
-
-def base_format(fmt):
-    return fmt.partition(SEP)[0]
-
-
-def is_fold(fmt):
-    return SEP in fmt
-
-
-def _sha256(tensor):
-    return bytes_sha256hex(tensor.detach().cpu().contiguous().numpy().tobytes())
+from .tensor_digests import tensor_sha256
 
 
 class EncoderMetric:
@@ -47,7 +31,7 @@ class EncoderMetric:
     pinned digest."""
 
     def __init__(self, base, spec, unit_of, fit):
-        from .exl3_pool import require_disjoint_rows
+        from .trace_disjointness import require_disjoint_rows
 
         receipt = read_pin(base, spec["encoder_capture"])
         require("hout_diags" in receipt, "Stage 1b needs capture_hout_diag: true on the encoder draw")
@@ -77,11 +61,10 @@ class EncoderMetric:
 class Folder:
     """Fold, publish and read back the scales of one stored trellis render. ``records`` keeps the evidence of each cell."""
 
-    def __init__(self, pools, metric, sigma):
-        from .exl3_cache import Exl3Cache
-
+    def __init__(self, cache, metric, sigma):
+        """``cache`` is the writable pool (``exl3_cache.Exl3Cache``) that holds the encoder entries."""
         require(sigma in ("out", "full"), f"invalid fold sigma {sigma!r}")
-        self.cache, self.metric, self.sigma, self.records = Exl3Cache(pools), metric, sigma, {}
+        self.cache, self.metric, self.sigma, self.records = cache, metric, sigma, {}
 
     def __call__(self, name, fmt, weight, key, tensors, w_hat):
         """The folded ``(key, tensors)`` read back from the pool, or None when the fold does not exist."""
@@ -112,7 +95,7 @@ class Folder:
         if not atgq and dtype != key.scale_dtype:  # The legacy descriptor fixes the scale dtype.
             record["reason"] = "scale_dtype_escalation"
             return None
-        theta = _sha256(torch.cat((fold.out_scale, fold.in_scale)).double())
+        theta = tensor_sha256(torch.cat((fold.out_scale, fold.in_scale)).double())
         folded = dict(tensors, **{names[0]: new_su.cpu(), names[1]: new_sv.cpu()})
         fold_key = replace(key, scale_fit=f"kl_kfac_{self.sigma}", scale_dtype=dtype)
         meta = dict(raw_sha256=raw_sha256, theta_sha256=theta, **self.metric.digests)
@@ -125,6 +108,42 @@ class Folder:
                                                      sha256=self.cache.entry_digests(fold_key)[0]))
         return fold_key, stored
 
+    def select(self, name, cells, scores, rows):
+        """Merge each scale-bearing cell of ``name`` into one price row and return its row tensors.
+
+        ``b2`` is the B2 of the render with the lower measured value; a tie keeps the encoder render."""
+        tensors = {}
+        for fmt, cell in list(cells.items()):
+            record = self.records.get((name, fmt))
+            if record is None:
+                continue
+            alias = fold_alias(fmt, self.sigma)
+            fold_cell = cells.pop(alias, None)
+            b2_raw = scores[name, fmt]
+            b2_fold = scores[name, alias] if fold_cell else None
+            won = b2_fold is not None and b2_fold < b2_raw
+            renders = {"encoder": fmt} | ({f"kl_fold_{self.sigma}": alias} if fold_cell else {})
+            for render, key in renders.items():  # b2_seq stays FP64 (its sum is the price); z is stored in FP32.
+                tensors[f"{name}|{fmt}|{render}|b2_seq"] = rows[name, key]["b2_seq"].cpu()
+                tensors[f"{name}|{fmt}|{render}|z"] = rows[name, key]["z"].float().cpu()
+            render = f"kl_fold_{self.sigma}" if won else "encoder"
+            chosen, winner = (fold_cell, record["fold"]) if won else (cell, record["raw"])
+            measured = (None if b2_fold is None else
+                        dict(total=b2_raw, irreducible=b2_fold, recoverable=b2_raw - b2_fold))
+            diagnostics = record["diagnostics"]
+            cell.update(
+                b2=b2_fold if won else b2_raw, b2_raw=b2_raw, b2_fold=b2_fold, render=render, codec=record["codec"],
+                cache_key=winner["cache_key"], cache_path=chosen["cache_path"], cache_size=chosen["cache_size"],
+                wire_sha256=winner["sha256"], b2_seq=tensor_sha256(rows[name, renders[render]]["b2_seq"]),
+                b2_z=tensor_sha256(rows[name, renders[render]]["z"].float()),
+                recoverable=dict(sigma=self.sigma, solver="schur_cholesky_fp64", predicted=record["predicted"],
+                                 measured=measured, theta_sha256=record.get("theta_sha256"),
+                                 clamp_fraction=diagnostics.get("clamp_fraction"),
+                                 cond_SK=diagnostics["cond_pivot_ratio"],
+                                 status=diagnostics["status"], reason=record.get("reason")),
+                health=_health(record, b2_raw, rows[name, fmt]), **self.metric.digests)
+        return tensors
+
 
 def _health(record, b2_raw, rows):
     import torch
@@ -134,41 +153,6 @@ def _health(record, b2_raw, rows):
     return dict(record["health"], b2_kfac_ratio=b2_raw / total if total else None,
                 b2_grad_out_norm=None if grad is None else float(torch.linalg.vector_norm(grad)),
                 dead_rows=record["diagnostics"]["dead_rows"], dead_cols=record["diagnostics"]["dead_cols"])
-
-
-def select(name, cells, scores, rows, folder):
-    """Merge each scale-bearing cell of ``name`` into one price row and return its row tensors.
-
-    ``b2`` is the B2 of the render with the lower measured value; a tie keeps the encoder render."""
-    tensors = {}
-    for fmt, cell in list(cells.items()):
-        record = folder.records.get((name, fmt))
-        if record is None:
-            continue
-        alias = fold_alias(fmt, folder.sigma)
-        fold_cell = cells.pop(alias, None)
-        b2_raw = scores[name, fmt]
-        b2_fold = scores[name, alias] if fold_cell else None
-        won = b2_fold is not None and b2_fold < b2_raw
-        renders = {"encoder": fmt} | ({f"kl_fold_{folder.sigma}": alias} if fold_cell else {})
-        for render, key in renders.items():  # b2_seq stays FP64 (its sum is the price); z is stored in FP32.
-            tensors[f"{name}|{fmt}|{render}|b2_seq"] = rows[name, key]["b2_seq"].cpu()
-            tensors[f"{name}|{fmt}|{render}|z"] = rows[name, key]["z"].float().cpu()
-        render = f"kl_fold_{folder.sigma}" if won else "encoder"
-        chosen, winner = (fold_cell, record["fold"]) if won else (cell, record["raw"])
-        measured = None if b2_fold is None else dict(total=b2_raw, irreducible=b2_fold, recoverable=b2_raw - b2_fold)
-        diagnostics = record["diagnostics"]
-        cell.update(
-            b2=b2_fold if won else b2_raw, b2_raw=b2_raw, b2_fold=b2_fold, render=render, codec=record["codec"],
-            cache_key=winner["cache_key"], cache_path=chosen["cache_path"], cache_size=chosen["cache_size"],
-            wire_sha256=winner["sha256"], b2_seq=_sha256(rows[name, renders[render]]["b2_seq"]),
-            b2_z=_sha256(rows[name, renders[render]]["z"].float()),
-            recoverable=dict(sigma=folder.sigma, solver="schur_cholesky_fp64", predicted=record["predicted"],
-                             measured=measured, theta_sha256=record.get("theta_sha256"),
-                             clamp_fraction=diagnostics.get("clamp_fraction"), cond_SK=diagnostics["cond_pivot_ratio"],
-                             status=diagnostics["status"], reason=record.get("reason")),
-            health=_health(record, b2_raw, rows[name, fmt]), **folder.metric.digests)
-    return tensors
 
 
 def allocation_from_prices(assignment, costs):

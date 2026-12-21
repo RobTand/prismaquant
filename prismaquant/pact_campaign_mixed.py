@@ -17,7 +17,7 @@ from .pact_embedding import (
 from .pact_exact_v2 import exact_column
 from .pact_v2_block import BlockOption, OperatorUse
 from .pact_v2_binder import EXL3_COMPAT_STRICT, pqx_cohorts, validate_pqx_assignment
-from .fused_tuple_pruner import prune_dominated
+from .fused_tuple_pruner import prune_dominated_tuples
 from .pact_wire_catalog import stored_bytes
 from .pact_campaign_roles import modeled_roles_digest, role_expert_metadata, role_shape
 
@@ -59,7 +59,7 @@ def _fused_tuples(members, costs, price, admitted):
         by_codec = defaultdict(list)
         for fmt in sorted(costs[member]):
             by_codec[pqx_codec(fmt)].append(fmt)
-        menus.append([f for fmts in by_codec.values() for f in prune_dominated(fmts, lambda f, m=member: price(m, f))])
+        menus.append([f for fmts in by_codec.values() for f in prune_dominated_tuples(fmts, lambda f, m=member: price(m, f))])
     return [dict(zip(members, choice)) for choice in product(*menus) if admitted(tuple(map(pqx_codec, choice)))]
 
 
@@ -109,7 +109,7 @@ def exl3_block_options(units, costs, *, gated, degree, phase_ms, compat_profile=
             loss = sum(Fraction(row["b2"]) for row in rows)
             menu.append(BlockOption(assignment, loss, wire, durations, (), resident, zero, zero, time_source=source))
         if key in fused:
-            menu = prune_dominated(menu, lambda o: (Fraction(o.loss), o.wire_bytes, *o.resident_bytes,
+            menu = prune_dominated_tuples(menu, lambda o: (Fraction(o.loss), o.wire_bytes, *o.resident_bytes,
                                                     *(Fraction(o.phase_ms[p]) for p in sorted(o.phase_ms))))
         require(menu, f"no admitted EXL3 option for {members}")
         yield [asdict(o) for o in menu]

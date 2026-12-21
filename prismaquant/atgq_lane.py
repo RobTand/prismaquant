@@ -21,12 +21,12 @@ def pqx_format(fmt):
     return trellis_lane(fmt) is not None or fmt in NATIVE_LEAF_FORMATS
 
 
-def _parse_rung(fmt):
+def _atgq_parse_rung(fmt):
     return FAMILY, 16 * atgq_rate(parse_atgq_format_name(fmt)).words
 
 
 def atgq_format_lane(fmt):
-    family, q256 = _parse_rung(fmt)
+    family, q256 = _atgq_parse_rung(fmt)
     return family, ACTIVATION_CONTRACT, q256
 
 
@@ -61,7 +61,7 @@ def _atgq_format(canonical, *, structure=None):
                       quantize_dequantize=_atgq_render)
 
 
-def _require_family(value, *, owner):
+def _atgq_require_family(value, *, owner):
     if value != FAMILY:
         raise ValueError(f"{owner}: invalid ATGQ1 family {value!r}")
     return value
@@ -73,17 +73,17 @@ def _atgq_signature(fmt, shared_fields, *, structure=None):
     return tuple((k, v) for k, v in fields.items() if k in shared_fields)
 
 
-def _family_of(fmt):
-    return _parse_rung(fmt)[0]
+def _atgq_family_of(fmt):
+    return _atgq_parse_rung(fmt)[0]
 
 
-parse_format_name = _parse_rung
+parse_format_name = _atgq_parse_rung
 format_lane = atgq_format_lane
 render_production = _atgq_render
 synthesize_format = _atgq_format
 format_admitted_in_contexts = exl3_lane.format_admitted_in_contexts
 resolved_serving_lane = exl3_lane.resolved_serving_lane
-require_canonical_subfamily = _require_family
-promotion_class = format_subfamily = _family_of
+require_canonical_subfamily = _atgq_require_family
+promotion_class = format_subfamily = _atgq_family_of
 is_group_option = exl3_lane.is_group_option
 fused_signature = _atgq_signature
