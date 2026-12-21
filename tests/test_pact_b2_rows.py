@@ -308,3 +308,85 @@ def test_stage1_space_reserves_the_fold_projection_scratch():
     gram = 8 * 5120 * 5120
     assert gram == 209_715_200 and plain.decode < gram
     assert folded.decode == fold_workspace_bytes(48, 5120) >= FOLD_KK_TENSORS * gram
+
+
+@pytest.mark.parametrize(("n", "k", "coupled"), [(544, 160, False), (544, 160, True), (48, 160, True)])
+def test_full_fold_live_storage_stays_within_stage1_wave_request(n, k, coupled):
+    """R3 #6: independently observe distinct live tensor storage across every step of ``project_scales(..., sigma='full')``
+    plus the live FP32 encoder render, and prove the wave request bounds both the peak and the loss entry."""
+    import sys
+
+    from prismaquant.memory_management import SEPARATE_RESERVATIONS
+    from prismaquant.pact_campaign_workspace import reserve_stage1_wave, stage1_space
+    from prismaquant.pact_scale_projection import kronecker_loss, project_scales
+
+    gen = torch.Generator().manual_seed(37 + n + k + int(coupled))
+    weight = torch.randn(n, k, generator=gen, dtype=torch.bfloat16)
+    render = weight.float() + torch.randn(n, k, generator=gen) * 0.01
+    if coupled:
+        x = torch.randn(2 * k, k, generator=gen, dtype=torch.float64)
+        gram = x.T @ x / (2 * k) + 1e-2 * torch.eye(k, dtype=torch.float64)
+    else:
+        gram = torch.eye(k, dtype=torch.float64)
+    fisher = torch.ones(n, dtype=torch.float64)
+    rows = B2Rows(256, 16)
+    record = dict(cache_key=dict(quant_format="atgq1", rate=4), size=k * n // 2 + 2 * (k + n) + 4 + 4096)
+    space = stage1_space({"gate": weight}, {"gate": record}, cuda=True, sigma_bytes=0, graph_bytes=1 << 20,
+                         sequence_rows=rows, fold=True)
+    space = space._replace(renders=space.renders + 4 * weight.numel() + rows.retained_bytes(n))
+    requested = []
+
+    def admit(label, *, reserve_bytes, reserve_device_bytes):
+        requested.append(reserve_device_bytes)
+        return True
+
+    setattr(admit, SEPARATE_RESERVATIONS, True)
+    assert reserve_stage1_wave(admit, ["gate"], {"gate": space})
+    wave_device = requested[0]
+
+    peak = [0]
+    loss_fp64 = []
+    mod_file = project_scales.__code__.co_filename
+
+    def observer(frame, event, arg):
+        if event != "call" or frame.f_code.co_filename != mod_file:
+            return
+        storages = {}
+        cur = frame
+        while cur is not None and cur.f_code.co_filename == mod_file:
+            for val in cur.f_locals.values():
+                if torch.is_tensor(val) and val.ndim >= 2:
+                    st = val.untyped_storage()
+                    storages.setdefault(st.data_ptr(), (val.dtype, st.nbytes()))
+            cur = cur.f_back
+        peak[0] = max(peak[0], sum(nb for _, nb in storages.values()))
+        if frame.f_code is kronecker_loss.__code__:
+            loss_fp64.append(sum(nb for dt, nb in storages.values() if dt == torch.float64))
+
+    sys.setprofile(observer)
+    try:
+        result = project_scales(weight.double(), render.double(), gram, fisher, sigma="full")
+    finally:
+        sys.setprofile(None)
+
+    assert result.diagnostics["status"] == "solved" and len(loss_fp64) == 1
+    assert peak[0] + render.nbytes <= wave_device
+    # Dead solve/alternating matrices are released before kronecker_loss: only w, wh, res (3 N*K) and hs (1 K*K).
+    assert loss_fp64[0] <= 8 * (3 * n * k + k * k)
+
+    # Exact Qwen3.8-27B gate/up (17408 x 5120) admission boundary: admits at request, refuses below it.
+    big_w = torch.empty(17408, 5120, dtype=torch.bfloat16, device="meta")
+    big_rec = dict(cache_key=dict(quant_format="atgq1", rate=4), size=5120 * 17408 // 2 + 2 * (5120 + 17408) + 4100)
+    big_space = stage1_space({"gate": big_w}, {"gate": big_rec}, cuda=True, sigma_bytes=0, graph_bytes=1 << 30,
+                             sequence_rows=rows, fold=True)
+    big_space = big_space._replace(renders=big_space.renders + 4 * big_w.numel() + rows.retained_bytes(17408))
+    big_req = big_space.renders + big_space.decode
+
+    def cap(limit):
+        def _cb(label, *, reserve_bytes, reserve_device_bytes):
+            return reserve_device_bytes <= limit
+        setattr(_cb, SEPARATE_RESERVATIONS, True)
+        return _cb
+
+    assert reserve_stage1_wave(cap(big_req), ["gate"], {"gate": big_space}) is True
+    assert reserve_stage1_wave(cap(big_req - 1), ["gate"], {"gate": big_space}) is False

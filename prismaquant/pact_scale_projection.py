@@ -40,7 +40,9 @@ class ScaleFold:
 
 def kronecker_loss(d, hess, h):
     """``q(D) = 1/2 sum_o h_o D_o H D_o^T``."""
-    return 0.5 * float((h * ((d @ hess) * d).sum(1)).sum())
+    dh = d @ hess
+    prod = dh.mul_(d) if dh.dtype == d.dtype else dh * d
+    return 0.5 * float((h * prod.sum(1)).sum())
 
 
 def _ieee_gemm(a, b, dtype):
@@ -94,7 +96,6 @@ def _gauged_solve(s_k, s, d_ref, eps):
     the live system, then fails closed."""
     import torch
 
-    s_k = (s_k + s_k.T) / 2
     tol = len(s) * eps
     curved = s_k.diagonal() > tol * d_ref
     idx = curved.nonzero().flatten()
@@ -102,20 +103,32 @@ def _gauged_solve(s_k, s, d_ref, eps):
     status = dict(rank=0, components=0, cond_pivot_ratio=None, jitter=False)
     if not len(idx):
         return beta, status
-    sub, rhs, ref = s_k[idx][:, idx], s[idx], d_ref[idx]
+    sub = s_k if len(idx) == len(s) else s_k[idx][:, idx]
+    del s_k
+    sub = (sub + sub.T) / 2
+    rhs, ref = s[idx], d_ref[idx]
+    sub_diag = sub.diagonal().clone()
     lab = _coupled_components(sub.abs() > tol * (ref[:, None] * ref[None, :]).sqrt(),
                       torch.ones(len(idx), dtype=torch.bool, device=sub.device))
     groups = lab.unique()
-    onehot = (lab[:, None] == groups[None, :]).to(sub.dtype)
-    trace = (onehot * sub.diagonal()[:, None]).sum(0)
-    sizes = onehot.sum(0)
-    gauged = sub + (onehot * (trace / sizes ** 2)) @ onehot.T
+    if len(groups) == len(idx):
+        gauged = sub.clone()
+        gauged.diagonal().add_(sub_diag)
+    else:
+        onehot = (lab[:, None] == groups[None, :]).to(sub.dtype)
+        trace = (onehot * sub_diag[:, None]).sum(0)
+        sizes = onehot.sum(0)
+        scaled = onehot * (trace / sizes ** 2)
+        gauged = sub.addmm(scaled, onehot.T)
+        del onehot, scaled
+    del sub
     factor, info = torch.linalg.cholesky_ex(gauged)
     if int(info):
         status["jitter"] = True
-        gauged = gauged + eps * len(idx) * sub.diagonal().mean() * torch.eye(len(idx), dtype=sub.dtype, device=sub.device)
+        gauged.diagonal().add_(eps * len(idx) * sub_diag.mean())
         factor, info = torch.linalg.cholesky_ex(gauged)
         _check_projection(not int(info), "the Schur system is not positive definite after the gauge and the dtype jitter")
+    del gauged
     solved = torch.cholesky_solve(-rhs[:, None], factor)[:, 0]
     _check_projection(bool(torch.isfinite(solved).all()), "nonfinite Schur solve")
     beta[idx] = solved
@@ -142,11 +155,15 @@ def project_scales(weight, w_hat, hess, h, *, sigma="full", gemm_dtype=None):
     n, k = weight.shape
     w, wh, hd, hs = weight.double(), w_hat.double(), h.double(), hess.double()
     dw = wh - w
-    p, q = _ieee_gemm(dw, hess, dtype), _ieee_gemm(wh, hess, dtype)
+    p = _ieee_gemm(dw, hess, dtype)
     total = 0.5 * float((hd * (p * dw).sum(1)).sum())
+    del dw
+    q = _ieee_gemm(wh, hess, dtype)
     a = hd * (q * wh).sum(1)
     r_a = hd * (p * wh).sum(1)
     hw = hd[:, None] * wh
+    hwp = (hw * p).sum(0)
+    del p
     d = _ieee_gemm(wh.T, hw, dtype) * hs
     d = (d + d.T) / 2
     rows, cols = a > 0, d.diagonal() > 0
@@ -160,38 +177,59 @@ def project_scales(weight, w_hat, hess, h, *, sigma="full", gemm_dtype=None):
         return ScaleFold(sigma, alpha, beta, *ones, dict(total=total, recoverable=0.0, irreducible=total,
                                                          recoverable_linear=0.0), diagnostics)
     if sigma == "full" and cols.any() and rows.any():
-        c = (hw * q)[rows][:, cols]
+        c = hw * q
+        del hw, q
+        if not bool(rows.all()):
+            c = c[rows]
+        if not bool(cols.all()):
+            c = c[:, cols]
         inv_a = 1 / a[rows]
-        s_k = d[cols][:, cols] - c.T @ (inv_a[:, None] * c)
-        s = (hw * p).sum(0)[cols] - c.T @ (inv_a * r_a[rows])
-        b, status = _gauged_solve(s_k, s, d.diagonal()[cols], eps)
+        s = hwp[cols] - c.T @ (inv_a * r_a[rows])
+        d_ref = d.diagonal()[cols].clone()
+        s_k = (d if bool(cols.all()) else d[cols][:, cols]) - c.T @ (inv_a[:, None] * c)
+        del d
+        b, status = _gauged_solve(s_k, s, d_ref, eps)
+        del s_k
         beta[cols] = b
         alpha[rows] = -inv_a * (r_a[rows] + c @ b)
+        del c
         diagnostics.update(status, rank=int(rows.sum()) + status["rank"])
-    linear = -0.5 * float(alpha @ r_a + beta @ (hw * p).sum(0))
+    else:
+        del hw, q, d
+    linear = -0.5 * float(alpha @ r_a + beta @ hwp)
     out_scale, in_scale = 1 + alpha, 1 + beta
     if sigma == "full" and cols.any():
         # One exact alternating pass: rows given the input factor, then the input factor given the rows.
         out_scale = _row_refit(w, wh * in_scale, hess, rows, dtype)
         wa = wh * out_scale[:, None]
         hwa = hd[:, None] * wa
-        dd = (_ieee_gemm(wa.T, hwa, dtype) * hs)[cols][:, cols]
+        dd = _ieee_gemm(wa.T, hwa, dtype) * hs
+        del wa
+        if not bool(cols.all()):
+            dd = dd[cols][:, cols]
         dd = (dd + dd.T) / 2
         rhs = (hwa * _ieee_gemm(w, hess, dtype)).sum(0)[cols]
+        del hwa
         factor, info = torch.linalg.cholesky_ex(dd)
         if int(info):
             diagnostics["jitter"] = True
-            dd = dd + eps * len(dd) * dd.diagonal().mean() * torch.eye(len(dd), dtype=dd.dtype, device=dd.device)
+            dd.diagonal().add_(eps * len(dd) * dd.diagonal().mean())
             factor, info = torch.linalg.cholesky_ex(dd)
         _check_projection(not int(info), "the alternating input-scale solve failed")
+        del dd
         in_scale = in_scale.clone()
         in_scale[cols] = torch.cholesky_solve(rhs[:, None], factor)[:, 0]
+        del factor
         _check_projection(bool(torch.isfinite(in_scale).all() and torch.isfinite(out_scale).all()), "nonfinite fold")
     lo, hi = TRUST_REGION
     clipped = torch.cat((out_scale, in_scale))
     diagnostics["clamp_fraction"] = float(((clipped < lo) | (clipped > hi)).double().mean())
     out_scale, in_scale = out_scale.clamp(lo, hi), in_scale.clamp(lo, hi)
-    irreducible = kronecker_loss(wh * out_scale[:, None] * in_scale - w, hs, hd)
+    res = wh * out_scale[:, None]
+    res.mul_(in_scale)
+    res.sub_(w)
+    irreducible = kronecker_loss(res, hs, hd)
+    del res
     predicted = dict(total=total, recoverable=total - irreducible, irreducible=irreducible, recoverable_linear=linear)
     return ScaleFold(sigma, alpha, beta, out_scale, in_scale, predicted, diagnostics)
 
