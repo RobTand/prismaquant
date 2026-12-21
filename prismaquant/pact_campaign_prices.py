@@ -279,7 +279,8 @@ def assemble_exl3_prices(spec, base, output):
         for name in {m for g in fused for m in g["members"]}:
             costs[name] = {f: row for f, row in costs[name].items() if f in spec["allowed_formats"]}
     blocks = exl3_block_options(units, costs, gated=gated, degree=len(resident), phase_ms=spec.get("phase_ms", {"capacity": 0}),
-                                compat_profile=compat_profile, must_understand=must_understand, fused_groups=fused)
+                                compat_profile=compat_profile, must_understand=must_understand, fused_groups=fused,
+                                runtime=spec.get("runtime"))
     part = {k: spec[k] for k in ("partition",) if k in spec}
     if part:
         exl3_check_partition(part["partition"], units, len(resident))
@@ -289,6 +290,8 @@ def assemble_exl3_prices(spec, base, output):
         schedule.update(compat_profile=compat_profile, must_understand=must_understand)
     if max_buckets is not None:
         schedule["max_buckets_per_layer"] = max_buckets
+    if spec.get("runtime"):
+        schedule["runtime"] = spec["runtime"]
     if fused:
         schedule["fused_groups"] = fused
         if any(o["time_source"] == "isolated" for menu in schedule["blocks"] for o in menu if len(o["assignment"]) > 1

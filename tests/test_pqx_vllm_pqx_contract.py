@@ -70,3 +70,97 @@ def test_zstd_sidecar_round_trips_byte_for_byte(tmp_path):
     assert sidecar == read_exl3_sidecar(out) and sidecar["quant_method"] == "pqx"
     assert json.loads((out / "config.json").read_text())["quantization_config"] == {
         k: v for k, v in sidecar.items() if k not in ("leaf_defaults", "leaf_overrides", "tensor_storage")}
+
+
+# R1 P1-10: residency from the pinned runtime contract, and the live census gate.
+import pytest  # noqa: E402
+from vllm_pqx import runtime_contract as rc  # noqa: E402
+
+from prismaquant import pqx_runtime  # noqa: E402
+from prismaquant.pact_v2_binder import PQX_RUNTIME, atgq1_moe_plan_tables, pqx_cohorts, validate_pqx_assignment  # noqa: E402
+
+PQX = dict(compat_profile="extended", runtime=PQX_RUNTIME)
+
+
+def _dense(k, n, **extra):
+    return dict(structure="dense", in_features=k, out_features=n, **extra)
+
+
+def test_the_pinned_contract_is_verified_before_use(monkeypatch):
+    assert pqx_runtime.contract() is rc
+    tampered = dict(rc.ATGQ1_RUNTIME_CONTRACT, abi_version=2)
+    monkeypatch.setattr(rc, "ATGQ1_RUNTIME_CONTRACT", tampered)
+    with pytest.raises(ValueError, match="differs from the pin"):
+        pqx_runtime.contract()
+
+
+def test_plain_pure_and_fp32_bias_leaves_match_the_contract():
+    units = {"bf16": _dense(64, 32), "a": _dense(64, 32, has_bias=True, bias_dtype="FP32")}
+    assert validate_pqx_assignment({"bf16": "BF16"}, units, {}, True, 1, **PQX)[1] == (2 * 64 * 32,)
+    wire, resident = validate_pqx_assignment({"a": "ATGQ1_KA4_M0000"}, units, {}, True, 1, **PQX)
+    assert resident == (rc.atgq1_leaf_bytes(64, 32, 8, bias_itemsize=4),) == (64 * 32 * 8 // 16 + 2 * 96 + 4 * 32,)
+    assert wire == rc.atgq1_leaf_bytes(64, 32, 8, bias_itemsize=4, wire=True)
+
+
+def test_mixed_stacks_add_the_legacy_marker_and_rescale_buffers_only_where_the_runtime_keeps_them():
+    q, k, v = "l0.q_proj", "l0.k_proj", "l0.v_proj"
+    units = {n: _dense(128, 128) for n in (q, k, v)}
+    stack = ((q, k, v),)
+    atgq_leaf = rc.atgq1_leaf_bytes(128, 128, 8)
+    rtq1_leaf = 2 * 8 * 8 * 72 + 2 * (128 + 128) + rc.LEGACY_LINEAR_RESIDENT_MARKER_BYTES
+    hybrid = {q: "ATGQ1_KA4_M0000", k: "EXL3_EXT_KA4_MAAAA", v: "ATGQ1_KA4_M0000"}
+    policy = dict(PQX, must_understand=["extended_half_rates"])
+    _, resident = validate_pqx_assignment(hybrid, units, {}, True, 1, fused=stack, **policy)
+    assert resident == (2 * atgq_leaf + rtq1_leaf + rc.legacy_stack_rescale_buffer_bytes(128, has_legacy_peak=True),)
+    plain = {q: "ATGQ1_KA4_M0000", k: "BF16", v: "ATGQ1_KA4_M0000"}
+    assert validate_pqx_assignment(plain, units, {}, True, 1, fused=stack, **PQX)[1] == (2 * atgq_leaf + 2 * 128 * 128,)
+    assert pqx_runtime.stacked_admitted(("atgq1", "rtq1", "atgq1")) and not pqx_runtime.stacked_admitted(("rtq1", "bf16"))
+
+
+def _experts(layer, count, k, n):
+    units, roles = {}, {}
+    for e in range(count):
+        for p in ("gate", "up", "down"):
+            name = f"{layer}.experts.{e}.{p}_proj"
+            units[name] = dict(structure="routed_moe", in_features=k if p != "down" else n,
+                               out_features=n if p != "down" else k, moe_role=[layer, e, p], rank=0)
+    _, roles = pqx_cohorts(units, True, compat_profile="extended")
+    return units, roles
+
+
+def test_moe_tables_use_the_contract_with_zero_bytes_on_an_empty_rank():
+    units, roles = _experts("L0", 2, 64, 32)
+    tables = atgq1_moe_plan_tables(units, roles, True, 2, PQX_RUNTIME)
+    assert dict(tables["L0"]) == {("table", 0, "atgq1_moe_plan:L0"): (0, (rc.atgq1_moe_table_bytes(2, 3, 2) + 256, 0))}
+    assert rc.atgq1_moe_table_bytes(0, 3, 2) == 0 and pqx_runtime.moe_table_bytes(0, 3, 2) == 0
+    expert = "L0.experts.0.down_proj"  # down: K = 32, N = 64
+    _, resident = validate_pqx_assignment({expert: "ATGQ1_KA4_M0000"}, units, roles, True, 2, **PQX)
+    planes = (32 * 64 * 8 // 16, 2 * 32, 2 * 64)
+    assert resident == (sum(map(rc.aligned_slab_slot, planes)), 0)
+    assert rc.atgq1_moe_slab_bytes(planes) == resident[0] + 256  # one slab: slots plus its base slack
+
+
+def test_a_layer_that_can_exceed_one_shared_slab_is_refused():
+    units, roles = _experts("L1", 8, 4096, 2048)
+    with pytest.raises(ValueError, match="exceed one shared slab"):
+        atgq1_moe_plan_tables(units, roles, True, 1, PQX_RUNTIME)
+
+
+def test_live_census_gate_is_exact_and_requires_native_atgq1_routes():
+    root = torch.nn.Module()
+    root.layer = torch.nn.Module()
+    root.layer.register_buffer("trellis", torch.zeros(64, dtype=torch.int16))
+    root.layer.register_buffer("su", torch.zeros(16, dtype=torch.float16))
+    root.layer.alias = torch.nn.Module()
+    root.layer.alias.register_buffer("view", root.layer.su[:8])  # shared storage counts once
+    root.layer._pqx_routes = (("atgq1", "native"),)
+    resident, routes = pqx_runtime.census(root)
+    assert resident == 128 + 32 and routes == {"atgq1": {"native": 1, "fallback": 0, "plain": 0}}
+    pqx_runtime.require_census(resident, routes, 160, atgq_selected=True)
+    with pytest.raises(ValueError, match="resident delta 1 B"):
+        pqx_runtime.require_census(resident + 1, routes, 160, atgq_selected=True)
+    with pytest.raises(ValueError, match="fallback"):
+        pqx_runtime.require_census(resident, {"rtq1": {"native": 0, "fallback": 1, "plain": 0}} | routes, 160,
+                                   atgq_selected=True)
+    with pytest.raises(ValueError, match="no native ATGQ1 route"):
+        pqx_runtime.require_census(resident, {}, 160, atgq_selected=True)

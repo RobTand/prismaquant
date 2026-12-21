@@ -98,7 +98,7 @@ def moe_plan_table_bytes(local_experts, roles, global_experts) -> int:
     """``Atgq1MoePlan`` device tables of one layer and rank: ``48*E*R + 4*E`` plus the ``8*E_global`` map."""
     _require(all(type(n) is int and n >= 0 for n in (local_experts, roles, global_experts))
              and roles in (2, 3) and local_experts <= global_experts, "MoE plan table")
-    return 48 * local_experts * roles + 4 * local_experts + 8 * global_experts
+    return 48 * local_experts * roles + 4 * local_experts + 8 * global_experts if local_experts else 0
 
 
 def required_tokens(scale_dtype) -> frozenset[str]:

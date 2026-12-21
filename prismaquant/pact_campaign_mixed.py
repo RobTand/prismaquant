@@ -45,7 +45,7 @@ def _fused_tuples(members, costs, price):
 
 
 def exl3_block_options(units, costs, *, gated, degree, phase_ms, compat_profile=EXL3_COMPAT_STRICT, must_understand=(),
-                       fused_groups=()):
+                       fused_groups=(), runtime=None):
     """Intersect exact format names so each cohort shares the family, rate and mask.
 
     A fused group lists whole member tuples (E-tuple): isolated member times plus the measured signed residual
@@ -54,6 +54,7 @@ def exl3_block_options(units, costs, *, gated, degree, phase_ms, compat_profile=
     fused = {tuple(g["members"]): g.get("psi_ms", {}) for g in fused_groups}
     policy = dict(compat_profile=compat_profile, must_understand=must_understand)
     groups, roles = pqx_cohorts(units, gated, fused=tuple(fused), **policy)
+    policy |= dict(runtime=runtime, fused=tuple(fused))
     zero = (0,) * degree
 
     def member_price(member, fmt):

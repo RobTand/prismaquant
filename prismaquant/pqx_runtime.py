@@ -1,0 +1,92 @@
+"""The pinned vllm-pqx runtime contract and live census, read by PACT pricing and promotion (principle 14).
+
+PrismaQuant derives every resident byte and dispatch rule of the PQX lane from ``vllm_pqx.runtime_contract``; it
+restates none of them. ``contract()`` imports the pinned module lazily (only the PQX lane needs it) and refuses a
+contract whose canonical digest, schema or dispatch scope differs from the pin.
+"""
+import json
+
+from .digests import bytes_sha256hex
+
+PIN = dict(package="vllm_pqx", commit="57954a80a10f67e1fc7e49c1b1fd007a8fa9c228",
+           schema="vllm_pqx.atgq1_runtime_contract.v1",
+           contract_sha256="5897ed267e59a9b0ad5d21463a849158e980a1f4c79a1ca55f39a65430c7519e")
+GATE_SCOPE, ROUTE_CENSUS_API = "bind_time_static_route_census", "vllm_pqx.ops.atgq1_route_census"
+
+
+def _require(ok, where):
+    if not ok:
+        raise ValueError(f"PQX runtime contract: {where}")
+
+
+def contract_digest(table):
+    return bytes_sha256hex(json.dumps(table, sort_keys=True, separators=(",", ":"), default=list).encode())
+
+
+def contract():
+    """The pinned ``vllm_pqx.runtime_contract`` module, after the digest, schema and dispatch-scope checks."""
+    from vllm_pqx import runtime_contract as rc
+
+    table = rc.ATGQ1_RUNTIME_CONTRACT
+    _require(contract_digest(table) == PIN["contract_sha256"] and table["schema"] == PIN["schema"]
+             and table["abi_version"] == 1, "the installed contract differs from the pin")
+    _require(table["dispatch"]["gate_scope"] == GATE_SCOPE and table["dispatch"]["route_census_api"] == ROUTE_CENSUS_API,
+             "the dispatch gate is not the bind-time static route census")
+    return rc
+
+
+def bias_itemsize(unit):
+    """Bias bytes per output from the contract table; a unit without a bias has none."""
+    if not unit.get("has_bias", False):
+        return 0
+    sizes = contract().ATGQ1_RUNTIME_CONTRACT["leaf"]["bias_itemsize_by_dtype"]
+    _require(unit.get("bias_dtype") in sizes, f"bias_dtype {unit.get('bias_dtype')!r}")
+    return sizes[unit["bias_dtype"]]
+
+
+def atgq_leaf_resident(in_features, out_features, k2, bias):
+    return contract().atgq1_leaf_bytes(in_features, out_features, k2, bias_itemsize=bias)
+
+
+def legacy_leaf_marker_bytes():
+    """The live ``_pqx_mul1_{i}`` marker each legacy linear leaf keeps resident (0 B for ATGQ1)."""
+    return contract().LEGACY_LINEAR_RESIDENT_MARKER_BYTES
+
+
+def legacy_rescale_bytes(k_pad):
+    """``8*K_pad + 4``: the FP32 rescale buffers of a linear module with a legacy leaf on the fused or ext path."""
+    return contract().legacy_stack_rescale_buffer_bytes(k_pad, has_legacy_peak=True)
+
+
+def moe_table_bytes(local_experts, roles, global_experts):
+    return contract().atgq1_moe_table_bytes(local_experts, roles, global_experts)
+
+
+def moe_slab_bytes(plane_sizes):
+    """Full slab backing of ordered plane lengths: 256 B slots, 256 B base slack per slab, the shared cap."""
+    return contract().atgq1_moe_slab_bytes(plane_sizes)
+
+
+def stacked_admitted(codecs):
+    return contract().stacked_codec_set_admitted(tuple(codecs))
+
+
+def census(root):
+    """``(resident bytes, route counts)`` of one rank's live module tree, read through the pinned plugin APIs.
+
+    ``resident_tensors(root, recurse=True)`` returns one owning tensor per live storage; bytes are the storages'
+    lengths in this process. Workspace is a separate scope and is not included."""
+    from vllm_pqx import ops
+
+    contract()
+    tensors = ops.resident_tensors(root, recurse=True)
+    return sum(t.untyped_storage().nbytes() for t in tensors), ops.atgq1_route_census(root)
+
+
+def require_census(resident, routes, expected_resident, *, atgq_selected):
+    """The 0 B gate: exact resident equality, native ATGQ1 routes for an ATGQ1 assignment and no fallback route."""
+    _require(resident == expected_resident, f"resident delta {resident - expected_resident} B")
+    fallback = sum(counts.get("fallback", 0) for counts in routes.values())
+    native = routes.get("atgq1", {}).get("native", 0)
+    _require(fallback == 0, f"{fallback} fallback routes")
+    _require(not atgq_selected or native >= 1, "an ATGQ1 assignment has no native ATGQ1 route")
