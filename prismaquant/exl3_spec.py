@@ -190,8 +190,8 @@ def find_exl3_sidecar(directory) -> Path:
 def read_exl3_sidecar(directory, *, max_bytes=MAX_METADATA_BYTES) -> dict:
     with _exl3_sidecar(directory) as (fd, name):
         data = read_exl3_metadata(name, max_bytes=max_bytes, _dir_fd=fd)
-    _wire_ok(name == SIDECAR_CONFIG_NAMES[0] or data.get("compat_profile") == COMPAT_EXTENDED,
-             "compressed sidecar requires extended profile")
+    _wire_ok(name == SIDECAR_CONFIG_NAMES[0] or data.get("compat_profile") in (COMPAT_EXTENDED, "pqx-1.0"),
+             "compressed sidecar requires extended or pqx-1.0 profile")
     return data
 
 def _wire_dims(*dims):

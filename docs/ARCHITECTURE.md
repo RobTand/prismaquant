@@ -35821,6 +35821,23 @@ schedule records `latency: UNMEASURED`. `prune_dominated`
 one codec per member and then across tuples, which keeps every capped optimum.
 `pact-solve-rs` has no schema change.
 
+**Stage 3 `pqx-1.0` emission (ATGQ step 7).** `compile_pqx_release`
+(`prismaquant/exl3_compile.py:1`) writes a native `pqx-1.0` release:
+`quant_method: "pqx"`, `format_version: "1.0"`, `compat_profile: "pqx-1.0"`,
+and a summary `codebook` of `atgq1_cubic` when every trellis leaf is ATGQ1,
+else `mul1`. `pqx_leaf` renames extended legacy pool entries to `rtq1`.
+`must_understand` and `bits` are derived from the emitted tensors. The sidecar
+is compact JSON with `leaf_defaults` and `leaf_overrides`, and the frozen form
+is `quantization_config.json.zst`; a writer without a zstd codec refuses before
+any write. `validate_pqx_1_0` (`prismaquant/atgq_spec.py:1`) dispatches each
+leaf on `quant_format` before any tensor check, so an ATGQ1 `.su`/`.sv` pair
+never meets the packed mul1 scale rules, and a relabeled leaf fails on its
+tensor set or marker. The strict mul1 validator refuses the release.
+`scan_provenance` refuses price-row, pool and solve keys, absolute or `file:`
+paths, IPv4 addresses and caller deny strings in `config.json`, the sidecar,
+the index and every shard `__metadata__`. This emitter takes in-memory leaves;
+`compile_checkpoint` keeps the `exl3`/`extended` profiles.
+
 Stage 0 plans DeepSeek-V4.1 text sources from unbuffered shard headers
 (`prismaquant/source_read_plan.py:413`). The planner reads `text_config` and
 requires one explicit untied head across both config levels

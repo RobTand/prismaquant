@@ -115,7 +115,7 @@ def write_aligned_shard(destination, parts, *, metadata=None, align_bytes=ALIGN_
 def read_checkpoint_headers(directory):
     """``(shard_headers, marker_bytes_map, data_starts_by_file, file_sizes)`` of one checkpoint directory.
 
-    Only header bytes and the four bytes of each ``.mul1`` are read. ``shard_headers`` has the form
+    Only header bytes and the four bytes of each ``.mul1`` or ``.atgq1`` marker are read. ``shard_headers`` has the form
     ``validate_strict_exllamav3_1_7`` takes. Ring sidecars are not model shards. Symlinks, other files, gaps in the
     shard series and keys in two shards are refused.
     """
@@ -140,7 +140,7 @@ def read_checkpoint_headers(directory):
                 for key, record in header.items():
                     if owner.setdefault(key, name) != name:
                         raise ValueError(f"tensor {key} is in both {owner[key]} and {name}")
-                    if key.endswith(".mul1"):
+                    if key.endswith((".mul1", ".atgq1")):
                         begin, end = record["data_offsets"]
                         markers[key] = os.pread(fd, min(end - begin, MUL1_MARKER_BYTES), start + begin)
             finally:
@@ -1140,3 +1140,112 @@ def _pool_collection(main, reader, keys, sizes=None, hidden_keys=frozenset(), po
             return out
 
     return PoolCollection(main)
+
+
+#: Price-row, pool and solve fields that must never reach a published checkpoint.
+PROVENANCE_DENIED_KEYS = frozenset({
+    "cache_key", "cal_id", "source_id", "exl3_version", "sigma_reg", "seed", "scale_fit", "b2", "b2_seq", "b2_raw",
+    "b2_fold", "wire_sha256", "assignment_sha256", "solve_sha256", "receipt", "receipts", "calibration", "fit_ids",
+    "encoder", "hostname", "host", "pool", "proxy_error", "recoverable", "health"})
+_IPV4 = re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])")
+
+
+def scan_provenance(release, deny=()):
+    """Refuse encoder provenance in every metadata document of a release.
+
+    The scan reads ``config.json``, the decoded sidecar, the index and each shard ``__metadata__``. It refuses a
+    denied key, an absolute or ``file:`` path, an IPv4 address and any caller ``deny`` string (a calibration id,
+    a solve digest, a host name). Receipts stay in the run directory."""
+    from .exl3_spec import read_exl3_sidecar
+
+    release = Path(release)
+    docs = {"config.json": json.loads(_read_regular(release / "config.json")),
+            "sidecar": read_exl3_sidecar(release)}
+    if (release / INDEX).exists():
+        docs[INDEX] = json.loads(_read_regular(release / INDEX))
+    shards, _, _, _ = read_checkpoint_headers(release)
+    docs |= {name: shard.get("__metadata__", {}) for name, shard in shards.items()}
+
+    def walk(node, where):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in PROVENANCE_DENIED_KEYS:
+                    raise ValueError(f"provenance field {key!r} in {where}")
+                walk(key, where)
+                walk(value, where)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item, where)
+        elif isinstance(node, str):
+            if node.startswith(("/", "file:", "~")) or _IPV4.search(node) or any(d and d in node for d in deny):
+                raise ValueError(f"provenance value {node[:40]!r} in {where}")
+
+    for where, doc in docs.items():
+        walk(doc, where)
+
+
+def pqx_leaf(key, tensors):
+    """The ``pqx-1.0`` descriptor and wire tensors of one pool entry. Extended legacy leaves become ``rtq1``."""
+    from . import atgq_spec
+
+    if key.quant_format == atgq_spec.QUANT_FORMAT:
+        return atgq_spec.leaf_descriptor(key.rate, key.scale_dtype), dict(tensors)
+    desc = key.descriptor
+    if desc.quant_format != EXTENDED_FORMAT:
+        return dict(quant_format="mul1", bits_per_weight=_whole(key.rate)), dict(tensors)
+    return dict(quant_format="rtq1", codebook=CODEBOOK, bits_per_weight=_whole(key.rate), ka=desc.ka,
+                period16_mask=desc.period16_mask, tile_words=desc.tile_words, rotation=desc.rotation_dict), dict(tensors)
+
+
+def compile_pqx_release(output_dir, leaves, *, config, passthrough=None, sidecar_compression="zstd", deny=()):
+    """Publish a native ``pqx-1.0`` release: ``quant_method: "pqx"``, ``compat_profile: "pqx-1.0"``.
+
+    ``leaves`` maps a leaf to ``(descriptor, {suffix: tensor})`` (``pqx_leaf`` builds them from pool entries);
+    ``passthrough`` maps plain tensor names to tensors. ``must_understand``, ``bits`` and the summary codebook are
+    derived from the emitted tensors. The sidecar is compact UTF-8 JSON with ``leaf_defaults``/``leaf_overrides``.
+    The release is validated by ``validate_pqx_1_0`` and the provenance scan before its atomic rename."""
+    from safetensors.torch import save_file
+    from .atgq_spec import CODEBOOK as ATGQ_CODEBOOK, PQX_SUMMARY, QUANT_FORMAT, derive_pqx_tokens, validate_pqx_1_0
+
+    output_dir = Path(output_dir)
+    sidecar = SIDECAR_NAME_BY_COMPRESSION[require_sidecar_compression(sidecar_compression)]
+    if os.path.lexists(output_dir) or not leaves:
+        raise FileExistsError(f"{output_dir} exists or the release has no leaves")
+    tensors = {f"{leaf}.{suffix}": t.contiguous() for leaf, (_, ts) in leaves.items() for suffix, t in ts.items()}
+    tensors |= {k: t.contiguous() for k, t in (passthrough or {}).items()}
+    codecs = {desc["quant_format"] for desc, _ in leaves.values()} & {QUANT_FORMAT, "rtq1", "mul1"}
+    trellis = [ts for _, ts in leaves.values() if {"ext.trellis", "trellis"} & ts.keys()]
+    payload = sum(t.numel() * t.element_size() for ts in trellis for s, t in ts.items() if s not in ("atgq1", "mul1"))
+    params = sum(math.prod(t.shape[:2]) * 256 for ts in trellis for s, t in ts.items() if s.endswith("trellis"))
+    with TemporaryDirectory(dir=output_dir.parent, prefix=f".{output_dir.name}-") as tmp:
+        raw, release = Path(tmp, "raw.safetensors"), Path(tmp, "release")
+        release.mkdir()
+        save_file(tensors, str(raw))
+        with open(raw, "rb") as handle:
+            length = int.from_bytes(handle.read(8), "little")
+            header = json.loads(handle.read(length))
+        header.pop("__metadata__", None)
+        parts = {k: (h, (str(raw), 8 + length + h["data_offsets"][0], 8 + length + h["data_offsets"][1]))
+                 for k, h in header.items()}
+        files = {}
+        _, _, _, files["model.safetensors"] = write_aligned_shard(release / "model.safetensors", parts)
+        storage = compact_leaf_storage({leaf: copy.deepcopy(desc) for leaf, (desc, _) in leaves.items()})
+        shards, markers, _, _ = read_checkpoint_headers(release)
+        required, _ = derive_pqx_tokens(storage, shards, markers)
+        summary = dict(PQX_SUMMARY, bits=8 * payload / params if params else 16.0,
+                       codebook=ATGQ_CODEBOOK if codecs == {QUANT_FORMAT} else CODEBOOK, must_understand=required)
+        cfg = _strip_provenance(config) | {"quantization_config": summary}
+        qcfg = summary | storage
+        if validate_pqx_1_0(cfg, qcfg, shards, markers) != summary["must_understand"]:
+            raise RuntimeError("pqx-1.0 must_understand is not stable")
+        files["config.json"] = _publish_bytes(release / "config.json", doc_codec.encoded(cfg) + b"\n")
+        body = codec.encoded(qcfg)
+        files[sidecar] = _publish_bytes(release / sidecar, body + b"\n" if sidecar_compression == "none"
+                                        else compress_exl3_sidecar(body, sidecar_compression))
+        scan_provenance(release, deny)
+        sums = "".join(f"{files[name]['sha256']}  {name}\n" for name in sorted(files)).encode()
+        _publish_bytes(release / SUMS, sums)
+        _fsync_dir(release)
+        os.rename(release, output_dir)
+        _fsync_dir(output_dir.parent)
+    return dict(output_dir=str(output_dir), summary=summary, files=files)

@@ -182,3 +182,78 @@ def render_atgq1(trellis, su, sv, rate, *, dtype=None):
     w = (c.float() * su.float()[:, None] * sv.float()).t()
     return w if dtype is None else w.to(dtype)
 
+
+PQX_SUMMARY = dict(quant_method="pqx", format_version="1.0", compat_profile="pqx-1.0")
+_ATGQ_FIELDS = frozenset({"quant_format", "codebook", "bits_per_weight", "rotation", "tile_words", "logical_shape",
+                          "stored_tensors", "compute_hint"})
+_LEGACY_SUFFIX = {"mul1": "trellis", "rtq1": "ext.trellis"}
+_NATIVE_FORMATS = frozenset({"fp8_e4m3", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4", "nvfp4", "fp16", "bf16"})
+_LEAF_SUFFIXES = frozenset({"ext.trellis", "trellis", "atgq1", "su", "sv", "mul1", "suh", "svh", "bias"})
+
+
+def derive_pqx_tokens(qcfg, shard_headers, markers):
+    """Check every leaf of a ``pqx-1.0`` release and return ``(must_understand, trellis codecs)`` from the tensors.
+
+    Each leaf dispatches on ``quant_format`` before any tensor check, so the F16/BF16 ``.su``/``.sv`` of an ATGQ1
+    leaf never meet the packed mul1 scale rules, and a relabeled leaf fails on its tensor set or marker.
+    ``markers`` maps each ``.atgq1`` and ``.mul1`` key to its four stored bytes."""
+    from .exl3_spec import (EXTENDED_FORMAT, MUL1_MULTIPLIER, expand_leaf_storage, extended_leaf_tokens,
+                            moe_cohort_tokens, resolve_moe_expert_role)
+
+    tensors = {k: h for shard in shard_headers.values() for k, h in shard["tensors"].items()}
+    trellis = sorted({k.removesuffix(".ext.trellis") if k.endswith(".ext.trellis") else k.removesuffix(".trellis")
+                      for k in tensors if k.endswith(".trellis")})
+    if "tensor_storage" in qcfg:
+        storage = qcfg["tensor_storage"]
+    else:
+        storage = expand_leaf_storage(qcfg.get("leaf_defaults", {}), qcfg.get("leaf_overrides", {}),
+                                      sorted(set(trellis) | set(qcfg.get("leaf_overrides", {}))))
+    _require(set(trellis) <= storage.keys(), "a trellis leaf has no descriptor")
+    required, codecs, experts = set(), set(), {}
+    for leaf, meta in storage.items():
+        own = {k[len(leaf) + 1:]: h for k, h in tensors.items()
+               if k.startswith(leaf + ".") and k[len(leaf) + 1:] in _LEAF_SUFFIXES}
+        fmt = meta.get("quant_format")
+        if fmt == QUANT_FORMAT:
+            _require(meta.keys() <= _ATGQ_FIELDS and meta.get("codebook") == CODEBOOK, f"{leaf} descriptor")
+            rate, rot = meta.get("bits_per_weight"), meta.get("rotation")
+            atgq_rate(rate)
+            _require(isinstance(rot, dict) and rot.keys() == {"kind", "block_size", "sides", "scale_dtype"}
+                     and (rot["kind"], rot["block_size"], rot["sides"]) == ("none", 0, "none"), f"{leaf} rotation")
+            shape = meta.get("logical_shape")
+            layout = check_atgq_tensors(own, rate, rot["scale_dtype"], None if shape is None else shape[::-1])
+            _require(meta.get("tile_words", layout.trellis_shape[2]) == layout.trellis_shape[2], f"{leaf} tile_words")
+            _require(markers.get(f"{leaf}.atgq1") == MARKER.to_bytes(4, "little"), f"{leaf} marker")
+            required |= required_tokens(rot["scale_dtype"])
+        elif fmt in _LEGACY_SUFFIX:
+            _require({_LEGACY_SUFFIX[fmt], "mul1", "suh", "svh"} <= own.keys()
+                     <= {_LEGACY_SUFFIX[fmt], "mul1", "suh", "svh", "bias"}, f"{leaf} legacy tensor set")
+            _require(markers.get(f"{leaf}.mul1") == MUL1_MULTIPLIER.to_bytes(4, "little"), f"{leaf} mul1 marker")
+            rate = meta.get("bits_per_weight")
+            if fmt == "rtq1":
+                required |= {"rtq1"} | extended_leaf_tokens(EXTENDED_FORMAT, rate, meta.get("period16_mask"),
+                                                            meta.get("rotation"))
+        else:
+            _require(fmt in _NATIVE_FORMATS and not own.keys() & {"ext.trellis", "trellis", "atgq1", "mul1"},
+                     f"{leaf} format {fmt!r}")
+            rate = None
+            required |= {"native_fp8_fp4"} if fmt not in ("fp16", "bf16") else set()
+        codecs.add(fmt)
+        if rate is not None and (role := resolve_moe_expert_role(leaf)) is not None:
+            experts[role] = rate
+    required |= set(moe_cohort_tokens(experts, True)[0]) if experts else set()
+    return sorted(required), codecs & {QUANT_FORMAT, *_LEGACY_SUFFIX}
+
+
+def validate_pqx_1_0(cfg, qcfg, shard_headers, markers):
+    """Fail closed on a ``pqx-1.0`` release: summary, sidecar parity, every leaf, codebook and token coverage."""
+    from .exl3_spec import SIDECAR_ONLY_KEYS
+
+    summary = cfg.get("quantization_config")
+    _require(isinstance(summary, dict) and all(summary.get(k) == v for k, v in PQX_SUMMARY.items())
+             and isinstance(qcfg, dict) and {k: v for k, v in qcfg.items() if k not in SIDECAR_ONLY_KEYS} == summary,
+             "pqx-1.0 summary or sidecar parity")
+    required, codecs = derive_pqx_tokens(qcfg, shard_headers, markers)
+    _require(summary.get("codebook") == (CODEBOOK if codecs == {QUANT_FORMAT} else "mul1"), "summary codebook")
+    _require(set(required) <= set(summary.get("must_understand", ())), f"must_understand lacks {required}")
+    return required
