@@ -244,3 +244,188 @@ def test_malformed_utq1_descriptors_rejected_by_both_producer_and_pinned_reader(
             validate_pqx_1_0(bad_cfg, bad_sidecar, shards, markers)
         with pytest.raises(ValueError):
             load_and_validate_checkpoint(case_dir)
+
+
+def test_pqx_promotion_uses_exact_runtime_bias_dtype_bytes_on_64x32_k4_fp32_fixture(tmp_path):
+    """R3 P1 #2: promotion reuses binder runtime-aware accounting (1,348 B for 64x32 K4 FP32-bias, not 1,284 B)."""
+    from prismaquant import pact_v2_promotion as promotion
+    from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
+    from prismaquant.layer_config import LAYER_CONFIG_META_KEY
+    from prismaquant.pact_v2_binder import (
+        EXL3_BYTE_SCOPE,
+        pqx_assignment_payload_bytes,
+        pqx_schedule_info,
+    )
+
+    # 1. Exact 64x32 K4 FP32-bias fixture matches binder wire bytes (1,348 B) and native BF16+FP32-bias (4,224 B).
+    single_units = {"a": _dense(64, 32, has_bias=True, bias_dtype="FP32")}
+    binder_wire, binder_res = validate_pqx_assignment({"a": "UTQ1_KA4_M0000"}, single_units, {}, True, 1, **PQX)
+    assert binder_wire == rc.utq1_leaf_bytes(64, 32, 8, bias_itemsize=4, wire=True) == 1348
+    single_sched = dict(
+        lane="exl3", byte_scope=EXL3_BYTE_SCOPE, units=single_units, gated=True,
+        blocks=[[dict(assignment={"a": "UTQ1_KA4_M0000"}, loss=1.0, wire_bytes=binder_wire,
+                      resident_bytes=list(binder_res), scratch_peak=[0], activation_peak=[0],
+                      phase_ms={"capacity": 0}, operators=[])]],
+        fixed=dict(fixed_wire=0, fixed_resident=[0]), fixed_wire=0, fixed_resident=[0],
+        compat_profile="extended", runtime=PQX_RUNTIME,
+    )
+    assert pqx_assignment_payload_bytes({"a": "UTQ1_KA4_M0000"}, pqx_schedule_info(single_sched, verify_options=True)) == 1348
+    bf16_wire, bf16_res = validate_pqx_assignment({"a": "BF16"}, single_units, {}, True, 1, **PQX)
+    assert bf16_wire == 2 * 64 * 32 + 4 * 32 == 4224 and bf16_res == (4224,)
+
+    def _run_case(case_dir, bias_dtype, expected_k4_wire):
+        case_dir.mkdir()
+        menu = ["UTQ1_KA3_M0000", "UTQ1_KA3_MAAAA", "UTQ1_KA4_M0000"]
+        units = {
+            "a": _dense(64, 32, has_bias=True, bias_dtype=bias_dtype),
+            "b": _dense(64, 32, has_bias=True, bias_dtype=bias_dtype),
+        }
+        blocks = []
+        for layer in units:
+            opts = []
+            for fmt in menu:
+                w, r = validate_pqx_assignment({layer: fmt}, units, {}, True, 1, **PQX)
+                opts.append(dict(
+                    assignment={layer: fmt}, loss=1.0, wire_bytes=w, resident_bytes=list(r),
+                    scratch_peak=[0], activation_peak=[0], phase_ms={"capacity": 0}, operators=[],
+                ))
+            blocks.append(opts)
+        sched_doc = dict(
+            lane="exl3", byte_scope=EXL3_BYTE_SCOPE, units=units, gated=True, blocks=blocks,
+            fixed=dict(fixed_wire=0, fixed_resident=[0]), fixed_wire=0, fixed_resident=[0],
+            compat_profile="extended", runtime=PQX_RUNTIME,
+        )
+        info = pqx_schedule_info(sched_doc, verify_options=True)
+        k4_single = validate_pqx_assignment({"a": "UTQ1_KA4_M0000"}, units, {}, True, 1, **PQX)[0]
+        assert k4_single == expected_k4_wire
+        selected_assignment = {"a": "UTQ1_KA4_M0000", "b": "UTQ1_KA3_MAAAA"}
+        ctrl_assignment = {"a": "UTQ1_KA3_MAAAA", "b": "UTQ1_KA3_MAAAA"}
+        upper_assignment = {"a": "UTQ1_KA4_M0000", "b": "UTQ1_KA4_M0000"}
+        sel_wire = pqx_assignment_payload_bytes(selected_assignment, info)
+        ctrl_wire = pqx_assignment_payload_bytes(ctrl_assignment, info)
+        upper_wire = pqx_assignment_payload_bytes(upper_assignment, info)
+        _, sel_res = validate_pqx_assignment(selected_assignment, units, {}, True, 1, **PQX)
+        assert upper_wire == 2 * expected_k4_wire
+
+        sched_path = case_dir / "schedule.json"
+        sched_raw = codec.encoded(sched_doc)
+        sched_path.write_bytes(sched_raw)
+        sched_sha = bytes_sha256hex(sched_raw)
+
+        point = dict(
+            assignment=selected_assignment, assignment_sha256=codec.sha256(selected_assignment),
+            wire_bytes=sel_wire, resident_by_rank=list(sel_res), placement_by_rank=list(sel_res),
+        )
+        point["point_id"] = codec.sha256(point)
+        frontier_path = case_dir / "frontier.json"
+        frontier_raw = codec.encoded(dict(
+            schema="prismaquant.pact_frontier.v2", status="complete", scope_digest=info.scope_digest,
+            schedule_sha256=sched_sha, byte_scope=promotion.PQX_PAYLOAD_BPP_SCOPE,
+            caps={"resident": [sel_res[0] + 64], "placement": [sel_res[0] + 64]}, points=[point],
+        ))
+        frontier_path.write_bytes(frontier_raw)
+        frontier_sha = bytes_sha256hex(frontier_raw)
+
+        stamp = dict(
+            frontier_sha256=frontier_sha, point_id=point["point_id"],
+            assignment_sha256=point["assignment_sha256"], scope_digest=info.scope_digest,
+        )
+        proposal = selected_assignment | {LAYER_CONFIG_META_KEY: dict(
+            selection_status="proposal", research_only=True, certifies_placement=False, certifies_p95=False,
+            prefill_frontier_replay=stamp | dict(
+                schema="prismaquant.prefill_frontier.replay.v1", selection_status="proposal",
+                time_claim="operator_sum_proposal", schedule_sha256=sched_sha,
+            ),
+        )}
+        proposal_path = case_dir / "proposal.json"
+        proposal_raw = codec.encoded(proposal)
+        proposal_path.write_bytes(proposal_raw)
+        proposal_sha = bytes_sha256hex(proposal_raw)
+
+        pin = pqx_runtime.PIN
+        receipt_doc = stamp | dict(
+            proposal_config_sha256=proposal_sha, schema=promotion.PQX_SERVED_VALIDATION_SCHEMA,
+            exported_wire_sha256="3" * 64, runtime_contract_sha256=pin["contract_sha256"],
+            serve_mode="resident", teacher_logits_sha256="5" * 64, eval_window_count=8,
+            payload_bpp=3.75, full_vocab_kl_mean=0.031, full_vocab_kl_stderr=0.002, ppl=7.5,
+            kl_tail=dict(kl_p95=0.08, kl_p99=0.12, kl_max=0.16),
+            live_resident_bytes=list(sel_res), solver_resident_by_rank=list(sel_res),
+            resident_cap_bytes=[sel_res[0] + 64], native_dispatches=2, fallback_dispatches=0, verdict="pass",
+            pqx=dict(
+                lane="pqx", byte_population=promotion.PQX_PAYLOAD_BPP_SCOPE,
+                runtime={k: pin[k] for k in ("package", "commit", "contract_sha256")} | {"wheel_sha256": "6" * 64},
+                fit_draw_sha256="7" * 64, eval_draw_sha256="8" * 64, draws_disjoint=True,
+                gate_scope=pqx_runtime.GATE_SCOPE, route_census={"utq1": dict(native=2, fallback=0, plain=0)},
+                unit_shapes={k: [64, 32, True, bias_dtype] for k in units},
+                allowed_formats=menu, fixed_payload_bytes=0,
+                selected=dict(
+                    fitted=True, reloaded=True, payload_bytes=sel_wire, artifact_sha256="3" * 64,
+                    assignment_sha256=point["assignment_sha256"], nll=2.0, ppl=7.5, kl=0.031, kl_max=0.16,
+                ),
+                control=dict(
+                    fitted=True, reloaded=True, payload_bytes=ctrl_wire, artifact_sha256="9" * 64,
+                    assignment_sha256=codec.sha256(ctrl_assignment), uniform_format="UTQ1_KA3_MAAAA",
+                    assignment=ctrl_assignment, next_rung_format="UTQ1_KA4_M0000",
+                    next_rung_payload_bytes=upper_wire, nll=2.01, ppl=7.6, kl=0.032, kl_max=0.17,
+                ),
+                upper_control=dict(
+                    fitted=True, reloaded=True, payload_bytes=upper_wire, artifact_sha256="a" * 64,
+                    assignment_sha256=codec.sha256(upper_assignment), uniform_format="UTQ1_KA4_M0000",
+                    assignment=upper_assignment, nll=1.95, ppl=7.3, kl=0.025, kl_max=0.14,
+                ),
+            ),
+        )
+        receipt_path = case_dir / "receipt.json"
+        receipt_raw = codec.encoded(receipt_doc)
+        receipt_path.write_bytes(receipt_raw)
+        common = dict(
+            proposal_config=proposal_path, proposal_config_sha256=proposal_sha,
+            served_validation_receipt=receipt_path, served_validation_receipt_sha256=bytes_sha256hex(receipt_raw),
+            frontier=frontier_path, frontier_sha256=frontier_sha,
+            schedule=sched_path, schedule_sha256=sched_sha,
+            expected_teacher_sha256="5" * 64, expected_runtime_contract_sha256=pin["contract_sha256"],
+            expected_exported_wire_sha256="3" * 64, output=case_dir / "validated.json",
+        )
+        out = promotion.admit_served_pact_v2_proposal(**common)
+        parsed = promotion.validated_pact_v2_receipt(json.loads(out.read_bytes()))
+        assert parsed is not None and parsed.pqx["selected"]["payload_bytes"] == sel_wire
+        return receipt_doc, common, sel_wire, ctrl_wire, upper_wire
+
+    # 2. End-to-end promotion succeeds for FP32 (1,348 B/leaf), BF16 (1,284 B/leaf), and FP16 (1,284 B/leaf) biases.
+    fp32_rcpt, fp32_args, sel_wire, ctrl_wire, upper_wire = _run_case(tmp_path / "fp32", "FP32", 1348)
+    _run_case(tmp_path / "bf16", "BF16", 1284)
+    _run_case(tmp_path / "fp16", "FP16", 1284)
+
+    # 3. Stale 2-byte bias accounting (-64 B/leaf, i.e. 1,284 B instead of 1,348 B) fails closed on FP32 schedule.
+    import copy
+    stale = copy.deepcopy(fp32_rcpt)
+    stale["pqx"]["selected"]["payload_bytes"] = sel_wire - 128
+    stale["pqx"]["control"]["payload_bytes"] = ctrl_wire - 128
+    stale["pqx"]["control"]["next_rung_payload_bytes"] = upper_wire - 128
+    stale["pqx"]["upper_control"]["payload_bytes"] = upper_wire - 128
+    stale_path = tmp_path / "fp32" / "stale_receipt.json"
+    stale_raw = codec.encoded(stale)
+    stale_path.write_bytes(stale_raw)
+    with pytest.raises(ValueError, match="does not match derived assignment payload bytes"):
+        promotion.admit_served_pact_v2_proposal(
+            **(fp32_args | dict(
+                served_validation_receipt=stale_path,
+                served_validation_receipt_sha256=bytes_sha256hex(stale_raw),
+                output=tmp_path / "fp32" / "stale_out.json",
+            ))
+        )
+
+    # 4. Receipt lying about bias_dtype ("BF16" vs pinned schedule "FP32") fails closed.
+    wrong_dtype = copy.deepcopy(fp32_rcpt)
+    wrong_dtype["pqx"]["unit_shapes"]["a"] = [64, 32, True, "BF16"]
+    wrong_path = tmp_path / "fp32" / "wrong_dtype.json"
+    wrong_raw = codec.encoded(wrong_dtype)
+    wrong_path.write_bytes(wrong_raw)
+    with pytest.raises(ValueError, match="bias_dtype differs from the pinned schedule"):
+        promotion.admit_served_pact_v2_proposal(
+            **(fp32_args | dict(
+                served_validation_receipt=wrong_path,
+                served_validation_receipt_sha256=bytes_sha256hex(wrong_raw),
+                output=tmp_path / "fp32" / "wrong_dtype_out.json",
+            ))
+        )

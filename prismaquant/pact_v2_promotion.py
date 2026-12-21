@@ -5,7 +5,7 @@ import argparse
 import math
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from types import MappingProxyType
 from pathlib import Path
 
@@ -27,6 +27,9 @@ from .layer_config import (
 )
 
 _INPUTS_KEY = "pact_v2_served_validation_inputs"
+_TESSERA_INPUT_KEYS = frozenset({"proposal_json", "receipt_json", "max_resident_delta_bytes"})
+_PQX_INPUT_KEYS = _TESSERA_INPUT_KEYS | frozenset({"schedule_json"})
+_PQX_BIAS_DTYPES = frozenset({"FP16", "BF16", "FP32"})
 _ADMITTED_META_KEYS = frozenset({
     "selection_status", "research_only", "certifies_placement", "certifies_p95", "proposal_provenance",
     SERVED_VALIDATION_KEY, _INPUTS_KEY,
@@ -49,8 +52,11 @@ PAYLOAD_BPP_SCOPES = MappingProxyType({"tessera": PACT_V2_PAYLOAD_BPP_SCOPE, "pq
 PQX_SERVED_VALIDATION_SCHEMA = "prismaquant.pact_v2_served_validation.pqx.v1"
 _PQX_ARM = frozenset({"fitted", "reloaded", "artifact_sha256", "assignment_sha256", "payload_bytes", "nll", "ppl", "kl",
                       "kl_max"})
+_PQX_UPPER_CONTROL_ARM = _PQX_ARM | frozenset({"uniform_format", "assignment"})
+_PQX_CONTROL_ARM = _PQX_UPPER_CONTROL_ARM | frozenset({"next_rung_format", "next_rung_payload_bytes"})
 _PQX_BLOCK = frozenset({"lane", "byte_population", "runtime", "fit_draw_sha256", "eval_draw_sha256", "draws_disjoint",
-                        "gate_scope", "route_census", "selected", "control"})
+                        "gate_scope", "route_census", "unit_shapes", "allowed_formats", "selected", "control"})
+_PQX_BLOCK_OPTIONAL = frozenset({"fixed_payload_bytes", "upper_control"})
 DECODE_METRICS = ("itl_p50_ms", "itl_p95_ms", "decode_tok_s", "decode_tok_per_j")
 WHOLE_MODEL_COUNTS = ("total_unique_params", "total_disk_bytes", "total_resident_bytes")
 ACCOUNTING_COUNTS = ("wire_bytes", "quantizable_params", "unquantizable_unique_params", "fixed_resident_bytes")
@@ -253,15 +259,207 @@ _REQUIRED_RECEIPT_FIELDS = (frozenset(field.name for field in fields(PactV2Serve
                             - _OPTIONAL_DIGEST_FIELDS - {"teacher_reference_mode", "pqx"})
 
 
+def _pqx_unit_shapes(value: object) -> dict[str, tuple[int, int, bool, str | None]]:
+    raw = _check.mapping(value, where="pqx.unit_shapes")
+    _check.require(bool(raw), "pqx.unit_shapes must be non-empty")
+    shapes: dict[str, tuple[int, int, bool, str | None]] = {}
+    for layer, dims in raw.items():
+        _check.string(layer, where="pqx.unit_shapes layer name")
+        _check.require(isinstance(dims, (list, tuple)) and len(dims) in (3, 4)
+                       and type(dims[0]) is int and dims[0] > 0
+                       and type(dims[1]) is int and dims[1] > 0
+                       and type(dims[2]) is bool,
+                       f"pqx.unit_shapes[{layer}] must be [in_features, out_features, False] or "
+                       "[in_features, out_features, True, bias_dtype]")
+        if dims[2]:
+            _check.require(len(dims) == 4 and type(dims[3]) is str and dims[3] in _PQX_BIAS_DTYPES,
+                           f"pqx.unit_shapes[{layer}] with has_bias=True requires bias_dtype in {sorted(_PQX_BIAS_DTYPES)}")
+            shapes[layer] = (dims[0], dims[1], True, dims[3])
+        else:
+            _check.require(len(dims) == 3 or dims[3] is None,
+                           f"pqx.unit_shapes[{layer}] with has_bias=False must not declare a bias_dtype")
+            shapes[layer] = (dims[0], dims[1], False, None)
+    return shapes
+
+
+def _pqx_allowed_formats(value: object) -> tuple[str, ...]:
+    _check.require(isinstance(value, (list, tuple)) and bool(value), "pqx.allowed_formats must be a non-empty array")
+    seen: set[str] = set()
+    out: list[str] = []
+    for fmt in value:
+        _check.string(fmt, where="pqx.allowed_formats entry")
+        _check.require(pqx_format(fmt), f"pqx.allowed_formats contains non-PQX format {fmt!r}")
+        _check.require(fmt not in seen, f"pqx.allowed_formats contains duplicate format {fmt!r}")
+        seen.add(fmt)
+        out.append(fmt)
+    return tuple(out)
+
+
+def _validate_pqx_arm(raw_arm: object, *, expected_keys: frozenset[str], where: str) -> dict:
+    arm = dict(_check.exact_mapping(raw_arm, keys=expected_keys, where=where))
+    _check.require(arm["fitted"] is True and arm["reloaded"] is True, f"the {where.removeprefix('pqx.')} arm was not fitted and reloaded")
+    for key in ("artifact_sha256", "assignment_sha256"):
+        _check.sha256(arm[key], where=f"{where}.{key}")
+    _receipt_count(arm["payload_bytes"], f"{where}.payload_bytes", minimum=1)
+    for key in ("nll", "ppl", "kl", "kl_max"):
+        arm[key] = _receipt_metric(arm[key], f"{where}.{key}", positive=key == "ppl")
+    return arm
+
+
+def _validate_pqx_uniform_assignment(
+    arm: dict, *, unit_shapes: Mapping[str, tuple[int, int, bool, str | None]], allowed_formats: tuple[str, ...], where: str,
+) -> str:
+    fmt = _check.string(arm["uniform_format"], where=f"{where}.uniform_format")
+    _check.require(fmt in allowed_formats, f"{where}.uniform_format {fmt!r} is not in pqx.allowed_formats")
+    raw_assignment = _check.mapping(arm["assignment"], where=f"{where}.assignment")
+    _check.require(bool(raw_assignment), f"{where}.assignment must be non-empty")
+    assignment: dict[str, str] = {}
+    for layer, layer_fmt in raw_assignment.items():
+        _check.string(layer, where=f"{where}.assignment layer name")
+        _check.string(layer_fmt, where=f"{where}.assignment[{layer}]")
+        _check.require(layer_fmt == fmt,
+                       f"the uniform control is not uniform: {layer} uses {layer_fmt!r}, expected {fmt!r}")
+        assignment[layer] = layer_fmt
+    _check.require(assignment.keys() == unit_shapes.keys(),
+                   f"{where}.assignment roster differs from pqx.unit_shapes")
+    _check.require(DIRECT_ASCII_STRICT.sha256(assignment) == arm["assignment_sha256"],
+                   f"{where}.assignment_sha256 does not match {where}.assignment")
+    arm["assignment"] = assignment
+    return fmt
+
+
+def _validate_pqx_control(control: dict, selected: dict, *, info, upper_control: dict | None) -> dict:
+    """Derive control and next-rung payload bytes from the pinned schedule; enforce tight bracketing and slack."""
+    from .pact_exact_v2 import CoverageError
+    from .pact_v2_binder import pqx_assignment_payload_bytes
+
+    fmt = control["uniform_format"]
+    try:
+        derived_control_bytes = pqx_assignment_payload_bytes(control["assignment"], info)
+    except (CoverageError, ValueError) as exc:
+        raise _check.exception(f"pqx.control.uniform_format {fmt!r} is not uniformly eligible on the pinned schedule: {exc}") from exc
+    _check.require(control["payload_bytes"] == derived_control_bytes,
+                   f"pqx.control.payload_bytes ({control['payload_bytes']}) does not match derived uniform payload bytes ({derived_control_bytes})")
+    _check.require(derived_control_bytes <= selected["payload_bytes"],
+                   "the uniform control is not at matched bytes")
+
+    eligible_bytes: dict[str, int] = {}
+    for candidate in sorted(info.offered_formats):
+        try:
+            eligible_bytes[candidate] = pqx_assignment_payload_bytes(dict.fromkeys(info.units, candidate), info)
+        except (CoverageError, ValueError):
+            continue
+    _check.require(fmt in eligible_bytes, f"pqx.control.uniform_format {fmt!r} is not uniformly eligible on the pinned schedule")
+
+    higher = {f: b for f, b in eligible_bytes.items() if b > derived_control_bytes}
+    next_fmt = control["next_rung_format"]
+    next_bytes = control["next_rung_payload_bytes"]
+    slack_bytes = selected["payload_bytes"] - derived_control_bytes
+    within_0p1pct = slack_bytes * 1000 <= selected["payload_bytes"]
+    slack_ratio = slack_bytes / selected["payload_bytes"]
+
+    if not higher:
+        _check.require(next_fmt is None and next_bytes is None,
+                       "the highest eligible uniform rung in the pinned schedule has no higher PQX rung")
+        _check.require(selected["payload_bytes"] == derived_control_bytes,
+                       "a control at the highest eligible uniform rung must match selected payload bytes exactly")
+        _check.require(upper_control is None,
+                       "pqx.upper_control is forbidden when no higher eligible uniform rung exists")
+        return dict(slack_bytes=0, slack_ratio=0.0, within_0p1pct=True, upper_neighbor_served=False)
+
+    min_next_bytes = min(higher.values())
+    immediate_next = {f for f, b in higher.items() if b == min_next_bytes}
+    _check.require(isinstance(next_fmt, str) and next_fmt in immediate_next,
+                   f"pqx.control.next_rung_format {next_fmt!r} must be an immediate next eligible uniform rung in {sorted(immediate_next)}")
+    _receipt_count(next_bytes, "pqx.control.next_rung_payload_bytes", minimum=1)
+    _check.require(next_bytes == min_next_bytes,
+                   f"pqx.control.next_rung_payload_bytes ({next_bytes}) does not match derived next-rung payload bytes ({min_next_bytes})")
+    _check.require(selected["payload_bytes"] < min_next_bytes,
+                   "the uniform control is undersized: selected payload reaches or exceeds the next uniform rung")
+
+    if not within_0p1pct:
+        _check.require(upper_control is not None,
+                       "pqx control slack exceeds 0.1% and requires a served pqx.upper_control at next_rung_format")
+    if upper_control is not None:
+        upper_fmt = upper_control["uniform_format"]
+        _check.require(upper_fmt == next_fmt,
+                       f"pqx.upper_control.uniform_format {upper_fmt!r} must equal pqx.control.next_rung_format {next_fmt!r}")
+        _check.require(upper_control["payload_bytes"] == min_next_bytes,
+                       f"pqx.upper_control.payload_bytes ({upper_control['payload_bytes']}) does not match derived next-rung payload bytes ({min_next_bytes})")
+        _check.require(upper_control["assignment_sha256"] not in (selected["assignment_sha256"], control["assignment_sha256"])
+                       and upper_control["artifact_sha256"] not in (selected["artifact_sha256"], control["artifact_sha256"]),
+                       "pqx.upper_control must be a distinct served uniform arm")
+
+    return dict(slack_bytes=slack_bytes, slack_ratio=slack_ratio, within_0p1pct=within_0p1pct,
+                upper_neighbor_served=upper_control is not None)
+
+
+def _validate_pqx_against_schedule(
+    receipt: PactV2ServedValidation, assignment: Mapping[str, str], schedule_raw: bytes,
+) -> dict:
+    """Authenticate receipt geometry, bias dtypes, fixed bytes, and format menu against the pinned schedule."""
+    from .pact_exact_v2 import CoverageError
+    from .pact_v2_binder import PQX_RUNTIME, pqx_assignment_payload_bytes, pqx_schedule_info
+
+    schedule_doc = _check.mapping(_validation_json(schedule_raw), where="schedule")
+    try:
+        info = pqx_schedule_info(schedule_doc, verify_options=True)
+    except (CoverageError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise _check.exception(f"invalid pinned PQX schedule: {exc}") from exc
+    _check.require(info.scope_digest == receipt.scope_digest,
+                   "pinned schedule scope_digest differs from the receipt")
+    _check.require(len(receipt.solver_resident_by_rank) == info.degree,
+                   "pinned schedule rank count differs from the receipt")
+    pqx = receipt.pqx
+    _check.require(pqx["fixed_payload_bytes"] == info.fixed_wire,
+                   f"pqx.fixed_payload_bytes ({pqx['fixed_payload_bytes']}) differs from the pinned schedule ({info.fixed_wire})")
+    _check.require(pqx["unit_shapes"].keys() == info.units.keys() == assignment.keys(),
+                   "pqx.unit_shapes roster differs from the pinned schedule")
+    for layer, (in_features, out_features, has_bias, bias_dtype) in pqx["unit_shapes"].items():
+        unit = info.units[layer]
+        unit_has_bias = unit.get("has_bias", False)
+        _check.require(type(unit_has_bias) is bool
+                       and (unit["in_features"], unit["out_features"], unit_has_bias) == (in_features, out_features, has_bias),
+                       f"pqx.unit_shapes[{layer}] differs from the pinned schedule")
+        if has_bias:
+            _check.require(info.runtime == PQX_RUNTIME,
+                           "PQX units with bias require runtime='vllm-pqx' for exact bias dtype accounting")
+            _check.require(unit.get("bias_dtype") == bias_dtype,
+                           f"pqx.unit_shapes[{layer}] bias_dtype differs from the pinned schedule")
+        else:
+            _check.require(unit.get("bias_dtype") is None,
+                           f"pinned schedule unit {layer} declares bias_dtype without has_bias")
+    _check.require(frozenset(pqx["allowed_formats"]) == info.offered_formats,
+                   "pqx.allowed_formats differs from the pinned schedule menu")
+    for menu in info.menus:
+        block_assignment = {name: assignment[name] for name in menu[0].assignment}
+        _check.require(any(option.assignment == block_assignment for option in menu),
+                       "selected assignment is not offered by the pinned schedule")
+    try:
+        derived_selected = pqx_assignment_payload_bytes(assignment, info)
+    except (CoverageError, ValueError) as exc:
+        raise _check.exception(f"selected assignment cannot be priced on the pinned schedule: {exc}") from exc
+    _check.require(pqx["selected"]["payload_bytes"] == derived_selected,
+                   f"pqx.selected.payload_bytes ({pqx['selected']['payload_bytes']}) does not match derived assignment payload bytes ({derived_selected})")
+    return _validate_pqx_control(
+        pqx["control"], pqx["selected"], info=info, upper_control=pqx.get("upper_control"),
+    )
+
+
 def _validate_pqx_block(value, receipt) -> dict:
     """PQX standing: pinned runtime, exact residency, native routes, disjoint draws and a fitted matched-byte control.
 
-    Both arms must be fitted and reloaded; the uniform control must use at most the selected arm's payload bytes; on
-    the same disjoint evaluation draw the selected arm must not regress next-token NLL, PPL, teacher KL or the R9
-    ``kl_max`` over per-sequence window means against it. A control acknowledgment is not accepted."""
+    Both arms must be fitted and reloaded; payload bytes for the selected arm, uniform control, and immediate next
+    eligible uniform rung are authenticated against the pinned PQX schedule (reusing ``pact_v2_binder`` runtime-aware
+    accounting, including exact FP32/BF16/FP16 bias sizes); the uniform control must tightly bracket the selected
+    payload (``bytes(r) <= selected_payload_bytes < bytes(next_r)``) and provide a served ``upper_control`` whenever
+    slack exceeds 0.1%; on the same disjoint evaluation draw the selected arm must not regress next-token NLL, PPL,
+    teacher KL or the R9 ``kl_max`` over per-sequence window means against the lower uniform control. A control
+    acknowledgment is not accepted."""
     from .pqx_runtime import GATE_SCOPE, PIN
 
-    block = dict(_check.exact_mapping(value, keys=_PQX_BLOCK, where="pqx"))
+    raw_block = _check.mapping(value, where="pqx")
+    block = dict(_check.exact_mapping(raw_block, keys=_PQX_BLOCK | (raw_block.keys() & _PQX_BLOCK_OPTIONAL), where="pqx"))
     _check.require(block["lane"] == "pqx" and block["byte_population"] == PQX_PAYLOAD_BPP_SCOPE, "pqx lane or population")
     runtime = _check.mapping(block["runtime"], where="pqx.runtime")
     _check.require({k: runtime.get(k) for k in ("package", "commit", "contract_sha256")} == {
@@ -279,21 +477,29 @@ def _validate_pqx_block(value, receipt) -> dict:
                        f"{codec} has a fallback route")
     _check.require(receipt["live_resident_bytes"] == receipt["solver_resident_by_rank"],
                    "PQX standing requires exact per-rank resident equality")
-    arms = {}
-    for name in ("selected", "control"):
-        arm = dict(_check.exact_mapping(block[name], keys=_PQX_ARM, where=f"pqx.{name}"))
-        _check.require(arm["fitted"] is True and arm["reloaded"] is True, f"the {name} arm was not fitted and reloaded")
-        for key in ("artifact_sha256", "assignment_sha256"):
-            _check.sha256(arm[key], where=f"pqx.{name}.{key}")
-        _receipt_count(arm["payload_bytes"], f"pqx.{name}.payload_bytes", minimum=1)
-        for key in ("nll", "ppl", "kl", "kl_max"):
-            arm[key] = _receipt_metric(arm[key], f"pqx.{name}.{key}", positive=key == "ppl")
-        arms[name] = arm
-    selected, control = arms["selected"], arms["control"]
+    unit_shapes = _pqx_unit_shapes(block["unit_shapes"])
+    allowed_formats = _pqx_allowed_formats(block["allowed_formats"])
+    fixed_payload_bytes = _receipt_count(block.get("fixed_payload_bytes", 0), "pqx.fixed_payload_bytes", minimum=0)
+    selected = _validate_pqx_arm(block["selected"], expected_keys=_PQX_ARM, where="pqx.selected")
+    control = _validate_pqx_arm(block["control"], expected_keys=_PQX_CONTROL_ARM, where="pqx.control")
+    upper_control = (_validate_pqx_arm(block["upper_control"], expected_keys=_PQX_UPPER_CONTROL_ARM, where="pqx.upper_control")
+                     if "upper_control" in block else None)
     _check.require(selected["assignment_sha256"] == receipt["assignment_sha256"]
                    and selected["artifact_sha256"] == receipt["exported_wire_sha256"]
-                   and control["assignment_sha256"] != selected["assignment_sha256"], "pqx arm digests")
-    _check.require(control["payload_bytes"] <= selected["payload_bytes"], "the uniform control is not at matched bytes")
+                   and control["assignment_sha256"] != selected["assignment_sha256"]
+                   and control["artifact_sha256"] != selected["artifact_sha256"], "pqx arm digests")
+    _validate_pqx_uniform_assignment(control, unit_shapes=unit_shapes, allowed_formats=allowed_formats, where="pqx.control")
+    if upper_control is not None:
+        _validate_pqx_uniform_assignment(
+            upper_control, unit_shapes=unit_shapes, allowed_formats=allowed_formats, where="pqx.upper_control",
+        )
+    if control["next_rung_format"] is None:
+        _check.require(control["next_rung_payload_bytes"] is None,
+                       "pqx.control.next_rung_payload_bytes must be null when next_rung_format is null")
+    else:
+        _check.require(isinstance(control["next_rung_format"], str) and control["next_rung_format"] in allowed_formats,
+                       "pqx.control.next_rung_format must be in pqx.allowed_formats")
+        _receipt_count(control["next_rung_payload_bytes"], "pqx.control.next_rung_payload_bytes", minimum=1)
     regressed = [k for k in ("nll", "ppl", "kl", "kl_max") if selected[k] > control[k]]
     _check.require(not regressed, f"the selected arm regresses {regressed} against the matched uniform control")
     # One set of selected values: what the receipt publishes and ranks is the arm the gate compared.
@@ -303,7 +509,11 @@ def _validate_pqx_block(value, receipt) -> dict:
                    "the published metrics or payload bytes differ from the selected arm")
     _check.require(receipt["runtime_contract_sha256"] == PIN["contract_sha256"],
                    "the published runtime digest differs from the pinned runtime contract")
-    return block | arms
+    out = block | dict(selected=selected, control=control, unit_shapes=unit_shapes, allowed_formats=allowed_formats,
+                       fixed_payload_bytes=fixed_payload_bytes)
+    if upper_control is not None:
+        out["upper_control"] = upper_control
+    return out
 _SUMMARY_FIELDS = _REQUIRED_RECEIPT_FIELDS - {
     "proposal_config_sha256", "serve_mode", "tessera_e4m3_decode_once", "eval_window_count",
     "solver_resident_by_rank", "resident_cap_bytes", "verdict",
@@ -421,8 +631,10 @@ def _validate_uniform_control(value, receipt: PactV2ServedValidation, assignment
     _check.require(control["selected_artifact_bytes"] is None, "uniform_control has no verified artifact byte count")
 
 
-def _validated_config(proposal: bytes, receipt: PactV2ServedValidation, receipt_raw: bytes, tolerance: int,
-                      export: dict) -> dict:
+def _validated_config(
+    proposal: bytes, receipt: PactV2ServedValidation, receipt_raw: bytes, tolerance: int, export: dict,
+    *, schedule_raw: bytes | None = None,
+) -> tuple[dict, PactV2ServedValidation]:
     _check.require(bytes_sha256hex(proposal) == receipt.proposal_config_sha256, "proposal_config_sha256 mismatch")
     payload = _check.mapping(_validation_json(proposal), where="proposal config")
     meta = layer_config_metadata(payload)
@@ -448,25 +660,41 @@ def _validated_config(proposal: bytes, receipt: PactV2ServedValidation, receipt_
     _validate_export_metadata(export, receipt, assignment)
 
     _receipt_count(tolerance, "max_resident_delta_bytes")
+    verified_receipt = receipt
+    inputs_block = {"proposal_json": proposal.decode("utf-8"), "receipt_json": receipt_raw.decode("utf-8"),
+                    "max_resident_delta_bytes": tolerance}
     if receipt.pqx is not None:
         _check.require(tolerance == 0, "PQX standing admits no resident byte tolerance")
+        _check.require(schedule_raw is not None, "PQX standing requires a pinned schedule and schedule_sha256")
+        _check.require(stamp.get("schedule_sha256") == bytes_sha256hex(schedule_raw),
+                       "proposal schedule_sha256 differs from the pinned schedule")
+        _check.require(receipt.pqx["unit_shapes"].keys() == assignment.keys()
+                       and receipt.pqx["control"]["assignment"].keys() == assignment.keys(),
+                       "the uniform control assignment roster differs from the selected assignment")
+        allowed_formats = set(receipt.pqx["allowed_formats"])
+        _check.require(all(fmt in allowed_formats for fmt in assignment.values()),
+                       "selected assignment uses a format outside pqx.allowed_formats")
+        control_slack = _validate_pqx_against_schedule(receipt, assignment, schedule_raw)
         if any(str(fmt).startswith("UTQ1_") for fmt in assignment.values()):
             _check.require(receipt.pqx["route_census"].get("utq1", {}).get("native", 0) >= 1,
                            "an UTQ1 assignment has no native UTQ1 route")
+        inputs_block["schedule_json"] = schedule_raw.decode("utf-8")
+        verified_receipt = replace(receipt, pqx=dict(receipt.pqx, control_slack=control_slack))
+    else:
+        _check.require(schedule_raw is None, "Tessera admission does not accept a PQX schedule")
     for rank, (live, solver) in enumerate(zip(receipt.live_resident_bytes, receipt.solver_resident_by_rank)):
         cap = receipt.resident_cap_bytes
         _check.require(cap is None or live <= cap[rank], f"rank {rank} exceeds resident_cap_bytes")
         _check.require(abs(live - solver) <= tolerance, f"rank {rank} resident byte delta exceeds the tolerance")
         _check.require(cap is not None or live == solver, f"rank {rank} resident byte delta requires a resident cap")
 
-    return {**assignment, LAYER_CONFIG_META_KEY: {
+    return ({**assignment, LAYER_CONFIG_META_KEY: {
         "selection_status": "validated", "research_only": False, "certifies_placement": False, "certifies_p95": False,
         "proposal_provenance": meta,
         SERVED_VALIDATION_KEY: receipt._summary(bytes_sha256hex(receipt_raw)),
-        _INPUTS_KEY: {"proposal_json": proposal.decode("utf-8"), "receipt_json": receipt_raw.decode("utf-8"),
-                      "max_resident_delta_bytes": tolerance},
+        _INPUTS_KEY: inputs_block,
         **export,
-    }}
+    }}, verified_receipt)
 
 
 def _pinned_validation_input(path: str | Path, sha256: str, where: str) -> bytes:
@@ -476,12 +704,17 @@ def _pinned_validation_input(path: str | Path, sha256: str, where: str) -> bytes
     return data
 
 
-def _check_frontier(path: str | Path, sha256: str, receipt: PactV2ServedValidation) -> None:
+def _check_frontier(
+    path: str | Path, sha256: str, receipt: PactV2ServedValidation, *, schedule_sha256: str | None = None,
+) -> None:
     raw = _pinned_validation_input(path, sha256, "frontier")
     _check.require(receipt.frontier_sha256 == sha256, "receipt frontier_sha256 mismatch")
     doc = _check.mapping(_validation_json(raw), where="frontier")
     _check.require(doc.get("schema") == "prismaquant.pact_frontier.v2" and doc.get("status") == "complete"
                    and doc.get("scope_digest") == receipt.scope_digest, "frontier schema, status, or scope differs")
+    if receipt.pqx is not None:
+        _check.require(schedule_sha256 is not None and doc.get("schedule_sha256") == schedule_sha256,
+                       "frontier schedule_sha256 differs from the pinned schedule")
     provenance = ("solver_backend", "solver_binary_sha256", "replay_backend", "independent_python_verified")
     if any(k in doc for k in provenance):
         _check.require(all(k in doc for k in provenance), "incomplete frontier solver provenance")
@@ -529,10 +762,15 @@ def admit_served_pact_v2_proposal(
     frontier_sha256: str, expected_teacher_sha256: str, expected_runtime_contract_sha256: str,
     expected_exported_wire_sha256: str, max_resident_delta_bytes: int = 0,
     tessera_hessian: Mapping | None = None, tessera_serving_scope: Mapping | None = None,
+    schedule: str | Path | None = None, schedule_sha256: str | None = None,
 ) -> Path:
-    """Publish served standing. The receipt pins any supplied Tessera metadata by canonical JSON digest."""
+    """Publish served standing. PQX receipts require a pinned schedule; Tessera receipts pin any supplied export metadata."""
     proposal = _pinned_validation_input(proposal_config, proposal_config_sha256, "proposal config")
     receipt_raw = _pinned_validation_input(served_validation_receipt, served_validation_receipt_sha256, "receipt")
+    _check.require((schedule is None) == (schedule_sha256 is None),
+                   "schedule and schedule_sha256 must be supplied together")
+    schedule_raw = (_pinned_validation_input(schedule, schedule_sha256, "schedule")
+                    if schedule is not None else None)
     receipt = PactV2ServedValidation.parse(receipt_raw)
     for expected, field in ((expected_teacher_sha256, "teacher_logits_sha256"),
                             (expected_runtime_contract_sha256, "runtime_contract_sha256"),
@@ -542,8 +780,9 @@ def admit_served_pact_v2_proposal(
     export = {key: dict(_check.mapping(value, where=key)) for key, value in (
         ("tessera_hessian", tessera_hessian), ("tessera_serving_scope", tessera_serving_scope),
     ) if value is not None}
-    validated = _validated_config(proposal, receipt, receipt_raw, max_resident_delta_bytes, export)
-    _check_frontier(frontier, frontier_sha256, receipt)
+    validated, _ = _validated_config(proposal, receipt, receipt_raw, max_resident_delta_bytes, export,
+                                     schedule_raw=schedule_raw)
+    _check_frontier(frontier, frontier_sha256, receipt, schedule_sha256=schedule_sha256)
     output = Path(output).absolute()
     _check.require(publish_new_bytes(output, DIRECT_ASCII_STRICT.encoded(validated), nofollow=True),
                    f"cannot overwrite {output}")
@@ -560,21 +799,32 @@ def validated_pact_v2_receipt(payload) -> PactV2ServedValidation | None:
     has_control = "uniform_control" in meta
     keys = _ADMITTED_META_KEYS | export.keys() | ({"uniform_control"} if has_control else set())
     _check.exact_mapping(meta, keys=keys, where="admitted metadata")
-    inputs = _check.exact_mapping(meta.get(_INPUTS_KEY), where=_INPUTS_KEY,
-                                 keys=frozenset({"proposal_json", "receipt_json", "max_resident_delta_bytes"}))
-    proposal, receipt_raw = (inputs[key] for key in ("proposal_json", "receipt_json"))
-    _check.require(type(proposal) is str and type(receipt_raw) is str, "admission inputs must contain JSON text")
-    receipt_raw = receipt_raw.encode("utf-8")
+    raw_inputs = _check.mapping(meta.get(_INPUTS_KEY), where=_INPUTS_KEY)
+    receipt_text = raw_inputs.get("receipt_json")
+    _check.require(type(receipt_text) is str, "admission inputs must contain JSON text")
+    receipt_raw = receipt_text.encode("utf-8")
     receipt = PactV2ServedValidation.parse(receipt_raw)
-    expected = _validated_config(proposal.encode("utf-8"), receipt, receipt_raw, inputs["max_resident_delta_bytes"], export)
+    inputs = _check.exact_mapping(raw_inputs, where=_INPUTS_KEY,
+                                  keys=_PQX_INPUT_KEYS if receipt.pqx is not None else _TESSERA_INPUT_KEYS)
+    proposal = inputs["proposal_json"]
+    _check.require(type(proposal) is str, "admission inputs must contain JSON text")
+    schedule_raw: bytes | None = None
+    if receipt.pqx is not None:
+        schedule_text = inputs["schedule_json"]
+        _check.require(type(schedule_text) is str, "admission inputs must contain JSON text")
+        schedule_raw = schedule_text.encode("utf-8")
+    expected, verified_receipt = _validated_config(
+        proposal.encode("utf-8"), receipt, receipt_raw, inputs["max_resident_delta_bytes"], export,
+        schedule_raw=schedule_raw,
+    )
     expected_meta = expected[LAYER_CONFIG_META_KEY]
     if has_control:
-        _validate_uniform_control(meta.pop("uniform_control"), receipt, _flat_assignment(expected))
+        _validate_uniform_control(meta.pop("uniform_control"), verified_receipt, _flat_assignment(expected))
     _check.require(DIRECT_ASCII_STRICT.sha256(_flat_assignment(payload)) == receipt.assignment_sha256,
                    "admitted assignment_sha256 mismatch")
     _check.require(DIRECT_ASCII_STRICT.encoded(meta) == DIRECT_ASCII_STRICT.encoded(expected_meta),
                    "admitted metadata differs from the pinned inputs")
-    return receipt
+    return verified_receipt
 
 
 def build_validated_frontier_row(admitted_config_path: str | Path, *, label: str, expected_receipt_sha256: str) -> dict:
@@ -596,6 +846,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     for flag in ("proposal-config-sha256", "served-validation-receipt-sha256", "frontier-sha256",
                  "expected-teacher-sha256", "expected-runtime-contract-sha256", "expected-exported-wire-sha256"):
         parser.add_argument(f"--{flag}", required=True)
+    parser.add_argument("--schedule", type=Path, help="Pinned PQX schedule JSON (required for PQX receipts).")
+    parser.add_argument("--schedule-sha256", help="SHA-256 of the pinned PQX schedule JSON.")
     parser.add_argument("--max-resident-delta-bytes", type=int, default=0,
                         help="Set the permitted byte difference per rank. A nonzero difference requires a resident cap.")
     for field in sorted(_EXPORT_METADATA_KEYS):

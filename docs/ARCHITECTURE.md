@@ -28237,11 +28237,12 @@ The function checks the schema and canonical JSON digest of any supplied `tesser
 
 `python -m prismaquant.pact_v2_promotion` requires `--proposal-config`, `--served-validation-receipt`, `--frontier`, and `--output`.
 It also requires `--proposal-config-sha256`, `--served-validation-receipt-sha256`, `--frontier-sha256`, `--expected-teacher-sha256`, `--expected-runtime-contract-sha256`, and `--expected-exported-wire-sha256`.
+PQX receipts additionally require `--schedule` and `--schedule-sha256` pointing to the pinned EXL3/PQX schedule bound by the frontier and proposal (Tessera receipts refuse `--schedule`).
 `--max-resident-delta-bytes` defaults to zero. Optional `--tessera-hessian` and `--tessera-serving-scope` take JSON paths.
 Admission publishes the layer config atomically with `nofollow=True` and refuses to overwrite an existing output.
 It records `selection_status="validated"`, `research_only=False`, `certifies_placement=False`, and `certifies_p95=False` in `__prismaquant__`.
 It keeps the original proposal metadata as `proposal_provenance` and stores the receipt summary as `pact_v2_served_validation`.
-`pact_v2_served_validation_inputs` stores the original `proposal_json`, `receipt_json`, and `max_resident_delta_bytes`.
+`pact_v2_served_validation_inputs` stores the original `proposal_json`, `receipt_json`, and `max_resident_delta_bytes` (plus `schedule_json` on PQX admissions so replay re-verifies the schedule binding).
 
 `validated_pact_v2_receipt` reconstructs the admitted metadata from the embedded inputs and checks the assignment digest.
 `build_validated_frontier_row` requires `expected_receipt_sha256` and binds the row by `served_validation_receipt_sha256` and `assignment_sha256`.
@@ -35865,18 +35866,33 @@ rule. Fitting is SV-only by default; joint input and output scale fitting needs
 explicit balances. Scale rewrites keep the dtype of each leaf.
 `fit_selected_and_uniform_arms` fits the selected arm and its matched-byte
 uniform control, and verifies the reloaded bytes of both. Promotion of a PQX row
-(`prismaquant/pact_v2_promotion.py:1`) needs a `pqx` receipt block: the pinned
-runtime and wheel digest, disjoint draws, the bind-time route census with no
-fallback, exact resident bytes, both arms fitted and reloaded, a control payload
-no larger than the selected one, and no regression in NLL, PPL, KL or `kl_max`
-at zero tolerance. The receipt schema is bound to the assignment at admission
-and on replay: a PQX trellis needs the PQX schema, and only a PQX assignment
-may use it. The published PPL, KL, `kl_max`, payload bytes and runtime digest
-must be the selected arm's and the pin's, and the pinned frontier must name the
-receipt's byte scope and the selected payload. The Tessera receipt fields stay
-optional on PQX. UTQ1 stays
-research until those gates pass on served `vllm-pqx` evidence; no served
-evidence exists yet.
+(`prismaquant/pact_v2_promotion.py:1`) needs a `pqx` receipt block AND an
+independently pinned EXL3/PQX schedule (`schedule` + `schedule_sha256`, bound
+by `frontier.schedule_sha256`, proposal `schedule_sha256`, and `scope_digest`,
+and embedded as `schedule_json` in `pact_v2_served_validation_inputs` for
+replay): the pinned runtime and wheel digest, disjoint draws, the bind-time
+route census with no fallback, exact resident bytes, both arms fitted and
+reloaded, leaf geometry (with explicit `bias_dtype` in `FP16`/`BF16`/`FP32`
+whenever `has_bias` is true, requiring `runtime="vllm-pqx"`), fixed payload
+bytes, and offered format menu (`unit_shapes`, `fixed_payload_bytes`,
+`allowed_formats`) cross-checked against the pinned schedule via
+`pact_v2_binder.pqx_schedule_info`, an explicit uniform control witness
+(`uniform_format`, a uniform `assignment` matching both
+`control.assignment_sha256` and the proposal roster, `next_rung_format`, and
+`next_rung_payload_bytes`) whose selected, control, and immediate next eligible
+uniform rung payload bytes are derived from the pinned schedule through
+`pact_v2_binder.pqx_assignment_payload_bytes` (reusing `validate_pqx_assignment`
+and runtime-aware FP32/BF16/FP16 bias accounting) with tight rung bracketing
+(`control.payload_bytes <= selected.payload_bytes < control.next_rung_payload_bytes`),
+a served `upper_control` at `next_rung_format` whenever byte slack exceeds 0.1%
+(recorded in `control_slack`), and no regression in NLL, PPL, KL or `kl_max` at
+zero tolerance. The receipt schema is bound to the assignment at
+admission and on replay: a PQX trellis needs the PQX schema, and only a PQX
+assignment may use it. The published PPL, KL, `kl_max`, payload bytes and runtime
+digest must be the selected arm's and the pin's, and the pinned frontier must
+name the receipt's byte scope, pinned schedule digest, and selected payload. The Tessera receipt
+fields stay optional on PQX. UTQ1 stays research until those gates pass on
+served `vllm-pqx` evidence; no served evidence exists yet.
 
 Stage 0 plans DeepSeek-V4.1 text sources from unbuffered shard headers
 (`prismaquant/source_read_plan.py:413`). The planner reads `text_config` and

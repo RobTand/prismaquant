@@ -323,6 +323,11 @@ def _vllm_pqx_layout(layout, fmt, unit, name, routed, slab, i, o):
         bias_delta = (bias - 2) * layout.out_pad if bias else 0
         return replace(layout, resident_bytes=layout.resident_bytes + pqx_runtime.legacy_leaf_marker_bytes() + bias_delta,
                        disk_bytes=layout.disk_bytes + bias_delta)
+    if bias:
+        bias_delta = (bias - 2) * o
+        return replace(layout, bias_bytes=bias * o,
+                       resident_bytes=layout.resident_bytes + bias_delta,
+                       disk_bytes=layout.disk_bytes + bias_delta)
     return layout
 
 
@@ -377,6 +382,9 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
         slab = name in roles and roles[name][0] in slab_layers
         if runtime == PQX_RUNTIME:
             layout = _vllm_pqx_layout(layout, fmt, unit, name, name in roles, slab, i, o)
+        elif unit.get("has_bias", False) and "bias_dtype" in unit:
+            coverage.require(unit["bias_dtype"] in ("FP16", "BF16"),
+                             f"{name}: bias_dtype {unit['bias_dtype']!r} requires runtime={PQX_RUNTIME!r}")
         wire += layout.disk_bytes
         i_l, o_l = i, o
         if (n := len(ranks)) > 1 and axis != "replicated":
@@ -766,12 +774,39 @@ class _Binding:
     block_components: Mapping[Assignment, dict]
 
 
-def _bind_exl3(schedule, caps, workload):
+@dataclass(frozen=True)
+class PqxScheduleInfo:
+    """Validated EXL3/PQX schedule geometry, policy, menus, fixed bytes, and scope identity."""
+    units: Mapping[str, Mapping]
+    gated: bool
+    compat_profile: str
+    must_understand: tuple[str, ...]
+    max_buckets_per_layer: int | None
+    mixed_ok: bool
+    fused: tuple[tuple[str, ...], ...]
+    cohorts: tuple[tuple[str, ...], ...]
+    roles: Mapping[str, tuple[int, int, str]]
+    fixed_wire: int
+    fixed_resident: tuple[int, ...]
+    degree: int
+    runtime: str | None
+    menus: tuple[tuple[BlockOption, ...], ...]
+    scope_digest: str
+    unit_formats: Mapping[str, frozenset[str]]
+    offered_formats: frozenset[str]
+
+
+def pqx_schedule_info(schedule, *, verify_options: bool = False) -> PqxScheduleInfo:
+    """Parse and validate a pinned EXL3/PQX schedule; optionally verify every block option's wire/resident bytes."""
+    coverage.require(isinstance(schedule, Mapping), "EXL3 schedule must be a JSON object")
     coverage.require(schedule["lane"] == "exl3" and schedule["byte_scope"] == EXL3_BYTE_SCOPE, "wrong EXL3 scope")
+    if "decode_always_a16" in schedule:
+        coverage.require(schedule["decode_always_a16"] is True, "decode_always_a16 must be true when present")
     units, gated = schedule["units"], schedule.get("gated", True)
     compat_profile, must_understand, max_buckets, mixed_ok = exl3_schedule_policy(schedule)
     fused = tuple(tuple(g["members"]) for g in schedule.get("fused_groups", ()))
-    cohorts, roles = pqx_cohorts(units, gated, compat_profile=compat_profile, must_understand=must_understand, fused=fused)
+    cohorts_raw, roles = pqx_cohorts(units, gated, compat_profile=compat_profile, must_understand=must_understand, fused=fused)
+    cohorts = tuple(tuple(g) for g in cohorts_raw)
     # Tables and the memory model live only in "fixed"; the top-level totals must restate its prices.
     coverage.require(not {"tables", "unified_memory", "embedding", "ngram"} & schedule.keys(),
                      "top-level EXL3 fixed table or memory declaration")
@@ -779,23 +814,85 @@ def _bind_exl3(schedule, caps, workload):
     totals = schedule["fixed_wire"], schedule["fixed_resident"]
     coverage.require(type(totals[0]) is int and isinstance(totals[1], (list, tuple)) and all(type(n) is int for n in totals[1])
                      and (totals[0], tuple(totals[1])) == (wire, resident), "EXL3 fixed bytes differ")
+    degree = len(resident)
     if "partition" in schedule:
-        exl3_spec.exl3_check_partition(schedule["partition"], units, len(resident))
+        exl3_spec.exl3_check_partition(schedule["partition"], units, degree)
     menus = tuple(tuple(map(BlockOption.from_json, menu)) for menu in schedule["blocks"])
     coverage.require(menus and all(menus), "empty EXL3 menu")
-    owners = {n: i for i, menu in enumerate(menus) for n in menu[0].assignment}
+    owners: dict[str, int] = {}
+    for i, menu in enumerate(menus):
+        members = menu[0].assignment.keys()
+        coverage.require(bool(members) and all(o.assignment.keys() == members for o in menu),
+                         "EXL3 block options differ in member roster")
+        for n in members:
+            coverage.require(n not in owners, f"{n}: appears in multiple EXL3 blocks")
+            owners[n] = i
     coverage.require(owners.keys() == units.keys(), "EXL3 schedule differs from the unit roster")
     if mixed_ok and max_buckets is not None:
         layer_owners = {}
         for name, (layer, _, _) in roles.items():
             coverage.require(layer_owners.setdefault(layer, owners[name]) == owners[name],
                              "max_buckets_per_layer requires whole-layer MoE blocks")
-    coverage.require(all(len({(owners[n], exl3_spec.exl3_owner_ranks(units[n], len(resident), n)) for n in group}) == 1
+    coverage.require(all(len({(owners[n], exl3_spec.exl3_owner_ranks(units[n], degree, n)) for n in group}) == 1
                          for group in cohorts), "split EXL3 cohort")
     stack_owners = {}
     for name, (stack, _, _) in roles.items():
-        ranks = exl3_spec.exl3_owner_ranks(units[name], len(resident), name, require=_exl3_require)
+        ranks = exl3_spec.exl3_owner_ranks(units[name], degree, name, require=_exl3_require)
         coverage.require(stack_owners.setdefault(stack, ranks) == ranks, f"{name}: split EXL3 stage cohort")
+    runtime = schedule.get("runtime")
+    coverage.require(runtime in (None, PQX_RUNTIME), f"unknown PQX runtime {runtime!r}")
+    # A placed, partitioned or multi-rank schedule binds its whole fixed declaration into the scope.
+    placed = ({"tables", "unified_memory"} & schedule["fixed"].keys() or "partition" in schedule or degree > 1
+              or any({"rank", "ranks"} & unit.keys() for unit in units.values()))
+    scope = units
+    if compat_profile != EXL3_COMPAT_STRICT or must_understand or max_buckets is not None or placed or fused or runtime:
+        scope = dict(units=units, compat_profile=compat_profile, must_understand=sorted(set(must_understand)),
+                     max_buckets_per_layer=max_buckets) | ({"fused_groups": [list(g) for g in fused]} if fused else {})
+        if runtime:
+            from .pqx_runtime import PIN
+            scope |= {"runtime": runtime, "runtime_contract_sha256": PIN["contract_sha256"]}
+    if placed:
+        scope |= {k: schedule[k] for k in ("fixed", "partition") if k in schedule}
+    scope_digest = DIRECT_ASCII_STRICT.sha256(scope)
+    by_unit: dict[str, set[str]] = {n: set() for n in units}
+    for menu in menus:
+        for o in menu:
+            if verify_options:
+                expected = validate_pqx_assignment(
+                    o.assignment, units, roles, gated, degree,
+                    compat_profile=compat_profile, must_understand=must_understand,
+                    max_buckets_per_layer=max_buckets, runtime=runtime, fused=fused,
+                )
+                coverage.require((o.wire_bytes, tuple(o.resident_bytes)) == expected,
+                                 "EXL3 wire or resident bytes differ")
+            for n, fmt in o.assignment.items():
+                by_unit[n].add(fmt)
+    unit_formats = {n: frozenset(fmts) for n, fmts in by_unit.items()}
+    offered_formats = frozenset().union(*unit_formats.values())
+    return PqxScheduleInfo(
+        units=units, gated=gated, compat_profile=compat_profile, must_understand=tuple(must_understand),
+        max_buckets_per_layer=max_buckets, mixed_ok=mixed_ok, fused=fused, cohorts=cohorts, roles=roles,
+        fixed_wire=wire, fixed_resident=resident, degree=degree, runtime=runtime, menus=menus,
+        scope_digest=scope_digest, unit_formats=unit_formats, offered_formats=offered_formats,
+    )
+
+
+def pqx_assignment_payload_bytes(assignment: Mapping[str, str], info: PqxScheduleInfo) -> int:
+    """Exact ``EXL3_BYTE_SCOPE`` wire bytes of a complete PQX assignment under a validated schedule."""
+    coverage.require(assignment.keys() == info.units.keys(), "PQX assignment differs from the schedule unit roster")
+    wire, _ = validate_pqx_assignment(
+        assignment, info.units, info.roles, info.gated, info.degree,
+        compat_profile=info.compat_profile, must_understand=info.must_understand,
+        max_buckets_per_layer=info.max_buckets_per_layer, runtime=info.runtime, fused=info.fused,
+    )
+    return info.fixed_wire + wire
+
+
+def _bind_exl3(schedule, caps, workload):
+    info = pqx_schedule_info(schedule)
+    units, gated, roles, fused, menus = info.units, info.gated, info.roles, info.fused, info.menus
+    compat_profile, must_understand, max_buckets = info.compat_profile, info.must_understand, info.max_buckets_per_layer
+    wire, resident, degree, runtime = info.fixed_wire, info.fixed_resident, info.degree, info.runtime
     options = tuple(chain.from_iterable(menus))
     phases = tuple(options[0].phase_ms)
     coverage.require(phases and all(o.phase_ms.keys() == set(phases) for o in options), "different EXL3 phases")
@@ -812,11 +909,10 @@ def _bind_exl3(schedule, caps, workload):
     loss, ticks = iter(losses), iter(times[1:])
     launches = (("exl3", "mul1"),) * len(phases)
     components = {}
-    runtime = schedule.get("runtime")
-    tables = utq1_moe_plan_tables(units, roles, gated, len(resident), runtime)
+    tables = utq1_moe_plan_tables(units, roles, gated, degree, runtime)
 
     def price(o):
-        expected = validate_pqx_assignment(o.assignment, units, roles, gated, len(resident),
+        expected = validate_pqx_assignment(o.assignment, units, roles, gated, degree,
                                             compat_profile=compat_profile, must_understand=must_understand,
                                             max_buckets_per_layer=max_buckets, runtime=runtime, fused=fused)
         coverage.require((o.wire_bytes, tuple(o.resident_bytes)) == expected, "EXL3 wire or resident bytes differ")
@@ -835,21 +931,9 @@ def _bind_exl3(schedule, caps, workload):
 
     blocks = tuple(tuple(map(price, menu)) for menu in menus)
     edges = tuple(EdgeFactor(p, str(i), i, i + 1, {}, True) for p in range(len(phases)) for i in range(len(blocks) - 1))
-    # A placed, partitioned or multi-rank schedule binds its whole fixed declaration into the scope.
-    placed = ({"tables", "unified_memory"} & schedule["fixed"].keys() or "partition" in schedule or len(resident) > 1
-              or any({"rank", "ranks"} & unit.keys() for unit in units.values()))
-    scope = units
-    if compat_profile != EXL3_COMPAT_STRICT or must_understand or max_buckets is not None or placed or fused or runtime:
-        scope = dict(units=units, compat_profile=compat_profile, must_understand=sorted(set(must_understand)),
-                     max_buckets_per_layer=max_buckets) | ({"fused_groups": [list(g) for g in fused]} if fused else {})
-        if runtime:
-            from .pqx_runtime import PIN
-            scope |= {"runtime": runtime, "runtime_contract_sha256": PIN["contract_sha256"]}
-    if placed:
-        scope |= {k: schedule[k] for k in ("fixed", "partition") if k in schedule}
     first_use = {identity: price for layer in tables.values() for identity, price in layer.items()}
     plan = PricedExecutionPlan(blocks, edges, frozenset(), first_use, {frozenset(): (0,) * len(phases)}, wire, resident,
-                               PlacementRule((0,) * len(resident)), weights, DIRECT_ASCII_STRICT.sha256(scope))
+                               PlacementRule((0,) * degree), weights, info.scope_digest)
     problem = PactV2Problem(plan, _bind_resource_caps(plan, caps, times[0]), loss_scale, scale)
     validate_problem(problem)
     return _Binding(problem, phases, components)
