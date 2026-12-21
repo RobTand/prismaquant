@@ -32,26 +32,49 @@ def codec_set(formats):
     return "+".join(sorted({pqx_codec(f) for f in formats}))
 
 
-def _fused_tuples(members, costs, price):
-    """Whole tuples of a fused group. Within one codec, a member format that another of the same codec dominates
-    is dropped first: the swap keeps the tuple's codec set, so its group residual, and stays exact."""
+TIMING_BINDING = ("site", "workload", "silicon", "image")
+
+
+def fused_group_timing(group, serving_target):
+    """The signed whole-group residual of a fused group in ms per codec set, or ``{}`` when it is unmeasured.
+
+    A measured group names its site and the workload, silicon and image of the serving target; its ``psi_us`` rows
+    convert from microseconds to milliseconds exactly once, here."""
+    require(set(group) <= {"members", "psi_us", "psi_energy_mJ", *TIMING_BINDING}, f"fused group fields {sorted(group)}")
+    if "psi_us" not in group:
+        return {}
+    require(all(group.get(k) for k in TIMING_BINDING) and serving_target is not None
+            and all(group[k] == serving_target.get(k) for k in TIMING_BINDING[1:]),
+            f"{group['members']}: psi_us must bind its site and the serving target's workload, silicon and image")
+    return {codecs: {phase: Fraction(us) / 1000 for phase, us in row.items()} for codecs, row in group["psi_us"].items()}
+
+
+def _fused_tuples(members, costs, price, admitted):
+    """Whole tuples of a fused group in declared member order that the runtime admits as one stacked launch.
+
+    Within one codec, a member format that another of the same codec dominates is dropped first: the swap keeps the
+    tuple's codec order and set, so its admission and group residual, and stays exact."""
     menus = []
     for member in members:
         by_codec = defaultdict(list)
         for fmt in sorted(costs[member]):
             by_codec[pqx_codec(fmt)].append(fmt)
         menus.append([f for fmts in by_codec.values() for f in prune_dominated(fmts, lambda f, m=member: price(m, f))])
-    return [dict(zip(members, choice)) for choice in product(*menus)]
+    return [dict(zip(members, choice)) for choice in product(*menus) if admitted(tuple(map(pqx_codec, choice)))]
 
 
 def exl3_block_options(units, costs, *, gated, degree, phase_ms, compat_profile=EXL3_COMPAT_STRICT, must_understand=(),
-                       fused_groups=(), runtime=None):
+                       fused_groups=(), runtime=None, serving_target=None):
     """Intersect exact format names so each cohort shares the family, rate and mask.
 
-    A fused group lists whole member tuples (E-tuple): isolated member times plus the measured signed residual
-    ``psi_ms`` of the tuple's codec set. A codec set with no measured residual is priced only on capacity phases
-    (latency UNMEASURED). Dominated tuples are removed, which keeps every capped optimum."""
-    fused = {tuple(g["members"]): g.get("psi_ms", {}) for g in fused_groups}
+    A fused group lists whole member tuples (E-tuple) in its declared physical order, limited to the codec tuples the
+    pinned vllm-pqx runtime admits as one stacked launch (``stacked_codec_set_admitted``). Each option is the sum of
+    isolated member times plus the measured signed residual of its codec set, bound to the group's site and the
+    serving target. A codec set with no measured residual is admitted only on capacity phases (latency UNMEASURED).
+    Dominated tuples are removed after the admission filter, which keeps every capped optimum."""
+    fused = {tuple(g["members"]): fused_group_timing(g, serving_target) for g in fused_groups}
+    if fused:
+        from .pqx_runtime import stacked_admitted
     policy = dict(compat_profile=compat_profile, must_understand=must_understand)
     groups, roles = pqx_cohorts(units, gated, fused=tuple(fused), **policy)
     policy |= dict(runtime=runtime, fused=tuple(fused))
@@ -64,7 +87,7 @@ def exl3_block_options(units, costs, *, gated, degree, phase_ms, compat_profile=
 
     for members in groups:
         key = tuple(members)
-        tuples = (_fused_tuples(key, costs, member_price) if key in fused else
+        tuples = (_fused_tuples(key, costs, member_price, stacked_admitted) if key in fused else
                   [dict.fromkeys(members, fmt) for fmt in sorted(set.intersection(*(set(costs[n]) for n in members)))])
         menu = []
         for assignment in tuples:
@@ -74,10 +97,10 @@ def exl3_block_options(units, costs, *, gated, degree, phase_ms, compat_profile=
             require(times[0] and all(t.keys() == times[0].keys() for t in times), "different EXL3 workload phases")
             source = "isolated"
             if key in fused and (psi := fused[key].get(codec_set(assignment.values()))) is not None:
-                require(psi.keys() == times[0].keys(), f"{key}: psi_ms phases differ")
+                require(psi.keys() == times[0].keys(), f"{key}: psi_us phases differ")
                 times, source = [*times, psi], "measured_whole_tuple"
             require(key not in fused or source != "isolated" or set(times[0]) == {"capacity"},
-                    f"{key}: no measured psi_ms for {codec_set(assignment.values())}")
+                    f"{key}: no measured psi_us for {codec_set(assignment.values())}")
             durations = {}
             for p in times[0]:
                 ticks, scale = exact_column(t[p] for t in times)
@@ -88,8 +111,27 @@ def exl3_block_options(units, costs, *, gated, degree, phase_ms, compat_profile=
         if key in fused:
             menu = prune_dominated(menu, lambda o: (Fraction(o.loss), o.wire_bytes, *o.resident_bytes,
                                                     *(Fraction(o.phase_ms[p]) for p in sorted(o.phase_ms))))
-        require(menu, f"no common EXL3 rate for {members}")
+        require(menu, f"no admitted EXL3 option for {members}")
         yield [asdict(o) for o in menu]
+
+
+def replay_energy(assignment, costs, fused_groups=()):
+    """Per-point energy by exact replay: member ``energy_mJ`` rows plus each fused group's measured signed residual
+    ``psi_energy_mJ`` of its codec set, per phase. A missing row is UNMEASURED, never zero."""
+    total = defaultdict(Fraction)
+    for name, fmt in assignment.items():
+        row = costs[name][fmt].get("energy_mJ")
+        require(row is not None, f"{name}/{fmt}: energy UNMEASURED")
+        for phase, mj in row.items():
+            total[phase] += Fraction(mj)
+    for group in fused_groups:
+        members = tuple(group["members"])
+        if set(members) <= assignment.keys():
+            row = group.get("psi_energy_mJ", {}).get(codec_set(assignment[m] for m in members))
+            require(row is not None, f"{members}: group energy UNMEASURED")
+            for phase, mj in row.items():
+                total[phase] += Fraction(mj)
+    return dict(total)
 
 
 def campaign_mixed_specs(raw, planned, order):

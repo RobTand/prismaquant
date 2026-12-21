@@ -256,6 +256,8 @@ def pqx_cohorts(units, gated, *, compat_profile=EXL3_COMPAT_STRICT, must_underst
             group = (layer, expert, proj_key) if mixed_ok else (layer, proj_key)
         groups[group].append(name)
     coverage.require(len(set(roles.values())) == len(roles), "duplicate EXL3 expert projection")
+    for members in fused:  # A fused group keeps its declared physical order, whatever the unit order.
+        groups[tuple(members)] = list(members)
     return groups.values(), roles
 
 
@@ -811,8 +813,10 @@ def _bind_exl3(schedule, caps, workload):
         coverage.require((o.wire_bytes, tuple(o.resident_bytes)) == expected, "EXL3 wire or resident bytes differ")
         coverage.require(not (o.operators or o.sites or o.non_decoded_resident is not None)
                          and o.time_source in ("isolated", "measured_whole_tuple"), "unexpected EXL3 operator binding")
-        coverage.require(o.time_source == "isolated" or set(o.assignment) in map(set, fused),
-                         "a whole-tuple time needs a fused group")
+        in_group = set(o.assignment) in map(set, fused)
+        coverage.require(o.time_source == "isolated" or in_group, "a whole-tuple time needs a fused group")
+        coverage.require(not in_group or o.time_source != "isolated" or phases == ("capacity",),
+                         "an isolated time in a declared fused group: the group residual is unmeasured")
         assignment = tuple(sorted(o.assignment.items()))
         components[assignment] = dict(time_source="capacity" if phases == ("capacity",) else o.time_source)
         needs = frozenset(i for n, f in assignment if n in roles and atgq_spec.is_atgq_format_name(f)

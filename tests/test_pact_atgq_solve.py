@@ -1,11 +1,14 @@
 """Stage 2 for mixed PQX codecs: E-tuple fused groups, dominance pruning and ATGQ1 MoE plan tables (T-SOLVE-1..3).
 
-Oracles: brute-force enumeration of every member tuple under the same caps, and the frozen ABI table formula."""
+Oracles: brute-force enumeration of every member tuple under the same caps, the pinned vllm-pqx stacked-launch
+admission table, and the frozen ABI table formula. Fused groups read the pinned runtime contract, so this module runs
+in the PQX contract lane with the vllm-pqx source on the path."""
 import itertools
 import random
 from fractions import Fraction
 
 import pytest
+from vllm_pqx.runtime_contract import stacked_codec_set_admitted
 
 from prismaquant import atgq_spec
 from prismaquant.exl3_spec import native_linear_bytes
@@ -19,9 +22,12 @@ A2, A4, K3, BF16 = "ATGQ1_KA2_M0000", "ATGQ1_KA4_M0000", "EXL3_K3", "BF16"
 EXT = dict(compat_profile="extended")
 QKV = ("l0.q_proj", "l0.k_proj", "l0.v_proj")
 UNITS = {m: dict(structure="dense", in_features=64, out_features=n) for m, n in zip(QKV, (64, 32, 32))}
-# Signed whole-group residuals by codec set (decode phase, ms): a joint launch can be cheaper than its parts.
-PSI = {"atgq1": {"decode": -0.02}, "mul1": {"decode": 0.0}, "bf16": {"decode": 0.0}, "atgq1+mul1": {"decode": 0.05},
-       "atgq1+bf16": {"decode": 0.04}, "bf16+mul1": {"decode": 0.03}, "atgq1+bf16+mul1": {"decode": 0.07}}
+# Signed whole-group residuals by codec set (decode phase, microseconds): a joint launch can beat its parts.
+PSI_US = {"atgq1": {"decode": -20}, "mul1": {"decode": 0}, "bf16": {"decode": 0}, "atgq1+mul1": {"decode": 50},
+          "atgq1+bf16": {"decode": 40}, "bf16+mul1": {"decode": 30}, "atgq1+bf16+mul1": {"decode": 70}}
+TARGET = dict(workload="decode-m1", silicon="gb10_sm121a", image="sha256:" + "0" * 64)
+GROUP = dict(members=list(QKV), psi_us=PSI_US, site="layers.0.qkv_proj", **TARGET)
+CODEC = {A2: "atgq1", A4: "atgq1", K3: "mul1", BF16: "bf16"}
 
 
 def _costs(seed):
@@ -32,21 +38,23 @@ def _costs(seed):
 
 def _schedule(units, costs, *, fused=(), degree=1, phase_ms=None):
     blocks = list(exl3_block_options(units, costs, gated=True, degree=degree, phase_ms=phase_ms or {"capacity": 0},
-                                     fused_groups=fused, **EXT))
+                                     fused_groups=fused, serving_target=TARGET, **EXT))
     return dict(lane="exl3", byte_scope=EXL3_BYTE_SCOPE, units=units, gated=True, blocks=blocks,
                 fixed=dict(fixed_wire=0, fixed_resident=[0] * degree), fixed_wire=0, fixed_resident=[0] * degree,
                 **EXT, **({"fused_groups": list(fused)} if fused else {}))
 
 
 def _brute(costs, wire_cap=None, time_cap=None):
-    """Every raw member tuple, no pruning: (loss, wire, decode ms) of each feasible one."""
+    """Every raw member tuple the runtime admits, no pruning: (loss, wire, decode ms) of each feasible one."""
     rows = []
     for choice in itertools.product(*(sorted(costs[m]) for m in QKV)):
+        if not stacked_codec_set_admitted(tuple(CODEC[f] for f in choice)):
+            continue
         assignment = dict(zip(QKV, choice))
         loss = sum(Fraction(costs[m][f]["b2"]) for m, f in assignment.items())
         wire, _ = validate_pqx_assignment(assignment, UNITS, {}, True, 1, **EXT)
         ms = sum(Fraction(costs[m][f]["phase_ms"]["decode"]) for m, f in assignment.items())
-        ms += Fraction(PSI[codec_set(choice)]["decode"])
+        ms += Fraction(PSI_US["+".join(sorted({CODEC[f] for f in choice}))]["decode"], 1000)
         if (wire_cap is None or wire <= wire_cap) and (time_cap is None or ms <= time_cap):
             rows.append((loss, wire, ms, assignment))
     return rows
@@ -56,7 +64,7 @@ def _brute(costs, wire_cap=None, time_cap=None):
 def test_rust_optimum_equals_brute_force_over_every_tuple(seed):
     """T-SOLVE-1: the pact-solve-rs optimum of a 3-member QKV group under wire and latency caps."""
     costs = _costs(seed)
-    schedule = _schedule(UNITS, costs, fused=[dict(members=list(QKV), psi_ms=PSI)])
+    schedule = _schedule(UNITS, costs, fused=[GROUP])
     every = _brute(costs)
     wires, times = sorted({w for _, w, _, _ in every}), sorted({t for _, _, t, _ in every})
     for wire_cap, time_cap in ((None, None), (wires[len(wires) // 3], None), (None, times[len(times) // 2]),
@@ -74,7 +82,7 @@ def test_pruning_keeps_every_capped_optimum():
     """T-SOLVE-2: 100 seeded cap draws give the same optimum loss before and after removing dominated tuples."""
     rng = random.Random(7)
     costs = _costs(11)
-    (menu,) = _schedule(UNITS, costs, fused=[dict(members=list(QKV), psi_ms=PSI)])["blocks"]
+    (menu,) = _schedule(UNITS, costs, fused=[GROUP])["blocks"]
     every = _brute(costs)
     assert len(menu) < len(every)
     kept = [(Fraction(o["loss"]), o["wire_bytes"], Fraction(o["phase_ms"]["decode"])) for o in menu]
@@ -96,8 +104,8 @@ def test_unmeasured_codec_set_is_capacity_only():
     assert {o["time_source"] for o in schedule["blocks"][0]} == {"isolated"}
     assert bind_exl3_problem(schedule, WorkloadCaps(None, None, None, None)).plan.blocks
     timed = {m: {f: dict(b2=1.0, phase_ms={"decode": 0.1}) for f in (A4, K3)} for m in QKV}
-    with pytest.raises(ValueError, match="no measured psi_ms"):
-        _schedule(UNITS, timed, fused=[dict(members=list(QKV), psi_ms={"atgq1": {"decode": 0.0}})])
+    with pytest.raises(ValueError, match="no measured psi_us"):
+        _schedule(UNITS, timed, fused=[dict(GROUP, psi_us={"atgq1": {"decode": 0}})])
 
 
 def _moe_units():
@@ -140,3 +148,49 @@ def test_native_leaf_bytes_follow_the_wire_shapes():
     units = _moe_units()
     with pytest.raises(CoverageError, match="routed expert needs a trellis format"):
         validate_pqx_assignment({"L0.experts.0.down": BF16}, units, {"L0.experts.0.down": ("L0", 0, "down")}, True, 1, **EXT)
+
+
+def test_runtime_refused_codec_tuples_never_enter_the_menu():
+    """P1-09: legacy plus plain without ATGQ1 is not a stacked launch the runtime admits."""
+    (menu,) = _schedule(UNITS, _costs(5), fused=[GROUP])["blocks"]
+    tuples = {tuple(CODEC[o["assignment"][m]] for m in QKV) for o in menu}
+    assert tuples and all(stacked_codec_set_admitted(t) for t in tuples)
+    assert not any(set(t) == {"mul1", "bf16"} for t in tuples)
+
+
+def test_declared_group_order_survives_a_permuted_unit_inventory():
+    """P1-09: units listed K, V, Q price the same declared Q, K, V group, option for option."""
+    costs = _costs(6)
+    permuted = {m: UNITS[m] for m in (QKV[1], QKV[2], QKV[0])}
+    a, b = _schedule(UNITS, costs, fused=[GROUP]), _schedule(permuted, costs, fused=[GROUP])
+    assert [list(o["assignment"]) for o in b["blocks"][0]] == [list(QKV)] * len(b["blocks"][0])
+    assert a["blocks"] == b["blocks"]
+
+
+def test_timing_binds_its_site_and_serving_target_and_converts_microseconds_once():
+    from prismaquant.pact_campaign_mixed import fused_group_timing
+
+    assert fused_group_timing(GROUP, TARGET)["atgq1"] == {"decode": Fraction(-20, 1000)}
+    for bad in (dict(GROUP, silicon="rdna4_gfx1201"), {k: v for k, v in GROUP.items() if k != "site"},
+                dict(GROUP, psi_ms=PSI_US)):
+        with pytest.raises(ValueError):
+            fused_group_timing(bad, TARGET)
+
+
+def test_binder_refuses_an_isolated_option_in_a_declared_fused_group():
+    timed = {m: {f: dict(b2=1.0, phase_ms={"decode": 0.1}) for f in (A4, K3)} for m in QKV}
+    schedule = _schedule(UNITS, timed, fused=[GROUP])
+    for option in schedule["blocks"][0]:
+        option["time_source"] = "isolated"
+    with pytest.raises(ValueError, match="isolated time in a declared fused group"):
+        bind_exl3_problem(schedule, WorkloadCaps(None, None, None, None))
+
+
+def test_energy_replays_per_point_and_refuses_unmeasured_rows():
+    from prismaquant.pact_campaign_mixed import replay_energy
+
+    costs = {m: {A4: dict(b2=1.0, energy_mJ={"decode": 0.5}), BF16: dict(b2=0.5)} for m in QKV}
+    group = dict(members=list(QKV), psi_energy_mJ={"atgq1": {"decode": -0.25}})
+    assert replay_energy(dict.fromkeys(QKV, A4), costs, [group]) == {"decode": Fraction(5, 4)}
+    with pytest.raises(ValueError, match="UNMEASURED"):
+        replay_energy(dict(dict.fromkeys(QKV, A4), **{QKV[0]: BF16}), costs, [group])
