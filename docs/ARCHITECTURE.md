@@ -35784,7 +35784,9 @@ Gram and the output Fisher diagonal: an FP64 Schur-Cholesky solve with one gauge
 for each connected component, zero-curvature rows and columns removed, and a
 null metric returned unchanged. Scale changes are clipped to `[0.8, 1.25]`.
 With `encoder_capture` and `encoder_ids` in its spec, Stage 1 runs the fold
-(`prismaquant/pact_stage1b.py:1`). `EncoderMetric` reads `H` and `h` from the
+(`prismaquant/pact_stage1b.py:1`) through its own entry point,
+`python -m prismaquant.pact_stage1b_run SPEC OUTPUT`, which passes the folders
+to `pact_campaign_probe.stage1`; plain `stage1` refuses such a spec. `EncoderMetric` reads `H` and `h` from the
 capture of the encoder draw, requires `hout_diags` in that capture, and refuses
 an encoder draw that shares a token row with the B2 draw. `Folder` balances the
 folded scales by the PQX 6.3 rule, publishes the same trellis bytes as a second
@@ -35798,12 +35800,19 @@ draw digests. The signed rows of both renders go to `b2_rows.safetensors`.
 `allocation_from_prices` carries the winning key to the export. A null metric
 or a legacy scale-dtype escalation writes no fold. Early stopping and an
 embedding menu are refused in a fold run. An encoder entry must carry the token
-digest of the encoder draw as its `cal_id`. Open: no complete EXL3-lane Stage 1
-fixture runs this branch (the components are tested in the order `_stage1`
-calls them); `heldout_recovery` has no production caller; the legacy
-mul1/RTQ1 fold is not executed on CPU; and no test joins a Stage 1b shard and
-prices it. The PQX contract tests import `vllm_pqx`, which is not a declared
-hermetic input.
+digest of the encoder draw as its `cal_id`. A fold-winning row is priced by
+`assemble_exl3_prices` and exported with its fold key. Open: no complete
+EXL3-lane Stage 1 fixture runs this branch (the components are tested in the
+order `_stage1` calls them), and no test joins a Stage 1b shard;
+`heldout_recovery` has no production caller, because it needs the scale rows
+`V` of every window and Stage 1 keeps only `z`; `encode_pool` needs the real
+`pqx_ext` wheel and the legacy mul1/RTQ1 fold needs an EXL3 decoder, which the
+silicon end-to-end run exercises. The PQX contract tests
+(`tests/test_pqx_vllm_pqx_contract.py`, `tests/test_pact_atgq_solve.py`)
+import `vllm_pqx`. It becomes a declared input when its merge commit is pinned
+like `tessera-quant`: an archive URL with a SHA-256 hash in
+`tools/bazel/requirements.py`, `"vllm_pqx": ["vllm-pqx"]` in
+`tools/bazel/pip_modules.json`, installed with `--no-deps`.
 
 **Stage 1a ATGQ1 encoder (ATGQ step 5).** `prismaquant/atgq_encode.py:1` runs the
 frozen ATGQ1 encoder contract around the `pqx_ext.encode` search and packer
