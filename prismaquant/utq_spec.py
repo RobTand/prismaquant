@@ -227,10 +227,19 @@ def derive_pqx_tokens(qcfg, shard_headers, markers):
             utq_rate(rate)
             _check_utq(meta.get("codebook") == CODEBOOK and isinstance(rot, dict)
                      and rot.keys() == {"kind", "block_size", "sides", "scale_dtype"}
-                     and (rot["kind"], rot["block_size"], rot["sides"]) == ("none", 0, "none"), f"{leaf} rotation")
-            shape = meta.get("logical_shape")
-            layout = check_utq_tensors(own, rate, rot["scale_dtype"], None if shape is None else shape[::-1])
-            _check_utq(meta.get("tile_words", layout.trellis_shape[2]) == layout.trellis_shape[2], f"{leaf} tile_words")
+                     and rot["kind"] == "none" and type(rot["block_size"]) is int and rot["block_size"] == 0
+                     and rot["sides"] == "none", f"{leaf} rotation")
+            if "logical_shape" in meta:
+                shape = meta["logical_shape"]
+                _check_utq(isinstance(shape, list) and len(shape) == 2
+                         and all(type(d) is int and d > 0 for d in shape), f"{leaf} logical_shape")
+                expected_shape = shape[::-1]
+            else:
+                expected_shape = None
+            layout = check_utq_tensors(own, rate, rot["scale_dtype"], expected_shape)
+            if "tile_words" in meta:
+                tw = meta["tile_words"]
+                _check_utq(type(tw) is int and tw == layout.trellis_shape[2], f"{leaf} tile_words")
             _check_utq(markers.get(f"{leaf}.utq1") == MARKER.to_bytes(4, "little"), f"{leaf} marker")
             required |= required_tokens(rot["scale_dtype"])
         elif fmt in _LEGACY_SUFFIX:
@@ -279,7 +288,11 @@ def validate_pqx_1_0(cfg, qcfg, shard_headers, markers):
              "pqx-1.0 summary or sidecar parity")
     required, codecs = derive_pqx_tokens(qcfg, shard_headers, markers)
     _check_utq(summary.get("codebook") == (CODEBOOK if codecs == {QUANT_FORMAT} else "mul1"), "summary codebook")
-    declared = set(summary.get("must_understand", ()))
+    raw_tokens = summary["must_understand"] if "must_understand" in summary else ()
+    _check_utq(isinstance(raw_tokens, (list, tuple)) and all(isinstance(t, str) for t in raw_tokens),
+               "must_understand tokens")
+    declared = set(raw_tokens)
+    _check_utq(len(declared) == len(raw_tokens), "duplicate must_understand tokens")
     _check_utq(declared <= PQX_TOKENS, f"unsupported must_understand {sorted(declared - PQX_TOKENS)}")
     _check_utq(set(required) <= declared, f"must_understand lacks {required}")
     return required

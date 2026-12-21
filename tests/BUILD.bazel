@@ -44084,6 +44084,7 @@ pq_py_library(
         "//:prismaquant/exl3_spec",
         "//:prismaquant/pact_v2_binder",
         "//:prismaquant/pqx_runtime",
+        "//:prismaquant/utq_spec",
         ":pqx_release_fixtures",
         "@pq_pip//pytest",
         "@pq_pip//torch",

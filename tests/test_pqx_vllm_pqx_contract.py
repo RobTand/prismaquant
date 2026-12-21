@@ -200,3 +200,47 @@ def test_a_sharded_release_keeps_each_leaf_whole_for_stage4_and_the_reader(tmp_p
             for name in ("selected", "control")}
     receipts = fit_selected_and_uniform_arms(arms)
     assert all(r.updated_tensors == (f"{Q}.sv",) or set(r.updated_tensors) == {f"{Q}.sv"} for r in receipts.values())
+
+
+def test_malformed_utq1_descriptors_rejected_by_both_producer_and_pinned_reader(tmp_path):
+    """R1 P0-1: every malformed UTQ1 descriptor or duplicate token list rejected by vllm-pqx is also refused by producer."""
+    import copy
+    from prismaquant.exl3_compile import read_checkpoint_headers
+    from prismaquant.utq_spec import validate_pqx_1_0
+
+    out = _publish(tmp_path, {Q: utq(2)})
+    cfg = json.loads((out / "config.json").read_text())
+    sidecar = read_exl3_sidecar(out)
+    shards, markers, _, _ = read_checkpoint_headers(out)
+    assert validate_pqx_1_0(cfg, sidecar, shards, markers) == ["custom_rotation", "utq1"]
+    _load(out)
+
+    def _leaf_desc(s):
+        ov = s.setdefault("leaf_overrides", {})
+        return ov[Q] if Q in ov else s["leaf_defaults"]
+
+    cases = {
+        "bool_block_size": lambda c, s: _leaf_desc(s)["rotation"].__setitem__("block_size", False),
+        "float_block_size": lambda c, s: _leaf_desc(s)["rotation"].__setitem__("block_size", 0.0),
+        "null_logical_shape": lambda c, s: s.setdefault("leaf_overrides", {}).setdefault(Q, {}).__setitem__("logical_shape", None),
+        "float_tile_words": lambda c, s: _leaf_desc(s).__setitem__("tile_words", 32.0),
+        "duplicate_tokens": lambda c, s: (
+            c["quantization_config"].__setitem__("must_understand", ["utq1", "custom_rotation", "utq1"]),
+            s.__setitem__("must_understand", ["utq1", "custom_rotation", "utq1"]),
+        ),
+    }
+    cctx = zstandard.ZstdCompressor()
+    for name, mutate in cases.items():
+        case_dir = tmp_path / f"case_{name}"
+        case_dir.mkdir()
+        (case_dir / "model.safetensors").symlink_to(out / "model.safetensors")
+        bad_cfg, bad_sidecar = copy.deepcopy(cfg), copy.deepcopy(sidecar)
+        mutate(bad_cfg, bad_sidecar)
+        (case_dir / "config.json").write_text(json.dumps(bad_cfg))
+        (case_dir / "quantization_config.json.zst").write_bytes(
+            cctx.compress(json.dumps(bad_sidecar, separators=(",", ":")).encode())
+        )
+        with pytest.raises(ValueError):
+            validate_pqx_1_0(bad_cfg, bad_sidecar, shards, markers)
+        with pytest.raises(ValueError):
+            load_and_validate_checkpoint(case_dir)

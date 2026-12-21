@@ -233,3 +233,34 @@ def test_the_compiler_reads_only_the_selected_owner_format_and_pinned_file(tmp_p
                                    sidecar_compression="gzip")
         assert not (tmp_path / f"bad{i}").exists()
     compile_pqx_checkpoint(src, pool, {Q: pinned}, tmp_path / "out", private=PRIVATE, sidecar_compression="gzip")
+
+
+def test_utq1_descriptor_type_and_duplicate_token_strictness_blocks_publication(tmp_path):
+    """R1 P0-1: match vllm-pqx strict type/presence rules for block_size, logical_shape, tile_words, must_understand."""
+    base = utq(2)
+    bad_descriptors = {
+        "bool_block_size": dict(base.descriptor, rotation=dict(base.descriptor["rotation"], block_size=False)),
+        "float_block_size": dict(base.descriptor, rotation=dict(base.descriptor["rotation"], block_size=0.0)),
+        "null_logical_shape": dict(base.descriptor, logical_shape=None),
+        "bool_logical_shape": dict(base.descriptor, logical_shape=[True, 16]),
+        "float_tile_words": dict(base.descriptor, tile_words=32.0),
+        "bool_tile_words": dict(base.descriptor, tile_words=True),
+        "null_tile_words": dict(base.descriptor, tile_words=None),
+    }
+    for name, desc in bad_descriptors.items():
+        out = tmp_path / f"pub_{name}"
+        bad_leaf = replace(base, descriptor=desc)
+        with pytest.raises(ValueError, match="invalid UTQ1"):
+            compile_pqx_release(out, {Q: bad_leaf}, config=CONFIG, private=PRIVATE, sidecar_compression="gzip")
+        assert not out.exists() and not [p for p in tmp_path.iterdir() if p.name.startswith(f".pub_{name}")]
+
+    # Duplicate must_understand tokens must fail closed in validate_pqx_1_0.
+    good = tmp_path / "good"
+    good.mkdir()
+    _, cfg, sidecar, shards, markers, _ = release(good, {Q: base})
+    dup_tokens = ["utq1", "custom_rotation", "utq1"]
+    bad_cfg = copy.deepcopy(cfg)
+    bad_cfg["quantization_config"]["must_understand"] = dup_tokens
+    bad_sidecar = {**sidecar, "must_understand": dup_tokens}
+    with pytest.raises(ValueError, match="duplicate must_understand"):
+        validate_pqx_1_0(bad_cfg, bad_sidecar, shards, markers)
