@@ -197,3 +197,26 @@ def test_a_fold_alias_needs_a_folder(tmp_path):
     key, tensors, weight, w_hat, catalog = _pool(tmp_path / "pool")
     with pytest.raises(ValueError, match="needs a Stage 1b folder"):
         scored_wires({"p": weight}, [FMT, ALIAS], tmp_path / "pool", catalog, {}, {})
+
+
+def test_a_fold_winning_allocation_compiles_its_pinned_fold_entry(tmp_path):
+    """The allocation that Stage 1b prices is the export input: the release carries the fold entry's planes."""
+    from safetensors.torch import save_file
+    from prismaquant.exl3_compile import compile_pqx_checkpoint
+
+    key, tensors, weight, w_hat, folder, renders, scores, cells, _ = _chain(tmp_path)
+    allocation = allocation_from_prices({"p": FMT}, {"p": cells})
+    assert CacheKey(**allocation["p"]["cache_key"]).scale_fit == "kl_kfac_full"
+    src = tmp_path / "src"
+    src.mkdir()
+    save_file({"p.weight": weight.bfloat16().contiguous()}, str(src / "model.safetensors"))
+    (src / "config.json").write_text(json.dumps({"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3"}))
+    compile_pqx_checkpoint(src, tmp_path / "pool", allocation, tmp_path / "out", private=folder.metric.digests, sidecar_compression="gzip")
+    _, stored, _ = Exl3Cache(tmp_path / "pool").read_tensors(CacheKey(**allocation["p"]["cache_key"]))
+    from safetensors.torch import load_file
+    released = load_file(str(tmp_path / "out" / "model.safetensors"))
+    assert all(torch.equal(released[f"p.{s}"], stored[s]) for s in ("ext.trellis", "su", "sv"))
+    assert not torch.equal(released["p.sv"], tensors["sv"])  # The fold's scale words, not the encoder's.
+    with pytest.raises(ValueError):  # A pin that is not the fold entry's file is refused before publication.
+        compile_pqx_checkpoint(src, tmp_path / "pool", {"p": dict(allocation["p"], sha256="0" * 64)}, tmp_path / "bad",
+                               private=folder.metric.digests, sidecar_compression="gzip")
