@@ -2881,3 +2881,39 @@ def test_head_sweep_owns_one_cast_and_preserves_chunk_hooks(monkeypatch):
             assert head._cached_fp32_weight is not None
             raise RuntimeError("abort")
     assert head._cached_fp32_weight is None and list(head.state_dict()) == ["weight"]
+
+
+def test_stage1b_encoder_metric_reads_a_real_capture_by_projection_name(tmp_path, monkeypatch):
+    """R1 P1-05: EncoderMetric reads H (the capture's Gram over its count) and h of a real capture, dense and expert."""
+    from prismaquant.pact_campaign_io import read_tensors
+    from prismaquant.pact_campaign_wire import _hout_unit
+    from prismaquant.pact_stage1b import EncoderMetric
+    from prismaquant.tessera_calibration_cache import open_hessian_reference
+
+    model, fit, _ = fit_fixture(tmp_path, monkeypatch, "", 1)
+    grad_forward(model, monkeypatch)
+    spec = campaign_json((tmp_path / "spec.json").read_bytes()) | {"capture_hout_diag": True}
+    out = tmp_path / "out"
+    out.mkdir()
+    stage.capture_hessians(spec, tmp_path, out, final_output=out)
+    plan = read_pin(tmp_path, spec["plan_inputs"])
+    encoder = read_tensors(tmp_path, spec["fit_ids"])["input_ids"]
+    b2 = write(tmp_path, "b2_ids.safetensors", save({"input_ids": encoder + int(encoder.max()) + 1}))
+    receipt = dict(path="out/hessians.json", sha256=file_sha256hex(out / "hessians.json"))
+    unit_of = partial(_hout_unit, plan)
+    metric = EncoderMetric(tmp_path, dict(encoder_capture=receipt, encoder_ids=spec["fit_ids"], fit_ids=b2), unit_of,
+                           read_tensors(tmp_path, b2)["input_ids"])
+    captured = campaign_json((out / "hessians.json").read_bytes())
+    counts = read_pin(out, captured["census"])["counts"]
+    fisher = read_tensors(out, captured["hout_diags"])
+    names = [next(n for n in plan["source_keys"] if n not in plan["expert_units"]), next(iter(plan["expert_units"]))]
+    with open_hessian_reference(out / "hessian_capture.references.json") as owner:
+        for name in names:
+            hess, h = metric(name)
+            unit = unit_of(name)
+            reference = owner[unit].double()  # Tessera's reader of the same commitment.
+            assert torch.allclose(hess * max(counts[unit], 1), reference, rtol=1e-12, atol=0)
+            assert torch.equal(h, fisher[unit].double())
+    from prismaquant.on_policy_verify import TraceDisjointnessError
+    with pytest.raises(TraceDisjointnessError, match="encoder rows"):  # The capture's own draw cannot be the B2 draw.
+        EncoderMetric(tmp_path, dict(encoder_capture=receipt, encoder_ids=spec["fit_ids"], fit_ids=b2), unit_of, encoder)

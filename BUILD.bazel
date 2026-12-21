@@ -10323,12 +10323,14 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/atgq_lane",
         ":prismaquant/atgq_spec",
         ":prismaquant/digests",
         ":prismaquant/exl3_cache",
         ":prismaquant/exl3_pool",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_scale_projection",
+        ":prismaquant/tensor_digests",
         "@pq_pip//torch",
     ],
 )
@@ -12564,6 +12566,7 @@ pq_py_library(
         ":prismaquant/exl3_pool",
         ":prismaquant/exl3_qad",
         ":prismaquant/exl3_spec",
+        ":prismaquant/tensor_digests",
         "@pq_pip//torch",
     ],
 )

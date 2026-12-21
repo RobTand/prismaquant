@@ -316,12 +316,16 @@ def encode_linear(weight, hess, rate, *, backend=None, order=2, sigma_reg=SIGMA_
     return AtgqEncoded(rate, tensors, scale_dtype, proxy, candidate=candidate, metric=metric)
 
 
-def encode_pool(weights, grams, rates, *, encode_rows, fit_rows, source_id, cal_id, encoder_version, backend=None,
+def encode_pool(weights, grams, rates, *, encode_rows, fit_rows, source_id, encoder_version, backend=None,
                 order=2, routed=False):
     """One pool identity for every rate (H3): keys differ only in unit, rate and stored scale type.
 
-    The encoder rows must share no sequence with the B2 fit draw (H2), else ``TraceDisjointnessError``."""
+    The encoder rows must share no sequence with the B2 fit draw (H2), else ``TraceDisjointnessError``. ``cal_id`` is
+    the token digest of the encoder rows, so a Stage 1b fold can check its encoder draw."""
+    from .tensor_digests import token_ids_int32_sha256
+
     require_disjoint_rows(encode_rows, fit_rows)
+    cal_id = token_ids_int32_sha256([encode_rows])
     backend = encoder_backend(backend)
     pool = {}
     for unit, weight in weights.items():

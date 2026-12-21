@@ -53,7 +53,11 @@ class EncoderMetric:
         require("hout_diags" in receipt, "Stage 1b needs capture_hout_diag: true on the encoder draw")
         require(receipt["inputs"]["fit_ids"]["sha256"] == spec["encoder_ids"]["sha256"],
                 "the encoder capture is not of the encoder draw")
-        require_disjoint_rows(read_tensors(base, spec["encoder_ids"])["input_ids"], fit)
+        from .tensor_digests import token_ids_int32_sha256
+
+        encoder = read_tensors(base, spec["encoder_ids"])["input_ids"]
+        require_disjoint_rows(encoder, fit)
+        self.cal_id = token_ids_int32_sha256([encoder])  # The cal_id of an entry encoded on this draw.
         self.root = pin(base, spec["encoder_capture"]).path.resolve().parent
         self.entries = read_pin(self.root, receipt["capture_manifest"])["entries"]
         self.hout = read_tensors(self.root, receipt["hout_diags"])
@@ -85,6 +89,7 @@ class Folder:
         from . import atgq_spec
         from .pact_scale_projection import codec_health, project_scales, stored_fold
 
+        require(key.cal_id == self.metric.cal_id, f"{name}/{fmt}: the encoder entry is not of the encoder draw")
         atgq = key.quant_format == atgq_spec.QUANT_FORMAT
         names = ("su", "sv") if atgq else ("suh", "svh")
         hess, h = (t.to(weight.device) for t in self.metric(name))
@@ -168,10 +173,13 @@ def select(name, cells, scores, rows, folder):
 
 def allocation_from_prices(assignment, costs):
     """The export allocation of a solved assignment: a trellis cell carries the pool key of the render it priced."""
+    from .atgq_lane import trellis_lane
+
     allocation = {}
     for unit, fmt in assignment.items():
         row = costs[unit][fmt]
         allocation[unit] = dict(format=fmt)
+        require(not trellis_lane(fmt) or "cache_key" in row, f"{unit}/{fmt}: a trellis price row names no pool entry")
         if "cache_key" in row:
             measured = [v for v in (row["b2_raw"], row["b2_fold"]) if v is not None]
             require(row["b2"] == (row["b2_raw"] if row["render"] == "encoder" else row["b2_fold"]) == min(measured),

@@ -18,6 +18,7 @@ from prismaquant.pact_campaign_io import write
 from prismaquant.pact_campaign_probe import measure_b2
 from prismaquant.pact_campaign_wire import render_groups, scored_wires
 from prismaquant.pact_stage1b import (EncoderMetric, Folder, allocation_from_prices, fold_alias, is_fold, select)
+from prismaquant.tensor_digests import token_ids_int32_sha256
 
 FMT = "ATGQ1_KA4_M0000"
 ALIAS = fold_alias(FMT, "full")
@@ -29,9 +30,13 @@ def _gen(seed):
     return torch.Generator().manual_seed(seed)
 
 
-def _pool(root, seed=3):
+ENCODER_ROWS = torch.arange(2 * T).reshape(2, T)
+CAL_ID = token_ids_int32_sha256([ENCODER_ROWS])  # An entry encoded on the encoder draw carries its token digest.
+
+
+def _pool(root, seed=3, cal_id=CAL_ID):
     g = _gen(seed)
-    key = CacheKey("p", 4, "atgq1_cubic", "src", "cal", "enc", 0.025, 19021, "refit_p2", "ieee_fp32", quant_format="atgq1")
+    key = CacheKey("p", 4, "atgq1_cubic", "src", cal_id, "enc", 0.025, 19021, "refit_p2", "ieee_fp32", quant_format="atgq1")
     tensors = {"ext.trellis": torch.randint(-2**15, 2**15, (K // 16, N // 16, 64), dtype=torch.int16, generator=g),
                "atgq1": torch.tensor(atgq_spec.MARKER, dtype=torch.int32),
                "su": (0.01 * (1 + torch.rand(K, generator=g))).half(), "sv": (1 + torch.rand(N, generator=g)).half()}
@@ -53,7 +58,7 @@ def _capture(root, *, count=64, fisher=True, encoder_rows=None, fit_rows=None, m
                                          count=count, max_abs=float(x.abs().max()))
     record = dict(path=str(entry.relative_to(root)), sha256=file_sha256hex(entry))
     manifest = write(root, "capture_manifest.json", json.dumps(dict(entries={"model.p": record})).encode())
-    encoder = encoder_rows if encoder_rows is not None else torch.arange(2 * T).reshape(2, T)
+    encoder = encoder_rows if encoder_rows is not None else ENCODER_ROWS
     fit = fit_rows if fit_rows is not None else 1000 + torch.arange(S * T).reshape(S, T)
     enc_ref = write(root, "encoder_ids.safetensors", save({"input_ids": encoder}))
     fit_ref = write(root, "fit_ids.safetensors", save({"input_ids": fit}))
@@ -175,6 +180,17 @@ def test_a_losing_or_tied_fold_keeps_the_encoder_key(tmp_path, fold_b2):
     assert allocation_from_prices({"p": FMT}, {"p": cells})["p"]["cache_key"] == asdict(key)
     with pytest.raises(ValueError, match="measured minimum"):  # A row that prices the higher render is refused.
         allocation_from_prices({"p": FMT}, {"p": {FMT: dict(row, b2=fold_b2 + 1)}})
+
+
+def test_an_entry_of_another_draw_and_a_keyless_trellis_row_are_refused(tmp_path):
+    key, tensors, weight, w_hat, catalog = _pool(tmp_path / "pool", cal_id="another-draw")
+    spec, fit = _capture(tmp_path / "capture")
+    folder = Folder(tmp_path / "pool", EncoderMetric(tmp_path / "capture", spec, UNIT, fit), "full")
+    with pytest.raises(ValueError, match="not of the encoder draw"):
+        folder("p", FMT, weight, key, tensors, w_hat)
+    with pytest.raises(ValueError, match="names no pool entry"):
+        allocation_from_prices({"p": FMT}, {"p": {FMT: dict(b2=1.0)}})
+    assert allocation_from_prices({"p": "BF16"}, {"p": {"BF16": dict(b2=0.0)}}) == {"p": dict(format="BF16")}
 
 
 def test_a_fold_alias_needs_a_folder(tmp_path):

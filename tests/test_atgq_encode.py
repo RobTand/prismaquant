@@ -11,6 +11,7 @@ import torch
 
 from prismaquant import atgq_encode, atgq_spec
 from prismaquant.exl3_cache import Exl3Cache
+from prismaquant.tensor_digests import token_ids_int32_sha256
 from prismaquant.exl3_pool import CacheKey
 from prismaquant.on_policy_verify import TraceDisjointnessError
 from prismaquant.pact_campaign_wire import scored_wires
@@ -79,7 +80,7 @@ def _inputs(seed):
     return weights, grams
 
 
-IDENTITY = dict(source_id="src", cal_id="cal", encoder_version="pqx_ext-encode-v1")
+IDENTITY = dict(source_id="src", encoder_version="pqx_ext-encode-v1")
 
 
 def test_encoder_rows_are_disjoint_and_one_pool_identity_spans_every_rate():
@@ -94,7 +95,8 @@ def test_encoder_rows_are_disjoint_and_one_pool_identity_spans_every_rate():
     assert sorted(pool) == sorted((u, atgq_spec.format_atgq_name(r)) for u in weights for r in (2, 4.5, 6.5))
     identity = {(k.source_id, k.cal_id, k.exl3_version, k.sigma_reg, k.seed, k.out_scales_mode, k.precision,
                  k.codebook, k.quant_format, k.scale_fit) for k, _ in pool.values()}
-    assert identity == {("src", "cal", "pqx_ext-encode-v1", 0.025, 19021, "refit_p2", "ieee_fp32", "atgq1_cubic",
+    cal_id = token_ids_int32_sha256([encode_rows])  # The encoder draw, by its token rows.
+    assert identity == {("src", cal_id, "pqx_ext-encode-v1", 0.025, 19021, "refit_p2", "ieee_fp32", "atgq1_cubic",
                          "atgq1", "encoder")}
     assert len({k.path for k, _ in pool.values()}) == len(pool)
 
