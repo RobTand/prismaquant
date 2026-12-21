@@ -152,3 +152,18 @@ def test_render_matches_the_reference_fixture_bit_for_bit(key):
     w = atgq_spec.render_atgq1(trellis, su, sv, rate)
     assert w.shape == (32, 16) and w.t().contiguous().numpy().tobytes() == oracle["weight_fp32"].tobytes()
     assert atgq_spec.render_atgq1(trellis, su.bfloat16(), sv.bfloat16(), rate).dtype == torch.float32
+
+
+def test_stage1_binds_no_static_quantizer_for_an_atgq1_menu_and_refuses_a_bad_name():
+    """P1-01: the Stage 1 quantizer binding resolves every ATGQ1 rate through its family hook."""
+    from prismaquant.joint_served_activation import static_activation_contract_for
+    from prismaquant.pact_campaign_probe import stage1_quantizers
+
+    menu = {"l0.q_proj": {atgq_spec.format_atgq_name(r) for r in atgq_spec.RATES}, "l0.o_proj": {"ATGQ1_KA4_M0000"}}
+    static, quantizers = stage1_quantizers(menu, {"l0.q_proj": "dense", "l0.o_proj": "dense"})
+    assert set(quantizers) == set(menu) and static == {"l0.q_proj": set(), "l0.o_proj": set()}
+    assert all(static_activation_contract_for(f) is None for f in menu["l0.q_proj"])
+    with pytest.raises(ValueError, match="ATGQ1"):
+        static_activation_contract_for("ATGQ1_KA7_MAAAA")
+    with pytest.raises(ValueError):
+        stage1_quantizers({"l0.q_proj": {"ATGQ1_KA9_M0000"}}, {"l0.q_proj": "dense"})

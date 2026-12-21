@@ -417,6 +417,18 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
     return result | stopped, dict(seen)
 
 
+def stage1_quantizers(block_menus, structures):
+    """``(static formats, quantizer)`` of each Stage 1 block: only a format with a static activation contract binds.
+
+    Every candidate name is resolved through its family, so an unknown or malformed name fails here."""
+    from .joint_served_activation import bind_joint_served_quantizer, static_activation_contract_for
+
+    static = {name: {fmt for fmt in menu if static_activation_contract_for(fmt, structure=structures[name])}
+              for name, menu in block_menus.items()}
+    return static, {name: bind_joint_served_quantizer({name: fmts}, context="PACT Stage 1 B2",
+                                                      structure_by_qname=structures) for name, fmts in static.items()}
+
+
 def campaign_capture_guard(device):
     """Split CPU cgroup and CUDA device envelopes for capture stages."""
     import math
@@ -1038,7 +1050,6 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None):
     from .hardware_tiers import capability, planes, scratch_tiers
     from .pact_campaign_io import campaign_json
     from .pact_campaign_io import stage1_sequence_batch
-    from .joint_served_activation import bind_joint_served_quantizer, static_activation_contract_for
     from importlib.util import find_spec
     from .memory_management import release_streamed_anchor_allocator_cache, reserve_allocation
     from .pact_campaign_wire import campaign_rosters, render_groups, scored_wires, stage1_wire_catalog
@@ -1085,10 +1096,7 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None):
     member_structures = {m: structures[b["module"]] for _, b, members, _ in rosters if b["module"] not in fixed
                          for m in members}
     rank_k = {m: plan["rank_shapes"][m][-1] for m in member_structures} if plan.get("tensor_parallel", 1) > 1 else None
-    static = {name: {fmt for fmt in menu if static_activation_contract_for(fmt, structure=structures[name])}
-              for name, menu in block_menus.items()}
-    quantizers = {name: bind_joint_served_quantizer({name: fmts}, context="PACT Stage 1 B2", structure_by_qname=structures)
-                  for name, fmts in static.items()}
+    static, quantizers = stage1_quantizers(block_menus, structures)
     fit, fit_mask = stage1_fit_draw(spec, base, device, plan)
     token_scope = stage1_token_scope(spec, fit_mask is not None)
     _check_hout_token_scope(spec, base, token_scope)
