@@ -248,6 +248,98 @@ def test_every_allocation_follows_the_input_device(monkeypatch):
     assert calls and fold.diagnostics["status"] == "solved" and held["fits"]
 
 
+def test_lone_positive_diagonal_column_keeps_full_newton_step_while_null_block_stays_regularized():
+    """Audit B §1.7: lone S_ii > 0 columns are not null blocks and must not be damped, while true null blocks are."""
+    from prismaquant.pact_scale_projection import _gauged_solve
+
+    eps = torch.finfo(F64).eps
+    # Block 0: lone positive-diagonal column (S_00 = 4.0, no null vector).
+    # Block 1: genuine 3x3 gauge null block (S_1 @ 1 = 0).
+    null_block = torch.tensor(
+        [[2.0, -1.0, -1.0], [-1.0, 2.0, -1.0], [-1.0, -1.0, 2.0]], dtype=F64
+    )
+    s_k = torch.block_diag(torch.tensor([[4.0]], dtype=F64), null_block)
+    rhs = torch.tensor([1.2, 0.3, -0.9, 0.6], dtype=F64)  # null block rhs sums to 0
+    d_ref = s_k.diagonal().clone()
+
+    beta, status = _gauged_solve(s_k.clone(), rhs, d_ref, eps)
+    # Lone column keeps full Newton step -1.2 / 4.0 = -0.3 (NOT halved to -0.15).
+    assert float(beta[0]) == pytest.approx(-0.3, rel=1e-12, abs=1e-14)
+    # Genuine gauge null block stays gauge-fixed (1^T beta_block == 0) and exact on its range.
+    assert abs(float(beta[1:].sum())) <= 1e-12
+    assert torch.allclose(null_block @ beta[1:], -rhs[1:], rtol=0, atol=1e-12)
+    assert status["components"] == 1 and status["rank"] == 3 and status["jitter"] is False
+
+    # Purely diagonal positive-definite Schur system has zero null blocks and keeps full Newton steps everywhere.
+    diag_s = torch.diag(torch.tensor([2.0, 5.0, 8.0], dtype=F64))
+    diag_rhs = torch.tensor([0.4, -1.5, 2.4], dtype=F64)
+    diag_beta, diag_status = _gauged_solve(diag_s.clone(), diag_rhs, diag_s.diagonal().clone(), eps)
+    assert torch.allclose(diag_beta, -diag_rhs / diag_s.diagonal(), rtol=0, atol=1e-13)
+    assert diag_status["components"] == 0 and diag_status["rank"] == 3 and diag_status["jitter"] is False
+
+
+def test_weakly_coupled_path_laplacian_keeps_single_gauge_and_exact_newton_step():
+    """Weakly coupled 4-column path Laplacian [1, 2^-22, 1] under FP32 eps stays 1 gauge (rank 3), never split."""
+    from prismaquant.pact_scale_projection import _coupled_components, _gauged_solve
+
+    eps_f32 = torch.finfo(torch.float32).eps
+    w_mid = 2.0 ** -22
+    chain = torch.tensor(
+        [
+            [1.0, -1.0, 0.0, 0.0],
+            [-1.0, 1.0 + w_mid, -w_mid, 0.0],
+            [0.0, -w_mid, 1.0 + w_mid, -1.0],
+            [0.0, 0.0, -1.0, 1.0],
+        ],
+        dtype=F64,
+    )
+    d_ref = 2.0 * chain.diagonal()
+    # Relative-displacement vector across the weak bridge (orthogonal to 1): exact Newton step must recover v.
+    v = torch.tensor([1.0, 1.0, -1.0, -1.0], dtype=F64)
+    rhs = -(chain @ v)
+
+    beta, status = _gauged_solve(chain.clone(), rhs, d_ref, eps_f32)
+    assert status["components"] == 1 and status["rank"] == 3 and status["jitter"] is False
+    assert abs(float(beta.sum())) <= 1e-12
+    assert torch.allclose(beta, v, rtol=1e-7, atol=1e-7)
+    assert torch.allclose(chain @ beta, -rhs, rtol=0, atol=1e-12)
+
+    # Combine the 4-column weakly-coupled chain with a genuinely disconnected 2x2 null block: 2 components, rank 4.
+    pair = torch.tensor([[3.0, -3.0], [-3.0, 3.0]], dtype=F64)
+    combo = torch.block_diag(chain, pair)
+    combo_ref = 2.0 * combo.diagonal()
+    v_combo = torch.tensor([1.0, 1.0, -1.0, -1.0, 0.5, -0.5], dtype=F64)
+    rhs_combo = -(combo @ v_combo)
+    beta_combo, status_combo = _gauged_solve(combo.clone(), rhs_combo, combo_ref, eps_f32)
+    assert status_combo["components"] == 2 and status_combo["rank"] == 4 and status_combo["jitter"] is False
+    assert torch.allclose(beta_combo, v_combo, rtol=1e-7, atol=1e-7)
+
+    # Even when an ultra-weak bridge falls below FP64 couple_tol and splits _coupled_components into two halves,
+    # full-row _null_block_mask rejects both halves and merges them into one exact null block.
+    w_ultra = 1e-14
+    ultra = torch.tensor(
+        [
+            [1.0, -1.0, 0.0, 0.0],
+            [-1.0, 1.0 + w_ultra, -w_ultra, 0.0],
+            [0.0, -w_ultra, 1.0 + w_ultra, -1.0],
+            [0.0, 0.0, -1.0, 1.0],
+        ],
+        dtype=F64,
+    )
+    d_ultra = torch.full((4,), 1e4, dtype=F64)
+    couple_tol = 4 * torch.finfo(F64).eps
+    lab = _coupled_components(
+        ultra.abs() > couple_tol * (d_ultra[:, None] * d_ultra[None, :]).sqrt(),
+        torch.ones(4, dtype=torch.bool),
+    )
+    assert len(lab.unique()) == 2
+    beta_u, status_u = _gauged_solve(ultra.clone(), -(ultra @ v), d_ultra, torch.finfo(F64).eps)
+    assert status_u["components"] == 1 and status_u["rank"] == 3 and status_u["jitter"] is False
+    assert torch.allclose(beta_u, v, rtol=1e-1, atol=1e-1)
+    assert torch.allclose(ultra @ beta_u, ultra @ v, rtol=0, atol=1e-14)
+
+
+
 def test_stored_fold_is_invariant_to_the_multiplicative_gauge():
     from dataclasses import replace
     from prismaquant.pact_scale_projection import stored_fold

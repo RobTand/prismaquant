@@ -87,13 +87,30 @@ def _coupled_components(coupling, live_cols):
         labels = new
 
 
-def _gauged_solve(s_k, s, d_ref, eps):
-    """Solve ``S_K beta = -s`` on its live columns with one rank-one gauge term per connected component.
+def _null_block_mask(sub, ref, basis, sizes, null_tol):
+    """True for each candidate column block ``c`` in ``basis`` that is a genuine gauge null block (``S 1_c = 0``).
+
+    Checks ALL rows of ``sub @ basis`` (not only rows inside the candidate block), so any cross-block coupling
+    yields an O(1) relative residual on the outside row and disqualifies a split half from acting as its own gauge.
+    """
+    import torch
+
+    row_sum = (sub @ basis).abs()
+    row_abs = sub.abs() @ basis
+    bound = null_tol * torch.maximum(row_abs, ref[:, None] * basis)
+    return (sizes > 1) & (row_sum <= bound).all(0)
+
+
+def _gauged_solve(s_k, s, d_ref, eps, *, dim_scale=None):
+    """Solve ``S_K beta = -s`` on its live columns with one rank-one gauge term per true gauge null block.
 
     Tolerances scale with the curvature ``D_ii`` before elimination and the GEMM dtype: a column whose Schur diagonal
-    is below ``m eps D_ii`` has no curvature left (a pure gauge, beta = 0), and two columns couple when
-    ``|S_ij| > m eps sqrt(D_ii D_jj)``. Cholesky runs in FP64; a failure retries once with ``eps * m * mean(diag)`` on
-    the live system, then fails closed."""
+    is below ``m eps D_ii`` has no curvature left (a pure gauge, beta = 0). Component adjacency uses FP64 machine
+    precision (``m eps_f64 sqrt(D_ii D_jj)``) so weakly coupled real chains stay connected instead of splitting into
+    spurious sub-blocks, and a component ``c`` is regularized only if it passes the exact full-row null-block check
+    ``S 1_c = 0`` within linear dtype rounding tolerance (never ``sqrt(eps)``); components that fail individually are
+    merged and tested together as one block. Cholesky runs in FP64; a failure retries once with
+    ``eps * m * mean(diag)`` on the live system, then fails closed."""
     import torch
 
     tol = len(s) * eps
@@ -108,20 +125,32 @@ def _gauged_solve(s_k, s, d_ref, eps):
     sub = (sub + sub.T) / 2
     rhs, ref = s[idx], d_ref[idx]
     sub_diag = sub.diagonal().clone()
-    lab = _coupled_components(sub.abs() > tol * (ref[:, None] * ref[None, :]).sqrt(),
+    couple_tol = len(idx) * torch.finfo(sub.dtype).eps
+    lab = _coupled_components(sub.abs() > couple_tol * (ref[:, None] * ref[None, :]).sqrt(),
                       torch.ones(len(idx), dtype=torch.bool, device=sub.device))
     groups = lab.unique()
-    if len(groups) == len(idx):
-        gauged = sub.clone()
-        gauged.diagonal().add_(sub_diag)
+    onehot = (lab[:, None] == groups[None, :]).to(sub.dtype)
+    sizes = onehot.sum(0)
+    scale_dim = len(idx) if dim_scale is None else max(int(dim_scale), len(idx))
+    null_tol = min(0.01, 16.0 * scale_dim * eps)
+    is_null = _null_block_mask(sub, ref, onehot, sizes, null_tol)
+    null_basis = onehot[:, is_null]
+    failed = ~is_null
+    if bool(failed.any()):
+        merged = onehot[:, failed].sum(1, keepdim=True)
+        merged_size = merged.sum(0)
+        if bool(_null_block_mask(sub, ref, merged, merged_size, null_tol).item()):
+            null_basis = torch.cat((null_basis, merged), dim=1)
+    n_null = int(null_basis.shape[1])
+    if n_null:
+        null_sizes = null_basis.sum(0)
+        trace = (null_basis * sub_diag[:, None]).sum(0)
+        scaled = null_basis * (trace / null_sizes ** 2)
+        gauged = sub.addmm(scaled, null_basis.T)
+        del scaled
     else:
-        onehot = (lab[:, None] == groups[None, :]).to(sub.dtype)
-        trace = (onehot * sub_diag[:, None]).sum(0)
-        sizes = onehot.sum(0)
-        scaled = onehot * (trace / sizes ** 2)
-        gauged = sub.addmm(scaled, onehot.T)
-        del onehot, scaled
-    del sub
+        gauged = sub.clone()
+    del onehot, null_basis, sub
     factor, info = torch.linalg.cholesky_ex(gauged)
     if int(info):
         status["jitter"] = True
@@ -133,7 +162,7 @@ def _gauged_solve(s_k, s, d_ref, eps):
     _check_projection(bool(torch.isfinite(solved).all()), "nonfinite Schur solve")
     beta[idx] = solved
     pivots = factor.diagonal().square()
-    status.update(rank=len(idx) - len(groups), components=len(groups),
+    status.update(rank=len(idx) - n_null, components=n_null,
                   cond_pivot_ratio=float(pivots.max() / pivots.min()))
     return beta, status
 
@@ -188,7 +217,7 @@ def project_scales(weight, w_hat, hess, h, *, sigma="full", gemm_dtype=None):
         d_ref = d.diagonal()[cols].clone()
         s_k = (d if bool(cols.all()) else d[cols][:, cols]) - c.T @ (inv_a[:, None] * c)
         del d
-        b, status = _gauged_solve(s_k, s, d_ref, eps)
+        b, status = _gauged_solve(s_k, s, d_ref, eps, dim_scale=max(n, k))
         del s_k
         beta[cols] = b
         alpha[rows] = -inv_a * (r_a[rows] + c @ b)
