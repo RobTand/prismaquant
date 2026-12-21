@@ -3,6 +3,7 @@ from collections import defaultdict
 from functools import cache
 from typing import NamedTuple
 
+from .atgq_spec import QUANT_FORMAT as ATGQ_FORMAT, atgq_linear_bytes
 from .exl3_spec import MAX_SAFETENSORS_HEADER_BYTES, ExtendedEncodeDescriptor, trellis_linear_bytes
 from .memory_management import reserve_allocation
 from .pact_campaign_io import wire_roles
@@ -39,12 +40,19 @@ def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack
         parts = wire_roles(record)
         if "cache_key" in record:
             key = record["cache_key"]
-            fields = ("rate", "quant_format", "period16_mask", "rotation", "scale_dtype")
-            desc = ExtendedEncodeDescriptor.from_params(**{k: key[k] for k in fields if k in key})
-            layout = trellis_linear_bytes(*reversed(w.shape), desc.tile_words, has_bias=True)
-            # One prefetched entry, the current load and its byte copies. Hadamard uses two FP32 tiles.
+            if key.get("quant_format") == ATGQ_FORMAT:
+                layout = atgq_linear_bytes(*reversed(w.shape), key["rate"], has_bias=True)
+                # The FP32 reference render holds int64 windows, hashes and byte sums (4 x 8 bytes per weight),
+                # the FP16 codewords and their layout copy (2 x 2) and the FP32 product and transpose (2 x 4).
+                workspace = 44 * layout.in_pad * layout.out_pad
+            else:
+                fields = ("rate", "quant_format", "period16_mask", "rotation", "scale_dtype")
+                desc = ExtendedEncodeDescriptor.from_params(**{k: key[k] for k in fields if k in key})
+                layout = trellis_linear_bytes(*reversed(w.shape), desc.tile_words, has_bias=True)
+                workspace = 10 * layout.in_pad * layout.out_pad  # Hadamard uses two FP32 tiles.
+            # One prefetched entry, the current load and its byte copies.
             host = max(host, 4 * record.get("size", layout.disk_bytes + 8 + MAX_SAFETENSORS_HEADER_BYTES))
-            decode = max(decode, layout.resident_bytes + 10 * layout.in_pad * layout.out_pad)
+            decode = max(decode, layout.resident_bytes + workspace)
             parts = ()
         wires += sum(part["blob_bytes"] for part in parts)
         for part in parts:
@@ -80,7 +88,9 @@ def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack
     else:
         decode += host + sigma_bytes
         host = 0
-    return Stage1Space(sum(w.nbytes for w in weights.values()), host, decode, score)
+    # A trellis render is the FP32 decode (dW is scored in FP32), whatever the source dtype.
+    renders = sum(4 * w.numel() if "cache_key" in records[name] else w.nbytes for name, w in weights.items())
+    return Stage1Space(renders, host, decode, score)
 
 
 def stage1_waves(spaces, guard, *, single=False):

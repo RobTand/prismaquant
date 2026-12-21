@@ -1,7 +1,7 @@
 """ATGQ1 encode adapter, pool keys and Stage 1 wire reads (T-ENC-1).
 
 The backend is a stand-in with the frozen ``pqx_ext.encode`` ABI: its search returns the windows of a seeded random
-stream (a consistent ring at every rate) and its packer is an independent port of the WS0 bit writer. The adapter's
+stream (a consistent ring at every rate) and its packer is an independent port of the reference bit writer. The adapter's
 tile order is therefore checked against the spec decoder, not against itself."""
 from dataclasses import asdict, replace
 
@@ -14,6 +14,7 @@ from prismaquant.exl3_cache import Exl3Cache
 from prismaquant.exl3_pool import CacheKey
 from prismaquant.on_policy_verify import TraceDisjointnessError
 from prismaquant.pact_campaign_wire import scored_wires
+from prismaquant.pact_campaign_workspace import stage1_space
 
 
 def _pack(windows, k2):
@@ -140,7 +141,10 @@ def test_stage1_reads_and_renders_an_atgq1_pool_entry(tmp_path):
     pin = cache.get(key)
     fmt = atgq_spec.format_atgq_name(4)
     catalog = {fmt: {"a": dict(cache_key=asdict(key), file=key.path, size=pin["size"])}}
+    space = stage1_space({"a": weights["a"].bfloat16()}, catalog[fmt], cuda=True, sigma_bytes=0, graph_bytes=0)
     renders, cells = scored_wires({"a": weights["a"]}, [fmt], tmp_path, catalog, {}, {})
+    assert space.renders == renders["a", fmt].nbytes == 4 * 32 * 48
+    assert space.decode >= 44 * 32 * 48 + atgq_spec.atgq_linear_bytes(48, 32, 4, has_bias=True).resident_bytes
     t = encoded.tensors
     expected = atgq_spec.render_atgq1(t["ext.trellis"], t["su"], t["sv"], 4)
     assert renders["a", fmt].dtype == torch.float32 and torch.equal(renders["a", fmt], expected)

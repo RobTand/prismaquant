@@ -119,8 +119,9 @@ def stage_prices(root):
     weight = torch.ones(257, 129, dtype=torch.bfloat16)
     weights = {k.unit: weight}
     space = stage1_space(weights, catalog[K2], cuda=True, sigma_bytes=0, graph_bytes=1)
-    assert space.renders == weight.nbytes and space.decode >= 256 * 384 * 2 and space.host >= size
+    assert space.renders == 4 * weight.numel() and space.decode >= 256 * 384 * 2 and space.host >= size
     renders, cells = scored_wires(weights, [K2], path, catalog, {}, {}, exl3_backend=Decoder(2))
+    assert renders[k.unit, K2].dtype == torch.float32 and renders[k.unit, K2].nbytes == space.renders
     assert cells[k.unit][K2] == dict(shape=[257, 129], wire_sha256=None, cache_path=k.path, cache_size=size)
     assert torch.equal(renders[k.unit, K2], expected())
     with patch.object(os, "pread", wraps=os.pread) as reads:
