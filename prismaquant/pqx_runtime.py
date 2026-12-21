@@ -7,9 +7,9 @@ contract whose canonical digest, schema or dispatch scope differs from the pin.
 
 from .digests import DIRECT_ASCII_LAX
 
-PIN = dict(package="vllm_pqx", commit="bf685bd21cd71b6c8b67edaa0893fdcfa6aace60",
+PIN = dict(package="vllm_pqx", commit="f0902fb9bd8ed88d146625c04d3b44f451e8672b",
            schema="vllm_pqx.utq1_runtime_contract.v1",
-           contract_sha256="dfee9be7d8292dbbaae87482868a84a907f7a7e52fcc9caa415ca69eaaf2b754")
+           contract_sha256="a103142db7a83b75d021cb6b4b6188897f576c28dcba32606f60074461b30d68")
 GATE_SCOPE, ROUTE_CENSUS_API = "bind_time_static_route_census", "vllm_pqx.ops.utq1_route_census"
 
 
@@ -59,6 +59,10 @@ def legacy_rescale_bytes(k_pad):
 
 def moe_table_bytes(local_experts, roles, global_experts):
     return contract().utq1_moe_table_bytes(local_experts, roles, global_experts)
+
+
+def native_fp_moe_table_bytes(local_bucket_b_experts, global_experts):
+    return contract().native_fp_moe_table_bytes(local_bucket_b_experts, global_experts)
 
 
 def moe_slab_bytes(plane_sizes):

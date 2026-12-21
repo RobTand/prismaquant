@@ -375,6 +375,12 @@ def get_format(name: str, *, structure: str | None = None) -> FormatSpec:
             spec = family_hook(family, "synthesize_format")(canonical, structure=structure)
             if spec is not None:
                 return spec
+        if canonical == "FP8_E4M3_BLOCK":
+            from .pqx_native_encode import synthesize_pqx_native_format
+
+            spec = synthesize_pqx_native_format(canonical)
+            if spec is not None:
+                return spec
         from .stock_formats import _refuse_unknown_format
         _refuse_unknown_format(name, canonical)
     return REGISTRY[canonical]

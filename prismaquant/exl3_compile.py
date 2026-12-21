@@ -1396,6 +1396,26 @@ def compile_pqx_checkpoint(source_dir, pool, allocation, output_dir, *, private,
         with safe_open(str(source_dir / owner_file[key]), framework="pt") as handle:
             return handle.get_tensor(key)
 
+    # Pre-compute shared weight_global_scale for gated homogeneous NVFP4 MoE experts (P1-3 deterministic Bucket B).
+    from .exl3_spec import resolve_moe_expert_role
+    from .pqx_native_encode import compute_nvfp4_global_scale
+
+    nvfp4_moe_pairs: dict[tuple[str, int], dict[str, str]] = {}
+    for leaf, entry in allocation.items():
+        if entry.get("format") == "NVFP4" and (role := resolve_moe_expert_role(leaf)) is not None:
+            layer_name, expert_id, proj = role
+            if proj in ("gate", "up"):
+                nvfp4_moe_pairs.setdefault((layer_name, expert_id), {})[proj] = leaf
+    shared_nvfp4_gs: dict[str, float] = {}
+    for pair in nvfp4_moe_pairs.values():
+        if "gate" in pair and "up" in pair:
+            w_g = source(f"{pair['gate']}.weight")
+            w_u = source(f"{pair['up']}.weight")
+            max_abs = max(float(w_g.abs().max().item()), float(w_u.abs().max().item()))
+            gs = compute_nvfp4_global_scale(max_abs)
+            shared_nvfp4_gs[pair["gate"]] = gs
+            shared_nvfp4_gs[pair["up"]] = gs
+
     reader, leaves, consumed = Exl3Reader(pool), {}, set()
     for leaf, entry in sorted(allocation.items()):
         weight_key = f"{leaf}.weight"
@@ -1407,14 +1427,20 @@ def compile_pqx_checkpoint(source_dir, pool, allocation, output_dir, *, private,
         consumed |= {weight_key} | ({f"{leaf}.bias"} if bias else set())
         fmt = entry["format"]
         if fmt == "BF16":
-            tensors = {"weight": source(weight_key)} | bias
-            leaves[leaf] = PqxLeaf(dict(quant_format="bf16"), tensors, {k: plane_sha256(t) for k, t in tensors.items()},
-                                   params)
+            # P1-7: always canonically encode as bfloat16 (never label FP16/F32 source tensors as bf16).
+            desc, tensors, pins = encode_native_pqx_leaf("BF16", source(weight_key), bias=bias.get("bias"))
+            leaves[leaf] = PqxLeaf(desc, tensors, pins, params)
             continue
         if fmt in NATIVE_LEAF_FORMATS:
             if "cache_key" in entry:
                 raise ValueError(f"{leaf}: native leaf {fmt} takes no pool cache_key")
-            desc, tensors, pins = encode_native_pqx_leaf(fmt, source(weight_key), bias=bias.get("bias"))
+            desc, tensors, pins = encode_native_pqx_leaf(
+                fmt,
+                source(weight_key),
+                bias=bias.get("bias"),
+                weight_global_scale=shared_nvfp4_gs.get(leaf),
+                input_global_scale=entry.get("input_global_scale"),
+            )
             leaves[leaf] = PqxLeaf(desc, tensors, pins, params)
             continue
         if "cache_key" not in entry:

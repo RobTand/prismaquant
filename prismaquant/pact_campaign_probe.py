@@ -375,7 +375,8 @@ def weight_delta_fields(formats):
 
 def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozenset(), *,
                structures=None, windows, early_stop_bounds=None, rank_k=None, profile=None, batch=1,
-               unscored=frozenset(), sequence_rows=None, decode_always_a16=False, completion_mask=None):
+               unscored=frozenset(), sequence_rows=None, decode_always_a16=False, completion_mask=None,
+               execution_routes=None):
     """Accumulate half the squared joint W+A+WA projection per sequence and probe over tap ``windows``.
 
     Each window is one fit sequence, in ``fit_ids`` order. ``sequence_rows`` (a ``pact_b2_rows.B2Rows``) also keeps the
@@ -406,7 +407,13 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
         groups = {}
         upgrades = {}
         for fmt in dict.fromkeys(menu):
-            spec = spec_for(base_format(fmt), structure=structures[name] if structures is not None else None)
+            base_fmt = base_format(fmt)
+            route = execution_routes.get(base_fmt) if execution_routes else None
+            if route is not None:
+                from .pqx_native_encode import synthesize_pqx_native_format
+                spec = synthesize_pqx_native_format(base_fmt, execution_route=route)
+            else:
+                spec = spec_for(base_fmt, structure=structures[name] if structures is not None else None)
             maximum = (_activation_max_abs_lookup(format_activation_maxima(maxima, spec), name)
                        if spec.static_activation_contract else None)
             key = (spec.activation_contract or spec.activation_quantize_dequantize, spec.act_bits,
@@ -616,13 +623,21 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
     return result | stopped, dict(seen)
 
 
-def stage1_quantizers(block_menus, structures):
+def stage1_quantizers(block_menus, structures, *, execution_routes=None):
     """``(static formats, quantizer)`` of each Stage 1 block: only a format with a static activation contract binds.
 
-    Every candidate name is resolved through its family, so an unknown or malformed name fails here."""
+    Every candidate name is resolved through its family, so an unknown or malformed name fails here.
+    When ``execution_routes`` maps PQX native formats to their selected execution route (e.g., W4A16/W8A16
+    ``native_gemv`` / ``dequant_blas`` vs ``hw_fp4`` / ``hw_fp8``), activation contracts bind to that route (P1-13)."""
     from .joint_served_activation import bind_joint_served_quantizer, static_activation_contract_for
+    from .pqx_native_encode import synthesize_pqx_native_format
 
-    static = {name: {fmt for fmt in menu if static_activation_contract_for(fmt, structure=structures[name])}
+    def _static_contract(fmt, structure):
+        if execution_routes and fmt in execution_routes:
+            return synthesize_pqx_native_format(fmt, execution_route=execution_routes[fmt]).static_activation_contract
+        return static_activation_contract_for(fmt, structure=structure)
+
+    static = {name: {fmt for fmt in menu if _static_contract(fmt, structures[name])}
               for name, menu in block_menus.items()}
     return static, {name: bind_joint_served_quantizer({name: fmts}, context="PACT Stage 1 B2",
                                                       structure_by_qname=structures) for name, fmts in static.items()}

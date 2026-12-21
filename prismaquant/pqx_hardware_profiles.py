@@ -1,6 +1,7 @@
 """Hardware-aware PACT v2 target profiles for universal mixed-format ``pqx-1.0`` planning.
 
-Models all 6 deployment hardware classes without hardcoded hostnames, respecting:
+Models 7 deployment hardware profiles across 6 silicon architectures (Blackwell UMA & discrete,
+Ampere, Ada, RDNA 4, RDNA 3.5, Apple Metal) without hardcoded hostnames, respecting:
 - Memory topology (UMA vs discrete VRAM + separate host RAM: host spill is forbidden on UMA),
 - Real memory bandwidth (GB/s) and compute throughput (TFLOPS) for FP16/BF16, FP8, and FP4,
 - Native hardware tensor-core prefill dispatch vs zero-spill W4A16/W8A16 fused GEMV decode and
@@ -60,7 +61,25 @@ _PROFILES = (
         hw_fp8_m_threshold=32,
         hw_fp4_m_threshold=64,
         recommended_native_formats=("NVFP4", "MXFP4", "FP8_E4M3", "FP8_E4M3_BLOCK", "MXFP8_E4M3", "BF16"),
-        aliases=("sm_121a", "sm_121", "sm_120", "spark", "dgx_spark", "blackwell"),
+        aliases=("sm_121a", "sm_121", "spark", "dgx_spark", "blackwell_uma"),
+    ),
+    PqxHardwareProfile(
+        name="blackwell_sm120",
+        arch="sm_120",
+        backend="cuda",
+        label="NVIDIA Blackwell Discrete (sm_120 Discrete VRAM)",
+        is_uma=False,
+        memory_bandwidth_gb_s=1792.0,
+        fp16_tflops=419.0,
+        fp8_tflops=838.0,
+        fp4_tflops=1676.0,
+        has_hw_fp4=True,
+        has_hw_fp8=True,
+        decode_m_threshold=8,
+        hw_fp8_m_threshold=32,
+        hw_fp4_m_threshold=64,
+        recommended_native_formats=("NVFP4", "MXFP4", "FP8_E4M3", "FP8_E4M3_BLOCK", "MXFP8_E4M3", "BF16"),
+        aliases=("sm_120", "rtx5090", "rtx5080", "blackwell_discrete"),
     ),
     PqxHardwareProfile(
         name="rtx3080_sm86",
@@ -192,14 +211,13 @@ def pqx_dispatch_regime(target: str | PqxHardwareProfile, fmt: str, batch_tokens
         if p.has_hw_fp4 and batch_tokens >= p.hw_fp4_m_threshold:
             return "hw_fp4"
         return "dequant_blas"
-    if fmt in ("FP8_E4M3", "FP8_E4M3_BLOCK"):
+    if fmt == "FP8_E4M3":
         if p.has_hw_fp8 and batch_tokens >= p.hw_fp8_m_threshold:
             return "hw_fp8"
         return "dequant_blas"
-    if fmt == "MXFP8_E4M3":
-        # Blackwell sm_100+/sm_120+ has native MXFP8 tensor cores; Ada/RDNA4 use dequant_blas.
-        if p.has_hw_fp4 and p.has_hw_fp8 and batch_tokens >= p.hw_fp8_m_threshold:
-            return "hw_fp8"
+    if fmt in ("FP8_E4M3_BLOCK", "MXFP8_E4M3"):
+        # P1-1: WS-16 native_fp hw_fp8_gemm_into supports fp8_e4m3_channel only;
+        # block-128 FP8 and MXFP8 route prefill to W8A16 dequant_blas.
         return "dequant_blas"
     return "dequant_blas"
 

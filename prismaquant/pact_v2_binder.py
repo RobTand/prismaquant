@@ -239,6 +239,7 @@ def pqx_cohorts(units, gated, *, compat_profile=EXL3_COMPAT_STRICT, must_underst
     A ``fused`` group of dense units (stacked QKV or gate/up) is one block whose options are whole member tuples."""
     coverage.require(isinstance(units, Mapping) and units and type(gated) is bool, "invalid EXL3 units or gating")
     mixed_ok, split_ok = exl3_spec.resolve_cohort_capabilities(compat_profile, must_understand)
+    per_expert_ok = mixed_ok or ("native_fp8_fp4" in frozenset(must_understand))
     stacked = {m: tuple(members) for members in fused for m in members}
     coverage.require(len(stacked) == sum(map(len, fused)) and all(len(g) > 1 for g in fused)
                      and all(units.get(m, {}).get("structure") == "dense" for m in stacked), "invalid fused EXL3 group")
@@ -256,7 +257,7 @@ def pqx_cohorts(units, gated, *, compat_profile=EXL3_COMPAT_STRICT, must_underst
         if role is not None:
             roles[name] = layer, expert, projection = role
             proj_key = "up" if gated and not split_ok and projection == "gate" else projection
-            group = (layer, expert, proj_key) if mixed_ok else (layer, proj_key)
+            group = (layer, expert, proj_key) if per_expert_ok else (layer, proj_key)
         groups[group].append(name)
     coverage.require(len(set(roles.values())) == len(roles), "duplicate EXL3 expert projection")
     for members in fused:  # A fused group keeps its declared physical order, whatever the unit order.
@@ -354,10 +355,115 @@ def _legacy_rescale(assignment, roles, fused, runtime, layouts):
     return extra
 
 
+def _check_native_tp_alignment(fmt, axis, i_l, o_l, name):
+    """P1-15: enforce exact runtime TP shard alignment for native 4/8-bit formats."""
+    if fmt == "FP8_E4M3_BLOCK":
+        width = i_l if axis == "row" else o_l
+        coverage.require(width % exl3_spec.PAD_TO == 0,
+                         f"{name}: FP8_E4M3_BLOCK {axis} TP shard width {width} must be divisible by {exl3_spec.PAD_TO}")
+    elif fmt == "NVFP4" and axis == "row":
+        coverage.require(i_l % 16 == 0, f"{name}: NVFP4 row TP shard width {i_l} must be divisible by 16")
+    elif fmt in ("MXFP4", "MXFP8_E4M3") and axis == "row":
+        coverage.require(i_l % 32 == 0, f"{name}: {fmt} row TP shard width {i_l} must be divisible by 32")
+
+
+def _classify_moe_expert_bucket(role_formats, role_shapes, gated):
+    """Classify one complete routed expert into Bucket A (trellis), Bucket B (NativeFpMoePlan), or Bucket C (general)."""
+    expected_roles = ("gate", "up", "down") if gated else ("up", "down")
+    if set(role_formats) != set(expected_roles):
+        # Ungated checkpoints may label the single up/gate role as "gate" or "up".
+        if not gated and len(role_formats) == 2 and "down" in role_formats:
+            pass
+        else:
+            return None
+    fmts = tuple(role_formats.values())
+    if all(trellis_lane(f) is not None for f in fmts):
+        return "A"
+    if len(set(fmts)) == 1 and fmts[0] in exl3_spec.NATIVE_LEAF_FORMATS:
+        fmt = fmts[0]
+        if gated and fmt == "FP8_E4M3_BLOCK":
+            # P0-1: gated block-FP8 with local intermediate % 128 != 0 routes to Bucket C.
+            inter_local = role_shapes["gate"][1]
+            if inter_local % exl3_spec.PAD_TO != 0:
+                return "C"
+        return "B"
+    return "C"
+
+
+def pqx_moe_cohort_overhead(assignment, units, roles, gated, degree, *, runtime=None,
+                            include_layer_fixed=True, global_experts_by_layer=None):
+    """Exact per-rank MoE execution-plan resident overhead for Bucket A (UTQ1) + Bucket B (NativeFpMoePlan) + Bucket C (0 B).
+
+    Returns ``(marginal_by_rank, fixed_by_rank, layer_buckets)`` where:
+    - ``marginal_by_rank[r]`` sums exact per-expert entries:
+        Bucket A: ``48 * roles_n + 4`` per local UTQ1 expert;
+        Bucket B: ``128`` per local native/BF16 expert (minus ``4`` for gated NVFP4 shared gate_up global scale);
+        Bucket C: ``0`` bytes.
+    - ``fixed_by_rank[r]`` sums per-layer fixed metadata (when ``include_layer_fixed=True``):
+        Bucket A (when E_A > 0): ``8 * E_global`` (+ ``SLAB_ALIGNMENT`` under ``runtime="vllm-pqx"``);
+        Bucket B (when E_B > 0): ``4 * E_global``.
+    - ``layer_buckets`` maps ``(layer, rank)`` -> ``{"A": count, "B": count, "C": count}``.
+    """
+    roles_n = 3 if gated else 2
+    by_expert = defaultdict(dict)
+    shapes_by_expert = defaultdict(dict)
+    owners_by_expert = {}
+    all_experts_by_layer = defaultdict(set)
+    for name, (layer, expert, proj) in roles.items():
+        all_experts_by_layer[layer].add(expert)
+        if name not in assignment:
+            continue
+        unit = units[name]
+        owners = exl3_spec.exl3_owner_ranks(unit, degree, name, require=_exl3_require) or tuple(range(degree))
+        n_ranks = len(owners)
+        axis = unit.get("tp_axis", "replicated")
+        i_l = unit["in_features"] // n_ranks if (n_ranks > 1 and axis == "row") else unit["in_features"]
+        o_l = unit["out_features"] // n_ranks if (n_ranks > 1 and axis == "column") else unit["out_features"]
+        by_expert[layer, expert][proj] = assignment[name]
+        shapes_by_expert[layer, expert][proj] = (i_l, o_l)
+        owners_by_expert[layer, expert] = owners
+
+    marginal = [0] * degree
+    fixed = [0] * degree
+    layer_buckets = defaultdict(lambda: {"A": 0, "B": 0, "C": 0})
+    for (layer, expert), r_fmts in by_expert.items():
+        bucket = _classify_moe_expert_bucket(r_fmts, shapes_by_expert[layer, expert], gated)
+        if bucket is None:
+            continue
+        owners = owners_by_expert[layer, expert]
+        for r in owners:
+            layer_buckets[layer, r][bucket] += 1
+            if bucket == "A":
+                marginal[r] += 48 * roles_n + 4
+            elif bucket == "B":
+                marginal[r] += 128
+                if gated and next(iter(r_fmts.values())) == "NVFP4":
+                    # Compiled gated NVFP4 experts share one 4-byte gate_up global scale (freeing w3's 4 B).
+                    marginal[r] -= 4
+
+    if include_layer_fixed:
+        slab_slack = 0
+        if runtime == PQX_RUNTIME:
+            from . import pqx_runtime
+            slab_slack = pqx_runtime.contract().SLAB_ALIGNMENT
+        for (layer, r), counts in layer_buckets.items():
+            global_e = (global_experts_by_layer[layer] if global_experts_by_layer and layer in global_experts_by_layer
+                        else len(all_experts_by_layer[layer]))
+            if counts["A"] > 0:
+                fixed[r] += 8 * global_e + slab_slack
+            if counts["B"] > 0:
+                fixed[r] += 4 * global_e
+    return tuple(marginal), tuple(fixed), dict(layer_buckets)
+
+
 def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_profile=EXL3_COMPAT_STRICT,
-                            must_understand=(), max_buckets_per_layer=None, runtime=None, fused=()):
+                            must_understand=(), max_buckets_per_layer=None, runtime=None, fused=(),
+                            include_moe_tables=False):
     """Wire and per-rank resident bytes of one assignment. ``runtime="vllm-pqx"`` prices residency from the pinned
-    vllm-pqx contract, including the legacy rescale buffers of each linear module in ``fused`` or alone."""
+    vllm-pqx contract, including the legacy rescale buffers of each linear module in ``fused`` or alone.
+
+    When ``include_moe_tables=True``, adds exact per-rank Bucket A (UTQ1) and Bucket B (NativeFpMoePlan) resident
+    table/map overhead (reconciling to 0 B against ``vllm_pqx.ops.resident_tensors``)."""
     coverage.require(runtime in (None, PQX_RUNTIME), f"unknown PQX runtime {runtime!r}")
     exl3_spec.resolve_cohort_capabilities(compat_profile, must_understand)
     tokens = frozenset(must_understand)
@@ -372,6 +478,9 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
         rate, price = _leaf_price(fmt, unit, name, compat_profile, tokens)
         if name in roles and rate is None:
             coverage.require(fmt in exl3_spec.NATIVE_LEAF_FORMATS, f"{name}: unsupported routed expert format {fmt!r}")
+            # P1-15: runtime PqxMixedMoEMethod refuses expert bias.
+            coverage.require(not unit.get("has_bias", False) and not unit.get("bias_bytes", 0),
+                             f"{name}: routed native/BF16 expert does not support bias")
             if fmt != "BF16":
                 coverage.require("native_fp8_fp4" in tokens,
                                  f"{name}: routed native expert {fmt} requires must_understand token 'native_fp8_fp4'")
@@ -391,7 +500,7 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
         coverage.require(owners is None or len(owners) > 1 or axis == "replicated", f"{name}: a single-owner unit must be replicated")
         ranks = owners or range(degree)
         layout = price(i, o)
-        slab = name in roles and roles[name][0] in slab_layers
+        slab = name in roles and roles[name][0] in slab_layers and trellis_lane(fmt) is not None
         if runtime == PQX_RUNTIME:
             layout = _vllm_pqx_layout(layout, fmt, unit, name, name in roles, slab, i, o)
         elif unit.get("has_bias", False) and "bias_dtype" in unit:
@@ -402,6 +511,8 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
         if (n := len(ranks)) > 1 and axis != "replicated":
             coverage.require((i if axis == "row" else o) % n == 0, f"{name}: uneven EXL3 partition")
             i_l, o_l = i // n if axis == "row" else i, o // n if axis == "column" else o
+            if fmt in exl3_spec.NATIVE_LEAF_FORMATS:
+                _check_native_tp_alignment(fmt, axis, i_l, o_l, name)
             layout = price(i_l, o_l)
             if runtime == PQX_RUNTIME:
                 layout = _vllm_pqx_layout(layout, fmt, unit, name, name in roles, slab, i_l, o_l)
@@ -412,9 +523,25 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
         resident[r] += extra
     exl3_spec.validate_moe_projection_cohorts(projections, gated=gated, compat_profile=compat_profile,
                                              must_understand=must_understand, max_buckets_per_layer=max_buckets_per_layer)
-    if utq or routed_native:  # Cohort tokens follow mixed rates or mixed native/trellis codecs across experts.
-        needed, _, _ = exl3_spec.moe_cohort_tokens(projections | utq | routed_native, gated)
-        coverage.require(set(needed) <= tokens, f"routed PQX cohorts require {sorted(needed)}")
+    # P1-16: per_expert_mixed_k and split_gate_up_k apply strictly to trellis rates (matching utq_spec & vllm_pqx/spec.py).
+    if utq:
+        needed, _, _ = exl3_spec.moe_cohort_tokens(projections | utq, gated)
+        coverage.require(set(needed) <= tokens, f"routed UTQ1 cohorts require {sorted(needed)}")
+    # P1-15: enforce max_buckets_per_layer across ALL routed cohorts (trellis + native + BF16), not just legacy.
+    if max_buckets_per_layer is not None and (utq or routed_native):
+        all_routed = projections | utq | routed_native
+        _, all_experts, _ = exl3_spec.moe_cohort_tokens(all_routed, gated)
+        fields = ("gate", "up", "down") if gated else ("up", "down")
+        layer_sigs = defaultdict(set)
+        for (layer, _), row in all_experts.items():
+            layer_sigs[layer].add(tuple(row.get(p) for p in fields))
+            coverage.require(len(layer_sigs[layer]) <= max_buckets_per_layer,
+                             f"{layer}: routed cohorts exceed max_buckets_per_layer={max_buckets_per_layer}")
+    if include_moe_tables and roles:
+        marginal, fixed, _ = pqx_moe_cohort_overhead(assignment, units, roles, gated, degree, runtime=runtime,
+                                                     include_layer_fixed=True)
+        for r in range(degree):
+            resident[r] += marginal[r] + fixed[r]
     return wire, tuple(resident)
 
 
@@ -921,12 +1048,65 @@ def _bind_exl3(schedule, caps, workload):
     loss, ticks = iter(losses), iter(times[1:])
     launches = (("exl3", "mul1"),) * len(phases)
     components = {}
+    # P1-3: distinguish pure-trellis routed layers (legacy whole-layer UTQ table) from mixed native/trellis layers
+    # (exact additive per-expert Bucket A/B marginal + per-layer fixed g2l map first_use tables).
+    mixed_native_layers = {
+        roles[n][0] for menu in menus for o in menu for n, f in o.assignment.items()
+        if n in roles and f in exl3_spec.NATIVE_LEAF_FORMATS
+    }
     tables = utq1_moe_plan_tables(units, roles, gated, degree, runtime)
+    layer_global_e = defaultdict(set)
+    layer_ranks = defaultdict(set)
+    for n, (layer, expert, _) in roles.items():
+        layer_global_e[layer].add(expert)
+        owners = exl3_spec.exl3_owner_ranks(units[n], degree, n, require=_exl3_require) or tuple(range(degree))
+        layer_ranks[layer].update(owners)
+    mixed_tables_a = {}
+    mixed_tables_b = {}
+    if mixed_native_layers:
+        slab_slack = 0
+        if runtime == PQX_RUNTIME:
+            from . import pqx_runtime
+            slab_slack = pqx_runtime.contract().SLAB_ALIGNMENT
+        for layer in mixed_native_layers:
+            ge = len(layer_global_e[layer])
+            mixed_tables_a[layer] = {
+                ("table", r, f"utq1_moe_plan:{layer}"): (
+                    0, tuple((8 * ge + slab_slack) if q == r else 0 for q in range(degree))
+                )
+                for r in sorted(layer_ranks[layer])
+            }
+            mixed_tables_b[layer] = {
+                ("table", r, f"native_fp_moe_plan:{layer}"): (
+                    0, tuple((4 * ge) if q == r else 0 for q in range(degree))
+                )
+                for r in sorted(layer_ranks[layer])
+            }
 
     def price(o):
         expected = validate_pqx_assignment(o.assignment, units, roles, gated, degree,
                                             compat_profile=compat_profile, must_understand=must_understand,
                                             max_buckets_per_layer=max_buckets, runtime=runtime, fused=fused)
+        # For mixed native/trellis routed layers, verify every expert touched by this block is complete
+        # (so Bucket A/B/C placement is exact) and include exact per-expert marginal overhead.
+        o_layers = {roles[n][0] for n in o.assignment if n in roles} & mixed_native_layers
+        marginal = (0,) * len(resident)
+        layer_buckets = {}
+        if o_layers:
+            roles_needed = 3 if gated else 2
+            by_exp = defaultdict(set)
+            for n in o.assignment:
+                if n in roles and roles[n][0] in o_layers:
+                    by_exp[roles[n][0], roles[n][1]].add(roles[n][2])
+            for (layer, exp), seen_roles in by_exp.items():
+                coverage.require(len(seen_roles) == roles_needed,
+                                 f"{layer}.experts.{exp}: mixed native/trellis MoE must group all expert roles in one block")
+            marginal, _, layer_buckets = pqx_moe_cohort_overhead(
+                o.assignment, units, roles, gated, len(resident), runtime=runtime,
+                include_layer_fixed=False,
+                global_experts_by_layer={l: len(es) for l, es in layer_global_e.items()},
+            )
+            expected = (expected[0], tuple(a + b for a, b in zip(expected[1], marginal)))
         coverage.require((o.wire_bytes, tuple(o.resident_bytes)) == expected, "EXL3 wire or resident bytes differ")
         coverage.require(not (o.operators or o.sites or o.non_decoded_resident is not None)
                          and o.time_source in ("isolated", "measured_whole_tuple"), "unexpected EXL3 operator binding")
@@ -936,14 +1116,26 @@ def _bind_exl3(schedule, caps, workload):
                          "an isolated time in a declared fused group: the group residual is unmeasured")
         assignment = tuple(sorted(o.assignment.items()))
         components[assignment] = dict(time_source="capacity" if phases == ("capacity",) else o.time_source)
-        needs = frozenset(i for n, f in assignment if n in roles and utq_spec.is_utq_format_name(f)
-                          for i in tables[roles[n][0]])
+        needs = set()
+        for n, f in assignment:
+            if n in roles and roles[n][0] not in mixed_native_layers and utq_spec.is_utq_format_name(f):
+                needs.update(tables[roles[n][0]])
+        for (layer, r), counts in layer_buckets.items():
+            if counts["A"] > 0:
+                needs.add(("table", r, f"utq1_moe_plan:{layer}"))
+            if counts["B"] > 0:
+                needs.add(("table", r, f"native_fp_moe_plan:{layer}"))
         return PricedBlockOption(assignment, next(loss), o.wire_bytes, tuple(o.resident_bytes), tuple(o.scratch_peak),
-                                 tuple(o.activation_peak), needs, tuple(next(ticks) for _ in phases), launches, launches)
+                                 tuple(o.activation_peak), frozenset(needs), tuple(next(ticks) for _ in phases), launches, launches)
 
     blocks = tuple(tuple(map(price, menu)) for menu in menus)
     edges = tuple(EdgeFactor(p, str(i), i, i + 1, {}, True) for p in range(len(phases)) for i in range(len(blocks) - 1))
-    first_use = {identity: price for layer in tables.values() for identity, price in layer.items()}
+    first_use = {}
+    for layer, t in tables.items():
+        if layer not in mixed_native_layers:
+            first_use.update(t)
+    for t in (*mixed_tables_a.values(), *mixed_tables_b.values()):
+        first_use.update(t)
     plan = PricedExecutionPlan(blocks, edges, frozenset(), first_use, {frozenset(): (0,) * len(phases)}, wire, resident,
                                PlacementRule((0,) * degree), weights, info.scope_digest)
     problem = PactV2Problem(plan, _bind_resource_caps(plan, caps, times[0]), loss_scale, scale)

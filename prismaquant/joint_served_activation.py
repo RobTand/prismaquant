@@ -60,6 +60,10 @@ def static_activation_contract_for(fmt, *, structure: str | None = None):
     resolved = canonical_stock_format_name(fmt)
     if resolved in REGISTRY or resolved in FORMAT_ALIASES:
         return get_stock_format(resolved).static_activation_contract
+    if resolved.upper() == "FP8_E4M3_BLOCK":
+        from .pqx_native_encode import synthesize_pqx_native_format
+
+        return synthesize_pqx_native_format("FP8_E4M3_BLOCK").static_activation_contract
     base, sep, operator = resolved.partition("@")
     upper_base = base.upper()
     family = format_family_for_name(upper_base)
