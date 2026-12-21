@@ -51,67 +51,147 @@ def _gemm(a, b, dtype):
         return (a.to(dtype) @ b.to(dtype)).double()
 
 
+def _validate(weight, w_hat, hess, h):
+    """Finite operands, a symmetric PSD Gram and a nonnegative Fisher diagonal, all on one device."""
+    import torch
+
+    n, k = weight.shape
+    _require(w_hat.shape == (n, k) and hess.shape == (k, k) and h.shape == (n,), "shapes")
+    _require(len({t.device for t in (weight, w_hat, hess, h)}) == 1, "operands on different devices")
+    _require(all(bool(torch.isfinite(t).all()) for t in (weight, w_hat, hess, h)), "nonfinite operand")
+    _require(bool((h >= 0).all()), "negative output Fisher")
+    hd = hess.double()
+    scale = float(hd.diagonal().abs().max()) if k else 0.0
+    tol = k * torch.finfo(hess.dtype).eps * max(scale, 1.0)
+    _require(bool(torch.allclose(hd, hd.T, rtol=0, atol=tol)), "asymmetric Gram")
+    if scale:
+        _, info = torch.linalg.cholesky_ex(hd + tol * torch.eye(k, dtype=torch.float64, device=hd.device))
+        _require(not int(info), "the Gram is not positive semidefinite")
+
+
+def _components(coupling, live_cols):
+    """Connected components of the live columns of a bipartite coupling ``[rows, cols]`` by label propagation."""
+    import torch
+
+    k = coupling.shape[1]
+    big = k + 1
+    labels = torch.where(live_cols, torch.arange(k, device=coupling.device), big)
+    while True:
+        rows = torch.where(coupling, labels[None, :], big).amin(1)
+        new = torch.minimum(labels, torch.where(coupling, rows[:, None], big).amin(0))
+        new = torch.where(live_cols, new, big)
+        if torch.equal(new, labels):
+            return labels
+        labels = new
+
+
+def _gauged_solve(s_k, s, d_ref, eps):
+    """Solve ``S_K beta = -s`` on its live columns with one rank-one gauge term per connected component.
+
+    Tolerances scale with the curvature ``D_ii`` before elimination and the GEMM dtype: a column whose Schur diagonal
+    is below ``m eps D_ii`` has no curvature left (a pure gauge, beta = 0), and two columns couple when
+    ``|S_ij| > m eps sqrt(D_ii D_jj)``. Cholesky runs in FP64; a failure retries once with ``eps * m * mean(diag)`` on
+    the live system, then fails closed."""
+    import torch
+
+    s_k = (s_k + s_k.T) / 2
+    tol = len(s) * eps
+    curved = s_k.diagonal() > tol * d_ref
+    idx = curved.nonzero().flatten()
+    beta = torch.zeros_like(s)
+    status = dict(rank=0, components=0, cond_pivot_ratio=None, jitter=False)
+    if not len(idx):
+        return beta, status
+    sub, rhs, ref = s_k[idx][:, idx], s[idx], d_ref[idx]
+    lab = _components(sub.abs() > tol * (ref[:, None] * ref[None, :]).sqrt(),
+                      torch.ones(len(idx), dtype=torch.bool, device=sub.device))
+    groups = lab.unique()
+    onehot = (lab[:, None] == groups[None, :]).to(sub.dtype)
+    trace = (onehot * sub.diagonal()[:, None]).sum(0)
+    sizes = onehot.sum(0)
+    gauged = sub + (onehot * (trace / sizes ** 2)) @ onehot.T
+    factor, info = torch.linalg.cholesky_ex(gauged)
+    if int(info):
+        status["jitter"] = True
+        gauged = gauged + eps * len(idx) * sub.diagonal().mean() * torch.eye(len(idx), dtype=sub.dtype, device=sub.device)
+        factor, info = torch.linalg.cholesky_ex(gauged)
+        _require(not int(info), "the Schur system is not positive definite after the gauge and the dtype jitter")
+    solved = torch.cholesky_solve(-rhs[:, None], factor)[:, 0]
+    _require(bool(torch.isfinite(solved).all()), "nonfinite Schur solve")
+    beta[idx] = solved
+    pivots = factor.diagonal().square()
+    status.update(rank=len(idx) - len(groups), components=len(groups),
+                  cond_pivot_ratio=float(pivots.max() / pivots.min()))
+    return beta, status
+
+
 def project_scales(weight, w_hat, hess, h, *, sigma="full", gemm_dtype=None):
     """Project ``dW = W_hat - W`` onto the scale tangent. ``weight``/``w_hat`` are ``[N, K]``.
 
     ``P = dW H``, ``Q = W_hat H`` and ``W_hat^T diag(h) W_hat`` are FP32 GEMMs at IEEE precision by default; the
-    Schur complement and its Cholesky factor are FP64. ``sigma = "out"`` is exact (the fold is linear in alpha).
+    Schur complement and its Cholesky factor are FP64, on the device of the inputs. Rows without curvature
+    (``a_o = 0``) and columns without curvature (``D_ii = 0``) keep a zero step; each connected component of the
+    coupling has its own gauge. A null metric returns the unchanged render. ``sigma = "out"`` is exact;
     ``sigma = "full"`` takes the Gauss-Newton step and then one exact alternating pass on the bilinear fold."""
     import torch
 
     _require(sigma in ("out", "full"), f"sigma {sigma!r}")
+    _validate(weight, w_hat, hess, h)
     dtype = torch.float32 if gemm_dtype is None else gemm_dtype
+    eps = torch.finfo(dtype).eps
     n, k = weight.shape
-    _require(w_hat.shape == (n, k) and hess.shape == (k, k) and h.shape == (n,), "shapes")
-    w, wh, hd = weight.double(), w_hat.double(), h.double()
+    w, wh, hd, hs = weight.double(), w_hat.double(), h.double(), hess.double()
     dw = wh - w
     p, q = _gemm(dw, hess, dtype), _gemm(wh, hess, dtype)
     total = 0.5 * float((hd * (p * dw).sum(1)).sum())
     a = hd * (q * wh).sum(1)
     r_a = hd * (p * wh).sum(1)
-    rows = a > 0
-    cols = (torch.diagonal(hess) > 0) & (wh != 0).any(0)
-    alpha, beta = torch.zeros(n, dtype=torch.float64), torch.zeros(k, dtype=torch.float64)
+    hw = hd[:, None] * wh
+    d = _gemm(wh.T, hw, dtype) * hs
+    d = (d + d.T) / 2
+    rows, cols = a > 0, d.diagonal() > 0
+    alpha, beta = torch.zeros_like(r_a), torch.zeros(k, dtype=torch.float64, device=wh.device)
     alpha[rows] = -r_a[rows] / a[rows]
-    diagnostics = dict(dead_rows=int((~rows).sum()), dead_cols=int((~cols).sum()), cond_SK=None, jitter=False)
-    if sigma == "full" and cols.any():
-        c = (hd[:, None] * wh * q)[rows][:, cols]
-        hw = hd[:, None] * wh
-        d = _gemm(wh.T, hw, dtype)[cols][:, cols] * hess.double()[cols][:, cols]
-        r_b = (hw * p).sum(0)[cols]
+    diagnostics = dict(dead_rows=int((~rows).sum()), dead_cols=int((~cols).sum()), rank=int(rows.sum()),
+                       components=None, cond_pivot_ratio=None, jitter=False, status="solved")
+    if not rows.any() and not cols.any():
+        diagnostics["status"] = "null_metric"
+        ones = torch.ones_like(alpha), torch.ones_like(beta)
+        return ScaleFold(sigma, alpha, beta, *ones, dict(total=total, recoverable=0.0, irreducible=total,
+                                                         recoverable_linear=0.0), diagnostics)
+    if sigma == "full" and cols.any() and rows.any():
+        c = (hw * q)[rows][:, cols]
         inv_a = 1 / a[rows]
-        s_k = d - c.T @ (inv_a[:, None] * c)
-        s = r_b - c.T @ (inv_a * r_a[rows])
-        m = len(s)
-        gauged = s_k + (torch.trace(s_k) / m ** 2) * torch.ones(m, m, dtype=torch.float64)
-        factor, info = torch.linalg.cholesky_ex(gauged)
-        if info:
-            diagnostics["jitter"] = True
-            gauged = gauged + _EPS * m * torch.diagonal(s_k).mean() * torch.eye(m, dtype=torch.float64)
-            factor = torch.linalg.cholesky(gauged)
-        b = torch.cholesky_solve(-s[:, None], factor)[:, 0]
+        s_k = d[cols][:, cols] - c.T @ (inv_a[:, None] * c)
+        s = (hw * p).sum(0)[cols] - c.T @ (inv_a * r_a[rows])
+        b, status = _gauged_solve(s_k, s, d.diagonal()[cols], eps)
         beta[cols] = b
         alpha[rows] = -inv_a * (r_a[rows] + c @ b)
-        eig = torch.linalg.eigvalsh(gauged)
-        diagnostics["cond_SK"] = float(eig[-1] / eig[0])
-    linear = -0.5 * float(alpha @ r_a + beta @ ((hd[:, None] * wh * p).sum(0)))
+        diagnostics.update(status, rank=int(rows.sum()) + status["rank"])
+    linear = -0.5 * float(alpha @ r_a + beta @ (hw * p).sum(0))
     out_scale, in_scale = 1 + alpha, 1 + beta
-    if sigma == "full":
+    if sigma == "full" and cols.any():
         # One exact alternating pass: rows given the input factor, then the input factor given the rows.
         out_scale = _row_refit(w, wh * in_scale, hess, rows, dtype)
         wa = wh * out_scale[:, None]
-        hw = hd[:, None] * wa
-        d = _gemm(wa.T, hw, dtype)[cols][:, cols] * hess.double()[cols][:, cols]
-        rhs = (hw * _gemm(w, hess, dtype)).sum(0)[cols]
-        factor, info = torch.linalg.cholesky_ex(d)
-        if not info:
-            in_scale = in_scale.clone()
-            in_scale[cols] = torch.cholesky_solve(rhs[:, None], factor)[:, 0]
+        hwa = hd[:, None] * wa
+        dd = (_gemm(wa.T, hwa, dtype) * hs)[cols][:, cols]
+        dd = (dd + dd.T) / 2
+        rhs = (hwa * _gemm(w, hess, dtype)).sum(0)[cols]
+        factor, info = torch.linalg.cholesky_ex(dd)
+        if int(info):
+            diagnostics["jitter"] = True
+            dd = dd + eps * len(dd) * dd.diagonal().mean() * torch.eye(len(dd), dtype=dd.dtype, device=dd.device)
+            factor, info = torch.linalg.cholesky_ex(dd)
+        _require(not int(info), "the alternating input-scale solve failed")
+        in_scale = in_scale.clone()
+        in_scale[cols] = torch.cholesky_solve(rhs[:, None], factor)[:, 0]
+        _require(bool(torch.isfinite(in_scale).all() and torch.isfinite(out_scale).all()), "nonfinite fold")
     lo, hi = TRUST_REGION
     clipped = torch.cat((out_scale, in_scale))
     diagnostics["clamp_fraction"] = float(((clipped < lo) | (clipped > hi)).double().mean())
     out_scale, in_scale = out_scale.clamp(lo, hi), in_scale.clamp(lo, hi)
-    irreducible = kronecker_loss(wh * out_scale[:, None] * in_scale - w, hess.double(), hd)
+    irreducible = kronecker_loss(wh * out_scale[:, None] * in_scale - w, hs, hd)
     predicted = dict(total=total, recoverable=total - irreducible, irreducible=irreducible, recoverable_linear=linear)
     return ScaleFold(sigma, alpha, beta, out_scale, in_scale, predicted, diagnostics)
 
@@ -123,6 +203,13 @@ def _row_refit(w, wb, hess, rows, dtype):
     q = _gemm(wb, hess, dtype)
     num, den = (q * w).sum(1), (q * wb).sum(1)
     return torch.where(rows, num / torch.where(rows, den, 1.0), torch.ones_like(num))
+
+
+def stored_fold(su, sv, fold):
+    """The stored scales of a fold: ``su * in_scale`` and ``sv * out_scale`` balanced and cast by the PQX 6.3 rule."""
+    from .atgq_encode import store_scales
+
+    return store_scales(su.double() * fold.in_scale, sv.double() * fold.out_scale, su != 0, sv != 0)
 
 
 def codec_health(weight, w_hat, su, sv, extrema, hess, h, *, b2_raw=None):
@@ -156,7 +243,8 @@ def _tails(cost, counts):
     live = counts > 0
     _require(not cost[~live].any(), "a sequence without targets carries cost")
     per = cost[live] * counts.sum() / counts[live]
-    return dict(zip(("b2_p95", "b2_p99", "b2_max"), torch.quantile(per, torch.tensor([.95, .99, 1.], dtype=per.dtype)).tolist()))
+    return dict(zip(("b2_p95", "b2_p99", "b2_max"),
+                    torch.quantile(per, torch.tensor([.95, .99, 1.], dtype=per.dtype, device=per.device)).tolist()))
 
 
 def heldout_recovery(z, v, folds, counts, *, ridge, max_norm):
@@ -184,10 +272,10 @@ def heldout_recovery(z, v, folds, counts, *, ridge, max_norm):
         rho = max(ridge * p * tokens / int(counts.sum()), float(y @ y) / (4 * max_norm ** 2))
         if gram is None:
             b = a[active]
-            step = torch.linalg.solve(b.T @ b + rho * torch.eye(b.shape[1], dtype=b.dtype), b.T @ y)
+            step = torch.linalg.solve(b.T @ b + rho * torch.eye(b.shape[1], dtype=b.dtype, device=b.device), b.T @ y)
         else:
             g = gram[active][:, active]
-            step = a[active].T @ torch.linalg.solve(g + rho * torch.eye(len(g), dtype=g.dtype), y)
+            step = a[active].T @ torch.linalg.solve(g + rho * torch.eye(len(g), dtype=g.dtype, device=g.device), y)
         norm = float(step.norm())
         _require(norm <= max_norm * (1 + 1e-10), "the ridge step exceeds its bound")
         pred[~active] = zf[~active] + a[~active] @ step

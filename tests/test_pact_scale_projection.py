@@ -160,3 +160,101 @@ def test_codec_health_reports_clipping_range_and_escalation():
     wide = codec_health(weight, w_hat, torch.tensor([2. ** -20, 2. ** 10]), torch.tensor([1., 1.]), (-1.0, 1.0),
                         torch.eye(2, dtype=F64), torch.ones(2, dtype=F64))
     assert wide["bf16_escalation"] is True and wide["fp16_margin_log2"] < 0
+
+
+def test_zero_fisher_is_a_null_metric_and_returns_the_unchanged_render():
+    weight, w_hat, hess, h = _problem(21)
+    fold = project_scales(weight, w_hat, hess, torch.zeros_like(h), sigma="full", gemm_dtype=F64)
+    assert fold.diagnostics["status"] == "null_metric" and not fold.alpha.any() and not fold.beta.any()
+    assert torch.equal(fold.out_scale, torch.ones(5, dtype=F64)) and torch.equal(fold.in_scale, torch.ones(4, dtype=F64))
+
+
+def test_identity_render_and_gram_have_no_input_curvature_after_elimination():
+    """W_hat = H = I: the Schur matrix is zero, every column is a pure gauge, and the row refit is exact."""
+    gen = torch.Generator().manual_seed(22)
+    eye = torch.eye(6, dtype=F64)
+    weight = eye + 0.1 * torch.randn(6, 6, generator=gen, dtype=F64)
+    h = torch.rand(6, generator=gen, dtype=F64) + 0.5
+    fold = project_scales(weight, eye, eye, h, sigma="full", gemm_dtype=F64)
+    assert not fold.beta.any() and fold.diagnostics["status"] == "solved"
+    dw = eye - weight
+    assert torch.allclose(fold.alpha, -(dw * eye).sum(1), rtol=REL, atol=0)  # alpha_o = -dW_oo / 1
+    assert fold.predicted["recoverable_linear"] == pytest.approx(0.5 * float((h * dw.diagonal() ** 2).sum()), rel=REL)
+
+
+def test_disconnected_blocks_each_get_their_own_gauge():
+    """Two independent blocks: the joint solve equals the two separate solves (each gauge-fixed to sum zero)."""
+    parts = [_problem(s, n=4, k=4) for s in (23, 24)]
+    weight = torch.block_diag(parts[0][0], parts[1][0])
+    w_hat = torch.block_diag(parts[0][1], parts[1][1])
+    hess = torch.block_diag(parts[0][2], parts[1][2])
+    h = torch.cat((parts[0][3], parts[1][3]))
+    joint = project_scales(weight, w_hat, hess, h, sigma="full", gemm_dtype=F64)
+    assert joint.diagnostics["components"] == 2
+    for i, part in enumerate(parts):
+        alone = project_scales(*part, sigma="full", gemm_dtype=F64)
+        assert torch.allclose(joint.alpha[4 * i:4 * i + 4], alone.alpha, rtol=0, atol=1e-9)
+        assert torch.allclose(joint.beta[4 * i:4 * i + 4], alone.beta, rtol=0, atol=1e-9)
+
+
+def test_ill_conditioned_gram_solves_or_fails_closed_and_records_conditioning():
+    gen = torch.Generator().manual_seed(25)
+    basis, _ = torch.linalg.qr(torch.randn(8, 8, generator=gen, dtype=F64))
+    hess = basis @ torch.diag(torch.logspace(-10, 0, 8, dtype=F64)) @ basis.T
+    hess = (hess + hess.T) / 2
+    w_hat = torch.randn(6, 8, generator=gen, dtype=F64)
+    weight = w_hat + 0.05 * torch.randn(6, 8, generator=gen, dtype=F64)
+    fold = project_scales(weight, w_hat, hess, torch.ones(6, dtype=F64), sigma="full", gemm_dtype=F64)
+    assert torch.isfinite(fold.alpha).all() and torch.isfinite(fold.beta).all()
+    assert fold.diagnostics["cond_pivot_ratio"] > 1 and fold.diagnostics["rank"] >= 6
+
+
+@pytest.mark.parametrize("bad", ["nan", "asymmetric", "indefinite", "negative_fisher", "shape"])
+def test_invalid_metrics_fail_closed(bad):
+    weight, w_hat, hess, h = _problem(26)
+    if bad == "nan":
+        weight = weight.clone()
+        weight[0, 0] = float("nan")
+    elif bad == "asymmetric":
+        hess = hess.clone()
+        hess[0, 1] += 1.0
+    elif bad == "indefinite":
+        hess = hess - 2 * torch.linalg.eigvalsh(hess).max() * torch.eye(4, dtype=F64)
+    elif bad == "negative_fisher":
+        h = h.clone()
+        h[0] = -1.0
+    else:
+        h = h[:3]
+    with pytest.raises(ValueError, match="invalid scale projection"):
+        project_scales(weight, w_hat, hess, h, sigma="full", gemm_dtype=F64)
+
+
+def test_every_allocation_follows_the_input_device(monkeypatch):
+    """Every tensor factory in the solve names the input's device, so a GPU input never meets a CPU temporary."""
+    weight, w_hat, hess, h = _problem(27)
+    z, v = torch.randn(4, 2, dtype=F64), torch.randn(4, 2, 5, dtype=F64)
+    folds, counts = torch.tensor([0, 0, 1, 1]), torch.tensor([3, 2, 4, 1])
+    calls = []
+    for name in ("zeros", "ones", "eye", "empty", "full", "tensor", "arange"):
+        real = getattr(torch, name)
+
+        def factory(*args, _real=real, _name=name, **kwargs):
+            calls.append(_name)
+            assert "device" in kwargs, f"torch.{_name} without a device"
+            return _real(*args, **kwargs)
+        monkeypatch.setattr(torch, name, factory)
+    fold = project_scales(weight, w_hat, hess, h, sigma="full", gemm_dtype=F64)
+    held = heldout_recovery(z, v, folds, counts, ridge=0.5, max_norm=0.2)
+    assert calls and fold.diagnostics["status"] == "solved" and held["fits"]
+
+
+def test_stored_fold_is_invariant_to_the_multiplicative_gauge():
+    from dataclasses import replace
+    from prismaquant.pact_scale_projection import stored_fold
+
+    weight, w_hat, hess, h = _problem(28)
+    fold = project_scales(weight, w_hat, hess, h, sigma="full", gemm_dtype=F64)
+    su, sv = torch.rand(4, dtype=F64) + 0.5, torch.rand(5, dtype=F64) + 0.5
+    shifted = replace(fold, out_scale=fold.out_scale * 2.0, in_scale=fold.in_scale / 2.0)
+    a, b = stored_fold(su, sv, fold), stored_fold(su, sv, shifted)
+    assert a[2] == b[2] == "fp16" and torch.equal(a[0], b[0]) and torch.equal(a[1], b[1])
