@@ -35741,119 +35741,112 @@ apply opt-in `config_overrides` (recording non-empty overrides in the receipt).
 Both deep-copy edited branches without mutating the source mapping, reject
 missing or non-dict parents, and reject overlapping or conflicting paths.
 
-**ATGQ1 codec (research, not default).** `prismaquant/atgq_spec.py:1` defines the
-rotation-free `atgq1` trellis codec of the PQX 1.0 wire. Its 12 rates are 2 to 8
-bits per weight in half steps, including 6.5 (104 words per tile), without 7.5.
-The PACT names are `ATGQ1_KA{ka}_M{mask}`. The family `ATGQ1` is separate from
-`EXL3_*`, and `is_exl3_format_name` stays false for it. A leaf stores
-`L.ext.trellis` I16 `[K/16, N/16, T]`, the `L.atgq1` marker `0x31475441`, and
-`L.su [K]` and `L.sv [N]` scales. Wire bytes are `K*N*k2/16 + 2*(K+N) + 4`.
-Resident bytes omit the marker. ATGQ1 has no padding mode: each physical TP shard
-needs `K % 16 == 0` and `N % 16 == 0`, else `validate_pqx_assignment` refuses
-the cell with `atgq1_unaligned_shard` (`prismaquant/pact_v2_binder.py:269`).
-The reference render evaluates `RN32(RN32(C*su)*sv)` from the cubic book, and a
-SHA-256 pin checks the 1,021 codewords. The `atgq1` family in
+**ATGQ1 codec and the PQX menu (research, not default).** `prismaquant/atgq_spec.py:1`
+defines the rotation-free `atgq1` trellis codec of the PQX 1.0 wire. Its 12 rates
+are 2 to 8 bits per weight in half steps, including 6.5 (104 words per tile),
+without 7.5. The PACT names are `ATGQ1_KA{ka}_M{mask}`. The family `ATGQ1` is
+separate from `EXL3_*`, and `is_exl3_format_name` stays false for it. A leaf
+stores `L.ext.trellis` I16 `[K/16, N/16, T]`, the `L.atgq1` marker `0x31475441`,
+and `L.su [K]` and `L.sv [N]` scales. Wire bytes are `K*N*k2/16 + 2*(K+N) + 4`.
+Each physical TP shard needs `K % 16 == 0` and `N % 16 == 0`, else
+`validate_pqx_assignment` refuses the cell with `atgq1_unaligned_shard`. The
+reference render evaluates `RN32(RN32(C*su)*sv)` from the cubic book, and a
+SHA-256 pin checks the codewords. The `atgq1` family in
 `prismaquant/lane_specs/exl3.json:1` names its own hook module,
-`prismaquant/atgq_lane.py:1`. A family-level `plugin` overrides the lane plugin
-(`prismaquant/lane_spec.py:65`). ATGQ1 has the `fp16_unquantized` activation
-contract, no INT8 prefill hint and no Tessera import. No profile exports it.
+`prismaquant/atgq_lane.py:1`. One PQX dispatch, `pqx_format`, covers ATGQ1 and
+the native leaves `BF16`, `FP8_E4M3` and `NVFP4` in the plan
+(`_exl3_format_entry`), the wire reader (`scored_wires`, `native_renders`), the
+activation contracts (`stage1_quantizers`) and the price. A native leaf renders
+through its stock quantizer in the source dtype and has no producer file. A
+mixed ATGQ1 and native menu plans, renders and scores with every Tessera import
+blocked (`tests/test_pqx_native_menu.py`). The capture module has no
+module-level Tessera import, but the capture run still publishes a Tessera fit
+reference, so Stage 0 needs Tessera. The product direction is ATGQ1 plus native
+leaves. Legacy `EXL3_*` (mul1, and `rtq1` in a `pqx-1.0` release) is a temporary
+comparison control for explicit qualification runs only.
 
 **Stage 1 B2 precision and per-sequence rows (ATGQ step 3).** `_tiled_scores`
-accepts an FP32 render beside a source-dtype one and subtracts in FP32
-(`prismaquant/pact_campaign_probe.py:235`). The old subtraction ran in the
-source dtype and rounded `dW` to BF16 or FP16 for every lane. The EXL3 render
-now returns its FP32 decode, and the ATGQ1 render is FP32 by construction, so
-both trellis codecs are priced on the same basis. This moves B2 values on
-BF16 and FP16 sources. `measure_b2(..., sequence_rows=B2Rows(S, P))`
-(`prismaquant/pact_b2_rows.py:1`) is opt-in and keeps, from the same draw, the
-per-sequence `b2_seq` (the R9 basis, whose left-to-right sum equals `b2`), the
-signed probe projections `z`, the online B2 gradient in the output scales, and
-the B2 of a `sigma = out` fold `z + V alpha`. `sequence_tails` and `joint_b2`
-replay predicted tails and the cross-unit second-order B2 for one assignment.
+subtracts in FP32 only for an FP32 render (both trellis families) and keeps the
+source-dtype subtraction for every other render
+(`prismaquant/pact_campaign_probe.py:198`). The sensitivity document names its
+weight-delta contract (`SOURCE_DTYPE_DELTA` or `FP32_DELTA`, per format), and
+prices and the job join refuse shards that mix contracts
+(`weight_delta_version`). `measure_b2(..., sequence_rows=B2Rows(S, P))`
+(`prismaquant/pact_b2_rows.py:1`) keeps, from the same draw, the per-sequence
+`b2_seq`, the signed probe projections `z` with their probe axis, and the B2
+gradient in the output scales of each weight-only owner. It needs every global
+window, and it writes explicit zero rows for each verified absence.
 
-**Stage 1b scale projection (ATGQ step 4).** `project_scales`
-(`prismaquant/pact_scale_projection.py:1`) projects `dW` of any scale-bearing
-render (RTQ1/mul1 or ATGQ1) onto the `(N + K - 1)`-dimensional scale tangent
-under the Kronecker metric of the undamped input Gram and the output Fisher
-diagonal. The solve is closed form: a diagonal block, one FP64 Cholesky of the
-`K x K` Schur complement with the rank-one gauge term `tr(S_K)/K^2 1 1^T`, and
-FP32 IEEE GEMMs. `sigma = "out"` is exact. `sigma = "full"` adds one exact
-alternating pass on the bilinear fold. Scale changes are clipped to the Stage 4
-interval `[0.8, 1.25]` and the clipped fraction is recorded. The only constant
-is the FP32 unit roundoff, used as Cholesky jitter. `heldout_recovery` is the
-dual-Woodbury held-out ridge diagnostic on signed probe rows, and
-`codec_health` reports `clip_frac`, `clip_energy_frac`, `fp16_margin_log2`,
-`bf16_escalation` and `b2_kfac_ratio`. These are receipt fields. The metric
-chooses a direction only. Measured B2 of the folded render decides whether a
-fold ships, at 0 extra bytes, and no projection value discounts a price.
+**Stage 1b fold and measured selection (ATGQ step 4).** `project_scales`
+(`prismaquant/pact_scale_projection.py:1`) projects `dW` of a scale-bearing
+render onto the scale tangent under the Kronecker metric of the undamped input
+Gram and the output Fisher diagonal: an FP64 Schur-Cholesky solve with one gauge
+for each connected component, zero-curvature rows and columns removed, and a
+null metric returned unchanged. Scale changes are clipped to `[0.8, 1.25]`.
+With `encoder_capture` and `encoder_ids` in its spec, Stage 1 runs the fold
+(`prismaquant/pact_stage1b.py:1`). `EncoderMetric` reads `H` and `h` from the
+capture of the encoder draw, requires `hout_diags` in that capture, and refuses
+an encoder draw that shares a token row with the B2 draw. `Folder` balances the
+folded scales by the PQX 6.3 rule, publishes the same trellis bytes as a second
+pool entry (`CacheKey.scale_fit = kl_kfac_<sigma>`), reads it back, and refuses
+an entry that is not this solve. The alias `<format>#kl_kfac_<sigma>` renders the
+read-back entry, so one `measure_b2` call scores both renders on the same
+windows and probes. `select` prices the lower measured B2 (a tie keeps the
+encoder render) and records `render`, the winning `cache_key` and
+`wire_sha256`, both measured values, the prediction, `codec_health` and the
+draw digests. The signed rows of both renders go to `b2_rows.safetensors`.
+`allocation_from_prices` carries the winning key to the export. A null metric
+or a legacy scale-dtype escalation writes no fold. Early stopping and an
+embedding menu are refused in a fold run. The components are tested in the
+order `_stage1` calls them, not through a complete EXL3-lane Stage 1 fixture.
 
-**Stage 1a ATGQ1 pool (ATGQ step 5).** `prismaquant/atgq_encode.py:1` runs one
-pass of the frozen ATGQ1 encoder contract around the `pqx_ext.encode` search and packer,
-which it imports lazily or receives as an injected backend: a damped Gram,
-`p`-mean axis scales, a gain from the contract grid, a reverse-order LDL search,
-a scale refit, and the PQX 6.3 FP16 balance. With no FP16 gauge, both scales are
-stored as BF16 and the leaf stays `atgq1` (`bf16_scales`). `encode_pool` refuses
-a B2 fit row that is also an encoder row (`require_disjoint_rows`,
-`TraceDisjointnessError`), and gives every rate one pool identity.
-`CacheKey` (`prismaquant/exl3_pool.py:1`) accepts `quant_format="atgq1"` with
-codebook `atgq1_cubic`. Its `scale_fit` field names a Stage 1b fold
-(`kl_kfac_out` or `kl_kfac_full`). An encoder fit keeps the legacy key text, so
-existing pools still match. The header check dispatches on `quant_format`
-first. Stage 1 wire reads render ATGQ1 cells with the FP32 reference render.
-No Hadamard or EXL3 decoder runs for them.
+**Stage 1a ATGQ1 encoder (ATGQ step 5).** `prismaquant/atgq_encode.py:1` runs the
+frozen ATGQ1 encoder contract around the `pqx_ext.encode` search and packer
+with the exact tensor ABI (FP32 targets, FP16 gains, I16 codes, FP32 values,
+`[T, 256]`; packer `[T, 256]` to `[T, 8*k2]`). It handles dead channels, a zero
+weight or Gram, and a routed candidate with a coverage floor. `encode_pool`
+refuses a B2 fit row that is also an encoder row, and gives every rate one pool
+identity. `encode_pool` returns entries in memory: no campaign stage runs it or
+publishes its entries yet, so ATGQ1 encoder entries come from an external
+producer. `CacheKey` (`prismaquant/exl3_pool.py:1`) accepts `quant_format="atgq1"`.
+CPU tests use a fake backend that enforces the ABI checks of the C++ entry
+points; the real wheel is not in the CPU test image.
 
-**Stage 2 PQX prices (ATGQ step 6).** `assemble_exl3_prices` is the PQX lane:
-it accepts `EXL3_*`, `ATGQ1_*`, native `FP8_E4M3` and `NVFP4`, and `BF16` B2
-rows, and prices each row by measured `b2`. `validate_pqx_assignment` has one
-byte function per family. Native leaf bytes come from the validator's own
-tensor shapes (`native_linear_bytes`, `prismaquant/exl3_spec.py:1`). A routed
-expert must use a trellis format. A layer with an ATGQ1 expert charges its
-`Atgq1MoePlan` device tables, `48*E*R + 4*E + 8*E_global` per owning rank,
-once, through a `first_use` identity of kind `table`
-(`atgq1_moe_plan_tables`, `prismaquant/pact_v2_binder.py:334`). That kind is not
-`family`, so no checkpoint price depends on it. A spec `fused_groups` entry
-makes a stacked QKV or gate/up group one E-tuple block
-(`prismaquant/pact_campaign_mixed.py:1`). Each option is a whole member tuple
-with summed isolated times plus the measured signed `psi_ms` of its codec set.
-A codec set without `psi_ms` is admitted on capacity phases only, and the
-schedule records `latency: UNMEASURED`. `prune_dominated`
-(`prismaquant/fused_tuple_pruner.py:1`) removes dominated tuples, first within
-one codec per member and then across tuples, which keeps every capped optimum.
-`pact-solve-rs` has no schema change.
+**Stage 2 PQX prices (ATGQ step 6).** `assemble_exl3_prices` is the PQX lane. It
+prices each row by measured `b2`. `validate_pqx_assignment` prices resident
+bytes from the pinned `vllm-pqx` runtime contract (`prismaquant/pqx_runtime.py:1`,
+commit and contract digest pinned), including the legacy rescale buffers and
+markers and the ATGQ1 MoE tables. A multi-slab MoE layer is refused, not priced.
+`census` and `require_census` read live resident bytes through the runtime ops,
+tested on synthetic modules only. A spec `fused_groups` entry makes a stacked
+group one E-tuple block in its declared order
+(`prismaquant/pact_campaign_mixed.py:1`). Only a codec set that the runtime
+admits as a stacked launch enters the block, and its `psi_ms` binds the site,
+workload, silicon and image of its timing.
 
 **Stage 3 `pqx-1.0` emission (ATGQ step 7).** `compile_pqx_release`
-(`prismaquant/exl3_compile.py:1`) writes a native `pqx-1.0` release:
-`quant_method: "pqx"`, `format_version: "1.0"`, `compat_profile: "pqx-1.0"`,
-and a summary `codebook` of `atgq1_cubic` when every trellis leaf is ATGQ1,
-else `mul1`. `pqx_leaf` renames extended legacy pool entries to `rtq1`.
-`must_understand` and `bits` are derived from the emitted tensors. The sidecar
-is compact JSON with `leaf_defaults` and `leaf_overrides`, and the frozen form
-is `quantization_config.json.zst`; a writer without a zstd codec refuses before
-any write. `validate_pqx_1_0` (`prismaquant/atgq_spec.py:1`) dispatches each
-leaf on `quant_format` before any tensor check, so an ATGQ1 `.su`/`.sv` pair
-never meets the packed mul1 scale rules, and a relabeled leaf fails on its
-tensor set or marker. The strict mul1 validator refuses the release.
-`scan_provenance` refuses price-row, pool and solve keys, absolute or `file:`
-paths, IPv4 addresses and caller deny strings in `config.json`, the sidecar,
-the index and every shard `__metadata__`. This emitter takes in-memory leaves;
-`compile_checkpoint` keeps the `exl3`/`extended` profiles.
+(`prismaquant/exl3_compile.py:1250`) writes a `pqx-1.0` release from `pqx_leaf`
+records with a complete owner map, an allowlisted descriptor per leaf, and pins
+checked before the write and again on the written spans. `scan_provenance`
+refuses private keys, paths, addresses and caller deny strings in every written
+document before the atomic rename. The `vllm-pqx` reader accepts the release in
+`tests/test_pqx_vllm_pqx_contract.py`, including the `.json.zst` sidecar.
+`compile_pqx_checkpoint` reads selected pool entries into host memory and has
+no producer for native leaves.
 
-**Stage 4 mixed-codec SVH-QAD and promotion scope (ATGQ step 8).** The QAD leaf
-inventory (`prismaquant/exl3_qad.py:1`) dispatches on the `.atgq1` marker
-before any mul1 rule. An ATGQ1 leaf exposes `su`/`sv` with no padding, and both
-scales are writable. Every rewrite keeps the trellis and marker spans frozen,
-and the sign, zero mask and FP16 normal range of each scale. The stream check
-verifies both marker kinds. `scale_gradients` is the closed-form
-`dL/d rho_u` and `dL/d rho_v` of `y = r_v * (W (r_u * x))`, the same for every
-trellis codec. `Mul1ScaleAdapter` serves ATGQ1 and RTQ1 unchanged. Promotion
-names the PQX payload byte scope `PQX_PAYLOAD_BPP_SCOPE`, which equals
-`EXL3_BYTE_SCOPE` (`prismaquant/pact_v2_promotion.py:44`).
-`build_validated_frontier_row(..., lane="pqx")` stamps it, and selection admits
-it beside the Tessera scope. The Tessera receipt fields stay optional: a PQX
-receipt sets `tessera_e4m3_decode_once: "unset"` and omits `tessera_hessian`
-and `tessera_serving_scope`. ATGQ1 stays research until the promotion gates in
-`docs/design/design_guidelines.md` pass on served `vllm-pqx` KL, PPL and R9
-`kl_max`.
+**Stage 4 SVH-QAD and promotion (ATGQ step 8).** The QAD leaf inventory
+(`prismaquant/exl3_qad.py:1`) dispatches on the `.atgq1` marker before any mul1
+rule. Fitting is SV-only by default; joint input and output scale fitting needs
+explicit balances. Scale rewrites keep the dtype of each leaf.
+`fit_selected_and_uniform_arms` fits the selected arm and its matched-byte
+uniform control, and verifies the reloaded bytes of both. Promotion of a PQX row
+(`prismaquant/pact_v2_promotion.py:1`) needs a `pqx` receipt block: the pinned
+runtime and wheel digest, disjoint draws, the bind-time route census with no
+fallback, exact resident bytes, both arms fitted and reloaded, a control payload
+no larger than the selected one, and no regression in NLL, PPL, KL or `kl_max`
+at zero tolerance. The Tessera receipt fields stay optional on PQX. ATGQ1 stays
+research until those gates pass on served `vllm-pqx` evidence; no served
+evidence exists yet.
 
 Stage 0 plans DeepSeek-V4.1 text sources from unbuffered shard headers
 (`prismaquant/source_read_plan.py:413`). The planner reads `text_config` and
