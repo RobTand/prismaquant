@@ -19537,6 +19537,7 @@ pq_py_library(
         ":prismaquant/checkpoint_read_scope",
         ":prismaquant/dev_mode",
         ":prismaquant/digests",
+        ":prismaquant/exl3_spec",
         ":prismaquant/fold_alias",
         ":prismaquant/format_registry",
         ":prismaquant/grouped_experts",
