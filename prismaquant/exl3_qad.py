@@ -418,7 +418,8 @@ read_safetensors_header = _qad_read_safetensors_header
 @dataclass(frozen=True)
 class Mul1Leaf:
     """A trellis leaf whose two scales QAD may rewrite. ``codec`` is ``mul1`` (``suh``/``svh``, padded to 128) or
-    ``atgq1`` (``su``/``sv``, unpadded): Stage 4 trains ``rho_v`` on every trellis leaf and ``rho_u`` on ATGQ1."""
+    ``atgq1`` (``su``/``sv``, unpadded). ``scale_gradients`` supports both derivatives on every codec; the default
+    Stage 4 policy trains ``rho_v`` (``sv``) only and keeps the stored input scale bits. A joint fit is opt-in."""
     keys: dict[str, str]
     in_pad: int
     out_pad: int

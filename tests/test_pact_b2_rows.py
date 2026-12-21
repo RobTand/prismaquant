@@ -35,13 +35,53 @@ def test_all_sign_vectors_give_the_exact_quadratic_form():
     assert b2 == 0.5 * float(dw.double().reshape(-1) @ f @ dw.double().reshape(-1))
 
 
-def test_bf16_source_is_scored_against_the_fp32_render_without_bf16_rounding():
-    """258 - (1 + 2^-7) is exact in FP32 and not representable in BF16."""
+def test_fp32_render_subtracts_in_fp32_and_a_source_dtype_render_keeps_its_contract():
+    """258 - (1 + 2^-7) is exact in FP32. In BF16 it rounds to 256: the source-dtype contract of other lanes."""
     source, rendered = torch.tensor([[1 + 2 ** -7]], dtype=torch.bfloat16), torch.tensor([[258.]])
     b2 = _b2({("p", A4): rendered}, [[(("p",), torch.ones(1, 1, dtype=torch.bfloat16), (source,), torch.ones(1, 1, 1))]], 1)
     assert b2[("p", A4)] == (258 - (1 + 2 ** -7)) ** 2 / 2
     b2 = _b2({("p", A4): rendered.bfloat16()}, [[(("p",), torch.ones(1, 1), (source,), torch.ones(1, 1, 1))]], 1)
-    assert b2[("p", A4)] == (258 - (1 + 2 ** -7)) ** 2 / 2
+    assert b2[("p", A4)] == 256.0 ** 2 / 2
+
+
+def test_weight_delta_contract_is_versioned_per_format_and_mixed_versions_are_different_draws():
+    from prismaquant.pact_campaign_probe import FP32_DELTA, SOURCE_DTYPE_DELTA, weight_delta_fields
+    from prismaquant.pact_continuous_surface import measurement_protocol, weight_delta_version
+
+    assert weight_delta_fields(["BF16", "TESSERA_BF16_K1_R1024"]) == dict(weight_delta_contract=SOURCE_DTYPE_DELTA)
+    fields = weight_delta_fields([A4, "EXL3_K3", "BF16"])
+    assert fields == dict(weight_delta_contracts={A4: FP32_DELTA, "BF16": SOURCE_DTYPE_DELTA, "EXL3_K3": FP32_DELTA})
+    doc = dict(total_seqs=2, k_probes=4, seed_base=7, seq_len=8, token_scope="all", probe_distribution="rademacher",
+               temperature=1.0, components=["W", "A", "WA"])
+    old, new = dict(doc, weight_delta_contract=SOURCE_DTYPE_DELTA), dict(doc, **fields)
+    assert measurement_protocol(old) == measurement_protocol(new)  # One probe draw ...
+    assert weight_delta_version(old) != weight_delta_version(new)  # ... priced under two precision contracts.
+
+
+def test_exl3_decode_applies_scales_in_fp32_when_fp32_is_requested():
+    from prismaquant.exl3_pool import decode_linear_tensors
+    from prismaquant.exl3_spec import MUL1_MULTIPLIER
+
+    class Ones:
+        had_k = had_n = 128
+
+        def reconstruct(self, w, wire, rate, first, second):
+            w.fill_(1 + 2 ** -10)
+
+        def preapply_had_l_(self, w, k):
+            return w
+
+        def preapply_had_r_(self, w, n):
+            return w
+
+    scale = torch.full((128,), 1 + 2 ** -10, dtype=torch.float16)
+    tensors = {"trellis": torch.zeros(8, 8, 32, dtype=torch.int16), "suh": scale, "svh": scale,
+               "mul1": torch.tensor(MUL1_MULTIPLIER - 2 ** 32, dtype=torch.int32)}
+    fp32 = decode_linear_tensors(tensors, 128, 128, 2, dtype=torch.float32, backend=Ones(), device="cpu")
+    exact = (torch.tensor(1 + 2 ** -10) * (1 + 2 ** -10)) * (1 + 2 ** -10)
+    assert fp32.dtype == torch.float32 and torch.equal(fp32, torch.full((128, 128), float(exact)))
+    half = decode_linear_tensors(tensors, 128, 128, 2, dtype=torch.float16, backend=Ones(), device="cpu")
+    assert not torch.equal(half.float(), fp32)  # The FP16 request keeps the FP16 scale products.
 
 
 def _case(seed, sequences=5, probes=3, tokens=4, k=8, n=6, skip=(2,)):
@@ -136,3 +176,26 @@ def test_joint_b2_keeps_the_cross_terms_and_reduces_to_b2_for_one_unit():
     assert joint_b2(z, {"a": A4, "b": A2}, 3) == pytest.approx(brute, rel=8 * 2 ** -52)
     one = _sequential((z["a", A4][n].square().sum() / 6).item() for n in range(4))
     assert joint_b2(z, {"a": A4}, 3) == one
+
+
+def test_pqx_prices_refuse_shards_with_different_precision_contracts(tmp_path):
+    """P1-08 negative: an old source-dtype EXL3 shard and a new FP32 shard cannot enter one decision."""
+    from prismaquant.digests import DIRECT_ASCII_STRICT as codec
+    from prismaquant.pact_campaign_io import write
+    from prismaquant.pact_campaign_prices import assemble_exl3_prices
+    from prismaquant.pact_campaign_probe import FP32_DELTA, SOURCE_DTYPE_DELTA
+
+    protocol = dict(total_seqs=2, k_probes=4, seed_base=7, seq_len=8, token_scope="all", probe_distribution="rademacher",
+                    temperature=1.0, components=["W", "A", "WA"])
+    units = {n: dict(structure="dense", in_features=128, out_features=128) for n in ("a", "b")}
+
+    def run(root, second):
+        pins = [write(root, f"{n}.json", codec.encoded(dict(protocol, per_unit={n: {"EXL3_K3": {"b2": 1.0}}}, **c)))
+                for n, c in (("a", dict(weight_delta_contracts={"EXL3_K3": FP32_DELTA})), ("b", second))]
+        return assemble_exl3_prices(dict(units=units, sensitivity=pins), root, root)
+
+    (tmp_path / "ok").mkdir()
+    (tmp_path / "mixed").mkdir()
+    run(tmp_path / "ok", dict(weight_delta_contracts={"EXL3_K3": FP32_DELTA}))
+    with pytest.raises(ValueError, match="different EXL3 B2 draw"):
+        run(tmp_path / "mixed", dict(weight_delta_contract=SOURCE_DTYPE_DELTA))

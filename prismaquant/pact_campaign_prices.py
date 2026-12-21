@@ -72,7 +72,7 @@ def require_price_traces(record, receipt):
 
 
 def cost_table(spec, base, receipt, *, replay_recipe=None, plan=None):
-    from .pact_continuous_surface import measurement_protocol, observation_lower, require_b2_measurement
+    from .pact_continuous_surface import measurement_protocol, observation_lower, require_b2_measurement, weight_delta_version
     from .activation_operators import grid_activation_contract, requires_input_global_scale
     historical = recorded_wave2c(replay_recipe) and spec == (replay_recipe["price"] | {
         k: replay_recipe[k] for k in ("scope", "receipt")})
@@ -92,7 +92,7 @@ def cost_table(spec, base, receipt, *, replay_recipe=None, plan=None):
                     and (plan is None or current_batch < campaign_experts(plan)[1]), "invalid B2 sequence_batch")
         else:
             current_batch = None
-        current = (measurement_protocol(doc), current_batch)
+        current = (measurement_protocol(doc), weight_delta_version(doc), current_batch)
         require(protocol in (None, current), "B2 components used different probes")
         protocol = current
         if not historical:
@@ -237,7 +237,7 @@ def assemble_exl3_prices(spec, base, output):
     """The PQX lane: EXL3 (mul1/RTQ1), ATGQ1, native FP8/NVFP4 and BF16 rows, all priced by measured B2."""
     from .atgq_spec import is_atgq_format_name, parse_atgq_format_name
     from .exl3_spec import NATIVE_LEAF_FORMATS, exl3_check_partition, parse_exl3_format_name
-    from .pact_continuous_surface import measurement_protocol, require_b2_measurement
+    from .pact_continuous_surface import measurement_protocol, require_b2_measurement, weight_delta_version
     from .pact_v2_binder import (EXL3_BYTE_SCOPE, EXL3_COMPAT_STRICT, exl3_fixed_bytes, exl3_schedule_policy,
                                  extended_assignment_rate, unit_allows_half_bits)
 
@@ -251,7 +251,7 @@ def assemble_exl3_prices(spec, base, output):
         draw = (scope, *(doc.get(k) for k in ("plan_inputs_sha256", "weights_sha256", "routing_traces_sha256",
                                                "fit_ids_sha256", "sequence_batch")))
         if "k_probes" in doc:
-            draw += measurement_protocol(doc)
+            draw += measurement_protocol(doc) + weight_delta_version(doc)
         require(protocol in (None, draw), "different EXL3 B2 draw or token_scope")
         protocol = draw
         for name, menu in doc["per_unit"].items():

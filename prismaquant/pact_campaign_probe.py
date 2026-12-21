@@ -230,9 +230,12 @@ def _tiled_scores(name, weight, visits, renders, contracts):
             for fmt in formats:
                 rendered = renders[name, fmt][tile].detach()
                 require(rendered.dtype in (source.dtype, torch.float32), f"render dtype differs from source for {name}")
-                # Subtract in FP32. A subtraction in the source dtype rounds dW to BF16 or FP16 before the cast.
-                work = torch.empty_like(rendered, dtype=torch.float32).copy_(rendered)
-                torch.sub(work, source, out=work)
+                work = torch.empty_like(rendered, dtype=torch.float32)
+                if rendered.dtype == torch.float32:  # FP32_DELTA: a trellis render subtracts in FP32.
+                    work.copy_(rendered)
+                    torch.sub(work, source, out=work)
+                else:  # SOURCE_DTYPE_DELTA: the source-dtype subtraction rounds dW before the FP32 cast.
+                    torch.sub(rendered, source, out=work)
                 for i, (g, rows, _, w_sum, _) in enumerate(batch):
                     w = (gw[i] * work).sum() if single else project(i, g, rows)
                     w_sum[fmt] = w_sum[fmt] + w if fmt in w_sum else w
@@ -254,6 +257,24 @@ def _tiled_scores(name, weight, visits, renders, contracts):
             for start in range(0, weight.shape[0], step):
                 score_tile(batch, slice(start, start + step), step)
     return [{fmt: w[fmt] + a[fmt] if fmt in a else w[fmt] for fmt in w} for w, a in sums]
+
+
+#: The two B2 weight-delta contracts. A trellis render (EXL3 or ATGQ1) is the FP32 decode and subtracts in FP32; every
+#: other render keeps the source dtype, whose subtraction rounds dW to that dtype before the FP32 accumulation.
+SOURCE_DTYPE_DELTA = "source_dtype_render_and_delta_with_fp32_accumulation"
+FP32_DELTA = "fp32_render_and_delta_with_fp32_accumulation"
+
+
+def weight_delta_contract(fmt):
+    return FP32_DELTA if trellis_lane(fmt) is not None else SOURCE_DTYPE_DELTA
+
+
+def weight_delta_fields(formats):
+    """Sensitivity fields: the legacy single contract when every format keeps it, else one contract per format."""
+    contracts = {fmt: weight_delta_contract(fmt) for fmt in sorted(set(formats))}
+    if set(contracts.values()) <= {SOURCE_DTYPE_DELTA}:
+        return dict(weight_delta_contract=SOURCE_DTYPE_DELTA)
+    return dict(weight_delta_contracts=contracts)
 
 
 def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozenset(), *,
@@ -1381,7 +1402,7 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None):
                 **({} if logit_mask is None else {"completion_tokens": int(logit_mask.sum())}),
                 **({} if configured_batch == default_batch else {"sequence_batch": configured_batch}),
                 probe_distribution="rademacher", components=["W", "A", "WA"],
-                weight_delta_contract="source_dtype_render_and_delta_with_fp32_accumulation")
+                **weight_delta_fields(fmt for menu in cells.values() for fmt in menu))
             cost_ref["sensitivity"] = write(directory, "sensitivity.json", codec.encoded(cost))
         manifest = dict(block=name, start=start, end=end, inputs=sub_spec, **observation,
             hessian_sha256=spec["hessian_reference"]["sha256"], **cost_ref,

@@ -190,7 +190,7 @@ def decode_linear_tensors(tensors, in_features, out_features, rate=None, *, dtyp
         sides = descriptor.rotation_dict["sides"]
         if sides in ("in_out", "in_only"):
             w = backend.preapply_had_l_(w, backend.had_k)
-        if descriptor.scale_dtype == "bf16":
+        if descriptor.scale_dtype == "bf16" or dtype == torch.float32:  # An FP32 request applies the scales in FP32.
             w = w.float()
         w *= suh.unsqueeze(1)
         if sides in ("in_out", "out_only"):

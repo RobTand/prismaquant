@@ -112,6 +112,12 @@ def measurement_protocol(doc):
                                   "temperature", "components", *(("completion_tokens",) if completion else ())))
 
 
+def weight_delta_version(doc):
+    """The render and subtraction precision contract of a B2 shard. Shards of one decision must share it."""
+    contracts = doc.get("weight_delta_contracts")
+    return doc.get("weight_delta_contract"), None if contracts is None else tuple(sorted(contracts.items()))
+
+
 def observation_lower(row):
     """Read a complete price or a downward-rounded finite-schedule prefix."""
     if row.get("status") == "early_stopped_lower_bound":

@@ -1,6 +1,6 @@
 """Per-sequence Stage 1 B2 rows and their exact frontier replays.
 
-``measure_b2(..., rows=B2Rows(S, P))`` keeps, per (unit, format) and from the same draw as ``b2``:
+``measure_b2(..., sequence_rows=B2Rows(S, P))`` keeps, per (unit, format) and from the same draw as ``b2``:
 
 - ``b2_seq[n] = sum_p z[n, p]^2 / (2P)``, the R9 population basis. Its ``ordered_sum`` equals ``b2`` bit for bit.
 - the signed probe projections ``z[n, p] = <g, x dW^T>``, so a replay keeps the cross-unit terms (H4);
