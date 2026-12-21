@@ -312,13 +312,24 @@ def test_seven_hardware_aware_pact_v2_profiles():
     assert resolve_pqx_hardware_profile("sm_120").name == "blackwell_sm120"
     assert resolve_pqx_hardware_profile("sm_121a").name == "gb10"
 
-    # Dispatch regimes across decode (M=1, M=8) and prefill (M=64, M=512); P1-1 block/MXFP8 -> dequant_blas
+    # P1-1: GB10 (sm_121a) tracks has_hw_mxfp4=False separately from has_hw_fp4=True (WS-16 live receipt).
+    gb10 = resolve_pqx_hardware_profile("gb10")
+    assert gb10.has_hw_fp4 is True and gb10.has_hw_mxfp4 is False and gb10.has_hw_fp8 is True
+    sm120 = resolve_pqx_hardware_profile("blackwell_sm120")
+    assert sm120.has_hw_fp4 is True and sm120.has_hw_mxfp4 is True and sm120.has_hw_fp8 is True
+    for non_bw in ("rtx3080_sm86", "ada_sm89", "rx9070xt_gfx1201", "strix_halo_gfx1151", "apple_m5_metal"):
+        p_non_bw = resolve_pqx_hardware_profile(non_bw)
+        assert p_non_bw.has_hw_fp4 is False and p_non_bw.has_hw_mxfp4 is False
+
+    # Dispatch regimes across decode (M=1, M=8) and prefill (M=64, M=512); P1-1 block/MXFP8 & GB10 MXFP4 -> dequant_blas
     assert pqx_dispatch_regime("gb10", "NVFP4", 1) == "native_gemv"
     assert pqx_dispatch_regime("gb10", "NVFP4", 64) == "hw_fp4"
+    assert pqx_dispatch_regime("gb10", "MXFP4", 64) == "dequant_blas"
     assert pqx_dispatch_regime("blackwell_sm120", "MXFP4", 64) == "hw_fp4"
     assert pqx_dispatch_regime("gb10", "FP8_E4M3", 64) == "hw_fp8"
     assert pqx_dispatch_regime("gb10", "FP8_E4M3_BLOCK", 64) == "dequant_blas"
     assert pqx_dispatch_regime("gb10", "MXFP8_E4M3", 64) == "dequant_blas"
+    assert estimate_pqx_linear_ms("gb10", "NVFP4", 4096, 4096, 512) < estimate_pqx_linear_ms("gb10", "MXFP4", 4096, 4096, 512)
     assert pqx_dispatch_regime("ada_sm89", "FP8_E4M3", 64) == "hw_fp8"
     assert pqx_dispatch_regime("ada_sm89", "FP8_E4M3_BLOCK", 64) == "dequant_blas"
     assert pqx_dispatch_regime("ada_sm89", "NVFP4", 64) == "dequant_blas"

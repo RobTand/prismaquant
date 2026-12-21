@@ -31,6 +31,7 @@ class PqxHardwareProfile:
     fp8_tflops: float  # 0.0 when silicon has no native FP8 tensor cores
     fp4_tflops: float  # 0.0 when silicon has no native FP4 tensor cores
     has_hw_fp4: bool
+    has_hw_mxfp4: bool
     has_hw_fp8: bool
     decode_m_threshold: int
     hw_fp8_m_threshold: int
@@ -56,6 +57,7 @@ _PROFILES = (
         fp8_tflops=200.0,
         fp4_tflops=400.0,
         has_hw_fp4=True,
+        has_hw_mxfp4=False,
         has_hw_fp8=True,
         decode_m_threshold=8,
         hw_fp8_m_threshold=32,
@@ -74,6 +76,7 @@ _PROFILES = (
         fp8_tflops=838.0,
         fp4_tflops=1676.0,
         has_hw_fp4=True,
+        has_hw_mxfp4=True,
         has_hw_fp8=True,
         decode_m_threshold=8,
         hw_fp8_m_threshold=32,
@@ -92,6 +95,7 @@ _PROFILES = (
         fp8_tflops=0.0,
         fp4_tflops=0.0,
         has_hw_fp4=False,
+        has_hw_mxfp4=False,
         has_hw_fp8=False,
         decode_m_threshold=8,
         hw_fp8_m_threshold=0,
@@ -110,6 +114,7 @@ _PROFILES = (
         fp8_tflops=330.0,
         fp4_tflops=0.0,
         has_hw_fp4=False,
+        has_hw_mxfp4=False,
         has_hw_fp8=True,
         decode_m_threshold=8,
         hw_fp8_m_threshold=32,
@@ -128,6 +133,7 @@ _PROFILES = (
         fp8_tflops=194.0,
         fp4_tflops=0.0,
         has_hw_fp4=False,
+        has_hw_mxfp4=False,
         has_hw_fp8=True,
         decode_m_threshold=8,
         hw_fp8_m_threshold=32,
@@ -146,6 +152,7 @@ _PROFILES = (
         fp8_tflops=0.0,
         fp4_tflops=0.0,
         has_hw_fp4=False,
+        has_hw_mxfp4=False,
         has_hw_fp8=False,
         decode_m_threshold=8,
         hw_fp8_m_threshold=0,
@@ -164,6 +171,7 @@ _PROFILES = (
         fp8_tflops=0.0,
         fp4_tflops=0.0,
         has_hw_fp4=False,
+        has_hw_mxfp4=False,
         has_hw_fp8=False,
         decode_m_threshold=8,
         hw_fp8_m_threshold=0,
@@ -207,8 +215,12 @@ def pqx_dispatch_regime(target: str | PqxHardwareProfile, fmt: str, batch_tokens
         raise ValueError(f"unsupported PQX format {fmt!r}")
     if batch_tokens <= p.decode_m_threshold:
         return "native_gemv"
-    if fmt in ("NVFP4", "MXFP4"):
+    if fmt == "NVFP4":
         if p.has_hw_fp4 and batch_tokens >= p.hw_fp4_m_threshold:
+            return "hw_fp4"
+        return "dequant_blas"
+    if fmt == "MXFP4":
+        if p.has_hw_mxfp4 and batch_tokens >= p.hw_fp4_m_threshold:
             return "hw_fp4"
         return "dequant_blas"
     if fmt == "FP8_E4M3":
