@@ -27,21 +27,40 @@ def _pack(windows, k2):
     return np.packbits(bits.astype(np.uint8), axis=-1).copy().view(">u4").astype("<u4").view("<i2")
 
 
+def _disjoint(*tensors):
+    spans = sorted((t.data_ptr(), t.data_ptr() + t.numel() * t.element_size()) for t in tensors if t.numel())
+    return all(a_end <= b_start for (_, a_end), (b_start, _) in zip(spans, spans[1:]))
+
+
 class StreamBackend:
+    """Enforces the C++ ABI checks of ``atgq_encode_host.cu``: dtypes, 2-D shapes, contiguity, workspace size and
+    disjoint outputs. Its search ignores the targets and returns windows of a seeded random stream."""
+    WORK_PER_TILE = 256 * 4
+
     def __init__(self, seed):
-        self.gen, self.calls = torch.Generator().manual_seed(seed), 0
+        self.gen, self.calls, self.precisions = torch.Generator().manual_seed(seed), 0, set()
 
     def atgq_trellis_search_workspace_bytes(self, tiles, k2):
-        return 0
+        return tiles * self.WORK_PER_TILE
 
     def atgq_trellis_search(self, x, gain, k2, codes, values, work, *, prev=None, cut=0, affine=False):
+        t = x.shape[0]
+        for tensor, dtype in ((x, torch.float32), (gain, torch.float16), (codes, torch.int16), (values, torch.float32)):
+            assert tensor.dtype == dtype and tensor.shape == (t, 256) and tensor.is_contiguous()
+        assert work.dtype == torch.uint8 and work.ndim == 1 and work.is_contiguous()
+        assert work.numel() >= self.atgq_trellis_search_workspace_bytes(t, k2)
+        assert _disjoint(x, gain, codes, values, work) and prev is None and cut == 0
         self.calls += 1
-        stream = torch.randint(-2 ** 15, 2 ** 15, (len(x), 1, 8 * k2), generator=self.gen, dtype=torch.int16)
-        windows = atgq_spec.atgq_windows(stream, k2 // 2 if k2 % 2 == 0 else k2 / 2).reshape(len(x), 256)
+        self.precisions.add(torch.backends.mkldnn.matmul.fp32_precision)
+        stream = torch.randint(-2 ** 15, 2 ** 15, (t, 1, 8 * k2), generator=self.gen, dtype=torch.int16)
+        windows = atgq_spec.atgq_windows(stream, k2 // 2 if k2 % 2 == 0 else k2 / 2).reshape(t, 256)
         codes.copy_(windows.to(torch.int16))
-        values.copy_(atgq_spec.codeword_values(windows))
+        values.copy_(atgq_spec.codeword_values(windows).float())
 
     def atgq_pack(self, windows, k2, out):
+        t = windows.shape[0]
+        assert windows.dtype == out.dtype == torch.int16 and windows.shape == (t, 256) and out.shape == (t, 8 * k2)
+        assert windows.is_contiguous() and out.is_contiguous() and _disjoint(windows, out)
         out.copy_(torch.from_numpy(_pack(windows.numpy().view(np.uint16), k2).copy()))
 
 
@@ -154,3 +173,67 @@ def test_stage1_reads_and_renders_an_atgq1_pool_entry(tmp_path):
         scored_wires({"a": weights["a"]}, [fmt], tmp_path, wrong, {}, {})
     with pytest.raises((ValueError, FileNotFoundError)):
         scored_wires({"a": weights["a"][:, :32]}, [fmt], tmp_path, catalog, {}, {})
+
+
+def test_encoder_runs_at_ieee_fp32_and_matches_the_abi(monkeypatch):
+    """P1-03: the fake refuses any dtype, shape, workspace or overlap that the C++ entry points refuse."""
+    weights, grams = _inputs(9)
+    backend = StreamBackend(1)
+    encoded = atgq_encode.encode_linear(weights["a"], grams["a"], 2.5, backend=backend)
+    assert backend.precisions == {"ieee"} and encoded.precision == "ieee_fp32" and encoded.candidate == "ldl"
+    assert encoded.tensors["ext.trellis"].shape == (3, 2, 40)
+
+
+def test_dead_channels_store_exact_zeros_and_live_ones_stay_normal():
+    """P1-04: verified dead rows and columns store zero; an all-zero operator and an all-zero Gram encode."""
+    weights, grams = _inputs(11)
+    w = weights["a"].clone()
+    w[:, 5] = 0  # input channel 5 is dead
+    w[7] = 0  # output channel 7 is dead
+    encoded = atgq_encode.encode_linear(w, grams["a"], 4, backend=StreamBackend(2))
+    su, sv = encoded.tensors["su"], encoded.tensors["sv"]
+    assert su[5] == 0 and sv[7] == 0 and (su[torch.arange(48) != 5] != 0).all() and (sv[torch.arange(32) != 7] != 0).all()
+    assert (su[su != 0].abs().float() >= 2 ** -14).all()
+    zero = atgq_encode.encode_linear(torch.zeros(32, 48), grams["a"], 4, backend=StreamBackend(3))
+    assert not zero.tensors["su"].any() and not zero.tensors["sv"].any() and zero.proxy_error == 0
+    silent = atgq_encode.encode_linear(weights["a"], torch.zeros(48, 48), 4, backend=StreamBackend(4))
+    assert silent.metric == "identity" and silent.tensors["su"].all()
+
+
+@pytest.mark.parametrize("change", ["nan_weight", "inf_gram", "asymmetric", "negative_diagonal"])
+def test_invalid_inputs_fail_closed(change):
+    weights, grams = _inputs(12)
+    w, h = weights["a"].clone(), grams["a"].clone()
+    if change == "nan_weight":
+        w[0, 0] = float("nan")
+    elif change == "inf_gram":
+        h[1, 1] = float("inf")
+    elif change == "asymmetric":
+        h[0, 1] += 10.0
+    else:
+        h[2, 2] = -1.0
+    with pytest.raises(ValueError, match="nonfinite weight or invalid Gram"):
+        atgq_encode.encode_linear(w, h, 4, backend=StreamBackend(5))
+
+
+def test_store_scales_refuses_unverified_zeros_and_sign_changes():
+    live = torch.tensor([True, True])
+    with pytest.raises(ValueError, match="unverified"):
+        atgq_encode.store_scales(torch.tensor([1.0, 0.0]), torch.tensor([1.0, 1.0]), live, live)
+    su, sv, dtype = atgq_encode.store_scales(torch.tensor([1.0, -2.0]), torch.tensor([3.0, 4.0]), live, live)
+    assert dtype == "fp16" and su[1] < 0
+
+
+def test_routed_candidate_covers_every_weight_and_records_its_choice():
+    """P1-04 optional routed search: route-weighted Gram, p4/p6 choice, coverage floor, tile-max gain, zero clips."""
+    gen = torch.Generator().manual_seed(13)
+    w = torch.randn(32, 48, generator=gen)
+    w[3, 4] = 40.0  # an outlier that a plain fit clips
+    x, p = torch.randn(200, 48, generator=gen), torch.rand(200, generator=gen)
+    h = atgq_encode.routed_gram(x, p)
+    expected = torch.einsum("ti,tj,t->ij", x.double(), x.double(), p.double() ** 2)
+    assert torch.allclose(h.double(), expected, rtol=0, atol=2 ** -20 * float(expected.abs().max()))  # one FP32 cast
+    encoded = atgq_encode.encode_linear(w, h, 6, backend=StreamBackend(6), routed=True)
+    assert encoded.candidate in ("routed_p4_cover_tile", "routed_p6_cover_tile") and encoded.metric == "routed_gram"
+    book = atgq_spec.codeword_values(torch.arange(65536)).float()
+    assert atgq_encode.clip_count(w.T, encoded.tensors["su"], encoded.tensors["sv"], book) == 0
