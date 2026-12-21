@@ -294,3 +294,17 @@ def test_stage1_space_reserves_retained_rows_and_projection_scratch():
     kept = stage1_space({"p": weight}, {"p": record}, cuda=True, sigma_bytes=0, graph_bytes=0, sequence_rows=rows)
     assert kept.renders - plain.renders == 8 * (256 * 16 + 256 + 48 + 256 * 16 * 48)
     assert kept.score - plain.score == 8 * STAGE1_TILE_ELEMENTS
+
+
+def test_stage1_space_reserves_the_fold_projection_scratch():
+    """R2 #6: K = 5120, N = 48. One FP64 K x K Gram alone is 209,715,200 B, far above the ATGQ1 decode workspace; a
+    fold group reserves every live projection temporary during decode."""
+    from prismaquant.pact_campaign_workspace import FOLD_KK_TENSORS, fold_workspace_bytes, stage1_space
+
+    w = torch.empty(48, 5120, dtype=torch.bfloat16, device="meta")
+    record = dict(cache_key=dict(quant_format="atgq1", rate=4), size=1)
+    plain = stage1_space({"p": w}, {"p": record}, cuda=True, sigma_bytes=0, graph_bytes=0)
+    folded = stage1_space({"p": w}, {"p": record}, cuda=True, sigma_bytes=0, graph_bytes=0, fold=True)
+    gram = 8 * 5120 * 5120
+    assert gram == 209_715_200 and plain.decode < gram
+    assert folded.decode == fold_workspace_bytes(48, 5120) >= FOLD_KK_TENSORS * gram

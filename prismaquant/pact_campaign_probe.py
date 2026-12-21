@@ -1047,6 +1047,32 @@ def _check_hout_token_scope(spec, base, token_scope):
             f"hout_diags token_scope {hout_scope!r} differs from Stage 1 token_scope {token_scope!r}")
 
 
+def stage1_wires(rosters, base, plan, diags=None):
+    """``(root, catalog)`` of each Stage 1 shard, checked against its roster. On the PQX lane only the physical trellis
+    formats have producer records; a native leaf (``BF16``, ``FP8_E4M3``, ``NVFP4``) has none and renders from the
+    source."""
+    from .exl3_spec import NATIVE_LEAF_FORMATS
+    from .pact_campaign_wire import stage1_wire_catalog
+
+    native = NATIVE_LEAF_FORMATS if plan.get("lane") == "exl3" else ()
+    wires = []
+    for sub_spec, _, members, formats in rosters:
+        root, catalog = stage1_wire_catalog(sub_spec, base, plan, diags=diags)
+        physical = [f for f in formats if f not in native]
+        if "unit_formats" in sub_spec:
+            requested = sub_spec["unit_formats"]
+            require(set(physical) <= catalog.keys(), "wire shard format roster differs")
+            require(all(n in catalog[f] for n, menu in requested.items() for f in menu if f not in native),
+                    "wire shard member roster differs")
+            catalog = {f: {n: catalog[f][n] for n, menu in requested.items() if f in menu} for f in physical}
+        else:
+            require(catalog.keys() == set(physical), "wire shard format roster differs")
+            roster = set(members)
+            require(all(units.keys() == roster for units in catalog.values()), "wire shard member roster differs")
+        wires.append((root, catalog))
+    return wires
+
+
 def stage1(spec, base, output, *, device="cuda", exl3_backend=None, folds=None):
     """``folds(plan, fit, wires) -> {shard: folder}`` is the Stage 1b hook (``pact_stage1b.stage1b``)."""
     with ExitStack() as lifetime:
@@ -1064,7 +1090,7 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
     from .pact_campaign_io import stage1_sequence_batch
     from importlib.util import find_spec
     from .memory_management import release_streamed_anchor_allocator_cache, reserve_allocation
-    from .pact_campaign_wire import campaign_rosters, render_groups, scored_wires, stage1_wire_catalog
+    from .pact_campaign_wire import campaign_rosters, render_groups, scored_wires
     from .pact_campaign_workspace import stage1_space, stage1_waves, reserve_stage1_wave
     from .pact_planning_contracts import completion_logit_mask, stage1_token_scope
 
@@ -1076,20 +1102,8 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
     configured_batch = stage1_sequence_batch(plan, spec)
     topology = read_pin(base, spec["topology"])
     rosters = campaign_rosters(plan, topology, spec, "Stage 1", base)
-    wires = []
     diags = read_tensors(base, spec["hout_diags"]) if "hout_diags" in spec else None
-    for sub_spec, _, members, formats in rosters:
-        root, catalog = stage1_wire_catalog(sub_spec, base, plan, diags=diags)
-        if "unit_formats" in sub_spec:
-            requested = sub_spec["unit_formats"]
-            require(set(formats) <= catalog.keys(), "wire shard format roster differs")
-            require(all(n in catalog[f] for n, menu in requested.items() for f in menu), "wire shard member roster differs")
-            catalog = {f: {n: catalog[f][n] for n, menu in requested.items() if f in menu} for f in formats}
-        else:
-            require(catalog.keys() == set(formats), "wire shard format roster differs")
-            roster = set(members)
-            require(all(units.keys() == roster for units in catalog.values()), "wire shard member roster differs")
-        wires.append((root, catalog))
+    wires = stage1_wires(rosters, base, plan, diags)
     from .pact_campaign_io import embedding_catalog, owns_lookup
     planned = plan.get("embedding", {})
     # A raw-only menu has no wire to pin; its first decoder shard still scores the lookup.
@@ -1220,9 +1234,9 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
         fixed_block = rosters[i][1]["module"] in fixed
         weights = {n: weights_by_shard[i][n] for n in names}
         rows = B2Rows(len(fit), spec["k_probes"]) if folders else None
-        charge = stage1_space(weights, wires[i][1][aliases[0]], cuda=fit.device.type != "cpu", sigma_bytes=sigma,
+        charge = stage1_space(weights, wires[i][1].get(aliases[0], {}), cuda=fit.device.type != "cpu", sigma_bytes=sigma,
                               gpu_unpack=gpu_unpack, graph_bytes=0 if fixed_block else layer_bytes(layer_of[i]),
-                              sequence_rows=rows)
+                              sequence_rows=rows, fold=any(map(is_fold, aliases)))
         # Each fold alias holds a second FP32 render; every alias keeps its own sequence rows.
         extra = sum(map(is_fold, aliases)) * sum(4 * w.numel() for w in weights.values()) + (len(aliases) - 1) * sum(
             rows.retained_bytes(w.shape[0]) for w in weights.values()) if rows else 0

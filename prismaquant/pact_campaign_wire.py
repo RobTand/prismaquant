@@ -18,7 +18,7 @@ from .atgq_lane import pqx_format, render_production as render_atgq, trellis_lan
 from .atgq_spec import QUANT_FORMAT as ATGQ_FORMAT, atgq_linear_bytes, format_atgq_name, is_atgq_format_name
 from .exl3_lane import descriptor_for_format, render_production as render_exl3
 from .exl3_pool import CacheKey, Exl3Reader
-from .exl3_spec import COMPAT_STRICT, resolve_cohort_capabilities, trellis_linear_bytes
+from .exl3_spec import COMPAT_STRICT, NATIVE_LEAF_FORMATS, resolve_cohort_capabilities, trellis_linear_bytes
 from .pact_campaign_io import bind_source, campaign_fit_draw, campaign_json, require_fit_calibration, shard_suffix, require_hessian_source, measured_environment, pin, read_pin, require, routed_hessian_policy, write, require_spark_host
 from .pact_campaign_plan import (
     WINDOW_POLICY_KEYS, expected_recipe_window_source, output_head_tensor, refinement_blocks, requested_formats,
@@ -1108,6 +1108,7 @@ def stage1_wire_catalog(spec, base, plan, *, diags=None):
         policy = _exl3_wire_policy(plan)
         pools = _exl3_wire_pools(spec, base, shard, root)
         pool = Exl3Reader(pools)
+        require(not shard["catalog"].keys() & NATIVE_LEAF_FORMATS.keys(), "a native PQX leaf has no producer record")
         for fmt, group in shard["catalog"].items():
             for name, record in group.items():
                 key = _exl3_wire_key(name, fmt, record, **policy)

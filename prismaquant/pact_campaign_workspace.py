@@ -31,15 +31,40 @@ class Stage1Space(NamedTuple):
                                cpu_bytes=self.score_host, device_bytes=self.renders + self.score))
 
 
-def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack=True, lookup=False, sequence_rows=None):
+#: Live FP64 tensors at the peak of ``pact_scale_projection.project_scales`` (Stage 1b): K x K are the metric H, the
+#: product D and its symmetrized copy, the Schur complement with its row and column selections, the cross term and the
+#: Cholesky factor; N x K are W, W_hat, dW, P = dW H, Q = W_hat H, the Fisher-weighted W_hat and two transients.
+FOLD_KK_TENSORS, FOLD_NK_TENSORS = 8, 8
+#: A native PQX leaf renders through its stock quantizer: the FP32 upcast, the scaled codes and the FP32 dequantized
+#: result live together before the cast back to the source dtype.
+NATIVE_RENDER_FP32_COPIES = 3
+
+
+def fold_workspace_bytes(out_features, in_features):
+    """Bytes of the Stage 1b projection temporaries of one ``[N, K]`` weight."""
+    return 8 * (FOLD_KK_TENSORS * in_features ** 2 + FOLD_NK_TENSORS * out_features * in_features)
+
+
+def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack=True, lookup=False, sequence_rows=None,
+                 fold=False):
     """Charge source hashing and one producer role decode at a time.
 
     ``sequence_rows`` (a ``pact_b2_rows.B2Rows``) adds the rows each key retains for the whole draw to the render bytes
-    and the tiled scale-row scratch (two FP32 tiles) to the scoring workspace."""
+    and the tiled scale-row scratch (two FP32 tiles) to the scoring workspace. A weight without a producer record is a
+    native PQX leaf: no file, its stock quantizer's FP32 work. ``fold`` adds the Stage 1b projection temporaries, which
+    live after the encoder render is decoded and before its fold is rendered."""
     host = decode = score = wires = 0
     for name, w in weights.items():
         host = max(host, w.nbytes * (1 if w.is_contiguous() else 2) if cuda else 0)
-        record = records[name]
+        if fold:
+            decode = max(decode, fold_workspace_bytes(*w.shape))
+        record = records.get(name)
+        if record is None:
+            decode = max(decode, NATIVE_RENDER_FP32_COPIES * 4 * w.numel())
+            if graph_bytes:
+                tile = min(w.numel(), max(w.shape[1], STAGE1_TILE_ELEMENTS))
+                score = max(score, graph_bytes if lookup else graph_bytes + 32 * tile)
+            continue
         parts = wire_roles(record)
         if "cache_key" in record:
             key = record["cache_key"]
@@ -92,7 +117,7 @@ def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack
         decode += host + sigma_bytes
         host = 0
     # A trellis render is the FP32 decode (dW is scored in FP32), whatever the source dtype.
-    renders = sum(4 * w.numel() if "cache_key" in records[name] else w.nbytes for name, w in weights.items())
+    renders = sum(4 * w.numel() if "cache_key" in records.get(name, {}) else w.nbytes for name, w in weights.items())
     if sequence_rows is not None:
         renders += sum(sequence_rows.retained_bytes(w.shape[0]) for w in weights.values())
         score += 8 * STAGE1_TILE_ELEMENTS

@@ -59,3 +59,46 @@ def test_mixed_pqx_menu_runs_with_tessera_blocked(tmp_path):
     result = subprocess.run([sys.executable, "-c", SCRIPT, str(tmp_path)], cwd=ROOT, capture_output=True, text=True)
     assert result.returncode == 0 and result.stdout.strip() == "OK", result.stderr[-2000:]
 
+
+def test_a_mixed_menu_passes_the_stage1_roster_catalog_and_reservation(tmp_path):
+    """R2 #4: the PQX lane validates only the physical trellis records against the pool; native leaves come from the
+    plan and reserve their stock-quantizer render without a producer file."""
+    from dataclasses import asdict
+    import pytest
+    import torch
+    from prismaquant import atgq_spec
+    from prismaquant.digests import DIRECT_ASCII_STRICT as codec
+    from prismaquant.exl3_cache import Exl3Cache
+    from prismaquant.exl3_pool import CacheKey
+    from prismaquant.pact_campaign_io import write
+    from prismaquant.pact_campaign_probe import stage1_wires
+    from prismaquant.pact_campaign_wire import render_groups
+    from prismaquant.pact_campaign_workspace import NATIVE_RENDER_FP32_COPIES, stage1_space
+
+    menu = ["ATGQ1_KA4_M0000", "BF16", "FP8_E4M3", "NVFP4"]
+    weight = torch.randn(32, 64, generator=torch.Generator().manual_seed(3)).bfloat16()
+    key = CacheKey("p", 4, "atgq1_cubic", "src", "cal", "enc", 0.025, 19021, "refit_p2", "ieee_fp32", quant_format="atgq1")
+    tensors = {"ext.trellis": torch.zeros(4, 2, 64, dtype=torch.int16),
+               "atgq1": torch.tensor(atgq_spec.MARKER, dtype=torch.int32),
+               "su": torch.full((64,), 0.01, dtype=torch.float16), "sv": torch.ones(32, dtype=torch.float16)}
+    cache = Exl3Cache(tmp_path / "pool")
+    cache.put_tensors(key, tensors)
+    record = dict(cache_key=asdict(key), file=key.path, size=cache.get(key)["size"])
+    plan = dict(lane="exl3", stacks={})
+
+    def roster(catalog, name):
+        shard = write(tmp_path, f"{name}.json", codec.encoded(dict(inputs={}, catalog=catalog, pools=["pool"])))
+        return [(dict(wire_shard=shard), dict(module="m"), ["p"], menu)]
+
+    (root, catalog), = stage1_wires(roster({menu[0]: {"p": record}}, "ok"), tmp_path, plan)
+    assert catalog.keys() == {menu[0]}
+    for group in render_groups(catalog, menu, "p", root):
+        fmt = group[0][0]
+        charge = stage1_space({"p": weight}, catalog.get(fmt, {}), cuda=True, sigma_bytes=0, graph_bytes=0)
+        native = fmt != menu[0]
+        assert charge.renders == (weight.nbytes if native else 4 * weight.numel())
+        assert not native or charge.decode == NATIVE_RENDER_FP32_COPIES * 4 * weight.numel()
+    with pytest.raises(ValueError, match="no producer record"):  # A producer file for a native leaf is refused.
+        stage1_wires(roster({menu[0]: {"p": record}, "BF16": {"p": record}}, "native"), tmp_path, plan)
+    with pytest.raises(ValueError, match="format roster differs"):  # The trellis record must be there.
+        stage1_wires(roster({}, "missing"), tmp_path, plan)
