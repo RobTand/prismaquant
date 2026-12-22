@@ -523,6 +523,331 @@ def encode_utq_linear(weight, hess, rate, *, backend=None, order=2, sigma_reg=No
                       sigma_reg=resolved_sigma, beta=resolved_beta)
 
 
+def untied_lm_head_resident_delta(in_features: int, vocab_size: int, rate: int | float = 6, *, has_bias: bool = False) -> int:
+    """Exact resident bytes added when untying a tied BF16/FP16 ``lm_head`` into a UTQ1 leaf (Rank 8 Stage A).
+
+    The input embedding stays resident in its original precision; the untied UTQ1 ``lm_head`` leaf adds
+    ``utq_linear_bytes(in_features, vocab_size, rate, has_bias=has_bias).resident_bytes``.
+    """
+    return utq_spec.utq_linear_bytes(in_features, vocab_size, rate, has_bias=has_bias).resident_bytes
+
+
+def _stratified_tile_sample(tile_energies, *, max_tiles=GAIN_TILES, k_top=64):
+    """Deterministic Horvitz-Thompson stratified tile sampler (top ``k_top`` energy tiles + uniform tail strata)."""
+    import torch
+
+    n_tiles = int(tile_energies.numel())
+    if n_tiles <= max_tiles:
+        return (
+            torch.arange(n_tiles, dtype=torch.long, device=tile_energies.device),
+            torch.ones(n_tiles, dtype=torch.float64, device=tile_energies.device),
+        )
+    order = torch.argsort(tile_energies, descending=True, stable=True)
+    top_ix = order[:k_top]
+    rest = order[k_top:]
+    n_rest = int(rest.numel())
+    n_strata = max_tiles - k_top
+    picks = [top_ix]
+    weights = [torch.ones(k_top, dtype=torch.float64, device=tile_energies.device)]
+    for s in range(n_strata):
+        a = (s * n_rest) // n_strata
+        b = ((s + 1) * n_rest) // n_strata
+        if b > a:
+            picks.append(rest[a + (b - a) // 2:a + (b - a) // 2 + 1])
+            weights.append(torch.tensor([float(b - a)], dtype=torch.float64, device=tile_energies.device))
+    return torch.cat(picks), torch.cat(weights)
+
+
+def _search_batched(backend, x, gain, k2, max_tiles):
+    """Chunked ABI call to ``utq_trellis_search`` keeping GPU workspace bounded by ``max_tiles``."""
+    import torch
+
+    tiles = x.shape[0]
+    if tiles <= max_tiles:
+        return _search(backend, x, gain, k2)
+    codes = torch.empty((tiles, 256), dtype=torch.int16, device=x.device)
+    values = torch.empty((tiles, 256), dtype=torch.float32, device=x.device)
+    for s0 in range(0, tiles, max_tiles):
+        s1 = min(tiles, s0 + max_tiles)
+        values[s0:s1], codes[s0:s1] = _search(backend, x[s0:s1], gain[s0:s1], k2)
+    return values, codes
+
+
+def _tile16_weighted_quad(w_cpu, z_cpu, su, sv, h0, p_eff, device, col_chunk):
+    """Fixed 16-column-tile FP64 quadratic loss ``tr((Q - W)^T H0 (Q - W) diag(p_eff))``, 0-ULP invariant to ``col_chunk``."""
+    import torch
+
+    m, n = w_cpu.shape
+    su_f = su.to(device=device, dtype=torch.float32).view(m, 1)
+    sv_f = sv.to(device=device, dtype=torch.float32).view(1, n)
+    h0_d = h0.double()
+    total = 0.0
+    for c0 in range(0, n, col_chunk):
+        c1 = min(n, c0 + col_chunk)
+        wc = w_cpu[:, c0:c1].to(device=device, dtype=torch.float32)
+        zc = z_cpu[:, c0:c1].to(device=device, dtype=torch.float32)
+        qc = zc * su_f * sv_f[:, c0:c1]
+        ec = (qc - wc).double()
+        # Reduce strictly per 16-column tile block so the sum is 0-ULP independent of col_chunk.
+        for b0 in range(0, c1 - c0, 16):
+            eb = ec[:, b0:b0 + 16].contiguous()
+            pb = p_eff[0, c0 + b0:c0 + b0 + 16].double()
+            total += float(((eb * (h0_d @ eb)) * pb[None, :]).sum().item())
+    return total
+
+
+def encode_utq_lm_head(
+    weight,
+    hess,
+    rate=6,
+    *,
+    col_fisher=None,
+    backend=None,
+    order=6,
+    beta=0.5,
+    p_damp=0.1,
+    gain_floor=1.0 / 256.0,
+    sigma_reg=SIGMA_REG,
+    col_chunk=8192,
+    max_search_tiles=2048,
+):
+    """Stream-encode a large-vocabulary ``lm_head [vocab_size, hidden_size]`` at UTQ1 ``rate`` (Rank 8 Stage A).
+
+    Streams output columns in ``col_chunk`` multiples of 16 while preserving exact global scales,
+    stratified tile grid search, Block-16 ``H_sum`` ActOrder + half-feedback LDL encoding, 2-pass FP64
+    full-H Cholesky scale refit, PQX 6.3 scale balancing, and 0-ULP ``col_chunk`` invariance on stateless
+    search backends.
+    """
+    import math
+    import torch
+    from .ieee_matmul import ieee_matmul_ctx
+
+    backend = encoder_backend(backend)
+    k2 = utq_spec.k2_of(rate)
+    _check_encode(isinstance(weight, torch.Tensor) and weight.ndim == 2, "lm_head weight must be 2-D")
+    n, m = int(weight.shape[0]), int(weight.shape[1])
+    utq_spec.require_aligned(m, n, "lm_head")
+    _check_encode(type(col_chunk) is int and col_chunk > 0 and col_chunk % 16 == 0, "col_chunk must be a positive multiple of 16")
+    _check_encode(type(max_search_tiles) is int and max_search_tiles > 0, "max_search_tiles")
+    _check_encode(isinstance(beta, (int, float)) and math.isfinite(beta) and 0.0 <= beta <= 0.5, "beta in [0, 0.5]")
+    _check_encode(isinstance(p_damp, (int, float)) and math.isfinite(p_damp) and 0.0 <= p_damp <= 1.0, "p_damp in [0, 1]")
+    _check_encode(isinstance(gain_floor, (int, float)) and math.isfinite(gain_floor) and 0.0 < gain_floor <= 1.0, "gain_floor")
+    _check_encode(type(order) is int and order >= 2, "order >= 2")
+
+    hess = hess.detach().float()
+    device = hess.device
+    _check_encode(
+        hess.shape == (m, m) and bool(torch.isfinite(hess).all())
+        and bool(torch.allclose(hess, hess.T)) and bool((hess.diagonal() >= 0).all()),
+        "invalid lm_head Gram",
+    )
+    w_cpu = weight.detach().to(device="cpu", dtype=torch.float32).T.contiguous()  # [m, n]
+    _check_encode(bool(torch.isfinite(w_cpu).all()), "nonfinite lm_head weight")
+
+    if col_fisher is None:
+        p_raw = torch.ones((1, n), dtype=torch.float32, device=device)
+    else:
+        p_t = col_fisher.detach().to(device=device, dtype=torch.float32).flatten()
+        _check_encode(p_t.shape == (n,) and bool(torch.isfinite(p_t).all()) and bool((p_t >= 0).all()), "invalid col_fisher")
+        p_raw = p_t.view(1, n)
+    p_mean = float(p_raw.mean().item())
+    if p_mean == 0.0:
+        p_eff = torch.ones((1, n), dtype=torch.float32, device=device)
+    else:
+        p_eff = (1.0 - float(p_damp)) * p_raw + float(p_damp) * p_mean
+
+    live_in_cpu = (w_cpu != 0).any(1)
+    live_out_cpu = (w_cpu != 0).any(0)
+    live_in = live_in_cpu.to(device)
+    live_out = live_out_cpu.to(device)
+    live_n_in = int(live_in_cpu.sum().item())
+    live_n_out = int(live_out_cpu.sum().item())
+
+    with ieee_matmul_ctx():
+        silent = not bool((hess.diagonal() > 0).any())
+        h0 = torch.eye(m, device=device, dtype=torch.float32) if silent else damped_gram(hess, sigma_reg)
+        metric = "identity" if silent else "damped_gram"
+        book = utq_spec.codeword_values(torch.arange(65536, device=device)).float()
+        book_rms = float(book.square().mean().sqrt().item())
+
+        # Block-16 H_sum ActOrder: encode highest-energy input blocks first.
+        d = h0.diagonal()
+        blk_ord = d.view(m // 16, 16).sum(1).argsort(descending=False, stable=True)
+        inv_blk_ord = torch.argsort(blk_ord)
+        row_ix = (blk_ord[:, None] * 16 + torch.arange(16, device=device)[None, :]).reshape(-1)
+        inv_row_ix = torch.argsort(row_ix)
+        lower, piv = _factors(h0[row_ix][:, row_ix])
+        piv_orig = piv.sqrt()[inv_row_ix]
+
+        # Global axis_p(order) scales accumulated per 16-column block in FP64 (0-ULP chunk-invariant).
+        def _chunked_col_p(u_div):
+            out_v = torch.ones((1, n), dtype=torch.float32, device=device)
+            for c0 in range(0, n, col_chunk):
+                c1 = min(n, c0 + col_chunk)
+                wc = w_cpu[:, c0:c1].to(device)
+                x_c = wc if u_div is None else (wc / u_div)
+                vc = x_c.abs().pow(order).mean(0, keepdim=True).pow(1.0 / order).clamp_min(1e-12)
+                out_v[:, c0:c1] = torch.where(live_out[None, c0:c1], vc, torch.ones_like(vc))
+            if live_n_out > 0:
+                out_v = out_v / out_v[0, live_out].mean()
+            return out_v
+
+        def _chunked_row_p(v_div):
+            u_pow = torch.zeros((m, 1), dtype=torch.float64, device=device)
+            for c0 in range(0, n, col_chunk):
+                c1 = min(n, c0 + col_chunk)
+                wc = w_cpu[:, c0:c1].to(device)
+                vc = v_div[:, c0:c1]
+                for b0 in range(0, c1 - c0, 16):
+                    u_pow.add_((wc[:, b0:b0 + 16] / vc[:, b0:b0 + 16]).abs().pow(order).double().sum(1, keepdim=True))
+            u_raw = (u_pow / float(n)).pow(1.0 / order).float().clamp_min(1e-12)
+            return torch.where(live_in[:, None], u_raw, torch.ones_like(u_raw))
+
+        # Single column-then-row axis_p(order) pass matching the measured Track D build_head6_ckpt.py encoder.
+        v_all = _chunked_col_p(None)
+        u_all = _chunked_row_p(v_all)
+
+        z_sq_sum = 0.0
+        for c0 in range(0, n, col_chunk):
+            c1 = min(n, c0 + col_chunk)
+            wc = w_cpu[:, c0:c1].to(device)
+            vc = v_all[:, c0:c1]
+            for b0 in range(0, c1 - c0, 16):
+                zb = wc[:, b0:b0 + 16] / u_all / vc[:, b0:b0 + 16]
+                mask = live_in[:, None] & live_out[None, c0 + b0:c0 + b0 + 16]
+                z_sq_sum += float(torch.where(mask, zb.double().square(), 0.0).sum().item())
+        live_rms = math.sqrt(z_sq_sum / float(live_n_in * live_n_out)) if (live_n_in > 0 and live_n_out > 0) else 1.0
+        u_all = torch.where(live_in[:, None], u_all * live_rms, u_all)
+
+        # Global stratified tile sampling in row-major [K//16, N//16] tile order (invariant to col_chunk).
+        nb_m, nb_n = m // 16, n // 16
+        tile_energies = torch.empty((nb_m, nb_n), dtype=torch.float64)
+        for c0 in range(0, n, col_chunk):
+            c1 = min(n, c0 + col_chunk)
+            nc = c1 - c0
+            gref_c = piv_orig * p_eff[:, c0:c1].sqrt()
+            phys_c = pack_tiles(gref_c * u_all * v_all[:, c0:c1])
+            tile_energies[:, c0 // 16:c1 // 16] = phys_c.double().square().sum(1).view(nb_m, nc // 16).cpu()
+        ix_s, str_w = _stratified_tile_sample(tile_energies.reshape(-1).to(device))
+        ix_cpu = ix_s.cpu().tolist()
+        sample_tiles = torch.empty((len(ix_cpu), 256), dtype=torch.float32, device=device)
+        phys_tiles = torch.empty((len(ix_cpu), 256), dtype=torch.float32, device=device)
+        for c0 in range(0, n, col_chunk):
+            c1 = min(n, c0 + col_chunk)
+            cb0, cb1 = c0 // 16, c1 // 16
+            nc_b = cb1 - cb0
+            hits = [(pos, gi // nb_n, (gi % nb_n) - cb0) for pos, gi in enumerate(ix_cpu) if cb0 <= (gi % nb_n) < cb1]
+            if not hits:
+                continue
+            wc = w_cpu[:, c0:c1].to(device)
+            gref_c = piv_orig * p_eff[:, c0:c1].sqrt()
+            z0_c = pack_tiles(wc / u_all / v_all[:, c0:c1])
+            ph0_c = pack_tiles(gref_c * u_all * v_all[:, c0:c1])
+            pos_t = torch.tensor([h[0] for h in hits], dtype=torch.long, device=device)
+            loc_t = torch.tensor([h[1] * nc_b + h[2] for h in hits], dtype=torch.long, device=device)
+            sample_tiles[pos_t] = z0_c[loc_t]
+            phys_tiles[pos_t] = ph0_c[loc_t]
+
+        # Match the measured Track D build_head6_ckpt.py gain grid scaling (GAINS * live_rms / book_rms).
+        grid = torch.tensor(GAINS, dtype=torch.float32, device=device)[:, None, None] * (live_rms / book_rms)
+        g_s = (phys_tiles / phys_tiles.amax(1, keepdim=True).clamp_min(1e-30)).clamp_min(gain_floor)
+        y_s, _ = _search_batched(
+            backend,
+            (sample_tiles[None] / grid).reshape(-1, 256),
+            g_s[None].expand(len(GAINS), -1, -1).reshape(-1, 256),
+            k2,
+            max_search_tiles,
+        )
+        tile_err = ((sample_tiles[None] - y_s.view(len(GAINS), -1, 256) * grid) * phys_tiles[None]).double().square().sum(2)
+        best_g = float(grid[(tile_err * str_w[None, :]).sum(1).argmin()].item())
+        u_all = torch.where(live_in[:, None], u_all * best_g, u_all)
+
+        # Chunked exact Block-16 LDL^T encoding.
+        trellis_cpu = torch.empty((nb_m, nb_n, 8 * k2), dtype=torch.int16)
+        z_out_cpu = torch.empty((m, n), dtype=torch.float32)
+        up_global = u_all[row_ix]
+        for c0 in range(0, n, col_chunk):
+            c1 = min(n, c0 + col_chunk)
+            nc = c1 - c0
+            wc = w_cpu[:, c0:c1].to(device)
+            vc = v_all[:, c0:c1]
+            gref_c = piv_orig * p_eff[:, c0:c1].sqrt()
+            wp = wc[row_ix]
+            gp = gref_c[row_ix]
+            phys_p = pack_tiles(gp * up_global * vc)
+            b_p = (phys_p / phys_p.amax(1, keepdim=True).clamp_min(1e-30)).clamp_min(gain_floor).view(nb_m, nc // 16, 256)
+
+            errors = torch.empty_like(wp)
+            z_p = torch.empty_like(wp)
+            codes_p = torch.empty((nb_m, nc // 16, 256), dtype=torch.int16, device=device)
+            for i in range(m - 16, -1, -16):
+                rows = slice(i, i + 16)
+                t = wp[rows] + float(beta) * (lower[i + 16:, rows].T @ errors[i + 16:]) if (beta > 0.0 and i + 16 < m) else wp[rows]
+                y_st, c_st = _search_batched(backend, pack_tiles(t / up_global[rows] / vc), b_p[i // 16], k2, max_search_tiles)
+                z_st = unpack_tiles(y_st, 16)
+                z_p[rows] = z_st
+                codes_p[i // 16] = c_st.view(nc // 16, 256)
+                errors[rows] = wp[rows] - z_st * up_global[rows] * vc
+
+            codes = codes_p[inv_blk_ord].reshape(-1, 256).contiguous()
+            trellis_cpu[:, c0 // 16:c1 // 16, :] = _pack(backend, codes, k2, m, nc).cpu()
+            z_out_cpu[:, c0:c1] = z_p[inv_row_ix].cpu()
+
+        # 2-pass exact FP64 full-H Cholesky scale refit (0-ULP chunk-invariant).
+        su1, sv1, dt1 = store_scales(*_dead_zero(u_all, v_all, live_in, live_out), live_in, live_out)
+        loss1 = _tile16_weighted_quad(w_cpu, z_out_cpu, su1, sv1, h0, p_eff, device, col_chunk)
+
+        u_cur, v_cur = u_all.clone(), v_all.clone()
+        h0_d = h0.double()
+        live_idx = live_in.nonzero(as_tuple=False).flatten()
+        for _ in range(2):
+            for c0 in range(0, n, col_chunk):
+                c1 = min(n, c0 + col_chunk)
+                zc = z_out_cpu[:, c0:c1].to(device)
+                wc = w_cpu[:, c0:c1].to(device)
+                hw = h0 @ wc
+                zu = zc * u_cur
+                num = (zu * hw).sum(0, dtype=torch.float64)
+                den = (zu * (h0 @ zu)).sum(0, dtype=torch.float64)
+                ok_v = live_out[c0:c1] & (den > 0) & (num > 0)
+                vc_new = (num / torch.where(den > 0, den, 1.0)).float()
+                v_cur[0, c0:c1] = torch.where(ok_v, vc_new, v_cur[0, c0:c1])
+            if live_idx.numel() == 0:
+                continue
+            a_acc = torch.zeros((m, m), dtype=torch.float64, device=device)
+            rhs_acc = torch.zeros((m, 1), dtype=torch.float64, device=device)
+            for c0 in range(0, n, col_chunk):
+                c1 = min(n, c0 + col_chunk)
+                zc = z_out_cpu[:, c0:c1].to(device)
+                wc = w_cpu[:, c0:c1].to(device)
+                hw = h0 @ wc
+                zv = zc * v_cur[:, c0:c1]
+                zvp = zv * p_eff[:, c0:c1]
+                for b0 in range(0, c1 - c0, 16):
+                    zv_b = zv[:, b0:b0 + 16].double()
+                    zvp_b = zvp[:, b0:b0 + 16].double()
+                    hw_b = hw[:, b0:b0 + 16].double()
+                    rhs_acc.add_((zvp_b * hw_b).sum(1, keepdim=True))
+                    a_acc.addmm_(zvp_b, zv_b.T)
+            a_sub = (a_acc[live_idx][:, live_idx] * h0_d[live_idx][:, live_idx])
+            a_sub = 0.5 * (a_sub + a_sub.T)
+            rhs_sub = rhs_acc[live_idx]
+            lc, info = torch.linalg.cholesky_ex(a_sub)
+            solved = torch.cholesky_solve(rhs_sub, lc).float() if int(info.item()) == 0 else torch.linalg.lstsq(a_sub, rhs_sub).solution.float()
+            u_sub = u_cur[live_idx]
+            u_cur[live_idx] = torch.where(torch.isfinite(solved) & (solved > 0), solved, u_sub)
+
+        su2, sv2, dt2 = store_scales(*_dead_zero(u_cur, v_cur, live_in, live_out), live_in, live_out)
+        loss2 = _tile16_weighted_quad(w_cpu, z_out_cpu, su2, sv2, h0, p_eff, device, col_chunk)
+        if loss2 < loss1:
+            su, sv, scale_dtype, proxy = su2.cpu(), sv2.cpu(), dt2, loss2
+        else:
+            su, sv, scale_dtype, proxy = su1.cpu(), sv1.cpu(), dt1, loss1
+
+    tensors = {"ext.trellis": trellis_cpu, "utq1": torch.tensor(utq_spec.MARKER, dtype=torch.int32), "su": su, "sv": sv}
+    return UtqEncoded(rate, tensors, scale_dtype, proxy, candidate="lm_head_chunked_ldl", metric=metric)
+
+
 def encode_pool(weights, grams, rates, *, encode_rows, fit_rows, source_id, encoder_version, backend=None,
                 order=2, routed=False, sigma_reg=None, beta=None, sample_counts=None, moe_units=()):
     """Encode one pool across every rate (H3) under a shared base identity (``source_id``, ``cal_id``,

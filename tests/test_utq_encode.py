@@ -459,3 +459,173 @@ def test_nk_schedule_bands_and_encode_pool_provenance():
     assert key_b1.out_scales_mode == "refit_p2_b0.7500001"
     assert key_b2.out_scales_mode == "refit_p2_b0.7500002"
     assert key_b1.text() != key_b2.text()
+
+
+class DeterministicTileBackend(StreamBackend):
+    """Stateless per-tile search backend mirroring the pure tile-wise contract of ``utq_trellis_search``."""
+
+    def __init__(self):
+        super().__init__(seed=0)
+
+    def utq_trellis_search(self, x, gain, k2, codes, values, work, *, prev=None, cut=0, affine=False):
+        t = x.shape[0]
+        for tensor, dtype in ((x, torch.float32), (gain, torch.float16), (codes, torch.int16), (values, torch.float32)):
+            assert tensor.dtype == dtype and tensor.shape == (t, 256) and tensor.is_contiguous()
+        assert work.dtype == torch.uint8 and work.ndim == 1 and work.is_contiguous()
+        assert work.numel() >= self.utq_trellis_search_workspace_bytes(t, k2)
+        assert _disjoint(x, gain, codes, values, work) and prev is None and cut == 0
+        self.calls += 1
+        self.precisions.add(torch.backends.mkldnn.matmul.fp32_precision)
+        # Derive a deterministic valid bitstream purely from each tile's own quantized summary.
+        seed_word = (x.mul(1024).round().to(torch.int64).sum(1) & 0x7FFF).to(torch.int16)
+        base = torch.arange(8 * k2, dtype=torch.int64)[None, :]
+        stream = (((seed_word.to(torch.int64)[:, None] * 1315423911 + base * 2654435761) & 0xFFFF) - 32768).to(torch.int16)
+        windows = utq_spec.utq_windows(stream[:, None, :], k2 // 2 if k2 % 2 == 0 else k2 / 2).reshape(t, 256)
+        codes.copy_(windows.to(torch.int16))
+        values.copy_(utq_spec.codeword_values(windows).float())
+
+
+def test_untied_lm_head_resident_delta_matches_qwen3_4b_exact_bytes():
+    assert utq_encode.untied_lm_head_resident_delta(2560, 151936, 6) == 292_026_112
+    assert utq_encode.untied_lm_head_resident_delta(2560, 151936, 6, has_bias=True) == 292_026_112 + 2 * 151936
+
+
+@pytest.mark.parametrize("beta", [0.0, 0.5])
+def test_encode_utq_lm_head_is_chunk_invariant_and_decodes_to_scored_operator(beta):
+    gen = torch.Generator().manual_seed(31)
+    w = torch.randn(64, 32, generator=gen)  # [vocab=64, hidden=32]
+    x = torch.randn(128, 32, generator=gen)
+    h_raw = x.T @ x / 128.0
+    p_col = torch.rand(64, generator=gen) + 0.1
+
+    enc16 = utq_encode.encode_utq_lm_head(w, h_raw, 6, col_fisher=p_col, beta=beta, col_chunk=16, max_search_tiles=4,
+                                          backend=DeterministicTileBackend())
+    enc32 = utq_encode.encode_utq_lm_head(w, h_raw, 6, col_fisher=p_col, beta=beta, col_chunk=32, max_search_tiles=8,
+                                          backend=DeterministicTileBackend())
+    enc64 = utq_encode.encode_utq_lm_head(w, h_raw, 6, col_fisher=p_col, beta=beta, col_chunk=64, max_search_tiles=16,
+                                          backend=DeterministicTileBackend())
+
+    for other in (enc32, enc64):
+        assert torch.equal(enc16.tensors["ext.trellis"], other.tensors["ext.trellis"])
+        assert torch.equal(enc16.tensors["su"], other.tensors["su"])
+        assert torch.equal(enc16.tensors["sv"], other.tensors["sv"])
+        assert enc16.scale_dtype == other.scale_dtype
+        assert enc16.proxy_error == other.proxy_error
+
+    t = enc16.tensors
+    header = {k: dict(dtype={torch.int16: "I16", torch.int32: "I32", torch.float16: "F16", torch.bfloat16: "BF16"}[v.dtype],
+                      shape=list(v.shape)) for k, v in t.items()}
+    assert utq_spec.check_utq_tensors(header, 6, enc16.scale_dtype, [64, 32]).trellis_shape == (2, 4, 96)
+    w_hat = utq_spec.render_utq1(t["ext.trellis"], t["su"], t["sv"], 6)
+    h0 = utq_encode.damped_gram(h_raw).double()
+    p_eff = (0.9 * p_col + 0.1 * p_col.mean()).double()
+    e = (w_hat - w).T.double()
+    expected_proxy = float(((e * (h0 @ e)) * p_eff[None, :]).sum().item())
+    assert enc16.proxy_error == pytest.approx(expected_proxy, rel=1e-10)
+
+
+def test_encode_utq_lm_head_dead_channels_and_fail_closed():
+    gen = torch.Generator().manual_seed(37)
+    w = torch.randn(48, 32, generator=gen)
+    w[:, 3] = 0.0  # dead input channel
+    w[5, :] = 0.0  # dead vocab row
+    x = torch.randn(96, 32, generator=gen)
+    h = x.T @ x / 96.0
+
+    enc = utq_encode.encode_utq_lm_head(w, h, 6, col_chunk=16, backend=DeterministicTileBackend())
+    assert enc.tensors["su"][3] == 0 and enc.tensors["sv"][5] == 0
+    assert (enc.tensors["su"][torch.arange(32) != 3] != 0).all()
+    assert (enc.tensors["sv"][torch.arange(48) != 5] != 0).all()
+
+    zero = utq_encode.encode_utq_lm_head(torch.zeros(32, 32), h, 6, col_chunk=16, backend=DeterministicTileBackend())
+    assert not zero.tensors["su"].any() and not zero.tensors["sv"].any() and zero.proxy_error == 0.0
+
+    silent = utq_encode.encode_utq_lm_head(w, torch.zeros(32, 32), 6, col_chunk=16, backend=DeterministicTileBackend())
+    assert silent.metric == "identity"
+
+    with pytest.raises(ValueError, match="col_chunk"):
+        utq_encode.encode_utq_lm_head(w, h, 6, col_chunk=24, backend=DeterministicTileBackend())
+    for bad_beta in (-0.1, 0.75, 1.0, 1.5):
+        with pytest.raises(ValueError, match="beta"):
+            utq_encode.encode_utq_lm_head(w, h, 6, beta=bad_beta, backend=DeterministicTileBackend())
+    with pytest.raises(ValueError, match="col_fisher"):
+        utq_encode.encode_utq_lm_head(w, h, 6, col_fisher=torch.full((48,), -1.0), backend=DeterministicTileBackend())
+
+
+def test_encode_utq_lm_head_scale_equivariant_across_weight_magnitudes():
+    """Multiplying ``weight`` by an exact power of 2 must choose the exact same trellis and scale proxy by s^2."""
+    gen = torch.Generator().manual_seed(41)
+    w = torch.randn(32, 32, generator=gen) * 0.25
+    x = torch.randn(96, 32, generator=gen)
+    h = x.T @ x / 96.0
+    p_col = torch.rand(32, generator=gen) + 0.1
+
+    enc_lo = utq_encode.encode_utq_lm_head(w, h, 6, col_fisher=p_col, col_chunk=16, backend=DeterministicTileBackend())
+    enc_hi = utq_encode.encode_utq_lm_head(
+        w * 16.0, h, 6, col_fisher=p_col, col_chunk=16, backend=DeterministicTileBackend()
+    )
+    assert torch.equal(enc_lo.tensors["ext.trellis"], enc_hi.tensors["ext.trellis"])
+    assert enc_hi.proxy_error == pytest.approx(256.0 * enc_lo.proxy_error, rel=1e-4)
+
+
+def test_encode_utq_lm_head_matches_measured_single_pass_reference():
+    """Verify single-pass axis_p(6) scales + live_rms/book_rms grid match measured build_head6_ckpt.py."""
+    import math
+
+    gen = torch.Generator().manual_seed(53)
+    w = torch.randn(48, 32, generator=gen)  # [vocab=48, hidden=32]
+    x = torch.randn(96, 32, generator=gen)
+    h = x.T @ x / 96.0
+    p_col = torch.rand(48, generator=gen) + 0.1
+    backend = DeterministicTileBackend()
+
+    enc = utq_encode.encode_utq_lm_head(w, h, 6, col_fisher=p_col, order=6, beta=0.5, col_chunk=16, backend=backend)
+
+    # Compute exact single-pass reference (build_head6_ckpt.py:98-169) on full matrix without chunking.
+    w_t = w.T.float()  # [32, 48]
+    v_ref = w_t.abs().pow(6).mean(0, keepdim=True).pow(1.0 / 6.0).clamp_min(1e-12)
+    v_ref = v_ref / v_ref.mean()
+    u_ref = (w_t / v_ref).abs().pow(6).double().mean(1, keepdim=True).pow(1.0 / 6.0).float().clamp_min(1e-12)
+    rms_ref = math.sqrt(float((w_t / u_ref / v_ref).square().double().mean().item()))
+    u_ref = u_ref * rms_ref
+    h0 = utq_encode.damped_gram(h)
+    d = h0.diagonal()
+    blk_ord = d.view(2, 16).sum(1).argsort(descending=False, stable=True)
+    inv_blk_ord = torch.argsort(blk_ord)
+    row_ix = (blk_ord[:, None] * 16 + torch.arange(16)[None, :]).reshape(-1)
+    inv_row_ix = torch.argsort(row_ix)
+    lower, piv = utq_encode._factors(h0[row_ix][:, row_ix])
+    piv_orig = piv.sqrt()[inv_row_ix]
+    p_eff = (0.9 * p_col + 0.1 * p_col.mean()).view(1, 48)
+    book = utq_spec.codeword_values(torch.arange(65536)).float()
+    book_rms = float(book.square().mean().sqrt().item())
+    gref = piv_orig * p_eff.sqrt()
+    sample_tiles = utq_encode.pack_tiles(w_t / u_ref / v_ref)
+    phys_tiles = utq_encode.pack_tiles(gref * u_ref * v_ref)
+    grid = torch.tensor(utq_encode.GAINS, dtype=torch.float32)[:, None, None] * (rms_ref / book_rms)
+    g_s = (phys_tiles / phys_tiles.amax(1, keepdim=True).clamp_min(1e-30)).clamp_min(1.0 / 256.0)
+    y_s, _ = utq_encode._search(
+        backend,
+        (sample_tiles[None] / grid).reshape(-1, 256),
+        g_s[None].expand(len(utq_encode.GAINS), -1, -1).reshape(-1, 256),
+        12,
+    )
+    tile_err = ((sample_tiles[None] - y_s.view(len(utq_encode.GAINS), -1, 256) * grid) * phys_tiles[None]).double().square().sum(2)
+    best_g = float(grid[tile_err.sum(1).argmin()].item())
+    u_ref = u_ref * best_g
+
+    wp = w_t[row_ix]
+    up = u_ref[row_ix]
+    phys_p = utq_encode.pack_tiles(gref[row_ix] * up * v_ref)
+    b_p = (phys_p / phys_p.amax(1, keepdim=True).clamp_min(1e-30)).clamp_min(1.0 / 256.0).view(2, 3, 256)
+    errors = torch.empty_like(wp)
+    codes_p = torch.empty((2, 3, 256), dtype=torch.int16)
+    for i in range(16, -1, -16):
+        rows = slice(i, i + 16)
+        t = wp[rows] + 0.5 * (lower[i + 16:, rows].T @ errors[i + 16:]) if i + 16 < 32 else wp[rows]
+        y_st, c_st = utq_encode._search(backend, utq_encode.pack_tiles(t / up[rows] / v_ref), b_p[i // 16], 12)
+        z_st = utq_encode.unpack_tiles(y_st, 16)
+        codes_p[i // 16] = c_st.view(3, 256)
+        errors[rows] = wp[rows] - z_st * up[rows] * v_ref
+    trellis_ref = utq_encode._pack(backend, codes_p[inv_blk_ord].reshape(-1, 256).contiguous(), 12, 32, 48)
+    assert torch.equal(enc.tensors["ext.trellis"], trellis_ref)
