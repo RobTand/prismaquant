@@ -148,13 +148,13 @@ def test_command_matches_the_documented_lane_harness():
 # --------------------------------------------------------------------------
 def test_export_and_format_only_lanes_are_declared():
     assert set(lane_spec_names()) == {
-        "compressed_tensors", "gguf", "tessera", "exl3"}
+        "compressed_tensors", "gguf", "tessera", "pqx"}
     containers = {s.export_container for s in all_lane_specs()}
-    assert containers == {"compressed-tensors", "gguf", "tessera", "exl3"}
+    assert containers == {"compressed-tensors", "gguf", "tessera", "pqx"}
 
 
 @pytest.mark.parametrize(
-    "container", ["compressed-tensors", "gguf", "tessera", "exl3"])
+    "container", ["compressed-tensors", "gguf", "tessera", "pqx"])
 def test_every_lane_declares_the_four_things(container):
     spec = lane_spec_for_container(container)
     assert spec.endpoint.kind in {"openai", "llama_server", "none"}

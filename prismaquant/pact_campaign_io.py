@@ -495,7 +495,7 @@ def hessian_experts(plan):
     return dict(zip(LEGACY_HESSIAN_EXPERTS, campaign_experts(plan)))
 
 
-#: The routed gate/up Hessian blend toward the shared layer Gram (exl3-vs-tessera part 4: 0.01 overfits bursty experts).
+#: The routed gate/up Hessian blend toward the shared layer Gram (measured: 0.01 overfits bursty experts).
 DEFAULT_MOE_HESSIAN_EPS = 0.10
 MOE_HESSIAN_MODE = "routing_weighted_gate_up"
 

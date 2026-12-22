@@ -87,8 +87,8 @@ def _overlay(cfg, runtime, pool, allocation, source):
     Screening only: requires an immutable pool because exllamav3 reopens selected files by path, and upstream
     VariantSafetensorsCollection.get_tensor_sizes enumerates only the base collection (single-device load only).
     """
-    from prismaquant.exl3_compile import _PACKED_EXPERT
-    from prismaquant.exl3_pool import CacheKey, Exl3Reader
+    from prismaquant.pqx_compile import _PACKED_EXPERT
+    from prismaquant.pqx_pool import CacheKey, PqxReader
     from prismaquant.pact_campaign_io import require
 
     # A leaf filter cannot hide a packed tensor. Qualify both sides for root-level experts.
@@ -100,7 +100,7 @@ def _overlay(cfg, runtime, pool, allocation, source):
             if match and any((match[1], proj) in experts for proj in match[2].split("_")):
                 raise ValueError(f"packed MoE source tensor {name}: compile the checkpoint first")
 
-    reader = Exl3Reader(pool)
+    reader = PqxReader(pool)
     require(reader.pool is not None, "missing EXL3 pool directory")
     stc = runtime.collection(reader.pool)
     require(not stc.tensor_file_map and allocation, "expected per-unit EXL3 pool")
@@ -108,7 +108,7 @@ def _overlay(cfg, runtime, pool, allocation, source):
         key = item["cache_key"]
         if isinstance(key, dict):
             key = CacheKey(**key)
-        require((key.unit, key.source_id, key.exl3_version) == (leaf, source, runtime.version), "wrong pool key")
+        require((key.unit, key.source_id, key.encoder_version) == (leaf, source, runtime.version), "wrong pool key")
         found = reader.locate_header(key, size=item.get("size"))
         require(found, "missing strict EXL3 entry")
         where, pin, header = found
@@ -246,7 +246,7 @@ def exl3_eval(directory, *, base, spec, scope, plan, git_commit, pool=None, back
               max_output_size=2048, max_output_factor=5):
     """Use an open checkpoint snapshot for a release or a pinned allocation for a pool screen."""
     from prismaquant.digests import DIRECT_ASCII_STRICT as codec
-    from prismaquant.exl3_pool import require_exl3_version, check_exl3_header
+    from prismaquant.pqx_pool import require_exl3_version, check_pqx_header
     from prismaquant.pact_campaign_io import require
 
     rt = backend or _runtime()
@@ -280,7 +280,7 @@ def exl3_eval(directory, *, base, spec, scope, plan, git_commit, pool=None, back
             dims = logical.get(leaf)
             require(leaf not in logical or isinstance(dims, list) and len(dims) == 2, "invalid logical shape")
             # The pool checks padding against the native weight shape [out, in].
-            check_exl3_header(h, rate, shape=dims[::-1] if dims else None)
+            check_pqx_header(h, rate, shape=dims[::-1] if dims else None)
             if leaf != "lm_head":
                 widths = dims or [h["suh"]["shape"][0], h["svh"]["shape"][0]]
                 shapes[leaf] = [*widths, "bias" in h]
@@ -325,7 +325,7 @@ def uniform_control(candidate, control):
 
     ``verdict["beat_control"]`` requires both strictly lower KL and ``bytes_ok`` (``delta_bytes <= 0``).
     """
-    from prismaquant.exl3_spec import rate_to_q256
+    from prismaquant.pqx_spec import rate_to_q256
     from prismaquant.pact_campaign_io import require
     from prismaquant.shipcard_slots import compute_kl_ratio
 
@@ -341,7 +341,7 @@ def uniform_control(candidate, control):
                  max_relative_slack=[1, 1000], byte_matched=abs(a - b) * 1000 <= a, slack_bits=8 * (b - a))
     x, y = (arm["metrics"]["all_token_kl_mean"] for arm in (candidate, control))
     ratio, status, beat = compute_kl_ratio(x, y)
-    return dict(schema="exl3.uniform_control.v1", delta_bytes=gate["delta_bytes"], bytes_ok=gate["bytes_ok"],
+    return dict(schema="pqx.uniform_control.v1", delta_bytes=gate["delta_bytes"], bytes_ok=gate["bytes_ok"],
                 control=dict(grid="mul1", q256=rate_to_q256(next(iter(control["assignment"].values()))), match=match),
                 verdict=dict(measured=True, metric="kl_vs_bf16", candidate=x, control=y,
                              beat_control=bool(beat and gate["bytes_ok"]),
@@ -350,7 +350,7 @@ def uniform_control(candidate, control):
 
 def _validate_exl3_evidence(e):
     from prismaquant.digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
-    from prismaquant.exl3_spec import exl3_linear_bytes, validate_exl3_rate
+    from prismaquant.pqx_spec import exl3_linear_bytes, validate_exl3_rate
     from prismaquant.pact_campaign_io import require
 
     try:

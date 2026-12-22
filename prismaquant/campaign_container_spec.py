@@ -18,7 +18,7 @@ import runpy
 import stat
 
 
-PACT_LANES = frozenset(("tessera", "exl3"))
+PACT_LANES = frozenset(("tessera", "pqx"))
 PACT_LANE_ENV = "PACT_LANE"
 PACT_HOST_STAGES = frozenset(("wire-embedding", "export-arm"))
 PACT_PRODUCER_STAGES = PACT_HOST_STAGES | {"capture-routes", "capture-hessians", "capture-mtp-hessians", "stage1", "wire-shard", "wire-mtp"}
@@ -336,8 +336,8 @@ def pact_container_lane(spec):
     lane = spec.get("pact_lane", "tessera")
     if not isinstance(lane, str) or lane not in PACT_LANES:
         raise RuntimeError(f"invalid pact_lane {lane!r}")
-    if lane == "exl3" and {"tessera_built", "tessera_cached_producer"} & spec.keys():
-        raise RuntimeError("EXL3 refuses Tessera extensions and cached producers")
+    if lane == "pqx" and {"tessera_built", "tessera_cached_producer"} & spec.keys():
+        raise RuntimeError("PQX refuses Tessera extensions and cached producers")
     return lane
 
 
@@ -345,13 +345,13 @@ def pact_container_environment(stage, image, scratch_tiers=None, *, built_extens
                                lane="tessera"):
     """``scratch_tiers`` is the planner's encoded tier list, passed through unchanged."""
     pact_container_lane({"pact_lane": lane})
-    if lane == "exl3" and (built_extensions or cached_producer is not None):
-        raise RuntimeError("EXL3 refuses Tessera extensions and cached producers")
+    if lane == "pqx" and (built_extensions or cached_producer is not None):
+        raise RuntimeError("PQX refuses Tessera extensions and cached producers")
     path = "/workspace"
     if lane == "tessera" and stage in PACT_PRODUCER_STAGES:
         path += f":{TESSERA_PRODUCER_TARGET}"
     env = dict(PYTHONPATH=path, PACT_IMAGE_DIGEST=image.rpartition("@")[2])
-    if lane == "exl3":
+    if lane == "pqx":
         env[PACT_LANE_ENV] = lane
     if stage in PACT_CAPTURE_STAGES:
         env["FLA_CACHE_MODE"] = "strict"

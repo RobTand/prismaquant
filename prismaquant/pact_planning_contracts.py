@@ -77,6 +77,17 @@ def stage1_token_scope(spec: _Doc, has_completion_mask: bool) -> str:
     return scope
 
 
+def stage1_decode_always_a16(spec: _Doc, has_completion_mask: bool) -> bool:
+    """Whether Stage 1 B2 zeroes decode activation error (Invariant 2) and applies the monotonic upper envelope
+    (Invariant 1). Fails closed on non-bool values or when enabled without a ``completion_mask`` on ``fit_ids``."""
+    flag = spec.get("decode_always_a16", False)
+    if type(flag) is not bool:
+        raise ValueError(f"invalid Stage 1 decode_always_a16 {flag!r}")
+    if flag and not has_completion_mask:
+        raise ValueError("Stage 1 decode_always_a16 requires a completion_mask on fit_ids")
+    return flag
+
+
 def completion_logit_mask(completion_mask, shape):
     """The B2 logit positions of a completion-masked fit draw of token ids ``shape``: logit ``t`` of a row predicts
     token ``t + 1``, so it is priced iff that token is a sampled completion token. A row's last logit predicts none."""

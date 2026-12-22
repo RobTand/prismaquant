@@ -112,9 +112,25 @@ def default_target_rungs(tier_rungs, num_experts) -> tuple[int, ...]:
     return tuple(targets)
 
 
-def _planned_objective(routing_mass, b2_raw, config):
-    """Return (pf, guard sensitivity, objective, scale). The objective is in units of ``scale``, the largest active B2,
-    so a finite B2 cannot overflow ``B2 / pf``. Both "full" and "routing_only" guard with the sensitivity they plan by."""
+def apply_zero_visit_prior(
+    routing_mass,
+    b2_raw,
+    *,
+    prior_beta: float = DEFAULT_PRIOR_BETA,
+    eps_mass: float = DEFAULT_EPS_MASS,
+    tier_mode: str = "full",
+    available_mask=None,
+):
+    """Apply the ``beta``-uniform mixture + layer-median conditional sensitivity prior to a routed cohort.
+
+    Returns ``(pf, conditional, objective, scale, planned_b2)``. ``objective`` is in units of ``scale``
+    (the largest active B2) so finite B2 cannot overflow ``B2 / pf``; ``planned_b2`` restores raw B2 units
+    (``objective * scale`` when ``scale > 0`` else ``objective``) so zero-visit experts receive
+    ``(prior_beta / E) * median_active(b2 / pf)`` instead of ``0.0``. When ``available_mask`` (bool ``[E, R]``)
+    is supplied for a mixed-menu cohort, ``pf`` and ``(1 - beta) * pf + beta / E`` always preserve the full
+    layer cohort mass and expert count ``E`` while restricting each column's conditional sensitivity median to
+    active experts that offer that column.
+    """
     def array(values, ndim, name):
         try:
             cells = np.asarray(values, dtype=object)
@@ -126,29 +142,68 @@ def _planned_objective(routing_mass, b2_raw, config):
                  and (value >= 0).all(), f"{name} must hold finite non-negative numbers")
         return value.astype(np.float64)
 
-    check.require(isinstance(config, TieredDPConfig), "config must be a TieredDPConfig")
+    check.require(type(prior_beta) in (int, float) and math.isfinite(prior_beta) and 0.0 <= prior_beta <= 1.0,
+                  "prior_beta must lie in [0, 1]")
+    check.require(type(eps_mass) in (int, float) and math.isfinite(eps_mass) and eps_mass >= 0.0,
+                  "eps_mass must be finite and non-negative")
+    check.require(tier_mode in TIER_MODES, f"tier_mode must be one of {TIER_MODES}")
     mass = array(routing_mass, 1, "routing_mass")
     experts = len(mass)
     check.require(experts >= 2 and mass.max() > 0, "routing_mass needs at least two experts and a positive total")
     b2 = array(b2_raw, 2, "b2_raw")
-    check.require(b2.shape == (experts, len(config.tier_rungs)), "b2_raw must be experts x tier rungs")
+    check.require(b2.shape[0] == experts and b2.shape[1] >= 1, "b2_raw must be experts x rates")
+    if available_mask is None:
+        avail = np.ones(b2.shape, dtype=bool)
+    else:
+        try:
+            mask_cells = np.asarray(available_mask, dtype=object)
+            avail = np.asarray(available_mask)
+        except ValueError as error:
+            raise ValueError("available_mask must be a rectangular boolean array") from error
+        check.require(avail.shape == b2.shape and all(isinstance(x, (bool, np.bool_)) for x in mask_cells.flat),
+                      "available_mask must be a boolean array matching b2_raw shape")
+        avail = avail.astype(bool)
     mass = mass / mass.max()
     pf = mass / mass.sum()
-    active = pf > config.eps_mass
+    active = pf > eps_mass
     check.require(active.any(), "no routed expert has fit mass above eps_mass")
-    scale = float(b2[active].max())
-    sensitivity = np.empty_like(b2)
+    active_avail = active[:, None] & avail
+    for j in range(b2.shape[1]):
+        check.require(bool(active_avail[:, j].any()),
+                      f"no active routed expert offers column {j} above eps_mass")
+    scale = float(b2[active_avail].max())
+    sensitivity = np.zeros_like(b2)
     with np.errstate(over="ignore"):
-        sensitivity[active] = (b2[active] / scale if scale > 0 else b2[active]) / pf[active, None]
-    check.require(np.isfinite(sensitivity[active]).all(), "B2 / pf overflows float64")
-    median = np.median(sensitivity[active], axis=0)
-    # An expert without fit mass keeps the layer's median conditional sensitivity (zero if every active B2 is zero).
-    sensitivity[~active] = median
-    plan = (1.0 - config.prior_beta) * pf + config.prior_beta / experts
-    conditional = sensitivity if config.tier_mode == "full" else np.broadcast_to(median, b2.shape)
+        scaled_b2 = b2 / scale if scale > 0 else b2
+        rows, cols = np.nonzero(active_avail)
+        sensitivity[rows, cols] = scaled_b2[rows, cols] / pf[rows]
+    check.require(np.isfinite(sensitivity[active_avail]).all(), "B2 / pf overflows float64")
+    median = np.empty(b2.shape[1], dtype=np.float64)
+    for j in range(b2.shape[1]):
+        median[j] = float(np.median(sensitivity[active_avail[:, j], j]))
+        # An expert without fit mass keeps the layer's median conditional sensitivity (zero if every active B2 is zero).
+        sensitivity[(~active) & avail[:, j], j] = median[j]
+    plan = (1.0 - prior_beta) * pf + prior_beta / experts
+    conditional = sensitivity if tier_mode == "full" else np.where(avail, median[None, :], 0.0)
     objective = plan[:, None] * conditional
     check.require(np.isfinite(objective).all(), "planned tier objective overflows float64")
-    return pf, conditional, objective, scale
+    planned_b2 = objective * scale if scale > 0 else objective
+    check.require(np.isfinite(planned_b2).all(), "planned prior B2 overflows float64")
+    return pf, conditional, objective, scale, planned_b2
+
+
+def _planned_objective(routing_mass, b2_raw, config):
+    """Return (pf, guard sensitivity, objective, scale). The objective is in units of ``scale``, the largest active B2,
+    so a finite B2 cannot overflow ``B2 / pf``. Both "full" and "routing_only" guard with the sensitivity they plan by."""
+    check.require(isinstance(config, TieredDPConfig), "config must be a TieredDPConfig")
+    try:
+        b2 = np.asarray(b2_raw)
+    except ValueError as error:
+        raise ValueError("b2_raw must be a rectangular numeric array") from error
+    check.require(b2.ndim == 2 and b2.shape[1] == len(config.tier_rungs), "b2_raw must be experts x tier rungs")
+    return apply_zero_visit_prior(
+        routing_mass, b2_raw, prior_beta=config.prior_beta, eps_mass=config.eps_mass, tier_mode=config.tier_mode,
+    )[:4]
 
 
 def _exact_dp(objective, costs, slots):

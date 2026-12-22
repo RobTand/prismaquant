@@ -29,7 +29,7 @@ SCHEMA = "prismaquant.model_structure.v1"
 # ---------------------------------------------------------------------------
 # Export lanes (EXPORT_CONTAINER vocabulary)
 # ---------------------------------------------------------------------------
-EXPORT_LANES = ("compressed-tensors", "gguf", "tessera", "exl3")
+EXPORT_LANES = ("compressed-tensors", "gguf", "tessera", "pqx")
 # "nvfp4_cb" was a lane until 2026-09-02, when the Gridbook codebook lane was
 # retired (archive/gridbook_lane_2026-09-02/). A spec that still names it now
 # fails to load, loudly, which is the intent: a lane declaration is a promise

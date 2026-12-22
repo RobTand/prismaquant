@@ -1055,7 +1055,7 @@ def test_wire_producer_rocm_argv(monkeypatch):
 
 
 @pytest.mark.parametrize("stage", ["stage1", "stage2"])
-def test_exl3_checkout_without_tessera(tmp_path, stage):
+def test_pqx_checkout_without_tessera(tmp_path, stage):
     runner = _runner()
     contract = runner._spec_contract
     pkg = tmp_path / "prismaquant"
@@ -1069,9 +1069,9 @@ def test_exl3_checkout_without_tessera(tmp_path, stage):
     image = "fixture@sha256:" + "a" * 64
     command = ["python3", "-m", contract["PACT_MODULE"], stage, "/job", "/result"]
     environment = contract["pact_container_environment"]
-    env = environment(stage, image, lane="exl3")
-    request = dict(pact_stage=stage, pact_lane="exl3", checkout_mount=checkout, env=env, container=dict(image=image))
-    assert env == dict(PYTHONPATH="/workspace", PACT_IMAGE_DIGEST=image.split("@")[1], PACT_LANE="exl3") | (
+    env = environment(stage, image, lane="pqx")
+    request = dict(pact_stage=stage, pact_lane="pqx", checkout_mount=checkout, env=env, container=dict(image=image))
+    assert env == dict(PYTHONPATH="/workspace", PACT_IMAGE_DIGEST=image.split("@")[1], PACT_LANE="pqx") | (
         {"FLA_CACHE_MODE": "strict"} if stage == "stage1" else {})
     assert "PACT_LANE" not in environment(stage, image)
     assert runner._prepare_pact_built_bank(request, command, str(tmp_path)) is None
@@ -1096,7 +1096,7 @@ def test_exl3_checkout_without_tessera(tmp_path, stage):
             runner._prepare_pact_built_bank(request | extra, command, str(tmp_path))
     for flag in (dict(built_extensions=True), dict(cached_producer="commit")):
         with pytest.raises(RuntimeError):
-            environment(stage, image, lane="exl3", **flag)
+            environment(stage, image, lane="pqx", **flag)
     request.pop("pact_lane")
     for fields in ({}, dict(pact_lane="tessera")):
         with pytest.raises(FileNotFoundError, match="runtime_pin"):

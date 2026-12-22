@@ -1461,10 +1461,10 @@ def scale_sweep_nvfp4(
     is not useful. Callers who want the gate to work should pass the
     original weight explicitly.
 
-    Closed-form analog of AutoRound's SGD on per-weight V offsets:
-    AutoRound searches a continuous relaxation; we enumerate the
-    discrete scale dimension directly. Per-weight rounding at each
-    scale is RTN (optimal conditional on the scale).
+    Closed form: the search enumerates the discrete scale dimension
+    directly, without gradient steps. Per-weight rounding at each
+    scale is RTN (optimal conditional on the scale). The gate then
+    keeps or refuses the result.
 
     Output is a dequantized tensor on valid NVFP4 grid points under the
     new per-group scales. The downstream packer re-derives fp8_scale
@@ -2927,8 +2927,8 @@ def quantize_2d(
         # Step 3: closed-form per-group scale sweep. Joint (scale,
         # rounding-set) search on the NVFP4 codebook, activation-
         # weighted MSE against the ORIGINAL pre-pass weight, with an
-        # improve-or-keep gate against the current w_work. Recovers
-        # most of AutoRound's benefit without its 200-iter SGD.
+        # improve-or-keep gate against the current w_work. No
+        # iterative rounding search is necessary.
         if scale_sweep_enabled:
             acts_work = _acts_for_error_passes()
             if acts_work is not None:

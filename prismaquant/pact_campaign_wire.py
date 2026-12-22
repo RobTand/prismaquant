@@ -1,5 +1,6 @@
 """Encode a bounded wire shard and verify its receipt in the capture image."""
 from collections import defaultdict
+from dataclasses import asdict
 from collections.abc import Mapping
 from concurrent.futures import FIRST_COMPLETED, wait
 from contextlib import ExitStack, closing, contextmanager
@@ -12,10 +13,12 @@ from .activation_operators import ACTIVATION_OPERATORS, grid_activation_contract
 from .wire_producer_contract import PRODUCER_IMAGE_ENV, TESSERA_PRODUCER_TARGET, probed_wire_gpu_arch, wire_producer_images
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex, is_sha256hex
 from .io_engine import ENGINE, ordered_io_windows
-from .exl3_backend import validate_exl3_decoder
-from .exl3_lane import descriptor_for_format, is_exl3_format_name, render_production as render_exl3
-from .exl3_pool import CacheKey, Exl3Reader
-from .exl3_spec import COMPAT_STRICT, resolve_cohort_capabilities, trellis_linear_bytes
+from .pqx_backend import validate_pqx_decoder
+from .utq_lane import pqx_format, render_production as render_utq, trellis_lane
+from .utq_spec import QUANT_FORMAT as UTQ_FORMAT, utq_linear_bytes, format_utq_name, is_utq_format_name
+from .exl3_lane import descriptor_for_format, render_production as render_exl3
+from .pqx_pool import CacheKey, PqxReader
+from .pqx_spec import COMPAT_STRICT, NATIVE_LEAF_FORMATS, resolve_cohort_capabilities, trellis_linear_bytes
 from .pact_campaign_io import bind_source, campaign_fit_draw, campaign_json, require_fit_calibration, shard_suffix, require_hessian_source, measured_environment, pin, read_pin, require, routed_hessian_policy, write, require_spark_host
 from .pact_campaign_plan import (
     WINDOW_POLICY_KEYS, expected_recipe_window_source, output_head_tensor, refinement_blocks, requested_formats,
@@ -24,6 +27,7 @@ from .pact_campaign_plan import (
 )
 from .pact_wire_catalog import allowed_producers, check_origin, check_wire_origins, physical_identity, physical_wire_copies, producer_ref
 from .pact_campaign_io import WIRE_PLACEMENT, catalog_roles, expected_wire_producer, require_wire_producer_receipt, publish_wire, qualified_image, require_worker_host, role_digest, wire_roles
+from .fold_alias import base_format, is_fold
 
 
 def shard_roster(plan, topo, spec, *, blocks=None):
@@ -1060,21 +1064,21 @@ def wire_mtp(spec, base, output, *, device="cuda"):
     return result
 
 
-def _exl3_wire_pools(spec, base, shard, root):
+def _pqx_wire_pools(spec, base, shard, root):
     """Resolve each declaration relative to its owner. Keep the consumer's tier policies."""
     def resolve(owner, directory):
         entries = owner["pools"]
-        require(isinstance(entries, (list, tuple)) and entries, "expected non-empty EXL3 pools")
+        require(isinstance(entries, (list, tuple)) and entries, "expected non-empty PQX pools")
         pools, paths = [], []
         for entry in entries:
             if isinstance(entry, str) or owner is spec and isinstance(entry, os.PathLike):
-                require(os.fspath(entry), "empty EXL3 pool path")
+                require(os.fspath(entry), "empty PQX pool path")
                 entry = (directory / entry).resolve()
                 paths.append(str(entry))
             else:
                 name = getattr(entry, "name", None)
                 require(owner is spec and type(name) is str and name and callable(getattr(entry, "admits", None))
-                        and hasattr(entry, "bytes_per_second"), "invalid EXL3 pool")
+                        and hasattr(entry, "bytes_per_second"), "invalid PQX pool")
                 if name not in ("device", "pinned"):
                     paths.append(os.path.realpath(name))
             pools.append(entry)
@@ -1100,13 +1104,14 @@ def stage1_wire_catalog(spec, base, plan, *, diags=None):
     if plan["stacks"]:
         for key in ("route_capture", "routing_traces"):
             require(spec[key]["sha256"] == shard["inputs"][key]["sha256"], f"wire producer and B2 differ on {key}")
-    if plan.get("lane") == "exl3":
-        policy = _exl3_wire_policy(plan)
-        pools = _exl3_wire_pools(spec, base, shard, root)
-        pool = Exl3Reader(pools)
+    if plan.get("lane") == "pqx":
+        policy = _pqx_wire_policy(plan)
+        pools = _pqx_wire_pools(spec, base, shard, root)
+        pool = PqxReader(pools)
+        require(not shard["catalog"].keys() & NATIVE_LEAF_FORMATS.keys(), "a native PQX leaf has no producer record")
         for fmt, group in shard["catalog"].items():
             for name, record in group.items():
-                key = _exl3_wire_key(name, fmt, record, **policy)
+                key = _pqx_wire_key(name, fmt, record, **policy)
                 pin_record = pool.get(key, size=record.get("size"), sha256=record.get("sha256"))
                 if pin_record is None:
                     raise FileNotFoundError(key.path)
@@ -1189,9 +1194,12 @@ def render_groups(catalog, formats, name, root):
     """Formats that read the same ordered files can share one native projection."""
     groups = defaultdict(list)
     for fmt in formats:
-        if is_exl3_format_name(fmt):
-            record = catalog[fmt][name]
-            groups[fmt, _exl3_wire_key(name, fmt, record)].append((fmt, [record]))
+        if pqx_format(fmt) and not trellis_lane(fmt):  # A native PQX leaf renders alone, with no producer file.
+            groups[fmt, "native"].append((fmt, []))
+            continue
+        if trellis_lane(base := base_format(fmt)):  # A Stage 1b fold alias decodes with its encoder wire.
+            record = catalog[base][name]
+            groups[base, _pqx_wire_key(name, base, record)].append((fmt, [record]))
             continue
         parts = catalog_roles(catalog, fmt, name)
         files = tuple(_role_file(root, p) for p in parts)
@@ -1199,67 +1207,129 @@ def render_groups(catalog, formats, name, root):
     return groups.values()
 
 
-def _exl3_wire_policy(plan):
+def _pqx_wire_policy(plan):
     policy = dict(compat_profile=plan.get("compat_profile", COMPAT_STRICT), must_understand=plan.get("must_understand", ()))
     resolve_cohort_capabilities(**policy)
     return policy
 
 
-def _exl3_wire_key(name, fmt, record, *, compat_profile=None, must_understand=()):
+def _pqx_wire_key(name, fmt, record, *, compat_profile=None, must_understand=()):
     key = CacheKey(**record["cache_key"])
-    require(key.unit == name and record.get("file", key.path) == key.path, f"{name}/{fmt}: different EXL3 cache key or file")
-    desc = descriptor_for_format(fmt, key.descriptor, compat_profile=compat_profile, must_understand=must_understand)
-    for fields in (record, record.get("descriptor", {})):
-        require(isinstance(fields, Mapping), f"{name}: invalid EXL3 descriptor")
+    require(key.unit == name and record.get("file", key.path) == key.path, f"{name}/{fmt}: different PQX cache key or file")
+    if is_utq_format_name(fmt):
+        require(key.quant_format == UTQ_FORMAT and format_utq_name(key.rate) == fmt, f"{name}/{fmt}: different UTQ1 key")
+        desc = None
+    else:
+        desc = descriptor_for_format(fmt, key.descriptor, compat_profile=compat_profile, must_understand=must_understand)
+    for fields in (record, record.get("descriptor", {})) if desc is not None else ():
+        require(isinstance(fields, Mapping), f"{name}: invalid PQX descriptor")
         desc.check_fields(fields)
-        require(fields.get("suffix", desc.suffix) == desc.suffix, f"{name}: different EXL3 suffix")
+        require(fields.get("suffix", desc.suffix) == desc.suffix, f"{name}: different PQX suffix")
     if "size" in record:
-        require(type(record["size"]) is int and record["size"] > 0, f"{name}: invalid EXL3 file size")
+        require(type(record["size"]) is int and record["size"] > 0, f"{name}: invalid PQX file size")
     if "sha256" in record:
-        require(is_sha256hex(record["sha256"]), f"{name}: invalid EXL3 sha256 pin")
+        require(is_sha256hex(record["sha256"]), f"{name}: invalid PQX sha256 pin")
     return key
 
 
-def exl3_wires(weights, formats, root, catalog, *, backend=None, header_only=False, plan=None):
-    policy = _exl3_wire_policy(plan) if plan is not None else {}
-    pool = Exl3Reader(root)
+def pqx_wires(weights, formats, root, catalog, *, backend=None, header_only=False, plan=None, fold=None):
+    """Read and render each trellis cell. A Stage 1b alias (``pact_stage1b.fold_alias``) renders the entry that
+    ``fold`` publishes from the encoder render, or nothing when that fold does not exist.
+
+    Each UTQ1 cell carries the ``guard`` verdict of its render (``utq_encode_fast.guard_render``), also ``header_only``."""
+    policy = _pqx_wire_policy(plan) if plan is not None else {}
+    pool = PqxReader(root)
     renders, cells = {}, defaultdict(dict)
+    require(fold is not None or not any(map(is_fold, formats)), "a fold alias needs a Stage 1b folder")
+    formats = sorted(formats, key=is_fold)  # Each encoder render precedes its fold.
 
     def read(pair):
-        name, fmt = pair
+        name, alias = pair
+        fmt = base_format(alias)
         record = catalog[fmt][name]
-        key = _exl3_wire_key(name, fmt, record, **policy)
-        desc = key.descriptor
-        if not header_only and backend is not None:
-            validate_exl3_decoder(backend, desc)
+        key = _pqx_wire_key(name, fmt, record, **policy)
+        desc = None if key.quant_format == UTQ_FORMAT else key.descriptor
+        if not header_only and backend is not None and desc is not None:
+            validate_pqx_decoder(backend, desc)
         shape = list(weights[name].shape)
-        layout = trellis_linear_bytes(*reversed(shape), desc.tile_words)
+        layout = (utq_linear_bytes(*reversed(shape), key.rate) if desc is None
+                  else trellis_linear_bytes(*reversed(shape), desc.tile_words))
         require(record.get("shape", shape) == shape and record.get("in_pad", layout.in_pad) == layout.in_pad
-                and record.get("out_pad", layout.out_pad) == layout.out_pad, f"{name}: different EXL3 source shape")
+                and record.get("out_pad", layout.out_pad) == layout.out_pad, f"{name}: different PQX source shape")
         fields = dict(size=record.get("size"), shape=shape, sha256=record.get("sha256"))
-        entry = pool.get(key, **fields) if header_only else pool.read_tensors(key, **fields)
+        pinned = header_only and desc is not None  # The guard of an UTQ1 cell needs its planes.
+        entry = pool.get(key, **fields) if pinned else pool.read_tensors(key, **fields)
         if entry is None:
             raise FileNotFoundError(key.path)
-        pin, tensors = (entry, None) if header_only else entry[:2]
-        cell = dict(shape=shape, cache_path=key.path, cache_size=pin["size"], wire_sha256=record.get("sha256"))
-        return name, fmt, cell, tensors, key.exl3_version, desc
+        pin, tensors = (entry, None) if pinned else entry[:2]
+        cell = dict(shape=shape, cache_key=asdict(key), cache_path=key.path, cache_size=pin["size"],
+                    wire_sha256=record.get("sha256"))
+        return name, alias, cell, tensors, key, desc
+
+    def render(name, fmt, key, tensors, desc, cell):
+        if desc is None:
+            from .utq_encode_fast import guard_render
+
+            w_hat = render_utq(weights[name], fmt, qname=name, levers=dict(utq_tensors=tensors))
+            cell["guard"] = guard_render(weights[name], w_hat, key.rate).record()
+            return w_hat
+        return render_exl3(weights[name], fmt, qname=name, levers=dict(
+            exl3_tensors=tensors, exl3_backend=backend, exl3_version=key.encoder_version, exl3_descriptor=desc))
 
     pairs = ((n, f) for n in weights for f in formats)
     with closing(_prefetch_chunks(pairs, read, "cpu")) as entries:
-        for name, fmt, cell, tensors, version, desc in entries:
-            cells[name][fmt] = cell
-            if not header_only:
-                renders[name, fmt] = render_exl3(weights[name], fmt, qname=name,
-                                                  levers=dict(exl3_tensors=tensors, exl3_backend=backend,
-                                                              exl3_version=version, exl3_descriptor=desc))
+        for name, alias, cell, tensors, key, desc in entries:
+            fmt = base_format(alias)
+            if header_only:
+                if desc is None:
+                    render(name, fmt, key, tensors, desc, cell)
+                cells[name][alias] = cell
+            elif alias == fmt:
+                cells[name][fmt], renders[name, fmt] = cell, render(name, fmt, key, tensors, desc, cell)
+            elif folded := fold(name, fmt, weights[name], key, tensors, renders[name, fmt]):
+                fold_key, fold_tensors = folded
+                record = fold.records[name, fmt]["fold"]
+                cells[name][alias] = dict(cell, cache_key=record["cache_key"], cache_path=fold_key.path,
+                                          cache_size=record["size"], wire_sha256=record["sha256"])
+                renders[name, alias] = render(name, fmt, fold_key, fold_tensors, desc, cells[name][alias])
             del tensors
     return renders, cells
 
 
-def scored_wires(weights, formats, root, catalog, source_keys, identities, role_views=None, *, exl3_backend=None):
-    """Read and decode each verified role once in the current wave, in first-use order."""
-    if all(map(is_exl3_format_name, formats)):
-        return exl3_wires(weights, formats, root, catalog, backend=exl3_backend)
+def native_cell(weight):
+    return dict(shape=list(weight.shape), render="stock_quantizer")
+
+
+def native_renders(weights, formats):
+    """PQX native leaves (``BF16``, ``FP8_E4M3``, ``FP8_E4M3_BLOCK``)
+    render through the exact Stage-3 wire encoder in the source dtype.
+
+    No producer wire exists for them in Stage 1; Stage 3 emits the same wire-exact bytes."""
+    from .pqx_native_encode import render_native_pqx_weight
+
+    renders, cells = {}, defaultdict(dict)
+    for name, weight in weights.items():
+        for fmt in formats:
+            renders[name, fmt] = render_native_pqx_weight(fmt, weight)
+            cells[name][fmt] = native_cell(weight)
+    return renders, cells
+
+
+def scored_wires(weights, formats, root, catalog, source_keys, identities, role_views=None, *, exl3_backend=None,
+                 fold=None):
+    """Read and decode each verified role once in the current wave, in first-use order.
+
+    A PQX menu (trellis names, their Stage 1b fold aliases and native names) never reaches the Tessera reader."""
+    if all(pqx_format(base_format(f)) for f in formats):
+        trellis = [f for f in formats if trellis_lane(base_format(f))]
+        renders, cells = (pqx_wires(weights, trellis, root, catalog, backend=exl3_backend, fold=fold)
+                          if trellis else ({}, {}))
+        native, native_cells = native_renders(weights, [f for f in formats if not trellis_lane(base_format(f))])
+        merged = defaultdict(dict)
+        for source in (cells, native_cells):
+            for name, row in source.items():
+                merged[name] |= row
+        return renders | native, merged
     import torch
     from tessera.tensor_digest import tensor_identity
     from .io_engine import FixedBudget, ReadEntry, read_stream

@@ -1108,7 +1108,7 @@ def source_facts(path, source, paths):
             if dynamic and path == 'prismaquant/serving_profiles.py':
                 profile_modules = serving_profile_modules(tree, unnamed, bindings)
             lane_plugins = (path == 'prismaquant/lane_spec.py' and dynamic
-                            and all(paths.dotted(node) == 'spec.plugin' for node in unnamed))
+                            and all(paths.dotted(node) in ('spec.plugin', 'family.plugin') for node in unnamed))
         references |= paths.references(each, path, child_nodes=walk(each).children.__getitem__)
         found, child = module_launches(each, opaque_launch=uncertain)
         launched_modules |= found
@@ -1369,7 +1369,7 @@ class Evidence:
             data = self.production_reads(path, facts.references, facts.siblings)
             if DYNAMIC_IMPORT_NOT_FOLLOWED in self.uncertain.get(path, ()):
                 # A module that imports a name it computes may take it from the
-                # data it reads: lane_spec imports each lane_specs/*.json plugin,
+                # data it reads: lane_spec imports each lane_specs/*.json plugin and family plugin,
                 # and serving_profiles imports declared fields from serving_profile_specs/*.json.
                 syntax = self.syntax[path]
                 for name in syntax['serving_profile_static_modules']:
@@ -1423,7 +1423,9 @@ class Evidence:
             if file.endswith(DATA_SUFFIXES) and (self.root / file).is_file():
                 text = (self.root / file).read_text(errors='replace')
                 if lane_plugins and PurePosixPath(file).parent == PurePosixPath('prismaquant/lane_specs') and file.endswith('.json'):
-                    names = [str(json.loads(text).get('plugin') or '').strip()]
+                    spec = json.loads(text)  # The lane plugin and each format family's own plugin.
+                    names = [str(spec.get('plugin') or '').strip(),
+                             *(str(family.get('plugin') or '').strip() for family in spec.get('format_families', ()))]
                 elif (serving_profile_loaders and file.endswith('.json')
                       and PurePosixPath(file).parent == PurePosixPath('prismaquant/serving_profile_specs')):
                     names = serving_profile_spec_modules(text)

@@ -14,8 +14,8 @@ import math
 import sys
 import threading
 
-from .exl3_backend import _load_quantize_backend, check_exl3_backend_capabilities, exl3_device as _normalize_device
-from .exl3_spec import (CODEBOOK, EXTENDED_FORMAT, EXT_TRELLIS_SUFFIX, FP16_MAX,
+from .pqx_backend import _load_quantize_backend, check_pqx_backend_capabilities, pqx_device as _normalize_device
+from .pqx_spec import (CODEBOOK, EXTENDED_FORMAT, EXT_TRELLIS_SUFFIX, FP16_MAX,
                         FP16_NORMAL_MIN, MUL1_MULTIPLIER, ExtendedEncodeDescriptor,
                         balance_fp16_scales, trellis_linear_bytes)
 
@@ -198,7 +198,7 @@ def _finite_side(value, ndim, sides, name):
 
 
 def _check_backend_descriptor(backend, desc):
-    check_exl3_backend_capabilities(backend, desc)
+    check_pqx_backend_capabilities(backend, desc)
 
 
 def _prepare_linear(weight, H_data, rate=None, devices=None, *, bias=None, refit_scales=True, apply_out_scales=None,

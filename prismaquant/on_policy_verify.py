@@ -9,6 +9,7 @@ from . import on_policy_prompts
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, is_sha256hex
 from .on_policy_prompts import (NGRAM_N, PACK_VERSION, SPLITS, prompt_ngrams,
                                 prompt_pack_sha256, prompt_text)
+from .trace_disjointness import TraceDisjointnessError  # noqa: F401  Re-exported.
 
 SCHEMA = "prismaquant.on_policy_trace.v1"
 #: PACT spec key per split role: the trace that is ``fit_ids`` and the one that is ``gate_ids``.
@@ -29,7 +30,7 @@ COMPLETION_METRICS = frozenset(("eval_mask_scope", "completion_tokens_per_sample
 UNREAD = object()
 #: ``packed`` concatenates sequences across rows; ``unpacked`` holds one coherent sequence per row (no padding).
 PACKING_MODES = ("packed", "unpacked")
-#: Coherent unpacked calibration (exl3-vs-tessera part 4): 4K rows, at most one BOS each, 512K tokens or more.
+#: Coherent unpacked calibration: 4K rows, at most one BOS each, 512K tokens or more.
 UNPACKED_4K_MIN_SEQ_LEN = 4096
 UNPACKED_4K_MIN_TOKENS = 524_288
 UNPACKED_4K_TOKEN_FLOORS = {
@@ -38,14 +39,6 @@ UNPACKED_4K_TOKEN_FLOORS = {
     "unpacked-4k-2m": 2_097_152,
     "unpacked-4k-4m": 4_194_304,
 }
-
-
-class TraceDisjointnessError(ValueError):
-    """A calibration and an evaluation trace may not meet; ``field`` names the first offending field."""
-
-    def __init__(self, field, detail):
-        super().__init__(f"on-policy trace disjointness: {field}: {detail}")
-        self.field = field
 
 
 def _row_shas(ids):

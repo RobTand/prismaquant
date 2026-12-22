@@ -60,14 +60,22 @@ def static_activation_contract_for(fmt, *, structure: str | None = None):
     resolved = canonical_stock_format_name(fmt)
     if resolved in REGISTRY or resolved in FORMAT_ALIASES:
         return get_stock_format(resolved).static_activation_contract
+    if resolved.upper() == "FP8_E4M3_BLOCK":
+        from .pqx_native_encode import synthesize_pqx_native_format
+
+        return synthesize_pqx_native_format("FP8_E4M3_BLOCK").static_activation_contract
     base, sep, operator = resolved.partition("@")
     upper_base = base.upper()
     family = format_family_for_name(upper_base)
     canonical = f"{upper_base}{sep}{operator}" if family is not None else resolved
     if family is not None:
         if family.id == "exl3":
-            from .exl3_rates import parse_exl3_format_name
+            from .pqx_rates import parse_exl3_format_name
             parse_exl3_format_name(canonical)
+            return None
+        if family.id == "utq1":  # fp16_unquantized: a valid UTQ1 name has no static activation scale.
+            from .utq_names import parse_utq_format_name
+            parse_utq_format_name(canonical)
             return None
         if family.id != "tessera":
             raise KeyError(

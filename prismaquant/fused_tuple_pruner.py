@@ -404,3 +404,13 @@ def compose_quality_and_bytes_frontier(members, menus, label, *, preserve_assign
     work = {"fold_frontier": [len(frontier)], "surviving_per_role": list(result.surviving_per_role),
             "attempted_extensions": result.attempted_extensions}
     return sorted(frontier), work
+
+
+def prune_dominated_tuples(options, axes):
+    """Keep the options that no other option weakly beats on every axis and strictly beats on one.
+
+    Every PACT cap and goal is monotone in additive axes (loss, wire, resident by rank, signed phase ticks), so a
+    dominated option is never needed: the optimum and every capped optimum survive."""
+    vectors = [tuple(axes(o)) for o in options]
+    return [o for o, v in zip(options, vectors)
+            if not any(w != v and all(a <= b for a, b in zip(w, v)) for w in vectors)]

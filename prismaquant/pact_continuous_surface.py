@@ -112,6 +112,25 @@ def measurement_protocol(doc):
                                   "temperature", "components", *(("completion_tokens",) if completion else ())))
 
 
+def weight_delta_contracts(doc):
+    """``{format: render and subtraction precision contract}`` of every format a B2 shard prices (None: unversioned)."""
+    formats = {fmt for menu in doc["per_unit"].values() for fmt in menu}
+    contracts = doc.get("weight_delta_contracts")
+    if contracts is None:
+        return dict.fromkeys(formats, doc.get("weight_delta_contract"))
+    if not formats <= contracts.keys():
+        raise ValueError("a B2 shard prices a format with no precision contract")
+    return {fmt: contracts[fmt] for fmt in formats}
+
+
+def require_one_weight_delta(seen, doc, message):
+    """Shards of one decision may price different formats (a head menu, a body menu); a format they share has one
+    precision contract. ``seen`` accumulates ``{format: contract}`` over the shards."""
+    for fmt, contract in weight_delta_contracts(doc).items():
+        if seen.setdefault(fmt, contract) != contract:
+            raise ValueError(message)
+
+
 def observation_lower(row):
     """Read a complete price or a downward-rounded finite-schedule prefix."""
     if row.get("status") == "early_stopped_lower_bound":

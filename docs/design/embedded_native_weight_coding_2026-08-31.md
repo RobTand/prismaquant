@@ -264,10 +264,9 @@ The open lane is the conjunction **embedded + native-terminal +
 activation-measured + allocator-placed**; each row holds at most two.
 Integer matryoshka inherits nesting from the datatype and serves through
 dequant; the E2M1-plus-block-scales grid has no inherited nesting, so EN's
-embedding is constructed by the encoder (§6, §9). EXL3's `su`/`sv` is prior
-art for the diagonal mechanism; EN's use of it is the joint probe-fit inside
-a segment structure. MatGPTQ is the closest competitor and the strongest
-product validation — and its cross-width objective is borrowed in §10.
+embedding is constructed by the encoder (§6, §9). EN fits its `su`/`sv`
+diagonals jointly with the probe inside a segment structure. §10 uses the
+cross-width objective of Kleinegger et al. (arXiv 2602.03537).
 
 ## 4. The reachable-set closure
 
@@ -614,8 +613,8 @@ accepted). The passes:
 
 1. Base Viterbi with an **anticipated-completion metric**: anchor choices
    scored at the intended post-completion values, with terminal-weighted
-   terms Σ_p w_p·D_p over the declared terminal set (MatGPTQ's cross-width
-   objective, transplanted).
+   terms Σ_p w_p·D_p over the declared terminal set (the cross-width
+   objective of Kleinegger et al., arXiv 2602.03537).
 2. λ-greedy completion/release/scale placement under the canonical order.
 3. At most one re-run of (1) given (2)'s placement.
 

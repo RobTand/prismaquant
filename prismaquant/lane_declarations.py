@@ -300,6 +300,8 @@ class LaneFormatFamily:
     #: its ship record, so a rate-axis family must name the schema the record
     #: accepts; ``shipcard`` replays every number in the block itself.
     uniform_control_schema: str | None = None
+    #: The hook module of this family when it is not the lane's ``plugin``.
+    plugin: str | None = None
 
     def claims(self, name: object) -> bool:
         """Is ``name`` spelled as a member of this family?
@@ -339,6 +341,7 @@ class LaneFormatFamily:
             rate_axis=rate_axis,
             cost_currency=None if currency is None else str(currency),
             uniform_control_schema=control,
+            plugin=_opt_str(payload.get("plugin")),
         )
 
 

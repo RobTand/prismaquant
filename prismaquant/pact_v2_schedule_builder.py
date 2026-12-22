@@ -11,7 +11,7 @@ from itertools import chain, pairwise
 from math import ceil, floor
 from pathlib import Path
 
-from . import exl3_lane
+from .utq_lane import trellis_lane
 from .commingling_receipt import (
     COMMINGLING_RECEIPT_SCHEMA, BoundaryRow, CheckpointRow, ComminglingReceipt, ComminglingScope,
     EvidenceRef, FusedAdditiveModel, LatencyPrice, RateBracketModel, ResidentInventoryRow, RoutedClassAdditiveModel,
@@ -46,8 +46,8 @@ def _candidate_pairs(value, *, where) -> tuple[tuple[str, str], ...]:
 
 
 def _schedule_family(fmt, structure, *, bind):
-    if exl3_lane.is_exl3_format_name(fmt):
-        return exl3_lane.format_lane(fmt)[0]
+    if (lane := trellis_lane(fmt)) is not None:
+        return lane.format_lane(fmt)[0]
     parsed = _parse_tessera_rung(fmt, structure)
     return parsed[0].name if parsed else None
 
