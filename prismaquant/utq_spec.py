@@ -176,6 +176,8 @@ PQX_TOKENS = frozenset({"utq1", "custom_rotation", "bf16_scales", "rtq1", "exten
 _LEGACY_SUFFIX = {"mul1": "trellis", "rtq1": "ext.trellis"}
 _PLAIN_FORMATS = ("bf16", "fp16")
 _FLOAT_DTYPES = ("F16", "BF16", "F32")
+#: The two state-space parameters that a gated delta net (GDN) owner such as ``linear_attn`` holds next to its Linears.
+_GDN_AUXILIARY = {"A_log", "dt_bias"}
 
 
 def tensor_owner(key):
@@ -271,7 +273,8 @@ def derive_pqx_tokens(qcfg, shard_headers, markers):
                                                             meta.get("rotation"))
         elif fmt in _PLAIN_FORMATS:
             _check_utq("weight" in own and own.keys() <= {"weight", "bias", "e_score_correction_bias"}
-                     or len(own) == 1 and own.keys() <= {"bias", "expert_bias", "e_score_correction_bias"},
+                     or len(own) == 1 and own.keys() <= {"bias", "expert_bias", "e_score_correction_bias"}
+                     or own.keys() == _GDN_AUXILIARY,
                      f"{leaf} plain tensor set {sorted(own)}")
             _check_utq(all(h["dtype"] in _FLOAT_DTYPES for h in own.values()), f"{leaf} plain dtype")
         else:

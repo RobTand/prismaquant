@@ -171,3 +171,18 @@ def test_stage1_binds_no_static_quantizer_for_an_utq1_menu_and_refuses_a_bad_nam
         static_activation_contract_for("UTQ1_KA7_MAAAA")
     with pytest.raises(ValueError):
         stage1_quantizers({"l0.q_proj": {"UTQ1_KA9_M0000"}}, {"l0.q_proj": "dense"})
+
+
+def test_a_plain_owner_can_hold_the_gdn_auxiliary_pair_and_no_other_set():
+    owner = "model.layers.0.linear_attn"
+
+    def derive(*names, dtype="BF16"):
+        tensors = {f"{owner}.{n}": dict(dtype=dtype, shape=[64]) for n in names}
+        return utq_spec.derive_pqx_tokens(dict(tensor_storage={owner: dict(quant_format="bf16")}), {"s": dict(tensors=tensors)}, {})
+
+    assert derive("A_log", "dt_bias") == ([], set())
+    for names in (("A_log",), ("dt_bias",), ("A_log", "dt_bias", "extra"), ("A_log", "bias")):
+        with pytest.raises(ValueError, match="plain tensor set"):
+            derive(*names)
+    with pytest.raises(ValueError, match="plain dtype"):
+        derive("A_log", "dt_bias", dtype="I64")
