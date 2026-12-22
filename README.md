@@ -1,35 +1,32 @@
 # PrismaQuant
 
-**Mixed-precision LLM quantization with PACT v2 rate-distortion allocation across NVFP4, FP8, and BF16 — shipping artifacts served on unforked vLLM via `compressed-tensors` or [Tessera](https://github.com/RobTand/tessera).**
+**Mixed-precision LLM quantization (PQ) with PACT v2 rate-distortion allocation — serving `compressed-tensors` natively on unforked vLLM alongside unrotated continuous-rate trellis quantization via PQX / UTQ (`utq1`).**
 
-PrismaQuant replaces hand-tuned per-layer precision heuristics with exact physical measurement and optimization. **PACT v2** combines **Joint AURA / B2** production-faithful sensitivity with exact integer wire bytes, live GPU resident-memory censuses, and A/A-qualified kernel commingling receipts — solved as an exact multi-constraint frontier by `pact-solve-rs` and gated on held-out full-vocabulary vLLM KL before publication.
+[Website (`prismaquant.org`)](https://prismaquant.org) · [Published Models (Hugging Face)](https://huggingface.co/rdtand) · [AURA Paper (PDF)](paper/main.pdf) · [Architecture](docs/ARCHITECTURE.md)
 
-[Production Campaigns & Results](#production-campaigns--results) · [How PACT v2 Works](#how-pact-v2-works) · [Containers & Hardware Tiers](#containers--hardware-tiers) · [Architectures](#architectures) · [Quick Start](#quick-start) · [Rust Engines & Layout](#rust-engines--layout) · [Build, CI & Method Discipline](#build-ci--method-discipline) · [License](#license)
+PrismaQuant replaces hand-tuned per-layer precision heuristics with physical measurement and exact multi-constraint optimization. **PACT v2** combines **Joint AURA / B2** production-faithful sensitivity with exact integer wire bytes, live GPU resident-memory censuses, and A/A-qualified kernel commingling receipts — solved as an exact multi-constraint frontier by `pact-solve-rs` and gated on held-out full-vocabulary vLLM KL before publication.
+
+[Published Artifacts](#published-artifacts) · [PQX / UTQ Integration](#pqx--utq-integration) · [How PACT v2 Works](#how-pact-v2-works) · [Containers & Hardware Tiers](#containers--hardware-tiers) · [Architectures](#architectures) · [Quick Start](#quick-start) · [Rust Engines & Layout](#rust-engines--layout) · [Build, CI & Method Discipline](#build-ci--method-discipline) · [License](#license)
 
 ---
 
-## Production Campaigns & Results
+## Published Artifacts
 
 All headline quality numbers below are **served-artifact measurements** (exact full-vocabulary vLLM KL-vs-BF16, direct perplexity, tail metrics, or deterministic served benchmarks) — never local proxy screens.
 
-### PACT v2 + Tessera Validation & Production Campaigns
+The artifact family has **1.77M+ cumulative downloads** across **25 published models** on Hugging Face ([`rdtand`](https://huggingface.co/rdtand); live counts and interactive allocation maps at [prismaquant.org/artifacts](https://prismaquant.org/artifacts), verified 2026-12-21):
 
-- **LFM2.5-8B-A1B Hybrid Dense+MoE (`T=2` multi-term, GB10, `2,142` quantizable Linears):** Zero-heuristic 3-family allocation (`wave2b-wire-match`, `4.06 bpp`, `5.55 GB` resident) beats uniform `BF16 R1024` on **8/8 held-out windows** (`KL 0.1928` vs `0.2124`, `PPL 49.54` vs `49.67` BF16 teacher). The Kneedle knee (`compact-3774`, `3.77 bpp`) cuts KL **−30.4%** vs uniform `E2M1@T2` (`0.1989` vs `0.2860`) and **−43.8%** vs `T=1`. Under stock vLLM `FULL_DECODE_ONLY` CUDA graphs, frontier PACT checkpoints decode **1.22–1.73× faster** than the BF16 teacher (`65.1 / 185.5 / 300.6 tok/s` at B=1/4/8 vs `53.2 / 115.5 / 173.7 tok/s`). ([Full GB10 report](docs/measurements/2026-12-03-pact-v2-lfm25-8b-a1b-t2-gb10.md))
-- **Qwen3-0.6B Full-28-Layer Crossover (GB10, `196` Linears):** Under tight-RAM decode (`3.81 bpp`), PACT v2 selects W4A16+W4A8 (`0` W4A4), cutting full-vocab KL **4.46×** vs uniform W4A4 (`0.1391` vs `0.6208`, 8/8 windows) and trimming live GPU RAM **−44.8%** vs unconstrained decode. Under a prefill latency SLO with headroom, the same solver shifts to W4A8 (`2.57×` faster M512 prefill vs isolated W4A16). ([Full GB10 report](docs/measurements/2026-12-02-pact-v2-full-model-gb10-e2e.md))
-- **Qwen4-35B-A3B MoE (active flagship campaign `#5774`):** Native `qwen4_exp` profile with decoupled NVMe-tap Stage 1 B2 scoring (**4.33× faster**, **4.96× more work/J**, and `63.5 GB` vs `87.1 GB` peak cgroup memory on the 2-sequence GB10 Stage 1 slice at `2.34e-6` max relative diff), paired with multi-rung Tessera bitrate ladders and untied `lm_head`/MTP support. ([Stage 1 report](docs/measurements/2026-12-07-qwen4-stage1-b2-gb10.md))
-
-### Published Hugging Face Artifacts
-
-The artifact family is at **~400k+ downloads** on Hugging Face ([`rdtand`](https://huggingface.co/rdtand)):
-
-- **Qwen3.6-27B PrismaAURA 5.5 bpp (23 GB):** ToolEvalBench **91 / 100** vs BF16 **86 / 100** (hardmode, temp 0, same seed); served KL-vs-BF16 **0.0342** (−40.9% over the prior AURA build at the same 5.5 bpp).
-- **Ornith-1.0-35B-A3B PrismaAURA 4.75 bpp + MTP (70 GB → 23 GB):** Served confident KL-vs-BF16 **0.0143** (98.6% top-1 agreement, 91.3% MTP position-0 acceptance).
-- **Qwen3.6-35B-A3B 4.75 bpp:** Wins **8 of 9** zero-shot metrics vs uniform NVFP4 while shipping **2 GB smaller** with ~90 fewer Linears in BF16 (mean zero-shot delta −0.56 pp vs −2.21 pp).
+- **Qwen3.8-27B PrismaAQUA 5.5 bpp (23.6 GB):** Served KL **0.0338** mean / **0.292** p99 (truncated-teacher lower bound); WikiText-2 PPL **9.580** vs BF16 **9.361**.
+- **Qwen3.6-27B PrismaAURA 5.5 bpp (23.6 GB):** ToolEvalBench **91 / 100** vs BF16 **86 / 100** (hardmode, temp 0, same seed); served KL-vs-BF16 **0.0342** (−40.9% over the prior AURA build at the same 5.5 bpp).
+- **Ornith-1.0-35B-A3B PrismaAURA 4.75 bpp + MTP (24.6 GB):** Served confident KL-vs-BF16 **0.0143** (98.6% top-1 agreement, 91.3% MTP position-0 acceptance).
+- **Qwen3.6-35B-A3B 4.75 bpp (22.9 GB):** Wins **8 of 9** zero-shot metrics vs uniform NVFP4 while shipping **2 GB smaller** with ~90 fewer Linears in BF16 (mean zero-shot delta −0.56 pp vs −2.21 pp).
 
 | Model | Published Artifacts |
 |---|---|
+| Qwen3.8-27B | [PrismaAQUA 5.5 bpp](https://huggingface.co/rdtand/Qwen3.8-27B-PrismaAQUA-5.5bit-vllm) · [PrismaScout AQUA Vision 20GB](https://huggingface.co/rdtand/Qwen3.8-27B-PrismaScout-AQUA-Vision-20GB) |
 | Qwen3.6-27B | [PrismaAURA 5.5 bpp](https://huggingface.co/rdtand/Qwen3.6-27B-PrismaAURA-5.5bit-vllm) · [5.31 bpp prior flagship](https://huggingface.co/rdtand/Qwen3.6-27B-PrismaSCOUT-Blackwell-NVFP4-BF16-vllm) (DOI 10.57967/hf/8656) · [v1 5.5 bpp](https://huggingface.co/rdtand/Qwen3.6-27B-PrismaQuant-5.5bit-vllm) |
 | Qwen3.6-35B-A3B | [4.75 bpp](https://huggingface.co/rdtand/Qwen3.6-35B-A3B-PrismaQuant-4.75bit-vllm) |
+| Ornith-1.5-35B-A3B | [AQUA 25GB](https://huggingface.co/rdtand/Ornith-1.5-35B-A3B-PrismaQuant-AQUA-25GB-vllm) |
 | Ornith-1.0-35B | [PrismaAURA 4.75 bpp + MTP](https://huggingface.co/rdtand/Ornith-1.0-35B-PrismaAURA-4.75bit-vllm-MTP) |
 | Tencent Hy3 295B-A21B | [5.3 bpp CT + MTP, 2× Spark](https://huggingface.co/rdtand/Hy3-295B-A21B-PrismaQuant-5.3bit-2xSpark-vllm) · [2.8 bpp GGUF, single Spark](https://huggingface.co/rdtand/Hy3-295B-A21B-PrismaQuant-2.8bit-gguf-vllm) *(no KL claims: BF16 teacher does not fit on target hardware; load, smoke & bit-exact checks only)* |
 | Qwen3.5-122B-A10B | [4.75 bpp](https://huggingface.co/rdtand/Qwen3.5-122B-A10B-PrismaQuant-4.75bit-vllm) |
@@ -37,6 +34,30 @@ The artifact family is at **~400k+ downloads** on Hugging Face ([`rdtand`](https
 | MiniMax-M2.7 | [3.20 bpp](https://huggingface.co/rdtand/MiniMax-M2.7-PrismaQuant-3.20bit-vllm) |
 | Gemma4-31B-IT | [6 bpp](https://huggingface.co/rdtand/Gemma4-31B-IT-PrismaQuant-6bit-vllm) · [5.5 bpp](https://huggingface.co/rdtand/Gemma4-31B-IT-PrismaQuant-5.5bit-vllm) |
 | LFM2.5-8B-A1B | [6.5 bpp](https://huggingface.co/rdtand/LFM2.5-8B-A1B-PrismaQuant-6.5bit-vllm) |
+
+---
+
+## PQX / UTQ Integration
+
+**PQX** (`--quantization pqx`) is PrismaQuant's unrotated trellis wire container (`pqx-1.0`) and out-of-tree vLLM plugin (`vllm-pqx` + `pqx-ext`), paired with **UTQ** (`utq1`, *Unrotated Trellis Quantization v1*). The PQX lane spec ([`prismaquant/lane_specs/pqx.json`](prismaquant/lane_specs/pqx.json)), UTQ1 encoder, PACT activation selector, and `prismaquant.pqx_compile` compiler are on `main` as a format-only lane across CUDA and ROCm GPUs (not yet wired into `run-pipeline.sh`'s automatic export arm).
+
+`utq1` encodes weight tiles with a QTIP-family bitshift trellis across 14 rates (`1.0–7.0` bpw in `0.5`-bit steps, plus `8.0` bpw), **zero channel rotation** (diagonal input/output scaling only), and an inline basis-matched cubic reconstruction map (`z(1 + z²)`), avoiding stored lookup codebooks and runtime rotation passes. Mixed `pqx-1.0` checkpoints combine UTQ1 trellis, native FP8 E4M3, and BF16 leaves in one safetensors release.
+
+### Historical Pre-Rename Qwen3-4B Measurements
+
+End-to-end `vLLM --quantization pqx` measurements on **Qwen3-4B** at equal 4-bit stream rate (`252/252` native `FULL_AND_PIECEWISE` CUDA/HIP graphs, `0 B` resident delta vs solver) compare the pre-rename UTQ wire against a matched 4-bit rotated linear `mul1` control on each device separately (plugin revisions and teacher hashes differ across the two devices; `kl_max` is the maximum of 8 per-sequence KL window means):
+
+- **NVIDIA GB10 (`sm_121`, CUDA, B=8):** Pre-rename UTQ reaches **KL 0.0575** (`kl_max 0.0964`, PPL **20.72**) vs **0.1217** (`kl_max 0.1452`, PPL **20.25**) for `mul1` (**2.12× lower KL**, **1.51× lower `kl_max`**) and decodes at **523.1 tok/s** (**+5.1%** vs `497.8 tok/s` for `mul1`).
+- **AMD RX 9070 XT (`gfx1201`, ROCm, B=1/8/32):** Pre-rename UTQ reaches **KL 0.0570** (`kl_max 0.0949`, PPL **20.70**) vs **0.1222** (`kl_max 0.1557`, PPL **20.29**) for `mul1` (**2.15× lower KL**, **1.64× lower `kl_max`**) and decodes at **137.1 / 649.7 / 2,009.0 tok/s** (`0.48 / 2.15 / 6.65 tok/J`) vs `110.3 / 645.8 / 886.4 tok/s` for `mul1` (**+24.3%** at B=1, **+0.6%** at B=8, **2.27×** at B=32).
+- **Current verification & scope limits:** These receipts come from the pre-rename wire; end-to-end verification on the renamed `utq1` wire remains pending. End-to-end prefill throughput at `B=8, M=4096` currently trails the `mul1` control (`2,911` vs `7,204 tok/s` on GB10; `5,871` vs `11,075 tok/s` on RX 9070 XT) and is under optimization; flagship `utq1` checkpoints are in progress and not yet published.
+
+### Historical PACT v2 Validation & Pipeline Receipts
+
+The measurements below document earlier PACT v2 validation runs on the superseded Tessera lane and the decoupled Stage 1 pipeline:
+
+- **LFM2.5-8B-A1B Hybrid Dense+MoE (predecessor Tessera `T=2` lane, GB10, `2,142` quantizable Linears):** Zero-heuristic 3-family allocation (`wave2b-wire-match`, `4.06 bpp`, `5.55 GB` resident) beats uniform `BF16 R1024` on **8/8 held-out windows** (`KL 0.1928` vs `0.2124`, `PPL 49.54` vs `49.67` BF16 teacher). The Kneedle knee (`compact-3774`, `3.77 bpp`) cuts KL **−30.4%** vs uniform `E2M1@T2` (`0.1989` vs `0.2860`) and **−43.8%** vs `T=1`. Under stock vLLM `FULL_DECODE_ONLY` CUDA graphs, frontier PACT checkpoints decode **1.22–1.73× faster** than the BF16 teacher (`65.1 / 185.5 / 300.6 tok/s` at B=1/4/8 vs `53.2 / 115.5 / 173.7 tok/s`). ([Full GB10 report](docs/measurements/2026-12-03-pact-v2-lfm25-8b-a1b-t2-gb10.md))
+- **Qwen3-0.6B Full-28-Layer Crossover (predecessor Tessera lane, GB10, `196` Linears):** Under tight-RAM decode (`3.81 bpp`), PACT v2 selects W4A16+W4A8 (`0` W4A4), cutting full-vocab KL **4.46×** vs uniform W4A4 (`0.1391` vs `0.6208`, 8/8 windows) and trimming live GPU RAM **−44.8%** vs unconstrained decode. Under a prefill latency SLO with headroom, the same solver shifts to W4A8 (`2.57×` faster M512 prefill vs isolated W4A16). ([Full GB10 report](docs/measurements/2026-12-02-pact-v2-full-model-gb10-e2e.md))
+- **Qwen4-35B-A3B Stage 1 B2 Scoring (decoupled NVMe-tap pipeline, GB10):** Native `qwen4_exp` profile achieves **4.33× faster** scoring, **4.96× more work/J**, and `63.5 GB` vs `87.1 GB` peak cgroup memory on the 2-sequence GB10 Stage 1 slice at `2.34e-6` max relative diff, with untied `lm_head` and MTP support. ([Stage 1 report](docs/measurements/2026-12-07-qwen4-stage1-b2-gb10.md))
 
 ---
 
@@ -51,7 +72,7 @@ Stage 2: Physical Pricing        ──► exact wire bytes + live resident VRAM
             │                        + A/A-qualified kernel commingling latency (commingling_penalties.v1)
 Stage 3: PACT v2 Exact Solver    ──► pact-solve-rs integer frontier search under wire, VRAM & SLO caps
             │                        (independently repriced & verified against canonical optima)
-Stage 4: Container Export        ──► exported/ (compressed-tensors OR Tessera serving checkpoint)
+Stage 4: Container Export        ──► exported/ (compressed-tensors, Tessera, or PQX / UTQ via pqx_compile)
             │                        (one canonical weight cache — priced bytes == shipped bytes)
 Stage 5: Served Frontier & Gate  ──► held-out full-vocab vLLM KL, PPL, tail (p99/kl_max),
                                      uniform-control dominance, route census & tamper-evident shipcard
@@ -65,20 +86,21 @@ Stage 5: Served Frontier & Gate  ──► held-out full-vocab vLLM KL, PPL, tai
 
 ## Containers & Hardware Tiers
 
-### Active Output Containers
+### Output Containers
 
-| Container | Runtime | Formats & Role |
-|---|---|---|
-| **`compressed-tensors`** | Stock unforked vLLM (`--quantization compressed-tensors`) | Native `NVFP4` (W4A4), `FP8_DYNAMIC` / `FP8_E4M3` (W8A8), `BF16` passthrough, and lossless `FP8_SOURCE` passthrough; CUTLASS kernels on Blackwell. |
-| **PQX v1.0** (opt-in) | Unforked vLLM + out-of-tree `vllm-pqx` plugin (`pqx`) | `UTQ1` cubic trellis at 14 rates from 1 to 8 bits per weight, native `FP8_E4M3`, and `BF16` in one checkpoint. PACT solves it with `--pact-lane pqx`, and [`pqx_compile.py`](prismaquant/pqx_compile.py) writes the release. `run-pipeline.sh` has no PQX arm, and promotion needs a served receipt. The runtime contract digest is pinned in [`pqx_runtime.py`](prismaquant/pqx_runtime.py). |
-| **[Tessera](https://github.com/RobTand/tessera)** | Unforked vLLM + out-of-tree `tessera.serving` plugin (`tessera` / `tessera_activation_v1`) | Continuous-rate trellis wire (`q256` grid) across `TESSERA_E2M1_K2` (W4A4), `TESSERA_E4M3_K1` (W8A8), and `TESSERA_BF16_K1` (W16A16) with `T=1` and two-term `T=2` activation contracts. Fail-closed against the commit and `runtime_contract.json` digest pinned in [`tessera_serving_runtime_pin.json`](prismaquant/tessera_runtime/tessera_serving_runtime_pin.json). |
+| Container | Status | Runtime | Formats & Role |
+|---|---|---|---|
+| **`compressed-tensors`** | Production (`main`) | Stock unforked vLLM (`--quantization compressed-tensors`) | Native `NVFP4` (W4A4), `FP8_DYNAMIC` / `FP8_E4M3` (W8A8), `BF16` passthrough, and lossless `FP8_SOURCE` passthrough; CUTLASS kernels on Blackwell. |
+| **`PQX` / `UTQ` (`utq1`)** | On `main` (format-only lane; `prismaquant.pqx_compile`) | Unforked vLLM + out-of-tree `vllm-pqx` / `pqx-ext` plugin (`--quantization pqx`) | CUDA + ROCm unrotated continuous-rate trellis (14 rates: `1.0–7.0` bpw in `0.5`-bit steps, plus `8.0` bpw), native FP8 E4M3, and BF16 leaves in one `pqx-1.0` checkpoint, succeeding Tessera. |
+| **[Tessera](https://github.com/RobTand/tessera)** | Superseded predecessor (retained in `main`) | Unforked vLLM + out-of-tree `tessera.serving` plugin | `T=1`/`T=2` activation contracts (`q256` grid), fail-closed against [`tessera_serving_runtime_pin.json`](prismaquant/tessera_runtime/tessera_serving_runtime_pin.json); retained in `main` for existing export paths and historical validation records while new trellis work moves to `PQX` / `UTQ`. |
 
-*Retired / deprecated containers:* **GGUF** is deprecated with no further enhancements ([historical reference](docs/lanes/gguf.md)). The **Gridbook** codebook lane (`EXPORT_CONTAINER=nvfp4_cb`) was retired 2026-09-02 ([archive](archive/gridbook_lane_2026-09-02/)).
+*Deprecated and archived containers:*
+- **GGUF** is deprecated with no further enhancements ([historical reference](docs/lanes/gguf.md)).
+- **Gridbook** (`EXPORT_CONTAINER=nvfp4_cb`) was retired and archived 2026-09-02 ([archive](archive/gridbook_lane_2026-09-02/)).
 
 ### Platform & Memory Tiering
 
-PACT platform tiers define format menus. The pinned Tessera `runtime_contract.json` lists the attested serving platforms for each operator.
-Use `--platform` with a device ID to check the selected operators. An edition alone makes no device check.
+PACT platform tiers define format menus. Use `--platform` with a device ID to check the selected operators against attested platform capabilities; an edition alone makes no device check.
 
 - **PACT platform tiers ([`pact_platform_tiers.py`](prismaquant/pact_platform_tiers.py)):**
   - `blackwell` (`sm_100`, `sm_120`, `sm_121` GB10): `W4A4 + W8A8 + W16A16`
@@ -93,7 +115,7 @@ Use `--platform` with a device ID to check the selected operators. An edition al
 First-class profiles in `prismaquant/model_profiles/`:
 
 - **Qwen4 MoE (`qwen4_exp`)** — sparse MoE decoder + PLE n-gram embeddings + untied `lm_head` & MTP draft support
-- **Qwen3 / 3.5 / 3.6 (`qwen3`, `qwen3_5`, `qwen3_5_dense`)** — dense, routed MoE, packed-3D MoE, Gated-DeltaNet hybrids, and MTP heads
+- **Qwen3 / 3.5 / 3.6 / 3.8 (`qwen3`, `qwen3_5`, `qwen3_5_dense`)** — dense, routed MoE, packed-3D MoE, Gated-DeltaNet hybrids, and MTP heads
 - **LFM2.5** (`lfm2_moe`) — hybrid ShortConv + routed MoE with tied vocabulary support
 - **GLM-5.3-Flash** (`glm5_next`) — hybrid linear attention + sparse attention + routed MoE + MTP
 - **Tencent Hy3** (`hy_v3`) — 295B/21B-active 192-expert MoE + MTP sidecar
@@ -112,8 +134,13 @@ Requires **Python >= 3.12**. Optional extras: `pip install -e '.[serve]'` (vLLM)
 
 ### Serve a published checkpoint
 
-Accept the model license on the Hub. Use the image and exact Tessera install command on the model card.
-Replace `rdtand/MODEL` with the repository ID. This example selects a vision checkpoint for a 128 GB DGX Spark.
+Published `compressed-tensors` checkpoints load directly in stock vLLM (check each model card on [Hugging Face](https://huggingface.co/rdtand) or [prismaquant.org/artifacts](https://prismaquant.org/artifacts) for verified flags and memory headroom):
+
+```bash
+vllm serve rdtand/Qwen3.6-27B-PrismaAURA-5.5bit-vllm --host 0.0.0.0 --port 8000
+```
+
+For multi-tier catalog-indexed Tessera checkpoints, accept the model license on the Hub, use the image and exact Tessera install command on the model card, install this package, and select a checkpoint for your device:
 
 ```sh
 pip install -e .
@@ -123,9 +150,9 @@ python -m prismaquant.pact_checkpoint_catalog --hub "$REPO" select \
   --platform sm_121 --card 128 --mode balanced --vision
 ```
 
-Run the printed `serve_command` in the specified image. If `native_revision` is null or absent, repeat the selection with
-`--output ./checkpoint --acknowledge-engine-args`. Use the local command it prints.
-`--budget` and `--vram-budget` specify resident weight space in decimal GB. Exclude the KV cache and workspace.
+Run the printed `serve_command` in the model card's specified environment. If `native_revision` is null or absent, repeat the selection with `--output ./checkpoint --acknowledge-engine-args` and run the local command it prints. `--budget` and `--vram-budget` specify resident weight space in decimal GB (excluding KV cache and workspace).
+
+### Run the quantization pipeline
 
 **1. `compressed-tensors` pipeline (vLLM-native):**
 
@@ -171,7 +198,7 @@ CPU hot paths (exact search, DP allocation, cryptographic I/O, catalog & shipcar
 
 ## Build, CI & Method Discipline
 
-- **Bazel + BuildBuddy & Mergify:** CPU unit/integration suites and Rust crates build and test hermetically via Bazel on BuildBuddy Remote Execution ([`docs/bazel.md`](docs/bazel.md)), scoped by AST graph-impact selection (`tools/ci/gate_select.py`, `tools/ci/graph_impact_pq.py`, `tools/ci/bazel_selection.py`, `pq-graph-rs`, and shared core `tools/ci/graph_impact.py`; [`docs/ci_gate.md`](docs/ci_gate.md)) and merged through a serial batch **Mergify** queue ([`docs/merge_queue.md`](docs/merge_queue.md)). GPU campaigns and served-KL gates run on admitted fleet hardware via PrismaBuild/Flux.
+- **Bazel + BuildBuddy & Mergify:** CPU unit/integration suites and Rust crates build and test hermetically via Bazel on BuildBuddy Remote Execution ([`docs/bazel.md`](docs/bazel.md)), scoped by AST graph-impact selection (`tools/ci/gate_select.py`, `tools/ci/graph_impact_pq.py`, `tools/ci/bazel_selection.py`, `pq-graph-rs`, and shared core `tools/ci/graph_impact.py`; [`docs/ci_gate.md`](docs/ci_gate.md)) and merged through a serial batch **Mergify** queue ([`docs/merge_queue.md`](docs/merge_queue.md)). GPU campaigns and served-KL gates run on admitted GPU hardware via Flux.
 - **Promote on the served metric, not proxies:** Every promotion requires exact full-vocab vLLM KL-vs-BF16 and direct PPL on the served artifact at matched budget.
 - **KL screens, tails & benchmarks ship:** Mean KL can hide tail regressions; candidates also clear direct PPL, `p99`/`kl_max` tail checks, and deterministic benchmarks.
 - **Held-out means held-out:** Selection and evaluation corpora are strictly disjoint from probe/Hessian calibration data.
@@ -182,6 +209,7 @@ CPU hot paths (exact search, DP allocation, cryptographic I/O, catalog & shipcar
 
 ## Documentation
 
+- [prismaquant.org](https://prismaquant.org) — project overview, live Hugging Face artifact table, and interactive allocation explorer
 - [`docs/README.md`](docs/README.md) — index of normative design docs, runtime flags, lane records, measurements, and archives
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — full system contract map
 - [`docs/bazel.md`](docs/bazel.md) · [`docs/ci_gate.md`](docs/ci_gate.md) · [`docs/merge_queue.md`](docs/merge_queue.md) — Bazel/BuildBuddy CI and Mergify merge queue
