@@ -1,0 +1,210 @@
+"""PACT activation formats of UTQ1 linears: exact against brute force, measured group prices only, fail closed."""
+import itertools
+import json
+import math
+import random
+
+import pytest
+
+from prismaquant.pact_activation_modes import A16, allocate, allocate_joint, declare, fit_leaf_costs, group_options, main
+
+FORMATS = (A16, "fp8_e4m3", "int8", "nvfp4")
+SPEED = {A16: 100, "int8": 75, "fp8_e4m3": 60, "nvfp4": 40}
+
+
+def model(seed, layers=2, split=30):
+    """qkv + down per layer. A mixed tuple costs ``split`` ns per extra format, as extra passes and launches do."""
+    rng = random.Random(seed)
+    groups = {f"{i}.{g}": tuple(f"{i}.{n}" for n in names) for i in range(layers) for g, names in (("qkv", "qkv"), ("down", "d"))}
+    costs = {leaf: {"int8": (c := rng.random()), "fp8_e4m3": 2 * c, "nvfp4": 20 * c * rng.random()} for ls in groups.values() for leaf in ls}
+    lat = {g: {t: sum(SPEED[f] for f in t) + split * (len(set(t)) - 1) for t in itertools.product(FORMATS, repeat=len(ls))} for g, ls in groups.items()}
+    return groups, costs, lat
+
+
+def brute(options, budget):
+    names = list(options)
+    fits = [c for c in itertools.product(*(options[g].items() for g in names)) if sum(o[1][1] for o in c) <= budget]
+    return min((math.fsum(o[1][0] for o in c) for c in fits), default=None)
+
+
+def price(groups, options, modes):
+    rows = [options[g][tuple(modes[leaf] for leaf in leaves)] for g, leaves in groups.items()]
+    return math.fsum(r[0] for r in rows), sum(r[1] for r in rows)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_allocation_is_the_brute_force_optimum_and_mixes_formats(seed):
+    groups, costs, lat = model(seed)
+    options = group_options(groups, costs, lat, FORMATS)
+    seen = set()
+    for budget in range(300, 820, 40):
+        modes, want = allocate(groups, costs, lat, FORMATS, max_prefill_ns=budget), brute(options, budget)
+        if want is None:
+            assert modes is None
+            continue
+        loss, ns = price(groups, options, modes)
+        assert loss == pytest.approx(want, rel=1e-12) and ns <= budget
+        seen |= set(modes.values())
+    assert {A16, "nvfp4"} < seen
+    assert set(allocate(groups, costs, lat, FORMATS, max_prefill_ns=10**6).values()) == {A16}
+
+
+def test_a_larger_menu_never_predicts_a_larger_loss():
+    groups, costs, lat = model(1)
+    for budget in range(500, 820, 40):
+        losses = [price(groups, group_options(groups, costs, lat, menu), modes)[0] for menu in ((A16, "int8"), FORMATS)
+                  if (modes := allocate(groups, costs, lat, menu, max_prefill_ns=budget))]
+        assert losses == sorted(losses, reverse=True)
+
+
+def test_the_split_cost_changes_the_choice():
+    """At one budget a free switch gives a mixed qkv; the measured price of the split makes the same tuple too slow."""
+    groups, costs = {"qkv": ("q", "k", "v")}, {"q": {"nvfp4": 9.0}, "k": {"nvfp4": 0.1}, "v": {"nvfp4": 0.1}}
+    lat = lambda split: {"qkv": {t: sum(SPEED[f] for f in t) + split * (len(set(t)) - 1) for t in itertools.product((A16, "nvfp4"), repeat=3)}}
+    pick = lambda split: allocate(groups, costs, lat(split), (A16, "nvfp4"), max_prefill_ns=180)
+    assert pick(0) == {"q": A16, "k": "nvfp4", "v": "nvfp4"}
+    assert pick(30) == dict.fromkeys("qkv", "nvfp4")
+
+
+def test_a_tuple_without_a_measurement_is_never_chosen():
+    groups, costs, lat = model(2)
+    for table in lat.values():
+        for t in [t for t in table if len(set(t)) > 1]:
+            del table[t]
+    modes = allocate(groups, costs, lat, FORMATS, max_prefill_ns=600)
+    assert all(len({modes[leaf] for leaf in leaves}) == 1 for leaves in groups.values())
+
+
+def test_joint_weight_rate_and_format_is_the_brute_force_optimum():
+    groups, costs, lat = model(3, layers=1)
+    rates = {g: {"k3": (3.0 * len(ls), 30 * len(ls)), "k4": (1.0 * len(ls), 40 * len(ls))} for g, ls in groups.items()}
+    options = group_options(groups, costs, lat, FORMATS)
+    names, both = list(groups), {"k3": costs, "k4": costs}
+    for size, ns in itertools.product((120, 140, 160), (200, 280, 360, 460)):
+        fits = [sum(rates[g][r][0] + options[g][t][0] for g, (r, t) in zip(names, c))
+                for c in itertools.product(*(itertools.product(rates[g], options[g]) for g in names))
+                if sum(rates[g][r][1] for g, (r, _) in zip(names, c)) <= size and sum(options[g][t][1] for g, (_, t) in zip(names, c)) <= ns]
+        got = allocate_joint(groups, rates, both, {"k3": lat, "k4": lat}, FORMATS, max_memory_bytes=size, max_prefill_ns=ns)
+        if not fits:
+            assert got is None
+            continue
+        rate, modes = got
+        loss, used = price(groups, options, modes)
+        assert loss + sum(rates[g][rate[g]][0] for g in groups) == pytest.approx(min(fits), rel=1e-9)
+        assert used <= ns and sum(rates[g][rate[g]][1] for g in groups) <= size
+
+
+@pytest.mark.parametrize("change,match", [
+    (lambda g, c, l: ((A16, "mxfp8_e4m3"), g, c, l), "formats must contain"),
+    (lambda g, c, l: (("int8",), g, c, l), "formats must contain"),
+    (lambda g, c, l: (FORMATS, {**g, "x": g["0.qkv"]}, c, {**l, "x": l["0.qkv"]}), "one group"),
+    (lambda g, c, l: (FORMATS, g, c, {**l, "0.down": {("int8",): 5}}), "no measured latency"),
+    (lambda g, c, l: (FORMATS, g, c, {**l, "0.down": {(A16,): 0}}), "positive integer"),
+    (lambda g, c, l: (FORMATS, g, c, {**l, "0.down": {(A16, A16): 5}}), "one known format per leaf"),
+    (lambda g, c, l: (FORMATS, g, {**c, "0.d": {**c["0.d"], "int8": float("nan")}}, l), "not finite"),
+])
+def test_bad_inputs_are_refused(change, match):
+    formats, groups, costs, lat = change(*model(0))
+    with pytest.raises(ValueError, match=match):
+        allocate(groups, costs, lat, formats, max_prefill_ns=10**6)
+
+
+def test_a_missing_cost_is_refused():
+    groups, costs, lat = model(0)
+    del costs["0.q"]["int8"]
+    with pytest.raises(KeyError):
+        allocate(groups, costs, lat, FORMATS, max_prefill_ns=10**6)
+
+
+def test_joint_budgets_are_exact_to_one_ns():
+    groups, rates = {"a": ("x",), "b": ("y",)}, {"a": {"p|q": (0.0, 1)}, "b": {"p|q": (0.0, 1)}}
+    lat = {"p|q": {"a": {(A16,): 100_000}, "b": {(A16,): 200_000}}}
+    joint = lambda ns: allocate_joint(groups, rates, {"p|q": {}}, lat, (A16,), max_memory_bytes=2, max_prefill_ns=ns)
+    assert joint(300_000) == ({"a": "p|q", "b": "p|q"}, {"x": A16, "y": A16}) and joint(299_999) is None
+    assert allocate(groups, {}, lat["p|q"], (A16,), max_prefill_ns=300_000) and allocate(groups, {}, lat["p|q"], (A16,), max_prefill_ns=299_999) is None
+
+
+def test_joint_refuses_a_leaf_with_two_owners_at_different_rates():
+    lat = {"k4": {"a": {(A16,): 400, ("int8",): 100}}, "k3": {"b": {(A16,): 200}}}
+    with pytest.raises(ValueError, match="one group"):
+        allocate_joint({"a": ("x",), "b": ("x",)}, {"a": {"k4": (0.0, 1)}, "b": {"k3": (0.0, 1)}}, {"k4": {"x": {"int8": 1.0}}, "k3": {}}, lat,
+                       (A16, "int8"), max_memory_bytes=9, max_prefill_ns=310)
+
+
+def test_declare_sets_each_leaf_to_the_assignment_and_removes_old_declarations():
+    leaf = {"quant_format": "utq1", "bits_per_weight": 4.0, "stored_tensors": {"q.su": {"n_bytes": 32}}}
+    storage = {"q": {**leaf, "activation_bits": 8, "activation_format": "fp8_e4m3"}, "k": {**leaf, "activation_format": "int8"}, "norm": {"stored_tensors": {}}}
+    assert declare(storage, ["utq1", "custom_rotation"], {"q": "nvfp4", "k": A16}) == ["custom_rotation", "per_leaf_activation_precision", "utq1"]
+    assert storage["q"] == {**leaf, "activation_format": "nvfp4"} and storage["k"] == leaf
+    assert declare(storage, ["utq1", "per_leaf_activation_precision"], {"q": A16, "k": A16}) == ["utq1"] and storage["q"] == leaf
+    for modes, match in (({"q": "int8"}, "missing"), ({"q": A16, "k": A16, "ghost": A16}, "ghost"), ({"q": A16, "k": A16, "norm": "int8"}, "norm"),
+                         ({"q": A16, "k": "mxfp8_e4m3"}, "unknown activation format")):
+        with pytest.raises(ValueError, match=match):
+            declare(storage, ["utq1"], modes)
+    assert storage["q"] == storage["k"] == leaf
+
+
+def measured_rows(costs, noise, runs=3, each=60, seed=5):
+    rng = random.Random(seed)
+    rows = []
+    for run, _ in itertools.product(range(runs), range(each)):
+        modes = {leaf: rng.choice(FORMATS) for leaf in costs}
+        rows.append((f"run{run}", modes, sum(costs[leaf][f] for leaf, f in modes.items() if f != A16) + rng.gauss(0, noise), noise))
+    return rows
+
+
+def test_the_fit_recovers_the_costs_and_removes_the_selection_bias():
+    """Probe values with 60 % noise and a wrong scale: an allocation chosen on them looks better than it is; one chosen on the fit does not."""
+    groups, true, lat = model(4, layers=8)
+    rng = random.Random(9)
+    probes = {leaf: {f: 0.5 * c * math.exp(rng.gauss(0, 0.6)) for f, c in row.items()} for leaf, row in true.items()}
+    fitted, report = fit_leaf_costs(probes, measured_rows(true, 0.05))
+    assert report["held_out_error"] < 10 < 1000 < report["held_out_error_of_scaled_probes"]
+    loss = lambda costs, modes: sum(costs[leaf][f] for leaf, f in modes.items() if f != A16)
+    budget = sum(min(t.values()) for t in lat.values()) * 3 // 2
+    on_probe, on_fit = (allocate(groups, c, lat, FORMATS, max_prefill_ns=budget) for c in (probes, fitted))
+    assert loss(true, on_probe) > 2 * loss(probes, on_probe)
+    assert loss(fitted, on_fit) == pytest.approx(loss(true, on_fit), rel=0.01)
+    best = allocate(groups, true, lat, FORMATS, max_prefill_ns=budget)
+    assert loss(true, on_fit) <= 1.01 * loss(true, best) < loss(true, on_probe)
+
+
+def test_the_fit_refuses_what_it_cannot_validate():
+    _, true, _ = model(0)
+    rows = measured_rows(true, 0.05)
+    with pytest.raises(ValueError, match="two runs"):
+        fit_leaf_costs(true, [("one", *row[1:]) for row in rows])
+    with pytest.raises(ValueError, match="standard errors"):
+        fit_leaf_costs(true, [(*row[:3], 0.0) for row in rows])
+    for modes in ({"0.q": "alien"}, {"ghost": "int8"}, {"0.q": A16, "ghost": A16}, {}):
+        with pytest.raises(ValueError, match="probed leaves"):
+            fit_leaf_costs(true, [("a", modes, 1.0, 1.0), ("b", modes, 1.0, 1.0)])
+    only_int8 = [(run, {k: "int8" for k, f in modes.items() if f == "int8"}, y, e) for run, modes, y, e in rows]
+    assert {f for row in fit_leaf_costs(true, only_int8)[0].values() for f in row} == {A16, "int8"}
+
+
+def test_the_command_writes_a_checkpoint_with_the_optimal_formats_and_the_same_weights(tmp_path):
+    groups, costs, lat = model(6)
+    base, out = tmp_path / "base", tmp_path / "out"
+    base.mkdir()
+    storage = {leaf: {"quant_format": "utq1", "activation_format": "int8"} for leaf in [*costs, "expert"]}       # an older allocation
+    (base / "quantization_config.json").write_text(json.dumps({"must_understand": ["per_leaf_activation_precision", "utq1"], "tensor_storage": storage}))
+    (base / "config.json").write_text(json.dumps({"model_type": "m", "quantization_config": {"must_understand": ["utq1"]}}))
+    (base / "model.safetensors").write_bytes(b"weights")
+    prices = tmp_path / "prices.json"
+    prices.write_text(json.dumps({"a16_only": ["expert"], "groups": groups, "costs": costs, "latency_ns": {g: {"/".join(t): ns for t, ns in v.items()} for g, v in lat.items()}}))
+    command = lambda ms, where: main(["--checkpoint", str(base), "--out", str(where), "--prices", str(prices), "--max-prefill-ms", str(ms)])
+    assert command(500 / 1e6, out) == 0
+    side = json.loads((out / "quantization_config.json").read_text())
+    want = allocate(groups, costs, lat, FORMATS, max_prefill_ns=500)
+    assert {leaf: s.get("activation_format", A16) for leaf, s in side["tensor_storage"].items()} == {**want, "expert": A16} and len(set(want.values())) > 1
+    token = ["per_leaf_activation_precision", "utq1"]
+    assert side["must_understand"] == json.loads((out / "config.json").read_text())["quantization_config"]["must_understand"] == token
+    assert (out / "model.safetensors").samefile(base / "model.safetensors")
+    fastest = sum(min(t.values()) for t in lat.values())
+    assert command(f"0.{fastest:06d}", tmp_path / "fastest") == 0          # the decimal cap is exact: one ns less does not fit
+    with pytest.raises(SystemExit):
+        command(f"0.{fastest - 1:06d}", tmp_path / "none")
+    with pytest.raises(ValueError, match="inside the input"):
+        command(1, base / "new")
+    assert not (tmp_path / "none").exists() and not (base / "new").exists()

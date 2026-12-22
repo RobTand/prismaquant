@@ -16350,6 +16350,18 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "test_pact_activation_modes_lib",
+    srcs = [
+        "test_pact_activation_modes.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/pact_activation_modes",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
     name = "test_false_data_deps_5459_lib",
     srcs = [
         "test_false_data_deps_5459.py",
@@ -43138,6 +43150,22 @@ pq_py_test(
     ],
     data = [
         "//:files/prismaquant/lane_specs",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_pact_activation_modes",
+    path = "tests/test_pact_activation_modes.py",
+    library = ":test_pact_activation_modes_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
     ],
     timeout = "moderate",
 )

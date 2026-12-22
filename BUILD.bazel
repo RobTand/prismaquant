@@ -13068,6 +13068,21 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_activation_modes",
+    srcs = [
+        "prismaquant/pact_activation_modes.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/allocator_solver",
+        ":prismaquant/exact_mckp",
+        ":prismaquant/measured_runtime_prices",
+        "@pq_pip//numpy",
+        "@pq_pip//scipy",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/capture_layer_chain",
     srcs = [
         "prismaquant/capture_layer_chain.py",

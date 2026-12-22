@@ -35832,6 +35832,41 @@ like `tessera-quant`: an archive URL with a SHA-256 hash in
 `tools/bazel/requirements.py`, `"vllm_pqx": ["vllm-pqx"]` in
 `tools/bazel/pip_modules.json`, installed with `--no-deps`.
 
+**Fused exact-A16 prefill tiles and per-leaf activation formats of UTQ1 leaves.**
+On `pqx_ext._utq`, exact mode-H16 A16 prefill uses fused trellis-decoding tiles
+(`utq_tile_x`, `utq_tile_s`, `utq_tile_m`, `utq_tile_l` in `csrc/utq/utq_tile.cuh`,
+replacing the removed legacy `utq_mma_tiled_c1`/`utq_mma_tiled_c2` kernels) across all
+14 UTQ1 rates (`k2 in {2..14, 16}`, `1.0–8.0 bpw`) and 9 native targets
+(`sm_80, sm_86, sm_89, sm_90, sm_120, sm_121a`, `gfx1201, gfx1151, gfx1100`), handing
+off to dequant-once dense GEMM / hipBLASLt above `tile_last_m`.
+The PQX lane carries zero `NVFP4`/`MXFP4` weight containers and zero `MXFP8` weights
+or activations (supported weights: 14-rate `UTQ1`, native `FP8 E4M3`, and `BF16`
+passthrough).
+
+For research per-leaf prefill activations (opt-in, not default),
+`prismaquant/pact_activation_modes.py` allocates one activation format per
+UTQ1 leaf: `bf16` (A16), `fp8_e4m3`, `int8`, `nvfp4` (sm_121a runtime activation
+mode only, 1×16 UE4M3 scale — never a weight container) or `iu4` (gfx1201).
+The trellis bytes do not change, so a format costs loss and saves prefill time,
+and it adds no wire or resident byte. A serving unit is a stacked module whose
+A16 leaves execute via the fused exact-A16 tiles (with whole-plan split-K parity
+and zero output drift) while low-bit leaves (`M > 256`) execute via
+`csrc/utq/utq_act.cuh`. Its options are format tuples at their measured latency,
+so the price of a format switch between siblings is measured and not modelled.
+`allocate` finds the exact optimum (`exact_mckp.solve_exact_mckp`, with
+nanoseconds as the budget). `allocate_joint` also chooses the weight rate
+(`allocator_solver.solve_runtime_frontier`); all times are integer ns.
+`fit_leaf_costs` shrinks probe values toward the measured KL of whole
+allocations (empirical Gaussian prior, closed form, negative means become 0).
+The command `python -m prismaquant.pact_activation_modes` writes the formats
+into the checkpoint metadata: `activation_format` per leaf and the token
+`per_leaf_activation_precision` in `must_understand`. The assignment must name
+every UTQ1 leaf, and older declarations are removed. Routed experts stay A16:
+`vllm-pqx` refuses a low-bit declaration there and any unknown format, and it
+reports the format that each leaf executes at a given number of rows. No
+pipeline stage, default or gate uses this module. Tests:
+`tests/test_pact_activation_modes.py`.
+
 **Stage 1a UTQ1 encoder (UTQ step 5).** `prismaquant/utq_encode_fast.py:1` is
 the only UTQ1 encoder. `encode_utq_batch` is its one loop: Linears of one shape
 in lockstep, in chunks of output columns, over the `pqx_ext.encode` search and

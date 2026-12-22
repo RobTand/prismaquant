@@ -1,0 +1,211 @@
+"""PACT allocation of prefill activation formats for UTQ1 linears.
+
+The trellis bytes of a UTQ1 leaf are the same in every activation format, so a format changes the loss and the prefill time but no wire
+or resident byte. One serving unit is a stacked module (qkv, o, gate/up, down). Its options are TUPLES, one format per leaf, at the
+measured latency of the tuple: siblings with unlike formats need more activation passes and launches, and that cost is in the
+measurement. No format switch is free here and none is modelled. A tuple without a measurement is not an option.
+
+Leaf costs add. A solver that minimizes noisy costs picks the leaves whose cost is too low by chance, so it needs shrunk estimates and not
+probe values: ``fit_leaf_costs`` gets them from the measured loss of whole allocations. Times are integer ns in every sum and comparison.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from collections.abc import Mapping, Sequence
+from decimal import Decimal
+from itertools import product
+from pathlib import Path
+
+import numpy as np
+from scipy.optimize import nnls
+
+from .allocator_solver import Candidate, solve_runtime_frontier
+from .exact_mckp import exact_integer_costs, solve_exact_mckp
+from .measured_runtime_prices import RuntimeResources
+
+A16 = "bf16"
+TOKEN = "per_leaf_activation_precision"
+ACTIVATION_FORMATS = (A16, "fp8_e4m3", "int8", "nvfp4", "iu4")
+
+Groups = Mapping[str, Sequence[str]]
+LeafCosts = Mapping[str, Mapping[str, float]]
+Latencies = Mapping[str, Mapping[tuple[str, ...], int]]
+
+
+def fit_leaf_costs(probes: LeafCosts, measured: Sequence[tuple[str, Mapping[str, str], float, float]]) -> tuple[dict[str, dict[str, float]], dict]:
+    """Leaf costs from measured allocations: ({leaf: {format: cost}}, report).
+
+    One row of ``measured`` is (run, {leaf: format}, loss above A16, standard error): one linear equation in the leaf costs. The estimate is
+    the mean of a Gaussian posterior, and a negative mean becomes 0. The prior is empirical. Its mean is the probe value times one scale per
+    format (nonnegative least squares on the same rows); its deviation is ``spread`` x that mean + ``floor`` x the median of all prior means.
+    A standard error counts as at least half the median of the fitted rows. ``spread`` and ``floor`` minimize the error on held-out runs:
+    each run is left out once, and scale, prior and error floor come from the other runs. Runs can share documents, so this is no test on
+    new text. Formats that no row measures get no cost.
+    """
+    formats = sorted({f for _, modes, _, _ in measured for f in modes.values()} - {A16})
+    leaves, runs = sorted(probes), np.array([row[0] for row in measured])
+    if not formats or not set(formats) <= set(ACTIVATION_FORMATS) or not {leaf for _, modes, _, _ in measured for leaf in modes} <= set(leaves):
+        raise ValueError(f"measured allocations must name probed leaves, formats of {ACTIVATION_FORMATS}, and one low-bit format or more")
+    if len(set(runs)) < 2:
+        raise ValueError("measured allocations of two runs or more are needed: the prior width is chosen on a held-out run")
+    probe = np.array([[probes[leaf][f] for f in formats] for leaf in leaves], dtype=float)
+    y, err = (np.array([row[i] for row in measured], dtype=float) for i in (2, 3))
+    if not (np.isfinite(probe).all() and (probe >= 0).all() and np.isfinite(y).all() and np.isfinite(err).all() and (err > 0).all()):
+        raise ValueError("probe costs must be finite and >= 0, losses finite, and standard errors positive")
+    column = {(leaf, f): i * len(formats) + k for i, leaf in enumerate(leaves) for k, f in enumerate(formats)}
+    x = np.zeros((len(y), len(column)))
+    for i, (_, modes, _, _) in enumerate(measured):
+        x[i, [column[item] for item in modes.items() if item[1] != A16]] = 1.0
+
+    def fit(rows, spread, floor):
+        per_format = np.stack([x[:, k::len(formats)] @ probe[:, k] for k in range(len(formats))], 1)
+        se = np.maximum(err[rows], np.median(err[rows]) / 2)
+        mean = (probe * nnls(per_format[rows] / se[:, None], y[rows] / se)[0]).ravel()
+        var = (spread * mean + floor * np.median(mean)) ** 2
+        a = x[rows] * var
+        return np.maximum(mean + a.T @ np.linalg.solve(a @ x[rows].T + np.diag(se ** 2), y[rows] - x[rows] @ mean), 0.0)
+
+    def held_out(spread, floor):
+        return np.concatenate([(x[runs == r] @ fit(runs != r, spread, floor) - y[runs == r]) / np.maximum(err[runs == r], np.median(err[runs != r]) / 2)
+                               for r in sorted(set(runs))])
+
+    error = {h: float(np.mean(held_out(*h) ** 2)) for h in product((0.0, 0.25, 0.5, 1.0, 2.0), (0.0, 0.3, 1.0, 3.0))}
+    best = min(error, key=error.get)
+    cost = fit(np.ones(len(y), bool), *best).reshape(probe.shape)
+    report = {"spread": best[0], "floor": best[1], "held_out_error": error[best], "held_out_error_of_scaled_probes": error[0.0, 0.0]}
+    return {leaf: {A16: 0.0, **dict(zip(formats, map(float, row)))} for leaf, row in zip(leaves, cost)}, report
+
+
+def _check_owners(groups: Groups) -> None:
+    owners = [leaf for leaves in groups.values() for leaf in leaves]
+    if len(set(owners)) != len(owners) or not all(groups.values()):
+        raise ValueError("every group needs leaves, and a leaf belongs to one group")
+
+
+def group_options(groups: Groups, costs: LeafCosts, latency_ns: Latencies, formats: Sequence[str]) -> dict[str, dict[tuple[str, ...], tuple[float, int]]]:
+    """{group: {format tuple: (loss, ns)}} of the measured tuples whose formats are all in ``formats``."""
+    unknown = set(formats) - set(ACTIVATION_FORMATS)
+    if unknown or A16 not in formats:
+        raise ValueError(f"formats must contain {A16!r} and only {ACTIVATION_FORMATS}; got {tuple(formats)}")
+    _check_owners(groups)
+    out = {}
+    for group, leaves in groups.items():
+        table = {}
+        for tup, ns in latency_ns[group].items():
+            if len(tup) != len(leaves) or not set(tup) <= set(ACTIVATION_FORMATS):
+                raise ValueError(f"{group}: {tup!r} is not one known format per leaf")
+            if isinstance(ns, bool) or not isinstance(ns, int) or ns <= 0:
+                raise ValueError(f"{group}@{tup}: the latency must be a positive integer of ns")
+            if set(tup) <= set(formats):
+                loss = [0.0 if fmt == A16 else costs[leaf][fmt] for leaf, fmt in zip(leaves, tup)]
+                if not all(math.isfinite(c) and c >= 0 for c in loss):
+                    raise ValueError(f"{group}@{tup}: a leaf cost is negative or not finite")
+                table[tup] = (math.fsum(loss), ns)
+        if (A16,) * len(leaves) not in table:
+            raise ValueError(f"{group}: the all-{A16} tuple has no measured latency")
+        out[group] = table
+    return out
+
+
+def allocate(groups: Groups, costs: LeafCosts, latency_ns: Latencies, formats: Sequence[str], *, max_prefill_ns: int) -> dict[str, str] | None:
+    """The minimum-loss {leaf: format} whose measured latency is at most ``max_prefill_ns``; None when no assignment fits."""
+    options = group_options(groups, costs, latency_ns, formats)
+    scaled, _ = exact_integer_costs({(g, t): loss for g, table in options.items() for t, (loss, _) in table.items()})
+    pick = solve_exact_mckp({g: [("/".join(t), scaled[g, t], ns) for t, (_, ns) in table.items()] for g, table in options.items()},
+                            max_bytes=max_prefill_ns)
+    return None if pick is None else {leaf: fmt for g, key in pick.items() for leaf, fmt in zip(groups[g], key.split("/"))}
+
+
+def allocate_joint(groups: Groups, rates: Mapping[str, Mapping[str, tuple[float, int]]], costs: Mapping[str, LeafCosts],
+                   latency_ns: Mapping[str, Latencies], formats: Sequence[str], *, max_memory_bytes: int, max_prefill_ns: int,
+                   max_states: int = 100_000) -> tuple[dict[str, str], dict[str, str]] | None:
+    """Weight rate and activation formats together under a byte budget and a prefill budget: ({group: rate}, {leaf: format}).
+
+    ``rates[group][rate]`` is (weight loss, bytes) of the encoded weights, ``costs[rate]`` and ``latency_ns[rate]`` are the activation
+    inputs at that rate. The bytes of an option come from the rate alone. A search past ``max_states`` raises; it never returns a
+    partial answer. ``solve_runtime_frontier`` only adds and compares its times, so it gets integer ns, which float64 adds exactly.
+    """
+    _check_owners(groups)
+    candidates, resources, chosen = {g: [] for g in groups}, {}, {}
+    for rate in sorted({r for table in rates.values() for r in table}):
+        here = {g: leaves for g, leaves in groups.items() if rate in rates[g]}
+        for g, table in group_options(here, costs[rate], latency_ns[rate], formats).items():
+            weight_loss, size = rates[g][rate]
+            for tup, (loss, ns) in table.items():
+                name = f"{len(chosen):08d}"
+                chosen[name] = rate, tup, size, ns
+                candidates[g].append(Candidate(fmt=name, bits_per_param=0.0, memory_bytes=size, predicted_dloss=weight_loss + loss))
+                resources[g, name] = RuntimeResources(prefill_ms=float(ns), decode_ms=None, serialized_bytes=size, resident_bytes=0,
+                                                      peak_scratch_bytes=0, activation_bytes=0)
+    frontier = solve_runtime_frontier(candidates, resources, max_memory_bytes=max_memory_bytes, max_prefill_ms=float(max_prefill_ns), max_states=max_states)
+    if not frontier:
+        return None
+    best = min(frontier, key=lambda a: a.predicted_dloss)
+    pick = {g: chosen[name] for g, name in dict(best.assignment).items()}
+    if sum(p[2] for p in pick.values()) > max_memory_bytes or sum(p[3] for p in pick.values()) > max_prefill_ns:
+        raise RuntimeError("the runtime frontier returned an assignment over a budget")
+    return {g: p[0] for g, p in pick.items()}, {leaf: fmt for g, p in pick.items() for leaf, fmt in zip(groups[g], p[1])}
+
+
+def declare(tensor_storage: dict, must_understand: Sequence[str], modes: Mapping[str, str]) -> list[str]:
+    """Write ``modes`` into the pqx-1.0 leaf entries, in place, and return the new ``must_understand``.
+
+    ``modes`` names every UTQ1 leaf of the checkpoint and nothing else. An older declaration of a leaf is removed. A16 stays undeclared.
+    """
+    utq1 = {leaf for leaf, entry in tensor_storage.items() if entry.get("quant_format") == "utq1"}
+    if utq1 != set(modes):
+        raise ValueError(f"the assignment must name every UTQ1 leaf: missing {sorted(utq1 - set(modes))[:3]}, not UTQ1 {sorted(set(modes) - utq1)[:3]}")
+    if not set(modes.values()) <= set(ACTIVATION_FORMATS):
+        raise ValueError(f"unknown activation format in {sorted(set(modes.values()))}")
+    for leaf, fmt in modes.items():
+        for field in ("activation_bits", "activation_format"):
+            tensor_storage[leaf].pop(field, None)
+        if fmt != A16:
+            tensor_storage[leaf]["activation_format"] = fmt
+    low = any(e.get("activation_bits", 16) < 16 or e.get("activation_format") not in (None, A16, "fp16") for e in tensor_storage.values())
+    return sorted({*must_understand} - {TOKEN} | ({TOKEN} if low else set()))
+
+
+def write_checkpoint(base: Path, out: Path, modes: Mapping[str, str]) -> None:
+    """The checkpoint ``base`` with declared activation formats: two JSON files change, every other file is a link to the original."""
+    if out.resolve().is_relative_to(base.resolve()):
+        raise ValueError(f"{out} is inside the input checkpoint")
+    side, config = (json.loads((base / name).read_text()) for name in ("quantization_config.json", "config.json"))
+    if "tensor_storage" not in side:
+        raise ValueError(f"{base} has no tensor_storage table: a table of leaf defaults is not supported")
+    understand = declare(side["tensor_storage"], side["must_understand"], modes)
+    side["must_understand"] = config["quantization_config"]["must_understand"] = understand
+    out.mkdir()
+    for path in base.iterdir():
+        if path.name not in ("quantization_config.json", "config.json"):
+            (out / path.name).symlink_to(path.resolve())
+    (out / "quantization_config.json").write_text(json.dumps(side))
+    (out / "config.json").write_text(json.dumps(config, indent=2))
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Allocate the prefill activation formats of a UTQ1 checkpoint and write them into its metadata.")
+    ap.add_argument("--checkpoint", type=Path, required=True)
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--prices", type=Path, required=True, help='JSON: {"groups": {group: [leaf]}, "costs": {leaf: {format: loss}}, "latency_ns": '
+                    '{group: {"format/format": ns}}, "a16_only": [leaf]}. a16_only: the UTQ1 leaves without a price, such as routed experts')
+    ap.add_argument("--formats", nargs="+", default=[A16, "fp8_e4m3", "int8", "nvfp4"], choices=ACTIVATION_FORMATS)
+    ap.add_argument("--max-prefill-ms", type=Decimal, required=True, help="time budget of all priced linears in one prefill, exact to 1 ns")
+    args = ap.parse_args(argv)
+    prices = json.loads(args.prices.read_text())
+    latency = {g: {tuple(key.split("/")): ns for key, ns in table.items()} for g, table in prices["latency_ns"].items()}
+    modes = allocate(prices["groups"], prices["costs"], latency, args.formats, max_prefill_ns=int(args.max_prefill_ms * 10**6))
+    if modes is None:
+        ap.error(f"no assignment of {args.formats} fits {args.max_prefill_ms} ms")
+    unpriced = prices.get("a16_only", [])
+    if set(unpriced) & set(modes):
+        ap.error("a leaf of a16_only also has a price")
+    write_checkpoint(args.checkpoint, args.out, {**modes, **dict.fromkeys(unpriced, A16)})
+    print(json.dumps({"checkpoint": str(args.out), "leaves": {f: list(modes.values()).count(f) for f in args.formats}, "a16_only": len(unpriced)}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
