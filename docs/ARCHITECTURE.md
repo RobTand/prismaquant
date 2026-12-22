@@ -35940,7 +35940,7 @@ for `sm_120` and `sm_121a` only.
 **Stage 2 PQX prices (UTQ step 6).** `assemble_pqx_prices` is the PQX lane. It
 prices each row by measured `b2`. `validate_pqx_assignment` prices resident
 bytes from the pinned `vllm-pqx` runtime contract (`prismaquant/pqx_runtime.py:1`: commit
-`f29f0ec0b0b87b209e9ea5a846a3006ce3cb5bf4`, contract SHA-256
+`42b602174d7e2dda04d503cb784664dc7cf04e58`, contract SHA-256
 `f8e1a60c4005bf621b9838d0c2903019bc85fccf4ce270b2474e2cf29f02fb7f`), including the legacy rescale buffers and
 markers of linear modules and the UTQ1 MoE tables. A routed expert of a layer
 with an UTQ1 expert holds every plane, legacy planes included, in 256 B slab
