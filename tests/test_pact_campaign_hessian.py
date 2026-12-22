@@ -2919,3 +2919,108 @@ def test_stage1b_encoder_metric_reads_a_real_capture_by_projection_name(tmp_path
     from prismaquant.trace_disjointness import TraceDisjointnessError
     with pytest.raises(TraceDisjointnessError, match="encoder rows"):  # The capture's own draw cannot be the B2 draw.
         EncoderMetric(tmp_path, draws, unit_of, encoder, "all")
+
+
+def test_token_weighted_and_damped_gradient_gram_contracts():
+    gen = torch.Generator().manual_seed(31)
+    x = torch.randn(2, 5, 8, generator=gen)
+    w = torch.tensor([[0.0, 0.5, 2.0, 1.5, 0.0], [3.0, 0.0, 0.25, 0.0, 1.0]])
+    h_grad = stage.token_weighted_gram(x, w)
+    expected = torch.einsum("bti,btj,bt->ij", x.double(), x.double(), w.double())
+    assert torch.allclose(h_grad.double(), expected, rtol=0, atol=2 ** -20 * float(expected.abs().max()))
+    assert torch.equal(h_grad, h_grad.T)
+
+    h_all = stage.token_weighted_gram(x, torch.ones(2, 5))
+    # Exact boundary identities: blend=0 returns uniform_gram; blend=0.5 preserves trace(uniform_gram).
+    assert torch.allclose(stage.damped_gradient_gram(h_all, h_grad, blend=0.0), h_all, atol=1e-6)
+    assert torch.allclose(stage.damped_gradient_gram(h_all, torch.zeros_like(h_all), blend=0.5), h_all, atol=1e-6)
+    damped = stage.damped_gradient_gram(h_all, h_grad, blend=0.5)
+    scale = float(h_all.double().diagonal().sum() / h_grad.double().diagonal().sum())
+    expected_damped = (0.5 * h_all.double() + 0.5 * h_grad.double() * scale).float()
+    assert torch.allclose(damped, expected_damped, rtol=1e-6, atol=1e-6)
+    assert float(damped.diagonal().sum()) == pytest.approx(float(h_all.diagonal().sum()), rel=1e-5)
+    assert torch.equal(damped, damped.T)
+
+    with pytest.raises(ValueError, match="nonnegative weights"):
+        stage.token_weighted_gram(x, -torch.ones(2, 5))
+    for bad_blend in (-0.1, 1.1, True, float("nan")):
+        with pytest.raises(ValueError, match="blend"):
+            stage.damped_gradient_gram(h_all, h_grad, blend=bad_blend)
+
+
+def test_completion_scope_masks_terminal_input_grams_without_masking_inner_layers(tmp_path, monkeypatch):
+    """A/B #4: completion-scoped capture masks exact zero-gradient terminal inputs (lm_head) while keeping
+    inner-layer KV-carrying input Grams unmasked."""
+    from prismaquant.tessera_calibration_cache import open_hessian_reference
+
+    model, fit, _ = fit_fixture(tmp_path, monkeypatch, "", 1)
+    grad_forward(model, monkeypatch)
+    spec = campaign_json((tmp_path / "spec.json").read_bytes()) | {"capture_hout_diag": True}
+
+    # Logit t predicts token t + 1: completion logit positions are (0, 0) and (0, 1) -> count == 2 (not 6).
+    mask = torch.tensor([[False, True, True], [False, False, False]])
+    ids = write(tmp_path, "fit-masked-gram.safetensors", save(dict(input_ids=fit, completion_mask=mask)))
+    routes = read_pin(tmp_path, spec["route_capture"])
+    routes["inputs"]["fit_ids"] = ids
+    masked = spec | {
+        "fit_ids": ids,
+        "route_capture": write(tmp_path, "routes-masked-gram.json", codec.encoded(routes)),
+    }
+
+    out_all = tmp_path / "all_scope"
+    out_all.mkdir()
+    stage.capture_hessians(masked | {"token_scope": "all"}, tmp_path, out_all, final_output=out_all)
+    census_all = read_pin(out_all, campaign_json((out_all / "hessians.json").read_bytes())["census"])
+
+    out_comp = tmp_path / "comp_scope"
+    out_comp.mkdir()
+    stage.capture_hessians(masked, tmp_path, out_comp, final_output=out_comp)
+    census_comp = read_pin(out_comp, campaign_json((out_comp / "hessians.json").read_bytes())["census"])
+
+    assert "terminal_input_gram_token_scope" not in census_all
+    assert census_comp["terminal_input_gram_token_scope"] == "completion"
+    assert census_all["counts"]["model.language_model.dense"] == fit.numel() == 6
+    assert census_comp["counts"]["model.language_model.dense"] == fit.numel() == 6
+    assert census_all["counts"]["lm_head"] == fit.numel() == 6
+    assert census_comp["counts"]["lm_head"] == 2
+
+    # Independently capture the exact lm_head input rows for sequence 0 positions [0, 1] and verify the Gram.
+    seen_head_inputs = []
+    hook = model.lm_head.register_forward_pre_hook(lambda _m, args: seen_head_inputs.append(args[0].detach().clone()))
+    with torch.no_grad():
+        model(input_ids=fit[0:1], use_cache=False)
+    hook.remove()
+    expected_head_gram = seen_head_inputs[0].reshape(-1, 2)[:2].float().T @ seen_head_inputs[0].reshape(-1, 2)[:2].float()
+    with open_hessian_reference(out_comp / "hessian_capture.references.json") as owner_comp, \
+         open_hessian_reference(out_all / "hessian_capture.references.json") as owner_all:
+        assert torch.allclose(owner_comp["lm_head"], expected_head_gram, rtol=1e-5, atol=1e-6)
+        assert not torch.allclose(owner_comp["lm_head"], owner_all["lm_head"])
+        assert torch.allclose(owner_comp["model.language_model.dense"], owner_all["model.language_model.dense"])
+
+    # Direct _FitGram check when the first batch has zero active positions and the second has active positions.
+    g = stage._FitGram(4)
+    x = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
+    lmask = torch.tensor([[False, False, False], [True, False, True]])
+    g.accumulate(x[0:1], 4, row_mask=lmask[0:1])
+    g.accumulate(x[1:2], 4, row_mask=lmask[1:2])
+    assert g.visits == 2 and g.count == 2
+    expected_g = x[1, [0, 2]].T @ x[1, [0, 2]]
+    assert torch.allclose(g.hessian, expected_g, atol=1e-6)
+
+    # Terminal MLP matcher includes dense & shared-expert FFN projections and excludes routed experts, routers & attn.
+    for positive in (
+        "model.layers.35.mlp.gate_proj",
+        "model.layers.35.mlp.up_proj",
+        "model.layers.35.mlp.down_proj.weight",
+        "model.layers.39.mlp.shared_expert.gate_proj",
+        "model.layers.39.feed_forward.w2",
+    ):
+        assert stage._is_final_mlp_projection(positive), positive
+    for negative in (
+        "model.layers.39.mlp.experts.0.gate_proj",
+        "model.layers.39.feed_forward.experts.3.w2",
+        "model.layers.39.mlp.gate",
+        "model.layers.35.self_attn.q_proj",
+        "model.layers.35.self_attn.o_proj",
+    ):
+        assert not stage._is_final_mlp_projection(negative), negative

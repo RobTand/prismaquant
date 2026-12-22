@@ -187,6 +187,47 @@ def _fit_route_tensors(plan, spec, base, output, fit, modules):
     return traces
 
 
+def _check_input_gram(gram, where):
+    require(isinstance(gram, torch.Tensor) and gram.ndim == 2 and gram.shape[0] == gram.shape[1]
+            and gram.shape[0] > 0 and bool(torch.isfinite(gram).all())
+            and bool(torch.allclose(gram, gram.T)) and bool((gram.diagonal() >= 0).all()), where)
+
+
+def token_weighted_gram(activations, weights):
+    """Accumulate ``sum_t weights_t x_t x_t^T`` in FP64 for nonnegative per-token weights."""
+    require(isinstance(activations, torch.Tensor) and isinstance(weights, torch.Tensor)
+            and activations.ndim >= 2 and weights.shape == activations.shape[:-1]
+            and activations.shape[-1] > 0 and bool(torch.isfinite(activations).all())
+            and bool(torch.isfinite(weights).all()) and bool((weights >= 0).all()),
+            "token_weighted_gram requires finite activations and matching nonnegative weights")
+    cols = activations.shape[-1]
+    x = activations.detach().reshape(-1, cols).double()
+    w = weights.detach().reshape(-1).double()
+    if x.shape[0] == 0:
+        return torch.zeros((cols, cols), dtype=torch.float32, device=activations.device)
+    gram = (x * w[:, None]).T @ x
+    return (0.5 * (gram + gram.T)).float()
+
+
+def damped_gradient_gram(uniform_gram, gradient_gram, *, blend=0.5):
+    """Trace-matched blend ``(1 - blend) H_all + blend * (tr(H_all) / tr(H_grad)) H_grad`` in FP64."""
+    require(not isinstance(blend, bool) and isinstance(blend, (int, float))
+            and isfinite(blend) and 0.0 <= float(blend) <= 1.0,
+            "damped_gradient_gram blend must lie in [0, 1]")
+    _check_input_gram(uniform_gram, "uniform_gram must be a finite symmetric PSD-diagonal matrix")
+    _check_input_gram(gradient_gram, "gradient_gram must be a finite symmetric PSD-diagonal matrix")
+    require(uniform_gram.shape == gradient_gram.shape, "damped_gradient_gram shape mismatch")
+    u = uniform_gram.detach().double()
+    g = gradient_gram.detach().double()
+    tr_u, tr_g = float(u.diagonal().sum().item()), float(g.diagonal().sum().item())
+    if float(blend) == 0.0 or tr_g == 0.0:
+        return (0.5 * (u + u.T)).float()
+    if tr_u == 0.0:
+        return (0.5 * (g + g.T)).float()
+    out = (1.0 - float(blend)) * u + float(blend) * g * (tr_u / tr_g)
+    return (0.5 * (out + out.T)).float()
+
+
 class _FitGram:
     def __init__(self, cols=None):
         self.cols = cols
@@ -194,13 +235,18 @@ class _FitGram:
         self.prefix = []
         self.count = self.visits = 0
 
-    def accumulate(self, x, max_rows, *, shared=False):
+    def accumulate(self, x, max_rows, *, shared=False, row_mask=None):
         cols = x.shape[-1]
         if self.cols is None:
             self.cols = cols
         require(cols == self.cols, f"capture input width differs: expected {self.cols}, got {cols}")
         self.visits += 1
         rows = x.reshape(-1, cols).to(torch.float32)
+        if row_mask is not None:
+            mask = row_mask.reshape(-1).to(device=rows.device)
+            require(mask.dtype == torch.bool and mask.shape == (rows.shape[0],),
+                    "input Gram row_mask shape differs from capture rows")
+            rows = rows[mask]
         if not rows.shape[0]:
             return
         gram = rows.t() @ rows
@@ -219,9 +265,9 @@ class _FitGram:
             self.prefix.append(rows[:room].to(device="cpu", copy=True))
         self.count += rows.shape[0]
 
-    def capture_head(self, max_rows, *args, **kwargs):
+    def capture_head(self, max_rows, *args, row_mask=None, **kwargs):
         x, = args or tuple(kwargs.values())
-        self.accumulate(x, max_rows)
+        self.accumulate(x, max_rows, row_mask=row_mask)
         return x[..., :1]
 
     def host_tensors(self):
@@ -270,10 +316,10 @@ class _DenseStreams:
         else:
             reserve_allocation(self.check, "separate sibling Grams", device_bytes=size)
 
-    def observe(self, name, x, grams, max_rows):
+    def observe(self, name, x, grams, max_rows, *, row_mask=None):
         gram = grams[(name,)]
         names = self.siblings.get(name)
-        gram.accumulate(x.detach(), max_rows, shared=bool(names))
+        gram.accumulate(x.detach(), max_rows, shared=bool(names), row_mask=row_mask)
         if not names or names in self.different:
             return
         if names not in self.pending and not x.is_inference():
@@ -597,7 +643,8 @@ def _fit_plan(model, fit, chunk, traces, max_rows, batches, routed, replay):
     return dense, packed, streamed, widths, streams, charge
 
 
-def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None, batches=None, routed=None, plan=None):
+def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None, batches=None, routed=None, plan=None,
+               row_masks=None):
     """``batches`` holds the fit sequence range of each forward (one sequence each by default)."""
     batches = batches or [range(s, s + 1) for s in range(fit.shape[0])]
     dense, packed, streamed, widths, streams, charge = plan or _fit_plan(
@@ -608,9 +655,18 @@ def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None, bat
     head = getattr(model, "lm_head", None)
     head_names = next(((name,) for name, module in dense.items() if module is head), None)
     head_gram = grams.get(head_names) if forwards is None else None
+    row_masks = row_masks or {}
+
+    def _mask_for(name):
+        full = row_masks.get(name)
+        if full is None:
+            return None
+        b = batches[sequence]
+        return full[b.start:b.stop]
+
     def observe(names, x, _weights, _out, **_rows):
         if len(names) == 1 and names[0] in dense:
-            streams.observe(names[0], x, grams, max_rows)
+            streams.observe(names[0], x, grams, max_rows, row_mask=_mask_for(names[0]))
         else:
             grams[names].accumulate(x, max_rows)
 
@@ -643,7 +699,8 @@ def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None, bat
         forwards = (partial(model, input_ids=fit[b.start:b.stop], use_cache=False) for b in batches)
 
     def observe_head(_head, args, kwargs):
-        head_gram.accumulate(args[0] if args else next(iter(kwargs.values())), max_rows)
+        head_gram.accumulate(args[0] if args else next(iter(kwargs.values())), max_rows,
+                             row_mask=_mask_for(head_names[0]))
 
     with torch.no_grad(), ExitStack() as scope:
         for module in streamed:
@@ -848,10 +905,38 @@ def _expert_blocks(blocks, routed):
     return list(groups.values())
 
 
-def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, width, batch=1, *, routed=None, stream=None, writes=None):
+_FINAL_MLP_LEAVES = frozenset({
+    "gate_proj", "up_proj", "down_proj", "gate_up_proj",
+    "w1", "w2", "w3", "fc1", "fc2", "c_fc", "c_proj",
+})
+
+
+def _is_final_mlp_projection(name):
+    """True for dense (non-routed) FFN/MLP projections on the terminal decoder layer."""
+    parts = name.removesuffix(".weight").split(".")
+    if "experts" in parts:
+        return False
+    return ("mlp" in parts or "feed_forward" in parts) and parts[-1] in _FINAL_MLP_LEAVES
+
+
+def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, width, batch=1, *, routed=None, stream=None,
+                writes=None, completion_mask=None):
     """Fit Gram rows, ``batch`` sequences per forward: the batch is a campaign property, as in Stage 1."""
     batches = [range(s, min(s + batch, fit.shape[0])) for s in range(0, fit.shape[0], batch)]
     replay = _replay_layers(model)
+    if completion_mask is not None:
+        check_logit_mask(completion_mask, fit.shape)
+
+    def _chunk_row_masks(chunk, indices):
+        if completion_mask is None:
+            return None
+        if not indices:
+            head = getattr(model, "lm_head", None)
+            return {name: completion_mask for layer in chunk for dense, _ in layer
+                    for name, mod in dense.items() if mod is head}
+        return {name: completion_mask for layer in chunk for dense, _ in layer
+                for name in dense if name in final_mlp_names}
+
     def capture(chunk, indices=(), final=True, plan=None):
         selected = {m: trace for i in indices for m, trace in routes[i].items()} if indices else traces
         plan = plan or _fit_plan(model, fit, chunk, selected, max_rows, batches, routed, bool(indices))
@@ -886,7 +971,7 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, width, ba
 
         forwards = (partial(advance, j) for j in range(len(batches))) if indices else None
         yield _fit_chunk(model, fit, chunk, selected, max_rows, guard, forwards=forwards,
-                         batches=batches, routed=routed, plan=plan)
+                         batches=batches, routed=routed, plan=plan, row_masks=_chunk_row_masks(chunk, indices))
 
     if replay is None:
         require(stream is None, "streamed Hessian capture requires a verified decoder boundary")
@@ -910,6 +995,9 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, width, ba
     routes = defaultdict(dict)
     for module, trace in traces.items():
         routes[ownership[module]][module] = trace
+    final_mlp_names = frozenset(
+        name for dense, _ in owned[len(layers) - 1] for name in dense if _is_final_mlp_projection(name)
+    )
 
     hidden, calls, (mask_rope, row_cpu, row_device) = _decoder_inputs(
         model, fit, batches, config, guard, "before fit decoder replay")
@@ -932,11 +1020,18 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, width, ba
         gram = _FitGram(cols)
 
         # Run the native tail with the finished residual. The decoder stubs do no layer work.
-        with torch.no_grad(), patch.object(head, "forward", partial(gram.capture_head, max_rows)):
+        current_mask = [None]
+
+        def capture_head(*args, **kwargs):
+            return gram.capture_head(max_rows, *args, row_mask=current_mask[0], **kwargs)
+
+        with torch.no_grad(), patch.object(head, "forward", capture_head):
             for sequence, b in enumerate(batches):
+                current_mask[0] = None if completion_mask is None else completion_mask[b.start:b.stop]
                 tail_logits(model, fit[b.start:b.stop], hidden[sequence])
                 require(gram.visits == sequence + 1, f"native forward must visit {name} once per fit forward")
-        require(gram.visits == len(batches) and gram.count == fit.numel(), f"no fit rows for {name}")
+        expected_head_count = fit.numel() if completion_mask is None else int(completion_mask.sum())
+        require(gram.visits == len(batches) and gram.count == expected_head_count, f"no fit rows for {name}")
         yield {(name,): gram}
 
 
@@ -1101,11 +1196,18 @@ def _fisher_requested(spec):
     return enabled
 
 
-def _fisher_logit_mask(spec, fit_mask, shape):
-    """The output Fisher prices the B2 positions: completion targets when the draw is completion-scoped."""
-    if not _fisher_requested(spec) or stage1_token_scope(spec, fit_mask is not None) == "all":
+def _completion_logit_mask(spec, fit_mask, shape):
+    """Completion logit positions when the draw is completion-scoped, else ``None``."""
+    if stage1_token_scope(spec, fit_mask is not None) == "all":
         return None
     return completion_logit_mask(fit_mask, shape)
+
+
+def _fisher_logit_mask(spec, fit_mask, shape):
+    """The output Fisher prices the B2 positions: completion targets when the draw is completion-scoped."""
+    if not _fisher_requested(spec):
+        return None
+    return _completion_logit_mask(spec, fit_mask, shape)
 
 
 def _publish_fisher(fisher, output, keys, shapes, tokens):
@@ -1406,7 +1508,8 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
     topology = read_pin(base, spec["topology"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different Hessian topology")
     width, max_rows, fit, fit_mask, calibration, guard, lease = _fit_inputs(plan, spec, base, device)
-    logit_mask = _fisher_logit_mask(spec, fit_mask, fit.shape)
+    completion_mask = _completion_logit_mask(spec, fit_mask, fit.shape)
+    logit_mask = completion_mask if _fisher_requested(spec) else None
     source = Path(plan["model"])
     blocks = producer_blocks(plan, topology)
     keys, shapes, limit, required_clones = _fit_preflight(source, plan, (b["members"] for b in blocks), spec, output)
@@ -1428,7 +1531,8 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
                              inflight=getattr(stream, "inflight", None))
                   if routed_hessian_policy(spec) else None)
         passes = _fit_layers(model, profile, fit, layers, traces, max_rows, guard, width,
-                             batch=campaign_experts(plan)[1], routed=routed, stream=stream, writes=writes)
+                             batch=campaign_experts(plan)[1], routed=routed, stream=stream, writes=writes,
+                             completion_mask=completion_mask)
         entries, counts, maxima, identities, max_file = writes.write_layers(passes, lease, cuda=fit.is_cuda)
         hout = None
         if _fisher_requested(spec):
@@ -1440,6 +1544,8 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
     runtime = dict(torch=torch.__version__, cuda=torch.version.cuda, transformers=version("transformers"))
     fields = dict(model_load_contract=model._prismaquant_resident_source_initialization,
                   capture_runtime=runtime, attention_implementation="eager")
+    if completion_mask is not None:
+        fields["terminal_input_gram_token_scope"] = "completion"
     if hout:
         fields.update(hout_diag_sha256=hout["sha256"], hout_diag_provenance=fisher.provenance)
     if routed:
