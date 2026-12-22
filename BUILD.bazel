@@ -8111,7 +8111,13 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/exl3_pool",
+        ":prismaquant/exl3_spec",
+        ":prismaquant/ieee_matmul",
+        ":prismaquant/tensor_digests",
+        ":prismaquant/trace_disjointness",
         ":prismaquant/utq_names",
+        ":prismaquant/utq_spec",
         "@pq_pip//torch",
     ],
 )
@@ -8893,7 +8899,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/exl3_spec",
         ":prismaquant/ieee_matmul",
-        ":prismaquant/utq_encode",
+        ":prismaquant/utq_encode_fast",
         "@pq_pip//torch",
     ],
 )
@@ -10399,6 +10405,7 @@ pq_py_library(
         ":prismaquant/tensor_digests",
         ":prismaquant/trace_disjointness",
         ":prismaquant/utq_lane",
+        ":prismaquant/utq_names",
         ":prismaquant/utq_spec",
         "@pq_pip//torch",
     ],
@@ -11110,7 +11117,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/pact_scale_projection",
-        ":prismaquant/utq_encode",
+        ":prismaquant/utq_encode_fast",
         "@pq_pip//torch",
     ],
 )
@@ -16902,7 +16909,6 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
-        ":prismaquant/pqx_hardware_profiles",
         ":prismaquant/tessera_contract_resource",
         "@pq_pip//tessera_quant",
     ],
@@ -17161,6 +17167,7 @@ pq_py_library(
         ":prismaquant/tessera_formats",
         ":prismaquant/tessera_reuse_authority",
         ":prismaquant/tessera_serving_runtime_pin",
+        ":prismaquant/utq_encode_fast",
         ":prismaquant/utq_lane",
         ":prismaquant/utq_spec",
         ":prismaquant/wire_producer_contract",
@@ -17884,23 +17891,6 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/format_registry",
         ":prismaquant/joint_aura",
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/utq_encode",
-    srcs = [
-        "prismaquant/utq_encode.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/exl3_pool",
-        ":prismaquant/exl3_spec",
-        ":prismaquant/ieee_matmul",
-        ":prismaquant/tensor_digests",
-        ":prismaquant/trace_disjointness",
-        ":prismaquant/utq_spec",
         "@pq_pip//torch",
     ],
 )
@@ -19083,6 +19073,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        "@pq_pip//torch",
     ],
 )
 
@@ -19615,7 +19606,6 @@ pq_py_library(
         ":prismaquant/pact_embedding",
         ":prismaquant/pact_planning_contracts",
         ":prismaquant/perturbed_x_cache",
-        ":prismaquant/pqx_native_encode",
         ":prismaquant/row_embedding",
         ":prismaquant/sensitivity_probe",
         ":prismaquant/streaming_model",
@@ -20967,18 +20957,6 @@ pq_py_library(
         ":prismaquant/tessera_campaign",
         "@pq_pip//torch",
         "@pq_pip//transformers",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/pqx_hardware_profiles",
-    srcs = [
-        "prismaquant/pqx_hardware_profiles.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/exl3_spec",
-        ":prismaquant/utq_spec",
     ],
 )
 
