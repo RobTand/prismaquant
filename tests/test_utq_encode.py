@@ -241,25 +241,44 @@ def test_routed_candidate_covers_every_weight_and_records_its_choice():
     assert utq_encode.clip_count(w.T, encoded.tensors["su"], encoded.tensors["sv"], book) == 0
 
 
-def test_nearmiss_gram_selects_top_m_stably_and_weights_by_prob_squared():
+def test_nearmiss_gram_excludes_routed_rows_and_ranks_by_router_scores():
     gen = torch.Generator().manual_seed(17)
     z = torch.randn(10, 16, generator=gen)
-    # Two ties at 0.5 and strictly larger scores at rows 2, 7, 4.
-    p = torch.tensor([0.1, 0.5, 0.9, 0.2, 0.7, 0.5, 0.0, 0.8, 0.3, 0.05])
-    h = utq_encode.nearmiss_gram(z, p, top_m=4)
-    # Stable descending sort picks rows [2 (0.9), 7 (0.8), 4 (0.7), 1 (0.5, before row 5)].
-    chosen = [2, 7, 4, 1]
-    expected = torch.einsum("ti,tj,t->ij", z[chosen].double(), z[chosen].double(), p[chosen].double() ** 2)
-    assert torch.allclose(h.double(), expected, rtol=0, atol=2 ** -20 * float(expected.abs().max()))
-    assert torch.equal(h, h.T)
-    for bad_z, bad_p, bad_m in (
-        (torch.empty(0, 16), torch.empty(0), 4),
-        (z, p.neg(), 4),
-        (z, p, 0),
-        (z, p, True),
+    # Row 2 has the highest score/prob but is truly routed and must be excluded.
+    # Rows 3 and 8 have higher raw router_scores than row 7 even though row 7 has higher softmax router_prob.
+    p = torch.tensor([0.1, 0.5, 0.99, 0.2, 0.4, 0.5, 0.05, 0.85, 0.3, 0.02])
+    scores = torch.tensor([-1.0, 0.5, 9.0, 2.5, 0.5, 0.5, -2.0, 1.0, 2.0, -3.0])
+    routed_mask = torch.tensor([False, False, True, False, False, False, False, False, False, False])
+
+    # Independent selection oracle: unrouted rows sorted descending by scores with stable tie-break:
+    # row 3 (2.5), row 8 (2.0), row 7 (1.0), row 1 (0.5, before rows 4 & 5).
+    h_scored = utq_encode.nearmiss_gram(z, p, routed_mask=routed_mask, router_scores=scores, top_m=4)
+    chosen_scored = [3, 8, 7, 1]
+    expected_scored = torch.einsum("ti,tj,t->ij", z[chosen_scored].double(), z[chosen_scored].double(), p[chosen_scored].double() ** 2)
+    assert torch.allclose(h_scored.double(), expected_scored, rtol=0, atol=2 ** -20 * float(expected_scored.abs().max()))
+    assert torch.equal(h_scored, h_scored.T)
+
+    # Without router_scores, rank unrouted rows by router_prob: row 7 (0.85), row 1 (0.5), row 5 (0.5), row 4 (0.4).
+    h_prob = utq_encode.nearmiss_gram(z, p, routed_mask=routed_mask, top_m=4)
+    chosen_prob = [7, 1, 5, 4]
+    expected_prob = torch.einsum("ti,tj,t->ij", z[chosen_prob].double(), z[chosen_prob].double(), p[chosen_prob].double() ** 2)
+    assert torch.allclose(h_prob.double(), expected_prob, rtol=0, atol=2 ** -20 * float(expected_prob.abs().max()))
+    assert not torch.allclose(h_scored, h_prob)
+
+    for bad_z, bad_p, bad_mask, bad_m in (
+        (torch.empty(0, 16), torch.empty(0), torch.empty(0, dtype=torch.bool), 4),
+        (z, p.neg(), routed_mask, 4),
+        (z, p, routed_mask, 0),
+        (z, p, routed_mask, True),
+        (z.bool(), p, routed_mask, 4),
+        (z, p.bool(), routed_mask, 4),
+        (z, p, routed_mask.int(), 4),
+        (z, p, torch.ones(10, dtype=torch.bool), 4),
     ):
         with pytest.raises(ValueError, match="near-miss inputs"):
-            utq_encode.nearmiss_gram(bad_z, bad_p, top_m=bad_m)
+            utq_encode.nearmiss_gram(bad_z, bad_p, routed_mask=bad_mask, top_m=bad_m)
+    with pytest.raises(ValueError, match="router_scores"):
+        utq_encode.nearmiss_gram(z, p, routed_mask=routed_mask, router_scores=scores.bool(), top_m=4)
 
 
 def test_shrink_cold_expert_gram_follows_empirical_bayes_and_fails_closed():
@@ -320,13 +339,17 @@ def test_ffn_anticluster_permutation_spreads_hot_units_and_preserves_exact_ffn_o
     gram = (z.T @ z).float()
     assert torch.allclose(utq_encode.permute_gram(gram, perm), z[:, perm].T @ z[:, perm], rtol=1e-5, atol=1e-5)
 
-    for bad_imp in (torch.ones(15), torch.tensor([-1.0] * 16), torch.tensor([float("nan")] * 16)):
+    for bad_imp in (torch.ones(15), torch.tensor([-1.0] * 16), torch.tensor([float("nan")] * 16), torch.ones(16, dtype=torch.bool)):
         with pytest.raises(ValueError, match="anti-clustering"):
             utq_encode.ffn_anticluster_permutation(bad_imp, tile=16)
     bad_perm = perm.clone()
     bad_perm[1] = bad_perm[0]
     with pytest.raises(ValueError, match="bijection"):
         utq_encode.permute_gated_ffn(wg, wu, wd, bad_perm)
+    bad_wg = wg.clone()
+    bad_wg[0, 0] = float("nan")
+    with pytest.raises(ValueError, match="gated FFN weight shapes"):
+        utq_encode.permute_gated_ffn(bad_wg, wu, wd, perm)
 
 
 def test_exact_omega_matches_direct_inverse_and_quadratic_error_identity():
@@ -425,3 +448,14 @@ def test_nk_schedule_bands_and_encode_pool_provenance():
                                backend=StreamBackend(43), sample_counts={"a": 48}, **IDENTITY)
     with pytest.raises(ValueError, match="routed"):
         utq_encode.encode_utq_linear(weights["a"], grams["a"], 6, backend=StreamBackend(43), routed=True, beta=0.5)
+
+    # P0-1 regression: closely spaced distinct beta values must produce distinct CacheKey serializations.
+    pool_b1 = utq_encode.encode_pool({"a": weights["a"]}, grams, (4,), encode_rows=encode_rows, fit_rows=fit_rows,
+                                     backend=StreamBackend(47), beta=0.7500001, **IDENTITY)
+    pool_b2 = utq_encode.encode_pool({"a": weights["a"]}, grams, (4,), encode_rows=encode_rows, fit_rows=fit_rows,
+                                     backend=StreamBackend(47), beta=0.7500002, **IDENTITY)
+    key_b1 = pool_b1["a", utq_spec.format_utq_name(4)][0]
+    key_b2 = pool_b2["a", utq_spec.format_utq_name(4)][0]
+    assert key_b1.out_scales_mode == "refit_p2_b0.7500001"
+    assert key_b2.out_scales_mode == "refit_p2_b0.7500002"
+    assert key_b1.text() != key_b2.text()

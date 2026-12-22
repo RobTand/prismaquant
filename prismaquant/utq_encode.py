@@ -138,7 +138,8 @@ def nk_schedule(n_samples, k_in, *, is_moe_expert=False):
 def _check_gram(hess, where):
     import torch
 
-    _check_encode(hess.ndim == 2 and hess.shape[0] == hess.shape[1] and hess.shape[0] > 0
+    _check_encode(isinstance(hess, torch.Tensor) and hess.is_floating_point()
+                  and hess.ndim == 2 and hess.shape[0] == hess.shape[1] and hess.shape[0] > 0
                   and torch.isfinite(hess).all() and torch.allclose(hess, hess.T)
                   and (hess.diagonal() >= 0).all(), where)
 
@@ -147,24 +148,43 @@ def routed_gram(x, route_prob):
     """``H = (p X)^T (p X)`` with each routed input row scaled by its route probability, accumulated in FP64."""
     import torch
 
-    _check_encode(x.ndim == 2 and route_prob.shape == (x.shape[0],) and torch.isfinite(x).all()
-             and torch.isfinite(route_prob).all() and (route_prob >= 0).all(), "routed inputs")
+    _check_encode(isinstance(x, torch.Tensor) and isinstance(route_prob, torch.Tensor)
+                  and x.is_floating_point() and route_prob.is_floating_point()
+                  and x.ndim == 2 and route_prob.shape == (x.shape[0],) and torch.isfinite(x).all()
+                  and torch.isfinite(route_prob).all() and (route_prob >= 0).all(), "routed inputs")
     xp = x.double() * route_prob.double()[:, None]
-    return (xp.T @ xp).float()
+    gram = xp.T @ xp
+    return (0.5 * (gram + gram.T)).float()
 
 
-def nearmiss_gram(activations, router_prob, *, top_m=NEARMISS_TOP_M):
-    """Cold-expert near-miss Gram over the top ``top_m`` router-scored tokens, weighted by ``router_prob^2`` in FP64."""
+def nearmiss_gram(activations, router_prob, *, routed_mask, router_scores=None, top_m=NEARMISS_TOP_M):
+    """Cold-expert near-miss Gram over the top ``top_m`` non-routed tokens ranked by ``router_scores``
+    (or ``router_prob`` when ``router_scores`` is omitted), weighted by ``router_prob^2`` in FP64.
+
+    True routed rows (``routed_mask == True``) are strictly excluded prior to top-``top_m`` selection."""
     import torch
 
-    _check_encode(type(top_m) is int and top_m > 0 and activations.ndim == 2 and activations.shape[0] > 0
+    _check_encode(type(top_m) is int and top_m > 0
+                  and isinstance(activations, torch.Tensor) and activations.is_floating_point()
+                  and activations.ndim == 2 and activations.shape[0] > 0 and activations.shape[1] > 0
+                  and isinstance(router_prob, torch.Tensor) and router_prob.is_floating_point()
                   and router_prob.shape == (activations.shape[0],)
+                  and isinstance(routed_mask, torch.Tensor) and routed_mask.dtype == torch.bool
+                  and routed_mask.shape == (activations.shape[0],)
                   and torch.isfinite(activations).all() and torch.isfinite(router_prob).all()
                   and (router_prob >= 0).all(), "near-miss inputs")
-    if activations.shape[0] > top_m:
-        idx = torch.argsort(-router_prob.double(), stable=True)[:top_m]
-        activations, router_prob = activations[idx], router_prob[idx]
-    return routed_gram(activations, router_prob)
+    if router_scores is not None:
+        _check_encode(isinstance(router_scores, torch.Tensor) and router_scores.is_floating_point()
+                      and router_scores.shape == (activations.shape[0],)
+                      and torch.isfinite(router_scores).all(), "near-miss router_scores")
+    eligible = (~routed_mask).nonzero(as_tuple=False).flatten()
+    _check_encode(eligible.numel() > 0, "near-miss inputs have no unrouted candidate tokens")
+    if eligible.numel() > top_m:
+        rank_by = (router_scores if router_scores is not None else router_prob).double().index_select(0, eligible)
+        pick = eligible.index_select(0, torch.argsort(-rank_by, stable=True)[:top_m])
+    else:
+        pick = eligible
+    return routed_gram(activations.index_select(0, pick), router_prob.index_select(0, pick))
 
 
 def shrink_cold_expert_gram(observed_gram, prior_gram, n_observed):
@@ -204,7 +224,9 @@ def ffn_anticluster_permutation(importance, *, tile=16):
     high-importance channel with lower-importance neighbors (zero wire bytes, zero serving runtime cost)."""
     import torch
 
-    _check_encode(type(tile) is int and tile > 0 and importance.ndim == 1 and importance.numel() > 0
+    _check_encode(type(tile) is int and tile > 0
+                  and isinstance(importance, torch.Tensor) and importance.is_floating_point()
+                  and importance.ndim == 1 and importance.numel() > 0
                   and importance.numel() % tile == 0 and torch.isfinite(importance).all()
                   and (importance >= 0).all(), "FFN anti-clustering importance")
     n_tiles = importance.numel() // tile
@@ -215,7 +237,10 @@ def ffn_anticluster_permutation(importance, *, tile=16):
 
 def permute_gated_ffn(gate_weight, up_weight, down_weight, perm):
     """Apply an exact functional-identity hidden-unit permutation ``perm`` to ``(W_gate, W_up, W_down)``."""
-    _check_encode(gate_weight.ndim == 2 and up_weight.ndim == 2 and down_weight.ndim == 2
+    import torch
+
+    _check_encode(all(isinstance(w, torch.Tensor) and w.is_floating_point() and w.ndim == 2
+                      and bool(torch.isfinite(w).all()) for w in (gate_weight, up_weight, down_weight))
                   and gate_weight.shape == up_weight.shape and down_weight.shape[1] == gate_weight.shape[0],
                   "gated FFN weight shapes")
     _check_permutation(perm, gate_weight.shape[0], "FFN permutation")
@@ -256,6 +281,7 @@ def exact_omega(chol, lower, beta):
 
     beta = _check_beta(beta)
     _check_encode(isinstance(chol, torch.Tensor) and isinstance(lower, torch.Tensor)
+                  and chol.is_floating_point() and lower.is_floating_point()
                   and chol.ndim == 2 and lower.ndim == 2 and chol.shape == lower.shape
                   and chol.shape[0] == chol.shape[1] and chol.shape[0] > 0 and chol.shape[0] % 16 == 0
                   and bool(torch.isfinite(chol).all()) and bool(torch.isfinite(lower).all()),
@@ -499,10 +525,13 @@ def encode_utq_linear(weight, hess, rate, *, backend=None, order=2, sigma_reg=No
 
 def encode_pool(weights, grams, rates, *, encode_rows, fit_rows, source_id, encoder_version, backend=None,
                 order=2, routed=False, sigma_reg=None, beta=None, sample_counts=None, moe_units=()):
-    """One pool identity for every rate (H3): keys differ only in unit, rate and stored scale type.
+    """Encode one pool across every rate (H3) under a shared base identity (``source_id``, ``cal_id``,
+    ``encoder_version``, ``seed``, ``precision``, ``codebook``, ``quant_format``).
 
-    The encoder rows must share no sequence with the B2 fit draw (H2), else ``TraceDisjointnessError``. ``cal_id`` is
-    the token digest of the encoder rows, so a Stage 1b fold can check its encoder draw."""
+    When ``sample_counts`` or ``moe_units`` varies per unit, each unit's ``CacheKey`` binds its resolved
+    ``(sigma_reg, out_scales_mode)`` using round-trip float serialization for non-unit ``beta`` so distinct
+    schedules never collide. The encoder rows must share no sequence with the B2 fit draw (H2), else
+    ``TraceDisjointnessError``. ``cal_id`` is the token digest of the encoder rows."""
     from .tensor_digests import token_ids_int32_sha256
 
     require_disjoint_rows(encode_rows, fit_rows)
@@ -526,7 +555,8 @@ def encode_pool(weights, grams, rates, *, encode_rows, fit_rows, source_id, enco
             elif encoded.beta == 1.0:
                 mode = f"refit_p{order}"
             else:
-                mode = f"refit_p{order}_b{encoded.beta:g}"
+                beta_val = 0.0 if encoded.beta == 0.0 else float(encoded.beta)
+                mode = f"refit_p{order}_b{beta_val!r}"
             key = CacheKey(unit, rate, utq_spec.CODEBOOK, source_id, cal_id, encoder_version, encoded.sigma_reg,
                            GAIN_SEED, mode, encoded.precision,
                            quant_format=utq_spec.QUANT_FORMAT, scale_dtype=encoded.scale_dtype)

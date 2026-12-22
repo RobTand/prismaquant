@@ -2943,6 +2943,10 @@ def test_token_weighted_and_damped_gradient_gram_contracts():
 
     with pytest.raises(ValueError, match="nonnegative weights"):
         stage.token_weighted_gram(x, -torch.ones(2, 5))
+    with pytest.raises(ValueError, match="nonnegative weights"):
+        stage.token_weighted_gram(x, torch.ones(2, 5, dtype=torch.bool))
+    with pytest.raises(ValueError, match="positive uniform_gram trace"):
+        stage.damped_gradient_gram(torch.zeros_like(h_all), h_grad, blend=0.5)
     for bad_blend in (-0.1, 1.1, True, float("nan")):
         with pytest.raises(ValueError, match="blend"):
             stage.damped_gradient_gram(h_all, h_grad, blend=bad_blend)
@@ -2978,7 +2982,9 @@ def test_completion_scope_masks_terminal_input_grams_without_masking_inner_layer
     census_comp = read_pin(out_comp, campaign_json((out_comp / "hessians.json").read_bytes())["census"])
 
     assert "terminal_input_gram_token_scope" not in census_all
+    assert "terminal_input_gram_units" not in census_all
     assert census_comp["terminal_input_gram_token_scope"] == "completion"
+    assert census_comp["terminal_input_gram_units"] == ["lm_head"]
     assert census_all["counts"]["model.language_model.dense"] == fit.numel() == 6
     assert census_comp["counts"]["model.language_model.dense"] == fit.numel() == 6
     assert census_all["counts"]["lm_head"] == fit.numel() == 6

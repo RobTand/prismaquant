@@ -35632,11 +35632,14 @@ fork exllamav3. `prismaquant/exl3_cache.py:1` publishes one safetensors file
 for each linear and rate, without replacement. A lookup without a digest pin
 reads only the header, which binds the cache key. When the fit draw is completion-scoped, `OutputFisher` samples and normalizes
 only completion targets (its provenance records `token_scope`), and
-`capture_hessians` masks terminal input Grams (`lm_head` and dense/shared-expert
-MLP projections on the final decoder layer, recording
-`terminal_input_gram_token_scope: "completion"`) while leaving inner KV-carrying
-layers unmasked. `token_weighted_gram` and `damped_gradient_gram` provide FP64
-gradient-weighted and trace-matched blended input Grams for deeper layers.
+`capture_hessians` masks terminal input Grams (`lm_head` and, when a verified
+decoder replay boundary is available, dense/shared-expert MLP projections on the
+final decoder layer; when replay is unavailable, only `lm_head` is masked). It
+records `terminal_input_gram_token_scope: "completion"` and the exact sorted
+`terminal_input_gram_units` list in `census.json`, while leaving inner
+KV-carrying layers unmasked. `token_weighted_gram` and `damped_gradient_gram`
+provide FP64 gradient-weighted and trace-matched blended input Grams for deeper
+layers (failing closed if `uniform_gram` has zero trace with `blend > 0`).
 
 PR 3 lets Stage 1 read a pinned EXL3 pool. It checks the cache key and
 padded dimensions before it decodes the weight in the teacher dtype.
@@ -35833,14 +35836,20 @@ with the exact tensor ABI (FP32 targets, FP16 gains, I16 codes, FP32 values,
 weight or Gram, and a routed candidate with a coverage floor. It also provides
 `nk_schedule` (empirical `n/K`-band `(beta, sigma_reg)` selection for dense
 layers capped at `beta=0.75` and unblended routed MoE experts capped at
-`beta=0.5`), `exact_omega` (`||row_i((I + beta (L - I))^{-1} C)||_2^2` exact
-search weights for damped LDL feedback), `nearmiss_gram` (`NEARMISS_TOP_M=4096`)
-and `shrink_cold_expert_gram` (Empirical-Bayes `alpha = K / (n_observed + K)`
-cold-expert shrinkage), and zero-byte FFN snake anti-clustering permutation
-helpers (`ffn_anticluster_permutation`, `permute_gated_ffn`, `permute_gram`).
-`encode_pool` refuses a B2 fit row that is also an encoder row, encodes
-non-unit `beta` and resolved `sigma_reg` into `CacheKey`, and gives every rate
-one pool identity. `encode_pool` returns entries in memory: no campaign stage
+`beta=0.5`, with `4.5 <= n/K < 16` acting as a monotonic interpolation band
+between the measured crossing and hot MoE regimes), `exact_omega`
+(`||row_i((I + beta (L - I))^{-1} C)||_2^2` exact search weights for damped LDL
+feedback), `nearmiss_gram` (`NEARMISS_TOP_M=4096`, requiring explicit
+`routed_mask` exclusion, optional raw `router_scores` ranking, and
+`router_prob^2` weighting) and `shrink_cold_expert_gram` (Empirical-Bayes
+`alpha = K / (n_observed + K)` cold-expert shrinkage), and zero-byte FFN snake
+anti-clustering permutation helpers (`ffn_anticluster_permutation`,
+`permute_gated_ffn`, `permute_gram`). `encode_pool` refuses a B2 fit row that is
+also an encoder row, binds each unit's resolved `sigma_reg` and round-trip
+float-serialized non-unit `beta` into `CacheKey` (`refit_p{order}` preserved for
+unit `beta`), and shares one base pool identity (`source_id`, `cal_id`,
+`encoder_version`, `seed`, `precision`, `codebook`, `quant_format`) across every
+rate. `encode_pool` returns entries in memory: no campaign stage
 runs it or publishes its entries yet, so UTQ1 encoder entries come from an
 external producer. `CacheKey` (`prismaquant/exl3_pool.py:1`) accepts
 `quant_format="utq1"`. CPU tests use a fake backend that enforces the ABI
