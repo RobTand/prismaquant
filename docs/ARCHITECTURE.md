@@ -35795,7 +35795,12 @@ window, and it writes explicit zero rows for each verified absence.
 render onto the scale tangent under the Kronecker metric of the undamped input
 Gram and the output Fisher diagonal: an FP64 Schur-Cholesky solve with one gauge
 for each connected component, zero-curvature rows and columns removed, and a
-null metric returned unchanged. Scale changes are clipped to `[0.8, 1.25]`.
+null metric returned unchanged. Default IEEE-FP32 GEMMs automatically retry
+once with exact FP64 GEMMs (`diagnostics["fp64_retry"] = True`) if FP32
+rounding still breaks Schur or alternating Cholesky positive-definiteness after
+dtype jitter, or produces nonfinite curvature or fold outputs, failing closed
+if exact FP64 also fails. Scale changes are clipped
+to `[0.8, 1.25]`.
 With `encoder_capture` and `encoder_ids` in its spec, Stage 1 runs the fold
 (`prismaquant/pact_stage1b.py:1`) through its own entry point,
 `python -m prismaquant.pact_stage1b_run SPEC OUTPUT`, which passes the folders
