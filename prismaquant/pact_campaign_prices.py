@@ -442,7 +442,7 @@ def assemble_exl3_prices(spec, base, output):
     compat_profile, must_understand, max_buckets, _ = exl3_schedule_policy(spec)
     tokens = frozenset(must_understand)
     units, costs, protocol, contracts = spec["units"], {}, None, {}
-    visits, routing_mass, unrouted = {}, {}, set()
+    visits, routing_mass, unrouted, escapes = {}, {}, set(), {}
     for ref in spec["sensitivity"]:
         doc = read_pin(base, ref)
         scope = doc.get("token_scope", "all")
@@ -496,8 +496,14 @@ def assemble_exl3_prices(spec, base, output):
                 b2 = row["b2"]
                 require(type(b2) in (int, float) and isfinite(b2) and b2 >= 0 and row.get("shape", shape) == shape,
                         f"invalid B2 at {name}/{fmt}")
+                if is_utq_format_name(fmt):  # B2 is second order and does not see a collapsed output row.
+                    require("guard" in row, f"{name}/{fmt}: an UTQ1 price row without its row-collapse verdict")
+                    if row["guard"]["reasons"]:
+                        escapes.setdefault(name, {})[fmt] = row["guard"]
+                        continue
                 if half or type(rate) is not float:
                     costs[name][fmt] = row
+            require(costs[name], f"{name}: every UTQ1 rate escapes; give it a native FP8 or BF16 format")
     require(costs.keys() == units.keys() and costs, "incomplete EXL3 B2 unit roster")
     zero_visit_prior = _apply_pqx_zero_visit_prior(units, costs, visits, routing_mass, unrouted, spec)
     fixed = {k: spec[k] for k in ("fixed_wire", "fixed_resident", "embedding", "ngram", "tables", "unified_memory") if k in spec}
@@ -519,6 +525,8 @@ def assemble_exl3_prices(spec, base, output):
         schedule["decode_always_a16"] = True
     if zero_visit_prior is not None:
         schedule["zero_visit_prior"] = zero_visit_prior
+    if escapes:
+        schedule["row_collapse_escapes"] = escapes
     if compat_profile != EXL3_COMPAT_STRICT or must_understand:
         schedule.update(compat_profile=compat_profile, must_understand=must_understand)
     if max_buckets is not None:

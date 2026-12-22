@@ -395,6 +395,8 @@ def test_pqx_promotion_uses_exact_runtime_bias_dtype_bytes_on_64x32_k4_fp32_fixt
                 runtime={k: pin[k] for k in ("package", "commit", "contract_sha256")} | {"wheel_sha256": "6" * 64},
                 fit_draw_sha256="7" * 64, eval_draw_sha256="8" * 64, draws_disjoint=True,
                 gate_scope=pqx_runtime.GATE_SCOPE, route_census={"utq1": dict(native=2, fallback=0, plain=0)},
+                allocator_census=dict(scope=pqx_runtime.ALLOCATOR_CENSUS_SCOPE, allocated_by_rank=list(sel_res),
+                                      reserved_by_rank=list(sel_res), max_reserved_delta_bytes=0),
                 unit_shapes={k: [64, 32, True, bias_dtype] for k in units},
                 allowed_formats=menu, fixed_payload_bytes=0,
                 selected=dict(

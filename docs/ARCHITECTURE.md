@@ -35832,31 +35832,40 @@ like `tessera-quant`: an archive URL with a SHA-256 hash in
 `tools/bazel/requirements.py`, `"vllm_pqx": ["vllm-pqx"]` in
 `tools/bazel/pip_modules.json`, installed with `--no-deps`.
 
-**Stage 1a UTQ1 encoder (UTQ step 5).** `prismaquant/utq_encode.py:1` runs the
-frozen UTQ1 encoder contract around the `pqx_ext.encode` search and packer
-with the exact tensor ABI (FP32 targets, FP16 gains, I16 codes, FP32 values,
-`[T, 256]`; packer `[T, 256]` to `[T, 8*k2]`). It handles dead channels, a zero
-weight or Gram, and a routed candidate with a coverage floor. It also provides
-`nk_schedule` (empirical `n/K`-band `(beta, sigma_reg)` selection for dense
-layers capped at `beta=0.75` and unblended routed MoE experts capped at
-`beta=0.5`, with `4.5 <= n/K < 16` acting as a monotonic interpolation band
-between the measured crossing and hot MoE regimes), `exact_omega`
-(`||row_i((I + beta (L - I))^{-1} C)||_2^2` exact search weights for damped LDL
-feedback), `nearmiss_gram` (`NEARMISS_TOP_M=4096`, requiring explicit
-`routed_mask` exclusion, optional raw `router_scores` ranking, and
-`router_prob^2` weighting) and `shrink_cold_expert_gram` (Empirical-Bayes
-`alpha = K / (n_observed + K)` cold-expert shrinkage), and zero-byte FFN snake
-anti-clustering permutation helpers (`ffn_anticluster_permutation`,
-`permute_gated_ffn`, `permute_gram`). `encode_pool` refuses a B2 fit row that is
-also an encoder row, binds each unit's resolved `sigma_reg` and round-trip
-float-serialized non-unit `beta` into `CacheKey` (`refit_p{order}` preserved for
-unit `beta`), and shares one base pool identity (`source_id`, `cal_id`,
-`encoder_version`, `seed`, `precision`, `codebook`, `quant_format`) across every
-rate. `encode_pool` returns entries in memory: no campaign stage
-runs it or publishes its entries yet, so UTQ1 encoder entries come from an
-external producer. `CacheKey` (`prismaquant/exl3_pool.py:1`) accepts
-`quant_format="utq1"`. CPU tests use a fake backend that enforces the ABI
-checks of the C++ entry points; the real wheel is not in the CPU test image.
+**Stage 1a UTQ1 encoder (UTQ step 5).** `prismaquant/utq_encode_fast.py:1` is
+the only UTQ1 encoder. `encode_utq_batch` is its one loop: Linears of one shape
+in lockstep, in chunks of output columns, over the `pqx_ext.encode` search and
+packer. A dense Linear is a batch of one. `encode_utq_lm_head` streams the head
+through the same loop with at most half feedback. The result does not depend on
+the batch or on the chunk width, and the refit and the loss use the decoded wire.
+There is one recipe and no arm selection. `factor_gram` binds the
+`nk_schedule` pair `(beta, sigma_reg)` (dense `beta=0.75`, routed experts
+`beta=0.5`), the damped Gram, the block order and the `exact_omega` search
+weights (`||row_i((I + beta (L - I))^{-1} C)||_2^2`); one factor serves all rates
+and all Linears that share the input. A cold expert gives its `nearmiss_gram` as
+`prior`, which `shrink_cold_expert_gram` blends in. The output Fisher is floored
+at `1e-2` times its positive median and damped by 0.1. Two full-Gram
+least-squares passes refit the scales. `encode_utq_gated_ffn` encodes a dense
+gated FFN after the zero-byte `ffn_anticluster_permutation` of its hidden units.
+Open: no campaign stage applies that permutation or captures near-miss Grams.
+
+`row_collapse_guard` is the one owner of the collapse limits. The encoder applies
+it to its stored render, and Stage 1 (`exl3_wires`) to each UTQ1 encoder and fold
+render. A verdict with reasons keeps the cell out of the allocation:
+`assemble_exl3_prices` drops it and records it in `row_collapse_escapes`, so the
+unit takes another rate, native FP8 or BF16; `allocation_from_prices` refuses it
+at export. A price row without a verdict is refused. At 1 and 1.5 bits the guard
+subtracts the Gaussian rate-distortion bound `4^-rate` from the squared matrix
+error before the comparison, because the best possible error reaches the limits.
+
+`encode_pool` refuses a B2 fit row that is also an encoder row and binds each
+unit's resolved schedule and price into `CacheKey` (`als2_b{beta}_fisher_floor0.01`).
+It returns entries in memory: no campaign stage runs it or publishes its entries
+yet, so UTQ1 encoder entries come from an external producer. `CacheKey`
+(`prismaquant/exl3_pool.py:1`) accepts `quant_format="utq1"`. CPU tests use a
+backend that enforces the ABI checks of the C++ entry points;
+`tests/verify_m3_parity.py` runs the real one on a GPU. The CUDA encoder exists
+for `sm_120` and `sm_121a` only.
 
 **Stage 2 PQX prices (UTQ step 6).** `assemble_exl3_prices` is the PQX lane. It
 prices each row by measured `b2`. `validate_pqx_assignment` prices resident

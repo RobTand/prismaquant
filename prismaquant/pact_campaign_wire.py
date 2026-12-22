@@ -1234,7 +1234,9 @@ def _exl3_wire_key(name, fmt, record, *, compat_profile=None, must_understand=()
 
 def exl3_wires(weights, formats, root, catalog, *, backend=None, header_only=False, plan=None, fold=None):
     """Read and render each trellis cell. A Stage 1b alias (``pact_stage1b.fold_alias``) renders the entry that
-    ``fold`` publishes from the encoder render, or nothing when that fold does not exist."""
+    ``fold`` publishes from the encoder render, or nothing when that fold does not exist.
+
+    Each UTQ1 cell carries the ``guard`` verdict of its render (``utq_encode_fast.guard_render``), also ``header_only``."""
     policy = _exl3_wire_policy(plan) if plan is not None else {}
     pool = Exl3Reader(root)
     renders, cells = {}, defaultdict(dict)
@@ -1255,17 +1257,22 @@ def exl3_wires(weights, formats, root, catalog, *, backend=None, header_only=Fal
         require(record.get("shape", shape) == shape and record.get("in_pad", layout.in_pad) == layout.in_pad
                 and record.get("out_pad", layout.out_pad) == layout.out_pad, f"{name}: different EXL3 source shape")
         fields = dict(size=record.get("size"), shape=shape, sha256=record.get("sha256"))
-        entry = pool.get(key, **fields) if header_only else pool.read_tensors(key, **fields)
+        pinned = header_only and desc is not None  # The guard of an UTQ1 cell needs its planes.
+        entry = pool.get(key, **fields) if pinned else pool.read_tensors(key, **fields)
         if entry is None:
             raise FileNotFoundError(key.path)
-        pin, tensors = (entry, None) if header_only else entry[:2]
+        pin, tensors = (entry, None) if pinned else entry[:2]
         cell = dict(shape=shape, cache_key=asdict(key), cache_path=key.path, cache_size=pin["size"],
                     wire_sha256=record.get("sha256"))
         return name, alias, cell, tensors, key, desc
 
-    def render(name, fmt, key, tensors, desc):
+    def render(name, fmt, key, tensors, desc, cell):
         if desc is None:
-            return render_utq(weights[name], fmt, qname=name, levers=dict(utq_tensors=tensors))
+            from .utq_encode_fast import guard_render
+
+            w_hat = render_utq(weights[name], fmt, qname=name, levers=dict(utq_tensors=tensors))
+            cell["guard"] = guard_render(weights[name], w_hat, key.rate).record()
+            return w_hat
         return render_exl3(weights[name], fmt, qname=name, levers=dict(
             exl3_tensors=tensors, exl3_backend=backend, exl3_version=key.exl3_version, exl3_descriptor=desc))
 
@@ -1274,15 +1281,17 @@ def exl3_wires(weights, formats, root, catalog, *, backend=None, header_only=Fal
         for name, alias, cell, tensors, key, desc in entries:
             fmt = base_format(alias)
             if header_only:
+                if desc is None:
+                    render(name, fmt, key, tensors, desc, cell)
                 cells[name][alias] = cell
             elif alias == fmt:
-                cells[name][fmt], renders[name, fmt] = cell, render(name, fmt, key, tensors, desc)
+                cells[name][fmt], renders[name, fmt] = cell, render(name, fmt, key, tensors, desc, cell)
             elif folded := fold(name, fmt, weights[name], key, tensors, renders[name, fmt]):
                 fold_key, fold_tensors = folded
-                renders[name, alias] = render(name, fmt, fold_key, fold_tensors, desc)
                 record = fold.records[name, fmt]["fold"]
                 cells[name][alias] = dict(cell, cache_key=record["cache_key"], cache_path=fold_key.path,
                                           cache_size=record["size"], wire_sha256=record["sha256"])
+                renders[name, alias] = render(name, fmt, fold_key, fold_tensors, desc, cells[name][alias])
             del tensors
     return renders, cells
 

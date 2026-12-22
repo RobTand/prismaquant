@@ -1,21 +1,22 @@
-"""UTQ1 encode adapter, pool keys and Stage 1 wire reads (T-ENC-1).
+"""The one UTQ1 encoder (``utq_encode_fast``): its loop, its pool keys and the Stage 1 wire reads (T-ENC-1).
 
-The backend is a stand-in with the frozen ``pqx_ext.encode`` ABI: its search returns the windows of a seeded random
-stream (a consistent ring at every rate) and its packer is an independent port of the reference bit writer. The adapter's
-tile order is therefore checked against the spec decoder, not against itself."""
+The backend is a stand-in with the frozen ``pqx_ext.encode`` ABI: its search returns valid rings that depend on each tile alone
+(as the real search does), and its packer is an independent port of the reference bit writer. Its codes are not good codes, so
+these tests check the arithmetic and the contracts around the search. ``tests/verify_m3_parity.py`` runs the real one."""
 from dataclasses import asdict, replace
+import math
 
 import numpy as np
 import pytest
 import torch
 
-from prismaquant import utq_encode, utq_spec
+from prismaquant import utq_encode_fast as utq_encode, utq_spec
 from prismaquant.exl3_cache import Exl3Cache
-from prismaquant.tensor_digests import token_ids_int32_sha256
 from prismaquant.exl3_pool import CacheKey
-from prismaquant.trace_disjointness import TraceDisjointnessError
-from prismaquant.pact_campaign_wire import scored_wires
+from prismaquant.pact_campaign_wire import exl3_wires, scored_wires
 from prismaquant.pact_campaign_workspace import stage1_space
+from prismaquant.tensor_digests import token_ids_int32_sha256
+from prismaquant.trace_disjointness import TraceDisjointnessError
 
 
 def _pack(windows, k2):
@@ -33,89 +34,296 @@ def _disjoint(*tensors):
     return all(a_end <= b_start for (_, a_end), (b_start, _) in zip(spans, spans[1:]))
 
 
-class StreamBackend:
-    """Enforces the C++ ABI checks of ``utq_encode_host.cu``: dtypes, 2-D shapes, contiguity, workspace size and
-    disjoint outputs. Its search ignores the targets and returns windows of a seeded random stream."""
+class TileBackend:
+    """Enforces the C++ ABI checks of ``utq_encode_host.cu``: dtypes, 2-D shapes, contiguity, workspace size and disjoint
+    outputs. ``bits`` is the violation that its kernels report in the status word."""
     WORK_PER_TILE = 256 * 4
 
-    def __init__(self, seed):
-        self.gen, self.calls, self.precisions = torch.Generator().manual_seed(seed), 0, set()
+    def __init__(self, bits=0):
+        self.bits, self.launches, self.gains, self.precisions = bits, [], [], set()
+
+    def utq_codeword_table(self, device):
+        return torch.from_numpy(utq_spec.codeword_table().copy())
 
     def utq_trellis_search_workspace_bytes(self, tiles, k2):
         return tiles * self.WORK_PER_TILE
 
-    def utq_trellis_search(self, x, gain, k2, codes, values, work, *, prev=None, cut=0, affine=False):
+    def utq_trellis_search(self, x, gain, k2, codes, values, work, *, prev=None, cut=0, affine=False, status=None):
         t = x.shape[0]
         for tensor, dtype in ((x, torch.float32), (gain, torch.float16), (codes, torch.int16), (values, torch.float32)):
             assert tensor.dtype == dtype and tensor.shape == (t, 256) and tensor.is_contiguous()
         assert work.dtype == torch.uint8 and work.ndim == 1 and work.is_contiguous()
-        assert work.numel() >= self.utq_trellis_search_workspace_bytes(t, k2)
-        assert _disjoint(x, gain, codes, values, work) and prev is None and cut == 0
-        self.calls += 1
+        assert work.numel() >= self.utq_trellis_search_workspace_bytes(t, k2) and status.dtype == torch.int32
+        assert _disjoint(x, gain, codes, values, work, status) and prev is None and cut == 0 and torch.isfinite(x).all()
+        self.launches.append(t)
+        self.gains.append(gain.clone())
         self.precisions.add(torch.backends.mkldnn.matmul.fp32_precision)
-        stream = torch.randint(-2 ** 15, 2 ** 15, (t, 1, 8 * k2), generator=self.gen, dtype=torch.int16)
-        windows = utq_spec.utq_windows(stream, k2 // 2 if k2 % 2 == 0 else k2 / 2).reshape(t, 256)
+        seed = x.mul(1024).round().to(torch.int64).sum(1) & 0x7FFF
+        base = torch.arange(8 * k2, dtype=torch.int64)[None, :]
+        stream = (((seed[:, None] * 1315423911 + base * 2654435761) & 0xFFFF) - 32768).to(torch.int16)
+        windows = utq_spec.utq_windows(stream[:, None, :], k2 // 2 if k2 % 2 == 0 else k2 / 2).reshape(t, 256)
         codes.copy_(windows.to(torch.int16))
         values.copy_(utq_spec.codeword_values(windows).float())
+        status |= self.bits
 
-    def utq_pack(self, windows, k2, out):
+    def utq_pack(self, windows, k2, out, *, status=None):
         t = windows.shape[0]
         assert windows.dtype == out.dtype == torch.int16 and windows.shape == (t, 256) and out.shape == (t, 8 * k2)
         assert windows.is_contiguous() and out.is_contiguous() and _disjoint(windows, out)
         out.copy_(torch.from_numpy(_pack(windows.numpy().view(np.uint16), k2).copy()))
 
 
-class Refuse(StreamBackend):
-    def utq_trellis_search(self, *args, **kwargs):
-        raise AssertionError("encoded before the row check")
+def _ctx(max_tiles=2048, **options):
+    return utq_encode.DeviceEncoderContext("cpu", backend=TileBackend(**options), max_tiles=max_tiles)
 
 
-def _inputs(seed):
+def _case(seed, n=32, k=48, rows=None):
+    """A weight ``[N, K]``, its raw input Gram and an output Fisher diagonal."""
     gen = torch.Generator().manual_seed(seed)
-    weights = {"a": torch.randn(32, 48, generator=gen), "b": torch.randn(16, 32, generator=gen)}
-    grams = {}
-    for unit, w in weights.items():
-        x = torch.randn(4 * w.shape[1], w.shape[1], generator=gen)
-        grams[unit] = x.T @ x
-    return weights, grams
+    x = torch.randn(rows or 4 * k, k, generator=gen)
+    return torch.randn(n, k, generator=gen) * 0.05, x.T @ x, torch.rand(n, generator=gen) + 0.1
+
+
+def _same(a, b):
+    for name in ("ext.trellis", "utq1", "su", "sv"):
+        assert torch.equal(a.tensors[name], b.tensors[name]), name
+    assert (a.scale_dtype, a.proxy_error, a.guard, a.beta, a.sigma_reg, a.floored_rows) == (
+        b.scale_dtype, b.proxy_error, b.guard, b.beta, b.sigma_reg, b.floored_rows)
+
+
+def _render(encoded):
+    t = encoded.tensors
+    return utq_spec.render_utq1(t["ext.trellis"], t["su"], t["sv"], encoded.rate)
 
 
 IDENTITY = dict(source_id="src", encoder_version="pqx_ext-encode-v1")
 
 
+@pytest.mark.parametrize("rate", utq_spec.RATES)
+def test_encoded_wire_decodes_to_the_operator_the_encoder_scored(rate):
+    w, hess, fisher = _case(3)
+    ctx, factor = _ctx(), utq_encode.factor_gram(hess, 192)
+    encoded = utq_encode.encode_utq_linear(ctx, w, factor, rate, p_out=fisher)
+    dtypes = {torch.int16: "I16", torch.int32: "I32", torch.float16: "F16", torch.bfloat16: "BF16"}
+    header = {k: dict(dtype=dtypes[v.dtype], shape=list(v.shape)) for k, v in encoded.tensors.items()}
+    assert utq_spec.check_utq_tensors(header, rate, encoded.scale_dtype, [32, 48]).trellis_shape == (3, 2, 16 * rate)
+    assert encoded.tensors["utq1"].numpy().tobytes() == b"UTQ1" and ctx.backend.precisions == {"ieee"}
+    w_hat, price = _render(encoded), 0.9 * fisher + 0.1 * fisher.mean()
+    e = (w - w_hat).double()
+    expected = float((price.double()[:, None] * e * (e @ utq_encode.damped_gram(hess, factor.sigma_reg).double())).sum())
+    # One FP32 GEMM of K = 48 terms: the relative difference is at most 2 K u < 1e-5.
+    assert encoded.proxy_error == pytest.approx(expected, rel=1e-5)
+    guard = utq_encode.guard_render(w, w_hat, rate)
+    assert encoded.guard == replace(guard, rel_frob=pytest.approx(guard.rel_frob, rel=1e-12),
+                                    max_row_rel_frob=pytest.approx(guard.max_row_rel_frob, rel=1e-12))
+
+
+@pytest.mark.parametrize("max_beta", [0.0, 0.5, 1.0])
+@pytest.mark.parametrize("n,k,rate,seeds", [(832, 128, 3, (1, 2)), (784, 64, 3, (4,)), (528, 16, 2.5, (21,))])
+def test_a_result_does_not_depend_on_the_column_chunks(n, k, rate, seeds, max_beta):
+    """WS-3b R3 A2: the seeds of the audit, whose proxies differed by one ULP between chunk widths, at zero feedback also."""
+    for seed in seeds:
+        w = torch.randn((n, k), generator=torch.Generator().manual_seed(seed)) * 0.05
+        w[7], w[:, 3] = 0.0, 0.0
+        factor = utq_encode.factor_gram(torch.eye(k), 8 * k, max_beta=max_beta)
+        whole = utq_encode.encode_utq_linear(_ctx(), w, factor, rate)
+        assert whole.beta == min(0.75, max_beta)
+        for chunk in (256, 512):
+            _same(utq_encode.encode_utq_linear(_ctx(max_tiles=7), w, factor, rate, col_chunk=chunk, out_device="cpu"), whole)
+    with pytest.raises(ValueError, match="multiple of 256"):
+        utq_encode.encode_utq_linear(_ctx(), w, factor, rate, col_chunk=64)
+
+
+def test_a_result_does_not_depend_on_the_batch_and_the_batch_adds_no_launch():
+    cases = [_case(seed, n=64, k=64, rows=40 + 100 * seed) for seed in range(5)]
+    cases[1][0].zero_()  # an expert of zero weights
+    cases[2][1].zero_()  # an expert without activation energy
+    cases[3][0][:, 5], cases[3][0][9] = 0.0, 0.0  # dead channels
+    weights, grams, fishers = map(list, zip(*cases))
+    fishers[4] = None
+    factors = [utq_encode.factor_gram(h, 40 + 100 * i, is_moe_expert=True) for i, h in enumerate(grams)]
+    batched, single = _ctx(), _ctx()
+    out = utq_encode.encode_utq_batch(batched, weights, factors, 2.5, p_outs=fishers)
+    for w, f, p, got in zip(weights, factors, fishers, out, strict=True):
+        _same(got, utq_encode.encode_utq_linear(single, w, f, 2.5, p_out=p))
+    assert len(single.backend.launches) == 5 * len(batched.backend.launches)
+    zero, silent, partly = out[1], out[2], out[3]
+    assert not zero.tensors["su"].any() and not zero.tensors["sv"].any() and zero.proxy_error == 0 and not zero.guard.escape
+    assert (silent.sigma_reg, silent.beta) == (0.0, 0.5) and silent.tensors["su"].all()
+    su, sv = partly.tensors["su"], partly.tensors["sv"]
+    assert su[5] == 0 and sv[9] == 0 and (su[torch.arange(64) != 5] != 0).all() and (sv[torch.arange(64) != 9] != 0).all()
+
+
+def test_the_search_uses_the_exact_omega_of_the_scheduled_feedback():
+    w, hess, fisher = _case(5, n=16, k=48)
+    ctx, factor = _ctx(), utq_encode.factor_gram(hess, 192)
+    assert (factor.beta, factor.sigma_reg) == (0.75, 0.1)
+    utq_encode.encode_utq_linear(ctx, w, factor, 4, p_out=fisher)
+    h = utq_encode.damped_gram(hess, 0.1)
+    order = torch.argsort(hess.diagonal().view(3, 16).sum(1), stable=True)
+    rows = (order[:, None] * 16 + torch.arange(16)).flatten()
+    chol, lower, _ = utq_encode._factors(h[rows][:, rows])
+    omega = utq_encode.exact_omega(chol, lower, 0.75)
+    # The first search after the gain grid is the last encode position. Oracle: sqrt(omega p) u v over its tile maximum.
+    wt = w.T.double()
+    v = wt.pow(6).mean(0).pow(1 / 6)
+    v = v / v.mean()
+    u = (wt / v).pow(6).mean(1).pow(1 / 6)
+    price = 0.9 * fisher.double() + 0.1 * fisher.double().mean()
+    gain = omega[32:].double().sqrt() * u[rows[32:], None] * v * price.sqrt()
+    expected = utq_encode.pack_tiles((gain / gain.max()).clamp_min(2.0 ** -8).float()).view(1, 256)
+    assert torch.allclose(ctx.backend.gains[1].float(), expected, rtol=2 ** -9, atol=0)
+
+
+def test_a_cold_expert_blends_its_prior_and_a_dense_input_has_none():
+    _, hess, _ = _case(8, k=32, rows=6)
+    prior = _case(9, k=32)[1]
+    blended = utq_encode.factor_gram(hess, 6, is_moe_expert=True, prior=prior)
+    expected = utq_encode.damped_gram(utq_encode.shrink_cold_expert_gram(hess, prior, 6))
+    assert torch.equal(blended.h, expected) and (blended.beta, blended.sigma_reg) == (0.5, 0.025)
+    assert utq_encode.factor_gram(hess, 6, is_moe_expert=True).sigma_reg == 1.0
+    with pytest.raises(ValueError, match="routed expert"):
+        utq_encode.factor_gram(hess, 6, prior=prior)
+
+
+def test_the_head_caps_its_feedback_streams_and_stays_on_the_host():
+    w, hess, fisher = _case(11, n=768, k=32, rows=640)
+    head = utq_encode.encode_utq_lm_head(_ctx(), w, hess, 640, p_out=fisher, col_chunk=256)
+    assert (head.rate, head.beta, head.sigma_reg) == (6, 0.5, 0.025)
+    assert all(t.device.type == "cpu" for t in head.tensors.values())
+    factor = utq_encode.factor_gram(hess, 640, max_beta=0.5)
+    _same(head, utq_encode.encode_utq_linear(_ctx(), w, factor, 6, p_out=fisher))
+    assert utq_spec.utq_linear_bytes(2560, 151936, 6).resident_bytes == 292_026_112  # an untied Qwen3-4B head
+
+
+def test_a_gated_ffn_encodes_in_the_anticlustered_basis():
+    gen = torch.Generator().manual_seed(13)
+    gate, up, down = (torch.randn(shape, generator=gen) for shape in ((64, 32), (64, 32), (32, 64)))
+    hess_in, hess_down = _case(14, k=32)[1], _case(15, k=64)[1]
+    p_gate, p_up = torch.rand(64, generator=gen), torch.rand(64, generator=gen)
+    perm, *encoded = utq_encode.encode_utq_gated_ffn(_ctx(), gate, up, down, hess_in, hess_down, 192, 3, p_gate=p_gate, p_up=p_up)
+    assert torch.equal(perm, utq_encode.ffn_anticluster_permutation(p_gate / p_gate.mean() + p_up / p_up.mean()))
+    shared = utq_encode.factor_gram(hess_in, 192)
+    _same(encoded[0], utq_encode.encode_utq_linear(_ctx(), gate[perm], shared, 3, p_out=p_gate[perm]))
+    _same(encoded[1], utq_encode.encode_utq_linear(_ctx(), up[perm], shared, 3, p_out=p_up[perm]))
+    inner = utq_encode.factor_gram(hess_down[perm][:, perm], 192)
+    _same(encoded[2], utq_encode.encode_utq_linear(_ctx(), down[:, perm], inner, 3))
+
+
+def test_the_scales_stay_exact_where_a_sixth_power_underflows_fp32():
+    w = torch.empty(32, 16)
+    w[:, :8], w[:, 8:] = 2.0 ** -26, 2.0 ** -27
+    encoded = utq_encode.encode_utq_linear(_ctx(), w, utq_encode.factor_gram(torch.eye(16), 512), 2.5)
+    assert torch.isfinite(_render(encoded)).all() and encoded.tensors["su"].all() and encoded.tensors["sv"].all()
+    a, b = (utq_encode.encode_utq_linear(_ctx(), s * _case(2)[0], utq_encode.factor_gram(_case(2)[1], 192), 6) for s in (1, 16))
+    assert torch.equal(a.tensors["ext.trellis"], b.tensors["ext.trellis"]) and b.proxy_error == pytest.approx(256 * a.proxy_error, rel=1e-4)
+
+
+def test_invalid_inputs_and_backend_violations_fail_closed():
+    w, hess, _ = _case(12)
+    factor = utq_encode.factor_gram(hess, 192)
+    with pytest.raises(ValueError, match="nonfinite weight"):
+        utq_encode.encode_utq_linear(_ctx(), w.index_fill(0, torch.tensor([3]), math.nan), factor, 4)
+    asymmetric, negative = hess.clone(), hess.clone()
+    asymmetric[0, 1] += 10.0
+    negative[2, 2] = -1.0
+    for bad in (hess.index_fill(1, torch.tensor([1]), math.inf), asymmetric, negative):
+        with pytest.raises(ValueError, match="input Gram"):
+            utq_encode.factor_gram(bad, 192)
+    with pytest.raises(utq_spec.UtqUnalignedShard):
+        utq_encode.encode_utq_linear(_ctx(), w[:24], factor, 4)
+    with pytest.raises(ValueError, match="different input width"):
+        utq_encode.encode_utq_linear(_ctx(), w[:, :32], factor, 4)
+    with pytest.raises(ValueError, match="one factor"):
+        utq_encode.encode_utq_batch(_ctx(), [w, w], [factor], 4)
+    with pytest.raises(ValueError, match="UTQ1 rate"):
+        utq_encode.encode_utq_linear(_ctx(), w, factor, 7.5)
+    with pytest.raises(RuntimeError, match="status 0x2"):
+        utq_encode.encode_utq_linear(_ctx(bits=2), w, factor, 4)
+
+    class Partial(TileBackend):
+        utq_pack = None
+    with pytest.raises(ValueError, match="utq_pack"):
+        utq_encode.DeviceEncoderContext("cpu", backend=Partial())
+
+    class Other(TileBackend):
+        def utq_codeword_table(self, device):
+            return super().utq_codeword_table(device) * 2
+    with pytest.raises(RuntimeError, match="codeword table"):
+        utq_encode.DeviceEncoderContext("cpu", backend=Other())
+
+
+def test_nk_schedule_bands():
+    # Dense layer bands (cap beta=0.75, monotonic sigma).
+    assert utq_encode.nk_schedule(48, 48) == (0.75, 1.0)
+    assert utq_encode.nk_schedule(96, 48) == (0.75, 0.3)
+    assert utq_encode.nk_schedule(192, 48) == (0.75, 0.1)
+    assert utq_encode.nk_schedule(524288, 2048) == (0.75, utq_encode.SIGMA_REG)
+    # Routed MoE expert bands (cap beta=0.5 across all regimes, strong crossing damping).
+    assert utq_encode.nk_schedule(512, 512, is_moe_expert=True) == (0.5, 1.0)
+    assert utq_encode.nk_schedule(4096, 512, is_moe_expert=True) == (0.5, 0.3)
+    assert utq_encode.nk_schedule(65536, 512, is_moe_expert=True) == (0.5, utq_encode.SIGMA_REG)
+    for bad in ((-1, 48, False), (True, 48, False), (48, 0, False), (48, 48, 1)):
+        with pytest.raises(ValueError, match="nk_schedule"):
+            utq_encode.nk_schedule(bad[0], bad[1], is_moe_expert=bad[2])
+
+
+def _pool(seed, units, rates, **options):
+    cases = {unit: _case(seed + i, *shape) for i, (unit, shape) in enumerate(units.items())}
+    weights, grams, fishers = ({u: c[i] for u, c in cases.items()} for i in range(3))
+    rows = dict(encode_rows=torch.tensor([[1, 2, 3], [4, 5, 6]]), fit_rows=torch.tensor([[7, 8, 9], [1, 2, 4]]))
+    call = dict(sample_counts={u: 4 * shape[1] for u, shape in units.items()}, **rows, **IDENTITY) | options
+    return weights, utq_encode.encode_pool(_ctx(), weights, grams, rates, fishers=fishers, **call)
+
+
 def test_encoder_rows_are_disjoint_and_one_pool_identity_spans_every_rate():
     """T-ENC-1."""
-    weights, grams = _inputs(1)
-    encode_rows, fit_rows = torch.tensor([[1, 2, 3], [4, 5, 6]]), torch.tensor([[7, 8, 9], [1, 2, 4]])
+    units = {"a": (32, 48), "b": (16, 32)}
     with pytest.raises(TraceDisjointnessError, match="rows"):
-        utq_encode.encode_pool(weights, grams, (2,), encode_rows=encode_rows, fit_rows=torch.tensor([[4, 5, 6]]),
-                                backend=Refuse(0), **IDENTITY)
-    pool = utq_encode.encode_pool(weights, grams, (2, 4.5, 6.5), encode_rows=encode_rows, fit_rows=fit_rows,
-                                   backend=StreamBackend(2), **IDENTITY)
-    assert sorted(pool) == sorted((u, utq_spec.format_utq_name(r)) for u in weights for r in (2, 4.5, 6.5))
+        _pool(1, units, (2,), fit_rows=torch.tensor([[4, 5, 6]]))
+    _, pool = _pool(1, units, (1, 1.5, 4.5, 6.5))
+    assert sorted(pool) == sorted((u, utq_spec.format_utq_name(r)) for u in units for r in (1, 1.5, 4.5, 6.5))
     identity = {(k.source_id, k.cal_id, k.exl3_version, k.sigma_reg, k.seed, k.out_scales_mode, k.precision,
                  k.codebook, k.quant_format, k.scale_fit) for k, _ in pool.values()}
-    cal_id = token_ids_int32_sha256([encode_rows])  # The encoder draw, by its token rows.
-    assert identity == {("src", cal_id, "pqx_ext-encode-v1", 0.025, 19021, "refit_p2", "ieee_fp32", "utq1_cubic",
+    cal_id = token_ids_int32_sha256([torch.tensor([[1, 2, 3], [4, 5, 6]])])  # The encoder draw, by its token rows.
+    assert identity == {("src", cal_id, "pqx_ext-encode-v1", 0.1, 0, "als2_b0.75_fisher_floor0.01", "ieee_fp32", "utq1_cubic",
                          "utq1", "encoder")}
     assert len({k.path for k, _ in pool.values()}) == len(pool)
+    _, pool = _pool(1, units, (4,), sample_counts={"a": 48, "b": 512}, moe_units=("a",))
+    keys = {u: k for (u, _), (k, _) in pool.items()}
+    assert (keys["a"].sigma_reg, keys["a"].out_scales_mode) == (1.0, "als2_b0.5_fisher_floor0.01")
+    assert (keys["b"].sigma_reg, keys["b"].out_scales_mode) == (0.025, "als2_b0.75_fisher_floor0.01")
+    with pytest.raises(ValueError, match="sample_counts"):
+        _pool(1, units, (4,), sample_counts={"a": 48})
 
 
-@pytest.mark.parametrize("rate", [1, 1.5, 2, 4.5, 6.5, 8])
-def test_encoded_wire_decodes_to_the_operator_the_encoder_scored(rate):
-    weights, grams = _inputs(3)
-    encoded = utq_encode.encode_utq_linear(weights["a"], grams["a"], rate, backend=StreamBackend(4))
-    t = encoded.tensors
-    header = {k: dict(dtype={torch.int16: "I16", torch.int32: "I32", torch.float16: "F16", torch.bfloat16: "BF16"}[v.dtype],
-                      shape=list(v.shape)) for k, v in t.items()}
-    assert utq_spec.check_utq_tensors(header, rate, encoded.scale_dtype, [32, 48]).trellis_shape == (3, 2, 16 * rate)
-    assert t["utq1"].numpy().tobytes() == b"UTQ1" and encoded.scale_dtype == "fp16"
-    w_hat = utq_spec.render_utq1(t["ext.trellis"], t["su"], t["sv"], rate)
-    h = utq_encode.damped_gram(grams["a"])
-    e = (weights["a"] - w_hat).T.contiguous()
-    proxy = float((e * (h @ e)).sum(dtype=torch.float64))
-    # One FP32 GEMM of K = 48 terms on each side: the relative difference is at most 2 K u < 1e-5.
-    assert proxy == pytest.approx(encoded.proxy_error, rel=1e-5)
+def test_stage1_reads_renders_and_judges_an_utq1_pool_entry(tmp_path):
+    weights, pool = _pool(5, {"a": (32, 48)}, (4,))
+    (key, encoded), = pool.values()
+    cache = Exl3Cache(tmp_path)
+    cache.put_tensors(key, encoded.tensors)
+    pin = cache.get(key)
+    fmt = utq_spec.format_utq_name(4)
+    catalog = {fmt: {"a": dict(cache_key=asdict(key), file=key.path, size=pin["size"])}}
+    space = stage1_space({"a": weights["a"].bfloat16()}, catalog[fmt], cuda=True, sigma_bytes=0, graph_bytes=0)
+    renders, cells = scored_wires({"a": weights["a"]}, [fmt], tmp_path, catalog, {}, {})
+    assert space.renders == renders["a", fmt].nbytes == 4 * 32 * 48
+    assert space.decode >= 44 * 32 * 48 + utq_spec.utq_linear_bytes(48, 32, 4, has_bias=True).resident_bytes
+    assert renders["a", fmt].dtype == torch.float32 and torch.equal(renders["a", fmt], _render(encoded))
+    assert cells["a"][fmt]["cache_path"] == key.path
+    # The verdict of the encoder and of Stage 1 is one: the stand-in codes are random, so this cell escapes. The render of an
+    # absent expert is discarded, not its verdict.
+    guard = cells["a"][fmt]["guard"]
+    assert encoded.guard.escape and guard["reasons"] == list(encoded.guard.reasons)
+    assert guard["rel_frob"] == pytest.approx(encoded.guard.rel_frob, rel=1e-12)
+    assert exl3_wires({"a": weights["a"]}, [fmt], tmp_path, catalog, header_only=True) == ({}, cells)
+    clean = scored_wires({"a": renders["a", fmt] * 1.01}, [fmt], tmp_path, catalog, {}, {})[1]["a"][fmt]["guard"]
+    assert clean["reasons"] == [] and clean["rel_frob"] == pytest.approx(0.01 / 1.01, rel=1e-3)
+    wrong = {fmt: {"a": dict(catalog[fmt]["a"], cache_key=asdict(replace(key, rate=4.5)))}}
+    with pytest.raises(ValueError):
+        scored_wires({"a": weights["a"]}, [fmt], tmp_path, wrong, {}, {})
+    with pytest.raises((ValueError, FileNotFoundError)):
+        scored_wires({"a": weights["a"][:, :32]}, [fmt], tmp_path, catalog, {}, {})
 
 
 def test_scale_storage_balances_in_fp16_or_escalates_to_bf16():
@@ -133,13 +341,6 @@ def test_scale_storage_balances_in_fp16_or_escalates_to_bf16():
         utq_encode.store_scales(torch.tensor([1e-300, 1.], dtype=torch.float64), torch.tensor([1., 1.]))
 
 
-def test_backend_abi_is_required():
-    class Partial:
-        utq_pack = staticmethod(lambda *a: None)
-    with pytest.raises(ValueError, match="utq_trellis_search"):
-        utq_encode.encoder_backend(Partial())
-
-
 def test_cache_key_keeps_legacy_text_and_names_folds():
     strict = CacheKey("u", 3, "mul1", "s", "c", "v", 0.0, 0, "refit", "ieee_fp32")
     assert "scale_fit" not in strict.text() and strict.path == "u/EXL3_K3-ieee_fp32.safetensors"
@@ -152,93 +353,12 @@ def test_cache_key_keeps_legacy_text_and_names_folds():
             replace(utq, **bad)
 
 
-def test_stage1_reads_and_renders_an_utq1_pool_entry(tmp_path):
-    weights, grams = _inputs(5)
-    pool = utq_encode.encode_pool({"a": weights["a"]}, grams, (4,), encode_rows=torch.tensor([[1]]),
-                                   fit_rows=torch.tensor([[2]]), backend=StreamBackend(6), **IDENTITY)
-    (key, encoded), = pool.values()
-    cache = Exl3Cache(tmp_path)
-    cache.put_tensors(key, encoded.tensors)
-    pin = cache.get(key)
-    fmt = utq_spec.format_utq_name(4)
-    catalog = {fmt: {"a": dict(cache_key=asdict(key), file=key.path, size=pin["size"])}}
-    space = stage1_space({"a": weights["a"].bfloat16()}, catalog[fmt], cuda=True, sigma_bytes=0, graph_bytes=0)
-    renders, cells = scored_wires({"a": weights["a"]}, [fmt], tmp_path, catalog, {}, {})
-    assert space.renders == renders["a", fmt].nbytes == 4 * 32 * 48
-    assert space.decode >= 44 * 32 * 48 + utq_spec.utq_linear_bytes(48, 32, 4, has_bias=True).resident_bytes
-    t = encoded.tensors
-    expected = utq_spec.render_utq1(t["ext.trellis"], t["su"], t["sv"], 4)
-    assert renders["a", fmt].dtype == torch.float32 and torch.equal(renders["a", fmt], expected)
-    assert cells["a"][fmt]["cache_path"] == key.path
-    wrong = {fmt: {"a": dict(catalog[fmt]["a"], cache_key=asdict(replace(key, rate=4.5)))}}
-    with pytest.raises(ValueError):
-        scored_wires({"a": weights["a"]}, [fmt], tmp_path, wrong, {}, {})
-    with pytest.raises((ValueError, FileNotFoundError)):
-        scored_wires({"a": weights["a"][:, :32]}, [fmt], tmp_path, catalog, {}, {})
-
-
-def test_encoder_runs_at_ieee_fp32_and_matches_the_abi(monkeypatch):
-    """P1-03: the fake refuses any dtype, shape, workspace or overlap that the C++ entry points refuse."""
-    weights, grams = _inputs(9)
-    backend = StreamBackend(1)
-    encoded = utq_encode.encode_utq_linear(weights["a"], grams["a"], 2.5, backend=backend)
-    assert backend.precisions == {"ieee"} and encoded.precision == "ieee_fp32" and encoded.candidate == "ldl"
-    assert encoded.tensors["ext.trellis"].shape == (3, 2, 40)
-
-
-def test_dead_channels_store_exact_zeros_and_live_ones_stay_normal():
-    """P1-04: verified dead rows and columns store zero; an all-zero operator and an all-zero Gram encode."""
-    weights, grams = _inputs(11)
-    w = weights["a"].clone()
-    w[:, 5] = 0  # input channel 5 is dead
-    w[7] = 0  # output channel 7 is dead
-    encoded = utq_encode.encode_utq_linear(w, grams["a"], 4, backend=StreamBackend(2))
-    su, sv = encoded.tensors["su"], encoded.tensors["sv"]
-    assert su[5] == 0 and sv[7] == 0 and (su[torch.arange(48) != 5] != 0).all() and (sv[torch.arange(32) != 7] != 0).all()
-    assert (su[su != 0].abs().float() >= 2 ** -14).all()
-    zero = utq_encode.encode_utq_linear(torch.zeros(32, 48), grams["a"], 4, backend=StreamBackend(3))
-    assert not zero.tensors["su"].any() and not zero.tensors["sv"].any() and zero.proxy_error == 0
-    silent = utq_encode.encode_utq_linear(weights["a"], torch.zeros(48, 48), 4, backend=StreamBackend(4))
-    assert silent.metric == "identity" and silent.tensors["su"].all()
-
-
-@pytest.mark.parametrize("change", ["nan_weight", "inf_gram", "asymmetric", "negative_diagonal"])
-def test_invalid_inputs_fail_closed(change):
-    weights, grams = _inputs(12)
-    w, h = weights["a"].clone(), grams["a"].clone()
-    if change == "nan_weight":
-        w[0, 0] = float("nan")
-    elif change == "inf_gram":
-        h[1, 1] = float("inf")
-    elif change == "asymmetric":
-        h[0, 1] += 10.0
-    else:
-        h[2, 2] = -1.0
-    with pytest.raises(ValueError, match="nonfinite weight or invalid Gram"):
-        utq_encode.encode_utq_linear(w, h, 4, backend=StreamBackend(5))
-
-
 def test_store_scales_refuses_unverified_zeros_and_sign_changes():
     live = torch.tensor([True, True])
     with pytest.raises(ValueError, match="unverified"):
         utq_encode.store_scales(torch.tensor([1.0, 0.0]), torch.tensor([1.0, 1.0]), live, live)
     su, sv, dtype = utq_encode.store_scales(torch.tensor([1.0, -2.0]), torch.tensor([3.0, 4.0]), live, live)
     assert dtype == "fp16" and su[1] < 0
-
-
-def test_routed_candidate_covers_every_weight_and_records_its_choice():
-    """P1-04 optional routed search: route-weighted Gram, p4/p6 choice, coverage floor, tile-max gain, zero clips."""
-    gen = torch.Generator().manual_seed(13)
-    w = torch.randn(32, 48, generator=gen)
-    w[3, 4] = 40.0  # an outlier that a plain fit clips
-    x, p = torch.randn(200, 48, generator=gen), torch.rand(200, generator=gen)
-    h = utq_encode.routed_gram(x, p)
-    expected = torch.einsum("ti,tj,t->ij", x.double(), x.double(), p.double() ** 2)
-    assert torch.allclose(h.double(), expected, rtol=0, atol=2 ** -20 * float(expected.abs().max()))  # one FP32 cast
-    encoded = utq_encode.encode_utq_linear(w, h, 6, backend=StreamBackend(6), routed=True)
-    assert encoded.candidate in ("routed_p4_cover_tile", "routed_p6_cover_tile") and encoded.metric == "routed_gram"
-    book = utq_spec.codeword_values(torch.arange(65536)).float()
-    assert utq_encode.clip_count(w.T, encoded.tensors["su"], encoded.tensors["sv"], book) == 0
 
 
 def test_nearmiss_gram_excludes_routed_rows_and_ranks_by_router_scores():
@@ -361,7 +481,7 @@ def test_exact_omega_matches_direct_inverse_and_quadratic_error_identity():
 
     # Exact boundaries: beta=0 -> diag(H), beta=1 -> block LDL pivot.
     assert torch.allclose(utq_encode.exact_omega(chol, lower, 0.0).flatten(), h.diagonal(), rtol=1e-5, atol=1e-5)
-    assert torch.equal(utq_encode.exact_omega(chol, lower, 1.0), piv)
+    assert torch.allclose(utq_encode.exact_omega(chol, lower, 1.0), piv, rtol=1e-5, atol=0)
 
     # Independent FP64 inverse oracle and exact quadratic feedback identity err^T H err == delta^T (S S^T) delta.
     strict = lower.double().reshape(m // 16, 16, m // 16, 16).clone()
@@ -389,257 +509,3 @@ def test_exact_omega_matches_direct_inverse_and_quadratic_error_identity():
             utq_encode.exact_omega(chol, lower, bad_beta)
     with pytest.raises(ValueError, match="exact_omega"):
         utq_encode.exact_omega(torch.eye(15), torch.eye(15), 0.5)
-
-
-def test_nk_schedule_bands_and_encode_pool_provenance():
-    # Dense layer bands (cap beta=0.75, monotonic sigma).
-    assert utq_encode.nk_schedule(48, 48) == (0.75, 1.0)
-    assert utq_encode.nk_schedule(96, 48) == (0.75, 0.3)
-    assert utq_encode.nk_schedule(192, 48) == (0.75, 0.1)
-    assert utq_encode.nk_schedule(524288, 2048) == (0.75, utq_encode.SIGMA_REG)
-    # Routed MoE expert bands (cap beta=0.5 across all regimes, strong crossing damping).
-    assert utq_encode.nk_schedule(512, 512, is_moe_expert=True) == (0.5, 1.0)
-    assert utq_encode.nk_schedule(4096, 512, is_moe_expert=True) == (0.5, 0.3)
-    assert utq_encode.nk_schedule(65536, 512, is_moe_expert=True) == (0.5, utq_encode.SIGMA_REG)
-
-    for bad in ((-1, 48, False), (True, 48, False), (48, 0, False), (48, 48, 1)):
-        with pytest.raises(ValueError, match="nk_schedule"):
-            utq_encode.nk_schedule(bad[0], bad[1], is_moe_expert=bad[2])
-
-    class RecordingBackend(StreamBackend):
-        def __init__(self, seed):
-            super().__init__(seed)
-            self.gains = []
-
-        def utq_trellis_search(self, x, gain, k2, codes, values, work, *, prev=None, cut=0, affine=False):
-            self.gains.append(gain.clone())
-            return super().utq_trellis_search(x, gain, k2, codes, values, work, prev=prev, cut=cut, affine=affine)
-
-    weights, grams = _inputs(37)
-    rec_b0 = RecordingBackend(41)
-    enc_b0 = utq_encode.encode_utq_linear(weights["a"], grams["a"], 4, backend=rec_b0, beta=0.0, sigma_reg=0.3)
-    assert enc_b0.beta == 0.0 and enc_b0.sigma_reg == 0.3
-    h_b0 = utq_encode.damped_gram(grams["a"], 0.3)
-    w_hat = utq_spec.render_utq1(enc_b0.tensors["ext.trellis"], enc_b0.tensors["su"], enc_b0.tensors["sv"], 4)
-    e = (weights["a"] - w_hat).T.contiguous()
-    assert float((e * (h_b0 @ e)).sum(dtype=torch.float64)) == pytest.approx(enc_b0.proxy_error, rel=1e-5)
-
-    # Check beta=0.75 vs beta=1.0 produce different normalized search gains via exact_omega.
-    rec_b75, rec_b10 = RecordingBackend(41), RecordingBackend(41)
-    utq_encode.encode_utq_linear(weights["a"], grams["a"], 4, backend=rec_b75, beta=0.75)
-    utq_encode.encode_utq_linear(weights["a"], grams["a"], 4, backend=rec_b10, beta=1.0)
-    assert not torch.equal(rec_b75.gains[1], rec_b10.gains[1])
-
-    # Pool encoding records resolved (sigma_reg, beta) into CacheKey without colliding with legacy beta=1.0 keys.
-    encode_rows, fit_rows = torch.tensor([[1, 2, 3]]), torch.tensor([[4, 5, 6]])
-    pool = utq_encode.encode_pool(
-        weights, grams, (4,), encode_rows=encode_rows, fit_rows=fit_rows, backend=StreamBackend(43),
-        sample_counts={"a": 48, "b": 512}, moe_units=("a",), **IDENTITY,
-    )
-    key_a, enc_a = pool["a", utq_spec.format_utq_name(4)]
-    key_b, enc_b = pool["b", utq_spec.format_utq_name(4)]
-    assert (enc_a.beta, enc_a.sigma_reg) == (0.5, 1.0)
-    assert (key_a.sigma_reg, key_a.out_scales_mode) == (1.0, "refit_p2_b0.5")
-    assert (enc_b.beta, enc_b.sigma_reg) == (0.75, utq_encode.SIGMA_REG)
-    assert (key_b.sigma_reg, key_b.out_scales_mode) == (utq_encode.SIGMA_REG, "refit_p2_b0.75")
-
-    with pytest.raises(ValueError, match="sample_counts"):
-        utq_encode.encode_pool(weights, grams, (4,), encode_rows=encode_rows, fit_rows=fit_rows,
-                               backend=StreamBackend(43), sample_counts={"a": 48}, **IDENTITY)
-    with pytest.raises(ValueError, match="routed"):
-        utq_encode.encode_utq_linear(weights["a"], grams["a"], 6, backend=StreamBackend(43), routed=True, beta=0.5)
-
-    # P0-1 regression: closely spaced distinct beta values must produce distinct CacheKey serializations.
-    pool_b1 = utq_encode.encode_pool({"a": weights["a"]}, grams, (4,), encode_rows=encode_rows, fit_rows=fit_rows,
-                                     backend=StreamBackend(47), beta=0.7500001, **IDENTITY)
-    pool_b2 = utq_encode.encode_pool({"a": weights["a"]}, grams, (4,), encode_rows=encode_rows, fit_rows=fit_rows,
-                                     backend=StreamBackend(47), beta=0.7500002, **IDENTITY)
-    key_b1 = pool_b1["a", utq_spec.format_utq_name(4)][0]
-    key_b2 = pool_b2["a", utq_spec.format_utq_name(4)][0]
-    assert key_b1.out_scales_mode == "refit_p2_b0.7500001"
-    assert key_b2.out_scales_mode == "refit_p2_b0.7500002"
-    assert key_b1.text() != key_b2.text()
-
-
-class DeterministicTileBackend(StreamBackend):
-    """Stateless per-tile search backend mirroring the pure tile-wise contract of ``utq_trellis_search``."""
-
-    def __init__(self):
-        super().__init__(seed=0)
-
-    def utq_trellis_search(self, x, gain, k2, codes, values, work, *, prev=None, cut=0, affine=False):
-        t = x.shape[0]
-        for tensor, dtype in ((x, torch.float32), (gain, torch.float16), (codes, torch.int16), (values, torch.float32)):
-            assert tensor.dtype == dtype and tensor.shape == (t, 256) and tensor.is_contiguous()
-        assert work.dtype == torch.uint8 and work.ndim == 1 and work.is_contiguous()
-        assert work.numel() >= self.utq_trellis_search_workspace_bytes(t, k2)
-        assert _disjoint(x, gain, codes, values, work) and prev is None and cut == 0
-        self.calls += 1
-        self.precisions.add(torch.backends.mkldnn.matmul.fp32_precision)
-        # Derive a deterministic valid bitstream purely from each tile's own quantized summary.
-        seed_word = (x.mul(1024).round().to(torch.int64).sum(1) & 0x7FFF).to(torch.int16)
-        base = torch.arange(8 * k2, dtype=torch.int64)[None, :]
-        stream = (((seed_word.to(torch.int64)[:, None] * 1315423911 + base * 2654435761) & 0xFFFF) - 32768).to(torch.int16)
-        windows = utq_spec.utq_windows(stream[:, None, :], k2 // 2 if k2 % 2 == 0 else k2 / 2).reshape(t, 256)
-        codes.copy_(windows.to(torch.int16))
-        values.copy_(utq_spec.codeword_values(windows).float())
-
-
-def test_untied_lm_head_resident_delta_matches_qwen3_4b_exact_bytes():
-    assert utq_encode.untied_lm_head_resident_delta(2560, 151936, 6) == 292_026_112
-    assert utq_encode.untied_lm_head_resident_delta(2560, 151936, 6, has_bias=True) == 292_026_112 + 2 * 151936
-
-
-@pytest.mark.parametrize("beta", [0.0, 0.5])
-def test_encode_utq_lm_head_is_chunk_invariant_and_decodes_to_scored_operator(beta):
-    gen = torch.Generator().manual_seed(31)
-    w = torch.randn(64, 32, generator=gen)  # [vocab=64, hidden=32]
-    x = torch.randn(128, 32, generator=gen)
-    h_raw = x.T @ x / 128.0
-    p_col = torch.rand(64, generator=gen) + 0.1
-
-    enc16 = utq_encode.encode_utq_lm_head(w, h_raw, 6, col_fisher=p_col, beta=beta, col_chunk=16, max_search_tiles=4,
-                                          backend=DeterministicTileBackend())
-    enc32 = utq_encode.encode_utq_lm_head(w, h_raw, 6, col_fisher=p_col, beta=beta, col_chunk=32, max_search_tiles=8,
-                                          backend=DeterministicTileBackend())
-    enc64 = utq_encode.encode_utq_lm_head(w, h_raw, 6, col_fisher=p_col, beta=beta, col_chunk=64, max_search_tiles=16,
-                                          backend=DeterministicTileBackend())
-
-    for other in (enc32, enc64):
-        assert torch.equal(enc16.tensors["ext.trellis"], other.tensors["ext.trellis"])
-        assert torch.equal(enc16.tensors["su"], other.tensors["su"])
-        assert torch.equal(enc16.tensors["sv"], other.tensors["sv"])
-        assert enc16.scale_dtype == other.scale_dtype
-        assert enc16.proxy_error == other.proxy_error
-
-    t = enc16.tensors
-    header = {k: dict(dtype={torch.int16: "I16", torch.int32: "I32", torch.float16: "F16", torch.bfloat16: "BF16"}[v.dtype],
-                      shape=list(v.shape)) for k, v in t.items()}
-    assert utq_spec.check_utq_tensors(header, 6, enc16.scale_dtype, [64, 32]).trellis_shape == (2, 4, 96)
-    w_hat = utq_spec.render_utq1(t["ext.trellis"], t["su"], t["sv"], 6)
-    h0 = utq_encode.damped_gram(h_raw).double()
-    p_eff = (0.9 * p_col + 0.1 * p_col.mean()).double()
-    e = (w_hat - w).T.double()
-    expected_proxy = float(((e * (h0 @ e)) * p_eff[None, :]).sum().item())
-    assert enc16.proxy_error == pytest.approx(expected_proxy, rel=1e-10)
-
-
-def test_encode_utq_lm_head_dead_channels_and_fail_closed():
-    gen = torch.Generator().manual_seed(37)
-    w = torch.randn(48, 32, generator=gen)
-    w[:, 3] = 0.0  # dead input channel
-    w[5, :] = 0.0  # dead vocab row
-    x = torch.randn(96, 32, generator=gen)
-    h = x.T @ x / 96.0
-
-    enc = utq_encode.encode_utq_lm_head(w, h, 6, col_chunk=16, backend=DeterministicTileBackend())
-    assert enc.tensors["su"][3] == 0 and enc.tensors["sv"][5] == 0
-    assert (enc.tensors["su"][torch.arange(32) != 3] != 0).all()
-    assert (enc.tensors["sv"][torch.arange(48) != 5] != 0).all()
-
-    zero = utq_encode.encode_utq_lm_head(torch.zeros(32, 32), h, 6, col_chunk=16, backend=DeterministicTileBackend())
-    assert not zero.tensors["su"].any() and not zero.tensors["sv"].any() and zero.proxy_error == 0.0
-
-    silent = utq_encode.encode_utq_lm_head(w, torch.zeros(32, 32), 6, col_chunk=16, backend=DeterministicTileBackend())
-    assert silent.metric == "identity"
-
-    with pytest.raises(ValueError, match="col_chunk"):
-        utq_encode.encode_utq_lm_head(w, h, 6, col_chunk=24, backend=DeterministicTileBackend())
-    for bad_beta in (-0.1, 0.75, 1.0, 1.5):
-        with pytest.raises(ValueError, match="beta"):
-            utq_encode.encode_utq_lm_head(w, h, 6, beta=bad_beta, backend=DeterministicTileBackend())
-    with pytest.raises(ValueError, match="col_fisher"):
-        utq_encode.encode_utq_lm_head(w, h, 6, col_fisher=torch.full((48,), -1.0), backend=DeterministicTileBackend())
-
-
-def test_encode_utq_lm_head_scale_equivariant_across_weight_magnitudes():
-    """Multiplying ``weight`` by an exact power of 2 must choose the exact same trellis and scale proxy by s^2."""
-    gen = torch.Generator().manual_seed(41)
-    w = torch.randn(32, 32, generator=gen) * 0.25
-    x = torch.randn(96, 32, generator=gen)
-    h = x.T @ x / 96.0
-    p_col = torch.rand(32, generator=gen) + 0.1
-
-    enc_lo = utq_encode.encode_utq_lm_head(w, h, 6, col_fisher=p_col, col_chunk=16, backend=DeterministicTileBackend())
-    enc_hi = utq_encode.encode_utq_lm_head(
-        w * 16.0, h, 6, col_fisher=p_col, col_chunk=16, backend=DeterministicTileBackend()
-    )
-    assert torch.equal(enc_lo.tensors["ext.trellis"], enc_hi.tensors["ext.trellis"])
-    assert enc_hi.proxy_error == pytest.approx(256.0 * enc_lo.proxy_error, rel=1e-4)
-
-
-def test_encode_utq_lm_head_matches_measured_single_pass_reference():
-    """Verify single-pass axis_p(6) scales + live_rms/book_rms grid match measured build_head6_ckpt.py."""
-    import math
-
-    gen = torch.Generator().manual_seed(53)
-    w = torch.randn(48, 32, generator=gen)  # [vocab=48, hidden=32]
-    x = torch.randn(96, 32, generator=gen)
-    h = x.T @ x / 96.0
-    p_col = torch.rand(48, generator=gen) + 0.1
-    backend = DeterministicTileBackend()
-
-    enc = utq_encode.encode_utq_lm_head(w, h, 6, col_fisher=p_col, order=6, beta=0.5, col_chunk=16, backend=backend)
-
-    # Compute exact single-pass reference (build_head6_ckpt.py:98-169) on full matrix without chunking.
-    w_t = w.T.float()  # [32, 48]
-    v_ref = w_t.abs().pow(6).mean(0, keepdim=True).pow(1.0 / 6.0).clamp_min(1e-12)
-    v_ref = v_ref / v_ref.mean()
-    u_ref = (w_t / v_ref).abs().pow(6).double().mean(1, keepdim=True).pow(1.0 / 6.0).float().clamp_min(1e-12)
-    rms_ref = math.sqrt(float((w_t / u_ref / v_ref).square().double().mean().item()))
-    u_ref = u_ref * rms_ref
-    h0 = utq_encode.damped_gram(h)
-    d = h0.diagonal()
-    blk_ord = d.view(2, 16).sum(1).argsort(descending=False, stable=True)
-    inv_blk_ord = torch.argsort(blk_ord)
-    row_ix = (blk_ord[:, None] * 16 + torch.arange(16)[None, :]).reshape(-1)
-    inv_row_ix = torch.argsort(row_ix)
-    _, lower, piv = utq_encode._factors(h0[row_ix][:, row_ix])
-    piv_orig = piv.sqrt()[inv_row_ix]
-    p_eff = (0.9 * p_col + 0.1 * p_col.mean()).view(1, 48)
-    book = utq_spec.codeword_values(torch.arange(65536)).float()
-    book_rms = float(book.square().mean().sqrt().item())
-    gref = piv_orig * p_eff.sqrt()
-    sample_tiles = utq_encode.pack_tiles(w_t / u_ref / v_ref)
-    phys_tiles = utq_encode.pack_tiles(gref * u_ref * v_ref)
-    grid = torch.tensor(utq_encode.GAINS, dtype=torch.float32)[:, None, None] * (rms_ref / book_rms)
-    g_s = (phys_tiles / phys_tiles.amax(1, keepdim=True).clamp_min(1e-30)).clamp_min(1.0 / 256.0)
-    y_s, _ = utq_encode._search(
-        backend,
-        (sample_tiles[None] / grid).reshape(-1, 256),
-        g_s[None].expand(len(utq_encode.GAINS), -1, -1).reshape(-1, 256),
-        12,
-    )
-    tile_err = ((sample_tiles[None] - y_s.view(len(utq_encode.GAINS), -1, 256) * grid) * phys_tiles[None]).double().square().sum(2)
-    best_g = float(grid[tile_err.sum(1).argmin()].item())
-    u_ref = u_ref * best_g
-
-    wp = w_t[row_ix]
-    up = u_ref[row_ix]
-    phys_p = utq_encode.pack_tiles(gref[row_ix] * up * v_ref)
-    b_p = (phys_p / phys_p.amax(1, keepdim=True).clamp_min(1e-30)).clamp_min(1.0 / 256.0).view(2, 3, 256)
-    errors = torch.empty_like(wp)
-    codes_p = torch.empty((2, 3, 256), dtype=torch.int16)
-    for i in range(16, -1, -16):
-        rows = slice(i, i + 16)
-        t = wp[rows] + 0.5 * (lower[i + 16:, rows].T @ errors[i + 16:]) if i + 16 < 32 else wp[rows]
-        y_st, c_st = utq_encode._search(backend, utq_encode.pack_tiles(t / up[rows] / v_ref), b_p[i // 16], 12)
-        z_st = utq_encode.unpack_tiles(y_st, 16)
-        codes_p[i // 16] = c_st.view(3, 256)
-        errors[rows] = wp[rows] - z_st * up[rows] * v_ref
-    trellis_ref = utq_encode._pack(backend, codes_p[inv_blk_ord].reshape(-1, 256).contiguous(), 12, 32, 48)
-    assert torch.equal(enc.tensors["ext.trellis"], trellis_ref)
-
-
-def test_nk_schedule_and_the_head_feedback_cap_compose():
-    """nk_schedule gives a dense layer beta 0.75 and an expert 0.5. The chunked head refuses more than 0.5 and records the beta that it used."""
-    g = torch.Generator().manual_seed(11)
-    w, x = torch.randn(32, 32, generator=g), torch.randn(256, 32, generator=g)
-    h = x.T @ x / 256
-    dense, _ = utq_encode.nk_schedule(10_000, 32)
-    expert, sigma = utq_encode.nk_schedule(10_000, 32, is_moe_expert=True)
-    assert (dense, expert) == (0.75, 0.5)
-    with pytest.raises(ValueError, match="beta"):
-        utq_encode.encode_utq_lm_head(w, h, 6, beta=dense, backend=DeterministicTileBackend())
-    enc = utq_encode.encode_utq_lm_head(w, h, 6, beta=expert, sigma_reg=sigma, backend=DeterministicTileBackend())
-    assert (enc.beta, enc.sigma_reg) == (expert, sigma)

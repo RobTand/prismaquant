@@ -13,7 +13,7 @@ Replaces multi-LR AdamW scale fitting with exact closed-form linear solves in du
 
 Every candidate scale update preserves dead channels (``0 -> 0``), respects optional Q/K output
 scale freezing (``freeze_qk_sv``), and delegates storage balancing/casting to
-``utq_encode.store_scales`` (PQX 6.3).
+``utq_encode_fast.store_scales`` (PQX 6.3).
 """
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ import torch
 from torch import Tensor
 
 from .pact_scale_projection import TRUST_REGION
-from .utq_encode import store_scales
+from .utq_encode_fast import store_scales
 
 DEFAULT_TRUST_CLIP = math.log(TRUST_REGION[1])
 DEFAULT_DUAL_REL_GRID = tuple(10.0 ** (-2.0 + 0.25 * i) for i in range(29))
@@ -265,7 +265,7 @@ def apply_log_scale_update(
     alpha: float = 1.0,
     trust_clip: float = DEFAULT_TRUST_CLIP,
 ) -> tuple[dict[str, Tensor], dict[str, Tensor], dict[str, str]]:
-    """Apply a log-scale step ``theta`` and balance/cast every leaf via ``utq_encode.store_scales``.
+    """Apply a log-scale step ``theta`` and balance/cast every leaf via ``utq_encode_fast.store_scales``.
 
     Verified dead channels (``su0 == 0`` or ``sv0 == 0``) remain exact zero. Leaves with
     ``slices[k].freeze_sv == True`` preserve ``sv0`` verbatim before balancing.

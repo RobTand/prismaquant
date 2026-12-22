@@ -117,7 +117,8 @@ class Folder:
     def select(self, name, cells, scores, rows):
         """Merge each scale-bearing cell of ``name`` into one price row and return its row tensors.
 
-        ``b2`` is the B2 of the render with the lower measured value; a tie keeps the encoder render."""
+        ``b2`` is the B2 of the render with the lower measured value; a tie keeps the encoder render. A render that the
+        row-collapse guard flags loses to a clean one. If both are flagged, the row keeps its flag and is not priced."""
         tensors = {}
         for fmt, cell in list(cells.items()):
             record = self.records.get((name, fmt))
@@ -127,7 +128,9 @@ class Folder:
             fold_cell = cells.pop(alias, None)
             b2_raw = scores[name, fmt]
             b2_fold = scores[name, alias] if fold_cell else None
-            won = b2_fold is not None and b2_fold < b2_raw
+            guards = dict(encoder=cell.get("guard"), fold=(fold_cell or {}).get("guard"))
+            flagged = [_escaped(guards[r]) for r in ("encoder", "fold")]
+            won = b2_fold is not None and (b2_fold < b2_raw if flagged[0] == flagged[1] else flagged[0])
             renders = {"encoder": fmt} | ({f"kl_fold_{self.sigma}": alias} if fold_cell else {})
             for render, key in renders.items():  # b2_seq stays FP64 (its sum is the price); z is stored in FP32.
                 tensors[f"{name}|{fmt}|{render}|b2_seq"] = rows[name, key]["b2_seq"].cpu()
@@ -137,6 +140,8 @@ class Folder:
             measured = (None if b2_fold is None else
                         dict(total=b2_raw, irreducible=b2_fold, recoverable=b2_raw - b2_fold))
             diagnostics = record["diagnostics"]
+            if guards["encoder"]:
+                cell.update(guard=guards["fold" if won else "encoder"], guards=guards)
             cell.update(
                 b2=b2_fold if won else b2_raw, b2_raw=b2_raw, b2_fold=b2_fold, render=render, codec=record["codec"],
                 cache_key=winner["cache_key"], cache_path=chosen["cache_path"], cache_size=chosen["cache_size"],
@@ -149,6 +154,11 @@ class Folder:
                                  status=diagnostics["status"], reason=record.get("reason")),
                 health=_health(record, b2_raw, rows[name, fmt]), **self.metric.digests)
         return tensors
+
+
+def _escaped(guard):
+    """True for a verdict of the row-collapse guard with reasons. Only UTQ1 renders have a verdict."""
+    return bool(guard and guard["reasons"])
 
 
 def _health(record, b2_raw, rows):
@@ -164,15 +174,19 @@ def _health(record, b2_raw, rows):
 def allocation_from_prices(assignment, costs):
     """The export allocation of a solved assignment: a trellis cell carries the pool key of the render it priced."""
     from .utq_lane import trellis_lane
+    from .utq_names import is_utq_format_name
 
     allocation = {}
     for unit, fmt in assignment.items():
         row = costs[unit][fmt]
         allocation[unit] = dict(format=fmt)
         require(not trellis_lane(fmt) or "cache_key" in row, f"{unit}/{fmt}: a trellis price row names no pool entry")
+        require(not is_utq_format_name(fmt) or "guard" in row and not _escaped(row["guard"]),
+                f"{unit}/{fmt}: an UTQ1 leaf needs a clean row-collapse verdict to ship")
         if "cache_key" in row:
-            if "render" in row:  # A Stage 1b row prices the lower of its two measured renders.
-                measured = [v for v in (row["b2_raw"], row["b2_fold"]) if v is not None]
+            if "render" in row:  # A Stage 1b row prices the lower of its two measured renders that can ship.
+                measured = [v for r, v in (("encoder", row["b2_raw"]), ("fold", row["b2_fold"]))
+                            if v is not None and not _escaped(row.get("guards", {}).get(r))]
                 require(row["b2"] == (row["b2_raw"] if row["render"] == "encoder" else row["b2_fold"]) == min(measured),
                         f"{unit}/{fmt}: the price row does not price its measured minimum")
             allocation[unit].update(cache_key=row["cache_key"], size=row["cache_size"])

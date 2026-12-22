@@ -9,19 +9,13 @@ Verifies:
   4. T=257 failed-to-clean CTA reuse (tile 0 fails with 0x1 and 0x2 separately; tiles 1..256
      including CTA-0 reused tile 256 match clean references bit-for-bit) + sticky status + workspace bound.
   5. Zero host sync with status under torch.cuda.set_sync_debug_mode('error').
-  6. Optional (--check-moe-batch) Python host-wrapper security & strict same-device parity:
-     - Shifted-overlap rejection (R1-1), per-stream workspace isolation (R1-2)
-     - Unindexed "cuda" device normalization & concurrent-thread ref-counted TF32 isolation
-     - Explicit arm="m1_a" production default + arm="m1_c" candidate + invalid arm rejection (M2 P1-4)
-     - Invalid rate/shape/Gram rejection (R1-4) & TF32 restoration on exit/error (R1-6)
-     - Exact two-slice [32, 16] (col_chunk=16, H=I_16, beta=0.0) underflow pre-feedback parity
-       (u_init, v_init, u, scalar, sample z0, physical, g_s, concatenated main-pass b_p) +
-       full post-encode parity (R1-7 / R1-8)
-     - Exact torch.equal on ext.trellis, su, sv, scale_dtype AND exact (0-ULP ==) equality on
-       scalar, proxy_error, and wire_proxy_error for MoE lockstep batch (normal + zero + silent +
-       mixed dead) and short-final-chunk (N=208, col_chunk=64) across arms {m1_a, m1_c},
-       actorders {H_sum, nat}, and beta in {0.0, 0.5}, with per-case provenance recorded in
-       manifest["wrapper_parity_cases"] (R1-8).
+  6. Optional (--check-moe-batch) the host encoder prismaquant.utq_encode_fast on this device:
+     - per-stream workspace isolation and unindexed "cuda" normalization
+     - IEEE matmul precision in the scope and its restoration after success and failure
+     - exact (0-ULP ==) equality of trellis, scales, proxy and guard: a batch of experts (normal, zero, silent Gram,
+       dead channels) against each expert alone, and column chunks of 256 and 512 against one chunk with a short last
+       chunk, at feedback 0, 0.5 and 0.75, at 1, 1.5, 2.5 and 6 bits (the audit seeds 1, 4 and 21 of WS-3b R3 included)
+     - the packed wire: the decode of the stored planes gives the proxy and the guard that the encoder reports
 """
 from __future__ import annotations
 
@@ -29,7 +23,6 @@ import argparse
 import hashlib
 import json
 import sys
-import threading
 import time
 from pathlib import Path
 
@@ -79,10 +72,10 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = False
     dev = torch.device("cuda:0")
     import pqx_ext.encode as E
-    fn_book = getattr(E, "utq_codeword_table", None) or getattr(E, "atgq_codeword_table")
-    fn_ws = getattr(E, "utq_trellis_search_workspace_bytes", None) or getattr(E, "atgq_trellis_search_workspace_bytes")
-    fn_search = getattr(E, "utq_trellis_search", None) or getattr(E, "atgq_trellis_search")
-    fn_pack = getattr(E, "utq_pack", None) or getattr(E, "atgq_pack")
+    fn_book = E.utq_codeword_table
+    fn_ws = E.utq_trellis_search_workspace_bytes
+    fn_search = E.utq_trellis_search
+    fn_pack = E.utq_pack
 
     t0 = time.monotonic()
     manifest: dict = {
@@ -242,263 +235,84 @@ def main():
     assert no_sync_ok and int(st.item()) == 0
     manifest["integrity"]["zero_sync_with_status"] = True
 
-    # 5. Python host-wrapper security, validation, and strict same-device equality checks
+    # 5. The host encoder: one loop, whose result depends on neither the batch nor the chunk width
     if args.check_moe_batch:
-        from prismaquant import utq_encode_fast as U
+        from prismaquant import utq_encode_fast as U, utq_spec
 
-        DeviceEncoderContext = U.DeviceEncoderContext
-        balance_store_scales = U.balance_store_scales
-        encode_utq_linear_chunked = U.encode_utq_linear_chunked
-        encode_utq_linear_fast = U.encode_utq_linear_fast
-        encode_utq_moe_batch = U.encode_utq_moe_batch
-        factor_gram = U.factor_gram
-        k2_of = U.k2_of
+        ctx = U.DeviceEncoderContext("cuda")
+        assert ctx.device == torch.device("cuda", torch.cuda.current_device())
+        streams = [torch.cuda.Stream(device=dev) for _ in range(2)]
+        spaces = []
+        for stream in streams:
+            with torch.cuda.stream(stream):
+                spaces.append(ctx._workspace(16, 5).data_ptr())
+        assert spaces[0] != spaces[1], "two streams share one workspace"
 
-        parity_records: dict[str, dict] = {}
+        records: dict[str, dict] = {}
 
-        def _assert_encoded_exact(tag: str, got, ref) -> None:
-            assert got.arm == ref.arm, f"{tag}: arm mismatch {got.arm!r} != {ref.arm!r}"
-            t_eq = torch.equal(got.tensors["ext.trellis"].to(dev), ref.tensors["ext.trellis"].to(dev))
-            su_eq = torch.equal(got.tensors["su"].to(dev), ref.tensors["su"].to(dev))
-            sv_eq = torch.equal(got.tensors["sv"].to(dev), ref.tensors["sv"].to(dev))
-            assert t_eq, f"{tag}: trellis mismatch"
-            assert su_eq, f"{tag}: su mismatch"
-            assert sv_eq, f"{tag}: sv mismatch"
-            assert got.scale_dtype == ref.scale_dtype, f"{tag}: scale_dtype {got.scale_dtype} != {ref.scale_dtype}"
-            assert got.scalar == ref.scalar, f"{tag}: scalar {got.scalar!r} != {ref.scalar!r}"
-            p_diff = abs(got.proxy_error - ref.proxy_error)
-            w_diff = abs(got.wire_proxy_error - ref.wire_proxy_error)
-            assert got.proxy_error == ref.proxy_error, (
-                f"{tag}: proxy_error mismatch got={got.proxy_error!r} ref={ref.proxy_error!r} diff={p_diff!r}"
-            )
-            assert got.wire_proxy_error == ref.wire_proxy_error, (
-                f"{tag}: wire_proxy_error mismatch got={got.wire_proxy_error!r} ref={ref.wire_proxy_error!r} diff={w_diff!r}"
-            )
-            parity_records[tag] = {
-                "arm": ref.arm,
-                "scale_dtype": ref.scale_dtype,
-                "scalar": ref.scalar,
-                "proxy_ser": ref.proxy_error,
-                "proxy_cmp": got.proxy_error,
-                "proxy_abs_diff": p_diff,
-                "proxy_exact": got.proxy_error == ref.proxy_error,
-                "wire_ser": ref.wire_proxy_error,
-                "wire_cmp": got.wire_proxy_error,
-                "wire_abs_diff": w_diff,
-                "wire_exact": got.wire_proxy_error == ref.wire_proxy_error,
-                "tensors_exact": bool(t_eq and su_eq and sv_eq),
-            }
+        def same(tag: str, got, ref) -> None:
+            for name in ("ext.trellis", "su", "sv"):
+                assert torch.equal(got.tensors[name].to(dev), ref.tensors[name].to(dev)), f"{tag}: {name} differs"
+            for field in ("scale_dtype", "proxy_error", "guard", "beta", "sigma_reg", "floored_rows"):
+                assert getattr(got, field) == getattr(ref, field), f"{tag}: {field} {getattr(got, field)!r} != {getattr(ref, field)!r}"
+            records[tag] = {"proxy": ref.proxy_error, "guard": ref.guard.record(), "scale_dtype": ref.scale_dtype}
 
-        # (a) R1-1 (P0): Shifted-overlap rejection BEFORE chunking
-        ctx1 = DeviceEncoderContext(dev, max_tiles=1)
-        buf = torch.zeros((3, 256), dtype=torch.float32, device=dev)
-        buf[1, 0] = float("nan")
-        g_unit = torch.ones((2, 256), dtype=torch.float16, device=dev)
-        _assert_raises(ValueError, lambda: ctx1.search_async(buf[:2], g_unit, 5, values_out=buf[1:]),
-                       "shifted overlap x=buf[:2], values_out=buf[1:] must be rejected")
-        assert bool(torch.isnan(buf[1, 0]).item()), "shifted overlap must not touch buf before raising"
+        matmul = torch.backends.cuda.matmul
+        matmul.fp32_precision = "tf32"
+        U.factor_gram(torch.eye(32, device=dev), 32)
+        assert matmul.fp32_precision == "tf32", "precision not restored after success"
+        _assert_raises(ValueError, lambda: U.factor_gram(-torch.eye(16, device=dev), 16), "negative-diagonal Gram")
+        assert matmul.fp32_precision == "tf32", "precision not restored after failure"
+        matmul.fp32_precision = "ieee"
 
-        # (b) R1-2 (P0) & P2 device guard: Per-stream scratch isolation + unindexed "cuda" resolution
-        ctx_unindexed = DeviceEncoderContext("cuda")
-        assert ctx_unindexed.device == torch.device("cuda", torch.cuda.current_device()), (
-            f"unindexed 'cuda' resolved to {ctx_unindexed.device}"
-        )
-        ctx = DeviceEncoderContext(dev)
-        s1, s2 = torch.cuda.Stream(device=dev), torch.cuda.Stream(device=dev)
-        with torch.cuda.stream(s1):
-            w1 = ctx._ensure_work(16, 5)
-        with torch.cuda.stream(s2):
-            w2 = ctx._ensure_work(16, 5)
-        assert w1.data_ptr() != w2.data_ptr(), "concurrent streams must not share scratch workspace"
-        torch.cuda.synchronize()
-
-        # (c) M2 P1-4: Explicit arm="m1_a" production default + arm="m1_c" + invalid arm rejection
-        assert U.DEFAULT_ARM == "m1_a", f"expected DEFAULT_ARM='m1_a', got {U.DEFAULT_ARM!r}"
-        assert U._resolve_arm_params() == (0.0, "diag", 2.0 ** -14, "diag", 1)
-        assert U._resolve_arm_params("m1_c") == (0.1, "piv", 1.0 / 256.0, "full_h", 2)
-        _assert_raises(ValueError, lambda: U._resolve_arm_params("bogus_arm"), "invalid arm must fail")
-
-        # (d) R1-4 (P1): Input validation & inconsistent scale mask rejection
-        _assert_raises(ValueError, lambda: k2_of(2.0000000001), "perturbed rate must fail")
-        _assert_raises(ValueError, lambda: k2_of(True), "bool rate must fail")
-        _assert_raises(ValueError, lambda: factor_gram(torch.zeros((0, 0), device=dev)), "zero-dim Gram must fail")
-        _assert_raises(ValueError, lambda: factor_gram(-torch.eye(16, device=dev)), "negative-diag Gram must fail")
-        g_asym = torch.eye(16, device=dev)
-        g_asym[0, 1] = 1.0
-        _assert_raises(ValueError, lambda: factor_gram(g_asym), "asymmetric Gram must fail")
-        g_nan = torch.eye(16, device=dev)
-        g_nan[0, 0] = float("nan")
-        _assert_raises(ValueError, lambda: factor_gram(g_nan), "NaN Gram must fail")
-        _assert_raises(
-            ValueError,
-            lambda: balance_store_scales(
-                torch.tensor([70000.0], device=dev),
-                torch.tensor([0.0], device=dev),
-                torch.tensor([True], device=dev),
-                torch.tensor([False], device=dev),
-            ),
-            "inconsistent single-live-axis mask must fail",
-        )
-
-        # (e) R1-6 (P1) & P2 thread guard: TF32 isolation & restoration (serial + overlapping threads)
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-        gf_ok = factor_gram(torch.eye(32, device=dev))
-        assert torch.backends.cuda.matmul.allow_tf32 is True, "TF32 not restored after factor_gram"
-        _assert_raises(ValueError, lambda: factor_gram(g_asym), "invalid Gram must fail")
-        assert torch.backends.cuda.matmul.allow_tf32 is True, "TF32 not restored after exception"
-
-        a_in_ev, b_in_ev, a_out_ev = threading.Event(), threading.Event(), threading.Event()
-        thread_errs: list[BaseException] = []
-
-        def _worker_a():
-            try:
-                with U._ieee_matmul_ctx():
-                    assert torch.backends.cuda.matmul.allow_tf32 is False
-                    assert torch.backends.cudnn.allow_tf32 is False
-                    a_in_ev.set()
-                    assert b_in_ev.wait(timeout=10.0), "timeout waiting for thread B"
-                # Thread B is still inside _ieee_matmul_ctx -> TF32 MUST remain False
-                assert torch.backends.cuda.matmul.allow_tf32 is False, "TF32 leaked early while thread B active"
-                assert torch.backends.cudnn.allow_tf32 is False, "cuDNN TF32 leaked early while thread B active"
-                a_out_ev.set()
-            except BaseException as exc:
-                thread_errs.append(exc)
-                a_in_ev.set()
-                a_out_ev.set()
-
-        def _worker_b():
-            try:
-                assert a_in_ev.wait(timeout=10.0), "timeout waiting for thread A"
-                with U._ieee_matmul_ctx():
-                    assert torch.backends.cuda.matmul.allow_tf32 is False
-                    assert torch.backends.cudnn.allow_tf32 is False
-                    b_in_ev.set()
-                    assert a_out_ev.wait(timeout=10.0), "timeout waiting for thread A exit"
-                    assert torch.backends.cuda.matmul.allow_tf32 is False, "TF32 corrupted before thread B exit"
-                    assert torch.backends.cudnn.allow_tf32 is False, "cuDNN TF32 corrupted before thread B exit"
-            except BaseException as exc:
-                thread_errs.append(exc)
-                b_in_ev.set()
-
-        ta = threading.Thread(target=_worker_a)
-        tb = threading.Thread(target=_worker_b)
-        ta.start()
-        tb.start()
-        ta.join(timeout=15.0)
-        tb.join(timeout=15.0)
-        assert not thread_errs, f"concurrent TF32 guard failed: {thread_errs!r}"
-        assert torch.backends.cuda.matmul.allow_tf32 is True, "TF32 not restored after both threads exited"
-        assert torch.backends.cudnn.allow_tf32 is True, "cuDNN TF32 not restored after both threads exited"
-        torch.backends.cuda.matmul.allow_tf32 = False
-        torch.backends.cudnn.allow_tf32 = False
-
-        # (f) R1-7 / R1-8 (P1): Two-slice [32, 16] (N=32 -> 2 slices of col_chunk=16, K=16) underflow
-        #     pre-feedback exact parity + full post-encode exact parity across both arms {m1_a, m1_c}
-        w_uf = torch.empty((32, 16), dtype=torch.float32, device=dev)
-        w_uf[:, :8] = 2.0 ** -26
-        w_uf[:, 8:] = 2.0 ** -27
-        gf_uf = factor_gram(torch.eye(16, device=dev), actorder="nat")
-        w_uf_t = w_uf.T.contiguous()
-        for arm in ("m1_a", "m1_c"):
-            eff_p_damp, eff_gain_src, eff_gain_floor, _, _ = U._resolve_arm_params(arm)
-            _, p_uf = U._validate_p_out(None, 32, dev, eff_p_damp, "verify_uf")
-            st_s, st_c = ctx.alloc_status(), ctx.alloc_status()
-            pre_ser = U._prepare_pre_feedback_serial(
-                ctx, w_uf_t, gf_uf, p_uf, 5, st_s,
-                gain_src=eff_gain_src, order=6, gain_floor=eff_gain_floor, cover="none",
-            )
-            pre_chk = U._prepare_pre_feedback_chunked(
-                ctx, w_uf, gf_uf, p_uf, 5, st_c,
-                col_chunk=16, gain_src=eff_gain_src, order=6, gain_floor=eff_gain_floor, cover="none",
-            )
-            ctx.verify_status(st_s, "verify_uf_pre_serial")
-            ctx.verify_status(st_c, "verify_uf_pre_chunked")
-            assert pre_chk is not None
-            assert torch.equal(pre_chk.u_init, pre_ser.u_init), f"uf[{arm}] pre-feedback u_init mismatch"
-            assert torch.equal(pre_chk.v_init, pre_ser.v_init), f"uf[{arm}] pre-feedback v_init mismatch"
-            assert torch.equal(pre_chk.u, pre_ser.u), f"uf[{arm}] pre-feedback u mismatch"
-            assert torch.equal(pre_chk.sample, pre_ser.sample), f"uf[{arm}] pre-feedback z0 sample mismatch"
-            assert torch.equal(pre_chk.physical, pre_ser.physical), f"uf[{arm}] pre-feedback physical mismatch"
-            assert torch.equal(pre_chk.g_s, pre_ser.g_s), f"uf[{arm}] pre-feedback g_s mismatch"
-            assert pre_chk.scalar == pre_ser.scalar, f"uf[{arm}] pre-feedback scalar mismatch"
-
-            gref_uf = pre_ser.a_in * p_uf.sqrt()
-            bp_ser = U._tile_gains_slice(ctx, gref_uf, pre_ser.u_eff, pre_ser.v_eff, eff_gain_floor)
-            bp_s0 = U._tile_gains_slice(ctx, gref_uf[:, :16], pre_chk.u_eff, pre_chk.v_eff[:, :16], eff_gain_floor)
-            bp_s1 = U._tile_gains_slice(ctx, gref_uf[:, 16:], pre_chk.u_eff, pre_chk.v_eff[:, 16:], eff_gain_floor)
-            bp_chk = torch.cat([bp_s0, bp_s1], dim=1)
-            assert bp_ser.shape == (1, 2, 256) and bp_chk.shape == (1, 2, 256)
-            assert torch.equal(bp_chk, bp_ser), f"uf[{arm}] two-slice main tile gain b_p mismatch"
-
-            if arm == "m1_a":
-                # Verify omitted arm defaults to m1_a and matches explicit arm="m1_a"
-                enc_uf_def = encode_utq_linear_fast(ctx, w_uf, gf_uf, 2.5, beta=0.0)
-                enc_uf_ser = encode_utq_linear_fast(ctx, w_uf, gf_uf, 2.5, arm="m1_a", beta=0.0)
-                _assert_encoded_exact("uf32x16_default_vs_m1_a", enc_uf_def, enc_uf_ser)
-            else:
-                enc_uf_ser = encode_utq_linear_fast(ctx, w_uf, gf_uf, 2.5, arm=arm, beta=0.0)
-            enc_uf_chk = encode_utq_linear_chunked(
-                ctx, w_uf, gf_uf, 2.5, arm=arm, col_chunk=16, beta=0.0, out_device=dev,
-            )
-            _assert_encoded_exact(f"uf32x16_2slice_{arm}", enc_uf_chk, enc_uf_ser)
-        manifest["integrity"]["uf32x16_two_slice_pre_feedback_exact_pass"] = True
-
-        # (g) R1-5 & R1-8 (P1): Strict 0-ULP same-device equality for MoE batch
-        #     (normal + zero + silent + mixed dead) across arms {m1_a, m1_c}, actorders, beta
-        rng = torch.Generator(device="cpu").manual_seed(42)
+        rng = torch.Generator().manual_seed(42)
         K, N = 128, 96
         ws_list, gs_list, p_list = [], [], []
         for idx in range(6):
-            w_e = torch.randn((N, K), generator=rng, dtype=torch.float32) * 0.05
-            a_e = torch.randn((K, K), generator=rng, dtype=torch.float32)
-            g_e = (a_e @ a_e.T) / K
-            g_e = 0.5 * (g_e + g_e.T)
-            p_e = torch.rand(N, generator=rng, dtype=torch.float32) + 0.1
-            if idx == 3:
-                w_e.zero_()                        # all-zero expert
-            elif idx == 4:
-                g_e.zero_()                        # silent-Gram expert with live weights
-            elif idx == 5:
-                w_e[:, 0:4] = 0.0                  # dead input rows
-                w_e[10:14, :] = 0.0                # dead output columns
+            w_e = torch.randn((N, K), generator=rng) * 0.05
+            a_e = torch.randn((K, K), generator=rng)
             ws_list.append(w_e)
-            gs_list.append(g_e)
-            p_list.append(p_e)
+            gs_list.append(a_e @ a_e.T / K)
+            p_list.append(torch.rand(N, generator=rng) + 0.1)
+        ws_list[3].zero_()                                   # an expert of zero weights
+        gs_list[4].zero_()                                   # an expert without activation energy
+        ws_list[5][:, 0:4], ws_list[5][10:14] = 0.0, 0.0     # dead input and output channels
+        for max_beta in (0.0, 1.0):
+            factors = [U.factor_gram(g.to(dev), 256 * (i + 1), is_moe_expert=True, max_beta=max_beta) for i, g in enumerate(gs_list)]
+            for rate in (1, 1.5, 2.5, 6):
+                batch = U.encode_utq_batch(ctx, ws_list, factors, rate, p_outs=p_list)
+                for e, got in enumerate(batch):
+                    same(f"moe_b{factors[e].beta}_r{rate}_e{e}", got, U.encode_utq_linear(ctx, ws_list[e], factors[e], rate, p_out=p_list[e]))
+                assert batch[3].proxy_error == 0.0 and not batch[3].tensors["su"].any() and not batch[3].tensors["sv"].any()
+                assert not batch[5].tensors["su"][:4].any() and not batch[5].tensors["sv"][10:14].any()
 
-        for arm in ("m1_a", "m1_c"):
-            for actorder in ("H_sum", "nat"):
-                for beta in (0.0, 0.5):
-                    batched = encode_utq_moe_batch(
-                        ctx, ws_list, gs_list, 2.5, arm=arm, p_outs=p_list, beta=beta, actorder=actorder,
-                    )
-                    for e in range(len(ws_list)):
-                        gf = factor_gram(gs_list[e].to(dev), actorder=actorder)
-                        ser = encode_utq_linear_fast(ctx, ws_list[e], gf, 2.5, arm=arm, p_out=p_list[e], beta=beta)
-                        _assert_encoded_exact(f"moe_{arm}_{actorder}_b{beta}_e{e}", batched[e], ser)
-                    assert batched[3].proxy_error == 0.0 and batched[3].wire_proxy_error == 0.0
-                    assert batched[3].scale_dtype == "fp16"
-                    assert bool((batched[3].tensors["su"] == 0).all().item()) and bool((batched[3].tensors["sv"] == 0).all().item())
-                    assert bool((batched[5].tensors["su"][:4] == 0).all().item()) and bool((batched[5].tensors["sv"][10:14] == 0).all().item())
+        for n, k, rate, seed in ((848, 128, 3, 1), (848, 64, 3, 4), (528, 16, 2.5, 21), (848, 128, 1, 7)):
+            w_h = torch.randn((n, k), generator=torch.Generator().manual_seed(seed)) * 0.05
+            w_h[:, 0:2], w_h[n - 10:n - 7] = 0.0, 0.0
+            p_h = torch.rand(n, generator=rng) + 0.1
+            gram = gs_list[0][:k, :k].to(dev)
+            for max_beta in (0.0, 0.5, 1.0):
+                factor = U.factor_gram(gram, 16 * k, max_beta=max_beta)
+                whole = U.encode_utq_linear(ctx, w_h, factor, rate, p_out=p_h)
+                for chunk in (256, 512):
+                    same(f"chunk{chunk}_{n}x{k}_r{rate}_b{factor.beta}",
+                         U.encode_utq_linear(ctx, w_h, factor, rate, p_out=p_h, col_chunk=chunk, out_device="cpu"), whole)
+                t = whole.tensors
+                w_hat = utq_spec.render_utq1(t["ext.trellis"], t["su"], t["sv"], rate)
+                price = (0.9 * p_h + 0.1 * p_h.mean()).to(dev).double()[:, None]
+                d = (w_hat - w_h.to(dev)).double()
+                proxy = float((price * d * (d @ factor.h.double())).sum())
+                assert abs(proxy - whole.proxy_error) <= 1e-5 * proxy, f"wire proxy {proxy} != {whole.proxy_error}"
+                guard = U.guard_render(w_h.to(dev), w_hat, rate)
+                assert guard.reasons == whole.guard.reasons and abs(guard.rel_frob - whole.guard.rel_frob) <= 1e-12 * guard.rel_frob
 
-        # (h) R1-8 (P1): Short-final-chunk column-chunked streaming head exact parity
-        #     (N=208, K=128, col_chunk=64 -> 64+64+64+16) across arms {m1_a, m1_c} & both actorders
-        w_head = torch.randn((208, 128), generator=rng, dtype=torch.float32) * 0.05
-        w_head[:, 0:2] = 0.0
-        w_head[192:195, :] = 0.0
-        p_head = torch.rand(208, generator=rng, dtype=torch.float32) + 0.1
-        for arm in ("m1_a", "m1_c"):
-            for actorder in ("H_sum", "nat"):
-                gf_h = factor_gram(gs_list[0].to(dev), actorder=actorder)
-                ser_h = encode_utq_linear_fast(ctx, w_head, gf_h, 3.0, arm=arm, p_out=p_head, beta=0.5)
-                chk_h = encode_utq_linear_chunked(
-                    ctx, w_head, gf_h, 3.0, arm=arm, col_chunk=64, p_out=p_head, beta=0.5, out_device="cpu",
-                )
-                _assert_encoded_exact(f"chunked208_{arm}_{actorder}", chk_h, ser_h)
+        w_uf = torch.full((32, 16), 2.0 ** -26)              # a sixth power below the FP32 range
+        w_uf[:, 8:] = 2.0 ** -27
+        uf = U.encode_utq_linear(ctx, w_uf, U.factor_gram(torch.eye(16, device=dev), 512), 2.5)
+        assert uf.tensors["su"].all() and uf.tensors["sv"].all() and not uf.guard.escape, uf.guard
 
-        manifest["wrapper_parity_cases"] = parity_records
-        manifest["integrity"]["wrapper_proxy_exact_zero_ulp_pass"] = True
-        manifest["integrity"]["wrapper_security_and_exact_parity_pass"] = True
+        manifest["encoder_cases"] = records
+        manifest["integrity"]["encoder_batch_and_chunk_exact"] = len(records)
 
     # 6. Compare against reference manifest if provided
     mismatches = []

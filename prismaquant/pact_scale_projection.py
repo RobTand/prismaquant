@@ -274,7 +274,7 @@ def _row_refit(w, wb, hess, rows, dtype):
 
 def stored_fold(su, sv, fold):
     """The stored scales of a fold: ``su * in_scale`` and ``sv * out_scale`` balanced and cast by the PQX 6.3 rule."""
-    from .utq_encode import store_scales
+    from .utq_encode_fast import store_scales
 
     return store_scales(su.double() * fold.in_scale, sv.double() * fold.out_scale, su != 0, sv != 0)
 

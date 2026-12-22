@@ -179,13 +179,39 @@ def test_a_losing_or_tied_fold_keeps_the_encoder_key(tmp_path, fold_b2):
     rows = B2Rows(S, P)
     measure_b2(torch.zeros(S, T, dtype=torch.long), {}, renders, {"p": [FMT, ALIAS]}, {}, P, windows=_windows(weight),
                sequence_rows=rows)
-    cells = {FMT: dict(cache_path=key.path, cache_size=1, b2=1.0), ALIAS: dict(cache_path="x", cache_size=2, b2=fold_b2)}
+    cells = {FMT: dict(cache_path=key.path, cache_size=1, b2=1.0, guard=CLEAN),
+             ALIAS: dict(cache_path="x", cache_size=2, b2=fold_b2, guard=CLEAN)}
     folder.select("p", cells, {("p", FMT): 1.0, ("p", ALIAS): fold_b2}, rows.result())
     row = cells[FMT]
     assert row["render"] == "encoder" and row["b2"] == 1.0 and row["cache_key"] == asdict(key)
     assert allocation_from_prices({"p": FMT}, {"p": cells})["p"]["cache_key"] == asdict(key)
     with pytest.raises(ValueError, match="measured minimum"):  # A row that prices the higher render is refused.
         allocation_from_prices({"p": FMT}, {"p": {FMT: dict(row, b2=fold_b2 + 1)}})
+
+
+CLEAN, FLAGGED = (dict(rel_frob=0.1, max_row_rel_frob=1.0, reasons=r) for r in ([], ["rel_frob"]))
+
+
+@pytest.mark.parametrize("raw,fold,fold_b2,ships", [
+    (CLEAN, CLEAN, 0.5, "kl_fold_full"), (FLAGGED, CLEAN, 2.0, "kl_fold_full"), (CLEAN, FLAGGED, 0.5, "encoder"),
+    (FLAGGED, FLAGGED, 0.5, None)])
+def test_a_row_collapse_verdict_decides_before_the_measured_price(tmp_path, raw, fold, fold_b2, ships):
+    """WS-10b: B2 does not see a collapsed row. A flagged render loses to a clean one; two flagged renders cannot ship."""
+    key, tensors, weight, w_hat, folder, renders, *_ = _chain(tmp_path)
+    rows = B2Rows(S, P)
+    measure_b2(torch.zeros(S, T, dtype=torch.long), {}, renders, {"p": [FMT, ALIAS]}, {}, P, windows=_windows(weight),
+               sequence_rows=rows)
+    cells = {FMT: dict(cache_path=key.path, cache_size=1, b2=1.0, guard=raw),
+             ALIAS: dict(cache_path="x", cache_size=2, b2=fold_b2, guard=fold)}
+    folder.select("p", cells, {("p", FMT): 1.0, ("p", ALIAS): fold_b2}, rows.result())
+    row = cells[FMT]
+    if ships is None:
+        assert row["guard"]["reasons"]
+        with pytest.raises(ValueError, match="row-collapse verdict"):
+            allocation_from_prices({"p": FMT}, {"p": cells})
+        return
+    assert row["render"] == ships and row["b2"] == (1.0 if ships == "encoder" else fold_b2) and row["guard"] == CLEAN
+    assert allocation_from_prices({"p": FMT}, {"p": cells})["p"]["cache_key"] == row["cache_key"]
 
 
 def test_an_entry_of_another_draw_and_a_keyless_trellis_row_are_refused(tmp_path):
@@ -195,7 +221,9 @@ def test_an_entry_of_another_draw_and_a_keyless_trellis_row_are_refused(tmp_path
     with pytest.raises(ValueError, match="not of the encoder draw"):
         folder("p", FMT, weight, key, tensors, w_hat)
     with pytest.raises(ValueError, match="names no pool entry"):
-        allocation_from_prices({"p": FMT}, {"p": {FMT: dict(b2=1.0)}})
+        allocation_from_prices({"p": FMT}, {"p": {FMT: dict(b2=1.0, guard=CLEAN)}})
+    with pytest.raises(ValueError, match="row-collapse verdict"):
+        allocation_from_prices({"p": FMT}, {"p": {FMT: dict(b2=1.0, cache_key=asdict(key), cache_size=1)}})
     assert allocation_from_prices({"p": "BF16"}, {"p": {"BF16": dict(b2=0.0)}}) == {"p": dict(format="BF16")}
 
 

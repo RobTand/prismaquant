@@ -228,6 +228,37 @@ def test_pqx_prices_accept_per_block_menus_that_share_each_contract(tmp_path):
         run(tmp_path / "mixed", SOURCE_DTYPE_DELTA)
 
 
+def test_pqx_prices_drop_a_collapsed_utq1_cell_and_refuse_an_unjudged_one(tmp_path):
+    """WS-10b: a flagged cell leaves the menu of its unit with its evidence; the unit keeps its clean rate or its native format."""
+    from prismaquant.digests import DIRECT_ASCII_STRICT as codec
+    from prismaquant.pact_campaign_io import read_pin, write
+    from prismaquant.pact_campaign_prices import assemble_exl3_prices
+    from prismaquant.pact_campaign_probe import FP32_DELTA, SOURCE_DTYPE_DELTA
+
+    clean, flagged = (dict(rel_frob=0.6, max_row_rel_frob=3.0, reasons=r) for r in ([], ["rel_frob"]))
+    protocol = dict(total_seqs=2, k_probes=4, seed_base=7, seq_len=8, token_scope="all", probe_distribution="rademacher",
+                    temperature=1.0, components=["W", "A", "WA"])
+    units = {"a": dict(structure="dense", in_features=128, out_features=128)}
+
+    def run(name, menu):
+        root = tmp_path / name
+        root.mkdir()
+        doc = dict(protocol, per_unit={"a": menu}, weight_delta_contracts={f: SOURCE_DTYPE_DELTA if f == "BF16" else FP32_DELTA for f in menu})
+        prices = read_pin(root, assemble_exl3_prices(dict(units=units, sensitivity=[write(root, "s.json", codec.encoded(doc))],
+                                                          compat_profile="extended"), root, root))
+        schedule = read_pin(root, prices["schedule"])
+        return {f for menu in schedule["blocks"] for o in menu for f in o["assignment"].values()}, schedule.get("row_collapse_escapes")
+
+    menu = {A2: dict(b2=1.0, guard=flagged), A4: dict(b2=0.5, guard=clean), "BF16": dict(b2=0.0)}
+    assert run("clean", menu | {A2: dict(b2=1.0, guard=clean)}) == ({A2, A4, "BF16"}, None)
+    assert run("one", menu) == ({A4, "BF16"}, {"a": {A2: flagged}})
+    assert run("native", {A2: menu[A2], "BF16": menu["BF16"]}) == ({"BF16"}, {"a": {A2: flagged}})
+    with pytest.raises(ValueError, match="without its row-collapse verdict"):
+        run("unjudged", menu | {A2: dict(b2=1.0)})
+    with pytest.raises(ValueError, match="every UTQ1 rate escapes"):
+        run("none", {A2: menu[A2]})
+
+
 def test_one_probe_keeps_its_probe_axis():
     """P1-07: a single probe is a [S, 1] row, not a scalar."""
     weight, renders, xs, gs, windows = _case(31, probes=1, skip=())
