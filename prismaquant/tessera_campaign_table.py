@@ -14,7 +14,7 @@ from pathlib import Path
 from . import joint_quanta_rs
 from .digests import (
     DIRECT_ASCII_STRICT, DIRECT_ASCII_SPACED_LAX_DEFAULT_STR, DIRECT_UTF8_INDENT2_STRICT,
-    bytes_sha256digest, text_sha256hex,
+    text_sha256hex,
 )
 from .cost_stage_checkpoint import merge_identity_migrations
 from .schemas import strict_json_loads
@@ -1159,31 +1159,6 @@ def campaign_cost_payload(
     return payload
 
 
-def _keystream(seed: int, label: str):
-    """A stable, dependency-free stream of uniforms in [0, 1).
-
-    SHA-256 in counter mode rather than :mod:`random`, because the draw is
-    stamped into a checkpoint identity: a sample that changed when CPython
-    changed its sampler would silently re-key every journal it appears in.
-    """
-    counter = 0
-    while True:
-        digest = bytes_sha256digest(f"{int(seed)}:{label}:{counter}".encode("utf-8"))
-        for offset in range(0, 32, 8):
-            yield int.from_bytes(digest[offset:offset + 8], "big") / float(1 << 64)
-        counter += 1
-
-
-def _permute(names: "Sequence[str]", stream) -> list[str]:
-    """Fisher-Yates over ``names`` from ``stream``."""
-    order = list(names)
-    for index in range(len(order) - 1, 0, -1):
-        pick = int(next(stream) * (index + 1))
-        pick = min(pick, index)
-        order[index], order[pick] = order[pick], order[index]
-    return order
-
-
 def draw_stack_sample(weights: "Mapping[str, float]", n: int, *,
                       seed: int, stack: str) -> dict:
     """A fixed-size PPS draw over one stack's experts, with exact ``pi``.
@@ -1224,25 +1199,31 @@ def draw_stack_sample(weights: "Mapping[str, float]", n: int, *,
     ``random_draws`` and ``method``.
     """
     native = joint_quanta_rs.joint_quanta_engine()
-    if native is not None and not native.exact_draw_inputs(weights, n, seed, stack):
-        native = None
+    weights = dict(weights.items())  # Validate and price the same snapshot, including for custom mappings.
+    if (type(n) is not int or type(seed) is not int or type(stack) is not str
+            or any(type(k) is not str or (type(v) is not float and type(v) is not int)
+                   for k, v in weights.items())):
+        raise RuntimeError("PPS draw declined: expected string names, numeric weights and integer count and seed")
     names = sorted(weights)
     if not names:
         raise RuntimeError(f"stack {stack}: no unit to sample")
-    sizes = {name: float(weights[name]) for name in names}
+    try:
+        sizes = {name: float(weights[name]) for name in names}
+    except OverflowError as exc:
+        raise RuntimeError(f"stack {stack}: size weights must be finite") from exc
     if any(not math.isfinite(value) for value in sizes.values()):
         raise RuntimeError(f"stack {stack}: size weights must be finite")
     if any(value < 0.0 for value in sizes.values()):
         raise RuntimeError(f"stack {stack}: a size weight is negative")
     digest = text_sha256hex("|".join(f"{name}={sizes[name]!r}" for name in names))
-    want = int(n)
+    want = n
     if want < 1:
         raise RuntimeError(f"stack {stack}: --stack-sample must be at least 1")
 
     frame = [name for name in names if sizes[name] > 0.0]
     zero = [name for name in names if sizes[name] <= 0.0]
-    common = {"size": sizes, "size_sha256": digest, "seed": int(seed),
-              "stack": str(stack), "frame_size": len(frame),
+    common = {"size": sizes, "size_sha256": digest, "seed": seed,
+              "stack": stack, "frame_size": len(frame),
               "zero_size": zero}
     if want >= len(frame):
         return {**common, "units": list(frame), "method": "census",
@@ -1251,74 +1232,12 @@ def draw_stack_sample(weights: "Mapping[str, float]", n: int, *,
                 "certainty": list(frame), "permutation": list(frame),
                 "start": None, "random_draws": 0}
 
-    drawn = None if native is None else native.draw([sizes[name] for name in names], want, seed, stack)
-    if drawn is not None:
-        pi, certain, order, start, random_draws, units = drawn
-        return {**common, "units": [names[i] for i in units],
-                "method": "randomized_systematic_pps_with_take_all_v1",
-                "inclusion_probability": dict(zip(names, pi)),
-                "certainty": [names[i] for i in certain], "permutation": [names[i] for i in order],
-                "start": start, "random_draws": random_draws}
-    certainty: list[str] = []
-    rest = list(frame)
-    remaining = want
-    while rest and remaining > 0:
-        total = sum(sizes[name] for name in rest)
-        over = [name for name in rest if remaining * sizes[name] / total >= 1.0]
-        if not over:
-            break
-        certainty.extend(over)
-        rest = [name for name in rest if name not in set(over)]
-        remaining -= len(over)
-    certainty.sort()
-
-    # A single random draw has no variance estimate. Stamping 0.0 for it would
-    # read downstream as "measured exactly", so it refuses here instead --
-    # before any GPU second is spent on a sample nothing can put an error bar
-    # on. Either take one more expert, or take the stack whole.
-    if remaining == 1:
-        raise RuntimeError(
-            f"stack {stack}: --stack-sample {want} leaves exactly one "
-            f"randomly drawn expert after {len(certainty)} certainty unit(s); "
-            "a one-draw sample admits no variance estimate. Use "
-            f"--stack-sample {want + 1} or price the stack whole.")
-
-    pi = {name: 0.0 for name in names}
-    pi.update({name: 1.0 for name in certainty})
-    drawn = list(certainty)
-    stream = _keystream(seed, f"pps:{stack}")
-    permutation = _permute(rest, stream) if rest else []
-    start = None
-    if remaining > 0 and rest:
-        total = sum(sizes[name] for name in rest)
-        pi.update({name: remaining * sizes[name] / total for name in rest})
-        start = next(stream)
-        cumulative = 0.0
-        ladder = []
-        for name in permutation:
-            cumulative += pi[name]
-            ladder.append((cumulative, name))
-        # Renormalise the last edge so float drift cannot drop the final draw.
-        ladder[-1] = (float(remaining), ladder[-1][1])
-        step = 0
-        for edge, name in ladder:
-            while step < remaining and start + step < edge:
-                drawn.append(name)
-                step += 1
-    total_pi = sum(pi.values())
-    if abs(total_pi - want) > 1e-9:
-        raise RuntimeError(
-            f"stack {stack}: inclusion probabilities sum to {total_pi!r}, not "
-            f"{want}; the estimator built on them would be biased")
-    if len(set(drawn)) != want:
-        raise RuntimeError(
-            f"stack {stack}: the systematic pass drew {len(set(drawn))} "
-            f"distinct units, not {want}")
-    return {**common, "units": sorted(drawn),
+    pi, certain, order, start, random_draws, units = native.draw(list(sizes.values()), want, seed, stack)
+    return {**common, "units": [names[i] for i in units],
             "method": "randomized_systematic_pps_with_take_all_v1",
-            "inclusion_probability": {name: float(pi[name]) for name in names},
-            "certainty": certainty, "permutation": permutation,
-            "start": start, "random_draws": int(remaining)}
+            "inclusion_probability": dict(zip(names, pi)),
+            "certainty": [names[i] for i in certain], "permutation": [names[i] for i in order],
+            "start": start, "random_draws": random_draws}
 
 
 #: The design a ``counts``-sized draw declares, so a reader of ``units.json``

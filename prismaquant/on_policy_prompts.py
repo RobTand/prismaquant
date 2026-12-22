@@ -10,6 +10,7 @@ so a manifest binds the exact bank it was sampled from.
 from __future__ import annotations
 
 from itertools import product
+import json
 import re
 
 from .digests import DIRECT_ASCII_STRICT as codec
@@ -131,10 +132,12 @@ _TEMPLATE_KWARGS = {"reasoning": {"enable_thinking": True}}
 
 
 def _tool_schema(name, description, parameters):
-    return {"type": "function", "function": {
+    """One tool in the key order of the manifest that records it (``codec`` sorts keys at every level), so a
+    chat template that serializes tools in input order renders the same tokens from the bank and from a manifest."""
+    return json.loads(codec.text({"type": "function", "function": {
         "name": name, "description": description,
         "parameters": {"type": "object", "properties": {k: {"type": v} for k, v in parameters.items()},
-                       "required": sorted(parameters)}}}
+                       "required": sorted(parameters)}}}))
 
 
 def prompt_bank(split: str) -> list[dict]:

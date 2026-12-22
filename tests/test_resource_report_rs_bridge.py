@@ -84,14 +84,14 @@ def test_a_reply_of_the_wrong_kind_shape_or_type_raises(tmp_path, monkeypatch, m
         bridge.decide(mode, b"{}")
 
 
-def test_a_crashing_engine_raises_and_a_valid_defer_falls_back_to_python(tmp_path, monkeypatch):
+def test_a_crashing_engine_and_a_valid_defer_both_refuse(tmp_path, monkeypatch):
     stub(tmp_path, monkeypatch, DEFER, code=3)
     with pytest.raises(RuntimeError, match="exited 3"):
         bridge.decide("read", b"{}")
     stub(tmp_path, monkeypatch, DEFER)
-    python = consumer.consume_full_engine_resource_report(reference(tmp_path), root=tmp_path)
-    monkeypatch.setattr(bridge, "_rr_engine", lambda: None)  # the Python reference
-    assert python == consumer.consume_full_engine_resource_report(reference(tmp_path), root=tmp_path)
+    for call in (consumer.read_full_engine_resource_report, consumer.consume_full_engine_resource_report):
+        with pytest.raises(bridge.ReportDeclined, match="stub"):
+            call(reference(tmp_path), root=tmp_path)
 
 
 def test_a_verdict_must_have_the_terms_the_report_type_has(tmp_path, monkeypatch):
@@ -103,7 +103,7 @@ def test_a_verdict_must_have_the_terms_the_report_type_has(tmp_path, monkeypatch
         consumer.consume_full_engine_resource_report(reference(tmp_path), root=tmp_path)
 
 
-def test_an_expected_identity_that_json_cannot_carry_exactly_stays_with_python(tmp_path, monkeypatch):
+def test_an_expected_identity_that_json_cannot_carry_exactly_refuses(tmp_path, monkeypatch):
     stub(tmp_path, monkeypatch, {"outcome": "refusal", "message": "STUB"})
     cycle = {}
     cycle["self"] = cycle
@@ -111,14 +111,14 @@ def test_an_expected_identity_that_json_cannot_carry_exactly_stays_with_python(t
     for _ in range(5000):
         current["k"] = current = {}
     for value in ({"d": chr(0xD83D)}, {"cycle": cycle}, {"deep": deep}, {"t": (0,)}, {"f": float("nan")}, {1: 0}):
-        assert bridge._expected_line(value) is None
-        assert consumer.consume_full_engine_resource_report(reference(tmp_path), root=tmp_path, expected_run_identity=value)
+        with pytest.raises(consumer.RuntimePriceError, match="expected_run_identity"):
+            consumer.consume_full_engine_resource_report(reference(tmp_path), root=tmp_path, expected_run_identity=value)
     assert bridge._expected_line({"device_id": [0, {"k": None}], "u": "é"}) is not None
     with pytest.raises(consumer.RuntimePriceError, match="STUB"):
         consumer.consume_full_engine_resource_report(reference(tmp_path), root=tmp_path, expected_run_identity={"device_id": 0})
 
 
-def test_a_pin_without_a_path_raises_even_for_an_identity_python_keeps(tmp_path, monkeypatch):
+def test_a_pin_without_a_path_raises_before_identity_validation(tmp_path, monkeypatch):
     monkeypatch.delenv(bridge.ENV, raising=False)
     monkeypatch.setenv(bridge.PIN_ENV, "0" * 64)
     with pytest.raises(rust_engines.RustEnvError, match=bridge.PIN_ENV):
@@ -265,4 +265,5 @@ def test_a_reply_string_with_an_escaped_lone_surrogate_raises(tmp_path, monkeypa
 
 def test_an_escaped_surrogate_pair_is_one_character_and_is_accepted(tmp_path, monkeypatch):
     stub(tmp_path, monkeypatch, '{"outcome": "defer", "why": "' + ESCAPE + 'd83d' + ESCAPE + 'de00"}')
-    assert bridge.decide("read", b"{}") is None
+    with pytest.raises(bridge.ReportDeclined, match="😀"):
+        bridge.decide("read", b"{}")

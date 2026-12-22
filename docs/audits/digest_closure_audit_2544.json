@@ -16,13 +16,13 @@
     "prismaquant/digests.py",
     "prismaquant/tensor_digests.py"
   ],
-  "duplication_baseline_sha256": "0f6e80ca666c729419b699d799cd191c83346cbfb13ebf39c38d2caf901fe40a",
+  "duplication_baseline_sha256": "74b6258bda5ae0c953566b799517ffdcace2c4339c0b63395cca0094a5433df5",
   "summary": {
     "historical_baseline_ceiling_scopes": 199,
-    "final_live_primitive_digest_scopes": 38,
-    "final_live_primitive_digest_calls": 42,
-    "final_live_retained_files": 18,
-    "scopes_eliminated_from_baseline": 161,
+    "final_live_primitive_digest_scopes": 37,
+    "final_live_primitive_digest_calls": 40,
+    "final_live_retained_files": 17,
+    "scopes_eliminated_from_baseline": 162,
     "supplemental_json_dump_sort_keys_calls": 0,
     "unresolved_eligible_scopes": 0,
     "by_category": {
@@ -32,9 +32,9 @@
         "calls": 29
       },
       "guarded_or_tensor_2542": {
-        "files": 5,
-        "scopes": 8,
-        "calls": 10
+        "files": 4,
+        "scopes": 7,
+        "calls": 8
       },
       "deprecated_gguf_2541": {
         "files": 1,
@@ -291,16 +291,6 @@
       "issue": "#2542",
       "reason": "Chunked FP32 tensor value stream identity explicitly retained under #2638.",
       "verification_ref": "tests/test_tensor_digest_retention_2638.py"
-    },
-    {
-      "scope": "hashlib:prismaquant/shipcard.py::_verify_open_safetensors_fd",
-      "family": "hashlib",
-      "file": "prismaquant/shipcard.py",
-      "call_count": 2,
-      "category": "guarded_or_tensor_2542",
-      "issue": "#2542",
-      "reason": "Stat-fenced open file-descriptor safetensors verification explicitly retained under #2635.",
-      "verification_ref": "tests/test_shipcard_digest_routing_2635.py"
     },
     {
       "scope": "sorted-json:prismaquant/stage_b_pass_profile.py::PassProfileSession.__exit__",

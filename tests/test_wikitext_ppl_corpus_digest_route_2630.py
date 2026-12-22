@@ -169,7 +169,7 @@ def test_gold_producer_identity_tracks_tool_and_tessera_pin(monkeypatch):
     tool = "tools/measure_vllm_wikitext_ppl.py"
     assert live.pop(tool)["sha256"] != base.pop(tool)["sha256"]
     pin = "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json"
-    base[pin] = {"bytes": 5689, "sha256": "818d86bd1c080c3fbab5f05b9933c8cdd9040dbc98eff4236595eeaa8f130cb8"}
+    base[pin] = {"bytes": 6056, "sha256": "3afb133524bad46aacb8e2ec7e73490f52611ec317e534c903d0c4bac03cd4ff"}
     fp = "tools/serve_fingerprint.py"
     base[fp] = {"bytes": 156834, "sha256": "ae8aacfd84744a980c6fbfa7bdbfeef049c77d071a477b75f0985f00ca363aaa"}
     assert live == base

@@ -15,6 +15,7 @@ load("//tools/bazel:test_inputs.bzl", "TEST_INPUTS")
 _TEST_DATA = [
     "//:pytest.ini",
     "//:tools/ci/gate_budget.json",
+    "//tools/bazel:tessera_wire_rs_bin",
 ]
 _TEST_DEPS = [
     "//tools/bazel:runner",

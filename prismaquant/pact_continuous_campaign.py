@@ -3,18 +3,18 @@ from __future__ import annotations
 
 from dataclasses import replace
 from fractions import Fraction
-from functools import lru_cache
+from functools import lru_cache, partial
 from itertools import groupby
 from math import fsum, isclose
 
-from .activation_operators import e2m1_multiclass_supported, requires_input_global_scale
-from .commingling_receipt import expert_role_indices
-from .pact_campaign_roles import dense_source_slices, format_lane
-from .pact_continuous_surface import B2Curve, Choice, WireCatalog, plan_ondemand_wire_targets, water_fill
+from .activation_operators import candidate_scale_group_k, e2m1_multiclass_supported, family_default_scale_group_k, requires_input_global_scale, routed_scale_class
+from .commingling_receipt import ScaleRung, expert_role_indices
+from .pact_campaign_roles import dense_source_slices, format_lane, routed_class_limit
+from .pact_continuous_surface import B2Curve, Choice, WireCatalog, plan_ondemand_wire_targets, water_fill, wire_target
 from .pact_frontier_acquisition import propose
 from .pact_release_schedule import measured_class_count, share_releases as share_releases
 from .pact_expert_classes import RoutedStorage, prepare_expert_partition
-from .pact_v2_mixed_domain import _dense_window_bytes, _scheme
+from .pact_v2_mixed_domain import _dense_window_bytes, _scale, _scheme
 
 
 def captured_rates(table, scope, op, platform, image, phase_sizes):
@@ -47,6 +47,15 @@ def uniform_geometry_rates(op, info, platform, degree, rank, rates):
     return {q for q in rates if all(tessera_shape_legal(op.family, q, shape, structure="dense")[0] for shape in shapes)}
 
 
+def _dense_cohort_key(op, q, scale_group_k=None, *, siblings=True):
+    """Compatibility key for sibling rates in one fused dense module (FP8 run-pair + C8 scale plane)."""
+    pair = None
+    if siblings and op.family == "TESSERA_E4M3_K1":
+        lo, rem = divmod(q, 256)
+        pair = lo, lo + bool(rem)
+    return pair, _scale(op.family, op.rung(q, scale_group_k)) is None
+
+
 def _operator_menu(module, op, info, curves, storage, max_classes, resident_anchors, affine):
     common = sorted(set.intersection(*(set(c.rates) for c in curves)))
     if len({_scheme(op.family,q,op.structure,op.activation_contract) for c in curves for q in c.rates}) != 1:
@@ -62,16 +71,23 @@ def _operator_menu(module, op, info, curves, storage, max_classes, resident_anch
         slices = dense_source_slices(info)
         physical = replace(op, role_rows=tuple(n for group in slices for n in group))
         owners = [i for i, group in enumerate(slices) for _ in group]
+        groups = [dict(c.scale_groups) for c in curves]
         def size(qs):
-            return _dense_window_bytes(physical, [qs[i] for i in owners])
+            return _dense_window_bytes(physical, [op.rung(qs[i], groups[i].get(qs[i])) for i in owners])
     lut = routed and storage.uses_tables
     for q, size_measured in resident_anchors.items():
         if not lut and size([q]*len(curves)) != size_measured:
             raise ValueError(f"{module} R{q}: resident formula differs from Stage 2 census")
     def option(qs, ms=None):
-        return Choice({c.unit:op.candidate(q) for c,q in zip(curves,qs,strict=True)},
+        return Choice({c.unit:c.format_at(q) for c,q in zip(curves,qs,strict=True)},
                       fsum(c.prediction(q) for c,q in zip(curves,qs,strict=True)), size(qs), ms)
-    uniform = [option([q]*len(curves), affine[q]["latency_ms"] if q in affine else None) for q in common]
+    def latency(q):
+        if q in affine:
+            default = family_default_scale_group_k(op.family)
+            k = affine[q]["cell"].get("scale_group_k", default)
+            if all((dict(c.scale_groups).get(q) or op.default_scale_group_k or default) == k for c in curves):
+                return affine[q]["latency_ms"]
+    uniform = [option([q]*len(curves), latency(q)) for q in common]
 
     if lut:
         uniform = [replace(c, resident_bytes=resident_anchors[q]) if q in resident_anchors else c
@@ -81,19 +97,16 @@ def _operator_menu(module, op, info, curves, storage, max_classes, resident_anch
         partition = prepare_expert_partition(by_name, storage, max_classes=max_classes)
         def select(price):
             profiles, size_bytes, loss = partition(price)
-            assignments = {op.role_order[i]:op.candidate(q)
+            assignments = {op.role_order[i]:curves[i].format_at(q)
                            for triple,(a,b) in zip(triples,profiles.tolist(),strict=True)
                            for i,q in zip(triple,(a,a,b),strict=True)}
             return Choice(assignments, loss, size_bytes)
     else:
-        # The CUDA multi-role FP8 launch has one run-pair specialization.
-        # Each sibling may vary its mix within that pair.
-        def run_pair(q):
-            if op.family == "TESSERA_E4M3_K1" and len(curves) > 1:
-                lo, rem = divmod(q, 256)
-                return lo, lo + bool(rem)
-            return None
-        group_menus = [{key:tuple(values) for key, values in groupby(c.rates, key=run_pair)} for c in curves]
+        # CUDA multi-role FP8 shares one run-pair and Tessera C8 serves one scale plane per dense module.
+        def cohort(i, q):
+            return _dense_cohort_key(op, q, groups[i].get(q), siblings=len(curves) > 1)
+        group_menus = [{key: tuple(q for q in c.rates if cohort(i, q) == key) for key in map(partial(cohort, i), c.rates)}
+                       for i, c in enumerate(curves)]
         cohorts = [[menu[key] for menu in group_menus] for key in group_menus[0]
                    if all(key in menu for menu in group_menus)]
         # Keep the discrete Pareto frontier after adding each physical sibling.
@@ -167,7 +180,7 @@ def _table_floor(domain, inventory):
 @lru_cache(maxsize=128)
 def _routed_floors(storage, gates, downs, multi):
     """Isolate the producer's table and second-class costs from the rate differences."""
-    q13, q2 = (tuple(format_lane(f)[2] for f in menu) for menu in (gates, downs))
+    q13, q2 = (tuple(map(_coordinate, menu)) for menu in (gates, downs))
     b13, b2 = storage.marginal_bytes(q13, q2)
     m13, m2 = min(b13), min(b2)
     count = len(storage.table_keys)
@@ -197,7 +210,7 @@ def _prepare_lane(name, reference, op, info, members, costs, catalog, request, b
     for curve, role in zip(curves, info["source_roles"], strict=True):
         measured = costs[curve.unit][reference] if static else None
         for q, digest in curve.wires:
-            fmt = op.candidate(q)
+            fmt = curve.format_at(q)
             cell = costs[curve.unit][fmt]
             if static and (cell["input_global_scale"], cell["input_scales_sha256"]) != (
                     measured["input_global_scale"], measured["input_scales_sha256"]):
@@ -211,14 +224,20 @@ def _prepare_lane(name, reference, op, info, members, costs, catalog, request, b
     for option in block:
         fmts = set(option["assignment"].values())
         if len(fmts) == 1:
-            family, operator, q = format_lane(fmts.pop())
+            fmt = fmts.pop()
+            family, operator, q = format_lane(fmt)
             if (family, operator) == (op.family, op.activation_contract):
+                if any(c.format_at(q) != fmt for c in curves):
+                    raise ValueError(f"{name}: R{q} resident census differs from the fitted scale group")
                 rows[q], = option["resident_bytes"]
     if not rows:
         raise ValueError(f"{name}: no uniform resident census")
     storage = None
     if op.structure == "routed_moe":
-        storage = _routed_storage(op, info, request["platform"])
+        groups = {c.scale_groups for c in curves}
+        if len(groups) != 1:
+            raise ValueError(f"{name}: routed rate interpolation requires one scale group per rate")
+        storage = replace(_routed_storage(op, info, request["platform"]), scale_groups=groups.pop())
     elif not request["platform"].startswith("sm_"):
         raise ValueError("continuous dense residency requires a captured CUDA lane")
     from .tessera_menu import tessera_shape_legal
@@ -241,9 +260,9 @@ def _prepare_lane(name, reference, op, info, members, costs, catalog, request, b
 def _latency_prices(rows, module, phase, op, scope_digest):
     if not phase:
         return {}
-    from .pact_stage2_affine import affine_cell, CELL_FIELDS
+    from .pact_stage2_affine import arm_cell
 
-    cell = affine_cell(module, phase, **{key: getattr(op, key) for key in CELL_FIELDS})
+    cell = arm_cell(module, phase, vars(op))
     cell["scope_sha256"] = scope_digest
     matches = [row for row in rows if row["cell"] == cell]
     if len(matches) > 1:
@@ -251,10 +270,18 @@ def _latency_prices(rows, module, phase, op, scope_digest):
     return {p["q256"]: p for p in matches[0]["prices"]} if matches else {}
 
 
+def _coordinate(fmt):
+    q = format_lane(fmt)[2]
+    k = candidate_scale_group_k(fmt)
+    return ScaleRung(q, k) if k else q
+
+
 def _routed_price(storage, units, formats, wires):
     """Return the exact producer price or a single-table floor while any wire is absent."""
     triples = expert_role_indices(tuple(units))
-    rates = [format_lane(fmt)[2] for fmt in formats]
+    rates = [_coordinate(fmt) for fmt in formats]
+    if any(rates[g] != rates[u] for g,u,_ in triples):
+        raise ValueError("gate and up must share one rung")
     profiles = [(rates[g], rates[d]) for g,_,d in triples]
     exact = True
     if storage.uses_tables:
@@ -433,9 +460,7 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
     from .pact_continuous_surface import continuous_domain
     from .tessera_menu import tessera_shape_legal
 
-    max_classes = request.get("max_classes", 1)
-    if type(max_classes) is not int or not 1 <= max_classes <= 4:
-        raise ValueError("max_classes must be in [1, 4]")
+    max_classes = routed_class_limit(request.get("max_classes", 1))
     config = dict(request["adaptive"])
     if request.get("release_sharing") is not None:
         config["release_sharing"] = request["release_sharing"]
@@ -495,6 +520,11 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
             multi = storage.platform == "sm_121" and (family != "TESSERA_E2M1_K2" or e2m1_multiclass_supported())
             block.setdefault("class_limits", {})[family, operator] = max_classes if multi else 1
         domain = {}
+        recipes = defaultdict(list)
+        for fmt in planned.get(name, ()):
+            if format_lane(fmt)[:2] == (family, operator):
+                recipes[format_lane(fmt)[2]].append(fmt)
+        explicit = any(candidate_scale_group_k(f) for fs in recipes.values() for f in fs)
         for i, unit in enumerate(op.role_order):
             role = expert_projection_name(unit) if routed else None
             rates = continuous_domain(family, op.structure, operator, role).rates
@@ -504,12 +534,11 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
             group = []
             excluded = {}
             for q in rates:
-                f = op.candidate(q)
                 reason = "serving" if q not in coverage[key] else "geometry" if q not in permitted else None
                 if reason:
                     excluded.setdefault(reason, []).append(q)
                 else:
-                    group.append(f)
+                    group.extend(recipes.get(q, ()) if explicit else (op.candidate(q),))
             for reason, qs in excluded.items():
                 exclusions.append(dict(version=1, scope=scope, unit=unit, family=family, activation_contract=operator,
                                        rates=qs, reason=reason))
@@ -520,9 +549,18 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
         common = sorted(set.intersection(*(set(fs) for fs in domain.values())))
         for fmt in common:
             block["choices"].append(dict(assignment=dict.fromkeys(op.role_order, fmt)))
-        if len(domain) > 1 and (routed or common):
-            # Each dense rung needs a uniform anchor that all members can execute.
-            block["relaxed_formats"].append(domain if routed else dict.fromkeys(domain, common))
+        if routed:
+            by_plane = defaultdict(lambda: {u: [] for u in domain})
+            for u, formats in domain.items():
+                for fmt in formats:
+                    by_plane[routed_scale_class(family, candidate_scale_group_k(fmt))][u].append(fmt)
+            block["relaxed_formats"].extend(d for d in by_plane.values() if all(d.values()))
+        elif len(domain) > 1 and common:
+            # Each dense rung needs a uniform anchor that all members can execute, and siblings share one cohort.
+            by_cohort = defaultdict(list)
+            for fmt in common:
+                by_cohort[_dense_cohort_key(op, format_lane(fmt)[2], candidate_scale_group_k(fmt))].append(fmt)
+            block["relaxed_formats"].extend(dict.fromkeys(domain, fs) for fs in by_cohort.values() if len(fs) > 1)
     inventory = WireCatalog(catalog, directory, {(u, fam) for (n, fam, _), storage in storage_lanes.items()
                                                if storage.uses_tables for u in members[n]})
     for name, block in legal.items():
@@ -533,8 +571,9 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
             for domain in block["relaxed_formats"]:
                 lane = format_lane(domain[gate][0])[:2]
                 storage = storage_lanes[name, *lane]
-                base, w13, w2, table, openings[lane] = _routed_floors(
+                base, w13, w2, table, opening = _routed_floors(
                     storage, tuple(domain[gate]), tuple(domain[down]), block["class_limits"][lane] > 1)
+                openings[lane] = min(opening, openings.get(lane, opening))
                 if table:
                     base += (_table_floor(domain, inventory) - 1) * table
                 # Charge fixed bytes once. Each gate also pays for its coupled up projection.
@@ -583,7 +622,7 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
                     key, module = owners[0]
                     op = receipt.scope.operators[key]
                     if (len(owners) != 1 or row["time_source"] != "measured_whole_tuple"
-                            or op.role_order != tuple(members[name]) or tuple(map(op.candidate, op.reference_rungs)) != formats
+                            or op.role_order != tuple(members[name]) or op.formats != formats
                             or any(receipt.whole_tuple_ticks(p, ((key, module),)) != Fraction(row["phase_ms"][p])*receipt.ticks_per_ms
                                    for p in receipt.scope.phases)):
                         raise ValueError("routed assignment differs from its measured tuple")
@@ -627,5 +666,4 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
     return dict(schema="prismaquant.pact_continuous_proposals.v1", scope_sha256=scope,
                 currency="pact_v2_b2", proposals=proposals, acquisition=report,
                 qualified_formats={n: sorted(fs) for n, fs in qualified.items()}, missing_evals=report["missing_evals"],
-                missing_wires=sorted((n, family, q) for n, f in report["missing_wires"]
-                                     for family, _, q in [format_lane(f)]), next_batches=report["next_batches"])
+                missing_wires=sorted(wire_target(n, f) for n, f in report["missing_wires"]), next_batches=report["next_batches"])

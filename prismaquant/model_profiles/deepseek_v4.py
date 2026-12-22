@@ -50,6 +50,7 @@ from __future__ import annotations
 import re
 
 from .base import ModelProfile
+from ..model_structure_metadata import structure_match
 
 
 class DeepseekV4Profile(ModelProfile):
@@ -59,10 +60,7 @@ class DeepseekV4Profile(ModelProfile):
 
     @classmethod
     def matches(cls, model_type: str, architectures: list[str]) -> bool:
-        return cls.claims_by_name(
-            model_type, architectures,
-            frozenset({"deepseek_v4", "deepseek-v4"}),
-            ("DeepseekV4", "DeepSeek-V4"))
+        return structure_match("deepseek_v4").claims(model_type, architectures)
 
     @property
     def name(self) -> str:

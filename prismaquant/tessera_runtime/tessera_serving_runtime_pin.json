@@ -1,10 +1,10 @@
 {
   "schema": "prismaquant.tessera_serving_runtime_pin.v2",
   "repository": "https://github.com/RobTand/tessera.git",
-  "commit": "d5fab08085aa2551cfaa8a69d392cc5c262f7fb9",
+  "commit": "fd7b0af2d198846d243c71414a763b6dd2ebd17e",
   "version": "1.89.0",
-  "version_is_release": true,
-  "contract_sha256": "5884ee14d92bb99e795b2795fa428df68aa50be722a9f69efba2c80d727565f7",
+  "version_is_release": false,
+  "contract_sha256": "30ffb63da2cd8daaf5a7c3484c09723061a8ffdea28c8be2d3fbaeb87707acef",
   "runtime_contract_schema": "tessera.runtime-contract.v1",
   "plugin_entry_point": "tessera = tessera.serving:register",
   "serving_residency_env": "TESSERA_SERVE_MODE",
@@ -162,6 +162,21 @@
     {
       "module_name_prefix": "tessera_rdna_regdirect_a4_",
       "filename_glob": "tessera_rdna_regdirect_a4_*.so",
+      "match": "basename_fnmatch",
+      "when_unavailable": {
+        "resident": {
+          "status": "refused",
+          "decoder": null
+        },
+        "streamed": {
+          "status": "refused",
+          "decoder": null
+        }
+      }
+    },
+    {
+      "module_name_prefix": "tessera_mcw1_gather_",
+      "filename_glob": "tessera_mcw1_gather_*.so",
       "match": "basename_fnmatch",
       "when_unavailable": {
         "resident": {

@@ -2,8 +2,16 @@
 
 ## Unreleased
 
-## 1.0.0 — 2026-12-14
+## 1.0.0 — 2026-12-22
 
+- Add the **PQX / UTQ (`utq1`)** unrotated continuous-rate trellis lane (`prismaquant/lane_specs/pqx.json`, `prismaquant.pqx_compile`, `prismaquant.utq_encode_fast`, `prismaquant.pqx_schedule`, and pinned `vllm-pqx` runtime contract at `2b51189`, #6518 / #6514):
+  - 14 UTQ1 rates (`1.0–7.0` bpw in `0.5`-bit steps, plus `8.0` bpw) with zero channel rotation, inline cubic reconstruction, and mixed UTQ1 + native FP8 E4M3 + BF16 `pqx-1.0` safetensors checkpoints.
+  - Per-leaf PACT activation precision selection (`pact_activation_modes.py`), exact single-slab MoE resident census, row-collapse uniform-control guards, and serialized cross-process PQX cache publication.
+- Add automatic exact FP64 Schur-complement retry in `prismaquant.pact_scale_projection` on FP32 numeric failure (#6520).
+- Vendor `transformers_deepseek_v41` modeling and profile registration (#6522, #6514).
+- Refresh root `README.md` with published served artifacts, PACT v2 architecture, platform/memory tiering, and PQX / UTQ lane status (#6516).
+- Pin the Tessera producer and serving runtime to the v91 staging RC `fd7b0af2d198` (contract v89, 106 cells, #6479).
+  It adds 8 Qwen4 cells for image `593d0337` and requires the `tessera-wire-rs` engine, which Bazel now builds.
 - Pin the Tessera producer and serving runtime to `tessera-quant` 1.89.0 at `d5fab08085aa` (#6370).
   Contract v89 adds 16 Qwen4 cells for eager execution on one GB10 with resident weights.
 - Publish platform wheels for Linux x86_64 and aarch64 that carry the 14 Rust engines and their

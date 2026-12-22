@@ -241,7 +241,7 @@ def _ship_gate_record(model_sha, *, passed=True, source="artifact",
 def test_model_sha_is_stable_and_content_sensitive(tmp_path):
     a = _artifact(tmp_path, name="a")
     b = _artifact(tmp_path, name="b")
-    assert compute_model_sha(a) == compute_model_sha(a)
+    assert compute_model_sha(f"{a}/") == compute_model_sha(a)
     assert compute_model_sha(a) == compute_model_sha(b), (
         "identical bytes and layout must hash identically — a copied artifact "
         "keeps its identity")

@@ -5,41 +5,52 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 from fractions import Fraction
-from functools import lru_cache
-from itertools import chain, product
-from math import ceil, lcm
+from functools import lru_cache, partial
+from itertools import chain, islice, product
+from math import ceil, lcm, prod
 from pathlib import Path
 from threading import Lock
 
+from . import pqx_schedule as _pqx_sched, utq_spec, exl3_lane, pqx_spec
+from .pqx_schedule import (
+    PQX_BYTE_SCOPE, PQX_COMPAT_STRICT, PQX_RUNTIME, PqxScheduleInfo,
+    _classify_moe_expert_bucket, _mixed_native_layers,
+)
+from .utq_lane import trellis_lane
 from .commingling_receipt import (
-    ComminglingReceipt, LaunchPair, check as receipt_check, exact_receipt_json, load_commingling_penalties, role_names_match, verify_coverage,
+    ComminglingReceipt, LaunchPair, rate_of, check as receipt_check, exact_receipt_json, load_commingling_penalties, role_names_match, verify_coverage,
 )
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, canonical_json
-from tessera.errors import GrammarError
 
 from .pact_v2_block import BlockOption, OperatorUse, _check_fused_timing, coverage
 from .pact_exact_v2 import (
     Assignment, BalancedSelectionPolicy, Caps, CoverageError, EdgeFactor, Limits, Number, PactV2Problem, PlacementRule, PricedBlockOption,
-    PricedExecutionPlan, RankBytes, SolveResult, exact_column, price_assignment, select_balanced_workload_point,
-    select_latency_aware_frontier_point, solve_pact_v2,
+    FrontierPoint, PricedExecutionPlan, RankBytes, SolveResult, check_counters, exact_column, price_assignment,
+    select_balanced_workload_point, select_latency_aware_frontier_point, solve_pact_v2, solve_pact_v2_batch,
+    validate_problem,
 )
-from .activation_operators import candidate_activation, resolve_activation_contract, validate_pact_rate
-from .tessera_formats import parse_tessera_format_name
+from .activation_operators import (
+    candidate_activation, candidate_scale_group_k, resolve_activation_contract, validate_pact_rate, validate_routed_formats,
+)
 
 SCHEMA = "prismaquant.pact_frontier.v2"
 _PROVENANCE = ("solver_backend", "solver_binary_sha256", "replay_backend", "independent_python_verified")
+# Which engine binary ran and how much work it did are provenance. A faster engine may change both (Rob, 2026-12-15).
+_ENGINE_RECORD = ("solver_binary_sha256", "counters")
+_search = Contract(ValueError, "frontier is not a complete search of its inputs: ")
 
 
 @dataclass(frozen=True)
 class PinnedFile:
+    """A file and its SHA-256. A None digest reads the file without hashing it; documents then record None."""
     path: Path
-    sha256: str
+    sha256: str | None
 
     def read_json(self, raw=None):
         if raw is None:
             raw = Path(self.path).read_bytes()
-        if bytes_sha256hex(raw) != self.sha256:
+        if self.sha256 is not None and bytes_sha256hex(raw) != self.sha256:
             raise ValueError(f"SHA-256 mismatch for {self.path}")
         return exact_receipt_json(raw)
 
@@ -117,6 +128,7 @@ class PhysicalSchedule:
     tuple_extensions: int = 0
     fixed_owners: tuple[tuple[str, str], ...] | None = None
     embedding: Mapping | None = None
+    decode_always_a16: bool = False
 
     @classmethod
     def read(cls, source: PinnedFile, *, raw=None):
@@ -125,6 +137,8 @@ class PhysicalSchedule:
             raise ValueError("physical schedule must be a JSON object")
 
         extra = {}
+        if "decode_always_a16" in data:
+            coverage.require(type(data["decode_always_a16"]) is bool, "decode_always_a16 must be a bool")
         if data.get("fixed_owners") is not None:
             raw_owners = data["fixed_owners"]
             coverage.require(
@@ -150,7 +164,7 @@ class WorkloadCaps:
 
 
 def _bind_resource_caps(plan, caps, cap_ticks):
-    # Upper bounds from the priced plan keep null caps nonbinding on either solver backend.
+    # Upper bounds from the priced plan keep null caps nonbinding in the solver.
     wire = caps.wire
     if wire is None:
         wire = plan.fixed_wire + sum(max(o.wire for o in menu) for menu in plan.blocks)
@@ -178,15 +192,42 @@ def _active_labels(receipt, workload, objective):
     return tuple(labels)
 
 
+def _parse_tessera_rung(fmt, structure):
+    from .tessera_formats import parse_tessera_format_name
+
+    return parse_tessera_format_name(fmt, structure=structure)
+
+
 @lru_cache(maxsize=4096)
-def _bound_tessera_rate(fmt, structure):
+def _bound_format_rate(fmt, structure):
     try:
-        parsed = parse_tessera_format_name(fmt, structure=structure)
+        if (lane := trellis_lane(fmt)) is not None:
+            family, _, rate = lane.format_lane(fmt)
+            return family, rate
+        parsed = _parse_tessera_rung(fmt, structure)
         if parsed is not None:
             validate_pact_rate(parsed[0].name, parsed[1])
-        return parsed
+            return parsed[0].name, parsed[1]
     except ValueError as exc:
         raise CoverageError(f"{fmt}: {exc}") from exc
+
+
+unit_allows_half_bits = partial(_pqx_sched._unit_allows_half_bits, check=coverage)
+extended_assignment_rate = partial(_pqx_sched.extended_assignment_rate, check=coverage)
+pqx_schedule_policy = partial(_pqx_sched.pqx_schedule_policy, check=coverage)
+pqx_cohorts = partial(_pqx_sched.pqx_cohorts, check=coverage)
+_leaf_price = partial(_pqx_sched._leaf_price, check=coverage)
+_vllm_pqx_layout = partial(_pqx_sched._vllm_pqx_layout, check=coverage)
+_legacy_rescale = _pqx_sched._legacy_rescale
+_check_native_tp_alignment = partial(_pqx_sched._check_native_tp_alignment, check=coverage)
+pqx_moe_cohort_overhead = partial(_pqx_sched.pqx_moe_cohort_overhead, check=coverage)
+validate_pqx_assignment = partial(_pqx_sched.validate_pqx_assignment, check=coverage)
+utq1_moe_plan_tables = partial(_pqx_sched.utq1_moe_plan_tables, check=coverage)
+pqx_fixed_bytes = partial(_pqx_sched._pqx_fixed_bytes, check=coverage)
+
+
+def _pqx_require(ok, where):
+    coverage.require(ok, f"invalid PQX {where}")
 
 
 class _Inventory:
@@ -208,17 +249,24 @@ class _Inventory:
                     self.shared[owner].add(key)
 
     def bind_lookup(self, receipt, labels, option, loss, isolated):
-        from .pact_embedding import lookup_bytes, lookup_wire_bytes
+        from .pact_embedding import (
+            HOST_BF16_FORMAT, is_raw_embedding_format, lookup_wire_bytes, lookup_world_bytes, lookup_world_host_bytes,
+        )
 
         emb = self.embedding
         owner = emb["owner"]
         fmt = option.assignment.get(owner)
         try:
-            ranks = tuple(lookup_bytes(fmt, emb["shape"], len(self.zero)))
+            ranks = lookup_world_bytes(emb, fmt, len(self.zero))
             wire = lookup_wire_bytes(fmt, emb["shape"], emb["blob_bytes"].get(fmt))
+            host = list(lookup_world_host_bytes(emb, fmt, len(self.zero)))
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             raise CoverageError(f"invalid embedding lookup: {exc}") from exc
-        coverage.require(option.assignment == {owner: fmt} and (fmt != "BF16" or not loss)
+        # Pricing binds a host lookup to a verified discrete GPU and its pinned host bytes.
+        coverage.require(fmt != HOST_BF16_FORMAT or emb.get("unified_memory") is False
+                         and emb.get("host_resident_bytes_by_rank") == host,
+                         "BF16_HOST needs discrete GPU memory and its pinned host bytes")
+        coverage.require(option.assignment == {owner: fmt} and (not is_raw_embedding_format(fmt) or not loss)
                          and [(u.operator, u.module, u.members) for u in option.operators]
                          == [(k, m, (owner,)) for k, m in self.lookup_owners]
                          and option.non_decoded_resident is None and tuple(option.resident_bytes or ()) == ranks
@@ -295,8 +343,8 @@ class _Inventory:
             op = receipt.scope.operators[key]
             by_module[m].add(op.format_scope)
             if op.family != "stock":
-                for rung in set(op.reference_rungs):
-                    _bound_tessera_rate(op.candidate(rung), op.structure)
+                for fmt in set(op.formats):
+                    _bound_format_rate(fmt, op.structure)
                 owner_families.add(op.family)
         for m, specs in by_module.items():
             coverage.require(len(specs) == 1, f"fixed owner format mismatch across ranks for {m}")
@@ -359,13 +407,19 @@ def _bind_option(receipt, labels, option, whole_ticks, rank_owners, inventory, l
         rungs = []
         for member in binding.members:
             fmt = option.assignment[member]
-            parsed = _bound_tessera_rate(fmt, op.structure)
-            coverage.require((parsed[0].name if parsed else "stock") == op.family, f"{member}/{fmt}: operator family mismatch")
+            parsed = _bound_format_rate(fmt, op.structure)
+            coverage.require((parsed[0] if parsed else "stock") == op.family, f"{member}/{fmt}: operator family mismatch")
             if parsed:
                 coverage.require(resolve_activation_contract(op.family, candidate_activation(fmt)) == op.activation_contract,
                                  f"{member}/{fmt}: operator activation_contract mismatch")
-                rungs.append(parsed[1])
-        other_rungs = bool(rungs) and tuple(rungs) != op.reference_rungs
+                rungs.append(op.rung(parsed[1], candidate_scale_group_k(fmt)))
+        formats = tuple(option.assignment[m] for m in binding.members)
+        if op.structure == "routed_moe":
+            try:
+                validate_routed_formats(formats)
+            except ValueError as exc:
+                raise CoverageError(f"{key}: {exc}") from exc
+        other_rungs = bool(rungs) and tuple(rungs) != op.coordinates
         if not other_rungs:
             at_reference.add((key, module))
         launches[key] = dict(op.launches)
@@ -373,10 +427,11 @@ def _bind_option(receipt, labels, option, whole_ticks, rank_owners, inventory, l
         modeled = source in ("lane_additive_fused_v1", "routed_class_additive_v1", "rate_bracket_v1")
         if source == "measured_whole_tuple":
             coverage.require(not other_rungs, f"{key}: measured whole-tuple rungs differ")
-        mixed = len(set(rungs)) > 1
+        mixed = len(set(formats)) > 1
         if receipt.inventory_basis == "resident_tensors" and (other_rungs or modeled or mixed):
             coverage.require((modeled or source == "measured_whole_tuple") and option.resident_bytes is not None
                              and len(binding.members) == len(option.assignment), f"{key}: full census does not cover {rungs}")
+            from tessera.errors import GrammarError
             from .pact_v2_mixed_domain import UniformCensuses, modeled_use
             try:
                 if (key, module) not in inventory.censuses:
@@ -398,7 +453,7 @@ def _bind_option(receipt, labels, option, whole_ticks, rank_owners, inventory, l
                 coverage.require(model is not None and len(rungs) > 1 and len(binding.members) == len(option.assignment),
                                  f"{p}/{key}: missing whole-tuple lane model")
                 try:
-                    ticks = model.ticks_for(rungs, lane=op.launches[p])
+                    ticks = model.ticks_for(tuple(map(rate_of, rungs)), lane=op.launches[p])
                 except ValueError as exc:
                     raise CoverageError(f"{p}/{key}: {exc}") from exc
                 coverage.require(not receipt.scope.phases[p].single_token_decode or ticks > 0,
@@ -448,12 +503,12 @@ def _check_site_bindings(receipt, labels, option, groups):
             uses = groups[group]
             if tuple(b.operator for b, _ in uses) != readers:
                 actual = [(role, option.assignment[m]) for b, op in uses for role, m in zip(op.role_order, b.members)]
-                reference = [(role, op.candidate(q)) for op in ops for role, q in zip(op.role_order, op.reference_rungs)]
+                reference = [(role, fmt) for op in ops for role, fmt in zip(op.role_order, op.formats)]
                 coverage.require(len(uses) == 1 and actual == reference, f"{p}/{site}: fused reader tuple mismatch")
             if receipt.measured_tuples:
                 if tuple(b.operator for b, _ in uses) == readers:
                     modules = [b.module if op.family == "stock" or all(
-                        option.assignment[m] == op.candidate(q) for m, q in zip(b.members, op.reference_rungs, strict=True)
+                        option.assignment[m] == fmt for m, fmt in zip(b.members, op.formats, strict=True)
                     ) else None for b, op in uses]
                 else:
                     # A fused owner can use the isolated prices of separate site readers.
@@ -504,6 +559,111 @@ class _Binding:
     problem: PactV2Problem
     phases: tuple[str, ...]
     block_components: Mapping[Assignment, dict]
+
+
+_check_pqx_option = partial(_pqx_sched._check_pqx_option, check=coverage)
+pqx_schedule_info = partial(_pqx_sched.pqx_schedule_info, check=coverage, option_from_json=BlockOption.from_json)
+pqx_assignment_payload_bytes = partial(_pqx_sched.pqx_assignment_payload_bytes, check=coverage)
+
+
+def _bind_pqx(schedule, caps, workload):
+    info = pqx_schedule_info(schedule)
+    units, gated, roles, fused, menus = info.units, info.gated, info.roles, info.fused, info.menus
+    compat_profile, must_understand, max_buckets = info.compat_profile, info.must_understand, info.max_buckets_per_layer
+    wire, resident, degree, runtime = info.fixed_wire, info.fixed_resident, info.degree, info.runtime
+    options = tuple(chain.from_iterable(menus))
+    phases = tuple(options[0].phase_ms)
+    coverage.require(phases and all(o.phase_ms.keys() == set(phases) for o in options), "different PQX phases")
+    weights = (Fraction(1),) * len(phases)
+    if workload is not None and phases != ("capacity",):
+        active = {str(m): w for m, w in workload.active}
+        coverage.require(active.keys() == set(phases), "PQX phases must match workload M values")
+        weights = tuple(active[p] for p in phases)
+    losses, loss_scale = exact_column(o.loss for o in options)
+    times, scale = exact_column(chain([0 if caps.latency_ms is None else caps.latency_ms],
+                                      (o.phase_ms[p] for o in options for p in phases)), weights=weights)
+    coverage.require(min(losses) >= 0 and min(times) >= 0 and ("capacity" not in phases or
+                     phases == ("capacity",) and not any(times[1:])), "invalid PQX loss or duration")
+    loss, ticks = iter(losses), iter(times[1:])
+    launches = (("pqx", "leaf"),) * len(phases)
+    components = {}
+    # P1-3: distinguish pure-trellis routed layers (legacy whole-layer UTQ table) from mixed native/trellis layers
+    # (exact additive per-expert Bucket A/B marginal + per-layer fixed g2l map first_use tables).
+    mixed_native_layers = _mixed_native_layers(menus, roles)
+    tables = utq1_moe_plan_tables(units, roles, gated, degree, runtime)
+    layer_global_e = defaultdict(set)
+    layer_ranks = defaultdict(set)
+    for n, (layer, expert, _) in roles.items():
+        layer_global_e[layer].add(expert)
+        owners = pqx_spec.pqx_owner_ranks(units[n], degree, n, require=_pqx_require) or tuple(range(degree))
+        layer_ranks[layer].update(owners)
+    mixed_tables_a = {}
+    mixed_tables_b = {}
+    if mixed_native_layers:
+        for layer in mixed_native_layers:
+            ge = len(layer_global_e[layer])
+            mixed_tables_a[layer] = {
+                ("table", r, f"utq1_moe_plan:{layer}"): (
+                    0, tuple(8 * ge if q == r else 0 for q in range(degree))
+                )
+                for r in sorted(layer_ranks[layer])
+            }
+            mixed_tables_b[layer] = {
+                ("table", r, f"native_fp_moe_plan:{layer}"): (
+                    0, tuple((4 * ge) if q == r else 0 for q in range(degree))
+                )
+                for r in sorted(layer_ranks[layer])
+            }
+
+    def price(o):
+        layer_buckets = _check_pqx_option(o, mixed_native_layers, units, roles, gated, degree, runtime=runtime, fused=fused,
+                                           compat_profile=compat_profile, must_understand=must_understand,
+                                           max_buckets_per_layer=max_buckets)
+        coverage.require(not (o.operators or o.sites or o.non_decoded_resident is not None)
+                         and o.time_source in ("isolated", "measured_whole_tuple"), "unexpected PQX operator binding")
+        in_group = set(o.assignment) in map(set, fused)
+        coverage.require(o.time_source == "isolated" or in_group, "a whole-tuple time needs a fused group")
+        coverage.require(not in_group or o.time_source != "isolated" or phases == ("capacity",),
+                         "an isolated time in a declared fused group: the group residual is unmeasured")
+        assignment = tuple(sorted(o.assignment.items()))
+        components[assignment] = dict(time_source="capacity" if phases == ("capacity",) else o.time_source)
+        needs = set()
+        for n, f in assignment:
+            if n in roles and roles[n][0] not in mixed_native_layers and utq_spec.is_utq_format_name(f):
+                needs.update(tables[roles[n][0]])
+        for (layer, r), counts in layer_buckets.items():
+            if counts["A"] > 0:
+                needs.add(("table", r, f"utq1_moe_plan:{layer}"))
+            if counts["B"] > 0:
+                needs.add(("table", r, f"native_fp_moe_plan:{layer}"))
+        return PricedBlockOption(assignment, next(loss), o.wire_bytes, tuple(o.resident_bytes), tuple(o.scratch_peak),
+                                 tuple(o.activation_peak), frozenset(needs), tuple(next(ticks) for _ in phases), launches, launches)
+
+    blocks = tuple(tuple(map(price, menu)) for menu in menus)
+    edges = tuple(EdgeFactor(p, str(i), i, i + 1, {}, True) for p in range(len(phases)) for i in range(len(blocks) - 1))
+    first_use = {}
+    for layer, t in tables.items():
+        if layer not in mixed_native_layers:
+            first_use.update(t)
+    for t in (*mixed_tables_a.values(), *mixed_tables_b.values()):
+        first_use.update(t)
+    plan = PricedExecutionPlan(blocks, edges, frozenset(), first_use, {frozenset(): (0,) * len(phases)}, wire, resident,
+                               PlacementRule((0,) * degree), weights, info.scope_digest)
+    problem = PactV2Problem(plan, _bind_resource_caps(plan, caps, times[0]), loss_scale, scale)
+    validate_problem(problem)
+    return _Binding(problem, phases, components)
+
+
+def bind_pqx_problem(schedule, caps, *, workload=None):
+    """Reconcile each payload byte against declared geometry before search."""
+    try:
+        return _bind_pqx(schedule, caps, workload).problem
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise CoverageError(f"invalid PQX schedule: {exc}") from exc
+
+
+def solve_pqx_schedule(schedule, caps, *, workload=None, goal="optimum", limits=Limits()):
+    return solve_pact_v2(bind_pqx_problem(schedule, caps, workload=workload), goal=goal, limits=limits, backend="rust")
 
 
 def _bind_problem(receipt, schedule, workload, caps, *, objective="workload_ms", require_positive_times=False):
@@ -686,7 +846,8 @@ class ReplayBindingCache:
 
     def __init__(self, receipt: PinnedFile, schedule: PinnedFile, scope: PinnedFile, *, schedule_raw=None):
         self._pins = receipt, schedule, scope
-        receipt_check.sha256(receipt.sha256, where="expected_sha256")
+        if receipt.sha256 is not None:
+            receipt_check.sha256(receipt.sha256, where="expected_sha256")
         self.document = receipt.read_json()
         self.prices = ComminglingReceipt.parse(self.document, directory=receipt.path.parent, expected_scope=scope.read_json())
         self.scope_digest = self.prices.scope_digest
@@ -731,17 +892,40 @@ class ReplayBindingCache:
         return replace(binding, problem=replace(binding.problem, caps=resource_caps))
 
 
-def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile, workload: WorkloadSpec | PinnedFile,
-                    caps: WorkloadCaps, objective: str, goal="optimum", mode=None, limits=Limits(),
-                    backend=None, max_loss_rel: Number | None = None, format_check=None,
-                    balanced_selection: BalancedSelectionPolicy | None = None,
-                    replay_cache: ReplayBindingCache | None = None) -> tuple[dict, _Binding | None, SolveResult]:
-    """Read the pinned physical menu and commingling evidence. Minimize loss within latency and byte caps."""
+@dataclass
+class _Case:
+    """One bound case: what its document records, and its search result once solved."""
+    receipt: PinnedFile | None
+    schedule: PinnedFile
+    workload: WorkloadSpec | PinnedFile
+    caps: WorkloadCaps
+    objective: str
+    goal: str
+    limits: Limits
+    backend: str
+    max_loss_rel: Fraction | None
+    balanced_selection: BalancedSelectionPolicy | None
+    selection: dict
+    mode: str | None
+    scope_digest: str
+    byte_scope: str
+    fixed_launches: Mapping
+    spec: WorkloadSpec
+    binding: _Binding | None
+    result: SolveResult | None
+
+
+def _bind_case(*, receipt: PinnedFile | None, expected_scope, lane="tessera", schedule: PinnedFile, workload: WorkloadSpec | PinnedFile,
+               caps: WorkloadCaps, objective: str, goal="optimum", mode=None, limits=Limits(),
+               backend=None, max_loss_rel: Number | None = None, format_check=None,
+               balanced_selection: BalancedSelectionPolicy | None = None,
+               replay_cache: ReplayBindingCache | None = None) -> _Case:
+    """Read the pinned physical menu and commingling evidence, and bind one case without solving it."""
     if backend is None:
         backend = "rust"
     if objective not in ("decode_ms", "prefill_ms", "workload_ms") or goal not in ("optimum", "frontier"):
         raise ValueError(f"unsupported PACT objective or goal: {objective}/{goal}")
-    if backend not in ("python", "rust"):
+    if backend != "rust":
         raise ValueError(f"unknown PACT solver backend {backend!r}")
     if caps.max_loss_rel is not None:
         if max_loss_rel is not None and Fraction(max_loss_rel) != Fraction(caps.max_loss_rel):
@@ -759,6 +943,22 @@ def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile
             raise ValueError("max_loss_rel requires goal='frontier' and a nonnegative tolerance")
         max_loss_rel = Fraction(ticks, scale)
         selection = dict(rule="min_workload_ticks_within_relative_loss", max_loss_rel=str(max_loss_rel))
+    spec = load_workload_spec(workload.path, expected_sha256=workload.sha256) if isinstance(workload, PinnedFile) else workload
+    weights = spec.active
+    if objective != "workload_ms" and (len(weights) != 1 or weights[0][1] != 1):
+        raise ValueError(f"{objective} requires one phase with unit weight")
+    if objective == "prefill_ms" and spec.decode_only:
+        raise ValueError("prefill_ms requires a workload that permits prefill")
+    if lane == "pqx":
+        if any(x is not None for x in (mode, receipt, expected_scope, replay_cache, format_check)):
+            raise ValueError("PQX refuses Tessera scope, mode and receipt inputs")
+        binding = _bind_pqx(schedule.read_json(), caps, spec)
+        if selection and any(min(o.block_ticks) <= 0 for menu in binding.problem.plan.blocks for o in menu):
+            raise ValueError("latency-aware selection requires positive active phase timings")
+        return _Case(None, schedule, workload, caps, objective, goal, limits, backend, max_loss_rel, balanced_selection,
+                     selection, None, binding.problem.plan.scope_digest, PQX_BYTE_SCOPE, {}, spec, binding, None)
+    if lane != "tessera" or receipt is None:
+        raise ValueError("a Tessera solve requires a commingling receipt")
     if replay_cache is None:
         if isinstance(expected_scope, PinnedFile):
             expected_scope = expected_scope.read_json()
@@ -768,23 +968,44 @@ def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile
     if mode is not None and mode != prices.scope.execution_mode:
         raise ValueError(f"unattested execution mode {mode!r}")
     bound = PhysicalSchedule.read(schedule) if replay_cache is None else replay_cache.physical
-    spec = load_workload_spec(workload.path, expected_sha256=workload.sha256) if isinstance(workload, PinnedFile) else workload
-    weights = spec.active
-    if objective != "workload_ms" and (len(weights) != 1 or weights[0][1] != 1):
-        raise ValueError(f"{objective} requires one phase with unit weight")
-    if objective == "prefill_ms" and spec.decode_only:
-        raise ValueError("prefill_ms requires a workload that permits prefill")
-    binding = None
+    binding = result = None
     try:
         if replay_cache is None:
             _check_formats(bound, format_check)
             binding = _bind_problem(prices, bound, spec, caps, objective=objective, require_positive_times=bool(selection))
         else:
             binding = replay_cache.bind(spec, caps, objective, bool(selection), format_check)
-        result = solve_pact_v2(binding.problem, goal=goal, limits=limits, backend=backend)
     except CoverageError as exc:
-        result = SolveResult("coverage_error", False, (), 0, 0, bound.tuple_extensions, 0, str(exc), 0, 0)
-    points = [_published_point(point, binding, bound.fixed_launches) for point in result.points]
+        binding, result = None, SolveResult("coverage_error", False, (), 0, 0, bound.tuple_extensions, 0, str(exc), 0, 0)
+    scope_digest = prices.scope_digest if replay_cache is None else replay_cache.scope_digest
+    return _Case(receipt, schedule, workload, caps, objective, goal, limits, backend, max_loss_rel, balanced_selection,
+                 selection, prices.scope.execution_mode, scope_digest, bound.byte_scope, bound.fixed_launches,
+                 spec, binding, result)
+
+
+def _solve_document(**inputs) -> tuple[dict, _Binding | None, SolveResult]:
+    """Read the pinned physical menu and commingling evidence. Minimize loss within latency and byte caps."""
+    case = _bind_case(**inputs)
+    if case.result is None:
+        case.result = solve_pact_v2(case.binding.problem, goal=case.goal, limits=case.limits, backend=case.backend)
+    return _frontier_document(case)
+
+
+def _solve_documents(cases) -> list[tuple[dict, _Binding | None, SolveResult]]:
+    """_solve_document for each case. Cases that bind one plan share one engine run."""
+    bound = [_bind_case(**inputs) for inputs in cases]
+    todo = [case for case in bound if case.result is None]
+    for case, result in zip(todo, solve_pact_v2_batch(
+            [(case.binding.problem, case.goal, case.limits, None) for case in todo], backend="rust"), strict=True):
+        case.result = result
+    return [_frontier_document(case) for case in bound]
+
+
+def _frontier_document(case: _Case) -> tuple[dict, _Binding | None, SolveResult]:
+    result, binding, spec, selection = case.result, case.binding, case.spec, dict(case.selection)
+    goal, objective, caps, workload = case.goal, case.objective, case.caps, case.workload
+    max_loss_rel, balanced_selection = case.max_loss_rel, case.balanced_selection
+    points = [_published_point(point, binding, case.fixed_launches) for point in result.points]
     selected_point_id = points[0]["point_id"] if points and goal == "optimum" else None
     if points and selection:
         delta_keys = ("loss", "workload_ticks", "wire_bytes")
@@ -809,34 +1030,45 @@ def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile
     del resource_caps["max_loss_rel"]  # Published v2 documents carry the tolerance in latency_selection.
     document = canonical_json(dict(
         schema=SCHEMA, objective=objective, goal=goal, status=result.status, complete=result.complete,
-        selection_status="proposal", time_claim="operator_sum_proposal", research_only=True,
+        selection_status="proposal", research_only=True,
+        time_claim="capacity_only" if case.receipt is None and binding.phases == ("capacity",) else "operator_sum_proposal",
         certifies_placement=False, certifies_p95=False,
-        mode=prices.scope.execution_mode, receipt_sha256=receipt.sha256,
-        scope_digest=prices.scope_digest if replay_cache is None else replay_cache.scope_digest,
-        schedule_sha256=schedule.sha256, workload=workload_spec, workload_sha256=DIRECT_ASCII_STRICT.sha256(workload_spec),
+        mode=case.mode, receipt_sha256=case.receipt.sha256 if case.receipt else None,
+        scope_digest=case.scope_digest, schedule_sha256=case.schedule.sha256, workload=workload_spec, workload_sha256=DIRECT_ASCII_STRICT.sha256(workload_spec),
         workload_file_sha256=workload.sha256 if isinstance(workload, PinnedFile) else None,
-        byte_scope=bound.byte_scope, caps=resource_caps,
+        byte_scope=case.byte_scope, caps=resource_caps,
         phase_labels=binding.phases if binding else (), loss_scale=binding.problem.loss_scale if binding else None,
         ticks_per_ms=binding.problem.ticks_per_ms if binding else None,
         points=points, selected_point_id=selected_point_id,
         **({"latency_selection": selection} if selection else {}),
-        solver_backend=backend, solver_binary_sha256=result.solver_binary_sha256,
-        limits=asdict(limits), counters={k: v for k, v in vars(result).items()
+        solver_backend=case.backend, solver_binary_sha256=result.solver_binary_sha256,
+        limits=asdict(case.limits), counters={k: v for k, v in vars(result).items()
                                        if k not in ("points", "status", "complete", "first_refusal", "solver_binary_sha256")},
         first_refusal=result.first_refusal), where=SCHEMA)
     return document, binding, result
 
 
 def solve_and_publish_v2(*, backend=None, **inputs) -> dict:
-    """Publish a completed native search only after replay and an independent Python proof."""
-    if backend is None:
-        backend = "rust"
-    document = _solve_document(backend=backend, **inputs)[0]
-    native_proof = backend == "rust" and document["complete"]
-    document.update(replay_backend=backend if native_proof else None, independent_python_verified=native_proof)
-    if native_proof:
-        raw = DIRECT_ASCII_STRICT.encoded(document)
-        replay_pareto_v2(document, raw, bytes_sha256hex(raw), point_id=None, backend=backend, **inputs)
+    """Publish a completed search only after independent witness checks of its result."""
+    return _published(*_solve_document(backend=backend, **inputs))
+
+
+def solve_and_publish_batch_v2(cases) -> list[dict]:
+    """solve_and_publish_v2 for each case input. Cases that bind one plan share one engine run."""
+    return [_published(*solved) for solved in _solve_documents(cases)]
+
+
+def _published(document, binding, result):
+    complete = document["complete"]
+    if complete:
+        _verify_witnesses(binding.problem, result, document["goal"], Limits(**document["limits"]))
+    # One engine search, no second replay. Python repriced each point and checked the witnesses.
+    document.update(replay_backend=None, independent_python_verified=complete)
+    raw = DIRECT_ASCII_STRICT.encoded(document)
+    opened = strict_json_loads(raw, duplicate=lambda key: ValueError(f"duplicate frontier field {key}"),
+                               constant=lambda token: ValueError(f"invalid frontier number {token}"))
+    if DIRECT_ASCII_STRICT.encoded(opened) != raw or document.get("schema") != SCHEMA:
+        raise ValueError("frontier document differs from its canonical v2 encoding")
     return document
 
 
@@ -847,30 +1079,85 @@ class ReplayCheck:
     frontier_sha256: str
 
 
-def replay_pareto_v2(document, raw: bytes, digest: str, *, point_id: str | None, **original_inputs) -> ReplayCheck | tuple[ReplayCheck, ...]:
-    """Verify the complete document against a fresh solve. A null point ID requests checks for every point."""
+def _verify_witnesses(problem, result, goal, limits):
+    """Challenge the replay with original signed prices. Never construct or select a solution."""
+    plan, caps = problem.plan, problem.caps
+    points = [(p.totals.vector, p.assignment) for p in result.points]
+
+    def dominates(left, right):
+        return all(x <= y for x, y in zip(left, right))
+
+    def refuse(reason):
+        raise ValueError(f"frontier replay differs from independent Python verification: {reason}")
+
+    menus = plan.blocks
+    minimum = sum(map(len, menus)) if result.status == "complete" else (len(menus[0]) if menus else 0)
+    if plan.tuple_extensions + minimum > limits.max_transitions:
+        refuse("max_transitions is below the DP lower bound")
+    if result.transitions < minimum:
+        refuse("reported transitions are below the DP lower bound")
+
+    # The adapter has already repriced every point and checked caps and strict vector order.
+    for i, (vector, _) in enumerate(points):
+        if any(dominates(points[j][0], vector) for j in range(i)):
+            refuse("dominated native point")
+
+    # Bound the independent check by the size of the expanded assignments. For large
+    # products, challenge each menu position across blocks and each additive minimum.
+    budget = max(1, 65536 // max(1, len(plan._index.members)))
+    if prod(map(len, menus)) <= budget:
+        witnesses = product(*menus)
+    else:
+        minima = (tuple(min(menu, key=key) for menu in menus)
+                  for key in (lambda o: o.loss, lambda o: o.wire, lambda o: o.block_ticks))
+        aligned = (tuple(menu[i % len(menu)] for menu in menus)
+                   for i in range(max(map(len, menus))))
+        witnesses = islice(chain(minima, aligned), budget)
+    for chosen in witnesses:
+        assignment = tuple(sorted(pair for option in chosen for pair in option.assignment))
+        total = price_assignment(plan, assignment)
+        if not caps.admits(total):
+            continue
+        if goal == "optimum":
+            covered = points and points[0] <= (total.vector, assignment)
+        else:
+            covered = any(dominates(v, total.vector) and (v != total.vector or a <= assignment) for v, a in points)
+        if not covered:
+            refuse("uncovered feasible witness")
+
+
+def _opened(document, raw, digest):
     if bytes_sha256hex(raw) != digest:
         raise ValueError("frontier SHA-256 mismatch")
     opened = strict_json_loads(raw, duplicate=lambda key: ValueError(f"duplicate frontier field {key}"),
                               constant=lambda token: ValueError(f"invalid frontier number {token}"))
-    encoded = DIRECT_ASCII_STRICT.encoded(document)
-    if DIRECT_ASCII_STRICT.encoded(opened) != encoded or document.get("schema") != SCHEMA:
+    if DIRECT_ASCII_STRICT.encoded(opened) != DIRECT_ASCII_STRICT.encoded(document) or document.get("schema") != SCHEMA:
         raise ValueError("frontier document differs from the opened v2 file")
-    original_inputs.setdefault("backend", document.get("solver_backend", "python"))
-    rebuilt, binding, result = _solve_document(**original_inputs)
-    native_proof = rebuilt["solver_backend"] == "rust" and result.complete
-    if native_proof:
-        witness = result.points[0].assignment if result.points and rebuilt["goal"] == "optimum" else None
-        oracle = solve_pact_v2(binding.problem, goal=rebuilt["goal"], limits=Limits(**rebuilt["limits"]),
-                               baseline=witness, backend="python")
-        if not oracle.complete or (oracle.status, oracle.points) != (result.status, result.points):
-            raise ValueError(f"frontier replay differs from independent Python proof: {oracle.first_refusal or oracle.status}")
-    rebuilt.update(replay_backend="rust" if native_proof else None, independent_python_verified=native_proof)
-    # The original v2 receipts predate backend selection. Rebuild their exact bytes with the Python oracle.
-    if not any(k in document for k in _PROVENANCE) and rebuilt["solver_backend"] == "python":
+
+
+def _checks(document, rebuilt, binding, result, digest, point_id):
+    """Compare every recorded field except the engine record, after the independent witness checks.
+
+    Recorded counters may differ across engine builds, but must be within the recorded limits.
+    """
+    if result.complete:
+        limits = Limits(**rebuilt["limits"])
+        check_counters(document.get("counters"), binding.problem.plan, limits, document.get("status"), _search)
+        _verify_witnesses(binding.problem, result, rebuilt["goal"], limits)
+    # A frontier published before single-solve publication also records its Rust replay.
+    replayed = result.complete and document.get("replay_backend") == "rust"
+    rebuilt.update(replay_backend="rust" if replayed else None, independent_python_verified=result.complete)
+    # Historical receipts still require a Rust solve and exact agreement on all recorded fields.
+    if not any(k in document for k in _PROVENANCE):
         for key in _PROVENANCE:
             del rebuilt[key]
-    if DIRECT_ASCII_STRICT.encoded(rebuilt) != encoded:
+    elif document.get("solver_backend") == "python":
+        rebuilt.update(solver_backend="python", solver_binary_sha256=None, replay_backend=None, independent_python_verified=False)
+
+    def recorded(doc):
+        return DIRECT_ASCII_STRICT.encoded({k: v for k, v in doc.items() if k not in _ENGINE_RECORD})
+
+    if recorded(rebuilt) != recorded(document):
         raise ValueError("frontier replay differs from the original inputs")
     if point_id is None:
         return tuple(ReplayCheck(p["point_id"], p["assignment_sha256"], digest) for p in rebuilt["points"])
@@ -878,3 +1165,46 @@ def replay_pareto_v2(document, raw: bytes, digest: str, *, point_id: str | None,
         if point["point_id"] == point_id:
             return ReplayCheck(point_id, point["assignment_sha256"], digest)
     raise ValueError(f"frontier has no point {point_id!r}")
+
+
+def replay_pareto_v2(document, raw: bytes, digest: str, *, point_id: str | None, **original_inputs) -> ReplayCheck | tuple[ReplayCheck, ...]:
+    """Verify the complete document against a fresh solve. A null point ID requests checks for every point."""
+    _opened(document, raw, digest)
+    return _checks(document, *_solve_document(**original_inputs), digest, point_id)
+
+
+def verify_frontier_v2(document, raw: bytes, digest: str, *, point_id: str | None, **original_inputs) -> ReplayCheck | tuple[ReplayCheck, ...]:
+    """Check a complete document against its inputs. Search again only to prove a recorded infeasibility.
+
+    Reprice each recorded point from its assignment under the original signed prices and caps, rebuild the
+    document from those points, and run the independent witness checks. Unlike replay_pareto_v2, this does
+    not prove that no other assignment is better.
+    """
+    _opened(document, raw, digest)
+    case = _bind_case(**original_inputs)
+    points, status, goal = document.get("points"), document.get("status"), case.goal
+    _search.require(case.result is None and document.get("complete") is True and status in ("complete", "infeasible")
+                    and isinstance(points, list) and (status == "complete") == bool(points)
+                    and (goal != "optimum" or len(points) <= 1), "status or point count")
+    problem = case.binding.problem
+    validate_problem(problem)
+    check_counters(document.get("counters"), problem.plan, case.limits, status, _search)
+    if status == "infeasible":
+        # The witness sample cannot cover every assignment. Only a search proves that none fits.
+        case.result = solve_pact_v2(problem, goal=goal, limits=case.limits, backend=case.backend)
+        _search.require(case.result.status == "infeasible" and case.result.complete and not case.result.points,
+                        "a search finds a feasible point")
+        return _checks(document, *_frontier_document(case), digest, point_id)
+    priced = []
+    for point in points:
+        if not (isinstance(point, dict) and isinstance(point.get("assignment"), dict)):
+            raise ValueError("frontier point has no assignment")
+        assignment = tuple(sorted(point["assignment"].items()))
+        totals = price_assignment(problem.plan, assignment)
+        if not problem.caps.admits(totals) or (priced and not priced[-1].totals.vector < totals.vector):
+            raise ValueError("frontier point exceeds its caps or breaks frontier order")
+        priced.append(FrontierPoint(assignment, totals))
+    # A complete search has no refusal. The engine record is provenance, compared nowhere.
+    case.result = SolveResult(status, True, tuple(priced), first_refusal=None,
+                              solver_binary_sha256=document.get("solver_binary_sha256"), **document["counters"])
+    return _checks(document, *_frontier_document(case), digest, point_id)

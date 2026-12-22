@@ -17,6 +17,23 @@ SPARKS = [HostEnvelope(name, 128_000_000_000, startup_s=5) for name in ("sparky"
 LAYER = LayerCostProfile(forward_s=1, reverse_s=2, score_s=3)
 
 
+def test_bounded_stage1_spans_preserve_wire_shards_and_memory_limits():
+    parts = [(dict(module=f"stack{i}", layer_index=i), (i, j)) for i in range(40) for j in range(12)]
+    layers = [LayerCostProfile(1, 0, 5, 8)] * 40
+    hosts = [HostEnvelope(name, 48) for name in ("first", "second")]
+    memory = dict(boundary_slot_bytes=1, prelude_bytes=0, max_span_layers=20)
+    schedule, bundles = plan_stage1_bundles(parts, {}, layers, hosts, **memory)
+    assert [(s.first, s.last, s.peak_bytes, s.cost_s) for s in schedule.shards] == [
+        (0, 19, 48, 140), (20, 39, 31, 140)]
+    assert [part for _, span in bundles for part in span] == [part for _, part in parts]
+    assert len(plan_shards(layers, hosts, **(memory | dict(max_span_layers=19))).shards) == 3
+    with pytest.raises(ValueError, match="layer 0"):
+        plan_shards(layers, [HostEnvelope("small", 47)], **memory)
+    for limit in (False, 0, 1.5):
+        with pytest.raises(ValueError, match="max_span_layers"):
+            plan_shards(layers, hosts, **(memory | dict(max_span_layers=limit)))
+
+
 def test_qwen4_35b_full_sweeps_and_live_bytes():
     plan = plan_shards([LAYER] * 40, SPARKS, boundary_slot_bytes=2 * GIB, beside_bytes=32 * GIB,
                        head_peak_bytes=2 * GIB, write_behind_bytes=GIB, allocator_margin_bytes=GIB)
@@ -36,7 +53,7 @@ def test_boundary_counts_match_the_worker_including_the_head():
     plan = plan_shards([LAYER] * 40, hosts, boundary_slot_bytes=1)
     assert plan.shards[20].boundary_slots == 23
     for first, shard in enumerate(plan.shards):
-        worker = SimpleNamespace(first=first)
+        worker = SimpleNamespace(first=first, keep_prelude=False)
         assert shard.first == shard.last == first
         assert shard.boundary_slots == len({LayerMajor._slot(worker, i) for i in range(1, 41)})
 
@@ -45,7 +62,7 @@ def test_explicit_head_and_sparse_roster_checks():
     from prismaquant.pact_shard_planner import layer_major_slot_count
 
     for first in (0, 20, 21, 39, 40):
-        actual = {LayerMajor._slot(SimpleNamespace(first=first), j) for j in range(1, 41)}
+        actual = {LayerMajor._slot(SimpleNamespace(first=first, keep_prelude=False), j) for j in range(1, 41)}
         assert layer_major_slot_count(40, first) == len(actual)
     for bad in (True, -1, 41, 1.5):
         with pytest.raises(ValueError):
@@ -316,3 +333,17 @@ def test_missing_malformed_and_conflicting_declarations_fail_closed(draw):
     receipts[0]["inputs"]["numeric_class"] = NUMERIC | dict(grouped_backend="eager")
     with pytest.raises(ValueError, match="conflicting Stage 1 numeric_class"):
         join("conflict")
+
+
+def test_long_decoder_places_the_full_menu_on_a_feasible_memory_tier():
+    # The measured six-format profile already includes all six scores per layer.
+    layers = [LayerCostProfile(1, 1, 6, 8 * GIB)] * 48
+    hosts = [HostEnvelope("card", 16 * GIB, host_bytes=32 * GIB, uma=False),
+             HostEnvelope("unified", 128 * GIB)]
+    schedule = plan_shards(layers, hosts, boundary_slot_bytes=GIB, prelude_bytes=0)
+    front, tail = schedule.shards
+    assert (front.host, front.first, front.last, front.boundary_slots) == ("unified", 0, 21, 48)
+    assert (tail.host, tail.first, tail.last, tail.boundary_slots) == ("card", 22, 47, 29)
+    assert (front.cost_s, tail.cost_s) == (228, 230)
+    with pytest.raises(ValueError, match="layer 0"):
+        plan_shards(layers, hosts[:1], boundary_slot_bytes=GIB, prelude_bytes=0)

@@ -107,6 +107,10 @@ jobs:
         python -m prismaquant.rust_env rust/target/engines.json \
           | python -c 'import json, sys; print("".join(f"{k}={v}\n" for k, v in json.load(sys.stdin).items()), end="")' \
           >> "$GITHUB_ENV"
+        # tessera.native_wire refuses to run without its wire engine; the checkout's install bundles none.
+        cargo build --release --locked --manifest-path .ci/tessera/rust/crates/tessera-wire-rs/Cargo.toml
+        wire="$PWD/.ci/tessera/rust/crates/tessera-wire-rs/target/release/libtessera_wire_rs.so"
+        printf 'TESSERA_WIRE_RS_BUILT=%s\nTESSERA_WIRE_RS_BUILT_SHA256=%s\n' "$wire" "$(sha256sum "$wire" | cut -d' ' -f1)" >> "$GITHUB_ENV"
     - name: Run assigned hosted tests
       id: tests
       run: |

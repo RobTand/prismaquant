@@ -206,31 +206,16 @@ def test_3d_frontier_keeps_all_pre_w1_counters_across_blocks():
             result.pruned_by_bound, result.dominance_checks) == (7, 0, 16, 6, 0, 0)
 
 
-def test_only_optimum_indexes_shared_families_once_at_last_use(monkeypatch):
-    from prismaquant.pact_exact_v2 import _Bounds
+def test_shared_families_are_charged_once_at_both_goals():
     families = [("family", None, str(i)) for i in range(100)]
     menus = [[option(f"b{i:02}", "A", needs=families[max(0, i-1):i+1])] for i in range(100)]
     bound = plan(*menus, prices=dict.fromkeys(families, (1, (2,))), checkpoint={frozenset(families): (0,)})
     expected = tuple(menu[0].assignment[0] for menu in menus)
-    built = []
-    make_index = _Bounds.first_use_suffix.func
-
-    def record_index(bounds):
-        index = make_index(bounds)
-        built.append(index)
-        return index
-
-    monkeypatch.setattr(_Bounds.first_use_suffix, "func", record_index)
     for goal in ("frontier", "optimum"):
         if goal == "frontier":
-            assert solve(bound, goal=goal, limits=Limits(max_transitions=1), backend="python").status == "search_limit"
-        winner, = solve(bound, goal=goal, backend="python").points
+            assert solve(bound, goal=goal, limits=Limits(max_transitions=1)).status == "search_limit"
+        winner, = solve(bound, goal=goal).points
         assert (winner.assignment, winner.totals.vector) == (expected, (0, 100, 0, 200, 200))
-        if goal == "frontier":
-            assert built == []
-    (last_use, suffix), = built
-    assert last_use == {family: min(i+1, 99) for i, family in enumerate(families)}
-    assert suffix == [(n, 2*n) for n in (100, *range(100, 1, -1), 0)]
 
 
 def test_resident_skyline_refuses_at_the_global_comparison_limit():
@@ -649,7 +634,6 @@ def test_four_dimensional_antichain_and_duplicate_ties_fit_a_subquadratic_budget
 
 
 def test_full_horizon_repair_prices_56_swaps_before_search():
-    from prismaquant.pact_exact_v2 import _Bounds, _Fold
     names = [f"b{i:03}" for i in range(112)]
     menus = [[option(name, "A", resident=(2,)), option(name, "B", ticks=(2,), loss=1),
               option(name, "C", loss=1000)] for name in names]
@@ -657,8 +641,6 @@ def test_full_horizon_repair_prices_56_swaps_before_search():
     caps = Caps(0, (112,), None, 112)
     expected = tuple((name, "A" if i < 56 else "B") for i, name in enumerate(names))
     assert caps.admits(price_assignment(bound, expected))
-    bounds = _Bounds(_Fold(bound, {EMPTY}), caps, True)
-    assert bounds.incumbent(None) == 56
     result = solve(bound, caps, limits=Limits(max_dominance_checks=8000))
     winner, = result.points
     assert (winner.assignment, winner.totals.loss) == (expected, 56)
@@ -706,8 +688,6 @@ def test_twenty_glm53_blocks_match_a_separate_wire_indexed_reference():
 
 
 def test_run_collapsed_projection_matches_global_lex_order_with_interleaved_and_constant_runs():
-    from prismaquant.pact_exact_v2 import _Projection
-
     # Block 0 owns (a, b, e, h), block 1 owns (c, d, f, g), block 2 is single-option constant (i, j).
     # Global sorted order interleaves blocks across 6 maximal runs; (c, d), (h), and (i, j) have radix 1.
     block0 = [
@@ -721,51 +701,27 @@ def test_run_collapsed_projection_matches_global_lex_order_with_interleaved_and_
     ]
     block2 = [option(("i", "j"), ("C0", "C1"), loss=0, wire=0)]
     bound = plan(block0, block1, block2)
-    proj = _Projection(bound)
-
-    assert [len(choices) for choices in proj.runs] == [1, 1, 2, 2, 1, 2]
-    encoded = []
-    for chosen in itertools.product(*(enumerate(menu) for menu in bound.blocks)):
-        full = tuple(sorted(pair for _, o in chosen for pair in o.assignment))
-        code = sum(proj.option_codes[b][opt_idx] for b, (opt_idx, _) in enumerate(chosen))
-        assert proj.decode(code) == full
-        encoded.append((full, code))
-    encoded.sort(key=lambda item: item[0])
-    assert all(a[1] < b[1] for a, b in itertools.pairwise(encoded))
-    with pytest.raises(ValueError):
-        proj.decode(-1)
-    with pytest.raises(ValueError):
-        proj.decode(1 << 20)
-
-    # All-tied costs: compare() verifies Python exact solver (and Rust via differential.py) matches full lex oracle.
+    expected = min(tuple(sorted(pair for o in chosen for pair in o.assignment))
+                   for chosen in itertools.product(*bound.blocks))
     tied = plan(
         [replace(o, loss=0, wire=0) for o in block0],
         [replace(o, loss=0, wire=0) for o in block1],
         block2,
     )
-    assert compare(tied) == [((0, 0, 0, 0, 0), encoded[0][0])]
+    assert compare(tied) == [((0, 0, 0, 0, 0), expected)]
     assert compare(bound, Caps(3, None, None, 0))
 
 
 def test_constant_only_runs_decode_faithfully_with_zero_bits():
-    from prismaquant.pact_exact_v2 import _Projection
-
     bound = plan(
         [option(("m0", "m1"), ("A", "B"))],
         [option(("a0", "a1"), ("C", "D"))],
     )
-    proj = _Projection(bound)
-    assert proj.option_codes == ((0,), (0,))
     expected = (("a0", "C"), ("a1", "D"), ("m0", "A"), ("m1", "B"))
-    assert proj.decode(0) == expected
-    with pytest.raises(ValueError):
-        proj.decode(1)
     assert compare(bound) == [((0, 0, 0, 0, 0), expected)]
 
 
 def test_qwen4_256_expert_scale_projection_and_exact_solve():
-    from prismaquant.pact_exact_v2 import _Projection
-
     formats = ("TESSERA_E2M1_K1_R896", "TESSERA_E4M3_K1_R832", "TESSERA_BF16_K1_R1024")
     blocks = []
     for layer in range(40):
@@ -779,13 +735,6 @@ def test_qwen4_256_expert_scale_projection_and_exact_solve():
     assert sum(len(m[0].assignment) for m in blocks) == 30_840
     fixed_resident = 43_750_000_000
     bound = plan(*blocks, resident=(fixed_resident,))
-    proj = _Projection(bound)
-    assert len(proj.runs) == 80
-    max_code = sum(max(codes) for codes in proj.option_codes)
-    assert (max_code.bit_length() + 7) // 8 <= 256
-    chosen = [m[i % len(formats)] for i, m in enumerate(blocks)]
-    full = tuple(sorted(pair for o in chosen for pair in o.assignment))
-    assert proj.decode(sum(proj.option_codes[i][i % len(formats)] for i in range(80))) == full
     # Tight wire cap admits only all-k=0 (40*100 + 40*1000 = 44_000).
     result = solve(bound, Caps(44_000, (fixed_resident + 44_000,), None, 0))
     assert result.status == "complete" and len(result.points) == 1

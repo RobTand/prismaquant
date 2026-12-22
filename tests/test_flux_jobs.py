@@ -140,6 +140,97 @@ class FluxJobsTests(unittest.TestCase):
             with self.subTest(placement=placement), self.assertRaises(ValueError):
                 jobs.FluxResources(1, 1, 0, 30, placement)
 
+    def test_single_node_receipt_preserves_original_bytes(self):
+        saved, run = self.submit_fixture(resources=jobs.FluxResources(2, 3, 0, 60, nodes=1))
+        argv = run.call_args.args[0]
+        self.assertFalse(any(arg in ('-N', '-n') for arg in argv))
+        self.assertIn(jobs._PAYLOAD, argv)
+        self.assertNotIn('PACT_CONTAINER_RECORD_DIR', jobs._PAYLOAD)
+        expected = dict(schema='pq.flux.launch.v1', source=self.source, profile=self.profile,
+                        resources=dict(cores=2, memory_gib=3, gpus=0, walltime_s=60, placement='portable'),
+                        afterok=[], argv=['/bin/echo', 'known'], native_argv=argv, record_dir=str(self.record),
+                        qualification='cpu-executor-only; finite-staged-v1; publication/pilots unqualified')
+        raw = (json.dumps(expected, sort_keys=True, separators=(',', ':'), ensure_ascii=False) + '\n').encode()
+        self.assertEqual((self.record / 'launch.json').read_bytes(), raw)
+        self.assertEqual(saved.launch_sha256, hashlib.sha256(raw).hexdigest())
+
+    def test_two_node_submission_and_resume(self):
+        for placement in ('host:sparky', 'host:sparky,sparky', 'host:sparky,unknown', 'gb10'):
+            with self.assertRaises(ValueError):
+                jobs.FluxResources(5, 60, 4, 600, placement, nodes=2)
+        resources = jobs.FluxResources(5, 60, 4, 600, 'hosts:sparklina,sparky', nodes=2)
+        self.live_instance()
+        with self.mock_instance():
+            self.online = '0-1'
+            with self.assertRaisesRegex(ValueError, 'eligible ranks'):
+                jobs._profile_identity(resources)
+            self.online = '1,4'
+            profile = jobs._profile_identity(resources)
+            self.assertEqual([r['rank'] for r in profile['rank_health'] if r['eligible']], [1, 4])
+        saved, run = self.submit_fixture(resources=resources)
+        argv = run.call_args.args[0]
+        self.assertNotIn('-N', argv)
+        self.assertNotIn('-n', argv)
+        self.assertIn('--requires=host:sparklina,sparky', argv)
+        self.assertIn('--resources-shape=node=2/socket/numanode/slot/[core=5;memory=60;gpu=4]', argv)
+        launch = jobs.validate_launch(saved, source=self.source, argv=['/bin/echo', 'known'], resources=resources)
+        self.assertEqual(launch['resources']['nodes'], 2)
+        with self.assertRaisesRegex(ValueError, 'application intent'):
+            jobs.validate_launch(saved, source=self.source, argv=['/bin/echo', 'known'],
+                                 resources=jobs.FluxResources(5, 60, 4, 600, 'host:sparky'))
+
+    def test_each_host_owns_its_container_and_collect_checks_both(self):
+        from prismaquant import native_results
+        from tools.tessera_campaign_container import native_admission
+
+        self.profile.update(config_sha256='c' * 64, r_sha256='d' * 64)
+        hosts = ['sparky', 'sparklina']
+        resources = jobs.FluxResources(2, 3, 1, 60, 'host:sparklina,sparky', nodes=2)
+        saved, run = self.submit_fixture(resources=resources)
+        argv = run.call_args.args[0]
+        payload = argv[argv.index('-c') + 1]
+        context = dict(job_id=saved.job_id, record_dir=str(self.record), source=self.source,
+                       launch_sha256=saved.launch_sha256, resources=resources.launch_fields())
+        (self.record / 'active-allocation.json').write_text(json.dumps(dict(execution=dict(nodelist=hosts))))
+
+        def launch(*args, **kwargs):
+            admission = native_admission(os.environ)
+            self.assertEqual(os.environ['OUT'], str(self.record))
+            self.assertEqual(admission['hosts'], tuple(hosts))
+            directory = Path(admission['record_dir'])
+            cid = directory / 'container.cid'
+            cid.write_text(host)
+            (directory / 'container.json').write_text(json.dumps(dict(
+                job_id=saved.job_id, launch_sha256=saved.launch_sha256, cidfile=str(cid), removed=True)))
+            return SimpleNamespace(pid=123, wait=lambda **_: 0, poll=lambda: 0)
+
+        for rank, host in enumerate(hosts):
+            env = dict(OUT=str(self.record), FLUX_SCRATCH=str(self.root), FLUX_JOB_ID=saved.job_id,
+                       FLUX_JOB_NNODES='2', FLUX_TASK_RANK=str(rank))
+            with patch.dict(os.environ, env, clear=True), patch.object(jobs.socket, 'gethostname', return_value=host), \
+                    patch.object(native_results, 'execution_context', return_value=context), \
+                    patch.object(sys, 'argv', ['payload', self.source['commit'], '3', '/bin/true']), \
+                    patch.object(subprocess, 'check_output', side_effect=[self.source['commit'], '', '', 'ext4']), \
+                    patch.object(subprocess, 'Popen', side_effect=launch), patch('signal.signal'), \
+                    patch('ctypes.CDLL', return_value=SimpleNamespace(prctl=lambda *_: 0)), \
+                    patch('os.killpg', side_effect=ProcessLookupError()), patch('os.waitpid', side_effect=ChildProcessError()), \
+                    self.assertRaises(SystemExit) as exit:
+                exec(payload, {})
+            self.assertEqual(exit.exception.code, 0)
+        self.assertFalse((self.record / 'container.json').exists())
+        self.assertEqual([(self.record / h / 'container.cid').read_text() for h in hosts], hosts)
+        self.assertEqual(self.collect_fixture(submission=saved).status, 'succeeded')
+        collision = self.record / 'container.cid'
+        collision.write_text('unowned')
+        self.assertEqual(self.collect_fixture(submission=saved).status, 'unknown')
+        collision.unlink()
+        for host in hosts:
+            record = self.record / host / 'container.json'
+            raw = record.read_text()
+            record.write_text(json.dumps(dict(json.loads(raw), removed=False)))
+            self.assertEqual(self.collect_fixture(submission=saved).status, 'unknown')
+            record.write_text(raw)
+
     def test_bounds_do_not_silently_round_or_allow_missing_walltime(self):
         for args in ((0, 1, 0, 1), (True, 1, 0, 1), (1, 1, -1, 1),
                      (1, 1, 0, 0), (1, 1, 0, None), (1, 1.5, 0, 1)):
@@ -784,6 +875,45 @@ esac
             for core_class in ('eff', 'perf', None):
                 with self.subTest(core_class=core_class):
                     jobs._require_allocation(self.allocation(core_class), self.resources, ranks)
+
+    def test_pair_checks_both_hosts_and_only_local_affinity(self):
+        self.enterContext(patch.dict(os.environ, FLUX_JOB_NNODES='2', FLUX_TASK_RANK='0'))
+        resources = jobs.FluxResources(2, 3, 0, 60, 'host:sparklina,sparky', nodes=2)
+        allocation = self.allocation()
+        allocation['execution']['nodelist'] = ['sparky,sparklina']
+        allocation['execution']['R_lite'] = [{'rank': '5', 'children': {'core': '0-1'}},
+                                             {'rank': '4', 'children': {'core': '5-6'}}]
+        nodes = allocation['scheduling']['graph']['nodes']
+        for item in self.allocation()['scheduling']['graph']['nodes']:
+            leaf = item['metadata']
+            leaf['rank'] = 4
+            if leaf['type'] == 'core':
+                leaf['id'] += 5
+                leaf['properties']['os-pus'] = str(leaf['id'])
+            nodes.append(item)
+        with patch.object(jobs.socket, 'gethostname', return_value='sparky'), \
+                patch.object(os, 'sched_getaffinity', return_value={5, 6}):
+            jobs._require_allocation(allocation, resources, {4, 5})
+        with patch.dict(jobs._HOSTS, {'spark1': (), 'spark2': ()}), \
+                patch.object(jobs.socket, 'gethostname', return_value='spark1'), \
+                patch.object(os, 'sched_getaffinity', return_value={5, 6}), \
+                patch.object(jobs, '_checked', return_value='spark1 spark2\n') as query:
+            pair = jobs.FluxResources(2, 3, 0, 60, 'host:spark2,spark1', nodes=2)
+            compressed = dict(allocation, execution=dict(allocation['execution'], nodelist=['spark[1-2]']))
+            jobs._require_allocation(compressed, pair, {4, 5})
+            query.assert_called_once_with(['hostlist', '--expand', 'spark[1-2]'], uri=None)
+            query.return_value = 'spark2 spark1\n'
+            with self.assertRaisesRegex(ValueError, 'task rank'):
+                jobs._require_allocation(compressed, pair, {4, 5})
+            with patch.dict(os.environ, FLUX_TASK_RANK='1'), self.assertRaisesRegex(ValueError, 'affinity'):
+                jobs._require_allocation(compressed, pair, {4, 5})
+        os.environ['FLUX_TASK_RANK'] = '1'
+        with patch.object(jobs.socket, 'gethostname', return_value='sparklina'), \
+                patch.object(os, 'sched_getaffinity', return_value={20, 21}):
+            jobs._require_allocation(allocation, resources, {4, 5})
+            nodes.pop()
+            with self.assertRaisesRegex(ValueError, 'admitted resources'):
+                jobs._require_allocation(allocation, resources, {4, 5})
 
     def test_allocation_refuses_counts_rank_core_ids_and_physical_affinity_mismatch(self):
         mutations = {

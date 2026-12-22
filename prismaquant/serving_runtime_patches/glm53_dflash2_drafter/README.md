@@ -40,8 +40,7 @@ self-check pins their stock hashes.
 There is no built image or serving qualification yet. This directory is
 not a recorded `serving_runtime_patch_set.v1`; it intentionally has no
 qualifying manifest or image reference, like `glm53_draft_cache_copy`.
-The EXL3 reference overlays informed the design but are unrun here and
-target a different image. Open before a build:
+Open before a build:
 
 - Build the Dockerfile on a Spark against the base digest and record
   the derived digest (needs docker + the LAN registry).

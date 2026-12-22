@@ -41,7 +41,6 @@ def test_a_verified_whole_tensor_is_read_and_hashed_in_one_pass(shard, monkeypat
         buffer[:] = values["w"].numpy().tobytes()
         return "one-pass"
 
-    monkeypatch.setattr(io_rs, "library", lambda: object())
     monkeypatch.setattr(io_rs, "read_hash_into_buffer", read_hash)
     monkeypatch.setattr(mapped_weights, "bytes_sha256hex", lambda raw: pytest.fail("a second hash pass"))
     with open(path, "rb") as held, DescriptorShardReader(held.fileno(), "pt", verify_bytes=lambda *row: seen.append(row)) as reader:
@@ -53,18 +52,18 @@ def test_a_verified_whole_tensor_is_read_and_hashed_in_one_pass(shard, monkeypat
             reader.get_tensor("w")
 
 
-def test_without_the_engine_or_a_verifier_the_python_read_is_unchanged(shard, monkeypatch):
+def test_only_a_verified_read_needs_the_engine(shard, monkeypatch):
     path, values, fetched = shard
-    seen = []
-    monkeypatch.setattr(io_rs, "library", lambda: None)
-    monkeypatch.setattr(io_rs, "read_hash_into_buffer", lambda *args: pytest.fail("no engine"))
+    monkeypatch.setenv(io_rs.LIB_ENV, "/missing")
+    monkeypatch.delenv(io_rs.SHA_ENV, raising=False)
     with open(path, "rb") as held:
-        with DescriptorShardReader(held.fileno(), "pt", verify_bytes=lambda *row: seen.append(row)) as reader:
+        with DescriptorShardReader(held.fileno(), "pt", verify_bytes=lambda *row: pytest.fail("verified")) as reader:
+            with pytest.raises(io_rs.IoRsError, match="SHA-256"):
+                reader.get_tensor("w")
+        assert not fetched
+        with DescriptorShardReader(held.fileno(), "pt") as reader:
             assert torch.equal(reader.get_tensor("w"), values["w"])
-        assert seen == [("w", digest(values["w"]), 2560)]
-        monkeypatch.setattr(io_rs, "library", lambda: object())
-        with DescriptorShardReader(held.fileno(), "pt") as reader:  # nothing to verify: nothing is hashed
-            assert torch.equal(reader.get_tensor("w"), values["w"])
+        assert fetched == [2560]
 
 
 @pytest.mark.parametrize("index", [slice(17, 19), (slice(30, 33), slice(4, 6)), [3, 38], (slice(None), 5)])
@@ -148,8 +147,6 @@ def test_an_unverified_indexed_slice_reads_only_the_span_of_its_rows(shard):
 
 def test_the_engine_hashes_the_bytes_that_it_delivers(shard):
     """The real pq-io-rs pass: its digest is of the bytes in the buffer, so a changed shard never verifies."""
-    if io_rs.library() is None:
-        pytest.skip("pq-io-rs is not configured; the engine pass is not exercised")
     path, values, fetched = shard
     seen = []
     with open(path, "r+b") as held, DescriptorShardReader(held.fileno(), "pt", verify_bytes=lambda *row: seen.append(row)) as reader:

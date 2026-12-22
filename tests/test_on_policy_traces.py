@@ -19,6 +19,7 @@ from prismaquant.on_policy_prompts import DOMAINS, NGRAM_N, prompt_bank, prompt_
 from prismaquant.on_policy_sampling import ChatSampler, CompletionsSampler, Request, Sampling
 from prismaquant.on_policy_traces import (
     TraceConfig, TraceDisjointnessError, bind_ids, generate_pair, generate_trace, verify_disjoint)
+from prismaquant.on_policy_verify import completion_scope
 from prismaquant.tensor_digests import token_ids_int32_sha256
 from prismaquant.tokenizer_identity import build_tokenizer_identity
 
@@ -466,8 +467,9 @@ def test_generate_pair_concurrent_matches_serial_every_published_file(tmp_path):
 
         sampler = CompletionsSampler(post, "m", IMAGE)
         out = tmp_path / f"pair_{width}"
-        generate_pair(model, sampler, TraceConfig(16, 32, Sampling(0.7, 0.95, 16, 7), concurrency=width),
-                      out, backend="completions", eval_target_tokens=32)
+        # 128 tokens reach past each split's first prompt, so the pair has completion targets to publish.
+        generate_pair(model, sampler, TraceConfig(16, 128, Sampling(0.7, 0.95, 16, 7), concurrency=width),
+                      out, backend="completions", eval_target_tokens=128)
         outputs.append({rel: (out / rel).read_bytes() for rel in published})
     assert outputs[0] == outputs[1]
 
@@ -489,19 +491,19 @@ def test_cli_concurrency_applies_to_both_splits(monkeypatch, tmp_path):
     def post(path, payload):
         assert threading.current_thread() is not owner
         barrier.wait()
-        return dict(model="m", choices=[{"token_ids": [payload["seed"] + 3]}], usage={"completion_tokens": 1})
+        return dict(model="m", choices=[{"token_ids": [payload["seed"] + 3] * 40}], usage={"completion_tokens": 40})
 
     monkeypatch.setattr(on_policy_sampling, "HfTokenizer", FakeModel)
     monkeypatch.setattr(traces, "_http_post", lambda base_url: post)
     out = tmp_path / "output"
     args = ["generate", "--model", str(_model_dir(tmp_path)), "--out", str(out), "--backend", "completions",
             "--served-model-name", "m", "--serving-image", IMAGE, "--seq-len", "64",
-            "--target-tokens", "64", "--eval-target-tokens", "128", "--concurrency"]
+            "--target-tokens", "128", "--eval-target-tokens", "128", "--concurrency"]
     with pytest.raises(ValueError, match="concurrency"):
         traces.main([*args, "0"])
     assert traces.main([*args, "4"]) == 0
     fit, gate = traces.verify_published_traces(out)
-    assert (fit["rows"], gate["rows"]) == (1, 2)
+    assert (fit["rows"], gate["rows"]) == (2, 2)
 
 
 def test_pair_files_are_exactly_pact_inputs(tmp_path):
@@ -509,7 +511,7 @@ def test_pair_files_are_exactly_pact_inputs(tmp_path):
     for split in ("calibration", "held_out_eval"):
         raw = (out / split / "ids.safetensors").read_bytes()
         assert bytes_sha256hex(raw) == pins[split]["ids"]["sha256"]
-        assert set(load(raw)) == {"input_ids"}
+        assert set(load(raw)) == {"input_ids", "completion_mask"}
     contract = json.loads((out / "source_token_spans.json").read_bytes())
     assert contract.keys() == {"fit", "gate"}
     assert contract["fit"]["ids_sha256"] == pins["calibration"]["ids"]["sha256"]
@@ -815,6 +817,30 @@ def test_completions_sampler_sends_prompt_ids_and_returns_sampled_ids():
     assert sampler.serving == dict(backend="/v1/completions", served_model_name="m", image=IMAGE, response_models=["m"])
 
 
+def test_local_prompt_ids_reach_completions_and_never_chat(tmp_path, monkeypatch):
+    from prismaquant import on_policy_sampling
+
+    root = _model_dir(tmp_path)
+    model = FakeModel(root)
+    model.require_completions_backend = True
+    server = _Server(dict(GOOD, choices=[{"token_ids": [11, 12, 2]}]))
+    completions = CompletionsSampler(server, "m", IMAGE)
+    for backend, sampler in (("chat", completions), ("completions", ChatSampler(server, "m", IMAGE))):
+        with pytest.raises(ValueError, match="--backend completions"):
+            generate_trace(model, sampler, "calibration", CONFIG, backend=backend)
+    monkeypatch.setattr(on_policy_sampling, "HfTokenizer", lambda directory: model)
+    with pytest.raises(ValueError, match="--backend completions"):
+        traces.main(["generate", "--backend", "chat", "--model", str(root), "--out", str(tmp_path / "out")])
+    assert not server.calls
+    first = prompt_bank("calibration")[0]
+    ids = model.render(first["messages"], first["tools"], first["template_kwargs"])
+    width = len(ids) + 3
+    trace = generate_trace(model, completions, "calibration", TraceConfig(width, width), backend="completions")
+    (path, payload), = server.calls
+    assert path == "/v1/completions" and "messages" not in payload
+    assert payload["prompt"] == ids and trace.ids[0].tolist() == [*ids, 11, 12, 2]
+
+
 @pytest.mark.parametrize("answer", [
     {"model": "m", "choices": [{"text": "only text"}], "usage": {"completion_tokens": 3}},
     {"model": "m", "choices": [{"token_ids": [11, 12, 2]}], "usage": {"completion_tokens": 4}},
@@ -1089,7 +1115,7 @@ def test_dual_eval_spec_keeps_a_text_gate_at_stage_0_and_1(tmp_path):
     out, pins, spec, plan = _stage_fixture(tmp_path)
     spec = _text_gate_spec(out, pins, spec)
     assert campaign_fit_draw(plan, spec, tmp_path)[0].shape == (10, 64)
-    assert stage1_fit_draw(spec, tmp_path, "cpu", plan).shape == (10, 64)
+    assert stage1_fit_draw(spec, tmp_path, "cpu", plan)[0].shape == (10, 64)
 
 
 def test_stage0_fit_draw_verifies_traces(tmp_path):
@@ -1153,10 +1179,48 @@ def test_stage1_fit_draw_verifies_traces(tmp_path):
     from prismaquant.pact_campaign_probe import stage1_fit_draw
 
     out, pins, spec, plan = _stage_fixture(tmp_path)
-    fit = stage1_fit_draw(spec, tmp_path, "cpu", plan)
+    fit, mask = stage1_fit_draw(spec, tmp_path, "cpu", plan)
     assert fit.dtype == torch.int64 and fit.shape == (10, 64)
+    assert torch.equal(mask, load((out / "calibration" / "ids.safetensors").read_bytes())["completion_mask"])
     with pytest.raises(TraceDisjointnessError):
         stage1_fit_draw(dict(spec, gate_trace=spec["fit_trace"]), tmp_path, "cpu", plan)
+
+
+@pytest.mark.parametrize("case", ["stale", "stripped", "undeclared"])
+def test_every_stage_entry_binds_the_mask_of_the_ids_file_it_read(tmp_path, case):
+    """#6450: an ids file and manifest repinned together still refuse a mask that is not the manifest's: a stale
+    one, one stripped from the file, or one the manifest does not declare. No stage entry reads ids without it."""
+    from prismaquant import pact_campaign_gold as gold
+    from prismaquant.on_policy_verify import COMPLETION_FIELDS
+    from prismaquant.pact_campaign_io import campaign_fit_draw, read_tensors, require_trace_pair
+    from prismaquant.pact_campaign_probe import stage1_fit_draw
+
+    out, pins, spec, plan = _stage_fixture(tmp_path)
+    for split, ids, trace in (("calibration", "fit_ids", "fit_trace"), ("held_out_eval", "gate_ids", "gate_trace")):
+        tensors = load((out / split / "ids.safetensors").read_bytes())
+        manifest = json.loads((out / split / "manifest.json").read_bytes())
+        if case == "stale":
+            tensors["completion_mask"][0, -1] ^= True
+        elif case == "stripped":
+            del tensors["completion_mask"]
+        else:
+            manifest = {k: v for k, v in manifest.items() if k not in COMPLETION_FIELDS}
+        raw = save(tensors)
+        encoded = codec.encoded(manifest | {"ids_file_sha256": bytes_sha256hex(raw)})
+        for name, data in ((f"{split}-ids", raw), (f"{split}-manifest", encoded)):
+            (out / name).write_bytes(data)
+        spec = spec | {ids: {"path": f"pair/{split}-ids", "sha256": bytes_sha256hex(raw)},
+                       trace: {"path": f"pair/{split}-manifest", "sha256": bytes_sha256hex(encoded)}}
+    fit, gate = (read_tensors(tmp_path, spec[k])["input_ids"] for k in ("fit_ids", "gate_ids"))
+    entries = {"unread masks": lambda: require_trace_pair(spec, tmp_path, plan=plan, fit=fit, gate=gate),
+               "Stage 0": lambda: campaign_fit_draw(plan, spec, tmp_path),
+               "Stage 1": lambda: stage1_fit_draw(spec, tmp_path, "cpu", plan),
+               "Stage 4 gate": lambda: require_trace_pair(spec, tmp_path, plan=plan, gate=gate),
+               "Stage 4 teacher": lambda: gold._stage4_gate(dict(spec, kind="teacher"), tmp_path, plan)}
+    for entry, call in entries.items():
+        with pytest.raises(TraceDisjointnessError) as raised:
+            call()
+        assert raised.value.field == ("completion_mask_sha256" if case == "stale" else "completion_mask"), entry
 
 
 def test_stage1_verifies_the_stored_dtype_before_casting(tmp_path):
@@ -1210,7 +1274,8 @@ def _gold_call(tmp_path, spec, plan, evidence_fit, *, receipt_traces=True):
     (receipt / "stage2.json").write_bytes(stage2)
     spec = dict(spec, kind="teacher", receipt={"path": "receipt/stage2.json", "sha256": bytes_sha256hex(stage2)})
     del spec["fit_ids"]  # a gold spec pins only its gate tokens; the fit tokens come from the Stage 2 receipt
-    scope = SimpleNamespace(tessera_serve_mode="resident", tensor_parallel=1, runtime_flags={}, contract_sha256="c",
+    scope = SimpleNamespace(tessera_serve_mode="resident", tensor_parallel=1, rank_ownership=("rank0",), runtime_flags={},
+                            contract_sha256="c",
                             runtime_image_digest="i", tessera_commit="t", serving_source_sha256="s",
                             execution_mode="eager", graph_mode="none", forward_compiled=False, tessera_e4m3_decode_once=False)
     runtime = dict(contract_sha256="c", tp=1, image_digest="i", tessera_commit="t", serving_source_sha256="s",
@@ -1271,11 +1336,19 @@ def _gates(tmp_path):
     held = json.loads((out / "held_out_eval" / "manifest.json").read_bytes())
     MODEL = traces.source_checkpoint_sha256(held["checkpoint"])
     policy_gate, n = held["ids_file_sha256"], held["rows"]
+    gate = load((out / "held_out_eval" / "ids.safetensors").read_bytes())
+    scope = completion_scope(gate["input_ids"], gate["completion_mask"])  # The on-policy gate scores completions only.
+
+    def scoped(record):
+        record["metrics"].update(scope, eval_window_count=n)
+        return record
+
     text = dict(teacher=_teacher(TEXT_GATE, "2" * 64, 2),
                 arms={"a": _arm("a", [0.1, 0.3], TEXT_GATE, "2" * 64), "b": _arm("b", [0.2, 0.2], TEXT_GATE, "2" * 64)})
-    policy = dict(teacher=_teacher(policy_gate, "4" * 64, n),
-                  arms={"a": _arm("a", [0.2, 0.4] * (n // 2), policy_gate, "4" * 64),
-                        "b": _arm("b", [0.1, 0.1] * (n // 2), policy_gate, "4" * 64)})
+    windows = scope["scored_window_count"]
+    policy = dict(teacher=scoped(_teacher(policy_gate, "4" * 64, n)),
+                  arms={"a": scoped(_arm("a", [0.3] * windows, policy_gate, "4" * 64)),
+                        "b": scoped(_arm("b", [0.1] * windows, policy_gate, "4" * 64))})
     return out, text, policy, policy_gate, n
 
 
@@ -1285,7 +1358,7 @@ def test_dual_report_joins_two_gates_per_arm(tmp_path):
     assert report["schema"] == traces.DUAL_SCHEMA
     assert report["gates"]["text"]["gate_ids_sha256"] == TEXT_GATE and report["gates"]["on_policy"]["gate_ids_sha256"] == policy_gate
     assert report["arms"]["a"]["text"]["kl_mean"] == pytest.approx(0.2)
-    assert report["arms"]["a"]["on_policy"]["windows"] == n
+    assert report["arms"]["a"]["on_policy"]["windows"] == len(policy["arms"]["a"]["metrics"]["kl_per_sample"])
     assert report["arms"]["a"]["on_policy_minus_text_kl_mean"] == pytest.approx(0.1)
     assert report["arms"]["b"]["on_policy_minus_text_kl_mean"] == pytest.approx(-0.1)
     assert {"kl_p95", "kl_p99", "kl_max", "windows"} <= report["arms"]["a"]["on_policy"].keys()
@@ -1412,3 +1485,42 @@ def test_dual_report_binds_each_gate_to_its_population_and_teacher(tmp_path):
     (out / "held_out_eval" / "ids.safetensors").write_bytes(b"tampered")  # an unpublished/forged pair is refused
     with pytest.raises(TraceDisjointnessError):
         traces.dual_kl_report(text, policy, **kw)
+
+
+def test_checkpoint_binds_profile_reference_code_and_teacher_rechecks_it(tmp_path):
+    from prismaquant.on_policy_sampling import on_policy_checkpoint_identity
+    from prismaquant.pact_campaign_io import require_trace_pair
+
+    root = _model_dir(tmp_path)
+    assert on_policy_checkpoint_identity(root) == _checkpoint_oracle(root)
+    (root / "config.json").write_text('{"model_type":"deepseek_v41"}')
+    (root / "encoding").mkdir()
+    (root / "encoding/encoding.py").write_text("raise AssertionError")
+    (root / "inference").mkdir()
+    scripts = ["model", "kernel", "convert", "engram", "generate"]
+    expected = _checkpoint_oracle(root)["files"]
+    for name in scripts:
+        path = f"inference/{name}.py"
+        (root / path).write_text(name)
+        expected[path] = bytes_sha256hex(name.encode())
+    model = FakeModel(root)
+    model.checkpoint = on_policy_checkpoint_identity(root)
+    assert model.checkpoint == dict(files=expected, sha256=codec.sha256(expected))
+    assert traces.source_checkpoint_sha256(model.checkpoint) == expected["model.safetensors"]
+    out = tmp_path / "pair"
+    pins = generate_pair(model, FakeSampler(), CONFIG, out, backend="hf", eval_target_tokens=256)
+    spec, plan = _spec_for(out, pins, root), _plan(tmp_path)
+    require_trace_pair(spec, tmp_path, plan=plan)
+    source = root / "inference/model.py"
+    source.write_text("changed")
+    assert on_policy_checkpoint_identity(root)["sha256"] != model.checkpoint["sha256"]
+    with pytest.raises(TraceDisjointnessError, match="reference implementation"):
+        require_trace_pair(spec, tmp_path, plan=plan)
+    source.unlink()
+    with pytest.raises(FileNotFoundError):
+        on_policy_checkpoint_identity(root)
+    outside = tmp_path / "outside.py"
+    outside.write_text("model")
+    source.symlink_to(outside)
+    with pytest.raises(ValueError, match="escapes"):
+        on_policy_checkpoint_identity(root)

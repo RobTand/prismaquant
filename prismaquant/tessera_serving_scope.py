@@ -30,6 +30,7 @@ from .serving_scope_metadata import (
     recipe_serving_metadata,
     reconcile_explicit_tp,
     serving_scope_tp_degree,
+    serving_scope_world,
 )
 
 #: Row key of a structure stamped from the profile grammar, never by a producer.

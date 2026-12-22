@@ -122,8 +122,8 @@ naming both, an absent or null one is NOT VERIFIED, and a malformed one is
 REFUSED. The verdict then carries ``serving_source_sha256`` with the pinned
 and the served digests. Under a v2 pin the pin names no code, the key is
 never read, and the verdict is exactly what it was before v41. The header
-field is read beside :data:`_HEADER_FIELDS`, not in it, so a v2 verdict's
-``header`` block does not change for a trace that carries it. The check
+field is read separately from the engine reply, so a v2 verdict's header
+block does not change for a trace that carries it. The check
 rides this gate, so it is eager-only like the rest of it.
 
 Three outcomes, never two. ``agree`` needs the exact grade AND every module
@@ -141,8 +141,9 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from collections import Counter
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, Never, Sequence
 
 from . import frontier_trace_rs
 from .digests import is_sha256hex
@@ -165,9 +166,7 @@ EXACT_GRANULARITY = (
     "per token count M, per rank; the trace names its modules"
 )
 
-#: The two observation grades. ``EXACT`` is a trace that names its modules.
 EXACT = "exact"
-HISTOGRAM = "histogram"
 
 #: The only identity schema version this consumer reads (#509). A future
 #: version is refused rather than read as v1: its fields are not these fields.
@@ -181,24 +180,17 @@ RANK_SOURCE = "torch.distributed"
 #: The trace's ``kind`` against the artifact's ``scheme.structure``.
 TRACE_KIND_FOR_STRUCTURE = {"dense": "dense", "routed_moe": "moe"}
 
-_SHAPE = re.compile(r"^M(\*|[0-9]+):N([0-9]+):K([0-9]+)$")
 _LABEL_RANK = re.compile(r"^rank([0-9]+)(?::|$)")
-_ENTRY_STR_FIELDS = ("policy", "shape", "symbol", "decoder", "contract", "kind")
-
-#: ``rank`` and ``world_size`` are one fact, so they are stamped together.
-_HEADER_FIELDS = ("rank", "world_size", "rank_source", "rank_conflict",
-                  "platform", "identity_version")
-
-#: The producer's token for "this process never latched a platform". It is
-#: what a census already reads as "this record does not say", and this gate
-#: cannot bind a serve to a platform it never named: NOT VERIFIED, not a
-#: comparison against the priced one.
-UNKNOWN_PLATFORM = ""
-
 #: The per-entry identity fields the #509 schema adds. All three travel
 #: together: the names, the objects that have no stable name, and the
 #: dispatches that arrived without one.
 _IDENTITY_ENTRY_FIELDS = ("module_names", "unnamed_modules", "dispatches_without_prefix")
+_COUNTER_FIELDS = ("policy", "shape", "symbol", "decoder", "contract", "kind")
+_TRACE_SHAPE = re.compile(r"M(\*|[0-9]+):N([0-9]+):K([0-9]+)")
+
+
+def _wire_int(value: Any, minimum: int = 0) -> bool:
+    return type(value) is int and minimum <= value < 2**63
 
 
 class TesseraRouteTraceError(ValueError):
@@ -213,17 +205,19 @@ def _key(family: str, kind: str, contract: str) -> str:
     return f"{family}/{kind}/{contract}"
 
 
-def _decode(payload: Any, *, where: str) -> Mapping[str, Any]:
+def _decode(payload: Any, *, where: str, strict: bool = False) -> Mapping[str, Any]:
     """JSON-decode and schema-check one trace file."""
     if isinstance(payload, (bytes, str)):
         try:
-            payload = json.loads(payload)
-        except ValueError as exc:
+            payload = frontier_trace_rs.decode_trace_json(payload) if strict else json.loads(payload)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise RouteTraceNotVerified(
                 f"{where}: not readable JSON ({exc}); a partial or truncated "
                 "trace is not an observation") from exc
+        except (ValueError, RecursionError) as exc:
+            raise TesseraRouteTraceError(f"{where}: malformed JSON ({exc})") from exc
     if not isinstance(payload, Mapping):
-        raise RouteTraceNotVerified(f"{where}: trace is not a JSON object")
+        raise TesseraRouteTraceError(f"{where}: trace is not a JSON object")
     if payload.get("schema") != ROUTE_TRACE_SCHEMA:
         raise RouteTraceNotVerified(
             f"{where}: schema {payload.get('schema')!r} is not "
@@ -231,329 +225,119 @@ def _decode(payload: Any, *, where: str) -> Mapping[str, Any]:
     return payload
 
 
-def parse_trace_header(payload: Any, *, where: str) -> dict[str, Any]:
-    """The file header's additive identity stamps (#509).
+def _explain_decline(payload: Any, *, where: str) -> Never:
+    """Classify an engine refusal. No diagnostic can supply a served observation."""
+    doc = _decode(payload, where=where, strict=True)
+    entries = doc.get("entries")
+    if not isinstance(entries, list):
+        raise TesseraRouteTraceError(f"{where}: entries must be a list")
+    if doc.get("rank_conflict") is not None:
+        raise TesseraRouteTraceError(f"{where}: the serve recorded a later disagreeing rank identity")
 
-    ``rank``/``world_size``/``rank_source``/``rank_conflict``/``platform``,
-    plus the ``identity_version`` that says which entry schema the file
-    speaks. A legacy file stamps none of them and the consumer then knows the
-    trace is a histogram diagnosis: nothing but the path binds it to a rank.
-
-    What is here only classifies a malformed or self-contradictory header
-    (REFUSED); whether the identity is COMPLETE -- present, readable, bound to
-    a real rank -- is decided by :func:`trace_identity`, which owns the
-    not-verified cases. ``present`` records which fields the file actually
-    carries, because an absent ``rank_conflict`` is not a null one.
-
-    The version is read exactly: :data:`IDENTITY_VERSION` or nothing. A
-    different value is not "at least a version" -- its entry schema is not
-    this one -- so it can never qualify as v1.
-    """
-    document = _decode(payload, where=where)
-    header: dict[str, Any] = {field: document.get(field) for field in _HEADER_FIELDS}
-    header["present"] = sorted(field for field in _HEADER_FIELDS if field in document)
-    rank, world_size, platform = header["rank"], header["world_size"], header["platform"]
-    version = header["identity_version"]
-    for field in ("rank", "world_size"):
-        value = header[field]
-        if value is not None and (type(value) is not int or value < 0):
-            raise TesseraRouteTraceError(
-                f"{where}: header {field} must be a non-negative integer")
-    if rank is not None and world_size is not None and world_size < 1:
-        raise TesseraRouteTraceError(
-            f"{where}: header world_size must be a positive integer")
-    if rank is not None and world_size is not None and rank >= world_size:
-        raise TesseraRouteTraceError(
-            f"{where}: header rank {rank} is not below world_size {world_size}")
+    version = doc.get("identity_version")
+    rank, world = doc.get("rank"), doc.get("world_size")
+    platform, source = doc.get("platform"), doc.get("rank_source")
+    if version is not None and not _wire_int(version, -(2**63)):
+        raise TesseraRouteTraceError(f"{where}: header identity_version must be an integer")
+    if rank is not None and not _wire_int(rank):
+        raise TesseraRouteTraceError(f"{where}: header rank must be a non-negative integer")
+    if world is not None and not _wire_int(world, 1):
+        raise TesseraRouteTraceError(f"{where}: header world_size must be a positive integer")
+    if rank is not None and world is not None and rank >= world:
+        raise TesseraRouteTraceError(f"{where}: header rank must be less than world_size")
     if platform is not None and not isinstance(platform, str):
-        raise TesseraRouteTraceError(
-            f"{where}: header platform must be a string")
-    if version is not None and type(version) is not int:
-        raise TesseraRouteTraceError(
-            f"{where}: header identity_version must be an integer")
-    return header
+        raise TesseraRouteTraceError(f"{where}: header platform must be a string")
+    if source is not None and not isinstance(source, str):
+        raise TesseraRouteTraceError(f"{where}: header rank_source must be a string")
 
-
-def _identity_fields(
-    entry: Mapping[str, Any], *, at: str,
-) -> tuple[tuple[str, ...] | None, int | None, int | None]:
-    """One entry's ``(module_names, unnamed_modules, dispatches_without_prefix)``.
-
-    A legacy entry carries none of them and returns ``(None, None, None)``.
-    They travel together, and the count stays a fact about objects:
-    ``modules == len(module_names) + unnamed_modules``, which is what stops two
-    prefix-less objects from collapsing into the placeholder "1".
-
-    A field that is missing while its siblings are present is MISSING
-    METADATA -- ``RouteTraceNotVerified``, never a quiet fall back to the
-    counts. A field that is present and contradicts the others, or itself, is
-    REFUSED.
-    """
-    present = [field for field in _IDENTITY_ENTRY_FIELDS if entry.get(field) is not None]
-    if not present:
-        return None, None, None
-    if len(present) != len(_IDENTITY_ENTRY_FIELDS):
-        missing = [field for field in _IDENTITY_ENTRY_FIELDS if field not in present]
-        raise RouteTraceNotVerified(
-            f"{at}: stamps {', '.join(present)} without {', '.join(missing)}; the "
-            "#509 identity fields travel together, and a module count cannot "
-            "stand in for the names (#509)")
-    names = entry["module_names"]
-    if not isinstance(names, list):
-        raise TesseraRouteTraceError(
-            f"{at}: module_names must be a list of module prefixes")
-    for name in names:
-        if not isinstance(name, str) or not name:
-            raise TesseraRouteTraceError(
-                f"{at}: module_names entries must be non-empty strings")
-    if len(set(names)) != len(names):
-        repeated = sorted({name for name in names if names.count(name) > 1})
-        raise TesseraRouteTraceError(
-            f"{at}: module_names repeats {repeated}; one entry names each of its "
-            "modules once")
-    counts: list[int] = []
-    for field in ("unnamed_modules", "dispatches_without_prefix"):
-        value = entry[field]
-        if type(value) is not int or value < 0:
-            raise TesseraRouteTraceError(
-                f"{at}: {field} must be a non-negative integer")
-        counts.append(value)
-    unnamed, prefixless = counts
-    if len(names) + unnamed != entry["modules"]:
-        raise TesseraRouteTraceError(
-            f"{at}: module_names names {len(names)} module(s) and unnamed_modules "
-            f"is {unnamed} but modules={entry['modules']}; the count is the number "
-            "of unique served objects (#509)")
-    return tuple(sorted(names)), unnamed, prefixless
-
-
-def parse_route_trace_document(
-    payload: Any, *, where: str,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """One rank's ``(entries, header)`` in canonical form.
-
-    Raises :class:`RouteTraceNotVerified` when the file cannot serve as an
-    observation (wrong schema, no entries, compiled counts) and
-    :class:`TesseraRouteTraceError` when it claims to be one and is malformed.
-    """
-    document = _decode(payload, where=where)
-    header = parse_trace_header(document, where=where)
-    entries = document.get("entries")
-    if not isinstance(entries, list) or not entries:
-        raise RouteTraceNotVerified(
-            f"{where}: trace records no served dispatch; an empty trace is "
-            "not a clean bill")
-    parsed: list[dict[str, Any]] = []
-    seen: set[tuple[str, ...]] = set()
-    for index, entry in enumerate(entries):
-        at = f"{where}.entries[{index}]"
+    compiled = incomplete = no_prefix = False
+    identity_fields = 0 if version is None else len(_IDENTITY_ENTRY_FIELDS)
+    counters: set[tuple[str, ...]] = set()
+    witnesses: dict[int, set[str]] = {}
+    totals: Counter = Counter()
+    max_digits = sys.get_int_max_str_digits()
+    for entry in entries:
         if not isinstance(entry, Mapping):
-            raise TesseraRouteTraceError(f"{at}: entry is not an object")
-        for field in _ENTRY_STR_FIELDS:
-            value = entry.get(field)
-            if not isinstance(value, str) or not value:
-                raise TesseraRouteTraceError(f"{at}: {field} must be a non-empty string")
-        for field in ("launches", "modules"):
-            value = entry.get(field)
-            if type(value) is not int or value <= 0:
-                raise TesseraRouteTraceError(f"{at}: {field} must be a positive integer")
-        family, sep, residency = entry["policy"].partition(":")
-        if not sep or not family or not residency:
-            raise TesseraRouteTraceError(
-                f"{at}: policy {entry['policy']!r} is not '<family>:<residency>'")
-        match = _SHAPE.match(entry["shape"])
-        if match is None:
-            raise TesseraRouteTraceError(
-                f"{at}: shape {entry['shape']!r} is not 'M<tokens>:N<rows>:K<cols>'")
-        if match.group(1) == "*":
-            raise RouteTraceNotVerified(
-                f"{at}: shape {entry['shape']!r} was written while torch.compile "
-                "traced, where one graph serves every M and the count is not a "
-                "launch count; serve eager to observe routes")
-        if entry["kind"] not in TRACE_KIND_FOR_STRUCTURE.values():
-            raise TesseraRouteTraceError(f"{at}: unknown kind {entry['kind']!r}")
-        identity = tuple(entry[field] for field in _ENTRY_STR_FIELDS)
-        if identity in seen:
-            raise TesseraRouteTraceError(f"{at}: duplicate counter key {identity}")
-        seen.add(identity)
-        module_names, unnamed_modules, dispatches_without_prefix = _identity_fields(
-            entry, at=at)
-        parsed.append({
-            "family": family,
-            "residency": residency,
-            "m": int(match.group(1)),
-            "n": int(match.group(2)),
-            "k": int(match.group(3)),
-            "symbol": entry["symbol"],
-            "decoder": entry["decoder"],
-            "contract": entry["contract"],
-            "kind": entry["kind"],
-            "launches": entry["launches"],
-            "modules": entry["modules"],
-            "module_names": module_names,
-            "unnamed_modules": unnamed_modules,
-            "dispatches_without_prefix": dispatches_without_prefix,
-        })
-    return parsed, header
-
-
-def parse_route_trace(payload: Any, *, where: str) -> list[dict[str, Any]]:
-    """Validate one rank's trace and return its entries in canonical form.
-
-    Raises :class:`RouteTraceNotVerified` when the file cannot serve as an
-    observation (wrong schema, no entries, compiled counts) and
-    :class:`TesseraRouteTraceError` when it claims to be one and is malformed.
-    """
-    entries, _header = parse_route_trace_document(payload, where=where)
-    return entries
-
-
-def trace_identity(
-    entries: Sequence[Mapping[str, Any]], header: Mapping[str, Any], *, where: str,
-) -> str:
-    """``EXACT`` when the identity is complete, ``HISTOGRAM`` when there is none.
-
-    Everything in between is MISSING OR UNKNOWN identity, which is
-    ``RouteTraceNotVerified``: a version without names, names without a
-    version, an entry that names some of its modules and not others, a version
-    this consumer does not read, a rank that was never observed, a
-    ``rank_source`` that is not ``torch.distributed``, an absent
-    ``rank_conflict`` field, a platform the process never latched, or a module
-    the serve could not name. None of those can qualify, and none of them may
-    fall back to the legacy counts -- that is also why a legacy file
-    (``HISTOGRAM``) is a diagnosis and never an agreement.
-
-    A non-null ``rank_conflict`` is the one identity fact that is a CONFLICT
-    rather than a gap: the producer observed a later, disagreeing rank and
-    recorded it instead of adopting it, so the serve is not one identity.
-    """
-    declared = header["identity_version"]
-    named = sum(1 for entry in entries if entry["module_names"] is not None)
-    if declared is None and named == 0:
-        return HISTOGRAM
-    if declared is None:
-        raise RouteTraceNotVerified(
-            f"{where}: {named} of {len(entries)} entries name their modules but "
-            "the header stamps no identity_version; this consumer will not guess "
-            "which entry schema the file speaks (#509)")
-    if declared != IDENTITY_VERSION:
-        raise RouteTraceNotVerified(
-            f"{where}: header identity_version is {declared!r}; this consumer "
-            f"reads exactly {IDENTITY_VERSION}, and a later version's fields are "
-            "not these fields (#509)")
-    if named != len(entries):
-        raise RouteTraceNotVerified(
-            f"{where}: identity_version {declared} but only {named} of "
-            f"{len(entries)} entries name their modules; a file that names some "
-            "modules and not others is not one observation (#509)")
-    if header["rank"] is None or header["world_size"] is None:
-        raise RouteTraceNotVerified(
-            f"{where}: the header stamps rank={header['rank']!r} "
-            f"world_size={header['world_size']!r} (rank_source="
-            f"{header['rank_source']!r}); a process that never joined a group "
-            "cannot bind a trace to a rank (#509)")
-    if header["rank_source"] != RANK_SOURCE:
-        raise RouteTraceNotVerified(
-            f"{where}: the header stamps rank_source={header['rank_source']!r}, "
-            f"not {RANK_SOURCE!r}; the rank it carries is not one this gate can "
-            "bind the trace to (#509)")
-    if "rank_conflict" not in header["present"]:
-        raise RouteTraceNotVerified(
-            f"{where}: the header carries no rank_conflict field, so the file "
-            "does not say whether a later rank observation disagreed (#509)")
-    if header["rank_conflict"] is not None:
-        raise TesseraRouteTraceError(
-            f"{where}: the serve recorded a later disagreeing rank identity "
-            f"({header['rank_conflict']}); its counts and its header are not one "
-            "identity, which is a conflict and not a missing field (#509)")
-    if header["platform"] in (None, UNKNOWN_PLATFORM):
-        raise RouteTraceNotVerified(
-            f"{where}: the header stamps platform={header['platform']!r}; the "
-            "process never latched a platform, so which platform executed these "
-            "routes is unknown (#509)")
-    unnamed = sum(entry["unnamed_modules"] for entry in entries)
-    prefixless = sum(entry["dispatches_without_prefix"] for entry in entries)
-    if unnamed or prefixless:
-        raise RouteTraceNotVerified(
-            f"{where}: the serve reports {unnamed} module(s) with no stable "
-            f"prefix and {prefixless} dispatch(es) without one; this gate compares "
-            "per module and a count is not a name, so the legacy counts do not "
-            "stand in for them (#509)")
-    return EXACT
-
-
-def exact_served_modules(
-    entries: Sequence[Mapping[str, Any]], *, where: str,
-) -> dict[str, str]:
-    """One rank's ``{module prefix: '<family>/<kind>/<contract>'}``.
-
-    Every token count must name the same modules under the same contracts, and
-    no module may ride two contracts in one forward: that is what makes the
-    comparison per module rather than per count.
-    """
-    by_m: dict[int, dict[str, str]] = {}
-    for entry in entries:
-        names = entry["module_names"]
-        if names is None:
-            raise TesseraRouteTraceError(
-                f"{where}: entry at M={entry['m']} names no modules")
-        key = _key(entry["family"], entry["kind"], entry["contract"])
-        named = by_m.setdefault(entry["m"], {})
-        for name in names:
-            if name in named:
-                raise TesseraRouteTraceError(
-                    f"{where}: module {name!r} dispatched under {named[name]} and "
-                    f"{key} in one forward (M={entry['m']}); one module holds one "
-                    "activation contract")
-            named[name] = key
-    reference_m = min(by_m)
-    reference = dict(sorted(by_m[reference_m].items()))
-    for m in sorted(by_m):
-        other = dict(sorted(by_m[m].items()))
-        if other == reference:
+            raise TesseraRouteTraceError(f"{where}: entry is not an object")
+        for key in _COUNTER_FIELDS:
+            if not isinstance(entry.get(key), str) or not entry[key]:
+                raise TesseraRouteTraceError(f"{where}: invalid {key}")
+        counter = tuple(entry[key] for key in _COUNTER_FIELDS)
+        policy, shape, _, _, _, kind = counter
+        family, _, residency = policy.partition(":")
+        if not family or not residency:
+            raise TesseraRouteTraceError(f"{where}: invalid policy")
+        if kind not in ("dense", "moe"):
+            raise TesseraRouteTraceError(f"{where}: invalid kind")
+        if counter in counters:
+            raise TesseraRouteTraceError(f"{where}: duplicate counter key")
+        counters.add(counter)
+        match = _TRACE_SHAPE.fullmatch(shape)
+        if not match or (max_digits and any(len(digits) > max_digits for digits in match.groups())):
+            raise TesseraRouteTraceError(f"{where}: invalid shape")
+        token_text = match[1]
+        tokens = None if token_text == "*" else int(token_text)
+        if tokens is not None and tokens >= 2**64:
+            raise TesseraRouteTraceError(f"{where}: invalid token count")
+        compiled |= tokens is None
+        if not _wire_int(entry.get("launches"), 1):
+            raise TesseraRouteTraceError(f"{where}: invalid launch count")
+        modules = entry.get("modules")
+        if not _wire_int(modules, 1):
+            raise TesseraRouteTraceError(f"{where}: invalid module count")
+        names, unnamed, prefixless = (entry.get(key) for key in _IDENTITY_ENTRY_FIELDS)
+        if ((names is not None and (not isinstance(names, list)
+                                     or any(not isinstance(name, str) or not name for name in names)))
+                or (unnamed is not None and not _wire_int(unnamed))
+                or (prefixless is not None and not _wire_int(prefixless))
+                or (names is not None and unnamed is not None and len(names) + unnamed != modules)):
+            raise TesseraRouteTraceError(f"{where}: invalid identity for modules={modules}")
+        if names is not None and len(set(names)) != len(names):
+            raise TesseraRouteTraceError(f"{where}: repeated module name in one entry")
+        incomplete |= sum(value is not None for value in (names, unnamed, prefixless)) != identity_fields
+        no_prefix |= bool(unnamed or prefixless)
+        if tokens is None:
             continue
-        differing = [name for name in sorted(set(reference) | set(other))
-                     if reference.get(name) != other.get(name)]
-        shown, rest = _sample(differing)
-        items = [
-            f"{name}: M={reference_m} {reference.get(name)}, M={m} {other.get(name)}"
-            for name in shown]
-        if rest is not None:
-            items.append(rest)
-        detail = ", ".join(items)
-        raise TesseraRouteTraceError(
-            f"{where}: the served modules differ between token counts: {detail}; "
-            "every forward dispatches every quantized module once, so a module "
-            "absent at one M or riding another contract at one M is a route "
-            "change inside the serve")
-    return reference
+        totals[tokens] += modules
+        if names is None:
+            continue
+        seen = witnesses.setdefault(tokens, set())
+        for name in names:
+            if name in seen:
+                raise TesseraRouteTraceError(f"{where}: module {name!r} dispatched under multiple entries at M={tokens}")
+            seen.add(name)
 
-
-def served_histogram(entries: Sequence[Mapping[str, Any]], *, where: str) -> dict[str, Any]:
-    """One rank's served module histogram, required equal at every M."""
-    by_m: dict[int, Counter] = {}
-    for entry in entries:
-        by_m.setdefault(entry["m"], Counter())[
-            _key(entry["family"], entry["kind"], entry["contract"])] += entry["modules"]
-    token_counts = sorted(by_m)
-    reference_m = token_counts[0]
-    reference = dict(sorted(by_m[reference_m].items()))
-    for m in token_counts[1:]:
-        other = dict(sorted(by_m[m].items()))
-        if other != reference:
-            raise TesseraRouteTraceError(
-                f"{where}: the served module histogram differs between token "
-                f"counts: M={reference_m} {reference} but M={m} {other}; every "
-                "forward dispatches every quantized module once, so a module "
-                "absent at one M or counted twice at one M is a route change "
-                "inside the serve")
-    return {
-        "histogram": reference,
-        "token_counts": token_counts,
-        "symbols": sorted({entry["symbol"] for entry in entries}),
-        "decoders": sorted({entry["decoder"] for entry in entries}),
-        "residencies": sorted({entry["residency"] for entry in entries}),
-    }
+    if not entries:
+        raise RouteTraceNotVerified(f"{where}: trace records no served dispatch")
+    if compiled:
+        raise RouteTraceNotVerified(f"{where}: compiled trace has no launch count")
+    if incomplete or version not in (None, IDENTITY_VERSION):
+        raise RouteTraceNotVerified(f"{where}: entries must name their modules under identity_version 1")
+    if no_prefix:
+        raise RouteTraceNotVerified(
+            f"{where}: the serve reports modules with no stable prefix and a count is not a name")
+    if version is not None:
+        if rank is None or world is None or source != RANK_SOURCE:
+            raise RouteTraceNotVerified(f"{where}: rank, world_size or rank_source is unknown")
+        if "rank_conflict" not in doc:
+            raise RouteTraceNotVerified(f"{where}: the header carries no rank_conflict field")
+        if platform in (None, ""):
+            raise RouteTraceNotVerified(f"{where}: process never latched a platform")
+    if len(set(totals.values())) > 1:
+        raise TesseraRouteTraceError(f"{where}: module count differs between token counts")
+    if witnesses:
+        first = min(witnesses)
+        for m in sorted(witnesses):
+            changed = witnesses[first] ^ witnesses[m]
+            if changed:
+                shown, rest = _sample(sorted(changed))
+                items = [f"{name}: M={first} {'present' if name in witnesses[first] else None}, "
+                         f"M={m} {'present' if name in witnesses[m] else None}" for name in shown]
+                if rest:
+                    items.append(rest)
+                raise TesseraRouteTraceError(
+                    f"{where}: the served modules differ between token counts: {', '.join(items)}")
+    raise TesseraRouteTraceError(f"{where}: pq-frontier-trace-rs declined the trace")
 
 
 def payload_family_for_grid(grid: str, formats: Mapping[str, Mapping[str, Any]], *, where: str) -> str:
@@ -922,18 +706,14 @@ def _compare_route_traces(
     try:
         for label, payload in traces:
             where = f"trace[{label}]"
-            engine = frontier_trace_rs.route_trace(payload)
-            if engine is not None:
-                headers[label], grades[label], served_by_rank[label], modules = engine
-                if grades[label] == EXACT:
-                    served_modules[label] = modules
-                continue
-            entries, header = parse_route_trace_document(payload, where=where)
-            headers[label] = header
-            grades[label] = trace_identity(entries, header, where=where)
-            served_by_rank[label] = served_histogram(entries, where=where)
+            try:
+                headers[label], grades[label], served_by_rank[label], modules = frontier_trace_rs.route_trace(payload)
+            except frontier_trace_rs.TraceDeclined as exc:
+                if exc.__cause__ is not None:
+                    raise TesseraRouteTraceError(f"{where}: {exc}") from exc
+                _explain_decline(payload, where=where)
             if grades[label] == EXACT:
-                served_modules[label] = exact_served_modules(entries, where=where)
+                served_modules[label] = modules
     except RouteTraceNotVerified as exc:
         return _finish(NOT_VERIFIED, f"NOT VERIFIED: {exc}")
     except TesseraRouteTraceError as exc:

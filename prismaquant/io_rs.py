@@ -15,23 +15,25 @@ path, so every no-follow open, stat fence and error text stays in Python.
   returns the digest of all of it (``pact_campaign_package._stable_shard``).
 * :func:`hash_files` hashes whole files on a pool of ``workers`` threads,
   by default the process's CPU affinity.
+* :func:`pread_batch` reads independent spans into disjoint buffer ranges.
 * :func:`check_safetensors_header` applies the strict safetensors rules.
 * :class:`SpillRing` queues reads and writes on caller buffers, with
-  ``O_DIRECT`` where the file system takes it (Python reference without it).
+  ``O_DIRECT`` where the file system takes it.
 """
 from __future__ import annotations
 
+from array import array
 from collections import Counter
-from itertools import count
 import ctypes
+from operator import index
 import os
 import threading
 
 from .digests import is_sha256hex
-from .rust_engines import load_sealed_cdylib, locate_engine, optional_engine
+from .rust_engines import load_sealed_cdylib, locate_engine
 
 LIB_ENV, SHA_ENV = "PQ_IO_RS", "PQ_IO_RS_SHA256"
-ABI_VERSION = 1
+ABI_VERSION = 2
 calls: Counter = Counter()
 TRUNCATED, LONGER, SHORT_WRITE = 1, 2, 3
 _HEADER_FAULTS = ("too short", "length out of range", "not JSON", "not an object", "metadata not str->str",
@@ -43,6 +45,7 @@ _SIGNATURES = {
     "copy_hash": [_I32, _I32, _U64, _U64, _P],
     "write_concat": [_I32, _P, _U64, _U64, _P, _P, _P, _P, _P],
     "hash_files": [_U64, _P, _P, ctypes.c_uint32, _P, _P],
+    "pread_batch": [_U64, _P, _P, _P, _P, ctypes.c_uint32, _P],
     "check_header": [_I32, _U64, _U64, _P, _P],
     "ring_new": [_I32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, _U64, _P],
     "ring_submit": [_P, ctypes.c_uint32, _P, _U64, _U64, _P],
@@ -67,13 +70,8 @@ class IoRsError(RuntimeError):
     """A configuration fault or an internal library error: never a fallback."""
 
 
-def library() -> ctypes.CDLL | None:
-    """Callers with a Python implementation can run without the library."""
-    engine = optional_engine("pq-io-rs")
-    return None if engine is None else _library(*engine)
-
-
-def _library(path: str, pin: str | None) -> ctypes.CDLL:
+def library() -> ctypes.CDLL:
+    path, pin = locate_engine("pq-io-rs")
     if not is_sha256hex(pin):
         raise IoRsError(f"{LIB_ENV} requires its lowercase SHA-256 in {SHA_ENV}")
     if not path.startswith("/") or path.startswith("//") or os.path.normpath(path) != path:
@@ -90,10 +88,6 @@ def _library(path: str, pin: str | None) -> ctypes.CDLL:
     if isinstance(lib, IoRsError):
         raise lib
     return lib
-
-
-def _native_library() -> ctypes.CDLL:
-    return _library(*locate_engine("pq-io-rs"))
 
 
 def _raise(code: int, what: str):
@@ -152,7 +146,7 @@ def read_hash_into(fd: int, offset: int, address: int, length: int, eof: bool) -
     file to end at ``offset + length``.
     """
     out = _digest()
-    code = _check(_native_library().pqio_read_hash(fd, offset, address or None, length, int(eof), out),
+    code = _check(library().pqio_read_hash(fd, offset, address or None, length, int(eof), out),
                   "read_hash", (TRUNCATED, LONGER))
     return None if code else bytes(out).hex()
 
@@ -160,7 +154,7 @@ def read_hash_into(fd: int, offset: int, address: int, length: int, eof: bool) -
 def copy_hash(src: int, dst: int, offset: int, length: int) -> str:
     """Copy ``length`` bytes of ``src`` from ``offset`` to ``dst``'s position; their SHA-256."""
     out = _digest()
-    code = _check(_native_library().pqio_copy_hash(src, dst, offset, length, out), "copy_hash",
+    code = _check(library().pqio_copy_hash(src, dst, offset, length, out), "copy_hash",
                   (TRUNCATED, SHORT_WRITE))
     if code == TRUNCATED:
         raise RuntimeError("source extent truncated while copying")
@@ -174,10 +168,54 @@ def write_concat(dst: int, head: bytes, spans) -> tuple[str, int] | None:
     spans = list(spans)
     fds = (ctypes.c_int32 * len(spans))(*(fd for fd, _, _ in spans))
     out, total = _digest(), ctypes.c_uint64()
-    code = _check(_native_library().pqio_write_concat(
+    code = _check(library().pqio_write_concat(
         dst, head, len(head), len(spans), fds, _u64s([b for _, b, _ in spans]),
         _u64s([e for _, _, e in spans]), out, ctypes.byref(total)), "write_concat", (TRUNCATED,))
     return None if code else (bytes(out).hex(), total.value)
+
+
+def pread_span(target, destination: range, offset: int):
+    """Plan a batch read for an (fd, buffer index) pair and a byte range."""
+    if destination.step != 1:
+        raise ValueError("pread_batch needs a contiguous destination")
+    fd, plane = target
+    return fd, offset, plane, destination.start, len(destination)
+
+
+def pread_batch(buffers, spans, *, workers: int | None = None) -> None:
+    """Read (fd, file offset, buffer index, destination offset, length) byte spans.
+
+    Keep descriptors open and buffers exclusive until return. On any error,
+    discard the outputs. Other reads can finish before a failure is reported.
+    """
+    workers = min(16, len(os.sched_getaffinity(0))) if workers is None else index(workers)
+    if not 0 <= workers < 2**32:
+        raise ValueError("invalid pread_batch worker count")
+    fds, offsets, lengths = array("i"), array("Q"), array("Q")
+    addresses = array("Q" if ctypes.sizeof(_P) == 8 else "I")
+    owners = [_io_rs_view(buf, True) for buf in buffers]
+    try:
+        for span in spans:
+            fd, offset, plane, start, length = map(index, span)
+            if not (0 <= fd < 2**31 and 0 <= offset < 2**64 and 0 <= plane < len(owners)
+                    and start >= 0 and 0 <= length <= owners[plane][2] - start):
+                raise ValueError(f"invalid pread_batch span {len(fds)}")
+            fds.append(fd)
+            offsets.append(offset)
+            lengths.append(length)
+            addresses.append(owners[plane][1] + start)
+        n = len(fds)
+        codes = (_I32 * n)()
+        _check(library().pqio_pread_batch(
+            n, fds.buffer_info()[0], offsets.buffer_info()[0], lengths.buffer_info()[0],
+            addresses.buffer_info()[0], workers, codes), "pread_batch")
+    finally:
+        del owners
+    for i, code in enumerate(codes):
+        if code == TRUNCATED:
+            raise EOFError(f"pread_batch span {i} truncated")
+        if code:
+            _check(code, f"pread_batch span {i}")
 
 
 def hash_files(files, workers: int | None = None) -> list[str | BaseException]:
@@ -191,7 +229,7 @@ def hash_files(files, workers: int | None = None) -> list[str | BaseException]:
     out = (ctypes.c_ubyte * (32 * len(files)))()
     codes = (ctypes.c_int32 * len(files))()
     fds = (ctypes.c_int32 * len(files))(*(fd for fd, _ in files))
-    _check(_native_library().pqio_hash_files(len(files), fds, _u64s([n for _, n in files]), workers, out, codes),
+    _check(library().pqio_hash_files(len(files), fds, _u64s([n for _, n in files]), workers, out, codes),
            "hash_files")
     results: list[str | BaseException] = []
     for i, code in enumerate(codes):
@@ -209,7 +247,7 @@ def check_safetensors_header(fd: int, *, max_bytes: int = 100_000_000) -> tuple[
     """``(payload base, tensor count)`` of a header that passes the strict rules; else ``ValueError``."""
     base, tensors = ctypes.c_uint64(), ctypes.c_uint64()
     size = os.fstat(fd).st_size
-    code = _check(_native_library().pqio_check_header(fd, size, max_bytes, ctypes.byref(base), ctypes.byref(tensors)),
+    code = _check(library().pqio_check_header(fd, size, max_bytes, ctypes.byref(base), ctypes.byref(tensors)),
                   "check_header", range(10, 10 + len(_HEADER_FAULTS)))
     if code:
         raise ValueError(f"safetensors header refused: {_HEADER_FAULTS[code - 10]}")
@@ -227,8 +265,7 @@ class SpillRing:
     first failure, by ticket, among ops not waited for. ``O_DIRECT`` is used
     when ``direct`` and the file system and every op allow it; ``counters``
     reports the fallback. The ring does not verify bytes: the reader holds
-    them to the digest it recorded. Without the library each op runs at
-    submit, in the calling thread. A ring is refused in a forked child: its
+    them to the digest it recorded. A ring is refused in a forked child: its
     workers did not cross the fork.
     """
 
@@ -236,15 +273,13 @@ class SpillRing:
 
     def __init__(self, fd: int, *, workers: int | None = None, depth: int = 2, direct: bool = True,
                  align: int = 4096):
-        self._lib, self._fd, self._owners, self._results = library(), fd, {}, {}
-        self._tickets, self._counts = count(), dict.fromkeys(self._KEYS, 0)
+        self._lib, self._owners = library(), {}
         self._pid, self._gate, self._inflight, self._handle = os.getpid(), threading.Condition(), 0, None
         self._closing = False
-        if self._lib is not None:
-            handle = ctypes.c_void_p()
-            _check(self._lib.pqio_ring_new(fd, workers or min(4, len(os.sched_getaffinity(0))), depth,
-                                           int(direct), align, ctypes.byref(handle)), "ring_new")
-            self._handle = handle
+        handle = ctypes.c_void_p()
+        _check(self._lib.pqio_ring_new(fd, workers or min(4, len(os.sched_getaffinity(0))), depth,
+                                       int(direct), align, ctypes.byref(handle)), "ring_new")
+        self._handle = handle
 
     def __enter__(self):
         return self
@@ -277,30 +312,10 @@ class SpillRing:
         owner = buffer
         if address is None:
             owner, address, nbytes = _io_rs_view(buffer, bool(kind))
-        if self._lib is None:
-            return self._run(kind, address, nbytes, offset)
         ticket = ctypes.c_uint64()
         _check(self._native("submit", kind, address, nbytes, offset, ctypes.byref(ticket)), "ring_submit")
         self._owners[ticket.value] = owner
         return ticket.value
-
-    def _run(self, kind, address, nbytes, offset) -> int:
-        view = (ctypes.c_char * nbytes).from_address(address) if nbytes else bytearray(0)
-        ticket = next(self._tickets)
-        try:
-            done = 0
-            while done < nbytes:
-                part = memoryview(view)[done:]
-                moved = os.preadv(self._fd, [part], offset + done) if kind else os.pwrite(self._fd, part, offset + done)
-                if moved <= 0:
-                    raise RuntimeError("spill read truncated" if kind else "spill short write")
-                done += moved
-            self._counts["buffered_ops"] += 1
-            self._counts["bytes_read" if kind else "bytes_written"] += nbytes
-            self._results[ticket] = None
-        except (OSError, RuntimeError) as exc:
-            self._results[ticket] = exc
-        return ticket
 
     def write(self, buffer, offset: int, *, address: int | None = None, nbytes: int | None = None) -> int:
         """Queue a write of ``buffer`` (or ``nbytes`` at ``address``, kept alive by ``buffer``) at ``offset``."""
@@ -318,14 +333,6 @@ class SpillRing:
 
     def wait(self, ticket: int) -> None:
         """Block until ``ticket`` completes; raise its failure."""
-        self._same_process()
-        if self._lib is None:
-            if ticket not in self._results:
-                raise IoRsError(f"spill ticket {ticket} is unknown or already waited for")
-            error = self._results.pop(ticket)
-            if error is not None:
-                raise error
-            return
         code = self._native("wait", ticket)
         # Only a wait that ran releases the export; a refused one leaves it to close().
         self._owners.pop(ticket, None)
@@ -333,9 +340,6 @@ class SpillRing:
 
     @property
     def counters(self) -> dict[str, int]:
-        self._same_process()
-        if self._lib is None:
-            return dict(self._counts)
         out = (ctypes.c_uint64 * 5)()
         _check(self._native("counters", out), "ring_counters")
         return dict(zip(self._KEYS, out))
@@ -348,12 +352,6 @@ class SpillRing:
         interrupted while it waits can be called again and still frees the ring.
         """
         self._same_process()
-        if self._lib is None:
-            errors = [e for e in self._results.values() if e is not None]
-            self._results.clear()
-            if errors:
-                raise errors[0]
-            return
         with self._gate:
             if self._handle is None:
                 return

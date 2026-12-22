@@ -1014,11 +1014,11 @@ def require_canonical_subfamily(value: object, *, owner: str) -> str:
 
 def format_subfamily(canonical: str) -> str | None:
     """The Tessera family a rung name belongs to, or ``None`` if it parses to none."""
-    from .tessera_formats import parse_tessera_format_name, TesseraFormatError
+    from .tessera_formats import parse_tessera_format_name
 
     try:
         parsed = parse_tessera_format_name(canonical)
-    except TesseraFormatError:
+    except ValueError:  # TesseraFormatError, or an invalid scale-group suffix
         return None
     return None if parsed is None else parsed[0].name
 

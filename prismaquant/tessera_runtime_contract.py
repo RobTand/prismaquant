@@ -452,14 +452,16 @@ TESSERA_DEV_PIN_ENV = "PRISMAQUANT_TESSERA_DEV_PIN"
 #: Contract v87 adds 12 Qwen4 cells and updates both Qwen4 construction rows.
 #: Contract v88 adds 16 Qwen4 cells (incl. full-band E4M3 T1 and E2M1 T2 routed from R128) and updates both Qwen4 construction rows.
 #: Contract v89 retains all 82 cells and adds 16 Qwen4 cells for image 008bfe7b (TP1, resident, eager).
-TESSERA_DEV_PIN_COMMIT = "d5fab08085aa2551cfaa8a69d392cc5c262f7fb9"
+#: At fd7b0af2d198 contract v89 retains all 98 cells, adds 8 Qwen4 cells for image 593d0337 and the
+#: tessera_mcw1_gather_ extension, and moves both Qwen4 construction rows to that image.
+TESSERA_DEV_PIN_COMMIT = "fd7b0af2d198846d243c71414a763b6dd2ebd17e"
 
 #: sha256 of ``tessera/serving/runtime_contract.json`` at that commit -- the
 #: bytes a human read when the answer below was accepted.  Recorded, and
 #: compared into provenance against the bytes this run read, so prose-only
 #: drift is visible; it is not the refusal.
 TESSERA_DEV_PIN_CONTRACT_SHA256 = (
-    "5884ee14d92bb99e795b2795fa428df68aa50be722a9f69efba2c80d727565f7"
+    "30ffb63da2cd8daaf5a7c3484c09723061a8ffdea28c8be2d3fbaeb87707acef"
 )
 
 #: Reviewed admission values, separate from the installed runtime's identity.

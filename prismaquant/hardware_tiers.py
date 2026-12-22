@@ -25,10 +25,11 @@ MEMORY = ("device", "pinned")
 class Tier(NamedTuple):
     name: str  # "device", "pinned" or a scratch directory
     bytes_per_second: float
-    admits: Callable[[int], bool]  # whether the tier can hold this many bytes of planes
+    admits: Callable[[int], bool]  # whether the tier can hold this many additional bytes of planes
     rdma: bool = False
     numa_bind: Callable[[int, int], object] | None = None  # places the host buffers an rdma tier's reads fill
     host_fits: Callable[[int], bool] | None = None  # whether the host holds this many bytes of a directory's staging buffers
+    max_bytes: float = math.inf  # cumulative byte ceiling across planes placed on this tier
 
 
 def scratch_tiers(cap, declared, *, fits, beside=(0, 0), headroom=0.10, binder=None):
@@ -64,8 +65,11 @@ def scratch_tiers(cap, declared, *, fits, beside=(0, 0), headroom=0.10, binder=N
             return False, None
     from .perturbed_x_cache import declared_scratch_tiers
     placed = [(d, *bound(d)) for d in declared_scratch_tiers(declared)]
-    return memory + [Tier(d["path"], d.get("bytes_per_second", 0), admits_disk(d["path"], d.get("max_bytes", math.inf)),
-                          d.get("rdma", False), hook, host_fits) for d, available, hook in placed if available]
+    def disk_tier(d, hook):
+        limit = d.get("max_bytes", math.inf)
+        return Tier(d["path"], d.get("bytes_per_second", 0), admits_disk(d["path"], limit),
+                    d.get("rdma", False), hook, host_fits, limit)
+    return memory + [disk_tier(d, hook) for d, available, hook in placed if available]
 
 
 class _Slab:
@@ -182,7 +186,10 @@ def planes(tiers, scope, device, stages=3):
             tier, nbytes = tiers[i], slot * len(share)
             try:
                 # A pinned slab is one pinned request, and the guard is asked for what that request holds.
-                if not tier.admits(placed[i] + (pinned_allocation_bytes(nbytes) if tier.name == "pinned" else nbytes)):
+                # Live memory slabs and posix_fallocate'd disk stores are already reflected in admits(),
+                # so placed[i] enforces only the cumulative max_bytes ceiling across planes on the tier.
+                need = pinned_allocation_bytes(nbytes) if tier.name == "pinned" else nbytes
+                if not (placed[i] + need <= tier.max_bytes) or not tier.admits(need):
                     return None
                 if tier.name in MEMORY:
                     return _Slab(shape, dtype, share, device if tier.name == "device" else "cpu", tier.name == "pinned")
@@ -210,7 +217,7 @@ def planes(tiers, scope, device, stages=3):
                         scope.push(attempt.pop_all())
                         for n, (i, plane) in enumerate(zip(members, opened)):
                             nbytes, mode = slot * len(keys[n::k]), ""
-                            if isinstance(plane, _Disk):  # The next guard reading already includes a live memory slab.
+                            if isinstance(plane, _Disk):  # Live readings already include prior slabs and fallocated files; placed tracks max_bytes.
                                 placed[i] += nbytes
                                 mode = f" ({plane.store.io_mode} I/O)"
                             print(f"[scratch] {name} plane: {nbytes} bytes on tier {tiers[i].name}{mode}", flush=True)

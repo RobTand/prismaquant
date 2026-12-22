@@ -189,6 +189,11 @@ def _polyfill_transformers() -> None:
         _register_qwen3()
     except Exception:
         pass
+    try:
+        from .vendored.registration import register_deepseek_v41
+        register_deepseek_v41()
+    except Exception:
+        pass
 
 
 @_contextlib.contextmanager

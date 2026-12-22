@@ -11,7 +11,7 @@ from itertools import chain, pairwise
 from math import ceil, floor
 from pathlib import Path
 
-from .activation_operators import candidate_activation, resolve_activation_contract
+from .utq_lane import trellis_lane
 from .commingling_receipt import (
     COMMINGLING_RECEIPT_SCHEMA, BoundaryRow, CheckpointRow, ComminglingReceipt, ComminglingScope,
     EvidenceRef, FusedAdditiveModel, LatencyPrice, RateBracketModel, ResidentInventoryRow, RoutedClassAdditiveModel,
@@ -22,7 +22,7 @@ from .contract_checks import Contract
 from .cost_stage_checkpoint import publish_new_bytes
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex
 from .pact_v2_binder import (
-    BlockOption, Number, OperatorUse, PinnedFile, _Inventory, _bind_option, _check_site_bindings, exact_column, parse_tessera_format_name,
+    BlockOption, Number, OperatorUse, PinnedFile, _Inventory, _bind_option, _check_site_bindings, _parse_tessera_rung, exact_column,
 )
 
 from typing import TYPE_CHECKING
@@ -45,13 +45,20 @@ def _candidate_pairs(value, *, where) -> tuple[tuple[str, str], ...]:
     return tuple(pairs)
 
 
-def _validated_menu(value, *, structure, where, allow_empty: bool = False) -> dict[str, str]:
+def _schedule_family(fmt, structure, *, bind):
+    if (lane := trellis_lane(fmt)) is not None:
+        return lane.format_lane(fmt)[0]
+    parsed = _parse_tessera_rung(fmt, structure)
+    return parsed[0].name if parsed else None
+
+
+def _validated_menu(value, *, structure, where, allow_empty: bool = False, bind=False) -> dict[str, str]:
     pairs = _candidate_pairs(value, where=where)
     check.require(allow_empty or pairs, f"{where} is empty or missing")
     menu = {fmt: tag for tag, fmt in pairs}
     check.require(len(menu) == len(pairs) == len(set(menu.values())), f"{where} has duplicate candidates")
     for fmt in menu:
-        check.require(parse_tessera_format_name(fmt, structure=structure) is not None, f"invalid Tessera format {fmt!r}")
+        check.require(_schedule_family(fmt, structure, bind=bind) is not None, f"invalid Tessera format {fmt!r}")
     return menu
 
 
@@ -201,15 +208,12 @@ class _MeasuredOptions:
         families = set()
         owners = []
         for module, fmt in manifest.items():
-            parsed = parse_tessera_format_name(fmt, structure=self.scope.structure)
+            family = _schedule_family(fmt, self.scope.structure, bind=True)
             ranks = self.shards.get(module)
-            check.require(parsed and ranks, f"unattested fixed Tessera frame {module}/{fmt}")
-            family, rung = parsed
-            families.add(family.name)
-            operator = resolve_activation_contract(family.name, candidate_activation(fmt))
+            check.require(family and ranks, f"unattested fixed Tessera frame {module}/{fmt}")
+            families.add(family)
             for choices in ranks.values():
-                matches = [key for (name, rungs, activation), key in choices.items()
-                           if name == family.name and activation == operator and rungs == (rung,) * len(rungs)]
+                matches = [key for key in choices.values() if set(self.scope.operators[key].formats) == {fmt}]
                 check.require(len(matches) == 1, f"unattested or ambiguous fixed Tessera frame {module}/{fmt}")
                 owners.append((matches[0], module))
             total += self.frame_bytes(module, fmt)
@@ -225,7 +229,7 @@ class _MeasuredOptions:
     def bindings(self, reader, key, fmt, alias):
         op = _price_entry(self.scope.operators, key, "operator")
         check.require(reader.module in op.modules and op.alias == alias, f"{key}: module or input alias differs from scope")
-        check.require(len(reader.members) == len(op.role_order) and all(fmt == op.candidate(r) for r in op.reference_rungs),
+        check.require(len(reader.members) == len(op.role_order) and set(op.formats) == {fmt},
                       f"{key}: format or role order width differs from scope")
         for rank in sorted(self.shards[reader.module]):
             yield OperatorUse(self.rank_operator(op, (reader.module,), rank), reader.module, reader.members)
@@ -351,7 +355,7 @@ def build_physical_schedule(
     default_menu = (
         None
         if candidate_formats is None
-        else _validated_menu(candidate_formats, structure=scope.structure, where="candidate_formats", allow_empty=True)
+        else _validated_menu(candidate_formats, structure=scope.structure, where="candidate_formats", allow_empty=True, bind=True)
     )
     menus = []
     for i, block in enumerate(topology.blocks):
@@ -360,7 +364,7 @@ def build_physical_schedule(
             check.require(default_menu, f"{where} is empty or missing")
             menus.append(default_menu)
         else:
-            menus.append(_validated_menu(block.candidate_formats, structure=scope.structure, where=where))
+            menus.append(_validated_menu(block.candidate_formats, structure=scope.structure, where=where, bind=True))
     extras = defaultdict(list)
     extra_formats = defaultdict(set)
     model_wire_cells = set()

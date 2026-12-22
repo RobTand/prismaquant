@@ -341,15 +341,14 @@ class DescriptorShardReader:
 
     def _read_owned(self, name, index, start, end, dtype, shape):
         if index is Ellipsis:
-            raw, digest = bytearray(end - start), None
-            if self._verify_bytes is not None and raw and io_rs.library() is not None:
+            raw = bytearray(end - start)
+            if self._verify_bytes is not None:
                 digest = io_rs.read_hash_into_buffer(self._fd, start, raw, False)  # one pass, with no GIL
                 if digest is None:
                     raise OSError("source shard ended before the tensor's bytes")
+                self._verify_bytes(name, digest, len(raw))
             else:
                 self._fill_tensor_bytes(memoryview(raw), start)
-            if self._verify_bytes is not None:
-                self._verify_bytes(name, digest or bytes_sha256hex(raw), len(raw))
         else:
             raw, shape = self._read_owned_slice(name, index, start, end, dtype.itemsize, shape)
         return (torch.frombuffer(raw, dtype=torch.uint8).view(dtype).reshape(shape)

@@ -23,9 +23,10 @@ from experiments.sparse_rate_models import (
     CURRENCY, RANCHOR, RHI, RLO, empirical_gate, group_keys, metrics,
     validate_dataset,
 )
+from prismaquant.anchored_fit import fit_centered_log_shape
 from prismaquant.anchored_shape import (
     AnchoredShapeError, LogShapeObservation, fit_anchor_correction,
-    fit_centered_log_shape, predict_anchored,
+    predict_anchored,
 )
 
 SCHEMA = "prismaquant.sparse_rate_gridbook_transfer.v1"

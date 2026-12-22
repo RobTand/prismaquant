@@ -12,7 +12,7 @@ use crate::{Fault, header};
 use rustix::fd::BorrowedFd;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 const PANICKED: i32 = 99;
 
 // ---------------------------------------------------------------- C ABI
@@ -203,6 +203,79 @@ pub extern "C" fn pqio_write_concat(
         let (digest, total) = fused::write_concat(fd(dst)?, head, &spans)?;
         put(out.cast::<Sha>(), digest)?;
         put(out_total, total)
+    })
+}
+
+/// Read into disjoint caller buffers. Keep all descriptors open, the four input
+/// arrays immutable and the destinations and status slots exclusive until return.
+#[unsafe(no_mangle)]
+pub extern "C" fn pqio_pread_batch(
+    n: u64,
+    fds: *const i32,
+    offsets: *const u64,
+    lens: *const u64,
+    dsts: *const *mut u8,
+    workers: u32,
+    out_status: *mut i32,
+) -> i32 {
+    guarded(|| {
+        if n == 0 {
+            return Ok(());
+        }
+        let n = size(n)?;
+        let metadata = [
+            span(fds, n)?,
+            span(offsets, n)?,
+            span(lens, n)?,
+            span(dsts, n)?,
+            span(out_status, n)?,
+        ];
+        let (statuses, inputs) = metadata.split_last().ok_or(Fault::Args)?;
+        disjoint(&[*statuses], inputs)?;
+        // SAFETY: the caller supplies four immutable arrays of n elements.
+        let (fds, offsets, lens, dsts) = unsafe {
+            (
+                input(fds, n)?,
+                input(offsets, n)?,
+                input(lens, n)?,
+                input(dsts, n)?,
+            )
+        };
+        let mut ranges = Vec::with_capacity(n);
+        for ((&offset, &len), &dst) in offsets.iter().zip(lens).zip(dsts) {
+            offset.checked_add(len).ok_or(Fault::Args)?;
+            if len != 0 {
+                let range = span(dst, size(len)?)?;
+                disjoint(&[range], &metadata)?;
+                ranges.push(range);
+            }
+        }
+        ranges.sort_unstable();
+        if ranges
+            .windows(2)
+            .any(|pair| matches!(pair, [a, b] if a.1 > b.0))
+        {
+            return Err(Fault::Args);
+        }
+        drop(ranges);
+        let mut reads = Vec::with_capacity(n);
+        for (((&raw, &offset), &len), &dst) in fds.iter().zip(offsets).zip(lens).zip(dsts) {
+            reads.push(fused::Read {
+                fd: fd(raw)?,
+                offset,
+                // SAFETY: all nonempty destinations are exclusive and disjoint from metadata.
+                dst: unsafe { output(dst, size(len)?) }?,
+            });
+        }
+        // SAFETY: the caller lends n writable slots disjoint from all other ranges.
+        let codes = unsafe { output(out_status, n) }?;
+        for (slot, result) in codes
+            .iter_mut()
+            .zip(fused::pread_batch(&mut reads, workers as usize)?)
+        {
+            *slot = status(result);
+        }
+        Ok(())
     })
 }
 
@@ -401,6 +474,99 @@ pub extern "C" fn pqio_ring_close(ring: *mut Ring) -> i32 {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    use std::os::fd::AsRawFd;
+    use std::ptr::{null, null_mut};
+
+    #[test]
+    fn batch_reports_short_reads_and_os_errors_per_slot() {
+        assert_eq!(
+            pqio_pread_batch(0, null(), null(), null(), null(), 2, null_mut()),
+            0
+        );
+        let empty = std::fs::File::open("/dev/null").unwrap();
+        let dir = std::fs::File::open(std::env::temp_dir()).unwrap();
+        let fds = [empty.as_raw_fd(), dir.as_raw_fd(), empty.as_raw_fd()];
+        let mut buf = [1u8; 2];
+        let dsts = [
+            buf.as_mut_ptr().wrapping_add(1),
+            buf.as_mut_ptr(),
+            null_mut(),
+        ];
+        let mut codes = [99; 3];
+        assert_eq!(
+            pqio_pread_batch(
+                3,
+                fds.as_ptr(),
+                [0; 3].as_ptr(),
+                [1, 1, 0].as_ptr(),
+                dsts.as_ptr(),
+                2,
+                codes.as_mut_ptr()
+            ),
+            0
+        );
+        assert_eq!(
+            codes,
+            [
+                Fault::Truncated.status(),
+                -rustix::io::Errno::ISDIR.raw_os_error(),
+                0
+            ]
+        );
+    }
+
+    #[test]
+    fn batch_refuses_invalid_ranges_before_writing_any_output() {
+        let file = std::fs::File::open("/dev/zero").unwrap();
+        let raw = file.as_raw_fd();
+        let mut bytes = [7u8; 4];
+        let dst = bytes.as_mut_ptr();
+        let mut codes = [99; 2];
+        let status = codes.as_mut_ptr();
+        let mut fds = [raw; 2];
+        let inputs = fds.as_mut_ptr();
+        let args = Fault::Args.status();
+        for (second, offset, len) in [
+            (dst.wrapping_add(1), 0, 2),
+            (inputs.cast(), 0, 1),
+            (status.cast(), 0, 1),
+            (null_mut(), 0, 1),
+            (dst.wrapping_add(2), u64::MAX, 1),
+            (dst.wrapping_add(2), 0, u64::MAX),
+            (std::ptr::without_provenance_mut(usize::MAX), 0, 1),
+        ] {
+            assert_eq!(
+                pqio_pread_batch(
+                    2,
+                    inputs,
+                    [0, offset].as_ptr(),
+                    [2, len].as_ptr(),
+                    [dst, second].as_ptr(),
+                    2,
+                    status
+                ),
+                args
+            );
+        }
+        let dsts = [dst, dst.wrapping_add(2)];
+        let invalid = [raw, -1];
+        for (sources, out) in [(inputs.cast_const(), inputs), (invalid.as_ptr(), status)] {
+            assert_eq!(
+                pqio_pread_batch(
+                    2,
+                    sources,
+                    [0; 2].as_ptr(),
+                    [2; 2].as_ptr(),
+                    dsts.as_ptr(),
+                    2,
+                    out
+                ),
+                args
+            );
+        }
+        assert_eq!(bytes, [7; 4]);
+        assert_eq!(codes, [99; 2]);
+    }
 
     #[test]
     fn overlapping_outputs_and_a_bad_ticket_slot_are_refused_before_any_work() {

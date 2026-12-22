@@ -32,21 +32,24 @@ import torch
 import torch.nn as nn
 
 from .fp8_block_decode import (
-    FLOAT8_DTYPES,
+    FLOAT8_DTYPES, SAFETENSORS_DTYPE_TO_TORCH as _SAFETENSORS_DTYPE_TO_TORCH,
+    authenticate_source_weight,
     check_fp8_scale_grid as _check_fp8_scale_grid,
     dequant_fp8_block_weight as _dequant_fp8_block_weight,
-    weight_block_size,
+    dequant_mxfp4_block_weight, multiply_full_blocks, weight_block_size,
+    source_plane_header as _source_plane_header,
 )
 from .io_spans import mem_available_bytes
-from .mxfp4_widen import E2M1_VALUES
+from .mxfp4_widen import mxfp4_pair_table
 from .recipe_names import recipe_owner_name
 from .source_read_plan import (
+    check_mxfp4_scale_fmt, scaled_source_descriptor, source_scale_key,
     declared_expert_dtype_covers,
     declared_fp4_expert_dtype,
     live_weight_map,
     resident_head_prefixes,
     safetensors_prefix_length,
-    select_source_tensors,
+    select_source_tensors, separate_scale_planes,
 )
 
 try:
@@ -260,16 +263,6 @@ def _build_weight_map(model_path: str, *,
         (lambda ck: profile.checkpoint_to_live_name(ck, multimodal=multimodal)))
 
 
-_SAFETENSORS_DTYPE_TO_TORCH = {
-    "BF16": torch.bfloat16,
-    "F16": torch.float16,
-    "F32": torch.float32,
-    "F64": torch.float64,
-    "F8_E4M3": torch.float8_e4m3fn,
-    "F8_E5M2": torch.float8_e5m2,
-}
-
-
 def _build_source_dtype_map(
     model_to_shard: dict[str, str],
     model_to_ckpt: dict[str, str],
@@ -386,7 +379,7 @@ def streaming_source_plan(model_path: str, *, layers_prefix: str,
     under ``source_read_plan.resident_head_prefixes`` (what ``_materialize``
     loads) and every layer in ``layers`` under ``{layers_prefix}{L}.`` (what
     ``_read_layer_to_device`` loads when layer ``L`` is installed or
-    prefetched), plus the FP8 ``weight_scale_inv`` siblings those loads read.
+    prefetched), plus the scale planes those loads read.
 
     ``layers_prefix`` is the live decoder prefix, for example
     ``model.language_model.layers.``; the base model's prefix follows from it
@@ -448,6 +441,7 @@ def streaming_source_plan(model_path: str, *, layers_prefix: str,
     fp8 = _build_fp8_scale_inv_map(model_path, multimodal=multimodal,
                                    raw_weight_map=raw, profile=profile,
                                    config=staged_config)
+    separate_scale_planes(model_to_shard, model_to_ckpt, fp8)
     base_prefix = base_prefix_of_layers(layers_prefix)
     head_prefixes = (_head_prefixes(root, base_prefix) if root is not None
                      else resident_head_prefixes(base_prefix))
@@ -510,28 +504,14 @@ def streaming_source_plan(model_path: str, *, layers_prefix: str,
 
 
 class Fp8ScaleInvMap(dict):
-    """`{model_weight_key: (scale_shard_path, scale_ckpt_key)}` plus the
-    checkpoint-declared dequant ``block`` size ``(rows, cols)``.
-
-    Behaves as a plain dict everywhere (truthiness, lookups, iteration),
-    so every existing caller is unchanged; the block size travels with
-    the map so the dequant call sites never have to re-derive it — or
-    worse, assume 128x128 for a checkpoint quantized at a different
-    granularity.  ``block`` is None only for empty maps.
-
-    ``mxfp4_names`` is the set of mapped weights the checkpoint config
-    *explicitly declares* as packed-FP4 experts — routed and shared alike
-    (DSv4-Flash `expert_dtype: "fp4"`, see `declared_fp4_expert_dtype` and
-    `declared_expert_dtype_covers`). Those decode on the MXFP4 nibble path
-    (step 3b of `_apply_fp8_dequant_inplace`) instead of the block-FP8
-    broadcast. Empty unless declared — never inferred from tensor
-    shapes."""
+    """Live weights, their physical scale locations and the declared source layout."""
 
     def __init__(self, data=None, block: tuple[int, int] | None = None,
-                 mxfp4_names: frozenset[str] = frozenset()):
+                 mxfp4_names: frozenset[str] = frozenset(), *, config=None):
         super().__init__(data or {})
         self.block = block
         self.mxfp4_names = mxfp4_names
+        self.config = config if config is not None else {"weight_block_size": block}
 
 
 def _checkpoint_config(model_path: str, config: dict | None):
@@ -546,17 +526,7 @@ def _checkpoint_config(model_path: str, config: dict | None):
 
 def _declared_weight_block_size(model_path: str, *,
                                 config: dict | None = None) -> tuple[int, int]:
-    """Read `quantization_config.weight_block_size` from the checkpoint
-    config and validate it. ``config`` is the parsed config when the caller
-    already holds it (see `_checkpoint_config`).
-
-    Called only when fp8 block-scaled weights were actually found, so a
-    missing/null/malformed declaration is a hard error: the dequant grid
-    must be derived from the checkpoint, never assumed (the historical
-    hardcoded 128x128 silently mis-scales any checkpoint quantized at a
-    different block size, and per-tensor-scale fp8 checkpoints — e.g.
-    Mistral-Medium's scalar `weight_scale_inv` — are not block-dequantable
-    at all)."""
+    """Use the staged configuration when supplied. Scaled FP8 needs a declared grid."""
     try:
         cfg = _checkpoint_config(model_path, config)
     except Exception as exc:
@@ -568,61 +538,14 @@ def _declared_weight_block_size(model_path: str, *,
     return weight_block_size(cfg, model_path)
 
 
-def _fp8_dequant_block(
-    fp8_scale_inv_map: dict[str, tuple[str, str]] | None,
-) -> tuple[int, int]:
-    """Dequant block size carried by the scale map.
-
-    Every map built by `_build_fp8_scale_inv_map` is an `Fp8ScaleInvMap`
-    holding the checkpoint-declared block. Plain dicts (hand-built in
-    tests/tools) keep the historical 128x128 default."""
-    block = getattr(fp8_scale_inv_map, "block", None)
-    if block is not None:
-        return (int(block[0]), int(block[1]))
-    return (128, 128)
-
-
 def _build_fp8_scale_inv_map(model_path: str, *,
                              multimodal: bool = False, source_authentication=None,
                              raw_weight_map: dict[str, str] | None = None,
-                             profile=None, config: dict | None = None,
+                             profile=None, config: dict | None = None, active_weights=None,
                              ) -> "Fp8ScaleInvMap":
-    """Return `{model_weight_key: (scale_shard_path, scale_ckpt_key)}`
-    for every native-FP8 weight tensor (fp8_e4m3fn + paired
-    `.weight_scale_inv` fp32 block scale), as an `Fp8ScaleInvMap` whose
-    `.block` carries the checkpoint-declared
-    `quantization_config.weight_block_size`.
-
-    The key space matches what `_build_weight_map` returns — i.e., the
-    live model qname for the weight (`...something.weight`). Callers
-    pair it with `_read_layer_to_device(..., fp8_scale_inv_map=...)`
-    to apply the declared block dequant inline at load.
-
-    Returns an empty map (block=None) for checkpoints that have no
-    `.weight_scale_inv` tensors — load-time dequant is then a no-op and
-    callers behave exactly as they did before this function existed.
-    A non-empty map with no readable/declared weight_block_size raises
-    (see `_declared_weight_block_size`).
-
-    ``raw_weight_map`` is the checkpoint index's ``weight_map`` when the
-    caller has already read it (`streaming_source_plan`, which reads it off
-    the stage); None reads the index here, as before. ``profile`` is the
-    checkpoint's profile when the caller has already detected it
-    (`streaming_source_plan`, from the staged config); None detects it here.
-    ``config`` is the checkpoint's parsed `config.json` when the caller has
-    already read it (`streaming_source_plan`, off the stage, PQ #1219); the
-    block size and the MXFP4 declarations then come from it and the file is
-    not opened. None reads the file, as before. ``raw_weight_map`` also
-    reaches a profile's `fp8_scale_pairs` override, so DeepSeek-V4's pairing
-    scans the caller's index instead of opening its own.
-    """
+    """Resolve scale companions from the profile or the staged index, without reading payloads."""
     if config is None and getattr(source_authentication, 'is_qualified_original_material', False):
         config = _source_json(os.path.join(model_path, 'config.json'), source_authentication)
-    # Profile-driven dispatch (refactor #32). Profiles that store FP8
-    # scales under a non-standard path (DSv4 uses `.scale` siblings)
-    # return a fully populated map from `fp8_scale_pairs`. Profiles
-    # without overrides return None and we fall through to the legacy
-    # `.weight_scale_inv`-suffix scan.
     if profile is None:
         profile = _source_profile(model_path, source_authentication, config=config)
     if raw_weight_map is None and getattr(source_authentication, 'is_qualified_original_material', False):
@@ -634,173 +557,56 @@ def _build_fp8_scale_inv_map(model_path: str, *,
         explicit = fp8_scale_pairs(model_path, raw_weight_map=raw_weight_map)
     else:
         explicit = fp8_scale_pairs(model_path)
-    if explicit is not None:
-        return Fp8ScaleInvMap(
-            explicit,
-            (_declared_weight_block_size(model_path, config=config)
-             if explicit else None),
-            mxfp4_names=_declared_mxfp4_names(model_path, explicit,
-                                              config=config),
-        )
-
-    if raw_weight_map is not None:
-        raw = raw_weight_map
-    elif source_authentication is not None:
-        raw = _checkpoint_weight_map(model_path, source_authentication=source_authentication)
-    else:
-        index_file = os.path.join(model_path, "model.safetensors.index.json")
-        if os.path.exists(index_file):
-            raw = _source_json(index_file, source_authentication)["weight_map"]
-        else:
-            single = os.path.join(model_path, "model.safetensors")
-            if not os.path.exists(single):
+    if explicit is None:
+        if raw_weight_map is None:
+            try:
+                raw_weight_map = _checkpoint_weight_map(model_path, source_authentication=source_authentication)
+            except FileNotFoundError:
+                if source_authentication is not None:
+                    raise
                 return Fp8ScaleInvMap()
-            with _source_safe_open(single, framework="pt", source_authentication=source_authentication) as f:
-                raw = {k: single for k in f.keys()}
-
-    out: dict[str, tuple[str, str]] = {}
-    for ck_key, shard in raw.items():
-        if not ck_key.endswith(".weight_scale_inv"):
-            continue
-        # The legacy MiniMax / DSv3 path: `.weight_scale_inv` siblings
-        # paired with `.weight`. Profile.checkpoint_to_live_name
-        # always drops `.weight_scale_inv` from the body map; here we
-        # rebuild the equivalent live qname by stripping the suffix
-        # off the rewritten `.weight` name.
-        weight_ck = ck_key[: -len("_scale_inv")]
-        weight_live = profile.checkpoint_to_live_name(
-            weight_ck, multimodal=multimodal)
-        if weight_live is None:
-            continue
-        out[weight_live] = (os.path.join(model_path, shard), ck_key)
-    return Fp8ScaleInvMap(
-        out,
-        _declared_weight_block_size(model_path, config=config) if out else None,
-        mxfp4_names=_declared_mxfp4_names(model_path, out, config=config),
-    )
-
-
-def _declared_mxfp4_names(model_path: str, mapping: dict, *,
-                          config: dict | None = None) -> frozenset[str]:
-    """Mapped weight names the checkpoint explicitly declares MXFP4.
-
-    Non-empty only when config.json declares packed-FP4 experts
-    (`declared_fp4_expert_dtype`); membership is every expert weight that
-    declaration covers — routed (`...experts.<id>....`) *and* shared
-    (`...shared_experts....`), see `declared_expert_dtype_covers`. Shared
-    experts carry no per-expert index, so the routed-only pattern used to
-    exclude them structurally and a declared-MXFP4 shared expert took the
-    block-FP8 path and died on its `_check_fp8_scale_grid` assertion
-    (issue #26).
-
-    The trigger is still only the declaration; the packed layout is
-    asserted per tensor by `_check_mxfp4_packed_grid` at decode time, so a
-    checkpoint whose shared experts are NOT packed-FP4 fails loudly with
-    the exact mismatch rather than being silently reinterpreted.
-    Non-expert tensors stay on the block-FP8 dequant path.
-
-    ``config`` is the parsed config when the caller already holds it; both
-    declarations are then read from it and the file is not opened."""
-    if not mapping or not declared_fp4_expert_dtype(model_path, config=config):
-        return frozenset()
-    _check_declared_mxfp4_scale_fmt(model_path, config=config)
-    return frozenset(n for n in mapping if declared_expert_dtype_covers(n))
-
-
-# Checkpoint `quantization_config.scale_fmt` spellings that mean an E8M0
-# power-of-two exponent plane — the only scale encoding step 3b decodes.
-_E8M0_SCALE_FMTS = frozenset({"ue8m0", "e8m0"})
-
-
-def _check_declared_mxfp4_scale_fmt(model_path: str, *,
-                                    config: dict | None = None) -> None:
-    """Validate a declared-MXFP4 checkpoint's declared scale format.
-
-    Step 3b reads the scale sibling as a raw E8M0 exponent plane
-    (`exp2(byte - 127)`), so a checkpoint that declares a *different*
-    scale encoding must fail loudly instead of having its bytes silently
-    reinterpreted.
-
-    A missing declaration is deliberately NOT fatal: real DSv4-Flash
-    checkpoints ship `expert_dtype` with no per-expert scale-format field,
-    and the per-tensor dtype allow-list in `_check_mxfp4_packed_grid`
-    still guards the byte-plane reinterpretation.
-
-    ``config`` is the parsed config when the caller already holds it (see
-    `_checkpoint_config`); the file is then not opened."""
+        explicit = {}
+        for key in raw_weight_map:
+            if key.rpartition(".")[2] == "weight" and (scale := source_scale_key(key, raw_weight_map)):
+                live = profile.checkpoint_to_live_name(key, multimodal=multimodal)
+                if live is not None:
+                    explicit[live] = (os.path.join(model_path, raw_weight_map[scale]), scale)
+    if active_weights is not None:
+        explicit = {k: pair for k, pair in explicit.items() if k in active_weights}
+    if not explicit:
+        return Fp8ScaleInvMap()
     try:
         cfg = _checkpoint_config(model_path, config)
-    except Exception:
-        return
-    if not isinstance(cfg, dict):
-        return
-    qc = cfg.get("quantization_config") or {}
-    fmt = qc.get("scale_fmt") or (
-        (cfg.get("text_config") or {}).get("quantization_config") or {}
-    ).get("scale_fmt")
-    if not fmt:
-        return
-    normalized = str(fmt).lower().replace("_", "").replace("-", "")
-    if normalized not in _E8M0_SCALE_FMTS:
-        raise ValueError(
-            f"checkpoint at {model_path!r} declares packed-FP4 routed "
-            f"experts (config expert_dtype) with "
-            f"quantization_config.scale_fmt={fmt!r}; the MXFP4 decode reads "
-            f"the scale sibling as an E8M0 exponent plane "
-            f"(exp2(byte - 127)) and would silently reinterpret any other "
-            f"encoding. Supported: {sorted(_E8M0_SCALE_FMTS)}."
-        )
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"cannot derive weight_block_size from config.json at {model_path!r}") from exc
+    packed = frozenset()
+    if declared_fp4_expert_dtype(model_path, config=cfg):
+        check_mxfp4_scale_fmt(cfg)
+        packed = frozenset(name for name in explicit if declared_expert_dtype_covers(name))
+    block = (1, 32) if len(packed) == len(explicit) else _declared_weight_block_size(model_path, config=cfg)
+    return Fp8ScaleInvMap(explicit, block, packed, config=cfg)
 
 
-# 1-byte scale planes step 3b may reinterpret as E8M0 exponents
-# (`view(torch.uint8)` + `exp2(byte - 127)`). An allow-list, not a width
-# check: float8_e4m3fn is also 1 byte, so a width check would let an e4m3
-# scale plane through and silently decode every block at a wrong
-# power-of-two scale.
-_E8M0_SCALE_DTYPES = frozenset(
-    dt for dt in (
-        torch.uint8, torch.int8, getattr(torch, "float8_e8m0fnu", None),
-    ) if dt is not None
-)
-_E8M0_SCALE_DTYPE_NAMES = "/".join(
-    sorted(str(dt).split(".")[-1] for dt in _E8M0_SCALE_DTYPES))
+def load_authenticated_source_weight(shard, key, *, digest, scale_map=None, live_name=None, device=None,
+                                     source_authentication=None):
+    """Read one checkpoint matrix and the scale plane that ``scale_map`` pairs with it, then authenticate both."""
+    if getattr(source_authentication, "is_qualified_original_material", False):
+        source_authentication.require_material_device("cpu" if device is None else device)
+    lookup = live_name or key
+    scale_shard, scale_key = (scale_map or {}).get(lookup, (None, None))
+    packed = getattr(scale_map, "mxfp4_names", None)
+    mxfp4 = (lookup in packed) if packed is not None else None
+    planes = {}
+    for path, name in ((shard, key), (scale_shard, scale_key)):
+        if name is not None:
+            with _source_safe_open(path, framework="pt", source_authentication=source_authentication) as f:
+                planes[name] = f.get_tensor(name)
+    return authenticate_source_weight(key, planes[key], planes.get(scale_key), scale_key=scale_key, digest=digest,
+                                      config=getattr(scale_map, "config", None), device=device, mxfp4=mxfp4)
 
 
-def _check_mxfp4_packed_grid(
-    name: str,
-    weight: torch.Tensor,
-    scale: torch.Tensor,
-) -> None:
-    """Hard shape/dtype assertion for a *declared* MXFP4 packed tensor.
-
-    The checkpoint config declared this tensor packed-FP4 (see
-    `_declared_mxfp4_names`), so it must be a 2-D int8/uint8 nibble-pack
-    with an E8M0 scale *plane* (`_E8M0_SCALE_DTYPES`) of one scale per 32
-    logical (= 16 packed) elements per row. Anything else means the
-    declaration and the tensor disagree — decode nothing, raise loudly
-    (the shape-heuristic alternative would silently decode mismatched
-    tensors as garbage nibbles, and a same-width non-E8M0 scale dtype
-    would silently decode at wrong power-of-two scales)."""
-    ok = (
-        weight.dim() == 2
-        and weight.dtype in (torch.int8, torch.uint8)
-        and scale.dim() == 2
-        and scale.dtype in _E8M0_SCALE_DTYPES
-        and scale.shape[0] == weight.shape[0]
-        and scale.shape[1] * 16 == weight.shape[1]
-    )
-    if not ok:
-        raise ValueError(
-            f"tensor {name!r} is declared MXFP4 (config expert_dtype) but "
-            f"does not match the packed layout: weight "
-            f"{tuple(weight.shape)} dtype={weight.dtype}, scale grid "
-            f"{tuple(scale.shape)} dtype={scale.dtype}; expected 2-D "
-            f"int8/uint8 nibble-pack with an E8M0 scale plane "
-            f"({_E8M0_SCALE_DTYPE_NAMES}) of shape "
-            f"(rows, packed_cols/16) = (rows, logical_cols/32). Check the "
-            f"checkpoint's expert tensors against its expert_dtype "
-            f"declaration."
-        )
+def _check_mxfp4_packed_grid(name, weight, scale):
+    scaled_source_descriptor(name, _source_plane_header(weight), "scale", _source_plane_header(scale), {}, mxfp4=True)
 
 
 def _is_fp8_scaled_tensor(
@@ -820,41 +626,19 @@ def _require_fp8_scale(
     t: torch.Tensor,
     fp8_scale_inv_map: dict[str, tuple[str, str]] | None,
 ) -> None:
-    """Fail fast on a float8 source tensor with no dequant scale mapping.
-
-    Casting raw fp8 codes to bf16 installs values in the fp8 *code*
-    range (±448 for e4m3) instead of true dequanted weights — the
-    historical fp8-range bug that silently poisoned probe/cost passes on
-    native-FP8 checkpoints. An unmapped fp8 tensor means the scale-map
-    scan missed it, so raise instead of guessing."""
-    if t.dtype not in FLOAT8_DTYPES:
-        return
+    """Prevent installation of raw packed bytes or unscaled FP8 codes."""
     if _is_fp8_scaled_tensor(model_name, fp8_scale_inv_map):
         return
-    if _allow_unscaled_fp8():
-        return
-    raise RuntimeError(
-        f"native-FP8 tensor {model_name!r} (dtype {t.dtype}) has no entry "
-        f"in fp8_scale_inv_map — casting raw fp8 codes to bf16 would "
-        f"install values in the code range (±448) instead of true "
-        f"dequanted weights (the historical fp8-range bug). The scale map "
-        f"is built by _build_fp8_scale_inv_map from `.weight_scale_inv` "
-        f"siblings (or the model profile's fp8_scale_pairs override, e.g. "
-        f"DSv4's `.scale` siblings); check the checkpoint's scale tensor "
-        f"naming against that scan. Set PRISMAQUANT_ALLOW_UNSCALED_FP8=1 "
-        f"only if this tensor is genuinely scale-free."
-    )
+    if t.dtype in (torch.int8, torch.uint8) and model_name.rpartition(".")[2] == "weight":
+        raise ValueError(f"{model_name}: integer source weight has no scale plane")
+    if t.dtype in FLOAT8_DTYPES and not _allow_unscaled_fp8():
+        raise RuntimeError(
+            f"native-FP8 tensor {model_name!r} ({t.dtype}) has no entry in fp8_scale_inv_map. "
+            "Check its .scale or .weight_scale_inv companion and the profile mapping. "
+            "Use PRISMAQUANT_ALLOW_UNSCALED_FP8=1 only for scale-free sources.")
 
 
-# Tensors per batched decode launch: block FP8 (step 3, ~3 B per element of
-# the chunk) and MXFP4 (step 3b below). The MXFP4 decode's
-# live set peaks at ~13 B per packed byte of the chunk (1 packed + 4 int32
-# gather index + 8 fp32 element plane, then 1 + 8 + 4 for the bf16
-# downcast), which this bounds while still collapsing DSv4's ~768
-# per-layer expert tensors into ~24 launches. NOTE: that peak is *not*
-# visible to `LayerCache.prepare_for_load`, which reserves only the
-# resident layer size — raise this only with the load-time high water in
-# mind.
+# Bound the live packed bytes, int32 gather indices and FP32 product per launch.
 _DECODE_CHUNK = 32
 
 
@@ -864,24 +648,7 @@ def _apply_fp8_dequant_inplace(
     device: torch.device,
     *, source_authentication=None, observe_source_read=nullcontext,
 ) -> int:
-    """For each tensor in `out` whose key matches a `fp8_scale_inv_map`
-    entry, read the scale_inv, apply the checkpoint-declared block
-    dequant (`fp8_scale_inv_map.block`, see `_fp8_dequant_block`), and
-    replace the loaded tensor with the dequanted bf16 weight. MXFP4
-    tensors (OCP MX FP4 E2M1 nibble pairs with per-32-element E8M0
-    scales, e.g. DSv4-Flash's routed and shared experts) are the map's
-    declared ``mxfp4_names`` — populated only from the checkpoint config's
-    explicit `expert_dtype` declaration, never inferred from shapes —
-    and dequant on a dedicated path (step 3b) instead of the block-FP8
-    broadcast, after a hard packed-grid assertion.
-
-    Tensors and scales are both grouped by shape and multiplied in a
-    single batched 5-D broadcast op per shape-group. On MiniMax-M2.7
-    that collapses 772 per-tensor kernel launches per layer-load
-    (256 experts × 3 projs + 4 attention projs) into ~4-5 shape
-    buckets — which is what the prefetch thread's CPU cost scales on,
-    since each kernel launch has fixed Python + CUDA dispatch overhead.
-    """
+    """Decode matched source planes inside the existing copy completion scope."""
     original = getattr(source_authentication, 'is_qualified_original_material', False)
     if original:
         source_authentication.require_material_device(device)
@@ -910,7 +677,7 @@ def _apply_source_scale_values(out, fp8_scale_inv_map, device, *, source_authent
         return 0
 
     # Step 1: Read all scales from source safetensors once per shard.
-    loaded_scales: dict[str, torch.Tensor] = {}  # name -> fp32 scale (cpu)
+    loaded_scales: dict[str, torch.Tensor] = {}
     for shard, reads in scale_reads.items():
         with (observe_source_read(),
               _source_safe_open(shard, framework="pt", source_authentication=source_authentication) as f):
@@ -922,151 +689,39 @@ def _apply_source_scale_values(out, fp8_scale_inv_map, device, *, source_authent
     for value in out.values():
         copies.retain(value)
 
-    # Step 2: Group matched weights by (out_dim, in_dim) shape. We only
-    # batch along exact-block-multiple shapes; odd-shaped tensors (rare)
-    # fall back to the per-tensor path. The block size is the
-    # checkpoint-declared quantization_config.weight_block_size carried
-    # on the map, never assumed.
-    block_r, block_c = _fp8_dequant_block(fp8_scale_inv_map)
-    by_shape: dict[tuple[int, int], list[str]] = defaultdict(list)
-    fallback: list[str] = []
-    mxfp4_names: list[str] = []
-    declared_mxfp4 = getattr(fp8_scale_inv_map, "mxfp4_names", frozenset())
-    for name in loaded_scales:
-        w = out[name]
-        # MXFP4 experts (DSv4-Flash routed + shared): E2M1 nibble pairs
-        # packed into int8 (low nibble = even element) with per-row E8M0
-        # scales over 32 logical elements. Membership is the checkpoint's
-        # explicit declaration (config `expert_dtype`, carried on the
-        # map as `mxfp4_names`), NOT a shape heuristic — an INT8
-        # checkpoint with group-16 scales must never be silently decoded
-        # as nibble pairs. The packed-grid shape is asserted, not used
-        # as the trigger. Handled in step 3b below.
-        if name in declared_mxfp4:
-            _check_mxfp4_packed_grid(name, w, loaded_scales[name])
-            mxfp4_names.append(name)
+    # Group only identical storage and arithmetic. Never promote a mixed scale stack.
+    groups = defaultdict(list)
+    packed = getattr(fp8_scale_inv_map, "mxfp4_names", ())
+    # Unannotated maps from callers predate checkpoint grid declarations.
+    config = getattr(fp8_scale_inv_map, "config", {"weight_block_size": (128, 128)})
+    for name, scale in loaded_scales.items():
+        desc = scaled_source_descriptor(
+            name, _source_plane_header(out[name]), fp8_scale_inv_map[name][1],
+            _source_plane_header(scale), config, mxfp4=name in packed)
+        groups[desc.physical_shape, desc.weight_dtype, desc.scale_dtype, desc.block_shape,
+               desc.cast_multiply_order, desc.scale_direction, desc.packing_axis].append(name)
+
+    pairs = None
+    for (shape, _, _, block, order, direction, axis), names in groups.items():
+        arithmetic = dict(cast_multiply_order=order, scale_direction=direction)
+        if axis is None and any(n % b for n, b in zip(shape, block)):
+            for name in names:
+                scale = copies.copy(loaded_scales[name], non_blocking=copies.enabled)
+                out[name] = _dequant_fp8_block_weight(out[name], scale, block, name=name, **arithmetic)
             continue
-        if w.dim() != 2:
-            fallback.append(name)
-            continue
-        out_dim, in_dim = w.shape
-        # Hard shape assertion (audit §3.7a): a transposed scale grid is
-        # numel-compatible with the batched reshape below and would
-        # silently mis-scale every block.
-        _check_fp8_scale_grid(
-            name, tuple(w.shape), tuple(loaded_scales[name].shape),
-            (block_r, block_c))
-        if out_dim % block_r != 0 or in_dim % block_c != 0:
-            fallback.append(name)
-            continue
-        by_shape[(out_dim, in_dim)].append(name)
-
-    dequanted = 0
-
-    # Step 3: Batched multiply per shape-group. Stack all weights of
-    # the same shape along a new outer dim, stack their scales the
-    # same way, reshape both into block-tile form, one bf16 multiply,
-    # split back.
-    # In chunks of _DECODE_CHUNK, each multiplied in place: a whole bucket
-    # held its FP8 originals, a bf16 stack and an out-of-place product
-    # (5 B/element, 37.6 GB for one DeepSeek-V3 gate/up bucket). A chunk
-    # drops its FP8 inputs as it lands, so the bucket peaks near 3 B/element.
-    for (rows, cols), names in by_shape.items():
-        for i0 in range(0, len(names), _DECODE_CHUNK):
-            chunk = names[i0:i0 + _DECODE_CHUNK]
-            # Original-owned H2D copies stay queued on this completion stream;
-            # disabled/legacy scopes retain their blocking transfer policy.
-            # Stack weights: (E, out, in) bf16 on the execution device.
-            # Native FP8 source tensors stay compressed until this point so
-            # CPU-side reads and H2D/UMA traffic remain 1 byte/element.
-            w_stack = copies.copy(torch.stack([out[n] for n in chunk], dim=0),
-                                  dtype=torch.bfloat16, non_blocking=copies.enabled)
-            # Stack scales: (E, out_blocks, in_blocks) bf16 on device
-            s_stack = copies.copy(torch.stack(
-                [loaded_scales[n] for n in chunk], dim=0
-            ), dtype=torch.bfloat16, non_blocking=copies.enabled)
-            # The same bf16 product as ``multiply_full_blocks``, bit for bit.
-            tiles = w_stack.view(len(chunk), rows // block_r, block_r, cols // block_c, block_c)
-            tiles.mul_(s_stack.view(len(chunk), rows // block_r, 1, cols // block_c, 1))
-            # Split back — zero-copy via unbind.
-            for n, weight in zip(chunk, tiles.view(len(chunk), rows, cols)):
-                out[n] = weight
-            dequanted += len(chunk)
-            del w_stack, s_stack, tiles
-
-    # Step 3b: MXFP4 tensors (DSv4-Flash routed + shared experts).
-    # Shape-grouped, so a shared expert's distinct (rows, packed_in) simply
-    # forms its own group — no per-expert index is needed anywhere here.
-    # Vectorized nibble unpack + per-32-element E8M0 scale, per the OCP
-    # Microscaling Formats (MX) v1.0 spec: FP4 E2M1 element grid
-    # ({0, 0.5, 1, 1.5, 2, 3, 4, 6} with a sign bit), one shared E8M0
-    # power-of-two scale per 32-element group.
-    # Batched like step 3 — same-shape tensors stack
-    # and decode together (DSv4 loads ~768 expert tensors per layer;
-    # per-tensor kernel launches are exactly what this function's batched
-    # design exists to avoid) — but in chunks of _DECODE_CHUNK, since
-    # the byte->pair LUT gather materializes an index plane plus an fp32
-    # element plane (~13 B per packed byte, see below) that would dwarf the
-    # decoded output if the whole expert stack were gathered at once.
-    if mxfp4_names:
-        # Codes 0 and 8 stay positive zero: the shared signed table
-        # materializes +0.0 at code 8 (see mxfp4_widen.E2M1_VALUES).
-        lut = torch.tensor(
-            E2M1_VALUES,
-            dtype=torch.float32, device=device)
-        # (256, 2) byte LUT: byte -> (low-nibble, high-nibble) element
-        # pair; low nibble is the even logical element, so flattening the
-        # trailing pair dim lands elements in logical order. Built in fp32
-        # — the scale multiply dtype — so the gather lands straight in it:
-        # every E2M1 code is exact in bf16 *and* fp32, so this is
-        # bit-identical to gathering bf16 then widening, minus one
-        # full-size intermediate.
-        codes = torch.arange(256, device=device)
-        pair_lut = torch.stack([lut[codes & 0x0F], lut[codes >> 4]], dim=-1)
-        mx_by_shape: dict[tuple[int, int], list[str]] = defaultdict(list)
-        for name in mxfp4_names:
-            mx_by_shape[tuple(out[name].shape)].append(name)
-        for (rows, packed_in), names in mx_by_shape.items():
-            logical_in = packed_in * 2
-            for i0 in range(0, len(names), _DECODE_CHUNK):
-                chunk = names[i0:i0 + _DECODE_CHUNK]
-                E = len(chunk)
-                wp = copies.copy(torch.stack([out[n] for n in chunk], dim=0),
-                                 non_blocking=copies.enabled).view(torch.uint8)
-                # int32 gather indices: the index *values* are byte codes
-                # (0..255), so int32 is exact here and halves the index
-                # transient vs long (8 -> 4 B per packed byte).
-                deq = pair_lut[wp.to(torch.int32)].reshape(
-                    E, rows, logical_in // 32, 32)
-                sb = copies.copy(torch.stack(
-                    [loaded_scales[n] for n in chunk], dim=0
-                ), non_blocking=copies.enabled).view(torch.uint8)
-                scale = torch.exp2((sb.to(torch.float32) - 127.0))
-                # E8M0 0xFF is NaN per the OCP MX v1.0 spec, not 2^128:
-                # exp2(128) yields +inf, which turned a 0xFF block into a
-                # mix of ±inf (nonzero elements) and NaN (zero elements,
-                # 0*inf) instead of 32 NaNs.
-                scale = torch.where(
-                    sb == 0xFF, torch.full_like(scale, float("nan")), scale)
-                # Scale in place: `deq` is already fp32, so this needs no
-                # widened copy and no separate product buffer (chunk peak
-                # 21 -> 13 B per packed byte).
-                deq.mul_(scale.unsqueeze(-1))
-                deq = deq.to(torch.bfloat16).reshape(E, rows, logical_in)
-                for i, n in enumerate(chunk):
-                    out[n] = deq[i].contiguous()
-                dequanted += E
-                del wp, deq, sb, scale
-
-    # Step 4: Fallback path for any shapes we didn't batch.
-    for name in fallback:
-        w = out[name]
-        scale_fp = copies.copy(loaded_scales[name], non_blocking=copies.enabled)
-        out[name] = _dequant_fp8_block_weight(
-            w, scale_fp, block=(block_r, block_c), name=name)
-        dequanted += 1
-
-    return dequanted
+        for start in range(0, len(names), _DECODE_CHUNK):
+            chunk = names[start:start + _DECODE_CHUNK]
+            weights = copies.copy(torch.stack([out[n] for n in chunk]), non_blocking=copies.enabled)
+            scales = copies.copy(torch.stack([loaded_scales[n] for n in chunk]), non_blocking=copies.enabled)
+            if axis is not None:
+                if pairs is None:
+                    pairs = mxfp4_pair_table(device)
+                values = dequant_mxfp4_block_weight(weights, scales, pair_table=pairs, **arithmetic)
+            else:
+                values = multiply_full_blocks(weights, scales, block, **arithmetic)
+            out.update(zip(chunk, values.unbind()))
+            del weights, scales, values
+    return len(loaded_scales)
 
 
 def _model_tensor_dtypes(model: nn.Module, dtype: torch.dtype) -> dict[str, torch.dtype]:
@@ -1113,10 +768,7 @@ def _materialize(model: nn.Module, prefixes: list[str],
     `prefixes` onto `device`, with parameters as `dtype` and buffers in their declared dtype. Uses the checkpoint-side key to
     read from safetensors but assigns to the model-side name.
 
-    When `fp8_scale_inv_map` is provided, fp8-sourced weights get their
-    128x128 block `weight_scale_inv` applied inline so the installed
-    parameter holds the true dequanted weight, not the raw fp8 codes
-    cast to bf16. See `_dequant_fp8_block_weight`.
+    Decode each scaled weight with the grid from `fp8_scale_inv_map` before installation.
 
     Returns count of tensors loaded."""
     original = getattr(source_authentication, 'is_qualified_original_material', False)
@@ -1962,11 +1614,8 @@ def _read_layer_to_device(prefix: str,
     `buffer_dtypes` carries resolved model-declared tensor precision independently
     of the requested dtype (including buffers and strict FP32 parameters).
 
-    When `fp8_scale_inv_map` is provided, native-FP8 block-scaled
-    weights are kept compressed through the host-side read and moved to
-    `device` before the 128x128 block dequant. That avoids CPU-side
-    FP8→BF16 expansion and cuts the transfer/cache traffic for those
-    tensors to the source checkpoint size until the final GPU multiply.
+    Keep FP8 and MXFP4 weights compressed until they reach `device`.
+    Apply the declared scale grid there before installing the layer.
 
     The per-tensor gather runs on the shared intra-layer read pool when
     the layer has enough tensors to be worth it (see

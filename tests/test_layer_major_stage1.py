@@ -146,6 +146,111 @@ def test_layer_major_equals_full_model_stage1(family, tier, tmp_path):
     assert sum(value > 0 for value in b2[0].values()) > len(dense)
 
 
+def test_layer_major_masked_b2_equals_the_whole_model_autograd_reference(monkeypatch):
+    """#6450: a completion position mask gives the whole-model autograd windows and B2 bit for bit."""
+    from prismaquant.kl_fisher import fisher_probe_scalar
+    from tests import full_model_b2
+
+    model, fit = tiny("qwen3_moe")
+    dense, stacks, weights, routes, _ = priced(model, fit)
+    completion = torch.zeros_like(fit, dtype=torch.bool)
+    completion[0, 5:], completion[1, 1:3], completion[2] = True, True, True
+    logit_mask = torch.zeros_like(completion)
+    logit_mask[:, :-1] = completion[:, 1:]
+    active = int(logit_mask.sum())
+
+    def autograd_draws(logits, probes, seed, row, tokens):
+        for s in range(seed, seed + probes):
+            leaf = logits.detach().requires_grad_(True)
+            scalar = fisher_probe_scalar(leaf, seed=s, token_scope="all", distribution="rademacher", global_row_offset=row,
+                                         token_count_override=active, position_mask=logit_mask[row:row + 1])
+            yield torch.autograd.grad(scalar, leaf)[0]
+
+    plain = run_full(model, fit, dense, stacks, weights, routes)[1]
+    monkeypatch.setattr(full_model_b2, "probe_draws", autograd_draws)
+    full_taps, full_b2 = run_full(model, fit, dense, stacks, weights, routes)
+    with ExitStack() as scope:
+        taps, b2 = run_layer_major(model, fit, dense, stacks, routes, resident_planes(scope), position_mask=logit_mask)
+    assert full_taps.keys() == taps.keys()
+    for key, (x, g) in full_taps.items():
+        assert torch.equal(x, taps[key][0]) and torch.equal(g, taps[key][1]), key
+    assert b2 == full_b2 and b2[0] != plain[0]
+    top = max(int(n.split(".")[2]) for n in dense if ".layers." in n)
+    for (row, names), (_, g) in full_taps.items():
+        if names[0] not in dense:
+            continue
+        assert g.shape[:2] == (PROBES, fit.shape[1])
+        if row == 1:
+            assert not g[:, 2:].any(), names  # Positions after the last completion logit of the row.
+        if row == 0 and names[0].rpartition(".")[0] == f"model.layers.{top}.self_attn":
+            # In the top layer a prompt position's query reaches only its own masked logit; its key and value reach
+            # the later completion logits.
+            moved = g[:, :4].abs().sum()
+            if names[0].endswith(("q_proj", "k_proj", "v_proj")):
+                assert (moved == 0) == names[0].endswith("q_proj"), names
+
+
+@pytest.mark.parametrize("case", ["top", "trailing"])
+def test_masked_b2_prices_an_expert_that_no_scored_logit_reads_at_zero(monkeypatch, case):
+    """#6450: an expert that a masked draw routes only where no scored logit reads it gets an exact zero cotangent,
+    its measured zero B2: in the top layer at unscored logits, below it after the last scored logit of each row.
+    Every other owner, dense or routed, still needs a nonzero cotangent."""
+    from prismaquant.layer_major import probe_draws
+    from prismaquant.pact_campaign_probe import _causally_unscored
+    from tests import full_model_b2
+
+    model, fit = tiny("qwen3_moe")
+    dense, stacks, weights, traces, _ = priced(model, fit)
+    at = max(stacks) if case == "top" else min(stacks)
+    routed = traces[at]["topk_ids"].reshape(*fit.shape, -1)
+
+    def before_first_visit(e):  # Each row scores only the logits before the expert's first visit in that row.
+        hit = (routed == e).any(-1)
+        return torch.arange(fit.shape[1]) < torch.where(hit.any(1), hit.int().argmax(1), fit.shape[1])[:, None]
+
+    visited = [e for e in range(4) if (routed == e).any() and not (routed == e).any(-1).all()]
+    if case == "top":
+        expert = visited[0]
+        logit_mask = ~(routed == expert).any(-1)  # Score every logit except where the top layer routes to the expert.
+    else:
+        expert = max(visited, key=lambda e: int(before_first_visit(e).sum()))
+        logit_mask = before_first_visit(expert)
+    active = int(logit_mask.sum())
+    unscored = _causally_unscored(stacks, traces, logit_mask, model.config.num_hidden_layers)
+    members = [n for n in weights if n.startswith(f"layers.{at}.experts.{expert}.")]
+    assert active and members and set(members) <= unscored and unscored.isdisjoint(dense)
+    monkeypatch.setattr(full_model_b2, "probe_draws", lambda logits, probes, seed, row, tokens: probe_draws(
+        logits, probes, seed, row, active, position_mask=logit_mask[row:row + 1]))
+    with pytest.raises(ValueError, match="no nonzero cotangent"):
+        run_full(model, fit, dense, stacks, weights, traces)
+    packed = [(module, groups, partial(_stage1_route_at, traces[at])) for module, groups, at in stacks.values()]
+    windows = list(full_model_b2.full_model_windows(model, fit, dense, packed, PROBES, SEED))
+    renders, menus = {(n, FP8): w * 0.875 for n, w in weights.items()}, dict.fromkeys(weights, (FP8,))
+    b2, seen = measure_b2(fit, dense, renders, menus, {}, PROBES, _trace_unrouted(stacks, traces), windows=windows,
+                          unscored=unscored)
+    assert all(b2[n, FP8] == 0.0 and seen[n] == 0 for n in members) and all(seen[n] > 0 for n in dense)
+    heard = next(n for n in weights if n not in dense and n not in unscored and seen[n])
+    with pytest.raises(ValueError, match="causally unscored expert received a nonzero cotangent"):
+        measure_b2(fit, dense, renders, menus, {}, PROBES, _trace_unrouted(stacks, traces), windows=windows,
+                   unscored=unscored | {heard})
+
+
+def test_masked_b2_never_excuses_a_silent_dense_projection_or_embedding():
+    """#6450: only a routed expert can be causally unscored. A dense projection or an embedding needs a nonzero
+    cotangent under any position mask."""
+    ids, expert = torch.tensor([[1, 2, 3]]), frozenset({"layers.0.experts.0.gate"})
+    proj, lookup = torch.nn.Linear(4, 4, bias=False), torch.nn.Embedding(5, 4)
+    fmt = "TESSERA_BF16_K1_R1024"
+    for name, module, structures in (("proj", proj, None), ("embed", lookup, {"embed": "embedding"})):
+        x = ids if structures else torch.ones(1, 3, 4)
+        window = [((name,), x, (module.weight,), torch.zeros(PROBES, 3, 4))]
+        args = (ids, {name: module}, {(name, fmt): module.weight * 2}, [fmt], {}, PROBES)
+        with pytest.raises(ValueError, match="no nonzero cotangent"):
+            measure_b2(*args, structures=structures, windows=[window], unscored=expert)
+        with pytest.raises(ValueError, match="dense owner marked unrouted or causally unscored"):
+            measure_b2(*args, structures=structures, windows=[window], unscored=frozenset({name}))
+
+
 def test_layer_major_keeps_one_decoder_layer_resident():
     model, fit = tiny("qwen4_exp")
     dense, stacks, weights, traces, _ = priced(model, fit)
@@ -210,11 +315,14 @@ def image_indexer(tokens):
 @pytest.mark.parametrize("tokens", [3, 4, 5, 9])
 def test_key_selection_without_the_loop_equals_the_models_own_loop(tokens):
     """Up to the token budget (4 here), the indexer's per-query loop selects the visible mask; past it, the loop runs."""
-    from prismaquant.model_profiles.qwen4_exp import select_visible_keys
+    from prismaquant.model_profiles import profile_from_config
 
     model, indexer, Image, args, mask, stock = image_indexer(tokens)
     image, past = Image(), tokens > indexer.token_budget
-    select_visible_keys(image)
+    profile_from_config({"model_type": "deepseek_v41"}).prepare_teacher_model(image)
+    assert "_select_tokens" not in vars(image)
+    profile = profile_from_config({"model_type": "qwen4_exp"})
+    profile.prepare_teacher_model(image)
     assert stock.any() and not stock.all()
     selected = image._select_tokens(*args, mask)
     assert selected.dtype == torch.bool and torch.equal(selected, stock) and image.loops == past
@@ -224,7 +332,7 @@ def test_key_selection_without_the_loop_equals_the_models_own_loop(tokens):
     visible = (mask == 0).expand(-1, 3, -1, -1).contiguous()
     selected = image._select_tokens(*args, visible)
     assert torch.equal(selected, stock) and selected.data_ptr() != visible.data_ptr() and image.loops == 3 * past
-    select_visible_keys(model)  # this build has its loop in forward: nothing to replace
+    profile.prepare_teacher_model(model)  # this build has its loop in forward: nothing to replace
     assert "_select_tokens" not in vars(indexer)
 
 
@@ -893,3 +1001,292 @@ def test_lookup_pullback_matches_full_qwen4_probe_with_repeated_ids():
     assert seen == {name: len(fit)}
     assert scores[name, "BF16"] == 0 and expected > 0
     assert scores[name, fmt] == pytest.approx(expected, rel=1e-5)
+
+
+@pytest.mark.parametrize("probes", [1, 3])
+def test_grouped_projection_scores_sum_before_squaring(probes):
+    from prismaquant.model_profiles import profile_from_config
+    from tests.deepseek_v41_fixtures import boundary_draw
+
+    model, fit, dense, _ = boundary_draw()
+    name, fmt = "model.layers.0.attn.wo_a", "TESSERA_BF16_K1_R1024"
+    module = dense[name]
+    rng = torch.Generator().manual_seed(6379)
+    x = torch.randint(-2, 3, (1, 8, 2, 32), generator=rng).float()
+    g = torch.randint(-2, 3, (probes, 16, 16), generator=rng).float()
+    w = torch.zeros_like(module.weight)
+    rendered = torch.randint(-2, 3, w.shape, generator=rng).float()
+    delta = torch.func.functional_call(module, {"weight": rendered}, (x,))
+    z = (delta.reshape(16, 16) * g).sum((1, 2))
+    expected = z.double().square().sum().item() / (2 * probes)
+    scores, counts = measure_b2(fit[:1], {name: module}, {(name, fmt): rendered}, [fmt], {}, probes,
+                                windows=[[((name,), x, (w,), g)]], profile=profile_from_config(model.config.text_config))
+    assert counts == {name: 1} and scores[name, fmt] == expected > 0
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("use_grouped", [False, True])
+@pytest.mark.parametrize("first", [0, -1])
+def test_cross_layer_taps_match_whole_model_and_include_skip_consumers(tmp_path, monkeypatch, dtype, use_grouped, first):
+    _cross_layer_sweep(tmp_path, monkeypatch, dtype, use_grouped, first)
+
+
+def _cross_layer_sweep(tmp_path, monkeypatch, dtype, use_grouped, first, logit_mask=None):
+    """One worker, four eight-token sequences. Compare every probe on the same two-sequence decoder calls."""
+    from dataclasses import replace
+    import json
+    import os
+    from prismaquant.layer_major import probe_draws
+    from tests.deepseek_v41_fixtures import boundary_draw
+
+    model, fit, dense, stacks = boundary_draw(dtype, use_grouped)
+    routes = capture_routes(model, {i: m for i, (m, _) in stacks.items()}, {"fit": fit}, batch=2)
+    if first == -1:
+        dense["model.embed_tokens"] = model.model.embed_tokens
+    owners = {n: -1 if n == "model.embed_tokens" else layer_of(n, 6) for n in dense}
+
+    def taps(group, observe, layer=None):
+        selected = {n: m for n, m in dense.items() if layer is None or owners[n] == layer}
+        packed, eager_rows = [], {}
+        for i, (module, groups) in stacks.items():
+            if layer is not None and i != layer:
+                continue
+            ids, weights = (routes[f"fit.layers.{i}.{k}"][group.start:group.stop].reshape(-1, 2)
+                            for k in ("topk_ids", "topk_weights"))
+            packed.append((module, groups, lambda ids=ids, weights=weights: (ids, weights)))
+            if not use_grouped:
+                # The native loop visits slot then token. Supply its row owners explicitly for this B2 oracle.
+                for units in groups.values():
+                    for e, names in units.items():
+                        eager_rows[names] = torch.where(ids.T == e)[1]
+
+        def indexed(names, x, w, out, **kw):
+            if names in eager_rows:
+                kw = dict(rows=(0, len(x)), tokens=eager_rows[names])
+            observe(names, x, w, out, **kw)
+        return projection_taps(selected, packed, indexed)
+
+    def direct(truncate=False):
+        result = {}
+        for start in (0, 2):
+            group = range(start, start + 2)
+            records = []
+
+            def collect(names, x, w, out, rows=None, tokens=None):
+                records.append((names, out.requires_grad_(), rows, tokens))
+
+            def cut(_, args, out):
+                return replace(out, attention=replace(out.attention, compress_kv=out.attention.compress_kv.detach()))
+
+            with ExitStack() as scope:
+                if truncate:
+                    for i in (1, 3):
+                        scope.enter_context(model.model.layers[i].register_forward_hook(cut))
+                scope.enter_context(taps(group, collect))
+                logits = model(fit[start:start + 2]).logits
+            outputs = list(dict.fromkeys(t for _, t, *_ in records))
+            draws = [probe_draws(row[None], PROBES, SEED, s, count, position_mask=mask if mask is None else mask[s:s + 1])
+                     for row, s in zip(logits, group, strict=True)]
+            grads = [torch.autograd.grad(logits, outputs, torch.cat([next(draw) for draw in draws]),
+                                         retain_graph=p + 1 < PROBES) for p in range(PROBES)]
+            by_output = dict(zip(outputs, map(torch.stack, zip(*grads, strict=True)), strict=True))
+            for names, t, rows, tokens in records:
+                g = by_output[t]
+                for b, s in enumerate(group):
+                    if rows is None:
+                        result[s, names] = g.reshape(PROBES, 2, -1, t.size(-1))[:, b]
+                    elif (keep := tokens // fit.size(1) == b).any():
+                        result[s, names] = g[:, slice(*rows)][:, keep]
+        return result
+
+    mask, count = logit_mask, fit.numel() if logit_mask is None else int(logit_mask.sum())
+    reference, cut = direct(), direct(True)
+    monkeypatch.setenv("PRISMAQUANT_SCRATCH_TIERS", json.dumps([dict(path=str(tmp_path))]))
+    tiers = scratch_tiers(Capability("cpu", True, 0), json.loads(os.environ["PRISMAQUANT_SCRATCH_TIERS"]),
+                          fits=lambda cpu_bytes, device_bytes: not device_bytes)
+    actual, stored = {}, []
+    with ExitStack() as scope:
+        allocate = planes(tiers, scope, "cpu", stages=4)
+
+        def place(name, shape, dtype, keys):
+            stored.append((name, shape, tuple(keys)))
+            return allocate(name, shape, dtype, keys)
+
+        with LayerMajor(model, fit, first, PROBES, SEED, place, batch=2, position_mask=logit_mask) as sweep:
+            sweep.forward()
+            for layer in sweep.reverse():
+                required = {n for n in dense if owners[n] == layer}
+                windows = sweep.windows(layer, partial(taps, layer=layer), expected=required, propagate=layer > first)
+                for s, window in enumerate(windows):
+                    actual.update(((s, names), g) for names, _, _, g in window)
+    assert actual.keys() == reference.keys() and len(actual) > 4 * len(dense)
+    assert [shape for name, shape, _ in stored if name == "head boundary"] == [(1, 8, 32)]
+    assert [keys for name, _, keys in stored if name == "boundary.attention.compress_kv"] == [
+        tuple((i, s) for s in range(4)) for i in (2, 4)]
+    assert sorted(n for n, _, _ in stored if n.startswith("cotangent.")) == [
+        "cotangent.attention.compress_kv", "cotangent.pre_mix"]
+    errors = {key: (g.float() - reference[key].float()).abs().max().item() for key, g in actual.items()}
+    assert max(errors.values()) == 0, max(errors, key=errors.get)
+    deltas = []
+    for i in (1, 3):
+        name = (f"model.layers.{i}.attn.compressor.wkv",)
+        delta = max((actual[s, name].float() - cut[s, name].float()).abs().max().item() for s in range(4))
+        assert delta > 1e-5
+        deltas.append(delta)
+    print(f"A3 {dtype} grouped={use_grouped} first={first} windows={len(actual)} max_error={max(errors.values())} "
+          f"skip_deltas={deltas}")
+    return model, fit, stacks, routes, actual
+
+
+def test_masked_cross_layer_sweep_carries_bundled_decoder_states(tmp_path, monkeypatch):
+    """#6450: a position-masked reverse sweep over DeepSeek-V4.1 decoder layers, which return a bundled ``LayerState``,
+    equals the whole-model autograd taps. The experts with an exact zero cotangent are the causally unscored ones."""
+    from prismaquant.pact_campaign_probe import _causally_unscored
+    from tests.deepseek_v41_fixtures import boundary_draw
+
+    model, fit, _, stacks = boundary_draw()
+    routed = capture_routes(model, {i: m for i, (m, _) in stacks.items()}, {"fit": fit}, batch=2)["fit.layers.0.topk_ids"]
+    # Each row prices only the logits before the first layer-0 visit of one expert, so that expert is unscored.
+    cuts = [torch.where(hit.any(1), hit.int().argmax(1), fit.shape[1]) for hit in ((routed == e).any(-1) for e in range(4))]
+    expert = max(range(4), key=lambda e: int(cuts[e].sum()) if int(cuts[e].min()) < fit.shape[1] else -1)
+    logit_mask = torch.arange(fit.shape[1]) < cuts[expert][:, None]
+    model, fit, stacks, routes, actual = _cross_layer_sweep(tmp_path, monkeypatch, torch.float32, True, 0, logit_mask)
+    tapped = {n for _, names in actual for n in names if n.count(".") == 2}  # The expert taps: "layer.expert.role".
+    heard = {n for (_, names), g in actual.items() if g.any() for n in names}
+    traces = {i: {"topk_ids": routes[f"fit.layers.{i}.topk_ids"]} for i in stacks}
+    unscored = _causally_unscored({i: (m, g, i) for i, (m, g) in stacks.items()}, traces, logit_mask,
+                                  model.config.text_config.num_hidden_layers)
+    assert {f"0.{expert}.gate", f"0.{expert}.up", f"0.{expert}.down"} <= unscored & tapped == tapped - heard
+
+
+def test_boundary_bundle_rejects_state_mutation_invalid_leaves_and_missing_tap():
+    from contextlib import nullcontext
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+    from prismaquant.layer_major import verify_boundary
+
+    @dataclass
+    class Mutable:
+        h: torch.Tensor
+
+    @dataclass(frozen=True)
+    class Frozen:
+        h: torch.Tensor
+        extra: tuple
+
+    class Teacher(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.layers = torch.nn.ModuleList([torch.nn.Identity(), torch.nn.Identity()])
+
+        def forward(self, input_ids, use_cache):
+            x = self.wrap(input_ids.float())
+            x = self.model.layers[0](x)
+            if self.mutate:
+                x.h.add_(1)
+            extra = x.extra[1] if self.leak else None
+            x = self.model.layers[1](x, extra) if self.leak else self.model.layers[1](x)
+            return SimpleNamespace(logits=torch.stack((x.h, x.extra[1]), -1))
+
+    fit = torch.tensor([[1, 2], [3, 4]])
+    teacher = Teacher()
+    teacher.mutate = teacher.leak = False
+    for wrap in (Mutable, lambda h: Frozen(h, (object(),)), lambda h: Frozen(h, (h.repeat(2, 1),))):
+        teacher.wrap = wrap
+        with pytest.raises(ValueError, match="decoder boundary"):
+            verify_boundary(teacher, fit[0])
+    teacher.wrap = lambda h: Frozen(h, (None, h + 1, h.long(), h[:, :0]))
+    teacher.mutate = True
+    with pytest.raises(ValueError, match="changed the decoder boundary"):
+        verify_boundary(teacher, fit[0])
+    teacher.mutate, teacher.leak = False, True
+    with pytest.raises(ValueError, match="earlier layer computes"):
+        verify_boundary(teacher, fit[0])
+    teacher.leak = False
+    with LayerMajor(teacher, fit, 0, 1, SEED, lambda *_: {}) as sweep:
+        sweep.forward()
+        list(sweep.windows(2, lambda *_: nullcontext(), propagate=True))
+
+        def missing(group, observe):
+            observe(("unused",), fit, (), torch.ones(1))
+            return nullcontext()
+
+        with pytest.raises(ValueError, match="priced projection has no gradient"):
+            list(sweep.windows(1, missing, propagate=True))
+
+
+def test_streamed_routes_and_collapsed_head_match_native_prefill():
+    from contextlib import contextmanager
+    from prismaquant.layer_major import auxiliary_bytes, prelude_hidden, tail_logits, verify_boundary
+    from tests.deepseek_v41_fixtures import boundary_draw
+
+    model, fit, _, stacks = boundary_draw()
+    experts = {i: m for i, (m, _) in stacks.items()}
+    verify_boundary(model, fit[0])
+    ids = fit[:2]
+    h = prelude_hidden(model, ids)
+    assert h.shape == (2, 8, 4, 32)
+    saved = []
+    with model.model.layers[-1].register_forward_hook(lambda m, a, out: saved.extend((out, a[0]))):
+        expected = model(ids).logits
+    assert saved[0].shape == (2, 8, 32)
+    assert torch.equal(tail_logits(model, ids, saved[0]), expected)
+    last = saved[1].attention
+    assert auxiliary_bytes(model.config.text_config, 8, 4, itemsize=4) == (
+        saved[1].pre_mix[0].nbytes + last.compress_kv[0].nbytes,
+        last.index_k[0].nbytes + last.topk_idxs[0].nbytes + last.candidates[0].nbytes)
+    native = capture_routes(model, experts, {"fit": fit}, batch=2)
+
+    @contextmanager
+    def stream(i, ahead):
+        with ExitStack() as scope:
+            for j, module in experts.items():
+                if i != j:
+                    scope.enter_context(module.register_forward_pre_hook(lambda *_: pytest.fail("unloaded layer")))
+            yield
+
+    actual = capture_routes(model, experts, {"fit": fit}, batch=2, stream=stream)
+    assert len(native) == 12 and actual.keys() == native.keys()
+    assert all(torch.equal(actual[k], v) for k, v in native.items())
+
+
+def test_tuple_view_reuses_the_producer_and_adds_both_consumer_gradients():
+    from types import SimpleNamespace
+
+    class Block(torch.nn.Module):
+        def __init__(self, i):
+            super().__init__()
+            self.i = i
+
+        def forward(self, h):
+            if self.i == 0:
+                return h, (h * 2, None)
+            x, (skip, _) = h
+            return (x + skip, (skip.view_as(skip), None)) if self.i == 1 else x + 3 * skip
+
+    class Teacher(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.layers = torch.nn.ModuleList(Block(i) for i in range(3))
+            self.lookup = torch.nn.Embedding.from_pretrained(torch.eye(3) / 8)
+
+        def forward(self, input_ids, use_cache):
+            h = self.lookup(input_ids)
+            for layer in self.model.layers:
+                h = layer(h)
+            return SimpleNamespace(logits=h)
+
+    model, fit = Teacher(), torch.tensor([[1, 2], [0, 2]])
+    dense, placed = {"lookup": model.lookup}, []
+    reference = list(full_model_windows(model, fit, dense, [], PROBES, SEED))
+    with LayerMajor(model, fit, -1, PROBES, SEED, lambda name, *_: placed.append(name) or {}, batch=2) as sweep:
+        sweep.forward()
+        for i in sweep.reverse():
+            def tap(group, observe):
+                return projection_taps(dense if i == -1 else {}, [], observe)
+            windows = list(sweep.windows(i, tap, expected=dense.keys() if i == -1 else frozenset(), propagate=i >= 0))
+    assert placed.count("boundary.1.0") == 1
+    for actual, expected in zip(windows, reference, strict=True):
+        assert torch.equal(actual[0][-1], expected[0][-1]) and actual[0][-1].any()

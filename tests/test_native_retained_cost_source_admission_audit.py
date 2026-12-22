@@ -29,7 +29,7 @@ from tests.test_resident_source_decode_audit import (
 ROOT = Path(__file__).resolve().parents[1]
 V1 = "prismaquant.source_model_binding.v1"
 V2 = "prismaquant.source_model_binding.v2"
-DECODE = "prismaquant.native_fp8_source_decode.v1"
+DECODE = "prismaquant.native_fp8_source_decode.v2"
 CASES = ["native-unmarked", "native-v1", "native-stream-label-only",
          "native-qualified", "bf16-unmarked"]
 

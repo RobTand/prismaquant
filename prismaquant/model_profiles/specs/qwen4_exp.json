@@ -7,10 +7,20 @@
     "architectures": ["Qwen4Exp*", "Qwen4Moe*"]
   },
   "pact": {
+    "supports_layer_replay": true,
     "dense_layer_end": 0,
     "hidden_streams": 4,
     "tp_splits": {"o_proj": 2, "out_proj": 2, "down_proj": 2}
   },
+  "serving": {
+    "vision_architectures": ["Qwen4MoeForConditionalGeneration", "Qwen4ExpForConditionalGeneration"],
+    "text_only_engine_args": ["--language-model-only"],
+    "mtp_speculative_tokens": 1,
+    "require_tokenizer_mode_hf": true,
+    "require_engram_disk_offload_on_cuda": true,
+    "require_mtp_wire_lookup": true
+  },
+  "loader_assets": {"require_native_processor": true, "require_video_preprocessor": true},
   "staging": {
     "text_only_strip_keys": [
       "vision_config",
@@ -24,6 +34,7 @@
     "promote_inner_model_type": true
   },
   "shard_regexes": {
+    "optional_components": {"vision": ["model.visual."], "mtp": ["mtp.", "model.mtp."]},
     "visual_config_key": "vision_config",
     "visual_layer_prefix": "model.visual.blocks",
     "visual_root_prefixes": ["model.visual"],

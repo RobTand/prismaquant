@@ -1,19 +1,19 @@
 """Promote served arms and select a measured PACT frontier."""
 from collections import Counter
 from contextlib import chdir
-from math import exp, isclose, sqrt
+from math import exp, fsum, isclose, log
 from pathlib import Path
-from statistics import mean, stdev
 
 from .commingling_receipt import ComminglingScope
 from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_STRICT as codec
 from .footprint import assignment_serialization_sha256
+from .on_policy_verify import completion_scope, window_weights
 from .pact_v2_promotion import PACT_V2_PAYLOAD_BPP_SCOPE, admit_served_pact_v2_proposal, build_validated_frontier_row
 from .select_validated_frontier import main as select_frontier, parse_tail_eta
 
 
 def verify_workload_dispatch(served, artifact, gate, expected, rank_operators, window_count, *, frames_sha256,
-                             head=None, token_count=None, scope=None, launches=None, image=None, table=None):
+                             head=None, token_count=None, scope=None, launches=None, image=None, table=None, plan=None):
     from .pact_campaign_gold import kl_dispatch_counts
     from .pact_campaign_io import require
 
@@ -27,7 +27,7 @@ def verify_workload_dispatch(served, artifact, gate, expected, rank_operators, w
         windows = (coverage or {}).get("kl_head", [])
         require(len(windows) == window_count, "incomplete KL head windows")
         for ranks in windows:
-            observed, _ = kl_dispatch_counts(ranks, head, token_count, scope, launches, image=image, table=table)
+            observed, _ = kl_dispatch_counts(ranks, head, token_count, scope, launches, plan=plan, image=image, table=table)
             native += observed
         wanted["kl_head"] = windows
     require(coverage == wanted
@@ -58,9 +58,42 @@ def unit_structures(operators, members, embedding=None):
     return roles
 
 
-def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
+def held_out_metrics(metrics, weights, scope, name, *, student=True):
+    """Recompute a record's held-out metrics from its per-window values, each window weighted by ``weights``
+    (``window_weights``): the NLL metrics of every record and the KL metrics of a student. On a completion-masked gate
+    (``scope``) the prompt diagnostics also add up, ``all * T == completion * C + prompt * P`` in NLL and in KL."""
     from .kl_measurement import summarize_per_sequence_kl
-    from .pact_campaign_gold import campaign_export_metadata, matches_serving_scope, payload_accounting
+    from .pact_campaign_gold import weighted_kl_stderr
+    from .pact_campaign_io import require
+
+    weighted = lambda values: fsum(v * c for v, c in zip(values, weights, strict=True)) / sum(weights)  # noqa: E731
+    nll = metrics["nll_per_sample"]
+    require(isinstance(nll, list) and len(nll) == len(weights) and isclose(metrics["ppl"], exp(weighted(nll)), rel_tol=1e-12),
+            f"{name}: inconsistent held-out sequence NLL")
+    completion, prompt = (scope["completion_token_count"], scope["prompt_token_count"]) if scope else (0, 0)
+    require(scope is None or (metrics["prompt_nll_mean"] is None) == (prompt == 0) and isclose(
+        log(metrics["all_token_ppl"]) * (completion + prompt), log(metrics["ppl"]) * completion
+        + (metrics["prompt_nll_mean"] or 0.) * prompt, rel_tol=1e-12, abs_tol=1e-12), f"{name}: inconsistent completion and prompt NLL")
+    if not student:
+        return
+    samples = metrics["kl_per_sample"]
+    tails, kl_mean = summarize_per_sequence_kl(samples), weighted(samples)
+    derived = dict(kl_mean=kl_mean, kl_stderr=weighted_kl_stderr(samples, weights, kl_mean),
+                   **{k: tails[k] for k in ("kl_p95", "kl_p99", "kl_max")})
+    require(len(samples) == len(weights) and all(s >= 0 for s in samples)
+            and all(isclose(metrics[k], v, rel_tol=1e-12, abs_tol=1e-12) for k,v in derived.items()),
+            f"{name}: inconsistent held-out sequence metrics")
+    if scope is not None:
+        every, part = metrics["all_token_kl_mean"] * (completion + prompt), (metrics["prompt_kl_mean"] or 0.) * prompt
+        share = metrics["prompt_share_of_kl"]
+        require((metrics["prompt_kl_mean"] is None) == (prompt == 0) and min(every, part) >= 0 and 0. <= share <= 1.
+                and (every > 0 or share == 0.) and isclose(every, metrics["kl_mean"] * completion + part, rel_tol=1e-12, abs_tol=1e-12)
+                and isclose(share * every, part, rel_tol=1e-12, abs_tol=1e-12),
+                f"{name}: inconsistent completion and prompt KL diagnostics")
+
+
+def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
+    from .pact_campaign_gold import campaign_export_metadata, matches_serving_scope, payload_accounting, serving_ranks, verify_teacher
     from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_bytes, read_pin, read_tensors, require, receipt_trace_digests, recorded_trace_digests, write
 
     from .pact_campaign_io import (
@@ -71,13 +104,24 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     historical = recorded_wave2c(replay_recipe) and {k:v for k,v in spec.items() if k not in ("prices", "frontier_summary")} == (
         replay_recipe["select"] | {"scope":replay_recipe["scope"]})
     tail_eta = parse_tail_eta(spec.get("tail_eta", "auto"))
-    solved = read_pin(frontier_base or base, spec["frontier_summary"])
-    stage3 = pin(frontier_base or base, spec["frontier_summary"]).path.parent
     scope = ComminglingScope.parse(read_pin(base, spec["scope"]))
     require(scope.tessera_serve_mode == "resident", "selection requires a resident Stage 2 scope")
-    priced = read_pin(frontier_base or base, spec["prices"])
-    require(priced["scope_digest"] == scope.digest()
-            and priced["schedule"]["sha256"] == solved["inputs"]["schedule"]["sha256"], "different price schedule")
+    # A tiered campaign checks each arm against its own tier's prices and frontier. One tier is the key None.
+    default, arm_tiers = spec.get("default_tier"), spec.get("arm_tiers", {})
+    sources = spec.get("tier_sources", {None: spec})
+    require(sources[default]["prices"] == spec["prices"] and sources[default]["frontier_summary"] == spec["frontier_summary"],
+            "selection prices differ from the default tier")
+    tiers = {}
+    for tier, source in sources.items():
+        tier_solved = read_pin(frontier_base or base, source["frontier_summary"])
+        tier_priced = read_pin(frontier_base or base, source["prices"])
+        require(tier_priced["scope_digest"] == scope.digest()
+                and tier_priced["schedule"]["sha256"] == tier_solved["inputs"]["schedule"]["sha256"], "different price schedule")
+        tiers[tier] = tier_priced, tier_solved, pin(frontier_base or base, source["frontier_summary"]).path.parent
+    priced, solved, stage3 = tiers[default]
+    bound_inputs = ("receipt", "plan_inputs", "topology", "image", "runtime_contract")
+    require(all(p["members"] == priced["members"] and all(p["inputs"].get(k) == priced["inputs"].get(k) for k in bound_inputs)
+                for p, _, _ in tiers.values()), "tiers differ in receipt, plan, topology, runtime or members")
     inputs = priced["inputs"]
     receipt_ref = inputs["receipt"]
     price_root = Path(priced["input_directory"])
@@ -94,7 +138,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     if not historical:
         require(inputs["plan_inputs"]["sha256"] == scope.profile_sha256
                 and plan["topology_sha256"] == inputs["topology"]["sha256"], "workload plan differs from scope")
-        require(plan.get("tensor_parallel") == scope.tensor_parallel, "selection plan differs from tensor parallel degree")
+        serving_ranks(scope, plan)
         require_plan_serving_image(plan, image, contract=contract)
     receipt_root = pin(price_root, receipt_ref).path.parent
     evidence = read_pin(price_root, receipt_ref)["evidence"]
@@ -102,13 +146,20 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     teacher = read_pin(base, spec["teacher"])
     teacher_sha = teacher["metrics"]["teacher_logits_sha256"]
     gate = teacher["metrics"]["gate_ids_sha256"]
-    require(recorded_trace_digests(teacher["metrics"]) == binding
-            and (not binding or gate == evidence["gate_ids"]["sha256"]), "teacher differs from the selected traces")
-    require(teacher["kind"] == "teacher" and teacher["verdict"] == "pass"
-            and teacher["teacher_logits"]["sha256"] == teacher_sha
-            and teacher["model_sha256"] == scope.checkpoint_sha256
-            and teacher["stage2_scope_digest"] == scope.digest(), "teacher or Stage 2 scope differs")
-    require(matches_serving_scope(teacher["runtime"], scope), "teacher runtime differs")
+    require(recorded_trace_digests(teacher["metrics"]) == binding and gate == evidence["gate_ids"]["sha256"],
+            "teacher differs from the selected traces")
+    protocol = None
+    if not historical:
+        require(evidence["protocol"]["sha256"] == scope.protocol_sha256, "workload inputs differ from scope")
+        protocol = read_pin(receipt_root, evidence["protocol"])
+    gate_tensors = read_tensors(receipt_root, evidence["gate_ids"])
+    gate_ids = gate_tensors["input_ids"]
+    gate_scope = completion_scope(gate_ids, gate_tensors.get("completion_mask"))
+    held_out_metrics(teacher["metrics"], window_weights(teacher["metrics"], gate_scope, "teacher"), gate_scope, "teacher",
+                     student=False)
+    # The arm and its pinned teacher_logits.json index, against this scope, as each Stage 4 student checks them.
+    verify_teacher(teacher, read_pin(pin(base, spec["teacher"]).path.parent, teacher["teacher_logits"]), scope, gate,
+                   gate_ids.tolist(), plan=plan, spec=evidence | {"receipt": receipt_ref}, protocol=protocol)
     emb = plan.get("embedding", {})
     roles = unit_structures(scope.operators, priced["members"], emb)
     rows, arms = {}, {}
@@ -118,24 +169,22 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
         arm = read_pin(base, ref)
         arm_dir = pin(base, ref).path.parent
         name = campaign_label(arm["arm_name"])
-        require(name not in rows and arm["verdict"] == "pass", f"duplicate or failed arm {name}")
+        require(name not in rows and arm["verdict"] == "pass" and (name in arm_tiers) == (default is not None)
+                and arm_tiers.get(name) in tiers, f"duplicate, failed or untiered arm {name}")
+        priced, solved, stage3 = tiers[arm_tiers.get(name)]
         arms[name] = arm
         metrics = arm["metrics"]
+        weights = window_weights(metrics, gate_scope, name)
         require(arm["stage2_scope_digest"] == scope.digest()
-                and matches_serving_scope(arm["runtime"], scope)
+                and matches_serving_scope(arm["runtime"], scope, plan or None)
                 and recorded_trace_digests(metrics) == binding
                 and metrics["gate_ids_sha256"] == gate and metrics["teacher_logits_sha256"] == teacher_sha
                 and metrics["kl_tail_domain"] == "sequence" and metrics["kl_max"] == max(metrics["kl_per_sample"])
-                and len(metrics["kl_per_sample"]) == metrics["eval_window_count"] == teacher["metrics"]["eval_window_count"]
+                and len(metrics["kl_per_sample"]) == len(weights)
+                and metrics["eval_window_count"] == teacher["metrics"]["eval_window_count"]
                 and arm["native_dispatches"] > 0 and arm["fallback_dispatches"] == 0,
                 f"{name}: runtime, dispatch or held-out sequence KL differs")
-        samples = metrics["kl_per_sample"]
-        tails = summarize_per_sequence_kl(samples)
-        derived = dict(kl_mean=mean(samples), kl_stderr=stdev(samples) / sqrt(len(samples)),
-                       ppl=exp(mean(metrics["nll_per_sample"])), **{k: tails[k] for k in ("kl_p95", "kl_p99", "kl_max")})
-        require(len(samples) == len(metrics["nll_per_sample"]) and all(s >= 0 for s in samples)
-                and all(isclose(metrics[k], v, rel_tol=1e-12, abs_tol=1e-12) for k,v in derived.items()),
-                f"{name}: inconsistent held-out sequence metrics")
+        held_out_metrics(metrics, weights, gate_scope, name)
         census = read_pin(arm_dir, arm["resident"])
         unique = set()
         totals = Counter()
@@ -188,6 +237,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
         served = arm
         if arm["kind"] == "pact":
             replay = arm["replay"]
+            require(replay["case"] in solved["cases"], f"{name}: case not in its tier's frontier")
             case = solved["cases"][replay["case"]]
             proposal = case["points"][replay["point_id"]]["proposal"]
             receipt = arm["promotion_receipt"]
@@ -201,20 +251,19 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             from .pact_campaign_prices import priced_frame_identities
             from .pact_checkpoint_files import require_priced_alphabets, require_sidecar_frames
             require(served.get("workload_dispatch_sha256"), f"{name}: missing served workload coverage")
-            require(evidence["protocol"]["sha256"] == scope.protocol_sha256
-                    and evidence["gate_ids"]["sha256"] == gate, f"{name}: workload inputs differ from scope")
-            protocol = read_pin(receipt_root, evidence["protocol"])
             manifest_path = artifact["manifest"]["path"]
             require(Path(manifest_path).name == manifest_path, f"{name}: manifest must be beside the served arm")
             manifest = read_pin(arm_dir, artifact["manifest"])
-            modules, measured = deployed(plan, read_pin(price_root, inputs["topology"]), manifest)
+            modules, measured = deployed(plan, read_pin(price_root, inputs["topology"]), manifest,
+                                         unified_memory=priced.get("unified_memory"))
             require(all(info.get("container_bytes") == artifact["container_bytes"].get(m) for m, info in modules.items()
                         if "container_bytes" in info) and codec.sha256(measured) == artifact["assignment_sha256"], f"{name}: workload manifest differs")
             shared = require_priced_alphabets(priced, modules, manifest, digests=artifact["wire_digests"])
             require({k: artifact[k] for k in ("shared_alphabets", "shared_alphabet_bytes") if k in artifact} == shared,
                     f"{name}: served shared alphabets differ")
-            from .pact_embedding import verify_lookup_storage
-            verify_lookup_storage(plan, measured, census["backings"])
+            from .pact_embedding import module_carry_bytes, verify_lookup_storage
+            verify_lookup_storage(plan, measured, census["backings"], priced.get("unified_memory"),
+                                  carry_blob_bytes_by_rank=module_carry_bytes(modules.get(emb.get("owner"), {})))
             require_sidecar_frames(priced, {m: modules[m] for m in sidecar_formats(plan, modules)}, artifact["wire_digests"])
             dispatched = dispatched_modules(plan, modules)
             labels = dispatch_labels({m: info["format"] for m, info in dispatched.items()}, scope.tensor_parallel)
@@ -227,14 +276,15 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             head_name = head[0] if head else None
             dispatch_scope, launches = priced_workload(scope, priced, modules, labels, table, image, head_name)
             expected = workload_evidence(phases, protocol["gate_phases"], dispatch_scope, dispatched, labels, launches, head=head_name)
-            token_count = read_tensors(receipt_root, evidence["gate_ids"])["input_ids"].shape[1] if head else None
-            verify_workload_dispatch(served, artifact, gate, expected, labels, len(samples), head=head,
+            token_count = gate_ids.shape[1] if head else None
+            verify_workload_dispatch(served, artifact, gate, expected, labels, metrics["eval_window_count"], head=head,
                                      frames_sha256=codec.sha256(priced_frame_identities(priced, modules)),
-                                     token_count=token_count, scope=dispatch_scope, launches=launches, image=image, table=table)
+                                     token_count=token_count, scope=dispatch_scope, launches=launches, image=image, table=table,
+                                     plan=plan)
             if arm["kind"] == "pact":
                 platforms = {record[-1] for phase in expected.values() for rank in phase["ranks"] for record in rank.values()}
                 require(len(platforms) == 1, f"{name}: expected one workload platform")
-                export = campaign_export_metadata(scope, image=image, platform=platforms.pop(),
+                export = campaign_export_metadata(scope, plan=plan, image=image, platform=platforms.pop(),
                                                   modules=modules, assignment=measured, manifest=manifest)
                 require(arm.get("tessera_serving_scope") == export["tessera_serving_scope"],
                         f"{name}: serving scope differs from the verified workload")
@@ -282,6 +332,10 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                            _campaign_structures=None if historical else roles):
             raise ValueError("frontier selection failed")
     summary_path = output / "selection.json"
+    if arm_tiers:  # Packaging reads the prices, frontier and report of the selected arm's tier.
+        summary = campaign_json(summary_path.read_bytes())
+        summary.update(selected_tier=arm_tiers[summary["selected"]["label"]], arm_tiers={n: arm_tiers[n] for n in rows})
+        summary_path.write_text(DIRECT_ASCII_INDENT2_LAX.text(summary) + "\n")
     if historical:
         summary = campaign_json(summary_path.read_bytes())
         for point in (summary["selected"], summary["practical_knee"], *summary["frontier"]):

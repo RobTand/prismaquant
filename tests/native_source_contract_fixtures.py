@@ -243,9 +243,12 @@ def producer_source(tmp_path, *, native=True, tied=False, omit_projection=False,
         weight = torch.full(shape, code).to(torch.float8_e4m3fn)
         rows, cols = ((size + block - 1) // block for size in shape)
         scale = torch.arange(rows * cols, dtype=torch.float32).reshape(rows, cols) * 0.51 + base + 0.003
-        expanded = scale.to(torch.bfloat16).repeat_interleave(block, 0)[:shape[0]]
+        # Native weights keep the serialized FP32 scales until the product.
+        # Keep the original plain BF16 control bytes.
+        dtype = torch.float32 if native else torch.bfloat16
+        expanded = scale.to(dtype).repeat_interleave(block, 0)[:shape[0]]
         expanded = expanded.repeat_interleave(block, 1)[:, :shape[1]]
-        decoded = weight.to(torch.bfloat16) * expanded
+        decoded = (weight.to(dtype) * expanded).bfloat16()
         raw[key] = weight if native else decoded
         if native:
             raw[key + "_scale_inv"] = scale

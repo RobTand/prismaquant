@@ -19,6 +19,7 @@ QWEN4_V81 = "8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799"
 QWEN4_V87 = "a9f987fdbd3e4493973ca4715eeb707620ef7d4fb3c8c391a0a9b7d730fbb70d"
 QWEN4_V88 = "bb9a79c4709c1d2aed234b486b17175bac662764ac40e210b53794b63532259d"
 QWEN4_V89 = "008bfe7b637722ea22255f2149c19755faee6a14bac58c1e2f9f9d9c1db8e61e"
+QWEN4_V91RC = "593d0337c08e3e02af8967725bef192ce3da29e97a4f62eaddb4ce9625d370bc"
 
 
 def _installed_payload() -> dict:
@@ -50,7 +51,7 @@ def test_current_pin_retains_arithmetic_identities_and_publishes_rdna_extensions
     require_pinned_tessera_runtime()
     payload = _installed_payload()
     contract, table, pin = _parse_contract(payload), _parse_table(payload), load_tessera_serving_runtime_pin()
-    assert contract.contract_version == 89 and len(contract.cells) == 98 and len(contract.native_extensions) == 11
+    assert contract.contract_version == 89 and len(contract.cells) == 106 and len(contract.native_extensions) == 12
     assert [lib["name"] for lib in contract.native_libraries] == ["tessera-wire-rs.so"]
     assert {row["architecture"] for row in payload["construction"]["architectures"]} >= {
         "Qwen4MoeForConditionalGeneration", "Qwen4ExpMTP",
@@ -88,8 +89,10 @@ def test_qwen4_cells_bind_image_and_keep_the_smoke_gate():
                  "914fda95f27f49952c1134b73f889fee2fcc080108dd716838e726d9a7c2c8bf"),
         QWEN4_V89: (16, "46de4f36c438fa23753fc10764795c7d1257b837",
                  "6b04bb7ac7dd7b7dc4fa601badec88954094717f4c78abcd4b628f79f3ba5ef1"),
+        QWEN4_V91RC: (8, "83b282dd4abbee2d92c022da5710ad2b4ea6e727",
+                   "ac6ff3138cffc839b9d0bb9285869ec139949bd057cf369c8b34f093065f7d36"),
     }
-    assert len(cells) == 64
+    assert len(cells) == 72
     for digest, (count, _, _) in codes.items():
         assert sum(c.runtime_image.endswith("@sha256:" + digest) for c in cells) == count
     refused = set()
@@ -119,24 +122,28 @@ def test_qwen4_cells_bind_image_and_keep_the_smoke_gate():
 
 @pytest.mark.parametrize(("image", "routed_e2m1_min", "has_fp8_t1"), [
     (QWEN4_V81, 128, False), (QWEN4_V87, 256, False), (QWEN4_V88, 128, True), (QWEN4_V89, 128, True),
+    (QWEN4_V91RC, None, True),
 ])
 def test_qwen4_measured_rungs_and_mixed_fused_receipt(image, routed_e2m1_min, has_fp8_t1):
     payload = _installed_payload()
     assert _parse_contract(payload).fused_module.mixed_rung_receipt
     cells = [cell for cell in _parse_table(payload).cells if cell.runtime_image.endswith("@sha256:" + image)]
+    # The v91 RC image has no E2M1 cell and no routed E4M3 cell (None).
+    v91rc = routed_e2m1_min is None
     ladders = {
         ("TESSERA_BF16_K1", "bf16_unquantized"): (range(256, 3585, 128), range(256, 2049, 128)),
-        ("TESSERA_E4M3_K1", FP8_T2): (set(range(256, 2049, 128)) | {1088}, (512, 768, 1024, 1280)),
-        ("TESSERA_E2M1_K2", "e2m1_group16_ue4m3_dynamic_t2"): (range(128, 1025, 64), range(routed_e2m1_min, 1025, 64)),
+        ("TESSERA_E4M3_K1", FP8_T2): (set(range(256, 2049, 128)) | {1088}, None if v91rc else (512, 768, 1024, 1280)),
+        ("TESSERA_E2M1_K2", "e2m1_group16_ue4m3_dynamic_t2"): (None, None) if v91rc else (
+            range(128, 1025, 64), range(routed_e2m1_min, 1025, 64)),
     }
     if has_fp8_t1:
         ladders[("TESSERA_E4M3_K1", "fp8_per_token_dynamic")] = (
-            set(range(256, 2049, 128)) | {1088}, range(256, 2049, 128)
+            set(range(256, 2049, 128)) | {1088}, None if v91rc else range(256, 2049, 128)
         )
     for (family, operator), (dense, routed) in ladders.items():
         for structure, rungs in (("dense", dense), ("routed_moe", routed)):
             pair = [c for c in cells if (c.family, c.activation_contract, c.structure) == (family, operator, structure)]
-            assert {c.regime for c in pair} == {"decode", "batch"}
+            assert {c.regime for c in pair} == (set() if rungs is None else {"decode", "batch"})
             assert all(set(c.rungs_q256) == set(rungs) for c in pair)
 
 

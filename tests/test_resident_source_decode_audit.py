@@ -459,6 +459,7 @@ def test_resident_reservation_covers_observed_tail_allocation(tmp_path, monkeypa
         if block == 48:
             _check_values(model, expected, torch.bfloat16, False)
             assert allocations
+            assert all(len(shape) == 2 and shape[0] % block == 0 for shape, *_ in allocations)
         else:
             # A decoder that avoids padded repeats may complete instead.
             assert model._prismaquant_resident_source_initialization["status"] == "completed"
@@ -472,18 +473,38 @@ def test_resident_reservation_covers_observed_tail_allocation(tmp_path, monkeypa
     ((8, 9), (4, 8)),
     ((9, 7), (1 << 20, 1 << 20)),
     ((9, 7), (1 << 20, 3)),
-], ids=["two-tails", "one-tail", "large-block", "large-row-block"])
-def test_tail_decode_matches_logical_coordinate_scale_oracle(shape, block):
+    ((33, 33), (32, 32)),
+], ids=["two-tails", "one-tail", "large-block", "large-row-block", "single-element-tail"])
+@pytest.mark.parametrize("order,dtype", [("f32_before_cast", torch.float32), ("bf16_before_multiply", torch.bfloat16)])
+def test_tail_decode_matches_logical_coordinate_scale_oracle(shape, block, order, dtype):
     rows, columns = shape
     codes = torch.linspace(-3.0, 3.0, rows * columns).reshape(shape).to(torch.float8_e4m3fn)
     grid = tuple((size + width - 1) // width for size, width in zip(shape, block))
     scales = torch.linspace(0.2, 2.3, grid[0] * grid[1]).reshape(grid)
     # Index logical source coordinates directly; do not repeat a padded block.
-    row_scales = scales.to(torch.bfloat16)[torch.arange(rows) // block[0]]
+    row_scales = scales.to(dtype)[torch.arange(rows) // block[0]]
     logical_scales = row_scales[:, torch.arange(columns) // block[1]]
-    expected = codes.to(torch.bfloat16) * logical_scales
+    expected = (codes.to(dtype) * logical_scales).bfloat16()
 
-    actual = decoder._dequant_fp8_block_weight(codes, scales, block, name="tail-oracle")
+    actual = decoder._dequant_fp8_block_weight(codes, scales, block, name="tail-oracle", cast_multiply_order=order)
 
     assert actual.shape == shape and actual.dtype == torch.bfloat16
     assert torch.equal(actual, expected)
+
+
+def test_resident_demand_separates_packed_bytes_from_logical_values(tmp_path):
+    """The meta layer has 64 logical weights and two exponent bytes."""
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList([torch.nn.Linear(32, 2, bias=False, device="meta")])
+    name, scale = "layers.0.weight", "layers.0.scale"
+    path = str(tmp_path / "weights.safetensors")
+    save_file({name: torch.full((2, 16), 0x21, dtype=torch.int8),
+               scale: torch.full((2, 1), 127, dtype=torch.uint8).view(torch.float8_e8m0fnu)}, path)
+    mapping = decoder.Fp8ScaleInvMap({name: (path, scale)}, block=(1, 32), mxfp4_names=frozenset({name}))
+    demand = owner._resident_source_demand(
+        model, dtype=torch.bfloat16, heads=(), layers_prefix="layers.", num_layers=1,
+        weight_shard={name: path}, weight_ckpt={name: name}, fp8_scale_inv_map=mapping,
+        pack_experts=None, merge_concat=None)
+    assert demand.final_bytes == {"head": 0, "0": 128}
+    assert demand.window_cpu_bytes["0"] == 324
+    assert demand.window_device_bytes["0"] == 708

@@ -85,3 +85,19 @@ def test_an_unknown_mode_refuses(bad):
 def test_a_companion_needs_a_host_ple_with_no_gpu_bytes(ple):
     with pytest.raises(CompanionPleRefused, match="0 B"):
         manifest("host_pinned_bf16", ple)
+
+
+def test_native_table_fraction_and_roster_include_scale_siblings():
+    native = {"x.weight": "F8_E4M3", "x.scale": "F8_E8M0"}
+    rows = {"x.weight": dict(dtype="F8_E4M3", shape=[4, 64]), "x.scale": dict(dtype="F8_E8M0", shape=[4, 2])}
+    companion_ple.require_universal_ple(rows, source_dtypes=native)
+    assert companion_ple.quantized_fraction(rows, native) == 0
+    for key, fraction in (("x.weight", 32 / 33), ("x.scale", 1 / 33)):
+        changed = rows | {key: dict(rows[key], dtype="BF16")}
+        assert companion_ple.quantized_fraction(changed, native) == fraction
+        with pytest.raises(CompanionPleRefused, match="dtype"):
+            companion_ple.require_universal_ple(changed, source_dtypes=native)
+    with pytest.raises(CompanionPleRefused, match="roster"):
+        companion_ple.require_universal_ple({"x.weight": rows["x.weight"]}, source_dtypes=native)
+    with pytest.raises(CompanionPleRefused, match="BF16"):
+        manifest("host_pinned_bf16", PLE | dict(payload_bytes=264))

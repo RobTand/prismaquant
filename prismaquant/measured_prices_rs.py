@@ -1,17 +1,8 @@
-"""Process boundary to the standalone measured-price kernel (``pq-measured-prices-rs``).
+"""Run the required pq-measured-prices-rs bootstrap kernel.
 
-Opt-in: ``PRISMAQUANT_MEASURED_PRICES_RS`` names the binary (an absolute path to a
-regular file, never a symlink or a ``PATH`` lookup) and
-``PRISMAQUANT_MEASURED_PRICES_RS_SHA256`` pins its bytes. With neither set the
-Python reference in ``measured_runtime_prices`` runs alone. If either is set, both
-are checked on every call before the input is looked at, and any fault raises: a
-silent fallback would leave no way to say which engine produced a number.
-
-The bytes that are hashed are the bytes that run: they are copied into a sealed
-memfd and executed from that descriptor, so a swap of the file after the check
-changes nothing. A *decline* is not a failure -- the kernel only answers inputs it
-reproduces exactly, and every other input goes to the Python reference, which also
-words every refusal.
+PRISMAQUANT_MEASURED_PRICES_RS and PRISMAQUANT_MEASURED_PRICES_RS_SHA256
+override the pinned build. Run only the verified bytes from a sealed memfd.
+Reject any request the kernel declines.
 """
 from __future__ import annotations
 
@@ -103,7 +94,7 @@ def _reply(done) -> dict:
     if reply.get("status") == "decline":
         if set(reply) != {"schema", "status", "reason"} or not isinstance(reply["reason"], str):
             raise RuntimeError("pq-measured-prices-rs returned a malformed decline reply")
-        return reply
+        raise RuntimeError(f"pq-measured-prices-rs declined bootstrap: {reply['reason']}")
     values = reply.get("values")
     if (reply.get("status") != "ok" or set(reply) != {"schema", "status", "values"}
             or not isinstance(values, list) or len(values) != 3
@@ -113,31 +104,17 @@ def _reply(done) -> dict:
     return reply
 
 
-def _exchange(memfd: int, request: dict) -> dict | None:
-    """The kernel's reply, or None for a request that is not strict JSON."""
-    try:
-        wire = json.dumps({"schema": REQUEST, **request}, allow_nan=False).encode()
-    except (TypeError, ValueError):
-        return None
+def _exchange(memfd: int, request: dict) -> dict:
+    wire = json.dumps({"schema": REQUEST, **request}, allow_nan=False).encode()
     done = subprocess.run([sys.executable, "-I", "-S", "-c", _EXEC.format(fd=memfd)], input=wire,
                           capture_output=True, check=False, pass_fds=(memfd,))
     return _reply(done)
 
 
 def bootstrap(memfd, samples_per_row, *, draws: int, seed: int, offset_ms, multiplicities):
-    """``(p2.5, p50, p97.5)`` of the operator-sum bootstrap, or None to run Python.
-
-    ``memfd`` is what :func:`kernel` yielded (None when unconfigured). CPython 3.12 made
-    ``sum()`` over floats Neumaier-compensated, and the kernel reproduces that, so earlier
-    interpreters take the reference loop. Counts outside 1..2^53-1 are not in the exact subset.
-    """
-    if (memfd is None or sys.version_info < (3, 12) or type(draws) is not int or type(seed) is not int
-            or not (type(offset_ms) is float or (type(offset_ms) is int and abs(offset_ms) < 2**53))
-            or not samples_per_row or not all(
-                len(samples) and all(type(v) is float for v in samples) for samples in samples_per_row)
-            or not (multiplicities is None or (len(multiplicities) == len(samples_per_row) and all(
-                type(count) is int and 1 <= count < 2**53 for count in multiplicities)))):
-        return None
+    """Get the three ordered percentiles for validated rows."""
+    if sys.version_info < (3, 12):
+        raise RuntimeError("pq-measured-prices-rs requires Python 3.12 or later for compensated sums")
     key, magnitude = [], abs(seed)
     while magnitude:
         key.append(magnitude & 0xFFFFFFFF)
@@ -147,4 +124,4 @@ def bootstrap(memfd, samples_per_row, *, draws: int, seed: int, offset_ms, multi
         "indices": [int(0.025 * draws), draws // 2, min(draws - 1, int(0.975 * draws))],
         "rows": [list(samples) for samples in samples_per_row],
         "multiplicities": None if multiplicities is None else list(multiplicities)})
-    return tuple(map(float, reply["values"])) if reply and reply["status"] == "ok" else None
+    return tuple(map(float, reply["values"]))

@@ -3,6 +3,8 @@ from collections import defaultdict
 from functools import cache
 from typing import NamedTuple
 
+from .utq_spec import QUANT_FORMAT as UTQ_FORMAT, utq_linear_bytes
+from .pqx_spec import MAX_SAFETENSORS_HEADER_BYTES, ExtendedEncodeDescriptor, trellis_linear_bytes
 from .memory_management import reserve_allocation
 from .pact_campaign_io import wire_roles
 from .pact_campaign_wire import STAGE1_TILE_ELEMENTS, STAGE1_WIRE_READ_AHEAD
@@ -29,12 +31,57 @@ class Stage1Space(NamedTuple):
                                cpu_bytes=self.score_host, device_bytes=self.renders + self.score))
 
 
-def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack=True, lookup=False):
-    """Charge source hashing and one producer role decode at a time."""
+#: Live FP64 tensors at the peak of ``pact_scale_projection.project_scales`` (Stage 1b): K x K are the metric H, the
+#: product D and its symmetrized copy, the Schur complement with its row and column selections, the cross term and the
+#: Cholesky factor; N x K are W, W_hat, dW, P = dW H, Q = W_hat H, the Fisher-weighted W_hat and two transients.
+FOLD_KK_TENSORS, FOLD_NK_TENSORS = 8, 8
+#: A native PQX leaf renders through its stock quantizer: the FP32 upcast, the scaled codes and the FP32 dequantized
+#: result live together before the cast back to the source dtype.
+NATIVE_RENDER_FP32_COPIES = 3
+
+
+def fold_workspace_bytes(out_features, in_features):
+    """Bytes of the Stage 1b projection temporaries of one ``[N, K]`` weight."""
+    return 8 * (FOLD_KK_TENSORS * in_features ** 2 + FOLD_NK_TENSORS * out_features * in_features)
+
+
+def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack=True, lookup=False, sequence_rows=None,
+                 fold=False):
+    """Charge source hashing and one producer role decode at a time.
+
+    ``sequence_rows`` (a ``pact_b2_rows.B2Rows``) adds the rows each key retains for the whole draw to the render bytes
+    and the tiled scale-row scratch (two FP32 tiles) to the scoring workspace. A weight without a producer record is a
+    native PQX leaf: no file, its stock quantizer's FP32 work. ``fold`` adds the Stage 1b projection temporaries, which
+    live after the encoder render is decoded and before its fold is rendered."""
     host = decode = score = wires = 0
     for name, w in weights.items():
         host = max(host, w.nbytes * (1 if w.is_contiguous() else 2) if cuda else 0)
-        parts = wire_roles(records[name])
+        if fold:
+            decode = max(decode, fold_workspace_bytes(*w.shape))
+        record = records.get(name)
+        if record is None:
+            decode = max(decode, NATIVE_RENDER_FP32_COPIES * 4 * w.numel())
+            if graph_bytes:
+                tile = min(w.numel(), max(w.shape[1], STAGE1_TILE_ELEMENTS))
+                score = max(score, graph_bytes if lookup else graph_bytes + 32 * tile)
+            continue
+        parts = wire_roles(record)
+        if "cache_key" in record:
+            key = record["cache_key"]
+            if key.get("quant_format") == UTQ_FORMAT:
+                layout = utq_linear_bytes(*reversed(w.shape), key["rate"], has_bias=True)
+                # The FP32 reference render holds int64 windows, hashes and byte sums (4 x 8 bytes per weight),
+                # the FP16 codewords and their layout copy (2 x 2) and the FP32 product and transpose (2 x 4).
+                workspace = 44 * layout.in_pad * layout.out_pad
+            else:
+                fields = ("rate", "quant_format", "period16_mask", "rotation", "scale_dtype")
+                desc = ExtendedEncodeDescriptor.from_params(**{k: key[k] for k in fields if k in key})
+                layout = trellis_linear_bytes(*reversed(w.shape), desc.tile_words, has_bias=True)
+                workspace = 10 * layout.in_pad * layout.out_pad  # Hadamard uses two FP32 tiles.
+            # One prefetched entry, the current load and its byte copies.
+            host = max(host, 4 * record.get("size", layout.disk_bytes + 8 + MAX_SAFETENSORS_HEADER_BYTES))
+            decode = max(decode, layout.resident_bytes + workspace)
+            parts = ()
         wires += sum(part["blob_bytes"] for part in parts)
         for part in parts:
             identity = part["identity"]
@@ -69,7 +116,12 @@ def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack
     else:
         decode += host + sigma_bytes
         host = 0
-    return Stage1Space(sum(w.nbytes for w in weights.values()), host, decode, score)
+    # A trellis render is the FP32 decode (dW is scored in FP32), whatever the source dtype.
+    renders = sum(4 * w.numel() if "cache_key" in records.get(name, {}) else w.nbytes for name, w in weights.items())
+    if sequence_rows is not None:
+        renders += sum(sequence_rows.retained_bytes(w.shape[0]) for w in weights.values())
+        score += 8 * STAGE1_TILE_ELEMENTS
+    return Stage1Space(renders, host, decode, score)
 
 
 def stage1_waves(spaces, guard, *, single=False):
@@ -141,8 +193,8 @@ def stage1_waves(spaces, guard, *, single=False):
             (size, deadline, limit), keys = groups[group]
             if sum(ceiling for _, ceiling in loads) < total:
                 return False
-            if sum(max(0, min(ceiling, limit, deadline) - resident) // size
-                   for resident, ceiling in loads[start:]) < remaining:
+            if size and sum(max(0, min(ceiling, limit, deadline) - resident) // size
+                            for resident, ceiling in loads[start:]) < remaining:
                 return False
             visited = set()
             for i in range(start, count):
@@ -152,7 +204,11 @@ def stage1_waves(spaces, guard, *, single=False):
                 visited.add(prior)
                 resident, ceiling = prior
                 room = min(ceiling, limit, deadline) - resident
-                for n in range(min(remaining, room // size), 0, -1):
+                if room < 0:
+                    continue
+                # Splitting zero-byte items can only lower more bin ceilings.
+                choices = range(min(remaining, room // size), 0, -1) if size else (remaining,)
+                for n in choices:
                     loads[i] = resident + n * size, min(ceiling, limit)
                     trial[i].extend(keys[remaining - n:remaining])
                     if n == remaining:

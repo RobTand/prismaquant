@@ -1,6 +1,9 @@
-"""In a source checkout every Rust bridge refuses a missing engine (#5975)."""
+"""Check missing engines in source checkouts and sdist installs (#5975)."""
 from __future__ import annotations
 
+import errno
+import fcntl
+import os
 import re
 
 import pytest
@@ -30,6 +33,7 @@ ENTRY_POINTS = {
 
 def test_every_python_bridge_is_listed():
     assert ENTRY_POINTS.keys() == rust_engines.KNOWN_CRATES.keys() - {"pq-graph-rs"}
+    assert not hasattr(rust_engines, "optional_engine")
 
 
 @pytest.mark.parametrize("crate,bridge,error", [
@@ -52,7 +56,53 @@ def test_a_missing_engine_is_refused(monkeypatch, tmp_path, crate):
     monkeypatch.setattr(rust_engines, "_engines", {})
     monkeypatch.setattr(rust_engines, "BUILD_SCRIPT", tmp_path / "builder.py")
     rust_engines.BUILD_SCRIPT.touch()
+    monkeypatch.setattr(rust_engines, "CRATES_ROOT", tmp_path / "crates")
+    rust_engines.CRATES_ROOT.mkdir()
     path_env = rust_engines.KNOWN_CRATES[crate][0]
     with pytest.raises(rust_engines.RustEnvError, match="^" + re.escape(
             f"no {crate} engine: set {path_env}, or build the engines with {rust_engines.BUILD_COMMAND}") + "$"):
         ENTRY_POINTS[crate]()
+    rust_engines.CRATES_ROOT.rmdir()
+    with pytest.raises(rust_engines.RustEnvError, match=f"no {crate} engine: set {path_env}.*platform wheel"):
+        rust_engines.locate_engine(crate)
+
+
+def test_add_seals_retries_transient_ebusy_and_fails_closed(monkeypatch):
+    calls = []
+    real_fcntl = fcntl.fcntl
+
+    def flaky_fcntl(fd, cmd, arg=0):
+        calls.append((fd, cmd, arg))
+        if len(calls) < 3:
+            raise OSError(errno.EBUSY, "Device or resource busy")
+        return real_fcntl(fd, cmd, arg)
+
+    monkeypatch.setattr(rust_engines.fcntl, "fcntl", flaky_fcntl)
+    fd = rust_engines.seal_engine(b"sealed-payload", "pq-test-seal")
+    try:
+        assert len(calls) == 3
+        assert os.pread(fd, 32, 0) == b"sealed-payload"
+    finally:
+        os.close(fd)
+
+    non_ebusy_calls = []
+
+    def eperm_fcntl(fd, cmd, arg=0):
+        non_ebusy_calls.append(cmd)
+        raise OSError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(rust_engines.fcntl, "fcntl", eperm_fcntl)
+    with pytest.raises(OSError) as exc:
+        rust_engines._add_seals(0, attempts=4)
+    assert exc.value.errno == errno.EPERM and len(non_ebusy_calls) == 1
+
+    busy_calls = []
+
+    def always_busy(fd, cmd, arg=0):
+        busy_calls.append(cmd)
+        raise OSError(errno.EBUSY, "Device or resource busy")
+
+    monkeypatch.setattr(rust_engines.fcntl, "fcntl", always_busy)
+    with pytest.raises(OSError) as exc:
+        rust_engines._add_seals(0, attempts=3)
+    assert exc.value.errno == errno.EBUSY and len(busy_calls) == 3

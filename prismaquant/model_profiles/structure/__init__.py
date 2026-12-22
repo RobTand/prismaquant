@@ -10,15 +10,15 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from importlib import import_module
 from typing import Any
 
 import torch.nn as nn
 
-from ...contract_checks import _optional_str
+from ...contract_checks import Contract, _optional_str
 from ...model_structure_metadata import (
-    SPEC_DEFAULT_PRIORITY, NameRewriteRule, SpecMatch, apply_name_rewrites,
+    SPEC_DEFAULT_PRIORITY, CheckpointCapabilities, NameRewriteRule, SpecMatch, apply_name_rewrites,
 )
 from ...recipe_names import recipe_owner_entries, recipe_owner_name
 from ..spec_documents import read_structure_document, structure_spec_ids
@@ -29,7 +29,7 @@ SCHEMA = "prismaquant.model_structure.v1"
 # ---------------------------------------------------------------------------
 # Export lanes (EXPORT_CONTAINER vocabulary)
 # ---------------------------------------------------------------------------
-EXPORT_LANES = ("compressed-tensors", "gguf", "tessera")
+EXPORT_LANES = ("compressed-tensors", "gguf", "tessera", "pqx")
 # "nvfp4_cb" was a lane until 2026-09-02, when the Gridbook codebook lane was
 # retired (archive/gridbook_lane_2026-09-02/). A spec that still names it now
 # fails to load, loudly, which is the intent: a lane declaration is a promise
@@ -215,6 +215,39 @@ class PackedExpertSpec:
 
 
 @dataclass(frozen=True)
+class PromptEncoderSpec:
+    kind: str
+    module_path: str
+    encode_function: str
+    tokenize_function: str
+    identity_paths: tuple[str, ...]
+    default_thinking_mode: str
+    enabled_thinking_mode: str
+    default_reasoning_effort: int
+    require_completions_backend: bool
+
+    @classmethod
+    def from_dict(cls, payload):
+        check = Contract(prefix="prompt_encoder.")
+        check.exact_mapping(payload, keys=frozenset(f.name for f in fields(cls)), where="encoder")
+        check.require(payload["kind"] == "module_tokenize_prompt", "unknown kind")
+        module = check.string(payload["module_path"], where="module_path")
+        paths = payload["identity_paths"]
+        check.require(isinstance(paths, list) and module in paths and module.endswith(".py"),
+                      "identity_paths must include the Python module_path")
+        for path in paths:
+            check.absolute_posix_path("/" + check.string(path, where="identity_paths"), where="identity_paths")
+        check.require(len(paths) == len(set(paths)), "duplicate identity_paths")
+        for key in ("encode_function", "tokenize_function"):
+            check.string(payload[key], where=key, pattern=re.compile("[A-Za-z_][A-Za-z_0-9]*"))
+        check.require(payload["default_thinking_mode"] == "chat" and payload["enabled_thinking_mode"] == "thinking",
+                      "invalid thinking modes")
+        check.integer(payload["default_reasoning_effort"], where="default_reasoning_effort", minimum=1, maximum=100)
+        check.require(payload["require_completions_backend"] is True, "require_completions_backend must be true")
+        return cls(**dict(payload, identity_paths=tuple(paths)))
+
+
+@dataclass(frozen=True)
 class PactScopeSpec:
     """Declared PACT measurement scope for one architecture family.
 
@@ -230,6 +263,7 @@ class PactScopeSpec:
     band_width: int | None = None
     tp_splits: tuple[tuple[str, int], ...] = ()
     hidden_streams: int | None = None
+    supports_layer_replay: bool = False
 
     @classmethod
     def from_dict(
@@ -239,14 +273,13 @@ class PactScopeSpec:
         if payload is None:
             return cls()
         unknown = sorted(set(payload) - {
-            "dense_layer_end", "band_width", "tp_splits", "hidden_streams",
+            "dense_layer_end", "band_width", "tp_splits", "hidden_streams", "supports_layer_replay",
         })
         if unknown:
-            raise ValueError(
-                f"unsupported pact keys: {unknown}; "
-                "vocabulary is ['dense_layer_end', 'band_width', "
-                "'tp_splits', 'hidden_streams']"
-            )
+            raise ValueError(f"unsupported pact keys: {unknown}")
+        replay = payload.get("supports_layer_replay", False)
+        if type(replay) is not bool:
+            raise ValueError("pact.supports_layer_replay must be a boolean")
         splits = payload.get("tp_splits") or {}
         if not isinstance(splits, Mapping):
             raise ValueError("pact.tp_splits must be a mapping of role to split count")
@@ -275,7 +308,8 @@ class PactScopeSpec:
                 f"pact.hidden_streams is {hidden_streams!r}, not a positive integer"
             )
         return cls(
-            declared=True,
+            declared=bool(set(payload) - {"supports_layer_replay"}),
+            supports_layer_replay=replay,
             dense_layer_end=dense_end,
             band_width=band_width,
             tp_splits=tuple(parsed_splits),
@@ -355,7 +389,7 @@ class NamingVariant:
 
 
 @dataclass(frozen=True)
-class ModelStructureSpec:
+class ModelStructureSpec(CheckpointCapabilities):
     """Declarative model decomposition contract for one architecture family."""
 
     id: str
@@ -364,6 +398,9 @@ class ModelStructureSpec:
     priority: int = SPEC_DEFAULT_PRIORITY
     supported_lanes: tuple[str, ...] = ()
     preferred_lane: str | None = None
+    file_backed_tables: tuple[str, ...] | None = None
+    checkpoint_to_live: tuple[NameRewriteRule, ...] = ()
+    scale_suffix: str | None = None
     live_to_recipe: tuple[NameRewriteRule, ...] = ()
     recipe_to_source: tuple[NameRewriteRule, ...] = ()
     recipe_to_vllm: tuple[NameRewriteRule, ...] = ()
@@ -372,6 +409,7 @@ class ModelStructureSpec:
     concat_merges: tuple[ConcatMergeSpec, ...] = ()
     packed_experts: PackedExpertSpec = field(default_factory=PackedExpertSpec)
     unpacked_expert_projection_names: tuple[str, ...] = ()
+    linear_leaves: tuple[str, ...] = ()
     per_expert_moe_regex: str | None = None
     per_expert_mtp_regex: str | None = None
     default_serving_profile: str | None = None
@@ -382,6 +420,7 @@ class ModelStructureSpec:
     passthrough_prefixes: tuple[str, ...] = ()
     pinned_names: tuple[str, ...] = ()
     stage_text_only_strip_keys: tuple[str, ...] | None = None
+    text_only_strip_suffixes: tuple[str, ...] = ()
     stage_text_only_promote_inner_model_type: bool | None = None
     body_layer_prefix: str | None = None
     mtp_layer_prefix: str | None = None
@@ -390,9 +429,8 @@ class ModelStructureSpec:
     visual_layer_prefix: str | None = None
     visual_config_key: str | None = None
     visual_root_prefixes: tuple[str, ...] = ()
-    lm_head_name: str | None = None
-    embedding_name: str | None = None
     pact: PactScopeSpec = field(default_factory=PactScopeSpec)
+    prompt_encoder: PromptEncoderSpec | None = None
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> "ModelStructureSpec":
@@ -402,6 +440,18 @@ class ModelStructureSpec:
         naming = payload.get("naming") or {}
         moe = payload.get("moe") or {}
         packed_payload = payload.get("packed_experts")
+        merges = tuple(ConcatMergeSpec.from_dict(entry) for entry in payload.get("concat_merges", ()))
+        if packed_payload and merges:
+            # A numbered expert merge belongs to the 3-D packer. Its sources
+            # must never enter the ordinary 1:1 dense dependency map.
+            splits = dict(packed_payload.get("projection_splits", {}))
+            for merge in merges:
+                if merge.target_suffix in packed_payload.get("param_names", ()):
+                    if merge.dim or merge.target_suffix in splits:
+                        raise ValueError("packed concat needs one row order on dimension zero")
+                    splits[merge.target_suffix] = [s.removesuffix(".weight") for s in merge.source_suffixes]
+            packed_payload = dict(packed_payload, projection_splits=splits)
+            merges = tuple(m for m in merges if m.target_suffix not in splits)
         runtime = payload.get("runtime_requirements") or {}
         probe = payload.get("probe") or {}
         staging = payload.get("staging") or {}
@@ -442,6 +492,9 @@ class ModelStructureSpec:
             priority=int(payload.get("priority", SPEC_DEFAULT_PRIORITY)),
             supported_lanes=supported_lanes,
             preferred_lane=preferred_lane,
+            file_backed_tables=_optional_str_tuple(payload.get("file_backed_tables")),
+            checkpoint_to_live=_rules(naming.get("checkpoint_to_live")),
+            scale_suffix=_optional_str(naming.get("scale_suffix")),
             live_to_recipe=_rules(naming.get("live_to_recipe")),
             recipe_to_source=_rules(naming.get("recipe_to_source")),
             recipe_to_vllm=_rules(naming.get("recipe_to_vllm")),
@@ -453,10 +506,7 @@ class ModelStructureSpec:
                 FusedGroupSpec.from_dict(entry)
                 for entry in payload.get("fused_groups", ())
             ),
-            concat_merges=tuple(
-                ConcatMergeSpec.from_dict(entry)
-                for entry in payload.get("concat_merges", ())
-            ),
+            concat_merges=merges,
             packed_experts=PackedExpertSpec.from_dict(
                 packed_payload or {},
                 declared=packed_payload is not None,
@@ -464,6 +514,7 @@ class ModelStructureSpec:
             unpacked_expert_projection_names=tuple(
                 str(v) for v in moe.get("unpacked_expert_projection_names", ())
             ),
+            linear_leaves=tuple(str(v) for v in payload.get("linear_leaves", ())),
             per_expert_moe_regex=_optional_str(moe.get("per_expert_regex")),
             per_expert_mtp_regex=_optional_str(moe.get("per_expert_mtp_regex")),
             default_serving_profile=_optional_str(payload.get("default_serving_profile")),
@@ -484,6 +535,7 @@ class ModelStructureSpec:
                 str(v) for v in payload.get("passthrough_prefixes", ())
             ),
             pinned_names=tuple(str(v) for v in payload.get("pinned_names", ())),
+            text_only_strip_suffixes=_optional_str_tuple(staging.get("text_only_strip_suffixes")) or (),
             stage_text_only_strip_keys=_optional_str_tuple(
                 staging.get("text_only_strip_keys")
                 if "text_only_strip_keys" in staging else None
@@ -501,9 +553,9 @@ class ModelStructureSpec:
             visual_layer_prefix=visual_layer_prefix,
             visual_config_key=_optional_str(shard_regexes.get("visual_config_key")),
             visual_root_prefixes=tuple(visual_roots),
-            lm_head_name=_optional_str(shard_regexes.get("lm_head_name")),
-            embedding_name=_optional_str(shard_regexes.get("embedding_name")),
+            **vars(CheckpointCapabilities.from_dict(payload)),
             pact=PactScopeSpec.from_dict(payload.get("pact")),
+            prompt_encoder=PromptEncoderSpec.from_dict(payload["prompt_encoder"]) if "prompt_encoder" in payload else None,
         )
 
     def for_config(

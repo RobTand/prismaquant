@@ -18,6 +18,7 @@ from prismaquant.pact_campaign_select import unit_structures
 from prismaquant.pact_v2_binder import WorkloadCaps, prefill_workload
 from prismaquant.pact_v2_schedule_builder import BlockTopology, ModelTopology
 from tests.pact_v2_fixtures import BF, D, FP4, FP8
+from tests.pact_export_fixtures import codec_json, do_export
 from tests.pact_mixed_fixtures import routed_case, trial
 from tests.tessera_producer_process import run_producer_script
 
@@ -127,29 +128,6 @@ def test_campaign_plan_filters_the_physical_menu(tmp_path, tier, count):
     assert codec_json(tmp_path/"out/plan_inputs.json")["platform_tier"] == tier
 
 
-def do_export(root, module, choices, *, routed):
-    def save(name, doc):
-        return write(root, name, codec.encoded(doc))
-    fmts = set(choices.values())
-    units = {m: dict(tensor=m+".weight", cols=256) for m in choices}
-    block = dict(module=module, members=list(choices), candidate_formats=[[f, f] for f in sorted(fmts)])
-    topo = dict(blocks=[block], fixed_wire_manifest={})
-    topology = save("topology", topo)
-    plan = dict(topology_sha256=topology["sha256"], format_entries={f: format_entry(f) for f in fmts},
-                passthrough={}, fixed_entries={}, shared_files={}, fixed_members={},
-                producer_modules={} if routed else {module: module}, runtime_modules={module: module},
-                source_keys={} if routed else {m: u["tensor"] for m, u in units.items()},
-                expert_units=units if routed else {}, stacks={module: dict(source=module,
-                    source_layout="unpacked_per_expert")} if routed else {})
-    export_plan(dict(topology=topology, plan_inputs=save("plan", plan), assignment=save("choices", choices)), root, root)
-    return plan, topo, codec_json(root / "plan.json")
-
-
-def codec_json(path):
-    from prismaquant.pact_campaign_io import campaign_json
-    return campaign_json(path.read_bytes())
-
-
 @pytest.mark.parametrize("family,contract,rates,error", [
     (FP4, NVFP4_T2, (512, 512, 768, 512, 512, 768), None),
     (FP4, NVFP4_T2, (512, 512, 768, 768, 768, 768), None),
@@ -213,6 +191,102 @@ def test_qkvz_refuses_foreign_owners_and_slices(tmp_path, change):
     reason = "source tensor differs from the plan at " + qkv if change == "source" else "QKVZ"
     with pytest.raises(ValueError, match=reason):
         deployed(plan, topology, {"modules":{QKVZ:dict(roles=roles)}})
+
+
+def test_routed_export_scale_groups(tmp_path, monkeypatch):
+    from tessera import serving_plan
+
+    module = "model.layers.0.mlp.experts"
+    members = [f"{module}.{e}.{p}_proj" for e in range(2) for p in ("gate", "up", "down")]
+    choices = {m: FP4 + "_R512_S" + ("256" if i < 3 else "16") for i,m in enumerate(members)}
+    monkeypatch.setattr("prismaquant.activation_operators.e2m1_per_class_scale_group_k_supported", lambda: False)
+    with pytest.raises(ValueError, match="mixed scale_group_k"):
+        do_export(tmp_path / "legacy", module, choices, routed=True)
+    monkeypatch.setattr("prismaquant.activation_operators.e2m1_per_class_scale_group_k_supported", lambda: True)
+    def validate(entries):
+        entry = entries[module]
+        assert entry["scale_group_k"] == 256
+        assert entry["unit_scale_group_k"] == dict.fromkeys(members[3:], 16)
+        validate_serving_plan({module: {k:v for k,v in entry.items() if "scale_group_k" not in k}})
+    monkeypatch.setattr(serving_plan, "validate_serving_plan", validate)
+    plan, topo, _ = do_export(tmp_path, module, choices, routed=True)
+    roles = [dict(tensor=m+".weight", role=m.rsplit(".",1)[1], rows=256, cols=256, q256=512,
+                  scale_group_k=256, expert=i//3) for i,m in enumerate(members)]
+    manifest = dict(modules={module:dict(family="TESSERA_NVFP4", roles=roles, source_layout="unpacked_per_expert")})
+    _, assignment = deployed(plan, topo, manifest)
+    assert assignment == dict.fromkeys(members, FP4 + "_R512_S256")
+
+
+@pytest.mark.parametrize("suffixes,default,groups", [
+    (("_S256", ""), None, (256, 16)), (("", "_S16"), None, (16, 16)),
+    (("", "_S16"), 128, (128, 16)), (("", ""), None, (None, None)),
+])
+def test_mixed_routed_scale_manifest_round_trip(tmp_path, monkeypatch, suffixes, default, groups):
+    """One CPU, 256 MiB. C6 orders these two classes by rate before scale group."""
+    from tessera import expert_classes, serving_plan
+    from prismaquant.pact_campaign_mixed import modeled_frame, modeled_roles_digest, wire_cells
+
+    module = "model.layers.0.mlp.experts"
+    members = tuple(f"{module}.{e}.{p}_proj" for e in range(2) for p in ("gate", "up", "down"))
+    fmts = [f"{FP4}_R{q}{s}" for q, s in zip((256, 512), suffixes, strict=True)]
+    choices = {m: fmts[i//3] for i, m in enumerate(members)}
+    build = expert_classes.build_expert_metadata
+    def metadata(rates, *, scale_group_k=None):
+        if len(set(groups)) > 1:
+            assert scale_group_k == {"w13": [[k, k] for k in groups], "w2": [[k] for k in groups]}
+        return build(rates)
+    monkeypatch.setattr(expert_classes, "build_expert_metadata", metadata)
+    monkeypatch.setattr("prismaquant.activation_operators.e2m1_per_class_scale_group_k_supported", lambda: True)
+    monkeypatch.setattr(serving_plan, "validate_serving_plan", lambda entries: validate_serving_plan(
+        {module: {k:v for k,v in entries[module].items() if "scale_group_k" not in k}}))
+    plan, topo, exported = do_export(tmp_path, module, choices, routed=True, **({"scale_group_k": default} if default else {}))
+    entry = exported[module]
+    assert entry.get("scale_group_k") == groups[0]
+    assert entry.get("unit_scale_group_k", {}) == (dict.fromkeys(members[3:], groups[1]) if groups[0] != groups[1] else {})
+    assert entry["unit_q256"] == dict.fromkeys(members[3:], 512)
+    roles = [dict(tensor=m+".weight", role=m.rsplit(".", 1)[1], expert=i//3, rows=256, cols=256)
+             for i, m in enumerate(members)]
+    blob = write(tmp_path, "blob", b"x")
+    sha = blob["sha256"]
+    catalog = {f: {m: dict(blob_bytes=1, blob_sha256=sha, source_wire_sha256=sha, rel_path="blob",
+                            identity=dict(recipe=format_entry(f))) for m in members} for f in fmts}
+    costs = {m: dict.fromkeys(fmts, dict(shape=[256,256], wire_sha256=sha)) for m in members}
+    block = BlockTopology(0, module, module, members, "input", module, candidate_formats=tuple(zip(fmts, fmts)))
+    info = dict(family="TESSERA_NVFP4", structure="routed_moe", roles=roles, source_layout=entry["source_layout"])
+    def price():
+        return wire_cells(module, info, block, (), catalog, costs, {}, {}, directory=tmp_path)
+    _, cells, headers = price()
+    served = []
+    for role in roles:
+        e, p = role["expert"], role["role"]
+        row = dict(role, q256=(256,512)[e], storage_expert=e, wire=f"{module}.{e}.{p}.wire",
+                   cached_blob_sha256=sha, blob_bytes=len(pack_fused([(p,256,b"x")])))
+        if groups[e]:
+            row["scale_group_k"] = groups[e]
+        served.append(row)
+    option = SimpleNamespace(assignment=choices, wire_bytes=sum(r["blob_bytes"] for r in served))
+    frame, _ = modeled_frame(option, members, cells, headers, module, 1, default_k=default or 16)
+    assert frame["roles_sha256"] == modeled_roles_digest(served)
+    assert deployed(plan, topo, dict(modules={module: dict(info, roles=served)}))[1] == choices
+    assert all("scale_group_k" not in cells[m, f][0][0] for m, f in choices.items() if "_S" not in f)
+    if groups[0] == 256:
+        del catalog[fmts[0]][members[0]]["identity"]["recipe"]["scale_group_k"]
+        with pytest.raises(ValueError, match="catalog scale_group_k differs"):
+            price()
+
+
+@pytest.mark.parametrize("sidecar", ["embedding", "mtp_plan"])
+def test_sidecar_scale_makes_the_body_default_explicit(tmp_path, monkeypatch, sidecar):
+    from tessera import serving_plan
+
+    fmt, tensor = FP4 + "_R512_S16", "model.embed_tokens.weight" if sidecar == "embedding" else "mtp.o_proj.weight"
+    lookup = dict(format=fmt, entry=format_entry(fmt), tensor=tensor)
+    draft = dict(formats={"mtp.o_proj": fmt}, entries={tensor: format_entry(fmt)})
+    monkeypatch.setattr(serving_plan, "validate_serving_plan", lambda entries: validate_serving_plan(
+        {t: {k:v for k,v in e.items() if k != "scale_group_k"} for t,e in entries.items()}))
+    _, _, entries = do_export(tmp_path, "body", {"body": FP4 + "_R512"}, routed=False, scale_group_k=128,
+                              **{sidecar: lookup if sidecar == "embedding" else draft})
+    assert entries["body.weight"]["scale_group_k"] == 128 and entries[tensor]["scale_group_k"] == 16
 
 
 def test_qkvz_wire_roles_match_tessera_partition_members():
@@ -300,7 +374,9 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
     plan, topo = read_pin(tmp_path,inputs), read_pin(tmp_path,topology)
     assert {b["module"]:tuple(b["members"]) for b in topo["blocks"]} == {m:tuple(v) for m,v in members.items()}
     weights = put("source", {shard["path"]:shard["sha256"]})
-    tokens = {k: write(tmp_path, k, save({"input_ids": torch.tensor([[n,n], [n+1,n+1]])}))
+    # #6450: the gate is completion-masked, so Stage 4 scores, selects and admits on one completion target per window.
+    masks = {"gate_ids": {"completion_mask": torch.tensor([[False, True]] * 2)}, "fit_ids": {}}
+    tokens = {k: write(tmp_path, k, save({"input_ids": torch.tensor([[n,n], [n+1,n+1]])} | masks[k]))
               for k, n in (("fit_ids", 1), ("gate_ids", 3))}
     route = write(tmp_path, "routes", save({"fit.layers.0.topk_ids":torch.tensor([[[0],[1]],[[0],[1]]])}))
     capture = put("route-capture", dict(inputs=dict(**tokens, plan_inputs=inputs, topology=topology,
@@ -784,6 +860,7 @@ def exercise_stage4(root, monkeypatch, request, prices_dir, table, scope, point,
             arm = codec_json(out/"arm.json")
             expected = (teacher.exp() * (teacher - logits.double().log_softmax(-1))).sum().item()
             assert arm["metrics"]["kl_per_sample"] == [expected, expected]
+            assert arm["metrics"]["eval_mask_scope"] == "completion" and arm["metrics"]["completion_tokens_per_sample"] == [1, 1]
             assert arm["resident_delta_bytes"] == 0
             assert arm["artifact"]["shared_alphabets"] == manifest["shared_alphabets"]
             assert arm["artifact"]["wire_bytes"] + arm["artifact"]["shared_alphabet_bytes"] == manifest["totals"]["on_disk_bytes"]
@@ -1415,7 +1492,7 @@ def test_adaptive_replay_intersects_captured_rates_with_the_requested_menu(tmp_p
                qualified_formats={"u":rates}, realized_formats={"m":rates[:3]}, **plan)
     prices = dict(inputs=inputs, input_directory=str(tmp_path), allowed_formats=rates[:3],
                   continuous_proposals=put("round", doc), adaptive_formats=doc["realized_formats"])
-    ops = {q:SimpleNamespace(modules=["m"], family=BF, reference_rungs=(q,), candidate=fmt) for q in (512,640,768)}
+    ops = {q:SimpleNamespace(modules=["m"], family=BF, coordinates=(q,), reference_rungs=(q,), candidate=fmt) for q in (512,640,768)}
     bound = SimpleNamespace(scope_digest="s", scope=SimpleNamespace(operators=ops, contract_sha256="c"))
     costs = {"u":dict.fromkeys(rates, {"b2":1})}
     def menu():

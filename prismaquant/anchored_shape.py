@@ -476,71 +476,6 @@ def rank_and_solve(
     )
 
 
-def fit_centered_log_shape(
-    observations: Sequence[LogShapeObservation],
-    features_by_key: Mapping[str, Sequence[float]],
-    *,
-    reference_key: str | None = None,
-) -> SharedLogShape:
-    """Fit log shape after removing each panel unit's own log-cost level.
-
-    A caller may declare unmeasured target keys, provided the observed panel
-    identifies every feature column. Feature and observation iteration order
-    is retained to preserve the established AURA fitter's arithmetic.
-    """
-    if not observations or not features_by_key:
-        raise AnchoredShapeError("shape input is empty")
-    features = {
-        _label(key, "feature key"): tuple(_finite(value, "shape feature") for value in row)
-        for key, row in features_by_key.items()
-    }
-    widths = {len(row) for row in features.values()}
-    if len(widths) != 1 or not next(iter(widths)):
-        raise AnchoredShapeError("shape feature width is invalid")
-    width = next(iter(widths))
-    reference = min(features) if reference_key is None else reference_key
-    if reference not in features:
-        raise AnchoredShapeError("unknown shape reference key")
-    by_unit: dict[str, list[tuple[tuple[float, ...], float]]] = defaultdict(list)
-    seen: set[tuple[str, str]] = set()
-    duplicate = False
-    for observation in observations:
-        if not isinstance(observation, LogShapeObservation):
-            raise AnchoredShapeError("shape observation type is invalid")
-        pair = observation.unit, observation.key
-        if pair in seen:
-            duplicate = True
-        seen.add(pair)
-        if observation.key not in features:
-            raise AnchoredShapeError("unknown shape observation key")
-        by_unit[observation.unit].append((features[observation.key], math.log10(observation.value)))
-    x_rows: list[tuple[float, ...]] = []
-    y_rows: list[float] = []
-    try:
-        for unit, rows in sorted(by_unit.items()):
-            if len(rows) < 2:
-                raise AnchoredShapeError(f"panel unit {unit!r} has fewer than two rungs")
-            feature_means = tuple(math.fsum(row[index] for row, _ in rows) / len(rows)
-                                  for index in range(width))
-            value_mean = math.fsum(value for _, value in rows) / len(rows)
-            for row, value in rows:
-                x_rows.append(tuple(row[index] - feature_means[index] for index in range(width)))
-                y_rows.append(value - value_mean)
-        rank, coefficients = rank_and_solve(x_rows, y_rows)
-        if rank != width:
-            raise AnchoredShapeError(f"panel design rank is {rank} of {width}")
-        if duplicate:
-            raise AnchoredShapeError("duplicate unit/key shape observation")
-        log_shape = {
-            key: math.fsum(coefficient * (feature - features[reference][index])
-                           for index, (coefficient, feature) in enumerate(zip(coefficients, row)))
-            for key, row in features.items()
-        }
-    except (OverflowError, ZeroDivisionError) as exc:
-        raise AnchoredShapeError("shape design arithmetic is not representable") from exc
-    return SharedLogShape(coefficients, reference, log_shape, rank, len(by_unit), len(observations))
-
-
 def fit_anchor_correction(
     shape: SharedLogShape,
     anchors: Mapping[str, float],
@@ -639,6 +574,6 @@ def audit_anchored(
 __all__ = [
     "AnchoredShapeError", "EndpointCurvatureModel", "EndpointCurvatureCurve",
     "LogShapeObservation", "SharedLogShape", "AnchorCorrection",
-    "AnchoredAuditRow", "AnchoredAudit", "fit_centered_log_shape", "fit_anchor_correction",
+    "AnchoredAuditRow", "AnchoredAudit", "fit_anchor_correction",
     "predict_anchored", "audit_anchored", "fit_endpoint_curvature",
 ]

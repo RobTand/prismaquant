@@ -195,3 +195,36 @@ def find_mount(
     if best is None:
         return None
     return replace(best, has_nested_mounts=has_nested_mounts)
+
+
+def nfs_over_rdma(fstype: str, options: Mapping[str, str]) -> bool:
+    return fstype in {"nfs", "nfs4"} and options.get("proto") == "rdma"
+
+
+def mount_for_directory(resolved: str | Path, *, table: str | Path = MOUNTINFO_PATH,
+                        read_mount_id=descriptor_mount_id) -> tuple[str, Mapping[str, str], int | None]:
+    """Match the open directory's mount ID. A longer path can name a hidden mount."""
+    try:
+        fd = os.open(resolved, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+        try:
+            mount_id = read_mount_id(fd)
+            facts = find_mount(resolved, table=table, mount_id=mount_id, read_mount_id=read_mount_id)
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        facts = None
+    return ("", {}, None) if facts is None else (facts.filesystem, facts.options, mount_id)
+
+
+def require_scratch_root(root: str | Path, rdma: bool = False, *, table: str | Path = MOUNTINFO_PATH,
+                         read_mount_id=descriptor_mount_id) -> tuple[Path, int | None]:
+    """Return the resolved scratch directory and its verified mount ID."""
+    root = Path(root)
+    if not root.is_absolute() or not root.is_dir() or root.is_symlink():
+        raise ValueError("cotangent scratch requires an existing absolute local directory")
+    resolved = root.resolve(strict=True)
+    fstype, options, mount_id = mount_for_directory(resolved, table=table, read_mount_id=read_mount_id)
+    if nfs_over_rdma(fstype, options) if rdma else fstype in {"ext4", "xfs", "btrfs", "zfs"}:
+        return resolved, mount_id
+    raise ValueError("cotangent scratch requires local disk, or for a tier declared rdma an NFS mount over "
+                     "RDMA (other NFS, tmpfs and overlay refused)")

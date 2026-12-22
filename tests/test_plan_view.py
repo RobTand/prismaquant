@@ -101,6 +101,34 @@ def test_pinned_roster_survives_export_and_input_mutation(tmp_path: Path) -> Non
     assert not any(name.startswith("tessera.serving.") for name in sys.modules.keys() - before)
 
 
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("fmt,grid,q,k,family", [
+    ("TESSERA_E2M1_K2_R512_S16", "E2M1x2", 512, 16, "TESSERA_NVFP4"),
+    ("TESSERA_E4M3_K1_R1024_S128", "E4M3", 1024, 128, "TESSERA_FP8"),
+])
+def test_explicit_scale_groups_survive_fixed_and_selected_frames(dynamic: bool, fmt: str, grid: str,
+                                                                q: int, k: int, family: str) -> None:
+    plan, manifest = campaign()
+    entry = dict(grid=grid, q256=q, scale_group_k=k)
+    plan["fixed_entries"][plan["source_keys"][HEAD]] = entry
+    plan["mtp_plan"].update(formats={MTP: fmt}, entries={MTP + ".weight": entry})
+    emb = plan["embedding"]
+    if dynamic:
+        emb.pop("entry")
+        emb.pop("format")
+        emb.update(formats=[fmt, "BF16"], reference_format="BF16", entries={fmt: entry},
+                   resident_bytes_by_rank={fmt: [1024], "BF16": [65536]})
+    else:
+        emb.update(format=fmt, entry=entry)
+    for name in ("language_model.lm_head", MTP, EMB):
+        module = manifest["modules"][name]
+        module["family"] = family
+        module["roles"][0].update(q256=q, scale_group_k=k)
+    assert next(u for u in PlanView(plan).deployed_units() if u.name == EMB).format == ("BF16" if dynamic else fmt)
+    units = PlanView(plan, manifest=manifest).deployed_units()
+    assert {u.name: u.format for u in units if u.name in (HEAD, EMB, MTP)} == dict.fromkeys((HEAD, EMB, MTP), fmt)
+
+
 def test_selected_lookup_preserves_the_deployed_inventory() -> None:
     plan, manifest = campaign()
     emb = plan["embedding"]
@@ -375,3 +403,98 @@ def test_reverse_checks_the_simultaneous_peak_and_exact_boundary() -> None:
 def test_invalid_reserve(bad: float) -> None:
     with pytest.raises(ValueError, match="reserve_fraction"):
         check_single_layer_vram_fit(PlanView(campaign()[0]), device_bytes=1000, uma=False, reserve_fraction=bad)
+
+
+def test_host_lookup_has_no_cuda_bytes_and_unpadded_host_rows():
+    """P1-5 regression: public PlanView validates supplied plan/manifest CUDA [0, 0] and host [8192, 4096] vectors."""
+    from copy import deepcopy
+
+    plan, manifest = campaign(tp=2)
+    owner, tensor, host = EMB, EMB + ".weight", "BF16_HOST"
+    manifest = deepcopy(manifest)
+    manifest["modules"].pop(owner, None)
+    prices = {QKV: [1200, 1200], HEAD: [2400, 2400]}
+    valid_host = dict(tensor=tensor, placement="host_pinned", dtype="bfloat16", rows=96, cols=64,
+                      resident_bytes=0, resident_bytes_by_rank=[0, 0],
+                      host_resident_bytes=12288, host_resident_bytes_by_rank=[8192, 4096])
+    explicit_emb = dict(owner=owner, tensor=tensor, runtime_module="language_model.model.embed_tokens",
+                        formats=["BF16", host], entries={}, reference_format=host, shape=[96, 64],
+                        resident_bytes_by_rank={"BF16": [8192, 8192], host: [0, 0]},
+                        host_resident_bytes_by_rank={host: [8192, 4096]})
+    discrete_plan = dict(plan, unified_memory=False, embedding=explicit_emb)
+    view = PlanView(discrete_plan)
+    assert {u.name: u for u in view.deployed_units()}[owner].format == host
+    # Explicit plan with nonzero CUDA bytes or wrong host bytes must fail closed through public PlanView.
+    bad_cuda = dict(discrete_plan, embedding=dict(explicit_emb, resident_bytes_by_rank={"BF16": [8192, 8192], host: [1, 0]}))
+    with pytest.raises(ValueError, match="embedding price differs"):
+        PlanView(bad_cuda)
+    bad_plan_host = dict(discrete_plan, embedding=dict(explicit_emb, host_resident_bytes_by_rank={host: [8192, 8192]}))
+    with pytest.raises(ValueError, match="embedding host bytes differ"):
+        PlanView(bad_plan_host)
+    # Neutral plan + manifest with valid host_pinned_modules passes and contributes 0 CUDA bytes on every TP rank.
+    neutral_emb = dict(owner=owner, tensor=tensor, runtime_module="language_model.model.embed_tokens",
+                       formats=["BF16"], entries={}, reference_format="BF16", shape=[96, 64],
+                       resident_bytes_by_rank={"BF16": [8192, 8192]})
+    neutral_plan = dict(plan, embedding=neutral_emb)
+    bf16_view = PlanView(neutral_plan, manifest=manifest, resident_by_rank=prices)
+    valid_manifest = dict(manifest, host_pinned_modules={owner: valid_host})
+    manifest_view = PlanView(neutral_plan, manifest=valid_manifest, resident_by_rank=prices)
+    assert {u.name: u for u in manifest_view.deployed_units()}[owner].format == host
+    assert [b.resident_bytes - h.resident_bytes for b, h in zip(
+        bf16_view.rank_local_storage(2), manifest_view.rank_local_storage(2), strict=True)] == [8192, 8192]
+    for bad_record in (dict(valid_host, resident_bytes_by_rank=[1, 0]),
+                       dict(valid_host, host_resident_bytes_by_rank=[8192, 8192]),
+                       dict(valid_host, host_resident_bytes=12289)):
+        with pytest.raises(ValueError, match="embedding host manifest differs"):
+            PlanView(neutral_plan, manifest=dict(manifest, host_pinned_modules={owner: bad_record}))
+
+
+def test_mcw1_lookup_reads_stage0_pricing_then_the_encoded_carries() -> None:
+    """Without a manifest PlanView checks the Stage 0 MCW1 estimate; an export states the carries that decide each rank."""
+    from copy import deepcopy
+
+    plan, manifest = campaign(tp=2)
+    fmt = "TESSERA_MCW1_K7_R1024"
+    # [256 x 128] at TP2, k = 7: 128 rows of 56 label bytes, 2 scale bytes and one 4-byte tile header on each rank
+    estimate, exact, whole, raw = [8208, 8212], [8012, 7996], 15972, [32768, 32768]
+    emb = {k: v for k, v in plan["embedding"].items() if k not in ("format", "entry")} | dict(
+        formats=[fmt, "BF16"], reference_format=fmt, resident_bytes_by_rank={fmt: estimate, "BF16": raw},
+        entries={fmt: dict(body="MCW1", kind=1, k=7, target_bpw=4.0, tp_axis="column")})
+    dyn = dict(plan, embedding=emb, unified_memory=True)
+    assert {u.name: u for u in PlanView(dyn).deployed_units()}[EMB].format == fmt
+    for bad in (dict(emb, resident_bytes_by_rank={fmt: [8208, 8213], "BF16": raw}),
+                dict(emb, entries={fmt: dict(emb["entries"][fmt], grid="BF16")})):
+        with pytest.raises(ValueError, match="MCW1"):
+            PlanView(dict(dyn, embedding=bad))
+    module = dict(family="TESSERA_MCW1", structure="embedding_gather", body="MCW1", tp_axis="column", kind=1, k_hot=7,
+                  k_cold=7, split_row=0, target_bpw=4.0, rows=256, cols=128, container_bytes=777,
+                  carry_blob_bytes_by_rank=[40, 24], resident_bytes_resident_mode=whole, resident_bytes_by_rank=exact,
+                  roles=[dict(tensor=EMB + ".weight", role="embed_tokens", rows=256, cols=128)])
+    prices = {QKV: [1200, 1200], HEAD: [2400, 2400]}
+    served, raw_lookup = deepcopy(manifest), deepcopy(manifest)
+    def fit(tp: int) -> Doc:
+        return {"per_rank": {"tp_size": tp, "ranks": [
+            dict(rank=r, items=dict(mtp_draft_embed_head_duplicate_bytes=0)) for r in range(tp)]}}
+    served["modules"][EMB], served["totals"] = module, fit(2)  # export-arm --fit-tp-size 2
+    raw_lookup["modules"].pop(EMB)
+    view = PlanView(dyn, manifest=served, resident_by_rank=prices)
+    assert {u.name: u for u in view.deployed_units()}[EMB].format == fmt
+    assert [b.resident_bytes - m.resident_bytes for b, m in zip(
+        PlanView(dyn, manifest=raw_lookup, resident_by_rank=prices).rank_local_storage(2), view.rank_local_storage(2),
+        strict=True)] == [r - e for r, e in zip(raw, exact, strict=True)]
+    for change, reason in ((dict(carry_blob_bytes_by_rank=[44, 24]), "carry pricing"),
+                           (dict(resident_bytes_by_rank=[8013, 7996]), "carry pricing"),
+                           (dict(resident_bytes_resident_mode=whole + 1), "carry pricing"),
+                           (dict(carry_blob_bytes_by_rank=None), "carry bytes"),
+                           (dict(resident_bytes_by_rank=[whole]), "TP fit"),  # a whole table where TP2 was fitted
+                           (dict(q256=1024), "MCW1"), (dict(kind=0), "MCW1"), (dict(kind=True), "MCW1"),
+                           (dict(roles=[dict(module["roles"][0], tensor="lm_head.weight")]), "MCW1")):
+        changed = deepcopy(served)
+        changed["modules"][EMB].update(change)
+        if change.get("carry_blob_bytes_by_rank", 0) is None:
+            del changed["modules"][EMB]["carry_blob_bytes_by_rank"]
+        with pytest.raises(ValueError, match=reason):
+            PlanView(dyn, manifest=changed, resident_by_rank=prices)
+    for totals in ({}, fit(1)):  # an MCW1 export is fitted to the TP ranks
+        with pytest.raises(ValueError, match="TP fit"):
+            PlanView(dyn, manifest=dict(served, totals=totals), resident_by_rank=prices)

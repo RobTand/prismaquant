@@ -1,6 +1,6 @@
 # PrismaQuant
 
-**Mixed-precision LLM quantization (PQ) with PACT v2 rate-distortion allocation — serving `compressed-tensors` natively on unforked vLLM and integrating unrotated continuous-rate trellis quantization via PQX / UTQ (`utq1`).**
+**Mixed-precision LLM quantization (PQ) with PACT v2 rate-distortion allocation — serving `compressed-tensors` natively on unforked vLLM alongside unrotated continuous-rate trellis quantization via PQX / UTQ (`utq1`).**
 
 [Website (`prismaquant.org`)](https://prismaquant.org) · [Published Models (Hugging Face)](https://huggingface.co/rdtand) · [AURA Paper (PDF)](paper/main.pdf) · [Architecture](docs/ARCHITECTURE.md)
 
@@ -39,9 +39,9 @@ The artifact family has **1.77M+ cumulative downloads** across **25 published mo
 
 ## PQX / UTQ Integration
 
-**PQX** (`--quantization pqx`) is PrismaQuant's unrotated trellis wire container and out-of-tree vLLM plugin, paired with **UTQ** (`utq1`, *Unrotated Trellis Quantization v1*). It is in active integration to succeed Tessera as the continuous-rate trellis lane across CUDA (`sm_121`) and ROCm (`gfx1201`) GPUs; `PQX` is not yet wired into `main`'s export-lane registry.
+**PQX** (`--quantization pqx`) is PrismaQuant's unrotated trellis wire container (`pqx-1.0`) and out-of-tree vLLM plugin (`vllm-pqx` + `pqx-ext`), paired with **UTQ** (`utq1`, *Unrotated Trellis Quantization v1*). The PQX lane spec ([`prismaquant/lane_specs/pqx.json`](prismaquant/lane_specs/pqx.json)), UTQ1 encoder, PACT activation selector, and `prismaquant.pqx_compile` compiler are on `main` as a format-only lane across CUDA and ROCm GPUs (not yet wired into `run-pipeline.sh`'s automatic export arm).
 
-`utq1` encodes weight tiles with a QTIP-family bitshift trellis across 12 rates (`2.0–7.0` bpw in `0.5`-bit steps, plus `8.0` bpw), **zero channel rotation** (diagonal input/output scaling only), and an inline basis-matched cubic reconstruction map (`z(1 + z²)`), avoiding stored lookup codebooks and runtime rotation passes.
+`utq1` encodes weight tiles with a QTIP-family bitshift trellis across 14 rates (`1.0–7.0` bpw in `0.5`-bit steps, plus `8.0` bpw), **zero channel rotation** (diagonal input/output scaling only), and an inline basis-matched cubic reconstruction map (`z(1 + z²)`), avoiding stored lookup codebooks and runtime rotation passes. Mixed `pqx-1.0` checkpoints combine UTQ1 trellis, native FP8 E4M3, and BF16 leaves in one safetensors release.
 
 ### Historical Pre-Rename Qwen3-4B Measurements
 
@@ -72,7 +72,7 @@ Stage 2: Physical Pricing        ──► exact wire bytes + live resident VRAM
             │                        + A/A-qualified kernel commingling latency (commingling_penalties.v1)
 Stage 3: PACT v2 Exact Solver    ──► pact-solve-rs integer frontier search under wire, VRAM & SLO caps
             │                        (independently repriced & verified against canonical optima)
-Stage 4: Container Export        ──► exported/ (compressed-tensors OR Tessera on main; PQX / UTQ in integration)
+Stage 4: Container Export        ──► exported/ (compressed-tensors, Tessera, or PQX / UTQ via pqx_compile)
             │                        (one canonical weight cache — priced bytes == shipped bytes)
 Stage 5: Served Frontier & Gate  ──► held-out full-vocab vLLM KL, PPL, tail (p99/kl_max),
                                      uniform-control dominance, route census & tamper-evident shipcard
@@ -91,7 +91,7 @@ Stage 5: Served Frontier & Gate  ──► held-out full-vocab vLLM KL, PPL, tai
 | Container | Status | Runtime | Formats & Role |
 |---|---|---|---|
 | **`compressed-tensors`** | Production (`main`) | Stock unforked vLLM (`--quantization compressed-tensors`) | Native `NVFP4` (W4A4), `FP8_DYNAMIC` / `FP8_E4M3` (W8A8), `BF16` passthrough, and lossless `FP8_SOURCE` passthrough; CUTLASS kernels on Blackwell. |
-| **`PQX` / `UTQ` (`utq1`)** | Integration (not yet in `main` export registry) | Unforked vLLM + out-of-tree PQX plugin (`--quantization pqx`) | CUDA (`sm_121`) + ROCm (`gfx1201`) unrotated continuous-rate trellis (`2.0–7.0` bpw in `0.5`-bit steps, plus `8.0` bpw) with diagonal channel scaling and inline cubic reconstruction, succeeding Tessera. |
+| **`PQX` / `UTQ` (`utq1`)** | On `main` (format-only lane; `prismaquant.pqx_compile`) | Unforked vLLM + out-of-tree `vllm-pqx` / `pqx-ext` plugin (`--quantization pqx`) | CUDA + ROCm unrotated continuous-rate trellis (14 rates: `1.0–7.0` bpw in `0.5`-bit steps, plus `8.0` bpw), native FP8 E4M3, and BF16 leaves in one `pqx-1.0` checkpoint, succeeding Tessera. |
 | **[Tessera](https://github.com/RobTand/tessera)** | Superseded predecessor (retained in `main`) | Unforked vLLM + out-of-tree `tessera.serving` plugin | `T=1`/`T=2` activation contracts (`q256` grid), fail-closed against [`tessera_serving_runtime_pin.json`](prismaquant/tessera_runtime/tessera_serving_runtime_pin.json); retained in `main` for existing export paths and historical validation records while new trellis work moves to `PQX` / `UTQ`. |
 
 *Deprecated and archived containers:*

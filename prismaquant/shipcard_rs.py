@@ -1,21 +1,8 @@
-"""Optional native engine for shipcard hashing (PQ #5649).
+"""Run the required shipcard engine from a sealed, SHA-256 checked copy.
 
-``PQ_SHIPCARD_RS`` names a ``rust/crates/pq-shipcard-rs`` binary by an absolute
-normalized path, and ``PQ_SHIPCARD_RS_SHA256`` pins its SHA-256. Unset, every
-call runs the Python reference. Set, the engine answers or declines input it
-cannot prove it answers identically; a decline runs the reference, which
-answers or raises its own refusal. The engine never writes a refusal.
-
-The configuration is checked before any input is looked at, and every fault
-raises ``RuntimeError``, never the ``OSError``/``ValueError`` a caller reads
-as a refusal: one variable without the other, a malformed pin, a relative or
-symlinked path, a non-regular or non-executable file, a digest mismatch, an
-unknown ``PQ_SHIPCARD_RS_MODE``, a failed run or any reply outside the
-contract. The verified bytes are copied into a sealed memfd and that
-descriptor is executed, so the program that runs is the program that was
-hashed. ``PQ_SHIPCARD_RS_MODE=compare`` runs both and raises when their JSON
-differs. ``PQ_SHIPCARD_RS_THREADS`` bounds the engine's workers (default: this
-process's CPU affinity; the engine also caps them at its own affinity).
+PQ_SHIPCARD_RS and PQ_SHIPCARD_RS_SHA256 override the pinned build.
+PQ_SHIPCARD_RS_THREADS limits workers. An engine fault raises RuntimeError.
+A declined input cannot produce an identity, manifest or receipt.
 """
 from __future__ import annotations
 
@@ -28,7 +15,7 @@ import sys
 from collections import deque
 from contextlib import ExitStack
 from itertools import compress
-from typing import Any, Callable
+from typing import Any
 
 from .contract_checks import strict_json_loads
 from .digests import bytes_sha256hex, is_sha256hex
@@ -90,13 +77,13 @@ def _sc_read_executable(path: str) -> bytes:
     return payload
 
 
-def shipcard_engine() -> SealedBuffer | None:
+def shipcard_engine() -> SealedBuffer:
     """The engine that :func:`prismaquant.rust_engines.locate_engine` finds, verified now, in a sealed memfd.
 
     Every call checks the configuration and rereads and rehashes the file, so a
     public entry point calls this before it looks at its own input.
     """
-    if os.environ.get("PQ_SHIPCARD_RS_MODE", "") not in ("", "compare"):
+    if os.environ.get("PQ_SHIPCARD_RS_MODE"):
         raise _sc_fault(f"unknown PQ_SHIPCARD_RS_MODE {os.environ['PQ_SHIPCARD_RS_MODE']!r}")
     path, pin = locate_engine("pq-shipcard-rs")
     if not path or pin is None or not is_sha256hex(pin):
@@ -180,20 +167,15 @@ def _sc_result_ok(op: str, request: dict, result) -> bool:
     return _sc_value_ok(result) and (_sc_manifest_ok(result) if op == "weight_manifest" else _sc_receipt_ok(result))
 
 
-def native_or_reference(sealed: SealedBuffer | None, op: str, reference: Callable[[], Any], *,
-                        root: os.PathLike | str, exact: dict | None = None, **request: Any) -> Any:
-    """Answer ``op`` with ``sealed`` (from :func:`shipcard_engine`) or with ``reference``.
-
-    ``exact`` names result fields that must equal the given value and type.
-    """
-    if sealed is None:
-        return reference()
+def run_shipcard(sealed: SealedBuffer, op: str, *, root: os.PathLike | str,
+                 exact: dict | None = None, **request: Any) -> Any:
+    """Check the reply against the operation and any required field values."""
     request = {"op": op, "root": os.fspath(root), "threads": _sc_threads(),
                "int_max_str_digits": sys.get_int_max_str_digits(), **request}
     try:
         body = json.dumps(request, ensure_ascii=False).encode()
-    except UnicodeEncodeError:  # A surrogate-escaped name: the engine reads UTF-8 only.
-        return reference()
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"{ENGINE}: {op} requires UTF-8 paths") from exc
     stack = ExitStack()  # see _sc_read_executable
     try:
         fd = open_owned(stack, sealed.dup_sealed_fd)
@@ -213,18 +195,13 @@ def native_or_reference(sealed: SealedBuffer | None, op: str, reference: Callabl
         sys.stderr.write(child.stderr.decode(errors="replace"))
     if (type(reply) is dict and list(reply) == ["status", "reason"] and reply["status"] == "declined"
             and type(reply["reason"]) is str and reply["reason"] and _sc_value_ok(reply["reason"])):
-        return reference()
+        reason = reply["reason"]
+        if op == "identity" and reason.endswith(": shipcard publication stage"):
+            reason = f"shipcard publication incomplete at {os.path.join(root, reason.split(':')[0])}"
+        raise ValueError(f"{ENGINE}: {op} declined: {reason}")
     if not (type(reply) is dict and list(reply) == ["status", "result"] and reply["status"] == "ok"
             and _sc_result_ok(op, request, reply["result"])
             and (not exact or type(reply["result"]) is dict and all(
                 type(reply["result"].get(k)) is type(v) and reply["result"][k] == v for k, v in exact.items()))):
         raise _sc_fault(f"{op} returned a reply outside the contract")
-    result = reply["result"]
-    if os.environ.get("PQ_SHIPCARD_RS_MODE") == "compare":
-        try:
-            expected = reference()
-        except Exception as exc:
-            raise _sc_fault(f"{op} accepted input the Python reference refuses") from exc
-        if json.dumps(expected) != json.dumps(result):  # Exact: key order, and 1 is not 1.0 or True.
-            raise _sc_fault(f"{op} differs from the Python reference: {result!r} != {expected!r}")
-    return result
+    return reply["result"]

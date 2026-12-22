@@ -62,9 +62,9 @@ def proposal_bytes(assignment: dict, **metadata) -> bytes:
 
 @dataclass(frozen=True)
 class PactV2Sweep:
-    receipt: PinnedFile
+    receipt: PinnedFile | None
     schedule: PinnedFile
-    expected_scope: PinnedFile
+    expected_scope: PinnedFile | None
     workload: PinnedFile
     caps: WorkloadCaps
     objective: str
@@ -77,13 +77,24 @@ class PactV2Sweep:
 
     @classmethod
     def from_args(cls, args):
-        if find_spec("tessera") is None:
+        pqx = getattr(args, "pact_lane", "tessera") == "pqx"
+        if not pqx and find_spec("tessera") is None:
             from .tessera_serving_pin_core import tessera_install_command
 
             raise ValueError(f"PACT solve and replay require Tessera. Run {tessera_install_command()}")
         from .pact_v2_binder import BalancedSelectionPolicy, PinnedFile, WorkloadCaps
 
-        pins = {key: PinnedFile(getattr(args, key), getattr(args, key + "_sha256")) for key in _FILE_FLAGS}
+        pins = {}
+        for key, flag in _FILE_FLAGS.items():
+            path, digest = getattr(args, key), getattr(args, key + "_sha256")
+            if pqx and key in ("receipt", "expected_scope"):
+                if path is not None or digest is not None:
+                    raise ValueError(f"PQX refuses --pact-{flag} and its pin")
+                pins[key] = None
+            elif path is None or digest is None:
+                raise ValueError(f"missing --pact-{flag} or its pin")
+            else:
+                pins[key] = PinnedFile(path, digest)
         caps = WorkloadCaps(args.pact_wire_cap_bytes, args.pact_resident_cap_bytes,
                             args.pact_placement_cap_bytes, args.pact_latency_cap_ms)
         limits = Limits(max_states=args.pact_max_states, max_transitions=args.pact_max_transitions,
@@ -102,7 +113,9 @@ class PactV2Sweep:
                    max_loss_rel=None if balanced else args.pact_max_loss_rel, balanced_selection=balanced)
 
     def solve_inputs(self):
-        return dict(receipt=self.receipt, schedule=self.schedule, expected_scope=self.expected_scope.read_json(),
+        return dict(receipt=self.receipt, schedule=self.schedule,
+                    expected_scope=self.expected_scope.read_json() if self.expected_scope else None,
+                    **({"lane": "pqx"} if self.receipt is None else {}),
                     workload=self.workload, caps=self.caps, objective=self.objective, goal=self.goal,
                     mode=self.mode, limits=self.limits, max_loss_rel=self.max_loss_rel,
                     **({"balanced_selection": self.balanced_selection} if self.balanced_selection else {}),
@@ -175,11 +188,13 @@ def build_parser(*, replay: bool = False) -> argparse.ArgumentParser:
         parser.add_argument("--output", type=Path, required=True)
         parser.add_argument("--assignments-dir", type=Path, help="Sidecar directory. Defaults to <output>.assignments.")
     for dest, name in _FILE_FLAGS.items():
-        parser.add_argument(f"--pact-{name}", dest=dest, type=Path, required=True, metavar="PATH")
-        parser.add_argument(f"--pact-{name}-sha256", dest=dest + "_sha256", type=sha256_pin, required=True, metavar="SHA256")
+        required = dest not in ("receipt", "expected_scope")
+        parser.add_argument(f"--pact-{name}", dest=dest, type=Path, required=required, metavar="PATH")
+        parser.add_argument(f"--pact-{name}-sha256", dest=dest + "_sha256", type=sha256_pin, required=required, metavar="SHA256")
+    parser.add_argument("--pact-lane", choices=("tessera", "pqx"), default="tessera")
     parser.add_argument("--pact-objective", choices=("decode_ms", "prefill_ms", "workload_ms"), required=True)
-    parser.add_argument("--pact-backend", choices=("python", "rust"), default=None if replay else "rust",
-                        help="Use python to solve without pact-solve-rs. Replay defaults to the recorded backend.")
+    parser.add_argument("--pact-backend", choices=("rust",), default=None if replay else "rust",
+                        help="Use the pinned pact-solve-rs engine for solve and replay.")
     parser.add_argument("--pact-goal", choices=("optimum", "frontier"), default="optimum")
     parser.add_argument("--pact-latency-cap-ms", type=_nonnegative_fraction, required=True)
     parser.add_argument("--pact-max-loss-rel", type=_nonnegative_fraction,

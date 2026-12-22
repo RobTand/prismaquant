@@ -127,22 +127,19 @@ files.
 Re-stamped 2026-12-02 for PQ #5643. Source: `rust/crates/pq-rate-surface-rs`, `prismaquant/tessera_rate_surface.py`
 (`_rs_call`, `_rs_predict`, `_rs_transfer_gate`, `_rs_scores`, `_greedy_allocate`, `allocation_regret`,
 `densify_rate_surface`, `stack_transfer_regret_gate`, `production_stack_transfer_regret_gate`).
-The CPU core of the rate surface has a Rust twin: a standalone crate (own empty `[workspace]`, own `Cargo.lock`,
+The rate surface uses a standalone Rust crate for batch operations (own empty `[workspace]`, own `Cargo.lock`,
 no root `rust/Cargo.toml`) that builds one binary. It reads one JSON request on stdin and writes one JSON result.
 It computes: `predict` (the log2 chord of `TesseraRateSurface` and the second-moment interpolation of
 `SecondMomentRateSurface`, for every dense rung of every surface in one call), the greedy byte allocation, the
 `stack_transfer_regret_gate` hot path (pooled slope fit, resampled intercepts, per-draw totals, regret) and the
-per-unit score tables of `production_stack_transfer_regret_gate`. `fsum`, `log2` and `pow` repeat CPython's
-operations, so results equal the Python reference bit for bit. Python's int / int division is correctly rounded;
+per-unit score tables of `production_stack_transfer_regret_gate`. `fsum`, `log2` and `pow` match CPython's
+operations. Python's int / int division is correctly rounded;
 f64 division is the same only while both integers are at most 2**53, so the binary refuses a larger anchor span.
-Exit codes: 0 result, 2 a refusal of input the engine does not take (anything the reference raises on or computes
-from a non-finite value), 1 internal error, 3 stdout write failure, 101 panic. Only 2 sends the caller to its Python
-reference, which owns every exception. Any other exit status, an unreadable reply, or a reply that does not fit its
-request raises `RuntimeError`: `null`, wrong lengths, out-of-range indices, wrong types, duplicate keys, `NaN`/`Infinity`,
-keys other than the op's own, invalid UTF-8, or an assignment over the requested byte budget. A `StackRateSample`
-subclass, stacks that disagree on projections, currency or target rungs, list-backed surface anchors (a schedule callback
-may edit them while rungs are priced) and, for the production gate, reference values that are not plain `int`/`float`
-(it multiplies them without `float()`) stay in Python.
+Exit code 0 gives a result. Exit code 2 with a diagnostic raises `TesseraFormatError`.
+The production transfer gate reports domain refusals as `insufficient_evidence`.
+Other nonzero exits, unreadable replies, invalid indexes and over-budget assignments raise `RuntimeError`.
+Python retains canonical quality and B2 pricing, component diagnostics and the standalone stack law API.
+The bridge rejects unsupported subclasses and inconsistent stacks. Surface anchors are immutable snapshots.
 `PQ_RATE_SURFACE_RS` names the binary. Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build, the engines of an installed platform wheel (#5976) or the published fleet build, and a missing engine refuses. When
 the variable is present at all, every public entry validates it first, before it judges its input: a normalized
 absolute path (empty, relative or `..` values fail) walked one directory descriptor at a time with `O_NOFOLLOW`, so no
@@ -154,8 +151,8 @@ without `PQ_RATE_SURFACE_RS` raises. Each public call reads and verifies the fil
 before it exits 0; a failed write exits 3.
 `random.Random` still draws the resamples in Python, so the seed contract is unchanged. The `fit_stack_transfer_law`
 and `predict_stack_rates` public functions stay in Python: a lone call is dominated by a process spawn, and the gate
-fits its own laws inside the binary. The Python reference is the differential oracle
-(`tests/test_tessera_rate_surface.py`). Measurements: `docs/measurements/2026-12-02-pq-rate-surface-rs-benchmark.md`.
+fits its own laws inside the binary. `tests/test_tessera_rate_surface.py` checks exact agreement with its Python oracle.
+Measurements are in `docs/measurements/2026-12-02-pq-rate-surface-rs-benchmark.md`.
 
 Re-stamped 2026-11-20 for PQ #2900. Source: `tessera_campaign_table.py` (`StackExpertSample.reference_q256`, `_stack_rate_evidence`).
 
@@ -178,7 +175,7 @@ The fleet metadata CLI and its dependencies remain in use.
 <!-- flux-current-start -->
 ## Current execution: stock Flux
 
-As of: 2026-11-15. Removed unused Tessera tools, schedule, census tools, dispatcher, reseal commands, and PrismaBuild mechanisms. Placement requires one eligible online rank. Sources below describe the current implementation.
+As of: 2026-12-14. Placement requires one eligible online rank per requested node (`prismaquant/flux_jobs.py:217`).
 Source: `prismaquant/flux_jobs.py`, `prismaquant/staged_launch.py`,
 `prismaquant/tessera_campaign_rows.py`, `tools/tessera_campaign_container.py`.
 
@@ -599,7 +596,7 @@ finds this checkout's build, the engines of an installed platform wheel (#5976) 
 hashes on the pass that reads it and `seal` reuses that digest, `copy_extent` (and so
 `publish_copy`, `freeze_file` and the staged materializer) copies and hashes in Rust, and
 `_stable_shard` writes its header and tensor spans and hashes them in Rust. `_stable_shard`
-returns the shard's file record from the bytes as written, on both engines, so `_put_shard` no
+returns the shard's file record from the bytes Rust writes, so `_put_shard` no
 longer reads the shard back. The library takes descriptors and buffers only: every open,
 `O_NOFOLLOW`, stat fence and error text stays in Python. SHA-256 is `ring`'s (0.17.14, which
 `pq-shipcard-rs` also uses), compiled into the library (#5976), so the library needs no `libcrypto` of the
@@ -619,7 +616,7 @@ Source: `prismaquant/rust_engines.py` (`BUNDLED_MANIFEST_PATH`, `_bundled_doc`, 
 `py3-none-manylinux_<glibc>_x86_64` and `py3-none-manylinux_<glibc>_aarch64`. Each platform wheel is the pure
 wheel that the sdist builds, plus `prismaquant/_rust_engines/`: one file for each of the 14 `rust/crates`
 engines (`pq-graph-rs` included) and `engines.json`, a `prismaquant.rust_bins_manifest.v1` manifest whose
-`path` values are file names in that directory. `rust_engines.optional_engine` reads its sources in this order:
+`path` values are file names in that directory. `rust_engines.locate_engine` reads its sources in this order:
 the crate's own variables, this checkout's build (`rust/target/engines.json`), the engines of the installed
 platform wheel, then the published fleet build (`rust_bins_manifests.json`). When `prismaquant/_rust_engines/`
 is there, its manifest must list each known crate and no other, each `path` must be one file name, the manifest
@@ -638,8 +635,8 @@ both refuse a name outside its `ALLOWED_NEEDED`. A library file beside an engine
 `load_sealed_cdylib` loads from a sealed copy in memory, where `$ORIGIN` is not the package directory. The
 bundled manifest is read as an engine is, as a regular file with `O_NOFOLLOW` on each path part, and only the
 fleet build may be absent: a bundle that loses an engine after its manifest was read is an error. A host that is
-not Linux with glibc on x86_64 or aarch64 gets the sdist, which has no engine. There, the three bridges with a
-Python implementation (`allocator_core_rs`, `catalog_rs`, `io_rs.library`) use it, and each other bridge refuses. `release.yml` starts
+not Linux with glibc on x86_64 or aarch64 gets the sdist, which has no engine. An sdist install needs a separate engine build.
+Catalog and I/O operations refuse to run if the engine is missing. `release.yml` starts
 only on a `v*` tag, so no run of it is a record for this change. No pipeline default, format, export rule, ship
 gate or serving lane changes.
 
@@ -1573,9 +1570,9 @@ rules; malformed native pairs refuse before an ordinary HF load. Ordinary
 floating-point sources retain that load path. Fisher keeps FP32 gradients;
 validation keeps its effective evaluation dtype.
 
-Native source bindings use `prismaquant.source_model_binding.v2` and bind the
-existing checkpoint identity, effective dtype and
-`prismaquant.native_fp8_source_decode.v1`. They cover text heads and body,
+The October source bindings used `prismaquant.source_model_binding.v2` with
+the checkpoint identity, effective dtype and the v1 decoder. The current
+decoder is `prismaquant.native_fp8_source_decode.v2` (#6377). They cover text heads and body,
 not MTP or visual delivery. Old native cache directories and trusted shards
 require a fresh build. Ordinary-source v1 bindings retain their trust policy.
 Fresh expert provenance identifies its new measurements; it does not qualify
@@ -2826,13 +2823,9 @@ hand a later load the earlier library. Every other descriptor is owned by an `Ex
 callback registered before the syscall runs, so an interrupt at any line neither leaks
 nor double-closes one.
 
-The engine answers or declines. In `auto` a decline runs the Python reference, which
-stays the oracle and raises every refusal itself; in `rust` a decline raises. A fault
-code or a reply that breaks the kernel's invariants (including a single random draw,
-which the reference refuses) raises in both. Only exact built-in values reach the
-engine: `dict` weights, `str` expert ids, `float` weights and `int` count and seed,
-checked on the caller's own values before any conversion and compared by type identity,
-because a subclass can answer differently each time Python reads it. The engine answers
+Both modes reject a decline, a fault or an invalid result. Python checks names, weights, count and seed.
+It converts numeric weights to floats and returns the census directly when the sample covers the positive frame.
+The engine answers
 only inputs it proves it answers bit for bit, including the compensated builtin `sum`
 of CPython 3.12. Everything else in the three modules stays Python by measurement:
 `validate_stack_sample` ran no faster through the engine than in Python once its inputs
@@ -2859,9 +2852,9 @@ checkpoint names and provides the GLM leaf mapping. Scoped route receipts replay
 carried launcher declarations through `tessera.image_metadata` with explicit
 receipt inputs. Shape guards, refusal payloads and exact replay equality remain
 active. Package-root resource traversal reads the exact packaged JSON.
-The schema v2 pin for the Tessera 1.89.0 producer and serving runtime is `d5fab08085aa2551cfaa8a69d392cc5c262f7fb9`.
-Contract v89 uses lane schema v12, has 98 cells, and has SHA-256
-`5884ee14d92bb99e795b2795fa428df68aa50be722a9f69efba2c80d727565f7`.
+The schema v2 pin for the Tessera 1.89.0 producer and serving runtime is the v91 staging RC `fd7b0af2d198846d243c71414a763b6dd2ebd17e`.
+No release tag names it, so `version_is_release` is false. Contract v89 uses lane schema v12, has 106 cells, and has SHA-256
+`30ffb63da2cd8daaf5a7c3484c09723061a8ffdea28c8be2d3fbaeb87707acef`.
 E2M1 R896 cells name dense and routed units on IMG-G `f8dbe1a0` at TP1 only, covering R896 on `run_tables: [[7]]` beside `TESSERA_E2M1_K2` `allowable_rungs` `[128, 1024]` (v71).
 PrismaQuant admits dense and routed units within those cells.
 Tessera #1719 removes the routed E2M1 start-state requirement. Whole TP1 units pass the lane predicate.
@@ -2872,7 +2865,8 @@ The E4M3 TP2 receipt covers legacy activation on `sm_121` with graph mode `none`
 An exact-image cell also requires its own image in the receipt. The Qwen4 and gfx1201 FP8 T2 cells admit TP1 only. IMG-G routed R768 uses the v66 class-launch receipt.
 PQ2471 grants narrow to BF16 TP1 and E4M3 TP2. They add no new rung or image.
 Contract v72–v78 also publish `activation_operators` (four `T=1`/`T=2` operators), `supported_quant_methods` (`["tessera", "tessera_activation_v1"]`), `stock_activation_overrides` (SM121 IMG-N `compressed-tensors` NVFP4 T2), `fused_module.fields.activation_contract = "shared"`, `tessera.activation-quantizer.v3` `row_terms_v1` attestations for `sm_121` and bare-metal ROCm `gfx1151`/`gfx1201`, Order 6C routed FP8 `T=2` native extensions (`tessera_regdirect_routed*.so`, `tessera_two_term_fp8_quant*.so`; v76), below-`sm_89` FP16 E4M3 Triton stamps (`native_window_gemm_f16`, `native_window_moe_compact_f16`; v77), and per-`(platform, family)` `arithmetic_identities` plus cell `arithmetic_identity` and `evidence.arithmetic.silicon_receipt` enforcement for non-`sm_121` cells (v78, #1841). Contract v79 adds four RDNA register-direct HIP libraries.
-All 11 published `native_extensions` rows, all three published stock kernel and activation override library matchers (`tessera_mla_prefill_*.so`, `tessera_mhc_fused_*.so`, `tessera_multi_term_nvfp4*.so`), and the v84 `native_libraries` entry (`tessera-wire-rs.so`, matched via `memfd:tessera-wire-rs.so*`) are transcribed into `tessera_serving_runtime_pin.json` and tracked by `tools/serve_fingerprint.py`.
+All 12 published `native_extensions` rows (`tessera_mcw1_gather_*.so` joins at `fd7b0af2d198`), all three published stock kernel and activation override library matchers (`tessera_mla_prefill_*.so`, `tessera_mhc_fused_*.so`, `tessera_multi_term_nvfp4*.so`), and the v84 `native_libraries` entry (`tessera-wire-rs.so`, matched via `memfd:tessera-wire-rs.so*`) are transcribed into `tessera_serving_runtime_pin.json` and tracked by `tools/serve_fingerprint.py`.
+At `fd7b0af2d198` (Tessera #3135) `tessera.native_wire` refuses CPU wire work without its engine, although the library row still says `substituted` / `python_reference`. Bazel builds `tessera-wire-rs` from `TESSERA_ARCHIVE` (`//tools/bazel:tessera_wire_rs_bin`), `tools/bazel/runtime.py` sets `TESSERA_WIRE_RS_BUILT` and its SHA-256 for every test, and the hosted lane builds the same crate.
 Each serve manifest also carries `native_library_status` (#6050): one row per pinned library with its `name`, `filename_glob`, `match`, whether it is `resident`, its `abi_version`, its per-architecture `sha256`, and its `when_unavailable` status and substitute decoder (`substituted` / `python_reference` for `tessera-wire-rs.so`). Like `native_extension_status` it is a projection of `resident_extensions`, excluded from both fingerprints. `fill-control` arm validation and `tools/kl_ab.py` replay a carried block and refuse one that disagrees; a manifest written before #6050 carries none and still validates. When one arm has a pinned library resident and the other does not, `tools/kl_ab.py` names the library and its substitute decoder, as it does for extensions. The pin transcribes the contract's library `abi_version` (3 at v89) and per-architecture `sha256` (`aarch64`, `x86_64`) into each `serving_native_libraries` row. The pin parser, the contract reader and `tools/serve_fingerprint.py` refuse a malformed value, and the pin-against-contract check refuses a difference. These are the values the runtime publishes for the library. They are not a digest of the library that a serve mapped. A carried block must have both values equal to the pin's, with an integer `abi_version`; a block written before the pin kept them has neither and still validates.
 The 18 cells retained from v78 have evidence grade `route_only` and no arithmetic receipt.
 Admission records show each parsed cell grade. The evidence policy stays unchanged.
@@ -3702,6 +3696,60 @@ by default. Source citations are to this rebased branch.
 | capture_load_policy, including nested fields | Comparability: refuse | Selects capture loading/verification behavior. tessera_joint_aura.py:1944 |
 | source_capture_compatibility, including nested fields | Comparability: refuse | Carries the source/capture compatibility contract. tessera_joint_aura.py:1945 |
 | max_render_bytes | Comparability: refuse | Explicit qualification resource configuration remains bound. tessera_joint_aura.py:1946 |
+
+## Checkpoint source views and scale costs (#6377)
+
+`source_read_plan.SourceTensorDescriptor` binds the physical weight and scale
+keys, dtypes, block grid, arithmetic and logical shape. Read declarations from
+the model or its text configuration, including nested `quantization_config`.
+The planner counts logical parameters and excludes scale planes. File-backed
+tables retain their own 1×32 grid and stay outside the quantizer.
+
+The wire reader and the streamed teacher decode the same source planes.
+MXFP4 stores two E2M1 codes per byte along K, low nibble first. Integer
+repacking preserves code 8. The floating view normalizes both zeros.
+E8M0 bytes 0 and 255 mean 2⁻¹²⁷ and NaN. Block FP8 uses the declared grid,
+including 32×32, 128×128 and 1×32. `cast_multiply_order` defaults to
+`f32_before_cast`. Select `bf16_before_multiply` for BF16 operands.
+The native decoder now binds `prismaquant.native_fp8_source_decode.v2`.
+Rebuild native caches and retained costs that used the v1 decoder.
+Admission charges packed bytes, scales and the logical decode workspace.
+The existing expert reader splits the load into bounded chunks.
+
+Stock RTN resolves ties toward the lower signed value. Native weight packing
+uses the lower magnitude. Served activation rounding uses nearest even.
+A Tessera LUT index costs four bits per `scale_group_k` weights.
+K of 16 (default), 32 and 64 costs 0.25, 0.125 and 0.0625 bpp respectively.
+Pricing does not grant serving eligibility.
+
+## Multi-rank EP measurement, receipts and table offload (#6400)
+
+For EP greater than one, set `enable_expert_parallel` to true.
+Start one external vLLM process per world rank. TP controls tensor geometry.
+The EP coordinate selects the expert owner. TP varies first.
+Each worker reads the global-to-local map from every live routed module.
+The measurement checks the worker coordinates and the ordered local IDs against the producer partition.
+It rejects missing, repeated or misplaced experts. The plan can select linear or round-robin placement.
+See `tools/pact_runtime_measure.py:153` and `prismaquant/pact_campaign_ranks.py:21`.
+
+The protocol binds TP, EP, host evidence, frame and storage inventories, graph mode, and peak memory.
+The commingling schema uses its existing `tensor_parallel` field for the storage owner count, TP × EP.
+Each arm retains the rank trials. The join takes the maximum for each paired event before it computes the mean.
+The report replays the rank evidence and uses the largest rank for capacity.
+Whole-model accounting still sums all ranks. These checks do not qualify a new serving cell.
+When a manifest supplies a fit, it must cover every world rank and declare both sizes.
+A TP-only producer fit cannot attest EP. Pricing and Gold still require a matching scope.
+See `prismaquant/pact_campaign_receipt.py:548` and `prismaquant/pact_campaign_report.py:130`.
+
+Before planning, run `python -m prismaquant.pact_campaign_offload MODEL OUTPUT` on the checkpoint file system.
+Use the returned model path and disk offload pins together.
+The command reads `file_backed_tables` from the configuration or `--file-backed-tables`.
+Repeated calls reuse the published view only while the source and output file generations match.
+It separates mixed shards into read-only table and body files. It links unchanged shards.
+The row binding records byte ranges, shapes, source and output hashes, and file generations.
+The pinned body proof permits digest reuse only for an unchanged, read-only, regular file.
+Each arm checks the open descriptor and the path. A changed generation or writable file requires a full hash.
+See `prismaquant/pact_campaign_offload.py:33` and `prismaquant/pact_campaign_offload.py:104`.
 
 ## Campaign checkpoint, stream journal and wire reader
 
@@ -5828,7 +5876,12 @@ The dense frame adds one header. Each routed projection includes its own header 
 The export binding pins the shared file separately. The Hub weight content
 manifest includes its size and SHA-256. The loader index lists weight shards only.
 Stage 2 checks the regular file, its SHA-256, its exact table keys and lengths, and every unit reference.
-Tessera restores each member before PACT checks the cached SHA-256. The set of references must equal the set of tables.
+The export binding maps each cached SHA-256 to the producer's stored size, stored SHA-256 and table SHA-256 in `stored_blobs`.
+Stage 2 pins this binding in the census, including at TP1. The join and pricing check each pin against the Stage 1 catalog.
+Stage 4 reads the producer catalog from the Stage 2 receipt. Packaging and verification with a campaign spec read the catalog independently.
+PACT checks the complete minor-9 header, stored bytes and table without rebuilding the standalone member.
+Without a producer pin, PACT restores the member and checks the cached SHA-256. Rank slicing always restores it.
+The set of references must equal the set of tables.
 The census and Stage 3 compare the stored containers plus one shared file with
 `on_disk_bytes` at 0 B tolerance. Stage 3 checks the shared file against the selected
 prices even at TP1 without a topology pin. Pricing uses catalog table references
@@ -6497,10 +6550,10 @@ and refuses a point without a bootstrap, and the sweep replay stamps
 constants in `prefill_frontier.py` are removed. No default, stage, format,
 lane or ship gate changes. Gate: `tests/test_pact_frontier_intervals.py`.
 
-Opt-in Rust engine for the route-trace analysis (2026-12-03, #5662). The standalone crate
+Required Rust engine for route trace analysis (2026-12-03, #5662). The standalone crate
 `rust/crates/pq-frontier-trace-rs` has its own empty `[workspace]` table, no dependencies and a committed `Cargo.lock`.
 It replaces one pure-CPU computation: the parse, identity grade, served histogram and exact served modules of one rank's route trace
-(`tessera_route_trace_gate._compare_route_traces`). The Python code answers the traces the engine declines and is the differential oracle. Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build, the engines of an installed platform wheel (#5976) or the published fleet build, and a missing engine refuses.
+(`tessera_route_trace_gate._compare_route_traces`). Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build, the engines of an installed platform wheel (#5976) or the published fleet build, and a missing engine refuses.
 No pipeline default, stage, format, lane or ship gate changes.
 
 Two candidates stay in Python on purpose. `nondominated_flags`, `linear_grid` and the other frontier sweep helpers take 0.05 to 28 ms
@@ -6508,10 +6561,8 @@ Two candidates stay in Python on purpose. `nondominated_flags`, `linear_grid` an
 `measured_runtime_prices.bootstrap_sum`, is the hot spot of that module, and `pq-measured-prices-rs` (#5646) owns its engine, so
 `prefill_frontier` inherits that speed-up and this crate does not repeat it.
 
-`prismaquant/frontier_trace_rs.py` is the only bridge. It imports only the standard library and `digests` (itself standard-library only),
-so it adds no module to any import cycle. The hash is taken by `digests.chunks_sha256hex`, the repository's one SHA-256 owner.
-Two variables turn the engine on: `PQ_FRONTIER_TRACE_RS` (the absolute path of the release binary) and
-`PQ_FRONTIER_TRACE_RS_SHA256` (its hash). With both unset, `route_trace` returns `None` and the reference runs.
+`prismaquant/frontier_trace_rs.py` is the only bridge. It uses `digests.chunks_sha256hex` for SHA-256.
+`PQ_FRONTIER_TRACE_RS` (absolute binary path) and `PQ_FRONTIER_TRACE_RS_SHA256` (hash) override the engine.
 With either set, both must be valid, and every check runs on every call before the trace is looked at: an empty, space-padded, relative or bare path,
 a `//` prefix, an empty, `.` or `..` component, a symlink in any component (a descriptor walk with `O_DIRECTORY|O_NOFOLLOW`,
 then `O_NOFOLLOW|O_NONBLOCK` on the leaf), a non-regular file, a file the caller's effective user, group and supplementary groups may not execute,
@@ -6519,31 +6570,25 @@ an empty or malformed hash, and a hash mismatch all raise `FrontierTraceRsError`
 It checks the digest against the pin, and only then looks in the cache, which is keyed by the verified digest, under a lock; it creates and seals the `memfd` copy only on a cache miss.
 The sealed copy is what runs, so the hash binds the bytes that execute. A cached copy is never closed, so no thread loses a descriptor it uses.
 Every descriptor has an owner from the moment it exists, so an interrupt in the middle of a close leaks none, and an `OSError` from `fstat` or a read is a `FrontierTraceRsError`.
-Exit status 2 with empty stdout is the only engine decline; the reference then runs. A crash (a panic exits 101), any other status, a timeout and a reply that is
-not strict UTF-8, repeats a key, holds NaN, Infinity, any other non-finite number or a lone surrogate, has an unexpected key, a wrong type or a header whose fields
-are not exactly what `parse_trace_header` and `trace_identity` return for its grade (a `bool` rank, a string world size, an empty platform on an exact trace), or contradicts itself raise.
-Input outside the exact domain never reaches the engine: a payload that is not `bytes` or `str`, a `str` that cannot encode, and a size below `MIN_TRACE_BYTES` (3,000,000 bytes)
-return `None`.
+Exit status 2 with empty stdout raises `TraceDeclined`. The gate can only report a refusal or a missing observation
+in that case. A crash, timeout or malformed reply raises. The bridge checks the JSON types and fields, header,
+grade and module counts. It sends bytes, UTF-8 text or a JSON object to Rust regardless of trace size.
 
 The command line is `trace <max_str_digits>`, the caller's `sys.get_int_max_str_digits()` (0 means no limit), and the engine declines a shape whose M, N or K Python's `int()` would refuse on that limit.
-A non-UTF-8 argument exits 3, not with a panic. The engine answers only the success path. Every condition on which the reference raises is a decline, so Python rewords the refusal
-with its own text and exception type. The engine's JSON reader accepts only documents that `json.loads` reads to the same value.
+A non-UTF-8 argument exits 3, not with a panic. The engine's JSON reader accepts only documents that `json.loads` reads to the same value.
 It declines duplicate keys, lone surrogates, integers beyond 64 bits, NaN and Infinity tokens, a number that overflows to infinity, a BOM, deep nesting, and a shape
 with a trailing newline. Python re-derives the one invariant it can from the reply: for an exact trace, the count of
 each contract in `modules` equals the served histogram.
 
-`MIN_TRACE_BYTES` keeps small traces in Python, because an engine call costs a process start. `PQ_FRONTIER_TRACE_RS_ALWAYS=1` removes the floor for differential runs.
-Gates: `tests/test_frontier_trace_rs.py` and `rust/crates/pq-frontier-trace-rs/differential.py`, a randomized differential that fails (with `RuntimeError`, so it holds under `python -O`)
-on any engine answer that differs from Python and on any in-domain case the engine does not answer.
+The gates are `tests/test_frontier_trace_rs.py` and `tests/test_tessera_route_trace_gate.py`.
 [Measurements](measurements/2026-12-03-pq-frontier-trace-rs-benchmark.md)
 
-Re-stamped 2026-12-03 (PQ #5646): the `bootstrap_sum` draw loop can run in the
+Re-stamped 2026-12-03 (PQ #5646): the `bootstrap_sum` draw loop runs in the
 standalone crate `rust/crates/pq-measured-prices-rs` through
 `prismaquant/measured_prices_rs.py`. `PRISMAQUANT_MEASURED_PRICES_RS` (binary) and `PRISMAQUANT_MEASURED_PRICES_RS_SHA256`
 (pin of its bytes) name it, and a set but broken binary raises. Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build, the engines of an installed platform wheel (#5976) or the published fleet build, and a missing engine refuses. The kernel reproduces CPython 3.12's `random.Random(int)` stream, median and
-compensated `sum()` bit for bit, and declines what it cannot (int or empty rows,
-non-finite values, offsets or multiplicities above 2^53, older Python), which Python
-then answers. The pin binds the executed bytes (the binary is hashed from one descriptor
+compensated `sum()` bit for bit. The caller checks draws, finite samples,
+offsets and multiplicities. A decline raises. The pin binds the executed bytes (the binary is hashed from one descriptor
 and run from a sealed memfd), configuration is checked before the input, and
 every reply is validated. Measured 4.2-4.9x faster per call at 16 and 128 rows
 with a 15 ms fixed cost per call. Moving table parsing to Rust measured slower and was removed. Method,
@@ -9695,7 +9740,7 @@ declared input is then read through a lifetime-pinned lease window
   instead of opening the pool copy;
 - For FP8 weights, `_build_fp8_scale_inv_map` passes the staged config to
   `_declared_weight_block_size`, `source_read_plan.declared_fp4_expert_dtype`
-  and `_check_declared_mxfp4_scale_fmt`. DeepSeek-V4's `fp8_scale_pairs` reads
+  and `source_read_plan.check_mxfp4_scale_fmt`. DeepSeek-V4's `fp8_scale_pairs` reads
   the supplied index. For live head tensors, `streaming_source_plan` uses
   the supplied model or builds a meta skeleton.
   Nor does a Qwen3.5-MoE source reach its profile's own index read (`source_tensor_name`).
@@ -16417,8 +16462,7 @@ pipeline default or shipping gate.
 Opt-in Rust engine for the research allocator (2026-12-02, #5642). The standalone crate
 `rust/crates/pq-tessera-allocator-rs` has its own empty `[workspace]` table and committed `Cargo.lock`.
 It replaces three computations of `tessera_allocator.py`: the exact-byte Pareto frontier, the lower convex hull,
-and the heap and bisection ordering of `adaptive_trellis_rate_surface`. The Python code answers what the engine
-declines and is the differential oracle. `PQ_TESSERA_ALLOCATOR_RS` names the release binary. Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build, the engines of an installed platform wheel (#5976) or the published fleet build, and a missing engine refuses. No pipeline default, ship gate or serving lane changes.
+and the heap and bisection ordering of `adaptive_trellis_rate_surface`. Python checks each result and rejects any decline. `PQ_TESSERA_ALLOCATOR_RS` names the release binary. Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build, the engines of an installed platform wheel (#5976) or the published fleet build, and a missing engine refuses. No pipeline default, ship gate or serving lane changes.
 
 The engine reads one JSON request on stdin and writes one JSON reply on stdout. The `op` field is `frontier`, `hull` or `refine`.
 Binary64 values cross the boundary as bit patterns, so no decimal text rounds them. Every integer is range checked.
@@ -16429,14 +16473,11 @@ It writes a `domain` diagnostic on stderr and nothing on stdout. Every other fai
 NaN, infinity, a negative loss, a wrong JSON type, a duplicate or unknown field, trailing bytes and a foreign schema.
 `-0.0` is accepted, as Python accepts it.
 
-`_rust` in `tessera_allocator.py` is the only bridge, and it fails closed. With the variable absent from the environment it returns `None` and the reference runs.
-A variable that is present, even empty, is checked first, before any wire eligibility test, on every call (`_engine`).
+`_rust` in `tessera_allocator.py` is the only bridge, and it fails closed. Each public call checks the path once and reuses the verified executable for all operations.
 It must be an absolute normalized path with no symlink in any component, opened component by component with `O_NOFOLLOW`,
 to a regular file that the kernel lets the caller execute. The leaf opens with `O_PATH`, so an execute-only binary passes,
 and the execute decision is `faccessat2` with effective ids and `AT_SYMLINK_NOFOLLOW`, which honors ACLs. Anything else raises `TesseraEngineError`.
-With a valid path, the reference also runs when the engine exits 2 with a `domain` diagnostic and empty stdout,
-and when a request holds an integer outside the wire subset (beyond 64 bits, or beyond Python's decimal-text limit).
-A decline counts only if the last stderr line is strict JSON with exactly the keys `schema`, `kind` and `error`, `kind` equal to `domain` and a nonempty string `error`.
+A domain refusal or a number outside the wire range raises `TesseraEngineError`.
 A missing or unrunnable binary, any other exit status, and a reply that is not strict UTF-8 JSON raise `TesseraEngineError`.
 Strict JSON rejects a duplicate key at any depth, `NaN` or `Infinity`, and a lone surrogate (an escaped `\ud800`) in any string or key. A reply must carry exactly the keys of its op,
 with arrays (never objects or strings) in every array field, and the schema of the engine.
@@ -16448,8 +16489,7 @@ A refinement answer must be the complete bracket set: the observed-boundary root
 It must select the cap or leave nothing pending, and its priorities must rise strictly through the selections and then through the pending rows.
 The segment, hull and surface validators of the reference still run on the engine's output.
 `choice_at_lambda` stays in Python: it has no caller outside the module and costs one bisection.
-Most of a whole call is outside the engine. `identity_sha256` of each candidate (`as_dict` plus a canonical hash)
-is uncached, and the engine cannot replace it. The engine speeds up only the largest menus.
+Each frozen candidate computes `identity_sha256` once from its complete canonical payload.
 [Measurements](measurements/2026-12-02-pq-tessera-allocator-rs-benchmark.md)
 
 Re-stamped (2026-09-13, `integrate/pq503-release-20260913`) to enforce the
@@ -17505,39 +17545,27 @@ a v2 preparation requires a fresh prepare. No format, default, wire or serving
 gate changes. Gate: `tests/test_tessera_joint_aura.py`,
 `tests/test_tessera_joint_allocation.py`.
 
-Re-stamped (2026-12-02, RobTand/prismaquant#5648) for an optional Rust engine under
+Re-stamped (2026-12-02, RobTand/prismaquant#5648) for the required Rust engine under
 the same consumer. `rust/crates/pq-resource-report-rs` (a self-contained crate: its
 own empty `[workspace]`, no dependencies, `forbid(unsafe_code)`, clippy denying
 `unwrap`/`expect`/`panic`/indexing/unchecked arithmetic) is the pure-CPU half of
 `full_engine_resource_report`: the strict v1/v2/v3 reader and the recomputation
 (`consume`). It opens no file: Python keeps `ArtifactReader`'s read and SHA-256
 check and hands the verified bytes over, so what the engine reads is exactly what
-Python would have parsed. The engine answers with a verdict, a refusal in Python's
-own words, or `defer` for whatever it cannot decide exactly as Python would (a
-parse error, duplicate keys, nonfinite numbers, integers outside `i64`, non-ASCII
-text it would have to `repr`, floats it would have to `repr`, BOM or UTF-16 input,
-lone surrogates, deep nesting, arithmetic overflow, a Python `TypeError` path).
+the digest covers. Rust returns the read result, a verdict or a refusal.
+The bridge rejects `defer` and any reply that does not match the operation.
 `prismaquant/resource_report_rs.py` is the only bridge: it runs the binary named
 by `PQ_RESOURCE_REPORT_RS` and pinned by `PQ_RESOURCE_REPORT_RS_SHA256` (Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build, the engines of an installed platform wheel (#5976) or the published fleet build, and a missing engine refuses. The pin alone raises). A set path is checked first and
 fails closed: a blank or relative path, a symlink, a non-regular file, a missing or
 malformed pin, or bytes that do not hash to the pin raise before the input is
-considered, and the verified bytes run from a sealed memfd. The bridge falls back to
-Python only for an unset variable, `defer`, or an `expected_run_identity` that JSON
-cannot carry exactly (surrogates, cycles, tuples, non-finite numbers); a crashing
-binary, a malformed reply, a reply of the wrong kind for the mode, or a reply with
-other or mistyped fields raises. The Python reader and recomputation stay in the module unchanged as
-the fallback and as the differential oracle, so the public API
-(`read_full_engine_resource_report`, `consume_full_engine_resource_report`,
-`ReportVerdict`) is unchanged. The bridge module imports no package module, so the
-import graph gains one leaf and no cycle edge. The Bazel gate does not build the
-crate, so the Rust path is proven in Flux runs only, by
-`tests/test_full_engine_resource_report_rs.py` (engine against oracle, skipped
-without `PQ_RESOURCE_REPORT_RS`) and by the existing report/runtime suites run
-with the engine on and off. Measured effect:
+considered, and the verified bytes run from a sealed memfd. The bridge rejects any `expected_run_identity` that JSON
+cannot carry exactly. `_engine_verdict` independently checks the schema and
+term shapes before constructing `ReportVerdict`. The public read and consume
+APIs are unchanged. `tests/test_full_engine_resource_report_rs.py` checks
+the engine against recorded verdicts and refusals. Measured effect:
 [docs/measurements/2026-12-02-pq-resource-report-rs-benchmark.md](measurements/2026-12-02-pq-resource-report-rs-benchmark.md).
-With the engine on, the reader's `record_fields.admit_fields` calls happen in
-Rust, so the spy test in `tests/test_tolerant_tessera_readers.py` runs with the
-engine off. No format, default, serving lane, pin or ship gate changes.
+`tests/test_tolerant_tessera_readers.py` checks additive and required fields through Rust.
+No format, default, serving lane, pin or ship gate changes.
 
 Re-stamped (2026-09-12, `pq/420-full-engine-report-consumer`) for the pure
 artifact consumer half of the fixed-resource admission design's "freeze and
@@ -24138,7 +24166,7 @@ The hybrid stage also binds the raw cost bytes
 Native retained-cost admission remains strict in dev mode.
 For a native source, ordinary text cost cells require `source_model_binding.v2`.
 The binding covers shards, config, index, root Python metadata, effective dtype
-and `prismaquant.native_fp8_source_decode.v1`.
+and `prismaquant.native_fp8_source_decode.v2`.
 Profile-declared MTP and visual rows carry checkpoint-and-dtype evidence.
 Each sidecar row carries one evidence form.
 `prepriced_cost.checkpoint_only_cost_qnames` identifies these regions through the profile schedule.
@@ -24849,20 +24877,14 @@ seam defect from a campaign convention into a checked plugin contract.
 
 As of: 2026-12-08, mandatory Rust engine, PQ #5647 and #5975.
 Source: `rust/crates/pq-anchored-cost-rs`, `prismaquant/anchored_cost_rs.py` and
-`prismaquant/anchored_cost.py` (`_fit_shape`, `_dex_differences`). The crate holds the
+`prismaquant/anchored_fit.py` and `prismaquant/anchored_cost.py`. The crate holds the
 centered log-shape fit (with `rank_and_solve`) and the weight-MSE residual diagnostic. It ports
 `math.fsum` and calls the C library's `log10`, so every result matches the Python reference bit for bit.
 Receipts, hashing, plugin calls, validation and pricing stay in Python. Set `PQ_ANCHORED_COST_RS_LIB` (an explicit
 path to a regular file, never a link) and its `PQ_ANCHORED_COST_RS_SHA256` to select Rust
 (`PQ_ANCHORED_COST_ENGINE`, when set, must be `rust`; #6074 removed `python` and the old spelling `auto`). Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build, the engines of an installed platform wheel (#5976) or the published fleet build, and a missing engine refuses. The loader (`rust_engines.load_sealed_cdylib`) takes a normalized absolute path with no link in any part, hashes the bytes it read and `dlopen`s a sealed in-memory copy of exactly those bytes.
-The kernel reads raw buffers, so only exact built-in inputs reach it: `CandidateSpec` itself (not a subclass), `str`
-labels that are not blank, and plain `float` values. A validated spec already holds `float` features (an `int` is
-normalized to `float` first), and observation values go through `float()` before the check, so plain `int` inputs
-dispatch to Rust as floats. Anything else (a `CandidateSpec` subclass, a `str` or `float` subclass, a blank label)
-takes the Python reference, which judges it and keeps `origin/main`'s errors and row order. For a `CandidateSpec`
-subclass the fit runs in Python, and the residual diagnostic still runs in Rust on the resulting floats.
-The Rust kernels never word an error: when one refuses, Python re-runs
-its reference, which raises the native error; a refusal the reference accepts raises `AnchoredCostError`. The FFI
+The shared shape API validates labels, widths and finite values before the fit.
+The bridge maps native refusal codes to errors. The FFI
 checks pointer alignment, size bounds, null pointers and output overlap before it reads any buffer. The Rust price path
 was measured no faster than Python and is not wired. See the
 [parity and benchmark report](measurements/2026-12-02-pq-anchored-cost-rs-benchmark.md).
@@ -25510,9 +25532,8 @@ integers and doubles. Set `PQ_ALLOCATOR_CORE_RS_LIB` (an absolute path to a regu
 `rust`; #6074 removed `python` and the old spelling `auto`). Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build, the engines of an installed platform wheel (#5976) or the published fleet build, and a missing engine refuses. The configuration is checked on every call, before
 any input is read; the path must be normalized and absolute. The bridge opens the file one path
 component at a time with `O_NOFOLLOW` (`O_NONBLOCK` on the file), hashes the bytes once, and loads
-them from a sealed memfd under a lock. The bridge declines a gain whose type is not exactly `float`.
-The kernel declines a table it cannot allocate, and an add that raises a numpy event (`over`,
-`invalid`) that `numpy.geterr()` does not ignore; the reference then runs and reports the event. A bad configuration, a file that does
+them from a sealed memfd under a lock. Python checks parameter counts, rates and losses before the sweep.
+An allocation failure or a floating-point event that NumPy would report stops the solve. A bad configuration, a file that does
 not load, an internal kernel error or an index outside a menu raises `AllocatorCoreError`. `solve_scalar` and `refine_knee_golden` orchestrate callbacks and stay in
 Python; they reach the kernel through `solve_allocation`. Kneedle (11 points by default) and
 `prune_dominated` were measured slower or equal through ctypes at their production sizes and stay
@@ -25935,7 +25956,7 @@ Frontier search filters all terminal buckets together. Equal published vectors u
 
 For latency-aware selection (#5792), the frontier retains nondominated points in integer loss, wire bytes, workload ticks, and resident and placement bytes per rank.
 Use `--pact-goal frontier --pact-max-loss-rel R` to select the lowest workload ticks within `abs(optimum_loss) × R` of the pure-loss optimum under the same caps.
-The rule breaks latency ties by the canonical optimum order. Both solver backends use this rule after the exact search.
+The rule breaks latency ties by the canonical optimum order. The selector applies this rule after the Rust search.
 The frontier's `latency_selection` records the rational budget, both point IDs, and the changes in loss ticks, workload ticks, and wire bytes.
 Replay uses the original budget and verifies the complete frontier bytes. A stopped search supplies no selection.
 GB10 served A/B qualification remains pending for #5792. No measured speed improvement is claimed.
@@ -25956,15 +25977,23 @@ This exact four-dimensional skyline takes O(N log² N) work for N rows.
 The dominance budget counts each four-dimensional prefix query and each pair in a generic skyline scan, including terminal scans.
 Lower-dimensional sweeps retain the zero comparison count of the original three-dimensional Fenwick path for byte-identical replay.
 
-The default solver is Python. Select `--pact-backend rust` or pass `backend="rust"` to use
-`rust/crates/pact-solve-rs` (#5609). Set `PACT_SOLVE_RS_SHA256` to the trusted SHA-256 of the release binary.
-Set `PACT_SOLVE_RS` to its path, or install `pact-solve-rs` on `PATH`. With neither variable set,
-`rust_engines.locate_engine` finds this checkout's build, the engines of an installed platform wheel (#5976) or the published fleet build (#5975), and the solver
-backend defaults to `rust`; replay still re-solves in Python as the independent proof.
+The only solver is `rust/crates/pact-solve-rs` (#5609). The resolver finds the pinned build.
+`PACT_SOLVE_RS` selects an executable. A `PACT_SOLVE_RS_SHA256` without a path selects the executable on `PATH`.
 On Linux, the adapter copies the executable into a memfd and seals it against writes and size changes.
-It hashes the sealed bytes and executes that descriptor only when the digest matches.
+It hashes the sealed bytes and records that digest as `solver_binary_sha256`. Since #6440 the digest is
+provenance only: a missing or different `PACT_SOLVE_RS_SHA256` does not stop the run (Rob, 2026-12-15).
 
-The CLI reads one `prismaquant.pact_solve.request.v1` JSON object on stdin, up to 256 MiB.
+The CLI reads one JSON object on stdin, up to 256 MiB. A `prismaquant.pact_solve.request.v1` (expanded assignments)
+or `request.v2` (interned assignment table) request carries one case inline.
+A `prismaquant.pact_solve.batch_request.v1` request carries the plan once and a nonempty `cases` list of
+`{goal, limits, caps, baseline}` objects, plus an optional positive `threads` (#6440). The engine solves the cases on
+scoped threads that claim cases in order: `threads`, else `PACT_SOLVE_THREADS`, else `RAYON_NUM_THREADS` (0 means
+automatic), else the available CPUs. The engine uses at most one thread per case and at most four per CPU, up to 256.
+Each case runs the search a single request runs, so `prismaquant.pact_solve.batch_result.v1` lists, in case order,
+the same `result.v1` bytes the single requests give, each with the `case_index` that the solving thread claimed.
+`pact_solve_rs.solve_batch` sends one batch for cases that share one bound plan and refuses a reply whose
+`case_index` sequence is not `0..n-1`. Only an engine that refuses the `cases` field gets one single request per
+case; any other reply, an exit-0 JSON `null` included, fails the schema check.
 Every named structure requires a JSON object. The `goal` field takes the string `"optimum"` or `"frontier"`. Tuples, vectors, and menus use arrays.
 An invalid request exits 2 with a `prismaquant.pact_solve.error.v1` diagnostic on stderr.
 Before allocating each folding table, the solver checks exit signatures times next choices times stored phases against the remaining share of the 1,048,576-cell ceiling.
@@ -25973,20 +26002,31 @@ The transition budget counts tuple, coverage, and search extensions. An option e
 The `prismaquant.pact_solve.result.v1` response contains whole-block choices, exact totals, refusal status and search counters.
 
 Checked signed integers promote to arbitrary precision on overflow. Dual prices use exact rational arithmetic.
+The greedy incumbent repair ranks moves by loss per unit of removed excess. It ranks them in i128 and f64 with a
+rigorous error band and decides every candidate inside the band in exact rationals, so it picks the move the exact
+rule picks (#6440). A price outside 2^124 or a factor outside f64 uses the exact rule. Every incumbent is repriced
+from the original signed prices before it prunes, and the counters and points stay byte-identical.
 Bitsets track first-use identities. Run-collapsed mixed-radix assignment codes resolve ties in logical name order.
-With uniform peaks, the four-dimensional skyline queries each nonempty left half in the same order of recursive cuts as Python.
-With varying peaks or more dimensions, both implementations count comparisons against retained predecessors.
+With uniform peaks, the four-dimensional skyline queries each nonempty left half in recursive cut order.
+With varying peaks or more dimensions, the solver counts comparisons against retained predecessors.
 Native bounds include the incoming exit class in each dual suffix. The solver reprices every proposed incumbent before pruning.
 
-Python reprices each native assignment with `price_assignment`. Before publication, `replay_pareto_v2` repeats the native solve from pinned inputs.
-The Python reference also solves the complete problem with the original goal and limits. For an optimum it uses the native assignment as an incumbent.
-Frontier and infeasibility proofs use no incumbent. A disagreement or an exhausted Python budget stops publication.
-Replay compares the complete canonical document, including every point, search counters and executable identity.
+Python reprices each native assignment with `price_assignment`. Publication runs one native search (#6440): it checks the
+witnesses and the canonical encoding of that search's document and does not solve again.
+`replay_pareto_v2` repeats the native solve from pinned inputs on request. It compares every field of the canonical
+document except `solver_binary_sha256` and `counters`, which record which engine ran and how much work it did.
+The recorded counters must still be exact non-negative integers within the recorded limits, as for a native reply.
+Python rejects dominated points and checks feasible witnesses against the returned points, including ties.
+It checks the full product when it fits the witness budget. Larger menus use aligned choices and per-block minima.
+Rust owns the exact search. The bounded Python check cannot establish completeness on large menus.
 
-New frontier receipts identify `solver_backend`, `solver_binary_sha256`, `replay_backend` and `independent_python_verified`.
-A completed native receipt records the sealed binary digest, Rust replay and a successful independent Python proof, including for `infeasible`.
-Python-only receipts and incomplete searches record no independent proof. The promotion gate checks native proof provenance.
-Replay selects the recorded backend by default. Original v2 receipts without provenance replay against Python with their historical bytes.
+Completed receipts record `solver_backend`, `solver_binary_sha256`, `replay_backend` and `independent_python_verified`.
+The last field records independent repricing and witness checks. Incomplete searches carry no verification.
+A single-solve publication records `replay_backend=null`, because no second search ran (#6440).
+Frontiers published before #6440 record `replay_backend="rust"`. Replay and verification accept either value with
+`solver_backend="rust"` and `independent_python_verified=true`, and refuse any other value.
+Historical receipts retain their original provenance. Replay still requires Rust and matching recorded fields.
+A `PinnedFile` with a null digest reads without hashing, and its document records a null digest.
 The CPU benchmark records the solver timings and the separate cost of publication. Its native receipt comparison requires the trusted release digest in `PACT_SOLVE_RS_SHA256`. [Measurements](measurements/2026-12-02-pact-solve-rs-benchmark.md)
 
 `prismaquant/pact_v2_binder.py` joins scoped quality prices and expanded fused tuples to a commingling receipt.
@@ -26046,8 +26086,57 @@ The pinned runtime cells independently limit serving.
 The plan or price request maps `mixed_specs` to module names or zero-based plan indices.
 A `dense_mixed` spec names producer roles in order.
 For Qwen4 `in_proj_qkvz`, `member_wire_roles` groups q, k, and v under `in_proj_qkv` and z under `in_proj_z`.
-A `routed_mixed` spec selects `per_projection`, `per_expert`, or `expert_strata`.
-Gate and up share one rung. Down can use a different rung. E2M1 requires one projection profile across all experts.
+A `routed_mixed` spec selects `per_projection`, `per_expert`, `expert_strata`, or `tiered_dp` (#6457).
+`tiered_dp` (`pact_routed_tiered_dp.py`) gives each expert one rung from `tier_rungs` (default R512, R640, R768).
+The solver also accepts four through eight rungs, including R512, R640, R768, R896, R1024 and R1280 (#6463).
+Each phase must admit the selected class count under its Stage 2 `class_count_bounds` and launch pair.
+The `expert_strata` default of four strata does not limit the tiered solver.
+It reads fit-only inputs: the receipt's fit routing histogram and the Stage 1 B2 loss of each expert at each tier.
+The planned mass is `(1 - prior_beta) * pf + prior_beta / E` (default `prior_beta` 0.15).
+`tier_mode="full"` uses each expert's conditional sensitivity `B2 / pf`. `"routing_only"` uses the layer median for all experts.
+An expert without fit mass uses the median sensitivity of the experts with fit mass. The median is zero when all their B2 values are zero.
+The solver divides B2 by its largest active value before it divides by `pf`. It refuses an intermediate or total loss that overflows float64.
+An exact integer-slot DP spends exactly `E * target` q256 for each target, so the mean rate is the target.
+The default targets are the interior tiers and multiples of 32 q256 that the slots reach exactly, at most 16. `target_rungs` overrides them.
+Every tier must be at least `min_rung_q256` (default R512, the 2.0 bpw floor of the modcarry cold-tail study).
+`max_cold_p95_mult` drops a target when the 95th percentile of the cold half's error ratio exceeds it. The reference sensitivity is interpolated at the target.
+The cold half is the first `ceil(E / 2)` experts in `(pf, expert index)` order. The ratio uses the sensitivity that the mode plans with, so `"routing_only"` reads only the layer median.
+Each emitted tuple is a modeled `routed_class_additive_v1` option with exact resident and wire bytes.
+A `tiered_dp` menu holds only the tuples that pass the DP, the class count and the cold guard. A measured tuple gives its measured ticks only to such a tuple.
+Each target that the solver tries in a lane and scale class counts against `max_extensions` before the solve.
+A scale class must hold every tier rung on gate/up and down. If no class does, composition refuses.
+The tiered fields are refused for the other granularities. Specs without them keep their digests.
+Gate and up share one rung and one weight scale group. Down can use a different rung.
+The optional suffix in `TESSERA_E2M1_K2_R512_S64` selects 64 columns per LUT scale.
+Put the suffix before the activation operator. E2M1x2 accepts 16, 32, 64, 128 or 256.
+The suffix overrides the plan's `scale_group_k`. Without either setting, the producer uses 16.
+E2M1x2 requires even rows and whole groups per rank row. E2M1x2 embeddings require 16.
+
+For E4M3, the suffix in `TESSERA_E4M3_K1_R1024_S128` selects dynamic MX block scales (`ScalePlaneKind.MX`).
+Each group uses one UE8M0 byte. The `blackwell` tier accepts `_S32`, `_S64`, `_S128` and `_S256`.
+The shared `fp8` tier accepts only `_S128` and `_S256`. The `a16` tier excludes E4M3.
+Each rank row must contain whole groups. The row count can be odd.
+Without a suffix, E4M3 keeps `ScalePlaneKind.CHANNEL`, even when the plan sets an E2M1x2 default.
+Each MX plane replaces the CHANNEL scales of two wire bytes and four resident bytes per row.
+At Tessera `fd7b0af2d198` (C8) a dense MX module also drops the CHANNEL route's second four-byte row scale.
+C8 refuses a dense module that mixes CHANNEL and MX roles, so the continuous planner splits each sibling cohort by plane.
+Each routed FP8 MoE stack uses one plane, CHANNEL or MX. Its layouts state the width of their expert class (C7).
+Different stacks can use different planes. Expert classes in an MX stack can use different group sizes with producer support.
+The serving pin and device qualification checks still apply. Planning does not qualify an MX kernel.
+
+Stage 1 keeps separate wire identities and scale fits for each group size.
+Stage 2 records explicit groups in role order in `reference_scale_group_k`.
+If a mixed menu uses a plan default other than 16, Stage 2 records `default_scale_group_k` for bare names.
+Legacy captures omit both fields.
+An affine timing cell uses one rate per arm and one scale group across all arms and ranks.
+The cell omits the group field for K16 to preserve the legacy digest.
+Stage 3 charges four bits per LUT group and eight bits per MX group. It keeps the full candidate name through replay.
+The continuous planner uses the specified rates when the anchors have explicit groups.
+A missing wire request appends the group size after the rate for these candidates.
+Each routed expert class shares one rate and scale profile for gate/up and down.
+A stack with different group sizes requires Tessera's per-class metadata API and `unit_scale_group_k` export support.
+If any member selects a group, export records the effective group on every role in the stack.
+Separate stacks can each use a different uniform group size. The existing runtime and serving gates still apply.
 A `rate_bracket` spec adds the modeled uniform interior rates to the block menu.
 
 Stage 3 can select a balanced `workload_ms` point and replay its per-member assignment.
@@ -26065,6 +26154,7 @@ Stage 1 fits each source member in PACT v2 B2 units, one half of the Fisher quad
 The rate domain intersects the published WINDOW rule, activation operator, native layout, and the q256 grid at step 16.
 The grid spacing is 0.0625 payload bits per weight. The encoder and runtime gates decide eligibility for export and serving.
 `sparse_pact_anchors` includes both endpoints of the qualified grid. It probes R256, R384, R512, and R640 for the low-rate CHANNEL scale plane wherever the active cell admits them.
+BF16_K1 and E4M3_K1 also probe R640 and R896 (2.5 and 3.5 bpw), the fractional rungs of routed tiers (#6457).
 The routed E2M1 gate/up validator in the current pin refuses rates below R256.
 The register-direct FP8 T2 routed layout requires whole fragment rates.
 Each fitted surface stops at its outer measured anchors.
@@ -26078,7 +26168,9 @@ Stage 3 returns the original observation at measured rates and labels interpolat
 Pass a `continuous` object to Stage 3 price assembly to write `continuous_proposals.json`.
 Set `platform` to the measured platform. For each variable module, `reference_formats` contains one uniform
 format or a list of uniform formats. Each entry supplies the captured family and activation contract. The
-allocator compares their complete block choices at each byte price. Set `max_classes` in the range 1 through 4.
+allocator compares their complete block choices at each byte price. Set `max_classes` in the range 1 through 8.
+Adaptive acquisition defaults to one class. Release sharing defaults to four classes.
+These planning limits do not change kernel qualification or the measured Stage 2 limits.
 Give each entry in `budgets` a TP1 rank-local `resident_bytes` cap.
 For an isolated latency cap, also set `latency_phase` and give the budget an `isolated_latency_ms` value.
 Only complete uniform blocks with verified timings enter that comparison.
@@ -26236,15 +26328,239 @@ The controller refuses a worker plan that differs from the plan used for these c
 Each row has its own placement, walltime, retry history and output tree.
 Set CPU placement and claims in `execution.stages` under `join-wire`, `join-stage1`, `join-stage2` or `join-stage4`.
 The joins of GPU rows inherit common resources and the stage placement. They request no GPU or exclusive lease.
-Stage 4 measures the teacher before the control and candidate arms.
 The joins require all rows. Stage 1 refuses a mix of observed and absent numeric classes.
+Each Stage 1 bundle reads the exact wire shard pins for its blocks and bounds.
+It can start before the last wire row finishes. A missing or duplicate suffix stops the job.
+For a dynamic lookup, set `draw.wire-embedding`. The weights-only job starts after `plan`.
+Only the first decoder shard reads that pin for scoring. Both wire and Stage 1 joins also bind it.
+For a plan with MTP, set `draw.capture-mtp` and `draw.wire-mtp` together.
+MTP capture and body capture need the plan and, for routed draws, the route capture.
+The MTP wire job needs its own capture, the plan and, for routed draws, the route capture.
+Each export uses the MTP wire pin, Hessian reference and any output diagonals.
+
+The wire join writes `roster.json` and `catalog.json`. It checks the producer receipts, origin, format coverage and physical bytes.
+Export and the canary use this catalog. All arm exports and measurements can overlap Stage 1 scoring.
+The final Stage 2 join waits for Stage 1. It checks each manifest and stored blob against the Stage 1 catalog.
+Pricing requires that same catalog SHA-256 in the receipt.
+The canary joins one uniform arm to establish execution order. Only the full Stage 2 join uses
+`measurement.join.affine_latency`. It reuses the canary census and trials with their original pins.
+The Stage 4 teacher needs only the plan and, for routed draws, the route capture. It runs while capture, wire,
+Stage 1 and Stage 2 run. Its request has no Stage 2 scope, receipt or prices. A request with only one of scope and receipt fails.
+This plan-bound teacher writes `plan_inputs_sha256`, `model_sha256`, its trace digests and, for a resident reference,
+its serving runtime to `teacher_logits.json` and `arm.json`. It writes no scope digest.
+Each student checks these fields against its own Stage 2 scope in `teacher_index`: plan, source, gate windows,
+traces, `matches_serving_scope`, runtime flags and the built extension bank.
+A streamed reference checks each streamed identity field except `stage2_receipt_sha256`.
+Selection reads the pinned `teacher_logits.json` beside the teacher `arm.json` and checks both in `verify_teacher`:
+the index with `teacher_index`, the same binding, model, gate and window count in both records, each streamed identity
+field of a streamed runtime, and for a resident runtime the scope, the flags, the index runtime and the built
+extension bank of the Stage 2 protocol. The teacher gate must equal the receipt gate.
+A record that names both a scope and a plan, or neither, fails. A teacher request with `scope` and `receipt` keeps the coupled contract.
+A streamed teacher starts no vLLM engine: `measure_arm` sends it to `streamed_teacher_arm` before vLLM starts.
+Planning and acceptance resolve the reference mode of each arm as the worker does: the arm, then the measurement,
+then the plan, else `resident_vllm`. An arm or measurement cannot change a mode that the plan names. The controller
+accepts a teacher only in its resolved mode and checks the runtime TP and EP of a resident teacher only. Planning
+refuses Stage 4 arms that resolve to different reference modes. A served receipt can name `teacher_reference_mode`.
+The plan builder refuses a mode other than `resident_vllm` or `streamed_native` and writes a declared mode to
+`plan_inputs.json`. A plan without a declared mode names none (`campaign_plan_documents`).
+A Stage 2 scope records its world, TP x EP, as `tensor_parallel`. The Stage 4 launcher checks the TP x EP split of the
+plan against that world (`serving_ranks`) for each student and each teacher with a Stage 2 scope. A resident EP
+teacher dispatches no Tessera operator, so the EP worker reads each planned stack's expert map from the model.
+An EP export scope names `ep_degree` and `world_size`. Promotion and frontier selection require both, as positive
+integers with `world_size = tp_degree x ep_degree`, and compare the world with the served rank count. A TP-only scope
+names neither and keeps the `tp_degree` rule. Each EP group holds one TP-sharded embedding lookup: world rank `r` holds
+TP shard `r % tp` (`pact_embedding.world_shards`) in Stage 2 acceptance, gold, select, lookup prices and the binder.
+See `prismaquant/pact_campaign_gold.py:337`, `prismaquant/pact_campaign_gold.py:389`,
+`prismaquant/pact_campaign_gold.py:462`, `tools/pact_runtime_measure.py:317` and `prismaquant/pact_campaign_reconcile.py:1130`.
+The uniform control waits for its tier prices and the teacher logits. A PACT candidate also waits for its solve row.
+The report can run independently of Stage 4. Packaging still requires it.
+The controller defaults `price`, `solve`, `report` and `select` to `x86_64` with zero GPUs.
+
+A cases document with more than one case solves each case in its own `solve[<case>]` row. Each row solves the full spec
+narrowed to that case. The `solve` join request pins each accepted case summary (`case_summaries`). The join checks
+each pin, runs `join-solve` on the case result directories and accepts the summary that one full solve writes only
+when each joined case equals the case of its accepted summary. A one-case document keeps one `solve` row.
+For parallel tiers, set `cases` to `{"tiers": {"<tier>": <solve spec>}, "default_tier": "<tier>"}`.
+Each tier has its own `price`, `report` and `cases`. A tier name must not contain a dot.
+Each tier gets its own `price[<tier>]`, `solve[<tier>]` (or `solve[<tier>.<case>]` rows and a join) and `report[<tier>]`.
+Each tier price row runs its own coverage gate. The `price`, `solve` and `report` joins wait for every tier and write
+`roster.json` from a request with exactly `roster_kind` and `tiers`. The Stage 4 roster has exactly `teacher`, `arms`
+and, for tiers, `arm_tiers`. Only these exact requests skip their stage. A recipe that names a controller key
+(`roster_kind`, `tiers`, `tier_sources`, `default_tier`, `arm_tiers`) in `selection.select` or in a tier's solve,
+`price` or `report` document fails.
+Selection and packaging wait for the joins. Selection checks each arm against the `prices` and frontier of its own tier
+(`tier_sources`, `arm_tiers`), requires every tier to bind the same scope, receipt, plan, topology, runtime and members,
+and writes `selected_tier` and `arm_tiers` to `selection.json`. Selection acceptance and packaging require `arm_tiers`
+to equal the declared Stage 4 roster and `selected_tier` to be the tier of the selected arm. Packaging reads the
+prices, solve and report of `selected_tier`. An untiered campaign keeps its selection request and its `selection.json` fields.
+A Stage 4 arm can set `tier`. Its prices and solve then come from that tier.
+A PACT arm with `case` in a multi-case tier waits only for its `solve[<tier>.<case>]` row.
+See `prismaquant/dag_graph.py:45`, `prismaquant/pact_campaign_reconcile.py:187` and `prismaquant/pact_campaign_select.py:95`.
+
+Planning refuses a PACT arm without `case` and `point_id` and a uniform arm without `uniform_endpoint`, because the
+GPU row reads them. A Stage 4 arm without `checkpoint` gets a CPU row `export-stage4[<arm>]`. The row runs the
+`export-arm` worker and acceptance.
+An arm with an `assignment` pin exports after the wire join. A uniform arm with `uniform_endpoint` exports after the
+placement row of that Stage 2 arm. A PACT arm without an `assignment` pin exports the assignment of its solved point
+after its solve row. No export waits for a report, another tier or another arm.
+The GPU row of the arm waits for its export, the teacher, Stage 2 and its prices. The GPU row of a PACT arm also reads
+the frontier and proposal of its solved point, and each arm pin must have the SHA-256 of that point's pin.
+An arm pin that differs from the export pin fails. An arm with `checkpoint` keeps the checkpoint that the recipe pins.
+See `prismaquant/pact_campaign_reconcile.py:344` and `prismaquant/pact_campaign_reconcile.py:363`.
+
+CPU rows of `price`, `solve`, `report`, `export-arm` and `export-stage4` get 10 cores when the recipe sets no cores.
+This is one dl380g10 NUMA slot. The largest eligible host sets a lower limit: from live host capacity when the backend
+has it, else from the static inventory. Joins get one core.
+`tools/pact_host_stage.py` sets `PACT_SOLVE_THREADS` and `RAYON_NUM_THREADS` to the CPU count of the worker affinity
+when the environment does not set them. Flux sets that affinity from the admitted cores.
+The Flux launch environment refuses these names (`prismaquant/flux_jobs.py:334`), so the worker sets them.
+A merged serving export (`merged_from`) records `output_sha256` for each part when it is sealed (Tessera
+`verify_digests`, the default, and every export before Tessera v90). An internal size-mode export records
+`output_sizes`. `require_merged_partition` accepts only the field that the seal names. It binds the export binding's
+files to digests or sizes by value, and binds content digests to size-mode evidence by shard name only.
+The `export-arm` worker links each unique cached wire into its new cache directory. It checks each linked file once
+with `DigestVerifyPool`, then links one name for each other unit that has the same bytes. This removes the per-unit
+`TemporaryDirectory` staging of `publish_wire` and the second hash of a shared wire. A wire that the file system cannot
+link (`EXDEV`, `EEXIST`, `EPERM`, `EACCES`, `EMLINK`, `ENOTSUP`, `EOPNOTSUPP`) is copied and checked by
+`publish_wire`. `_stage_unit` alone still refuses every link error except `EXDEV`. `passthrough_identity` reads each shard header once and hashes the tensor spans in parallel on
+`io_engine.ENGINE`. Tessera's `source_identity` and cached-unit intake size their pools from the affinity CPUs.
+No run has measured the throughput of these changes.
+See `prismaquant/pact_campaign_offload.py:280`, `prismaquant/pact_campaign_offload.py:548` and
+`prismaquant/pact_campaign_offload.py:568`.
+Selection with `fill_control` uses the Spark pool. Its stage placement can select a worker in that pool.
+Set `execution.stages.<stage>.exclusive` to request a Spark lease for a CPU stage.
+
+Set positive integer `walltime_s` and `ttl_s` in `execution.resources` or `execution.stages` by stage or exact row name.
+Flux enforces the wall time. The exclusive lease uses the TTL.
+At each scope, one limit sets both values. Set both limits at the same scope to give them different values.
+The defaults are 24 hours for capture and Stage 1, 12 for Stage 4 and six for route capture,
+wire, export, measurement, solve, package and verification. Price and selection get two hours.
+CPU joins and other stages get one hour. An expired lease does not prove that the worker stopped.
+
+The controller checks each GPU row against its eligible hosts before submission.
+An x86 GPU request selects the ROCm producer. A CPU request for the same architecture selects the storage pool.
+Portable GPU requests use the CUDA pool. Set `draw.wire.producer_platforms` to select a subset of the pinned producer platforms.
+The DAG uses `placement="gpu"` and `eligible_hosts` for multiple platforms.
+It checks each host against the estimated peak and any explicit host or lease restriction.
+At dispatch, `bind_host` sets the platform, host placement and discrete MoE batch limit in the attempt request.
+A retry can use a different eligible platform. UMA workers have no discrete batch limit.
+Standalone job generation sums relative host speeds for each eligible platform. The defaults are 1 per CUDA host
+and 0.88 per ROCm host. Set `draw.wire.wire_speeds` to a map of eligible host names and positive relative speeds.
+When any producer has discrete VRAM, each routed unit needs positive integer rows and columns for the batch limit.
+Stage 1 inherits `draw.wire.experts_per_shard` if its own width is absent. It keeps each wire shard's exact bounds.
+Optional `tail_experts_per_shard` splits the last expert window of each stack. Use an integer from one through the shard width.
+Set the tail width in either the wire or Stage 1 options. Both stages use the same bounds.
+The scheduler apportions stage time by wire matrix work or unit count. Profiled Stage 1 spans use their planned seconds.
+Set a positive integer `estimated_duration_s` in common resources or a stage or row override to supply a measured estimate.
+Set `draw.stage1.stage1_planning` to a pinned profile with `plan_inputs_sha256`, layer costs, host budgets and
+`boundary_slot_bytes`. The optional positive integer `max_span_layers` in that profile bounds each contiguous span.
+The planner accounts for the entire sweep and boundary plane. It uses distinct hosts when feasible.
+For fixed widths, set `layers_per_shard` separately on wire and Stage 1. Omit it on Stage 1 with a planning profile.
+Container rows mount the PrismaQuant engines and the pinned Tessera native wire directory read-only
+for the worker architecture. The wire library digest and ABI must match the campaign runtime pin.
+The controller refuses missing wire pins and checks both directory paths before and after symlink resolution.
+Stage 1 uses the capture platform. Its measured score times must cover the requested format menu.
+The canonical capture reader checks shared Gram inputs. The controller requires output diagonals to match
+the capture request and passes their pin to the wire, Stage 1 and export jobs when requested.
+
+Use `plan.tensor_parallel` and optional `plan.expert_parallel` (default 1).
+The controller accepts `ep_size` as an alias and refuses conflicting declarations.
+The serving world size is their product. Each export fit must cover every world rank.
+For routed TP=1 and EP=2, the graph reserves both Sparks for each Stage 2 and Stage 4 arm, including the teacher.
+Each host supplies one GPU. A single-host pin or a request above the pool size fails before submission.
+Each Flux task checks its rank and writes to a separate directory. Only rank zero publishes completion.
+For EP above one, each serving worker reads the active Flux allocation in rank order.
+It checks the host and rank and sets `PACT_CONTAINER_RECORD_DIR` to the host directory under the native attempt.
+The container checks the distributed launch against that allocation before it enables host networking.
+The default rendezvous uses the first host and port 29500. Set `execution.distributed` to override
+`master_addr`, `master_port`, permitted fabric variables in `env` or `rdma_devices` under `/dev/infiniband`.
+Single-host launches keep `--network=none`. A serving row must cover every rank.
+CPU joins use one node. The Stage 2 receipt counts storage owners in `tensor_parallel`.
+The controller checks every world rank and the runtime TP and EP dimensions against the plan.
+Gold and selection take the physical `tensor_parallel` and `expert_parallel` from the plan (`serving_ranks`). Their
+product must equal the scope's `tensor_parallel` and its rank ownership, because a scope alone cannot tell TP2/EP1
+from TP1/EP2. A served runtime names `tp` and `ep`, and `matches_serving_scope` refuses another split of the same world.
+See `prismaquant/pact_campaign_reconcile.py:230`, `prismaquant/pact_campaign_reconcile.py:771`
+and `prismaquant/pact_campaign_reconcile.py:781`.
+For file-backed tables, prepare the body source and shared proof before export.
+`prepare_table_shards` writes the table view. It hard-links only a sealed source (no write bits) on the file system of
+the view. It copies every other file in the kernel: `copy_file_range` shares blocks where the file system can, and
+`sendfile` crosses file systems. Thus a writable source keeps its link count and ctime, and a view on another file
+system needs no link. A dedicated table shard on another file system is hashed in the pass that writes it. The view
+keeps each top-level directory that holds a reference implementation or prompt-encoder file that the profile names
+(`inference/` and `encoding/` for DeepSeek-V4.1). The preparation marker records the generations of their files, and
+reuse refuses any other directory in the view.
+The controller checks the weight and scale inventory, composed index and read-only table mounts.
+Stage 2 binds each shared-alphabet census to its export and producer catalog.
+Stage 4 acceptance checks the arm's tensor and expert parallel degrees against the plan.
+Supply one pinned package document. A complete static spec can also use the explicit `package_pin` section.
+For a template, set `variant` to the edition that this campaign produces. Omit its `prices` and `summary` pins.
+Keep the other edition pins and release settings. The controller uses the template directory for relative
+checkpoint and MTP source paths. After selection, the package worker seals `package.json`
+with the accepted plan, topology, Stage 1 catalog, prices, solve, report and selection pins.
+The catalog index records its SHA-256. Verification checks that file and the same sealed revision tree.
+Revision verification still counts only TP ranks in the resident census (`prismaquant/pact_checkpoint_catalog.py:903`).
+It cannot admit a TP=1, EP=2 resident vector until it checks the full world size.
+See `prismaquant/pact_campaign_reconcile.py:119`, `prismaquant/pact_campaign_reconcile.py:918`
+and `prismaquant/pact_campaign_package.py:495`.
 
 `dag_identity.py` and `dag_protocol.py` define node keys and job states.
 `dag_reconciler.py` locks one local SQLite ledger for all campaigns in the records directory.
 The owner pin `records/pins/controller.json` binds the controller host and ledger path.
 The controller recovers byte claims and leases from shared intents before admission.
-`dag_flux_backend.py` checks native Flux results and owns the exclusive drains.
-`artifact_store.py` seals accepted trees read-only. Each controller verifies each accepted pin once per process.
+Each tick accounts for pending, running and unknown attempts across all campaigns in the ledger.
+The controller subtracts physical GPUs, cores and GiB of memory on each assigned host.
+It charges a legacy attempt without a host pin once, after it accounts for known assignments.
+It charges each new submission before it selects the next job. An exclusive lease blocks all other work on that host.
+With live host capacity, the controller sets no default `execution.max_concurrent` and no default per-placement slot limit.
+The GPUs, cores, memory and exclusive leases of each host then limit admission.
+A backend without host capacity, such as `--dry-run`, keeps eight jobs and one wire slot per eligible host.
+`execution.max_concurrent` and `execution.max_concurrent_per_placement` set explicit positive limits. A recipe value is
+always checked, so `max_concurrent: null` fails.
+See `prismaquant/pact_campaign_reconcile.py:1400`.
+
+The scheduler computes the critical path from each node to its most distant leaf.
+It adds the node's `estimated_duration_s` or `walltime_s` to the longest remaining child path.
+It orders ready jobs by longest path, longest processing time, fewest eligible hosts and graph order.
+When capacity or a lease blocks a job, it checks the remaining jobs for backfill.
+For an exclusive or multi-host job, it reserves up to the requested host count for that tick, with hosts that fit first.
+A byte limit does not reserve hosts. CPU jobs prefer CPU-only hosts. GPU jobs prefer hosts outside exclusive pools and smaller memory budgets.
+Live attempts from other campaigns and external leases can keep a blocked campaign polling.
+An unknown attempt keeps its charges and leases until resolution.
+
+The scheduler intersects placement, device, memory, core and lease requirements with the optional `ResourceReq.eligible_hosts` list.
+It refuses unknown producers and requests that cannot fit on an idle fleet.
+Flux keeps host-only producers outside its portable pool and all multi-host jobs.
+Each multi-host GPU job uses hosts with the same share count per GPU. Only hosts in exclusive pools can take exclusive leases.
+The controller pins the selected hosts in the launch and saves `chosen_hosts` and the logical placement in the attempt intent.
+The controller saves the logical request in `request.json`. A node with `bind_host` also writes its
+producer settings to an immutable `request-<attempt>.json`. Recovery and abandonment check the exact request SHA-256.
+Retries can select another eligible host. The logical node key and dependency pins stay the same.
+The controller checks every intent on each tick. It skips a terminal write only when the pin digest and ledger row
+still match and no claim remains. A new controller or owner pin triggers a full rebuild.
+`JobBackend.host_capacity()` returns one `HostCapacity` per host. The inventory separates physical GPUs
+from scheduler shares and lists the CPU cores, memory and exclusive pools that each host offers.
+For exclusive jobs with `nodes > 1`, the backend acquires leases in sorted host order. The Flux resource shape requests one slot
+on each node. If too few hosts remain, the backend releases the drains and files that it just acquired.
+It reclaims drains by owner and attempt and keeps the drains for active or unknown submissions.
+See `eligible_hosts_for` in `prismaquant/dag_protocol.py`, `_shape` in `prismaquant/flux_jobs.py`
+and `FluxBackend.acquire_exclusive_lease` in `prismaquant/dag_flux_backend.py`.
+An internal stage tree, `plan` through `select`, carries `artifact_tree_fingerprint`: the SHA-256 of the sorted
+relative paths and exact sizes of its regular files. It reads no file body and seals nothing. The `package` and
+`verify` trees keep `artifact_tree_sha256`, which seals the tree read-only, hashes each physical file once and verifies
+each name, including hard links across revisions. Each controller verifies each accepted pin once per process.
+A pin with `sha256` is hashed. `read_pin` and `pinned_bytes` require `sha256` by default, so each release, report,
+package and catalog reader stays bound to content digests. An internal pin is `{"path"}` or `{"path", "size"}`. It is
+read only where an internal stage passes `allow_size_only=True`; today only the plan's `fixed_resident_by_rank` does.
+An internal pin is a regular file of its recorded size. A relative path stays below its base, and no component below
+the base, or of an absolute path, is `..` or a symlink. The controller resolves both internal forms to one absolute
+path (`_resolve_pins`), and container jobs mount its directory (`job_pins`). The fingerprint re-stats each directory's
+entries after scanning that directory so an in-place write or truncation fails it. A reused `package` or `verify` tree
+must keep the seal that the controller installed: no write bit on any directory or file.
+A merged export binds each part by `output_sha256` (Tessera `verify_digests`, the default) or, for an internal
+size-mode export, by the exact size of each shard (`merged_file_binding`). `package`, controller `verify`, and
+standalone `verify --spec` / publication (`authenticate_catalog_recipe`) all refuse a size-mode merged export
+(`require_merged_partition(..., require_digests=True)`), as Tessera `serving_parts` does for release.
 
 Only a confirmed infrastructure failure permits an automatic retry.
 A verified terminal failure without a matching classification releases the claim and lease as `UNCLASSIFIED`.
@@ -26253,6 +26569,9 @@ Then use `resolve OUT NODE --abandon` to record a terminal failure and release t
 To retry, change `execution.revisions[NODE]` and update the execution document pin.
 Use an exact node name in the selected graph. For example, `stage1` names the join only.
 This changes the key for that node and its descendants. Resource and Python path changes keep the key.
+The source commit is not part of a node key, so a code or comment change keeps the completed nodes. `status.json`
+records the commit. The request schema `prismaquant.pact_job.v1` is the job contract version, and every request
+digest includes it.
 The intent and Flux submission retain the exact original command.
 
 **PACT v2 campaigns (#5774).** Run
@@ -26276,8 +26595,8 @@ The launcher reads each granted CPU's L3 cache group from sysfs and refuses a gr
 Podman uses the complete admitted CPU set. The launcher records the set and the shared L3 group.
 Each row declares the PACT stage and mounts the checkout read-only at `/workspace`.
 The launcher checks the stage command and its two path operands. It checks the checkout against the commit that Flux admitted.
-All capture stages use the capture image with strict FLA caching. `capture-routes` uses `PYTHONPATH=/workspace`.
-The Hessian captures, `stage1`, `wire-shard`, `wire-mtp`, `wire-embedding` and `export-arm` containers mount the pinned producer source read-only at `/tessera-producer`.
+All capture stages use the capture image with strict FLA caching.
+`capture-routes`, the Hessian captures, `stage1`, `wire-shard`, `wire-mtp`, `wire-embedding` and `export-arm` containers mount the pinned producer source read-only at `/tessera-producer`.
 The launcher checks the full tree against the provisioned manifest and verifies the contract digest. The provisioner uses the same full tree check, including bytecode files.
 It sets `PYTHONPATH=/workspace:/tessera-producer` for these jobs.
 Stage 2 and Stage 4 mount the pinned contract file read-only at `/run/prismaquant/tessera_runtime_contract.json`.
@@ -26344,6 +26663,86 @@ probe, it projects the difference of the selected token rows onto that cotangent
 B2 sums the squared projections divided by twice the probe count. The probes use
 the same global token count as the decoder. Stage 1 decodes one format at a time.
 Raw BF16 has zero B2 and no cached wire. The joined catalog binds each Tessera frame.
+
+**Host-pinned lookup (`BF16_HOST`, PQ #6453, Tessera C10).** On a discrete GPU, the raw BF16 lookup can stay in
+pinned host RAM. It uses 0 CUDA bytes on each rank, has the raw B2 of zero, and has the raw wire of `2 * rows * cols`.
+Each rank holds the unpadded rows of its vocabulary shard (`pact_embedding.embed_host_resident_bytes`, equal to
+Tessera's `resident_pricing.embed_host_resident_bytes`). Each EP group holds one TP-sharded copy, so a TP2 x EP2 world
+pins two copies of the table. The deployment topology is `unified_memory`. A plan, price or export spec can declare it
+as a boolean. `pact_platform_tiers.resolve_unified_memory` reads it with every target that the documents name
+(`platform_tier`, `target_platform`, `platform`) and refuses a contradiction. Without a declaration, a concrete unified
+memory target (`sm_121`, `gb10`, `gfx1151`, Apple `m1` to `m5`) gives `True`. The measurement hardware of a Stage 2
+census is not a deployment target. Only a declared discrete topology (`unified_memory: false`) prices `BF16_HOST`. On
+unified memory, the GPU and host share one pool, so a host copy frees 0 B. The plan, prices, export plan, platform tiers
+and catalog selection remove or refuse `BF16_HOST` there. An undeclared topology also refuses a menu that lists it. A
+discrete price adds `BF16_HOST` beside a planned `BF16` and takes its B2 row from the measured `BF16` row. Stage 1
+scores an explicit `BF16_HOST` from the raw source, and a raw-only menu needs no embedding wire pin. The schedule lookup
+records `unified_memory: false` and the host bytes, and the binder admits `BF16_HOST` only with both. A tied head
+refuses `BF16_HOST` at plan and checkpoint time. Stage 4 reads the topology from the plan, or from the Stage 3 prices
+of a neutral plan. Promotion admits `BF16_HOST` for the input embedding only. Undeclared campaigns keep their earlier
+plan, price and schedule bytes.
+The locked contract is as follows. `plan.json` holds `{"passthrough": "BF16", "placement": "host_pinned"}`. A raw
+`BF16` choice holds `"placement": "device"` on a declared discrete GPU or beside an explicit `BF16_HOST`, and otherwise
+holds no entry. Tessera `d5fab080` has contract v89 but cannot serve a placement; the pinned `fd7b0af2d198` has C10. So
+`export-arm`, `package` and the revision documents require `pact_campaign_roles.tessera_supports_embed_placement()`,
+which reads the installed Tessera source. Offline planning, pricing, solving, reporting and `export_plan` work on both. `export-arm` passes
+`--fit-tp-size` for a placed lookup. `config.json` keeps the owner in `quantization_config.ignore` and states
+`embed_placement`. The serving manifest records `host_pinned_modules`, with `host_resident_bytes` and
+`host_resident_bytes_by_rank` for the TP ranks. `totals.passthrough_bytes` counts only GPU-resident bytes.
+`totals.host_resident_bytes` and each `per_rank` rank record the pinned bytes of the world ranks. Packaging reads a
+TP-only producer fit with the EP placement that the export binding authenticates. The catalog ships
+`embed-tokens-bf16_host.safetensors` with the source bytes. `describe` reports `embed_host_bytes` and counts it in
+`uma_bytes_with_cpu_offload`.
+
+**E8 row-gather lookup (`TESSERA_MCW1`, PQ #6458, Tessera C11/D12/F6, `WIRE.md` v1.4).** The input embedding can take
+an MCW1 body: FP16 row scales, `4k`-bit E8 labels per 8-weight block and, for `kind` 1, masked carries in 2048-weight
+tiles. The grammar is in `activation_operators` (stdlib only): `TESSERA_MCW1_K<k>_R<q256>` (`kind` 1, the encoder fits
+`q256 / 256` bits per weight), `TESSERA_MCW1_K<k>_NC` (`kind` 0, row scale = 1.0 x row RMS), `..._NC_A<a256>` (`kind` 0,
+alpha `a256 / 256`, `a256 != 256`) and the two-band forms `TESSERA_MCW1_K<k_hot>_<k_cold>_S<split_row>_R<q256>` and
+`..._NC[_A<a256>]`, with `1 <= k <= 8`. `parse_mcw1_format` refuses each other `TESSERA_MCW1*` name, and the field
+parser `mcw1_fields_format` refuses booleans, non-integer fields and a rate outside steps of 1/256. The
+`serving_plan.v1` entry is `mcw1_plan_entry(fmt)`: `{"body": "MCW1", "kind", "k"` or `"k_hot", "k_cold", "split_row"`,
+`"target_bpw"` (`kind` 1 only) or `"alpha"` (`kind` 0 only), `"tp_axis": "column"}`, with no `grid`, `q256`,
+`passthrough` or `placement`. `pact_campaign_plan.embedding_format_entry` builds it for the lookup only;
+`format_entry` keeps `format_lane`, so a dense, routed, head, fixed or MTP menu refuses MCW1 (D6). `export_plan`
+refuses an MCW1 entry at any tensor other than the input embedding. A manifest module is MCW1 only for one
+`embed_tokens` role of an input embedding weight. The catalog refuses MCW1 in fixed base, MTP and mixed blocks, and
+each MCW1 shard needs `tie_word_embeddings` explicitly false. `tier_admits(..., fixed=False)`, `layer_config` and
+`select_validated_frontier` refuse MCW1 at each other owner. The platform tiers map MCW1 to the BF16 family with
+`bf16_unquantized`, so each tier admits it. A tied vocabulary refuses it at plan time.
+Pricing is `pact_embedding.mcw1_rank_resident_bytes`, which enforces the aggregate `4 * 0xFFFFFFFF` carry-payload cap
+before delegating to `tessera.resident_pricing` when it defines the name.
+Each nonempty vocabulary rank holds `2 * n` scale bytes, one label buffer of `n` rows at `4 * ceil(cols * k / 64)` bytes
+with one 16-byte guard, and for `kind` 1 the tile headers `4 * (n * ceil(cols / 2048) + 1)` and its carry payload with
+one 16-byte guard. An empty rank holds 0 B. Tile headers count u32 words, so the carry payloads of all ranks sum to at
+most `4 * 0xFFFFFFFF` bytes (16 GiB - 4 B, Tessera D12). Stage 0 prices `kind` 0 exactly and `kind` 1 from its rate
+target (`mcw1_estimated_rank_resident_bytes`). Stage 1 (`wire_embedding`) calls D12 `tessera.mcw1.encode_mcw1` (raw
+bytes; `k`, or `k_hot`/`k_cold`/`split_row`, with `target_bpw` or `alpha`), C11 `cached_unit.mcw1_input_identity` with
+`make_unit_record` and `verify_cached_unit`, and C11 `embedding_export.pack_embedding(blob, ...)`. It records
+`carry_blob_bytes_by_rank`, `resident_bytes_by_rank` and `resident_bytes_resident_mode` in the frame (with `kind` 0
+omitting `carry_blob_bytes_by_rank` in the manifest module per C11), checked to 0 B
+against the formula, against `sum(carry)` at TP 1 and against the tile headers of the encoded unit. Stage 1 B2 decodes
+an `MCW1` blob with D12 `tessera.mcw1.decode_mcw1`. Stage 2 (`lookup_prices`), the census of an MCW1 reference in
+`assemble_prices` and in the canary and Stage 2 joins (`pact_campaign_reconcile`), packaging, the report, the storage
+check of Stages 3 and 4 (also for a fixed MCW1 lookup) and `PlanView` with a manifest price the encoded carries, not
+the Stage 0 estimate. `frame_identity` and the priced frames bind the carries, so `priced_frames_sha256` covers them.
+Each frame audit parses the MCW1 unit (D12 `mcw1_wire.parse_mcw1`, or `pact_embedding.mcw1_unit_rank_bytes`'s exact
+header, plane, padding, guard and tile-header check on v89) and requires its rows, bands and per-rank carries to be the
+manifest's, so a changed carry, a moved carry between ranks or a changed rank size fails closed. The serving scheme
+(`config_groups`) states the body and geometry fields without `target_bpw` or `alpha` (matching C11 `scheme.py`), while
+the manifest module and role state the scale knob. `export-arm` passes
+`--fit-tp-size` for an MCW1 lookup, and `PlanView` requires that fit. Release sharing keys an MCW1 lookup by its
+lexicographical rank-vector order (matching `ReleaseBlock` across TP1 and TP>1). The default unified memory menu is `DEFAULT_UMA_EMBEDDING_FORMATS` (`TESSERA_MCW1_K5_R768`,
+`TESSERA_MCW1_K7_R1024`, `BF16`); `candidate_formats.embedding: "auto"` selects it, or `BF16` and `BF16_HOST` on a
+declared discrete GPU. A listed MCW1 format is priced on each topology, beside `BF16_HOST` on a discrete GPU.
+Tessera `d5fab080` cannot encode, export or serve MCW1; the pinned `fd7b0af2d198` can. `pact_campaign_roles.tessera_supports_mcw1_embedding()` reads the
+installed Tessera source for the names that PrismaQuant calls (`mcw1.encode_mcw1`/`decode_mcw1`,
+`mcw1_wire.parse_mcw1`/`mcw1_slice_resident_bytes`, `mcw1_plan.normalize_mcw1_entry`, `cached_unit.mcw1_input_identity`,
+`embedding_export.plan_embedding`/`pack_embedding`, `resident_pricing.mcw1_rank_resident_bytes`/`mcw1_estimated_bytes`),
+for the `MCW1` body in `mcw1_plan.py`, `embedding_export.py` and `serving/embedding.py`, and for `serving_plan.py`
+invoking `normalize_mcw1_entry`. `wire-embedding`,
+`export-arm` and `package` refuse an MCW1 lookup without it. Planning, pricing and `export_plan` work on `d5fab080`,
+where `export_plan` validates each other entry.
 
 Pass the receipt pin as `measurement.embedding_wire` to reuse the wire in each `export-arm` job.
 The exporter checks the plan, topology, source, plan image, owner, format and wire bytes. Containers mount the receipt directory read-only.
@@ -26469,13 +26868,18 @@ unique parameter count from the checkpoint inventory in the pinned plan.
 The planner counts serialized buffers in disk bytes. The Stage 2 scope pins
 the plan. A tied head without a source tensor shares the embedding count.
 Missing or inconsistent parameter counts give null whole-model bpp and a reason.
-The report includes the pinned solve summary. It replays the complete frontier
-and checks each point against the wire frames and rank census.
+`solve` binds every case on one verified receipt, scope and schedule and solves the cases that share a plan
+in one engine run (#6440). Its files are byte for byte the files of serial per-case solves.
+The report includes the pinned solve summary. It checks each frontier with `verify_frontier_v2`, without a
+search for a complete frontier (#6440), and checks each point against the wire frames and rank census.
+The report joins its stages by real SHA-256 digests: the price and solve summaries must give the same non-null
+receipt, schedule and scope digests. A standalone `PinnedFile` can still have a null digest.
+The variant comparison and catalog replay still solve each case again.
 The report, variant comparison and catalog replay verify one receipt, scope and schedule per price set.
 They share a validated plan across cases with the same workload, objective, timing requirement and format check.
 A finer latency cap scales all timing components by an exact integer before the solver applies the caps.
 Replay uses at most one worker per available CPU and one per case.
-The caller processes results and failures in case order. Each case still runs its own solve and any required Python proof.
+The caller processes results and failures in case order.
 `marginal_loss_per_gb` gives the B2 loss reduction per additional decimal GB,
 in wire and resident byte order. Each point uses the best loss at the preceding
 distinct byte budget. All points at the smallest budget give null.
@@ -26635,9 +27039,11 @@ Use the Transformers revision from the target serving image to package and verif
 The packager loads the native config and tokenizer with local files and
 `trust_remote_code=False`. It encodes `Hello` and requires at least one token.
 It compiles the chat templates and renders a prompt.
-Vision also requires native image and processor configs. Qwen4 vision requires
-`video_preprocessor_config.json`. The native multimodal processor must load an
-image processor and render a prompt.
+By default, vision requires native image and processor configs.
+The native processor must load an image processor and render a prompt.
+Qwen4 also requires `video_preprocessor_config.json`. The DeepSeek V4.1 profile
+sets `loader_assets.require_native_processor` to false. This checkpoint supplies
+its own image encoding code. The tokenizer checks still apply.
 Assets that declare remote code fail the loader check.
 List any additional required filenames in `required_loader_assets`.
 Give `optional_resident_bytes` a receipt pin for each supported optional head.
@@ -26687,7 +27093,7 @@ keeps the source tensor in its own shard and adds its owner to Tessera's `ignore
 When `plan_inputs` declares a fixed `embedding` (`embedding_format`, gated on
 Tessera `#2755` selective ownership and `#2765` `--cached-units`/`--partition`
 export) or `mtp_plan` (`mtp_formats`, gated on Tessera `#2747` PR 3 exporter
-`selected_mtp`/`MTP_DRAFT_ARCHITECTURES` and `#2756` Qwen4 serving lookup),
+`selected_mtp`/`MTP_DRAFT_ARCHITECTURES`, read from `tessera.source_descriptor` since G2 `#3126`, and `#2756` Qwen4 serving lookup),
 `build_campaign_plan` computes exact closed-form `EmbeddingLayout` resident
 bytes per rank into `embedding.resident_bytes_by_rank` (included in Stage 0
 `fixed_resident` and reconciled to `0 B` against Stage 2 live `stock` backings
@@ -26803,7 +27209,28 @@ for a Hub pull and reports `catalog_commit`. Repeat the same selection and outpu
 after an interruption. `HubFiles` verifies saved files by SHA-256 before reuse.
 
 Use `python -m prismaquant.pact_checkpoint_catalog --hub REPO select --card 128 --platform sm_121 --vision`.
-Use the complete `serve_command` on an admitted runtime. It includes the revision and measured engine options.
+Use the complete `serve_command` on an admitted runtime. It includes the revision, measured engine options,
+and any declared `serving_env` assignments. By default `serve_command` prefixes `TESSERA_SERVE_MODE=resident`
+and passes `--enforce-eager`. When a package spec (or the pinned plan's `engine_options`, merged with
+optional non-conflicting package-spec `engine_options`) declares CUDA-graph-safe `serving_env` (such as
+`{"VLLM_USE_BREAKABLE_CUDAGRAPH": "0"}`), `enforce_eager: false`, or `engine_options.compilation_config`
+(without an explicit conflicting `enforce_eager: true`), `package_campaign` persists `serving_env` /
+`enforce_eager` in `manifests/index.json` (verified against `SPEC`) and `serve_command` / revision
+`README.md` emit the safely quoted environment variables and omit `--enforce-eager` (#6464).
+`serve_command` also refuses conflicting `--enforce-eager` / `--no-enforce-eager` / `--compilation-config`
+arguments directly. `package_campaign` accepts optional SHA-256-pinned `memory_receipts`
+(`{tier_or_main: {path, sha256}}`) requiring affirmative pass evidence (`verdict="pass"` or `passed=true`),
+matching `vision`, `mtp`, `enforce_eager`, and at least one exact resident-byte field
+(`resident_model_bytes`, `live_resident_bytes`, or `expected_resident_bytes`), zero `fallback_dispatches`
+and `resident_delta_bytes` when present, and at least one exact integer peak-memory byte field
+(`peak_gpu_bytes` / `peak_torch_allocated_bytes`, `peak_gpu_reserved_bytes` / `peak_torch_reserved_bytes`,
+`peak_host_bytes` / `peak_ram_bytes`, `peak_uma_bytes`, with device/UMA peaks at least the tier's
+`resident_bytes` and reserved at least allocated). `manifests/index.json` retains each receipt's
+`receipt_sha256`, `enforce_eager`, and exact peak byte fields on `memory_receipts` (checked against the
+catalog's `enforce_eager` and tier `resident_bytes` when opening the catalog), `describe(..., tier=...)`
+attaches them only after verifying exact choice and shard identity, and the revision `README.md` prints
+exact bytes and `GiB` (noting any unmeasured complementary dimension) instead of
+`Peak RAM and GPU memory are unmeasured.` (#6464).
 Qwen4 needs `--tokenizer-mode hf`. CUDA catalogs with PLE use `--engram-config '{"disk_offload":true}'`.
 Use the tier record's `native_revision` for a Hugging Face pull with only
 `--revision`. A null value means that this pull has no native revision.
@@ -26901,6 +27328,65 @@ recipes into `config.json`, `model.safetensors.index.json` and
 derive the quantization method and rebuild the module totals.
 Publish the directory after all files pass verification.
 
+**PACT joint-loss search (#6467, research only).** The default campaign still uses additive DP.
+The optional `rco` stage takes a pinned catalog and an optional pinned assignment.
+It minimizes teacher-to-student KL with projected Adam. Each step restores the expected budgets in FP64.
+Only the final discrete assignment must satisfy the hard caps. This stage does not grant promotion or change export gates.
+
+For the one-Spark v89 comparison, run this command inside the allocated Flux job with the reviewed image.
+Supply the trusted job spec and factory in that job's working directory.
+
+```sh
+python3 -B -m prismaquant.pact_campaign rco v89-rco.json v89-rco
+```
+
+Use `python3 -B -m prismaquant.pact_rco_runner v89-rco.json v89-rco` for the standalone stage.
+Set these fields in `v89-rco.json`.
+
+- Set `catalog` and optional `warm_start` to objects with `path` and `sha256`. Paths start at the spec directory.
+  The catalog lists `groups`, shared or per-group `candidate_formats`, `costs[N,K]` or `costs[N,K,M]`, and optional boolean `valid[N,K]`.
+  Use a group-to-format map for the warm start. Use `fixed_groups` to lock names or row indices to those choices.
+- Set `target` to a number or a vector of caps. For the v89 a16 comparison, use the same 18 GB accounting scope.
+  Set `device` to `cuda`. Set `config` from `RCOConfig`. The seed controls the Gumbel draws.
+  The temperature of these draws changes linearly from `tau_start` to `tau_end`.
+- Set `forward_factory` to an importable `package.module:callable`. Only trusted specs may select executable code.
+  The factory receives `(spec, base, catalog, valid)` and returns a function of `(probabilities, selected_indices)` (calling
+  `run_rco_search` directly passes `make_forward(valid)` as its sixth argument). `valid` is an independent copy of the
+  effective boolean `[N,K]` mask after `fixed_groups` and the warm start, and `spec`/`catalog` are isolated copies. Load
+  only those candidates.
+  A fixed group has one valid candidate. `rco_linear` then materializes only that candidate and emits a zero candidate
+  gradient without running candidate products, so fixed-only accumulation windows still compose with free windows.
+  The run refuses a search in which every group is fixed.
+- Set optional `factory_pins` to a mapping of the teacher and window pins that the factory reads. The receipt records it.
+  In soft mode the second argument is `None`. Return a scalar loss or `(student_logits, teacher, mask)` for each window.
+  Use full logits or `RCOTopKTeacher`. For cached log probabilities, call `rco_kl_loss` with `teacher_is_log_probs=True`.
+  The provider must use resident, prefetched inputs and refuse missing data.
+  Each linear operation releases one materialized candidate before it requests the next one.
+
+The allocator DP uses exact common units when they fit (`exact_single_dp`). Otherwise it rounds each extra charge up to a bin
+(`binned_single_dp` when no further upgrade fits or improves score). Each upgraded group can then lose up to one bin. A greedy
+fill spends the exact integer remainder on the upgrades with the most exact-rational score per extra unit
+(`binned_single_dp_greedy_fill`). With multiple caps, PACT uses exact integer columns
+for both prices and scores (`exact_multi_dp`). Its search limits can refuse catalogs of about 10,000 groups.
+All paths check the selected costs against the original caps.
+The catalog prices each group independently. PACT also charges fixed bytes, shared first-use items and placement peaks.
+`catalog_from_plan` converts a PACT plan in which each block prices one member. Each option carries its wire bytes or
+resident bytes per rank, plus the first-use items that only its block needs. `offset` holds the fixed items: subtract it
+from the caps. It refuses blocks with more than one member and priced items that two blocks share.
+Pass `plan=` and `caps=` to `run_rco_campaign` to re-price the rounded assignment with `price_assignment` before any write.
+The run refuses a missing group or any exceeded cap. The command line cannot supply a plan, so its receipt records
+`repricing_verified: false`. Call `run_rco_campaign` from Python to re-price.
+`assignment.json` maps each group to its format. `rco_receipt.json` (schema `prismaquant.pact_rco.receipt.v2`) records the
+input pins, configuration, step data and final cost.
+It also records `rounding_mode`, `unused_budget` and the unused budget before the fill (`dp_unused_budget`), both from exact integers.
+It records the re-priced totals, the Git commit, the factory name, the device and the torch version.
+In a container the commit comes from `PRISMAQUANT_IDENTITY_GIT_COMMIT`.
+The run writes both files in a temporary directory next to `output` and then renames it. `output` must be absent or empty.
+The backward pass multiplies BF16 and FP16 terms of each candidate gradient in FP32 and sums them in FP64.
+Measure paired completion KL on the same 64 held-out windows for this assignment, v89 a16 at 18 GB and `pilot_assignment.json`.
+Keep the calibration, sequence length, teacher, cache policy and parameter population fixed.
+Record bpp, runtime, the process profile and Netdata power and I/O for each arm. The search receipt supplies no served evidence.
+
 **Post-PTQ distillation (#6354, research only).** Run this separate step on a materialized Tessera checkpoint.
 
 ```sh
@@ -26909,6 +27395,7 @@ python3 -m prismaquant.pact_qad BASE NEW --train FIT --held-out EVAL --steps 100
 
 Each split directory contains `ids.safetensors`, a Gold `teacher_logits.json` index and its pinned windows.
 Each row of `input_ids` predicts the next token. The optional boolean `valid_mask` has one fewer column.
+The optional boolean `completion_mask` matches `input_ids`. QAD intersects `completion_mask[:, 1:]` with `valid_mask` when both exist.
 Each window can specify a unique string `sample_id`. The default is the SHA-256 of the int64 token row.
 The two splits must use one teacher and disjoint sample IDs.
 For `prismaquant.pact_qad.topk_tail.v1`, set the index `temperature` to the training temperature.
@@ -26921,10 +27408,51 @@ The streaming skeleton or a trusted `--model-factory package.module:callable` su
 The factory takes the source config without quantization metadata. Its state names must match the original source tensors.
 The decoder reads frozen Tessera roles once. The decoded model, retained optimizer state and one forward pass must fit on the selected device.
 The IO engine reads ahead two teacher windows. QAD enables gradient checkpointing when the model supports it.
-AdamW updates retained norms, routers and floating-point Linear parameters. The writer changes only their original byte ranges.
-The index, tensor layout, wires and activation scales stay fixed. The writer verifies each tensor digest and rebuilds the content manifest.
+By default, AdamW updates only retained norms, routers and floating-point Linear parameters. All wires stay fixed.
+The experimental `--tune-diag-sv` option requires `tessera.diag_sv_wire` (Tessera #3193). The current pin lacks this module.
+AdamW also fits FP32 row multipliers. Set `--diag-sv-lr` to override the learning rate for these multipliers.
+Each step rounds the replacement scales to positive normal FP16 values. QAD preserves padding and skips MCW1, MX, CHANNEL with RELEASE and units without DIAG_SV.
+QAD rewrites only existing row words and digests. It refuses wire changes on vocab-swap checkpoints.
+The writer preserves frame lengths, the index, activation scales and shared tables. It verifies tensor digests and updates the content manifests.
+QAD decodes changed frames again to measure KL with the final BF16 weights.
 The receipt binds the loader files and weight content. Publication requires a strict decrease in held-out KL after rounding to checkpoint precision.
 This screen does not measure served KL. The new checkpoint needs independent serving and release checks.
+
+**On-policy MTP distillation (#6463, research only).** Run this step on a materialized Tessera checkpoint that contains its MTP sidecar.
+
+```sh
+python3 -B -m prismaquant.pact_qad_mtp BASE NEW --train FIT --held-out EVAL --steps 100 --teacher-top-k 64
+```
+
+Each split directory has the `write_trace` layout: `manifest.json` pins `ids.safetensors` with `ids_file_sha256`.
+`bind_ids` checks the rows, and each `row_sha256` is the sample ID. The two splits must not share a row.
+The ids file can also hold the boolean `valid_mask` (one fewer column) and `completion_mask` (same shape as `input_ids`).
+There is no external teacher. The frozen quantized body runs once per row on x_0..x_{L-2} without gradients.
+Hooks keep the output of its last decoder layer and the input of `lm_head`. `profile.mtp_body_hidden` selects the MTP input from them.
+Draft step t takes body state t and the embedding of x_{t+1}. Its target is body logit t+1, which predicts x_{t+2}.
+QAD scores `valid_mask[:, 1:]` and `completion_mask[:, 2:]`, intersected when both exist. A row needs L > 2 and one scored position.
+`mtp_draft.mtp_draft_hidden` calls the MTP module with three arguments, or with `position_embeddings` and `causal_mask` when its forward takes them.
+Hessian capture uses the same function.
+Without `--teacher-top-k`, the CPU cache holds V float32 logits for all L - 2 draft positions of each row, including masked positions.
+With `--teacher-top-k K`, the body's device computes chunked float64 `log1p`-stabilized log-softmax (each chunk no larger than the resident logits),
+sums the omitted tail mass directly via masked `logsumexp` to avoid float32 `1 - sum(p)` cancellation, and stores the lowest-index
+greedy token ID for each position alongside the K tokens and one tail category at the training temperature. K must be below the vocabulary size.
+Top-K KL evaluation (no grad) likewise normalizes draft logits with chunked float64 `log1p`-stabilized log-softmax so `1 + eps` rounding cannot reverse the held-out gate.
+Both modes still materialize the current window's head logits on the active device.
+The profile gives `has_mtp()`, `mtp_source_prefix()` and `build_mtp_module()`. The command refuses a profile without them and a checkpoint without tensors under the prefix.
+On the stock text-only skeleton, `profile.checkpoint_to_live_name(..., multimodal=False)` maps wrapper-prefixed body keys (such as `model.language_model.*`)
+to live skeleton names and skips non-text sidecars (such as `model.visual.*`), while keeping source keys verbatim for SHA-256 verification and writes.
+The student loader registers the MTP module at its checkpoint prefix before the strict load. Only retained tensors under the prefix can train.
+A `--model-factory` body takes `input_ids=` and `use_cache=` and exposes `lm_head` and a decoder layer list that `layer_streaming._get_layer_list` finds.
+`--tune-diag-sv` adds the DIAG_SV slots of MTP wires only. Body wires keep their bytes, even when they have DIAG_SV.
+Direct `run_mtp_qad` callers passing a `diag_sv_controller` are also refused unless `tune_diag_sv=True` and every slot's owner, wire key and parameter key start with `mtp_source_prefix()`.
+`pact_qad.publish_qad` stages, fits, writes, verifies and publishes for both commands.
+With the MTP scope, every tensor outside the prefix must keep its staged SHA-256 digest. The receipt records `body_tensors_identical`.
+The receipt (`prismaquant.pact_qad_mtp.receipt.v1`) records KL, greedy top-1 agreement and expected one-step acceptance sum_v min(p_body, p_draft) for both splits.
+It records them before training and after training, and after the reload of changed wires.
+These metrics use the scored logits of the KL pass, at `metrics_temperature` (the training temperature).
+With a top-k target, the tail category makes acceptance an upper bound: `accept_is_topk_upper_bound` is true.
+Publication requires a strict decrease in held-out draft KL. The catalog has no separate MTP checkpoint directory, so the command reads one combined checkpoint.
 
 Only an admitted proposal or a verified single-format control can win. A digest-pinned historical replay can retain other reference rows for comparison. The selector accepts `auto` or a finite nonnegative tail eta.
 Each priced projection must receive a nonzero cotangent in the fit population. Trial receipts pin the census for their rank and arm. Stage 2 checks token-window disjointness and phase coordinates across arms. The schedule and boundary receipt both price synchronous draws at the slowest rank for each draw. The exporter cuts each parent frame with the Tessera TP slicer. Before starting vLLM, each multi-rank measurement repeats the cut on the mounted checkpoint and verifies the frame size, parent digest, rank digest and ordered role hashes.
@@ -26946,19 +27474,82 @@ The catalog join compares the file pins. The exporter supplies the verified map 
 For both body and MTP, the canonical manifest, catalog and export spec must agree on the presence and SHA-256 of the map.
 A weighted export needs a producer that accepts that option. Tessera d4041da91 also refuses weighted dense row slices.
 
+A plan can set `ldlq_sigma` (#6457): `"role_aware"` gives dense wires 0.05 and routed expert wires 1.0 (part 3a study).
+An explicit map can name `dense`, `routed_moe` or both, each a positive sigma. An unnamed topology uses Tessera's default (1.0).
+The wire producer opens one activation source for each sigma and encodes each module with the sigma of its topology.
+The sigma is part of each wire's input identity. A prior catalog wire is copied only when its sigma is the same.
+Wire jobs echo the planned map. Every join and Stage 1 refuses a request with a different map.
+Stage 1, the wire join and the Stage 1 join also read each wire's `identity.calibration.settings.ldlq_sigma`. It must equal the planned sigma of the wire's topology, or Tessera's default when the plan names none. This includes prior and replacement wires. On a plan with `ldlq_sigma`, only the plan's embedding owner may omit calibration (weights-only); dense and routed wires must carry calibration.
+A plan without the key keeps its digest and Tessera's default sigma.
+Export counts only topologies with body or MTP wires. A configured plan needs at least one such topology.
+A single topology or two equal sigmas use only `--ldlq-sigma`. A routed-only plan uses its routed value here.
+For distinct values, `--ldlq-sigma` sets the dense value and `--routed-ldlq-sigma` sets the routed value (#6468).
+Export, Stage 2, Stage 4 and packaging check `activation_aware.ldlq_sigma` for a configured plan.
+The manifest must include `activation_aware.routed_ldlq_sigma` only when the values differ.
+
+The optional `window_source` selects `gaussian` (default), `laplace`, `student_t5` or `student_t:<nu>` with finite degrees of freedom above 2.
+An `auto:` list contains two to eight distinct concrete sources in order, separated by commas.
+Tessera normalizes `student_t:5` to `student_t5` and `auto:gaussian,student_t5` to `auto_student_t5`.
+Only automatic selection accepts a finite `window_source_kurtosis_threshold`, including negative values and the explicit default 0.5.
+The plan, CLI, manifest and wire identity omit Gaussian and default threshold fields. Negative zero becomes zero.
+Export checks support for each requested option, including `--window-source` and `--window-source-kurtosis-threshold`.
+The pinned 1.89 producer refuses unsupported options. The serving pin and gates stay in force.
+Each role binds these settings in `identity.recipe` when `body` is `window` and either `plane` is `channel` or `sigma` is non-null.
+Other recipes require Gaussian or an automatic list that includes Gaussian. They omit both fields. Embeddings always use Gaussian.
+Wire joins check the recorded fields. Export and its consumers check the manifest and reject conflicting request values.
+The catalog and each native checkpoint manifest retain the export's nondefault window fields.
+
+The offline command `python -m prismaquant.pact_shared_expert_fit` fits the shared down projection with fixed routes.
+Supply `--weights`, `--weight-key`, `--train`, and `--output`. Use `--eval` and `--receipt` for held-out error measurements.
+Training rows contain student features after the scalar gate and teacher minus student MoE outputs on the same histories.
+The FP64 ridge solve adds a correction to the existing `[d_out, d_in]` weight. FP16/BF16 inputs promote to FP32 (FP64 is preserved), and diagnostics score the realized stored delta. Requantize it with the selected codec.
+The Python API can also score the requantized weight. Campaigns do not run this experiment by default.
+
 Stage 0 accepts `moe_hessian_eps` as a convex blend fraction in [0, 1].
+`"default"`, or `moe_hessian_mode="routing_weighted_gate_up"` without a fraction, selects `DEFAULT_MOE_HESSIAN_EPS` = 0.10 (#6457).
+The part 4 study found that 0.01 overfits bursty experts on 131K packed tokens. Specs without either key accumulate unweighted gate/up Grams from each expert's routed rows (no routing-weighted blend with the shared layer mean).
 It passes packed gate/up input rows and their authenticated router weights to Tessera's `stream_layer`.
 The shared term includes every layer token. An expert with zero routed mass receives the shared mean.
 MTP uses its own teacher-forced draft activations and router weights for the same calculation.
 The canonical gate/up entries count that full input population. The layer receipt records the selected token count and mass per expert.
 Down projections use the observed intermediate activations of each expert.
-The accumulator budget is `moe_hessian_budget_bytes` (1 GiB by default).
+Stage 0 records `routed_expert_coverage` in each routed body or MTP capture's `hessians.json` receipt (#6463).
+It counts one visit per down projection row. The `layers` map names each stack. The `total` pools all its stacks' experts.
+Both include visited, unvisited and total expert counts and the minimum, linear p5, median, linear p95 and maximum visits, including zeros.
+The receipt records `resolved_moe_hessian_eps`. If both policy keys are absent, capture warns and records `null`.
+These diagnostics leave the hashed census, calibration and canonical reference unchanged.
+Stage 0 selects the input axis from the logical source shape after it accounts for packing.
+An explicit `moe_hessian_budget_bytes` must fit one untiled expert (36 × input width² bytes).
+Otherwise Stage 0 plans at least 1 GiB and enough for one expert.
+On CUDA it tries 16, 8, 4 and 2 GiB above that floor, with each size capped at full-layer demand or the floor, whichever is higher.
+The guard includes the writer window, replay buffers and pending teacher prefetch. If no increase fits, Stage 0 uses the floor or refuses capture.
+On CUDA, Stage 0 releases unused allocator blocks before admission and after routed replay.
 The receipt records the chunk size, passes, zero-mass experts and peak bytes.
 Wire jobs must name the same blend fraction. Specs without it retain their original Gram capture.
+Joins and Stage 1 compare the resolved policy, so `"default"` and 0.1 agree and a legacy draw keeps its digest.
+The Stage 1 join records the resolved number as `stage1_inputs.moe_hessian_eps`, so wire-only repair and adaptive acquisition read the same policy.
 
 Generate disjoint trace pairs via `python3 -m prismaquant.on_policy_traces generate`.
+The matched checkpoint profile can declare a `prompt_encoder` (#6379).
+The tokenizer identity includes its `identity_paths`. Identity checks do not execute checkpoint code.
+For trusted checkpoints, `module_tokenize_prompt` passes each local prompt directly to the declared tokenizer function.
+This preserves control token boundaries in user text and tool results. Only the reasoning domain enables thinking.
+When `require_completions_backend` is true, use `--backend completions` for server requests.
+The server receives token IDs. The generator refuses the chat endpoint before it sends a request.
+Other profiles keep the Hugging Face chat template and the same tokenizer identity.
 The chat and completions backends accept `--concurrency N` for both splits. Each window holds at most N requests.
 The generator seeds each request by prompt index and consumes answers in that order until the token rows are full.
+`--packing unpacked` (#6457) keeps one coherent sequence per row: the first `seq_len` tokens of one prompt and its completion.
+It skips a sequence that is shorter than `seq_len`, has no prompt or completion target in the row, or repeats the tokenizer's BOS after position 0.
+It requests at most `max(rows * 8, rows + 32)` samples, sequential or concurrent, and refuses when the rows are not full.
+The manifest records `packing`, `max_sequences_per_row`, `skipped_short_sequences`, `bos_token_id` and `max_bos_per_row`. A tokenizer without BOS records `null` and 0.
+Verification refuses an unpacked manifest without both BOS fields, and two unpacked splits with different `bos_token_id`.
+`bind_ids` checks the BOS bound and that each row's mask is one prompt then one completion. `require_unpacked_4k_trace` refuses fewer than 4096 tokens per row or 524,288 tokens.
+`--preset unpacked-4k` sets unpacked rows of 4096 tokens, 524,288 calibration tokens and 4096 new tokens.
+`unpacked-4k-1m`, `unpacked-4k-2m` and `unpacked-4k-4m` raise the calibration floor to 1,048,576, 2,097,152 and 4,194,304 tokens respectively (#6463).
+Explicit flags can raise these values. Before sampling, each preset checks the retained whole rows and requires `--max-new-tokens` at least `--seq-len`.
+It checks the calibration manifest with `require_unpacked_4k_trace` before publication. The held-out split is exempt.
+Packed traces keep their manifest schema.
 With deterministic responses per seed, all published files match a sequential run. The default is 1. The local HF backend requires 1.
 The fit Hessian reference binds both verified manifest digests. A calibration file cannot introduce its own digests.
 Route capture checks both token files for an on-policy gate. Set `route_gate_population="standard_text"` on capture and its consumers to use a separate text gate with on-policy fit data.
@@ -26969,8 +27560,18 @@ The join checks each digest, verifies both token populations, and copies the man
 Gold and selection read manifests from the Stage 2 receipt. Caller pins and arm metrics cannot add or replace either digest. Selection verifies the receipt's trace pair and checks both manifest digests on each Gold arm. Both Gold arms mount the source tokenizer read-only (`pact_campaign_jobs.py`, `tools/pact_runtime_measure.py`). Only a caller that omits that mount needs a plan that carries `tokenizer_sha256`.
 The job also mounts the served checkpoint when it lives outside the source model directory.
 
+Stage 4 reports three student diagnostics in `arm.json` from the FP64 log probabilities used for KL (#6463).
+A flip occurs when the student and teacher predict different top tokens.
+`flip_p90` counts flips with teacher probability at least 0.90. `flip_margin_0p25` counts flips with teacher top-two logit margin above 0.25 nats.
+Each fraction divides its count by all scored targets across windows. A masked gate scores completion targets only.
+`flip_margin_2p0_count` is the integer count of flips above 2.0 nats on the same targets. The final sampler row has no target.
+The MTP format selectors for dense and routed weights apply inside the profile's MTP layers.
+The extra `mtp.fc_embedding` and `mtp.fc_hidden` projections retain their BF16 source weights.
+
 On-policy traces (#6196) replace web-corpus calibration without a new wire. `python -m prismaquant.on_policy_traces generate` samples the unquantized target's own completions (chat, code, math, tool use, reasoning) from two prompt banks (`on_policy_prompts.py`: `calibration` and `held_out_eval`, sharing no template, slot phrase or tool) and writes, per split, `ids.safetensors` (`input_ids [rows, seq_len]`, with `source_token_spans` metadata), `calibration.json` (`text_sha256`, `fit_tokens`, `fit_ids_sha256`) and `manifest.json` (`prismaquant.on_policy_trace.v1`: model id; the tokenizer identity of `tokenizer_identity.py`; the checkpoint, meaning SHA-256 of `config.json`, the safetensors index and every weight shard; the serving provenance, which is the served model name, image digest and the model names the server answered as, or the local backend's versions; sampling, seed and the model's `generation_config.json` SHA-256 with its `top_k`/`min_p`/`repetition_penalty`; the prompt bank with its SHA-256 and the pinned 8-word `ngram_n`; per-domain token counts; the dropped remainder; per-row and packed SHA-256). The calibration pair is a spec's `fit_ids`/`calibration`; the held-out pair is its `gate_ids`. Samplers (`on_policy_sampling.py`) take ids from vLLM `/v1/completions` or `/v1/chat/completions` (`return_token_ids`) over an injected transport, or from local Hugging Face `generate`, and refuse any answer whose ids are missing, differ in count from `usage.completion_tokens`, come from another served model than the one named, or follow a different prompt render than the local chat template (top-level and choice-level `prompt_token_ids` are resolved once; a chat answer must echo them). `verify_disjoint` is the one authority. A manifest records the `generate --backend` name as `backend` and the sampler's record as `serving.backend`. The two must be one row of `on_policy_verify.SERVING_BACKENDS` (`hf`/`hf`, `completions`/`/v1/completions`, `chat`/`/v1/chat/completions`), because the server image and served-model rules follow `serving.backend` (#6199). A manifest without `backend`, or with a pair that is not one row, is refused. It refuses, naming the field, when a manifest is not its split's versioned bank with the pinned `ngram_n` and a nonempty `used_prompt_ids` inside it, on a missing or mismatched `split_role`, differing model, tokenizer, checkpoint or serving record, a shared prompt pack, `prompt_id` or case/whitespace-normalized prompt text, any shared prompt n-gram, an identical packed row, or tokens that are not the manifest's own (integer dtype and token range are checked before any cast, then shape, every row digest and the packed digest). Completion tokens are compared by exact row SHA-256 only, because template and `<think>` tokens repeat in every sample. `generate` verifies what it published (`verify_published_traces`, also `verify DIR`: every file against `pins.json`, `calibration.json`, the spans metadata and the joint spans file). `pact_campaign_io.require_trace_pair` applies it at Stage 0 (`campaign_fit_draw`), Stage 1 (`stage1_fit_draw`, which checks the stored tensor before casting) and Stage 4 (`served_arm`) whenever the spec names `fit_trace` and `gate_trace` (one without the other refuses). A stage binds each manifest to its pinned file for the tokens it reads: `fit_ids` at Stage 0/1, which may keep a standard-text `gate_ids`; at Stage 4 both, the fit tokens being the authenticated Stage 2 receipt's `fit_ids` evidence and the gate the spec's `gate_ids`. With the plan, both manifests must also name the campaign's own checkpoint (config, index and, when `source_files` is pinned, its weight shards) and its model directory's tokenizer, so Stage 4 reads that directory too and the on-policy gate pass must mount it. A plan can carry the optional key `tokenizer_sha256` (#6199), the `content_sha256` that `build_tokenizer_identity` gave for the model directory. Only a caller that omits the mount, so that the model path does not exist, uses the pin. Once the path exists, a dangling link or any read error refuses, and the pin must equal the directory's identity. `os.lstat` decides that the path does not exist; any other `OSError`, such as a `PermissionError` under a directory the process cannot search, refuses. A present key that is `null` or not 64 lowercase hex digits, or that differs from the directory or from the manifests, is refused. `build_campaign_plan` does not write this key, so a plan without it behaves as before. A Stage 4 pass that names the traces is therefore the on-policy gate pass, run on a Stage 2 receipt whose `gate_ids` is the on-policy file; the standard-text pass carries no trace keys. A spec with neither key follows the unchanged web-corpus path. Stage 4 selection still joins arms on one `gate_ids_sha256`: score the same arms and a second teacher on the on-policy `gate_ids`, then `on_policy_traces dual-report --pair DIR` (`dual_kl_report`) prints each arm's KL on both gates and their difference, so overfitting to calibration traces is measured. It requires a passing teacher and passing served arms on each gate, the on-policy gate to be the published held-out ids file and row count, and each arm name to carry one source model, assignment and served-weight digest on both. The source model identity comes from the pair's weight shards: `source_checkpoint_sha256` refuses a checkpoint record with no weight shard or with a shard digest that is not 64 lowercase hex digits (#6199). Scores on both gates need two Stage 2 receipts, because `stage4_scope` requires a Stage 4 pass to use its receipt's `gate_ids` and `receipt_trace_digests` requires it to name the receipt's trace digests: (1) a receipt whose request names no trace key and pins the standard-text `gate_ids`, then a teacher pass and one pass for each arm with `receipt` set to that receipt, the same `gate_ids` and no trace key; (2) a receipt whose request names `fit_trace` and `gate_trace` and pins the held-out `ids.safetensors` as `gate_ids`, then a second teacher pass and one pass for each arm with `receipt` set to that receipt and the same three pins; (3) `dual-report` with the two teacher records and the arm records of each gate. Each receipt has its own Stage 2 arms: the Stage 2 join requires each measured arm to record the trace digests of its request, and the protocol digest in the scope binds those arms. The teacher logits and the prices of an arm must have the scope digest of the receipt of that pass. No run has shown that a `pact` arm gets the same assignment under the two receipts; a uniform arm does not use a frontier. The block scorers `pact_v2_block.py` and `pact_exact_v2.py` read no tokens and are unchanged; the joint eval panel keeps refusing every `split_role` except `calibration`. The Qwen4-35B-A3B A/B against `v87` is not run.
 Body preparation authenticates the source config, index and shards. The exporter checks the complete mounted body and the dtype, shape and SHA-256 of each passthrough tensor. Stage 2 and Stage 4 use the safetensors loader and compare its full file inventory with the authenticated inventory. Native capture verifies the read-only checkpoint and row replica before loading the teacher. Prepared export bodies and served checkpoints have read-only file mounts. Stage 4 requires the plan that Stage 2 measured. It binds the teacher-logit index to the scope, runs the selected workload on its gate batch and context coordinates, and checks each rank's dispatch. Stage 5 checks every quantized role, including fixed frames, and every gate phase, rank and operator before accepting a flat control. Each served arm publishes a byte-exact copy of its manifest beside its measurement. Shipcard closure compares both checkpoint weight-content digests with the served arms. Static activation costs carry the scale input digest and the operative dense or routed group scale. Both serving stages read the physical scale tensors and apply the runtime group reduction. They verify those scales and every body shard before vLLM loads the model. Shared rows have read-only mounts at both the replica and checkpoint paths.
+
+**Completion mask (#6450).** A new trace also writes `completion_mask` (`bool [rows, seq_len]`) into `ids.safetensors`. `completion_mask[w, t]` is true when `input_ids[w, t]` is a sampled completion token. Each request's `prompt_ids` (system, user and tool text and the template's assistant header) are false, for every model, so logit `t` scores a completion target only when `completion_mask[w, t + 1]` is true. The manifest records `completion_mask_sha256` (row-major uint8 bytes), `completion_tokens` and `prompt_tokens`; `load_trace` requires the tensor and the three fields together or neither, so a trace without the mask still verifies. The file pins of `fit_ids` and `gate_ids` seal both tensors. Each stage entry (`require_trace_pair`, from `campaign_fit_draw`, `stage1_fit_draw`, `_stage4_gate` and `receipt_trace_digests`) binds the mask of the ids file it read to the manifest through `bind_ids`; a caller that passes ids alone makes `require_trace_pair` read the mask from the pinned file, so a stale, stripped or undeclared mask always refuses. A mask with completions only at column 0 has no target and refuses. The bank writes each tool schema in sorted key order, which is the order of `manifest.json`, so a template that serializes tools in input order renders the same tokens from either; the bank digests do not change. Stage 4 (`score_window`, `served_arm`, `streamed_teacher_arm`) scores only completion targets on a masked gate: `kl_mean` and `ppl` are token-weighted over completion targets, `kl_stderr` is the window-cluster standard error of that ratio mean (`weighted_kl_stderr`, equal to `stdev / sqrt(n)` for equal weights), `kl_per_sample` and `nll_per_sample` hold one value for each window with a completion target (`scored_window_count`), and `eval_window_count` stays the window count. Per-target KL roundoff is clamped at zero once, before the sums. The teacher window files keep every target. `arm.json` also records `eval_mask_scope`, the completion and prompt counts and the prompt diagnostics (`all_token_kl_mean`, `prompt_kl_mean`, `prompt_share_of_kl`, `all_token_ppl`); `served_validation.json` does not change. Selection recomputes the scope from the gate mask (`on_policy_verify.completion_scope`, which needs completion targets in two windows), requires each record, teacher included, to carry exactly that scope in JSON types (`window_weights`), refuses any completion metric on an unmasked gate and checks the token-weighted NLL and KL means, the standard error and the diagnostics of the teacher and every arm. `dual-report` derives the on-policy scope from the verified held-out mask of the pair, requires it of the teacher and every arm, refuses completion metrics on the text gate, and weights a masked arm by the gate's counts. Stage 1 prices B2 over completion targets when the `fit_ids` file has the mask (`sensitivity.json` `token_scope: completion` with `completion_tokens`); `token_scope: all` in the Stage 1 spec opts out. The head probes are zero at the other logits and normalized by the completion count. `measurement_protocol` includes `completion_tokens` for a completion scope, and the join derives the scope and the count from the draw's `fit_ids` file: shards and a join spec must agree on the scope, a masked draw's identity includes the scope and the count (an unmasked draw keeps its digest), and `stage1_inputs` keeps an explicit `token_scope` for incremental joins. A routed expert whose every route visit is at a position that no priced logit reads (`_causally_unscored`: in the top decoder layer an unpriced logit, below it a position after the last priced logit of its row, because causal attention carries it only to later logits) must receive an exact zero cotangent, its measured zero B2 with no sequence with gradient; any other expert, dense projection or embedding still needs a nonzero cotangent. The rule assumes that a priced later position reads every earlier one, so a sparse-attention model whose priced queries skip a scored-reachable expert refuses rather than misprices. A trace with no completion target is not published, and its manifest needs `completion_tokens` of at least 1. `kl_fisher.measure_teacher_noise_floor` is an opt-in diagnostic that no stage runs; it adds the RMS-scaled embedding noise of the `qwen4-v89-kl-bisect` probe.
 
 Stage 1 pins its teacher plan in each B2 file. It uses the producer's checkpoint donor names for activation scales.
 For a static A4 candidate, Stage 1 binds the registered vLLM quantizer before reading fit tokens. Each static B2 file records the operator build and the launcher's image content digest. Pricing requires 64 lowercase hexadecimal digits for that SHA-256 and checks the operator and dequantization kernel against the producer contract. All static shards must use the same binding. Only a candidate with a static activation contract uses the calibration maximum. Pricing and Stage 4 compare the dense or routed operative scales.
@@ -27010,8 +27611,8 @@ operator needs the full logical K, and the default operator of the plain rung,
 `fp8_per_token_dynamic`, scales over the rank-local K. For each body unit the
 plan checks the family world size, the loader axis, the shard geometry and the
 activation K. It checks the qualified cells for a selectable head only. Contract
-v89 has Qwen4 cells for TP1 only: each menu format has a TP1 cell and no TP2
-cell. Thus the config has no `lm_head` menu, the head stays at source precision,
+v89 has Qwen4 cells for TP1 only: each dense menu format has a TP1 cell on `593d0337` and no TP2
+cell, and the routed menu has no cell on that image. Thus the config has no `lm_head` menu, the head stays at source precision,
 and a later stage that requires cells refuses this plan until Tessera publishes
 TP2 cells. The config has no `fixed_resident_by_rank` pin:
 no producer writes the rank-local fixed bytes, and the GB10 phase of #5779 must
@@ -27155,7 +27756,19 @@ For each configured platform, every host's `HostEnvelope` must admit the largest
 The planner allows 120 GiB of shared memory per Spark and 12 GiB of discrete VRAM on Celestia.
 It estimates peak bytes per unit as `36 × rows × cols + 16 × cols²` from full source dimensions.
 It uses expert metadata, reverses tensor parallel splits or reads checkpoint headers for missing dense shapes.
+For a routed job, the planner divides 55% of the smallest usable discrete VRAM budget by the largest unit peak.
+It rounds down to at least one unit and records `moe_batch_cap`. The remaining budget covers the runtime and workspace.
 If no configured platform fits a job, planning stops before it writes any job files.
+
+**Stage 1 wire batches.** The encoder limits chunks to 16 units and applies any smaller `moe_batch_cap` to routed units.
+It budgets one sixth of free device memory, up to 4 GiB. The CPU and devices without memory data use 512 MiB.
+A single large unit runs alone. Packed experts share one source tensor until its last chunk finishes.
+Unpacked experts share one reader per module. The encoder groups equal shapes and keeps sibling projections together when both limits permit.
+It charges each weight separately. Siblings with the same verified Hessian share one metric and factor per plane and keep their own output weights.
+The reader decodes native weights on the CPU and hashes each logical projection or dense slice once before transfer.
+Each format gets a separate input identity with its served recipe and any slice scale.
+One I/O worker prepares the next routed chunk while the caller encodes the current chunk. A cap of one selects serial execution.
+The caller publishes rank sizes and catalog entries in plan order.
 
 The planner assigns jobs with only one eligible platform first. It then places the remaining jobs in order of decreasing estimated work.
 Work counts tensor elements per distinct weight recipe. Activation variants share a recipe. Sparse jobs count only the requested units and formats.
@@ -27221,13 +27834,19 @@ Contract v88 retains its 20 cells and v87's 12 cells on `sha256:a9f987fdbd3e4493
 These three images carry the mapper patch approved in Tessera #2425.
 The SHA-256 of `vllm/model_executor/models/qwen3_5.py` is `26bc836a98a0707cbefcebb90c93ef0d6f1ea31a3e1bcc262eeb64fe94fae3d6` on those three images.
 Contract v89 retains those cells and adds 16 Qwen4 cells for `192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:008bfe7b637722ea22255f2149c19755faee6a14bac58c1e2f9f9d9c1db8e61e`.
-The Qwen4 body and MTP draft construction censuses select this image, which contains Tessera 1.89.0 at `46de4f36c438`.
 These cells attest to eager, resident TP1 routes only. They supply no compiled routes or served KL results.
-The image-bound cells cover eager, resident TP1 decode and batch for the plan's BF16, FP8 T2, and E2M1 T2 candidates.
+At `fd7b0af2d198` contract v89 adds 8 cells for `192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:593d0337c08e3e02af8967725bef192ce3da29e97a4f62eaddb4ce9625d370bc` (Tessera `83b282dd4abb`), and the Qwen4 body and MTP draft construction censuses select it.
+They cover eager, resident TP1 BF16 dense (`256..3584`) and routed (`256..2048`) and E4M3 dense T1 and T2 (`256..2048` and `1088`).
+The plan's E2M1 T2 candidates and its routed E4M3 T2 candidate have no cell on this image, so they are serving gaps at this pin.
+Their `008bfe7b` cells stay in the contract, but that image no longer matches the construction census.
+The `008bfe7b` cells cover eager, resident TP1 decode and batch for the plan's BF16, FP8 T2, and E2M1 T2 candidates.
 The dense FP8 T2 menu includes R1024 as the uniform FP8 control and R1088 as a second candidate.
 `join-stage2` assembles their
 rank-local censuses and matched A/A trials into the commingling receipt.
 Boundary prices and `trace.json` key each physical boundary by its topology structural edge class (`<left.group_name>-><right.group_name>`, rejecting missing or `->`-containing `group_name`s), pooling repeated layer occurrences per rep weighted by physical occurrence count while refusing heterogeneous `(structure, role_rows, columns)` geometry under one `(rank, group_name)` and subtracting the full physical edge sequence (with multiplicity) from each arm's checkpoint residual; `assemble_prices` verifies the physical module order in `trace.json` against the protocol-sealed Stage 2 trials for every arm and rank and fails closed if `trace.json` edge classes disagree with the planned topology's `group_name`s (#5987).
+`assemble_prices` checks the Stage 2 world ranks (TP x EP storage owners) and their order against `protocol.parallelism`, also for a TP-only receipt that supplies it.
+It recomputes `synchronous_isolated` from the sealed rank trials (slowest rank per draw) and refuses a resigned price. For routed EP it also checks the `protocol.parallelism.arms` roster and each arm's `resident_by_rank` against the rank censuses.
+It slices tensors by `plan.tensor_parallel` only (`price_tp_degree` in `prismaquant/pact_campaign_prices.py`).
 Stage 2 join, pricing, and selection check the measured image against the plan's pinned image when present.
 They check image qualification for the plan's architectures even when the plan leaves the image open.
 Current pricing requires the Stage 2 plan even when the price spec omits the topology.
@@ -27252,7 +27871,27 @@ When the plan exceeds that budget, route and Hessian capture use the Stage 1 sou
 The source recorder hashes the checkpoint shards through the descriptors used by the resident loader; `AutoConfig` bootstrap and `RowEmbedding` lookups rely on `ST_RDONLY` container mounts and stat fences while #2010 remains open (`tessera_campaign.py` keeps its automatic-capture refusal intact).
 Without an external owner, `native_teacher` (covering `capture-routes`, resident reloads via `reload=True` without duplicate `source_digest_receipt.json`, and Stage 1 `streamed_teacher` across sweeps) likewise binds `config.json` and shard reads to a certified descriptor-bound `CaptureSourceAuthentication.recording(..., closed_roster=True)` owner pinned strictly to the verified campaign inventory (including the recorded absence of `model.safetensors.index.json`), builds the streaming skeleton from those authenticated config bytes (refusing `configuration_files`), binds Qwen4 `RowEmbedding` directly to open verified descriptors (replica generation + `content_sha256` via `open_replica_descriptors` with stream attestation when `shared_files` is present, or checkpoint-backed authenticated descriptors via `dup_authenticated_descriptor` when `shared_files` is empty) (#5926).
 The resident loader can prefetch two layers when the capture guard admits both source windows.
-`RowEmbedding` reads independent shards on the shared I/O pool and restores the original row order.
+`file_backed_tables` lists dotted embedding module names or globs (#6378).
+The planner and loaders use the first non-null declaration in the spec or plan, checkpoint config, `text_config`, then profile.
+They reject an empty list. Without a declaration, the loader keeps the PLE suffix and numeric shard order.
+`inspect_row_stores` reads the index and only the headers of shards that contain table tensors
+(`prismaquant/ngram_source.py:241`). Each header must cover the payload exactly once.
+Each selected table must match its index entries and the profile's part list.
+Discovery returns the ordered parts and source byte counts for each table.
+`open_row_embeddings` opens these tables without a model (`prismaquant/row_embedding.py:383`).
+It keeps the inspected descriptors or checks the authenticated descriptors against the inspected file signatures.
+It watches the source index and any config it read. Discovery and replica binding read no source shard payload.
+`bind_row_embeddings` replaces all matching model embeddings after it checks the complete set
+(`prismaquant/row_embedding.py:406`). It uses the profile's shard list when present.
+Otherwise, it accepts one weight or consecutive parts from `shard_0`.
+Both paths bind checkpoint or replica descriptors and watch the replica index and receipt for changes.
+`_DrawCache.lookup` locks the batch maps, counters and shared byte budget across tables
+(`prismaquant/row_embedding.py:259`). It releases the lock for row reads and checks the budget again before it saves a batch.
+Concurrent requests for the same draw share the first stored batch.
+`RowEmbedding` reads each distinct requested row from the bound descriptors on the shared I/O pool.
+It reads BF16, F16 and F32 weights directly. For F8_E4M3 weights it also reads the matching F8_E8M0 scale row.
+Each exponent scales 32 columns in FP32 before the output cast. The lookup then restores token order.
+The verifier checks the shape and dtype of both tensors. It binds declared replicas to whole source shard SHA-256 values and file generations.
 The stage checks the pinned row replica through the final layer. It checks every routed stack against the fit indices and weights.
 Stock replay checks the decoder boundary and records the native masks, positions and rotary embeddings.
 It accepts Qwen4, Qwen3, LFM2, Llama, DeepSeek V3, Kimi K2 and compatible DeepSeek V4 decoders without forward hooks.
@@ -27267,7 +27906,14 @@ It checks free disk space for all entries before it runs the layers.
 Qwen4 replay uses the eager expert row order only when the expert module selects eager.
 Grouped and batched experts supply rows from their native matrix operations.
 The stage adds float32 Gram matrices in fit window order.
-Gate and up projections share one Gram computation. Each entry stores the first `max_act_rows` input rows, which defaults to one.
+Packed gate and up projections share one Gram computation.
+Sibling roles `gate_proj/up_proj`, `w1/w3` and `q_proj/k_proj/v_proj` can share one resident Gram per parent and input width.
+Each visit must match the input tensor, version, values, visit and row counts, and the exact Gram, maximum and prefix bits.
+The guard checks extra storage for separate sums. Disk admission credits a clone only after a successful `FICLONE` probe on the destination.
+Each required clone must share the Gram bytes or capture fails.
+Row lookup uses each table's declared fanout or derives it from the head count, n-gram size and width.
+Host reads and device transfers include the scale bytes for each unique row.
+Each entry stores the first `max_act_rows` input rows, which defaults to one.
 A routed expert with no fit tokens has an empty input tensor, a zero Gram, and a count and maximum of zero.
 The manifest binds the experts with zero routes. The cache verifies their exact checkpoint names and shapes.
 It validates the whole safetensors layout on the descriptor used to check the shard digest.
@@ -27315,13 +27961,24 @@ the loop then keeps every visible key, so the selection is the visible mask, bit
 The campaign plan's `experts` field (`{implementation, sequence_batch}`, read by
 `pact_campaign_io.campaign_experts`) names the expert backend and the sequences per forward. Both are campaign
 properties: the grouped and eager expert forwards round differently, and a router GEMM over B sequences may round
-differently from one over one, so the routing traces, the Hessians and Stage 1 must share both (the route check
-compares the teacher with traces of its own backend and batch). On a CUDA device `native_teacher` binds each
+differently from one over one, so the routing traces, the Hessians and Stage 1 share both by default. Stage 1 also
+accepts an optional `draw.stage1.measurement.sequence_batch` override (an exact integer in
+`1..campaign_experts(plan)[1]`) without changing `plan_inputs` or invalidating Stage 0/wire nodes; it reuses the
+campaign's routing traces and keeps the exact `require_fit_routes` check on top-k IDs and recorded weights, so an
+override whose router GEMM rounds differently fails closed. `join_stage1` pins the effective batch across Stage 1 shards
+(omitting it from `stage1_draw_sha256`, `stage1_inputs`, and `sensitivity.json` when unset or equal to the plan default,
+and excluding replacement wire shards), and `cost_table` refuses mixed or invalid `sequence_batch` values across
+sensitivity records. On a CUDA device `native_teacher` binds each
 file-backed row lookup to the I/O engine pool, so routes, Hessians and Stage 1 read the shards of a lookup at the same
 time. `native_teacher` installs
 `prismaquant.grouped_experts` on every expert stack: the SiLU-gated block's forward and backward as grouped GEMMs in
 the eager loop's (expert, slot, token) row order, on CUDA through `prismaquant.kernels.triton_grouped` (tile tables on
 the device, no host synchronization; `torch.nn.functional.grouped_mm` copies its offsets to the host on sm121).
+An expert stack can declare a positive `swiglu_limit`. The gate has only an upper limit.
+The up projection has both limits. The derivative at each exact limit follows the installed PyTorch clamp rule.
+With `pre_down_routing_weight`, the stack multiplies the FP32 activation by the route weight before the down projection.
+The down tap then records the weighted input and receives the unscaled output gradient.
+Stacks without these options keep the original SiLU and post-projection routing order.
 A tapped grouped stack records one zero tap per projection over its sorted rows. `LayerMajor(batch=B)` runs B
 sequences through each layer call and splits each window back per sequence: a dense tap on its batch dimension or on
 its flattened token rows, a grouped expert tap by the sequence of each row's token. A batched sweep refuses eager
@@ -27347,6 +28004,18 @@ installed, because the decode reads the live source weight.
 The model's own forward supplies every decoder layer argument, so each layer call is the call of the full model.
 A layer that receives state other than its hidden input refuses: two recorder passes, which differ only in what each
 layer returns, must give every other layer argument bitwise equal, so no argument comes from an earlier layer.
+The hidden input can be one tensor or a nested tuple or frozen dataclass of tensors and optional fields (#6379).
+All tensors must have the same batch size. Stage 1 and output Fisher keep the first tensor in the primary plane.
+They store each new auxiliary tensor on the same scratch tiers. An unchanged view uses its producer's slot.
+Stage 1 uses separate head planes when the last layer collapses the residual streams.
+Route and Hessian capture pass the entire input to each layer and use the native tail for the head Gram.
+The memory guard charges the stream count, mix weights, compressed keys and selection state from the text configuration.
+
+Replay differentiates each floating input. A single backward adds the local gradient to each skip gradient from later layers.
+An overwritten key or an unused selection tensor can have no gradient. Each priced tap must have a gradient.
+For a grouped linear projection, Fisher keeps one diagonal entry per stored output row.
+Stage 1 sums the signed contributions from all groups before it squares the result for each probe.
+Stage 1 reuses auxiliary cotangent slots across layers. Tensor-only decoders with a fixed shape keep their two original planes.
 The forward sweep runs each layer once over every fit sequence and keeps only the layer inputs from the first scored layer on.
 The reverse sweep starts at the output head. It builds each probe's logit cotangent in closed form from the original
 row seeds, bit for bit the autograd gradient of `fisher_probe_scalar`, and starts the backward at the logits.
@@ -27389,7 +28058,9 @@ writable identity mount each, never into the payload, so placement changes no sh
 tier without a positive `max_bytes`, or whose path or resolved path overlaps `/mnt/shared`, the Tessera pins, the
 checkout or a read-only mount.
 A directory keeps 10 % of its file system free and holds at most its declared `max_bytes`; an `rdma` tier must declare
-it. Disk tiers use `ExactCotangentScratch`, which accepts a local disk, and for a tier declared `rdma: true` only an NFS
+it. Because `ExactCotangentScratch` preallocates each plane with `posix_fallocate` at open, later planes check live free
+space for the new plane alone and enforce `max_bytes` cumulatively across planes on that tier. Disk tiers use
+`ExactCotangentScratch`, which accepts a local disk, and for a tier declared `rdma: true` only an NFS
 mount with `proto=rdma`, such as a RAM disk exported by another host. Never declare a ZFS export as a scratch tier.
 A tier that its file system or store refuses falls through to the next one. When a file system refuses `O_DIRECT`,
 at open or on an aligned read or write, the store keeps its synced, page-dropping buffered path.
@@ -27414,8 +28085,15 @@ one sequence group of reads ahead of the compute that uses the previous group, t
 read, refuses a read past that window, frees a discarded slot only after its read has ended, and on close cancels the
 reads that never started and joins only the reads that are running.
 NVMe is a campaign scratch tier only; it is never a decode streaming tier.
-`companion_ple.py` is the opt-in companion PLE manifest: mode `none` (the default) writes nothing, so the universal
-release keeps `0 %` of the PLE quantized (BF16, `0 B` resident). `host_pinned_bf16` makes `package_campaign` write
+The catalog checks the TP and EP sizes against the campaign plan and the export fit (#6378).
+If the plan omits `expert_parallel`, the EP size is one. For larger EP sizes, each fit must specify the same `ep_size`.
+Each catalog budget uses the largest resident byte count on any rank. Replay checks each rank against its census.
+The launch command uses the recorded TP size and enables expert parallelism when the EP size exceeds one.
+These checks do not qualify a new serving route.
+Declared file-backed tables retain the source shard hashes, dtypes and payload bytes with `0 B` on the GPU.
+The package clones each shard or links a read-only local file. The default PLE remains BF16.
+`companion_ple.py` measures dtype changes against the source. The universal release permits `0 %` re-quantization.
+Mode `none` (the default) writes nothing. `host_pinned_bf16` makes `package_campaign` write
 `companion-ple.json` (`prismaquant.companion_ple.v1`) into the `catalog` revision when the stage spec sets
 `companion_ple_mode`. The upload plan records its size and SHA-256, and `verify_revision_trees` refuses the revision
 when the file differs from the plan or from the manifest that the catalog's host PLE component states.
@@ -27504,6 +28182,12 @@ CPU controls run in `tests/test_pact_v2_schedule_builder.py`.
 `workload_sha256` hashes the canonical JSON of the published workload.
 `workload_file_sha256` hashes the original file bytes and is null for an inline workload.
 Replay checks the frontier file digest and solves again from those inputs under the original caps and limits.
+`verify_frontier_v2` checks a complete frontier without a search: it reprices each recorded assignment under the
+original signed prices and caps, rebuilds the document and runs the witness checks. It does not prove that no better
+assignment exists. It applies the solver's input checks (integer scales, a full rank width for each cap, all prices)
+and requires the recorded counters within the recorded limits. A recorded `infeasible` status needs proof that
+the witness sample cannot give, so verification solves that case again and refuses unless the search is also
+infeasible.
 The caller can replay any published point by ID.
 
 `python -m prismaquant.pact_v2_cli --output frontier.json` runs the standalone PACT v2 solver.
@@ -27544,6 +28228,8 @@ It rejects duplicate JSON keys and non-finite numbers, including metric overflow
 
 `admit_served_pact_v2_proposal` checks independent SHA-256 pins for the proposal config, receipt, frontier, teacher logits, runtime contract, and exported wire.
 The pinned `prismaquant.pact_frontier.v2` must have `status="complete"` and the receipt's scope.
+A native frontier needs a SHA-256 `solver_binary_sha256`, `independent_python_verified=true` and a
+`replay_backend` of null (single-solve publication) or `"rust"` (a frontier published before #6440).
 Exactly one point must match `point_id` and bind the assignment and solver resident bytes. The frontier must bind the resident caps.
 Each rank must satisfy `live <= resident_cap_bytes` when a cap exists and `abs(live - solver) <= max_resident_delta_bytes`.
 If `resident_cap_bytes is None`, each rank must satisfy `live == solver`.
@@ -27551,11 +28237,12 @@ The function checks the schema and canonical JSON digest of any supplied `tesser
 
 `python -m prismaquant.pact_v2_promotion` requires `--proposal-config`, `--served-validation-receipt`, `--frontier`, and `--output`.
 It also requires `--proposal-config-sha256`, `--served-validation-receipt-sha256`, `--frontier-sha256`, `--expected-teacher-sha256`, `--expected-runtime-contract-sha256`, and `--expected-exported-wire-sha256`.
+PQX receipts additionally require `--schedule` and `--schedule-sha256` pointing to the pinned PQX schedule bound by the frontier and proposal (Tessera receipts refuse `--schedule`).
 `--max-resident-delta-bytes` defaults to zero. Optional `--tessera-hessian` and `--tessera-serving-scope` take JSON paths.
 Admission publishes the layer config atomically with `nofollow=True` and refuses to overwrite an existing output.
 It records `selection_status="validated"`, `research_only=False`, `certifies_placement=False`, and `certifies_p95=False` in `__prismaquant__`.
 It keeps the original proposal metadata as `proposal_provenance` and stores the receipt summary as `pact_v2_served_validation`.
-`pact_v2_served_validation_inputs` stores the original `proposal_json`, `receipt_json`, and `max_resident_delta_bytes`.
+`pact_v2_served_validation_inputs` stores the original `proposal_json`, `receipt_json`, and `max_resident_delta_bytes` (plus `schedule_json` on PQX admissions so replay re-verifies the schedule binding).
 
 `validated_pact_v2_receipt` reconstructs the admitted metadata from the embedded inputs and checks the assignment digest.
 `build_validated_frontier_row` requires `expected_receipt_sha256` and binds the row by `served_validation_receipt_sha256` and `assignment_sha256`.
@@ -28889,13 +29576,8 @@ sends the member menus as JSON on stdin. The reply is a JSON header line, then
 native-endian byte, cost and pick columns; the bridge checks every count,
 refusal and cost in it and maps the picks back to format names. The Rust fold
 uses the pair order, sort keys, float sums, tie rule and
-`_GROUP_FOLD_MAX_PAIRS` guard of the Python fold, so both return the same rows
-in the same order. Inputs outside its domain (bytes outside `i64`, costs that
-are not finite `float`s, non-ASCII formats, totals that overflow) run the
-Python fold, which gives its own result or exception. A configuration error,
-an invalid request or a malformed reply raises; there is no fallback. Unset,
-the Python fold runs; it stays the reference, and
-`tests/test_alloc_candidates_rs.py` compares the two engines on random and overflow menus.
+`_GROUP_FOLD_MAX_PAIRS` guard. A cost or byte overflow, an invalid menu or a bad reply stops the fold.
+`tests/test_alloc_candidates_rs.py` checks random menus against its reference and checks overflow refusals.
 The bounded-quality path (`compose_tuples`) does not use this fold. See the
 [parity and benchmark report](measurements/2026-12-02-pq-alloc-candidates-rs-benchmark.md).
 
@@ -30369,7 +31051,7 @@ pre-guard directories. Native decoded sources require a fresh directory.
 Source-aware producers bind the original checkpoint's safetensors, source
 metadata and effective load dtype. Ordinary sources use
 `prismaquant.source_model_binding.v1`; actual mapped block-scaled FP8 text
-sources use v2 with `prismaquant.native_fp8_source_decode.v1`.
+sources use v2 with `prismaquant.native_fp8_source_decode.v2`.
 The existing checkpoint identity owner uses mutation-sensitive stat reuse for
 this binding, even in dev mode; recorded-provenance callers keep their existing
 policy. The resident base sidecar owns the binding for dense and packed-only
@@ -30523,12 +31205,13 @@ fallback:
   consumer that resolves a format by name — candidates, the production-cache
   render, the KL validator — works unchanged, and nothing else in the pipeline
   imports the seam.
-  That is the intent, not yet the code: 17 core modules still import lane
-  modules or branch on Tessera names. `tests/test_tessera_core_boundary.py`
-  (PQ #1534) freezes those sites and the private lane helpers other modules
-  import. `tests/test_prismabuild_boundary.py` bans static and dynamic loads
-  of the retired execution package. `tests/test_prismabuild_ban.py` checks live
-  mechanism tokens and the current execution documentation. Frozen evidence
+  Core meets that intent apart from the five `TESSERA_*` settings literals in
+  `pipeline.py`. `tests/test_tessera_core_boundary.py` (PQ #1534) freezes
+  those sites and the private lane helpers other modules import. Since #6491
+  it also freezes private and Layer 2 imports of the external `tessera`
+  package (§8.11). `tests/test_prismabuild_ban.py` bans static and dynamic loads
+  of the retired execution package and checks live mechanism tokens and the
+  current execution documentation. Frozen evidence
   schemas remain readable offline through `recorded_cas_receipt`.
   `staged_lease` uses the immutable manifest resolver. `stage_a_produced_output`
   binds native launch declarations; `quality_prefill_flux` submits and collects
@@ -32254,7 +32937,7 @@ checkpoint is unchanged after collection. The fill and frozen publication
 replay refuse a scoped census with missing or different `checkpoint_identity`
 digests (#5807). The fill reads and hashes the shards through an open checkpoint
 snapshot. It refuses a symlink at the checkpoint root or a weight manifest
-that differs from the shard bytes. At the pinned Tessera commit `d5fab0808`,
+that differs from the shard bytes. At the pinned Tessera commit `fd7b0af2d`,
 `tools/tessera_route_census.py` emits `checkpoint_identity` after the
 checkpoint snapshot check from RobTand/tessera#2440.
 Open the shipcard before the census run so both snapshots include its weight
@@ -33483,17 +34166,15 @@ three shipcard results: every requested `compute_model_sha` scope in one walk,
 so `accepted_model_shas()` reads each file once instead of three times (the
 weight-manifest sidecar is parsed and hashed from that one read); the
 `build_weight_content_manifest` digests; and the read loop of
-`verify_safetensors_content_once` (`_read_safetensors_containers`). Containers
+`verify_safetensors_content_once`. Containers
 and files hash in parallel, on at most as many workers as the process's CPU
 affinity allows. `rust_engines.locate_engine` finds the engine; `PQ_SHIPCARD_RS`
 (the binary's absolute path) and `PQ_SHIPCARD_RS_SHA256` (its SHA-256) override it
 (`docs/design/runtime_flags.md` §6). `prismaquant/shipcard_rs.py`
-is the bridge; it imports only the standard library, `contract_checks` (the
-strict JSON reader), `digests` and `io_buffers`. Each public entry point calls
-`shipcard_rs.shipcard_engine()` before it looks at its own input. On every call that
+is the bridge. Each path operation calls `shipcard_rs.shipcard_engine()`. The bridge
 checks both variables, a lowercase 64-digit pin, an absolute normalized path
 with no surrounding whitespace or NUL reached with no symlink, a regular file
-this process may execute by its effective IDs, and a known
+this process may execute by its effective IDs, and an empty or unset
 `PQ_SHIPCARD_RS_MODE`, then rereads and rehashes the opened file. Only bytes
 that match the pin are used: they are kept in a sealed memfd
 (`io_buffers.SealedBuffer`, cached by that digest) and that descriptor is
@@ -33518,14 +34199,10 @@ duplicate, subprocess, a `SealedBuffer`, `sealed_executable`) and finds no
 descriptor left open and none closed twice; a `close()` retried after an
 interrupt closes once, and an interrupt raised inside `setdefault` after
 publishing leaves the cached engine open. An interrupt between two
-bytecodes of one line is not covered. The Python code stays the reference and
-the refusal owner. The engine either returns a result or declines, and a
-decline runs the reference, which returns or raises its own error. The engine
-declines every input it cannot prove it answers byte for byte: a symlink in
-the root path or anywhere in the tree, a special file, a non-UTF-8 name, a
-JSON value that Python reads and Rust cannot hold (lone surrogates, an integer
-longer than the caller's `sys.get_int_max_str_digits()`, deep nesting), and
-every input the reference refuses. It walks the root path component by
+bytecodes of one line is not covered. The engine must answer each path request.
+A decline or a non-UTF-8 path raises `ValueError`. The publisher still binds
+held directory descriptors and frozen snapshots in Python because the engine
+only takes paths. The engine walks the root path component by
 component with `O_NOFOLLOW`, declines a trailing slash, and at the end of
 every operation walks the path again and declines when it names another
 directory. It opens files only beneath the root with
@@ -33537,16 +34214,13 @@ nonfinite constants, the exact keys and types of each operation's result, a
 non-empty string reason on a decline, the exact manifest `schema` and
 `algorithm`) raise `RuntimeError`, never the
 `OSError` or `ValueError` a caller reads as a refusal, and never fall back in
-silence. `PQ_SHIPCARD_RS_MODE=compare` runs both and raises when their JSON
-differs; `PQ_SHIPCARD_RS_PROFILE=1` forwards the engine's phase timings to
+silence. `PQ_SHIPCARD_RS_PROFILE=1` forwards the engine's phase timings to
 stderr. The engine takes no arguments, refuses a digit limit that does not fit
 its word size, and exits non-zero when it cannot write and flush its whole
-reply. The reference opens each weight container with `O_NONBLOCK`, so a
-FIFO is refused instead of blocking. The slot replay registry, card writing
+reply. The slot replay registry, card writing
 and locking, `git_provenance` and the D34 receipt validators stay in Python:
 they are plugin dispatch or cheap dictionary logic, not hot paths. Tests:
-`tests/test_shipcard_rs.py`; its randomized differential suite and the
-crate's own checks need a built engine and run in Flux.
+`tests/test_shipcard_rs.py` checks pinned execution and randomized path results.
 [Measurements](measurements/2026-12-02-pq-shipcard-rs-benchmark.md)
 
 **`tools/measure_served_gold.py` — the served lane's gold tool.** Both DSv4
@@ -33805,14 +34479,53 @@ and dispatches through `_resolve`, which walks `detection_order()`; unmatched mo
 `DefaultProfile(architectures=archs)`. `tests/test_spec_match_profile.py` asserts that priority
 order still reproduces the list literal exactly.
 
-`detection_order()` folds in a second kind of candidate: a **`SpecMatchProfile`**
-(`model_profiles/spec_profile.py`) per `specs/<id>.json` whose `id` no registered Python
-profile claims, matched by its declarative `match` block. All eleven shipped specs are claimed
-by a Python profile, so today the live order contains none — landing the reader changed
-detection for exactly zero shipped models, which is the point (see §8.3 Tier A).
-`qwen4_exp` and `glm5_next` were registered on 2026-08-26; while their specs sat unclaimed,
-`detection_order()` folded in two `SpecMatchProfile`s and
-`tests/test_spec_match_profile.py::test_python_profile_wins_over_a_same_named_spec` was red.
+For each unclaimed spec with a `match` block, `detection_order()` adds a
+`SpecMatchProfile`. DeepSeek V4.1, DeepSeek V3 and Kimi K2 use this path.
+DeepSeek V4.1 has priority 165. The V4 profile at 170 excludes the V4.1
+architectures and model types. The two profiles use different tensor names.
+
+**PACT checkpoint capabilities (2026-12-14, #6379).** The V4.1 profile declares
+`embed`, `head`, 40 body layers in the reference config, and four residual streams.
+The three draft layers use a separate `mtp.` prefix. A separate draft requires
+a positive depth. An appended draft must start at the end of the body and have
+one layer. The profile expands `{layer}` in passthrough prefixes before it
+compares them with the start of a checkpoint key.
+
+`pact.supports_layer_replay` permits the native boundary checks. It does not
+grant a PACT measurement scope by itself. Llama and LFM2 keep the default
+profile. The teacher calls `prepare_teacher_model` before capture.
+`prompt_encoder` declares the module, functions, identity files and thinking
+settings. Profile detection does not execute the checkpoint module.
+
+`model_structure_metadata.checkpoint_capabilities` reads the embedding and
+head names, optional tensor prefixes, serving arguments and loader requirements
+without torch. The catalog index records `mtp_speculative_tokens` for selection.
+Old indexes default to one. The reader checks the count against the pinned
+serving config. V4.1 requests five tokens. These declarations do not qualify
+a serving lane, a draft decoder or a kernel.
+
+**V4.1 text prefill (#6379).** The verified auto mappings cover both the nested checkpoint and the staged text config.
+If either mapping fails, profile detection raises `DeadVendoredOverrideError` for both model types.
+`naming.checkpoint_to_live` maps `embed`, `layers`, `norm` and `head` to the Transformers tree.
+The recipe keeps the checkpoint names. The expert packer concatenates `w1` and `w3` in that order.
+It installs `w2` as the down projection. The router stays pinned.
+Text staging omits the image routing bias. The loader keeps routing biases, attention sinks,
+hyper-connection parameters and pooled compressor projections in FP32.
+The loader pairs linear weights with `.scale` and leaves both Engram planes available to `RowEmbedding`.
+
+Each block carries four streams, the next pre-mix and the shared attention state through its hidden output.
+The last FFN supplies the mix for the final collapse. Only source layers compute compressed keys or select indices.
+The candidate source selects blocks for later indexers. The grouped output projection reads K32 E4M3 inputs with power-of-two scales.
+The reference casts use a straight-through gradient for calibration.
+Replay verifies installed forward code against the source in registered packages. Registration alone does not admit a replay boundary.
+
+`reference_impl_files` lists unique relative checkpoint paths. The on-policy checkpoint digest covers these files.
+The mounted campaign checks the reference code against the trace pair. The PACT weight digest still covers only weight shards.
+The V4.1 list covers `model.py`, `kernel.py`, `convert.py`, `engram.py` and `generate.py` under `inference/`.
+The identity check reads the files without executing them.
+The PACT plan records their SHA-256 digests in `plan.reference_impl_files`. The streamed teacher binds these digests.
+The PACT plan keeps each checkpoint key under a profile `passthrough_prefixes` entry at source precision, as the
+exporter does. It counts optional parameters by the config-declared `optional_components`.
 
 **`concat_merges` — N→1 source concatenations.** A checkpoint may store one live parameter as
 several separate tensors that the modelling code concatenates on load (transformers'
@@ -33979,6 +34692,7 @@ glob)` tests:
 | key | form | why it exists |
 |---|---|---|
 | `model_type` | exact strings | the common case |
+| `model_type_exclude` | globs | Veto a conflicting model type before the architecture match. |
 | `architectures` | `fnmatch` globs (a bare class name is a valid exact glob) | exact Qwen3 dense/MoE entrypoints and Qwen3.5/3.6 family prefixes |
 | `architectures_exclude` | globs; any hit **vetoes** the whole match | `qwen3_5_dense`'s `not any("Moe" in arch)` |
 | `priority` (top level) | int, lower first | replaces the comment-encoded `_REGISTERED` order |
@@ -34845,7 +35559,591 @@ Both cache fills and the exporter use `native_render_codec.compute_nvfp4_joint_g
   `observation_status`) moved out of `tessera_calibration_cache` and
   `tessera_joint_eval_panel`, which re-export them.
 
+### 8.11 Tessera Layer 1 / PrismaQuant Layer 2 boundary
+
+Rob's AV1/MP3 rule (2026-12-17, #6491) divides the code in two layers:
+
+- **Tessera is Layer 1.** It holds the code that a reader or a GPU serving
+  kernel needs: the bitstream, the wire, pack, decode, the fused serving
+  kernels, resident pricing and the serving plan.
+- **PrismaQuant is Layer 2.** It holds the code that a reader cannot see,
+  because it only chooses which valid bytes to write: encoder search,
+  calibration, Hessians, optimization and PACT.
+
+New Layer 2 code goes in PrismaQuant and calls only the public Layer 1
+contract. `tests/test_tessera_core_boundary.py` holds the boundary with four
+shrink-only allowlists under `tests/boundary_allowlists/`. Rules 3 and 4 read
+`import`, `from ... import` (one entry for each name) and
+`import_module`/`__import__` calls with string constants, at any depth.
+
+| Rule | Scans | Finds | Allowlist | Lines |
+| --- | --- | --- | --- | ---: |
+| 1 | `CORE` | lane imports, `is_tessera_format_name`, `TESSERA_*` and `tessera.*.vN` literals | `tessera_core.txt` | 5 |
+| 2 | `prismaquant/` outside the lane | private names of `tessera_*` lane modules | `tessera_private.txt` | 10 |
+| 3 | all of `prismaquant/` | private names of the external `tessera` package (`_x`, not `__x__`) | `tessera_external_private.txt` | 2 |
+| 4 | all of `prismaquant/` | modules and names in a frozen Tessera module | `tessera_encoder_imports.txt` | 133 |
+
+Line counts are at #6491. Rule 4 pins three lists from the canonical Tessera
+inventory (schema `tessera.layer_boundary_inventory.v1`, RobTand/tessera#3217,
+Tessera base `a87b3900`) in the test: 22 Layer 2 modules (`layer2-import`), 8
+development modules (`dev-import`) and 9 mixed modules (`mixed-import`). A
+mixed module is Layer 1 code that also holds Layer 2 code. Every import of a
+mixed module is frozen, reader names included, because 6 of the 9 reach Layer
+2 or development code through their own imports. When Tessera splits a mixed
+module (RobTand/tessera#3218), its reader names move to a Layer 1 module and
+their lines leave the allowlist. A module that Tessera freezes later is one
+more name in the test.
+
+Rule 5 puts the PACT solvers `pact_exact_v2`, `pact_rco` and
+`pact_v2_schedule_builder` in `CORE`. All three have zero rule 1 findings, and
+rule 1 keeps it so (`pact_v2_schedule_builder` still calls `pact_v2_binder`,
+which is outside `CORE`).
+
+The gate scans `prismaquant/` only. `tools/pact_runtime_scales.py` imports one
+private Tessera name (`tessera.serving.nvfp4_moe_route._static_input_global`)
+and this gate does not scan it.
+
 ## 9. Serving lanes
+
+**PQX lane (#6494).** `prismaquant/lane_specs/pqx.json:1` declares PQX safetensors 1.0.
+One release can hold UTQ1 trellis, native FP8 E4M3 and BF16 leaves.
+`prismaquant/pqx_compile.py:1252` writes it, and the `vllm-pqx` plugin serves it with
+the `pqx_ext` kernels (`quant_method: "pqx"`). The `EXL3_*` names are the legacy
+trellis formats of the lane, `mul1` and RTQ1. They are comparison controls.
+The profile vocabulary includes `pqx`, but no model profile declares the lane and
+`run-pipeline.sh` has no PQX arm. Thus `format_only` is true, the derived export
+roster is empty and no PQX uniform control schema is active in a ship record.
+The three export paths below are unchanged.
+
+**The `pqx` names have no alias (2026-12-22).** The lane ID `pqx`, the pool schema
+`prismaquant.pqx_cache.v2`, the byte scope `pqx_safetensors_v1_payload_bytes` and the
+`CacheKey` field `encoder_version` replace the `exl3` names. A container stage refuses a
+plan with the old lane ID, the binder refuses an old schedule and a reader refuses an old
+pool. Make them again, or read them with the revision that wrote them. The wire of a
+release does not change.
+
+`prismaquant/pqx_spec.py:1` prices each padded linear, token embedding and
+PLE ring. The validator checks parsed physical headers, the model index and
+each four-byte marker. A PLE sidecar requires an index even for one model shard.
+`prismaquant/pqx_compile.py:1` reads the shard files. A malformed checkpoint fails both profiles.
+The strict profile requires integer DSV4 attention rates and one rate per
+MoE layer and projection. Gate and up share a rate. Down is independent.
+Extended checkpoints must declare all required extensions in `must_understand`.
+Compute hints are advisory. Stage 0 accepts strict TP1 menus of the legacy formats.
+Use dense and routed_moe menus and an optional separate lm_head menu.
+Each routed stack keeps one capture block. The price binder separates down from gate and up.
+The plan counts unselected source tensors at their stored size. It grants no runtime admission.
+
+PR 2 adds the legacy encoder and the pool. `prismaquant/exl3_encode.py:1` calls the
+unmodified exllamav3 1.7.4 quantizer with `NO_SWAP` set on unified memory. It
+clones each Hessian and builds new quantizer arguments for each linear. It
+checks the returned marker, layout and FP16 scales, and it refuses BF16 scales
+in the strict profile. Upstream `refit_scales` does not weight `su`. We do not
+fork exllamav3. `prismaquant/pqx_cache.py:1` publishes one safetensors file
+for each linear and rate, without replacement. A lookup without a digest pin
+reads only the header, which binds the cache key. When the fit draw is completion-scoped, `OutputFisher` samples and normalizes
+only completion targets (its provenance records `token_scope`), and
+`capture_hessians` masks terminal input Grams (`lm_head` and, when a verified
+decoder replay boundary is available, dense/shared-expert MLP projections on the
+final decoder layer; when replay is unavailable, only `lm_head` is masked). It
+records `terminal_input_gram_token_scope: "completion"` and the exact sorted
+`terminal_input_gram_units` list in `census.json`, while leaving inner
+KV-carrying layers unmasked. `token_weighted_gram` and `damped_gradient_gram`
+provide FP64 gradient-weighted and trace-matched blended input Grams for deeper
+layers (failing closed if `uniform_gram` has zero trace with `blend > 0`).
+
+PR 3 lets Stage 1 read a pinned PQX pool. It checks the cache key and
+padded dimensions before it decodes the weight in the teacher dtype.
+Unrouted experts need only a header check. The existing B2 projections use
+the same full or completion-only draw. Each dense linear has its own menu.
+Within each MoE layer, all experts share one rate for gate and up and a
+separate rate for down. The binder checks each payload and rank against the
+declared geometry. Only the disk price includes the four-byte marker.
+`--pact-lane pqx` sends these prices to `pact-solve-rs` without a commingling
+receipt. A capacity-only schedule makes no latency claim. Container specs
+with `pact_lane="pqx"` omit Tessera mounts. The default still requires the
+pinned read-only mount.
+
+PR 4 compiles a pool of legacy entries into a release. `prismaquant/pqx_compile.py:1023` runs the
+exllamav3 1.7.4 `compile_model` with `model_stc=True` over a
+`VariantSafetensorsCollection` that serves each allocated linear from the pool.
+That mode skips the upstream dropped-tensor guard, so the compiler compares the
+emitted tensors with the source and pool inventory and refuses any missing,
+extra or duplicate key. A separate `lm_head` sets `tie_word_embeddings` false
+at the root and in `text_config`. The untie byte delta goes only in the compile
+receipt. The release writes each shard again with its data at a 4096 B
+boundary and the tensors in four tiers of descending alignment. One `pq-io-rs`
+`write_concat` pass writes and hashes each shard. `config.json` and
+`quantization_config.json` are rebuilt from the emitted headers, without
+`original_quantization_config`. The validator then tags the release
+`exllamav3-1.7-strict` or `extended`, and a rename publishes it with
+`SHA256SUMS`. A container spec with `pact_lane="pqx"` sets `PACT_LANE`, and a
+container stage refuses a plan from the other lane. The default decode and
+compile backends refuse an installed `exllamav3.version` that differs from the
+pool key. `tools/flux/exl3/Containerfile.spark` and
+`tools/flux/exl3/Containerfile.celestia` install a hash-checked exllamav3 wheel
+on a base image pinned by digest.
+
+PR 4b adds `CacheKey.precision` to the v2 cache key and file name in
+`prismaquant/pqx_pool.py:1`. Readers check pools in descending bandwidth order
+and verify RDMA mount IDs with `prismaquant/mount_facts.py:1`.
+`prismaquant/pqx_cache.py:1` streams writes and prefetches reads through the I/O engine.
+Writers in one process share cumulative limits per pool. An `flock` on one of 256 permanent
+`.publish-XX.lock` files in each pool lets one writer at a time publish a path, in all
+processes and hosts that share a pool. A writer waits for a lock only while it holds none, so
+hosts can name the pools differently. Each writer reads every other entry of its key and compares the
+planes with its own in the same scan that removes a duplicate, so it never accepts planes
+that it did not read, also when the hosts do not share locks.
+Stage 1, compilation and evaluation can find each linear on a different drive.
+
+PR 5 adds Stage 4 of the legacy strict profile in `prismaquant/exl3_eval.py:1`. `exl3_eval` scores a verified
+checkpoint or a zero-copy pool overlay with `VariantSafetensorsCollection`.
+It records FP64 forward KL and live CUDA storage in `exl3.serve_evidence.v1`.
+It counts shared buffers before `g_tensor_cache.drop_all` and requires a 0 B
+difference from the allocation delta. The eight dense buffers use
+`134H + 260M + 4Q` bytes for distinct hidden, intermediate and query widths.
+`size_gate` caps body bytes, `uniform_control` checks a fixed-rate baseline,
+and `validate_shipcard` replays only compiled evidence for `gold.kl`.
+
+PR 6 adds experimental post-pack QAD in `prismaquant/pqx_qad.py:1` without
+Tessera or exllamav3 imports. `TrellisScaleAdapter` fits positive ratios for
+the signed scales of a UTQ1 or legacy leaf, and `ieee_matmul_ctx` sets IEEE precision
+for reconstruction. `peak_balance` and `balance_and_cast_scales` balance active
+channels in FP64 before the F16 cast. `resolve_norm_consumers` and
+`fold_rmsnorm_scales` apply the RMSNorm fold across all declared inputs.
+`inspect_trellis_header` checks leaf layouts, and `rewrite_trellis_scales_safetensors`
+stages paired scales and explicit RMSNorm updates while preserving header,
+padding tail, `.trellis`, `.ext.trellis` and `.mul1` bytes. The writer keeps
+BF16 scales read-only and rejects `bf16_escalation` and diagnostic clamps.
+
+PR 7 lets extended schedules declare `per_expert_mixed_k` and
+`split_gate_up_k` independently. `prismaquant/pact_v2_binder.py:236` keeps
+gate and up together unless the schedule declares the split. A bucket limit
+on mixed rates requires one block per MoE layer. The 11 rates stay the same.
+`prismaquant/pqx_compile.py:679` writes `.ext.trellis` for every expert in
+each mixed projection, including expert zero. The pool keeps its original keys.
+`prismaquant/pqx_spec.py:1` checks both expert naming schemes, integer masks,
+half-bit flags and the inverse scales for 128 by 128 FP8 blocks.
+
+PR 8 adds 4.5, 5.5 and 6.5 bits per weight to the extended profile.
+`prismaquant/pqx_spec.py:424` requires `exl3_ext` for these rates, custom
+period-16 masks, custom rotations and BF16 scales. The descriptor binds the
+mask, rotation and scale type to the cache key and the release. The encoder
+checks backend support before it factors the Hessian (`prismaquant/exl3_encode.py:200`).
+PACT prices `EXL3_EXT` separately from `EXL3_MUL1` (`prismaquant/pact_v2_binder.py:275`).
+A release of `compile_checkpoint` keeps the legacy `exl3` method and `mul1` codebook in
+both profiles.
+
+PR 8b adds two options to `compile_checkpoint` (`prismaquant/pqx_compile.py:705`).
+Only the `extended` profile accepts `sidecar_compression="gzip"` or `"zstd"`
+and `compact_leaves=True`. The options work independently. Compact sidecars
+use `leaf_defaults` and `leaf_overrides`. The validator derives omitted
+`stored_tensors` from shard headers. The reader accepts one sidecar and limits
+decoded metadata to 256 MiB (`prismaquant/pqx_spec.py:132`). The defaults
+remain `"none"` and `False`. The `exllamav3-1.7-strict` profile requires
+uncompressed `tensor_storage` with explicit `stored_tensors` for each leaf.
+`config.json` and the index stay uncompressed. The `quantization_config` field
+in `config.json` contains only the summary. Hessian reuse requires the same input
+rotation (`prismaquant/exl3_encode.py:98`). Strict wire lookups require a `mul1`
+cache key (`prismaquant/pact_campaign_wire.py:1216`).
+
+PR 8c rejects every extended format in strict Stage 0 menus, including
+integer rates (`prismaquant/pact_campaign_plan.py:811`).
+`build_physical_owner_map` binds recipes to source leaves and requires one
+owner per packed expert slice (`prismaquant/pqx_compile.py:245`).
+The compiler can omit declared groups in text mode or replace raw ring
+embedding tensors with one pinned sidecar outside the model index.
+It rejects dual ownership and records each requested change in the receipt.
+By default, the compiler checks each output tensor against its source or pool
+SHA-256 before publication, even after a rename (`prismaquant/pqx_compile.py:1009`).
+Digest pins require this check. File and tensor hashes share one pass in
+blocks of at most 4 MiB (`prismaquant/pqx_pool.py:242`).
+
+PR 8d extends `component_selection` (`prismaquant/pqx_compile.py:535`) so text
+mode can delete nested dotted `config_keys` inside `text_config` and other dicts
+(still forbidding deletion of protected core keys or `text_config` itself) and
+apply opt-in `config_overrides` (recording non-empty overrides in the receipt).
+Both deep-copy edited branches without mutating the source mapping, reject
+missing or non-dict parents, and reject overlapping or conflicting paths.
+
+**UTQ1 codec and the PQX menu (opt-in, not default).** `prismaquant/utq_spec.py:1`
+defines the rotation-free `utq1` trellis codec of the PQX 1.0 wire. Its 14 rates
+are 1 to 8 bits per weight in half steps, including 6.5 (104 words per tile),
+without 7.5. The rates 1 and 1.5 open byte budgets below the 2 bit size. At a
+looser budget the solver can still pick them for a unit with a small B2 cost,
+such as a cold routed expert; the optimal predicted loss is never higher.
+The PACT names are `UTQ1_KA{ka}_M{mask}`. The family `UTQ1` is
+separate from `EXL3_*`, and `is_exl3_format_name` stays false for it. A leaf
+stores `L.ext.trellis` I16 `[K/16, N/16, T]`, the `L.utq1` marker `0x31515455`,
+and `L.su [K]` and `L.sv [N]` scales. Wire bytes are `K*N*k2/16 + 2*(K+N) + 4`.
+Each physical TP shard needs `K % 16 == 0` and `N % 16 == 0`, else
+`validate_pqx_assignment` refuses the cell with `utq1_unaligned_shard`. The
+reference render evaluates `RN32(RN32(C*su)*sv)` from the cubic book, and a
+SHA-256 pin checks the codewords. The hook module of the lane and of its `utq1`
+family is `prismaquant/utq_lane.py:1`; the legacy `exl3` family names
+`prismaquant/exl3_lane.py:1`. One PQX dispatch, `pqx_format`, covers UTQ1 and
+the native leaves `BF16`, `FP8_E4M3` and `FP8_E4M3_BLOCK` (the lane has no FP4 or MX
+format, and the pinned runtime refuses one at load) in the plan (`_pqx_format_entry`), the wire reader (`scored_wires`,
+`native_renders`), the activation contracts (`stage1_quantizers`), and the price.
+Each native leaf renders and encodes through `prismaquant/pqx_native_encode.py:1`
+so Stage 1 scoring matches Stage 3 wire bytes bit-for-bit, and has no Stage 1
+producer file. A mixed UTQ1 and native menu plans, renders and scores with every
+Tessera import blocked (`tests/test_pqx_native_menu.py`). The capture module has no
+module-level Tessera import, but the capture run still publishes a Tessera fit
+reference, so Stage 0 needs Tessera. The product direction is UTQ1 plus native
+leaves. Legacy `EXL3_*` (mul1, and `rtq1` in a `pqx-1.0` release) is a temporary
+comparison control for explicit qualification runs only.
+
+**Stage 1 B2 precision and per-sequence rows (UTQ step 3).** `_tiled_scores`
+subtracts in FP32 only for an FP32 render (both trellis families) and keeps the
+source-dtype subtraction for every other render
+(`prismaquant/pact_campaign_probe.py:266`). The sensitivity document names its
+weight-delta contract (`SOURCE_DTYPE_DELTA` or `FP32_DELTA`, per format), and
+prices and the job join check it per format: shards may price different
+formats (a head menu and a body menu), and a format they share has one
+contract (`require_one_weight_delta`). `measure_b2(..., sequence_rows=B2Rows(S, P))`
+(`prismaquant/pact_b2_rows.py:1`) keeps, from the same draw, the per-sequence
+`b2_seq`, the signed probe projections `z` with their probe axis, and the B2
+gradient in the output scales of each weight-only owner. It needs every global
+window, and it writes explicit zero rows for each verified absence.
+
+**Stage 1b fold and measured selection (UTQ step 4).** `project_scales`
+(`prismaquant/pact_scale_projection.py:1`) projects `dW` of a scale-bearing
+render onto the scale tangent under the Kronecker metric of the undamped input
+Gram and the output Fisher diagonal: an FP64 Schur-Cholesky solve with one gauge
+for each connected component, zero-curvature rows and columns removed, and a
+null metric returned unchanged. Default IEEE-FP32 GEMMs automatically retry
+once with exact FP64 GEMMs (`diagnostics["fp64_retry"] = True`) if FP32
+rounding still breaks Schur or alternating Cholesky positive-definiteness after
+dtype jitter, or produces nonfinite curvature or fold outputs, failing closed
+if exact FP64 also fails. Scale changes are clipped
+to `[0.8, 1.25]`.
+With `encoder_capture` and `encoder_ids` in its spec, Stage 1 runs the fold
+(`prismaquant/pact_stage1b.py:1`) through its own entry point,
+`python -m prismaquant.pact_stage1b_run SPEC OUTPUT`, which passes the folders
+to `pact_campaign_probe.stage1`; plain `stage1` refuses such a spec. `EncoderMetric` reads `H` and `h` from the
+capture of the encoder draw, requires `hout_diags` in that capture, binds its
+Fisher digest and token scope to the capture identity and to the B2 token
+scope, and refuses an encoder draw that shares a token row with the B2 draw.
+`stage1_wires` checks only the physical trellis records of the PQX lane against
+the pool; a native leaf has no producer record. `stage1_space` charges a native
+leaf's stock-quantizer work and, for a fold group, the live FP64 `K x K` and
+`N x K` projection temporaries during decode (`fold_workspace_bytes`). `Folder` balances the
+folded scales by the PQX 6.3 rule, publishes the same trellis bytes as a second
+pool entry (`CacheKey.scale_fit = kl_kfac_<sigma>`), reads it back, and refuses
+an entry that is not this solve. The alias `<format>#kl_kfac_<sigma>` renders the
+read-back entry, so one `measure_b2` call scores both renders on the same
+windows and probes. `select` prices the lower measured B2 (a tie keeps the
+encoder render) and records `render`, the winning `cache_key` and
+`wire_sha256`, both measured values, the prediction, `codec_health` and the
+draw digests. The signed rows of both renders go to `b2_rows.safetensors`.
+`allocation_from_prices` carries the winning key to the export. A null metric
+or a legacy scale-dtype escalation writes no fold. Early stopping and an
+embedding menu are refused in a fold run. An encoder entry must carry the token
+digest of the encoder draw as its `cal_id`. A fold-winning row is priced by
+`assemble_pqx_prices` and exported with its fold key. Open: no complete
+PQX-lane Stage 1 fixture runs this branch (the components are tested in the
+order `_stage1` calls them), and no test joins a Stage 1b shard;
+`heldout_recovery` has no production caller, because it needs the scale rows
+`V` of every window and Stage 1 keeps only `z`; `encode_pool` needs the real
+`pqx_ext` wheel and the legacy mul1/RTQ1 fold needs an EXL3 decoder, which the
+silicon end-to-end run exercises. The PQX contract tests
+(`tests/test_pqx_vllm_pqx_contract.py`, `tests/test_pact_utq_solve.py`)
+import `vllm_pqx`. It becomes a declared input when its merge commit is pinned
+like `tessera-quant`: an archive URL with a SHA-256 hash in
+`tools/bazel/requirements.py`, `"vllm_pqx": ["vllm-pqx"]` in
+`tools/bazel/pip_modules.json`, installed with `--no-deps`.
+
+**Fused exact-A16 prefill tiles and per-leaf activation formats of UTQ1 leaves.**
+On `pqx_ext._utq`, exact mode-H16 A16 prefill uses fused trellis-decoding tiles
+(`utq_tile_x`, `utq_tile_s`, `utq_tile_m`, `utq_tile_l` in `csrc/utq/utq_tile.cuh`,
+replacing the removed legacy `utq_mma_tiled_c1`/`utq_mma_tiled_c2` kernels) across all
+14 UTQ1 rates (`k2 in {2..14, 16}`, `1.0–8.0 bpw`) and 9 native targets
+(`sm_80, sm_86, sm_89, sm_90, sm_120, sm_121a`, `gfx1201, gfx1151, gfx1100`), handing
+off to dequant-once dense GEMM / hipBLASLt above `tile_last_m`.
+The PQX lane carries zero `NVFP4`/`MXFP4` weight containers and zero `MXFP8` weights
+or activations (supported weights: 14-rate `UTQ1`, native `FP8 E4M3`, and `BF16`
+passthrough).
+
+For research per-leaf prefill activations (opt-in, not default),
+`prismaquant/pact_activation_modes.py` allocates one activation format per
+UTQ1 leaf: `bf16` (A16), `fp8_e4m3`, `int8`, `nvfp4` (sm_121a runtime activation
+mode only, 1×16 UE4M3 scale — never a weight container) or `iu4` (gfx1201).
+The trellis bytes do not change, so a format costs loss and saves prefill time,
+and it adds no wire or resident byte. A serving unit is a stacked module whose
+A16 leaves execute via the fused exact-A16 tiles (with whole-plan split-K parity
+and zero output drift) while low-bit leaves (`M > 256`) execute via
+`csrc/utq/utq_act.cuh`. Its options are format tuples at their measured latency,
+so the price of a format switch between siblings is measured and not modelled.
+`allocate` finds the exact optimum (`exact_mckp.solve_exact_mckp`, with
+nanoseconds as the budget). `allocate_joint` also chooses the weight rate
+(`allocator_solver.solve_runtime_frontier`); all times are integer ns.
+`fit_leaf_costs` shrinks probe values toward the measured KL of whole
+allocations (empirical Gaussian prior, closed form, negative means become 0).
+The command `python -m prismaquant.pact_activation_modes` writes the formats
+into the checkpoint metadata (supporting both expanded `tensor_storage` and
+compact/Zstd-compressed `compile_pqx_release` checkpoints while refreshing
+`SHA256SUMS`): `activation_format` per leaf and the versioned capability token
+`per_leaf_activation_precision_v2` in `must_understand` (pinned in
+`vllm_pqx.runtime_contract.UTQ1_RUNTIME_CONTRACT["activation_precision"]`, so
+older readers fail closed rather than silently promoting to A16). The
+assignment must name every UTQ1 leaf, and older declarations are removed.
+The token covers UTQ1 leaves only: it does not change a native FP8 leaf of the
+same checkpoint. A native FP8 leaf has no activation field, so `vllm-pqx` runs a
+dense one, other than an output head, at the precision that PrismaQuant prices: channel `FP8_E4M3` can use A8
+prefill, and `FP8_E4M3_BLOCK` is A16 (the contract publishes both as
+`undeclared_dense_prefill_min_activation_bits`). Stock vLLM runs block FP8 at A8,
+so `vllm-pqx` refuses that route at bind. An output head and a routed expert stay A16 in
+each format, and Stage 1 scores PQX output heads and routed experts at A16
+(`stage1_a16_only_members` in `prismaquant/pact_campaign_probe.py`): `vllm-pqx` refuses a low-bit declaration
+there and any unknown format, and it reports the format that each leaf executes at a given
+number of rows via `utq1_activation_census`. Both `utq_spec.validate_pqx_1_0`
+and `vllm_pqx.spec.load_and_validate_checkpoint` validate the emitted research
+checkpoints. No pipeline stage, default or gate uses this module. Tests:
+`tests/test_pact_activation_modes.py`, `tests/test_pqx_vllm_pqx_contract.py`.
+
+**Stage 1a UTQ1 encoder (UTQ step 5).** `prismaquant/utq_encode_fast.py:1` is
+the only UTQ1 encoder. `encode_utq_batch` is its one loop: Linears of one shape
+in lockstep, in chunks of output columns, over the `pqx_ext.encode` search and
+packer. A dense Linear is a batch of one. `encode_utq_lm_head` streams the head
+through the same loop with at most half feedback. The result does not depend on
+the batch or on the chunk width, and the refit and the loss use the decoded wire.
+There is one recipe and no arm selection. `factor_gram` binds the
+`nk_schedule` pair `(beta, sigma_reg)` (dense `beta=0.75`, routed experts
+`beta=0.5`), the damped Gram, the block order and the `exact_omega` search
+weights (`||row_i((I + beta (L - I))^{-1} C)||_2^2`); one factor serves all rates
+and all Linears that share the input. A cold expert gives its `nearmiss_gram` as
+`prior`, which `shrink_cold_expert_gram` blends in. The output Fisher is floored
+at `1e-2` times its positive median and damped by 0.1. Two full-Gram
+least-squares passes refit the scales. `encode_utq_gated_ffn` encodes a dense
+gated FFN after the zero-byte `ffn_anticluster_permutation` of its hidden units.
+Open: no campaign stage applies that permutation or captures near-miss Grams.
+
+`row_collapse_guard` is the one owner of the collapse limits. The encoder applies
+it to its stored render, and Stage 1 (`pqx_wires`) to each UTQ1 encoder and fold
+render. A verdict with reasons keeps the cell out of the allocation:
+`assemble_pqx_prices` drops it and records it in `row_collapse_escapes`, so the
+unit takes another rate, native FP8 or BF16; `allocation_from_prices` refuses it
+at export. A price row without a verdict is refused. At 1 and 1.5 bits the guard
+subtracts the Gaussian rate-distortion bound `4^-rate` from the squared matrix
+error before the comparison, because the best possible error reaches the limits.
+
+`encode_pool` refuses a B2 fit row that is also an encoder row and binds each
+unit's resolved schedule and price, and the SHA-256 of its Gram, sample count and
+output Fisher, into `CacheKey` (`als2_b{beta}_fisher_floor0.01_{sha256}`; `p1`
+replaces the floor for a unit without a Fisher). `cal_id` is the digest of the
+encoder rows alone, so it does not change with the token scope of the capture.
+`PqxCache` compares the planes when a publish finds an entry of the same key and
+refuses other planes; it does not hash them.
+It returns entries in memory: no campaign stage runs it or publishes its entries
+yet, so UTQ1 encoder entries come from an external producer. `CacheKey`
+(`prismaquant/pqx_pool.py:1`) accepts `quant_format="utq1"`. CPU tests use a
+backend that enforces the ABI checks of the C++ entry points;
+`tests/verify_m3_parity.py` runs the real one on a GPU. The CUDA encoder exists
+for `sm_120` and `sm_121a` only.
+
+**Stage 2 PQX prices (UTQ step 6).** `assemble_pqx_prices` is the PQX lane. It
+prices each row by measured `b2`. `validate_pqx_assignment` prices resident
+bytes from the pinned `vllm-pqx` runtime contract (`prismaquant/pqx_runtime.py:1`: commit
+`2b51189da384bfa333e0b1b103dd45757a09ecad`, contract SHA-256
+`f8e1a60c4005bf621b9838d0c2903019bc85fccf4ce270b2474e2cf29f02fb7f`), including the legacy rescale buffers and
+markers of linear modules and the UTQ1 MoE tables. A routed expert of a layer
+with an UTQ1 expert holds every plane, legacy planes included, in 256 B slab
+slots inside one exact slab per MoE layer (0 B base slack, no 128 MiB chunk
+cap); a routed expert has no marker and no rescale buffer.
+`census`, `device_memory_census`, `require_reserved_delta`, and `require_census`
+read live resident bytes through the runtime ops and enforce CUDA/HIP allocator
+`reserved_bytes - allocated_bytes` fragmentation ceilings in the same accounting
+scope (`allocated_bytes >= live_resident_bytes`). A spec `fused_groups` entry makes a stacked
+group one E-tuple block in its declared order
+(`prismaquant/pact_campaign_mixed.py:1`). Only a codec set that the runtime
+admits as a stacked launch enters the block, and its `psi_ms` binds the site,
+workload, silicon and image of its timing.
+
+**Stage 3 `pqx-1.0` emission (UTQ step 7).** `compile_pqx_release`
+(`prismaquant/pqx_compile.py:1252`) writes a `pqx-1.0` release from `pqx_leaf`
+records with a complete owner map, an allowlisted descriptor per leaf, and pins
+checked before the write and again on the written spans. `scan_provenance`
+refuses private keys, paths, addresses and caller deny strings in every written
+document before the atomic rename. The `vllm-pqx` reader accepts the release in
+`tests/test_pqx_vllm_pqx_contract.py`, including the `.json.zst` sidecar.
+`compile_pqx_checkpoint` binds each selected trellis entry to its own owner, its
+format and the selected file digest before reading it, and encodes native leaves
+(`BF16`, `FP8_E4M3`, `FP8_E4M3_BLOCK`)
+deterministically through `prismaquant/pqx_native_encode.py:1` across standalone
+Linear, stacked QKV/gate_up, and FusedMoE experts. `validate_pqx_assignment` admits all-native and heterogeneous `UTQ1` + native
+8-bit + `BF16` MoE layers (requiring `native_fp8_fp4` for non-BF16 native
+experts, `per_expert_mixed_k` when trellis experts differ in bit-width, exact TP
+shard divisibility for native 8-bit leaves, and `include_moe_tables=True` /
+`pqx_moe_cohort_overhead` for exact 0-byte Bucket A `Utq1MoePlan` + Bucket B
+`NativeFpMoePlan` resident reconciliation; the binder and the promotion gate
+share this byte check). A shard
+never splits a leaf, so Stage 4 reads each leaf from one file.
+
+**Stage 4 SVH-QAD and promotion (UTQ step 8).** The QAD leaf inventory
+(`prismaquant/pqx_qad.py:1`) dispatches on the `.utq1` marker before any mul1
+rule. Fitting is SV-only by default; joint input and output scale fitting needs
+explicit balances. Scale rewrites keep the dtype of each leaf.
+`fit_selected_and_uniform_arms` fits the selected arm and its matched-byte
+uniform control, and verifies the reloaded bytes of both. Promotion of a PQX row
+(`prismaquant/pact_v2_promotion.py:1`) needs a `pqx` receipt block AND an
+independently pinned PQX schedule (`schedule` + `schedule_sha256`, bound
+by `frontier.schedule_sha256`, proposal `schedule_sha256`, and `scope_digest`,
+and embedded as `schedule_json` in `pact_v2_served_validation_inputs` for
+replay): the pinned runtime and wheel digest, disjoint draws, the bind-time
+route census with no fallback, exact resident bytes, a same-process post-load
+`allocator_census` (`allocated_by_rank >= live_resident_bytes` and
+`reserved_by_rank - allocated_by_rank <= max_reserved_delta_bytes`, further
+bounded by an optional `--max-reserved-delta-bytes` ceiling), both arms fitted
+and reloaded, leaf geometry (with explicit `bias_dtype` in `FP16`/`BF16`/`FP32`
+whenever `has_bias` is true, requiring `runtime="vllm-pqx"`), fixed payload
+bytes, and offered format menu (`unit_shapes`, `fixed_payload_bytes`,
+`allowed_formats`) cross-checked against the pinned schedule via
+`pact_v2_binder.pqx_schedule_info`, an explicit uniform control witness
+(`uniform_format`, a uniform `assignment` matching both
+`control.assignment_sha256` and the proposal roster, `next_rung_format`, and
+`next_rung_payload_bytes`) whose selected, control, and immediate next eligible
+uniform rung payload bytes are derived from the pinned schedule through
+`pact_v2_binder.pqx_assignment_payload_bytes` (reusing `validate_pqx_assignment`
+and runtime-aware FP32/BF16/FP16 bias accounting) with tight rung bracketing
+(`control.payload_bytes <= selected.payload_bytes < control.next_rung_payload_bytes`),
+a served `upper_control` at `next_rung_format` whenever byte slack exceeds 0.1%
+(recorded in `control_slack`). A rate that `row_collapse_escapes` lists for any
+unit is not an eligible uniform rung, and an arm at that rate is refused, because
+it serves the collapsed cell. A schedule with escapes thus needs a clean rung on
+each side of the selected payload, for example `FP8_E4M3`; without one the gate
+fails closed. The gate also requires no regression in NLL, PPL, KL or `kl_max` at
+zero tolerance. The receipt schema is bound to the assignment at
+admission and on replay: a PQX trellis needs the PQX schema, and only a PQX
+assignment may use it. The published PPL, KL, `kl_max`, payload bytes and runtime
+digest must be the selected arm's and the pin's, and the pinned frontier must
+name the receipt's byte scope, pinned schedule digest, and selected payload. The Tessera receipt
+fields stay optional on PQX. `vllm-pqx` serves UTQ1 releases, but UTQ1 is not a promoted
+recipe until those gates pass on served evidence. This repository has no such receipt yet.
+
+Stage 0 plans DeepSeek-V4.1 text sources from unbuffered shard headers
+(`prismaquant/source_read_plan.py:413`). The planner reads `text_config` and
+requires one explicit untied head across both config levels
+(`prismaquant/pact_campaign_plan.py:841`). `num_experts` and `n_routed_experts`
+must agree (`prismaquant/pact_campaign_plan.py:818`).
+`bind_source_scales` pairs each FP8, I8 or U8 tensor with one scale plane and
+rejects missing, reused and orphan scales (`prismaquant/source_read_plan.py:198`).
+Units use logical shapes. Each unit and its scale leave the fixed bytes, and
+`source_scales` records each pair (`prismaquant/pact_campaign_plan.py:1023`).
+Routed units keep the checkpoint `w1`, `w3` and `w2` keys. `pqx_spec` maps
+them to gate, up and down (`prismaquant/pact_campaign_plan.py:901`).
+A profile can declare `linear_leaves` in addition to `proj` leaves. With a
+declared list, any undeclared 2D body matrix stops the plan
+(`prismaquant/pact_campaign_plan.py:928`). DeepSeek-V4.1 declares its attention
+and shared-expert leaves (`prismaquant/model_profiles/specs/deepseek_v41.json:46`).
+The optional `excluded_components` spec key removes declared vision and MTP
+tensors from fixed bytes and from `total_unique_params`, refuses overlap with
+`fixed_bf16`, and lists them in `excluded_source_bytes`
+(`prismaquant/pact_campaign_plan.py:1024`). Plans without scales or this key
+keep their bytes.
+
+The compiler takes this plan with no new wire field. `build_physical_owner_map`
+binds each `source_scales` plane to its direct linear (`prismaquant/pqx_compile.py:245`).
+A packed MXFP4 weight needs half the logical width and a 1 x 32 E8M0 or U8 scale grid.
+A block FP8 weight needs its logical shape and a 2D scale grid. An I8, U8 or FP8
+weight without a scale, a forged scale under a BF16 linear, or an orphan scale stops
+the map and compile (`prismaquant/pqx_compile.py:175`, `prismaquant/pqx_compile.py:212`).
+Any other tensor under a linear leaf, except a declared bias, also stops the map. The
+plan's `excluded_source_bytes` sets the excluded keys and their sizes, including empty
+exclusion sets. An exclusion that splits a module or sub-prefix stops the map
+(`prismaquant/pqx_compile.py:346`). `compile_checkpoint` requires `component_selection`
+to exclude the exact same keys (`prismaquant/pqx_compile.py:764`). Each paired scale
+must belong to an allocated linear. All supported `weight_block_size` declarations must
+agree and fix the live FP8 scale grid (`prismaquant/pqx_compile.py:196`), and live
+weight and scale planes are revalidated before compile (`prismaquant/pqx_compile.py:815`).
+The scales leave with their weights. The backend gets them as `replaced_scale_keys`, and
+the receipt counts them. A source tensor under an allocated linear, other than its weight
+or declared bias, stops the compile.
+
+`price_row_stores` applies `pqx_ngram_bytes` to each logical table at a common bit rate or one rate per table
+(`prismaquant/pqx_spec.py:1079`). It counts the ring bytes on disk and charges resident bytes only for resident tables.
+It reports the source total only when all tables supply `raw_bytes`.
+
+`ring_replacement` also takes a list of tables, for example the two Engram tables
+of layers 1 and 14 (`prismaquant/pqx_compile.py:766`). Each table names its own leaf
+and sidecar file, `ngram_embedding-<table>.safetensors` (`prismaquant/pqx_spec.py:74`).
+Each `mul1_ring` replacement must replace its leaf's exact source pair and each `ple`
+replacement stays under its leaf (`prismaquant/pqx_compile.py:591`); replaced keys
+across tables must be disjoint. The compiler checks the digest, pin, row count and
+exclusive 1-to-1 leaf/sidecar ownership of each file (`prismaquant/pqx_compile.py:786`),
+writes each sidecar outside the model index (`prismaquant/pqx_compile.py:908`) and lists
+each table in `ring_replacements`. One table in a dict keeps the `ring_replacement`
+receipt. A `mul1_ring` table has no PLE head tensors (`prismaquant/pqx_spec.py:635`). A
+`mul1_ring` table or a named sidecar makes the release `extended`
+(`prismaquant/pqx_spec.py:681`). One PLE table in `ngram_embedding.safetensors` stays
+strict. The validator enforces exclusive 1-to-1 ring sidecar ownership and exact
+file-local tensor coverage (`prismaquant/pqx_spec.py:959`,
+`prismaquant/pqx_spec.py:970`), knows the one-byte width of `F8_E8M0` and keeps it out
+of the strict dtypes (`prismaquant/pqx_spec.py:49`).
+
+The legacy trellis encoder takes a DeepSeek-V4.1 source only after it decodes the paired
+planes. `authenticate_source_map` pairs every scale plane before it decodes a
+selected matrix and refuses to authenticate a scale plane directly
+(`prismaquant/fp8_block_decode.py:254`). MXFP4 and block FP8 use the streaming
+decode arithmetic. The decoder refuses NaN exponents, zero divisors and
+nonfinite results, then seals the decoded matrix digest
+(`prismaquant/fp8_block_decode.py:234`). The source id hashes both stored
+planes and every descriptor field (`prismaquant/fp8_block_decode.py:190`). The
+caller supplies the digest, for example `tensor_digests.tensor_sha256`, so the
+decoder adds no import. `load_authenticated_source_weight` enforces original
+material device admission before reading, forwards `mxfp4_names`, and reads a
+checkpoint pair through the streaming scale map
+(`prismaquant/layer_streaming.py:590`). The encoder verifies sealed sources
+against forgery and post-decode mutation (`prismaquant/fp8_block_decode.py:217`)
+and takes FP16, BF16, FP32 and FP64 weights only, so raw FP8 and packed planes
+stop (`prismaquant/exl3_encode.py:234`). A finalized Hessian records its source
+id and serves no other source (`prismaquant/exl3_encode.py:184`). Gate and up
+share one sealed `SharedSourceIdentity` from `combine_source_ids`
+(`prismaquant/fp8_block_decode.py:196`) whose membership is verified per unit
+(`prismaquant/fp8_block_decode.py:206`). When an encode carries a `source_id`,
+`PqxCache.put_encoded` refuses a cache key whose `source_id` differs
+(`prismaquant/pqx_cache.py:221`).
+
+Stage 0 accepts mixed strict and extended menus only with
+`compat_profile="extended"` and an explicit `must_understand` list.
+It checks each rate before it reads the source index or tensor headers.
+Integer-only units exclude all fractional rates. Stage 1 uses the cache
+descriptor for the mask, tile size, rotation and scale type. It checks
+optional SHA-256 pins on catalog and payload reads. The exllamav3 decoder
+declares no extended capabilities.
+
+Stage 0 accepts three opt-in placement keys for PQX. `partition` gives each
+decoder layer to one stage. When the head has a menu, `partition` also gives
+the output head to exactly one stage (`prismaquant/pqx_spec.py:1003`). A stage
+owns the fixed tensors of its layers. Each other fixed tensor needs one stage
+claim in a `fixed` list, and the claim takes its scale too. Each unit gets the
+`rank` of its stage (`prismaquant/pact_campaign_plan.py:1005`).
+`table_placements` binds a header tensor and its scale to one `raw`,
+`embedding` or `ngram` table, and removes both from the fixed bytes
+(`prismaquant/pact_campaign_plan.py:973`). An `ngram` table must be a
+profile-declared lookup table. An `embedding` table must be the profile input
+embedding with the model vocabulary and width, in BF16 or F16 with no scale. A
+`raw` table can be either. A table tensor or its scale cannot be a selected,
+excluded or `fixed_bf16` tensor (`prismaquant/pact_campaign_plan.py:985`,
+`prismaquant/pact_campaign_plan.py:987`). A `resident` table names its owner
+ranks. A `remote_rdma` table adds wire bytes only. A `host_pinned` table also
+adds wire bytes only, and it requires `unified_memory=false` because host spill
+frees no device memory on unified memory (`prismaquant/pqx_spec.py:1046`). The
+plan records the base `fixed_wire`, the base `fixed_resident` of each rank and
+the tables. The topology records the totals from `pqx_fixed_bytes`, which
+refuses a repeated table tensor and a total of 2^63 bytes or more
+(`prismaquant/pqx_spec.py:1062`). `validate_pqx_assignment` charges the
+resident bytes of a unit only to its `rank` or `ranks`, and splits a row or
+column unit across several owners. All units of one expert stack must have the
+same owners (`prismaquant/pact_v2_binder.py:483`). A unit without owners keeps
+every rank. Pricing keeps `partition` in `schedule.json`. Pricing and binding
+both require each unit `rank` to be the stage of its layer, or the head stage
+for the head (`prismaquant/pqx_spec.py:1021`). Binding refuses tables or a
+memory model outside `fixed`, and requires the top-level totals to equal the
+prices of `fixed` (`prismaquant/pact_v2_binder.py:960`). The scope digest of a
+placed, partitioned or multi-rank schedule includes `fixed` and `partition`
+(`prismaquant/pact_v2_binder.py:996`).
+Plans without these keys keep their bytes, and `tensor_parallel` stays 1.
 
 Three artifact containers, one allocator (a fourth, the Gridbook codebook lane,
 was retired 2026-09-02 — §9.2). `EXPORT_CONTAINER` picks the lane (§3.3) and
@@ -37990,7 +39288,7 @@ Allocation verifies the same scope against the plan before it accepts a price.
 PACT matches quality anchors, physical receipts, and shape timings by activation operator.
 A T2 quality anchor must carry the full activation identity from Joint AURA, including its verified row-term binding.
 Timing rows and pools with an omitted operator apply to legacy T1.
-The same weight recipe and rate share one render, one wire digest, and one weight cache entry.
+The same weight recipe, rate and scale group share one render, one wire digest, and one weight cache entry.
 
 For T2, Joint AURA computes `dx = QDQ_ID(x) - x` in FP32 before it computes the activation and mixed projections.
 Assignment KL reads the active format on each forward, including a frozen-format override.

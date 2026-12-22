@@ -20,6 +20,8 @@ from .pact_campaign_io import (
     require_plan_serving_image, stage2_split, validate_native_extensions,
 )
 from .pact_campaign_plan import require_group_name, structural_edge_id
+from .pact_campaign_ranks import campaign_rank_count, producer_fit, producer_parallelism, require_campaign_fit_ranks, require_expert_ranks
+from .pact_checkpoint_files import bind_stored_blob, require_stored_blobs
 from .pact_v2_schedule_builder import assemble_commingling_receipt
 from .student_t import student_t_upper_tail
 
@@ -342,7 +344,7 @@ def fit_routed_class_models(fit_spec, base, *, scope: ComminglingScope, ticks_pe
         op_key, phase = entry["operator"], entry["phase"]
         require(op_key in scope.operators and phase in scope.phases, f"unknown routed fit operator/phase {op_key}/{phase}")
         op = scope.operators[op_key]
-        require(op.structure == "routed_moe" and len(set(op.reference_rungs)) == 1,
+        require(op.structure == "routed_moe" and len(set(op.coordinates)) == 1,
                 f"routed_class_fit requires a uniform routed reference operator: {op_key}")
         ref_q = op.reference_rungs[0]
         lane = entry["lane"]
@@ -563,6 +565,72 @@ def slowest_rank_trials(rank_trials, *, compiled_decode_phases=frozenset()):
     return combined
 
 
+def ep_arm_evidence(plan, rows, producer, manifest, combined):
+    """Rebuild the admission values from the rank evidence at join and report time."""
+    require_expert_ranks(plan, rows)
+    if (fit := manifest.get("totals", {}).get("per_rank")) is not None:
+        require_campaign_fit_ranks(plan, producer_fit(fit, plan, producer))
+    frames = producer.get("rank_frames", [])
+    require(len(frames) == len(rows), "incomplete EP rank frames")
+    require(exact_json_equals(producer.get("parallelism"), producer_parallelism(plan, frames)),
+            "different EP producer inventory")
+    modules = manifest["modules"]
+    resident, peaks, fixed, workers = [], [], [], []
+    for rank, (row, local) in enumerate(zip(rows, frames, strict=True)):
+        runtime = row["runtime"]
+        require(campaign_rank_count(plan, runtime, row, row["measurement"]) == len(rows)
+                and exact_json_equals(runtime, rows[0]["runtime"])
+                and exact_json_equals(row["measurement"], rows[0]["measurement"])
+                and exact_json_equals(row.get("rank"), rank) and exact_json_equals(runtime.get("tp"), row["tp_size"])
+                and exact_json_equals(runtime.get("ep_size"), row["ep_size"])
+                and exact_json_equals(runtime.get("ep"), row["ep_size"])
+                and exact_json_equals(runtime.get("world_size"), len(rows))
+                and row.get("graph_mode") == runtime.get("graph_mode", "none"), "different EP runtime")
+        require(all(exact_json_equals(op["rank"], rank) for op in row["operators"].values())
+                and all(exact_json_equals(b["rank"], rank) for b in row["backings"]), "different EP backing rank")
+        routed = {m for op in row["operators"].values() if op["structure"] == "routed_moe" for m in op["modules"]}
+        require(routed == plan["stacks"].keys(), "unattested expert owner")
+        stock = f"rank{rank}/stock" if rank else "stock"
+        owners = {key: set(op["modules"]) for key, op in row["operators"].items()}
+        require(set.union(*owners.values()) <= local.keys(), "missing EP module frames")
+        owners[stock] = set(row["fixed_modules"])
+        module_bytes = Counter()
+        for backing in row["backings"]:
+            require(all(o["module"] in owners.get(o["operator"], ()) for o in backing["owners"]),
+                    "unattested EP module owner")
+            for name in {o["module"] for o in backing["owners"]}:
+                module_bytes[name] += backing["byte_count"]
+        require(set.union(*owners.values()) == module_bytes.keys(), "missing EP module storage")
+        for module, ids in row["local_expert_ids"].items():
+            roles = modules[plan["stacks"][module]["source"]]["roles"]
+            wires = {role["wire"] for role in roles if role["expert"] in ids}
+            require(all(type(role["expert"]) is int for role in roles)
+                    and {role["expert"] for role in roles} == set(row["global_expert_order"][module])
+                    and wires.isdisjoint(role["wire"] for role in roles if role["expert"] not in ids)
+                    and local.get(module, {}).keys() == wires, "unattested expert frame")
+        require(row["rank_frames_sha256"] == codec.sha256(local)
+                and exact_json_equals(row["rank_wire_bytes"], {
+                    m: sum(f["bytes"] for f in table.values()) for m, table in local.items()})
+                and all(table and all(type(f["bytes"]) is int and f["bytes"] > 0 for f in table.values())
+                        for table in local.values()), "different EP frame bytes")
+        size, peak = row["resident_cuda_bytes"], row.get("peak_memory_bytes")
+        require(type(peak) is int and type(size) is int and peak >= size > 0, "invalid EP peak memory")
+        if "collective_bytes" in row:
+            require(type(row["collective_bytes"]) is int and row["collective_bytes"] >= 0, "invalid EP traffic")
+        workers.append(dict(resident_module_bytes=dict(module_bytes), **{k: row[k] for k in (
+            "world_rank", "tp_rank", "ep_rank", "host", "local_expert_map_sha256", "rank_wire_bytes",
+            "graph_mode", "collective_bytes") if k in row}))
+        resident.append(size)
+        peaks.append(peak)
+        fixed.append(sum(b["byte_count"] for b in row["backings"] if any(
+            o["module"] in row["fixed_modules"] or o["module"] in plan.get("fixed_members", {})
+            for o in b["owners"])))
+    return dict(workers=workers, resident_by_rank=resident, fixed_resident=fixed, peak_memory_by_rank=peaks,
+                max_resident_bytes=max(resident), peak_memory_bytes=max(peaks),
+                paired_ms=[dict(phase=r["phase"], rep=r["rep"], A=r["A"]["whole"], B=r["B"]["whole"])
+                           for r in combined])
+
+
 def fit_histogram(plan, trace, fit):
     """Count fit-token routes for every expert, including experts with zero draws."""
     histogram = {}
@@ -671,23 +739,26 @@ def assemble_stage2(spec, base, output):
     require_trace_pair(spec, base, plan=plan, **populations)
     check_source_spans(populations, spans)
     coordinates, synchronous = windows.coordinates, {}
-    require(type(plan["tensor_parallel"]) is int and plan["tensor_parallel"] > 0, "invalid tensor parallel degree")
-    ranks = range(plan["tensor_parallel"])
+    ranks = range(campaign_rank_count(plan, topo, spec))
+    ep_arms = {}
     observed_binaries = {str(r): {} for r in ranks}
     censuses = defaultdict(list)
     boundaries, checkpoints = defaultdict(list), defaultdict(lambda:defaultdict(list))
     group_geometry = {}
     runtime, phases, prime, order, phase_shapes = None,None,None,None,None
     assignments = {"fit":set(), "gate":set()}
+    stored_blobs = {}
     if "catalog" in spec:
         catalog = campaign_json(copy("producer_catalog", spec["catalog"]))
         require(catalog["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"],
                 "producer catalog belongs to a different plan")
         for fmt, units in catalog["catalog"].items():
             for unit in units:
-                catalog_roles(catalog["catalog"], fmt, unit)
+                for row in catalog_roles(catalog["catalog"], fmt, unit):
+                    bind_stored_blob(stored_blobs, row)
     for arm, records in spec["arms"].items():
         campaign_label(arm)
+        require(len(records["census"]) == len(records["trials"]) == len(ranks), "incomplete rank roster")
         manifest = copy(f"manifest/{arm}",records["manifest"])
         if "catalog" in spec:
             from .pact_campaign_plan import deployed, dispatched_modules
@@ -697,12 +768,10 @@ def assemble_stage2(spec, base, output):
                     parts = catalog_roles(catalog["catalog"], info["role_formats"][unit], unit)
                     require(role_digest([p["blob_sha256"] for p in parts]) == role["cached_blob_sha256"],
                             f"{unit}: Stage 2 manifest differs from producer catalog")
-        if len(ranks) > 1:
-            producer = campaign_json(copy(f"export/{arm}",records["export_binding"]))
-            require(producer["manifest_sha256"] == records["manifest"]["sha256"]
-                    and producer["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
-                    and producer["source_files_sha256"] == spec["source_files"]["sha256"]
-                    and len(producer["rank_frames"]) == len(ranks), "different producer rank manifest")
+        producer = campaign_json(copy(f"export/{arm}", records["export_binding"])) if "export_binding" in records else {}
+        if "stored_blobs" in producer:
+            require("catalog" in spec, "export stored_blobs require the producer catalog")
+            require_stored_blobs(producer, stored_blobs)
         rank_trials = []
         placements = []
         affine_rank_ops = []
@@ -713,10 +782,17 @@ def assemble_stage2(spec, base, output):
             census = campaign_json(copy(f"census/{arm}{suffix}",records["census"][r]))
             trials = campaign_json(copy(f"trials/{arm}{suffix}",records["trials"][r]))
             require(trials["census_sha256"] == records["census"][r]["sha256"], "trial census differs")
+            if len(ranks) > 1 or "export_binding_sha256" in census or "stored_blobs" in producer:
+                require("export_binding" in records and census.get("export_binding_sha256") == records["export_binding"]["sha256"],
+                        "census differs from export binding")
+                if r == 0:
+                    require(producer["manifest_sha256"] == records["manifest"]["sha256"]
+                            and producer["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
+                            and producer["source_files_sha256"] == spec["source_files"]["sha256"]
+                            and (len(ranks) == 1 or len(producer["rank_frames"]) == len(ranks)), "different producer rank manifest")
             if len(ranks) > 1:
                 expected = {m:sum(f["bytes"] for f in table.values()) for m,table in producer["rank_frames"][r].items()}
-                require(census["export_binding_sha256"] == records["export_binding"]["sha256"]
-                        and census["rank_frames_sha256"] == codec.sha256(producer["rank_frames"][r])
+                require(census["rank_frames_sha256"] == codec.sha256(producer["rank_frames"][r])
                         and exact_json_equals(census["rank_wire_bytes"], expected), "rank wire differs from producer manifest")
             inputs = census["measurement"]
             require(inputs.get("route_capture_sha256") == evidence.get("route_capture", {}).get("sha256"),
@@ -742,7 +818,8 @@ def assemble_stage2(spec, base, output):
             runtime,prime = census["runtime"],census["isolated_stream_prime_cycles"]
             for filename, digest in validate_native_extensions(census.get("native_extensions")).items():
                 observed_binaries[str(r)].setdefault(filename, set()).add(digest)
-            require(exact_json_equals(runtime["tp"], len(ranks)), "measured world size differs from topology")
+            require(exact_json_equals(runtime["tp"], plan["tensor_parallel"])
+                    and campaign_rank_count(plan, runtime, census, inputs) == len(ranks), "measured world size differs from topology")
             require(_matches_prime(prime, trials) and exact_json_equals(trials["measurement"], inputs),
                     "different trial calibration or stream prime")
             phase_shapes = windows.add(split, inputs["phases"])
@@ -761,18 +838,23 @@ def assemble_stage2(spec, base, output):
                     geom = (op["structure"], tuple(op["role_rows"]), op["columns"])
                     require(group_geometry.setdefault((r, group), geom) == geom,
                             f"topology group_name {group!r} pools heterogeneous operator geometry at {name}")
-            launches = {name: (op["family"], op["launches"]) for name, op in by_name.items()}
+            launches = {name: (op["family"], op["launches"], op.get("reference_scale_group_k"),
+                               op.get("default_scale_group_k")) for name, op in by_name.items()}
             require(arm_launches in (None, launches), "different native launches across ranks")
             arm_launches = launches
         graph_mode = runtime.get("graph_mode", "none")
         compiled_decode_phases = compiled_decode_phase_names(graph_mode, phase_shapes)
         combined = slowest_rank_trials(rank_trials, compiled_decode_phases=compiled_decode_phases)
+        if plan.get("expert_parallel", 1) > 1:
+            ep_arms[arm] = ep_arm_evidence(plan, [censuses[r][-1] for r in ranks], producer,
+                                           campaign_json(manifest), combined)
         variable = {k: op for k, op in by_name.items() if k in blocks}
         families = tuple(sorted({op["family"] for op in by_name.values()}))
         trace = combined[0]["order"]
         require(set(trace) == variable.keys() and placement_layout([variable[m]["family"] for m in trace]) == layout,
                 "placement layout differs from the measured operator order")
-        identity = tuple((m, by_name[m]["family"], by_name[m]["reference_rungs"], by_name[m].get("activation_contract")) for m in trace)
+        identity = tuple((m, by_name[m]["family"], by_name[m]["reference_rungs"], by_name[m].get("activation_contract"),
+                          *([by_name[m]["reference_scale_group_k"]] if "reference_scale_group_k" in by_name[m] else ())) for m in trace)
         assignments[split].add(codec.sha256(identity))
         require(assignments["fit"].isdisjoint(assignments["gate"]), "held-out assignment duplicates fit")
         for phase in phases:
@@ -780,16 +862,18 @@ def assemble_stage2(spec, base, output):
             synchronous.setdefault(arm,{})[phase] = {
                 name:mean(draw[side]["isolated"][name] for draw in rows for side in ("A","B")) for name in rows[0]["order"]}
             for request, observations in affine:
-                from .pact_stage2_affine import affine_observation, arm_cell
+                from .pact_stage2_affine import affine_observation, arm_cell, uniform_arm
                 module = request["module"]
                 op = by_name.get(module)
                 if (phase == request["phase"] and layout == "uniform" and op and op["family"] == request["family"]
-                        and op["activation_contract"] == request["activation_contract"] and len(set(op["reference_rungs"])) == 1):
+                        and op["activation_contract"] == request["activation_contract"] and uniform_arm(op)):
                     cell, anchor = affine_observation(request, op, rows, layout, records["trials"],
                                                       synchronous[arm][phase][module])
                     observations[arm] = cell, anchor, placements, all(
                         arm_cell(module, phase, ops[module]) == cell
-                        and ops[module]["reference_rungs"] == op["reference_rungs"] for ops in affine_rank_ops)
+                        and ops[module]["reference_rungs"] == op["reference_rungs"]
+                        and ops[module].get("reference_scale_group_k") == op.get("reference_scale_group_k")
+                        for ops in affine_rank_ops)
             pairs,whole = defaultdict(list),[]
             arm_edges = None
             for row in rows:
@@ -832,6 +916,9 @@ def assemble_stage2(spec, base, output):
     )
     if "built_extensions_sha256" in runtime:
         protocol_doc["built_extensions_sha256"] = runtime["built_extensions_sha256"]
+    if ep_arms:
+        protocol_doc["parallelism"] = dict(tp_size=plan["tensor_parallel"], ep_size=plan["expert_parallel"],
+                                           world_size=len(ranks), arms=ep_arms)
     evidence["protocol"] = write(output, "protocol.json", codec.encoded(protocol_doc))
     operators,backings = {},[]
     for rank in ranks:
@@ -862,6 +949,13 @@ def assemble_stage2(spec, base, output):
         require(spec.get("image", image) == image, "different requested runtime image")
         measured["runtime_image"] = image
     expected = spec["scope"]
+    if ep_arms:
+        campaign_rank_count(plan, expected)
+        require(exact_json_equals(expected.get("ep", plan["expert_parallel"]), plan["expert_parallel"]),
+                "requested ep differs from plan")
+        # The closed commingling schema calls the number of storage owners tensor_parallel.
+        expected = {k: v for k, v in expected.items()
+                    if k not in ("tensor_parallel", "expert_parallel", "tp_size", "ep", "ep_size", "world_size")}
     require(expected.get("graph_mode", "none") == graph_mode, "requested graph_mode differs from measurement")
     if "serving_source_sha256" in runtime:
         measured["serving_source_sha256"] = runtime["serving_source_sha256"]
@@ -884,7 +978,8 @@ def assemble_stage2(spec, base, output):
     boundary_rows = [dict(phase=ph,edge=edge,left=left,right=right,observation=dict(**paired_observation(pool_boundary_observations(v)),
                      evidence="protocol",aa_evidence="protocol")) for (ph,edge,left,right),v in boundaries.items()]
     mixed_specs = spec.get("mixed_specs", plan.get("mixed_specs", {}))
-    mixed_capture = any(len(set(op["reference_rungs"])) > 1 for op in operators.values())
+    mixed_capture = any(len(set(op["reference_rungs"])) > 1 or len(set(op.get("reference_scale_group_k", ()))) > 1
+                        for op in operators.values())
     ticks_per_ms = 1_000_000
     if mixed_specs or mixed_capture:
         rows = _whole_tuple_observations(censuses, synchronous, operators, ticks_per_ms)
@@ -943,6 +1038,9 @@ def assemble_stage2(spec, base, output):
             evidence[key] = write(output, f"{key}.json", codec.encoded(doc))
         seen_audit = set()
         for pin_root, kind, ref in audit_pins:
+            if ep_arms and kind in ("census", "trials"):
+                require(any(p["sha256"] == ref["sha256"] for arm in spec["arms"].values() for p in arm[kind]),
+                        "routed fit lacks attested EP worker evidence")
             dedup = (kind, ref["sha256"])
             if dedup in seen_audit:
                 continue

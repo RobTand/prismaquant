@@ -1,7 +1,5 @@
 """Resolve Rust engines from explicit settings, the checkout, a platform wheel, then the fleet.
 
-Only callers with a Python implementation use optional_engine. A configured
-or mounted engine must pass the same checks in every installation.
 load_sealed_cdylib is the one loader of the ctypes bridges, and seal_engine
 makes the sealed copy that a bridge executes as a program.
 """
@@ -11,6 +9,7 @@ from collections import deque
 from collections.abc import Iterable, Mapping
 from contextlib import ExitStack
 import ctypes
+import errno
 import fcntl
 from itertools import compress
 import json
@@ -347,15 +346,7 @@ def _missing_engine(crate: str) -> RustEnvError:
 
 def locate_engine(crate: str, environ: Mapping[str, str] | None = None) -> tuple[str, str | None]:
     """Require an engine even in an installation without native libraries."""
-    engine = optional_engine(crate, environ)
-    if engine is None:
-        raise _missing_engine(crate)
-    return engine
-
-
-def optional_engine(crate: str, environ: Mapping[str, str] | None = None) -> tuple[str, str | None] | None:
-    """Return None only outside a checkout, without an override, a platform wheel or a fleet mount."""
-    path_env, pin, mode = KNOWN_CRATES[crate]
+    path_env, pin, _ = KNOWN_CRATES[crate]
     sha_env = pin or PIN_EXPORTS.get(crate)
     environ = os.environ if environ is None else environ
     if path_env in environ:
@@ -364,29 +355,23 @@ def optional_engine(crate: str, environ: Mapping[str, str] | None = None) -> tup
         raise RustEnvError(f"{sha_env} is set without {path_env}")
     if crate in _engines:
         return _engines[crate]
-    required = (pin is None or (mode is not None and mode[0] in environ)
-                or not _absent(CRATES_ROOT) or not _absent(CRATES_ROOT.parent / "Cargo.toml"))
     for kind, source, doc in _manifest_docs():
         crates = doc.get("crates") if isinstance(doc, dict) else None
         entry = crates.get(crate) if isinstance(crates, dict) else None
         if kind == "local":
-            required = True
             if not isinstance(entry, dict) or entry.get("source_sha256") != crate_source_sha256(crate):
                 continue
         elif kind == "fleet" and isinstance(entry, dict):  # only the fleet mount may be absent: a bundle is whole
             directory = Path(_validate_normalized_abs_path(entry.get("path"), crate)).parent
             if _absent(directory):
-                required = required or not _absent(Path(_fleet_root(crates, platform.machine())))
-                if not required:
+                if pin is not None:
                     # Check the published pin and environment contract even without a mount.
                     _load_rust_env_doc(doc, source=source, crates=[crate], verify_files=False, verify_sha256=False)
                 continue
         env = _load_rust_env_doc(doc, source=source, crates=[crate])
         _engines[crate] = env[path_env], entry["sha256"]
         return _engines[crate]
-    if required:
-        raise _missing_engine(crate)
-    return None
+    raise _missing_engine(crate)
 
 
 _MFD, _MFD_EXEC = 1 | 2, 0x10  # MFD_CLOEXEC | MFD_ALLOW_SEALING; MFD_EXEC, which a kernel before 6.3 refuses
@@ -420,6 +405,19 @@ def _memfd(name: str, flags: int) -> int:
     return libc.memfd_create(name.encode(), flags)
 
 
+def _add_seals(fd: int, *, attempts: int = 8) -> None:
+    """Apply ``_SEALS`` to a fresh memfd, retrying transient Linux ``shmem_wait_for_pins`` ``EBUSY``."""
+    for attempt in range(attempts):
+        try:
+            fcntl.fcntl(fd, _F_ADD_SEALS, _SEALS)
+            return
+        except OSError as exc:
+            if exc.errno != errno.EBUSY or attempt + 1 >= attempts:
+                raise
+            if hasattr(os, "sched_yield"):
+                os.sched_yield()
+
+
 def seal_engine(data: bytes, name: str) -> int:
     """A read-only descriptor of a sealed in-memory copy of ``data``, so the executed bytes cannot change."""
     writable = _memfd(name, _MFD | _MFD_EXEC)
@@ -430,7 +428,7 @@ def seal_engine(data: bytes, name: str) -> int:
     try:
         with os.fdopen(writable, "wb", closefd=False) as out:
             out.write(data)
-        fcntl.fcntl(writable, _F_ADD_SEALS, _SEALS)
+        _add_seals(writable)
         # exec refuses a file that any descriptor holds open for writing, so run from a read-only reopen.
         return os.open(f"/proc/self/fd/{writable}", os.O_RDONLY | os.O_CLOEXEC)
     finally:
@@ -567,7 +565,7 @@ def load_sealed_cdylib(crate: str, path: str, pin: str, *, prefix: str, abi: int
                     raise OSError(ctypes.get_errno(), "memfd_create failed")
                 with os.fdopen(memfd[0], "wb", closefd=False) as handle:
                     handle.write(blob)
-                fcntl.fcntl(memfd[0], _F_ADD_SEALS, _SEALS)
+                _add_seals(memfd[0])
                 state.reverse()
                 lib.append(ctypes.CDLL(f"/proc/self/fd/{memfd[0]}"))
                 _bind_cdylib(lib[0], prefix, abi, signatures, refusal)

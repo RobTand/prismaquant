@@ -11,11 +11,18 @@ from struct import unpack
 
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_range_sha256hex, file_sha256hex, is_sha256hex
+from .model_structure_metadata import checkpoint_capabilities
 from .pact_campaign_roles import (
-    block_format_key, censused_embedding_owner, censused_head_owner, modeled_roles_digest, module_role_formats,
-    is_embedding_weight, optional_component, require_distinct_block_owners, routed_rungs, tie_word_embeddings_flags,
-    tier_admits, validate_serving_targets,
+    MCW1_FAMILY, block_format_key, mixed_representative, censused_embedding_owner, censused_head_owner, mcw1_module_format,
+    modeled_roles_digest, module_role_formats, role_expert_metadata, is_embedding_weight, optional_component,
+    require_distinct_block_owners, routed_rungs, tie_word_embeddings_flags, tessera_supports_embed_placement,
+    WINDOW_POLICY_KEYS, tessera_supports_mcw1_embedding, tier_admits, validate_serving_targets,
 )
+from .pact_embedding import (
+    HOST_BF16_FORMAT, RAW_EMBEDDING_FORMATS, host_pinned_record, lookup_bytes, mcw1_unit_rank_bytes, module_carry_bytes,
+    parse_mcw1_format, world_shards,
+)
+from .pact_wire_catalog import wire_roles
 from .source_read_plan import read_safetensors_header, tensor_span
 
 
@@ -77,13 +84,20 @@ def tensor_parts(checkpoint, mapping, keys, headers):
     return parts
 
 
+_MCW1_FRAME_FIELDS = ("carry_blob_bytes_by_rank", "resident_bytes_by_rank", "resident_bytes_resident_mode")
+
+
 def frame_identity(info, scales, *, modeled=False):
+    """An MCW1 frame also binds its encoded carries and the rank bytes that they decide (Tessera C11)."""
     digest = modeled_roles_digest if modeled else codec.sha256
-    return dict(roles_sha256=digest(info["roles"]), operative_scales=scales)
+    mcw1 = {} if info.get("family") != MCW1_FAMILY else dict(zip(_MCW1_FRAME_FIELDS, (
+        module_carry_bytes(info), info.get("resident_bytes_by_rank"), info.get("resident_bytes_resident_mode"))))
+    return dict(roles_sha256=digest(info["roles"]), operative_scales=scales, **mcw1)
 
 
 def frame_price_identity(price):
-    return {key: price[key] for key in ("roles_sha256", "operative_scales")}
+    mcw1 = _MCW1_FRAME_FIELDS if "carry_blob_bytes_by_rank" in price else ()  # only an MCW1 price binds carries
+    return {key: price[key] for key in ("roles_sha256", "operative_scales", *mcw1)}
 
 
 def role_wire(module, role):
@@ -152,11 +166,12 @@ def authenticated_tables(checkpoint, manifest=None, *, binding=None, freeze=None
 
 
 class TableUse(dict):
-    """Record the keys Tessera reads when it verifies and restores the members of one module."""
+    """Track the tables and grid resolutions for one module."""
 
     def __init__(self, tables):
         super().__init__(tables)
         self.used = set()
+        self.grids = {}
 
     def get(self, key, default=None):
         self.used.add(key)
@@ -231,13 +246,62 @@ def reconcile_wire_bytes(manifest, census):
     return size
 
 
-def restored_members(data, module, ordered, tables, error, *, pinned=False):
-    """Verify the stored spans and compare the original standalone bytes with the cache pins."""
+def _valid_stored_blob(pin):
+    return (isinstance(pin, dict) and type(pin.get("stored_blob_bytes")) is int and pin["stored_blob_bytes"] > 0
+            and is_sha256hex(pin.get("stored_blob_sha256")) and is_sha256hex(pin.get("shared_alphabet_sha256")))
+
+
+def bind_stored_blob(pins, row):
+    """Bind both representations by the standalone SHA-256 from a pinned producer catalog."""
+    if "stored_blob_sha256" not in row:
+        return
+    digest = row["blob_sha256"]
+    pin = {key: row.get(key) for key in ("stored_blob_bytes", "stored_blob_sha256", "shared_alphabet_sha256")}
+    require(is_sha256hex(digest) and _valid_stored_blob(pin) and pins.setdefault(digest, pin) == pin,
+            f"invalid or conflicting stored blob pin for {digest}")
+
+
+def catalog_stored_blobs(catalog):
+    pins = {}
+    for units in catalog.values():
+        for record in units.values():
+            for row in wire_roles(record):
+                bind_stored_blob(pins, row)
+    return pins
+
+
+def require_stored_blobs(binding, pins):
+    stored = binding.get("stored_blobs", {})
+    require(isinstance(stored, dict) and all(_valid_stored_blob(pin) and pin == pins.get(digest)
+                                            for digest, pin in stored.items()),
+            "export stored_blobs differ from the producer catalog")
+
+
+def _verify_shared_blob(blob, pin, tables, error):
+    from tessera.container import SHARED_ALPHABET_SCHEMA_MINORS, parse_head
+    from tessera.shared_alphabet import verify_table
+    from tessera.unit_codec import window_table_bytes
+
+    require(_valid_stored_blob(pin), error)
+    head = parse_head(blob)
+    manifest = head.manifest
+    digest = manifest.shared_alphabet_sha256
+    require(head.schema_minor in SHARED_ALPHABET_SCHEMA_MINORS and digest is not None
+            and digest.hex() == pin["shared_alphabet_sha256"]
+            and head.region_bytes == max(t.exact_bytes for t in manifest.terminals)
+            and head.region_offset + head.region_bytes == len(blob) == pin["stored_blob_bytes"]
+            and bytes_sha256hex(blob) == pin["stored_blob_sha256"], error)
+    verify_table(digest, tables, window_table_bytes(manifest, tables.grids if isinstance(tables, TableUse) else None))
+
+
+def _checked_members(data, module, ordered, tables, error, *, pinned, stored_blobs):
+    """Verify the frame. Yield standalone bytes only for members that need restoration."""
     from tessera.errors import TesseraError
     from tessera.fused_frame import parse_fused
     from tessera.shared_alphabet import hydrate_shared_alphabet
     from tessera.unit_codec import window_table_bytes
 
+    require(stored_blobs is None or isinstance(stored_blobs, dict), error)
     direct = (pinned or module.get("structure") == "embedding_gather") and all(
         "cached_blob_sha256" not in role for role in ordered)
     try:
@@ -247,17 +311,35 @@ def restored_members(data, module, ordered, tables, error, *, pinned=False):
             size = len(data) if "source_layout" in module else len(member.blob)
             require((member.name, member.rows) == (role["role"], role["rows"])
                     and ("blob_bytes" not in role or role["blob_bytes"] == size), error)
-            blob = hydrate_shared_alphabet(member.blob, tables, window_table_bytes)
-            if direct or blob is not member.blob:
+            cached = role.get("cached_blob_sha256")
+            if stored_blobs and is_sha256hex(cached) and cached in stored_blobs:
+                require(role.get("blob_bytes") == size, error)
+                _verify_shared_blob(member.blob, stored_blobs[cached], tables, error)
+                continue
+            mcw1 = module.get("family") == MCW1_FAMILY  # an E8 lookup body has no shared alphabet
+            if mcw1:
+                _require_mcw1_member(module, member.blob, error)
+            blob = member.blob if mcw1 else hydrate_shared_alphabet(member.blob, tables, window_table_bytes)
+            if direct or blob is not member.blob or mcw1:
                 require(role.get("blob_bytes") == size, error)
             if not direct:
-                require(bytes_sha256hex(blob) == role.get("cached_blob_sha256"), error)
+                require(bytes_sha256hex(blob) == cached, error)
             yield blob
     except TesseraError as exc:
         raise ValueError(f"{error}: {exc}") from exc
 
 
-def audit_wires(checkpoint, modules, *, complete=True, manifest=None, refs=None, tables=None):
+def restored_members(data, module, ordered, tables, error, *, pinned=False):
+    """Rank slicing needs every standalone member, including its original table."""
+    return _checked_members(data, module, ordered, tables, error, pinned=pinned, stored_blobs=None)
+
+
+def _verify_frame(data, module, ordered, tables, error, stored_blobs, *, pinned=False):
+    for _ in _checked_members(data, module, ordered, tables, error, pinned=pinned, stored_blobs=stored_blobs):
+        pass
+
+
+def audit_wires(checkpoint, modules, *, complete=True, manifest=None, refs=None, tables=None, stored_blobs=None):
     """Verify exported frames. A full pass also proves that every table has a consumer."""
     from safetensors import safe_open
     from tessera.shared_alphabet import SIDECAR_NAME
@@ -283,8 +365,8 @@ def audit_wires(checkpoint, modules, *, complete=True, manifest=None, refs=None,
                 data = f.get_tensor(key).numpy().tobytes()
                 name = owners[key]
                 require(key not in digests, f"duplicate exported frame {key}")
-                for _ in restored_members(data, modules[name], expected[key], usage[name], f"invalid exported frame {key} differs from priced wires"):
-                    pass
+                _verify_frame(data, modules[name], expected[key], usage[name],
+                              f"invalid exported frame {key} differs from priced wires", stored_blobs)
                 digests[key] = bytes_sha256hex(data)
                 sizes[name] += len(data)
     require(digests.keys() == expected.keys() and sizes == {k: v["container_bytes"] for k, v in modules.items()},
@@ -300,7 +382,8 @@ def audit_wires(checkpoint, modules, *, complete=True, manifest=None, refs=None,
 def wire_census(checkpoint, modules, manifest, binding):
     tables = authenticated_tables(checkpoint, manifest, binding=binding)
     refs = {}
-    digests = audit_wires(checkpoint, modules, tables=tables, refs=refs)
+    digests = audit_wires(checkpoint, modules, tables=tables, refs=refs,
+                          stored_blobs=binding.get("stored_blobs") if tables else None)
     census = dict(wire_container_bytes={name: info["container_bytes"] for name, info in modules.items()},
                   wire_digests=digests, **alphabet_record(manifest), **alphabet_inventory(tables, refs))
     reconcile_wire_bytes(manifest, census)
@@ -327,23 +410,31 @@ def operative_frame_scales(name, info):
             for group, values in groups.items()}
 
 
-def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, headers, *, head, tables, pinned_wires=None, stored=None):
+def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, headers, *, head, tables,
+                            pinned_wires=None, stored=None, stored_blobs=None):
     from tessera.metadata import module_activation_contract, requires_input_global_scale
     from tessera.serving.scheme import validate_tessera_scheme
 
     require(group["format"] == "TESSERA" and group["targets"] == [name], f"invalid config group at {name}")
     scheme = group["scheme"]
-    declared = validate_tessera_scheme(scheme, name, lm_head=head)
-    operator = module_activation_contract(module["family"], module, name)
-    require(declared["family"] == module["family"] and declared["activation_contract"] == operator
-            and declared["structure"] == module.get("structure", "dense"),
-            f"scheme lane or structure differs from manifest at {name}")
+    mcw1 = module.get("family") == MCW1_FAMILY
+    if mcw1:
+        if tessera_supports_mcw1_embedding():
+            validate_tessera_scheme(scheme, name, lm_head=head)
+        _require_mcw1_scheme(name, module, scheme, head)
+        operator = "bf16_unquantized"
+    else:
+        declared = validate_tessera_scheme(scheme, name, lm_head=head)
+        operator = module_activation_contract(module["family"], module, name)
+        require(declared["family"] == module["family"] and declared["activation_contract"] == operator
+                and declared["structure"] == module.get("structure", "dense"),
+                f"scheme lane or structure differs from manifest at {name}")
     embedding = module.get("structure") == "embedding_gather"
     static = not embedding and requires_input_global_scale(operator)
     routed = module.get("structure") == "routed_moe"
     if routed:
         _verify_expert_rates(name, module, declared)
-    else:
+    elif not mcw1:
         require(codec.encoded(module["q256"]) == codec.encoded(declared["q256"])
                 and declared["role_q256"] == [role["q256"] for role in module["roles"]]
                 and declared["roles"] == [(role["role"], role["rows"]) for role in module["roles"]]
@@ -371,14 +462,15 @@ def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, 
         with open(path, "rb") as source:
             source.seek(start)
             data = source.read(end - start)
+        if stored is not None or pinned_wires is not None:
+            data_digest = bytes_sha256hex(data)
         if stored is not None:
-            require(bytes_sha256hex(data) == stored.get(wire), f"stored wire digest differs at {wire}")
+            require(data_digest == stored.get(wire), f"stored wire digest differs at {wire}")
         if pinned_wires is not None:
-            require(bytes_sha256hex(data) == pinned_wires[wire], f"wire content differs at {wire}")
+            require(data_digest == pinned_wires[wire], f"wire content differs at {wire}")
         require(len(data) == end - start, f"short wire frame at {wire}")
-        for _ in restored_members(data, module, ordered, tables, f"wire frame differs from priced roles at {wire}",
-                                  pinned=pinned_wires is not None):
-            pass
+        _verify_frame(data, module, ordered, tables, f"wire frame differs from priced roles at {wire}",
+                      stored_blobs, pinned=pinned_wires is not None)
         if routed:
             key = ordered[0]["group"]
             strides[key] = max(strides.get(key, 0), len(data))
@@ -400,34 +492,73 @@ def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, 
     return parts
 
 
-def verify_manifest_formats(filename, row, expected, mixed_formats):
-    if expected == "BF16":
+def _require_mcw1_scheme(name, module, scheme, head):
+    """An MCW1 lookup scheme states the manifest body; scale knobs live on the manifest/role only (Tessera C11)."""
+    spec = parse_mcw1_format(mcw1_module_format(module))
+    expected = dict(family=MCW1_FAMILY, structure="embedding_gather", body="MCW1", kind=spec.kind, k_hot=spec.k_hot,
+                    k_cold=spec.k_cold, split_row=spec.split_row, rows=module["rows"], columns=module["cols"],
+                    roles=[["embed_tokens", module["rows"]]], wire_bytes=module["container_bytes"], tp_axis="column")
+    extra = set(scheme) - set(expected) - {"source_target"} - (
+        {"activation_contract"} if scheme.get("activation_contract") == "bf16_unquantized" else set())
+    require(not head and module.get("tp_axis") == "column" and not extra
+            and {k: scheme.get(k) for k in expected} == expected,
+            f"MCW1 scheme differs from manifest at {name}")
+
+
+def _require_mcw1_member(module, blob, error):
+    """The encoded unit states its rows, bands and tile headers; each rank's carries and bytes are the manifest's."""
+    fmt = mcw1_module_format(module)
+    spec, ranks, shape = parse_mcw1_format(fmt), module.get("resident_bytes_by_rank"), [module["rows"], module["cols"]]
+    require(isinstance(ranks, list) and ranks, error)
+    fields, carry = mcw1_unit_rank_bytes(blob, len(ranks))
+    require(fields == dict(rows=shape[0], cols=shape[1], kind=spec.kind, k_hot=spec.k_hot, k_cold=spec.k_cold,
+                           split_row=spec.split_row) and carry == module_carry_bytes(module)
+            and ranks == lookup_bytes(fmt, shape, len(ranks), carry_blob_bytes_by_rank=carry)
+            and [module.get("resident_bytes_resident_mode")] == lookup_bytes(fmt, shape, 1, carry_blob_bytes_by_rank=[sum(carry)]),
+            error)
+
+
+def verify_manifest_formats(filename, row, expected, mixed_formats, config):
+    if expected in RAW_EMBEDDING_FORMATS:
         require(not row["modules"] and not row["groups"] and len(row["tensors"]) == 1
-                and is_embedding_weight(row["tensors"][0]) and row["passthrough_bytes"] == row["payload_bytes"],
+                and is_embedding_weight(row["tensors"][0], config) and row["passthrough_bytes"] == row["payload_bytes"]
+                and ("host_pinned" in row) == (expected == HOST_BF16_FORMAT)
+                and row.get("embed_placement") in ((None, "device") if expected == "BF16" else (None,)),
                 "invalid raw embedding shard")
+        ties = tie_word_embeddings_flags(config)
+        require(expected != HOST_BF16_FORMAT or ties and all(tie is False for tie in ties),
+                "BF16_HOST requires tie_word_embeddings explicitly false")
         return {}
     require(bool(row["modules"]) == (expected is not None), f"frame roster differs in shard {filename}")
     if expected is None:
         return {}
+    ties = tie_word_embeddings_flags(config)  # an MCW1 lookup needs an explicitly untied head (WIRE.md D6)
+    require(not str(expected).startswith(MCW1_FAMILY) or ties and all(tie is False for tie in ties),
+            "an MCW1 lookup requires tie_word_embeddings explicitly false")
     (name, module), = row["modules"].items()
     tensors = {role["tensor"] for role in module["roles"]}
     mixed = expected in mixed_formats
     units = row["role_units"] if mixed else {tensor: tensor.removesuffix(".weight") for tensor in tensors}
     require(units.keys() == tensors and len(set(units.values())) == len(tensors),
             f"role unit roster differs in shard {filename}")
-    formats, _ = module_role_formats(module, units)
-    require(block_format_key(formats) == expected and (not mixed or min(formats.values()) == mixed_formats[expected]),
+    candidates = row.get("role_formats", {}).values() if mixed else (expected,)
+    formats, _ = module_role_formats(module, units, candidates=candidates)
+    require(block_format_key(formats) == expected and row.get("role_formats", formats) == formats
+            and (not mixed or mixed_representative(formats.values()) == mixed_formats[expected]),
             f"frame format differs in shard {filename}")
     return dict(role_formats_sha256=expected, role_units=units) if mixed else {}
 
 
 def _verify_expert_rates(name, module, declared):
-    from tessera.expert_classes import build_expert_metadata
-    from tessera.metadata import routed_native_library
+    from tessera.metadata import ROUTES, routed_native_library
+    from .activation_operators import family_default_scale_group_k, grid_family
 
+    family = grid_family(ROUTES[module["family"]]["grids"][0])
     matrix = routed_rungs((r["expert"], r["role"], r["q256"]) for r in module["roles"])
     rates = {"w13": [row[:2] for row in matrix], "w2": [row[2:] for row in matrix]}
-    metadata = build_expert_metadata(rates, target=name)
+    metadata = role_expert_metadata(module["roles"], family=family, target=name,
+                                    default_k=module.get("scale_group_k", family_default_scale_group_k(family)),
+                                    declared=any("scale_group_k" in c for c in module["expert_classes"]))
     ids = metadata["expert_ids"]
     slots = {expert: slot for slot, expert in enumerate(ids)}
     require(all(codec.encoded(module[key]) == codec.encoded(value) == codec.encoded(declared[key])
@@ -472,7 +603,7 @@ def require_fixed_source_identity(expected, actual):
         require(expected.get(name) == identity, f"fixed source tensor dtype, shape or content differs at {name}")
 
 
-def verify_catalog_shards(root, recipe, catalog):
+def verify_catalog_shards(root, recipe, catalog, *, stored_blobs=None):
     from .model_profiles import profile_from_config
 
     config = recipe["config"]
@@ -507,16 +638,20 @@ def verify_catalog_shards(root, recipe, catalog):
         headers = {path: (header, start, size)}
         remaining = set(tensors)
         require(len(row["groups"]) == len(row["modules"]), f"config groups differ in catalog shard {filename}")
-        format_binding = verify_manifest_formats(filename, row, catalog.frame_formats.get(filename), catalog.mixed_formats)
-        if catalog.frame_formats.get(filename) == "BF16":
+        format_binding = verify_manifest_formats(filename, row, catalog.frame_formats.get(filename), catalog.mixed_formats, config)
+        if (raw := catalog.frame_formats.get(filename)) in RAW_EMBEDDING_FORMATS:
             tensor, = remaining
             owner, runtime = censused_embedding_owner(tuple(config["architectures"]), tensor)
             begin, end = header[tensor]["data_offsets"]
             source = [header[tensor]["dtype"], header[tensor]["shape"], file_range_sha256hex(path, start + begin, end - begin)]
+            host = ({"host_pinned": host_pinned_record(tensor, source[1], catalog.parallelism["tp_size"])}
+                    if raw == HOST_BF16_FORMAT else {})
             require(source == fixed_source["lookup_source"] and source[0] == "BF16"
                     and owners[blocks[filename]] == [owner, runtime] and row.get("runtime_module", owner) == runtime
-                    and tensor not in fixed_source["bytes"], "raw embedding differs from the source or owner")
-            frames[filename] = dict(lookup_source=source, **frame_module_identity(owner, runtime))
+                    and tensor not in fixed_source["bytes"] and row.get("host_pinned") == host.get("host_pinned"),
+                    "raw embedding differs from the source or owner")
+            placement = {"embed_placement": "device"} if raw == "BF16" and row.get("embed_placement") == "device" else {}
+            frames[filename] = dict(lookup_source=source, **host, **placement, **frame_module_identity(owner, runtime))
             embeddings.append(source[1][0])
             continue
         if row["modules"]:
@@ -526,7 +661,8 @@ def verify_catalog_shards(root, recipe, catalog):
             head = len(roles) == 1 and roles[0]["tensor"].removesuffix(".weight") in head_names
             use = TableUse(tables)
             remaining.difference_update(verified_module_tensors(
-                name, module, group, root, mapping, remaining, headers, head=head, tables=use))
+                name, module, group, root, mapping, remaining, headers, head=head, tables=use,
+                stored_blobs=stored_blobs if tables else None))
             if use.used:
                 refs[filename] = sorted(use.used)
             runtime = row.get("runtime_module", name)
@@ -549,12 +685,18 @@ def verify_catalog_shards(root, recipe, catalog):
         for name in remaining:
             require(name not in passthrough, f"duplicate fixed source tensor {name}")
             component = components.get(filename)
-            require(component == ("ple" if name in ple else optional_component(name) or "base"),
+            require(component == ("ple" if name in ple else optional_component(name, config) or "base"),
                     f"wrong checkpoint component for fixed source tensor {name}")
             if component == "ple":
-                require(header[name]["dtype"] == "BF16", f"host PLE tensor must be BF16 at {name}")
+                native = fixed_source.get("ple_shards")
+                if native:
+                    require(native.get(filename) == catalog.shards[filename]["sha256"]
+                            and header[name]["dtype"] == fixed_source["tensors"][name][0],
+                            f"offloaded table differs from source at {name}")
+                else:
+                    require(header[name]["dtype"] == "BF16", f"host PLE tensor must be BF16 at {name}")
                 offloaded[name] = filename
-            embedding = is_embedding_weight(name)
+            embedding = is_embedding_weight(name, config)
             if embedding or name.removesuffix(".weight") in head_names:
                 shape = header[name]["shape"]
                 require(len(shape) == 2, f"expected a vocabulary matrix at {name}")
@@ -654,14 +796,15 @@ def _validate_tokenizer(root, assets, config, rows):
 
 def validate_loader_assets(root, assets, config):
     """Check the processor after the shard pass checks the tokenizer against the weights."""
-    if "vision_config" in config:
+    spec = checkpoint_capabilities(config)
+    if "vision_config" in config and spec.loader_assets.require_native_processor:
         from transformers import AutoProcessor
         from transformers.image_processing_base import ImageProcessingMixin
         from transformers.processing_utils import ProcessorMixin
 
         _native_class(root, assets, "preprocessor_config.json", "image_processor_type")
         processor_class = _native_class(root, assets, "processor_config.json", "processor_class")
-        if config.get("model_type") in {"qwen4_exp", "qwen4_moe"} or "video_preprocessor_config.json" in assets:
+        if spec.loader_assets.require_video_preprocessor or "video_preprocessor_config.json" in assets:
             _native_class(root, assets, "video_preprocessor_config.json", "video_processor_type")
         try:
             processor = AutoProcessor.from_pretrained(root, config=_native_config(config),
@@ -692,14 +835,15 @@ def _render_chat(loader, messages):
 
 def freeze_file(source, destination, digest, size=None):
     """Copy one stream into private package storage and verify the written bytes."""
-    from .io_buffers import copy_extent
+    from . import io_rs
 
+    io_rs.library()  # Resolve before creating the destination.
     with source.open("rb") as src, destination.open("xb") as dst:
         observed = fstat(src.fileno())
         require(S_ISREG(observed.st_mode), f"expected a regular file at {source}")
         count = observed.st_size
         require((size is None or size == count)
-                and copy_extent(src.fileno(), dst.fileno(), 0, count) == digest
+                and io_rs.copy_hash(src.fileno(), dst.fileno(), 0, count) == digest
                 and fstat(src.fileno()).st_size == count, f"file identity differs for {source.name}")
     destination.chmod(0o444)
     return dict(bytes=count, sha256=digest)
@@ -810,6 +954,24 @@ class HubFiles:
                 pass
 
 
+def host_bytes_by_world_rank(pinned, degree):
+    """Host RAM of the pinned lookups at each world rank: one TP-sharded copy in each EP group.
+
+    The checkpoint holds one copy; each EP group pins its own."""
+    tp_host = [sum(ranks) for ranks in zip(*(row["host_resident_bytes_by_rank"] for row in pinned.values()))]
+    return list(world_shards(tp_host, degree)) if pinned else []
+
+
+def parallel_rank_count(parallelism, *, routed=True):
+    """Dense operator fixtures without an explicit world count only TP workers."""
+    require({"tp_size"} <= parallelism.keys() <= {"tp_size", "ep_size", "world_size"}
+            and all(type(n) is int and n > 0 for n in parallelism.values()), "invalid catalog parallelism")
+    tp = parallelism["tp_size"]
+    world = tp * parallelism.get("ep_size", 1)
+    require(parallelism.get("world_size", world) == world, "catalog world_size differs from tp_size * ep_size")
+    return world if routed or tp == 1 or "world_size" in parallelism else tp
+
+
 def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers, sidecar):
     from tessera.metadata import fp4_predicate_record, module_activation_contract, requires_input_global_scale
 
@@ -830,26 +992,54 @@ def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers, si
                     (shard in catalog.components["base"]["shards"] and shard.startswith("embed-tokens-"))
                     or tier_admits(choice.edition, fmt, fixed=True))),
                 f"{choice.edition} checkpoint contains an excluded format")
-        verify_manifest_formats(shard, row, fmt, catalog.mixed_formats)
+        verify_manifest_formats(shard, row, fmt, catalog.mixed_formats, config)
     method = checkpoint_method(module_activation_contract(g["scheme"]["family"], g["scheme"], name)
-                               for name, g in groups.items())
+                               for name, g in groups.items() if g["scheme"]["family"] != MCW1_FAMILY)  # weight-only
     quant = recipe["quantization"]
-    raw = [recipe["shards"][s]["tensors"][0].removesuffix(".weight") for s in selected if catalog.frame_formats.get(s) == "BF16"]
+    raw = {s: recipe["shards"][s]["tensors"][0].removesuffix(".weight") for s in sorted(selected)
+           if catalog.frame_formats.get(s) in RAW_EMBEDDING_FORMATS}
+    pinned = {owner: recipe["shards"][s]["host_pinned"] for s, owner in raw.items()
+              if catalog.frame_formats[s] == HOST_BF16_FORMAT}
     if raw:
-        quant = quant | dict(ignore=sorted(quant["ignore"] + raw))
+        quant = quant | dict(ignore=sorted(quant["ignore"] + list(raw.values())))
+    declared = {owner: "host_pinned" if owner in pinned else "device"
+                for s, owner in raw.items()
+                if owner in pinned or HOST_BF16_FORMAT in catalog.formats
+                or recipe["shards"][s].get("embed_placement") == "device"}
+    if declared:
+        # Tessera C10 can move a raw lookup to host RAM. Any declared or dual-mode menu states its chosen placement.
+        require(tessera_supports_embed_placement(), "the pinned Tessera cannot serve a declared embed_tokens placement")
+        quant["embed_placement"] = declared
     config["quantization_config"] = quant | dict(quant_method=method, config_groups=groups)
     validate_serving_targets(config["quantization_config"], modules, architectures=config.get("architectures"))
     checkpoint_size = sum(catalog.shards[name]["bytes"] for name in selected)
     payload = sum(recipe["shards"][name]["payload_bytes"] for name in selected)
-    passthrough = sum(recipe["shards"][name]["passthrough_bytes"] for name in selected)
-    from tessera.serving_parts import summarize_modules
-    data, record = sidecar
-    totals = summarize_modules(modules, passthrough, checkpoint_size + len(data), sidecar_bytes=len(data))
     evidence = recipe["manifest"]
     routed = {name: row for name, row in modules.items() if row.get("structure") == "routed_moe"}
     moe = evidence["routed_moe"]
     roles = [role for row in routed.values() for role in row["roles"]]
-    if evidence["per_rank"]:
+    parallel = evidence.get("parallelism", {"tp_size": 1})
+    degree = parallel_rank_count(parallel, routed=bool(routed or moe.get("modules")))
+    host = host_bytes_by_world_rank(pinned, degree)
+    disk_copy = sum(row["host_resident_bytes"] for row in pinned.values())
+    passthrough = sum(recipe["shards"][name]["passthrough_bytes"] for name in selected) - disk_copy  # GPU-resident only
+    from inspect import signature
+    from tessera.serving_parts import summarize_modules
+    data, record = sidecar
+    supported = "host_resident_bytes" in signature(summarize_modules).parameters  # Tessera C10
+    kwargs = {"host_resident_bytes": sum(host)} if sum(host) and supported else {}
+    totals = summarize_modules(modules, passthrough, checkpoint_size + len(data), sidecar_bytes=len(data), **kwargs)
+    if sum(host):
+        totals.setdefault("host_resident_bytes", sum(host))
+    if degree > 1:
+        sizes = [0] * degree
+        for shards, row in recipe["resident_backings"]:
+            if not shards or selected.intersection(shards):
+                sizes = [a + b for a, b in zip(sizes, row, strict=True)]
+        totals["per_rank"] = dict(**parallel, mtp_draft_layers=draft_layers,
+            ranks=[dict(rank=i, items=dict(resident_tensors_bytes=n), total_bytes=n) for i, n in enumerate(sizes)],
+            note="The census covers the text model and excludes optional heads.")
+    elif evidence["per_rank"]:
         items = dict(
             routed_moe_resident_mode_bytes=sum(row["resident_bytes_resident_mode"] for row in routed.values()),
             dense_static_input_scale_bytes=4 * sum(
@@ -859,12 +1049,18 @@ def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers, si
             mtp_draft_embed_head_duplicate_bytes=recipe["mtp_duplicate_bytes"] if choice.mtp else 0)
         if emb_mods := [row for row in modules.values() if row.get("structure") == "embedding_gather"]:
             items["embedding_gather_bytes"] = sum(row["resident_bytes_resident_mode"] for row in emb_mods)
-        totals["per_rank"] = dict(tp_size=1, mtp_draft_layers=draft_layers,
+        totals["per_rank"] = dict(**parallel, mtp_draft_layers=draft_layers,
                                   ranks=[dict(rank=0, items=items, total_bytes=sum(items.values()))],
                                   note="These line items exclude other dense tensors and passthrough tensors.")
+    for row in totals.get("per_rank", {}).get("ranks", ()) if host else ():
+        if size := host[row["rank"]]:
+            row["host_resident_bytes"] = size
     manifest = {key: evidence[key] for key in ("git", "source", "serving_gate", "requires_lanes")}
+    manifest.update({key: evidence[key] for key in WINDOW_POLICY_KEYS if key in evidence})
     if record:
         manifest["shared_alphabets"] = record
+    if pinned:
+        manifest["host_pinned_modules"] = pinned
     manifest.update(modules=modules, totals=totals, catalog_sha256=codec.sha256(catalog.index),
                     optional_heads=dict(vision=choice.vision, mtp=choice.mtp), required_engine_args=list(args),
                     vllm_fp4_predicate=fp4_predicate_record(method, recipe["quantization"]["format"],

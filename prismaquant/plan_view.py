@@ -12,7 +12,7 @@ import re
 from typing import Any, Literal
 
 from . import pact_campaign_roles as roles
-from .activation_operators import candidate_format, grid_family
+from .activation_operators import candidate_format, grid_family, is_mcw1_format, mcw1_entry_format
 from .contract_checks import Contract
 from .digests import DIRECT_ASCII_STRICT as codec
 from .model_structure_metadata import read_structure_document
@@ -21,12 +21,16 @@ from .pact_planning_contracts import (
     check_numeric_class_compat as check_numeric_class_compat,
 )
 from .pact_campaign_roles import PROJECTIONS, embedding_owner, is_embedding_weight
+from .pact_embedding import (
+    HOST_BF16_FORMAT, embed_host_resident_bytes, embedding_menu, is_raw_embedding_format, lookup_bytes, module_carry_bytes,
+    rank_bytes,
+)
 
 _check = Contract()
 _Doc = Mapping[str, Any]
 _Shape = tuple[int, int]
 _Kind = Literal["body", "lm_head", "embed_tokens", "mtp", "passthrough"]
-_role_formats: Callable[[_Doc, dict[str, str]], tuple[dict[str, str], str]] = roles.module_role_formats
+_role_formats: Callable[..., tuple[dict[str, str], str]] = roles.module_role_formats
 _check_owners: Callable[[dict[str, tuple[str, str]]], None] = roles.require_distinct_block_owners
 _component: Callable[[str], str | None] = roles.optional_component
 
@@ -143,7 +147,7 @@ def _body_members(plan: _Doc, profile: _Doc | None, topology: _Doc | None) -> di
     return grouped
 
 
-def _manifest_roles(info: _Doc, tensors: dict[str, str]) -> tuple[dict[str, str], dict[str, _Shape]]:
+def _manifest_roles(info: _Doc, tensors: dict[str, str], candidates: Sequence[str]) -> tuple[dict[str, str], dict[str, _Shape]]:
     shapes: dict[str, _Shape] = {}
     for tensor, parts in groupby(info["roles"], key=lambda r: r["tensor"]):
         if tensor not in tensors or tensors[tensor] in shapes:
@@ -161,12 +165,15 @@ def _manifest_roles(info: _Doc, tensors: dict[str, str]) -> tuple[dict[str, str]
         shapes[tensors[tensor]] = rows, k
     if tuple(shapes) != tuple(tensors.values()):
         raise ValueError("manifest members differ from the plan")
-    formats, _ = _role_formats(info, tensors)
+    formats, _ = _role_formats(info, tensors, candidates=candidates)
     return formats, shapes
 
 
 def _entry_format(entry: _Doc) -> str:
-    return candidate_format(f"{grid_family(entry['grid'])}_R{entry['q256']}", entry.get("activation_contract"))
+    if entry.get("body") == "MCW1":
+        return mcw1_entry_format(entry)
+    return candidate_format(f"{grid_family(entry['grid'])}_R{entry['q256']}", entry.get("activation_contract"),
+                            scale_group_k=entry.get("scale_group_k"))
 
 
 def _vocabulary_partition(rows: int, tp: int, rank: int) -> tuple[int, int, int]:
@@ -176,19 +183,60 @@ def _vocabulary_partition(rows: int, tp: int, rank: int) -> tuple[int, int, int]
     return partition(rows, tp, rank)
 
 
+def _mcw1_ranks(embedding: _Doc, fmt: str, info: _Doc | None, fitted: object = None) -> list[int]:
+    """Stage 0 states closed-form bytes and a kind 1 estimate. An MCW1 export is fitted to the TP ranks
+    (``--fit-tp-size``) and states the carries of each rank."""
+    shape, planned = embedding["shape"], list(embedding["resident_bytes_by_rank"])
+    if planned != lookup_bytes(fmt, shape, len(planned)):
+        raise ValueError("embedding rank bytes differ from the MCW1 plan pricing")
+    if info is None:
+        return planned
+    carry = module_carry_bytes(info)
+    if carry is None:
+        raise ValueError("an MCW1 kind 1 manifest needs its carry bytes")
+    exact = lookup_bytes(fmt, shape, len(planned), carry_blob_bytes_by_rank=carry)
+    whole, = lookup_bytes(fmt, shape, 1, carry_blob_bytes_by_rank=[sum(carry)])
+    if (fitted != len(planned) or info.get("resident_bytes_resident_mode") != whole
+            or info.get("resident_bytes_by_rank") != exact):
+        raise ValueError("embedding manifest differs from its MCW1 carry pricing or TP fit")
+    return exact
+
+
 def _rank_prices(module: str, prices: Sequence[int] | None, info: _Doc | None,
-                 embedding: _Doc, tp: int) -> tuple[int, ...]:
+                 embedding: _Doc, tp: int, *, host_record: _Doc | None = None,
+                 has_manifest: bool = False) -> tuple[int, ...]:
     if module == embedding.get("owner"):
         expected = tuple(embedding["resident_bytes_by_rank"])
         if len(expected) != tp or (prices is not None and tuple(prices) != expected):
             raise ValueError("embedding rank bytes differ from plan")
+        fmt, (rows, cols) = embedding["format"], embedding["shape"]
         for rank, size in enumerate(expected):
-            width, start, stop = _vocabulary_partition(embedding["shape"][0], tp, rank)
-            raw = embedding["format"] == "BF16"
+            width, start, stop = _vocabulary_partition(rows, tp, rank)
             _check.integer(size, where=module, minimum=0)
-            valid = size == width * embedding["shape"][1] * 2 if raw else (size > 0) == (start < stop)
+            # A host lookup holds no CUDA bytes; its host bytes are the unpadded rows of each shard.
+            valid = (size == width * cols * 2 if fmt == "BF16" else size == 0 if fmt == HOST_BF16_FORMAT
+                     else (size > 0) == (start < stop))
             if not valid:
                 raise ValueError(f"embedding price differs from rank {rank} ownership")
+        expected_host = embed_host_resident_bytes(rows, cols, tp)
+        raw_host = embedding.get("host_resident_bytes_by_rank")
+        plan_host = raw_host.get(fmt) if isinstance(raw_host, Mapping) else raw_host
+        if fmt == HOST_BF16_FORMAT:
+            if plan_host is not None and list(plan_host) != expected_host:
+                raise ValueError("embedding host bytes differ from the vocabulary shards")
+            if has_manifest:
+                if not isinstance(host_record, Mapping):
+                    raise ValueError("embedding host manifest differs from plan")
+                if (host_record.get("tensor") != embedding["tensor"]
+                        or host_record.get("placement") != "host_pinned"
+                        or [host_record.get("rows"), host_record.get("cols")] != list(embedding["shape"])
+                        or host_record.get("resident_bytes") != 0
+                        or list(host_record.get("resident_bytes_by_rank", ())) != [0] * tp
+                        or list(host_record.get("host_resident_bytes_by_rank", ())) != expected_host
+                        or host_record.get("host_resident_bytes") != sum(expected_host)):
+                    raise ValueError("embedding host manifest differs from the vocabulary shards")
+        elif host_record is not None:
+            raise ValueError("unexpected host_pinned_modules record for non-host embedding")
         if info is not None:
             whole = _check.integer(info["resident_bytes_resident_mode"], where=module, minimum=1)
             fitted = tuple(info["resident_bytes_by_rank"])
@@ -249,6 +297,8 @@ def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _
     members = _body_members(plan, profile, topology)
     native = dict(plan["producer_modules"])
     native.update({m: s["source"] for m, s in plan["stacks"].items()})
+    if (lane := plan.get("lane", "tessera")) != "tessera":
+        raise ValueError(f"plan_view requires a tessera plan, got lane={lane!r}")
     runtime = dict(plan["runtime_modules"])
     if (not members or members.keys() != runtime.keys() or members.keys() != native.keys()
             or plan["producer_modules"].keys() & plan["stacks"].keys()):
@@ -282,14 +332,23 @@ def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _
             fmt = embedding["reference_format"]
             if manifest is not None:
                 info = manifest["modules"].get(owner)
-                fmt = _role_formats(info, {sources[owner]: owner})[0][owner] if info is not None else "BF16"
-            if fmt not in embedding["formats"]:
+                fmt = (_role_formats(info, {sources[owner]: owner}, candidates=embedding["formats"])[0][owner]
+                       if info is not None else HOST_BF16_FORMAT if manifest.get("host_pinned_modules") else "BF16")
+            # A manifest that pins the lookup was exported for the discrete target that Stage 3 priced.
+            pinned = manifest is not None and bool(manifest.get("host_pinned_modules"))
+            if fmt not in embedding_menu(embedding, plan.get("unified_memory", False if pinned else None)):
                 raise ValueError("unplanned embedding format")
-            if fmt == "BF16":
+            if is_raw_embedding_format(fmt):
                 raw_lookup = owner
+            by_rank = embedding["resident_bytes_by_rank"]
+            ranks = by_rank[fmt] if fmt in by_rank else rank_bytes(embedding, fmt)
             embedding = dict(embedding, format=fmt, entry=embedding["entries"].get(fmt),
-                             resident_bytes_by_rank=embedding["resident_bytes_by_rank"][fmt])
+                             resident_bytes_by_rank=ranks)
         fixed[owner] = _check.string(embedding["format"], where="embedding format")
+        if is_mcw1_format(fixed[owner]):
+            lookup = manifest["modules"].get(owner) if manifest is not None else None
+            fitted = (manifest or {}).get("totals", {}).get("per_rank", {}).get("tp_size")
+            embedding = dict(embedding, resident_bytes_by_rank=_mcw1_ranks(embedding, fixed[owner], lookup, fitted))
         if not raw_lookup and _entry_format(embedding["entry"]) != fixed[owner]:
             raise ValueError("embedding format differs from entry")
     if "mtp_plan" in plan:
@@ -321,6 +380,8 @@ def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _
         raise ValueError("unknown resident price owner")
 
     layers = {b["module"]: b["layer_index"] for b in (topology or {}).get("blocks", ()) if "layer_index" in b}
+    menus = {b["module"]: tuple(f for _, f in b["candidate_formats"])
+             for b in (topology or {}).get("blocks", ()) if b.get("candidate_formats")}
     frames = []
     for m, names in members.items():
         if not names:
@@ -331,7 +392,8 @@ def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _
         if manifest is not None and m != raw_lookup:
             if not info:
                 raise ValueError(f"missing manifest roles for {m}")
-            formats, shapes = _manifest_roles(info, {sources[n]: n for n in names})
+            candidates = (fixed[m],) if m in fixed else menus.get(m, tuple(plan.get("format_entries", ())))
+            formats, shapes = _manifest_roles(info, {sources[n]: n for n in names}, candidates)
         count = _check.integer(stacks[m]["experts"], where=m, minimum=1) if m in stacks else 0
         if count and len(names) != len(PROJECTIONS) * count:
             raise ValueError(f"incomplete routed stack {m}")
@@ -367,7 +429,12 @@ def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _
                 raise ValueError(f"wrong fixed format for {m}")
             units.append(DeployedUnit(name, tensor, m, kind, fmt, shape,
                                       _unit_shape(local, name) if local is not None else None, layer, expert))
-        resident = _rank_prices(m, prices.get(m), info, embedding, plan["tensor_parallel"])
+        host_modules = (manifest.get("host_pinned_modules") or {}) if manifest is not None else {}
+        host_record = host_modules.get(m)
+        if manifest is not None and m == embedding.get("owner") and host_modules and host_record is None:
+            raise ValueError("embedding host manifest names a different owner")
+        resident = _rank_prices(m, prices.get(m), info, embedding, plan["tensor_parallel"],
+                                host_record=host_record, has_manifest=manifest is not None)
         frames.append(_Frame(runtime[m], tuple(units), count, resident))
     return tuple(frames)
 

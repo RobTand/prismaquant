@@ -54,6 +54,9 @@ from .tessera_formats import (
     TesseraFormatError,
     family_q256_bounds,
     get_tessera_family,
+    mx_scale_bits_q256 as mx_scale_bits_q256,
+    mx_scale_bytes,
+    lut_scale_bytes,
     scale_plane_name,
     tessera_wire_recipe,
 )
@@ -334,6 +337,12 @@ TESSERA_SOURCE_STATES = {
         "wire_recipes.py": "a45c3115906b750027127ca682fa260ba5d554d4a6dc7ec29c6ace99df87295d",
         "grammar.py": "87e5b33b8e8c11c5f3e2b97c5e5055ecef5d83dd6ec2ae248df4564b454891e4",
     },
+    "reader-pin-fd7b0af2": {
+        "commit": "fd7b0af2d198846d243c71414a763b6dd2ebd17e",
+        "export.py": "a57115e6fc1a7c2bb1c055c253d4db0e49727ced2e375a65141a571df0f94740",
+        "wire_recipes.py": "b890b696518ec289a40fb8a240d166e942ae3b90d64250286cf7bae0976d4575",
+        "grammar.py": "ef3c8ff706c045be27ea2015d1f56deee6cf96e8726019e11eb098c1b53c4058",
+    },
     "unpinned-working-checkout-a9eb572e": {
         "commit": "a9eb572e1b90b17f716562192910681e65430fba",
         "export.py":
@@ -367,6 +376,7 @@ TESSERA_GRAMMAR_DIGESTS = frozenset({
     "ba216df21824500f83cd347ec5da1c6eb112eaa67fd6bffc9c28d3121aebc0e8",
     "9bafb08dc651b8c7bef98e1f5a227b7d3995c00b86ea42f0860458bdc0c4b1d5",
     "87e5b33b8e8c11c5f3e2b97c5e5055ecef5d83dd6ec2ae248df4564b454891e4",
+    "ef3c8ff706c045be27ea2015d1f56deee6cf96e8726019e11eb098c1b53c4058",
 })
 
 #: The states whose ``export.py`` bytes produce the same wire for the two
@@ -386,7 +396,7 @@ TESSERA_EQUIVALENT_SOURCE_STATES = (
     "reader-pin-a5f3b232", "reader-pin-b40c93cb",
     "reader-pin-2dbac191", "reader-pin-fca4c6ce0", "reader-pin-8bf496ab",
     "reader-pin-ea05d50e", "reader-pin-d983ef2d", "reader-pin-47c9d81b", "reader-pin-4313b26b",
-    "reader-pin-d4cc5464", "reader-pin-23b4a4c1", "reader-pin-d5fab080",
+    "reader-pin-d4cc5464", "reader-pin-23b4a4c1", "reader-pin-d5fab080", "reader-pin-fd7b0af2",
 )
 
 
@@ -711,18 +721,20 @@ def live_pins() -> DomainPins:
 #: destination/name validation (e4f8cb92f), and export_serving.py adds #2977 (hout_diags partition options),
 #: #2905/#2959 cached embedding/blob prefetch, and #3003/#3004 export speedups.
 #: At d5fab08085aa (v89), export.py, wire_recipes.py and grammar.py match the bytes at 8c6fa26cd7fe.
+#: At fd7b0af2d198 (v89), grammar.py only adds the window_source names and validators. wire_recipes.py
+#: and export.py add the E4M3 MX wire only for an explicit scale_group_k or explicit scale_plane=MX with a valid group, so default recipes stay unchanged.
 FROZEN_PINS = DomainPins(
-    reader_dev_pin_commit="d5fab08085aa2551cfaa8a69d392cc5c262f7fb9",
+    reader_dev_pin_commit="fd7b0af2d198846d243c71414a763b6dd2ebd17e",
     reader_dev_pin_contract_sha256=(
-        "5884ee14d92bb99e795b2795fa428df68aa50be722a9f69efba2c80d727565f7"
+        "30ffb63da2cd8daaf5a7c3484c09723061a8ffdea28c8be2d3fbaeb87707acef"
     ),
-    serving_runtime_pinned_commit="d5fab08085aa2551cfaa8a69d392cc5c262f7fb9",
+    serving_runtime_pinned_commit="fd7b0af2d198846d243c71414a763b6dd2ebd17e",
     serving_runtime_pinned_version="1.89.0",
     serving_runtime_pinned_contract_sha256=(
-        "5884ee14d92bb99e795b2795fa428df68aa50be722a9f69efba2c80d727565f7"
+        "30ffb63da2cd8daaf5a7c3484c09723061a8ffdea28c8be2d3fbaeb87707acef"
     ),
     producer_installed_contract_sha256=(
-        "5884ee14d92bb99e795b2795fa428df68aa50be722a9f69efba2c80d727565f7"
+        "30ffb63da2cd8daaf5a7c3484c09723061a8ffdea28c8be2d3fbaeb87707acef"
     ),
 )
 
@@ -1118,24 +1130,24 @@ class ByteAccount:
 
 def byte_account(
     family: "str | TesseraFamily", rate_q256: int, shape: Sequence[int],
-    *, structure: "str | None" = None,
+    *, structure: "str | None" = None, scale_group_k: int | None = None,
 ) -> ByteAccount:
-    """Exact serialized bytes for one candidate at one shape, by component.
+    """Price the serialized components of one candidate at one shape.
 
-    Delegates to ``tessera_footprint.tessera_tensor_payload_breakdown`` and
-    re-labels its planes; it computes no size of its own. ``structure`` selects
-    the existing served recipe; ``None`` preserves research accounting.
-    A second accountant
-    is the defect PrismaQuant #126 was, so this one only reads.
+    ``structure`` selects the served recipe. The footprint supplies the default
+    layout and its container cost. For a different LUT group size, replace
+    the scale plane bytes and keep the footprint's container cost.
     """
     from .tessera_footprint import tessera_tensor_payload_breakdown
 
-    spec = get_tessera_family(family)
-    rows, columns = int(shape[0]), int(shape[1])
+    from .tessera_formats import pricing_family
+
+    spec, scale_group_k = pricing_family(family, rate_q256, scale_group_k)
     payload = tessera_tensor_payload_breakdown(
-        (rows, columns), family=spec.name, body_rate_q256=int(rate_q256),
+        shape, family=spec.name, body_rate_q256=int(rate_q256),
         structure=structure,
     )
+    rows, columns = shape
     table = int(payload["alphabet_bytes"])
     descendant = int(payload["descendant_bytes"])
     # The sidecar header and the container side bytes (manifest, container
@@ -1150,7 +1162,8 @@ def byte_account(
     # what is left.  Deriving the pair by subtraction rather than by a second
     # formula is deliberate: the total is the exporter's, and any component
     # this module invented could disagree with it.
-    scale = _scale_plane_bytes(spec, payload, rows, columns)
+    plane = str(payload["scale_contract"])
+    scale = _scale_plane_bytes(plane, rows, columns)
     body = total - table - descendant - header - scale
     if body < 0:
         raise TesseraFormatError(
@@ -1158,31 +1171,33 @@ def byte_account(
             f"{table + descendant + header + scale} exceeds the exporter's "
             f"total {total}; the plane labelling is wrong, not the total"
         )
+    if spec.name == "TESSERA_E4M3_K1" and scale_group_k is not None:
+        plane = "mx"
+        new_scale = mx_scale_bytes(rows, columns, scale_group_k)
+        total += new_scale - scale
+        scale = new_scale
+    elif plane == "lut16" and scale_group_k not in (None, 16):
+        new_scale = lut_scale_bytes(rows, columns, scale_group_k)
+        total += new_scale - scale
+        scale = new_scale
     return ByteAccount(
         family=spec.name, rate_q256=int(rate_q256), rows=rows, columns=columns,
         body_kind=str(payload["body_kind"]),
-        scale_plane=str(payload["scale_contract"]),
+        scale_plane=plane,
         table_width_bits=int(payload["window_bits"]),
         body_bytes=body, table_bytes=table, descendant_bytes=descendant,
         scale_bytes=scale, alignment_and_header_bytes=header,
         total_bytes=total,
-        exact_bits_per_weight=Fraction(*payload["exact_bpw_rational"]),
+        exact_bits_per_weight=Fraction(total * 8, rows * columns),
     )
 
 
-def _scale_plane_bytes(
-    spec: TesseraFamily, payload: Mapping[str, object], rows: int, columns: int,
-) -> int:
-    """Bytes the resolved scale plane charges this unit.
-
-    CHANNEL is one fp16 per output row (``tessera.layout._counts_for``).  The
-    block planes charge per position and are already inside the body figure the
-    payload reports, so they contribute nothing separable here and are zero
-    rather than double-counted.
-    """
-    plane = str(payload["scale_contract"])
+def _scale_plane_bytes(plane: str, rows: int, columns: int) -> int:
+    """Split out the CHANNEL and LUT planes from the default footprint."""
     if plane == "channel":
         return 2 * rows
+    if plane == "lut16":
+        return lut_scale_bytes(rows, columns)
     return 0
 
 

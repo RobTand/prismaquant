@@ -1,9 +1,4 @@
-"""The measured-price kernel's process boundary, checked against stand-in binaries.
-
-The real kernel's bit-for-bit agreement with Python is shown by
-rust/crates/pq-measured-prices-rs/differential.py in the Flux job that builds it.
-"""
-import contextlib
+"""Check the real bootstrap kernel and pinned stand-ins for its process boundary."""
 import json
 import os
 import stat
@@ -14,7 +9,7 @@ import pytest
 
 from prismaquant import measured_prices_rs as bridge
 from prismaquant.digests import bytes_sha256hex
-from prismaquant.measured_runtime_prices import bootstrap_sum
+from prismaquant.measured_runtime_prices import RuntimePriceError, bootstrap_sum
 
 ROWS = [[1.0, 2.5, 3.0], [0.5, 0.7, 0.9, 1.1]]
 REPLIES = {
@@ -38,9 +33,7 @@ def record(tmp_path, reply):
             f"print(json.dumps({reply!r}))")
 
 
-def test_the_python_reference_spawns_no_kernel(monkeypatch):
-    monkeypatch.setattr(bridge, "kernel", contextlib.nullcontext)
-    monkeypatch.setattr(bridge.subprocess, "run", lambda *a, **k: pytest.fail("spawned a kernel"))
+def test_real_kernel_percentiles():
     result = bootstrap_sum(ROWS, draws=200, seed=237)
     assert [result["p2.5"], result["p50"], result["p97.5"]] == [1.6, 3.3, 4.0]
 
@@ -62,9 +55,6 @@ def test_configured_kernel_needs_its_pin_and_never_falls_back_silently(tmp_path,
 
 
 def test_bootstrap_wire_and_decline(tmp_path, monkeypatch):
-    with monkeypatch.context() as reference:
-        reference.setattr(bridge, "kernel", contextlib.nullcontext)
-        expected = bootstrap_sum(ROWS, draws=200, seed=3)
     seen = kernel(tmp_path, monkeypatch, record(tmp_path, REPLIES["values"]))
     result = bootstrap_sum(ROWS, draws=200, seed=-(2**40 + 5), offset_ms=2)
     assert (result["p2.5"], result["p50"], result["p97.5"]) == (1.5, 2.5, 3.5)
@@ -73,17 +63,16 @@ def test_bootstrap_wire_and_decline(tmp_path, monkeypatch):
     assert (request["seed_key"], request["indices"], request["offset_ms"]) == ([5, 256], [5, 100, 195], 2.0)
     assert request["rows"] == ROWS and request["multiplicities"] is None
     kernel(tmp_path, monkeypatch, record(tmp_path, REPLIES["decline"]))
-    assert bootstrap_sum(ROWS, draws=200, seed=3) == expected
+    with pytest.raises(RuntimeError, match="declined bootstrap: stand-in"):
+        bootstrap_sum(ROWS, draws=200, seed=3)
 
 
 @pytest.mark.parametrize("rows, kwargs", [
     ([[1, 2, 3]], {}), ([[]], {}), ([[float("nan")]], {}), ([], {}), (ROWS, {"offset_ms": 2**60})])
 def test_inputs_outside_the_exact_subset_never_reach_the_kernel(tmp_path, monkeypatch, rows, kwargs):
     seen = kernel(tmp_path, monkeypatch, record(tmp_path, REPLIES["values"]))
-    try:
+    with pytest.raises(RuntimePriceError):
         bootstrap_sum(rows, draws=20, seed=1, **kwargs)
-    except Exception:  # the reference decides, and may refuse (empty rows)
-        pass
     assert not seen.exists()
 
 
@@ -149,10 +138,11 @@ def test_a_malformed_ok_reply_is_refused(tmp_path, monkeypatch, reply):
         bootstrap_sum(ROWS, draws=10, seed=1)
 
 
-def test_a_count_outside_the_native_subset_declines_to_python(tmp_path, monkeypatch):
+def test_a_count_outside_the_native_subset_refuses(tmp_path, monkeypatch):
     seen = kernel(tmp_path, monkeypatch, record(tmp_path, REPLIES["values"]))
-    result = bootstrap_sum([[1.0]], draws=10, seed=1, multiplicities=[2**64])
-    assert (result["p2.5"], result["p50"], result["p97.5"]) == (2.0**64,) * 3 and not seen.exists()
+    with pytest.raises(RuntimePriceError, match="multiplicities"):
+        bootstrap_sum([[1.0]], draws=10, seed=1, multiplicities=[2**64])
+    assert not seen.exists()
 
 
 @pytest.mark.parametrize("text", [

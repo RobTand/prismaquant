@@ -12,7 +12,7 @@ import numpy as np
 from scipy.optimize import brentq, isotonic_regression
 
 from .activation_operators import (
-    FAMILY_ACTIVATIONS, candidate_activation, candidate_format, resolve_activation_contract, weight_format,
+    FAMILY_ACTIVATIONS, base_rate_format, candidate_activation, candidate_format, candidate_scale_group_k, resolve_activation_contract, weight_format,
 )
 from .digests import bytes_sha256hex, chunks_sha256hex
 
@@ -62,8 +62,8 @@ def sparse_pact_anchors(domain: PACTDomain, *, qualified_rates=None) -> tuple[in
     """Probe both ends of the active band and the low-rate scale-plane knee."""
     knees = {
         "TESSERA_E2M1_K2": (128, 256, 384, 512, 640, 768, 896, 1024),
-        "TESSERA_E4M3_K1": (256, 384, 512, 640, 768, 1024, 1408, 1792, 2048),
-        "TESSERA_BF16_K1": (256, 384, 512, 640, 768, 1024, 1536, 2048, 2816, 3584),
+        "TESSERA_E4M3_K1": (256, 384, 512, 640, 768, 896, 1024, 1408, 1792, 2048),
+        "TESSERA_BF16_K1": (256, 384, 512, 640, 768, 896, 1024, 1536, 2048, 2816, 3584),
     }
     rates = domain.rates if qualified_rates is None else tuple(q for q in domain.rates if q in qualified_rates)
     if len(rates) <= 8:
@@ -78,7 +78,7 @@ def _parse_format_lane(fmt: str) -> tuple[str, str, int]:
     if not isinstance(fmt, str) or not fmt.startswith("TESSERA_"):
         raise ValueError(f"unknown Tessera catalog format {fmt!r}")
     base = weight_format(fmt)
-    fam, sep, rate_str = base.rpartition("_R")
+    fam, sep, rate_str = base_rate_format(base).rpartition("_R")
     if not sep or not rate_str.isdigit() or (len(rate_str) > 1 and rate_str.startswith("0")):
         raise ValueError(f"unknown Tessera catalog format {fmt!r}")
     if fam not in FAMILY_ACTIVATIONS:
@@ -102,9 +102,33 @@ def require_b2_measurement(row):
 
 
 def measurement_protocol(doc):
+    """The probe protocol that B2 shards of one draw share. A completion-scoped draw adds its priced logit count."""
     require_b2_measurement(doc)
-    return tuple(doc[k] for k in ("total_seqs", "k_probes", "seed_base", "seq_len",
-                                  "token_scope", "probe_distribution", "temperature", "components"))
+    completion = doc["token_scope"] == "completion"
+    count = doc.get("completion_tokens")
+    if ("completion_tokens" in doc) != completion or completion and (type(count) is not int or count < 1):
+        raise ValueError("a completion-scoped B2 draw, and only one, records a positive completion_tokens")
+    return tuple(doc[k] for k in ("total_seqs", "k_probes", "seed_base", "seq_len", "token_scope", "probe_distribution",
+                                  "temperature", "components", *(("completion_tokens",) if completion else ())))
+
+
+def weight_delta_contracts(doc):
+    """``{format: render and subtraction precision contract}`` of every format a B2 shard prices (None: unversioned)."""
+    formats = {fmt for menu in doc["per_unit"].values() for fmt in menu}
+    contracts = doc.get("weight_delta_contracts")
+    if contracts is None:
+        return dict.fromkeys(formats, doc.get("weight_delta_contract"))
+    if not formats <= contracts.keys():
+        raise ValueError("a B2 shard prices a format with no precision contract")
+    return {fmt: contracts[fmt] for fmt in formats}
+
+
+def require_one_weight_delta(seen, doc, message):
+    """Shards of one decision may price different formats (a head menu, a body menu); a format they share has one
+    precision contract. ``seen`` accumulates ``{format: contract}`` over the shards."""
+    for fmt, contract in weight_delta_contracts(doc).items():
+        if seen.setdefault(fmt, contract) != contract:
+            raise ValueError(message)
 
 
 def observation_lower(row):
@@ -230,6 +254,7 @@ class B2Curve:
     anchors: tuple[tuple[int, float], ...]
     model: DecayModel
     wires: tuple
+    scale_groups: tuple[tuple[int, int], ...] = ()
 
     @classmethod
     def fit(cls, unit, family, structure, activation_contract, rows):
@@ -238,7 +263,7 @@ class B2Curve:
         domain = continuous_domain(family, structure, activation_contract, projection)
         anchors = []
         shape = None
-        wires = {}
+        wires, groups = {}, {}
         for fmt, cell in rows.items():
             fam, operator, q = _parse_format_lane(fmt)
             if (fam, operator) != (family, activation_contract):
@@ -246,6 +271,8 @@ class B2Curve:
             require_b2_measurement(cell)
             value = cell["b2"]
             wires[q] = cell.get("wire_sha256")
+            if k := candidate_scale_group_k(fmt):
+                groups[q] = k
             if type(value) not in (int, float) or not isfinite(value) or value < 0:
                 raise ValueError(f"{unit}: B2 requires finite nonnegative observations")
             if q not in domain.rates or (shape is not None and cell["shape"] != shape):
@@ -257,8 +284,13 @@ class B2Curve:
             raise ValueError(f"{unit}: need at least two distinct B2 anchors")
         q, raw = zip(*anchors)
         model = fit_b2_decay(q, raw)
-        return cls(unit, family, structure, activation_contract, tuple(r for r in domain.rates if q[0] <= r <= q[-1]),
-                   tuple(anchors), model, tuple(sorted(wires.items())))
+        # A rate between two explicit recipes has no declared scale group.
+        rates = q if groups else tuple(r for r in domain.rates if q[0] <= r <= q[-1])
+        return cls(unit, family, structure, activation_contract, rates, tuple(anchors), model,
+                   tuple(sorted(wires.items())), tuple(sorted(groups.items())))
+
+    def format_at(self, q):
+        return candidate_format(f"{self.family}_R{q}", self.activation_contract, scale_group_k=dict(self.scale_groups).get(q))
 
     def prediction(self, q):
         if type(q) is not int or q not in self.rates:
@@ -273,7 +305,7 @@ class B2Curve:
 
     def selection(self, q):
         raw = dict(self.anchors).get(q)
-        return dict(format=candidate_format(f"{self.family}_R{q}", self.activation_contract),
+        return dict(format=self.format_at(q),
                     b2_fit=self.prediction(q), measured_b2=raw, wire_sha256=dict(self.wires).get(q),
                     provenance="measured" if raw is not None else "interpolated")
 
@@ -489,8 +521,13 @@ def plan_ondemand_wire_targets(assignments, existing_catalog, *, directory=None)
     wires = (existing_catalog if isinstance(existing_catalog, WireCatalog)
              else WireCatalog(existing_catalog, Path(".") if directory is None else directory))
     wanted = {(unit, weight_format(fmt)) for assignment in assignments for unit, fmt in assignment.items()}
-    return sorted((unit, family, q) for unit, fmt in wanted if wires.inspect(unit, fmt) is None
-                  for family, _, q in (_parse_format_lane(fmt),))
+    return sorted(wire_target(unit, fmt) for unit, fmt in wanted if wires.inspect(unit, fmt) is None)
+
+
+def wire_target(unit, fmt):
+    family, _, q = _parse_format_lane(fmt)
+    k = candidate_scale_group_k(fmt)
+    return (unit, family, q, k) if k else (unit, family, q)
 
 
 @dataclass(frozen=True)

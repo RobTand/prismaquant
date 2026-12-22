@@ -39,6 +39,7 @@ At e9e959e0/v87 the snapshot includes the 12 additional Qwen4 cells on the deriv
 At 23b4a4c1/v88 the snapshot includes the 16 additional Qwen4 cells on the post-#2949 image bb9a79c4.
 At 8c6fa26c/v88 the contract bytes and all 82 cells are unchanged; only the recorded pin commit moves.
 At d5fab080/v89 the snapshot adds 16 Qwen4 cells on image 008bfe7b and records release 1.89.0.
+At fd7b0af2/v89 it adds 8 Qwen4 cells on image 593d0337, the tessera_mcw1_gather_ row, and an unreleased pin.
 The snapshot queries each Qwen4 cell with its declared activation contract.
 This is an admission snapshot, never compiled/model/performance qualification.
 

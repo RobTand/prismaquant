@@ -1,0 +1,557 @@
+"""Pure PQX schedule validation, cohort rules, and exact wire/resident byte pricing.
+
+Shared between ``pact_v2_binder`` (which binds schedules into PACT v2 solver problems) and
+``pact_v2_promotion`` (which verifies served PQX receipts against pinned schedules) so promotion
+stays decoupled from solver and Tessera internals.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from functools import partial
+
+from . import exl3_lane, pqx_spec, utq_spec
+from .contract_checks import Contract
+from .digests import DIRECT_ASCII_STRICT
+from .utq_lane import trellis_lane
+
+PQX_BYTE_SCOPE = "pqx_safetensors_v1_payload_bytes"
+PQX_COMPAT_STRICT = pqx_spec.COMPAT_STRICT
+PQX_RUNTIME = "vllm-pqx"
+
+_default_check = Contract(ValueError, "coverage_error: ")
+
+
+@dataclass(frozen=True)
+class PqxBlockOption:
+    """Lightweight PQX block option for schedule verification without PACT solver dependencies."""
+    assignment: Mapping[str, str]
+    wire_bytes: int
+    resident_bytes: tuple[int, ...] | None
+
+    @classmethod
+    def from_json(cls, row: Mapping) -> PqxBlockOption:
+        res = row.get("resident_bytes")
+        return cls(
+            assignment=dict(row["assignment"]),
+            wire_bytes=row["wire_bytes"],
+            resident_bytes=None if res is None else tuple(res),
+        )
+
+
+@dataclass(frozen=True)
+class PqxScheduleInfo:
+    """Validated PQX schedule geometry, policy, menus, fixed bytes, and scope identity."""
+    units: Mapping[str, Mapping]
+    gated: bool
+    compat_profile: str
+    must_understand: tuple[str, ...]
+    max_buckets_per_layer: int | None
+    mixed_ok: bool
+    fused: tuple[tuple[str, ...], ...]
+    cohorts: tuple[tuple[str, ...], ...]
+    roles: Mapping[str, tuple[int, int, str]]
+    fixed_wire: int
+    fixed_resident: tuple[int, ...]
+    degree: int
+    runtime: str | None
+    menus: tuple[tuple[object, ...], ...]
+    scope_digest: str
+    unit_formats: Mapping[str, frozenset[str]]
+    offered_formats: frozenset[str]
+    escaped_formats: frozenset[str]  # formats with a row-collapsed cell on at least one unit
+
+
+def _make_pqx_require(check: Contract):
+    def _req(ok, where):
+        check.require(ok, f"invalid PQX {where}")
+    return _req
+
+
+def _unit_allows_half_bits(unit, name, *, check: Contract = _default_check):
+    return pqx_spec.unit_allows_half_bits(unit, name, require=check.require)
+
+
+def extended_assignment_rate(fmt, compat_profile, tokens, *, check: Contract = _default_check):
+    check.require(compat_profile == pqx_spec.COMPAT_EXTENDED, f"{fmt} requires the extended profile")
+    r = exl3_lane.parse_extended_format_name(fmt)
+    required = pqx_spec.extended_leaf_tokens(pqx_spec.EXTENDED_FORMAT, r.k, r.mask)
+    check.require(required <= tokens, f"{fmt} requires {sorted(required)}")
+    return r
+
+
+def pqx_schedule_policy(spec, *, check: Contract = _default_check):
+    profile = spec.get("compat_profile", PQX_COMPAT_STRICT)
+    tokens = spec.get("must_understand", [])
+    limit = spec.get("max_buckets_per_layer")
+    check.require(type(tokens) is list, "PQX must_understand must be a list")
+    mixed_ok, _ = pqx_spec.resolve_cohort_capabilities(profile, tokens)
+    pqx_spec.validate_bucket_limit(profile, limit)
+    return profile, tokens, limit, mixed_ok
+
+
+def pqx_cohorts(units, gated, *, compat_profile=PQX_COMPAT_STRICT, must_understand=(), fused=(),
+                check: Contract = _default_check):
+    """One menu for each dense unit or group of projections that must share a format: one codec family and rate.
+
+    A ``fused`` group of dense units (stacked QKV or gate/up) is one block whose options are whole member tuples."""
+    check.require(isinstance(units, Mapping) and units and type(gated) is bool, "invalid PQX units or gating")
+    mixed_ok, split_ok = pqx_spec.resolve_cohort_capabilities(compat_profile, must_understand)
+    per_expert_ok = mixed_ok or ("native_fp8_fp4" in frozenset(must_understand))
+    stacked = {m: tuple(members) for members in fused for m in members}
+    check.require(len(stacked) == sum(map(len, fused)) and all(len(g) > 1 for g in fused)
+                  and all(units.get(m, {}).get("structure") == "dense" for m in stacked), "invalid fused PQX group")
+    groups, roles = defaultdict(list), {}
+    for name, unit in units.items():
+        check.require(isinstance(name, str) and isinstance(unit, Mapping) and "structure" in unit,
+                      f"{name}: missing PQX structure")
+        structure = unit["structure"]
+        check.require(type(structure) is str and structure in ("dense", "routed_moe"), f"{name}: invalid PQX structure")
+        group = stacked.get(name, name)
+        try:
+            role = pqx_spec.resolve_moe_expert_role(name, unit)
+        except ValueError as exc:
+            raise check.exception(str(exc)) from exc
+        if role is not None:
+            roles[name] = layer, expert, projection = role
+            proj_key = "up" if gated and not split_ok and projection == "gate" else projection
+            group = (layer, expert, proj_key) if per_expert_ok else (layer, proj_key)
+        groups[group].append(name)
+    check.require(len(set(roles.values())) == len(roles), "duplicate PQX expert projection")
+    for members in fused:  # A fused group keeps its declared physical order, whatever the unit order.
+        groups[tuple(members)] = list(members)
+    return groups.values(), roles
+
+
+def _utq_shard_bytes(in_features, out_features, *, rate, has_bias, name, check: Contract = _default_check):
+    try:
+        return utq_spec.utq_linear_bytes(in_features, out_features, rate, has_bias=has_bias)
+    except utq_spec.UtqUnalignedShard as exc:
+        raise check.exception(f"{name}: {exc}") from exc
+
+
+def _trellis_format_rate(fmt, *, check: Contract = _default_check):
+    lane = trellis_lane(fmt)
+    check.require(lane is not None, f"{fmt}: expected an EXL3 or UTQ1 format")
+    try:
+        family, _, rate = lane.format_lane(fmt)
+        return family, rate
+    except ValueError as exc:
+        raise check.exception(f"{fmt}: {exc}") from exc
+
+
+def _leaf_price(fmt, unit, name, compat_profile, tokens, *, check: Contract = _default_check):
+    """The rate (None for a native leaf) and shard byte function of a format. Each codec family owns one branch."""
+    bias = unit.get("has_bias", False)
+    if fmt in pqx_spec.NATIVE_LEAF_FORMATS:
+        check.require(compat_profile == pqx_spec.COMPAT_EXTENDED, f"{fmt} requires the extended profile")
+        return None, partial(pqx_spec.native_linear_bytes, fmt, has_bias=bias)
+    family, q256 = _trellis_format_rate(fmt, check=check)
+    half = _unit_allows_half_bits(unit, name, check=check)
+    if family == utq_spec.FAMILY:
+        check.require(compat_profile == pqx_spec.COMPAT_EXTENDED, f"{fmt} requires the extended profile")
+        rate = utq_spec.parse_utq_format_name(fmt)
+        check.require(half or type(rate) is int, f"{name}: fractional UTQ1 rate disabled")
+        return rate, partial(_utq_shard_bytes, rate=rate, has_bias=bias, name=name, check=check)
+    if family == exl3_lane.EXTENDED_FAMILY:
+        r = extended_assignment_rate(fmt, compat_profile, tokens, check=check)
+        check.require(half or not r.mask, f"{name}: fractional PQX rate disabled")
+        rate, words = r.k, r.words
+    else:
+        rate = pqx_spec.validate_exl3_rate(pqx_spec.q256_to_rate(q256), allow_half_bits=half)
+        words = int(pqx_spec.TILE * rate)
+    return rate, partial(pqx_spec.trellis_linear_bytes, tile_words=words, has_bias=bias)
+
+
+def _vllm_pqx_layout(layout, fmt, unit, name, routed, slab, i, o, *, check: Contract = _default_check):
+    """Resident bytes of one shard on the pinned vllm-pqx runtime, from its contract (principle 14).
+
+    UTQ1 leaves use the contract's leaf formula with the actual bias item size. A routed expert of a layer with an
+    UTQ1 expert (``slab``) holds each plane in a 256 B slab slot, legacy planes included. A routed expert stores no
+    marker (the MoE loader validates and drops both marker kinds). A linear legacy leaf adds the live 4 B mul1 marker
+    and the actual bias item size."""
+    from . import pqx_runtime
+
+    bias = pqx_runtime.bias_itemsize(unit)
+    if utq_spec.is_utq_format_name(fmt):
+        k2 = utq_spec.k2_of(utq_spec.parse_utq_format_name(fmt))
+        rc = pqx_runtime.contract()
+        wire = rc.utq1_leaf_bytes(i, o, k2, bias_itemsize=bias, wire=True)
+        if routed:
+            check.require(not bias, f"{name}: a routed UTQ1 expert has no bias")
+            resident = sum(map(rc.aligned_slab_slot, (i * o * k2 // 16, 2 * i, 2 * o)))
+        else:
+            resident = pqx_runtime.utq_leaf_resident(i, o, k2, bias)
+        return replace(layout, resident_bytes=resident, disk_bytes=wire)
+    if trellis_lane(fmt) is not None and routed:
+        planes = (layout.trellis_bytes, layout.suh_bytes, layout.svh_bytes)
+        rc = pqx_runtime.contract()
+        return replace(layout, resident_bytes=sum(map(rc.aligned_slab_slot, planes)) if slab else sum(planes))
+    if trellis_lane(fmt) is not None:
+        bias_delta = (bias - 2) * layout.out_pad if bias else 0
+        return replace(layout, resident_bytes=layout.resident_bytes + pqx_runtime.legacy_leaf_marker_bytes() + bias_delta,
+                       disk_bytes=layout.disk_bytes + bias_delta)
+    if bias:
+        bias_delta = (bias - 2) * o
+        return replace(layout, bias_bytes=bias * o,
+                       resident_bytes=layout.resident_bytes + bias_delta,
+                       disk_bytes=layout.disk_bytes + bias_delta)
+    return layout
+
+
+def _legacy_rescale(assignment, roles, fused, runtime, layouts):
+    """``8*K_pad + 4`` per linear module that runs a legacy leaf on the fused or ext path, on its owner ranks. A routed
+    expert is no linear module: the MoE slab holds no rescale buffer."""
+    from . import pqx_runtime
+
+    if runtime != PQX_RUNTIME:
+        return {}
+    modules = [tuple(g) for g in fused if set(g) <= assignment.keys()]
+    grouped = {m for g in modules for m in g}
+    modules += [(n,) for n in assignment if n not in grouped and n not in roles]
+    extra = defaultdict(int)
+    for module in modules:
+        legacy = [m for m in module if exl3_lane.is_exl3_format_name(assignment[m])]
+        if legacy and (len(module) > 1 or any(assignment[m].startswith("EXL3_EXT_") for m in legacy)):
+            k_pad, ranks = layouts[legacy[0]]
+            for r in ranks:
+                extra[r] += pqx_runtime.legacy_rescale_bytes(k_pad)
+    return extra
+
+
+def _check_native_tp_alignment(fmt, axis, i_l, o_l, name, *, check: Contract = _default_check):
+    """P1-15: enforce exact runtime TP shard alignment for native 8-bit formats."""
+    if fmt == "FP8_E4M3_BLOCK":
+        width = i_l if axis == "row" else o_l
+        check.require(width % pqx_spec.PAD_TO == 0,
+                      f"{name}: FP8_E4M3_BLOCK {axis} TP shard width {width} must be divisible by {pqx_spec.PAD_TO}")
+
+
+def _classify_moe_expert_bucket(role_formats, role_shapes, gated):
+    """Classify one complete routed expert into Bucket A (trellis), Bucket B (NativeFpMoePlan), or Bucket C (general)."""
+    expected_roles = ("gate", "up", "down") if gated else ("up", "down")
+    if set(role_formats) != set(expected_roles):
+        # Ungated checkpoints may label the single up/gate role as "gate" or "up".
+        if not gated and len(role_formats) == 2 and "down" in role_formats:
+            pass
+        else:
+            return None
+    fmts = tuple(role_formats.values())
+    if all(trellis_lane(f) is not None for f in fmts):
+        return "A"
+    if len(set(fmts)) == 1 and fmts[0] in pqx_spec.NATIVE_LEAF_FORMATS:
+        fmt = fmts[0]
+        if gated and fmt == "FP8_E4M3_BLOCK":
+            # P0-1: gated block-FP8 with local intermediate % 128 != 0 routes to Bucket C.
+            inter_local = role_shapes["gate"][1]
+            if inter_local % pqx_spec.PAD_TO != 0:
+                return "C"
+        return "B"
+    return "C"
+
+
+def pqx_moe_cohort_overhead(assignment, units, roles, gated, degree, *, include_layer_fixed=True,
+                            check: Contract = _default_check):
+    """Exact per-rank MoE execution-plan resident overhead for Bucket A (UTQ1) + Bucket B (NativeFpMoePlan) + Bucket C (0 B).
+
+    Returns ``(marginal_by_rank, fixed_by_rank, layer_buckets)`` where:
+    - ``marginal_by_rank[r]`` sums exact per-expert entries:
+        Bucket A: ``48 * roles_n + 4`` per local UTQ1 expert;
+        Bucket B: ``128`` per local native/BF16 expert;
+        Bucket C: ``0`` bytes.
+    - ``fixed_by_rank[r]`` sums per-layer fixed metadata (when ``include_layer_fixed=True``):
+        Bucket A (when E_A > 0): ``8 * E_global``;
+        Bucket B (when E_B > 0): ``4 * E_global``.
+    - ``layer_buckets`` maps ``(layer, rank)`` -> ``{"A": count, "B": count, "C": count}``.
+    """
+    req = _make_pqx_require(check)
+    roles_n = 3 if gated else 2
+    by_expert = defaultdict(dict)
+    shapes_by_expert = defaultdict(dict)
+    owners_by_expert = {}
+    all_experts_by_layer = defaultdict(set)
+    for name, (layer, expert, proj) in roles.items():
+        all_experts_by_layer[layer].add(expert)
+        if name not in assignment:
+            continue
+        unit = units[name]
+        owners = pqx_spec.pqx_owner_ranks(unit, degree, name, require=req) or tuple(range(degree))
+        n_ranks = len(owners)
+        axis = unit.get("tp_axis", "replicated")
+        i_l = unit["in_features"] // n_ranks if (n_ranks > 1 and axis == "row") else unit["in_features"]
+        o_l = unit["out_features"] // n_ranks if (n_ranks > 1 and axis == "column") else unit["out_features"]
+        by_expert[layer, expert][proj] = assignment[name]
+        shapes_by_expert[layer, expert][proj] = (i_l, o_l)
+        owners_by_expert[layer, expert] = owners
+
+    marginal = [0] * degree
+    fixed = [0] * degree
+    layer_buckets = defaultdict(lambda: {"A": 0, "B": 0, "C": 0})
+    for (layer, expert), r_fmts in by_expert.items():
+        bucket = _classify_moe_expert_bucket(r_fmts, shapes_by_expert[layer, expert], gated)
+        if bucket is None:
+            continue
+        owners = owners_by_expert[layer, expert]
+        for r in owners:
+            layer_buckets[layer, r][bucket] += 1
+            if bucket == "A":
+                marginal[r] += 48 * roles_n + 4
+            elif bucket == "B":
+                marginal[r] += 128
+
+    if include_layer_fixed:
+        for (layer, r), counts in layer_buckets.items():
+            global_e = len(all_experts_by_layer[layer])
+            if counts["A"] > 0:
+                fixed[r] += 8 * global_e
+            if counts["B"] > 0:
+                fixed[r] += 4 * global_e
+    return tuple(marginal), tuple(fixed), dict(layer_buckets)
+
+
+def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_profile=PQX_COMPAT_STRICT,
+                            must_understand=(), max_buckets_per_layer=None, runtime=None, fused=(),
+                            include_moe_tables=False, check: Contract = _default_check):
+    """Wire and per-rank resident bytes of one assignment. ``runtime="vllm-pqx"`` prices residency from the pinned
+    vllm-pqx contract, including the legacy rescale buffers of each linear module in ``fused`` or alone.
+
+    When ``include_moe_tables=True``, adds exact per-rank Bucket A (UTQ1) and Bucket B (NativeFpMoePlan) resident
+    table/map overhead (reconciling to 0 B against ``vllm_pqx.ops.resident_tensors``)."""
+    req = _make_pqx_require(check)
+    check.require(runtime in (None, PQX_RUNTIME), f"unknown PQX runtime {runtime!r}")
+    pqx_spec.resolve_cohort_capabilities(compat_profile, must_understand)
+    tokens = frozenset(must_understand)
+    check.require(type(degree) is int and degree > 0, "invalid PQX degree")
+    wire, resident = 0, [0] * degree
+    projections, stacks, utq, routed_native, k_pads = {}, {}, {}, {}, {}
+    slab_layers = {roles[n][0] for n, f in assignment.items() if n in roles and utq_spec.is_utq_format_name(f)}
+    for name, fmt in assignment.items():
+        unit = units[name]
+        check.require(trellis_lane(fmt) is not None or fmt in pqx_spec.NATIVE_LEAF_FORMATS,
+                      f"{name}: expected an EXL3, UTQ1, native or BF16 format")
+        rate, price = _leaf_price(fmt, unit, name, compat_profile, tokens, check=check)
+        if name in roles and rate is None:
+            check.require(fmt in pqx_spec.NATIVE_LEAF_FORMATS, f"{name}: unsupported routed expert format {fmt!r}")
+            # P1-15: runtime PqxMixedMoEMethod refuses expert bias.
+            check.require(not unit.get("has_bias", False) and not unit.get("bias_bytes", 0),
+                          f"{name}: routed native/BF16 expert does not support bias")
+            if fmt != "BF16":
+                check.require("native_fp8_fp4" in tokens,
+                              f"{name}: routed native expert {fmt} requires must_understand token 'native_fp8_fp4'")
+        # A unit without owners keeps every rank. One owner holds a whole stage unit; several split or replicate it.
+        owners = pqx_spec.pqx_owner_ranks(unit, degree, name, require=req)
+        if name in roles:
+            if rate is None:
+                routed_native[roles[name]] = fmt
+            elif utq_spec.is_utq_format_name(fmt):
+                utq[roles[name]] = rate
+            else:
+                projections[roles[name]] = rate
+            check.require(stacks.setdefault(roles[name][0], owners) == owners, f"{name}: split PQX stage cohort")
+        i, o = unit["in_features"], unit["out_features"]
+        axis = unit.get("tp_axis", "replicated")
+        check.require(axis in ("row", "column", "replicated"), f"{name}: invalid PQX geometry")
+        check.require(owners is None or len(owners) > 1 or axis == "replicated", f"{name}: a single-owner unit must be replicated")
+        ranks = owners or range(degree)
+        layout = price(i, o)
+        slab = name in roles and roles[name][0] in slab_layers and trellis_lane(fmt) is not None
+        if runtime == PQX_RUNTIME:
+            layout = _vllm_pqx_layout(layout, fmt, unit, name, name in roles, slab, i, o, check=check)
+        elif unit.get("has_bias", False) and "bias_dtype" in unit:
+            check.require(unit["bias_dtype"] in ("FP16", "BF16"),
+                          f"{name}: bias_dtype {unit['bias_dtype']!r} requires runtime={PQX_RUNTIME!r}")
+        wire += layout.disk_bytes
+        i_l, o_l = i, o
+        if (n := len(ranks)) > 1 and axis != "replicated":
+            check.require((i if axis == "row" else o) % n == 0, f"{name}: uneven PQX partition")
+            i_l, o_l = i // n if axis == "row" else i, o // n if axis == "column" else o
+            if fmt in pqx_spec.NATIVE_LEAF_FORMATS:
+                _check_native_tp_alignment(fmt, axis, i_l, o_l, name, check=check)
+            layout = price(i_l, o_l)
+            if runtime == PQX_RUNTIME:
+                layout = _vllm_pqx_layout(layout, fmt, unit, name, name in roles, slab, i_l, o_l, check=check)
+        k_pads[name] = layout.in_pad, tuple(ranks)
+        for r in ranks:
+            resident[r] += layout.resident_bytes
+    for r, extra in _legacy_rescale(assignment, roles, fused, runtime, k_pads).items():
+        resident[r] += extra
+    pqx_spec.validate_moe_projection_cohorts(projections, gated=gated, compat_profile=compat_profile,
+                                             must_understand=must_understand, max_buckets_per_layer=max_buckets_per_layer)
+    # P1-16: per_expert_mixed_k and split_gate_up_k apply strictly to trellis rates (matching utq_spec & vllm_pqx/spec.py).
+    if utq:
+        needed, _, _ = pqx_spec.moe_cohort_tokens(projections | utq, gated)
+        check.require(set(needed) <= tokens, f"routed UTQ1 cohorts require {sorted(needed)}")
+    # P1-15: enforce max_buckets_per_layer across ALL routed cohorts (trellis + native + BF16), not just legacy.
+    if max_buckets_per_layer is not None and (utq or routed_native):
+        all_routed = projections | utq | routed_native
+        _, all_experts, _ = pqx_spec.moe_cohort_tokens(all_routed, gated)
+        fields = ("gate", "up", "down") if gated else ("up", "down")
+        layer_sigs = defaultdict(set)
+        for (layer, _), row in all_experts.items():
+            layer_sigs[layer].add(tuple(row.get(p) for p in fields))
+            check.require(len(layer_sigs[layer]) <= max_buckets_per_layer,
+                          f"{layer}: routed cohorts exceed max_buckets_per_layer={max_buckets_per_layer}")
+    if include_moe_tables and roles:
+        marginal, fixed, _ = pqx_moe_cohort_overhead(assignment, units, roles, gated, degree, check=check)
+        for r in range(degree):
+            resident[r] += marginal[r] + fixed[r]
+    return wire, tuple(resident)
+
+
+def utq1_moe_plan_tables(units, roles, gated, degree, runtime=None, *, check: Contract = _default_check):
+    """``first_use`` identities of each routed layer: the ``Utq1MoePlan`` device tables on each owning rank.
+
+    They are charged once, and only when an option of that layer selects an UTQ1 expert. Their kind is not
+    ``family``, so no checkpoint price depends on them. On the pinned vllm-pqx runtime each MoE layer owns one exact
+    contiguous slab sized to the sum of 256 B aligned plane slots (0 B base slack, no shared-slab cap), so layers of
+    any size price cleanly with no multi-slab refusal."""
+    req = _make_pqx_require(check)
+    experts = defaultdict(dict)
+    for name, (layer, expert, _) in roles.items():
+        owners = pqx_spec.pqx_owner_ranks(units[name], degree, name, require=req) or tuple(range(degree))
+        experts[layer].setdefault(expert, set()).update(owners)
+    tables, roles_n = {}, 3 if gated else 2
+    for layer, owners in experts.items():
+        local = [sum(r in ranks for ranks in owners.values()) for r in range(degree)]
+        if runtime == PQX_RUNTIME:
+            from . import pqx_runtime
+            pqx_runtime.contract()
+            price = lambda n: pqx_runtime.moe_table_bytes(n, roles_n, len(owners))
+        else:
+            price = lambda n: utq_spec.moe_plan_table_bytes(n, roles_n, len(owners))
+        tables[layer] = {("table", r, f"utq1_moe_plan:{layer}"): (0, tuple(price(n) if q == r else 0 for q in range(degree)))
+                         for r, n in enumerate(local) if n}
+    return tables
+
+
+def _pqx_fixed_bytes(fixed, *, check: Contract = _default_check):
+    return pqx_spec.pqx_fixed_bytes(fixed, require=_make_pqx_require(check))
+
+
+def _mixed_native_layers(menus, roles):
+    """Routed layers that offer a native format: their experts execute in UTQ1, native and general buckets."""
+    return {roles[n][0] for menu in menus for o in menu for n, f in o.assignment.items()
+            if n in roles and f in pqx_spec.NATIVE_LEAF_FORMATS}
+
+
+def _check_pqx_option(o, mixed_layers, units, roles, gated, degree, *, runtime, check: Contract = _default_check, **policy):
+    """Verify the declared bytes of one block option and return its execution buckets by ``(layer, rank)``.
+
+    The binder and the promotion gate share this check. In a mixed layer the resident bytes include the plan entries
+    of each expert, so a block must hold all roles of each expert that it touches."""
+    wire, resident = validate_pqx_assignment(o.assignment, units, roles, gated, degree, runtime=runtime,
+                                             check=check, **policy)
+    seen = defaultdict(set)
+    for n in o.assignment:
+        if n in roles and roles[n][0] in mixed_layers:
+            seen[roles[n][:2]].add(roles[n][2])
+    buckets = {}
+    if seen:
+        for (layer, expert), found in seen.items():
+            check.require(len(found) == (3 if gated else 2),
+                          f"{layer}.experts.{expert}: mixed native/trellis MoE must group all expert roles in one block")
+        marginal, _, buckets = pqx_moe_cohort_overhead(o.assignment, units, roles, gated, degree,
+                                                       include_layer_fixed=False, check=check)
+        resident = tuple(a + b for a, b in zip(resident, marginal))
+    check.require((o.wire_bytes, tuple(o.resident_bytes)) == (wire, resident), "PQX wire or resident bytes differ")
+    return buckets
+
+
+def pqx_schedule_info(schedule, *, verify_options: bool = False, check: Contract = _default_check,
+                      option_from_json=PqxBlockOption.from_json) -> PqxScheduleInfo:
+    """Parse and validate a pinned PQX schedule; optionally verify every block option's wire/resident bytes."""
+    req = _make_pqx_require(check)
+    check.require(isinstance(schedule, Mapping), "PQX schedule must be a JSON object")
+    check.require(schedule["lane"] == "pqx" and schedule["byte_scope"] == PQX_BYTE_SCOPE, "wrong PQX scope")
+    if "decode_always_a16" in schedule:
+        check.require(schedule["decode_always_a16"] is True, "decode_always_a16 must be true when present")
+    units, gated = schedule["units"], schedule.get("gated", True)
+    compat_profile, must_understand, max_buckets, mixed_ok = pqx_schedule_policy(schedule, check=check)
+    fused = tuple(tuple(g["members"]) for g in schedule.get("fused_groups", ()))
+    cohorts_raw, roles = pqx_cohorts(units, gated, compat_profile=compat_profile, must_understand=must_understand,
+                                     fused=fused, check=check)
+    cohorts = tuple(tuple(g) for g in cohorts_raw)
+    # Tables and the memory model live only in "fixed"; the top-level totals must restate its prices.
+    check.require(not {"tables", "unified_memory", "embedding", "ngram"} & schedule.keys(),
+                  "top-level PQX fixed table or memory declaration")
+    wire, resident = _pqx_fixed_bytes(schedule["fixed"], check=check)
+    totals = schedule["fixed_wire"], schedule["fixed_resident"]
+    check.require(type(totals[0]) is int and isinstance(totals[1], (list, tuple)) and all(type(n) is int for n in totals[1])
+                  and (totals[0], tuple(totals[1])) == (wire, resident), "PQX fixed bytes differ")
+    degree = len(resident)
+    if "partition" in schedule:
+        pqx_spec.pqx_check_partition(schedule["partition"], units, degree)
+    menus = tuple(tuple(map(option_from_json, menu)) for menu in schedule["blocks"])
+    check.require(menus and all(menus), "empty PQX menu")
+    owners: dict[str, int] = {}
+    for i, menu in enumerate(menus):
+        members = menu[0].assignment.keys()
+        check.require(bool(members) and all(o.assignment.keys() == members for o in menu),
+                      "PQX block options differ in member roster")
+        for n in members:
+            check.require(n not in owners, f"{n}: appears in multiple PQX blocks")
+            owners[n] = i
+    check.require(owners.keys() == units.keys(), "PQX schedule differs from the unit roster")
+    if mixed_ok and max_buckets is not None:
+        layer_owners = {}
+        for name, (layer, _, _) in roles.items():
+            check.require(layer_owners.setdefault(layer, owners[name]) == owners[name],
+                          "max_buckets_per_layer requires whole-layer MoE blocks")
+    check.require(all(len({(owners[n], pqx_spec.pqx_owner_ranks(units[n], degree, n)) for n in group}) == 1
+                      for group in cohorts), "split PQX cohort")
+    stack_owners = {}
+    for name, (stack, _, _) in roles.items():
+        ranks = pqx_spec.pqx_owner_ranks(units[name], degree, name, require=req)
+        check.require(stack_owners.setdefault(stack, ranks) == ranks, f"{name}: split PQX stage cohort")
+    runtime = schedule.get("runtime")
+    check.require(runtime in (None, PQX_RUNTIME), f"unknown PQX runtime {runtime!r}")
+    # A placed, partitioned or multi-rank schedule binds its whole fixed declaration into the scope.
+    placed = ({"tables", "unified_memory"} & schedule["fixed"].keys() or "partition" in schedule or degree > 1
+              or any({"rank", "ranks"} & unit.keys() for unit in units.values()))
+    scope = units
+    if compat_profile != PQX_COMPAT_STRICT or must_understand or max_buckets is not None or placed or fused or runtime:
+        scope = dict(units=units, compat_profile=compat_profile, must_understand=sorted(set(must_understand)),
+                     max_buckets_per_layer=max_buckets) | ({"fused_groups": [list(g) for g in fused]} if fused else {})
+        if runtime:
+            from .pqx_runtime import PIN
+            scope |= {"runtime": runtime, "runtime_contract_sha256": PIN["contract_sha256"]}
+    if placed:
+        scope |= {k: schedule[k] for k in ("fixed", "partition") if k in schedule}
+    scope_digest = DIRECT_ASCII_STRICT.sha256(scope)
+    by_unit: dict[str, set[str]] = {n: set() for n in units}
+    mixed_layers = _mixed_native_layers(menus, roles)
+    for menu in menus:
+        for o in menu:
+            if verify_options:
+                _check_pqx_option(o, mixed_layers, units, roles, gated, degree, runtime=runtime, fused=fused,
+                                  compat_profile=compat_profile, must_understand=must_understand,
+                                  max_buckets_per_layer=max_buckets, check=check)
+            for n, fmt in o.assignment.items():
+                by_unit[n].add(fmt)
+    unit_formats = {n: frozenset(fmts) for n, fmts in by_unit.items()}
+    offered_formats = frozenset().union(*unit_formats.values())
+    escapes = schedule.get("row_collapse_escapes", {})
+    check.require(isinstance(escapes, Mapping) and all(isinstance(cells, Mapping) and cells and n in units
+                                                       and unit_formats[n].isdisjoint(cells) for n, cells in escapes.items()),
+                  "row_collapse_escapes names an unknown unit or a cell that the unit still offers")
+    return PqxScheduleInfo(
+        units=units, gated=gated, compat_profile=compat_profile, must_understand=tuple(must_understand),
+        max_buckets_per_layer=max_buckets, mixed_ok=mixed_ok, fused=fused, cohorts=cohorts, roles=roles,
+        fixed_wire=wire, fixed_resident=resident, degree=degree, runtime=runtime, menus=menus,
+        scope_digest=scope_digest, unit_formats=unit_formats, offered_formats=offered_formats,
+        escaped_formats=frozenset().union(*escapes.values()),
+    )
+
+
+def pqx_assignment_payload_bytes(assignment: Mapping[str, str], info: PqxScheduleInfo, *,
+                                 check: Contract = _default_check) -> int:
+    """Exact ``PQX_BYTE_SCOPE`` wire bytes of a complete PQX assignment under a validated schedule."""
+    check.require(assignment.keys() == info.units.keys(), "PQX assignment differs from the schedule unit roster")
+    wire, _ = validate_pqx_assignment(
+        assignment, info.units, info.roles, info.gated, info.degree,
+        compat_profile=info.compat_profile, must_understand=info.must_understand,
+        max_buckets_per_layer=info.max_buckets_per_layer, runtime=info.runtime, fused=info.fused,
+        check=check,
+    )
+    return info.fixed_wire + wire
