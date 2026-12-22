@@ -75,6 +75,9 @@ class Qwen4ExpProfile(ModelProfile):
 
     rotary_position_ids = Qwen3_5Profile.rotary_position_ids
 
+    def prepare_teacher_model(self, model):
+        select_visible_keys(model)
+
     def expand_hidden_for_layers(self, hidden, base_model):
         return hidden.repeat(1, 1, base_model.config.hc_count)
 

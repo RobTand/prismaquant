@@ -241,18 +241,16 @@ def test_staged_io_stream_closes_after_worker_completion(tmp_path, monkeypatch):
     raw = b'publication-boundary-oracle'
     source, _, binding, _ = fixture(tmp_path, raw)
     bind(monkeypatch, binding)
-    # The hook below is the Python read; pq-io-rs reads in Rust and never calls it.
     from prismaquant import io_rs
-    monkeypatch.setattr(io_rs, 'library', lambda: None)
     entered, release, finished, closing = (threading.Event() for _ in range(4))
-    real_read, real_exit = os.preadv, LeaseWindow.__exit__
+    real_read, real_exit = io_rs.read_hash_into_buffer, LeaseWindow.__exit__
     fd_seen = []
 
-    def read(fd, buffers, offset):
+    def read(fd, offset, buffer, eof):
         fd_seen.append(fd)
         entered.set()
         assert release.wait(30)
-        got = real_read(fd, buffers, offset)
+        got = real_read(fd, offset, buffer, eof)
         finished.set()
         return got
 
@@ -260,7 +258,7 @@ def test_staged_io_stream_closes_after_worker_completion(tmp_path, monkeypatch):
         assert finished.is_set()
         return real_exit(window, *args)
 
-    monkeypatch.setattr(os, 'preadv', read)
+    monkeypatch.setattr(io_rs, 'read_hash_into_buffer', read)
     monkeypatch.setattr(LeaseWindow, '__exit__', exited)
     entry = io_engine.ReadEntry('owned', str(source), len(raw), len(raw), len(raw), sha(raw),
         lambda buffer, receipt, staged: (bytes(buffer), None), 'group')

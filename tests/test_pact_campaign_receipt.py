@@ -1,4 +1,4 @@
-"""Stage 2 timing receipts. One worker uses two ranks, two modules and eight residual pairs."""
+"""Stage 2 receipts. Use one CPU worker, two simulated ranks and a 2 GiB memory budget."""
 
 import pytest
 
@@ -70,3 +70,15 @@ def test_stream_prime_requires_two_integer_counts():
     assert _matches_prime(1, {"prime_cycles": 1})
     assert not _matches_prime(True, {"prime_cycles": 1})
     assert not _matches_prime(1, {"prime_cycles": True})
+
+
+def test_slowest_rank_changes_between_sides_and_repetitions():
+    def draw(ms):
+        return dict(whole=ms, isolated={"router": ms}, joined={}, left={}, right={})
+
+    def worker(times):
+        return [dict(phase="decode", rep=i, order=["router"], A=draw(a), B=draw(b))
+                for i, (a, b) in enumerate(times)]
+
+    rows = slowest_rank_trials([worker([(5, 2), (1, 6)]), worker([(4, 7), (8, 3)])])
+    assert [(row["A"]["whole"], row["B"]["whole"]) for row in rows] == [(5, 7), (8, 6)]

@@ -407,7 +407,7 @@ def test_a_runtime_field_marked_must_understand_is_refused(emitted, where):
 # ---------------------------------------------------------------------------
 # One helper, six readers
 # ---------------------------------------------------------------------------
-def test_all_six_readers_admit_fields_through_the_one_helper(monkeypatch, tmp_path, emitted, joined):
+def test_python_readers_share_admission_and_rust_checks_the_same_required_fields(monkeypatch, tmp_path, emitted, joined):
     from prismaquant import record_fields
 
     callers = set()
@@ -424,9 +424,12 @@ def test_all_six_readers_admit_fields_through_the_one_helper(monkeypatch, tmp_pa
 
     monkeypatch.setattr(record_fields, "admit_fields", spy)
     _parse(_installed_contract())
-    from prismaquant import resource_report_rs
-    monkeypatch.setattr(resource_report_rs, "_rr_engine", lambda: None)  # the spy watches the Python reader
-    consume(tmp_path, _v2())
+    report = _v2()
+    report["observations"]["future_field"] = 1
+    assert consume(tmp_path, report).disagreements == ()
+    report["observations"]["must_understand"] = ["future_field"]
+    with pytest.raises(ValueError, match="must-understand"):
+        consume(tmp_path, report)
     _context(emitted)
     # The two native panel readers (#1565): the dense preflight through a
     # freeze, and the routed-MoE workspace block through its own reader.
@@ -438,6 +441,5 @@ def test_all_six_readers_admit_fields_through_the_one_helper(monkeypatch, tmp_pa
         "num_ubatches": 1, "num_lanes": 1, "locked": True, "resident_bytes": 0,
         "slots": [{"index": 0, "allocation": None}]})
     assert {"prismaquant.lane_eligibility", "prismaquant.tessera_runtime_contract",
-            "prismaquant.full_engine_resource_report",
             "prismaquant.native_receipt_table", "prismaquant.native_operator_panel",
             "prismaquant.native_moe_panel"} <= callers, sorted(callers)

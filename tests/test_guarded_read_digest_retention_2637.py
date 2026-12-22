@@ -80,10 +80,11 @@ MANIFEST_SOURCE_BLOBS = {
 # match the base.
 # #6312: the check of a scratch root returns that mount ID, and the file takes it as a value. The guarded functions
 # match the base.
+# #6514: _require_scratch_root, _mount, and _nfs_over_rdma delegate to mount_facts. The guarded functions match the base.
 CURRENT_SOURCE_BLOBS = {'prismaquant/activation_cache_io.py': ('6a3372f27ad5113d0aa03891bea609ccdf964a72',
                                         '3eedab034bd837bc1c8ef66393f3a741c0ffc1cb7be73f6b83027adfdc4ed536'),
- 'prismaquant/perturbed_x_cache.py': ('7007e9d54c484b6e0c247df5ea0bb936a34ce4e1',
-                                      'ec9bc1793db7bf07e1e75c3053f160596b3d10d6c9e9e087230d19cbf63b9238'),
+ 'prismaquant/perturbed_x_cache.py': ('619905f6cc01934d7174698887319c474f25a0fa',
+                                      '64cf73b5991b7c1bc9bc6818c00dcbc21bd3877165528979aafac10e6294472e'),
  'prismaquant/digests.py': ('1cc678ff95323c09bc967235aa707dab6a2c12dc',
                             'c67d2c763a83fe0062b694f532c3325ee2b2961f5edc968ab773b02c71c7ba7e'),
  'prismaquant/tensor_digests.py': ('9f9d37ddda938868f2a71ea33b4ea1b8f1596f09',

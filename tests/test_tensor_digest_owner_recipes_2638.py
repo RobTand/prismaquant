@@ -32,10 +32,10 @@ TOKEN_SCOPE = "hashlib:prismaquant/tessera_hessian.py::token_ids_sha256"
 # #5467 consolidates _optional_str into contract_checks.py; primitive_digest_sites unchanged.
 # #3061 (#6076) drops _integer and two _reject_duplicate_members owners; primitive_digest_sites unchanged.
 # #3061 (#6082) consolidates the joint-aura transition lifecycle helpers; primitive_digest_sites unchanged at 199.
-# #1301/#2544 closure ratchets primitive_digest_sites from 199 to the 38 retained scopes audited in
+# #1301/#2544 closure ratchets primitive_digest_sites from 199 to the 37 retained scopes audited in
 # docs/audits/digest_closure_audit_2544.json and same_name_helpers from 105 to 90.
 # #3061 removes _io_counters and shrinks _json to its two readers: 89 groups.
-TOKEN_ONLY_BASELINE_SHA256 = "0f6e80ca666c729419b699d799cd191c83346cbfb13ebf39c38d2caf901fe40a"
+TOKEN_ONLY_BASELINE_SHA256 = "74b6258bda5ae0c953566b799517ffdcace2c4339c0b63395cca0094a5433df5"
 # Supplied main 6d8288ad had 277 primitive scopes. The migration removed
 # retired PB tooling in 8c336f2e3, 728a6e8fd, a4cf01ccc, adaf3d9f6,
 # 989eaa5fc and cb07374d5. 3ffa08ae7 consolidated SealedBuffer.seal;
@@ -200,7 +200,7 @@ def test_token_route_removes_only_enumerated_main_baseline_scopes():
     retained = {row["scope"] for row in audit["retained_scopes"]}
     assert set(baseline["primitive_digest_sites"]) <= set(main_sites) - removals
     assert set(baseline["primitive_digest_sites"]) == retained
-    assert len(baseline["primitive_digest_sites"]) == 38
+    assert len(baseline["primitive_digest_sites"]) == 37
     canonical = json.dumps(baseline, sort_keys=True, separators=(",", ":")).encode()
     assert hashlib.sha256(canonical).hexdigest() == TOKEN_ONLY_BASELINE_SHA256, (
         "regenerate the reviewed native baseline after classifying source removals; "

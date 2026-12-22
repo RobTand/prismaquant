@@ -7,7 +7,7 @@ from functools import cache, lru_cache
 from heapq import heapify, heappop, heappush
 from typing import Callable
 
-from .activation_operators import candidate_format, weight_format
+from .activation_operators import weight_format
 from .pact_campaign_roles import format_lane
 from .pact_continuous_surface import Choice, WireCatalog, campaign_estimates, observation_lower, water_fill
 
@@ -460,7 +460,7 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
     caps = sorted({b["resident_bytes"] - fixed_bytes - sum(floors.values()) for b in budgets})
     for name, block in legal_blocks.items():
         opts, feasible = [], []
-        rates = defaultdict(list)
+        rates = defaultdict(lambda: defaultdict(set))
         choices = list(block.get("choices", ()))
         relaxations = block.get("relaxed_formats", ())
         roster = set(choices[0]["assignment"] if choices else next(iter(relaxations), {}))
@@ -475,7 +475,7 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
             for n, formats in domain.items():
                 for fmt in formats:
                     family, operator, q = format_lane(fmt)
-                    rates[n, family, operator].append(q)
+                    rates[n, family, operator][q].add(fmt)
             choices.extend(_mixed_choices(block, domain, cell, explicit, caps))
         for choice in choices:
             assignment = choice["assignment"]
@@ -508,13 +508,12 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                 feasible.append(Choice(assignment, float(opt.lower), private, None if delay is None else float(delay), shared))
             for unit, fmt in cells:
                 family, op, q = format_lane(fmt)
-                rates[unit, family, op].append(q)
+                rates[unit, family, op][q].add(fmt)
         for (unit, family, op), domain in rates.items():
             anchors = snap_anchors(domain, seed_rates(block.get("structure", "dense"), family, op))
             seeds.update((unit, family, op, q) for q in anchors)
-            seed_menu[unit].extend(candidate_format(f"{family}_R{q}", op) for q in anchors)
-            deferred[unit].extend(candidate_format(f"{family}_R{q}", op) for q in
-                                  sorted({min(domain), max(domain)}-set(anchors)))
+            seed_menu[unit].extend(f for q in anchors for f in sorted(domain[q]))
+            deferred[unit].extend(f for q in sorted({min(domain), max(domain)}-set(anchors)) for f in sorted(domain[q]))
         menus[name], measured[name] = opts, feasible
 
     releases, gains, seeds_needed, forced = [], defaultdict(dict), set(), defaultdict(list)

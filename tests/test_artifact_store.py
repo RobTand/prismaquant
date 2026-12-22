@@ -122,3 +122,105 @@ def test_parallel_tree_digest_matches_reference_and_fences_mutation(tmp_path):
     assert artifact_tree_sha256(tmp_path, hash_files=batch) == expected and calls == [["a", "b"]]
     with pytest.raises(ValueError, match="changed entry"):
         artifact_tree_sha256(tmp_path, hash_files=batch)
+
+
+def test_revision_aliases_share_one_digest_and_keep_independent_names(tmp_path):
+    from pathlib import Path
+    from prismaquant.artifact_store import artifact_tree_sha256
+
+    catalog, revision = tmp_path / "catalog", tmp_path / "release"
+    catalog.mkdir()
+    revision.mkdir()
+    (revision / "empty").mkdir()
+    publish_atomic(catalog, b"weights", name="rows")
+    alias = revision / "rows"
+    alias.hardlink_to(catalog / "rows")
+    reference = artifact_tree_sha256(tmp_path)
+    seen = []
+
+    def batch(entries):
+        seen.extend(path for path, *_ in entries)
+        return [digest(Path(path).read_bytes()) for path, *_ in entries]
+
+    assert artifact_tree_sha256(tmp_path, hash_files=batch) == reference
+    assert seen == [str(catalog / "rows")]
+    (revision / "empty").rmdir()
+    assert artifact_tree_sha256(tmp_path) != reference
+
+    def substitute(entries):
+        hashes = batch(entries)
+        alias.unlink()
+        alias.write_bytes(b"changed")
+        return hashes
+
+    with pytest.raises(ValueError, match="changed"):
+        artifact_tree_sha256(tmp_path, hash_files=substitute)
+    alias.unlink()
+    alias.symlink_to(catalog / "rows")
+    with pytest.raises(ValueError, match="regular"):
+        artifact_tree_sha256(tmp_path)
+
+
+def test_sealing_does_not_change_a_writable_shared_source(tmp_path):
+    from prismaquant.artifact_store import artifact_tree_sha256
+
+    output = tmp_path / "private"
+    output.mkdir()
+    source = tmp_path / "source"
+    source.write_bytes(b"same")
+    source.chmod(0o644)
+    (output / "rows").hardlink_to(source)
+    with pytest.raises(ValueError, match="conflicting"):
+        publish_atomic(output, b"same", name="rows")
+    try:
+        with pytest.raises(ValueError, match="writable hard link"):
+            artifact_tree_sha256(output, seal=True)
+        assert source.stat().st_mode & 0o200
+        source.chmod(0o444)
+        expected = digest(b'{"rows":["file","' + digest(b"same").encode() + b'"]}')
+        assert artifact_tree_sha256(output, sync=True, seal=True) == expected
+    finally:
+        output.chmod(0o755)
+
+
+def test_tree_fingerprint_reads_no_body_and_keys_on_paths_and_sizes(tmp_path, monkeypatch):
+    from prismaquant import artifact_store
+    from prismaquant.artifact_store import artifact_tree_fingerprint, artifact_tree_sha256
+
+    root = tmp_path / "stage"
+    (root / "empty").mkdir(parents=True)
+    (root / "rows").write_bytes(b"weights")
+    content = artifact_tree_sha256(root)
+    with monkeypatch.context() as blocked:
+        blocked.setattr(artifact_store, "regular_file", lambda *a, **k: pytest.fail("read a file body"))
+        expected = artifact_tree_fingerprint(root)
+    assert artifact_tree_fingerprint(root, sync=True) == expected
+    # Same paths and sizes: the fingerprint is equal, the release content digest is not.
+    (root / "rows").write_bytes(b"WEIGHTS")
+    assert artifact_tree_fingerprint(root) == expected and artifact_tree_sha256(root) != content
+    for change in ("size", "name", "directory"):  # each change against its own clean tree
+        clean = artifact_tree_fingerprint(root)
+        if change == "size":
+            (root / "rows").write_bytes(b"weights!")
+        elif change == "name":
+            (root / "rows").rename(root / "renamed")
+        else:
+            (root / "empty").rmdir()
+        assert artifact_tree_fingerprint(root) != clean
+    # A file truncated in place during the walk leaves the directory unchanged. The second stat sees it.
+    lstat = os.lstat
+    def truncate_after_stat(name, *args, **kwargs):
+        info = lstat(name, *args, **kwargs)
+        if name == "renamed" and info.st_size:
+            os.truncate(root / "renamed", 0)
+        return info
+    with monkeypatch.context() as patch:
+        patch.setattr(artifact_store.os, "lstat", truncate_after_stat)
+        with pytest.raises(ValueError, match="tree changed during fingerprint"):
+            artifact_tree_fingerprint(root)
+    for kind in ("symlink", "fifo"):
+        other = root / kind
+        other.symlink_to(root / "renamed") if kind == "symlink" else os.mkfifo(other)
+        with pytest.raises(ValueError, match="regular"):
+            artifact_tree_fingerprint(root)
+        other.unlink()

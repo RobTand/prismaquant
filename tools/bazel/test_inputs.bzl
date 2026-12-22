@@ -53,6 +53,18 @@ TEST_INPUTS = {
         data = ["//:files/prismaquant"],
         reason = "it scans every prismaquant module for imports of tools.",
     ),
+    "//tests:test_pact_utq_solve": struct(
+        deps = ["@vllm_pqx_src//:vllm_pqx"],
+        reason = "PQX contract lane test validating Stage 2 fused-group solve against the pinned vllm-pqx runtime contract.",
+    ),
+    "//tests:test_pqx_universal_mixed": struct(
+        deps = ["@vllm_pqx_src//:vllm_pqx"],
+        reason = "PQX contract lane test verifying mixed-format wire and dequant parity against the pinned vllm-pqx reader.",
+    ),
+    "//tests:test_pqx_vllm_pqx_contract": struct(
+        deps = ["@vllm_pqx_src//:vllm_pqx"],
+        reason = "PQX contract lane test validating pqx-1.0 releases and Zstd sidecars through the pinned vllm-pqx reader.",
+    ),
     "//tests:test_pq1317_native_identity": struct(
         deps = ["//:prismaquant/__init__", "//:prismaquant/file_identity"],
         reason = "the live probe loads the descriptor reader, and the staged harness copies it before loading it from the run directory.",

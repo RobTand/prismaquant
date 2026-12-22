@@ -1,34 +1,13 @@
-"""Opt-in Rust engine for the Tessera route-trace analysis (#5662).
+"""Run the pinned Rust route trace reader for every rank and trace size.
 
-``rust/crates/pq-frontier-trace-rs`` parses one rank's route trace and derives its identity grade, served
-histogram and exact served modules, the four values ``tessera_route_trace_gate._compare_route_traces`` takes from
-``parse_route_trace_document``, ``trace_identity``, ``served_histogram`` and ``exact_served_modules``.
-It answers only the success path: every condition on which Python raises is a decline, so Python words the refusal.
-
-Python stays the reference and the default. This leaf module imports only the standard library and ``digests``,
-which itself imports only the standard library. The bootstrap hot spot of ``point_dispersion`` is
-``measured_runtime_prices.bootstrap_sum``, owned by ``pq-measured-prices-rs`` (#5646); it is not repeated here.
-
-Configuration is checked before any input is looked at. With neither variable set, ``route_trace`` returns
-``None`` and the caller runs its Python reference. If either is set, both must be valid:
-
-* ``PQ_FRONTIER_TRACE_RS``: the absolute path of the binary, with no ``//`` prefix, no empty, ``.`` or ``..``
-  component, and no symlink in any component. The leaf must be a regular file the caller may execute.
-* ``PQ_FRONTIER_TRACE_RS_SHA256``: the binary's SHA-256, 64 lowercase hex digits.
-
-The binary is read into a sealed ``memfd`` while it is hashed, the hash must equal the pin, and the sealed copy is
-what runs, so the hash binds the bytes that execute. The file is read and hashed on every call. A sealed copy is kept for the
-life of the process, keyed by its verified digest, and is never closed, so a descriptor is never closed under a thread
-that uses it.
-
-``None`` means "Python answers": the config is unset, the input is outside the domain the engine reproduces
-exactly, or the engine declined it with exit status 2 and no output. Every other outcome (a crash, a non-zero
-status, a timeout, a malformed or out-of-range reply) raises :class:`FrontierTraceRsError`.
+Check the executable and its digest before each call. Run the sealed copy
+and validate the reply before the gate compares it with the artifact.
 """
 from __future__ import annotations
 
 import ctypes
 import fcntl
+import json
 import math
 import os
 import stat
@@ -44,12 +23,7 @@ from .rust_engines import locate_engine
 
 BINARY_ENV = "PQ_FRONTIER_TRACE_RS"
 PIN_ENV = "PQ_FRONTIER_TRACE_RS_SHA256"
-ALWAYS_ENV = "PQ_FRONTIER_TRACE_RS_ALWAYS"  # "1": ignore the size floor, for differential runs
 TRACE_SCHEMA = "prismaquant.frontier_trace_rs.trace.v1"
-
-#: Below this size the engine's process start costs more than Python's own pass
-#: (docs/measurements/2026-12-03-pq-frontier-trace-rs-benchmark.md).
-MIN_TRACE_BYTES = 3_000_000
 
 _MAX_BINARY_BYTES = 256 << 20
 _TIMEOUT_S = 3600
@@ -66,7 +40,11 @@ _libc_memfd_create = None
 
 
 class FrontierTraceRsError(RuntimeError):
-    """The configured engine is unusable or answered wrongly. This is never a Python fallback."""
+    """The engine is unusable or returned an invalid reply."""
+
+
+class TraceDeclined(FrontierTraceRsError):
+    """The engine could not produce an observation from the trace."""
 
 
 def _ft_memfd_create(name: str) -> int:
@@ -193,7 +171,7 @@ def _ft_engine(config: tuple[str, str]) -> int:
         raise FrontierTraceRsError(f"cannot check or read {path}: {exc}") from exc
 
 
-def _ft_exchange(memfd: int, request: bytes) -> bytes | None:
+def _ft_exchange(memfd: int, request: bytes) -> bytes:
     stdin = -1
     try:
         stdin = _ft_memfd_create("pq-frontier-trace-rs-request")  # one file, not a 4 KiB-at-a-time pipe
@@ -207,33 +185,26 @@ def _ft_exchange(memfd: int, request: bytes) -> bytes | None:
         if stdin >= 0:
             os.close(stdin)
     if done.returncode == 2 and not done.stdout:
-        return None
+        raise TraceDeclined("pq-frontier-trace-rs declined the trace")
     if done.returncode != 0:
         raise FrontierTraceRsError(
             f"pq-frontier-trace-rs exited {done.returncode}: {done.stderr.decode(errors='replace')[:2000]}")
     return done.stdout
 
 
-def route_trace(payload) -> tuple[dict, str, dict, dict | None] | None:
-    """``(header, grade, served, exact modules or None)`` of one rank's trace document, or ``None``.
-
-    The same four values ``tessera_route_trace_gate`` derives with ``parse_route_trace_document``,
-    ``trace_identity``, ``served_histogram`` and ``exact_served_modules``.
-    """
-    config = _pinned_engine_config()
-    if config is None:
-        return None
-    memfd = _ft_engine(config)
-    if type(payload) not in (bytes, str):
-        return None
+def route_trace(payload: bytes | str | dict) -> tuple[dict, str, dict, dict | None]:
+    """Return the checked header, grade, histogram data and optional exact module map."""
+    memfd = _ft_engine(_pinned_engine_config())
     try:
-        request = payload if type(payload) is bytes else payload.encode("utf-8")
-    except UnicodeEncodeError:
-        return None
-    if len(request) < (0 if os.environ.get(ALWAYS_ENV) == "1" else MIN_TRACE_BYTES):
-        return None
-    reply = _ft_exchange(memfd, request)
-    return None if reply is None else _checked_trace(reply)
+        if isinstance(payload, dict):
+            payload = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+        if isinstance(payload, str):
+            payload = payload.encode("utf-8")
+        if not isinstance(payload, bytes):
+            raise TypeError("expected bytes, text or a JSON object")
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise TraceDeclined(f"cannot encode route trace: {exc}") from exc
+    return _checked_trace(_ft_exchange(memfd, payload))
 
 
 def _require_plain(value) -> None:
@@ -252,12 +223,22 @@ def _require_plain(value) -> None:
             _require_plain(item)
 
 
+def decode_trace_json(payload: bytes | str, duplicate=lambda key: ValueError(f"duplicate JSON key {key!r}")):
+    """Read trace JSON with the engine's duplicate-key and Unicode checks."""
+    if isinstance(payload, bytes):
+        payload = payload.decode("utf-8")
+    doc = strict_json_loads(payload, duplicate=duplicate,
+                            constant=lambda name: ValueError(f"non-finite constant {name}"))
+    _require_plain(doc)
+    return doc
+
+
 def _count(value) -> bool:
     return type(value) is int and value >= 0
 
 
 def _header_ok(header, exact: bool) -> bool:
-    """The header ``parse_trace_header`` and ``trace_identity`` would have returned for this grade."""
+    """Check the identity fields required for this grade."""
     if type(header) is not dict or list(header) != [*_HEADER_FIELDS, "present"]:
         return False
     present = header["present"]
@@ -281,9 +262,7 @@ def _is_text_list(value) -> bool:
 
 def _checked_trace(reply: bytes) -> tuple[dict, str, dict, dict | None]:
     try:
-        doc = strict_json_loads(reply.decode("utf-8"), duplicate=lambda _: ValueError("duplicate key"),
-                                constant=lambda name: ValueError(f"non-finite constant {name}"))
-        _require_plain(doc)
+        doc = decode_trace_json(reply, lambda _: ValueError("duplicate key"))
         histogram, modules, header = doc["histogram"], doc["modules"], doc["header"]
         grade, tokens = doc["grade"], doc["token_counts"]
         exact = grade == "exact"

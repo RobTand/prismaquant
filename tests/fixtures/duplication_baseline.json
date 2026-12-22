@@ -15,7 +15,6 @@
   "hashlib:prismaquant/perturbed_x_cache.py::calibration_data_hash",
   "hashlib:prismaquant/production_weight_cache.py::_cb_cache_tensor_identity",
   "hashlib:prismaquant/production_weight_cache.py::_source_weight_value_identity",
-  "hashlib:prismaquant/shipcard.py::_verify_open_safetensors_fd",
   "hashlib:prismaquant/tessera_calibration_cache.py::sha256",
   "hashlib:tools/bench_fence_rehash.py::_busy_consumer",
   "hashlib:tools/bench_fence_rehash.py::_read_digest",

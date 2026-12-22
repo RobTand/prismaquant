@@ -97,7 +97,7 @@ def routed_size(family, profiles):
                                            activation_contract=contract))
 
 
-def routed_case(root, family, experts, multiclass, *, lfm=False):
+def routed_case(root, family, experts, multiclass, *, lfm=False, scale_groups=None):
     module = "model.layers.0.feed_forward.experts" if lfm else "model.layers.0.mlp.experts"
     projections = ("w1","w3","w2") if lfm else ("gate_proj","up_proj","down_proj")
     roles = tuple(f"{module}.{e}.{p}" for e in range(experts) for p in projections)
@@ -141,10 +141,18 @@ def routed_case(root, family, experts, multiclass, *, lfm=False):
             for i in range(len(roles)):
                 label = f"served_table.0.{module}.{family}.{contract or 'bf16_unquantized'}.{i}.{q}"
                 raw["evidence"][label] = dict(path=path.name, byte_count=len(table), sha256=sha256(table).hexdigest())
+    if scale_groups:
+        for row, q, k in zip(raw["resident_inventory"], qs, scale_groups, strict=True):
+            raw["scope"]["operators"][f"{q}/{module}"]["reference_scale_group_k"] = [k]*len(roles)
+            delta = 256*256 // k - 1024 if family == FP8 else 256*256 // (2*k) - 2048
+            row["byte_count"] += len(roles) * delta
+            for name in list(raw["evidence"]):
+                if name.startswith("served_table.") and name.endswith(f".{q}"):
+                    raw["evidence"][f"{name}_S{k}"] = raw["evidence"].pop(name)
     receipt, ref = seal(root, raw)
-    op = receipt.scope.operators[uses[0].operator]
-    losses = {r: {op.candidate(q): (i%7+1 if q == 768 else 0) for q in qs} for i,r in enumerate(roles)}
-    blobs = {(r,op.candidate(q)): q//256 for r in roles for q in qs}
+    formats = {q: receipt.scope.operators[f"{q}/{module}"].formats[0] for q in qs}
+    losses = {r: {formats[q]: (i%7+1 if q == 768 else 0) for q in qs} for i,r in enumerate(roles)}
+    blobs = {(r,formats[q]): q//256 for r in roles for q in qs}
     return receipt, ref, uses, losses, blobs, size
 
 

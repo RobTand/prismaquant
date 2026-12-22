@@ -20,10 +20,11 @@ import copy
 import json
 import pathlib
 from functools import cache
+from types import MappingProxyType
 
 import pytest
 
-from prismaquant import shipcard
+from prismaquant import frontier_trace_rs, shipcard
 from prismaquant import tessera_route_trace_gate as gate
 from prismaquant.lane_shipcard import open_lane_shipcard
 from prismaquant.lane_declarations import load_lane_spec
@@ -104,10 +105,9 @@ def _served_moe_as_fp8(trace):
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("name", RANK_FILES)
 def test_the_real_m44e1_traces_parse_to_the_served_histogram(name):
-    entries = gate.parse_route_trace(
-        (FIXTURE / name).read_text(), where=name)
-    assert len(entries) == 40
-    served = gate.served_histogram(entries, where=name)
+    raw = (FIXTURE / name).read_bytes()
+    assert len(json.loads(raw)["entries"]) == 40
+    served = frontier_trace_rs.route_trace(raw)[2]
     assert served["histogram"] == EXPECTED
     assert served["token_counts"] == [1, 2, 4, 5, 6, 178, 356, 2048]
     assert served["decoders"] == ["native_span2", "torch_materialize_stock", "torch_window"]
@@ -162,6 +162,48 @@ def test_a_module_absent_from_every_token_count_is_refused():
     verdict = _compare(traces)
     assert verdict["status"] == gate.REFUSED
     assert f"TESSERA_NVFP4/dense/{NVFP4}: priced 2 module(s), served 1" in verdict["detail"]
+
+
+def test_engine_decline_cannot_qualify_a_valid_serve(monkeypatch):
+    def decline(*args):
+        raise frontier_trace_rs.TraceDeclined("declined")
+    monkeypatch.setattr(frontier_trace_rs, "_ft_exchange", decline)
+    verdict = _compare_exact(_exact_traces())
+    assert verdict["status"] == gate.REFUSED
+    assert verdict["exact_module_qualified"] is False
+    assert verdict["served_by_rank"] == {} and verdict["served_modules"] is None
+
+
+def test_engine_failure_propagates(monkeypatch):
+    def fail(*args):
+        raise frontier_trace_rs.FrontierTraceRsError("engine exited 17")
+
+    monkeypatch.setattr(frontier_trace_rs, "_ft_exchange", fail)
+    with pytest.raises(frontier_trace_rs.FrontierTraceRsError, match="engine exited 17") as exc:
+        _compare_exact(_exact_traces())
+    assert type(exc.value) is frontier_trace_rs.FrontierTraceRsError
+
+
+@pytest.mark.parametrize("damage", [
+    pytest.param(lambda _: [], id="list"),
+    pytest.param(lambda _: 123, id="integer"),
+    pytest.param(lambda _: True, id="boolean"),
+    pytest.param(lambda doc: {**doc, "identity_version": float("nan")}, id="nan"),
+    pytest.param(lambda _: "\ud800", id="surrogate"),
+    pytest.param(MappingProxyType, id="mapping-proxy"),
+])
+def test_unencodable_trace_is_refused_on_compare_and_replay(tmp_path, contract, damage):
+    model_dir, path = _artifact(tmp_path)
+    card = shipcard.load_shipcard(path)
+    record = _producer_record(model_dir, path, _artifact_identity(model_dir))
+    trace = damage(record["route_traces"][0]["trace"])
+    verdict = _compare([("rank0", trace), _fixture_traces()[1]])
+    assert verdict["status"] == gate.REFUSED
+    assert "cannot encode route trace" in verdict["detail"]
+    record["route_traces"][0]["trace"] = trace
+    card["slots"]["route.trace"] = record
+    assert any(p.startswith("route.trace: REFUSED:") and "cannot encode route trace" in p
+               for p in shipcard.verify(card, model_dir=model_dir))
 
 
 def test_a_module_absent_at_one_token_count_is_refused():
@@ -603,11 +645,8 @@ def test_the_written_swapped_serve_is_refused_though_its_counts_are_identical():
     """Two serves the producer wrote; only the module names can tell them apart."""
     for (label, agreed), (other_label, swapped) in zip(
             _fixture_traces(), _fixture_traces(SWAPPED_RANK_FILES)):
-        as_served = gate.served_histogram(
-            gate.parse_route_trace_document(agreed, where=label)[0], where=label)
-        when_swapped = gate.served_histogram(
-            gate.parse_route_trace_document(swapped, where=other_label)[0],
-            where=other_label)
+        as_served = frontier_trace_rs.route_trace(agreed)[2]
+        when_swapped = frontier_trace_rs.route_trace(swapped)[2]
         assert when_swapped["histogram"] == as_served["histogram"], (
             "the swapped fixture must not change a count, or it tests nothing")
 
@@ -628,6 +667,13 @@ def test_the_written_swapped_serve_is_refused_though_its_counts_are_identical():
     ), verdict["detail"]
 
 
+def _legacy_counts(entries):
+    """Show what the counts alone would report for a trace with a bad identity."""
+    legacy = [{k: v for k, v in entry.items()
+               if k not in ("module_names", "unnamed_modules", "dispatches_without_prefix")} for entry in entries]
+    return frontier_trace_rs.route_trace({"schema": gate.ROUTE_TRACE_SCHEMA, "entries": legacy})[2]["histogram"]
+
+
 def test_a_module_named_under_two_contracts_in_one_forward_is_refused():
     """One module counted twice looks exactly like two modules to the counts."""
     priced = {
@@ -640,8 +686,7 @@ def test_a_module_named_under_two_contracts_in_one_forward_is_refused():
     ]
     documents = [_document(entries, rank=rank) for rank in range(2)]
     traces = [(f"rank{rank}", document) for rank, document in enumerate(documents)]
-    parsed, _header = gate.parse_route_trace_document(documents[0], where="dup")
-    assert gate.served_histogram(parsed, where="dup")["histogram"] == {
+    assert _legacy_counts(entries) == {
         f"TESSERA_NVFP4/dense/{NVFP4}": 1, f"TESSERA_BF16/dense/{BF16}": 1}
 
     verdict = _compare_exact(traces, priced=priced)
@@ -673,9 +718,7 @@ def test_a_module_the_serve_could_not_name_is_refused_not_counted():
     documents = [_document(entries, rank=rank) for rank in range(2)]
     traces = [(f"rank{rank}", document) for rank, document in enumerate(documents)]
     executes, formats = _contract()
-    served = gate.served_histogram(
-        gate.parse_route_trace_document(documents[0], where="unnamed")[0], where="unnamed")
-    assert served["histogram"] == gate.priced_histogram(
+    assert _legacy_counts(entries) == gate.priced_histogram(
         _exact_config(priced), platform="sm_121", executes_by_platform=executes,
         formats=formats)["histogram"]
 
@@ -710,6 +753,45 @@ def test_missing_identity_is_not_verified_and_never_read_as_v1(damage):
     assert verdict["status"] == gate.NOT_VERIFIED, verdict["detail"]
     assert verdict["detail"].startswith("NOT VERIFIED")
     assert verdict["exact_module_qualified"] is False
+
+
+@pytest.mark.parametrize("field,value", [
+    ("identity_version", "1"), ("identity_version", True), ("identity_version", []),
+    ("rank", -1), ("rank", "0"), ("rank", True), ("rank", 2),
+    ("world_size", -1), ("world_size", "2"), ("world_size", 0),
+    ("platform", 123), ("rank_source", 123),
+])
+def test_malformed_header_is_refused_before_missing_identity(field, value):
+    label, trace = _exact_traces()[0]
+    trace.pop("rank_conflict")
+    trace[field] = value
+    verdict = _compare_exact([(label, trace)], expected_ranks=1)
+    assert verdict["status"] == gate.REFUSED, verdict["detail"]
+    assert field in verdict["detail"]
+
+
+@pytest.mark.parametrize("damage,detail", [
+    (lambda entries: {}, "entries must be a list"),
+    (lambda entries: [*entries, 3], "entry is not an object"),
+    (lambda entries: [*entries, entries[0]], "duplicate counter key"),
+    (lambda entries: [{**entries[0], "modules": 2, "module_names": ["x", "x"]}],
+     "repeated module name"),
+    *[(lambda entries, field=field, value=value: [*entries[:-1], {**entries[-1], field: value}], detail)
+      for field, value, detail in (
+          ("policy", "tessera", "invalid policy"), ("kind", "routed", "invalid kind"),
+          ("launches", False, "invalid launch count"), ("modules", 0, "invalid module count"),
+          ("symbol", "", "invalid symbol"), ("decoder", [], "invalid decoder"),
+          ("contract", None, "invalid contract"), ("shape", "M*:garbage", "invalid shape"),
+      )],
+])
+@pytest.mark.parametrize("version", [None, 2])
+def test_malformed_entries_are_refused_before_missing_or_unknown_identity(damage, detail, version):
+    label, trace = _exact_traces()[0]
+    trace["identity_version"] = version
+    trace["entries"] = damage(trace["entries"])
+    verdict = _compare_exact([(label, trace)], expected_ranks=1)
+    assert verdict["status"] == gate.REFUSED, verdict["detail"]
+    assert detail in verdict["detail"]
 
 
 def test_identity_version_without_names_is_refused():
@@ -855,9 +937,9 @@ def test_the_real_fixtures_qualify_only_when_every_module_map_matches():
 def test_trace_header_refuses_zero_world_size_without_input_changes():
     trace = {**_traces()[0][1], "rank": 0, "world_size": 0}
     before = copy.deepcopy(trace)
-    message = r"^rank0: header world_size must be a positive integer$"
-    with pytest.raises(gate.TesseraRouteTraceError, match=message):
-        gate.parse_trace_header(trace, where="rank0")
+    verdict = _compare([("rank0", trace)], expected_ranks=1)
+    assert verdict["status"] == gate.REFUSED
+    assert verdict["detail"] == "REFUSED: trace[rank0]: header world_size must be a positive integer"
     assert trace == before
 
 

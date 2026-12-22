@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
-from binascii import a2b_base64, b2a_base64
 from bisect import bisect_right
 from collections import namedtuple
 
-from .contract_checks import Contract, strict_json_loads
-from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
+from .contract_checks import Contract, exact_json_equals, strict_json_loads
+from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
+from .model_structure_metadata import checkpoint_capabilities
 from .pact_campaign_roles import (
-    EDITIONS, EMBEDDING_OWNERS, MTP_COUNTS, OPTIONAL_HEADS as HEADS, QWEN_VL, is_weight_only_embedding_format,
+    EDITIONS, EMBEDDING_OWNERS, MTP_COUNTS, OPTIONAL_HEADS as HEADS, is_weight_only_embedding_format,
     qwen4_mtp_shares_vocab, resolve_platform_tier, tessera_supports_qwen4_mtp_wires, tie_word_embeddings_flags,
-    tier_admits,
+    requires_mtp_wire_lookup, tier_admits,
 )
-from .pact_platform_tiers import device_platform, format_operator, operator_problem, platform_contract
+from .pact_embedding import HOST_BF16_FORMAT, UMA_HOST_REFUSAL, embedding_owners, is_mcw1_format, is_raw_embedding_format
+from .pact_platform_tiers import device_platform, format_operator, is_unified_memory_platform, operator_problem, platform_contract
 
 GB = 10**9
 INDEX = "manifests/index.json"
@@ -30,10 +31,14 @@ WEIGHT_CONTENT = "weight_content_manifest.json"
 UPLOAD_PLAN = "upload-plan.json"
 SNAPSHOT_PREFIX = ".prismaquant-publish-snapshot-"
 MTP_HEAD_ERROR = "The pinned MTP draft loader needs passthrough lm_head.weight or tied embeddings. Tessera wire heads need draft-loader support."
-MTP_ENGINE_ARGS = ("--speculative-config", '{"method":"mtp","num_speculative_tokens":1}')
 HF_ENGINE_ARGS = ("--tokenizer-mode", "hf")
 DISK_ENGINE_ARGS = ("--engram-config", '{"disk_offload":true}')
 TEXT_ENGINE_ARGS = ("--language-model-only",)
+CUDAGRAPH_SAFE_ENV = {"VLLM_USE_BREAKABLE_CUDAGRAPH": "0"}
+_RESERVED_SERVING_ENV = frozenset({"TESSERA_SERVE_MODE"})
+_PEAK_MEMORY_FIELDS = ("peak_gpu_bytes", "peak_gpu_reserved_bytes", "peak_host_bytes", "peak_uma_bytes")
+_PEAK_DEVICE_FIELDS = ("peak_gpu_bytes", "peak_gpu_reserved_bytes", "peak_uma_bytes")
+_PEAK_RECEIPT_KEYS = frozenset((*_PEAK_MEMORY_FIELDS, "receipt_sha256", "enforce_eager"))
 CHECK = Contract()
 require = CHECK.require
 _FILE_CHARACTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.@+-"
@@ -73,13 +78,7 @@ def gb_bytes(value):
 
 def encode_choices(indices, width):
     from .catalog_rs import rs_encode_choices
-
-    encoded = rs_encode_choices(indices, width)
-    if encoded is not None:
-        return encoded
-    size = (len(indices) * width + 7) // 8
-    packed = sum(index << (i * width) for i, index in enumerate(indices))
-    return b2a_base64(packed.to_bytes(size, "little"), newline=False).decode("ascii")
+    return rs_encode_choices(indices, width)
 
 
 def encode_block_menus(blocks, shards):
@@ -103,7 +102,7 @@ def _checked_json(raw, digest, schema):
     return doc
 
 
-def verify_revision_trees(output, *, spec=None, shipcard=None, freeze_revision=None):
+def verify_revision_trees(output, *, spec=None, shipcard=None, freeze_revision=None, stored_blobs=None):
     """Compare the plan to local files or to the publisher's frozen bytes."""
     from stat import S_ISREG
 
@@ -123,7 +122,7 @@ def verify_revision_trees(output, *, spec=None, shipcard=None, freeze_revision=N
     digests = {}
     unique_inodes = {}
     verified_paths = []
-    roots = {}
+    roots, frozen = {}, {}
     for name, files in revisions.items():
         require(flat_filename(name), "invalid revision name")
         root = roots[name] = output / name
@@ -135,7 +134,7 @@ def verify_revision_trees(output, *, spec=None, shipcard=None, freeze_revision=N
                 paths[path.relative_to(root).as_posix()] = path
         require(paths.keys() == files.keys(), f"file roster differs in revision {name}")
         if freeze_revision is not None:
-            roots[name], observed = freeze_revision(root, files)
+            roots[name], observed, frozen[name] = freeze_revision(root, files)
             require(observed == files, f"frozen files differ from upload plan in revision {name}")
             continue
         for filename, path in paths.items():
@@ -148,24 +147,17 @@ def verify_revision_trees(output, *, spec=None, shipcard=None, freeze_revision=N
             verified_paths.append((path, inode, record["sha256"]))
     if unique_inodes:
         from .catalog_rs import rs_hash_files_parallel
-
-        inode_keys = list(unique_inodes)
-        entries = [(unique_inodes[k], k[0], k[1], k[2]) for k in inode_keys]
-        hashed = rs_hash_files_parallel(entries)
-        if hashed is not None:
-            digests.update(zip(inode_keys, hashed, strict=True))
+        entries = [(path, dev, ino, size) for (dev, ino, size, _, _), path in unique_inodes.items()]
+        digests = dict(zip(unique_inodes, rs_hash_files_parallel(entries), strict=True))
     for path, inode, expected_sha in verified_paths:
-        if inode not in digests:
-            digests[inode] = file_sha256hex(path)
-        else:
-            st = path.lstat()
-            require(
-                S_ISREG(st.st_mode)
-                and (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns) == inode,
-                f"file identity differs for {path}",
-            )
+        st = path.lstat()
+        require(
+            S_ISREG(st.st_mode)
+            and (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns) == inode,
+            f"file identity differs for {path}",
+        )
         require(digests[inode] == expected_sha, f"file identity differs for {path}")
-    _verify_catalog_revisions(roots, revisions, spec, receipt.get("reuse"), shipcard)
+    _verify_catalog_revisions(roots, frozen, revisions, spec, receipt.get("reuse"), shipcard, stored_blobs)
     return revisions
 
 
@@ -188,23 +180,37 @@ def available_heads(config):
     return "vision_config" in config, _mtp_fields(config)[2]
 
 
+def _mtp_engine_args(tokens):
+    CHECK.integer(tokens, where="mtp_speculative_tokens", minimum=1)
+    return ("--speculative-config", codec.text(dict(method="mtp", num_speculative_tokens=tokens)))
+
+
+MTP_ENGINE_ARGS = _mtp_engine_args(1)
+
+
 def required_engine_args(config, vision, mtp=False):
     architectures = set(config["architectures"])
-    speculative = MTP_ENGINE_ARGS if mtp else ()
-    if architectures & QWEN_VL or "vision_config" in config:
+    spec = checkpoint_capabilities(config)
+    # A wrapper can use a different native tokenizer config. The loader follows its architecture.
+    loader = checkpoint_capabilities({"architectures": config["architectures"]}).serving
+    wrapper = bool(architectures) and architectures <= set(loader.vision_architectures)
+    serving = loader if wrapper else spec.serving
+    speculative = _mtp_engine_args(serving.mtp_speculative_tokens) if mtp else ()
+    if wrapper or "vision_config" in config:
         require(available_heads(config)[0], "vision architecture has no vision_config")
-        require(vision or architectures and architectures <= QWEN_VL,
+        require(vision or architectures and serving.text_only_engine_args is not None
+                and (wrapper or not serving.vision_architectures),
                 "text-only loading has no verified engine argument for this vision architecture")
-        return speculative if vision else TEXT_ENGINE_ARGS + speculative
+        return speculative if vision else serving.text_only_engine_args + speculative
     require(architectures and all(name.endswith("ForCausalLM") for name in architectures),
             "checkpoint architecture has no verified text-only loader")
     return speculative
 
 
 def _launch_requirements(config, ple, backend, published):
-    qwen = config.get("model_type") in ("qwen4_exp", "qwen4_moe")
+    serving = checkpoint_capabilities(config).serving
     cuda_ple = bool(ple["shards"]) and backend == "cuda"
-    return qwen, cuda_ple, cuda_ple and (qwen or published)
+    return serving.require_tokenizer_mode_hf, cuda_ple, cuda_ple and (serving.require_engram_disk_offload_on_cuda or published)
 
 
 def launch_args(spec, config, ple, backend):
@@ -212,10 +218,10 @@ def launch_args(spec, config, ple, backend):
     from pathlib import Path
 
     compat = any("tokenizer-compat" in Path(ref["path"]).parts for ref in spec["assets"].values())
-    qwen, cuda_ple, required = _launch_requirements(config, ple, backend, "repo_id" in spec)
-    mode = spec.get("tokenizer_mode", "hf" if compat or qwen else "auto")
-    require(mode in ("auto", "hf") and (not (compat or qwen) or mode == "hf"),
-            "Qwen4 and compatibility assets require --tokenizer-mode hf")
+    hf, cuda_ple, required = _launch_requirements(config, ple, backend, "repo_id" in spec)
+    mode = spec.get("tokenizer_mode", "hf" if compat or hf else "auto")
+    require(mode in ("auto", "hf") and (not (compat or hf) or mode == "hf"),
+            "The profile or compatibility assets require --tokenizer-mode hf")
     disk = spec.get("engram_disk_offload", required)
     require(type(disk) is bool and (not disk or cuda_ple), "Engram disk offload requires CUDA and PLE shards")
     require(not required or disk, "CUDA PLE launch requires Engram disk offload")
@@ -224,9 +230,11 @@ def launch_args(spec, config, ple, backend):
 
 def engine_options(plan):
     """Keep the measured context, cache and backend options. Head selection owns the other flags."""
-    return {key: plan[key] for key in ("max_model_len", "max_num_seqs", "max_num_batched_tokens",
-                                       "gpu_memory_utilization", "kv_cache_memory_bytes", "moe_backend",
-                                       "load_format", "safetensors_load_strategy") if key in plan}
+    mapping = CHECK.mapping(plan, where="engine_options")
+    return {key: mapping[key] for key in ("max_model_len", "max_num_seqs", "max_num_batched_tokens",
+                                          "gpu_memory_utilization", "kv_cache_memory_bytes", "moe_backend",
+                                          "load_format", "safetensors_load_strategy", "compilation_config")
+            if key in mapping}
 
 
 def option_args(options):
@@ -238,18 +246,242 @@ def option_args(options):
             require(isinstance(value, str) and flat_filename(value), f"invalid {key}")
         elif key == "gpu_memory_utilization":
             require(type(value) in (float, int) and 0 < value <= 1, f"invalid {key}")
+        elif key == "compilation_config":
+            require(isinstance(value, dict) and bool(value), f"invalid {key}")
+            args.extend(("--compilation-config", codec.text(value)))
+            continue
         else:
             CHECK.integer(value, where=key, minimum=1)
         args.extend(("--" + key.replace("_", "-"), str(value)))
     return tuple(args)
 
 
-def serve_command(model, args, revision=None):
-    from shlex import join
+def merge_engine_options(plan_engine_options, spec):
+    """Merge pinned plan engine options with optional package spec options, rejecting conflicts."""
+    pinned = CHECK.mapping(plan_engine_options, where="engine_options")
+    if "engine_options" not in spec:
+        return dict(pinned)
+    extra = CHECK.mapping(spec["engine_options"], where="spec.engine_options")
+    require(extra.keys() <= set(engine_options(extra)) | {"enforce_eager"}, "unknown spec engine option")
+    require(all(k not in pinned or exact_json_equals(pinned[k], v) for k, v in extra.items()),
+            "spec engine_options differs from the plan")
+    return dict(pinned) | dict(extra)
 
+
+def _is_env_name(name):
+    return (type(name) is str and bool(name) and name.isascii()
+            and (name[0].isupper() or name[0] == "_")
+            and all(ch.isupper() or ch.isdigit() or ch == "_" for ch in name))
+
+
+def serving_env(env):
+    """Validate and sort environment overrides emitted before ``vllm serve``."""
+    mapping = CHECK.mapping(env, where="serving_env")
+    for key in mapping:
+        require(_is_env_name(key), f"invalid serving_env name {key!r}")
+        require(key not in _RESERVED_SERVING_ENV, f"serving_env cannot override {key}")
+    result = {}
+    for key in sorted(mapping):
+        text = CHECK.string(mapping[key], where=f"serving_env[{key}]")
+        require("\x7f" not in text, f"serving_env[{key}] contains control characters")
+        result[key] = text
+    return result
+
+
+def default_enforce_eager(env, options=None):
+    """Return True unless CUDA-graph-safe env options or ``compilation_config`` opt into graphs."""
+    opts = options or {}
+    return not ("compilation_config" in opts or any(env.get(k) == v for k, v in CUDAGRAPH_SAFE_ENV.items()))
+
+
+def serving_launch(spec, plan_engine_options=None):
+    """Resolve validated ``(serving_env, enforce_eager)`` from spec and plan engine options."""
+    env = serving_env(spec["serving_env"]) if "serving_env" in spec else {}
+    opts = CHECK.mapping(plan_engine_options if plan_engine_options is not None else {}, where="engine_options")
+    plan_eager = opts["enforce_eager"] if "enforce_eager" in opts else None
+    spec_eager = spec["enforce_eager"] if "enforce_eager" in spec else None
+    if "enforce_eager" in opts:
+        require(type(plan_eager) is bool, "engine_options.enforce_eager must be a boolean")
+    if "enforce_eager" in spec:
+        require(type(spec_eager) is bool, "enforce_eager must be a boolean")
+    if plan_eager is not None and spec_eager is not None:
+        require(plan_eager is spec_eager, "enforce_eager differs from engine_options")
+    eager = spec_eager if spec_eager is not None else (
+        plan_eager if plan_eager is not None else default_enforce_eager(env, opts))
+    require(not (eager and "compilation_config" in opts), "enforce_eager=True conflicts with compilation_config")
+    return env, eager
+
+
+def serve_command(model, args, revision=None, *, tp_size=1, ep_size=1, env=None, enforce_eager=True, **dimensions):
+    from shlex import join, quote
+    from .pact_checkpoint_files import parallel_rank_count
+
+    parallel_rank_count(dict(tp_size=tp_size, ep_size=ep_size, **dimensions))
+    require(type(enforce_eager) is bool, "enforce_eager must be a boolean")
+    extra_env = serving_env(env) if env is not None else {}
+    arg_list = list(args)
+    has_compilation = any(arg == "--compilation-config" or arg.startswith("--compilation-config=") for arg in arg_list)
+    require(not (enforce_eager and ("--no-enforce-eager" in arg_list or has_compilation))
+            and not (not enforce_eager and "--enforce-eager" in arg_list),
+            "serve_command eager flag conflicts with engine args")
+    prefix = ["TESSERA_SERVE_MODE=resident", *(f"{key}={quote(value)}" for key, value in extra_env.items())]
     target = [model] if revision is None else [model, "--revision", revision]
-    return "TESSERA_SERVE_MODE=resident " + join([
-        "vllm", "serve", *target, "--dtype", "bfloat16", "--tensor-parallel-size", "1", "--enforce-eager", *args])
+    eager_flag = ["--enforce-eager"] if enforce_eager and "--enforce-eager" not in arg_list else []
+    return " ".join(prefix) + " " + join([
+        "vllm", "serve", *target, "--dtype", "bfloat16", "--tensor-parallel-size", str(tp_size),
+        *(["--enable-expert-parallel"] if ep_size > 1 else []), *eager_flag, *arg_list])
+
+
+def _pick_peak_bytes(row, keys, *, where):
+    found = {}
+    for key in keys:
+        if key in row and row[key] is not None:
+            found[key] = CHECK.integer(row[key], where=f"{where}.{key}", minimum=1)
+    values = set(found.values())
+    require(len(values) <= 1, f"{where}: conflicting {', '.join(sorted(found))}")
+    return next(iter(values), None)
+
+
+def _checked_memory_record(raw, *, where):
+    rec = CHECK.mapping(raw, where=where)
+    require(all(type(k) is str for k in rec) and rec.keys() <= _PEAK_RECEIPT_KEYS, f"invalid {where} fields")
+    require(type(rec.get("enforce_eager")) is bool, f"{where}.enforce_eager must be a boolean")
+    cleaned = {
+        "receipt_sha256": CHECK.sha256(rec.get("receipt_sha256"), where=f"{where}.receipt_sha256"),
+        "enforce_eager": rec["enforce_eager"],
+    }
+    for key in _PEAK_MEMORY_FIELDS:
+        if key in rec:
+            cleaned[key] = CHECK.integer(rec[key], where=f"{where}.{key}", minimum=1)
+    require(any(key in cleaned for key in _PEAK_MEMORY_FIELDS),
+            f"{where}: memory receipt has no peak memory measurement")
+    if "peak_gpu_bytes" in cleaned and "peak_gpu_reserved_bytes" in cleaned:
+        require(cleaned["peak_gpu_reserved_bytes"] >= cleaned["peak_gpu_bytes"],
+                f"{where}: peak GPU reserved bytes below allocated bytes")
+    return cleaned
+
+
+def _checked_memory_receipts(raw):
+    mapping = CHECK.mapping(raw, where="memory_receipts")
+    for key in mapping:
+        require(type(key) is str and flat_filename(key), f"invalid memory_receipts tier {key!r}")
+    return {key: _checked_memory_record(mapping[key], where=f"memory_receipts[{key}]") for key in sorted(mapping)}
+
+
+def parse_memory_receipt(raw, choice, *, eager, where, sha256):
+    """Extract exact integer peak memory bytes from a passing serving or benchmark receipt."""
+    row = CHECK.mapping(raw, where=where)
+    require(type(eager) is bool, "enforce_eager must be a boolean")
+    require("verdict" in row or "passed" in row,
+            f"{where}: memory receipt must declare verdict='pass' or passed=true")
+    if "verdict" in row:
+        require(row["verdict"] == "pass", f"{where}: memory receipt verdict is not pass")
+    if "passed" in row:
+        require(row["passed"] is True, f"{where}: memory receipt did not pass")
+    if "fallback_dispatches" in row:
+        require(CHECK.integer(row["fallback_dispatches"], where=f"{where}.fallback_dispatches", minimum=0) == 0,
+                f"{where}: memory receipt recorded fallback dispatches")
+    if "resident_delta_bytes" in row:
+        require(CHECK.integer(row["resident_delta_bytes"], where=f"{where}.resident_delta_bytes", minimum=0) == 0,
+                f"{where}: memory receipt resident_delta_bytes must be zero")
+    resident_keys = [key for key in ("resident_model_bytes", "live_resident_bytes", "expected_resident_bytes") if key in row]
+    require(bool(resident_keys),
+            f"{where}: memory receipt must declare resident_model_bytes, live_resident_bytes or expected_resident_bytes")
+    for key in resident_keys:
+        require(CHECK.integer(row[key], where=f"{where}.{key}", minimum=0) == choice.resident_bytes,
+                f"{where}: memory receipt {key} differs from tier resident bytes")
+    for key, expected in (("vision", choice.vision), ("mtp", choice.mtp), ("enforce_eager", eager)):
+        require(key in row, f"{where}: memory receipt missing {key}")
+        require(row[key] is expected, f"{where}: memory receipt {key} differs from tier")
+    record = {
+        "receipt_sha256": CHECK.sha256(sha256, where=f"{where}.sha256"),
+        "enforce_eager": eager,
+    }
+    for field, aliases in (
+        ("peak_gpu_bytes", ("peak_gpu_bytes", "peak_torch_allocated_bytes")),
+        ("peak_gpu_reserved_bytes", ("peak_gpu_reserved_bytes", "peak_torch_reserved_bytes")),
+        ("peak_host_bytes", ("peak_host_bytes", "peak_ram_bytes")),
+        ("peak_uma_bytes", ("peak_uma_bytes",)),
+    ):
+        value = _pick_peak_bytes(row, aliases, where=where)
+        if value is not None:
+            record[field] = value
+    cleaned = _checked_memory_record(record, where=where)
+    for key in _PEAK_DEVICE_FIELDS:
+        if key in cleaned:
+            require(cleaned[key] >= choice.resident_bytes, f"{where}: {key} below tier resident bytes")
+    return cleaned
+
+
+def load_memory_receipts(spec, base, choices, *, flagship, eager):
+    """Read and validate SHA-256-pinned memory receipts from a package spec."""
+    if "memory_receipts" not in spec:
+        return {}
+    from .pact_campaign_io import read_pin
+
+    mapping = CHECK.mapping(spec["memory_receipts"], where="memory_receipts")
+    for key in mapping:
+        require(type(key) is str and flat_filename(key), f"invalid memory_receipts tier {key!r}")
+    receipts = {}
+    for key in sorted(mapping):
+        ref = CHECK.mapping(mapping[key], where=f"memory_receipts[{key}]")
+        digest = CHECK.sha256(ref.get("sha256"), where=f"memory_receipts[{key}].sha256")
+        tier = flagship if key == "main" else key
+        require(tier not in receipts, f"duplicate memory receipt for tier {tier}")
+        require(tier in choices, f"memory receipt names an unknown catalog tier {key!r}")
+        row = read_pin(base, ref)
+        receipts[tier] = parse_memory_receipt(row, choices[tier], eager=eager, where=f"memory_receipts[{key}]", sha256=digest)
+    return dict(sorted(receipts.items()))
+
+
+def _expected_peak_fields(record):
+    rec = record or {}
+    fields = {key: rec.get(key) for key in ("peak_host_bytes", "peak_gpu_bytes", "peak_uma_bytes")}
+    if "peak_gpu_reserved_bytes" in rec:
+        fields["peak_gpu_reserved_bytes"] = rec["peak_gpu_reserved_bytes"]
+    return fields
+
+
+def apply_peak_memory(target, record):
+    """Copy validated peak memory bytes (or None when unmeasured) onto a tier or describe dict."""
+    target.update(_expected_peak_fields(record))
+    if not record or "peak_gpu_reserved_bytes" not in record:
+        target.pop("peak_gpu_reserved_bytes", None)
+    return target
+
+
+def _format_bytes(size):
+    return f"{size} B ({size / (1 << 30):.3f} GiB)"
+
+
+def _peak_memory_text(info):
+    gpu = info.get("peak_gpu_bytes")
+    gpu_res = info.get("peak_gpu_reserved_bytes")
+    host = info.get("peak_host_bytes")
+    uma = info.get("peak_uma_bytes")
+    parts = []
+    if gpu is not None and gpu_res is not None:
+        parts.append(f"GPU {_format_bytes(gpu)} allocated")
+        parts.append(f"GPU {_format_bytes(gpu_res)} reserved")
+    elif gpu is not None:
+        parts.append(f"GPU {_format_bytes(gpu)}")
+    elif gpu_res is not None:
+        parts.append(f"GPU reserved {_format_bytes(gpu_res)}")
+    if host is not None:
+        parts.append(f"host RAM {_format_bytes(host)}")
+    if uma is not None:
+        parts.append(f"UMA {_format_bytes(uma)}")
+    if not parts:
+        return None
+    unmeasured = []
+    if uma is None:
+        if host is None:
+            unmeasured.append("host RAM")
+        if gpu is None and gpu_res is None:
+            unmeasured.append("GPU memory")
+    suffix = (f" Peak {' and '.join(unmeasured)} {'is' if len(unmeasured) == 1 else 'are'} unmeasured."
+              if unmeasured else "")
+    return f"Measured peak memory: {'; '.join(parts)}.{suffix}"
 
 
 def _pinned_platform_contract():
@@ -312,8 +544,11 @@ def _has_dedicated_mtp_embedding(tensors):
 def mtp_head_error(config, tensors):
     tied = any(tie_word_embeddings_flags(config))
     shares_vocab = qwen4_mtp_shares_vocab(config)
-    has_tessera_head = any(name.endswith((".wire_bytes", ".wire")) and name.split(".")[-2] == "lm_head" for name in tensors)
-    has_bf16_head = "lm_head.weight" in tensors
+    head = checkpoint_capabilities(config).lm_head_name or "lm_head"
+    has_tessera_head = any(name.endswith((".wire_bytes", ".wire")) and
+                           ("." + name.rsplit(".", 1)[0]).endswith("." + head) for name in tensors)
+    has_bf16_head = head + ".weight" in tensors
+    embeddings = embedding_owners(config)
     if shares_vocab:
         if _has_dedicated_mtp_embedding(tensors):
             return "Qwen4 MTP shared vocabulary refuses dedicated draft embedding tensors."
@@ -321,12 +556,12 @@ def mtp_head_error(config, tensors):
             return "MTP checkpoint declares both passthrough and Tessera lm_head tensors."
         if not (has_bf16_head or has_tessera_head):
             return MTP_HEAD_ERROR
-        if not any(name.endswith((".embed_tokens.weight", ".embed_tokens.wire_bytes")) for name in tensors):
+        if not any(owner + suffix in tensors for owner in embeddings for suffix in (".weight", ".wire_bytes")):
             return "Qwen4 MTP shared vocabulary requires target embed_tokens weights or Tessera wire."
         return None
     if has_tessera_head:
         return MTP_HEAD_ERROR
-    if tied and not any(name.endswith(".embed_tokens.weight") for name in tensors):
+    if tied and not any(owner + ".weight" in tensors for owner in embeddings):
         return "The pinned MTP draft loader needs passthrough tied embeddings."
     if not tied and not has_bf16_head:
         return MTP_HEAD_ERROR
@@ -363,6 +598,8 @@ class CheckpointCatalog:
     """Check a pinned catalog and find an exact budget optimum."""
 
     def __init__(self, index_raw, sensitivity_raw, *, index_sha256=None):
+        from .pact_checkpoint_files import parallel_rank_count
+
         self.index = _checked_json(index_raw, index_sha256, "index")
         CHECK.sha256(self.index.get("serving_sha256"), where="serving")
         self.table = _checked_json(sensitivity_raw, self.index["sensitivity_sha256"], "sensitivity")
@@ -377,17 +614,22 @@ class CheckpointCatalog:
                 and not "".join(self.mixed_formats).strip(_HEX_CHARACTERS), "invalid mixed block choice digest")
         require(all(isinstance(role, str) for role in role_formats.values()), "unknown catalog format")
         representatives = set(role_formats.values())
+        require(not any(map(is_mcw1_format, self.mixed_formats.values())), "an MCW1 body has no mixed block")
         self.allowed = {}
         for edition in EDITIONS:
-            admitted = {role for role in representatives if tier_admits(edition, role, fixed=role == "BF16")}
+            admitted = {role for role in representatives
+                        if tier_admits(edition, role, fixed=is_raw_embedding_format(role) or is_mcw1_format(role))}
             self.allowed[edition] = {fmt for fmt, role in role_formats.items() if role in admitted}
         require(self.allowed["blackwell"] == role_formats.keys(), "unknown catalog format")
         self.formats, self.names = formats, names
         self.menus = tuple(blocks[block] for block in sorted(blocks))
         self.choice_width = self.table["choice_width"]
         self.components = self.table["components"]
+        self.parallelism = CHECK.mapping(self.index.get("parallelism", {"tp_size": 1}), where="parallelism")
+        parallel_rank_count(self.parallelism)
         self.fixed_formats = CHECK.mapping(self.table.get("fixed_formats"), where="fixed frame formats")
         self.text_engine_args = tuple(self.index["text_only_engine_args"])
+        self.mtp_engine_args = _mtp_engine_args(self.index.get("mtp_speculative_tokens", 1))
         if "repo_id" in self.index:
             import re
 
@@ -398,18 +640,19 @@ class CheckpointCatalog:
                 and self.common_args in ((), HF_ENGINE_ARGS, DISK_ENGINE_ARGS, HF_ENGINE_ARGS + DISK_ENGINE_ARGS),
                 "invalid catalog engine arguments")
         self.common_args += option_args(self.index.get("engine_options", {}))
+        self.serving_env, self.enforce_eager = serving_launch(self.index, self.index.get("engine_options"))
         require(self.components.keys() == {"base", "ple", *HEADS}, "invalid component roster")
         base_shards = set(self.components["base"]["shards"])
         mtp_shards = set(self.components["mtp"]["shards"])
         require(self.fixed_formats.keys() <= base_shards | mtp_shards, "a16 excludes a fixed frame format")
         for shard, fmt in self.fixed_formats.items():
-            if shard in mtp_shards:
-                require(tier_admits("blackwell", fmt, fixed=True), f"unknown fixed frame format {fmt}")
-            elif shard in base_shards and shard.startswith("embed-tokens-"):
+            if shard in base_shards and shard.startswith("embed-tokens-"):
                 require(is_weight_only_embedding_format(fmt),
                         f"invalid embedding fixed frame format {fmt}")
-            else:
-                require(tier_admits("a16", fmt, fixed=True), "a16 excludes a fixed frame format")
+            else:  # an MCW1 body is an input embedding only (WIRE.md D6)
+                require(not is_mcw1_format(fmt), f"{fmt} is an input embedding format only")
+                require(tier_admits("blackwell" if shard in mtp_shards else "a16", fmt, fixed=True),
+                        f"unknown fixed frame format {fmt}" if shard in mtp_shards else "a16 excludes a fixed frame format")
         shared_vocab = self.components["mtp"].get("shared_vocab", False)
         require(type(shared_vocab) is bool and not (shared_vocab and self.components["mtp"]["refusal"]),
                 "invalid MTP shared_vocab flag")
@@ -437,6 +680,8 @@ class CheckpointCatalog:
                     require(resident == 0 and "resident_receipt_sha256" not in record,
                             f"absent {name} cannot have a resident price")
             CHECK.integer(record["params"], where="component parameter count", minimum=0)
+        if "payload_bytes" in self.components["ple"]:
+            CHECK.integer(self.components["ple"]["payload_bytes"], where="PLE payload_bytes", minimum=0)
         require(codec.sha256(self.optional_residency) == self.index["optional_residency_sha256"],
                 "optional residency differs from the catalog pin")
         require(sum(row["params"] for row in self.components.values()) == self.table["total_unique_params"]
@@ -454,9 +699,14 @@ class CheckpointCatalog:
                     raise ValueError("invalid block menu indexes")
                 if not (type(wire) is type(resident) is type(loss) is int and wire >= 0 and resident >= 0 and loss >= 0):
                     raise ValueError("invalid block price")
-                if formats[fmt] == "BF16":
-                    require(block in EMBEDDING_OWNERS and loss == 0 and names[shard] == "embed-tokens-bf16.safetensors",
+                if is_raw_embedding_format(formats[fmt]):
+                    require(block in EMBEDDING_OWNERS and loss == 0
+                            and names[shard] == f"embed-tokens-{formats[fmt].lower()}.safetensors"
+                            and (formats[fmt] == "BF16" or resident == 0),
                             "raw BF16 is only a zero-loss embedding choice")
+                require(not is_mcw1_format(formats[fmt]) or block in EMBEDDING_OWNERS
+                        and names[shard] == f"embed-tokens-{formats[fmt].lower()}.safetensors",
+                        "MCW1 is only an input embedding choice")
                 refs.append(names[shard])
                 previous = fmt
         require(len(refs) == len(self.shards) and set(refs) == self.shards.keys(), "invalid shard ownership")
@@ -487,6 +737,10 @@ class CheckpointCatalog:
                 previous_resident, previous_loss = resident, loss
             require(rows, f"empty {edition} frontier")
             self.resident[edition] = tuple(row[0] for row in rows)
+        self.memory_receipts = (_checked_memory_receipts(self.index["memory_receipts"])
+                                if "memory_receipts" in self.index else {})
+        require(self.memory_receipts.keys() <= self.index["tiers"].keys(),
+                "memory receipt names an unknown catalog tier")
         for name, tier in self.index["tiers"].items():
             require(tier["required_engine_args"] == list(self.engine_args(tier["vision"], tier["mtp"])),
                     f"tier {name} engine arguments differ")
@@ -504,27 +758,46 @@ class CheckpointCatalog:
             require(row >= 0 and point[:2] == [resident, tier["loss_ticks"]]
                     and tier["resident_bytes"] <= tier["budget_bytes"],
                     f"{name} resident bytes differ from its frontier point")
+            receipt = self.memory_receipts.get(name)
+            if receipt is not None:
+                require(receipt["enforce_eager"] is self.enforce_eager,
+                        f"{name} memory receipt enforce_eager differs from catalog launch")
+                for key in _PEAK_DEVICE_FIELDS:
+                    if key in receipt:
+                        require(receipt[key] >= tier["resident_bytes"],
+                                f"{name} memory receipt {key} below tier resident bytes")
+            expected_peak = _expected_peak_fields(receipt)
+            require(all(type(tier.get(k)) is type(expected_peak[k]) and tier.get(k) == expected_peak[k]
+                        for k in ("peak_host_bytes", "peak_gpu_bytes", "peak_uma_bytes"))
+                    and (("peak_gpu_reserved_bytes" in tier) == ("peak_gpu_reserved_bytes" in expected_peak))
+                    and ("peak_gpu_reserved_bytes" not in expected_peak
+                         or (type(tier["peak_gpu_reserved_bytes"]) is int
+                             and tier["peak_gpu_reserved_bytes"] == expected_peak["peak_gpu_reserved_bytes"])),
+                    f"{name} peak memory differs from its catalog receipt")
 
     def _serving_recipe(self, raw):
         recipe = _checked_json(raw, self.index["serving_sha256"], "serving")
         config = recipe["config"]
+        require(exact_json_equals(recipe["manifest"].get("parallelism", {"tp_size": 1}), self.parallelism),
+                "catalog parallelism differs from the serving recipe")
         require("quantization_config" not in config and codec.sha256(config) == recipe["config_sha256"],
                 "serving recipe config differs from the source config digest")
         require(codec.sha256(recipe["optional_residency"]) == self.index["optional_residency_sha256"],
                 "optional residency differs from the serving recipe")
         if "common_engine_args" in self.index:
-            qwen, cuda_ple, required = _launch_requirements(
+            hf, cuda_ple, required = _launch_requirements(
                 config, self.components["ple"], recipe["manifest"]["pricing_backend"], "repo_id" in self.index)
             disk = "--engram-config" in self.common_args
-            require((not qwen or "--tokenizer-mode" in self.common_args)
+            require((not hf or "--tokenizer-mode" in self.common_args)
                     and (not disk or cuda_ple) and (not required or disk), "missing or incompatible launch flags")
         require(self.text_engine_args == required_engine_args(config, False)
+                and self.text_engine_args + self.mtp_engine_args == required_engine_args(config, False, True)
                 and tuple(recipe.get("common_engine_args", ())) == self.common_args,
                 "serving recipe engine arguments differ")
         return recipe
 
     def engine_args(self, vision, mtp):
-        return self.common_args + (() if vision else self.text_engine_args) + (MTP_ENGINE_ARGS if mtp else ())
+        return self.common_args + (() if vision else self.text_engine_args) + (self.mtp_engine_args if mtp else ())
 
     def native_revision(self, name, vision, mtp):
         declared = name == self.index.get("flagship") and self.index.get("flagship_engine_args") == list(self.engine_args(vision, mtp))
@@ -568,16 +841,7 @@ class CheckpointCatalog:
             bound, resident, loss, indices = self.table["release_rows"][edition][release]
             require(resident + extra <= min(bound, cap), "named release exceeds its resident cap")
         from .catalog_rs import rs_decode_choices
-
         decoded_choices = rs_decode_choices(indices, len(self.menus), self.choice_width)
-        if decoded_choices is None:
-            packed = int.from_bytes(a2b_base64(indices, strict_mode=True), "little")
-            mask = (1 << self.choice_width) - 1
-            require(packed >> (self.choice_width * len(self.menus)) == 0, "unused frontier choice bits are set")
-            decoded_choices = []
-            for _ in self.menus:
-                decoded_choices.append(packed & mask)
-                packed >>= self.choice_width
         formats, shards, wire, assigned_loss = [], [], 0, 0
         allowed = self.allowed[edition]
         for menu, choice in zip(self.menus, decoded_choices, strict=True):
@@ -601,6 +865,8 @@ class CheckpointCatalog:
                     f"{edition} excludes an MTP wire format")
         choice = CheckpointChoice(edition, tuple(formats), tuple(sorted(shards)), resident + extra, loss,
                                   wire, cap, kv_reserve_bytes, vision, mtp, self.engine_args(vision, mtp))
+        require(HOST_BF16_FORMAT not in formats or not is_unified_memory_platform(target),
+                f"{target}: {UMA_HOST_REFUSAL}. Select a catalog priced for unified memory")
         device = device_platform(target)
         if device:
             _pinned_platform_contract()
@@ -629,20 +895,34 @@ class CheckpointCatalog:
         from .pact_checkpoint_files import selected_sidecar
         return selected_sidecar(self.table, choice.shards)
 
-    def describe(self, choice, *, card_bytes=None):
+    def _tier_matches_choice(self, tier, choice):
+        row = self.index["tiers"].get(tier)
+        if row is None or (
+            row["edition"], row["vision"], row["mtp"], row["resident_bytes"], row["loss_ticks"],
+        ) != (choice.edition, choice.vision, choice.mtp, choice.resident_bytes, choice.loss_ticks):
+            return False
+        budget = row["budget_bytes"] if "release" in row else row["resident_bytes"]
+        return self.select(budget, choice.edition, vision=choice.vision,
+                           mtp=choice.mtp, release=row.get("release")).shards == choice.shards
+
+    def describe(self, choice, *, card_bytes=None, tier=None):
         data, record = self.sidecar(choice)
         disk = sum(self.shards[name]["bytes"] for name in choice.shards) + len(data)
         whole = self.table["total_unique_params"]
         resident_params = self.components["base"]["params"] + sum(
             row["params"] for row in self._heads(choice.vision, choice.mtp))
         ple = self.components["ple"]
-        host = 2 * ple["params"]
+        host = ple.get("payload_bytes", 2 * ple["params"])
+        # A host lookup holds the raw rows of one TP-sharded copy in each EP group.
+        lookup = self.parallelism.get("ep_size", 1) * sum(
+            row[2] for menu, fmt in zip(self.menus, choice.formats, strict=True) if fmt == HOST_BF16_FORMAT
+            for row in menu if self.formats[row[0]] == fmt)
         operators = {format_operator(self.mixed_formats.get(fmt, fmt))[1] for fmt in choice.formats}
         operators.update(format_operator(self.fixed_formats[s])[1] for s in choice.shards if s in self.fixed_formats)
-        return dict(edition=choice.edition, vision=choice.vision, mtp=choice.mtp, budget_bytes=choice.budget_bytes,
+        info = dict(edition=choice.edition, vision=choice.vision, mtp=choice.mtp, budget_bytes=choice.budget_bytes,
                     activation_operators=sorted(operators), kv_reserve_bytes=choice.kv_reserve_bytes,
                     ple_storage_bytes=sum(self.shards[s]["bytes"] for s in ple["shards"]),
-                    ple_host_bytes=host, uma_bytes_with_cpu_offload=choice.resident_bytes + host,
+                    ple_host_bytes=host, uma_bytes_with_cpu_offload=choice.resident_bytes + host + lookup,
                     peak_host_bytes=None, peak_gpu_bytes=None, peak_uma_bytes=None,
                     engine_options=self.index.get("engine_options", {}),
                     required_engine_args=list(choice.required_engine_args), resident_params=resident_params,
@@ -652,7 +932,12 @@ class CheckpointCatalog:
                     payload_bpp=8 * choice.wire_bytes / self.table["quantizable_params"],
                     whole_model_resident_bpp=8 * choice.resident_bytes / resident_params,
                     whole_model_disk_bpp=8 * disk / whole,
-                    shards=list(choice.shards), **(dict(shared_alphabet_bytes=len(data)) if record else {}))
+                    shards=list(choice.shards), **(dict(shared_alphabet_bytes=len(data)) if record else {}),
+                    **(dict(embed_host_bytes=lookup, host_resident_bytes=host + lookup) if lookup else {}))
+        peak = (self.memory_receipts[tier]
+                if tier is not None and tier in self.memory_receipts and self._tier_matches_choice(tier, choice)
+                else None)
+        return apply_peak_memory(info, peak)
 
     def tier_diff(self, before, after):
         def selected(name):
@@ -744,16 +1029,17 @@ class CheckpointCatalog:
                       "Accept the license on the Hub. Run `hf auth login` with read access.\n\n")
         else:
             header = "Local package. Set `repo_id` to `rdtand/<repository>` in the package spec before publication.\n\n"
-        info = self.describe(choice)
+        info = self.describe(choice, tier=self.index["flagship"] if name == "main" else name)
         text = (f"{header}# Tessera checkpoint\n\nMade with PrismaQuant by Robert Tand - https://github.com/RobTand/prismaquant\n\n"
                 "Made with Tessera by Robert Tand - https://github.com/RobTand/tessera\n\n"
                 f"The default tier is `{self.index['flagship']}`. Install Tessera in the vLLM environment.\n\n"
                 f"```sh\n{tessera_install_command()}\n```\n\n"
                 "The first start can compile CUDA extensions. Install `nvcc`, `ninja` and a C++ compiler. "
-                "Include `tessera` in any `VLLM_PLUGINS` list. Use one GPU without expert parallelism.\n\n")
+                "Include `tessera` in any `VLLM_PLUGINS` list. Use the parallel settings in the command.\n\n")
         if repo:
             text += f"Use only this serving image for this checkpoint `{_card_image(self.index)}`.\n\n"
-        text += ("```sh\n" + serve_command(repo or "./main", choice.required_engine_args, name if repo else None)
+        text += ("```sh\n" + serve_command(repo or "./main", choice.required_engine_args, name if repo else None,
+                                           env=self.serving_env, enforce_eager=self.enforce_eager, **self.parallelism)
                  + "\n```\n\n"
                  f"GPU weights use {choice.resident_bytes} B. This excludes KV cache and workspace. "
                  f"Activation operators: {', '.join(info['activation_operators'])}.\n\n")
@@ -762,18 +1048,27 @@ class CheckpointCatalog:
             text += ("Send a chat request after the server starts.\n\n```sh\n"
                      "curl http://localhost:8000/v1/chat/completions -H 'Content-Type: application/json' "
                      f"-d '{codec.text(request)}'\n```\n\n")
+        if info.get("embed_host_bytes"):
+            text += (f"The input embedding uses {info['embed_host_bytes']} B of pinned host RAM and no GPU memory. "
+                     f"Host RAM for weights is {info['host_resident_bytes']} B with the PLE tables. "
+                     "Serve this revision on a discrete GPU only.\n\n")
+        memory_note = _peak_memory_text(info)
         if info["ple_storage_bytes"]:
+            tail = f" {memory_note}" if memory_note else " Peak RAM and GPU memory are unmeasured."
             text += (f"PLE n-gram files use {info['ple_storage_bytes']} B on disk. CPU offload needs "
-                     f"{info['ple_host_bytes']} B of host RAM for BF16 tables. On UMA, this shares GPU memory. "
-                     f"CUDA disk offload uses `{join(DISK_ENGINE_ARGS)}`. Peak RAM and GPU memory are unmeasured.\n\n")
+                     f"{info['ple_host_bytes']} B of host RAM for the source tables. On UMA, this shares GPU memory. "
+                     f"CUDA disk offload uses `{join(DISK_ENGINE_ARGS)}`.{tail}\n\n")
+        elif memory_note:
+            text += f"{memory_note}\n\n"
         text += ("Use `native_revision` from `manifests/index.json` for the Hub revision. For a null revision, "
                  "materialize from `catalog` with `--acknowledge-engine-args`. "
                  "Pass the manifest's `required_engine_args` to vLLM.\n")
         if self.text_engine_args:
             text += ("\nText-only launch after materialization to `./checkpoint`\n\n```sh\n"
-                     + serve_command("./checkpoint", self.engine_args(False, False)) + "\n```\n")
+                     + serve_command("./checkpoint", self.engine_args(False, False),
+                                     env=self.serving_env, enforce_eager=self.enforce_eager, **self.parallelism) + "\n```\n")
         if "mtp" in self.optional_residency:
-            text += f"\nFor MTP, also pass `{join(MTP_ENGINE_ARGS)}`.\n"
+            text += f"\nFor MTP, also pass `{join(self.mtp_engine_args)}`.\n"
         elif refusal := self.components["mtp"]["refusal"]:
             text += f"\n{refusal}\n"
         return files | {REVISION_README: text.encode()}
@@ -800,7 +1095,7 @@ class CheckpointCatalog:
         documents = checkpoint_documents(self, choice, recipe, config, args, layers, sidecar or self.sidecar(choice))
         if choice.mtp:
             require(not self.components["mtp"].get("shared_vocab") or qwen4_mtp_shares_vocab(config), MTP_HEAD_ERROR)
-            if (set(config.get("architectures") or ()) & QWEN_VL
+            if (requires_mtp_wire_lookup(config)
                     and any(s in self.fixed_formats for s in self.components["mtp"]["shards"])):
                 require(tessera_supports_qwen4_mtp_wires(),
                         "installed Tessera does not serve quantized Qwen4 MTP mtp.layers.* wires")
@@ -810,7 +1105,7 @@ class CheckpointCatalog:
         return dict(zip(LOADER_FILES, documents, strict=True))
 
 
-def revision_shipcard(raw, root, shipcard):
+def revision_shipcard(raw, root, shipcard, *, frozen_files=None):
     """Check the same release fields on intake and on frozen-tree replay."""
     from .pact_checkpoint_files import loader_json
 
@@ -828,15 +1123,17 @@ def revision_shipcard(raw, root, shipcard):
     slots = CHECK.mapping(card.get("slots"), where="shipcard slots")
     require(all(record is None or isinstance(record, dict) for record in slots.values()), "invalid shipcard slot")
     if shipcard is not None:
-        require(digest == shipcard.compute_model_sha(root), "shipcard model_sha differs from checkpoint")
+        identity = (shipcard.compute_model_sha(root) if frozen_files is None else
+                    shipcard.snapshot_checkpoint_identity(root, frozen_files=frozen_files)["model_sha"])
+        require(digest == identity, "shipcard model_sha differs from checkpoint")
         require(set(shipcard.required_slots(card, model_dir=root)) <= slots.keys(), "missing required shipcard slot")
     return card
 
 
-def _verify_catalog_revisions(roots, revisions, spec, reuse, shipcard):
+def _verify_catalog_revisions(roots, frozen, revisions, spec, reuse, shipcard, stored_blobs):
     from .pact_checkpoint_reuse import revision_reuse
     from .companion_ple import FILENAME as COMPANION_PLE, verify_published as verify_companion_ple
-    from .pact_checkpoint_files import validate_loader_assets, verify_catalog_shards
+    from .pact_checkpoint_files import parallel_rank_count, validate_loader_assets, verify_catalog_shards
 
     root = roots["catalog"]
     catalog = CheckpointCatalog((root / INDEX).read_bytes(), (root / SENSITIVITY).read_bytes())
@@ -847,21 +1144,32 @@ def _verify_catalog_revisions(roots, revisions, spec, reuse, shipcard):
         from .pact_campaign_io import campaign_json, read_pin
         from .pact_campaign_report import authenticate_catalog_recipe
 
-        authenticate_catalog_recipe(spec, catalog, recipe)
+        stored_blobs = authenticate_catalog_recipe(spec, catalog, recipe)
         source = campaign_json(Path(spec).read_bytes())
         require({k: v["sha256"] for k, v in source["assets"].items()} == {k: v["sha256"] for k, v in assets.items()},
                 "loader assets differ from the spec")
         priced = read_pin(Path(spec).resolve().parent, source["variants"]["blackwell"]["prices"])
         plan = read_pin(Path(priced["input_directory"]), priced["inputs"]["plan_inputs"])
+        require((lane := plan.get("lane", "tessera")) == "tessera",
+                f"checkpoint catalog verification requires a tessera plan, got lane={lane!r}")
         publication = publication_fields(source, priced, plan, recipe["config"])
+        merged_options = merge_engine_options(plan["engine_options"], source)
+        expected_options = engine_options(merged_options)
+        expected_env, expected_eager = serving_launch(source, merged_options)
         require(all(catalog.index.get(k) == source.get(k) for k in ("flagship", "flagship_engine_args"))
                 and {k: catalog.index[k] for k in ("repo_id", "base_model", "serving_image", "public_serving_image")
                      if k in catalog.index} == publication
-                and catalog.index.get("engine_options", {}) == engine_options(plan["engine_options"])
+                and exact_json_equals(catalog.index.get("engine_options", {}), expected_options)
+                and catalog.serving_env == expected_env and catalog.enforce_eager is expected_eager
                 and catalog.common_args == launch_args(source, recipe["config"], catalog.components["ple"],
                                                        recipe["manifest"]["pricing_backend"]) + option_args(catalog.index.get("engine_options", {})),
                 "catalog launch settings differ from the spec")
-        expected, _, ladders = catalog_tiers(catalog, source, catalog.table.get("release_rows", {}))
+        expected, expected_choices, ladders = catalog_tiers(catalog, source, catalog.table.get("release_rows", {}))
+        expected_receipts = load_memory_receipts(
+            source, Path(spec).resolve().parent, expected_choices,
+            flagship=catalog.index["flagship"], eager=expected_eager)
+        require(exact_json_equals(catalog.memory_receipts, expected_receipts),
+                "catalog memory receipts differ from the spec")
         require(codec.encoded(catalog.index["tiers"]) == codec.encoded(expected)
                 and catalog.index.get("release_ladders", {}).keys() == ladders.keys(), "catalog tiers differ from the spec")
         for name, ref in source.get("shipcards", {}).items():
@@ -878,12 +1186,12 @@ def _verify_catalog_revisions(roots, revisions, spec, reuse, shipcard):
     require(flagship in published and revisions.keys() == published.keys() | {"main", "catalog"}
             and all(row["native_revision"] == name for name, row in published.items()),
             "published revision roster differs from catalog")
-    require(verify_catalog_shards(root, recipe, catalog) ==
+    require(verify_catalog_shards(root, recipe, catalog, stored_blobs=stored_blobs) ==
             catalog.index["priced_frames_sha256"],
             "verified frame identities differ from priced frames")
     ple = catalog.components["ple"]
-    require(sum(recipe["shards"][s]["payload_bytes"] for s in ple["shards"]) == 2 * ple["params"],
-            "PLE host bytes differ from the BF16 payload")
+    require(sum(recipe["shards"][s]["payload_bytes"] for s in ple["shards"]) == ple.get("payload_bytes", 2 * ple["params"]),
+            "PLE host bytes differ from the source payload")
     for component, record in catalog.optional_residency.items():
         payload = sum(recipe["shards"][name]["payload_bytes"] for name in catalog.components[component]["shards"])
         require(record["bytes"] >= payload > 0, f"{component} resident receipt is below its passthrough payload")
@@ -891,21 +1199,33 @@ def _verify_catalog_revisions(roots, revisions, spec, reuse, shipcard):
     require(codec.sha256(backings) == catalog.index["resident_backings_sha256"],
             "resident backings differ from the replayed census")
     fixed = catalog.components["base"]["resident_bytes"]
-    require(sum(size for shards, size in backings if not shards) == fixed, "fixed floor differs from the resident census")
+    routed = recipe["manifest"]["routed_moe"].get("modules") or any(
+        row.get("structure") == "routed_moe" for shard in recipe["shards"].values() for row in shard["modules"].values())
+    degree = parallel_rank_count(catalog.parallelism, routed=bool(routed))
+    vectors = [[size] if degree == 1 else size for _, size in backings]
     variable = catalog.frame_formats.keys() - catalog.fixed_formats.keys()
-    require(all(type(size) is int and size > 0 and set(shards) <= variable for shards, size in backings),
-            "invalid resident census backing")
+    require(all(isinstance(row, list) and len(row) == degree and any(row)
+                and all(type(n) is int and n >= 0 for n in row) and set(shards) <= variable
+                for (shards, _), row in zip(backings, vectors)), "invalid resident census backing")
+    floors = [sum(row[r] for (shards, _), row in zip(backings, vectors) if not shards) for r in range(degree)]
+    require(max(floors) == fixed, "fixed floor differs from the resident census")
     by_shard = {shard: set() for shard in variable}
     for i, (shards, _) in enumerate(backings):
         for shard in shards:
             by_shard[shard].add(i)
+    replayed = {}
     for edition, budgets in catalog.resident.items():
         named = catalog.table.get("release_rows", {}).get(edition, {})
         for budget, release in [*((b, None) for b in budgets), *((r[1], n) for n, r in named.items())]:
             choice = catalog.select(budget, edition, release=release)
             selected = set().union(*(by_shard[shard] for shard in choice.shards if shard in by_shard))
-            require(budget == fixed + sum(backings[i][1] for i in selected),
+            ranks = [floor + sum(vectors[i][r] for i in selected) for r, floor in enumerate(floors)]
+            if degree > 1:
+                replayed[codec.sha256(choice.formats)] = ranks
+            require(budget == max(ranks),
                     f"{edition} frontier resident bytes differ from the replayed census")
+    require(exact_json_equals(catalog.table.get("resident_by_rank", {}), replayed),
+            "resident_by_rank differs from the replayed census")
     validate_loader_assets(root, assets, recipe["config"])
     loader_digests = {}
     for name, tier in (published | {"main": tiers[flagship]}).items():
@@ -926,7 +1246,9 @@ def _verify_catalog_revisions(roots, revisions, spec, reuse, shipcard):
             from .shipcard_evidence import route_census_evidence_name
 
             require(SHIPCARD in actual, f"missing shipcard in revision {name}")
-            card = revision_shipcard((roots[name] / SHIPCARD).read_bytes(), roots[name], shipcard)
+            views = frozen.get(name)
+            raw = (roots[name] / SHIPCARD).read_bytes() if views is None else views[SHIPCARD]["read_bytes"]()
+            card = revision_shipcard(raw, roots[name], shipcard, frozen_files=views)
             expected[SHIPCARD] = actual[SHIPCARD]
             evidence = None
             if (census := card["slots"].get("route.census")) is not None:
@@ -1022,7 +1344,7 @@ def catalog_tiers(catalog, spec, releases):
                     name = campaign_label(prefix + label + ("-vl" if vision else "") + ("-mtp" if mtp else ""))
                     require(name not in choices and name not in {"main", "catalog"}, f"tier name collision at {name}")
                     choices[name] = choice
-                    info = catalog.describe(choice, card_bytes=card)
+                    info = catalog.describe(choice, card_bytes=card, tier=name)
                     del info["shards"]
                     del info["resident_params"]
                     info["native_revision"] = catalog.native_revision(name, vision, mtp)
@@ -1152,8 +1474,11 @@ A named shared release can spend its configured B2 allowance to reduce repositor
             if name := catalog.matching_tier(choice, flags.get("release")):
                 revision = catalog.index["tiers"][name]["native_revision"]
                 result.update(tier=name, native_revision=revision)
+                apply_peak_memory(result, catalog.memory_receipts.get(name))
                 if not apple and revision and (repo := catalog.index.get("repo_id")):
-                    result["serve_command"] = serve_command(repo, choice.required_engine_args, revision)
+                    result["serve_command"] = serve_command(
+                        repo, choice.required_engine_args, revision,
+                        env=catalog.serving_env, enforce_eager=catalog.enforce_eager, **catalog.parallelism)
             if result["ple_host_bytes"] and not apple:
                 result["ple_guidance"] = ("CPU offload uses host RAM. On UMA, CPU and GPU share RAM. "
                                           """CUDA disk offload: --engram-config '{"disk_offload":true}'""")
@@ -1165,7 +1490,9 @@ A named shared release can spend its configured B2 allowance to reduce repositor
                 if not apple:
                     if "serve_command" in result:
                         result["hub_serve_command"] = result["serve_command"]
-                    result["serve_command"] = serve_command(str(dest.resolve()), choice.required_engine_args)
+                    result["serve_command"] = serve_command(
+                        str(dest.resolve()), choice.required_engine_args,
+                        env=catalog.serving_env, enforce_eager=catalog.enforce_eager, **catalog.parallelism)
             else:
                 files = catalog.selected_files(choice)
                 download, disk = fetch.estimate(files) if hub else (0, sum(r["bytes"] for r in files.values()))

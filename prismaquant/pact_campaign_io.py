@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import errno
+from math import isfinite
 import os
 import re
 import socket
@@ -14,9 +15,9 @@ from .commingling_receipt import exact_receipt_json
 from .contract_checks import exact_json_equals, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex, is_sha256hex
 from .on_policy_prompts import SPLITS
-from .on_policy_verify import SPEC_KEYS, TraceDisjointnessError, verify_disjoint
+from .on_policy_verify import SPEC_KEYS, UNREAD, TraceDisjointnessError, verify_disjoint
 from .tokenizer_files import build_tokenizer_identity
-from .pact_embedding import embedding_entries
+from .pact_embedding import embedding_entries, recipe_states_format
 from .pact_wire_catalog import Wave2CRecords, catalog_record, catalog_roles, role_digest, wire_roles
 from .pact_exact_v2 import Limits
 from .pact_v2_binder import BalancedSelectionPolicy, PinnedFile, WorkloadCaps, WorkloadSpec
@@ -132,7 +133,65 @@ def pin(root, record):
     return PinnedFile(root / record["path"], record["sha256"])
 
 
-def pinned_bytes(root, record):
+# Stage 4 teacher reference modes. A plan, a Stage 4 measurement or an arm may name one; resident_vllm is the default.
+TEACHER_REFERENCE_MODES = ("resident_vllm", "streamed_native")
+
+
+# An internal pin names no digest: a regular file, or one of the recorded size. Release readers never take one.
+INTERNAL_PIN_KEYS = ({"path"}, {"path", "size"})
+
+
+def _internal_pin(root, record):
+    """Open an internal pin and return its path, descriptor and size. Its bytes are not hashed.
+
+    A relative path stays below ``root``; a controller writes absolute paths. No component below ``root``, and no
+    component of an absolute path, is ``..`` or a symlink. The file must be regular and of the recorded size.
+    """
+    name = record.get("path") if isinstance(record, Mapping) else None
+    require(isinstance(name, str) and record.keys() in INTERNAL_PIN_KEYS and type(record.get("size", 0)) is int
+            and "\0" not in name and os.path.normpath(name) == name, f"invalid internal pin {record!r}")
+    relative = not os.path.isabs(name)
+    parts = Path(name).parts[0 if relative else 1:]
+    require(parts and ".." not in parts, f"invalid internal pin {record!r}")
+    path = Path(root) / name
+    directory = os.open(root if relative else "/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            directory, parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory), directory
+            os.close(parent)
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except OSError as exc:
+        if exc.errno not in (errno.ELOOP, errno.ENOTDIR):
+            raise
+        raise ValueError(f"internal pin must be a regular file without a symlink component: {path}") from exc
+    finally:
+        os.close(directory)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or record.get("size", info.st_size) != info.st_size:
+        os.close(fd)
+        raise ValueError(f"internal pin must be a regular file of its recorded size: {path}")
+    return path, fd, info.st_size
+
+
+def verify_pin(root, record):
+    """Return the path of an internal pin after its path, type and size checks."""
+    path, fd, _ = _internal_pin(root, record)
+    os.close(fd)
+    return path
+
+
+def pinned_bytes(root, record, *, allow_size_only=False):
+    """Read the bytes of a digest pin and hash them.
+
+    Only an internal stage that names the field passes ``allow_size_only``; it then also reads an internal pin.
+    """
+    if not isinstance(record, Mapping) or "sha256" not in record:
+        require(allow_size_only, f"pin names no SHA-256 digest: {record!r}")
+        path, fd, size = _internal_pin(root, record)
+        with os.fdopen(fd, "rb") as stream:
+            raw = stream.read()
+        require(len(raw) == size, f"file changed during read at {path}")
+        return raw
     source = pin(root, record)
     raw = source.path.read_bytes()
     if bytes_sha256hex(raw) != source.sha256:
@@ -206,8 +265,8 @@ class Stage2TokenWindows:
         return shapes
 
 
-def read_pin(root, record):
-    return campaign_json(pinned_bytes(root, record))
+def read_pin(root, record, *, allow_size_only=False):
+    return campaign_json(pinned_bytes(root, record, allow_size_only=allow_size_only))
 
 
 def source_model_config(plan, *, source=None):
@@ -232,6 +291,13 @@ def campaign_case_inputs(spec, case, *, receipt, schedule, scope, replay_cache=N
                 workload=WorkloadSpec(**case["workload"]), caps=WorkloadCaps(**case["caps"]),
                 objective=case["objective"], max_loss_rel=case.get("max_loss_rel"), format_check=format_lane,
                 **({"balanced_selection": policy} if policy is not None else {}))
+
+
+def checkpoint_reference_paths(model, config):
+    """The checkpoint-relative reference implementation and prompt-encoder files that the profile names."""
+    from .prompt_encoder import checkpoint_reference_impl_files, resolve_tokenizer_extra_paths
+
+    return (*checkpoint_reference_impl_files(model, config), *resolve_tokenizer_extra_paths(model))
 
 
 def source_model_accounting(plan):
@@ -286,7 +352,7 @@ def embedding_catalog(plan, spec, base):
         row = catalog[fmt][owner]
         require(isinstance(row, dict) and row["identity"]["unit"] == owner and row["identity"]["calibration"] is None
                 and row["identity"]["source"]["shape"] == emb["shape"]
-                and entry.items() <= row["identity"]["recipe"].items(), "embedding wire identity differs from plan")
+                and recipe_states_format(row["identity"]["recipe"], entry, fmt), "embedding wire identity differs from plan")
         name = row["rel_path"]
         require(Path(name).name == name == row["file"] and stat.S_ISREG((root / name).lstat().st_mode),
                 "embedding wire must be a regular file in its shard directory")
@@ -409,6 +475,17 @@ def campaign_experts(plan):
     return experts["implementation"], experts["sequence_batch"]
 
 
+def stage1_sequence_batch(plan, spec):
+    """The effective Stage 1 sequence batch: an optional override in ``1..campaign_experts(plan)[1]``."""
+    limit = campaign_experts(plan)[1]
+    if "sequence_batch" not in spec:
+        return limit
+    value = spec["sequence_batch"]
+    require(type(value) is int and 1 <= value <= limit,
+            f"invalid Stage 1 sequence_batch {value!r}: expected int in 1..{limit}")
+    return value
+
+
 #: A fit Hessian captured before its expert backend was bound ran eager, one sequence per forward.
 LEGACY_HESSIAN_EXPERTS = dict(experts_implementation="eager", sequence_batch=1)
 
@@ -418,17 +495,28 @@ def hessian_experts(plan):
     return dict(zip(LEGACY_HESSIAN_EXPERTS, campaign_experts(plan)))
 
 
+#: The routed gate/up Hessian blend toward the shared layer Gram (measured: 0.01 overfits bursty experts).
+DEFAULT_MOE_HESSIAN_EPS = 0.10
+MOE_HESSIAN_MODE = "routing_weighted_gate_up"
+
+
 def routed_hessian_policy(spec):
-    if "moe_hessian_eps" not in spec:
+    """A spec without either key keeps the shared Gram. ``"default"`` or a bare mode selects DEFAULT_MOE_HESSIAN_EPS."""
+    if not {"moe_hessian_eps", "moe_hessian_mode"} & spec.keys():
         require("moe_hessian_budget_bytes" not in spec, "moe_hessian_budget_bytes requires moe_hessian_eps")
         return {}
-    eps = spec["moe_hessian_eps"]
-    require(type(eps) in (float, int) and 0 <= eps <= 1, "moe_hessian_eps must be a blend fraction in [0, 1]")
-    return dict(moe_hessian_mode="routing_weighted_gate_up", moe_hessian_eps=eps)
+    require(spec.get("moe_hessian_mode", MOE_HESSIAN_MODE) == MOE_HESSIAN_MODE, f"moe_hessian_mode must be {MOE_HESSIAN_MODE}")
+    eps = spec.get("moe_hessian_eps", "default")
+    if eps == "default":
+        eps = DEFAULT_MOE_HESSIAN_EPS
+    require(type(eps) in (float, int) and isfinite(eps) and 0 <= eps <= 1, "moe_hessian_eps must be a blend fraction in [0, 1]")
+    return dict(moe_hessian_mode=MOE_HESSIAN_MODE, moe_hessian_eps=eps)
 
 
-def campaign_fit_draw(plan, spec, base):
-    """Bind both the token population and its window boundaries to the producing checkpoint."""
+def campaign_fit_draw(plan, spec, base, *, include_mask=False):
+    """Bind both the token population and its window boundaries to the producing checkpoint.
+
+    ``include_mask`` also returns the file's ``completion_mask`` (None when it holds none) from the same read."""
     import torch
     from tessera.export import HESSIAN_IDENTITY
     from .digests import is_sha256hex
@@ -437,12 +525,13 @@ def campaign_fit_draw(plan, spec, base):
     calibration = read_pin(base, spec["calibration"])
     require(set(HESSIAN_IDENTITY) <= calibration.keys() and calibration.pop("hessian_role", "fit") == "fit",
             "missing Hessian calibration identity or conflicting hessian_role")
-    fit = read_tensors(base, spec["fit_ids"])["input_ids"]
+    tensors = read_tensors(base, spec["fit_ids"])
+    fit = tensors["input_ids"]
     require(fit.ndim == 2 and fit.numel() and fit.dtype in (torch.int32, torch.int64)
             and is_sha256hex(calibration["text_sha256"]) and type(calibration["fit_tokens"]) is int
             and calibration["fit_ids_sha256"] == token_ids_int32_sha256(fit)
             and calibration["fit_tokens"] == fit.numel(), "Hessian calibration differs from fit IDs")
-    require_trace_pair(spec, base, plan=plan, fit=fit, calibration=calibration)
+    require_trace_pair(spec, base, plan=plan, fit=fit, fit_mask=tensors.get("completion_mask"), calibration=calibration)
     bindings = dict(seqlen=fit.shape[1], fit_shape=list(fit.shape), fit_ids_file_sha256=spec["fit_ids"]["sha256"],
                     source_files_sha256=spec["source_files"]["sha256"], config_sha256=plan["config_sha256"],
                     index_sha256=plan["index_sha256"])
@@ -458,6 +547,8 @@ def campaign_fit_draw(plan, spec, base):
                         routing_traces_sha256=spec["routing_traces"]["sha256"])
     require(all(k not in calibration or calibration[k] == v for k, v in (experts | bindings).items()),
             "Hessian calibration conflicts with campaign bindings")
+    if include_mask:
+        return fit, calibration | bindings, tensors.get("completion_mask")
     return fit, calibration | bindings
 
 
@@ -499,8 +590,9 @@ def verify_route_populations(spec, base, plan, splits):
     return spec | {"route_gate_population": mode} if pair else spec
 
 
-def receipt_trace_digests(spec, base, evidence, receipt_root, plan, *, gate=None):
-    """Verify the manifests and token files that Stage 2 actually published."""
+def receipt_trace_digests(spec, base, evidence, receipt_root, plan, *, gate=None, gate_mask=UNREAD):
+    """Verify the manifests and token files that Stage 2 actually published. ``gate``/``gate_mask`` are the gate
+    tensors the caller read from ``spec["gate_ids"]``."""
     binding = trace_digests(evidence)
     requested = trace_digests(spec)
     require((not requested and gate is None) or requested == binding, "trace pair differs from Stage 2 evidence")
@@ -511,16 +603,23 @@ def receipt_trace_digests(spec, base, evidence, receipt_root, plan, *, gate=None
         verified = dict(evidence)
         if "source_files" in spec:
             verified["source_files"] = dict(spec["source_files"], path=str(pin(base, spec["source_files"]).path.resolve()))
-        require_trace_pair(verified, receipt_root, plan=plan, fit=read_tensors(receipt_root, evidence["fit_ids"])["input_ids"],
-                           gate=gate if gate is not None else read_tensors(receipt_root, evidence["gate_ids"])["input_ids"])
+        fit = read_tensors(receipt_root, evidence["fit_ids"])
+        if gate is None:
+            held_out = read_tensors(receipt_root, evidence["gate_ids"])
+            gate, gate_mask = held_out["input_ids"], held_out.get("completion_mask")
+        require_trace_pair(verified, receipt_root, plan=plan, fit=fit["input_ids"], fit_mask=fit.get("completion_mask"),
+                           gate=gate, gate_mask=gate_mask)
     return binding
 
 
-def require_trace_pair(spec, base, *, plan=None, fit=None, gate=None, calibration=None, fit_pin=None):
+def require_trace_pair(spec, base, *, plan=None, fit=None, gate=None, fit_mask=UNREAD, gate_mask=UNREAD,
+                       calibration=None, fit_pin=None):
     """Verify a PACT spec's on-policy traces at a stage entry; return their manifests, or ``None`` for a spec without them.
 
     ``fit``/``gate`` are the token tensors the stage has read (``fit_pin`` is the authenticated pin the fit
     tensor came from when it is not ``spec["fit_ids"]``, as at Stage 4, where it is the Stage 2 receipt's),
+    ``fit_mask``/``gate_mask`` the ``completion_mask`` of the same file read (None when it holds none; ``UNREAD``
+    reads it here, so no stage binds ids without their mask),
     ``calibration`` its identity record, ``plan`` the campaign plan. Each tensor is bound to its manifest and
     pinned file, and the pair must be disjoint. With a plan, the traces must also have been sampled from this
     campaign's own checkpoint (config, index and every pinned source shard) and tokenizer, read from the plan's
@@ -537,13 +636,17 @@ def require_trace_pair(spec, base, *, plan=None, fit=None, gate=None, calibratio
         return None
     fit_m, gate_m = (read_pin(base, spec[SPEC_KEYS[s]]) for s in SPLITS)
     pins = {"fit_ids": fit_pin or spec.get("fit_ids"), "gate_ids": spec.get("gate_ids")}
+    masks = {"fit_ids": fit_mask, "gate_ids": gate_mask}
     for manifest, key, tensor in ((fit_m, "fit_ids", fit), (gate_m, "gate_ids", gate)):
         if tensor is not None and (pins[key] is None or manifest.get("ids_file_sha256") != pins[key]["sha256"]):
             raise TraceDisjointnessError(key, "pinned file is not the one the trace manifest names")
+        if tensor is not None and masks[key] is UNREAD:
+            masks[key] = read_tensors(base, pins[key]).get("completion_mask")
     if calibration is not None and (calibration.get("text_sha256") != fit_m.get("text_sha256")
                                     or calibration.get("fit_ids_sha256") != fit_m.get("packed_ids_sha256")):
         raise TraceDisjointnessError("calibration", "identity differs from the calibration trace manifest")
-    verify_disjoint(fit_m, gate_m, calibration_ids=fit, held_out_ids=gate)
+    verify_disjoint(fit_m, gate_m, calibration_ids=fit, held_out_ids=gate, calibration_mask=masks["fit_ids"],
+                    held_out_mask=masks["gate_ids"])
     if plan is not None:
         files = fit_m["checkpoint"]["files"]
         if plan.get("config_sha256") != files["config.json"] or plan.get("index_sha256") != files.get(INDEX):
@@ -568,6 +671,15 @@ def require_trace_pair(spec, base, *, plan=None, fit=None, gate=None, calibratio
             raise TraceDisjointnessError("tokenizer_sha256", "plan pin differs from the campaign model's tokenizer identity")
         if identity != fit_m["tokenizer_sha256"]:
             raise TraceDisjointnessError("tokenizer_sha256", "differs from the campaign model's tokenizer identity")
+        if not unmounted:
+            from .prompt_encoder import checkpoint_reference_impl_files
+            try:
+                references = checkpoint_reference_impl_files(plan["model"])
+            except (OSError, ValueError) as error:
+                raise TraceDisjointnessError("checkpoint", f"cannot read reference implementation: {error}") from error
+            extras = {k: v for k, v in files.items() if k not in ("config.json", INDEX) and not k.endswith(".safetensors")}
+            if references != extras:
+                raise TraceDisjointnessError("checkpoint", "reference implementation differs from sampled checkpoint")
     return fit_m, gate_m
 
 

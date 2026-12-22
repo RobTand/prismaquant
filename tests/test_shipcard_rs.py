@@ -1,9 +1,4 @@
-"""The optional shipcard engine (PQ #5649): bridge contract and differential parity.
-
-The differential test runs the engine that ``rust_engines.locate_engine`` finds:
-it builds random artifact trees and requires every public result and every
-refusal to be identical with the engine on and off.
-"""
+"""Check the shipcard bridge, its refusals and byte-level results on random trees."""
 from __future__ import annotations
 
 import errno
@@ -26,9 +21,6 @@ import pytest
 from prismaquant import shipcard, shipcard_rs
 from prismaquant.rust_engines import RustEnvError, locate_engine
 
-_SHIPCARD_ENGINE = shipcard_rs.shipcard_engine
-
-
 D = "a" * 64
 
 
@@ -45,10 +37,9 @@ def _engine(tmp_path, monkeypatch, reply, code=0, name="engine"):
 
 
 @pytest.mark.parametrize("op,reply,code,mode,expected", [
-    ("identity", {"status": "declined", "reason": "symlink"}, 0, "", "ref"),
-    ("identity", {"status": "ok", "result": [D]}, 0, "compare", "ref"),
+    ("identity", {"status": "declined", "reason": "symlink"}, 0, "", "declined: symlink"),
+    ("identity", {"status": "ok", "result": [D]}, 0, "compare", "unknown PQ_SHIPCARD_RS_MODE"),
     ("identity", {"status": "ok", "result": [D]}, 0, "", "fast"),
-    ("identity", {"status": "ok", "result": ["b" * 64]}, 0, "compare", "differs from the Python reference"),
     ("identity", {"status": "ok"}, 0, "", "outside the contract"),
     ("identity", {}, 2, "", "exited 2"),
     ("identity", "not json", 0, "", "failed"),
@@ -71,15 +62,21 @@ def _engine(tmp_path, monkeypatch, reply, code=0, name="engine"):
 def test_bridge_contract(tmp_path, monkeypatch, op, reply, code, mode, expected):
     _engine(tmp_path, monkeypatch, reply, code)
     monkeypatch.setenv("PQ_SHIPCARD_RS_MODE", mode)
-    reference = lambda: [D] if mode else ["c" * 64]
-    run = lambda: shipcard_rs.native_or_reference(shipcard_rs.shipcard_engine(), op, reference, root=tmp_path,
-                                                  scopes=[[False] * 3],
-                                                  exact={"schema": "s", "algorithm": "sha256"} if "manifest" in op else None)
-    if expected in ("ref", "fast"):
-        assert run() == (reference() if expected == "ref" else [D])
+    def run():
+        return shipcard_rs.run_shipcard(shipcard_rs.shipcard_engine(), op, root=tmp_path, scopes=[[False] * 3],
+                               exact={"schema": "s", "algorithm": "sha256"} if "manifest" in op else None)
+
+    if expected == "fast":
+        assert run() == [D]
     else:
-        with pytest.raises(RuntimeError, match=expected):
+        with pytest.raises(ValueError if expected.startswith("declined:") else RuntimeError, match=expected):
             run()
+
+
+def test_surrogate_paths_cannot_select_another_hasher(tmp_path, monkeypatch):
+    _engine(tmp_path, monkeypatch, {"status": "ok", "result": [D]})
+    with pytest.raises(ValueError, match="UTF-8"):
+        shipcard.compute_model_sha(tmp_path / os.fsdecode(b"\xff"))
 
 
 @pytest.mark.parametrize("fault", ["pin only", "path only", "upper pin", "spaced pin", "relative", "//", "spaced path",
@@ -119,8 +116,9 @@ def test_configuration_fails_closed_before_any_input(tmp_path, monkeypatch, faul
 
 def test_engine_bytes_are_rehashed_on_every_call(tmp_path, monkeypatch):
     script = _engine(tmp_path, monkeypatch, {"status": "declined", "reason": "first"})
-    calls = lambda: shipcard_rs.native_or_reference(shipcard_rs.shipcard_engine(), "identity", lambda: "ref", root="/")
-    assert calls() == "ref"
+    calls = lambda: shipcard.compute_model_sha("/")
+    with pytest.raises(ValueError, match="declined: first"):
+        calls()
     info = script.stat()
     with open(script, "r+b") as handle:  # same inode, size and times, other bytes
         handle.write(script.read_bytes().replace(b"\\146", b"\\147", 1))
@@ -141,7 +139,7 @@ def test_execute_permission_reads_effective_ids(monkeypatch):
 def test_an_interrupt_at_any_line_leaks_no_descriptor_and_closes_none_twice(tmp_path, monkeypatch):
     """Raise KeyboardInterrupt at the 1st, 2nd, ... traced line of the bridge and of SealedBuffer."""
     from prismaquant import io_buffers
-    _engine(tmp_path, monkeypatch, {"status": "declined", "reason": "x"})
+    _engine(tmp_path, monkeypatch, {"status": "ok", "result": [D]})
     while shipcard_rs._SC_SEALED:  # engines sealed by earlier tests: the cache is meant to live on
         shipcard_rs._SC_SEALED.popitem()[1].close()
     traced, events = {shipcard_rs.__file__, io_buffers.__file__}, []  # ("own" | "pipe" | "adopt" | "close", fd)
@@ -196,7 +194,7 @@ def test_an_interrupt_at_any_line_leaks_no_descriptor_and_closes_none_twice(tmp_
     built = []
 
     def run():
-        shipcard_rs.native_or_reference(shipcard_rs.shipcard_engine(), "identity", lambda: "ref", root="/")
+        shipcard.compute_model_sha("/")
         built.append(io_buffers.SealedBuffer(8))
         with io_buffers.sealed_executable("pq-sweep", BytesIO(b"#!")) as program:
             program.read()
@@ -249,7 +247,7 @@ def test_a_file_that_fails_to_adopt_leaves_the_descriptor_to_its_stack(monkeypat
 
 
 def test_an_interrupt_after_publication_keeps_the_cached_engine_open(tmp_path, monkeypatch):
-    _engine(tmp_path, monkeypatch, {"status": "declined", "reason": "x"})
+    _engine(tmp_path, monkeypatch, {"status": "ok", "result": [D]})
 
     class InterruptAfterPublishing(dict):
         def setdefault(self, key, value):
@@ -261,14 +259,15 @@ def test_an_interrupt_after_publication_keeps_the_cached_engine_open(tmp_path, m
         shipcard_rs.shipcard_engine()
     (buffer,) = shipcard_rs._SC_SEALED.values()
     os.fstat(buffer._fd)  # still open: the stack did not close a published buffer
-    assert shipcard_rs.native_or_reference(shipcard_rs.shipcard_engine(), "identity", lambda: "ref", root="/") == "ref"
+    assert shipcard.compute_model_sha("/") == D
     buffer.close()
 
 
-def test_reference_refuses_a_fifo_container_without_blocking(tmp_path):
+def test_engine_refuses_a_fifo_container_without_blocking(tmp_path):
     os.mkfifo(tmp_path / "a.safetensors")
     with pytest.raises(ValueError, match="not a regular file"):
-        shipcard._read_safetensors_containers(tmp_path, ["a.safetensors"])
+        shipcard.verify_safetensors_content_once(tmp_path, expected_weight_manifest=None,
+                                                 expected_tensor_sha256={"w": D}, expected_files=["a.safetensors"])
 
 
 def _value(rng, depth=0):
@@ -349,33 +348,47 @@ def _tree(rng, root):
         (root / "d.safetensors").mkdir()
 
 
-def _outcome(call):
-    try:
-        return "ok", json.dumps(call())  # exact: key order, and 1 is not 1.0 or True
-    except Exception as exc:  # noqa: BLE001 - the refusal itself is under comparison
-        return "raise", type(exc).__name__, str(exc)
+def _file_record(path):
+    raw = path.read_bytes()
+    return {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
 
 
-def _calls(root):
-    calls = {f"model_sha{flags}": lambda f=flags: shipcard.compute_model_sha(
-        root, legacy_native_scope=f[0], legacy_readme_hashed=f[1], legacy_figures_hashed=f[2])
-        for flags in [(a, b, c) for a in (0, 1) for b in (0, 1) for c in (0, 1)]}
-    calls["accepted"] = lambda: shipcard.accepted_model_shas(root)
-    calls["manifest"] = lambda: shipcard.build_weight_content_manifest(root)
-    names = sorted(p.name for p in root.glob("*.safetensors"))
-    ledger = {}
-    for name in names:
-        fd = os.open(root / name, os.O_RDONLY | os.O_NONBLOCK)
-        try:
-            ledger |= shipcard._verify_open_safetensors_fd(fd, name=name, initial_stat=os.fstat(fd))[0]["tensor_sha256"]
-        except Exception:  # noqa: BLE001 - a corrupt container is still compared
-            pass
-        finally:
-            os.close(fd)
-    ledger = ledger or {"absent": "0" * 64}
-    calls["verify"] = lambda: shipcard.verify_safetensors_content_once(
-        root, expected_weight_manifest=None, expected_tensor_sha256=ledger, expected_files=names or ["none"])
-    return calls
+def _model_sha(root, native, readme, figures):
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    weights = sorted(root.glob("*.safetensors")) or sorted(root.glob("*.gguf"))
+    payload = {"weights": {path.name: path.stat().st_size for path in weights}}
+    if (root / "config.json").exists():
+        payload["config_sha"] = _file_record(root / "config.json")["sha256"]
+    quant = root / "quant_config.json"
+    embedded = None
+    if quant.exists():
+        value = json.loads(quant.read_bytes())
+        provenance = value.get("provenance", {})
+        provenance.pop("artifact_inventory", None)
+        embedded = provenance.get("weight_content_manifest")
+        payload["quant_config_sha"] = digest(value)
+    sidecar = root / shipcard.WEIGHT_CONTENT_MANIFEST_FILENAME
+    if sidecar.exists() and embedded is None:
+        payload["weight_content_manifest"] = json.loads(sidecar.read_bytes())
+    if books := {p.name: _file_record(p) for p in root.glob("*.pqcb")}:
+        payload["codebooks"] = books
+    if not native or quant.exists():
+        excluded = shipcard._identity_excluded(readme, figures)
+        aux = {p.relative_to(root).as_posix(): _file_record(p) for p in root.rglob("*")
+               if p.is_file() and p.name not in excluded and p.suffix not in (".safetensors", ".pqcb")}
+        if aux:
+            payload["auxiliary_files"] = aux
+    return digest(payload)
+
+
+def _tensor_hashes(path):
+    raw = path.read_bytes()
+    size = int.from_bytes(raw[:8], "little")
+    data = raw[8 + size:]
+    return {name: hashlib.sha256(data[start:end]).hexdigest() for start, end, name in
+            shipcard.safetensors_header_spans(raw[8:8 + size], data_bytes=len(data), where=path.name)}
 
 
 REAL = dict(zip((shipcard_rs.ENGINE, shipcard_rs.PIN), locate_engine("pq-shipcard-rs")))
@@ -385,7 +398,6 @@ def test_hidden_checkpoint_files_bind_load_snapshot_and_rust_identity(tmp_path, 
     import tempfile
 
     engine = REAL[shipcard_rs.ENGINE]
-    monkeypatch.setattr(shipcard_rs, "shipcard_engine", lambda: None)  # the Python reference
     try:
         shipcard._require_protected_path_chain(tmp_path)
     except ValueError:
@@ -447,7 +459,6 @@ def _run_hidden_checkpoint_files_parity(tmp_path, engine):
 @pytest.mark.parametrize("ext", ["safetensors", "pqcb", "gguf"])
 def test_python_and_rust_refuse_nested_weight_containers(tmp_path, monkeypatch, ext):
     engine = REAL[shipcard_rs.ENGINE]
-    monkeypatch.setattr(shipcard_rs, "shipcard_engine", lambda: None)  # the Python reference
     (tmp_path / "model.safetensors").write_bytes(b"fixture weights")
     nested = tmp_path / "subdir"
     nested.mkdir()
@@ -479,11 +490,11 @@ def test_engine_matches_interpreter_digit_limit_and_symlinked_roots(tmp_path, mo
     try:
         for digits, root in ((640, real), (0, real), (0, f"{tmp_path}/link/"), (0, tmp_path / "link/inner/..")):
             sys.set_int_max_str_digits(digits)
-            outcomes = []
-            for engine in (False, True):
-                monkeypatch.setattr(shipcard_rs, "shipcard_engine", _SHIPCARD_ENGINE if engine else lambda: None)
-                outcomes.append(_outcome(lambda: shipcard.accepted_model_shas(root)))
-            assert outcomes[0] == outcomes[1], (digits, root)
+            if not digits and root == real:
+                assert shipcard.accepted_model_shas(root) == (_model_sha(real, False, False, False),) * 3
+            else:
+                with pytest.raises(ValueError, match="declined"):
+                    shipcard.accepted_model_shas(root)
     finally:
         sys.set_int_max_str_digits(limit)
 
@@ -502,30 +513,47 @@ def test_engine_cli_refuses_arguments_full_stdout_wide_limits_and_trailing_slash
 
 
 def test_randomized_differential_parity(tmp_path, monkeypatch):
-    pinned, run, replies = REAL, subprocess.run, []
-
-    def recording_run(*args, **kwargs):
-        child = run(*args, **kwargs)
-        replies.append(json.loads(child.stdout)["status"] if child.returncode == 0 else "fault")
-        return child
-
-    monkeypatch.delenv("PQ_SHIPCARD_RS_MODE", raising=False)
-    monkeypatch.setattr(shipcard_rs.subprocess, "run", recording_run)
+    monkeypatch.setenv("PQ_SHIPCARD_RS_THREADS", "2")
     cases = int(os.environ.get("PQ_SHIPCARD_RS_CASES", "300"))
     rng, tally = random.Random(5649), Counter()
     for case in range(cases):
         root = tmp_path / f"case{case}"
         _tree(rng, root)
-        monkeypatch.setattr(shipcard_rs, "shipcard_engine", lambda: None)
-        reference = {name: _outcome(call) for name, call in _calls(root).items()}
-        monkeypatch.setattr(shipcard_rs, "shipcard_engine", _SHIPCARD_ENGINE)
-        for name, call in _calls(root).items():
-            replies.clear()
-            assert _outcome(call) == reference[name], (case, name)
-            served = replies[-1] if replies else "not reached"
-            answer = "" if served == "ok" else ", reference " + ("refused" if reference[name][0] == "raise" else "answered")
-            tally[name.split("(")[0], served + answer] += 1
-    print(f"pq-shipcard-rs parity over {cases} trees, {sum(tally.values())} equal comparisons:")
-    for (op, outcome), count in sorted(tally.items()):
-        print(f"  {op}: {outcome}: {count}")
-    assert all(tally[op, "ok"] > cases // 10 for op in ("model_sha", "accepted", "manifest", "verify"))
+        paths = sorted(root.glob("*.safetensors"))
+        if paths and all(p.is_file() for p in paths):
+            manifest = shipcard.build_weight_content_manifest(root)
+            assert manifest["files"] == {p.name: _file_record(p) for p in paths}
+            tally["manifest"] += 1
+            try:
+                tensors = {p.name: _tensor_hashes(p) for p in paths}
+            except ValueError:
+                with pytest.raises(ValueError, match="declined"):
+                    shipcard.verify_safetensors_content_once(
+                        root, expected_weight_manifest=manifest, expected_tensor_sha256={"invalid": D})
+            else:
+                ledger = {k: v for row in tensors.values() for k, v in row.items()}
+                receipt = shipcard.verify_safetensors_content_once(
+                    root, expected_weight_manifest=manifest, expected_tensor_sha256=ledger)
+                assert {k: v["tensor_sha256"] for k, v in receipt["files"].items()} == tensors
+                assert receipt["content_bytes_read"] == sum(p.stat().st_size for p in paths)
+                tally["verify"] += 1
+        else:
+            with pytest.raises(ValueError if paths else FileNotFoundError):
+                shipcard.build_weight_content_manifest(root)
+        try:
+            identities = shipcard.accepted_model_shas(root)
+        except ValueError as exc:
+            assert "declined" in str(exc)
+            with pytest.raises(ValueError, match="declined"):
+                shipcard.compute_model_sha(root)
+            continue
+        assert identities == tuple(_model_sha(root, False, *flags) for flags in [(0, 0), (1, 0), (0, 1)])
+        tally["accepted"] += 1
+        for native in (False, True):
+            for readme in (False, True):
+                for figures in (False, True):
+                    assert shipcard.compute_model_sha(
+                        root, legacy_native_scope=native, legacy_readme_hashed=readme,
+                        legacy_figures_hashed=figures) == _model_sha(root, native, readme, figures)
+                    tally["model_sha"] += 1
+    assert all(tally[op] > cases // 10 for op in ("model_sha", "accepted", "manifest", "verify"))

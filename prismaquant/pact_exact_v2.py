@@ -1,7 +1,6 @@
 """Exact PACT selection over a bound physical schedule and integer prices."""
 from __future__ import annotations
 
-from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -10,9 +9,9 @@ from fractions import Fraction
 from functools import cached_property
 from itertools import product
 from math import lcm
-from operator import add, sub
+from operator import sub
 from types import MappingProxyType
-from typing import Literal, NamedTuple
+from typing import Literal
 
 from . import pact_solve_rs
 from .rank_placement import device_placement_bytes
@@ -75,10 +74,6 @@ def _name(value):
 
 def _named_pair(value):
     return isinstance(value, tuple) and len(value) == 2 and all(map(_name, value))
-
-
-def _add_columns(a, b):
-    return tuple(map(add, a, b))
 
 
 def _subtract_columns(a, b):
@@ -545,737 +540,63 @@ def price_assignment(plan: PricedExecutionPlan, assignment: Assignment) -> Signe
                                        checkpoint, plan.placement, plan.phase_weights))
 
 
-class _SearchLimit(Exception):
-    pass
-
-
-class _Budget:
-    def __init__(self, limits, spent):
-        self.limits = limits
-        self.tuples = spent
-        self.transitions = self.coverage = self.peak = self.pruned = self.comparisons = 0
-
-    def extend(self, block, *, coverage=False):
-        if self.tuples + self.transitions + self.coverage >= self.limits.max_transitions:
-            raise _SearchLimit(f"max_transitions at block {block}")
-        if coverage:
-            self.coverage += 1
-        else:
-            self.transitions += 1
-
-    def compare(self, block):
-        if self.comparisons >= self.limits.max_dominance_checks:
-            raise _SearchLimit(f"max_dominance_checks at block {block}")
-        self.comparisons += 1
-
-    def retained(self, size, block):
-        self.peak = max(self.peak, size)
-        if size > self.limits.max_states:
-            raise _SearchLimit(f"max_states at block {block}")
-
-    def result(self, status, points=(), refusal=None):
-        return SolveResult(status, status in ("complete", "infeasible"), points, self.transitions,
-                           self.peak, self.tuples, self.coverage, refusal, self.pruned, self.comparisons)
-
-
-def _reachable_checkpoints(plan, budget):
-    """Check every reachable C before cap pruning. Mandatory families need no subset search."""
-    menus = [{_families(o.needs) for o in menu} for menu in plan.blocks]
-    mandatory = _families(plan.fixed_ids).union(*(frozenset.intersection(*m) for m in menus))
-    sets = {mandatory}
-    for i, menu in enumerate(menus):
-        choices = {ids - mandatory for ids in menu}
-        if choices == {frozenset()}:
-            continue
-        after = set()
-        # Refusal counters must replay across Python hash seeds too.
-        for prior, choice in product(sorted(sets, key=sorted), sorted(choices, key=sorted)):
-            budget.extend(i, coverage=True)
-            after.add(prior | choice)
-            budget.retained(len(after), i)
-        sets = after
-    missing = sets - plan.checkpoint_ticks.keys()
-    if missing:
-        raise CoverageError(f"missing checkpoint price for {min(sorted(s) for s in missing)!r}")
-    return sets
-
-
-class _Projection:
-    """Run-collapsed mixed-radix digits follow logical name order. A common suffix adds the same integer."""
-    def __init__(self, plan):
-        units = [
-            (name, block_idx, pos)
-            for block_idx, menu in enumerate(plan.blocks)
-            for pos, (name, _) in enumerate(menu[0].assignment)
-        ]
-        units.sort()
-        spans = []
-        start, total = 0, len(units)
-        while start < total:
-            block_idx = units[start][1]
-            p_start = units[start][2]
-            end = start + 1
-            while end < total and units[end][1] == block_idx:
-                end += 1
-            spans.append((block_idx, p_start, units[end - 1][2] + 1))
-            start = end
-
-        codes = [[0] * len(menu) for menu in plan.blocks]
-        runs = []
-        stride = 1
-        for block_idx, p_start, p_end in reversed(spans):
-            menu = plan.blocks[block_idx]
-            whole = p_start == 0 and p_end == len(menu[0].assignment)
-            slices = [o.assignment if whole else o.assignment[p_start:p_end] for o in menu]
-            order = sorted(range(len(menu)), key=slices.__getitem__)
-            choices = []
-            ranks = [0] * len(menu)
-            for opt_idx in order:
-                value = slices[opt_idx]
-                if not choices or value != choices[-1]:
-                    choices.append(value)
-                ranks[opt_idx] = len(choices) - 1
-            choices = tuple(choices)
-            radix = len(choices)
-            runs.append(choices)
-            if radix > 1:
-                block_codes = codes[block_idx]
-                for opt_idx, rank in enumerate(ranks):
-                    if rank:
-                        block_codes[opt_idx] += rank * stride
-                stride *= radix
-        self.runs = tuple(runs)
-        self.option_codes = tuple(map(tuple, codes))
-
-    def decode(self, code):
-        if code < 0:
-            raise ValueError(f"negative assignment code {code}")
-        parts = []
-        for choices in self.runs:
-            radix = len(choices)
-            if radix == 1:
-                parts.append(choices[0])
-            else:
-                code, digit = divmod(code, radix)
-                parts.append(choices[digit])
-        if code:
-            raise ValueError(f"invalid assignment code remainder {code}")
-        return tuple(pair for part in reversed(parts) for pair in part)
-
-
-def _minima(vectors):
-    return tuple(map(min, zip(*vectors)))
-
-
-def _first_use(plan, identities):
-    charge = (0, *(0 for _ in plan.fixed_resident))
-    for identity in identities:
-        wire, resident = plan.first_use[identity]
-        charge = _add_columns(charge, (wire, *resident))
-    return charge
-
-
-class _Option(NamedTuple):
-    raw: PricedBlockOption
-    sums: tuple[int, ...]  # loss, wire, workload, resident by rank
-    phases: tuple[int, ...]
-    needs: frozenset[Identity]
-    peaks: RankBytes  # scratch ranks followed by activation ranks
-    exits: tuple[LaunchClass, ...]  # Only values the next boundary reads.
-    code: int
-
-
-class _Label(NamedTuple):
-    sums: tuple[int, ...]
-    code: int
-    peaks: RankBytes
-    phases: tuple[int, ...]
-
-
-class _Fold:
-    """Move each factor's reachable minima into one offset, including terminal factors."""
-
-    def __init__(self, plan, checkpoints):
-        self.plan = plan
-        self.projection = _Projection(plan)
-        self.n = len(plan.blocks)
-        self.zero = (0,) * len(plan.phase_weights)
-        phase_floor = _minima(plan.checkpoint_ticks[s] for s in checkpoints)
-        self.checkpoint = {s: _subtract_columns(plan.checkpoint_ticks[s], phase_floor) for s in checkpoints}
-        read_exits = [[] for _ in range(self.n + 1)]
-        self.due = [[] for _ in range(self.n + 1)]
-        edge_floor = list(phase_floor)
-        for e in plan.edges:
-            if e.equivalent_zero:
-                continue
-            floor = plan._index.edge_range[e.phase, e.edge_id][0]
-            edge_floor[e.phase] += floor
-            # Fold ingress at entry. Charge a last-block exit and fixed-only edges at termination.
-            depth = e.right if type(e.right) is int else self.n
-            if type(e.right) is str and type(e.left) is int and e.left < self.n - 1:
-                depth = e.left
-            slot = None
-            if type(e.left) is int and e.left < depth:
-                slot = len(read_exits[depth])
-                read_exits[depth].append(e.phase)
-            self.due[depth].append((e, floor, slot))
-
-        owners = defaultdict(set)
-        for i, menu in enumerate(plan.blocks):
-            for o in menu:
-                for identity in o.needs:
-                    owners[identity].add(i)
-        self.local = {k for k, v in owners.items() if len(v) == 1 and k[0] != "family" and k not in plan.fixed_ids}
-        self.phase_offset = tuple(edge_floor)
-        self.offset = (0, 0, _weighted(plan, edge_floor), *((0,) * len(plan.fixed_resident)))
-        self.menus = []
-        for i, menu in enumerate(plan.blocks):
-            prices = []
-            for o in menu:
-                wire, *resident = _first_use(plan, o.needs & self.local)
-                prices.append((o.loss, o.wire + wire, *_add_columns(o.resident, resident)))
-            floor = _minima(prices)
-            phase_floor = _minima(o.block_ticks for o in menu)
-            self.phase_offset = _add_columns(self.phase_offset, phase_floor)
-            self.offset = _add_columns(self.offset, (*floor[:2], _weighted(plan, phase_floor), *floor[2:]))
-            options = []
-            for o, price, code in zip(menu, prices, self.projection.option_codes[i]):
-                phases = _subtract_columns(o.block_ticks, phase_floor)
-                loss, wire, *resident = _subtract_columns(price, floor)
-                options.append(_Option(o, (loss, wire, _weighted(plan, phases), *resident), phases,
-                                       o.needs - self.local, o.scratch_peak + o.activation_peak,
-                                       tuple(o.exit[p] for p in read_exits[i + 1]), code))
-            self.menus.append(options)
-
-    def edge_delta(self, i, exits, option=None):
-        phase = list(self.zero)
-        for edge, floor, slot in self.due[i]:
-            p = edge.phase
-            if type(edge.left) is str:
-                left = ("stock", edge.left)
-            else:
-                left = option.exit[p] if edge.left == i else exits[slot]
-            right = ("stock", edge.right) if type(edge.right) is str else option.entry[p]
-            phase[p] += edge.multiplicity * edge.ticks[left, right] - floor
-        return tuple(phase)
-
-    def seed(self):
-        plan = self.plan
-        wire, *resident = _first_use(plan, plan.fixed_ids)
-        sums = (0, plan.fixed_wire + wire, 0, *_add_columns(plan.fixed_resident, resident))
-        return _Label(sums, 0, (0,) * (2 * len(resident)), self.zero)
-
-    def extend(self, i, prior, ids, exits, option):
-        plan = self.plan
-        sums = _add_columns(prior.sums, option.sums)
-        phases = _add_columns(prior.phases, option.phases)
-        if self.due[i]:
-            edge = self.edge_delta(i, exits, option.raw)
-            phases = _add_columns(phases, edge)
-            sums = (sums[0], sums[1], sums[2] + _weighted(plan, edge), *sums[3:])
-        if added := option.needs - ids:
-            wire, *resident = _first_use(plan, added)
-            sums = (sums[0], sums[1] + wire, sums[2], *_add_columns(sums[3:], resident))
-        return _Label(sums, prior.code + option.code, tuple(map(max, prior.peaks, option.peaks)), phases)
-
-    def terminal(self, row, ids, exits):
-        plan = self.plan
-        end = _add_columns(self.edge_delta(self.n, exits), self.checkpoint[_families(ids)])
-        phases = _add_columns(_add_columns(row.phases, end), self.phase_offset)
-        sums = _add_columns(row.sums, self.offset)
-        loss, wire, work, *resident = sums
-        total = price_assignment(plan, self.projection.decode(row.code))
-        ranks = len(resident)
-        scratch, activation = row.peaks[:ranks], row.peaks[ranks:]
-        local = frozenset().union(
-            *(o.needs & self.local for o in total.breakdown.blocks))
-        if ((loss, wire, work + _weighted(plan, end), tuple(resident), scratch, activation, phases, ids | local,
-             plan.placement.compose(resident, scratch, activation)) !=
-                (total.loss, total.wire, total.workload_ticks, total.resident_by_rank, total.scratch_peak,
-                 total.activation_peak, total.phase_ticks, total.identities, total.placement_by_rank)):
-            raise ArithmeticError("shifted PACT totals disagree with the original signed prices")
-        return total
-
-
-def _integer_weights(axes, weights):
-    den = lcm(*(w.denominator for w in weights))
-    return den, tuple((j, int(w * den)) for j, w in zip(axes, weights) if w)
-
-
-def _axis_price(menus, axis, capacity, den, other_terms):
-    """Maximize the dual on one coordinate. Each menu contributes a lower envelope of lines."""
-    used = 0
-    changes = []
-    for menu in menus:
-        lines = sorted((-o.sums[axis], den * o.sums[0] + sum(k * o.sums[j] for j, k in other_terms))
-                       for o in menu)
-        hull = []
-        for neg_slope, intercept in lines:
-            slope = -neg_slope
-            if hull and slope == hull[-1][0]:
-                continue
-            while hull:
-                previous, base, start = hull[-1]
-                cross = Fraction(intercept - base, den * (previous - slope))
-                if cross > start:
-                    break
-                hull.pop()
-            hull.append((slope, intercept, cross if hull else 0))
-        used += hull[0][0]
-        changes.extend((start, slope - old[0]) for old, (slope, _, start) in zip(hull, hull[1:]))
-    price = 0
-    for start, delta in sorted(changes):
-        if used <= capacity:
-            break
-        price = start
-        used += delta
-    return price
-
-
-def _joint_prices(axes, capacities, active, max_loss, evaluate):
-    """Price columns of the continuous menu relaxation. Each column is one whole assignment.
-
-    The basis has one convexity row and one slack per active cap. The initial column uses
-    exactly the caps and costs more than any assignment. Only nonnegative prices reach the DP.
-    """
-    n = len(active) + 1
-    inverse = [[Fraction(i == j) for j in range(n)] for i in range(n)]
-    costs = [max_loss + 1] + [0] * (n - 1)
-    # Each pivot proposes a lower bound. Correctness does not require LP convergence.
-    for _ in range(32):
-        shadow = [sum(c * x for c, x in zip(costs, col)) for col in zip(*inverse)]
-        slack = max(range(1, n), key=shadow.__getitem__)
-        if shadow[slack] > 0:
-            column = [int(i == slack) for i in range(n)]
-            cost = 0
-        else:
-            weights = [0] * len(axes)
-            for i, price in zip(active, shadow[1:]):
-                weights[i] = -price
-            chosen = evaluate(tuple(weights))
-            cost = sum(o.sums[0] for o in chosen)
-            column = [1, *(sum(o.sums[axes[i]] for o in chosen) - capacities[i] for i in active)]
-            if cost >= sum(x * y for x, y in zip(column, shadow)):
-                break
-        direction = [sum(a * x for a, x in zip(row, column)) for row in inverse]
-        # Lexical ratio ties keep degenerate pivots deterministic.
-        ratios = [(tuple(x / d for x in row), i) for i, (row, d) in enumerate(zip(inverse, direction)) if d > 0]
-        if not ratios:
-            break
-        pivot, leaving = min(ratios)
-        costs[leaving] = cost
-        inverse = [pivot if i == leaving else [x - direction[i] * y for x, y in zip(row, pivot)]
-                   for i, row in enumerate(inverse)]
-
-
-class _Bounds:
-    """Coordinate minima and exact integer numerators of rational Lagrangian suffix bounds."""
-    def __init__(self, fold, caps, lagrangian):
-        self.fold = fold
-        self.caps = caps
-        rule = fold.plan.placement
-        resources = [caps.wire, caps.latency]
-        for r in range(len(rule.fixed)):
-            choices = []
-            if caps.resident is not None:
-                choices.append(caps.resident[r])
-            if caps.placement is not None:
-                choices.append(caps.placement[r] - rule.fixed[r] - rule.pool_net[r])
-            resources.append(min(choices) if choices else None)
-        self.axes = [j for j, c in enumerate(resources, 1) if c is not None]
-        self.room = tuple(resources[j-1] - fold.offset[j] for j in self.axes)
-        zero = (0,) * len(fold.offset)
-        self.suffix = [zero] * (fold.n + 1)
-        self.max_suffix = [zero] * (fold.n + 1)
-        max_checkpoint = max(_weighted(fold.plan, ticks) for ticks in fold.checkpoint.values())
-        for i in reversed(range(fold.n + 1)):
-            edge_ticks = sum((fold.plan._index.edge_range[e.phase, e.edge_id][1] - floor)
-                             // fold.plan.phase_weights[e.phase].denominator * fold.plan.phase_weights[e.phase].numerator
-                             for e, floor, _ in fold.due[i])
-            if i == fold.n:
-                self.max_suffix[i] = (0, 0, max_checkpoint + edge_ticks, *zero[3:])
-                continue
-            menu = fold.menus[i]
-            columns = tuple(zip(*(o.sums for o in menu)))
-            self.suffix[i] = _add_columns(self.suffix[i+1], map(min, columns))
-            high = list(map(max, columns))
-            high[2] += edge_ticks
-            self.max_suffix[i] = _add_columns(self.max_suffix[i+1], high)
-        self.peak_ceiling = tuple(map(max, zip(*(o.peaks for menu in fold.menus for o in menu))))
-        self.duals = []
-        self.seeds = {}
-        if lagrangian:
-            self._refine(fold.seed().sums)
-
-    @cached_property
-    def first_use_suffix(self):
-        """Index each shared identity once, at the last block that can acquire it."""
-        last_use = {}
-        suffix = [(0,) * (1 + len(self.fold.plan.fixed_resident))] * (self.fold.n + 1)
-        for i in reversed(range(self.fold.n)):
-            added = {k for o in self.fold.menus[i] for k in o.needs if k not in last_use}
-            last_use.update(dict.fromkeys(added, i))
-            suffix[i] = _add_columns(suffix[i+1], _first_use(self.fold.plan, added))
-        return last_use, suffix
-
-    def skyline_axes(self, rows, ids, i):
-        """Keep every resource that a common continuation can take above its cap."""
-        last_use, suffix = self.first_use_suffix
-        paid = _first_use(self.fold.plan, (k for k in ids if last_use.get(k, -1) >= i))
-        extra = _subtract_columns(suffix[i], paid)
-        future = _add_columns(self.max_suffix[i], (0, extra[0], 0, *extra[1:]))
-        upper = _add_columns(map(max, zip(*(r.sums for r in rows))), future)
-        active = {j for j, room in zip(self.axes, self.room) if upper[j] > room}
-        if self.caps.placement is not None:
-            resident = _add_columns(upper[3:], self.fold.offset[3:])
-            n = len(resident)
-            placed = self.fold.plan.placement.compose(resident, self.peak_ceiling[:n], self.peak_ceiling[n:])
-            active.update(3 + r for r, (v, c) in enumerate(zip(placed, self.caps.placement)) if v > c)
-        return sorted(active)
-
-    def _refine(self, initial):
-        capacities = tuple(room - initial[j] for j, room in zip(self.axes, self.room))
-        active = [i for i, j in enumerate(self.axes) if self.max_suffix[0][j] > capacities[i]]
-        zero = (0,) * len(self.axes)
-        records = {}
-
-        def evaluate(weights):
-            if weights in records:
-                return records[weights][2]
-            den, terms = _integer_weights(self.axes, weights)
-            cap = sum(int(w * den) * c for w, c in zip(weights, self.room))
-            chosen = []
-            suffix = [0] * (self.fold.n + 1)
-            for i, menu in enumerate(self.fold.menus):
-                value, _, option = min((den * o.sums[0] + sum(k * o.sums[j] for j, k in terms), o.code, o)
-                                       for o in menu)
-                chosen.append(option)
-                suffix[i] = value
-            for i in reversed(range(self.fold.n)):
-                suffix[i] += suffix[i + 1]
-            self.seeds[sum(o.code for o in chosen)] = chosen
-            score = Fraction(suffix[0] + sum(k * initial[j] for j, k in terms) - cap, den)
-            records[weights] = score, (den, terms, cap, suffix), chosen
-            return chosen
-
-        def maximize(weights, i):
-            rest = list(weights)
-            rest[i] = 0
-            den, terms = _integer_weights(self.axes, rest)
-            price = _axis_price(self.fold.menus, self.axes[i], capacities[i], den, terms)
-            # Limit denominator growth across joint sweeps. Every candidate is repriced exactly.
-            rest[i] = Fraction(price).limit_denominator(10**9) if terms else price
-            result = tuple(rest)
-            evaluate(result)
-            return result
-
-        if active:
-            units = [max(1, abs(capacities[i] - self.suffix[0][self.axes[i]])) for i in active]
-            scale = lcm(*units)
-            terms = [(self.axes[i], scale // u) for i, u in zip(active, units)]
-            for prices in ([[term] for term in terms] + [terms]):
-                chosen = [min(menu, key=lambda o: (sum(k * o.sums[j] for j, k in prices), o.sums[0], o.code))
-                          for menu in self.fold.menus]
-                self.seeds[sum(o.code for o in chosen)] = chosen
-
-        evaluate(zero)
-        singles = [maximize(zero, i) for i in active]
-        joint = list(zero)
-        for i, single in zip(active, singles):
-            joint[i] = single[i]
-        evaluate(tuple(joint))
-
-        def score(weights):
-            return records[weights][0]
-
-        if 2 <= len(active) <= 3:
-            _joint_prices(self.axes, capacities, active, self.max_suffix[0][0], evaluate)
-        elif len(active) > 3:
-            weights = max(records, key=score)
-            for _ in range(6):
-                previous = weights
-                for i in active:
-                    weights = max((maximize(weights, i), weights), key=score)
-                if weights == previous:
-                    break
-        weights = max(records, key=score)
-        for factor in (Fraction(15, 16), Fraction(17, 16)):
-            evaluate(tuple(factor * w for w in weights))
-        # Keep the strongest joint prices first in the hot loop. Reserve slots for axis bounds.
-        best = sorted(records, key=score, reverse=True)
-        keep = list(dict.fromkeys([zero, *sorted(singles, key=score, reverse=True)[:4], *best]))[:10]
-        self.duals = [records[w][1] for w in sorted(keep, key=score, reverse=True)]
-
-    def _repair_move(self, chosen, gaps, factors):
-        """Estimate cap relief from a one-block swap. The caller checks the full signed price."""
-        excess = sum(max(0, g) * k for g, k in zip(gaps, factors))
-        move = None
-        for i, (old, menu) in enumerate(zip(chosen, self.fold.menus)):
-            for option in menu:
-                loss = option.sums[0] - old.sums[0]
-                after = sum(max(0, g + option.sums[j] - old.sums[j]) * k
-                            for j, g, k in zip(self.axes, gaps, factors))
-                if after < excess:
-                    merit = Fraction(loss, excess - after)
-                elif not excess and not after and loss < 0:
-                    merit = loss
-                else:
-                    continue
-                candidate = (merit, after, i, option.code, option)
-                if move is None or candidate < move:
-                    move = candidate
-        return move
-
-    def incumbent(self, baseline):
-        plan = self.fold.plan
-        best = None
-        if baseline is not None:
-            total = price_assignment(plan, baseline)
-            if self.caps.admits(total):
-                best = total.loss
-        units = [max(1, abs(room)) for room in self.room]
-        scale = lcm(*units)
-        factors = [scale // u for u in units]
-        seen = set()
-        for code, seed in self.seeds.items():
-            chosen = seed.copy()
-            for step in range(2 * self.fold.n + 1):
-                if code in seen:
-                    break
-                seen.add(code)
-                total = price_assignment(plan, self.fold.projection.decode(code))
-                gaps = self.caps.gaps(total)
-                if max(gaps) <= 0 and (best is None or total.loss < best):
-                    best = total.loss
-                if step == 2 * self.fold.n or (move := self._repair_move(chosen, gaps, factors)) is None:
-                    break
-                _, _, i, _, option = move
-                code += option.code - chosen[i].code
-                chosen[i] = option
-        return best
-
-    def fits(self, row, i):
-        lower = _add_columns(row.sums, self.suffix[i])
-        if any(lower[j] > room for j, room in zip(self.axes, self.room)):
-            return False
-        if self.caps.placement is not None:
-            resident = _add_columns(lower[3:], self.fold.offset[3:])
-            n = len(resident)
-            placed = self.fold.plan.placement.compose(resident, row.peaks[:n], row.peaks[n:])
-            return all(x <= cap for x, cap in zip(placed, self.caps.placement))
-        return True
-
-    def loses(self, sums, i, incumbent):
-        gap = sums[0] + self.fold.offset[0] - incumbent
-        return any(den * gap + suffix[i] + sum(k * sums[j] for j, k in terms) > cap
-                   for den, terms, cap, suffix in self.duals)
-
-
-class _PrefixMinimum:
-    """Fenwick tree for inclusive prefix queries on integer coordinates."""
-
-    def __init__(self, coordinates):
-        self.positions = {x: i for i, x in enumerate(sorted(set(coordinates)), 1)}
-        self.tree = [None] * (len(self.positions) + 1)
-
-    def admits(self, x, y):
-        i = self.positions[x]
-        while i:
-            value = self.tree[i]
-            if value is not None and value <= y:
-                return True
-            i -= i & -i
-        return False
-
-    def insert(self, x, y):
-        i = self.positions[x]
-        while i < len(self.tree):
-            if self.tree[i] is None or y < self.tree[i]:
-                self.tree[i] = y
-            i += i & -i
-
-
-def _prefix_masks(points):
-    """Index inclusive coordinate prefixes. Bit i always refers to point i."""
-    for column in zip(*points):
-        values, masks = [], [0]
-        for i in sorted(range(len(column)), key=column.__getitem__):
-            values.append(column[i])
-            masks.append(masks[-1] | (1 << i))
-        yield values, masks
-
-
-def _skyline(rows, budget, depth, axes=None):
-    """Sweep full canonical order. A common suffix preserves all additive ties."""
-    rows.sort(key=lambda r: (r.sums, r.code, r.peaks))
-    if len(rows) < 2:
-        yield from rows
-        return
-    first = rows[0]
-    if axes is None:
-        axes = range(1, len(first.sums))
-    axes = [j for j in axes if any(r.sums[j] != first.sums[j] for r in rows)]
-    if all(r.peaks == first.peaks for r in rows) and len(axes) <= 3:
-        if not axes:
-            yield first
-            return
-        if len(axes) == 1:
-            best = None
-            for row in rows:
-                value = row.sums[axes[0]]
-                if best is None or value < best:
-                    yield row
-                    best = value
-            return
-        y, z = axes[-2:]
-        if len(axes) == 2:
-            tree = _PrefixMinimum(r.sums[y] for r in rows)
-            for row in rows:
-                if not tree.admits(row.sums[y], row.sums[z]):
-                    yield row
-                    tree.insert(row.sums[y], row.sums[z])
-            return
-
-        # Divide canonical order. Sweep x across each cut and query the left half at y <= right.y.
-        x = axes[0]
-        def survivors(group):
-            if len(group) < 2:
-                return group
-            mid = len(group) // 2
-            left = survivors(group[:mid])
-            right = group[mid:]
-            by_x = iter(sorted(left, key=lambda k: rows[k].sums[x]))
-            k = next(by_x, None)
-            tree = _PrefixMinimum(rows[k].sums[y] for k in (*left, *right))
-            dropped = set()
-            for r in sorted(right, key=lambda k: rows[k].sums[x]):
-                sums = rows[r].sums
-                while k is not None and rows[k].sums[x] <= sums[x]:
-                    tree.insert(rows[k].sums[y], rows[k].sums[z])
-                    k = next(by_x, None)
-                budget.compare(depth)
-                if tree.admits(sums[y], sums[z]):
-                    dropped.add(r)
-            return left + survivors([k for k in right if k not in dropped])
-
-        yield from (rows[k] for k in survivors(list(range(len(rows)))))
-        return
-    # Count one indexed query per full 64-row batch, then one check per remaining pair.
-    batches, tail = [], []
-
-    def dominated(point):
-        for batch in batches:
-            budget.compare(depth)
-            possible = -1
-            for x, (values, masks) in zip(point, batch):
-                possible &= masks[bisect_right(values, x)]
-                if not possible:
-                    break
-            else:
-                return True
-        for other in tail:
-            budget.compare(depth)
-            if all(a <= b for a, b in zip(other, point)):
-                return True
-        return False
-
-    for row in rows:
-        point = tuple(row.sums[j] for j in axes) + row.peaks
-        if not dominated(point):
-            tail.append(point)
-            if len(tail) == 64:
-                batches.append(tuple(_prefix_masks(tail)))
-                tail.clear()
-            yield row
-
-
 def solve_pact_v2(problem: PactV2Problem, *, goal: Literal["optimum", "frontier"], limits: Limits,
-                  baseline: Assignment | None = None, backend: Literal["python", "rust"] | None = None) -> SolveResult:
+                  baseline: Assignment | None = None, backend: Literal["rust"] | None = None) -> SolveResult:
     """Solve within the original caps. A baseline is a complete incumbent candidate.
 
     To bind a baseline latency cap, use price_assignment(plan, baseline).workload_ticks.
     """
-    if backend is None:
-        backend = "rust"
+    return solve_pact_v2_batch(((problem, goal, limits, baseline),), backend=backend)[0]
+
+
+def validate_problem(problem: PactV2Problem) -> None:
+    """Check the integer scales, the full rank width of each cap, and all prices. Raise CoverageError."""
     plan, caps = problem.plan, problem.caps
-    if (goal not in ("optimum", "frontier") or type(limits.use_lagrangian) is not bool
-            or any(type(n) is not int or n < 1 for n in (limits.max_states, limits.max_transitions, limits.max_dominance_checks))):
-        raise ValueError("invalid PACT goal or search limits")
-    if backend not in ("python", "rust"):
-        raise ValueError(f"unknown PACT solver backend {backend!r}")
-    budget = _Budget(limits, plan.tuple_extensions)
-    try:
-        _check_integer_price(problem.loss_scale, "loss scale", minimum=1)
-        _check_integer_price(problem.ticks_per_ms, "ticks per ms", minimum=1)
-        _check_integer_price(caps.latency, "latency cap")
-        _check_integer_price(caps.wire, "wire cap", minimum=0)
-        for cap in (caps.resident, caps.placement):
-            if cap is not None:
-                _vector(cap, len(plan.fixed_resident), "rank cap", minimum=0)
-        plan._index  # Validate all prices before search.
-        if budget.tuples > limits.max_transitions:
-            raise _SearchLimit("max_transitions during block menu construction")
-        if backend == "rust":
-            stats, points = pact_solve_rs.solve(problem, goal, limits, baseline, price_assignment)
-            return SolveResult(points=tuple(FrontierPoint(*p) for p in points), **stats)
-        budget.retained(1, 0)
-        fold = _Fold(plan, _reachable_checkpoints(plan, budget))
-        bounds = _Bounds(fold, caps, goal == "optimum" and limits.use_lagrangian)
-        incumbent = bounds.incumbent(baseline)
+    _check_integer_price(problem.loss_scale, "loss scale", minimum=1)
+    _check_integer_price(problem.ticks_per_ms, "ticks per ms", minimum=1)
+    _check_integer_price(caps.latency, "latency cap")
+    _check_integer_price(caps.wire, "wire cap", minimum=0)
+    for cap in (caps.resident, caps.placement):
+        if cap is not None:
+            _vector(cap, len(plan.fixed_resident), "rank cap", minimum=0)
+    plan._index  # Validate all prices before search.
 
-        front = {(plan.fixed_ids, ()): [fold.seed()]}
-        for i, menu in enumerate(fold.menus):
-            candidates = defaultdict(list)
-            final_optimum = goal == "optimum" and i + 1 == fold.n
-            for (ids, exits), rows in front.items():
-                for prior, option in product(rows, menu):
-                    budget.extend(i)
-                    row = fold.extend(i, prior, ids, exits, option)
-                    if not bounds.fits(row, i + 1):
-                        continue
-                    if incumbent is not None and bounds.loses(row.sums, i + 1, incumbent):
-                        budget.pruned += 1
-                        continue
-                    last = option.exits
-                    actual = ids | option.needs
-                    if final_optimum and (incumbent is None or row.sums[0] + fold.offset[0] < incumbent):
-                        total = fold.terminal(row, actual, last)
-                        if caps.admits(total):
-                            incumbent = total.loss
-                    candidates[actual, last].append(row)
-            front = {}
-            size = 0
-            for key, rows in candidates.items():
-                front[key] = kept = []
-                axes = bounds.skyline_axes(rows, key[0], i + 1) if goal == "optimum" else None
-                for row in _skyline(rows, budget, i, axes):
-                    size += 1
-                    budget.retained(size, i)
-                    kept.append(row)
-            if not front:
-                break
 
-        terminal = []
-        for (ids, exits), rows in front.items():
-            for row in rows:
-                total = fold.terminal(row, ids, exits)
-                if caps.admits(total):
-                    terminal.append(_Label(total.vector, row.code, (), ()))
-        points = []
-        if terminal and goal == "optimum":
-            winners = [min(terminal)]
-        else:
-            ranks = len(plan.fixed_resident)
-            axes = list(range(1, 3 + ranks))
-            # A constant placement surcharge has exactly the same ordering as resident bytes.
-            axes.extend(j + ranks for j in range(3, 3 + ranks)
-                        if len({r.sums[j + ranks] - r.sums[j] for r in terminal}) > 1)
-            winners = _skyline(terminal, budget, fold.n, axes)
-        for row in winners:
-            assignment = fold.projection.decode(row.code)
-            points.append(FrontierPoint(assignment, price_assignment(plan, assignment)))
-        return budget.result("complete" if points else "infeasible", tuple(points))
-    except CoverageError as exc:
-        return budget.result("coverage_error", refusal=str(exc))
-    except _SearchLimit as exc:
-        return budget.result("search_limit", refusal=str(exc))
+check_counters = pact_solve_rs.check_counters
+
+
+def solve_pact_v2_batch(items, *, backend: Literal["rust"] | None = None) -> list[SolveResult]:
+    """solve_pact_v2 for each (problem, goal, limits, baseline). Items of one plan share one engine run."""
+    results, groups = {}, {}
+
+    def coverage(plan, exc):
+        return SolveResult("coverage_error", False, (), 0, 0, plan.tuple_extensions, 0, str(exc), 0, 0)
+
+    for i, (problem, goal, limits, baseline) in enumerate(items):
+        plan = problem.plan
+        if (goal not in ("optimum", "frontier") or type(limits.use_lagrangian) is not bool
+                or any(type(n) is not int or n < 1 for n in (limits.max_states, limits.max_transitions, limits.max_dominance_checks))):
+            raise ValueError("invalid PACT goal or search limits")
+        if backend not in (None, "rust"):
+            raise ValueError(f"unknown PACT solver backend {backend!r}")
+        try:
+            validate_problem(problem)
+            if plan.tuple_extensions > limits.max_transitions:
+                results[i] = SolveResult("search_limit", False, (), 0, 0, plan.tuple_extensions, 0,
+                                         "max_transitions during block menu construction", 0, 0)
+                continue
+            if baseline is not None:
+                plan._index.select(baseline)
+        except CoverageError as exc:
+            results[i] = coverage(plan, exc)
+            continue
+        groups.setdefault(id(plan), []).append(i)
+    for group in groups.values():
+        checks = pact_solve_rs.solve_batch([items[i] for i in group], price_assignment)
+        for i, check in zip(group, checks):
+            try:
+                stats, points = check()
+                results[i] = SolveResult(points=tuple(FrontierPoint(*p) for p in points), **stats)
+            except CoverageError as exc:
+                results[i] = coverage(items[i][0].plan, exc)
+    return [results[i] for i in range(len(items))]

@@ -7,11 +7,14 @@
   "default_serving_profile": "vllm_packed_moe",
   "supported_lanes": ["compressed-tensors"],
   "preferred_lane": "compressed-tensors",
+  "pact": {"supports_layer_replay": true},
   "match": {
     "model_type": [
       "deepseek_v4",
       "deepseek-v4"
     ],
+    "model_type_exclude": ["deepseek_v41*"],
+    "architectures_exclude": ["DeepseekV41*", "DeepSeek-V4.1*"],
     "architectures": [
       "DeepseekV4*",
       "DeepSeek-V4*"

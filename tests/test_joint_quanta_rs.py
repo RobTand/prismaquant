@@ -1,4 +1,4 @@
-"""The optional native PPS draw of ``tessera_campaign_table`` (PQ #5661).
+"""The native PPS draw of ``tessera_campaign_table`` (PQ #5661).
 
 The bridge tests check that a misconfigured engine fails closed, and that the whole
 configuration is read before any input. The differential tests run the engine that
@@ -44,9 +44,42 @@ def _outcome(call):
         return type(exc).__name__, str(exc)
 
 
-def _reference(call):
-    with mock.patch.object(tct.joint_quanta_rs, "joint_quanta_engine", lambda: None):
-        return _outcome(call)
+def _reference(weights, want, seed, stack):
+    names = sorted(weights)
+    rest = [k for k in names if weights[k] > 0]
+    if any(not math.isfinite(v) or v < 0 for v in weights.values()):
+        raise RuntimeError("invalid weight")
+    if want >= len(rest):
+        return "census", rest
+    certain = []
+    while True:
+        remaining = want - len(certain)
+        total = sum(weights[k] for k in rest)
+        pi = {k: remaining * weights[k] / total for k in rest}
+        over = [k for k in rest if pi[k] >= 1]
+        if not over:
+            break
+        certain.extend(over)
+        rest = [k for k in rest if k not in over]
+    if remaining == 1:
+        raise RuntimeError("one random draw")
+    stream = (int.from_bytes(digest[i:i+8], "big") / (1 << 64)
+              for counter in range(len(names))
+              for digest in [hashlib.sha256(f"{seed}:pps:{stack}:{counter}".encode()).digest()]
+              for i in range(0, 32, 8))
+    for i in reversed(range(1, len(rest))):
+        j = min(i, int(next(stream) * (i + 1)))
+        rest[i], rest[j] = rest[j], rest[i]
+    start = next(stream) if remaining else None
+    units, edge = certain.copy(), 0.0
+    for k in rest:
+        edge += pi[k]
+        if len(units) < want and start + (len(units) - len(certain)) < (remaining if k == rest[-1] else edge):
+            units.append(k)
+    probabilities = {k: 1.0 if k in certain else pi.get(k, 0.0) for k in names}
+    if abs(sum(probabilities.values()) - want) > 1e-9 or len(units) != want:
+        raise RuntimeError("invalid sample")
+    return "randomized_systematic_pps_with_take_all_v1", sorted(units), probabilities, sorted(certain), rest, start, remaining
 
 
 @pytest.fixture
@@ -126,21 +159,19 @@ class _Lib:
         return self.code
 
 
-@pytest.mark.parametrize("strict", [False, True])
 @pytest.mark.parametrize("code", [-1, 2, 99])
-def test_a_fault_code_raises_in_both_modes(code, strict):
-    native = bridge._Native(_Lib(code), strict)
+def test_a_fault_code_raises_in_both_modes(code):
+    native = bridge._Native(_Lib(code))
     with pytest.raises(RuntimeError, match="faulted"):
         native.draw([1.0] * 4, 2, 1, "s")
 
 
-def test_a_decline_hands_back_in_auto_and_raises_in_rust():
-    auto, strict = bridge._Native(_Lib(1)), bridge._Native(_Lib(1), True)
-    _require(auto.draw([1.0] * 4, 2, 1, "s") is None)
+@pytest.mark.parametrize("mode", ["auto", "rust"])
+def test_a_decline_raises_in_both_modes(real, mode):
+    real.setenv(MODE, mode)
+    real.setattr(bridge, "_libraries", {tuple(REAL_ENV.values()): _Lib(1)})
     with pytest.raises(RuntimeError, match="declined"):
-        strict.draw([1.0] * 4, 2, 1, "s")
-    with pytest.raises(RuntimeError, match="declined"):
-        strict.draw([1.0] * 4, 2, True, "s")  # ineligible type, before any call
+        tct.draw_stack_sample(dict.fromkeys("abcd", 1.0), 2, seed=7, stack="s")
 
 
 class _Reply:
@@ -159,9 +190,8 @@ class _Reply:
         return 0
 
 
-@pytest.mark.parametrize("strict", [False, True])
-def test_a_sound_reply_is_accepted_and_every_malformed_one_raises(strict):
-    native = bridge._Native(_Reply(), strict)
+def test_a_sound_reply_is_accepted_and_every_malformed_one_raises():
+    native = bridge._Native(_Reply())
     pi, certainty, order, start, remaining, drawn = native.draw([1.0] * 4, 2, 1, "s")
     _require(drawn == [0, 2] and order == [3, 1, 0, 2] and start == .3 and remaining == 2 and not certainty)
     bad = {"negative random draws, empty permutation, no start":
@@ -177,7 +207,7 @@ def test_a_sound_reply_is_accepted_and_every_malformed_one_raises(strict):
            "certainty without unit probability": dict(pi=[.5, .5, .5, .5], flags=[3, 0, 2, 0], meta=[3, 1, 1])}
     for name, changes in bad.items():
         with pytest.raises(RuntimeError, match=f"{ENGINE} pq_draw returned a malformed reply"):
-            bridge._Native(_Reply(**changes), strict).draw([1.0] * 4, 2, 1, "s")
+            bridge._Native(_Reply(**changes)).draw([1.0] * 4, 2, 1, "s")
 
 
 def _weights(rng):
@@ -205,13 +235,17 @@ def test_draw_matches_the_reference_on_random_stacks(real, monkeypatch):
     monkeypatch.setattr(bridge._Native, "draw", counting)
     for _ in range(CASES):
         weights, want = _weights(rng), rng.choice([1, 2, 3, 8, 32, rng.randint(1, 120), 400])
-        seed, stack = rng.choice([0, 7, -3, 2 ** 70, True, 3.9]), rng.choice(["s", "layer.12.experts", "é☃"])
+        seed, stack = rng.choice([0, 7, -3, 2 ** 70, 17, 3]), rng.choice(["s", "layer.12.experts", "é☃"])
         call = lambda: tct.draw_stack_sample(weights, want, seed=seed, stack=stack)
-        expected = _reference(call)
-        _require(_outcome(call) == expected)
+        expected = _outcome(lambda: _reference(weights, want, seed, stack))
+        outcome, result = _outcome(call)
+        _require(outcome == expected[0])
+        if outcome == "ok":
+            fields = ("method", "units", "inclusion_probability", "certainty", "permutation", "start", "random_draws")
+            _require(tuple(result[f] for f in fields[:len(expected[1])]) == expected[1])
         refused += expected[0] != "ok"
-        census += expected[0] == "ok" and expected[1]["method"] == "census"
-        eligible += expected[0] == "ok" and expected[1]["method"] != "census" and type(seed) is int
+        census += expected[0] == "ok" and expected[1][0] == "census"
+        eligible += expected[0] == "ok" and expected[1][0] != "census" and type(seed) is int
     print(f"pq-joint-quanta-rs draw parity: {CASES} cases, {eligible} eligible and answered by the engine "
           f"({answered} native replies), {census} census, {refused} refused by the reference")
     _require(answered == eligible > CASES // 5, "the engine did not answer every eligible draw")
@@ -229,7 +263,8 @@ class _Name(str):
 
 
 class _OrderedWeights(dict):
-    pass
+    def __getitem__(self, key):
+        raise AssertionError("the draw must use the weights it validated")
 
 
 class _DriftingSeed(int):
@@ -265,11 +300,19 @@ def _ineligible():
 
 @pytest.mark.parametrize("name", list(_ineligible()))
 def test_values_that_can_change_between_reads_never_reach_the_engine(real, name):
-    expected = _reference(_ineligible()[name])
-    _require(_outcome(_ineligible()[name]) == expected, "auto mode differs from the reference")
-    real.setenv(MODE, "rust")
-    with pytest.raises(RuntimeError, match="declined"):
-        _ineligible()[name]()
+    for mode in ("auto", "rust"):
+        real.setenv(MODE, mode)
+        if name in ("an int weight", "a dict subclass"):
+            assert _ineligible()[name]() == tct.draw_stack_sample(
+                {f"e{i}": i + 1.0 for i in range(9)}, 3, seed=7, stack="s")
+        else:
+            with pytest.raises(RuntimeError, match="declined"):
+                _ineligible()[name]()
+
+
+def test_unrepresentable_integer_weight_is_refused_before_a_census(real):
+    with pytest.raises(RuntimeError, match="size weights must be finite"):
+        tct.draw_stack_sample({"a": 10**400}, 1, seed=7, stack="s")
 
 
 def test_rust_mode_raises_on_a_decline_and_answers_what_it_proves(real):
@@ -277,8 +320,7 @@ def test_rust_mode_raises_on_a_decline_and_answers_what_it_proves(real):
     with pytest.raises(RuntimeError, match="declined"):
         tct.draw_stack_sample({"a": 1.0, "b": 2.0, "c": 3.0}, 2, seed=1, stack="s")  # one random draw left: the reference refuses
     weights = {f"e{i}": 1.0 + i for i in range(9)}
-    _require(tct.draw_stack_sample(weights, 3, seed=1, stack="s") == _reference(
-        lambda: tct.draw_stack_sample(weights, 3, seed=1, stack="s"))[1])
+    assert tct.draw_stack_sample(weights, 3, seed=1, stack="s")["units"] == _reference(weights, 3, 1, "s")[1]
 
 
 def test_the_library_faults_on_bad_buffers_instead_of_crashing_or_writing(real):
@@ -329,9 +371,9 @@ class _LyingList(list, metaclass=_LyingKind):
 
 def test_a_sequence_with_a_lying_metaclass_is_not_exact():
     native = bridge._Native(_Lib(0))
-    _require(not bridge._jq_exactly(_LyingList([1.0] * 4), float) and not bridge._jq_exactly(_FloatList([1.0] * 4), float))
-    _require(native.draw(_LyingList([1.0] * 4), 2, 1, "s") is None and native.draw(_FloatList([1.0] * 4), 2, 1, "s") is None)
-    _require(not bridge._jq_exactly([1.0, _NegativeFloat(1.0)], float))
+    for sizes in (_LyingList([1.0] * 4), _FloatList([1.0] * 4), [1.0, _NegativeFloat(1.0)]):
+        with pytest.raises(RuntimeError, match="declined"):
+            native.draw(sizes, 2, 1, "s")
 
 
 class _FloatList(list):

@@ -178,7 +178,7 @@ def test_the_installed_predicate_is_read_closed_at_tesseras_vocabulary(table, pa
     claims = {claim.extension: claim for claim in table.lanes}
     assert set(claims) == {
         WINDOW_LANE, *FUSED_LANES, REGDIRECT_LANE, TWO_TERM_FP8_QUANT_LANE,
-        *RDNA_LANES, "tessera_rdna_quant_",
+        *RDNA_LANES, "tessera_rdna_quant_", "tessera_mcw1_gather_",
     }
     for lane_name in (*FUSED_LANES, REGDIRECT_LANE, *RDNA_LANES):
         assert claims[lane_name].decoder == _row(payload, lane_name)["lane"]["decoder"]

@@ -1,6 +1,7 @@
 """Bind a job only after its inputs have passed acceptance."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from graphlib import TopologicalSorter
 from pathlib import Path
@@ -8,7 +9,7 @@ import re
 
 from .dag_protocol import JobSpec, ResourceReq, check, compute_node_key
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
-from .staged_manifest import read_document
+from .staged_manifest import publish_staged_json, read_document
 
 TARGETS = ("plan", "capture", "wire", "stage1", "canary", "stage2", "price", "solve",
            "report", "stage4", "select", "package", "verify")
@@ -22,20 +23,60 @@ class Node:
     input_pins: Mapping[str, str] = field(default_factory=dict)
     receipt: str | None = None
     revision: str | int | None = None
+    bind_host: Callable[[dict, tuple[str, ...]], dict] | None = None
 
 
 def stage_of(name):
     return name.partition("[")[0]
 
 
-def _pact_edges(arms, canary, routed):
+def tier_node(stage, *labels):
+    """Name a Stage 3 node by its optional tier and case: ``tier_node("solve", "fp8", "a") == "solve[fp8.a]"``."""
+    label = ".".join(filter(None, labels))
+    return f"{stage}[{label}]" if label else stage
+
+
+def stage3_joins(stage3):
+    """The Stage 3 nodes that only join other nodes, for a ``{tier or None: cases}`` layout."""
+    joins = {tier_node("solve", tier) for tier, cases in stage3.items() if len(cases) > 1}
+    return joins if None in stage3 else joins | {"price", "solve", "report"}
+
+
+def _stage3_edges(edges, stage3, default):
+    """Price, solve and report each tier independently. Solve each case of a multi-case tier, then join them.
+
+    The key ``None`` is the untiered layout. A tiered layout adds ``price``, ``solve`` and ``report``
+    joins over all tiers. Returns the price and solve nodes of the default tier.
+    """
+    for tier, cases in stage3.items():
+        price, solve, report = (tier_node(stage, tier) for stage in ("price", "solve", "report"))
+        parts = tuple(tier_node("solve", tier, case) for case in cases) if len(cases) > 1 else ()
+        edges[price] = ("plan", "stage1", "stage2")
+        edges.update(dict.fromkeys(parts, (price, "stage2")))
+        edges[solve] = (price, "stage2", *parts)
+        edges[report] = (price, solve)
+    if None not in stage3:
+        check.require(default in stage3, "unknown default tier")
+        for stage in ("price", "solve", "report"):
+            edges[stage] = ("plan", *(tier_node(stage, tier) for tier in stage3))
+    return tier_node("price", default), tier_node("solve", default)
+
+
+def _pact_edges(arms, canary, routed, wire_embedding=False, mtp=False, stage3=None, default=None):
     edges = {"plan": ()}
     if routed:
         edges["capture-routes"] = ("plan",)
-    edges["capture"] = tuple(edges)
-    edges["wire"] = tuple(edges)
-    edges["stage1"] = tuple(edges)
-    common = tuple(edges)
+    draw = tuple(edges)
+    edges["capture"] = draw
+    edges["wire"] = (*draw, "capture")
+    if wire_embedding:
+        edges["wire-embedding"] = ("plan",)
+    if mtp:
+        edges["capture-mtp"] = draw
+        edges["wire-mtp"] = (*draw, "capture-mtp")
+    body = (*draw, "capture", "wire")
+    edges["stage1"] = body
+    common = (*body, "capture-mtp", "wire-mtp") if mtp else body
     if canary is not None:
         check.require(canary in arms and len(set(arms)) == len(arms), "invalid canary or arm roster")
         for arm in (canary, *(a for a in arms if a != canary)):
@@ -50,13 +91,14 @@ def _pact_edges(arms, canary, routed):
             if bootstrap:
                 edges["canary"] = (*common, export, f"measure[{arm}]")
                 edges["placements"] = ("plan", "canary")
-        edges["stage2"] = (*common, "canary", "placements",
+        edges["stage2"] = (*body, "stage1", "canary", "placements",
                            *(f"{stage}[{arm}]" for arm in arms for stage in ("export-arm", "measure")))
-    edges.update(price=("plan", "stage1", "stage2"), solve=("price", "stage2"),
-                 report=("price", "solve"), stage4=(*common, "stage2", "price", "solve", "report"),
-                 select=("stage2", "price", "solve", "stage4"), package=("report", "select"),
-                 verify=("package",))
-    return edges
+    stage3 = stage3 or {None: ()}
+    price, solve = _stage3_edges(edges, stage3, default)
+    # Selection checks each arm against its own tier, and packaging reads the selected tier: both read the joins.
+    edges.update(stage4=(*draw, "stage2", price, solve), select=("stage2", "price", "solve", "stage4"),
+                 package=("plan", "report", "select"), verify=("package",))
+    return edges, draw, common
 
 
 @dataclass(frozen=True)
@@ -67,18 +109,43 @@ class BoundJob:
     request: dict | None
     root: Path | None
     store: object
+    request_name: str = "request.json"
+    logical: "BoundJob | None" = None
 
     def accepted(self, outputs):
         # Preserve provenance even when two requests produce the same bytes.
         return outputs | {"@result": dict(sha256=self.spec.node_key)}
+
+    def on_hosts(self, node, number, chosen):
+        if node.bind_host is None:
+            return self
+        check.require(self.request is not None and len(chosen) == node.resource_req.nodes,
+                      "host binding requires a request and selected hosts")
+        check.require(not node.resource_req.eligible_hosts or set(chosen) <= set(node.resource_req.eligible_hosts),
+                      "host binding outside eligible_hosts")
+        request = node.bind_host(deepcopy(self.request), chosen)
+        check.require(isinstance(request, dict) and request.get("name") == self.request["name"],
+                      "host binding changed the node name")
+        digest = bytes_sha256hex(codec.encoded(request) + b"\n")
+        return replace(self, request=request, digest=digest, request_name=f"request-{number}.json", logical=self)
+
+    def publish_request(self):
+        if self.root is None:
+            return
+        logical = self.logical or self
+        self.store.publish_request(self.root, logical.request, logical.digest)
+        if self.logical:
+            path = self.root / self.request_name
+            check.require(publish_staged_json(path, self.request) == self.digest, "attempt request digest differs")
+            path.chmod(0o444)
 
     def attempt(self, number, *, write=False):
         spec = replace(self.spec, attempt=number)
         if self.root is None:
             return spec
         if write:
-            self.store.publish_request(self.root, self.request, self.digest)
-        return replace(spec, argv=(*spec.argv, str(self.root / "request.json"), self.digest, str(number)))
+            self.publish_request()
+        return replace(spec, argv=(*spec.argv, str(self.root / self.request_name), self.digest, str(number)))
 
     def verify(self, node, record, accept, *, install):
         if self.root is None:
@@ -90,21 +157,48 @@ class BoundJob:
 
 class CampaignGraph:
     @classmethod
-    def pact(cls, arms, canary, build, *, until="verify", routed=False, rows=None, teacher=None, **kwargs):
+    def pact(cls, arms, canary, build, *, until="verify", routed=False, rows=None, teacher=None,
+             row_parents=None, stage4_arms=None, wire_embedding=False, mtp=False, stage3=None, default_tier=None,
+             **kwargs):
+        """``stage3`` maps each tier (``None`` when untiered) to its cases. ``stage4_arms`` maps a Stage 4 row to
+        its ``kind``, optional ``price`` and ``solve`` nodes, and optional ``export`` tuple: the parents, beyond the
+        wire inputs, of the CPU ``export-stage4`` row that exports its checkpoint.
+        """
         check.require(until in TARGETS, "unknown target")
-        edges = _pact_edges(arms, canary, routed)
-        required = {until}
-        for name in reversed(edges):
-            if name in required:
-                required.update(edges[name])
-        check.require(required <= edges.keys(), "missing canary")
-        edges = {n: edges[n] for n in edges if n in required}
+        edges, draw, common = _pact_edges(arms, canary, routed, wire_embedding, mtp, stage3, default_tier)
+        price, solve = edges["stage4"][-2:]
         for stage, names in (rows or {}).items():
             parents = edges[stage]
+            if stage == "stage4":
+                kinds = {n: (stage4_arms or {}).get(n, {}).get("kind", n[7:-1]) for n in names}
+                teacher = teacher or next((n for n in names if kinds[n] == "teacher"), "stage4[teacher]")
+                check.require(teacher in names, "missing teacher")
             for name in names:
-                edges[name] = (*parents, teacher) if stage == "stage4" and name != teacher else parents
+                deps = parents
+                if stage == "stage4":
+                    # The teacher needs only the draw. It runs while the body is still being measured.
+                    deps = draw
+                    arm = (stage4_arms or {}).get(name, {})
+                    if name != teacher:
+                        deps = (*draw, "stage2", arm.get("price", price),
+                                *(() if kinds[name] == "uniform" else (arm.get("solve", solve),)), teacher)
+                    if arm.get("export") is not None:
+                        export = "export-" + name
+                        edges[export] = (*common, *arm["export"])
+                        deps = tuple(dict.fromkeys((*deps, export, *arm["export"])))
+                edges[name] = (row_parents or {}).get(name, deps)
             edges[stage] = ("plan", *names)
-        return cls({n: replace(build(n), after=parents) for n, parents in edges.items()}, **kwargs)
+        if wire_embedding:
+            for stage in ("wire", "stage1"):
+                edges[stage] += ("wire-embedding",)
+        required = {until}
+        if until == "stage1":
+            required.add("wire")
+        for name in reversed(tuple(TopologicalSorter(edges).static_order())):
+            if name in required:
+                check.require(name in edges, "missing canary or dependency")
+                required.update(edges[name])
+        return cls({n: replace(build(n), after=parents) for n, parents in edges.items() if n in required}, **kwargs)
 
     def __init__(self, nodes, *, root=None, prepare=None, accept=None, store=None):
         check.require(bool(nodes), "empty campaign")

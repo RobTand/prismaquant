@@ -182,23 +182,33 @@ def whole_peak_observations(begin=5, end=11):
     return observations
 
 
+def check_whole_peak(tmp_path, observations, expected):
+    document = report()
+    document["observations"] = observations
+    for claim in (expected, 0):
+        document["derived"]["off_step_torch_live_peak_bytes"] = claim
+        verdict = consumer.consume_full_engine_resource_report(seal(tmp_path, document), root=tmp_path)
+        assert any("off_step_torch_live_peak_bytes disagrees" in s for s in verdict.disagreements) == (claim != expected)
+
+
 @pytest.mark.parametrize("begin,end,expected", [(5, 11, 1024), (3, 5, 1536), (2, 10, 512)])
-def test_whole_off_step_peak_is_same_instant_and_includes_residents(begin, end, expected):
-    assert consumer._whole_off_step_peak(whole_peak_observations(begin, end)) == expected
+def test_whole_off_step_peak_is_same_instant_and_includes_residents(tmp_path, begin, end, expected):
+    check_whole_peak(tmp_path, whole_peak_observations(begin, end), expected)
 
 
-def test_whole_peak_excludes_observer_only_with_complete_views():
+def test_whole_peak_excludes_observer_only_with_complete_views(tmp_path):
     observations = whole_peak_observations()
     observations["owner_views"]["views"]["views"][1]["class"] = "observer"
-    assert consumer._whole_off_step_peak(observations) == 512
+    check_whole_peak(tmp_path, observations, 512)
     observations["owner_views"]["views"]["views"].pop()
-    assert consumer._whole_off_step_peak(observations) is None
+    check_whole_peak(tmp_path, observations, None)
 
 
-def test_whole_peak_requires_complete_step_coverage():
+def test_whole_peak_requires_complete_step_coverage(tmp_path):
     observations = whole_peak_observations()
-    observations["step_coverage"]["state"] = "partial"
-    assert consumer._whole_off_step_peak(observations) is None
+    observations["step_coverage"].update(state="partial", declared=2, reason="incomplete")
+    observations["step_intervals"].append({"step_id": "second", "begin_index": 12, "end_index": 14})
+    check_whole_peak(tmp_path, observations, None)
 
 
 @pytest.mark.parametrize("scope", [None, [], "not-an-object"])

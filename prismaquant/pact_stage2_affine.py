@@ -22,12 +22,22 @@ CELL_FIELDS = ("family", "structure", "activation_contract", "launches", "column
 
 
 def arm_cell(module, phase, op):
-    return affine_cell(module, phase, **{field: op[field] for field in CELL_FIELDS})
+    cell = affine_cell(module, phase, **{field: op[field] for field in CELL_FIELDS})
+    k = (op.get("reference_scale_group_k") or (None,))[0] or op.get("default_scale_group_k")
+    if k not in (None, 16):
+        cell["scale_group_k"] = k
+    return cell
+
+
+def uniform_arm(op):
+    rates = op["reference_rungs"]
+    groups = op.get("reference_scale_group_k", (None,) * len(rates))
+    return len(set(zip(rates, groups, strict=True))) == 1
 
 
 def affine_observation(request, op, rows, layout, trial_refs, ms):
     if (layout != "uniform" or op["family"] != request["family"]
-            or op["activation_contract"] != request["activation_contract"] or len(set(op["reference_rungs"])) != 1):
+            or op["activation_contract"] != request["activation_contract"] or not uniform_arm(op)):
         raise ValueError("affine latency requires a uniform arm in the requested family and activation contract")
     name, phase = request["module"], request["phase"]
     ab = [(r["A"]["isolated"][name] + r["B"]["isolated"][name]) / 2 for r in rows]
@@ -61,7 +71,7 @@ def replay_affine_prices(records, receipt, evidence, synchronous, qualified_grid
             for record in records:
                 cell = record["cell"]
                 op = by_module.get(cell["module"])
-                if not op or op["family"] != cell["family"] or len(set(op["reference_rungs"])) != 1:
+                if not op or op["family"] != cell["family"] or not uniform_arm(op):
                     continue
                 rates = [anchor["q256"] for anchor in record["anchors"].values()]
                 if (min(rates) <= op["reference_rungs"][0] <= max(rates)

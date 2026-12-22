@@ -1,6 +1,5 @@
 """Exact content/metadata prefix refusals; no serving qualification."""
 import hashlib
-import os
 
 import numpy as np
 import pytest
@@ -8,6 +7,12 @@ from safetensors.numpy import save
 
 from prismaquant import export_structure, shipcard
 from prismaquant.source_read_plan import safetensors_prefix_length
+
+
+def verify(path, tensor=b""):
+    return shipcard.verify_safetensors_content_once(
+        path.parent, expected_weight_manifest=None, expected_files=[path.name],
+        expected_tensor_sha256={"weight": hashlib.sha256(tensor).hexdigest()})
 
 
 @pytest.mark.parametrize("raw", [b"", b"\x00", b"\xff" * 7,
@@ -22,13 +27,10 @@ def test_real_file_prefix_refusals_retain_exact_distinct_text(tmp_path, raw):
     expected = (f"{path}: truncated header length" if short else
                 f"{path}: invalid or truncated metadata length {length}")
     assert str(exc.value) == expected
-    with path.open("rb") as handle:
-        with pytest.raises(ValueError) as exc:
-            shipcard._verify_open_safetensors_fd(
-                handle.fileno(), name=path.name, initial_stat=os.fstat(handle.fileno()))
-    expected = ("truncated safetensors content during verification" if short else
-                f"{path.name}: invalid safetensors header length {length}")
-    assert str(exc.value) == expected
+    expected = "truncated safetensors content during verification" if short else "invalid safetensors header length"
+    with pytest.raises(ValueError) as exc:
+        verify(path)
+    assert str(exc.value) == f"PQ_SHIPCARD_RS: verify_safetensors declined: {expected}"
 
 
 def test_over_cap_sparse_file_refuses_before_header_body(tmp_path):
@@ -40,12 +42,9 @@ def test_over_cap_sparse_file_refuses_before_header_body(tmp_path):
     with pytest.raises(ValueError) as exc:
         export_structure._read_metadata(path, shard=True)
     assert str(exc.value) == f"{path}: invalid or truncated metadata length {length}"
-    with path.open("rb") as handle:
-        with pytest.raises(ValueError) as exc:
-            shipcard._verify_open_safetensors_fd(
-                handle.fileno(), name=path.name, initial_stat=os.fstat(handle.fileno()))
-        assert handle.tell() == 8
-    assert str(exc.value) == f"{path.name}: invalid safetensors header length {length}"
+    with pytest.raises(ValueError) as exc:
+        verify(path)
+    assert str(exc.value) == "PQ_SHIPCARD_RS: verify_safetensors declined: invalid safetensors header length"
 
 
 def test_content_hash_and_metadata_bytes_keep_their_independent_read_contracts(tmp_path):
@@ -57,13 +56,12 @@ def test_content_hash_and_metadata_bytes_keep_their_independent_read_contracts(t
     metadata, consumed, _ = export_structure._read_metadata(path, shard=True)
     assert metadata == raw[8:8 + header_length]
     assert consumed == 8 + header_length
-    with path.open("rb") as handle:
-        record, consumed, calls = shipcard._verify_open_safetensors_fd(
-            handle.fileno(), name=path.name, initial_stat=os.fstat(handle.fileno()))
+    receipt = verify(path, tensor)
+    record = receipt["files"][path.name]
     assert record["sha256"] == hashlib.sha256(raw).hexdigest()
     assert record["tensor_sha256"] == {"weight": hashlib.sha256(tensor).hexdigest()}
-    assert consumed == len(raw)
-    assert calls == 3
+    assert receipt["content_bytes_read"] == len(raw)
+    assert receipt["read_calls"] == 3
 
 
 def test_json_index_size_is_not_interpreted_as_a_prefixed_shard(tmp_path):

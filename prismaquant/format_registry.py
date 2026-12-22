@@ -178,7 +178,7 @@ def output_head_formats(model_path, profile, *, export_container=_UNSET_CONTAINE
 
         return lane_plugin("tessera").assignment_output_head_formats(
             model_path, profile, tessera_scope, assignment=assignment, requested_formats=requested_formats)
-    if export_container == "gguf":
+    if export_container in ("gguf", "pqx"):
         return frozenset()
     from .output_head import native_output_head_formats
 
@@ -373,6 +373,12 @@ def get_format(name: str, *, structure: str | None = None) -> FormatSpec:
             from .lane_spec import family_hook
 
             spec = family_hook(family, "synthesize_format")(canonical, structure=structure)
+            if spec is not None:
+                return spec
+        if canonical == "FP8_E4M3_BLOCK":
+            from .pqx_native_encode import synthesize_pqx_native_format
+
+            spec = synthesize_pqx_native_format(canonical)
             if spec is not None:
                 return spec
         from .stock_formats import _refuse_unknown_format

@@ -28,6 +28,62 @@ class FailureClass(StrEnum):
     TRANSIENT_INFRA = "TRANSIENT_INFRA"
 
 
+def placement_limits(limits):
+    return {check.string(name, where="placement"): check.integer(cap, where=f"slot cap for {name}", minimum=1)
+            for name, cap in check.mapping(limits, where="max_concurrent_per_placement").items()}
+
+
+def _check_host(host):
+    check.string(host, where="host")
+    check.require(not set(host) & set(",/") and host not in (".", ".."), "invalid host")
+
+
+@dataclass(frozen=True)
+class HostCapacity:
+    host: str
+    platform: str
+    arch: str
+    gpus: int
+    cores: int
+    memory_gib: int
+    shares_per_gpu: int = 1
+    exclusive_pools: tuple[str, ...] = ()
+    host_only: bool = False
+    shared_memory_gib: int | None = None
+
+    def __post_init__(self):
+        for name in ("platform", "arch"):
+            check.string(getattr(self, name), where=name)
+        check.require(self.arch == self.platform.partition("-")[0], "architecture differs from platform")
+        _check_host(self.host)
+        check.integer(self.gpus, where="gpus", minimum=0)
+        for name in ("cores", "memory_gib", "shares_per_gpu"):
+            check.integer(getattr(self, name), where=name, minimum=1)
+        check.require(type(self.host_only) is bool, "invalid host_only")
+        if self.shared_memory_gib is not None:
+            check.integer(self.shared_memory_gib, where="shared_memory_gib", minimum=1, maximum=self.memory_gib)
+        pools = self.exclusive_pools
+        check.require(isinstance(pools, tuple) and
+                      len({check.string(p, where="exclusive pool") for p in pools}) == len(pools),
+                      "expected unique exclusive pools")
+
+
+class LeasePool(str):
+    """Carry the width and candidate hosts through the three-argument reservation call."""
+
+    def __new__(cls, pool, nodes, hosts=()):
+        value = super().__new__(cls, check.string(pool, where="exclusive pool"))
+        value.nodes = check.integer(nodes, where="lease count", minimum=1)
+        check.require(isinstance(hosts, tuple), "lease hosts must be a tuple")
+        for host in hosts:
+            _check_host(host)
+        value.hosts = hosts
+        return value
+
+    def __getnewargs__(self):
+        return str(self), self.nodes, self.hosts
+
+
 @dataclass(frozen=True)
 class ResourceReq:
     cores: int = 1
@@ -40,9 +96,18 @@ class ResourceReq:
     exclusive: str | None = None
     ttl_s: int = 600
     extra_bytes: Mapping[str, int] = field(default_factory=dict)
+    nodes: int = 1
+    eligible_hosts: tuple[str, ...] = ()
+    estimated_duration_s: int | None = None
+
+    @classmethod
+    def from_dict(cls, fields):
+        if isinstance(hosts := fields.get("eligible_hosts"), list):
+            fields = fields | dict(eligible_hosts=tuple(hosts))
+        return cls(**fields)
 
     def __post_init__(self):
-        for name in ("cores", "memory_gib", "walltime_s", "ttl_s"):
+        for name in ("cores", "memory_gib", "walltime_s", "ttl_s", "nodes"):
             check.integer(getattr(self, name), where=name, minimum=1)
         check.integer(self.gpus, where="gpus", minimum=0)
         check.integer(self.output_bytes, where="output_bytes", minimum=0)
@@ -51,8 +116,68 @@ class ResourceReq:
             check.absolute_posix_path(path, where="storage pool")
             check.integer(size, where="extra_bytes", minimum=0)
         check.string(self.placement, where="placement")
+        hosts = self.eligible_hosts
+        check.require(isinstance(hosts, tuple) and
+                      len({check.string(h, where="eligible_hosts") for h in hosts}) == len(hosts),
+                      "expected a tuple of unique eligible_hosts")
+        if self.estimated_duration_s is not None:
+            check.integer(self.estimated_duration_s, where="estimated_duration_s", minimum=1)
         if self.exclusive is not None:
-            check.string(self.exclusive, where="exclusive")
+            pool = str(self.exclusive) if isinstance(self.exclusive, LeasePool) else self.exclusive
+            check.string(pool, where="exclusive")
+            object.__setattr__(self, "exclusive", LeasePool(pool, self.nodes) if self.nodes > 1 else pool)
+
+
+def placement_hosts_for(req: ResourceReq, capacities: Mapping[str, HostCapacity]) -> tuple[str, ...]:
+    """Resolve producer policy in inventory order, before scheduling CPU and memory."""
+    check.require(all(isinstance(c, HostCapacity) and c.host == h for h, c in capacities.items()),
+                  "invalid host capacity inventory")
+    placement = req.placement
+    allowed = set(req.eligible_hosts)
+    check.require(allowed <= capacities.keys(), "unknown host in eligible_hosts")
+    pins = placement[5:].split(",") if placement.startswith("host:") else ()
+    check.require(len(set(pins)) == len(pins) and set(pins) <= capacities.keys(), "no worker for host placement")
+
+    def matches(cap):
+        if pins:
+            return cap.host in pins
+        if placement == "gpu":
+            return cap.gpus > 0
+        if placement == "portable":
+            return not cap.host_only
+        if placement == cap.arch:
+            return not cap.host_only or req.gpus > 0
+        if placement == "unified-memory" and "gb10" in cap.exclusive_pools:
+            return True
+        return placement in (cap.platform, cap.platform.partition("-")[2], *cap.exclusive_pools)
+
+    hosts = tuple(h for h, c in capacities.items() if (not allowed or h in allowed) and matches(c)
+                  and c.gpus >= req.gpus and (req.nodes == 1 or not c.host_only)
+                  and (not req.exclusive or c.exclusive_pools and (req.exclusive == h or req.exclusive in c.exclusive_pools)))
+    check.require(len(hosts) >= req.nodes, f"no worker for placement {placement} and lease {req.exclusive} ({req.nodes} nodes)")
+    return hosts
+
+
+def host_cohorts(req, capacities, hosts):
+    """Group multi-node GPU hosts by the share count of one GPU."""
+    if req.nodes == 1 or not req.gpus:
+        return (hosts,)
+    cohorts = {}
+    for host in hosts:
+        cohorts.setdefault(capacities[host].shares_per_gpu, []).append(host)
+    return cohorts.values()
+
+
+def eligible_hosts_for(req: ResourceReq, capacities: Mapping[str, HostCapacity]) -> tuple[str, ...]:
+    """Reject a request that cannot fit even on an idle fleet."""
+    def fits(cap):
+        return (req.cores <= cap.cores and req.memory_gib <= cap.memory_gib
+                and (req.exclusive or cap.shared_memory_gib is None or req.memory_gib <= cap.shared_memory_gib))
+
+    candidates = tuple(h for h in placement_hosts_for(req, capacities) if fits(capacities[h]))
+    hosts = tuple(sorted(h for group in host_cohorts(req, capacities, candidates) if len(group) >= req.nodes for h in group))
+    check.require(len(hosts) >= req.nodes, f"insufficient host capacity for {req.placement} ({req.nodes} nodes)")
+    return hosts
 
 
 @dataclass(frozen=True)
@@ -80,6 +205,18 @@ class ExclusiveLease:
     resource_id: str
     owner: str
     expires_at: float
+    hosts: tuple[str, ...] = field(default=(), kw_only=True)
+
+    def __post_init__(self):
+        hosts = tuple(self.resource_id.split(","))
+        check.require(all(hosts) and hosts == tuple(sorted(set(hosts)))
+                      and isinstance(self.hosts, (tuple, list))
+                      and (not self.hosts or tuple(self.hosts) == hosts), "invalid exclusive host roster")
+        object.__setattr__(self, "hosts", hosts)
+
+    @property
+    def leased_hosts(self) -> tuple[str, ...]:
+        return self.hosts
 
 
 @dataclass(frozen=True)
@@ -125,9 +262,10 @@ class JobBackend(Protocol):
     Raise BlockingIOError for a busy resource. Never reclaim a live owner's lease.
     """
 
+    def host_capacity(self) -> Mapping[str, HostCapacity]: ...
     def check_worker(self, host: str, argv: tuple[str, ...]) -> str: ...
     def submit(self, spec: JobSpec, *, after: Sequence[SubmissionId]) -> SubmissionRecord: ...
     def reconcile(self, node_key: str) -> SubmissionRecord | None: ...
     def poll(self, ids: Sequence[SubmissionId]) -> Mapping[SubmissionId, JobStatus]: ...
-    def acquire_exclusive_lease(self, host_or_pool: str, owner: str, ttl_s: int) -> ExclusiveLease: ...
+    def acquire_exclusive_lease(self, host_or_pool: str, owner: str, ttl_s: int, *, count: int = 1) -> ExclusiveLease: ...
     def reclaim_expired_leases(self, *, protected=frozenset(), terminal=frozenset()) -> None: ...

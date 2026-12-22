@@ -19,9 +19,9 @@ from prismaquant.pact_v2_binder import (
 
 BF, FP8, FP4 = "TESSERA_BF16_K1", "TESSERA_E4M3_K1", "TESSERA_E2M1_K2"
 QWEN4_IMAGE = ("192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:"
-               "008bfe7b637722ea22255f2149c19755faee6a14bac58c1e2f9f9d9c1db8e61e")
-QWEN4_CODE = dict(tessera_commit="46de4f36c438fa23753fc10764795c7d1257b837",
-                 serving_source_sha256="6b04bb7ac7dd7b7dc4fa601badec88954094717f4c78abcd4b628f79f3ba5ef1")
+               "593d0337c08e3e02af8967725bef192ce3da29e97a4f62eaddb4ce9625d370bc")
+QWEN4_CODE = dict(tessera_commit="83b282dd4abbee2d92c022da5710ad2b4ea6e727",
+                 serving_source_sha256="ac6ff3138cffc839b9d0bb9285869ec139949bd057cf369c8b34f093065f7d36")
 QWEN4_ARCH = "Qwen4MoeForConditionalGeneration"
 BF16_LAUNCH = ("tessera::fused_window_dense", "native_fused_window_dense_bf16")
 QKVZ_UNITS = tuple("model.layers.1.linear_attn.in_proj_" + suffix for suffix in ("qkv", "z"))
@@ -103,6 +103,8 @@ class Case:
         for key in ("fixed_owners", "embedding"):
             if schedule_doc.get(key) is None:
                 schedule_doc.pop(key, None)
+        if schedule_doc.get("decode_always_a16") is False:
+            schedule_doc.pop("decode_always_a16", None)
         return dict(receipt=pin(self.root, "receipt", wire), expected_scope=wire["scope"],
                     schedule=pin(self.root, "menu", schedule_doc), workload=decode_workload(),
                     caps=WIDE, objective="decode_ms") | overrides
@@ -228,3 +230,43 @@ def historical_frontier_inputs(tmp_path):
                                 (0,), (0,), (0,)))
     wire["checkpoint_rows"] = [dict(phase=D, active_set=[BF], price=price(0))]
     return one_block(tmp_path, wire, menu[0], blocks=(tuple(menu),)).inputs(goal="frontier")
+
+
+def mcw1_unit(N, D, kind, k_hot, k_cold=None, split_row=0, carried_rows=()):
+    """A valid MCW1 v1.4 unit in the Tessera D12 layout: FP16 scales of 1.0, zero labels and, in each carried row,
+    one carry with root code 0 in tile 0. A carried tile holds ceil(nb/32) mask words and one code, padded to 4 bytes."""
+    import struct
+
+    k_cold = k_hot if k_cold is None else k_cold
+
+    def align(n):
+        return -(-n // 256) * 256
+
+    def stride(k):
+        return 4 * -(-(D * k) // 64)
+    ntile, carried = -(-(D // 8) // 256), set(carried_rows)
+    segment = struct.pack("<I", 1) + bytes(4 * -(-min(256, D // 8) // 32) - 4) + b"\0"
+    segment += bytes(-len(segment) % 4)
+    words = [0]
+    for row in range(N):
+        for tile in range(ntile):
+            words.append(words[-1] + (len(segment) // 4 if kind and tile == 0 and row in carried else 0))
+    carry = 4 * words[-1]
+    labels = split_row * stride(k_hot) + (N - split_row) * stride(k_cold) + 16
+    labels_offset = 256 + align(2 * N)
+    end = labels_offset + align(labels)
+    hdr_offset = hdr_bytes = blob_offset = blob_bytes = 0
+    if kind:
+        hdr_offset, hdr_bytes = end, 4 * (N * ntile + 1)
+        blob_offset, blob_bytes = hdr_offset + align(hdr_bytes), carry + 16
+        end = blob_offset + align(blob_bytes)
+    out = bytearray(end)
+    out[:256] = struct.pack("<4sHHIIIBBBBIIIBBHQ9QI", b"MCW1", 1, 4, 4 if split_row else 0, N, D,
+                            0 if split_row else k_hot, kind, 0, 0, ntile, stride(k_hot), split_row, k_hot, k_cold, 0,
+                            split_row * stride(k_hot), 256, 2 * N, labels_offset, labels, hdr_offset, hdr_bytes,
+                            blob_offset, blob_bytes, end, stride(k_cold)).ljust(256, b"\0")
+    out[256:256 + 2 * N] = struct.pack("<H", 0x3C00) * N
+    if kind:
+        out[hdr_offset:hdr_offset + hdr_bytes] = struct.pack(f"<{len(words)}I", *words)
+        out[blob_offset:blob_offset + carry] = segment * (carry // len(segment))
+    return bytes(out)

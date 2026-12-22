@@ -2,7 +2,7 @@ use crate::integer::{Values, Z, ZERO, minus, plus, zeros};
 use anyhow::{Result, ensure};
 use num::{BigUint, Integer, One, ToPrimitive, Zero};
 use serde::{Deserialize, Deserializer, Serialize, de};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub type Mask = BigUint;
 
@@ -51,7 +51,16 @@ macro_rules! named_objects {
         }
     )+};
 }
-named_objects!(Request, Limits, Caps, Placement, Raw, Edge, AssignmentTable);
+named_objects!(
+    Request,
+    Case,
+    Limits,
+    Caps,
+    Placement,
+    Raw,
+    Edge,
+    AssignmentTable
+);
 pub fn bits(mask: &Mask) -> impl Iterator<Item = usize> + '_ {
     mask.iter_u64_digits()
         .enumerate()
@@ -233,15 +242,26 @@ impl Placement {
     }
 }
 
+pub const BATCH: &str = "prismaquant.pact_solve.batch_request.v1";
+
+/// What one search asks of the shared plan.
+#[derive(Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
+pub struct Case {
+    pub goal: Goal,
+    pub limits: Limits,
+    pub caps: Caps,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub baseline: Option<Vec<usize>>,
+}
+
+/// The plan. A request.v1 or v2 carries one case inline; a batch request lists its cases.
 #[derive(Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct Request {
     pub schema: String,
-    #[serde(default, deserialize_with = "assignment_table")]
+    #[serde(default, deserialize_with = "present")]
     assignment_table: Option<AssignmentTable>,
-    pub goal: Goal,
-    pub limits: Limits,
-    pub caps: Caps,
     pub placement: Placement,
     pub blocks: Vec<Vec<Raw>>,
     edges: Vec<Edge>,
@@ -252,12 +272,26 @@ pub struct Request {
     weights: Vec<(Z, Z)>,
     checkpoints: Vec<(Vec<usize>, Values)>,
     pub tuple_extensions: Z,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub baseline: Option<Vec<usize>>,
+    #[serde(default, deserialize_with = "present")]
+    goal: Option<Goal>,
+    #[serde(default, deserialize_with = "present")]
+    limits: Option<Limits>,
+    #[serde(default, deserialize_with = "present")]
+    caps: Option<Caps>,
+    #[serde(default, deserialize_with = "present")]
+    baseline: Option<Option<Vec<usize>>>,
+    #[serde(default, deserialize_with = "positive")]
+    pub threads: Option<usize>,
+    #[serde(default, deserialize_with = "present")]
+    cases: Option<Vec<Case>>,
 }
 
-fn assignment_table<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AssignmentTable>, D::Error> {
-    Deserialize::deserialize(d).map(Some)
+// Distinguish an absent optional field from a present one, which must be valid.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+fn positive<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+    crate::integer::positive_size(d).map(Some)
 }
 
 impl Request {
@@ -271,10 +305,35 @@ impl Request {
         }
     }
 
+    /// Take the inline case of a request.v1 or v2, or the listed cases of a batch.
+    pub fn cases(&mut self) -> Result<Vec<Case>> {
+        let inline = (
+            self.goal.take(),
+            self.limits.take(),
+            self.caps.take(),
+            self.baseline.take(),
+        );
+        let batch = self.schema == BATCH;
+        Ok(match (inline, self.cases.take()) {
+            ((Some(goal), Some(limits), Some(caps), Some(baseline)), None)
+                if !batch && self.threads.is_none() =>
+            {
+                vec![Case {
+                    goal,
+                    limits,
+                    caps,
+                    baseline,
+                }]
+            }
+            ((None, None, None, None), Some(cases)) if batch && !cases.is_empty() => cases,
+            _ => anyhow::bail!("request fields differ from its schema"),
+        })
+    }
+
     pub fn validate(&self) -> Result<()> {
         match (&*self.schema, &self.assignment_table) {
-            ("prismaquant.pact_solve.request.v1", None) => (),
-            ("prismaquant.pact_solve.request.v2", Some(table)) => ensure!(
+            ("prismaquant.pact_solve.request.v1", None) | (BATCH, None) => (),
+            ("prismaquant.pact_solve.request.v2" | BATCH, Some(table)) => ensure!(
                 table.members.len() == self.blocks.len()
                     && table.formats.iter().all(|s| !s.is_empty())
                     && table.formats.windows(2).all(|w| w[0] < w[1]),
@@ -288,13 +347,7 @@ impl Request {
             r > 0 && p > 0 && self.fixed.len() == r + 1 && self.families.len() <= self.prices.len(),
             "invalid plan dimensions"
         );
-        ensure!(
-            self.limits.max_transitions > ZERO
-                && self.tuple_extensions >= ZERO
-                && self.limits.max_states > 0
-                && self.limits.max_dominance_checks > 0,
-            "invalid limits"
-        );
+        ensure!(self.tuple_extensions >= ZERO, "invalid limits");
         ensure!(
             self.weights.iter().all(|(n, d)| n > &ZERO && d > &ZERO),
             "invalid phase weights"
@@ -321,25 +374,12 @@ impl Request {
                 && valid_ids(&self.fixed_ids, self.prices.len()),
             "invalid first-use charges"
         );
-        for cap in [
-            &self.caps.resident,
-            &self.caps.placement,
-            &self.placement.non_step_peak,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            ensure!(
-                cap.len() == r && cap.iter().all(|v| v >= &ZERO),
-                "invalid rank boundary"
-            );
-        }
+        self.ranks(&self.placement.non_step_peak)?;
         ensure!(
             self.fixed
                 .iter()
                 .chain(&self.placement.fixed)
-                .all(|v| v >= &ZERO)
-                && self.caps.wire >= ZERO,
+                .all(|v| v >= &ZERO),
             "invalid fixed price or wire cap"
         );
         ensure!(
@@ -390,13 +430,6 @@ impl Request {
                 );
             }
         }
-        if let Some(b) = &self.baseline {
-            ensure!(
-                b.len() == self.blocks.len()
-                    && b.iter().zip(&self.blocks).all(|(k, m)| *k < m.len()),
-                "invalid baseline"
-            );
-        }
         for e in &self.edges {
             for end in [e.left, e.right] {
                 if let End::Block(i) = end {
@@ -408,6 +441,14 @@ impl Request {
                 ensure!(l + 1 == r, "non-adjacent edge");
             }
         }
+        Ok(())
+    }
+    fn ranks(&self, cap: &Option<Values>) -> Result<()> {
+        ensure!(
+            cap.iter()
+                .all(|c| c.len() == self.placement.fixed.len() && c.iter().all(|v| v >= &ZERO)),
+            "invalid rank boundary"
+        );
         Ok(())
     }
     fn weighted(&self, v: &[Z]) -> Z {
@@ -427,15 +468,34 @@ impl Request {
     }
 }
 
+impl Case {
+    pub fn validate(&self, req: &Request) -> Result<()> {
+        ensure!(self.limits.max_transitions > ZERO, "invalid limits");
+        req.ranks(&self.caps.resident)?;
+        req.ranks(&self.caps.placement)?;
+        ensure!(self.caps.wire >= ZERO, "invalid fixed price or wire cap");
+        if let Some(b) = &self.baseline {
+            ensure!(
+                b.len() == req.blocks.len() && b.iter().zip(&req.blocks).all(|(k, m)| *k < m.len()),
+                "invalid baseline"
+            );
+        }
+        Ok(())
+    }
+}
+
 pub struct OptionRow {
     pub sums: Values,
     pub peaks: Values,
+    // Every first-use identity of the option, and the ones other blocks also use.
+    ids: Mask,
     pub needs: Mask,
     pub exit: usize,
     pub code: BigUint,
 }
 pub struct Fold<'a> {
     pub req: &'a Request,
+    pub case: &'a Case,
     pub menus: Vec<Vec<OptionRow>>,
     pub offset: Values,
     pub seed: Values,
@@ -449,6 +509,8 @@ pub struct Fold<'a> {
     pub checkpoint_ceiling: Z,
     run_radices: Vec<(usize, usize)>,
     block_lookup: Vec<BTreeMap<Vec<usize>, usize>>,
+    // Per edge: (left, right) lane to signed ticks times multiplicity.
+    edge_prices: Vec<HashMap<(usize, usize), Z>>,
 }
 fn extrema<'a>(rows: impl Iterator<Item = &'a Values>, mut f: impl FnMut(&Z, &Z) -> Z) -> Values {
     rows.fold(None, |row: Option<Values>, v| {
@@ -525,7 +587,7 @@ fn reserve_fold_table(
 }
 
 impl<'a> Fold<'a> {
-    pub fn new(req: &'a Request, budget: &mut Budget) -> Result<Self> {
+    pub fn new(req: &'a Request, case: &'a Case, budget: &mut Budget) -> Result<Self> {
         let n = req.blocks.len();
         let p = req.weights.len();
         let ranks = req.placement.fixed.len();
@@ -665,7 +727,8 @@ impl<'a> Fold<'a> {
                 m.push(OptionRow {
                     sums,
                     peaks: o.peaks.clone(),
-                    needs: ids & &shared,
+                    needs: &ids & &shared,
+                    ids,
                     exit: 0,
                     code,
                 });
@@ -766,11 +829,22 @@ impl<'a> Fold<'a> {
             edge_ceiling.push(work.iter().flatten().max().unwrap().clone());
             edge_work.push(work);
         }
+        let edge_prices = req
+            .edges
+            .iter()
+            .map(|e| {
+                e.ticks
+                    .iter()
+                    .map(|(l, r, t)| ((*l, *r), t * &e.multiplicity))
+                    .collect()
+            })
+            .collect();
         let mut seed = plus(&req.fixed, &req.charge(&fixed));
         seed.insert(0, ZERO);
         seed.insert(2, ZERO);
         Ok(Self {
             req,
+            case,
             menus,
             offset,
             seed,
@@ -783,6 +857,7 @@ impl<'a> Fold<'a> {
             checkpoint_ceiling,
             run_radices,
             block_lookup,
+            edge_prices,
         })
     }
     pub fn first_use(&self, ids: &Mask) -> Values {
@@ -819,7 +894,7 @@ impl<'a> Fold<'a> {
         v
     }
     pub fn gaps(&self, v: &[Z]) -> Values {
-        let caps = &self.req.caps;
+        let caps = &self.case.caps;
         let mut gaps = Values::from_iter([&v[1] - &caps.wire, &v[2] - &caps.latency]);
         for r in 0..self.req.placement.fixed.len() {
             let a = caps.resident.as_ref().map(|c| &v[3 + r] - &c[r]);
@@ -848,9 +923,9 @@ impl<'a> Fold<'a> {
         let mut sums = zeros(3 + p.placement.fixed.len());
         let mut phases = zeros(p.weights.len());
         let mut peaks = zeros(2 * p.placement.fixed.len());
-        for (menu, &i) in p.blocks.iter().zip(chosen) {
+        for ((menu, folded), &i) in p.blocks.iter().zip(&self.menus).zip(chosen) {
             let o = &menu[i];
-            ids |= mask(&o.needs);
+            ids |= &folded[i].ids;
             sums[0] = &sums[0] + &o.amounts[0];
             sums[1] = &sums[1] + &o.amounts[1];
             for (v, z) in sums[3..].iter_mut().zip(&o.amounts[2..]) {
@@ -863,7 +938,7 @@ impl<'a> Fold<'a> {
             }
             phases = plus(&phases, &o.phases);
         }
-        for e in &p.edges {
+        for (e, prices) in p.edges.iter().zip(&self.edge_prices) {
             let left = match e.left {
                 End::Block(l) => p.blocks[l][chosen[l]].exit[e.phase],
                 End::Stock(s) => s,
@@ -872,12 +947,7 @@ impl<'a> Fold<'a> {
                 End::Block(r) => p.blocks[r][chosen[r]].entry[e.phase],
                 End::Stock(s) => s,
             };
-            let (_, _, t) = e
-                .ticks
-                .iter()
-                .find(|(l, r, _)| (*l, *r) == (left, right))
-                .unwrap();
-            phases[e.phase] = &phases[e.phase] + &(t * &e.multiplicity);
+            phases[e.phase] = &phases[e.phase] + &prices[&(left, right)];
         }
         phases = plus(&phases, &self.checkpoints[&(&ids & &self.families)]);
         sums[2] = p.weighted(&phases);
@@ -936,10 +1006,8 @@ mod tests {
         }
     }
 
-    fn make_request(blocks: Vec<Vec<Raw>>, fixed_resident: i128) -> Request {
-        Request {
-            schema: "prismaquant.pact_solve.request.v1".into(),
-            assignment_table: None,
+    fn make_case() -> Case {
+        Case {
             goal: Goal::Optimum,
             limits: Limits {
                 max_states: 100_000,
@@ -953,6 +1021,20 @@ mod tests {
                 resident: None,
                 placement: None,
             },
+            baseline: None,
+        }
+    }
+
+    fn make_request(blocks: Vec<Vec<Raw>>, fixed_resident: i128) -> Request {
+        Request {
+            schema: "prismaquant.pact_solve.request.v1".into(),
+            assignment_table: None,
+            goal: None,
+            limits: None,
+            caps: None,
+            baseline: None,
+            threads: None,
+            cases: None,
             placement: Placement {
                 fixed: zeros(1),
                 charge_activation: true,
@@ -967,7 +1049,6 @@ mod tests {
             weights: vec![(Z::Small(1), Z::Small(1))],
             checkpoints: vec![(vec![], zeros(1))],
             tuple_extensions: ZERO,
-            baseline: None,
         }
     }
 
@@ -1012,9 +1093,10 @@ mod tests {
             ("j".into(), "C1".into()),
         ])];
         let req = make_request(vec![block0, block1, block2], 0);
+        let case = make_case();
         req.validate().unwrap();
-        let mut budget = Budget::new(&req.limits, ZERO);
-        let fold = Fold::new(&req, &mut budget).unwrap();
+        let mut budget = Budget::new(&case.limits, ZERO);
+        let fold = Fold::new(&req, &case, &mut budget).unwrap();
 
         // Non-constant runs: (a,b) in b0, (e) in b0, (f,g) in b1.
         // Constant runs (c,d), (h), (i,j) contribute 0 bits.
@@ -1100,9 +1182,10 @@ mod tests {
                 .sum::<usize>(),
             30_840
         );
+        let case = make_case();
         req.validate().unwrap();
-        let mut budget = Budget::new(&req.limits, ZERO);
-        let fold = Fold::new(&req, &mut budget).unwrap();
+        let mut budget = Budget::new(&case.limits, ZERO);
+        let fold = Fold::new(&req, &case, &mut budget).unwrap();
 
         assert_eq!(fold.run_radices.len(), 80);
         let chosen: Vec<usize> = (0..80).map(|i| i % formats.len()).collect();

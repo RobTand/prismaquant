@@ -59,10 +59,9 @@ platform wheel each for Linux x86_64 and Linux aarch64. The pure
   written.
 - **Hosts without a platform wheel.** macOS, Windows, musl Linux, other CPU
   architectures and an older glibc get the sdist. That install has no engine.
-  The three bridges that have a Python implementation (`allocator_core_rs`,
-  `catalog_rs` and `io_rs.library`) then use it. Each other bridge needs its
-  engine and refuses with the name of its variable. These hosts are not
-  supported.
+  Supported installations require all 13 Rust engines used by Python.
+  `locate_engine` refuses a missing engine and names the required variable.
+  An sdist install without built, pinned engines is unsupported.
 - **Size.** The 14 x86_64 engines of the fleet build (`31e4e516b`, and
   `pq-io-rs-5490b42a9ae0` for `pq-io-rs`) are 15.3 MB before compression,
   which is far below the PyPI file limit.

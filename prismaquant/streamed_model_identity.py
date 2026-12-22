@@ -483,7 +483,7 @@ def build_source_checkpoint_identity(
 
 SOURCE_MODEL_BINDING_SCHEMA = "prismaquant.source_model_binding.v1"
 NATIVE_SOURCE_MODEL_BINDING_SCHEMA = "prismaquant.source_model_binding.v2"
-NATIVE_FP8_SOURCE_DECODE = "prismaquant.native_fp8_source_decode.v1"
+NATIVE_FP8_SOURCE_DECODE = "prismaquant.native_fp8_source_decode.v2"
 _SOURCE_MODEL_DTYPES = frozenset({
     "torch.bfloat16", "torch.float16", "torch.float32",
 })
@@ -504,15 +504,11 @@ def resolve_source_checkpoint_path(
 
 
 def source_model_decode_contract(original_checkpoint_root: str | Path) -> str | None:
-    """Classify actual text weight headers using the source decoder's facts.
+    """Bind text weights to the same scaled decoder that installs them.
 
-    Ordinary floating-point checkpoints retain their v1 binding, including a
-    BF16 checkpoint with stale FP8 config. Actual mapped float8 weights must
-    have the declared block grid and every scale sibling; they cannot fall
-    through to an HF load because their quantization metadata is incomplete.
-    No tensor payload is read here.
+    Plain checkpoints keep their v1 binding even with a stale quantization config.
     """
-    from .source_read_plan import live_weight_map
+    from .source_read_plan import _PACKED_BYTE_DTYPES, live_weight_map, scaled_source_descriptor
 
     root = Path(original_checkpoint_root)
     raw, _ = _local_checkpoint_shards(root, loads=checkpoint_index_json)
@@ -526,15 +522,15 @@ def source_model_decode_contract(original_checkpoint_root: str | Path) -> str | 
             raise ValueError(f"source header {shard} is missing tensor {name!r}")
         return value
 
-    if not any(str(row(root / shard, name).get("dtype", "")).startswith("F8_")
-               for name, shard in raw.items()):
+    def scaled_weight(key):
+        dtype = row(raw[key], key).get("dtype", "")
+        return dtype.startswith("F8_") or (dtype in _PACKED_BYTE_DTYPES and key.rpartition(".")[2] == "weight")
+
+    if not any(map(scaled_weight, raw)):
         return None
 
-    # Keep heavy model/profile imports out of the ordinary v1 metadata path.
-    from .layer_streaming import (
-        _build_fp8_scale_inv_map, _check_fp8_scale_grid,
-        _declared_weight_block_size, construction_multimodal,
-    )
+    from .layer_streaming import _build_fp8_scale_inv_map, construction_multimodal
+    from .ngram_source import table_patterns, table_tensors
     from .model_profiles import detect_profile
     from .staged_whole_file import read_source_metadata_text
 
@@ -543,36 +539,30 @@ def source_model_decode_contract(original_checkpoint_root: str | Path) -> str | 
     profile = detect_profile(str(root), config=config)
     profile._declare_checkpoint_index({"weight_map": raw})
     multimodal = construction_multimodal(profile, False)
-    live_shards, live_names = live_weight_map(
+    _, live_names = live_weight_map(
         raw, str(root),
         lambda name: profile.checkpoint_to_live_name(name, multimodal=multimodal),
     )
-    native = {
-        name: row(live_shards[name], checkpoint_name)
-        for name, checkpoint_name in live_names.items()
-        if (profile.checkpoint_to_live_name(checkpoint_name, multimodal=False) is not None
-            and str(row(live_shards[name], checkpoint_name).get("dtype", "")).startswith("F8_"))
-    }
+    patterns = table_patterns(None, config, profile)
+    tables = table_tensors(raw, patterns, required=False) if patterns is not None else ()
+    native = {name: key for name, key in live_names.items()
+              if key not in tables and scaled_weight(key)
+              and profile.checkpoint_to_live_name(key, multimodal=False) is not None}
     if not native:
         return None
-    block = _declared_weight_block_size(str(root), config=config)
     scales = _build_fp8_scale_inv_map(
         str(root), multimodal=multimodal, raw_weight_map=raw,
-        profile=profile, config=config,
+        profile=profile, config=config, active_weights=native,
     )
-    for name, weight in native.items():
-        if name not in scales or name in scales.mxfp4_names:
-            raise ValueError(
-                f"native FP8 source weight {name!r} has no supported block-scale "
-                "pair; rebuild from a supported block-scaled FP8 checkpoint"
-            )
-        shape = tuple(weight.get("shape", ()))
-        if len(shape) != 2:
-            raise ValueError(f"native FP8 source weight {name!r} is not a matrix: {shape}")
-        scale_shard, scale_name = scales[name]
-        _check_fp8_scale_grid(
-            name, shape, tuple(row(scale_shard, scale_name).get("shape", ())), block,
-        )
+    planes = {key for _, key in scales.values()}
+    for name, key in native.items():
+        if key in planes:
+            continue
+        if name not in scales:
+            raise ValueError(f"native FP8 or packed source weight {name!r} has no supported block-scale pair")
+        shard, scale = scales[name]
+        scaled_source_descriptor(key, row(raw[key], key), scale, row(shard, scale), config,
+                                 mxfp4=name in scales.mxfp4_names)
     return NATIVE_FP8_SOURCE_DECODE
 
 

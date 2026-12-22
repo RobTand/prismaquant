@@ -175,3 +175,11 @@ The exporter digest moves for destination/name validation (`e4f8cb92f`) and the 
 The producer and serving pin is Tessera 1.89.0 at `d5fab08085aa2551cfaa8a69d392cc5c262f7fb9`.
 The contract SHA-256 is `5884ee14d92bb99e795b2795fa428df68aa50be722a9f69efba2c80d727565f7`.
 `export.py`, `wire_recipes.py` and `grammar.py` match `8c6fa26cd7fe`. The 14 GLM rows and their October estimates stay the same.
+
+## Contract v89 v91 staging RC pin update, 2026-12-16
+
+The producer and serving pin is the Tessera 1.89.0 v91 staging RC at `fd7b0af2d198846d243c71414a763b6dd2ebd17e`.
+The contract SHA-256 is `30ffb63da2cd8daaf5a7c3484c09723061a8ffdea28c8be2d3fbaeb87707acef`.
+The exporter, wire recipes and grammar bytes change. The grammar adds only window-source names and validators.
+The recipes and the exporter add an E4M3 MX wire only for an explicit `scale_group_k` or explicit `scale_plane=MX` with a valid `group`.
+The 8 new Qwen4 cells leave the 14 GLM rows and their October estimates unchanged.

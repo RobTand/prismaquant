@@ -152,8 +152,8 @@ def test_a_lane_must_declare_its_architecture_roster():
 
 
 @pytest.mark.parametrize("lane", LANE_IDS)
-def test_every_lane_spec_carries_a_non_empty_roster(lane):
-    assert lane_spec_for_container(lane).wired_architectures
+def test_only_the_format_only_lane_has_no_export_roster(lane):
+    assert bool(lane_spec_for_container(lane).wired_architectures) == (lane != "pqx")
 
 
 def test_a_producer_tool_without_a_stability_promise_must_name_an_issue():

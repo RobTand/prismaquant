@@ -15,7 +15,7 @@ from typing import Callable, Mapping, Sequence
 
 import torch
 
-from .format_grids import FP4_E2M1_MAX, FP8_E4M3_MAX, _E2M1_POSITIVE, _mx_rounded_amax_power2
+from .format_grids import FP4_E2M1_MAX, FP8_E4M3_MAX, _E2M1_POSITIVE, _mx_rounded_amax_power2, rtn_pick_high
 from .native_render_policies import (
     NVFP4_SCALE_RULE_ENV, NVFP4_SCALE_RULE_FOUR_OVER_SIX_MSE, NVFP4_SCALE_RULE_JOINT_MSE,
     NVFP4_SCALE_RULE_STATIC_6, UNCALIBRATED_INPUT_GLOBAL_SCALE, input_global_scale_from_max_abs,
@@ -488,7 +488,7 @@ def _optimize_nvfp4_joint_global_real(
     return candidates[best].reshape(()).clamp_min(1e-12)
 
 
-def _round_to_codebook(values_in_grid: torch.Tensor) -> torch.Tensor:
+def _round_to_codebook(values_in_grid: torch.Tensor, *, tie_rule="lower_magnitude") -> torch.Tensor:
     """Round per-element values (already scaled into the [-6, +6]
     NVFP4 grid) to the nearest codebook entry, using bucketize on the
     sorted absolute codebook. O(N log K) instead of O(N · K).
@@ -503,9 +503,10 @@ def _round_to_codebook(values_in_grid: torch.Tensor) -> torch.Tensor:
     idx_hi = idx.clamp_max(cb.numel() - 1)
     lo_v = cb[idx_lo]
     hi_v = cb[idx_hi]
-    pick_hi = (hi_v - abs_x).abs() < (abs_x - lo_v).abs()
+    negative = torch.signbit(values_in_grid)
+    pick_hi = rtn_pick_high(abs_x, lo_v, hi_v, idx_hi, tie_rule=tie_rule, negative=negative)
     abs_idx = torch.where(pick_hi, idx_hi, idx_lo).long()
-    sign_bit = torch.signbit(values_in_grid).to(torch.long) << 3
+    sign_bit = negative.to(torch.long) << 3
     return abs_idx + sign_bit                # [..., shape]; values 0-15
 
 
@@ -1460,10 +1461,10 @@ def scale_sweep_nvfp4(
     is not useful. Callers who want the gate to work should pass the
     original weight explicitly.
 
-    Closed-form analog of AutoRound's SGD on per-weight V offsets:
-    AutoRound searches a continuous relaxation; we enumerate the
-    discrete scale dimension directly. Per-weight rounding at each
-    scale is RTN (optimal conditional on the scale).
+    Closed form: the search enumerates the discrete scale dimension
+    directly, without gradient steps. Per-weight rounding at each
+    scale is RTN (optimal conditional on the scale). The gate then
+    keeps or refuses the result.
 
     Output is a dequantized tensor on valid NVFP4 grid points under the
     new per-group scales. The downstream packer re-derives fp8_scale
@@ -2926,8 +2927,8 @@ def quantize_2d(
         # Step 3: closed-form per-group scale sweep. Joint (scale,
         # rounding-set) search on the NVFP4 codebook, activation-
         # weighted MSE against the ORIGINAL pre-pass weight, with an
-        # improve-or-keep gate against the current w_work. Recovers
-        # most of AutoRound's benefit without its 200-iter SGD.
+        # improve-or-keep gate against the current w_work. No
+        # iterative rounding search is necessary.
         if scale_sweep_enabled:
             acts_work = _acts_for_error_passes()
             if acts_work is not None:

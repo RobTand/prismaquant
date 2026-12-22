@@ -18,6 +18,12 @@ class HostEnvelope:
     speed: float = 1.0
     startup_s: float = 0.0
 
+    def relative_speed(self, overrides=None):
+        speed = self.speed if overrides is None else overrides.get(self.name, self.speed)
+        if type(speed) not in (float, int) or not isfinite(speed) or speed <= 0:
+            raise ValueError(f"invalid speed for {self.name}")
+        return speed
+
     def admits(self, device: int, boundary: int) -> bool:
         # hardware_tiers.planes places a whole plane on one tier.
         if self.uma:
@@ -57,7 +63,7 @@ def plan_shards(
     boundary_slot_bytes: int, prelude_bytes: int = 160 * 1024 * 1024,
     write_behind_bytes: int = 0, beside_bytes: int = 0, head_peak_bytes: int = 0,
     allocator_margin_bytes: int = 0, head: LayerCostProfile | None = None,
-    score_layers: Sequence[int] | None = None, fixed_layers: Sequence[int] = (),
+    score_layers: Sequence[int] | None = None, fixed_layers: Sequence[int] = (), max_span_layers: int | None = None,
 ) -> ShardPlan:
     """Use one shard per available host when possible. Minimize the longest host time.
 
@@ -69,6 +75,8 @@ def plan_shards(
     """
     if not layers or not hosts:
         raise ValueError("Stage 1 needs layers and hosts")
+    if max_span_layers is not None and (type(max_span_layers) is not int or max_span_layers < 1):
+        raise ValueError("invalid Stage 1 max_span_layers")
     profiles = layers if head is None else (*layers, head)
     if score_layers is None:
         score_layers = [i for i in range(len(profiles)) if i not in fixed_layers]
@@ -83,11 +91,11 @@ def plan_shards(
              boundary_slot_bytes, *(layer.score_workspace_bytes for layer in profiles)]
     times = [t for layer in profiles for t in (layer.forward_s, layer.reverse_s, layer.score_s)]
     for host in hosts:
-        if (not isinstance(host.name, str) or not host.name.strip() or type(host.uma) is not bool
-                or type(host.speed) not in (float, int) or not isfinite(host.speed) or host.speed <= 0):
+        if not isinstance(host.name, str) or not host.name.strip() or type(host.uma) is not bool:
             raise ValueError("invalid Stage 1 host")
         sizes.extend((host.device_bytes, host.host_bytes))
         times.append(host.startup_s)
+    speeds = [host.relative_speed() for host in hosts]
     if len({host.name for host in hosts}) != len(hosts):
         raise ValueError("duplicate Stage 1 host")
     if any(type(b) is not int or b < 0 for b in sizes) or not boundary_slot_bytes:
@@ -108,6 +116,8 @@ def plan_shards(
         slots = boundary = device = decode = 0
         work = 0.
         for pos in positions[first:]:
+            if max_span_layers is not None and pos - positions[first] >= max_span_layers:
+                break
             layer = profiles[pos]
             if pos in fixed:
                 decode = max(decode, resident + layer.score_workspace_bytes)
@@ -148,7 +158,7 @@ def plan_shards(
                 if loads[i] is None or state in equivalent:
                     continue
                 equivalent.add(state)
-                cost = h.startup_s + work / h.speed
+                cost = h.startup_s + work / speeds[i]
                 total = loads[i] + cost
                 if not isfinite(total):
                     raise ValueError("Stage 1 time overflow")

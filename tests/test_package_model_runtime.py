@@ -94,7 +94,7 @@ def _hf_loader_runtime_gaps(source):
         name = ast.unparse(call.func)
         if not name.endswith(('.from_pretrained', '.from_config', '._from_config')):
             continue
-        if any(word in name for word in ('Tokenizer', 'Processor', 'Embedding')):
+        if any(word in name for word in ('Tokenizer', 'Processor', 'Embedding')) or name == 'exllamav3.Model.from_config':
             continue
         owners = scopes(call) or [tree]
         initialized = any(
@@ -113,7 +113,8 @@ def _hf_loader_runtime_gaps(source):
     ("def main():\n    def unused():\n        initialize_model_runtime()\n    def load():\n        Model.from_pretrained()\n    load()\n", ['5:Model.from_pretrained']),
     ("def load():\n    Model.from_pretrained()\n    initialize_model_runtime()\n", ['2:Model.from_pretrained']),
     ("def load():\n    Model.from_config()\n", ['2:Model.from_config']),
-], ids=['local', 'enclosing', 'unrelated-helper', 'too-late', 'missing'])
+    ("def load():\n    exllamav3.Model.from_config()\n", []),
+], ids=['local', 'enclosing', 'unrelated-helper', 'too-late', 'missing', 'exllamav3'])
 def test_hf_loader_runtime_gap_scope(source, expected):
     assert _hf_loader_runtime_gaps(source) == expected
 

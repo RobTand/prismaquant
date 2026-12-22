@@ -4585,7 +4585,7 @@ def _export(argv, resources):
     ap.add_argument("--scale-sweep", dest="scale_sweep", default=None,
                     action=argparse.BooleanOptionalAction,
                     help="Per-group 1-D scale sweep with RTN rounding on "
-                         "NVFP4 — closed-form analog of AutoRound's SGD. "
+                         "NVFP4, in closed form without gradient steps. "
                          "Auto-on when --activation-cache-dir is supplied. "
                          "Measured best-in-bake-off when composed after "
                          "GPTQ: geomean out_mse ratio = 0.33 vs GPTQ-only "

@@ -869,18 +869,17 @@ def test_a_pinned_proof_checks_bytes_read_from_the_shard(monkeypatch, tmp_path):
     proof, digest = _write_proof(state['source'], tmp_path / 'source-identity.json')
     state['hashed'].clear()
     selected_info = selected.stat()
-    read = os.preadv
+    from prismaquant import io_rs
+    read = io_rs.read_hash_into_buffer
 
-    def corrupt_read(fd, buffers, offset):
-        count = read(fd, buffers, offset)
-        if count and os.path.samestat(os.fstat(fd), selected_info):
-            buffers[0][0] ^= 1
-        return count
+    def corrupt_read(fd, offset, buffer, eof):
+        digest = read(fd, offset, buffer, eof)
+        if digest and buffer and os.path.samestat(os.fstat(fd), selected_info):
+            buffer[0] ^= 1
+            return hashlib.sha256(buffer).hexdigest()
+        return digest
 
-    monkeypatch.setattr(os, 'preadv', corrupt_read)
-    # The corruption enters at os.preadv, so this read takes the Python pass and not the pq-io-rs single pass.
-    from prismaquant import mapped_weights
-    monkeypatch.setattr(mapped_weights, 'io_rs', SimpleNamespace(library=lambda: None))
+    monkeypatch.setattr(io_rs, 'read_hash_into_buffer', corrupt_read)
     with pytest.raises(RuntimeError, match='content changed during consumption'):
         campaign.main(_proof_argv(argv, proof, digest))
     assert state['hashed'] == []

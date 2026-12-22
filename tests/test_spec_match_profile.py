@@ -51,7 +51,7 @@ EXPECTED_ORDER = [
     "Qwen4ExpProfile",
     "Glm5NextProfile",
 ]
-SPEC_ONLY = ["deepseek_v3", "kimi_k2"]
+SPEC_ONLY = ["deepseek_v41", "deepseek_v3", "kimi_k2"]
 
 # Every (model_type, architectures) pair the registered profiles must agree
 # about. Drawn from the domains the Python `matches()` bodies actually test:
@@ -72,6 +72,7 @@ CONFIGS: list[tuple[str, list[str]]] = [
     ("", ["Qwen3.6MoeForCausalLM"]),
     # Qwen3.5 / 3.6 dense — including the case the drifted spec got wrong
     ("qwen3_5", ["Qwen3_5ForConditionalGeneration"]),
+    ("qwen3_5_text", []),
     ("qwen3_6", ["Qwen3_6ForCausalLM"]),
     ("qwen3_6", ["Qwen3_6MoeForCausalLM"]),
     ("qwen3_5", ["Qwen3_5MoeForCausalLM"]),
@@ -87,6 +88,11 @@ CONFIGS: list[tuple[str, list[str]]] = [
     ("minimax-m2", ["MiniMax-M2ForCausalLM"]),
     ("deepseek_v4", ["DeepseekV4ForCausalLM"]),
     ("deepseek-v4", ["DeepSeek-V4ForCausalLM"]),
+    ("deepseek_v41", ["DeepseekV41ForCausalLM"]),
+    ("deepseek_v41_text", []),
+    ("deepseek_v4", ["DeepSeek-V4.1-Flash"]),
+    ("deepseek_v41_text", ["DeepseekV4ForCausalLM"]),
+    ("", ["DeepseekV41ForCausalLM"]),
     ("deepseek_v3", ["DeepseekV3ForCausalLM"]),
     ("kimi_k2", ["DeepseekV3ForCausalLM"]),
     ("", ["DeepseekV3ForCausalLM"]),
@@ -207,8 +213,10 @@ def test_priority_order_equals_registered_order():
     assert by_priority == list(range(len(PROFILE_CLASSES))), (
         "priority order diverges from _REGISTERED order: "
         f"{[(c.__name__, c.priority) for c in PROFILE_CLASSES]}")
+    split = EXPECTED_ORDER.index("DeepseekV4Profile")
     assert [c.__name__ if isinstance(c, type) else c.name
-            for c in _registry.detection_order()] == EXPECTED_ORDER + SPEC_ONLY
+            for c in _registry.detection_order()] == (
+                EXPECTED_ORDER[:split] + ["deepseek_v41"] + EXPECTED_ORDER[split:] + ["deepseek_v3", "kimi_k2"])
 
 
 def test_every_profile_declares_its_own_priority():
@@ -335,7 +343,7 @@ def test_qwen4_routed_scope_and_walk(model_type, family):
     assert rules[family + "TextTopKRouter"] == "pin"
 
 
-@pytest.mark.parametrize("scope", [{"dense_layer_end": -1}, {"hidden_streams": 0}])
+@pytest.mark.parametrize("scope", [{"dense_layer_end": -1}, {"hidden_streams": 0}, {"supports_layer_replay": 1}])
 def test_invalid_pact_dimensions(scope):
     with pytest.raises(ValueError, match=next(iter(scope))):
         PactScopeSpec.from_dict(scope)

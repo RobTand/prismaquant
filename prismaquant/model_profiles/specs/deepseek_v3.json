@@ -3,7 +3,7 @@
   "id": "deepseek_v3",
   "priority": 220,
   "match": {"model_type": ["deepseek_v3"]},
-  "pact": {"dense_layer_end": 3, "band_width": 6, "hidden_streams": 1, "tp_splits": {"down_proj": 2}},
+  "pact": {"supports_layer_replay": true, "dense_layer_end": 3, "band_width": 6, "hidden_streams": 1, "tp_splits": {"down_proj": 2}},
   "shard_regexes": {"body_layer_prefix": "model.layers", "mtp_source_prefix": "model.layers.61."},
   "passthrough_prefixes": ["model.layers.61."],
   "pinned_names": ["mlp.gate", "mlp.gate.e_score_correction_bias"],

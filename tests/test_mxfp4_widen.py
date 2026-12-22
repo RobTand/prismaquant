@@ -283,3 +283,15 @@ def test_mxfp8_wire_id_is_the_one_the_consumer_routes():
     from prismaquant.source_format_contracts import REQUANT_WIRE_FORMAT_IDS
 
     assert REQUANT_WIRE_FORMAT_IDS["MXFP8_UE8M0_G32"] == "mxfp8_e4m3_e8m0_g32"
+
+
+def test_integer_round_trip_preserves_both_zero_codes_and_all_pairs():
+    from prismaquant.mxfp4_widen import repack_mxfp4_nibbles, unpack_mxfp4_nibbles
+
+    raw = torch.arange(256, dtype=torch.uint8).reshape(16, 16)
+    for packed in (raw, raw.view(torch.int8)):
+        codes = unpack_mxfp4_nibbles(packed)
+        assert codes[0, 16:18].tolist() == [8, 0] and codes[8, :2].tolist() == [0, 8]
+        assert torch.equal(repack_mxfp4_nibbles(codes), raw)
+    with pytest.raises(ValueError, match="four-bit"):
+        repack_mxfp4_nibbles(torch.tensor([0, 16], dtype=torch.uint8))

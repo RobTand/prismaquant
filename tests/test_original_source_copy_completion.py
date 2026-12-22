@@ -24,8 +24,8 @@ class _ArithmeticCudaSpyTensor(FakeCudaTensor):
             dtype = args[0]
         return _ArithmeticCudaSpyTensor(self.value.to(dtype=dtype or self.value.dtype))
 
-    def __mul__(self, other):
-        return self.value * (other.value if isinstance(other, FakeCudaTensor) else other)
+    def __getitem__(self, key):
+        return self.value[key]
 
 
 @pytest.fixture

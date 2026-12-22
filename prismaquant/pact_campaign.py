@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 from .pact_campaign_io import (
-    RESOURCE_EXIT, SPARK_STAGES, campaign_case_inputs, campaign_label, campaign_json, campaign_solve_json, pin, pinned_bytes, read_pin, require,
+    RESOURCE_EXIT, SPARK_STAGES, campaign_case_inputs, campaign_label, campaign_json, campaign_solve_json, pin, pinned_bytes, require,
     require_spark_host, resource_refusal, runtime_command, write,
 )
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
@@ -20,7 +20,7 @@ from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 _LAZY_STAGE_EXPORTS = frozenset((
     "select", "export_plan", "build_campaign_plan", "arm_view", "body_source",
     "compare_variant_frontiers", "report_campaign",
-    "replay_pareto_v2", "solve_and_publish_v2", "replay_proposal_bytes",
+    "replay_pareto_v2", "solve_and_publish_v2", "solve_and_publish_batch_v2", "replay_proposal_bytes",
 ))
 
 
@@ -54,6 +54,9 @@ def _stage_attr(name: str):
     if name == "solve_and_publish_v2":
         from .pact_v2_binder import solve_and_publish_v2
         return solve_and_publish_v2
+    if name == "solve_and_publish_batch_v2":
+        from .pact_v2_binder import solve_and_publish_batch_v2
+        return solve_and_publish_batch_v2
     if name == "replay_proposal_bytes":
         from .pact_v2_cli import replay_proposal_bytes
         return replay_proposal_bytes
@@ -67,13 +70,16 @@ def __getattr__(name: str):
 
 
 def solve_case(name, *, root, inputs):
+    return _publish_case(name, _stage_attr("solve_and_publish_v2")(**inputs), root=root, inputs=inputs)
+
+
+def _publish_case(name, doc, *, root, inputs):
     name = campaign_label(name)
-    doc = _stage_attr("solve_and_publish_v2")(**inputs)
     if not doc["complete"]:
         raise ValueError(f"{name}: {doc['status']} {doc['first_refusal']}")
     raw = codec.encoded(doc)
     frontier = write(root, Path(name) / "frontier.json", raw)
-    if doc.get("independent_python_verified") is not True:  # A native solve already replayed these exact bytes.
+    if doc.get("independent_python_verified") is not True:  # Python already checked the native solve of these bytes.
         _stage_attr("replay_pareto_v2")(doc, raw, frontier["sha256"], point_id=None, **inputs)
     points = {}
     for point in doc["points"]:
@@ -88,14 +94,20 @@ def solve_case(name, *, root, inputs):
 
 
 def solve_campaign(spec, base, output, *, schedule_base=None):
+    """Solve every case on one verified snapshot of the receipt and schedule, in one engine run per plan."""
+    from .pact_v2_binder import ReplayBindingCache
+
     receipt = pin(base, spec["receipt"])
-    scope = read_pin(base, spec["scope"])
+    scope = pin(base, spec["scope"])
     cases = spec["cases"]
     require(cases, "specify solve cases")
     schedule = pin(schedule_base or base, spec["schedule"])
-    results = dict(solve_case(name, root=output,
-                   inputs=campaign_case_inputs(spec, case, receipt=receipt, schedule=schedule, scope=scope))
-                   for name, case in cases.items())
+    cache = ReplayBindingCache(receipt, schedule, scope)
+    inputs = [campaign_case_inputs(spec, case, receipt=receipt, schedule=schedule, scope=scope, replay_cache=cache)
+              for case in cases.values()]
+    docs = _stage_attr("solve_and_publish_batch_v2")(inputs)
+    results = dict(_publish_case(name, doc, root=output, inputs=case)
+                   for name, doc, case in zip(cases, docs, inputs, strict=True))
     _write_frontier_summary(output, spec, results)
 
 
@@ -337,7 +349,8 @@ def _cached_producer_tree(spec):
     return None if commit is None else Path(pinned_cached_producer_mount(Path(__file__).resolve().parents[1], commit)["source"])
 
 
-def main(argv=None):
+def main(argv=None, *, stage1=None):
+    """``stage1`` replaces Stage 1 (``pact_stage1b_run`` passes the folding Stage 1)."""
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] and argv[0] in ("run", "status", "resolve"):
         sys.dont_write_bytecode = True
@@ -351,7 +364,7 @@ def main(argv=None):
                                           "capture-mtp-hessians", "placements", "jobs",
                                           "join-stage1", "join-stage2", "stage1", "stage2", "stage4", "plan",
                                           "export-plan", "export-arm", "body-source", "body-view", "arm-view", "price", "report",
-                                          "solve", "join-solve", "select", "replay", "compare-variants", "package"))
+                                          "solve", "rco", "join-solve", "select", "replay", "compare-variants", "package"))
     parser.add_argument("spec", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args(argv)
@@ -365,8 +378,21 @@ def main(argv=None):
         if args.stage == "wire-shard" and "shards" in spec:
             require(not output.parent.is_symlink() and not output.is_symlink(), "bundle output directory must not be a symlink")
         output.parent.mkdir(parents=True, exist_ok=True)
-        from .campaign_container_spec import PACT_CAPTURE_STAGES, PACT_HOST_STAGES
-        from .pact_campaign_io import container_stage
+        from .campaign_container_spec import PACT_CAPTURE_STAGES, PACT_HOST_STAGES, PACT_LANE_ENV, PACT_LANES
+        from .pact_campaign_io import container_stage, read_pin
+        if container_stage():
+            lane = os.environ.get(PACT_LANE_ENV, "tessera")
+            require(lane in PACT_LANES, f"invalid container pact_lane {lane!r}")
+            if "lane" in spec:
+                spec_lane = spec["lane"]
+                require(type(spec_lane) is str and spec_lane in PACT_LANES, f"invalid spec lane {spec_lane!r}")
+                require(spec_lane == lane, f"container pact_lane {lane!r} differs from spec lane {spec_lane!r}")
+            if "plan_inputs" in spec:
+                plan = read_pin(base, spec["plan_inputs"])
+                require(isinstance(plan, dict), "plan_inputs must be a JSON object")
+                plan_lane = plan.get("lane", "tessera")
+                require(type(plan_lane) is str and plan_lane in PACT_LANES, f"invalid plan lane {plan_lane!r}")
+                require(plan_lane == lane, f"container pact_lane {lane!r} differs from plan lane {plan_lane!r}")
         if args.stage in PACT_HOST_STAGES and not container_stage():
             _require_pinned_producer(args.stage)
         with _staging_dir(output.parent, f".{output.name}-") as tmp, _stage_scratch(
@@ -407,12 +433,16 @@ def main(argv=None):
                 from .pact_campaign_wire import wire_embedding
                 wire_embedding(spec, base, staged)
             elif args.stage == "stage1":
-                from .pact_campaign_probe import stage1
+                if stage1 is None:
+                    from .pact_campaign_probe import stage1
                 stage1(spec, base, staged)
             elif args.stage == "replay":
                 replay_campaign(spec, base, staged)
             elif args.stage == "solve":
                 solve_campaign(spec, base, staged)
+            elif args.stage == "rco":
+                from .pact_rco_runner import run_rco_campaign
+                run_rco_campaign(spec, base, staged)
             elif args.stage == "join-solve":
                 join_solve(spec, base, staged)
             elif args.stage == "report":

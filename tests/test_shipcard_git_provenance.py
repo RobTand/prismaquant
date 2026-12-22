@@ -29,8 +29,9 @@ def test_export_shipcard_uses_explicit_clean_git_identity_without_worktree(
     model.mkdir()
     (model / "config.json").write_text("{}")
     (model / "model.safetensors").write_bytes(b"fixture-weight")
-    monkeypatch.setattr(shipcard.subprocess, "run", _git_unavailable)
-    monkeypatch.setattr(shipcard.shipcard_rs, "shipcard_engine", lambda: None)  # the Python reference identity
+    run = shipcard.subprocess.run
+    monkeypatch.setattr(shipcard.subprocess, "run", lambda cmd, **kw: (
+        _git_unavailable() if cmd[0] == "git" else run(cmd, **kw)))
     monkeypatch.setenv("PRISMAQUANT_IDENTITY_GIT_COMMIT", "a" * 40)
     monkeypatch.setenv("PRISMAQUANT_IDENTITY_GIT_DIRTY", "0")
 

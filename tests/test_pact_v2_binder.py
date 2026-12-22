@@ -152,10 +152,59 @@ def _cached_inputs(root, inputs):
     return inputs | dict(expected_scope=scope, replay_cache=cache)
 
 
+def test_unhashed_pins_bind_the_same_plan_and_record_null_digests(menu):
+    cached = _cached_inputs(menu.root, menu.inputs())
+    pins = {key: replace(cached[key], sha256=None) for key in ("receipt", "schedule", "expected_scope")}
+    cache = binder.ReplayBindingCache(pins["receipt"], pins["schedule"], pins["expected_scope"])
+    doc = solve_and_publish_v2(**(cached | pins | dict(replay_cache=cache)))
+    assert (doc["receipt_sha256"], doc["schedule_sha256"]) == (None, None)
+    assert doc["points"] == solve_and_publish_v2(**cached)["points"]
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        replace(pins["receipt"], sha256="0" * 64).read_json()
+
+
+def _paired_menus(root, latency_ms):
+    """14 binary menus. A costs 1 wire byte and 2 us, B costs 2 bytes and 1 us, and A has less loss.
+
+    With 21 bytes and 21 us, all-A and all-B fail and only seven of each fits. The bounded witness sample
+    of verify_frontier_v2 tries only uniform rows, so it cannot see that mix.
+    """
+    wire = receipt_fixture(root)
+    blocks = []
+    for i in range(14):
+        name, menu = f"m{i}", []
+        for loss, size, us, rung in ((0, 1, 2, 1024), (1, 2, 1, 512)):
+            register(wire, f"{name}/{rung}", op_row(BF, name, (name,), (rung,)))
+            menu.append(BlockOption({name: BF + f"_R{rung}"}, loss, size, {D: f"0.00{us}"},
+                                    (OperatorUse(f"{name}/{rung}", name, (name,)),), (0,), (0,), (0,)))
+        blocks.append(tuple(menu))
+    edges = tuple(TraceEdge(f"m{i}->m{i + 1}", i, i + 1) for i in range(13))
+    lane = wire["scope"]["operators"]["m0/1024"]["launches"][D]
+    wire["boundary_rows"] = [dict(phase=D, edge=e.edge_id, left=lane, right=lane, price=price(0)) for e in edges]
+    wire["checkpoint_rows"] = [dict(phase=D, active_set=[BF], price=price(0))]
+    case = one_block(root, wire, blocks[0][0], blocks=tuple(blocks), edges={D: edges, P: ()})
+    return case.inputs(caps=WorkloadCaps(21, None, None, latency_ms))
+
+
+def test_verify_searches_to_prove_a_recorded_infeasibility(tmp_path):
+    inputs = _paired_menus(tmp_path, "0.021")
+    doc = solve_and_publish_v2(**inputs)
+    assert best(doc)["loss"] == 7
+    tampered = doc | dict(status="infeasible", points=[], selected_point_id=None)
+    raw = DIRECT_ASCII_STRICT.encoded(tampered)
+    with pytest.raises(ValueError, match="feasible point"):
+        binder.verify_frontier_v2(tampered, raw, bytes_sha256hex(raw), point_id=None, **inputs)
+    inputs = _paired_menus(tmp_path, "0.020")
+    doc = solve_and_publish_v2(**inputs)
+    assert (doc["status"], doc["points"], doc["independent_python_verified"]) == ("infeasible", [], True)
+    raw = DIRECT_ASCII_STRICT.encoded(doc)
+    assert binder.verify_frontier_v2(doc, raw, bytes_sha256hex(raw), point_id=None, **inputs) == ()
+
+
 def test_replay_binding_scales_weighted_signed_prices_exactly(menu):
     for edge in menu.wire["boundary_rows"]:
         edge["price"] = price(-19)
-    inputs = menu.inputs(workload=BLEND, objective="workload_ms", backend="python")
+    inputs = menu.inputs(workload=BLEND, objective="workload_ms")
     cached = _cached_inputs(menu.root, inputs)
     plans = []
     # The base scale includes the weight denominator 3. The cap still triples the value LCM.
@@ -178,7 +227,7 @@ def test_replay_binding_scales_weighted_signed_prices_exactly(menu):
 
 
 def test_cached_replay_checks_pins_workload_and_binding_policy(tmp_path):
-    inputs = _cached_inputs(tmp_path, historical_frontier_inputs(tmp_path)) | dict(backend="python")
+    inputs = _cached_inputs(tmp_path, historical_frontier_inputs(tmp_path))
     workload = pin(tmp_path, "workload", asdict(inputs["workload"]))
     doc = solve_and_publish_v2(**(inputs | dict(workload=workload)))
     raw = DIRECT_ASCII_STRICT.encoded(doc)
@@ -218,7 +267,7 @@ def test_cached_replay_checks_pins_workload_and_binding_policy(tmp_path):
 
 def test_cached_replay_preserves_plan_validation_refusal(menu):
     invalid = replace(menu.schedule, placement=replace(menu.schedule.placement, fixed=(-1,)))
-    inputs = menu.inputs(schedule=invalid, backend="python")
+    inputs = menu.inputs(schedule=invalid)
     expected = solve_and_publish_v2(**inputs)
     assert expected["status"] == "coverage_error" and expected["ticks_per_ms"] == 1_000_000
     assert solve_and_publish_v2(**_cached_inputs(menu.root, inputs)) == expected
@@ -409,7 +458,7 @@ def test_signed_site_residual_and_hold_for_fused_and_split_readers(tmp_path, fus
     block, = point["breakdown"]["blocks"]
     assert (block["isolated_ticks"], block["site_ticks"], block["block_ticks"]) == ([1_000_000], [{key[0]: -57}], [999_943])
     assert point["breakdown"]["checkpoint_ticks"] == [33]
-    finer = case.inputs(caps=replace(cap, latency_ms="3/7"), backend="python")
+    finer = case.inputs(caps=replace(cap, latency_ms="3/7"))
     scaled = solve_and_publish_v2(**_cached_inputs(tmp_path, finer))
     assert scaled == solve_and_publish_v2(**finer)
     assert best(scaled)["breakdown"]["blocks"][0]["site_ticks"] == [{key[0]: -399}]

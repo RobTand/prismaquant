@@ -13,6 +13,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from prismaquant import format_registry as fr
+from prismaquant.activation_operators import HOST_BF16_FORMAT, is_mcw1_format
 from prismaquant.layer_config import (
     BODY_ASSIGNMENT_BPP_SCOPE,
     HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE,
@@ -32,6 +33,7 @@ from prismaquant.layer_config import (
     layer_config_metadata,
     quantizable_population_counts,
     require_bound_assignment_policy,
+    require_embedding_owner_for_host_format,
     row_matches_kl_scope,
     verified_resolved_assignment_payload,
 )
@@ -45,7 +47,7 @@ from .serving_scope_metadata import recipe_serving_metadata
 from .contract_checks import strict_json_loads
 from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_STRICT
 from .pact_v2_promotion import (
-    ACCOUNTING_FIELDS, DECODE_METRICS, PACT_V2_PAYLOAD_BPP_SCOPE, canonical_decode_workload,
+    ACCOUNTING_FIELDS, DECODE_METRICS, PACT_V2_PAYLOAD_BPP_SCOPE, PAYLOAD_BPP_SCOPES, canonical_decode_workload,
     frontier_observations, validated_pact_v2_receipt, whole_model_bpp,
 )
 
@@ -265,8 +267,10 @@ def _measured_bpp_accounting(row: Mapping, *, pact: bool) -> tuple[str, int | No
     if any(type(value) is not int or value <= 0 for value in fields) or len(set(fields)) > 1:
         raise ValueError("invalid or conflicting measured quantizable_params; remeasure")
     count = fields[0] if fields else None
-    if pact:
-        return PACT_V2_PAYLOAD_BPP_SCOPE, count
+    if pact:  # The receipt binds the scope; a missing scope is not Tessera by default.
+        if row.get("bpp_scope") not in PAYLOAD_BPP_SCOPES.values():
+            raise ValueError(f"PACT row without a receipt-bound payload bpp scope: {row.get('bpp_scope')!r}")
+        return row["bpp_scope"], count
     if scope == PACT_V2_PAYLOAD_BPP_SCOPE:
         if row.get("comparison_only"):
             raise ValueError(_MIXED_REFERENCE_REFUSAL)
@@ -297,11 +301,12 @@ def _measured_bpp_accounting(row: Mapping, *, pact: bool) -> tuple[str, int | No
 
 
 def _layer_config_from_assignment(assignment: Mapping[str, str], structures: Mapping[str, str] | None = None) -> dict:
-    out = {}
-    for name, fmt in sorted(assignment.items()):
+    def entry(name, value):
+        if value == HOST_BF16_FORMAT or is_mcw1_format(value):
+            return require_embedding_owner_for_host_format(str(name), canonicalize_format(value))
         structure = structures[name] if structures is not None else None
-        out[str(name)] = fr.get_format(str(fmt).strip(), structure=structure).autoround_config()
-    return out
+        return fr.get_format(value, structure=structure).autoround_config()
+    return {str(name): entry(name, str(fmt).strip()) for name, fmt in sorted(assignment.items())}
 
 
 def _kneedle_convex_decreasing(

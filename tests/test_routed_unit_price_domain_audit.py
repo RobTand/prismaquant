@@ -92,7 +92,7 @@ def test_runtime_price_exports_share_one_definition():
                                   "RANK_RESOURCES_SCHEMA", "RANK_TIMING_RULE", "RANK_ADDITIVE_TERMS", "RANK_PEAK_TERMS"),
         provenance: fields + ranks + ("ArtifactReader", "RankFixedCharge", "FIXED_TERM_FIELDS",
                                       "UNOBSERVED_FIXED_FIELDS", "_equal", "_mapping", "_strict_json"),
-        report: fields + ("ArtifactReader", "_equal", "_strict_json"),
+        report: ("RuntimePriceError", "_integer", "ArtifactReader", "_equal", "_strict_json"),
         cohort: ("RuntimePriceError", "identity_sha256"),
         dispatch: ("DispatchTableError",),
         boundary: ("RuntimePriceError",),

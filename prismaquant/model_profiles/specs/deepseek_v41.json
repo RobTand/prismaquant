@@ -1,0 +1,95 @@
+{
+  "schema": "prismaquant.model_structure.v1",
+  "id": "deepseek_v41",
+  "priority": 165,
+  "match": {
+    "model_type": ["deepseek_v41", "deepseek_v41_text"],
+    "architectures": ["DeepseekV41*"]
+  },
+  "reference_impl_files": [
+    "inference/model.py", "inference/kernel.py", "inference/convert.py",
+    "inference/engram.py", "inference/generate.py"
+  ],
+  "file_backed_tables": ["layers.*.engram.embed"],
+  "naming": {
+    "checkpoint_to_live": [
+      {"prefix": "embed.", "replace": "model.embed_tokens."},
+      {"prefix": "layers.", "replace": "model.layers."},
+      {"prefix": "norm.", "replace": "model.norm."},
+      {"prefix": "head.", "replace": "lm_head."}
+    ],
+    "live_to_recipe": [
+      {"regex": "^model[.]embed_tokens(?=[.]|$)", "replace": "embed", "stop": true},
+      {"regex": "^lm_head(?=[.]|$)", "replace": "head", "stop": true},
+      {"prefix": "model.", "replace": ""}
+    ],
+    "recipe_to_source": [
+      {"prefix": "model.embed_tokens.", "replace": "embed.", "stop": true},
+      {"prefix": "lm_head.", "replace": "head.", "stop": true},
+      {"prefix": "model.", "replace": ""}
+    ],
+    "scale_suffix": ".scale"
+  },
+  "packed_experts": {
+    "param_names": ["gate_up_proj", "down_proj"],
+    "module_class_names": ["DeepseekV41Experts"],
+    "split_for_formats": ["*"],
+    "projection_splits": {"down_proj": ["w2"]},
+    "format_groups": [["gate_up_proj", "down_proj"], ["w1", "w2", "w3"]]
+  },
+  "concat_merges": [{"target": "gate_up_proj", "sources": ["w1.weight", "w3.weight"], "dim": 0}],
+  "moe": {
+    "unpacked_expert_projection_names": ["w1", "w2", "w3"],
+    "per_expert_regex": "re:^(model[.])?layers[.][0-9]+[.]ffn[.]experts[.][0-9]+[.]w[123]$"
+  },
+  "pinned_names": ["ffn.gate"],
+  "linear_leaves": ["wq_a", "wq_b", "wkv", "wo_a", "wo_b", "w1", "w2", "w3"],
+  "probe": {"grouped_module_class_names": ["DeepseekV41GroupedLinear"]},
+  "pact": {
+    "dense_layer_end": 0,
+    "hidden_streams": 4,
+    "supports_layer_replay": true,
+    "tp_splits": {"wo_b": 2, "w2": 2, "down_proj": 2}
+  },
+  "shard_regexes": {
+    "body_layer_prefix": "layers",
+    "mtp_source_prefix": "mtp.",
+    "mtp_layer_prefix": "mtp",
+    "visual_config_key": "vision_config",
+    "visual_layer_prefix": "vision.blocks",
+    "visual_root_prefixes": ["vision", "aligner"],
+    "optional_components": {
+      "vision": ["vision.", "aligner.", "image_start", "image_end", "image_newline"],
+      "mtp": ["mtp."]
+    },
+    "lm_head_name": "head",
+    "embedding_name": "embed"
+  },
+  "staging": {
+    "text_only_strip_keys": ["vision_config", "image_token_id"],
+    "text_only_strip_suffixes": [".ffn.gate.bias_vl"],
+    "promote_inner_model_type": true,
+    "bypass_hf_fp8_module_rewrite": true
+  },
+  "passthrough_prefixes": [
+    "mtp.", "vision.", "aligner.", "image_start", "image_end", "image_newline", "norm.",
+    "layers.{layer}.engram.", "layers.{layer}.hc_", "layers.{layer}.attn.attn_sink",
+    "layers.{layer}.attn.compressor.", "layers.{layer}.attn.indexer."
+  ],
+  "serving": {
+    "text_only_engine_args": ["--language-model-only"],
+    "mtp_speculative_tokens": 5
+  },
+  "loader_assets": {"require_native_processor": false},
+  "prompt_encoder": {
+    "kind": "module_tokenize_prompt",
+    "module_path": "encoding/encoding.py",
+    "encode_function": "encode_messages",
+    "tokenize_function": "tokenize_prompt",
+    "identity_paths": ["encoding/encoding.py"],
+    "default_thinking_mode": "chat",
+    "enabled_thinking_mode": "thinking",
+    "default_reasoning_effort": 75,
+    "require_completions_backend": true
+  }
+}

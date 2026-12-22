@@ -22,7 +22,7 @@ PLACEMENT = load_serving_profile_metadata(CONFIG["serving_profile"]).tensor_para
 PACT = profile_from_config(dict(architectures=[QWEN4_ARCH])).structure_spec().pact
 PLAIN = "TESSERA_E4M3_K1_R1024"
 # The TP axis of the vLLM class that Tessera's construction census records for each Qwen4 Linear, and the weight
-# shape in Qwen4-35B-A3B. The census is docs/measurements/construction/qwen4-35b-a3b-008bfe7b.json at the pin.
+# shape in Qwen4-35B-A3B. The census is docs/measurements/construction/qwen4-35b-a3b-593d0337.json at the pin.
 CENSUS = {
     "self_attn.q_proj": ("column", (8192, 2048)), "self_attn.k_proj": ("column", (512, 2048)),
     "self_attn.v_proj": ("column", (512, 2048)), "self_attn.o_proj": ("row", (2048, 4096)),
@@ -62,13 +62,15 @@ def test_the_tp2_config_differs_from_the_tp1_config_in_the_world_size_only():
     assert {fmt.split("_R")[0] for formats in menus.values() for fmt in formats} == {"TESSERA_E4M3_K1"}
     # No Qwen4 cell attests TP2, so the head has no menu and stays at source precision.
     assert menus.keys() == {"dense", "routed_moe"} and menus["routed_moe"] == [PLAIN] and PLAIN in menus["dense"]
-    # Each format has qualified Qwen4 cells at TP1 and none at TP2. The plan asks this of a selectable head only.
+    # Each dense format has qualified Qwen4 cells at TP1 and none at TP2. The plan asks this of a selectable head only.
+    # The census image 593d0337 has no routed E4M3 cell, so the routed menu is a serving gap at this pin.
     snapshot = installed_runtime_snapshot()
     for structure, formats in menus.items():
         context = ServingContext("sm_121", structure, "resident", QWEN4_IMAGE, "eager")
         for fmt in formats:
             tp1, tp2 = (snapshot_rung_admission(fmt, snapshot, serving_context=context, tp_degree=n) for n in (1, 2))
-            assert tp1.admitted and tp2.kind == "world_size" and "do not attest TP2" in tp2.reason, (fmt, tp1.reason)
+            assert tp1.admitted is (structure == "dense") and not tp2.admitted, (fmt, tp1.reason)
+            assert not tp1.admitted or (tp2.kind == "world_size" and "do not attest TP2" in tp2.reason), fmt
 
 
 def test_each_qwen4_linear_has_a_declared_axis_and_a_legal_tp2_candidate():

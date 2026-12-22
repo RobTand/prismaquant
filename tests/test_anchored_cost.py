@@ -862,32 +862,7 @@ def test_rank_detection_is_invariant_to_plugin_feature_units():
     assert fit.ratio("A2", "A0") == pytest.approx(0.25)
 
 
-_RUST_ENGINE = rs.engine
-
-
-def _use(monkeypatch, engine):
-    """Select the Python reference (``python``) or the configured Rust engine."""
-    monkeypatch.setattr(rs, "engine", (lambda: None) if engine == "python" else _RUST_ENGINE)
-
-
-@pytest.mark.parametrize("engine", ["python", "rust"])
-def test_public_api_agrees_across_engines(monkeypatch, engine):
-    units, plugin = (_unit("unit.0"), _unit("unit.1")), _SyntheticPlugin()
-    requests = plan_anchor_requests(units, plugin)
-    anchors = anchors_from_results(requests, _render_receipts(requests, plugin))
-    _use(monkeypatch, "python")
-    expected = (_fits(units, plugin), price_anchored_candidates(units, plugin, anchors, _fits(units, plugin)))
-    before = dict(rs.calls)
-    _use(monkeypatch, engine)
-    fits = _fits(units, plugin)
-    assert (fits, price_anchored_candidates(units, plugin, anchors, fits)) == expected
-    assert (rs.calls != before) == (engine == "rust")
-
-
-
-@pytest.mark.parametrize("engine", ["python", "rust"])
-def test_blank_unit_label_refuses_before_a_later_bad_cell(monkeypatch, engine):
-    _use(monkeypatch, engine)
+def test_blank_unit_label_refuses_before_a_later_bad_cell():
     units, plugin = (_unit("unit.0"), _unit("unit.1")), _SyntheticPlugin()
     rows = list(_observations(units, "direction_alpha", plugin))
     segment = rows[0].segment
@@ -908,8 +883,7 @@ class _Float(float):
         return -super().__float__()
 
 
-def _fit_outcome(monkeypatch, engine, features, names, zero_last=False):
-    _use(monkeypatch, engine)
+def _fit_outcome(features, names, zero_last=False):
     plugin, segment = _SyntheticPlugin(), _segment(_EQUIVALENCE_A)
     candidates = tuple(
         _Loose(name, 1.0 + i, 100, _FAMILY, _EQUIVALENCE_A, row, float(i))
@@ -929,7 +903,7 @@ def _fit_outcome(monkeypatch, engine, features, names, zero_last=False):
 
 
 @pytest.mark.parametrize("case", ["float_subclass", "bool", "huge_int", "none", "blank_key", "blank_key_then_zero"])
-def test_inputs_outside_the_exact_types_get_the_reference_answer(monkeypatch, case):
+def test_features_are_validated_before_the_kernel(case):
     plain, names = [(0.0,), (1.0,), (2.0,)], ("A0", "A1", "A2")
     features = {
         "float_subclass": [(_Float(0.0),), (_Float(1.0),), (_Float(2.0),)],
@@ -942,9 +916,12 @@ def test_inputs_outside_the_exact_types_get_the_reference_answer(monkeypatch, ca
     names = ("A0", "A1", " ") if case.startswith("blank_key") else names
     before = dict(rs.calls)
     zero = case.endswith("zero")
-    expected = _fit_outcome(monkeypatch, "python", features, names, zero)
-    assert _fit_outcome(monkeypatch, "rust", features, names, zero) == expected
+    expected = _fit_outcome(features, names, zero)
+    if case == "float_subclass":
+        assert isinstance(expected, ShapeFit) and rs.calls["fit"] > before["fit"]
+        assert expected == _fit_outcome([(-x,) for x, in plain], names)
+        return
     if case.startswith("blank_key"):  # origin/main's own error, at the blank row, before any later zero cell
         assert expected == (AnchoredShapeError, "observation key must be a nonempty string")
-    assert rs.calls["fit"] == before["fit"]  # the reference ran, not the kernel
-    assert (case == "float_subclass") == isinstance(expected, ShapeFit)
+    assert rs.calls["fit"] == before["fit"]
+    assert expected[0] in (AnchoredShapeError, AnchoredCostError)

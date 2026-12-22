@@ -33,8 +33,8 @@ def test_contract_band_and_sparse_anchor_knees(family, expected):
     assert d.rates == tuple(range(expected[0],expected[1]+1,16))
     q = sparse_pact_anchors(d)
     assert (q[0], q[-1]) == expected
-    expected_anchors = {BF:(256,384,512,640,768,1024,1536,2048,2816,3584),
-                        FP8:(256,384,512,640,768,1024,1408,1792,2048),
+    expected_anchors = {BF:(256,384,512,640,768,896,1024,1536,2048,2816,3584),
+                        FP8:(256,384,512,640,768,896,1024,1408,1792,2048),
                         FP4:(128,256,384,512,640,768,896,1024)}
     assert q == expected_anchors[family]
     assert {256,384,512,640} <= set(q)
@@ -102,6 +102,34 @@ def test_byte_and_latency_caps_and_winning_wire_union(tmp_path):
     assert targets == [("k",BF,528),("q",BF,544)]
     with pytest.raises(ValueError,match="infeasible"):
         water_fill(menus,29)
+
+
+def test_scaled_anchors_retain_recipe_and_wire_targets(tmp_path):
+    from prismaquant.commingling_receipt import ScaleRung
+
+    low, high = f"{FP4}_R256_S256@{NVFP4_T2}", f"{FP4}_R768_S16@{NVFP4_T2}"
+    rows = {low:dict(b2=10, shape=[256,256]), high:dict(b2=1, shape=[256,256])}
+    curve = B2Curve.fit("u", FP4, "dense", NVFP4_T2, rows)
+    assert [curve.selection(q)["format"] for q in curve.rates] == [low, high]
+    aliases = [{"u":f} for f in (low, low.split("@")[0], low.replace("S256", "S16"))]
+    assert plan_ondemand_wire_targets(aliases, {}, directory=tmp_path) == [("u",FP4,256,16), ("u",FP4,256,256)]
+    storage = RoutedStorage(FP4, NVFP4_T2, "sm_121", None, 256, 256, (("a"*64,)*3,))
+    q = ScaleRung(512, 256)
+    assert storage.parts([(q,q)])[0] == storage.parts([(512,512)])[0] - 3 * 1920
+
+
+def test_partition_separates_channel_from_mx():
+    from tessera.metadata import REGDIRECT_LIBRARY
+
+    low, high = (f"{FP8}_R{s}@{FP8_T2}" for s in ("768", "1024_S32"))
+    storage = RoutedStorage(FP8, FP8_T2, "sm_121", REGDIRECT_LIBRARY, 256, 256, (("a"*64,)*3,)*2,
+                            scale_groups=((1024, 32),))
+    curves = {unit: B2Curve.fit(unit, FP8, "routed_moe", FP8_T2, {
+        low:dict(b2=10 if i < 3 else 1, shape=[256,256]), high:dict(b2=0, shape=[256,256])})
+        for i, unit in enumerate(tuple(experts())[:6])}
+    for price, fmt in ((0, high), (1, low)):
+        choice = partition_experts(curves, storage, max_classes=2, byte_price=price).choice
+        assert choice.assignments == dict.fromkeys(curves, fmt)
 
 
 def experts():
@@ -271,6 +299,11 @@ def test_qwen4_sliced_dense_proposal_reconciles_real_rank_bytes(tmp_path, only_a
                                   catalog, [], serving_rates={f"{fmt(512)}/{name}":{512,640} if only_anchors else set(range(512,641,16))},
                                   blob_directory=tmp_path)
     if only_anchors:
+        conflict = dict(rows[0], assignment=dict.fromkeys(units, candidate_format(fmt(512), scale_group_k=256)))
+        with pytest.raises(ValueError, match="R512 resident census differs"):
+            continuous_proposals(request, {f"{fmt(512)}/{name}":info}, {name:units}, costs, receipt,
+                                 {"fixed_resident":[80], "blocks":[rows+[conflict]]}, catalog, [],
+                                 serving_rates={f"{fmt(512)}/{name}":{512,640}}, blob_directory=tmp_path)
         adaptive = continuous_proposals(request | dict(adaptive={}), {f"{fmt(512)}/{name}": info},
             {name: units}, costs, receipt, {"fixed_resident": [80], "blocks": [rows]}, catalog, [],
             serving_rates={f"{fmt(512)}/{name}": {512, 640}}, blob_directory=tmp_path)
@@ -322,6 +355,12 @@ def test_affine_observation_binds_paired_trials_and_refuses_mixed_arms():
     assert cell["launch"] == ["a","b"] and cell["module"] == "q"
     with pytest.raises(ValueError,match="uniform"):
         affine_observation(request,op|{"reference_rungs":[512,640]},trials,"uniform",[],2.)
+    pair = dict(op, role_order=["gate", "up"], role_rows=[256, 256], reference_rungs=[512, 512])
+    with pytest.raises(ValueError, match="uniform"):
+        affine_observation(request, dict(pair, reference_scale_group_k=[256, 16]), trials, "uniform", [], 2.)
+    assert affine_observation(request, dict(op, reference_scale_group_k=[16]), trials, "uniform", [], 2.)[0] == cell
+    for fields in (dict(reference_scale_group_k=[256]), dict(default_scale_group_k=256)):
+        assert affine_observation(request, op | fields, trials, "uniform", [], 2.)[0] == dict(cell, scale_group_k=256)
 
 
 def test_measurement_intake_refuses_repinned_screens(tmp_path):
@@ -567,17 +606,20 @@ def test_captured_fp8_grid_uses_its_own_operator_image_and_launch():
     assert not grid(t2,t1.activation_contract) and not grid(t1,FP8_T2)
 
 
-def test_affine_receipt_replays_paired_draws_and_publishes_only_qualified_rungs():
+@pytest.mark.parametrize("family", [BF, FP4])
+def test_affine_receipt_replays_paired_draws_and_publishes_only_qualified_rungs(family):
     from types import SimpleNamespace
     from prismaquant.digests import DIRECT_ASCII_STRICT as codec
 
     placements = [dict(cpus=list(range(5)),core_siblings=[[i] for i in range(5)],l3_shared=[list(range(5))]*5)]
     artifacts, refs, times, anchors = {}, {}, {}, {}
-    request = dict(family=BF, activation_contract=resolve_activation_contract(BF), module="q", phase="decode")
-    def measure(q, ms):
-        arm = str(q)
+    request = dict(family=family, activation_contract=resolve_activation_contract(family), module="q", phase="decode")
+    def measure(q, ms, k=None):
+        arm = str(q) if k is None else f"{q}_S{k}"
         op = dict(**{k:request[k] for k in ("family","activation_contract")}, modules=["q"],structure="dense",
                   role_order=["q"],role_rows=[256],columns=512,reference_rungs=[q],launches={"decode":["x","y"]})
+        if k:
+            op["reference_scale_group_k"] = [k]
         census = dict(arm=arm,rank=0,isolated_cpu_placement=placements,placement={"layout":"uniform"},operators={arm:op})
         sample = {"isolated":{"q":ms}}
         trials = dict(census_sha256=codec.sha256(census), rows=[dict(phase="decode",rep=i,A=sample,B=sample) for i in range(8)])
@@ -588,6 +630,8 @@ def test_affine_receipt_replays_paired_draws_and_publishes_only_qualified_rungs(
         return affine_observation(request,op,trials["rows"],"uniform",[{"sha256":codec.sha256(trials)}],ms)
     for q in (512,768,1024):
         cell, anchors[str(q)] = measure(q, q/256)
+    if family == FP4:
+        measure(768, 9., 256)
     cell["scope_sha256"] = "d"*64
     receipt = SimpleNamespace(evidence=refs,scope_digest=cell["scope_sha256"],scope=SimpleNamespace(tensor_parallel=1))
     records = [dict(cell=cell,anchors=anchors,tolerance=dict(abs_tol_ms=0.,rel_tol=0.,ci_scale=1.))]
@@ -628,6 +672,12 @@ def test_affine_price_binds_decoder_geometry_and_scope():
     assert not _latency_prices(other,"m","decode",op,"f"*64)
     with pytest.raises(ValueError, match="ambiguous"):
         _latency_prices([row,row],"m","decode",op,"f"*64)
+    op.family, op.activation_contract = FP4, NVFP4_T2
+    cell = dict(cell, family=FP4, activation_contract=NVFP4_T2)
+    prices = [dict(row, cell=cell), dict(cell=dict(cell, scale_group_k=256), prices=[{"q256":768,"latency_ms":9.}])]
+    for k, ms in ((16, 1.5), (256, 9.)):
+        op.reference_scale_group_k = (k,)*3
+        assert _latency_prices(prices, "m", "decode", op, "f"*64)[768]["latency_ms"] == ms
 
 
 def test_class_local_envelopes_retain_private_rungs():
@@ -1064,6 +1114,69 @@ def test_shared_table_incumbent_replays_six_bytes_and_keeps_unseeded_challenger(
     request["budgets"] = [dict(resident_bytes=2)]
     tight, = run()["acquisition"]["releases"]
     assert tight["certified"] and tight["incumbent"] == tight["dual_lower"] == tight["lower"] == 2
+
+
+@pytest.mark.parametrize("menu,pair_costs,expected_mixed,expected_b2", [
+    ((f"{FP8}_R1088", f"{FP8}_R1152_S128"), ((1., 3.), (3., 1.)), None, 4.),
+    ((f"{FP8}_R1088", f"{FP8}_R1152", f"{FP8}_R1216_S128"), ((1., 3., 5.), (3., 1., 0.)), (f"{FP8}_R1088", f"{FP8}_R1152"), 2.),
+    ((f"{FP8}_R1088_S128", f"{FP8}_R1152_S128", f"{FP8}_R1216"), ((1., 3., 5.), (3., 1., 0.)), (f"{FP8}_R1088_S128", f"{FP8}_R1152_S128"), 2.),
+])
+def test_dense_e4m3_cohorts_exclude_cross_plane_mix_in_both_planners(tmp_path, menu, pair_costs, expected_mixed, expected_b2):
+    from prismaquant.activation_operators import candidate_scale_group_k
+    from prismaquant.commingling_receipt import OperatorScope
+    from prismaquant.pact_campaign_io import role_digest
+    from prismaquant.pact_campaign_roles import format_lane
+    from prismaquant.pact_continuous_campaign import continuous_proposals
+    from prismaquant.pact_v2_mixed_domain import _dense_window_bytes
+
+    name, units = "model.layers.0.self_attn.qkv_proj", ("a", "b")
+    act = resolve_activation_contract(FP8)
+    launches = {"decode": ("kernel", "native_fused_window_dense_e4m3mma")}
+    ref = menu[0]
+    ref_q = format_lane(ref)[2]
+    op = OperatorScope(0, (name,), FP8, "dense", act, units, (512, 512), 512, (ref_q, ref_q), name, launches, act)
+    info = dict(member_order=units, format=ref, contract=act,
+                roles=[dict(tensor=u, rows=512, role=u) for u in units],
+                source_roles=[dict(tensor=u, rows=512, cols=512) for u in units])
+    operators, rows, captures, catalog, costs = {}, [], [], {}, {u: {} for u in units}
+    rates = set()
+    for idx, fmt in enumerate(menu):
+        q, k = format_lane(fmt)[2], candidate_scale_group_k(fmt)
+        rates.add(q)
+        key = f"{fmt}/{name}"
+        operators[key] = OperatorScope(0, (name,), FP8, "dense", act, units, (512, 512), 512, (q, q), name, launches, act)
+        rung = op.rung(q, k)
+        nbytes = _dense_window_bytes(op, [rung, rung])
+        rows.append(dict(operators=[dict(operator=key, module=name)], assignment=dict.fromkeys(units, fmt), resident_bytes=[nbytes]))
+        captures.append((nbytes, [(key, name, "weight")]))
+        catalog[fmt] = {}
+        for u, vec in zip(units, pair_costs, strict=True):
+            part = put_wire(tmp_path, f"{fmt}-{u}", f"{fmt}-{u}".encode())
+            catalog[fmt][u] = part
+            costs[u][fmt] = dict(b2=vec[idx], shape=[512, 512], wire_sha256=role_digest([part["blob_sha256"]]))
+    receipt = acquisition_receipt(operators, captures)
+    cap = max(r["resident_bytes"][0] for r in rows) * 2
+    base_req = dict(platform="sm_121", reference_formats={name: ref}, budgets=[dict(resident_bytes=cap)], max_classes=4)
+    serving = {f"{ref}/{name}": rates}
+    direct = continuous_proposals(base_req, {f"{ref}/{name}": info}, {name: units}, costs, receipt,
+                                  dict(fixed_resident=[0], blocks=[rows]), catalog, [],
+                                  serving_rates=serving, blob_directory=tmp_path)
+    direct_proposal, = direct["proposals"]
+    assert direct_proposal["b2_fit"] == pytest.approx(expected_b2)
+    if expected_mixed is None:
+        assert len(set(direct_proposal["assignment"].values())) == 1
+    else:
+        assert direct_proposal["assignment"] == dict(zip(units, expected_mixed))
+    adaptive = continuous_proposals(base_req | dict(adaptive=dict(candidate_formats={name: list(menu)})),
+                                    {f"{ref}/{name}": info}, {name: units}, costs, receipt,
+                                    dict(fixed_resident=[0], blocks=[rows]), catalog, [],
+                                    serving_rates=serving, blob_directory=tmp_path)["acquisition"]
+    release, = adaptive["releases"]
+    if expected_mixed is None:
+        assert release["certified"] and release["incumbent"] == pytest.approx(4.)
+        assert adaptive["missing_censuses"] == [] and adaptive["pending_profile_modules"] == []
+    else:
+        assert [r["assignment"] for r in adaptive["missing_censuses"]] == [dict(zip(units, expected_mixed))]
 
 
 def test_mixed_profile_request_uses_physical_member_floors():

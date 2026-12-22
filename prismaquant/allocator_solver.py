@@ -1432,28 +1432,12 @@ def _dp_options(baseline: Candidate, cs: list[Candidate], fraction: float,
 
 
 def _solve_dp_rs(lib, stats, candidates, baselines, total_params, n_bins, bit_precision, errstate):
-    """The Rust DP's chosen index per unit, None (infeasible) or ``DECLINED``.
-
-    Any error while preparing the input declines: the reference then raises it
-    at the point where it always did. Operands of any type but ``float`` (and
-    ``int`` sizes) decline before any arithmetic, so a numpy scalar's warning is
-    raised once, by the reference.
-    """
-    if not all(type(stats[name]["n_params"]) is int
-               and all(type(c.predicted_dloss) is float and (type(c.bits_per_param) is float or type(c.bits_per_param) is int) for c in cs)
-               for name, cs in candidates.items()):
-        allocator_core_rs.declines["dp"] += 1
-        return allocator_core_rs.DECLINED
-    try:
-        units, fallback = [], []
-        for name, cs in candidates.items():
-            baseline, fraction = baselines[name], stats[name]["n_params"] / total_params
-            units.append(_dp_options(baseline, cs, fraction, n_bins, bit_precision))
-            fallback.append(_charged_bins((cs[0].bits_per_param - baseline.bits_per_param) * fraction,
-                                          bit_precision))
-    except Exception:  # noqa: BLE001 - the reference raises it in its own order
-        allocator_core_rs.declines["dp"] += 1
-        return allocator_core_rs.DECLINED
+    units, fallback = [], []
+    for name, cs in candidates.items():
+        baseline, fraction = baselines[name], stats[name]["n_params"] / total_params
+        units.append(_dp_options(baseline, cs, fraction, n_bins, bit_precision))
+        fallback.append(_charged_bins((cs[0].bits_per_param - baseline.bits_per_param) * fraction,
+                                      bit_precision))
     return allocator_core_rs.dp(lib, n_bins, units, fallback, [len(cs) for cs in candidates.values()], errstate)
 
 
@@ -1480,10 +1464,19 @@ def solve_allocation(stats: dict, candidates: dict[str, list[Candidate]],
     import numpy as np
 
     lib = allocator_core_rs.allocator_core_engine()
-    names = list(candidates.keys())
+    names = list(candidates)
+    if not isfinite(target_bits) or not isfinite(bit_precision) or bit_precision <= 0:
+        raise ValueError("expected finite target bits and positive finite bit precision")
+    if any(type(stats[n]["n_params"]) is not int or stats[n]["n_params"] < 0 for n in names):
+        raise ValueError("expected nonnegative integer parameter counts")
     total_params = sum(stats[n]["n_params"] for n in names)
     if total_params == 0:
         return {}
+    for cs in candidates.values():
+        for c in cs:
+            if (not all(type(v) is float or type(v) is int for v in (c.bits_per_param, c.predicted_dloss))
+                    or not isfinite(c.bits_per_param) or c.bits_per_param < 0 or not isfinite(c.predicted_dloss)):
+                raise ValueError("expected nonnegative finite rates and finite losses")
 
     baselines = {n: min(cs, key=lambda c: c.bits_per_param)
                  for n, cs in candidates.items()}
@@ -1495,76 +1488,11 @@ def solve_allocation(stats: dict, candidates: dict[str, list[Candidate]],
 
     excess = max(target_bits - min_bits, 0.0)
     n_bins = int(round(excess / bit_precision)) + 2
-    if lib is not None:
-        picks = _solve_dp_rs(lib, stats, candidates, baselines, total_params, n_bins, bit_precision, np.geterr())
-        if picks is None:
-            return None
-        if picks is not allocator_core_rs.DECLINED:
-            # The reference backtrack fills both dicts from the last unit back.
-            chosen_rs = {name: candidates[name][picks[i]] for i, name in reversed(list(enumerate(names)))}
-            return {name: c.fmt for name, c in chosen_rs.items()}, chosen_rs
-
-    INF_NEG = -1e30
-    dp = np.full(n_bins, INF_NEG, dtype=np.float64)
-    dp[0] = 0.0
-    choice: list[np.ndarray] = []
-
-    for name in names:
-        baseline = baselines[name]
-        cs = candidates[name]
-        params = stats[name]["n_params"]
-        options = _dp_options(baseline, cs, params / total_params, n_bins, bit_precision)
-
-        opt_dbins = np.asarray([o[0] for o in options], dtype=np.int32)
-        opt_dgain = np.asarray([o[1] for o in options], dtype=np.float64)
-        opt_idx = np.asarray([o[2] for o in options], dtype=np.int32)
-
-        new_dp = np.full(n_bins, INF_NEG, dtype=np.float64)
-        new_choice = np.full(n_bins, -1, dtype=np.int32)
-
-        for db, dg, idx in zip(opt_dbins, opt_dgain, opt_idx):
-            if db == 0:
-                candidate_vals = dp + dg
-                target_slice = new_dp
-                mask = candidate_vals > target_slice
-                new_dp = np.where(mask, candidate_vals, new_dp)
-                new_choice = np.where(mask, idx, new_choice)
-            else:
-                candidate_vals = dp[:-db] + dg
-                target_slice = new_dp[db:]
-                mask = candidate_vals > target_slice
-                target_slice[:] = np.where(mask, candidate_vals, target_slice)
-                new_choice[db:] = np.where(mask, idx, new_choice[db:])
-        dp = new_dp
-        choice.append(new_choice)
-
-    if not np.isfinite(dp).any() or dp.max() == INF_NEG:
+    picks = _solve_dp_rs(lib, stats, candidates, baselines, total_params, n_bins, bit_precision, np.geterr())
+    if picks is None:
         return None
-    best_b = int(np.argmax(dp))
-
-    assignment: dict[str, str] = {}
-    chosen_cands: dict[str, Candidate] = {}
-    cur = best_b
-    for layer_idx in range(len(names) - 1, -1, -1):
-        idx_chosen = int(choice[layer_idx][cur])
-        name = names[layer_idx]
-        cs = candidates[name]
-        if idx_chosen < 0:
-            idx_chosen = 0
-        chosen = cs[idx_chosen]
-        assignment[name] = chosen.fmt
-        chosen_cands[name] = chosen
-        baseline = baselines[name]
-        params = stats[name]["n_params"]
-        fraction = params / total_params
-        d_avg_bits = (chosen.bits_per_param
-                      - baseline.bits_per_param) * fraction
-        # Must mirror the forward charge exactly, or the backtrack walks the
-        # wrong DP column for the remaining units.
-        cur -= _charged_bins(d_avg_bits, bit_precision)
-        if cur < 0:
-            cur = 0
-    return assignment, chosen_cands
+    chosen = {name: candidates[name][i] for name, i in zip(reversed(names), reversed(picks))}
+    return {name: c.fmt for name, c in chosen.items()}, chosen
 
 
 def _candidate_for_assignment(

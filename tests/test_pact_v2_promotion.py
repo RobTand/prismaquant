@@ -40,13 +40,16 @@ def _canonical(doc):
 @pytest.fixture
 def served(tmp_path, request):
     assignment = dict(ASSIGNMENT)
-    if getattr(request, "param", False):
+    if isinstance(getattr(request, "param", None), dict):
+        assignment.update(request.param)
+    elif getattr(request, "param", False):
         assignment[next(iter(assignment))] = "BF16"
     point = dict(assignment=assignment, assignment_sha256=_sha(_canonical(assignment)),
                  wire_bytes=149, resident_by_rank=[120, 80], placement_by_rank=[138, 94])
     point["point_id"] = _sha(_canonical(point))
     frontier = tmp_path / "frontier.json"
     frontier.write_bytes(_canonical(dict(schema="prismaquant.pact_frontier.v2", status="complete", scope_digest="1" * 64,
+                                         byte_scope=promotion.PACT_V2_PAYLOAD_BPP_SCOPE,
                                          caps={"resident": [128, 90], "placement": [144, 100]}, points=[point])))
     stamp = dict(frontier_sha256=_sha(frontier.read_bytes()), point_id=point["point_id"],
                  assignment_sha256=point["assignment_sha256"], scope_digest="1" * 64)
@@ -66,7 +69,7 @@ def served(tmp_path, request):
     return proposal, receipt, frontier
 
 
-def _write_inputs(tmp_path, proposal, receipt, frontier):
+def _write_inputs(tmp_path, proposal, receipt, frontier, *, schedule=None):
     proposal_path = tmp_path / "proposal.json"
     receipt_path = tmp_path / "receipt.json"
     raw_proposal = (json.dumps(proposal, indent=2) + "\n").encode()
@@ -74,11 +77,14 @@ def _write_inputs(tmp_path, proposal, receipt, frontier):
     receipt = {"proposal_config_sha256": _sha(raw_proposal)} | receipt
     raw_receipt = (json.dumps(receipt) + "\n").encode()
     receipt_path.write_bytes(raw_receipt)
-    return dict(proposal_config=proposal_path, proposal_config_sha256=_sha(raw_proposal),
-                served_validation_receipt=receipt_path, served_validation_receipt_sha256=_sha(raw_receipt),
-                frontier=frontier, frontier_sha256=_sha(frontier.read_bytes()), expected_teacher_sha256="5" * 64,
-                expected_runtime_contract_sha256="4" * 64, expected_exported_wire_sha256="3" * 64,
-                output=tmp_path / "validated.json")
+    out = dict(proposal_config=proposal_path, proposal_config_sha256=_sha(raw_proposal),
+               served_validation_receipt=receipt_path, served_validation_receipt_sha256=_sha(raw_receipt),
+               frontier=frontier, frontier_sha256=_sha(frontier.read_bytes()), expected_teacher_sha256="5" * 64,
+               expected_runtime_contract_sha256=receipt["runtime_contract_sha256"], expected_exported_wire_sha256="3" * 64,
+               output=tmp_path / "validated.json")
+    if schedule is not None:
+        out.update(schedule=schedule, schedule_sha256=_sha(schedule.read_bytes()))
+    return out
 
 
 def _frontier_row(args, *, path=None, label="served"):
@@ -87,20 +93,38 @@ def _frontier_row(args, *, path=None, label="served"):
     )
 
 
-@pytest.mark.parametrize("verified", [True, False])
-def test_native_promotion_requires_independent_proof(tmp_path, served, verified):
+@pytest.mark.parametrize("fields, refusal", [
+    ({}, None),
+    (dict(solver_backend="python", solver_binary_sha256=None, replay_backend=None,
+          independent_python_verified=False), None),
+    (dict(independent_python_verified=False), "independent Python"),
+    (dict(independent_python_verified=1), "independent Python"),
+    (dict(replay_backend=None), None),
+    (dict(replay_backend="python"), "independent Python"),
+    (dict(replay_backend="bogus"), "independent Python"),
+    (dict(replay_backend=None, independent_python_verified=False), "independent Python"),
+    (dict(solver_binary_sha256="forged"), "solver_binary_sha256"),
+    (dict(solver_backend="python"), "invalid Python solver provenance"),
+    (dict(solver_backend="other"), "invalid Python solver provenance"),
+    (None, "incomplete frontier solver provenance"),
+])
+def test_promotion_checks_solver_provenance(tmp_path, served, fields, refusal):
     proposal, receipt, frontier = served
     doc = json.loads(frontier.read_bytes()) | dict(solver_backend="rust", solver_binary_sha256="a"*64,
-                                                  replay_backend="rust", independent_python_verified=verified)
+                                                  replay_backend="rust", independent_python_verified=True)
+    if fields is None:
+        del doc["solver_binary_sha256"]
+    else:
+        doc.update(fields)
     frontier.write_bytes(_canonical(doc))
     pin = _sha(frontier.read_bytes())
     proposal[META]["prefill_frontier_replay"]["frontier_sha256"] = pin
     args = _write_inputs(tmp_path, proposal, receipt | {"frontier_sha256": pin}, frontier)
-    if verified:
+    if refusal is None:
         promotion.admit_served_pact_v2_proposal(**args)
         assert json.loads(args["output"].read_bytes())[META]["selection_status"] == "validated"
     else:
-        with pytest.raises(ValueError, match="independent Python proof"):
+        with pytest.raises(ValueError, match=refusal):
             promotion.admit_served_pact_v2_proposal(**args)
 
 
@@ -130,7 +154,8 @@ def test_served_metrics_reach_saturation_and_r9(tmp_path, served, replayed):
     )} | {"receipt_sha256": args["served_validation_receipt_sha256"]}
     row = _frontier_row(args)
     assert row == dict(label="served", path=str(output), assignment_sha256=receipt["assignment_sha256"],
-                       **{PIN: _sha(args["served_validation_receipt"].read_bytes())}, **METRICS)
+                       **{PIN: _sha(args["served_validation_receipt"].read_bytes())}, **METRICS,
+                       bpp_scope=promotion.PACT_V2_PAYLOAD_BPP_SCOPE)  # bound by the v1 receipt schema
     measured, = selector.measured_rows([row | {"last_token_kl": 0, "bpp": 1, "kl_max": .01}])
     assert {k: measured[k] for k in METRICS} == METRICS
     rows = [row]
@@ -294,21 +319,25 @@ def test_receipt_pin_does_not_replace_export_schema_checks(tmp_path, served, sup
     assert not args["output"].exists()
 
 
-@pytest.mark.parametrize("tp_degree", [None, 1, 2])
-def test_export_scope_rank_count_matches_served_world(tmp_path, served, tp_degree):
+@pytest.mark.parametrize("fields,admitted", [
+    ({}, False), (dict(tp_degree=1), False), (dict(tp_degree=2), True),
+    # An expert parallel scope names ep_degree and world_size = tp_degree x ep_degree; the receipt has two ranks.
+    (dict(ep_degree=2, world_size=2), True), (dict(tp_degree=2, ep_degree=1, world_size=2), True),
+    (dict(ep_degree=2), False), (dict(world_size=2), False), (dict(ep_degree=True, world_size=1), False),
+    (dict(ep_degree=2, world_size=3), False), (dict(tp_degree=2, ep_degree=2, world_size=4), False),
+])
+def test_export_scope_rank_count_matches_served_world(tmp_path, served, fields, admitted):
     proposal, receipt, frontier = served
     scope = {"target": TARGET, "by_unit": {
         name: ServingTarget(**TARGET).context("dense").as_dict() for name in ASSIGNMENT
-    }}
-    if tp_degree is not None:
-        scope["tp_degree"] = tp_degree
+    }} | fields
     receipt["export_metadata_sha256"] = _sha(_canonical({"tessera_serving_scope": scope}))
     args = _write_inputs(tmp_path, proposal, receipt, frontier)
-    if tp_degree == 2:
+    if admitted:
         output = promotion.admit_served_pact_v2_proposal(**args, tessera_serving_scope=scope)
         assert json.loads(output.read_bytes())[META]["tessera_serving_scope"] == scope
     else:
-        with pytest.raises(ValueError, match="TP degree differs from the served rank count"):
+        with pytest.raises(ValueError, match="TP degree differs from the served rank count|ep_degree"):
             promotion.admit_served_pact_v2_proposal(**args, tessera_serving_scope=scope)
         assert not args["output"].exists()
 
@@ -347,6 +376,7 @@ def test_export_metadata_must_be_pinned_and_explicit(tmp_path, served):
     ({"live_resident_bytes": [True, 80]}, "live_resident_bytes"),
     ({"live_resident_bytes": [120, 91]}, "rank 1 exceeds resident_cap_bytes"),
     ({"live_resident_bytes": [120, 81]}, "rank 1 resident byte delta"),
+    ({"teacher_reference_mode": "resident"}, "teacher_reference_mode"), ({"teacher_reference_mode": None}, "teacher_reference_mode"),
 ])
 def test_invalid_receipt_leaves_no_output(tmp_path, served, change, error):
     proposal, receipt, frontier = served
@@ -354,6 +384,15 @@ def test_invalid_receipt_leaves_no_output(tmp_path, served, change, error):
     with pytest.raises(ValueError, match=error):
         promotion.admit_served_pact_v2_proposal(**args)
     assert not args["output"].exists()
+
+
+@pytest.mark.parametrize("mode", ["resident_vllm", "streamed_native"])
+def test_receipt_names_the_teacher_reference_mode(tmp_path, served, mode):
+    """``served_arm`` writes the streamed mode. test_pact_campaign checks the values against pact_campaign_gold."""
+    proposal, receipt, frontier = served
+    args = _write_inputs(tmp_path, proposal, receipt | {"teacher_reference_mode": mode}, frontier)
+    promotion.admit_served_pact_v2_proposal(**args)
+    assert args["output"].exists()
 
 
 @pytest.mark.parametrize("key", ["ppl", "kl_tail"])
@@ -703,3 +742,687 @@ def test_two_term_activation_contract_survives_promotion_selection_and_revalidat
     lc = selector._layer_config_from_assignment(assignment)
     assert lc["model.layers.0.mlp.down_proj"]["activation_contract"] == "e2m1_group16_ue4m3_dynamic_t2"
     assert lc["model.layers.1.mlp.down_proj"]["activation_contract"] == "e4m3_per_row_unfloored_t2"
+
+
+@pytest.mark.parametrize("served", [{"model.language_model.embed_tokens": "BF16_HOST"}], indirect=True)
+def test_host_lookup_is_promoted_and_selected_for_the_input_embedding_only(tmp_path, served):
+    from prismaquant.layer_config import canonicalize_format
+
+    HOST_BF16_FORMAT = "BF16_HOST"  # activation_operators.HOST_BF16_FORMAT; test_pact_campaign pins the leaves
+    assert canonicalize_format("bf16_host") == canonicalize_format(HOST_BF16_FORMAT) == HOST_BF16_FORMAT
+    proposal, receipt, frontier = served
+    assignment = {k: v for k, v in proposal.items() if k != META}
+    args = _write_inputs(tmp_path, proposal, receipt, frontier)
+    promotion.admit_served_pact_v2_proposal(**args)
+    assert selector.main(_selection_args(tmp_path, _frontier_row(args)) + [
+        "--acknowledge-outstanding-uniform-control", "host-lookup-run"]) == 0
+    assert json.loads((tmp_path / "assignment.json").read_bytes())["assignment"] == assignment
+    assert promotion.validated_pact_v2_receipt(json.loads((tmp_path / "chosen.json").read_bytes())) is not None
+    decoder = {"model.layers.0.engram.embed": HOST_BF16_FORMAT}  # never a decoder module, even one named embed
+    bad = proposal | decoder
+    (tmp_path / "bad").mkdir()
+    with pytest.raises(ValueError, match="not an input embedding"):
+        promotion.admit_served_pact_v2_proposal(**_write_inputs(tmp_path / "bad", bad, receipt, frontier))
+
+
+# R1 P0-02: PQX standing binds lane, runtime, draws, route census and a fitted matched-byte uniform control.
+PQX = {
+    "model.layers.0.mlp.down_proj": "UTQ1_KA3_MAAAA",
+    "model.layers.1.mlp.down_proj": "UTQ1_KA4_M0000",
+}
+PQX_UNIT_SHAPES = {layer: [128, 128, False] for layer in PQX}
+PQX_ALLOWED_FORMATS = ["UTQ1_KA3_M0000", "UTQ1_KA3_MAAAA", "UTQ1_KA4_M0000"]
+PQX_CONTROL_ASSIGNMENT = {layer: "UTQ1_KA3_MAAAA" for layer in PQX}
+PQX_UPPER_ASSIGNMENT = {layer: "UTQ1_KA4_M0000" for layer in PQX}
+PQX_SELECTED_BYTES = 16392  # 7684 (3.5b) + 8708 (4.0b) on [128, 128, False]
+PQX_CONTROL_BYTES = 15368   # 2 * 7684 (3.5b)
+PQX_UPPER_BYTES = 17416     # 2 * 8708 (4.0b)
+
+
+def _pqx_block_for(
+    receipt,
+    *,
+    unit_shapes=None,
+    allowed_formats=None,
+    selected_bytes=PQX_SELECTED_BYTES,
+    control_format="UTQ1_KA3_MAAAA",
+    control_bytes=PQX_CONTROL_BYTES,
+    next_rung_format="UTQ1_KA4_M0000",
+    next_rung_bytes=PQX_UPPER_BYTES,
+    include_upper=True,
+    fixed_payload_bytes=None,
+    route_census=None,
+    **changes,
+):
+    from prismaquant.pqx_runtime import ALLOCATOR_CENSUS_SCOPE, PIN as RUNTIME
+
+    live = list(receipt["live_resident_bytes"])
+    shapes = {k: list(v) for k, v in (unit_shapes or PQX_UNIT_SHAPES).items()}
+    menu = list(allowed_formats or PQX_ALLOWED_FORMATS)
+    control_assignment = {layer: control_format for layer in shapes}
+    selected_arm = dict(fitted=True, reloaded=True, payload_bytes=selected_bytes, artifact_sha256="3" * 64,
+                        assignment_sha256=receipt["assignment_sha256"], nll=2.0, ppl=receipt["ppl"],
+                        kl=receipt["full_vocab_kl_mean"], kl_max=receipt["kl_tail"]["kl_max"])
+    control_arm = dict(fitted=True, reloaded=True, payload_bytes=control_bytes, artifact_sha256="9" * 64,
+                       assignment_sha256=_sha(_canonical(control_assignment)), uniform_format=control_format,
+                       assignment=control_assignment, next_rung_format=next_rung_format,
+                       next_rung_payload_bytes=next_rung_bytes, nll=2.01, ppl=7.6, kl=.032, kl_max=.17)
+    block = dict(lane="pqx", byte_population=promotion.PQX_PAYLOAD_BPP_SCOPE,
+                 runtime=dict((k, RUNTIME[k]) for k in ("package", "commit", "contract_sha256")) | {"wheel_sha256": "6" * 64},
+                 fit_draw_sha256="7" * 64, eval_draw_sha256="8" * 64, draws_disjoint=True,
+                 gate_scope="bind_time_static_route_census",
+                 route_census=route_census or {"utq1": dict(native=3, fallback=0, plain=1)},
+                 allocator_census=dict(scope=ALLOCATOR_CENSUS_SCOPE, allocated_by_rank=live,
+                                       reserved_by_rank=[n + 1024 for n in live], max_reserved_delta_bytes=2 * 1024 * 1024),
+                 unit_shapes=shapes, allowed_formats=menu, selected=selected_arm, control=control_arm)
+    if fixed_payload_bytes is not None:
+        block["fixed_payload_bytes"] = fixed_payload_bytes
+    if include_upper and next_rung_format is not None:
+        upper_assignment = {layer: next_rung_format for layer in shapes}
+        block["upper_control"] = dict(
+            fitted=True, reloaded=True, payload_bytes=next_rung_bytes, artifact_sha256="a" * 64,
+            assignment_sha256=_sha(_canonical(upper_assignment)), uniform_format=next_rung_format,
+            assignment=upper_assignment, nll=1.95, ppl=7.3, kl=.025, kl_max=.14,
+        )
+    for path, value in changes.items():
+        *parents, leaf = path.split(".")
+        node = block
+        for parent in parents:
+            node = node[parent]
+        node[leaf] = value
+    out = {k: v for k, v in receipt.items() if k != "tessera_e4m3_decode_once"}
+    return out | dict(schema=promotion.PQX_SERVED_VALIDATION_SCHEMA, runtime_contract_sha256=RUNTIME["contract_sha256"],
+                      pqx=block)
+
+
+def _pqx(receipt, **changes):
+    return _pqx_block_for(receipt, **changes)
+
+
+def _build_pqx_schedule(
+    unit_shapes,
+    allowed_formats,
+    *,
+    fixed_wire=0,
+    fixed_resident=(0, 0),
+    compat_profile="extended",
+    must_understand=(),
+    runtime=None,
+    allow_half_bits=True,
+    escapes=None,
+):
+    from prismaquant.pqx_schedule import (
+        PQX_BYTE_SCOPE,
+        PQX_COMPAT_STRICT,
+        pqx_schedule_info,
+        validate_pqx_assignment,
+    )
+
+    units = {}
+    for layer, dims in unit_shapes.items():
+        unit = dict(
+            structure="dense",
+            in_features=dims[0],
+            out_features=dims[1],
+            has_bias=dims[2],
+            allow_half_bits=allow_half_bits,
+        )
+        if dims[2] and len(dims) == 4:
+            unit["bias_dtype"] = dims[3]
+        units[layer] = unit
+    degree = len(fixed_resident)
+    fixed = dict(fixed_wire=fixed_wire, fixed_resident=list(fixed_resident))
+    blocks = []
+    for layer in unit_shapes:
+        menu = []
+        for fmt in allowed_formats:
+            if fmt in (escapes or {}).get(layer, ()):
+                continue
+            wire_b, res_b = validate_pqx_assignment(
+                {layer: fmt}, units, {}, True, degree,
+                compat_profile=compat_profile, must_understand=list(must_understand), runtime=runtime,
+            )
+            menu.append(dict(
+                assignment={layer: fmt}, loss=1.0, wire_bytes=wire_b, resident_bytes=list(res_b),
+                scratch_peak=[0] * degree, activation_peak=[0] * degree, phase_ms={"capacity": 0}, operators=[],
+            ))
+        blocks.append(menu)
+    doc = dict(
+        lane="pqx", byte_scope=PQX_BYTE_SCOPE, units=units, gated=True, blocks=blocks,
+        fixed=fixed, fixed_wire=fixed_wire, fixed_resident=list(fixed_resident),
+    )
+    if compat_profile != PQX_COMPAT_STRICT or must_understand:
+        doc.update(compat_profile=compat_profile, must_understand=list(must_understand))
+    if runtime is not None:
+        doc["runtime"] = runtime
+    if escapes:
+        doc["row_collapse_escapes"] = escapes
+    info = pqx_schedule_info(doc, verify_options=True)
+    return doc, info
+
+
+def _custom_pqx_fixture(
+    tmp_path,
+    assignment,
+    unit_shapes,
+    *,
+    allowed_formats=None,
+    fixed_payload_bytes=0,
+    compat_profile="extended",
+    must_understand=(),
+    runtime=None,
+    allow_half_bits=True,
+    escapes=None,
+):
+    from prismaquant.pqx_schedule import pqx_assignment_payload_bytes
+
+    menu = list(allowed_formats or PQX_ALLOWED_FORMATS)
+    schedule_doc, info = _build_pqx_schedule(
+        unit_shapes, menu, fixed_wire=fixed_payload_bytes, fixed_resident=(0, 0),
+        compat_profile=compat_profile, must_understand=must_understand, runtime=runtime,
+        allow_half_bits=allow_half_bits, escapes=escapes,
+    )
+    schedule_path = tmp_path / "schedule.json"
+    schedule_path.write_bytes(_canonical(schedule_doc))
+    schedule_sha = _sha(schedule_path.read_bytes())
+    wire_bytes = pqx_assignment_payload_bytes(assignment, info)
+    point = dict(assignment=assignment, assignment_sha256=_sha(_canonical(assignment)),
+                 wire_bytes=wire_bytes, resident_by_rank=[120, 80], placement_by_rank=[138, 94])
+    point["point_id"] = _sha(_canonical(point))
+    frontier = tmp_path / "frontier.json"
+    frontier.write_bytes(_canonical(dict(
+        schema="prismaquant.pact_frontier.v2", status="complete", scope_digest=info.scope_digest,
+        schedule_sha256=schedule_sha, byte_scope=promotion.PQX_PAYLOAD_BPP_SCOPE,
+        caps={"resident": [128, 90], "placement": [144, 100]}, points=[point],
+    )))
+    stamp = dict(frontier_sha256=_sha(frontier.read_bytes()), point_id=point["point_id"],
+                 assignment_sha256=point["assignment_sha256"], scope_digest=info.scope_digest)
+    proposal = assignment | {META: dict(
+        selection_status="proposal", research_only=True, certifies_placement=False, certifies_p95=False,
+        prefill_frontier_replay=stamp | dict(schema="prismaquant.prefill_frontier.replay.v1", selection_status="proposal",
+                                           time_claim="operator_sum_proposal", schedule_sha256=schedule_sha),
+    )}
+    receipt = stamp | dict(
+        schema=SCHEMA, exported_wire_sha256="3" * 64, runtime_contract_sha256="4" * 64,
+        serve_mode="resident", teacher_logits_sha256="5" * 64, eval_window_count=8, payload_bpp=3.75,
+        full_vocab_kl_mean=.031, full_vocab_kl_stderr=.002, ppl=7.5,
+        kl_tail=dict(kl_p95=.08, kl_p99=.12, kl_max=.16), live_resident_bytes=[120, 80],
+        solver_resident_by_rank=[120, 80], resident_cap_bytes=[128, 90], native_dispatches=14,
+        fallback_dispatches=0, verdict="pass",
+    )
+    return proposal, receipt, frontier, schedule_path, info, wire_bytes
+
+
+@pytest.fixture
+def pqx_served(tmp_path):
+    proposal, receipt, frontier, schedule, _, _ = _custom_pqx_fixture(tmp_path, PQX, PQX_UNIT_SHAPES)
+    return proposal, receipt, frontier, schedule
+
+
+def test_pqx_standing_admits_a_non_regressing_point_and_binds_its_scope(tmp_path, pqx_served):
+    proposal, receipt, frontier, schedule = pqx_served
+    args = _write_inputs(tmp_path, proposal, _pqx(receipt), frontier, schedule=schedule)
+    promotion.admit_served_pact_v2_proposal(**args)
+    row = _frontier_row(args)
+    assert row["bpp_scope"] == promotion.PQX_PAYLOAD_BPP_SCOPE and (row["ppl"], row["kl"]) == (7.5, .031)
+
+
+def test_an_utq1_assignment_never_takes_the_tessera_receipt_schema(tmp_path, pqx_served):
+    """R2 #2: the UTQ1 proposal with its original (Tessera) receipt, pins and stamps consistent, is refused."""
+    proposal, receipt, frontier, _ = pqx_served
+    tessera_receipt = receipt | {"tessera_e4m3_decode_once": "unset"}
+    args = _write_inputs(tmp_path, proposal, tessera_receipt, frontier)
+    with pytest.raises(ValueError, match="needs the PQX receipt schema"):
+        promotion.admit_served_pact_v2_proposal(**args)
+    assert not args["output"].exists()
+
+
+def test_a_tessera_assignment_never_takes_the_pqx_receipt_schema(tmp_path, served):
+    proposal, receipt, frontier = served
+    tessera = _write_inputs(tmp_path, proposal, receipt, frontier)
+    promotion.admit_served_pact_v2_proposal(**tessera)
+    assert _frontier_row(tessera)["bpp_scope"] == promotion.PACT_V2_PAYLOAD_BPP_SCOPE
+    (tmp_path / "p").mkdir()
+    with pytest.raises(ValueError, match="only a PQX assignment may use it"):
+        promotion.admit_served_pact_v2_proposal(**_write_inputs(tmp_path / "p", proposal, _pqx(receipt), frontier))
+    (tmp_path / "extra_sched").mkdir()
+    dummy_sched = tmp_path / "extra_sched" / "schedule.json"
+    dummy_sched.write_bytes(b"{}")
+    with pytest.raises(ValueError, match="Tessera admission does not accept a PQX schedule"):
+        promotion.admit_served_pact_v2_proposal(
+            **_write_inputs(tmp_path / "extra_sched", proposal, receipt, frontier, schedule=dummy_sched))
+
+
+def test_pqx_admission_binds_the_frontier_byte_scope_and_payload(tmp_path, pqx_served):
+    """R2 #2/#3: the pinned frontier's byte scope and point payload must be the receipt's."""
+    proposal, receipt, frontier, schedule = pqx_served
+    doc = json.loads(frontier.read_bytes())
+    for name, edit, error in (("scope", dict(byte_scope=promotion.PACT_V2_PAYLOAD_BPP_SCOPE), "byte_scope differs"),
+                              ("bytes", None, "payload bytes differ from the pinned frontier point"),
+                              ("schedule", dict(schedule_sha256="f" * 64), "frontier schedule_sha256 differs")):
+        bad = dict(doc, **(edit or {}))
+        if edit is None:  # The same point with a different payload count, re-identified so that its pins agree.
+            point = {k: v for k, v in doc["points"][0].items() if k != "point_id"} | dict(wire_bytes=148)
+            point["point_id"] = _sha(_canonical(point))
+            bad["points"] = [point]
+        path = tmp_path / f"frontier-{name}.json"
+        path.write_bytes(_canonical(bad))
+        stamped = dict(receipt, frontier_sha256=_sha(path.read_bytes()), point_id=bad["points"][0]["point_id"])
+        proposal_meta = dict(proposal[META], prefill_frontier_replay=dict(
+            proposal[META]["prefill_frontier_replay"], frontier_sha256=stamped["frontier_sha256"],
+            point_id=stamped["point_id"]))
+        (tmp_path / name).mkdir()
+        args = _write_inputs(tmp_path / name, proposal | {META: proposal_meta}, _pqx(stamped), path, schedule=schedule)
+        with pytest.raises(ValueError, match=error):
+            promotion.admit_served_pact_v2_proposal(**args)
+
+
+@pytest.mark.parametrize("change,error", [
+    ({"ppl": 7.6}, "published metrics"), ({"full_vocab_kl_mean": .033}, "published metrics"),
+    ({"kl_tail": dict(kl_p95=.08, kl_p99=.12, kl_max=.18)}, "published metrics"),
+    ({"wire_bytes": 150}, "published metrics or payload"), ({"runtime_contract_sha256": "4" * 64}, "runtime digest"),
+])
+def test_pqx_receipt_publishes_only_the_selected_arm(tmp_path, pqx_served, change, error):
+    """R2 #3: a top-level copy that differs from the gated arm (a published regression) is refused."""
+    proposal, receipt, frontier, schedule = pqx_served
+    args = _write_inputs(tmp_path, proposal, _pqx(receipt) | change, frontier, schedule=schedule)
+    with pytest.raises(ValueError, match=error):
+        promotion.admit_served_pact_v2_proposal(**args)
+    assert not args["output"].exists()
+
+
+@pytest.mark.parametrize("change,error", [
+    ({"control.fitted": False}, "not fitted and reloaded"),
+    ({"selected.reloaded": False}, "not fitted and reloaded"),
+    ({"control.payload_bytes": PQX_SELECTED_BYTES + 1}, "does not match derived uniform payload bytes"),
+    ({"control.nll": 1.99}, "regresses"), ({"control.ppl": 7.4}, "regresses"),
+    ({"control.kl": .030}, "regresses"), ({"control.kl_max": .15}, "regresses"),
+    ({"selected.ppl": 7.4}, "published metrics"),
+    ({"draws_disjoint": False}, "not disjoint"), ({"eval_draw_sha256": "7" * 64}, "not disjoint"),
+    ({"runtime.commit": "0" * 40}, "differs from the pin"), ({"runtime.wheel_sha256": None}, "wheel digest"),
+    ({"route_census": {"utq1": dict(native=3, fallback=1, plain=0)}}, "fallback route"),
+    ({"gate_scope": "eager_counters"}, "route census"), ({"byte_population": promotion.PACT_V2_PAYLOAD_BPP_SCOPE}, "population"),
+    ({"allocator_census.scope": "separate_process"}, "allocator_census scope"),
+    ({"allocator_census.allocated_by_rank": [120]}, "different rank count"),
+    ({"allocator_census.allocated_by_rank": [119, 80]}, "below live resident_bytes"),
+    ({"allocator_census.reserved_by_rank": [120, 79]}, "invalid reserved/allocated"),
+    ({"allocator_census.reserved_by_rank": [120 + 2 * 1024 * 1024 + 1, 80]}, "reserved delta"),
+    ({"control.assignment_sha256": None}, "assignment_sha256"),
+])
+def test_pqx_standing_refuses_every_missing_or_losing_proof(tmp_path, pqx_served, change, error):
+    proposal, receipt, frontier, schedule = pqx_served
+    args = _write_inputs(tmp_path, proposal, _pqx(receipt, **change), frontier, schedule=schedule)
+    with pytest.raises(ValueError, match=error):
+        promotion.admit_served_pact_v2_proposal(**args)
+    assert not args["output"].exists()
+
+
+def test_pqx_promotion_enforces_allocator_census_presence_and_caller_ceiling(tmp_path, pqx_served):
+    proposal, receipt, frontier, schedule = pqx_served
+    # Missing allocator_census must fail closed at promotion.
+    missing = _pqx(receipt)
+    missing["pqx"] = {k: v for k, v in missing["pqx"].items() if k != "allocator_census"}
+    (tmp_path / "missing").mkdir()
+    with pytest.raises(ValueError, match="pqx"):
+        promotion.admit_served_pact_v2_proposal(**_write_inputs(tmp_path / "missing", proposal, missing, frontier, schedule=schedule))
+
+    # Caller max_reserved_delta_bytes ceiling enforces tighter bound than receipt ceiling and survives replay.
+    (tmp_path / "tight_fail").mkdir()
+    with pytest.raises(ValueError, match="exceeds ceiling"):
+        promotion.admit_served_pact_v2_proposal(
+            **_write_inputs(tmp_path / "tight_fail", proposal, _pqx(receipt), frontier, schedule=schedule),
+            max_reserved_delta_bytes=1024,
+        )
+    (tmp_path / "tight_pass").mkdir()
+    tight_rec = _pqx(receipt, **{"allocator_census.max_reserved_delta_bytes": 4096})
+    args = _write_inputs(tmp_path / "tight_pass", proposal, tight_rec, frontier, schedule=schedule)
+    out = promotion.admit_served_pact_v2_proposal(**args, max_reserved_delta_bytes=4096)
+    replayed = promotion.validated_pact_v2_receipt(json.loads(out.read_bytes()))
+    assert replayed is not None and replayed.pqx["allocator_census"]["max_reserved_delta_bytes"] == 4096
+    # Replay catches tampering with pinned max_reserved_delta_bytes ceiling.
+    tampered = json.loads(out.read_bytes())
+    tampered[META][promotion._INPUTS_KEY]["max_reserved_delta_bytes"] = 512
+    with pytest.raises(ValueError, match="exceeds ceiling"):
+        promotion.validated_pact_v2_receipt(tampered)
+
+
+def test_pqx_standing_requires_exact_residency_and_native_utq1_routes(tmp_path, pqx_served):
+    proposal, receipt, frontier, schedule = pqx_served
+    with pytest.raises(ValueError, match="no resident byte tolerance"):
+        promotion.admit_served_pact_v2_proposal(
+            **_write_inputs(tmp_path, proposal, _pqx(receipt), frontier, schedule=schedule), max_resident_delta_bytes=1)
+    shifted = _pqx(dict(receipt, live_resident_bytes=[119, 80]))
+    with pytest.raises(ValueError, match="exact per-rank resident equality"):
+        promotion.admit_served_pact_v2_proposal(
+            **_write_inputs(tmp_path, proposal, shifted, frontier, schedule=schedule))
+    with pytest.raises(ValueError, match="pqx block"):
+        promotion.admit_served_pact_v2_proposal(
+            **_write_inputs(tmp_path, proposal, dict(receipt, pqx={}), frontier, schedule=schedule))
+
+
+def test_an_utq1_assignment_needs_a_native_utq1_route(tmp_path, pqx_served):
+    proposal, receipt, frontier, schedule = pqx_served
+    args = _write_inputs(
+        tmp_path, proposal, _pqx(receipt, route_census={"rtq1": dict(native=2, fallback=0, plain=0)}),
+        frontier, schedule=schedule,
+    )
+    with pytest.raises(ValueError, match="no native UTQ1 route"):
+        promotion.admit_served_pact_v2_proposal(**args)
+
+
+def test_pqx_control_rejects_one_byte_undersized_and_non_uniform_controls(tmp_path, pqx_served):
+    from prismaquant.pqx_schedule import pqx_assignment_payload_bytes, pqx_schedule_info
+
+    proposal, receipt, frontier, schedule = pqx_served
+    info = pqx_schedule_info(json.loads(schedule.read_bytes()), verify_options=True)
+
+    # 1. 1-byte control fails closed because control bytes are derived from the pinned schedule.
+    (tmp_path / "one_byte").mkdir()
+    one_byte = _pqx(receipt, **{"control.payload_bytes": 1})
+    with pytest.raises(ValueError, match="does not match derived uniform payload bytes"):
+        promotion.admit_served_pact_v2_proposal(
+            **_write_inputs(tmp_path / "one_byte", proposal, one_byte, frontier, schedule=schedule))
+
+    # 2. Forged next_rung_payload_bytes cannot hide an undersized control.
+    (tmp_path / "forged_next").mkdir()
+    forged_next = _pqx(receipt, **{"control.next_rung_payload_bytes": PQX_UPPER_BYTES + 1})
+    with pytest.raises(ValueError, match="does not match derived next-rung payload bytes"):
+        promotion.admit_served_pact_v2_proposal(
+            **_write_inputs(tmp_path / "forged_next", proposal, forged_next, frontier, schedule=schedule))
+
+    # 3. Skipping an intermediate UTQ1 rung (3.0 -> 4.0 skipping 3.5 when 3.5 is in the schedule) fails closed.
+    (tmp_path / "skip_rung").mkdir()
+    r3_assignment = {layer: "UTQ1_KA3_M0000" for layer in PQX}
+    r3_bytes = pqx_assignment_payload_bytes(r3_assignment, info)
+    skip = _pqx(receipt, **{
+        "control.uniform_format": "UTQ1_KA3_M0000",
+        "control.assignment": r3_assignment,
+        "control.assignment_sha256": _sha(_canonical(r3_assignment)),
+        "control.payload_bytes": r3_bytes,
+        "control.next_rung_format": "UTQ1_KA4_M0000",
+        "control.next_rung_payload_bytes": PQX_UPPER_BYTES,
+    })
+    with pytest.raises(ValueError, match="immediate next eligible uniform rung"):
+        promotion.admit_served_pact_v2_proposal(
+            **_write_inputs(tmp_path / "skip_rung", proposal, skip, frontier, schedule=schedule))
+
+    # 4. Lower rung (3.0) with true immediate next rung (3.5) fails closed because selected reaches/exceeds 3.5 bytes.
+    (tmp_path / "undersized_lower_rung").mkdir()
+    undersized = _pqx(receipt, **{
+        "control.uniform_format": "UTQ1_KA3_M0000",
+        "control.assignment": r3_assignment,
+        "control.assignment_sha256": _sha(_canonical(r3_assignment)),
+        "control.payload_bytes": r3_bytes,
+        "control.next_rung_format": "UTQ1_KA3_MAAAA",
+        "control.next_rung_payload_bytes": PQX_CONTROL_BYTES,
+    })
+    with pytest.raises(ValueError, match="undersized"):
+        promotion.admit_served_pact_v2_proposal(
+            **_write_inputs(tmp_path / "undersized_lower_rung", proposal, undersized, frontier, schedule=schedule))
+
+    # 5. Non-uniform control assignment (even with a consistent assignment_sha256) is rejected.
+    (tmp_path / "non_uniform").mkdir()
+    mixed_control = {
+        "model.layers.0.mlp.down_proj": "UTQ1_KA3_MAAAA",
+        "model.layers.1.mlp.down_proj": "UTQ1_KA3_M0000",
+    }
+    non_uniform = _pqx(receipt, **{
+        "control.assignment": mixed_control,
+        "control.assignment_sha256": _sha(_canonical(mixed_control)),
+    })
+    with pytest.raises(ValueError, match="not uniform"):
+        promotion.admit_served_pact_v2_proposal(
+            **_write_inputs(tmp_path / "non_uniform", proposal, non_uniform, frontier, schedule=schedule))
+
+    # 6. Subset/mismatched control roster (e.g. single layer) fails closed against unit_shapes & proposal roster.
+    (tmp_path / "subset_roster").mkdir()
+    subset = {"model.layers.0.mlp.down_proj": "UTQ1_KA3_MAAAA"}
+    subset_receipt = _pqx(receipt, **{
+        "control.assignment": subset,
+        "control.assignment_sha256": _sha(_canonical(subset)),
+    })
+    with pytest.raises(ValueError, match="roster differs"):
+        promotion.admit_served_pact_v2_proposal(
+            **_write_inputs(tmp_path / "subset_roster", proposal, subset_receipt, frontier, schedule=schedule))
+
+    # 7. Mismatched control assignment_sha256 fails closed.
+    (tmp_path / "bad_digest").mkdir()
+    bad_digest = _pqx(receipt, **{"control.assignment_sha256": "b" * 64})
+    with pytest.raises(ValueError, match="does not match pqx.control.assignment"):
+        promotion.admit_served_pact_v2_proposal(
+            **_write_inputs(tmp_path / "bad_digest", proposal, bad_digest, frontier, schedule=schedule))
+
+    # 8. Slack > 0.1% without served upper_control fails closed.
+    (tmp_path / "missing_upper").mkdir()
+    no_upper = _pqx_block_for(receipt, include_upper=False)
+    with pytest.raises(ValueError, match="slack exceeds 0.1%"):
+        promotion.admit_served_pact_v2_proposal(
+            **_write_inputs(tmp_path / "missing_upper", proposal, no_upper, frontier, schedule=schedule))
+
+
+def test_pqx_control_authenticates_against_pinned_schedule(tmp_path):
+    """R3 P1 #1: receipt cannot omit offered formats (e.g. K3.5), alter fixed bytes, or alter unit shapes."""
+    from prismaquant.pqx_schedule import pqx_assignment_payload_bytes
+
+    # Schedule offers K3, K3.5, K4; selected is K3 + K4 (15,368 B == uniform K3.5).
+    base_dir = tmp_path / "k3_k4_with_k35_menu"
+    base_dir.mkdir()
+    k3_k4 = {
+        "model.layers.0.mlp.down_proj": "UTQ1_KA3_M0000",
+        "model.layers.1.mlp.down_proj": "UTQ1_KA4_M0000",
+    }
+    prop, rcpt, frnt, sched, info, sel_bytes = _custom_pqx_fixture(
+        base_dir, k3_k4, PQX_UNIT_SHAPES, allowed_formats=PQX_ALLOWED_FORMATS,
+    )
+    k3_bytes = pqx_assignment_payload_bytes({k: "UTQ1_KA3_M0000" for k in PQX}, info)
+    assert sel_bytes == PQX_CONTROL_BYTES == 15368
+
+    # 1. Missing pinned schedule fails closed.
+    (tmp_path / "no_sched").mkdir()
+    valid_rcpt = _pqx_block_for(
+        rcpt, selected_bytes=sel_bytes, control_format="UTQ1_KA3_MAAAA", control_bytes=PQX_CONTROL_BYTES,
+        next_rung_format="UTQ1_KA4_M0000", next_rung_bytes=PQX_UPPER_BYTES, include_upper=False,
+    )
+    with pytest.raises(ValueError, match="requires a pinned schedule"):
+        promotion.admit_served_pact_v2_proposal(**_write_inputs(tmp_path / "no_sched", prop, valid_rcpt, frnt))
+
+    # 2. Tampered receipt omitting UTQ1_KA3_MAAAA (K3.5) to sneak in undersized K3 control fails closed!
+    (tmp_path / "omit_k35").mkdir()
+    tampered_omit_k35 = _pqx_block_for(
+        rcpt, allowed_formats=["UTQ1_KA3_M0000", "UTQ1_KA4_M0000"], selected_bytes=sel_bytes,
+        control_format="UTQ1_KA3_M0000", control_bytes=k3_bytes,
+        next_rung_format="UTQ1_KA4_M0000", next_rung_bytes=PQX_UPPER_BYTES, include_upper=True,
+    )
+    with pytest.raises(ValueError, match="pqx.allowed_formats differs from the pinned schedule menu"):
+        promotion.admit_served_pact_v2_proposal(
+            **_write_inputs(tmp_path / "omit_k35", prop, tampered_omit_k35, frnt, schedule=sched))
+
+    # 3. Swapping an alternate schedule that omits K3.5 fails closed on proposal/frontier schedule_sha256 pin.
+    (tmp_path / "swapped_sched").mkdir()
+    stripped_doc, _ = _build_pqx_schedule(PQX_UNIT_SHAPES, ["UTQ1_KA3_M0000", "UTQ1_KA4_M0000"], allow_half_bits=False)
+    stripped_sched = tmp_path / "swapped_sched" / "stripped_schedule.json"
+    stripped_sched.write_bytes(_canonical(stripped_doc))
+    with pytest.raises(ValueError, match="proposal schedule_sha256 differs"):
+        promotion.admit_served_pact_v2_proposal(
+            **_write_inputs(tmp_path / "swapped_sched", prop, tampered_omit_k35, frnt, schedule=stripped_sched))
+
+    # 4. Tampered fixed_payload_bytes vs pinned schedule fixed_wire fails closed.
+    fixed_dir = tmp_path / "fixed_bytes"
+    fixed_dir.mkdir()
+    f_prop, f_rcpt, f_frnt, f_sched, f_info, f_sel = _custom_pqx_fixture(
+        fixed_dir, PQX, PQX_UNIT_SHAPES, fixed_payload_bytes=4096,
+    )
+    f_ctrl = pqx_assignment_payload_bytes({k: "UTQ1_KA3_MAAAA" for k in PQX}, f_info)
+    f_next = pqx_assignment_payload_bytes({k: "UTQ1_KA4_M0000" for k in PQX}, f_info)
+    bad_fixed = _pqx_block_for(
+        f_rcpt, selected_bytes=f_sel, control_format="UTQ1_KA3_MAAAA", control_bytes=f_ctrl,
+        next_rung_format="UTQ1_KA4_M0000", next_rung_bytes=f_next, fixed_payload_bytes=0, include_upper=True,
+    )
+    with pytest.raises(ValueError, match="pqx.fixed_payload_bytes .* differs from the pinned schedule"):
+        promotion.admit_served_pact_v2_proposal(
+            **_write_inputs(fixed_dir, f_prop, bad_fixed, f_frnt, schedule=f_sched))
+
+    # 5. Tampered unit_shapes vs pinned schedule fails closed.
+    (tmp_path / "bad_shapes").mkdir()
+    tampered_shapes = {
+        "model.layers.0.mlp.down_proj": [64, 128, False],
+        "model.layers.1.mlp.down_proj": [128, 128, False],
+    }
+    bad_shapes = _pqx_block_for(
+        rcpt, unit_shapes=tampered_shapes, selected_bytes=sel_bytes,
+        control_format="UTQ1_KA3_MAAAA", control_bytes=PQX_CONTROL_BYTES,
+        next_rung_format="UTQ1_KA4_M0000", next_rung_bytes=PQX_UPPER_BYTES, include_upper=False,
+    )
+    with pytest.raises(ValueError, match="pqx.unit_shapes\\[.*\\] differs from the pinned schedule"):
+        promotion.admit_served_pact_v2_proposal(
+            **_write_inputs(tmp_path / "bad_shapes", prop, bad_shapes, frnt, schedule=sched))
+
+    # 6. Bare [K, N, True] without explicit bias_dtype fails closed.
+    (tmp_path / "bare_bias").mkdir()
+    bare_bias = _pqx_block_for(
+        rcpt, unit_shapes={"model.layers.0.mlp.down_proj": [128, 128, True],
+                           "model.layers.1.mlp.down_proj": [128, 128, False]},
+        selected_bytes=sel_bytes, control_format="UTQ1_KA3_MAAAA", control_bytes=PQX_CONTROL_BYTES,
+        next_rung_format="UTQ1_KA4_M0000", next_rung_bytes=PQX_UPPER_BYTES, include_upper=False,
+    )
+    with pytest.raises(ValueError, match="with has_bias=True requires bias_dtype"):
+        promotion.admit_served_pact_v2_proposal(
+            **_write_inputs(tmp_path / "bare_bias", prop, bare_bias, frnt, schedule=sched))
+
+    # 7. CLI --schedule / --schedule-sha256 admits valid PQX receipt and replay rejects tampered schedule_json.
+    cli_dir = tmp_path / "cli_ok"
+    cli_dir.mkdir()
+    cli_args = _write_inputs(cli_dir, prop, valid_rcpt, frnt, schedule=sched)
+    assert promotion.main([
+        "--proposal-config", str(cli_args["proposal_config"]),
+        "--proposal-config-sha256", cli_args["proposal_config_sha256"],
+        "--served-validation-receipt", str(cli_args["served_validation_receipt"]),
+        "--served-validation-receipt-sha256", cli_args["served_validation_receipt_sha256"],
+        "--frontier", str(cli_args["frontier"]),
+        "--frontier-sha256", cli_args["frontier_sha256"],
+        "--schedule", str(cli_args["schedule"]),
+        "--schedule-sha256", cli_args["schedule_sha256"],
+        "--expected-teacher-sha256", cli_args["expected_teacher_sha256"],
+        "--expected-runtime-contract-sha256", cli_args["expected_runtime_contract_sha256"],
+        "--expected-exported-wire-sha256", cli_args["expected_exported_wire_sha256"],
+        "--output", str(cli_args["output"]),
+    ]) == 0
+    admitted = json.loads(cli_args["output"].read_bytes())
+    assert promotion.validated_pact_v2_receipt(admitted) is not None
+    admitted[META][INPUTS]["schedule_json"] = stripped_sched.read_text()
+    with pytest.raises(ValueError, match="proposal schedule_sha256 differs"):
+        promotion.validated_pact_v2_receipt(admitted)
+
+
+def test_pqx_control_derives_exact_bytes_across_menus_and_slack_regimes(tmp_path):
+    from prismaquant.pqx_schedule import PQX_COMPAT_STRICT, pqx_assignment_payload_bytes
+
+    # A. Uniform 4-bit selected arm paired with a 3.5-bit control fails closed on derived bytes.
+    uniform4_dir = tmp_path / "uniform4"
+    uniform4_dir.mkdir()
+    uniform4 = {layer: "UTQ1_KA4_M0000" for layer in PQX}
+    prop, rcpt, frnt, sched, _, u4_bytes = _custom_pqx_fixture(uniform4_dir, uniform4, PQX_UNIT_SHAPES)
+    bad_u4 = _pqx_block_for(rcpt, selected_bytes=u4_bytes, include_upper=False)
+    with pytest.raises(ValueError, match="undersized"):
+        promotion.admit_served_pact_v2_proposal(**_write_inputs(uniform4_dir, prop, bad_u4, frnt, schedule=sched))
+
+    # B. EXL3 K2 -> K3 skipping K2.5 when EXL3_K2P5 is in the pinned schedule fails closed.
+    exl3_dir = tmp_path / "exl3_skip"
+    exl3_dir.mkdir()
+    exl3_sel = {
+        "model.layers.0.mlp.down_proj": "EXL3_K2",
+        "model.layers.1.mlp.down_proj": "EXL3_K3",
+    }
+    exl3_menu = ["EXL3_K2", "EXL3_K2P5", "EXL3_K3"]
+    prop, rcpt, frnt, sched, info, exl3_bytes = _custom_pqx_fixture(
+        exl3_dir, exl3_sel, PQX_UNIT_SHAPES, allowed_formats=exl3_menu,
+        compat_profile=PQX_COMPAT_STRICT, must_understand=(),
+    )
+    exl3_k2_bytes = pqx_assignment_payload_bytes({k: "EXL3_K2" for k in PQX}, info)
+    exl3_k3_bytes = pqx_assignment_payload_bytes({k: "EXL3_K3" for k in PQX}, info)
+    skip_exl3 = _pqx_block_for(
+        rcpt, allowed_formats=exl3_menu, selected_bytes=exl3_bytes,
+        control_format="EXL3_K2", control_bytes=exl3_k2_bytes,
+        next_rung_format="EXL3_K3", next_rung_bytes=exl3_k3_bytes,
+        route_census={"exl3": dict(native=2, fallback=0, plain=0)},
+    )
+    with pytest.raises(ValueError, match="immediate next eligible uniform rung in \\['EXL3_K2P5'\\]"):
+        promotion.admit_served_pact_v2_proposal(**_write_inputs(exl3_dir, prop, skip_exl3, frnt, schedule=sched))
+
+    # C. UTQ1 integer-only schedule (half-bits disabled on units & menu) admits K3 -> K4 with upper_control.
+    int_dir = tmp_path / "int_only"
+    int_dir.mkdir()
+    int_sel = {
+        "model.layers.0.mlp.down_proj": "UTQ1_KA3_M0000",
+        "model.layers.1.mlp.down_proj": "UTQ1_KA4_M0000",
+    }
+    int_menu = ["UTQ1_KA3_M0000", "UTQ1_KA4_M0000"]
+    prop, rcpt, frnt, sched, info, int_bytes = _custom_pqx_fixture(
+        int_dir, int_sel, PQX_UNIT_SHAPES, allowed_formats=int_menu, allow_half_bits=False,
+    )
+    k3_bytes = pqx_assignment_payload_bytes({k: "UTQ1_KA3_M0000" for k in PQX}, info)
+    int_rcpt = _pqx_block_for(
+        rcpt, allowed_formats=int_menu, selected_bytes=int_bytes,
+        control_format="UTQ1_KA3_M0000", control_bytes=k3_bytes,
+        next_rung_format="UTQ1_KA4_M0000", next_rung_bytes=PQX_UPPER_BYTES, include_upper=True,
+    )
+    promotion.admit_served_pact_v2_proposal(**_write_inputs(int_dir, prop, int_rcpt, frnt, schedule=sched))
+    assert (int_dir / "validated.json").exists()
+
+    # D. Slack <= 0.1% admits without upper_control and records within_0p1pct=True.
+    tight_dir = tmp_path / "tight_slack"
+    tight_dir.mkdir()
+    tight_shapes = {
+        "model.layers.0.mlp.down_proj": [2048, 2048, False],
+        "model.layers.1.mlp.down_proj": [16, 16, False],
+    }
+    prop, rcpt, frnt, sched, info, tight_bytes = _custom_pqx_fixture(tight_dir, PQX, tight_shapes)
+    tight_ctrl = pqx_assignment_payload_bytes({k: "UTQ1_KA3_MAAAA" for k in tight_shapes}, info)
+    tight_next = pqx_assignment_payload_bytes({k: "UTQ1_KA4_M0000" for k in tight_shapes}, info)
+    assert (tight_bytes - tight_ctrl) * 1000 <= tight_bytes
+    tight_rcpt = _pqx_block_for(
+        rcpt, unit_shapes=tight_shapes, selected_bytes=tight_bytes,
+        control_format="UTQ1_KA3_MAAAA", control_bytes=tight_ctrl,
+        next_rung_format="UTQ1_KA4_M0000", next_rung_bytes=tight_next, include_upper=False,
+    )
+    out = promotion.admit_served_pact_v2_proposal(**_write_inputs(tight_dir, prop, tight_rcpt, frnt, schedule=sched))
+    parsed = promotion.validated_pact_v2_receipt(json.loads(out.read_bytes()))
+    assert parsed is not None and parsed.pqx["control_slack"]["within_0p1pct"] is True
+    assert parsed.pqx["control_slack"]["upper_neighbor_served"] is False
+    assert parsed.pqx["control_slack"]["slack_bytes"] == tight_bytes - tight_ctrl
+
+
+def test_pqx_control_excludes_a_rate_that_collapses_on_any_unit(tmp_path):
+    """A rate with one flagged cell is no uniform rung: the clean lower rate is the control, and a collapsed arm is refused."""
+    from prismaquant.pqx_schedule import pqx_assignment_payload_bytes, pqx_schedule_info
+
+    first, second = PQX
+    k3, k35, k4 = PQX_ALLOWED_FORMATS
+    escapes = {first: {k35: dict(rel_frob=.6, max_row_rel_frob=3., reasons=["rel_frob"])}}
+    prop, rcpt, frnt, sched, info, selected = _custom_pqx_fixture(tmp_path, {first: k3, second: k4}, PQX_UNIT_SHAPES, escapes=escapes)
+    assert info.offered_formats == {k3, k35, k4} and info.escaped_formats == {k35}
+    price = {fmt: pqx_assignment_payload_bytes(dict.fromkeys(PQX, fmt), info) for fmt in (k3, k35, k4)}
+    assert price[k3] < price[k35] == selected < price[k4]  # Without the exclusion only the collapsed arm would be admitted.
+
+    def admit(name, control, upper):
+        (tmp_path / name).mkdir()
+        receipt = _pqx_block_for(rcpt, selected_bytes=selected, control_format=control, control_bytes=price[control],
+                                 next_rung_format=upper, next_rung_bytes=price[upper])
+        return promotion.admit_served_pact_v2_proposal(**_write_inputs(tmp_path / name, prop, receipt, frnt, schedule=sched))
+
+    out = promotion.validated_pact_v2_receipt(json.loads(admit("clean", k3, k4).read_bytes()))
+    assert out.pqx["control"]["uniform_format"] == k3 and out.pqx["control_slack"]["upper_neighbor_served"] is True
+    with pytest.raises(ValueError, match="pqx.control at 'UTQ1_KA3_MAAAA' contains a cell in row_collapse_escapes"):
+        admit("collapsed_control", k35, k4)
+    with pytest.raises(ValueError, match="pqx.upper_control at 'UTQ1_KA3_MAAAA' contains a cell in row_collapse_escapes"):
+        admit("collapsed_upper", k3, k35)
+    offered = json.loads(sched.read_bytes()) | {"row_collapse_escapes": {second: escapes[first]}}
+    with pytest.raises(ValueError, match="the unit still offers"):
+        pqx_schedule_info(offered)
+
+
+def test_frontier_selection_never_defaults_a_pact_scope():
+    with pytest.raises(ValueError, match="receipt-bound payload bpp scope"):
+        selector._measured_bpp_accounting({"quantizable_params": 10}, pact=True)
+    assert selector._measured_bpp_accounting({"bpp_scope": promotion.PQX_PAYLOAD_BPP_SCOPE}, pact=True)[0] == (
+        promotion.PQX_PAYLOAD_BPP_SCOPE)

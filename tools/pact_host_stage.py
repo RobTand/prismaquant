@@ -34,8 +34,13 @@ def host_stage_command(stage, operands, *, environ, executable):
         raise SystemExit("a launcher image digest names a container stage, not a host stage")
     # All host imports need the full producer tree used by export-arm.
     tree = _spec["pinned_tessera_mount"](CHECKOUT, "export-arm")["source"]
-    env = dict(environ, PYTHONPATH=f"{CHECKOUT}{os.pathsep}{tree}", PYTHONDONTWRITEBYTECODE="1",
-               **{_spec["SAFE_PATH_ENV"]: "1"})
+    # Native solver and Rayon threads use the CPUs that Flux admitted, unless the caller sets them.
+    try:
+        threads = str(max(1, len(os.sched_getaffinity(0))))
+    except (AttributeError, OSError):
+        threads = str(os.cpu_count() or 1)
+    env = {"PACT_SOLVE_THREADS": threads, "RAYON_NUM_THREADS": threads} | dict(
+        environ, PYTHONPATH=f"{CHECKOUT}{os.pathsep}{tree}", PYTHONDONTWRITEBYTECODE="1", **{_spec["SAFE_PATH_ENV"]: "1"})
     if worker:
         if not (Path(tree) / "tessera/__init__.py").is_file():
             raise ValueError("missing pinned Tessera package")

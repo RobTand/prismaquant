@@ -1,4 +1,4 @@
-"""Compare the built binary with the reference at each existing PACT solve."""
+"""Check the pinned engine against the Cartesian test oracle and recorded frontier bytes."""
 from collections import Counter
 from dataclasses import replace
 from fractions import Fraction
@@ -25,17 +25,11 @@ reference = exact.solve_pact_v2
 counts = Counter()
 
 
-def compare(problem, *, backend="python", **kwargs):
-    if backend == "rust":
-        return reference(problem, backend=backend, **kwargs)
-    expected = reference(problem, backend="python", **kwargs)
-    native = reference(problem, backend="rust", **kwargs)
-    assert (native.status, native.complete, native.points) == (expected.status, expected.complete, expected.points)
-    if kwargs["goal"] == "frontier":
-        assert native.dominance_checks == expected.dominance_checks
+def compare(problem, **kwargs):
+    native = reference(problem, **kwargs)
     counts[native.status] += 1
     counts["points"] += len(native.points)
-    return expected
+    return native
 
 
 def fuzz(seed):
@@ -86,7 +80,7 @@ def main():
         historical = Path("tests/fixtures/pact_v2_frontier_292083c93.json").read_bytes()
         provenance = ("solver_backend", "solver_binary_sha256", "replay_backend", "independent_python_verified")
         assert codec.encoded({k: v for k, v in doc.items() if k not in provenance}) == historical
-        assert tuple(doc[k] for k in provenance) == ("rust", os.environ["PACT_SOLVE_RS_SHA256"], "rust", True)
+        assert tuple(doc[k] for k in provenance) == ("rust", os.environ["PACT_SOLVE_RS_SHA256"], None, True)
         raw = codec.encoded(doc)
         for p in doc["points"]:
             assert binder.replay_pareto_v2(doc, raw, codec.sha256(doc), point_id=p["point_id"],
@@ -104,11 +98,9 @@ def main():
         assert {k: recovered[k] for k in points[-1]["assignment"]} == points[-1]["assignment"]
     with TemporaryDirectory() as tmp:
         inputs = decode_batch_solve_inputs(Path(tmp)) | {"goal": "frontier", "max_loss_rel": "1/199"}
-        python = binder.solve_and_publish_v2(**inputs, backend="python")
-        native = binder.solve_and_publish_v2(**inputs, backend="rust")
+        native = binder.solve_and_publish_v2(**inputs)
         assert native["independent_python_verified"] is True
-        for key in ("points", "selected_point_id", "latency_selection"):
-            assert codec.encoded(native[key]) == codec.encoded(python[key])
+        assert native["selected_point_id"] == native["latency_selection"]["selected_point_id"]
     for seed in range(96):
         problem = fuzz(560900 + seed)
     pair = cases.plan([cases.option("x", str(i), loss=i, wire=i, resident=(i,), ticks=(i,)) for i in (0, 1)])
