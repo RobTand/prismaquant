@@ -29,6 +29,7 @@ tile maximum, with no LDL feedback. Zero clips are required after storage.
 All GEMMs run at IEEE FP32 precision, which the recorded ``precision="ieee_fp32"`` states.
 """
 from dataclasses import dataclass
+import math
 
 from . import utq_spec
 from .exl3_pool import CacheKey
@@ -67,6 +68,8 @@ class UtqEncoded:
     precision: str = "ieee_fp32"
     candidate: str = "ldl"
     metric: str = "damped_gram"
+    sigma_reg: float = SIGMA_REG
+    beta: float = 1.0
 
 
 def _perm(device):
@@ -90,9 +93,46 @@ def unpack_tiles(x, m):
     return x[:, slots].reshape(m // 16, -1, 16, 16).transpose(1, 2).reshape(m, -1)
 
 
+def _check_sigma(sigma_reg):
+    _check_encode(not isinstance(sigma_reg, bool) and isinstance(sigma_reg, (int, float))
+                  and math.isfinite(sigma_reg) and float(sigma_reg) >= 0.0, "sigma_reg")
+    return float(sigma_reg)
+
+
+def _check_beta(beta):
+    _check_encode(not isinstance(beta, bool) and isinstance(beta, (int, float))
+                  and math.isfinite(beta) and 0.0 <= float(beta) <= 1.0, "beta")
+    return float(beta)
+
+
 def damped_gram(hess, sigma_reg=SIGMA_REG):
+    sigma = _check_sigma(sigma_reg)
     d = hess.diagonal()
-    return hess + sigma_reg * (0.9 * d + 0.1 * d.mean()).diag()
+    return hess + sigma * (0.9 * d + 0.1 * d.mean()).diag()
+
+
+def nk_schedule(n_samples, k_in, *, is_moe_expert=False):
+    """Empirically calibrated ``(beta, sigma_reg)`` rule over the sample-to-width ratio ``n_samples / k_in``.
+
+    Dense layers cap feedback at ``beta = 0.75`` (avoiding ``beta = 1.0`` finite-document overfitting) and scale
+    damping monotonically with ``k_in / n_samples``. Unblended routed MoE experts cap feedback at ``beta = 0.5``
+    and apply stronger crossing-regime damping to prevent held-out regressions from routing burstiness."""
+    _check_encode(type(n_samples) is int and n_samples >= 0 and type(k_in) is int and k_in > 0
+                  and type(is_moe_expert) is bool, "nk_schedule inputs")
+    nk = float(n_samples) / float(k_in)
+    if is_moe_expert:
+        if nk < 4.5:
+            return 0.5, 1.0
+        if nk < 16.0:
+            return 0.5, 0.3
+        return 0.5, SIGMA_REG
+    if nk < 1.5:
+        return 0.75, 1.0
+    if nk < 2.5:
+        return 0.75, 0.3
+    if nk < 6.0:
+        return 0.75, 0.1
+    return 0.75, SIGMA_REG
 
 
 def _check_gram(hess, where):
@@ -196,15 +236,43 @@ def permute_gram(hess, perm):
 
 
 def _factors(h):
-    """Unit block-lower LDL factor of 16-input blocks and the pivot of each input."""
+    """Cholesky factor, unit block-lower 16-input LDL factor, and per-input block pivot of ``h``."""
     import torch
 
     m = len(h)
-    lower = torch.linalg.cholesky(h).reshape(m, -1, 16)
+    chol = torch.linalg.cholesky(h)
+    lower = chol.reshape(m, -1, 16)
     blocks = lower.view(m // 16, 16, -1, 16).diagonal(dim1=0, dim2=2).permute(2, 0, 1)
     piv = blocks.square().sum(2).reshape(m, 1)
     lower = torch.bmm(lower.transpose(0, 1), torch.linalg.inv(blocks)).transpose(0, 1).reshape(m, m)
-    return lower, piv
+    return chol, lower, piv
+
+
+def exact_omega(chol, lower, beta):
+    """Exact damped-LDL trellis search weights ``omega_i(beta) = ||row_i((I + beta (L - I))^{-1} C)||_2^2``.
+
+    Matches ``diag(H)`` at ``beta = 0`` and the block LDL pivot ``piv`` at ``beta = 1``."""
+    import torch
+
+    beta = _check_beta(beta)
+    _check_encode(isinstance(chol, torch.Tensor) and isinstance(lower, torch.Tensor)
+                  and chol.ndim == 2 and lower.ndim == 2 and chol.shape == lower.shape
+                  and chol.shape[0] == chol.shape[1] and chol.shape[0] > 0 and chol.shape[0] % 16 == 0
+                  and bool(torch.isfinite(chol).all()) and bool(torch.isfinite(lower).all()),
+                  "exact_omega factors")
+    m = chol.shape[0]
+    if beta == 0.0:
+        return chol.square().sum(dim=1, keepdim=True)
+    if beta == 1.0:
+        blocks = chol.reshape(m, -1, 16).view(m // 16, 16, -1, 16).diagonal(dim1=0, dim2=2).permute(2, 0, 1)
+        return blocks.square().sum(2).reshape(m, 1)
+    blocks_m = m // 16
+    strict = lower.reshape(blocks_m, 16, blocks_m, 16).clone()
+    idx = torch.arange(blocks_m, device=lower.device)
+    strict[idx, :, idx, :] = 0
+    eye = torch.eye(m, dtype=lower.dtype, device=lower.device)
+    solved = torch.linalg.solve_triangular(eye + beta * strict.reshape(m, m), chol, upper=False, unitriangular=True)
+    return solved.square().sum(dim=1, keepdim=True)
 
 
 def _axis(w, order, live_in, live_out, balance=None):
@@ -327,12 +395,14 @@ def _pack(backend, codes, k2, m, n):
     return out.view(m // 16, n // 16, 8 * k2)
 
 
-def _ldl_codes(backend, w, h, u, v, k2, book_rms):
+def _ldl_codes(backend, w, h, u, v, k2, book_rms, *, beta=1.0):
     import torch
 
+    beta = _check_beta(beta)
     m, n = w.shape
-    lower, piv = _factors(h)
-    physical = pack_tiles(piv.sqrt() * u * v)
+    chol, lower, _ = _factors(h)
+    omega = exact_omega(chol, lower, beta)
+    physical = pack_tiles(omega.sqrt() * u * v)
     gain = physical / physical.square().mean(1, keepdim=True).sqrt().clamp_min(1e-30)
     u = u * _grid_gain(backend, pack_tiles(w / u / v), gain, physical, k2, book_rms)
     gain = gain.view(m // 16, n // 16, 256)
@@ -340,7 +410,12 @@ def _ldl_codes(backend, w, h, u, v, k2, book_rms):
     codes = torch.empty((m // 16 * (n // 16), 256), dtype=torch.int16, device=w.device)
     for i in range(m - 16, -1, -16):
         rows = slice(i, i + 16)
-        target = w[rows] + lower[i + 16:, rows].T @ err[i + 16:]
+        if beta == 0.0:
+            target = w[rows]
+        elif beta == 1.0:
+            target = w[rows] + lower[i + 16:, rows].T @ err[i + 16:]
+        else:
+            target = w[rows] + beta * (lower[i + 16:, rows].T @ err[i + 16:])
         tiles = slice(i // 16 * (n // 16), (i // 16 + 1) * (n // 16))
         y, codes[tiles] = _search(backend, pack_tiles(target / u[rows] / v), gain[i // 16], k2)
         inner[rows] = unpack_tiles(y, 16)
@@ -357,7 +432,8 @@ def _direct_codes(backend, w, h, u, v, k2):
     return unpack_tiles(y, m), codes
 
 
-def encode_utq_linear(weight, hess, rate, *, backend=None, order=2, sigma_reg=SIGMA_REG, routed=False):
+def encode_utq_linear(weight, hess, rate, *, backend=None, order=2, sigma_reg=None, beta=None, n_samples=None,
+                      is_moe_expert=False, routed=False):
     """Encode one Linear ``weight [N, K]`` with its raw input Gram ``hess [K, K]`` on the encoder rows."""
     import torch
     from .ieee_matmul import ieee_matmul_ctx
@@ -370,10 +446,22 @@ def encode_utq_linear(weight, hess, rate, *, backend=None, order=2, sigma_reg=SI
     hess = hess.detach().float()
     _check_encode(hess.shape == (m, m) and torch.isfinite(w).all() and torch.isfinite(hess).all()
              and torch.allclose(hess, hess.T) and (hess.diagonal() >= 0).all(), "nonfinite weight or invalid Gram")
+    if n_samples is not None:
+        sched_beta, sched_sigma = nk_schedule(n_samples, m, is_moe_expert=is_moe_expert)
+    else:
+        _check_encode(type(is_moe_expert) is bool, "is_moe_expert")
+        sched_beta, sched_sigma = 1.0, SIGMA_REG
+    resolved_sigma = _check_sigma(sched_sigma if sigma_reg is None else sigma_reg)
+    if routed:
+        if beta is not None:
+            _check_encode(_check_beta(beta) == 0.0, "routed candidate does not use LDL beta feedback")
+        resolved_beta = 0.0
+    else:
+        resolved_beta = _check_beta(sched_beta if beta is None else beta)
     live_in, live_out = (w != 0).any(1), (w != 0).any(0)
     with ieee_matmul_ctx():
         silent = not bool((hess.diagonal() > 0).any())
-        h = torch.eye(m, device=w.device) if silent else damped_gram(hess, sigma_reg)
+        h = torch.eye(m, device=w.device) if silent else damped_gram(hess, resolved_sigma)
         metric = "identity" if silent else "routed_gram" if routed else "damped_gram"
         book = utq_spec.codeword_values(torch.arange(65536, device=w.device)).float()
         book_rms = book.square().mean().sqrt()
@@ -397,7 +485,7 @@ def encode_utq_linear(weight, hess, rate, *, backend=None, order=2, sigma_reg=SI
             candidate = f"routed_{candidate}_cover_tile"
         else:
             u, v = _axis(w, order, live_in, live_out)
-            inner, codes, u = _ldl_codes(backend, w, h, u, v, k2, book_rms)
+            inner, codes, u = _ldl_codes(backend, w, h, u, v, k2, book_rms, beta=resolved_beta)
             u, v = _refit(w, inner, h, u, v, live_in, live_out)
             su, sv, scale_dtype = store_scales(*_dead_zero(u, v, live_in, live_out), live_in, live_out)
             candidate = "ldl"
@@ -405,11 +493,12 @@ def encode_utq_linear(weight, hess, rate, *, backend=None, order=2, sigma_reg=SI
         e = w - inner * su.float()[:, None] * sv.float()
         proxy = float((e * (h @ e)).sum(dtype=torch.float64))
     tensors = {"ext.trellis": trellis, "utq1": torch.tensor(utq_spec.MARKER, dtype=torch.int32), "su": su, "sv": sv}
-    return UtqEncoded(rate, tensors, scale_dtype, proxy, candidate=candidate, metric=metric)
+    return UtqEncoded(rate, tensors, scale_dtype, proxy, candidate=candidate, metric=metric,
+                      sigma_reg=resolved_sigma, beta=resolved_beta)
 
 
 def encode_pool(weights, grams, rates, *, encode_rows, fit_rows, source_id, encoder_version, backend=None,
-                order=2, routed=False):
+                order=2, routed=False, sigma_reg=None, beta=None, sample_counts=None, moe_units=()):
     """One pool identity for every rate (H3): keys differ only in unit, rate and stored scale type.
 
     The encoder rows must share no sequence with the B2 fit draw (H2), else ``TraceDisjointnessError``. ``cal_id`` is
@@ -417,14 +506,29 @@ def encode_pool(weights, grams, rates, *, encode_rows, fit_rows, source_id, enco
     from .tensor_digests import token_ids_int32_sha256
 
     require_disjoint_rows(encode_rows, fit_rows)
+    if sample_counts is not None:
+        _check_encode(isinstance(sample_counts, dict) and all(u in sample_counts for u in weights),
+                      "sample_counts must provide an entry for every encoded unit")
+    moe_set = set(moe_units)
+    _check_encode(all(type(u) is str for u in moe_set), "moe_units must contain string unit names")
     cal_id = token_ids_int32_sha256([encode_rows])
     backend = encoder_backend(backend)
     pool = {}
     for unit, weight in weights.items():
+        unit_samples = None if sample_counts is None else sample_counts[unit]
+        unit_is_moe = unit in moe_set
         for rate in rates:
-            encoded = encode_utq_linear(weight, grams[unit], rate, backend=backend, order=order, routed=routed)
-            key = CacheKey(unit, rate, utq_spec.CODEBOOK, source_id, cal_id, encoder_version, SIGMA_REG, GAIN_SEED,
-                           "routed_cover_tile" if routed else f"refit_p{order}", encoded.precision,
+            encoded = encode_utq_linear(weight, grams[unit], rate, backend=backend, order=order,
+                                        sigma_reg=sigma_reg, beta=beta, n_samples=unit_samples,
+                                        is_moe_expert=unit_is_moe, routed=routed)
+            if routed:
+                mode = "routed_cover_tile"
+            elif encoded.beta == 1.0:
+                mode = f"refit_p{order}"
+            else:
+                mode = f"refit_p{order}_b{encoded.beta:g}"
+            key = CacheKey(unit, rate, utq_spec.CODEBOOK, source_id, cal_id, encoder_version, encoded.sigma_reg,
+                           GAIN_SEED, mode, encoded.precision,
                            quant_format=utq_spec.QUANT_FORMAT, scale_dtype=encoded.scale_dtype)
             pool[unit, utq_spec.format_utq_name(rate)] = key, encoded
     return pool

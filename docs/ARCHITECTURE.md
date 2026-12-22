@@ -35630,9 +35630,13 @@ checks the returned marker, layout and FP16 scales, and it refuses BF16 scales
 in the strict profile. Upstream `refit_scales` does not weight `su`. We do not
 fork exllamav3. `prismaquant/exl3_cache.py:1` publishes one safetensors file
 for each linear and rate, without replacement. A lookup without a digest pin
-reads only the header, which binds the cache key. When the fit draw is
-completion-scoped, `OutputFisher` samples and normalizes only completion
-targets. Its provenance then records `token_scope`.
+reads only the header, which binds the cache key. When the fit draw is completion-scoped, `OutputFisher` samples and normalizes
+only completion targets (its provenance records `token_scope`), and
+`capture_hessians` masks terminal input Grams (`lm_head` and dense/shared-expert
+MLP projections on the final decoder layer, recording
+`terminal_input_gram_token_scope: "completion"`) while leaving inner KV-carrying
+layers unmasked. `token_weighted_gram` and `damped_gradient_gram` provide FP64
+gradient-weighted and trace-matched blended input Grams for deeper layers.
 
 PR 3 lets Stage 1 read a pinned EXL3 pool. It checks the cache key and
 padded dimensions before it decodes the weight in the teacher dtype.
@@ -35826,13 +35830,21 @@ like `tessera-quant`: an archive URL with a SHA-256 hash in
 frozen UTQ1 encoder contract around the `pqx_ext.encode` search and packer
 with the exact tensor ABI (FP32 targets, FP16 gains, I16 codes, FP32 values,
 `[T, 256]`; packer `[T, 256]` to `[T, 8*k2]`). It handles dead channels, a zero
-weight or Gram, and a routed candidate with a coverage floor. `encode_pool`
-refuses a B2 fit row that is also an encoder row, and gives every rate one pool
-identity. `encode_pool` returns entries in memory: no campaign stage runs it or
-publishes its entries yet, so UTQ1 encoder entries come from an external
-producer. `CacheKey` (`prismaquant/exl3_pool.py:1`) accepts `quant_format="utq1"`.
-CPU tests use a fake backend that enforces the ABI checks of the C++ entry
-points; the real wheel is not in the CPU test image.
+weight or Gram, and a routed candidate with a coverage floor. It also provides
+`nk_schedule` (empirical `n/K`-band `(beta, sigma_reg)` selection for dense
+layers capped at `beta=0.75` and unblended routed MoE experts capped at
+`beta=0.5`), `exact_omega` (`||row_i((I + beta (L - I))^{-1} C)||_2^2` exact
+search weights for damped LDL feedback), `nearmiss_gram` (`NEARMISS_TOP_M=4096`)
+and `shrink_cold_expert_gram` (Empirical-Bayes `alpha = K / (n_observed + K)`
+cold-expert shrinkage), and zero-byte FFN snake anti-clustering permutation
+helpers (`ffn_anticluster_permutation`, `permute_gated_ffn`, `permute_gram`).
+`encode_pool` refuses a B2 fit row that is also an encoder row, encodes
+non-unit `beta` and resolved `sigma_reg` into `CacheKey`, and gives every rate
+one pool identity. `encode_pool` returns entries in memory: no campaign stage
+runs it or publishes its entries yet, so UTQ1 encoder entries come from an
+external producer. `CacheKey` (`prismaquant/exl3_pool.py:1`) accepts
+`quant_format="utq1"`. CPU tests use a fake backend that enforces the ABI
+checks of the C++ entry points; the real wheel is not in the CPU test image.
 
 **Stage 2 PQX prices (UTQ step 6).** `assemble_exl3_prices` is the PQX lane. It
 prices each row by measured `b2`. `validate_pqx_assignment` prices resident

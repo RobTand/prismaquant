@@ -327,3 +327,101 @@ def test_ffn_anticluster_permutation_spreads_hot_units_and_preserves_exact_ffn_o
     bad_perm[1] = bad_perm[0]
     with pytest.raises(ValueError, match="bijection"):
         utq_encode.permute_gated_ffn(wg, wu, wd, bad_perm)
+
+
+def test_exact_omega_matches_direct_inverse_and_quadratic_error_identity():
+    gen = torch.Generator().manual_seed(29)
+    m = 48
+    x = torch.randn(96, m, generator=gen, dtype=torch.float64)
+    h = (x.T @ x + 0.05 * torch.eye(m, dtype=torch.float64)).float()
+    chol, lower, piv = utq_encode._factors(h)
+
+    # Exact boundaries: beta=0 -> diag(H), beta=1 -> block LDL pivot.
+    assert torch.allclose(utq_encode.exact_omega(chol, lower, 0.0).flatten(), h.diagonal(), rtol=1e-5, atol=1e-5)
+    assert torch.equal(utq_encode.exact_omega(chol, lower, 1.0), piv)
+
+    # Independent FP64 inverse oracle and exact quadratic feedback identity err^T H err == delta^T (S S^T) delta.
+    strict = lower.double().reshape(m // 16, 16, m // 16, 16).clone()
+    idx = torch.arange(m // 16)
+    strict[idx, :, idx, :] = 0.0
+    strict = strict.reshape(m, m)
+    eye = torch.eye(m, dtype=torch.float64)
+    delta = torch.randn(m, 8, generator=gen, dtype=torch.float64)
+    for beta in (0.25, 0.5, 0.75):
+        s_mat = torch.linalg.inv(eye + beta * strict) @ chol.double()
+        expected = (s_mat @ s_mat.T).diagonal().reshape(m, 1).float()
+        actual = utq_encode.exact_omega(chol, lower, beta)
+        assert torch.allclose(actual, expected, rtol=1e-5, atol=1e-5)
+        # Verify reverse-block feedback recursion (I + beta (L - I)^T) err = delta has loss tr(delta^T S S^T delta).
+        err = torch.zeros_like(delta)
+        for i in range(m - 16, -1, -16):
+            rows = slice(i, i + 16)
+            err[rows] = delta[rows] - beta * (strict[i + 16:, rows].T @ err[i + 16:])
+        loss_from_err = float((err * (h.double() @ err)).sum())
+        loss_from_s = float(((s_mat.T @ delta).square()).sum())
+        assert loss_from_err == pytest.approx(loss_from_s, rel=1e-6)
+
+    for bad_beta in (-0.1, 1.1, True, float("nan")):
+        with pytest.raises(ValueError, match="beta"):
+            utq_encode.exact_omega(chol, lower, bad_beta)
+    with pytest.raises(ValueError, match="exact_omega"):
+        utq_encode.exact_omega(torch.eye(15), torch.eye(15), 0.5)
+
+
+def test_nk_schedule_bands_and_encode_pool_provenance():
+    # Dense layer bands (cap beta=0.75, monotonic sigma).
+    assert utq_encode.nk_schedule(48, 48) == (0.75, 1.0)
+    assert utq_encode.nk_schedule(96, 48) == (0.75, 0.3)
+    assert utq_encode.nk_schedule(192, 48) == (0.75, 0.1)
+    assert utq_encode.nk_schedule(524288, 2048) == (0.75, utq_encode.SIGMA_REG)
+    # Routed MoE expert bands (cap beta=0.5 across all regimes, strong crossing damping).
+    assert utq_encode.nk_schedule(512, 512, is_moe_expert=True) == (0.5, 1.0)
+    assert utq_encode.nk_schedule(4096, 512, is_moe_expert=True) == (0.5, 0.3)
+    assert utq_encode.nk_schedule(65536, 512, is_moe_expert=True) == (0.5, utq_encode.SIGMA_REG)
+
+    for bad in ((-1, 48, False), (True, 48, False), (48, 0, False), (48, 48, 1)):
+        with pytest.raises(ValueError, match="nk_schedule"):
+            utq_encode.nk_schedule(bad[0], bad[1], is_moe_expert=bad[2])
+
+    class RecordingBackend(StreamBackend):
+        def __init__(self, seed):
+            super().__init__(seed)
+            self.gains = []
+
+        def utq_trellis_search(self, x, gain, k2, codes, values, work, *, prev=None, cut=0, affine=False):
+            self.gains.append(gain.clone())
+            return super().utq_trellis_search(x, gain, k2, codes, values, work, prev=prev, cut=cut, affine=affine)
+
+    weights, grams = _inputs(37)
+    rec_b0 = RecordingBackend(41)
+    enc_b0 = utq_encode.encode_utq_linear(weights["a"], grams["a"], 4, backend=rec_b0, beta=0.0, sigma_reg=0.3)
+    assert enc_b0.beta == 0.0 and enc_b0.sigma_reg == 0.3
+    h_b0 = utq_encode.damped_gram(grams["a"], 0.3)
+    w_hat = utq_spec.render_utq1(enc_b0.tensors["ext.trellis"], enc_b0.tensors["su"], enc_b0.tensors["sv"], 4)
+    e = (weights["a"] - w_hat).T.contiguous()
+    assert float((e * (h_b0 @ e)).sum(dtype=torch.float64)) == pytest.approx(enc_b0.proxy_error, rel=1e-5)
+
+    # Check beta=0.75 vs beta=1.0 produce different normalized search gains via exact_omega.
+    rec_b75, rec_b10 = RecordingBackend(41), RecordingBackend(41)
+    utq_encode.encode_utq_linear(weights["a"], grams["a"], 4, backend=rec_b75, beta=0.75)
+    utq_encode.encode_utq_linear(weights["a"], grams["a"], 4, backend=rec_b10, beta=1.0)
+    assert not torch.equal(rec_b75.gains[1], rec_b10.gains[1])
+
+    # Pool encoding records resolved (sigma_reg, beta) into CacheKey without colliding with legacy beta=1.0 keys.
+    encode_rows, fit_rows = torch.tensor([[1, 2, 3]]), torch.tensor([[4, 5, 6]])
+    pool = utq_encode.encode_pool(
+        weights, grams, (4,), encode_rows=encode_rows, fit_rows=fit_rows, backend=StreamBackend(43),
+        sample_counts={"a": 48, "b": 512}, moe_units=("a",), **IDENTITY,
+    )
+    key_a, enc_a = pool["a", utq_spec.format_utq_name(4)]
+    key_b, enc_b = pool["b", utq_spec.format_utq_name(4)]
+    assert (enc_a.beta, enc_a.sigma_reg) == (0.5, 1.0)
+    assert (key_a.sigma_reg, key_a.out_scales_mode) == (1.0, "refit_p2_b0.5")
+    assert (enc_b.beta, enc_b.sigma_reg) == (0.75, utq_encode.SIGMA_REG)
+    assert (key_b.sigma_reg, key_b.out_scales_mode) == (utq_encode.SIGMA_REG, "refit_p2_b0.75")
+
+    with pytest.raises(ValueError, match="sample_counts"):
+        utq_encode.encode_pool(weights, grams, (4,), encode_rows=encode_rows, fit_rows=fit_rows,
+                               backend=StreamBackend(43), sample_counts={"a": 48}, **IDENTITY)
+    with pytest.raises(ValueError, match="routed"):
+        utq_encode.encode_utq_linear(weights["a"], grams["a"], 6, backend=StreamBackend(43), routed=True, beta=0.5)
