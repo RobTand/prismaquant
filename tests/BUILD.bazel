@@ -5961,6 +5961,7 @@ pq_py_test(
         "tessera_runtime_contract_v72_fixtures.py",
         "tessera_serving_identity_snapshot.py",
         "tessera_withdrawn_v38.py",
+        "verify_m3_parity.py",
     ],
     timeout = "moderate",
 )
@@ -6829,6 +6830,7 @@ pq_py_test(
         "tessera_runtime_contract_v72_fixtures.py",
         "tessera_serving_identity_snapshot.py",
         "tessera_withdrawn_v38.py",
+        "verify_m3_parity.py",
     ],
     timeout = "moderate",
 )
@@ -8429,6 +8431,7 @@ pq_py_test(
         "tessera_runtime_contract_v72_fixtures.py",
         "tessera_serving_identity_snapshot.py",
         "tessera_withdrawn_v38.py",
+        "verify_m3_parity.py",
     ],
     shard_count = 2,
     timeout = "long",
@@ -9451,6 +9454,7 @@ pq_py_test(
         "tessera_runtime_contract_v72_fixtures.py",
         "tessera_serving_identity_snapshot.py",
         "tessera_withdrawn_v38.py",
+        "verify_m3_parity.py",
     ],
     timeout = "moderate",
 )
@@ -9815,6 +9819,7 @@ pq_py_test(
         "tessera_runtime_contract_v72_fixtures.py",
         "tessera_serving_identity_snapshot.py",
         "tessera_withdrawn_v38.py",
+        "verify_m3_parity.py",
     ],
     timeout = "moderate",
 )
@@ -21956,6 +21961,7 @@ pq_py_test(
         "tessera_runtime_contract_v72_fixtures.py",
         "tessera_serving_identity_snapshot.py",
         "tessera_withdrawn_v38.py",
+        "verify_m3_parity.py",
     ],
     timeout = "moderate",
 )
@@ -22719,6 +22725,7 @@ pq_py_test(
         "tessera_runtime_contract_v72_fixtures.py",
         "tessera_serving_identity_snapshot.py",
         "tessera_withdrawn_v38.py",
+        "verify_m3_parity.py",
     ],
     timeout = "moderate",
 )
@@ -24094,6 +24101,16 @@ pq_py_test(
         "//:tools/pq_profile_child",
         "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_utq_dual_gn",
+    path = "tests/test_utq_dual_gn.py",
+    library = ":test_utq_dual_gn_lib",
+    deps = [
         ":conftest",
     ],
     timeout = "moderate",
@@ -26293,6 +26310,22 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_library(
+    name = "verify_m3_parity",
+    srcs = [
+        "verify_m3_parity.py",
+    ],
+    data = [
+        "verify_m3_parity.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/utq_encode_fast",
+        "@pq_pip//numpy",
+        "@pq_pip//torch",
+    ],
+)
+
 filegroup(
     name = "files/g3job",
     srcs = glob(["g3job/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
@@ -26913,6 +26946,7 @@ pq_py_test(
         "tessera_runtime_contract_v72_fixtures.py",
         "tessera_serving_identity_snapshot.py",
         "tessera_withdrawn_v38.py",
+        "verify_m3_parity.py",
     ],
     timeout = "moderate",
 )
@@ -27882,6 +27916,7 @@ pq_py_test(
         "tessera_runtime_contract_v72_fixtures.py",
         "tessera_serving_identity_snapshot.py",
         "tessera_withdrawn_v38.py",
+        "verify_m3_parity.py",
     ],
     timeout = "moderate",
 )
@@ -28976,6 +29011,7 @@ pq_py_test(
         "tessera_runtime_contract_v72_fixtures.py",
         "tessera_serving_identity_snapshot.py",
         "tessera_withdrawn_v38.py",
+        "verify_m3_parity.py",
     ],
     timeout = "moderate",
 )
@@ -30581,6 +30617,7 @@ pq_py_test(
         "tessera_runtime_contract_v72_fixtures.py",
         "tessera_serving_identity_snapshot.py",
         "tessera_withdrawn_v38.py",
+        "verify_m3_parity.py",
     ],
     timeout = "moderate",
 )
@@ -30674,6 +30711,7 @@ pq_py_test(
         "tessera_runtime_contract_v72_fixtures.py",
         "tessera_serving_identity_snapshot.py",
         "tessera_withdrawn_v38.py",
+        "verify_m3_parity.py",
     ],
     timeout = "moderate",
 )
@@ -32317,6 +32355,7 @@ pq_py_test(
         "tessera_runtime_contract_v72_fixtures.py",
         "tessera_serving_identity_snapshot.py",
         "tessera_withdrawn_v38.py",
+        "verify_m3_parity.py",
     ],
     timeout = "moderate",
 )
@@ -32361,6 +32400,19 @@ pq_py_library(
         "//:prismaquant/serve_constraints",
         "//:prismaquant/streamed_model_identity",
         "//:prismaquant/transient_charge_boundary",
+        "@pq_pip//pytest",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "test_utq_dual_gn_lib",
+    srcs = [
+        "test_utq_dual_gn.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/utq_dual_gn",
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
@@ -32500,6 +32552,12 @@ pq_py_test(
     path = "tests/test_pqx_compile.py",
     library = ":test_pqx_compile_lib",
     deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
     timeout = "moderate",
@@ -35855,6 +35913,7 @@ pq_py_test(
         "tessera_runtime_contract_v72_fixtures.py",
         "tessera_serving_identity_snapshot.py",
         "tessera_withdrawn_v38.py",
+        "verify_m3_parity.py",
     ],
     timeout = "moderate",
 )
@@ -36532,6 +36591,7 @@ pq_py_test(
         "tessera_producer_process.py",
         "tessera_serving_identity_snapshot.py",
         "tessera_withdrawn_v38.py",
+        "verify_m3_parity.py",
     ],
     timeout = "moderate",
 )
@@ -37696,6 +37756,7 @@ pq_py_test(
         "tessera_runtime_contract_v72_fixtures.py",
         "tessera_serving_identity_snapshot.py",
         "tessera_withdrawn_v38.py",
+        "verify_m3_parity.py",
     ],
     timeout = "moderate",
 )
@@ -42972,6 +43033,7 @@ pq_py_test(
         "tessera_runtime_contract_v72_fixtures.py",
         "tessera_serving_identity_snapshot.py",
         "tessera_withdrawn_v38.py",
+        "verify_m3_parity.py",
     ],
     timeout = "moderate",
 )
@@ -45053,6 +45115,7 @@ pq_py_test(
         "tessera_runtime_contract_v72_fixtures.py",
         "tessera_serving_identity_snapshot.py",
         "tessera_withdrawn_v38.py",
+        "verify_m3_parity.py",
     ],
     timeout = "moderate",
 )
@@ -45100,6 +45163,36 @@ pq_py_test(
         ":test_no_new_seals_lib",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_pqx_universal_mixed_lib",
+    srcs = [
+        "test_pqx_universal_mixed.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/exl3_cache",
+        "//:prismaquant/exl3_compile",
+        "//:prismaquant/exl3_pool",
+        "//:prismaquant/exl3_spec",
+        "//:prismaquant/format_registry",
+        "//:prismaquant/joint_served_activation",
+        "//:prismaquant/pact_campaign_mixed",
+        "//:prismaquant/pact_campaign_plan",
+        "//:prismaquant/pact_campaign_probe",
+        "//:prismaquant/pact_campaign_wire",
+        "//:prismaquant/pact_exact_v2",
+        "//:prismaquant/pact_platform_tiers",
+        "//:prismaquant/pact_v2_binder",
+        "//:prismaquant/pqx_native_encode",
+        "//:prismaquant/stock_formats",
+        "//:prismaquant/utq_spec",
+        ":pqx_release_fixtures",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+    ],
 )
 
 pq_py_test(
@@ -47578,6 +47671,24 @@ pq_py_test(
     path = "tests/test_canonical_json_normalized.py",
     library = ":test_canonical_json_normalized_lib",
     deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_pqx_universal_mixed",
+    path = "tests/test_pqx_universal_mixed.py",
+    library = ":test_pqx_universal_mixed_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
     timeout = "moderate",
