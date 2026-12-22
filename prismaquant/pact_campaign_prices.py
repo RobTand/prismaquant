@@ -10,7 +10,7 @@ from .pact_campaign_io import (
     Wave2CRecords, campaign_experts, catalog_roles, cell_attests_launch, pin, pinned_bytes, read_pin, recorded_wave2c, recorded_wave2c_runtime,
     require, require_campaign_runtime, require_plan_serving_image, role_digest, sensitivity_shards_digest, source_model_accounting, write,
 )
-from .pact_campaign_mixed import exl3_block_options, lookup_prices, campaign_mixed_specs, check_anchor_roles, wire_cells, modeled_frame, modeled_roles_digest, frame_key, require_producer_catalog
+from .pact_campaign_mixed import pqx_block_options, lookup_prices, campaign_mixed_specs, check_anchor_roles, wire_cells, modeled_frame, modeled_roles_digest, frame_key, require_producer_catalog
 from .pact_platform_tiers import allowed_formats_for_tier, resolve_unified_memory
 from .pact_checkpoint_files import (
     catalog_stored_blobs, frame_identity, frame_price_identity, require_stored_blobs, sidecar_frame_identity,
@@ -296,7 +296,7 @@ def _apply_pqx_zero_visit_prior(units, costs, visits, routing_mass, unrouted, sp
     menus, and reconstructs every cohort in a single pass from raw observations so pre-priored rows are verified
     without double-application.
     """
-    from .exl3_spec import resolve_moe_expert_role
+    from .pqx_spec import resolve_moe_expert_role
     from .pact_routed_tiered_dp import DEFAULT_PRIOR_BETA, apply_zero_visit_prior
 
     prior_beta = spec.get("zero_visit_prior_beta", DEFAULT_PRIOR_BETA)
@@ -431,15 +431,15 @@ def _apply_pqx_zero_visit_prior(units, costs, visits, routing_mass, unrouted, sp
     return dict(beta=prior_beta, source=_ZERO_VISIT_PRIOR_SOURCE, units=provenance_units)
 
 
-def assemble_exl3_prices(spec, base, output):
-    """The PQX lane: EXL3 (mul1/RTQ1), UTQ1, native FP8/NVFP4 and BF16 rows, all priced by measured B2."""
+def assemble_pqx_prices(spec, base, output):
+    """The PQX lane: UTQ1, native FP8, BF16 and legacy EXL3 (mul1/RTQ1) rows, all priced by measured B2."""
     from .utq_spec import is_utq_format_name, parse_utq_format_name
-    from .exl3_spec import NATIVE_LEAF_FORMATS, exl3_check_partition, parse_exl3_format_name
+    from .pqx_spec import NATIVE_LEAF_FORMATS, pqx_check_partition, parse_exl3_format_name
     from .pact_continuous_surface import measurement_protocol, require_b2_measurement, require_one_weight_delta
-    from .pact_v2_binder import (EXL3_BYTE_SCOPE, EXL3_COMPAT_STRICT, exl3_fixed_bytes, exl3_schedule_policy,
+    from .pact_v2_binder import (PQX_BYTE_SCOPE, PQX_COMPAT_STRICT, pqx_fixed_bytes, pqx_schedule_policy,
                                  extended_assignment_rate, unit_allows_half_bits)
 
-    compat_profile, must_understand, max_buckets, _ = exl3_schedule_policy(spec)
+    compat_profile, must_understand, max_buckets, _ = pqx_schedule_policy(spec)
     tokens = frozenset(must_understand)
     units, costs, protocol, contracts = spec["units"], {}, None, {}
     visits, routing_mass, unrouted, escapes = {}, {}, set(), {}
@@ -460,8 +460,8 @@ def assemble_exl3_prices(spec, base, output):
                                                               "sequence_batch")))
         if "k_probes" in doc:
             draw += measurement_protocol(doc)
-            require_one_weight_delta(contracts, doc, "different EXL3 B2 draw or token_scope")
-        require(protocol in (None, draw), "different EXL3 B2 draw or token_scope")
+            require_one_weight_delta(contracts, doc, "different PQX B2 draw or token_scope")
+        require(protocol in (None, draw), "different PQX B2 draw or token_scope")
         protocol = draw
         doc_visits = doc.get("sequences_with_gradient")
         if doc_visits is not None:
@@ -504,22 +504,22 @@ def assemble_exl3_prices(spec, base, output):
                 if half or type(rate) is not float:
                     costs[name][fmt] = row
             require(costs[name], f"{name}: every UTQ1 rate escapes; give it a native FP8 or BF16 format")
-    require(costs.keys() == units.keys() and costs, "incomplete EXL3 B2 unit roster")
+    require(costs.keys() == units.keys() and costs, "incomplete PQX B2 unit roster")
     zero_visit_prior = _apply_pqx_zero_visit_prior(units, costs, visits, routing_mass, unrouted, spec)
     fixed = {k: spec[k] for k in ("fixed_wire", "fixed_resident", "embedding", "ngram", "tables", "unified_memory") if k in spec}
-    wire, resident = exl3_fixed_bytes(fixed)
+    wire, resident = pqx_fixed_bytes(fixed)
     gated = spec.get("gated", True)
     fused = spec.get("fused_groups", [])
     if fused and "allowed_formats" in spec:  # Prune whole tuples only inside the allowed menu, so pruning stays exact.
         for name in {m for g in fused for m in g["members"]}:
             costs[name] = {f: row for f, row in costs[name].items() if f in spec["allowed_formats"]}
-    blocks = exl3_block_options(units, costs, gated=gated, degree=len(resident), phase_ms=spec.get("phase_ms", {"capacity": 0}),
+    blocks = pqx_block_options(units, costs, gated=gated, degree=len(resident), phase_ms=spec.get("phase_ms", {"capacity": 0}),
                                 compat_profile=compat_profile, must_understand=must_understand, fused_groups=fused,
                                 runtime=spec.get("runtime"), serving_target=spec.get("serving_target"))
     part = {k: spec[k] for k in ("partition",) if k in spec}
     if part:
-        exl3_check_partition(part["partition"], units, len(resident))
-    schedule = dict(lane="exl3", byte_scope=EXL3_BYTE_SCOPE, units=units, gated=gated, blocks=list(blocks),
+        pqx_check_partition(part["partition"], units, len(resident))
+    schedule = dict(lane="pqx", byte_scope=PQX_BYTE_SCOPE, units=units, gated=gated, blocks=list(blocks),
                     fixed=fixed, fixed_wire=wire, fixed_resident=resident, token_scope=protocol[0], **part)
     if protocol[1]:
         schedule["decode_always_a16"] = True
@@ -527,7 +527,7 @@ def assemble_exl3_prices(spec, base, output):
         schedule["zero_visit_prior"] = zero_visit_prior
     if escapes:
         schedule["row_collapse_escapes"] = escapes
-    if compat_profile != EXL3_COMPAT_STRICT or must_understand:
+    if compat_profile != PQX_COMPAT_STRICT or must_understand:
         schedule.update(compat_profile=compat_profile, must_understand=must_understand)
     if max_buckets is not None:
         schedule["max_buckets_per_layer"] = max_buckets
@@ -541,12 +541,12 @@ def assemble_exl3_prices(spec, base, output):
     if "allowed_formats" in spec:
         schedule = subset_priced_schedule(schedule, spec["allowed_formats"])
     ref = write(output, "schedule.json", codec.encoded(schedule))
-    return write(output, "prices.json", codec.encoded(dict(lane="exl3", schedule=ref, inputs=spec)))
+    return write(output, "prices.json", codec.encoded(dict(lane="pqx", schedule=ref, inputs=spec)))
 
 
 def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=None, *, replay_recipe=None):
-    if spec.get("lane") == "exl3":
-        return assemble_exl3_prices(spec, base, output)
+    if spec.get("lane") == "pqx":
+        return assemble_pqx_prices(spec, base, output)
     topo_doc = read_pin(base, spec["topology"]) if "topology" in spec else None
     planned = ModelTopology.from_json(topo_doc) if "topology" in spec else None
     pinned = {m: fmt for m, fmt in planned.fixed_wire_manifest.items() if fmt != "PASSTHROUGH"} if planned else {}

@@ -60,8 +60,8 @@ def test_weight_delta_contract_is_versioned_per_format_and_mixed_versions_are_di
 
 
 def test_exl3_decode_applies_scales_in_fp32_when_fp32_is_requested():
-    from prismaquant.exl3_pool import decode_linear_tensors
-    from prismaquant.exl3_spec import MUL1_MULTIPLIER
+    from prismaquant.pqx_pool import decode_linear_tensors
+    from prismaquant.pqx_spec import MUL1_MULTIPLIER
 
     class Ones:
         had_k = had_n = 128
@@ -180,10 +180,10 @@ def test_joint_b2_keeps_the_cross_terms_and_reduces_to_b2_for_one_unit():
 
 
 def test_pqx_prices_refuse_shards_with_different_precision_contracts(tmp_path):
-    """P1-08 negative: an old source-dtype EXL3 shard and a new FP32 shard cannot enter one decision."""
+    """P1-08 negative: an old source-dtype PQX shard and a new FP32 shard cannot enter one decision."""
     from prismaquant.digests import DIRECT_ASCII_STRICT as codec
     from prismaquant.pact_campaign_io import write
-    from prismaquant.pact_campaign_prices import assemble_exl3_prices
+    from prismaquant.pact_campaign_prices import assemble_pqx_prices
     from prismaquant.pact_campaign_probe import FP32_DELTA, SOURCE_DTYPE_DELTA
 
     protocol = dict(total_seqs=2, k_probes=4, seed_base=7, seq_len=8, token_scope="all", probe_distribution="rademacher",
@@ -193,12 +193,12 @@ def test_pqx_prices_refuse_shards_with_different_precision_contracts(tmp_path):
     def run(root, second):
         pins = [write(root, f"{n}.json", codec.encoded(dict(protocol, per_unit={n: {"EXL3_K3": {"b2": 1.0}}}, **c)))
                 for n, c in (("a", dict(weight_delta_contracts={"EXL3_K3": FP32_DELTA})), ("b", second))]
-        return assemble_exl3_prices(dict(units=units, sensitivity=pins), root, root)
+        return assemble_pqx_prices(dict(units=units, sensitivity=pins), root, root)
 
     (tmp_path / "ok").mkdir()
     (tmp_path / "mixed").mkdir()
     run(tmp_path / "ok", dict(weight_delta_contracts={"EXL3_K3": FP32_DELTA}))
-    with pytest.raises(ValueError, match="different EXL3 B2 draw"):
+    with pytest.raises(ValueError, match="different PQX B2 draw"):
         run(tmp_path / "mixed", dict(weight_delta_contract=SOURCE_DTYPE_DELTA))
 
 
@@ -207,7 +207,7 @@ def test_pqx_prices_accept_per_block_menus_that_share_each_contract(tmp_path):
     with another contract is still refused."""
     from prismaquant.digests import DIRECT_ASCII_STRICT as codec
     from prismaquant.pact_campaign_io import write
-    from prismaquant.pact_campaign_prices import assemble_exl3_prices
+    from prismaquant.pact_campaign_prices import assemble_pqx_prices
     from prismaquant.pact_campaign_probe import FP32_DELTA, SOURCE_DTYPE_DELTA
 
     protocol = dict(total_seqs=2, k_probes=4, seed_base=7, seq_len=8, token_scope="all", probe_distribution="rademacher",
@@ -219,12 +219,12 @@ def test_pqx_prices_accept_per_block_menus_that_share_each_contract(tmp_path):
                     weight_delta_contracts={"EXL3_K3": FP32_DELTA, "EXL3_K4": FP32_DELTA})
         head = dict(protocol, per_unit={"head": {"EXL3_K3": {"b2": 1.0}}}, weight_delta_contracts={"EXL3_K3": head_contract})
         pins = [write(root, f"{n}.json", codec.encoded(d)) for n, d in (("body", body), ("head", head))]
-        return assemble_exl3_prices(dict(units=units, sensitivity=pins), root, root)
+        return assemble_pqx_prices(dict(units=units, sensitivity=pins), root, root)
 
     (tmp_path / "ok").mkdir()
     (tmp_path / "mixed").mkdir()
     run(tmp_path / "ok", FP32_DELTA)
-    with pytest.raises(ValueError, match="different EXL3 B2 draw"):
+    with pytest.raises(ValueError, match="different PQX B2 draw"):
         run(tmp_path / "mixed", SOURCE_DTYPE_DELTA)
 
 
@@ -232,7 +232,7 @@ def test_pqx_prices_drop_a_collapsed_utq1_cell_and_refuse_an_unjudged_one(tmp_pa
     """WS-10b: a flagged cell leaves the menu of its unit with its evidence; the unit keeps its clean rate or its native format."""
     from prismaquant.digests import DIRECT_ASCII_STRICT as codec
     from prismaquant.pact_campaign_io import read_pin, write
-    from prismaquant.pact_campaign_prices import assemble_exl3_prices
+    from prismaquant.pact_campaign_prices import assemble_pqx_prices
     from prismaquant.pact_campaign_probe import FP32_DELTA, SOURCE_DTYPE_DELTA
 
     clean, flagged = (dict(rel_frob=0.6, max_row_rel_frob=3.0, reasons=r) for r in ([], ["rel_frob"]))
@@ -244,7 +244,7 @@ def test_pqx_prices_drop_a_collapsed_utq1_cell_and_refuse_an_unjudged_one(tmp_pa
         root = tmp_path / name
         root.mkdir()
         doc = dict(protocol, per_unit={"a": menu}, weight_delta_contracts={f: SOURCE_DTYPE_DELTA if f == "BF16" else FP32_DELTA for f in menu})
-        prices = read_pin(root, assemble_exl3_prices(dict(units=units, sensitivity=[write(root, "s.json", codec.encoded(doc))],
+        prices = read_pin(root, assemble_pqx_prices(dict(units=units, sensitivity=[write(root, "s.json", codec.encoded(doc))],
                                                           compat_profile="extended"), root, root))
         schedule = read_pin(root, prices["schedule"])
         return {f for menu in schedule["blocks"] for o in menu for f in o["assignment"].values()}, schedule.get("row_collapse_escapes")

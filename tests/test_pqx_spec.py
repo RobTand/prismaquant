@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from prismaquant import exl3_lane, exl3_spec as ex, format_registry as registry, lane_spec
+from prismaquant import exl3_lane, pqx_spec as ex, format_registry as registry, lane_spec, utq_lane
 from prismaquant.model_profiles.structure import EXPORT_LANES
 
 
@@ -15,7 +15,7 @@ def test_stdlib_and_lazy_imports():
     subprocess.run([sys.executable, "-S", "-c", """
 import sys
 before = set(sys.modules)
-from prismaquant import exl3_lane, exl3_spec
+from prismaquant import exl3_lane, pqx_spec
 roots = {m.partition('.')[0] for m in sys.modules.keys() - before}
 assert roots <= sys.stdlib_module_names | {'prismaquant'}, roots
 assert not any(m.startswith('prismaquant.tessera') for m in sys.modules)
@@ -27,12 +27,12 @@ assert 'torch' not in sys.modules and 'tessera' not in sys.modules
 
 
 def test_format_only_lane():
-    lane = lane_spec.lane_spec_for_container("exl3")
-    assert lane.id == lane.runtime == lane.quant_method == "exl3" and "exl3" in EXPORT_LANES
+    lane = lane_spec.lane_spec_for_container("pqx")
+    assert (lane.id, lane.runtime, lane.quant_methods) == ("pqx", "vllm-pqx", ("pqx", "exl3")) and "pqx" in EXPORT_LANES
     assert not lane.wired_architectures and not lane.served_activation_quantization.executes
-    assert lane_spec.lane_plugin("exl3") is exl3_lane
+    assert lane_spec.lane_plugin("pqx") is utq_lane
     for hook in ("serving_runtime_pin_path", "load_serving_runtime_pin"):
-        assert not hasattr(exl3_lane, hook)
+        assert not hasattr(exl3_lane, hook) and not hasattr(utq_lane, hook)
         assert lane_spec.single_lane_plugin(hook) is lane_spec.lane_plugin("tessera")
     fmt = "EXL3_K2P5"
     assert registry.format_family_of(fmt).name_prefix == "EXL3_"
@@ -41,10 +41,10 @@ def test_format_only_lane():
     spec = registry.get_format(fmt)
     assert spec.render_owner == "exl3" and spec.memory_bytes_for_shape((257, 129)) == 32004
     assert not spec.producer_eligible and not registry.format_is_producer_eligible(fmt, context_by_unit={})
-    assert not registry.output_head_formats(None, None, export_container="exl3")
+    assert not registry.output_head_formats(None, None, export_container="pqx")
     with pytest.raises(ValueError, match="encoded exl3_tensors"):
         spec.quantize_dequantize(None)
-    # FormatSpec's own lambda defaults do not pickle; its EXL3 accountant does.
+    # FormatSpec's own lambda defaults do not pickle; its PQX accountant does.
     assert spec == registry.get_format(fmt)
     assert pickle.loads(pickle.dumps(spec.bits_for_shape_fn)) == spec.bits_for_shape_fn
     for name in ("exl3_k4", " EXL3_K4", "Exl3_K4", None):
@@ -75,7 +75,7 @@ def test_exact_rates_and_canonical_names():
 @pytest.mark.parametrize("bad", [True, False, 0, -1, math.nan, math.inf, "2", None])
 def test_bad_numbers(bad):
     for fn in (ex.format_exl3_name, ex.validate_exl3_rate, ex.rate_to_q256, ex.q256_to_rate,
-               lambda x: ex.exl3_ngram_bytes(8, 128, x), lambda x: ex.balance_fp16_scales(x, 1, 1, 2)):
+               lambda x: ex.pqx_ngram_bytes(8, 128, x), lambda x: ex.balance_fp16_scales(x, 1, 1, 2)):
         with pytest.raises(ValueError):
             fn(bad)
 
@@ -88,17 +88,17 @@ def test_exact_storage():
     assert (padded.in_pad, padded.out_pad, padded.trellis_shape) == (256, 384, (16, 24, 40))
     assert (padded.bias_bytes, padded.resident_bytes, padded.disk_bytes) == (768, 32768, 32772)
     assert [ex.is_trellis_4k_aligned(128, o, 1.5) for o in (512, 128, 640)] == [True, False, False]
-    assert ex.exl3_embedding_bytes(3, 257) == ex.EmbeddingBytes(1542, 1542)
-    assert ex.exl3_embedding_bytes(3, 257, mode="streamed") == ex.EmbeddingBytes(1542, 0)
-    ring = ex.exl3_embedding_bytes(3, 257, mode="trellis", bits=4)
+    assert ex.pqx_embedding_bytes(3, 257) == ex.EmbeddingBytes(1542, 1542)
+    assert ex.pqx_embedding_bytes(3, 257, mode="streamed") == ex.EmbeddingBytes(1542, 0)
+    ring = ex.pqx_embedding_bytes(3, 257, mode="trellis", bits=4)
     assert (ring.trellis_shape, ring.signs_shape, ring.disk_bytes) == ((3, 130), (2, 256), 1804)
-    assert ex.exl3_ngram_bytes(1250028, 128, 4) == ex.NgramBytes(33, 66, 82501848, 0)
+    assert ex.pqx_ngram_bytes(1250028, 128, 4) == ex.NgramBytes(33, 66, 82501848, 0)
     for dim in (0, 127, 272):
         with pytest.raises(ValueError):
-            ex.exl3_ngram_bytes(2, dim, 4)
+            ex.pqx_ngram_bytes(2, dim, 4)
     for bits in (1.0, True, 9):
         with pytest.raises(ValueError):
-            ex.exl3_embedding_bytes(4, 256, mode="trellis", bits=bits)
+            ex.pqx_embedding_bytes(4, 256, mode="trellis", bits=bits)
 
 
 def test_scale_interval_and_advisory_hints():
@@ -207,7 +207,7 @@ def put_index(case):
 
 
 def malformed(case):
-    with pytest.raises(ex.MalformedExl3CheckpointError):
+    with pytest.raises(ex.MalformedPqxCheckpointError):
         ex.validate_strict_exllamav3_1_7(*case)
 
 
@@ -383,16 +383,16 @@ from prismaquant.pact_campaign_plan import campaign_plan_documents
 assert format_lane("EXL3_K3P5") == ("EXL3_MUL1", "fp16_unquantized", 896)
 assert _validated_menu([("a", "EXL3_K2")], structure="dense", where="test") == {"EXL3_K2": "a"}
 try:
-    campaign_plan_documents({"lane": "exl3"}, None)
+    campaign_plan_documents({"lane": "pqx"}, None)
 except ValueError as exc:
-    assert "EXL3 Stage 0" in str(exc), exc
+    assert "PQX Stage 0" in str(exc), exc
 else:
     raise AssertionError("accepted physical plan")
 """], check=True)
     assert format_lane("TESSERA_BF16_K1_R1024") == ("TESSERA_BF16_K1", "bf16_unquantized", 1024)
     with pytest.raises(ValueError, match="invalid Tessera format"):
         _validated_menu([("a", "BF16")], structure="dense", where="test")
-    with pytest.raises(ValueError, match="invalid EXL3"):
+    with pytest.raises(ValueError, match="invalid PQX"):
         _validated_menu([("a", "EXL3_K01")], structure="dense", where="test")
     assert _validated_menu([("a", "EXL3_K3")], structure="dense", where="test", bind=True) == {"EXL3_K3": "a"}
     (tmp_path / "config.json").write_text('{"model_type":"qwen3","architectures":["Qwen3ForCausalLM"]}')
@@ -401,7 +401,7 @@ else:
             campaign_plan_documents(dict(lane=lane, model=".", tensor_parallel=1), tmp_path)
 
 
-def test_cli_refuses_tessera_inputs_on_exl3_and_requires_tessera_by_default(monkeypatch, capsys):
+def test_cli_refuses_tessera_inputs_on_pqx_and_requires_tessera_by_default(monkeypatch, capsys):
     from prismaquant import pact_v2_cli as cli
 
     monkeypatch.setattr(cli, "find_spec", lambda name: None)
@@ -409,13 +409,13 @@ def test_cli_refuses_tessera_inputs_on_exl3_and_requires_tessera_by_default(monk
             "--pact-latency-cap-ms", "1"]
     for flag in cli._FILE_FLAGS.values():
         args.extend([f"--pact-{flag}", "in", f"--pact-{flag}-sha256", "0" * 64])
-    for flags, reason in ((["--pact-lane", "exl3"], "EXL3 refuses"), ([], "PACT solve and replay require Tessera")):
+    for flags, reason in ((["--pact-lane", "pqx"], "PQX refuses"), ([], "PACT solve and replay require Tessera")):
         with pytest.raises(SystemExit) as exc:
             cli.main(args + flags)
         assert exc.value.code == 2 and reason in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("lane,family", [(None, "TESSERA_BF16_K1"), ("tessera", "TESSERA_BF16_K1"), ("exl3", "EXL3_MUL1")])
+@pytest.mark.parametrize("lane,family", [(None, "TESSERA_BF16_K1"), ("tessera", "TESSERA_BF16_K1"), ("pqx", "EXL3_MUL1")])
 def test_raw_embedding_release_rate(lane, family):
     from prismaquant.pact_release_schedule import _release_problem
 

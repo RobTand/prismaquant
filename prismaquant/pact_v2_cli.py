@@ -77,8 +77,8 @@ class PactV2Sweep:
 
     @classmethod
     def from_args(cls, args):
-        exl3 = getattr(args, "pact_lane", "tessera") == "exl3"
-        if not exl3 and find_spec("tessera") is None:
+        pqx = getattr(args, "pact_lane", "tessera") == "pqx"
+        if not pqx and find_spec("tessera") is None:
             from .tessera_serving_pin_core import tessera_install_command
 
             raise ValueError(f"PACT solve and replay require Tessera. Run {tessera_install_command()}")
@@ -87,9 +87,9 @@ class PactV2Sweep:
         pins = {}
         for key, flag in _FILE_FLAGS.items():
             path, digest = getattr(args, key), getattr(args, key + "_sha256")
-            if exl3 and key in ("receipt", "expected_scope"):
+            if pqx and key in ("receipt", "expected_scope"):
                 if path is not None or digest is not None:
-                    raise ValueError(f"EXL3 refuses --pact-{flag} and its pin")
+                    raise ValueError(f"PQX refuses --pact-{flag} and its pin")
                 pins[key] = None
             elif path is None or digest is None:
                 raise ValueError(f"missing --pact-{flag} or its pin")
@@ -115,7 +115,7 @@ class PactV2Sweep:
     def solve_inputs(self):
         return dict(receipt=self.receipt, schedule=self.schedule,
                     expected_scope=self.expected_scope.read_json() if self.expected_scope else None,
-                    **({"lane": "exl3"} if self.receipt is None else {}),
+                    **({"lane": "pqx"} if self.receipt is None else {}),
                     workload=self.workload, caps=self.caps, objective=self.objective, goal=self.goal,
                     mode=self.mode, limits=self.limits, max_loss_rel=self.max_loss_rel,
                     **({"balanced_selection": self.balanced_selection} if self.balanced_selection else {}),
@@ -191,7 +191,7 @@ def build_parser(*, replay: bool = False) -> argparse.ArgumentParser:
         required = dest not in ("receipt", "expected_scope")
         parser.add_argument(f"--pact-{name}", dest=dest, type=Path, required=required, metavar="PATH")
         parser.add_argument(f"--pact-{name}-sha256", dest=dest + "_sha256", type=sha256_pin, required=required, metavar="SHA256")
-    parser.add_argument("--pact-lane", choices=("tessera", "exl3"), default="tessera")
+    parser.add_argument("--pact-lane", choices=("tessera", "pqx"), default="tessera")
     parser.add_argument("--pact-objective", choices=("decode_ms", "prefill_ms", "workload_ms"), required=True)
     parser.add_argument("--pact-backend", choices=("rust",), default=None if replay else "rust",
                         help="Use the pinned pact-solve-rs engine for solve and replay.")

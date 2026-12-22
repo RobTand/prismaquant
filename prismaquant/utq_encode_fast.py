@@ -30,8 +30,8 @@ import torch
 
 from . import utq_spec
 from .digests import IncrementalSha256, bytes_sha256hex
-from .exl3_pool import CacheKey
-from .exl3_spec import FP16_MAX, FP16_NORMAL_MIN, balance_fp16_scales
+from .pqx_pool import CacheKey
+from .pqx_spec import FP16_MAX, FP16_NORMAL_MIN, balance_fp16_scales
 from .ieee_matmul import ieee_matmul_ctx
 from .trace_disjointness import require_disjoint_rows
 from .utq_names import k2_of

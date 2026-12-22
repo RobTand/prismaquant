@@ -5,8 +5,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from prismaquant import exl3_cache, exl3_encode, memory_management, source_read_plan
-from prismaquant.exl3_spec import MUL1_MULTIPLIER
+from prismaquant import pqx_cache, exl3_encode, memory_management, source_read_plan
+from prismaquant.pqx_spec import MUL1_MULTIPLIER
 from prismaquant.fp8_block_decode import (AuthenticatedSourceWeight, SharedSourceIdentity, authenticate_source_map,
                                           authenticate_source_weight, combine_source_ids, dequant_fp8_block_weight)
 from prismaquant.mxfp4_widen import dequantize_mxfp4_source
@@ -82,8 +82,8 @@ def auth(key, weight, scale=None, config=FP4):
 
 
 def cache_key(source_id, encoded):
-    return exl3_cache.CacheKey(unit="layers.0.ffn.experts.0.w1", rate=3, codebook="mul1", source_id=source_id,
-                               cal_id="cal", exl3_version="1.7.4", sigma_reg=0.025, seed=0, out_scales_mode="auto",
+    return pqx_cache.CacheKey(unit="layers.0.ffn.experts.0.w1", rate=3, codebook="mul1", source_id=source_id,
+                               cal_id="cal", encoder_version="1.7.4", sigma_reg=0.025, seed=0, out_scales_mode="auto",
                                precision=encoded.precision)
 
 
@@ -105,7 +105,7 @@ def test_paired_mxfp4_decodes_exactly_and_binds_encode_and_cache(tmp_path, dtype
     backend = FakeQuantize()
     one = exl3_encode.encode_linear(src, hessian(128), 3, CPU, backend=backend)
     assert torch.equal(backend.calls[0][1][0], expected.float().t()) and one.source_id == src.source_id
-    cache = exl3_cache.Exl3Cache(tmp_path)
+    cache = pqx_cache.PqxCache(tmp_path)
     pin = cache.put_encoded(cache_key(src.source_id, one), one)
     assert cache.get(cache_key(src.source_id, one)) == pin
 
@@ -119,7 +119,7 @@ def test_paired_block_fp8_decodes_exactly_and_binds_the_cache(tmp_path, rows, co
     assert torch.equal(src.weight.view(torch.int16), expected.view(torch.int16))
     encoded = exl3_encode.encode_linear(src, hessian(cols), 3, CPU, backend=FakeQuantize())
     assert encoded.source_id == src.source_id
-    assert exl3_cache.Exl3Cache(tmp_path).put_encoded(cache_key(src.source_id, encoded), encoded)
+    assert pqx_cache.PqxCache(tmp_path).put_encoded(cache_key(src.source_id, encoded), encoded)
 
 
 def test_scale_bit_flip_changes_the_id_and_invalidates_cache_and_hessian(tmp_path):
@@ -128,7 +128,7 @@ def test_scale_bit_flip_changes_the_id_and_invalidates_cache_and_hessian(tmp_pat
     assert len({src.source_id, mutated.source_id, auth(W1, first_byte(codes), scale).source_id}) == 3
     assert auth(W1, codes, scale).source_id == src.source_id
     assert auth(W1, codes, scale, dict(FP4, cast_multiply_order="bf16_before_multiply")).source_id != src.source_id
-    backend, h_data, cache = FakeQuantize(), hessian(128), exl3_cache.Exl3Cache(tmp_path)
+    backend, h_data, cache = FakeQuantize(), hessian(128), pqx_cache.PqxCache(tmp_path)
     old = exl3_encode.encode_linear(src, h_data, 3, CPU, allow_mutate_h=True, backend=backend)
     assert h_data[exl3_encode.SOURCE_KEY] == src.source_id and h_data[exl3_encode.FACTOR_KEY][-1] == old.precision
     cache.put_encoded(cache_key(src.source_id, old), old)

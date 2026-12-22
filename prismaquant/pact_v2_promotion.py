@@ -44,8 +44,8 @@ _DIGEST_FIELDS = (
 _TAIL_FIELDS = frozenset({"kl_p95", "kl_p99", "kl_max"})
 _METRICS = {"bpp": "payload_bpp", "kl": "full_vocab_kl_mean", "kl_stderr": "full_vocab_kl_stderr", "ppl": "ppl"}
 PACT_V2_PAYLOAD_BPP_SCOPE = "tsrfuse1_quantizable_container_bytes"
-#: The PQX lane counts the payload bytes that ``validate_pqx_assignment`` prices (``EXL3_BYTE_SCOPE``).
-PQX_PAYLOAD_BPP_SCOPE = "exl3_safetensors_v1_payload_bytes"
+#: The PQX lane counts the payload bytes that ``validate_pqx_assignment`` prices (``PQX_BYTE_SCOPE``).
+PQX_PAYLOAD_BPP_SCOPE = "pqx_safetensors_v1_payload_bytes"
 PAYLOAD_BPP_SCOPES = MappingProxyType({"tessera": PACT_V2_PAYLOAD_BPP_SCOPE, "pqx": PQX_PAYLOAD_BPP_SCOPE})
 #: A PQX served receipt. Its ``pqx`` block binds the lane and population, the runtime pin, the assignment, the fitted
 #: artifact, the evaluation and fit draws, the bind-time route census and the fitted matched-byte uniform control.

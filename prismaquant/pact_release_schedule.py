@@ -72,7 +72,7 @@ def _release_problem(policy, schedule, catalog, plan, *, members, frames):
                 if measured_class_count(units, formats) > max_classes:
                     continue
             if lookup and label in RAW_EMBEDDING_FORMATS:
-                rates = (raw_passthrough_rate() if plan.get("lane") == "exl3" else ("TESSERA_BF16_K1", 4096),)
+                rates = (raw_passthrough_rate() if plan.get("lane") == "pqx" else ("TESSERA_BF16_K1", 4096),)
                 roles = [(codec.sha256([frames[f"{label}/{name}"]["source_sha256"], name, label]), row["wire_bytes"])]
             else:
                 # An MCW1 lookup has no catalog lane; key it by its lexicographical rank-vector order (matching ReleaseBlock).

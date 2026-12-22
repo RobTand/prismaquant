@@ -14,7 +14,7 @@ field, never a discount.
 import math
 from dataclasses import dataclass
 
-from .exl3_spec import FP16_MAX, FP16_NORMAL_MIN, balance_fp16_scales
+from .pqx_spec import FP16_MAX, FP16_NORMAL_MIN, balance_fp16_scales
 
 #: Stage 4 clamps every multiplicative scale change to this interval.
 TRUST_REGION = (0.8, 1.25)

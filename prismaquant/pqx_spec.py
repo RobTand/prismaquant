@@ -1,4 +1,4 @@
-"""EXL3 safetensors 1.0 wire grammar, byte counts and compatibility checks."""
+"""PQX safetensors 1.0: byte counts, sidecars, partitions and the wire grammar of the legacy trellis. ``utq_spec`` owns UTQ1."""
 import copy
 import gzip
 import json
@@ -14,13 +14,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 
-from .exl3_rates import (EXTENDED_HALF_RATES, EXTENDED_RATES_Q16, HALF_MASK, MUL1_MARKER_BYTES, STRICT_HALF_RATES,
+from .pqx_rates import (EXTENDED_HALF_RATES, EXTENDED_RATES_Q16, HALF_MASK, MUL1_MARKER_BYTES, STRICT_HALF_RATES,
                          STRICT_INT_RATES, STRICT_RATES, TILE, LinearBytes, ResolvedRate, _wire_ok, format_exl3_name,
                          parse_exl3_format_name, resolve_extended_rate, validate_exl3_rate)
 
-QUANT_METHOD, FORMAT_VERSION, CODEBOOK = "exl3", "1.0", "mul1"
+LEGACY_QUANT_METHOD, FORMAT_VERSION, CODEBOOK = "exl3", "1.0", "mul1"
 EXTENDED_FORMAT = "exl3_ext"
-STRICT_FORMATS = (QUANT_METHOD, CODEBOOK)
+STRICT_FORMATS = (LEGACY_QUANT_METHOD, CODEBOOK)
 INT8_PREFILL_MAX_K = 5.0
 MUL1_MULTIPLIER = 0x83DCD12D
 PAD_TO, Q256_UNIT = 128, 256
@@ -91,7 +91,7 @@ def require_sidecar_compression(compression: str) -> str:
         _load_zstd()
     return compression
 
-def compress_exl3_sidecar(payload: bytes, compression: str) -> bytes:
+def compress_pqx_sidecar(payload: bytes, compression: str) -> bytes:
     if require_sidecar_compression(compression) == "zstd":
         zstd = _load_zstd()
         return zstd.compress(payload) if hasattr(zstd, "compress") else zstd.ZstdCompressor().compress(payload)
@@ -129,7 +129,7 @@ def _check_zstd_frames(raw, zstd):
             pos += 4
     _wire_ok(pos == size, "truncated zstd frame")
 
-def read_exl3_metadata(path, *, max_bytes=MAX_METADATA_BYTES, _dir_fd=None) -> dict:
+def read_pqx_metadata(path, *, max_bytes=MAX_METADATA_BYTES, _dir_fd=None) -> dict:
     """Read one regular JSON file. The limit applies to decoded bytes."""
     _wire_ok(type(max_bytes) is int and max_bytes > 0, "max_bytes")
     name = Path(path).name
@@ -157,12 +157,12 @@ def read_exl3_metadata(path, *, max_bytes=MAX_METADATA_BYTES, _dir_fd=None) -> d
                 _check_zstd_frames(raw, zstd)
         data = json.loads(buf.decode("utf-8"), object_pairs_hook=_unique_json_object, parse_constant=_reject_json_constant)
     except errors as exc:
-        raise ValueError(f"invalid EXL3 metadata {name}: {exc}") from exc
+        raise ValueError(f"invalid PQX metadata {name}: {exc}") from exc
     _wire_ok(isinstance(data, dict), "metadata root")
     return data
 
 @contextmanager
-def _exl3_sidecar(directory):
+def _pqx_sidecar(directory):
     try:
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -181,15 +181,15 @@ def _exl3_sidecar(directory):
         finally:
             os.close(fd)
     except OSError as exc:
-        raise ValueError(f"invalid EXL3 sidecar directory {directory}") from exc
+        raise ValueError(f"invalid PQX sidecar directory {directory}") from exc
 
-def find_exl3_sidecar(directory) -> Path:
-    with _exl3_sidecar(directory) as (_, name):
+def find_pqx_sidecar(directory) -> Path:
+    with _pqx_sidecar(directory) as (_, name):
         return Path(directory) / name
 
-def read_exl3_sidecar(directory, *, max_bytes=MAX_METADATA_BYTES) -> dict:
-    with _exl3_sidecar(directory) as (fd, name):
-        data = read_exl3_metadata(name, max_bytes=max_bytes, _dir_fd=fd)
+def read_pqx_sidecar(directory, *, max_bytes=MAX_METADATA_BYTES) -> dict:
+    with _pqx_sidecar(directory) as (fd, name):
+        data = read_pqx_metadata(name, max_bytes=max_bytes, _dir_fd=fd)
     _wire_ok(name == SIDECAR_CONFIG_NAMES[0] or data.get("compat_profile") in (COMPAT_EXTENDED, "pqx-1.0"),
              "compressed sidecar requires extended or pqx-1.0 profile")
     return data
@@ -244,7 +244,7 @@ class EmbeddingBytes:
     trellis_bytes: int = 0
     signs_bytes: int = 0
 
-def exl3_embedding_bytes(vocab_size, hidden_size, *, mode="resident", bits=None):
+def pqx_embedding_bytes(vocab_size, hidden_size, *, mode="resident", bits=None):
     _wire_dims(vocab_size, hidden_size)
     if mode != "trellis":
         _wire_ok(mode in ("resident", "streamed") and bits is None, "embedding mode or bits")
@@ -264,7 +264,7 @@ class NgramBytes:
     disk_bytes: int
     resident_bytes: int
 
-def exl3_ngram_bytes(rows, dim, bits, *, streamed=True):
+def pqx_ngram_bytes(rows, dim, bits, *, streamed=True):
     """Price the ring table only. Head and layer metadata depend on the architecture."""
     _wire_dims(rows, dim, bits)
     _wire_ok(dim <= PLE_MAX_DIM and dim % TILE == 0 and bits in STRICT_INT_RATES and type(streamed) is bool, "PLE")
@@ -586,7 +586,7 @@ def validate_must_understand(declared, required, *, supported=RESERVED_MUST_UNDE
              and set(required) <= set(declared) <= supported, f"must_understand {declared!r}, required {sorted(required)}")
 
 
-class MalformedExl3CheckpointError(ValueError):
+class MalformedPqxCheckpointError(ValueError):
     """The checkpoint cannot represent a valid strict or extended model."""
 
 def owning_leaf(key, leaves):
@@ -637,7 +637,7 @@ def _ple_shapes(leaf, spec, shard):
     md, rows, dim = shard["__metadata__"], spec["rows"], spec["dim"]
     bits, chunk = int(md["K"]), int(md["shard_rows"])
     _wire_dims(chunk)
-    price = exl3_ngram_bytes(rows, dim, bits)
+    price = pqx_ngram_bytes(rows, dim, bits)
     required = dict(format="exl3_ngram_trellis", version=NGRAM_FORMAT_VERSION, codebook=CODEBOOK,
                     K=str(bits), rows=str(rows), row_dim=str(dim), shard_rows=str(chunk), source="")
     _wire_ok(required.items() <= md.items(), "PLE metadata")
@@ -658,7 +658,7 @@ def _ple_shapes(leaf, spec, shard):
 
 def unit_allows_half_bits(unit, name, *, require=_wire_ok):
     q, a = unit.get("q_half_bits", True), unit.get("allow_half_bits", True)
-    require(type(q) is bool and type(a) is bool, f"{name}: invalid EXL3 half-bit flag")
+    require(type(q) is bool and type(a) is bool, f"{name}: invalid PQX half-bit flag")
     require("q_half_bits" not in unit or "allow_half_bits" not in unit or q == a,
             f"{name}: allow_half_bits disagrees with q_half_bits")
     return q and a
@@ -687,7 +687,7 @@ def _leaf_shapes(leaf, meta, spec, shards, markers, errors, defaults):
             return {"weight": (None, [v, h])}
         bits = (entries["trellis"]["shape"][1] // -(-h // EMBED_GROUP_DIM) - 1) // TILE
         _wire_ok(type(meta.get("bits_per_weight", bits)) is int and meta.get("bits_per_weight", bits) == bits, leaf)
-        price = exl3_embedding_bytes(v, h, mode="trellis", bits=bits)
+        price = pqx_embedding_bytes(v, h, mode="trellis", bits=bits)
         return {"trellis": ("I16", list(price.trellis_shape)), "signs": ("F16", list(price.signs_shape))}
     if fmt in _NATIVE:
         return _native_shapes(spec, meta, entries, defaults)
@@ -869,7 +869,7 @@ def compact_leaf_storage(storage, *, omit_stored_tensors=True) -> dict:
             overrides[leaf] = diff
     return dict(leaf_defaults=defaults, leaf_overrides=overrides)
 
-def _exl3_summary(config):
+def _pqx_summary(config):
     data = dict(config)
     if "avg_bits" in data:
         _wire_ok("bits" not in data, "duplicate bits")
@@ -898,7 +898,7 @@ def validate_strict_exllamav3_1_7(cfg, qcfg, shard_headers, marker_bytes_map, ar
                                   allow_missing_config_qcfg=False) -> list[str]:
     """Return strict violations. Reject structural errors before classification.
 
-    ``exl3_compile.read_checkpoint_headers`` reads shard files. Supply {filename: {header_len, data_size, tensors,
+    ``pqx_compile.read_checkpoint_headers`` reads shard files. Supply {filename: {header_len, data_size, tensors,
     __metadata__?}} from physical headers and file sizes, and each .mul1 payload
     as four bytes. arch_info supplies the parsed index, expected_leaves by path
     (in_f, out_f, has_bias, is_dsv4_attn, shape or ring dimensions), fused_groups,
@@ -916,11 +916,11 @@ def validate_strict_exllamav3_1_7(cfg, qcfg, shard_headers, marker_bytes_map, ar
         raw_ts = summary.pop("tensor_storage", None)
         raw_ld = summary.pop("leaf_defaults", None)
         raw_lo = summary.pop("leaf_overrides", {})
-        own = _exl3_summary(summary)
+        own = _pqx_summary(summary)
         _wire_ok(type(allow_missing_config_qcfg) is bool and (allow_missing_config_qcfg and "quantization_config" not in cfg
-                 or _exl3_summary(cfg["quantization_config"]) == own), "config parity")
+                 or _pqx_summary(cfg["quantization_config"]) == own), "config parity")
         _wire_ok(qcfg["format_version"] == FORMAT_VERSION and qcfg["compat_profile"] in VALID_COMPAT_PROFILES
-                 and qcfg["quant_method"] == QUANT_METHOD and qcfg["codebook"] == CODEBOOK, "format or profile")
+                 and qcfg["quant_method"] == LEGACY_QUANT_METHOD and qcfg["codebook"] == CODEBOOK, "format or profile")
         profile, expected = qcfg["compat_profile"], arch_info["expected_leaves"]
         if has_ld:
             _wire_ok(profile == COMPAT_EXTENDED, "leaf_defaults requires extended profile")
@@ -980,7 +980,7 @@ def validate_strict_exllamav3_1_7(cfg, qcfg, shard_headers, marker_bytes_map, ar
                 errors.append("stored_tensors: omitted in extended sidecar")
         return errors
     except (KeyError, IndexError, TypeError, AttributeError, ValueError, ArithmeticError) as exc:
-        raise MalformedExl3CheckpointError(str(exc)) from exc
+        raise MalformedPqxCheckpointError(str(exc)) from exc
 
 
 
@@ -989,7 +989,7 @@ _TABLE_FIELDS = {"raw": ({"disk_bytes"}, set()), "embedding": ({"vocab_size", "h
                  "ngram": ({"rows", "dim", "bits"}, {"streamed"})}
 
 
-def exl3_owner_ranks(entry, degree, where, *, require=_wire_ok):
+def pqx_owner_ranks(entry, degree, where, *, require=_wire_ok):
     """The declared owner ranks of a unit or table, or None. Refuse bools, repeats and ranks outside the degree."""
     require(type(degree) is int and degree > 0 and not {"rank", "ranks"} <= entry.keys(), f"{where} degree or owners")
     if "rank" not in entry and "ranks" not in entry:
@@ -1000,7 +1000,7 @@ def exl3_owner_ranks(entry, degree, where, *, require=_wire_ok):
     return tuple(ranks)
 
 
-def exl3_stage_owners(partition, count=None, head=None, *, require=_wire_ok):
+def pqx_stage_owners(partition, count=None, head=None, *, require=_wire_ok):
     """Check a stage partition. Return its stages, the stage of each decoder layer and the head stage or None."""
     stages = partition.get("stages") if isinstance(partition, Mapping) and partition.keys() == {"stages"} else None
     require(type(stages) is list and stages, "partition")
@@ -1018,9 +1018,9 @@ def exl3_stage_owners(partition, count=None, head=None, *, require=_wire_ok):
     return stages, owner, heads[0] if heads else None
 
 
-def exl3_check_partition(partition, units, degree, *, require=_wire_ok):
+def pqx_check_partition(partition, units, degree, *, require=_wire_ok):
     """Each unit has one rank: the stage of its decoder layer, or the head stage for a unit outside each layer."""
-    stages, owner, head = exl3_stage_owners(partition, require=require)
+    stages, owner, head = pqx_stage_owners(partition, require=require)
     require(len(stages) == degree, "partition degree")
     for name, unit in units.items():
         layer = re.search(r"(?:^|\.)layers\.(\d+)\.", name)
@@ -1029,18 +1029,18 @@ def exl3_check_partition(partition, units, degree, *, require=_wire_ok):
                 f"{name} partition rank")
 
 
-def _exl3_fixed_table(entry, slot, degree, unified_memory, require):
+def _pqx_fixed_table(entry, slot, degree, unified_memory, require):
     """Price one table as (disk bytes, local bytes, owner ranks). A legacy slot without a tier keeps all ranks."""
     require(isinstance(entry, Mapping), f"{slot} table")
     kind, tier = entry.get("kind", slot), entry.get("tier")
-    owners = exl3_owner_ranks(entry, degree, f"{kind} table", require=require)
+    owners = pqx_owner_ranks(entry, degree, f"{kind} table", require=require)
     args = {k: v for k, v in entry.items() if k not in ("kind", "tier", "rank", "ranks", "tensor")}
     require(type(kind) is str and kind in ((slot,) if slot else _TABLE_FIELDS) and type(t := entry.get("tensor", kind)) is str
             and t and (tier in FIXED_TABLE_TIERS or tier is None and slot is not None), f"{kind} table kind or tier")
     need, extra = _TABLE_FIELDS[kind]
     require(need <= args.keys() <= need | extra, f"{kind} table fields")
     if tier is None:
-        table = (exl3_embedding_bytes if kind == "embedding" else exl3_ngram_bytes)(**args)
+        table = (pqx_embedding_bytes if kind == "embedding" else pqx_ngram_bytes)(**args)
         return table.disk_bytes, table.resident_bytes, owners or range(degree)
     local = tier == "resident"
     # Host spill frees no device bytes on unified memory, so an unknown memory model refuses it.
@@ -1052,14 +1052,14 @@ def _exl3_fixed_table(entry, slot, degree, unified_memory, require):
     if kind == "embedding":
         mode = "resident" if local else "streamed"
         require(args.get("mode", mode) in (mode, "trellis"), f"embedding mode for {tier}")
-        table = exl3_embedding_bytes(**{"mode": mode, **args})
+        table = pqx_embedding_bytes(**{"mode": mode, **args})
     else:
         require(args.get("streamed", not local) is (not local), f"ngram streaming for {tier}")
-        table = exl3_ngram_bytes(**{**args, "streamed": not local})
+        table = pqx_ngram_bytes(**{**args, "streamed": not local})
     return table.disk_bytes, table.resident_bytes if local else 0, owners or ()
 
 
-def exl3_fixed_bytes(spec, *, require=_wire_ok):
+def pqx_fixed_bytes(spec, *, require=_wire_ok):
     """Total fixed wire bytes and device-resident bytes per rank. An offload tier adds wire bytes only."""
     wire, ranks, tables = spec.get("fixed_wire", 0), spec.get("fixed_resident", [0]), spec.get("tables", [])
     uma = spec.get("unified_memory")
@@ -1067,7 +1067,7 @@ def exl3_fixed_bytes(spec, *, require=_wire_ok):
             and type(tables) is list and (type(uma) is bool or "unified_memory" not in spec), "fixed bytes")
     resident, entries = list(ranks), [*((spec[k], k) for k in ("embedding", "ngram") if k in spec), *((t, None) for t in tables)]
     for entry, slot in entries:
-        disk, local, owners = _exl3_fixed_table(entry, slot, len(resident), uma, require)
+        disk, local, owners = _pqx_fixed_table(entry, slot, len(resident), uma, require)
         wire += disk
         for r in owners:
             resident[r] += local
@@ -1086,7 +1086,7 @@ def price_row_stores(stores, bits, *, streamed=True) -> dict:
         store = stores[name]
         _wire_ok(isinstance(store, Mapping), f"{name} row store")
         rows, dim, rate = store.get("rows"), store.get("dim"), rates[name]
-        price = exl3_ngram_bytes(rows, dim, rate, streamed=streamed)
+        price = pqx_ngram_bytes(rows, dim, rate, streamed=streamed)
         tables[name] = dict(rows=rows, dim=dim, bits=rate, streamed=streamed, **vars(price))
         if "raw_bytes" in store:
             raw = store["raw_bytes"]

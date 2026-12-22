@@ -9,13 +9,13 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from prismaquant import exl3_compile as compiler, exl3_qad as qad, exl3_spec as ex
+from prismaquant import pqx_compile as compiler, pqx_qad as qad, pqx_spec as ex
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
-from prismaquant.exl3_cache import CacheKey, Exl3Cache
+from prismaquant.pqx_cache import CacheKey, PqxCache
 from prismaquant.pact_campaign_io import write
-from prismaquant.pact_campaign_prices import assemble_exl3_prices
+from prismaquant.pact_campaign_prices import assemble_pqx_prices
 from prismaquant.pact_v2_binder import (
-    CoverageError, WorkloadCaps, bind_exl3_problem, pqx_cohorts, validate_pqx_assignment,
+    CoverageError, WorkloadCaps, bind_pqx_problem, pqx_cohorts, validate_pqx_assignment,
 )
 
 STACK = "model.layers.0.feed_forward.experts"
@@ -169,7 +169,7 @@ def test_fp8_scale_name(strategy, key):
             {"model.safetensors": dict(header_len=512, data_size=offset, tensors=tensors)}, {},
             dict(expected_leaves={"p": dict(in_f=257, out_f=129)}))
     if strategy == "block" and key == "weight_scale":
-        with pytest.raises(ex.MalformedExl3CheckpointError, match="FP8 block forbids weight_scale"):
+        with pytest.raises(ex.MalformedPqxCheckpointError, match="FP8 block forbids weight_scale"):
             ex.validate_strict_exllamav3_1_7(*args)
     else:
         assert ex.validate_strict_exllamav3_1_7(*args) == ["must_understand: native_fp8_fp4", "p.weight: F8_E4M3"]
@@ -198,7 +198,7 @@ def checkpoint(tmp_path):
     source, pool = tmp_path / "source", tmp_path / "pool"
     source.mkdir()
     (source / "config.json").write_text("{}")
-    cache = Exl3Cache(pool)
+    cache = PqxCache(pool)
     leaves, strict, mixed = {}, {}, {}
     for e in (0, 1):
         for p in ("w1", "w2", "w3"):
@@ -240,7 +240,7 @@ def test_compile_reuses_strict_pool_and_checks_each_mixed_key(tmp_path, checkpoi
                 mapping[wrong] = mapping.pop(key)
             with pytest.raises(ValueError, match=key):
                 ex.derive_required_must_understand(storage)
-            with pytest.raises(ex.MalformedExl3CheckpointError, match=key):
+            with pytest.raises(ex.MalformedPqxCheckpointError, match=key):
                 ex.validate_strict_exllamav3_1_7(*args)
             for mapping in maps:
                 mapping[key] = mapping.pop(wrong)
@@ -251,7 +251,7 @@ def test_compile_reuses_strict_pool_and_checks_each_mixed_key(tmp_path, checkpoi
     spec["q_half_bits"] = False
     assert any("requires integer K" in error for error in ex.validate_strict_exllamav3_1_7(*args))
     spec["allow_half_bits"] = True
-    with pytest.raises(ex.MalformedExl3CheckpointError, match="disagrees"):
+    with pytest.raises(ex.MalformedPqxCheckpointError, match="disagrees"):
         ex.validate_strict_exllamav3_1_7(*args)
 
 
@@ -283,7 +283,7 @@ def test_qad_extended_expert_and_norm(tmp_path):
     data[key] = data.pop(leaf + ".trellis")
     path = tmp_path / "leaf.safetensors"
     save_file(data, path)
-    assert qad.inspect_mul1_header(path)[leaf].keys["ext.trellis"] == key
+    assert qad.inspect_trellis_header(path)[leaf].keys["ext.trellis"] == key
     norm, up, gate = "model.layers.0.ffn_norm.weight", f"{STACK}.0.w3.suh", "model.layers.0.feed_forward.gate.weight"
     assert qad.resolve_norm_consumers(norm, [*data, norm, up, gate], expert_count=1) == (leaf + ".suh", up, gate)
     for prefix, suffix in (("foo.ext", "ext.trellis"), ("p", "trellis_ext")):
@@ -291,7 +291,7 @@ def test_qad_extended_expert_and_norm(tmp_path):
         bad[f"{prefix}.{suffix}"] = bad.pop(f"{prefix}.trellis")
         save_file(bad, path)
         with pytest.raises(ValueError):
-            qad.inspect_mul1_header(path)
+            qad.inspect_trellis_header(path)
 
 
 def _units():
@@ -303,7 +303,7 @@ def _prices(root, units, formats=(K2, K3), **policy):
     costs = {n: {fmt: dict(b2=0) for fmt in formats} for n in units}
     visits = {n: 1 for n in units}
     pin = write(root, "costs.json", codec.encoded(dict(per_unit=costs, sequences_with_gradient=visits)))
-    assemble_exl3_prices(dict(units=units, sensitivity=[pin], **policy), root, root)
+    assemble_pqx_prices(dict(units=units, sensitivity=[pin], **policy), root, root)
     return json.loads((root / "schedule.json").read_bytes())
 
 
@@ -324,10 +324,10 @@ def test_extended_price_groups_and_binding(tmp_path, tokens, count):
             assert {f"{STACK}.0.{p}", f"{STACK}.1.{p}"} in groups
     else:
         assert groups == {frozenset([n]) for n in units}
-    plan = bind_exl3_problem(schedule, CAPS).plan
+    plan = bind_pqx_problem(schedule, CAPS).plan
     assert plan.scope_digest == codec.sha256(dict(units=units, max_buckets_per_layer=None, **policy))
     reordered = dict(schedule, must_understand=tokens[::-1] + tokens)
-    assert bind_exl3_problem(reordered, CAPS).plan.scope_digest == plan.scope_digest
+    assert bind_pqx_problem(reordered, CAPS).plan.scope_digest == plan.scope_digest
     _, roles = pqx_cohorts(units, True, **policy)
     chosen = {n: K3 if ".1." in n else K2 for n in units}
     if tokens == [MIXED]:
@@ -346,21 +346,21 @@ def test_strict_schedule_and_scope_bytes(tmp_path):
                sites={}, non_decoded_resident=None, time_source="isolated")
     pair = {n: K2 for n in units if not n.endswith(".w2")}
     down = {n: K2 for n in units if n.endswith(".w2")}
-    expected = dict(lane="exl3", byte_scope="exl3_safetensors_v1_payload_bytes", units=units, gated=True,
+    expected = dict(lane="pqx", byte_scope="pqx_safetensors_v1_payload_bytes", units=units, gated=True,
                     fixed={}, fixed_wire=0, fixed_resident=[0], token_scope="all",
                     blocks=[[dict(row, assignment=pair, wire_bytes=18448, resident_bytes=[18432])],
                             [dict(row, assignment=down, wire_bytes=9224, resident_bytes=[9216])]])
     assert (tmp_path / "schedule.json").read_bytes() == codec.encoded(expected)
-    assert bind_exl3_problem(schedule, CAPS).plan.scope_digest == codec.sha256(units)
+    assert bind_pqx_problem(schedule, CAPS).plan.scope_digest == codec.sha256(units)
     capped = _prices(tmp_path / "capped", units, (K2,), max_buckets_per_layer=1)
     assert capped == dict(expected, max_buckets_per_layer=1)
-    assert len(bind_exl3_problem(capped, CAPS).plan.blocks) == 2
+    assert len(bind_pqx_problem(capped, CAPS).plan.blocks) == 2
     for i, bad in enumerate((dict(max_buckets_per_layer=2), dict(must_understand=[MIXED]),
                              dict(must_understand=()), dict(compat_profile="extended", max_buckets_per_layer=True))):
         with pytest.raises(ValueError):
             _prices(tmp_path / str(i), units, **bad)
         with pytest.raises(CoverageError):
-            bind_exl3_problem(schedule | bad, CAPS)
+            bind_pqx_problem(schedule | bad, CAPS)
 
 
 def test_mixed_bucket_limit_needs_whole_layer(tmp_path):
@@ -368,14 +368,14 @@ def test_mixed_bucket_limit_needs_whole_layer(tmp_path):
     schedule = _prices(tmp_path, units, compat_profile="extended", must_understand=[MIXED], max_buckets_per_layer=2)
     assert schedule["max_buckets_per_layer"] == 2
     with pytest.raises(CoverageError, match="whole-layer MoE blocks"):
-        bind_exl3_problem(schedule, CAPS)
+        bind_pqx_problem(schedule, CAPS)
     chosen = {n: K3 if ".1." in n else K2 for n in units}
     whole = dict(schedule["blocks"][0][0], assignment=chosen, wire_bytes=33816, resident_bytes=[33792])
     schedule["blocks"] = [[whole]]
-    plan = bind_exl3_problem(schedule, CAPS).plan
+    plan = bind_pqx_problem(schedule, CAPS).plan
     assert plan.blocks[0][0].assignment == tuple(sorted(chosen.items()))
     with pytest.raises(CoverageError, match="max_buckets_per_layer"):
-        bind_exl3_problem(dict(schedule, max_buckets_per_layer=1), CAPS)
+        bind_pqx_problem(dict(schedule, max_buckets_per_layer=1), CAPS)
 
 
 def test_half_bit_flags_in_prices_and_assignments(tmp_path):
@@ -396,7 +396,7 @@ def test_half_bit_flags_in_prices_and_assignments(tmp_path):
         with pytest.raises(CoverageError, match="half"):
             _prices(tmp_path / f"flags{i}", invalid, **policy)
         with pytest.raises(CoverageError, match="half"):
-            bind_exl3_problem(dict(schedule, units=invalid), CAPS)
+            bind_pqx_problem(dict(schedule, units=invalid), CAPS)
 
 
 def test_import_and_bind_without_optional_packages(tmp_path):
@@ -406,6 +406,6 @@ from pathlib import Path
 sys.modules["tessera"] = sys.modules["exllamav3"] = None
 ns = runpy.run_path(sys.argv[1])
 schedule = ns["_prices"](Path(sys.argv[2]), ns["_units"](), compat_profile="extended", must_understand=[ns["MIXED"]])
-assert len(ns["bind_exl3_problem"](schedule, ns["CAPS"]).plan.blocks) == 4
+assert len(ns["bind_pqx_problem"](schedule, ns["CAPS"]).plan.blocks) == 4
 assert not any(k.split(".")[0] in ("tessera", "exllamav3") and v is not None for k, v in sys.modules.items())
 """, __file__, str(tmp_path)], check=True, timeout=120)

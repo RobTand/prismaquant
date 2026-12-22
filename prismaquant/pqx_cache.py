@@ -1,4 +1,4 @@
-"""Publish encoded EXL3 entries and decode them through the same read-only pools as Stage 1.
+"""Publish encoded PQX entries and decode them through the same read-only pools as Stage 1.
 
 Writers reserve space on the fastest available tier. Equal bandwidth tiers share keys by path.
 The I/O engine streams each entry to a temporary file. A hard link publishes the complete file.
@@ -19,12 +19,12 @@ import weakref
 import zlib
 
 from .digests import DIRECT_ASCII_STRICT as codec
-from .exl3_backend import validate_exl3_decoder
-from .exl3_pool import SCHEMA, CacheKey, Exl3Reader, _safetensors_metadata, decode_linear_tensors  # noqa: F401
-from .exl3_spec import TORCH_TO_WIRE_DTYPE
+from .pqx_backend import validate_pqx_decoder
+from .pqx_pool import SCHEMA, CacheKey, PqxReader, _safetensors_metadata, decode_linear_tensors  # noqa: F401
+from .pqx_spec import TORCH_TO_WIRE_DTYPE
 
 _SLAB = 8 << 20
-# safetensors orders EXL3 tensors by descending dtype enum, then name.
+# safetensors orders PQX tensors by descending dtype enum, then name.
 _ORDER = ("I32", "BF16", "F16", "I16")
 
 
@@ -173,7 +173,7 @@ def _publish_stream(dir_fd, name, chunks, size):
         if failed:
             raise failed[0]
         if sink.close() != size:
-            raise ValueError(f"EXL3 cache stream wrote another length than its header binds ({size} bytes)")
+            raise ValueError(f"PQX cache stream wrote another length than its header binds ({size} bytes)")
         try:
             os.link(stage, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
         except FileExistsError:
@@ -209,7 +209,7 @@ def _pool_bytes(fd):
     return total
 
 
-class Exl3Cache(Exl3Reader):
+class PqxCache(PqxReader):
     def __init__(self, tiers):
         super().__init__(tiers)
         self._budgets = [_budget_for(where) for where, _, _ in self.pools]
@@ -221,11 +221,11 @@ class Exl3Cache(Exl3Reader):
     def put_encoded(self, key, encoded, meta=None):
         """Check the precision and the final descriptor before publication."""
         if key.precision != encoded.precision:
-            raise ValueError(f"EXL3 cache key precision {key.precision!r} differs from the encode's {encoded.precision!r}")
+            raise ValueError(f"PQX cache key precision {key.precision!r} differs from the encode's {encoded.precision!r}")
         if getattr(encoded, "descriptor", None) is not None and key.descriptor != encoded.descriptor:
-            raise ValueError("EXL3 cache key differs from the encoded descriptor")
+            raise ValueError("PQX cache key differs from the encoded descriptor")
         if getattr(encoded, "source_id", None) not in (None, key.source_id):
-            raise ValueError(f"EXL3 cache key source_id {key.source_id!r} differs from {encoded.source_id!r}")
+            raise ValueError(f"PQX cache key source_id {key.source_id!r} differs from {encoded.source_id!r}")
         return self.put_tensors(key, encoded.tensors, meta)
 
     def put_tensors(self, key, tensors, meta=None):
@@ -237,8 +237,8 @@ class Exl3Cache(Exl3Reader):
         from .safetensors_header import MAX_HEADER_BYTES, safetensors_prefix_length
 
         length = 8 + safetensors_prefix_length(payload[:8], len(payload), max_bytes=MAX_HEADER_BYTES,
-                                                short_error="truncated EXL3 cache header",
-                                                range_error="truncated or invalid EXL3 cache header")
+                                                short_error="truncated PQX cache header",
+                                                range_error="truncated or invalid PQX cache header")
         return self._put(key, payload[:length], len(payload) - length, lambda: (memoryview(payload)[length:],))
 
     def _put(self, key, header, data_bytes, chunks):
@@ -304,7 +304,7 @@ class Exl3Cache(Exl3Reader):
             if pin is None:
                 raise FileNotFoundError(key.path)
             return pin
-        raise OSError(errno.ENOSPC, f"no EXL3 cache pool admits {size} bytes for {key.path}")
+        raise OSError(errno.ENOSPC, f"no PQX cache pool admits {size} bytes for {key.path}")
 
     def _settle(self, key, size, data_bytes, chunks, own=None):
         """Read each entry of ``key`` once, compare its planes with ``chunks``, then keep the first entry and remove the others.
@@ -317,7 +317,7 @@ class Exl3Cache(Exl3Reader):
             for i, (where, _, _) in enumerate(self.pools):
                 entry = self._entry(i, key, None, i != own)
                 if entry is False:
-                    raise ValueError(f"{key.path} holds a different EXL3 cache entry on {where}")
+                    raise ValueError(f"{key.path} holds a different PQX cache entry on {where}")
                 if entry:
                     held[i] = entry
             if own is None and held and next(iter(held.values()))[0]["size"] != size:
@@ -330,7 +330,7 @@ class Exl3Cache(Exl3Reader):
                     break
                 done += len(chunk)
             if planes and (done != data_bytes or any(len(p) != data_bytes for p in planes)):
-                raise ValueError(f"{key.path} holds other planes for the same EXL3 cache key")
+                raise ValueError(f"{key.path} holds other planes for the same PQX cache key")
         except ValueError:
             if own is not None:
                 self._drop(own, key)
@@ -385,7 +385,7 @@ class Exl3Cache(Exl3Reader):
                 if error.errno not in (errno.ENOENT, errno.ESTALE):
                     raise
                 budget.used = None
-                print(f"[exl3-cache] skips pool {where}: {error}", flush=True)
+                print(f"[pqx-cache] skips pool {where}: {error}", flush=True)
                 return False
             budget.held = new_held
             return True
@@ -409,7 +409,7 @@ class Exl3Cache(Exl3Reader):
         from .io_engine import ENGINE
 
         if type(ahead) is not int or ahead < 0:
-            raise ValueError("EXL3 prefetch depth must be a nonnegative integer")
+            raise ValueError("PQX prefetch depth must be a nonnegative integer")
         pending = deque()
         try:
             for key in keys:
@@ -425,9 +425,9 @@ class Exl3Cache(Exl3Reader):
     def decode_linear(self, key, in_features, out_features, *, size=None, dtype=None, device=None, backend=None):
         descriptor = key.descriptor
         if backend is not None:
-            validate_exl3_decoder(backend, descriptor)
+            validate_pqx_decoder(backend, descriptor)
         entry = self.load_tensors(key, size=size, shape=(out_features, in_features))
         if entry is None:
             raise FileNotFoundError(key.path)
         return decode_linear_tensors(entry[0], in_features, out_features, key.rate, dtype=dtype, device=device,
-                                     backend=backend, exl3_version=key.exl3_version, descriptor=descriptor)
+                                     backend=backend, exl3_version=key.encoder_version, descriptor=descriptor)

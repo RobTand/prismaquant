@@ -68,7 +68,7 @@ class Folder:
     """Fold, publish and read back the scales of one stored trellis render. ``records`` keeps the evidence of each cell."""
 
     def __init__(self, cache, metric, sigma):
-        """``cache`` is the writable pool (``exl3_cache.Exl3Cache``) that holds the encoder entries."""
+        """``cache`` is the writable pool (``pqx_cache.PqxCache``) that holds the encoder entries."""
         require(sigma in ("out", "full"), f"invalid fold sigma {sigma!r}")
         self.cache, self.metric, self.sigma, self.records = cache, metric, sigma, {}
 

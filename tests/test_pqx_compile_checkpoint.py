@@ -15,10 +15,10 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from prismaquant import exl3_compile as xc, exl3_pool, io_rs
-from prismaquant.exl3_cache import Exl3Cache
-from prismaquant.exl3_spec import (ALIGN_4K, COMPAT_EXTENDED, COMPAT_STRICT, MUL1_MULTIPLIER,
-                                   MalformedExl3CheckpointError, exl3_ngram_bytes, validate_strict_exllamav3_1_7)
+from prismaquant import pqx_compile as xc, pqx_pool, io_rs
+from prismaquant.pqx_cache import PqxCache
+from prismaquant.pqx_spec import (ALIGN_4K, COMPAT_EXTENDED, COMPAT_STRICT, MUL1_MULTIPLIER,
+                                   MalformedPqxCheckpointError, pqx_ngram_bytes, validate_strict_exllamav3_1_7)
 
 MARK = MUL1_MULTIPLIER - 2**32
 Q, DOWN, HEAD, NGRAM = "model.layers.0.self_attn.q_proj", "model.layers.0.mlp.down_proj", "lm_head", "model.ngram"
@@ -51,8 +51,8 @@ def build(tmp, rates, *, tied=False, bf16=(), ple=False):
         if leaf != HEAD or not tied:
             source[f"{leaf}.weight"] = torch.zeros(out_f, in_f, dtype=torch.float16)
         fields = dict(quant_format="exl3_ext", scale_dtype="bf16") if leaf in bf16 else {}
-        key = exl3_pool.CacheKey(leaf, rate, "mul1", "source", "draw", "1.7.4", 0.025, 7, "auto", "ieee_fp32", **fields)
-        Exl3Cache(pool).put_tensors(key, pool_tensors(in_f, out_f, rate, leaf in bf16))
+        key = pqx_pool.CacheKey(leaf, rate, "mul1", "source", "draw", "1.7.4", 0.025, 7, "auto", "ieee_fp32", **fields)
+        PqxCache(pool).put_tensors(key, pool_tensors(in_f, out_f, rate, leaf in bf16))
         allocation[leaf] = {"cache_key": asdict(key)}
     save_file(source, src / "model.safetensors")
     cfg = dict(architectures=["X"], tie_word_embeddings=tied, quantization_config=dict(quant_method="fp8"))
@@ -62,7 +62,7 @@ def build(tmp, rates, *, tied=False, bf16=(), ple=False):
     (src / "tokenizer.json").write_text('{"model": "bpe"}')
     if ple:
         rows, shard_rows, dim, heads, layers = 192, 16, 128, 16, 3
-        row_words = exl3_ngram_bytes(rows, dim, 2).row_words
+        row_words = pqx_ngram_bytes(rows, dim, 2).row_words
         leaves[NGRAM] = dict(kind="ple", rows=rows, dim=dim, heads=heads, layers=layers)
         ring = {f"{NGRAM}.shard_{n}.trellis": torch.full((shard_rows, row_words), n, dtype=torch.int16)
                 for n in range(rows // shard_rows)}
@@ -89,7 +89,7 @@ class FakeCompiler:
         tensors = {k: v for k, v in load_file(src / "model.safetensors").items()
                    if k.rpartition(".")[0] not in keys and k not in self.skip_keys}
         for leaf, key in keys.items():
-            tensors |= {f"{leaf}.{n}": t for n, t in Exl3Cache(pool).load_tensors(key)[0].items()}
+            tensors |= {f"{leaf}.{n}": t for n, t in PqxCache(pool).load_tensors(key)[0].items()}
         if self.mutate:
             self.mutate(tensors)
         names = sorted(tensors)
@@ -221,14 +221,14 @@ def test_extended_tagging_and_strict_only(tmp_path, rates, bf16, tokens):
     headers, markers, index_arch = physical(out, arch)
     assert validate_strict_exllamav3_1_7(cfg, qcfg, headers, markers, index_arch) == receipt["strict_violations"]
     (tmp_path / "b").mkdir()
-    with pytest.raises(ValueError, match="strict EXL3 compile refuses"):
+    with pytest.raises(ValueError, match="strict PQX compile refuses"):
         compile_to(tmp_path / "b", rates, bf16=bf16, strict_only=True)
     assert not (tmp_path / "b" / "out").exists()
 
 
 @pytest.mark.parametrize("marker", [torch.tensor(5, dtype=torch.int32), torch.tensor([MARK], dtype=torch.int32)])
 def test_bad_marker_is_malformed_not_extended(tmp_path, marker):
-    with pytest.raises(MalformedExl3CheckpointError):
+    with pytest.raises(MalformedPqxCheckpointError):
         compile_to(tmp_path, {Q: 2, HEAD: 4}, FakeCompiler(mutate=lambda t: t.update({f"{Q}.mul1": marker})))
     assert not (tmp_path / "out").exists()
 
@@ -296,8 +296,8 @@ def test_packed_moe_source_replacement_and_partial_refusal(tmp_path):
         for proj in ("gate_proj", "up_proj", "down_proj"):
             leaf = f"{prefix}.{e}.{proj}"
             leaves[leaf] = dict(in_f=128, out_f=128)
-            key = exl3_pool.CacheKey(leaf, 2, "mul1", "source", "draw", "1.7.4", 0.025, 7, "auto", "ieee_fp32")
-            Exl3Cache(pool).put_tensors(key, pool_tensors(128, 128, 2, False))
+            key = pqx_pool.CacheKey(leaf, 2, "mul1", "source", "draw", "1.7.4", 0.025, 7, "auto", "ieee_fp32")
+            PqxCache(pool).put_tensors(key, pool_tensors(128, 128, 2, False))
             allocation[leaf] = {"cache_key": asdict(key)}
     save_file({"model.embed_tokens.weight": torch.ones(64, 128, dtype=torch.float16),
                "model.norm.weight": torch.ones(128, dtype=torch.float16)} | packed, src / "model.safetensors")
@@ -406,23 +406,23 @@ def test_missing_config_quantization_config_pickup(tmp_path):
     headers, markers, index_arch = physical(tmp_path / "out", arch)
     bare = {k: v for k, v in cfg.items() if k != "quantization_config"}
     assert validate_strict_exllamav3_1_7(bare, qcfg, headers, markers, index_arch, allow_missing_config_qcfg=True) == []
-    with pytest.raises(MalformedExl3CheckpointError):
+    with pytest.raises(MalformedPqxCheckpointError):
         validate_strict_exllamav3_1_7(bare, qcfg, headers, markers, index_arch)
     stale = dict(cfg, quantization_config=dict(cfg["quantization_config"], bits=9.0))
-    with pytest.raises(MalformedExl3CheckpointError, match="config parity"):
+    with pytest.raises(MalformedPqxCheckpointError, match="config parity"):
         validate_strict_exllamav3_1_7(stale, qcfg, headers, markers, index_arch, allow_missing_config_qcfg=True)
 
 
 def test_exl3_version_pickup(tmp_path, monkeypatch):
-    assert exl3_pool.require_exl3_version("1.7.4", "1.7.4") == "1.7.4" and exl3_pool.require_exl3_version(None, "x") == "x"
-    with pytest.raises(ValueError, match="EXL3 version mismatch"):
-        exl3_pool.require_exl3_version("1.7.4", "1.7.3")
+    assert pqx_pool.require_exl3_version("1.7.4", "1.7.4") == "1.7.4" and pqx_pool.require_exl3_version(None, "x") == "x"
+    with pytest.raises(ValueError, match="exllamav3 version mismatch"):
+        pqx_pool.require_exl3_version("1.7.4", "1.7.3")
     version = types.ModuleType("exllamav3.version")
     version.__version__ = "1.7.3"
     monkeypatch.setitem(sys.modules, "exllamav3", types.ModuleType("exllamav3"))
     monkeypatch.setitem(sys.modules, "exllamav3.version", version)
     with pytest.raises(ValueError, match="installed '1.7.3', expected '1.7.4'"):
-        exl3_pool._exl3_decoder("1.7.4")
+        pqx_pool._exl3_decoder("1.7.4")
     src, pool, allocation, arch = build(tmp_path, {Q: 2})
     with pytest.raises(ValueError, match="installed '1.7.3', expected '1.7.4'"):
         xc.compile_checkpoint(src, pool, allocation, tmp_path / "out", arch_info=arch)
@@ -433,12 +433,12 @@ def test_exl3_version_pickup(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("env_lane, plan, spec_extra, match", [
-    (None, {"lane": "exl3"}, {}, "differs from plan lane"),
-    ("exl3", {}, {}, "differs from plan lane"),
+    (None, {"lane": "pqx"}, {}, "differs from plan lane"),
+    ("pqx", {}, {}, "differs from plan lane"),
     (None, {"lane": "bogus"}, {}, "invalid plan lane"),
-    ("exl3", {"lane": "exl3"}, {"lane": "tessera"}, "differs from spec lane"),
-    (None, {"lane": "tessera"}, {"lane": "exl3"}, "differs from spec lane"),
-    ("exl3", {"lane": "exl3"}, {"lane": ["exl3"]}, "invalid spec lane"),
+    ("pqx", {"lane": "pqx"}, {"lane": "tessera"}, "differs from spec lane"),
+    (None, {"lane": "tessera"}, {"lane": "pqx"}, "differs from spec lane"),
+    ("pqx", {"lane": "pqx"}, {"lane": ["pqx"]}, "invalid spec lane"),
 ])
 def test_container_lane_must_match_plan(tmp_path, monkeypatch, capsys, env_lane, plan, spec_extra, match):
     from prismaquant import pact_campaign
@@ -459,8 +459,8 @@ def test_container_lane_must_match_plan(tmp_path, monkeypatch, capsys, env_lane,
 
 def test_pool_collection_overlays_and_hides_replaced_unit(tmp_path, monkeypatch):
     _, pool, allocation, _ = build(tmp_path, {Q: 2})
-    key = exl3_pool.CacheKey(**allocation[Q]["cache_key"])
-    reader = exl3_pool.Exl3Reader(pool)
+    key = pqx_pool.CacheKey(**allocation[Q]["cache_key"])
+    reader = pqx_pool.PqxReader(pool)
     pin, header = reader.tensor_header(key)
     raw = {f"{Q}.weight": torch.zeros(2, 2), f"{Q}.weight_scale_inv": torch.ones(1),
            f"{NGRAM}.shard_0.trellis": torch.zeros(4, dtype=torch.int16),

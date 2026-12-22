@@ -4,7 +4,7 @@ from functools import cache
 from typing import NamedTuple
 
 from .utq_spec import QUANT_FORMAT as UTQ_FORMAT, utq_linear_bytes
-from .exl3_spec import MAX_SAFETENSORS_HEADER_BYTES, ExtendedEncodeDescriptor, trellis_linear_bytes
+from .pqx_spec import MAX_SAFETENSORS_HEADER_BYTES, ExtendedEncodeDescriptor, trellis_linear_bytes
 from .memory_management import reserve_allocation
 from .pact_campaign_io import wire_roles
 from .pact_campaign_wire import STAGE1_TILE_ELEMENTS, STAGE1_WIRE_READ_AHEAD

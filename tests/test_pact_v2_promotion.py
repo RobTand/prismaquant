@@ -852,8 +852,8 @@ def _build_pqx_schedule(
     escapes=None,
 ):
     from prismaquant.pact_v2_binder import (
-        EXL3_BYTE_SCOPE,
-        EXL3_COMPAT_STRICT,
+        PQX_BYTE_SCOPE,
+        PQX_COMPAT_STRICT,
         pqx_schedule_info,
         validate_pqx_assignment,
     )
@@ -888,10 +888,10 @@ def _build_pqx_schedule(
             ))
         blocks.append(menu)
     doc = dict(
-        lane="exl3", byte_scope=EXL3_BYTE_SCOPE, units=units, gated=True, blocks=blocks,
+        lane="pqx", byte_scope=PQX_BYTE_SCOPE, units=units, gated=True, blocks=blocks,
         fixed=fixed, fixed_wire=fixed_wire, fixed_resident=list(fixed_resident),
     )
-    if compat_profile != EXL3_COMPAT_STRICT or must_understand:
+    if compat_profile != PQX_COMPAT_STRICT or must_understand:
         doc.update(compat_profile=compat_profile, must_understand=list(must_understand))
     if runtime is not None:
         doc["runtime"] = runtime
@@ -1315,7 +1315,7 @@ def test_pqx_control_authenticates_against_pinned_schedule(tmp_path):
 
 
 def test_pqx_control_derives_exact_bytes_across_menus_and_slack_regimes(tmp_path):
-    from prismaquant.pact_v2_binder import EXL3_COMPAT_STRICT, pqx_assignment_payload_bytes
+    from prismaquant.pact_v2_binder import PQX_COMPAT_STRICT, pqx_assignment_payload_bytes
 
     # A. Uniform 4-bit selected arm paired with a 3.5-bit control fails closed on derived bytes.
     uniform4_dir = tmp_path / "uniform4"
@@ -1336,7 +1336,7 @@ def test_pqx_control_derives_exact_bytes_across_menus_and_slack_regimes(tmp_path
     exl3_menu = ["EXL3_K2", "EXL3_K2P5", "EXL3_K3"]
     prop, rcpt, frnt, sched, info, exl3_bytes = _custom_pqx_fixture(
         exl3_dir, exl3_sel, PQX_UNIT_SHAPES, allowed_formats=exl3_menu,
-        compat_profile=EXL3_COMPAT_STRICT, must_understand=(),
+        compat_profile=PQX_COMPAT_STRICT, must_understand=(),
     )
     exl3_k2_bytes = pqx_assignment_payload_bytes({k: "EXL3_K2" for k in PQX}, info)
     exl3_k3_bytes = pqx_assignment_payload_bytes({k: "EXL3_K3" for k in PQX}, info)

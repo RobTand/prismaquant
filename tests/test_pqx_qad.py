@@ -17,9 +17,9 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from prismaquant import exl3_qad as qad
+from prismaquant import pqx_qad as qad
 from prismaquant.digests import bytes_sha256hex as digest
-from prismaquant.exl3_spec import MUL1_MULTIPLIER
+from prismaquant.pqx_spec import MUL1_MULTIPLIER
 
 F64, HALF = torch.float64, torch.float16
 L, U = 2.0**-14, 65504.0
@@ -47,7 +47,7 @@ def test_import_isolation():
 import sys
 sys.modules['exllamav3'] = sys.modules['tessera'] = None
 before = set(sys.modules)
-import prismaquant.exl3_qad
+import prismaquant.pqx_qad
 for name in sys.modules.keys() - before:
     assert not name.startswith(('exllamav3', 'tessera')), name
 """], check=True)
@@ -142,7 +142,7 @@ class _ToyBlock(nn.Module):
         self.layers = nn.ModuleList()
         for name, (m, n) in shapes.items():
             base = _mock_linear(tensors, name, m, n)
-            self.layers.append(qad.Mul1ScaleAdapter(base) if adapt else base)
+            self.layers.append(qad.TrellisScaleAdapter(base) if adapt else base)
 
     def forward(self, x: Tensor) -> Tensor:
         z = self.norm(x)
@@ -192,7 +192,7 @@ def run_toy_qad_step(workdir: qad.PathLike, *, moe: bool = False, seed: int = 17
         for name, layer in zip(shapes, model.layers, strict=True):
             u, v = name + ".suh", name + ".svh"
             updates[u], updates[v], plans[name] = layer.materialize_scales(tensors[u], tensors[v])
-        receipt = qad.rewrite_mul1_scales_safetensors(
+        receipt = qad.rewrite_trellis_scales_safetensors(
             src, dst, updates, balances=plans, logical_shapes=shapes, norm_keys=[_NORM],
         )
         reloaded = _ToyBlock(read_toy_shard(dst), shapes, False)(x[held])
@@ -421,7 +421,7 @@ def test_materialize_refuses_clamp_diagnostics(monkeypatch):
 
 def test_bias_free_module_is_frozen_outside_parameter_roster():
     model = nn.Sequential(nn.Linear(5, 3, bias=False))
-    adapter = qad.Mul1ScaleAdapter(model, 5, 3)
+    adapter = qad.TrellisScaleAdapter(model, 5, 3)
     assert sum(p.numel() for p in adapter.parameters()) == 8
     x = torch.randn(4, 5)
     torch.testing.assert_close(model(x), adapter(x))
@@ -434,8 +434,8 @@ def test_adapter_linear_and_callable():
     for bias in (False, True):
         base = nn.Linear(5, 7, bias=bias)
         # train_input=True: this test checks both derivatives; the default Stage 4 policy trains sv only.
-        for layer in (qad.Mul1ScaleAdapter(base, train_input=True),
-                      qad.Mul1ScaleAdapter(lambda z: z @ base.weight.T, 5, 7, bias=base.bias, train_input=True)):
+        for layer in (qad.TrellisScaleAdapter(base, train_input=True),
+                      qad.TrellisScaleAdapter(lambda z: z @ base.weight.T, 5, 7, bias=base.bias, train_input=True)):
             params = list(layer.parameters())
             assert sum(p.numel() for p in params) == 12
             assert all(p.ndim == 1 and p.dtype == torch.float32 and p.device == base.weight.device for p in params)
@@ -451,7 +451,7 @@ def test_adapter_linear_and_callable():
 
 
 def test_large_opposing_log_steps():
-    layer = qad.Mul1ScaleAdapter(nn.Linear(2, 2))
+    layer = qad.TrellisScaleAdapter(nn.Linear(2, 2))
     old = vector(-1, 1).half()
     with torch.no_grad():
         layer.log_r_u.add_(-40)
@@ -554,7 +554,7 @@ class TestShard:
     def refuse(self, updates=None, **options):
         old = self.src.read_bytes()
         with pytest.raises(ValueError):
-            qad.rewrite_mul1_scales_safetensors(self.src, self.src, self.updates if updates is None else updates,
+            qad.rewrite_trellis_scales_safetensors(self.src, self.src, self.updates if updates is None else updates,
                                                  **(self.opts | options))
         assert self.src.read_bytes() == old
         assert list(self.root.iterdir()) == [self.src]
@@ -562,7 +562,7 @@ class TestShard:
     def test_atomic_in_place_preserves_padding_and_frozen_bytes(self):
         raw = self.src.read_bytes()
         prefix, before = spans(self.src)
-        r = qad.rewrite_mul1_scales_safetensors(self.src, self.src, self.updates, **self.opts)
+        r = qad.rewrite_trellis_scales_safetensors(self.src, self.src, self.updates, **self.opts)
         head, after = spans(self.src)
         assert head == prefix
         assert r.before_sha256 == digest(raw)
@@ -590,7 +590,7 @@ class TestShard:
             write_toy_shard(self.src, self.tensors | {self.norm: torch.ones(150, dtype=dtype)})
             src_raw = self.src.read_bytes()
             updates = {self.norm: torch.full((150,), -1.75, dtype=dtype)}
-            qad.rewrite_mul1_scales_safetensors(self.src, self.dst, updates, norm_keys=[self.norm])
+            qad.rewrite_trellis_scales_safetensors(self.src, self.dst, updates, norm_keys=[self.norm])
             assert self.src.read_bytes() == src_raw
             result = read_toy_shard(self.dst)[self.norm]
             assert result.dtype == dtype
@@ -623,7 +623,7 @@ class TestShard:
         assert torch.bfloat16.itemsize == torch.float16.itemsize
 
     def test_inventory_and_wrong_marker(self):
-        leaf = qad.inspect_mul1_header(self.src)["p"]
+        leaf = qad.inspect_trellis_header(self.src)["p"]
         assert (leaf.in_pad, leaf.out_pad, leaf.k_bits) == (256, 256, 3)
         assert leaf.keys["bias"] == "p.bias"
         for bad in ({"p.ext.trellis": self.tensors["p.trellis"]}, {"p.suh": torch.ones(255).half()},
@@ -632,7 +632,7 @@ class TestShard:
                     {"p.bias": torch.ones(128).half()}, {"p.trellis": torch.zeros(16, 16, 72, dtype=torch.int16)}):
             write_toy_shard(self.src, self.tensors | bad)
             with pytest.raises(ValueError):
-                qad.inspect_mul1_header(self.src)
+                qad.inspect_trellis_header(self.src)
         write_toy_shard(self.src, self.tensors | {"p.mul1": torch.tensor(0, dtype=torch.int32)})
         self.refuse()
 
@@ -642,7 +642,7 @@ class TestShard:
         for key in ("p.suh", "p.svh"):
             tensors[key] = tensors[key].bfloat16()
         write_toy_shard(self.src, tensors)
-        leaf = qad.inspect_mul1_header(self.src)["p"]
+        leaf = qad.inspect_trellis_header(self.src)["p"]
         assert (leaf.suh_dtype, leaf.svh_dtype) == ("BF16", "BF16")
         self.refuse()
 
@@ -653,7 +653,7 @@ class TestShard:
         atomic_bytes(self.dst, b"keep")
         before = self.src.read_bytes()
         with pytest.raises(ValueError, match="non-finite"):
-            qad.rewrite_mul1_scales_safetensors(self.src, self.dst, self.updates, **self.opts)
+            qad.rewrite_trellis_scales_safetensors(self.src, self.dst, self.updates, **self.opts)
         assert self.dst.read_bytes() == b"keep"
         assert self.src.read_bytes() == before
         assert set(self.root.iterdir()) == {self.src, self.dst}
@@ -712,9 +712,9 @@ class TestShard:
         tensors = self.tensors.copy()
         tensors["p.ext.trellis"] = tensors.pop("p.trellis")
         write_toy_shard(self.src, tensors)
-        leaf = qad.inspect_mul1_header(self.src)["p"]
+        leaf = qad.inspect_trellis_header(self.src)["p"]
         assert leaf.k_bits == 3 and type(leaf.k_bits) is int and leaf.suh_dtype == "F16"
-        qad.rewrite_mul1_scales_safetensors(self.src, self.dst, self.updates, **self.opts)
+        qad.rewrite_trellis_scales_safetensors(self.src, self.dst, self.updates, **self.opts)
         before, after = spans(self.src), spans(self.dst)
         assert before[0] == after[0]
         assert before[1]["p.ext.trellis"] == after[1]["p.ext.trellis"]
@@ -723,7 +723,7 @@ class TestShard:
                     {k: tensors[k].bfloat16() for k in ("p.suh", "p.svh")}):
             write_toy_shard(self.src, self.tensors | bad)
             with pytest.raises(ValueError):
-                qad.inspect_mul1_header(self.src)
+                qad.inspect_trellis_header(self.src)
 
     def test_existing_view_writes_only_its_own_bytes(self):
         write_toy_shard(self.src, {self.norm: torch.zeros(150)})
@@ -731,7 +731,7 @@ class TestShard:
         for start in (0, 7):
             view = storage[start:start + 150]
             assert view.is_contiguous() and view.storage_offset() == start
-            qad.rewrite_mul1_scales_safetensors(self.src, self.dst, {self.norm: view}, norm_keys=[self.norm])
+            qad.rewrite_trellis_scales_safetensors(self.src, self.dst, {self.norm: view}, norm_keys=[self.norm])
             assert spans(self.dst)[1][self.norm] == struct.pack("<150f", *range(start, start + 150))
 
     def test_refuse_symlinks_and_nonregular_paths(self):
@@ -747,7 +747,7 @@ class TestShard:
         for src, dst in ((link, self.dst), (self.src, link), (self.src, alias / "out"), (self.src, directory),
                          (fifo, self.dst), (self.src, fifo)):
             with pytest.raises(ValueError):
-                qad.rewrite_mul1_scales_safetensors(src, dst, self.updates, **self.opts)
+                qad.rewrite_trellis_scales_safetensors(src, dst, self.updates, **self.opts)
             assert self.src.read_bytes() == original and link.is_symlink() and alias.is_symlink()
             assert set(self.root.iterdir()) == {self.src, link, directory, alias, fifo}
             assert not list(directory.iterdir()) and fifo.is_fifo()
@@ -781,7 +781,7 @@ def test_k3_header_only(tmp_path, monkeypatch):
         patch.setattr(os, "pread", capture)
         patch.setattr(os, "fstat", stat_once)
         patch.setattr(os, "read", lambda *_: pytest.fail("unexpected read"))
-        leaves = qad.inspect_mul1_header(path)
+        leaves = qad.inspect_trellis_header(path)
     assert reads == [(8, 0), (len(prefix) - 8, 8)]
     assert len(stats) == 1
     assert leaves.keys() == shapes.keys()
@@ -831,7 +831,7 @@ def check_fit(tmp_path, moe):
     frozen = {k: digest(b) for k, b in old.items() if k.endswith((".trellis", ".ext.trellis", ".mul1"))}
     assert any(k.endswith(".trellis") and not k.endswith(".ext.trellis") for k in frozen)
     assert all(any(k.endswith(s) for k in frozen) for s in (".ext.trellis", ".mul1"))
-    assert receipt.frozen_trellis_mul1_sha256 == frozen
+    assert receipt.frozen_trellis_sha256 == frozen
     for k in old:
         if k.endswith((".suh", ".svh", "layernorm.weight")):
             assert old[k] != new[k]

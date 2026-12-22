@@ -1,4 +1,4 @@
-"""Experimental post-pack QAD for signed EXL3 mul1 scales and RMSNorm weights."""
+"""Experimental post-pack QAD for the signed scales of PQX trellis leaves (UTQ1 and legacy mul1) and for RMSNorm weights."""
 from __future__ import annotations
 
 import errno
@@ -21,8 +21,8 @@ from torch.nn import functional as F
 
 from .digests import IncrementalSha256, bytes_sha256hex
 from .utq_spec import MARKER as UTQ1_MARKER, check_utq_tensors
-from .exl3_header import check_exl3_header
-from .exl3_spec import FP16_MAX, FP16_NORMAL_MIN, LEGACY_EXT_TRELLIS_SUFFIX, MUL1_MULTIPLIER, PAD_TO, STRICT_RATES, TILE
+from .pqx_header import check_pqx_header
+from .pqx_spec import FP16_MAX, FP16_NORMAL_MIN, LEGACY_EXT_TRELLIS_SUFFIX, MUL1_MULTIPLIER, PAD_TO, STRICT_RATES, TILE
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
 from .ieee_matmul import ieee_matmul_ctx
 
@@ -53,7 +53,7 @@ def hadamard(block_size: int = PAD_TO, dtype: torch.dtype = torch.float64) -> Te
 
 
 def exl3_weight(inner: Tensor, suh: Tensor, svh: Tensor, block_size: int = PAD_TO) -> Tensor:
-    """Return padded [input, output]. Match the order and storage casts of get_weight_tensor."""
+    """Return padded [input, output]. Legacy mul1 decode, with the scale order and storage casts of its wire."""
     _qad_finite(inner, "inner", 2)
     _qad_finite(suh, "suh")
     _qad_finite(svh, "svh")
@@ -214,7 +214,7 @@ def scale_gradients(x: Tensor, grad_out: Tensor, weight: Tensor, r_u: Tensor, r_
     return (s * w).sum(dims), (grad_out * y).sum(dims)
 
 
-class Mul1ScaleAdapter(nn.Module):
+class TrellisScaleAdapter(nn.Module):
     """Wrap a Linear or a bias-free callable. Register only two trainable vectors."""
 
     def __init__(self, base: nn.Linear | Callable[[Tensor], Tensor], in_f: int | None = None,
@@ -266,7 +266,7 @@ class Mul1ScaleAdapter(nn.Module):
         return materialize_scales(suh_f16, svh_f16, self.r_u, self.r_v)
 
 
-def _split_mul1_key(key: str) -> tuple[str, str]:
+def _split_trellis_key(key: str) -> tuple[str, str]:
     if key.endswith(".ext.trellis"):
         return key[:-len(".ext.trellis")], "ext.trellis"
     return key.rpartition(".")[::2]
@@ -306,7 +306,7 @@ def resolve_norm_consumers(norm_key: str, keys: Iterable[str], *, layout: str = 
         if shared_gate:
             routers.append("shared_expert_gate")
     prefix = (layer + "." if layer else "") + branch + "."
-    present = {_split_mul1_key(key[len(prefix):])[0] for key in keys if key.startswith(prefix)
+    present = {_split_trellis_key(key[len(prefix):])[0] for key in keys if key.startswith(prefix)
                and key.endswith((".suh", ".svh", ".weight", *_QAD_FROZEN))}
     _qad_require(present - excluded == set(names + routers), f"incomplete or mixed consumers of {norm_key}")
     result = []
@@ -369,7 +369,7 @@ def _qad_read_header_fd(fd: int) -> ShardHeader:
 
     _, payload_offset, size = read_descriptor_header(fd, loads=_qad_capture)
     try:
-        spans = safetensors_header_spans(raw, data_bytes=size - payload_offset, where="EXL3 shard")
+        spans = safetensors_header_spans(raw, data_bytes=size - payload_offset, where="PQX shard")
         tensors = json.loads(raw)
     except (TypeError, json.JSONDecodeError, UnicodeError) as exc:
         raise ValueError("invalid safetensors header") from exc
@@ -402,7 +402,7 @@ read_safetensors_header = _qad_read_safetensors_header
 
 
 @dataclass(frozen=True)
-class Mul1Leaf:
+class TrellisLeaf:
     """A trellis leaf whose two scales QAD may rewrite. ``codec`` is ``mul1`` (``suh``/``svh``, padded to 128) or
     ``utq1`` (``su``/``sv``, unpadded). ``scale_gradients`` supports both derivatives on every codec; the default
     Stage 4 policy trains ``rho_v`` (``sv``) only and keeps the stored input scale bits. A joint fit is opt-in."""
@@ -427,12 +427,12 @@ class Mul1Leaf:
         return (self.out_pad,)
 
 
-def _qad_leaves(header: ShardHeader) -> dict[str, Mul1Leaf]:
+def _qad_leaves(header: ShardHeader) -> dict[str, TrellisLeaf]:
     entries = header.tensors
     inventory: dict[str, dict[str, str]] = {}
     for key in entries:
         _qad_require(not key.endswith(LEGACY_EXT_TRELLIS_SUFFIX), f"invalid trellis suffix at {key}")
-        prefix, suffix = _split_mul1_key(key)
+        prefix, suffix = _split_trellis_key(key)
         inventory.setdefault(prefix, {})[suffix] = key
     leaves = {}
     for prefix, names in sorted(inventory.items()):
@@ -441,7 +441,7 @@ def _qad_leaves(header: ShardHeader) -> dict[str, Mul1Leaf]:
             t = header["ext.trellis"]
             k = t["shape"][2] / TILE if t["shape"][2] % TILE else t["shape"][2] // TILE
             check_utq_tensors(header, k, {"F16": "fp16", "BF16": "bf16"}.get(header["su"]["dtype"], "?"))
-            leaves[prefix] = Mul1Leaf(names, *header["su"]["shape"], *header["sv"]["shape"], k,
+            leaves[prefix] = TrellisLeaf(names, *header["su"]["shape"], *header["sv"]["shape"], k,
                                       header["su"]["dtype"], header["sv"]["dtype"], "utq1")
             continue
         if not names.keys() & {"suh", "svh", "mul1", "ext.trellis"}:
@@ -459,7 +459,7 @@ def _qad_leaves(header: ShardHeader) -> dict[str, Mul1Leaf]:
         k = words // TILE if words % TILE == 0 else words / TILE
         if suffix == "trellis":
             _qad_require(k in STRICT_RATES, f"requires ext.trellis at {prefix}")
-            check_exl3_header({s: entries[key] for s, key in names.items()}, k)
+            check_pqx_header({s: entries[key] for s, key in names.items()}, k)
         else:
             # Custom rotations and masks can require the extension even at a strict rate.
             _qad_require(marker["dtype"] == "I32" and marker["shape"] == [] and TILE <= words <= 8 * TILE
@@ -469,11 +469,11 @@ def _qad_leaves(header: ShardHeader) -> dict[str, Mul1Leaf]:
             if "bias" in names:
                 bias = entries[names["bias"]]
                 _qad_require(bias["dtype"] == "F16" and bias["shape"] == [n], f"invalid bias at {prefix}")
-        leaves[prefix] = Mul1Leaf(names, m, n, k, u["dtype"], v["dtype"])
+        leaves[prefix] = TrellisLeaf(names, m, n, k, u["dtype"], v["dtype"])
     return leaves
 
 
-def inspect_mul1_header(path: PathLike) -> dict[str, Mul1Leaf]:
+def inspect_trellis_header(path: PathLike) -> dict[str, TrellisLeaf]:
     """Return complete physical leaves in a single shard. Do not read marker values."""
     return _qad_leaves(read_safetensors_header(path))
 
@@ -483,7 +483,7 @@ class RewriteReceipt:
     before_sha256: str
     after_sha256: str
     updated_tensors: dict[str, str]
-    frozen_trellis_mul1_sha256: dict[str, str]
+    frozen_trellis_sha256: dict[str, str]
     per_layer_balance_stats: dict[str, dict]
     bf16_escalated_layers: tuple[str, ...]
     header_sha256: str
@@ -491,7 +491,7 @@ class RewriteReceipt:
 
 
 def _qad_tensor_bytes(x: Tensor) -> bytes:
-    _qad_require(sys.byteorder == "little", "EXL3 requires little-endian storage")
+    _qad_require(sys.byteorder == "little", "PQX requires little-endian storage")
     t = x.detach().contiguous().reshape(-1).view(torch.uint8)
     if t.storage_offset() or t.numel() != t.untyped_storage().nbytes():
         t = t.clone()
@@ -616,7 +616,7 @@ def _qad_stream(f: BinaryIO, header: ShardHeader, dst: BinaryIO | None = None,
     return whole.hexdigest(), hashes
 
 
-def rewrite_mul1_scales_safetensors(
+def rewrite_trellis_scales_safetensors(
     src_path: PathLike, dst_path: PathLike, updates: Mapping[str, Tensor], *,
     balances: Mapping[str, PeakBalanceResult] | None = None,
     logical_shapes: Mapping[str, tuple[int, int]] | None = None,
@@ -692,13 +692,13 @@ def fit_output_scales(src_path: PathLike, dst_path: PathLike, ratios: Mapping[st
     from safetensors.torch import load_file
 
     source = load_file(str(src_path))
-    leaves = inspect_mul1_header(src_path)
+    leaves = inspect_trellis_header(src_path)
     updates = {}
     for name, r_v in ratios.items():
         leaf = leaves[name]
         key = leaf.keys[leaf.scale_suffixes[1]]
         updates[key] = materialize_output_scales(source[key], r_v)
-    receipt = rewrite_mul1_scales_safetensors(src_path, dst_path, updates, logical_shapes=logical_shapes)
+    receipt = rewrite_trellis_scales_safetensors(src_path, dst_path, updates, logical_shapes=logical_shapes)
     written = load_file(str(dst_path))
     _qad_require(written.keys() == source.keys(), "the rewrite changed the tensor inventory")
     for key, tensor in written.items():

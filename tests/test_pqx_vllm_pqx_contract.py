@@ -9,8 +9,8 @@ import zstandard  # noqa: F401  The frozen release sidecar is Zstd.
 from vllm_pqx.spec import load_and_validate_checkpoint
 
 from prismaquant import utq_spec
-from prismaquant.exl3_compile import compile_pqx_release
-from prismaquant.exl3_spec import read_exl3_sidecar
+from prismaquant.pqx_compile import compile_pqx_release
+from prismaquant.pqx_spec import read_pqx_sidecar
 from tests.pqx_release_fixtures import CONFIG, PRIVATE, Q, K, V, utq, pinned_leaf, rtq1
 
 EXPERTS = "model.layers.0.mlp.experts"
@@ -25,7 +25,7 @@ def _publish(tmp_path, leaves, **passthrough):
 
 def _load(out):
     spec = load_and_validate_checkpoint(out)
-    assert (out / "quantization_config.json.zst").exists() and read_exl3_sidecar(out)["compat_profile"] == "pqx-1.0"
+    assert (out / "quantization_config.json.zst").exists() and read_pqx_sidecar(out)["compat_profile"] == "pqx-1.0"
     return spec
 
 
@@ -77,7 +77,7 @@ def test_zstd_sidecar_round_trips_byte_for_byte(tmp_path):
     out = _publish(tmp_path, {Q: utq(4)})
     raw = zstandard.ZstdDecompressor().decompress((out / "quantization_config.json.zst").read_bytes())
     sidecar = json.loads(raw)
-    assert sidecar == read_exl3_sidecar(out) and sidecar["quant_method"] == "pqx"
+    assert sidecar == read_pqx_sidecar(out) and sidecar["quant_method"] == "pqx"
     assert json.loads((out / "config.json").read_text())["quantization_config"] == {
         k: v for k, v in sidecar.items() if k not in ("leaf_defaults", "leaf_overrides", "tensor_storage")}
 
@@ -236,7 +236,7 @@ def test_live_census_gate_is_exact_and_checks_reserved_delta():
 def test_a_sharded_release_keeps_each_leaf_whole_for_stage4_and_the_reader(tmp_path):
     """R2 #9: K = 2048, N = 1024 at 1 MiB shards. The 1,048,576 B trellis fills a shard and its scales and marker stay
     in it, so both Stage 4 fit arms enter that shard, and the pinned reader loads the sharded release."""
-    from prismaquant.exl3_qad import fit_selected_and_uniform_arms
+    from prismaquant.pqx_qad import fit_selected_and_uniform_arms
 
     out = tmp_path / "release"
     compile_pqx_release(out, {Q: utq(4, k=2048, n=1024)}, config=CONFIG, private=PRIVATE, sidecar_compression="zstd",
@@ -256,12 +256,12 @@ def test_a_sharded_release_keeps_each_leaf_whole_for_stage4_and_the_reader(tmp_p
 def test_malformed_utq1_descriptors_rejected_by_both_producer_and_pinned_reader(tmp_path):
     """R1 P0-1: every malformed UTQ1 descriptor or duplicate token list rejected by vllm-pqx is also refused by producer."""
     import copy
-    from prismaquant.exl3_compile import read_checkpoint_headers
+    from prismaquant.pqx_compile import read_checkpoint_headers
     from prismaquant.utq_spec import validate_pqx_1_0
 
     out = _publish(tmp_path, {Q: utq(2)})
     cfg = json.loads((out / "config.json").read_text())
-    sidecar = read_exl3_sidecar(out)
+    sidecar = read_pqx_sidecar(out)
     shards, markers, _, _ = read_checkpoint_headers(out)
     assert validate_pqx_1_0(cfg, sidecar, shards, markers) == ["custom_rotation", "utq1"]
     _load(out)
@@ -303,7 +303,7 @@ def test_pqx_promotion_uses_exact_runtime_bias_dtype_bytes_on_64x32_k4_fp32_fixt
     from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
     from prismaquant.layer_config import LAYER_CONFIG_META_KEY
     from prismaquant.pact_v2_binder import (
-        EXL3_BYTE_SCOPE,
+        PQX_BYTE_SCOPE,
         pqx_assignment_payload_bytes,
         pqx_schedule_info,
     )
@@ -313,7 +313,7 @@ def test_pqx_promotion_uses_exact_runtime_bias_dtype_bytes_on_64x32_k4_fp32_fixt
     binder_wire, binder_res = validate_pqx_assignment({"a": "UTQ1_KA4_M0000"}, single_units, {}, True, 1, **PQX)
     assert binder_wire == rc.utq1_leaf_bytes(64, 32, 8, bias_itemsize=4, wire=True) == 1348
     single_sched = dict(
-        lane="exl3", byte_scope=EXL3_BYTE_SCOPE, units=single_units, gated=True,
+        lane="pqx", byte_scope=PQX_BYTE_SCOPE, units=single_units, gated=True,
         blocks=[[dict(assignment={"a": "UTQ1_KA4_M0000"}, loss=1.0, wire_bytes=binder_wire,
                       resident_bytes=list(binder_res), scratch_peak=[0], activation_peak=[0],
                       phase_ms={"capacity": 0}, operators=[])]],
@@ -342,7 +342,7 @@ def test_pqx_promotion_uses_exact_runtime_bias_dtype_bytes_on_64x32_k4_fp32_fixt
                 ))
             blocks.append(opts)
         sched_doc = dict(
-            lane="exl3", byte_scope=EXL3_BYTE_SCOPE, units=units, gated=True, blocks=blocks,
+            lane="pqx", byte_scope=PQX_BYTE_SCOPE, units=units, gated=True, blocks=blocks,
             fixed=dict(fixed_wire=0, fixed_resident=[0]), fixed_wire=0, fixed_resident=[0],
             compat_profile="extended", runtime=PQX_RUNTIME,
         )
@@ -502,7 +502,7 @@ def test_compiled_zstd_compact_release_round_trips_through_pact_activation_modes
     """P1-4 + P0-3 + P2-7 end-to-end: compile_pqx_release (Zstd + compact leaf_defaults) -> pact_activation_modes -> both validators."""
     import hashlib
     from vllm_pqx import spec as vllm_spec
-    from prismaquant.exl3_compile import read_checkpoint_headers
+    from prismaquant.pqx_compile import read_checkpoint_headers
     from prismaquant.pact_activation_modes import write_checkpoint
 
     (tmp_path / "base_wrap").mkdir()
@@ -523,7 +523,7 @@ def test_compiled_zstd_compact_release_round_trips_through_pact_activation_modes
 
     # 2. PrismaQuant utq_spec.validate_pqx_1_0 accepts the emitted research checkpoint.
     cfg = json.loads((out / "config.json").read_text())
-    qcfg = read_exl3_sidecar(out)
+    qcfg = read_pqx_sidecar(out)
     shards, markers, _, _ = read_checkpoint_headers(out)
     required = utq_spec.validate_pqx_1_0(cfg, qcfg, shards, markers)
     assert "per_leaf_activation_precision_v2" in required

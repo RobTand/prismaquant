@@ -1,8 +1,8 @@
-"""EXL3 format hooks. No runtime or export profile is active."""
+"""Format hooks of the legacy ``EXL3_*`` names (mul1 and RTQ1) in the PQX lane: comparison controls, not the PQX product format."""
 from dataclasses import dataclass
 import re
 
-from .exl3_spec import (CODEBOOK, COMPAT_EXTENDED, EXTENDED_FORMAT, ExtendedEncodeDescriptor, ResolvedRate,
+from .pqx_spec import (CODEBOOK, COMPAT_EXTENDED, EXTENDED_FORMAT, ExtendedEncodeDescriptor, ResolvedRate,
                         extended_leaf_tokens, parse_exl3_format_name)
 
 FAMILY = "EXL3_MUL1"
@@ -13,7 +13,7 @@ def is_exl3_format_name(fmt):
     return isinstance(fmt, str) and fmt.startswith("EXL3_")
 
 def _mul1_rung(fmt):
-    from .exl3_spec import rate_to_q256
+    from .pqx_spec import rate_to_q256
     return FAMILY, rate_to_q256(parse_exl3_format_name(fmt))
 
 def format_extended_name(ka, mask) -> str:
@@ -37,7 +37,7 @@ def descriptor_for_format(fmt, descriptor=None, *, compat_profile=None, must_und
         matches = descriptor.quant_format == EXTENDED_FORMAT and descriptor.resolved == r
         if compat_profile is not None:
             if compat_profile != COMPAT_EXTENDED:
-                raise ValueError(f"strict EXL3 forbids extended format {fmt}")
+                raise ValueError(f"strict PQX forbids extended format {fmt}")
             required = extended_leaf_tokens(EXTENDED_FORMAT, r.k, r.mask, descriptor.rotation_dict)
             if not required <= frozenset(must_understand):
                 raise ValueError(f"{fmt} requires must_understand {sorted(required)}")
@@ -47,7 +47,7 @@ def descriptor_for_format(fmt, descriptor=None, *, compat_profile=None, must_und
             descriptor = ExtendedEncodeDescriptor.from_params(rate)
         matches = descriptor.quant_format == CODEBOOK and descriptor.rate == rate
     if not matches:
-        raise ValueError(f"{fmt}: different EXL3 cache key or descriptor")
+        raise ValueError(f"{fmt}: different PQX cache key or descriptor")
     return descriptor
 
 def extended_format_lane(ka, mask) -> tuple[str, str, int]:
@@ -63,13 +63,13 @@ def exl3_format_lane(fmt):
     return family, "fp16_unquantized", rate
 
 def raw_passthrough_rate():
-    from .exl3_spec import RAW_PASSTHROUGH_Q256
+    from .pqx_spec import RAW_PASSTHROUGH_Q256
     return FAMILY, RAW_PASSTHROUGH_Q256
 
 def _exl3_render(weight, fmt=None, *, qname=None, activations=None, levers=None):
     """The decoded operator in FP32, so Stage 1 prices the served weight and not a source-dtype rounding of it."""
     import torch
-    from .exl3_pool import decode_linear_tensors
+    from .pqx_pool import decode_linear_tensors
 
     if not levers or "exl3_tensors" not in levers:
         raise ValueError(f"{qname}: EXL3 render requires the encoded exl3_tensors")
@@ -86,13 +86,13 @@ class Exl3ShapeBits:
     tile_words: int | None = None
 
     def __call__(self, shape):
-        from .exl3_spec import exl3_linear_bytes, trellis_linear_bytes
+        from .pqx_spec import exl3_linear_bytes, trellis_linear_bytes
         if self.tile_words is not None:
             return 8 * trellis_linear_bytes(*reversed(shape), self.tile_words).disk_bytes
         return 8 * exl3_linear_bytes(*reversed(shape), self.rate).disk_bytes
 
 def _exl3_format(canonical, *, structure=None):
-    from .exl3_spec import PAD_TO
+    from .pqx_spec import PAD_TO
     from .stock_formats import FormatSpec
 
     if isinstance(canonical, str) and canonical.startswith("EXL3_EXT_"):

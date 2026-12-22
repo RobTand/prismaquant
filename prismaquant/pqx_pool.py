@@ -1,4 +1,4 @@
-"""EXL3 pools hold one file per linear, rate and precision.
+"""PQX pools hold one file per linear, rate and precision.
 
 The safetensors ``__metadata__`` binds the schema and the exact ``CacheKey``. A lookup opens each path below a
 pool with ``O_NOFOLLOW`` and checks the header and file size. Header lookups read payloads only for a SHA-256 pin.
@@ -15,15 +15,15 @@ import stat
 import threading
 
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, bytes_sha256hex, is_sha256hex
-from .exl3_backend import _exl3_decoder, exl3_device, require_exl3_version as require_exl3_version, validate_exl3_decoder
-from .exl3_header import check_exl3_header as check_exl3_header, check_exl3_header_descriptor, check_exl3_header_key
+from .pqx_backend import _exl3_decoder, pqx_device, require_exl3_version as require_exl3_version, validate_pqx_decoder
+from .pqx_header import check_pqx_header as check_pqx_header, check_pqx_header_descriptor, check_pqx_header_key
 from . import utq_spec
-from .exl3_spec import (CODEBOOK, DEFAULT_EXL3_ROTATION, EXTENDED_FORMAT, MAX_SAFETENSORS_HEADER_BYTES,
+from .pqx_spec import (CODEBOOK, DEFAULT_EXL3_ROTATION, EXTENDED_FORMAT, MAX_SAFETENSORS_HEADER_BYTES,
                         ExtendedEncodeDescriptor, format_exl3_name, validate_exl3_rate)
 
-SCHEMA = "prismaquant.exl3_cache.v2"
+SCHEMA = "prismaquant.pqx_cache.v2"
 PRECISIONS = frozenset({"ieee_fp32", "tf32", "fp64"})
-_STRICT_FIELDS = ("unit", "rate", "codebook", "source_id", "cal_id", "exl3_version", "sigma_reg", "seed",
+_STRICT_FIELDS = ("unit", "rate", "codebook", "source_id", "cal_id", "encoder_version", "sigma_reg", "seed",
                   "out_scales_mode", "precision")
 #: ``encoder`` is the encoder's own scale fit; ``kl_kfac_<sigma>`` is a Stage 1b fold of the same trellis bytes.
 SCALE_FITS = ("encoder", "kl_kfac_out", "kl_kfac_full")
@@ -38,7 +38,7 @@ class CacheKey:
     codebook: str
     source_id: str
     cal_id: str
-    exl3_version: str
+    encoder_version: str
     sigma_reg: float
     seed: int
     out_scales_mode: str
@@ -50,7 +50,7 @@ class CacheKey:
     scale_fit: str = "encoder"
 
     def __post_init__(self):
-        texts = (self.unit, self.codebook, self.source_id, self.cal_id, self.exl3_version, self.out_scales_mode, self.precision)
+        texts = (self.unit, self.codebook, self.source_id, self.cal_id, self.encoder_version, self.out_scales_mode, self.precision)
         utq = self.quant_format == utq_spec.QUANT_FORMAT
         if (not all(type(t) is str and t for t in texts) or self.precision not in PRECISIONS or self.unit.startswith(".")
                 or self.quant_format not in (CODEBOOK, EXTENDED_FORMAT, utq_spec.QUANT_FORMAT)
@@ -58,7 +58,7 @@ class CacheKey:
                 or set(self.unit) & {"/", "\\", "\0"} or self.codebook != (utq_spec.CODEBOOK if utq else CODEBOOK)
                 or type(self.seed) is not int
                 or type(self.sigma_reg) is not float or not math.isfinite(self.sigma_reg) or self.sigma_reg < 0):
-            raise ValueError(f"invalid EXL3 cache key {self!r}")
+            raise ValueError(f"invalid PQX cache key {self!r}")
         if utq:
             utq_spec.utq_rate(self.rate)
             if self.period16_mask is not None or self.rotation not in (None, (), []):
@@ -67,7 +67,7 @@ class CacheKey:
         elif self.quant_format == CODEBOOK:
             validate_exl3_rate(self.rate)
             if self.period16_mask is not None or self.rotation not in (None, (), []) or self.scale_dtype != "fp16":
-                raise ValueError("strict EXL3 cache key has extended fields")
+                raise ValueError("strict PQX cache key has extended fields")
             object.__setattr__(self, "rotation", None)
         else:
             desc = self.descriptor
@@ -97,7 +97,7 @@ class CacheKey:
         return f"{self.unit}/{name}{fit}-{self.precision}.safetensors"
 
     def text(self):
-        """An encoder fit keeps the legacy key text, so existing pools still match."""
+        """The canonical key text. The encoder fit of a legacy trellis omits ``scale_fit``."""
         data = asdict(self)
         if self.scale_fit == "encoder" and self.quant_format != utq_spec.QUANT_FORMAT:
             del data["scale_fit"]
@@ -111,14 +111,14 @@ def _cache_entry_bytes(fd, offset, size):
     while size:
         chunk = os.pread(fd, min(size, 1 << 30), offset)
         if not chunk:
-            raise ValueError("EXL3 cache entry is truncated")
+            raise ValueError("PQX cache entry is truncated")
         chunks.append(chunk)
         offset, size = offset + len(chunk), size - len(chunk)
     return b"".join(chunks)
 
 
 def _safetensors_metadata(read, size, key, where, shape=None):
-    """Validate strict contiguous safetensors spans and EXL3 inventory from the header alone."""
+    """Validate strict contiguous safetensors spans and PQX inventory from the header alone."""
     from .safetensors_header import safetensors_header_spans
 
     try:
@@ -133,44 +133,44 @@ def _safetensors_metadata(read, size, key, where, shape=None):
             raise ValueError("schema or key")
         if meta["key"] != key.text():
             return False
-        check_exl3_header_key(header, key, shape)
+        check_pqx_header_key(header, key, shape)
         return meta, header
     except (KeyError, IndexError, TypeError, ValueError, AttributeError) as error:
-        raise ValueError(f"corrupt EXL3 cache entry: {error}") from error
+        raise ValueError(f"corrupt PQX cache entry: {error}") from error
 
 
 def decode_linear_tensors(tensors, in_features, out_features, rate=None, *, dtype=None, device=None, backend=None,
                           exl3_version=None, descriptor=None):
-    """Reconstruct a mul1 wire in Linear layout. A rate alone selects strict decoding."""
+    """Reconstruct a legacy mul1 or RTQ1 wire in Linear layout. A rate alone selects strict decoding."""
     import torch
-    from .exl3_spec import MUL1_MULTIPLIER, TORCH_TO_WIRE_DTYPE
+    from .pqx_spec import MUL1_MULTIPLIER, TORCH_TO_WIRE_DTYPE
 
     if descriptor is None:
         descriptor = ExtendedEncodeDescriptor.from_params(validate_exl3_rate(rate))
     elif not isinstance(descriptor, ExtendedEncodeDescriptor):
-        raise ValueError("invalid EXL3 descriptor")
+        raise ValueError("invalid PQX descriptor")
     elif rate is not None:
         descriptor.check_fields(dict(rate=rate))
     if not all(isinstance(t, torch.Tensor) for t in tensors.values()):
-        raise ValueError("invalid EXL3 tensor")
+        raise ValueError("invalid PQX tensor")
     header = {k: dict(dtype=TORCH_TO_WIRE_DTYPE.get(str(t.dtype)), shape=list(t.shape)) for k, t in tensors.items()}
-    check_exl3_header_descriptor(header, descriptor, (out_features, in_features))
+    check_pqx_header_descriptor(header, descriptor, (out_features, in_features))
     if tensors["mul1"].item() & 0xffffffff != MUL1_MULTIPLIER:
-        raise ValueError("invalid EXL3 mul1 marker")
+        raise ValueError("invalid mul1 marker")
     suffix = descriptor.suffix.lstrip(".")
-    target = exl3_device(tensors[suffix].device if device is None else device)
+    target = pqx_device(tensors[suffix].device if device is None else device)
     if backend is None:
         if target.type != "cuda":
-            raise ValueError("EXL3 reconstruction requires CUDA")
+            raise ValueError("mul1 reconstruction requires CUDA")
         backend = _exl3_decoder(exl3_version)
-    validate_exl3_decoder(backend, descriptor)
+    validate_pqx_decoder(backend, descriptor)
     trellis, suh, svh = (tensors[k].to(target).contiguous() for k in (suffix, "suh", "svh"))
     shape = (len(suh), len(svh))
     extended = descriptor.quant_format == EXTENDED_FORMAT
     if extended and callable(getattr(backend, "decode_extended", None)):
         w = backend.decode_extended(trellis, suh, svh, descriptor)
         if not isinstance(w, torch.Tensor) or w.shape != shape or w.device != trellis.device:
-            raise ValueError("invalid EXL3 decode_extended result shape or device")
+            raise ValueError("invalid PQX decode_extended result shape or device")
     else:
         w = torch.empty(shape, dtype=torch.half, device=target)
         if extended and callable(getattr(backend, "reconstruct_extended", None)):
@@ -211,13 +211,13 @@ def _read_into(fd, view):
     while done < len(view):
         n = os.preadv(fd, [view[done:]], done)
         if not n:
-            raise ValueError("EXL3 cache entry is truncated")
+            raise ValueError("PQX cache entry is truncated")
         done += n
 
 
 def _check_sha256_pin(sha256):
     if sha256 is not None and not is_sha256hex(sha256):
-        raise ValueError("invalid EXL3 sha256 pin")
+        raise ValueError("invalid PQX sha256 pin")
 
 
 def _verify_digest(fd, size, digest, expected, where):
@@ -268,7 +268,7 @@ def _hash_fd(fd, size, expected_sha256, where):
     return _verify_digest(fd, size, file_hasher.hexdigest(), expected_sha256, where)
 
 
-class Exl3Reader:
+class PqxReader:
     def __init__(self, tiers):
         """Accept a directory or a sequence of paths and scratch tiers. Only a pinned tier enables pinned reads."""
         def path(t):
@@ -284,14 +284,14 @@ class Exl3Reader:
             tier = None if path(t) else t
             where = os.path.realpath(t if tier is None else tier.name)
             if where in seen:
-                raise ValueError(f"duplicate EXL3 pool {where}")
+                raise ValueError(f"duplicate PQX pool {where}")
             seen.add(where)
             expected_mount_id = None
             if getattr(tier, "rdma", False):
                 try:
                     expected_mount_id = _rdma_mount_id(where)
                 except (OSError, ValueError) as error:
-                    print(f"[exl3-pool] skips rdma pool {where}: {error}", flush=True)
+                    print(f"[pqx-pool] skips rdma pool {where}: {error}", flush=True)
                     continue
             self.pools.append((where, tier, expected_mount_id))
         self.pools.sort(key=lambda pool: getattr(pool[1], "bytes_per_second", math.inf), reverse=True)
@@ -308,7 +308,7 @@ class Exl3Reader:
         except (OSError, ValueError) as error:
             if fd is not None:
                 os.close(fd)
-            print(f"[exl3-pool] skips pool {where}: {error}", flush=True)
+            print(f"[pqx-pool] skips pool {where}: {error}", flush=True)
             return None
         return fd
 
@@ -327,7 +327,7 @@ class Exl3Reader:
         held = 1 << (size - 1).bit_length()
         with _PINNED_LOCK:
             if self._host_fits is not None and not self._host_fits(_PINNED_HELD + held):
-                raise MemoryError(f"the host refuses a {held}-byte pinned EXL3 load buffer")
+                raise MemoryError(f"the host refuses a {held}-byte pinned PQX load buffer")
             _PINNED_HELD += held
         try:
             return torch.empty(size, dtype=torch.uint8, pin_memory=True), held
@@ -395,7 +395,7 @@ class Exl3Reader:
                 conflict = where
             elif entry:
                 if conflict is not None:
-                    raise ValueError(f"{key.path} holds a different EXL3 cache entry on {conflict}")
+                    raise ValueError(f"{key.path} holds a different PQX cache entry on {conflict}")
                 return where, entry
         return None
 
@@ -431,7 +431,7 @@ class Exl3Reader:
         if entry is None:
             return None
         import torch
-        from .exl3_spec import TORCH_TO_WIRE_DTYPE
+        from .pqx_spec import TORCH_TO_WIRE_DTYPE
 
         pin, meta, header, data = entry
         base = pin["size"] - max((h["data_offsets"][1] for h in header.values()), default=0)

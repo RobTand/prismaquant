@@ -727,7 +727,7 @@ PLUGINS = {'prismaquant/tessera_lane.py', 'prismaquant/family_lane.py'}
 
 @pytest.mark.parametrize('operand,expected', [
     ('spec.plugin', PLUGINS),
-    ('family.plugin', PLUGINS),  # A format family's own plugin (the UTQ1 family of the exl3 lane).
+    ('family.plugin', PLUGINS),  # A format family's own plugin (the EXL3 family of the pqx lane).
     ('name', PLUGINS | {'prismaquant/evaluator.py'}),
 ])
 def test_lane_plugin_reads_only_its_field_and_other_loaders_keep_all_data_names(tmp_path, operand, expected):

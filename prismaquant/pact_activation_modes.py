@@ -27,13 +27,13 @@ from scipy.optimize import nnls
 from .allocator_solver import Candidate, solve_runtime_frontier
 from .digests import DIRECT_ASCII_LAX, bytes_sha256hex
 from .exact_mckp import exact_integer_costs, solve_exact_mckp
-from .exl3_compile import read_checkpoint_headers
-from .exl3_spec import (
+from .pqx_compile import read_checkpoint_headers
+from .pqx_spec import (
     compact_leaf_storage,
-    compress_exl3_sidecar,
+    compress_pqx_sidecar,
     expand_leaf_storage,
-    find_exl3_sidecar,
-    read_exl3_sidecar,
+    find_pqx_sidecar,
+    read_pqx_sidecar,
 )
 from .measured_runtime_prices import RuntimeResources
 from . import pqx_runtime
@@ -222,9 +222,9 @@ def write_checkpoint(base: Path, out: Path, modes: Mapping[str, str], *, verify_
     should_verify = has_low and (verify_runtime is True or (verify_runtime is None and importlib.util.find_spec("vllm_pqx") is not None))
     if should_verify:
         pqx_runtime.require_activation_precision_contract()
-    sidecar_path = find_exl3_sidecar(base)
+    sidecar_path = find_pqx_sidecar(base)
     sidecar_name = sidecar_path.name
-    side = read_exl3_sidecar(base)
+    side = read_pqx_sidecar(base)
     config = json.loads((base / "config.json").read_text())
     was_compact = "tensor_storage" not in side
     if was_compact:
@@ -256,7 +256,7 @@ def write_checkpoint(base: Path, out: Path, modes: Mapping[str, str], *, verify_
             dst.symlink_to(target)
     compression = _sidecar_compression_of(sidecar_name)
     side_json = DIRECT_ASCII_LAX.encoded(side)
-    side_bytes = side_json + b"\n" if compression == "none" else compress_exl3_sidecar(side_json, compression)
+    side_bytes = side_json + b"\n" if compression == "none" else compress_pqx_sidecar(side_json, compression)
     cfg_bytes = (json.dumps(config, indent=2) + "\n").encode()
     (out / sidecar_name).write_bytes(side_bytes)
     (out / "config.json").write_bytes(cfg_bytes)

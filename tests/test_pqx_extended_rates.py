@@ -11,15 +11,15 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from prismaquant import exl3_compile as compiler, exl3_encode as encoder, exl3_lane as lane, exl3_spec as ex
+from prismaquant import pqx_compile as compiler, exl3_encode as encoder, exl3_lane as lane, pqx_spec as ex
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
-from prismaquant.exl3_backend import validate_exl3_decoder
-from prismaquant.exl3_cache import CacheKey, Exl3Cache
-from prismaquant.exl3_header import check_exl3_header_key
-from prismaquant.exl3_pool import decode_linear_tensors
+from prismaquant.pqx_backend import validate_pqx_decoder
+from prismaquant.pqx_cache import CacheKey, PqxCache
+from prismaquant.pqx_header import check_pqx_header_key
+from prismaquant.pqx_pool import decode_linear_tensors
 from prismaquant.pact_campaign_io import write
-from prismaquant.pact_campaign_prices import allowed_decoder_rates, assemble_exl3_prices
-from prismaquant.pact_v2_binder import WorkloadCaps, bind_exl3_problem, validate_pqx_assignment
+from prismaquant.pact_campaign_prices import allowed_decoder_rates, assemble_pqx_prices
+from prismaquant.pact_v2_binder import WorkloadCaps, bind_pqx_problem, validate_pqx_assignment
 
 EXT, HALF, MASK = "exl3_ext", "extended_half_rates", "period16_mask"
 K3, EXT3, EXT45, EXT225 = "EXL3_K3", "EXL3_EXT_KA3_M0000", "EXL3_EXT_KA4_MAAAA", "EXL3_EXT_KA2_M000F"
@@ -138,7 +138,7 @@ def test_reserved_names_and_defaults():
 
 def test_cache_key_wire_identity():
     assert STRICT.path == "p/EXL3_K3-ieee_fp32.safetensors"
-    assert STRICT.text() == ('{"cal_id":"draw","codebook":"mul1","exl3_version":"1.7.4","out_scales_mode":"auto",'
+    assert STRICT.text() == ('{"cal_id":"draw","codebook":"mul1","encoder_version":"1.7.4","out_scales_mode":"auto",'
                              '"precision":"ieee_fp32","rate":3,"seed":7,"sigma_reg":0.025,"source_id":"source","unit":"p"}')
     k = replace(STRICT, rate=4.5, quant_format=EXT, scale_dtype="bf16", rotation={"sides": "in_only"})
     assert k.path == "p/EXL3_EXT_KA4_MAAAA_hadamard128_in_only_bf16-ieee_fp32.safetensors"
@@ -157,15 +157,15 @@ def test_header_and_checkpoint_bias(dtype, length):
     header = {"ext.trellis": dict(dtype="I16", shape=[8, 8, 48]), "mul1": dict(dtype="I32", shape=[]),
               "suh": dict(dtype="F16", shape=[128]), "svh": dict(dtype="F16", shape=[128]),
               "bias": dict(dtype=dtype, shape=[length])}
-    check_exl3_header_key(header, key, (120, 100))
+    check_pqx_header_key(header, key, (120, 100))
     for bad in (STRICT, replace(key, scale_dtype="bf16"), replace(key, rate=4.5, period16_mask=None)):
         with pytest.raises(ValueError):
-            check_exl3_header_key(header, bad, (120, 100))
+            check_pqx_header_key(header, bad, (120, 100))
     with pytest.raises(ValueError):
-        check_exl3_header_key(header, key, (120, 129))
+        check_pqx_header_key(header, key, (120, 129))
     if length == 120:
         with pytest.raises(ValueError, match="bias"):
-            check_exl3_header_key(header, key)
+            check_pqx_header_key(header, key)
     stored = {"p." + s: h for s, h in header.items()}
     meta = dict(quant_format=EXT, bits_per_weight=3, mul1_multiplier=2212286765, stored_tensors=stored)
     args = dict(in_f=100, out_f=120, has_bias=True), {}, {"p.mul1": bytes.fromhex("2dd1dc83")}, [], {}
@@ -229,7 +229,7 @@ def test_full_decoder_owns_custom_rotation_and_result(rotation):
     data["ext.trellis"] = data.pop("trellis").fill_(3)
     data.update(suh=data["suh"].half() * 2, svh=data["svh"].half() * 5)
     with pytest.raises(ValueError, match="decode_extended"):
-        validate_exl3_decoder(Decoder(), d)
+        validate_pqx_decoder(Decoder(), d)
     backend = SimpleNamespace(EXL3_EXTENDED_CAPABILITIES={"custom_rotation"})
     for result in (None, torch.empty(2, 3), torch.empty(128, 128, device="meta")):
         backend.decode_extended = lambda *args: result
@@ -254,7 +254,7 @@ def test_rotation_sides_and_decoder_contract(sides, value):
         if name in ("preapply_had_r_", "had_n") and sides not in ("out_only", "in_out"):
             continue
         with pytest.raises(ValueError, match=name):
-            validate_exl3_decoder(backend, d)
+            validate_pqx_decoder(backend, d)
         setattr(backend, name, getattr(Decoder(), name))
     assert decode_linear_tensors(data, 1, 1, backend=backend, descriptor=d).item() == value
 
@@ -330,7 +330,7 @@ def test_final_scale_type_binds_cache(tmp_path):
     result = encoder.encode_linear(**request(3), backend=Backend(wide=True), allow_bf16=True)
     assert result.rotation == dict(ROT, scale_dtype="bf16") and result.quant_format == EXT
     assert "ext.trellis" in result.tensors and result.tensors["suh"].dtype == torch.bfloat16
-    cache, strict = Exl3Cache(tmp_path), replace(STRICT, precision=result.precision)
+    cache, strict = PqxCache(tmp_path), replace(STRICT, precision=result.precision)
     with pytest.raises(ValueError, match="descriptor"):
         cache.put_encoded(strict, result)
     key = replace(strict, quant_format=EXT, scale_dtype="bf16")
@@ -362,9 +362,9 @@ def release_inputs(tmp_path, key, words, *, corrupt=False):
     if corrupt:
         path = pool / key.path
         path.parent.mkdir(parents=True)
-        save_file(data, path, metadata=Exl3Cache.metadata(key))
+        save_file(data, path, metadata=PqxCache.metadata(key))
     else:
-        Exl3Cache(pool).put_tensors(key, data)
+        PqxCache(pool).put_tensors(key, data)
     return dict(source_dir=src, pool=pool, allocation={"p": dict(cache_key=key)}, output_dir=tmp_path / "out",
                 arch_info=dict(expected_leaves={"p": dict(in_f=128, out_f=128)}), backend=Compiler())
 
@@ -418,7 +418,7 @@ def test_invalid_allocation_never_reaches_compiler(tmp_path):
 
 def test_strict_key_rejects_bf16_before_compilation(tmp_path):
     inputs = release_inputs(tmp_path, STRICT, 48, corrupt=True)
-    with pytest.raises(ValueError, match="corrupt EXL3 cache"):
+    with pytest.raises(ValueError, match="corrupt PQX cache"):
         compiler.compile_checkpoint(**inputs)
     assert inputs["backend"].calls == []
 
@@ -444,7 +444,7 @@ def test_format_lane_and_exact_prices():
 def prices(root, unit, formats, **policy):
     data = {"per_unit": {"p": {name: {"b2": 0} for name in formats}}}
     pin = write(root, "costs.json", codec.encoded(data))
-    assemble_exl3_prices(dict(units={"p": unit}, sensitivity=[pin], **policy), root, root)
+    assemble_pqx_prices(dict(units={"p": unit}, sensitivity=[pin], **policy), root, root)
     return json.loads((root / "schedule.json").read_bytes())
 
 
@@ -459,7 +459,7 @@ def test_extended_policy_at_price_and_bind(tmp_path, fmt, token, wire):
             prices(tmp_path / str(i), DENSE, [fmt], **bad)
     schedule = prices(tmp_path, DENSE, [fmt], **policy)
     assert schedule["blocks"][0][0]["wire_bytes"] == wire
-    assert bind_exl3_problem(schedule, CAPS).plan.blocks[0][0].resident == (wire - 4,)
+    assert bind_pqx_problem(schedule, CAPS).plan.blocks[0][0].resident == (wire - 4,)
     for flag in ("q_half_bits", "allow_half_bits"):
         unit = dict(DENSE, **{flag: False})
         filtered = prices(tmp_path / flag, unit, [fmt, EXT3], **policy)
@@ -488,10 +488,10 @@ def test_strict_schedule_bytes(tmp_path):
     row = dict(assignment={"p": K3}, loss="0", wire_bytes=6660, phase_ms={"capacity": "0"}, operators=[],
                resident_bytes=[6656], scratch_peak=[0], activation_peak=[0], sites={}, non_decoded_resident=None,
                time_source="isolated")
-    expected = dict(lane="exl3", byte_scope="exl3_safetensors_v1_payload_bytes", units={"p": DENSE}, gated=True,
+    expected = dict(lane="pqx", byte_scope="pqx_safetensors_v1_payload_bytes", units={"p": DENSE}, gated=True,
                     blocks=[[row]], fixed={}, fixed_wire=0, fixed_resident=[0], token_scope="all")
     assert (tmp_path / "schedule.json").read_bytes() == codec.encoded(expected)
-    assert bind_exl3_problem(schedule, CAPS).plan.scope_digest == codec.sha256({"p": DENSE})
+    assert bind_pqx_problem(schedule, CAPS).plan.scope_digest == codec.sha256({"p": DENSE})
 
 
 def test_extended_import_isolation(tmp_path):
@@ -501,6 +501,6 @@ from pathlib import Path
 sys.modules["tessera"] = sys.modules["exllamav3"] = None
 ns = runpy.run_path(sys.argv[1])
 s = ns["prices"](Path(sys.argv[2]), ns["DENSE"], [ns["EXT45"]], compat_profile="extended", must_understand=[ns["HALF"]])
-assert ns["bind_exl3_problem"](s, ns["CAPS"]).plan.blocks[0][0].wire == 9732
+assert ns["bind_pqx_problem"](s, ns["CAPS"]).plan.blocks[0][0].wire == 9732
 assert not any(m.partition(".")[0] in ("tessera", "exllamav3") and mod is not None for m, mod in sys.modules.items())
 """, __file__, str(tmp_path)], check=True, timeout=120)

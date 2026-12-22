@@ -70,7 +70,7 @@ def static_activation_contract_for(fmt, *, structure: str | None = None):
     canonical = f"{upper_base}{sep}{operator}" if family is not None else resolved
     if family is not None:
         if family.id == "exl3":
-            from .exl3_rates import parse_exl3_format_name
+            from .pqx_rates import parse_exl3_format_name
             parse_exl3_format_name(canonical)
             return None
         if family.id == "utq1":  # fp16_unquantized: a valid UTQ1 name has no static activation scale.

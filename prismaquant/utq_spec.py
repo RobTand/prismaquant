@@ -9,7 +9,7 @@ from functools import cache
 
 from .digests import bytes_sha256hex
 from .utq_names import FAMILY, RATES, utq_rate, format_utq_name, is_utq_format_name, k2_of, parse_utq_format_name
-from .exl3_rates import TILE, LinearBytes
+from .pqx_rates import TILE, LinearBytes
 
 QUANT_FORMAT, CODEBOOK = "utq1", "utq1_cubic"
 MARKER, MARKER_BYTES = 0x31515455, 4
@@ -191,7 +191,7 @@ def tensor_owner(key):
 
 
 def _native_planes(meta, own):
-    from .exl3_spec import _native_shapes
+    from .pqx_spec import _native_shapes
 
     weight = own.get("weight", own.get("ext.weight"))
     _check_utq(weight is not None and len(weight["shape"]) == 2, "native weight plane")
@@ -207,7 +207,7 @@ def derive_pqx_tokens(qcfg, shard_headers, markers):
     leaf never meet the packed mul1 scale rules and a relabeled leaf fails on its tensor set or marker. Defaults apply
     to every owner, so a plain tensor needs an explicit plain override. Every plane must be expected: no unknown
     suffix is filtered out. ``markers`` maps each ``.utq1`` and ``.mul1`` key to its four stored bytes."""
-    from .exl3_spec import (EXTENDED_FORMAT, MUL1_MULTIPLIER, expand_leaf_storage, extended_leaf_tokens,
+    from .pqx_spec import (EXTENDED_FORMAT, MUL1_MULTIPLIER, expand_leaf_storage, extended_leaf_tokens,
                             moe_cohort_tokens, resolve_moe_expert_role)
 
     tensors = {k: h for shard in shard_headers.values() for k, h in shard["tensors"].items()}
@@ -278,7 +278,7 @@ def derive_pqx_tokens(qcfg, shard_headers, markers):
                      f"{leaf} plain tensor set {sorted(own)}")
             _check_utq(all(h["dtype"] in _FLOAT_DTYPES for h in own.values()), f"{leaf} plain dtype")
         else:
-            from .exl3_spec import DEFAULT_NATIVE_ROTATION, PAD_TO
+            from .pqx_spec import DEFAULT_NATIVE_ROTATION, PAD_TO
             strategy, group = meta.get("scale_strategy"), meta.get("group_size")
             block = meta.get("block_structure")
             _check_utq(strategy in ("block", "channel") and group is None, f"{leaf} native scale layout")
@@ -327,7 +327,7 @@ def derive_pqx_tokens(qcfg, shard_headers, markers):
 
 def validate_pqx_1_0(cfg, qcfg, shard_headers, markers):
     """Fail closed on a ``pqx-1.0`` release: summary, sidecar parity, every leaf, codebook and token coverage."""
-    from .exl3_spec import SIDECAR_ONLY_KEYS
+    from .pqx_spec import SIDECAR_ONLY_KEYS
 
     summary = cfg.get("quantization_config")
     _check_utq(isinstance(summary, dict) and all(summary.get(k) == v for k, v in PQX_SUMMARY.items())

@@ -1,4 +1,4 @@
-"""EXL3 sidecar and strict boundary checks. Budget one CPU and 2 GiB per worker."""
+"""PQX sidecar and strict boundary checks. Budget one CPU and 2 GiB per worker."""
 from copy import deepcopy
 from dataclasses import asdict, replace
 import gzip
@@ -11,9 +11,9 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from prismaquant import exl3_compile as compiler, exl3_encode as encoder, exl3_spec as ex
-from prismaquant.exl3_cache import CacheKey, Exl3Cache
-from prismaquant.pact_campaign_wire import _exl3_wire_key
+from prismaquant import pqx_compile as compiler, exl3_encode as encoder, pqx_spec as ex
+from prismaquant.pqx_cache import CacheKey, PqxCache
+from prismaquant.pact_campaign_wire import _pqx_wire_key
 
 try:
     from compression import zstd
@@ -28,7 +28,7 @@ GZIP, ZSTD = PLAIN + ".gz", PLAIN + ".zst"
 STRICT = CacheKey("m.experts.0.w2", 3, "mul1", "source", "draw", "1.7.4", 0.025, 7, "auto", "ieee_fp32")
 SECOND = replace(STRICT, unit="m.experts.1.w2")
 validate = ex.validate_strict_exllamav3_1_7
-Malformed = ex.MalformedExl3CheckpointError
+Malformed = ex.MalformedPqxCheckpointError
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -47,24 +47,24 @@ def test_bounded_metadata(tmp_path, compression, name):
     payload = b'{"compat_profile":"extended","text":"\xc3\xa9"}' + b" " * 65536
     if compression == "zstd" and zstd is None:
         with pytest.raises(ImportError, match="zstd sidecar support"):
-            ex.compress_exl3_sidecar(payload, compression)
+            ex.compress_pqx_sidecar(payload, compression)
         return
-    raw = ex.compress_exl3_sidecar(payload, compression)
+    raw = ex.compress_pqx_sidecar(payload, compression)
     path.write_bytes(raw)
-    assert ex.find_exl3_sidecar(tmp_path) == path
+    assert ex.find_pqx_sidecar(tmp_path) == path
     expected = {"compat_profile": "extended", "text": "é"}
-    assert ex.read_exl3_metadata(path, max_bytes=len(payload)) == expected
-    assert ex.read_exl3_sidecar(tmp_path) == expected
+    assert ex.read_pqx_metadata(path, max_bytes=len(payload)) == expected
+    assert ex.read_pqx_sidecar(tmp_path) == expected
     for limit in (128, len(payload) - 1):
         with pytest.raises(ValueError, match="exceeds metadata limit"):
-            ex.read_exl3_sidecar(tmp_path, max_bytes=limit)
+            ex.read_pqx_sidecar(tmp_path, max_bytes=limit)
     if compression == "none":
         assert raw == payload
     else:
         for bad in (raw[:-1], raw + b"junk", raw + raw[:5], b"broken"):
             path.write_bytes(bad)
             with pytest.raises(ValueError):
-                ex.read_exl3_metadata(path)
+                ex.read_pqx_metadata(path)
 
 
 def test_metadata_limits_and_json(tmp_path):
@@ -73,16 +73,16 @@ def test_metadata_limits_and_json(tmp_path):
     path.write_bytes(b"{}")
     for limit in (True, 0, -1, 2.0, None):
         with pytest.raises(ValueError, match="max_bytes"):
-            ex.read_exl3_metadata(path, max_bytes=limit)
+            ex.read_pqx_metadata(path, max_bytes=limit)
     for raw in (b'{"a":{"b":1,"b":1}}', b'{"a":NaN}', b'{"a":Infinity}', b'{"a":-Infinity}',
                 b'{"a":"\xff"}', b"[]", b"null", b"{"):
         path.write_bytes(raw)
         with pytest.raises(ValueError):
-            ex.read_exl3_metadata(path)
+            ex.read_pqx_metadata(path)
     with pytest.raises(ValueError, match="metadata file"):
-        ex.read_exl3_metadata(tmp_path / "other.gz")
+        ex.read_pqx_metadata(tmp_path / "other.gz")
     with pytest.raises(ValueError, match="sidecar_compression"):
-        ex.compress_exl3_sidecar(b"{}", "zip")
+        ex.compress_pqx_sidecar(b"{}", "zip")
 
 
 def test_only_one_regular_sidecar(tmp_path):
@@ -90,40 +90,40 @@ def test_only_one_regular_sidecar(tmp_path):
     root.mkdir()
     plain, other = root / PLAIN, root / GZIP
     with pytest.raises(ValueError, match="missing"):
-        ex.read_exl3_sidecar(root)
+        ex.read_pqx_sidecar(root)
     plain.write_bytes(b"{}")
     link = tmp_path / "link"
     link.symlink_to(root)
     with pytest.raises(ValueError):
-        ex.read_exl3_sidecar(link)
+        ex.read_pqx_sidecar(link)
     other.symlink_to(root / "absent")
     with pytest.raises(ValueError, match="multiple"):
-        ex.find_exl3_sidecar(root)
+        ex.find_pqx_sidecar(root)
     other.unlink()
     other.write_bytes(gzip.compress(b"{}"))
     with pytest.raises(ValueError, match="multiple"):
-        ex.read_exl3_sidecar(root)
+        ex.read_pqx_sidecar(root)
     other.unlink()
     for create in (lambda: other.symlink_to(plain), lambda: os.mkfifo(other), other.mkdir):
         create()
         with pytest.raises(ValueError):
-            ex.read_exl3_metadata(other)
+            ex.read_pqx_metadata(other)
         if not other.is_dir():
             other.unlink()
     (tmp_path / PLAIN).symlink_to(plain)
     with pytest.raises(ValueError):
-        ex.read_exl3_metadata(tmp_path / PLAIN)
+        ex.read_pqx_metadata(tmp_path / PLAIN)
     with pytest.raises(ValueError):
-        ex.read_exl3_sidecar(tmp_path)
+        ex.read_pqx_sidecar(tmp_path)
 
 
 @pytest.mark.parametrize("data", [{}, {"compat_profile": ex.COMPAT_STRICT}, {"compat_profile": "other"}])
 def test_compressed_profile_required(tmp_path, data):
     path = tmp_path / GZIP
     path.write_bytes(gzip.compress(json.dumps(data).encode()))
-    assert ex.read_exl3_metadata(path) == data
+    assert ex.read_pqx_metadata(path) == data
     with pytest.raises(ValueError, match="extended"):
-        ex.read_exl3_sidecar(tmp_path)
+        ex.read_pqx_sidecar(tmp_path)
 
 
 def test_compact_mixed_formats_and_typed_overrides():
@@ -263,7 +263,7 @@ def checkpoint(tmp_path):
     save_file(weights | {"norm.weight": torch.ones(4, dtype=torch.float16)}, src / "model.safetensors")
     leaves["norm.weight"] = dict(kind="tensor", shape=[4], dtype="F16")
     mixed_key = replace(SECOND, rate=2)
-    cache = Exl3Cache(pool)
+    cache = PqxCache(pool)
     for key in (STRICT, SECOND, mixed_key):
         cache.put_tensors(key, dict(trellis=torch.zeros(8, 8, key.rate * 16, dtype=torch.int16),
                                     suh=torch.ones(128, dtype=torch.float16), svh=torch.ones(128, dtype=torch.float16),
@@ -274,10 +274,10 @@ def checkpoint(tmp_path):
         allocation = {k.unit: {"cache_key": k} for k in (STRICT, mixed_key if mixed else SECOND)}
         receipt = compiler.compile_checkpoint(src, pool, allocation, out, arch_info=arch,
                                               backend=backend or RawCompiler(), **options)
-        cfg = ex.read_exl3_metadata(out / "config.json")
-        arch["index"] = ex.read_exl3_metadata(out / compiler.INDEX)
+        cfg = ex.read_pqx_metadata(out / "config.json")
+        arch["index"] = ex.read_pqx_metadata(out / compiler.INDEX)
         shards, markers, _, _ = compiler.read_checkpoint_headers(out)
-        sidecar = ex.read_exl3_sidecar(out)
+        sidecar = ex.read_pqx_sidecar(out)
         assert cfg["quantization_config"] == {k: v for k, v in sidecar.items() if k not in ex.SIDECAR_ONLY_KEYS}
         case = cfg, sidecar, shards, markers, arch
         assert validate(*case) == receipt["strict_violations"]
@@ -289,7 +289,7 @@ def checkpoint(tmp_path):
 def test_strict_default_bytes(checkpoint):
     out, receipt, (_, sidecar, *_) = checkpoint()
     assert receipt["compat_profile"] == ex.COMPAT_STRICT and receipt["strict_violations"] == []
-    assert ex.find_exl3_sidecar(out) == out / PLAIN
+    assert ex.find_pqx_sidecar(out) == out / PLAIN
     expected = dict(quant_method="exl3", codebook="mul1", version="1.7.4", format_version="1.0", bits=3.25,
                     compat_profile="exllamav3-1.7-strict", out_scales="auto", must_understand=[],
                     shard_alignment=dict(header_align_bytes=4096, tensor_ordering="tiered_desc", pad_tensors=False))
@@ -321,7 +321,7 @@ def test_missing_zstd_fails_before_backend(checkpoint, tmp_path, monkeypatch):
         monkeypatch.setitem(sys.modules, name, None)
     (tmp_path / ZSTD).write_bytes(b"data")
     with pytest.raises(ImportError, match="compression.zstd or zstandard"):
-        ex.read_exl3_sidecar(tmp_path)
+        ex.read_pqx_sidecar(tmp_path)
     with pytest.raises(ImportError, match="compression.zstd or zstandard"):
         checkpoint(backend=object(), sidecar_compression="zstd", mixed=True)
     with pytest.raises(ValueError, match="uncompressed tensor_storage"):
@@ -401,7 +401,7 @@ def test_shared_hessian_refuses_different_inputs(rotation):
 
 
 def test_strict_wire_key_binds_format_at_same_rate():
-    assert _exl3_wire_key(STRICT.unit, "EXL3_K3", dict(cache_key=asdict(STRICT))) == STRICT
+    assert _pqx_wire_key(STRICT.unit, "EXL3_K3", dict(cache_key=asdict(STRICT))) == STRICT
     extended = replace(STRICT, quant_format="exl3_ext")
-    with pytest.raises(ValueError, match="different EXL3 cache key"):
-        _exl3_wire_key(STRICT.unit, "EXL3_K3", dict(cache_key=asdict(extended)))
+    with pytest.raises(ValueError, match="different PQX cache key"):
+        _pqx_wire_key(STRICT.unit, "EXL3_K3", dict(cache_key=asdict(extended)))

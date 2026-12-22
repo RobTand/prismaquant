@@ -12,8 +12,8 @@ from safetensors.torch import save_file
 
 from prismaquant import exl3_eval as ev, pact_campaign_gold as gold
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
-from prismaquant.exl3_cache import CacheKey, Exl3Cache
-from prismaquant.exl3_spec import MUL1_MULTIPLIER, exl3_linear_bytes
+from prismaquant.pqx_cache import CacheKey, PqxCache
+from prismaquant.pqx_spec import MUL1_MULTIPLIER, exl3_linear_bytes
 from prismaquant.shipcard_slots import _replay_byte_match, parse_uniform_control_block, ship_slot
 
 LAYER = "model.layers.0.mlp.gate_proj"
@@ -256,7 +256,7 @@ def test_overlay_indexes_second_pool(arm, tmp_path):
     drive0, drive1 = tmp_path / "drive0", tmp_path / "drive1"
     drive0.mkdir()
     key = CacheKey(LAYER, 2, "mul1", SOURCE, "cal", "1.7.4", 0.05, 1, "auto", "ieee_fp32")
-    pin = Exl3Cache(drive1).put_tensors(key, encoded(2))
+    pin = PqxCache(drive1).put_tensors(key, encoded(2))
     runtime = arm["backend"]
     cfg = runtime.config(None)
     ev._overlay(cfg, runtime, [drive0, drive1], {LAYER: dict(cache_key=key, size=pin["size"])}, SOURCE)
@@ -276,7 +276,7 @@ def test_pool(arm, tmp_path, tied):
         key = CacheKey(leaf, rate, "mul1", SOURCE, "cal", "1.7.4", 0.05, 1, "auto", "ieee_fp32")
         path = pool / key.path
         path.parent.mkdir(parents=True)
-        save_file(encoded(rate), path, metadata=Exl3Cache.metadata(key))
+        save_file(encoded(rate), path, metadata=PqxCache.metadata(key))
         allocation[leaf] = dict(cache_key=key if leaf == LAYER else asdict(key), size=path.stat().st_size)
     cfg = arm["backend"].config(None)
     main, cfg.tie_word_embeddings = cfg.stc, tied

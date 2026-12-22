@@ -1,4 +1,4 @@
-"""EXL3-KFC calibration and allocation contracts. One CPU and at most 2 GiB per test."""
+"""KFC calibration and allocation contracts. One CPU and at most 2 GiB per test."""
 from dataclasses import replace
 from types import SimpleNamespace
 

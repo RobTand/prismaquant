@@ -447,13 +447,13 @@ def test_measure_b2_enforces_monotonic_upper_envelope_for_a8_and_a4_in_productio
 
 
 def test_stage1_decode_always_a16_identity_binding_across_join_and_prices(tmp_path):
-    """decode_always_a16 is bound across stage1_decode_always_a16, join_stage1, and assemble_exl3_prices."""
+    """decode_always_a16 is bound across stage1_decode_always_a16, join_stage1, and assemble_pqx_prices."""
     import json
     from safetensors.torch import save
     from prismaquant.digests import DIRECT_ASCII_STRICT as codec
     from prismaquant.pact_campaign_io import write
     from prismaquant.pact_campaign_jobs import join_stage1
-    from prismaquant.pact_campaign_prices import assemble_exl3_prices
+    from prismaquant.pact_campaign_prices import assemble_pqx_prices
 
     # 1. stage1_decode_always_a16 helper validation.
     assert stage1_decode_always_a16({}, False) is False
@@ -464,7 +464,7 @@ def test_stage1_decode_always_a16_identity_binding_across_join_and_prices(tmp_pa
     with pytest.raises(ValueError, match="invalid Stage 1 decode_always_a16"):
         stage1_decode_always_a16({"decode_always_a16": 1}, True)
 
-    # 2. assemble_exl3_prices refuses mixed decode_always_a16 shards and records decode_always_a16=True in schedule.
+    # 2. assemble_pqx_prices refuses mixed decode_always_a16 shards and records decode_always_a16=True in schedule.
     u0, u1 = "model.layers.0.mlp.down_proj", "model.layers.1.mlp.down_proj"
     units = {
         u0: dict(structure="dense", in_features=128, out_features=128),
@@ -484,16 +484,16 @@ def test_stage1_decode_always_a16_identity_binding_across_join_and_prices(tmp_pa
         token_scope="completion", decode_always_a16=False, per_unit={u1: {"EXL3_K3": row}},
     )))
     out_ok = tmp_path / "prices_ok"
-    assemble_exl3_prices(dict(units=units, sensitivity=[s0_a16, s1_a16], decode_always_a16=True), tmp_path, out_ok)
+    assemble_pqx_prices(dict(units=units, sensitivity=[s0_a16, s1_a16], decode_always_a16=True), tmp_path, out_ok)
     sched = json.loads((out_ok / "schedule.json").read_bytes())
     assert sched["decode_always_a16"] is True
 
-    with pytest.raises(ValueError, match="different EXL3 B2 draw"):
-        assemble_exl3_prices(dict(units=units, sensitivity=[s0_a16, s1_raw]), tmp_path, tmp_path / "prices_mix")
+    with pytest.raises(ValueError, match="different PQX B2 draw"):
+        assemble_pqx_prices(dict(units=units, sensitivity=[s0_a16, s1_raw]), tmp_path, tmp_path / "prices_mix")
     with pytest.raises(ValueError, match="invalid B2 decode_always_a16"):
-        assemble_exl3_prices(dict(units=units, sensitivity=[s0_a16, s1_false]), tmp_path, tmp_path / "prices_false")
+        assemble_pqx_prices(dict(units=units, sensitivity=[s0_a16, s1_false]), tmp_path, tmp_path / "prices_false")
     with pytest.raises(ValueError, match="different B2 decode_always_a16"):
-        assemble_exl3_prices(dict(units=units, sensitivity=[s0_a16, s1_a16], decode_always_a16=False),
+        assemble_pqx_prices(dict(units=units, sensitivity=[s0_a16, s1_a16], decode_always_a16=False),
                              tmp_path, tmp_path / "prices_spec_mismatch")
 
     # 3. join_stage1 binds decode_always_a16 in draw_identity, sensitivity.json validation, and stage1_inputs.

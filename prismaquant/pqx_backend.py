@@ -1,8 +1,8 @@
-"""Resolve EXL3 devices and load the optional encoder and decoder on demand."""
-from .exl3_spec import EXTENDED_FORMAT, EXTENDED_HALF_RATES, HALF_MASK
+"""Resolve PQX devices. Check and load the exllamav3 encoder and decoder of the legacy trellis formats on demand."""
+from .pqx_spec import EXTENDED_FORMAT, EXTENDED_HALF_RATES, HALF_MASK
 
 
-def check_exl3_backend_capabilities(backend, descriptor, *, require_bf16_scales=False):
+def check_pqx_backend_capabilities(backend, descriptor, *, require_bf16_scales=False):
     caps = getattr(backend, "EXL3_EXTENDED_CAPABILITIES", None)
     if caps is None:
         caps = frozenset()
@@ -10,9 +10,9 @@ def check_exl3_backend_capabilities(backend, descriptor, *, require_bf16_scales=
         raise ValueError("invalid EXL3_EXTENDED_CAPABILITIES")
     rot = descriptor.rotation_dict
     if (rot["sides"], rot["kind"], rot["block_size"]) != ("in_out", "hadamard", 128) and "custom_rotation" not in caps:
-        raise ValueError("EXL3 backend lacks custom_rotation")
+        raise ValueError("PQX backend lacks custom_rotation")
     if require_bf16_scales and descriptor.scale_dtype == "bf16" and "bf16_scales" not in caps:
-        raise ValueError("EXL3 backend lacks bf16_scales")
+        raise ValueError("PQX backend lacks bf16_scales")
     if descriptor.ka == 7 and descriptor.period16_mask == HALF_MASK:
         required = "ka7_half"
     elif descriptor.period16_mask not in (0, HALF_MASK):
@@ -22,10 +22,10 @@ def check_exl3_backend_capabilities(backend, descriptor, *, require_bf16_scales=
     else:
         return
     if required not in caps:
-        raise ValueError(f"EXL3 backend lacks {required}")
+        raise ValueError(f"PQX backend lacks {required}")
 
 
-def validate_exl3_decoder(backend, descriptor):
+def validate_pqx_decoder(backend, descriptor):
     """Reject an unsupported operation before a pool read or device transfer."""
     def provides(name):
         return callable(getattr(backend, name, None))
@@ -33,32 +33,32 @@ def validate_exl3_decoder(backend, descriptor):
     rot = descriptor.rotation_dict
     extended = descriptor.quant_format == EXTENDED_FORMAT
     if extended:
-        check_exl3_backend_capabilities(backend, descriptor, require_bf16_scales=True)
+        check_pqx_backend_capabilities(backend, descriptor, require_bf16_scales=True)
         if provides("decode_extended"):
             return
         if rot["kind"] != "none" and (rot["kind"], rot["block_size"]) != ("hadamard", 128):
-            raise ValueError("EXL3 rotation requires decode_extended")
+            raise ValueError("PQX rotation requires decode_extended")
         if descriptor.period16_mask not in (0, HALF_MASK) and not provides("reconstruct_extended"):
-            raise ValueError("EXL3 period16_mask requires reconstruct_extended or decode_extended")
+            raise ValueError("PQX period16_mask requires reconstruct_extended or decode_extended")
     if not (extended and provides("reconstruct_extended")) and not provides("reconstruct"):
-        raise ValueError("EXL3 decoder requires reconstruct")
+        raise ValueError("PQX decoder requires reconstruct")
     for side, apply, size in (("in_only", "preapply_had_l_", "had_k"), ("out_only", "preapply_had_r_", "had_n")):
         if rot["sides"] in (side, "in_out") and (not provides(apply) or getattr(backend, size, None) is None):
-            raise ValueError(f"EXL3 decoder requires {apply} and {size}")
+            raise ValueError(f"PQX decoder requires {apply} and {size}")
 
 
-def exl3_device(device):
+def pqx_device(device):
     """Resolve an unindexed CUDA device so upstream ``tensor.device == torch.device(devices[0])`` holds."""
     import torch
 
     if type(device) is bool:
-        raise ValueError(f"EXL3 invalid device {device!r}")
+        raise ValueError(f"PQX invalid device {device!r}")
     try:
         dev = torch.device(device)
         if dev.type == "cuda" and dev.index is None:
             dev = torch.device("cuda", torch.cuda.current_device())
     except (RuntimeError, TypeError, ValueError) as error:
-        raise ValueError(f"EXL3 invalid device {device!r}: {error}") from error
+        raise ValueError(f"PQX invalid device {device!r}: {error}") from error
     return dev
 
 
@@ -69,7 +69,7 @@ def require_exl3_version(expected_version, actual_version=None):
     if actual_version is None:
         from exllamav3.version import __version__ as actual_version
     if type(expected_version) is not str or actual_version != expected_version:
-        raise ValueError(f"EXL3 version mismatch: installed {actual_version!r}, expected {expected_version!r}")
+        raise ValueError(f"exllamav3 version mismatch: installed {actual_version!r}, expected {expected_version!r}")
     return actual_version
 
 

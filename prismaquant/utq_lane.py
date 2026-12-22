@@ -1,4 +1,7 @@
-"""UTQ1 format hooks, beside ``exl3_lane``. UTQ1 is research-only: no profile exports it and no runtime serves it."""
+"""Format hooks of the PQX lane and of UTQ1, its trellis format.
+
+``pqx_compile`` writes UTQ1 leaves into a ``pqx-1.0`` release and ``vllm-pqx`` serves them with ``pqx_ext._utq``.
+The ``EXL3_*`` names are the legacy formats of ``exl3_lane``. No model profile selects this lane for the export pipeline."""
 import sys
 from dataclasses import dataclass
 
@@ -16,7 +19,7 @@ def trellis_lane(fmt):
 
 def pqx_format(fmt):
     """True for every format of the PQX lane: a trellis name or a native leaf (``BF16``, ``FP8_E4M3``, ``FP8_E4M3_BLOCK``)."""
-    from .exl3_spec import NATIVE_LEAF_FORMATS
+    from .pqx_spec import NATIVE_LEAF_FORMATS
 
     return trellis_lane(fmt) is not None or fmt in NATIVE_LEAF_FORMATS
 

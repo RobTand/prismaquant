@@ -28237,7 +28237,7 @@ The function checks the schema and canonical JSON digest of any supplied `tesser
 
 `python -m prismaquant.pact_v2_promotion` requires `--proposal-config`, `--served-validation-receipt`, `--frontier`, and `--output`.
 It also requires `--proposal-config-sha256`, `--served-validation-receipt-sha256`, `--frontier-sha256`, `--expected-teacher-sha256`, `--expected-runtime-contract-sha256`, and `--expected-exported-wire-sha256`.
-PQX receipts additionally require `--schedule` and `--schedule-sha256` pointing to the pinned EXL3/PQX schedule bound by the frontier and proposal (Tessera receipts refuse `--schedule`).
+PQX receipts additionally require `--schedule` and `--schedule-sha256` pointing to the pinned PQX schedule bound by the frontier and proposal (Tessera receipts refuse `--schedule`).
 `--max-resident-delta-bytes` defaults to zero. Optional `--tessera-hessian` and `--tessera-serving-scope` take JSON paths.
 Admission publishes the layer config atomically with `nofollow=True` and refuses to overwrite an existing output.
 It records `selection_status="validated"`, `research_only=False`, `certifies_placement=False`, and `certifies_p95=False` in `__prismaquant__`.
@@ -35605,30 +35605,41 @@ and this gate does not scan it.
 
 ## 9. Serving lanes
 
-**EXL3 format declaration (#6494, PR 1).** `prismaquant/lane_specs/exl3.json:1`
-declares EXL3 safetensors 1.0. The profile vocabulary includes `exl3`.
-Its derived export roster must stay empty while `format_only` is true.
-No EXL3 export, serving route or uniform control schema is active.
+**PQX lane (#6494).** `prismaquant/lane_specs/pqx.json:1` declares PQX safetensors 1.0.
+One release can hold UTQ1 trellis, native FP8 E4M3 and BF16 leaves.
+`prismaquant/pqx_compile.py:1252` writes it, and the `vllm-pqx` plugin serves it with
+the `pqx_ext` kernels (`quant_method: "pqx"`). The `EXL3_*` names are the legacy
+trellis formats of the lane, `mul1` and RTQ1. They are comparison controls.
+The profile vocabulary includes `pqx`, but no model profile declares the lane and
+`run-pipeline.sh` has no PQX arm. Thus `format_only` is true, the derived export
+roster is empty and no PQX uniform control schema is active in a ship record.
 The three export paths below are unchanged.
 
-`prismaquant/exl3_spec.py:1` prices each padded linear, token embedding and
+**The `pqx` names have no alias (2026-12-22).** The lane ID `pqx`, the pool schema
+`prismaquant.pqx_cache.v2`, the byte scope `pqx_safetensors_v1_payload_bytes` and the
+`CacheKey` field `encoder_version` replace the `exl3` names. A container stage refuses a
+plan with the old lane ID, the binder refuses an old schedule and a reader refuses an old
+pool. Make them again, or read them with the revision that wrote them. The wire of a
+release does not change.
+
+`prismaquant/pqx_spec.py:1` prices each padded linear, token embedding and
 PLE ring. The validator checks parsed physical headers, the model index and
 each four-byte marker. A PLE sidecar requires an index even for one model shard.
-`prismaquant/exl3_compile.py:1` reads the shard files. A malformed checkpoint fails both profiles.
+`prismaquant/pqx_compile.py:1` reads the shard files. A malformed checkpoint fails both profiles.
 The strict profile requires integer DSV4 attention rates and one rate per
 MoE layer and projection. Gate and up share a rate. Down is independent.
 Extended checkpoints must declare all required extensions in `must_understand`.
-Compute hints are advisory. Stage 0 accepts strict TP1 EXL3 research menus.
+Compute hints are advisory. Stage 0 accepts strict TP1 menus of the legacy formats.
 Use dense and routed_moe menus and an optional separate lm_head menu.
 Each routed stack keeps one capture block. The price binder separates down from gate and up.
 The plan counts unselected source tensors at their stored size. It grants no runtime admission.
 
-PR 2 adds the encoder and its pool. `prismaquant/exl3_encode.py:1` calls the
+PR 2 adds the legacy encoder and the pool. `prismaquant/exl3_encode.py:1` calls the
 unmodified exllamav3 1.7.4 quantizer with `NO_SWAP` set on unified memory. It
 clones each Hessian and builds new quantizer arguments for each linear. It
 checks the returned marker, layout and FP16 scales, and it refuses BF16 scales
 in the strict profile. Upstream `refit_scales` does not weight `su`. We do not
-fork exllamav3. `prismaquant/exl3_cache.py:1` publishes one safetensors file
+fork exllamav3. `prismaquant/pqx_cache.py:1` publishes one safetensors file
 for each linear and rate, without replacement. A lookup without a digest pin
 reads only the header, which binds the cache key. When the fit draw is completion-scoped, `OutputFisher` samples and normalizes
 only completion targets (its provenance records `token_scope`), and
@@ -35641,19 +35652,19 @@ KV-carrying layers unmasked. `token_weighted_gram` and `damped_gradient_gram`
 provide FP64 gradient-weighted and trace-matched blended input Grams for deeper
 layers (failing closed if `uniform_gram` has zero trace with `blend > 0`).
 
-PR 3 lets Stage 1 read a pinned EXL3 pool. It checks the cache key and
+PR 3 lets Stage 1 read a pinned PQX pool. It checks the cache key and
 padded dimensions before it decodes the weight in the teacher dtype.
 Unrouted experts need only a header check. The existing B2 projections use
 the same full or completion-only draw. Each dense linear has its own menu.
 Within each MoE layer, all experts share one rate for gate and up and a
 separate rate for down. The binder checks each payload and rank against the
 declared geometry. Only the disk price includes the four-byte marker.
-`--pact-lane exl3` sends these prices to `pact-solve-rs` without a commingling
+`--pact-lane pqx` sends these prices to `pact-solve-rs` without a commingling
 receipt. A capacity-only schedule makes no latency claim. Container specs
-with `pact_lane="exl3"` omit Tessera mounts. The default still requires the
+with `pact_lane="pqx"` omit Tessera mounts. The default still requires the
 pinned read-only mount.
 
-PR 4 compiles a pool into a release. `prismaquant/exl3_compile.py:1021` runs the
+PR 4 compiles a pool of legacy entries into a release. `prismaquant/pqx_compile.py:1023` runs the
 exllamav3 1.7.4 `compile_model` with `model_stc=True` over a
 `VariantSafetensorsCollection` that serves each allocated linear from the pool.
 That mode skips the upstream dropped-tensor guard, so the compiler compares the
@@ -35666,7 +35677,7 @@ boundary and the tensors in four tiers of descending alignment. One `pq-io-rs`
 `quantization_config.json` are rebuilt from the emitted headers, without
 `original_quantization_config`. The validator then tags the release
 `exllamav3-1.7-strict` or `extended`, and a rename publishes it with
-`SHA256SUMS`. A container spec with `pact_lane="exl3"` sets `PACT_LANE`, and a
+`SHA256SUMS`. A container spec with `pact_lane="pqx"` sets `PACT_LANE`, and a
 container stage refuses a plan from the other lane. The default decode and
 compile backends refuse an installed `exllamav3.version` that differs from the
 pool key. `tools/flux/exl3/Containerfile.spark` and
@@ -35674,9 +35685,9 @@ pool key. `tools/flux/exl3/Containerfile.spark` and
 on a base image pinned by digest.
 
 PR 4b adds `CacheKey.precision` to the v2 cache key and file name in
-`prismaquant/exl3_pool.py:1`. Readers check pools in descending bandwidth order
+`prismaquant/pqx_pool.py:1`. Readers check pools in descending bandwidth order
 and verify RDMA mount IDs with `prismaquant/mount_facts.py:1`.
-`prismaquant/exl3_cache.py:1` streams writes and prefetches reads through the I/O engine.
+`prismaquant/pqx_cache.py:1` streams writes and prefetches reads through the I/O engine.
 Writers in one process share cumulative limits per pool. An `flock` on one of 256 permanent
 `.publish-XX.lock` files in each pool lets one writer at a time publish a path, in all
 processes and hosts that share a pool. A writer waits for a lock only while it holds none, so
@@ -35685,7 +35696,7 @@ planes with its own in the same scan that removes a duplicate, so it never accep
 that it did not read, also when the hosts do not share locks.
 Stage 1, compilation and evaluation can find each linear on a different drive.
 
-PR 5 adds Stage 4 in `prismaquant/exl3_eval.py:1`. `exl3_eval` scores a verified
+PR 5 adds Stage 4 of the legacy strict profile in `prismaquant/exl3_eval.py:1`. `exl3_eval` scores a verified
 checkpoint or a zero-copy pool overlay with `VariantSafetensorsCollection`.
 It records FP64 forward KL and live CUDA storage in `exl3.serve_evidence.v1`.
 It counts shared buffers before `g_tensor_cache.drop_all` and requires a 0 B
@@ -35694,67 +35705,68 @@ difference from the allocation delta. The eight dense buffers use
 `size_gate` caps body bytes, `uniform_control` checks a fixed-rate baseline,
 and `validate_shipcard` replays only compiled evidence for `gold.kl`.
 
-PR 6 adds experimental post-pack QAD in `prismaquant/exl3_qad.py:1` without
-Tessera or exllamav3 imports. `Mul1ScaleAdapter` fits positive ratios for
-signed `mul1` scales `suh` and `svh`, and `ieee_matmul_ctx` sets IEEE precision
+PR 6 adds experimental post-pack QAD in `prismaquant/pqx_qad.py:1` without
+Tessera or exllamav3 imports. `TrellisScaleAdapter` fits positive ratios for
+the signed scales of a UTQ1 or legacy leaf, and `ieee_matmul_ctx` sets IEEE precision
 for reconstruction. `peak_balance` and `balance_and_cast_scales` balance active
 channels in FP64 before the F16 cast. `resolve_norm_consumers` and
 `fold_rmsnorm_scales` apply the RMSNorm fold across all declared inputs.
-`inspect_mul1_header` checks leaf layouts, and `rewrite_mul1_scales_safetensors`
+`inspect_trellis_header` checks leaf layouts, and `rewrite_trellis_scales_safetensors`
 stages paired scales and explicit RMSNorm updates while preserving header,
 padding tail, `.trellis`, `.ext.trellis` and `.mul1` bytes. The writer keeps
 BF16 scales read-only and rejects `bf16_escalation` and diagnostic clamps.
 
-PR 7 lets extended EXL3 schedules declare `per_expert_mixed_k` and
-`split_gate_up_k` independently. `prismaquant/pact_v2_binder.py:233` keeps
+PR 7 lets extended schedules declare `per_expert_mixed_k` and
+`split_gate_up_k` independently. `prismaquant/pact_v2_binder.py:236` keeps
 gate and up together unless the schedule declares the split. A bucket limit
 on mixed rates requires one block per MoE layer. The 11 rates stay the same.
-`prismaquant/exl3_compile.py:677` writes `.ext.trellis` for every expert in
+`prismaquant/pqx_compile.py:679` writes `.ext.trellis` for every expert in
 each mixed projection, including expert zero. The pool keeps its original keys.
-`prismaquant/exl3_spec.py:1` checks both expert naming schemes, integer masks,
+`prismaquant/pqx_spec.py:1` checks both expert naming schemes, integer masks,
 half-bit flags and the inverse scales for 128 by 128 FP8 blocks.
 
 PR 8 adds 4.5, 5.5 and 6.5 bits per weight to the extended profile.
-`prismaquant/exl3_spec.py:437` requires `exl3_ext` for these rates, custom
+`prismaquant/pqx_spec.py:424` requires `exl3_ext` for these rates, custom
 period-16 masks, custom rotations and BF16 scales. The descriptor binds the
 mask, rotation and scale type to the cache key and the release. The encoder
 checks backend support before it factors the Hessian (`prismaquant/exl3_encode.py:200`).
-PACT prices `EXL3_EXT` separately from `EXL3_MUL1` (`prismaquant/pact_v2_binder.py:269`).
-Both profiles keep the `exl3` method and `mul1` codebook. Serving stays disabled.
+PACT prices `EXL3_EXT` separately from `EXL3_MUL1` (`prismaquant/pact_v2_binder.py:275`).
+A release of `compile_checkpoint` keeps the legacy `exl3` method and `mul1` codebook in
+both profiles.
 
-PR 8b adds two options to `compile_checkpoint` (`prismaquant/exl3_compile.py:703`).
+PR 8b adds two options to `compile_checkpoint` (`prismaquant/pqx_compile.py:705`).
 Only the `extended` profile accepts `sidecar_compression="gzip"` or `"zstd"`
 and `compact_leaves=True`. The options work independently. Compact sidecars
 use `leaf_defaults` and `leaf_overrides`. The validator derives omitted
 `stored_tensors` from shard headers. The reader accepts one sidecar and limits
-decoded metadata to 256 MiB (`prismaquant/exl3_spec.py:132`). The defaults
+decoded metadata to 256 MiB (`prismaquant/pqx_spec.py:132`). The defaults
 remain `"none"` and `False`. The `exllamav3-1.7-strict` profile requires
 uncompressed `tensor_storage` with explicit `stored_tensors` for each leaf.
 `config.json` and the index stay uncompressed. The `quantization_config` field
 in `config.json` contains only the summary. Hessian reuse requires the same input
 rotation (`prismaquant/exl3_encode.py:98`). Strict wire lookups require a `mul1`
-cache key (`prismaquant/pact_campaign_wire.py:1208`).
+cache key (`prismaquant/pact_campaign_wire.py:1216`).
 
 PR 8c rejects every extended format in strict Stage 0 menus, including
-integer rates (`prismaquant/pact_campaign_plan.py:793`).
+integer rates (`prismaquant/pact_campaign_plan.py:811`).
 `build_physical_owner_map` binds recipes to source leaves and requires one
-owner per packed expert slice (`prismaquant/exl3_compile.py:243`).
+owner per packed expert slice (`prismaquant/pqx_compile.py:245`).
 The compiler can omit declared groups in text mode or replace raw ring
 embedding tensors with one pinned sidecar outside the model index.
 It rejects dual ownership and records each requested change in the receipt.
 By default, the compiler checks each output tensor against its source or pool
-SHA-256 before publication, even after a rename (`prismaquant/exl3_compile.py:1000`).
+SHA-256 before publication, even after a rename (`prismaquant/pqx_compile.py:1009`).
 Digest pins require this check. File and tensor hashes share one pass in
-blocks of at most 4 MiB (`prismaquant/exl3_pool.py:222`).
+blocks of at most 4 MiB (`prismaquant/pqx_pool.py:242`).
 
-PR 8d extends `component_selection` (`prismaquant/exl3_compile.py:533`) so text
+PR 8d extends `component_selection` (`prismaquant/pqx_compile.py:535`) so text
 mode can delete nested dotted `config_keys` inside `text_config` and other dicts
 (still forbidding deletion of protected core keys or `text_config` itself) and
 apply opt-in `config_overrides` (recording non-empty overrides in the receipt).
 Both deep-copy edited branches without mutating the source mapping, reject
 missing or non-dict parents, and reject overlapping or conflicting paths.
 
-**UTQ1 codec and the PQX menu (research, not default).** `prismaquant/utq_spec.py:1`
+**UTQ1 codec and the PQX menu (opt-in, not default).** `prismaquant/utq_spec.py:1`
 defines the rotation-free `utq1` trellis codec of the PQX 1.0 wire. Its 14 rates
 are 1 to 8 bits per weight in half steps, including 6.5 (104 words per tile),
 without 7.5. The rates 1 and 1.5 open byte budgets below the 2 bit size. At a
@@ -35767,11 +35779,11 @@ and `L.su [K]` and `L.sv [N]` scales. Wire bytes are `K*N*k2/16 + 2*(K+N) + 4`.
 Each physical TP shard needs `K % 16 == 0` and `N % 16 == 0`, else
 `validate_pqx_assignment` refuses the cell with `utq1_unaligned_shard`. The
 reference render evaluates `RN32(RN32(C*su)*sv)` from the cubic book, and a
-SHA-256 pin checks the codewords. The `utq1` family in
-`prismaquant/lane_specs/exl3.json:1` names its own hook module,
-`prismaquant/utq_lane.py:1`. One PQX dispatch, `pqx_format`, covers UTQ1 and
+SHA-256 pin checks the codewords. The hook module of the lane and of its `utq1`
+family is `prismaquant/utq_lane.py:1`; the legacy `exl3` family names
+`prismaquant/exl3_lane.py:1`. One PQX dispatch, `pqx_format`, covers UTQ1 and
 the native leaves `BF16`, `FP8_E4M3` and `FP8_E4M3_BLOCK` (the lane has no FP4 or MX
-format, and the pinned runtime refuses one at load) in the plan (`_exl3_format_entry`), the wire reader (`scored_wires`,
+format, and the pinned runtime refuses one at load) in the plan (`_pqx_format_entry`), the wire reader (`scored_wires`,
 `native_renders`), the activation contracts (`stage1_quantizers`), and the price.
 Each native leaf renders and encodes through `prismaquant/pqx_native_encode.py:1`
 so Stage 1 scoring matches Stage 3 wire bytes bit-for-bit, and has no Stage 1
@@ -35785,7 +35797,7 @@ comparison control for explicit qualification runs only.
 **Stage 1 B2 precision and per-sequence rows (UTQ step 3).** `_tiled_scores`
 subtracts in FP32 only for an FP32 render (both trellis families) and keeps the
 source-dtype subtraction for every other render
-(`prismaquant/pact_campaign_probe.py:198`). The sensitivity document names its
+(`prismaquant/pact_campaign_probe.py:266`). The sensitivity document names its
 weight-delta contract (`SOURCE_DTYPE_DELTA` or `FP32_DELTA`, per format), and
 prices and the job join check it per format: shards may price different
 formats (a head menu and a body menu), and a format they share has one
@@ -35824,8 +35836,8 @@ draw digests. The signed rows of both renders go to `b2_rows.safetensors`.
 or a legacy scale-dtype escalation writes no fold. Early stopping and an
 embedding menu are refused in a fold run. An encoder entry must carry the token
 digest of the encoder draw as its `cal_id`. A fold-winning row is priced by
-`assemble_exl3_prices` and exported with its fold key. Open: no complete
-EXL3-lane Stage 1 fixture runs this branch (the components are tested in the
+`assemble_pqx_prices` and exported with its fold key. Open: no complete
+PQX-lane Stage 1 fixture runs this branch (the components are tested in the
 order `_stage1` calls them), and no test joins a Stage 1b shard;
 `heldout_recovery` has no production caller, because it needs the scale rows
 `V` of every window and Stage 1 keeps only `z`; `encode_pool` needs the real
@@ -35902,9 +35914,9 @@ gated FFN after the zero-byte `ffn_anticluster_permutation` of its hidden units.
 Open: no campaign stage applies that permutation or captures near-miss Grams.
 
 `row_collapse_guard` is the one owner of the collapse limits. The encoder applies
-it to its stored render, and Stage 1 (`exl3_wires`) to each UTQ1 encoder and fold
+it to its stored render, and Stage 1 (`pqx_wires`) to each UTQ1 encoder and fold
 render. A verdict with reasons keeps the cell out of the allocation:
-`assemble_exl3_prices` drops it and records it in `row_collapse_escapes`, so the
+`assemble_pqx_prices` drops it and records it in `row_collapse_escapes`, so the
 unit takes another rate, native FP8 or BF16; `allocation_from_prices` refuses it
 at export. A price row without a verdict is refused. At 1 and 1.5 bits the guard
 subtracts the Gaussian rate-distortion bound `4^-rate` from the squared matrix
@@ -35915,16 +35927,16 @@ unit's resolved schedule and price, and the SHA-256 of its Gram, sample count an
 output Fisher, into `CacheKey` (`als2_b{beta}_fisher_floor0.01_{sha256}`; `p1`
 replaces the floor for a unit without a Fisher). `cal_id` is the digest of the
 encoder rows alone, so it does not change with the token scope of the capture.
-`Exl3Cache` compares the planes when a publish finds an entry of the same key and
+`PqxCache` compares the planes when a publish finds an entry of the same key and
 refuses other planes; it does not hash them.
 It returns entries in memory: no campaign stage runs it or publishes its entries
 yet, so UTQ1 encoder entries come from an external producer. `CacheKey`
-(`prismaquant/exl3_pool.py:1`) accepts `quant_format="utq1"`. CPU tests use a
+(`prismaquant/pqx_pool.py:1`) accepts `quant_format="utq1"`. CPU tests use a
 backend that enforces the ABI checks of the C++ entry points;
 `tests/verify_m3_parity.py` runs the real one on a GPU. The CUDA encoder exists
 for `sm_120` and `sm_121a` only.
 
-**Stage 2 PQX prices (UTQ step 6).** `assemble_exl3_prices` is the PQX lane. It
+**Stage 2 PQX prices (UTQ step 6).** `assemble_pqx_prices` is the PQX lane. It
 prices each row by measured `b2`. `validate_pqx_assignment` prices resident
 bytes from the pinned `vllm-pqx` runtime contract (`prismaquant/pqx_runtime.py:1`,
 commit and contract digest pinned), including the legacy rescale buffers and
@@ -35942,7 +35954,7 @@ admits as a stacked launch enters the block, and its `psi_ms` binds the site,
 workload, silicon and image of its timing.
 
 **Stage 3 `pqx-1.0` emission (UTQ step 7).** `compile_pqx_release`
-(`prismaquant/exl3_compile.py:1250`) writes a `pqx-1.0` release from `pqx_leaf`
+(`prismaquant/pqx_compile.py:1252`) writes a `pqx-1.0` release from `pqx_leaf`
 records with a complete owner map, an allowlisted descriptor per leaf, and pins
 checked before the write and again on the written spans. `scan_provenance`
 refuses private keys, paths, addresses and caller deny strings in every written
@@ -35962,13 +35974,13 @@ share this byte check). A shard
 never splits a leaf, so Stage 4 reads each leaf from one file.
 
 **Stage 4 SVH-QAD and promotion (UTQ step 8).** The QAD leaf inventory
-(`prismaquant/exl3_qad.py:1`) dispatches on the `.utq1` marker before any mul1
+(`prismaquant/pqx_qad.py:1`) dispatches on the `.utq1` marker before any mul1
 rule. Fitting is SV-only by default; joint input and output scale fitting needs
 explicit balances. Scale rewrites keep the dtype of each leaf.
 `fit_selected_and_uniform_arms` fits the selected arm and its matched-byte
 uniform control, and verifies the reloaded bytes of both. Promotion of a PQX row
 (`prismaquant/pact_v2_promotion.py:1`) needs a `pqx` receipt block AND an
-independently pinned EXL3/PQX schedule (`schedule` + `schedule_sha256`, bound
+independently pinned PQX schedule (`schedule` + `schedule_sha256`, bound
 by `frontier.schedule_sha256`, proposal `schedule_sha256`, and `scope_digest`,
 and embedded as `schedule_json` in `pact_v2_served_validation_inputs` for
 replay): the pinned runtime and wheel digest, disjoint draws, the bind-time
@@ -35999,70 +36011,70 @@ admission and on replay: a PQX trellis needs the PQX schema, and only a PQX
 assignment may use it. The published PPL, KL, `kl_max`, payload bytes and runtime
 digest must be the selected arm's and the pin's, and the pinned frontier must
 name the receipt's byte scope, pinned schedule digest, and selected payload. The Tessera receipt
-fields stay optional on PQX. UTQ1 stays research until those gates pass on
-served `vllm-pqx` evidence; no served evidence exists yet.
+fields stay optional on PQX. `vllm-pqx` serves UTQ1 releases, but UTQ1 is not a promoted
+recipe until those gates pass on served evidence. This repository has no such receipt yet.
 
 Stage 0 plans DeepSeek-V4.1 text sources from unbuffered shard headers
 (`prismaquant/source_read_plan.py:413`). The planner reads `text_config` and
 requires one explicit untied head across both config levels
-(`prismaquant/pact_campaign_plan.py:823`). `num_experts` and `n_routed_experts`
-must agree (`prismaquant/pact_campaign_plan.py:800`).
+(`prismaquant/pact_campaign_plan.py:841`). `num_experts` and `n_routed_experts`
+must agree (`prismaquant/pact_campaign_plan.py:818`).
 `bind_source_scales` pairs each FP8, I8 or U8 tensor with one scale plane and
 rejects missing, reused and orphan scales (`prismaquant/source_read_plan.py:198`).
 Units use logical shapes. Each unit and its scale leave the fixed bytes, and
-`source_scales` records each pair (`prismaquant/pact_campaign_plan.py:923`).
-Routed units keep the checkpoint `w1`, `w3` and `w2` keys. `exl3_spec` maps
-them to gate, up and down (`prismaquant/pact_campaign_plan.py:883`).
+`source_scales` records each pair (`prismaquant/pact_campaign_plan.py:1023`).
+Routed units keep the checkpoint `w1`, `w3` and `w2` keys. `pqx_spec` maps
+them to gate, up and down (`prismaquant/pact_campaign_plan.py:901`).
 A profile can declare `linear_leaves` in addition to `proj` leaves. With a
 declared list, any undeclared 2D body matrix stops the plan
-(`prismaquant/pact_campaign_plan.py:910`). DeepSeek-V4.1 declares its attention
+(`prismaquant/pact_campaign_plan.py:928`). DeepSeek-V4.1 declares its attention
 and shared-expert leaves (`prismaquant/model_profiles/specs/deepseek_v41.json:46`).
 The optional `excluded_components` spec key removes declared vision and MTP
 tensors from fixed bytes and from `total_unique_params`, refuses overlap with
 `fixed_bf16`, and lists them in `excluded_source_bytes`
-(`prismaquant/pact_campaign_plan.py:1004`). Plans without scales or this key
+(`prismaquant/pact_campaign_plan.py:1024`). Plans without scales or this key
 keep their bytes.
 
 The compiler takes this plan with no new wire field. `build_physical_owner_map`
-binds each `source_scales` plane to its direct linear (`prismaquant/exl3_compile.py:243`).
+binds each `source_scales` plane to its direct linear (`prismaquant/pqx_compile.py:245`).
 A packed MXFP4 weight needs half the logical width and a 1 x 32 E8M0 or U8 scale grid.
 A block FP8 weight needs its logical shape and a 2D scale grid. An I8, U8 or FP8
 weight without a scale, a forged scale under a BF16 linear, or an orphan scale stops
-the map and compile (`prismaquant/exl3_compile.py:174`, `prismaquant/exl3_compile.py:211`).
+the map and compile (`prismaquant/pqx_compile.py:175`, `prismaquant/pqx_compile.py:212`).
 Any other tensor under a linear leaf, except a declared bias, also stops the map. The
 plan's `excluded_source_bytes` sets the excluded keys and their sizes, including empty
 exclusion sets. An exclusion that splits a module or sub-prefix stops the map
-(`prismaquant/exl3_compile.py:346`). `compile_checkpoint` requires `component_selection`
-to exclude the exact same keys (`prismaquant/exl3_compile.py:760`). Each paired scale
+(`prismaquant/pqx_compile.py:346`). `compile_checkpoint` requires `component_selection`
+to exclude the exact same keys (`prismaquant/pqx_compile.py:764`). Each paired scale
 must belong to an allocated linear. All supported `weight_block_size` declarations must
-agree and fix the live FP8 scale grid (`prismaquant/exl3_compile.py:195`), and live
-weight and scale planes are revalidated before compile (`prismaquant/exl3_compile.py:810`).
+agree and fix the live FP8 scale grid (`prismaquant/pqx_compile.py:196`), and live
+weight and scale planes are revalidated before compile (`prismaquant/pqx_compile.py:815`).
 The scales leave with their weights. The backend gets them as `replaced_scale_keys`, and
 the receipt counts them. A source tensor under an allocated linear, other than its weight
 or declared bias, stops the compile.
 
-`price_row_stores` applies `exl3_ngram_bytes` to each logical table at a common bit rate or one rate per table
-(`prismaquant/exl3_spec.py:1076`). It counts the ring bytes on disk and charges resident bytes only for resident tables.
+`price_row_stores` applies `pqx_ngram_bytes` to each logical table at a common bit rate or one rate per table
+(`prismaquant/pqx_spec.py:1079`). It counts the ring bytes on disk and charges resident bytes only for resident tables.
 It reports the source total only when all tables supply `raw_bytes`.
 
 `ring_replacement` also takes a list of tables, for example the two Engram tables
-of layers 1 and 14 (`prismaquant/exl3_compile.py:764`). Each table names its own leaf
-and sidecar file, `ngram_embedding-<table>.safetensors` (`prismaquant/exl3_spec.py:74`).
+of layers 1 and 14 (`prismaquant/pqx_compile.py:766`). Each table names its own leaf
+and sidecar file, `ngram_embedding-<table>.safetensors` (`prismaquant/pqx_spec.py:74`).
 Each `mul1_ring` replacement must replace its leaf's exact source pair and each `ple`
-replacement stays under its leaf (`prismaquant/exl3_compile.py:589`); replaced keys
+replacement stays under its leaf (`prismaquant/pqx_compile.py:591`); replaced keys
 across tables must be disjoint. The compiler checks the digest, pin, row count and
-exclusive 1-to-1 leaf/sidecar ownership of each file (`prismaquant/exl3_compile.py:786`),
-writes each sidecar outside the model index (`prismaquant/exl3_compile.py:908`) and lists
+exclusive 1-to-1 leaf/sidecar ownership of each file (`prismaquant/pqx_compile.py:786`),
+writes each sidecar outside the model index (`prismaquant/pqx_compile.py:908`) and lists
 each table in `ring_replacements`. One table in a dict keeps the `ring_replacement`
-receipt. A `mul1_ring` table has no PLE head tensors (`prismaquant/exl3_spec.py:648`). A
+receipt. A `mul1_ring` table has no PLE head tensors (`prismaquant/pqx_spec.py:635`). A
 `mul1_ring` table or a named sidecar makes the release `extended`
-(`prismaquant/exl3_spec.py:690`). One PLE table in `ngram_embedding.safetensors` stays
+(`prismaquant/pqx_spec.py:681`). One PLE table in `ngram_embedding.safetensors` stays
 strict. The validator enforces exclusive 1-to-1 ring sidecar ownership and exact
-file-local tensor coverage (`prismaquant/exl3_spec.py:954`,
-`prismaquant/exl3_spec.py:970`), knows the one-byte width of `F8_E8M0` and keeps it out
-of the strict dtypes (`prismaquant/exl3_spec.py:49`).
+file-local tensor coverage (`prismaquant/pqx_spec.py:959`,
+`prismaquant/pqx_spec.py:970`), knows the one-byte width of `F8_E8M0` and keeps it out
+of the strict dtypes (`prismaquant/pqx_spec.py:49`).
 
-The EXL3 encoder takes a DeepSeek-V4.1 source only after it decodes the paired
+The legacy trellis encoder takes a DeepSeek-V4.1 source only after it decodes the paired
 planes. `authenticate_source_map` pairs every scale plane before it decodes a
 selected matrix and refuses to authenticate a scale plane directly
 (`prismaquant/fp8_block_decode.py:254`). MXFP4 and block FP8 use the streaming
@@ -36082,48 +36094,48 @@ id and serves no other source (`prismaquant/exl3_encode.py:184`). Gate and up
 share one sealed `SharedSourceIdentity` from `combine_source_ids`
 (`prismaquant/fp8_block_decode.py:196`) whose membership is verified per unit
 (`prismaquant/fp8_block_decode.py:206`). When an encode carries a `source_id`,
-`Exl3Cache.put_encoded` refuses a cache key whose `source_id` differs
-(`prismaquant/exl3_cache.py:217`).
+`PqxCache.put_encoded` refuses a cache key whose `source_id` differs
+(`prismaquant/pqx_cache.py:221`).
 
-Stage 0 accepts mixed strict and extended EXL3 menus only with
+Stage 0 accepts mixed strict and extended menus only with
 `compat_profile="extended"` and an explicit `must_understand` list.
 It checks each rate before it reads the source index or tensor headers.
 Integer-only units exclude all fractional rates. Stage 1 uses the cache
 descriptor for the mask, tile size, rotation and scale type. It checks
-optional SHA-256 pins on catalog and payload reads. The stock decoder
-declares no extended capabilities. Serving stays disabled.
+optional SHA-256 pins on catalog and payload reads. The exllamav3 decoder
+declares no extended capabilities.
 
-Stage 0 accepts three opt-in placement keys for EXL3. `partition` gives each
+Stage 0 accepts three opt-in placement keys for PQX. `partition` gives each
 decoder layer to one stage. When the head has a menu, `partition` also gives
-the output head to exactly one stage (`prismaquant/exl3_spec.py:1000`). A stage
+the output head to exactly one stage (`prismaquant/pqx_spec.py:1003`). A stage
 owns the fixed tensors of its layers. Each other fixed tensor needs one stage
 claim in a `fixed` list, and the claim takes its scale too. Each unit gets the
-`rank` of its stage (`prismaquant/pact_campaign_plan.py:985`).
+`rank` of its stage (`prismaquant/pact_campaign_plan.py:1005`).
 `table_placements` binds a header tensor and its scale to one `raw`,
 `embedding` or `ngram` table, and removes both from the fixed bytes
-(`prismaquant/pact_campaign_plan.py:968`). An `ngram` table must be a
+(`prismaquant/pact_campaign_plan.py:973`). An `ngram` table must be a
 profile-declared lookup table. An `embedding` table must be the profile input
 embedding with the model vocabulary and width, in BF16 or F16 with no scale. A
 `raw` table can be either. A table tensor or its scale cannot be a selected,
-excluded or `fixed_bf16` tensor (`prismaquant/pact_campaign_plan.py:953`,
-`prismaquant/pact_campaign_plan.py:965`). A `resident` table names its owner
+excluded or `fixed_bf16` tensor (`prismaquant/pact_campaign_plan.py:985`,
+`prismaquant/pact_campaign_plan.py:987`). A `resident` table names its owner
 ranks. A `remote_rdma` table adds wire bytes only. A `host_pinned` table also
 adds wire bytes only, and it requires `unified_memory=false` because host spill
-frees no device memory on unified memory (`prismaquant/exl3_spec.py:1044`). The
+frees no device memory on unified memory (`prismaquant/pqx_spec.py:1046`). The
 plan records the base `fixed_wire`, the base `fixed_resident` of each rank and
-the tables. The topology records the totals from `exl3_fixed_bytes`, which
+the tables. The topology records the totals from `pqx_fixed_bytes`, which
 refuses a repeated table tensor and a total of 2^63 bytes or more
-(`prismaquant/exl3_spec.py:1059`). `validate_pqx_assignment` charges the
+(`prismaquant/pqx_spec.py:1062`). `validate_pqx_assignment` charges the
 resident bytes of a unit only to its `rank` or `ranks`, and splits a row or
 column unit across several owners. All units of one expert stack must have the
-same owners (`prismaquant/pact_v2_binder.py:306`). A unit without owners keeps
+same owners (`prismaquant/pact_v2_binder.py:483`). A unit without owners keeps
 every rank. Pricing keeps `partition` in `schedule.json`. Pricing and binding
 both require each unit `rank` to be the stage of its layer, or the head stage
-for the head (`prismaquant/exl3_spec.py:1018`). Binding refuses tables or a
+for the head (`prismaquant/pqx_spec.py:1021`). Binding refuses tables or a
 memory model outside `fixed`, and requires the top-level totals to equal the
-prices of `fixed` (`prismaquant/pact_v2_binder.py:647`). The scope digest of a
+prices of `fixed` (`prismaquant/pact_v2_binder.py:960`). The scope digest of a
 placed, partitioned or multi-rank schedule includes `fixed` and `partition`
-(`prismaquant/pact_v2_binder.py:702`).
+(`prismaquant/pact_v2_binder.py:996`).
 Plans without these keys keep their bytes, and `tensor_parallel` stays 1.
 
 Three artifact containers, one allocator (a fourth, the Gridbook codebook lane,

@@ -38,10 +38,10 @@ from .pact_campaign_roles import (
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex, indent2_json_file_bytes, is_sha256hex
 
 
-def _exl3_format_entry(fmt, **policy):
+def _pqx_format_entry(fmt, **policy):
     from . import utq_spec, exl3_lane
     from .utq_lane import trellis_lane
-    from .exl3_spec import NATIVE_LEAF_FORMATS
+    from .pqx_spec import NATIVE_LEAF_FORMATS
 
     if fmt in NATIVE_LEAF_FORMATS:  # A native PQX leaf: rendered by its wire-exact quantizer, priced by its wire shapes.
         bits = {
@@ -72,8 +72,8 @@ def format_entry(fmt):
     from .utq_lane import trellis_lane
 
     fmt = candidate_format(fmt)
-    if trellis_lane(fmt) is not None:  # A native PQX leaf is an entry of the PQX plan only (_exl3_format_entry).
-        return _exl3_format_entry(fmt)
+    if trellis_lane(fmt) is not None:  # A native PQX leaf is an entry of the PQX plan only (_pqx_format_entry).
+        return _pqx_format_entry(fmt)
     family, _, rung = format_lane(fmt)
     from .tessera_formats import get_tessera_family
     spec = get_tessera_family(family)
@@ -565,7 +565,7 @@ def wire_scale_policy(plan, *requests):
     return policy
 
 
-#: LDLQ damping by wire topology (exl3-vs-tessera part 3a): dense layers gain at 0.05, routed experts keep 1.0.
+#: LDLQ damping by wire topology, as measured: dense layers gain at 0.05, routed experts keep 1.0.
 RECOMMENDED_LDLQ_SIGMA = {"dense": 0.05, "routed_moe": 1.0}
 
 
@@ -772,67 +772,67 @@ def build_campaign_plan(spec, base, output):
     write(output, "plan_inputs.json", codec.encoded(plan))
 
 
-def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
-    """Plan mul1 measurements from source headers. No runtime owner is qualified here."""
-    from .exl3_spec import (
-        _MOE_PROJ_ALIAS, COMPAT_STRICT, EXTENDED_SUPPORTED_TOKENS, PLE_MAX_DIM, VALID_COMPAT_PROFILES, exl3_fixed_bytes,
-        exl3_stage_owners, resolve_cohort_capabilities,
+def _pqx_plan(spec, model, config, config_bytes, profile, structure, lane):
+    """Plan PQX measurements from source headers. No runtime owner is qualified here."""
+    from .pqx_spec import (
+        _MOE_PROJ_ALIAS, COMPAT_STRICT, EXTENDED_SUPPORTED_TOKENS, PLE_MAX_DIM, VALID_COMPAT_PROFILES, pqx_fixed_bytes,
+        pqx_stage_owners, resolve_cohort_capabilities,
     )
     from .source_read_plan import read_tensor_header
 
     compat_profile = spec.get("compat_profile", COMPAT_STRICT)
     must_understand = spec.get("must_understand", [] if compat_profile == COMPAT_STRICT else None)
-    require(lane.export_container == "exl3" and type(compat_profile) is str and compat_profile in VALID_COMPAT_PROFILES,
-            "unsupported EXL3 compat_profile")
-    require(compat_profile != COMPAT_STRICT or must_understand == [], "strict EXL3 requires empty must_understand")
+    require(lane.export_container == "pqx" and type(compat_profile) is str and compat_profile in VALID_COMPAT_PROFILES,
+            "unsupported PQX compat_profile")
+    require(compat_profile != COMPAT_STRICT or must_understand == [], "strict PQX requires empty must_understand")
     resolve_cohort_capabilities(compat_profile, must_understand)
     require(type(must_understand) is list and len(must_understand) == len(set(must_understand))
-            and set(must_understand) <= EXTENDED_SUPPORTED_TOKENS, "invalid or unsupported EXL3 must_understand")
+            and set(must_understand) <= EXTENDED_SUPPORTED_TOKENS, "invalid or unsupported PQX must_understand")
     allowed = {"lane", "model", "tensor_parallel", "candidate_formats", "fixed_bf16", "packed_source_layout",
                "compat_profile", "must_understand", "experts", "output_head_formats", "q_half_bits", "excluded_components",
                "partition", "table_placements", "unified_memory"}
-    require(spec.keys() <= allowed, f"unsupported EXL3 options: {sorted(spec.keys() - allowed)}")
+    require(spec.keys() <= allowed, f"unsupported PQX options: {sorted(spec.keys() - allowed)}")
     half = spec.get("q_half_bits", True)
     require(type(half) is bool, "invalid q_half_bits")
     require(isinstance(spec.get("fixed_bf16", []), list)
             and all(isinstance(p, str) for p in spec.get("fixed_bf16", [])), "invalid fixed_bf16")
     menus = spec["candidate_formats"]
-    require(isinstance(menus, dict) and "dense" in menus, "EXL3 requires a dense menu")
+    require(isinstance(menus, dict) and "dense" in menus, "PQX requires a dense menu")
     menus = _bind_head_alias(menus, output_head_aliases(profile), "lm_head")
     if "output_head_formats" in spec:
-        require("lm_head" not in menus, "duplicate EXL3 head menu")
+        require("lm_head" not in menus, "duplicate PQX head menu")
         menus["lm_head"] = spec["output_head_formats"]
-    require(menus.keys() <= {"dense", "routed_moe", "lm_head"}, "unsupported EXL3 menu")
+    require(menus.keys() <= {"dense", "routed_moe", "lm_head"}, "unsupported PQX menu")
     entries = {}
     for menu in menus.values():
         require(type(menu) is list and menu and all(type(f) is str for f in menu) and len(set(menu)) == len(menu),
-                "empty, invalid or duplicate EXL3 candidates")
+                "empty, invalid or duplicate PQX candidates")
         for fmt in menu:
-            entries[fmt] = _exl3_format_entry(fmt, compat_profile=compat_profile, must_understand=must_understand)
+            entries[fmt] = _pqx_format_entry(fmt, compat_profile=compat_profile, must_understand=must_understand)
     count = profile.pact_layer_count(config)
-    require(type(count) is int and count > 0, "EXL3 requires the decoder layer count")
+    require(type(count) is int and count > 0, "PQX requires the decoder layer count")
     prefix = profile.live_to_recipe_name(profile.body_layer_prefix() + ".")
     text = config.get("text_config", config)
-    require(isinstance(text, dict), "invalid EXL3 text_config")
+    require(isinstance(text, dict), "invalid PQX text_config")
     ties = tie_word_embeddings_flags(config)
     counts = [c[k] for c in (config, text) for k in ("num_experts", "n_routed_experts") if c.get(k) is not None]
     require(all(type(n) is int and n > 0 for n in counts) and len(set(counts)) <= 1,
-            "invalid or conflicting EXL3 expert counts")
+            "invalid or conflicting PQX expert counts")
     optional = dict(structure.optional_components or ())
     components = spec.get("excluded_components", [])
     require(type(components) is list and len(set(components)) == len(components) and set(components) <= optional.keys(),
-            "invalid EXL3 excluded_components")
+            "invalid PQX excluded_components")
     # Stage ownership and table placement are opt-in. Check their shape and prices before any source read.
-    stages, owner, head_stage = (exl3_stage_owners(spec["partition"], count, "lm_head" in menus) if "partition" in spec
+    stages, owner, head_stage = (pqx_stage_owners(spec["partition"], count, "lm_head" in menus) if "partition" in spec
                                  else ([None], None, None))
     placements, uma = spec.get("table_placements", []), {k: spec[k] for k in ("unified_memory",) if k in spec}
     require(type(placements) is list and all(isinstance(p, dict) and type(p.get("tensor")) is str and type(p.get("kind")) is str
         and p.keys() <= {"tensor", "kind", "tier", "rank", "ranks", "bits", "mode"} for p in placements)
-        and len({p["tensor"] for p in placements}) == len(placements), "invalid EXL3 table_placements")
+        and len({p["tensor"] for p in placements}) == len(placements), "invalid PQX table_placements")
 
     def fixed_bytes(base, derive):
         tables = [{**p, **derive(p)} for p in placements]
-        return exl3_fixed_bytes(dict(fixed_wire=sum(base), fixed_resident=base, tables=tables, **uma)), tables
+        return pqx_fixed_bytes(dict(fixed_wire=sum(base), fixed_resident=base, tables=tables, **uma)), tables
 
     probe = dict(raw=dict(disk_bytes=1), embedding=dict(vocab_size=1, hidden_size=1), ngram=dict(rows=1, dim=PLE_MAX_DIM))
     fixed_bytes([0] * len(stages), lambda p: probe.get(p.get("kind"), {}))
@@ -846,15 +846,15 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
     mapping = campaign_json(index_bytes)["weight_map"] if index_bytes is not None else None
     header = {}
     for shard in sorted(set(mapping.values()) if mapping is not None else {"model.safetensors"}):
-        require(Path(shard).name == shard and shard.endswith(".safetensors"), "invalid EXL3 source shard")
+        require(Path(shard).name == shard and shard.endswith(".safetensors"), "invalid PQX source shard")
         rows = read_tensor_header(model / shard)
         require(not header.keys() & rows.keys() and (mapping is None or all(mapping.get(k) == shard for k in rows)),
                 f"duplicate or misplaced tensor in {shard}")
         header.update(rows)
-    require(mapping is None or header.keys() == mapping.keys(), "incomplete EXL3 source index")
+    require(mapping is None or header.keys() == mapping.keys(), "incomplete PQX source index")
     if head:
         require(head in header and header[head]["shape"] == [text.get("vocab_size"), text.get("hidden_size")],
-                "EXL3 head differs from model dimensions")
+                "PQX head differs from model dimensions")
     cut = tuple(p for c in components for p in optional[c])
     excluded = {k for k in header if k.startswith(cut)}
     fixed = {}
@@ -884,7 +884,7 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
         stack, _, leaf = name.rpartition(".")
         if ".experts." in name:
             require(key not in fixed and (row["dtype"] in ("BF16", "F16") or desc) and "routed_moe" in menus,
-                    f"invalid EXL3 expert source or menu at {key}")
+                    f"invalid PQX expert source or menu at {key}")
             require(all(type(d) is int and d > 0 for d in (experts, inner, width)), "invalid expert dimensions")
             packed = len(shape) == 3
             if packed:
@@ -925,10 +925,10 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
                 continue
             roster = profile.linear_leaves()
             if key != head and not (key.endswith(".weight") and ("proj" in leaf.split("_") or leaf in roster)):
-                require(not (roster and len(shape) == 2), f"unrecognized EXL3 matrix {key}")
+                require(not (roster and len(shape) == 2), f"unrecognized PQX matrix {key}")
                 continue
             require((row["dtype"] in ("BF16", "F16") or desc) and len(shape) == 2 and min(shape) > 0
-                    and name not in units and source + ".bias" not in header, f"invalid EXL3 linear {key}")
+                    and name not in units and source + ".bias" not in header, f"invalid PQX linear {key}")
             unit = name
             layer = count if key == head else int(name.removeprefix(prefix).split(".", 1)[0])
             sources[name] = key
@@ -940,27 +940,27 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
             selected.add(desc.scale_key)
             bound[unit] = desc.scale_key
 
-    require(bool(stacks) == ("routed_moe" in menus) and (stacks or not layout), "unmatched EXL3 expert menu")
+    require(bool(stacks) == ("routed_moe" in menus) and (stacks or not layout), "unmatched PQX expert menu")
     if experts:
         first = structure.pact.dense_layer_end or 0
         require(sorted(s["layer"] for s in stacks.values()) == list(range(first, count)),
-                "missing or duplicate EXL3 expert stacks")
+                "missing or duplicate PQX expert stacks")
     layers = defaultdict(list)
     for (layer, module), members in sorted(groups.items()):
         is_head = sources.get(module) == head and head is not None
         require(is_head or 0 <= layer < count, f"invalid body layer {module}")
         role = "lm_head" if is_head else units[members[0]]["structure"]
         if module in stacks:
-            require(len(members) == 3 * experts, f"incomplete EXL3 stack {module}")
+            require(len(members) == 3 * experts, f"incomplete PQX stack {module}")
             members = [f"{module}.{e}.{leaves[module].get(p)}" for e in range(experts) for p in ("gate", "up", "down")]
             require(all(u in routed for u in members), f"missing expert projections at {module}")
         # An UTQ1 cell needs 16-aligned dimensions (utq1_unaligned_shard); the binder checks each TP shard.
         aligned = all(units[m]["in_features"] % 16 == 0 and units[m]["out_features"] % 16 == 0 for m in members)
         formats = tuple((f, f) for f in menus[role] if (units[members[0]]["allow_half_bits"] or entries[f]["q256"] % 256 == 0)
                         and (aligned or entries[f]["grid"] != "utq1_cubic"))
-        require(formats, f"no eligible EXL3 candidates at {module}")
+        require(formats, f"no eligible PQX candidates at {module}")
         layers[layer].append(BlockTopology(layer, module, module, tuple(members), module, module, candidate_formats=formats))
-    require(set(layers) == set(range(count + int(head is not None))), "incomplete EXL3 decoder")
+    require(set(layers) == set(range(count + int(head is not None))), "incomplete PQX decoder")
     spans = {k: b - a for k, row in header.items() for a, b in (row["data_offsets"],)}
 
     def plane(key):
@@ -977,14 +977,14 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
         lookup = t in backed and len(shape) == 2 and min(shape) > 0
         embed = (recipe(t) == recipe(profile.embedding_name() + ".weight") and shape == [text.get("vocab_size"), text.get("hidden_size")]
                  and t not in pairs and header[t]["dtype"] in ("BF16", "F16"))
-        require(dict(raw=lookup or embed, ngram=lookup, embedding=embed)[kind], f"EXL3 {kind} table {t} is not an eligible lookup table")
+        require(dict(raw=lookup or embed, ngram=lookup, embedding=embed)[kind], f"PQX {kind} table {t} is not an eligible lookup table")
         if kind == "raw":
             return dict(disk_bytes=sum(spans[k] for k in plane(t)))
         return dict(zip(("vocab_size", "hidden_size") if kind == "embedding" else ("rows", "dim"), shape))
 
     taken = selected | excluded | set(fixed)
     require(all(p["tensor"] in header.keys() - scales and not plane(p["tensor"]) & taken for p in placements),
-            "EXL3 table tensor is absent, selected, excluded, fixed or a scale")
+            "PQX table tensor is absent, selected, excluded, fixed or a scale")
     tabled = {k for p in placements for k in plane(p["tensor"])}
     sizes = {k: n for k, n in spans.items() if k not in selected and k not in excluded and k not in tabled}
     base, claims = [sum(sizes.values())], {}
@@ -994,11 +994,11 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
         for s, stage in enumerate(stages):
             for k in stage.get("fixed", []):
                 require(k in sizes and k not in scales and layer_of(k) is None and k not in claims,
-                        f"invalid EXL3 stage fixed tensor {k}")
+                        f"invalid PQX stage fixed tensor {k}")
                 claims |= dict.fromkeys(plane(k), s)
         for k, n in sizes.items():
             s = claims.get(k) if (layer := layer_of(k)) is None else owner.get(layer)
-            require(s is not None, f"unowned EXL3 fixed tensor {k}")
+            require(s is not None, f"unowned PQX fixed tensor {k}")
             base[s] += n
         for (layer, _), members in groups.items():
             for unit in members:
@@ -1007,7 +1007,7 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
     total = sum(checkpoint_parameter_counts({k: row for k, row in header.items() if k not in excluded}, config=config,
                 file_backed=backed, tied=any(ties), head_aliases=output_head_aliases(profile)).values())
     params = sum(u["in_features"] * u["out_features"] for u in units.values())
-    require(params <= total, "EXL3 units exceed checkpoint inventory")
+    require(params <= total, "PQX units exceed checkpoint inventory")
     topology = asdict(build_sequential_topology(layers.values(), lambda a, b: f"{a.module}->{b.module}",
                                                fixed_resident=fixed_resident, fixed_wire=fixed_wire))
     return dict(lane=lane.id, compat_profile=compat_profile, must_understand=list(must_understand), q_half_bits=half, gated=True,
@@ -1028,15 +1028,15 @@ def _exl3_plan(spec, model, config, config_bytes, profile, structure, lane):
 
 
 def campaign_plan_documents(spec, base):
-    exl3 = spec.get("lane") == "exl3"
-    if exl3:
-        require({"model", "tensor_parallel", "candidate_formats"} <= spec.keys(), "incomplete EXL3 Stage 0 spec")
-        require(type(spec["tensor_parallel"]) is int and spec["tensor_parallel"] == 1, "EXL3 requires tensor_parallel=1")
+    pqx = spec.get("lane") == "pqx"
+    if pqx:
+        require({"model", "tensor_parallel", "candidate_formats"} <= spec.keys(), "incomplete PQX Stage 0 spec")
+        require(type(spec["tensor_parallel"]) is int and spec["tensor_parallel"] == 1, "PQX requires tensor_parallel=1")
     from .model_profiles import detect_profile
 
-    plan_extra = {} if exl3 else wire_scale_policy(spec)
+    plan_extra = {} if pqx else wire_scale_policy(spec)
     scale_group_k = plan_extra.get("scale_group_k")
-    if not exl3 and any(k in spec for k in ("unified_memory", "platform_tier", "target_platform", "platform")):
+    if not pqx and any(k in spec for k in ("unified_memory", "platform_tier", "target_platform", "platform")):
         resolved_uma = resolve_unified_memory((spec,))
         if "unified_memory" in spec:  # Declared only: an undeclared plan keeps its earlier bytes.
             plan_extra["unified_memory"] = resolved_uma
@@ -1052,8 +1052,8 @@ def campaign_plan_documents(spec, base):
     if structure is None or not structure.pact.declared:
         raise ValueError(f"{profile.name} has no declared PACT scope")
     lane = load_lane_spec(spec["lane"])
-    if exl3:
-        return _exl3_plan(spec, model, config, config_bytes, profile, structure, lane)
+    if pqx:
+        return _pqx_plan(spec, model, config, config_bytes, profile, structure, lane)
     if lane.export_container != "tessera":
         raise ValueError(f"unsupported PACT campaign lane {lane.id}")
     placement = None

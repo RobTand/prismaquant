@@ -1,5 +1,5 @@
-"""UTQ1 rates and PACT names (``UTQ1_KA{ka}_M{mask}``). Depends only on ``exl3_rates``."""
-from .exl3_rates import HALF_MASK, ResolvedRate
+"""UTQ1 rates and PACT names (``UTQ1_KA{ka}_M{mask}``). Depends only on ``pqx_rates``."""
+from .pqx_rates import HALF_MASK, ResolvedRate
 
 FAMILY = "UTQ1"
 RATES = (1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 8)

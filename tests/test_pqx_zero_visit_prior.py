@@ -7,9 +7,9 @@ import pytest
 
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
 from prismaquant.pact_campaign_io import write
-from prismaquant.pact_campaign_prices import assemble_exl3_prices
+from prismaquant.pact_campaign_prices import assemble_pqx_prices
 from prismaquant.pact_routed_tiered_dp import DEFAULT_PRIOR_BETA
-from prismaquant.pact_v2_binder import WorkloadCaps, solve_exl3_schedule
+from prismaquant.pact_v2_binder import WorkloadCaps, solve_pqx_schedule
 
 STACK = "model.layers.0.mlp.experts"
 R2, R3, R4 = "UTQ1_KA2_M0000", "UTQ1_KA3_M0000", "UTQ1_KA4_M0000"
@@ -73,7 +73,7 @@ def test_zero_visit_expert_receives_exact_beta015_layer_median_prior(tmp_path):
         routing_mass=mass,
         unrouted_units=[f"{STACK}.3.{p}" for p in ("gate", "up", "down")],
     )))
-    assemble_exl3_prices(dict(units=units, sensitivity=[pin], **POLICY), tmp_path, tmp_path)
+    assemble_pqx_prices(dict(units=units, sensitivity=[pin], **POLICY), tmp_path, tmp_path)
     schedule = json.loads((tmp_path / "schedule.json").read_bytes())
 
     assert schedule["zero_visit_prior"]["beta"] == DEFAULT_PRIOR_BETA == 0.15
@@ -121,7 +121,7 @@ def test_mixed_menu_preserves_full_layer_mass_and_expert_count(tmp_path):
                 costs[name] = {R2: _row(0.0), R4: _row(0.0)}
 
     pin = write(tmp_path, "mixed.json", codec.encoded(dict(per_unit=costs, routing_mass=mass)))
-    assemble_exl3_prices(dict(units=units, sensitivity=[pin], **POLICY), tmp_path, tmp_path)
+    assemble_pqx_prices(dict(units=units, sensitivity=[pin], **POLICY), tmp_path, tmp_path)
     schedule = json.loads((tmp_path / "schedule.json").read_bytes())
     by_unit = {
         next(iter(menu[0]["assignment"])): {next(iter(o["assignment"].values())): float(Fraction(o["loss"])) for o in menu}
@@ -161,16 +161,16 @@ def test_unvisited_expert_does_not_collapse_to_minimum_rate_under_binding_cap(tm
                 visits[name] = 0
 
     pin = write(tmp_path, "sens.json", codec.encoded(dict(per_unit=costs, sequences_with_gradient=visits)))
-    assemble_exl3_prices(dict(units=units, sensitivity=[pin], **POLICY), tmp_path, tmp_path)
+    assemble_pqx_prices(dict(units=units, sensitivity=[pin], **POLICY), tmp_path, tmp_path)
     schedule = json.loads((tmp_path / "schedule.json").read_bytes())
 
-    all_r3 = solve_exl3_schedule(schedule, WorkloadCaps(None, None, None, None)).points[0]
+    all_r3 = solve_pqx_schedule(schedule, WorkloadCaps(None, None, None, None)).points[0]
     assert set(dict(all_r3.assignment).values()) == {R3}
 
     first_block = {next(iter(o["assignment"].values())): o["resident_bytes"][0] for o in schedule["blocks"][0]}
     block_r2, block_r3 = first_block[R2], first_block[R3]
     cap_bytes = all_r3.totals.resident_by_rank[0] - 3 * (block_r3 - block_r2)
-    chosen = dict(solve_exl3_schedule(schedule, WorkloadCaps(None, (cap_bytes,), None, None)).points[0].assignment)
+    chosen = dict(solve_pqx_schedule(schedule, WorkloadCaps(None, (cap_bytes,), None, None)).points[0].assignment)
 
     for proj in ("gate", "up", "down"):
         assert chosen[f"{STACK}.3.{proj}"] == R3
@@ -183,14 +183,14 @@ def test_unpriored_zero_prices_and_forged_provenance_fail_closed(tmp_path):
     costs = {name: {R2: _row(0.0), R3: _row(0.0)} for name in units}
     pin = write(tmp_path, "unpriored.json", codec.encoded(dict(per_unit=costs)))
     with pytest.raises(ValueError, match="unpriored zero B2"):
-        assemble_exl3_prices(dict(units=units, sensitivity=[pin], **POLICY), tmp_path, tmp_path / "out1")
+        assemble_pqx_prices(dict(units=units, sensitivity=[pin], **POLICY), tmp_path, tmp_path / "out1")
 
     (tmp_path / "all_zero_visits").mkdir()
     pin_all_zero = write(tmp_path / "all_zero_visits", "sens.json", codec.encoded(dict(
         per_unit=costs, sequences_with_gradient={name: 0 for name in units},
     )))
     with pytest.raises(ValueError, match="all routed MoE experts have zero visits"):
-        assemble_exl3_prices(dict(units=units, sensitivity=[pin_all_zero], **POLICY),
+        assemble_pqx_prices(dict(units=units, sensitivity=[pin_all_zero], **POLICY),
                              tmp_path / "all_zero_visits", tmp_path / "out2")
 
     (tmp_path / "single").mkdir()
@@ -200,7 +200,7 @@ def test_unpriored_zero_prices_and_forged_provenance_fail_closed(tmp_path):
         per_unit=single_costs, sequences_with_gradient={name: 0 for name in single_units},
     )))
     with pytest.raises(ValueError, match="single-expert cohort"):
-        assemble_exl3_prices(dict(units=single_units, sensitivity=[pin_single], **POLICY),
+        assemble_pqx_prices(dict(units=single_units, sensitivity=[pin_single], **POLICY),
                              tmp_path / "single", tmp_path / "out3")
 
     (tmp_path / "zero_active_b2").mkdir()
@@ -209,7 +209,7 @@ def test_unpriored_zero_prices_and_forged_provenance_fail_closed(tmp_path):
         per_unit=costs, sequences_with_gradient=visits_mixed,
     )))
     with pytest.raises(ValueError, match="cannot derive nonzero zero-visit prior"):
-        assemble_exl3_prices(dict(units=units, sensitivity=[pin_zero_active], **POLICY),
+        assemble_pqx_prices(dict(units=units, sensitivity=[pin_zero_active], **POLICY),
                              tmp_path / "zero_active_b2", tmp_path / "out4")
 
     (tmp_path / "contradict").mkdir()
@@ -223,7 +223,7 @@ def test_unpriored_zero_prices_and_forged_provenance_fail_closed(tmp_path):
         routing_mass={name: 1.0 for name in units},
     )))
     with pytest.raises(ValueError, match="inconsistent sequences_with_gradient"):
-        assemble_exl3_prices(dict(units=units, sensitivity=[pin_bad_mass], **POLICY),
+        assemble_pqx_prices(dict(units=units, sensitivity=[pin_bad_mass], **POLICY),
                              tmp_path / "contradict", tmp_path / "out5")
 
     # Closed provenance checks: bogus prior_source, mismatched prior_beta, and visit_count=1 + routing_mass=0 + b2=0.
@@ -257,7 +257,7 @@ def test_unpriored_zero_prices_and_forged_provenance_fail_closed(tmp_path):
         }
         pin_bad = write(sub, "sens.json", codec.encoded(dict(per_unit=bad_costs, **extra_doc)))
         with pytest.raises(ValueError, match=pattern):
-            assemble_exl3_prices(dict(units=units, sensitivity=[pin_bad], **POLICY), sub, sub / "out")
+            assemble_pqx_prices(dict(units=units, sensitivity=[pin_bad], **POLICY), sub, sub / "out")
 
 
 def test_prepriored_siblings_are_verified_single_pass_without_double_application(tmp_path):
@@ -289,7 +289,7 @@ def test_prepriored_siblings_are_verified_single_pass_without_double_application
                 costs[name] = {R2: _row(0.0), R3: _row(0.0)}
 
     pin = write(tmp_path, "mixed_pre.json", codec.encoded(dict(per_unit=costs, routing_mass=mass)))
-    assemble_exl3_prices(dict(units=units, sensitivity=[pin], **POLICY), tmp_path, tmp_path)
+    assemble_pqx_prices(dict(units=units, sensitivity=[pin], **POLICY), tmp_path, tmp_path)
     schedule = json.loads((tmp_path / "schedule.json").read_bytes())
     by_unit = {
         next(iter(menu[0]["assignment"])): {next(iter(o["assignment"].values())): float(Fraction(o["loss"])) for o in menu}

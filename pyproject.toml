@@ -51,7 +51,7 @@ dependencies = [
     "xxhash>=3.7.0",
     # torch cpp_extension.load runs the ninja executable at runtime (kernels/cuda_allocator_state.py).
     "ninja>=1.11",
-    # A pqx-1.0 release freezes its sidecar as quantization_config.json.zst (exl3_compile.compile_pqx_release).
+    # A pqx-1.0 release freezes its sidecar as quantization_config.json.zst (pqx_compile.compile_pqx_release).
     "zstandard>=0.22",
 ]
 

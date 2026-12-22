@@ -8,7 +8,7 @@ def stage1b(spec, base, output, *, device="cuda", exl3_backend=None):
     """Stage 1 with the Stage 1b fold of every stored trellis render. ``pact_campaign_probe.stage1`` refuses an
     ``encoder_capture`` spec without these folders."""
     from functools import partial
-    from .exl3_cache import Exl3Cache
+    from .pqx_cache import PqxCache
     from .pact_campaign_probe import stage1
     from .pact_campaign_wire import _hout_unit
     from .pact_stage1b import EncoderMetric, Folder
@@ -17,7 +17,7 @@ def stage1b(spec, base, output, *, device="cuda", exl3_backend=None):
 
     def folds(plan, fit, wires, token_scope):
         metric = EncoderMetric(base, spec, partial(_hout_unit, plan), fit, token_scope)
-        return {i: Folder(Exl3Cache(root), metric, sigma) for i, (root, _) in enumerate(wires)}
+        return {i: Folder(PqxCache(root), metric, sigma) for i, (root, _) in enumerate(wires)}
 
     return stage1(spec, base, output, device=device, exl3_backend=exl3_backend, folds=folds)
 

@@ -1,4 +1,4 @@
-"""Canonical EXL3 names and exact rates for 16-column tiles."""
+"""Exact PQX trellis rates for 16 x 16 tiles, and the ``EXL3_K`` names of the legacy mul1 codec."""
 import math
 from dataclasses import dataclass
 
@@ -10,7 +10,7 @@ EXTENDED_HALF_RATES = (4.5, 5.5, 6.5)
 
 def _wire_ok(condition, where):
     if not condition:
-        raise ValueError(f"invalid EXL3 {where}")
+        raise ValueError(f"invalid PQX {where}")
 
 
 @dataclass(frozen=True)

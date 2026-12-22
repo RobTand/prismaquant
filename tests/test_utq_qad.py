@@ -4,10 +4,10 @@ import torch
 from safetensors.torch import save_file
 
 from prismaquant.utq_spec import MARKER, render_utq1
-from prismaquant.exl3_qad import (Mul1ScaleAdapter, inspect_mul1_header, materialize_scales,
-                                  rewrite_mul1_scales_safetensors, scale_gradients)
+from prismaquant.pqx_qad import (TrellisScaleAdapter, inspect_trellis_header, materialize_scales,
+                                  rewrite_trellis_scales_safetensors, scale_gradients)
 from prismaquant.pact_v2_promotion import PAYLOAD_BPP_SCOPES, PQX_PAYLOAD_BPP_SCOPE
-from prismaquant.pact_v2_binder import EXL3_BYTE_SCOPE
+from prismaquant.pact_v2_binder import PQX_BYTE_SCOPE
 
 GEN = torch.Generator().manual_seed(29)
 K, N = 32, 16
@@ -39,7 +39,7 @@ def test_analytic_scale_gradients_match_fp64_finite_differences():
         e = torch.zeros(N, dtype=torch.float64)
         e[o] = h
         assert dv[o] == pytest.approx((loss(rho_u, rho_v + e) - loss(rho_u, rho_v - e)) / (2 * h), rel=1e-6, abs=1e-8)
-    adapter = Mul1ScaleAdapter(torch.nn.Linear(K, N, bias=False, dtype=torch.float64), train_input=True)
+    adapter = TrellisScaleAdapter(torch.nn.Linear(K, N, bias=False, dtype=torch.float64), train_input=True)
     adapter.weight.copy_(w)
     (adapter(x) * g).sum().backward()
     au, av = scale_gradients(x, g, w, torch.ones(K, dtype=torch.float64), torch.ones(N, dtype=torch.float64))
@@ -51,36 +51,36 @@ def test_writer_keeps_frozen_spans_signs_and_fp16_range(tmp_path):
     t = _leaf()
     src, dst = tmp_path / "in.safetensors", tmp_path / "out.safetensors"
     save_file(t, str(src))
-    leaf, = inspect_mul1_header(src).values()
+    leaf, = inspect_trellis_header(src).values()
     assert (leaf.codec, leaf.in_pad, leaf.out_pad, leaf.k_bits, leaf.scale_suffixes) == ("utq1", K, N, 4, ("su", "sv"))
     su, sv, plan = materialize_scales(t["p.su"], t["p.sv"], torch.full((K,), 1.1), torch.full((N,), 0.9))
-    receipt = rewrite_mul1_scales_safetensors(src, dst, {"p.su": su, "p.sv": sv}, balances={"p": plan},
+    receipt = rewrite_trellis_scales_safetensors(src, dst, {"p.su": su, "p.sv": sv}, balances={"p": plan},
                                               logical_shapes={"p": (K, N)}, joint=True)
-    assert set(receipt.frozen_trellis_mul1_sha256) == {"p.ext.trellis", "p.utq1"}
+    assert set(receipt.frozen_trellis_sha256) == {"p.ext.trellis", "p.utq1"}
     assert set(receipt.updated_tensors) == {"p.su", "p.sv"}
     flipped = su.clone()
     flipped[0] = -flipped[0]
     with pytest.raises(ValueError, match="sign, zero mask or normal range"):
-        rewrite_mul1_scales_safetensors(src, tmp_path / "bad.safetensors", {"p.su": flipped, "p.sv": sv},
+        rewrite_trellis_scales_safetensors(src, tmp_path / "bad.safetensors", {"p.su": flipped, "p.sv": sv},
                                         balances={"p": plan}, logical_shapes={"p": (K, N)}, joint=True)
     with pytest.raises(ValueError, match="logical size"):
-        rewrite_mul1_scales_safetensors(src, tmp_path / "pad.safetensors", {"p.su": su, "p.sv": sv},
+        rewrite_trellis_scales_safetensors(src, tmp_path / "pad.safetensors", {"p.su": su, "p.sv": sv},
                                         balances={"p": plan}, logical_shapes={"p": (K - 1, N)}, joint=True)
     bad = dict(t, **{"p.utq1": torch.tensor(MARKER + 1, dtype=torch.int32)})
     save_file(bad, str(tmp_path / "marker.safetensors"))
     with pytest.raises(ValueError, match="utq1 marker"):
-        rewrite_mul1_scales_safetensors(tmp_path / "marker.safetensors", tmp_path / "m2.safetensors",
+        rewrite_trellis_scales_safetensors(tmp_path / "marker.safetensors", tmp_path / "m2.safetensors",
                                         {"p.su": su, "p.sv": sv}, balances={"p": plan}, logical_shapes={"p": (K, N)},
                                         joint=True)
 
 
 def test_pqx_payload_scope_is_the_binder_byte_scope():
-    assert PQX_PAYLOAD_BPP_SCOPE == EXL3_BYTE_SCOPE and set(PAYLOAD_BPP_SCOPES) == {"tessera", "pqx"}
+    assert PQX_PAYLOAD_BPP_SCOPE == PQX_BYTE_SCOPE and set(PAYLOAD_BPP_SCOPES) == {"tessera", "pqx"}
 
 
 def test_default_stage4_fit_is_sv_only_and_keeps_input_scale_bits(tmp_path):
     """P1-13: su streams verbatim as a frozen span; the reloaded file holds exactly the computed sv."""
-    from prismaquant.exl3_qad import fit_output_scales, fit_selected_and_uniform_arms
+    from prismaquant.pqx_qad import fit_output_scales, fit_selected_and_uniform_arms
     from safetensors.torch import load_file
 
     t = _leaf()
@@ -89,12 +89,12 @@ def test_default_stage4_fit_is_sv_only_and_keeps_input_scale_bits(tmp_path):
     r_v = torch.full((N,), 1.125)
     receipt = fit_output_scales(src, tmp_path / "out.safetensors", {"p": r_v}, {"p": (K, N)})
     assert set(receipt.updated_tensors) == {"p.sv"} and {"p.su", "p.ext.trellis", "p.utq1"} <= set(
-        receipt.frozen_trellis_mul1_sha256)
+        receipt.frozen_trellis_sha256)
     out = load_file(str(tmp_path / "out.safetensors"))
     assert out["p.su"].numpy().tobytes() == t["p.su"].numpy().tobytes()
     assert torch.equal(out["p.sv"], (t["p.sv"].double() * 1.125).half())
     with pytest.raises(ValueError, match="undeclared update"):
-        rewrite_mul1_scales_safetensors(src, tmp_path / "x.safetensors", {"p.su": t["p.su"], "p.sv": t["p.sv"]},
+        rewrite_trellis_scales_safetensors(src, tmp_path / "x.safetensors", {"p.su": t["p.su"], "p.sv": t["p.sv"]},
                                         logical_shapes={"p": (K, N)})
     arms = {"selected": (src, tmp_path / "s.safetensors", {"p": r_v}, {"p": (K, N)}),
             "control": (src, tmp_path / "c.safetensors", {"p": torch.full((N,), 0.875)}, {"p": (K, N)})}
@@ -104,7 +104,7 @@ def test_default_stage4_fit_is_sv_only_and_keeps_input_scale_bits(tmp_path):
 
 
 def test_output_only_update_that_needs_rebalancing_is_refused_and_bf16_leaves_rewrite(tmp_path):
-    from prismaquant.exl3_qad import fit_output_scales, materialize_output_scales
+    from prismaquant.pqx_qad import fit_output_scales, materialize_output_scales
 
     near_max = torch.full((N,), 60000.0, dtype=torch.float16)
     with pytest.raises(ValueError, match="full repack and rescore"):
@@ -119,5 +119,5 @@ def test_output_only_update_that_needs_rebalancing_is_refused_and_bf16_leaves_re
 
 def test_the_adapter_freezes_the_input_scale_by_default():
     base = torch.nn.Linear(K, N, bias=False)
-    assert not Mul1ScaleAdapter(base).log_r_u.requires_grad and Mul1ScaleAdapter(base).log_r_v.requires_grad
-    assert Mul1ScaleAdapter(base, train_input=True).log_r_u.requires_grad
+    assert not TrellisScaleAdapter(base).log_r_u.requires_grad and TrellisScaleAdapter(base).log_r_v.requires_grad
+    assert TrellisScaleAdapter(base, train_input=True).log_r_u.requires_grad

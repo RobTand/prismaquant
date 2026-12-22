@@ -10,8 +10,8 @@ from prismaquant import utq_spec
 from prismaquant.activation_cache_io import write_activation_cache_entry
 from prismaquant.utq_lane import render_production as render_utq
 from prismaquant.digests import file_sha256hex
-from prismaquant.exl3_cache import Exl3Cache
-from prismaquant.exl3_pool import CacheKey
+from prismaquant.pqx_cache import PqxCache
+from prismaquant.pqx_pool import CacheKey
 from prismaquant.trace_disjointness import TraceDisjointnessError
 from prismaquant.pact_b2_rows import B2Rows
 from prismaquant.pact_campaign_io import write
@@ -41,7 +41,7 @@ def _pool(root, seed=3, cal_id=CAL_ID):
     tensors = {"ext.trellis": torch.randint(-2**15, 2**15, (K // 16, N // 16, 64), dtype=torch.int16, generator=g),
                "utq1": torch.tensor(utq_spec.MARKER, dtype=torch.int32),
                "su": (0.01 * (1 + torch.rand(K, generator=g))).half(), "sv": (1 + torch.rand(N, generator=g)).half()}
-    cache = Exl3Cache(root)
+    cache = PqxCache(root)
     cache.put_tensors(key, tensors)
     w_hat = render_utq(torch.zeros(N, K), FMT, qname="p", levers=dict(utq_tensors=tensors))
     # The source differs from the render by output and input scale errors and a small residual.
@@ -84,7 +84,7 @@ def _chain(tmp_path, *, count=64):
     """The Stage 1 order: decode with the folder, menus of rendered aliases, one scored call with rows, rows, select."""
     key, tensors, weight, w_hat, catalog = _pool(tmp_path / "pool")
     spec, fit = _capture(tmp_path / "capture", count=count)
-    folder = Folder(Exl3Cache(tmp_path / "pool"), EncoderMetric(tmp_path / "capture", spec, UNIT, fit, "all"), "full")
+    folder = Folder(PqxCache(tmp_path / "pool"), EncoderMetric(tmp_path / "capture", spec, UNIT, fit, "all"), "full")
     menu = [FMT, ALIAS]
     groups = [[f for f, _ in group] for group in render_groups(catalog, menu, "p", tmp_path / "pool")]
     assert groups == [menu]  # The fold alias decodes with its encoder wire.
@@ -105,7 +105,7 @@ def test_stage1_chain_prices_the_lower_measured_render_and_carries_its_key(tmp_p
     assert row["b2_raw"] == scores["p", FMT] and row["b2_fold"] == scores["p", ALIAS]
     assert row["b2"] == min(row["b2_raw"], row["b2_fold"]) and row["b2_fold"] < row["b2_raw"]  # The fold wins here.
     assert row["render"] == "kl_fold_full" and row["cache_key"] == record["fold"]["cache_key"]
-    assert row["wire_sha256"] == Exl3Cache(tmp_path / "pool").entry_digests(CacheKey(**row["cache_key"]))[0]
+    assert row["wire_sha256"] == PqxCache(tmp_path / "pool").entry_digests(CacheKey(**row["cache_key"]))[0]
     assert row["recoverable"]["measured"] == dict(total=row["b2_raw"], irreducible=row["b2_fold"],
                                                   recoverable=row["b2_raw"] - row["b2_fold"])
     assert row["encoder_ids_sha256"] and row["fit_ids_sha256"] and row["health"]["clip_frac"] is not None
@@ -122,7 +122,7 @@ def test_stored_fold_is_the_scaled_encoder_render_with_the_same_trellis(tmp_path
     key, tensors, weight, w_hat, folder, renders, *_ = _chain(tmp_path)
     fold_key = CacheKey(**folder.records["p", FMT]["fold"]["cache_key"])
     assert fold_key.scale_fit == "kl_kfac_full" and fold_key.path != key.path
-    _, stored, header = Exl3Cache(tmp_path / "pool").read_tensors(fold_key)
+    _, stored, header = PqxCache(tmp_path / "pool").read_tensors(fold_key)
     assert torch.equal(stored["ext.trellis"], tensors["ext.trellis"]) and torch.equal(stored["utq1"], tensors["utq1"])
     # Independent oracle: the stored scales are the encoder scales times the solve, rounded once to the stored dtype.
     from prismaquant.pact_scale_projection import project_scales
@@ -151,18 +151,18 @@ def test_encoder_metric_refuses_a_shared_row_a_missing_fisher_and_another_draw(t
 def test_a_stale_fold_entry_is_refused(tmp_path):
     key, tensors, weight, w_hat, catalog = _pool(tmp_path / "pool")
     spec, fit = _capture(tmp_path / "capture")
-    folder = Folder(Exl3Cache(tmp_path / "pool"), EncoderMetric(tmp_path / "capture", spec, UNIT, fit, "all"), "full")
+    folder = Folder(PqxCache(tmp_path / "pool"), EncoderMetric(tmp_path / "capture", spec, UNIT, fit, "all"), "full")
     first = folder("p", FMT, weight, key, tensors, w_hat)
     assert first is not None
     # Another solve (a different source) of the same cell finds the first entry at its key and must refuse it.
-    with pytest.raises(ValueError, match="holds other planes for the same EXL3 cache key"):
+    with pytest.raises(ValueError, match="holds other planes for the same PQX cache key"):
         folder("p", FMT, weight * (1 + 0.1 * torch.randn(N, 1, generator=_gen(9))), key, tensors, w_hat)
 
 
 def test_a_null_metric_writes_no_fold_and_prices_the_encoder_render(tmp_path):
     key, tensors, weight, w_hat, catalog = _pool(tmp_path / "pool")
     spec, fit = _capture(tmp_path / "capture", mixing=torch.zeros(K, K))  # Zero Gram: no curvature.
-    folder = Folder(Exl3Cache(tmp_path / "pool"), EncoderMetric(tmp_path / "capture", spec, UNIT, fit, "all"), "full")
+    folder = Folder(PqxCache(tmp_path / "pool"), EncoderMetric(tmp_path / "capture", spec, UNIT, fit, "all"), "full")
     renders, cells = scored_wires({"p": weight}, [FMT, ALIAS], tmp_path / "pool", catalog, {}, {}, fold=folder)
     assert set(renders) == {("p", FMT)} and folder.records["p", FMT]["reason"] == "null_metric"
     rows = B2Rows(S, P)
@@ -217,7 +217,7 @@ def test_a_row_collapse_verdict_decides_before_the_measured_price(tmp_path, raw,
 def test_an_entry_of_another_draw_and_a_keyless_trellis_row_are_refused(tmp_path):
     key, tensors, weight, w_hat, catalog = _pool(tmp_path / "pool", cal_id="another-draw")
     spec, fit = _capture(tmp_path / "capture")
-    folder = Folder(Exl3Cache(tmp_path / "pool"), EncoderMetric(tmp_path / "capture", spec, UNIT, fit, "all"), "full")
+    folder = Folder(PqxCache(tmp_path / "pool"), EncoderMetric(tmp_path / "capture", spec, UNIT, fit, "all"), "full")
     with pytest.raises(ValueError, match="not of the encoder draw"):
         folder("p", FMT, weight, key, tensors, w_hat)
     with pytest.raises(ValueError, match="names no pool entry"):
@@ -236,7 +236,7 @@ def test_a_fold_alias_needs_a_folder(tmp_path):
 def test_a_fold_winning_allocation_compiles_its_pinned_fold_entry(tmp_path):
     """The allocation that Stage 1b prices is the export input: the release carries the fold entry's planes."""
     from safetensors.torch import save_file
-    from prismaquant.exl3_compile import compile_pqx_checkpoint
+    from prismaquant.pqx_compile import compile_pqx_checkpoint
 
     key, tensors, weight, w_hat, folder, renders, scores, cells, _ = _chain(tmp_path)
     allocation = allocation_from_prices({"p": FMT}, {"p": cells})
@@ -246,7 +246,7 @@ def test_a_fold_winning_allocation_compiles_its_pinned_fold_entry(tmp_path):
     save_file({"p.weight": weight.bfloat16().contiguous()}, str(src / "model.safetensors"))
     (src / "config.json").write_text(json.dumps({"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3"}))
     compile_pqx_checkpoint(src, tmp_path / "pool", allocation, tmp_path / "out", private=folder.metric.digests, sidecar_compression="gzip")
-    _, stored, _ = Exl3Cache(tmp_path / "pool").read_tensors(CacheKey(**allocation["p"]["cache_key"]))
+    _, stored, _ = PqxCache(tmp_path / "pool").read_tensors(CacheKey(**allocation["p"]["cache_key"]))
     from safetensors.torch import load_file
     released = load_file(str(tmp_path / "out" / "model.safetensors"))
     assert all(torch.equal(released[f"p.{s}"], stored[s]) for s in ("ext.trellis", "su", "sv"))
@@ -258,7 +258,7 @@ def test_a_fold_winning_allocation_compiles_its_pinned_fold_entry(tmp_path):
 
 def test_every_stage1b_row_and_entry_key_is_denied_in_a_release(tmp_path):
     """A Stage 1b price row or fold entry key never reaches a published release (R1 P1-14 scope)."""
-    from prismaquant.exl3_compile import PROVENANCE_DENIED_KEYS
+    from prismaquant.pqx_compile import PROVENANCE_DENIED_KEYS
 
     *_, folder, renders, scores, cells, _ = _chain(tmp_path)
     keys = set(cells[FMT]) - {"shape", "cache_path", "cache_size", "codec"}

@@ -1,10 +1,10 @@
-"""Compile an EXL3 pool into a released checkpoint in the EXL3 safetensors superset format 1.0.
+"""Compile a PQX pool into a released checkpoint: PQX safetensors 1.0.
 
-exllamav3 1.7.4 ``compile_model`` runs with ``model_stc=True``, which skips its own dropped-tensor guard
-(compile.py:139), so every emitted tensor is checked here against the source and pool inventory. The release
-rewrites each shard with a 4096 B aligned header and tiered tensor order in one ``pq-io-rs`` ``write_concat``
-pass, rebuilds ``config.json`` and the quantization sidecar from the emitted headers, classifies the result
-strict or extended and publishes it with one rename. By default, each tensor must match its input SHA-256.
+``compile_pqx_checkpoint`` and ``compile_pqx_release`` write a ``pqx-1.0`` release of UTQ1, native FP8 and BF16 leaves.
+``compile_checkpoint`` writes a legacy mul1 release with exllamav3 1.7.4 ``compile_model``. Its ``model_stc=True`` mode has
+no dropped-tensor guard, so each emitted tensor is checked here against the source and pool inventory. Each shard has a
+4096 B aligned header and tiered tensor order from one ``pq-io-rs`` ``write_concat`` pass. The emitted headers give
+``config.json`` and the sidecar. One rename publishes the release after each tensor matches its input SHA-256.
 """
 import copy
 from dataclasses import dataclass
@@ -19,12 +19,12 @@ import threading
 
 from . import io_rs
 from .digests import DIRECT_ASCII_INDENT2_STRICT as doc_codec, DIRECT_ASCII_STRICT as codec, bytes_sha256hex, is_sha256hex
-from .exl3_pool import CacheKey, Exl3Reader, hash_safetensors_fd, require_exl3_version
-from .exl3_spec import (ALIGN_4K, ALIGN_128, CODEBOOK, COMPAT_EXTENDED, COMPAT_STRICT, DEFAULT_EXL3_ROTATION,
+from .pqx_pool import CacheKey, PqxReader, hash_safetensors_fd, require_exl3_version
+from .pqx_spec import (ALIGN_4K, ALIGN_128, CODEBOOK, COMPAT_EXTENDED, COMPAT_STRICT, DEFAULT_EXL3_ROTATION,
                         DEFAULT_NATIVE_ROTATION, EXTENDED_FORMAT, EXT_TRELLIS_SUFFIX, FORMAT_VERSION,
                         MAX_SAFETENSORS_HEADER_BYTES, MUL1_MARKER_BYTES, MUL1_MULTIPLIER,
-                        PAD_TO, QUANT_METHOD, SIDECAR_CONFIG_NAMES, SIDECAR_NAME_BY_COMPRESSION, TORCH_TO_WIRE_DTYPE,
-                        compact_leaf_storage, compress_exl3_sidecar, compute_hint_for, derive_required_must_understand,
+                        PAD_TO, LEGACY_QUANT_METHOD, SIDECAR_CONFIG_NAMES, SIDECAR_NAME_BY_COMPRESSION, TORCH_TO_WIRE_DTYPE,
+                        compact_leaf_storage, compress_pqx_sidecar, compute_hint_for, derive_required_must_understand,
                         is_ring_sidecar, moe_cohort_tokens, owning_leaf, require_sidecar_compression, resolve_moe_expert_role,
                         validate_compute_hint, validate_strict_exllamav3_1_7, validate_trellis_leaf_name)
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
@@ -35,7 +35,7 @@ _PACKED_EXPERT = re.compile(
     r"(.+\.experts)\.(gate_up|gate|up|down)_proj(?:_(?:scale|scale_inv|blocks|amax|outer_scale_denominator))?")
 _TORCH_DTYPE = {wire: name for name, wire in TORCH_TO_WIRE_DTYPE.items()}
 _REGENERATED = frozenset({"config.json", *SIDECAR_CONFIG_NAMES, INDEX, SUMS})
-_STRICT_SIDECAR = "strict EXL3 compile requires uncompressed tensor_storage sidecar"
+_STRICT_SIDECAR = "strict PQX compile requires uncompressed tensor_storage sidecar"
 _STRIPPED_CFG_KEYS = frozenset({"_name_or_path", "original_quantization_config", "quantization_config"})
 _PROTECTED_CONFIG_ROOT = frozenset({"text_config"})
 _PROTECTED_CONFIG_LEAF = _STRIPPED_CFG_KEYS | frozenset({
@@ -172,7 +172,7 @@ def _checked_source_keys(keys, records, where):
     return set(keys)
 
 
-def _exl3_direct_source_ok(w_rec, s_rec, o, i, *, block=None, require_block=False):
+def _pqx_direct_source_ok(w_rec, s_rec, o, i, *, block=None, require_block=False):
     shape, dtype = w_rec.get("shape"), w_rec.get("dtype")
     if not (type(o) is int and type(i) is int and o > 0 and i > 0
             and isinstance(shape, list) and all(type(d) is int and d > 0 for d in shape)):
@@ -193,7 +193,7 @@ def _exl3_direct_source_ok(w_rec, s_rec, o, i, *, block=None, require_block=Fals
     return False
 
 
-def _exl3_weight_block_size(cfg):
+def _pqx_weight_block_size(cfg):
     blocks = set()
     for scope in (cfg, cfg.get("text_config")):
         if not isinstance(scope, dict):
@@ -250,7 +250,7 @@ def build_physical_owner_map(plan, src_headers, *, excluded_keys=None, replaced_
     linear leaf, except a declared bias, is refused.
     """
     if not isinstance(plan, dict) or not all(isinstance(plan.get(k), dict) for k in ("source_keys", "expert_units", "units")):
-        raise ValueError("invalid EXL3 plan")
+        raise ValueError("invalid PQX plan")
     sources, experts, units = plan["source_keys"], plan["expert_units"], plan["units"]
     gated, head = plan.get("gated", True), plan.get("output_head_tensor")
     scales, declared = plan.get("source_scales", {}), plan.get("excluded_source_bytes")
@@ -259,7 +259,7 @@ def build_physical_owner_map(plan, src_headers, *, excluded_keys=None, replaced_
             any(type(r) is not str or not isinstance(u, dict) for r, u in units.items()) or
             not isinstance(scales, dict) or not scales.keys() <= units.keys() or
             any(type(s) is not str for s in scales.values()) or len(set(scales.values())) != len(scales)):
-        raise ValueError("invalid EXL3 plan units, head or source_scales")
+        raise ValueError("invalid PQX plan units, head or source_scales")
     records = _model_records(src_headers)
     if not set(scales.values()) <= records.keys() or declared is not None and (not isinstance(declared, dict) or any(
             k not in records or type(n) is not int or n <= 0 or n != _source_bytes(records, (k,))
@@ -311,7 +311,7 @@ def build_physical_owner_map(plan, src_headers, *, excluded_keys=None, replaced_
             raise ValueError(f"invalid source shape for {source}")
         if "source_tensor" not in rec:
             scale = scales.get(recipe)
-            ok = _exl3_direct_source_ok(records[source], records[scale] if scale else None, o, i)
+            ok = _pqx_direct_source_ok(records[source], records[scale] if scale else None, o, i)
             if source in packed or "source_slice" in rec or not ok:
                 raise ValueError(f"invalid direct source for {recipe}")
             direct.add(source)
@@ -683,8 +683,8 @@ def _release_renames(entries, allocation, leaves, gated, expected_model, sidecar
     for leaf, (key, header, _) in entries.items():
         entry, desc = allocation[leaf], key.descriptor
         if header["suh"]["dtype"] != ("BF16" if desc.scale_dtype == "bf16" else "F16"):
-            raise ValueError(f"{leaf}: EXL3 scale dtype differs from the cache key")
-        if key.quant_format == CODEBOOK and entry.get("quant_format") == QUANT_METHOD:
+            raise ValueError(f"{leaf}: PQX scale dtype differs from the cache key")
+        if key.quant_format == CODEBOOK and entry.get("quant_format") == LEGACY_QUANT_METHOD:
             entry = dict(entry, quant_format=CODEBOOK)
         desc.check_fields(entry)
         role = resolve_moe_expert_role(leaf, leaves[leaf])
@@ -698,7 +698,7 @@ def _release_renames(entries, allocation, leaves, gated, expected_model, sidecar
     rename_map = {f"{leaf}.trellis": leaf + EXT_TRELLIS_SUFFIX for leaf, (layer, _, proj) in leaf_roles.items()
                   if (layer, proj) in mixed_cohorts and "trellis" in entries[leaf][1]}
     if rename_map and set(rename_map.values()) & ((expected_model - rename_map.keys()) | sidecar_keys):
-        raise ValueError("EXL3 .ext.trellis rename collides with an existing tensor")
+        raise ValueError("PQX .ext.trellis rename collides with an existing tensor")
     return rename_map, has_ext_leaf or bool(cohort_tokens)
 
 
@@ -711,7 +711,7 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
     "ka"?}}`` from ``pool`` over ``source_dir`` and publish ``output_dir``. Returns the compile receipt.
 
     ``backend.compile(args, pool, keys, mtp_model=, vision_model=)`` writes the raw checkpoint to
-    ``args["out_dir"]``; the default runs exllamav3. ``bits`` is ``8 * resident bytes / weights`` over the
+    ``args["out_dir"]``; the default runs exllamav3 for the legacy mul1 wire. ``bits`` is ``8 * resident bytes / weights`` over the
     allocated leaves, the head included. The untie delta is in the receipt only, never on the wire.
     """
     if type(verify_payload_hashes) is not bool:
@@ -720,7 +720,7 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
             type(k) is not str or not k or Path(k).name != k or not is_sha256hex(v) for k, v in source_sha256.items())):
         raise ValueError("invalid source_sha256")
     if type(sidecar_compression) is not str or type(compact_leaves) is not bool:
-        raise ValueError("EXL3 requires a sidecar_compression string and a compact_leaves boolean")
+        raise ValueError("PQX requires a sidecar_compression string and a compact_leaves boolean")
     extended_sidecar = sidecar_compression != "none" or compact_leaves
     if strict_only and extended_sidecar:
         raise ValueError(_STRICT_SIDECAR)
@@ -729,14 +729,14 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
     if os.path.lexists(output_dir) or output_dir.parent.is_symlink():
         raise FileExistsError(f"{output_dir} exists or has a symlinked parent")
     if codebook != CODEBOOK or out_scales not in ("auto", "always", "never") or not allocation:
-        raise ValueError("EXL3 compile takes the mul1 codebook, an out_scales mode and a non-empty allocation")
+        raise ValueError("compile_checkpoint takes the legacy mul1 codebook, an out_scales mode and a non-empty allocation")
     pool_digests = {leaf: entry["sha256"] for leaf, entry in allocation.items() if "sha256" in entry}
     if not all(is_sha256hex(v) for v in pool_digests.values()):
         raise ValueError("invalid allocation sha256")
     if not verify_payload_hashes and (source_sha256 is not None or pool_digests or ring_replacement is not None):
         raise ValueError("cannot disable verify_payload_hashes when digests are pinned")
     pins = source_sha256 or {}
-    leaves, reader, entries = dict(arch_info["expected_leaves"]), Exl3Reader(pool), {}
+    leaves, reader, entries = dict(arch_info["expected_leaves"]), PqxReader(pool), {}
     for leaf, entry in allocation.items():
         key = entry["cache_key"] if isinstance(entry["cache_key"], CacheKey) else CacheKey(**entry["cache_key"])
         if key.unit != leaf or leaf not in leaves or "in_f" not in leaves[leaf] or "out_f" not in leaves[leaf]:
@@ -745,14 +745,14 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
         if found is None:
             raise FileNotFoundError(key.path)
         entries[leaf] = key, found[1], found[0]["size"]
-    versions = {key.exl3_version for key, _, _ in entries.values()}
+    versions = {key.encoder_version for key, _, _ in entries.values()}
     if len(versions) != 1 or expected_exl3_version not in (None, *versions):
-        raise ValueError(f"EXL3 pool versions {sorted(versions)} differ from {expected_exl3_version!r}")
+        raise ValueError(f"PQX pool encoder versions {sorted(versions)} differ from {expected_exl3_version!r}")
     (version,) = versions
     src_headers, src_markers, src_starts, src_sizes = read_checkpoint_headers(source_dir)
     records = _model_records(src_headers)
     cfg = _source_config(source_dir, src_headers, pins)
-    block = _exl3_weight_block_size(cfg)
+    block = _pqx_weight_block_size(cfg)
     replaced_packed = _replaced_packed_keys(records, leaves, entries, arch_info.get("packed_source_tensors"))
     excluded_keys, excluded_assets, replaced_ring_keys = set(), set(), set()
     ledgers, expected_tensor_sha256 = {}, {}
@@ -812,7 +812,7 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
         weight, o, i = leaf + ".weight", leaves[leaf]["out_f"], leaves[leaf]["in_f"]
         if (owning_leaf(s, leaves) != leaf or s not in (leaf + ".scale", weight + "_scale_inv")
                 or not {s, weight} <= records.keys()
-                or not _exl3_direct_source_ok(records[weight], records[s], o, i, block=block, require_block=True)):
+                or not _pqx_direct_source_ok(records[weight], records[s], o, i, block=block, require_block=True)):
             raise ValueError(f"invalid paired source scale {s} for {leaf} at weight_block_size {block}")
     hidden = replaced_packed | replaced_ring_keys | excluded_keys | replaced_scales
     pool_expected_keys = {f"{leaf}.{name}" for leaf, (_, header, _) in entries.items() for name in header}
@@ -827,7 +827,7 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
             raise ValueError(f"unclaimed source tensor {key} under allocated {owner}")
     for leaf in entries:
         if leaf not in paired and (weight := leaf + ".weight") in records and weight not in replaced_packed:
-            if not _exl3_direct_source_ok(records[weight], None, leaves[leaf]["out_f"], leaves[leaf]["in_f"]):
+            if not _pqx_direct_source_ok(records[weight], None, leaves[leaf]["out_f"], leaves[leaf]["in_f"]):
                 raise ValueError(f"invalid direct source weight {weight} for {leaf}")
     if ring_leaves:
         for k in sorted(expected_model):
@@ -885,17 +885,17 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
                 raise ValueError(f"missing excluded asset file {name}")
         headers, markers, starts, _ = read_checkpoint_headers(raw)
         if any(map(is_ring_sidecar, headers)):
-            raise RuntimeError(f"EXL3 compile backend must not emit a ring sidecar ({SIDECAR}) directly")
+            raise RuntimeError(f"PQX compile backend must not emit a ring sidecar ({SIDECAR}) directly")
         got_model = {k for shard in headers.values() for k in shard["tensors"]}
         if got_model & replaced_ring_keys or got_model & sidecar_keys:
             raise RuntimeError(f"double ownership: backend emitted a tensor replaced by {SIDECAR}")
         if got_model != expected_model:
-            raise RuntimeError(f"EXL3 compile emitted a different tensor set: missing {sorted(expected_model - got_model)[:5]}, "
+            raise RuntimeError(f"PQX compile emitted a different tensor set: missing {sorted(expected_model - got_model)[:5]}, "
                                f"unexpected {sorted(got_model - expected_model)[:5]}")
         model_files = sorted(headers)
         weight_map = {k: file for file in model_files for k in headers[file]["tensors"]}
         if os.path.lexists(raw / INDEX) and json.loads(_read_regular(raw / INDEX)).get("weight_map") != weight_map:
-            raise RuntimeError("EXL3 compile index differs from the emitted shards")
+            raise RuntimeError("PQX compile index differs from the emitted shards")
         if rename_map:
             weight_map = {rename_map.get(k, k): file for k, file in weight_map.items()}
         files, shards = {}, {}
@@ -932,7 +932,7 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
             entry, spec, meta = allocation[leaf], leaves[leaf], storage[leaf]
             desc = key.descriptor
             extended = desc.quant_format == EXTENDED_FORMAT
-            meta.update(quant_format=EXTENDED_FORMAT if extended else QUANT_METHOD,
+            meta.update(quant_format=EXTENDED_FORMAT if extended else LEGACY_QUANT_METHOD,
                         bits_per_weight=_whole(key.rate), mul1_multiplier=MUL1_MULTIPLIER)
             if extended:
                 meta.update(ka=desc.ka, period16_mask=desc.period16_mask, tile_words=desc.tile_words)
@@ -945,7 +945,7 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
                 meta["compute_hint"] = validate_compute_hint(entry["compute_hint"], strict_values=True)
             elif is_extended_release:
                 meta["compute_hint"] = compute_hint_for(_whole(key.rate), leaf)
-        summary = dict(quant_method=QUANT_METHOD, version=version, format_version=FORMAT_VERSION, bits=bits,
+        summary = dict(quant_method=LEGACY_QUANT_METHOD, version=version, format_version=FORMAT_VERSION, bits=bits,
                        codebook=CODEBOOK, out_scales=out_scales,
                        shard_alignment=dict(header_align_bytes=ALIGN_4K, tensor_ordering="tiered_desc", pad_tensors=False))
         if any("rotation" in meta for meta in storage.values()):
@@ -968,20 +968,20 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
         arch = dict(arch_info, expected_leaves=leaves, index=index if emit_index else None, has_separate_lm_head=separate)
         strict = validate_strict_exllamav3_1_7(cfg, summary | {"tensor_storage": storage}, shards, markers, arch)
         if strict_only and strict:
-            raise ValueError(f"strict EXL3 compile refuses {strict}")
+            raise ValueError(f"strict PQX compile refuses {strict}")
         summary["compat_profile"] = COMPAT_EXTENDED if strict else COMPAT_STRICT
         if not strict and extended_sidecar:
             raise ValueError(_STRICT_SIDECAR)
         qcfg = summary | (compact_leaf_storage(storage) if compact_leaves else {"tensor_storage": storage})
         if validate_strict_exllamav3_1_7(cfg, qcfg, shards, markers, arch) != strict:
-            raise RuntimeError("EXL3 compat classification is not stable")
+            raise RuntimeError("PQX compat classification is not stable")
         files["config.json"] = _publish_bytes(release / "config.json", doc_codec.encoded(cfg) + b"\n")
         sidecar_name = SIDECAR_NAME_BY_COMPRESSION[sidecar_compression]
         sidecar_bytes = (codec if extended_sidecar else doc_codec).encoded(qcfg)
         if sidecar_compression == "none":
             sidecar_bytes += b"\n"
         else:
-            sidecar_bytes = compress_exl3_sidecar(sidecar_bytes, sidecar_compression)
+            sidecar_bytes = compress_pqx_sidecar(sidecar_bytes, sidecar_compression)
         files[sidecar_name] = _publish_bytes(release / sidecar_name, sidecar_bytes)
         if emit_index:
             files[INDEX] = _publish_bytes(release / INDEX, doc_codec.encoded(index) + b"\n")
@@ -1006,7 +1006,7 @@ def compile_checkpoint(source_dir, pool, allocation, output_dir, *, arch_info, s
                                         shard, files[name]["sha256"])
                 for key, digest in actual.items():
                     if expected_tensor_sha256.get(inv_rename.get(key, key)) != digest:
-                        raise ValueError(f"EXL3 payload sha256 mismatch for {key}")
+                        raise ValueError(f"PQX payload sha256 mismatch for {key}")
         _fsync_dir(release)
         if os.path.lexists(output_dir):
             raise FileExistsError(f"{output_dir} appeared during the compile")
@@ -1037,7 +1037,7 @@ class _Exllamav3Backend:
         from exllamav3.conversion import compile as upstream
 
         config = Config.from_directory(args["in_dir"])
-        config.stc = _pool_collection(config.stc, Exl3Reader(pool), keys, self.sizes, self.hidden_keys, self.pool_digests)
+        config.stc = _pool_collection(config.stc, PqxReader(pool), keys, self.sizes, self.hidden_keys, self.pool_digests)
         model = Model.from_config(config)
         # compile_checkpoint writes the config so it can describe .ext.trellis keys.
         with _QCFG_HOOK:
@@ -1101,7 +1101,7 @@ def _pool_collection(main, reader, keys, sizes=None, hidden_keys=frozenset(), po
             if _is_hidden(key):
                 if optional:
                     return 0
-                raise ValueError(f"Required tensor {key} was hidden or replaced by the EXL3 pool")
+                raise ValueError(f"Required tensor {key} was hidden or replaced by the PQX pool")
             return super().get_tensor_size(key, optional)
 
         def get_tensor_sizes(self, prefix):
@@ -1117,7 +1117,7 @@ def _pool_collection(main, reader, keys, sizes=None, hidden_keys=frozenset(), po
             if _is_hidden(key):
                 if optional:
                     return None
-                raise ValueError(f"Required tensor {key} was hidden or replaced by the EXL3 pool")
+                raise ValueError(f"Required tensor {key} was hidden or replaced by the PQX pool")
             return super().get_tensor(key, device, optional, allow_bf16, *args, **kwargs)
 
         def get_tensors(self, prefix, device=None, allow_bf16=False):
@@ -1167,10 +1167,10 @@ def scan_provenance(release, private):
     The scan reads ``config.json``, the decoded sidecar, the index, each shard ``__metadata__`` and every tensor name.
     It refuses a denied or private field name, an absolute or ``file:`` path, an IPv4 address and every value of
     ``private``, the run's own identifiers. Receipts stay in the run directory."""
-    from .exl3_spec import read_exl3_sidecar
+    from .pqx_spec import read_pqx_sidecar
 
     release = Path(release)
-    docs = {"config.json": json.loads(_read_regular(release / "config.json")), "sidecar": read_exl3_sidecar(release)}
+    docs = {"config.json": json.loads(_read_regular(release / "config.json")), "sidecar": read_pqx_sidecar(release)}
     if (release / INDEX).exists():
         docs[INDEX] = json.loads(_read_regular(release / INDEX))
     shards, _, _, _ = read_checkpoint_headers(release)
@@ -1341,7 +1341,7 @@ def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None
         files["config.json"] = _publish_bytes(release / "config.json", doc_codec.encoded(cfg) + b"\n")
         body = codec.encoded(qcfg)
         files[sidecar] = _publish_bytes(release / sidecar, body + b"\n" if sidecar_compression == "none"
-                                        else compress_exl3_sidecar(body, sidecar_compression))
+                                        else compress_pqx_sidecar(body, sidecar_compression))
         if len(names) > 1:
             index = dict(metadata=dict(total_size=sum(shards[n]["data_size"] for n in names)), weight_map=weight_map)
             files[INDEX] = _publish_bytes(release / INDEX, doc_codec.encoded(index) + b"\n")
@@ -1363,7 +1363,7 @@ def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None
 def _key_format(key):
     """The PACT format name that a pool key encodes."""
     from .utq_spec import QUANT_FORMAT, format_utq_name
-    from .exl3_spec import format_exl3_name
+    from .pqx_spec import format_exl3_name
 
     if key.quant_format == QUANT_FORMAT:
         return format_utq_name(key.rate)
@@ -1384,8 +1384,8 @@ def compile_pqx_checkpoint(source_dir, pool, allocation, output_dir, *, private,
     passes through as a plain owner, and non-weight source files are copied as assets."""
     import torch
     from safetensors import safe_open
-    from .exl3_pool import Exl3Reader
-    from .exl3_spec import NATIVE_LEAF_FORMATS
+    from .pqx_pool import PqxReader
+    from .pqx_spec import NATIVE_LEAF_FORMATS
     from .pqx_native_encode import encode_native_pqx_leaf
 
     source_dir = Path(source_dir)
@@ -1397,7 +1397,7 @@ def compile_pqx_checkpoint(source_dir, pool, allocation, output_dir, *, private,
         with safe_open(str(source_dir / owner_file[key]), framework="pt") as handle:
             return handle.get_tensor(key)
 
-    reader, leaves, consumed = Exl3Reader(pool), {}, set()
+    reader, leaves, consumed = PqxReader(pool), {}, set()
     for leaf, entry in sorted(allocation.items()):
         weight_key = f"{leaf}.weight"
         if weight_key not in owner_file:

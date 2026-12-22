@@ -9,12 +9,12 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from prismaquant import exl3_lane, exl3_spec, pact_campaign_plan as planner, source_read_plan
+from prismaquant import exl3_lane, pqx_spec, pact_campaign_plan as planner, source_read_plan
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from prismaquant.pact_campaign_io import runtime_reply, write
-from prismaquant.pact_campaign_prices import assemble_exl3_prices
+from prismaquant.pact_campaign_prices import assemble_pqx_prices
 from prismaquant.pact_v2_binder import (
-    CoverageError, WorkloadCaps, bind_exl3_problem, pqx_cohorts, solve_exl3_schedule, validate_pqx_assignment,
+    CoverageError, WorkloadCaps, bind_pqx_problem, pqx_cohorts, solve_pqx_schedule, validate_pqx_assignment,
 )
 from prismaquant.pact_v2_schedule_builder import ModelTopology
 
@@ -34,7 +34,7 @@ def checkpoint(root, *, packed=None, shards=None):
                   num_hidden_layers=1, hidden_size=256, vocab_size=64, tie_word_embeddings=False)
     shapes = {DENSE + ".weight": (64, 256), "model.embed_tokens.weight": (64, 256), "lm_head.weight": (64, 256)}
     menus = dict(dense=[K2, HALF], lm_head=[HEAD])
-    spec = dict(model=".", lane="exl3", tensor_parallel=1, candidate_formats=menus)
+    spec = dict(model=".", lane="pqx", tensor_parallel=1, candidate_formats=menus)
     if moe:
         config.update(num_experts=2, moe_intermediate_size=128)
         menus["routed_moe"] = [K2, K3]
@@ -63,9 +63,9 @@ def test_strict_plan_pricing_and_serialization(tmp_path, monkeypatch, packed):
     data = (tmp_path / "output/plan_inputs.json").read_bytes()
     plan = json.loads(data)
     raw = (tmp_path / "output/topology.json").read_bytes()
-    # The strict fixture at bcff62ef19c0. Only the absolute model path varies.
-    digest = ("88306a86f92df0432bc0a6442befc5563dc83ce1e16674ee8674127d633745fd" if packed else
-              "9425753e9346931a889a1c154acb70b63b50fe2a2fc46b0f76c319c9621dd3f7")
+    # The strict fixture at bcff62ef19c0 with the lane ID pqx. Only the absolute model path varies.
+    digest = ("5c6587dc71ebd9c6b8fdb5b33ff0d1fe05e9882fc541bc32ea87ed134e2e8441" if packed else
+              "6997a8252046d1f8fdadc59bec230be202ac312ac35361b190c0e5f40974896b")
     assert bytes_sha256hex(data.replace(codec.encoded(str(tmp_path.resolve())), b'"MODEL"')) == digest
     assert bytes_sha256hex(raw) == "b6216bae9a25e11f295361200b45d77343562fc83d39fef3e65e904ae72f9ad5"
     assert plan["topology_sha256"] == bytes_sha256hex(raw)
@@ -73,7 +73,7 @@ def test_strict_plan_pricing_and_serialization(tmp_path, monkeypatch, packed):
     assert plan["index_sha256"] is None
     topo = ModelTopology.from_json(json.loads(raw))
     assert len(topo.trace_edges()) == 2
-    assert plan["lane"] == "exl3" and plan["compat_profile"] == exl3_spec.COMPAT_STRICT
+    assert plan["lane"] == "pqx" and plan["compat_profile"] == pqx_spec.COMPAT_STRICT
     assert plan["must_understand"] == [] and plan["gated"] is True
     assert not {"runtime_modules", "engine_options"} & plan.keys()
     assert plan["format_entries"][HALF] == dict(grid="mul1", q256=640)
@@ -102,7 +102,7 @@ def test_strict_plan_pricing_and_serialization(tmp_path, monkeypatch, packed):
         validate_pqx_assignment(assignment | {n: K3 for n in assignment if n.endswith("gate_proj")},
                                  plan["units"], roles, True, 1)
     assert not exl3_lane.format_admitted_in_contexts(K2, [object()])
-    assert not planner.load_lane_spec("exl3").wired_architectures
+    assert not planner.load_lane_spec("pqx").wired_architectures
 
 
 def test_sharded_index_plan_and_refusals(tmp_path):
@@ -116,9 +116,9 @@ def test_sharded_index_plan_and_refusals(tmp_path):
     assert plan["source_keys"] == {DENSE: DENSE + ".weight", "lm_head": "lm_head.weight"}
     assert plan["quantizable_params"] == 32768 and topo["fixed_wire"] == 32768
     for change, pattern in (
-        ({DENSE + ".weight": "../escape.safetensors"}, "invalid EXL3 source shard"),
+        ({DENSE + ".weight": "../escape.safetensors"}, "invalid PQX source shard"),
         ({DENSE + ".weight": second}, "duplicate or misplaced tensor in part-1"),
-        ({"missing.weight": first}, "incomplete EXL3 source index"),
+        ({"missing.weight": first}, "incomplete PQX source index"),
     ):
         index.write_text(json.dumps(dict(weight_map=shards | change)))
         with pytest.raises(ValueError, match=pattern):
@@ -132,7 +132,7 @@ def test_sharded_index_plan_and_refusals(tmp_path):
 
 def test_fixed_and_head(tmp_path):
     spec = checkpoint(tmp_path)
-    with pytest.raises(ValueError, match="duplicate EXL3 head menu"):
+    with pytest.raises(ValueError, match="duplicate PQX head menu"):
         planner.campaign_plan_documents(spec | dict(output_head_formats=[HEAD]), tmp_path)
     plan, _ = planner.campaign_plan_documents(spec | dict(candidate_formats=dict(dense=[K2])), tmp_path)
     assert plan["output_head_tensor"] is None and plan["quantizable_params"] == 16384
@@ -160,7 +160,7 @@ def test_dsv4_integer_attention(tmp_path):
                                    architectures=["DeepseekV4ForCausalLM"], hidden_size=128)))
     tensors = {"layers.0.attn.q_proj.weight": torch.zeros(128, 128, dtype=torch.bfloat16)}
     save_file(tensors, tmp_path / "model.safetensors")
-    spec = dict(model=".", lane="exl3", tensor_parallel=1, candidate_formats=dict(dense=[K2, HALF]))
+    spec = dict(model=".", lane="pqx", tensor_parallel=1, candidate_formats=dict(dense=[K2, HALF]))
     with pytest.raises(ValueError, match="no declared PACT scope"):
         planner.campaign_plan_documents(spec, tmp_path)
     cfg.write_text(json.dumps(dict(model_type="deepseek_v41", num_hidden_layers=1, num_nextn_predict_layers=1,
@@ -172,26 +172,26 @@ def test_dsv4_integer_attention(tmp_path):
     assert mixed["blocks"][0]["candidate_formats"] == tuple((f, f) for f in MENU[::2])
     tensors["layers.0.attn.q_proj.bias"] = torch.zeros(128, dtype=torch.bfloat16)
     save_file(tensors, tmp_path / "model.safetensors")
-    with pytest.raises(ValueError, match=r"invalid EXL3 linear layers\.0\.attn\.q_proj\.weight"):
+    with pytest.raises(ValueError, match=r"invalid PQX linear layers\.0\.attn\.q_proj\.weight"):
         planner.campaign_plan_documents(spec, tmp_path)
 
 
 @pytest.mark.parametrize("options,pattern", [
-    (dict(compat_profile="extended-1.0"), "unsupported EXL3 compat_profile"),
-    (dict(compat_profile="invalid"), "unsupported EXL3 compat_profile"),
-    *((dict(must_understand=value), "strict EXL3 requires empty must_understand")
+    (dict(compat_profile="extended-1.0"), "unsupported PQX compat_profile"),
+    (dict(compat_profile="invalid"), "unsupported PQX compat_profile"),
+    *((dict(must_understand=value), "strict PQX requires empty must_understand")
       for value in (["unknown"], ["split_gate_up_k"], ["per_expert_mixed_k"], ["extended_half_rates"], None)),
-    *((dict(tensor_parallel=tp), "EXL3 requires tensor_parallel=1") for tp in (True, 0, 2)),
-    *(({key: value}, rf"unsupported EXL3 options: \['{key}'\]") for key, value in dict(
+    *((dict(tensor_parallel=tp), "PQX requires tensor_parallel=1") for tp in (True, 0, 2)),
+    *(({key: value}, rf"unsupported PQX options: \['{key}'\]") for key, value in dict(
         serving_profile="vllm", window_source="gaussian", scale_group_k=64, ldlq_sigma=0.01,
         fixed_wire_manifest={}, embedding_format="mcw1", mtp_formats={}, mixed_specs=True, platform_tier="blackwell",
     ).items()),
     (dict(q_half_bits="false"), "invalid q_half_bits"),
-    (dict(candidate_formats=dict(dense=[K2], embedding=["mcw1"])), "unsupported EXL3 menu"),
-    (dict(candidate_formats=dict(dense=[K2, K2])), "empty, invalid or duplicate EXL3 candidates"),
-    (dict(candidate_formats=dict(dense=["MXFP4"])), "invalid EXL3 format 'MXFP4'"),
-    (dict(candidate_formats={"dense": [K2], GATE: [K3]}), "unsupported EXL3 menu"),
-    *((dict(candidate_formats=dict(dense=[f"EXL3_K{k}P5"])), rf"invalid EXL3 rate {k}\.5") for k in (4, 5, 6)),
+    (dict(candidate_formats=dict(dense=[K2], embedding=["mcw1"])), "unsupported PQX menu"),
+    (dict(candidate_formats=dict(dense=[K2, K2])), "empty, invalid or duplicate PQX candidates"),
+    (dict(candidate_formats=dict(dense=["MXFP4"])), "invalid PQX format 'MXFP4'"),
+    (dict(candidate_formats={"dense": [K2], GATE: [K3]}), "unsupported PQX menu"),
+    *((dict(candidate_formats=dict(dense=[f"EXL3_K{k}P5"])), rf"invalid PQX rate {k}\.5") for k in (4, 5, 6)),
 ])
 def test_refused_options(tmp_path, options, pattern):
     spec = checkpoint(tmp_path)
@@ -199,7 +199,7 @@ def test_refused_options(tmp_path, options, pattern):
         planner.campaign_plan_documents(spec | options, tmp_path)
 
 
-def test_exl3_unavailable_extensions(tmp_path):
+def test_pqx_unavailable_extensions(tmp_path):
     spec = checkpoint(tmp_path, packed=True)
     with pytest.raises(KeyError, match="unknown lane"):
         planner.campaign_plan_documents(spec | dict(lane="unknown_lane"), tmp_path)
@@ -207,18 +207,18 @@ def test_exl3_unavailable_extensions(tmp_path):
         planner.campaign_plan_documents(spec | dict(packed_source_layout="unknown"), tmp_path)
     with pytest.raises(ValueError, match="unbound packed source"):
         planner.campaign_plan_documents({k: v for k, v in spec.items() if k != "packed_source_layout"}, tmp_path)
-    with pytest.raises(ValueError, match="no eligible EXL3 candidates at lm_head"):
+    with pytest.raises(ValueError, match="no eligible PQX candidates at lm_head"):
         planner.campaign_plan_documents(spec | dict(q_half_bits=False, output_head_formats=[HALF],
                                                    candidate_formats=dict(dense=[K2], routed_moe=[K2])), tmp_path)
     save_file({STACK + ".gate_up_proj": torch.zeros(2, 256, 256, dtype=torch.bfloat16),
                "lm_head.weight": torch.zeros(64, 256, dtype=torch.bfloat16)}, tmp_path / "model.safetensors")
-    with pytest.raises(ValueError, match="incomplete EXL3 stack"):
+    with pytest.raises(ValueError, match="incomplete PQX stack"):
         planner.campaign_plan_documents(spec, tmp_path)
 
 
-def test_incomplete_spec_still_names_exl3_stage0():
-    with pytest.raises(ValueError, match="incomplete EXL3 Stage 0 spec"):
-        planner.campaign_plan_documents({"lane": "exl3"}, None)
+def test_incomplete_spec_still_names_pqx_stage0():
+    with pytest.raises(ValueError, match="incomplete PQX Stage 0 spec"):
+        planner.campaign_plan_documents({"lane": "pqx"}, None)
 
 
 @pytest.mark.parametrize("fmt", [EXT45, EXT55, EXT65, "EXL3_EXT_KA2_M000F", "EXL3_EXT_KA7_MAAAA", "EXL3_EXT_KA3_M0000"])
@@ -234,7 +234,7 @@ def test_extensions_checked_before_source_io(tmp_path, monkeypatch, fmt):
 
     monkeypatch.setattr(Path, "open", no_index)
     monkeypatch.setattr(source_read_plan, "read_tensor_header", lambda *_: pytest.fail("opened source shard"))
-    with pytest.raises(ValueError, match=f"strict EXL3 forbids extended format {fmt}"):
+    with pytest.raises(ValueError, match=f"strict PQX forbids extended format {fmt}"):
         planner.campaign_plan_documents(spec, tmp_path)
     spec["compat_profile"] = "extended"
     with pytest.raises(ValueError, match="must_understand"):
@@ -258,14 +258,14 @@ def test_extended_menu_prices_and_binding(tmp_path):
         scale_dtype="fp16", rotation=dict(kind="hadamard", block_size=128, sides="in_out", scale_dtype="fp16"))
     costs = {DENSE: {f: dict(b2=i) for i, f in enumerate(MENU)}}
     pin = write(tmp_path, "costs.json", codec.encoded(dict(per_unit=costs)))
-    assemble_exl3_prices(dict(plan, sensitivity=[pin]), tmp_path, tmp_path)
+    assemble_pqx_prices(dict(plan, sensitivity=[pin]), tmp_path, tmp_path)
     schedule = json.loads((tmp_path / "schedule.json").read_bytes())
     # A 256 by 128 padded matrix has 768 scale bytes and a four-byte disk marker.
     expected = dict(zip(MENU, [8960, 11008, 13056, 15104, 17152, 19200, 21248, 23296, 25344, 27392], strict=True))
     rows, = schedule["blocks"]
     assert {r["assignment"][DENSE]: (r["wire_bytes"], r["resident_bytes"]) for r in rows} == {
         f: (n + 4, [n]) for f, n in expected.items()}
-    options, = bind_exl3_problem(schedule, WorkloadCaps(None, None, None, None)).plan.blocks
+    options, = bind_pqx_problem(schedule, WorkloadCaps(None, None, None, None)).plan.blocks
     assert {dict(o.assignment)[DENSE]: (o.wire, o.resident) for o in options} == {
         f: (n + 4, (n,)) for f, n in expected.items()}
 
@@ -276,18 +276,18 @@ def test_extended_menu_prices_and_binding(tmp_path):
     assert topology["blocks"][0]["candidate_formats"] == tuple((f, f) for f in [*MENU[::2], whole])
 
 
-def test_tessera_lane_does_not_enter_exl3_plan(tmp_path, monkeypatch):
+def test_tessera_lane_does_not_enter_pqx_plan(tmp_path, monkeypatch):
     spec = checkpoint(tmp_path)
     spec.update(lane="tessera", candidate_formats=dict(dense=["TESSERA_E4M3_K1_R1024"]),
                 tensor_parallel=2, serving_profile="research")
-    monkeypatch.setattr(planner, "_exl3_plan", lambda *a, **k: pytest.fail("Tessera entered EXL3 planning"))
+    monkeypatch.setattr(planner, "_pqx_plan", lambda *a, **k: pytest.fail("Tessera entered PQX planning"))
     with pytest.raises(ValueError, match="serving profile and campaign world sizes differ"):
         planner.campaign_plan_documents(spec, tmp_path)
     planner.require_tessera_plan({}, "legacy")
     planner.require_tessera_plan({"lane": "tessera"}, "current")
 
 
-def test_tessera_only_stages_refuse_exl3_plan(tmp_path, monkeypatch):
+def test_tessera_only_stages_refuse_pqx_plan(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "tessera", None)
     monkeypatch.setitem(sys.modules, "tessera.export_serving", None)
     from prismaquant import pact_campaign_package, pact_campaign_report, pact_campaign_wire, plan_view
@@ -296,24 +296,24 @@ def test_tessera_only_stages_refuse_exl3_plan(tmp_path, monkeypatch):
     plan, topo = planner.campaign_plan_documents(checkpoint(tmp_path, packed=True), tmp_path)
     assert plan["stacks"]
     for topology in (topo, None):
-        with pytest.raises(ValueError, match=r"block_owners requires a tessera plan, got lane='exl3'"):
+        with pytest.raises(ValueError, match=r"block_owners requires a tessera plan, got lane='pqx'"):
             planner.block_owners(plan, topology)
-        with pytest.raises(ValueError, match=r"deployed requires a tessera plan, got lane='exl3'"):
+        with pytest.raises(ValueError, match=r"deployed requires a tessera plan, got lane='pqx'"):
             planner.deployed(plan, topology, {})
-    with pytest.raises(ValueError, match=r"plan_view requires a tessera plan, got lane='exl3'"):
+    with pytest.raises(ValueError, match=r"plan_view requires a tessera plan, got lane='pqx'"):
         plan_view._frames(plan, None, None, topo, {}, {})
     inputs = dict(plan_inputs=write(tmp_path, "plan_inputs.json", codec.encoded(plan)))
     priced = dict(input_directory=str(tmp_path), inputs=inputs)
-    with pytest.raises(ValueError, match=r"catalog packaging requires a tessera plan, got lane='exl3'"):
+    with pytest.raises(ValueError, match=r"catalog packaging requires a tessera plan, got lane='pqx'"):
         pact_campaign_report._catalog_source({}, tmp_path, priced)
-    with pytest.raises(ValueError, match=r"package_campaign requires a tessera plan, got lane='exl3'"):
+    with pytest.raises(ValueError, match=r"package_campaign requires a tessera plan, got lane='pqx'"):
         pact_campaign_package._arm_variants({}, tmp_path, tmp_path, {}, priced, plan, topo, expected={}, pruned={},
             fixed={}, extra_fixed=[], fixed_floor=0, residency={}, fixed_source={}, config={}, scratch=tmp_path,
             catalog={}, stored_blobs={})
-    with pytest.raises(ValueError, match=r"wire_shard requires a tessera plan, got lane='exl3'"):
+    with pytest.raises(ValueError, match=r"wire_shard requires a tessera plan, got lane='pqx'"):
         pact_campaign_wire._encode_module(plan, {}, tmp_path, tmp_path, "cpu", DENSE, [DENSE], [K2], None, None)
     request = dict(action="open", args={})
-    with pytest.raises(ValueError, match=r"runtime measurement requires a tessera plan, got lane='exl3'"):
+    with pytest.raises(ValueError, match=r"runtime measurement requires a tessera plan, got lane='pqx'"):
         pact_runtime_measure._worker_replies(None, plan, request, group=SimpleNamespace(world_size=1))
     reply = runtime_reply(dict(request, rank=0), lambda: 0)
     llm = SimpleNamespace(apply_model=lambda worker: [reply])
@@ -331,7 +331,7 @@ def test_tessera_only_stages_refuse_exl3_plan(tmp_path, monkeypatch):
     stub = SimpleNamespace(table=dict(assets={}), _serving_recipe=lambda raw: {})
     monkeypatch.setattr(catalog, "CheckpointCatalog", lambda *args: stub)
     monkeypatch.setattr(pact_campaign_report, "authenticate_catalog_recipe", lambda *args: {})
-    with pytest.raises(ValueError, match=r"checkpoint catalog verification requires a tessera plan, got lane='exl3'"):
+    with pytest.raises(ValueError, match=r"checkpoint catalog verification requires a tessera plan, got lane='pqx'"):
         catalog._verify_catalog_revisions(dict(catalog=tmp_path), {}, {}, spec, {}, None, {})
 
 
@@ -379,7 +379,7 @@ def dsv41(root, *, edit=lambda rows: None, config_edit=lambda config: None, **te
     (root / "model.safetensors").write_bytes(len(raw).to_bytes(8, "little") + raw + bytes(end))
     (root / "model.safetensors.index.json").write_text(json.dumps(dict(weight_map=dict.fromkeys(rows, "model.safetensors"))))
     (root / "config.json").write_text(json.dumps(config))
-    return dict(model=".", lane="exl3", tensor_parallel=1, excluded_components=["vision", "mtp"],
+    return dict(model=".", lane="pqx", tensor_parallel=1, excluded_components=["vision", "mtp"],
                 candidate_formats=dict(dense=[K2, HALF, K3], routed_moe=[K2, K3], lm_head=[HEAD])), header
 
 
@@ -432,9 +432,9 @@ def test_dsv41_text_plan_binds_paired_sources(tmp_path, monkeypatch):
     (dict(tie_word_embeddings=True), {}, "expected an untied head"),
     ({}, dict(tie_word_embeddings=True), "expected an untied head"),
     (dict(tie_word_embeddings="false"), {}, "tie_word_embeddings must be a boolean"),
-    (dict(num_experts=3), {}, "conflicting EXL3 expert counts"),
-    ({}, dict(num_experts=3), "conflicting EXL3 expert counts"),
-    *((dict(n_routed_experts=n), {}, "conflicting EXL3 expert counts") for n in (True, 0, "2")),
+    (dict(num_experts=3), {}, "conflicting PQX expert counts"),
+    ({}, dict(num_experts=3), "conflicting PQX expert counts"),
+    *((dict(n_routed_experts=n), {}, "conflicting PQX expert counts") for n in (True, 0, "2")),
 ])
 def test_dsv41_config_refusals(tmp_path, text, root, pattern):
     def config_edit(config):
@@ -459,12 +459,12 @@ def test_dsv41_accepts_agreeing_declarations(tmp_path):
     (lambda r: r.update({"layers.0.attn.wq_a.scale": ("F8_E8M0", (4, 2))}), "transposed scale grid"),
     (lambda r: r.update({f"{ROUTED}.0.w1.scale": ("F8_E8M0", (64, 2))}), "declared MXFP4 requires packed I8/U8"),
     (lambda r: r.update({"layers.0.engram.embed.scale": ("F8_E8M0", (1, 2))}), "transposed scale grid"),
-    (lambda r: r.update({"layers.0.attn.mystery.weight": ("BF16", (8, 128))}), r"unrecognized EXL3 matrix layers\.0\.attn\.mystery"),
-    (lambda r: r.update({"layers.0.attn.mystery": ("BF16", (8, 128))}), r"unrecognized EXL3 matrix layers\.0\.attn\.mystery"),
-    (lambda r: r.update({"layers.0.attn.wo_b.bias": ("BF16", (128,))}), r"invalid EXL3 linear layers\.0\.attn\.wo_b\.weight"),
+    (lambda r: r.update({"layers.0.attn.mystery.weight": ("BF16", (8, 128))}), r"unrecognized PQX matrix layers\.0\.attn\.mystery"),
+    (lambda r: r.update({"layers.0.attn.mystery": ("BF16", (8, 128))}), r"unrecognized PQX matrix layers\.0\.attn\.mystery"),
+    (lambda r: r.update({"layers.0.attn.wo_b.bias": ("BF16", (128,))}), r"invalid PQX linear layers\.0\.attn\.wo_b\.weight"),
     (lambda r: r.update({"layers.0.attn.wo_b.weight": ("F32", (128, 64))}), "orphan source scales"),
     (lambda r: r.update({"layers.0.attn.wo_b.weight": ("F32", (128, 64))}) or r.pop("layers.0.attn.wo_b.scale"),
-     r"invalid EXL3 linear layers\.0\.attn\.wo_b\.weight"),
+     r"invalid PQX linear layers\.0\.attn\.wo_b\.weight"),
     (lambda r: r.update({f"{ROUTED}.0.gate_proj.weight": r.pop(f"{ROUTED}.0.w1.weight"),
                          f"{ROUTED}.0.gate_proj.scale": r.pop(f"{ROUTED}.0.w1.scale")}), "unsupported expert layout"),
 ])
@@ -477,7 +477,7 @@ def test_dsv41_source_refusals(tmp_path, edit, pattern):
 def test_dsv41_reused_scale_and_text_scope(tmp_path, monkeypatch):
     spec, _ = dsv41(tmp_path)
     for value in (["audio"], ["vision", "vision"], "vision"):
-        with pytest.raises(ValueError, match="invalid EXL3 excluded_components"):
+        with pytest.raises(ValueError, match="invalid PQX excluded_components"):
             planner.campaign_plan_documents(dict(spec, excluded_components=value), tmp_path)
     with pytest.raises(ValueError, match=r"invalid fixed_bf16 group aligner\.w1\.weight"):
         planner.campaign_plan_documents(dict(spec, fixed_bf16=["aligner.w1.weight"]), tmp_path)
@@ -519,7 +519,7 @@ def test_dsv41_reused_scale_and_text_scope(tmp_path, monkeypatch):
     qwen.mkdir()
     spec = checkpoint(qwen)
     (qwen / "config.json").write_text(json.dumps(json.loads((qwen / "config.json").read_bytes()) | dict(text_config=[1])))
-    with pytest.raises(ValueError, match="invalid EXL3 text_config"):
+    with pytest.raises(ValueError, match="invalid PQX text_config"):
         planner.campaign_plan_documents(spec, qwen)
 
 
@@ -549,50 +549,50 @@ def test_stage_partition_prices_each_rank(tmp_path, monkeypatch):
     assert topo["fixed_wire"] == sum(base) + 16384 + 340 and topo["fixed_resident"] == (base[0] + 16384, base[1])
     costs = {u: {f: dict(b2=10 - int(f[-1])) for f in ((HEAD,) if u == "head" else (K2, K3))} for u in plan["units"]}
     pin = write(tmp_path, "costs.json", codec.encoded(dict(per_unit=costs)))
-    assemble_exl3_prices(dict(plan, sensitivity=[pin]), tmp_path, tmp_path)
+    assemble_pqx_prices(dict(plan, sensitivity=[pin]), tmp_path, tmp_path)
     schedule = json.loads((tmp_path / "schedule.json").read_bytes())
     assert not {"tables", "unified_memory"} & schedule.keys() and schedule["partition"] == STAGES
     assert schedule["fixed"]["tables"] == plan["tables"]
     assert (schedule["fixed_wire"], tuple(schedule["fixed_resident"])) == (topo["fixed_wire"], topo["fixed_resident"])
-    best = solve_exl3_schedule(schedule, WorkloadCaps(None, None, None, None)).points[0]
+    best = solve_pqx_schedule(schedule, WorkloadCaps(None, None, None, None)).points[0]
     assert set(dict(best.assignment).values()) == {K3, HEAD}
     top = best.totals.resident_by_rank
     for rank in (0, 1):
         caps = tuple(n - (r == rank) for r, n in enumerate(top))
-        point = solve_exl3_schedule(schedule, WorkloadCaps(None, caps, None, None)).points[0]
+        point = solve_pqx_schedule(schedule, WorkloadCaps(None, caps, None, None)).points[0]
         lowered = {u for u, f in dict(point.assignment).items() if f == K2}
         assert lowered and {plan["units"][u]["rank"] for u in lowered} == {rank}
         assert point.totals.resident_by_rank[1 - rank] == top[1 - rank] and point.totals.resident_by_rank[rank] < top[rank]
     floor = tuple(n - (r == 0) for r, n in enumerate(schedule["fixed_resident"]))
-    assert solve_exl3_schedule(schedule, WorkloadCaps(None, floor, None, None)).status == "infeasible"
+    assert solve_pqx_schedule(schedule, WorkloadCaps(None, floor, None, None)).status == "infeasible"
     # Each unit keeps the rank of its stage, a cohort keeps one owner, and tables and memory stay inside "fixed".
     caps, units, w1 = WorkloadCaps(None, None, None, None), plan["units"], f"{ROUTED}.0.w1"
     layer0 = {u: dict(n, rank=1) if u.startswith("layers.0.") else n for u, n in units.items()}
     with pytest.raises(ValueError, match="partition rank"):
-        assemble_exl3_prices(dict(plan, units=layer0, sensitivity=[pin]), tmp_path, tmp_path / "unwritten")
+        assemble_pqx_prices(dict(plan, units=layer0, sensitivity=[pin]), tmp_path, tmp_path / "unwritten")
     moved, bare = dict(units, **{w1: dict(units[w1], rank=1)}), {k: v for k, v in schedule.items() if k != "partition"}
     routed = {u: K3 for u in units if u.startswith(ROUTED + ".")}
-    with pytest.raises(CoverageError, match="split EXL3 stage cohort"):
+    with pytest.raises(CoverageError, match="split PQX stage cohort"):
         validate_pqx_assignment(routed, moved, pqx_cohorts(units, True)[1], True, 2)
     one_stage = dict(stages=[dict(layers=[0, 1], lm_head=True)])
-    for doc, pattern in ((dict(schedule, units=moved), "w1 partition rank"), (dict(bare, units=moved), "split EXL3 cohort"),
+    for doc, pattern in ((dict(schedule, units=moved), "w1 partition rank"), (dict(bare, units=moved), "split PQX cohort"),
                          (dict(schedule, units=layer0), "partition rank"), (dict(schedule, partition=one_stage), "degree"),
-                         *((dict(schedule, **{k: v}), "top-level EXL3") for k, v in (
+                         *((dict(schedule, **{k: v}), "top-level PQX") for k, v in (
                              ("unified_memory", True), ("tables", []), ("embedding", {}), ("ngram", {}))),
                          (dict(schedule, fixed_wire=True), "fixed bytes differ"), (dict(bare, fixed_resident=None), "differ")):
         with pytest.raises(CoverageError, match=pattern):
-            bind_exl3_problem(doc, caps)
-    digest = bind_exl3_problem(schedule, caps).plan.scope_digest
+            bind_pqx_problem(doc, caps)
+    digest = bind_pqx_problem(schedule, caps).plan.scope_digest
     for doc in (schedule["fixed"], schedule):
         doc["fixed_resident"][0] += 1
-    assert bind_exl3_problem(schedule, caps).plan.scope_digest != digest
+    assert bind_pqx_problem(schedule, caps).plan.scope_digest != digest
     schedule["fixed"]["tables"][1]["rows"] += 1
     with pytest.raises(CoverageError, match="fixed bytes"):
-        bind_exl3_problem(schedule, caps)
+        bind_pqx_problem(schedule, caps)
 
 
 @pytest.mark.parametrize("change,pattern", [
-    *((dict(partition=p), "invalid EXL3 partition") for p in (dict(stages=[]), [], dict(STAGES, extra=1))),
+    *((dict(partition=p), "invalid PQX partition") for p in (dict(stages=[]), [], dict(STAGES, extra=1))),
     (dict(partition=dict(stages=[dict(layers=[0]), dict(layers=[0], lm_head=True)])), "partition stage layer 0"),
     (dict(partition=dict(stages=[dict(layers=[True, 1], lm_head=True)])), "stage layer True"),
     (dict(partition=dict(stages=[dict(layers=[0], lm_head=True)])), "a decoder layer has no stage"),
@@ -609,7 +609,7 @@ def test_stage_partition_prices_each_rank(tmp_path, monkeypatch):
     (dict(table_placements=[dict(TABLES[0], bits=4)]), "raw table fields"),
     (dict(table_placements=[{k: v for k, v in TABLES[1].items() if k != "bits"}]), "ngram table fields"),
     (dict(table_placements=[dict(tensor="embed.weight", kind="embedding", tier="remote_rdma", mode="resident")]), "mode"),
-    *((dict(table_placements=t), "invalid EXL3 table_placements")
+    *((dict(table_placements=t), "invalid PQX table_placements")
       for t in ([TABLES[0]] * 2, [dict(TABLES[0], disk_bytes=1)], [dict(TABLES[1], streamed=False)], TABLES[0],
                 *([dict(TABLES[0], kind=k)] for k in ([], {})))),
 ])
@@ -621,12 +621,12 @@ def test_partition_and_table_refusals_before_source_reads(tmp_path, monkeypatch,
 
 
 @pytest.mark.parametrize("tensor,claims,pattern", [
-    *((t, ["norm.weight"], "EXL3 table tensor is absent") for t in
+    *((t, ["norm.weight"], "PQX table tensor is absent") for t in
       ("head.weight", "layers.0.engram.embed.scale", "mtp.0.attn.attn_sink", "missing.weight")),
-    *((TABLES[0]["tensor"], c, "invalid EXL3 stage fixed tensor") for c in (
+    *((TABLES[0]["tensor"], c, "invalid PQX stage fixed tensor") for c in (
         ["norm.weight", "norm.weight"], ["layers.1.attn_norm.weight"], ["embed.weight"], ["head.weight"],
         ["layers.0.engram.wkv.scale"], ["unknown"])),
-    (TABLES[0]["tensor"], [], "unowned EXL3 fixed tensor norm.weight"),
+    (TABLES[0]["tensor"], [], "unowned PQX fixed tensor norm.weight"),
 ])
 def test_partition_and_table_refusals_after_header_reads(tmp_path, tensor, claims, pattern):
     spec, _ = dsv41(tmp_path, num_hidden_layers=2)

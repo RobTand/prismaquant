@@ -11,11 +11,11 @@ import torch
 from safetensors.torch import save_file
 
 from prismaquant.utq_spec import validate_pqx_1_0
-from prismaquant.exl3_cache import Exl3Cache
-from prismaquant.exl3_compile import (plane_sha256, compile_pqx_checkpoint, compile_pqx_release, pqx_leaf,
+from prismaquant.pqx_cache import PqxCache
+from prismaquant.pqx_compile import (plane_sha256, compile_pqx_checkpoint, compile_pqx_release, pqx_leaf,
                                       read_checkpoint_headers, scan_provenance)
-from prismaquant.exl3_pool import CacheKey
-from prismaquant.exl3_spec import MUL1_MULTIPLIER, read_exl3_sidecar, validate_strict_exllamav3_1_7
+from prismaquant.pqx_pool import CacheKey
+from prismaquant.pqx_spec import MUL1_MULTIPLIER, read_pqx_sidecar, validate_strict_exllamav3_1_7
 
 from tests.pqx_release_fixtures import CONFIG, GEN, K, PRIVATE, Q, V, utq, pinned_leaf, release, rtq1
 
@@ -174,7 +174,7 @@ def test_source_checkpoint_compiles_a_pool_allocation_with_pinned_planes(tmp_pat
     key = CacheKey(Q, 4, "utq1_cubic", "src", "cal", "enc", 0.025, 19021, "refit_p2", "ieee_fp32",
                    quant_format="utq1", scale_fit="kl_kfac_full")
     pool = tmp_path / "pool"
-    cache = Exl3Cache(pool)
+    cache = PqxCache(pool)
     cache.put_tensors(key, leaf.tensors)
     allocation = {Q: dict(format="UTQ1_KA4_M0000", cache_key=asdict(key), size=cache.get(key)["size"],
                           sha256=cache.entry_digests(key)[0]),
@@ -188,7 +188,7 @@ def test_source_checkpoint_compiles_a_pool_allocation_with_pinned_planes(tmp_pat
         begin, end = tensors[f"{Q}.{suffix}"]["data_offsets"]
         assert raw[starts["model.safetensors"] + begin:starts["model.safetensors"] + end] == leaf.tensors[suffix].numpy().tobytes()
     assert (out / "tokenizer.json").exists() and result["summary"]["bits"] == 8 * (2 * 64 * 2 + 96 + 16 * 32 * 2) / (2 * 512)
-    cfg, sidecar = json.loads((out / "config.json").read_text()), read_exl3_sidecar(out)
+    cfg, sidecar = json.loads((out / "config.json").read_text()), read_pqx_sidecar(out)
     assert sidecar.get("leaf_overrides", {}).get(K, sidecar["leaf_defaults"]) == {"quant_format": "bf16"}
     assert validate_pqx_1_0(cfg, sidecar, shards, markers)
     native_res = compile_pqx_checkpoint(src, pool, {K: dict(format="FP8_E4M3")}, tmp_path / "native", private=PRIVATE,
@@ -208,7 +208,7 @@ def test_malformed_native_leaf_is_refused_before_publication(tmp_path):
 
 
 def test_strict_legacy_reader_refuses_a_pqx_release(tmp_path):
-    """T-WIRE-2: the strict mul1 reader refuses a pqx-1.0 release. tests/test_exl3_spec.py holds its legacy controls."""
+    """T-WIRE-2: the strict mul1 reader refuses a pqx-1.0 release. tests/test_pqx_spec.py holds its legacy controls."""
     _, cfg, sidecar, shards, markers, _ = release(tmp_path, {Q: utq(4)})
     with pytest.raises(ValueError, match="format or profile"):
         validate_strict_exllamav3_1_7(cfg, sidecar, shards, markers, dict(expected_leaves={}))
@@ -222,7 +222,7 @@ def test_the_compiler_reads_only_the_selected_owner_format_and_pinned_file(tmp_p
                K + ".weight": torch.randn(16, 32, generator=GEN).bfloat16()}, str(src / "model.safetensors"))
     (src / "config.json").write_text(json.dumps(CONFIG))
     pool = tmp_path / "pool"
-    cache = Exl3Cache(pool)
+    cache = PqxCache(pool)
     key = CacheKey(Q, 4, "utq1_cubic", "src", "cal", "enc", 0.025, 19021, "refit_p2", "ieee_fp32", quant_format="utq1")
     cache.put_tensors(key, utq(4).tensors)
     pinned = dict(format="UTQ1_KA4_M0000", cache_key=asdict(key), size=cache.get(key)["size"],

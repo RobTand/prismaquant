@@ -8,12 +8,12 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from prismaquant.exl3_cache import Exl3Cache
-from prismaquant.exl3_compile import compile_pqx_checkpoint, read_checkpoint_headers
-from prismaquant.exl3_pool import CacheKey
-from prismaquant.exl3_spec import NATIVE_LEAF_FORMATS, native_linear_bytes, read_exl3_sidecar
+from prismaquant.pqx_cache import PqxCache
+from prismaquant.pqx_compile import compile_pqx_checkpoint, read_checkpoint_headers
+from prismaquant.pqx_pool import CacheKey
+from prismaquant.pqx_spec import NATIVE_LEAF_FORMATS, native_linear_bytes, read_pqx_sidecar
 from prismaquant.pact_campaign_mixed import pqx_codec
-from prismaquant.pact_campaign_plan import _exl3_format_entry
+from prismaquant.pact_campaign_plan import _pqx_format_entry
 from prismaquant.pact_campaign_wire import native_renders
 from prismaquant.pact_v2_binder import PQX_RUNTIME, pqx_cohorts, validate_pqx_assignment
 from prismaquant.pqx_native_encode import (
@@ -122,7 +122,7 @@ def test_universal_mixed_compile_pqx_checkpoint_roundtrips_through_vllm_pqx(tmp_
     (src / "config.json").write_text(json.dumps(CONFIG))
 
     pool = tmp_path / "pool"
-    cache = Exl3Cache(pool)
+    cache = PqxCache(pool)
 
     def put_utq(leaf_name: str, k: int, n: int) -> dict:
         entry = utq(4, k=k, n=n)
@@ -173,7 +173,7 @@ def test_universal_mixed_compile_pqx_checkpoint_roundtrips_through_vllm_pqx(tmp_
     # Validate via prismaquant validator AND via pinned vllm_pqx reader
     shards, markers, _, _ = read_checkpoint_headers(out)
     cfg = json.loads((out / "config.json").read_text())
-    sidecar = read_exl3_sidecar(out)
+    sidecar = read_pqx_sidecar(out)
     validate_pqx_1_0(cfg, sidecar, shards, markers)
 
     spec = load_and_validate_checkpoint(out)
@@ -241,7 +241,7 @@ def test_binder_admits_native_and_heterogeneous_moe_experts_and_enforces_tokens(
 
 
 def test_plan_wire_and_mixed_codec_support_all_served_native_formats():
-    """Each served native PQX format works cleanly through _exl3_format_entry, pqx_codec, and native_renders."""
+    """Each served native PQX format works cleanly through _pqx_format_entry, pqx_codec, and native_renders."""
     expected_q256 = {
         "BF16": 4096,
         "FP8_E4M3": 2048,
@@ -249,7 +249,7 @@ def test_plan_wire_and_mixed_codec_support_all_served_native_formats():
     }
     assert set(NATIVE_LEAF_FORMATS) == set(expected_q256)
     for fmt, q256 in expected_q256.items():
-        assert _exl3_format_entry(fmt)["q256"] == q256
+        assert _pqx_format_entry(fmt)["q256"] == q256
     # P1-14: block FP8 keeps a distinct codec tag from channel FP8
     assert pqx_codec("FP8_E4M3") == "fp8_e4m3"
     assert pqx_codec("FP8_E4M3_BLOCK") == "fp8_e4m3_block"
@@ -362,7 +362,7 @@ def test_p1_17_utq_spec_native_rotation_and_channel_fp8_validation(tmp_path):
     )
     shards, markers, _, _ = read_checkpoint_headers(out)
     cfg = json.loads((out / "config.json").read_text())
-    sidecar = read_exl3_sidecar(out)
+    sidecar = read_pqx_sidecar(out)
 
     # Stray block_structure on channel FP8 must fail
     bad_blk = json.loads(json.dumps(sidecar))
@@ -381,12 +381,12 @@ def test_p1_17_utq_spec_native_rotation_and_channel_fp8_validation(tmp_path):
 
 def test_p1_7_bf16_canonical_cast_and_p2_render_zero_sha256(monkeypatch, tmp_path):
     """P1-7: BF16 export canonically casts FP16/FP32 weights to bfloat16; P2: render_native_pqx_weight skips SHA256."""
-    from prismaquant import exl3_compile
+    from prismaquant import pqx_compile
 
     def _boom(*_a, **_kw):
         raise AssertionError("plane_sha256 must not be called during render_native_pqx_weight")
 
-    monkeypatch.setattr(exl3_compile, "plane_sha256", _boom)
+    monkeypatch.setattr(pqx_compile, "plane_sha256", _boom)
     w_fp32 = torch.randn((64, 64), generator=torch.Generator().manual_seed(7), dtype=torch.float32) * 0.2
     for fmt in ("BF16", "FP8_E4M3", "FP8_E4M3_BLOCK"):
         r = render_native_pqx_weight(fmt, w_fp32)
@@ -408,16 +408,16 @@ def test_p1_7_bf16_canonical_cast_and_p2_render_zero_sha256(monkeypatch, tmp_pat
 
 
 def test_p1_3_cross_repo_zero_byte_moe_resident_reconciliation(tmp_path):
-    """P1-3: validate_pqx_assignment(include_moe_tables=True) and _bind_exl3 reconcile to 0 B against compiled wire + runtime_contract."""
+    """P1-3: validate_pqx_assignment(include_moe_tables=True) and _bind_pqx reconcile to 0 B against compiled wire + runtime_contract."""
     from safetensors import safe_open
     from vllm_pqx import runtime_contract as rc
     from vllm_pqx.spec import load_and_validate_checkpoint
 
     from prismaquant.pact_exact_v2 import CoverageError, price_assignment
     from prismaquant.pact_v2_binder import (
-        EXL3_BYTE_SCOPE,
+        PQX_BYTE_SCOPE,
         WorkloadCaps,
-        bind_exl3_problem,
+        bind_pqx_problem,
         pqx_moe_cohort_overhead,
         pqx_schedule_info,
     )
@@ -428,7 +428,7 @@ def test_p1_3_cross_repo_zero_byte_moe_resident_reconciliation(tmp_path):
         src = tmp_path / f"{case_name}_src"
         src.mkdir()
         pool = tmp_path / f"{case_name}_pool"
-        cache = Exl3Cache(pool)
+        cache = PqxCache(pool)
         g = torch.Generator().manual_seed(300 + E)
         weights = {}
         allocation = {}
@@ -503,7 +503,7 @@ def test_p1_3_cross_repo_zero_byte_moe_resident_reconciliation(tmp_path):
     live_c, priced_c, units_c, roles_c, asgn_c = _measure_compiled_resident("mixed_6e", fmts_6)
     assert live_c == priced_c, f"6-expert mixed MoE resident mismatch: live={live_c} priced={priced_c}"
 
-    # Verify _bind_exl3 + price_assignment matches live_c to 0 B when each expert is one block
+    # Verify _bind_pqx + price_assignment matches live_c to 0 B when each expert is one block
     blocks = []
     for e, fmt in enumerate(fmts_6):
         e_asgn = {f"model.layers.0.mlp.experts.{e}.{p}_proj": fmt for p in ("gate", "up", "down")}
@@ -520,13 +520,13 @@ def test_p1_3_cross_repo_zero_byte_moe_resident_reconciliation(tmp_path):
             operators=[],
         )])
     sched = dict(
-        lane="exl3", byte_scope=EXL3_BYTE_SCOPE, units=units_c, gated=True, blocks=blocks,
+        lane="pqx", byte_scope=PQX_BYTE_SCOPE, units=units_c, gated=True, blocks=blocks,
         fixed=dict(fixed_wire=0, fixed_resident=[0]), fixed_wire=0, fixed_resident=[0],
         compat_profile="extended", must_understand=["native_fp8_fp4"], runtime=PQX_RUNTIME,
     )
-    prob = bind_exl3_problem(sched, WorkloadCaps(None, None, None, None))
+    prob = bind_pqx_problem(sched, WorkloadCaps(None, None, None, None))
     priced_solver = price_assignment(prob.plan, tuple(sorted(asgn_c.items())))
-    assert priced_solver.resident_by_rank == (live_c,), f"_bind_exl3 mismatch: {priced_solver.resident_by_rank} vs {live_c}"
+    assert priced_solver.resident_by_rank == (live_c,), f"_bind_pqx mismatch: {priced_solver.resident_by_rank} vs {live_c}"
 
     # The promotion gate verifies the options that the binder accepts, and refuses one resident byte of difference.
     assert pqx_schedule_info(sched, verify_options=True).degree == 1
@@ -534,7 +534,7 @@ def test_p1_3_cross_repo_zero_byte_moe_resident_reconciliation(tmp_path):
     with pytest.raises(CoverageError, match="resident bytes differ"):
         pqx_schedule_info(wrong, verify_options=True)
 
-    # Verify _bind_exl3 fails closed when a mixed native/trellis layer splits one expert's roles across blocks
+    # Verify _bind_pqx fails closed when a mixed native/trellis layer splits one expert's roles across blocks
     split_blocks = [
         [dict(
             assignment={n: f}, loss=1.0,
@@ -553,4 +553,4 @@ def test_p1_3_cross_repo_zero_byte_moe_resident_reconciliation(tmp_path):
     ]
     bad_sched = dict(sched, blocks=split_blocks, must_understand=["native_fp8_fp4", "split_gate_up_k"])
     with pytest.raises(CoverageError, match="group all expert roles in one block"):
-        bind_exl3_problem(bad_sched, WorkloadCaps(None, None, None, None))
+        bind_pqx_problem(bad_sched, WorkloadCaps(None, None, None, None))

@@ -12,7 +12,7 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from prismaquant import exl3_compile as xc, exl3_pool as pool, exl3_spec as wire, pact_campaign_plan as planner
+from prismaquant import pqx_compile as xc, pqx_pool as pool, pqx_spec as wire, pact_campaign_plan as planner
 from prismaquant.digests import bytes_sha256hex
 
 MODEL, CONFIG, ASSET = "model.safetensors", "config.json", "tokens.json"
@@ -48,8 +48,8 @@ def plan_for(root, cfg, menus, *, packed=False, half=True, components=None):
     spec = dict(candidate_formats=menus, q_half_bits=half) | ({"excluded_components": sorted(components)} if components else {})
     if packed:
         spec["packed_source_layout"] = "out_first_chunked"
-    return planner._exl3_plan(spec, root, cfg, json.dumps(cfg).encode(), profile, structure,
-                              Namespace(id="exl3", export_container="exl3"))[0]
+    return planner._pqx_plan(spec, root, cfg, json.dumps(cfg).encode(), profile, structure,
+                              Namespace(id="pqx", export_container="pqx"))[0]
 
 
 @pytest.mark.parametrize("menu", ["dense", "routed_moe", "lm_head"])
@@ -57,7 +57,7 @@ def plan_for(root, cfg, menus, *, packed=False, half=True, components=None):
 @pytest.mark.parametrize("fmt", ["EXL3_EXT_KA4_MAAAA", "EXL3_EXT_KA5_MAAAA", "EXL3_EXT_KA6_MAAAA",
                                  "EXL3_EXT_KA2_M000F", "EXL3_EXT_KA3_M0000"])
 def test_strict_menus_reject_extended_before_header_read(tmp_path, menu, half, fmt):
-    with pytest.raises(ValueError, match=f"strict EXL3 forbids extended format {fmt}"):
+    with pytest.raises(ValueError, match=f"strict PQX forbids extended format {fmt}"):
         plan_for(tmp_path, {}, {"dense": STRICT, menu: [fmt]}, half=half)
 
 
@@ -229,7 +229,7 @@ def test_text_selection_and_receipt(auxiliary):
     cfg = json.loads((out / CONFIG).read_bytes())
     assert "aux_config" not in cfg and cfg["text_config"] == {"width": 128}
     assert (out / ASSET).read_bytes() == b"{}" and not (out / "aux.json").exists()
-    assert set(wire.read_exl3_sidecar(out)["tensor_storage"]) == {LINEAR, EMBED, "aux2.weight"}
+    assert set(wire.read_pqx_sidecar(out)["tensor_storage"]) == {LINEAR, EMBED, "aux2.weight"}
 
 
 @pytest.mark.parametrize("selection,match", [
@@ -363,7 +363,7 @@ def test_verified_ring_sidecar_release(ring, local):
     arch = deepcopy(case["arch_info"])
     del arch["expected_leaves"][TABLE]
     cfg = json.loads((out / CONFIG).read_bytes())
-    assert wire.validate_strict_exllamav3_1_7(cfg, wire.read_exl3_sidecar(out), headers, markers, dict(arch, index=index)) == []
+    assert wire.validate_strict_exllamav3_1_7(cfg, wire.read_pqx_sidecar(out), headers, markers, dict(arch, index=index)) == []
 
 
 @pytest.mark.parametrize("change,match", [
@@ -452,8 +452,8 @@ def test_reader_pins_and_payload_corruption(tmp_path):
     path = case["pool"] / key.path
     size = path.stat().st_size
     sha = bytes_sha256hex(path.read_bytes())
-    reader = pool.Exl3Reader([tmp_path / "absent", case["pool"]])
-    assert pool.Exl3Reader([]).entry_digests(key) is None
+    reader = pool.PqxReader([tmp_path / "absent", case["pool"]])
+    assert pool.PqxReader([]).entry_digests(key) is None
     pin = dict(path=key.path, size=size)
     assert reader.get(key, sha256=sha) == pin
     found, header = reader.tensor_header(key, size=size, sha256=sha)
@@ -468,7 +468,7 @@ def test_reader_pins_and_payload_corruption(tmp_path):
     flip_last_byte(path)
     assert reader.get(key) == pin
     for read in (reader.get, reader.tensor_header, reader.locate_header, reader.read_tensors, reader.entry_digests):
-        with pytest.raises(ValueError, match="invalid EXL3 sha256"):
+        with pytest.raises(ValueError, match="invalid PQX sha256"):
             read(key, sha256="x" * 64)
         with pytest.raises(ValueError, match="sha256 mismatch"):
             read(key, sha256=sha)
@@ -480,7 +480,7 @@ def test_changed_backend_bytes_never_publish(tmp_path, key):
     rates = {STACK + ".0.down_proj": 2, STACK + ".1.down_proj": 3} if mixed else None
     case = base_case(tmp_path, rates=rates)
     if key.endswith(".mul1"):
-        refuses(case, "mul1", wire.MalformedExl3CheckpointError, backend=Writer(flip=key))
+        refuses(case, "mul1", wire.MalformedPqxCheckpointError, backend=Writer(flip=key))
     else:
         emitted = key.replace(".trellis", ".ext.trellis") if mixed else key
         refuses(case, "payload sha256 mismatch for " + emitted, backend=Writer(flip=key))
@@ -552,7 +552,7 @@ def test_compressor_object_api(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "compression", None)
     monkeypatch.setitem(sys.modules, "zstandard", Namespace(ZstdCompressor=Compressor))
-    assert wire.compress_exl3_sidecar(b"data", "zstd") == b"framedata"
+    assert wire.compress_pqx_sidecar(b"data", "zstd") == b"framedata"
 
 
 def _nested_cfg():
@@ -768,7 +768,7 @@ def test_paired_scales_and_planned_exclusions_release(tmp_path):
     case = inputs(root, arch, {F8: 2, MX: 2})
     for selection in (None, text(prefixes=["net.mtp."]), text(keys=SIDE_KEYS[1:])):
         refuses(case, "exactly the plan", component_selection=selection)
-    refuses(case, "strict EXL3 compile refuses", component_selection=SIDE_TEXT, strict_only=True)
+    refuses(case, "strict PQX compile refuses", component_selection=SIDE_TEXT, strict_only=True)
     receipt = xc.compile_checkpoint(**case, component_selection=SIDE_TEXT)
     assert receipt["compat_profile"] == wire.COMPAT_EXTENDED and receipt["strict_violations"] == [FIX + ".weight: F8_E4M3"]
     assert receipt["paired_source_scales"] == dict(count=2, bytes=32 + 512)
@@ -888,7 +888,7 @@ def tables(tmp_path):
 def test_dual_ring_tables_release(tables):
     case, specs = tables
     out, names = case["output_dir"], [s["sidecar"] for s in specs]
-    refuses(case, "strict EXL3 compile refuses", ring_replacement=specs, strict_only=True)
+    refuses(case, "strict PQX compile refuses", ring_replacement=specs, strict_only=True)
     refuses(case, "double ownership", RuntimeError, ring_replacement=specs, backend=Writer(leak=E14 + ".scale"))
     refuses(case, "no ring_replacement", backend=object(), ring_replacement=specs[:1])
     refuses(case, "double ownership", backend=object())
@@ -906,7 +906,7 @@ def test_dual_ring_tables_release(tables):
     dropped = {k for s in specs for k in s["replaced_keys"]}
     leaves = {k: v for k, v in case["arch_info"]["expected_leaves"].items() if k not in dropped}
     arch = dict(case["arch_info"], expected_leaves=leaves, index=index)
-    violations = wire.validate_strict_exllamav3_1_7(json.loads((out / CONFIG).read_bytes()), wire.read_exl3_sidecar(out),
+    violations = wire.validate_strict_exllamav3_1_7(json.loads((out / CONFIG).read_bytes()), wire.read_pqx_sidecar(out),
                                                     headers, markers, arch)
     assert sorted(violations) == sorted(receipt["strict_violations"]) == sorted(
         f"{s['leaf']}: mul1_ring table in {s['sidecar']}" for s in specs)
@@ -949,9 +949,9 @@ def test_ring_ownership_and_exclusive_sidecar_enforcement(ring, tmp_path):
     refuses(case | dict(source_dir=split_src, output_dir=tmp_path / "split_out", arch_info=arch),
             "exclusive ring leaf", backend=object())
     headers, markers, _, _ = xc.read_checkpoint_headers(split_src)
-    out_cfg, out_qcfg, out_idx = (json.loads((out / CONFIG).read_bytes()), wire.read_exl3_sidecar(out),
+    out_cfg, out_qcfg, out_idx = (json.loads((out / CONFIG).read_bytes()), wire.read_pqx_sidecar(out),
                                   json.loads((out / xc.INDEX).read_bytes()))
-    with pytest.raises(wire.MalformedExl3CheckpointError, match="sidecar"):
+    with pytest.raises(wire.MalformedPqxCheckpointError, match="sidecar"):
         wire.validate_strict_exllamav3_1_7(out_cfg, out_qcfg, headers, markers, dict(arch, index=out_idx))
     shared, meta2 = "ngram_embedding-shared.safetensors", dict(
         format="exl3_ngram_trellis", version="1", codebook="mul1", K="2", rows="4", row_dim="16", shard_rows="4", source="")
@@ -965,7 +965,7 @@ def test_ring_ownership_and_exclusive_sidecar_enforcement(ring, tmp_path):
     h2, m2, _, _ = xc.read_checkpoint_headers(c2["source_dir"])
     storage = {k: out_qcfg["tensor_storage"][k] for k in (LINEAR, EMBED)} | {
         leaf: dict(stored_tensors={leaf + ".shard_0.trellis": dict(shape=[4, 3], n_bytes=24, dtype="I16")}) for leaf in (E1, E14)}
-    with pytest.raises(wire.MalformedExl3CheckpointError, match="sidecar"):
+    with pytest.raises(wire.MalformedPqxCheckpointError, match="sidecar"):
         wire.validate_strict_exllamav3_1_7(out_cfg, out_qcfg | dict(tensor_storage=storage), h2, m2,
                                            dict(c2["arch_info"], index=out_idx))
 

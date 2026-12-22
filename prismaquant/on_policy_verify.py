@@ -30,7 +30,7 @@ COMPLETION_METRICS = frozenset(("eval_mask_scope", "completion_tokens_per_sample
 UNREAD = object()
 #: ``packed`` concatenates sequences across rows; ``unpacked`` holds one coherent sequence per row (no padding).
 PACKING_MODES = ("packed", "unpacked")
-#: Coherent unpacked calibration (exl3-vs-tessera part 4): 4K rows, at most one BOS each, 512K tokens or more.
+#: Coherent unpacked calibration: 4K rows, at most one BOS each, 512K tokens or more.
 UNPACKED_4K_MIN_SEQ_LEN = 4096
 UNPACKED_4K_MIN_TOKENS = 524_288
 UNPACKED_4K_TOKEN_FLOORS = {

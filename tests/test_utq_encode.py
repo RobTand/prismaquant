@@ -11,9 +11,9 @@ import pytest
 import torch
 
 from prismaquant import utq_encode_fast as utq_encode, utq_spec
-from prismaquant.exl3_cache import Exl3Cache
-from prismaquant.exl3_pool import CacheKey
-from prismaquant.pact_campaign_wire import exl3_wires, scored_wires
+from prismaquant.pqx_cache import PqxCache
+from prismaquant.pqx_pool import CacheKey
+from prismaquant.pact_campaign_wire import pqx_wires, scored_wires
 from prismaquant.pact_campaign_workspace import stage1_space
 from prismaquant.tensor_digests import token_ids_int32_sha256
 from prismaquant.trace_disjointness import TraceDisjointnessError
@@ -284,7 +284,7 @@ def test_encoder_rows_are_disjoint_and_one_pool_identity_spans_every_rate():
     _, pool = _pool(1, units, (1, 1.5, 4.5, 6.5))
     assert sorted(pool) == sorted((u, utq_spec.format_utq_name(r)) for u in units for r in (1, 1.5, 4.5, 6.5))
     recipe = lambda k: k.out_scales_mode.rpartition("_")[0]  # The last part is the digest of the unit's statistics.
-    identity = {(k.source_id, k.cal_id, k.exl3_version, k.sigma_reg, k.seed, recipe(k), k.precision,
+    identity = {(k.source_id, k.cal_id, k.encoder_version, k.sigma_reg, k.seed, recipe(k), k.precision,
                  k.codebook, k.quant_format, k.scale_fit) for k, _ in pool.values()}
     cal_id = token_ids_int32_sha256([torch.tensor([[1, 2, 3], [4, 5, 6]])])  # The encoder draw, by its token rows.
     assert identity == {("src", cal_id, "pqx_ext-encode-v1", 0.1, 0, "als2_b0.75_fisher_floor0.01", "ieee_fp32", "utq1_cubic",
@@ -314,17 +314,17 @@ def test_pool_key_names_the_gram_and_fisher_of_the_unit(tmp_path):
     others = [encode(gram, fisher.flip(0)), encode(gram * 1.5, fisher), encode(gram, fisher, count=193), encode(gram, None)]
     assert len({key, *(k for k, _ in others)}) == 5 and {k.cal_id for k, _ in others} == {key.cal_id}
     assert "_p1_" in others[-1][0].out_scales_mode and "_fisher_floor0.01_" in key.out_scales_mode
-    cache = Exl3Cache(tmp_path)
+    cache = PqxCache(tmp_path)
     cache.put_tensors(key, encoded.tensors)
     for other, planes in others:
-        with pytest.raises(ValueError, match="different EXL3 cache entry"):
+        with pytest.raises(ValueError, match="different PQX cache entry"):
             cache.put_tensors(other, planes.tensors)
 
 
 def test_stage1_reads_renders_and_judges_an_utq1_pool_entry(tmp_path):
     weights, pool = _pool(5, {"a": (32, 48)}, (4,))
     (key, encoded), = pool.values()
-    cache = Exl3Cache(tmp_path)
+    cache = PqxCache(tmp_path)
     cache.put_tensors(key, encoded.tensors)
     pin = cache.get(key)
     fmt = utq_spec.format_utq_name(4)
@@ -340,7 +340,7 @@ def test_stage1_reads_renders_and_judges_an_utq1_pool_entry(tmp_path):
     guard = cells["a"][fmt]["guard"]
     assert encoded.guard.escape and guard["reasons"] == list(encoded.guard.reasons)
     assert guard["rel_frob"] == pytest.approx(encoded.guard.rel_frob, rel=1e-12)
-    assert exl3_wires({"a": weights["a"]}, [fmt], tmp_path, catalog, header_only=True) == ({}, cells)
+    assert pqx_wires({"a": weights["a"]}, [fmt], tmp_path, catalog, header_only=True) == ({}, cells)
     clean = scored_wires({"a": renders["a", fmt] * 1.01}, [fmt], tmp_path, catalog, {}, {})[1]["a"][fmt]["guard"]
     assert clean["reasons"] == [] and clean["rel_frob"] == pytest.approx(0.01 / 1.01, rel=1e-3)
     wrong = {fmt: {"a": dict(catalog[fmt]["a"], cache_key=asdict(replace(key, rate=4.5)))}}

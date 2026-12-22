@@ -11,14 +11,14 @@ sys.modules["tessera"] = None  # any Tessera import fails
 import torch
 from dataclasses import asdict
 from prismaquant import utq_spec, pact_campaign_hessian, pact_campaign_probe  # noqa: F401  import without Tessera
-from prismaquant.exl3_cache import Exl3Cache
-from prismaquant.exl3_pool import CacheKey
-from prismaquant.pact_campaign_plan import _exl3_format_entry, format_entry
+from prismaquant.pqx_cache import PqxCache
+from prismaquant.pqx_pool import CacheKey
+from prismaquant.pact_campaign_plan import _pqx_format_entry, format_entry
 from prismaquant.pact_campaign_probe import measure_b2, stage1_quantizers
 from prismaquant.pact_campaign_wire import render_groups, scored_wires
 
 menu = ["UTQ1_KA4_M0000", "BF16", "FP8_E4M3", "FP8_E4M3_BLOCK"]
-assert [_exl3_format_entry(f)["q256"] for f in menu] == [1024, 4096, 2048, 2048]  # The PQX plan's entries.
+assert [_pqx_format_entry(f)["q256"] for f in menu] == [1024, 4096, 2048, 2048]  # The PQX plan's entries.
 for native in menu[1:]:  # Outside the PQX plan a native name is no trellis or Tessera format.
     try:
         format_entry(native)
@@ -32,7 +32,7 @@ tensors = {"ext.trellis": torch.randint(-2**15, 2**15, (4, 2, 64), dtype=torch.i
            "utq1": torch.tensor(utq_spec.MARKER, dtype=torch.int32),
            "su": torch.full((64,), 0.01, dtype=torch.float16), "sv": torch.ones(32, dtype=torch.float16)}
 root = sys.argv[1]
-cache = Exl3Cache(root)
+cache = PqxCache(root)
 cache.put_tensors(key, tensors)
 catalog = {"UTQ1_KA4_M0000": {"p": dict(cache_key=asdict(key), file=key.path, size=cache.get(key)["size"])}}
 assert [g[0][0] for g in render_groups(catalog, menu, "p", root)] == menu
@@ -68,8 +68,8 @@ def test_a_mixed_menu_passes_the_stage1_roster_catalog_and_reservation(tmp_path)
     import torch
     from prismaquant import utq_spec
     from prismaquant.digests import DIRECT_ASCII_STRICT as codec
-    from prismaquant.exl3_cache import Exl3Cache
-    from prismaquant.exl3_pool import CacheKey
+    from prismaquant.pqx_cache import PqxCache
+    from prismaquant.pqx_pool import CacheKey
     from prismaquant.pact_campaign_io import write
     from prismaquant.pact_campaign_probe import stage1_wires
     from prismaquant.pact_campaign_wire import render_groups
@@ -81,10 +81,10 @@ def test_a_mixed_menu_passes_the_stage1_roster_catalog_and_reservation(tmp_path)
     tensors = {"ext.trellis": torch.zeros(4, 2, 64, dtype=torch.int16),
                "utq1": torch.tensor(utq_spec.MARKER, dtype=torch.int32),
                "su": torch.full((64,), 0.01, dtype=torch.float16), "sv": torch.ones(32, dtype=torch.float16)}
-    cache = Exl3Cache(tmp_path / "pool")
+    cache = PqxCache(tmp_path / "pool")
     cache.put_tensors(key, tensors)
     record = dict(cache_key=asdict(key), file=key.path, size=cache.get(key)["size"])
-    plan = dict(lane="exl3", stacks={})
+    plan = dict(lane="pqx", stacks={})
 
     def roster(catalog, name):
         shard = write(tmp_path, f"{name}.json", codec.encoded(dict(inputs={}, catalog=catalog, pools=["pool"])))

@@ -4,9 +4,9 @@ import json
 import torch
 
 from prismaquant.utq_spec import MARKER, leaf_descriptor
-from prismaquant.exl3_compile import PqxLeaf, compile_pqx_release, plane_sha256, pqx_leaf, read_checkpoint_headers
-from prismaquant.exl3_pool import CacheKey
-from prismaquant.exl3_spec import MUL1_MULTIPLIER, read_exl3_sidecar
+from prismaquant.pqx_compile import PqxLeaf, compile_pqx_release, plane_sha256, pqx_leaf, read_checkpoint_headers
+from prismaquant.pqx_pool import CacheKey
+from prismaquant.pqx_spec import MUL1_MULTIPLIER, read_pqx_sidecar
 
 GEN = torch.Generator().manual_seed(17)
 Q, K, V = (f"model.layers.0.self_attn.{p}_proj" for p in "qkv")
@@ -44,4 +44,4 @@ def release(tmp_path, leaves, **kwargs):
                         **dict(dict(sidecar_compression="gzip"), **kwargs))
     cfg = json.loads((out / "config.json").read_text())
     shards, markers, starts, _ = read_checkpoint_headers(out)
-    return out, cfg, read_exl3_sidecar(out), shards, markers, starts
+    return out, cfg, read_pqx_sidecar(out), shards, markers, starts

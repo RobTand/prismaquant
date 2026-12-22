@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from .digests import DIRECT_ASCII_STRICT as codec
 from .layer_major import LayerMajor, auxiliary_bytes, call_batch, decoder_output
-from .pact_campaign_wire import STAGE1_TILE_ELEMENTS, exl3_wires, native_cell, pqx_format, rank_local_activation, trellis_lane
+from .pact_campaign_wire import STAGE1_TILE_ELEMENTS, pqx_wires, native_cell, pqx_format, rank_local_activation, trellis_lane
 from .pact_b2_rows import ordered_sum, scale_rows
 from .fold_alias import base_format, fold_alias, is_fold
 from .pact_embedding import is_raw_embedding_format
@@ -355,7 +355,7 @@ def _tiled_scores(name, weight, visits, renders, contracts, *, return_parts=Fals
     return [{fmt: w[fmt] + a[fmt] if fmt in a else w[fmt] for fmt in w} for w, a, _ in sums]
 
 
-#: The two B2 weight-delta contracts. A trellis render (EXL3 or UTQ1) is the FP32 decode and subtracts in FP32; every
+#: The two B2 weight-delta contracts. A trellis render (UTQ1 or legacy EXL3) is the FP32 decode and subtracts in FP32; every
 #: other render keeps the source dtype, whose subtraction rounds dW to that dtype before the FP32 accumulation.
 SOURCE_DTYPE_DELTA = "source_dtype_render_and_delta_with_fp32_accumulation"
 FP32_DELTA = "fp32_render_and_delta_with_fp32_accumulation"
@@ -598,7 +598,7 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
                     require(replayed == env_val,
                             f"{key}: sequence_rows replay ({replayed!r}) differs from guarded B2 ({env_val!r})")
     # Unrouted experts carry seen[name] == 0 and raw b2 == 0.0 as a sentinel; price assembly
-    # (assemble_exl3_prices) applies the beta=0.15 uniform + layer-median sensitivity prior and
+    # (assemble_pqx_prices) applies the beta=0.15 uniform + layer-median sensitivity prior and
     # refuses unpriored zero prices when visit/prior provenance is absent.
     for name in unrouted.intersection(menus):
         seen[name] = 0
@@ -684,12 +684,12 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
 
     load = load or partial(load_resident_source_model, prefetch_headroom=prefetch_headroom)
     source = Path(plan["model"])
-    exl3 = plan.get("lane") == "exl3"
-    if exl3:
+    pqx = plan.get("lane") == "pqx"
+    if pqx:
         files = read_pin(base, spec["source_files"])
         require(files and set(files) == {path.name for path in source.glob("*.safetensors")},
-                "EXL3 teacher differs from the pinned checkpoint inventory")
-        require(os.path.lexists(source / INDEX) == (plan["index_sha256"] is not None), "EXL3 checkpoint index differs")
+                "PQX teacher differs from the pinned checkpoint inventory")
+        require(os.path.lexists(source / INDEX) == (plan["index_sha256"] is not None), "PQX checkpoint index differs")
         readonly_files(source / name for name in set(files) | {"config.json"} | ({INDEX} if plan["index_sha256"] else set()))
     else:
         loader_inventory(source, readonly=True)
@@ -697,7 +697,7 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
     with ExitStack() as local:
         owner = source_authentication
         if owner is None:
-            identity = (dict(files=files, config_sha256=plan["config_sha256"]) if exl3 else
+            identity = (dict(files=files, config_sha256=plan["config_sha256"]) if pqx else
                         campaign_source(plan, spec, base, output, receipt=not reload))
             source_files = identity["files"]
             config_sha256 = identity.get("config_sha256") or plan.get("config_sha256")
@@ -1131,7 +1131,7 @@ def _trace_unrouted(stacks, traces):
 def _unrouted_cells(weights, aliases, root, catalog, identities):
     """Verify the single producer role of each absent expert without reconstructing its weight."""
     if all(map(trellis_lane, aliases)):
-        return exl3_wires(weights, aliases, root, catalog, header_only=True)[1]
+        return pqx_wires(weights, aliases, root, catalog, header_only=True)[1]
     if all(map(pqx_format, aliases)):  # A native PQX leaf has no producer role to verify.
         return {name: {fmt: native_cell(weight) for fmt in aliases} for name, weight in weights.items()}
     from tessera.tensor_digest import tensor_identity
@@ -1241,10 +1241,10 @@ def stage1_wires(rosters, base, plan, diags=None):
     """``(root, catalog)`` of each Stage 1 shard, checked against its roster. On the PQX lane only the physical trellis
     formats have producer records; a native leaf (``BF16``, ``FP8_E4M3``) has none and renders from the
     source."""
-    from .exl3_spec import NATIVE_LEAF_FORMATS
+    from .pqx_spec import NATIVE_LEAF_FORMATS
     from .pact_campaign_wire import stage1_wire_catalog
 
-    native = NATIVE_LEAF_FORMATS if plan.get("lane") == "exl3" else ()
+    native = NATIVE_LEAF_FORMATS if plan.get("lane") == "pqx" else ()
     wires = []
     for sub_spec, _, members, formats in rosters:
         root, catalog = stage1_wire_catalog(sub_spec, base, plan, diags=diags)
@@ -1326,7 +1326,7 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
     if folds is not None:  # Stage 1b: fold every stored trellis render on the encoder draw.
         from .pact_b2_rows import B2Rows
 
-        require(plan.get("lane") == "exl3" and "early_stop_bounds" not in spec and not emb,
+        require(plan.get("lane") == "pqx" and "early_stop_bounds" not in spec and not emb,
                 "Stage 1b folds need a PQX trellis lane, every B2 window and no embedding menu")
         folders = folds(plan, fit, wires, token_scope)
         require(folders.keys() == set(range(len(wires))) and all(f.sigma == sigma_fold for f in folders.values()),

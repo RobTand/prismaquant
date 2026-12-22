@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from prismaquant import exl3_encode, memory_management
-from prismaquant.exl3_spec import MUL1_MULTIPLIER
+from prismaquant.pqx_spec import MUL1_MULTIPLIER
 
 MARKER = torch.tensor(MUL1_MULTIPLIER - (1 << 32), dtype=torch.int32)
 
@@ -107,7 +107,7 @@ def test_modules_import_without_torch_exllamav3_safetensors_or_tessera():
 import sys
 for name in ('torch', 'exllamav3', 'safetensors', 'numpy', 'tessera'):
     sys.modules[name] = None
-from prismaquant import exl3_backend, exl3_encode
+from prismaquant import pqx_backend, exl3_encode
 assert not any(m.startswith('prismaquant.tessera') for m in sys.modules)
 """], check=True)
 

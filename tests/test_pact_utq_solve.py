@@ -12,11 +12,11 @@ from vllm_pqx.runtime_contract import stacked_codec_set_admitted
 
 from prismaquant import utq_spec
 from prismaquant.exact_mckp import solve_exact_mckp
-from prismaquant.exl3_spec import native_linear_bytes
+from prismaquant.pqx_spec import native_linear_bytes
 from prismaquant.fused_tuple_pruner import prune_dominated_tuples
-from prismaquant.pact_campaign_mixed import codec_set, exl3_block_options
+from prismaquant.pact_campaign_mixed import codec_set, pqx_block_options
 from prismaquant.pact_exact_v2 import CoverageError, price_assignment
-from prismaquant.pact_v2_binder import (EXL3_BYTE_SCOPE, WorkloadCaps, bind_exl3_problem, solve_exl3_schedule,
+from prismaquant.pact_v2_binder import (PQX_BYTE_SCOPE, WorkloadCaps, bind_pqx_problem, solve_pqx_schedule,
                                         validate_pqx_assignment)
 
 A2, A4, K3, BF16 = "UTQ1_KA2_M0000", "UTQ1_KA4_M0000", "EXL3_K3", "BF16"
@@ -38,9 +38,9 @@ def _costs(seed):
 
 
 def _schedule(units, costs, *, fused=(), degree=1, phase_ms=None):
-    blocks = list(exl3_block_options(units, costs, gated=True, degree=degree, phase_ms=phase_ms or {"capacity": 0},
+    blocks = list(pqx_block_options(units, costs, gated=True, degree=degree, phase_ms=phase_ms or {"capacity": 0},
                                      fused_groups=fused, serving_target=TARGET, **EXT))
-    return dict(lane="exl3", byte_scope=EXL3_BYTE_SCOPE, units=units, gated=True, blocks=blocks,
+    return dict(lane="pqx", byte_scope=PQX_BYTE_SCOPE, units=units, gated=True, blocks=blocks,
                 fixed=dict(fixed_wire=0, fixed_resident=[0] * degree), fixed_wire=0, fixed_resident=[0] * degree,
                 **EXT, **({"fused_groups": list(fused)} if fused else {}))
 
@@ -71,7 +71,7 @@ def test_rust_optimum_equals_brute_force_over_every_tuple(seed):
     for wire_cap, time_cap in ((None, None), (wires[len(wires) // 3], None), (None, times[len(times) // 2]),
                                (wires[len(wires) // 2], times[len(times) // 2])):
         feasible = _brute(costs, wire_cap, time_cap)
-        result = solve_exl3_schedule(schedule, WorkloadCaps(wire_cap, None, None, time_cap))
+        result = solve_pqx_schedule(schedule, WorkloadCaps(wire_cap, None, None, time_cap))
         if not feasible:
             assert result.status == "infeasible"
             continue
@@ -107,7 +107,7 @@ def test_rates_below_2_bits_open_tight_budgets_and_never_cost_a_loose_one():
 
     def solve(menu, cap):
         costs = {u: {utq_spec.format_utq_name(r): dict(b2=b2[u, r]) for r in menu} for u in units}
-        result = solve_exl3_schedule(_schedule(units, costs), WorkloadCaps(cap, None, None, None))
+        result = solve_pqx_schedule(_schedule(units, costs), WorkloadCaps(cap, None, None, None))
         exact = solve_exact_mckp({u: [(utq_spec.format_utq_name(r), int(Fraction(b2[u, r]) * 2 ** 80), size[u, r]) for r in menu]
                                   for u in units}, max_bytes=cap)
         assert (exact is None) == (result.status == "infeasible")
@@ -134,7 +134,7 @@ def test_unmeasured_codec_set_is_capacity_only():
     costs = {m: {f: dict(b2=1.0) for f in (A4, K3)} for m in QKV}
     schedule = _schedule(UNITS, costs, fused=[dict(members=list(QKV))])
     assert {o["time_source"] for o in schedule["blocks"][0]} == {"isolated"}
-    assert bind_exl3_problem(schedule, WorkloadCaps(None, None, None, None)).plan.blocks
+    assert bind_pqx_problem(schedule, WorkloadCaps(None, None, None, None)).plan.blocks
     timed = {m: {f: dict(b2=1.0, phase_ms={"decode": 0.1}) for f in (A4, K3)} for m in QKV}
     with pytest.raises(ValueError, match="no measured psi_us"):
         _schedule(UNITS, timed, fused=[dict(GROUP, psi_us={"utq1": {"decode": 0}})])
@@ -154,7 +154,7 @@ def test_moe_plan_tables_are_charged_once_per_layer_with_an_utq1_expert():
     """T-SOLVE-3: 48*E*R + 4*E + 8*E_global on the owning rank, only when the layer selects UTQ1."""
     units = _moe_units()
     costs = {u: {A4: dict(b2=1.0), K3: dict(b2=2.0)} for u in units}
-    problem = bind_exl3_problem(_schedule(units, costs), WorkloadCaps(None, None, None, None))
+    problem = bind_pqx_problem(_schedule(units, costs), WorkloadCaps(None, None, None, None))
     table = 48 * 2 * 3 + 4 * 2 + 8 * 2
     assert utq_spec.moe_plan_table_bytes(2, 3, 2) == table
 
@@ -222,7 +222,7 @@ def test_binder_refuses_an_isolated_option_in_a_declared_fused_group():
     for option in schedule["blocks"][0]:
         option["time_source"] = "isolated"
     with pytest.raises(ValueError, match="isolated time in a declared fused group"):
-        bind_exl3_problem(schedule, WorkloadCaps(None, None, None, None))
+        bind_pqx_problem(schedule, WorkloadCaps(None, None, None, None))
 
 
 def test_energy_replays_per_point_and_refuses_unmeasured_rows():
