@@ -35866,7 +35866,13 @@ compact/Zstd-compressed `compile_pqx_release` checkpoints while refreshing
 `vllm_pqx.runtime_contract.UTQ1_RUNTIME_CONTRACT["activation_precision"]`, so
 older readers fail closed rather than silently promoting to A16). The
 assignment must name every UTQ1 leaf, and older declarations are removed.
-Routed experts stay A16: `vllm-pqx` refuses a low-bit declaration there and any
+The token covers UTQ1 leaves only: it does not change a native FP8 leaf of the
+same checkpoint. A native FP8 leaf has no activation field, so `vllm-pqx` runs a
+dense one at the precision that PrismaQuant prices: channel `FP8_E4M3` can use A8
+prefill, and `FP8_E4M3_BLOCK` is A16 (the contract publishes both as
+`undeclared_dense_prefill_min_activation_bits`). Stock vLLM runs block FP8 at A8,
+so `vllm-pqx` refuses that route at bind. Routed experts stay A16 in each format:
+`vllm-pqx` refuses a low-bit declaration there and any
 unknown format, and it reports the format that each leaf executes at a given
 number of rows via `utq1_activation_census`. Both `utq_spec.validate_pqx_1_0`
 and `vllm_pqx.spec.load_and_validate_checkpoint` validate the emitted research

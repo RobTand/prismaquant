@@ -104,6 +104,18 @@ def test_the_pinned_contract_is_verified_before_use(monkeypatch):
         pqx_runtime.contract()
 
 
+def test_native_fp8_prices_match_the_activation_bits_that_the_runtime_publishes():
+    """A native leaf carries no activation field, so its price must be the activation that the reader gives an undeclared leaf."""
+    from prismaquant.format_registry import get_format
+    from prismaquant.pqx_native_encode import synthesize_pqx_native_format
+
+    priced = {"channel": get_format("FP8_E4M3"), "block": synthesize_pqx_native_format("FP8_E4M3_BLOCK")}
+    table = pqx_runtime.contract().UTQ1_RUNTIME_CONTRACT
+    assert table["native_dispatch"]["undeclared_dense_prefill_min_activation_bits"] == {k: f.act_bits or 16 for k, f in priced.items()}
+    assert table["activation_precision"]["capability_token_scope"] == "utq1_leaves"
+    assert table["activation_precision"]["heads_and_routed_experts"] == "a16_only"
+
+
 def test_plain_pure_and_fp32_bias_leaves_match_the_contract():
     units = {"bf16": _dense(64, 32), "a": _dense(64, 32, has_bias=True, bias_dtype="FP32")}
     assert validate_pqx_assignment({"bf16": "BF16"}, units, {}, True, 1, **PQX)[1] == (2 * 64 * 32,)
@@ -476,6 +488,8 @@ def test_stage_a_contract_without_v2_activation_capability_is_rejected(monkeypat
     """P0-3 negative test: actual Stage A UTQ1_RUNTIME_CONTRACT (fp16_unquantized, no activation_precision) fails closed."""
     stage_a_contract = {k: v for k, v in rc.UTQ1_RUNTIME_CONTRACT.items() if k != "activation_precision"}
     stage_a_contract["activation_contract"] = "fp16_unquantized"
+    later = {"undeclared_dense_prefill_min_activation_bits", "dense_compile_op"}
+    stage_a_contract["native_dispatch"] = {k: v for k, v in stage_a_contract["native_dispatch"].items() if k not in later}
     assert pqx_runtime.contract_digest(stage_a_contract) == "d4770f53063f63ba2a383410a720f54018eed8dd338bad9949a70a71eaab829d"
     monkeypatch.setattr(rc, "UTQ1_RUNTIME_CONTRACT", stage_a_contract)
     with pytest.raises(ValueError, match="differs from the pin"):
