@@ -935,6 +935,34 @@ class PqxScheduleInfo:
     offered_formats: frozenset[str]
 
 
+def _mixed_native_layers(menus, roles):
+    """Routed layers that offer a native format: their experts execute in UTQ1, native and general buckets."""
+    return {roles[n][0] for menu in menus for o in menu for n, f in o.assignment.items()
+            if n in roles and f in exl3_spec.NATIVE_LEAF_FORMATS}
+
+
+def _check_exl3_option(o, mixed_layers, units, roles, gated, degree, *, runtime, **policy):
+    """Verify the declared bytes of one block option and return its execution buckets by ``(layer, rank)``.
+
+    The binder and the promotion gate share this check. In a mixed layer the resident bytes include the plan entries
+    of each expert, so a block must hold all roles of each expert that it touches."""
+    wire, resident = validate_pqx_assignment(o.assignment, units, roles, gated, degree, runtime=runtime, **policy)
+    seen = defaultdict(set)
+    for n in o.assignment:
+        if n in roles and roles[n][0] in mixed_layers:
+            seen[roles[n][:2]].add(roles[n][2])
+    buckets = {}
+    if seen:
+        for (layer, expert), found in seen.items():
+            coverage.require(len(found) == (3 if gated else 2),
+                             f"{layer}.experts.{expert}: mixed native/trellis MoE must group all expert roles in one block")
+        marginal, _, buckets = pqx_moe_cohort_overhead(o.assignment, units, roles, gated, degree, runtime=runtime,
+                                                       include_layer_fixed=False)
+        resident = tuple(a + b for a, b in zip(resident, marginal))
+    coverage.require((o.wire_bytes, tuple(o.resident_bytes)) == (wire, resident), "EXL3 wire or resident bytes differ")
+    return buckets
+
+
 def pqx_schedule_info(schedule, *, verify_options: bool = False) -> PqxScheduleInfo:
     """Parse and validate a pinned EXL3/PQX schedule; optionally verify every block option's wire/resident bytes."""
     coverage.require(isinstance(schedule, Mapping), "EXL3 schedule must be a JSON object")
@@ -994,16 +1022,13 @@ def pqx_schedule_info(schedule, *, verify_options: bool = False) -> PqxScheduleI
         scope |= {k: schedule[k] for k in ("fixed", "partition") if k in schedule}
     scope_digest = DIRECT_ASCII_STRICT.sha256(scope)
     by_unit: dict[str, set[str]] = {n: set() for n in units}
+    mixed_layers = _mixed_native_layers(menus, roles)
     for menu in menus:
         for o in menu:
             if verify_options:
-                expected = validate_pqx_assignment(
-                    o.assignment, units, roles, gated, degree,
-                    compat_profile=compat_profile, must_understand=must_understand,
-                    max_buckets_per_layer=max_buckets, runtime=runtime, fused=fused,
-                )
-                coverage.require((o.wire_bytes, tuple(o.resident_bytes)) == expected,
-                                 "EXL3 wire or resident bytes differ")
+                _check_exl3_option(o, mixed_layers, units, roles, gated, degree, runtime=runtime, fused=fused,
+                                   compat_profile=compat_profile, must_understand=must_understand,
+                                   max_buckets_per_layer=max_buckets)
             for n, fmt in o.assignment.items():
                 by_unit[n].add(fmt)
     unit_formats = {n: frozenset(fmts) for n, fmts in by_unit.items()}
@@ -1050,10 +1075,7 @@ def _bind_exl3(schedule, caps, workload):
     components = {}
     # P1-3: distinguish pure-trellis routed layers (legacy whole-layer UTQ table) from mixed native/trellis layers
     # (exact additive per-expert Bucket A/B marginal + per-layer fixed g2l map first_use tables).
-    mixed_native_layers = {
-        roles[n][0] for menu in menus for o in menu for n, f in o.assignment.items()
-        if n in roles and f in exl3_spec.NATIVE_LEAF_FORMATS
-    }
+    mixed_native_layers = _mixed_native_layers(menus, roles)
     tables = utq1_moe_plan_tables(units, roles, gated, degree, runtime)
     layer_global_e = defaultdict(set)
     layer_ranks = defaultdict(set)
@@ -1084,30 +1106,9 @@ def _bind_exl3(schedule, caps, workload):
             }
 
     def price(o):
-        expected = validate_pqx_assignment(o.assignment, units, roles, gated, degree,
-                                            compat_profile=compat_profile, must_understand=must_understand,
-                                            max_buckets_per_layer=max_buckets, runtime=runtime, fused=fused)
-        # For mixed native/trellis routed layers, verify every expert touched by this block is complete
-        # (so Bucket A/B/C placement is exact) and include exact per-expert marginal overhead.
-        o_layers = {roles[n][0] for n in o.assignment if n in roles} & mixed_native_layers
-        marginal = (0,) * len(resident)
-        layer_buckets = {}
-        if o_layers:
-            roles_needed = 3 if gated else 2
-            by_exp = defaultdict(set)
-            for n in o.assignment:
-                if n in roles and roles[n][0] in o_layers:
-                    by_exp[roles[n][0], roles[n][1]].add(roles[n][2])
-            for (layer, exp), seen_roles in by_exp.items():
-                coverage.require(len(seen_roles) == roles_needed,
-                                 f"{layer}.experts.{exp}: mixed native/trellis MoE must group all expert roles in one block")
-            marginal, _, layer_buckets = pqx_moe_cohort_overhead(
-                o.assignment, units, roles, gated, len(resident), runtime=runtime,
-                include_layer_fixed=False,
-                global_experts_by_layer={l: len(es) for l, es in layer_global_e.items()},
-            )
-            expected = (expected[0], tuple(a + b for a, b in zip(expected[1], marginal)))
-        coverage.require((o.wire_bytes, tuple(o.resident_bytes)) == expected, "EXL3 wire or resident bytes differ")
+        layer_buckets = _check_exl3_option(o, mixed_native_layers, units, roles, gated, degree, runtime=runtime, fused=fused,
+                                           compat_profile=compat_profile, must_understand=must_understand,
+                                           max_buckets_per_layer=max_buckets)
         coverage.require(not (o.operators or o.sites or o.non_decoded_resident is not None)
                          and o.time_source in ("isolated", "measured_whole_tuple"), "unexpected EXL3 operator binding")
         in_group = set(o.assignment) in map(set, fused)

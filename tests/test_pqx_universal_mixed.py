@@ -586,6 +586,7 @@ def test_p1_3_cross_repo_zero_byte_moe_resident_reconciliation(tmp_path):
         WorkloadCaps,
         bind_exl3_problem,
         pqx_moe_cohort_overhead,
+        pqx_schedule_info,
     )
 
     def _measure_compiled_resident(case_name, expert_formats):
@@ -704,6 +705,12 @@ def test_p1_3_cross_repo_zero_byte_moe_resident_reconciliation(tmp_path):
     prob = bind_exl3_problem(sched, WorkloadCaps(None, None, None, None))
     priced_solver = price_assignment(prob.plan, tuple(sorted(asgn_c.items())))
     assert priced_solver.resident_by_rank == (live_c,), f"_bind_exl3 mismatch: {priced_solver.resident_by_rank} vs {live_c}"
+
+    # The promotion gate verifies the options that the binder accepts, and refuses one resident byte of difference.
+    assert pqx_schedule_info(sched, verify_options=True).degree == 1
+    wrong = dict(sched, blocks=[[dict(blocks[0][0], resident_bytes=[blocks[0][0]["resident_bytes"][0] + 1])], *blocks[1:]])
+    with pytest.raises(CoverageError, match="resident bytes differ"):
+        pqx_schedule_info(wrong, verify_options=True)
 
     # Verify _bind_exl3 fails closed when a mixed native/trellis layer splits one expert's roles across blocks
     split_blocks = [
