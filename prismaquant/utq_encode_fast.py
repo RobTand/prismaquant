@@ -420,7 +420,9 @@ def _axis_scales(source, spans, live_in, live_out, m, n):
     e, live = len(live_in), live_out.sum(2, keepdim=True)
     v = torch.empty((e, 1, n), dtype=torch.float64, device=live_in.device)
     for c0, c1 in spans:
-        v[:, :, c0:c1] = source(c0, c1).double().pow(6).mean(1, keepdim=True).pow(1 / 6).clamp_min(1e-12)
+        w = source(c0, c1)
+        for j in range(e):
+            v[j, 0, c0:c1] = w[j].double().pow(6).mean(0).pow(1 / 6).clamp_min(1e-12)
     v = torch.where(live_out, v / ((v * live_out).sum(2, keepdim=True) / live), 1.0).float()
 
     def row_sums(f):  # One sum for each 16 columns first: the result does not depend on the spans.
@@ -539,7 +541,8 @@ def encode_utq_batch(ctx, weights: Sequence[torch.Tensor], factors: Sequence[Gra
         ref, live_in = torch.empty((e, n), dtype=torch.float64, device=dev), torch.zeros((e, m, 1), dtype=torch.bool, device=dev)
         for c0, c1 in spans:
             w = source(c0, c1)
-            ref[:, c0:c1] = w.double().square().sum(1)
+            for j in range(e):
+                ref[j, c0:c1] = w[j].double().square().sum(0)
             live_in |= (w != 0).any(2, keepdim=True)
         _check_encode(torch.isfinite(ref).all(), "nonfinite weight")
         live_out = (ref > 0)[:, None]
