@@ -594,7 +594,7 @@ def test_encode_utq_lm_head_matches_measured_single_pass_reference():
     inv_blk_ord = torch.argsort(blk_ord)
     row_ix = (blk_ord[:, None] * 16 + torch.arange(16)[None, :]).reshape(-1)
     inv_row_ix = torch.argsort(row_ix)
-    lower, piv = utq_encode._factors(h0[row_ix][:, row_ix])
+    _, lower, piv = utq_encode._factors(h0[row_ix][:, row_ix])
     piv_orig = piv.sqrt()[inv_row_ix]
     p_eff = (0.9 * p_col + 0.1 * p_col.mean()).view(1, 48)
     book = utq_spec.codeword_values(torch.arange(65536)).float()
@@ -629,3 +629,17 @@ def test_encode_utq_lm_head_matches_measured_single_pass_reference():
         errors[rows] = wp[rows] - z_st * up[rows] * v_ref
     trellis_ref = utq_encode._pack(backend, codes_p[inv_blk_ord].reshape(-1, 256).contiguous(), 12, 32, 48)
     assert torch.equal(enc.tensors["ext.trellis"], trellis_ref)
+
+
+def test_nk_schedule_and_the_head_feedback_cap_compose():
+    """nk_schedule gives a dense layer beta 0.75 and an expert 0.5. The chunked head refuses more than 0.5 and records the beta that it used."""
+    g = torch.Generator().manual_seed(11)
+    w, x = torch.randn(32, 32, generator=g), torch.randn(256, 32, generator=g)
+    h = x.T @ x / 256
+    dense, _ = utq_encode.nk_schedule(10_000, 32)
+    expert, sigma = utq_encode.nk_schedule(10_000, 32, is_moe_expert=True)
+    assert (dense, expert) == (0.75, 0.5)
+    with pytest.raises(ValueError, match="beta"):
+        utq_encode.encode_utq_lm_head(w, h, 6, beta=dense, backend=DeterministicTileBackend())
+    enc = utq_encode.encode_utq_lm_head(w, h, 6, beta=expert, sigma_reg=sigma, backend=DeterministicTileBackend())
+    assert (enc.beta, enc.sigma_reg) == (expert, sigma)

@@ -676,7 +676,7 @@ def encode_utq_lm_head(
         inv_blk_ord = torch.argsort(blk_ord)
         row_ix = (blk_ord[:, None] * 16 + torch.arange(16, device=device)[None, :]).reshape(-1)
         inv_row_ix = torch.argsort(row_ix)
-        lower, piv = _factors(h0[row_ix][:, row_ix])
+        _, lower, piv = _factors(h0[row_ix][:, row_ix])
         piv_orig = piv.sqrt()[inv_row_ix]
 
         # Global axis_p(order) scales accumulated per 16-column block in FP64 (0-ULP chunk-invariant).
@@ -845,7 +845,8 @@ def encode_utq_lm_head(
             su, sv, scale_dtype, proxy = su1.cpu(), sv1.cpu(), dt1, loss1
 
     tensors = {"ext.trellis": trellis_cpu, "utq1": torch.tensor(utq_spec.MARKER, dtype=torch.int32), "su": su, "sv": sv}
-    return UtqEncoded(rate, tensors, scale_dtype, proxy, candidate="lm_head_chunked_ldl", metric=metric)
+    return UtqEncoded(rate, tensors, scale_dtype, proxy, candidate="lm_head_chunked_ldl", metric=metric,
+                      sigma_reg=float(sigma_reg), beta=float(beta))
 
 
 def encode_pool(weights, grams, rates, *, encode_rows, fit_rows, source_id, encoder_version, backend=None,
