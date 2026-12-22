@@ -33,11 +33,9 @@ def _native_fp8():
     return pinned_leaf(dict(quant_format="fp8_e4m3", scale_strategy="channel"), tensors, 512)
 
 
-def _native_nvfp4():
-    tensors = {"weight_packed": torch.randint(0, 255, (16, 16), dtype=torch.uint8),
-               "weight_scale": (torch.rand(16, 2) + 0.5).to(torch.float8_e4m3fn),
-               "weight_global_scale": torch.ones(1)}
-    return pinned_leaf(dict(quant_format="nvfp4", scale_strategy="tensor_group", group_size=16), tensors, 512)
+def _native_fp8_block():
+    tensors = {"weight": torch.randn(16, 32).to(torch.float8_e4m3fn), "weight_scale_inv": torch.rand(1, 1) + 0.5}
+    return pinned_leaf(dict(quant_format="fp8_e4m3", scale_strategy="block", block_structure=[128, 128]), tensors, 512)
 
 
 def test_pure_utq1_release_loads_through_vllm_pqx(tmp_path):
@@ -54,7 +52,7 @@ def test_hybrid_utq1_rtq1_and_bf16_scale_releases_load(tmp_path):
 
 def test_native_and_bf16_leaf_releases_load(tmp_path):
     bf16 = pinned_leaf(dict(quant_format="bf16"), {"weight": torch.ones(16, 32, dtype=torch.bfloat16)}, 512)
-    _load(_publish(tmp_path, {Q: utq(4), K: _native_fp8(), V: _native_nvfp4(), "model.layers.0.mlp.down_proj": bf16}))
+    _load(_publish(tmp_path, {Q: utq(4), K: _native_fp8(), V: _native_fp8_block(), "model.layers.0.mlp.down_proj": bf16}))
 
 
 def test_moe_release_loads(tmp_path):

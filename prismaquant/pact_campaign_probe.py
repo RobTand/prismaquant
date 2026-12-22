@@ -425,7 +425,7 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
                         f"decode_always_a16 supports only 4-bit or 8-bit activation contracts, got act_bits={ab} for {fmt}")
                 act_bits_by_key[name, fmt] = ab
                 if ab == 4:
-                    up_spec = spec_for("MXFP8_E4M3" if spec.family == "mx" else "FP8_E4M3")
+                    up_spec = spec_for("FP8_E4M3")
                     up_key = (up_spec.activation_contract or up_spec.activation_quantize_dequantize, up_spec.act_bits,
                               up_spec.act_group_size, up_spec.static_activation_contract, None)
                     upgrades.setdefault(up_key, (up_spec, []))[1].append(fmt)
@@ -627,8 +627,8 @@ def stage1_quantizers(block_menus, structures, *, execution_routes=None):
     """``(static formats, quantizer)`` of each Stage 1 block: only a format with a static activation contract binds.
 
     Every candidate name is resolved through its family, so an unknown or malformed name fails here.
-    When ``execution_routes`` maps PQX native formats to their selected execution route (e.g., W4A16/W8A16
-    ``native_gemv`` / ``dequant_blas`` vs ``hw_fp4`` / ``hw_fp8``), activation contracts bind to that route (P1-13)."""
+    When ``execution_routes`` maps PQX native formats to their selected execution route (e.g., W8A16
+    ``native_gemv`` / ``dequant_blas`` vs ``hw_fp8``), activation contracts bind to that route (P1-13)."""
     from .joint_served_activation import bind_joint_served_quantizer, static_activation_contract_for
     from .pqx_native_encode import synthesize_pqx_native_format
 
@@ -1254,7 +1254,7 @@ def _check_hout_token_scope(spec, base, token_scope):
 
 def stage1_wires(rosters, base, plan, diags=None):
     """``(root, catalog)`` of each Stage 1 shard, checked against its roster. On the PQX lane only the physical trellis
-    formats have producer records; a native leaf (``BF16``, ``FP8_E4M3``, ``NVFP4``) has none and renders from the
+    formats have producer records; a native leaf (``BF16``, ``FP8_E4M3``) has none and renders from the
     source."""
     from .exl3_spec import NATIVE_LEAF_FORMATS
     from .pact_campaign_wire import stage1_wire_catalog

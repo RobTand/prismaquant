@@ -1378,8 +1378,8 @@ def compile_pqx_checkpoint(source_dir, pool, allocation, output_dir, *, private,
 
     ``allocation`` maps each selected leaf to ``{"format", "cache_key"?, "size"?, "sha256"?}``. A trellis leaf (UTQ1
     or the mul1/RTQ1 comparison control) reads its winning pool entry, the Stage 1b fold included, and pins each plane
-    to the pool's own digests; a native leaf (``BF16``, ``FP8_E4M3``, ``FP8_E4M3_BLOCK``, ``MXFP8_E4M3``, ``NVFP4``,
-    ``MXFP4``) encodes deterministically from the source weight and pins every emitted plane. Every other source tensor
+    to the pool's own digests; a native leaf (``BF16``, ``FP8_E4M3``, ``FP8_E4M3_BLOCK``)
+    encodes deterministically from the source weight and pins every emitted plane. Every other source tensor
     passes through as a plain owner, and non-weight source files are copied as assets."""
     import torch
     from safetensors import safe_open
@@ -1395,26 +1395,6 @@ def compile_pqx_checkpoint(source_dir, pool, allocation, output_dir, *, private,
     def source(key):
         with safe_open(str(source_dir / owner_file[key]), framework="pt") as handle:
             return handle.get_tensor(key)
-
-    # Pre-compute shared weight_global_scale for gated homogeneous NVFP4 MoE experts (P1-3 deterministic Bucket B).
-    from .exl3_spec import resolve_moe_expert_role
-    from .pqx_native_encode import compute_nvfp4_global_scale
-
-    nvfp4_moe_pairs: dict[tuple[str, int], dict[str, str]] = {}
-    for leaf, entry in allocation.items():
-        if entry.get("format") == "NVFP4" and (role := resolve_moe_expert_role(leaf)) is not None:
-            layer_name, expert_id, proj = role
-            if proj in ("gate", "up"):
-                nvfp4_moe_pairs.setdefault((layer_name, expert_id), {})[proj] = leaf
-    shared_nvfp4_gs: dict[str, float] = {}
-    for pair in nvfp4_moe_pairs.values():
-        if "gate" in pair and "up" in pair:
-            w_g = source(f"{pair['gate']}.weight")
-            w_u = source(f"{pair['up']}.weight")
-            max_abs = max(float(w_g.abs().max().item()), float(w_u.abs().max().item()))
-            gs = compute_nvfp4_global_scale(max_abs)
-            shared_nvfp4_gs[pair["gate"]] = gs
-            shared_nvfp4_gs[pair["up"]] = gs
 
     reader, leaves, consumed = Exl3Reader(pool), {}, set()
     for leaf, entry in sorted(allocation.items()):
@@ -1434,13 +1414,7 @@ def compile_pqx_checkpoint(source_dir, pool, allocation, output_dir, *, private,
         if fmt in NATIVE_LEAF_FORMATS:
             if "cache_key" in entry:
                 raise ValueError(f"{leaf}: native leaf {fmt} takes no pool cache_key")
-            desc, tensors, pins = encode_native_pqx_leaf(
-                fmt,
-                source(weight_key),
-                bias=bias.get("bias"),
-                weight_global_scale=shared_nvfp4_gs.get(leaf),
-                input_global_scale=entry.get("input_global_scale"),
-            )
+            desc, tensors, pins = encode_native_pqx_leaf(fmt, source(weight_key), bias=bias.get("bias"))
             leaves[leaf] = PqxLeaf(desc, tensors, pins, params)
             continue
         if "cache_key" not in entry:

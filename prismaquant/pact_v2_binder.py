@@ -356,15 +356,11 @@ def _legacy_rescale(assignment, roles, fused, runtime, layouts):
 
 
 def _check_native_tp_alignment(fmt, axis, i_l, o_l, name):
-    """P1-15: enforce exact runtime TP shard alignment for native 4/8-bit formats."""
+    """P1-15: enforce exact runtime TP shard alignment for native 8-bit formats."""
     if fmt == "FP8_E4M3_BLOCK":
         width = i_l if axis == "row" else o_l
         coverage.require(width % exl3_spec.PAD_TO == 0,
                          f"{name}: FP8_E4M3_BLOCK {axis} TP shard width {width} must be divisible by {exl3_spec.PAD_TO}")
-    elif fmt == "NVFP4" and axis == "row":
-        coverage.require(i_l % 16 == 0, f"{name}: NVFP4 row TP shard width {i_l} must be divisible by 16")
-    elif fmt in ("MXFP4", "MXFP8_E4M3") and axis == "row":
-        coverage.require(i_l % 32 == 0, f"{name}: {fmt} row TP shard width {i_l} must be divisible by 32")
 
 
 def _classify_moe_expert_bucket(role_formats, role_shapes, gated):
@@ -391,13 +387,13 @@ def _classify_moe_expert_bucket(role_formats, role_shapes, gated):
 
 
 def pqx_moe_cohort_overhead(assignment, units, roles, gated, degree, *, runtime=None,
-                            include_layer_fixed=True, global_experts_by_layer=None):
+                            include_layer_fixed=True):
     """Exact per-rank MoE execution-plan resident overhead for Bucket A (UTQ1) + Bucket B (NativeFpMoePlan) + Bucket C (0 B).
 
     Returns ``(marginal_by_rank, fixed_by_rank, layer_buckets)`` where:
     - ``marginal_by_rank[r]`` sums exact per-expert entries:
         Bucket A: ``48 * roles_n + 4`` per local UTQ1 expert;
-        Bucket B: ``128`` per local native/BF16 expert (minus ``4`` for gated NVFP4 shared gate_up global scale);
+        Bucket B: ``128`` per local native/BF16 expert;
         Bucket C: ``0`` bytes.
     - ``fixed_by_rank[r]`` sums per-layer fixed metadata (when ``include_layer_fixed=True``):
         Bucket A (when E_A > 0): ``8 * E_global`` (+ ``SLAB_ALIGNMENT`` under ``runtime="vllm-pqx"``);
@@ -437,9 +433,6 @@ def pqx_moe_cohort_overhead(assignment, units, roles, gated, degree, *, runtime=
                 marginal[r] += 48 * roles_n + 4
             elif bucket == "B":
                 marginal[r] += 128
-                if gated and next(iter(r_fmts.values())) == "NVFP4":
-                    # Compiled gated NVFP4 experts share one 4-byte gate_up global scale (freeing w3's 4 B).
-                    marginal[r] -= 4
 
     if include_layer_fixed:
         slab_slack = 0
@@ -447,8 +440,7 @@ def pqx_moe_cohort_overhead(assignment, units, roles, gated, degree, *, runtime=
             from . import pqx_runtime
             slab_slack = pqx_runtime.contract().SLAB_ALIGNMENT
         for (layer, r), counts in layer_buckets.items():
-            global_e = (global_experts_by_layer[layer] if global_experts_by_layer and layer in global_experts_by_layer
-                        else len(all_experts_by_layer[layer]))
+            global_e = len(all_experts_by_layer[layer])
             if counts["A"] > 0:
                 fixed[r] += 8 * global_e + slab_slack
             if counts["B"] > 0:

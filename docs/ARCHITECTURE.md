@@ -35762,8 +35762,8 @@ reference render evaluates `RN32(RN32(C*su)*sv)` from the cubic book, and a
 SHA-256 pin checks the codewords. The `utq1` family in
 `prismaquant/lane_specs/exl3.json:1` names its own hook module,
 `prismaquant/utq_lane.py:1`. One PQX dispatch, `pqx_format`, covers UTQ1 and
-the native leaves `BF16`, `FP8_E4M3`, `FP8_E4M3_BLOCK`, `MXFP8_E4M3`, `NVFP4`,
-and `MXFP4` in the plan (`_exl3_format_entry`), the wire reader (`scored_wires`,
+the native leaves `BF16`, `FP8_E4M3` and `FP8_E4M3_BLOCK` (the lane has no FP4 or MX
+format, and the pinned runtime refuses one at load) in the plan (`_exl3_format_entry`), the wire reader (`scored_wires`,
 `native_renders`), the activation contracts (`stage1_quantizers`), and the price.
 Each native leaf renders and encodes through `prismaquant/pqx_native_encode.py:1`
 so Stage 1 scoring matches Stage 3 wire bytes bit-for-bit, and has no Stage 1
@@ -35879,23 +35879,23 @@ document before the atomic rename. The `vllm-pqx` reader accepts the release in
 `tests/test_pqx_vllm_pqx_contract.py`, including the `.json.zst` sidecar.
 `compile_pqx_checkpoint` binds each selected trellis entry to its own owner, its
 format and the selected file digest before reading it, and encodes native leaves
-(`BF16`, `FP8_E4M3`, `FP8_E4M3_BLOCK`, `MXFP8_E4M3`, `NVFP4`, `MXFP4`)
+(`BF16`, `FP8_E4M3`, `FP8_E4M3_BLOCK`)
 deterministically through `prismaquant/pqx_native_encode.py:1` across standalone
 Linear, stacked QKV/gate_up, and FusedMoE experts. `validate_pqx_assignment` admits all-native and heterogeneous `UTQ1` + native
-4/8-bit + `BF16` MoE layers (requiring `native_fp8_fp4` for non-BF16 native
+8-bit + `BF16` MoE layers (requiring `native_fp8_fp4` for non-BF16 native
 experts, `per_expert_mixed_k` when trellis experts differ in bit-width, exact TP
-shard divisibility for native 4/8-bit leaves, and `include_moe_tables=True` /
+shard divisibility for native 8-bit leaves, and `include_moe_tables=True` /
 `pqx_moe_cohort_overhead` for exact 0-byte Bucket A `Utq1MoePlan` + Bucket B
-`NativeFpMoePlan` resident reconciliation including shared gated NVFP4 global
-scales). Hardware-aware PACT v2 target profiles
+`NativeFpMoePlan` resident reconciliation; the binder and the promotion gate
+share this byte check). Hardware-aware PACT v2 target profiles
 (`prismaquant/pqx_hardware_profiles.py:1`, re-exported via
 `prismaquant/pact_platform_tiers.py:1`) model `gb10` (`sm_121a` UMA),
 `blackwell_sm120` (`sm_120` discrete VRAM), `rtx3080_sm86`, `ada_sm89`,
 `rx9070xt_gfx1201`, `strix_halo_gfx1151` (UMA), and `apple_m5_metal` (UMA) with
-real memory bandwidth, UMA vs discrete host-spill policy, hardware FP4/FP8
-tensor-core prefill dispatch (`NVFP4`/`MXFP4` -> `hw_fp4`, channel `FP8_E4M3` ->
-`hw_fp8`, block `FP8_E4M3_BLOCK`/`MXFP8_E4M3` -> `dequant_blas`) vs zero-spill
-W4A16/W8A16 decode GEMV, and analytical roofline latency estimation. A shard
+real memory bandwidth, UMA vs discrete host-spill policy, hardware FP8
+tensor-core prefill dispatch (channel `FP8_E4M3` ->
+`hw_fp8`, block `FP8_E4M3_BLOCK` -> `dequant_blas`) vs zero-spill
+W8A16 decode GEMV, and analytical roofline latency estimation. A shard
 never splits a leaf, so Stage 4 reads each leaf from one file.
 
 **Stage 4 SVH-QAD and promotion (UTQ step 8).** The QAD leaf inventory

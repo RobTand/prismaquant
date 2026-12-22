@@ -165,10 +165,6 @@ DESCRIPTOR_FIELDS = {
     "mul1": frozenset({"quant_format", "codebook", "bits_per_weight", "mul1_multiplier", "logical_shape",
                        "stored_tensors", "compute_hint", "rotation"}),
     "fp8_e4m3": frozenset({"quant_format", "scale_strategy", "block_structure", "rotation", "stored_tensors"}),
-    "mxfp8_e4m3": frozenset({"quant_format", "scale_strategy", "group_size", "rotation", "stored_tensors"}),
-    "mxfp8_e5m2": frozenset({"quant_format", "scale_strategy", "group_size", "rotation", "stored_tensors"}),
-    "nvfp4": frozenset({"quant_format", "scale_strategy", "group_size", "rotation", "stored_tensors"}),
-    "mxfp4": frozenset({"quant_format", "scale_strategy", "group_size", "rotation", "stored_tensors"}),
     "bf16": frozenset({"quant_format", "stored_tensors"}),
     "fp16": frozenset({"quant_format", "stored_tensors"}),
 }
@@ -189,16 +185,14 @@ def tensor_owner(key):
     return leaf, suffix
 
 
-def _native_planes(fmt, meta, own):
+def _native_planes(meta, own):
     from .exl3_spec import _native_shapes
 
-    weight = own.get("weight_packed", own.get("ext.weight_packed", own.get("weight", own.get("ext.weight"))))
+    weight = own.get("weight", own.get("ext.weight"))
     _check_utq(weight is not None and len(weight["shape"]) == 2, "native weight plane")
-    out_f, cols = weight["shape"]
-    is_packed = "weight_packed" in own or "ext.weight_packed" in own
-    in_f = 2 * cols if is_packed else cols
-    shapes = _native_shapes(fmt, dict(in_f=in_f, out_f=out_f), meta, own, {})
-    return {k: dict(dtype=d, shape=list(shape)) for k, (d, shape) in shapes.items()}
+    out_f, in_f = weight["shape"]
+    shapes = _native_shapes(dict(in_f=in_f, out_f=out_f), meta, own, {})
+    return {k: dict(dtype=d, shape=list(shape)) for k, (d, shape) in shapes.items()}, in_f, out_f
 
 
 def derive_pqx_tokens(qcfg, shard_headers, markers):
@@ -266,17 +260,12 @@ def derive_pqx_tokens(qcfg, shard_headers, markers):
             from .exl3_spec import DEFAULT_NATIVE_ROTATION, PAD_TO
             strategy, group = meta.get("scale_strategy"), meta.get("group_size")
             block = meta.get("block_structure")
-            if fmt == "nvfp4":
-                _check_utq((strategy, group) == ("tensor_group", 16) and block is None, f"{leaf} native scale layout")
-            elif fmt in ("mxfp4", "mxfp8_e4m3", "mxfp8_e5m2"):
-                _check_utq((strategy, group) == ("group", 32) and block is None, f"{leaf} native scale layout")
+            _check_utq(strategy in ("block", "channel") and group is None, f"{leaf} native scale layout")
+            if strategy == "block":
+                _check_utq(isinstance(block, (list, tuple)) and tuple(block) == (PAD_TO, PAD_TO)
+                           and all(type(v) is int for v in block), f"{leaf} fp8 block_structure")
             else:
-                _check_utq(strategy in ("block", "channel") and group is None, f"{leaf} native scale layout")
-                if strategy == "block":
-                    _check_utq(isinstance(block, (list, tuple)) and tuple(block) == (PAD_TO, PAD_TO)
-                               and all(type(v) is int for v in block), f"{leaf} fp8 block_structure")
-                else:
-                    _check_utq(block is None, f"{leaf} channel fp8 forbids block_structure")
+                _check_utq(block is None, f"{leaf} channel fp8 forbids block_structure")
             # P1-17: enforce the exact plugin rotation contract (keys, kind, block_size=128/0, sides, scale_dtype, alignment).
             raw_rot = meta.get("rotation")
             if raw_rot is None:
@@ -291,12 +280,9 @@ def derive_pqx_tokens(qcfg, shard_headers, markers):
             _check_utq(r_sides in ("none", "in_only", "out_only", "in_out") and ((r_kind == "none") == (r_sides == "none")),
                        f"{leaf} native rotation sides")
             _check_utq(r_dtype in ("fp16", "bf16", "none"), f"{leaf} native rotation scale_dtype")
-            expected = _native_planes(fmt, meta, own)
+            expected, in_f, out_f = _native_planes(meta, own)
             _check_utq({k: dict(dtype=h["dtype"], shape=list(h["shape"])) for k, h in own.items()} == expected,
                      f"{leaf} native planes")
-            w_hdr = own.get("weight_packed", own.get("ext.weight_packed", own.get("weight", own.get("ext.weight"))))
-            out_f, w_cols = w_hdr["shape"]
-            in_f = 2 * w_cols if ("weight_packed" in own or "ext.weight_packed" in own) else w_cols
             if rot != DEFAULT_NATIVE_ROTATION:
                 _check_utq(r_block == PAD_TO and r_dtype != "none",
                            f"{leaf} custom_rotation requires block_size 128 and scales")

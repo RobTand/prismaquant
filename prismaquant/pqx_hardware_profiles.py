@@ -3,10 +3,10 @@
 Models 7 deployment hardware profiles across 6 silicon architectures (Blackwell UMA & discrete,
 Ampere, Ada, RDNA 4, RDNA 3.5, Apple Metal) without hardcoded hostnames, respecting:
 - Memory topology (UMA vs discrete VRAM + separate host RAM: host spill is forbidden on UMA),
-- Real memory bandwidth (GB/s) and compute throughput (TFLOPS) for FP16/BF16, FP8, and FP4,
-- Native hardware tensor-core prefill dispatch vs zero-spill W4A16/W8A16 fused GEMV decode and
+- Real memory bandwidth (GB/s) and compute throughput (TFLOPS) for FP16/BF16 and FP8,
+- Native hardware tensor-core prefill dispatch vs zero-spill W8A16 fused GEMV decode and
   dequant-to-FP16 BLAS prefill,
-- Hardware-maximal PACT v2 candidate menus combining UTQ1 (2.0-8.0 bpw) + native 4/8-bit + BF16.
+- Hardware-maximal PACT v2 candidate menus combining UTQ1 (2.0-8.0 bpw) + native 8-bit + BF16.
 """
 from __future__ import annotations
 
@@ -29,13 +29,9 @@ class PqxHardwareProfile:
     memory_bandwidth_gb_s: float
     fp16_tflops: float
     fp8_tflops: float  # 0.0 when silicon has no native FP8 tensor cores
-    fp4_tflops: float  # 0.0 when silicon has no native FP4 tensor cores
-    has_hw_fp4: bool
-    has_hw_mxfp4: bool
     has_hw_fp8: bool
     decode_m_threshold: int
     hw_fp8_m_threshold: int
-    hw_fp4_m_threshold: int
     recommended_native_formats: tuple[str, ...]
     aliases: tuple[str, ...] = ()
 
@@ -55,14 +51,10 @@ _PROFILES = (
         memory_bandwidth_gb_s=273.0,
         fp16_tflops=100.0,
         fp8_tflops=200.0,
-        fp4_tflops=400.0,
-        has_hw_fp4=True,
-        has_hw_mxfp4=False,
         has_hw_fp8=True,
         decode_m_threshold=8,
         hw_fp8_m_threshold=32,
-        hw_fp4_m_threshold=64,
-        recommended_native_formats=("NVFP4", "MXFP4", "FP8_E4M3", "FP8_E4M3_BLOCK", "MXFP8_E4M3", "BF16"),
+        recommended_native_formats=("FP8_E4M3", "FP8_E4M3_BLOCK", "BF16"),
         aliases=("sm_121a", "sm_121", "spark", "dgx_spark", "blackwell_uma"),
     ),
     PqxHardwareProfile(
@@ -74,14 +66,10 @@ _PROFILES = (
         memory_bandwidth_gb_s=1792.0,
         fp16_tflops=419.0,
         fp8_tflops=838.0,
-        fp4_tflops=1676.0,
-        has_hw_fp4=True,
-        has_hw_mxfp4=True,
         has_hw_fp8=True,
         decode_m_threshold=8,
         hw_fp8_m_threshold=32,
-        hw_fp4_m_threshold=64,
-        recommended_native_formats=("NVFP4", "MXFP4", "FP8_E4M3", "FP8_E4M3_BLOCK", "MXFP8_E4M3", "BF16"),
+        recommended_native_formats=("FP8_E4M3", "FP8_E4M3_BLOCK", "BF16"),
         aliases=("sm_120", "rtx5090", "rtx5080", "blackwell_discrete"),
     ),
     PqxHardwareProfile(
@@ -93,14 +81,10 @@ _PROFILES = (
         memory_bandwidth_gb_s=760.0,
         fp16_tflops=119.0,
         fp8_tflops=0.0,
-        fp4_tflops=0.0,
-        has_hw_fp4=False,
-        has_hw_mxfp4=False,
         has_hw_fp8=False,
         decode_m_threshold=8,
         hw_fp8_m_threshold=0,
-        hw_fp4_m_threshold=0,
-        recommended_native_formats=("NVFP4", "MXFP4", "FP8_E4M3", "FP8_E4M3_BLOCK", "MXFP8_E4M3", "BF16"),
+        recommended_native_formats=("FP8_E4M3", "FP8_E4M3_BLOCK", "BF16"),
         aliases=("sm_86", "sm_80", "ampere", "rtx3080", "rtx3090"),
     ),
     PqxHardwareProfile(
@@ -112,14 +96,10 @@ _PROFILES = (
         memory_bandwidth_gb_s=1008.0,
         fp16_tflops=165.0,
         fp8_tflops=330.0,
-        fp4_tflops=0.0,
-        has_hw_fp4=False,
-        has_hw_mxfp4=False,
         has_hw_fp8=True,
         decode_m_threshold=8,
         hw_fp8_m_threshold=32,
-        hw_fp4_m_threshold=0,
-        recommended_native_formats=("FP8_E4M3", "FP8_E4M3_BLOCK", "NVFP4", "MXFP4", "MXFP8_E4M3", "BF16"),
+        recommended_native_formats=("FP8_E4M3", "FP8_E4M3_BLOCK", "BF16"),
         aliases=("sm_89", "ada", "rtx4070", "rtx4090", "l40s"),
     ),
     PqxHardwareProfile(
@@ -131,14 +111,10 @@ _PROFILES = (
         memory_bandwidth_gb_s=640.0,
         fp16_tflops=97.0,
         fp8_tflops=194.0,
-        fp4_tflops=0.0,
-        has_hw_fp4=False,
-        has_hw_mxfp4=False,
         has_hw_fp8=True,
         decode_m_threshold=8,
         hw_fp8_m_threshold=32,
-        hw_fp4_m_threshold=0,
-        recommended_native_formats=("FP8_E4M3", "FP8_E4M3_BLOCK", "NVFP4", "MXFP4", "MXFP8_E4M3", "BF16"),
+        recommended_native_formats=("FP8_E4M3", "FP8_E4M3_BLOCK", "BF16"),
         aliases=("gfx1201", "rdna4", "rx9070xt"),
     ),
     PqxHardwareProfile(
@@ -150,14 +126,10 @@ _PROFILES = (
         memory_bandwidth_gb_s=256.0,
         fp16_tflops=59.0,
         fp8_tflops=0.0,
-        fp4_tflops=0.0,
-        has_hw_fp4=False,
-        has_hw_mxfp4=False,
         has_hw_fp8=False,
         decode_m_threshold=8,
         hw_fp8_m_threshold=0,
-        hw_fp4_m_threshold=0,
-        recommended_native_formats=("NVFP4", "MXFP4", "FP8_E4M3", "FP8_E4M3_BLOCK", "MXFP8_E4M3", "BF16"),
+        recommended_native_formats=("FP8_E4M3", "FP8_E4M3_BLOCK", "BF16"),
         aliases=("gfx1151", "rdna3.5", "strix_halo", "strix-halo"),
     ),
     PqxHardwareProfile(
@@ -169,14 +141,10 @@ _PROFILES = (
         memory_bandwidth_gb_s=153.6,
         fp16_tflops=32.0,
         fp8_tflops=0.0,
-        fp4_tflops=0.0,
-        has_hw_fp4=False,
-        has_hw_mxfp4=False,
         has_hw_fp8=False,
         decode_m_threshold=8,
         hw_fp8_m_threshold=0,
-        hw_fp4_m_threshold=0,
-        recommended_native_formats=("NVFP4", "MXFP4", "FP8_E4M3", "FP8_E4M3_BLOCK", "MXFP8_E4M3", "BF16"),
+        recommended_native_formats=("FP8_E4M3", "FP8_E4M3_BLOCK", "BF16"),
         aliases=("apple_metal", "apple-silicon", "apple_silicon", "m5", "metal", "mps"),
     ),
 )
@@ -202,7 +170,7 @@ def pqx_dispatch_regime(target: str | PqxHardwareProfile, fmt: str, batch_tokens
     """Select the hardware-maximal dispatch regime for ``fmt`` at token count ``M = batch_tokens``.
 
     Returns one of: ``"bf16_blas"``, ``"utq1_gemv"``, ``"utq1_prefill"``, ``"native_gemv"``,
-    ``"hw_fp4"``, ``"hw_fp8"``, ``"dequant_blas"``.
+    ``"hw_fp8"``, ``"dequant_blas"``.
     """
     if type(batch_tokens) is not int or batch_tokens <= 0:
         raise ValueError(f"batch_tokens must be a positive int, got {batch_tokens!r}")
@@ -215,22 +183,11 @@ def pqx_dispatch_regime(target: str | PqxHardwareProfile, fmt: str, batch_tokens
         raise ValueError(f"unsupported PQX format {fmt!r}")
     if batch_tokens <= p.decode_m_threshold:
         return "native_gemv"
-    if fmt == "NVFP4":
-        if p.has_hw_fp4 and batch_tokens >= p.hw_fp4_m_threshold:
-            return "hw_fp4"
-        return "dequant_blas"
-    if fmt == "MXFP4":
-        if p.has_hw_mxfp4 and batch_tokens >= p.hw_fp4_m_threshold:
-            return "hw_fp4"
-        return "dequant_blas"
     if fmt == "FP8_E4M3":
         if p.has_hw_fp8 and batch_tokens >= p.hw_fp8_m_threshold:
             return "hw_fp8"
         return "dequant_blas"
-    if fmt in ("FP8_E4M3_BLOCK", "MXFP8_E4M3"):
-        # P1-1: WS-16 native_fp hw_fp8_gemm_into supports fp8_e4m3_channel only;
-        # block-128 FP8 and MXFP8 route prefill to W8A16 dequant_blas.
-        return "dequant_blas"
+    # P1-1: WS-16 native_fp hw_fp8_gemm_into supports fp8_e4m3_channel only.
     return "dequant_blas"
 
 
@@ -239,18 +196,15 @@ def pqx_candidate_menu(
     *,
     utq1_rates: tuple[int | float, ...] = (2, 2.5, 3, 3.5, 4, 4.5, 5, 6),
     include_bf16: bool = True,
-    include_mx: bool = True,
     include_fp8_block: bool = True,
 ) -> tuple[str, ...]:
-    """Build a hardware-aware PACT v2 candidate menu combining UTQ1 + native 4/8-bit + BF16."""
+    """Build a hardware-aware PACT v2 candidate menu combining UTQ1 + native 8-bit + BF16."""
     from .utq_spec import format_utq_name
 
     p = resolve_pqx_hardware_profile(target)
     menu = [format_utq_name(r) for r in utq1_rates]
     for fmt in p.recommended_native_formats:
         if fmt == "BF16" and not include_bf16:
-            continue
-        if fmt in ("MXFP4", "MXFP8_E4M3") and not include_mx:
             continue
         if fmt == "FP8_E4M3_BLOCK" and not include_fp8_block:
             continue
@@ -269,7 +223,7 @@ def estimate_pqx_linear_ms(
     """Analytical roofline latency estimate (ms) for one PQX linear projection on ``target``.
 
     Uses exact wire bytes for memory-bandwidth time and hardware-matched tensor-core throughput
-    (FP4 TC on Blackwell, FP8 TC on Blackwell/Ada/RDNA4, FP16/BF16 TC on Ampere/RDNA3.5/Metal)
+    (FP8 TC on Blackwell/Ada/RDNA4, FP16/BF16 TC on Ampere/RDNA3.5/Metal)
     for compute time.
     """
     p = resolve_pqx_hardware_profile(target)
@@ -282,9 +236,7 @@ def estimate_pqx_linear_ms(
     mem_ms = ((weight_bytes + act_bytes) / (p.memory_bandwidth_gb_s * 1e9)) * 1e3
 
     flops = 2.0 * batch_tokens * in_features * out_features
-    if regime == "hw_fp4" and p.fp4_tflops > 0:
-        tflops = p.fp4_tflops
-    elif regime == "hw_fp8" and p.fp8_tflops > 0:
+    if regime == "hw_fp8" and p.fp8_tflops > 0:
         tflops = p.fp8_tflops
     else:
         tflops = p.fp16_tflops

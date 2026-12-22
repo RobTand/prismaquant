@@ -1292,7 +1292,7 @@ def native_cell(weight):
 
 
 def native_renders(weights, formats):
-    """PQX native leaves (``BF16``, ``FP8_E4M3``, ``FP8_E4M3_BLOCK``, ``MXFP8_E4M3``, ``NVFP4``, ``MXFP4``)
+    """PQX native leaves (``BF16``, ``FP8_E4M3``, ``FP8_E4M3_BLOCK``)
     render through the exact Stage-3 wire encoder in the source dtype.
 
     No producer wire exists for them in Stage 1; Stage 3 emits the same wire-exact bytes."""

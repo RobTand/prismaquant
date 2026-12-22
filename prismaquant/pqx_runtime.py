@@ -9,7 +9,7 @@ from .digests import DIRECT_ASCII_LAX
 
 PIN = dict(package="vllm_pqx", commit="5d510b6b4c3514765dee63d6a78a10036cd7b9e2",
            schema="vllm_pqx.utq1_runtime_contract.v1",
-           contract_sha256="fbac2109021eaf9518346fcbbba1747d85f39b597365014a03ffab6ca09eea75")
+           contract_sha256="ae6d76dc75631cf591aa0ac5ae3413afc24e4829e0466b681ae6a837d2ff5fc2")
 GATE_SCOPE, ROUTE_CENSUS_API = "bind_time_static_route_census", "vllm_pqx.ops.utq1_route_census"
 
 

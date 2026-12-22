@@ -48,9 +48,6 @@ def _exl3_format_entry(fmt, **policy):
             "BF16": 16,
             "FP8_E4M3": 8,
             "FP8_E4M3_BLOCK": 8,
-            "MXFP8_E4M3": 8,
-            "NVFP4": 4,
-            "MXFP4": 4,
         }[fmt]
         native_meta = NATIVE_LEAF_FORMATS[fmt]
         qfmt = "bf16" if native_meta is None else native_meta[0]

@@ -142,9 +142,9 @@ def test_moe_plan_tables_are_charged_once_per_layer_with_an_utq1_expert():
 def test_native_leaf_bytes_follow_the_wire_shapes():
     assert native_linear_bytes("BF16", 64, 32).resident_bytes == 2 * 64 * 32
     assert native_linear_bytes("FP8_E4M3", 64, 32).resident_bytes == 64 * 32 + 4 * 32
-    assert native_linear_bytes("NVFP4", 64, 32).resident_bytes == 64 * 32 // 2 + 64 * 32 // 16 + 4
-    nvfp4 = 64 * 64 // 2 + 64 * 64 // 16 + 4
-    assert validate_pqx_assignment({"p": "NVFP4"}, {"p": UNITS["l0.q_proj"]}, {}, True, 1, **EXT) == (nvfp4, (nvfp4,))
+    assert native_linear_bytes("FP8_E4M3_BLOCK", 64, 32).resident_bytes == 64 * 32 + 4
+    block = 64 * 64 + 4
+    assert validate_pqx_assignment({"p": "FP8_E4M3_BLOCK"}, {"p": UNITS["l0.q_proj"]}, {}, True, 1, **EXT) == (block, (block,))
     units = _moe_units()
     bf16_down = native_linear_bytes(BF16, units["L0.experts.0.down"]["in_features"],
                                     units["L0.experts.0.down"]["out_features"]).resident_bytes
@@ -153,7 +153,7 @@ def test_native_leaf_bytes_follow_the_wire_shapes():
     ) == (bf16_down, (bf16_down,))
     with pytest.raises(CoverageError, match="native_fp8_fp4"):
         validate_pqx_assignment(
-            {"L0.experts.0.down": "NVFP4"}, units, {"L0.experts.0.down": ("L0", 0, "down")}, True, 1, **EXT
+            {"L0.experts.0.down": "FP8_E4M3_BLOCK"}, units, {"L0.experts.0.down": ("L0", 0, "down")}, True, 1, **EXT
         )
 
 

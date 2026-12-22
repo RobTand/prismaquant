@@ -1,4 +1,4 @@
-"""A mixed PQX menu (UTQ1, BF16, FP8_E4M3, NVFP4) plans, renders and scores with Tessera blocked (R1 P1-02)."""
+"""A mixed PQX menu (UTQ1, BF16, FP8_E4M3, FP8_E4M3_BLOCK) plans, renders and scores with Tessera blocked (R1 P1-02)."""
 import subprocess
 import sys
 from pathlib import Path
@@ -17,8 +17,8 @@ from prismaquant.pact_campaign_plan import _exl3_format_entry, format_entry
 from prismaquant.pact_campaign_probe import measure_b2, stage1_quantizers
 from prismaquant.pact_campaign_wire import render_groups, scored_wires
 
-menu = ["UTQ1_KA4_M0000", "BF16", "FP8_E4M3", "NVFP4"]
-assert [_exl3_format_entry(f)["q256"] for f in menu] == [1024, 4096, 2048, 1024]  # The PQX plan's entries.
+menu = ["UTQ1_KA4_M0000", "BF16", "FP8_E4M3", "FP8_E4M3_BLOCK"]
+assert [_exl3_format_entry(f)["q256"] for f in menu] == [1024, 4096, 2048, 2048]  # The PQX plan's entries.
 for native in menu[1:]:  # Outside the PQX plan a native name is no trellis or Tessera format.
     try:
         format_entry(native)
@@ -44,12 +44,12 @@ x = torch.randn(4, 64).bfloat16()
 g = torch.randn(2, 4, 32)
 scores, seen = measure_b2(torch.zeros(1, 4, dtype=torch.long), {}, renders, menu, {}, 2,
                           windows=[[(("p",), x, (weight,), g)]])
-assert set(scores) == {("p", f) for f in menu} and scores["p", "BF16"] == 0.0 and scores["p", "NVFP4"] > 0
+assert set(scores) == {("p", f) for f in menu} and scores["p", "BF16"] == 0.0 and scores["p", "FP8_E4M3_BLOCK"] > 0
 absent = {}  # An absent expert: trellis headers are verified, native leaves have no producer role.
 for group in render_groups(catalog, menu, "p", root):
     for name, row in pact_campaign_probe._unrouted_cells({"p": weight}, [f for f, _ in group], root, catalog, {}).items():
         absent.setdefault(name, {}).update(row)
-assert absent["p"].keys() == set(menu) and absent["p"]["NVFP4"] == {"shape": [32, 64], "render": "stock_quantizer"}
+assert absent["p"].keys() == set(menu) and absent["p"]["FP8_E4M3_BLOCK"] == {"shape": [32, 64], "render": "stock_quantizer"}
 assert not any(name == "tessera" or name.startswith("tessera.") for name, mod in sys.modules.items() if mod)
 print("OK")
 """
@@ -75,7 +75,7 @@ def test_a_mixed_menu_passes_the_stage1_roster_catalog_and_reservation(tmp_path)
     from prismaquant.pact_campaign_wire import render_groups
     from prismaquant.pact_campaign_workspace import NATIVE_RENDER_FP32_COPIES, stage1_space
 
-    menu = ["UTQ1_KA4_M0000", "BF16", "FP8_E4M3", "NVFP4"]
+    menu = ["UTQ1_KA4_M0000", "BF16", "FP8_E4M3", "FP8_E4M3_BLOCK"]
     weight = torch.randn(32, 64, generator=torch.Generator().manual_seed(3)).bfloat16()
     key = CacheKey("p", 4, "utq1_cubic", "src", "cal", "enc", 0.025, 19021, "refit_p2", "ieee_fp32", quant_format="utq1")
     tensors = {"ext.trellis": torch.zeros(4, 2, 64, dtype=torch.int16),

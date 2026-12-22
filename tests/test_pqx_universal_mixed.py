@@ -32,7 +32,7 @@ from prismaquant.utq_spec import validate_pqx_1_0
 from tests.pqx_release_fixtures import CONFIG, PRIVATE, utq
 
 
-@pytest.mark.parametrize("fmt", ["BF16", "FP8_E4M3", "FP8_E4M3_BLOCK", "MXFP8_E4M3", "NVFP4", "MXFP4"])
+@pytest.mark.parametrize("fmt", ["BF16", "FP8_E4M3", "FP8_E4M3_BLOCK"])
 def test_native_encoder_wire_exact_and_vllm_pqx_zero_ulp_parity(fmt):
     """Every native PQX encoder produces valid wire planes matching vllm_pqx.delegate.dequant_native_reference to 0 ULP."""
     from vllm_pqx.delegate import DelegateKey, dequant_native_reference
@@ -49,42 +49,23 @@ def test_native_encoder_wire_exact_and_vllm_pqx_zero_ulp_parity(fmt):
     rel_err = (ref_pq - w.double()).norm() / w.double().norm()
     if fmt == "BF16":
         assert rel_err == 0.0
-    elif fmt in ("FP8_E4M3", "FP8_E4M3_BLOCK", "MXFP8_E4M3"):
-        assert rel_err < 0.05
     else:
-        assert rel_err < 0.16
+        assert rel_err < 0.05
 
     # Check exact 0-ULP parity with vllm_pqx.delegate.dequant_native_reference
     if fmt != "BF16":
         if fmt == "FP8_E4M3":
             dkey = DelegateKey("fp8_e4m3", "channel")
             vllm_ref = dequant_native_reference(dkey, tensors["weight"], tensors["weight_scale"])
-        elif fmt == "FP8_E4M3_BLOCK":
+        else:
             dkey = DelegateKey("fp8_e4m3", "block", None, (128, 128), "weight_scale_inv")
             vllm_ref = dequant_native_reference(dkey, tensors["weight"], tensors["weight_scale_inv"])
-        elif fmt == "MXFP8_E4M3":
-            assert bool((tensors["weight_scale"] != 0xFF).all().item())
-            dkey = DelegateKey("mxfp8_e4m3", "group", 32)
-            vllm_ref = dequant_native_reference(dkey, tensors["weight"], tensors["weight_scale"])
-        elif fmt == "NVFP4":
-            dkey = DelegateKey("nvfp4", "tensor_group", 16)
-            vllm_ref = dequant_native_reference(
-                dkey, tensors["weight_packed"], tensors["weight_scale"], tensors["weight_global_scale"]
-            )
-        else:
-            assert bool((tensors["weight_scale"] != 0xFF).all().item())
-            dkey = DelegateKey("mxfp4", "group", 32)
-            vllm_ref = dequant_native_reference(dkey, tensors["weight_packed"], tensors["weight_scale"])
         assert torch.equal(ref_pq, vllm_ref)
 
-    # Zero-matrix edge case (must stay finite and never emit 0xFF or zero global_scale)
+    # Zero-matrix edge case (must stay finite)
     _, z_tensors, _ = encode_native_pqx_leaf(fmt, torch.zeros((64, 64), dtype=torch.bfloat16))
     z_ref = dequant_native_pqx_leaf(fmt, z_tensors)
     assert torch.equal(z_ref, torch.zeros((64, 64), dtype=torch.float64))
-    if "weight_global_scale" in z_tensors:
-        assert float(z_tensors["weight_global_scale"].item()) > 0.0
-    if fmt in ("MXFP4", "MXFP8_E4M3"):
-        assert bool((z_tensors["weight_scale"] != 0xFF).all().item())
 
     # render_native_pqx_weight matches Stage-3 wire dequantization bit-for-bit
     assert torch.equal(render_native_pqx_weight(fmt, w), ref_pq.to(w.dtype))
@@ -94,17 +75,15 @@ def test_native_encoder_fail_closed_checks():
     bad_nan = torch.zeros((32, 32), dtype=torch.bfloat16)
     bad_nan[0, 0] = float("nan")
     with pytest.raises(ValueError, match="NaN or Inf"):
-        encode_native_pqx_leaf("NVFP4", bad_nan)
-    with pytest.raises(ValueError, match="divisible by 32"):
-        encode_native_pqx_leaf("MXFP4", torch.zeros((32, 16), dtype=torch.bfloat16))
-    with pytest.raises(ValueError, match="divisible by 16"):
-        encode_native_pqx_leaf("NVFP4", torch.zeros((32, 8), dtype=torch.bfloat16))
-    with pytest.raises(ValueError, match="unknown native PQX format"):
-        encode_native_pqx_leaf("INT3_FAKE", torch.zeros((32, 32), dtype=torch.bfloat16))
+        encode_native_pqx_leaf("FP8_E4M3", bad_nan)
+    for fmt in ("INT3_FAKE", "NVFP4", "MXFP4", "MXFP8_E4M3"):  # The lane has no FP4 or MX format.
+        with pytest.raises(ValueError, match="unknown native PQX format"):
+            encode_native_pqx_leaf(fmt, torch.zeros((32, 32), dtype=torch.bfloat16))
+        assert fmt not in NATIVE_LEAF_FORMATS
 
 
 def test_universal_mixed_compile_pqx_checkpoint_roundtrips_through_vllm_pqx(tmp_path):
-    """Single pqx-1.0 checkpoint combining UTQ1 + NVFP4 + MXFP4 + FP8 (channel & block) + MXFP8 + BF16
+    """Single pqx-1.0 checkpoint combining UTQ1 + FP8 (channel & block) + BF16
     across standalone Linear, stacked QKV/gate_up, and heterogeneous FusedMoE compiles and validates cleanly."""
     from vllm_pqx.spec import load_and_validate_checkpoint
 
@@ -113,18 +92,18 @@ def test_universal_mixed_compile_pqx_checkpoint_roundtrips_through_vllm_pqx(tmp_
     src.mkdir()
     h, inter = 128, 128
     leaf_shapes = {
-        # Stacked QKV: UTQ1 + NVFP4 + FP8_E4M3_BLOCK
+        # Stacked QKV: UTQ1 + FP8_E4M3 + FP8_E4M3_BLOCK
         "model.layers.0.self_attn.q_proj": (h, h),
         "model.layers.0.self_attn.k_proj": (h, h),
         "model.layers.0.self_attn.v_proj": (h, h),
-        # Standalone Linear: MXFP8_E4M3
+        # Standalone Linear: FP8_E4M3_BLOCK
         "model.layers.0.self_attn.o_proj": (h, h),
-        # Stacked gate_up: FP8_E4M3 + MXFP4
+        # Stacked gate_up: FP8_E4M3 + FP8_E4M3_BLOCK
         "model.layers.0.mlp.gate_proj": (inter, h),
         "model.layers.0.mlp.up_proj": (inter, h),
         # Standalone Linear: BF16
         "model.layers.0.mlp.down_proj": (h, inter),
-        # Heterogeneous FusedMoE experts: E0=UTQ1, E1=NVFP4, E2=MXFP4, E3=FP8_E4M3_BLOCK, E4=MXFP8_E4M3, E5=BF16
+        # Heterogeneous FusedMoE experts: E0=UTQ1, E1=FP8_E4M3, E2=E3=E4=FP8_E4M3_BLOCK, E5=BF16
         "model.layers.1.mlp.experts.0.gate_proj": (inter, h),
         "model.layers.1.mlp.experts.0.up_proj": (inter, h),
         "model.layers.1.mlp.experts.0.down_proj": (h, inter),
@@ -168,27 +147,27 @@ def test_universal_mixed_compile_pqx_checkpoint_roundtrips_through_vllm_pqx(tmp_
 
     allocation = {
         "model.layers.0.self_attn.q_proj": put_utq("model.layers.0.self_attn.q_proj", h, h),
-        "model.layers.0.self_attn.k_proj": dict(format="NVFP4"),
+        "model.layers.0.self_attn.k_proj": dict(format="FP8_E4M3"),
         "model.layers.0.self_attn.v_proj": dict(format="FP8_E4M3_BLOCK"),
-        "model.layers.0.self_attn.o_proj": dict(format="MXFP8_E4M3"),
+        "model.layers.0.self_attn.o_proj": dict(format="FP8_E4M3_BLOCK"),
         "model.layers.0.mlp.gate_proj": dict(format="FP8_E4M3"),
-        "model.layers.0.mlp.up_proj": dict(format="MXFP4"),
+        "model.layers.0.mlp.up_proj": dict(format="FP8_E4M3_BLOCK"),
         "model.layers.0.mlp.down_proj": dict(format="BF16"),
         "model.layers.1.mlp.experts.0.gate_proj": put_utq("model.layers.1.mlp.experts.0.gate_proj", h, inter),
         "model.layers.1.mlp.experts.0.up_proj": put_utq("model.layers.1.mlp.experts.0.up_proj", h, inter),
         "model.layers.1.mlp.experts.0.down_proj": put_utq("model.layers.1.mlp.experts.0.down_proj", inter, h),
-        "model.layers.1.mlp.experts.1.gate_proj": dict(format="NVFP4"),
-        "model.layers.1.mlp.experts.1.up_proj": dict(format="NVFP4"),
-        "model.layers.1.mlp.experts.1.down_proj": dict(format="NVFP4"),
-        "model.layers.1.mlp.experts.2.gate_proj": dict(format="MXFP4"),
-        "model.layers.1.mlp.experts.2.up_proj": dict(format="MXFP4"),
-        "model.layers.1.mlp.experts.2.down_proj": dict(format="MXFP4"),
+        "model.layers.1.mlp.experts.1.gate_proj": dict(format="FP8_E4M3"),
+        "model.layers.1.mlp.experts.1.up_proj": dict(format="FP8_E4M3"),
+        "model.layers.1.mlp.experts.1.down_proj": dict(format="FP8_E4M3"),
+        "model.layers.1.mlp.experts.2.gate_proj": dict(format="FP8_E4M3_BLOCK"),
+        "model.layers.1.mlp.experts.2.up_proj": dict(format="FP8_E4M3_BLOCK"),
+        "model.layers.1.mlp.experts.2.down_proj": dict(format="FP8_E4M3_BLOCK"),
         "model.layers.1.mlp.experts.3.gate_proj": dict(format="FP8_E4M3_BLOCK"),
         "model.layers.1.mlp.experts.3.up_proj": dict(format="FP8_E4M3_BLOCK"),
         "model.layers.1.mlp.experts.3.down_proj": dict(format="FP8_E4M3_BLOCK"),
-        "model.layers.1.mlp.experts.4.gate_proj": dict(format="MXFP8_E4M3"),
-        "model.layers.1.mlp.experts.4.up_proj": dict(format="MXFP8_E4M3"),
-        "model.layers.1.mlp.experts.4.down_proj": dict(format="MXFP8_E4M3"),
+        "model.layers.1.mlp.experts.4.gate_proj": dict(format="FP8_E4M3_BLOCK"),
+        "model.layers.1.mlp.experts.4.up_proj": dict(format="FP8_E4M3_BLOCK"),
+        "model.layers.1.mlp.experts.4.down_proj": dict(format="FP8_E4M3_BLOCK"),
         "model.layers.1.mlp.experts.5.gate_proj": dict(format="BF16"),
         "model.layers.1.mlp.experts.5.up_proj": dict(format="BF16"),
         "model.layers.1.mlp.experts.5.down_proj": dict(format="BF16"),
@@ -206,7 +185,7 @@ def test_universal_mixed_compile_pqx_checkpoint_roundtrips_through_vllm_pqx(tmp_
 
     spec = load_and_validate_checkpoint(out)
     formats_found = {leaf.quant_format for leaf in spec.leaves.values()}
-    assert formats_found == {"utq1", "nvfp4", "mxfp4", "fp8_e4m3", "mxfp8_e4m3", "bf16"}
+    assert formats_found == {"utq1", "fp8_e4m3", "bf16"}
     assert spec.leaves["model.layers.0.self_attn.v_proj"].plan.weight_scale_name == "weight_scale_inv"
     assert spec.leaves["model.layers.0.mlp.gate_proj"].plan.weight_scale_name == "weight_scale"
 
@@ -226,27 +205,26 @@ def test_binder_admits_native_and_heterogeneous_moe_experts_and_enforces_tokens(
             )
     _, roles = pqx_cohorts(units, True, compat_profile="extended", must_understand=["per_expert_mixed_k", "native_fp8_fp4"])
 
-    # All-NVFP4 MoE (no per_expert_mixed_k needed, native_fp8_fp4 required)
-    all_nvfp4 = dict.fromkeys(units, "NVFP4")
+    # All-block-FP8 MoE (no per_expert_mixed_k needed, native_fp8_fp4 required)
+    all_block = dict.fromkeys(units, "FP8_E4M3_BLOCK")
     wire, res = validate_pqx_assignment(
-        all_nvfp4, units, roles, True, 2,
+        all_block, units, roles, True, 2,
         compat_profile="extended", must_understand=["native_fp8_fp4"], runtime=PQX_RUNTIME,
     )
     expected_wire = sum(
-        native_linear_bytes("NVFP4", u["in_features"], u["out_features"]).disk_bytes for u in units.values()
+        native_linear_bytes("FP8_E4M3_BLOCK", u["in_features"], u["out_features"]).disk_bytes for u in units.values()
     )
-    # Each TP rank replicates the 4 B scalar weight_global_scale [1] per NVFP4 leaf.
-    assert wire == expected_wire and res[0] == res[1] and res[0] * 2 == wire + len(units) * 4
+    assert wire == expected_wire and res[0] == res[1] and res[0] * 2 == wire
 
     # Missing native_fp8_fp4 token fails closed
     with pytest.raises(ValueError, match="native_fp8_fp4"):
         validate_pqx_assignment(
-            all_nvfp4, units, roles, True, 2,
+            all_block, units, roles, True, 2,
             compat_profile="extended", must_understand=[], runtime=PQX_RUNTIME,
         )
 
     # Heterogeneous MoE with ONE UTQ1 rate + native formats does NOT require per_expert_mixed_k (P1-16)
-    per_e = {0: "UTQ1_KA4_M0000", 1: "MXFP4", 2: "FP8_E4M3_BLOCK", 3: "BF16"}
+    per_e = {0: "UTQ1_KA4_M0000", 1: "FP8_E4M3", 2: "FP8_E4M3_BLOCK", 3: "BF16"}
     mixed = {n: per_e[roles[n][1]] for n in units}
     wire_m, res_m = validate_pqx_assignment(
         mixed, units, roles, True, 2,
@@ -269,15 +247,12 @@ def test_binder_admits_native_and_heterogeneous_moe_experts_and_enforces_tokens(
     assert wire_m2 > 0 and res_m2[0] == res_m2[1]
 
 
-def test_plan_wire_and_mixed_codec_support_all_six_native_formats():
-    """All 6 native PQX formats work cleanly through _exl3_format_entry, pqx_codec, and native_renders."""
+def test_plan_wire_and_mixed_codec_support_all_served_native_formats():
+    """Each served native PQX format works cleanly through _exl3_format_entry, pqx_codec, and native_renders."""
     expected_q256 = {
         "BF16": 4096,
         "FP8_E4M3": 2048,
         "FP8_E4M3_BLOCK": 2048,
-        "MXFP8_E4M3": 2048,
-        "NVFP4": 1024,
-        "MXFP4": 1024,
     }
     assert set(NATIVE_LEAF_FORMATS) == set(expected_q256)
     for fmt, q256 in expected_q256.items():
@@ -285,8 +260,6 @@ def test_plan_wire_and_mixed_codec_support_all_six_native_formats():
     # P1-14: block FP8 keeps a distinct codec tag from channel FP8
     assert pqx_codec("FP8_E4M3") == "fp8_e4m3"
     assert pqx_codec("FP8_E4M3_BLOCK") == "fp8_e4m3_block"
-    assert pqx_codec("MXFP4") == "mxfp4"
-    assert pqx_codec("MXFP8_E4M3") == "mxfp8_e4m3"
 
     w = torch.randn((128, 128), generator=torch.Generator().manual_seed(9)).bfloat16()
     renders, cells = native_renders({"proj": w}, list(expected_q256))
@@ -312,53 +285,41 @@ def test_seven_hardware_aware_pact_v2_profiles():
     assert resolve_pqx_hardware_profile("sm_120").name == "blackwell_sm120"
     assert resolve_pqx_hardware_profile("sm_121a").name == "gb10"
 
-    # P1-1: GB10 (sm_121a) tracks has_hw_mxfp4=False separately from has_hw_fp4=True (WS-16 live receipt).
-    gb10 = resolve_pqx_hardware_profile("gb10")
-    assert gb10.has_hw_fp4 is True and gb10.has_hw_mxfp4 is False and gb10.has_hw_fp8 is True
-    sm120 = resolve_pqx_hardware_profile("blackwell_sm120")
-    assert sm120.has_hw_fp4 is True and sm120.has_hw_mxfp4 is True and sm120.has_hw_fp8 is True
-    for non_bw in ("rtx3080_sm86", "ada_sm89", "rx9070xt_gfx1201", "strix_halo_gfx1151", "apple_m5_metal"):
-        p_non_bw = resolve_pqx_hardware_profile(non_bw)
-        assert p_non_bw.has_hw_fp4 is False and p_non_bw.has_hw_mxfp4 is False
-
-    # Dispatch regimes across decode (M=1, M=8) and prefill (M=64, M=512); P1-1 block/MXFP8 & GB10 MXFP4 -> dequant_blas
-    assert pqx_dispatch_regime("gb10", "NVFP4", 1) == "native_gemv"
-    assert pqx_dispatch_regime("gb10", "NVFP4", 64) == "hw_fp4"
-    assert pqx_dispatch_regime("gb10", "MXFP4", 64) == "dequant_blas"
-    assert pqx_dispatch_regime("blackwell_sm120", "MXFP4", 64) == "hw_fp4"
+    # Dispatch regimes across decode (M=1, M=8) and prefill (M=64, M=512); P1-1 block FP8 -> dequant_blas
+    assert pqx_dispatch_regime("gb10", "FP8_E4M3", 1) == "native_gemv"
+    assert pqx_dispatch_regime("blackwell_sm120", "FP8_E4M3", 64) == "hw_fp8"
     assert pqx_dispatch_regime("gb10", "FP8_E4M3", 64) == "hw_fp8"
     assert pqx_dispatch_regime("gb10", "FP8_E4M3_BLOCK", 64) == "dequant_blas"
-    assert pqx_dispatch_regime("gb10", "MXFP8_E4M3", 64) == "dequant_blas"
-    assert estimate_pqx_linear_ms("gb10", "NVFP4", 4096, 4096, 512) < estimate_pqx_linear_ms("gb10", "MXFP4", 4096, 4096, 512)
+    assert estimate_pqx_linear_ms("gb10", "FP8_E4M3", 4096, 4096, 512) < estimate_pqx_linear_ms("gb10", "FP8_E4M3_BLOCK", 4096, 4096, 512)
+    for fmt in ("NVFP4", "MXFP4", "MXFP8_E4M3"):
+        with pytest.raises(ValueError, match="unsupported PQX format"):
+            pqx_dispatch_regime("gb10", fmt, 64)
     assert pqx_dispatch_regime("ada_sm89", "FP8_E4M3", 64) == "hw_fp8"
     assert pqx_dispatch_regime("ada_sm89", "FP8_E4M3_BLOCK", 64) == "dequant_blas"
-    assert pqx_dispatch_regime("ada_sm89", "NVFP4", 64) == "dequant_blas"
     assert pqx_dispatch_regime("rx9070xt_gfx1201", "FP8_E4M3", 64) == "hw_fp8"
     assert pqx_dispatch_regime("rx9070xt_gfx1201", "FP8_E4M3_BLOCK", 64) == "dequant_blas"
-    assert pqx_dispatch_regime("rx9070xt_gfx1201", "MXFP4", 64) == "dequant_blas"
     assert pqx_dispatch_regime("rtx3080_sm86", "FP8_E4M3", 64) == "dequant_blas"
-    assert pqx_dispatch_regime("strix_halo_gfx1151", "NVFP4", 4) == "native_gemv"
-    assert pqx_dispatch_regime("strix_halo_gfx1151", "NVFP4", 64) == "dequant_blas"
-    assert pqx_dispatch_regime("apple_m5_metal", "MXFP4", 1) == "native_gemv"
+    assert pqx_dispatch_regime("strix_halo_gfx1151", "FP8_E4M3_BLOCK", 4) == "native_gemv"
+    assert pqx_dispatch_regime("strix_halo_gfx1151", "FP8_E4M3_BLOCK", 64) == "dequant_blas"
+    assert pqx_dispatch_regime("apple_m5_metal", "FP8_E4M3_BLOCK", 1) == "native_gemv"
     assert pqx_dispatch_regime("apple_m5_metal", "FP8_E4M3", 128) == "dequant_blas"
 
     # Candidate menus include UTQ1 + all native formats + BF16
     for name in PQX_HARDWARE_PROFILES:
         menu = pqx_candidate_menu(name)
-        assert "UTQ1_KA4_M0000" in menu and "NVFP4" in menu and "MXFP4" in menu and "FP8_E4M3" in menu and "BF16" in menu
+        assert {"UTQ1_KA4_M0000", *NATIVE_LEAF_FORMATS} <= set(menu) and not {"NVFP4", "MXFP4", "MXFP8_E4M3"} & set(menu)
 
     # Roofline latency checks: decode M=1 is bandwidth-ordered (4-bit < 8-bit < 16-bit) on every silicon
     for name in PQX_HARDWARE_PROFILES:
-        t4 = estimate_pqx_linear_ms(name, "NVFP4", 4096, 4096, 1)
+        t4 = estimate_pqx_linear_ms(name, "UTQ1_KA4_M0000", 4096, 4096, 1)
         t8 = estimate_pqx_linear_ms(name, "FP8_E4M3", 4096, 4096, 1)
         t16 = estimate_pqx_linear_ms(name, "BF16", 4096, 4096, 1)
         assert t4 < t8 < t16
 
-    # Prefill M=512 on Blackwell (gb10 & sm_120): HW FP4 < HW FP8 < BF16
+    # Prefill M=512 on Blackwell (gb10 & sm_120): HW FP8 < BF16
     for bw_name in ("gb10", "blackwell_sm120"):
         assert (
-            estimate_pqx_linear_ms(bw_name, "NVFP4", 4096, 4096, 512)
-            < estimate_pqx_linear_ms(bw_name, "FP8_E4M3", 4096, 4096, 512)
+            estimate_pqx_linear_ms(bw_name, "FP8_E4M3", 4096, 4096, 512)
             < estimate_pqx_linear_ms(bw_name, "BF16", 4096, 4096, 512)
         )
     # Prefill M=512 on RDNA 4 (rx9070xt_gfx1201): HW FP8 < BF16
@@ -373,14 +334,6 @@ def test_p1_18_extreme_range_native_encode_and_overflow_rejection():
     g = torch.Generator().manual_seed(18)
     base = torch.randn((32, 32), generator=g, dtype=torch.float32)
 
-    for scale in (1e-10, 1e12):
-        w = base * scale
-        _, tensors, _ = encode_native_pqx_leaf("NVFP4", w)
-        rec = dequant_native_pqx_leaf("NVFP4", tensors)
-        assert bool(torch.isfinite(rec).all().item())
-        rel_err = float((rec - w.double()).norm().item() / w.double().norm().item())
-        assert rel_err < 0.18, f"NVFP4 scale={scale} rel_err={rel_err}"
-
     for fmt in ("FP8_E4M3", "FP8_E4M3_BLOCK"):
         w_small = base * 1e-16
         _, tensors, _ = encode_native_pqx_leaf(fmt, w_small)
@@ -388,35 +341,27 @@ def test_p1_18_extreme_range_native_encode_and_overflow_rejection():
         rel_err = float((rec - w_small.double()).norm().item() / w_small.double().norm().item())
         assert rel_err < 0.06, f"{fmt} 1e-16 rel_err={rel_err}"
 
-    # Unrepresentable tiny NVFP4 weight (global_scale would overflow FP32 max) must fail closed
+    # A weight whose scale is below the FP32 normal range must fail closed
     w_tiny = torch.full((32, 32), 1e-36, dtype=torch.float32)
-    with pytest.raises(ValueError, match="outside FP32 normal range"):
-        encode_native_pqx_leaf("NVFP4", w_tiny)
+    with pytest.raises(ValueError, match="outside representable FP32 normal range"):
+        encode_native_pqx_leaf("FP8_E4M3", w_tiny)
 
 
 def test_p1_19_dequant_rejects_nonfinite_scales_and_preserves_zero_groups():
-    """P1-19: dequant_native_pqx_leaf fails closed on NaN/Inf/non-positive global scales while allowing zero groups."""
+    """P1-19: dequant_native_pqx_leaf fails closed on non-finite scales while allowing zero groups."""
     w = torch.randn((32, 32), generator=torch.Generator().manual_seed(19)).bfloat16()
     w[:16] = 0.0  # explicit all-zero rows
-    _, nv, _ = encode_native_pqx_leaf("NVFP4", w)
-    rec = dequant_native_pqx_leaf("NVFP4", nv)
+    _, fp8, _ = encode_native_pqx_leaf("FP8_E4M3", w)
+    rec = dequant_native_pqx_leaf("FP8_E4M3", fp8)
     assert torch.equal(rec[:16], torch.zeros((16, 32), dtype=torch.float64))
 
-    bad_gs = dict(nv, weight_global_scale=torch.tensor([0.0], dtype=torch.float32))
-    with pytest.raises(ValueError, match="weight_global_scale"):
-        dequant_native_pqx_leaf("NVFP4", bad_gs)
-    bad_nan_gs = dict(nv, weight_global_scale=torch.tensor([float("nan")], dtype=torch.float32))
-    with pytest.raises(ValueError, match="weight_global_scale"):
-        dequant_native_pqx_leaf("NVFP4", bad_nan_gs)
-
-    _, fp8, _ = encode_native_pqx_leaf("FP8_E4M3", w)
     bad_s = fp8["weight_scale"].clone()
     bad_s[0] = float("inf")
     with pytest.raises(ValueError, match="non-finite"):
         dequant_native_pqx_leaf("FP8_E4M3", dict(fp8, weight_scale=bad_s))
 
 
-def test_p1_12_p1_13_stage1_fp8_block_execution_routes_and_input_global_scale(tmp_path):
+def test_p1_12_p1_13_stage1_fp8_block_execution_routes():
     """P1-12 & P1-13: FP8_E4M3_BLOCK resolves in Stage 1 without mutating stock REGISTRY; execution_routes bind A16 vs HW-TC."""
     from prismaquant import format_registry, stock_formats
     from prismaquant.joint_served_activation import static_activation_contract_for
@@ -430,48 +375,28 @@ def test_p1_12_p1_13_stage1_fp8_block_execution_routes_and_input_global_scale(tm
     assert static_activation_contract_for("FP8_E4M3_BLOCK") is None
     assert "FP8_E4M3_BLOCK" not in stock_formats.REGISTRY
 
-    # Stage 1 quantizers with execution_routes bind NVFP4 W4A16 (no static act contract) vs hw_fp4 (static contract)
-    menus = {"l0.proj": ("UTQ1_KA4_M0000", "FP8_E4M3_BLOCK", "NVFP4", "FP8_E4M3", "MXFP4", "MXFP8_E4M3", "BF16")}
+    # Stage 1 quantizers with execution_routes bind FP8 W8A16 (native_gemv) or dynamic W8A8 (hw_fp8): neither has a static contract
+    menus = {"l0.proj": ("UTQ1_KA4_M0000", "FP8_E4M3_BLOCK", "FP8_E4M3", "BF16")}
     structs = {"l0.proj": "dense"}
     static_a16, _ = stage1_quantizers(
         menus, structs,
-        execution_routes={"NVFP4": "native_gemv", "FP8_E4M3": "native_gemv", "MXFP4": "native_gemv", "MXFP8_E4M3": "native_gemv"},
+        execution_routes={"FP8_E4M3": "native_gemv", "FP8_E4M3_BLOCK": "native_gemv"},
     )
     assert static_a16["l0.proj"] == set()
     static_hw, _ = stage1_quantizers(
         menus, structs,
-        execution_routes={"NVFP4": "hw_fp4", "FP8_E4M3": "hw_fp8"},
+        execution_routes={"FP8_E4M3": "hw_fp8"},
     )
-    # NVFP4 hw_fp4 binds static per-tensor activation contract; FP8_E4M3 hw_fp8 is dynamic W8A8 (act_bits=8, no static max)
-    assert static_hw["l0.proj"] == {"NVFP4"}
+    assert static_hw["l0.proj"] == set()
     assert synthesize_pqx_native_format("FP8_E4M3", execution_route="hw_fp8").act_bits == 8
     assert synthesize_pqx_native_format("FP8_E4M3", execution_route="native_gemv").act_bits is None
-    assert synthesize_pqx_native_format("NVFP4", execution_route="hw_fp4").act_bits == 4
-    assert synthesize_pqx_native_format("NVFP4", execution_route="native_gemv").act_bits is None
 
     # Refuses invalid route combinations
     with pytest.raises(ValueError, match="W8A16 only"):
         synthesize_pqx_native_format("FP8_E4M3_BLOCK", execution_route="hw_fp8")
-    with pytest.raises(ValueError, match="W8A16 only"):
-        synthesize_pqx_native_format("MXFP8_E4M3", execution_route="hw_fp8")
-
-    # P1-13: compile_pqx_checkpoint emits input_global_scale when supplied in allocation entry
-    src = tmp_path / "src"
-    src.mkdir()
-    w = (torch.randn((64, 64), generator=torch.Generator().manual_seed(13)) * 0.2).bfloat16()
-    save_file({"l0.proj.weight": w}, str(src / "model.safetensors"))
-    (src / "config.json").write_text(json.dumps(CONFIG))
-    out = tmp_path / "out"
-    compile_pqx_checkpoint(
-        src, tmp_path / "pool",
-        {"l0.proj": dict(format="NVFP4", input_global_scale=0.125)},
-        out, private=PRIVATE, sidecar_compression="zstd",
-    )
-    sidecar = read_exl3_sidecar(out)
-    shards, markers, _, _ = read_checkpoint_headers(out)
-    all_tensors = {k for hdr in shards.values() for k in hdr["tensors"]}
-    assert "l0.proj.input_global_scale" in all_tensors
-    validate_pqx_1_0(json.loads((out / "config.json").read_text()), sidecar, shards, markers)
+    for fmt in ("NVFP4", "MXFP4", "MXFP8_E4M3"):
+        with pytest.raises(ValueError, match="unknown PQX native format"):
+            synthesize_pqx_native_format(fmt, execution_route="native_gemv")
 
 
 def test_p1_15_binder_native_tp_alignment_expert_bias_and_max_buckets():
@@ -495,7 +420,7 @@ def test_p1_15_binder_native_tp_alignment_expert_bias_and_max_buckets():
     _, roles_bias = pqx_cohorts(units_bias, True, compat_profile="extended", must_understand=["native_fp8_fp4"])
     with pytest.raises(ValueError, match="does not support bias"):
         validate_pqx_assignment(
-            dict.fromkeys(units_bias, "MXFP4"), units_bias, roles_bias, True, 1,
+            dict.fromkeys(units_bias, "FP8_E4M3_BLOCK"), units_bias, roles_bias, True, 1,
             compat_profile="extended", must_understand=["native_fp8_fp4"], runtime=PQX_RUNTIME,
         )
 
@@ -505,7 +430,7 @@ def test_p1_15_binder_native_tp_alignment_expert_bias_and_max_buckets():
         for e in range(3) for p in ("gate", "up", "down")
     }
     _, roles_moe = pqx_cohorts(units_moe, True, compat_profile="extended", must_understand=["native_fp8_fp4"])
-    per_e = {0: "NVFP4", 1: "MXFP4", 2: "BF16"}
+    per_e = {0: "FP8_E4M3", 1: "FP8_E4M3_BLOCK", 2: "BF16"}
     asgn = {n: per_e[roles_moe[n][1]] for n in units_moe}
     with pytest.raises(ValueError, match="max_buckets_per_layer"):
         validate_pqx_assignment(
@@ -555,7 +480,7 @@ def test_p1_7_bf16_canonical_cast_and_p2_render_zero_sha256(monkeypatch, tmp_pat
 
     monkeypatch.setattr(pqx_native_encode, "_plane_sha256", _boom)
     w_fp32 = torch.randn((64, 64), generator=torch.Generator().manual_seed(7), dtype=torch.float32) * 0.2
-    for fmt in ("BF16", "FP8_E4M3", "FP8_E4M3_BLOCK", "MXFP8_E4M3", "NVFP4", "MXFP4"):
+    for fmt in ("BF16", "FP8_E4M3", "FP8_E4M3_BLOCK"):
         r = render_native_pqx_weight(fmt, w_fp32)
         assert r.shape == (64, 64) and r.dtype == torch.float32
 
@@ -632,7 +557,7 @@ def test_p1_3_cross_repo_zero_byte_moe_resident_reconciliation(tmp_path):
 
         # Independently derive exact vllm-pqx GPU resident bytes from the compiled safetensors + runtime_contract:
         # Bucket A (UTQ1): aligned_slab_slot for (ext.trellis, su, sv) + 1 slab SLAB_ALIGNMENT + utq1_moe_table_bytes
-        # Bucket B (homogeneous native/BF16): raw plane bytes (with shared 4 B gate/up global scale for NVFP4!) + native_fp_moe_table_bytes
+        # Bucket B (homogeneous native/BF16): raw plane bytes + native_fp_moe_table_bytes
         e_a, e_b = 0, 0
         expected_live = 0
         for e, fmt in enumerate(expert_formats):
@@ -647,12 +572,6 @@ def test_p1_3_cross_repo_zero_byte_moe_resident_reconciliation(tmp_path):
                 for proj in ("gate_proj", "up_proj", "down_proj"):
                     prefix = f"model.layers.0.mlp.experts.{e}.{proj}"
                     expected_live += sum(v.nbytes for k, v in raw.items() if k.startswith(prefix + "."))
-                if fmt == "NVFP4":
-                    # P1-3: compiled gated NVFP4 expert MUST emit identical gate/up global scale so fused w13 shares one 4 B scalar!
-                    gs_g = raw[f"model.layers.0.mlp.experts.{e}.gate_proj.weight_global_scale"]
-                    gs_u = raw[f"model.layers.0.mlp.experts.{e}.up_proj.weight_global_scale"]
-                    assert torch.equal(gs_g, gs_u), "gated NVFP4 gate_proj and up_proj must share weight_global_scale"
-                    expected_live -= 4
         if e_a:
             expected_live += rc.SLAB_ALIGNMENT + rc.utq1_moe_table_bytes(e_a, 3, E)
         if e_b:
@@ -667,16 +586,12 @@ def test_p1_3_cross_repo_zero_byte_moe_resident_reconciliation(tmp_path):
         )
         return expected_live, res[0], units, roles, asgn
 
-    # Case (a): 1 all-MXFP4 expert (+132 B Bucket B table)
-    live_a, priced_a, _, _, _ = _measure_compiled_resident("mxfp4_1e", ["MXFP4"])
-    assert live_a == priced_a, f"MXFP4 1-expert resident mismatch: live={live_a} priced={priced_a}"
+    # Case (a): 1 all-block-FP8 expert (+132 B Bucket B table)
+    live_a, priced_a, _, _, _ = _measure_compiled_resident("block_1e", ["FP8_E4M3_BLOCK"])
+    assert live_a == priced_a, f"block FP8 1-expert resident mismatch: live={live_a} priced={priced_a}"
 
-    # Case (b): 1 gated NVFP4 expert (shared gate_up weight_global_scale: -4 B + 132 B table)
-    live_b, priced_b, _, _, _ = _measure_compiled_resident("nvfp4_1e", ["NVFP4"])
-    assert live_b == priced_b, f"NVFP4 1-expert resident mismatch: live={live_b} priced={priced_b}"
-
-    # Case (c): 6-expert heterogeneous UTQ1 + NVFP4 + MXFP4 + FP8_E4M3_BLOCK + MXFP8_E4M3 + BF16 MoE
-    fmts_6 = ["UTQ1_KA4_M0000", "NVFP4", "MXFP4", "FP8_E4M3_BLOCK", "MXFP8_E4M3", "BF16"]
+    # Case (b): 6-expert heterogeneous UTQ1 + FP8_E4M3 + FP8_E4M3_BLOCK + BF16 MoE
+    fmts_6 = ["UTQ1_KA4_M0000", "FP8_E4M3", "FP8_E4M3_BLOCK", "FP8_E4M3", "FP8_E4M3_BLOCK", "BF16"]
     live_c, priced_c, units_c, roles_c, asgn_c = _measure_compiled_resident("mixed_6e", fmts_6)
     assert live_c == priced_c, f"6-expert mixed MoE resident mismatch: live={live_c} priced={priced_c}"
 
@@ -690,7 +605,7 @@ def test_p1_3_cross_repo_zero_byte_moe_resident_reconciliation(tmp_path):
         )
         marg, _, _ = pqx_moe_cohort_overhead(
             e_asgn, units_c, roles_c, True, 1, runtime=PQX_RUNTIME,
-            include_layer_fixed=False, global_experts_by_layer={"L0": 6},
+            include_layer_fixed=False,
         )
         blocks.append([dict(
             assignment=e_asgn, loss=1.0, wire_bytes=w_b, resident_bytes=[r_b[0] + marg[0]],

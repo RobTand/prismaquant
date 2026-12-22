@@ -63,7 +63,7 @@ RAW_PASSTHROUGH_Q256 = 16 * Q256_UNIT
 DEFAULT_EXL3_ROTATION = MappingProxyType(dict(kind="hadamard", block_size=128, sides="in_out", scale_dtype="fp16"))
 R_IN_ONLY = MappingProxyType(dict(DEFAULT_EXL3_ROTATION, sides="in_only"))
 DEFAULT_NATIVE_ROTATION = MappingProxyType(dict(kind="none", block_size=0, sides="none", scale_dtype="none"))
-_NATIVE = ("fp8_e4m3", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4", "nvfp4")
+_NATIVE = ("fp8_e4m3",)
 _SIDECAR = "ngram_embedding.safetensors"
 _RING_SIDECAR = re.compile(r"ngram_embedding(?:-[A-Za-z0-9_.-]+)?\.safetensors")
 _MOE_PROJ_ALIAS = {"gate": "gate", "gate_proj": "gate", "w1": "gate", "up": "up", "up_proj": "up", "w3": "up",
@@ -690,7 +690,7 @@ def _leaf_shapes(leaf, meta, spec, shards, markers, errors, defaults):
         price = exl3_embedding_bytes(v, h, mode="trellis", bits=bits)
         return {"trellis": ("I16", list(price.trellis_shape)), "signs": ("F16", list(price.signs_shape))}
     if fmt in _NATIVE:
-        return _native_shapes(fmt, spec, meta, entries, defaults)
+        return _native_shapes(spec, meta, entries, defaults)
     if fmt not in (*STRICT_FORMATS, EXTENDED_FORMAT):
         if fmt:
             errors.append(f"{leaf}: quant_format {fmt}")
@@ -728,33 +728,18 @@ def _leaf_shapes(leaf, meta, spec, shards, markers, errors, defaults):
             shapes["bias"] = "F16", [o]
     return shapes
 
-def _native_shapes(fmt, spec, meta, entries, defaults):
+def _native_shapes(spec, meta, entries, defaults):
     i, o = spec["in_f"], spec["out_f"]
     _wire_dims(i, o)
     rot = {**DEFAULT_NATIVE_ROTATION, **defaults.get("native", {}), **meta.get("rotation", {})}
     is_rot = rot["kind"] != "none"
-    w_key = "ext.weight" if is_rot else "weight"
-    wp_key = "ext.weight_packed" if is_rot else "weight_packed"
-    if fmt == "fp8_e4m3":
-        shapes = {w_key: ("F8_E4M3", [o, i])}
-        if meta["scale_strategy"] == "channel":
-            shapes["weight_scale"] = "F32", [o, 1]
-        else:
-            _wire_ok(meta["scale_strategy"] == "block" and meta["block_structure"] == [128, 128], "FP8 block")
-            _wire_ok("weight_scale" not in entries, "FP8 block forbids weight_scale")
-            shapes["weight_scale_inv"] = "F32", [-(-o // 128), -(-i // 128)]
+    shapes = {"ext.weight" if is_rot else "weight": ("F8_E4M3", [o, i])}
+    if meta["scale_strategy"] == "channel":
+        shapes["weight_scale"] = "F32", [o, 1]
     else:
-        group = 16 if fmt == "nvfp4" else 32
-        _wire_ok(type(meta["group_size"]) is int and meta["group_size"] == group and i % group == 0, "native group")
-        shapes = {"weight_scale": ("F8_E4M3" if group == 16 else "U8", [o, i // group])}
-        if fmt.endswith("fp4"):
-            shapes[wp_key] = "U8", [o, i // 2]
-        else:
-            shapes[w_key] = ("F8_E5M2" if fmt.endswith("e5m2") else "F8_E4M3"), [o, i]
-        if group == 16:
-            shapes["weight_global_scale"] = "F32", [1]
-            if "input_global_scale" in entries:
-                shapes["input_global_scale"] = "F32", [1]
+        _wire_ok(meta["scale_strategy"] == "block" and meta["block_structure"] == [128, 128], "FP8 block")
+        _wire_ok("weight_scale" not in entries, "FP8 block forbids weight_scale")
+        shapes["weight_scale_inv"] = "F32", [-(-o // 128), -(-i // 128)]
     if is_rot:
         dtype = {"fp16": "F16", "bf16": "BF16"}[rot["scale_dtype"]]
         if rot["sides"] in ("in_only", "in_out"):
@@ -767,14 +752,11 @@ def _native_shapes(fmt, spec, meta, entries, defaults):
         shapes["bias"] = (bias_dtype, [o])
     return shapes
 
-#: PACT names of the native PQX leaves and their wire metadata. BF16 is a plain weight.
+#: PACT names of the native PQX leaves that the pinned runtime serves, and their wire metadata. BF16 is a plain weight.
 NATIVE_LEAF_FORMATS = MappingProxyType({
     "BF16": None,
     "FP8_E4M3": ("fp8_e4m3", {"scale_strategy": "channel"}),
     "FP8_E4M3_BLOCK": ("fp8_e4m3", {"scale_strategy": "block", "block_structure": [128, 128]}),
-    "MXFP8_E4M3": ("mxfp8_e4m3", {"scale_strategy": "group", "group_size": 32}),
-    "NVFP4": ("nvfp4", {"scale_strategy": "tensor_group", "group_size": 16}),
-    "MXFP4": ("mxfp4", {"scale_strategy": "group", "group_size": 32}),
 })
 
 
@@ -785,8 +767,7 @@ def native_linear_bytes(fmt, in_features, out_features, *, has_bias=False) -> Li
     if NATIVE_LEAF_FORMATS[fmt] is None:
         shapes = {"weight": ("BF16", [out_features, in_features])}
     else:
-        kind, meta = NATIVE_LEAF_FORMATS[fmt]
-        shapes = _native_shapes(kind, dict(in_f=in_features, out_f=out_features), meta, {}, {})
+        shapes = _native_shapes(dict(in_f=in_features, out_f=out_features), NATIVE_LEAF_FORMATS[fmt][1], {}, {})
     size = sum(_WIDTH[dtype] * math.prod(shape) for dtype, shape in shapes.values())
     bias = 2 * out_features if has_bias else 0
     return LinearBytes(in_features, out_features, (), size, 0, 0, bias, size + bias, size + bias, 0)
