@@ -2,11 +2,11 @@
 from .exl3_rates import HALF_MASK, ResolvedRate
 
 FAMILY = "UTQ1"
-RATES = (2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 8)
+RATES = (1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 8)
 
 
 def utq_rate(rate) -> ResolvedRate:
-    """The exact rate: integer rates are ``int``, half rates ``float``, and only the 12 frozen rates exist."""
+    """The exact rate: integer rates are ``int``, half rates ``float``, and only the 14 rates of ``RATES`` exist."""
     if not (type(rate) in (int, float) and rate in RATES and (type(rate) is int) == (rate == int(rate))):
         raise ValueError(f"invalid UTQ1 rate {rate!r}")
     return ResolvedRate(int(rate), HALF_MASK if type(rate) is float else 0)

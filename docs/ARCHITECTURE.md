@@ -35750,9 +35750,12 @@ Both deep-copy edited branches without mutating the source mapping, reject
 missing or non-dict parents, and reject overlapping or conflicting paths.
 
 **UTQ1 codec and the PQX menu (research, not default).** `prismaquant/utq_spec.py:1`
-defines the rotation-free `utq1` trellis codec of the PQX 1.0 wire. Its 12 rates
-are 2 to 8 bits per weight in half steps, including 6.5 (104 words per tile),
-without 7.5. The PACT names are `UTQ1_KA{ka}_M{mask}`. The family `UTQ1` is
+defines the rotation-free `utq1` trellis codec of the PQX 1.0 wire. Its 14 rates
+are 1 to 8 bits per weight in half steps, including 6.5 (104 words per tile),
+without 7.5. The rates 1 and 1.5 open byte budgets below the 2 bit size. At a
+looser budget the solver can still pick them for a unit with a small B2 cost,
+such as a cold routed expert; the optimal predicted loss is never higher.
+The PACT names are `UTQ1_KA{ka}_M{mask}`. The family `UTQ1` is
 separate from `EXL3_*`, and `is_exl3_format_name` stays false for it. A leaf
 stores `L.ext.trellis` I16 `[K/16, N/16, T]`, the `L.utq1` marker `0x31515455`,
 and `L.su [K]` and `L.sv [N]` scales. Wire bytes are `K*N*k2/16 + 2*(K+N) + 4`.

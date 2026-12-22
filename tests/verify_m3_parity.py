@@ -3,7 +3,7 @@
 
 Verifies:
   1. Codebook SHA-256 against ABI v1 digest.
-  2. All 12 rates (k2 in 4..14, 16), persistent-grid batch sizes (T=1, 17, 65, 300),
+  2. All 14 rates (k2 in 2..14, 16), persistent-grid batch sizes (T=1, 17, 65, 300),
      cuts {0, 32, 64, 128, 256}, affine in {False, True}, and finite ties.
   3. All 4 ABI Amendment B status bits (0x1, 0x2, 0x4, 0x8) + exact 0x2 boundary parity.
   4. T=257 failed-to-clean CTA reuse (tile 0 fails with 0x1 and 0x2 separately; tiles 1..256
@@ -36,7 +36,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-RATES_K2 = (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16)
+RATES_K2 = (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16)
 BOOK_SHA256 = "d0d291f668ab6bcbb2cabbccd99f262229078c37f5248d646d843372b3b6d01a"
 
 
@@ -113,7 +113,7 @@ def main():
         bits = int(st.item())
         return co.cpu().numpy().view(np.uint16), vo.cpu().numpy(), pk.cpu().numpy(), bits
 
-    # 2. All 12 rates across persistent-grid sizes (1, 17, 65, 300) + cut=0/32/64/128/256 + affine
+    # 2. All 14 rates across persistent-grid sizes (1, 17, 65, 300) + cut=0/32/64/128/256 + affine
     for k2 in RATES_K2:
         for T in (1, 17, 65, 300):
             x_np, g_np = seeded_inputs(T, k2, 2026)
@@ -142,7 +142,7 @@ def main():
             manifest["cases"][f"k{k2}_tie_{tag}"] = sha256_bytes(ct, vt, pkt)
 
     # 3. ABI Amendment B Integrity Bits (0x1, 0x2, 0x4, 0x8) + T=257 CTA-reuse & workspace boundary
-    for k2 in (4, 5, 9, 12, 16):
+    for k2 in (2, 3, 4, 5, 9, 12, 16):
         # 0x1 nonfinite x
         x, g = seeded_inputs(3, k2, 55)
         x[1, 13] = np.nan
@@ -207,21 +207,22 @@ def main():
         assert np.array_equal(v_f2[1:], v_ref[1:]), f"k2={k2} CTA reuse 0x2 polluted values"
 
     # Workspace boundary check at T=257
-    ws_need = int(fn_ws(257, 5))
-    assert ws_need <= 256 * 1024 * 1024, f"workspace exceeds 256 MiB: {ws_need}"
-    x_wb, g_wb = seeded_inputs(257, 5, 111)
-    _assert_raises(
-        RuntimeError,
-        lambda: fn_search(
-            torch.from_numpy(x_wb).to(dev),
-            torch.from_numpy(g_wb).to(dev),
-            5,
-            torch.empty((257, 256), dtype=torch.int16, device=dev),
-            torch.empty((257, 256), dtype=torch.float32, device=dev),
-            torch.empty(ws_need - 256, dtype=torch.uint8, device=dev),
-        ),
-        "workspace smaller than required must fail",
-    )
+    for k2 in (2, 3, 5):                       # HIP adds a 4 KiB scratch slice to each block at k2 2 and 3
+        ws_need = int(fn_ws(257, k2))
+        assert ws_need == 256 * (1048576 + (4096 if torch.version.hip and k2 <= 3 else 0)), f"k2={k2} workspace: {ws_need}"
+        x_wb, g_wb = seeded_inputs(257, k2, 111)
+        _assert_raises(
+            RuntimeError,
+            lambda: fn_search(
+                torch.from_numpy(x_wb).to(dev),
+                torch.from_numpy(g_wb).to(dev),
+                k2,
+                torch.empty((257, 256), dtype=torch.int16, device=dev),
+                torch.empty((257, 256), dtype=torch.float32, device=dev),
+                torch.empty(ws_need - 256, dtype=torch.uint8, device=dev),
+            ),
+            "workspace smaller than required must fail",
+        )
     manifest["integrity"]["cta_reuse_T257_0x1_0x2_pass"] = True
 
     # 4. Zero host sync with status supplied under torch.cuda.set_sync_debug_mode("error")
@@ -243,11 +244,7 @@ def main():
 
     # 5. Python host-wrapper security, validation, and strict same-device equality checks
     if args.check_moe_batch:
-        try:
-            from prismaquant import utq_encode_fast as U
-        except ImportError:
-            sys.path.insert(0, str(Path(__file__).resolve().parent))
-            import utq_encode_fast as U
+        from prismaquant import utq_encode_fast as U
 
         DeviceEncoderContext = U.DeviceEncoderContext
         balance_store_scales = U.balance_store_scales

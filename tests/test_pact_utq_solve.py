@@ -11,6 +11,7 @@ import pytest
 from vllm_pqx.runtime_contract import stacked_codec_set_admitted
 
 from prismaquant import utq_spec
+from prismaquant.exact_mckp import solve_exact_mckp
 from prismaquant.exl3_spec import native_linear_bytes
 from prismaquant.fused_tuple_pruner import prune_dominated_tuples
 from prismaquant.pact_campaign_mixed import codec_set, exl3_block_options
@@ -92,6 +93,37 @@ def test_pruning_keeps_every_capped_optimum():
         before = [l for l, w, t, _ in every if w <= wire_cap and t <= time_cap]
         after = [l for l, w, t in kept if w <= wire_cap and t <= time_cap]
         assert (min(before) if before else None) == (min(after) if after else None)
+
+
+def test_rates_below_2_bits_open_tight_budgets_and_never_cost_a_loose_one():
+    """At each byte cap a menu with 1 and 1.5 bits has at most the loss of the same menu from 2 bits, and both solvers
+    agree. The caps below all-2-bit are feasible only with 1 and 1.5 bits. A cap that affords the top rate selects neither."""
+    rng, rates = random.Random(25), (1, 1.5, 2, 2.5, 3, 4)
+    units = {f"u{i}": dict(structure="dense", in_features=64, out_features=16 * rng.randint(1, 4)) for i in range(8)}
+    weight = {u: 10 ** rng.uniform(-1, 1) for u in units}
+    size = {(u, r): utq_spec.utq_linear_bytes(64, units[u]["out_features"], r).disk_bytes for u in units for r in rates}
+    b2 = {(u, r): weight[u] * 4.0 ** -r for u in units for r in rates}
+    uniform = {r: sum(size[u, r] for u in units) for r in rates}
+
+    def solve(menu, cap):
+        costs = {u: {utq_spec.format_utq_name(r): dict(b2=b2[u, r]) for r in menu} for u in units}
+        result = solve_exl3_schedule(_schedule(units, costs), WorkloadCaps(cap, None, None, None))
+        exact = solve_exact_mckp({u: [(utq_spec.format_utq_name(r), int(Fraction(b2[u, r]) * 2 ** 80), size[u, r]) for r in menu]
+                                  for u in units}, max_bytes=cap)
+        assert (exact is None) == (result.status == "infeasible")
+        if exact is None:
+            return None, None
+        picks = [{u: utq_spec.parse_utq_format_name(f) for u, f in dict(a).items()} for a in (result.points[0].assignment, exact)]
+        loss = [sum(Fraction(b2[u, r]) for u, r in p.items()) for p in picks]
+        assert loss[0] == loss[1]
+        return loss[0], picks[0]
+
+    for cap in (uniform[1], (uniform[1] + uniform[1.5]) // 2, uniform[1.5], uniform[2], uniform[2.5], uniform[3], uniform[4]):
+        (loss, picks), (narrow, base) = solve(rates, cap), solve(rates[2:], cap)
+        assert (narrow is None) == (cap < uniform[2]) and (narrow is None or loss <= narrow)
+        assert cap >= uniform[2] or min(picks.values()) < 2
+        assert cap != uniform[1] or set(picks.values()) == {1}
+        assert cap != uniform[4] or picks == base == dict.fromkeys(units, 4)
 
 
 def test_dominance_filter_is_exact_on_ties_and_strict_points():

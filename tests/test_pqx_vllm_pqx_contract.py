@@ -8,6 +8,7 @@ import torch
 import zstandard  # noqa: F401  The frozen release sidecar is Zstd.
 from vllm_pqx.spec import load_and_validate_checkpoint
 
+from prismaquant import utq_spec
 from prismaquant.exl3_compile import compile_pqx_release
 from prismaquant.exl3_spec import read_exl3_sidecar
 from tests.pqx_release_fixtures import CONFIG, PRIVATE, Q, K, V, utq, pinned_leaf, rtq1
@@ -41,6 +42,17 @@ def _native_fp8_block():
 def test_pure_utq1_release_loads_through_vllm_pqx(tmp_path):
     spec = _load(_publish(tmp_path, {Q: utq(4.5), K: utq(2)}))
     assert {leaf.quant_format for leaf in spec.leaves.values()} >= {"utq1"}
+
+
+def test_the_producer_and_the_reader_admit_the_same_rates_and_bytes(tmp_path):
+    """A 1 and 1.5 bit release loads, and each of the 14 rates prices the resident and wire bytes of the runtime."""
+    _load(_publish(tmp_path, {Q: utq(1), K: utq(1.5), V: utq(2)}))
+    assert tuple(map(utq_spec.k2_of, utq_spec.RATES)) == rc.UTQ1_RUNTIME_CONTRACT["k2"]
+    for rate in utq_spec.RATES:
+        k2, layout = utq_spec.k2_of(rate), utq_spec.utq_linear_bytes(5120, 2304, rate)
+        assert (layout.resident_bytes, layout.disk_bytes) == tuple(rc.utq1_leaf_bytes(5120, 2304, k2, wire=w) for w in (False, True))
+        assert validate_pqx_assignment({"p": utq_spec.format_utq_name(rate)}, {"p": _dense(5120, 2304)}, {}, True, 1, **PQX) == (
+            layout.disk_bytes, (layout.resident_bytes,))
 
 
 def test_hybrid_utq1_rtq1_and_bf16_scale_releases_load(tmp_path):

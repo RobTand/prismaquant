@@ -1,7 +1,7 @@
 """UTQ1 rate table, exact bytes, codeword book and reference render (T-BYTES-1..3, T-RENDER-1).
 
 The oracles are independent of ``utq_spec``: measured body bytes of a 0.6B inventory, the frozen ABI byte examples,
-a scalar ``struct`` evaluation of the cubic book, and the 12-rate encoder-contract reference fixtures pinned by SHA-256."""
+a scalar ``struct`` evaluation of the cubic book, and the 14-rate encoder-contract reference fixtures pinned by SHA-256."""
 import struct
 from pathlib import Path
 
@@ -21,6 +21,10 @@ from prismaquant.pact_v2_binder import validate_pqx_assignment
 FIXTURES = Path(__file__).parent / "fixtures" / "utq1_reference"
 # SHA-256 of model.safetensors and expected.npz from the reference fixture receipt, and the wire payload bytes of [16, 32].
 REFERENCE = {
+    "K1": (1, "b20350601700b862a8f688a5a01f416bd067cbea0caba2770bf7252586563294",
+           "f7e53e9a3db5cf4c210058fa475db86e602d27384d6eda7c3dbde212cb0b0f2b", 164),
+    "K1p5": (1.5, "730cc3671e4df0e69e5e9d7ba8498ecb9769354f7569a4c816077f5e5e991755",
+             "181fcb8262bd98c38f841ad59816e574b1ee1dfdd7162530c34e6371848b0243", 196),
     "K2": (2, "f11f0498ffcdd63538cdaee26bc9415a0eb1d204bda8b1649ff7f4a41837b1e0",
            "b5feb2c34778eef8c452af73a62f53585846801745bb0ebf8c504e97677cdd30", 228),
     "K2p5": (2.5, "21524ff4c5fcac481932274cd85a5290304d7f3a24bb2869a421f946b52cc85f",
@@ -46,7 +50,7 @@ REFERENCE = {
     "K8": (8, "c24b5d217146840c867700232306bd84098ce52b30cb94fb6054147280de439c",
            "0b0eec2062479e502845d1e739c451ed64ea6f88a6091d57c7e6956c979e1edd", 612),
 }
-FROZEN = {2: (4, 32, "UTQ1_KA2_M0000"), 2.5: (5, 40, "UTQ1_KA2_MAAAA"), 3: (6, 48, "UTQ1_KA3_M0000"),
+FROZEN = {1: (2, 16, "UTQ1_KA1_M0000"), 1.5: (3, 24, "UTQ1_KA1_MAAAA"), 2: (4, 32, "UTQ1_KA2_M0000"), 2.5: (5, 40, "UTQ1_KA2_MAAAA"), 3: (6, 48, "UTQ1_KA3_M0000"),
           3.5: (7, 56, "UTQ1_KA3_MAAAA"), 4: (8, 64, "UTQ1_KA4_M0000"), 4.5: (9, 72, "UTQ1_KA4_MAAAA"),
           5: (10, 80, "UTQ1_KA5_M0000"), 5.5: (11, 88, "UTQ1_KA5_MAAAA"), 6: (12, 96, "UTQ1_KA6_M0000"),
           6.5: (13, 104, "UTQ1_KA6_MAAAA"), 7: (14, 112, "UTQ1_KA7_M0000"), 8: (16, 128, "UTQ1_KA8_M0000")}
@@ -58,10 +62,10 @@ def test_rate_table_matches_the_frozen_abi():
         assert (utq_spec.k2_of(rate), utq_spec.utq_rate(rate).words, utq_spec.format_utq_name(rate)) == (k2, words, name)
         assert utq_spec.parse_utq_format_name(name) == rate and not is_exl3_format_name(name)
         assert format_lane(name) == ("UTQ1", "fp16_unquantized", 256 * rate)
-    for bad in (7.5, 1, 1.5, 2.0, True, "4", 9):
+    for bad in (7.5, 0.5, 1.0, 1.25, 2.0, True, "4", 9):
         with pytest.raises(ValueError):
             utq_spec.utq_rate(bad)
-    for bad in ("UTQ1_KA7_MAAAA", "EXL3_EXT_KA4_M0000", "UTQ1_KA4_M0001"):
+    for bad in ("UTQ1_KA7_MAAAA", "UTQ1_KA0_MAAAA", "EXL3_EXT_KA4_M0000", "UTQ1_KA4_M0001"):
         with pytest.raises(ValueError):
             utq_spec.parse_utq_format_name(bad)
 
@@ -80,7 +84,7 @@ def _qwen3_0p6b_body(rate):
     return 28 * sum(utq_spec.utq_linear_bytes(k, n, rate).disk_bytes for k, n in shapes)
 
 
-@pytest.mark.parametrize("rate,body", [(2, 111_362_832), (2.5, 138_887_952), (3, 166_413_072), (3.5, 193_938_192),
+@pytest.mark.parametrize("rate,body", [(1, 56_312_592), (1.5, 83_837_712), (2, 111_362_832), (2.5, 138_887_952), (3, 166_413_072), (3.5, 193_938_192),
                                        (4, 221_463_312)])
 def test_body_bytes_reproduce_the_measured_band_inventory(rate, body):
     """T-BYTES-1: scales and markers alone are the measured 1,262,352 bytes."""

@@ -101,7 +101,7 @@ def test_encoder_rows_are_disjoint_and_one_pool_identity_spans_every_rate():
     assert len({k.path for k, _ in pool.values()}) == len(pool)
 
 
-@pytest.mark.parametrize("rate", [2, 4.5, 6.5, 8])
+@pytest.mark.parametrize("rate", [1, 1.5, 2, 4.5, 6.5, 8])
 def test_encoded_wire_decodes_to_the_operator_the_encoder_scored(rate):
     weights, grams = _inputs(3)
     encoded = utq_encode.encode_utq_linear(weights["a"], grams["a"], rate, backend=StreamBackend(4))
