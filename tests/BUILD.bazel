@@ -8037,7 +8037,7 @@ pq_py_library(
         "//:prismaquant/tessera_runtime/tessera_serving_runtime_pin.json",
         "//:prismaquant/wire_producer_contract.py",
         "//:tools/pact_host_stage.py",
-        ":files/fixtures",
+        "fixtures/tessera_c10_embed_placement.json.gz",
         "test_pact_campaign.py",
     ],
     deps = [
@@ -13243,7 +13243,14 @@ pq_py_library(
         "test_tessera_core_boundary.py",
     ],
     data = [
-        "//:files/prismaquant",
+        "//:files/prismaquant/model_profiles",
+        "//:prismaquant/activation_cache_io.py",
+        "//:prismaquant/allocator_solver.py",
+        "//:prismaquant/glm_mtp_capture.py",
+        "//:prismaquant/joint_cost_quantum.py",
+        "//:prismaquant/tessera_campaign_table.py",
+        "//:prismaquant/tessera_menu.py",
+        "//:prismaquant/validate_native_export.py",
     ],
     deps = [
         "//:prismaquant/__init__",
@@ -14103,7 +14110,6 @@ pq_py_library(
         "test_pact_campaign_rows.py",
     ],
     data = [
-        "//:files/prismaquant",
         "//:tools/pact_host_stage.py",
     ],
     deps = [
@@ -19384,7 +19390,6 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:experiments/alloc_lead_asd/launch",
-        "//:experiments/stream_row_head_640/entry",
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
         "//:prismaquant/campaign_container_spec",
@@ -19400,7 +19405,6 @@ pq_py_test(
         "//:prismaquant/rust_engines",
         "//:prismaquant/serving_profile_data",
         "//:prismaquant/shipcard",
-        "//:prismaquant/tessera_campaign",
         "//:prismaquant/tessera_contract_resource",
         "//:prismaquant/tessera_hessian",
         "//:prismaquant/tessera_runtime_contract",

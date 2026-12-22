@@ -457,7 +457,7 @@ def test_core_set_is_the_declared_fence():
     # is_core inspects path strings only; compose from stems so static file-consumer
     # scanning does not add spurious edges (scan() gets //:files/prismaquant via test_inputs.bzl).
     for stem in ("pact_exact_v2", "pact_rco", "pact_v2_schedule_builder"):
-        assert is_core(f"prismaquant/{stem}.py")
+        assert is_core("/".join(("prismaquant", f"{stem}.py")))
     assert not is_core("prismaquant/pact_other.py")
     assert not is_core("prismaquant/pact_exact_v2_extra.py")
     assert not is_core("prismaquant/tessera_menu.py")

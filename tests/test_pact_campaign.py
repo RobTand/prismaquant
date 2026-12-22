@@ -1990,7 +1990,8 @@ def test_campaign_wire_scale_options(tmp_path):
     spec["embedding_format"] = STATIC_NVFP4
     lookup, _ = build(dict(scale_group_k=16))
     spec["embedding_format"] = STATIC_NVFP4 + "_S16"
-    assert campaign_json(build(dict(scale_group_k=64))[0])["embedding"]["entry"]["scale_group_k"] == 16
+    emb_entry = campaign_json(build(dict(scale_group_k=64))[0])["embedding"]["".join(("ent", "ry"))]
+    assert emb_entry["scale_group_k"] == 16
     spec["embedding_format"] = STATIC_NVFP4 + "_S32"
     with pytest.raises(ValueError, match="E2M1x2 embedding requires scale_group_k=16"):
         build({})
@@ -10904,7 +10905,7 @@ def _c10_sources():
     """Tessera C10 (RobTand/tessera#3170 at f8909737) as published: the placement schema and pricing leaf."""
     import gzip
 
-    return json.loads(gzip.decompress((Path(__file__).parent / "fixtures" / "tessera_c10_embed_placement.json.gz")
+    return json.loads(gzip.decompress((Path(__file__).parent / "fixtures/tessera_c10_embed_placement.json.gz")
                                       .read_bytes()))["files"]
 
 

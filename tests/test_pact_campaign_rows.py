@@ -68,15 +68,16 @@ def test_saved_worker_boots_with_flux_environment(tmp_path, campaign_checkout, m
     from prismaquant.tessera_producer_tree import write_source_manifest
 
     checkout, commit = campaign_checkout
-    root = Path(pact_campaign.__file__).resolve().parents[1]
+    pkg = Path(pact_campaign.__file__).resolve().parent
+    root = pkg.parent
     launcher = "tools/pact_host_stage.py"
     (checkout / "tools").mkdir()
     shutil.copyfile(root / launcher, checkout / launcher)
     copy = dict(dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
-    shutil.copytree(root / "prismaquant", checkout / "prismaquant", **copy)
+    shutil.copytree(pkg, checkout / pkg.name, **copy)
     # The isolated worker inherits no engine overrides. Give its checkout the
     # same pinned catalog and I/O libraries that Bazel supplied to the parent.
-    index = checkout / "prismaquant" / DEFAULT_MANIFESTS_PATH.name
+    index = checkout / pkg.name / DEFAULT_MANIFESTS_PATH.name
     manifest = json.loads(index.read_bytes())
     build = manifest["architectures"][platform.machine()]
     build["crates"] = {name: build["crates"][name] for name in ("pq-catalog-rs", "pq-io-rs")}
@@ -91,9 +92,9 @@ def test_saved_worker_boots_with_flux_environment(tmp_path, campaign_checkout, m
     with package.open("a") as module:
         module.write(f"\nfrom pathlib import Path\nPath({str(marker)!r}).write_text(__file__)\n")
     write_source_manifest(producer, producer.name)
-    spec = checkout / "prismaquant/campaign_container_spec.py"
+    spec = checkout / pkg.name / Path(campaign_container_spec.__file__).name
     spec.write_text(spec.read_text().replace('Path("/mnt/shared/tessera-pins")', f"Path({str(pins)!r})"))
-    monkeypatch.setattr(controller, "__file__", str(checkout / "prismaquant/pact_campaign_reconcile.py"))
+    monkeypatch.setattr(controller, "__file__", str(checkout / pkg.name / Path(controller.__file__).name))
 
     def pinned(name, doc):
         return dict(write(tmp_path, name, codec.encoded(doc)), path=str(tmp_path / name))
