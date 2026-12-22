@@ -71,6 +71,11 @@ def _valid_tensors(rate=2.5, in_pad=128, out_pad=128, *, bf16=False, bias=False)
     return out
 
 
+def _other_planes(tensors):
+    """The same names, shapes and dtypes with one changed scale value: an entry of equal size."""
+    return dict(tensors, svh=torch.cat((tensors["svh"][:-1], tensors["svh"][-1:] * 2)))
+
+
 def test_cache_publishes_once_and_reads_only_the_header(tmp_path, monkeypatch):
     assert key(sigma_reg=-0.0).text() == key(sigma_reg=0.0).text()
     cache, k = exl3_cache.Exl3Cache(tmp_path), key()
@@ -84,6 +89,12 @@ def test_cache_publishes_once_and_reads_only_the_header(tmp_path, monkeypatch):
     assert cache.put_tensors(k, tensors, meta=dict(proxy_error=.25)) == pin and path.stat().st_ino == inode
     with pytest.raises(ValueError, match="pinned size"):
         cache.put_tensors(k, _valid_tensors(2.5, 256, 128))
+    planes, before = _other_planes(tensors), path.read_bytes()
+    for put in (lambda: cache.put_tensors(k, planes, meta=dict(proxy_error=.25)),
+                lambda: cache.put_bytes(k, save(planes, metadata=cache.metadata(k, dict(proxy_error=.25))))):
+        with pytest.raises(ValueError, match="other planes for the same EXL3 cache key"):
+            put()
+    assert path.read_bytes() == before
     other = key(source_id="oth")
     assert cache.get(other) is None
     with pytest.raises(ValueError, match="different EXL3 cache entry"):
@@ -447,11 +458,12 @@ def test_concurrent_puts_serialize_by_path(tmp_path, monkeypatch, conflict):
     assert fast.get(k) == slow.get(k) == pin
 
 
-@pytest.mark.parametrize("slow_first, conflict", [(True, False), (True, True), (False, True)])
+@pytest.mark.parametrize("slow_first, conflict", [(True, None), (True, "key"), (False, "key"), (True, "planes"), (False, "planes")])
 def test_other_process_publishes_between_miss_and_link(tmp_path, monkeypatch, slow_first, conflict):
     slow, fast = _competing_writers(tmp_path)
     first, second = (slow, fast) if slow_first else (fast, slow)
-    k, other = key(), key(source_id="oth") if conflict else key()
+    k, other = key(), key(source_id="oth") if conflict == "key" else key()
+    planes = _other_planes(_valid_tensors()) if conflict == "planes" else _valid_tensors()
     missed, linked = threading.Event(), threading.Event()
     settle = second._settle
 
@@ -468,7 +480,7 @@ def test_other_process_publishes_between_miss_and_link(tmp_path, monkeypatch, sl
     monkeypatch.setattr(exl3_cache, "_publish_lock_for", lambda path: exl3_cache._PathLock())
     monkeypatch.setattr(second, "_settle", pause_after_miss)
     with ThreadPoolExecutor(max_workers=2) as workers:
-        racer = workers.submit(second.put_tensors, other, _valid_tensors())
+        racer = workers.submit(second.put_tensors, other, planes)
         assert missed.wait(60)
         try:
             pin = workers.submit(first.put_tensors, k, _valid_tensors()).result(60)
@@ -477,14 +489,14 @@ def test_other_process_publishes_between_miss_and_link(tmp_path, monkeypatch, sl
         finally:
             linked.set()
         if conflict:
-            with pytest.raises(ValueError, match="different EXL3 cache entry"):
+            with pytest.raises(ValueError, match="different EXL3 cache entry" if conflict == "key" else "other planes"):
                 racer.result(60)
         else:
             assert racer.result(60) == pin
     remaining, = tmp_path.glob("*/*/*.safetensors")
     if conflict:
         assert remaining == original and remaining.read_bytes() == before
-        assert second.get(other) is None
+        assert (second.get(other) is None) == (conflict == "key")
     else:
         assert remaining.parent.parent.name in {"nvme0", "nvme1"} and not original.exists()
     assert first.get(k) == second.get(k) == pin

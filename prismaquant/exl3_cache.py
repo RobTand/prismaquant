@@ -66,7 +66,7 @@ def _stream_header(tensors, metadata):
         offset += nbytes
     raw = json.dumps(body, separators=(",", ":")).encode()
     raw += b" " * (-len(raw) % 8)
-    return len(raw).to_bytes(8, "little") + raw, offset, (t for _, _, t in rows)
+    return len(raw).to_bytes(8, "little") + raw, offset, [t for _, _, t in rows]
 
 
 def _chunks(tensor):
@@ -220,7 +220,7 @@ class Exl3Cache(Exl3Reader):
 
     def put_tensors(self, key, tensors, meta=None):
         header, size, ordered = _stream_header(tensors, self.metadata(key, meta))
-        return self._put(key, header, size, (c for t in ordered for c in _chunks(t)))
+        return self._put(key, header, size, lambda: (c for t in ordered for c in _chunks(t)))
 
     def put_bytes(self, key, payload):
         """Publish a whole safetensors file bound to ``key`` and return its pin record."""
@@ -229,21 +229,38 @@ class Exl3Cache(Exl3Reader):
         length = 8 + safetensors_prefix_length(payload[:8], len(payload), max_bytes=MAX_HEADER_BYTES,
                                                 short_error="truncated EXL3 cache header",
                                                 range_error="truncated or invalid EXL3 cache header")
-        return self._put(key, payload[:length], len(payload) - length, iter((memoryview(payload)[length:],)))
+        return self._put(key, payload[:length], len(payload) - length, lambda: (memoryview(payload)[length:],))
 
     def _put(self, key, header, data_bytes, chunks):
-        """Keep an existing entry with the same key and size. Refuse any other key at this path."""
+        """Keep an existing entry with the same key, size and planes. Refuse any other key or other planes at this path."""
         size = len(header) + data_bytes
         if not _safetensors_metadata(lambda offset, n: header[offset:offset + n], size, key, key.path):
             raise ValueError("payload metadata does not bind this cache key")
         path_lock = _publish_lock_for(key.path)  # Keep the weak registry entry alive through both scans.
         with path_lock.lock:
             if pin := self._settle(key, size):
+                self._require_planes(key, data_bytes, chunks())
                 return pin
-            return self._place(key, size, chain((header,), chunks))
+            return self._place(key, header, data_bytes, chunks)
 
-    def _place(self, key, size, chunks):
-        name = key.path.rpartition("/")[2]
+    def _require_planes(self, key, data_bytes, chunks, own=None):
+        """Refuse an entry of ``key`` in a pool other than ``own`` when its tensor bytes differ from ``chunks``."""
+        import numpy as np
+
+        held = [e for i in range(len(self.pools)) if i != own and (e := self._entry(i, key, None, True))]
+        if not held:
+            return
+        planes = [np.asarray(data)[pin["size"] - max(h["data_offsets"][1] for h in header.values()):] for pin, _, header, data in held]
+        done = 0
+        for chunk in chunks:
+            if not all(np.array_equal(p[done:done + len(chunk)], np.asarray(chunk)) for p in planes):
+                break
+            done += len(chunk)
+        if done != data_bytes or any(len(p) != data_bytes for p in planes):
+            raise ValueError(f"{key.path} holds other planes for the same EXL3 cache key")
+
+    def _place(self, key, header, data_bytes, chunks):
+        name, size = key.path.rpartition("/")[2], len(header) + data_bytes
         for i in self._placement(key):
             if self.pools[i][1] is None:
                 os.makedirs(self.pools[i][0], exist_ok=True)  # Create only explicit paths.
@@ -261,12 +278,19 @@ class Exl3Cache(Exl3Reader):
                 finally:
                     os.close(pool_fd)
                 try:
-                    made = _publish_stream(unit_fd, name, chunks, size)
+                    made = _publish_stream(unit_fd, name, chain((header,), chunks()), size)
                 finally:
                     os.close(unit_fd)
             finally:
                 self._release(i, size, made)
-            pin = self._settle(key, size, own=i if made else None)
+            own = i if made else None
+            try:  # Another process can publish this key between the first scan and this link.
+                self._require_planes(key, data_bytes, chunks(), own)
+            except ValueError:
+                if made:
+                    self._drop(i, key)
+                raise
+            pin = self._settle(key, size, own=own)
             if pin is None:
                 raise FileNotFoundError(key.path)
             return pin

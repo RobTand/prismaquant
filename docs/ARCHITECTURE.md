@@ -35900,7 +35900,12 @@ subtracts the Gaussian rate-distortion bound `4^-rate` from the squared matrix
 error before the comparison, because the best possible error reaches the limits.
 
 `encode_pool` refuses a B2 fit row that is also an encoder row and binds each
-unit's resolved schedule and price into `CacheKey` (`als2_b{beta}_fisher_floor0.01`).
+unit's resolved schedule and price, and the SHA-256 of its Gram, sample count and
+output Fisher, into `CacheKey` (`als2_b{beta}_fisher_floor0.01_{sha256}`; `p1`
+replaces the floor for a unit without a Fisher). `cal_id` is the digest of the
+encoder rows alone, so it does not change with the token scope of the capture.
+`Exl3Cache` compares the planes when a publish finds an entry of the same key and
+refuses other planes; it does not hash them.
 It returns entries in memory: no campaign stage runs it or publishes its entries
 yet, so UTQ1 encoder entries come from an external producer. `CacheKey`
 (`prismaquant/exl3_pool.py:1`) accepts `quant_format="utq1"`. CPU tests use a

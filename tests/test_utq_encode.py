@@ -283,18 +283,42 @@ def test_encoder_rows_are_disjoint_and_one_pool_identity_spans_every_rate():
         _pool(1, units, (2,), fit_rows=torch.tensor([[4, 5, 6]]))
     _, pool = _pool(1, units, (1, 1.5, 4.5, 6.5))
     assert sorted(pool) == sorted((u, utq_spec.format_utq_name(r)) for u in units for r in (1, 1.5, 4.5, 6.5))
-    identity = {(k.source_id, k.cal_id, k.exl3_version, k.sigma_reg, k.seed, k.out_scales_mode, k.precision,
+    recipe = lambda k: k.out_scales_mode.rpartition("_")[0]  # The last part is the digest of the unit's statistics.
+    identity = {(k.source_id, k.cal_id, k.exl3_version, k.sigma_reg, k.seed, recipe(k), k.precision,
                  k.codebook, k.quant_format, k.scale_fit) for k, _ in pool.values()}
     cal_id = token_ids_int32_sha256([torch.tensor([[1, 2, 3], [4, 5, 6]])])  # The encoder draw, by its token rows.
     assert identity == {("src", cal_id, "pqx_ext-encode-v1", 0.1, 0, "als2_b0.75_fisher_floor0.01", "ieee_fp32", "utq1_cubic",
                          "utq1", "encoder")}
     assert len({k.path for k, _ in pool.values()}) == len(pool)
+    assert len({k.out_scales_mode for k, _ in pool.values()}) == len(units)  # One digest for each unit, at every rate.
     _, pool = _pool(1, units, (4,), sample_counts={"a": 48, "b": 512}, moe_units=("a",))
     keys = {u: k for (u, _), (k, _) in pool.items()}
-    assert (keys["a"].sigma_reg, keys["a"].out_scales_mode) == (1.0, "als2_b0.5_fisher_floor0.01")
-    assert (keys["b"].sigma_reg, keys["b"].out_scales_mode) == (0.025, "als2_b0.75_fisher_floor0.01")
+    assert (keys["a"].sigma_reg, recipe(keys["a"])) == (1.0, "als2_b0.5_fisher_floor0.01")
+    assert (keys["b"].sigma_reg, recipe(keys["b"])) == (0.025, "als2_b0.75_fisher_floor0.01")
     with pytest.raises(ValueError, match="sample_counts"):
         _pool(1, units, (4,), sample_counts={"a": 48})
+
+
+def test_pool_key_names_the_gram_and_fisher_of_the_unit(tmp_path):
+    """Two token scopes of the same encoder rows give other statistics: other keys, and no silent reuse of the first entry."""
+    weight, gram, fisher = _case(1, 32, 48)[:3]
+    rows = dict(encode_rows=torch.tensor([[1, 2, 3]]), fit_rows=torch.tensor([[7, 8, 9]]))
+
+    def encode(gram, fisher, count=192):
+        pool = utq_encode.encode_pool(_ctx(), {"a": weight}, {"a": gram}, (4,), sample_counts={"a": count}, fishers={"a": fisher},
+                                      **rows, **IDENTITY)
+        return pool["a", utq_spec.format_utq_name(4)]
+
+    key, encoded = encode(gram, fisher)
+    assert encode(gram.clone(), fisher.clone())[0] == key
+    others = [encode(gram, fisher.flip(0)), encode(gram * 1.5, fisher), encode(gram, fisher, count=193), encode(gram, None)]
+    assert len({key, *(k for k, _ in others)}) == 5 and {k.cal_id for k, _ in others} == {key.cal_id}
+    assert "_p1_" in others[-1][0].out_scales_mode and "_fisher_floor0.01_" in key.out_scales_mode
+    cache = Exl3Cache(tmp_path)
+    cache.put_tensors(key, encoded.tensors)
+    for other, planes in others:
+        with pytest.raises(ValueError, match="different EXL3 cache entry"):
+            cache.put_tensors(other, planes.tensors)
 
 
 def test_stage1_reads_renders_and_judges_an_utq1_pool_entry(tmp_path):

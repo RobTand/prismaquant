@@ -29,7 +29,7 @@ from functools import cache
 import torch
 
 from . import utq_spec
-from .digests import bytes_sha256hex
+from .digests import IncrementalSha256, bytes_sha256hex
 from .exl3_pool import CacheKey
 from .exl3_spec import FP16_MAX, FP16_NORMAL_MIN, balance_fp16_scales
 from .ieee_matmul import ieee_matmul_ctx
@@ -650,20 +650,24 @@ def encode_pool(ctx, weights, grams, rates, *, sample_counts, encode_rows, fit_r
     """Encode one pool: ``{(unit, format): (CacheKey, UtqEncoded)}``. One Gram factorization serves all rates of a unit.
 
     The encoder rows must share no sequence with the B2 fit draw (H2), else ``TraceDisjointnessError``. ``cal_id`` is the
-    token digest of the encoder rows; the key also names the schedule that the unit resolved to."""
-    from .tensor_digests import token_ids_int32_sha256
+    token digest of the encoder rows only. The key also names the schedule and the price that the unit resolved to, and the
+    digest of its Gram, sample count and output Fisher: another token scope of the same rows changes these statistics."""
+    from .tensor_digests import tensor_hash_update, token_ids_int32_sha256
 
     require_disjoint_rows(encode_rows, fit_rows)
     _check_encode(all(weights.keys() <= x.keys() for x in (grams, sample_counts, fishers) if x is not None)
                   and set(moe_units) <= weights.keys(), "grams, sample_counts, fishers or moe_units roster")
     cal_id, pool = token_ids_int32_sha256([encode_rows]), {}
-    price = "p1" if fishers is None else f"fisher_floor{FISHER_FLOOR_RATIO!r}"
     for unit, weight in weights.items():
         factor = factor_gram(grams[unit], sample_counts[unit], is_moe_expert=unit in moe_units)
+        p_out, statistics = None if fishers is None else fishers[unit], IncrementalSha256()
+        for t in (grams[unit], torch.tensor([sample_counts[unit]]), *(() if p_out is None else (p_out,))):
+            tensor_hash_update(statistics, t)
+        price = "p1" if p_out is None else f"fisher_floor{FISHER_FLOOR_RATIO!r}"
         for rate in rates:
-            encoded = encode_utq_linear(ctx, weight, factor, rate, p_out=None if fishers is None else fishers[unit])
+            encoded = encode_utq_linear(ctx, weight, factor, rate, p_out=p_out)
             key = CacheKey(unit, rate, utq_spec.CODEBOOK, source_id, cal_id, encoder_version, factor.sigma_reg, 0,
-                           f"als{REFIT_PASSES}_b{factor.beta!r}_{price}", "ieee_fp32", quant_format=utq_spec.QUANT_FORMAT,
-                           scale_dtype=encoded.scale_dtype)
+                           f"als{REFIT_PASSES}_b{factor.beta!r}_{price}_{statistics.hexdigest()}", "ieee_fp32",
+                           quant_format=utq_spec.QUANT_FORMAT, scale_dtype=encoded.scale_dtype)
             pool[unit, utq_spec.format_utq_name(rate)] = key, encoded
     return pool

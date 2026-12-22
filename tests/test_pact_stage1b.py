@@ -155,7 +155,7 @@ def test_a_stale_fold_entry_is_refused(tmp_path):
     first = folder("p", FMT, weight, key, tensors, w_hat)
     assert first is not None
     # Another solve (a different source) of the same cell finds the first entry at its key and must refuse it.
-    with pytest.raises(ValueError, match="the stored fold is not this solve"):
+    with pytest.raises(ValueError, match="holds other planes for the same EXL3 cache key"):
         folder("p", FMT, weight * (1 + 0.1 * torch.randn(N, 1, generator=_gen(9))), key, tensors, w_hat)
 
 
