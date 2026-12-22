@@ -286,3 +286,44 @@ def test_shrink_cold_expert_gram_follows_empirical_bayes_and_fails_closed():
             utq_encode.shrink_cold_expert_gram(h_obs, h_prior, bad)
     with pytest.raises(ValueError, match="shape mismatch"):
         utq_encode.shrink_cold_expert_gram(h_obs, torch.eye(8), 4)
+
+
+def test_ffn_anticluster_permutation_spreads_hot_units_and_preserves_exact_ffn_output():
+    n_tiles, tile = 6, 16
+    width = n_tiles * tile
+    # Six hot channels (1000.0) plus 90 linear cold channels: every tile must receive exactly one hot channel.
+    importance = torch.linspace(1.0, 2.0, width)
+    hot_indices = torch.tensor([0, 1, 2, 3, 4, 5])
+    importance[hot_indices] = 1000.0
+    perm = utq_encode.ffn_anticluster_permutation(importance, tile=tile)
+    assert perm.dtype == torch.long and torch.equal(torch.sort(perm).values, torch.arange(width))
+    tiled = importance[perm].reshape(n_tiles, tile)
+    assert ((tiled >= 1000.0).sum(dim=1) == 1).all()
+    # Snake reversal balances per-tile sums across tiles strictly tighter than un-snaked striding.
+    linear = torch.arange(width, 0, -1, dtype=torch.float64)
+    snake_sums = linear[utq_encode.ffn_anticluster_permutation(linear, tile=tile)].reshape(n_tiles, tile).sum(dim=1)
+    assert float(snake_sums.max() - snake_sums.min()) == 0.0
+
+    # Exact functional identity on gated SwiGLU FFN and Gram conjugation equivariance.
+    gen = torch.Generator().manual_seed(23)
+    h_dim = 32
+    wg = torch.randn(width, h_dim, dtype=torch.float64, generator=gen)
+    wu = torch.randn(width, h_dim, dtype=torch.float64, generator=gen)
+    wd = torch.randn(h_dim, width, dtype=torch.float64, generator=gen)
+    x = torch.randn(12, h_dim, dtype=torch.float64, generator=gen)
+    wg_p, wu_p, wd_p = utq_encode.permute_gated_ffn(wg, wu, wd, perm)
+    y_orig = torch.nn.functional.linear(torch.nn.functional.silu(torch.nn.functional.linear(x, wg)) * torch.nn.functional.linear(x, wu), wd)
+    y_perm = torch.nn.functional.linear(torch.nn.functional.silu(torch.nn.functional.linear(x, wg_p)) * torch.nn.functional.linear(x, wu_p), wd_p)
+    assert torch.allclose(y_perm, y_orig, rtol=1e-12, atol=1e-12)
+
+    z = torch.randn(40, width, generator=gen)
+    gram = (z.T @ z).float()
+    assert torch.allclose(utq_encode.permute_gram(gram, perm), z[:, perm].T @ z[:, perm], rtol=1e-5, atol=1e-5)
+
+    for bad_imp in (torch.ones(15), torch.tensor([-1.0] * 16), torch.tensor([float("nan")] * 16)):
+        with pytest.raises(ValueError, match="anti-clustering"):
+            utq_encode.ffn_anticluster_permutation(bad_imp, tile=16)
+    bad_perm = perm.clone()
+    bad_perm[1] = bad_perm[0]
+    with pytest.raises(ValueError, match="bijection"):
+        utq_encode.permute_gated_ffn(wg, wu, wd, bad_perm)

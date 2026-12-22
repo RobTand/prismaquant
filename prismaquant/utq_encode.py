@@ -148,6 +148,53 @@ def shrink_cold_expert_gram(observed_gram, prior_gram, n_observed):
     return (0.5 * (blended + blended.T)).float()
 
 
+def _check_permutation(perm, length, where):
+    import torch
+
+    _check_encode(isinstance(perm, torch.Tensor) and perm.dtype == torch.long and perm.ndim == 1
+                  and perm.shape == (length,) and length > 0, where)
+    expected = torch.arange(length, dtype=torch.long, device=perm.device)
+    _check_encode(torch.equal(torch.sort(perm).values, expected), f"{where}: not a bijection")
+
+
+def ffn_anticluster_permutation(importance, *, tile=16):
+    """Boustrophedon snake anti-clustering permutation for a gated FFN hidden axis.
+
+    Spreads high-importance hidden units one per ``tile``-channel block so each 16x16 UTQ1 trellis tile pairs one
+    high-importance channel with lower-importance neighbors (zero wire bytes, zero serving runtime cost)."""
+    import torch
+
+    _check_encode(type(tile) is int and tile > 0 and importance.ndim == 1 and importance.numel() > 0
+                  and importance.numel() % tile == 0 and torch.isfinite(importance).all()
+                  and (importance >= 0).all(), "FFN anti-clustering importance")
+    n_tiles = importance.numel() // tile
+    order = torch.argsort(importance.detach().double(), descending=True, stable=True).reshape(tile, n_tiles).clone()
+    order[1::2] = order[1::2].flip(1)
+    return order.T.reshape(-1).contiguous()
+
+
+def permute_gated_ffn(gate_weight, up_weight, down_weight, perm):
+    """Apply an exact functional-identity hidden-unit permutation ``perm`` to ``(W_gate, W_up, W_down)``."""
+    _check_encode(gate_weight.ndim == 2 and up_weight.ndim == 2 and down_weight.ndim == 2
+                  and gate_weight.shape == up_weight.shape and down_weight.shape[1] == gate_weight.shape[0],
+                  "gated FFN weight shapes")
+    _check_permutation(perm, gate_weight.shape[0], "FFN permutation")
+    p_gate = perm.to(device=gate_weight.device)
+    p_up = perm.to(device=up_weight.device)
+    p_down = perm.to(device=down_weight.device)
+    return (gate_weight.index_select(0, p_gate).contiguous(),
+            up_weight.index_select(0, p_up).contiguous(),
+            down_weight.index_select(1, p_down).contiguous())
+
+
+def permute_gram(hess, perm):
+    """Conjugate a square Gram ``hess`` by a hidden-unit permutation ``perm``: ``P H P^T``."""
+    _check_gram(hess, "permuted Gram")
+    _check_permutation(perm, hess.shape[0], "Gram permutation")
+    p = perm.to(device=hess.device)
+    return hess.index_select(0, p).index_select(1, p).contiguous()
+
+
 def _factors(h):
     """Unit block-lower LDL factor of 16-input blocks and the pivot of each input."""
     import torch
