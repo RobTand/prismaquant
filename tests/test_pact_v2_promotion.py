@@ -851,7 +851,7 @@ def _build_pqx_schedule(
     allow_half_bits=True,
     escapes=None,
 ):
-    from prismaquant.pact_v2_binder import (
+    from prismaquant.pqx_schedule import (
         PQX_BYTE_SCOPE,
         PQX_COMPAT_STRICT,
         pqx_schedule_info,
@@ -914,7 +914,7 @@ def _custom_pqx_fixture(
     allow_half_bits=True,
     escapes=None,
 ):
-    from prismaquant.pact_v2_binder import pqx_assignment_payload_bytes
+    from prismaquant.pqx_schedule import pqx_assignment_payload_bytes
 
     menu = list(allowed_formats or PQX_ALLOWED_FORMATS)
     schedule_doc, info = _build_pqx_schedule(
@@ -1111,7 +1111,7 @@ def test_an_utq1_assignment_needs_a_native_utq1_route(tmp_path, pqx_served):
 
 
 def test_pqx_control_rejects_one_byte_undersized_and_non_uniform_controls(tmp_path, pqx_served):
-    from prismaquant.pact_v2_binder import pqx_assignment_payload_bytes, pqx_schedule_info
+    from prismaquant.pqx_schedule import pqx_assignment_payload_bytes, pqx_schedule_info
 
     proposal, receipt, frontier, schedule = pqx_served
     info = pqx_schedule_info(json.loads(schedule.read_bytes()), verify_options=True)
@@ -1202,7 +1202,7 @@ def test_pqx_control_rejects_one_byte_undersized_and_non_uniform_controls(tmp_pa
 
 def test_pqx_control_authenticates_against_pinned_schedule(tmp_path):
     """R3 P1 #1: receipt cannot omit offered formats (e.g. K3.5), alter fixed bytes, or alter unit shapes."""
-    from prismaquant.pact_v2_binder import pqx_assignment_payload_bytes
+    from prismaquant.pqx_schedule import pqx_assignment_payload_bytes
 
     # Schedule offers K3, K3.5, K4; selected is K3 + K4 (15,368 B == uniform K3.5).
     base_dir = tmp_path / "k3_k4_with_k35_menu"
@@ -1315,7 +1315,7 @@ def test_pqx_control_authenticates_against_pinned_schedule(tmp_path):
 
 
 def test_pqx_control_derives_exact_bytes_across_menus_and_slack_regimes(tmp_path):
-    from prismaquant.pact_v2_binder import PQX_COMPAT_STRICT, pqx_assignment_payload_bytes
+    from prismaquant.pqx_schedule import PQX_COMPAT_STRICT, pqx_assignment_payload_bytes
 
     # A. Uniform 4-bit selected arm paired with a 3.5-bit control fails closed on derived bytes.
     uniform4_dir = tmp_path / "uniform4"
@@ -1394,8 +1394,7 @@ def test_pqx_control_derives_exact_bytes_across_menus_and_slack_regimes(tmp_path
 
 def test_pqx_control_excludes_a_rate_that_collapses_on_any_unit(tmp_path):
     """A rate with one flagged cell is no uniform rung: the clean lower rate is the control, and a collapsed arm is refused."""
-    from prismaquant.pact_exact_v2 import CoverageError
-    from prismaquant.pact_v2_binder import pqx_assignment_payload_bytes, pqx_schedule_info
+    from prismaquant.pqx_schedule import pqx_assignment_payload_bytes, pqx_schedule_info
 
     first, second = PQX
     k3, k35, k4 = PQX_ALLOWED_FORMATS
@@ -1418,7 +1417,7 @@ def test_pqx_control_excludes_a_rate_that_collapses_on_any_unit(tmp_path):
     with pytest.raises(ValueError, match="pqx.upper_control at 'UTQ1_KA3_MAAAA' contains a cell in row_collapse_escapes"):
         admit("collapsed_upper", k3, k35)
     offered = json.loads(sched.read_bytes()) | {"row_collapse_escapes": {second: escapes[first]}}
-    with pytest.raises(CoverageError, match="the unit still offers"):
+    with pytest.raises(ValueError, match="the unit still offers"):
         pqx_schedule_info(offered)
 
 

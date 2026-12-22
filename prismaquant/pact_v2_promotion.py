@@ -334,8 +334,7 @@ def _validate_pqx_control(control: dict, selected: dict, *, info, upper_control:
 
     A rate with a row-collapsed cell on any unit is not an eligible uniform rung: a uniform arm at that rate serves the
     collapsed cell, so it is a weak control and it cannot be exported."""
-    from .pact_exact_v2 import CoverageError
-    from .pact_v2_binder import pqx_assignment_payload_bytes
+    from .pqx_schedule import pqx_assignment_payload_bytes
 
     fmt = control["uniform_format"]
     for where, arm in (("control", control), ("upper_control", upper_control)):
@@ -344,7 +343,7 @@ def _validate_pqx_control(control: dict, selected: dict, *, info, upper_control:
                            f"pqx.{where} at {arm['uniform_format']!r} contains a cell in row_collapse_escapes of the pinned schedule")
     try:
         derived_control_bytes = pqx_assignment_payload_bytes(control["assignment"], info)
-    except (CoverageError, ValueError) as exc:
+    except ValueError as exc:
         raise _check.exception(f"pqx.control.uniform_format {fmt!r} is not uniformly eligible on the pinned schedule: {exc}") from exc
     _check.require(control["payload_bytes"] == derived_control_bytes,
                    f"pqx.control.payload_bytes ({control['payload_bytes']}) does not match derived uniform payload bytes ({derived_control_bytes})")
@@ -355,7 +354,7 @@ def _validate_pqx_control(control: dict, selected: dict, *, info, upper_control:
     for candidate in sorted(info.offered_formats - info.escaped_formats):
         try:
             eligible_bytes[candidate] = pqx_assignment_payload_bytes(dict.fromkeys(info.units, candidate), info)
-        except (CoverageError, ValueError):
+        except ValueError:
             continue
     _check.require(fmt in eligible_bytes, f"pqx.control.uniform_format {fmt!r} is not uniformly eligible on the pinned schedule")
 
@@ -406,13 +405,12 @@ def _validate_pqx_against_schedule(
     receipt: PactV2ServedValidation, assignment: Mapping[str, str], schedule_raw: bytes,
 ) -> dict:
     """Authenticate receipt geometry, bias dtypes, fixed bytes, and format menu against the pinned schedule."""
-    from .pact_exact_v2 import CoverageError
-    from .pact_v2_binder import PQX_RUNTIME, pqx_assignment_payload_bytes, pqx_schedule_info
+    from .pqx_schedule import PQX_RUNTIME, pqx_assignment_payload_bytes, pqx_schedule_info
 
     schedule_doc = _check.mapping(_validation_json(schedule_raw), where="schedule")
     try:
         info = pqx_schedule_info(schedule_doc, verify_options=True)
-    except (CoverageError, ValueError, KeyError, TypeError, AttributeError) as exc:
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise _check.exception(f"invalid pinned PQX schedule: {exc}") from exc
     _check.require(info.scope_digest == receipt.scope_digest,
                    "pinned schedule scope_digest differs from the receipt")
@@ -445,7 +443,7 @@ def _validate_pqx_against_schedule(
                        "selected assignment is not offered by the pinned schedule")
     try:
         derived_selected = pqx_assignment_payload_bytes(assignment, info)
-    except (CoverageError, ValueError) as exc:
+    except ValueError as exc:
         raise _check.exception(f"selected assignment cannot be priced on the pinned schedule: {exc}") from exc
     _check.require(pqx["selected"]["payload_bytes"] == derived_selected,
                    f"pqx.selected.payload_bytes ({pqx['selected']['payload_bytes']}) does not match derived assignment payload bytes ({derived_selected})")
