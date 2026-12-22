@@ -14,6 +14,11 @@ from prismaquant.pact_v2_binder import WorkloadCaps, solve_exl3_schedule
 STACK = "model.layers.0.mlp.experts"
 R2, R3, R4 = "UTQ1_KA2_M0000", "UTQ1_KA3_M0000", "UTQ1_KA4_M0000"
 POLICY = dict(compat_profile="extended", must_understand=["per_expert_mixed_k", "split_gate_up_k"])
+CLEAN = dict(rel_frob=0.1, max_row_rel_frob=1.0, reasons=[])
+
+
+def _row(b2, **extra):
+    return dict(b2=b2, guard=CLEAN, **extra)
 
 
 def _independent_prior_oracle(mass, raw_b2, *, avail=None, beta=0.15):
@@ -53,12 +58,12 @@ def test_zero_visit_expert_receives_exact_beta015_layer_median_prior(tmp_path):
         for proj in ("gate", "up", "down"):
             name = f"{STACK}.{e}.{proj}"
             if e == 3:
-                costs[name] = {R2: dict(b2=0.0), R3: dict(b2=0.0)}
+                costs[name] = {R2: _row(0.0), R3: _row(0.0)}
                 visits[name] = 0
                 mass[name] = 0.0
             else:
                 base = (2.0, 10.0, 20.0)[e]
-                costs[name] = {R2: dict(b2=base), R3: dict(b2=0.4 * base)}
+                costs[name] = {R2: _row(base), R3: _row(0.4 * base)}
                 visits[name] = 4
                 mass[name] = 1.0
 
@@ -109,11 +114,11 @@ def test_mixed_menu_preserves_full_layer_mass_and_expert_count(tmp_path):
             name = f"{STACK}.{e}.{proj}"
             mass[name] = m
             if e == 0:
-                costs[name] = {R2: dict(b2=2.0), R4: dict(b2=1.0)}
+                costs[name] = {R2: _row(2.0), R4: _row(1.0)}
             elif e == 1:
-                costs[name] = {R2: dict(b2=18.0)}
+                costs[name] = {R2: _row(18.0)}
             else:
-                costs[name] = {R2: dict(b2=0.0), R4: dict(b2=0.0)}
+                costs[name] = {R2: _row(0.0), R4: _row(0.0)}
 
     pin = write(tmp_path, "mixed.json", codec.encoded(dict(per_unit=costs, routing_mass=mass)))
     assemble_exl3_prices(dict(units=units, sensitivity=[pin], **POLICY), tmp_path, tmp_path)
@@ -146,13 +151,13 @@ def test_unvisited_expert_does_not_collapse_to_minimum_rate_under_binding_cap(tm
         for proj in ("gate", "up", "down"):
             name = f"{STACK}.{e}.{proj}"
             if e == 0:
-                costs[name] = {R2: dict(b2=0.55), R3: dict(b2=0.50)}
+                costs[name] = {R2: _row(0.55), R3: _row(0.50)}
                 visits[name] = 10
             elif e in (1, 2):
-                costs[name] = {R2: dict(b2=10.0), R3: dict(b2=4.0)}
+                costs[name] = {R2: _row(10.0), R3: _row(4.0)}
                 visits[name] = 10
             else:
-                costs[name] = {R2: dict(b2=0.0), R3: dict(b2=0.0)}
+                costs[name] = {R2: _row(0.0), R3: _row(0.0)}
                 visits[name] = 0
 
     pin = write(tmp_path, "sens.json", codec.encoded(dict(per_unit=costs, sequences_with_gradient=visits)))
@@ -175,7 +180,7 @@ def test_unvisited_expert_does_not_collapse_to_minimum_rate_under_binding_cap(tm
 def test_unpriored_zero_prices_and_forged_provenance_fail_closed(tmp_path):
     """All-zero routed MoE prices without valid prior provenance and forged/drifted pre-priored rows fail closed."""
     units = _moe_units(2)
-    costs = {name: {R2: dict(b2=0.0), R3: dict(b2=0.0)} for name in units}
+    costs = {name: {R2: _row(0.0), R3: _row(0.0)} for name in units}
     pin = write(tmp_path, "unpriored.json", codec.encoded(dict(per_unit=costs)))
     with pytest.raises(ValueError, match="unpriored zero B2"):
         assemble_exl3_prices(dict(units=units, sensitivity=[pin], **POLICY), tmp_path, tmp_path / "out1")
@@ -190,7 +195,7 @@ def test_unpriored_zero_prices_and_forged_provenance_fail_closed(tmp_path):
 
     (tmp_path / "single").mkdir()
     single_units = _moe_units(1)
-    single_costs = {name: {R2: dict(b2=0.0), R3: dict(b2=0.0)} for name in single_units}
+    single_costs = {name: {R2: _row(0.0), R3: _row(0.0)} for name in single_units}
     pin_single = write(tmp_path / "single", "sens.json", codec.encoded(dict(
         per_unit=single_costs, sequences_with_gradient={name: 0 for name in single_units},
     )))
@@ -209,7 +214,7 @@ def test_unpriored_zero_prices_and_forged_provenance_fail_closed(tmp_path):
 
     (tmp_path / "contradict").mkdir()
     pos_costs = {
-        name: {R2: dict(b2=0.0 if ".1." in name else 4.0), R3: dict(b2=0.0 if ".1." in name else 2.0)}
+        name: {R2: _row(0.0 if ".1." in name else 4.0), R3: _row(0.0 if ".1." in name else 2.0)}
         for name in units
     }
     pin_bad_mass = write(tmp_path / "contradict", "sens.json", codec.encoded(dict(
@@ -245,8 +250,8 @@ def test_unpriored_zero_prices_and_forged_provenance_fail_closed(tmp_path):
         sub.mkdir()
         bad_costs = {
             name: {
-                R2: dict(b2=bad_b2[0], zero_visit_prior=bad_prior) if ".1." in name else dict(b2=4.0),
-                R3: dict(b2=bad_b2[1], zero_visit_prior=bad_prior) if ".1." in name else dict(b2=2.0),
+                R2: _row(bad_b2[0], zero_visit_prior=bad_prior) if ".1." in name else _row(4.0),
+                R3: _row(bad_b2[1], zero_visit_prior=bad_prior) if ".1." in name else _row(2.0),
             }
             for name in units
         }
@@ -271,17 +276,17 @@ def test_prepriored_siblings_are_verified_single_pass_without_double_application
             mass[name] = m
             if e == 0:
                 costs[name] = {
-                    R2: dict(b2=expected[0][0], zero_visit_prior=dict(
+                    R2: _row(expected[0][0], zero_visit_prior=dict(
                         visit_count=1, routing_mass=1.0, prior_beta=0.15,
                         prior_source="layer_median_sensitivity", zero_visit=False, raw_b2=4.0)),
-                    R3: dict(b2=expected[0][1], zero_visit_prior=dict(
+                    R3: _row(expected[0][1], zero_visit_prior=dict(
                         visit_count=1, routing_mass=1.0, prior_beta=0.15,
                         prior_source="layer_median_sensitivity", zero_visit=False, raw_b2=2.0)),
                 }
             elif e == 1:
-                costs[name] = {R2: dict(b2=8.0), R3: dict(b2=4.0)}
+                costs[name] = {R2: _row(8.0), R3: _row(4.0)}
             else:
-                costs[name] = {R2: dict(b2=0.0), R3: dict(b2=0.0)}
+                costs[name] = {R2: _row(0.0), R3: _row(0.0)}
 
     pin = write(tmp_path, "mixed_pre.json", codec.encoded(dict(per_unit=costs, routing_mass=mass)))
     assemble_exl3_prices(dict(units=units, sensitivity=[pin], **POLICY), tmp_path, tmp_path)
