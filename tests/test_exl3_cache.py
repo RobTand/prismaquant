@@ -1,7 +1,9 @@
 """CPU only, synthetic tensors. Budget two cores and 2 GiB per worker, including two writers or one child."""
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import errno
+import fcntl
 import hashlib
 import inspect
 import os
@@ -259,7 +261,7 @@ def test_pool_sorts_declared_bandwidth_and_pins_only_on_discrete(tmp_path):
     cache = exl3_cache.Exl3Cache(tiers)
     assert cache.pin is False
     pin = cache.put_tensors(key(), _valid_tensors())
-    assert (fast / pin["path"]).is_file() and not list(slow.iterdir())
+    assert (fast / pin["path"]).is_file() and not list(slow.glob("*/*"))
     assert exl3_cache.Exl3Cache([Tier("pinned", 1e11, bool), *tiers]).pin is True
     with pytest.raises(ValueError, match="duplicate EXL3 pool"):
         exl3_cache.Exl3Cache([fast, slow / ".." / "pinned"])
@@ -278,7 +280,7 @@ def test_pools_follow_bandwidth_and_skip_unmounted_rdma(tmp_path, monkeypatch):
     keys = [key(unit=f"layer{i}", precision=p) for i in range(4) for p in ("ieee_fp32", "tf32")]
     for k in keys:
         cache.put_tensors(k, _valid_tensors(2.5), meta=dict(precision=k.precision))
-    assert {d.name for d in (tmp_path / "b").iterdir() if any(d.iterdir())} == {"rdma"}
+    assert {d.name for d in (tmp_path / "b").iterdir() if any(d.glob("*/*"))} == {"rdma"}
     seen = []
     loads = cache.prefetch(seen.append(k) or k for k in keys)
     first = next(loads)
@@ -320,7 +322,7 @@ def test_unavailable_pool_invalidates_byte_count_and_spills(tmp_path, monkeypatc
     cache = exl3_cache.Exl3Cache([fast, slow])
     pin = cache.put_tensors(key(), _valid_tensors())
     assert cache._budgets[0].used is None and cache._budgets[0].held == 0
-    assert (Path(slow.name) / key().path).stat().st_size == pin["size"] and not list(Path(fast.name).iterdir())
+    assert (Path(slow.name) / key().path).stat().st_size == pin["size"] and not list(Path(fast.name).glob("*/*"))
 
 
 def test_pools_charge_entries_and_puts_in_flight(tmp_path):
@@ -330,7 +332,7 @@ def test_pools_charge_entries_and_puts_in_flight(tmp_path):
     cache = exl3_cache.Exl3Cache(tiers)
     for i in range(3):
         cache.put_tensors(key(unit=f"u{i}"), _valid_tensors(2.5))
-    counts = {d: len(os.listdir(tmp_path / "c" / d)) for d in ("nvme0", "nvme1", "nfs")}
+    counts = {d: len(list((tmp_path / "c" / d).glob("*/*"))) for d in ("nvme0", "nvme1", "nfs")}
     assert counts == {"nvme0": 1, "nvme1": 1, "nfs": 1}
     del cache
     fresh = exl3_cache.Exl3Cache(tiers)
@@ -423,26 +425,81 @@ def _competing_writers(tmp_path):
     return exl3_cache.Exl3Cache([*blocked, slow]), exl3_cache.Exl3Cache([left, right, slow])
 
 
+def _on_contention(monkeypatch, *events):
+    """Set the events when a writer must wait for the publication lock of another writer."""
+    real = fcntl.flock
+
+    def observe(fd, operation):
+        if operation == fcntl.LOCK_EX:
+            try:
+                return real(fd, operation | fcntl.LOCK_NB)
+            except BlockingIOError:
+                for event in events:
+                    event.set()
+        return real(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", observe)
+
+
+def test_publication_lock_excludes_other_processes_in_each_pool(tmp_path):
+    """A second process cannot take the lock of a path in any pool of a writer that holds it. The lock of another path is free."""
+    script = """
+import fcntl, sys
+from types import SimpleNamespace
+from prismaquant import exl3_cache
+fcntl.LOCK_EX |= fcntl.LOCK_NB  # refuse at once where a writer would wait
+for pool in sys.argv[2:]:
+    for path in (sys.argv[1], "other/entry"):
+        try:
+            with exl3_cache.Exl3Cache(pool)._publication_lock(SimpleNamespace(path=path)):
+                print("free")
+        except BlockingIOError:
+            print("held")
+"""
+    cache = exl3_cache.Exl3Cache(_tiers(tmp_path))
+    pools = [where for where, _, _ in cache.pools]
+
+    def probe():
+        return subprocess.run([sys.executable, "-B", "-c", script, key().path, *pools], check=True, capture_output=True, text=True).stdout.split()
+
+    with cache._publication_lock(key()):
+        assert probe() == ["held", "free"] * len(pools)
+    assert probe() == ["free", "free"] * len(pools)
+
+
+def test_writers_that_order_shared_pools_differently_do_not_deadlock(tmp_path, monkeypatch):
+    """Each writer holds its first pool and finds the other pool busy. It must release its lock before it waits."""
+    paths = [tmp_path / name for name in ("a", "b")]
+    caches = [exl3_cache.Exl3Cache(paths), exl3_cache.Exl3Cache(paths[::-1])]
+    both, real, first = threading.Barrier(2), fcntl.flock, threading.local()
+
+    def meet_after_the_first_lock(fd, operation):
+        real(fd, operation)
+        if operation == fcntl.LOCK_EX and not hasattr(first, "done"):
+            first.done = True
+            both.wait(60)
+
+    monkeypatch.setattr(fcntl, "flock", meet_after_the_first_lock)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        pins = [workers.submit(c.put_tensors, key(), _valid_tensors()) for c in caches]
+        assert pins[0].result(60) == pins[1].result(60)
+    assert len(list(tmp_path.glob("*/*/*.safetensors"))) == 1
+
+
 @pytest.mark.parametrize("conflict", [False, True])
 def test_concurrent_puts_serialize_by_path(tmp_path, monkeypatch, conflict):
     slow, fast = _competing_writers(tmp_path)
     k, other = key(), key(source_id="oth") if conflict else key()
     staged, contended = threading.Event(), threading.Event()
-    publish, lock_for = exl3_cache._publish_stream, exl3_cache._publish_lock_for
+    publish = exl3_cache._publish_stream
 
     def wait_for_racer(*args):
         staged.set()
         assert contended.wait(60)
         return publish(*args)
 
-    def observe_lock(path):
-        owner = lock_for(path)
-        if owner.lock.locked():
-            contended.set()
-        return owner
-
     monkeypatch.setattr(exl3_cache, "_publish_stream", wait_for_racer)
-    monkeypatch.setattr(exl3_cache, "_publish_lock_for", observe_lock)
+    _on_contention(monkeypatch, contended)
     with ThreadPoolExecutor(max_workers=2) as workers:
         pending = workers.submit(slow.put_tensors, k, _valid_tensors())
         assert staged.wait(60)
@@ -467,17 +524,17 @@ def test_other_process_publishes_between_miss_and_link(tmp_path, monkeypatch, sl
     missed, linked = threading.Event(), threading.Event()
     settle = second._settle
 
-    def pause_after_miss(k, size, own=None):
+    def pause_after_miss(k, *args, own=None):
         if own is None:
-            assert settle(k, size) is None
+            assert settle(k, *args) is None
             missed.set()
             assert linked.wait(60)
             return None
         assert (Path(second.pools[own][0]) / k.path).is_file()
-        return settle(k, size, own)
+        return settle(k, *args, own=own)
 
-    # Separate processes do not share a path lock. Both must miss before the first one links.
-    monkeypatch.setattr(exl3_cache, "_publish_lock_for", lambda path: exl3_cache._PathLock())
+    # No lock, as on a file system that does not share its locks between hosts. Both must miss before the first one links.
+    monkeypatch.setattr(exl3_cache.Exl3Cache, "_publication_lock", lambda self, k: nullcontext())
     monkeypatch.setattr(second, "_settle", pause_after_miss)
     with ThreadPoolExecutor(max_workers=2) as workers:
         racer = workers.submit(second.put_tensors, other, planes)
@@ -500,6 +557,65 @@ def test_other_process_publishes_between_miss_and_link(tmp_path, monkeypatch, sl
     else:
         assert remaining.parent.parent.name in {"nvme0", "nvme1"} and not original.exists()
     assert first.get(k) == second.get(k) == pin
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+@pytest.mark.parametrize("shared_lock", [True, False])
+def test_a_link_after_the_check_of_the_other_writer_is_not_accepted_unread(tmp_path, monkeypatch, shared_lock, conflict):
+    """Both writers miss. The slow writer links and ends its check. Then the fast writer links planes of the same size and stays in
+    its directory sync while the slow writer settles. The slow writer must refuse other planes and accept identical ones.
+
+    The lock excludes this order. Without a shared lock, the scan that removes duplicates compares them first."""
+    slow, fast = _competing_writers(tmp_path)
+    ours, theirs = _valid_tensors(), _other_planes(_valid_tensors()) if conflict else _valid_tensors()
+    missed, checked, linked, settled = (threading.Event() for _ in range(4))
+    slow_settle, fast_settle, publish = slow._settle, fast._settle, exl3_cache._publish_stream
+
+    def fast_waits_after_its_miss(*args, own=None):
+        pin = fast_settle(*args, own=own)
+        if own is None:
+            assert pin is None
+            missed.set()
+            assert checked.wait(60)
+        return pin
+
+    def slow_waits_after_its_check(*args, own=None):
+        if own is not None:
+            checked.set()
+            assert linked.wait(60)
+        return slow_settle(*args, own=own)
+
+    def fast_stays_in_its_sync(dir_fd, *args):
+        made = publish(dir_fd, *args)
+        if not os.path.samestat(os.stat("..", dir_fd=dir_fd), os.stat(tmp_path / "nfs")):
+            linked.set()
+            assert settled.wait(60)
+        return made
+
+    monkeypatch.setattr(fast, "_settle", fast_waits_after_its_miss)
+    monkeypatch.setattr(slow, "_settle", slow_waits_after_its_check)
+    monkeypatch.setattr(exl3_cache, "_publish_stream", fast_stays_in_its_sync)
+    if shared_lock:
+        _on_contention(monkeypatch, checked, settled)
+    else:
+        monkeypatch.setattr(exl3_cache.Exl3Cache, "_publication_lock", lambda self, k: nullcontext())
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        late = workers.submit(fast.put_tensors, key(), theirs)
+        assert missed.wait(60)
+        early = workers.submit(slow.put_tensors, key(), ours)
+        try:
+            error = early.exception(60)
+        finally:
+            checked.set()
+            settled.set()
+        pin = late.result(60)
+    if conflict:
+        assert isinstance(error, ValueError) and "other planes" in str(error)
+    else:
+        assert error is None and early.result() == pin
+    remaining, = tmp_path.glob("*/*/*.safetensors")
+    assert remaining.parent.parent.name in {"nvme0", "nvme1"}
+    assert torch.equal(slow.load_tensors(key())[0]["svh"], theirs["svh"])
 
 
 def test_reader_refuses_conflict_before_hit(tmp_path):

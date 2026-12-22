@@ -35677,7 +35677,12 @@ PR 4b adds `CacheKey.precision` to the v2 cache key and file name in
 `prismaquant/exl3_pool.py:1`. Readers check pools in descending bandwidth order
 and verify RDMA mount IDs with `prismaquant/mount_facts.py:1`.
 `prismaquant/exl3_cache.py:1` streams writes and prefetches reads through the I/O engine.
-Writers in one process share cumulative limits per pool and publish one entry per path.
+Writers in one process share cumulative limits per pool. An `flock` on one of 256 permanent
+`.publish-XX.lock` files in each pool lets one writer at a time publish a path, in all
+processes and hosts that share a pool. A writer waits for a lock only while it holds none, so
+hosts can name the pools differently. Each writer reads every other entry of its key and compares the
+planes with its own in the same scan that removes a duplicate, so it never accepts planes
+that it did not read, also when the hosts do not share locks.
 Stage 1, compilation and evaluation can find each linear on a different drive.
 
 PR 5 adds Stage 4 in `prismaquant/exl3_eval.py:1`. `exl3_eval` scores a verified

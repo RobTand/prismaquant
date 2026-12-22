@@ -2,10 +2,11 @@
 
 Writers reserve space on the fastest available tier. Equal bandwidth tiers share keys by path.
 The I/O engine streams each entry to a temporary file. A hard link publishes the complete file.
-Writers in one process share reservations and serialize publication for each relative path.
+Writers in one process share reservations. Lock files in each pool serialize the writers of one relative
+path in all processes. A writer compares each other entry of its key with its own planes before it removes one.
 """
 from collections import deque
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 import errno
 from itertools import chain, groupby
 import json
@@ -34,15 +35,8 @@ class _PoolBudget:
         self.held: int = 0
 
 
-class _PathLock:
-    def __init__(self):
-        self.lock = threading.Lock()
-
-
 _POOL_BUDGETS: weakref.WeakValueDictionary[str, _PoolBudget] = weakref.WeakValueDictionary()
 _POOL_BUDGETS_LOCK = threading.Lock()
-_PUBLISH_LOCKS: weakref.WeakValueDictionary[str, _PathLock] = weakref.WeakValueDictionary()
-_PUBLISH_LOCKS_LOCK = threading.Lock()
 
 
 def _budget_for(where):
@@ -50,9 +44,25 @@ def _budget_for(where):
         return _POOL_BUDGETS.setdefault(where, _PoolBudget())
 
 
-def _publish_lock_for(rel_path):
-    with _PUBLISH_LOCKS_LOCK:
-        return _PUBLISH_LOCKS.setdefault(rel_path, _PathLock())
+def _flock_all(fds):
+    """Lock each file. Hosts can name a shared pool differently, so they have no common lock order. Thus wait for a busy
+    file only while no other file is locked."""
+    import fcntl
+
+    busy = 0
+    while fds:
+        fcntl.flock(fds[busy], fcntl.LOCK_EX)
+        for i, fd in enumerate(fds):
+            if i != busy:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    break
+        else:
+            return
+        for fd in fds:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        busy = i
 
 
 def _stream_header(tensors, metadata):
@@ -236,34 +246,41 @@ class Exl3Cache(Exl3Reader):
         size = len(header) + data_bytes
         if not _safetensors_metadata(lambda offset, n: header[offset:offset + n], size, key, key.path):
             raise ValueError("payload metadata does not bind this cache key")
-        path_lock = _publish_lock_for(key.path)  # Keep the weak registry entry alive through both scans.
-        with path_lock.lock:
-            if pin := self._settle(key, size):
-                self._require_planes(key, data_bytes, chunks())
-                return pin
-            return self._place(key, header, data_bytes, chunks)
+        with self._publication_lock(key):
+            return self._settle(key, size, data_bytes, chunks) or self._place(key, header, data_bytes, chunks)
 
-    def _require_planes(self, key, data_bytes, chunks, own=None):
-        """Refuse an entry of ``key`` in a pool other than ``own`` when its tensor bytes differ from ``chunks``."""
-        import numpy as np
+    @contextmanager
+    def _publication_lock(self, key):
+        """Exclude the other writers of this path, in each thread, process and host that shares a pool with this writer.
 
-        held = [e for i in range(len(self.pools)) if i != own and (e := self._entry(i, key, None, True))]
-        if not held:
-            return
-        planes = [np.asarray(data)[pin["size"] - max(h["data_offsets"][1] for h in header.values()):] for pin, _, header, data in held]
-        done = 0
-        for chunk in chunks:
-            if not all(np.array_equal(p[done:done + len(chunk)], np.asarray(chunk)) for p in planes):
-                break
-            done += len(chunk)
-        if done != data_bytes or any(len(p) != data_bytes for p in planes):
-            raise ValueError(f"{key.path} holds other planes for the same EXL3 cache key")
+        A pool has at most 256 permanent empty lock files, and the path selects one. Removal of a lock file would let two
+        writers lock two different files. The kernel releases a lock when its owner stops. A writer skips an absent pool
+        and a pool in which it cannot make files."""
+        name, fds = f".publish-{zlib.crc32(key.path.encode()) & 0xff:02x}.lock", []
+        try:
+            for i, (where, tier, _) in enumerate(self.pools):
+                if tier is None:
+                    os.makedirs(where, exist_ok=True)  # Create only explicit paths.
+                pool_fd = self._pool_fd(i)
+                if pool_fd is None:
+                    continue
+                try:
+                    fds.append(os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=pool_fd))
+                except OSError as error:
+                    if error.errno not in (errno.ENOENT, errno.ESTALE, errno.EROFS, errno.EACCES):
+                        raise
+                    continue
+                finally:
+                    os.close(pool_fd)
+            _flock_all(fds)
+            yield
+        finally:
+            for fd in fds:
+                os.close(fd)
 
     def _place(self, key, header, data_bytes, chunks):
         name, size = key.path.rpartition("/")[2], len(header) + data_bytes
         for i in self._placement(key):
-            if self.pools[i][1] is None:
-                os.makedirs(self.pools[i][0], exist_ok=True)  # Create only explicit paths.
             if not self._reserve(i, size):
                 continue
             made = False
@@ -283,42 +300,47 @@ class Exl3Cache(Exl3Reader):
                     os.close(unit_fd)
             finally:
                 self._release(i, size, made)
-            own = i if made else None
-            try:  # Another process can publish this key between the first scan and this link.
-                self._require_planes(key, data_bytes, chunks(), own)
-            except ValueError:
-                if made:
-                    self._drop(i, key)
-                raise
-            pin = self._settle(key, size, own=own)
+            pin = self._settle(key, size, data_bytes, chunks, own=i if made else None)
             if pin is None:
                 raise FileNotFoundError(key.path)
             return pin
         raise OSError(errno.ENOSPC, f"no EXL3 cache pool admits {size} bytes for {key.path}")
 
-    def _settle(self, key, size, own=None):
-        """Check all pools before removing duplicates. On conflict undo only this writer's link."""
-        winner, conflict_pool, duplicates = None, None, []
-        for i, (where, _, _) in enumerate(self.pools):
-            entry = self._entry(i, key, None, False)
-            if entry is False:
-                conflict_pool = where
-            elif entry:
-                if winner is None:
-                    winner = entry[0]
-                else:
-                    duplicates.append(i)
-        if conflict_pool is not None:
+    def _settle(self, key, size, data_bytes, chunks, own=None):
+        """Read each entry of ``key`` once, compare its planes with ``chunks``, then keep the first entry and remove the others.
+
+        ``own`` is the pool of this writer's new link, which holds ``chunks``. On conflict undo only that link."""
+        import numpy as np
+
+        try:
+            held = {}
+            for i, (where, _, _) in enumerate(self.pools):
+                entry = self._entry(i, key, None, i != own)
+                if entry is False:
+                    raise ValueError(f"{key.path} holds a different EXL3 cache entry on {where}")
+                if entry:
+                    held[i] = entry
+            if own is None and held and next(iter(held.values()))[0]["size"] != size:
+                raise ValueError(f"{key.path} is not a regular file of the pinned size")
+            planes = [np.asarray(data)[pin["size"] - max(h["data_offsets"][1] for h in header.values()):]
+                      for i, (pin, _, header, data) in held.items() if i != own]
+            done = 0
+            for chunk in chunks() if planes else ():
+                if not all(np.array_equal(p[done:done + len(chunk)], np.asarray(chunk)) for p in planes):
+                    break
+                done += len(chunk)
+            if planes and (done != data_bytes or any(len(p) != data_bytes for p in planes)):
+                raise ValueError(f"{key.path} holds other planes for the same EXL3 cache key")
+        except ValueError:
             if own is not None:
                 self._drop(own, key)
-            raise ValueError(f"{key.path} holds a different EXL3 cache entry on {conflict_pool}")
-        if own is None and winner is not None and winner["size"] != size:
-            raise ValueError(f"{key.path} is not a regular file of the pinned size")
-        if own is not None and winner is None:
-            raise FileNotFoundError(key.path)
+            raise
+        if not held:
+            return None
+        winner, *duplicates = held
         for dup in duplicates:
             self._drop(dup, key)
-        return winner
+        return held[winner][0]
 
     def _drop(self, i, key):
         budget = self._budgets[i]
