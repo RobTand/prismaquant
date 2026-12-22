@@ -156,10 +156,12 @@ def render_utq1(trellis, su, sv, rate, *, dtype=None):
 
 
 PQX_SUMMARY = dict(quant_method="pqx", format_version="1.0", compat_profile="pqx-1.0")
+UTQ1_ACTIVATION_TOKEN = "per_leaf_activation_precision_v2"
+UTQ1_ACTIVATION_FORMAT_BITS = {"bf16": 16, "fp16": 16, "fp8_e4m3": 8, "int8": 8, "nvfp4": 4, "iu4": 4}
 #: Public descriptor fields per leaf format. A publisher writes only these; the validator refuses any other field.
 DESCRIPTOR_FIELDS = {
     QUANT_FORMAT: frozenset({"quant_format", "codebook", "bits_per_weight", "rotation", "tile_words", "logical_shape",
-                             "stored_tensors", "compute_hint"}),
+                             "stored_tensors", "compute_hint", "activation_format", "activation_bits"}),
     "rtq1": frozenset({"quant_format", "codebook", "bits_per_weight", "ka", "period16_mask", "tile_words", "rotation",
                        "mul1_multiplier", "logical_shape", "stored_tensors", "compute_hint"}),
     "mul1": frozenset({"quant_format", "codebook", "bits_per_weight", "mul1_multiplier", "logical_shape",
@@ -169,7 +171,8 @@ DESCRIPTOR_FIELDS = {
     "fp16": frozenset({"quant_format", "stored_tensors"}),
 }
 PQX_TOKENS = frozenset({"utq1", "custom_rotation", "bf16_scales", "rtq1", "extended_half_rates", "period16_mask",
-                        "arbitrary_period16_mask", "per_expert_mixed_k", "split_gate_up_k", "native_fp8_fp4"})
+                        "arbitrary_period16_mask", "per_expert_mixed_k", "split_gate_up_k", "native_fp8_fp4",
+                        UTQ1_ACTIVATION_TOKEN})
 _LEGACY_SUFFIX = {"mul1": "trellis", "rtq1": "ext.trellis"}
 _PLAIN_FORMATS = ("bf16", "fp16")
 _FLOAT_DTYPES = ("F16", "BF16", "F32")
@@ -240,6 +243,21 @@ def derive_pqx_tokens(qcfg, shard_headers, markers):
                 _check_utq(type(tw) is int and tw == layout.trellis_shape[2], f"{leaf} tile_words")
             _check_utq(markers.get(f"{leaf}.utq1") == MARKER.to_bytes(4, "little"), f"{leaf} marker")
             required |= required_tokens(rot["scale_dtype"])
+            if "activation_format" in meta or "activation_bits" in meta:
+                act_fmt = meta.get("activation_format")
+                act_bits = meta.get("activation_bits")
+                if "activation_format" in meta:
+                    _check_utq(isinstance(act_fmt, str) and act_fmt in UTQ1_ACTIVATION_FORMAT_BITS,
+                               f"{leaf} activation_format {act_fmt!r}")
+                if "activation_bits" in meta:
+                    _check_utq(type(act_bits) is int and act_bits in (4, 8, 16),
+                               f"{leaf} activation_bits {act_bits!r}")
+                    if act_fmt is not None:
+                        _check_utq(act_bits == UTQ1_ACTIVATION_FORMAT_BITS[act_fmt],
+                                   f"{leaf} activation_bits={act_bits} conflicts with activation_format={act_fmt!r}")
+                eff_bits = act_bits if act_bits is not None else UTQ1_ACTIVATION_FORMAT_BITS[act_fmt]
+                if eff_bits < 16:
+                    required.add(UTQ1_ACTIVATION_TOKEN)
         elif fmt in _LEGACY_SUFFIX:
             trellis = "ext.trellis" if "ext.trellis" in own else "trellis"
             _check_utq(fmt == "mul1" or trellis == "ext.trellis", f"{leaf} rtq1 requires .ext.trellis")

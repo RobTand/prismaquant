@@ -44294,6 +44294,7 @@ pq_py_library(
         "//:prismaquant/exl3_qad",
         "//:prismaquant/exl3_spec",
         "//:prismaquant/layer_config",
+        "//:prismaquant/pact_activation_modes",
         "//:prismaquant/pact_v2_binder",
         "//:prismaquant/pact_v2_promotion",
         "//:prismaquant/pqx_runtime",

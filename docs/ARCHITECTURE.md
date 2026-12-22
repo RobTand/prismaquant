@@ -35859,13 +35859,19 @@ nanoseconds as the budget). `allocate_joint` also chooses the weight rate
 `fit_leaf_costs` shrinks probe values toward the measured KL of whole
 allocations (empirical Gaussian prior, closed form, negative means become 0).
 The command `python -m prismaquant.pact_activation_modes` writes the formats
-into the checkpoint metadata: `activation_format` per leaf and the token
-`per_leaf_activation_precision` in `must_understand`. The assignment must name
-every UTQ1 leaf, and older declarations are removed. Routed experts stay A16:
-`vllm-pqx` refuses a low-bit declaration there and any unknown format, and it
-reports the format that each leaf executes at a given number of rows. No
-pipeline stage, default or gate uses this module. Tests:
-`tests/test_pact_activation_modes.py`.
+into the checkpoint metadata (supporting both expanded `tensor_storage` and
+compact/Zstd-compressed `compile_pqx_release` checkpoints while refreshing
+`SHA256SUMS`): `activation_format` per leaf and the versioned capability token
+`per_leaf_activation_precision_v2` in `must_understand` (pinned in
+`vllm_pqx.runtime_contract.UTQ1_RUNTIME_CONTRACT["activation_precision"]`, so
+older readers fail closed rather than silently promoting to A16). The
+assignment must name every UTQ1 leaf, and older declarations are removed.
+Routed experts stay A16: `vllm-pqx` refuses a low-bit declaration there and any
+unknown format, and it reports the format that each leaf executes at a given
+number of rows via `utq1_activation_census`. Both `utq_spec.validate_pqx_1_0`
+and `vllm_pqx.spec.load_and_validate_checkpoint` validate the emitted research
+checkpoints. No pipeline stage, default or gate uses this module. Tests:
+`tests/test_pact_activation_modes.py`, `tests/test_pqx_vllm_pqx_contract.py`.
 
 **Stage 1a UTQ1 encoder (UTQ step 5).** `prismaquant/utq_encode_fast.py:1` is
 the only UTQ1 encoder. `encode_utq_batch` is its one loop: Linears of one shape

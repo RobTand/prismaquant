@@ -134,9 +134,9 @@ def test_joint_refuses_a_leaf_with_two_owners_at_different_rates():
 def test_declare_sets_each_leaf_to_the_assignment_and_removes_old_declarations():
     leaf = {"quant_format": "utq1", "bits_per_weight": 4.0, "stored_tensors": {"q.su": {"n_bytes": 32}}}
     storage = {"q": {**leaf, "activation_bits": 8, "activation_format": "fp8_e4m3"}, "k": {**leaf, "activation_format": "int8"}, "norm": {"stored_tensors": {}}}
-    assert declare(storage, ["utq1", "custom_rotation"], {"q": "nvfp4", "k": A16}) == ["custom_rotation", "per_leaf_activation_precision", "utq1"]
+    assert declare(storage, ["utq1", "custom_rotation"], {"q": "nvfp4", "k": A16}) == ["custom_rotation", "per_leaf_activation_precision_v2", "utq1"]
     assert storage["q"] == {**leaf, "activation_format": "nvfp4"} and storage["k"] == leaf
-    assert declare(storage, ["utq1", "per_leaf_activation_precision"], {"q": A16, "k": A16}) == ["utq1"] and storage["q"] == leaf
+    assert declare(storage, ["utq1", "per_leaf_activation_precision", "per_leaf_activation_precision_v2"], {"q": A16, "k": A16}) == ["utq1"] and storage["q"] == leaf
     for modes, match in (({"q": "int8"}, "missing"), ({"q": A16, "k": A16, "ghost": A16}, "ghost"), ({"q": A16, "k": A16, "norm": "int8"}, "norm"),
                          ({"q": A16, "k": "mxfp8_e4m3"}, "unknown activation format")):
         with pytest.raises(ValueError, match=match):
@@ -184,13 +184,23 @@ def test_the_fit_refuses_what_it_cannot_validate():
 
 
 def test_the_command_writes_a_checkpoint_with_the_optimal_formats_and_the_same_weights(tmp_path):
+    import hashlib
     groups, costs, lat = model(6)
     base, out = tmp_path / "base", tmp_path / "out"
     base.mkdir()
     storage = {leaf: {"quant_format": "utq1", "activation_format": "int8"} for leaf in [*costs, "expert"]}       # an older allocation
-    (base / "quantization_config.json").write_text(json.dumps({"must_understand": ["per_leaf_activation_precision", "utq1"], "tensor_storage": storage}))
-    (base / "config.json").write_text(json.dumps({"model_type": "m", "quantization_config": {"must_understand": ["utq1"]}}))
-    (base / "model.safetensors").write_bytes(b"weights")
+    q_bytes = json.dumps({"must_understand": ["per_leaf_activation_precision", "utq1"], "tensor_storage": storage}).encode()
+    c_bytes = json.dumps({"model_type": "m", "quantization_config": {"must_understand": ["utq1"]}}).encode()
+    w_bytes = b"weights"
+    (base / "quantization_config.json").write_bytes(q_bytes)
+    (base / "config.json").write_bytes(c_bytes)
+    (base / "model.safetensors").write_bytes(w_bytes)
+    orig_sums = (
+        f"{hashlib.sha256(c_bytes).hexdigest()}  config.json\n"
+        f"{hashlib.sha256(w_bytes).hexdigest()}  model.safetensors\n"
+        f"{hashlib.sha256(q_bytes).hexdigest()}  quantization_config.json\n"
+    )
+    (base / "SHA256SUMS").write_text(orig_sums)
     prices = tmp_path / "prices.json"
     prices.write_text(json.dumps({"a16_only": ["expert"], "groups": groups, "costs": costs, "latency_ns": {g: {"/".join(t): ns for t, ns in v.items()} for g, v in lat.items()}}))
     command = lambda ms, where: main(["--checkpoint", str(base), "--out", str(where), "--prices", str(prices), "--max-prefill-ms", str(ms)])
@@ -198,9 +208,14 @@ def test_the_command_writes_a_checkpoint_with_the_optimal_formats_and_the_same_w
     side = json.loads((out / "quantization_config.json").read_text())
     want = allocate(groups, costs, lat, FORMATS, max_prefill_ns=500)
     assert {leaf: s.get("activation_format", A16) for leaf, s in side["tensor_storage"].items()} == {**want, "expert": A16} and len(set(want.values())) > 1
-    token = ["per_leaf_activation_precision", "utq1"]
+    token = ["per_leaf_activation_precision_v2", "utq1"]
     assert side["must_understand"] == json.loads((out / "config.json").read_text())["quantization_config"]["must_understand"] == token
     assert (out / "model.safetensors").samefile(base / "model.safetensors")
+    # P2-7: SHA256SUMS refreshed in out without mutating base/SHA256SUMS
+    assert (base / "SHA256SUMS").read_text() == orig_sums
+    for line in (out / "SHA256SUMS").read_text().splitlines():
+        digest, name = line.split("  ", 1)
+        assert hashlib.sha256((out / name).read_bytes()).hexdigest() == digest
     fastest = sum(min(t.values()) for t in lat.values())
     assert command(f"0.{fastest:06d}", tmp_path / "fastest") == 0          # the decimal cap is exact: one ns less does not fit
     with pytest.raises(SystemExit):

@@ -470,3 +470,59 @@ def test_pqx_promotion_uses_exact_runtime_bias_dtype_bytes_on_64x32_k4_fp32_fixt
                 output=tmp_path / "fp32" / "wrong_dtype_out.json",
             ))
         )
+
+
+def test_stage_a_contract_without_v2_activation_capability_is_rejected(monkeypatch):
+    """P0-3 negative test: actual Stage A UTQ1_RUNTIME_CONTRACT (fp16_unquantized, no activation_precision) fails closed."""
+    stage_a_contract = {k: v for k, v in rc.UTQ1_RUNTIME_CONTRACT.items() if k != "activation_precision"}
+    stage_a_contract["activation_contract"] = "fp16_unquantized"
+    assert pqx_runtime.contract_digest(stage_a_contract) == "d4770f53063f63ba2a383410a720f54018eed8dd338bad9949a70a71eaab829d"
+    monkeypatch.setattr(rc, "UTQ1_RUNTIME_CONTRACT", stage_a_contract)
+    with pytest.raises(ValueError, match="differs from the pin"):
+        pqx_runtime.contract()
+    with pytest.raises(ValueError, match="differs from the pin"):
+        pqx_runtime.require_activation_precision_contract()
+
+
+def test_compiled_zstd_compact_release_round_trips_through_pact_activation_modes_and_both_validators(tmp_path):
+    """P1-4 + P0-3 + P2-7 end-to-end: compile_pqx_release (Zstd + compact leaf_defaults) -> pact_activation_modes -> both validators."""
+    import hashlib
+    from vllm_pqx import spec as vllm_spec
+    from prismaquant.exl3_compile import read_checkpoint_headers
+    from prismaquant.pact_activation_modes import write_checkpoint
+
+    (tmp_path / "base_wrap").mkdir()
+    base = _publish(tmp_path / "base_wrap", {Q: utq(4), K: utq(4), V: utq(4)})
+    assert (base / "quantization_config.json.zst").exists()
+    base_sums = (base / "SHA256SUMS").read_text()
+
+    out = tmp_path / "act_release"
+    modes = {Q: "fp8_e4m3", K: "int8", V: "bf16"}
+    write_checkpoint(base, out, modes, verify_runtime=True)
+
+    # 1. Zstd compact sidecar preserved and SHA256SUMS updated without mutating base.
+    assert (out / "quantization_config.json.zst").exists()
+    assert (base / "SHA256SUMS").read_text() == base_sums
+    for line in (out / "SHA256SUMS").read_text().splitlines():
+        digest, name = line.split("  ", 1)
+        assert hashlib.sha256((out / name).read_bytes()).hexdigest() == digest
+
+    # 2. PrismaQuant utq_spec.validate_pqx_1_0 accepts the emitted research checkpoint.
+    cfg = json.loads((out / "config.json").read_text())
+    qcfg = read_exl3_sidecar(out)
+    shards, markers, _, _ = read_checkpoint_headers(out)
+    required = utq_spec.validate_pqx_1_0(cfg, qcfg, shards, markers)
+    assert "per_leaf_activation_precision_v2" in required
+    assert cfg["quantization_config"]["must_understand"] == required
+
+    # 3. Pinned vllm-pqx reader loads and parses exact per-leaf activation formats.
+    spec = load_and_validate_checkpoint(out)
+    assert "per_leaf_activation_precision_v2" in spec.must_understand
+    assert spec.leaves[Q].activation_format == "fp8_e4m3" and spec.leaves[Q].activation_bits == 8
+    assert spec.leaves[K].activation_format == "int8" and spec.leaves[K].activation_bits == 8
+    assert spec.leaves[V].activation_format is None and spec.leaves[V].activation_bits == 16
+
+    # 4. Simulated older Stage A reader (lacking v2 token) refuses the checkpoint fail-closed.
+    stage_a_supported = vllm_spec.SUPPORTED_TOKENS - {"per_leaf_activation_precision_v2"}
+    with pytest.raises(ValueError, match="unsupported must_understand"):
+        load_and_validate_checkpoint(out, supported_tokens=stage_a_supported)

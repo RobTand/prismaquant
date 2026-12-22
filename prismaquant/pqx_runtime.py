@@ -8,10 +8,13 @@ contract whose canonical digest, schema or dispatch scope differs from the pin.
 from .digests import DIRECT_ASCII_LAX
 
 # The commit names the vllm-pqx tree of the contract. Set it again when that tree gets its GitHub commit; contract() checks the digest.
-PIN = dict(package="vllm_pqx", commit="04e4a4cd81e7f508017420d0191e0b20d9a6b682",
+PIN = dict(package="vllm_pqx", commit="1e09c570ab7f972292274cec0ea69db3bc8f9fe8",
            schema="vllm_pqx.utq1_runtime_contract.v1",
-           contract_sha256="d4770f53063f63ba2a383410a720f54018eed8dd338bad9949a70a71eaab829d")
+           contract_sha256="781c5a3a9f52ed04de624908dc9647609f2fbbe552654187e6d65425e849465f")
 GATE_SCOPE, ROUTE_CENSUS_API = "bind_time_static_route_census", "vllm_pqx.ops.utq1_route_census"
+ACTIVATION_CONTRACT = "per_leaf_prefill_activation_v2"
+ACTIVATION_CAPABILITY_TOKEN = "per_leaf_activation_precision_v2"
+ACTIVATION_CENSUS_API = "vllm_pqx.ops.utq1_activation_census"
 ALLOCATOR_CENSUS_SCOPE = "same_process_post_load_allocator_census"
 
 
@@ -33,7 +36,20 @@ def contract():
              and table["abi_version"] == 1, "the installed contract differs from the pin")
     _check_contract(table["dispatch"]["gate_scope"] == GATE_SCOPE and table["dispatch"]["route_census_api"] == ROUTE_CENSUS_API,
              "the dispatch gate is not the bind-time static route census")
+    ap = table.get("activation_precision")
+    _check_contract(
+        table.get("activation_contract") == ACTIVATION_CONTRACT
+        and isinstance(ap, dict)
+        and ap.get("capability_token") == ACTIVATION_CAPABILITY_TOKEN
+        and ap.get("census_api") == ACTIVATION_CENSUS_API,
+        "the installed contract lacks the pinned per-leaf prefill activation capability",
+    )
     return rc
+
+
+def require_activation_precision_contract():
+    """Return the pinned per-leaf prefill activation capability table, failing closed on older readers."""
+    return contract().UTQ1_RUNTIME_CONTRACT["activation_precision"]
 
 
 def bias_itemsize(unit):

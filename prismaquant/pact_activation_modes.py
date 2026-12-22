@@ -11,8 +11,12 @@ probe values: ``fit_leaf_costs`` gets them from the measured loss of whole alloc
 from __future__ import annotations
 
 import argparse
+import copy
+import hashlib
+import importlib.util
 import json
 import math
+import os
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from itertools import product
@@ -23,10 +27,21 @@ from scipy.optimize import nnls
 
 from .allocator_solver import Candidate, solve_runtime_frontier
 from .exact_mckp import exact_integer_costs, solve_exact_mckp
+from .exl3_compile import read_checkpoint_headers
+from .exl3_spec import (
+    compact_leaf_storage,
+    compress_exl3_sidecar,
+    expand_leaf_storage,
+    find_exl3_sidecar,
+    read_exl3_sidecar,
+)
 from .measured_runtime_prices import RuntimeResources
+from . import pqx_runtime
+from .utq_spec import UTQ1_ACTIVATION_TOKEN, tensor_owner
 
 A16 = "bf16"
-TOKEN = "per_leaf_activation_precision"
+TOKEN = UTQ1_ACTIVATION_TOKEN
+_RETIRED_TOKENS = frozenset({"per_leaf_activation_precision", TOKEN})
 ACTIVATION_FORMATS = (A16, "fp8_e4m3", "int8", "nvfp4", "iu4")
 
 Groups = Mapping[str, Sequence[str]]
@@ -165,24 +180,88 @@ def declare(tensor_storage: dict, must_understand: Sequence[str], modes: Mapping
         if fmt != A16:
             tensor_storage[leaf]["activation_format"] = fmt
     low = any(e.get("activation_bits", 16) < 16 or e.get("activation_format") not in (None, A16, "fp16") for e in tensor_storage.values())
-    return sorted({*must_understand} - {TOKEN} | ({TOKEN} if low else set()))
+    return sorted({*must_understand} - _RETIRED_TOKENS | ({TOKEN} if low else set()))
 
 
-def write_checkpoint(base: Path, out: Path, modes: Mapping[str, str]) -> None:
-    """The checkpoint ``base`` with declared activation formats: two JSON files change, every other file is a link to the original."""
+def _sidecar_compression_of(name: str) -> str:
+    if name.endswith(".zst"):
+        return "zstd"
+    if name.endswith(".gz"):
+        return "gzip"
+    return "none"
+
+
+def _rewrite_checksums(base_sums: Path, out_sums: Path, replaced: Mapping[str, bytes]) -> None:
+    """Copy unchanged file entries from ``base_sums`` and refresh SHA-256 digests for rewritten metadata files."""
+    updated = {name: hashlib.sha256(raw).hexdigest() for name, raw in replaced.items()}
+    lines = []
+    seen = set()
+    for line in base_sums.read_text().splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("  ", 1)
+        if len(parts) == 2 and parts[1] in updated:
+            lines.append(f"{updated[parts[1]]}  {parts[1]}")
+            seen.add(parts[1])
+        else:
+            lines.append(line)
+    for name in sorted(set(updated) - seen):
+        lines.append(f"{updated[name]}  {name}")
+    out_sums.write_text("\n".join(lines) + "\n")
+
+
+def write_checkpoint(base: Path, out: Path, modes: Mapping[str, str], *, verify_runtime: bool | None = None) -> None:
+    """Write ``base`` with declared activation formats, supporting expanded, compact, and compressed sidecars.
+
+    When ``vllm_pqx`` is installed (or ``verify_runtime=True``) and any low-bit activation format is declared,
+    verifies the pinned ``vllm-pqx`` v2 activation capability first so older readers fail closed.
+    """
     if out.resolve().is_relative_to(base.resolve()):
         raise ValueError(f"{out} is inside the input checkpoint")
-    side, config = (json.loads((base / name).read_text()) for name in ("quantization_config.json", "config.json"))
-    if "tensor_storage" not in side:
-        raise ValueError(f"{base} has no tensor_storage table: a table of leaf defaults is not supported")
-    understand = declare(side["tensor_storage"], side["must_understand"], modes)
+    has_low = any(fmt != A16 for fmt in modes.values())
+    should_verify = has_low and (verify_runtime is True or (verify_runtime is None and importlib.util.find_spec("vllm_pqx") is not None))
+    if should_verify:
+        pqx_runtime.require_activation_precision_contract()
+    sidecar_path = find_exl3_sidecar(base)
+    sidecar_name = sidecar_path.name
+    side = read_exl3_sidecar(base)
+    config = json.loads((base / "config.json").read_text())
+    was_compact = "tensor_storage" not in side
+    if was_compact:
+        shards, _, _, _ = read_checkpoint_headers(base)
+        owners = sorted({tensor_owner(key)[0] for shard in shards.values() for key in shard["tensors"]})
+        storage = expand_leaf_storage(side.get("leaf_defaults", {}), side.get("leaf_overrides", {}), owners)
+    else:
+        storage = copy.deepcopy(side["tensor_storage"])
+    understand = declare(storage, side.get("must_understand", ()), modes)
+    if was_compact:
+        compacted = compact_leaf_storage(storage)
+        side["leaf_defaults"] = compacted["leaf_defaults"]
+        side["leaf_overrides"] = compacted["leaf_overrides"]
+    else:
+        side["tensor_storage"] = storage
     side["must_understand"] = config["quantization_config"]["must_understand"] = understand
     out.mkdir()
+    skip = {sidecar_name, "config.json", "SHA256SUMS"}
     for path in base.iterdir():
-        if path.name not in ("quantization_config.json", "config.json"):
-            (out / path.name).symlink_to(path.resolve())
-    (out / "quantization_config.json").write_text(json.dumps(side))
-    (out / "config.json").write_text(json.dumps(config, indent=2))
+        if path.name not in skip:
+            target = path.resolve()
+            dst = out / path.name
+            if target.is_file():
+                try:
+                    os.link(target, dst)
+                    continue
+                except OSError:
+                    pass
+            dst.symlink_to(target)
+    compression = _sidecar_compression_of(sidecar_name)
+    side_json = json.dumps(side, sort_keys=True, separators=(",", ":")).encode()
+    side_bytes = side_json + b"\n" if compression == "none" else compress_exl3_sidecar(side_json, compression)
+    cfg_bytes = (json.dumps(config, indent=2) + "\n").encode()
+    (out / sidecar_name).write_bytes(side_bytes)
+    (out / "config.json").write_bytes(cfg_bytes)
+    if (base / "SHA256SUMS").exists():
+        _rewrite_checksums(base / "SHA256SUMS", out / "SHA256SUMS", {sidecar_name: side_bytes, "config.json": cfg_bytes})
 
 
 def main(argv: Sequence[str] | None = None) -> int:
