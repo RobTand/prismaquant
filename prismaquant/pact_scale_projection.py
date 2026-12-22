@@ -21,9 +21,18 @@ TRUST_REGION = (0.8, 1.25)
 _EPS = 2.0 ** -24
 
 
+class _ProjectionNumericFailure(ValueError):
+    """Internal Cholesky/finiteness failure eligible for exact FP64 GEMM retry when gemm_dtype is default."""
+
+
 def _check_projection(ok, where):
     if not ok:
         raise ValueError(f"invalid scale projection: {where}")
+
+
+def _check_numeric(ok, where):
+    if not ok:
+        raise _ProjectionNumericFailure(f"invalid scale projection: {where}")
 
 
 @dataclass(frozen=True)
@@ -156,10 +165,10 @@ def _gauged_solve(s_k, s, d_ref, eps, *, dim_scale=None):
         status["jitter"] = True
         gauged.diagonal().add_(eps * len(idx) * sub_diag.mean())
         factor, info = torch.linalg.cholesky_ex(gauged)
-        _check_projection(not int(info), "the Schur system is not positive definite after the gauge and the dtype jitter")
+        _check_numeric(not int(info), "the Schur system is not positive definite after the gauge and the dtype jitter")
     del gauged
     solved = torch.cholesky_solve(-rhs[:, None], factor)[:, 0]
-    _check_projection(bool(torch.isfinite(solved).all()), "nonfinite Schur solve")
+    _check_numeric(bool(torch.isfinite(solved).all()), "nonfinite Schur solve")
     beta[idx] = solved
     pivots = factor.diagonal().square()
     status.update(rank=len(idx) - n_null, components=n_null,
@@ -167,27 +176,17 @@ def _gauged_solve(s_k, s, d_ref, eps, *, dim_scale=None):
     return beta, status
 
 
-def project_scales(weight, w_hat, hess, h, *, sigma="full", gemm_dtype=None):
-    """Project ``dW = W_hat - W`` onto the scale tangent. ``weight``/``w_hat`` are ``[N, K]``.
-
-    ``P = dW H``, ``Q = W_hat H`` and ``W_hat^T diag(h) W_hat`` are FP32 GEMMs at IEEE precision by default; the
-    Schur complement and its Cholesky factor are FP64, on the device of the inputs. Rows without curvature
-    (``a_o = 0``) and columns without curvature (``D_ii = 0``) keep a zero step; each connected component of the
-    coupling has its own gauge. A null metric returns the unchanged render. ``sigma = "out"`` is exact;
-    ``sigma = "full"`` takes the Gauss-Newton step and then one exact alternating pass on the bilinear fold."""
+def _project_scales_once(w, wh, hess, hs, hd, *, sigma, dtype, fp64_retry):
     import torch
 
-    _check_projection(sigma in ("out", "full"), f"sigma {sigma!r}")
-    _validate_metric(weight, w_hat, hess, h)
-    dtype = torch.float32 if gemm_dtype is None else gemm_dtype
     eps = torch.finfo(dtype).eps
-    n, k = weight.shape
-    w, wh, hd, hs = weight.double(), w_hat.double(), h.double(), hess.double()
+    h_gemm = hs if dtype == torch.float64 else hess
+    n, k = w.shape
     dw = wh - w
-    p = _ieee_gemm(dw, hess, dtype)
+    p = _ieee_gemm(dw, h_gemm, dtype)
     total = 0.5 * float((hd * (p * dw).sum(1)).sum())
     del dw
-    q = _ieee_gemm(wh, hess, dtype)
+    q = _ieee_gemm(wh, h_gemm, dtype)
     a = hd * (q * wh).sum(1)
     r_a = hd * (p * wh).sum(1)
     hw = hd[:, None] * wh
@@ -195,11 +194,13 @@ def project_scales(weight, w_hat, hess, h, *, sigma="full", gemm_dtype=None):
     del p
     d = _ieee_gemm(wh.T, hw, dtype) * hs
     d = (d + d.T) / 2
+    _check_numeric(bool(torch.isfinite(a).all() and torch.isfinite(d.diagonal()).all()), "nonfinite curvature")
     rows, cols = a > 0, d.diagonal() > 0
     alpha, beta = torch.zeros_like(r_a), torch.zeros(k, dtype=torch.float64, device=wh.device)
     alpha[rows] = -r_a[rows] / a[rows]
     diagnostics = dict(dead_rows=int((~rows).sum()), dead_cols=int((~cols).sum()), rank=int(rows.sum()),
-                       components=None, cond_pivot_ratio=None, jitter=False, status="solved")
+                       components=None, cond_pivot_ratio=None, jitter=False,
+                       gemm_dtype=str(dtype).removeprefix("torch."), fp64_retry=fp64_retry, status="solved")
     if not rows.any() and not cols.any():
         diagnostics["status"] = "null_metric"
         ones = torch.ones_like(alpha), torch.ones_like(beta)
@@ -229,7 +230,7 @@ def project_scales(weight, w_hat, hess, h, *, sigma="full", gemm_dtype=None):
     out_scale, in_scale = 1 + alpha, 1 + beta
     if sigma == "full" and cols.any():
         # One exact alternating pass: rows given the input factor, then the input factor given the rows.
-        out_scale = _row_refit(w, wh * in_scale, hess, rows, dtype)
+        out_scale = _row_refit(w, wh * in_scale, h_gemm, rows, dtype)
         wa = wh * out_scale[:, None]
         hwa = hd[:, None] * wa
         dd = _ieee_gemm(wa.T, hwa, dtype) * hs
@@ -237,19 +238,19 @@ def project_scales(weight, w_hat, hess, h, *, sigma="full", gemm_dtype=None):
         if not bool(cols.all()):
             dd = dd[cols][:, cols]
         dd = (dd + dd.T) / 2
-        rhs = (hwa * _ieee_gemm(w, hess, dtype)).sum(0)[cols]
+        rhs = (hwa * _ieee_gemm(w, h_gemm, dtype)).sum(0)[cols]
         del hwa
         factor, info = torch.linalg.cholesky_ex(dd)
         if int(info):
             diagnostics["jitter"] = True
             dd.diagonal().add_(eps * len(dd) * dd.diagonal().mean())
             factor, info = torch.linalg.cholesky_ex(dd)
-        _check_projection(not int(info), "the alternating input-scale solve failed")
+        _check_numeric(not int(info), "the alternating input-scale solve failed")
         del dd
         in_scale = in_scale.clone()
         in_scale[cols] = torch.cholesky_solve(rhs[:, None], factor)[:, 0]
         del factor
-        _check_projection(bool(torch.isfinite(in_scale).all() and torch.isfinite(out_scale).all()), "nonfinite fold")
+    _check_numeric(bool(torch.isfinite(in_scale).all() and torch.isfinite(out_scale).all()), "nonfinite fold")
     lo, hi = TRUST_REGION
     clipped = torch.cat((out_scale, in_scale))
     diagnostics["clamp_fraction"] = float(((clipped < lo) | (clipped > hi)).double().mean())
@@ -261,6 +262,33 @@ def project_scales(weight, w_hat, hess, h, *, sigma="full", gemm_dtype=None):
     del res
     predicted = dict(total=total, recoverable=total - irreducible, irreducible=irreducible, recoverable_linear=linear)
     return ScaleFold(sigma, alpha, beta, out_scale, in_scale, predicted, diagnostics)
+
+
+def project_scales(weight, w_hat, hess, h, *, sigma="full", gemm_dtype=None):
+    """Project ``dW = W_hat - W`` onto the scale tangent. ``weight``/``w_hat`` are ``[N, K]``.
+
+    ``P = dW H``, ``Q = W_hat H`` and ``W_hat^T diag(h) W_hat`` are FP32 GEMMs at IEEE precision by default; the
+    Schur complement and its Cholesky factor are FP64, on the device of the inputs. When ``gemm_dtype`` is omitted
+    and FP32 GEMM rounding still breaks Cholesky positive-definiteness after dtype jitter or produces nonfinite
+    curvature or fold outputs (e.g. on a rank-1 or severely ill-conditioned expert Gram), the projection releases the
+    failed attempt's temporaries and retries once with exact FP64 GEMMs (``diagnostics["fp64_retry"]``) before failing
+    closed. Explicit ``gemm_dtype`` honors the requested precision without fallback. Rows without
+    curvature (``a_o = 0``) and columns without curvature (``D_ii = 0``) keep a zero step; each connected component
+    of the coupling has its own gauge. A null metric returns the unchanged render. ``sigma = "out"`` is exact;
+    ``sigma = "full"`` takes the Gauss-Newton step and then one exact alternating pass on the bilinear fold."""
+    import torch
+
+    _check_projection(sigma in ("out", "full"), f"sigma {sigma!r}")
+    _validate_metric(weight, w_hat, hess, h)
+    w, wh, hd, hs = weight.double(), w_hat.double(), h.double(), hess.double()
+    attempts = ((torch.float32, False), (torch.float64, True)) if gemm_dtype is None else ((gemm_dtype, False),)
+    failure = None
+    for dtype, retry in attempts:
+        try:
+            return _project_scales_once(w, wh, hess, hs, hd, sigma=sigma, dtype=dtype, fp64_retry=retry)
+        except _ProjectionNumericFailure as exc:
+            failure = str(exc)
+    raise ValueError(failure)
 
 
 def _row_refit(w, wb, hess, rows, dtype):

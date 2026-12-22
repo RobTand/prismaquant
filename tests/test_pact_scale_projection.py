@@ -111,6 +111,8 @@ def test_default_fp32_gemms_agree_with_fp64():
     # FP32 GEMMs carry K u = 2.4e-7 relative error; dW = W_hat - W cancels about 10x (noise 0.1 on weights near 1),
     # and the inputs round once more: 1e-5 bounds the total with margin, fixed before the run.
     assert fp32.predicted["total"] == pytest.approx(exact.predicted["total"], rel=1e-5)
+    assert fp32.diagnostics["gemm_dtype"] == "float32" and fp32.diagnostics["fp64_retry"] is False
+    assert exact.diagnostics["gemm_dtype"] == "float64" and exact.diagnostics["fp64_retry"] is False
 
 
 def test_trust_region_clips_and_reports():
@@ -210,7 +212,8 @@ def test_ill_conditioned_gram_solves_or_fails_closed_and_records_conditioning():
 
 
 @pytest.mark.parametrize("bad", ["nan", "asymmetric", "indefinite", "negative_fisher", "shape"])
-def test_invalid_metrics_fail_closed(bad):
+@pytest.mark.parametrize("gemm_dtype", [None, F64])
+def test_invalid_metrics_fail_closed(bad, gemm_dtype):
     weight, w_hat, hess, h = _problem(26)
     if bad == "nan":
         weight = weight.clone()
@@ -225,8 +228,9 @@ def test_invalid_metrics_fail_closed(bad):
         h[0] = -1.0
     else:
         h = h[:3]
-    with pytest.raises(ValueError, match="invalid scale projection"):
-        project_scales(weight, w_hat, hess, h, sigma="full", gemm_dtype=F64)
+    with pytest.raises(ValueError, match="invalid scale projection") as exc_info:
+        project_scales(weight, w_hat, hess, h, sigma="full", gemm_dtype=gemm_dtype)
+    assert type(exc_info.value) is ValueError
 
 
 def test_every_allocation_follows_the_input_device(monkeypatch):
@@ -350,3 +354,200 @@ def test_stored_fold_is_invariant_to_the_multiplicative_gauge():
     shifted = replace(fold, out_scale=fold.out_scale * 2.0, in_scale=fold.in_scale / 2.0)
     a, b = stored_fold(su, sv, fold), stored_fold(su, sv, shifted)
     assert a[2] == b[2] == "fp16" and torch.equal(a[0], b[0]) and torch.equal(a[1], b[1])
+
+
+def test_rank1_gram_fp32_schur_failure_auto_retries_fp64_and_matches_exact():
+    """Issue #6519: an exact rank-1 Gram (H = x x^T) breaks FP32 Schur Cholesky via rounding; default retries FP64."""
+    gen = torch.Generator().manual_seed(7)
+    n, k = 256, 64
+    x = torch.randn(k, generator=gen, dtype=F64)
+    hess = torch.outer(x, x)
+    w_hat = torch.randn(n, k, generator=gen, dtype=F64)
+    weight = w_hat + 0.05 * torch.randn(n, k, generator=gen, dtype=F64)
+    h = torch.rand(n, generator=gen, dtype=F64) + 0.5
+
+    # Explicit FP32 fails closed without retry on the real rank-1 cancellation bug.
+    with pytest.raises(ValueError, match="Schur system is not positive definite") as exc_info:
+        project_scales(weight, w_hat, hess, h, sigma="full", gemm_dtype=torch.float32)
+    assert type(exc_info.value) is ValueError
+
+    # Default gemm_dtype=None auto-retries exact FP64 and matches explicit FP64 bit-for-bit.
+    retried = project_scales(weight, w_hat, hess, h, sigma="full")
+    exact = project_scales(weight, w_hat, hess, h, sigma="full", gemm_dtype=F64)
+    assert retried.diagnostics["fp64_retry"] is True and retried.diagnostics["gemm_dtype"] == "float64"
+    assert exact.diagnostics["fp64_retry"] is False and exact.diagnostics["gemm_dtype"] == "float64"
+    assert retried.diagnostics["status"] == "solved" and retried.diagnostics["jitter"] is False
+    assert retried.diagnostics["rank"] == n and not retried.beta.any()
+    for field in ("alpha", "beta", "out_scale", "in_scale"):
+        assert torch.equal(getattr(retried, field), getattr(exact, field))
+    assert retried.predicted == exact.predicted
+    # Independent analytical rank-1 oracle: S_K = 0 identically, so alpha_o = -((w_hat_o - w_o) . x) / (w_hat_o . x).
+    expected_alpha = -((w_hat - weight) @ x) / (w_hat @ x)
+    assert torch.allclose(retried.alpha, expected_alpha, rtol=1e-10, atol=1e-12)
+
+
+def test_near_rank1_gram_fp32_schur_failure_auto_retries_fp64_and_matches_dense_oracle():
+    """Issue #6519: near-rank-1 full-rank Gram fails FP32 Schur Cholesky, retries FP64, and matches dense LS."""
+    gen = torch.Generator().manual_seed(42)
+    n, k = 16, 16
+    x = torch.randn(k, generator=gen, dtype=F64)
+    y = torch.randn(k, k, generator=gen, dtype=F64)
+    hess = torch.outer(x, x) + 1e-8 * (y.T @ y) / k
+    hess = (hess + hess.T) / 2
+    w_hat = torch.randn(n, k, generator=gen, dtype=F64)
+    weight = w_hat + 0.05 * torch.randn(n, k, generator=gen, dtype=F64)
+    h = torch.ones(n, dtype=F64)
+
+    with pytest.raises(ValueError, match="Schur system is not positive definite") as exc_info:
+        project_scales(weight, w_hat, hess, h, sigma="full", gemm_dtype=torch.float32)
+    assert type(exc_info.value) is ValueError
+
+    retried = project_scales(weight, w_hat, hess, h, sigma="full")
+    exact = project_scales(weight, w_hat, hess, h, sigma="full", gemm_dtype=F64)
+    assert retried.diagnostics["fp64_retry"] is True and retried.diagnostics["gemm_dtype"] == "float64"
+    assert exact.diagnostics["fp64_retry"] is False and exact.diagnostics["gemm_dtype"] == "float64"
+    assert retried.diagnostics["status"] == "solved" and retried.diagnostics["jitter"] is False
+    assert retried.diagnostics["rank"] == n + k - 1 and retried.beta.any()
+    for field in ("alpha", "beta", "out_scale", "in_scale"):
+        assert torch.equal(getattr(retried, field), getattr(exact, field))
+    assert retried.predicted == exact.predicted
+    # Independent dense FP64 least-squares oracle (conditioned at ~1e9, so 1e-6 bounds FP64 lstsq vs Schur).
+    alpha, beta, reduction = _dense_least_squares(weight, w_hat, hess, h)
+    shift = retried.alpha - alpha
+    assert torch.allclose(shift, shift.mean().expand_as(shift), rtol=0, atol=1e-6)
+    assert torch.allclose(retried.beta - beta, -shift.mean().expand_as(beta), rtol=0, atol=1e-6)
+    assert retried.predicted["recoverable_linear"] == pytest.approx(reduction, rel=1e-6)
+
+
+def test_rank1_extreme_cancellation_fails_closed_when_fp64_also_fails():
+    """Issue #6519: if exact FP64 also fails Cholesky PD, fail closed with ValueError (never degrade to sigma='out')."""
+    gen = torch.Generator().manual_seed(42)
+    n, k = 16, 16
+    x = torch.randn(k, generator=gen, dtype=F64)
+    x = x / x.norm()
+    hess = torch.outer(x, x)
+    w_hat = torch.randn(n, k, generator=gen, dtype=F64)
+    u = torch.randn(k, generator=gen, dtype=F64)
+    u = u - (u @ x) * x
+    u = u / u.norm()
+    w_hat[0] = 1e3 * u + x
+    weight = w_hat + 0.05 * torch.randn(n, k, generator=gen, dtype=F64)
+    h = torch.ones(n, dtype=F64)
+
+    for gemm_dtype in (torch.float32, F64, None):
+        with pytest.raises(ValueError, match="Schur system is not positive definite") as exc_info:
+            project_scales(weight, w_hat, hess, h, sigma="full", gemm_dtype=gemm_dtype)
+        assert type(exc_info.value) is ValueError
+
+
+def test_alternating_pass_fp32_failure_auto_retries_fp64_and_explicit_fp32_does_not(monkeypatch):
+    """Issue #6519: alternating input-scale Cholesky failure under FP32 retries in FP64 only when gemm_dtype is None."""
+    import inspect
+
+    from prismaquant import pact_scale_projection as psp
+
+    weight, w_hat, hess, h = _problem(31)
+    exact = project_scales(weight, w_hat, hess, h, sigma="full", gemm_dtype=F64)
+
+    real_once = psp._project_scales_once
+    real_cholesky_ex = torch.linalg.cholesky_ex
+    state = {"attempt": 0, "alt_failures": 0}
+
+    def tracked_once(*args, **kwargs):
+        state["attempt"] += 1
+        return real_once(*args, **kwargs)
+
+    def fail_first_alternating(mat, *args, **kwargs):
+        caller = inspect.currentframe().f_back.f_code.co_name
+        if state["attempt"] == 1 and caller == "_project_scales_once":
+            state["alt_failures"] += 1
+            return torch.empty_like(mat), torch.tensor(1, dtype=torch.int32, device=mat.device)
+        return real_cholesky_ex(mat, *args, **kwargs)
+
+    monkeypatch.setattr(psp, "_project_scales_once", tracked_once)
+    monkeypatch.setattr(torch.linalg, "cholesky_ex", fail_first_alternating)
+    retried = project_scales(weight, w_hat, hess, h, sigma="full")
+    assert state["attempt"] == 2 and state["alt_failures"] == 2
+    assert retried.diagnostics["fp64_retry"] is True and retried.diagnostics["gemm_dtype"] == "float64"
+    for field in ("alpha", "beta", "out_scale", "in_scale"):
+        assert torch.equal(getattr(retried, field), getattr(exact, field))
+    assert retried.predicted == exact.predicted
+
+    # Explicit gemm_dtype=torch.float32 must NOT retry when the alternating pass fails.
+    state["attempt"] = state["alt_failures"] = 0
+    with pytest.raises(ValueError, match="alternating input-scale solve failed") as exc_info:
+        project_scales(weight, w_hat, hess, h, sigma="full", gemm_dtype=torch.float32)
+    assert type(exc_info.value) is ValueError and state["attempt"] == 1 and state["alt_failures"] == 2
+
+
+def test_fp64_retry_releases_failed_fp32_matrices_before_second_attempt(monkeypatch):
+    """P2-1: failed FP32 attempt's exception traceback and KxK/NxK matrices are freed before FP64 retry runs."""
+    import gc
+    import inspect
+    import weakref
+
+    from prismaquant import pact_scale_projection as psp
+
+    gen = torch.Generator().manual_seed(42)
+    n, k = 16, 16
+    x = torch.randn(k, generator=gen, dtype=F64)
+    y = torch.randn(k, k, generator=gen, dtype=F64)
+    hess = torch.outer(x, x) + 1e-8 * (y.T @ y) / k
+    hess = (hess + hess.T) / 2
+    w_hat = torch.randn(n, k, generator=gen, dtype=F64)
+    weight = w_hat + 0.05 * torch.randn(n, k, generator=gen, dtype=F64)
+    h = torch.ones(n, dtype=F64)
+
+    real_gauged = psp._gauged_solve
+    real_once = psp._project_scales_once
+    real_cholesky_ex = torch.linalg.cholesky_ex
+    refs = []
+    alive_at_retry_entry = []
+    in_first_attempt = {"flag": False}
+
+    def track_gauged(s_k, s, d_ref, eps, *, dim_scale=None):
+        if in_first_attempt["flag"]:
+            refs.append(weakref.ref(s_k))
+        return real_gauged(s_k, s, d_ref, eps, dim_scale=dim_scale)
+
+    def track_cholesky(mat, *args, **kwargs):
+        if in_first_attempt["flag"] and inspect.currentframe().f_back.f_code.co_name == "_gauged_solve":
+            refs.append(weakref.ref(mat))
+        return real_cholesky_ex(mat, *args, **kwargs)
+
+    def track_once(*args, **kwargs):
+        if kwargs.get("fp64_retry"):
+            in_first_attempt["flag"] = False
+            gc.collect()
+            alive_at_retry_entry.append(sum(r() is not None for r in refs))
+        else:
+            in_first_attempt["flag"] = True
+        return real_once(*args, **kwargs)
+
+    monkeypatch.setattr(psp, "_gauged_solve", track_gauged)
+    monkeypatch.setattr(torch.linalg, "cholesky_ex", track_cholesky)
+    monkeypatch.setattr(psp, "_project_scales_once", track_once)
+    fold = project_scales(weight, w_hat, hess, h, sigma="full")
+    assert fold.diagnostics["fp64_retry"] is True
+    assert len(refs) >= 2 and alive_at_retry_entry == [0]
+
+
+@pytest.mark.parametrize("sigma", ["out", "full"])
+def test_fp32_curvature_overflow_auto_retries_fp64(sigma):
+    """P3-1: finite FP64 Gram exceeding FP32 range overflows FP32 curvature and auto-retries in exact FP64."""
+    weight, w_hat, hess, h = _problem(33)
+    huge_hess = hess * 1e40  # Valid finite FP64 PSD Gram; overflows FP32 (> 3.4e38) in _ieee_gemm(..., float32).
+
+    with pytest.raises(ValueError, match="nonfinite curvature") as exc_info:
+        project_scales(weight, w_hat, huge_hess, h, sigma=sigma, gemm_dtype=torch.float32)
+    assert type(exc_info.value) is ValueError
+
+    retried = project_scales(weight, w_hat, huge_hess, h, sigma=sigma)
+    exact = project_scales(weight, w_hat, huge_hess, h, sigma=sigma, gemm_dtype=F64)
+    unscaled = project_scales(weight, w_hat, hess, h, sigma=sigma, gemm_dtype=F64)
+    assert retried.diagnostics["fp64_retry"] is True and retried.diagnostics["gemm_dtype"] == "float64"
+    for field in ("alpha", "beta", "out_scale", "in_scale"):
+        assert torch.equal(getattr(retried, field), getattr(exact, field))
+    # Homogeneous scaling of H leaves the scale projection direction invariant.
+    assert torch.allclose(retried.alpha, unscaled.alpha, rtol=REL, atol=REL)
+    assert torch.allclose(retried.beta, unscaled.beta, rtol=REL, atol=REL)
