@@ -6522,6 +6522,7 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/layer_config",
         ":prismaquant/pqx_runtime",
+        ":prismaquant/pqx_schedule",
         ":prismaquant/tessera_serving_scope",
         ":prismaquant/utq_lane",
         "@pq_pip//tessera_quant",
@@ -17423,6 +17424,23 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pqx_schedule",
+    srcs = [
+        "prismaquant/pqx_schedule.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/exl3_lane",
+        ":prismaquant/pqx_runtime",
+        ":prismaquant/pqx_spec",
+        ":prismaquant/utq_lane",
+        ":prismaquant/utq_spec",
+    ],
+)
+
+pq_py_library(
     name = "docs/design/analyze_learned_cb",
     srcs = [
         "docs/design/analyze_learned_cb.py",
@@ -19493,6 +19511,7 @@ pq_py_library(
         ":prismaquant/pact_exact_v2",
         ":prismaquant/pact_v2_block",
         ":prismaquant/pact_v2_mixed_domain",
+        ":prismaquant/pqx_schedule",
         ":prismaquant/pqx_spec",
         ":prismaquant/tessera_formats",
         ":prismaquant/utq_lane",
