@@ -239,3 +239,50 @@ def test_routed_candidate_covers_every_weight_and_records_its_choice():
     assert encoded.candidate in ("routed_p4_cover_tile", "routed_p6_cover_tile") and encoded.metric == "routed_gram"
     book = utq_spec.codeword_values(torch.arange(65536)).float()
     assert utq_encode.clip_count(w.T, encoded.tensors["su"], encoded.tensors["sv"], book) == 0
+
+
+def test_nearmiss_gram_selects_top_m_stably_and_weights_by_prob_squared():
+    gen = torch.Generator().manual_seed(17)
+    z = torch.randn(10, 16, generator=gen)
+    # Two ties at 0.5 and strictly larger scores at rows 2, 7, 4.
+    p = torch.tensor([0.1, 0.5, 0.9, 0.2, 0.7, 0.5, 0.0, 0.8, 0.3, 0.05])
+    h = utq_encode.nearmiss_gram(z, p, top_m=4)
+    # Stable descending sort picks rows [2 (0.9), 7 (0.8), 4 (0.7), 1 (0.5, before row 5)].
+    chosen = [2, 7, 4, 1]
+    expected = torch.einsum("ti,tj,t->ij", z[chosen].double(), z[chosen].double(), p[chosen].double() ** 2)
+    assert torch.allclose(h.double(), expected, rtol=0, atol=2 ** -20 * float(expected.abs().max()))
+    assert torch.equal(h, h.T)
+    for bad_z, bad_p, bad_m in (
+        (torch.empty(0, 16), torch.empty(0), 4),
+        (z, p.neg(), 4),
+        (z, p, 0),
+        (z, p, True),
+    ):
+        with pytest.raises(ValueError, match="near-miss inputs"):
+            utq_encode.nearmiss_gram(bad_z, bad_p, top_m=bad_m)
+
+
+def test_shrink_cold_expert_gram_follows_empirical_bayes_and_fails_closed():
+    gen = torch.Generator().manual_seed(19)
+    k = 16
+    a = torch.randn(8, k, generator=gen)
+    b = torch.randn(32, k, generator=gen)
+    h_obs, h_prior = (a.T @ a) * 3.0, (b.T @ b) * 0.25
+    # Zero visits or silent observed Gram returns the prior exactly.
+    assert torch.allclose(utq_encode.shrink_cold_expert_gram(h_obs, h_prior, 0), h_prior, atol=1e-6)
+    assert torch.allclose(utq_encode.shrink_cold_expert_gram(torch.zeros(k, k), h_prior, 5), h_prior, atol=1e-6)
+    # Silent prior preserves the observed Gram.
+    assert torch.allclose(utq_encode.shrink_cold_expert_gram(h_obs, torch.zeros(k, k), 5), h_obs, atol=1e-6)
+    # At n_observed == K, alpha = 0.5 exactly on trace-K normalized Grams.
+    mid = utq_encode.shrink_cold_expert_gram(h_obs, h_prior, k)
+    obs_norm = h_obs.double() * (k / float(h_obs.double().diagonal().sum()))
+    prior_norm = h_prior.double() * (k / float(h_prior.double().diagonal().sum()))
+    expected_mid = (0.5 * obs_norm + 0.5 * prior_norm).float()
+    assert torch.allclose(mid, expected_mid, rtol=1e-6, atol=1e-6)
+    assert float(mid.diagonal().sum()) == pytest.approx(float(k), rel=1e-5)
+    assert torch.equal(mid, mid.T)
+    for bad in (-1, True, 1.5):
+        with pytest.raises(ValueError, match="n_observed"):
+            utq_encode.shrink_cold_expert_gram(h_obs, h_prior, bad)
+    with pytest.raises(ValueError, match="shape mismatch"):
+        utq_encode.shrink_cold_expert_gram(h_obs, torch.eye(8), 4)

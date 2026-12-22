@@ -37,6 +37,7 @@ from .exl3_spec import FP16_MAX, FP16_NORMAL_MIN, balance_fp16_scales
 
 ENCODER_ABI = ("utq_trellis_search", "utq_trellis_search_workspace_bytes", "utq_pack")
 SIGMA_REG = 0.025
+NEARMISS_TOP_M = 4096
 GAINS = (0.82, 0.91, 0.97, 1.03, 1.10, 1.20, 1.34, 1.55, 1.85, 2.20)
 GAIN_TILES, GAIN_SEED = 192, 19021
 BF16_NORMAL_MIN = 2.0 ** -126
@@ -94,6 +95,14 @@ def damped_gram(hess, sigma_reg=SIGMA_REG):
     return hess + sigma_reg * (0.9 * d + 0.1 * d.mean()).diag()
 
 
+def _check_gram(hess, where):
+    import torch
+
+    _check_encode(hess.ndim == 2 and hess.shape[0] == hess.shape[1] and hess.shape[0] > 0
+                  and torch.isfinite(hess).all() and torch.allclose(hess, hess.T)
+                  and (hess.diagonal() >= 0).all(), where)
+
+
 def routed_gram(x, route_prob):
     """``H = (p X)^T (p X)`` with each routed input row scaled by its route probability, accumulated in FP64."""
     import torch
@@ -102,6 +111,41 @@ def routed_gram(x, route_prob):
              and torch.isfinite(route_prob).all() and (route_prob >= 0).all(), "routed inputs")
     xp = x.double() * route_prob.double()[:, None]
     return (xp.T @ xp).float()
+
+
+def nearmiss_gram(activations, router_prob, *, top_m=NEARMISS_TOP_M):
+    """Cold-expert near-miss Gram over the top ``top_m`` router-scored tokens, weighted by ``router_prob^2`` in FP64."""
+    import torch
+
+    _check_encode(type(top_m) is int and top_m > 0 and activations.ndim == 2 and activations.shape[0] > 0
+                  and router_prob.shape == (activations.shape[0],)
+                  and torch.isfinite(activations).all() and torch.isfinite(router_prob).all()
+                  and (router_prob >= 0).all(), "near-miss inputs")
+    if activations.shape[0] > top_m:
+        idx = torch.argsort(-router_prob.double(), stable=True)[:top_m]
+        activations, router_prob = activations[idx], router_prob[idx]
+    return routed_gram(activations, router_prob)
+
+
+def shrink_cold_expert_gram(observed_gram, prior_gram, n_observed):
+    """Empirical-Bayes trace-normalized shrinkage ``(1 - alpha) H_obs_norm + alpha H_prior_norm`` with
+    ``alpha = K / (n_observed + K)`` for zero-visit and low-visit MoE experts."""
+    import torch
+
+    _check_encode(type(n_observed) is int and n_observed >= 0, "n_observed must be a nonnegative int")
+    _check_gram(observed_gram, "observed cold-expert Gram")
+    _check_gram(prior_gram, "prior cold-expert Gram")
+    _check_encode(observed_gram.shape == prior_gram.shape, "cold-expert Gram shape mismatch")
+    k = observed_gram.shape[0]
+    obs, prior = observed_gram.detach().double(), prior_gram.detach().double()
+    tr_obs, tr_prior = float(obs.diagonal().sum().item()), float(prior.diagonal().sum().item())
+    if n_observed == 0 or tr_obs == 0.0:
+        return (0.5 * (prior + prior.T)).float()
+    if tr_prior == 0.0:
+        return (0.5 * (obs + obs.T)).float()
+    alpha = float(k) / float(n_observed + k)
+    blended = (1.0 - alpha) * obs * (float(k) / tr_obs) + alpha * prior * (float(k) / tr_prior)
+    return (0.5 * (blended + blended.T)).float()
 
 
 def _factors(h):
