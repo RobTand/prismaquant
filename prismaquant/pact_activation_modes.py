@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import hashlib
 import importlib.util
 import json
 import math
@@ -26,6 +25,7 @@ import numpy as np
 from scipy.optimize import nnls
 
 from .allocator_solver import Candidate, solve_runtime_frontier
+from .digests import DIRECT_ASCII_LAX, bytes_sha256hex
 from .exact_mckp import exact_integer_costs, solve_exact_mckp
 from .exl3_compile import read_checkpoint_headers
 from .exl3_spec import (
@@ -193,7 +193,7 @@ def _sidecar_compression_of(name: str) -> str:
 
 def _rewrite_checksums(base_sums: Path, out_sums: Path, replaced: Mapping[str, bytes]) -> None:
     """Copy unchanged file entries from ``base_sums`` and refresh SHA-256 digests for rewritten metadata files."""
-    updated = {name: hashlib.sha256(raw).hexdigest() for name, raw in replaced.items()}
+    updated = {name: bytes_sha256hex(raw) for name, raw in replaced.items()}
     lines = []
     seen = set()
     for line in base_sums.read_text().splitlines():
@@ -255,7 +255,7 @@ def write_checkpoint(base: Path, out: Path, modes: Mapping[str, str], *, verify_
                     pass
             dst.symlink_to(target)
     compression = _sidecar_compression_of(sidecar_name)
-    side_json = json.dumps(side, sort_keys=True, separators=(",", ":")).encode()
+    side_json = DIRECT_ASCII_LAX.encoded(side)
     side_bytes = side_json + b"\n" if compression == "none" else compress_exl3_sidecar(side_json, compression)
     cfg_bytes = (json.dumps(config, indent=2) + "\n").encode()
     (out / sidecar_name).write_bytes(side_bytes)

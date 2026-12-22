@@ -13075,6 +13075,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/allocator_solver",
+        ":prismaquant/digests",
         ":prismaquant/exact_mckp",
         ":prismaquant/exl3_compile",
         ":prismaquant/exl3_spec",
