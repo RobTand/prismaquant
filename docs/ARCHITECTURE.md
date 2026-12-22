@@ -35973,7 +35973,11 @@ uniform rung payload bytes are derived from the pinned schedule through
 and runtime-aware FP32/BF16/FP16 bias accounting) with tight rung bracketing
 (`control.payload_bytes <= selected.payload_bytes < control.next_rung_payload_bytes`),
 a served `upper_control` at `next_rung_format` whenever byte slack exceeds 0.1%
-(recorded in `control_slack`), and no regression in NLL, PPL, KL or `kl_max` at
+(recorded in `control_slack`). A rate that `row_collapse_escapes` lists for any
+unit is not an eligible uniform rung, and an arm at that rate is refused, because
+it serves the collapsed cell. A schedule with escapes thus needs a clean rung on
+each side of the selected payload, for example `FP8_E4M3`; without one the gate
+fails closed. The gate also requires no regression in NLL, PPL, KL or `kl_max` at
 zero tolerance. The receipt schema is bound to the assignment at
 admission and on replay: a PQX trellis needs the PQX schema, and only a PQX
 assignment may use it. The published PPL, KL, `kl_max`, payload bytes and runtime

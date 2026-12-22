@@ -914,6 +914,7 @@ class PqxScheduleInfo:
     scope_digest: str
     unit_formats: Mapping[str, frozenset[str]]
     offered_formats: frozenset[str]
+    escaped_formats: frozenset[str]  # formats with a row-collapsed cell on at least one unit
 
 
 def _mixed_native_layers(menus, roles):
@@ -1013,11 +1014,16 @@ def pqx_schedule_info(schedule, *, verify_options: bool = False) -> PqxScheduleI
                 by_unit[n].add(fmt)
     unit_formats = {n: frozenset(fmts) for n, fmts in by_unit.items()}
     offered_formats = frozenset().union(*unit_formats.values())
+    escapes = schedule.get("row_collapse_escapes", {})
+    coverage.require(isinstance(escapes, Mapping) and all(isinstance(cells, Mapping) and cells and n in units
+                                                          and unit_formats[n].isdisjoint(cells) for n, cells in escapes.items()),
+                     "row_collapse_escapes names an unknown unit or a cell that the unit still offers")
     return PqxScheduleInfo(
         units=units, gated=gated, compat_profile=compat_profile, must_understand=tuple(must_understand),
         max_buckets_per_layer=max_buckets, mixed_ok=mixed_ok, fused=fused, cohorts=cohorts, roles=roles,
         fixed_wire=wire, fixed_resident=resident, degree=degree, runtime=runtime, menus=menus,
         scope_digest=scope_digest, unit_formats=unit_formats, offered_formats=offered_formats,
+        escaped_formats=frozenset().union(*escapes.values()),
     )
 
 

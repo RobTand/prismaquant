@@ -330,11 +330,18 @@ def _validate_pqx_uniform_assignment(
 
 
 def _validate_pqx_control(control: dict, selected: dict, *, info, upper_control: dict | None) -> dict:
-    """Derive control and next-rung payload bytes from the pinned schedule; enforce tight bracketing and slack."""
+    """Derive control and next-rung payload bytes from the pinned schedule; enforce tight bracketing and slack.
+
+    A rate with a row-collapsed cell on any unit is not an eligible uniform rung: a uniform arm at that rate serves the
+    collapsed cell, so it is a weak control and it cannot be exported."""
     from .pact_exact_v2 import CoverageError
     from .pact_v2_binder import pqx_assignment_payload_bytes
 
     fmt = control["uniform_format"]
+    for where, arm in (("control", control), ("upper_control", upper_control)):
+        if arm is not None:
+            _check.require(arm["uniform_format"] not in info.escaped_formats,
+                           f"pqx.{where} at {arm['uniform_format']!r} contains a cell in row_collapse_escapes of the pinned schedule")
     try:
         derived_control_bytes = pqx_assignment_payload_bytes(control["assignment"], info)
     except (CoverageError, ValueError) as exc:
@@ -345,7 +352,7 @@ def _validate_pqx_control(control: dict, selected: dict, *, info, upper_control:
                    "the uniform control is not at matched bytes")
 
     eligible_bytes: dict[str, int] = {}
-    for candidate in sorted(info.offered_formats):
+    for candidate in sorted(info.offered_formats - info.escaped_formats):
         try:
             eligible_bytes[candidate] = pqx_assignment_payload_bytes(dict.fromkeys(info.units, candidate), info)
         except (CoverageError, ValueError):

@@ -849,6 +849,7 @@ def _build_pqx_schedule(
     must_understand=(),
     runtime=None,
     allow_half_bits=True,
+    escapes=None,
 ):
     from prismaquant.pact_v2_binder import (
         EXL3_BYTE_SCOPE,
@@ -875,6 +876,8 @@ def _build_pqx_schedule(
     for layer in unit_shapes:
         menu = []
         for fmt in allowed_formats:
+            if fmt in (escapes or {}).get(layer, ()):
+                continue
             wire_b, res_b = validate_pqx_assignment(
                 {layer: fmt}, units, {}, True, degree,
                 compat_profile=compat_profile, must_understand=list(must_understand), runtime=runtime,
@@ -892,6 +895,8 @@ def _build_pqx_schedule(
         doc.update(compat_profile=compat_profile, must_understand=list(must_understand))
     if runtime is not None:
         doc["runtime"] = runtime
+    if escapes:
+        doc["row_collapse_escapes"] = escapes
     info = pqx_schedule_info(doc, verify_options=True)
     return doc, info
 
@@ -907,6 +912,7 @@ def _custom_pqx_fixture(
     must_understand=(),
     runtime=None,
     allow_half_bits=True,
+    escapes=None,
 ):
     from prismaquant.pact_v2_binder import pqx_assignment_payload_bytes
 
@@ -914,7 +920,7 @@ def _custom_pqx_fixture(
     schedule_doc, info = _build_pqx_schedule(
         unit_shapes, menu, fixed_wire=fixed_payload_bytes, fixed_resident=(0, 0),
         compat_profile=compat_profile, must_understand=must_understand, runtime=runtime,
-        allow_half_bits=allow_half_bits,
+        allow_half_bits=allow_half_bits, escapes=escapes,
     )
     schedule_path = tmp_path / "schedule.json"
     schedule_path.write_bytes(_canonical(schedule_doc))
@@ -1384,6 +1390,36 @@ def test_pqx_control_derives_exact_bytes_across_menus_and_slack_regimes(tmp_path
     assert parsed is not None and parsed.pqx["control_slack"]["within_0p1pct"] is True
     assert parsed.pqx["control_slack"]["upper_neighbor_served"] is False
     assert parsed.pqx["control_slack"]["slack_bytes"] == tight_bytes - tight_ctrl
+
+
+def test_pqx_control_excludes_a_rate_that_collapses_on_any_unit(tmp_path):
+    """A rate with one flagged cell is no uniform rung: the clean lower rate is the control, and a collapsed arm is refused."""
+    from prismaquant.pact_exact_v2 import CoverageError
+    from prismaquant.pact_v2_binder import pqx_assignment_payload_bytes, pqx_schedule_info
+
+    first, second = PQX
+    k3, k35, k4 = PQX_ALLOWED_FORMATS
+    escapes = {first: {k35: dict(rel_frob=.6, max_row_rel_frob=3., reasons=["rel_frob"])}}
+    prop, rcpt, frnt, sched, info, selected = _custom_pqx_fixture(tmp_path, {first: k3, second: k4}, PQX_UNIT_SHAPES, escapes=escapes)
+    assert info.offered_formats == {k3, k35, k4} and info.escaped_formats == {k35}
+    price = {fmt: pqx_assignment_payload_bytes(dict.fromkeys(PQX, fmt), info) for fmt in (k3, k35, k4)}
+    assert price[k3] < price[k35] == selected < price[k4]  # Without the exclusion only the collapsed arm would be admitted.
+
+    def admit(name, control, upper):
+        (tmp_path / name).mkdir()
+        receipt = _pqx_block_for(rcpt, selected_bytes=selected, control_format=control, control_bytes=price[control],
+                                 next_rung_format=upper, next_rung_bytes=price[upper])
+        return promotion.admit_served_pact_v2_proposal(**_write_inputs(tmp_path / name, prop, receipt, frnt, schedule=sched))
+
+    out = promotion.validated_pact_v2_receipt(json.loads(admit("clean", k3, k4).read_bytes()))
+    assert out.pqx["control"]["uniform_format"] == k3 and out.pqx["control_slack"]["upper_neighbor_served"] is True
+    with pytest.raises(ValueError, match="pqx.control at 'UTQ1_KA3_MAAAA' contains a cell in row_collapse_escapes"):
+        admit("collapsed_control", k35, k4)
+    with pytest.raises(ValueError, match="pqx.upper_control at 'UTQ1_KA3_MAAAA' contains a cell in row_collapse_escapes"):
+        admit("collapsed_upper", k3, k35)
+    offered = json.loads(sched.read_bytes()) | {"row_collapse_escapes": {second: escapes[first]}}
+    with pytest.raises(CoverageError, match="the unit still offers"):
+        pqx_schedule_info(offered)
 
 
 def test_frontier_selection_never_defaults_a_pact_scope():
