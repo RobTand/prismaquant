@@ -373,9 +373,28 @@ def weight_delta_fields(formats):
     return dict(weight_delta_contracts=contracts)
 
 
+def stage1_a16_only_members(plan, rosters):
+    """PQX members whose native FP8 leaves execute at A16 in vllm-pqx (untied output heads and routed experts)."""
+    if plan.get("lane") != "pqx":
+        return frozenset()
+    sources = plan.get("source_keys") or {}
+    head = plan["output_head_tensor"] if "output_head_tensor" in plan else (
+        "lm_head.weight" if sources.get("lm_head") == "lm_head.weight" else None
+    )
+    stacks = plan.get("stacks") or {}
+    fixed = plan.get("fixed_members") or {}
+    return frozenset(
+        m for _, block, members, _ in rosters if block["module"] not in fixed
+        for m in members
+        if block["module"] in stacks
+        or (head is not None and (sources.get(block["module"]) == head or sources.get(m) == head))
+    )
+
+
 def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozenset(), *,
                structures=None, windows, early_stop_bounds=None, rank_k=None, profile=None, batch=1,
-               unscored=frozenset(), sequence_rows=None, decode_always_a16=False, completion_mask=None):
+               unscored=frozenset(), sequence_rows=None, decode_always_a16=False, completion_mask=None,
+               a16_only=frozenset()):
     """Accumulate half the squared joint W+A+WA projection per sequence and probe over tap ``windows``.
 
     Each window is one fit sequence, in ``fit_ids`` order. ``sequence_rows`` (a ``pact_b2_rows.B2Rows``) also keeps the
@@ -407,12 +426,13 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
         upgrades = {}
         for fmt in dict.fromkeys(menu):
             spec = spec_for(base_format(fmt), structure=structures[name] if structures is not None else None)
+            act_changes = spec.act_quant_changes_input and name not in a16_only
             maximum = (_activation_max_abs_lookup(format_activation_maxima(maxima, spec), name)
-                       if spec.static_activation_contract else None)
+                       if act_changes and spec.static_activation_contract else None)
             key = (spec.activation_contract or spec.activation_quantize_dequantize, spec.act_bits,
-                   spec.act_group_size, spec.static_activation_contract, maximum) if spec.act_quant_changes_input else None
+                   spec.act_group_size, spec.static_activation_contract, maximum) if act_changes else None
             groups.setdefault(key, (spec, []))[1].append(fmt)
-            if decode_always_a16 and spec.act_quant_changes_input:
+            if decode_always_a16 and act_changes:
                 ab = int(spec.act_bits)
                 require(ab in (4, 8),
                         f"decode_always_a16 supports only 4-bit or 8-bit activation contracts, got act_bits={ab} for {fmt}")
@@ -1312,6 +1332,7 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
     structures = {name: "routed_moe" if name in plan["stacks"] else "dense" for name in block_menus}
     member_structures = {m: structures[b["module"]] for _, b, members, _ in rosters if b["module"] not in fixed
                          for m in members}
+    a16_only_members = stage1_a16_only_members(plan, rosters)
     rank_k = {m: plan["rank_shapes"][m][-1] for m in member_structures} if plan.get("tensor_parallel", 1) > 1 else None
     static, quantizers = stage1_quantizers(block_menus, structures)
     fit, fit_mask = stage1_fit_draw(spec, base, device, plan)
@@ -1612,6 +1633,7 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
                                                 batch=call_batch(layer, sweep.count, batch), unscored=unscored,
                                                 decode_always_a16=decode_always_a16,
                                                 completion_mask=fit_mask if decode_always_a16 else None,
+                                                a16_only=a16_only_members,
                                                 early_stop_bounds={k: v for k, v in thresholds.items()
                                                                    if k[1] in menus.get(k[0], ())} if thresholds else None)
                     progress(f"layer {layer}: scored wave, {len(waves)} waves left")

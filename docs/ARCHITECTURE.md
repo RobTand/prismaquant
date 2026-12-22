@@ -35889,7 +35889,8 @@ dense one, other than an output head, at the precision that PrismaQuant prices: 
 prefill, and `FP8_E4M3_BLOCK` is A16 (the contract publishes both as
 `undeclared_dense_prefill_min_activation_bits`). Stock vLLM runs block FP8 at A8,
 so `vllm-pqx` refuses that route at bind. An output head and a routed expert stay A16 in
-each format, also when PrismaQuant prices A8: `vllm-pqx` refuses a low-bit declaration
+each format, and Stage 1 scores PQX output heads and routed experts at A16
+(`stage1_a16_only_members` in `prismaquant/pact_campaign_probe.py`): `vllm-pqx` refuses a low-bit declaration
 there and any unknown format, and it reports the format that each leaf executes at a given
 number of rows via `utq1_activation_census`. Both `utq_spec.validate_pqx_1_0`
 and `vllm_pqx.spec.load_and_validate_checkpoint` validate the emitted research

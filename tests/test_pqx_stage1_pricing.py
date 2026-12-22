@@ -569,3 +569,88 @@ def test_a_stage1b_row_is_priced_by_its_measured_minimum_and_exports_its_fold_ke
     assert allocation == {"q_proj": dict(format=K2, cache_key=fold, size=1234, sha256="a" * 64)}
     with pytest.raises(ValueError, match="measured minimum"):  # A row that prices its losing render is refused.
         allocation_from_prices(dict(winner.assignment), {"q_proj": {K2: dict(row, b2=3.0)}})
+
+
+def test_pqx_output_head_and_routed_experts_score_fp8_at_a16_while_dense_body_keeps_a8(monkeypatch):
+    """Astra R3 P1: PQX untied output heads and routed experts score FP8_E4M3 with A16 inputs (matching vllm-pqx),
+    avoiding signed W+A cancellation on heads, while dense body projections retain A8 scoring."""
+    from prismaquant import perturbed_x_cache as pxc
+    from prismaquant.pact_campaign_probe import stage1_a16_only_members
+    from prismaquant.pqx_native_encode import render_native_pqx_weight
+
+    body, head, expert = "layers.0.q_proj", "model.embed_out", "layers.0.mlp.experts.0.gate_proj"
+    rosters = [
+        ({}, {"module": body}, [body], ["FP8_E4M3"]),
+        ({}, {"module": "layers.0.mlp.experts"}, [expert], ["FP8_E4M3"]),
+        ({}, {"module": head}, [head], ["FP8_E4M3"]),
+    ]
+    pqx_plan = dict(
+        lane="pqx",
+        output_head_tensor="model.embed_out.weight",
+        source_keys={body: "layers.0.q_proj.weight", head: "model.embed_out.weight"},
+        stacks={"layers.0.mlp.experts": {"layer": 0}},
+        fixed_members={},
+    )
+    a16_only = stage1_a16_only_members(pqx_plan, rosters)
+    assert a16_only == frozenset({head, expert})
+    assert stage1_a16_only_members(dict(pqx_plan, lane="tessera"), rosters) == frozenset()
+    assert stage1_a16_only_members(dict(pqx_plan, output_head_tensor=None), rosters) == frozenset({expert})
+
+    # Real FP8_E4M3 weight + real activation quantizer with outlier-heavy input: head matches exact weight-only A16,
+    # while dense body differs because A8 activation QDQ alters x.
+    torch.manual_seed(7)
+    w_real = torch.randn(4, 16, dtype=torch.bfloat16)
+    w_fp8 = render_native_pqx_weight("FP8_E4M3", w_real)
+    x_real = torch.randn(1, 2, 16, dtype=torch.bfloat16)
+    x_real[0, 0, 0] = 50.0  # forces noticeable per-token FP8 quantization error on other channels
+    g_real = torch.randn(1, 2, 2, 4, dtype=torch.float32)
+    fit_ids = torch.tensor([[1, 2]], dtype=torch.long)
+    dw = (w_fp8 - w_real).float()
+    expected_z = torch.einsum("bptn,btn->bp", g_real, x_real.float() @ dw.T)
+    expected_a16 = float((expected_z.double().square().sum() / (2 * 2)).item())
+    real_scores, _ = measure_b2(
+        fit_ids, {},
+        {(head, "FP8_E4M3"): w_fp8, (body, "FP8_E4M3"): w_fp8, (expert, "FP8_E4M3"): w_fp8},
+        {head: ["FP8_E4M3"], body: ["FP8_E4M3"], expert: ["FP8_E4M3"]},
+        {}, 2,
+        structures={head: "dense", body: "dense", expert: "routed_moe"},
+        windows=[[( (head,), x_real, (w_real,), g_real ),
+                  ( (body,), x_real, (w_real,), g_real ),
+                  ( (expert,), x_real, (w_real,), g_real )]],
+        a16_only=a16_only,
+    )
+    assert real_scores[head, "FP8_E4M3"] == pytest.approx(expected_a16, rel=1e-5, abs=1e-8)
+    assert real_scores[expert, "FP8_E4M3"] == pytest.approx(expected_a16, rel=1e-5, abs=1e-8)
+    assert abs(real_scores[body, "FP8_E4M3"] - expected_a16) > 1e-3
+
+    # Signed W+A cancellation counterexample: w=1.0, w_hat=0.9, x=1.0, q(x)=1.1 -> A8=0.00005, A16=0.005.
+    w_c = torch.zeros(1, 16, dtype=torch.float32)
+    w_c[0, 0] = 1.0
+    r_c = torch.zeros(1, 16, dtype=torch.float32)
+    r_c[0, 0] = 0.9
+    x_c = torch.zeros(1, 2, 16, dtype=torch.float32)
+    x_c[0, 0, 0] = 1.0
+    g_c = torch.ones(1, 1, 2, 1, dtype=torch.float32)
+    comp = torch.tensor([[False, True]], dtype=torch.bool)
+
+    def fake_qdq_cancel(tensor, spec, maxima, qname, fp32=True):
+        out = tensor.float().clone()
+        out[..., 0] = out[..., 0] * 1.1
+        return out
+
+    monkeypatch.setattr(pxc, "_activation_qdq", fake_qdq_cancel)
+    wins = [[((head,), x_c, (w_c,), g_c), ((body,), x_c, (w_c,), g_c), ((expert,), x_c, (w_c,), g_c)]]
+    renders_c = {(head, "FP8_E4M3"): r_c, (body, "FP8_E4M3"): r_c, (expert, "FP8_E4M3"): r_c}
+    menus_c = {head: ["FP8_E4M3"], body: ["FP8_E4M3"], expert: ["FP8_E4M3"]}
+    structs_c = {head: "dense", body: "dense", expert: "routed_moe"}
+    scores_raw, _ = measure_b2(fit_ids, {}, renders_c, menus_c, {}, 1, structures=structs_c,
+                               windows=wins, decode_always_a16=False, a16_only=a16_only)
+    assert scores_raw[head, "FP8_E4M3"] == pytest.approx(0.005, rel=1e-5, abs=1e-8)
+    assert scores_raw[expert, "FP8_E4M3"] == pytest.approx(0.005, rel=1e-5, abs=1e-8)
+    assert scores_raw[body, "FP8_E4M3"] == pytest.approx(0.00005, rel=1e-5, abs=1e-8)
+    # decode_always_a16=True must also accept PQX routed_moe FP8_E4M3 without raising bad_routed.
+    scores_guard, _ = measure_b2(fit_ids, {}, renders_c, menus_c, {}, 1, structures=structs_c,
+                                 windows=wins, decode_always_a16=True, completion_mask=comp, a16_only=a16_only)
+    assert scores_guard[head, "FP8_E4M3"] == pytest.approx(0.005, rel=1e-5, abs=1e-8)
+    assert scores_guard[expert, "FP8_E4M3"] == pytest.approx(0.005, rel=1e-5, abs=1e-8)
+    assert scores_guard[body, "FP8_E4M3"] == pytest.approx(0.005, rel=1e-5, abs=1e-8)
