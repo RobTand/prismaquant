@@ -13,8 +13,6 @@ import math
 
 import torch
 
-from .digests import bytes_sha256hex
-
 FP8_E4M3_MAX = 448.0
 FP8_BLOCK_SIZE = 128
 _F32_TINY = float(torch.finfo(torch.float32).tiny)
@@ -29,10 +27,6 @@ NATIVE_PQX_DESCRIPTORS = {
         "block_structure": [FP8_BLOCK_SIZE, FP8_BLOCK_SIZE],
     },
 }
-
-
-def _plane_sha256(tensor: torch.Tensor) -> str:
-    return bytes_sha256hex(tensor.detach().contiguous().cpu().reshape(-1).view(torch.uint8).numpy().tobytes())
 
 
 def _require_weight_2d(weight: torch.Tensor, fmt: str) -> torch.Tensor:
@@ -104,11 +98,10 @@ def encode_native_pqx_leaf(
     weight: torch.Tensor,
     *,
     bias: torch.Tensor | None = None,
-    compute_pins: bool = True,
-) -> tuple[dict, dict[str, torch.Tensor], dict[str, str]]:
+) -> tuple[dict, dict[str, torch.Tensor]]:
     """Encode one native PQX leaf (BF16 / FP8_E4M3 / FP8_E4M3_BLOCK).
 
-    Returns ``(descriptor, tensors, pins)`` ready for ``PqxLeaf`` and ``compile_pqx_release``.
+    Returns ``(descriptor, tensors)``; ``compile_pqx_checkpoint`` pins each plane.
     """
     if fmt not in NATIVE_PQX_DESCRIPTORS:
         raise ValueError(f"unknown native PQX format {fmt!r}")
@@ -124,8 +117,7 @@ def encode_native_pqx_leaf(
     descriptor = dict(NATIVE_PQX_DESCRIPTORS[fmt])
     if "block_structure" in descriptor:
         descriptor["block_structure"] = list(descriptor["block_structure"])
-    pins = {k: _plane_sha256(t) for k, t in tensors.items()} if compute_pins else {}
-    return descriptor, tensors, pins
+    return descriptor, tensors
 
 
 def dequant_native_pqx_leaf(fmt: str, tensors: dict[str, torch.Tensor]) -> torch.Tensor:

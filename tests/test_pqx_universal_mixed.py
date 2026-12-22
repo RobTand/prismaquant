@@ -40,8 +40,8 @@ def test_native_encoder_wire_exact_and_vllm_pqx_zero_ulp_parity(fmt):
     g = torch.Generator().manual_seed(42)
     w = (torch.randn((160, 160), generator=g) * 0.25).bfloat16()
     b = torch.randn((160,), generator=g).bfloat16()
-    desc, tensors, pins = encode_native_pqx_leaf(fmt, w, bias=b)
-    assert set(pins) == set(tensors) and "bias" in tensors
+    desc, tensors = encode_native_pqx_leaf(fmt, w, bias=b)
+    assert "bias" in tensors
     ref_pq = dequant_native_pqx_leaf(fmt, tensors)
     assert ref_pq.shape == (160, 160) and ref_pq.dtype == torch.float64
 
@@ -63,7 +63,7 @@ def test_native_encoder_wire_exact_and_vllm_pqx_zero_ulp_parity(fmt):
         assert torch.equal(ref_pq, vllm_ref)
 
     # Zero-matrix edge case (must stay finite)
-    _, z_tensors, _ = encode_native_pqx_leaf(fmt, torch.zeros((64, 64), dtype=torch.bfloat16))
+    _, z_tensors = encode_native_pqx_leaf(fmt, torch.zeros((64, 64), dtype=torch.bfloat16))
     z_ref = dequant_native_pqx_leaf(fmt, z_tensors)
     assert torch.equal(z_ref, torch.zeros((64, 64), dtype=torch.float64))
 
@@ -336,7 +336,7 @@ def test_p1_18_extreme_range_native_encode_and_overflow_rejection():
 
     for fmt in ("FP8_E4M3", "FP8_E4M3_BLOCK"):
         w_small = base * 1e-16
-        _, tensors, _ = encode_native_pqx_leaf(fmt, w_small)
+        _, tensors = encode_native_pqx_leaf(fmt, w_small)
         rec = dequant_native_pqx_leaf(fmt, tensors)
         rel_err = float((rec - w_small.double()).norm().item() / w_small.double().norm().item())
         assert rel_err < 0.06, f"{fmt} 1e-16 rel_err={rel_err}"
@@ -351,7 +351,7 @@ def test_p1_19_dequant_rejects_nonfinite_scales_and_preserves_zero_groups():
     """P1-19: dequant_native_pqx_leaf fails closed on non-finite scales while allowing zero groups."""
     w = torch.randn((32, 32), generator=torch.Generator().manual_seed(19)).bfloat16()
     w[:16] = 0.0  # explicit all-zero rows
-    _, fp8, _ = encode_native_pqx_leaf("FP8_E4M3", w)
+    _, fp8 = encode_native_pqx_leaf("FP8_E4M3", w)
     rec = dequant_native_pqx_leaf("FP8_E4M3", fp8)
     assert torch.equal(rec[:16], torch.zeros((16, 32), dtype=torch.float64))
 
@@ -473,12 +473,12 @@ def test_p1_17_utq_spec_native_rotation_and_channel_fp8_validation(tmp_path):
 
 def test_p1_7_bf16_canonical_cast_and_p2_render_zero_sha256(monkeypatch, tmp_path):
     """P1-7: BF16 export canonically casts FP16/FP32 weights to bfloat16; P2: render_native_pqx_weight skips SHA256."""
-    from prismaquant import pqx_native_encode
+    from prismaquant import exl3_compile
 
     def _boom(*_a, **_kw):
-        raise AssertionError("_plane_sha256 must not be called during render_native_pqx_weight")
+        raise AssertionError("plane_sha256 must not be called during render_native_pqx_weight")
 
-    monkeypatch.setattr(pqx_native_encode, "_plane_sha256", _boom)
+    monkeypatch.setattr(exl3_compile, "plane_sha256", _boom)
     w_fp32 = torch.randn((64, 64), generator=torch.Generator().manual_seed(7), dtype=torch.float32) * 0.2
     for fmt in ("BF16", "FP8_E4M3", "FP8_E4M3_BLOCK"):
         r = render_native_pqx_weight(fmt, w_fp32)

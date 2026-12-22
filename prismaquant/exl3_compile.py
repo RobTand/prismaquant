@@ -1408,14 +1408,14 @@ def compile_pqx_checkpoint(source_dir, pool, allocation, output_dir, *, private,
         fmt = entry["format"]
         if fmt == "BF16":
             # P1-7: always canonically encode as bfloat16 (never label FP16/F32 source tensors as bf16).
-            desc, tensors, pins = encode_native_pqx_leaf("BF16", source(weight_key), bias=bias.get("bias"))
-            leaves[leaf] = PqxLeaf(desc, tensors, pins, params)
+            desc, tensors = encode_native_pqx_leaf("BF16", source(weight_key), bias=bias.get("bias"))
+            leaves[leaf] = PqxLeaf(desc, tensors, {k: plane_sha256(t) for k, t in tensors.items()}, params)
             continue
         if fmt in NATIVE_LEAF_FORMATS:
             if "cache_key" in entry:
                 raise ValueError(f"{leaf}: native leaf {fmt} takes no pool cache_key")
-            desc, tensors, pins = encode_native_pqx_leaf(fmt, source(weight_key), bias=bias.get("bias"))
-            leaves[leaf] = PqxLeaf(desc, tensors, pins, params)
+            desc, tensors = encode_native_pqx_leaf(fmt, source(weight_key), bias=bias.get("bias"))
+            leaves[leaf] = PqxLeaf(desc, tensors, {k: plane_sha256(t) for k, t in tensors.items()}, params)
             continue
         if "cache_key" not in entry:
             raise ValueError(f"{leaf}: {fmt} needs a pool entry or supported native format")

@@ -32,13 +32,15 @@ Explicit encoder arm selection (`arm="m1_a"` production default vs `arm="m1_c"` 
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import math
 import threading
 from dataclasses import dataclass
 from typing import Sequence
 
 import torch
+
+from .digests import bytes_sha256hex
+from .utq_names import k2_of
 
 UTQ1_MARKER = 0x31515455
 BOOK_SHA256 = "d0d291f668ab6bcbb2cabbccd99f262229078c37f5248d646d843372b3b6d01a"
@@ -84,11 +86,6 @@ ARM_PRESETS: dict[str, dict[str, object]] = {
     },
 }
 
-VALID_RATES: dict[float, int] = {
-    2.0: 4, 2.5: 5, 3.0: 6, 3.5: 7, 4.0: 8, 4.5: 9,
-    5.0: 10, 5.5: 11, 6.0: 12, 6.5: 13, 7.0: 14, 8.0: 16,
-}
-
 _TF32_LOCK = threading.Lock()
 _TF32_DEPTH = 0
 _TF32_SAVED: tuple[bool, bool] | None = None
@@ -121,16 +118,6 @@ def _resolve_arm_params(
     if eff_refit_passes < 0:
         raise ValueError(f"refit_passes must be nonnegative, got {eff_refit_passes}")
     return eff_p_damp, eff_gain_src, eff_gain_floor, eff_refit_mode, eff_refit_passes
-
-
-def k2_of(rate: int | float) -> int:
-    """Validate exact UTQ1 rate (rejecting bool, non-finite, and perturbed floats)."""
-    if isinstance(rate, bool) or not isinstance(rate, (int, float)):
-        raise ValueError(f"unsupported UTQ1 rate {rate!r}")
-    rf = float(rate)
-    if not math.isfinite(rf) or rf not in VALID_RATES:
-        raise ValueError(f"unsupported UTQ1 rate {rate!r}; valid rates are {sorted(VALID_RATES)}")
-    return VALID_RATES[rf]
 
 
 @contextlib.contextmanager
@@ -270,7 +257,7 @@ class DeviceEncoderContext:
         dev_idx = 0 if self.device.index is None else int(self.device.index)
         tbl1021 = self.book_fn(dev_idx).to(self.device)
         tbl_bytes = bytes(tbl1021.cpu().contiguous().view(torch.uint8).tolist())
-        digest = hashlib.sha256(tbl_bytes).hexdigest()
+        digest = bytes_sha256hex(tbl_bytes)
         if digest != BOOK_SHA256:
             raise RuntimeError(f"utq_codeword_table digest mismatch: {digest} != {BOOK_SHA256}")
         s = torch.arange(65536, dtype=torch.int64, device=self.device)
