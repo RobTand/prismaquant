@@ -11,7 +11,6 @@ from collections import Counter
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path
 from types import MappingProxyType
 
 from .pqx_rates import (EXTENDED_HALF_RATES, EXTENDED_RATES_Q16, HALF_MASK, MUL1_MARKER_BYTES, STRICT_HALF_RATES,
@@ -132,7 +131,7 @@ def _check_zstd_frames(raw, zstd):
 def read_pqx_metadata(path, *, max_bytes=MAX_METADATA_BYTES, _dir_fd=None) -> dict:
     """Read one regular JSON file. The limit applies to decoded bytes."""
     _wire_ok(type(max_bytes) is int and max_bytes > 0, "max_bytes")
-    name = Path(path).name
+    name = os.path.basename(os.fspath(path))
     _wire_ok(name.endswith((".json", ".json.gz", ".json.zst")), f"metadata file {name}")
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
     errors = (OSError, UnicodeDecodeError, json.JSONDecodeError, EOFError, zlib.error)
@@ -183,7 +182,9 @@ def _pqx_sidecar(directory):
     except OSError as exc:
         raise ValueError(f"invalid PQX sidecar directory {directory}") from exc
 
-def find_pqx_sidecar(directory) -> Path:
+def find_pqx_sidecar(directory) -> "Path":
+    from pathlib import Path
+
     with _pqx_sidecar(directory) as (_, name):
         return Path(directory) / name
 

@@ -9,6 +9,7 @@ from collections import deque
 from collections.abc import Iterable, Mapping
 from contextlib import ExitStack
 import ctypes
+import errno
 import fcntl
 from itertools import compress
 import json
@@ -404,6 +405,19 @@ def _memfd(name: str, flags: int) -> int:
     return libc.memfd_create(name.encode(), flags)
 
 
+def _add_seals(fd: int, *, attempts: int = 8) -> None:
+    """Apply ``_SEALS`` to a fresh memfd, retrying transient Linux ``shmem_wait_for_pins`` ``EBUSY``."""
+    for attempt in range(attempts):
+        try:
+            fcntl.fcntl(fd, _F_ADD_SEALS, _SEALS)
+            return
+        except OSError as exc:
+            if exc.errno != errno.EBUSY or attempt + 1 >= attempts:
+                raise
+            if hasattr(os, "sched_yield"):
+                os.sched_yield()
+
+
 def seal_engine(data: bytes, name: str) -> int:
     """A read-only descriptor of a sealed in-memory copy of ``data``, so the executed bytes cannot change."""
     writable = _memfd(name, _MFD | _MFD_EXEC)
@@ -414,7 +428,7 @@ def seal_engine(data: bytes, name: str) -> int:
     try:
         with os.fdopen(writable, "wb", closefd=False) as out:
             out.write(data)
-        fcntl.fcntl(writable, _F_ADD_SEALS, _SEALS)
+        _add_seals(writable)
         # exec refuses a file that any descriptor holds open for writing, so run from a read-only reopen.
         return os.open(f"/proc/self/fd/{writable}", os.O_RDONLY | os.O_CLOEXEC)
     finally:
@@ -551,7 +565,7 @@ def load_sealed_cdylib(crate: str, path: str, pin: str, *, prefix: str, abi: int
                     raise OSError(ctypes.get_errno(), "memfd_create failed")
                 with os.fdopen(memfd[0], "wb", closefd=False) as handle:
                     handle.write(blob)
-                fcntl.fcntl(memfd[0], _F_ADD_SEALS, _SEALS)
+                _add_seals(memfd[0])
                 state.reverse()
                 lib.append(ctypes.CDLL(f"/proc/self/fd/{memfd[0]}"))
                 _bind_cdylib(lib[0], prefix, abi, signatures, refusal)

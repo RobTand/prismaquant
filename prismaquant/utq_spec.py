@@ -247,17 +247,17 @@ def derive_pqx_tokens(qcfg, shard_headers, markers):
             required |= required_tokens(rot["scale_dtype"])
             if "activation_format" in meta or "activation_bits" in meta:
                 act_fmt = meta.get("activation_format")
-                act_bits = meta.get("activation_bits")
+                wire_bits = meta.get("activation_bits")
                 if "activation_format" in meta:
                     _check_utq(isinstance(act_fmt, str) and act_fmt in UTQ1_ACTIVATION_FORMAT_BITS,
                                f"{leaf} activation_format {act_fmt!r}")
                 if "activation_bits" in meta:
-                    _check_utq(type(act_bits) is int and act_bits in (4, 8, 16),
-                               f"{leaf} activation_bits {act_bits!r}")
+                    _check_utq(type(wire_bits) is int and wire_bits in (4, 8, 16),
+                               f"{leaf} activation_bits {wire_bits!r}")
                     if act_fmt is not None:
-                        _check_utq(act_bits == UTQ1_ACTIVATION_FORMAT_BITS[act_fmt],
-                                   f"{leaf} activation_bits={act_bits} conflicts with activation_format={act_fmt!r}")
-                eff_bits = act_bits if act_bits is not None else UTQ1_ACTIVATION_FORMAT_BITS[act_fmt]
+                        _check_utq(wire_bits == UTQ1_ACTIVATION_FORMAT_BITS[act_fmt],
+                                   f"{leaf} activation_bits={wire_bits} conflicts with activation_format={act_fmt!r}")
+                eff_bits = wire_bits if wire_bits is not None else UTQ1_ACTIVATION_FORMAT_BITS[act_fmt]
                 if eff_bits < 16:
                     required.add(UTQ1_ACTIVATION_TOKEN)
         elif fmt in _LEGACY_SUFFIX:

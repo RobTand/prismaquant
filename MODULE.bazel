@@ -135,3 +135,21 @@ rust_shared_library(
     strip_prefix = "tessera-fd7b0af2d198846d243c71414a763b6dd2ebd17e",
     urls = ["https://github.com/RobTand/tessera/archive/fd7b0af2d198846d243c71414a763b6dd2ebd17e.tar.gz"],
 )
+
+# Pinned vllm-pqx runtime contract source (matches prismaquant/pqx_runtime.py PIN["commit"]).
+http_archive(
+    name = "vllm_pqx_src",
+    build_file_content = """
+load("@rules_python//python:py_library.bzl", "py_library")
+
+py_library(
+    name = "vllm_pqx",
+    srcs = glob(["src/vllm_pqx/**/*.py"]),
+    imports = ["src"],
+    visibility = ["//visibility:public"],
+)
+""",
+    sha256 = "ead2797af6f6ae10a90f093d0ae33aa742639ae5f354f05e97903088fb33d7ae",
+    strip_prefix = "vllm-pqx-2b51189da384bfa333e0b1b103dd45757a09ecad",
+    urls = ["https://github.com/RobTand/vllm-pqx/archive/2b51189da384bfa333e0b1b103dd45757a09ecad.tar.gz"],
+)

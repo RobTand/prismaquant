@@ -1033,17 +1033,17 @@ class _Exllamav3Backend:
         if mtp_model or vision_model:
             raise ValueError("draft or vision modules require a backend that constructs them. "
                              "The default backend compiles text only and hides excluded keys in the pool collection.")
-        from exllamav3 import Config, Model, Tokenizer
+        import exllamav3
         from exllamav3.conversion import compile as upstream
 
-        config = Config.from_directory(args["in_dir"])
+        config = exllamav3.Config.from_directory(args["in_dir"])
         config.stc = _pool_collection(config.stc, PqxReader(pool), keys, self.sizes, self.hidden_keys, self.pool_digests)
-        model = Model.from_config(config)
+        model = exllamav3.Model.from_config(config)
         # compile_checkpoint writes the config so it can describe .ext.trellis keys.
         with _QCFG_HOOK:
             original, upstream.create_quantization_config_json = upstream.create_quantization_config_json, lambda _: None
             try:
-                upstream.compile_model(args, model, config, Tokenizer.from_config(config))
+                upstream.compile_model(args, model, config, exllamav3.Tokenizer.from_config(config))
             finally:
                 upstream.create_quantization_config_json = original
 
