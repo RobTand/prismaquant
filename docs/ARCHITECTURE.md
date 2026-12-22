@@ -35885,12 +35885,12 @@ older readers fail closed rather than silently promoting to A16). The
 assignment must name every UTQ1 leaf, and older declarations are removed.
 The token covers UTQ1 leaves only: it does not change a native FP8 leaf of the
 same checkpoint. A native FP8 leaf has no activation field, so `vllm-pqx` runs a
-dense one at the precision that PrismaQuant prices: channel `FP8_E4M3` can use A8
+dense one, other than an output head, at the precision that PrismaQuant prices: channel `FP8_E4M3` can use A8
 prefill, and `FP8_E4M3_BLOCK` is A16 (the contract publishes both as
 `undeclared_dense_prefill_min_activation_bits`). Stock vLLM runs block FP8 at A8,
-so `vllm-pqx` refuses that route at bind. Routed experts stay A16 in each format:
-`vllm-pqx` refuses a low-bit declaration there and any
-unknown format, and it reports the format that each leaf executes at a given
+so `vllm-pqx` refuses that route at bind. An output head and a routed expert stay A16 in
+each format, also when PrismaQuant prices A8: `vllm-pqx` refuses a low-bit declaration
+there and any unknown format, and it reports the format that each leaf executes at a given
 number of rows via `utq1_activation_census`. Both `utq_spec.validate_pqx_1_0`
 and `vllm_pqx.spec.load_and_validate_checkpoint` validate the emitted research
 checkpoints. No pipeline stage, default or gate uses this module. Tests:
@@ -35938,8 +35938,9 @@ for `sm_120` and `sm_121a` only.
 
 **Stage 2 PQX prices (UTQ step 6).** `assemble_pqx_prices` is the PQX lane. It
 prices each row by measured `b2`. `validate_pqx_assignment` prices resident
-bytes from the pinned `vllm-pqx` runtime contract (`prismaquant/pqx_runtime.py:1`,
-commit and contract digest pinned), including the legacy rescale buffers and
+bytes from the pinned `vllm-pqx` runtime contract (`prismaquant/pqx_runtime.py:1`: commit
+`f29f0ec0b0b87b209e9ea5a846a3006ce3cb5bf4`, contract SHA-256
+`f8e1a60c4005bf621b9838d0c2903019bc85fccf4ce270b2474e2cf29f02fb7f`), including the legacy rescale buffers and
 markers of linear modules and the UTQ1 MoE tables. A routed expert of a layer
 with an UTQ1 expert holds every plane, legacy planes included, in 256 B slab
 slots inside one exact slab per MoE layer (0 B base slack, no 128 MiB chunk

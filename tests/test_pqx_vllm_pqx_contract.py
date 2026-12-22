@@ -3,6 +3,7 @@
 This module imports the pinned ``vllm_pqx`` source and ``zstandard``; it runs in the PQX contract lane, which puts
 both on the path. A missing dependency is an error here, never a skip."""
 import json
+from pathlib import Path
 
 import torch
 import zstandard  # noqa: F401  The frozen release sidecar is Zstd.
@@ -102,6 +103,11 @@ def test_the_pinned_contract_is_verified_before_use(monkeypatch):
     monkeypatch.setattr(rc, "UTQ1_RUNTIME_CONTRACT", tampered)
     with pytest.raises(ValueError, match="differs from the pin"):
         pqx_runtime.contract()
+
+
+def test_the_architecture_document_names_the_pin():
+    text = (Path(__file__).resolve().parents[1] / "docs/ARCHITECTURE.md").read_text(encoding="utf-8")
+    assert pqx_runtime.PIN["commit"] in text and pqx_runtime.PIN["contract_sha256"] in text
 
 
 def test_native_fp8_prices_match_the_activation_bits_that_the_runtime_publishes():

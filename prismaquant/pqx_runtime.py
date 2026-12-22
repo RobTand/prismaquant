@@ -8,7 +8,7 @@ contract whose canonical digest, schema or dispatch scope differs from the pin.
 from .digests import DIRECT_ASCII_LAX
 
 # The commit names the vllm-pqx tree of the contract. Set it again when that tree gets its GitHub commit; contract() checks the digest.
-PIN = dict(package="vllm_pqx", commit="37aca4f283367ff4b593a49277ed35cb5b599f3c",
+PIN = dict(package="vllm_pqx", commit="f29f0ec0b0b87b209e9ea5a846a3006ce3cb5bf4",
            schema="vllm_pqx.utq1_runtime_contract.v1",
            contract_sha256="f8e1a60c4005bf621b9838d0c2903019bc85fccf4ce270b2474e2cf29f02fb7f")
 GATE_SCOPE, ROUTE_CENSUS_API = "bind_time_static_route_census", "vllm_pqx.ops.utq1_route_census"
