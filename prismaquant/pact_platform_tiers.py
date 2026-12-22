@@ -214,20 +214,3 @@ def tier_metadata(platform_or_tier: str) -> dict[str, object]:
     return dict(tier=tier.name, label=tier.label, family_count=tier.family_count,
                 allowed_families=sorted(tier.allowed_families), hardware_targets=list(tier.hardware_targets),
                 description=tier.description)
-
-
-_LAZY_PQX_EXPORTS = frozenset({
-    "PQX_HARDWARE_PROFILES",
-    "PqxHardwareProfile",
-    "estimate_pqx_linear_ms",
-    "pqx_candidate_menu",
-    "pqx_dispatch_regime",
-    "resolve_pqx_hardware_profile",
-})
-
-
-def __getattr__(name: str):
-    if name in _LAZY_PQX_EXPORTS:
-        from . import pqx_hardware_profiles
-        return getattr(pqx_hardware_profiles, name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

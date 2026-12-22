@@ -162,41 +162,11 @@ def render_native_pqx_weight(fmt: str, weight: torch.Tensor) -> torch.Tensor:
     return dequant_native_pqx_leaf(fmt, tensors).to(weight.dtype)
 
 
-def synthesize_pqx_native_format(name: str, *, execution_route: str | None = None):
-    """Synthesize a Stage-1/registry ``FormatSpec`` for PQX native formats without mutating stock REGISTRY.
-
-    Supports ``FP8_E4M3_BLOCK`` (W8A16) directly, plus route-bound A16 / HW-TC specs for PQX native
-    formats when ``execution_route`` is supplied (P1-12 & P1-13).
-    """
-    from .stock_formats import FormatSpec, REGISTRY
+def synthesize_pqx_native_format(name: str):
+    """The Stage 1 ``FormatSpec`` of ``FP8_E4M3_BLOCK`` (W8A16), which the stock REGISTRY does not have, else ``None``."""
+    from .stock_formats import FormatSpec
 
     upper = str(name).strip().upper()
-    if execution_route is not None:
-        if execution_route not in ("native_gemv", "dequant_blas", "hw_fp8", "bf16_blas"):
-            raise ValueError(f"unknown PQX execution_route {execution_route!r}")
-        if upper == "BF16":
-            if execution_route != "bf16_blas":
-                raise ValueError(f"BF16 does not support execution_route={execution_route!r}")
-            return REGISTRY["BF16"]
-        if upper == "FP8_E4M3_BLOCK":
-            if execution_route not in ("native_gemv", "dequant_blas"):
-                raise ValueError(f"FP8_E4M3_BLOCK does not support execution_route={execution_route!r} (W8A16 only)")
-        elif upper == "FP8_E4M3":
-            if execution_route in ("native_gemv", "dequant_blas"):
-                return FormatSpec(
-                    name="FP8_E4M3",
-                    weight_bits=8, group_size=0, scale_bits=32, scale_dtype_name="fp32",
-                    weight_element_dtype="fp8_e4m3", act_bits=None,
-                    family="fp", min_capability_sm=80,
-                    quantize_dequantize=lambda w: render_native_pqx_weight("FP8_E4M3", w),
-                    activation_quantize_dequantize=lambda x: x.clone(),
-                )
-            if execution_route == "hw_fp8":
-                return REGISTRY["FP8_E4M3"]
-            raise ValueError(f"FP8_E4M3 does not support execution_route={execution_route!r}")
-        else:
-            raise ValueError(f"unknown PQX native format {name!r} for execution_route={execution_route!r}")
-
     if upper == "FP8_E4M3_BLOCK":
         return FormatSpec(
             name="FP8_E4M3_BLOCK",

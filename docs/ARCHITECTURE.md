@@ -35892,15 +35892,7 @@ experts, `per_expert_mixed_k` when trellis experts differ in bit-width, exact TP
 shard divisibility for native 8-bit leaves, and `include_moe_tables=True` /
 `pqx_moe_cohort_overhead` for exact 0-byte Bucket A `Utq1MoePlan` + Bucket B
 `NativeFpMoePlan` resident reconciliation; the binder and the promotion gate
-share this byte check). Hardware-aware PACT v2 target profiles
-(`prismaquant/pqx_hardware_profiles.py:1`, re-exported via
-`prismaquant/pact_platform_tiers.py:1`) model `gb10` (`sm_121a` UMA),
-`blackwell_sm120` (`sm_120` discrete VRAM), `rtx3080_sm86`, `ada_sm89`,
-`rx9070xt_gfx1201`, `strix_halo_gfx1151` (UMA), and `apple_m5_metal` (UMA) with
-real memory bandwidth, UMA vs discrete host-spill policy, hardware FP8
-tensor-core prefill dispatch (channel `FP8_E4M3` ->
-`hw_fp8`, block `FP8_E4M3_BLOCK` -> `dequant_blas`) vs zero-spill
-W8A16 decode GEMV, and analytical roofline latency estimation. A shard
+share this byte check). A shard
 never splits a leaf, so Stage 4 reads each leaf from one file.
 
 **Stage 4 SVH-QAD and promotion (UTQ step 8).** The QAD leaf inventory

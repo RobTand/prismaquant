@@ -1,4 +1,4 @@
-"""WS-17 universal mixed-format pqx-1.0 producer, contract, binder, and hardware-profile tests."""
+"""WS-17 universal mixed-format pqx-1.0 producer, contract and binder tests."""
 from __future__ import annotations
 
 import json
@@ -15,13 +15,6 @@ from prismaquant.exl3_spec import NATIVE_LEAF_FORMATS, native_linear_bytes, read
 from prismaquant.pact_campaign_mixed import pqx_codec
 from prismaquant.pact_campaign_plan import _exl3_format_entry
 from prismaquant.pact_campaign_wire import native_renders
-from prismaquant.pact_platform_tiers import (
-    PQX_HARDWARE_PROFILES,
-    estimate_pqx_linear_ms,
-    pqx_candidate_menu,
-    pqx_dispatch_regime,
-    resolve_pqx_hardware_profile,
-)
 from prismaquant.pact_v2_binder import PQX_RUNTIME, pqx_cohorts, validate_pqx_assignment
 from prismaquant.pqx_native_encode import (
     dequant_native_pqx_leaf,
@@ -268,67 +261,6 @@ def test_plan_wire_and_mixed_codec_support_all_served_native_formats():
         assert renders["proj", fmt].shape == (128, 128) and renders["proj", fmt].dtype == torch.bfloat16
 
 
-def test_seven_hardware_aware_pact_v2_profiles():
-    """All 7 PQX hardware profiles enforce UMA vs discrete tiering, HW-maximal dispatch regimes, and roofline ordering."""
-    assert set(PQX_HARDWARE_PROFILES) == {
-        "gb10", "blackwell_sm120", "rtx3080_sm86", "ada_sm89",
-        "rx9070xt_gfx1201", "strix_halo_gfx1151", "apple_m5_metal",
-    }
-
-    # P1-20: UMA vs discrete host spill policy (Blackwell UMA gb10 != Blackwell discrete sm_120)
-    for uma_name in ("gb10", "strix_halo_gfx1151", "apple_m5_metal"):
-        p = resolve_pqx_hardware_profile(uma_name)
-        assert p.is_uma is True and p.host_spill_allowed is False
-    for disc_name in ("blackwell_sm120", "rtx3080_sm86", "ada_sm89", "rx9070xt_gfx1201"):
-        p = resolve_pqx_hardware_profile(disc_name)
-        assert p.is_uma is False and p.host_spill_allowed is True
-    assert resolve_pqx_hardware_profile("sm_120").name == "blackwell_sm120"
-    assert resolve_pqx_hardware_profile("sm_121a").name == "gb10"
-
-    # Dispatch regimes across decode (M=1, M=8) and prefill (M=64, M=512); P1-1 block FP8 -> dequant_blas
-    assert pqx_dispatch_regime("gb10", "FP8_E4M3", 1) == "native_gemv"
-    assert pqx_dispatch_regime("blackwell_sm120", "FP8_E4M3", 64) == "hw_fp8"
-    assert pqx_dispatch_regime("gb10", "FP8_E4M3", 64) == "hw_fp8"
-    assert pqx_dispatch_regime("gb10", "FP8_E4M3_BLOCK", 64) == "dequant_blas"
-    assert estimate_pqx_linear_ms("gb10", "FP8_E4M3", 4096, 4096, 512) < estimate_pqx_linear_ms("gb10", "FP8_E4M3_BLOCK", 4096, 4096, 512)
-    for fmt in ("NVFP4", "MXFP4", "MXFP8_E4M3"):
-        with pytest.raises(ValueError, match="unsupported PQX format"):
-            pqx_dispatch_regime("gb10", fmt, 64)
-    assert pqx_dispatch_regime("ada_sm89", "FP8_E4M3", 64) == "hw_fp8"
-    assert pqx_dispatch_regime("ada_sm89", "FP8_E4M3_BLOCK", 64) == "dequant_blas"
-    assert pqx_dispatch_regime("rx9070xt_gfx1201", "FP8_E4M3", 64) == "hw_fp8"
-    assert pqx_dispatch_regime("rx9070xt_gfx1201", "FP8_E4M3_BLOCK", 64) == "dequant_blas"
-    assert pqx_dispatch_regime("rtx3080_sm86", "FP8_E4M3", 64) == "dequant_blas"
-    assert pqx_dispatch_regime("strix_halo_gfx1151", "FP8_E4M3_BLOCK", 4) == "native_gemv"
-    assert pqx_dispatch_regime("strix_halo_gfx1151", "FP8_E4M3_BLOCK", 64) == "dequant_blas"
-    assert pqx_dispatch_regime("apple_m5_metal", "FP8_E4M3_BLOCK", 1) == "native_gemv"
-    assert pqx_dispatch_regime("apple_m5_metal", "FP8_E4M3", 128) == "dequant_blas"
-
-    # Candidate menus include UTQ1 + all native formats + BF16
-    for name in PQX_HARDWARE_PROFILES:
-        menu = pqx_candidate_menu(name)
-        assert {"UTQ1_KA4_M0000", *NATIVE_LEAF_FORMATS} <= set(menu) and not {"NVFP4", "MXFP4", "MXFP8_E4M3"} & set(menu)
-
-    # Roofline latency checks: decode M=1 is bandwidth-ordered (4-bit < 8-bit < 16-bit) on every silicon
-    for name in PQX_HARDWARE_PROFILES:
-        t4 = estimate_pqx_linear_ms(name, "UTQ1_KA4_M0000", 4096, 4096, 1)
-        t8 = estimate_pqx_linear_ms(name, "FP8_E4M3", 4096, 4096, 1)
-        t16 = estimate_pqx_linear_ms(name, "BF16", 4096, 4096, 1)
-        assert t4 < t8 < t16
-
-    # Prefill M=512 on Blackwell (gb10 & sm_120): HW FP8 < BF16
-    for bw_name in ("gb10", "blackwell_sm120"):
-        assert (
-            estimate_pqx_linear_ms(bw_name, "FP8_E4M3", 4096, 4096, 512)
-            < estimate_pqx_linear_ms(bw_name, "BF16", 4096, 4096, 512)
-        )
-    # Prefill M=512 on RDNA 4 (rx9070xt_gfx1201): HW FP8 < BF16
-    assert (
-        estimate_pqx_linear_ms("rx9070xt_gfx1201", "FP8_E4M3", 4096, 4096, 512)
-        < estimate_pqx_linear_ms("rx9070xt_gfx1201", "BF16", 4096, 4096, 512)
-    )
-
-
 def test_p1_18_extreme_range_native_encode_and_overflow_rejection():
     """P1-18: extreme small/large weights stay accurate and un-saturated; unrepresentable overflow fails closed."""
     g = torch.Generator().manual_seed(18)
@@ -361,42 +293,18 @@ def test_p1_19_dequant_rejects_nonfinite_scales_and_preserves_zero_groups():
         dequant_native_pqx_leaf("FP8_E4M3", dict(fp8, weight_scale=bad_s))
 
 
-def test_p1_12_p1_13_stage1_fp8_block_execution_routes():
-    """P1-12 & P1-13: FP8_E4M3_BLOCK resolves in Stage 1 without mutating stock REGISTRY; execution_routes bind A16 vs HW-TC."""
+def test_p1_12_stage1_fp8_block_resolves_without_a_registry_entry():
+    """P1-12: FP8_E4M3_BLOCK resolves in Stage 1 without mutating the stock REGISTRY, and no native format binds a static contract."""
     from prismaquant import format_registry, stock_formats
     from prismaquant.joint_served_activation import static_activation_contract_for
     from prismaquant.pact_campaign_probe import stage1_quantizers
-    from prismaquant.pqx_native_encode import synthesize_pqx_native_format
 
-    # FP8_E4M3_BLOCK resolves via format_registry & joint_served_activation without mutating stock_formats.REGISTRY
-    assert "FP8_E4M3_BLOCK" not in stock_formats.REGISTRY
     spec_blk = format_registry.get_format("FP8_E4M3_BLOCK")
     assert spec_blk.name == "FP8_E4M3_BLOCK" and spec_blk.scale_block_shape == (128, 128)
     assert static_activation_contract_for("FP8_E4M3_BLOCK") is None
     assert "FP8_E4M3_BLOCK" not in stock_formats.REGISTRY
-
-    # Stage 1 quantizers with execution_routes bind FP8 W8A16 (native_gemv) or dynamic W8A8 (hw_fp8): neither has a static contract
-    menus = {"l0.proj": ("UTQ1_KA4_M0000", "FP8_E4M3_BLOCK", "FP8_E4M3", "BF16")}
-    structs = {"l0.proj": "dense"}
-    static_a16, _ = stage1_quantizers(
-        menus, structs,
-        execution_routes={"FP8_E4M3": "native_gemv", "FP8_E4M3_BLOCK": "native_gemv"},
-    )
-    assert static_a16["l0.proj"] == set()
-    static_hw, _ = stage1_quantizers(
-        menus, structs,
-        execution_routes={"FP8_E4M3": "hw_fp8"},
-    )
-    assert static_hw["l0.proj"] == set()
-    assert synthesize_pqx_native_format("FP8_E4M3", execution_route="hw_fp8").act_bits == 8
-    assert synthesize_pqx_native_format("FP8_E4M3", execution_route="native_gemv").act_bits is None
-
-    # Refuses invalid route combinations
-    with pytest.raises(ValueError, match="W8A16 only"):
-        synthesize_pqx_native_format("FP8_E4M3_BLOCK", execution_route="hw_fp8")
-    for fmt in ("NVFP4", "MXFP4", "MXFP8_E4M3"):
-        with pytest.raises(ValueError, match="unknown PQX native format"):
-            synthesize_pqx_native_format(fmt, execution_route="native_gemv")
+    static, _ = stage1_quantizers({"l0.proj": ("UTQ1_KA4_M0000", "FP8_E4M3_BLOCK", "FP8_E4M3", "BF16")}, {"l0.proj": "dense"})
+    assert static["l0.proj"] == set()
 
 
 def test_p1_15_binder_native_tp_alignment_expert_bias_and_max_buckets():
@@ -604,8 +512,7 @@ def test_p1_3_cross_repo_zero_byte_moe_resident_reconciliation(tmp_path):
             compat_profile="extended", must_understand=["native_fp8_fp4"], runtime=PQX_RUNTIME,
         )
         marg, _, _ = pqx_moe_cohort_overhead(
-            e_asgn, units_c, roles_c, True, 1, runtime=PQX_RUNTIME,
-            include_layer_fixed=False,
+            e_asgn, units_c, roles_c, True, 1, include_layer_fixed=False,
         )
         blocks.append([dict(
             assignment=e_asgn, loss=1.0, wire_bytes=w_b, resident_bytes=[r_b[0] + marg[0]],

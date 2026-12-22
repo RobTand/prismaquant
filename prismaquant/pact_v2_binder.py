@@ -386,8 +386,7 @@ def _classify_moe_expert_bucket(role_formats, role_shapes, gated):
     return "C"
 
 
-def pqx_moe_cohort_overhead(assignment, units, roles, gated, degree, *, runtime=None,
-                            include_layer_fixed=True):
+def pqx_moe_cohort_overhead(assignment, units, roles, gated, degree, *, include_layer_fixed=True):
     """Exact per-rank MoE execution-plan resident overhead for Bucket A (UTQ1) + Bucket B (NativeFpMoePlan) + Bucket C (0 B).
 
     Returns ``(marginal_by_rank, fixed_by_rank, layer_buckets)`` where:
@@ -396,7 +395,7 @@ def pqx_moe_cohort_overhead(assignment, units, roles, gated, degree, *, runtime=
         Bucket B: ``128`` per local native/BF16 expert;
         Bucket C: ``0`` bytes.
     - ``fixed_by_rank[r]`` sums per-layer fixed metadata (when ``include_layer_fixed=True``):
-        Bucket A (when E_A > 0): ``8 * E_global`` (+ ``SLAB_ALIGNMENT`` under ``runtime="vllm-pqx"``);
+        Bucket A (when E_A > 0): ``8 * E_global``;
         Bucket B (when E_B > 0): ``4 * E_global``.
     - ``layer_buckets`` maps ``(layer, rank)`` -> ``{"A": count, "B": count, "C": count}``.
     """
@@ -526,8 +525,7 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
             coverage.require(len(layer_sigs[layer]) <= max_buckets_per_layer,
                              f"{layer}: routed cohorts exceed max_buckets_per_layer={max_buckets_per_layer}")
     if include_moe_tables and roles:
-        marginal, fixed, _ = pqx_moe_cohort_overhead(assignment, units, roles, gated, degree, runtime=runtime,
-                                                     include_layer_fixed=True)
+        marginal, fixed, _ = pqx_moe_cohort_overhead(assignment, units, roles, gated, degree)
         for r in range(degree):
             resident[r] += marginal[r] + fixed[r]
     return wire, tuple(resident)
@@ -939,8 +937,7 @@ def _check_exl3_option(o, mixed_layers, units, roles, gated, degree, *, runtime,
         for (layer, expert), found in seen.items():
             coverage.require(len(found) == (3 if gated else 2),
                              f"{layer}.experts.{expert}: mixed native/trellis MoE must group all expert roles in one block")
-        marginal, _, buckets = pqx_moe_cohort_overhead(o.assignment, units, roles, gated, degree, runtime=runtime,
-                                                       include_layer_fixed=False)
+        marginal, _, buckets = pqx_moe_cohort_overhead(o.assignment, units, roles, gated, degree, include_layer_fixed=False)
         resident = tuple(a + b for a, b in zip(resident, marginal))
     coverage.require((o.wire_bytes, tuple(o.resident_bytes)) == (wire, resident), "EXL3 wire or resident bytes differ")
     return buckets
