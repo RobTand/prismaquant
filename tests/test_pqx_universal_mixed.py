@@ -556,7 +556,7 @@ def test_p1_3_cross_repo_zero_byte_moe_resident_reconciliation(tmp_path):
                     raw[k] = f.get_tensor(k)
 
         # Independently derive exact vllm-pqx GPU resident bytes from the compiled safetensors + runtime_contract:
-        # Bucket A (UTQ1): aligned_slab_slot for (ext.trellis, su, sv) + 1 slab SLAB_ALIGNMENT + utq1_moe_table_bytes
+        # Bucket A (UTQ1): aligned_slab_slot for (ext.trellis, su, sv) + utq1_moe_table_bytes
         # Bucket B (homogeneous native/BF16): raw plane bytes + native_fp_moe_table_bytes
         e_a, e_b = 0, 0
         expected_live = 0
@@ -573,7 +573,7 @@ def test_p1_3_cross_repo_zero_byte_moe_resident_reconciliation(tmp_path):
                     prefix = f"model.layers.0.mlp.experts.{e}.{proj}"
                     expected_live += sum(v.nbytes for k, v in raw.items() if k.startswith(prefix + "."))
         if e_a:
-            expected_live += rc.SLAB_ALIGNMENT + rc.utq1_moe_table_bytes(e_a, 3, E)
+            expected_live += rc.utq1_moe_table_bytes(e_a, 3, E)
         if e_b:
             expected_live += rc.native_fp_moe_table_bytes(e_b, E)
 

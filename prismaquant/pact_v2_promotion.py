@@ -52,10 +52,11 @@ PAYLOAD_BPP_SCOPES = MappingProxyType({"tessera": PACT_V2_PAYLOAD_BPP_SCOPE, "pq
 PQX_SERVED_VALIDATION_SCHEMA = "prismaquant.pact_v2_served_validation.pqx.v1"
 _PQX_ARM = frozenset({"fitted", "reloaded", "artifact_sha256", "assignment_sha256", "payload_bytes", "nll", "ppl", "kl",
                       "kl_max"})
+_PQX_ALLOCATOR_CENSUS = frozenset({"scope", "allocated_by_rank", "reserved_by_rank", "max_reserved_delta_bytes"})
 _PQX_UPPER_CONTROL_ARM = _PQX_ARM | frozenset({"uniform_format", "assignment"})
 _PQX_CONTROL_ARM = _PQX_UPPER_CONTROL_ARM | frozenset({"next_rung_format", "next_rung_payload_bytes"})
 _PQX_BLOCK = frozenset({"lane", "byte_population", "runtime", "fit_draw_sha256", "eval_draw_sha256", "draws_disjoint",
-                        "gate_scope", "route_census", "unit_shapes", "allowed_formats", "selected", "control"})
+                        "gate_scope", "route_census", "allocator_census", "unit_shapes", "allowed_formats", "selected", "control"})
 _PQX_BLOCK_OPTIONAL = frozenset({"fixed_payload_bytes", "upper_control"})
 DECODE_METRICS = ("itl_p50_ms", "itl_p95_ms", "decode_tok_s", "decode_tok_per_j")
 WHOLE_MODEL_COUNTS = ("total_unique_params", "total_disk_bytes", "total_resident_bytes")
@@ -447,7 +448,8 @@ def _validate_pqx_against_schedule(
 
 
 def _validate_pqx_block(value, receipt) -> dict:
-    """PQX standing: pinned runtime, exact residency, native routes, disjoint draws and a fitted matched-byte control.
+    """PQX standing: pinned runtime, exact residency, allocator reserved-delta census, native routes, disjoint draws and
+    a fitted matched-byte control.
 
     Both arms must be fitted and reloaded; payload bytes for the selected arm, uniform control, and immediate next
     eligible uniform rung are authenticated against the pinned PQX schedule (reusing ``pact_v2_binder`` runtime-aware
@@ -456,7 +458,7 @@ def _validate_pqx_block(value, receipt) -> dict:
     slack exceeds 0.1%; on the same disjoint evaluation draw the selected arm must not regress next-token NLL, PPL,
     teacher KL or the R9 ``kl_max`` over per-sequence window means against the lower uniform control. A control
     acknowledgment is not accepted."""
-    from .pqx_runtime import GATE_SCOPE, PIN
+    from .pqx_runtime import ALLOCATOR_CENSUS_SCOPE, GATE_SCOPE, PIN, require_reserved_delta
 
     raw_block = _check.mapping(value, where="pqx")
     block = dict(_check.exact_mapping(raw_block, keys=_PQX_BLOCK | (raw_block.keys() & _PQX_BLOCK_OPTIONAL), where="pqx"))
@@ -477,6 +479,22 @@ def _validate_pqx_block(value, receipt) -> dict:
                        f"{codec} has a fallback route")
     _check.require(receipt["live_resident_bytes"] == receipt["solver_resident_by_rank"],
                    "PQX standing requires exact per-rank resident equality")
+    alloc = dict(_check.exact_mapping(block["allocator_census"], keys=_PQX_ALLOCATOR_CENSUS, where="pqx.allocator_census"))
+    _check.require(alloc["scope"] == ALLOCATOR_CENSUS_SCOPE,
+                   "pqx allocator_census scope must match same-process post-load accounting")
+    alloc["allocated_by_rank"] = _validation_rank_bytes(alloc["allocated_by_rank"], "pqx.allocator_census.allocated_by_rank")
+    alloc["reserved_by_rank"] = _validation_rank_bytes(alloc["reserved_by_rank"], "pqx.allocator_census.reserved_by_rank")
+    alloc["max_reserved_delta_bytes"] = _receipt_count(alloc["max_reserved_delta_bytes"],
+                                                       "pqx.allocator_census.max_reserved_delta_bytes")
+    live = receipt["live_resident_bytes"]
+    _check.require(len(alloc["allocated_by_rank"]) == len(live) and len(alloc["reserved_by_rank"]) == len(live),
+                   "pqx allocator_census has a different rank count")
+    for rank, (lv, al, rs) in enumerate(zip(live, alloc["allocated_by_rank"], alloc["reserved_by_rank"])):
+        try:
+            require_reserved_delta(rs, al, max_reserved_delta_bytes=alloc["max_reserved_delta_bytes"], resident_bytes=lv)
+        except ValueError as exc:
+            _check.fail(f"rank {rank} {exc}")
+    block["allocator_census"] = alloc
     unit_shapes = _pqx_unit_shapes(block["unit_shapes"])
     allowed_formats = _pqx_allowed_formats(block["allowed_formats"])
     fixed_payload_bytes = _receipt_count(block.get("fixed_payload_bytes", 0), "pqx.fixed_payload_bytes", minimum=0)
@@ -633,7 +651,7 @@ def _validate_uniform_control(value, receipt: PactV2ServedValidation, assignment
 
 def _validated_config(
     proposal: bytes, receipt: PactV2ServedValidation, receipt_raw: bytes, tolerance: int, export: dict,
-    *, schedule_raw: bytes | None = None,
+    *, schedule_raw: bytes | None = None, max_reserved_delta_bytes: int | None = None,
 ) -> tuple[dict, PactV2ServedValidation]:
     _check.require(bytes_sha256hex(proposal) == receipt.proposal_config_sha256, "proposal_config_sha256 mismatch")
     payload = _check.mapping(_validation_json(proposal), where="proposal config")
@@ -663,6 +681,19 @@ def _validated_config(
     verified_receipt = receipt
     inputs_block = {"proposal_json": proposal.decode("utf-8"), "receipt_json": receipt_raw.decode("utf-8"),
                     "max_resident_delta_bytes": tolerance}
+    if max_reserved_delta_bytes is not None:
+        _receipt_count(max_reserved_delta_bytes, "max_reserved_delta_bytes")
+        inputs_block["max_reserved_delta_bytes"] = max_reserved_delta_bytes
+        _check.require(receipt.pqx is not None, "max_reserved_delta_bytes requires a PQX receipt with allocator_census")
+        alloc = receipt.pqx["allocator_census"]
+        _check.require(alloc["max_reserved_delta_bytes"] <= max_reserved_delta_bytes,
+                       f"receipt max_reserved_delta_bytes {alloc['max_reserved_delta_bytes']} B exceeds ceiling {max_reserved_delta_bytes} B")
+        from .pqx_runtime import require_reserved_delta
+        for rank, (lv, al, rs) in enumerate(zip(receipt.live_resident_bytes, alloc["allocated_by_rank"], alloc["reserved_by_rank"])):
+            try:
+                require_reserved_delta(rs, al, max_reserved_delta_bytes=max_reserved_delta_bytes, resident_bytes=lv)
+            except ValueError as exc:
+                _check.fail(f"rank {rank} {exc}")
     if receipt.pqx is not None:
         _check.require(tolerance == 0, "PQX standing admits no resident byte tolerance")
         _check.require(schedule_raw is not None, "PQX standing requires a pinned schedule and schedule_sha256")
@@ -761,6 +792,7 @@ def admit_served_pact_v2_proposal(
     proposal_config_sha256: str, served_validation_receipt_sha256: str, frontier: str | Path,
     frontier_sha256: str, expected_teacher_sha256: str, expected_runtime_contract_sha256: str,
     expected_exported_wire_sha256: str, max_resident_delta_bytes: int = 0,
+    max_reserved_delta_bytes: int | None = None,
     tessera_hessian: Mapping | None = None, tessera_serving_scope: Mapping | None = None,
     schedule: str | Path | None = None, schedule_sha256: str | None = None,
 ) -> Path:
@@ -781,7 +813,7 @@ def admit_served_pact_v2_proposal(
         ("tessera_hessian", tessera_hessian), ("tessera_serving_scope", tessera_serving_scope),
     ) if value is not None}
     validated, _ = _validated_config(proposal, receipt, receipt_raw, max_resident_delta_bytes, export,
-                                     schedule_raw=schedule_raw)
+                                     schedule_raw=schedule_raw, max_reserved_delta_bytes=max_reserved_delta_bytes)
     _check_frontier(frontier, frontier_sha256, receipt, schedule_sha256=schedule_sha256)
     output = Path(output).absolute()
     _check.require(publish_new_bytes(output, DIRECT_ASCII_STRICT.encoded(validated), nofollow=True),
@@ -805,7 +837,8 @@ def validated_pact_v2_receipt(payload) -> PactV2ServedValidation | None:
     receipt_raw = receipt_text.encode("utf-8")
     receipt = PactV2ServedValidation.parse(receipt_raw)
     inputs = _check.exact_mapping(raw_inputs, where=_INPUTS_KEY,
-                                  keys=_PQX_INPUT_KEYS if receipt.pqx is not None else _TESSERA_INPUT_KEYS)
+                                  keys=_TESSERA_INPUT_KEYS if receipt.pqx is None else _PQX_INPUT_KEYS
+                                  | (raw_inputs.keys() & {"max_reserved_delta_bytes"}))
     proposal = inputs["proposal_json"]
     _check.require(type(proposal) is str, "admission inputs must contain JSON text")
     schedule_raw: bytes | None = None
@@ -815,7 +848,7 @@ def validated_pact_v2_receipt(payload) -> PactV2ServedValidation | None:
         schedule_raw = schedule_text.encode("utf-8")
     expected, verified_receipt = _validated_config(
         proposal.encode("utf-8"), receipt, receipt_raw, inputs["max_resident_delta_bytes"], export,
-        schedule_raw=schedule_raw,
+        schedule_raw=schedule_raw, max_reserved_delta_bytes=inputs.get("max_reserved_delta_bytes"),
     )
     expected_meta = expected[LAYER_CONFIG_META_KEY]
     if has_control:
@@ -850,6 +883,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--schedule-sha256", help="SHA-256 of the pinned PQX schedule JSON.")
     parser.add_argument("--max-resident-delta-bytes", type=int, default=0,
                         help="Set the permitted byte difference per rank. A nonzero difference requires a resident cap.")
+    parser.add_argument("--max-reserved-delta-bytes", type=int, default=None,
+                        help="Optional per-rank allocator reserved-minus-allocated ceiling enforced on PQX receipts.")
     for field in sorted(_EXPORT_METADATA_KEYS):
         parser.add_argument(f"--{field.replace('_', '-')}", type=Path, help="Read a JSON object pinned by the receipt.")
     options = vars(parser.parse_args(argv))

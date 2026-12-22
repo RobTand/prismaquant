@@ -435,14 +435,10 @@ def pqx_moe_cohort_overhead(assignment, units, roles, gated, degree, *, runtime=
                 marginal[r] += 128
 
     if include_layer_fixed:
-        slab_slack = 0
-        if runtime == PQX_RUNTIME:
-            from . import pqx_runtime
-            slab_slack = pqx_runtime.contract().SLAB_ALIGNMENT
         for (layer, r), counts in layer_buckets.items():
             global_e = len(all_experts_by_layer[layer])
             if counts["A"] > 0:
-                fixed[r] += 8 * global_e + slab_slack
+                fixed[r] += 8 * global_e
             if counts["B"] > 0:
                 fixed[r] += 4 * global_e
     return tuple(marginal), tuple(fixed), dict(layer_buckets)
@@ -545,9 +541,9 @@ def utq1_moe_plan_tables(units, roles, gated, degree, runtime=None):
     """``first_use`` identities of each routed layer: the ``Utq1MoePlan`` device tables on each owning rank.
 
     They are charged once, and only when an option of that layer selects an UTQ1 expert. Their kind is not
-    ``family``, so no checkpoint price depends on them. On the pinned vllm-pqx runtime the tables come from its
-    contract, plus one slab's base slack; a layer whose largest possible expert slots exceed one shared slab would
-    need whole-layer pricing and is refused."""
+    ``family``, so no checkpoint price depends on them. On the pinned vllm-pqx runtime each MoE layer owns one exact
+    contiguous slab sized to the sum of 256 B aligned plane slots (0 B base slack, no shared-slab cap), so layers of
+    any size price cleanly with no multi-slab refusal."""
     experts = defaultdict(dict)
     for name, (layer, expert, _) in roles.items():
         owners = exl3_spec.exl3_owner_ranks(units[name], degree, name, require=_exl3_require) or tuple(range(degree))
@@ -557,13 +553,8 @@ def utq1_moe_plan_tables(units, roles, gated, degree, runtime=None):
         local = [sum(r in ranks for ranks in owners.values()) for r in range(degree)]
         if runtime == PQX_RUNTIME:
             from . import pqx_runtime
-            rc = pqx_runtime.contract()
-            names = [n for n, role in roles.items() if role[0] == layer]
-            largest = sum(rc.aligned_slab_slot(units[n]["in_features"] * units[n]["out_features"]) + rc.aligned_slab_slot(
-                2 * units[n]["in_features"]) + rc.aligned_slab_slot(2 * units[n]["out_features"]) for n in names)
-            coverage.require(largest <= rc.SHARED_SLAB_BYTES,
-                             f"{layer}: UTQ1 expert slots can exceed one shared slab; price the layer as one block")
-            price = lambda n: pqx_runtime.moe_table_bytes(n, roles_n, len(owners)) + (rc.SLAB_ALIGNMENT if n else 0)
+            pqx_runtime.contract()
+            price = lambda n: pqx_runtime.moe_table_bytes(n, roles_n, len(owners))
         else:
             price = lambda n: utq_spec.moe_plan_table_bytes(n, roles_n, len(owners))
         tables[layer] = {("table", r, f"utq1_moe_plan:{layer}"): (0, tuple(price(n) if q == r else 0 for q in range(degree)))
@@ -1078,15 +1069,11 @@ def _bind_exl3(schedule, caps, workload):
     mixed_tables_a = {}
     mixed_tables_b = {}
     if mixed_native_layers:
-        slab_slack = 0
-        if runtime == PQX_RUNTIME:
-            from . import pqx_runtime
-            slab_slack = pqx_runtime.contract().SLAB_ALIGNMENT
         for layer in mixed_native_layers:
             ge = len(layer_global_e[layer])
             mixed_tables_a[layer] = {
                 ("table", r, f"utq1_moe_plan:{layer}"): (
-                    0, tuple((8 * ge + slab_slack) if q == r else 0 for q in range(degree))
+                    0, tuple(8 * ge if q == r else 0 for q in range(degree))
                 )
                 for r in sorted(layer_ranks[layer])
             }

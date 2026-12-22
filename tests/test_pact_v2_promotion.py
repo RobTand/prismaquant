@@ -794,8 +794,9 @@ def _pqx_block_for(
     route_census=None,
     **changes,
 ):
-    from prismaquant.pqx_runtime import PIN as RUNTIME
+    from prismaquant.pqx_runtime import ALLOCATOR_CENSUS_SCOPE, PIN as RUNTIME
 
+    live = list(receipt["live_resident_bytes"])
     shapes = {k: list(v) for k, v in (unit_shapes or PQX_UNIT_SHAPES).items()}
     menu = list(allowed_formats or PQX_ALLOWED_FORMATS)
     control_assignment = {layer: control_format for layer in shapes}
@@ -811,6 +812,8 @@ def _pqx_block_for(
                  fit_draw_sha256="7" * 64, eval_draw_sha256="8" * 64, draws_disjoint=True,
                  gate_scope="bind_time_static_route_census",
                  route_census=route_census or {"utq1": dict(native=3, fallback=0, plain=1)},
+                 allocator_census=dict(scope=ALLOCATOR_CENSUS_SCOPE, allocated_by_rank=live,
+                                       reserved_by_rank=[n + 1024 for n in live], max_reserved_delta_bytes=2 * 1024 * 1024),
                  unit_shapes=shapes, allowed_formats=menu, selected=selected_arm, control=control_arm)
     if fixed_payload_bytes is not None:
         block["fixed_payload_bytes"] = fixed_payload_bytes
@@ -1033,6 +1036,11 @@ def test_pqx_receipt_publishes_only_the_selected_arm(tmp_path, pqx_served, chang
     ({"runtime.commit": "0" * 40}, "differs from the pin"), ({"runtime.wheel_sha256": None}, "wheel digest"),
     ({"route_census": {"utq1": dict(native=3, fallback=1, plain=0)}}, "fallback route"),
     ({"gate_scope": "eager_counters"}, "route census"), ({"byte_population": promotion.PACT_V2_PAYLOAD_BPP_SCOPE}, "population"),
+    ({"allocator_census.scope": "separate_process"}, "allocator_census scope"),
+    ({"allocator_census.allocated_by_rank": [120]}, "different rank count"),
+    ({"allocator_census.allocated_by_rank": [119, 80]}, "below live resident_bytes"),
+    ({"allocator_census.reserved_by_rank": [120, 79]}, "invalid reserved/allocated"),
+    ({"allocator_census.reserved_by_rank": [120 + 2 * 1024 * 1024 + 1, 80]}, "reserved delta"),
     ({"control.assignment_sha256": None}, "assignment_sha256"),
 ])
 def test_pqx_standing_refuses_every_missing_or_losing_proof(tmp_path, pqx_served, change, error):
@@ -1041,6 +1049,35 @@ def test_pqx_standing_refuses_every_missing_or_losing_proof(tmp_path, pqx_served
     with pytest.raises(ValueError, match=error):
         promotion.admit_served_pact_v2_proposal(**args)
     assert not args["output"].exists()
+
+
+def test_pqx_promotion_enforces_allocator_census_presence_and_caller_ceiling(tmp_path, pqx_served):
+    proposal, receipt, frontier, schedule = pqx_served
+    # Missing allocator_census must fail closed at promotion.
+    missing = _pqx(receipt)
+    missing["pqx"] = {k: v for k, v in missing["pqx"].items() if k != "allocator_census"}
+    (tmp_path / "missing").mkdir()
+    with pytest.raises(ValueError, match="pqx"):
+        promotion.admit_served_pact_v2_proposal(**_write_inputs(tmp_path / "missing", proposal, missing, frontier, schedule=schedule))
+
+    # Caller max_reserved_delta_bytes ceiling enforces tighter bound than receipt ceiling and survives replay.
+    (tmp_path / "tight_fail").mkdir()
+    with pytest.raises(ValueError, match="exceeds ceiling"):
+        promotion.admit_served_pact_v2_proposal(
+            **_write_inputs(tmp_path / "tight_fail", proposal, _pqx(receipt), frontier, schedule=schedule),
+            max_reserved_delta_bytes=1024,
+        )
+    (tmp_path / "tight_pass").mkdir()
+    tight_rec = _pqx(receipt, **{"allocator_census.max_reserved_delta_bytes": 4096})
+    args = _write_inputs(tmp_path / "tight_pass", proposal, tight_rec, frontier, schedule=schedule)
+    out = promotion.admit_served_pact_v2_proposal(**args, max_reserved_delta_bytes=4096)
+    replayed = promotion.validated_pact_v2_receipt(json.loads(out.read_bytes()))
+    assert replayed is not None and replayed.pqx["allocator_census"]["max_reserved_delta_bytes"] == 4096
+    # Replay catches tampering with pinned max_reserved_delta_bytes ceiling.
+    tampered = json.loads(out.read_bytes())
+    tampered[META][promotion._INPUTS_KEY]["max_reserved_delta_bytes"] = 512
+    with pytest.raises(ValueError, match="exceeds ceiling"):
+        promotion.validated_pact_v2_receipt(tampered)
 
 
 def test_pqx_standing_requires_exact_residency_and_native_utq1_routes(tmp_path, pqx_served):

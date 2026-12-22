@@ -141,38 +141,57 @@ def _experts(layer, count, k, n):
 def test_moe_tables_use_the_contract_with_zero_bytes_on_an_empty_rank():
     units, roles = _experts("L0", 2, 64, 32)
     tables = utq1_moe_plan_tables(units, roles, True, 2, PQX_RUNTIME)
-    assert dict(tables["L0"]) == {("table", 0, "utq1_moe_plan:L0"): (0, (rc.utq1_moe_table_bytes(2, 3, 2) + 256, 0))}
+    assert dict(tables["L0"]) == {("table", 0, "utq1_moe_plan:L0"): (0, (rc.utq1_moe_table_bytes(2, 3, 2), 0))}
     assert rc.utq1_moe_table_bytes(0, 3, 2) == 0 and pqx_runtime.moe_table_bytes(0, 3, 2) == 0
     expert = "L0.experts.0.down_proj"  # down: K = 32, N = 64
     _, resident = validate_pqx_assignment({expert: "UTQ1_KA4_M0000"}, units, roles, True, 2, **PQX)
     planes = (32 * 64 * 8 // 16, 2 * 32, 2 * 64)
     assert resident == (sum(map(rc.aligned_slab_slot, planes)), 0)
-    assert rc.utq1_moe_slab_bytes(planes) == resident[0] + 256  # one slab: slots plus its base slack
+    assert rc.utq1_moe_slab_bytes(planes) == resident[0]  # one exact slab: 0 B base slack
 
 
 def test_a_hybrid_moe_layer_prices_exactly_the_runtime_slab_inventory():
     """R2 #8: UTQ1 K4 gate/up beside strict mul1 K3 down, two gated experts, K = N = 128, one rank. The runtime puts
-    every routed plane in the slab and drops both marker kinds, so no routed legacy plane carries a linear marker or
-    rescale buffer: 48,696 B, as the pinned runtime's own slab and table formulas count it."""
+    every routed plane in one exact slab (0 B base slack) and drops both marker kinds, so no routed legacy plane carries
+    a linear marker or rescale buffer: 48,440 B, as the pinned runtime's own slab and table formulas count it."""
     units, roles = _experts("L0", 2, 128, 128)
     assignment = {n: "EXL3_K3" if n.endswith("down_proj") else "UTQ1_KA4_M0000" for n in units}
     _, resident = validate_pqx_assignment(assignment, units, roles, True, 1, **PQX)
     (_, (tables,)), = dict(utq1_moe_plan_tables(units, roles, True, 1, PQX_RUNTIME)["L0"]).values()
     planes = [b for n in sorted(units) for b in ((6144, 256, 256) if n.endswith("down_proj") else (8192, 256, 256))]
     runtime = rc.utq1_moe_slab_bytes(planes) + rc.utq1_moe_table_bytes(2, 3, 2)
-    assert runtime == 48696 and resident[0] + tables == runtime  # 0 B against the runtime inventory
+    assert runtime == 48440 and resident[0] + tables == runtime  # 0 B against the runtime inventory
     linear = {"L0.dense.down_proj": _dense(128, 128)}
     _, alone = validate_pqx_assignment({"L0.dense.down_proj": "EXL3_K3"}, linear, {}, True, 1, **PQX)
     assert alone[0] == 6144 + 256 + 256 + 4  # A linear legacy leaf keeps its live 4 B marker.
 
 
-def test_a_layer_that_can_exceed_one_shared_slab_is_refused():
-    units, roles = _experts("L1", 8, 4096, 2048)
-    with pytest.raises(ValueError, match="exceed one shared slab"):
-        utq1_moe_plan_tables(units, roles, True, 1, PQX_RUNTIME)
+def test_large_moe_layers_exceeding_128mib_price_exactly_with_one_slab():
+    """One exact slab per MoE layer unblocks >128 MiB layers (Qwen4-35B ~403 MiB, DSV4.1-763B ~6.3 GiB) at 0 B delta."""
+    # Qwen4-35B routed layer: E=256, H=2048, I=512
+    units, roles = _experts("L_qwen4", 256, 2048, 512)
+    tables = utq1_moe_plan_tables(units, roles, True, 1, PQX_RUNTIME)
+    (_, (tbl_bytes,)), = dict(tables["L_qwen4"]).values()
+    assert tbl_bytes == rc.utq1_moe_table_bytes(256, 3, 256)
+    assignment = {n: "UTQ1_KA4_M0000" for n in units}
+    _, resident = validate_pqx_assignment(assignment, units, roles, True, 1, **PQX)
+    planes = [b for n in sorted(units) for b in (2048 * 512 * 8 // 16, 2 * units[n]["in_features"], 2 * units[n]["out_features"])]
+    assert rc.utq1_moe_slab_bytes(planes) > 128 * 1024 * 1024
+    assert resident[0] + tbl_bytes == rc.utq1_moe_slab_bytes(planes) + tbl_bytes
+
+    # DSV4.1-763B routed layer: E=384, H=5120, I=2304 (~6.3 GiB/layer)
+    d_units, d_roles = _experts("L_dsv41", 384, 5120, 2304)
+    d_tables = utq1_moe_plan_tables(d_units, d_roles, True, 1, PQX_RUNTIME)
+    (_, (d_tbl_bytes,)), = dict(d_tables["L_dsv41"]).values()
+    assert d_tbl_bytes == rc.utq1_moe_table_bytes(384, 3, 384)
+    d_assignment = {n: "UTQ1_KA4_M0000" for n in d_units}
+    _, d_resident = validate_pqx_assignment(d_assignment, d_units, d_roles, True, 1, **PQX)
+    d_planes = [b for n in sorted(d_units) for b in (5120 * 2304 * 8 // 16, 2 * d_units[n]["in_features"], 2 * d_units[n]["out_features"])]
+    assert rc.utq1_moe_slab_bytes(d_planes) > 6 * 1024 * 1024 * 1024
+    assert d_resident[0] + d_tbl_bytes == rc.utq1_moe_slab_bytes(d_planes) + d_tbl_bytes
 
 
-def test_live_census_gate_is_exact_and_requires_native_utq1_routes():
+def test_live_census_gate_is_exact_and_checks_reserved_delta():
     root = torch.nn.Module()
     root.layer = torch.nn.Module()
     root.layer.register_buffer("trellis", torch.zeros(64, dtype=torch.int16))
@@ -182,7 +201,17 @@ def test_live_census_gate_is_exact_and_requires_native_utq1_routes():
     root.layer._pqx_routes = (("utq1", "native"),)
     resident, routes = pqx_runtime.census(root)
     assert resident == 128 + 32 and routes == {"utq1": {"native": 1, "fallback": 0, "plain": 0}}
-    pqx_runtime.require_census(resident, routes, 160, utq_selected=True)
+    pqx_runtime.require_census(resident, routes, 160, utq_selected=True,
+                               reserved_bytes=2 * 1024 * 1024, allocated_bytes=160,
+                               max_reserved_delta_bytes=2 * 1024 * 1024)
+    with pytest.raises(ValueError, match="reserved delta"):
+        pqx_runtime.require_census(resident, routes, 160, utq_selected=True,
+                                   reserved_bytes=4 * 1024 * 1024, allocated_bytes=160,
+                                   max_reserved_delta_bytes=2 * 1024 * 1024)
+    with pytest.raises(ValueError, match="below live resident_bytes"):
+        pqx_runtime.require_census(resident, routes, 160, utq_selected=True,
+                                   reserved_bytes=2 * 1024 * 1024, allocated_bytes=128,
+                                   max_reserved_delta_bytes=2 * 1024 * 1024)
     with pytest.raises(ValueError, match="resident delta 1 B"):
         pqx_runtime.require_census(resident + 1, routes, 160, utq_selected=True)
     with pytest.raises(ValueError, match="fallback"):

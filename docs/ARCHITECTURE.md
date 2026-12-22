@@ -35864,10 +35864,12 @@ bytes from the pinned `vllm-pqx` runtime contract (`prismaquant/pqx_runtime.py:1
 commit and contract digest pinned), including the legacy rescale buffers and
 markers of linear modules and the UTQ1 MoE tables. A routed expert of a layer
 with an UTQ1 expert holds every plane, legacy planes included, in 256 B slab
-slots; a routed expert has no marker and no rescale buffer. A multi-slab MoE
-layer is refused, not priced.
-`census` and `require_census` read live resident bytes through the runtime ops,
-tested on synthetic modules only. A spec `fused_groups` entry makes a stacked
+slots inside one exact slab per MoE layer (0 B base slack, no 128 MiB chunk
+cap); a routed expert has no marker and no rescale buffer.
+`census`, `device_memory_census`, `require_reserved_delta`, and `require_census`
+read live resident bytes through the runtime ops and enforce CUDA/HIP allocator
+`reserved_bytes - allocated_bytes` fragmentation ceilings in the same accounting
+scope (`allocated_bytes >= live_resident_bytes`). A spec `fused_groups` entry makes a stacked
 group one E-tuple block in its declared order
 (`prismaquant/pact_campaign_mixed.py:1`). Only a codec set that the runtime
 admits as a stacked launch enters the block, and its `psi_ms` binds the site,
@@ -35912,8 +35914,11 @@ independently pinned EXL3/PQX schedule (`schedule` + `schedule_sha256`, bound
 by `frontier.schedule_sha256`, proposal `schedule_sha256`, and `scope_digest`,
 and embedded as `schedule_json` in `pact_v2_served_validation_inputs` for
 replay): the pinned runtime and wheel digest, disjoint draws, the bind-time
-route census with no fallback, exact resident bytes, both arms fitted and
-reloaded, leaf geometry (with explicit `bias_dtype` in `FP16`/`BF16`/`FP32`
+route census with no fallback, exact resident bytes, a same-process post-load
+`allocator_census` (`allocated_by_rank >= live_resident_bytes` and
+`reserved_by_rank - allocated_by_rank <= max_reserved_delta_bytes`, further
+bounded by an optional `--max-reserved-delta-bytes` ceiling), both arms fitted
+and reloaded, leaf geometry (with explicit `bias_dtype` in `FP16`/`BF16`/`FP32`
 whenever `has_bias` is true, requiring `runtime="vllm-pqx"`), fixed payload
 bytes, and offered format menu (`unit_shapes`, `fixed_payload_bytes`,
 `allowed_formats`) cross-checked against the pinned schedule via

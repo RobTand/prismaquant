@@ -12,6 +12,7 @@ PIN = dict(package="vllm_pqx", commit="f835852fb4fa6ecd082535713f835aaba8fbefa2"
            schema="vllm_pqx.utq1_runtime_contract.v1",
            contract_sha256="d4770f53063f63ba2a383410a720f54018eed8dd338bad9949a70a71eaab829d")
 GATE_SCOPE, ROUTE_CENSUS_API = "bind_time_static_route_census", "vllm_pqx.ops.utq1_route_census"
+ALLOCATOR_CENSUS_SCOPE = "same_process_post_load_allocator_census"
 
 
 def _check_contract(ok, where):
@@ -67,7 +68,7 @@ def native_fp_moe_table_bytes(local_bucket_b_experts, global_experts):
 
 
 def moe_slab_bytes(plane_sizes):
-    """Full slab backing of ordered plane lengths: 256 B slots, 256 B base slack per slab, the shared cap."""
+    """Exact single-slab backing of ordered plane lengths: 256 B slots, 0 B base slack, no chunk cap."""
     return contract().utq1_moe_slab_bytes(plane_sizes)
 
 
@@ -87,10 +88,40 @@ def census(root):
     return sum(t.untyped_storage().nbytes() for t in tensors), ops.utq1_route_census(root)
 
 
-def require_census(resident, routes, expected_resident, *, utq_selected):
-    """The 0 B gate: exact resident equality, native UTQ1 routes for an UTQ1 assignment and no fallback route."""
+def device_memory_census(device=None):
+    """``(allocated_bytes, reserved_bytes)`` on the active CUDA/HIP allocator for ``device``."""
+    import torch
+
+    return int(torch.cuda.memory_allocated(device)), int(torch.cuda.memory_reserved(device))
+
+
+def require_reserved_delta(reserved_bytes, allocated_bytes, *, max_reserved_delta_bytes, resident_bytes=None):
+    """Bound allocator fragmentation: ``0 <= reserved_bytes - allocated_bytes <= max_reserved_delta_bytes``.
+    When ``resident_bytes`` is supplied, also require ``allocated_bytes >= resident_bytes`` in the same accounting scope."""
+    _check_contract(
+        type(reserved_bytes) is int and type(allocated_bytes) is int and type(max_reserved_delta_bytes) is int
+        and allocated_bytes >= 0 and reserved_bytes >= allocated_bytes and max_reserved_delta_bytes >= 0,
+        "invalid reserved/allocated memory census bounds",
+    )
+    if resident_bytes is not None:
+        _check_contract(type(resident_bytes) is int and resident_bytes >= 0 and allocated_bytes >= resident_bytes,
+                        f"allocated_bytes {allocated_bytes} B is below live resident_bytes {resident_bytes} B")
+    delta = reserved_bytes - allocated_bytes
+    _check_contract(delta <= max_reserved_delta_bytes,
+                    f"reserved delta {delta} B exceeds max {max_reserved_delta_bytes} B")
+
+
+def require_census(resident, routes, expected_resident, *, utq_selected,
+                   reserved_bytes=None, allocated_bytes=None, max_reserved_delta_bytes=None):
+    """The 0 B gate: exact resident equality, native UTQ1 routes for an UTQ1 assignment, no fallback route,
+    and an optional allocator ``reserved_bytes - allocated_bytes`` fragmentation ceiling."""
     _check_contract(resident == expected_resident, f"resident delta {resident - expected_resident} B")
     fallback = sum(counts.get("fallback", 0) for counts in routes.values())
     native = routes.get("utq1", {}).get("native", 0)
     _check_contract(fallback == 0, f"{fallback} fallback routes")
     _check_contract(not utq_selected or native >= 1, "an UTQ1 assignment has no native UTQ1 route")
+    if max_reserved_delta_bytes is not None:
+        _check_contract(reserved_bytes is not None and allocated_bytes is not None,
+                        "reserved_bytes and allocated_bytes are required when max_reserved_delta_bytes is set")
+        require_reserved_delta(reserved_bytes, allocated_bytes, max_reserved_delta_bytes=max_reserved_delta_bytes,
+                               resident_bytes=resident)
