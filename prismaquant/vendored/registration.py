@@ -13,6 +13,17 @@ _VENDOR_DIR = Path(__file__).parent
 
 
 _QWEN3_REGISTERED = False
+_VERIFIED: dict[str, tuple[type, Path]] = {}
+
+
+def registered_vendored_roots() -> frozenset[Path]:
+    """Return only the packages whose verified auto mapping still resolves."""
+    roots = {root for _, root in _VERIFIED.values()}
+    for name, (cls, root) in _VERIFIED.items():
+        if name in OVERRIDE_ERRORS or _resolve_auto_causal_lm(name) is not cls:
+            roots.discard(root)
+    return frozenset(roots)
+
 
 #: model_type -> failure message, for any override whose verification failed.
 #: Both current callers of the register functions (`prismaquant/__init__.py` and
@@ -185,6 +196,7 @@ def register_qwen3() -> None:
     from .transformers_qwen3.modeling_qwen3 import Qwen3ForCausalLM
 
     _force_auto_causal_lm_override("qwen3", Qwen3Config, Qwen3ForCausalLM)
+    _VERIFIED["qwen3"] = Qwen3ForCausalLM, (_VENDOR_DIR / "transformers_qwen3").resolve()
     _QWEN3_REGISTERED = True
 
 
@@ -290,3 +302,31 @@ def register_deepseek_v4() -> None:
     # model construction in the probe path.
     from .dsv4_probe_experts import enable_per_expert_experts
     enable_per_expert_experts()
+    _VERIFIED["deepseek_v4"] = DeepseekV4ForCausalLM, vendored_dir.resolve()
+
+
+def register_deepseek_v41() -> None:
+    """Verify the checkpoint wrapper and the staged text model independently."""
+    try:
+        from transformers import AutoConfig
+
+        root = (_VENDOR_DIR / "transformers_deepseek_v41").resolve()
+        package = importlib.import_module(f".{root.name}.modeling_deepseek_v41", __package__)
+        for cls in (package.DeepseekV41ForCausalLM, package.DeepseekV41TextForCausalLM):
+            config = cls.config_class
+            name = config.model_type
+            if (name not in OVERRIDE_ERRORS and _VERIFIED.get(name) == (cls, root)
+                    and _resolve_auto_causal_lm(name) is cls):
+                continue
+            if Path(sys.modules[cls.__module__].__file__).resolve().parent != root:
+                _fatal(name, f"expected {cls.__name__} from {root}")
+            AutoConfig.register(name, config, exist_ok=True)
+            _force_auto_causal_lm_override(name, config, cls)
+            _VERIFIED[name] = cls, root
+    except Exception as error:
+        detail = str(error) or type(error).__name__
+        OVERRIDE_ERRORS.update(dict.fromkeys(("deepseek_v41", "deepseek_v41_text"), detail))
+        raise
+
+
+PROFILE_REGISTRATIONS = {"deepseek_v41": register_deepseek_v41}
