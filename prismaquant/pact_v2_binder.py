@@ -218,7 +218,6 @@ pqx_schedule_policy = partial(_pqx_sched.pqx_schedule_policy, check=coverage)
 pqx_cohorts = partial(_pqx_sched.pqx_cohorts, check=coverage)
 _leaf_price = partial(_pqx_sched._leaf_price, check=coverage)
 _vllm_pqx_layout = partial(_pqx_sched._vllm_pqx_layout, check=coverage)
-_legacy_rescale = _pqx_sched._legacy_rescale
 _check_native_tp_alignment = partial(_pqx_sched._check_native_tp_alignment, check=coverage)
 pqx_moe_cohort_overhead = partial(_pqx_sched.pqx_moe_cohort_overhead, check=coverage)
 validate_pqx_assignment = partial(_pqx_sched.validate_pqx_assignment, check=coverage)

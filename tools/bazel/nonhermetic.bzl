@@ -32,6 +32,10 @@ NONHERMETIC = {
         tags = ["hosted-arm64"],
         reason = "Cotangent scratch requires local disk; arm64 executors use tmpfs with 0 free bytes, so hosted arm64 runs this file.",
     ),
+    "//tests:test_campaign_tier_store": struct(
+        tags = ["hosted-arm64"],
+        reason = "ExactCotangentScratch via hardware_tiers.planes requires local disk (prismaquant/perturbed_x_cache.py); arm64 executors use tmpfs with 0 free bytes, so hosted arm64 runs this file.",
+    ),
     "//tests:test_canonical_consumer_join": struct(
         tags = ["requires-network"],
         reason = "it fetches Tessera's rung_allowability.py from GitHub at a declared commit (cannot fetch declared dependency); hosted shards have a network.",
@@ -140,6 +144,10 @@ NONHERMETIC = {
         tags = ["runner"],
         reason = "The live per-PR graph check reads base/head source snapshots from Git history; remote runfiles have no .git.",
     ),
+    "//tests:test_hardware_tiers": struct(
+        tags = ["hosted-arm64"],
+        reason = "hardware_tiers local-disk and free-space checks (prismaquant/hardware_tiers.py, ExactCotangentScratch) refuse arm64 executors whose tmpfs execroot reports 0 free bytes, so hosted arm64 runs this file.",
+    ),
     "//tests:test_indomain_split_capture": struct(
         tags = ["gpu"],
         reason = "1 of its test functions (1 nodes) skip on CPU for CUDA, Triton or vLLM (notes/inventory control run); the rest run on CPU.",
@@ -171,6 +179,14 @@ NONHERMETIC = {
     "//tests:test_layer_major_boundary_capture": struct(
         tags = ["gpu"],
         reason = "1 of its test functions (1 nodes) skip on CPU for CUDA, Triton or vLLM (notes/inventory control run); the rest run on CPU.",
+    ),
+    "//tests:test_layer_major_invariants": struct(
+        tags = ["hosted-arm64"],
+        reason = "Cotangent scratch requires local disk (prismaquant/perturbed_x_cache.py); arm64 executors use tmpfs with 0 free bytes, so hosted arm64 runs this file.",
+    ),
+    "//tests:test_layer_major_stage1": struct(
+        tags = ["hosted-arm64"],
+        reason = "Cotangent scratch requires local disk (prismaquant/perturbed_x_cache.py); arm64 executors use tmpfs with 0 free bytes, so hosted arm64 runs this file.",
     ),
     "//tests:test_memory_management": struct(
         tags = ["gpu"],
@@ -239,6 +255,22 @@ NONHERMETIC = {
     "//tests:test_packed_grouped_qdq_audit": struct(
         tags = ["gpu"],
         reason = "1 of its test functions (2 nodes) skip on CPU for CUDA, Triton or vLLM (notes/inventory control run); the rest run on CPU.",
+    ),
+    "//tests:test_pact_campaign": struct(
+        tags = ["hosted-arm64"],
+        reason = "test_stage1_format_waves_preserve_every_pin[disk] constructs ExactCotangentScratch on tmp_path, which refuses arm64 executors whose tmpfs execroot reports 0 free bytes, so hosted arm64 runs this file.",
+    ),
+    "//tests:test_pact_campaign_hessian": struct(
+        tags = ["hosted-arm64"],
+        reason = "A disk-space guard (prismaquant/pact_campaign_hessian.py:100) refuses on arm64 executors whose tmpfs execroot reports 0 free bytes, so hosted arm64 runs this file.",
+    ),
+    "//tests:test_pact_campaign_rows": struct(
+        tags = ["hosted-arm64"],
+        reason = "DiskUsage capacity checks (prismaquant/dag_reconciler.py:29, dag_identity.py:27) refuse on arm64 executors whose tmpfs execroot reports 0 total/free bytes, so hosted arm64 runs this file.",
+    ),
+    "//tests:test_pact_campaign_run_cli": struct(
+        tags = ["hosted-arm64"],
+        reason = "Storage-claim headroom checks (prismaquant/dag_reconciler.py:29, pact_campaign_reconcile.py:1466) refuse on arm64 executors whose tmpfs execroot reports 0 free bytes, so hosted arm64 runs this file.",
     ),
     "//tests:test_parallel_capture_prefetch": struct(
         tags = ["gpu"],

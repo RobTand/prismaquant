@@ -11,7 +11,7 @@ from .digests import bytes_sha256hex
 from .utq_names import FAMILY, RATES, utq_rate, format_utq_name, is_utq_format_name, k2_of, parse_utq_format_name
 from .pqx_rates import TILE, LinearBytes
 
-QUANT_FORMAT, CODEBOOK = "utq1", "utq1_cubic"
+QUANT_FORMAT, CODEBOOK, NONE_CODEBOOK = "utq1", "utq1_cubic", "none"
 MARKER, MARKER_BYTES = 0x31515455, 4
 HASH_MULTIPLIER = 0x83DCD12D
 #: SHA-256 of the 1,021 FP16 codewords (z = 0..1020) as little-endian U16, frozen by the v1 ABI.
@@ -325,6 +325,13 @@ def derive_pqx_tokens(qcfg, shard_headers, markers):
     return sorted(required), codecs & {QUANT_FORMAT, *_LEGACY_SUFFIX}
 
 
+def summary_codebook(codecs) -> str:
+    """Summary codebook of a ``pqx-1.0`` release: ``utq1_cubic`` for UTQ1, ``none`` for all-native/BF16, ``mul1`` for legacy."""
+    if not codecs:
+        return NONE_CODEBOOK
+    return CODEBOOK if codecs == {QUANT_FORMAT} else "mul1"
+
+
 def validate_pqx_1_0(cfg, qcfg, shard_headers, markers):
     """Fail closed on a ``pqx-1.0`` release: summary, sidecar parity, every leaf, codebook and token coverage."""
     from .pqx_spec import SIDECAR_ONLY_KEYS
@@ -334,7 +341,7 @@ def validate_pqx_1_0(cfg, qcfg, shard_headers, markers):
              and isinstance(qcfg, dict) and {k: v for k, v in qcfg.items() if k not in SIDECAR_ONLY_KEYS} == summary,
              "pqx-1.0 summary or sidecar parity")
     required, codecs = derive_pqx_tokens(qcfg, shard_headers, markers)
-    _check_utq(summary.get("codebook") == (CODEBOOK if codecs == {QUANT_FORMAT} else "mul1"), "summary codebook")
+    _check_utq(summary.get("codebook") == summary_codebook(codecs), "summary codebook")
     raw_tokens = summary["must_understand"] if "must_understand" in summary else ()
     _check_utq(isinstance(raw_tokens, (list, tuple)) and all(isinstance(t, str) for t in raw_tokens),
                "must_understand tokens")

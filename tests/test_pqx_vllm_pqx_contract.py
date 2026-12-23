@@ -56,16 +56,24 @@ def test_the_producer_and_the_reader_admit_the_same_rates_and_bytes(tmp_path):
             layout.disk_bytes, (layout.resident_bytes,))
 
 
-def test_hybrid_utq1_rtq1_and_bf16_scale_releases_load(tmp_path):
+def test_bf16_scale_utq1_loads_and_legacy_rtq1_is_refused(tmp_path):
     (tmp_path / "a").mkdir()
     (tmp_path / "b").mkdir()
-    _load(_publish(tmp_path / "a", {Q: utq(4.5), V: rtq1()}))
     _load(_publish(tmp_path / "b", {Q: utq(4, dtype=torch.bfloat16)}))
+    with pytest.raises(ValueError, match="invalid codebook"):
+        load_and_validate_checkpoint(_publish(tmp_path / "a", {Q: utq(4.5), V: rtq1()}))
 
 
 def test_native_and_bf16_leaf_releases_load(tmp_path):
     bf16 = pinned_leaf(dict(quant_format="bf16"), {"weight": torch.ones(16, 32, dtype=torch.bfloat16)}, 512)
-    _load(_publish(tmp_path, {Q: utq(4), K: _native_fp8(), V: _native_fp8_block(), "model.layers.0.mlp.down_proj": bf16}))
+    (tmp_path / "mixed").mkdir()
+    (tmp_path / "native_only").mkdir()
+    _load(_publish(tmp_path / "mixed", {Q: utq(4), K: _native_fp8(), V: _native_fp8_block(),
+                                        "model.layers.0.mlp.down_proj": bf16}))
+    native_out = _publish(tmp_path / "native_only", {K: _native_fp8(), V: _native_fp8_block(),
+                                                     "model.layers.0.mlp.down_proj": bf16})
+    assert json.loads((native_out / "config.json").read_text())["quantization_config"]["codebook"] == "none"
+    _load(native_out)
 
 
 def test_moe_release_loads(tmp_path):
@@ -130,19 +138,27 @@ def test_plain_pure_and_fp32_bias_leaves_match_the_contract():
     assert wire == rc.utq1_leaf_bytes(64, 32, 8, bias_itemsize=4, wire=True)
 
 
-def test_mixed_stacks_add_the_legacy_marker_and_rescale_buffers_only_where_the_runtime_keeps_them():
+def test_mixed_stacks_price_utq1_native_fp8_and_bf16_and_refuse_legacy_codecs():
     q, k, v = "l0.q_proj", "l0.k_proj", "l0.v_proj"
     units = {n: _dense(128, 128) for n in (q, k, v)}
     stack = ((q, k, v),)
     utq_leaf = rc.utq1_leaf_bytes(128, 128, 8)
-    rtq1_leaf = 2 * 8 * 8 * 72 + 2 * (128 + 128) + rc.LEGACY_LINEAR_RESIDENT_MARKER_BYTES
-    hybrid = {q: "UTQ1_KA4_M0000", k: "EXL3_EXT_KA4_MAAAA", v: "UTQ1_KA4_M0000"}
-    policy = dict(PQX, must_understand=["extended_half_rates"])
-    _, resident = validate_pqx_assignment(hybrid, units, {}, True, 1, fused=stack, **policy)
-    assert resident == (2 * utq_leaf + rtq1_leaf + rc.legacy_stack_rescale_buffer_bytes(128, has_legacy_peak=True),)
+    fp8_leaf = 128 * 128 + 4 * 128
+    bf16_leaf = 2 * 128 * 128
+    mixed = {q: "UTQ1_KA4_M0000", k: "FP8_E4M3", v: "BF16"}
+    assert validate_pqx_assignment(mixed, units, {}, True, 1, fused=stack, **PQX)[1] == (utq_leaf + fp8_leaf + bf16_leaf,)
     plain = {q: "UTQ1_KA4_M0000", k: "BF16", v: "UTQ1_KA4_M0000"}
-    assert validate_pqx_assignment(plain, units, {}, True, 1, fused=stack, **PQX)[1] == (2 * utq_leaf + 2 * 128 * 128,)
-    assert pqx_runtime.stacked_admitted(("utq1", "rtq1", "utq1")) and not pqx_runtime.stacked_admitted(("rtq1", "bf16"))
+    assert validate_pqx_assignment(plain, units, {}, True, 1, fused=stack, **PQX)[1] == (2 * utq_leaf + bf16_leaf,)
+    assert pqx_runtime.stacked_admitted(("utq1", "fp8_e4m3", "bf16"))
+    assert pqx_runtime.stacked_admitted(("utq1", "bf16", "utq1"))
+    for legacy in (("utq1", "rtq1", "utq1"), ("utq1", "mul1", "utq1"), ("rtq1", "bf16")):
+        assert not pqx_runtime.stacked_admitted(legacy)
+    assert not hasattr(pqx_runtime, "legacy_leaf_marker_bytes")
+    assert not hasattr(pqx_runtime, "legacy_rescale_bytes")
+    policy = dict(PQX, must_understand=["extended_half_rates"])
+    with pytest.raises(ValueError, match="legacy format"):
+        validate_pqx_assignment({q: "UTQ1_KA4_M0000", k: "EXL3_EXT_KA4_MAAAA", v: "UTQ1_KA4_M0000"},
+                                units, {}, True, 1, fused=stack, **policy)
 
 
 def _experts(layer, count, k, n):
@@ -169,19 +185,24 @@ def test_moe_tables_use_the_contract_with_zero_bytes_on_an_empty_rank():
 
 
 def test_a_hybrid_moe_layer_prices_exactly_the_runtime_slab_inventory():
-    """R2 #8: UTQ1 K4 gate/up beside strict mul1 K3 down, two gated experts, K = N = 128, one rank. The runtime puts
-    every routed plane in one exact slab (0 B base slack) and drops both marker kinds, so no routed legacy plane carries
-    a linear marker or rescale buffer: 48,440 B, as the pinned runtime's own slab and table formulas count it."""
+    """UTQ1 K4 expert beside native FP8_E4M3 expert, two gated experts, K = N = 128, one rank. The clean-room runtime
+    puts UTQ1 routed planes in one exact slab (0 B base slack) plus Bucket A/B MoE tables (77,100 B exact) and refuses
+    legacy EXL3 leaves on both routed and dense paths."""
     units, roles = _experts("L0", 2, 128, 128)
-    assignment = {n: "EXL3_K3" if n.endswith("down_proj") else "UTQ1_KA4_M0000" for n in units}
-    _, resident = validate_pqx_assignment(assignment, units, roles, True, 1, **PQX)
-    (_, (tables,)), = dict(utq1_moe_plan_tables(units, roles, True, 1, PQX_RUNTIME)["L0"]).values()
-    planes = [b for n in sorted(units) for b in ((6144, 256, 256) if n.endswith("down_proj") else (8192, 256, 256))]
-    runtime = rc.utq1_moe_slab_bytes(planes) + rc.utq1_moe_table_bytes(2, 3, 2)
-    assert runtime == 48440 and resident[0] + tables == runtime  # 0 B against the runtime inventory
+    assignment = {n: "UTQ1_KA4_M0000" if ".experts.0." in n else "FP8_E4M3" for n in units}
+    policy = dict(PQX, must_understand=["native_fp8_fp4"])
+    _, resident = validate_pqx_assignment(assignment, units, roles, True, 1, include_moe_tables=True, **policy)
+    utq_planes = [b for _ in range(3) for b in (8192, 256, 256)]
+    fp8_bytes = 3 * (128 * 128 + 4 * 128)
+    runtime = (rc.utq1_moe_slab_bytes(utq_planes) + rc.utq1_moe_table_bytes(1, 3, 2)
+               + fp8_bytes + rc.native_fp_moe_table_bytes(1, 2))
+    assert runtime == 77100 and resident[0] == runtime  # 0 B against the runtime inventory
+    with pytest.raises(ValueError, match="legacy format"):
+        validate_pqx_assignment({n: "EXL3_K3" if n.endswith("down_proj") else "UTQ1_KA4_M0000" for n in units},
+                                units, roles, True, 1, **PQX)
     linear = {"L0.dense.down_proj": _dense(128, 128)}
-    _, alone = validate_pqx_assignment({"L0.dense.down_proj": "EXL3_K3"}, linear, {}, True, 1, **PQX)
-    assert alone[0] == 6144 + 256 + 256 + 4  # A linear legacy leaf keeps its live 4 B marker.
+    with pytest.raises(ValueError, match="legacy format"):
+        validate_pqx_assignment({"L0.dense.down_proj": "EXL3_K3"}, linear, {}, True, 1, **PQX)
 
 
 def test_large_moe_layers_exceeding_128mib_price_exactly_with_one_slab():
@@ -233,7 +254,7 @@ def test_live_census_gate_is_exact_and_checks_reserved_delta():
     with pytest.raises(ValueError, match="resident delta 1 B"):
         pqx_runtime.require_census(resident + 1, routes, 160, utq_selected=True)
     with pytest.raises(ValueError, match="fallback"):
-        pqx_runtime.require_census(resident, {"rtq1": {"native": 0, "fallback": 1, "plain": 0}} | routes, 160,
+        pqx_runtime.require_census(resident, {"utq1": {"native": 1, "fallback": 1, "plain": 0}}, 160,
                                    utq_selected=True)
     with pytest.raises(ValueError, match="no native UTQ1 route"):
         pqx_runtime.require_census(resident, {}, 160, utq_selected=True)
@@ -491,16 +512,22 @@ def test_pqx_promotion_uses_exact_runtime_bias_dtype_bytes_on_64x32_k4_fp32_fixt
 
 
 def test_stage_a_contract_without_v2_activation_capability_is_rejected(monkeypatch):
-    """P0-3 negative test: actual Stage A UTQ1_RUNTIME_CONTRACT (fp16_unquantized, no activation_precision) fails closed."""
+    """P0-3 negative test: a Stage A UTQ1_RUNTIME_CONTRACT (fp16_unquantized, no activation_precision) fails closed."""
     stage_a_contract = {k: v for k, v in rc.UTQ1_RUNTIME_CONTRACT.items() if k != "activation_precision"}
     stage_a_contract["activation_contract"] = "fp16_unquantized"
     later = {"undeclared_dense_prefill_min_activation_bits", "dense_compile_op"}
     stage_a_contract["native_dispatch"] = {k: v for k, v in stage_a_contract["native_dispatch"].items() if k not in later}
-    assert pqx_runtime.contract_digest(stage_a_contract) == "d4770f53063f63ba2a383410a720f54018eed8dd338bad9949a70a71eaab829d"
+    stage_a_digest = pqx_runtime.contract_digest(stage_a_contract)
+    assert stage_a_digest != pqx_runtime.PIN["contract_sha256"]
     monkeypatch.setattr(rc, "UTQ1_RUNTIME_CONTRACT", stage_a_contract)
     with pytest.raises(ValueError, match="differs from the pin"):
         pqx_runtime.contract()
     with pytest.raises(ValueError, match="differs from the pin"):
+        pqx_runtime.require_activation_precision_contract()
+    monkeypatch.setitem(pqx_runtime.PIN, "contract_sha256", stage_a_digest)
+    with pytest.raises(ValueError, match="lacks the pinned per-leaf prefill activation capability"):
+        pqx_runtime.contract()
+    with pytest.raises(ValueError, match="lacks the pinned per-leaf prefill activation capability"):
         pqx_runtime.require_activation_precision_contract()
 
 
