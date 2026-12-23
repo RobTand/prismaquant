@@ -8,9 +8,9 @@ contract whose canonical digest, schema or dispatch scope differs from the pin.
 from .digests import DIRECT_ASCII_LAX
 
 # The commit names the vllm-pqx tree of the contract. Set it again when that tree gets its GitHub commit; contract() checks the digest.
-PIN = dict(package="vllm_pqx", commit="2b51189da384bfa333e0b1b103dd45757a09ecad",
+PIN = dict(package="vllm_pqx", commit="8c68b85455712e2d0b34c6d7add6a4b3531a1ca3",
            schema="vllm_pqx.utq1_runtime_contract.v1",
-           contract_sha256="f8e1a60c4005bf621b9838d0c2903019bc85fccf4ce270b2474e2cf29f02fb7f")
+           contract_sha256="cdaab668af9f4b3af924505fec2ba3072ea16a9a28ca26af27ce91e3539bbb57")
 GATE_SCOPE, ROUTE_CENSUS_API = "bind_time_static_route_census", "vllm_pqx.ops.utq1_route_census"
 ACTIVATION_CONTRACT = "per_leaf_prefill_activation_v2"
 ACTIVATION_CAPABILITY_TOKEN = "per_leaf_activation_precision_v2"
@@ -63,16 +63,6 @@ def bias_itemsize(unit):
 
 def utq_leaf_resident(in_features, out_features, k2, bias):
     return contract().utq1_leaf_bytes(in_features, out_features, k2, bias_itemsize=bias)
-
-
-def legacy_leaf_marker_bytes():
-    """The live ``_pqx_mul1_{i}`` marker each legacy linear leaf keeps resident (0 B for UTQ1)."""
-    return contract().LEGACY_LINEAR_RESIDENT_MARKER_BYTES
-
-
-def legacy_rescale_bytes(k_pad):
-    """``8*K_pad + 4``: the FP32 rescale buffers of a linear module with a legacy leaf on the fused or ext path."""
-    return contract().legacy_stack_rescale_buffer_bytes(k_pad, has_legacy_peak=True)
 
 
 def moe_table_bytes(local_experts, roles, global_experts):

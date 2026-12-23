@@ -35944,13 +35944,13 @@ for `sm_120` and `sm_121a` only.
 
 **Stage 2 PQX prices (UTQ step 6).** `assemble_pqx_prices` is the PQX lane. It
 prices each row by measured `b2`. `validate_pqx_assignment` prices resident
-bytes from the pinned `vllm-pqx` runtime contract (`prismaquant/pqx_runtime.py:1`: commit
-`2b51189da384bfa333e0b1b103dd45757a09ecad`, contract SHA-256
-`f8e1a60c4005bf621b9838d0c2903019bc85fccf4ce270b2474e2cf29f02fb7f`), including the legacy rescale buffers and
-markers of linear modules and the UTQ1 MoE tables. A routed expert of a layer
-with an UTQ1 expert holds every plane, legacy planes included, in 256 B slab
-slots inside one exact slab per MoE layer (0 B base slack, no 128 MiB chunk
-cap); a routed expert has no marker and no rescale buffer.
+bytes from the pinned clean-room `vllm-pqx` runtime contract (`prismaquant/pqx_runtime.py:1`: commit
+`8c68b85455712e2d0b34c6d7add6a4b3531a1ca3`, contract SHA-256
+`cdaab668af9f4b3af924505fec2ba3072ea16a9a28ca26af27ce91e3539bbb57`) for UTQ1,
+native FP8 E4M3, and BF16 leaves and the UTQ1/native MoE tables, refusing legacy
+EXL3/`mul1` leaves fail-closed under `runtime="vllm-pqx"`. A routed UTQ1 expert
+holds each plane in 256 B slab slots inside one exact slab per MoE layer (0 B
+base slack, no 128 MiB chunk cap) with no bias and no resident marker.
 `census`, `device_memory_census`, `require_reserved_delta`, and `require_census`
 read live resident bytes through the runtime ops and enforce CUDA/HIP allocator
 `reserved_bytes - allocated_bytes` fragmentation ceilings in the same accounting

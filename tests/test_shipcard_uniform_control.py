@@ -1724,7 +1724,7 @@ def test_round6_snapshot_tracks_auxiliary_files_with_one_stat_per_shard(tmp_path
             listdir = os.listdir
             old_names = listdir(retained)
             listing.setattr(os, "listdir", lambda fd: old_names if fd == retained else listdir(fd))
-        (model_dir / "tokenizer.json").write_text('{"v": 2}')
+        (model_dir / "tokenizer.json").write_text('{"v": 22}')  # a new size: a rewrite of equal size in one timestamp tick has the same stat
         (model_dir / "added.txt").write_text("x")
         drift = snap["check_unchanged"]()
     assert any("tokenizer.json" in p for p in drift) and any("added.txt" in p for p in drift)

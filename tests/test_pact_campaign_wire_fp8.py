@@ -584,7 +584,9 @@ def test_pinned_tessera_batch_wrapper_accepts_scale_policy(policy):
     wire._require_options(export.encode_linears_planes, policy)  # An older producer refuses (test above).
 
 
-def _embedding_spec(tmp_path, **settings):
+def _embedding_spec(tmp_path, monkeypatch, **settings):
+    monkeypatch.setattr("prismaquant.pact_campaign_io.CONTAINER_MARKERS", ())
+    monkeypatch.delenv("PACT_IMAGE_DIGEST", raising=False)
     key = "model.embed_tokens.weight"
     source = tmp_path / "source"
     config = dict(model_type="qwen3", architectures=["Qwen3ForCausalLM"], vocab_size=64, hidden_size=256,
@@ -612,7 +614,7 @@ def test_embedding_wrapper_refuses_a_scale_policy_the_producer_lacks(tmp_path, m
     def encode_linear(weight, *, grid, q256):  # a producer before D1
         pytest.fail("unsupported Tessera call")
     monkeypatch.setattr(export, "encode_linear", encode_linear)
-    spec = _embedding_spec(tmp_path, scale_grid="po2")
+    spec = _embedding_spec(tmp_path, monkeypatch, scale_grid="po2")
     with pytest.raises(ValueError, match="Tessera does not support scale_grid on .*encode_linear"):
         wire.wire_embedding(spec, tmp_path, tmp_path / "wire")
     assert not (tmp_path / "wire").exists()
@@ -719,7 +721,7 @@ def test_verified_wire_reaches_record_and_window_storage(tmp_path, monkeypatch, 
     weight, grid = torch.ones(32, 64), grid_for("E2M1x2")
     recipe = served_recipe(grid, 896)
     if mode == "embedding":
-        spec = _embedding_spec(tmp_path)
+        spec = _embedding_spec(tmp_path, monkeypatch)
         encode = export.encode_linear
         def scalar(w, **options):
             assert options["verify"]
