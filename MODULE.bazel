@@ -149,7 +149,7 @@ py_library(
     visibility = ["//visibility:public"],
 )
 """,
-    sha256 = "cf24fac7c71d83aa34a46281d868eb510bbdfb91bb6dbee722f34be68d68d844",
-    strip_prefix = "vllm-pqx-107d34ebe8710637aad5e0213e455711afec2b07",
-    urls = ["https://github.com/RobTand/vllm-pqx/archive/107d34ebe8710637aad5e0213e455711afec2b07.tar.gz"],
+    sha256 = "0b9539323d72c0172c0663533daf57741f1ed17974b52474168ee1b2d418dc2e",
+    strip_prefix = "vllm-pqx-8c68b85455712e2d0b34c6d7add6a4b3531a1ca3",
+    urls = ["https://github.com/RobTand/vllm-pqx/archive/8c68b85455712e2d0b34c6d7add6a4b3531a1ca3.tar.gz"],
 )
