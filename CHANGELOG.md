@@ -4,9 +4,10 @@
 
 ## 1.0.0 — 2026-12-22
 
-- Add the **PQX / UTQ (`utq1`)** unrotated continuous-rate trellis lane (`prismaquant/lane_specs/pqx.json`, `prismaquant.pqx_compile`, `prismaquant.utq_encode_fast`, `prismaquant.pqx_schedule`, and pinned `vllm-pqx` runtime contract at `2b51189`, #6518 / #6514):
-  - 14 UTQ1 rates (`1.0–7.0` bpw in `0.5`-bit steps, plus `8.0` bpw) with zero channel rotation, inline cubic reconstruction, and mixed UTQ1 + native FP8 E4M3 + BF16 `pqx-1.0` safetensors checkpoints.
+- Add the **PQX / UTQ (`utq1`)** unrotated continuous-rate trellis lane (`prismaquant/lane_specs/pqx.json`, `prismaquant.pqx_compile`, `prismaquant.utq_encode_fast`, `prismaquant.pqx_schedule`, and pinned clean-room `vllm-pqx` runtime contract at `107d34eb`, contract SHA-256 `cdaab668`, #6518 / #6514 / #6526):
+  - 14 UTQ1 rates (`1.0–7.0` bpw in `0.5`-bit steps, plus `8.0` bpw) with zero channel rotation, inline cubic reconstruction, and mixed UTQ1 + native FP8 E4M3 + BF16 `pqx-1.0` safetensors checkpoints (zero legacy `mul1`/`rtq1` leaves on `runtime="vllm-pqx"`).
   - Per-leaf PACT activation precision selection (`pact_activation_modes.py`), exact single-slab MoE resident census, row-collapse uniform-control guards, and serialized cross-process PQX cache publication.
+  - Refresh `pyproject.toml` `1.0.0` package metadata (Production/Stable classifier, `prismaquant.org` homepage, clean PQX/UTQ keywords) and isolate Bazel CI container/arm64-disk tests (#6526).
 - Add automatic exact FP64 Schur-complement retry in `prismaquant.pact_scale_projection` on FP32 numeric failure (#6520).
 - Vendor `transformers_deepseek_v41` modeling and profile registration (#6522, #6514).
 - Refresh root `README.md` with published served artifacts, PACT v2 architecture, platform/memory tiering, and PQX / UTQ lane status (#6516).
