@@ -164,13 +164,12 @@ def _leaf_price(fmt, unit, name, compat_profile, tokens, *, check: Contract = _d
     return rate, partial(pqx_spec.trellis_linear_bytes, tile_words=words, has_bias=bias)
 
 
-def _vllm_pqx_layout(layout, fmt, unit, name, routed, slab, i, o, *, check: Contract = _default_check):
+def _vllm_pqx_layout(layout, fmt, unit, name, routed, i, o, *, check: Contract = _default_check):
     """Resident bytes of one shard on the pinned vllm-pqx runtime, from its contract (principle 14).
 
-    UTQ1 leaves use the contract's leaf formula with the actual bias item size. A routed expert of a layer with an
-    UTQ1 expert (``slab``) holds each plane in a 256 B slab slot, legacy planes included. A routed expert stores no
-    marker (the MoE loader validates and drops both marker kinds). A linear legacy leaf adds the live 4 B mul1 marker
-    and the actual bias item size."""
+    Clean-room ``vllm-pqx`` serves UTQ1, native FP8 E4M3, and BF16 leaves only (zero legacy EXL3/mul1 leaves).
+    UTQ1 leaves use the contract's leaf formula with the actual bias item size; routed UTQ1 experts hold each plane
+    in a 256 B slab slot with no bias and no resident marker."""
     from . import pqx_runtime
 
     bias = pqx_runtime.bias_itemsize(unit)
@@ -184,40 +183,14 @@ def _vllm_pqx_layout(layout, fmt, unit, name, routed, slab, i, o, *, check: Cont
         else:
             resident = pqx_runtime.utq_leaf_resident(i, o, k2, bias)
         return replace(layout, resident_bytes=resident, disk_bytes=wire)
-    if trellis_lane(fmt) is not None and routed:
-        planes = (layout.trellis_bytes, layout.suh_bytes, layout.svh_bytes)
-        rc = pqx_runtime.contract()
-        return replace(layout, resident_bytes=sum(map(rc.aligned_slab_slot, planes)) if slab else sum(planes))
     if trellis_lane(fmt) is not None:
-        bias_delta = (bias - 2) * layout.out_pad if bias else 0
-        return replace(layout, resident_bytes=layout.resident_bytes + pqx_runtime.legacy_leaf_marker_bytes() + bias_delta,
-                       disk_bytes=layout.disk_bytes + bias_delta)
+        raise check.exception(f"{name}: legacy format {fmt!r} is not supported by runtime={PQX_RUNTIME!r}")
     if bias:
         bias_delta = (bias - 2) * o
         return replace(layout, bias_bytes=bias * o,
                        resident_bytes=layout.resident_bytes + bias_delta,
                        disk_bytes=layout.disk_bytes + bias_delta)
     return layout
-
-
-def _legacy_rescale(assignment, roles, fused, runtime, layouts):
-    """``8*K_pad + 4`` per linear module that runs a legacy leaf on the fused or ext path, on its owner ranks. A routed
-    expert is no linear module: the MoE slab holds no rescale buffer."""
-    from . import pqx_runtime
-
-    if runtime != PQX_RUNTIME:
-        return {}
-    modules = [tuple(g) for g in fused if set(g) <= assignment.keys()]
-    grouped = {m for g in modules for m in g}
-    modules += [(n,) for n in assignment if n not in grouped and n not in roles]
-    extra = defaultdict(int)
-    for module in modules:
-        legacy = [m for m in module if exl3_lane.is_exl3_format_name(assignment[m])]
-        if legacy and (len(module) > 1 or any(assignment[m].startswith("EXL3_EXT_") for m in legacy)):
-            k_pad, ranks = layouts[legacy[0]]
-            for r in ranks:
-                extra[r] += pqx_runtime.legacy_rescale_bytes(k_pad)
-    return extra
 
 
 def _check_native_tp_alignment(fmt, axis, i_l, o_l, name, *, check: Contract = _default_check):
@@ -314,7 +287,7 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
                             must_understand=(), max_buckets_per_layer=None, runtime=None, fused=(),
                             include_moe_tables=False, check: Contract = _default_check):
     """Wire and per-rank resident bytes of one assignment. ``runtime="vllm-pqx"`` prices residency from the pinned
-    vllm-pqx contract, including the legacy rescale buffers of each linear module in ``fused`` or alone.
+    clean-room vllm-pqx contract (UTQ1, native FP8 E4M3, and BF16 leaves only; legacy EXL3 formats fail closed).
 
     When ``include_moe_tables=True``, adds exact per-rank Bucket A (UTQ1) and Bucket B (NativeFpMoePlan) resident
     table/map overhead (reconciling to 0 B against ``vllm_pqx.ops.resident_tensors``)."""
@@ -324,8 +297,7 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
     tokens = frozenset(must_understand)
     check.require(type(degree) is int and degree > 0, "invalid PQX degree")
     wire, resident = 0, [0] * degree
-    projections, stacks, utq, routed_native, k_pads = {}, {}, {}, {}, {}
-    slab_layers = {roles[n][0] for n, f in assignment.items() if n in roles and utq_spec.is_utq_format_name(f)}
+    projections, stacks, utq, routed_native = {}, {}, {}, {}
     for name, fmt in assignment.items():
         unit = units[name]
         check.require(trellis_lane(fmt) is not None or fmt in pqx_spec.NATIVE_LEAF_FORMATS,
@@ -355,9 +327,8 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
         check.require(owners is None or len(owners) > 1 or axis == "replicated", f"{name}: a single-owner unit must be replicated")
         ranks = owners or range(degree)
         layout = price(i, o)
-        slab = name in roles and roles[name][0] in slab_layers and trellis_lane(fmt) is not None
         if runtime == PQX_RUNTIME:
-            layout = _vllm_pqx_layout(layout, fmt, unit, name, name in roles, slab, i, o, check=check)
+            layout = _vllm_pqx_layout(layout, fmt, unit, name, name in roles, i, o, check=check)
         elif unit.get("has_bias", False) and "bias_dtype" in unit:
             check.require(unit["bias_dtype"] in ("FP16", "BF16"),
                           f"{name}: bias_dtype {unit['bias_dtype']!r} requires runtime={PQX_RUNTIME!r}")
@@ -370,12 +341,9 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
                 _check_native_tp_alignment(fmt, axis, i_l, o_l, name, check=check)
             layout = price(i_l, o_l)
             if runtime == PQX_RUNTIME:
-                layout = _vllm_pqx_layout(layout, fmt, unit, name, name in roles, slab, i_l, o_l, check=check)
-        k_pads[name] = layout.in_pad, tuple(ranks)
+                layout = _vllm_pqx_layout(layout, fmt, unit, name, name in roles, i_l, o_l, check=check)
         for r in ranks:
             resident[r] += layout.resident_bytes
-    for r, extra in _legacy_rescale(assignment, roles, fused, runtime, k_pads).items():
-        resident[r] += extra
     pqx_spec.validate_moe_projection_cohorts(projections, gated=gated, compat_profile=compat_profile,
                                              must_understand=must_understand, max_buckets_per_layer=max_buckets_per_layer)
     # P1-16: per_expert_mixed_k and split_gate_up_k apply strictly to trellis rates (matching utq_spec & vllm_pqx/spec.py).

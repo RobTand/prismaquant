@@ -19,22 +19,22 @@ from prismaquant.pact_exact_v2 import CoverageError, price_assignment
 from prismaquant.pact_v2_binder import (PQX_BYTE_SCOPE, WorkloadCaps, bind_pqx_problem, solve_pqx_schedule,
                                         validate_pqx_assignment)
 
-A2, A4, K3, BF16 = "UTQ1_KA2_M0000", "UTQ1_KA4_M0000", "EXL3_K3", "BF16"
+A2, A4, FP8, K3, BF16 = "UTQ1_KA2_M0000", "UTQ1_KA4_M0000", "FP8_E4M3", "EXL3_K3", "BF16"
 EXT = dict(compat_profile="extended")
 QKV = ("l0.q_proj", "l0.k_proj", "l0.v_proj")
 UNITS = {m: dict(structure="dense", in_features=64, out_features=n) for m, n in zip(QKV, (64, 32, 32))}
 # Signed whole-group residuals by codec set (decode phase, microseconds): a joint launch can beat its parts.
-PSI_US = {"utq1": {"decode": -20}, "mul1": {"decode": 0}, "bf16": {"decode": 0}, "mul1+utq1": {"decode": 50},
-          "bf16+utq1": {"decode": 40}, "bf16+mul1": {"decode": 30}, "bf16+mul1+utq1": {"decode": 70}}
+PSI_US = {"utq1": {"decode": -20}, "fp8_e4m3": {"decode": 0}, "bf16": {"decode": 0}, "fp8_e4m3+utq1": {"decode": 50},
+          "bf16+utq1": {"decode": 40}, "bf16+fp8_e4m3": {"decode": 30}, "bf16+fp8_e4m3+utq1": {"decode": 70}}
 TARGET = dict(workload="decode-m1", silicon="gb10_sm121a", image="sha256:" + "0" * 64)
 GROUP = dict(members=list(QKV), psi_us=PSI_US, site="layers.0.qkv_proj", **TARGET)
-CODEC = {A2: "utq1", A4: "utq1", K3: "mul1", BF16: "bf16"}
+CODEC = {A2: "utq1", A4: "utq1", FP8: "fp8_e4m3", K3: "mul1", BF16: "bf16"}
 
 
 def _costs(seed):
     rng = random.Random(seed)
     return {m: {f: dict(b2=rng.uniform(0.1, 1.0) * scale, phase_ms={"decode": rng.uniform(0.01, 0.1)})
-                for f, scale in ((A2, 8), (A4, 3), (K3, 5), (BF16, 0.2))} for m in QKV}
+                for f, scale in ((A2, 8), (A4, 3), (FP8, 1.5), (BF16, 0.2))} for m in QKV}
 
 
 def _schedule(units, costs, *, fused=(), degree=1, phase_ms=None):
@@ -131,11 +131,11 @@ def test_dominance_filter_is_exact_on_ties_and_strict_points():
 
 
 def test_unmeasured_codec_set_is_capacity_only():
-    costs = {m: {f: dict(b2=1.0) for f in (A4, K3)} for m in QKV}
+    costs = {m: {f: dict(b2=1.0) for f in (A4, FP8)} for m in QKV}
     schedule = _schedule(UNITS, costs, fused=[dict(members=list(QKV))])
     assert {o["time_source"] for o in schedule["blocks"][0]} == {"isolated"}
     assert bind_pqx_problem(schedule, WorkloadCaps(None, None, None, None)).plan.blocks
-    timed = {m: {f: dict(b2=1.0, phase_ms={"decode": 0.1}) for f in (A4, K3)} for m in QKV}
+    timed = {m: {f: dict(b2=1.0, phase_ms={"decode": 0.1}) for f in (A4, FP8)} for m in QKV}
     with pytest.raises(ValueError, match="no measured psi_us"):
         _schedule(UNITS, timed, fused=[dict(GROUP, psi_us={"utq1": {"decode": 0}})])
 
@@ -190,11 +190,14 @@ def test_native_leaf_bytes_follow_the_wire_shapes():
 
 
 def test_runtime_refused_codec_tuples_never_enter_the_menu():
-    """P1-09: legacy plus plain without UTQ1 is not a stacked launch the runtime admits."""
-    (menu,) = _schedule(UNITS, _costs(5), fused=[GROUP])["blocks"]
+    """P1-09: legacy mul1/rtq1 codecs are refused by clean-room vllm-pqx and never enter a fused stacked menu."""
+    costs = {m: rows | {K3: dict(b2=0.5, phase_ms={"decode": 0.05})} for m, rows in _costs(5).items()}
+    (menu,) = _schedule(UNITS, costs, fused=[GROUP])["blocks"]
     tuples = {tuple(CODEC[o["assignment"][m]] for m in QKV) for o in menu}
     assert tuples and all(stacked_codec_set_admitted(t) for t in tuples)
-    assert not any(set(t) == {"mul1", "bf16"} for t in tuples)
+    assert not any("mul1" in t for t in tuples)
+    assert not stacked_codec_set_admitted(("mul1", "bf16"))
+    assert not stacked_codec_set_admitted(("utq1", "rtq1", "utq1"))
 
 
 def test_declared_group_order_survives_a_permuted_unit_inventory():
@@ -217,7 +220,7 @@ def test_timing_binds_its_site_and_serving_target_and_converts_microseconds_once
 
 
 def test_binder_refuses_an_isolated_option_in_a_declared_fused_group():
-    timed = {m: {f: dict(b2=1.0, phase_ms={"decode": 0.1}) for f in (A4, K3)} for m in QKV}
+    timed = {m: {f: dict(b2=1.0, phase_ms={"decode": 0.1}) for f in (A4, FP8)} for m in QKV}
     schedule = _schedule(UNITS, timed, fused=[GROUP])
     for option in schedule["blocks"][0]:
         option["time_source"] = "isolated"

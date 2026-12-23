@@ -1261,8 +1261,8 @@ def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None
     parameters, BF16 leaves included) derive from the emitted tensors; and the metadata scan refuses ``private``."""
     import torch
     from safetensors.torch import save_file
-    from .utq_spec import (CODEBOOK as UTQ_CODEBOOK, DESCRIPTOR_FIELDS, PQX_SUMMARY, QUANT_FORMAT, derive_pqx_tokens,
-                            tensor_owner, validate_pqx_1_0)
+    from .utq_spec import (DESCRIPTOR_FIELDS, PQX_SUMMARY, QUANT_FORMAT, derive_pqx_tokens,
+                            summary_codebook, tensor_owner, validate_pqx_1_0)
 
     output_dir, passthrough = Path(output_dir), dict(passthrough or {})
     sidecar = SIDECAR_NAME_BY_COMPRESSION[require_sidecar_compression(sidecar_compression)]
@@ -1333,7 +1333,7 @@ def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None
         storage = compact_leaf_storage(storage)
         required, _ = derive_pqx_tokens(storage, shards, markers)
         summary = dict(PQX_SUMMARY, bits=8 * payload / sum(e.params for e in leaves.values()),
-                       codebook=UTQ_CODEBOOK if codecs == {QUANT_FORMAT} else CODEBOOK, must_understand=required)
+                       codebook=summary_codebook(codecs), must_understand=required)
         cfg = _strip_provenance(config) | {"quantization_config": summary}
         qcfg = summary | storage
         if validate_pqx_1_0(cfg, qcfg, shards, markers) != summary["must_understand"]:
