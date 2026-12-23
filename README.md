@@ -1,12 +1,12 @@
 # PrismaQuant
 
-**Mixed-precision LLM quantization (PQ) with PACT v2 rate-distortion allocation — serving `compressed-tensors` natively on unforked vLLM alongside unrotated continuous-rate trellis quantization via PQX / UTQ (`utq1`).**
+**Mixed-precision LLM quantization (PQ) with PACT v2 rate-distortion allocation — serving `compressed-tensors` natively on unforked vLLM alongside unrotated continuous-rate trellis quantization via PQX / URTQ (wire token `utq1`).**
 
 [Website (`prismaquant.org`)](https://prismaquant.org) · [Published Models (Hugging Face)](https://huggingface.co/rdtand) · [AURA Paper (PDF)](paper/main.pdf) · [Architecture](docs/ARCHITECTURE.md)
 
 PrismaQuant replaces hand-tuned per-layer precision heuristics with physical measurement and exact multi-constraint optimization. **PACT v2** combines **Joint AURA / B2** production-faithful sensitivity with exact integer wire bytes, live GPU resident-memory censuses, and A/A-qualified kernel commingling receipts — solved as an exact multi-constraint frontier by `pact-solve-rs` and gated on held-out full-vocabulary vLLM KL before publication.
 
-[Published Artifacts](#published-artifacts) · [PQX / UTQ Integration](#pqx--utq-integration) · [How PACT v2 Works](#how-pact-v2-works) · [Containers & Hardware Tiers](#containers--hardware-tiers) · [Architectures](#architectures) · [Quick Start](#quick-start) · [Rust Engines & Layout](#rust-engines--layout) · [Build, CI & Method Discipline](#build-ci--method-discipline) · [License](#license)
+[Published Artifacts](#published-artifacts) · [PQX / URTQ Integration](#pqx--urtq-integration) · [How PACT v2 Works](#how-pact-v2-works) · [Containers & Hardware Tiers](#containers--hardware-tiers) · [Architectures](#architectures) · [Quick Start](#quick-start) · [Rust Engines & Layout](#rust-engines--layout) · [Build, CI & Method Discipline](#build-ci--method-discipline) · [License](#license)
 
 ---
 
@@ -23,6 +23,7 @@ The artifact family has **1.77M+ cumulative downloads** across **25 published mo
 
 | Model | Published Artifacts |
 |---|---|
+| Qwen4-35B-A3B | [PrismaQuant URTQ (7 branches: 2.22–5.67 bpp, 12–24 GB VRAM, Vision, MTP)](https://huggingface.co/rdtand/Qwen4-35B-A3B-PrismaQuant-URTQ) |
 | Qwen3.8-27B | [PrismaAQUA 5.5 bpp](https://huggingface.co/rdtand/Qwen3.8-27B-PrismaAQUA-5.5bit-vllm) · [PrismaScout AQUA Vision 20GB](https://huggingface.co/rdtand/Qwen3.8-27B-PrismaScout-AQUA-Vision-20GB) |
 | Qwen3.6-27B | [PrismaAURA 5.5 bpp](https://huggingface.co/rdtand/Qwen3.6-27B-PrismaAURA-5.5bit-vllm) · [5.31 bpp prior flagship](https://huggingface.co/rdtand/Qwen3.6-27B-PrismaSCOUT-Blackwell-NVFP4-BF16-vllm) (DOI 10.57967/hf/8656) · [v1 5.5 bpp](https://huggingface.co/rdtand/Qwen3.6-27B-PrismaQuant-5.5bit-vllm) |
 | Qwen3.6-35B-A3B | [4.75 bpp](https://huggingface.co/rdtand/Qwen3.6-35B-A3B-PrismaQuant-4.75bit-vllm) |
@@ -37,19 +38,19 @@ The artifact family has **1.77M+ cumulative downloads** across **25 published mo
 
 ---
 
-## PQX / UTQ Integration
+## PQX / URTQ Integration
 
-**PQX** (`--quantization pqx`) is PrismaQuant's unrotated trellis wire container (`pqx-1.0`) and out-of-tree vLLM plugin (`vllm-pqx` + `pqx-ext`), paired with **UTQ** (`utq1`, *Unrotated Trellis Quantization v1*). The PQX lane spec ([`prismaquant/lane_specs/pqx.json`](prismaquant/lane_specs/pqx.json)), UTQ1 encoder, PACT activation selector, and `prismaquant.pqx_compile` compiler are on `main` as a format-only lane across CUDA and ROCm GPUs (not yet wired into `run-pipeline.sh`'s automatic export arm).
+**PQX** (`--quantization pqx`) is PrismaQuant's unrotated trellis wire container (`pqx-1.0`) and out-of-tree vLLM plugin (`vllm-pqx` + `pqx-ext`), paired with **URTQ** (*Unrotated Trellis Quantization*; wire token `utq1` in `pqx-1.0` for binary compatibility). The PQX lane spec ([`prismaquant/lane_specs/pqx.json`](prismaquant/lane_specs/pqx.json)), URTQ (`utq1`) encoder, PACT activation selector, and `prismaquant.pqx_compile` compiler are on `main` as a format-only lane across CUDA and ROCm GPUs (not yet wired into `run-pipeline.sh`'s automatic export arm).
 
-`utq1` encodes weight tiles with a QTIP-family bitshift trellis across 14 rates (`1.0–7.0` bpw in `0.5`-bit steps, plus `8.0` bpw), **zero channel rotation** (diagonal input/output scaling only), and an inline basis-matched cubic reconstruction map (`z(1 + z²)`), avoiding stored lookup codebooks and runtime rotation passes. Mixed `pqx-1.0` checkpoints combine UTQ1 trellis, native FP8 E4M3, and BF16 leaves in one safetensors release.
+`utq1` encodes weight tiles with a QTIP-family bitshift trellis across 14 rates (`1.0–7.0` bpw in `0.5`-bit steps, plus `8.0` bpw), **zero channel rotation** (diagonal input/output scaling only), and an inline basis-matched cubic reconstruction map (`z(1 + z²)`), avoiding stored lookup codebooks and runtime rotation passes. Mixed `pqx-1.0` checkpoints combine URTQ (`utq1`) trellis, native FP8 E4M3, and BF16 leaves in one safetensors release.
 
 ### Historical Pre-Rename Qwen3-4B Measurements
 
-End-to-end `vLLM --quantization pqx` measurements on **Qwen3-4B** at equal 4-bit stream rate (`252/252` native `FULL_AND_PIECEWISE` CUDA/HIP graphs, `0 B` resident delta vs solver) compare the pre-rename UTQ wire against a matched 4-bit rotated linear `mul1` control on each device separately (plugin revisions and teacher hashes differ across the two devices; `kl_max` is the maximum of 8 per-sequence KL window means):
+End-to-end `vLLM --quantization pqx` measurements on **Qwen3-4B** at equal 4-bit stream rate (`252/252` native `FULL_AND_PIECEWISE` CUDA/HIP graphs, `0 B` resident delta vs solver) compare the pre-rename URTQ wire against a matched 4-bit rotated linear `mul1` control on each device separately (plugin revisions and teacher hashes differ across the two devices; `kl_max` is the maximum of 8 per-sequence KL window means):
 
-- **NVIDIA GB10 (`sm_121`, CUDA, B=8):** Pre-rename UTQ reaches **KL 0.0575** (`kl_max 0.0964`, PPL **20.72**) vs **0.1217** (`kl_max 0.1452`, PPL **20.25**) for `mul1` (**2.12× lower KL**, **1.51× lower `kl_max`**) and decodes at **523.1 tok/s** (**+5.1%** vs `497.8 tok/s` for `mul1`).
-- **AMD RX 9070 XT (`gfx1201`, ROCm, B=1/8/32):** Pre-rename UTQ reaches **KL 0.0570** (`kl_max 0.0949`, PPL **20.70**) vs **0.1222** (`kl_max 0.1557`, PPL **20.29**) for `mul1` (**2.15× lower KL**, **1.64× lower `kl_max`**) and decodes at **137.1 / 649.7 / 2,009.0 tok/s** (`0.48 / 2.15 / 6.65 tok/J`) vs `110.3 / 645.8 / 886.4 tok/s` for `mul1` (**+24.3%** at B=1, **+0.6%** at B=8, **2.27×** at B=32).
-- **Current verification & scope limits:** These receipts come from the pre-rename wire; end-to-end verification on the renamed `utq1` wire remains pending. End-to-end prefill throughput at `B=8, M=4096` currently trails the `mul1` control (`2,911` vs `7,204 tok/s` on GB10; `5,871` vs `11,075 tok/s` on RX 9070 XT) and is under optimization; flagship `utq1` checkpoints are in progress and not yet published.
+- **NVIDIA GB10 (`sm_121`, CUDA, B=8):** Pre-rename URTQ reaches **KL 0.0575** (`kl_max 0.0964`, PPL **20.72**) vs **0.1217** (`kl_max 0.1452`, PPL **20.25**) for `mul1` (**2.12× lower KL**, **1.51× lower `kl_max`**) and decodes at **523.1 tok/s** (**+5.1%** vs `497.8 tok/s` for `mul1`).
+- **AMD RX 9070 XT (`gfx1201`, ROCm, B=1/8/32):** Pre-rename URTQ reaches **KL 0.0570** (`kl_max 0.0949`, PPL **20.70**) vs **0.1222** (`kl_max 0.1557`, PPL **20.29**) for `mul1` (**2.15× lower KL**, **1.64× lower `kl_max`**) and decodes at **137.1 / 649.7 / 2,009.0 tok/s** (`0.48 / 2.15 / 6.65 tok/J`) vs `110.3 / 645.8 / 886.4 tok/s` for `mul1` (**+24.3%** at B=1, **+0.6%** at B=8, **2.27×** at B=32).
+- **Current verification & scope limits:** These receipts come from the pre-rename wire; end-to-end verification on the renamed `utq1` wire remains pending. End-to-end prefill throughput at `B=8, M=4096` currently trails the `mul1` control (`2,911` vs `7,204 tok/s` on GB10; `5,871` vs `11,075 tok/s` on RX 9070 XT) and is under optimization; the flagship Qwen4-35B-A3B URTQ family is now published at [`rdtand/Qwen4-35B-A3B-PrismaQuant-URTQ`](https://huggingface.co/rdtand/Qwen4-35B-A3B-PrismaQuant-URTQ).
 
 ### Historical PACT v2 Validation & Pipeline Receipts
 
@@ -72,7 +73,7 @@ Stage 2: Physical Pricing        ──► exact wire bytes + live resident VRAM
             │                        + A/A-qualified kernel commingling latency (commingling_penalties.v1)
 Stage 3: PACT v2 Exact Solver    ──► pact-solve-rs integer frontier search under wire, VRAM & SLO caps
             │                        (independently repriced & verified against canonical optima)
-Stage 4: Container Export        ──► exported/ (compressed-tensors, Tessera, or PQX / UTQ via pqx_compile)
+Stage 4: Container Export        ──► exported/ (compressed-tensors, Tessera, or PQX / URTQ via pqx_compile)
             │                        (one canonical weight cache — priced bytes == shipped bytes)
 Stage 5: Served Frontier & Gate  ──► held-out full-vocab vLLM KL, PPL, tail (p99/kl_max),
                                      uniform-control dominance, route census & tamper-evident shipcard
@@ -91,8 +92,8 @@ Stage 5: Served Frontier & Gate  ──► held-out full-vocab vLLM KL, PPL, tai
 | Container | Status | Runtime | Formats & Role |
 |---|---|---|---|
 | **`compressed-tensors`** | Production (`main`) | Stock unforked vLLM (`--quantization compressed-tensors`) | Native `NVFP4` (W4A4), `FP8_DYNAMIC` / `FP8_E4M3` (W8A8), `BF16` passthrough, and lossless `FP8_SOURCE` passthrough; CUTLASS kernels on Blackwell. |
-| **`PQX` / `UTQ` (`utq1`)** | On `main` (format-only lane; `prismaquant.pqx_compile`) | Unforked vLLM + out-of-tree `vllm-pqx` / `pqx-ext` plugin (`--quantization pqx`) | CUDA + ROCm unrotated continuous-rate trellis (14 rates: `1.0–7.0` bpw in `0.5`-bit steps, plus `8.0` bpw), native FP8 E4M3, and BF16 leaves in one `pqx-1.0` checkpoint, succeeding Tessera. |
-| **[Tessera](https://github.com/RobTand/tessera)** | Superseded predecessor (retained in `main`) | Unforked vLLM + out-of-tree `tessera.serving` plugin | `T=1`/`T=2` activation contracts (`q256` grid), fail-closed against [`tessera_serving_runtime_pin.json`](prismaquant/tessera_runtime/tessera_serving_runtime_pin.json); retained in `main` for existing export paths and historical validation records while new trellis work moves to `PQX` / `UTQ`. |
+| **`PQX` / `URTQ` (`utq1`)** | On `main` (format-only lane; `prismaquant.pqx_compile`) | Unforked vLLM + out-of-tree `vllm-pqx` / `pqx-ext` plugin (`--quantization pqx`) | CUDA + ROCm unrotated continuous-rate trellis (14 rates: `1.0–7.0` bpw in `0.5`-bit steps, plus `8.0` bpw), native FP8 E4M3, and BF16 leaves in one `pqx-1.0` checkpoint, succeeding Tessera. |
+| **[Tessera](https://github.com/RobTand/tessera)** | Superseded predecessor (retained in `main`) | Unforked vLLM + out-of-tree `tessera.serving` plugin | `T=1`/`T=2` activation contracts (`q256` grid), fail-closed against [`tessera_serving_runtime_pin.json`](prismaquant/tessera_runtime/tessera_serving_runtime_pin.json); retained in `main` for existing export paths and historical validation records while new trellis work moves to `PQX` / `URTQ`. |
 
 *Deprecated and archived containers:*
 - **GGUF** is deprecated with no further enhancements ([historical reference](docs/lanes/gguf.md)).
