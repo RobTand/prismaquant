@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from typing import Mapping
 
@@ -237,20 +238,24 @@ class _KLAccumulator:
         self.agree_all = 0
         self.agree_conf = 0
 
-    def add(self, teacher_lp: torch.Tensor, student_lp: torch.Tensor):
-        # teacher_lp, student_lp: [P, V] fp32 log-probs.
+    @staticmethod
+    def row(teacher_lp: torch.Tensor, student_lp: torch.Tensor) -> dict:
+        # teacher_lp, student_lp: [P, V] fp32 log-probs of one chunk.
         kl = forward_kl_per_token(student_lp, teacher_lp)  # [P]
         t_max_lp, t_arg = teacher_lp.max(dim=-1)
         s_arg = student_lp.argmax(dim=-1)
         conf = t_max_lp.exp() > _CONFIDENT_PROB
         agree = t_arg == s_arg
+        return {"kl_sum": float(kl.sum().item()), "n": int(kl.numel()), "agree_all": int(agree.sum().item()),
+                "kl_conf_sum": float(kl[conf].sum().item()), "n_conf": int(conf.sum().item()),
+                "agree_conf": int((agree & conf).sum().item())}
 
-        self.kl_sum += float(kl.sum().item())
-        self.n += int(kl.numel())
-        self.agree_all += int(agree.sum().item())
-        self.kl_conf_sum += float(kl[conf].sum().item())
-        self.n_conf += int(conf.sum().item())
-        self.agree_conf += int((agree & conf).sum().item())
+    def add_row(self, row: Mapping):
+        for name, value in row.items():
+            setattr(self, name, getattr(self, name) + value)
+
+    def add(self, teacher_lp: torch.Tensor, student_lp: torch.Tensor):
+        self.add_row(self.row(teacher_lp, student_lp))
 
     def result(self) -> dict:
         n = max(self.n, 1)
@@ -304,8 +309,12 @@ def measure_emulated_kl(
     allow_missing_targets: bool = False,
     cache_dir: str | None = None,
     production_cache=None,
+    shard: tuple[int, int] | None = None,
 ) -> dict:
     """Whole-model emulated forward KL-vs-BF16.
+
+    ``shard = (index, count)`` measures one part of the fixed chunks on this replica and returns a shard record.
+    ``join_emulated_kl`` builds the result from the records of all parts.
 
     Args:
       model_path: HF model dir / id (loaded bf16 resident).
@@ -332,6 +341,7 @@ def measure_emulated_kl(
     from prismaquant.model_runtime import initialize_model_runtime
     initialize_model_runtime()
     from transformers import AutoModelForCausalLM, AutoTokenizer
+    from .quality_stage import replica, shard_record, take_shard
 
     torch.manual_seed(0)
     dev = torch.device(device)
@@ -359,21 +369,22 @@ def measure_emulated_kl(
             + (" …" if len(missing) > 20 else "")
             + ". Pass allow_missing_targets=True to tolerate.")
 
+    chosen = take_shard(range(len(chunks)), shard)
     swapper = _WeightSwapper(model, targets, act_emulation=act_emulation, production_cache=production_cache)
     with torch.no_grad():
         # Pass 1 — bf16 teacher log-probs, buffered fp32 on CPU.
         teacher_lp = []
-        for ids in chunks:
+        for ids in (chunks[i] for i in chosen):
             lp = torch.log_softmax(_logits(model, ids.to(dev)).float(), dim=-1)
             teacher_lp.append(lp[0].to("cpu"))
 
         # Pass 2 — swap weights + emulate activations, KL against the buffer.
-        acc = _KLAccumulator()
+        rows = []
         with swapper:
-            for ids, t_lp in zip(chunks, teacher_lp):
+            for ids, t_lp in zip((chunks[i] for i in chosen), teacher_lp, strict=True):
                 s_lp = torch.log_softmax(
                     _logits(model, ids.to(dev)).float(), dim=-1)[0]
-                acc.add(t_lp.to(dev), s_lp)
+                rows.append(_KLAccumulator.row(t_lp.to(dev), s_lp))
 
     fallbacks = {
         f"{q} [{fmt}]": n
@@ -389,32 +400,61 @@ def measure_emulated_kl(
             + (" …" if len(fallbacks) > 20 else "")
             + ". Pass allow_act_fallback=True to tolerate.")
 
-    result = acc.result()
-    if fallbacks:
-        result["act_fallback_counts"] = fallbacks
-    if missing:
-        result["n_targets_missing"] = len(missing)
-        result["missing_targets"] = missing
     assignment = {
         q: (e["format"] if isinstance(e, Mapping) else e)
         for q, e in format_map.items()
     }
     tok_bytes = b"".join(
         c.to(torch.int32).numpy().tobytes() for c in chunks)
-    result["n_targets_swapped"] = len(targets)
-    result["n_targets_matched"] = len(matched)
-    result["provenance"] = {
+    counts = {"n_targets_swapped": len(targets), "n_targets_matched": len(matched)}
+    provenance = {
         "git_commit": _git_commit(),
         "assignment_sha256": DIRECT_ASCII_SPACED_LAX.sha256(assignment),
         "checkpoint_sha256": checkpoint_sha256,
         "render_sha256": swapper.render_sha256,
-        "activation_operations": {q: sorted(ops) for q, ops in swapper.operations.items()},
+        "activation_operations": None,  # _emulated_result sets it from all replicas, in this position.
         "dataset_sha256": _sha256(tok_bytes),
         "seqlen": int(seqlen),
         "max_tokens": int(max_tokens),
         "act_emulation": bool(act_emulation),
     }
-    return result
+    binding = {"chunks": len(chunks), "missing": missing, "counts": counts, "provenance": provenance}
+    evidence = {"fallbacks": fallbacks, "operations": {q: sorted(ops) for q, ops in swapper.operations.items()}}
+    if shard is not None:
+        return shard_record(binding, replica(**evidence), zip(chosen, rows, strict=True))
+    return _emulated_result(binding, rows, [evidence])
+
+
+def _emulated_result(binding, rows, evidence) -> dict:
+    """Reduce the rows of all chunks in chunk order. ``evidence`` has one entry for each replica."""
+    acc = _KLAccumulator()
+    for row in rows:
+        acc.add_row(row)
+    result = acc.result()
+    fallbacks, operations = {}, {}
+    for replica in evidence:
+        for name, n in replica["fallbacks"].items():
+            fallbacks[name] = fallbacks.get(name, 0) + n
+        for name, ops in replica["operations"].items():
+            operations[name] = sorted({*operations.get(name, ()), *ops})
+    if fallbacks:
+        result["act_fallback_counts"] = dict(sorted(fallbacks.items()))
+    if binding["missing"]:
+        result["n_targets_missing"] = len(binding["missing"])
+        result["missing_targets"] = binding["missing"]
+    return {**result, **binding["counts"],
+            "provenance": {**binding["provenance"], "activation_operations": operations}}
+
+
+def join_emulated_kl(records) -> dict:
+    """Build the result of ``measure_emulated_kl`` from the shard records of all chunks."""
+    from .quality_stage import join_shards
+
+    if not records:
+        raise ValueError("emu_forward_kl: no shards")
+    binding = records[0]["binding"]
+    rows = join_shards(range(binding["chunks"]), binding, records)
+    return _emulated_result(binding, rows, [record["replica"] for record in records])
 
 
 # ---------------------------------------------------------------------------
@@ -431,7 +471,23 @@ def _expand_uniform(model, fmt: str, col_weights: dict) -> dict:
     return fmap
 
 
+def _join_main(argv) -> int:
+    from .quality_stage import read_shard
+
+    ap = argparse.ArgumentParser(prog="python -m prismaquant.emu_forward_kl join")
+    ap.add_argument("--output", type=Path, required=True)
+    ap.add_argument("shards", type=Path, nargs="+")
+    args = ap.parse_args(argv)
+    text = json.dumps(join_emulated_kl([read_shard(path.read_bytes()) for path in args.shards]), indent=2)
+    args.output.write_text(text)
+    print(text)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["join"]:
+        return _join_main(argv[1:])
     from prismaquant.model_runtime import initialize_model_runtime
     initialize_model_runtime()
     ap = argparse.ArgumentParser(
@@ -455,7 +511,10 @@ def main(argv: list[str] | None = None) -> int:
                          "match no live Linear instead of raising")
     ap.add_argument("--cache-dir", default=None)
     ap.add_argument("--output", default=None)
+    ap.add_argument("--shard", help="Measure part INDEX/COUNT of the chunks. Write a shard to --output.")
     args = ap.parse_args(argv)
+    if args.shard and not args.output:
+        ap.error("--shard needs --output")
 
     col_weights = {}
     if args.col_weights_pkl:
@@ -478,6 +537,8 @@ def main(argv: list[str] | None = None) -> int:
             for q, fmt in assignment.items()
         }
 
+    from .quality_stage import parse_shard, write_shard
+
     result = measure_emulated_kl(
         args.model, format_map, args.dataset,
         device=args.device, seqlen=args.seqlen, max_tokens=args.max_tokens,
@@ -485,7 +546,11 @@ def main(argv: list[str] | None = None) -> int:
         allow_act_fallback=args.allow_act_fallback,
         allow_missing_targets=args.allow_missing_targets,
         cache_dir=args.cache_dir,
+        shard=parse_shard(args.shard) if args.shard else None,
     )
+    if args.shard:
+        print(write_shard(args.output, result))
+        return 0
     text = json.dumps(result, indent=2)
     if args.output:
         Path(args.output).write_text(text)

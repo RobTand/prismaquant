@@ -1005,6 +1005,7 @@ def measure_assignment_kl(
     stream_ref_log_probs: bool = False,
     use_cuda_graphs: bool | None = None,
     return_per_sequence: bool = False,
+    graph_registry: CUDAGraphRegistry | None = None,
 ) -> float | tuple[float, list[float], dict[str, object]]:
     """Measure assignment KL on the production perturbed-weight path.
 
@@ -1014,7 +1015,11 @@ def measure_assignment_kl(
     carries ``nll_per_sample`` (``None`` under the last-token scope, which has
     no next-token label).  Default ``False`` keeps the historical scalar return
     and does no extra work, so every existing caller is byte-identical.
+
+    Replicas that share one process must each give a private ``graph_registry``:
+    the default registry of the module has one owner.
     """
+    registry = _KL_CUDA_GRAPH_REGISTRY if graph_registry is None else graph_registry
     device = next(model.parameters()).device
     calib_ids = _prepare_kl_tensor_inputs(calib_ids, device)
     if not stream_ref_log_probs:
@@ -1165,7 +1170,7 @@ def measure_assignment_kl(
                             def _forward(batch_ids):
                                 return model(batch_ids).logits[:, -1:, :].clone()
 
-                        logits = _KL_CUDA_GRAPH_REGISTRY.run(
+                        logits = registry.run(
                             "assignment-kl-forward",
                             graph_key,
                             _forward,

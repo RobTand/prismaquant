@@ -598,15 +598,13 @@ def _shard_windows(spec, count, group=1):
     """The gate windows that this replica scores: all of them without a ``shard``."""
     if "shard" not in spec:
         return list(range(count))
-    from .quality_stage import shard_ids
+    from .quality_stage import take_shard
 
     shard = spec["shard"]
     require(isinstance(shard, dict) and shard.keys() == {"index", "count", "replica"}
             and all(type(shard[k]) is int for k in ("index", "count")) and 0 <= shard["index"] < shard["count"],
             "invalid gate shard")
-    ids = shard_ids(range(count), shard["count"], group=group)[shard["index"]]
-    require(ids, "empty gate shard")
-    return ids
+    return take_shard(range(count), (shard["index"], shard["count"]), group=group)
 
 
 def _shard_binding(spec, state):

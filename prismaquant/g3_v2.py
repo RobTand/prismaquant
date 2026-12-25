@@ -18,7 +18,7 @@ from .g3_numerics import token_kl
 from .quality_replay import (
     _g3_fidelity, _g3_json, _g3_positive, finite_number, g3_inputs, read_binding,
 )
-from .quality_stage import SCHEMA, artifact, cli, g3_candidate_binding
+from .quality_stage import SCHEMA, artifact, cli, g3_candidate_binding, join_shards, replica, shard_record, take_shard
 
 
 def _array(row, shape, *, verify):
@@ -283,14 +283,17 @@ def _stream(config, protocol, inputs, consume):
         runner.shutdown()
 
 
-def measure_g3(config, output):
+def measure_g3(config, output, *, shard=None):
+    """Measure all windows, or return the shard record of part ``shard = (index, count)``."""
     protocol, teacher, inputs, names, device, retained = prepare_g3(config)
+    chosen = take_shard(range(len(inputs)), shard)
     rows, agreements, details = [], [], []
     next_window = 0
     def consume(index, logits):
         nonlocal next_window
         if index != next_window:
             raise ValueError("candidate output order changed")
+        next_window, index = next_window + 1, chosen[index]
         if retained is None:
             shape = (1, protocol["context_length"]+len(protocol["prefix_ids"]), protocol["vocab_size"])
             if tuple(logits.shape) != shape:
@@ -309,17 +312,45 @@ def measure_g3(config, output):
             "teacher_file_sha256": trow["file_sha256"],
             "teacher_array_sha256": bytes_sha256hex(memoryview(array).cast("B")),
             "candidate_array_sha256": bytes_sha256hex(memoryview(raw.cpu().numpy()).cast("B"))})
-        next_window += 1
     with torch.inference_mode():
         if retained is not None:
-            for index, row in enumerate(retained["arrays"]):
-                array = _array(row, (protocol["context_length"]-1, protocol["vocab_size"]), verify=True)
+            for index, window in enumerate(chosen):
+                array = _array(retained["arrays"][window], (protocol["context_length"]-1, protocol["vocab_size"]), verify=True)
                 consume(index, torch.from_numpy(np.array(array, copy=True)).to(device))
             execution = {"backend": "retained_logits", "candidate_receipt": config["candidate"]["receipt"]}
         else:
-            execution = _stream(config, protocol, inputs, consume)
-    if next_window != protocol["window_count"]:
+            execution = _stream(config, protocol, [inputs[i] for i in chosen], consume)
+    if next_window != len(chosen):
         raise ValueError("candidate omitted paired windows")
+    if shard is not None:
+        owner = replica(source_prefetch=execution.pop("source_prefetch", None))
+        return shard_record(_shard_binding(config, execution), owner, (
+            (names[i], {"kl": kl.tolist(), "agreement": agree.tolist(), "detail": detail})
+            for i, kl, agree, detail in zip(chosen, rows, agreements, details, strict=True)))
+    return _g3_facts(config, output, protocol, teacher, names, device, execution, rows, agreements, details)
+
+
+def _shard_binding(config, execution):
+    return {"config": config, "execution": execution, "torch": torch.__version__}
+
+
+def join_g3(config, output, shards):
+    """Compute the result from the shards of all windows, on the device of the configuration.
+
+    The reductions run on that device because the replay of the result repeats them there.
+    """
+    protocol, teacher, _, names, device, _ = prepare_g3(config)
+    execution = shards[0]["binding"]["execution"]
+    rows = join_shards(names, _shard_binding(config, execution), shards)
+    if config["candidate"]["backend"] == "streamed":
+        execution = execution | {"source_prefetch": [shard["replica"]["source_prefetch"] for shard in shards]}
+    return _g3_facts(config, output, protocol, teacher, names, device, execution,
+                     [torch.tensor(row["kl"], dtype=torch.float64, device=device) for row in rows],
+                     [torch.tensor(row["agreement"], dtype=torch.bool, device=device) for row in rows],
+                     [row["detail"] for row in rows])
+
+
+def _g3_facts(config, output, protocol, teacher, names, device, execution, rows, agreements, details):
     from .g3_numerics import g3_summary
     metrics, values, agreement_values, means, top1_means = g3_summary(rows, agreements)
     for row, mean, top1 in zip(details, means, top1_means, strict=True):
@@ -390,7 +421,7 @@ def main(argv=None):
             parser.error(str(error))
         print(report)
         return 0
-    return cli("g3_v2", measure_g3, preflight_g3, argv)
+    return cli("g3_v2", measure_g3, preflight_g3, argv, join=join_g3)
 
 
 if __name__ == "__main__":

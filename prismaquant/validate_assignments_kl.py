@@ -21,11 +21,13 @@ import os
 import pickle
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 import torch
@@ -91,7 +93,10 @@ from prismaquant.source_prefetch import (
     _available_memory_bytes,
     prefetch_safetensors_checkpoint,
 )
-from .digests import DIRECT_UTF8_STRICT, file_digest_sha256hex
+from .campaign_tier_store import AsyncDoubleBufferedPrefetcher
+from .digests import DIRECT_UTF8_STRICT, bytes_sha256hex, file_digest_sha256hex, file_sha256hex
+from .io_engine import ENGINE
+from .quality_stage import join_shards, parse_shard, read_shard, replica, shard_record, take_shard, write_shard
 
 
 def _load_probe_stats(path: str | Path, *, calib_hashes_out: set | None = None) -> dict:
@@ -488,6 +493,21 @@ def _temporary_env(name: str, value: str):
             os.environ.pop(name, None)
         else:
             os.environ[name] = previous
+
+
+_EXTERNAL_WEIGHTS = threading.Lock()
+
+
+@contextmanager
+def _external_weight_management():
+    """Set the process-global switch of the in-place path. A second in-place replica needs its own process."""
+    if not _EXTERNAL_WEIGHTS.acquire(blocking=False):
+        raise RuntimeError("in-place KL replicas must run in separate processes")
+    try:
+        with _temporary_env("PRISMAQUANT_EXTERNAL_WEIGHT_MANAGEMENT", "1"):
+            yield
+    finally:
+        _EXTERNAL_WEIGHTS.release()
 
 
 def _git_provenance() -> dict[str, object]:
@@ -930,38 +950,96 @@ class _SpilledRefLogProbs:
     pool on this box, so host-resident and device-resident cost the same bytes.
     Disk is the only place that is genuinely elsewhere.
 
-    Written one sequence at a time as they are produced, so even building the
-    references never holds more than a single sequence (~508 MiB). Reads are
-    one sequence at a time too; the consumer already does ``.to(device)`` on
-    what it gets back, so a CPU tensor from disk drops straight in.
+    The IO engine saves and hashes at most two sequences behind the forward, and
+    reads one sequence ahead of the consumer. A read that differs from the digest
+    of its save is refused. The constructor joins every save, so the references are
+    complete before the in-place install. The consumer already does ``.to(device)``
+    on what it gets back, so a CPU tensor from disk drops straight in.
     """
 
     @torch.no_grad()
     def __init__(self, model, calib_ids, device, *, kl_scope: str, out_dir: Path):
         import torch.nn.functional as F
 
-        out_dir.mkdir(parents=True, exist_ok=True)
-        self._paths: list[Path] = []
-        self._bytes = 0
-        for i in range(calib_ids.size(0)):
-            batch = calib_ids[i:i + 1].to(device)
-            logits = model(batch).logits
-            if kl_scope == "last_token":
-                logits = logits[:, -1:, :]
-            # fp32 deliberately: kl_divergence upcasts to fp32 anyway, and the
-            # teacher is the reference the whole metric is defined against.
-            lp = F.log_softmax(logits.float(), dim=-1).to("cpu")
-            path = out_dir / f"ref_{i:04d}.pt"
+        def save(lp, path):
             torch.save(lp, path)
-            self._paths.append(path)
-            self._bytes += lp.numel() * lp.element_size()
-            del logits, lp
+            return path, file_sha256hex(path)
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        files, count, size = [], calib_ids.size(0), 0
+        with closing(AsyncDoubleBufferedPrefetcher(ENGINE.submit, slots=2)) as writes:
+            for i in range(count):
+                batch = calib_ids[i:i + 1].to(device)
+                logits = model(batch).logits
+                if kl_scope == "last_token":
+                    logits = logits[:, -1:, :]
+                # fp32 deliberately: kl_divergence upcasts to fp32 anyway, and the
+                # teacher is the reference the whole metric is defined against.
+                lp = F.log_softmax(logits.float(), dim=-1).to("cpu")
+                size += lp.numel() * lp.element_size()
+                if i >= writes.slots:
+                    files.append(writes.take(i - writes.slots))
+                writes.ahead(i, save, lp, out_dir / f"ref_{i:04d}.pt")
+                del logits, lp
+            files.extend(writes.take(i) for i in range(len(files), count))
+        self._hold(files, size)
+
+    def _hold(self, files, size, record_sha256=None):
+        self._files, self._bytes, self.record_sha256 = files, size, record_sha256
+        self._reads = AsyncDoubleBufferedPrefetcher(ENGINE.submit, slots=1)
+
+    @classmethod
+    def shared(cls, root: Path, binding: Mapping, model, calib_ids, device, *, kl_scope: str):
+        """Open the one record set of this draw, or produce and publish it.
+
+        A directory rename publishes the complete set. A replica that finishes second drops its own set
+        and reads the published one, so all jobs of a draw use the same teacher bytes.
+        """
+        root.mkdir(parents=True, exist_ok=True)
+        target = root / DIRECT_UTF8_STRICT.sha256(binding)
+        if not target.exists():
+            stage = Path(tempfile.mkdtemp(prefix=".refs-", dir=root))
+            try:
+                made = cls(model, calib_ids, device, kl_scope=kl_scope, out_dir=stage)
+                (stage / "refs.json").write_bytes(DIRECT_UTF8_STRICT.encoded({
+                    "binding": binding, "bytes": made.nbytes,
+                    "files": [[path.name, digest] for path, digest in made._files]}))
+                try:
+                    os.rename(stage, target)
+                except OSError:
+                    if not target.exists():
+                        raise
+            finally:
+                shutil.rmtree(stage, ignore_errors=True)
+        raw = (target / "refs.json").read_bytes()
+        record = json.loads(raw)
+        if record["binding"] != binding or len(record["files"]) != calib_ids.size(0):
+            raise ValueError(f"teacher records belong to a different draw: {target}")
+        refs = cls.__new__(cls)
+        refs._hold([(target / name, digest) for name, digest in record["files"]], record["bytes"], bytes_sha256hex(raw))
+        return refs
+
+    def _load(self, i: int) -> torch.Tensor:
+        path, digest = self._files[i]
+        with path.open("rb") as stream:
+            if file_digest_sha256hex(stream) != digest:
+                raise ValueError(f"spilled teacher record differs from its digest: {path}")
+            stream.seek(0)
+            return torch.load(stream, map_location="cpu", weights_only=True)
+
+    def close(self) -> None:
+        self._reads.close()
 
     def __len__(self) -> int:
-        return len(self._paths)
+        return len(self._files)
 
     def __getitem__(self, i: int) -> torch.Tensor:
-        return torch.load(self._paths[i], map_location="cpu", weights_only=True)
+        for key in [key for key in self._reads.pending if key != i]:
+            self._reads.discard(key)
+        value = self._reads.take(i) if i in self._reads else self._load(i)
+        if i + 1 < len(self):
+            self._reads.ahead(i + 1, self._load, i + 1)
+        return value
 
     @property
     def nbytes(self) -> int:
@@ -1087,7 +1165,7 @@ def _measure_inplace_assignment_kl(
 
         registry = _KL_CUDA_GRAPH_REGISTRY
 
-    with _temporary_env("PRISMAQUANT_EXTERNAL_WEIGHT_MANAGEMENT", "1"):
+    with _external_weight_management():
         hooks.install()
         try:
             for i in range(calib_ids.size(0)):
@@ -1136,7 +1214,69 @@ def _measure_inplace_assignment_kl(
     return sum(values) / max(len(values), 1), list(values), stats
 
 
+def _assignment_result(part, runs, *, kl_scope, mode, purpose, ucb_z):
+    """Build one result row from the runs of all repeats, in repeat order."""
+    kl, nll = ([run[key] for run in runs] for key in ("kl_per_sample", "nll_per_sample"))
+    # Both the pooled and the per-repeat series: --tail-eta auto derives its slack from the between-seed spread.
+    summary = _kl_repeat_summary(
+        [run["kl"] for run in runs], ucb_z=ucb_z,
+        kl_per_sample=[v for chunk in kl for v in chunk], nll_per_sample=[v for chunk in nll for v in chunk],
+        kl_per_sample_repeats=kl, nll_per_sample_repeats=nll)
+    result = _measured_assignment_row(
+        part["row"], summary, part["bpp"], kl_scope=kl_scope, mode=mode,
+        replay_runs=[{"repeat": repeat, **run["replay"]} for repeat, run in enumerate(runs)],
+        read_gb_per_token=part["read_gb_per_token"])
+    result["measurement_purpose"] = purpose
+    result.update(part["extra"])
+    if runs[0]["prefetch"] is not None:
+        result["production_cache_prefetch"] = runs[0]["prefetch"]
+    return result
+
+
+def join_kl_shards(records) -> dict:
+    """Build the validation document from the shards of all (assignment, repeat) jobs.
+
+    Each job holds the complete sequence series of one repeat. Every percentile and maximum is computed here
+    from the complete series. A shard never supplies one.
+    """
+    if not records:
+        raise ValueError("no KL shards")
+    binding = records[0]["binding"]
+    out, parts = dict(binding["document"]), binding["parts"]
+    sequences = binding["sequences"]
+    repeats = len(sequences)
+    runs = join_shards(range(len(parts) * repeats), binding, records)
+    for repeat in range(repeats):
+        if len({run["teacher_record_sha256"] for run in runs[repeat::repeats]}) != 1:
+            raise ValueError(f"the jobs of repeat {repeat} read different teacher records")
+        for run in runs[repeat::repeats]:
+            if len(run["kl_per_sample"]) != sequences[repeat] or len(run["nll_per_sample"]) not in (0, sequences[repeat]):
+                raise ValueError(f"a KL shard has an incomplete sequence population for repeat {repeat}")
+    out["source_prefetch"] = [record["replica"]["source_prefetch"] for record in records if any(
+        key == 0 for key, _ in record["units"])][0]
+    out["results"] = [_assignment_result(
+        part, runs[a * repeats:(a + 1) * repeats], kl_scope=out["calibration"]["kl_scope"],
+        mode=out["assignment_materialization"], purpose=out["calibration"]["measurement_purpose"],
+        ucb_z=binding["kl_ucb_z"]) for a, part in enumerate(parts)]
+    return out
+
+
+def _join_main(argv) -> int:
+    parser = argparse.ArgumentParser(prog="python -m prismaquant.validate_assignments_kl join")
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("shards", type=Path, nargs="+")
+    args = parser.parse_args(argv)
+    out = join_kl_shards([read_shard(path.read_bytes()) for path in args.shards])
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(out, indent=2) + "\n")
+    print(f"[validate-kl] joined {len(args.shards)} shards into {args.output}", flush=True)
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["join"]:
+        return _join_main(argv[1:])
     with ExitStack() as resources:
         return _run_kl_validation(argv, resources)
 
@@ -1240,6 +1380,13 @@ def _run_kl_validation(argv, resources) -> int:
     )
     parser.add_argument("--work-dir", default=None)
     parser.add_argument(
+        "--shard", type=parse_shard,
+        help="Measure part INDEX/COUNT of the (assignment, repeat) jobs in this process and write a shard to "
+             "--output. Give every shard the same arguments, then run the 'join' command. Needs --teacher-records.")
+    parser.add_argument(
+        "--teacher-records", type=Path,
+        help="Durable directory for the pinned teacher log-probs of each draw. The replicas share it.")
+    parser.add_argument(
         "--source-prefetch",
         choices=("off", "auto", "require"),
         default="require",
@@ -1312,6 +1459,8 @@ def _run_kl_validation(argv, resources) -> int:
     parser.add_argument("--allow-pinned", help="Comma-separated profile pins to lift, as in ALLOW_PINNED.")
     parser.add_argument("--ignore", nargs="*", help="Use this exact passthrough list, as in native export.")
     args = parser.parse_args(argv)
+    if args.shard and args.teacher_records is None:
+        parser.error("--shard needs --teacher-records: all replicas must read the same teacher bytes")
 
     if args.disable_frozen_weight_cache:
         # NB: module-level `os` (do NOT `import os` here — a local import would
@@ -1554,6 +1703,8 @@ def _run_kl_validation(argv, resources) -> int:
                 )
         model.eval()
         model_device = next(model.parameters()).device
+        repeat_count = len(calib_repeats)
+        jobs = take_shard(range(len(assignments) * repeat_count), args.shard)
         materialization_mode = args.assignment_materialization
         if materialization_mode == "auto":
             if production_cache is not None and len(assignments) == 1:
@@ -1584,7 +1735,12 @@ def _run_kl_validation(argv, resources) -> int:
         # (see _SpilledRefLogProbs), so spill to disk as soon as there is more
         # than one. repeats==1 keeps the historical in-memory path byte for
         # byte, so no existing single-repeat artifact changes.
-        if len(calib_repeats) > 1:
+        if args.teacher_records is not None:
+            ref_log_prob_repeats = [None if idx not in {job % repeat_count for job in jobs} else _SpilledRefLogProbs.shared(
+                args.teacher_records, {"calib_hash": calib_provenance["calib_repeat_hashes"][idx], "kl_scope": args.kl_scope,
+                                       "source_binding": expected_source_binding},
+                model, calib_ids, model_device, kl_scope=args.kl_scope) for idx, calib_ids in enumerate(calib_repeats)]
+        elif len(calib_repeats) > 1:
             _ref_dir = Path(tempfile.mkdtemp(
                 prefix="prismaquant_refs_", dir=str(work_root)))
             # These are pure scratch and they are LARGE -- 8.14 GiB per repeat
@@ -1623,6 +1779,10 @@ def _run_kl_validation(argv, resources) -> int:
                 )
                 for calib_ids in calib_repeats
             ]
+
+        for refs in ref_log_prob_repeats:
+            if isinstance(refs, _SpilledRefLogProbs):
+                resources.callback(refs.close)
 
         # M4: lazily render each frontier point's packed experts into the
         # shared cache BEFORE the strict gate. The format-menu build renders
@@ -1668,6 +1828,10 @@ def _run_kl_validation(argv, resources) -> int:
                 }
                 if not _expert_ra:
                     continue
+                if args.shard:
+                    raise RuntimeError(
+                        f"assignment '{_label}' needs {len(_expert_ra)} lazy packed-expert renders. The gap-fill rewrites "
+                        "the shared cache index, so fill the cache before you start the shards.")
                 print(
                     f"[validate-kl/M4] '{_label}': lazy-rendering "
                     f"{len(_expert_ra)} packed-expert tensor(s) at "
@@ -1778,8 +1942,8 @@ def _run_kl_validation(argv, resources) -> int:
                         + _hint
                     )
 
-        results = []
-        for assignment, row in assignments:
+        results, parts, measured = [], [], {}
+        for number, (assignment, row) in enumerate(assignments):
             label, path = row["label"], row["path"]
             replay_assignment = {name: fmt for name, fmt in assignment.items() if name not in sidecar_shapes}
             torch.cuda.empty_cache() if torch.cuda.is_available() else None
@@ -1788,6 +1952,16 @@ def _run_kl_validation(argv, resources) -> int:
                 production_cache,
                 assignment,
             )
+            extra = {} if costs is None else {"mse": _assignment_cost_summary(costs, assignment, stats=stats)}
+            if cache_diagnostics is not None:
+                extra["production_cache_diagnostics"] = cache_diagnostics
+            parts.append({
+                "row": row, "bpp": bpp_by_row[row["label"], row["path"]], "extra": extra,
+                "read_gb_per_token": read_traffic.assignment_read_traffic_claim(
+                    assignment, stats, model_path=args.model, profile=profile, context=f"assignment {label!r} ({path})")})
+            own = [job % repeat_count for job in jobs if job // repeat_count == number]
+            if not own:
+                continue
             if (
                 production_cache is not None
                 and args.production_cache_prefetch != "off"
@@ -1820,20 +1994,8 @@ def _run_kl_validation(argv, resources) -> int:
                         progress=True,
                         log_prefix="[validate-kl]",
                     )
-            kl_values: list[float] = []
-            # R9: per-sequence KL / token NLL concatenated across repeats. Both
-            # fall out of the same forwards the mean already paid for. The
-            # per-repeat nesting is kept as well (same values, not pooled) so
-            # the tail's between-seed spread is recoverable — that spread is
-            # what `--tail-eta auto` derives the veto slack from.
-            kl_per_sample: list[float] = []
-            nll_per_sample: list[float] = []
-            kl_per_sample_repeats: list[list[float]] = []
-            nll_per_sample_repeats: list[list[float]] = []
-            replay_runs: list[dict[str, object]] = []
-            for repeat_idx, (calib_ids, ref_log_probs) in enumerate(
-                zip(calib_repeats, ref_log_prob_repeats, strict=True)
-            ):
+            for repeat_idx in own:
+                calib_ids, ref_log_probs = calib_repeats[repeat_idx], ref_log_prob_repeats[repeat_idx]
                 if materialization_mode == "inplace":
                     kl_value, kl_seq, replay_stats = _measure_inplace_assignment_kl(
                         model,
@@ -1851,8 +2013,9 @@ def _run_kl_validation(argv, resources) -> int:
                         # Install the weights once. The install is one-way and
                         # the model is not reloaded between repeats, so it is
                         # still holding this assignment; repeats change only
-                        # the calibration draw.
-                        materialize=(repeat_idx == 0),
+                        # the calibration draw. A shard installs on its own
+                        # first repeat, which is not always repeat 0.
+                        materialize=(repeat_idx == own[0]),
                     )
                 else:
                     kl_value, kl_seq, replay_stats = measure_assignment_kl(
@@ -1872,42 +2035,18 @@ def _run_kl_validation(argv, resources) -> int:
                         stream_ref_log_probs=args.kl_scope == "full_sequence",
                         return_per_sequence=True,
                     )
-                kl_values.append(float(kl_value))
-                kl_this_repeat = [float(v) for v in kl_seq]
-                kl_per_sample.extend(kl_this_repeat)
-                kl_per_sample_repeats.append(kl_this_repeat)
                 replay_stats = dict(replay_stats)
-                nll_this_repeat = [
-                    float(v) for v in (replay_stats.pop("nll_per_sample", None) or [])
-                ]
-                nll_per_sample.extend(nll_this_repeat)
-                nll_per_sample_repeats.append(nll_this_repeat)
-                replay_runs.append({
-                    "repeat": int(repeat_idx),
-                    **replay_stats,
-                })
-            kl_summary = _kl_repeat_summary(
-                kl_values,
-                ucb_z=float(args.kl_ucb_z),
-                kl_per_sample=kl_per_sample,
-                nll_per_sample=nll_per_sample,
-                kl_per_sample_repeats=kl_per_sample_repeats,
-                nll_per_sample_repeats=nll_per_sample_repeats,
-            )
-            kl = float(kl_summary["kl_mean"])
-            bpp_details = bpp_by_row[row["label"], row["path"]]
-            result = _measured_assignment_row(
-                row, kl_summary, bpp_details, kl_scope=args.kl_scope, mode=materialization_mode, replay_runs=replay_runs,
-                read_gb_per_token=read_traffic.assignment_read_traffic_claim(
-                    assignment, stats, model_path=args.model, profile=profile, context=f"assignment {label!r} ({path})"),
-            )
-            result["measurement_purpose"] = args.measurement_purpose
-            if costs is not None:
-                result["mse"] = _assignment_cost_summary(costs, assignment, stats=stats)
-            if cache_diagnostics is not None:
-                result["production_cache_diagnostics"] = cache_diagnostics
-            if prefetch_stats is not None:
-                result["production_cache_prefetch"] = prefetch_stats
+                nll = replay_stats.pop("nll_per_sample", None) or []
+                measured[number * repeat_count + repeat_idx] = {
+                    "kl": float(kl_value), "kl_per_sample": [float(v) for v in kl_seq],
+                    "nll_per_sample": [float(v) for v in nll], "replay": replay_stats,
+                    "prefetch": prefetch_stats if repeat_idx == own[0] else None}
+            if args.shard:
+                continue
+            result = _assignment_result(
+                parts[-1], [measured[number * repeat_count + repeat] for repeat in own], kl_scope=args.kl_scope,
+                mode=materialization_mode, purpose=args.measurement_purpose, ucb_z=float(args.kl_ucb_z))
+            kl = float(result["kl_mean"])
             results.append(result)
             mse_msg = ""
             if costs is not None:
@@ -1972,6 +2111,15 @@ def _run_kl_validation(argv, resources) -> int:
             "source_prefetch": source_prefetch_stats,
             "results": results,
         }
+        if args.shard:
+            owner = replica(source_prefetch=out.pop("source_prefetch"))
+            del out["results"]
+            binding = {"document": out, "parts": parts, "kl_ucb_z": float(args.kl_ucb_z),
+                       "sequences": [int(ids.size(0)) for ids in calib_repeats]}
+            for job in jobs:
+                measured[job]["teacher_record_sha256"] = ref_log_prob_repeats[job % repeat_count].record_sha256
+            print(write_shard(args.output, shard_record(binding, owner, [(job, measured[job]) for job in jobs])), flush=True)
+            return 0
         output = Path(args.output)
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(out, indent=2) + "\n")

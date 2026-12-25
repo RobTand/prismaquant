@@ -27,6 +27,15 @@ def shard_ids(population, count, *, group=1):
     return [ids[a:b] for a, b in zip(ends, ends[1:])]
 
 
+def take_shard(population, shard, *, group=1):
+    """Return the units of part ``shard = (index, count)``, or all units without a shard."""
+    if shard is None:
+        return list(population)
+    if not (ids := shard_ids(population, shard[1], group=group)[shard[0]]):
+        raise ValueError(f"validation shard {shard[0]}/{shard[1]} has no units")
+    return ids
+
+
 def parse_shard(value):
     """Read ``INDEX/COUNT`` from a command line."""
     index, count = map(int, value.split("/"))
@@ -130,6 +139,13 @@ def map_replicas(population, binding, replicas, score, *, group=1, map_fn=map):
     population = list(population)
     return join_shards(population, binding, map_fn(run, list(zip(
         replicas, shard_ids(population, len(replicas), group=group), strict=True))))
+
+
+def concurrent_map(fn, jobs):
+    """A ``map_fn`` for handles that wait on another process, such as HTTP endpoints. The IO engine owns the threads."""
+    from .io_engine import ordered_io_windows
+    jobs = list(jobs)
+    return (value for _, value in ordered_io_windows(jobs, lambda pool, job: pool.submit(fn, job).result, len(jobs) or 1))
 
 
 def evaluate_criteria(metrics, criteria):
