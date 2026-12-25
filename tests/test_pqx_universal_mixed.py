@@ -21,8 +21,8 @@ from prismaquant.pqx_native_encode import (
     encode_native_pqx_leaf,
     render_native_pqx_weight,
 )
-from prismaquant.utq_spec import validate_pqx_1_0
-from tests.pqx_release_fixtures import CONFIG, PRIVATE, utq
+from prismaquant.urtq_spec import validate_pqx_1_0
+from tests.pqx_release_fixtures import CONFIG, PRIVATE, urtq
 
 
 @pytest.mark.parametrize("fmt", ["BF16", "FP8_E4M3", "FP8_E4M3_BLOCK"])
@@ -76,7 +76,7 @@ def test_native_encoder_fail_closed_checks():
 
 
 def test_universal_mixed_compile_pqx_checkpoint_roundtrips_through_vllm_pqx(tmp_path):
-    """Single pqx-1.0 checkpoint combining UTQ1 + FP8 (channel & block) + BF16
+    """Single pqx-1.0 checkpoint combining URTQ1 + FP8 (channel & block) + BF16
     across standalone Linear, stacked QKV/gate_up, and heterogeneous FusedMoE compiles and validates cleanly."""
     from vllm_pqx.spec import load_and_validate_checkpoint
 
@@ -85,7 +85,7 @@ def test_universal_mixed_compile_pqx_checkpoint_roundtrips_through_vllm_pqx(tmp_
     src.mkdir()
     h, inter = 128, 128
     leaf_shapes = {
-        # Stacked QKV: UTQ1 + FP8_E4M3 + FP8_E4M3_BLOCK
+        # Stacked QKV: URTQ1 + FP8_E4M3 + FP8_E4M3_BLOCK
         "model.layers.0.self_attn.q_proj": (h, h),
         "model.layers.0.self_attn.k_proj": (h, h),
         "model.layers.0.self_attn.v_proj": (h, h),
@@ -96,7 +96,7 @@ def test_universal_mixed_compile_pqx_checkpoint_roundtrips_through_vllm_pqx(tmp_
         "model.layers.0.mlp.up_proj": (inter, h),
         # Standalone Linear: BF16
         "model.layers.0.mlp.down_proj": (h, inter),
-        # Heterogeneous FusedMoE experts: E0=UTQ1, E1=FP8_E4M3, E2=E3=E4=FP8_E4M3_BLOCK, E5=BF16
+        # Heterogeneous FusedMoE experts: E0=URTQ1, E1=FP8_E4M3, E2=E3=E4=FP8_E4M3_BLOCK, E5=BF16
         "model.layers.1.mlp.experts.0.gate_proj": (inter, h),
         "model.layers.1.mlp.experts.0.up_proj": (inter, h),
         "model.layers.1.mlp.experts.0.down_proj": (h, inter),
@@ -124,31 +124,31 @@ def test_universal_mixed_compile_pqx_checkpoint_roundtrips_through_vllm_pqx(tmp_
     pool = tmp_path / "pool"
     cache = PqxCache(pool)
 
-    def put_utq(leaf_name: str, k: int, n: int) -> dict:
-        entry = utq(4, k=k, n=n)
+    def put_urtq(leaf_name: str, k: int, n: int) -> dict:
+        entry = urtq(4, k=k, n=n)
         key = CacheKey(
-            leaf_name, 4, "utq1_cubic", "src", "cal", "enc", 0.025, 19021, "refit_p2", "ieee_fp32",
-            quant_format="utq1", scale_fit="kl_kfac_full",
+            leaf_name, 4, "urtq1_cubic", "src", "cal", "enc", 0.025, 19021, "refit_p2", "ieee_fp32",
+            quant_format="urtq1", scale_fit="kl_kfac_full",
         )
         cache.put_tensors(key, entry.tensors)
         return dict(
-            format="UTQ1_KA4_M0000",
+            format="URTQ1_KA4_M0000",
             cache_key=asdict(key),
             size=cache.get(key)["size"],
             sha256=cache.entry_digests(key)[0],
         )
 
     allocation = {
-        "model.layers.0.self_attn.q_proj": put_utq("model.layers.0.self_attn.q_proj", h, h),
+        "model.layers.0.self_attn.q_proj": put_urtq("model.layers.0.self_attn.q_proj", h, h),
         "model.layers.0.self_attn.k_proj": dict(format="FP8_E4M3"),
         "model.layers.0.self_attn.v_proj": dict(format="FP8_E4M3_BLOCK"),
         "model.layers.0.self_attn.o_proj": dict(format="FP8_E4M3_BLOCK"),
         "model.layers.0.mlp.gate_proj": dict(format="FP8_E4M3"),
         "model.layers.0.mlp.up_proj": dict(format="FP8_E4M3_BLOCK"),
         "model.layers.0.mlp.down_proj": dict(format="BF16"),
-        "model.layers.1.mlp.experts.0.gate_proj": put_utq("model.layers.1.mlp.experts.0.gate_proj", h, inter),
-        "model.layers.1.mlp.experts.0.up_proj": put_utq("model.layers.1.mlp.experts.0.up_proj", h, inter),
-        "model.layers.1.mlp.experts.0.down_proj": put_utq("model.layers.1.mlp.experts.0.down_proj", inter, h),
+        "model.layers.1.mlp.experts.0.gate_proj": put_urtq("model.layers.1.mlp.experts.0.gate_proj", h, inter),
+        "model.layers.1.mlp.experts.0.up_proj": put_urtq("model.layers.1.mlp.experts.0.up_proj", h, inter),
+        "model.layers.1.mlp.experts.0.down_proj": put_urtq("model.layers.1.mlp.experts.0.down_proj", inter, h),
         "model.layers.1.mlp.experts.1.gate_proj": dict(format="FP8_E4M3"),
         "model.layers.1.mlp.experts.1.up_proj": dict(format="FP8_E4M3"),
         "model.layers.1.mlp.experts.1.down_proj": dict(format="FP8_E4M3"),
@@ -168,7 +168,7 @@ def test_universal_mixed_compile_pqx_checkpoint_roundtrips_through_vllm_pqx(tmp_
 
     out = tmp_path / "release"
     result = compile_pqx_checkpoint(src, pool, allocation, out, private=PRIVATE, sidecar_compression="zstd")
-    assert set(result["summary"]["must_understand"]) >= {"custom_rotation", "native_fp8_fp4", "utq1"}
+    assert set(result["summary"]["must_understand"]) >= {"custom_rotation", "native_fp8_fp4", "urtq1"}
 
     # Validate via prismaquant validator AND via pinned vllm_pqx reader
     shards, markers, _, _ = read_checkpoint_headers(out)
@@ -178,13 +178,13 @@ def test_universal_mixed_compile_pqx_checkpoint_roundtrips_through_vllm_pqx(tmp_
 
     spec = load_and_validate_checkpoint(out)
     formats_found = {leaf.quant_format for leaf in spec.leaves.values()}
-    assert formats_found == {"utq1", "fp8_e4m3", "bf16"}
+    assert formats_found == {"urtq1", "fp8_e4m3", "bf16"}
     assert spec.leaves["model.layers.0.self_attn.v_proj"].plan.weight_scale_name == "weight_scale_inv"
     assert spec.leaves["model.layers.0.mlp.gate_proj"].plan.weight_scale_name == "weight_scale"
 
 
 def test_binder_admits_native_and_heterogeneous_moe_experts_and_enforces_tokens():
-    """validate_pqx_assignment supports all-native and heterogeneous UTQ1+native+BF16 MoE with exact bytes."""
+    """validate_pqx_assignment supports all-native and heterogeneous URTQ1+native+BF16 MoE with exact bytes."""
     units = {}
     for e in range(4):
         for p in ("gate", "up", "down"):
@@ -216,8 +216,8 @@ def test_binder_admits_native_and_heterogeneous_moe_experts_and_enforces_tokens(
             compat_profile="extended", must_understand=[], runtime=PQX_RUNTIME,
         )
 
-    # Heterogeneous MoE with ONE UTQ1 rate + native formats does NOT require per_expert_mixed_k (P1-16)
-    per_e = {0: "UTQ1_KA4_M0000", 1: "FP8_E4M3", 2: "FP8_E4M3_BLOCK", 3: "BF16"}
+    # Heterogeneous MoE with ONE URTQ1 rate + native formats does NOT require per_expert_mixed_k (P1-16)
+    per_e = {0: "URTQ1_KA4_M0000", 1: "FP8_E4M3", 2: "FP8_E4M3_BLOCK", 3: "BF16"}
     mixed = {n: per_e[roles[n][1]] for n in units}
     wire_m, res_m = validate_pqx_assignment(
         mixed, units, roles, True, 2,
@@ -225,9 +225,9 @@ def test_binder_admits_native_and_heterogeneous_moe_experts_and_enforces_tokens(
     )
     assert wire_m > 0 and res_m[0] == res_m[1]
 
-    # TWO distinct UTQ1 rates + native experts DOES require per_expert_mixed_k
-    per_e_two_utq = {0: "UTQ1_KA4_M0000", 1: "UTQ1_KA3_M0000", 2: "FP8_E4M3_BLOCK", 3: "BF16"}
-    mixed_two = {n: per_e_two_utq[roles[n][1]] for n in units}
+    # TWO distinct URTQ1 rates + native experts DOES require per_expert_mixed_k
+    per_e_two_urtq = {0: "URTQ1_KA4_M0000", 1: "URTQ1_KA3_M0000", 2: "FP8_E4M3_BLOCK", 3: "BF16"}
+    mixed_two = {n: per_e_two_urtq[roles[n][1]] for n in units}
     with pytest.raises(ValueError, match="per_expert_mixed_k"):
         validate_pqx_assignment(
             mixed_two, units, roles, True, 2,
@@ -303,7 +303,7 @@ def test_p1_12_stage1_fp8_block_resolves_without_a_registry_entry():
     assert spec_blk.name == "FP8_E4M3_BLOCK" and spec_blk.scale_block_shape == (128, 128)
     assert static_activation_contract_for("FP8_E4M3_BLOCK") is None
     assert "FP8_E4M3_BLOCK" not in stock_formats.REGISTRY
-    static, _ = stage1_quantizers({"l0.proj": ("UTQ1_KA4_M0000", "FP8_E4M3_BLOCK", "FP8_E4M3", "BF16")}, {"l0.proj": "dense"})
+    static, _ = stage1_quantizers({"l0.proj": ("URTQ1_KA4_M0000", "FP8_E4M3_BLOCK", "FP8_E4M3", "BF16")}, {"l0.proj": "dense"})
     assert static["l0.proj"] == set()
 
 
@@ -348,8 +348,8 @@ def test_p1_15_binder_native_tp_alignment_expert_bias_and_max_buckets():
         )
 
 
-def test_p1_17_utq_spec_native_rotation_and_channel_fp8_validation(tmp_path):
-    """P1-17: utq_spec validates full native rotation contract and forbids block_structure on channel FP8."""
+def test_p1_17_urtq_spec_native_rotation_and_channel_fp8_validation(tmp_path):
+    """P1-17: urtq_spec validates full native rotation contract and forbids block_structure on channel FP8."""
     src = tmp_path / "src"
     src.mkdir()
     w = (torch.randn((128, 128), generator=torch.Generator().manual_seed(17)) * 0.2).bfloat16()
@@ -438,11 +438,11 @@ def test_p1_3_cross_repo_zero_byte_moe_resident_reconciliation(tmp_path):
                 leaf = f"model.layers.0.mlp.experts.{e}.{proj}_proj"
                 weights[f"{leaf}.weight"] = (torch.randn((r, c), generator=g) * 0.2).bfloat16()
                 units[leaf] = dict(structure="routed_moe", in_features=c, out_features=r, moe_role=["L0", e, proj])
-                if fmt == "UTQ1_KA4_M0000":
-                    entry = utq(4, k=c, n=r)
+                if fmt == "URTQ1_KA4_M0000":
+                    entry = urtq(4, k=c, n=r)
                     key = CacheKey(
-                        leaf, 4, "utq1_cubic", "src", "cal", "enc", 0.025, 19021, "refit_p2", "ieee_fp32",
-                        quant_format="utq1", scale_fit="kl_kfac_full",
+                        leaf, 4, "urtq1_cubic", "src", "cal", "enc", 0.025, 19021, "refit_p2", "ieee_fp32",
+                        quant_format="urtq1", scale_fit="kl_kfac_full",
                     )
                     cache.put_tensors(key, entry.tensors)
                     allocation[leaf] = dict(
@@ -464,12 +464,12 @@ def test_p1_3_cross_repo_zero_byte_moe_resident_reconciliation(tmp_path):
                     raw[k] = f.get_tensor(k)
 
         # Independently derive exact vllm-pqx GPU resident bytes from the compiled safetensors + runtime_contract:
-        # Bucket A (UTQ1): aligned_slab_slot for (ext.trellis, su, sv) + utq1_moe_table_bytes
+        # Bucket A (URTQ1): aligned_slab_slot for (ext.trellis, su, sv) + urtq1_moe_table_bytes
         # Bucket B (homogeneous native/BF16): raw plane bytes + native_fp_moe_table_bytes
         e_a, e_b = 0, 0
         expected_live = 0
         for e, fmt in enumerate(expert_formats):
-            if fmt == "UTQ1_KA4_M0000":
+            if fmt == "URTQ1_KA4_M0000":
                 e_a += 1
                 for proj in ("gate_proj", "up_proj", "down_proj"):
                     prefix = f"model.layers.0.mlp.experts.{e}.{proj}"
@@ -481,7 +481,7 @@ def test_p1_3_cross_repo_zero_byte_moe_resident_reconciliation(tmp_path):
                     prefix = f"model.layers.0.mlp.experts.{e}.{proj}"
                     expected_live += sum(v.nbytes for k, v in raw.items() if k.startswith(prefix + "."))
         if e_a:
-            expected_live += rc.utq1_moe_table_bytes(e_a, 3, E)
+            expected_live += rc.urtq1_moe_table_bytes(e_a, 3, E)
         if e_b:
             expected_live += rc.native_fp_moe_table_bytes(e_b, E)
 
@@ -498,8 +498,8 @@ def test_p1_3_cross_repo_zero_byte_moe_resident_reconciliation(tmp_path):
     live_a, priced_a, _, _, _ = _measure_compiled_resident("block_1e", ["FP8_E4M3_BLOCK"])
     assert live_a == priced_a, f"block FP8 1-expert resident mismatch: live={live_a} priced={priced_a}"
 
-    # Case (b): 6-expert heterogeneous UTQ1 + FP8_E4M3 + FP8_E4M3_BLOCK + BF16 MoE
-    fmts_6 = ["UTQ1_KA4_M0000", "FP8_E4M3", "FP8_E4M3_BLOCK", "FP8_E4M3", "FP8_E4M3_BLOCK", "BF16"]
+    # Case (b): 6-expert heterogeneous URTQ1 + FP8_E4M3 + FP8_E4M3_BLOCK + BF16 MoE
+    fmts_6 = ["URTQ1_KA4_M0000", "FP8_E4M3", "FP8_E4M3_BLOCK", "FP8_E4M3", "FP8_E4M3_BLOCK", "BF16"]
     live_c, priced_c, units_c, roles_c, asgn_c = _measure_compiled_resident("mixed_6e", fmts_6)
     assert live_c == priced_c, f"6-expert mixed MoE resident mismatch: live={live_c} priced={priced_c}"
 

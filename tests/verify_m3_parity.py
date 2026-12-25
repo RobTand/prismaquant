@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exhaustive bitwise parity, CTA-reuse, security, and ABI integrity verifier for M3 utq_encode.
+"""Exhaustive bitwise parity, CTA-reuse, security, and ABI integrity verifier for M3 urtq_encode.
 
 Verifies:
   1. Codebook SHA-256 against ABI v1 digest.
@@ -9,7 +9,7 @@ Verifies:
   4. T=257 failed-to-clean CTA reuse (tile 0 fails with 0x1 and 0x2 separately; tiles 1..256
      including CTA-0 reused tile 256 match clean references bit-for-bit) + sticky status + workspace bound.
   5. Zero host sync with status under torch.cuda.set_sync_debug_mode('error').
-  6. Optional (--check-moe-batch) the host encoder prismaquant.utq_encode_fast on this device:
+  6. Optional (--check-moe-batch) the host encoder prismaquant.urtq_encode_fast on this device:
      - per-stream workspace isolation and unindexed "cuda" normalization
      - IEEE matmul precision in the scope and its restoration after success and failure
      - exact (0-ULP ==) equality of trellis, scales, proxy and guard: a batch of experts (normal, zero, silent Gram,
@@ -72,10 +72,10 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = False
     dev = torch.device("cuda:0")
     import pqx_ext.encode as E
-    fn_book = E.utq_codeword_table
-    fn_ws = E.utq_trellis_search_workspace_bytes
-    fn_search = E.utq_trellis_search
-    fn_pack = E.utq_pack
+    fn_book = E.urtq_codeword_table
+    fn_ws = E.urtq_trellis_search_workspace_bytes
+    fn_search = E.urtq_trellis_search
+    fn_pack = E.urtq_pack
 
     t0 = time.monotonic()
     manifest: dict = {
@@ -237,7 +237,7 @@ def main():
 
     # 5. The host encoder: one loop, whose result depends on neither the batch nor the chunk width
     if args.check_moe_batch:
-        from prismaquant import utq_encode_fast as U, utq_spec
+        from prismaquant import urtq_encode_fast as U, urtq_spec
 
         ctx = U.DeviceEncoderContext("cuda")
         assert ctx.device == torch.device("cuda", torch.cuda.current_device())
@@ -280,9 +280,9 @@ def main():
         for max_beta in (0.0, 1.0):
             factors = [U.factor_gram(g.to(dev), 256 * (i + 1), is_moe_expert=True, max_beta=max_beta) for i, g in enumerate(gs_list)]
             for rate in (1, 1.5, 2.5, 6):
-                batch = U.encode_utq_batch(ctx, ws_list, factors, rate, p_outs=p_list)
+                batch = U.encode_urtq_batch(ctx, ws_list, factors, rate, p_outs=p_list)
                 for e, got in enumerate(batch):
-                    same(f"moe_b{factors[e].beta}_r{rate}_e{e}", got, U.encode_utq_linear(ctx, ws_list[e], factors[e], rate, p_out=p_list[e]))
+                    same(f"moe_b{factors[e].beta}_r{rate}_e{e}", got, U.encode_urtq_linear(ctx, ws_list[e], factors[e], rate, p_out=p_list[e]))
                 assert batch[3].proxy_error == 0.0 and not batch[3].tensors["su"].any() and not batch[3].tensors["sv"].any()
                 assert not batch[5].tensors["su"][:4].any() and not batch[5].tensors["sv"][10:14].any()
 
@@ -293,12 +293,12 @@ def main():
             gram = gs_list[0][:k, :k].to(dev)
             for max_beta in (0.0, 0.5, 1.0):
                 factor = U.factor_gram(gram, 16 * k, max_beta=max_beta)
-                whole = U.encode_utq_linear(ctx, w_h, factor, rate, p_out=p_h)
+                whole = U.encode_urtq_linear(ctx, w_h, factor, rate, p_out=p_h)
                 for chunk in (256, 512):
                     same(f"chunk{chunk}_{n}x{k}_r{rate}_b{factor.beta}",
-                         U.encode_utq_linear(ctx, w_h, factor, rate, p_out=p_h, col_chunk=chunk, out_device="cpu"), whole)
+                         U.encode_urtq_linear(ctx, w_h, factor, rate, p_out=p_h, col_chunk=chunk, out_device="cpu"), whole)
                 t = whole.tensors
-                w_hat = utq_spec.render_utq1(t["ext.trellis"], t["su"], t["sv"], rate)
+                w_hat = urtq_spec.render_urtq1(t["ext.trellis"], t["su"], t["sv"], rate)
                 price = (0.9 * p_h + 0.1 * p_h.mean()).to(dev).double()[:, None]
                 d = (w_hat - w_h.to(dev)).double()
                 proxy = float((price * d * (d @ factor.h.double())).sum())
@@ -308,7 +308,7 @@ def main():
 
         w_uf = torch.full((32, 16), 2.0 ** -26)              # a sixth power below the FP32 range
         w_uf[:, 8:] = 2.0 ** -27
-        uf = U.encode_utq_linear(ctx, w_uf, U.factor_gram(torch.eye(16, device=dev), 512), 2.5)
+        uf = U.encode_urtq_linear(ctx, w_uf, U.factor_gram(torch.eye(16, device=dev), 512), 2.5)
         assert uf.tensors["su"].all() and uf.tensors["sv"].all() and not uf.guard.escape, uf.guard
 
         manifest["encoder_cases"] = records

@@ -23,12 +23,12 @@ from .pact_campaign_roles import modeled_roles_digest, role_expert_metadata, rol
 
 
 def pqx_codec(fmt):
-    """The codec of a PQX leaf format: ``utq1``, ``rtq1`` (extended legacy), ``mul1`` or a native name.
+    """The codec of a PQX leaf format: ``urtq1``, ``rtq1`` (extended legacy), ``mul1`` or a native name.
 
     Preserves ``fp8_e4m3_block`` distinct from channel ``fp8_e4m3`` so block and channel FP8 never share
     measurement keys, dominance pruning buckets, or fused group residuals (P1-14)."""
-    if fmt.startswith("UTQ1_"):
-        return "utq1"
+    if fmt.startswith("URTQ1_"):
+        return "urtq1"
     if fmt.startswith("EXL3_EXT_"):
         return "rtq1"
     if fmt.startswith("EXL3_"):

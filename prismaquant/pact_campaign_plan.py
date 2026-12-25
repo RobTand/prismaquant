@@ -39,8 +39,8 @@ from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256h
 
 
 def _pqx_format_entry(fmt, **policy):
-    from . import utq_spec, exl3_lane
-    from .utq_lane import trellis_lane
+    from . import urtq_spec, exl3_lane
+    from .urtq_lane import trellis_lane
     from .pqx_spec import NATIVE_LEAF_FORMATS
 
     if fmt in NATIVE_LEAF_FORMATS:  # A native PQX leaf: rendered by its wire-exact quantizer, priced by its wire shapes.
@@ -56,10 +56,10 @@ def _pqx_format_entry(fmt, **policy):
             entry["scale_strategy"] = native_meta[1]["scale_strategy"]
         return entry
     family, _, rung = (trellis_lane(fmt) or exl3_lane).format_lane(fmt)
-    if family == utq_spec.FAMILY:
+    if family == urtq_spec.FAMILY:
         require(policy.get("compat_profile", "extended") == "extended", f"{fmt} requires the extended profile")
-        words = utq_spec.utq_rate(utq_spec.parse_utq_format_name(fmt)).words
-        return dict(grid=utq_spec.CODEBOOK, q256=rung, quant_format=utq_spec.QUANT_FORMAT, tile_words=words)
+        words = urtq_spec.urtq_rate(urtq_spec.parse_urtq_format_name(fmt)).words
+        return dict(grid=urtq_spec.CODEBOOK, q256=rung, quant_format=urtq_spec.QUANT_FORMAT, tile_words=words)
     entry = dict(grid="mul1", q256=rung)
     if family == exl3_lane.EXTENDED_FAMILY:
         d = exl3_lane.descriptor_for_format(fmt, **policy)
@@ -69,7 +69,7 @@ def _pqx_format_entry(fmt, **policy):
 
 
 def format_entry(fmt):
-    from .utq_lane import trellis_lane
+    from .urtq_lane import trellis_lane
 
     fmt = candidate_format(fmt)
     if trellis_lane(fmt) is not None:  # A native PQX leaf is an entry of the PQX plan only (_pqx_format_entry).
@@ -954,10 +954,10 @@ def _pqx_plan(spec, model, config, config_bytes, profile, structure, lane):
             require(len(members) == 3 * experts, f"incomplete PQX stack {module}")
             members = [f"{module}.{e}.{leaves[module].get(p)}" for e in range(experts) for p in ("gate", "up", "down")]
             require(all(u in routed for u in members), f"missing expert projections at {module}")
-        # An UTQ1 cell needs 16-aligned dimensions (utq1_unaligned_shard); the binder checks each TP shard.
+        # An URTQ1 cell needs 16-aligned dimensions (urtq1_unaligned_shard); the binder checks each TP shard.
         aligned = all(units[m]["in_features"] % 16 == 0 and units[m]["out_features"] % 16 == 0 for m in members)
         formats = tuple((f, f) for f in menus[role] if (units[members[0]]["allow_half_bits"] or entries[f]["q256"] % 256 == 0)
-                        and (aligned or entries[f]["grid"] != "utq1_cubic"))
+                        and (aligned or entries[f]["grid"] != "urtq1_cubic"))
         require(formats, f"no eligible PQX candidates at {module}")
         layers[layer].append(BlockTopology(layer, module, module, tuple(members), module, module, candidate_formats=formats))
     require(set(layers) == set(range(count + int(head is not None))), "incomplete PQX decoder")

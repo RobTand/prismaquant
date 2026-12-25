@@ -1,5 +1,5 @@
-"""Validate the tensor inventory and shapes of one PQX trellis leaf (UTQ1 or legacy) from header metadata."""
-from .utq_spec import QUANT_FORMAT, check_utq_tensors
+"""Validate the tensor inventory and shapes of one PQX trellis leaf (URTQ1 or legacy) from header metadata."""
+from .urtq_spec import QUANT_FORMAT, check_urtq_tensors
 from .pqx_spec import (EXTENDED_FORMAT, EXT_TRELLIS_SUFFIX, PAD_TO, ExtendedEncodeDescriptor,
                         trellis_linear_bytes, validate_exl3_rate)
 
@@ -10,7 +10,7 @@ def check_pqx_header(header, rate, shape=None):
 
 def check_pqx_header_key(header, key, shape=None):
     if key.quant_format == QUANT_FORMAT:
-        check_utq_tensors(header, key.rate, key.scale_dtype, shape)
+        check_urtq_tensors(header, key.rate, key.scale_dtype, shape)
         return
     _check_header(header, key.descriptor, shape)
 

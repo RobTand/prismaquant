@@ -17,7 +17,7 @@ requires-python = ">=3.12"
 authors = [
     { name = "Rob Tand" },
 ]
-keywords = ["llm", "quantization", "trellis", "utq1", "pqx", "fisher", "moe", "mtp", "compressed-tensors", "vllm"]
+keywords = ["llm", "quantization", "trellis", "urtq1", "pqx", "fisher", "moe", "mtp", "compressed-tensors", "vllm"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",

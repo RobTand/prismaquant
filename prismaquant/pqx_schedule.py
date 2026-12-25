@@ -11,10 +11,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import partial
 
-from . import exl3_lane, pqx_spec, utq_spec
+from . import exl3_lane, pqx_spec, urtq_spec
 from .contract_checks import Contract
 from .digests import DIRECT_ASCII_STRICT
-from .utq_lane import trellis_lane
+from .urtq_lane import trellis_lane
 
 PQX_BYTE_SCOPE = "pqx_safetensors_v1_payload_bytes"
 PQX_COMPAT_STRICT = pqx_spec.COMPAT_STRICT
@@ -124,16 +124,16 @@ def pqx_cohorts(units, gated, *, compat_profile=PQX_COMPAT_STRICT, must_understa
     return groups.values(), roles
 
 
-def _utq_shard_bytes(in_features, out_features, *, rate, has_bias, name, check: Contract = _default_check):
+def _urtq_shard_bytes(in_features, out_features, *, rate, has_bias, name, check: Contract = _default_check):
     try:
-        return utq_spec.utq_linear_bytes(in_features, out_features, rate, has_bias=has_bias)
-    except utq_spec.UtqUnalignedShard as exc:
+        return urtq_spec.urtq_linear_bytes(in_features, out_features, rate, has_bias=has_bias)
+    except urtq_spec.UrtqUnalignedShard as exc:
         raise check.exception(f"{name}: {exc}") from exc
 
 
 def _trellis_format_rate(fmt, *, check: Contract = _default_check):
     lane = trellis_lane(fmt)
-    check.require(lane is not None, f"{fmt}: expected an EXL3 or UTQ1 format")
+    check.require(lane is not None, f"{fmt}: expected an EXL3 or URTQ1 format")
     try:
         family, _, rate = lane.format_lane(fmt)
         return family, rate
@@ -149,11 +149,11 @@ def _leaf_price(fmt, unit, name, compat_profile, tokens, *, check: Contract = _d
         return None, partial(pqx_spec.native_linear_bytes, fmt, has_bias=bias)
     family, q256 = _trellis_format_rate(fmt, check=check)
     half = _unit_allows_half_bits(unit, name, check=check)
-    if family == utq_spec.FAMILY:
+    if family == urtq_spec.FAMILY:
         check.require(compat_profile == pqx_spec.COMPAT_EXTENDED, f"{fmt} requires the extended profile")
-        rate = utq_spec.parse_utq_format_name(fmt)
-        check.require(half or type(rate) is int, f"{name}: fractional UTQ1 rate disabled")
-        return rate, partial(_utq_shard_bytes, rate=rate, has_bias=bias, name=name, check=check)
+        rate = urtq_spec.parse_urtq_format_name(fmt)
+        check.require(half or type(rate) is int, f"{name}: fractional URTQ1 rate disabled")
+        return rate, partial(_urtq_shard_bytes, rate=rate, has_bias=bias, name=name, check=check)
     if family == exl3_lane.EXTENDED_FAMILY:
         r = extended_assignment_rate(fmt, compat_profile, tokens, check=check)
         check.require(half or not r.mask, f"{name}: fractional PQX rate disabled")
@@ -167,21 +167,21 @@ def _leaf_price(fmt, unit, name, compat_profile, tokens, *, check: Contract = _d
 def _vllm_pqx_layout(layout, fmt, unit, name, routed, i, o, *, check: Contract = _default_check):
     """Resident bytes of one shard on the pinned vllm-pqx runtime, from its contract (principle 14).
 
-    Clean-room ``vllm-pqx`` serves UTQ1, native FP8 E4M3, and BF16 leaves only (zero legacy EXL3/mul1 leaves).
-    UTQ1 leaves use the contract's leaf formula with the actual bias item size; routed UTQ1 experts hold each plane
+    Clean-room ``vllm-pqx`` serves URTQ1, native FP8 E4M3, and BF16 leaves only (zero legacy EXL3/mul1 leaves).
+    URTQ1 leaves use the contract's leaf formula with the actual bias item size; routed URTQ1 experts hold each plane
     in a 256 B slab slot with no bias and no resident marker."""
     from . import pqx_runtime
 
     bias = pqx_runtime.bias_itemsize(unit)
-    if utq_spec.is_utq_format_name(fmt):
-        k2 = utq_spec.k2_of(utq_spec.parse_utq_format_name(fmt))
+    if urtq_spec.is_urtq_format_name(fmt):
+        k2 = urtq_spec.k2_of(urtq_spec.parse_urtq_format_name(fmt))
         rc = pqx_runtime.contract()
-        wire = rc.utq1_leaf_bytes(i, o, k2, bias_itemsize=bias, wire=True)
+        wire = rc.urtq1_leaf_bytes(i, o, k2, bias_itemsize=bias, wire=True)
         if routed:
-            check.require(not bias, f"{name}: a routed UTQ1 expert has no bias")
+            check.require(not bias, f"{name}: a routed URTQ1 expert has no bias")
             resident = sum(map(rc.aligned_slab_slot, (i * o * k2 // 16, 2 * i, 2 * o)))
         else:
-            resident = pqx_runtime.utq_leaf_resident(i, o, k2, bias)
+            resident = pqx_runtime.urtq_leaf_resident(i, o, k2, bias)
         return replace(layout, resident_bytes=resident, disk_bytes=wire)
     if trellis_lane(fmt) is not None:
         raise check.exception(f"{name}: legacy format {fmt!r} is not supported by runtime={PQX_RUNTIME!r}")
@@ -226,11 +226,11 @@ def _classify_moe_expert_bucket(role_formats, role_shapes, gated):
 
 def pqx_moe_cohort_overhead(assignment, units, roles, gated, degree, *, include_layer_fixed=True,
                             check: Contract = _default_check):
-    """Exact per-rank MoE execution-plan resident overhead for Bucket A (UTQ1) + Bucket B (NativeFpMoePlan) + Bucket C (0 B).
+    """Exact per-rank MoE execution-plan resident overhead for Bucket A (URTQ1) + Bucket B (NativeFpMoePlan) + Bucket C (0 B).
 
     Returns ``(marginal_by_rank, fixed_by_rank, layer_buckets)`` where:
     - ``marginal_by_rank[r]`` sums exact per-expert entries:
-        Bucket A: ``48 * roles_n + 4`` per local UTQ1 expert;
+        Bucket A: ``48 * roles_n + 4`` per local URTQ1 expert;
         Bucket B: ``128`` per local native/BF16 expert;
         Bucket C: ``0`` bytes.
     - ``fixed_by_rank[r]`` sums per-layer fixed metadata (when ``include_layer_fixed=True``):
@@ -287,9 +287,9 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
                             must_understand=(), max_buckets_per_layer=None, runtime=None, fused=(),
                             include_moe_tables=False, check: Contract = _default_check):
     """Wire and per-rank resident bytes of one assignment. ``runtime="vllm-pqx"`` prices residency from the pinned
-    clean-room vllm-pqx contract (UTQ1, native FP8 E4M3, and BF16 leaves only; legacy EXL3 formats fail closed).
+    clean-room vllm-pqx contract (URTQ1, native FP8 E4M3, and BF16 leaves only; legacy EXL3 formats fail closed).
 
-    When ``include_moe_tables=True``, adds exact per-rank Bucket A (UTQ1) and Bucket B (NativeFpMoePlan) resident
+    When ``include_moe_tables=True``, adds exact per-rank Bucket A (URTQ1) and Bucket B (NativeFpMoePlan) resident
     table/map overhead (reconciling to 0 B against ``vllm_pqx.ops.resident_tensors``)."""
     req = _make_pqx_require(check)
     check.require(runtime in (None, PQX_RUNTIME), f"unknown PQX runtime {runtime!r}")
@@ -297,11 +297,11 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
     tokens = frozenset(must_understand)
     check.require(type(degree) is int and degree > 0, "invalid PQX degree")
     wire, resident = 0, [0] * degree
-    projections, stacks, utq, routed_native = {}, {}, {}, {}
+    projections, stacks, urtq, routed_native = {}, {}, {}, {}
     for name, fmt in assignment.items():
         unit = units[name]
         check.require(trellis_lane(fmt) is not None or fmt in pqx_spec.NATIVE_LEAF_FORMATS,
-                      f"{name}: expected an EXL3, UTQ1, native or BF16 format")
+                      f"{name}: expected an EXL3, URTQ1, native or BF16 format")
         rate, price = _leaf_price(fmt, unit, name, compat_profile, tokens, check=check)
         if name in roles and rate is None:
             check.require(fmt in pqx_spec.NATIVE_LEAF_FORMATS, f"{name}: unsupported routed expert format {fmt!r}")
@@ -316,8 +316,8 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
         if name in roles:
             if rate is None:
                 routed_native[roles[name]] = fmt
-            elif utq_spec.is_utq_format_name(fmt):
-                utq[roles[name]] = rate
+            elif urtq_spec.is_urtq_format_name(fmt):
+                urtq[roles[name]] = rate
             else:
                 projections[roles[name]] = rate
             check.require(stacks.setdefault(roles[name][0], owners) == owners, f"{name}: split PQX stage cohort")
@@ -346,13 +346,13 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
             resident[r] += layout.resident_bytes
     pqx_spec.validate_moe_projection_cohorts(projections, gated=gated, compat_profile=compat_profile,
                                              must_understand=must_understand, max_buckets_per_layer=max_buckets_per_layer)
-    # P1-16: per_expert_mixed_k and split_gate_up_k apply strictly to trellis rates (matching utq_spec & vllm_pqx/spec.py).
-    if utq:
-        needed, _, _ = pqx_spec.moe_cohort_tokens(projections | utq, gated)
-        check.require(set(needed) <= tokens, f"routed UTQ1 cohorts require {sorted(needed)}")
+    # P1-16: per_expert_mixed_k and split_gate_up_k apply strictly to trellis rates (matching urtq_spec & vllm_pqx/spec.py).
+    if urtq:
+        needed, _, _ = pqx_spec.moe_cohort_tokens(projections | urtq, gated)
+        check.require(set(needed) <= tokens, f"routed URTQ1 cohorts require {sorted(needed)}")
     # P1-15: enforce max_buckets_per_layer across ALL routed cohorts (trellis + native + BF16), not just legacy.
-    if max_buckets_per_layer is not None and (utq or routed_native):
-        all_routed = projections | utq | routed_native
+    if max_buckets_per_layer is not None and (urtq or routed_native):
+        all_routed = projections | urtq | routed_native
         _, all_experts, _ = pqx_spec.moe_cohort_tokens(all_routed, gated)
         fields = ("gate", "up", "down") if gated else ("up", "down")
         layer_sigs = defaultdict(set)
@@ -367,10 +367,10 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
     return wire, tuple(resident)
 
 
-def utq1_moe_plan_tables(units, roles, gated, degree, runtime=None, *, check: Contract = _default_check):
-    """``first_use`` identities of each routed layer: the ``Utq1MoePlan`` device tables on each owning rank.
+def urtq1_moe_plan_tables(units, roles, gated, degree, runtime=None, *, check: Contract = _default_check):
+    """``first_use`` identities of each routed layer: the ``Urtq1MoePlan`` device tables on each owning rank.
 
-    They are charged once, and only when an option of that layer selects an UTQ1 expert. Their kind is not
+    They are charged once, and only when an option of that layer selects an URTQ1 expert. Their kind is not
     ``family``, so no checkpoint price depends on them. On the pinned vllm-pqx runtime each MoE layer owns one exact
     contiguous slab sized to the sum of 256 B aligned plane slots (0 B base slack, no shared-slab cap), so layers of
     any size price cleanly with no multi-slab refusal."""
@@ -387,8 +387,8 @@ def utq1_moe_plan_tables(units, roles, gated, degree, runtime=None, *, check: Co
             pqx_runtime.contract()
             price = lambda n: pqx_runtime.moe_table_bytes(n, roles_n, len(owners))
         else:
-            price = lambda n: utq_spec.moe_plan_table_bytes(n, roles_n, len(owners))
-        tables[layer] = {("table", r, f"utq1_moe_plan:{layer}"): (0, tuple(price(n) if q == r else 0 for q in range(degree)))
+            price = lambda n: urtq_spec.moe_plan_table_bytes(n, roles_n, len(owners))
+        tables[layer] = {("table", r, f"urtq1_moe_plan:{layer}"): (0, tuple(price(n) if q == r else 0 for q in range(degree)))
                          for r, n in enumerate(local) if n}
     return tables
 
@@ -398,7 +398,7 @@ def _pqx_fixed_bytes(fixed, *, check: Contract = _default_check):
 
 
 def _mixed_native_layers(menus, roles):
-    """Routed layers that offer a native format: their experts execute in UTQ1, native and general buckets."""
+    """Routed layers that offer a native format: their experts execute in URTQ1, native and general buckets."""
     return {roles[n][0] for menu in menus for o in menu for n, f in o.assignment.items()
             if n in roles and f in pqx_spec.NATIVE_LEAF_FORMATS}
 

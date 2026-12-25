@@ -1,0 +1,369 @@
+"""URTQ1 wire grammar for PQX 1.0: rates, names, exact bytes, the cubic codeword book and the reference render.
+
+URTQ1 stores ``W[K, N] = diag(su) C diag(sv)`` with no rotation. ``C`` is the FP16 cubic codeword of each 16-bit
+trellis state. The leaf is ``L.ext.trellis`` I16 ``[K/16, N/16, T]``, ``L.urtq1`` I32 ``0x31515455`` (opaque v1 marker),
+``L.su`` ``[K]`` and ``L.sv`` ``[N]`` in F16 or BF16, and an optional ``L.bias``. ``K`` and ``N`` must be multiples of
+16 on every physical shard. URTQ1 has no padding mode.
+"""
+from functools import cache
+
+from .digests import bytes_sha256hex
+from .urtq_names import FAMILY, RATES, urtq_rate, format_urtq_name, is_urtq_format_name, k2_of, parse_urtq_format_name
+from .pqx_rates import TILE, LinearBytes
+
+QUANT_FORMAT, CODEBOOK, NONE_CODEBOOK = "urtq1", "urtq1_cubic", "none"
+URTQ1_MARKER, MARKER_BYTES = 0x31515455, 4
+HASH_MULTIPLIER = 0x83DCD12D
+#: SHA-256 of the 1,021 FP16 codewords (z = 0..1020) as little-endian U16, frozen by the v1 ABI.
+BOOK_SHA256 = "d0d291f668ab6bcbb2cabbccd99f262229078c37f5248d646d843372b3b6d01a"
+ACTIVATION_CONTRACT = "fp16_unquantized"
+SCALE_WIRE_DTYPES = {"fp16": "F16", "bf16": "BF16"}
+UNALIGNED_SHARD = "urtq1_unaligned_shard"
+
+
+def _check_urtq(ok, where):
+    if not ok:
+        raise ValueError(f"invalid URTQ1 {where}")
+
+
+class UrtqUnalignedShard(ValueError):
+    """A physical shard with a dimension that is not a positive multiple of 16. The cell is not eligible."""
+    reason = UNALIGNED_SHARD
+
+
+def require_aligned(in_features, out_features, where=""):
+    if not all(type(d) is int and d > 0 and d % TILE == 0 for d in (in_features, out_features)):
+        raise UrtqUnalignedShard(f"{UNALIGNED_SHARD}: {where} K={in_features} N={out_features}")
+
+
+def urtq_linear_bytes(in_features, out_features, rate, *, has_bias=False) -> LinearBytes:
+    """Wire ``K*N*k2/16 + 2*(K+N) + 4`` and resident ``K*N*k2/16 + 2*(K+N)`` bytes of one physical shard."""
+    require_aligned(in_features, out_features)
+    _check_urtq(type(has_bias) is bool, "has_bias")
+    shape = (in_features // TILE, out_features // TILE, urtq_rate(rate).words)
+    trellis, bias = 2 * shape[0] * shape[1] * shape[2], 2 * out_features if has_bias else 0
+    resident = trellis + 2 * (in_features + out_features) + bias
+    return LinearBytes(in_features, out_features, shape, trellis, 2 * in_features, 2 * out_features, bias, resident,
+                       resident + MARKER_BYTES, MARKER_BYTES)
+
+
+def check_urtq_tensors(header, rate, scale_dtype, shape=None):
+    """The exact tensor set of one leaf from ``{suffix: {dtype, shape}}``. ``shape`` is the Linear ``[N, K]``."""
+    names = set(header)
+    _check_urtq({"ext.trellis", "urtq1", "su", "sv"} <= names <= {"ext.trellis", "urtq1", "su", "sv", "bias"},
+             f"tensor inventory {sorted(names)}")
+    su, sv = header["su"], header["sv"]
+    _check_urtq(scale_dtype in SCALE_WIRE_DTYPES and su["dtype"] == sv["dtype"] == SCALE_WIRE_DTYPES[scale_dtype]
+             and len(su["shape"]) == len(sv["shape"]) == 1, "scale header")
+    k, n = su["shape"][0], sv["shape"][0]
+    _check_urtq(shape is None or list(shape) == [n, k], "logical shape")
+    layout = urtq_linear_bytes(k, n, rate)
+    _check_urtq(header["ext.trellis"]["dtype"] == "I16" and list(header["ext.trellis"]["shape"]) == list(layout.trellis_shape),
+             "trellis header")
+    _check_urtq(header["urtq1"]["dtype"] == "I32" and list(header["urtq1"]["shape"]) == [], "marker header")
+    _check_urtq("bias" not in header or header["bias"]["dtype"] in ("F16", "BF16", "F32")
+             and list(header["bias"]["shape"]) == [n], "bias header")
+    return layout
+
+
+def moe_plan_table_bytes(local_experts, roles, global_experts) -> int:
+    """``Urtq1MoePlan`` device tables of one layer and rank: ``48*E*R + 4*E`` plus the ``8*E_global`` map."""
+    _check_urtq(all(type(n) is int and n >= 0 for n in (local_experts, roles, global_experts))
+             and roles in (2, 3) and local_experts <= global_experts, "MoE plan table")
+    return 48 * local_experts * roles + 4 * local_experts + 8 * global_experts if local_experts else 0
+
+
+def required_tokens(scale_dtype) -> frozenset[str]:
+    _check_urtq(scale_dtype in SCALE_WIRE_DTYPES, f"scale_dtype {scale_dtype!r}")
+    return frozenset({"urtq1", "custom_rotation"} | ({"bf16_scales"} if scale_dtype == "bf16" else set()))
+
+
+def leaf_descriptor(rate, scale_dtype="fp16") -> dict:
+    urtq_rate(rate)
+    required_tokens(scale_dtype)
+    return dict(quant_format=QUANT_FORMAT, codebook=CODEBOOK, bits_per_weight=rate,
+                rotation=dict(kind="none", block_size=0, sides="none", scale_dtype=scale_dtype))
+
+
+@cache
+def codeword_table():
+    """The 1,021 FP16 codewords, ``z = 0..1020``, checked against ``BOOK_SHA256``.
+
+    Each line rounds once from an exact FP64 value: FP16 products are exact in FP64 and every sum here fits.
+    NumPy casts FP64 to FP16 directly with round-to-nearest-even, so no double rounding occurs."""
+    import numpy as np
+
+    a, b = np.array([0x16EE, 0xC131], dtype="<u2").view("<f2").astype(np.float64)
+    t = ((1024 + np.arange(1021, dtype=np.float64)) * a + b).astype("<f2").astype(np.float64)
+    table = (t * (1 + t * t).astype("<f2").astype(np.float64)).astype("<f2")
+    if bytes_sha256hex(table.tobytes()) != BOOK_SHA256:
+        raise ArithmeticError("URTQ1 codeword table differs from the frozen SHA-256 pin")
+    return table
+
+
+def codeword_values(states):
+    """FP16 codewords of integer 16-bit states, on the device of ``states``."""
+    import torch
+
+    h = (states.to(torch.int64) & 0xFFFF) * HASH_MULTIPLIER & 0xFFFFFFFF
+    z = (h & 255) + (h >> 8 & 255) + (h >> 16 & 255) + (h >> 24)
+    return torch.from_numpy(codeword_table()).to(states.device)[z]
+
+
+@cache
+def ring_slots():
+    """Ring position ``p(r, c)`` of tile row (input) ``r`` and column (output) ``c``."""
+    import torch
+
+    r, c = torch.meshgrid(torch.arange(TILE), torch.arange(TILE), indexing="ij")
+    return 32 * (c % 8) + 8 * ((r % 8) // 2) + 4 * (c // 8) + 2 * (r // 8) + r % 2
+
+
+def urtq_windows(trellis, rate):
+    """The 256 states of each tile in ring order, ``int64 [K/16, N/16, 256]``.
+
+    U32 words pair adjacent I16 values with the first in the low half and are read from bit 31. The state at slot
+    ``p`` is the 16-bit window that ends at bit ``((p + 1) * k2) // 2`` of the circular stream."""
+    import torch
+
+    words_per_tile = urtq_rate(rate).words
+    _check_urtq(isinstance(trellis, torch.Tensor) and trellis.dtype == torch.int16 and trellis.ndim == 3
+             and trellis.shape[2] == words_per_tile and trellis.numel() > 0, "trellis tensor")
+    k2 = words_per_tile // 8
+    words = trellis.contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    end = torch.arange(1, 257, device=trellis.device) * k2 // 2
+    # A window takes at most 16 bits from the previous word, so the pair needs 48 bits.
+    pairs = (torch.roll(words, 1, -1) & 0xFFFF) << 32 | words
+    return pairs[..., (end - 1) // 32] >> ((-end) % 32) & 0xFFFF
+
+
+def urtq_decode(trellis, rate):
+    """The unscaled FP16 matrix ``C`` in wire layout ``[K, N]``."""
+    m, n, _ = trellis.shape
+    values = codeword_values(urtq_windows(trellis, rate))[..., ring_slots().to(trellis.device)]
+    return values.permute(0, 2, 1, 3).reshape(TILE * m, TILE * n)
+
+
+def render_urtq1(trellis, su, sv, rate, *, dtype=None):
+    """``W_hat`` in Linear layout ``[N, K]``: ``RN32(RN32(C * su) * sv)`` per weight, then cast to ``dtype``."""
+    import torch
+
+    c = urtq_decode(trellis, rate)
+    _check_urtq(su.shape == (c.shape[0],) and sv.shape == (c.shape[1],) and su.dtype == sv.dtype
+             and su.dtype in (torch.float16, torch.bfloat16), "scale tensors")
+    w = (c.float() * su.float()[:, None] * sv.float()).t()
+    return w if dtype is None else w.to(dtype)
+
+
+PQX_SUMMARY = dict(quant_method="pqx", format_version="1.0", compat_profile="pqx-1.0")
+URTQ1_ACTIVATION_TOKEN = "per_leaf_activation_precision_v2"
+URTQ1_ACTIVATION_FORMAT_BITS = {"bf16": 16, "fp16": 16, "fp8_e4m3": 8, "int8": 8, "nvfp4": 4, "iu4": 4}
+#: Public descriptor fields per leaf format. A publisher writes only these; the validator refuses any other field.
+DESCRIPTOR_FIELDS = {
+    QUANT_FORMAT: frozenset({"quant_format", "codebook", "bits_per_weight", "rotation", "tile_words", "logical_shape",
+                             "stored_tensors", "compute_hint", "activation_format", "activation_bits"}),
+    "rtq1": frozenset({"quant_format", "codebook", "bits_per_weight", "ka", "period16_mask", "tile_words", "rotation",
+                       "mul1_multiplier", "logical_shape", "stored_tensors", "compute_hint"}),
+    "mul1": frozenset({"quant_format", "codebook", "bits_per_weight", "mul1_multiplier", "logical_shape",
+                       "stored_tensors", "compute_hint", "rotation"}),
+    "fp8_e4m3": frozenset({"quant_format", "scale_strategy", "block_structure", "rotation", "stored_tensors"}),
+    "bf16": frozenset({"quant_format", "stored_tensors"}),
+    "fp16": frozenset({"quant_format", "stored_tensors"}),
+}
+PQX_TOKENS = frozenset({"urtq1", "custom_rotation", "bf16_scales", "rtq1", "extended_half_rates", "period16_mask",
+                        "arbitrary_period16_mask", "per_expert_mixed_k", "split_gate_up_k", "native_fp8_fp4",
+                        URTQ1_ACTIVATION_TOKEN})
+_LEGACY_SUFFIX = {"mul1": "trellis", "rtq1": "ext.trellis"}
+_PLAIN_FORMATS = ("bf16", "fp16")
+_FLOAT_DTYPES = ("F16", "BF16", "F32")
+#: The two state-space parameters that a gated delta net (GDN) owner such as ``linear_attn`` holds next to its Linears.
+_GDN_AUXILIARY = {"A_log", "dt_bias"}
+
+
+def is_urtq1_a16_only_leaf(leaf: str) -> bool:
+    """True when ``vllm-pqx`` restricts ``leaf`` to A16 activations (output heads and routed MoE experts)."""
+    from .pqx_spec import resolve_moe_expert_role
+
+    return leaf.rsplit(".", 1)[-1] == "lm_head" or resolve_moe_expert_role(leaf) is not None
+
+
+def tensor_owner(key):
+    """The leaf that owns a physical tensor key: ``<leaf>.ext.<x>`` or ``<leaf>.<suffix>``."""
+    if ".ext." in key:
+        leaf, _, suffix = key.partition(".ext.")
+        return leaf, "ext." + suffix
+    leaf, _, suffix = key.rpartition(".")
+    _check_urtq(leaf and suffix, f"tensor key {key!r}")
+    return leaf, suffix
+
+
+def _native_planes(meta, own):
+    from .pqx_spec import _native_shapes
+
+    weight = own.get("weight", own.get("ext.weight"))
+    _check_urtq(weight is not None and len(weight["shape"]) == 2, "native weight plane")
+    out_f, in_f = weight["shape"]
+    shapes = _native_shapes(dict(in_f=in_f, out_f=out_f), meta, own, {})
+    return {k: dict(dtype=d, shape=list(shape)) for k, (d, shape) in shapes.items()}, in_f, out_f
+
+
+def derive_pqx_tokens(qcfg, shard_headers, markers):
+    """Check every physical owner of a ``pqx-1.0`` release; return ``(must_understand, trellis codecs)``.
+
+    Each owner dispatches on ``quant_format`` before any tensor check, so the F16/BF16 ``.su``/``.sv`` of an URTQ1
+    leaf never meet the packed mul1 scale rules and a relabeled leaf fails on its tensor set or marker. Defaults apply
+    to every owner, so a plain tensor needs an explicit plain override. Every plane must be expected: no unknown
+    suffix is filtered out. ``markers`` maps each ``.urtq1`` and ``.mul1`` key to its four stored bytes."""
+    from .pqx_spec import (EXTENDED_FORMAT, MUL1_MULTIPLIER, expand_leaf_storage, extended_leaf_tokens,
+                            moe_cohort_tokens, resolve_moe_expert_role)
+
+    tensors = {k: h for shard in shard_headers.values() for k, h in shard["tensors"].items()}
+    owners = {}
+    for key, header in tensors.items():
+        leaf, suffix = tensor_owner(key)
+        owners.setdefault(leaf, {})[suffix] = header
+    if "tensor_storage" in qcfg:
+        storage = qcfg["tensor_storage"]
+    else:
+        storage = expand_leaf_storage(qcfg.get("leaf_defaults", {}), qcfg.get("leaf_overrides", {}), sorted(owners))
+    _check_urtq(storage.keys() == owners.keys(), f"owners without descriptors {sorted(owners.keys() ^ storage.keys())[:3]}")
+    if "compute_hint" in qcfg:
+        _check_urtq(isinstance(qcfg["compute_hint"], dict), "compute_hint")
+    required, codecs, experts, seen_roles, suffixes = set(), set(), {}, set(), {}
+    for leaf, meta in storage.items():
+        own, fmt = owners[leaf], meta.get("quant_format")
+        _check_urtq(fmt in DESCRIPTOR_FIELDS and meta.keys() <= DESCRIPTOR_FIELDS[fmt], f"{leaf} descriptor {sorted(meta)}")
+        if "compute_hint" in meta:
+            _check_urtq(isinstance(meta["compute_hint"], dict), f"{leaf} compute_hint")
+        rate = None
+        if fmt == QUANT_FORMAT:
+            rate, rot = meta.get("bits_per_weight"), meta.get("rotation")
+            urtq_rate(rate)
+            _check_urtq(meta.get("codebook") == CODEBOOK and isinstance(rot, dict)
+                     and rot.keys() == {"kind", "block_size", "sides", "scale_dtype"}
+                     and rot["kind"] == "none" and type(rot["block_size"]) is int and rot["block_size"] == 0
+                     and rot["sides"] == "none", f"{leaf} rotation")
+            if "logical_shape" in meta:
+                shape = meta["logical_shape"]
+                _check_urtq(isinstance(shape, list) and len(shape) == 2
+                         and all(type(d) is int and d > 0 for d in shape), f"{leaf} logical_shape")
+                expected_shape = shape[::-1]
+            else:
+                expected_shape = None
+            layout = check_urtq_tensors(own, rate, rot["scale_dtype"], expected_shape)
+            if "tile_words" in meta:
+                tw = meta["tile_words"]
+                _check_urtq(type(tw) is int and tw == layout.trellis_shape[2], f"{leaf} tile_words")
+            _check_urtq(markers.get(f"{leaf}.urtq1") == URTQ1_MARKER.to_bytes(4, "little"), f"{leaf} marker")
+            required |= required_tokens(rot["scale_dtype"])
+            if "activation_format" in meta or "activation_bits" in meta:
+                act_fmt = meta.get("activation_format")
+                wire_bits = meta.get("activation_bits")
+                if "activation_format" in meta:
+                    _check_urtq(isinstance(act_fmt, str) and act_fmt in URTQ1_ACTIVATION_FORMAT_BITS,
+                               f"{leaf} activation_format {act_fmt!r}")
+                if "activation_bits" in meta:
+                    _check_urtq(type(wire_bits) is int and wire_bits in (4, 8, 16),
+                               f"{leaf} activation_bits {wire_bits!r}")
+                    if act_fmt is not None:
+                        _check_urtq(wire_bits == URTQ1_ACTIVATION_FORMAT_BITS[act_fmt],
+                                   f"{leaf} activation_bits={wire_bits} conflicts with activation_format={act_fmt!r}")
+                eff_bits = wire_bits if wire_bits is not None else URTQ1_ACTIVATION_FORMAT_BITS[act_fmt]
+                if eff_bits < 16:
+                    _check_urtq(not is_urtq1_a16_only_leaf(leaf),
+                               f"{leaf} requires A16 activations (output heads and routed experts disallow low-bit activations)")
+                    required.add(URTQ1_ACTIVATION_TOKEN)
+        elif fmt in _LEGACY_SUFFIX:
+            trellis = "ext.trellis" if "ext.trellis" in own else "trellis"
+            _check_urtq(fmt == "mul1" or trellis == "ext.trellis", f"{leaf} rtq1 requires .ext.trellis")
+            _check_urtq({trellis, "mul1", "suh", "svh"} <= own.keys() <= {trellis, "mul1", "suh", "svh", "bias"}
+                     and meta.get("mul1_multiplier") == MUL1_MULTIPLIER, f"{leaf} legacy tensor set")
+            _check_urtq(markers.get(f"{leaf}.mul1") == MUL1_MULTIPLIER.to_bytes(4, "little"), f"{leaf} mul1 marker")
+            rate = meta.get("bits_per_weight")
+            suffixes[leaf] = trellis
+            if fmt == "rtq1":
+                required |= {"rtq1"} | extended_leaf_tokens(EXTENDED_FORMAT, rate, meta.get("period16_mask"),
+                                                            meta.get("rotation"))
+        elif fmt in _PLAIN_FORMATS:
+            _check_urtq("weight" in own and own.keys() <= {"weight", "bias", "e_score_correction_bias"}
+                     or len(own) == 1 and own.keys() <= {"bias", "expert_bias", "e_score_correction_bias"}
+                     or own.keys() == _GDN_AUXILIARY,
+                     f"{leaf} plain tensor set {sorted(own)}")
+            _check_urtq(all(h["dtype"] in _FLOAT_DTYPES for h in own.values()), f"{leaf} plain dtype")
+        else:
+            from .pqx_spec import DEFAULT_NATIVE_ROTATION, PAD_TO
+            strategy, group = meta.get("scale_strategy"), meta.get("group_size")
+            block = meta.get("block_structure")
+            _check_urtq(strategy in ("block", "channel") and group is None, f"{leaf} native scale layout")
+            if strategy == "block":
+                _check_urtq(isinstance(block, (list, tuple)) and tuple(block) == (PAD_TO, PAD_TO)
+                           and all(type(v) is int for v in block), f"{leaf} fp8 block_structure")
+            else:
+                _check_urtq(block is None, f"{leaf} channel fp8 forbids block_structure")
+            # P1-17: enforce the exact plugin rotation contract (keys, kind, block_size=128/0, sides, scale_dtype, alignment).
+            raw_rot = meta.get("rotation")
+            if raw_rot is None:
+                rot = dict(DEFAULT_NATIVE_ROTATION)
+            else:
+                _check_urtq(isinstance(raw_rot, dict) and raw_rot.keys() == DEFAULT_NATIVE_ROTATION.keys(),
+                           f"{leaf} native rotation keys")
+                rot = raw_rot
+            r_kind, r_block, r_sides, r_dtype = rot["kind"], rot["block_size"], rot["sides"], rot["scale_dtype"]
+            _check_urtq(r_kind in ("hadamard", "none") and type(r_block) is int
+                       and r_block == (PAD_TO if r_kind == "hadamard" else 0), f"{leaf} native rotation kind or block_size")
+            _check_urtq(r_sides in ("none", "in_only", "out_only", "in_out") and ((r_kind == "none") == (r_sides == "none")),
+                       f"{leaf} native rotation sides")
+            _check_urtq(r_dtype in ("fp16", "bf16", "none"), f"{leaf} native rotation scale_dtype")
+            expected, in_f, out_f = _native_planes(meta, own)
+            _check_urtq({k: dict(dtype=h["dtype"], shape=list(h["shape"])) for k, h in own.items()} == expected,
+                     f"{leaf} native planes")
+            if rot != DEFAULT_NATIVE_ROTATION:
+                _check_urtq(r_block == PAD_TO and r_dtype != "none",
+                           f"{leaf} custom_rotation requires block_size 128 and scales")
+                _check_urtq(r_sides not in ("in_out", "in_only") or in_f % PAD_TO == 0, f"{leaf} rotation input alignment")
+                _check_urtq(r_sides not in ("in_out", "out_only") or out_f % PAD_TO == 0, f"{leaf} rotation output alignment")
+                required.add("custom_rotation")
+                if r_dtype == "bf16":
+                    required.add("bf16_scales")
+            required.add("native_fp8_fp4")
+        codecs.add(fmt)
+        role = resolve_moe_expert_role(leaf)
+        if role is not None:
+            _check_urtq(role not in seen_roles, f"{leaf} duplicate MoE projection")
+            seen_roles.add(role)
+            if rate is not None:
+                experts[leaf] = role, rate
+    if experts:
+        tokens, _, mixed = moe_cohort_tokens({role: rate for role, rate in experts.values()}, True)
+        required |= set(tokens)
+        for leaf, (role, _) in experts.items():
+            _check_urtq(leaf not in suffixes or (role[0], role[2]) not in mixed or suffixes[leaf] == "ext.trellis",
+                     f"{leaf} in a mixed-rate cohort requires .ext.trellis")
+    return sorted(required), codecs & {QUANT_FORMAT, *_LEGACY_SUFFIX}
+
+
+def summary_codebook(codecs) -> str:
+    """Summary codebook of a ``pqx-1.0`` release: ``urtq1_cubic`` for URTQ1, ``none`` for all-native/BF16, ``mul1`` for legacy."""
+    if not codecs:
+        return NONE_CODEBOOK
+    return CODEBOOK if codecs == {QUANT_FORMAT} else "mul1"
+
+
+def validate_pqx_1_0(cfg, qcfg, shard_headers, markers):
+    """Fail closed on a ``pqx-1.0`` release: summary, sidecar parity, every leaf, codebook and token coverage."""
+    from .pqx_spec import SIDECAR_ONLY_KEYS
+
+    summary = cfg.get("quantization_config")
+    _check_urtq(isinstance(summary, dict) and all(summary.get(k) == v for k, v in PQX_SUMMARY.items())
+             and isinstance(qcfg, dict) and {k: v for k, v in qcfg.items() if k not in SIDECAR_ONLY_KEYS} == summary,
+             "pqx-1.0 summary or sidecar parity")
+    required, codecs = derive_pqx_tokens(qcfg, shard_headers, markers)
+    _check_urtq(summary.get("codebook") == summary_codebook(codecs), "summary codebook")
+    raw_tokens = summary["must_understand"] if "must_understand" in summary else ()
+    _check_urtq(isinstance(raw_tokens, (list, tuple)) and all(isinstance(t, str) for t in raw_tokens),
+               "must_understand tokens")
+    declared = set(raw_tokens)
+    _check_urtq(len(declared) == len(raw_tokens), "duplicate must_understand tokens")
+    _check_urtq(declared <= PQX_TOKENS, f"unsupported must_understand {sorted(declared - PQX_TOKENS)}")
+    _check_urtq(set(required) <= declared, f"must_understand lacks {required}")
+    return required

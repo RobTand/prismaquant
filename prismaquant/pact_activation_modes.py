@@ -1,6 +1,6 @@
-"""PACT allocation of prefill activation formats for UTQ1 linears.
+"""PACT allocation of prefill activation formats for URTQ1 linears.
 
-The trellis bytes of a UTQ1 leaf are the same in every activation format, so a format changes the loss and the prefill time but no wire
+The trellis bytes of a URTQ1 leaf are the same in every activation format, so a format changes the loss and the prefill time but no wire
 or resident byte. One serving unit is a stacked module (qkv, o, gate/up, down). Its options are TUPLES, one format per leaf, at the
 measured latency of the tuple: siblings with unlike formats need more activation passes and launches, and that cost is in the
 measurement. No format switch is free here and none is modelled. A tuple without a measurement is not an option.
@@ -37,10 +37,10 @@ from .pqx_spec import (
 )
 from .measured_runtime_prices import RuntimeResources
 from . import pqx_runtime
-from .utq_spec import UTQ1_ACTIVATION_TOKEN, tensor_owner
+from .urtq_spec import URTQ1_ACTIVATION_TOKEN, is_urtq1_a16_only_leaf, tensor_owner
 
 A16 = "bf16"
-TOKEN = UTQ1_ACTIVATION_TOKEN
+TOKEN = URTQ1_ACTIVATION_TOKEN
 _RETIRED_TOKENS = frozenset({"per_leaf_activation_precision", TOKEN})
 ACTIVATION_FORMATS = (A16, "fp8_e4m3", "int8", "nvfp4", "iu4")
 
@@ -114,6 +114,9 @@ def group_options(groups: Groups, costs: LeafCosts, latency_ns: Latencies, forma
             if isinstance(ns, bool) or not isinstance(ns, int) or ns <= 0:
                 raise ValueError(f"{group}@{tup}: the latency must be a positive integer of ns")
             if set(tup) <= set(formats):
+                for leaf, fmt in zip(leaves, tup):
+                    if fmt != A16 and is_urtq1_a16_only_leaf(leaf):
+                        raise ValueError(f"{group}@{tup}: {leaf} requires A16 activations")
                 loss = [0.0 if fmt == A16 else costs[leaf][fmt] for leaf, fmt in zip(leaves, tup)]
                 if not all(math.isfinite(c) and c >= 0 for c in loss):
                     raise ValueError(f"{group}@{tup}: a leaf cost is negative or not finite")
@@ -167,13 +170,16 @@ def allocate_joint(groups: Groups, rates: Mapping[str, Mapping[str, tuple[float,
 def declare(tensor_storage: dict, must_understand: Sequence[str], modes: Mapping[str, str]) -> list[str]:
     """Write ``modes`` into the pqx-1.0 leaf entries, in place, and return the new ``must_understand``.
 
-    ``modes`` names every UTQ1 leaf of the checkpoint and nothing else. An older declaration of a leaf is removed. A16 stays undeclared.
+    ``modes`` names every URTQ1 leaf of the checkpoint and nothing else. An older declaration of a leaf is removed. A16 stays undeclared.
     """
-    utq1 = {leaf for leaf, entry in tensor_storage.items() if entry.get("quant_format") == "utq1"}
-    if utq1 != set(modes):
-        raise ValueError(f"the assignment must name every UTQ1 leaf: missing {sorted(utq1 - set(modes))[:3]}, not UTQ1 {sorted(set(modes) - utq1)[:3]}")
+    urtq1 = {leaf for leaf, entry in tensor_storage.items() if entry.get("quant_format") == "urtq1"}
+    if urtq1 != set(modes):
+        raise ValueError(f"the assignment must name every URTQ1 leaf: missing {sorted(urtq1 - set(modes))[:3]}, not URTQ1 {sorted(set(modes) - urtq1)[:3]}")
     if not set(modes.values()) <= set(ACTIVATION_FORMATS):
         raise ValueError(f"unknown activation format in {sorted(set(modes.values()))}")
+    bad_a16 = sorted(leaf for leaf, fmt in modes.items() if fmt != A16 and is_urtq1_a16_only_leaf(leaf))
+    if bad_a16:
+        raise ValueError(f"output heads and routed experts require A16 activations, got low-bit modes for {bad_a16[:3]}")
     for leaf, fmt in modes.items():
         for field in ("activation_bits", "activation_format"):
             tensor_storage[leaf].pop(field, None)
@@ -265,11 +271,11 @@ def write_checkpoint(base: Path, out: Path, modes: Mapping[str, str], *, verify_
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Allocate the prefill activation formats of a UTQ1 checkpoint and write them into its metadata.")
+    ap = argparse.ArgumentParser(description="Allocate the prefill activation formats of a URTQ1 checkpoint and write them into its metadata.")
     ap.add_argument("--checkpoint", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--prices", type=Path, required=True, help='JSON: {"groups": {group: [leaf]}, "costs": {leaf: {format: loss}}, "latency_ns": '
-                    '{group: {"format/format": ns}}, "a16_only": [leaf]}. a16_only: the UTQ1 leaves without a price, such as routed experts')
+                    '{group: {"format/format": ns}}, "a16_only": [leaf]}. a16_only: the URTQ1 leaves without a price, such as routed experts')
     ap.add_argument("--formats", nargs="+", default=[A16, "fp8_e4m3", "int8", "nvfp4"], choices=ACTIVATION_FORMATS)
     ap.add_argument("--max-prefill-ms", type=Decimal, required=True, help="time budget of all priced linears in one prefill, exact to 1 ns")
     args = ap.parse_args(argv)
