@@ -55,11 +55,9 @@ class FluxResources:
 
     def __post_init__(self, nodes, scratch):
         object.__setattr__(self, 'nodes', nodes)
-        host = self.placement.removeprefix('host:') if self.placement.startswith('host:') else None
         if scratch is not None:
-            scratch = tuple(scratch)
-            if (host is None or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]*', host) or host in _HOSTS or host in _NAMED_HOSTS
-                    or nodes != 1 or len(scratch) != 2 or not _canonical_root(scratch[0])
+            scratch, host = tuple(scratch), re.fullmatch(r'host:([A-Za-z0-9][A-Za-z0-9.-]*)', self.placement)
+            if (host is None or host[1] in _HOSTS or host[1] in _NAMED_HOSTS or nodes != 1 or len(scratch) != 2 or not _canonical_root(scratch[0])
                     or not re.fullmatch('[a-z0-9]+', scratch[1])):
                 raise ValueError('scratch belongs to one new named host: a canonical root and its filesystem')
         object.__setattr__(self, 'scratch', scratch)
