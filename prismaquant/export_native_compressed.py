@@ -2687,8 +2687,8 @@ def materialize_tensors_streaming(
         export_dev = torch.device(device)
         for (fmt, shape), items in grouped_linears.items():
             chunk_len = _export_vector_chunk_len(shape, len(items), export_dev)
-            for start in range(0, len(items), chunk_len):
-                chunk = items[start:start + chunk_len]
+            for first in range(0, len(items), chunk_len):
+                chunk = items[first:first + chunk_len]
                 stacked = torch.stack(
                     [mod.weight.detach().to(torch.float32) for _, _, _, mod in chunk],
                     dim=0,
@@ -2718,8 +2718,8 @@ def materialize_tensors_streaming(
                 # so memory peaks stay bounded.
                 chunk_len = _export_vector_chunk_len(
                     shape, len(items), export_dev)
-                for start in range(0, len(items), chunk_len):
-                    chunk = items[start:start + chunk_len]
+                for first in range(0, len(items), chunk_len):
+                    chunk = items[first:first + chunk_len]
                     compressed_per_linear = quantize_2d_nvfp4_group_batched(
                         chunk, joint_globals, export_dev,
                         expert_chunk=chunk_len,
