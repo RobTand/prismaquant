@@ -186,7 +186,7 @@ def score_window(probe, tokens, destination, teacher, *, completion_mask=None):
     and prompt sums and counts. Without it the result is the all-target score."""
     import torch
     from .campaign_tier_store import AsyncDoubleBufferedPrefetcher
-    from .io_engine import ENGINE
+    from .io_engine import ordered_io_windows
     from .kl_fisher import forward_kl_per_token
 
     if completion_mask is not None:
@@ -213,8 +213,11 @@ def score_window(probe, tokens, destination, teacher, *, completion_mask=None):
                                          else _open_window(teacher["path"], "rb"))
             if teacher is not None:
                 chunks = scope.enter_context(closing(_reference_chunks(stream, teacher, sizes, digest)))
-            else:  # One write runs behind the head. The join before the next write keeps the byte order.
-                writes = scope.enter_context(closing(AsyncDoubleBufferedPrefetcher(ENGINE.submit, slots=1)))
+            else:
+                # One write runs behind the head. The join before the next write keeps the byte order. The pool lives
+                # for this window only: an engine can fork its ranks, and a fork does not copy the shared pool's threads.
+                owner = scope.enter_context(closing(ordered_io_windows([None], lambda pool, _: lambda: pool, workers=1)))
+                writes = scope.enter_context(closing(AsyncDoubleBufferedPrefetcher(next(owner)[1].submit, slots=1)))
         first = 0
         for size in sizes:
             start, first = first, first + size
