@@ -645,15 +645,15 @@ def _prepare(docs, name, parents, row=None):
     return options | plan | dict(measurement=options.get("measurement", {}) | common)
 
 
-def _bind_eligibility(ref, inner):
-    """An attempt on a host outside the built-in generation pins the document that admits this host.
+def _bind_eligibility(documents, inner):
+    """An attempt on an added host pins the document that admits this host.
 
-    The logical request does not change, so a new host never invalidates an accepted node.
+    The logical request does not change, so an appended document never invalidates an accepted node.
     """
     def bind(request, chosen):
         request = inner(request, chosen) if inner else request
-        if any(host not in BUILTIN_FLEET for host in chosen):
-            request["spec"]["host_eligibility"] = ref
+        for host in documents.keys() & set(chosen):
+            request["spec"]["host_eligibility"] = documents[host]
         return request
     return bind
 
@@ -725,13 +725,14 @@ def _preflight(graph, docs, backend, verified, *, map_fn=None):
         verified[host, python] = scope
 
 
-def _fleet(docs):
-    return host_fleet(Path("/"), docs["execution"].get("host_eligibility"))
+def _fleet(docs, documents=None):
+    return host_fleet(Path("/"), docs["execution"].get("host_eligibility"), documents=documents)
 
 
 def _graph(docs, out, until, capacities=None):
     profile = docs["execution"]
-    fleet = _fleet(docs)
+    documents = {}
+    fleet = _fleet(docs, documents)
     launcher = _worker_launcher(profile, fleet)
     revisions = check.mapping(profile.get("revisions", {}), where="execution.revisions")
     policy = docs.get("measurement", {})
@@ -844,7 +845,7 @@ def _graph(docs, out, until, capacities=None):
                                fleet=fleet, needs=host_needs(plan, HOST_ROLE[stage]) if extended else None)
         bind = dispatch.get(name)
         if extended and req.gpus:
-            bind = _bind_eligibility(profile["host_eligibility"], bind)
+            bind = _bind_eligibility(documents, bind)
         return Node((*launcher, "--worker", stage), resource_req=req, bind_host=bind,
                     revision=revisions.get(name),
                     # Only the request, the parents and execution.revisions key a node. The commit is status metadata.
@@ -970,48 +971,48 @@ def _check_join(stage, request, output):
     # Read the immutable arm and rank documents ahead. Each one still refuses where the loop first uses it.
     pins = [ref for row in arms.values() for ref in (row["manifest"], row["export_binding"], *(
         r for pair in zip(row["census"], row["trials"]) for r in pair))]
-    reads = held_reads(pins, _doc)
 
     def document(ref):
         planned, take = next(reads)
         require(planned == ref, "arm documents were read out of order")
         return take()
 
-    for arm, row in arms.items():
-        require(len(row["census"]) == len(row["trials"]) == degree, "incomplete rank roster")
-        manifest = document(row["manifest"])
-        require(receipt.evidence[f"manifest/{arm}"].sha256 == row["manifest"]["sha256"], "manifest differs")
-        export = row["export_binding"]
-        require(receipt.evidence[f"export/{arm}"].sha256 == export["sha256"], "export binding differs")
-        binding = document(export)
-        for rank in range(degree):
-            for kind in ("census", "trials"):
-                suffix = f"/rank-{rank}" if degree > 1 else ""
-                require(receipt.evidence[f"{kind}/{arm}{suffix}"].sha256 == row[kind][rank]["sha256"],
-                        f"different {kind} for {arm} rank {rank}")
-            census, trials = (document(row[k][rank]) for k in ("census", "trials"))
-            _bind_rank_census(plan, census, export, binding, rank)
-            require(census["arm"] == arm and trials["rows"]
-                    and trials["census_sha256"] == row["census"][rank]["sha256"]
-                    and all(draw["order"] == order for draw in trials["rows"]), "wrong measured order or rank")
-            stock = f"rank{rank}/stock" if rank else "stock"
-            owners = [(k, m) for k, op in census["operators"].items() for m in op["modules"]]
-            owners.extend((stock, m) for m in census["fixed_modules"])
-            live = receipt.resident_bytes_by_rank(phase=phase, selected=owners)
-            from .pact_checkpoint_files import reconcile_wire_bytes
-            reconcile_wire_bytes(manifest, census)
-            require(live[rank] == census["resident_cuda_bytes"],
-                    f"wire or resident bytes differ for {arm} rank {rank}")
-            if embedding := plan.get("embedding"):  # TP-sharded, one copy in each EP group
-                from .pact_embedding import served_reference_shards
-                modules = {embedding["runtime_module"], embedding["runtime_module"] + ".gather"}
-                selected = [(stock, m) for m in census["fixed_modules"] if m in modules]
-                # An MCW1 kind 1 reference holds the carries that its export manifest states, not the Stage 0 estimate.
-                require(receipt.resident_bytes_by_rank(phase=phase, selected=selected)[rank]
-                        == served_reference_shards(embedding, manifest["modules"], degree)[rank],
-                        "embedding resident bytes differ")
-            if stage == "canary":
-                require(len(arms) == 1 and census["placement"]["layout"] == "uniform", "invalid bootstrap arm")
+    with closing(held_reads(pins, _doc)) as reads:
+        for arm, row in arms.items():
+            require(len(row["census"]) == len(row["trials"]) == degree, "incomplete rank roster")
+            manifest = document(row["manifest"])
+            require(receipt.evidence[f"manifest/{arm}"].sha256 == row["manifest"]["sha256"], "manifest differs")
+            export = row["export_binding"]
+            require(receipt.evidence[f"export/{arm}"].sha256 == export["sha256"], "export binding differs")
+            binding = document(export)
+            for rank in range(degree):
+                for kind in ("census", "trials"):
+                    suffix = f"/rank-{rank}" if degree > 1 else ""
+                    require(receipt.evidence[f"{kind}/{arm}{suffix}"].sha256 == row[kind][rank]["sha256"],
+                            f"different {kind} for {arm} rank {rank}")
+                census, trials = (document(row[k][rank]) for k in ("census", "trials"))
+                _bind_rank_census(plan, census, export, binding, rank)
+                require(census["arm"] == arm and trials["rows"]
+                        and trials["census_sha256"] == row["census"][rank]["sha256"]
+                        and all(draw["order"] == order for draw in trials["rows"]), "wrong measured order or rank")
+                stock = f"rank{rank}/stock" if rank else "stock"
+                owners = [(k, m) for k, op in census["operators"].items() for m in op["modules"]]
+                owners.extend((stock, m) for m in census["fixed_modules"])
+                live = receipt.resident_bytes_by_rank(phase=phase, selected=owners)
+                from .pact_checkpoint_files import reconcile_wire_bytes
+                reconcile_wire_bytes(manifest, census)
+                require(live[rank] == census["resident_cuda_bytes"],
+                        f"wire or resident bytes differ for {arm} rank {rank}")
+                if embedding := plan.get("embedding"):  # TP-sharded, one copy in each EP group
+                    from .pact_embedding import served_reference_shards
+                    modules = {embedding["runtime_module"], embedding["runtime_module"] + ".gather"}
+                    selected = [(stock, m) for m in census["fixed_modules"] if m in modules]
+                    # An MCW1 kind 1 reference holds the carries that its export manifest states, not the Stage 0 estimate.
+                    require(receipt.resident_bytes_by_rank(phase=phase, selected=selected)[rank]
+                            == served_reference_shards(embedding, manifest["modules"], degree)[rank],
+                            "embedding resident bytes differ")
+                if stage == "canary":
+                    require(len(arms) == 1 and census["placement"]["layout"] == "uniform", "invalid bootstrap arm")
     refs = dict(receipt=_file(output / ref["path"]), scope=_file(output / "scope.json"))
     if stage == "canary":
         proof = _file(output / "execution_order.json")

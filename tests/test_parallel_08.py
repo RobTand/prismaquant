@@ -29,6 +29,7 @@ from tests.pact_campaign_checkout import put  # noqa: F401
 from tests.test_pact_campaign import stage1_bundle  # noqa: F401
 
 HANG = 60
+HELD_READS = jobs.held_reads
 IMAGE = "registry/producer@sha256:" + "a" * 64
 OTHER = "registry/producer@sha256:" + "b" * 64
 SPARKS = ("sparky", "sparklina")
@@ -230,7 +231,7 @@ def test_wire_rows_bind_a_discrete_encoder_by_memory_and_pin_its_document(tmp_pa
     plan, row = plan_row()
     assert row["eligible"] == {"aarch64-cuda": SPARKS, "x86_64-cuda": ("trixie",)}
     assert plan_row(rows=8192, cols=32768)[1]["eligible"] == {"aarch64-cuda": SPARKS}  # 26 GB do not fit the card.
-    bind = controller._bind_eligibility(ref, jobs.wire_dispatch(
+    bind = controller._bind_eligibility(dict(trixie=ref), jobs.wire_dispatch(
         row.pop("eligible"), row.pop("moe_peak"), jobs.wire_hosts(fleet, ("aarch64-cuda", "x86_64-cuda"), plan)))
     request = dict(name="wire[x]", spec=dict(row=row))
     card, spark = (bind(deepcopy(request), (host,))["spec"] for host in ("trixie", "sparky"))
@@ -255,7 +256,7 @@ def test_wire_rows_bind_a_discrete_encoder_by_memory_and_pin_its_document(tmp_pa
 
 def test_a_host_that_adds_nothing_keeps_the_logical_attempt():
     """An accepted node stays valid when a later generation adds a host."""
-    node = Node(("w",), resource_req=ResourceReq(gpus=1), bind_host=controller._bind_eligibility(dict(path="/e", sha256="0" * 64), None))
+    node = Node(("w",), resource_req=ResourceReq(gpus=1), bind_host=controller._bind_eligibility(dict(spark3=dict(path="/e", sha256="0" * 64)), None))
     graph = CampaignGraph({"capture": node}, root=Path("/x"), prepare=lambda *_: dict(measurement={}), accept=lambda *_: {}, store=object())
     bound = graph.bind("capture", {}, {})
     assert bound.on_hosts(node, 1, ("sparky",)) is bound
@@ -517,13 +518,24 @@ esac
 ''')
     tool.chmod(0o755)
     monkeypatch.setattr(flux, "_client_environment", lambda: dict(PATH=f"{tool.parent}:/usr/bin:/bin"))
-    return SimpleNamespace(event=tmp_path / "event", started=tmp_path / "started",
+    spawned, popen = [], subprocess.Popen
+
+    def recorded(*args, **kwargs):
+        spawned.append(popen(*args, **kwargs))
+        return spawned[-1]
+
+    monkeypatch.setattr(flux.subprocess, "Popen", recorded)
+    return SimpleNamespace(event=tmp_path / "event", started=tmp_path / "started", spawned=spawned,
                            saved=[native.backend._saved(sid) for sid in submitted(native, 3)])
 
 
-def no_child_left():
-    with pytest.raises(ChildProcessError):
-        os.waitpid(-1, os.WNOHANG)
+
+
+def reaped(watcher, count):
+    """Every watcher that this call started has ended and was waited for."""
+    codes = [process.returncode for process in watcher.spawned]
+    watcher.spawned.clear()
+    return len(codes) == count and None not in codes
 
 
 def test_an_event_wakes_past_dead_watchers_and_leaves_no_process(native, watcher):
@@ -533,14 +545,14 @@ def test_an_event_wakes_past_dead_watchers_and_leaves_no_process(native, watcher
     publisher.join(HANG)
     assert not publisher.is_alive()
     assert {line.split()[0] for line in watcher.started.read_text().splitlines()} >= {"101"}
-    no_child_left()
+    assert reaped(watcher, 3)
 
 
 def test_a_quiet_or_dead_watch_returns_to_reconciliation(native, watcher):
     assert flux.wait_any(watcher.saved[2:], 0) is False  # The bound expires. The job never ends.
-    no_child_left()
+    assert reaped(watcher, 1)
     assert flux.wait_any(watcher.saved[1:2], HANG) is False  # Every watcher died, so there is nothing to wait for.
-    no_child_left()
+    assert reaped(watcher, 1)
     sid = submitted(native, 1)[0]
     assert native.backend.wait([sid.replace("/1/101", "/1/999")], HANG) is False  # A changed record is not watched.
     assert native.backend._quiet is False  # After a fault the next poll reads everything in full.
@@ -919,14 +931,14 @@ class Fleet:
     """An in-memory backend. A test decides when, and in which order, each job ends."""
 
     def __init__(self):
-        self.records, self.status, self.names = {}, {}, {}
+        self.records, self.status, self.specs = {}, {}, {}
 
     def submit(self, spec, *, after):
         assert spec.node_key not in self.records or self.records[spec.node_key].attempt < spec.attempt
         prior = self.records.get(spec.node_key)
         previous = (*prior.previous, prior.submission_id) if prior else ()
         sid = f"job-{len(self.status)}"
-        self.status[sid] = JobStatus(JobState.PENDING)
+        self.status[sid], self.specs[spec.node_key] = JobStatus(JobState.PENDING), spec
         self.records[spec.node_key] = SubmissionRecord(spec.node_key, sid, previous)
         return self.records[spec.node_key]
 
@@ -941,6 +953,84 @@ class Fleet:
 
 
 DONE = JobStatus(JobState.SUCCEEDED)
+
+
+def test_an_appended_host_keeps_attempts_and_a_replaced_document_refuses_them(tmp_path):
+    """One GPU node ran on an added host. A later generation must not change that attempt."""
+    first = eligibility(tmp_path, spark3(tmp_path, encode=held(tmp_path, numeric_class="sm_121")))
+    second = eligibility(tmp_path, trixie(tmp_path), name="second.json", generation=3)
+    backend = Fleet()
+    backend.reconcile = lambda key: backend.records.get(key)
+
+    def run(refs, ledger):
+        documents = {}
+        fleet = pio.host_fleet(tmp_path, refs, documents=documents)
+        backend.host_capacity = lambda: adapter.fleet_capacity(fleet)
+        node = Node(("w",), resource_req=ResourceReq(gpus=1, placement="host:spark3", output_bytes=1, filesystem="/pool"),
+                    bind_host=controller._bind_eligibility(documents, None))
+        graph = CampaignGraph({"wire-mtp": node}, root=tmp_path / "objects", prepare=lambda *_: dict(measurement={}),
+                              accept=lambda stage, spec, root: dict(data=controller._file(root / "data")), store=controller.CampaignStore)
+        return Reconciler(graph, backend, ledger, tmp_path / "pins",
+                          usage=lambda _: DiskUsage(device_id="pool", total_bytes=1000, used_bytes=0)).reconcile()
+
+    with closing(ControllerLedger(tmp_path / "ledger")) as ledger:
+        record = run([first], ledger).records["wire-mtp"]
+        path, digest = backend.specs[record.node_key].argv[-3:-1]
+        assert controller._doc(dict(path=path, sha256=digest))["spec"]["host_eligibility"] == first
+        directory = Path(path).parent / "1"
+        pio.write(directory / "result", "data", b"wire")
+        publish_staged_json(directory / "completion.json", dict(key=record.node_key, request=digest, attempt=1,
+                            tree=controller._campaign_tree(directory / "result", "wire-mtp")))
+        backend.status["job-0"] = DONE
+        assert run([first], ledger).accepted.keys() == {"wire-mtp"}
+        assert run([first, second], ledger).accepted.keys() == {"wire-mtp"} and len(backend.status) == 1
+        changed = eligibility(tmp_path, spark3(tmp_path, encode=held(tmp_path, numeric_class="sm_121", rate=2)), name="changed.json")
+        refused = run([changed], ledger)
+        assert refused.halted and "saved request differs" in refused.jobs["wire-mtp"].detail and len(backend.status) == 1
+    with pytest.raises(ValueError, match="generation"):
+        pio.host_fleet(tmp_path, [second, first])
+
+
+@pytest.mark.parametrize("limit", [1, 2, None])
+def test_grouped_capture_accepts_the_same_nodes_for_any_queue_width(tmp_path, limit):
+    groups = tuple(f"capture[group-{i}]" for i in range(5))
+    graph = CampaignGraph.pact((), None, lambda name: Node((name,)), until="capture", capture_groups=dict(capture=groups))
+    backend, finished = Fleet(), []
+    with closing(ControllerLedger(tmp_path / "ledger")) as ledger:
+        run = Reconciler(graph, backend, ledger, tmp_path / "pins", max_concurrent=limit)
+        status = run.reconcile()
+        while live := [sid for sid, job in backend.status.items() if job.active]:
+            assert limit is None or len(live) <= limit
+            assert set(status.watched) == set(live)
+            backend.status[live[-1]] = DONE  # The newest job always ends first.
+            finished.append(live[-1])
+            status = run.reconcile()
+        assert status.accepted.keys() == {"plan", "capture", *groups} and finished[0] == "job-0" and finished[-1] == "job-6"
+        attempts = ledger.db.execute("SELECT node, attempt FROM attempts").fetchall()
+        assert sorted(attempts) == sorted((status.bound[n].spec.node_key, 1) for n in graph.nodes)
+
+
+def test_a_campaign_follows_events_without_a_pause(tmp_path, monkeypatch):
+    """The controller loop itself: each wake leads to a reconciliation, and the last one ends the run."""
+    from tests.test_pact_campaign_run_cli import recipe
+
+    monkeypatch.setattr(flux, "_source_git", lambda *_: "1" * 40)
+    spec, out = recipe(tmp_path)
+    graph = CampaignGraph.pact((), None, lambda name: Node((name,)), until="capture",
+                               capture_groups=dict(capture=("capture[a]", "capture[b]")))
+    monkeypatch.setattr(controller, "_graph", lambda *_: graph)
+    backend, waits = Fleet(), []
+
+    def wait(ids, bound):
+        waits.append(ids)
+        backend.status[ids[-1]] = DONE
+        return True
+
+    backend.wait = wait
+    monkeypatch.setattr(controller, "time", SimpleNamespace(time=lambda: 33, sleep=lambda _: pytest.fail("paused after an event")))
+    result = controller.run_campaign(spec, out, until="capture", backend=backend, ledger=tmp_path / "db", records=tmp_path / "records")
+    assert (result["exit_code"], result["reason"]) == (0, "VERIFIED")
+    assert waits == [("job-0",), ("job-1", "job-2"), ("job-1",), ("job-3",)]
 
 
 def test_join_waits_for_every_group_through_failure_and_late_completion(tmp_path):
@@ -1064,7 +1154,11 @@ def wires(tmp_path):
 
 
 def with_workers(monkeypatch, workers):
+    """One worker is the serial baseline: inline reads and inline digests, with no pool."""
+    from functools import partial
     from prismaquant import io_engine
+    for module in (jobs, controller):
+        monkeypatch.setattr(module, "held_reads", partial(HELD_READS, workers=1) if workers == 1 else HELD_READS)
     monkeypatch.setattr(io_engine, "_digest_verify_workers", lambda: workers)
     monkeypatch.setattr(jobs, "_digest_verify_workers", lambda: workers)
 
@@ -1074,7 +1168,7 @@ def test_wire_join_has_the_same_bytes_for_any_worker_count_and_read_order(wires,
     raws = set()
     for workers in (1, 2, 7):
         with_workers(monkeypatch, workers)
-        read, window = jobs.read_pin, max(2, workers)
+        read, window = jobs.read_pin, workers
         gate = Reversed(window)
         names = [ref["path"] for ref in wires.spec["shards"].values()][:window]
 
@@ -1133,7 +1227,7 @@ def test_stage1_join_equals_the_serial_join_under_reversed_reads(tmp_path, monke
             """Hold the documents of shard 0 until shard 1 was read. A serial reader cannot pass this gate."""
             if ref["path"] == refs[1]["path"]:
                 second.set()
-            elif Path(base) / ref["path"] == Path(refs[0]["path"]).parent / first_cache:
+            elif workers > 1 and Path(base) / ref["path"] == Path(refs[0]["path"]).parent / first_cache:
                 assert second.wait(HANG), "shard 1 was not read ahead"
             return read(base, ref, **kw)
 
@@ -1210,7 +1304,7 @@ def arm_join(tmp_path, monkeypatch):
 @pytest.mark.parametrize("workers", [1, 2, 8])
 def test_arm_rank_join_binds_each_document_under_reversed_reads(arm_join, monkeypatch, workers):
     with_workers(monkeypatch, workers)
-    read, window = controller._doc, max(2, workers)
+    read, window = controller._doc, workers
     arms = arm_join.request["arms"]
     # The join reads twelve documents: a manifest, a binding, and a census and trials per rank, for each arm.
     pins = [ref["path"] for row in arms.values() for ref in (

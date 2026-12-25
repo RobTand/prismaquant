@@ -54,16 +54,20 @@ HOST_ROLE = {"capture-routes": "capture", "capture": "capture", "capture-hessian
              "measure": "timing", "stage2": "timing", "stage4": "serving"}
 
 
-def host_fleet(base, ref):
-    """The built-in hosts, plus the measured hosts of a pinned eligibility document whose evidence is present."""
-    if ref is None:
-        return BUILTIN_FLEET
-    fleet = BUILTIN_FLEET.extended(read_pin(base, ref))
-    root = pin(base, ref).path.parent
-    for host in fleet.hosts:
-        for held in host.qualifications.values():
-            if held.evidence is not None:
-                pinned_bytes(root, held.evidence)
+def host_fleet(base, refs, *, documents=None):
+    """The built-in hosts, plus the measured hosts of one or more pinned documents whose evidence is present.
+
+    Each document is one generation. Append a document to add a host: an attempt pins only the document of its own
+    host, so earlier attempts stay valid. ``documents`` receives the pin of each added host.
+    """
+    fleet = BUILTIN_FLEET
+    for ref in [] if refs is None else refs if isinstance(refs, list) else [refs]:
+        known, fleet = fleet, fleet.extended(read_pin(base, ref))
+        for host in fleet.hosts[len(known.hosts):]:
+            for held in host.qualifications.values():
+                pinned_bytes(pin(base, ref).path.parent, held.evidence)
+            if documents is not None:
+                documents[host.host] = ref
     return fleet
 
 

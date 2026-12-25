@@ -1329,8 +1329,13 @@ def _raise(exc):
 
 
 def held_reads(items, read, *, workers=None):
-    """Read ahead at most one window of items. Yield ``(item, take)`` in input order. ``take()`` can refuse."""
+    """Read ahead at most one window of items. Yield ``(item, take)`` in input order. ``take()`` can refuse.
+
+    Reads wait for storage, so the default overlaps two of them also on one CPU. One worker reads inline.
+    """
     workers = max(2, min(8, _digest_verify_workers())) if workers is None else workers
+    if workers == 1:
+        return ((item, _held(read, item)) for item in items)
     return ordered_io_windows(items, lambda pool, item: pool.submit(_held, read, item).result, workers)
 
 
@@ -1428,34 +1433,35 @@ def wire_catalog_records(spec, base, checks=None):
     keys = ("plan_inputs", "topology", "source_files", "calibration", "fit_ids", "hessian_reference",
             "hout_diags", "input_scales", "moe_hessian_eps", "route_capture", "routing_traces", "environment")
     draw = first = None
-    for (suffix, ref), receipt in held_reads(spec["shards"].items(), lambda item: read_pin(base, item[1])):
-        shard = receipt()
-        inputs = shard["inputs"]
-        require(shard_suffix(inputs) == suffix, "wire suffix differs from its receipt")
-        wire_scale_policy(plan, spec, inputs)
-        wire_damping_policy(plan, spec, inputs)
-        wire_window_policy(plan, spec, inputs)
-        require_wire_producer_receipt(plan, shard)
-        check_wire_origins(plan, shard, expected_wire_producer)
-        identity = {k: inputs.get(k) for k in keys} | trace_digests(inputs) | dict(moe_hessian_eps=draw_field(inputs, "moe_hessian_eps"))
-        if "numeric_class" in shard:
-            identity["numeric_class"] = NumericClass.from_dict(shard["numeric_class"]).to_dict()
-        if draw is None:
-            require(all(pin_identity(identity[k]) == draw_field(spec, k) for k in keys if names_field(spec, k))
-                    and identity["source_files"] and identity["hessian_reference"], "different wire draw or plan")
-            draw = identity
-            first = inputs
-        require(identity == draw, "wire shards used different draws")
-        block = blocks[inputs["block"]]
-        start, end = inputs["start"], inputs["end"]
-        require(0 <= start < end <= len(block["members"]), "invalid wire shard bounds")
-        selected = requested_formats(block, block["members"][start:end], inputs.get("unit_formats"))
-        cells = {(n, f) for n, menu in selected.items() for f in menu}
-        table = shard["catalog"]
-        require(cells and seen.isdisjoint(cells) and all(table.values())
-                and cells == {(n, f) for f, group in table.items() for n in group}, "wrong wire shard roster")
-        seen.update(cells)
-        merge(pin(base, ref).path.resolve().parent, table)
+    with closing(held_reads(spec["shards"].items(), lambda item: read_pin(base, item[1]))) as receipts:
+        for (suffix, ref), receipt in receipts:
+            shard = receipt()
+            inputs = shard["inputs"]
+            require(shard_suffix(inputs) == suffix, "wire suffix differs from its receipt")
+            wire_scale_policy(plan, spec, inputs)
+            wire_damping_policy(plan, spec, inputs)
+            wire_window_policy(plan, spec, inputs)
+            require_wire_producer_receipt(plan, shard)
+            check_wire_origins(plan, shard, expected_wire_producer)
+            identity = {k: inputs.get(k) for k in keys} | trace_digests(inputs) | dict(moe_hessian_eps=draw_field(inputs, "moe_hessian_eps"))
+            if "numeric_class" in shard:
+                identity["numeric_class"] = NumericClass.from_dict(shard["numeric_class"]).to_dict()
+            if draw is None:
+                require(all(pin_identity(identity[k]) == draw_field(spec, k) for k in keys if names_field(spec, k))
+                        and identity["source_files"] and identity["hessian_reference"], "different wire draw or plan")
+                draw = identity
+                first = inputs
+            require(identity == draw, "wire shards used different draws")
+            block = blocks[inputs["block"]]
+            start, end = inputs["start"], inputs["end"]
+            require(0 <= start < end <= len(block["members"]), "invalid wire shard bounds")
+            selected = requested_formats(block, block["members"][start:end], inputs.get("unit_formats"))
+            cells = {(n, f) for n, menu in selected.items() for f in menu}
+            table = shard["catalog"]
+            require(cells and seen.isdisjoint(cells) and all(table.values())
+                    and cells == {(n, f) for f, group in table.items() for n in group}, "wrong wire shard roster")
+            seen.update(cells)
+            merge(pin(base, ref).path.resolve().parent, table)
     require(draw and seen == expected, "incomplete wire catalog")
     if "embedding_wire" in spec:
         merge(*embedding_catalog(plan, first | spec, base))
@@ -1649,14 +1655,15 @@ def join_stage1(spec, base, output, *, final_output=None):
         refs = read_pin(base, previous["sensitivity"])
         if "stage1_draw_sha256" in prior:
             require(prior["sensitivity_shards_sha256"] == sensitivity_shards_digest(refs), "prior join indexes differ")
-        for ref, prior_doc in held_reads(refs, lambda ref: read_pin(root, ref)):
-            path = pin(root, ref).path.resolve()
-            if "stage1_draw_sha256" not in prior:
-                # Old joined indexes point directly to the original Stage 1 shard.
-                original = read_pin(path.parent, campaign_json((path.parent / "shard.pin.json").read_bytes()))
-                require(original["sensitivity"]["sha256"] == ref["sha256"], "legacy Stage 1 shard differs")
-                authenticate_cache(original, path.parent)
-            add_cost(dict(ref, path=str(path)), prior_doc())
+        with closing(held_reads(refs, lambda ref: read_pin(root, ref))) as prior_docs:
+            for ref, prior_doc in prior_docs:
+                path = pin(root, ref).path.resolve()
+                if "stage1_draw_sha256" not in prior:
+                    # Old joined indexes point directly to the original Stage 1 shard.
+                    original = read_pin(path.parent, campaign_json((path.parent / "shard.pin.json").read_bytes()))
+                    require(original["sensitivity"]["sha256"] == ref["sha256"], "legacy Stage 1 shard differs")
+                    authenticate_cache(original, path.parent)
+                add_cost(dict(ref, path=str(path)), prior_doc())
         if "stage1_draw_sha256" not in prior:
             for ref in previous.get("shards", []):
                 authenticate_cache(read_pin(base, ref), pin(base, ref).path.resolve().parent)
