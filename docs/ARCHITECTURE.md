@@ -35945,7 +35945,7 @@ for `sm_120` and `sm_121a` only.
 **Stage 2 PQX prices (URTQ step 6).** `assemble_pqx_prices` is the PQX lane. It
 prices each row by measured `b2`. `validate_pqx_assignment` prices resident
 bytes from the pinned clean-room `vllm-pqx` runtime contract (`prismaquant/pqx_runtime.py:1`: `vllm-pqx 0.3.0` depending on `pqx-ext >= 0.4.0`, commit
-`4efca75bff3166baf4d87bad0a676d10471ee848`, contract SHA-256
+`d9d462cef847609bf3b0ad957e8aa79244ebe29a`, contract SHA-256
 `0ecb379ee19f5325d53413efac10307560f5ed9283762cd81b83ab26f8769de0`) for URTQ1,
 native FP8 E4M3, and BF16 leaves and the URTQ1/native MoE tables, refusing legacy
 EXL3/`mul1` leaves fail-closed under `runtime="vllm-pqx"`. A routed URTQ1 expert

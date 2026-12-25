@@ -149,9 +149,7 @@ py_library(
     visibility = ["//visibility:public"],
 )
 """,
-    # Pending GitHub push of RobTand/vllm-pqx@4efca75bff3166baf4d87bad0a676d10471ee848:
-    # fail closed until replaced with the GitHub codeload archive sha256 on push.
-    sha256 = "0000000000000000000000000000000000000000000000000000000000000000",
-    strip_prefix = "vllm-pqx-4efca75bff3166baf4d87bad0a676d10471ee848",
-    urls = ["https://github.com/RobTand/vllm-pqx/archive/4efca75bff3166baf4d87bad0a676d10471ee848.tar.gz"],
+    sha256 = "f265ac083125dbaae2141c451ecce417f4b710e24809791ad50a7438601cd7f2",
+    strip_prefix = "vllm-pqx-d9d462cef847609bf3b0ad957e8aa79244ebe29a",
+    urls = ["https://github.com/RobTand/vllm-pqx/archive/d9d462cef847609bf3b0ad957e8aa79244ebe29a.tar.gz"],
 )
