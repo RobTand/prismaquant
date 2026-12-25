@@ -9171,6 +9171,9 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/io_engine",
+        ":prismaquant/model_profiles/__init__",
+        ":prismaquant/model_profiles/registry",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_prices",
         ":prismaquant/pact_routed_tiered_dp",
@@ -9178,6 +9181,7 @@ pq_py_library(
         ":prismaquant/pqx_b2_pool",
         ":prismaquant/pqx_schedule",
         ":prismaquant/pqx_spec",
+        ":prismaquant/pqx_topology",
         ":prismaquant/urtq_names",
     ],
 )
@@ -12726,8 +12730,11 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
+        ":prismaquant/io_engine",
         ":prismaquant/pact_campaign_io",
+        ":prismaquant/safetensors_header",
         ":prismaquant/urtq_spec",
+        "@pq_pip//safetensors",
     ],
 )
 
@@ -17482,6 +17489,7 @@ pq_py_library(
         ":prismaquant/exl3_lane",
         ":prismaquant/pqx_runtime",
         ":prismaquant/pqx_spec",
+        ":prismaquant/pqx_topology",
         ":prismaquant/urtq_lane",
         ":prismaquant/urtq_spec",
     ],

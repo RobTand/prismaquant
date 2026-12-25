@@ -2,55 +2,75 @@
 
 Each arm fixes one rung for every routed expert. A tier arm takes the rungs from the DP of ``pact_routed_tiered_dp``: its mean rate is the
 target on each rank. A uniform arm is a control. The arm keeps the full menus of the dense units, so ``solve_pact_v2`` spends the rest of
-the rank caps on them and reconciles every byte. An arm that selects an escaped cell, or that does not fit, is recorded and has no result."""
+the rank caps on them and reconciles every byte. An arm that selects an escaped cell, or that does not fit, is recorded and has no result.
+Prices come only from a pool that a pinned decision record approves (``pqx_b2_pool``). A topology with a measured memory envelope in the model
+profile takes its reserve and its routed rates from there."""
 from collections import Counter, defaultdict
 from fractions import Fraction
+from functools import partial
 
 from .digests import DIRECT_ASCII_STRICT as codec
+from .io_engine import ordered_process_map
+from .model_profiles import detect_profile
 from .pact_campaign_io import campaign_json, pin, pinned_bytes, read_pin, require, write
 from .pact_campaign_prices import assemble_pqx_prices
 from .pact_routed_tiered_dp import TieredDPConfig, solve_owner_tiers, tier_table
-from .pact_v2_binder import WorkloadCaps, decode_workload
+from .pact_v2_binder import WorkloadCaps, decode_workload, solve_and_publish_v2
+from .pqx_b2_pool import pool_prices
 from .pqx_schedule import pqx_schedule_info
 from .pqx_spec import pqx_owner_ranks
-from .urtq_names import format_urtq_name
+from .pqx_topology import check_roster
+from .urtq_names import format_urtq_name, parse_urtq_format_name
 
 SUMMARY_SCHEMA = "prismaquant.pqx_tiered_frontier.v1"
-_FIELDS = {"lane", "plan_inputs", "topology", "b2_pool", "sensitivity", "tier_rungs", "min_rung_q256", "target_rungs", "uniform_rungs",
-           "device_bytes", "reserve_bytes", "context_tokens", "sequences", "runtime"}
+_FIELDS = {"lane", "plan_inputs", "topology", "b2_pool", "tier_rungs", "min_rung_q256", "target_rungs", "uniform_rungs",
+           "mem_available_bytes", "admission_limit_bytes", "reserve_bytes", "context_tokens", "sequences", "runtime", "workers"}
 
 
 def _format(rung):
     return format_urtq_name(rung // 256 if rung % 256 == 0 else rung / 256)
 
 
-def rank_caps(spec, plan):
-    """The weight bytes that each rank can hold: the device, less the reserve and the KV of the declared context."""
-    device, reserve, context, sequences = (spec[k] for k in ("device_bytes", "reserve_bytes", "context_tokens", "sequences"))
-    require(all(type(n) is int and n >= 0 for n in (device, reserve, context, sequences)), "PQX rank budgets are nonnegative integers")
-    kv = plan["kv"]
-    caps = tuple(device - reserve - context * token - sequences * window
-                 for token, window in zip(kv["bytes_per_context_token"], kv["window_bytes_per_sequence"], strict=True))
-    require(min(caps) > 0, f"no weight bytes remain on a rank: {caps}")
-    return caps
+def rank_budget(spec, plan, memory):
+    """``(weight cap of each rank, bytes outside the weights of each rank, envelope row)``.
 
-
-def price_campaign(spec, base, output):
-    """Copy the plan into the output, so the price inputs have one root, and price it."""
-    raw = pinned_bytes(base, spec["plan_inputs"])
-    plan, refs = campaign_json(raw), dict(topology=write(output, "topology.json", pinned_bytes(base, spec["topology"])))
-    write(output, "plan_inputs.json", raw)
-    require(("b2_pool" in spec) != ("sensitivity" in spec), "PQX prices need a b2_pool or a sensitivity list")
-    if "b2_pool" in spec:
-        from .pqx_b2_pool import pool_cost_document, read_receipts
-
-        pool = spec["b2_pool"]
-        docs = [codec.encoded(pool_cost_document(plan, spec["plan_inputs"]["sha256"], base / pool["root"], read_receipts(base, pool["receipts"])))]
+    A host gives the memory that it has available before the start, less the free floor and within a tighter admission limit. The KV and the reserve
+    come off once. A topology with a measured envelope takes both from its row, the first one that holds the context: the reserve there
+    is the measured one, which includes the MoE workspace, and the runtime buffers of vLLM are weights that no plan holds. Any other
+    topology states its reserve."""
+    topology, given = plan["release_topology"], {k: spec[k] for k in ("mem_available_bytes", "admission_limit_bytes", "reserve_bytes", "context_tokens", "sequences") if k in spec}
+    require({"mem_available_bytes", "context_tokens", "sequences"} <= given.keys() and all(type(n) is int and n > 0 for n in given.values()),
+            f"a PQX budget needs positive integers for the available memory, the context and the sequences: {given}")
+    limit, envelope = min(given["mem_available_bytes"] - memory["free_floor_bytes"], given.get("admission_limit_bytes", given["mem_available_bytes"])), memory["envelopes"].get(topology)
+    context, sequences, row = given["context_tokens"], given["sequences"], None
+    require(("reserve_bytes" in given) != bool(envelope), f"{topology}: a measured envelope sets the reserve, and any other topology must state it")
+    if envelope:
+        row = next((r for r in envelope["contexts"] if r["tokens"] >= context), None)
+        require(row is not None and sequences == envelope["sequences"], f"{topology}: {sequences} sequences of {context} tokens are outside the measured envelope")
+        outside = [row["kv_bytes"] + row["reserve_bytes"] + envelope["runtime_buffer_bytes"]]
     else:
-        docs = [pinned_bytes(base, ref) for ref in spec["sensitivity"]]
-    refs["sensitivity"] = [write(output, f"sensitivity_{i}.json", doc) for i, doc in enumerate(docs)]
+        outside = [given["reserve_bytes"] + context * token + sequences * window
+                   for token, window in zip(plan["kv"]["bytes_per_context_token"], plan["kv"]["window_bytes_per_sequence"], strict=True)]
+    caps = tuple(limit - n for n in outside)
+    require(min(caps) > 0, f"no weight bytes remain on a rank: {caps}")
+    return caps, outside, row
+
+
+def check_rungs(rungs, row, topology):
+    """An envelope row has the highest routed mean of a release, and at most one mean above it, for a control only."""
+    if row is not None:
+        bad = sorted(q for q in rungs if q > row["max_routed_q256"] and q != row.get("control_q256"))
+        require(not bad, f"{topology}: routed means {bad} are outside the envelope at {row['tokens']} tokens")
+
+
+def price_campaign(spec, base, output, plan):
+    """``(pin of prices.json, schedule)``. The output gets the topology and the costs, so the price inputs have one root."""
+    menus = pinned_bytes(base, spec["topology"])
+    check_roster(plan, campaign_json(menus))
+    costs = pool_prices(base, spec["b2_pool"], plan, spec["plan_inputs"]["sha256"], spec.get("workers"))
+    refs = dict(topology=write(output, "topology.json", menus), sensitivity=[write(output, "sensitivity.json", codec.encoded(costs))])
     ref = assemble_pqx_prices(plan | refs | {k: spec[k] for k in ("runtime",) if k in spec}, output, output)
-    return plan, read_pin(output, read_pin(output, ref)["schedule"])
+    return ref, read_pin(output, read_pin(output, ref)["schedule"])
 
 
 def routed_menus(schedule, info, rungs):
@@ -90,19 +110,28 @@ def pin_routed_rungs(schedule, experts, menus, rungs):
     return schedule | dict(blocks=blocks)
 
 
-def tier_cases(spec, base, output):
-    """``(solver inputs of each feasible arm, summary)``."""
+def solve_tiers(spec, base, output, publish):
+    """Price the campaign, solve each arm and write ``tiered_frontier.json``. ``publish(name, document, root=, inputs=)`` writes the files of a
+    solved arm. Pool units and arms run on ``workers`` processes, by default one for each CPU. No output byte depends on their number."""
     require(spec.keys() <= _FIELDS, f"unsupported PQX solve fields {sorted(spec.keys() - _FIELDS)}")
+    workers = spec.get("workers")
+    require(workers is None or type(workers) is int and workers > 0, "PQX solve workers")
     config = TieredDPConfig(tuple(spec["tier_rungs"]), min_rung_q256=spec["min_rung_q256"], prior_beta=0)
     targets, uniform = spec["target_rungs"], spec.get("uniform_rungs", [])
     require(len(set(targets)) == len(targets) and len(set(uniform)) == len(uniform) and set(uniform) <= set(config.tier_rungs),
             "duplicate targets, or a uniform rung outside tier_rungs")
-    plan, schedule = price_campaign(spec, base, output)
-    caps, info = rank_caps(spec, plan), pqx_schedule_info(schedule)
+    plan = read_pin(base, spec["plan_inputs"])
+    memory = detect_profile(plan["model"], config={k: plan[k] for k in ("model_type", "architectures")}).release().memory
+    caps, outside, row = rank_budget(spec, plan, memory)
+    check_rungs({*targets, *uniform}, row, plan["release_topology"])
+    prices, schedule = price_campaign(spec, base, output, plan)
+    info = pqx_schedule_info(schedule)
     experts, owners, menus, cells = routed_menus(schedule, info, config.tier_rungs)
-    losses, available = tier_table(cells, len(experts), config.tier_rungs)
+    losses, available = tier_table(cells, len(experts), config.tier_rungs, ("gate", "up", "down") if info.gated else ("up", "down"))
     arms = {f"tier-{t}": picks for t, (picks, _) in zip(targets, solve_owner_tiers(losses, available, owners, targets, config))}
-    summary = dict(schema=SUMMARY_SCHEMA, inputs=spec, resident_caps=list(caps), experts=len(experts), common_rung="gate, up and down of an expert",
+    floor, envelope = memory["free_floor_bytes"], memory["envelopes"].get(plan["release_topology"])
+    summary = dict(schema=SUMMARY_SCHEMA, inputs={k: v for k, v in spec.items() if k != "workers"}, prices=prices, resident_caps=list(caps), experts=len(experts), common_rung="gate, up and down of an expert",
+                   bytes_outside_weights=[n + floor for n in outside], envelope=row and envelope | dict(contexts=[row]),
                    escaped_expert_rungs={str(q): int(n) for q, n in zip(config.tier_rungs, (~available).sum(0))}, arms={})
     for q in uniform:
         column = config.tier_rungs.index(q)
@@ -110,20 +139,39 @@ def tier_cases(spec, base, output):
             arms[f"uniform-{q}"] = (q,) * len(experts)
         else:
             summary["arms"][f"uniform-{q}"] = dict(status="refused_escaped_cells", experts=[list(experts[e]) for e in (~available[:, column]).nonzero()[0]])
-    cases = {}
-    for name, rungs in arms.items():
+
+    def case(item):
+        name, rungs = item
         ref = write(output, f"{name}/schedule.json", codec.encoded(pin_routed_rungs(schedule, experts, menus, rungs)))
-        summary["arms"][name] = dict(routed_mean_bpw=str(Fraction(sum(rungs), 256 * len(rungs))), schedule=ref,
+        mean = Fraction(sum(rungs), len(rungs))
+        summary["arms"][name] = dict(use="release" if name.startswith("tier-") and (row is None or mean <= row["max_routed_q256"]) else "control",
+                                     routed_mean_bpw=str(mean / 256), schedule=ref,
                                      tier_counts={str(q): n for q, n in sorted(Counter(rungs).items())})
-        cases[name] = dict(receipt=None, expected_scope=None, lane="pqx", schedule=pin(output, ref), workload=decode_workload(),
-                           caps=WorkloadCaps(None, caps, None, None), objective="workload_ms", goal="optimum")
-    return cases, summary, plan
+        return name, dict(receipt=None, expected_scope=None, lane="pqx", schedule=pin(output, ref), workload=decode_workload(),
+                          caps=WorkloadCaps(None, caps, None, None), objective="workload_ms", goal="optimum")
+
+    for name, document, files in ordered_process_map(partial(_solve_arm, output, publish), map(case, arms.items()), workers):
+        summary["arms"][name] |= arm_result(document, plan, summary) | files
+    write(output, "tiered_frontier.json", codec.encoded(summary))
 
 
-def arm_result(document, plan):
-    """The summary row of one solved arm. ``payload_bpp`` counts the stored planes and scales of the quantizable parameters."""
+def _solve_arm(output, publish, case):
+    """``(name, frontier document, pins of the files)`` of one arm, in a worker process."""
+    name, inputs = case
+    document = solve_and_publish_v2(**inputs)
+    return name, document, publish(name, document, root=output, inputs=inputs)[1] if document["points"] else {}
+
+
+def arm_result(document, plan, summary):
+    """The summary row of one solved arm. ``bpp`` counts the stored planes and scales of the quantizable parameters, and is exact. The arm fits a
+    host with ``required_mem_available_bytes``. ``dense_mix`` says if the dense units have the rates of the measured envelope."""
     if not document["points"]:
         return dict(status=document["status"], refusal=document["first_refusal"])
     point, = document["points"]
+    bpp = Fraction(8 * (point["wire_bytes"] - point["breakdown"]["fixed_wire"]), plan["quantizable_params"])
+    bits = summary["envelope"] and summary["envelope"]["dense_bits"]
+    locked = bits and all(parse_urtq_format_name(fmt) == next(b for part, b in bits.items() if part in name)
+                          for name, fmt in point["assignment"].items() if plan["units"][name]["structure"] == "dense")
     return dict(status=document["status"], loss=point["loss"], loss_scale=document["loss_scale"], wire_bytes=point["wire_bytes"],
-                resident_by_rank=point["resident_by_rank"], payload_bpp=8 * (point["wire_bytes"] - point["breakdown"]["fixed_wire"]) / plan["quantizable_params"])
+                resident_by_rank=point["resident_by_rank"], bpp=str(bpp), payload_bpp=float(bpp), dense_mix="envelope" if locked else "other",
+                required_mem_available_bytes=[a + b for a, b in zip(point["resident_by_rank"], summary["bytes_outside_weights"], strict=True)])

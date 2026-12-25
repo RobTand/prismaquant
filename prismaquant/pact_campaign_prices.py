@@ -442,6 +442,8 @@ def assemble_pqx_prices(spec, base, output):
     compat_profile, must_understand, max_buckets, _ = pqx_schedule_policy(spec)
     tokens = frozenset(must_understand)
     units, costs, protocol, contracts = spec["units"], {}, None, {}
+    require(spec.get("q_half_bits", True) or not any(unit_allows_half_bits(u, n, native=True) for n, u in units.items()),
+            "q_half_bits is false, but a unit allows half rates")
     visits, routing_mass, unrouted, escapes = {}, {}, set(), {}
     for ref in spec["sensitivity"]:
         doc = read_pin(base, ref)
@@ -524,8 +526,8 @@ def assemble_pqx_prices(spec, base, output):
     blocks = pqx_block_options(units, costs, gated=gated, degree=len(resident), phase_ms=spec.get("phase_ms", {"capacity": 0}),
                                 compat_profile=compat_profile, must_understand=must_understand, fused_groups=fused,
                                 runtime=spec.get("runtime"), serving_target=spec.get("serving_target"))
-    part = {k: spec[k] for k in ("partition",) if k in spec}
-    if part:
+    part = {k: spec[k] for k in ("partition", "release_topology") if k in spec}
+    if "partition" in part:
         pqx_check_partition(part["partition"], units, len(resident))
     schedule = dict(lane="pqx", byte_scope=PQX_BYTE_SCOPE, units=units, gated=gated, blocks=list(blocks),
                     fixed=fixed, fixed_wire=wire, fixed_resident=resident, token_scope=protocol[0], **part)

@@ -253,7 +253,8 @@ class ReleaseSpec:
 
     ``leaf_names`` renames linears, and ``grouped_linears`` names the config field with the group count of a grouped linear: each
     group is one leaf ``<linear>.g<i>``. ``tp_axes`` gives the shard axis of a leaf at tensor parallel 2 (row: input, column: output);
-    other leaves are on every rank. ``fixed_split`` lists the fixed tensors that split on their first dimension."""
+    other leaves are on every rank. ``fixed_split`` lists the fixed tensors that split on their first dimension. ``memory`` has the free
+    floor of a host and, for each measured topology, the bytes outside the weights and the routed rates that the release may use."""
 
     architecture: str
     leaf_names: Mapping[str, str]
@@ -264,12 +265,13 @@ class ReleaseSpec:
     kv_source_layers: str
     kv_record_bytes: tuple[int, int]
     moe_boundaries: Mapping[str, str]
+    memory: Mapping[str, Any]
 
     @classmethod
     def from_dict(cls, payload):
         check = Contract(prefix="release.")
         check.require(payload.keys() == {f.name for f in fields(cls)}, "keys differ from the ReleaseSpec fields")
-        maps = {k: check.mapping(payload[k], where=k) for k in ("leaf_names", "grouped_linears", "tp_axes", "fixed_names", "moe_boundaries")}
+        maps = {k: check.mapping(payload[k], where=k) for k in ("leaf_names", "grouped_linears", "tp_axes", "fixed_names", "moe_boundaries", "memory")}
         check.require(set(maps["tp_axes"].values()) <= {"row", "column"}, "tp_axes takes row or column")
         latent, key = payload["kv_record_bytes"]
         return cls(**payload | maps | dict(fixed_names=tuple(maps["fixed_names"].items()), fixed_split=tuple(payload["fixed_split"]),

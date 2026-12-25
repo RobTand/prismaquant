@@ -96,15 +96,9 @@ def _publish_case(name, doc, *, root, inputs):
 def solve_campaign(spec, base, output, *, schedule_base=None):
     """Solve every case on one verified snapshot of the receipt and schedule, in one engine run per plan."""
     if spec.get("lane") == "pqx":
-        from .pqx_tiered_solve import arm_result, tier_cases
+        from .pqx_tiered_solve import solve_tiers
 
-        cases, summary, plan = tier_cases(spec, base, output)
-        for name, inputs in cases.items():
-            doc = _stage_attr("solve_and_publish_v2")(**inputs)
-            result = _publish_case(name, doc, root=output, inputs=inputs)[1] if doc["points"] else {}
-            summary["arms"][name] |= arm_result(doc, plan) | result
-        write(output, "tiered_frontier.json", codec.encoded(summary))
-        return
+        return solve_tiers(spec, base, output, _publish_case)
     from .pact_v2_binder import ReplayBindingCache
 
     receipt = pin(base, spec["receipt"])

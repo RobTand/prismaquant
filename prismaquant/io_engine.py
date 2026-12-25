@@ -86,12 +86,13 @@ writes to its counters (Stage B: ``counters.json``'s ``io_engine`` block).
 """
 from __future__ import annotations
 
-from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait as wait_futures
+from concurrent.futures import CancelledError, Future, ProcessPoolExecutor, ThreadPoolExecutor, wait as wait_futures
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from itertools import islice
 import math
+from multiprocessing import get_context
 import os
 from pathlib import Path
 import stat
@@ -1208,6 +1209,19 @@ def ordered_io_windows(items, submit, workers):
             if cancel is not None:
                 cancel()
         pool.shutdown(wait=True, cancel_futures=True)
+
+
+def ordered_process_map(fn, items, workers=None):
+    """``fn`` of each item in input order, on ``workers`` spawned processes: by default one for each CPU of this process.
+
+    The items are consumed while the first ones run. The error of the first failed item in input order is raised, and the
+    items that have not started are cancelled. One worker runs in this process."""
+    workers = _digest_verify_workers() if workers is None else workers
+    if workers == 1:
+        yield from map(fn, items)
+        return
+    with ProcessPoolExecutor(workers, mp_context=get_context("spawn")) as pool:
+        yield from pool.map(fn, items)
 
 
 def read_stream(entries: Iterable[ReadEntry], *, budget: ReadBudget, ready=None,

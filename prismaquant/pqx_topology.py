@@ -72,12 +72,35 @@ def kv_layout(text, count, release, topology):
     return dict(bytes_per_context_token=[int(n) for n in token], window_bytes_per_sequence=[len(own) * text["sliding_window"] * latent for own in layers])
 
 
-def pool_roster_sha256(config_sha256, index_sha256, units, sources, rows, routed, blocks):
-    """The identity of what a render pool holds: the checkpoint, each unit with its shape and source, and each menu. It does not depend
-    on the topology, so one pool and its B2 receipts serve the plans of all topologies."""
+def pool_roster_sha256(config_sha256, index_sha256, units, sources, rows, routed, menus):
+    """The identity of what a render pool holds: the checkpoint, each unit with its shape and source, and the menu of each block. It does
+    not depend on the topology, so one pool and its B2 receipts serve the plans of all topologies."""
     return DIRECT_ASCII_STRICT.sha256(dict(
         config=config_sha256, index=index_sha256, shapes={n: [u["out_features"], u["in_features"]] for n, u in units.items()},
-        sources=sources | {n: r["tensor"] for n, r in routed.items()}, rows=rows, menus={b.module: [f for _, f in b.candidate_formats] for b in blocks}))
+        sources=sources | {n: r["tensor"] for n, r in routed.items()}, rows=rows, menus=menus))
+
+
+def check_roster(plan, topology):
+    """The saved roster digest of a plan is that of its own units, sources and rows and of the menus of its topology document."""
+    check.require(plan["roster_sha256"] == pool_roster_sha256(
+        *(plan[k] for k in ("config_sha256", "index_sha256", "units", "source_keys", "source_rows", "expert_units")),
+        {b["module"]: [f for _, f in b["candidate_formats"]] for b in topology["blocks"]}), "the plan or its menus differ from the roster digest")
+
+
+def check_expert_owners(units, roles, topology):
+    """Each stack has the experts 0 to E - 1, and each expert is on the ranks that the topology gives it: a shard on every rank for TP2,
+    one rank of two equal ranges for EP2, one stage for the whole stack for PP2, the only rank for TP1."""
+    ranks, _ = TOPOLOGIES[topology]
+    stacks = {}
+    for name, (stack, expert, _) in roles.items():
+        unit = units[name]
+        stacks.setdefault(stack, {}).setdefault(expert, set()).add((unit.get("rank"), unit.get("tp_axis") is not None, "ranks" in unit))
+    for stack, experts in stacks.items():
+        n, stage = len(experts), next(iter(experts[min(experts)]))[0] if topology == "pp2" else None
+        check.require(sorted(experts) == list(range(n)) and all(placed == {(
+            e * ranks // n if topology == "ep2" else stage, topology == "tp2", False)} for e, placed in experts.items())
+            and (topology != "ep2" or n % ranks == 0) and (topology != "pp2" or type(stage) is int),
+            f"{stack}: the experts are not placed as {topology} places them")
 
 
 def artifact_contract(sizes, pairs, scales, release, topology):

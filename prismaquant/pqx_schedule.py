@@ -14,6 +14,7 @@ from functools import partial
 from . import exl3_lane, pqx_spec, urtq_spec
 from .contract_checks import Contract
 from .digests import DIRECT_ASCII_STRICT
+from .pqx_topology import check_expert_owners
 from .urtq_lane import trellis_lane
 
 PQX_BYTE_SCOPE = "pqx_safetensors_v1_payload_bytes"
@@ -450,6 +451,8 @@ def pqx_schedule_info(schedule, *, verify_options: bool = False, check: Contract
     degree = len(resident)
     if "partition" in schedule:
         pqx_spec.pqx_check_partition(schedule["partition"], units, degree)
+    if "release_topology" in schedule:
+        check_expert_owners(units, roles, schedule["release_topology"])
     menus = tuple(tuple(map(option_from_json, menu)) for menu in schedule["blocks"])
     check.require(menus and all(menus), "empty PQX menu")
     owners: dict[str, int] = {}
@@ -489,7 +492,7 @@ def pqx_schedule_info(schedule, *, verify_options: bool = False, check: Contract
             from .pqx_runtime import PIN
             scope |= {"runtime": runtime, "runtime_contract_sha256": PIN["contract_sha256"]}
     if placed:
-        scope |= {k: schedule[k] for k in ("fixed", "partition") if k in schedule}
+        scope |= {k: schedule[k] for k in ("fixed", "partition", "release_topology") if k in schedule}
     scope_digest = DIRECT_ASCII_STRICT.sha256(scope)
     by_unit: dict[str, set[str]] = {n: set() for n in units}
     mixed_layers = _mixed_native_layers(menus, roles)

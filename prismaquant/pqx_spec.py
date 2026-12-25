@@ -662,12 +662,13 @@ def _ple_shapes(leaf, spec, shard):
     return shapes
 
 def unit_allows_half_bits(unit, name, *, native=False, require=_wire_ok):
-    """Whether a unit takes packed half rates or, with ``native``, the half rates of URTQ1. The first implies the second."""
+    """Whether a unit takes packed half rates or, with ``native``, the half rates of URTQ1. The first implies the second, and
+    ``q_half_bits: false`` forbids both."""
     q, a, n = unit.get("q_half_bits", True), unit.get("allow_half_bits", True), unit.get("native_half_bits", False)
     require(type(q) is bool and type(a) is bool and type(n) is bool, f"{name}: invalid PQX half-bit flag")
     require("q_half_bits" not in unit or "allow_half_bits" not in unit or q == a,
             f"{name}: allow_half_bits disagrees with q_half_bits")
-    return q and a or native and n
+    return q and (a or native and n)
 
 def _leaf_shapes(leaf, meta, spec, shards, markers, errors, defaults):
     fmt = meta.get("quant_format")

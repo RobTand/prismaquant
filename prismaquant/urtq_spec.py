@@ -6,6 +6,7 @@ trellis state. The leaf is ``L.ext.trellis`` I16 ``[K/16, N/16, T]``, ``L.urtq1`
 16 on every physical shard. URTQ1 has no padding mode.
 """
 from functools import cache
+import math
 
 from .digests import bytes_sha256hex
 from .urtq_names import FAMILY, RATES, urtq_rate, format_urtq_name, is_urtq_format_name, k2_of, parse_urtq_format_name
@@ -19,6 +20,9 @@ BOOK_SHA256 = "d0d291f668ab6bcbb2cabbccd99f262229078c37f5248d646d843372b3b6d01a"
 ACTIVATION_CONTRACT = "fp16_unquantized"
 SCALE_WIRE_DTYPES = {"fp16": "F16", "bf16": "BF16"}
 UNALIGNED_SHARD = "urtq1_unaligned_shard"
+#: Row-collapse limits, calibrated on Qwen3-4B and Qwen4 at 2.5 to 6 bits: the error of the matrix, the error of its worst
+#: live output row, and the matrix error above which the row limit counts. All are relative Frobenius norms.
+COLLAPSE_REL_FROB, COLLAPSE_ROW_REL_FROB, COLLAPSE_ROW_MIN_REL_FROB = 0.50, 2.0, 0.35
 
 
 def _check_urtq(ok, where):
@@ -45,6 +49,16 @@ def urtq_linear_bytes(in_features, out_features, rate, *, has_bias=False) -> Lin
     resident = trellis + 2 * (in_features + out_features) + bias
     return LinearBytes(in_features, out_features, shape, trellis, 2 * in_features, 2 * out_features, bias, resident,
                        resident + MARKER_BYTES, MARKER_BYTES)
+
+
+def collapse_reasons(rel, worst, rate, *, leak=False) -> tuple[str, ...]:
+    """The limits that the matrix error ``rel`` and the worst row error ``worst`` of one render exceed. ``leak``: a zero row has an error.
+
+    The limits hold for 2 bits and more. At 1 and 1.5 bits the best possible error of a Gaussian source, ``2^-rate``, already
+    reaches them, so its square is subtracted there before the comparison."""
+    excess = math.sqrt(max(0.0, rel * rel - 4.0 ** -rate)) if rate < 2 else rel
+    return tuple(name for name, hit in (("dead_row_leak", leak), ("rel_frob", excess > COLLAPSE_REL_FROB), (
+        "max_row_rel_frob", worst > COLLAPSE_ROW_REL_FROB and excess > COLLAPSE_ROW_MIN_REL_FROB)) if hit)
 
 
 def check_urtq_tensors(header, rate, scale_dtype, shape=None):

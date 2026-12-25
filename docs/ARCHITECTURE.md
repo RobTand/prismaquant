@@ -35946,18 +35946,34 @@ backend that enforces the ABI checks of the C++ entry points;
 for `sm_120` and `sm_121a` only.
 
 **PQX tiers and solve.** `pact_campaign solve` with `lane: "pqx"` prices a campaign and
-solves its arms (`prismaquant/pqx_tiered_solve.py`). `pqx_b2_pool` reads the markers of
-the encoder pool and the receipts of the B2 job. It requires the roster digest of the plan, one guard
-version, one checkpoint, one `b2_fit` draw and mask, one seed and probe count, and the
-tensor digest of each file that the job scored. Each admitted cell needs one B2 on each
-row span of the draw. The rows combine by their active targets. The reader compares
-digests. It does not read the pool payload again.
+solves its arms (`prismaquant/pqx_tiered_solve.py`). Its only cost input is a published
+encoder pool that a pinned decision record approves (`prismaquant/pqx_b2_pool.py`). The
+record names the plan document of each topology and the evidence: the checkpoint, the
+roster, the capture manifest, generation and identity, the encode jobs, the pool
+manifest, the guard, the draw and the B2 method. The reader goes from
+`POOL_MANIFEST.json` to the record of each work unit, its markers and its files, and
+refuses a missing or extra unit, file, tensor or cell. It derives each guard verdict again from
+the errors in the marker (`urtq_spec.collapse_reasons`). A B2 receipt repeats the
+evidence. Its row spans must cover each row of the draw once for each admitted cell. The
+active targets of a span come from the pinned completion mask, and a span without a
+contribution has a zero loss. The reader compares digests and tensor headers. It does
+not read the pool payload.
 A `tier-<q256>` arm gives each expert one rung for gate, up and down. The DP of
 `solve_owner_tiers` spans all layers, and the experts of each rank have the target as
-their mean rate. The exact solver then spends the rest of each rank cap on the dense
-units and reconciles all bytes. The cap is the device less the reserve and the KV of the
-declared context. A `uniform-<q256>` arm is a control. The summary records a control that needs an
+their mean rate. Its losses are exact fractions on one integer scale, so a comparison
+never rounds. The exact solver then spends the rest of each rank cap on the dense
+units and reconciles all bytes. A `uniform-<q256>` arm is a control. The summary records a control that needs an
 escaped cell as `refused_escaped_cells`, and an arm that does not fit as `infeasible`.
+The cap of a rank is the available memory of the host, less a free floor of 6 GiB, the KV and
+the reserve. The `memory` block of the profile `release` holds the measured envelope of
+one Spark: the KV, the reserve and the runtime buffers at 8K, 128K and 1M tokens, and the
+highest routed mean of a release. The reserve includes the MoE workspace. At 1M it is a projection. A solve for one Spark takes
+these values and refuses another reserve, context or rate. A solve for another
+topology must state its reserve. Each arm records its use (`release` or `control`),
+its exact `bpp`, the available memory that it needs, and whether its dense mix is that
+of the envelope. The work units of the pool and the arms run on `workers` spawned
+processes, by default one for each CPU (`io_engine.ordered_process_map`). The output
+bytes and the first refusal do not depend on that number.
 
 **Stage 2 PQX prices (URTQ step 6).** `assemble_pqx_prices` is the PQX lane. It
 prices each row by measured `b2`. `validate_pqx_assignment` prices resident
@@ -36072,7 +36088,7 @@ and shared-expert leaves (`prismaquant/model_profiles/specs/deepseek_v41.json:46
 The optional `excluded_components` spec key removes declared vision and MTP
 tensors from fixed bytes and from `total_unique_params`, refuses overlap with
 `fixed_bf16`, and lists them in `excluded_source_bytes`
-(`prismaquant/pact_campaign_plan.py:1059`). Plans without scales or this key
+(`prismaquant/pact_campaign_plan.py:1061`). Plans without scales or this key
 keep their bytes.
 
 The compiler takes this plan with no new wire field. `build_physical_owner_map`
@@ -36108,10 +36124,10 @@ writes each sidecar outside the model index (`prismaquant/pqx_compile.py:908`) a
 each table in `ring_replacements`. One table in a dict keeps the `ring_replacement`
 receipt. A `mul1_ring` table has no PLE head tensors (`prismaquant/pqx_spec.py:635`). A
 `mul1_ring` table or a named sidecar makes the release `extended`
-(`prismaquant/pqx_spec.py:681`). One PLE table in `ngram_embedding.safetensors` stays
+(`prismaquant/pqx_spec.py:683`). One PLE table in `ngram_embedding.safetensors` stays
 strict. The validator enforces exclusive 1-to-1 ring sidecar ownership and exact
-file-local tensor coverage (`prismaquant/pqx_spec.py:959`,
-`prismaquant/pqx_spec.py:970`), knows the one-byte width of `F8_E8M0` and keeps it out
+file-local tensor coverage (`prismaquant/pqx_spec.py:961`,
+`prismaquant/pqx_spec.py:972`), knows the one-byte width of `F8_E8M0` and keeps it out
 of the strict dtypes (`prismaquant/pqx_spec.py:49`).
 
 The legacy trellis encoder takes a DeepSeek-V4.1 source only after it decodes the paired
@@ -36203,7 +36219,9 @@ Each file-backed table needs a `table_placements` entry. The optional menu
 `shared_experts` replaces the `dense` menu for the shared experts. The plan also records the KV
 bytes of each rank (`kv`), and `roster_sha256`. This digest names the checkpoint, the
 units, their sources and their menus. It is the same for each topology, so one render pool
-serves all of them. The plan has an `artifact` block for the exporter. The block has
+serves all of them. The solve computes it again from the plan. The schedule keeps
+`release_topology`, and its check requires the experts 0 to E - 1 of each stack on the
+ranks that the topology gives them (`pqx_topology.check_expert_owners`). The plan has an `artifact` block for the exporter. The block has
 the config values (`architectures`, and `tie_word_embeddings: false` at both config
 levels), the renamed or widened fixed tensors, and the MoE boundary token. The token
 is `moe_tp_fp32_partial` for TP2 and `moe_reference_boundaries` for the others. The

@@ -1053,7 +1053,8 @@ def _pqx_plan(spec, model, config, config_bytes, profile, structure, lane):
                 fixed_members={}, fixed_entries={}, shared_files={}, fixed_source_bytes=sizes,
                 quantizable_params=params, total_unique_params=total, unquantizable_unique_params=total - params,
                 **dict(source_scales=bound) if bound else {}, **dict(source_rows=source_rows) if source_rows else {},
-                **dict(roster_sha256=pool_roster_sha256(config_sha256, index_sha256, units, sources, source_rows, routed, chain.from_iterable(layers.values())),
+                **dict(roster_sha256=pool_roster_sha256(config_sha256, index_sha256, units, sources, source_rows, routed, {
+                    b.module: [f for _, f in b.candidate_formats] for b in chain.from_iterable(layers.values())}),
                        release_topology=layout_name, kv=kv_layout(text, count, release, layout_name),
                        artifact=artifact_contract(sizes, pairs, scales, release, layout_name)) if layout_name else {},
                 **dict(excluded_source_bytes={k: spans[k] for k in header if k in excluded}) if components else {},
