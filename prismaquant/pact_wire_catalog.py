@@ -30,6 +30,18 @@ def physical_identity(identity):
     return identity
 
 
+def join_wire_catalogs(parts):
+    """Join module catalogs in their given order. A unit that two parts encode in one format is refused."""
+    catalog = {}
+    for part in parts:
+        for fmt, units in part.items():
+            held = catalog.setdefault(fmt, {})
+            if repeated := held.keys() & units.keys():
+                raise ValueError(f"{fmt}: repeated wire units {sorted(repeated)[:3]}")
+            held.update(units)
+    return catalog
+
+
 def producer_ref(role, producer):
     """Bind the original producer receipt to the encoded bytes, independent of the activation alias."""
     return codec.sha256([producer, role["weight_wire_key"], role["blob_sha256"], role["blob_bytes"]])

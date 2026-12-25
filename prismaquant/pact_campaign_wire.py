@@ -25,7 +25,7 @@ from .pact_campaign_plan import (
     require_tessera_plan, require_window_fields, require_wire_damping, require_wire_window_source,
     wire_damping_policy, wire_scale_policy, wire_window_policy,
 )
-from .pact_wire_catalog import allowed_producers, check_origin, check_wire_origins, physical_identity, physical_wire_copies, producer_ref
+from .pact_wire_catalog import allowed_producers, check_origin, check_wire_origins, join_wire_catalogs, physical_identity, physical_wire_copies, producer_ref
 from .pact_campaign_io import WIRE_PLACEMENT, catalog_roles, expected_wire_producer, require_wire_producer_receipt, publish_wire, qualified_image, require_worker_host, role_digest, wire_roles
 from .fold_alias import base_format, is_fold
 
@@ -374,35 +374,69 @@ def _wire_chunks(units, shapes, plane_count, *, batch_cap=None, budget_bytes=_CP
         yield chunk
 
 
-def _prefetch_chunks(chunks, prepare, device):
-    """Queue one input on the I/O worker. Join it before closing the source."""
+def _copy_stream(device):
+    """A discrete device gets its own stream for input copies. Unified memory copies nothing, so it keeps the caller's."""
     import torch
+    from .memory_management import capability
 
-    # Use the caller's stream for transfers and LDL. The worker alone reads
-    # the checkpoint and activation state. Native decode and hashing run on CPU.
-    stream = torch.cuda.current_stream(device) if torch.device(device).type == "cuda" else None
+    if torch.device(device).type != "cuda":
+        return None, None
+    current = torch.cuda.current_stream(device)
+    return current, current if capability(device).unified else torch.cuda.Stream(device=device)
+
+
+def _prefetch_chunks(chunks, prepare, device, *, charge=lambda chunk: 0, limit=0):
+    """Keep two inputs: the caller's and the next one on the I/O worker. Join it before closing the source.
+
+    ``charge(chunk)`` bounds both by ``limit`` bytes. An input that does not fit waits until the caller drops its own."""
+    import torch
+    from torch.utils._pytree import tree_iter
+
+    # The worker alone reads the checkpoint and activation state. Native decode and hashing run on CPU.
+    current, copies = _copy_stream(device)
+    side = copies is not None and copies is not current
 
     def load(chunk):
         from traceback import clear_frames
 
         try:
-            with torch.cuda.stream(stream):
-                return prepare(chunk)
+            with torch.cuda.stream(copies):
+                return [prepare(chunk), copies.record_event() if side else None]
         except BaseException as error:
             # A future retains its exception, including any partial input tensors.
             clear_frames(error.__traceback__)
             raise
 
-    def submit(pool, chunk):
-        return lambda: pool.submit(load, chunk)
+    chunks, admitted = iter(chunks), []
 
-    with closing(ordered_io_windows(chunks, submit, workers=1)) as tasks:
-        _, pending = next(tasks, (None, None))
+    def feed():
+        while admitted:
+            yield admitted.pop()
+
+    with closing(ordered_io_windows(feed(), lambda pool, chunk: lambda: pool.submit(load, chunk), workers=1)) as tasks:
+        def start(chunk):
+            admitted.append(chunk)
+            return next(tasks)[1]
+
+        following = next(chunks, None)
+        held, pending = (0, None) if following is None else (charge(following), start(following))
         while pending is not None:
-            inputs = pending.result()
-            _, pending = next(tasks, (None, None))
+            result = pending.result()
+            inputs, done = result
+            result.clear()  # The finished future must not hold the input.
+            if done is not None:  # The caller's kernels run after the copies, and the copies' memory outlives them.
+                current.wait_event(done)
+                for tensor in tree_iter(inputs):
+                    if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
+                        tensor.record_stream(current)
+            following = next(chunks, None)
+            ahead = 0 if following is None else charge(following)
+            pending = start(following) if following is not None and held + ahead <= limit else None
             yield inputs
             del inputs
+            if following is not None and pending is None:
+                pending = start(following)
+            held = ahead
 
 
 def _expert_metrics(units, activation):
@@ -848,11 +882,14 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
         cap = spec.get("moe_batch_cap") if kind == "routed_moe" else None
         chunks = _wire_chunks(units, shapes, len(planes), batch_cap=cap, budget_bytes=budget,
                               hessian_key=(lambda unit: metrics[unit[0]]) if metrics is not None else None)
-        if kind == "dense" or cap == 1:
-            for chunk in chunks:
-                _encode_chunk(prepare(chunk), recipes, slots, submit, reuse, **policy)
-            return
-        with closing(_prefetch_chunks(chunks, prepare, device)) as ready:
+
+        def charge(chunk):
+            """The bytes that ``_wire_chunks`` budgets: both weights, and a Hessian and LDL factor per metric and plane."""
+            sizes = [((u["rows"], u["cols"]) if u else shapes[tensor], metrics[i] if metrics else i) for i, tensor, u in chunk]
+            return (sum(8 * rows * cols for (rows, cols), _ in sizes)
+                    + 8 * len(planes) * sum(cols**2 for cols in {key: cols for (_, cols), key in sizes}.values()))
+
+        with closing(_prefetch_chunks(chunks, prepare, device, charge=charge, limit=2 * budget)) as ready:
             for inputs in ready:
                 try:
                     _encode_chunk(inputs, recipes, slots, submit, reuse, **policy)
@@ -1054,11 +1091,10 @@ def wire_mtp(spec, base, output, *, device="cuda"):
     units = {module: mtp_plan["members"][module] for module in mtp_plan["formats"]}
     with _wire_activations(plan, spec, base, mtp_plan, units, mtp=True) as activation:
         checkpoint = _wire_checkpoint(plan, spec, base, output)
-        catalog = defaultdict(dict)
-        for module, fmt in sorted(mtp_plan["formats"].items()):
-            records = _encode_module(plan, spec, base, output, device, module, mtp_plan["members"][module],
-                                     [fmt], activation(module), checkpoint, mtp=True)
-            catalog[fmt].update(records[fmt])
+        catalog = join_wire_catalogs(
+            {fmt: _encode_module(plan, spec, base, output, device, module, mtp_plan["members"][module], [fmt],
+                                 activation(module), checkpoint, mtp=True)[fmt]}
+            for module, fmt in sorted(mtp_plan["formats"].items()))
     result = write(output, "wire-shard.json", codec.encoded(dict(inputs=spec, catalog=catalog)))
     write(output, "wire-shard.pin.json", codec.encoded(result))
     return result
@@ -1109,13 +1145,19 @@ def stage1_wire_catalog(spec, base, plan, *, diags=None):
         pools = _pqx_wire_pools(spec, base, shard, root)
         pool = PqxReader(pools)
         require(not shard["catalog"].keys() & NATIVE_LEAF_FORMATS.keys(), "a native PQX leaf has no producer record")
-        for fmt, group in shard["catalog"].items():
-            for name, record in group.items():
-                key = _pqx_wire_key(name, fmt, record, **policy)
-                pin_record = pool.get(key, size=record.get("size"), sha256=record.get("sha256"))
-                if pin_record is None:
-                    raise FileNotFoundError(key.path)
-                record["size"] = pin_record["size"]
+
+        def find(cell):
+            name, fmt, record = cell
+            key = _pqx_wire_key(name, fmt, record, **policy)
+            pin_record = pool.get(key, size=record.get("size"), sha256=record.get("sha256"))
+            if pin_record is None:
+                raise FileNotFoundError(key.path)
+            return pin_record["size"]
+        cells = ((name, fmt, record) for fmt, group in shard["catalog"].items() for name, record in group.items())
+        # The shared I/O pool reads a window of entries. Every key and pin check still precedes the ordered join.
+        with closing(ordered_io_windows(cells, lambda _, cell: ENGINE.submit(find, cell).result, workers=ENGINE.width)) as found:
+            for (_, _, record), size in found:
+                record["size"] = size
         return pools, shard["catalog"]
     wire_scale_policy(plan, spec, shard["inputs"])
     wire_damping_policy(plan, spec, shard["inputs"])
