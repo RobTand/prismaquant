@@ -5,7 +5,7 @@ import os
 import re
 from types import MappingProxyType
 
-from .utq_lane import trellis_lane
+from .urtq_lane import trellis_lane
 from .activation_operators import (
     MCW1_FAMILY, candidate_format, e2m1_multiclass_supported, family_default_scale_group_k, grid_family, is_mcw1_format,
     mcw1_fields_format, resolve_activation_contract, validate_routed_formats,

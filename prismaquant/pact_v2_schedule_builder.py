@@ -11,7 +11,7 @@ from itertools import chain, pairwise
 from math import ceil, floor
 from pathlib import Path
 
-from .utq_lane import trellis_lane
+from .urtq_lane import trellis_lane
 from .commingling_receipt import (
     COMMINGLING_RECEIPT_SCHEMA, BoundaryRow, CheckpointRow, ComminglingReceipt, ComminglingScope,
     EvidenceRef, FusedAdditiveModel, LatencyPrice, RateBracketModel, ResidentInventoryRow, RoutedClassAdditiveModel,

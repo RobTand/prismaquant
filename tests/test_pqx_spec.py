@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from prismaquant import exl3_lane, pqx_spec as ex, format_registry as registry, lane_spec, utq_lane
+from prismaquant import exl3_lane, pqx_spec as ex, format_registry as registry, lane_spec, urtq_lane
 from prismaquant.model_profiles.structure import EXPORT_LANES
 
 
@@ -30,9 +30,9 @@ def test_format_only_lane():
     lane = lane_spec.lane_spec_for_container("pqx")
     assert (lane.id, lane.runtime, lane.quant_methods) == ("pqx", "vllm-pqx", ("pqx", "exl3")) and "pqx" in EXPORT_LANES
     assert not lane.wired_architectures and not lane.served_activation_quantization.executes
-    assert lane_spec.lane_plugin("pqx") is utq_lane
+    assert lane_spec.lane_plugin("pqx") is urtq_lane
     for hook in ("serving_runtime_pin_path", "load_serving_runtime_pin"):
-        assert not hasattr(exl3_lane, hook) and not hasattr(utq_lane, hook)
+        assert not hasattr(exl3_lane, hook) and not hasattr(urtq_lane, hook)
         assert lane_spec.single_lane_plugin(hook) is lane_spec.lane_plugin("tessera")
     fmt = "EXL3_K2P5"
     assert registry.format_family_of(fmt).name_prefix == "EXL3_"

@@ -1,6 +1,6 @@
 """Stage 1b: fold the scales of each stored trellis render inside Stage 1 and price the lower measured render.
 
-With an ``encoder_capture`` in its spec, Stage 1 does these steps for each scale-bearing cell (UTQ1, and the
+With an ``encoder_capture`` in its spec, Stage 1 does these steps for each scale-bearing cell (URTQ1, and the
 legacy mul1/RTQ1 comparison family):
 
 1. It reads the undamped Gram ``H`` and the completion-masked output Fisher ``h`` from the capture of the encoder
@@ -75,18 +75,18 @@ class Folder:
     def __call__(self, name, fmt, weight, key, tensors, w_hat):
         """The folded ``(key, tensors)`` read back from the pool, or None when the fold does not exist."""
         import torch
-        from . import utq_spec
+        from . import urtq_spec
         from .pact_scale_projection import codec_health, project_scales, stored_fold
 
         require(key.cal_id == self.metric.cal_id, f"{name}/{fmt}: the encoder entry is not of the encoder draw")
-        utq = key.quant_format == utq_spec.QUANT_FORMAT
-        names = ("su", "sv") if utq else ("suh", "svh")
+        urtq = key.quant_format == urtq_spec.QUANT_FORMAT
+        names = ("su", "sv") if urtq else ("suh", "svh")
         hess, h = (t.to(weight.device) for t in self.metric(name))
         n, k = weight.shape
         su, sv = (tensors[s].to(weight.device) for s in names)
         extrema = None
-        if utq:  # A rotated legacy code has no per-entry clipping interval.
-            book = utq_spec.codeword_values(torch.arange(65536, device=weight.device))
+        if urtq:  # A rotated legacy code has no per-entry clipping interval.
+            book = urtq_spec.codeword_values(torch.arange(65536, device=weight.device))
             extrema = float(book.min()), float(book.max())
         fold = project_scales(weight.double(), w_hat.double(), hess, h, sigma=self.sigma)
         raw_sha256 = self.cache.entry_digests(key)[0]
@@ -98,7 +98,7 @@ class Folder:
             return None
         pad = lambda s, t: torch.cat((s, s.new_ones(len(t) - len(s))))
         new_su, new_sv, dtype = stored_fold(su, sv, replace(fold, in_scale=pad(fold.in_scale, su), out_scale=pad(fold.out_scale, sv)))
-        if not utq and dtype != key.scale_dtype:  # The legacy descriptor fixes the scale dtype.
+        if not urtq and dtype != key.scale_dtype:  # The legacy descriptor fixes the scale dtype.
             record["reason"] = "scale_dtype_escalation"
             return None
         theta = tensor_sha256(torch.cat((fold.out_scale, fold.in_scale)).double())
@@ -157,7 +157,7 @@ class Folder:
 
 
 def _escaped(guard):
-    """True for a verdict of the row-collapse guard with reasons. Only UTQ1 renders have a verdict."""
+    """True for a verdict of the row-collapse guard with reasons. Only URTQ1 renders have a verdict."""
     return bool(guard and guard["reasons"])
 
 
@@ -173,16 +173,16 @@ def _health(record, b2_raw, rows):
 
 def allocation_from_prices(assignment, costs):
     """The export allocation of a solved assignment: a trellis cell carries the pool key of the render it priced."""
-    from .utq_lane import trellis_lane
-    from .utq_names import is_utq_format_name
+    from .urtq_lane import trellis_lane
+    from .urtq_names import is_urtq_format_name
 
     allocation = {}
     for unit, fmt in assignment.items():
         row = costs[unit][fmt]
         allocation[unit] = dict(format=fmt)
         require(not trellis_lane(fmt) or "cache_key" in row, f"{unit}/{fmt}: a trellis price row names no pool entry")
-        require(not is_utq_format_name(fmt) or "guard" in row and not _escaped(row["guard"]),
-                f"{unit}/{fmt}: an UTQ1 leaf needs a clean row-collapse verdict to ship")
+        require(not is_urtq_format_name(fmt) or "guard" in row and not _escaped(row["guard"]),
+                f"{unit}/{fmt}: an URTQ1 leaf needs a clean row-collapse verdict to ship")
         if "cache_key" in row:
             if "render" in row:  # A Stage 1b row prices the lower of its two measured renders that can ship.
                 measured = [v for r, v in (("encoder", row["b2_raw"]), ("fold", row["b2_fold"]))

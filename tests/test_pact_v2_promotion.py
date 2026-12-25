@@ -767,13 +767,13 @@ def test_host_lookup_is_promoted_and_selected_for_the_input_embedding_only(tmp_p
 
 # R1 P0-02: PQX standing binds lane, runtime, draws, route census and a fitted matched-byte uniform control.
 PQX = {
-    "model.layers.0.mlp.down_proj": "UTQ1_KA3_MAAAA",
-    "model.layers.1.mlp.down_proj": "UTQ1_KA4_M0000",
+    "model.layers.0.mlp.down_proj": "URTQ1_KA3_MAAAA",
+    "model.layers.1.mlp.down_proj": "URTQ1_KA4_M0000",
 }
 PQX_UNIT_SHAPES = {layer: [128, 128, False] for layer in PQX}
-PQX_ALLOWED_FORMATS = ["UTQ1_KA3_M0000", "UTQ1_KA3_MAAAA", "UTQ1_KA4_M0000"]
-PQX_CONTROL_ASSIGNMENT = {layer: "UTQ1_KA3_MAAAA" for layer in PQX}
-PQX_UPPER_ASSIGNMENT = {layer: "UTQ1_KA4_M0000" for layer in PQX}
+PQX_ALLOWED_FORMATS = ["URTQ1_KA3_M0000", "URTQ1_KA3_MAAAA", "URTQ1_KA4_M0000"]
+PQX_CONTROL_ASSIGNMENT = {layer: "URTQ1_KA3_MAAAA" for layer in PQX}
+PQX_UPPER_ASSIGNMENT = {layer: "URTQ1_KA4_M0000" for layer in PQX}
 PQX_SELECTED_BYTES = 16392  # 7684 (3.5b) + 8708 (4.0b) on [128, 128, False]
 PQX_CONTROL_BYTES = 15368   # 2 * 7684 (3.5b)
 PQX_UPPER_BYTES = 17416     # 2 * 8708 (4.0b)
@@ -785,9 +785,9 @@ def _pqx_block_for(
     unit_shapes=None,
     allowed_formats=None,
     selected_bytes=PQX_SELECTED_BYTES,
-    control_format="UTQ1_KA3_MAAAA",
+    control_format="URTQ1_KA3_MAAAA",
     control_bytes=PQX_CONTROL_BYTES,
-    next_rung_format="UTQ1_KA4_M0000",
+    next_rung_format="URTQ1_KA4_M0000",
     next_rung_bytes=PQX_UPPER_BYTES,
     include_upper=True,
     fixed_payload_bytes=None,
@@ -811,7 +811,7 @@ def _pqx_block_for(
                  runtime=dict((k, RUNTIME[k]) for k in ("package", "commit", "contract_sha256")) | {"wheel_sha256": "6" * 64},
                  fit_draw_sha256="7" * 64, eval_draw_sha256="8" * 64, draws_disjoint=True,
                  gate_scope="bind_time_static_route_census",
-                 route_census=route_census or {"utq1": dict(native=3, fallback=0, plain=1)},
+                 route_census=route_census or {"urtq1": dict(native=3, fallback=0, plain=1)},
                  allocator_census=dict(scope=ALLOCATOR_CENSUS_SCOPE, allocated_by_rank=live,
                                        reserved_by_rank=[n + 1024 for n in live], max_reserved_delta_bytes=2 * 1024 * 1024),
                  unit_shapes=shapes, allowed_formats=menu, selected=selected_arm, control=control_arm)
@@ -967,8 +967,8 @@ def test_pqx_standing_admits_a_non_regressing_point_and_binds_its_scope(tmp_path
     assert row["bpp_scope"] == promotion.PQX_PAYLOAD_BPP_SCOPE and (row["ppl"], row["kl"]) == (7.5, .031)
 
 
-def test_an_utq1_assignment_never_takes_the_tessera_receipt_schema(tmp_path, pqx_served):
-    """R2 #2: the UTQ1 proposal with its original (Tessera) receipt, pins and stamps consistent, is refused."""
+def test_an_urtq1_assignment_never_takes_the_tessera_receipt_schema(tmp_path, pqx_served):
+    """R2 #2: the URTQ1 proposal with its original (Tessera) receipt, pins and stamps consistent, is refused."""
     proposal, receipt, frontier, _ = pqx_served
     tessera_receipt = receipt | {"tessera_e4m3_decode_once": "unset"}
     args = _write_inputs(tmp_path, proposal, tessera_receipt, frontier)
@@ -1040,7 +1040,7 @@ def test_pqx_receipt_publishes_only_the_selected_arm(tmp_path, pqx_served, chang
     ({"selected.ppl": 7.4}, "published metrics"),
     ({"draws_disjoint": False}, "not disjoint"), ({"eval_draw_sha256": "7" * 64}, "not disjoint"),
     ({"runtime.commit": "0" * 40}, "differs from the pin"), ({"runtime.wheel_sha256": None}, "wheel digest"),
-    ({"route_census": {"utq1": dict(native=3, fallback=1, plain=0)}}, "fallback route"),
+    ({"route_census": {"urtq1": dict(native=3, fallback=1, plain=0)}}, "fallback route"),
     ({"gate_scope": "eager_counters"}, "route census"), ({"byte_population": promotion.PACT_V2_PAYLOAD_BPP_SCOPE}, "population"),
     ({"allocator_census.scope": "separate_process"}, "allocator_census scope"),
     ({"allocator_census.allocated_by_rank": [120]}, "different rank count"),
@@ -1086,7 +1086,7 @@ def test_pqx_promotion_enforces_allocator_census_presence_and_caller_ceiling(tmp
         promotion.validated_pact_v2_receipt(tampered)
 
 
-def test_pqx_standing_requires_exact_residency_and_native_utq1_routes(tmp_path, pqx_served):
+def test_pqx_standing_requires_exact_residency_and_native_urtq1_routes(tmp_path, pqx_served):
     proposal, receipt, frontier, schedule = pqx_served
     with pytest.raises(ValueError, match="no resident byte tolerance"):
         promotion.admit_served_pact_v2_proposal(
@@ -1100,13 +1100,13 @@ def test_pqx_standing_requires_exact_residency_and_native_utq1_routes(tmp_path, 
             **_write_inputs(tmp_path, proposal, dict(receipt, pqx={}), frontier, schedule=schedule))
 
 
-def test_an_utq1_assignment_needs_a_native_utq1_route(tmp_path, pqx_served):
+def test_an_urtq1_assignment_needs_a_native_urtq1_route(tmp_path, pqx_served):
     proposal, receipt, frontier, schedule = pqx_served
     args = _write_inputs(
         tmp_path, proposal, _pqx(receipt, route_census={"rtq1": dict(native=2, fallback=0, plain=0)}),
         frontier, schedule=schedule,
     )
-    with pytest.raises(ValueError, match="no native UTQ1 route"):
+    with pytest.raises(ValueError, match="no native URTQ1 route"):
         promotion.admit_served_pact_v2_proposal(**args)
 
 
@@ -1130,16 +1130,16 @@ def test_pqx_control_rejects_one_byte_undersized_and_non_uniform_controls(tmp_pa
         promotion.admit_served_pact_v2_proposal(
             **_write_inputs(tmp_path / "forged_next", proposal, forged_next, frontier, schedule=schedule))
 
-    # 3. Skipping an intermediate UTQ1 rung (3.0 -> 4.0 skipping 3.5 when 3.5 is in the schedule) fails closed.
+    # 3. Skipping an intermediate URTQ1 rung (3.0 -> 4.0 skipping 3.5 when 3.5 is in the schedule) fails closed.
     (tmp_path / "skip_rung").mkdir()
-    r3_assignment = {layer: "UTQ1_KA3_M0000" for layer in PQX}
+    r3_assignment = {layer: "URTQ1_KA3_M0000" for layer in PQX}
     r3_bytes = pqx_assignment_payload_bytes(r3_assignment, info)
     skip = _pqx(receipt, **{
-        "control.uniform_format": "UTQ1_KA3_M0000",
+        "control.uniform_format": "URTQ1_KA3_M0000",
         "control.assignment": r3_assignment,
         "control.assignment_sha256": _sha(_canonical(r3_assignment)),
         "control.payload_bytes": r3_bytes,
-        "control.next_rung_format": "UTQ1_KA4_M0000",
+        "control.next_rung_format": "URTQ1_KA4_M0000",
         "control.next_rung_payload_bytes": PQX_UPPER_BYTES,
     })
     with pytest.raises(ValueError, match="immediate next eligible uniform rung"):
@@ -1149,11 +1149,11 @@ def test_pqx_control_rejects_one_byte_undersized_and_non_uniform_controls(tmp_pa
     # 4. Lower rung (3.0) with true immediate next rung (3.5) fails closed because selected reaches/exceeds 3.5 bytes.
     (tmp_path / "undersized_lower_rung").mkdir()
     undersized = _pqx(receipt, **{
-        "control.uniform_format": "UTQ1_KA3_M0000",
+        "control.uniform_format": "URTQ1_KA3_M0000",
         "control.assignment": r3_assignment,
         "control.assignment_sha256": _sha(_canonical(r3_assignment)),
         "control.payload_bytes": r3_bytes,
-        "control.next_rung_format": "UTQ1_KA3_MAAAA",
+        "control.next_rung_format": "URTQ1_KA3_MAAAA",
         "control.next_rung_payload_bytes": PQX_CONTROL_BYTES,
     })
     with pytest.raises(ValueError, match="undersized"):
@@ -1163,8 +1163,8 @@ def test_pqx_control_rejects_one_byte_undersized_and_non_uniform_controls(tmp_pa
     # 5. Non-uniform control assignment (even with a consistent assignment_sha256) is rejected.
     (tmp_path / "non_uniform").mkdir()
     mixed_control = {
-        "model.layers.0.mlp.down_proj": "UTQ1_KA3_MAAAA",
-        "model.layers.1.mlp.down_proj": "UTQ1_KA3_M0000",
+        "model.layers.0.mlp.down_proj": "URTQ1_KA3_MAAAA",
+        "model.layers.1.mlp.down_proj": "URTQ1_KA3_M0000",
     }
     non_uniform = _pqx(receipt, **{
         "control.assignment": mixed_control,
@@ -1176,7 +1176,7 @@ def test_pqx_control_rejects_one_byte_undersized_and_non_uniform_controls(tmp_pa
 
     # 6. Subset/mismatched control roster (e.g. single layer) fails closed against unit_shapes & proposal roster.
     (tmp_path / "subset_roster").mkdir()
-    subset = {"model.layers.0.mlp.down_proj": "UTQ1_KA3_MAAAA"}
+    subset = {"model.layers.0.mlp.down_proj": "URTQ1_KA3_MAAAA"}
     subset_receipt = _pqx(receipt, **{
         "control.assignment": subset,
         "control.assignment_sha256": _sha(_canonical(subset)),
@@ -1208,30 +1208,30 @@ def test_pqx_control_authenticates_against_pinned_schedule(tmp_path):
     base_dir = tmp_path / "k3_k4_with_k35_menu"
     base_dir.mkdir()
     k3_k4 = {
-        "model.layers.0.mlp.down_proj": "UTQ1_KA3_M0000",
-        "model.layers.1.mlp.down_proj": "UTQ1_KA4_M0000",
+        "model.layers.0.mlp.down_proj": "URTQ1_KA3_M0000",
+        "model.layers.1.mlp.down_proj": "URTQ1_KA4_M0000",
     }
     prop, rcpt, frnt, sched, info, sel_bytes = _custom_pqx_fixture(
         base_dir, k3_k4, PQX_UNIT_SHAPES, allowed_formats=PQX_ALLOWED_FORMATS,
     )
-    k3_bytes = pqx_assignment_payload_bytes({k: "UTQ1_KA3_M0000" for k in PQX}, info)
+    k3_bytes = pqx_assignment_payload_bytes({k: "URTQ1_KA3_M0000" for k in PQX}, info)
     assert sel_bytes == PQX_CONTROL_BYTES == 15368
 
     # 1. Missing pinned schedule fails closed.
     (tmp_path / "no_sched").mkdir()
     valid_rcpt = _pqx_block_for(
-        rcpt, selected_bytes=sel_bytes, control_format="UTQ1_KA3_MAAAA", control_bytes=PQX_CONTROL_BYTES,
-        next_rung_format="UTQ1_KA4_M0000", next_rung_bytes=PQX_UPPER_BYTES, include_upper=False,
+        rcpt, selected_bytes=sel_bytes, control_format="URTQ1_KA3_MAAAA", control_bytes=PQX_CONTROL_BYTES,
+        next_rung_format="URTQ1_KA4_M0000", next_rung_bytes=PQX_UPPER_BYTES, include_upper=False,
     )
     with pytest.raises(ValueError, match="requires a pinned schedule"):
         promotion.admit_served_pact_v2_proposal(**_write_inputs(tmp_path / "no_sched", prop, valid_rcpt, frnt))
 
-    # 2. Tampered receipt omitting UTQ1_KA3_MAAAA (K3.5) to sneak in undersized K3 control fails closed!
+    # 2. Tampered receipt omitting URTQ1_KA3_MAAAA (K3.5) to sneak in undersized K3 control fails closed!
     (tmp_path / "omit_k35").mkdir()
     tampered_omit_k35 = _pqx_block_for(
-        rcpt, allowed_formats=["UTQ1_KA3_M0000", "UTQ1_KA4_M0000"], selected_bytes=sel_bytes,
-        control_format="UTQ1_KA3_M0000", control_bytes=k3_bytes,
-        next_rung_format="UTQ1_KA4_M0000", next_rung_bytes=PQX_UPPER_BYTES, include_upper=True,
+        rcpt, allowed_formats=["URTQ1_KA3_M0000", "URTQ1_KA4_M0000"], selected_bytes=sel_bytes,
+        control_format="URTQ1_KA3_M0000", control_bytes=k3_bytes,
+        next_rung_format="URTQ1_KA4_M0000", next_rung_bytes=PQX_UPPER_BYTES, include_upper=True,
     )
     with pytest.raises(ValueError, match="pqx.allowed_formats differs from the pinned schedule menu"):
         promotion.admit_served_pact_v2_proposal(
@@ -1239,7 +1239,7 @@ def test_pqx_control_authenticates_against_pinned_schedule(tmp_path):
 
     # 3. Swapping an alternate schedule that omits K3.5 fails closed on proposal/frontier schedule_sha256 pin.
     (tmp_path / "swapped_sched").mkdir()
-    stripped_doc, _ = _build_pqx_schedule(PQX_UNIT_SHAPES, ["UTQ1_KA3_M0000", "UTQ1_KA4_M0000"], allow_half_bits=False)
+    stripped_doc, _ = _build_pqx_schedule(PQX_UNIT_SHAPES, ["URTQ1_KA3_M0000", "URTQ1_KA4_M0000"], allow_half_bits=False)
     stripped_sched = tmp_path / "swapped_sched" / "stripped_schedule.json"
     stripped_sched.write_bytes(_canonical(stripped_doc))
     with pytest.raises(ValueError, match="proposal schedule_sha256 differs"):
@@ -1252,11 +1252,11 @@ def test_pqx_control_authenticates_against_pinned_schedule(tmp_path):
     f_prop, f_rcpt, f_frnt, f_sched, f_info, f_sel = _custom_pqx_fixture(
         fixed_dir, PQX, PQX_UNIT_SHAPES, fixed_payload_bytes=4096,
     )
-    f_ctrl = pqx_assignment_payload_bytes({k: "UTQ1_KA3_MAAAA" for k in PQX}, f_info)
-    f_next = pqx_assignment_payload_bytes({k: "UTQ1_KA4_M0000" for k in PQX}, f_info)
+    f_ctrl = pqx_assignment_payload_bytes({k: "URTQ1_KA3_MAAAA" for k in PQX}, f_info)
+    f_next = pqx_assignment_payload_bytes({k: "URTQ1_KA4_M0000" for k in PQX}, f_info)
     bad_fixed = _pqx_block_for(
-        f_rcpt, selected_bytes=f_sel, control_format="UTQ1_KA3_MAAAA", control_bytes=f_ctrl,
-        next_rung_format="UTQ1_KA4_M0000", next_rung_bytes=f_next, fixed_payload_bytes=0, include_upper=True,
+        f_rcpt, selected_bytes=f_sel, control_format="URTQ1_KA3_MAAAA", control_bytes=f_ctrl,
+        next_rung_format="URTQ1_KA4_M0000", next_rung_bytes=f_next, fixed_payload_bytes=0, include_upper=True,
     )
     with pytest.raises(ValueError, match="pqx.fixed_payload_bytes .* differs from the pinned schedule"):
         promotion.admit_served_pact_v2_proposal(
@@ -1270,8 +1270,8 @@ def test_pqx_control_authenticates_against_pinned_schedule(tmp_path):
     }
     bad_shapes = _pqx_block_for(
         rcpt, unit_shapes=tampered_shapes, selected_bytes=sel_bytes,
-        control_format="UTQ1_KA3_MAAAA", control_bytes=PQX_CONTROL_BYTES,
-        next_rung_format="UTQ1_KA4_M0000", next_rung_bytes=PQX_UPPER_BYTES, include_upper=False,
+        control_format="URTQ1_KA3_MAAAA", control_bytes=PQX_CONTROL_BYTES,
+        next_rung_format="URTQ1_KA4_M0000", next_rung_bytes=PQX_UPPER_BYTES, include_upper=False,
     )
     with pytest.raises(ValueError, match="pqx.unit_shapes\\[.*\\] differs from the pinned schedule"):
         promotion.admit_served_pact_v2_proposal(
@@ -1282,8 +1282,8 @@ def test_pqx_control_authenticates_against_pinned_schedule(tmp_path):
     bare_bias = _pqx_block_for(
         rcpt, unit_shapes={"model.layers.0.mlp.down_proj": [128, 128, True],
                            "model.layers.1.mlp.down_proj": [128, 128, False]},
-        selected_bytes=sel_bytes, control_format="UTQ1_KA3_MAAAA", control_bytes=PQX_CONTROL_BYTES,
-        next_rung_format="UTQ1_KA4_M0000", next_rung_bytes=PQX_UPPER_BYTES, include_upper=False,
+        selected_bytes=sel_bytes, control_format="URTQ1_KA3_MAAAA", control_bytes=PQX_CONTROL_BYTES,
+        next_rung_format="URTQ1_KA4_M0000", next_rung_bytes=PQX_UPPER_BYTES, include_upper=False,
     )
     with pytest.raises(ValueError, match="with has_bias=True requires bias_dtype"):
         promotion.admit_served_pact_v2_proposal(
@@ -1320,7 +1320,7 @@ def test_pqx_control_derives_exact_bytes_across_menus_and_slack_regimes(tmp_path
     # A. Uniform 4-bit selected arm paired with a 3.5-bit control fails closed on derived bytes.
     uniform4_dir = tmp_path / "uniform4"
     uniform4_dir.mkdir()
-    uniform4 = {layer: "UTQ1_KA4_M0000" for layer in PQX}
+    uniform4 = {layer: "URTQ1_KA4_M0000" for layer in PQX}
     prop, rcpt, frnt, sched, _, u4_bytes = _custom_pqx_fixture(uniform4_dir, uniform4, PQX_UNIT_SHAPES)
     bad_u4 = _pqx_block_for(rcpt, selected_bytes=u4_bytes, include_upper=False)
     with pytest.raises(ValueError, match="undersized"):
@@ -1349,22 +1349,22 @@ def test_pqx_control_derives_exact_bytes_across_menus_and_slack_regimes(tmp_path
     with pytest.raises(ValueError, match="immediate next eligible uniform rung in \\['EXL3_K2P5'\\]"):
         promotion.admit_served_pact_v2_proposal(**_write_inputs(exl3_dir, prop, skip_exl3, frnt, schedule=sched))
 
-    # C. UTQ1 integer-only schedule (half-bits disabled on units & menu) admits K3 -> K4 with upper_control.
+    # C. URTQ1 integer-only schedule (half-bits disabled on units & menu) admits K3 -> K4 with upper_control.
     int_dir = tmp_path / "int_only"
     int_dir.mkdir()
     int_sel = {
-        "model.layers.0.mlp.down_proj": "UTQ1_KA3_M0000",
-        "model.layers.1.mlp.down_proj": "UTQ1_KA4_M0000",
+        "model.layers.0.mlp.down_proj": "URTQ1_KA3_M0000",
+        "model.layers.1.mlp.down_proj": "URTQ1_KA4_M0000",
     }
-    int_menu = ["UTQ1_KA3_M0000", "UTQ1_KA4_M0000"]
+    int_menu = ["URTQ1_KA3_M0000", "URTQ1_KA4_M0000"]
     prop, rcpt, frnt, sched, info, int_bytes = _custom_pqx_fixture(
         int_dir, int_sel, PQX_UNIT_SHAPES, allowed_formats=int_menu, allow_half_bits=False,
     )
-    k3_bytes = pqx_assignment_payload_bytes({k: "UTQ1_KA3_M0000" for k in PQX}, info)
+    k3_bytes = pqx_assignment_payload_bytes({k: "URTQ1_KA3_M0000" for k in PQX}, info)
     int_rcpt = _pqx_block_for(
         rcpt, allowed_formats=int_menu, selected_bytes=int_bytes,
-        control_format="UTQ1_KA3_M0000", control_bytes=k3_bytes,
-        next_rung_format="UTQ1_KA4_M0000", next_rung_bytes=PQX_UPPER_BYTES, include_upper=True,
+        control_format="URTQ1_KA3_M0000", control_bytes=k3_bytes,
+        next_rung_format="URTQ1_KA4_M0000", next_rung_bytes=PQX_UPPER_BYTES, include_upper=True,
     )
     promotion.admit_served_pact_v2_proposal(**_write_inputs(int_dir, prop, int_rcpt, frnt, schedule=sched))
     assert (int_dir / "validated.json").exists()
@@ -1377,13 +1377,13 @@ def test_pqx_control_derives_exact_bytes_across_menus_and_slack_regimes(tmp_path
         "model.layers.1.mlp.down_proj": [16, 16, False],
     }
     prop, rcpt, frnt, sched, info, tight_bytes = _custom_pqx_fixture(tight_dir, PQX, tight_shapes)
-    tight_ctrl = pqx_assignment_payload_bytes({k: "UTQ1_KA3_MAAAA" for k in tight_shapes}, info)
-    tight_next = pqx_assignment_payload_bytes({k: "UTQ1_KA4_M0000" for k in tight_shapes}, info)
+    tight_ctrl = pqx_assignment_payload_bytes({k: "URTQ1_KA3_MAAAA" for k in tight_shapes}, info)
+    tight_next = pqx_assignment_payload_bytes({k: "URTQ1_KA4_M0000" for k in tight_shapes}, info)
     assert (tight_bytes - tight_ctrl) * 1000 <= tight_bytes
     tight_rcpt = _pqx_block_for(
         rcpt, unit_shapes=tight_shapes, selected_bytes=tight_bytes,
-        control_format="UTQ1_KA3_MAAAA", control_bytes=tight_ctrl,
-        next_rung_format="UTQ1_KA4_M0000", next_rung_bytes=tight_next, include_upper=False,
+        control_format="URTQ1_KA3_MAAAA", control_bytes=tight_ctrl,
+        next_rung_format="URTQ1_KA4_M0000", next_rung_bytes=tight_next, include_upper=False,
     )
     out = promotion.admit_served_pact_v2_proposal(**_write_inputs(tight_dir, prop, tight_rcpt, frnt, schedule=sched))
     parsed = promotion.validated_pact_v2_receipt(json.loads(out.read_bytes()))
@@ -1412,9 +1412,9 @@ def test_pqx_control_excludes_a_rate_that_collapses_on_any_unit(tmp_path):
 
     out = promotion.validated_pact_v2_receipt(json.loads(admit("clean", k3, k4).read_bytes()))
     assert out.pqx["control"]["uniform_format"] == k3 and out.pqx["control_slack"]["upper_neighbor_served"] is True
-    with pytest.raises(ValueError, match="pqx.control at 'UTQ1_KA3_MAAAA' contains a cell in row_collapse_escapes"):
+    with pytest.raises(ValueError, match="pqx.control at 'URTQ1_KA3_MAAAA' contains a cell in row_collapse_escapes"):
         admit("collapsed_control", k35, k4)
-    with pytest.raises(ValueError, match="pqx.upper_control at 'UTQ1_KA3_MAAAA' contains a cell in row_collapse_escapes"):
+    with pytest.raises(ValueError, match="pqx.upper_control at 'URTQ1_KA3_MAAAA' contains a cell in row_collapse_escapes"):
         admit("collapsed_upper", k3, k35)
     offered = json.loads(sched.read_bytes()) | {"row_collapse_escapes": {second: escapes[first]}}
     with pytest.raises(ValueError, match="the unit still offers"):

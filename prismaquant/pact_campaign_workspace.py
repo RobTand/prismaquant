@@ -3,7 +3,7 @@ from collections import defaultdict
 from functools import cache
 from typing import NamedTuple
 
-from .utq_spec import QUANT_FORMAT as UTQ_FORMAT, utq_linear_bytes
+from .urtq_spec import QUANT_FORMAT as URTQ_FORMAT, urtq_linear_bytes
 from .pqx_spec import MAX_SAFETENSORS_HEADER_BYTES, ExtendedEncodeDescriptor, trellis_linear_bytes
 from .memory_management import reserve_allocation
 from .pact_campaign_io import wire_roles
@@ -68,8 +68,8 @@ def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack
         parts = wire_roles(record)
         if "cache_key" in record:
             key = record["cache_key"]
-            if key.get("quant_format") == UTQ_FORMAT:
-                layout = utq_linear_bytes(*reversed(w.shape), key["rate"], has_bias=True)
+            if key.get("quant_format") == URTQ_FORMAT:
+                layout = urtq_linear_bytes(*reversed(w.shape), key["rate"], has_bias=True)
                 # The FP32 reference render holds int64 windows, hashes and byte sums (4 x 8 bytes per weight),
                 # the FP16 codewords and their layout copy (2 x 2) and the FP32 product and transpose (2 x 4).
                 workspace = 44 * layout.in_pad * layout.out_pad

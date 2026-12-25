@@ -3,15 +3,15 @@
   "id": "pqx",
   "export_container": "pqx",
   "runtime": "vllm-pqx",
-  "plugin": "prismaquant.utq_lane",
+  "plugin": "prismaquant.urtq_lane",
   "quant_method": "pqx",
   "quant_method_aliases": ["exl3"],
   "format_version": "1.0",
   "format_only": true,
-  "description": "PQX safetensors 1.0: UTQ1 trellis, native FP8 E4M3 and BF16 leaves in one checkpoint. prismaquant.pqx_compile writes the release, and the vllm-pqx plugin serves it with the pqx_ext kernels. The EXL3_* names are the legacy trellis formats, which are comparison controls. A legacy mul1 release declares quant_method exl3. The export pipeline has no PQX arm, so no model profile declares this lane.",
+  "description": "PQX safetensors 1.0: URTQ1 trellis, native FP8 E4M3 and BF16 leaves in one checkpoint. prismaquant.pqx_compile writes the release, and the vllm-pqx plugin serves it with the pqx_ext kernels. The EXL3_* names are the legacy trellis formats, which are comparison controls. A legacy mul1 release declares quant_method exl3. The export pipeline has no PQX arm, so no model profile declares this lane.",
   "wired_architectures": {"from": "profile_supported_lanes"},
   "format_families": [{
-    "id": "utq1", "label": "UTQ1", "name_prefix": "UTQ1_",
+    "id": "urtq1", "label": "URTQ1", "name_prefix": "URTQ1_",
     "requires_production_render": true, "rate_axis": true,
     "uniform_control_schema": "pqx.uniform_control.v1"
   }, {
@@ -36,10 +36,10 @@
                    "note": "The evaluator requires the production render of each trellis leaf. The gold.kl gate measures the served release."},
   "served_activation_quantization": {
     "executes": [],
-    "rationale": "The UTQ1 and EXL3 names price 16-bit activations. The vllm-pqx contract that prismaquant.pqx_runtime pins states what runs: decode is A16; an output head and a routed expert are A16; a UTQ1 leaf is A16 unless it declares fewer prefill bits under per_leaf_activation_precision_v2; an undeclared native FP8 leaf can use A8 prefill with channel scales and is A16 with block scales."
+    "rationale": "The URTQ1 and EXL3 names price 16-bit activations. The vllm-pqx contract that prismaquant.pqx_runtime pins states what runs: decode is A16; an output head and a routed expert are A16; a URTQ1 leaf is A16 unless it declares fewer prefill bits under per_leaf_activation_precision_v2; an undeclared native FP8 leaf can use A8 prefill with channel scales and is A16 with block scales."
   },
   "notes": [
-    "The pqx-1.0 wire has UTQ1 at 14 rates (1 to 8 bits in half steps, without 7.5), native FP8 E4M3 with channel or 128 x 128 block scales, and BF16. It has no FP4 or MX weight format.",
+    "The pqx-1.0 wire has URTQ1 at 14 rates (1 to 8 bits in half steps, without 7.5), native FP8 E4M3 with channel or 128 x 128 block scales, and BF16. It has no FP4 or MX weight format.",
     "Legacy: exllamav3-1.7-strict uses mul1 at K in {1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8}. DSV4 attention requires q_half_bits=False.",
     "Legacy: only strict MoE requires one K per layer and projection and K_gate == K_up. K_down is independent. The extended profile declares exceptions in must_understand."
   ]

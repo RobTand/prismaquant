@@ -14,8 +14,8 @@ from .wire_producer_contract import PRODUCER_IMAGE_ENV, TESSERA_PRODUCER_TARGET,
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex, is_sha256hex
 from .io_engine import ENGINE, ordered_io_windows
 from .pqx_backend import validate_pqx_decoder
-from .utq_lane import pqx_format, render_production as render_utq, trellis_lane
-from .utq_spec import QUANT_FORMAT as UTQ_FORMAT, utq_linear_bytes, format_utq_name, is_utq_format_name
+from .urtq_lane import pqx_format, render_production as render_urtq, trellis_lane
+from .urtq_spec import QUANT_FORMAT as URTQ_FORMAT, urtq_linear_bytes, format_urtq_name, is_urtq_format_name
 from .exl3_lane import descriptor_for_format, render_production as render_exl3
 from .pqx_pool import CacheKey, PqxReader
 from .pqx_spec import COMPAT_STRICT, NATIVE_LEAF_FORMATS, resolve_cohort_capabilities, trellis_linear_bytes
@@ -1216,8 +1216,8 @@ def _pqx_wire_policy(plan):
 def _pqx_wire_key(name, fmt, record, *, compat_profile=None, must_understand=()):
     key = CacheKey(**record["cache_key"])
     require(key.unit == name and record.get("file", key.path) == key.path, f"{name}/{fmt}: different PQX cache key or file")
-    if is_utq_format_name(fmt):
-        require(key.quant_format == UTQ_FORMAT and format_utq_name(key.rate) == fmt, f"{name}/{fmt}: different UTQ1 key")
+    if is_urtq_format_name(fmt):
+        require(key.quant_format == URTQ_FORMAT and format_urtq_name(key.rate) == fmt, f"{name}/{fmt}: different URTQ1 key")
         desc = None
     else:
         desc = descriptor_for_format(fmt, key.descriptor, compat_profile=compat_profile, must_understand=must_understand)
@@ -1236,7 +1236,7 @@ def pqx_wires(weights, formats, root, catalog, *, backend=None, header_only=Fals
     """Read and render each trellis cell. A Stage 1b alias (``pact_stage1b.fold_alias``) renders the entry that
     ``fold`` publishes from the encoder render, or nothing when that fold does not exist.
 
-    Each UTQ1 cell carries the ``guard`` verdict of its render (``utq_encode_fast.guard_render``), also ``header_only``."""
+    Each URTQ1 cell carries the ``guard`` verdict of its render (``urtq_encode_fast.guard_render``), also ``header_only``."""
     policy = _pqx_wire_policy(plan) if plan is not None else {}
     pool = PqxReader(root)
     renders, cells = {}, defaultdict(dict)
@@ -1248,16 +1248,16 @@ def pqx_wires(weights, formats, root, catalog, *, backend=None, header_only=Fals
         fmt = base_format(alias)
         record = catalog[fmt][name]
         key = _pqx_wire_key(name, fmt, record, **policy)
-        desc = None if key.quant_format == UTQ_FORMAT else key.descriptor
+        desc = None if key.quant_format == URTQ_FORMAT else key.descriptor
         if not header_only and backend is not None and desc is not None:
             validate_pqx_decoder(backend, desc)
         shape = list(weights[name].shape)
-        layout = (utq_linear_bytes(*reversed(shape), key.rate) if desc is None
+        layout = (urtq_linear_bytes(*reversed(shape), key.rate) if desc is None
                   else trellis_linear_bytes(*reversed(shape), desc.tile_words))
         require(record.get("shape", shape) == shape and record.get("in_pad", layout.in_pad) == layout.in_pad
                 and record.get("out_pad", layout.out_pad) == layout.out_pad, f"{name}: different PQX source shape")
         fields = dict(size=record.get("size"), shape=shape, sha256=record.get("sha256"))
-        pinned = header_only and desc is not None  # The guard of an UTQ1 cell needs its planes.
+        pinned = header_only and desc is not None  # The guard of an URTQ1 cell needs its planes.
         entry = pool.get(key, **fields) if pinned else pool.read_tensors(key, **fields)
         if entry is None:
             raise FileNotFoundError(key.path)
@@ -1268,9 +1268,9 @@ def pqx_wires(weights, formats, root, catalog, *, backend=None, header_only=Fals
 
     def render(name, fmt, key, tensors, desc, cell):
         if desc is None:
-            from .utq_encode_fast import guard_render
+            from .urtq_encode_fast import guard_render
 
-            w_hat = render_utq(weights[name], fmt, qname=name, levers=dict(utq_tensors=tensors))
+            w_hat = render_urtq(weights[name], fmt, qname=name, levers=dict(urtq_tensors=tensors))
             cell["guard"] = guard_render(weights[name], w_hat, key.rate).record()
             return w_hat
         return render_exl3(weights[name], fmt, qname=name, levers=dict(

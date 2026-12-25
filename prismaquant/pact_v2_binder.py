@@ -11,12 +11,12 @@ from math import ceil, lcm, prod
 from pathlib import Path
 from threading import Lock
 
-from . import pqx_schedule as _pqx_sched, utq_spec, exl3_lane, pqx_spec
+from . import pqx_schedule as _pqx_sched, urtq_spec, exl3_lane, pqx_spec
 from .pqx_schedule import (
     PQX_BYTE_SCOPE, PQX_COMPAT_STRICT, PQX_RUNTIME, PqxScheduleInfo,
     _classify_moe_expert_bucket, _mixed_native_layers,
 )
-from .utq_lane import trellis_lane
+from .urtq_lane import trellis_lane
 from .commingling_receipt import (
     ComminglingReceipt, LaunchPair, rate_of, check as receipt_check, exact_receipt_json, load_commingling_penalties, role_names_match, verify_coverage,
 )
@@ -221,7 +221,7 @@ _vllm_pqx_layout = partial(_pqx_sched._vllm_pqx_layout, check=coverage)
 _check_native_tp_alignment = partial(_pqx_sched._check_native_tp_alignment, check=coverage)
 pqx_moe_cohort_overhead = partial(_pqx_sched.pqx_moe_cohort_overhead, check=coverage)
 validate_pqx_assignment = partial(_pqx_sched.validate_pqx_assignment, check=coverage)
-utq1_moe_plan_tables = partial(_pqx_sched.utq1_moe_plan_tables, check=coverage)
+urtq1_moe_plan_tables = partial(_pqx_sched.urtq1_moe_plan_tables, check=coverage)
 pqx_fixed_bytes = partial(_pqx_sched._pqx_fixed_bytes, check=coverage)
 
 
@@ -586,10 +586,10 @@ def _bind_pqx(schedule, caps, workload):
     loss, ticks = iter(losses), iter(times[1:])
     launches = (("pqx", "leaf"),) * len(phases)
     components = {}
-    # P1-3: distinguish pure-trellis routed layers (legacy whole-layer UTQ table) from mixed native/trellis layers
+    # P1-3: distinguish pure-trellis routed layers (legacy whole-layer URTQ table) from mixed native/trellis layers
     # (exact additive per-expert Bucket A/B marginal + per-layer fixed g2l map first_use tables).
     mixed_native_layers = _mixed_native_layers(menus, roles)
-    tables = utq1_moe_plan_tables(units, roles, gated, degree, runtime)
+    tables = urtq1_moe_plan_tables(units, roles, gated, degree, runtime)
     layer_global_e = defaultdict(set)
     layer_ranks = defaultdict(set)
     for n, (layer, expert, _) in roles.items():
@@ -602,7 +602,7 @@ def _bind_pqx(schedule, caps, workload):
         for layer in mixed_native_layers:
             ge = len(layer_global_e[layer])
             mixed_tables_a[layer] = {
-                ("table", r, f"utq1_moe_plan:{layer}"): (
+                ("table", r, f"urtq1_moe_plan:{layer}"): (
                     0, tuple(8 * ge if q == r else 0 for q in range(degree))
                 )
                 for r in sorted(layer_ranks[layer])
@@ -628,11 +628,11 @@ def _bind_pqx(schedule, caps, workload):
         components[assignment] = dict(time_source="capacity" if phases == ("capacity",) else o.time_source)
         needs = set()
         for n, f in assignment:
-            if n in roles and roles[n][0] not in mixed_native_layers and utq_spec.is_utq_format_name(f):
+            if n in roles and roles[n][0] not in mixed_native_layers and urtq_spec.is_urtq_format_name(f):
                 needs.update(tables[roles[n][0]])
         for (layer, r), counts in layer_buckets.items():
             if counts["A"] > 0:
-                needs.add(("table", r, f"utq1_moe_plan:{layer}"))
+                needs.add(("table", r, f"urtq1_moe_plan:{layer}"))
             if counts["B"] > 0:
                 needs.add(("table", r, f"native_fp_moe_plan:{layer}"))
         return PricedBlockOption(assignment, next(loss), o.wire_bytes, tuple(o.resident_bytes), tuple(o.scratch_peak),
