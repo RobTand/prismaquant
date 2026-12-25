@@ -15,11 +15,11 @@ from pathlib import Path
 
 from .digests import DIRECT_ASCII_LAX, provisioning_tree_sha256
 
-# Pinned released vllm-pqx v0.3.0 commit (depends on pqx-ext>=0.4.0); contract() checks the digest.
-PIN = dict(package="vllm_pqx", commit="d9d462cef847609bf3b0ad957e8aa79244ebe29a",
+# Pinned released vllm-pqx v0.3.1 commit (depends on pqx-ext>=0.4.1); contract() checks the digest.
+PIN = dict(package="vllm_pqx", commit="fbbbdd073ee7f5353df4c720392d535047fa1e13",
            schema="vllm_pqx.urtq1_runtime_contract.v1",
-           contract_sha256="0ecb379ee19f5325d53413efac10307560f5ed9283762cd81b83ab26f8769de0",
-           source_sha256="9b1afb75c5ebc5ff9c3a034b07ed4aaf3b8496344fad5ab35581dac44472a418")
+           contract_sha256="7bae4c67a6b8c90acc6b129126f4dad70ac337b71c9913b058af6fbf3db639f5",
+           source_sha256="3f0b959ba884505a172c6cfb3750b0149bbdbadc24d227a9b3b9bc84312feb0e")
 GATE_SCOPE, ROUTE_CENSUS_API = "bind_time_static_route_census", "vllm_pqx.ops.urtq1_route_census"
 ACTIVATION_CONTRACT = "per_leaf_prefill_activation_v2"
 ACTIVATION_CAPABILITY_TOKEN = "per_leaf_activation_precision_v2"

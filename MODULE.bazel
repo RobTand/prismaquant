@@ -136,7 +136,7 @@ rust_shared_library(
     urls = ["https://github.com/RobTand/tessera/archive/fd7b0af2d198846d243c71414a763b6dd2ebd17e.tar.gz"],
 )
 
-# Pinned vllm-pqx runtime contract source (v0.3.0, depends on pqx-ext>=0.4.0; matches prismaquant/pqx_runtime.py PIN["commit"]).
+# Pinned vllm-pqx runtime contract source (v0.3.1, depends on pqx-ext>=0.4.1; matches prismaquant/pqx_runtime.py PIN["commit"]).
 http_archive(
     name = "vllm_pqx_src",
     build_file_content = """
@@ -149,7 +149,9 @@ py_library(
     visibility = ["//visibility:public"],
 )
 """,
-    sha256 = "f265ac083125dbaae2141c451ecce417f4b710e24809791ad50a7438601cd7f2",
-    strip_prefix = "vllm-pqx-d9d462cef847609bf3b0ad957e8aa79244ebe29a",
-    urls = ["https://github.com/RobTand/vllm-pqx/archive/d9d462cef847609bf3b0ad957e8aa79244ebe29a.tar.gz"],
+    # PLACEHOLDER: GitHub has no archive of this commit before vllm-pqx PR #26 is merged. Bazel refuses the zeros. After the
+    # merge, set the digest of the archive, and set the commit here, in pqx_runtime.PIN and in docs/ARCHITECTURE.md if it is another one.
+    sha256 = "0000000000000000000000000000000000000000000000000000000000000000",
+    strip_prefix = "vllm-pqx-fbbbdd073ee7f5353df4c720392d535047fa1e13",
+    urls = ["https://github.com/RobTand/vllm-pqx/archive/fbbbdd073ee7f5353df4c720392d535047fa1e13.tar.gz"],
 )

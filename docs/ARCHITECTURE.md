@@ -35991,10 +35991,10 @@ bytes and the first refusal do not depend on that number.
 
 **Stage 2 PQX prices (URTQ step 6).** `assemble_pqx_prices` is the PQX lane. It
 prices each row by measured `b2`. `validate_pqx_assignment` prices resident
-bytes from the pinned clean-room `vllm-pqx` runtime contract (`prismaquant/pqx_runtime.py:1`: `vllm-pqx 0.3.0` depending on `pqx-ext >= 0.4.0`, commit
-`d9d462cef847609bf3b0ad957e8aa79244ebe29a`, contract SHA-256
-`0ecb379ee19f5325d53413efac10307560f5ed9283762cd81b83ab26f8769de0`, package source SHA-256
-`9b1afb75c5ebc5ff9c3a034b07ed4aaf3b8496344fad5ab35581dac44472a418`) for URTQ1,
+bytes from the pinned clean-room `vllm-pqx` runtime contract (`prismaquant/pqx_runtime.py:1`: `vllm-pqx 0.3.1` depending on `pqx-ext >= 0.4.1`, commit
+`fbbbdd073ee7f5353df4c720392d535047fa1e13`, contract SHA-256
+`7bae4c67a6b8c90acc6b129126f4dad70ac337b71c9913b058af6fbf3db639f5`, package source SHA-256
+`3f0b959ba884505a172c6cfb3750b0149bbdbadc24d227a9b3b9bc84312feb0e`) for URTQ1,
 native FP8 E4M3, and BF16 leaves and the URTQ1/native MoE tables, refusing legacy
 EXL3/`mul1` leaves fail-closed under `runtime="vllm-pqx"`. A routed URTQ1 expert
 holds each plane in 256 B slab slots inside one exact slab per MoE layer (0 B
@@ -36243,8 +36243,8 @@ ranks that the topology gives them (`pqx_topology.check_expert_owners`). The pla
 the config values (`architectures`, and `tie_word_embeddings: false` at both config
 levels), the renamed or widened fixed tensors, and the MoE boundary token. The token
 is `moe_tp_fp32_partial` for TP2 and `moe_reference_boundaries` for the others. The
-pinned vllm-pqx 0.3.0 contract does not publish these tokens. The pin sync to 0.3.1
-adds the check against the contract. The export stage reads the block. Tests compare the bytes of each rank with the audited
+pinned vllm-pqx contract publishes these tokens and the group names, and a test compares them with the
+profile. The export stage reads the block. Tests compare the bytes of each rank with the audited
 budget of vllm-pqx 0.3.1.
 
 **Export of a solved PQX arm.** `pact_campaign export-arm` with `lane: "pqx"`

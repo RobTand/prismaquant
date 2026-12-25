@@ -134,6 +134,21 @@ def test_the_architecture_document_names_the_pin():
     assert all(pqx_runtime.PIN[k] in text for k in ("commit", "contract_sha256", "source_sha256"))
 
 
+def test_the_deepseek_v41_release_declaration_matches_the_pinned_runtime():
+    """The runtime publishes the boundary token of each topology, the group leaves and the class. The profile declares the same facts."""
+    import json
+
+    release = json.loads((Path(pqx_runtime.__file__).parent / "model_profiles/specs/deepseek_v41.json").read_text())["release"]
+    table = pqx_runtime.contract().URTQ1_RUNTIME_CONTRACT
+    served = table["models"][release["architecture"]]["topologies"]
+    kinds = dict(tp1="tp1", tp2="tp", ep2="ep", pp2="pp")
+    assert set(release["moe_boundaries"]) == set(kinds) and all(kinds[t] in served[token] for t, token in release["moe_boundaries"].items())
+    assert "tp" not in served["moe_reference_boundaries"]
+    grouped = table["grouped_linear"]
+    assert (grouped["leaves"], grouped["tensor_parallel"], grouped["activation_formats"]) == ("<projection>.g<group>", "whole_groups", ("bf16",))
+    assert "nvme" in table["models"][release["architecture"]]["engram_rows"]
+
+
 def test_native_fp8_prices_match_the_activation_bits_that_the_runtime_publishes():
     """A native leaf carries no activation field, so its price must be the activation that the reader gives an undeclared leaf."""
     from prismaquant.format_registry import get_format
