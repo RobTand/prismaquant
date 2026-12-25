@@ -490,6 +490,28 @@ def test_solve_stage_avoids_escapes_and_records_refused_and_infeasible_arms(tmp_
     assert tight["arms"]["tier-336"]["required_mem_available_bytes"] == [low + whole["bytes_outside_weights"][0]]
 
 
+def test_the_repaired_control_lifts_only_the_escaped_experts(tmp_path):
+    e2, e0 = "layers.1.ffn.experts.2", "layers.0.ffn.experts.0"
+    escaped = {(f"{e2}.w2", MENU[1]), (f"{e2}.w1", MENU[1]), (f"{e2}.w3", MENU[2]), (f"{e0}.w2", MENU[1]), *((f"{e0}.w3", f) for f in MENU[4:])}
+    plan, docs = campaign(tmp_path, "tp2", escaped=escaped)
+    arms = solve(tmp_path, docs, uniform_rungs=[384, 512, 640, 768], uniform_repair_next_rung=True)["arms"]
+    # The strict arms stay refused. A repair changes expert 2 (its next admitted rung is 640, not 512) and expert 0 (512), and no other expert.
+    assert arms["uniform-384"] == dict(status="refused_escaped_cells", experts=[["layers.0.ffn.experts", 0], ["layers.1.ffn.experts", 2]])
+    fixed = arms["uniform-384-repaired"]
+    assert (fixed["status"], fixed["use"], fixed["repaired_expert_count"]) == ("complete", "control", 2)
+    assert fixed["repaired_experts"] == [dict(expert=["layers.0.ffn.experts", 0], rung=512), dict(expert=["layers.1.ffn.experts", 2], rung=640)]
+    assert sorted(fixed["repaired_cells"]) == sorted([[f"{e0}.w2", MENU[1]], [f"{e2}.w1", MENU[1]], [f"{e2}.w2", MENU[1]]])
+    chosen = assignment_of(tmp_path, fixed)
+    want = {u: MENU[2] if u.startswith(e0 + ".") else MENU[3] if u.startswith(e2 + ".") else MENU[1] for u in chosen if ".experts." in u}
+    assert {u: chosen[u] for u in want} == want and not escaped & set(chosen.items())
+    assert fixed["routed_mean_bpw"] == str(Fraction(6 * 384 + 512 + 640, 8 * 256)) and Fraction(fixed["bpp"]) > 0
+    # Without an escape the two arms are equal. Without an admitted higher rung the repaired arm is refused too.
+    same = ("wire_bytes", "resident_by_rank", "loss", "bpp", "tier_counts")
+    assert arms["uniform-640-repaired"]["repaired_expert_count"] == 0 and all(arms["uniform-640"][k] == arms["uniform-640-repaired"][k] for k in same)
+    assert arms["uniform-768"]["status"] == "refused_escaped_cells"
+    assert arms["uniform-768-repaired"] == dict(status="refused_no_higher_rung", experts=[["layers.0.ffn.experts", 0]])
+
+
 def test_an_arm_above_the_cap_is_infeasible(tmp_path):
     plan, docs = campaign(tmp_path, "tp2")
     kv = 8192 * plan["kv"]["bytes_per_context_token"][0] + plan["kv"]["window_bytes_per_sequence"][0]

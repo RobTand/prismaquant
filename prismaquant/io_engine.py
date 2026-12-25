@@ -1211,17 +1211,26 @@ def ordered_io_windows(items, submit, workers):
         pool.shutdown(wait=True, cancel_futures=True)
 
 
-def ordered_process_map(fn, items, workers=None):
-    """``fn`` of each item in input order, on ``workers`` spawned processes: by default one for each CPU of this process.
-
-    The items are consumed while the first ones run. The error of the first failed item in input order is raised, and the
-    items that have not started are cancelled. One worker runs in this process."""
+def _ordered_map(pool, fn, items, workers):
     workers = _digest_verify_workers() if workers is None else workers
     if workers == 1:
         yield from map(fn, items)
         return
-    with ProcessPoolExecutor(workers, mp_context=get_context("spawn")) as pool:
-        yield from pool.map(fn, items)
+    with pool(workers) as executor:
+        yield from executor.map(fn, items)
+
+
+def ordered_thread_map(fn, items, workers=None):
+    """``fn`` of each item in input order, on ``workers`` threads: by default one for each CPU of this process.
+
+    The items are consumed while the first ones run. The error of the first failed item in input order is raised, and the
+    items that have not started are cancelled. One worker runs in the calling thread."""
+    return _ordered_map(ThreadPoolExecutor, fn, items, workers)
+
+
+def ordered_process_map(fn, items, workers=None):
+    """:func:`ordered_thread_map` on spawned processes, for work that holds the interpreter lock. ``fn``, the items and the results are pickled."""
+    return _ordered_map(partial(ProcessPoolExecutor, mp_context=get_context("spawn")), fn, items, workers)
 
 
 def read_stream(entries: Iterable[ReadEntry], *, budget: ReadBudget, ready=None,

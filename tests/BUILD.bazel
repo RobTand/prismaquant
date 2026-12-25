@@ -21786,6 +21786,28 @@ pq_py_library(
     ],
 )
 
+pq_py_test(
+    name = "test_pqx_export",
+    path = "tests/test_pqx_export.py",
+    library = ":test_pqx_export_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_measure",
+        "//:tools/pact_runtime_prices",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/pq_profile_child",
+        "//:tools/tessera_campaign_container",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_graph_shipcard_numerical_lib",
     srcs = [
@@ -41636,6 +41658,26 @@ pq_py_test(
     ],
     shard_count = 4,
     timeout = "long",
+)
+
+pq_py_library(
+    name = "test_pqx_export_lib",
+    srcs = [
+        "test_pqx_export.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/fp8_block_decode",
+        "//:prismaquant/io_engine",
+        "//:prismaquant/pact_campaign",
+        "//:prismaquant/pqx_compile",
+        "//:prismaquant/pqx_export",
+        "//:prismaquant/pqx_spec",
+        "//:prismaquant/urtq_spec",
+        ":pqx_dsv41_fixtures",
+        "@pq_pip//pytest",
+        "@pq_pip//torch",
+    ],
 )
 
 pq_py_test(

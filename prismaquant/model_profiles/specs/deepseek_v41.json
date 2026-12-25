@@ -57,6 +57,7 @@
     "grouped_linears": {"wo_a": "o_groups"},
     "tp_axes": {"wq_b": "column", "wo_b": "row", "w1": "column", "w3": "column", "w2": "row", "lm_head": "column"},
     "fixed_names": {".ffn.gate.bias": ".ffn.gate.e_score_correction_bias"},
+    "table_files": {"layers[.](\\d+)[.]engram[.]embed[.](?:weight|scale)": "engram/L\\1.safetensors"},
     "fixed_split": ["embed.weight", ".attn.attn_sink", ".engram.wkv.weight"],
     "kv_source_layers": "kv_source_layer_ids",
     "kv_record_bytes": [584, 132],

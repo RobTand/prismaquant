@@ -113,6 +113,8 @@ def write_source(root, text, tensors, shards=3):
     (root / "config.json").write_text(json.dumps(dict(model_type="deepseek_v41", architectures=["DeepseekV41ForCausalLM"], dtype="bfloat16", text_config=text, vision_config=dict(hidden_size=16),
                                                       quantization_config=dict(quant_method="fp8", weight_block_size=[32, 32], scale_fmt="ue8m0", expert_dtype="fp4"))))
     (root / "tokenizer.json").write_text("{}")
+    (root / "encoding").mkdir()
+    (root / "encoding/encoding.py").write_text("def encode_messages(messages):\n    return messages\n")
 
 
 def make_plan(root, topology, text, **change):

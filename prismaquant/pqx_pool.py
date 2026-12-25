@@ -407,9 +407,9 @@ class PqxReader:
         """Return the file and tensor SHA-256 digests, or None on a miss."""
         return self._first(key, size, False, sha256=sha256, digests=True)
 
-    def locate_header(self, key, *, size=None, sha256=None):
+    def locate_header(self, key, *, size=None, shape=None, sha256=None):
         """Return the directory, pin and tensor header for the first hit."""
-        found = self._first_with_pool(key, size, False, sha256=sha256)
+        found = self._first_with_pool(key, size, False, shape, sha256=sha256)
         if found:
             where, (pin, _, header, _) = found
             return where, pin, header

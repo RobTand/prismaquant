@@ -184,14 +184,17 @@ DESCRIPTOR_FIELDS = {
     "bf16": frozenset({"quant_format", "stored_tensors"}),
     "fp16": frozenset({"quant_format", "stored_tensors"}),
 }
-PQX_TOKENS = frozenset({"urtq1", "custom_rotation", "bf16_scales", "rtq1", "extended_half_rates", "period16_mask",
+#: Where the routed experts of a model round. An artifact of a model that needs the choice declares one of them (``pqx_topology``).
+MOE_BOUNDARY_TOKENS = frozenset({"moe_reference_boundaries", "moe_tp_fp32_partial"})
+PQX_TOKENS = MOE_BOUNDARY_TOKENS | frozenset({"urtq1", "custom_rotation", "bf16_scales", "rtq1", "extended_half_rates", "period16_mask",
                         "arbitrary_period16_mask", "per_expert_mixed_k", "split_gate_up_k", "native_fp8_fp4",
                         URTQ1_ACTIVATION_TOKEN})
 _LEGACY_SUFFIX = {"mul1": "trellis", "rtq1": "ext.trellis"}
 _PLAIN_FORMATS = ("bf16", "fp16")
 _FLOAT_DTYPES = ("F16", "BF16", "F32")
-#: The two state-space parameters that a gated delta net (GDN) owner such as ``linear_attn`` holds next to its Linears.
-_GDN_AUXILIARY = {"A_log", "dt_bias"}
+#: Plain tensors that an owner holds next to its Linears: the state-space parameters of a gated delta net, and the hyper-connections, the
+#: attention sink and the n-gram gates of DeepSeek-V4.1.
+_AUXILIARY = ({"A_log", "dt_bias"}, {f"hc_{part}_{name}" for part in ("attn", "ffn") for name in ("fn", "base", "scale")}, {"attn_sink"}, {"q_weight", "k_weight"})
 
 
 def is_urtq1_a16_only_leaf(leaf: str) -> bool:
@@ -301,7 +304,7 @@ def derive_pqx_tokens(qcfg, shard_headers, markers):
         elif fmt in _PLAIN_FORMATS:
             _check_urtq("weight" in own and own.keys() <= {"weight", "bias", "e_score_correction_bias"}
                      or len(own) == 1 and own.keys() <= {"bias", "expert_bias", "e_score_correction_bias"}
-                     or own.keys() == _GDN_AUXILIARY,
+                     or own.keys() in _AUXILIARY,
                      f"{leaf} plain tensor set {sorted(own)}")
             _check_urtq(all(h["dtype"] in _FLOAT_DTYPES for h in own.values()), f"{leaf} plain dtype")
         else:
@@ -379,5 +382,6 @@ def validate_pqx_1_0(cfg, qcfg, shard_headers, markers):
     declared = set(raw_tokens)
     _check_urtq(len(declared) == len(raw_tokens), "duplicate must_understand tokens")
     _check_urtq(declared <= PQX_TOKENS, f"unsupported must_understand {sorted(declared - PQX_TOKENS)}")
+    _check_urtq(not MOE_BOUNDARY_TOKENS <= declared, "two MoE boundary tokens")
     _check_urtq(set(required) <= declared, f"must_understand lacks {required}")
     return required

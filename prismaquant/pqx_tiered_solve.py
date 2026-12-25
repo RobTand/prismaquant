@@ -1,7 +1,7 @@
 """PACT over a PQX campaign: exact tiers for the routed experts, then the exact solver for everything else.
 
 Each arm fixes one rung for every routed expert. A tier arm takes the rungs from the DP of ``pact_routed_tiered_dp``: its mean rate is the
-target on each rank. A uniform arm is a control. The arm keeps the full menus of the dense units, so ``solve_pact_v2`` spends the rest of
+target on each rank. A uniform arm is a control, and a repaired one is a separate arm that the spec asks for. The arm keeps the full menus of the dense units, so ``solve_pact_v2`` spends the rest of
 the rank caps on them and reconciles every byte. An arm that selects an escaped cell, or that does not fit, is recorded and has no result.
 Prices come only from a pool that a pinned decision record approves (``pqx_b2_pool``). A topology with a measured memory envelope in the model
 profile takes its reserve and its routed rates from there."""
@@ -23,7 +23,7 @@ from .pqx_topology import check_roster
 from .urtq_names import format_urtq_name, parse_urtq_format_name
 
 SUMMARY_SCHEMA = "prismaquant.pqx_tiered_frontier.v1"
-_FIELDS = {"lane", "plan_inputs", "topology", "b2_pool", "tier_rungs", "min_rung_q256", "target_rungs", "uniform_rungs",
+_FIELDS = {"lane", "plan_inputs", "topology", "b2_pool", "tier_rungs", "min_rung_q256", "target_rungs", "uniform_rungs", "uniform_repair_next_rung",
            "mem_available_bytes", "admission_limit_bytes", "reserve_bytes", "context_tokens", "sequences", "runtime", "workers"}
 
 
@@ -110,6 +110,13 @@ def pin_routed_rungs(schedule, experts, menus, rungs):
     return schedule | dict(blocks=blocks)
 
 
+def repair_uniform(available, column, rungs):
+    """``(rung of each expert, experts without a rung)`` of the repaired control: an expert whose cell escapes at the uniform rung takes its lowest
+    admitted rung above it. Every other expert keeps the uniform rung."""
+    picks = [next((q for q, ok in zip(rungs[column:], row[column:]) if ok), None) for row in available]
+    return picks, [e for e, q in enumerate(picks) if q is None]
+
+
 def solve_tiers(spec, base, output, publish):
     """Price the campaign, solve each arm and write ``tiered_frontier.json``. ``publish(name, document, root=, inputs=)`` writes the files of a
     solved arm. Pool units and arms run on ``workers`` processes, by default one for each CPU. No output byte depends on their number."""
@@ -133,19 +140,30 @@ def solve_tiers(spec, base, output, publish):
     summary = dict(schema=SUMMARY_SCHEMA, inputs={k: v for k, v in spec.items() if k != "workers"}, prices=prices, resident_caps=list(caps), experts=len(experts), common_rung="gate, up and down of an expert",
                    bytes_outside_weights=[n + floor for n in outside], envelope=row and envelope | dict(contexts=[row]),
                    escaped_expert_rungs={str(q): int(n) for q, n in zip(config.tier_rungs, (~available).sum(0))}, arms={})
+    repair, facts, escapes = spec.get("uniform_repair_next_rung", False), {}, schedule.get("row_collapse_escapes", {})
+    require(type(repair) is bool, "uniform_repair_next_rung is true or false")
     for q in uniform:
         column = config.tier_rungs.index(q)
-        if available[:, column].all():
+        escaped = (~available[:, column]).nonzero()[0].tolist()
+        if not escaped:
             arms[f"uniform-{q}"] = (q,) * len(experts)
         else:
-            summary["arms"][f"uniform-{q}"] = dict(status="refused_escaped_cells", experts=[list(experts[e]) for e in (~available[:, column]).nonzero()[0]])
+            summary["arms"][f"uniform-{q}"] = dict(status="refused_escaped_cells", experts=[list(experts[e]) for e in escaped])
+        if repair:
+            picks, stuck = repair_uniform(available, column, config.tier_rungs)
+            if stuck:
+                summary["arms"][f"uniform-{q}-repaired"] = dict(status="refused_no_higher_rung", experts=[list(experts[e]) for e in stuck])
+                continue
+            arms[f"uniform-{q}-repaired"] = picks
+            facts[f"uniform-{q}-repaired"] = dict(repaired_expert_count=len(escaped), repaired_experts=[dict(expert=list(experts[e]), rung=picks[e]) for e in escaped],
+                                                  repaired_cells=[[m, _format(q)] for e in escaped for members, _ in menus[experts[e]] for m in members if _format(q) in escapes.get(m, ())])
 
     def case(item):
         name, rungs = item
         ref = write(output, f"{name}/schedule.json", codec.encoded(pin_routed_rungs(schedule, experts, menus, rungs)))
         mean = Fraction(sum(rungs), len(rungs))
         summary["arms"][name] = dict(use="release" if name.startswith("tier-") and (row is None or mean <= row["max_routed_q256"]) else "control",
-                                     routed_mean_bpw=str(mean / 256), schedule=ref,
+                                     routed_mean_bpw=str(mean / 256), schedule=ref, **facts.get(name, {}),
                                      tier_counts={str(q): n for q, n in sorted(Counter(rungs).items())})
         return name, dict(receipt=None, expected_scope=None, lane="pqx", schedule=pin(output, ref), workload=decode_workload(),
                           caps=WorkloadCaps(None, caps, None, None), objective="workload_ms", goal="optimum")
