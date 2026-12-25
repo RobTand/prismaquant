@@ -73,9 +73,11 @@ import re
 import shutil
 import time
 from collections import Counter, defaultdict
+from concurrent.futures import FIRST_COMPLETED, Future, wait
 from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
@@ -85,6 +87,7 @@ from .digests import DIRECT_ASCII_SPACED_LAX, INSERTION_ASCII_INDENT2_LAX
 from .cost_stage_checkpoint import atomic_write_bytes, unique_temp_suffix
 from safetensors.torch import save_file
 
+from . import io_engine
 from . import io_spans
 from . import name_projection
 from .recipe_names import recipe_owner_name
@@ -111,6 +114,7 @@ from .layer_streaming import _build_source_dtype_map
 from .streamed_identity_cache import indexed_checkpoint_tensors
 from .bound_checkpoint import open_bound_checkpoint
 from .checkpoint_read_scope import bound_checkpoint_for, open_checkpoint_shard
+from .source_prefetch import DEFAULT_HEADROOM_GB, prefetch_files_to_page_cache
 from .staged_whole_file import read_source_metadata_text
 from .layer_config import (
     VALIDATED_FRONTIER_ASSIGNMENT_SCHEMA,
@@ -1114,6 +1118,39 @@ def _bf16_upgrade_audit(
     }
 
 
+def _production_cache_layer_keys(
+    assignment: dict[str, str], prefix: str | None,
+) -> tuple[list[tuple[str, str]], int]:
+    """The cache keys of the quantized entries under ``prefix``, and the count of those entries."""
+    keys: list[tuple[str, str]] = []
+    quantized = 0
+    for qname, fmt in assignment.items():
+        if prefix is not None and not (qname == prefix or qname.startswith(prefix + ".")):
+            continue
+        cache_fmt = str(fmt).upper()
+        if _native_render_codec.canonical_export_format(cache_fmt) == "BF16":
+            continue
+        quantized += 1
+        key = _production_cache_lookup_key(qname, cache_fmt)
+        if key is not None:
+            keys.append(key)
+    return keys, quantized
+
+
+def _production_cache_read_ahead(assignment: dict[str, str], *, prefix: str) -> Future | None:
+    """Start to read a later layer's render files into the page cache.
+
+    The cache's entries and its LRU belong to the export thread. That thread finds the files here, and it alone
+    loads the layer when the layer starts (``_production_cache_prefetch_assignment``). The pool thread only
+    reads files. ``auto`` skips the read when the files do not fit in the free host memory above the headroom.
+    """
+    keys, _ = _production_cache_layer_keys(assignment, prefix)
+    paths, _, _ = _PRODUCTION_WEIGHT_CACHE.assignment_file_paths(dict(keys))
+    return io_engine.ENGINE.submit(partial(
+        prefetch_files_to_page_cache, paths, mode="auto", workers=_PRODUCTION_CACHE_PREFETCH_WORKERS,
+        progress=False)) if paths else None
+
+
 def _production_cache_prefetch_assignment(
     assignment: dict[str, str],
     *,
@@ -1143,18 +1180,7 @@ def _production_cache_prefetch_assignment(
     if cache is None or not hasattr(cache, "prefetch"):
         _refuse("no production weight cache is installed")
         return 0
-    keys: list[tuple[str, str]] = []
-    quantized = 0
-    for qname, fmt in assignment.items():
-        if prefix is not None and not (qname == prefix or qname.startswith(prefix + ".")):
-            continue
-        cache_fmt = str(fmt).upper()
-        if _native_render_codec.canonical_export_format(cache_fmt) == "BF16":
-            continue
-        quantized += 1
-        key = _production_cache_lookup_key(qname, cache_fmt)
-        if key is not None:
-            keys.append(key)
+    keys, quantized = _production_cache_layer_keys(assignment, prefix)
     if not keys:
         # No quantized entries under this prefix is legitimate (an all-BF16
         # layer); quantized entries with no cache keys is a total miss.
@@ -2486,6 +2512,7 @@ def materialize_tensors_streaming(
     collected = out
     t_layers = time.time()
     cache_hits = 0
+    read_ahead: Future | None = None
     for L in range(start, stop):
         out = {}
         hist_before = hist.copy()
@@ -2512,6 +2539,8 @@ def materialize_tensors_streaming(
             continue
 
         if _PRODUCTION_WEIGHT_CACHE is not None:
+            if read_ahead is not None:
+                wait([read_ahead])  # The load below reports a file that the read-ahead could not read.
             layer_recipe_prefix = profile.live_to_recipe_name(layer_qname)
             prefetched = _production_cache_prefetch_assignment(
                 assignment,
@@ -2523,6 +2552,9 @@ def materialize_tensors_streaming(
                     f"prefetch={prefetched}",
                     flush=True,
                 )
+            replays = cache_path is not None and resume and (cache_path / f"layer_{L + 1:03d}.pt").exists()
+            read_ahead = None if L + 1 == stop or replays else _production_cache_read_ahead(
+                assignment, prefix=profile.live_to_recipe_name(f"{layers_prefix}{L + 1}"))
 
         # 3a. Load layer from safetensors (direct to device). When
         # `fp8_scale_inv_map` is non-empty, the loader applies the
@@ -5022,6 +5054,8 @@ def _export(argv, resources):
             source_identity=source_identity,
         )
     finally:
+        if writer is not None:
+            writer.join()  # A shard in flight can still read mapped source pages.
         try:
             require_checkpoint_read_fence(source_fence)
             require_render_files_unchanged(render_fence)
@@ -5199,16 +5233,23 @@ class IncrementalSafetensorsWriter:
 
     The legacy writer receives the entire tensor dict and therefore needs
     enough host RAM for the full compressed checkpoint. Large MoE exports
-    can exceed that before the final write phase. This writer keeps only
-    one output shard resident, writes temporary shard files as soon as
-    they reach the byte budget, then renames them to the final
-    `model-00001-of-000NN.safetensors` layout and writes the index once
-    the final shard count is known.
+    can exceed that before the final write phase. This writer fills one
+    shard at a time on the caller's thread. That thread selects the shard
+    boundary and reserves the temporary name. At most ``writers`` sealed
+    shards are then in flight on the IO engine, and none stays in flight
+    when host memory is short. ``finalize`` waits for every writer, renames
+    the files in reservation order to the final
+    `model-00001-of-000NN.safetensors` layout and writes the index. A failed
+    writer stops the export before the first rename.
     """
 
-    def __init__(self, out_dir: Path, shard_bytes: int):
+    def __init__(self, out_dir: Path, shard_bytes: int, *, writers: int = 2):
         self.out_dir = out_dir
         self.shard_bytes = int(shard_bytes)
+        if writers < 1:
+            raise ValueError("native export needs at least one shard writer")
+        self.writers = writers
+        self.in_flight: dict[Future, int] = {}  # Bytes by writer, in reservation order.
         self.current: dict[str, torch.Tensor] = {}
         self.current_size = 0
         self.total_size = 0
@@ -5273,21 +5314,52 @@ class IncrementalSafetensorsWriter:
                 f"{tmp_path}: native temporary shard appeared during "
                 "export; refusing to overwrite a concurrent/stale writer"
             )
+        self._settle(self.writers - 1)
+        self.tmp_shards.append((tmp_path, list(self.current.keys())))
+        self.in_flight[io_engine.ENGINE.submit(
+            self._write_shard, idx, tmp_path, self.current, self.current_size)] = self.current_size
+        self.current = {}
+        self.current_size = 0
+        # Each shard in flight can also fill the page cache, and the caller fills the next shard now.
+        if _host_mem_available_bytes() < (int(DEFAULT_HEADROOM_GB * 1024**3) + self.shard_bytes
+                                          + sum(self.in_flight.values())):
+            self._settle(0)
+        gc.collect()
+
+    @staticmethod
+    def _write_shard(idx: int, tmp_path: Path, tensors: dict[str, torch.Tensor], size: int) -> None:
         save_file(
             {k: v.contiguous() for k, v in
-             _clone_shared_storage_for_safetensors(self.current).items()},
+             _clone_shared_storage_for_safetensors(tensors).items()},
             str(tmp_path),
             metadata={"format": "pt"},
         )
-        self.tmp_shards.append((tmp_path, list(self.current.keys())))
         print(
             f"[export-stream] wrote temp shard {idx:05d} "
-            f"keys={len(self.current)} bytes={self.current_size}",
+            f"keys={len(tensors)} bytes={size}",
             flush=True,
         )
-        self.current = {}
-        self.current_size = 0
-        gc.collect()
+
+    def _settle(self, most: int) -> None:
+        """Wait until at most ``most`` writers are in flight.
+
+        A failed writer stays in ``in_flight``, so each later call raises again. When several fail, raise the
+        failure of the first shard.
+        """
+        while True:
+            done = [future for future in self.in_flight if future.done()]
+            if any(future.exception() for future in done):
+                self.join()
+                raise next(filter(None, (future.exception() for future in self.in_flight)))
+            for future in done:
+                del self.in_flight[future]
+            if len(self.in_flight) <= most:
+                return
+            wait(self.in_flight, return_when=FIRST_COMPLETED)
+
+    def join(self) -> None:
+        """Wait for every writer. ``finalize`` reports a failure."""
+        wait(self.in_flight)
 
     @staticmethod
     def _is_model_artifact_name(name: str) -> bool:
@@ -5329,6 +5401,7 @@ class IncrementalSafetensorsWriter:
 
     def finalize(self) -> None:
         self._flush_current()
+        self._settle(0)
         if not self.tmp_shards:
             raise RuntimeError("no tensors were written")
 
