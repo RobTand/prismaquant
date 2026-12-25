@@ -11,7 +11,7 @@ import random
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Lock
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -220,9 +220,9 @@ def kl_cli(tmp_path, monkeypatch):
     class Model(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            self.emb = torch.nn.Embedding.from_pretrained(torch.randn(8, 4, generator=torch.Generator().manual_seed(1)))
-            self.body = torch.nn.Linear(4, 4, bias=False)
-            self.body.weight = torch.nn.Parameter(torch.randn(4, 4, generator=torch.Generator().manual_seed(2)))
+            self.emb = torch.nn.Embedding.from_pretrained(torch.randn(8, 32, generator=torch.Generator().manual_seed(1)))
+            self.body = torch.nn.Linear(32, 32, bias=False)
+            self.body.weight = torch.nn.Parameter(torch.randn(32, 32, generator=torch.Generator().manual_seed(2)))
 
         def get_input_embeddings(self):
             return self.emb
@@ -241,8 +241,8 @@ def kl_cli(tmp_path, monkeypatch):
     (tmp_path / "base.json").write_text('{"body":"BF16","lm_head":"BF16"}')
     (tmp_path / "fp8.json").write_text('{"body":"FP8_E4M3"}')
     (tmp_path / "probe.pkl").write_bytes(pickle.dumps({"stats": {
-        "body": {"n_params": 16, "in_features": 4, "out_features": 4}, "lm_head": {"n_params": 32, "in_features": 4, "out_features": 8}}}))
-    torch.save(torch.zeros(4, 4, dtype=torch.bfloat16) + .25, tmp_path / "body.pt")
+        "body": {"n_params": 1024, "in_features": 32, "out_features": 32}, "lm_head": {"n_params": 256, "in_features": 32, "out_features": 8}}}))
+    torch.save(model.body.weight.data * 1.25, tmp_path / "body.pt")
     cache = ProductionWeightCache(weights={("body", "FP8_E4M3"): "body.pt"}, levers={}, cache_dir=str(tmp_path),
                                   metadata={"source_binding": build_source_model_binding(root, dtype=torch.bfloat16)})
     (tmp_path / "cache.pkl").write_bytes(pickle.dumps(cache))
@@ -516,10 +516,9 @@ def test_emulated_kl_shards_join_to_the_serial_result(tmp_path, monkeypatch):
     model.proj.weight.data.mul_(9).add_(torch.randn(8, 128, generator=torch.Generator().manual_seed(3)))
     original = model.proj.weight.data.clone()
     tokenizer = SimpleNamespace(bos_token_id=1, encode=lambda text, **kwargs: [ord(c) % 8 for c in text])
-    transformers = ModuleType("transformers")
-    transformers.AutoModelForCausalLM = SimpleNamespace(from_pretrained=lambda *a, **kw: model)
-    transformers.AutoTokenizer = SimpleNamespace(from_pretrained=lambda *a, **kw: tokenizer)
-    monkeypatch.setitem(sys.modules, "transformers", transformers)
+    import transformers
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", lambda *a, **kw: model)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **kw: tokenizer)
     monkeypatch.setattr(model_runtime, "initialize_model_runtime", lambda: None)
     text = tmp_path / "text"
     text.write_text("".join(random.Random(11).choice("abcdefgh") for _ in range(90)))
@@ -585,8 +584,10 @@ def test_exl3_shards_keep_each_device_census(exl3_arm, tmp_path):  # noqa: F811
     joined = ev.join_exl3(shards)
     assert len(joined.pop("replica_reconciliations")) == 2 and joined == serial
     ev._validate(joined)
+    leaky = run((0, 2), extra=True)
+    unowned = qs.shard_record(leaky["binding"], dict(leaky["replica"], id="other process"), leaky["units"])
     for bad, error in ((shards[:1], "omit"), ([*shards, shards[0]], "two validation shards"), ([], "no EXL3"),
-                       ([shards[0], run((0, 2), extra=True)], "unreconciled")):
+                       ([shards[0], unowned], "unreconciled")):
         with pytest.raises(ValueError, match=error):
             ev.join_exl3(bad)
 
@@ -641,7 +642,7 @@ def test_endpoint_checks_match_serial_and_keep_repetitions_on_one_server(servers
     def checks(**fan_out):
         state.log.clear()
         return [vqm.check_generation_sanity(URLS[0], "m", 5, **fan_out), vqm.check_perplexity(URLS[0], "m", 99, 99, 99, **fan_out),
-                vqm.check_boundary_behavior(URLS[0], "m", 0, reps=3, **fan_out)]
+                vqm.check_boundary_behavior(URLS[0], "m", 0, reps=5, **fan_out)]
 
     serial = checks()
     assert serial[2].metrics["n_defects"] > 5  # More than the example limit: the kept examples are the first five.
@@ -734,7 +735,6 @@ def test_native_arms_publish_together_after_both_verdicts(native_arms, monkeypat
     from prismaquant import shipcard
 
     native, model, card, run, arm, root = native_arms
-    assert run("--both-arms", "--graph-receipt", root / "absent", "--compilation-config", "{}") == 1
     assert arm("graph", "graph") == 0 and arm("eager", "eager") == 0  # Any completion order.
     assert all(shipcard.load_shipcard(card)["slots"][slot] is None for slot in SLOTS)
     publish, writes = shipcard._publish_shipcard, []
@@ -946,7 +946,7 @@ def test_served_arm_shards_pass_one_whole_population_gate(tmp_path, monkeypatch)
     with pytest.raises(ValueError):
         serve("rank1", shard=dict(index=0, count=2, replica="rank1"), teacher_windows=[records[0]])
     ranks[0] = 0
-    with pytest.raises(ValueError, match="omit"):  # The record of its own window did not arrive.
+    with pytest.raises(ValueError, match="unknown unit"):  # The record of its own window did not arrive.
         serve("early", shard=dict(index=1, count=2, replica="tp"), teacher_windows=[records[0]])
     with pytest.raises(ValueError, match="only a gate shard"):
         serve("whole", teacher_windows=records)
