@@ -978,3 +978,25 @@ def test_teacher_window_write_failure_stops_the_window(tmp_path, monkeypatch):
         monkeypatch.setattr(gold, "_open_window", broken)
         with pytest.raises(OSError, match="disk full"):
             gold.score_window(probe(), [1] * 70, tmp_path / f"{limit}.npy", None)
+
+
+def _score_in_child(path):
+    from prismaquant import pact_campaign_gold as gold
+
+    probe = SimpleNamespace(rank=0, hidden=torch.ones(40, 5), score_logits=lambda rows: (rows, {}))
+    gold.score_window(probe, [1] * 40, path, None)
+
+
+def test_a_forked_rank_worker_can_write_a_teacher_window(tmp_path):
+    """The parent used the shared IO pool before the engine forked rank zero. No thread of that pool runs in the child."""
+    from multiprocessing import get_context
+    from prismaquant.io_engine import ENGINE
+
+    assert ENGINE.submit(int, 7).result() == 7
+    child = get_context("fork").Process(target=_score_in_child, args=(tmp_path / "w.npy",))
+    child.start()
+    child.join(60)
+    if stuck := child.is_alive():
+        child.kill()
+        child.join()
+    assert not stuck and child.exitcode == 0 and np.array_equal(np.load(tmp_path / "w.npy"), np.ones((39, 5)))
