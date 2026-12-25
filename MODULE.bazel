@@ -136,7 +136,7 @@ rust_shared_library(
     urls = ["https://github.com/RobTand/tessera/archive/fd7b0af2d198846d243c71414a763b6dd2ebd17e.tar.gz"],
 )
 
-# Pinned vllm-pqx runtime contract source (matches prismaquant/pqx_runtime.py PIN["commit"]).
+# Pinned vllm-pqx runtime contract source (v0.3.0, depends on pqx-ext>=0.4.0; matches prismaquant/pqx_runtime.py PIN["commit"]).
 http_archive(
     name = "vllm_pqx_src",
     build_file_content = """
@@ -149,7 +149,9 @@ py_library(
     visibility = ["//visibility:public"],
 )
 """,
-    sha256 = "0b9539323d72c0172c0663533daf57741f1ed17974b52474168ee1b2d418dc2e",
-    strip_prefix = "vllm-pqx-8c68b85455712e2d0b34c6d7add6a4b3531a1ca3",
-    urls = ["https://github.com/RobTand/vllm-pqx/archive/8c68b85455712e2d0b34c6d7add6a4b3531a1ca3.tar.gz"],
+    # Pending GitHub push of RobTand/vllm-pqx@4efca75bff3166baf4d87bad0a676d10471ee848:
+    # fail closed until replaced with the GitHub codeload archive sha256 on push.
+    sha256 = "0000000000000000000000000000000000000000000000000000000000000000",
+    strip_prefix = "vllm-pqx-4efca75bff3166baf4d87bad0a676d10471ee848",
+    urls = ["https://github.com/RobTand/vllm-pqx/archive/4efca75bff3166baf4d87bad0a676d10471ee848.tar.gz"],
 )

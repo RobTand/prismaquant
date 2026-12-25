@@ -35944,9 +35944,9 @@ for `sm_120` and `sm_121a` only.
 
 **Stage 2 PQX prices (URTQ step 6).** `assemble_pqx_prices` is the PQX lane. It
 prices each row by measured `b2`. `validate_pqx_assignment` prices resident
-bytes from the pinned clean-room `vllm-pqx` runtime contract (`prismaquant/pqx_runtime.py:1`: commit
-`8c68b85455712e2d0b34c6d7add6a4b3531a1ca3`, contract SHA-256
-`cdaab668af9f4b3af924505fec2ba3072ea16a9a28ca26af27ce91e3539bbb57`) for URTQ1,
+bytes from the pinned clean-room `vllm-pqx` runtime contract (`prismaquant/pqx_runtime.py:1`: `vllm-pqx 0.3.0` depending on `pqx-ext >= 0.4.0`, commit
+`4efca75bff3166baf4d87bad0a676d10471ee848`, contract SHA-256
+`0ecb379ee19f5325d53413efac10307560f5ed9283762cd81b83ab26f8769de0`) for URTQ1,
 native FP8 E4M3, and BF16 leaves and the URTQ1/native MoE tables, refusing legacy
 EXL3/`mul1` leaves fail-closed under `runtime="vllm-pqx"`. A routed URTQ1 expert
 holds each plane in 256 B slab slots inside one exact slab per MoE layer (0 B
@@ -35959,6 +35959,20 @@ group one E-tuple block in its declared order
 (`prismaquant/pact_campaign_mixed.py:1`). Only a codec set that the runtime
 admits as a stacked launch enters the block, and its `psi_ms` binds the site,
 workload, silicon and image of its timing.
+
+**Discrete-GPU zero-copy UVA pinned-RAM PLE (`vllm-pqx 0.3.0`).** On verified
+discrete GPUs (`is_uma is False`), `vllm-pqx 0.3.0` binds Qwen4 PLE tables in
+pinned host RAM via frozen 64-bit UVA (`PinnedRamRowSource`, `pinned_host` tier:
+`0 B` PLE table VRAM, CUDA/HIP graph capturable and `torch.compile(fullgraph=True)`-clean
+via `torch.ops.vllm.pqx_ple_decode` with stride/contiguity/non-neg/binding-identity
+verification and exception-safe stream-sync + `_host_emptyCache()` teardown).
+Placement admission prices the host allocation against `CachingHostAllocator`'s
+power-of-2 pinned slabs (`_pinned_alloc_bytes`: e.g. `16 GiB` for K4, `32 GiB`
+for K8) and falls back to eager async double-buffered `fd_pread` / `rdma`
+streaming (`use_pinned_host_cache=False`, `pinned_host_cache_bytes=0`) when host
+RAM cannot hold the full slab. Unified-memory and unknown topologies
+(`is_uma is not False`, e.g. GB10 / Strix Halo) refuse host-RAM spill tiers
+because device and host share one physical memory pool.
 
 **Stage 3 `pqx-1.0` emission (URTQ step 7).** `compile_pqx_release`
 (`prismaquant/pqx_compile.py:1252`) writes a `pqx-1.0` release from `pqx_leaf`
