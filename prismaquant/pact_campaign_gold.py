@@ -1043,6 +1043,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         coverage, platforms = run_workload(phases, protocol["gate_phases"], ids, dispatch_scope,
                                            dispatched, labels, launches, forward, plan=plan, head=head_name)
         workload_dispatches = sum(len(ops) for phase in coverage.values() for ops in phase["ranks"])
+
     def teacher_state():
         identity = dict(model=model, model_dtype=model_dtype)
         if scope is None:  # The students check these against their Stage 2 scope.
