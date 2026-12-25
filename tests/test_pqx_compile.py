@@ -239,7 +239,7 @@ def test_the_compiler_reads_only_the_selected_owner_format_and_pinned_file(tmp_p
 
 
 def test_urtq1_descriptor_type_and_duplicate_token_strictness_blocks_publication(tmp_path):
-    """R1 P0-1: match vllm-pqx strict type/presence rules for block_size, logical_shape, tile_words, must_understand."""
+    """R1 P0-1 & P1 #4: match vllm-pqx strict type/presence rules for block_size, logical_shape, tile_words, compute_hint, must_understand."""
     base = urtq(2)
     bad_descriptors = {
         "bool_block_size": dict(base.descriptor, rotation=dict(base.descriptor["rotation"], block_size=False)),
@@ -249,6 +249,9 @@ def test_urtq1_descriptor_type_and_duplicate_token_strictness_blocks_publication
         "float_tile_words": dict(base.descriptor, tile_words=32.0),
         "bool_tile_words": dict(base.descriptor, tile_words=True),
         "null_tile_words": dict(base.descriptor, tile_words=None),
+        "null_compute_hint": dict(base.descriptor, compute_hint=None),
+        "list_compute_hint": dict(base.descriptor, compute_hint=[]),
+        "str_compute_hint": dict(base.descriptor, compute_hint="fp16"),
     }
     for name, desc in bad_descriptors.items():
         out = tmp_path / f"pub_{name}"
@@ -256,6 +259,21 @@ def test_urtq1_descriptor_type_and_duplicate_token_strictness_blocks_publication
         with pytest.raises(ValueError, match="invalid URTQ1"):
             compile_pqx_release(out, {Q: bad_leaf}, config=CONFIG, private=PRIVATE, sidecar_compression="gzip")
         assert not out.exists() and not [p for p in tmp_path.iterdir() if p.name.startswith(f".pub_{name}")]
+
+    # Valid dict compute_hint publishes cleanly.
+    ok_dir = tmp_path / "ok_hint"
+    ok_dir.mkdir()
+    _, ok_cfg, ok_sidecar, ok_shards, ok_markers, _ = release(
+        ok_dir, {Q: replace(base, descriptor=dict(base.descriptor, compute_hint={"prefill_activation": "int8"}))}
+    )
+    assert validate_pqx_1_0(ok_cfg, ok_sidecar, ok_shards, ok_markers) == ["custom_rotation", "urtq1"]
+
+    # Non-dict top-level compute_hint in sidecar/summary fails closed.
+    bad_top_cfg = copy.deepcopy(ok_cfg)
+    bad_top_cfg["quantization_config"]["compute_hint"] = None
+    bad_top_sidecar = {**ok_sidecar, "compute_hint": None}
+    with pytest.raises(ValueError, match="compute_hint"):
+        validate_pqx_1_0(bad_top_cfg, bad_top_sidecar, ok_shards, ok_markers)
 
     # Duplicate must_understand tokens must fail closed in validate_pqx_1_0.
     good = tmp_path / "good"
@@ -267,3 +285,51 @@ def test_urtq1_descriptor_type_and_duplicate_token_strictness_blocks_publication
     bad_sidecar = {**sidecar, "must_understand": dup_tokens}
     with pytest.raises(ValueError, match="duplicate must_understand"):
         validate_pqx_1_0(bad_cfg, bad_sidecar, shards, markers)
+
+
+def test_expert_leaf_name_grammar_matches_reader_for_bare_projections_and_root_experts(tmp_path):
+    """P1 #3: refuse bare gate/up/down expert leaf names and derive mixed-rate tokens on root-level experts.<n>.<proj>."""
+    bf16_leaf = pinned_leaf(dict(quant_format="bf16"), {"weight": torch.ones(16, 32, dtype=torch.bfloat16)}, 512)
+    for bad_name, leaf in (
+        ("model.layers.0.mlp.experts.0.gate", urtq(4)),
+        ("model.layers.0.mlp.experts.0.up", urtq(4)),
+        ("model.layers.0.mlp.experts.0.down", bf16_leaf),
+        ("experts.0.gate", urtq(4)),
+    ):
+        out = tmp_path / bad_name.replace(".", "_")
+        with pytest.raises(ValueError, match="unrecognized MoE projection"):
+            compile_pqx_release(out, {bad_name: leaf}, config=CONFIG, private=PRIVATE, sidecar_compression="gzip")
+        assert not out.exists()
+
+    # Root-level experts.0.gate_proj + experts.1.gate_proj with mixed rates must derive per_expert_mixed_k.
+    mixed_dir = tmp_path / "root_mixed"
+    mixed_dir.mkdir()
+    _, cfg, sidecar, shards, markers, _ = release(
+        mixed_dir,
+        {
+            "experts.0.gate_proj": urtq(4),
+            "experts.0.up_proj": urtq(4),
+            "experts.1.gate_proj": urtq(3),
+            "experts.1.up_proj": urtq(3),
+        },
+    )
+    assert "per_expert_mixed_k" in cfg["quantization_config"]["must_understand"]
+    assert "split_gate_up_k" not in cfg["quantization_config"]["must_understand"]
+    assert validate_pqx_1_0(cfg, sidecar, shards, markers) == cfg["quantization_config"]["must_understand"]
+
+    # Stripping per_expert_mixed_k from the root-level expert release must fail closed.
+    stripped = [t for t in cfg["quantization_config"]["must_understand"] if t != "per_expert_mixed_k"]
+    bad_cfg = copy.deepcopy(cfg)
+    bad_cfg["quantization_config"]["must_understand"] = stripped
+    with pytest.raises(ValueError, match="must_understand lacks"):
+        validate_pqx_1_0(bad_cfg, {**sidecar, "must_understand": stripped}, shards, markers)
+
+    # Root-level split gate/up rate must derive split_gate_up_k.
+    split_dir = tmp_path / "root_split"
+    split_dir.mkdir()
+    _, scfg, ssidecar, sshards, smarkers, _ = release(
+        split_dir,
+        {"experts.0.gate_proj": urtq(4), "experts.0.up_proj": urtq(3)},
+    )
+    assert "split_gate_up_k" in scfg["quantization_config"]["must_understand"]
+    assert validate_pqx_1_0(scfg, ssidecar, sshards, smarkers) == scfg["quantization_config"]["must_understand"]

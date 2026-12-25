@@ -302,6 +302,8 @@ def test_malformed_urtq1_descriptors_rejected_by_both_producer_and_pinned_reader
         "float_block_size": lambda c, s: _leaf_desc(s)["rotation"].__setitem__("block_size", 0.0),
         "null_logical_shape": lambda c, s: s.setdefault("leaf_overrides", {}).setdefault(Q, {}).__setitem__("logical_shape", None),
         "float_tile_words": lambda c, s: _leaf_desc(s).__setitem__("tile_words", 32.0),
+        "null_compute_hint": lambda c, s: _leaf_desc(s).__setitem__("compute_hint", None),
+        "list_compute_hint": lambda c, s: _leaf_desc(s).__setitem__("compute_hint", []),
         "duplicate_tokens": lambda c, s: (
             c["quantization_config"].__setitem__("must_understand", ["urtq1", "custom_rotation", "urtq1"]),
             s.__setitem__("must_understand", ["urtq1", "custom_rotation", "urtq1"]),
@@ -322,6 +324,71 @@ def test_malformed_urtq1_descriptors_rejected_by_both_producer_and_pinned_reader
             validate_pqx_1_0(bad_cfg, bad_sidecar, shards, markers)
         with pytest.raises(ValueError):
             load_and_validate_checkpoint(case_dir)
+
+
+def test_expert_name_grammar_parity_between_producer_and_pinned_reader(tmp_path):
+    """P1 #3: producer and pinned reader agree on rejecting bare gate/up/down and deriving tokens on root experts."""
+    import copy
+    from prismaquant.pqx_compile import read_checkpoint_headers
+    from prismaquant.urtq_spec import validate_pqx_1_0
+
+    # 1. Root-level mixed-rate experts.<n>.gate_proj derives per_expert_mixed_k and loads cleanly in vllm-pqx.
+    root_dir = _publish(
+        tmp_path / "root_mixed",
+        {
+            "experts.0.gate_proj": urtq(4),
+            "experts.0.up_proj": urtq(4),
+            "experts.1.gate_proj": urtq(3),
+            "experts.1.up_proj": urtq(3),
+        },
+    )
+    cfg = json.loads((root_dir / "config.json").read_text())
+    sidecar = read_pqx_sidecar(root_dir)
+    shards, markers, _, _ = read_checkpoint_headers(root_dir)
+    assert "per_expert_mixed_k" in cfg["quantization_config"]["must_understand"]
+    assert validate_pqx_1_0(cfg, sidecar, shards, markers) == cfg["quantization_config"]["must_understand"]
+    _load(root_dir)
+
+    # Removing per_expert_mixed_k is refused by both producer and pinned reader.
+    stripped = [t for t in cfg["quantization_config"]["must_understand"] if t != "per_expert_mixed_k"]
+    bad_dir = tmp_path / "root_missing_token"
+    bad_dir.mkdir()
+    (bad_dir / "model.safetensors").symlink_to(root_dir / "model.safetensors")
+    bad_cfg = copy.deepcopy(cfg)
+    bad_cfg["quantization_config"]["must_understand"] = stripped
+    bad_sidecar = {**sidecar, "must_understand": stripped}
+    (bad_dir / "config.json").write_text(json.dumps(bad_cfg))
+    (bad_dir / "quantization_config.json.zst").write_bytes(
+        zstandard.ZstdCompressor().compress(json.dumps(bad_sidecar, separators=(",", ":")).encode())
+    )
+    with pytest.raises(ValueError, match="must_understand"):
+        validate_pqx_1_0(bad_cfg, bad_sidecar, shards, markers)
+    with pytest.raises(ValueError, match="per_expert_mixed_k"):
+        load_and_validate_checkpoint(bad_dir)
+
+    # 2. Bare projection leaf name model.layers.0.mlp.experts.0.gate is refused by both producer and reader.
+    with pytest.raises(ValueError, match="unrecognized MoE projection"):
+        _publish(tmp_path / "bare_gate", {"model.layers.0.mlp.experts.0.gate": urtq(4)})
+    bare_dir = tmp_path / "bare_gate_wire"
+    bare_dir.mkdir()
+    from safetensors.torch import save_file
+    leaf = urtq(4)
+    save_file({f"model.layers.0.mlp.experts.0.gate.{k}": v for k, v in leaf.tensors.items()},
+              str(bare_dir / "model.safetensors"))
+    bare_cfg = dict(CONFIG, quantization_config=dict(
+        quant_method="pqx", format_version="1.0", compat_profile="pqx-1.0", codebook="urtq1_cubic",
+        must_understand=["custom_rotation", "urtq1"], bits=4.0,
+    ))
+    bare_sidecar = dict(bare_cfg["quantization_config"], leaf_defaults=leaf.descriptor, leaf_overrides={})
+    (bare_dir / "config.json").write_text(json.dumps(bare_cfg))
+    (bare_dir / "quantization_config.json.zst").write_bytes(
+        zstandard.ZstdCompressor().compress(json.dumps(bare_sidecar, separators=(",", ":")).encode())
+    )
+    b_shards, b_markers, _, _ = read_checkpoint_headers(bare_dir)
+    with pytest.raises(ValueError, match="unrecognized MoE projection"):
+        validate_pqx_1_0(bare_cfg, bare_sidecar, b_shards, b_markers)
+    with pytest.raises(ValueError, match="unknown expert projection"):
+        load_and_validate_checkpoint(bare_dir)
 
 
 def test_pqx_promotion_uses_exact_runtime_bias_dtype_bytes_on_64x32_k4_fp32_fixture(tmp_path):

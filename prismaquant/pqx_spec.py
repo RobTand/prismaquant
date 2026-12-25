@@ -67,7 +67,9 @@ _SIDECAR = "ngram_embedding.safetensors"
 _RING_SIDECAR = re.compile(r"ngram_embedding(?:-[A-Za-z0-9_.-]+)?\.safetensors")
 _MOE_PROJ_ALIAS = {"gate": "gate", "gate_proj": "gate", "w1": "gate", "up": "up", "up_proj": "up", "w3": "up",
                    "down": "down", "down_proj": "down", "w2": "down"}
-_ANY_EXPERT_LEAF_RE = re.compile(r"(.+\.experts)\.(\d+)\.(.+)")
+_MOE_LEAF_PROJ_ALIAS = {"gate_proj": "gate", "w1": "gate", "up_proj": "up", "w3": "up",
+                        "down_proj": "down", "w2": "down"}
+_ANY_EXPERT_LEAF_RE = re.compile(r"((?:.*\.)?experts)\.([0-9]+)\.(.*)")
 _ROUTED_NAME_RE = re.compile(r"(?:^|\.)\d+\.(?:gate|up|down|w1|w2|w3)(?:_proj)?$")
 
 def is_ring_sidecar(name) -> bool:
@@ -468,14 +470,16 @@ def resolve_moe_expert_role(leaf: str, spec: Mapping | None = None):
             if role is None and {"layer", "expert", "projection"} <= spec.keys():
                 role = spec["layer"], spec["expert"], spec["projection"]
             _wire_ok(role is not None or match is not None, f"{leaf} routed leaf missing moe_role")
-    if role is None:
+    from_leaf = role is None
+    if from_leaf:
         if match is None:
             return None
         role = match.groups()
     _wire_ok(isinstance(role, (tuple, list)) and len(role) == 3, f"{leaf} moe_role")
     layer, expert, proj_raw = role
     _wire_ok(type(layer) is str and layer, f"{leaf} moe_role")
-    proj = _MOE_PROJ_ALIAS.get(proj_raw) if type(proj_raw) is str else None
+    aliases = _MOE_LEAF_PROJ_ALIAS if from_leaf else _MOE_PROJ_ALIAS
+    proj = aliases.get(proj_raw) if type(proj_raw) is str else None
     _wire_ok(proj is not None, f"{leaf} unrecognized MoE projection {proj_raw!r}")
     return layer, _canonical_expert_id(expert), proj
 

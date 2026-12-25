@@ -220,10 +220,14 @@ def derive_pqx_tokens(qcfg, shard_headers, markers):
     else:
         storage = expand_leaf_storage(qcfg.get("leaf_defaults", {}), qcfg.get("leaf_overrides", {}), sorted(owners))
     _check_urtq(storage.keys() == owners.keys(), f"owners without descriptors {sorted(owners.keys() ^ storage.keys())[:3]}")
+    if "compute_hint" in qcfg:
+        _check_urtq(isinstance(qcfg["compute_hint"], dict), "compute_hint")
     required, codecs, experts, suffixes = set(), set(), {}, {}
     for leaf, meta in storage.items():
         own, fmt = owners[leaf], meta.get("quant_format")
         _check_urtq(fmt in DESCRIPTOR_FIELDS and meta.keys() <= DESCRIPTOR_FIELDS[fmt], f"{leaf} descriptor {sorted(meta)}")
+        if "compute_hint" in meta:
+            _check_urtq(isinstance(meta["compute_hint"], dict), f"{leaf} compute_hint")
         rate = None
         if fmt == QUANT_FORMAT:
             rate, rot = meta.get("bits_per_weight"), meta.get("rotation")
@@ -314,7 +318,8 @@ def derive_pqx_tokens(qcfg, shard_headers, markers):
                     required.add("bf16_scales")
             required.add("native_fp8_fp4")
         codecs.add(fmt)
-        if rate is not None and (role := resolve_moe_expert_role(leaf)) is not None:
+        role = resolve_moe_expert_role(leaf)
+        if rate is not None and role is not None:
             experts[leaf] = role, rate
     if experts:
         tokens, _, mixed = moe_cohort_tokens({role: rate for role, rate in experts.values()}, True)

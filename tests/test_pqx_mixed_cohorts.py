@@ -46,19 +46,25 @@ def test_role_names_and_declarations(short, long, role):
     mlp = "model.layers.0.mlp.experts"
     assert ex.resolve_moe_expert_role(f"{mlp}.1.{long}") == (mlp, 1, role)
     assert ex.resolve_moe_expert_role(f"{STACK}.1.{short}") == (STACK, 1, role)
+    assert ex.resolve_moe_expert_role(f"experts.1.{long}") == ("experts", 1, role)
+    assert ex.resolve_moe_expert_role(f"experts.1.{short}") == ("experts", 1, role)
     spec = MappingProxyType(dict(structure="routed_moe", layer=STACK, expert="1", projection=long))
     assert ex.resolve_moe_expert_role("custom", spec) == (STACK, 1, role)
     assert ex.resolve_moe_expert_role("custom", dict(spec, moe_role=["other", 0, short])) == ("other", 0, role)
+    assert ex.resolve_moe_expert_role("custom", dict(spec, moe_role=["other", 0, role])) == ("other", 0, role)
     assert ex.resolve_moe_expert_role("model.layers.0.mlp.shared_expert.gate_proj", {"structure": "dense"}) is None
 
 
 def test_invalid_roles_and_alias_collisions():
-    for name in ("fc1", "w1_proj", "sub.w1"):
-        leaf = f"{STACK}.0.{name}"
-        with pytest.raises(ValueError, match="unrecognized MoE projection"):
-            ex.resolve_moe_expert_role(leaf)
-        with pytest.raises(ValueError, match="cannot be dense"):
-            ex.resolve_moe_expert_role(leaf, {"structure": "dense"})
+    for name in ("fc1", "w1_proj", "sub.w1", "gate", "up", "down"):
+        for prefix in (STACK, "experts"):
+            leaf = f"{prefix}.0.{name}"
+            with pytest.raises(ValueError, match="unrecognized MoE projection"):
+                ex.resolve_moe_expert_role(leaf)
+            with pytest.raises(ValueError, match="cannot be dense"):
+                ex.resolve_moe_expert_role(leaf, {"structure": "dense"})
+    with pytest.raises(ValueError, match="cannot be dense"):
+        ex.resolve_moe_expert_role("experts.0.gate_proj", {"structure": "dense"})
     with pytest.raises(ValueError, match="missing moe_role"):
         ex.resolve_moe_expert_role("custom", {"structure": "routed_moe"})
     with pytest.raises(ValueError, match="expert id"):

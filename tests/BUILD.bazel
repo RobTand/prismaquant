@@ -44356,6 +44356,7 @@ pq_py_library(
         "//:prismaquant/urtq_spec",
         ":pqx_release_fixtures",
         "@pq_pip//pytest",
+        "@pq_pip//safetensors",
         "@pq_pip//torch",
         "@pq_pip//zstandard",
     ],
