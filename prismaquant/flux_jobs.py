@@ -7,12 +7,14 @@ versioned binding. Native publication and pilot authority remain unqualified.
 
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import InitVar, asdict, dataclass, replace
 import json
 import math
 import os
 from pathlib import Path
 import re
+import select
 import socket
 import subprocess
 import tempfile
@@ -33,6 +35,9 @@ _THREADS = ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'TORCH
 _PROPERTIES = frozenset(('x86_64', 'aarch64', 'gb10', 'unified-memory'))
 _HOSTS = {'dl380g10': ('/home/rob/tl-gates/flux-validation', 'xfs'),
           'sparky': ('/tmp/flux-vanilla', 'ext4'), 'sparklina': ('/tmp/flux-vanilla', 'ext4')}
+# These hosts run only jobs that name them. Another such host states its scratch in FluxResources, so its saved
+# launch is complete. _HOSTS stays fixed: each saved payload holds that table.
+_NAMED_HOSTS = {'celestia': ('/tmp', 'tmpfs')}
 _F58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
 Status = Literal['succeeded', 'failed', 'canceled', 'dependency-failed', 'running', 'unknown']
 _FAILURES = frozenset(('failed', 'canceled', 'dependency-failed'))
@@ -46,9 +51,18 @@ class FluxResources:
     walltime_s: int
     placement: str = 'portable'
     nodes: InitVar[int] = 1
+    scratch: InitVar[tuple[str, str] | None] = None
 
-    def __post_init__(self, nodes):
+    def __post_init__(self, nodes, scratch):
         object.__setattr__(self, 'nodes', nodes)
+        host = self.placement.removeprefix('host:') if self.placement.startswith('host:') else None
+        if scratch is not None:
+            scratch = tuple(scratch)
+            if (host is None or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]*', host) or host in _HOSTS or host in _NAMED_HOSTS
+                    or nodes != 1 or len(scratch) != 2 or not _canonical_root(scratch[0])
+                    or not re.fullmatch('[a-z0-9]+', scratch[1])):
+                raise ValueError('scratch belongs to one new named host: a canonical root and its filesystem')
+        object.__setattr__(self, 'scratch', scratch)
         for name, low in (('cores', 1), ('memory_gib', 1),
                           ('gpus', 0), ('walltime_s', 1), ('nodes', 1)):
             value = getattr(self, name)
@@ -61,12 +75,14 @@ class FluxResources:
                     or not set(hosts) <= _HOSTS.keys()):
                 raise ValueError('multiple nodes require a distinct known host per node')
             object.__setattr__(self, 'placement', 'host:' + names)
-        elif self.placement not in {'portable', *_PROPERTIES, 'host:celestia', *(f'host:{h}' for h in _HOSTS)}:
+        elif scratch is None and self.placement not in {
+                'portable', *_PROPERTIES, *(f'host:{h}' for h in (*_NAMED_HOSTS, *_HOSTS))}:
             raise ValueError('unsupported placement; host placement requires caller data/runtime justification')
 
     def launch_fields(self):
         # Keep the original one-node wire format, including callers that use asdict.
-        return asdict(self) | ({'nodes': self.nodes} if self.nodes > 1 else {})
+        return (asdict(self) | ({'nodes': self.nodes} if self.nodes > 1 else {})
+                | ({'scratch': list(self.scratch)} if self.scratch else {}))
 
 
 @dataclass(frozen=True)
@@ -531,10 +547,11 @@ def _native_arguments(argv, source, resources, record_dir, dependencies, environ
             raise ValueError('multi-host jobs require the current Flux profile')
         payload = _payload(f"roots = {_HOSTS!r}\nout = out / host\nout.mkdir()\n"
                            "os.environ['PACT_CONTAINER_RECORD_DIR'] = str(out)")
-    if resources.placement == 'host:celestia':
-        payload = _payload("roots = {'celestia': ('/tmp', 'tmpfs')}")
+    host = placement.removeprefix('host:')
+    if scratch := resources.scratch or _NAMED_HOSTS.get(host):
+        payload = _payload(f"roots = {({host: scratch})!r}")
         if resources.gpus:
-            command = ['/usr/bin/flock', '--no-fork', '/tmp/celestia_gpu.lock', *command]
+            command = ['/usr/bin/flock', '--no-fork', f'/tmp/{host}_gpu.lock', *command]
     args.extend(['/usr/bin/python3', '-s', '-c', payload, source['commit'], str(resources.memory_gib), *command])
     return args
 
@@ -855,6 +872,79 @@ def _query(submission, name, args, errors, *, required=True, timeout=30, preserv
         errors.append(f'{name}: query exit {result.returncode}')
         return None
     return result
+
+
+def ordered_map(fn, items, *, workers=8):
+    """Apply ``fn`` on at most ``workers`` threads. Yield the results, or raise the first error, in input order."""
+    items = list(items)
+    if min(workers, len(items)) <= 1:
+        yield from map(fn, items)
+        return
+    from .io_engine import ordered_io_windows
+    windows = ordered_io_windows(items, lambda pool, item: pool.submit(fn, item).result, min(workers, len(items)))
+    with closing(windows):
+        yield from (value for _, value in windows)
+
+
+_LIVE_STATES = frozenset(('DEPEND', 'PRIORITY', 'SCHED', 'RUN', 'CLEANUP'))
+
+
+def live_jobs(submissions):
+    """The saved jobs that one bulk read per Flux instance shows as not finished.
+
+    An absent job is not evidence of anything: collect_job must read it. A job with a staged input or a retained
+    failure is also absent, because only collect_job checks those.
+    """
+    instances, live = {}, set()
+    for submission in submissions:
+        try:
+            launch = _saved_launch(submission)
+            if launch.get('staged_input') is None and _previous_failure(submission) is None:
+                key = launch['profile']['uri'], launch['profile']['broker_starttime']
+                instances.setdefault(key, {})[job_id_number(submission.job_id)] = submission
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            continue
+    for (uri, start), jobs in instances.items():
+        try:
+            rows = _checked(['jobs', '--no-header', '--format={id.dec} {state}', *map(str, jobs)], uri=uri).split()
+            # Check the instance after the read. A replaced instance can reuse these IDs.
+            if _checked(['getattr', 'broker.starttime'], uri=uri).strip() != start:
+                continue
+            states = dict(zip(map(int, rows[::2]), rows[1::2], strict=True))
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            continue
+        live.update(jobs[number] for number, state in states.items() if number in jobs and state in _LIVE_STATES)
+    return live
+
+
+def wait_any(submissions, timeout, *, watchers=32):
+    """Wait at most ``timeout`` seconds for a ``clean`` event. True means that one job ended, and nothing more.
+
+    The event is a hint. The caller must collect again, also after False: a watcher can fail, and jobs beyond
+    ``watchers`` are not watched. Flux replays a past event, so a job that ended before this call wakes it at once.
+    """
+    environment = _client_environment()
+    cli = environment['PATH'].split(':', 1)[0] + '/flux'
+    read, write = os.pipe()
+    processes = []
+    try:
+        try:
+            for submission in list(submissions)[:watchers]:
+                uri = _saved_launch(submission)['profile']['uri']
+                # The CLI prints only the matched event. Its own limit ends a watcher that lost this process.
+                processes.append(subprocess.Popen(
+                    [cli, 'job', 'wait-event', f'--timeout={timeout + 5}s', submission.job_id, 'clean'],
+                    stdin=subprocess.DEVNULL, stdout=write, stderr=subprocess.DEVNULL, env={**environment, 'FLUX_URI': uri}))
+        finally:
+            os.close(write)
+        ready, _, _ = select.select([read], [], [], timeout)
+        return bool(ready and os.read(read, 1))
+    finally:
+        os.close(read)
+        for process in processes:
+            process.terminate()
+        for process in processes:
+            process.wait()
 
 
 def _execution_errors(result, errors):

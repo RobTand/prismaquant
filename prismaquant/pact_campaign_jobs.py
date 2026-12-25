@@ -1,5 +1,7 @@
 """Write measurement job inputs without opening a CUDA device or starting vLLM."""
 from collections import Counter, defaultdict
+from contextlib import closing, contextmanager
+from functools import partial
 from itertools import groupby, pairwise, permutations, product
 from math import ceil, inf, isfinite
 from os.path import commonpath
@@ -12,10 +14,10 @@ from .campaign_container_spec import canonical_absolute, require_unwritable_rust
 from .wire_producer_contract import wire_producer_images
 from .pact_embedding import is_raw_embedding_format
 from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
-from .io_engine import DigestVerifyPool
+from .io_engine import DigestVerifyPool, _digest_verify_workers, ordered_io_windows
 from .rust_engines import fleet_root
 from .pact_campaign_plan import (
-    WINDOW_POLICY_KEYS, assignment_menus, candidate_format, output_head_tensor, refinement_blocks, refinement_domain,
+    WINDOW_POLICY_KEYS, assignment_menus, candidate_format, output_head_tensor, producer_blocks, refinement_blocks, refinement_domain,
     require_wire_damping, require_wire_window_source, structural_edge_id, wire_damping_policy, wire_scale_policy,
     wire_unit_shapes, wire_window_policy,
 )
@@ -23,7 +25,8 @@ from .pact_campaign_io import INTERNAL_PIN_KEYS, SPARK_HOST_FILE, SPARK_PLACEMEN
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
 from .pact_campaign_io import expected_wire_producer, require_wire_producer_receipt, routed_hessian_policy, sensitivity_shards_digest, stage1_sequence_batch
 from .pact_campaign_io import Stage2TokenWindows, stage2_split, owns_lookup, route_capture_input_dirs
-from .pact_shard_planner import HostEnvelope, LayerCostProfile, ShardPlan, plan_shards
+from .pact_campaign_io import HOST_ROLE, campaign_experts, host_eligibility_file, host_needs, pinned_bytes
+from .pact_shard_planner import BUILTIN_FLEET, HostEnvelope, LayerCostProfile, ShardPlan, plan_shards
 from .pact_planning_contracts import (
     NumericClass, completion_logit_mask, expected_numeric_class, stage1_decode_always_a16, stage1_token_scope,
 )
@@ -537,18 +540,82 @@ def plan_stage1_bundles(shards, plan, layers, hosts, *, head=None, **memory):
                            for i, s in enumerate(schedule.shards))
 
 
-def _planned_bundles(spec, base, shards, plan):
+def _planned_bundles(spec, base, shards, plan, fleet):
     profile = read_pin(base, spec["stage1_planning"])
     require(profile.pop("plan_inputs_sha256", None) == spec["plan_inputs"]["sha256"],
             "Stage 1 profiles belong to a different plan")
     layers = [LayerCostProfile(**item) for item in profile.pop("layers")]
     hosts = [HostEnvelope(**item) for item in profile.pop("hosts")]
-    require(all(h.name in SPARK_PLACEMENT["allowed_hosts"] for h in hosts), "ineligible Stage 1 host")
+    needs = {} if fleet is BUILTIN_FLEET else host_needs(plan, "probe")
+    admitted = {h.host: h for h in fleet.admitted("probe", **needs)}
+    require(all(h.name in admitted for h in hosts), "ineligible Stage 1 host")
+    # A new host cannot claim more memory than its qualification measured.
+    require(all(h.name in BUILTIN_FLEET or h.uma == admitted[h.name].uma and h.device_bytes <= admitted[h.name].device_bytes
+                and h.host_bytes <= admitted[h.name].host_bytes for h in hosts), "Stage 1 host exceeds its measured memory")
     if "head" in profile:
         profile["head"] = LayerCostProfile(**profile["head"])
     schedule, bundles = plan_stage1_bundles(shards, plan, layers, hosts, **profile)
     for shard, (name, bundle) in zip(schedule.shards, bundles, strict=True):
         yield name, bundle, shard
+
+
+CAPTURE_GROUP_SCHEMA = "prismaquant.capture_group.v1"
+CAPTURE_READY_SCHEMA = "prismaquant.capture_ready.v1"
+#: The capture operations whose worker honors ``measurement.sequence_group`` and has a ``join-<operation>`` stage.
+#: A worker that ignores the field captures the whole draw once per group. The change that adds the worker support
+#: adds the operation here.
+SEQUENCE_GROUP_OPERATIONS = frozenset()
+
+
+def sequence_rows(base, ref):
+    """The sequence count of a pinned token file, from its safetensors header."""
+    raw = pinned_bytes(base, ref)
+    shape = campaign_json(raw[8:8 + int.from_bytes(raw[:8], "little")])["input_ids"]["shape"]
+    require(isinstance(shape, list) and len(shape) == 2 and all(type(n) is int and n > 0 for n in shape), "invalid token file shape")
+    return shape[0]
+
+
+def capture_groups(operation, count, plan, measurement, base):
+    """Partition the calibration population of a capture into ``count`` runs of complete decoder batches."""
+    batch = campaign_experts(plan)[1]
+    splits = ("fit", "gate") if operation == "capture-routes" else ("fit",)
+    population = {split: sequence_rows(base, measurement[f"{split}_ids"]) for split in splits}
+    batches = {split: ceil(rows / batch) for split, rows in population.items()}
+    require(type(count) is int and 2 <= count <= batches["fit"],
+            f"{operation}: sequence_groups must be an integer from 2 to {batches['fit']} complete batches")
+    return [dict(index=i, count=count, sequence_batch=batch, population=population, rows={
+        split: [min(population[split], batch * (n * j // count)) for j in (i, i + 1)] for split, n in batches.items()})
+        for i in range(count)]
+
+
+def capture_draw(request):
+    """Identify everything that all groups of one capture share."""
+    shared = {k: v for k, v in request["measurement"].items() if k != "sequence_group"}
+    return codec.sha256([request["plan_inputs"]["sha256"], request["topology"]["sha256"], shared])
+
+
+def capture_ready_records(operation, request, base, outputs):
+    """Check the whole population of a grouped capture. Return the readiness record of each owner in plan order.
+
+    A record pins the group partials of its owner and the joined outputs that a downstream shard must use.
+    """
+    plan, topology = (read_pin(base, request[k]) for k in ("plan_inputs", "topology"))
+    groups = [read_pin(base, ref) for ref in request["groups"]]
+    draw = capture_draw(request)
+    wanted = [group | dict(draw=draw) for group in capture_groups(operation, len(groups), plan, request["measurement"], base)]
+    require([g["schema"] for g in groups] == [CAPTURE_GROUP_SCHEMA] * len(groups)
+            and [g["sequence_group"] for g in groups] == wanted, f"{operation}: absent, repeated, reordered or foreign sequence group")
+    require(all(g["numeric_class"] for g in groups) and len({codec.sha256(g["numeric_class"]) for g in groups}) == 1,
+            f"{operation}: sequence groups ran different numeric classes")
+    owners = {"capture-routes": lambda: list(plan["stacks"]), "capture-mtp-hessians": lambda: list(plan["mtp_plan"]["members"]),
+              "capture-hessians": lambda: list(_block_index(producer_blocks(plan, topology)))}[operation]()
+    require(all(g["owners"].keys() == set(owners) for g in groups), f"{operation}: a sequence group has another owner roster")
+    require(all(row["rows"] == g["sequence_group"]["rows"] for g in groups for row in g["owners"].values()),
+            f"{operation}: an owner misses a part of its sequence group")
+    return {owner: dict(schema=CAPTURE_READY_SCHEMA, operation=operation, owner=owner, draw=draw,
+                        population=wanted[0]["population"], outputs=outputs,
+                        groups=[dict(record=ref, partial=group["owners"][owner]["partial"])
+                                for ref, group in zip(request["groups"], groups, strict=True)]) for owner in owners}
 
 
 def _bundled_wire_pins(root):
@@ -587,7 +654,7 @@ def _wire_mount_roots(wires, blocked):
     return {Path(commonpath(paths)) for paths in branches.values()}
 
 
-def _shard_groups(spec, base, plan, blocks, common):
+def _shard_groups(spec, base, plan, blocks, common, fleet=BUILTIN_FLEET):
     from .pact_campaign_plan import requested_formats
     stage = spec["stage"]
     planned = "stage1_planning" in spec
@@ -635,18 +702,20 @@ def _shard_groups(spec, base, plan, blocks, common):
                 shards.append((b, shard))
             start = end
     if planned:
-        for name, bundle, span in _planned_bundles(spec, base, shards, plan):
+        for name, bundle, span in _planned_bundles(spec, base, shards, plan, fleet):
             yield name, dict(shards=bundle), span
     elif bundled:
         for name, bundle in _layer_bundles(shards, layer_width, plan, prefix):
             yield name, dict(shards=bundle), None
 
 
-WIRE_HOSTS = {
-    "aarch64-cuda": [HostEnvelope(h, 120 << 30, speed=1.0) for h in WIRE_PLACEMENT["aarch64-cuda"]["allowed_hosts"]],
-    "x86_64-rocm": [HostEnvelope(h, 12 << 30, host_bytes=61 << 30, uma=False, speed=0.88)
-                    for h in WIRE_PLACEMENT["x86_64-rocm"]["allowed_hosts"]],
-}
+def wire_hosts(fleet, platforms, plan=None):
+    """The measured encode hosts of each producer platform. A new host must match this plan's image and kernel."""
+    return {p: [h.envelope("encode") for h in fleet.admitted("encode", platform=p, **(
+        {} if fleet is BUILTIN_FLEET else host_needs(plan, "encode", p)))] for p in platforms}
+
+
+WIRE_HOSTS = wire_hosts(BUILTIN_FLEET, WIRE_PLACEMENT)
 
 
 def _wire_estimate(inputs, blocks, shapes, recipes):
@@ -671,12 +740,12 @@ def _wire_estimate(inputs, blocks, shapes, recipes):
     return work if complete else None, max(1, count), peak
 
 
-def _wire_platforms(groups, platforms, plan, blocks, speeds, scheduled):
+def _wire_platforms(groups, platforms, plan, blocks, speeds, scheduled, hosts=WIRE_HOSTS):
     shaped = all("rows" in u and "cols" in u for u in plan.get("expert_units", {}).values())
     shapes = wire_unit_shapes(plan) if shaped else {}
     recipes = {fmt: (entry["grid"], entry["q256"], entry.get("scale_group_k", plan.get("scale_group_k") if entry["grid"] == "E2M1x2" else None))
                for fmt, entry in plan.get("format_entries", {}).items()}
-    capacity = {p: sum((h.relative_speed(speeds) for h in WIRE_HOSTS[p]), 0.0) for p in platforms}
+    capacity = {p: sum((h.relative_speed(speeds) for h in hosts[p]), 0.0) for p in platforms}
     for p, cap in capacity.items():
         require(isfinite(cap) and cap > 0, f"invalid wire speed capacity for {p}")
     estimates = [_wire_estimate(inputs, blocks, shapes, recipes) for _, inputs, _ in groups]
@@ -684,9 +753,9 @@ def _wire_platforms(groups, platforms, plan, blocks, speeds, scheduled):
     complete = all(work is not None for work, _, _ in estimates)
     pending = []
     for i, (work, count, peak) in enumerate(estimates):
-        eligible = {p: tuple(h.name for h in WIRE_HOSTS[p] if h.admits(peak, 0)
+        eligible = {p: tuple(h.name for h in hosts[p] if h.admits(peak, 0)
                              and (not scheduled or work is not None or h.uma)) for p in platforms}
-        eligible = {p: hosts for p, hosts in eligible.items() if hosts}
+        eligible = {p: names for p, names in eligible.items() if names}
         require(eligible or not platforms, f"{groups[i][0]}: estimated wire peak VRAM ({peak} bytes) exceeds all "
                 f"configured wire producers ({', '.join(platforms)})")
         pending.append((len(eligible), -(work if complete else count), i, eligible))
@@ -702,14 +771,15 @@ def _wire_platforms(groups, platforms, plan, blocks, speeds, scheduled):
     return assigned
 
 
-def _place_shard(row, platform, host=None, moe_peak=None):
-    placement = WIRE_PLACEMENT[platform]
+def _place_shard(row, platform, host=None, moe_peak=None, hosts=WIRE_HOSTS):
+    require(platform in WIRE_PLACEMENT or host is not None, f"{row['name']}: a {platform} producer needs a chosen host")
+    placement = WIRE_PLACEMENT.get(platform, dict(placement_reason=f"wire-shard requires a qualified {platform} producer"))
     inputs = dict(row["inputs"])
     if host is not None:
         placement = placement | dict(placement=f"host:{host}", allowed_hosts=[host],
                                      flux_submit_args=[f"--requires=host:{host}"])
     if moe_peak is not None:
-        discrete = [h.device_bytes for h in WIRE_HOSTS[platform] if not h.uma and host in (None, h.name)]
+        discrete = [h.device_bytes for h in hosts[platform] if not h.uma and host in (None, h.name)]
         if discrete:
             require(moe_peak > 0, f"{row['name']}: missing wire peak for a discrete producer")
             inputs["moe_batch_cap"] = max(1, min(discrete) * 55 // (100 * moe_peak))
@@ -718,20 +788,20 @@ def _place_shard(row, platform, host=None, moe_peak=None):
     return dict(row, inputs=inputs, platform=platform, placement=placement)
 
 
-def wire_dispatch(eligible, moe_peak):
+def wire_dispatch(eligible, moe_peak, hosts=WIRE_HOSTS):
     platforms = {host: p for p, hosts in eligible.items() for host in hosts}
 
     def bind(request, chosen):
         host, = chosen
         require(host in platforms, "unadmitted wire host")
         spec = request["spec"]
-        spec["row"] = _place_shard(spec["row"], platforms[host], host, moe_peak)
+        spec["row"] = _place_shard(spec["row"], platforms[host], host, moe_peak, hosts)
         return request
 
     return bind
 
 
-def shard_rows(spec, base, plan, topology, *, scheduled=False):
+def shard_rows(spec, base, plan, topology, *, scheduled=False, fleet=BUILTIN_FLEET):
     """Plan the same row names and bounds before any wire files exist."""
     common = spec["measurement"] | {k: spec[k] for k in ("plan_inputs", "topology", "refinement_domain") if k in spec}
     wire = spec["stage"] == "wire-shard"
@@ -745,11 +815,12 @@ def shard_rows(spec, base, plan, topology, *, scheduled=False):
                 and set(requested) <= set(platforms), "invalid or unpinned producer_platforms")
         platforms = sorted(requested)
     speeds = spec.get("wire_speeds", {})
-    require(isinstance(speeds, dict) and speeds.keys() <= {h.name for p in platforms for h in WIRE_HOSTS[p]},
+    hosts = wire_hosts(fleet, platforms or WIRE_PLACEMENT, plan)
+    require(isinstance(speeds, dict) and speeds.keys() <= {h.name for p in platforms for h in hosts[p]},
             "wire_speeds must name eligible hosts")
     blocks = refinement_blocks(plan, topology, common, base)
-    groups = list(_shard_groups(spec, base, plan, blocks, common))
-    if any(not h.uma for p in platforms for h in WIRE_HOSTS[p]):
+    groups = list(_shard_groups(spec, base, plan, blocks, common, fleet))
+    if any(not h.uma for p in platforms for h in hosts[p]):
         experts = plan.get("expert_units", {})
         for name in (u for b in blocks if b["module"] in plan["stacks"] for u in b["members"]):
             unit = experts.get(name, {})
@@ -757,7 +828,7 @@ def shard_rows(spec, base, plan, topology, *, scheduled=False):
                     f"missing or invalid wire shape for {name}")
     assigned = {}
     if wire and (scheduled or platforms):
-        assigned = _wire_platforms(groups, platforms, plan, {b["module"]: b for b in blocks}, speeds, scheduled)
+        assigned = _wire_platforms(groups, platforms, plan, _block_index(blocks), speeds, scheduled, hosts)
     for i, (name, inputs, span) in enumerate(groups):
         row = dict(name=name, inputs=inputs)
         parts = inputs.get("shards", [inputs])
@@ -770,10 +841,11 @@ def shard_rows(spec, base, plan, topology, *, scheduled=False):
         moe_peak = peak if platforms and any(s["block"] in plan["stacks"] for s in parts) else None
         if eligible:
             platform = platform or next(iter(eligible))
-            if scheduled and (len(platforms) > 1 or len(eligible[platform]) < len(WIRE_HOSTS[platform])):
+            if scheduled and (len(platforms) > 1
+                              or list(eligible[platform]) != WIRE_PLACEMENT.get(platform, {}).get("allowed_hosts")):
                 yield dict(row, eligible=eligible, moe_peak=moe_peak)
                 continue
-        yield _place_shard(row, platform or "aarch64-cuda", span.host if span else None, moe_peak)
+        yield _place_shard(row, platform or "aarch64-cuda", span.host if span else None, moe_peak, hosts)
 
 
 def distributed_options(config, ep, *, degree=None):
@@ -1072,6 +1144,8 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
             config = Path(plan["model"]) / "config.json"
             mount(config.resolve(strict=True), config)
         mount("/etc/hostname", SPARK_HOST_FILE)
+        if "host_eligibility" in spec:  # The worker repeats the controller's host check for this one role.
+            mount(pin(base, spec["host_eligibility"]).path.resolve(), host_eligibility_file(HOST_ROLE[stage]))
         from tessera import native_wire
 
         arch = platform.partition("-")[0]
@@ -1235,6 +1309,61 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
     write(output, "jobs.json", codec.encoded(rows))
 
 
+def _block_index(blocks):
+    index = {b["module"]: b for b in blocks}
+    require(len(index) == len(blocks), "duplicate block in the planned roster")
+    return index
+
+
+def _held(read, *args):
+    """Read now. Return a call that gives the value, or raises the read's own error where a serial read would."""
+    try:
+        value = read(*args)
+    except Exception as exc:
+        return partial(_raise, exc)
+    return lambda: value
+
+
+def _raise(exc):
+    raise exc
+
+
+def held_reads(items, read, *, workers=None):
+    """Read ahead at most one window of items. Yield ``(item, take)`` in input order. ``take()`` can refuse."""
+    workers = max(2, min(8, _digest_verify_workers())) if workers is None else workers
+    return ordered_io_windows(items, lambda pool, item: pool.submit(_held, read, item).result, workers)
+
+
+DIGEST_BATCH = 256
+
+
+@contextmanager
+def digest_batches(error_message, *, batch=DIGEST_BATCH):
+    """Verify checks in input order, in batches that span formats and shards.
+
+    Every added check settles before the block ends. A refusal in the block first settles the earlier checks, so a
+    corrupt file is reported ahead of a later fault, as in a serial join.
+    """
+    pending = []
+    with DigestVerifyPool() as verifier:
+        def settle():
+            checks = pending[:]
+            pending.clear()
+            verifier.verify(checks, error_message=error_message)
+
+        def add(checks):
+            pending.extend(checks)
+            if len(pending) >= batch:
+                settle()
+
+        try:
+            yield add
+        except Exception:
+            settle()
+            raise
+        settle()
+
+
 def _join_wire_record(catalog, fmt, unit, record, *, repair):
     copies = physical_wire_copies(catalog, fmt, unit)
     previous = catalog.get(fmt, {}).get(unit)
@@ -1279,7 +1408,7 @@ def wire_catalog_records(spec, base, checks=None):
 
     plan = read_pin(base, spec["plan_inputs"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different wire topology")
-    blocks = {b["module"]: b for b in refinement_blocks(plan, read_pin(base, spec["topology"]), spec, base)}
+    blocks = _block_index(refinement_blocks(plan, read_pin(base, spec["topology"]), spec, base))
     expected = {(unit, fmt) for b in blocks.values() for unit in b["members"] for _, fmt in b["candidate_formats"]}
     catalog, seen = {}, set()
 
@@ -1299,8 +1428,8 @@ def wire_catalog_records(spec, base, checks=None):
     keys = ("plan_inputs", "topology", "source_files", "calibration", "fit_ids", "hessian_reference",
             "hout_diags", "input_scales", "moe_hessian_eps", "route_capture", "routing_traces", "environment")
     draw = first = None
-    for suffix, ref in spec["shards"].items():
-        shard = read_pin(base, ref)
+    for (suffix, ref), receipt in held_reads(spec["shards"].items(), lambda item: read_pin(base, item[1])):
+        shard = receipt()
         inputs = shard["inputs"]
         require(shard_suffix(inputs) == suffix, "wire suffix differs from its receipt")
         wire_scale_policy(plan, spec, inputs)
@@ -1354,6 +1483,7 @@ def join_stage1(spec, base, output, *, final_output=None):
     plan = read_pin(base, spec["plan_inputs"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different Stage 1 topology")
     blocks = refinement_blocks(plan, topology, spec, base)
+    by_module = _block_index(blocks)
     sensitivity = []
     units = {unit: {f for _, f in b["candidate_formats"]}
              for b in blocks for unit in b["members"]}
@@ -1519,14 +1649,14 @@ def join_stage1(spec, base, output, *, final_output=None):
         refs = read_pin(base, previous["sensitivity"])
         if "stage1_draw_sha256" in prior:
             require(prior["sensitivity_shards_sha256"] == sensitivity_shards_digest(refs), "prior join indexes differ")
-        for ref in refs:
+        for ref, prior_doc in held_reads(refs, lambda ref: read_pin(root, ref)):
             path = pin(root, ref).path.resolve()
             if "stage1_draw_sha256" not in prior:
                 # Old joined indexes point directly to the original Stage 1 shard.
                 original = read_pin(path.parent, campaign_json((path.parent / "shard.pin.json").read_bytes()))
                 require(original["sensitivity"]["sha256"] == ref["sha256"], "legacy Stage 1 shard differs")
                 authenticate_cache(original, path.parent)
-            add_cost(dict(ref, path=str(path)), read_pin(root, ref))
+            add_cost(dict(ref, path=str(path)), prior_doc())
         if "stage1_draw_sha256" not in prior:
             for ref in previous.get("shards", []):
                 authenticate_cache(read_pin(base, ref), pin(base, ref).path.resolve().parent)
@@ -1536,11 +1666,22 @@ def join_stage1(spec, base, output, *, final_output=None):
                     for f, group in catalog.items() for n in group), "incomplete prior B2 format menu")
     seen = set()
     verified = set()
-    with DigestVerifyPool() as verifier:
-        for index, ref in enumerate([*shard_refs, *wire_refs]):
+
+    def read_shard(item):
+        """Read a shard receipt and the documents that it pins. A missing or damaged document refuses only at its use."""
+        index, ref = item
+        shard = first if index == 0 and shard_refs else read_pin(base, ref)
+        root = pin(base, ref).path.resolve().parent
+        if index >= len(shard_refs):
+            return shard, root, None, None
+        return (shard, root, _held(lambda: read_pin(root, shard["cache"])["catalog"]),
+                _held(lambda: read_pin(root, shard["sensitivity"])))
+
+    with digest_batches("corrupt Stage 1 wire") as verify, closing(
+            held_reads(enumerate([*shard_refs, *wire_refs]), read_shard)) as shards:
+        for (index, _), take in shards:
             repair = index >= len(shard_refs)
-            shard = first if index == 0 and not repair else read_pin(base, ref)
-            root = pin(base, ref).path.resolve().parent
+            shard, root, read_cache, read_cost = take()
             inputs = shard["inputs"]
             require(inputs["topology"]["sha256"] == spec["topology"]["sha256"], "different Stage 1 topology")
             require(inputs["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"], "different Stage 1 plan")
@@ -1557,8 +1698,9 @@ def join_stage1(spec, base, output, *, final_output=None):
                 shard = inputs
             else:
                 require(draw_identity(inputs, shard) == draw, "shards used different calibration or source")
-                table = read_pin(root, shard["cache"])["catalog"]
-            block, = [b for b in blocks if b["module"] == shard["block"]]
+                table = read_cache()
+            block = by_module.get(shard["block"])
+            require(block is not None, "unknown Stage 1 block")
             start, end = shard["start"], shard["end"]
             require((shard["block"], start, end) == (inputs["block"], inputs["start"], inputs["end"])
                     and 0 <= start < end <= len(block["members"]), "wrong B2 shard bounds")
@@ -1596,9 +1738,9 @@ def join_stage1(spec, base, output, *, final_output=None):
                     if repair:
                         require(n in catalog.get(fmt, {}) and (n in fixed or (n, fmt) in owners), "wire repair lacks prior observation")
                     _join_wire_record(catalog, fmt, n, record, repair=repair)
-                verifier.verify(checks, error_message="corrupt Stage 1 wire")
+                verify(checks)
             if not repair and shard["block"] not in plan["fixed_members"]:
-                cost = read_pin(root, shard["sensitivity"])
+                cost = read_cost()
                 require(cost["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"] and cost["per_unit"].keys() == selected.keys(),
                         "wrong B2 sensitivity plan or roster")
                 require(all(cost["per_unit"][n].keys() == set(menu) for n, menu in selected.items()), "incomplete B2 format menu")

@@ -131,6 +131,7 @@ class CampaignStatus:
     pins: dict = field(default_factory=dict)
     waiting_for_lease: bool = False
     coverage: dict = field(default_factory=dict)
+    watched: tuple = ()  # Every live submission of this controller. Its end can change what may run next.
 
     @property
     def replan_needed(self):
@@ -517,6 +518,8 @@ class Reconciler:
                 return result
             capacities = getattr(self.backend, "host_capacity", dict)()
             owners = getattr(self.backend, "lease_owners", dict)()
+            result.watched = tuple(r.submission_id for _, r, job, _ in saved.values()
+                                   if job.state in (JobState.PENDING, JobState.RUNNING))
             own_keys = {record.node_key for record in result.records.values()}
             external_active = any(job.state in (JobState.PENDING, JobState.RUNNING)
                                   for key, (_, _, job, _) in saved.items() if key not in own_keys)
@@ -609,4 +612,6 @@ class Reconciler:
         self._ack(record)
         self.ledger.record(record, job, claims)
         result.records[name], result.jobs[name] = record, job
+        if record.submission_id:
+            result.watched += (record.submission_id,)
         result.waiting.pop(name, None)

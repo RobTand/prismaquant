@@ -1,10 +1,13 @@
-"""Partition an ordered Stage 1 roster over a full decoder traversal."""
-from collections.abc import Sequence
-from dataclasses import dataclass
+"""Partition an ordered Stage 1 roster over a full decoder traversal. State which measured hosts can run each role."""
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, fields
 from functools import cache
 from math import isfinite
 
+from .contract_checks import Contract
 from .pact_planning_contracts import layer_major_slot_count as layer_major_slot_count
+
+_check = Contract()
 
 
 @dataclass(frozen=True)
@@ -29,6 +32,145 @@ class HostEnvelope:
         if self.uma:
             return device + boundary <= min(self.device_bytes, self.host_bytes or self.device_bytes)
         return device <= self.device_bytes and boundary <= max(self.device_bytes - device, self.host_bytes)
+
+
+HOST_ELIGIBILITY_SCHEMA = "prismaquant.host_eligibility.v1"
+#: Each role needs its own measurement. A qualification for one role never admits a host to another role.
+HOST_ROLES = ("capture", "probe", "encode", "timing", "serving")
+SPARK_SHARED_GIB = 36
+
+
+@dataclass(frozen=True)
+class Qualification:
+    """One measured role of one host. Hosts of one numeric class passed the same exact parity gate.
+
+    ``rate`` is the measured throughput relative to one GB10. ``image`` and ``kernel`` name what the measurement
+    ran. Only a built-in host can omit them: there the campaign's own pins decide.
+    """
+
+    numeric_class: str
+    rate: float = 1.0
+    image: str | None = None
+    kernel: str | None = None
+    evidence: Mapping | None = None
+
+
+@dataclass(frozen=True)
+class HostCapability:
+    """Schedulable resources, measured memory and separate role qualifications of one host."""
+
+    host: str
+    platform: str
+    device: str | None
+    gpus: int
+    cores: int
+    memory_gib: int
+    qualifications: Mapping[str, Qualification]
+    device_bytes: int = 0
+    host_bytes: int = 0
+    uma: bool = True
+    shares_per_gpu: int = 1
+    exclusive_pools: tuple[str, ...] = ()
+    host_only: bool = False
+    shared_memory_gib: int | None = None
+    scratch: tuple[str, str] | None = None
+
+    @classmethod
+    def measured(cls, record):
+        """Read one host of a pinned eligibility document. Every claim of a new host is explicit.
+
+        Such a host is always ``host_only``: it takes its measured GPU roles, and no CPU job or multi-node rank.
+        """
+        names = {f.name for f in fields(cls)} - {"host_only"}
+        required = {"host", "platform", "device", "gpus", "cores", "memory_gib", "qualifications", "device_bytes",
+                    "host_bytes", "uma", "scratch"}
+        _check.require(isinstance(record, Mapping) and required <= record.keys() <= names, "incomplete or unknown host fields")
+        host = _check.string(record["host"], where="host")
+        roles = _check.mapping(record["qualifications"], where=f"qualifications of {host}")
+        _check.require(roles and roles.keys() <= set(HOST_ROLES), f"{host} names an unknown role")
+        _check.require(type(record["uma"]) is bool, f"{host}: uma must be a boolean")
+        _check.integer(record["gpus"], where="gpus", minimum=1)
+        _check.string(record["device"], where="device")
+        _check.integer(record["device_bytes"], where="device_bytes", minimum=1)
+        _check.integer(record["host_bytes"], where="host_bytes", minimum=0 if record["uma"] else 1)
+        measured = {}
+        for role, item in roles.items():
+            where = f"{host} {role}"
+            _check.require(isinstance(item, Mapping) and item.keys() == {f.name for f in fields(Qualification)},
+                           f"{where} needs numeric_class, rate, image, kernel and evidence")
+            for key in ("numeric_class", "image", "kernel"):
+                _check.string(item[key], where=f"{where} {key}")
+            _check.require(isinstance(item["evidence"], Mapping) and item["evidence"].keys() == {"path", "sha256"},
+                           f"{where} needs an evidence pin")
+            measured[role] = Qualification(**item)
+            HostEnvelope(host, 1, speed=item["rate"]).relative_speed()
+        lists = {k: tuple(record[k]) for k in ("scratch", "exclusive_pools") if k in record}
+        return cls(**(record | lists | dict(qualifications=measured, host_only=True)))
+
+    def envelope(self, role):
+        return HostEnvelope(self.host, self.device_bytes, host_bytes=self.host_bytes, uma=self.uma,
+                            speed=self.qualifications[role].rate)
+
+    def refusal(self, role, *, image=None, kernel=None, device_bytes=0, boundary_bytes=0):
+        """Say why this host cannot run ``role`` with the campaign's pins, or return None."""
+        held = self.qualifications.get(role)
+        if held is None:
+            return f"{self.host} has no {role} qualification"
+        for name, wanted in (("image", image), ("kernel", kernel)):
+            if getattr(held, name) not in (None, wanted):
+                return f"{self.host} is qualified for {role} with another {name}"
+        if not self.envelope(role).admits(device_bytes, boundary_bytes):
+            return f"{self.host} has too little measured memory for {role}"
+        return None
+
+
+@dataclass(frozen=True)
+class HostFleet:
+    """One versioned host generation. A stage population that must agree bit for bit uses one numeric class."""
+
+    generation: int
+    hosts: tuple[HostCapability, ...]
+
+    def __post_init__(self):
+        names = [h.host for h in self.hosts]
+        _check.require(names and len(set(names)) == len(names), "duplicate host in the eligibility generation")
+        for role in HOST_ROLES:
+            classes = {}
+            for h in self.hosts:
+                if role in h.qualifications:
+                    # Each encoded wire names its producer. Other roles have no such record, so they mix nothing.
+                    key = h.platform if role == "encode" else role
+                    classes.setdefault(key, set()).add(h.qualifications[role].numeric_class)
+            _check.require(all(len(c) == 1 for c in classes.values()), f"{role} hosts have different numeric classes")
+
+    def extended(self, document):
+        """Add the measured hosts of a pinned document. The built-in hosts and their order do not change."""
+        _check.require(isinstance(document, Mapping) and document.keys() == {"schema", "generation", "hosts"}
+                       and document["schema"] == HOST_ELIGIBILITY_SCHEMA and isinstance(document["hosts"], list)
+                       and document["hosts"], "invalid host eligibility document")
+        generation = _check.integer(document["generation"], where="generation", minimum=self.generation + 1)
+        return HostFleet(generation, (*self.hosts, *map(HostCapability.measured, document["hosts"])))
+
+    def __contains__(self, host):
+        return any(h.host == host for h in self.hosts)
+
+    def admitted(self, role, *, platform=None, **needs):
+        """The hosts that can run ``role`` in inventory order."""
+        return tuple(h for h in self.hosts if platform in (None, h.platform) and h.refusal(role, **needs) is None)
+
+    def names(self, role, **needs):
+        return tuple(h.host for h in self.admitted(role, **needs))
+
+
+_SPARK_ROLES = dict.fromkeys(HOST_ROLES, Qualification("sm_121"))
+#: Generation 1 keeps the placement policy of PrismaQuant #5489. Later hosts come from a pinned document.
+BUILTIN_FLEET = HostFleet(1, (
+    HostCapability("dl380g10", "x86_64", None, 0, 40, 128, {}),
+    HostCapability("celestia", "x86_64-rocm", "gfx1201", 1, 6, 24, dict(encode=Qualification("gfx1201", 0.88)),
+                   12 << 30, 61 << 30, False, host_only=True),
+    *(HostCapability(h, "aarch64-cuda", "sm_121", 1, 10, 108, _SPARK_ROLES, 120 << 30, shares_per_gpu=4,
+                     exclusive_pools=("gb10",), shared_memory_gib=SPARK_SHARED_GIB) for h in ("sparky", "sparklina")),
+))
 
 
 @dataclass(frozen=True)

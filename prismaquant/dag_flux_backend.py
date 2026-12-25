@@ -14,15 +14,17 @@ from .dag_protocol import (
     check, eligible_hosts_for, placement_hosts_for,
 )
 from .digests import DIRECT_ASCII_STRICT
+from .pact_shard_planner import BUILTIN_FLEET, SPARK_SHARED_GIB as _SPARK_SHARED_GIB
 from .staged_manifest import decode_document, publish_staged_json, read_document, unlink_owned
 
-_SPARK_SHARED_GIB = 36
-_CAPACITY = {c.host: c for c in (
-    HostCapacity("dl380g10", "x86_64", "x86_64", 0, 40, 128),
-    HostCapacity("celestia", "x86_64-rocm", "x86_64", 1, 6, 24, host_only=True),
-    *(HostCapacity(h, "aarch64-cuda", "aarch64", 1, 10, 108, 4, ("gb10",), shared_memory_gib=_SPARK_SHARED_GIB)
-      for h in ("sparky", "sparklina")),
-)}
+
+def fleet_capacity(fleet):
+    """The schedulable resources of a host generation. A role qualification is not a scheduler resource."""
+    return {h.host: HostCapacity(h.host, h.platform, h.platform.partition("-")[0], h.gpus, h.cores, h.memory_gib,
+                                 h.shares_per_gpu, h.exclusive_pools, h.host_only, h.shared_memory_gib) for h in fleet.hosts}
+
+
+_CAPACITY = fleet_capacity(BUILTIN_FLEET)
 _PLATFORM = {h: c.platform for h, c in _CAPACITY.items()}
 _SPARKS = tuple(h for h, c in _CAPACITY.items() if "gb10" in c.exclusive_pools)
 WORKER_ARCH = {h: c.arch for h, c in _CAPACITY.items()}
@@ -43,20 +45,20 @@ def _pool_hosts(capacities, pool):
     return tuple(h for h, c in capacities.items() if c.exclusive_pools and (pool == h or pool in c.exclusive_pools))
 
 
-def worker_hosts(req, capacities=None):
+def worker_hosts(req, capacities=None, inventory=None):
     if capacities is None:
         check.require(req.nodes == 1 or req.exclusive or req.placement.startswith("host:"),
                       "multiple nodes require an exclusive pool or pinned hosts")
         # Standalone native launch translation has no controller admission budget.
-        return placement_hosts_for(req, _CAPACITY)
+        return placement_hosts_for(req, inventory or _CAPACITY)
     eligible = eligible_hosts_for(req, capacities)
     return tuple(h for h in capacities if h in eligible)
 
 
-def largest_worker_cores(req, capacities=None):
+def largest_worker_cores(req, capacities=None, inventory=None):
     """The most cores of one host that can run ``req``: live capacity when given, else the static inventory."""
-    table = _CAPACITY if capacities is None else capacities
-    return max((table[h].cores for h in worker_hosts(req, capacities)), default=1)
+    table = (inventory or _CAPACITY) if capacities is None else capacities
+    return max((table[h].cores for h in worker_hosts(req, capacities, inventory)), default=1)
 
 
 @dataclass(frozen=True)
@@ -111,11 +113,13 @@ def _campaign_verdict(result, saved, argv):
 
 
 class FluxBackend:
-    def __init__(self, checkout: Path, records: Path, *, clock=time.time, host_capacities=None):
+    def __init__(self, checkout: Path, records: Path, *, clock=time.time, host_capacities=None, fleet=BUILTIN_FLEET):
         self.checkout, self.records = Path(checkout).resolve(), Path(records).resolve()
         self.clock = clock
         self.leases = self.records / "leases"
-        self._capacities = dict(_CAPACITY if host_capacities is None else host_capacities)
+        self._capacities = dict(fleet_capacity(fleet) if host_capacities is None else host_capacities)
+        self._scratch = {h.host: h.scratch for h in fleet.hosts}
+        self._quiet = False  # True after a wait without an event. Only then can one bulk read stand for running jobs.
         check.require(all(isinstance(c, HostCapacity) and c.host == h for h, c in self._capacities.items()),
                       "invalid host capacity inventory")
         for h, cap in self._capacities.items():
@@ -136,12 +140,15 @@ class FluxBackend:
         self.records.mkdir(parents=True, exist_ok=True)
         directory = Path(tempfile.mkdtemp(prefix="preflight-", dir=self.records)) / host
         saved = flux.submit_job(argv, checkout=self.checkout, record_dir=directory, environment=_RUNTIME,
-                                resources=flux.FluxResources(1, 2, 0, 120, f"host:{host}"))
+                                resources=flux.FluxResources(1, 2, 0, 120, f"host:{host}", scratch=self._scratch.get(host)))
         result = flux.collect_job(saved, wait=True)
         check.require(_campaign_verdict(result, saved, argv).state == JobState.SUCCEEDED,
                       f"worker import failed on {host}: {result.query_error or result.status}, "
                       f"exit {result.payload_exit}, see {directory}/stderr")
         return read_document(directory / "stdout", 4096)[0].decode().strip()
+
+    #: Independent read-only work, such as one preflight job per host, can overlap on this backend.
+    map_checks = staticmethod(flux.ordered_map)
 
     def _saved(self, sid):
         key, attempt, native = sid.split("/")
@@ -213,7 +220,8 @@ class FluxBackend:
                               for c in (self._capacities[h] for h in hosts)),
                           "large Spark jobs need an exclusive host or gb10 lease")
         shares, = {self._capacities[h].shares_per_gpu * req.gpus for h in hosts}
-        resources = flux.FluxResources(req.cores, req.memory_gib, shares, req.walltime_s, placement, req.nodes)
+        resources = flux.FluxResources(req.cores, req.memory_gib, shares, req.walltime_s, placement, req.nodes,
+                                       self._scratch.get(placement.removeprefix("host:")))
         return dict(argv=argv, resources=resources, afterok=tuple(dep.job_id for dep in dependencies),
                     environment=_RUNTIME)
 
@@ -264,13 +272,31 @@ class FluxBackend:
             return winner
         return SubmissionRecord(key, SubmissionId(f"{key}/{spec.attempt}/{saved.job_id}"), history, lease)
 
-    def _job_status(self, sid):
-        saved = self._saved(sid)
+    @staticmethod
+    def _job_status(saved):
         result = flux.collect_job(saved, wait=False)
         return _campaign_verdict(result, saved, flux._saved_launch(saved)["argv"])
 
     def poll(self, ids: Sequence[SubmissionId]) -> dict[SubmissionId, JobStatus]:
-        return {sid: self._job_status(sid) for sid in ids}
+        """Settle each job on its full native evidence. After a quiet wait, one bulk read finds the jobs that still run.
+
+        After an event every job is read in full, because the bulk list can lag behind the event.
+        """
+        saved = {sid: self._saved(sid) for sid in ids}
+        live = flux.live_jobs(saved.values()) if self._quiet and len(saved) > 1 else ()
+        self._quiet = False
+        ended = [sid for sid, job in saved.items() if job not in live]
+        settled = dict(zip(ended, flux.ordered_map(self._job_status, [saved[sid] for sid in ended]), strict=True))
+        return {sid: settled.get(sid, JobStatus(JobState.RUNNING)) for sid in saved}
+
+    def wait(self, ids: Sequence[SubmissionId], timeout):
+        """Return early when a job ends. The answer is a hint: the controller reconciles after every wait."""
+        try:
+            woken = flux.wait_any([self._saved(sid) for sid in ids], timeout)
+        except (OSError, ValueError):
+            return False  # The next reconciliation reads the same records and reports a lasting fault.
+        self._quiet = not woken
+        return woken
 
     def _reason(self, lease):
         return "pq-" + DIRECT_ASCII_STRICT.sha256([str(self.records), lease.resource_id, lease.owner, lease.prior_attempts])

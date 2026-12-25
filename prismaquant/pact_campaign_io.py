@@ -20,6 +20,7 @@ from .tokenizer_files import build_tokenizer_identity
 from .pact_embedding import embedding_entries, recipe_states_format
 from .pact_wire_catalog import Wave2CRecords, catalog_record, catalog_roles, role_digest, wire_roles
 from .pact_exact_v2 import Limits
+from .pact_shard_planner import BUILTIN_FLEET, HOST_ROLES
 from .pact_v2_binder import BalancedSelectionPolicy, PinnedFile, WorkloadCaps, WorkloadSpec
 from .tessera_runtime_contract import evidence_admitted_cells, qualified_image
 
@@ -34,7 +35,7 @@ def resource_refusal(error):
 # Residency mapping and GPU/serving stages require a Spark (#5489); CPU-only solve and export-arm run on x86_64 too.
 SPARK_STAGES = {"replay", "capture-routes", "capture-hessians", "capture-mtp-hessians", "stage1", "wire-mtp", "stage2", "stage4"}
 SPARK_PLACEMENT = dict(placement="aarch64", flux_submit_args=["--requires=aarch64"],
-                       allowed_hosts=["sparky", "sparklina"],
+                       allowed_hosts=list(BUILTIN_FLEET.names("serving")),
                        placement_reason="PrismaQuant #5489: the solver and residency mapping require a Spark.")
 X86_PLACEMENT = dict(placement="x86_64", flux_submit_args=["--requires=x86_64"],
                      placement_reason="PrismaQuant #5774: the CPU exporter reads the body on the storage host's local pool.")
@@ -42,10 +43,47 @@ X86_PLACEMENT = dict(placement="x86_64", flux_submit_args=["--requires=x86_64"],
 
 WIRE_PLACEMENT = {"aarch64-cuda": SPARK_PLACEMENT,
                   "x86_64-rocm": dict(placement="host:celestia", flux_submit_args=["--requires=host:celestia"],
-                                      allowed_hosts=["celestia"], placement_reason="wire-shard requires the gfx1201 producer")}
+                                      allowed_hosts=list(BUILTIN_FLEET.names("encode", platform="x86_64-rocm")),
+                                      placement_reason="wire-shard requires the gfx1201 producer")}
+
+
+#: The one measured role of each GPU stage, by its DAG name and by its worker operation.
+HOST_ROLE = {"capture-routes": "capture", "capture": "capture", "capture-hessians": "capture", "capture-mtp": "capture",
+             "capture-mtp-hessians": "capture", "stage1": "probe", "wire": "encode", "wire-shard": "encode",
+             "wire-mtp": "encode", "wire-embedding": "encode", "export-arm": "encode", "export-stage4": "encode",
+             "measure": "timing", "stage2": "timing", "stage4": "serving"}
+
+
+def host_fleet(base, ref):
+    """The built-in hosts, plus the measured hosts of a pinned eligibility document whose evidence is present."""
+    if ref is None:
+        return BUILTIN_FLEET
+    fleet = BUILTIN_FLEET.extended(read_pin(base, ref))
+    root = pin(base, ref).path.parent
+    for host in fleet.hosts:
+        for held in host.qualifications.values():
+            if held.evidence is not None:
+                pinned_bytes(root, held.evidence)
+    return fleet
+
+
+def host_needs(plan, role, platform="aarch64-cuda"):
+    """The image and kernel that a role runs under this plan. A new host must be measured with exactly these."""
+    from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
+
+    environment = plan.get("environment") or {}
+    lane = "capture" if role in ("capture", "probe") else "serving"
+    image = environment.get("producers", {}).get(platform) if role == "encode" else None
+    return dict(image=image or (environment.get(lane) or {}).get("image"),
+                kernel=campaign_experts(plan)[0] if lane == "capture" else load_tessera_serving_runtime_pin().contract_sha256)
 
 
 SPARK_HOST_FILE = Path("/run/prismaquant/flux-hostname")
+
+
+def host_eligibility_file(role):
+    """The container path of the eligibility document. Its name states the one role that the controller admitted."""
+    return SPARK_HOST_FILE.with_name(f"eligible-{role}.json")
 
 
 CONTAINER_MARKERS = (Path("/run/.containerenv"), Path("/.dockerenv"))
@@ -86,7 +124,16 @@ def require_worker_host(placement):
     else:
         require(not in_container(), placement["placement_reason"] + " Mount the host hostname file read-only.")
         physical = host
-    require(host != "dl380g10" and physical in placement["allowed_hosts"], placement["placement_reason"])
+    allowed = list(placement["allowed_hosts"])
+    platform = next((p for p, known in WIRE_PLACEMENT.items() if known is placement), None)
+    if platform and SPARK_HOST_FILE.exists():
+        for role in HOST_ROLES:
+            if (path := host_eligibility_file(role)).exists():
+                readonly_files([path])
+                # The controller compared the image and kernel with the plan before it mounted this document.
+                allowed += [h.host for h in BUILTIN_FLEET.extended(campaign_json(path.read_bytes())).hosts
+                            if role in h.qualifications and h.platform == platform]
+    require(host != "dl380g10" and physical in allowed, placement["placement_reason"])
 
 
 def campaign_json(raw):
