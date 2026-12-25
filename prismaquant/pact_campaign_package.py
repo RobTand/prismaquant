@@ -114,6 +114,30 @@ def _put_shard(root, recipe, name, parts, *, modules=None, groups=None, frozen=N
     return frozen
 
 
+def _put_shards(root, recipe, rows):
+    """Write independent shards on the IO pool, then enter each one in the recipe on this thread, in row order.
+
+    A row is ``(name, parts, keyword arguments of _put_shard)``. Each call fills a private recipe, so ``recipe`` has
+    one writer and no entry after a failure. Return the file records by name.
+    """
+    from resource import RLIMIT_NOFILE, getrlimit
+
+    from .pact_campaign_offload import each_on_io_pool
+
+    def put(row):
+        name, parts, options = row
+        entry = {}
+        return entry, _put_shard(root, entry, name, parts, **options)
+
+    # One call holds its output and each of its sources open. The calls together use half of the descriptors.
+    files = 1 + max((len({path for _, (path, _, _) in parts.values()}) for _, parts, _ in rows), default=0)
+    written = each_on_io_pool(put, rows, limit=getrlimit(RLIMIT_NOFILE)[0] // 2 // files,
+                              weigh=lambda row: sum(end - begin for _, (_, begin, end) in row[1].values()))
+    for entry, _ in written:
+        recipe.update(entry)
+    return {name: frozen for (name, _, _), (_, frozen) in zip(rows, written, strict=True)}
+
+
 def _producer_evidence(doc, plan, topology, binding):
     from tessera.resident_pricing import is_rdna_pricing_backend
 
@@ -242,7 +266,8 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
             require(all(flat_filename(name) and name.endswith(".safetensors") for name in binding["files"]),
                     "invalid export shard name")
             # Each copy hashes in Rust without the GIL; every copy ends before the first failure is raised.
-            each_on_io_pool(lambda row: freeze_file(checkpoint / row[0], frozen / row[0], row[1]), binding["files"].items())
+            each_on_io_pool(lambda row: freeze_file(checkpoint / row[0], frozen / row[0], row[1]), binding["files"].items(),
+                            weigh=lambda row: (checkpoint / row[0]).lstat().st_size)
             if digest := binding["body_index_sha256"]:
                 (frozen / WEIGHT_INDEX).write_bytes(pinned_bytes(checkpoint, dict(path=WEIGHT_INDEX, sha256=digest)))
             tables = authenticated_tables(checkpoint, doc, binding=binding, freeze=frozen)
@@ -302,8 +327,10 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
             require_fixed_source_bytes({name: fixed_source["bytes"][name] for name in expected_body},
                                        {name: end - begin for name, (_, (_, begin, end)) in parts.items()})
             require_fixed_source_identity(fixed_source["tensors"], passthrough_identity(frozen, mapped, remainder - swapped))
-            for name, (parts_i, modules, schemes, role_units, runtime, formats) in pending.items():
-                shards[name] = _put_shard(root, recipe, name, parts_i, modules=modules, groups=schemes, role_units=role_units)
+            shards |= _put_shards(root, recipe, [
+                (name, parts_i, dict(modules=modules, groups=schemes, role_units=role_units))
+                for name, (parts_i, modules, schemes, role_units, _, _) in pending.items()])
+            for name, (_, modules, _, role_units, runtime, formats) in pending.items():
                 if role_units and any(map(candidate_scale_group_k, formats.values())):
                     recipe[name]["role_formats"] = formats
                 if runtime not in modules:
@@ -362,7 +389,7 @@ def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, mtp_wire
 
     from .pact_campaign_plan import checkpoint_parameter_counts, output_head_tensor
 
-    groups, shards = defaultdict(dict), {}
+    groups = defaultdict(dict)
     head_tensor = output_head_tensor(plan) or "lm_head.weight"
     ple = plan["shared_files"]
     ple_map = ple.get("weight_map", {})
@@ -380,8 +407,7 @@ def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, mtp_wire
                     "lm-head-bf16.safetensors" if name == head_tensor else "base-fixed.safetensors")
         groups[filename][name] = row
     require("base-fixed.safetensors" in groups, "missing fixed base tensors")
-    for name, parts in groups.items():
-        shards[name] = _put_shard(root, recipe, name, parts)
+    shards = _put_shards(root, recipe, [(name, parts, {}) for name, parts in groups.items()])
     ple_names, ple_headers = [], {}
     by_file = defaultdict(set)
     if ple:
@@ -400,7 +426,7 @@ def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, mtp_wire
             records[name] = (_link_table(source, root / name, ref) if patterns else
                              freeze_file(source, root / name, ref["sha256"], ref.get("bytes")))
 
-        each_on_io_pool(stage_table, sorted(by_file))
+        each_on_io_pool(stage_table, sorted(by_file), weigh=lambda name: Path(ple["files"][name]["source"]).lstat().st_size)
         for name, record in sorted(records.items()):
             frozen = root / name
             names = by_file[name]
