@@ -1,0 +1,129 @@
+"""PACT over a PQX campaign: exact tiers for the routed experts, then the exact solver for everything else.
+
+Each arm fixes one rung for every routed expert. A tier arm takes the rungs from the DP of ``pact_routed_tiered_dp``: its mean rate is the
+target on each rank. A uniform arm is a control. The arm keeps the full menus of the dense units, so ``solve_pact_v2`` spends the rest of
+the rank caps on them and reconciles every byte. An arm that selects an escaped cell, or that does not fit, is recorded and has no result."""
+from collections import Counter, defaultdict
+from fractions import Fraction
+
+from .digests import DIRECT_ASCII_STRICT as codec
+from .pact_campaign_io import campaign_json, pin, pinned_bytes, read_pin, require, write
+from .pact_campaign_prices import assemble_pqx_prices
+from .pact_routed_tiered_dp import TieredDPConfig, solve_owner_tiers, tier_table
+from .pact_v2_binder import WorkloadCaps, decode_workload
+from .pqx_schedule import pqx_schedule_info
+from .pqx_spec import pqx_owner_ranks
+from .urtq_names import format_urtq_name
+
+SUMMARY_SCHEMA = "prismaquant.pqx_tiered_frontier.v1"
+_FIELDS = {"lane", "plan_inputs", "topology", "b2_pool", "sensitivity", "tier_rungs", "min_rung_q256", "target_rungs", "uniform_rungs",
+           "device_bytes", "reserve_bytes", "context_tokens", "sequences", "runtime"}
+
+
+def _format(rung):
+    return format_urtq_name(rung // 256 if rung % 256 == 0 else rung / 256)
+
+
+def rank_caps(spec, plan):
+    """The weight bytes that each rank can hold: the device, less the reserve and the KV of the declared context."""
+    device, reserve, context, sequences = (spec[k] for k in ("device_bytes", "reserve_bytes", "context_tokens", "sequences"))
+    require(all(type(n) is int and n >= 0 for n in (device, reserve, context, sequences)), "PQX rank budgets are nonnegative integers")
+    kv = plan["kv"]
+    caps = tuple(device - reserve - context * token - sequences * window
+                 for token, window in zip(kv["bytes_per_context_token"], kv["window_bytes_per_sequence"], strict=True))
+    require(min(caps) > 0, f"no weight bytes remain on a rank: {caps}")
+    return caps
+
+
+def price_campaign(spec, base, output):
+    """Copy the plan into the output, so the price inputs have one root, and price it."""
+    raw = pinned_bytes(base, spec["plan_inputs"])
+    plan, refs = campaign_json(raw), dict(topology=write(output, "topology.json", pinned_bytes(base, spec["topology"])))
+    write(output, "plan_inputs.json", raw)
+    require(("b2_pool" in spec) != ("sensitivity" in spec), "PQX prices need a b2_pool or a sensitivity list")
+    if "b2_pool" in spec:
+        from .pqx_b2_pool import pool_cost_document, read_receipts
+
+        pool = spec["b2_pool"]
+        docs = [codec.encoded(pool_cost_document(plan, spec["plan_inputs"]["sha256"], base / pool["root"], read_receipts(base, pool["receipts"])))]
+    else:
+        docs = [pinned_bytes(base, ref) for ref in spec["sensitivity"]]
+    refs["sensitivity"] = [write(output, f"sensitivity_{i}.json", doc) for i, doc in enumerate(docs)]
+    ref = assemble_pqx_prices(plan | refs | {k: spec[k] for k in ("runtime",) if k in spec}, output, output)
+    return plan, read_pin(output, read_pin(output, ref)["schedule"])
+
+
+def routed_menus(schedule, info, rungs):
+    """``(experts, owners, menus, cells)``: the price cells of every routed expert at the tier rungs, for ``tier_table``."""
+    escapes, menus, rung_of = schedule.get("row_collapse_escapes", {}), defaultdict(list), {_format(q): q for q in rungs}
+    for menu in schedule["blocks"]:
+        members = list(menu[0]["assignment"])
+        if members[0] in info.roles:
+            owners = {info.roles[m][:2] for m in members}
+            require(len(owners) == 1, "per-expert tiers need must_understand per_expert_mixed_k")
+            menus[owners.pop()].append((members, menu))
+    experts, cells = sorted(menus), []
+    require(experts, "the PQX schedule has no routed expert")
+    for i, expert in enumerate(experts):
+        for members, menu in menus[expert]:
+            roles = tuple(info.roles[m][2] for m in members)
+            priced = [(rung_of.get(next(iter(o["assignment"].values()))), Fraction(o["loss"])) for o in menu]
+            cells += [(i, roles, q, loss) for q, loss in priced if q is not None]
+            cells += [(i, roles, q, None) for fmt, q in rung_of.items() if any(fmt in escapes.get(m, ()) for m in members)]
+    owners = [pqx_owner_ranks(info.units[menus[e][0][0][0]], info.degree, e) or tuple(range(info.degree)) for e in experts]
+    return experts, owners, menus, cells
+
+
+def pin_routed_rungs(schedule, experts, menus, rungs):
+    """The schedule with one option for each expert stack: every expert at its rung. Dense menus stay."""
+    stacks, names = {}, {q: _format(q) for q in set(rungs)}
+    for expert, rung in zip(experts, rungs, strict=True):
+        for _, menu in menus[expert]:
+            option, = (o for o in menu if set(o["assignment"].values()) == {names[rung]})
+            stacks.setdefault(expert[0], []).append(option)
+    routed = {m for menu in menus.values() for members, _ in menu for m in members}
+    blocks = [menu for menu in schedule["blocks"] if routed.isdisjoint(menu[0]["assignment"])]
+    for parts in stacks.values():
+        blocks.append([parts[0] | dict(
+            assignment={u: f for o in parts for u, f in o["assignment"].items()}, loss=str(sum(Fraction(o["loss"]) for o in parts)),
+            wire_bytes=sum(o["wire_bytes"] for o in parts), resident_bytes=[sum(col) for col in zip(*(o["resident_bytes"] for o in parts))])])
+    return schedule | dict(blocks=blocks)
+
+
+def tier_cases(spec, base, output):
+    """``(solver inputs of each feasible arm, summary)``."""
+    require(spec.keys() <= _FIELDS, f"unsupported PQX solve fields {sorted(spec.keys() - _FIELDS)}")
+    config = TieredDPConfig(tuple(spec["tier_rungs"]), min_rung_q256=spec["min_rung_q256"], prior_beta=0)
+    targets, uniform = spec["target_rungs"], spec.get("uniform_rungs", [])
+    require(len(set(targets)) == len(targets) and len(set(uniform)) == len(uniform) and set(uniform) <= set(config.tier_rungs),
+            "duplicate targets, or a uniform rung outside tier_rungs")
+    plan, schedule = price_campaign(spec, base, output)
+    caps, info = rank_caps(spec, plan), pqx_schedule_info(schedule)
+    experts, owners, menus, cells = routed_menus(schedule, info, config.tier_rungs)
+    losses, available = tier_table(cells, len(experts), config.tier_rungs)
+    arms = {f"tier-{t}": picks for t, (picks, _) in zip(targets, solve_owner_tiers(losses, available, owners, targets, config))}
+    summary = dict(schema=SUMMARY_SCHEMA, inputs=spec, resident_caps=list(caps), experts=len(experts), common_rung="gate, up and down of an expert",
+                   escaped_expert_rungs={str(q): int(n) for q, n in zip(config.tier_rungs, (~available).sum(0))}, arms={})
+    for q in uniform:
+        column = config.tier_rungs.index(q)
+        if available[:, column].all():
+            arms[f"uniform-{q}"] = (q,) * len(experts)
+        else:
+            summary["arms"][f"uniform-{q}"] = dict(status="refused_escaped_cells", experts=[list(experts[e]) for e in (~available[:, column]).nonzero()[0]])
+    cases = {}
+    for name, rungs in arms.items():
+        ref = write(output, f"{name}/schedule.json", codec.encoded(pin_routed_rungs(schedule, experts, menus, rungs)))
+        summary["arms"][name] = dict(routed_mean_bpw=str(Fraction(sum(rungs), 256 * len(rungs))), schedule=ref,
+                                     tier_counts={str(q): n for q, n in sorted(Counter(rungs).items())})
+        cases[name] = dict(receipt=None, expected_scope=None, lane="pqx", schedule=pin(output, ref), workload=decode_workload(),
+                           caps=WorkloadCaps(None, caps, None, None), objective="workload_ms", goal="optimum")
+    return cases, summary, plan
+
+
+def arm_result(document, plan):
+    """The summary row of one solved arm. ``payload_bpp`` counts the stored planes and scales of the quantizable parameters."""
+    if not document["points"]:
+        return dict(status=document["status"], refusal=document["first_refusal"])
+    point, = document["points"]
+    return dict(status=document["status"], loss=point["loss"], loss_scale=document["loss_scale"], wire_bytes=point["wire_bytes"],
+                resident_by_rank=point["resident_by_rank"], payload_bpp=8 * (point["wire_bytes"] - point["breakdown"]["fixed_wire"]) / plan["quantizable_params"])

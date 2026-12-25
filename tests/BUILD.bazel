@@ -43522,6 +43522,28 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "test_pqx_tiered_solve_lib",
+    srcs = [
+        "test_pqx_tiered_solve.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/pact_campaign",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_campaign_plan",
+        "//:prismaquant/pact_routed_tiered_dp",
+        "//:prismaquant/pqx_b2_pool",
+        "//:prismaquant/pqx_schedule",
+        "//:prismaquant/urtq_names",
+        "//:prismaquant/urtq_spec",
+        ":test_pqx_campaign_plan_lib",
+        "@pq_pip//numpy",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
     name = "test_glm_attention_measurement_lib",
     srcs = [
         "test_glm_attention_measurement.py",
@@ -47138,6 +47160,25 @@ pq_py_test(
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_pqx_tiered_solve",
+    path = "tests/test_pqx_tiered_solve.py",
+    library = ":test_pqx_tiered_solve_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_prices",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pq_profile_child",
+        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],

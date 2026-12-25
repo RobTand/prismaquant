@@ -26099,6 +26099,9 @@ The solver divides B2 by its largest active value before it divides by `pf`. It 
 An exact integer-slot DP spends exactly `E * target` q256 for each target, so the mean rate is the target.
 The default targets are the interior tiers and multiples of 32 q256 that the slots reach exactly, at most 16. `target_rungs` overrides them.
 Every tier must be at least `min_rung_q256` (default R512, the 2.0 bpw floor of the modcarry cold-tail study).
+A URTQ1 campaign can set 256 explicitly and use R256 to R896 in half-bit steps.
+The DP takes a mask of admitted cells, so a cell that the row-collapse guard refused is never a choice. Explicit targets are then required.
+`tier_table` builds the matrix from keyed cells. It refuses a missing, repeated or nonfinite cell, and an expert with no admitted tier.
 `max_cold_p95_mult` drops a target when the 95th percentile of the cold half's error ratio exceeds it. The reference sensitivity is interpolated at the target.
 The cold half is the first `ceil(E / 2)` experts in `(pf, expert index)` order. The ratio uses the sensitivity that the mode plans with, so `"routing_only"` reads only the layer median.
 Each emitted tuple is a modeled `routed_class_additive_v1` option with exact resident and wire bytes.
@@ -35941,6 +35944,20 @@ yet, so URTQ1 encoder entries come from an external producer. `CacheKey`
 backend that enforces the ABI checks of the C++ entry points;
 `tests/verify_m3_parity.py` runs the real one on a GPU. The CUDA encoder exists
 for `sm_120` and `sm_121a` only.
+
+**PQX tiers and solve.** `pact_campaign solve` with `lane: "pqx"` prices a campaign and
+solves its arms (`prismaquant/pqx_tiered_solve.py`). `pqx_b2_pool` reads the markers of
+the encoder pool and the receipts of the B2 job. It requires the roster digest of the plan, one guard
+version, one checkpoint, one `b2_fit` draw and mask, one seed and probe count, and the
+tensor digest of each file that the job scored. Each admitted cell needs one B2 on each
+row span of the draw. The rows combine by their active targets. The reader compares
+digests. It does not read the pool payload again.
+A `tier-<q256>` arm gives each expert one rung for gate, up and down. The DP of
+`solve_owner_tiers` spans all layers, and the experts of each rank have the target as
+their mean rate. The exact solver then spends the rest of each rank cap on the dense
+units and reconciles all bytes. The cap is the device less the reserve and the KV of the
+declared context. A `uniform-<q256>` arm is a control. The summary records a control that needs an
+escaped cell as `refused_escaped_cells`, and an arm that does not fit as `infeasible`.
 
 **Stage 2 PQX prices (URTQ step 6).** `assemble_pqx_prices` is the PQX lane. It
 prices each row by measured `b2`. `validate_pqx_assignment` prices resident
