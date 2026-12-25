@@ -333,6 +333,7 @@ def test_expert_name_grammar_parity_between_producer_and_pinned_reader(tmp_path)
     from prismaquant.urtq_spec import validate_pqx_1_0
 
     # 1. Root-level mixed-rate experts.<n>.gate_proj derives per_expert_mixed_k and loads cleanly in vllm-pqx.
+    (tmp_path / "root_mixed").mkdir()
     root_dir = _publish(
         tmp_path / "root_mixed",
         {
@@ -367,6 +368,7 @@ def test_expert_name_grammar_parity_between_producer_and_pinned_reader(tmp_path)
         load_and_validate_checkpoint(bad_dir)
 
     # 2. Bare projection leaf name model.layers.0.mlp.experts.0.gate is refused by both producer and reader.
+    (tmp_path / "bare_gate").mkdir()
     with pytest.raises(ValueError, match="unrecognized MoE projection"):
         _publish(tmp_path / "bare_gate", {"model.layers.0.mlp.experts.0.gate": urtq(4)})
     bare_dir = tmp_path / "bare_gate_wire"
@@ -389,6 +391,39 @@ def test_expert_name_grammar_parity_between_producer_and_pinned_reader(tmp_path)
         validate_pqx_1_0(bare_cfg, bare_sidecar, b_shards, b_markers)
     with pytest.raises(ValueError, match="unknown expert projection"):
         load_and_validate_checkpoint(bare_dir)
+
+    # 3. Duplicate canonical projection aliases (experts.0.down_proj at K4 + experts.0.w2 at K3) never slip past
+    # producer validation without per_expert_mixed_k: producer fails closed on duplicate MoE projection, and the
+    # reader refuses the wire checkpoint when per_expert_mixed_k is absent.
+    (tmp_path / "dup_alias").mkdir()
+    with pytest.raises(ValueError, match="duplicate MoE projection"):
+        _publish(tmp_path / "dup_alias", {"experts.0.down_proj": urtq(4), "experts.0.w2": urtq(3)})
+    dup_dir = tmp_path / "dup_alias_wire"
+    dup_dir.mkdir()
+    leaf4, leaf3 = urtq(4), urtq(3)
+    save_file(
+        {f"experts.0.down_proj.{k}": v for k, v in leaf4.tensors.items()}
+        | {f"experts.0.w2.{k}": v for k, v in leaf3.tensors.items()},
+        str(dup_dir / "model.safetensors"),
+    )
+    dup_cfg = dict(CONFIG, quantization_config=dict(
+        quant_method="pqx", format_version="1.0", compat_profile="pqx-1.0", codebook="urtq1_cubic",
+        must_understand=["custom_rotation", "urtq1"], bits=3.5,
+    ))
+    dup_sidecar = dict(
+        dup_cfg["quantization_config"],
+        leaf_defaults=leaf4.descriptor,
+        leaf_overrides={"experts.0.w2": leaf3.descriptor},
+    )
+    (dup_dir / "config.json").write_text(json.dumps(dup_cfg))
+    (dup_dir / "quantization_config.json.zst").write_bytes(
+        zstandard.ZstdCompressor().compress(json.dumps(dup_sidecar, separators=(",", ":")).encode())
+    )
+    d_shards, d_markers, _, _ = read_checkpoint_headers(dup_dir)
+    with pytest.raises(ValueError, match="duplicate MoE projection"):
+        validate_pqx_1_0(dup_cfg, dup_sidecar, d_shards, d_markers)
+    with pytest.raises(ValueError, match="per_expert_mixed_k"):
+        load_and_validate_checkpoint(dup_dir)
 
 
 def test_pqx_promotion_uses_exact_runtime_bias_dtype_bytes_on_64x32_k4_fp32_fixture(tmp_path):

@@ -333,3 +333,14 @@ def test_expert_leaf_name_grammar_matches_reader_for_bare_projections_and_root_e
     )
     assert "split_gate_up_k" in scfg["quantization_config"]["must_understand"]
     assert validate_pqx_1_0(scfg, ssidecar, sshards, smarkers) == scfg["quantization_config"]["must_understand"]
+
+    # Duplicate canonical MoE projection aliases on the same expert (e.g. down_proj + w2) must fail closed.
+    for tag, dup_leaves in (
+        ("dup_mixed", {"experts.0.down_proj": urtq(4), "experts.0.w2": urtq(3)}),
+        ("dup_same", {"experts.0.down_proj": urtq(4), "experts.0.w2": urtq(4)}),
+        ("dup_plain", {"experts.0.down_proj": bf16_leaf, "experts.0.w2": urtq(4)}),
+    ):
+        dup_out = tmp_path / tag
+        with pytest.raises(ValueError, match="duplicate MoE projection"):
+            compile_pqx_release(dup_out, dup_leaves, config=CONFIG, private=PRIVATE, sidecar_compression="gzip")
+        assert not dup_out.exists()
