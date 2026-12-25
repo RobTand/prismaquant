@@ -180,6 +180,13 @@ _FLOAT_DTYPES = ("F16", "BF16", "F32")
 _GDN_AUXILIARY = {"A_log", "dt_bias"}
 
 
+def is_urtq1_a16_only_leaf(leaf: str) -> bool:
+    """True when ``vllm-pqx`` restricts ``leaf`` to A16 activations (output heads and routed MoE experts)."""
+    from .pqx_spec import resolve_moe_expert_role
+
+    return leaf.rsplit(".", 1)[-1] == "lm_head" or resolve_moe_expert_role(leaf) is not None
+
+
 def tensor_owner(key):
     """The leaf that owns a physical tensor key: ``<leaf>.ext.<x>`` or ``<leaf>.<suffix>``."""
     if ".ext." in key:
@@ -263,6 +270,8 @@ def derive_pqx_tokens(qcfg, shard_headers, markers):
                                    f"{leaf} activation_bits={wire_bits} conflicts with activation_format={act_fmt!r}")
                 eff_bits = wire_bits if wire_bits is not None else URTQ1_ACTIVATION_FORMAT_BITS[act_fmt]
                 if eff_bits < 16:
+                    _check_urtq(not is_urtq1_a16_only_leaf(leaf),
+                               f"{leaf} requires A16 activations (output heads and routed experts disallow low-bit activations)")
                     required.add(URTQ1_ACTIVATION_TOKEN)
         elif fmt in _LEGACY_SUFFIX:
             trellis = "ext.trellis" if "ext.trellis" in own else "trellis"

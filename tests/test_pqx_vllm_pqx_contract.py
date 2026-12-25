@@ -260,6 +260,47 @@ def test_live_census_gate_is_exact_and_checks_reserved_delta():
         pqx_runtime.require_census(resident, {}, 160, urtq_selected=True)
 
 
+def test_live_census_filters_by_device_for_cpu_offloaded_embed_tokens():
+    """Astra P1 #1: census(root, device='cuda') excludes CPU-offloaded embed_tokens during 0 B GPU reconciliation."""
+    from types import SimpleNamespace
+    from vllm_pqx import ops
+
+    class _FakeStorage:
+        def __init__(self, ptr, size):
+            self._ptr, self._size = ptr, size
+
+        def data_ptr(self):
+            return self._ptr
+
+        def nbytes(self):
+            return self._size
+
+    class _FakeDeviceTensor:
+        def __init__(self, dev, ptr, size):
+            self.device = torch.device(dev)
+            self._storage = _FakeStorage(ptr, size)
+
+        def untyped_storage(self):
+            return self._storage
+
+    gpu_weight = _FakeDeviceTensor("cuda:0", 0x1000, 256)
+    gpu_alias = _FakeDeviceTensor("cuda:0", 0x1000, 256)  # shared storage deduplicated once
+    root = torch.nn.Module()
+    root.body = torch.nn.Module()
+    root.body._pqx_urtq1_plans = (SimpleNamespace(plan=SimpleNamespace(resident_tensors=lambda: (gpu_weight, gpu_alias))),)
+    root.body._pqx_routes = (("urtq1", "native"),)
+    root.embed_tokens = torch.nn.Module()
+    root.embed_tokens.register_parameter("weight", torch.nn.Parameter(torch.zeros(64, dtype=torch.bfloat16), requires_grad=False))
+
+    total_bytes, routes = pqx_runtime.census(root)
+    assert total_bytes == 256 + 128 and routes == {"urtq1": {"native": 1, "fallback": 0, "plain": 0}}
+    assert pqx_runtime.census(root, device="cuda")[0] == 256
+    assert pqx_runtime.census(root, device="cuda:0")[0] == 256
+    assert pqx_runtime.census(root, device="cuda:1")[0] == 0
+    assert pqx_runtime.census(root, device="cpu")[0] == 128
+    assert pqx_runtime.resident_bytes_by_device(root) == {"cuda:0": 256, "cpu": 128} == ops.resident_bytes_by_device(root)
+
+
 def test_a_sharded_release_keeps_each_leaf_whole_for_stage4_and_the_reader(tmp_path):
     """R2 #9: K = 2048, N = 1024 at 1 MiB shards. The 1,048,576 B trellis fills a shard and its scales and marker stay
     in it, so both Stage 4 fit arms enter that shard, and the pinned reader loads the sharded release."""
@@ -675,3 +716,55 @@ def test_compiled_zstd_compact_release_round_trips_through_pact_activation_modes
     stage_a_supported = vllm_spec.SUPPORTED_TOKENS - {"per_leaf_activation_precision_v2"}
     with pytest.raises(ValueError, match="unsupported must_understand"):
         load_and_validate_checkpoint(out, supported_tokens=stage_a_supported)
+
+
+def test_single_trellis_expert_projection_and_a16_only_roles_match_vllm_pqx(tmp_path):
+    """Astra P1 #2 & P2 #1: single-projection gate_proj omits split_gate_up_k, and lm_head/routed experts refuse low-bit activations."""
+    from dataclasses import replace
+    from vllm_pqx import ops
+    from prismaquant.pact_activation_modes import write_checkpoint
+
+    # P2 #1: gate_proj=URTQ1_K4 + up_proj=BF16 has only one trellis rate -> no split_gate_up_k in producer or reader.
+    bf16 = pinned_leaf(dict(quant_format="bf16"), {"weight": torch.ones(16, 32, dtype=torch.bfloat16)}, 512)
+    (tmp_path / "single_proj").mkdir()
+    single_out = _publish(
+        tmp_path / "single_proj",
+        {"experts.0.gate_proj": urtq(4), "experts.0.up_proj": bf16},
+    )
+    single_cfg = json.loads((single_out / "config.json").read_text())
+    assert "split_gate_up_k" not in single_cfg["quantization_config"]["must_understand"]
+    single_spec = _load(single_out)
+    assert "split_gate_up_k" not in single_spec.must_understand
+
+    # P1 #2: low-bit activations on lm_head or routed experts are refused before export (matching vllm_pqx.ops.require_a16_role).
+    (tmp_path / "a16_roles").mkdir()
+    role_out = tmp_path / "a16_roles" / "release"
+    compile_pqx_release(
+        role_out,
+        {Q: urtq(4), "lm_head": urtq(4), f"{EXPERTS}.0.gate_proj": urtq(4)},
+        config=dict(CONFIG, tie_word_embeddings=False),
+        private=PRIVATE,
+        sidecar_compression="zstd",
+        passthrough={"model.norm.weight": torch.ones(32, dtype=torch.bfloat16)},
+    )
+    with pytest.raises(ValueError, match="A16"):
+        write_checkpoint(role_out, tmp_path / "bad_head", {Q: "bf16", "lm_head": "int8", f"{EXPERTS}.0.gate_proj": "bf16"},
+                         verify_runtime=True)
+    with pytest.raises(ValueError, match="A16"):
+        write_checkpoint(role_out, tmp_path / "bad_expert", {Q: "bf16", "lm_head": "bf16", f"{EXPERTS}.0.gate_proj": "fp8_e4m3"},
+                         verify_runtime=True)
+    # Direct compile_pqx_release with low-bit activation_format on lm_head / routed expert also fails closed.
+    low_leaf = urtq(4)
+    low_leaf = replace(low_leaf, descriptor=dict(low_leaf.descriptor, activation_format="int8"))
+    with pytest.raises(ValueError, match="A16"):
+        compile_pqx_release(tmp_path / "bad_pub_head", {"lm_head": low_leaf},
+                            config=dict(CONFIG, tie_word_embeddings=False), private=PRIVATE, sidecar_compression="zstd")
+    with pytest.raises(ValueError, match="A16"):
+        compile_pqx_release(tmp_path / "bad_pub_expert", {f"{EXPERTS}.0.gate_proj": low_leaf},
+                            config=CONFIG, private=PRIVATE, sidecar_compression="zstd")
+    # Valid A16 on lm_head/expert + low-bit on dense Q passes both producer and vllm_pqx reader + bind-time require_a16_role.
+    ok_act = tmp_path / "ok_roles_act"
+    write_checkpoint(role_out, ok_act, {Q: "int8", "lm_head": "bf16", f"{EXPERTS}.0.gate_proj": "bf16"}, verify_runtime=True)
+    ok_spec = _load(ok_act)
+    ops.require_a16_role("lm_head", "output heads", (ok_spec.leaves["lm_head"],))
+    ops.require_a16_role(EXPERTS, "routed experts", (ok_spec.leaves[f"{EXPERTS}.0.gate_proj"],))

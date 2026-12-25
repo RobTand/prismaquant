@@ -82,16 +82,26 @@ def stacked_admitted(codecs):
     return contract().stacked_codec_set_admitted(tuple(codecs))
 
 
-def census(root):
+def census(root, *, device=None):
     """``(resident bytes, route counts)`` of one rank's live module tree, read through the pinned plugin APIs.
 
-    ``resident_tensors(root, recurse=True)`` returns one owning tensor per live storage; bytes are the storages'
-    lengths in this process. Workspace is a separate scope and is not included."""
+    ``resident_tensors(root, recurse=True, device=device)`` returns one owning tensor per live storage; bytes are the
+    storages' lengths in this process. Pass ``device="cuda"`` (or ``"cuda:0"``) when reconciling GPU VRAM against
+    solver ``resident_by_rank`` so CPU-offloaded ``embed_tokens`` or pinned-host PLE buffers are excluded. Workspace
+    is a separate scope and is not included."""
     from vllm_pqx import ops
 
     contract()
-    tensors = ops.resident_tensors(root, recurse=True)
+    tensors = ops.resident_tensors(root, recurse=True, device=device)
     return sum(t.untyped_storage().nbytes() for t in tensors), ops.urtq1_route_census(root)
+
+
+def resident_bytes_by_device(root):
+    """Deduplicated live storage bytes partitioned by device string (e.g. ``cuda:0`` vs ``cpu``)."""
+    from vllm_pqx import ops
+
+    contract()
+    return ops.resident_bytes_by_device(root, recurse=True)
 
 
 def device_memory_census(device=None):

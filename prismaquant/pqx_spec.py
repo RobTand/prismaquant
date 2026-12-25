@@ -507,7 +507,7 @@ def moe_cohort_tokens(assignments, gated):
     tokens = []
     if mixed_cohorts:
         tokens.append("per_expert_mixed_k")
-    if gated and any(r.get("gate") != r.get("up") for r in experts.values()):
+    if gated and any("gate" in r and "up" in r and r["gate"] != r["up"] for r in experts.values()):
         tokens.append("split_gate_up_k")
     return tuple(tokens), experts, mixed_cohorts
 

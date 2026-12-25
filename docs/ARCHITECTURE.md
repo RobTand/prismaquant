@@ -35968,9 +35968,11 @@ via `torch.ops.vllm.pqx_ple_decode` with stride/contiguity/non-neg/binding-ident
 verification and exception-safe stream-sync + `_host_emptyCache()` teardown).
 Placement admission prices the host allocation against `CachingHostAllocator`'s
 power-of-2 pinned slabs (`_pinned_alloc_bytes`: e.g. `16 GiB` for K4, `32 GiB`
-for K8) and falls back to eager async double-buffered `fd_pread` / `rdma`
-streaming (`use_pinned_host_cache=False`, `pinned_host_cache_bytes=0`) when host
-RAM cannot hold the full slab. Unified-memory and unknown topologies
+for K8). Explicit `PQX_PLE_SOURCE=pinned_ram` fails closed when host RAM cannot
+hold the full slab, whereas `auto` placement falls back to async double-buffered
+`fd_pread` / `rdma` streaming (`use_pinned_host_cache=False`,
+`pinned_host_cache_bytes=0`); file (`fd_pread`) and RDMA streaming require eager
+execution (`--enforce-eager`). Unified-memory and unknown topologies
 (`is_uma is not False`, e.g. GB10 / Strix Halo) refuse host-RAM spill tiers
 because device and host share one physical memory pool.
 

@@ -186,3 +186,50 @@ def test_a_plain_owner_can_hold_the_gdn_auxiliary_pair_and_no_other_set():
             derive(*names)
     with pytest.raises(ValueError, match="plain dtype"):
         derive("A_log", "dt_bias", dtype="I64")
+
+
+def test_output_heads_and_routed_experts_reject_low_bit_activations():
+    """Astra P1 #2: producer spec refuses low-bit activations on lm_head and routed experts (matching vllm-pqx)."""
+    marker = urtq_spec.URTQ1_MARKER.to_bytes(4, "little")
+
+    def _derive(leaf, extra_meta):
+        desc = dict(urtq_spec.leaf_descriptor(4, "fp16"), **extra_meta)
+        tensors = {
+            f"{leaf}.ext.trellis": dict(dtype="I16", shape=[2, 1, 64]),
+            f"{leaf}.su": dict(dtype="F16", shape=[32]),
+            f"{leaf}.sv": dict(dtype="F16", shape=[16]),
+            f"{leaf}.urtq1": dict(dtype="I32", shape=[]),
+        }
+        return urtq_spec.derive_pqx_tokens(
+            dict(tensor_storage={leaf: desc}),
+            {"s": dict(tensors=tensors)},
+            {f"{leaf}.urtq1": marker},
+        )
+
+    a16_only = (
+        "lm_head",
+        "model.lm_head",
+        "mtp.lm_head",
+        "model.layers.0.mlp.experts.0.gate_proj",
+        "experts.0.w2",
+    )
+    for leaf in a16_only:
+        for bad_meta in (
+            dict(activation_format="int8"),
+            dict(activation_format="fp8_e4m3"),
+            dict(activation_format="nvfp4"),
+            dict(activation_format="iu4"),
+            dict(activation_bits=8),
+            dict(activation_bits=4),
+        ):
+            with pytest.raises(ValueError, match="A16 activations"):
+                _derive(leaf, bad_meta)
+        # Explicit A16 (bf16 / fp16 / 16) and omitted activation fields remain accepted.
+        for ok_meta in ({}, dict(activation_format="bf16"), dict(activation_format="fp16"), dict(activation_bits=16)):
+            req, codecs = _derive(leaf, ok_meta)
+            assert req == ["custom_rotation", "urtq1"] and codecs == {"urtq1"}
+
+    # Dense leaves (including shared_expert and dense MLP gate_proj) remain allowed to declare low-bit activations.
+    for dense in ("model.layers.0.self_attn.q_proj", "model.layers.0.mlp.gate_proj", "model.layers.0.mlp.shared_expert.gate_proj"):
+        req, _ = _derive(dense, dict(activation_format="int8"))
+        assert urtq_spec.URTQ1_ACTIVATION_TOKEN in req

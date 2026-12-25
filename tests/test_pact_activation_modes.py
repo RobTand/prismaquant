@@ -144,6 +144,31 @@ def test_declare_sets_each_leaf_to_the_assignment_and_removes_old_declarations()
     assert storage["q"] == storage["k"] == leaf
 
 
+def test_output_heads_and_routed_experts_refuse_low_bit_activation_modes():
+    """Astra P1 #2: declare() and group_options() fail closed on low-bit modes for lm_head and routed experts."""
+    leaf = {"quant_format": "urtq1", "bits_per_weight": 4.0, "stored_tensors": {"w.su": {"n_bytes": 32}}}
+    dense = "model.layers.0.mlp.shared_expert.gate_proj"
+    for a16_leaf in ("lm_head", "model.lm_head", "model.layers.0.mlp.experts.0.gate_proj", "experts.0.w2"):
+        storage = {dense: dict(leaf), a16_leaf: dict(leaf)}
+        for bad_fmt in ("int8", "fp8_e4m3", "nvfp4", "iu4"):
+            with pytest.raises(ValueError, match="A16 activations"):
+                declare(storage, ["urtq1"], {dense: "int8", a16_leaf: bad_fmt})
+            # Failure must not partially mutate storage.
+            assert storage[dense] == leaf and storage[a16_leaf] == leaf
+            with pytest.raises(ValueError, match="A16 activations"):
+                group_options(
+                    {"g": (a16_leaf,)},
+                    {a16_leaf: {bad_fmt: 0.1}},
+                    {"g": {(A16,): 100, (bad_fmt,): 50}},
+                    (A16, bad_fmt),
+                )
+        # A16 on the restricted leaf with low-bit on dense shared_expert succeeds cleanly.
+        assert declare(storage, ["urtq1"], {dense: "int8", a16_leaf: A16}) == ["per_leaf_activation_precision_v2", "urtq1"]
+        assert storage[dense]["activation_format"] == "int8" and "activation_format" not in storage[a16_leaf]
+        opts = group_options({"g": (a16_leaf,)}, {a16_leaf: {}}, {"g": {(A16,): 100}}, (A16,))
+        assert opts == {"g": {(A16,): (0.0, 100)}}
+
+
 def measured_rows(costs, noise, runs=3, each=60, seed=5):
     rng = random.Random(seed)
     rows = []

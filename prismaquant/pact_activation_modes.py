@@ -37,7 +37,7 @@ from .pqx_spec import (
 )
 from .measured_runtime_prices import RuntimeResources
 from . import pqx_runtime
-from .urtq_spec import URTQ1_ACTIVATION_TOKEN, tensor_owner
+from .urtq_spec import URTQ1_ACTIVATION_TOKEN, is_urtq1_a16_only_leaf, tensor_owner
 
 A16 = "bf16"
 TOKEN = URTQ1_ACTIVATION_TOKEN
@@ -114,6 +114,9 @@ def group_options(groups: Groups, costs: LeafCosts, latency_ns: Latencies, forma
             if isinstance(ns, bool) or not isinstance(ns, int) or ns <= 0:
                 raise ValueError(f"{group}@{tup}: the latency must be a positive integer of ns")
             if set(tup) <= set(formats):
+                for leaf, fmt in zip(leaves, tup):
+                    if fmt != A16 and is_urtq1_a16_only_leaf(leaf):
+                        raise ValueError(f"{group}@{tup}: {leaf} requires A16 activations")
                 loss = [0.0 if fmt == A16 else costs[leaf][fmt] for leaf, fmt in zip(leaves, tup)]
                 if not all(math.isfinite(c) and c >= 0 for c in loss):
                     raise ValueError(f"{group}@{tup}: a leaf cost is negative or not finite")
@@ -174,6 +177,9 @@ def declare(tensor_storage: dict, must_understand: Sequence[str], modes: Mapping
         raise ValueError(f"the assignment must name every URTQ1 leaf: missing {sorted(urtq1 - set(modes))[:3]}, not URTQ1 {sorted(set(modes) - urtq1)[:3]}")
     if not set(modes.values()) <= set(ACTIVATION_FORMATS):
         raise ValueError(f"unknown activation format in {sorted(set(modes.values()))}")
+    bad_a16 = sorted(leaf for leaf, fmt in modes.items() if fmt != A16 and is_urtq1_a16_only_leaf(leaf))
+    if bad_a16:
+        raise ValueError(f"output heads and routed experts require A16 activations, got low-bit modes for {bad_a16[:3]}")
     for leaf, fmt in modes.items():
         for field in ("activation_bits", "activation_format"):
             tensor_storage[leaf].pop(field, None)
