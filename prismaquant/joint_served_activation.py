@@ -73,9 +73,9 @@ def static_activation_contract_for(fmt, *, structure: str | None = None):
             from .pqx_rates import parse_exl3_format_name
             parse_exl3_format_name(canonical)
             return None
-        if family.id == "utq1":  # fp16_unquantized: a valid UTQ1 name has no static activation scale.
-            from .utq_names import parse_utq_format_name
-            parse_utq_format_name(canonical)
+        if family.id == "urtq1":  # fp16_unquantized: a valid URTQ1 name has no static activation scale.
+            from .urtq_names import parse_urtq_format_name
+            parse_urtq_format_name(canonical)
             return None
         if family.id != "tessera":
             raise KeyError(

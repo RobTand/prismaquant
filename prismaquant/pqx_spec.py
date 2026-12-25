@@ -1,4 +1,4 @@
-"""PQX safetensors 1.0: byte counts, sidecars, partitions and the wire grammar of the legacy trellis. ``utq_spec`` owns UTQ1."""
+"""PQX safetensors 1.0: byte counts, sidecars, partitions and the wire grammar of the legacy trellis. ``urtq_spec`` owns URTQ1."""
 import copy
 import gzip
 import json

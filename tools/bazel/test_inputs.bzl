@@ -53,7 +53,7 @@ TEST_INPUTS = {
         data = ["//:files/prismaquant"],
         reason = "it scans every prismaquant module for imports of tools.",
     ),
-    "//tests:test_pact_utq_solve": struct(
+    "//tests:test_pact_urtq_solve": struct(
         deps = ["@vllm_pqx_src//:vllm_pqx"],
         reason = "PQX contract lane test validating Stage 2 fused-group solve against the pinned vllm-pqx runtime contract.",
     ),

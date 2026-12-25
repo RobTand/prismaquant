@@ -1,6 +1,6 @@
 """Compile a PQX pool into a released checkpoint: PQX safetensors 1.0.
 
-``compile_pqx_checkpoint`` and ``compile_pqx_release`` write a ``pqx-1.0`` release of UTQ1, native FP8 and BF16 leaves.
+``compile_pqx_checkpoint`` and ``compile_pqx_release`` write a ``pqx-1.0`` release of URTQ1, native FP8 and BF16 leaves.
 ``compile_checkpoint`` writes a legacy mul1 release with exllamav3 1.7.4 ``compile_model``. Its ``model_stc=True`` mode has
 no dropped-tensor guard, so each emitted tensor is checked here against the source and pool inventory. Each shard has a
 4096 B aligned header and tiered tensor order from one ``pq-io-rs`` ``write_concat`` pass. The emitted headers give
@@ -116,7 +116,7 @@ def write_aligned_shard(destination, parts, *, metadata=None, align_bytes=ALIGN_
 def read_checkpoint_headers(directory):
     """``(shard_headers, marker_bytes_map, data_starts_by_file, file_sizes)`` of one checkpoint directory.
 
-    Only header bytes and the four bytes of each ``.mul1`` or ``.utq1`` marker are read. ``shard_headers`` has the form
+    Only header bytes and the four bytes of each ``.mul1`` or ``.urtq1`` marker are read. ``shard_headers`` has the form
     ``validate_strict_exllamav3_1_7`` takes. Ring sidecars are not model shards. Symlinks, other files, gaps in the
     shard series and keys in two shards are refused.
     """
@@ -141,7 +141,7 @@ def read_checkpoint_headers(directory):
                 for key, record in header.items():
                     if owner.setdefault(key, name) != name:
                         raise ValueError(f"tensor {key} is in both {owner[key]} and {name}")
-                    if key.endswith((".mul1", ".utq1")):
+                    if key.endswith((".mul1", ".urtq1")):
                         begin, end = record["data_offsets"]
                         markers[key] = os.pread(fd, min(end - begin, MUL1_MARKER_BYTES), start + begin)
             finally:
@@ -1215,10 +1215,10 @@ class PqxLeaf:
 def pqx_leaf(key, tensors, pins, params):
     """The ``pqx-1.0`` leaf of one pool entry. Extended legacy leaves become ``rtq1``; both legacy forms carry the
     integer ``mul1_multiplier`` the reader requires."""
-    from . import utq_spec
+    from . import urtq_spec
 
-    if key.quant_format == utq_spec.QUANT_FORMAT:
-        desc = utq_spec.leaf_descriptor(key.rate, key.scale_dtype)
+    if key.quant_format == urtq_spec.QUANT_FORMAT:
+        desc = urtq_spec.leaf_descriptor(key.rate, key.scale_dtype)
     elif key.descriptor.quant_format != EXTENDED_FORMAT:
         desc = dict(quant_format="mul1", bits_per_weight=_whole(key.rate), mul1_multiplier=MUL1_MULTIPLIER)
     else:
@@ -1261,7 +1261,7 @@ def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None
     parameters, BF16 leaves included) derive from the emitted tensors; and the metadata scan refuses ``private``."""
     import torch
     from safetensors.torch import save_file
-    from .utq_spec import (DESCRIPTOR_FIELDS, PQX_SUMMARY, QUANT_FORMAT, derive_pqx_tokens,
+    from .urtq_spec import (DESCRIPTOR_FIELDS, PQX_SUMMARY, QUANT_FORMAT, derive_pqx_tokens,
                             summary_codebook, tensor_owner, validate_pqx_1_0)
 
     output_dir, passthrough = Path(output_dir), dict(passthrough or {})
@@ -1296,7 +1296,7 @@ def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None
                        "tensor names": sorted(planes | passthrough)}, private)
     codecs = {e.descriptor["quant_format"] for e in leaves.values()} & {QUANT_FORMAT, "rtq1", "mul1"}
     payload = sum(t.numel() * t.element_size() for e in leaves.values() for s, t in e.tensors.items()
-                  if s not in ("utq1", "mul1"))
+                  if s not in ("urtq1", "mul1"))
     tensors = {k: t.detach().contiguous().cpu() for k, t in (planes | passthrough).items()}
     with TemporaryDirectory(dir=output_dir.parent, prefix=f".{output_dir.name}-") as tmp:
         raw, release = Path(tmp, "raw.safetensors"), Path(tmp, "release")
@@ -1362,11 +1362,11 @@ def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None
 
 def _key_format(key):
     """The PACT format name that a pool key encodes."""
-    from .utq_spec import QUANT_FORMAT, format_utq_name
+    from .urtq_spec import QUANT_FORMAT, format_urtq_name
     from .pqx_spec import format_exl3_name
 
     if key.quant_format == QUANT_FORMAT:
-        return format_utq_name(key.rate)
+        return format_urtq_name(key.rate)
     if key.quant_format == EXTENDED_FORMAT:
         r = key.descriptor.resolved
         return f"EXL3_EXT_KA{r.ka}_M{r.mask:04X}"
@@ -1377,7 +1377,7 @@ def compile_pqx_checkpoint(source_dir, pool, allocation, output_dir, *, private,
                            shard_size_mb=4096):
     """Compile a selected PQX allocation over a source checkpoint into a ``pqx-1.0`` release.
 
-    ``allocation`` maps each selected leaf to ``{"format", "cache_key"?, "size"?, "sha256"?}``. A trellis leaf (UTQ1
+    ``allocation`` maps each selected leaf to ``{"format", "cache_key"?, "size"?, "sha256"?}``. A trellis leaf (URTQ1
     or the mul1/RTQ1 comparison control) reads its winning pool entry, the Stage 1b fold included, and pins each plane
     to the pool's own digests; a native leaf (``BF16``, ``FP8_E4M3``, ``FP8_E4M3_BLOCK``)
     encodes deterministically from the source weight and pins every emitted plane. Every other source tensor

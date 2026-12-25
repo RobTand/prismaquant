@@ -505,8 +505,8 @@ def test_stage1_decode_always_a16_identity_binding_across_join_and_prices(tmp_pa
     }))
     src_ref = write(jroot, "sources.json", codec.encoded({"model.safetensors": "1" * 64}))
     topo = dict(blocks=[
-        dict(layer=0, module="m0", members=[u0], candidate_formats=[["UTQ1_KA3_M0000", "UTQ1_KA3_M0000"]]),
-        dict(layer=1, module="m1", members=[u1], candidate_formats=[["UTQ1_KA3_M0000", "UTQ1_KA3_M0000"]]),
+        dict(layer=0, module="m0", members=[u0], candidate_formats=[["URTQ1_KA3_M0000", "URTQ1_KA3_M0000"]]),
+        dict(layer=1, module="m1", members=[u1], candidate_formats=[["URTQ1_KA3_M0000", "URTQ1_KA3_M0000"]]),
     ])
     topo_ref = write(jroot, "topo.json", codec.encoded(topo))
     plan = dict(topology_sha256=topo_ref["sha256"], fixed_members={}, stacks={})
@@ -520,7 +520,7 @@ def test_stage1_decode_always_a16_identity_binding_across_join_and_prices(tmp_pa
         wblob = write(sdir, "w.bin", blob_bytes)
         wrec = dict(file="w.bin", blob_sha256=wblob["sha256"], source_wire_sha256=wblob["sha256"],
                     blob_bytes=len(blob_bytes))
-        cache_ref = write(sdir, "cache.json", codec.encoded(dict(catalog={"UTQ1_KA3_M0000": {unit_name: wrec}})))
+        cache_ref = write(sdir, "cache.json", codec.encoded(dict(catalog={"URTQ1_KA3_M0000": {unit_name: wrec}})))
         sens_doc = dict(
             plan_inputs_sha256=plan_ref["sha256"],
             weights_sha256="1" * 64,
@@ -536,7 +536,7 @@ def test_stage1_decode_always_a16_identity_binding_across_join_and_prices(tmp_pa
             probe_distribution="rademacher",
             components=["W", "A", "WA"],
             weight_delta_contract="fp32_render_and_delta_with_fp32_accumulation",
-            per_unit={unit_name: {"UTQ1_KA3_M0000": dict(b2=1.0, wire_sha256=wblob["sha256"], shape=[128, 128])}},
+            per_unit={unit_name: {"URTQ1_KA3_M0000": dict(b2=1.0, wire_sha256=wblob["sha256"], shape=[128, 128])}},
             **({"decode_always_a16": True} if sens_flag else {}),
         )
         sens_ref = write(sdir, "sensitivity.json", codec.encoded(sens_doc))

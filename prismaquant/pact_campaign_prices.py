@@ -240,9 +240,9 @@ def slowest_rank_isolated(rank_trials, phases):
 def allowed_decoder_rates(allowed_formats, family, contract):
     """The decoder rates of one lane in an allowed-format list. A raw or MCW1 lookup format has no decoder rate."""
     from .pact_campaign_roles import format_lane
-    from .utq_spec import FAMILY as UTQ_FAMILY
+    from .urtq_spec import FAMILY as URTQ_FAMILY
     from .exl3_lane import EXTENDED_FAMILY, FAMILY
-    prefix = {FAMILY: "EXL3_", EXTENDED_FAMILY: "EXL3_EXT_", UTQ_FAMILY: "UTQ1_"}.get(family, "TESSERA_")
+    prefix = {FAMILY: "EXL3_", EXTENDED_FAMILY: "EXL3_EXT_", URTQ_FAMILY: "URTQ1_"}.get(family, "TESSERA_")
     return {rate for f in allowed_formats if f.startswith(prefix) and not (family == FAMILY and f.startswith("EXL3_EXT_"))
             and not is_mcw1_format(f)
             for owner, activation, rate in [format_lane(f)] if (owner, activation) == (family, contract)}
@@ -432,8 +432,8 @@ def _apply_pqx_zero_visit_prior(units, costs, visits, routing_mass, unrouted, sp
 
 
 def assemble_pqx_prices(spec, base, output):
-    """The PQX lane: UTQ1, native FP8, BF16 and legacy EXL3 (mul1/RTQ1) rows, all priced by measured B2."""
-    from .utq_spec import is_utq_format_name, parse_utq_format_name
+    """The PQX lane: URTQ1, native FP8, BF16 and legacy EXL3 (mul1/RTQ1) rows, all priced by measured B2."""
+    from .urtq_spec import is_urtq_format_name, parse_urtq_format_name
     from .pqx_spec import NATIVE_LEAF_FORMATS, pqx_check_partition, parse_exl3_format_name
     from .pact_continuous_surface import measurement_protocol, require_b2_measurement, require_one_weight_delta
     from .pact_v2_binder import (PQX_BYTE_SCOPE, PQX_COMPAT_STRICT, pqx_fixed_bytes, pqx_schedule_policy,
@@ -489,21 +489,21 @@ def assemble_pqx_prices(spec, base, output):
             shape = [unit["out_features"], unit["in_features"]]
             costs[name] = {}
             for fmt, row in menu.items():
-                rate = (None if fmt in NATIVE_LEAF_FORMATS else parse_utq_format_name(fmt) if is_utq_format_name(fmt)
+                rate = (None if fmt in NATIVE_LEAF_FORMATS else parse_urtq_format_name(fmt) if is_urtq_format_name(fmt)
                         else extended_assignment_rate(fmt, compat_profile, tokens).k if fmt.startswith("EXL3_EXT_")
                         else parse_exl3_format_name(fmt))
                 require_b2_measurement(row)
                 b2 = row["b2"]
                 require(type(b2) in (int, float) and isfinite(b2) and b2 >= 0 and row.get("shape", shape) == shape,
                         f"invalid B2 at {name}/{fmt}")
-                if is_utq_format_name(fmt):  # B2 is second order and does not see a collapsed output row.
-                    require("guard" in row, f"{name}/{fmt}: an UTQ1 price row without its row-collapse verdict")
+                if is_urtq_format_name(fmt):  # B2 is second order and does not see a collapsed output row.
+                    require("guard" in row, f"{name}/{fmt}: an URTQ1 price row without its row-collapse verdict")
                     if row["guard"]["reasons"]:
                         escapes.setdefault(name, {})[fmt] = row["guard"]
                         continue
                 if half or type(rate) is not float:
                     costs[name][fmt] = row
-            require(costs[name], f"{name}: every UTQ1 rate escapes; give it a native FP8 or BF16 format")
+            require(costs[name], f"{name}: every URTQ1 rate escapes; give it a native FP8 or BF16 format")
     require(costs.keys() == units.keys() and costs, "incomplete PQX B2 unit roster")
     zero_visit_prior = _apply_pqx_zero_visit_prior(units, costs, visits, routing_mass, unrouted, spec)
     fixed = {k: spec[k] for k in ("fixed_wire", "fixed_resident", "embedding", "ngram", "tables", "unified_memory") if k in spec}

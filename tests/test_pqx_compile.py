@@ -10,49 +10,49 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from prismaquant.utq_spec import validate_pqx_1_0
+from prismaquant.urtq_spec import URTQ1_MARKER, validate_pqx_1_0
 from prismaquant.pqx_cache import PqxCache
 from prismaquant.pqx_compile import (plane_sha256, compile_pqx_checkpoint, compile_pqx_release, pqx_leaf,
                                       read_checkpoint_headers, scan_provenance)
 from prismaquant.pqx_pool import CacheKey
 from prismaquant.pqx_spec import MUL1_MULTIPLIER, read_pqx_sidecar, validate_strict_exllamav3_1_7
 
-from tests.pqx_release_fixtures import CONFIG, GEN, K, PRIVATE, Q, V, utq, pinned_leaf, release, rtq1
+from tests.pqx_release_fixtures import CONFIG, GEN, K, PRIVATE, Q, V, urtq, pinned_leaf, release, rtq1
 
 
-def test_pure_utq1_release_matches_the_wire_contract(tmp_path):
+def test_pure_urtq1_release_matches_the_wire_contract(tmp_path):
     """T-WIRE-1: summary, physical headers, marker bytes, the derived token union and an explicit plain owner."""
-    out, cfg, sidecar, shards, markers, starts = release(tmp_path, {Q: utq(4.5), K: utq(2)})
+    out, cfg, sidecar, shards, markers, starts = release(tmp_path, {Q: urtq(4.5), K: urtq(2)})
     summary = cfg["quantization_config"]
     assert {k: summary[k] for k in ("quant_method", "format_version", "compat_profile", "codebook", "must_understand")} == dict(
-        quant_method="pqx", format_version="1.0", compat_profile="pqx-1.0", codebook="utq1_cubic",
-        must_understand=["custom_rotation", "utq1"])
+        quant_method="pqx", format_version="1.0", compat_profile="pqx-1.0", codebook="urtq1_cubic",
+        must_understand=["custom_rotation", "urtq1"])
     assert summary["bits"] == 8 * (2 * 1 * 72 * 2 + 96 + 2 * 1 * 32 * 2 + 96) / (2 * 512)
-    assert sidecar["leaf_defaults"]["quant_format"] == "utq1" and sidecar["leaf_overrides"]["model.norm"] == {
+    assert sidecar["leaf_defaults"]["quant_format"] == "urtq1" and sidecar["leaf_overrides"]["model.norm"] == {
         "quant_format": "bf16"}
     assert "_name_or_path" not in cfg and (out / "quantization_config.json.gz").exists()
     tensors = shards["model.safetensors"]["tensors"]
     assert (tensors[f"{Q}.ext.trellis"]["dtype"], tensors[f"{Q}.ext.trellis"]["shape"]) == ("I16", [2, 1, 72])
     assert not {f"{Q}.mul1", f"{Q}.trellis", f"{Q}.suh", f"{Q}.svh"} & tensors.keys()
     raw = (out / "model.safetensors").read_bytes()
-    begin = starts["model.safetensors"] + tensors[f"{Q}.utq1"]["data_offsets"][0]
-    assert raw[begin:begin + 4] == b"UTQ1" == markers[f"{Q}.utq1"]
-    assert validate_pqx_1_0(cfg, sidecar, shards, markers) == ["custom_rotation", "utq1"]
+    begin = starts["model.safetensors"] + tensors[f"{Q}.urtq1"]["data_offsets"][0]
+    assert URTQ1_MARKER == 0x31515455 and raw[begin:begin + 4] == URTQ1_MARKER.to_bytes(4, "little") == markers[f"{Q}.urtq1"]
+    assert validate_pqx_1_0(cfg, sidecar, shards, markers) == ["custom_rotation", "urtq1"]
 
 
 def test_hybrid_bf16_scale_and_bf16_leaf_releases_derive_their_tokens(tmp_path):
     bf16_leaf = pinned_leaf(dict(quant_format="bf16"), {"weight": torch.ones(16, 32, dtype=torch.bfloat16)}, 512)
-    leaves = {Q: utq(4.5, dtype=torch.bfloat16), V: rtq1(), K: bf16_leaf}
+    leaves = {Q: urtq(4.5, dtype=torch.bfloat16), V: rtq1(), K: bf16_leaf}
     _, cfg, sidecar, shards, markers, _ = release(tmp_path, leaves)
     summary = cfg["quantization_config"]
     assert summary["codebook"] == "mul1" and sidecar["leaf_overrides"][V]["mul1_multiplier"] == MUL1_MULTIPLIER
-    assert summary["must_understand"] == sorted({"utq1", "custom_rotation", "bf16_scales", "rtq1", "extended_half_rates"})
+    assert summary["must_understand"] == sorted({"urtq1", "custom_rotation", "bf16_scales", "rtq1", "extended_half_rates"})
     assert validate_pqx_1_0(cfg, sidecar, shards, markers) == summary["must_understand"]
 
 
 def test_passthrough_cannot_replace_a_selected_plane(tmp_path):
     """P0-01: a same-shaped passthrough ``.sv`` or ``.ext.trellis`` with other bytes is refused; nothing publishes."""
-    leaf = utq(4)
+    leaf = urtq(4)
     for name, tensor in ((f"{Q}.sv", leaf.tensors["sv"] + 1), (f"{Q}.ext.trellis", leaf.tensors["ext.trellis"] ^ 1),
                          (f"{Q}.bias", torch.zeros(16, dtype=torch.float16))):
         with pytest.raises(ValueError, match="duplicate physical tensor"):
@@ -62,7 +62,7 @@ def test_passthrough_cannot_replace_a_selected_plane(tmp_path):
 
 
 def test_a_plane_that_differs_from_its_pin_is_refused(tmp_path):
-    leaf = utq(4)
+    leaf = urtq(4)
     swapped = replace(leaf, tensors=dict(leaf.tensors, sv=leaf.tensors["sv"] * 2))
     with pytest.raises(ValueError, match="differs from its selected pin"):
         compile_pqx_release(tmp_path / "out", {Q: swapped}, config=CONFIG, private=PRIVATE, sidecar_compression="gzip")
@@ -71,7 +71,7 @@ def test_a_plane_that_differs_from_its_pin_is_refused(tmp_path):
 
 def test_legacy_readers_relabels_and_extra_planes_fail_closed(tmp_path):
     """T-WIRE-2 and P1-12: strict reader, relabel, marker, extra plane, unknown descriptor field and token checks."""
-    _, cfg, sidecar, shards, markers, _ = release(tmp_path, {Q: utq(4), V: rtq1()})
+    _, cfg, sidecar, shards, markers, _ = release(tmp_path, {Q: urtq(4), V: rtq1()})
     with pytest.raises(ValueError, match="format or profile"):  # quant_method pqx, compat_profile pqx-1.0
         validate_strict_exllamav3_1_7(cfg, sidecar, shards, markers, dict(expected_leaves={}))
     relabeled = copy.deepcopy(sidecar)
@@ -79,7 +79,7 @@ def test_legacy_readers_relabels_and_extra_planes_fail_closed(tmp_path):
     with pytest.raises(ValueError, match="legacy tensor set"):
         validate_pqx_1_0(cfg, relabeled, shards, markers)
     with pytest.raises(ValueError, match="marker"):
-        validate_pqx_1_0(cfg, sidecar, shards, markers | {f"{Q}.utq1": MUL1_MULTIPLIER.to_bytes(4, "little")})
+        validate_pqx_1_0(cfg, sidecar, shards, markers | {f"{Q}.urtq1": MUL1_MULTIPLIER.to_bytes(4, "little")})
     for extra_key, header in ((f"{V}.su", dict(dtype="F16", shape=[128])), (f"{Q}.svh", dict(dtype="F16", shape=[16])),
                               ("model.norm.scale", dict(dtype="F32", shape=[32]))):
         extra = copy.deepcopy(shards)
@@ -90,7 +90,7 @@ def test_legacy_readers_relabels_and_extra_planes_fail_closed(tmp_path):
     noisy["leaf_overrides"]["model.norm"] = dict(quant_format="bf16", note="x")
     with pytest.raises(ValueError, match="descriptor"):
         validate_pqx_1_0(cfg, noisy, shards, markers)
-    for change in (dict(codebook="utq1_cubic"), dict(must_understand=["rtq1", "extended_half_rates"]),
+    for change in (dict(codebook="urtq1_cubic"), dict(must_understand=["rtq1", "extended_half_rates"]),
                    dict(must_understand=sorted(cfg["quantization_config"]["must_understand"] + ["made_up"]))):
         bad = copy.deepcopy(cfg)
         bad["quantization_config"].update(change)
@@ -131,12 +131,12 @@ def test_provenance_scan_refuses_private_identifiers_on_every_surface(tmp_path, 
     """T-WIRE-3 and P1-14: injected private values on each metadata surface; refusal publishes nothing."""
     kwargs = dict(config=CONFIG, passthrough={}) | SURFACES[surface]
     with pytest.raises(ValueError, match="provenance"):
-        compile_pqx_release(tmp_path / "out", {Q: utq(4)}, private=PRIVATE, sidecar_compression="gzip", **kwargs)
+        compile_pqx_release(tmp_path / "out", {Q: urtq(4)}, private=PRIVATE, sidecar_compression="gzip", **kwargs)
     assert not (tmp_path / "out").exists()
 
 
 def test_descriptor_fields_outside_the_allowlist_never_reach_the_sidecar(tmp_path):
-    leaf = utq(4)
+    leaf = urtq(4)
     with pytest.raises(ValueError, match="allowlist"):
         compile_pqx_release(tmp_path / "out", {Q: replace(leaf, descriptor=dict(leaf.descriptor, encoder="enc"))},
                             config=CONFIG, private=PRIVATE, sidecar_compression="gzip")
@@ -145,19 +145,19 @@ def test_descriptor_fields_outside_the_allowlist_never_reach_the_sidecar(tmp_pat
 
 
 def test_clean_release_passes_the_scan_and_refuses_an_existing_directory(tmp_path):
-    out, *_ = release(tmp_path, {Q: utq(4)})
+    out, *_ = release(tmp_path, {Q: urtq(4)})
     scan_provenance(out, PRIVATE)
     with pytest.raises(FileExistsError):
-        compile_pqx_release(out, {Q: utq(4)}, config=CONFIG, private=PRIVATE, sidecar_compression="gzip")
+        compile_pqx_release(out, {Q: urtq(4)}, config=CONFIG, private=PRIVATE, sidecar_compression="gzip")
 
 
 def test_sharded_release_writes_an_index_and_validates(tmp_path):
-    leaves = {f"model.layers.{i}.mlp.down_proj": utq(4, k=256, n=256) for i in range(3)}
+    leaves = {f"model.layers.{i}.mlp.down_proj": urtq(4, k=256, n=256) for i in range(3)}
     out, cfg, sidecar, shards, markers, _ = release(tmp_path, leaves, shard_size_mb=0)
     assert len(shards) >= 3 and (out / "model.safetensors.index.json").exists()
     index = json.loads((out / "model.safetensors.index.json").read_text())
     assert set(index["weight_map"]) == {k for s in shards.values() for k in s["tensors"]}
-    assert validate_pqx_1_0(cfg, sidecar, shards, markers) == ["custom_rotation", "utq1"]
+    assert validate_pqx_1_0(cfg, sidecar, shards, markers) == ["custom_rotation", "urtq1"]
 
 
 def test_source_checkpoint_compiles_a_pool_allocation_with_pinned_planes(tmp_path):
@@ -170,13 +170,13 @@ def test_source_checkpoint_compiles_a_pool_allocation_with_pinned_planes(tmp_pat
     save_file(weights, str(src / "model.safetensors"))
     (src / "config.json").write_text(json.dumps(CONFIG))
     (src / "tokenizer.json").write_text("{}")
-    leaf = utq(4)
-    key = CacheKey(Q, 4, "utq1_cubic", "src", "cal", "enc", 0.025, 19021, "refit_p2", "ieee_fp32",
-                   quant_format="utq1", scale_fit="kl_kfac_full")
+    leaf = urtq(4)
+    key = CacheKey(Q, 4, "urtq1_cubic", "src", "cal", "enc", 0.025, 19021, "refit_p2", "ieee_fp32",
+                   quant_format="urtq1", scale_fit="kl_kfac_full")
     pool = tmp_path / "pool"
     cache = PqxCache(pool)
     cache.put_tensors(key, leaf.tensors)
-    allocation = {Q: dict(format="UTQ1_KA4_M0000", cache_key=asdict(key), size=cache.get(key)["size"],
+    allocation = {Q: dict(format="URTQ1_KA4_M0000", cache_key=asdict(key), size=cache.get(key)["size"],
                           sha256=cache.entry_digests(key)[0]),
                   K: dict(format="BF16")}
     result = compile_pqx_checkpoint(src, pool, allocation, tmp_path / "out", private=PRIVATE, sidecar_compression="gzip")
@@ -203,13 +203,13 @@ def test_malformed_native_leaf_is_refused_before_publication(tmp_path):
     bad = pinned_leaf(dict(quant_format="fp8_e4m3", scale_strategy="channel"),
                   {"weight": torch.zeros(16, 32).to(torch.float8_e4m3fn)}, 512)
     with pytest.raises(ValueError, match="native planes"):
-        release(tmp_path, {Q: utq(4), K: bad})
+        release(tmp_path, {Q: urtq(4), K: bad})
     assert not (tmp_path / "release").exists()
 
 
 def test_strict_legacy_reader_refuses_a_pqx_release(tmp_path):
     """T-WIRE-2: the strict mul1 reader refuses a pqx-1.0 release. tests/test_pqx_spec.py holds its legacy controls."""
-    _, cfg, sidecar, shards, markers, _ = release(tmp_path, {Q: utq(4)})
+    _, cfg, sidecar, shards, markers, _ = release(tmp_path, {Q: urtq(4)})
     with pytest.raises(ValueError, match="format or profile"):
         validate_strict_exllamav3_1_7(cfg, sidecar, shards, markers, dict(expected_leaves={}))
 
@@ -223,12 +223,12 @@ def test_the_compiler_reads_only_the_selected_owner_format_and_pinned_file(tmp_p
     (src / "config.json").write_text(json.dumps(CONFIG))
     pool = tmp_path / "pool"
     cache = PqxCache(pool)
-    key = CacheKey(Q, 4, "utq1_cubic", "src", "cal", "enc", 0.025, 19021, "refit_p2", "ieee_fp32", quant_format="utq1")
-    cache.put_tensors(key, utq(4).tensors)
-    pinned = dict(format="UTQ1_KA4_M0000", cache_key=asdict(key), size=cache.get(key)["size"],
+    key = CacheKey(Q, 4, "urtq1_cubic", "src", "cal", "enc", 0.025, 19021, "refit_p2", "ieee_fp32", quant_format="urtq1")
+    cache.put_tensors(key, urtq(4).tensors)
+    pinned = dict(format="URTQ1_KA4_M0000", cache_key=asdict(key), size=cache.get(key)["size"],
                   sha256=cache.entry_digests(key)[0])
     cases = {"swapped owner": {Q: dict(format="BF16"), K: pinned},  # K gets Q's entry with Q's valid pins.
-             "wrong rate": {Q: dict(pinned, format="UTQ1_KA6_M0000")},
+             "wrong rate": {Q: dict(pinned, format="URTQ1_KA6_M0000")},
              "unpinned": {Q: {k: v for k, v in pinned.items() if k != "sha256"}}}
     for i, allocation in enumerate(cases.values()):
         with pytest.raises(ValueError, match="not the selected"):
@@ -238,9 +238,9 @@ def test_the_compiler_reads_only_the_selected_owner_format_and_pinned_file(tmp_p
     compile_pqx_checkpoint(src, pool, {Q: pinned}, tmp_path / "out", private=PRIVATE, sidecar_compression="gzip")
 
 
-def test_utq1_descriptor_type_and_duplicate_token_strictness_blocks_publication(tmp_path):
+def test_urtq1_descriptor_type_and_duplicate_token_strictness_blocks_publication(tmp_path):
     """R1 P0-1: match vllm-pqx strict type/presence rules for block_size, logical_shape, tile_words, must_understand."""
-    base = utq(2)
+    base = urtq(2)
     bad_descriptors = {
         "bool_block_size": dict(base.descriptor, rotation=dict(base.descriptor["rotation"], block_size=False)),
         "float_block_size": dict(base.descriptor, rotation=dict(base.descriptor["rotation"], block_size=0.0)),
@@ -253,7 +253,7 @@ def test_utq1_descriptor_type_and_duplicate_token_strictness_blocks_publication(
     for name, desc in bad_descriptors.items():
         out = tmp_path / f"pub_{name}"
         bad_leaf = replace(base, descriptor=desc)
-        with pytest.raises(ValueError, match="invalid UTQ1"):
+        with pytest.raises(ValueError, match="invalid URTQ1"):
             compile_pqx_release(out, {Q: bad_leaf}, config=CONFIG, private=PRIVATE, sidecar_compression="gzip")
         assert not out.exists() and not [p for p in tmp_path.iterdir() if p.name.startswith(f".pub_{name}")]
 
@@ -261,7 +261,7 @@ def test_utq1_descriptor_type_and_duplicate_token_strictness_blocks_publication(
     good = tmp_path / "good"
     good.mkdir()
     _, cfg, sidecar, shards, markers, _ = release(good, {Q: base})
-    dup_tokens = ["utq1", "custom_rotation", "utq1"]
+    dup_tokens = ["urtq1", "custom_rotation", "urtq1"]
     bad_cfg = copy.deepcopy(cfg)
     bad_cfg["quantization_config"]["must_understand"] = dup_tokens
     bad_sidecar = {**sidecar, "must_understand": dup_tokens}

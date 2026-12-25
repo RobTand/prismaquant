@@ -17,7 +17,7 @@ import threading
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, bytes_sha256hex, is_sha256hex
 from .pqx_backend import _exl3_decoder, pqx_device, require_exl3_version as require_exl3_version, validate_pqx_decoder
 from .pqx_header import check_pqx_header as check_pqx_header, check_pqx_header_descriptor, check_pqx_header_key
-from . import utq_spec
+from . import urtq_spec
 from .pqx_spec import (CODEBOOK, DEFAULT_EXL3_ROTATION, EXTENDED_FORMAT, MAX_SAFETENSORS_HEADER_BYTES,
                         ExtendedEncodeDescriptor, format_exl3_name, validate_exl3_rate)
 
@@ -51,18 +51,18 @@ class CacheKey:
 
     def __post_init__(self):
         texts = (self.unit, self.codebook, self.source_id, self.cal_id, self.encoder_version, self.out_scales_mode, self.precision)
-        utq = self.quant_format == utq_spec.QUANT_FORMAT
+        urtq = self.quant_format == urtq_spec.QUANT_FORMAT
         if (not all(type(t) is str and t for t in texts) or self.precision not in PRECISIONS or self.unit.startswith(".")
-                or self.quant_format not in (CODEBOOK, EXTENDED_FORMAT, utq_spec.QUANT_FORMAT)
+                or self.quant_format not in (CODEBOOK, EXTENDED_FORMAT, urtq_spec.QUANT_FORMAT)
                 or self.scale_dtype not in ("fp16", "bf16") or self.scale_fit not in SCALE_FITS
-                or set(self.unit) & {"/", "\\", "\0"} or self.codebook != (utq_spec.CODEBOOK if utq else CODEBOOK)
+                or set(self.unit) & {"/", "\\", "\0"} or self.codebook != (urtq_spec.CODEBOOK if urtq else CODEBOOK)
                 or type(self.seed) is not int
                 or type(self.sigma_reg) is not float or not math.isfinite(self.sigma_reg) or self.sigma_reg < 0):
             raise ValueError(f"invalid PQX cache key {self!r}")
-        if utq:
-            utq_spec.utq_rate(self.rate)
+        if urtq:
+            urtq_spec.urtq_rate(self.rate)
             if self.period16_mask is not None or self.rotation not in (None, (), []):
-                raise ValueError("UTQ1 cache key has a mask or rotation")
+                raise ValueError("URTQ1 cache key has a mask or rotation")
             object.__setattr__(self, "rotation", None)
         elif self.quant_format == CODEBOOK:
             validate_exl3_rate(self.rate)
@@ -85,8 +85,8 @@ class CacheKey:
     @property
     def path(self):
         fit = "" if self.scale_fit == "encoder" else f"-{self.scale_fit}"
-        if self.quant_format == utq_spec.QUANT_FORMAT:
-            return f"{self.unit}/{utq_spec.format_utq_name(self.rate)}_{self.scale_dtype}{fit}-{self.precision}.safetensors"
+        if self.quant_format == urtq_spec.QUANT_FORMAT:
+            return f"{self.unit}/{urtq_spec.format_urtq_name(self.rate)}_{self.scale_dtype}{fit}-{self.precision}.safetensors"
         if self.quant_format == EXTENDED_FORMAT:
             d = self.descriptor
             rot = d.rotation_dict
@@ -99,7 +99,7 @@ class CacheKey:
     def text(self):
         """The canonical key text. The encoder fit of a legacy trellis omits ``scale_fit``."""
         data = asdict(self)
-        if self.scale_fit == "encoder" and self.quant_format != utq_spec.QUANT_FORMAT:
+        if self.scale_fit == "encoder" and self.quant_format != urtq_spec.QUANT_FORMAT:
             del data["scale_fit"]
         if self.quant_format == CODEBOOK:
             data = {k: data[k] for k in (*_STRICT_FIELDS, "scale_fit") if k in data}

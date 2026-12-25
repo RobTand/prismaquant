@@ -1,4 +1,4 @@
-"""A mixed PQX menu (UTQ1, BF16, FP8_E4M3, FP8_E4M3_BLOCK) plans, renders and scores with Tessera blocked (R1 P1-02)."""
+"""A mixed PQX menu (URTQ1, BF16, FP8_E4M3, FP8_E4M3_BLOCK) plans, renders and scores with Tessera blocked (R1 P1-02)."""
 import subprocess
 import sys
 from pathlib import Path
@@ -10,14 +10,14 @@ import sys
 sys.modules["tessera"] = None  # any Tessera import fails
 import torch
 from dataclasses import asdict
-from prismaquant import utq_spec, pact_campaign_hessian, pact_campaign_probe  # noqa: F401  import without Tessera
+from prismaquant import urtq_spec, pact_campaign_hessian, pact_campaign_probe  # noqa: F401  import without Tessera
 from prismaquant.pqx_cache import PqxCache
 from prismaquant.pqx_pool import CacheKey
 from prismaquant.pact_campaign_plan import _pqx_format_entry, format_entry
 from prismaquant.pact_campaign_probe import measure_b2, stage1_quantizers
 from prismaquant.pact_campaign_wire import render_groups, scored_wires
 
-menu = ["UTQ1_KA4_M0000", "BF16", "FP8_E4M3", "FP8_E4M3_BLOCK"]
+menu = ["URTQ1_KA4_M0000", "BF16", "FP8_E4M3", "FP8_E4M3_BLOCK"]
 assert [_pqx_format_entry(f)["q256"] for f in menu] == [1024, 4096, 2048, 2048]  # The PQX plan's entries.
 for native in menu[1:]:  # Outside the PQX plan a native name is no trellis or Tessera format.
     try:
@@ -27,17 +27,17 @@ for native in menu[1:]:  # Outside the PQX plan a native name is no trellis or T
     else:
         raise AssertionError(native)
 weight = torch.randn(32, 64, generator=torch.Generator().manual_seed(3)).bfloat16()
-key = CacheKey("p", 4, "utq1_cubic", "src", "cal", "enc", 0.025, 19021, "refit_p2", "ieee_fp32", quant_format="utq1")
+key = CacheKey("p", 4, "urtq1_cubic", "src", "cal", "enc", 0.025, 19021, "refit_p2", "ieee_fp32", quant_format="urtq1")
 tensors = {"ext.trellis": torch.randint(-2**15, 2**15, (4, 2, 64), dtype=torch.int16),
-           "utq1": torch.tensor(utq_spec.MARKER, dtype=torch.int32),
+           "urtq1": torch.tensor(urtq_spec.URTQ1_MARKER, dtype=torch.int32),
            "su": torch.full((64,), 0.01, dtype=torch.float16), "sv": torch.ones(32, dtype=torch.float16)}
 root = sys.argv[1]
 cache = PqxCache(root)
 cache.put_tensors(key, tensors)
-catalog = {"UTQ1_KA4_M0000": {"p": dict(cache_key=asdict(key), file=key.path, size=cache.get(key)["size"])}}
+catalog = {"URTQ1_KA4_M0000": {"p": dict(cache_key=asdict(key), file=key.path, size=cache.get(key)["size"])}}
 assert [g[0][0] for g in render_groups(catalog, menu, "p", root)] == menu
 renders, cells = scored_wires({"p": weight}, menu, root, catalog, {}, {})
-assert set(cells["p"]) == set(menu) and renders["p", "UTQ1_KA4_M0000"].dtype == torch.float32
+assert set(cells["p"]) == set(menu) and renders["p", "URTQ1_KA4_M0000"].dtype == torch.float32
 assert renders["p", "BF16"].dtype == torch.bfloat16 and torch.equal(renders["p", "BF16"], weight)
 static, _ = stage1_quantizers({"p": set(menu)}, {"p": "dense"})
 x = torch.randn(4, 64).bfloat16()
@@ -66,7 +66,7 @@ def test_a_mixed_menu_passes_the_stage1_roster_catalog_and_reservation(tmp_path)
     from dataclasses import asdict
     import pytest
     import torch
-    from prismaquant import utq_spec
+    from prismaquant import urtq_spec
     from prismaquant.digests import DIRECT_ASCII_STRICT as codec
     from prismaquant.pqx_cache import PqxCache
     from prismaquant.pqx_pool import CacheKey
@@ -75,11 +75,11 @@ def test_a_mixed_menu_passes_the_stage1_roster_catalog_and_reservation(tmp_path)
     from prismaquant.pact_campaign_wire import render_groups
     from prismaquant.pact_campaign_workspace import NATIVE_RENDER_FP32_COPIES, stage1_space
 
-    menu = ["UTQ1_KA4_M0000", "BF16", "FP8_E4M3", "FP8_E4M3_BLOCK"]
+    menu = ["URTQ1_KA4_M0000", "BF16", "FP8_E4M3", "FP8_E4M3_BLOCK"]
     weight = torch.randn(32, 64, generator=torch.Generator().manual_seed(3)).bfloat16()
-    key = CacheKey("p", 4, "utq1_cubic", "src", "cal", "enc", 0.025, 19021, "refit_p2", "ieee_fp32", quant_format="utq1")
+    key = CacheKey("p", 4, "urtq1_cubic", "src", "cal", "enc", 0.025, 19021, "refit_p2", "ieee_fp32", quant_format="urtq1")
     tensors = {"ext.trellis": torch.zeros(4, 2, 64, dtype=torch.int16),
-               "utq1": torch.tensor(utq_spec.MARKER, dtype=torch.int32),
+               "urtq1": torch.tensor(urtq_spec.URTQ1_MARKER, dtype=torch.int32),
                "su": torch.full((64,), 0.01, dtype=torch.float16), "sv": torch.ones(32, dtype=torch.float16)}
     cache = PqxCache(tmp_path / "pool")
     cache.put_tensors(key, tensors)

@@ -1,4 +1,4 @@
-"""PACT activation formats of UTQ1 linears: exact against brute force, measured group prices only, fail closed."""
+"""PACT activation formats of URTQ1 linears: exact against brute force, measured group prices only, fail closed."""
 import itertools
 import json
 import math
@@ -132,15 +132,15 @@ def test_joint_refuses_a_leaf_with_two_owners_at_different_rates():
 
 
 def test_declare_sets_each_leaf_to_the_assignment_and_removes_old_declarations():
-    leaf = {"quant_format": "utq1", "bits_per_weight": 4.0, "stored_tensors": {"q.su": {"n_bytes": 32}}}
+    leaf = {"quant_format": "urtq1", "bits_per_weight": 4.0, "stored_tensors": {"q.su": {"n_bytes": 32}}}
     storage = {"q": {**leaf, "activation_bits": 8, "activation_format": "fp8_e4m3"}, "k": {**leaf, "activation_format": "int8"}, "norm": {"stored_tensors": {}}}
-    assert declare(storage, ["utq1", "custom_rotation"], {"q": "nvfp4", "k": A16}) == ["custom_rotation", "per_leaf_activation_precision_v2", "utq1"]
+    assert declare(storage, ["urtq1", "custom_rotation"], {"q": "nvfp4", "k": A16}) == ["custom_rotation", "per_leaf_activation_precision_v2", "urtq1"]
     assert storage["q"] == {**leaf, "activation_format": "nvfp4"} and storage["k"] == leaf
-    assert declare(storage, ["utq1", "per_leaf_activation_precision", "per_leaf_activation_precision_v2"], {"q": A16, "k": A16}) == ["utq1"] and storage["q"] == leaf
+    assert declare(storage, ["urtq1", "per_leaf_activation_precision", "per_leaf_activation_precision_v2"], {"q": A16, "k": A16}) == ["urtq1"] and storage["q"] == leaf
     for modes, match in (({"q": "int8"}, "missing"), ({"q": A16, "k": A16, "ghost": A16}, "ghost"), ({"q": A16, "k": A16, "norm": "int8"}, "norm"),
                          ({"q": A16, "k": "mxfp8_e4m3"}, "unknown activation format")):
         with pytest.raises(ValueError, match=match):
-            declare(storage, ["utq1"], modes)
+            declare(storage, ["urtq1"], modes)
     assert storage["q"] == storage["k"] == leaf
 
 
@@ -188,9 +188,9 @@ def test_the_command_writes_a_checkpoint_with_the_optimal_formats_and_the_same_w
     groups, costs, lat = model(6)
     base, out = tmp_path / "base", tmp_path / "out"
     base.mkdir()
-    storage = {leaf: {"quant_format": "utq1", "activation_format": "int8"} for leaf in [*costs, "expert"]}       # an older allocation
-    q_bytes = json.dumps({"must_understand": ["per_leaf_activation_precision", "utq1"], "tensor_storage": storage}).encode()
-    c_bytes = json.dumps({"model_type": "m", "quantization_config": {"must_understand": ["utq1"]}}).encode()
+    storage = {leaf: {"quant_format": "urtq1", "activation_format": "int8"} for leaf in [*costs, "expert"]}       # an older allocation
+    q_bytes = json.dumps({"must_understand": ["per_leaf_activation_precision", "urtq1"], "tensor_storage": storage}).encode()
+    c_bytes = json.dumps({"model_type": "m", "quantization_config": {"must_understand": ["urtq1"]}}).encode()
     w_bytes = b"weights"
     (base / "quantization_config.json").write_bytes(q_bytes)
     (base / "config.json").write_bytes(c_bytes)
@@ -208,7 +208,7 @@ def test_the_command_writes_a_checkpoint_with_the_optimal_formats_and_the_same_w
     side = json.loads((out / "quantization_config.json").read_text())
     want = allocate(groups, costs, lat, FORMATS, max_prefill_ns=500)
     assert {leaf: s.get("activation_format", A16) for leaf, s in side["tensor_storage"].items()} == {**want, "expert": A16} and len(set(want.values())) > 1
-    token = ["per_leaf_activation_precision_v2", "utq1"]
+    token = ["per_leaf_activation_precision_v2", "urtq1"]
     assert side["must_understand"] == json.loads((out / "config.json").read_text())["quantization_config"]["must_understand"] == token
     assert (out / "model.safetensors").samefile(base / "model.safetensors")
     # P2-7: SHA256SUMS refreshed in out without mutating base/SHA256SUMS

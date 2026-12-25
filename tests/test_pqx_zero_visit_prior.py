@@ -12,7 +12,7 @@ from prismaquant.pact_routed_tiered_dp import DEFAULT_PRIOR_BETA
 from prismaquant.pact_v2_binder import WorkloadCaps, solve_pqx_schedule
 
 STACK = "model.layers.0.mlp.experts"
-R2, R3, R4 = "UTQ1_KA2_M0000", "UTQ1_KA3_M0000", "UTQ1_KA4_M0000"
+R2, R3, R4 = "URTQ1_KA2_M0000", "URTQ1_KA3_M0000", "URTQ1_KA4_M0000"
 POLICY = dict(compat_profile="extended", must_understand=["per_expert_mixed_k", "split_gate_up_k"])
 CLEAN = dict(rel_frob=0.1, max_row_rel_frob=1.0, reasons=[])
 
