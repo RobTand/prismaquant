@@ -1,0 +1,91 @@
+"""Rank placement and served fixed bytes of a PQX release on one or two machines.
+
+The ``release`` block of a model profile declares what splits. This module applies it to the units and the fixed tensors
+of a Stage 0 plan. TP2 and EP2 both run at tensor parallel degree 2. EP2 gives each rank whole experts instead of shards.
+"""
+from fractions import Fraction
+from math import prod
+
+from .contract_checks import Contract
+from .digests import DIRECT_ASCII_STRICT
+
+check = Contract(ValueError, "PQX topology: ")
+#: ``{topology: (ranks, tensor_parallel)}``.
+TOPOLOGIES = {"tp1": (1, 1), "tp2": (2, 2), "ep2": (2, 2), "pp2": (2, 1)}
+
+
+def topology_degree(spec):
+    """The ``tensor_parallel`` that a Stage 0 spec must state. A spec without a topology has one rank."""
+    name = spec.get("release_topology", "tp1")
+    check.require(type(name) is str and name in TOPOLOGIES, f"unknown topology {name!r}")
+    return TOPOLOGIES[name][1]
+
+
+def pipeline_stages(text, count, release, head):
+    """Two equal stages. Each layer reads the KV of the last source layer at or below it, so a stage starts at a source layer."""
+    cut = count // 2
+    check.require(count % 2 == 0 and cut in text.get(release.kv_source_layers, ()), f"no KV source layer starts a stage at layer {cut}")
+    return dict(stages=[dict(layers=list(range(cut))), dict(layers=list(range(cut, count)), **dict(lm_head=True) if head else {})])
+
+
+def place_units(units, routed, grouped, release, topology, experts):
+    """Give each unit its shard axis or its owner rank. A unit without either is on every rank. PP2 owners come from the stages."""
+    ranks, degree = TOPOLOGIES[topology]
+    if degree == 1:
+        return
+    for name, unit in units.items():
+        item, total = (routed[name]["expert"], experts) if topology == "ep2" and name in routed else grouped.get(name, (None, None))
+        if item is not None:
+            check.require(total % ranks == 0, f"{name}: {total} parts do not split over {ranks} ranks")
+            unit["rank"] = item * ranks // total
+        elif axis := release.tp_axes.get(name.rpartition(".")[2]):
+            check.require(unit["in_features" if axis == "row" else "out_features"] % ranks == 0, f"{name}: uneven {axis} shard")
+            unit["tp_axis"] = axis
+
+
+def unit_shard_shape(unit, topology):
+    """``(in_features, out_features)`` of a unit on one of its ranks."""
+    n, axis = TOPOLOGIES[topology][1], unit.get("tp_axis")
+    return unit["in_features"] // (n if axis == "row" else 1), unit["out_features"] // (n if axis == "column" else 1)
+
+
+def served_fixed_bytes(sizes, header, pairs, scales, release, topology):
+    """``{tensor: (artifact bytes, bytes on each owner rank)}``. A scaled 8-bit source is widened to BF16 and its scale plane goes."""
+    out, degree = {}, TOPOLOGIES[topology][1]
+    for key, size in sizes.items():
+        shape = list(pairs[key].logical_shape) if key in pairs else header[key]["shape"]
+        wire = 0 if key in scales else 2 * prod(shape) if key in pairs else size
+        split = degree if key.endswith(release.fixed_split) else 1
+        check.require(split == 1 or shape[0] % split == 0, f"{key}: uneven fixed shard")
+        out[key] = wire, wire // split
+    return out
+
+
+def kv_layout(text, count, release, topology):
+    """KV bytes of each rank for a context token and for the windows of a sequence, from the records the profile declares."""
+    ranks, degree = TOPOLOGIES[topology]
+    latent, key = release.kv_record_bytes
+    ratios, sources, span = text["compress_ratios"], text[release.kv_source_layers], count if degree == ranks else count // ranks
+    layers = [range(count) if degree == ranks else range(r * span, (r + 1) * span) for r in range(ranks)]
+    token = [sum(Fraction(latent + key, ratios[s]) for s in sources if s in own) for own in layers]
+    check.require(all(n.denominator == 1 for n in map(Fraction, token)), "fractional KV bytes for a token")
+    return dict(bytes_per_context_token=[int(n) for n in token], window_bytes_per_sequence=[len(own) * text["sliding_window"] * latent for own in layers])
+
+
+def pool_roster_sha256(config_sha256, index_sha256, units, sources, rows, routed, blocks):
+    """The identity of what a render pool holds: the checkpoint, each unit with its shape and source, and each menu. It does not depend
+    on the topology, so one pool and its B2 receipts serve the plans of all topologies."""
+    return DIRECT_ASCII_STRICT.sha256(dict(
+        config=config_sha256, index=index_sha256, shapes={n: [u["out_features"], u["in_features"]] for n, u in units.items()},
+        sources=sources | {n: r["tensor"] for n, r in routed.items()}, rows=rows, menus={b.module: [f for _, f in b.candidate_formats] for b in blocks}))
+
+
+def artifact_contract(sizes, pairs, scales, release, topology):
+    """What the exporter must write: the config values that the runtime reads, the fixed tensors that change, and the MoE boundary token."""
+    names = {}
+    for key in sizes.keys() - scales:
+        name = next((key.removesuffix(a) + b for a, b in release.fixed_names if key.endswith(a)), key)
+        if name != key or key in pairs:
+            names[key] = dict(name=name, dtype="BF16") if key in pairs else dict(name=name)
+    return dict(config=dict(architectures=[release.architecture], tie_word_embeddings=False, text_config=dict(tie_word_embeddings=False)),
+                fixed_tensors=dict(sorted(names.items())), moe_boundary=dict(release.moe_boundaries)[topology])

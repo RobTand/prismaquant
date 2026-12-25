@@ -51,6 +51,20 @@
     "supports_layer_replay": true,
     "tp_splits": {"wo_b": 2, "w2": 2, "down_proj": 2}
   },
+  "release": {
+    "architecture": "DeepseekV41ForCausalLM",
+    "leaf_names": {"head": "lm_head"},
+    "grouped_linears": {"wo_a": "o_groups"},
+    "tp_axes": {"wq_b": "column", "wo_b": "row", "w1": "column", "w3": "column", "w2": "row", "lm_head": "column"},
+    "fixed_names": {".ffn.gate.bias": ".ffn.gate.e_score_correction_bias"},
+    "fixed_split": ["embed.weight", ".attn.attn_sink", ".engram.wkv.weight"],
+    "kv_source_layers": "kv_source_layer_ids",
+    "kv_record_bytes": [584, 132],
+    "moe_boundaries": {
+      "tp1": "moe_reference_boundaries", "ep2": "moe_reference_boundaries",
+      "pp2": "moe_reference_boundaries", "tp2": "moe_tp_fp32_partial"
+    }
+  },
   "shard_regexes": {
     "body_layer_prefix": "layers",
     "mtp_source_prefix": "mtp.",

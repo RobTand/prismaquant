@@ -776,7 +776,10 @@ def _pqx_plan(spec, model, config, config_bytes, profile, structure, lane):
     """Plan PQX measurements from source headers. No runtime owner is qualified here."""
     from .pqx_spec import (
         _MOE_PROJ_ALIAS, COMPAT_STRICT, EXTENDED_SUPPORTED_TOKENS, PLE_MAX_DIM, VALID_COMPAT_PROFILES, pqx_fixed_bytes,
-        pqx_stage_owners, resolve_cohort_capabilities,
+        pqx_stage_owners, resolve_cohort_capabilities, unit_allows_half_bits,
+    )
+    from .pqx_topology import (
+        TOPOLOGIES, artifact_contract, kv_layout, pipeline_stages, place_units, pool_roster_sha256, served_fixed_bytes, unit_shard_shape,
     )
     from .source_read_plan import read_tensor_header
 
@@ -790,7 +793,7 @@ def _pqx_plan(spec, model, config, config_bytes, profile, structure, lane):
             and set(must_understand) <= EXTENDED_SUPPORTED_TOKENS, "invalid or unsupported PQX must_understand")
     allowed = {"lane", "model", "tensor_parallel", "candidate_formats", "fixed_bf16", "packed_source_layout",
                "compat_profile", "must_understand", "experts", "output_head_formats", "q_half_bits", "excluded_components",
-               "partition", "table_placements", "unified_memory"}
+               "partition", "table_placements", "unified_memory", "release_topology"}
     require(spec.keys() <= allowed, f"unsupported PQX options: {sorted(spec.keys() - allowed)}")
     half = spec.get("q_half_bits", True)
     require(type(half) is bool, "invalid q_half_bits")
@@ -802,7 +805,7 @@ def _pqx_plan(spec, model, config, config_bytes, profile, structure, lane):
     if "output_head_formats" in spec:
         require("lm_head" not in menus, "duplicate PQX head menu")
         menus["lm_head"] = spec["output_head_formats"]
-    require(menus.keys() <= {"dense", "routed_moe", "lm_head"}, "unsupported PQX menu")
+    require(menus.keys() <= {"dense", "shared_experts", "routed_moe", "lm_head"}, "unsupported PQX menu")
     entries = {}
     for menu in menus.values():
         require(type(menu) is list and menu and all(type(f) is str for f in menu) and len(set(menu)) == len(menu),
@@ -822,6 +825,11 @@ def _pqx_plan(spec, model, config, config_bytes, profile, structure, lane):
     components = spec.get("excluded_components", [])
     require(type(components) is list and len(set(components)) == len(components) and set(components) <= optional.keys(),
             "invalid PQX excluded_components")
+    # A topology plans the served release that the profile declares: its ranks, fixed bytes, KV layout and artifact names.
+    release, layout_name = profile.release(), spec.get("release_topology")
+    require(layout_name is None or release is not None and "partition" not in spec, "a PQX topology needs a profile release and no partition")
+    if layout_name == "pp2":
+        spec = spec | dict(partition=pipeline_stages(text, count, release, "lm_head" in menus))
     # Stage ownership and table placement are opt-in. Check their shape and prices before any source read.
     stages, owner, head_stage = (pqx_stage_owners(spec["partition"], count, "lm_head" in menus) if "partition" in spec
                                  else ([None], None, None))
@@ -830,12 +838,12 @@ def _pqx_plan(spec, model, config, config_bytes, profile, structure, lane):
         and p.keys() <= {"tensor", "kind", "tier", "rank", "ranks", "bits", "mode"} for p in placements)
         and len({p["tensor"] for p in placements}) == len(placements), "invalid PQX table_placements")
 
-    def fixed_bytes(base, derive):
+    def fixed_bytes(wire, base, derive):
         tables = [{**p, **derive(p)} for p in placements]
-        return pqx_fixed_bytes(dict(fixed_wire=sum(base), fixed_resident=base, tables=tables, **uma)), tables
+        return pqx_fixed_bytes(dict(fixed_wire=wire, fixed_resident=base, tables=tables, **uma)), tables
 
     probe = dict(raw=dict(disk_bytes=1), embedding=dict(vocab_size=1, hidden_size=1), ngram=dict(rows=1, dim=PLE_MAX_DIM))
-    fixed_bytes([0] * len(stages), lambda p: probe.get(p.get("kind"), {}))
+    fixed_bytes(0, [0] * (TOPOLOGIES[layout_name][0] if layout_name else len(stages)), lambda p: probe.get(p.get("kind"), {}))
     head = None
     if "lm_head" in menus:
         require(ties and not any(ties), "expected an untied head")
@@ -856,7 +864,8 @@ def _pqx_plan(spec, model, config, config_bytes, profile, structure, lane):
         require(head in header and header[head]["shape"] == [text.get("vocab_size"), text.get("hidden_size")],
                 "PQX head differs from model dimensions")
     cut = tuple(p for c in components for p in optional[c])
-    excluded = {k for k in header if k.startswith(cut)}
+    strip = tuple(structure.text_only_strip_suffixes) if layout_name and "vision" in components else ()
+    excluded = {k for k in header if k.startswith(cut) or k.endswith(strip)}
     fixed = {}
     for pattern in spec.get("fixed_bf16", ()):
         matches = {k for k in header if fnmatchcase(k, pattern)}
@@ -865,6 +874,7 @@ def _pqx_plan(spec, model, config, config_bytes, profile, structure, lane):
         fixed.update(dict.fromkeys(matches, "PASSTHROUGH"))
 
     groups, units, sources, routed, stacks, leaves, bound = defaultdict(list), {}, {}, {}, {}, defaultdict(dict), {}
+    source_rows, grouped = {}, {}
     selected = set()
     passthrough = profile.source_passthrough_prefixes()
     width, inner, experts = text.get("hidden_size"), text.get("moe_intermediate_size"), next(iter(counts), None)
@@ -880,7 +890,7 @@ def _pqx_plan(spec, model, config, config_bytes, profile, structure, lane):
         if key != head and (not name.startswith(prefix) or key.startswith(passthrough) or key in skip):
             continue
         desc = pairs.get(key)
-        shape = list(desc.logical_shape) if desc else row["shape"]
+        shape, bound_units = list(desc.logical_shape) if desc else row["shape"], []
         stack, _, leaf = name.rpartition(".")
         if ".experts." in name:
             require(key not in fixed and (row["dtype"] in ("BF16", "F16") or desc) and "routed_moe" in menus,
@@ -920,6 +930,7 @@ def _pqx_plan(spec, model, config, config_bytes, profile, structure, lane):
                         routed[unit].update(source_tensor=key, source_slice=dict(expert=e, selector=selector, transpose=False))
                     groups[layer, stack].append(unit)
                     units[unit] = dict(structure="routed_moe", in_features=cols, out_features=rows, allow_half_bits=half)
+                    bound_units.append(unit)
         else:
             if key in fixed or profile.is_pinned_name(name):
                 continue
@@ -929,38 +940,52 @@ def _pqx_plan(spec, model, config, config_bytes, profile, structure, lane):
                 continue
             require((row["dtype"] in ("BF16", "F16") or desc) and len(shape) == 2 and min(shape) > 0
                     and name not in units and source + ".bias" not in header, f"invalid PQX linear {key}")
-            unit = name
             layer = count if key == head else int(name.removeprefix(prefix).split(".", 1)[0])
-            sources[name] = key
-            groups[layer, name].append(name)
-            allow = half and not (structure.id.startswith("deepseek_v4") and (".self_attn." in name or ".attn." in name))
-            units[name] = dict(structure="dense", in_features=shape[1], out_features=shape[0], allow_half_bits=allow)
+            # The integer-only attention rule of DeepSeek V4 covers packed mul1 half rates. URTQ1 has native half rates.
+            packed = not (structure.id.startswith("deepseek_v4") and (".self_attn." in name or ".attn." in name))
+            flags = dict(allow_half_bits=half and packed, **dict(native_half_bits=True) if half and not packed else {})
+            n = text.get(release.grouped_linears[leaf]) if release and leaf in release.grouped_linears else None
+            require(n is None or type(n) is int and n > 0 and shape[0] % n == 0, f"uneven PQX groups at {key}")
+            for g in range(n or 1):  # Each group of a grouped linear has its own input, so it is one leaf.
+                unit = f"{name}.g{g}" if n else release.leaf_names.get(name, name) if release else name
+                rows = shape[0] // (n or 1)
+                if n:
+                    source_rows[unit], grouped[unit] = [g * rows, (g + 1) * rows], (g, n)
+                sources[unit] = key
+                groups[layer, unit].append(unit)
+                units[unit] = dict(structure="dense", in_features=shape[1], out_features=rows, **flags)
+                bound_units.append(unit)
         selected.add(key)
         if desc:
             selected.add(desc.scale_key)
-            bound[unit] = desc.scale_key
+            bound |= dict.fromkeys(bound_units, desc.scale_key)
 
     require(bool(stacks) == ("routed_moe" in menus) and (stacks or not layout), "unmatched PQX expert menu")
     if experts:
         first = structure.pact.dense_layer_end or 0
         require(sorted(s["layer"] for s in stacks.values()) == list(range(first, count)),
                 "missing or duplicate PQX expert stacks")
+    if layout_name:
+        place_units(units, routed, grouped, release, layout_name, experts)
     layers = defaultdict(list)
     for (layer, module), members in sorted(groups.items()):
         is_head = sources.get(module) == head and head is not None
         require(is_head or 0 <= layer < count, f"invalid body layer {module}")
-        role = "lm_head" if is_head else units[members[0]]["structure"]
+        shared = "shared_experts" in menus and ".shared_experts." in module
+        role = "lm_head" if is_head else "shared_experts" if shared else units[members[0]]["structure"]
         if module in stacks:
             require(len(members) == 3 * experts, f"incomplete PQX stack {module}")
             members = [f"{module}.{e}.{leaves[module].get(p)}" for e in range(experts) for p in ("gate", "up", "down")]
             require(all(u in routed for u in members), f"missing expert projections at {module}")
-        # An URTQ1 cell needs 16-aligned dimensions (urtq1_unaligned_shard); the binder checks each TP shard.
-        aligned = all(units[m]["in_features"] % 16 == 0 and units[m]["out_features"] % 16 == 0 for m in members)
-        formats = tuple((f, f) for f in menus[role] if (units[members[0]]["allow_half_bits"] or entries[f]["q256"] % 256 == 0)
-                        and (aligned or entries[f]["grid"] != "urtq1_cubic"))
+        # An URTQ1 cell needs 16-aligned dimensions on each rank (urtq1_unaligned_shard).
+        aligned = all(d % 16 == 0 for m in members for d in unit_shard_shape(units[m], layout_name or "tp1"))
+        halves = {native: unit_allows_half_bits(units[members[0]], module, native=native) for native in (True, False)}
+        formats = tuple((f, f) for f in menus[role] for native in (entries[f]["grid"] == "urtq1_cubic",)
+                        if (halves[native] or entries[f]["q256"] % 256 == 0) and (aligned or not native))
         require(formats, f"no eligible PQX candidates at {module}")
         layers[layer].append(BlockTopology(layer, module, module, tuple(members), module, module, candidate_formats=formats))
     require(set(layers) == set(range(count + int(head is not None))), "incomplete PQX decoder")
+    require("shared_experts" not in menus or any(".shared_experts." in n for n in units), "unmatched PQX shared expert menu")
     spans = {k: b - a for k, row in header.items() for a, b in (row["data_offsets"],)}
 
     def plane(key):
@@ -987,43 +1012,53 @@ def _pqx_plan(spec, model, config, config_bytes, profile, structure, lane):
             "PQX table tensor is absent, selected, excluded, fixed or a scale")
     tabled = {k for p in placements for k in plane(p["tensor"])}
     sizes = {k: n for k, n in spans.items() if k not in selected and k not in excluded and k not in tabled}
-    base, claims = [sum(sizes.values())], {}
+    require(not layout_name or not backed & sizes.keys(), "a served PQX release places each file-backed table")
+    served = served_fixed_bytes(sizes, header, pairs, scales, release, layout_name) if layout_name else {k: (n, n) for k, n in sizes.items()}
+    wire, claims = sum(n for n, _ in served.values()), {}
+    base = [sum(n for _, n in served.values())] * (TOPOLOGIES[layout_name][0] if layout_name else 1)
     if owner is not None:
         # Each layer's fixed tensors follow its stage. A stage claims each other tensor and its scale explicitly.
         base = [0] * len(stages)
+        if layout_name:  # The input embedding is on the first stage, and each other tensor outside the layers on the last.
+            free, embed = sorted(k for k in sizes if layer_of(k) is None and k not in scales), profile.embedding_name() + ".weight"
+            stages[0]["fixed"], stages[-1]["fixed"] = [k for k in free if k == embed], [k for k in free if k != embed]
         for s, stage in enumerate(stages):
             for k in stage.get("fixed", []):
                 require(k in sizes and k not in scales and layer_of(k) is None and k not in claims,
                         f"invalid PQX stage fixed tensor {k}")
                 claims |= dict.fromkeys(plane(k), s)
-        for k, n in sizes.items():
+        for k, (_, n) in served.items():
             s = claims.get(k) if (layer := layer_of(k)) is None else owner.get(layer)
             require(s is not None, f"unowned PQX fixed tensor {k}")
             base[s] += n
         for (layer, _), members in groups.items():
             for unit in members:
                 units[unit]["rank"] = head_stage if layer == count else owner[layer]
-    (fixed_wire, fixed_resident), tables = fixed_bytes(base, table_shape)
+    (fixed_wire, fixed_resident), tables = fixed_bytes(wire, base, table_shape)
     total = sum(checkpoint_parameter_counts({k: row for k, row in header.items() if k not in excluded}, config=config,
                 file_backed=backed, tied=any(ties), head_aliases=output_head_aliases(profile)).values())
     params = sum(u["in_features"] * u["out_features"] for u in units.values())
     require(params <= total, "PQX units exceed checkpoint inventory")
     topology = asdict(build_sequential_topology(layers.values(), lambda a, b: f"{a.module}->{b.module}",
                                                fixed_resident=fixed_resident, fixed_wire=fixed_wire))
+    config_sha256, index_sha256 = bytes_sha256hex(config_bytes), bytes_sha256hex(index_bytes) if index_bytes is not None else None
     return dict(lane=lane.id, compat_profile=compat_profile, must_understand=list(must_understand), q_half_bits=half, gated=True,
-                profile=profile.name, pact=asdict(structure.pact), model=str(model.resolve()), tensor_parallel=1,
-                architectures=config["architectures"], model_type=config.get("model_type"), config_sha256=bytes_sha256hex(config_bytes),
-                index_sha256=bytes_sha256hex(index_bytes) if index_bytes is not None else None, topology_sha256=codec.sha256(topology),
+                profile=profile.name, pact=asdict(structure.pact), model=str(model.resolve()), tensor_parallel=TOPOLOGIES[layout_name or "tp1"][1],
+                architectures=config["architectures"], model_type=config.get("model_type"), config_sha256=config_sha256,
+                index_sha256=index_sha256, topology_sha256=codec.sha256(topology),
                 experts=spec.get("experts", NEW_CAMPAIGN_EXPERTS), stacks=stacks, expert_units=routed, units=units,
                 rank_shapes={n: [u["out_features"], u["in_features"]] for n, u in units.items()},
                 producer_modules={n: k.removesuffix(".weight") for n, k in sources.items()},
                 output_head_tensor=head, source_keys=sources, format_entries=entries, passthrough=fixed,
                 fixed_members={}, fixed_entries={}, shared_files={}, fixed_source_bytes=sizes,
                 quantizable_params=params, total_unique_params=total, unquantizable_unique_params=total - params,
-                **dict(source_scales=bound) if bound else {},
+                **dict(source_scales=bound) if bound else {}, **dict(source_rows=source_rows) if source_rows else {},
+                **dict(roster_sha256=pool_roster_sha256(config_sha256, index_sha256, units, sources, source_rows, routed, chain.from_iterable(layers.values())),
+                       release_topology=layout_name, kv=kv_layout(text, count, release, layout_name),
+                       artifact=artifact_contract(sizes, pairs, scales, release, layout_name)) if layout_name else {},
                 **dict(excluded_source_bytes={k: spans[k] for k in header if k in excluded}) if components else {},
-                **dict(fixed_wire=sum(base), fixed_resident=base, **uma, **dict(tables=tables) if tables else {},
-                       **dict(partition=spec["partition"]) if owner is not None else {}) if owner is not None or tables or uma
+                **dict(fixed_wire=wire, fixed_resident=base, **uma, **dict(tables=tables) if tables else {},
+                       **dict(partition=spec["partition"]) if owner is not None else {}) if owner is not None or tables or uma or layout_name
                 else {}), topology
 
 
@@ -1031,7 +1066,10 @@ def campaign_plan_documents(spec, base):
     pqx = spec.get("lane") == "pqx"
     if pqx:
         require({"model", "tensor_parallel", "candidate_formats"} <= spec.keys(), "incomplete PQX Stage 0 spec")
-        require(type(spec["tensor_parallel"]) is int and spec["tensor_parallel"] == 1, "PQX requires tensor_parallel=1")
+        from .pqx_topology import topology_degree
+
+        want = topology_degree(spec)
+        require(type(spec["tensor_parallel"]) is int and spec["tensor_parallel"] == want, f"PQX requires tensor_parallel={want}")
     from .model_profiles import detect_profile
 
     plan_extra = {} if pqx else wire_scale_policy(spec)

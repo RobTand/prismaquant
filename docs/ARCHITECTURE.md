@@ -35748,7 +35748,7 @@ rotation (`prismaquant/exl3_encode.py:98`). Strict wire lookups require a `mul1`
 cache key (`prismaquant/pact_campaign_wire.py:1216`).
 
 PR 8c rejects every extended format in strict Stage 0 menus, including
-integer rates (`prismaquant/pact_campaign_plan.py:811`).
+integer rates (`prismaquant/pact_campaign_plan.py:814`).
 `build_physical_owner_map` binds recipes to source leaves and requires one
 owner per packed expert slice (`prismaquant/pqx_compile.py:245`).
 The compiler can omit declared groups in text mode or replace raw ring
@@ -36040,22 +36040,22 @@ recipe until those gates pass on served evidence. This repository has no such re
 Stage 0 plans DeepSeek-V4.1 text sources from unbuffered shard headers
 (`prismaquant/source_read_plan.py:413`). The planner reads `text_config` and
 requires one explicit untied head across both config levels
-(`prismaquant/pact_campaign_plan.py:841`). `num_experts` and `n_routed_experts`
-must agree (`prismaquant/pact_campaign_plan.py:818`).
+(`prismaquant/pact_campaign_plan.py:849`). `num_experts` and `n_routed_experts`
+must agree (`prismaquant/pact_campaign_plan.py:821`).
 `bind_source_scales` pairs each FP8, I8 or U8 tensor with one scale plane and
 rejects missing, reused and orphan scales (`prismaquant/source_read_plan.py:198`).
 Units use logical shapes. Each unit and its scale leave the fixed bytes, and
-`source_scales` records each pair (`prismaquant/pact_campaign_plan.py:1023`).
+`source_scales` records each pair (`prismaquant/pact_campaign_plan.py:1055`).
 Routed units keep the checkpoint `w1`, `w3` and `w2` keys. `pqx_spec` maps
-them to gate, up and down (`prismaquant/pact_campaign_plan.py:901`).
+them to gate, up and down (`prismaquant/pact_campaign_plan.py:911`).
 A profile can declare `linear_leaves` in addition to `proj` leaves. With a
 declared list, any undeclared 2D body matrix stops the plan
-(`prismaquant/pact_campaign_plan.py:928`). DeepSeek-V4.1 declares its attention
+(`prismaquant/pact_campaign_plan.py:939`). DeepSeek-V4.1 declares its attention
 and shared-expert leaves (`prismaquant/model_profiles/specs/deepseek_v41.json:46`).
 The optional `excluded_components` spec key removes declared vision and MTP
 tensors from fixed bytes and from `total_unique_params`, refuses overlap with
 `fixed_bf16`, and lists them in `excluded_source_bytes`
-(`prismaquant/pact_campaign_plan.py:1024`). Plans without scales or this key
+(`prismaquant/pact_campaign_plan.py:1059`). Plans without scales or this key
 keep their bytes.
 
 The compiler takes this plan with no new wire field. `build_physical_owner_map`
@@ -36077,7 +36077,7 @@ the receipt counts them. A source tensor under an allocated linear, other than i
 or declared bias, stops the compile.
 
 `price_row_stores` applies `pqx_ngram_bytes` to each logical table at a common bit rate or one rate per table
-(`prismaquant/pqx_spec.py:1079`). It counts the ring bytes on disk and charges resident bytes only for resident tables.
+(`pqx_spec.price_row_stores`). It counts the ring bytes on disk and charges resident bytes only for resident tables.
 It reports the source total only when all tables supply `raw_bytes`.
 
 `ring_replacement` also takes a list of tables, for example the two Engram tables
@@ -36123,43 +36123,77 @@ share one sealed `SharedSourceIdentity` from `combine_source_ids`
 Stage 0 accepts mixed strict and extended menus only with
 `compat_profile="extended"` and an explicit `must_understand` list.
 It checks each rate before it reads the source index or tensor headers.
-Integer-only units exclude all fractional rates. Stage 1 uses the cache
+Integer-only units exclude all packed fractional rates. The integer-only rule of
+DeepSeek V4 attention covers the packed `mul1` half rates only. Such a unit has
+`native_half_bits`, so its native URTQ1 half rates stay in the menu, in the price and
+in the binder (`pqx_spec.unit_allows_half_bits`). `q_half_bits=false` removes both. Stage 1 uses the cache
 descriptor for the mask, tile size, rotation and scale type. It checks
 optional SHA-256 pins on catalog and payload reads. The exllamav3 decoder
 declares no extended capabilities.
 
 Stage 0 accepts three opt-in placement keys for PQX. `partition` gives each
 decoder layer to one stage. When the head has a menu, `partition` also gives
-the output head to exactly one stage (`prismaquant/pqx_spec.py:1003`). A stage
+the output head to exactly one stage (`pqx_spec.pqx_stage_owners`). A stage
 owns the fixed tensors of its layers. Each other fixed tensor needs one stage
-claim in a `fixed` list, and the claim takes its scale too. Each unit gets the
-`rank` of its stage (`prismaquant/pact_campaign_plan.py:1005`).
+claim in a `fixed` list, and the claim takes its scale too. With a price-time
+`topology` pin, `assemble_pqx_prices` requires a price or a recorded escape for each
+planned cell and refuses any other cell. Each unit gets the
+`rank` of its stage (`prismaquant/pact_campaign_plan.py:1036`).
 `table_placements` binds a header tensor and its scale to one `raw`,
 `embedding` or `ngram` table, and removes both from the fixed bytes
-(`prismaquant/pact_campaign_plan.py:973`). An `ngram` table must be a
+(`prismaquant/pact_campaign_plan.py:998`). An `ngram` table must be a
 profile-declared lookup table. An `embedding` table must be the profile input
 embedding with the model vocabulary and width, in BF16 or F16 with no scale. A
 `raw` table can be either. A table tensor or its scale cannot be a selected,
-excluded or `fixed_bf16` tensor (`prismaquant/pact_campaign_plan.py:985`,
-`prismaquant/pact_campaign_plan.py:987`). A `resident` table names its owner
-ranks. A `remote_rdma` table adds wire bytes only. A `host_pinned` table also
+excluded or `fixed_bf16` tensor (`prismaquant/pact_campaign_plan.py:1010`,
+`prismaquant/pact_campaign_plan.py:1012`). A `resident` table names its owner
+ranks. A `remote_rdma` or `local_nvme` table adds wire bytes only. A `host_pinned` table also
 adds wire bytes only, and it requires `unified_memory=false` because host spill
-frees no device memory on unified memory (`prismaquant/pqx_spec.py:1046`). The
+frees no device memory on unified memory (`pqx_spec.pqx_fixed_bytes`). The
 plan records the base `fixed_wire`, the base `fixed_resident` of each rank and
 the tables. The topology records the totals from `pqx_fixed_bytes`, which
 refuses a repeated table tensor and a total of 2^63 bytes or more
-(`prismaquant/pqx_spec.py:1062`). `validate_pqx_assignment` charges the
+(`pqx_spec.pqx_fixed_bytes`). `validate_pqx_assignment` charges the
 resident bytes of a unit only to its `rank` or `ranks`, and splits a row or
-column unit across several owners. All units of one expert stack must have the
-same owners (`prismaquant/pact_v2_binder.py:483`). A unit without owners keeps
+column unit across several owners. All units of one expert must have the same
+owners. All experts of a stack must have the same owners, or equal expert ranges in
+rank order for expert parallelism (`pqx_schedule.pqx_schedule_info`). A unit without owners keeps
 every rank. Pricing keeps `partition` in `schedule.json`. Pricing and binding
 both require each unit `rank` to be the stage of its layer, or the head stage
-for the head (`prismaquant/pqx_spec.py:1021`). Binding refuses tables or a
+for the head (`pqx_spec.pqx_check_partition`). Binding refuses tables or a
 memory model outside `fixed`, and requires the top-level totals to equal the
-prices of `fixed` (`prismaquant/pact_v2_binder.py:960`). The scope digest of a
+prices of `fixed` (`pqx_schedule.pqx_schedule_info`). The scope digest of a
 placed, partitioned or multi-rank schedule includes `fixed` and `partition`
-(`prismaquant/pact_v2_binder.py:996`).
+(`pqx_schedule.pqx_schedule_info`).
 Plans without these keys keep their bytes, and `tensor_parallel` stays 1.
+
+A profile can declare a `release` block (`ReleaseSpec`). It names what a served PQX
+release changes against the source. DeepSeek-V4.1 declares one. Its output head
+`head` is the unit `lm_head`. Each group of the grouped linear `wo_a` has its own
+input, so each group is one unit `wo_a.g0` to `wo_a.g7`. `source_rows` gives the
+rows of the shared source tensor. The 1214 text model has 46,681 units and
+550,723,911,680 quantizable parameters, with the head.
+
+The Stage 0 key `release_topology` plans such a release for `tp1`, `tp2`, `ep2` or
+`pp2` (`prismaquant/pqx_topology.py`). TP2 and EP2 need `tensor_parallel=2`. TP2
+gives each expert projection a shard axis. EP2 gives each rank an equal range of whole
+experts. Both split the attention, the shared experts, the head and whole `wo_a`
+groups. PP2 makes two equal stages, and the second stage must start at a KV source
+layer. The fixed bytes of a topology are those of the served release, not those of
+the source. A scaled 8-bit tensor is widened to BF16. `embed`, `engram.wkv` and
+`attn_sink` split over the tensor ranks. A text-only plan excludes `gate.bias_vl`.
+Each file-backed table needs a `table_placements` entry. The optional menu
+`shared_experts` replaces the `dense` menu for the shared experts. The plan also records the KV
+bytes of each rank (`kv`), and `roster_sha256`. This digest names the checkpoint, the
+units, their sources and their menus. It is the same for each topology, so one render pool
+serves all of them. The plan has an `artifact` block for the exporter. The block has
+the config values (`architectures`, and `tie_word_embeddings: false` at both config
+levels), the renamed or widened fixed tensors, and the MoE boundary token. The token
+is `moe_tp_fp32_partial` for TP2 and `moe_reference_boundaries` for the others. The
+pinned vllm-pqx 0.3.0 contract does not publish these tokens. The pin sync to 0.3.1
+adds the check against the contract. No PQX exporter reads the `artifact` block or
+slices a grouped source yet. Tests compare the bytes of each rank with the audited
+budget of vllm-pqx 0.3.1.
 
 Three artifact containers, one allocator (a fourth, the Gridbook codebook lane,
 was retired 2026-09-02 — §9.2). `EXPORT_CONTAINER` picks the lane (§3.3) and
