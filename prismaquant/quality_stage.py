@@ -2,15 +2,134 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 from .quality_replay import finite_number, verify_g3_result, verify_task_result
 from .schemas import strict_json_loads
-from .digests import DIRECT_UTF8_INDENT2_STRICT, bytes_sha256hex
+from .digests import DIRECT_ASCII_STRICT, DIRECT_UTF8_INDENT2_STRICT, bytes_sha256hex
 
 
 SCHEMA = "prismaquant.quality_stage/1"
 STAGES = {"g3_v2": ("prismaquant.g3_v2/1", "offline_decoded_kl"),
           "task_suite": ("prismaquant.task_suite/1", "task_metrics")}
+
+
+SHARD_SCHEMA = "prismaquant.validation_shard/1"
+
+
+def shard_ids(population, count, *, group=1):
+    """Split ordered unit IDs into ``count`` contiguous shards. A shard never splits a group of ``group`` units."""
+    ids = list(population)
+    if any(type(n) is not int or n < 1 for n in (count, group)):
+        raise ValueError("shard count and group must be positive integers")
+    size, extra = divmod(-(-len(ids) // group), count)
+    ends = [group * (size * k + min(k, extra)) for k in range(count + 1)]
+    return [ids[a:b] for a, b in zip(ends, ends[1:])]
+
+
+def parse_shard(value):
+    """Read ``INDEX/COUNT`` from a command line."""
+    index, count = map(int, value.split("/"))
+    if not 0 <= index < count:
+        raise ValueError(f"invalid shard {value!r}; give INDEX/COUNT with 0 <= INDEX < COUNT")
+    return index, count
+
+
+def replica(name=None, *, world_size=1, ranks=(0,), **evidence):
+    """Name one complete replica. The caller of a multi-rank engine gives every rank that answered.
+
+    Without ``name`` the replica is this process, and a rank of a larger process group is refused: it
+    computes one part of one model, so it is not an independent replica.
+    """
+    if world_size == 1:
+        from torch import distributed
+        world = distributed.get_world_size() if distributed.is_available() and distributed.is_initialized() else 1
+        if max(world, int(os.environ.get("WORLD_SIZE") or 1)) != 1:
+            raise ValueError("a rank of a collective is not an independent replica")
+    if name is None:
+        started = Path("/proc/self/stat").read_text().rpartition(")")[2].split()[19]
+        name = f"{os.uname().nodename}:{os.getpid()}:{started}"
+    return _complete_replica({"id": name, "world_size": world_size, "ranks": list(ranks), **evidence})
+
+
+def _complete_replica(row):
+    if (not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]
+            or type(row.get("world_size")) is not int or row["world_size"] < 1
+            or row.get("ranks") != list(range(row["world_size"])) or any(type(r) is not int for r in row["ranks"])):
+        raise ValueError("a shard needs one complete replica with all of its ranks")
+    return row
+
+
+def shard_record(binding, owner, units):
+    """Hold the per-unit rows of one replica. ``units`` has ``(id, value)`` pairs, never partial sums."""
+    body = {"binding": binding, "replica": _complete_replica(owner), "units": [[key, value] for key, value in units]}
+    return {"schema": SHARD_SCHEMA, "sha256": DIRECT_ASCII_STRICT.sha256(body), **body}
+
+
+def write_shard(path, record):
+    """Publish one complete shard file. Never replace one. Return its pin."""
+    from .cost_stage_checkpoint import publish_new_bytes
+    raw = DIRECT_ASCII_STRICT.encoded(record)
+    read_shard(raw)  # A value that JSON cannot carry unchanged is a refusal here, not at the join.
+    if not publish_new_bytes(Path(path), raw):
+        raise ValueError(f"validation shard already exists: {path}")
+    return {"path": str(path), "sha256": bytes_sha256hex(raw)}
+
+
+def read_shard(raw):
+    """Parse the bytes of a shard file and check its schema and its own digest."""
+    record = strict_json_loads(raw, duplicate=lambda key: ValueError("duplicate shard key: "+key),
+                               constant=lambda value: ValueError("nonfinite shard value: "+value))
+    if not isinstance(record, dict) or record.keys() != {"schema", "sha256", "binding", "replica", "units"}:
+        raise ValueError("invalid validation shard")
+    body = {key: record[key] for key in ("binding", "replica", "units")}
+    if record["schema"] != SHARD_SCHEMA or record["sha256"] != DIRECT_ASCII_STRICT.sha256(body):
+        raise ValueError("validation shard schema or digest differs")
+    return record
+
+
+def join_shards(population, binding, shards):
+    """Return one value per unit in population order. Refuse a gap, a duplicate, a stale or a partial shard.
+
+    The caller reduces these rows with its serial reducer. Thus each mean, percentile and maximum reads the
+    complete population, and the completion order of the shards has no effect.
+    """
+    population, replicas, units = list(population), {}, {}
+    expected = set(population)
+    if len(expected) != len(population):
+        raise ValueError("duplicate unit in the validation population")
+    for shard in shards:
+        if shard["binding"] != binding:
+            raise ValueError("validation shard belongs to a different measurement")
+        owner = _complete_replica(shard["replica"])
+        if replicas.setdefault(owner["id"], owner) != owner:
+            raise ValueError(f"replica {owner['id']} has two different records")
+        for key, value in shard["units"]:
+            if type(key) not in (int, str) or key not in expected:
+                raise ValueError(f"validation shard has an unknown unit: {key!r}")
+            if key in units:
+                raise ValueError(f"two validation shards hold unit {key!r}")
+            units[key] = value
+    if missing := [key for key in population if key not in units]:
+        raise ValueError(f"validation shards omit {len(missing)} units: {missing[:8]}")
+    return [units[key] for key in population]
+
+
+def map_replicas(population, binding, replicas, score, *, group=1, map_fn=map):
+    """Score disjoint units on independent replicas, then join the complete population.
+
+    ``replicas`` has ``(record, handle)`` pairs. ``score(handle, ids)`` returns one value per ID. ``map_fn`` can run
+    the replicas concurrently and can return them in any order.
+    """
+    def run(job):
+        (owner, handle), ids = job
+        return shard_record(binding, owner, zip(ids, score(handle, ids), strict=True))
+
+    if len({owner["id"] for owner, _ in replicas}) != len(replicas):
+        raise ValueError("each replica needs its own identity")
+    population = list(population)
+    return join_shards(population, binding, map_fn(run, list(zip(
+        replicas, shard_ids(population, len(replicas), group=group), strict=True))))
 
 
 def evaluate_criteria(metrics, criteria):
@@ -112,12 +231,18 @@ def write_result(path, result):
         raise ValueError(f"quality output already exists: {path}")
 
 
-def cli(stage, measure, preflight, argv=None):
+def cli(stage, measure, preflight, argv=None, *, join=None):
+    """Run one stage. With ``join``, ``--shard`` measures one part and ``--join`` applies the gate to all parts."""
     parser = argparse.ArgumentParser(description=f"Run the {stage} quality stage.")
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--preflight", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--preflight", action="store_true")
+    if join is not None:
+        mode.add_argument("--shard", type=parse_shard, help="Measure windows of part INDEX/COUNT. Write no verdict.")
+        mode.add_argument("--join", type=Path, nargs="+", help="Join all shard files, then apply the gate.")
     args = parser.parse_args(argv)
+    shard, parts = getattr(args, "shard", None), getattr(args, "join", None)
     schema, kind = STAGES[stage]
     result = {"schema": SCHEMA, "stage": stage,
         "configuration": {"schema": schema, "path": str(args.config.resolve()), "sha256": None},
@@ -131,7 +256,11 @@ def cli(stage, measure, preflight, argv=None):
                                   constant=lambda value: ValueError("nonfinite configuration value: "+value))
         if not isinstance(config, dict) or config.get("schema") != schema:
             raise ValueError(f"configuration requires schema {schema}")
-        facts = preflight(config) if args.preflight else measure(config, args.output)
+        if shard is not None:
+            print(write_shard(args.output, measure(config, args.output, shard=shard)))
+            return 0
+        facts = (preflight(config) if args.preflight else measure(config, args.output) if parts is None
+                 else join(config, args.output, [read_shard(path.read_bytes()) for path in parts]))
         result.update(facts)
         result["measurement"] = {"status": "preflight" if args.preflight else "succeeded",
                                  "metric_kind": kind, "metrics": facts.get("metrics", {}), "error": None}
