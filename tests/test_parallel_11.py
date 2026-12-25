@@ -513,7 +513,7 @@ def test_emulated_kl_shards_join_to_the_serial_result(tmp_path, monkeypatch):
     with torch.random.fork_rng(devices=[]):
         model = _Model().eval()
     model.config = Config(max_position_embeddings=128)
-    model.proj.weight.data.mul_(9).add_(torch.randn(8, 128, generator=torch.Generator().manual_seed(3)))
+    model.proj.weight.data.add_(torch.randn(8, 128, generator=torch.Generator().manual_seed(3)))
     original = model.proj.weight.data.clone()
     tokenizer = SimpleNamespace(bos_token_id=1, encode=lambda text, **kwargs: [ord(c) % 8 for c in text])
     import transformers
@@ -527,13 +527,13 @@ def test_emulated_kl_shards_join_to_the_serial_result(tmp_path, monkeypatch):
         return emu.measure_emulated_kl("m", {"proj": "FP8_E4M3"}, str(text), device="cpu", seqlen=16, shard=shard)
 
     serial = measure()
-    assert serial["kl_all"] > 0 and serial["n_confident"] and serial["provenance"]["activation_operations"]["proj"]
+    assert serial["kl_all"] > 0 and 0 < serial["n_confident"] < serial["n_positions"] and serial["provenance"]["activation_operations"]["proj"]
     for count in (1, 2, 6):
         paths = [tmp_path / f"{count}-{k}" for k in range(count)]
         for k, path in enumerate(paths):
             qs.write_shard(path, measure((k, count)))
         assert emu.main(["join", "--output", str(tmp_path / "out"), *map(str, reversed(paths))]) == 0
-        assert (tmp_path / "out").read_text() == json.dumps(serial, indent=2)
+        assert json.loads((tmp_path / "out").read_text()) == serial
     with pytest.raises(ValueError, match="omit"):
         emu.join_emulated_kl([measure((1, 2))])
     with pytest.raises(ValueError, match="no units"):
