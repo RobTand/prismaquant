@@ -9,7 +9,7 @@ import logging
 import re
 import threading
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -475,6 +475,20 @@ def test_native_writer_failure_publishes_nothing(tmp_path, engine, monkeypatch, 
     assert (out / "model.safetensors").read_bytes() == b"earlier export" and writer.weight_map == {}
 
 
+def test_finalize_reports_a_failure_of_the_last_shard(tmp_path, engine, monkeypatch, memory):
+    def save(tensors, path, **kw):
+        save_file(tensors, path, **kw)
+        if "c" in tensors:
+            raise OSError("no space at the end")  # A complete file is present: only the error tells.
+
+    monkeypatch.setattr(export, "save_file", save)
+    writer = export.IncrementalSafetensorsWriter(tmp_path / "out", 40)
+    writer.add_tensors({"a": torch.ones(10), "b": torch.ones(10), "c": torch.ones(1)})
+    with pytest.raises(OSError, match="no space at the end"):
+        writer.finalize()
+    assert all(path.name.startswith(".") for path in (tmp_path / "out").iterdir())
+
+
 def test_native_writer_refuses_a_reserved_name_that_appears(tmp_path, engine, memory):
     out = tmp_path / "out"
     writer = export.IncrementalSafetensorsWriter(out, 40)
@@ -514,12 +528,13 @@ def cached_export(tmp_path, monkeypatch, export_sources):  # noqa: F811
 
 
 def test_export_reads_the_next_layer_ahead_and_joins_it_before_the_load(cached_export, engine, monkeypatch):
-    reading_layer_0, events = threading.Event(), []
+    reading_layer_0, release, events = threading.Event(), threading.Event(), []
     read_ahead, read_layer = export.prefetch_files_to_page_cache, layer_streaming._read_layer_to_device
     load = ProductionWeightCache.prefetch
 
     def ahead(paths, **kwargs):
         assert reading_layer_0.wait(WAIT)  # Layer 0 makes progress while this read is in flight.
+        assert release.wait(WAIT)
         stats = read_ahead(paths, **kwargs)
         events.append(("ahead", [path.name for path in paths], kwargs["mode"], threading.current_thread().name[:5]))
         return stats
@@ -532,8 +547,15 @@ def test_export_reads_the_next_layer_ahead_and_joins_it_before_the_load(cached_e
 
     def admit(self, keys, **kwargs):
         events.append(("load", [key[0] for key in keys]))
+        if len(events) > 1:
+            release.set()  # Without a join, the read-ahead ends only after the load of layer 1.
         return load(self, keys, **kwargs)
 
+    def join(futures, **kwargs):
+        release.set()
+        return wait(futures, **kwargs)
+
+    monkeypatch.setattr(export, "wait", join)
     monkeypatch.setattr(export, "prefetch_files_to_page_cache", ahead)
     monkeypatch.setattr(layer_streaming, "_read_layer_to_device", layer)
     monkeypatch.setattr(ProductionWeightCache, "prefetch", admit)
