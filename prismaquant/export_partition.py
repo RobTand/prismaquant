@@ -24,3 +24,17 @@ def whole_layer_partitions(tensors, producer) -> list[dict]:
                      "source_shards": sorted({tensors[name] for name in names})}
                     for index, names in enumerate(owned)]
     raise ValueError("producer cannot partition this source")
+
+
+def dispatch_partitions(tensors, producer, run, *, map_fn=map) -> list:
+    """Take one tensor census, then call ``run(partition, count)`` for each whole-layer partition.
+
+    ``map_fn(function, partitions)`` selects the executor. It must give the results in partition order, as ``map``,
+    ``Executor.map`` and ``pact_campaign_offload.each_on_io_pool`` do. A failed partition raises: there is no
+    partial result.
+    """
+    partitions = whole_layer_partitions(dict(tensors), producer)
+    results = list(map_fn(lambda partition: run(partition, len(partitions)), partitions))
+    if len(results) != len(partitions):
+        raise ValueError("partition dispatch lost a result")
+    return results
