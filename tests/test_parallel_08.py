@@ -1165,6 +1165,98 @@ def test_stage1_join_equals_the_serial_join_under_reversed_reads(tmp_path, monke
     cache.write_bytes(original)
 
 
+@pytest.fixture
+def arm_join(tmp_path, monkeypatch):
+    """Two arms with two ranks each. Only the receipt codec and the wire byte census are stand-ins."""
+    from prismaquant import commingling_receipt, pact_checkpoint_files
+
+    plan = pinned(tmp_path, "plan.json", dict(tensor_parallel=2))
+    topology = pinned(tmp_path, "topology.json", dict(blocks=[dict(module="m")]))
+    catalog = pinned(tmp_path, "catalog.json", {})
+    evidence, arms = {}, {}
+    for arm in ("a", "b"):
+        row = dict(purpose="stage2", census=[], trials=[], **{
+            k: pinned(tmp_path, f"{arm}-{k}.json", dict(of=arm, kind=k)) for k in ("manifest", "export_binding")})
+        evidence |= {f"manifest/{arm}": row["manifest"], f"export/{arm}": row["export_binding"]}
+        for rank in range(2):
+            census = pinned(tmp_path, f"{arm}-census-{rank}.json", dict(
+                arm=arm, rank=rank, operators=dict(k=dict(modules=["m"])), fixed_modules=[], resident_cuda_bytes=100 + rank))
+            trials = pinned(tmp_path, f"{arm}-trials-{rank}.json", dict(rows=[dict(order=["m"])], census_sha256=census["sha256"]))
+            for kind, ref in (("census", census), ("trials", trials)):
+                row[kind].append(ref)
+                evidence[f"{kind}/{arm}/rank-{rank}"] = ref
+        arms[arm] = row
+    output = tmp_path / "joined"
+    protocol = pinned(output, "protocol.json", dict(arms=arms))
+    pinned(output, "scope.json", {})
+    pinned(output, "receipt.pin.json", dict(path="commingling_penalties.json", sha256=pinned(output, "commingling_penalties.json", {})["sha256"]))
+    evidence |= dict(producer_catalog=catalog, protocol=protocol)
+    receipt = SimpleNamespace(
+        scope=SimpleNamespace(profile_sha256=plan["sha256"], tensor_parallel=2, rank_ownership=("rank0", "rank1"),
+                              protocol_sha256=protocol["sha256"], phases=dict(decode=1)),
+        inventory_basis="resident_tensors", evidence={k: SimpleNamespace(sha256=v["sha256"]) for k, v in evidence.items()},
+        resident_bytes_by_rank=lambda *, phase, selected: [100, 101])
+    bound = []
+    monkeypatch.setattr(commingling_receipt, "load_commingling_penalties", lambda *a, **k: receipt)
+    monkeypatch.setattr(jobs, "execution_order", lambda *a: ["m"])
+    monkeypatch.setattr(pact_checkpoint_files, "reconcile_wire_bytes", lambda manifest, census: bound.append(
+        (manifest["of"], census["arm"], census["rank"])))
+    monkeypatch.setattr(controller, "_bind_rank_census", lambda plan, census, export, binding, rank: bound.append(
+        (binding["of"], binding["kind"], census["arm"], rank)))
+    return SimpleNamespace(request=dict(arms=arms, plan_inputs=plan, topology=topology, catalog=catalog), output=output,
+                           bound=bound, receipt=receipt)
+
+
+@pytest.mark.parametrize("workers", [1, 2, 8])
+def test_arm_rank_join_binds_each_document_under_reversed_reads(arm_join, monkeypatch, workers):
+    with_workers(monkeypatch, workers)
+    read, window = controller._doc, max(2, workers)
+    arms = arm_join.request["arms"]
+    # The join reads twelve documents: a manifest, a binding, and a census and trials per rank, for each arm.
+    pins = [ref["path"] for row in arms.values() for ref in (
+        row["manifest"], row["export_binding"], *(row[k][r] for r in range(2) for k in ("census", "trials")))]
+    assert len(pins) == 12
+    gate = Reversed(window)
+
+    def reversed_read(ref):
+        if ref["path"] in pins[:window]:
+            gate(pins.index(ref["path"]))
+        return read(ref)
+
+    monkeypatch.setattr(controller, "_doc", reversed_read)
+    refs = controller.accept("stage2", arm_join.request, arm_join.output)
+    assert refs.keys() == {"receipt", "scope"} and gate.order == list(range(window))[::-1]
+    assert arm_join.bound == [entry for arm in "ab" for rank in range(2) for entry in (
+        (arm, "export_binding", arm, rank), (arm, arm, rank))]
+
+
+@pytest.mark.parametrize("fault,error", [("damaged", "SHA-256 mismatch for .*b-census-1"), ("absent", "b-trials-0"),
+                                         ("swapped", "wrong measured order or rank"), ("roster", "incomplete rank roster")])
+def test_arm_rank_join_refuses_the_same_fault_for_any_worker_count(arm_join, monkeypatch, fault, error):
+    row = arm_join.request["arms"]["b"]
+    if fault == "damaged":
+        Path(row["census"][1]["path"]).write_bytes(b"{}")
+    elif fault == "absent":
+        Path(row["trials"][0]["path"]).unlink()
+    else:
+        if fault == "roster":
+            row["trials"].pop()
+        else:  # Both the request and the evidence name the trials of the other arm.
+            row["trials"][1] = arm_join.request["arms"]["a"]["trials"][1]
+            arm_join.receipt.evidence["trials/b/rank-1"].sha256 = row["trials"][1]["sha256"]
+        (arm_join.output / "protocol.json").unlink()
+        protocol = pinned(arm_join.output, "protocol.json", dict(arms=arm_join.request["arms"]))
+        receipt = arm_join.receipt
+        receipt.scope.protocol_sha256 = receipt.evidence["protocol"].sha256 = protocol["sha256"]
+    for workers in (1, 8):
+        with_workers(monkeypatch, workers)
+        arm_join.bound.clear()
+        with pytest.raises((ValueError, OSError), match=error):
+            controller.accept("stage2", arm_join.request, arm_join.output)
+        assert [e for e in arm_join.bound if e[0] == "a"] == [  # Arm a was bound in full before the refusal in arm b.
+            entry for rank in range(2) for entry in (("a", "export_binding", "a", rank), ("a", "a", rank))]
+
+
 def test_stage1_profiles_still_plan_the_default_hosts():
     layer = LayerCostProfile(1., 1., 1.)
     plan = jobs.plan_shards([layer] * 2, [h.envelope("probe") for h in BUILTIN_FLEET.admitted("probe")], boundary_slot_bytes=1)
