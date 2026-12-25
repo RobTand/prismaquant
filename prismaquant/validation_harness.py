@@ -199,7 +199,10 @@ def _measure_units(run, name, corpus, count, score, model) -> float:
 
 
 def _replica_score(score, own_model, model, ids):
-    return score(own_model if model is None else model, ids)
+    import torch
+
+    with torch.no_grad():  # A worker thread does not inherit the gradient mode of its caller.
+        return score(own_model if model is None else model, ids)
 
 
 def _reduce_ppl(rows) -> float:
