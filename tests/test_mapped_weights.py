@@ -1,5 +1,6 @@
 """Owned safetensors reads: one pass to read and hash, and verified slices that read only their blocks (FABLE-2 T11)."""
 import hashlib
+import math
 
 import pytest
 import torch
@@ -12,12 +13,8 @@ BLOCK = 64  # bytes: 16 float32 values
 
 
 @pytest.fixture
-def shard(tmp_path, monkeypatch):
-    """A 40-block tensor behind a small one, and every byte the reader fetches from the file."""
+def fetched(monkeypatch):
     monkeypatch.setattr(mapped_weights, "SOURCE_SLICE_BLOCK_BYTES", BLOCK)
-    path = tmp_path / "model.safetensors"
-    values = {"a": torch.arange(8, dtype=torch.float32), "w": torch.arange(640, dtype=torch.float32).reshape(40, 16)}
-    save_file(values, path)
     fetched, fill = [], DescriptorShardReader._fill_tensor_bytes
 
     def counted(self, view, offset):
@@ -25,6 +22,15 @@ def shard(tmp_path, monkeypatch):
         return fill(self, view, offset)
 
     monkeypatch.setattr(DescriptorShardReader, "_fill_tensor_bytes", counted)
+    return fetched
+
+
+@pytest.fixture
+def shard(tmp_path, fetched):
+    """A 40-block tensor behind a small one, and every byte the reader fetches from the file."""
+    path = tmp_path / "model.safetensors"
+    values = {"a": torch.arange(8, dtype=torch.float32), "w": torch.arange(640, dtype=torch.float32).reshape(40, 16)}
+    save_file(values, path)
     return path, values, fetched
 
 
@@ -86,16 +92,42 @@ def test_a_later_verified_slice_reads_and_checks_only_its_blocks(shard, index):
         assert seen[-1] == ("a", digest(values["a"]), 32)
 
 
-def test_an_empty_verified_slice_charges_no_bytes(tmp_path):
-    """#6312 item 4: ``[1:, 4:]`` of a ``(1, 4)`` tensor starts past the tensor's end, and the verifier got -16 bytes."""
-    path, row = tmp_path / "row.safetensors", torch.arange(4, dtype=torch.float32).reshape(1, 4)
+@pytest.mark.parametrize("shape, index", [
+    ((1, 4), (slice(1, None), slice(4, None))),
+    ((4,), slice(5, None)),
+    ((4,), slice(3, 1)),
+    ((4,), slice(-1, -3)),
+    ((4,), slice(4, 10)),
+    *((shape, index) for shape in ((1, 4), (1, 4, 5)) for index in (
+        (slice(1, None), slice(None, None, 2)),
+        (slice(None, None, 2), slice(4, None)),
+        (slice(None), slice(3, 1)),
+    )),
+    ((1, 4), torch.tensor([], dtype=torch.long)),
+    ((1, 4), torch.zeros(1, dtype=torch.bool)),
+    ((1, 4), torch.zeros((1, 4), dtype=torch.bool)),
+    ((0, 4), slice(None)),
+], ids=str)
+def test_empty_slices_read_only_the_two_full_verification_walks(tmp_path, fetched, shape, index):
+    path = tmp_path / "row.safetensors"
+    row = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape)
     save_file({"r": row}, path)
-    seen = []
-    with open(path, "rb") as held, DescriptorShardReader(held.fileno(), "pt", verify_bytes=lambda *got: seen.append(got)) as reader:
-        rows = reader.get_slice("r")
-        assert torch.equal(rows[0:1], row) and torch.equal(rows[:, 1:3], row[:, 1:3])  # two walks keep the block digests
-        del seen[:]
-        assert rows[1:, 4:].shape == (0, 0) and seen == [("r", digest(row), 0)]
+    expected = row[index]
+    assert expected.numel() == 0
+    seen, sha = [], digest(row)
+    with open(path, "rb") as held:
+        with DescriptorShardReader(held.fileno(), "pt", verify_bytes=lambda *got: seen.append(got)) as reader:
+            rows = reader.get_slice("r")
+            for selection in (index, slice(None)):
+                assert torch.equal(rows[selection], row[selection])
+                assert seen == [("r", sha, row.nbytes)] and sum(fetched) == row.nbytes
+                seen.clear()
+                fetched.clear()
+            assert rows[index].shape == expected.shape
+            assert seen == [("r", sha, 0)] and fetched == []
+        with DescriptorShardReader(held.fileno(), "pt") as reader:
+            assert reader.get_slice("r")[index].shape == expected.shape
+            assert fetched in ([], [0])
 
 
 def test_a_block_that_changed_after_the_verified_walk_is_refused_and_not_delivered(shard):
