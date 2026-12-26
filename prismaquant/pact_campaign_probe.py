@@ -1984,7 +1984,7 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
 
     def check_wave(sources, renders, cells):
         _check_renders(sources, renders, hessian if gram_keys.keys() & sources.keys() else None,
-                       gram_keys=gram_keys, pqx_cells=cells if plan.get("lane") == "pqx" else None)
+                       gram_keys=gram_keys, cells=cells, pqx=plan.get("lane") == "pqx")
 
     # A fixed-only job walks every layer, so the initialization audit covers the whole source.
     count = config.num_hidden_layers
@@ -1997,7 +1997,7 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
                 if layer_of[i] == layer:
                     # A fixed frame has one format. Release its renders before the next reservation.
                     sources = {}
-                    check_wave(sources, decode(i, aliases, names, sources), cells_by_shard[i])
+                    check_wave(sources, decode(i, aliases, names, sources), None)
                     del sources
         finally:
             if layer < count:

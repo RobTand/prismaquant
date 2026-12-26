@@ -596,6 +596,22 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
         prices = codec_json(prices_dir/"prices.json")
         assert any("reference_operators" in frame for frame in prices["frames"].values())
         assert not {"alphabet_refs", "alphabet_tables"} & prices.keys()
+        # This receipt captures one mixed profile with R768 gates and R1024 down projections.
+        measured = dict(zip(projections, [fmt(768), fmt(768), fmt(1024)] * 2))
+        for failed, healthy in ((768, 1024), (1024, 768)):
+            doc = read_pin(tmp_path, request["sensitivity"][0])
+            excluded = {QKVZ_UNITS[0]: fmt(1088), projections[0]: fmt(failed), head: fmt(2560)}
+            for unit, f in excluded.items():
+                doc["per_unit"][unit][f]["wire_health"] = "lost"
+            target = tmp_path / f"escaped-{failed}"
+            assemble_prices(request | dict(sensitivity=[put(f"lost-{failed}", doc)]), tmp_path, target, capture_contract, lambda _: None)
+            schedule = codec_json(target / "schedule.json")
+            assert schedule["wire_health_escapes"] == {u: {f: "lost"} for u, f in excluded.items()}
+            assignments = [o["assignment"] for menu in schedule["blocks"] for o in menu]
+            assert all(excluded.items().isdisjoint(a.items()) for a in assignments)
+            assert dict(zip(QKVZ_UNITS, [fmt(1024), fmt(1088)])) in assignments
+            assert dict.fromkeys(projections, fmt(healthy)) in assignments
+            assert (measured in assignments) == (failed == 1024)
         return
     from copy import deepcopy
     changed = deepcopy(catalog)
@@ -1535,6 +1551,15 @@ def test_adaptive_replay_intersects_captured_rates_with_the_requested_menu(tmp_p
         return _adaptive_topology(prices, tmp_path, plan, bound, costs)["blocks"][0]["candidate_formats"]
     assert menu() == [[f,f] for f in rates[:3]]
     assert _verified_variant_formats(prices, set(rates[:3])) == rates[:3]
+    costs["u"][rates[1]] = dict(b2=1, wire_health="lost")
+    with pytest.raises(ValueError, match="adaptive capture menu differs"):
+        menu()
+    healthy = rates[:3:2]
+    prices["adaptive_formats"] = {"m": healthy}
+    prices["continuous_proposals"] = put("healthy", doc | dict(realized_formats=prices["adaptive_formats"]))
+    assert menu() == [[f, f] for f in healthy]
+    costs["u"][rates[1]] = {"b2": 1}
+    prices["adaptive_formats"] = doc["realized_formats"]
     prices["continuous_proposals"] = put("bad", doc | dict(qualified_formats={"u":rates[::2]}))
     with pytest.raises(ValueError, match="unqualified refinement"):
         menu()

@@ -1555,7 +1555,7 @@ def join_stage1(spec, base, output, *, final_output=None):
              for b in blocks for unit in b["members"]}
     from .pact_campaign_plan import requested_formats
     from .pact_continuous_surface import observation_lower, require_b2_measurement, measurement_protocol, require_one_weight_delta
-    from .pact_campaign_io import GATE_ESTIMATOR, role_digest
+    from .pact_campaign_io import GATE_ESTIMATOR, role_digest, wire_health
 
     emb = plan.get("embedding", {})
     lookup = emb.get("owner") if "formats" in emb else None
@@ -1665,6 +1665,7 @@ def join_stage1(spec, base, output, *, final_output=None):
             for f, row in menu.items():
                 if sparse is None:
                     require_b2_measurement(row)
+                wire_health(row)
                 lower = observation_lower(row)
                 require(row.get("total_windows", seqs) == seqs, "wrong partial B2 window count")
                 if n == lookup and is_raw_embedding_format(f):
@@ -1683,7 +1684,7 @@ def join_stage1(spec, base, output, *, final_output=None):
                     exact = "b2" in row
                     other = "b2" in old
                     old_value = observation_lower(old)
-                    fields = ("wire_sha256", "shape", "input_global_scale", "input_scales_sha256")
+                    fields = ("wire_sha256", "shape", "input_global_scale", "input_scales_sha256", "wire_health")
                     require(all(old.get(k) == row.get(k) for k in fields)
                             and not (exact and other or exact and lower < old_value or other and old_value < lower),
                             "conflicting Stage 1 scores")
@@ -1848,6 +1849,7 @@ def join_stage1(spec, base, output, *, final_output=None):
         for _, _, keep in docs:
             for n, menu in keep.items():
                 observations[n].update(menu)
+        healthy = {n: [f for f in fs if "wire_health" not in observations[n].get(f, {})] for n, fs in menus.items()}
         request = dict(spec["proposal"])
         proposed = request.pop("legal_blocks", None)
         variable = topology["blocks"]
@@ -1862,10 +1864,10 @@ def join_stage1(spec, base, output, *, final_output=None):
                 require(rosters and all(d.keys() == set(members) and all(set(fs) <= set(menus[n]) for n, fs in d.items())
                                         for d in rosters), "proposal differs from pinned topology")
             choices = [dict(assignment=dict.fromkeys(members, f)) for f in sorted(set.intersection(
-                *(set(menus[n]) for n in members)))]
+                *(set(healthy[n]) for n in members)))]
             lanes = defaultdict(lambda: defaultdict(list))
             for n in members:
-                for f in sorted(menus[n]):
+                for f in sorted(healthy[n]):
                     lanes[format_lane(f)[:2]][n].append(f)
             legal[name] = dict(layer=b["layer_index"], choices=choices,
                                structure="routed_moe" if name in plan["stacks"] else "dense",

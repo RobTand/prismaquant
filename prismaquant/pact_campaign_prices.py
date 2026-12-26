@@ -7,7 +7,7 @@ from math import isclose, isfinite, prod
 from .commingling_receipt import load_commingling_penalties
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, is_sha256hex
 from .pact_campaign_io import (
-    GATE_ESTIMATOR,
+    GATE_ESTIMATOR, wire_health,
     Wave2CRecords, campaign_experts, catalog_roles, cell_attests_launch, pin, pinned_bytes, read_pin, recorded_wave2c, recorded_wave2c_runtime,
     require, require_campaign_runtime, require_plan_serving_image, role_digest, sensitivity_shards_digest, source_model_accounting, write,
 )
@@ -79,6 +79,7 @@ def _cost_table_with_policy(spec, base, receipt, *, replay_recipe=None, plan=Non
     historical = recorded_wave2c(replay_recipe) and spec == (replay_recipe["price"] | {
         k: replay_recipe[k] for k in ("scope", "receipt")})
     costs = defaultdict(dict)
+    escapes = {}
     protocol = quantizer = None
     contracts = {}
     for ref in spec["sensitivity"]:
@@ -119,6 +120,8 @@ def _cost_table_with_policy(spec, base, receipt, *, replay_recipe=None, plan=Non
         for unit, formats in doc["per_unit"].items():
             require(not costs[unit].keys() & formats.keys(), f"duplicate B2 prices for {unit}")
             for fmt, row in formats.items():
+                if msg := wire_health(row):
+                    escapes.setdefault(unit, {})[fmt] = msg
                 if "adaptive" in (spec.get("continuous") or {}) and "b2_lower_bound" in row:
                     observation_lower(row)
                     continue
@@ -126,7 +129,7 @@ def _cost_table_with_policy(spec, base, receipt, *, replay_recipe=None, plan=Non
                 value = row["b2"]
                 require(type(value) in (int, float) and isfinite(value) and value >= 0, f"invalid B2 at {unit}/{fmt}")
             costs[unit].update(formats)
-    return costs, bool(protocol is not None and protocol[2])
+    return costs, bool(protocol is not None and protocol[2]), escapes
 
 
 def cost_table(spec, base, receipt, *, replay_recipe=None, plan=None):
@@ -140,7 +143,8 @@ def subset_priced_schedule(schedule, allowed, *, fixed_formats=()):
     require(len(allowed_set) == len(allowed), "allowed_formats requires unique strings")
     menus = schedule["blocks"]
     universe = {fmt for menu in menus for option in menu for fmt in option["assignment"].values()}
-    unknown = allowed_set - universe - set(fixed_formats)
+    escaped = {fmt for row in schedule.get("wire_health_escapes", {}).values() for fmt in row}
+    unknown = allowed_set - universe - set(fixed_formats) - escaped
     require(not unknown, f"unknown allowed_formats: {sorted(unknown)}")
     blocks = [[option for option in menu if allowed_set.issuperset(option["assignment"].values())] for menu in menus]
     for menu, subset in zip(menus, blocks, strict=True):
@@ -548,7 +552,7 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
                 if native:
                     require("guard" in row, f"{name}/{fmt}: an URTQ1 price row without its row-collapse verdict")
                 guard = row["guard"] if native and row["guard"]["reasons"] else {}
-                if msg := row.get("wire_health"):
+                if msg := wire_health(row):
                     guard = dict(guard, wire_health=msg)
                 if guard:
                     escapes.setdefault(name, {})[fmt] = guard
@@ -645,7 +649,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         require_plan_serving_image(inputs, image, contract=contract)
     if planned:
         require(inputs["topology_sha256"] == spec["topology"]["sha256"], "price inputs differ from topology")
-    costs, sensitivity_decode_a16 = _cost_table_with_policy(
+    costs, sensitivity_decode_a16, escapes = _cost_table_with_policy(
         spec, base, receipt, replay_recipe=replay_recipe, plan=inputs if plan_ref is not None else None,
     )
     catalog_doc = read_pin(base, spec["catalog"])
@@ -978,6 +982,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                             for module in op.modules if module in pinned and op.family != "stock"
                             and len(set(op.coordinates)) == 1 and pinned[module] == op.formats[0]]
     live_fixed = receipt.resident_bytes_by_rank(phase=phases[0], selected=fixed_owners)
+    excluded = {(unit, fmt) for unit, row in escapes.items() for fmt in row}
     blocks, losses = [], defaultdict(dict)
     planned_blocks = {b.module: b for b in planned.blocks} if planned else {}
     if planned:
@@ -989,6 +994,12 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             formats = [fmt for owner, fmt in wire if owner == module and
                        all("b2" in costs[u].get(fmt, {}) for u in members[module])]
             require(formats, f"{module}: Stage 3 needs a complete measured reference")
+        if excluded and module not in mixed_modules:
+            failed = {fmt for fmt in formats if any((u, fmt) in excluded for u in members[module])}
+            for fmt in failed:
+                wire.pop((module, fmt), None)
+            formats = [f for f in formats if f not in failed]
+            require(formats, f"{module}: every candidate format failed wire_health")
         for fmt in formats:
             for unit in members[module]:
                 losses[unit][fmt] = costs[unit][fmt]["b2"]
@@ -999,6 +1010,9 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         ordered = tuple(planned_blocks[module] for module in order)
         if continuous is not None and "adaptive" in continuous:
             ordered = tuple(replace(b, candidate_formats=a.candidate_formats) for b, a in zip(ordered, blocks, strict=True))
+        elif excluded:
+            ordered = tuple(replace(b, candidate_formats=tuple((tag, f) for tag, f in b.candidate_formats
+                                                               if f in losses[b.members[0]])) for b in ordered)
         require(all(tuple(b.members) == members[b.module] for b in ordered), "producer role order differs from plan")
         require(all(b.group_name and "->" not in b.group_name for b in ordered),
                 "invalid topology group_name containing edge delimiter")
@@ -1033,7 +1047,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
     priced = build_physical_schedule(topology, receipt, losses, wire,
         {k: str(v) for k, v in isolated.items()}, byte_scope="tsrfuse1_quantizable_container_bytes",
         expected_scope_digest=receipt.scope_digest, mixed_specs=specs, role_blob_bytes=blobs,
-        preserve_sharing_keys=sharing is not None)
+        preserve_sharing_keys=sharing is not None, excluded_cells=excluded)
     accounting = dict(source_model_accounting(inputs), fixed_source_bytes=inputs.get("fixed_source_bytes")) if inputs else {}
     affine_rows = []
     if affine_records:
@@ -1070,6 +1084,13 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         if "host_resident_bytes_by_rank" in lookup:
             accounting["embed_host_bytes_by_rank"] = lookup["host_resident_bytes_by_rank"]
         priced.schedule["blocks"].append([asdict(o) for o in options])
+        raw_schedule = codec.encoded(priced.schedule)
+    for menu in priced.schedule["blocks"]:
+        require(menu, "every candidate format failed wire_health")
+        require(not excluded or all(excluded.isdisjoint(o["assignment"].items()) for o in menu),
+                "schedule assigns a cell that failed wire_health")
+    if escapes:
+        priced.schedule["wire_health_escapes"] = escapes
         raw_schedule = codec.encoded(priced.schedule)
     allowed = spec.get("allowed_formats")
     if allowed is not None and continuous is not None and "adaptive" in continuous:

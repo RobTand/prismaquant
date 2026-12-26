@@ -1435,42 +1435,45 @@ def _wire_health(name, fmt, weight, render, hessian=None, *, pqx=False):
     values = torch.cat([tile(w, r) for w, r in zip(weight.detach().split(step), render.detach().split(step), strict=True)], 1)
     finite = values.isfinite().all(0)
     values.nan_to_num_(0, 0, 0)
-    # Compare squared norms against (1e-8 * RMS source row norm)^2 in each metric.
-    mean = values[0].mean()
+    ref, actual, err, cross = values[:4]
+    mean = ref.mean()
     tol = mean * 1e-16
+    dead = ref <= tol
+    collapsed = actual <= torch.maximum(tol, ref * 1e-16)
+    leak = dead & ~collapsed
+    distortion = (((cross < 0) & (err > mean)) | (err > MAX_ROW_PQX_ENERGY_RATIO * mean)
+                  if pqx else (cross < 0) | (err > 4 * ref))
+    bad = ~dead & (collapsed | distortion)
     weighted = torch.zeros_like(finite)
     if hessian is not None:
-        mean = values[4].clamp_min(0).mean()
-        htol = mean * 1e-16
-        weighted = ~finite | (values[4] > htol) | (values[5] > htol)
-        tol = torch.where(weighted, htol, tol)
-        values = torch.where(weighted, values[4:], values[:4])
-    ref, actual, err, cross = values
-    dead, collapsed = ref <= tol, actual <= torch.maximum(tol, ref * 1e-16)
-    live = ~dead & ~collapsed
-    cos = cross / torch.where(live, ref.clamp_min(0).sqrt() * actual.clamp_min(0).sqrt(), 1)
-    rel = (err.clamp_min(0) / torch.where(dead, 1, ref)).sqrt()
-    # B2 prices small H errors, including sign changes on near-zero low-rate rows.
-    if pqx and hessian is None:
-        distortion = ((cos < 0) & (err > mean)) | (err > MAX_ROW_PQX_ENERGY_RATIO * mean)
-    else:
-        distortion = (cos < 0) | (rel > 2)
-    bad = ~finite | (dead & ~collapsed) | torch.where(
-        weighted, err > MAX_ROW_H_ENERGY_RATIO * mean, ~dead & (collapsed | distortion))
+        # A live row can have negative FP32 energy in a rank-one Gram.
+        h_ref, h_actual, h_err, _ = values[4:]
+        h_mean = h_ref.clamp_min(0).mean()
+        htol = h_mean * 1e-16
+        weighted = ~dead & (h_mean > 0) & ((h_ref > htol) | (h_actual > htol))
+        bad = torch.where(weighted, h_err > MAX_ROW_H_ENERGY_RATIO * h_mean, bad)
+    bad |= ~finite | leak
     if count := int(bad.sum()):
-        severity = rel.masked_fill(dead, torch.finfo(rel.dtype).max).masked_fill(~finite, torch.inf)
+        if hessian is not None:
+            ref, actual, err, cross = torch.where(weighted, values[4:], values[:4])
+            tol = torch.where(weighted, htol, tol)
+        defined = finite & (ref > tol)
+        live = defined & (actual > tol)
+        rel = (err.clamp_min(0) / torch.where(defined, ref, 1)).sqrt()
+        severity = rel.masked_fill(~defined, torch.finfo(rel.dtype).max).masked_fill(~finite, torch.inf)
         worst = severity.masked_fill(~bad, -1).argmax().item()
         mode = "H-weighted" if weighted[worst] else "unweighted"
-        reason = ("non-finite" if not finite[worst] else "dead-row leak" if dead[worst] else
-                  "row collapse" if collapsed[worst] else "sign-flip" if cos[worst] < 0 else
-                  "rel_l2 blowup" if rel[worst] > 2 else "row energy blowup")
-        cosine = f"{float(cos[worst]):.7g}" if live[worst] and finite[worst] else "undefined"
-        relative = f"{float(rel[worst]):.7g}" if not dead[worst] and finite[worst] else "undefined"
+        reason = ("non-finite" if not finite[worst] else "dead-row leak" if leak[worst] else
+                  "row collapse" if collapsed[worst] else "sign-flip" if cross[worst] < 0 else
+                  "rel_l2 blowup" if defined[worst] and rel[worst] > 2 else "row energy blowup")
+        cosine = (f"{float(cross[worst] / ref[worst].sqrt() / actual[worst].sqrt()):.7g}"
+                  if live[worst] else "undefined")
+        relative = f"{float(rel[worst]):.7g}" if defined[worst] else "undefined"
         return (f"{name}/{fmt} {mode} wire health: row={worst} {reason}, cos={cosine}, "
                 f"rel_l2={relative}, unhealthy={count}/{rows}")
 
 
-def _check_renders(weights, renders, hessians, *, gram_keys=None, pqx_cells=None):
+def _check_renders(weights, renders, hessians, *, gram_keys=None, cells=None, pqx=False):
     """Check all physical renders of a wave with one device Gram at a time."""
     groups, owners = defaultdict(dict), {}
     for (name, fmt), render in renders.items():
@@ -1482,12 +1485,12 @@ def _check_renders(weights, renders, hessians, *, gram_keys=None, pqx_cells=None
             hessian = hessian.to(weights[owner].device)
         for (name, _), aliases in groups[owner].items():
             fmt = aliases[0]
-            msg = _wire_health(name, fmt, weights[name], renders[name, fmt], hessian, pqx=pqx_cells is not None)
+            msg = _wire_health(name, fmt, weights[name], renders[name, fmt], hessian, pqx=pqx)
             if msg:
-                if pqx_cells is None:
+                if cells is None:
                     raise ValueError(msg)
                 for alias in aliases:
-                    pqx_cells[name][alias]["wire_health"] = msg
+                    cells[name][alias]["wire_health"] = msg
 
     if callable(hessians):
         with closing(_prefetch_chunks(groups, hessians, "cpu")) as entries:
@@ -1515,7 +1518,7 @@ def scored_wires(weights, formats, root, catalog, source_keys, identities, role_
                 merged[name] |= row
         renders.update(native)
         if check_health:
-            _check_renders(weights, renders, hessians, pqx_cells=merged)
+            _check_renders(weights, renders, hessians, cells=merged, pqx=True)
         return renders, merged
     import torch
     from tessera.tensor_digest import tensor_identity
@@ -1586,5 +1589,5 @@ def scored_wires(weights, formats, root, catalog, source_keys, identities, role_
                 renders[name, fmt] = render
                 cells[name][fmt] = dict(shape=list(weights[name].shape), wire_sha256=wire_sha)
     if check_health:
-        _check_renders(weights, renders, hessians)
+        _check_renders(weights, renders, hessians, cells=cells, pqx=False)
     return renders, cells

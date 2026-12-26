@@ -8515,8 +8515,9 @@ def _score_row_fixture(root, monkeypatch, source, render, hessians):
                 identity=dict(source="pinned"))
     monkeypatch.setattr(wire, "_decode_role", lambda blob, w, _:
                         torch.frombuffer(bytearray(blob), dtype=w.dtype).view_as(w))
-    return wire.scored_wires({"p": source}, ["R256"], root, {"R256": {"p": role}}, {}, {"p": "pinned"},
-                             hessians=hessians)
+    _, cells = wire.scored_wires({"p": source}, ["R256"], root, {"R256": {"p": role}}, {}, {"p": "pinned"},
+                                 hessians=hessians)
+    return cells["p"]["R256"]
 
 
 @pytest.mark.parametrize("bad,reason", [
@@ -8530,8 +8531,8 @@ def test_scored_wire_row_health(tmp_path, monkeypatch, bad, reason):
     rendered = source.clone()
     rendered[1] = torch.tensor(bad)
     monkeypatch.setattr(wire, "HEALTH_TILE_ELEMENTS", 2)
-    with pytest.raises(ValueError, match=rf"p/R256 unweighted .*row=1 {reason}.*cos=.*rel_l2=.*unhealthy=1/2"):
-        _score_row_fixture(tmp_path, monkeypatch, source, rendered, None)
+    cell = _score_row_fixture(tmp_path, monkeypatch, source, rendered, None)
+    assert re.search(rf"p/R256 unweighted .*row=1 {reason}.*cos=.*rel_l2=.*unhealthy=1/2", cell["wire_health"])
 
 
 def test_row_energy_separates_v88_damage_from_v89_low_rate_loss(tmp_path, monkeypatch):
@@ -8541,10 +8542,10 @@ def test_row_energy_separates_v88_damage_from_v89_low_rate_loss(tmp_path, monkey
     render = source.clone()
     render[0] *= -.005
     h = torch.eye(2)
-    _score_row_fixture(tmp_path, monkeypatch, source, render, {"p": h})
+    assert "wire_health" not in _score_row_fixture(tmp_path, monkeypatch, source, render, {"p": h})
     render[131] = torch.tensor([21., 41.])
-    with pytest.raises(ValueError, match=r"H-weighted .*row=131 row energy.*cos=0\.4.*rel_l2=0\.8"):
-        _score_row_fixture(tmp_path, monkeypatch, source, render, {"p": h})
+    cell = _score_row_fixture(tmp_path, monkeypatch, source, render, {"p": h})
+    assert re.search(r"H-weighted .*row=131 row energy.*cos=0\.4.*rel_l2=0\.8", cell["wire_health"])
     h[0, 0] = torch.nan
     with pytest.raises(ValueError, match="non-finite Stage 0 Hessian"):
         _score_row_fixture(tmp_path, monkeypatch, source, render, {"p": h})
@@ -8571,21 +8572,36 @@ def test_scored_wire_psd_null_rows_and_low_rate_noise(tmp_path, monkeypatch):
     def check(metric=h):
         return _score_row_fixture(tmp_path, monkeypatch, source, rendered, lambda _: metric)
     rendered[3, 1] = -1e-10
-    check()
+    assert "wire_health" not in check()
+    rendered[1, 0] = .1
+    assert "wire_health" not in check()
     for row, col, value, mode, reason in (
             (0, 0, -1., "H-weighted", "sign-flip"), (0, 0, 4., "H-weighted", "rel_l2"),
-            (1, 0, .1, "H-weighted", "dead-row leak"), (1, 1, -1., "unweighted", "sign-flip"),
-            (2, 1, .5, "unweighted", "dead-row leak")):
+            (1, 0, 4., "H-weighted", "row energy"), (1, 1, -1., "unweighted", "sign-flip"),
+            (2, 0, .5, "unweighted", "dead-row leak"), (2, 1, .5, "unweighted", "dead-row leak")):
         rendered.copy_(source)
         rendered[row, col] = value
-        if mode == "H-weighted":
-            check(None)
-        with pytest.raises(ValueError, match=rf"{mode} .*row={row} {reason}"):
-            check()
+        if row == 0:
+            assert "wire_health" not in check(None)
+        assert re.search(rf"{mode} .*row={row} {reason}", check()["wire_health"])
     source = torch.randn(32, 256, generator=torch.Generator().manual_seed(6363))
     for rendered in (source.sign() * .8, source.round().clamp(-1, 1)):
-        check(None)
-        check(torch.eye(256))
+        assert "wire_health" not in check(None)
+        assert "wire_health" not in check(torch.eye(256))
+
+
+def test_live_row_with_negative_fp32_energy(tmp_path, monkeypatch):
+    # FP32 rounds the off-diagonal product up and both diagonal products down.
+    v = 1 + torch.tensor([3., 2.]) / 8192
+    h = torch.outer(v, v)
+    w = torch.tensor([[1., -1.], [1., 1.], [0., 0.]])
+    r = w.clone()
+    r[0, 0] += .01
+    assert (w * (w @ h)).sum(1)[0] < 0 < (r * (r @ h)).sum(1)[0]
+    assert "wire_health" not in _score_row_fixture(tmp_path, monkeypatch, w, r, {"p": h})
+    r[0, 0] += 100
+    msg = _score_row_fixture(tmp_path, monkeypatch, w, r, {"p": h})["wire_health"]
+    assert "H-weighted" in msg and "cos=undefined, rel_l2=undefined" in msg
 
 
 def test_stage1_checks_all_routed_formats_once_per_gram_and_skips_head(tmp_path, put):
@@ -8608,6 +8624,12 @@ def test_stage1_checks_all_routed_formats_once_per_gram_and_skips_head(tmp_path,
     with pytest.raises(ValueError, match=r"up.0/high H-weighted .*sign-flip"):
         _check_renders(weights, renders, calls, gram_keys=keys)
     assert sum(call.args[0] in sizes for call in calls.call_args_list) == 1
+    renders["up.0", "alias"] = renders["up.0", "high"]
+    cells = {n: {f: {} for u, f in renders if u == n} for n in weights}
+    _check_renders(weights, renders, load, gram_keys=keys, cells=cells)
+    assert "sign-flip" in cells["up.0"]["high"]["wire_health"]
+    assert cells["up.0"]["alias"] == cells["up.0"]["high"]
+    assert "wire_health" not in cells["up.0"]["low"]
 
 
 def test_stage1_checks_pinned_hessian_before_publication(stage1_bundle, tmp_path, monkeypatch, put):
@@ -8633,12 +8655,23 @@ def test_stage1_checks_pinned_hessian_before_publication(stage1_bundle, tmp_path
         return render
     monkeypatch.setattr(wire, "_decode_role", flip)
     dest.mkdir()
-    with pytest.raises(ValueError, match="H-weighted .*row=0 sign-flip"):
-        run.stage(spec, tmp_path, dest, device="cpu")
-    assert not list(dest.glob("*.json"))
+    run.stage(spec, tmp_path, dest, device="cpu")
+    menu = campaign_json((dest / "sensitivity.json").read_bytes())["per_unit"][name]
+    assert menu.keys() == shard["catalog"].keys()
+    assert all(re.search("H-weighted .*row=0 sign-flip", row["wire_health"]) for row in menu.values())
+    from prismaquant.pact_campaign_jobs import join_stage1
+    join_stage1(spec | dict(shards=[file_pin(dest / "shard.json")], unit_formats={name: list(menu)}), tmp_path, tmp_path / "joined")
+    ref, = campaign_json((tmp_path / "joined/sensitivity.json").read_bytes())
+    assert read_pin(tmp_path, ref)["per_unit"][name] == menu
+    failed = tmp_path / "failed"
+    failed.mkdir()
     (tmp_path / "gram").write_bytes(b"changed")
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
-        run.stage(spec, tmp_path, dest, device="cpu")
+        run.stage(spec, tmp_path, failed, device="cpu")
+    monkeypatch.setattr(wire, "_decode_role", lambda raw, weight, recipe: -weight)
+    with pytest.raises(ValueError, match="head/.*unweighted .*sign-flip"):
+        run.stage(run.spec | run.parts[-1], tmp_path, failed, device="cpu")
+    assert not list(failed.glob("*.json"))
 
 
 @pytest.mark.parametrize("read_ahead", [256 << 20, 1])
@@ -9323,6 +9356,30 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
     # lo uniform point: 4*2.0ms + 2*0.60ms + 0.30ms + 0.25ms = 9.75ms = 9_750_000 ticks.
     assert lo_uniform(out, prices_dir)["workload_ticks"] == 9_750_000
 
+    assert "wire_health_escapes" not in campaign_json((prices_dir / "schedule.json").read_bytes())
+    damaged = read_pin(tmp_path, b2)
+    def reprice(label, allowed=fmts):
+        spec = price_spec | dict(sensitivity=[put(label + "-cost", damaged)], allowed_formats=allowed)
+        assemble_prices(spec, tmp_path, tmp_path / label, agree, lambda _: None)
+        return campaign_json((tmp_path / label / "schedule.json").read_bytes())
+
+    def agree(*a, **k):
+        return {"agreement": {"agrees": True}, "problems": [], "platform": "sm_121"}
+    for m in order:
+        damaged["per_unit"][m][fmt_hi]["wire_health"] = "damaged"
+    filtered = reprice("filtered")
+    assert filtered["wire_health_escapes"] == {m: {fmt_hi: "damaged"} for m in order}
+    assert [[o["assignment"] for o in menu] for menu in filtered["blocks"]] == [[{m: fmt_lo}] for m in order]
+    assert lo_uniform(out, tmp_path / "filtered")["workload_ticks"] == 9_750_000
+    with pytest.raises(ValueError, match="unknown allowed_formats"):
+        reprice("unknown", [fmt_lo, "unknown"])
+    damaged["per_unit"][order[0]][fmt_lo]["wire_health"] = ""
+    with pytest.raises(ValueError, match="invalid wire_health"):
+        reprice("invalid")
+    damaged["per_unit"][order[0]][fmt_lo]["wire_health"] = "lost"
+    with pytest.raises(ValueError, match="every candidate format failed wire_health"):
+        reprice("lost")
+
     # #6077: prices bind the embedding and MTP sidecar frames as identities, outside the wire basis.
     s_topo, s_plan, s_spec = build_inputs("sidecars", sidecars=True)
     s_out, s_prices, lo = tmp_path / "stage2-sidecars", tmp_path / "prices-sidecars", s_spec["arms"]["lo"]
@@ -9381,9 +9438,19 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
                                     receipt=file_pin(stage / "commingling_penalties.json"),
                                     scope=file_pin(stage / "scope.json"), continuous=continuous,
                                     allowed_formats=[*fmts, STATIC_NVFP4, "BF16"])
-    def agree(*a, **k):
-        return {"agreement": {"agrees": True}, "problems": [], "platform": "sm_121"}
     assemble_prices(lookup_spec, tmp_path, dest, agree, lambda _info: None)
+    costs["per_unit"][EMB][fmt_hi]["wire_health"] = "lookup"
+    costs["per_unit"][order[0]][fmt_hi]["wire_health"] = "decoder"
+    escaped = tmp_path / "lookup-escaped"
+    assemble_prices(lookup_spec | dict(sensitivity=[put("escaped-cost", costs)]), tmp_path, escaped, agree, lambda _: None)
+    result = campaign_json((escaped / "schedule.json").read_bytes())
+    assert [row["assignment"][EMB] for row in result["blocks"][-1]] == [STATIC_NVFP4, "BF16"]
+    report = campaign_json((escaped / "continuous_proposals.json").read_bytes())
+    assert fmt_hi not in report["qualified_formats"][order[0]] and fmt_hi in report["qualified_formats"][order[1]]
+    assert all(p["assignment"][order[0]] == fmt_lo for p in report["proposals"])
+    costs["per_unit"][EMB][STATIC_NVFP4]["wire_health"] = "reference"
+    with pytest.raises(ValueError, match="reference format failed wire_health"):
+        assemble_prices(lookup_spec | dict(sensitivity=[put("bad-ref", costs)]), tmp_path, tmp_path / "lost-ref", agree, lambda _: None)
     schedule = campaign_json((dest / "schedule.json").read_bytes())
     dynamic = campaign_json((dest / "prices.json").read_bytes())
     assert f"{fmt_hi}/{EMB}" in dynamic["frames"]
@@ -10053,8 +10120,17 @@ def test_sparse_stage1_prefix_and_incremental_join(tmp_path, stage1_bundle, monk
         measure("illegal", ["invalid"])
     bad = read_pin(tmp_path, retry)
     doc = read_pin(Path(retry["path"]).parent, bad["sensitivity"])
-    doc["per_unit"][unit][f]["b2"] = 0.
     root = Path(retry["path"]).parent
+    cell = doc["per_unit"][unit][f]
+    for label, value, reason in (("invalid", None, "invalid wire_health"), ("conflict", "leak", "conflicting Stage 1 scores")):
+        cell["wire_health"] = value
+        changed = bad | dict(sensitivity=write(root, label + "-cost", codec.encoded(doc)))
+        write(root, label, codec.encoded(changed))
+        with pytest.raises(ValueError, match=reason):
+            join_stage1(run.spec | dict(previous=prior, unit_formats={unit: [f]}, shards=[file_pin(root / label)]),
+                        tmp_path, tmp_path / label)
+    del cell["wire_health"]
+    cell["b2"] = 0.
     bad["sensitivity"] = write(root, "bad-cost.json", codec.encoded(doc))
     bad_ref = write(root, "bad-shard.json", codec.encoded(bad))
     with pytest.raises(ValueError, match="conflicting Stage 1 scores"):

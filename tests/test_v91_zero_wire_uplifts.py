@@ -142,6 +142,13 @@ def test_uneven_tiers_skip_unreachable_targets():
         solve_tiered_per_expert_dp([1, 1], [[1, 0, 0], [1, 0, 0]], 576, TieredDPConfig((512, 768, 896)))
     with pytest.raises(ValueError, match="exact slot total"):
         solve_tiered_per_expert_dp([1, 1], [[1, 0, 0], [1, 0, 0]], 600, TieredDPConfig((512, 768, 896)))
+    mask = np.array([[True, False, True], [False, False, True]])
+    only, = solve_tiered_frontier([1, 1], [[1, 0, 0]] * 2, (640, 704), TieredDPConfig((512, 768, 896)),
+                                  mask, skip_unreachable=True)
+    assert only.expert_rungs == (512, 896)
+    capped = TieredDPConfig((512, 768, 896), max_cold_p95_mult=2)
+    known, = solve_tiered_frontier([1, 1], [[1, 0, 0]] * 2, (704, 896), capped, mask, skip_unreachable=True)
+    assert known.expert_rungs == (896, 896)
     for targets in ((704, 640), (), (True,)):
         with pytest.raises(ValueError, match="target_rungs"):
             solve_tiered_frontier([1, 1], [[1, 0, 0], [1, 0, 0]], targets, TieredDPConfig((512, 768, 896)))
@@ -190,6 +197,11 @@ def test_tiered_spec_prices_binds_and_frames(tmp_path):
     assert Fraction(option.loss) == 6 and option.time_source == "routed_class_additive_v1"
     assert option.resident_bytes == (resident([(768, 768), (1024, 1024)]),)
     assert menu.admitted_formats == dict.fromkeys(members, frozenset((low, high)))
+    masked, = compose_spec_menus(_tiered(tier_rungs=[768, 1024], target_rungs=[768, 896]), receipt,
+                                 module, members, "input", losses, wire, blobs, times, excluded_cells={(members[0], low)})
+    alternative, = masked.options
+    assert alternative.assignment == dict.fromkeys(members[:3], high) | dict.fromkeys(members[3:], low)
+    assert Fraction(alternative.loss) == 15
     compose = partial(compose_routed_moe_mixed_options, receipt, [use], losses, blobs, granularity="tiered_dp",
                       wire_bytes=wire, isolated_phase_ms=times)
     # The cold expert keeps R768 where its interpolated R896 reference is half as sensitive: 18 / 9 = 2.

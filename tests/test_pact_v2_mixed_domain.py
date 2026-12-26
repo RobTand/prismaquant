@@ -196,6 +196,13 @@ def test_routed_class_prices(tmp_path, monkeypatch, family, method):
         assert rates[0] == rates[1] and rates[3] == rates[4]
         assert option.resident_bytes == (size(profiles),)
         assert len(set(profiles)) == (2 if multi else 1)
+    if multi:
+        roles = uses[0].members
+        low, high = op.candidate(768), op.candidate(1024)
+        excluded = {(roles[0], low), (roles[3], high)}
+        healthy = compose_routed_moe_mixed_options(receipt, uses, losses, blobs, granularity=method, max_strata=2,
+            wire_bytes=frames, isolated_phase_ms=times, excluded_cells=excluded).options
+        assert healthy and all(o.assignment[roles[0]] == high and o.assignment[roles[3]] == low for o in healthy)
     with pytest.raises(ValueError, match="gate"):
         expert_profiles(op, (768,1024,768)*2)
     if family == FP4:
@@ -268,6 +275,10 @@ def test_measured_dense_tuple_uses_exact_census_and_whole_invocation(tmp_path):
     kwargs = dict(candidate_formats=[(str(q),BF+f"_R{q}") for q in (1024,1088)], byte_scope="frames",
                   role_blob_bytes=blobs, mixed_specs={0:DenseMixedSpec(use.members, measured_tuples=((1088,1024),))})
     assert build_physical_schedule(*args, times | {(D,key):7}, **kwargs).schedule["blocks"][0][-1]["phase_ms"] == {D:"7"}
+    filtered = build_physical_schedule(*args, times | {(D,key):7}, **kwargs,
+                                       excluded_cells={(use.members[0], BF + "_R1088")})
+    only, = filtered.schedule["blocks"][0]
+    assert only["assignment"] == dict.fromkeys(use.members, BF + "_R1024")
     with pytest.raises(ValueError, match="whole-tuple timing differs"):
         build_physical_schedule(*args, times | {(D,key):8}, **kwargs)
     bad_time = replace(option, phase_ms={D:"1"})
