@@ -8,13 +8,10 @@ RUN TMPDIR=/workspace uv pip install --no-cache --no-deps --only-binary :all: \
 FROM localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a
 ARG VLLM_COMMIT=dae9b505a388eb8ba63e7304ce0dc82ba9e1ed14
 ARG TRANSFORMERS_COMMIT=e5f7ee364564d7ab48ae13507bbbb7bd4326fbda
-ARG TESSERA_COMMIT=130ae7679d7f699a3898a2ec98ee16fb04a6db7f
-ARG TESSERA_CONTRACT_SHA256=649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67
 ARG BUILD_JOBS=5
 LABEL org.opencontainers.image.base.digest=sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a \
     io.prismaquant.vllm.commit=$VLLM_COMMIT \
-    io.prismaquant.transformers.commit=$TRANSFORMERS_COMMIT \
-    io.prismaquant.tessera.commit=$TESSERA_COMMIT
+    io.prismaquant.transformers.commit=$TRANSFORMERS_COMMIT
 ENV MAX_JOBS=$BUILD_JOBS CMAKE_BUILD_PARALLEL_LEVEL=$BUILD_JOBS CARGO_BUILD_JOBS=$BUILD_JOBS \
     MAKEFLAGS=-j${BUILD_JOBS} NINJAFLAGS=-j${BUILD_JOBS} NVCC_THREADS=1 \
     OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TORCH_CUDA_ARCH_LIST=12.1a
@@ -42,5 +39,3 @@ RUN set -eux; \
     git diff --exit-code; \
     uv pip install --no-deps --no-cache /build-wheel/*.whl; \
     rm -rf /build-vllm /build-wheel
-RUN uv pip install --no-cache --no-deps "tessera-quant @ git+https://github.com/RobTand/tessera.git@${TESSERA_COMMIT}" \
-    && echo "$TESSERA_CONTRACT_SHA256  /usr/local/lib/python3.12/dist-packages/tessera/serving/runtime_contract.json" | sha256sum -c -

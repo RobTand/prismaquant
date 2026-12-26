@@ -33,7 +33,7 @@ RECORD_SCHEMA = "prismaquant.joint_layer_quanta.v1"
 STATUS_SCHEMA = "prismaquant.joint_layer_quantum.status.v1"
 N_LAYERS = 3
 UNITS_PER_LAYER = 2
-FORMATS = ["TESSERA_BF16_K1_R1792", "TESSERA_E4M3_K1_R896"]
+FORMATS = ["PQ_BF16_R1792", "PQ_FP8_R896"]
 
 
 def _adjoint_entry(path):
@@ -181,7 +181,7 @@ def campaign():
         "entry_count": len(entries),
         "total_bytes": phases[-1]["cumulative_bytes"],
         "annotations": {
-            "entry_point": "prismaquant.tessera_joint_aura:run",
+            "entry_point": "prismaquant.joint_cost_quantum:run",
             "plan_sha256": "a" * 64,
             "layers": list(range(N_LAYERS)),
             "campaign_scope": scope,
@@ -681,7 +681,7 @@ def test_defective_row_fails_the_join_and_names_the_qname(tmp_path, campaign,
     victim = next(q for q in campaign["roster"] if ".layers.1." in q)
     space = root / "layer-quanta" / "layer-001"
     payload = pickle.loads((space / "cost.pkl").read_bytes())
-    payload["costs"][victim]["TESSERA_BF16_K1_R1792"] = {
+    payload["costs"][victim]["PQ_BF16_R1792"] = {
         "cost_source": "joint_aura", "predicted_dloss": float("nan")}
     (space / "cost.pkl").write_bytes(
         pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL))
@@ -718,7 +718,7 @@ def test_a_new_only_second_stage_b_pass_refuses(tmp_path, campaign, probe):
     prepared roster, so the join refuses it. The same campaign priced over
     every candidate joins.
     """
-    added = "TESSERA_E2M1_K2_R768"
+    added = "PQ_FP4_R768"
     extended = [*FORMATS, added]
     for qname in campaign["roster"]:
         campaign["formats_by_qname"][qname] = list(extended)

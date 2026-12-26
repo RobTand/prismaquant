@@ -66,7 +66,7 @@ from prismaquant.stage_a_chain_resume import (
 
 from test_joint_cost_quantum_runtime import _boundary_policy, _execution
 from test_layer_major_boundary_capture import draw
-from test_streamed_cost_checkpoints import (
+from tests.streamed_cost_checkpoints_fixtures import (
     _DenseLayer,
     _DenseTinyLM,
     _FakeStreamingContext,

@@ -547,7 +547,7 @@ def selected_anchor_resources(model_path, *, unit_shapes, counts, max_act_rows,
     widest_weight = widest_elements*4
     widest_h = max(shape[1]**2*4 for shape in unit_shapes.values())
     # One capture entry as the loader holds it, in the loader's own arithmetic:
-    # tessera_calibration_cache._capture_storage_bytes, which is the FP32 H
+    # calibration_capture_cache._capture_storage_bytes, which is the FP32 H
     # ([in, in]) plus the FP32 X ([min(count, max_act_rows), in]) of ONE unit.
     # Summing a widest H and a widest X measured on different units would
     # charge an entry no unit has.
@@ -559,7 +559,7 @@ def selected_anchor_resources(model_path, *, unit_shapes, counts, max_act_rows,
     # One whole-file source hash in flight, as the selected row runs it. The
     # row builds its descriptor owner with release_read_pages=True (the
     # selected-source authenticate_selected_capture_source call in
-    # tessera_campaign), so tessera_calibration_cache.sha256 holds one
+    # calibration_capture), so calibration_capture_cache.sha256 holds one
     # SOURCE_HASH_BLOCK_BYTES block (``block = handle.read(...)``) and that
     # block's page-cache pages until the POSIX_FADV_DONTNEED that follows
     # ``digest.update(block)``: two blocks. GAP: kernel readahead past the
@@ -588,77 +588,36 @@ def selected_anchor_resources(model_path, *, unit_shapes, counts, max_act_rows,
         source_authentication_window_bytes=len(source_shards)*source_hash_window)
     encoding = dict(common, selected_hessian_bytes=source['full_hessian_bytes'],
         selected_prefix_bytes=source['full_prefix_bytes'],
-        # What one memo entry RETAINS, from the keywords
-        # tessera.export.ActivationSource.for_unit returns: 'ldl', the
-        # [in, in] FP32 factor tessera.compensate.block_ldl builds, and up to
-        # two FP32 [in] refit metrics, the base and trailing diagonal powers
-        # (h/h.mean()).pow(alpha). Four bytes an element gives in**2*4 + in*8.
+        # One memo entry retains the square FP32 LDL factor and up to
+        # two FP32 refit vectors. That costs in**2*4 + in*8 bytes.
         # A 'hessian' objective binds the resident H itself by reference and
         # adds nothing. Sized by the capacity the plan publishes, not by the
         # anchor batch width directly, so the memo policy has one owner and a
         # change to it (RobTand/prismaquant#389) moves one field.
         encoder_memo_bytes=memo_capacity*max(
             shape[1]**2*4+shape[1]*8 for shape in unit_shapes.values()),
-        # What one for_unit call holds TRANSIENTLY, beyond the retained factor
-        # above. Two stages, and they are sequential rather than concurrent:
-        # tessera.cached_unit.tensor_identity, which the capture seal and the
-        # per-unit seal check both call, materialises one CPU FP32 copy of H
-        # and then its bytes object; and the factorisation holds
-        # tessera.compensate.regularize_hessian's H.float().clone() while
-        # tessera.compensate.block_ldl's triangular solve writes an
-        # [in, block] FP32 output, block <= in. Each stage peaks at two FP32
-        # copies of the widest H.
+        # The capture seal holds a CPU FP32 copy of H and its bytes.
+        # The subsequent factorization holds H.float().clone() and the
+        # triangular solve output [in, block], where block <= in.
+        # Each stage needs at most two FP32 copies of the widest H.
         factorization_scratch_bytes=2*widest_h,
         # The PrismaQuant-side copies, and only those: the BF16 device copy at
         # the anchor call site, the FP32 reconstruction
-        # tessera.decode.reconstruct_unit returns, and the BF16 cast in
-        # tessera_render.encode_tessera_unit. Eight bytes an element, which is
+        # and the BF16 cast. These use eight bytes per element, which is
         # what this term always meant; the other eight it used to carry stood
         # for the producer, and the producer is now charged by its own lines
         # below rather than by a bound nobody could read against the code
         # (RobTand/prismaquant#639).
         compatible_batch_weight_bytes=anchor_batch_size*widest_weight*2,
-        # The producer's per-unit working set, per slot, from the lines that
-        # allocate it. tessera.encode.encode_units drives one
-        # _encode_unit_steps generator per unit through _drive_in_step and
-        # advances them in lock step, so every unit of the batch holds its
-        # working set at the same time -- which is what makes this term scale
-        # with the batch width rather than being one unit's transient. Inside
-        # the LDLQ pass, seven FP32 [rows, cols] tensors are live together
-        # (tessera.encode line numbers at the pinned producer,
-        # tessera_runtime/tessera_serving_runtime_pin.json):
-        #   :3377  scale        = current_scale()
-        #   :3384  weights      = (scale / scale.amax(0)) ** 2, the trellis
-        #                        weighting, which export.py:125 defaults to
-        #                        "scale" and PrismaQuant never overrides
-        #   :3395  base         = work.float()
-        #   :3396  ldlq_target  = base.clone()
-        #   :3397  recon        = torch.zeros_like(base)
-        #   :3398  targets      = torch.empty_like(base)
-        #   :3401  residual     = base[:, stop:] - recon[:, stop:], which
-        #                        reaches [rows, cols - ldl_block] on the last
-        #                        block of the descending schedule
-        # Twenty-eight bytes an element. The producer states the same scaling
-        # itself, in encode_units' docstring: "Memory is B times one unit's
-        # working set (work, the LDLQ base / ldlq_target / recon / targets in
-        # fp32) plus the joined call's own buffers".
+        # All units advance together. During LDLQ each unit holds seven
+        # FP32 planes of at most [rows, cols] each. They hold the scale,
+        # weights, base, LDLQ target, reconstruction, targets and residual.
         encoder_working_set_bytes=anchor_batch_size*28*widest_elements,
-        # The producer's per-unit code planes. Allocated at
-        # tessera.encode:2987-2990 and RETAINED on the EncodedUnit the
-        # generator returns (:3527-3532), so they are live from the first
-        # trellis call until the batch's artifacts are built, alongside the
-        # working set above: anchors, completion_bits and codes are int64
-        # [steps, cols] and body_bits is [steps, cols] of uint8 (:2986
-        # widens it to int32 only past eight bits a code), for
-        # 8 + 8 + 8 + 1 = 25 bytes a POSITION. A code covers arity
-        # consecutive rows, so steps = rows // arity (:2976). This is the
-        # one term here that is a bound rather than the allocation: a plan
-        # built from argv does not know the grid, arity is at least 1, and a
-        # k-tuple grid halves steps faster than :2986 widens body_bits, so
-        # twenty-five bytes an ELEMENT bounds every grid. It is not the
-        # number on the grid that was measured -- TESSERA_E2M1_K2_R896 is a
-        # tuple_grid(E2M1, 2) (tessera_formats._build_grid), so the census
-        # pays half of this.
+        # The batch retains three int64 planes and one byte plane per
+        # position until publication. A tuple spans at least two rows
+        # when body_bits widens to int32, so 25 bytes per element bounds
+        # all grids. PQ_FP4_R896 uses two rows per position and one byte
+        # for body_bits.
         encoder_code_plane_bytes=anchor_batch_size*25*widest_elements,
         # What this sum does NOT attribute, stated rather than folded into a
         # term. encode_units' own docstring ends "plus the joined call's own
@@ -675,7 +634,7 @@ def selected_anchor_resources(model_path, *, unit_shapes, counts, max_act_rows,
         # producer releases its working set -- not through a term that means
         # it. Enumerate the joined call before tightening either
         # (RobTand/prismaquant#639).
-        # tessera_calibration_cache.prefetch_capture's legacy branch: one
+        # calibration_capture_cache.prefetch_capture's legacy branch: one
         # entry's CPU payload from torch.load and the device copy made by
         # 'acts[name], hessians[name] = x.to(device), h.to(device)' are both
         # live until the following 'del payload'. The finite check in
@@ -691,7 +650,7 @@ def selected_anchor_resources(model_path, *, unit_shapes, counts, max_act_rows,
         entry_validation_bytes=2*widest_capture_entry,
         # The producer projection's byte check, which is the only source read
         # in this phase (and in stream_projection, which reuses this term).
-        # tessera_campaign._checked_projected_units reads each MEASURED
+        # expert_projection.checked_projected_units reads each MEASURED
         # routed-expert unit's source tensor (source_unit_weight) and compares
         # it with the live view. It used to advise the consumed pages only
         # after the loop; since PQ #1654 each unit's span is advised as soon
@@ -720,7 +679,7 @@ def selected_anchor_resources(model_path, *, unit_shapes, counts, max_act_rows,
         # measured 11-15 GiB box peak (RobTand/prismaquant#1491).
         source_validation_bytes=sum(source['body_source_file_bytes'][k] for k in layers)
             + widest_weight + source_hash_window,
-        # tessera_publication.BoundedPublisher's own bound, charged as itself.
+        # bounded_publication.BoundedPublisher's own bound, charged as itself.
         # Staged artifacts are host bytes waiting to be written: the CPU BF16
         # render (_canonical_rendered_weight_tensor) and the wire blob, live
         # from the reserve that admits them to the os.replace that publishes
@@ -752,10 +711,10 @@ def selected_anchor_resources(model_path, *, unit_shapes, counts, max_act_rows,
             else int(campaign_identity_threads)*(2*widest_h+2*widest_weight)))
     export_inputs = dict(common, selected_hessian_bytes=source['full_hessian_bytes'],
         selected_prefix_bytes=source['full_prefix_bytes'],
-        # tessera_campaign._save_hessian_capture_with_page_release pauses the
+        # calibration_capture._save_hessian_capture_with_page_release pauses the
         # unchanged Torch serializer after each 'data/' record and advises the
         # stable prefix, so the visible file pages are one tensor record: the
-        # widest FP32 [in, in] H, the dtype tessera_calibration_cache.
+        # widest FP32 [in, in] H, the dtype calibration_capture_cache.
         # _validate_tensors requires.
         #
         # GAP in the second half. len(counts)*16384 bounds data.pkl and the
@@ -767,7 +726,7 @@ def selected_anchor_resources(model_path, *, unit_shapes, counts, max_act_rows,
         # subset.
         export_input_page_window_bytes=widest_h+len(counts)*16384,
         # Two transient copies of the widest FP32 [in, in] H, because the
-        # phase's peak is the digest, not the writer. tessera_export_lane.
+        # phase reaches peak usage when it computes the digest.
         # hessian_capture_sha256 holds value = H.detach().cpu().contiguous()
         # and then materializes value.view(uint8).numpy().tobytes(), a second
         # full-size bytes object, before either is released; and across the
@@ -792,7 +751,7 @@ def selected_anchor_resources(model_path, *, unit_shapes, counts, max_act_rows,
             capture_load_scratch_bytes=capture_load_policy['max_scratch_bytes'])
     stream = {}
     if capture_load_policy is not None:
-        # The streaming row head (tessera_row_stream, RobTand/prismaquant#640)
+        # The streaming row head (RobTand/prismaquant#640)
         # never holds the selected population: its phases replace
         # capture_prefetch, resident_anchors and export_inputs for a row that
         # runs it, and are kept apart from ``phases`` so ``memory_bytes`` still
@@ -804,7 +763,7 @@ def selected_anchor_resources(model_path, *, unit_shapes, counts, max_act_rows,
             # Menus and the producer projection run with only the weights
             # resident. Since PQ #1654 the stream head binds the projection
             # here and reads each projected unit's source tensor on its reader
-            # thread (tessera_row_stream ``load_unit``), so this phase reads no
+            # thread, so this phase reads no
             # source bytes; the charge is kept, as an upper bound, so the
             # demand every planned row derives does not move. A streamed
             # weight is charged where it ends up, in ``common``'s selected
@@ -845,7 +804,7 @@ def selected_anchor_resources(model_path, *, unit_shapes, counts, max_act_rows,
             stream_finalize=dict(common,
                 export_input_page_window_bytes=export_inputs['export_input_page_window_bytes'],
                 publication_staging_bytes=int(publication_overlap_bytes)))
-        if os.environ.get('PRISMAQUANT_TESSERA_PREPARE_AHEAD') == '1':
+        if os.environ.get('PRISMAQUANT_PREPARE_AHEAD') == '1':
             # Count one extra W, X and H. Count transfer scratch separately.
             transfer_bytes = widest_weight + widest_prefix + widest_h
             stream_phases['stream_window'].update(

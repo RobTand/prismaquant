@@ -36,7 +36,7 @@ import pytest
 import torch
 
 from prismaquant import capture_layer_chain as chain
-from prismaquant import tessera_calibration_cache as cc
+from prismaquant import calibration_capture_cache as cc
 from importlib.metadata import version
 from prismaquant.file_identity import file_stat_signature
 
@@ -1140,11 +1140,11 @@ def _reads_each_source_file_once(tmp_path, monkeypatch, request, policy, *, devi
     is hashed once for initial authentication, plus one check at exit per
     mutable tensor lease. Files with no tensor lease get one pass.
     """
-    from prismaquant import tessera_campaign as campaign
+    from prismaquant import calibration_capture as campaign
     # Controlled legacy-mechanism fixture, not a qualified immutable provider.
     # The independent automatic-admission matrix exercises the real refusal.
     monkeypatch.setattr(cc, 'require_automatic_capture_source_recording', lambda: None)
-    from projection_producer_fixture import require_projection_producer
+    from expert_projection_fixtures import require_projection_producer
     require_projection_producer(monkeypatch)
     monkeypatch.setenv('PRISMAQUANT_TMPDIR', str(tmp_path / 'staging'))
     if device == 'cpu':
@@ -1155,7 +1155,7 @@ def _reads_each_source_file_once(tmp_path, monkeypatch, request, policy, *, devi
     monkeypatch.setattr(campaign, '_calibration_tokens', lambda *_: (tokens, 'tiny GLM frozen draw'))
     census = tmp_path / 'census.json'
     common = ['--model', str(source), '--out', str(tmp_path / 'unused.pkl'),
-              '--menu-mode', 'research', '--nsamples', '2', '--seqlen', '257',
+              '--nsamples', '2', '--seqlen', '257',
               '--max-act-rows', '7', '--attention-implementation', 'eager', '--streaming',
               '--streaming-cache-headroom-gb', '0']
     assert campaign.main([*common, '--cache-dir', str(tmp_path / 'census-cache'),

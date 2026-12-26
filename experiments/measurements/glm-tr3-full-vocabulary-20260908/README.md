@@ -153,7 +153,7 @@ constructor; the larger byte limit does not permit extra retained entries.
 The actual teacher action
 `90a36b449ef47cf5fbeb967400a59a7468281d661b05ac5bc60f3dac77ce4d2e`
 was admitted on Sparklina and was still running when this entry was written.
-Output is `/mnt/shared/tessera-measurements/glm-canonical-census-20260908/tr3-teacher-04`.
+Output is `glm-canonical-census-20260908/tr3-teacher-04`.
 The exact reviewed invocation, explicit JSON-null source policy, byte-preserved
 panel and retry records are in adjacent `tr3-teacher-inputs-01`. Three earlier
 teacher attempts refused before a forward: missing container Git provenance,
@@ -193,7 +193,7 @@ time was 986.594 seconds; the builder's traversal/emission timer was 970.654
 seconds. The original BF16 source initialization contract completed all 45
 layers and 1,262 persistent text-source tensors, with zero derived buffers.
 The final manifest is
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/tr3-teacher-04/artifact/teacher.json`,
+`glm-canonical-census-20260908/tr3-teacher-04/artifact/teacher.json`,
 SHA256 `1cc798a32a3457f996e859f778fe61fd987561b91490fe2953b698457ea747ae`.
 Its source checkpoint identity equals the independently authenticated original.
 
@@ -355,7 +355,7 @@ rules out treating alignment alone as evidence of repeatability; no root cause
 or measured noise floor follows. The prepared repeatability04 run has only a
 successful preflight ending “nothing was launched,” with no result. The
 research instrument can be retained while #468 remains open; these results
-do not establish a paired Tessera win or production admission.
+do not establish a paired advantage or production admission.
 
 The reviewer-requested failure diagnostics now report up to eight deterministic
 JSON paths after the existing capacity normalization, plus explicit envelope

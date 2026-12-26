@@ -1,18 +1,4 @@
-"""The served activation contract is a property of the spec (#205).
-
-A Tessera W4A4 rung is served by vLLM's ``scaled_fp4_quant`` with a STATIC
-per-unit ``input_global_scale`` and UE4M3 block scales.  The campaign already
-prices its anchors that way (#196); the assignment-KL hooks and the production
-cache scorer priced the same rung through NVFP4's dynamic FP32-scale RTN
-because both asked ``canonical_format_name(spec.name) == "NVFP4"`` to decide
-which activation quantizer a spec serves, and a Tessera name is not "NVFP4".
-
-One rule, one home: ``FormatSpec.static_activation_contract`` names the
-served contract and its per-unit G rule; every consumer reads it from the
-spec.  Codex's proof (``prismaquant_activation_consumers.py``) is the shape of
-every case below: G=1 on a 1e-3 block underflows the UE4M3 scale to byte zero,
-so the served activation is exactly 0 where the dynamic quantiser keeps 1e-3.
-"""
+"""The served activation contract is a property of the spec (#205)."""
 from __future__ import annotations
 
 import pytest
@@ -29,12 +15,22 @@ from prismaquant.production_weight_cache import (
 )
 
 Q = "model.layers.0.self_attn.o_proj"
-W4A4 = "TESSERA_E2M1_K2_R896"
+W4A4 = "PQ_FP4_R896"
 ENV = "PRISMAQUANT_NVFP4_ACT_EMULATE_SERVED_SCALES"
 #: The compatibility input the two shipped policies are selected with.
 POLICY_ENV = "PRISMAQUANT_NVFP4_INPUT_GSCALE_FP8_RANGE"
 LEGACY = owner.LEGACY_INPUT_GLOBAL_SCALE_POLICY
 FULL = owner.FULL_E4M3_INPUT_GLOBAL_SCALE_POLICY
+
+
+@pytest.fixture(autouse=True)
+def served_fp4(monkeypatch, priced_model_screen):
+    from dataclasses import replace
+    from prismaquant import format_registry as fr
+
+    spec = fr.get_format("NVFP4")
+    contract = replace(spec.static_activation_contract, measured_as_served=True)
+    monkeypatch.setitem(fr.REGISTRY, W4A4, replace(spec, name=W4A4, static_activation_contract=contract))
 
 
 def _g_of(max_abs: float) -> float:
@@ -56,14 +52,12 @@ def underflow_case():
 
 # --------------------------------------------------------------- the property
 
-def test_a_w4a4_tessera_spec_names_the_served_static_contract():
+def test_a_w4a4_spec_names_the_served_static_contract():
     spec = fr.get_format(W4A4)
     contract = spec.static_activation_contract
     assert contract is not None
     assert contract.execution == owner.NVFP4_ACTIVATION_EXECUTION
     assert contract.group_size == owner.FP4_GROUP_SIZE
-    # The served contract IS the measurement contract for a Tessera rung: the
-    # plugin has no dynamic path, so there is no "screen baseline" to keep.
     assert contract.measured_as_served is True
     # Its G rule is the owner's, at the resolved policy -- the same number
     # the campaign stamps and the export ships.
@@ -84,27 +78,13 @@ def test_stock_nvfp4_carries_the_same_contract_behind_its_screen_default():
 
 
 def test_formats_without_a_static_scale_carry_no_contract():
-    from prismaquant.tessera_formats import recipe_from_wire_names
-    from prismaquant.tessera_render import synthesize_tessera_spec
-
     for name in ("NVFP4A16", "FP8_E4M3", "FP8_DYNAMIC", "MXFP8_E4M3", "BF16"):
         assert fr.get_format(name).static_activation_contract is None, name
-    # A Tessera rung served through the FP8 channel route is dynamic W8A8;
-    # weight-only E4M3 over a block plane is A16.  Neither has a static G.
-    w8 = synthesize_tessera_spec(
-        "TESSERA_E4M3_K1_R1024",
-        recipe=recipe_from_wire_names(1, "channel", "window", 8),
-        shape=(2048, 4096))
-    assert w8.static_activation_contract is None
-    kernel = synthesize_tessera_spec(
-        "TESSERA_E4M3_K1_R1024", recipe=recipe_from_wire_names(2, "lut16"))
-    assert kernel.static_activation_contract is None
 
 
 # ------------------------------------------------------------------ the hooks
 
-def test_tessera_hook_qdq_is_the_owned_served_oracle(monkeypatch, underflow_case):
-    """Codex's proof, inverted: the Tessera hook serves what the plugin serves."""
+def test_static_hook_qdq_is_the_owned_served_oracle(monkeypatch, underflow_case):
     amax, g, x, served = underflow_case
     spec = fr.get_format(W4A4)
     for env in (None, "1"):
@@ -114,7 +94,7 @@ def test_tessera_hook_qdq_is_the_owned_served_oracle(monkeypatch, underflow_case
             monkeypatch.setenv(ENV, env)
         hook = _activation_qdq(x, spec, {Q: amax}, Q)
         assert torch.equal(hook, served), (
-            f"env={env}: Tessera hook priced {float(hook[0, 0])} where the "
+            f"env={env}: static hook priced {float(hook[0, 0])} where the "
             f"served oracle gives {float(served[0, 0])}")
 
 
@@ -131,7 +111,7 @@ def test_stock_nvfp4_hook_keeps_its_screen_default_and_opt_in(
     assert torch.equal(_activation_qdq(x, stock, {Q: amax}, Q), served)
 
 
-def test_tessera_hook_refuses_by_name_without_a_calibrated_scale(underflow_case):
+def test_static_hook_refuses_by_name_without_a_calibrated_scale(underflow_case):
     _, _, x, _ = underflow_case
     spec = fr.get_format(W4A4)
     with pytest.raises(owner.ActivationScaleContractError, match=Q):
@@ -142,7 +122,7 @@ def test_tessera_hook_refuses_by_name_without_a_calibrated_scale(underflow_case)
 
 # ----------------------------------------------------------- the cache scorer
 
-def test_cache_score_for_a_tessera_row_prices_the_served_contract(underflow_case):
+def test_cache_score_for_a_static_row_prices_the_served_contract(underflow_case):
     amax, g, x, _ = underflow_case
     w = torch.ones((1, 16), dtype=torch.float32)   # W == rendered W: A-side only
     record = _render_score_record(
@@ -164,7 +144,7 @@ def test_cache_score_for_a_tessera_row_prices_the_served_contract(underflow_case
     assert record["input_global_scale"] == g
 
 
-def test_cache_score_for_a_tessera_row_refuses_without_its_scale(underflow_case):
+def test_cache_score_for_a_static_row_refuses_without_its_scale(underflow_case):
     _, _, x, _ = underflow_case
     w = torch.ones((1, 16), dtype=torch.float32)
     with pytest.raises(owner.ActivationScaleContractError, match=Q):
@@ -194,9 +174,7 @@ def test_stock_nvfp4_cache_score_is_unchanged(underflow_case):
     assert record["input_global_scale"] is None
 
 
-def test_the_cache_fill_computes_max_abs_for_a_tessera_only_fill():
-    """Without this the Tessera record can never retain a maximum: the fill
-    only measured max|x| when a stock NVFP4 format was in the set."""
+def test_the_cache_fill_computes_max_abs_for_a_static_fill():
     from prismaquant.production_weight_cache import (
         _formats_need_static_activation_max,
     )
@@ -353,7 +331,7 @@ def test_the_cache_render_identity_binds_the_resolved_scale_policy(monkeypatch):
     for setting in ("0", "1"):
         monkeypatch.setenv(POLICY_ENV, setting)
         levers = pwc._resolve_production_render_levers(
-            {"tessera_weights_only": True})
+            {"gptq": False})
         resolved[setting] = levers
         identities[setting] = pwc.build_production_cache_render_identity(
             render_scope="format-menu",

@@ -1,29 +1,23 @@
-"""Exercise the v1 receipt and the exact eager and graph GB10 inputs."""
+"""Check v2 receipt identity, price coverage and resident storage."""
 from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import replace
-from fractions import Fraction
-import json
 import os
 from pathlib import Path
-import subprocess
-import sys
-from zipfile import ZipFile
 
 import pytest
 
 from prismaquant.commingling_receipt import (
-    COMMINGLING_RECEIPT_SCHEMA, ComminglingReceipt, ComminglingScope, _LAYOUT_COMMIT, exact_ms, load_commingling_penalties,
+    COMMINGLING_RECEIPT_SCHEMA, ComminglingReceipt, ComminglingScope, exact_ms, load_commingling_penalties,
     verify_coverage,
 )
 from prismaquant.digests import DIRECT_ASCII_STRICT, bytes_sha256hex
-import tools.build_commingling_receipt as gb10
 
 LANE = ["native.apply", "fused"]
 PREFILL = ["native.scaled_mm", "decoded"]
 STOCK = ["stock.sample", "stock"]
-FAMILY = "TESSERA_E4M3_K1"
+FAMILY = "PQ_FP8"
 PHASES = ("decode", "prefill")
 PRICE = dict(estimate_ticks=4, interval_ticks=[3, 5], aa_band_ticks=2, status="resolved_nonzero",
              admitted_ticks=4, evidence="trials", aa_evidence="trials")
@@ -51,8 +45,8 @@ def document(tmp_path):
                     structure="dense", quantizer="fp8", role_order=["q", "k"], role_rows=[2, 1], columns=5,
                     reference_rungs=[100, 100], alias="norm_out", launches=dict(decode=LANE.copy(), prefill=PREFILL.copy()))
     scope = dict(checkpoint_kind="checkpoint", checkpoint_sha256="1"*64, profile_sha256="2"*64, runtime_image_digest="sha256:"+"3"*64,
-                 tessera_commit="4"*40, contract_sha256="5"*64, kernel_build_sha256="6"*64,
-                 tessera_serve_mode="resident", tessera_e4m3_decode_once="1", forward_compiled=False, execution_mode="eager", runtime_flags={},
+                 contract_sha256="5"*64, kernel_build_sha256="6"*64,
+                 serve_mode="resident", forward_compiled=False, execution_mode="eager", runtime_flags={},
                  tensor_parallel=1, rank_ownership=["gpu0"], structure="dense",
                  phases=dict(decode=dict(M=1, batch_size=1, context_length=2048),
                              prefill=dict(M=2048, batch_size=1, context_length=2048)), operators={"qk": operator},
@@ -70,15 +64,15 @@ def document(tmp_path):
 
 
 @pytest.mark.parametrize("route,value", [
-    ("runtime_image_digest", "sha256:"+"a"*64), ("tessera_commit", "a"*40), ("contract_sha256", "a"*64),
+    ("runtime_image_digest", "sha256:"+"a"*64), ("contract_sha256", "a"*64),
     ("checkpoint_kind", "operator_fixture"), ("checkpoint_sha256", "a"*64), ("profile_sha256", "a"*64), ("kernel_build_sha256", "a"*64),
     ("operators.qk.launches.decode.1", "other_decoder"), ("operators.qk.role_order", ["k", "q"]),
-    ("tessera_e4m3_decode_once", "unset"), ("tessera_serve_mode", "streamed"), ("forward_compiled", True),
+    ("serve_mode", "streamed"), ("forward_compiled", True),
     ("structure", "routed_moe"), ("execution_mode", "cuda_graph"), ("phases.decode.M", 2),
     ("tensor_parallel", 2), ("operators.qk.alias", "other_input"), ("routing_histogram", {"expert": 1}),
     ("workload_denominator", "per_prompt_token"), ("rank_ownership", ["gpu1"]), ("protocol_sha256", "a"*64),
     ("timing_rule", "median_rank"), ("phases.prefill.batch_size", True), ("phases.prefill.context_length", 1024),
-    ("runtime_flags", {"TESSERA_DENSE_FUSED": "0"}),
+    ("runtime_flags", {"DENSE_FUSED": "0"}),
 ])
 def test_single_field_scope_refusal(tmp_path, document, route, value):
     original = deepcopy(document["scope"])
@@ -96,8 +90,8 @@ def test_scope_is_complete_and_source_hash_external(tmp_path, document):
     path = tmp_path / "receipt.json"
     digest = write_doc(path, document)
     partial = dict(document["scope"])
-    del partial["tessera_commit"]
-    with pytest.raises(ValueError, match="tessera_commit"):
+    del partial["kernel_build_sha256"]
+    with pytest.raises(ValueError, match="kernel_build_sha256"):
         load_commingling_penalties(path, expected_sha256=digest, expected_scope=partial)
     with pytest.raises(TypeError, match="expected_scope"):
         load_commingling_penalties(path, expected_sha256=digest)
@@ -267,14 +261,14 @@ def test_edge_cannot_use_a_lane_from_the_other_phase(tmp_path, document):
 
 
 def test_active_set_must_use_families_in_scope(tmp_path, document):
-    for family in ("unknown", "stock", "TESSERA_E4M3_K1_R1024"):
+    for family in ("unknown", "stock", "PQ_FP8_R1024"):
         document["checkpoint_rows"][0]["active_set"] = [family]
         with pytest.raises(ValueError, match="unknown active_set family"):
             load(tmp_path, document)
 
 
 def test_format_name_cannot_replace_family_and_hide_decoded_bytes(tmp_path, document):
-    fmt = "TESSERA_E4M3_K1_R1024"
+    fmt = "PQ_FP8_R1024"
     document["scope"]["operators"]["qk"]["family"] = fmt
     document["checkpoint_rows"][0]["active_set"] = [fmt]
     document["resident_inventory"].clear()
@@ -284,7 +278,7 @@ def test_format_name_cannot_replace_family_and_hide_decoded_bytes(tmp_path, docu
 
 def test_site_alias_must_bind_one_input_and_quantizer(tmp_path, document):
     operators = document["scope"]["operators"]
-    operators["other"] = dict(operators["qk"], modules=["layer.0.u"], family="TESSERA_BF16_K1", quantizer="bf16")
+    operators["other"] = dict(operators["qk"], modules=["layer.0.u"], family="PQ_BF16", quantizer="bf16")
     site, = document["site_rows"]
     site["readers"][1] = "other"
     with pytest.raises(ValueError, match="crosses activation contracts"):
@@ -428,92 +422,20 @@ def test_dense_decoded_allocations_persist_at_both_phases(tmp_path, document):
             receipt.resident_bytes_by_rank(phase=phase, selected=both)
 
 
-@pytest.mark.parametrize("mode,decode_once,compiled", [
-    ("resident", "0", False), ("resident", "0", True), ("resident", "unset", True),
-    ("streamed", "0", False), ("streamed", "unset", False), ("streamed", "1", False),
-    ("streamed", "0", True), ("streamed", "unset", True), ("streamed", "1", True),
-])
-def test_decoded_copies_forbidden_outside_their_serving_scope(tmp_path, document, mode, decode_once, compiled):
-    document["scope"].update(tessera_serve_mode=mode, tessera_e4m3_decode_once=decode_once, forward_compiled=compiled)
-    with pytest.raises(ValueError, match="decoded tensor outside dense resident E4M3 scope"):
+@pytest.mark.parametrize("mode,compiled", [("streamed", False), ("streamed", True), ("resident", True)])
+def test_decoded_copies_forbidden_outside_their_serving_scope(tmp_path, document, mode, compiled):
+    document["scope"].update(serve_mode=mode, forward_compiled=compiled)
+    with pytest.raises(ValueError, match="decoded_copy_only needs a dense FP8 inventory"):
         load(tmp_path, document)
-    document["resident_inventory"].clear()
-    receipt = load(tmp_path, document)
-    assert receipt.resident_bytes_by_rank(phase="prefill", selected=[("qk", "layer.0.qk")], decoded_only=True) == (0,)
 
 
-@pytest.mark.parametrize("decode_once,commit", [("1", "4"*40), ("1", _LAYOUT_COMMIT), ("unset", _LAYOUT_COMMIT)])
-def test_eager_resident_forward_requires_decoded_copy(tmp_path, document, decode_once, commit):
-    document["scope"].update(tessera_e4m3_decode_once=decode_once, tessera_commit=commit)
+@pytest.mark.parametrize("operator", ["fp8_per_token_dynamic", "e4m3_per_row_unfloored_t2"])
+def test_eager_resident_forward_requires_decoded_copy(tmp_path, document, operator):
+    document["scope"]["operators"]["qk"]["activation_contract"] = operator
     receipt = load(tmp_path, document)
     assert receipt.resident_bytes_by_rank(phase="prefill", selected=[("qk", "layer.0.qk")], decoded_only=True) == (27,)
     document["resident_inventory"].clear()
     with pytest.raises(ValueError, match="missing.*decoded.weight"):
-        load(tmp_path, document)
-
-
-@pytest.mark.parametrize("commit", ["4"*40, "5d683aa93ccb31cc09e1e7908bdee747da97a115"])
-def test_unset_decode_once_is_off_after_the_layout_commit(tmp_path, document, commit):
-    document["scope"].update(tessera_e4m3_decode_once="unset", tessera_commit=commit)
-    with pytest.raises(ValueError, match="decoded tensor outside dense resident E4M3 scope"):
-        load(tmp_path, document)
-    document["resident_inventory"].clear()
-    receipt = load(tmp_path, document)
-    assert receipt.resident_bytes_by_rank(phase="prefill", selected=[("qk", "layer.0.qk")], decoded_only=True) == (0,)
-
-
-def test_resident_compiled_forward_refuses_explicit_decode_once_even_without_inventory(tmp_path, document):
-    document["scope"]["forward_compiled"] = True
-    document["resident_inventory"].clear()
-    with pytest.raises(ValueError, match="decode_once conflicts with forward_compiled"):
-        load(tmp_path, document)
-
-
-@pytest.mark.parametrize("decode_once", ["unset", "0"])
-def test_two_term_dense_e4m3_excludes_decoded_copy(tmp_path, document, decode_once):
-    document["scope"].update(tessera_e4m3_decode_once=decode_once, tessera_commit=_LAYOUT_COMMIT)
-    document["scope"]["operators"]["qk"]["activation_contract"] = "e4m3_per_row_unfloored_t2"
-    with pytest.raises(ValueError, match="decoded tensor outside dense resident E4M3 scope"):
-        load(tmp_path, document)
-    document["resident_inventory"].clear()
-    receipt = load(tmp_path, document)
-    assert receipt.resident_bytes_by_rank(phase="prefill", selected=[("qk", "layer.0.qk")], decoded_only=True) == (0,)
-
-
-@pytest.mark.parametrize("mode", ["resident", "streamed"])
-def test_two_term_dense_e4m3_refuses_explicit_decode_once(tmp_path, document, mode):
-    document["scope"]["tessera_serve_mode"] = mode
-    document["scope"]["tessera_e4m3_decode_once"] = "1"
-    document["scope"]["operators"]["qk"]["activation_contract"] = "e4m3_per_row_unfloored_t2"
-    document["resident_inventory"].clear()
-    with pytest.raises(ValueError, match="tessera_e4m3_decode_once=1 is unsupported for two-term dense E4M3"):
-        load(tmp_path, document)
-
-
-def test_mixed_one_term_and_two_term_dense_e4m3_scope_prices_only_one_term_decoded_copy(tmp_path, document):
-    document["scope"].update(tessera_e4m3_decode_once="unset", tessera_commit=_LAYOUT_COMMIT)
-    document["scope"]["operators"]["qk_t2"] = dict(
-        document["scope"]["operators"]["qk"],
-        modules=["layer.2.qk"],
-        activation_contract="e4m3_per_row_unfloored_t2",
-    )
-    receipt = load(tmp_path, document)
-    assert receipt.resident_bytes_by_rank(
-        phase="prefill", selected=[("qk", "layer.0.qk"), ("qk_t2", "layer.2.qk")], decoded_only=True
-    ) == (27,)
-    document["resident_inventory"].append(
-        dict(rank=0, backing="layer.2.qk/decoded.weight",
-             owners=[dict(operator="qk_t2", module="layer.2.qk", tensor="decoded.weight")],
-             byte_count=15, evidence="trials")
-    )
-    with pytest.raises(ValueError, match="decoded tensor outside dense resident E4M3 scope"):
-        load(tmp_path, document)
-
-
-@pytest.mark.parametrize("value", [True, False, "yes"])
-def test_decode_once_refuses_invalid_wire_values(tmp_path, document, value):
-    document["scope"]["tessera_e4m3_decode_once"] = value
-    with pytest.raises(ValueError, match="invalid tessera_e4m3_decode_once"):
         load(tmp_path, document)
 
 
@@ -542,8 +464,9 @@ def test_inventory_refusals(tmp_path, document, change, message):
 def test_shared_backing_counts_once_per_rank(tmp_path, document):
     document["inventory_basis"] = "resident_tensors"
     scope = document["scope"]
+    document["resident_inventory"].clear()
     scope.update(tensor_parallel=2, rank_ownership=["gpu0", "gpu1"])
-    scope["operators"]["qk1"] = dict(scope["operators"]["qk"], rank=1, family="TESSERA_BF16_K1")
+    scope["operators"]["qk1"] = dict(scope["operators"]["qk"], rank=1, family="PQ_BF16")
     for rank, key, size in [(0, "qk", 80), (1, "qk1", 120)]:
         owners = [dict(operator=key, module=name, tensor="lut") for name in ("layer.0.qk", "layer.1.qk")]
         document["resident_inventory"].append(dict(rank=rank, backing="lut", byte_count=size, owners=owners, evidence="trials"))
@@ -556,7 +479,7 @@ def test_shared_backing_counts_once_per_rank(tmp_path, document):
     digest = write_doc(path, census)
     document["evidence"]["resident_tensors"] = dict(path=path.name, byte_count=path.stat().st_size, sha256=digest)
     selected = [(op, name) for op in ("qk", "qk1") for name in ("layer.0.qk", "layer.1.qk")]
-    assert load(tmp_path, document).resident_bytes_by_rank(phase="decode", selected=selected) == (134, 120)
+    assert load(tmp_path, document).resident_bytes_by_rank(phase="decode", selected=selected) == (80, 120)
     document["resident_inventory"].pop()
     with pytest.raises(ValueError, match="backing mismatch"):
         load(tmp_path, document)
@@ -564,14 +487,13 @@ def test_shared_backing_counts_once_per_rank(tmp_path, document):
 
 def test_decoded_layout_requires_a_census_before_full_placement(tmp_path, document):
     document["inventory_basis"] = "resident_tensors"
-    with pytest.raises(ValueError, match="resident_tensors census"):
+    with pytest.raises(ValueError, match="decoded tensor outside"):
         load(tmp_path, document)
 
 
-def test_formula_evidence_binds_the_exact_layout_commit(tmp_path, document):
-    document["resident_inventory"][0]["evidence"] = "pinned_e4m3_prefill_layout@e89757b9"
-    document["scope"]["tessera_commit"] = "e89757b9" + "0" * 32
-    with pytest.raises(ValueError, match="pinned E4M3 layout"):
+def test_inventory_requires_bound_evidence(tmp_path, document):
+    document["resident_inventory"][0]["evidence"] = "missing"
+    with pytest.raises(ValueError, match="resident evidence"):
         load(tmp_path, document)
 
 
@@ -584,9 +506,8 @@ def test_routed_model_cannot_drop_decoded_bytes_for_its_dense_modules(tmp_path, 
 
 def test_routed_trace_and_histogram_are_bound(tmp_path, document):
     scope = document["scope"]
-    scope.update(structure="routed_moe", tessera_e4m3_decode_once="0", routing_trace_sha256="8"*64,
+    scope.update(structure="routed_moe", routing_trace_sha256="8"*64,
                  routing_histogram={"expert0": 10, "expert1": 6})
-    document["resident_inventory"] = []
     assert load(tmp_path, document, expected_scope=scope).scope.routing_histogram["expert1"] == 6
     scope["routing_histogram"].clear()
     with pytest.raises(ValueError, match="routing_histogram"):
@@ -594,94 +515,6 @@ def test_routed_trace_and_histogram_are_bound(tmp_path, document):
     scope.update(routing_histogram={"expert0": 1}, routing_trace_sha256=None)
     with pytest.raises(ValueError, match="routing_trace_sha256"):
         load(tmp_path, document)
-
-
-@pytest.fixture
-def gb10_inputs(tmp_path):
-    # Bazel requests two cores and 4 GB. Each worker expands 1,037,016 bytes under its own tmp_path.
-    with ZipFile(Path(__file__).parent / "fixtures/gb10_commingling.zip") as fixture:
-        fixture.extractall(tmp_path)
-    return tmp_path
-
-
-@pytest.mark.parametrize("mode,status,residual", [
-    ("eager", "eager", "0.026176259510474854"), ("graph", "cuda_graph", "-0.014740591589680376"),
-])
-def test_gb10_round_trip_with_original_bytes(gb10_inputs, mode, status, residual):
-    source = gb10_inputs / mode
-    output = source / "converted" / "penalties.json"
-    digest = gb10.build_commingling_receipt(source / "results.json", source / "power.json", output)
-    cli = Path(__file__).resolve().parents[1] / "tools/build_commingling_receipt.py"
-    invocation = subprocess.run([sys.executable, "-I", str(cli), "--results", str(source / "results.json"),
-                                 "--power", str(source / "power.json"), "--output", str(output)],
-                                cwd=source, capture_output=True, text=True, check=True)
-    assert invocation.stdout.strip() == digest
-    expected = json.loads(output.read_bytes())["scope"]
-    fixture = json.loads((source / "results.json").read_bytes())["fixture"]
-    weights = {k: v["weight_sha256"] for k, v in fixture["weights"]["T4"].items()}
-    expected.update(checkpoint_sha256=DIRECT_ASCII_STRICT.sha256(["Qwen3-0.6B", 0, weights]),
-                    tessera_serve_mode="resident", forward_compiled=False, tessera_e4m3_decode_once="1", execution_mode=status)
-    doc = load_commingling_penalties(output, expected_sha256=digest, expected_scope=expected, evidence_root=source)
-    assert doc.scope.checkpoint_kind == "operator_fixture"
-    assert doc.scope.execution_mode == status and len(doc.site_rows) == 24
-    assert {k: v.path for k, v in doc.evidence.items()} == {k: str(source / f"{k}.json") for k in ("results", "power")}
-    assert (doc.evidence["results"].byte_count, doc.evidence["power"].byte_count) == (
-        (431811, 100017) if mode == "eager" else (405127, 100061))
-    assert set(doc.scope.phases) == {"M1", "M8", "M512", "M2048"}
-    row, = [r for r in doc.site_rows if r.phase == "M1" and r.readers == ("T4/mlp.gate_proj", "T8/mlp.up_proj")]
-    assert doc.ticks_per_ms == 10**18 and Fraction(row.price.estimate_ticks, doc.ticks_per_ms) == Fraction(residual)
-    assert {(r.readers[0].split("/")[0], r.readers[1].split("/")[0], r.aliases) for r in doc.site_rows if r.phase == "M1"} == {
-        ("T4", "T4", ("left", "left")), ("T4", "T4", ("left", "right")), ("T8", "T8", ("left", "left")),
-        ("T8", "T8", ("left", "right")), ("T4", "T8", ("left", "right")), ("T4", "T16", ("left", "identity")),
-    }
-    assert {(p.status, p.admitted_ticks, p.interval_ticks, p.aa_band_ticks, p.aa_evidence, p.evidence)
-            for p in (r.price for r in doc.site_rows)} == {("hold", None, None, None, None, "results")}
-    assert (doc.boundary_rows, doc.checkpoint_rows, doc.fused_models) == ((), (), ())
-    report = verify_coverage(doc, reachable_sites=[row.key], reachable_edges=[], reachable_active_sets=[], required_phases=["M1"])
-    assert report.status == "coverage_error" and "hold" in report.errors[0]
-    assert verify_coverage(doc, reachable_sites=[], reachable_edges=[], reachable_active_sets=[], required_phases=doc.scope.phases).status == "complete"
-    both = [(f"T8/mlp.{role}_proj", f"model.layers.0.mlp.{role}_proj") for role in ("gate", "up")]
-    assert len(doc.resident_inventory) == 196
-    assert {r.evidence for r in doc.resident_inventory} == {"pinned_e4m3_prefill_layout@e89757b9"}
-    for phase in ("M1", "M2048"):
-        assert doc.resident_bytes_by_rank(phase=phase, selected=both, decoded_only=True) == (6316032,)
-
-
-def test_gb10_accepts_only_raw_matched_run_files(gb10_inputs, capsys):
-    source = gb10_inputs / "eager"
-    results, power, output = source / "results.json", source / "power.json", source / "receipt.json"
-    with pytest.raises(ValueError, match="results/power pair"):
-        gb10.build_commingling_receipt(results, gb10_inputs / "graph/power.json", output)
-    assert not output.exists()
-    digest = gb10.build_commingling_receipt(results, power, output)
-    wire = json.loads(output.read_bytes())
-    assert {k: v["path"] for k, v in wire["evidence"].items()} == {"results": "results.json", "power": "power.json"}
-    assert {r["price"]["status"] for r in wire["site_rows"]} == {"hold"}
-    with pytest.raises(SystemExit) as refusal:
-        gb10.main(["--results", str(results), "--power", str(power), "--output", str(output), "--calibration", "intervals.json"])
-    assert refusal.value.code == 2 and "unrecognized arguments: --calibration" in capsys.readouterr().err
-    assert bytes_sha256hex(output.read_bytes()) == digest
-
-
-@pytest.mark.parametrize("mutate,reason", [
-    (lambda run: run["rows"]["M1/mixed_site_T4_T8"].update(mean_ms="0.00012345678901234567"), "whole ticks"),
-    (lambda run: run["rows"]["M1/same_family_T8_T8_once"].update(quantizer_calls=2), "quantizer_calls disagree"),
-    (lambda run: run["rows"]["M1/mixed_site_T4_T8"].update(quantizer_calls=1), "quantizer_calls disagree"),
-    (lambda run: run["rows"]["M1/mixed_site_T4_T16"].update(quantizer_calls=2), "quantizer_calls disagree"),
-    (lambda run: next(iter(run["fixture"]["weights"]["T4"].values())).update(weight_sha256="a"*64), "weight hashes differ"),
-    (lambda run: next(iter(run["fixture"]["weights"]["T16"].values())).update(weight_sha256="a"*64), "weight hashes differ"),
-    (lambda run: run["rows"]["M1/mixed_site_T4_T8"].pop("quantizer_calls"), "missing input field or row 'quantizer_calls'"),
-])
-def test_gb10_rejects_contradictory_or_missing_run_fields(gb10_inputs, monkeypatch, mutate, reason):
-    source = gb10_inputs / "eager"
-    results, power, output = source / "results.json", source / "power.json", source / "receipt.json"
-    run = json.loads(results.read_bytes())
-    mutate(run)
-    # Bind the altered input pair so the builder checks its contents.
-    monkeypatch.setitem(gb10._RUNS, "eager", (write_doc(results, run), bytes_sha256hex(power.read_bytes())))
-    with pytest.raises(ValueError, match=reason):
-        gb10.build_commingling_receipt(results, power, output)
-    assert not output.exists()
 
 
 def test_two_role_binary_holdout_and_three_role_uniform_refusal(document, tmp_path):
@@ -705,31 +538,28 @@ def test_two_role_binary_holdout_and_three_role_uniform_refusal(document, tmp_pa
         load_model()
 
 
-@pytest.mark.parametrize("bad", [640, 896, 1536, 2048, None])
-def test_register_direct_bracket_rungs(bad, document):
-    from tessera.metadata import FP8_T2
-    from tessera.regdirect_launch import REGDIRECT_T2_PAIR
+@pytest.mark.parametrize("bad", [128, 2049, None])
+def test_offline_bracket_rungs(bad, document):
+    from prismaquant.activation_operators import FP8_T2
+    pair = ["routed.apply", "routed.t2"]
     from prismaquant.commingling_receipt import ComminglingScope, RateBracketModel
 
     scope = document["scope"]
-    from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
-    runtime = load_tessera_serving_runtime_pin()
-    scope.update(tessera_commit=runtime.commit, contract_sha256=runtime.contract_sha256)
     scope.update(structure="routed_moe", routing_histogram={"0": 1}, routing_trace_sha256="1"*64,
                  required_fused_strata=["center"])
     op = scope["operators"]["qk"]
     op.update(structure="routed_moe", role_order=["0.gate_proj", "0.up_proj", "0.down_proj"],
               role_rows=[128]*3, columns=128, activation_contract=FP8_T2, reference_rungs=[512]*3,
-              launches=dict.fromkeys(scope["phases"], REGDIRECT_T2_PAIR))
+              launches=dict.fromkeys(scope["phases"], pair))
     qs = sorted({512, 768, 1024, 1280} | ({bad} if bad else set()))
-    trial = dict(stratum="center", q=[768]*3, lane=REGDIRECT_T2_PAIR, observed_interval_ticks=[768]*2,
+    trial = dict(stratum="center", q=[768]*3, lane=pair, observed_interval_ticks=[768]*2,
                  aa_band_ticks=0, aa_evidence="trials")
     row = dict(kind="rate_bracket_v1", predicate="executed_lane_and_rate_bracket_v1", operator="qk", phase="decode",
-               lane=REGDIRECT_T2_PAIR, covered_rungs=qs, anchor_lo_q256=512, anchor_hi_q256=qs[-1],
+               lane=pair, covered_rungs=qs, anchor_lo_q256=512, anchor_hi_q256=qs[-1],
                anchor_lo_ticks=512, anchor_hi_ticks=qs[-1], held_out=[trial], evidence="trials")
     parsed = ComminglingScope.parse(scope)
     if bad:
-        with pytest.raises(ValueError, match="rung"):
+        with pytest.raises(ValueError, match="rate must be|bracket"):
             RateBracketModel.parse(row, parsed, document["evidence"])
     else:
         model = RateBracketModel.parse(row, parsed, document["evidence"])

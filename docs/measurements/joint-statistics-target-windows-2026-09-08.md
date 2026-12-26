@@ -46,7 +46,7 @@ pbtest client command rejected unsupported `-q` report forwarding before any
 submission; the accepted fanout used its ordinary report options.
 
 All validation artifacts are retained under
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-statistics-target-windows-01/`.
+`glm-canonical-census-20260908/joint-statistics-target-windows-01/`.
 `cpu-final.json` gives file populations and per-shard output; `audit.json` binds
 actual terminal state, source snapshot, CAS payload bytes and cleanup. No GPU
 benchmark, latency, energy or throughput claim follows from this planner.

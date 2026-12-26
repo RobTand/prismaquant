@@ -1,9 +1,8 @@
 # Archived PrismaQuant experiments (2026-11-09, migration slice 6)
 
-**This code is archived. It is not executable and nothing in the live tree imports, runs or tests it.** It drove finished experiments
-(native-MoE launchers, the pq87/pq183 GPU A/B family, the LFM mixed-serving drivers, chained docker launchers, the doorway checks of the
-retired execution system) and its scenario tests. Its history is in Git; the dated records of what it measured are under `docs/` and
-`experiments/measurements/`.
+These files record past experiments and their tests. They include the pq87 GPU
+comparison, Docker launchers and checks for the former execution system.
+No live code imports, runs or tests these files. Git retains the original drivers.
 
 The former execution system used by the pre-migration drivers is retired. Do not revive a file here: write the experiment again against the native
 Flux stack (`prismaquant/flux_jobs.py`, `prismaquant/native_results.py`). Library behaviour that a test here pinned was ported to a test

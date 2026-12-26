@@ -25,7 +25,7 @@ Test commit: 2b65105925006b07507129d21caee7a43330f53a.
 Both runs used published pbtest.py on explicit dl380g10, one PB-owned shard,
 one pytest worker, CPU2 / mem4 GiB, native threads1, GPU visibility disabled,
 600-second action deadline. Python3.14.4, Torch2.11.0+cpu,
-Transformers5.16.1, PB SDK95a59051 and Tessera b40c93cb were verified by the
+Transformers5.16.1, PB SDK95a59051 and producer b40c93cb were verified by the
 existing install/pin preflight in both logs. Test inventory:
 
 - tests/test_joint_head_walk_754.py

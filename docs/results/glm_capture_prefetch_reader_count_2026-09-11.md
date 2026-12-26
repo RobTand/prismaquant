@@ -3,7 +3,7 @@
 Measured 2026-09-11 on sparky (GB10, kernel 7.0.0-1019-nvidia) against
 `row-0081` of the GLM canonical census: 864 routed units, 48.9 GB of source
 bytes, through `experiments/capture_prefetch_ab_container.py`, which drives the
-real `tessera_campaign` prefetch inside the row's own sealed container. The only
+real `calibration_capture` prefetch inside the row's own sealed container. The only
 variable is `PRISMAQUANT_CAPTURE_READ_THREADS`.
 
 Two changes landed the same day and the second is only legible after the first:

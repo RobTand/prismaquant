@@ -1,4 +1,4 @@
-"""`LaneSpec` — one lane-uniform ship gate across native / Tessera / GGUF.
+"""`LaneSpec` — one lane-uniform ship gate across native / PQX / GGUF.
 
 Re-vet **R16** (`docs/audits/architecture_re-vet_2026-07-30.md`), which closes
 the measurement half of debt **D26**.
@@ -82,7 +82,10 @@ def weight_format_name(name: str) -> str:
     if "@" not in name:
         return name
     family = format_family_for_name(name)
-    return name if family is None else family_hook(family, "weight_format_name")(name)
+    if family is not None:
+        return family_hook(family, "weight_format_name")(name)
+    from .activation_operators import weight_format
+    return weight_format(name)
 
 
 def lane_hooks(name: str) -> tuple[tuple[str, Any], ...]:

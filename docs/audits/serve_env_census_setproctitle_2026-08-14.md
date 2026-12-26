@@ -12,7 +12,7 @@ up cleanly (model loaded 95.12 GiB in 82.6 s, serve-manifest fingerprint
 
 ```
 eager: CBEndpointValidationError: serve manifest environment is not the exact
-live-process Gridbook contract; expected exact values for [16 names]
+live-process runtime contract; expected exact values for [16 names]
 ```
 
 Artifact `artifact-aura-cb-112p69`, `model_sha`
@@ -76,33 +76,10 @@ It was a first-exercise failure: earlier runs died at the snapshot ledger and th
 venv before ever reaching it, so it had never once been green — the same shape as
 the probe that crashed on every invocation behind a green suite.
 
-## 5. Why this does not unblock the 0731 bytes
+## 5. Fix
 
-The gate is bound to the artifact's own build commit: it refuses unless the serve
-checkout is clean at `ARTIFACT_BUILD_COMMIT`
-(`scripts/serve_dsv4_cb_validate.sh:79-81`), re-execs itself from a
-content-addressed snapshot of that commit (`:141`), and that snapshot contains
-`scripts/` and `tools/` as well as `prismaquant/`. `GRIDBOOK_RUNTIME_DOCKER_ARGS`
-is *assigned* inside `gridbook_runtime_prepare`, not appended, so it is not a
-caller-extensible hook either.
-
-That binding is working exactly as designed, and the consequence is exact: **no
-change, however correct, can make the 0731 artifact's gate pass.** Closing its
-slots requires rebuilding at a commit that carries this fix, which produces a new
-`model_sha` and detaches the accepted perf evidence from the shipped bytes. That
-is a deliberate decision and is Rob's, not the gate's.
-
-The rebuild commit is **v0.12.3 or later**, not v0.12.2: the serving lane also
-needs the wheel-cache integrity guard
-(`docs/audits/serving_wheel_cache_poisoning_2026-08-14.md`). A rebuild must
-additionally supply `GRIDBOOK_SERVING_RUNTIME_WHEEL=<wheel extracted from the
-served image>`, because the pinned digest is not the PyPI wheel's.
-
-## 6. Fix
-
-Both runtime Docker vectors now set `SPT_NOENV=1`
-(`prismaquant/gridbook_runtime/gridbook_runtime.sh`,
-`gridbook_serving_runtime.sh`), which confines the process title to the argv area.
+Set `SPT_NOENV=1` before launching the server. This confines process-title
+updates to the argument area. Confirm the environment of each renamed worker.
 The title truncates to argv length (`VLLM::En`), which is cosmetic; kernels,
 memory and numerics are untouched.
 
@@ -111,10 +88,6 @@ value exactly — `SPT_NOENV` only makes those values legible, so a genuinely
 mismatched EngineCore environment still fails. It is deliberately excluded from
 every compared allowlist: a variable whose purpose is to make the measurement
 possible must not become part of the thing measured.
-
-Guarded by `tests/test_gridbook_runtime_boundary.py`
-(`test_both_runtime_vectors_keep_proc_environ_readable`, plus the prepared-vector
-assertion), mutation-checked: deleting the `SPT_NOENV` line fails the guard.
 
 ## 7. Verified end-to-end — the census is GREEN
 
@@ -149,7 +122,7 @@ server mutated an allowlisted variable *after* its own exec but *before*
 spawning EngineCore, the child's snapshot would differ and `consistent` would be
 false for an unrelated reason. `VLLM_USE_DEEP_GEMM` is allowlisted and vLLM
 calls `setdefault` on it — but the gate sets it explicitly (`-e
-VLLM_USE_DEEP_GEMM=0`), making the `setdefault` a no-op, and Gridbook never
+VLLM_USE_DEEP_GEMM=0`), making the `setdefault` a no-op, and the plugin never
 writes any environment variable (no `environ[…] =`, `setdefault`, or `putenv`
 anywhere in the 0.8.6 wheel). Measured: identical shas, so no such mutation
 occurs on this path.

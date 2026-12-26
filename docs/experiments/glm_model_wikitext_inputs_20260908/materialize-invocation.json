@@ -32,11 +32,11 @@
     "--env",
     "PYTHONDONTWRITEBYTECODE=1",
     "--env",
-    "PYTHONPATH=/mnt/shared/tessera-measurements/glm-canonical-census-20260908/model-bound-wikitext-inputs-01/datasets460",
+    "PYTHONPATH=glm-canonical-census-20260908/model-bound-wikitext-inputs-01/datasets460",
     "--env",
-    "HF_DATASETS_CACHE=/mnt/shared/tessera-measurements/glm-canonical-census-20260908/inputs/hf-datasets",
+    "HF_DATASETS_CACHE=glm-canonical-census-20260908/inputs/hf-datasets",
     "--env",
-    "HF_HOME=/mnt/shared/tessera-measurements/glm-canonical-census-20260908/exact-calibration-input-01/hf-home",
+    "HF_HOME=glm-canonical-census-20260908/exact-calibration-input-01/hf-home",
     "--env",
     "HF_HUB_OFFLINE=1",
     "--env",
@@ -48,10 +48,15 @@
     "--model",
     "/mnt/shared/models/GLM-5.3-Flash-BF16",
     "--dataset-cache-dir",
-    "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/inputs/hf-datasets",
+    "glm-canonical-census-20260908/inputs/hf-datasets",
     "--input-schema",
     "model-v2",
     "--output",
-    "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/model-bound-wikitext-inputs-01/glm-wikitext-inputs.v2.json"
-  ]
+    "glm-canonical-census-20260908/model-bound-wikitext-inputs-01/glm-wikitext-inputs.v2.json"
+  ],
+  "extract": {
+    "source_commit": "71aa1559124fafe11ba94c6034b97f45341c0f44",
+    "source_sha256": "4a50d7f3be120c95a7f3021a6292e197b8c3abc423426837378c0f3c74b2307d",
+    "scope": "Historical extract. Execution identities and verdicts refer to the original evidence only."
+  }
 }

@@ -2,23 +2,11 @@
 
 Scoped completion of #2079, parent #1301.
 
-The census seal uses `digests.checkpoint_json_sha256`: the existing
-`DIRECT_UTF8_STRICT` codec, partitioned at depth two through an encoder
-adapter, and the existing `_stream_sha256` loop. The actual hash loop retains
-its implementation. The stream interface is explicit and imports only the
-standard library. The reader supplies `CensusCacheError`; the owner imports
-no reader or tensor package.
-
-| Site | Exact inherited recipe | Owner |
-|---|---|---|
-| `tessera_census_cache._canonical_chunks` | Sorted compact strict UTF-8 JSON; first two dict/list levels streamed separately; deeper leaves use the direct encoder | `_CheckpointJsonEncoder` using `DIRECT_UTF8_STRICT` |
-| `canonical_json_sha256_of_loaded` | SHA-256 of those UTF-8 string chunks in iteration order | `checkpoint_json_sha256` and existing `_stream_sha256` |
-
-This is load-bearing: `seal_roster` compares the result against the stored
-checkpoint identity SHA before loading its unit journals. The public reader
-function retains its signature. No graph normalization, new source read,
-cache or stored-identity migration occurs.
-
+Use `digests.checkpoint_json_sha256` for the checkpoint digest. The
+`DIRECT_UTF8_STRICT` codec emits sorted compact JSON. The encoder streams the
+first two levels of dictionaries and lists. It passes deeper values to the
+direct encoder. The existing `_stream_sha256` loop consumes the UTF-8 chunks
+in order. Changing chunk boundaries must preserve the byte stream.
 The inherited depth and error order are deliberate. A shallow non-string key
 raises the reader's own error, while deeper numeric-key leaves retain their
 direct-encoder acceptance. Mixed-key sorting, unsupported values, cycles,

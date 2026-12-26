@@ -31,7 +31,7 @@ from prismaquant.qnames import DOTTED_LAYER_QNAME
 
 SCHEMA = "prismaquant.sparse_rate_dataset.v1"
 CURRENCY = "output_mse_under_route_activation_contract"
-CAMPAIGN_SCHEMA = "prismaquant.tessera_campaign_cost.v1"
+CAMPAIGN_SCHEMA = "prismaquant.campaign_cost.v1"
 DATASET_NAME = "sparse_rate_dataset.npz"
 MANIFEST_NAME = "manifest.json"
 LAYER_RE = DOTTED_LAYER_QNAME
@@ -131,7 +131,7 @@ def _campaign_identity(payload: Mapping) -> Mapping:
     return _canonical({
         "schema": payload.get("schema"), "currency": payload.get("currency"),
         "source": {
-            **({field: provenance[field] for field in ("model", "tessera_commit")
+            **({field: provenance[field] for field in ("model", "encoder_commit")
                 if field in provenance}),
             **({"current_source_pins": _current_source_pins(provenance)}
                if "identity_migration" in provenance else {}),
@@ -215,7 +215,7 @@ def build_snapshot(plan_path: str | Path, census_path: str | Path, out: str | Pa
     plan_path, census_path, out = Path(plan_path), Path(census_path), Path(out)
     plan_bytes, plan = _read_json(plan_path)
     census_bytes, census = _read_json(census_path)
-    _require(plan.get("schema") == "prismaquant.tessera_campaign_plan.v1", "unsupported plan schema")
+    _require(plan.get("schema") == "prismaquant.campaign_plan.v1", "unsupported plan schema")
     declared_census = plan.get("census")
     _require(isinstance(declared_census, str) and Path(declared_census).resolve() == census_path.resolve(),
              "plan census identity does not match --census")
@@ -289,16 +289,16 @@ def build_snapshot(plan_path: str | Path, census_path: str | Path, out: str | Pa
                     ignored_interpolated += 1
                     continue
                 _require(cell.get("currency") == CURRENCY
-                         and cell.get("cost_source") == "tessera_campaign_measured"
-                         and cell.get("tessera_provenance") == "measured",
+                         and cell.get("cost_source") == "campaign_measured"
+                         and cell.get("provenance") == "measured",
                          f"{row_id}: untrusted measured cell {qname}/{format_name}")
-                family, activation = cell.get("tessera_family"), cell.get("activation_contract")
+                family, activation = cell.get("family"), cell.get("activation_contract")
                 _require(isinstance(family, str) and family and isinstance(activation, str) and activation,
                          f"{row_id}: missing family or activation contract for {qname}/{format_name}")
                 activation_quantized = cell.get("activation_quantized")
                 _require(activation_quantized is None or type(activation_quantized) is bool,
                          f"{row_id}: invalid activation-quantized identity for {qname}/{format_name}")
-                rate = _integer(cell.get("tessera_body_rate_q256"), positive=True,
+                rate = _integer(cell.get("body_rate_q256"), positive=True,
                                 field=f"{qname}/{format_name} rate")
                 mse = _number(cell.get("output_mse"), positive=True,
                               field=f"{qname}/{format_name} output_mse")

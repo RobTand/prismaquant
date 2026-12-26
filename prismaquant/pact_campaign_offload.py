@@ -15,17 +15,15 @@ from .digests import DIRECT_ASCII_SPACED_STRICT, FILE_BLOCK_BYTES, IncrementalSh
 from .ngram_source import _ngram_layout, table_patterns, table_tensors, validate_table_headers
 from .safetensors_header import read_descriptor_header, validate_header_spans
 from .staged_manifest import open_directory, open_regular
-from .pact_campaign_ranks import campaign_rank_count, expert_ranks, producer_parallelism
+from .pact_campaign_ranks import campaign_rank_count
 from .pact_campaign_io import bind_source, campaign_json, checkpoint_reference_paths, pin, read_pin, require, source_model_config, write
-from .pact_campaign_roles import validate_serving_targets
-from .pact_embedding import HOST_BF16_FORMAT, RAW_EMBEDDING_FORMATS, host_pinned_modules, is_raw_embedding_format, selected_format
-from .pact_platform_tiers import resolve_unified_memory
-from .pact_checkpoint_files import authenticated_tables, bind_stored_blob
-from .pact_campaign_io import embedding_catalog, read_wire_receipt, require_wire_image as require_wire_image
+from .pact_embedding import RAW_EMBEDDING_FORMATS
+from .pact_checkpoint_files import authenticated_tables
+from .pact_campaign_io import require_wire_image as require_wire_image
 from .source_read_plan import read_safetensors_header, read_tensor_header, tensor_span
 from .streamed_model_identity import sha256_files
 
-from .pact_campaign_io import INDEX, bind_body, export_environment, export_source, loader_inventory, readonly_files
+from .pact_campaign_io import INDEX, bind_body, loader_inventory, readonly_files
 from .pact_campaign_io import carry_shard_digests, regular_shards, require_shard_digests, verify_pin
 
 
@@ -448,8 +446,8 @@ def passthrough_identity(root, mapping, keys):
 
 
 def authenticated_fixed_source(plan, expected_files):
-    from tessera.checkpoint_identity import SourceSnapshot, source_identity
-    from tessera.source_digest_cache import SourceDigestCache
+    from .checkpoint_identity import SourceSnapshot, source_identity
+    from .streamed_model_identity import SourceDigestCache
 
     model = Path(plan["model"])
     snapshot = SourceSnapshot(model, SourceDigestCache.fingerprint)
@@ -524,42 +522,12 @@ def composed_index(layout, mapping, shared):
     return dict(metadata=dict(total_size=payload+shared["payload_bytes"]), weight_map=mapping | shared["weight_map"])
 
 
-def read_rank_frame_receipt(plan, modules, checkpoint, campaign):
-    from .pact_campaign_io import runtime_command
-
-    tp = plan["tensor_parallel"]
-    if tp == 1:
-        # TP1 plans omit the shapes that the frame slicer needs.
-        plan = dict(plan, rank_shapes={unit: [role["rows"], role["cols"]] for info in modules.values()
-                    for unit, role in zip(info["member_order"], info["source_roles"], strict=True)})
-    frames = runtime_command(["-m", "tools.pact_runtime_rank_frames"],
-                             dict(plan=plan, modules=modules, checkpoint=str(checkpoint), campaign=campaign))
-    require(len(frames) == tp, "incomplete producer TP frames")
-    if plan.get("expert_parallel", 1) == 1:
-        return frames
-    result = []
-    for rank, owned in enumerate(expert_ranks(plan)):
-        local = frames[rank % tp].copy()
-        for name, ids in owned.items():
-            roles = modules[name]["roles"]
-            selected = [r for r in roles if r["expert"] in ids]
-            keys = {r["wire"] for r in selected}
-            require({r["expert"] for r in selected} == set(ids)
-                    and keys.isdisjoint(r["wire"] for r in roles if r["expert"] not in ids)
-                    and {r["wire"] for r in roles} == local[name].keys(), "ambiguous EP wire ownership")
-            local[name] = {k: local[name][k] for k in keys}
-        result.append(local)
-    return result
-
-
 def bind_export(checkpoint, plan, binding, *, composed=True, modules=None, campaign=None):
     """Check the files that the loader will open against the completed export."""
-    for name in ("config.json", INDEX, "tessera_serving_manifest.json"):
+    for name in ("config.json", INDEX):
         if os.path.lexists(checkpoint / name):
             verify_pin(checkpoint, dict(path=name))
-    manifest = (read_pin(checkpoint, dict(path="tessera_serving_manifest.json", sha256=binding["manifest_sha256"]))
-                if "manifest_sha256" in binding else None)
-    authenticated_tables(checkpoint, manifest, binding=binding)
+    authenticated_tables(checkpoint, binding=binding)
     mapping = loader_inventory(checkpoint)
     index = checkpoint/INDEX
     shared = plan["shared_files"] if composed else {}
@@ -583,14 +551,8 @@ def bind_export(checkpoint, plan, binding, *, composed=True, modules=None, campa
     if shared:
         legacy = sizes is None and "shared_sizes" not in binding and "shared_layout_sha256" not in binding
         bind_shared_view(shared, checkpoint, mapping, proof=None if legacy else binding)
-    if campaign_rank_count(plan) > 1:
-        require(campaign is not None, "missing rank-frame campaign inputs")
-        observed = read_rank_frame_receipt(plan, modules, checkpoint, campaign)
-        require(observed == binding["rank_frames"], "served rank frames or roles differ from producer")
-        if plan.get("expert_parallel", 1) > 1:
-            require(codec.encoded(binding.get("parallelism")) == codec.encoded(producer_parallelism(plan, observed)),
-                    "served EP ranks differ from producer")
-        return observed
+    require(not composed or campaign_rank_count(plan) == 1,
+            "a multi-rank export needs authenticated rank frame evidence")
 
 
 def body_source(spec, base, output):
@@ -602,8 +564,8 @@ def body_source(spec, base, output):
     model = Path(plan["model"])
     shared = plan["shared_files"]
     skip = set(shared["weight_map"])
-    from tessera.checkpoint_identity import SourceSnapshot, source_identity
-    from tessera.source_digest_cache import SourceDigestCache
+    from .checkpoint_identity import SourceSnapshot, source_identity
+    from .streamed_model_identity import SourceDigestCache
     snapshot = SourceSnapshot(model, SourceDigestCache.fingerprint)
     expected = read_pin(base, spec["source_files"])
     require(regular_shards(model) == expected.keys(), "original body source identity differs")
@@ -628,7 +590,7 @@ def body_source(spec, base, output):
             mounts[name] = name
             with safe_open(path, framework="pt", device="cpu") as handle:
                 save_file({k: handle.get_tensor(k) for k in sorted(keep)}, output / name)
-            # Tessera compares the manifest with the actual body, including a new split shard.
+            # The loader compares the manifest with the actual body, including a new split shard.
             files[name] = file_sha256hex(output / name)
             file_sizes[name] = (output / name).stat().st_size
         else:
@@ -666,8 +628,8 @@ def body_view(spec, base, output):
     its quiescence window, so the first export after that window records the
     digests and later exports reuse them.
     """
-    from tessera.checkpoint_identity import SourceSnapshot, source_identity
-    from tessera.source_digest_cache import SourceDigestCache
+    from .checkpoint_identity import SourceSnapshot, source_identity
+    from .streamed_model_identity import SourceDigestCache
 
     plan = read_pin(base, spec["plan_inputs"])
     mounts = pin(base, spec["checkpoint_mounts"])
@@ -713,99 +675,6 @@ def arm_view(spec, base, output):
     write(output, INDEX, codec.encoded(composed_index(layout, mapping, shared)))
     mounts[INDEX] = INDEX
     write(output, "mounts.json", codec.encoded({k:dict(source=v, read_only=True) for k,v in mounts.items()}))
-
-
-def _stage_unit(pair, *, copy=False, verify_digests=True):
-    """Hard-link one cached wire. Copy it when the wire is on another file system, or when ``copy`` is set."""
-    from .pact_campaign_io import publish_wire
-
-    path, target, size, digest = pair
-    def populate(pending):
-        if not copy:
-            try:
-                return os.link(path, pending)
-            except OSError as exc:
-                if exc.errno != errno.EXDEV:
-                    raise
-        with os.fdopen(open_regular(path.absolute()), "rb") as src, pending.open("xb") as dst:
-            before = file_stat_signature(os.fstat(src.fileno()))
-            require(before[2] == size, f"wire size or digest differs at {path}")
-            _kernel_copy(src.fileno(), dst.fileno(), size)
-            require(all(file_stat_signature(info)[:4] == before[:4] for info in
-                        (os.fstat(src.fileno()), path.lstat())), f"wire changed at {path}")
-    publish_wire(target, size, digest, populate, source=path, verify_digests=verify_digests)
-
-
-def _link_unit(pair, *, verify_digests=True):
-    """Hard-link one wire into the fresh cache directory. Return the target when it still needs a digest check.
-
-    A wire that the file system cannot link (another device, an existing target, no permission, too many links or
-    no hard links) takes the verified ``_stage_unit`` copy.
-    """
-
-    path, target, size, _ = pair
-    with os.fdopen(open_regular(path.absolute()), "rb") as source:
-        before = file_stat_signature(os.fstat(source.fileno()))
-        require(before[2] == size, f"selected wire size or digest differs at {path}")
-        try:
-            os.link(path, target)
-        except OSError as exc:
-            if exc.errno not in (*_LINK_REFUSALS, errno.EEXIST):
-                raise
-            _stage_unit(pair, copy=True, verify_digests=verify_digests)
-            return None
-        # Each alias changes ctime. Compare the other fields on the descriptor and both names.
-        require(all(file_stat_signature(info)[:4] == before[:4] for info in
-                    (os.fstat(source.fileno()), path.lstat(), target.lstat())), f"wire changed at {path}")
-    return pair
-
-
-def _stage_cached_units(directory, catalogs, *, stored_blobs=None, verify_digests=True):
-    """Keep the catalog digest for the consumer. Internal staging checks each size without rehashing the wire."""
-    from .io_engine import DigestVerifyPool
-    from .pact_campaign_io import catalog_roles
-
-    units, staged, bindings, other_sources = {}, {}, [], {}
-    for root, catalog, assignments in catalogs:
-        for name, fmt in assignments.items():
-            for row in catalog_roles(catalog, fmt, name):
-                path = Path(row["rel_path"])
-                if root is not None:
-                    require(not path.is_absolute(), f"MTP wire path must be relative: {path}")
-                    require(".." not in path.parts, f"MTP wire path escapes shard root: {path}")
-                    path = root / path
-                elif stored_blobs is not None:
-                    bind_stored_blob(stored_blobs, row)
-                digest, size = row["blob_sha256"], row["blob_bytes"]
-                target = directory / (digest + ".tessera")
-                if target in staged:
-                    require(staged[target][2] == size, f"{name}: conflicting physical wire size")
-                    if path != staged[target][0]:
-                        other_sources[path, digest, digest, size] = None
-                    # Tessera requires a distinct filename for every manifest unit.
-                    binding = directory / f"{digest}-{len(units)}.tessera"
-                    bindings.append((target, binding, size, digest))
-                    target = binding
-                else:
-                    staged[target] = (path, target, size, digest)
-                identity = row["identity"]
-                require(identity["unit"] not in units, "repeated producer unit")
-                units[identity["unit"]] = dict(file=target.name, blob_sha256=digest, blob_bytes=size, identity=identity)
-    directory.mkdir(parents=True, exist_ok=True)
-
-    def link(pair):
-        return _link_unit(pair, verify_digests=verify_digests)
-
-    linked = filter(None, each_on_io_pool(link, staged.values()))
-    if verify_digests:
-        checks = [(target, digest, digest, size) for _, target, size, digest in linked]
-        with DigestVerifyPool() as verifier:
-            verifier.verify([*checks, *other_sources], error_message="selected wire size or digest differs from catalog")
-    else:
-        for path, _, _, size in other_sources:
-            verify_pin("/", dict(path=str(path.absolute()), size=size))
-    each_on_io_pool(link, bindings)
-    return units, [*staged, *(target for _, target, _, _ in bindings)]
 
 
 def file_weight(path):
@@ -870,8 +739,7 @@ def each_on_io_pool(fn, items, *, weigh=None, budget=None, limit=None):
 
 
 def _write_hessian_collection(directory: Path, references: list[tuple[Path, str]]) -> Path:
-    from tessera.hessian_capture import COLLECTION_SCHEMA, ReferenceHessians, capture_sha256_from_units
-    from .tessera_reuse_authority import CANONICAL_CAPTURE
+    from .hessian_capture import CANONICAL_CAPTURE, COLLECTION_SCHEMA, ReferenceHessians, capture_sha256_from_units
 
     ordered = sorted(((str(path.resolve()), digest) for path, digest in references), key=lambda item: item[0])
     provenance = None
@@ -897,320 +765,6 @@ def _write_hessian_collection(directory: Path, references: list[tuple[Path, str]
     dest = directory / "hessians.collection.references.json"
     dest.write_bytes(codec.encoded(doc))
     return dest
-
-
-def cached_producer_flags(units, tree):
-    """Exporter flags for cached units that an earlier Tessera wrote (#6184).
-
-    Tessera hashes the package of that Tessera again, and refuses one that is not the one source seal of the units.
-    """
-    return "--cached-producer-package", str(tree / "tessera"), "--cached-producer-source-sha256", _producer_seal(units)
-
-
-def _producer_seal(units):
-    seals = {unit["identity"]["encoder_source_sha256"] for unit in units.values()}
-    require(len(seals) == 1, "cached units have more than one producer source seal")
-    return seals.pop()
-
-
-def _cache_manifest(directory, source, units, tree, embedding):
-    from tessera import cached_unit
-
-    def manifest(records):
-        return dict(schema=cached_unit.CACHE_SCHEMA, source=source, units=records)
-
-    if tree is None:
-        if embedding:
-            require(_producer_seal(units) == cached_unit.encoder_source_sha256(), "cached producer differs from pinned Tessera")
-        return manifest(units), ()
-    if not embedding:
-        return manifest(units), cached_producer_flags(units, tree)
-    body = {name: unit for name, unit in units.items() if name != embedding}
-    historical = _producer_seal(body)
-    record = units[embedding]
-    seal = record["identity"]["encoder_source_sha256"]
-    if seal == historical:
-        return manifest(units), cached_producer_flags(units, tree)
-    require(seal == cached_unit.encoder_source_sha256(), "unknown embedding producer seal")
-
-    def child(name, records, package, digest):
-        # Each v1 child must name its original package, including the current producer.
-        ref = write(directory, name, codec.encoded(manifest(records)))
-        return dict(manifest=dict(path=str((directory / name).resolve()), sha256=ref["sha256"]),
-                    producer_package=dict(path=str(package.resolve()), sha256=digest))
-
-    children = [child("body.json", body, tree / "tessera", historical),
-                child("embedding.json", {embedding: record}, Path(cached_unit.__file__).parent, seal)]
-    return dict(schema=cached_unit.COMPOSED_CACHE_SCHEMA, source=source, children=children), ()
-
-
-def _require_exporter_flags(command, env, required):
-    import subprocess
-
-    if not required:
-        return
-    help_text = subprocess.run([*command, "--help"], check=True, stdout=subprocess.PIPE, text=True, env=env).stdout
-    flags = set(help_text.split())
-    for flag, message in required:
-        require(flag in flags, message)
-
-
-def _export_hout(spec, base, catalog, hessian, key, *, require_canonical=False):
-    """Authenticate the catalog's row weights against the Hessian that priced it."""
-    from .pact_campaign_io import read_tensors
-    from .pact_campaign_fisher import validate_diags
-
-    # Body+MTP collections always open children as canonical ReferenceHessians, never legacy .pt payloads.
-    if require_canonical:
-        require(hessian.path.name.endswith(".references.json"),
-                f"{key} requires a canonical .references.json Hessian reference")
-    capture = {}
-    if require_canonical or hessian.path.suffix != ".pt":
-        reference = read_pin(base, {"path": str(hessian.path), "sha256": hessian.sha256})
-        capture = read_pin(hessian.path.parent, reference["canonical_capture"])["identity"]
-    require((key in spec) == (key in catalog) == ("hout_diag_sha256" in capture),
-            f"{key} presence differs between export, catalog and Hessian capture")
-    if key not in spec:
-        return None
-    ref = spec[key]
-    require(isinstance(ref, dict) and isinstance(catalog[key], dict)
-            and ref["sha256"] == catalog[key]["sha256"] == capture["hout_diag_sha256"],
-            f"{key} differs between export, catalog and Hessian capture")
-    diags = read_tensors(base, ref)
-    validate_diags(diags, capture["units"])
-    return diags
-
-
-def export_arm(spec, base, output, *, cached_producer=None):
-    """Adopt the exact scored wires in a normal Tessera checkpoint export.
-
-    In a container the body is a read-only mount. On a host it is the
-    ``body_view`` directory: its files must be the pinned mounts' inodes, and
-    the source snapshot watches them through the end of the export.
-    The exporter checks the cache manifest before it loads any producer.
-    """
-    import subprocess
-    import sys
-    from tessera.checkpoint_identity import source_identity
-    import tessera
-    from .tessera_reuse_authority import AUTHORITY_PATH
-    from .pact_campaign_io import require_plan_serving_image, require_spark_host
-    from .pact_campaign_plan import (
-        embedding_placement, export_ldlq_sigma, output_head_tensor, require_export_damping, require_export_window_source,
-        require_wire_damping, require_wire_window_source, wire_damping_policy, wire_window_policy,
-    )
-    from .pact_campaign_roles import tessera_supports_embed_placement, tessera_supports_mcw1_embedding
-    from .pact_embedding import is_mcw1_format
-    from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_pinned_tessera_runtime
-
-    require(output.absolute() == output.resolve(), "export output must not contain a symlink or '..'")
-    device = spec.get("device", "cpu")
-    require(device in ("cpu", "cuda"), "device must be cpu or cuda")
-    require((cached_producer is None) == (spec.get("cached_producer_commit") is None), "export-arm needs the checked tree of its cached producer")
-    if device == "cuda":
-        require_spark_host()  # Only a Spark export holds a GPU.
-    plan = read_pin(base,spec["plan_inputs"])
-    wire_damping_policy(plan, spec)  # an export request can echo the planned map, never another one
-    window_policy = wire_window_policy(plan, spec)
-    sigmas = export_ldlq_sigma(plan)
-    emb = plan.get("embedding")
-    wires = embedding_catalog(plan, spec, base) if "embedding_wire" in spec else None
-    container = export_environment(plan, spec, upgrade=True)
-    runtime_pin = load_tessera_serving_runtime_pin()
-    require_pinned_tessera_runtime(runtime_pin)
-    head = output_head_tensor(plan)
-    if head or plan.get("environment"):
-        require_plan_serving_image(plan, spec["image"])
-    head_image = spec["image"] if head else None
-    table = read_pin(base,spec["catalog"])
-    require(table["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"], "different shared wire catalog")
-    require(table["source_files"]["sha256"] == spec["source_files"]["sha256"], "different catalog source")
-    assignment = read_pin(base,spec["assignment"])
-    embedding = None
-    unified = resolve_unified_memory((plan, spec))
-    fmt = selected_format(emb, assignment, unified) if emb else None
-    placement = embedding_placement(emb, fmt, unified) if emb else None
-    # Tessera d5fab080 has contract v89 but no C10, so it serves no declared placement.
-    require(placement is None or tessera_supports_embed_placement(),
-            "the pinned Tessera cannot serve a declared embed_tokens placement (Tessera C10)")
-    require(not is_mcw1_format(fmt) or tessera_supports_mcw1_embedding(),
-            "the pinned Tessera cannot export an MCW1 embed_tokens body (Tessera C11)")
-    if emb and "formats" in emb:
-        assignment.pop(emb["owner"])
-        if not is_raw_embedding_format(fmt):
-            if wires is None:
-                wires = None, table["catalog"]
-            else:
-                cached = table["catalog"].get(fmt, {}).get(emb["owner"])
-                require(cached and cached["blob_sha256"] == wires[1][fmt][emb["owner"]]["blob_sha256"],
-                        "embedding wire differs from Stage 1")
-    if wires and not is_raw_embedding_format(fmt):
-        embedding = (*wires, {emb["owner"]: fmt})
-    topology = read_pin(base,spec["topology"])
-    for module, members in plan["fixed_members"].items():
-        assignment.update(dict.fromkeys(members, topology["fixed_wire_manifest"][module]))
-    mtp_plan = plan.get("mtp_plan")
-    hessian = pin(base,spec["hessian_reference"])
-    require(hessian.sha256 == table["hessian_reference"]["sha256"] == file_sha256hex(hessian.path), "different fit capture")
-    hout = _export_hout(spec, base, table, hessian, "hout_diags", require_canonical=bool(mtp_plan))
-    mtp_wires_bundle = None
-    mtp_hessian = None
-    if mtp_plan:
-        require("mtp_wires" in spec and "mtp_hessian_reference" in spec,
-                "export-arm with mtp_plan requires pinned mtp_wires and mtp_hessian_reference")
-        mtp_root, mtp_shard = read_wire_receipt(plan, spec, base, "mtp_wires", "MTP", "mtp_hessian_reference")
-        mtp_inputs = mtp_shard["inputs"]
-        wire_damping_policy(plan, spec, mtp_inputs)
-        wire_window_policy(plan, spec, mtp_inputs)
-        require_wire_damping(plan, mtp_shard["catalog"])
-        require_wire_window_source(plan, mtp_shard["catalog"])
-        mtp_hessian = pin(base, spec["mtp_hessian_reference"])
-        require(file_sha256hex(mtp_hessian.path) == mtp_hessian.sha256, "MTP fit Hessian reference differs from pin")
-        mtp_hout = _export_hout(spec, base, mtp_inputs, mtp_hessian, "mtp_hout_diags", require_canonical=True)
-        require((hout is None) == (mtp_hout is None), "weighted export requires both body and MTP hout_diags")
-        if mtp_hout is not None:
-            require(hout.keys().isdisjoint(mtp_hout), "body and MTP hout_diags overlap")
-            hout.update(mtp_hout)
-        mtp_wires_bundle = (mtp_root, mtp_shard["catalog"])
-    else:
-        require(not {"mtp_wires", "mtp_hessian_reference", "mtp_hout_diags"}.intersection(spec),
-                "unexpected mtp_wires or mtp_hessian_reference without mtp_plan")
-    plan_path = output / ("body-plan.json" if plan["shared_files"] else "plan.json")
-    checkpoint = output / "checkpoint"
-    cache_path = Path(spec["source_digest_cache"])
-    source, source_config, source_id, snapshot, source_cache, proof = export_source(
-        plan, spec, base, body=bool(plan["shared_files"]), container=container, verify_digests=False)
-    fixed = plan["fixed_source_bytes"]
-    keys = fixed.keys() - plan["shared_files"].get("weight_map", {}).keys()
-    if is_raw_embedding_format(fmt):
-        keys.add(emb["tensor"])
-    tensors = source_id["tensors"]
-    layout = _check_body_layout(source, proof) if proof else _tensor_layout(source, tensors, tensors)
-    require(keys <= layout.keys(), "missing passthrough tensor")
-    passthrough = {k: layout[k] for k in keys}
-    require(all(row[2] == fixed[key] for key, row in passthrough.items() if key in fixed),
-            "passthrough byte count differs from plan")
-    if is_raw_embedding_format(fmt):
-        require(passthrough[emb["tensor"]][:2] == ["BF16", emb["shape"]], "raw embedding layout differs from plan")
-    exporter = [sys.executable, "-B", "-m", "tessera.export_serving"]
-    imports = os.pathsep.join(str(Path(m.__file__).resolve().parents[1]) for m in (sys.modules[__package__], tessera))
-    env = os.environ | {"TESSERA_GIT": runtime_pin.producer_commit, "PYTHONPATH": imports, "PYTHONDONTWRITEBYTECODE": "1"}
-    required = []
-    options = []
-    if hout is not None:
-        required.append(("--hout-diags", "weighted export requires Tessera export_serving --hout-diags"))
-    if sigmas is not None:
-        dense_sigma, routed_sigma = sigmas
-        options.extend(("--ldlq-sigma", repr(dense_sigma)))
-        if routed_sigma is not None:
-            required.append(("--routed-ldlq-sigma", "export requires Tessera export_serving --routed-ldlq-sigma"))
-            options.extend(("--routed-ldlq-sigma", repr(routed_sigma)))
-    for key, value in window_policy.items():
-        flag = "--" + key.replace("_", "-")
-        required.append((flag, f"export requires Tessera export_serving {flag}"))
-        token = value if isinstance(value, str) else repr(value)
-        # Python 3.12 argparse treats a separate negative value in scientific notation as an option.
-        options.extend((f"{flag}={token}",) if token.startswith("-") and "e" in token else (flag, token))
-    _require_exporter_flags(exporter, env, required)
-    with TemporaryDirectory(dir=output,prefix=".cache-") as tmp:
-        directory = Path(tmp)
-        catalogs = [(None, table["catalog"], assignment)]
-        if mtp_wires_bundle is not None:
-            mtp_assignments = {name: fmt for mod, fmt in mtp_plan["formats"].items() for name in mtp_plan["members"][mod]}
-            catalogs.append((*mtp_wires_bundle, mtp_assignments))
-        if embedding:
-            catalogs.append(embedding)
-        stored_blobs = {}
-        units, staged = _stage_cached_units(directory, catalogs, stored_blobs=stored_blobs, verify_digests=False)
-        hessian_arg = (_write_hessian_collection(directory, [(hessian.path, hessian.sha256),
-                                                             (mtp_hessian.path, mtp_hessian.sha256)])
-                       if mtp_hessian is not None else hessian.path)
-        document, flags = _cache_manifest(directory, source_id, units, cached_producer, embedding and plan["embedding"]["owner"])
-        manifest = write(directory, "manifest.json", codec.encoded(document))
-        destination = directory / "part" if head_image else checkpoint
-        cmd = [*exporter,str(source),str(destination),"--plan-json",str(plan_path),
-               "--device",device,"--cached-units",str(directory/manifest["path"]),
-               "--cached-units-sha256",manifest["sha256"],"--hessian",str(hessian_arg),
-               "--producer-authority",str(AUTHORITY_PATH),"--source-digest-cache",str(cache_path)]
-        if hout is not None:
-            from safetensors.torch import save_file
-            weights_path = directory / "hout_diags.safetensors"
-            save_file(hout, str(weights_path))
-            cmd.extend(("--hout-diags", str(weights_path)))
-        cmd.extend(options)
-        if head_image:
-            cmd.extend(("--partition", "0/1", "--partition-runtime-image", head_image))
-        if head_image or placement or is_mcw1_format(fmt):  # Tessera fits the lookup and its carries to these TP ranks.
-            cmd.extend(("--fit-tp-size", str(plan["tensor_parallel"])))
-        cmd.extend(flags)
-        if ref := table["input_scales"]:
-            scales = pin(base,ref)
-            require(file_sha256hex(scales.path) == scales.sha256,"export input scales differ")
-            cmd.extend(("--input-scales",str(scales.path)))
-        subprocess.run(cmd, check=True, env=env)
-        if head_image:
-            from tessera.serving_parts import merge_serving_parts
-
-            merge_serving_parts([destination], checkpoint, source, move=True, source_digest_cache=source_cache)
-        each_on_io_pool(os.unlink, staged)  # rmtree removes the rest, and all of it after a failure
-    config = campaign_json((checkpoint / "config.json").read_bytes())
-    quantization = config.pop("quantization_config")
-    require(codec.encoded(config) == codec.encoded(source_config),
-            "export changed the source configuration")
-    raw = (checkpoint / "tessera_serving_manifest.json").read_bytes()
-    manifest = campaign_json(raw)
-    require_export_damping(plan, manifest, spec)
-    require_export_window_source(plan, manifest, spec)
-    tables = authenticated_tables(checkpoint, manifest)
-    validate_serving_targets(quantization, manifest["modules"], architectures=config.get("architectures"))
-    if is_raw_embedding_format(fmt):
-        require(emb["owner"] in quantization["ignore"] and emb["owner"] not in manifest["modules"],
-                "raw embedding must be ignored by Tessera")
-    # Tessera C10 records the planned placement of a raw lookup. Only a host lookup is pinned.
-    require(quantization.get("embed_placement") == ({emb["owner"]: placement} if placement else None)
-            and manifest.get("host_pinned_modules", {}) == (host_pinned_modules(
-                emb["tensor"], emb["shape"], plan["tensor_parallel"]) if fmt == HOST_BF16_FORMAT else {}),
-            "exported embedding placement differs from the assignment")
-    snapshot.require_unchanged()
-    shards = regular_shards(checkpoint)
-    exported = source_identity(checkpoint)
-    if tables:
-        name = manifest["shared_alphabets"]["file"]
-        shards.discard(name)
-        if name in exported["files"]:
-            require(INDEX not in exported["auxiliary_sha256"] and
-                    exported["files"].pop(name) == manifest["shared_alphabets"]["sha256"],
-                    "shared alphabets must be outside the loader index")
-            exported["tensors"] = {k: v for k, v in exported["tensors"].items() if v != name}
-    require(shards == exported["files"].keys(), "export shard inventory differs from the checkpoint index")
-    sizes = {name: (checkpoint / name).lstat().st_size for name in shards}
-    layout = _tensor_layout(checkpoint, exported["tensors"], exported["tensors"], sizes)
-    index_sha = (codec.sha256(composed_index(layout, exported["tensors"], plan["shared_files"]))
-                 if plan["shared_files"] else exported["auxiliary_sha256"].get(INDEX))
-    require(all(layout.get(k) == v for k, v in passthrough.items()), "export changed a passthrough tensor")
-    if "merged_from" in manifest:
-        from .pact_campaign_plan import require_merged_partition
-        require_merged_partition(manifest, exported["files"], require_digests=True)
-    rank_frames = []
-    if campaign_rank_count(plan, spec) > 1:
-        from .pact_campaign_plan import deployed, merged_file_binding
-        modules, _ = deployed(plan, topology, manifest, config=config, unified_memory=unified,
-                              files=merged_file_binding(manifest, exported["files"], checkpoint))
-        rank_frames = read_rank_frame_receipt(plan, modules, checkpoint, spec)
-        require(len(rank_frames) == campaign_rank_count(plan), "incomplete producer rank frames")
-    placement = dict(file_sizes=sizes, tensor_layout_sha256=codec.sha256(layout))
-    if proof:
-        placement.update(shared_sizes=proof["shared_sizes"], shared_layout_sha256=proof["shared_layout_sha256"])
-    if plan.get("expert_parallel", 1) > 1:
-        placement["parallelism"] = producer_parallelism(plan, rank_frames)
-    write(output, "export_binding.json", codec.encoded(dict(plan_inputs_sha256=spec["plan_inputs"]["sha256"],
-          source_files_sha256=table["source_files"]["sha256"], rank_frames=rank_frames, index_sha256=index_sha, **placement,
-          **({"image": spec["image"]} if "image" in spec else {}), body_index_sha256=exported["auxiliary_sha256"].get(INDEX),
-          manifest_sha256=bytes_sha256hex(raw),
-          **(dict(stored_blobs=stored_blobs) if tables and stored_blobs else {}),
-          **(dict(shared_alphabets=manifest["shared_alphabets"]) if tables else {}),
-          **{k:exported[k] for k in ("config_sha256", "files", "tensors")})))
-    write(output,"source_digest_receipt.json",codec.encoded(source_cache.receipt()))
 
 
 if __name__ == "__main__":

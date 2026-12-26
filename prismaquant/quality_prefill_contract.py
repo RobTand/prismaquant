@@ -1,4 +1,4 @@
-"""Pure, identity-bound contract for the Tessera quality-prefill experiment.
+"""Pure, identity-bound contract for the quality-prefill experiment.
 
 This module owns three things and performs no I/O:
 
@@ -31,8 +31,6 @@ Three rules the specification states and this module enforces mechanically:
   not an invented default.  A draft manifest may carry them; a frozen manifest
   may not, and :func:`unresolved_inputs` names every one of them at once so a
   refusal can report the complete set.
-
-The driver ``experiments/tessera_quality_prefill.py`` does the I/O.
 """
 
 from __future__ import annotations

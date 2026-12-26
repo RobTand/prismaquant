@@ -11,7 +11,6 @@ from itertools import chain, pairwise
 from math import ceil, floor
 from pathlib import Path
 
-from .urtq_lane import trellis_lane
 from .commingling_receipt import (
     COMMINGLING_RECEIPT_SCHEMA, BoundaryRow, CheckpointRow, ComminglingReceipt, ComminglingScope,
     EvidenceRef, FusedAdditiveModel, LatencyPrice, RateBracketModel, ResidentInventoryRow, RoutedClassAdditiveModel,
@@ -21,14 +20,8 @@ from .commingling_receipt import (
 from .contract_checks import Contract
 from .cost_stage_checkpoint import publish_new_bytes
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex
-from .pact_v2_binder import (
-    BlockOption, Number, OperatorUse, PinnedFile, _Inventory, _bind_option, _check_site_bindings, _parse_tessera_rung, exact_column,
-)
+from .pact_v2_binder import BlockOption, Number, OperatorUse, PinnedFile, _check_site_bindings, exact_column
 
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from .pact_v2_mixed_domain import MixedSpec
 
 check = Contract(prefix="PACT builder: ")
 
@@ -46,10 +39,12 @@ def _candidate_pairs(value, *, where) -> tuple[tuple[str, str], ...]:
 
 
 def _schedule_family(fmt, structure, *, bind):
-    if (lane := trellis_lane(fmt)) is not None:
-        return lane.format_lane(fmt)[0]
-    parsed = _parse_tessera_rung(fmt, structure)
-    return parsed[0].name if parsed else None
+    from .pact_campaign_roles import format_lane
+    from .pqx_spec import NATIVE_LEAF_FORMATS
+
+    if fmt in NATIVE_LEAF_FORMATS:
+        return fmt
+    return format_lane(fmt)[0]
 
 
 def _validated_menu(value, *, structure, where, allow_empty: bool = False, bind=False) -> dict[str, str]:
@@ -58,7 +53,7 @@ def _validated_menu(value, *, structure, where, allow_empty: bool = False, bind=
     menu = {fmt: tag for tag, fmt in pairs}
     check.require(len(menu) == len(pairs) == len(set(menu.values())), f"{where} has duplicate candidates")
     for fmt in menu:
-        check.require(_schedule_family(fmt, structure, bind=bind) is not None, f"invalid Tessera format {fmt!r}")
+        check.require(_schedule_family(fmt, structure, bind=bind) is not None, f"invalid schedule format {fmt!r}")
     return menu
 
 
@@ -198,7 +193,7 @@ class _MeasuredOptions:
                                                    decoded_only=not self.full_census)
 
     def frame_bytes(self, module, fmt):
-        return check.integer(_price_entry(self.wire, (module, fmt), "wire bytes"), where="Tessera frame bytes", minimum=1)
+        return check.integer(_price_entry(self.wire, (module, fmt), "wire bytes"), where="frame bytes", minimum=1)
 
     def fixed_frame_bytes(self, manifest, modules):
         """Join fixed quantizable modules to their attested formats, families, owners, and exact wire entries."""
@@ -210,11 +205,11 @@ class _MeasuredOptions:
         for module, fmt in manifest.items():
             family = _schedule_family(fmt, self.scope.structure, bind=True)
             ranks = self.shards.get(module)
-            check.require(family and ranks, f"unattested fixed Tessera frame {module}/{fmt}")
+            check.require(family and ranks, f"unattested fixed frame {module}/{fmt}")
             families.add(family)
             for choices in ranks.values():
                 matches = [key for key in choices.values() if set(self.scope.operators[key].formats) == {fmt}]
-                check.require(len(matches) == 1, f"unattested or ambiguous fixed Tessera frame {module}/{fmt}")
+                check.require(len(matches) == 1, f"unattested or ambiguous fixed frame {module}/{fmt}")
                 owners.append((matches[0], module))
             total += self.frame_bytes(module, fmt)
         return total, families, owners
@@ -321,9 +316,7 @@ class _MeasuredOptions:
 def build_physical_schedule(
     topology: ModelTopology, receipt: ComminglingReceipt, b2_losses: Mapping[str, Mapping[str, Number]],
     wire_bytes: Mapping[tuple[str, str], int], isolated_phase_ms: Mapping[tuple[str, str], Number],
-    *, mixed_specs: Mapping[int, MixedSpec | Sequence[MixedSpec]] | None = None,
-    preserve_sharing_keys: bool | Callable = False, excluded_cells=frozenset(),
-    role_blob_bytes: Mapping[tuple[str, str], int] | None = None,
+    *, excluded_cells=frozenset(),
     resident_bytes: Mapping[tuple[str, str], tuple[int, ...]] | None = None,
     candidate_formats: Sequence[tuple[str, str]] | None = None, byte_scope: str, expected_scope_digest: str | None = None,
 ) -> BuiltSchedule:
@@ -337,13 +330,8 @@ def build_physical_schedule(
     All shards bind by rank, module, family and reference rungs. Charge wire once per module.
     With a site, sum its isolated reader times. The binder adds the signed site residual.
     Explicit resident totals include decoded backings. A full census can supply all resident totals.
-    Set preserve_sharing_keys to True for release sharing. This retains each distinct
-    mixed assignment until the catalog and release rules are known. A Python caller
-    with both inputs can supply a function from a sorted assignment to SharingKeys.
     """
     scope, digest = receipt.scope, receipt.scope_digest
-    check.require(type(preserve_sharing_keys) is bool or callable(preserve_sharing_keys),
-                  "preserve_sharing_keys requires a boolean or a sharing key function")
     check.require(expected_scope_digest is None or expected_scope_digest == digest, "scope digest mismatch")
     check.string(byte_scope, where="byte_scope")
     fixed = _rank_bytes(topology.fixed_resident, scope.tensor_parallel, "fixed_resident")
@@ -365,40 +353,6 @@ def build_physical_schedule(
             menus.append(default_menu)
         else:
             menus.append(_validated_menu(block.candidate_formats, structure=scope.structure, where=where, bind=True))
-    extras = defaultdict(list)
-    extra_formats = defaultdict(set)
-    model_wire_cells = set()
-    tuple_extensions = 0
-    for i, requested in (mixed_specs or {}).items():
-        check.integer(i, where="mixed spec block", minimum=0, maximum=len(menus)-1)
-        block = topology.blocks[i]
-        check.require(not block.additional_readers, "mixed spec requires one whole operator")
-        captured = {tuple(sorted(dict.fromkeys(block.members, fmt).items())) for fmt in menus[i]}
-        seen = {}
-        specs = requested if isinstance(requested, (list, tuple)) else (requested,)
-        check.require(specs, "empty mixed specs")
-        for spec in specs:
-            from .pact_v2_mixed_domain import RoleAlternative, compose_spec_menus
-            with RoleAlternative.sharing_scope(preserve_sharing_keys):
-                composed = compose_spec_menus(spec, receipt, block.module, block.members, block.input_alias,
-                                              b2_losses, wire_bytes, role_blob_bytes, isolated_phase_ms,
-                                              excluded_cells=excluded_cells)
-            for menu in composed:
-                tuple_extensions += menu.tuple_extensions
-                for m, formats in menu.admitted_formats.items():
-                    extra_formats[m].update(formats)
-                    model_wire_cells.update((block.module, fmt) for fmt in formats)
-                for option in menu.options:
-                    assignment = tuple(sorted(option.assignment.items()))
-                    if assignment in captured and option.time_source == "rate_bracket_v1":
-                        # Bracket composition reconciled this exact capture with the model.
-                        continue
-                    check.require(assignment not in captured, "duplicate mixed assignment")
-                    if assignment in seen:
-                        check.require(seen[assignment] == option, "conflicting mixed assignment")
-                    else:
-                        seen[assignment] = option
-                        extras[i].append(option)
     readers = [(r, menu.keys()) for block, menu in zip(topology.blocks, menus) for r in block.readers]
     modules = {r.module for r, _ in readers}
     members = [m for r, _ in readers for m in r.members]
@@ -409,13 +363,13 @@ def build_physical_schedule(
     for reader, formats in readers:
         for member in reader.members:
             row = check.mapping(b2_losses.get(member, {}), where=f"B2 losses for {member!r}")
-            check.require(row.keys() <= formats | extra_formats[member], f"B2 loss for {member!r} outside candidate formats")
+            check.require(row.keys() <= formats, f"B2 loss for {member!r} outside candidate formats")
     prices = _MeasuredOptions(receipt, b2_losses, wire_bytes, isolated_phase_ms, resident_bytes)
     fixed_wire, manifest_families, manifest_owners = prices.fixed_frame_bytes(topology.fixed_wire_manifest, modules)
     check.require(topology.fixed_wire is None or fixed_wire == topology.fixed_wire,
                   f"fixed_wire {topology.fixed_wire} differs from fixed_wire_manifest total {fixed_wire}")
     cells = {(reader.module, fmt) for reader, formats in readers for fmt in formats}
-    check.require(not (wire_bytes.keys() - cells - model_wire_cells - topology.fixed_wire_manifest.items()),
+    check.require(not (wire_bytes.keys() - cells - topology.fixed_wire_manifest.items()),
                   "wire bytes outside quantizable topology or candidate formats")
     if resident_bytes is not None:
         check.require(not (resident_bytes.keys() - cells), "resident bytes outside topology or candidate formats")
@@ -445,26 +399,9 @@ def build_physical_schedule(
                             loss_b2=str(sum(Fraction(o.loss) for o in options)),
                             isolated_ms={p: str(sum(Fraction(o.phase_ms[p]) for o in options)) for p in scope.phases})
     blocks = [[asdict(option) for option in menu.values()] for menu in priced]
-    if extras:
-        inventory = _Inventory(receipt)
-        rank_owners = defaultdict(set)
-        for op in scope.operators.values():
-            for module in op.modules:
-                rank_owners[module].add((op.rank, module))
-        for i, extra in extras.items():
-            for option in sorted(extra, key=lambda o: sorted(o.assignment.items())):
-                check.require(option.time_source != "isolated" and set(option.phase_ms) == scope.phases.keys(),
-                              "extra option requires whole-operator phase prices")
-                modeled = defaultdict(list)
-                labels = tuple(scope.phases)
-                _bind_option(receipt, labels, option, modeled, rank_owners, inventory, 0, (0,)*len(labels))
-                for phase, _, ticks in chain.from_iterable(modeled.values()):
-                    check.require(_price(option.phase_ms[labels[phase]]) * receipt.ticks_per_ms == ticks,
-                                  "extra option differs from timing model")
-                blocks[i].append(asdict(option))
     schedule = dict(scope_digest=digest, byte_scope=byte_scope, blocks=blocks, edges=dict.fromkeys(scope.phases, edges),
                     fixed_wire=fixed_wire, fixed_resident=fixed, fixed_families=fixed_families,
-                    placement={"fixed": (0,) * len(fixed)}, fixed_launches={p: {} for p in scope.phases}, tuple_extensions=tuple_extensions)
+                    placement={"fixed": (0,) * len(fixed)}, fixed_launches={p: {} for p in scope.phases}, tuple_extensions=0)
     if manifest_owners:
         schedule["fixed_owners"] = [[k, m] for k, m in sorted(fixed_owners)]
     raw = DIRECT_ASCII_STRICT.encoded(schedule)
@@ -590,16 +527,9 @@ def main(argv=None):
         receipt = load_commingling_penalties(args.receipt, expected_sha256=args.receipt_sha256,
                                              expected_scope=check.mapping(spec.pop("expected_scope"), where="expected_scope"))
         topology = ModelTopology.from_json(spec.pop("topology"))
-        if spec.get("mixed_specs") is not None:
-            from .pact_v2_mixed_domain import mixed_spec_from_json
-            mixed = {}
-            for key, value in check.mapping(spec["mixed_specs"], where="mixed_specs").items():
-                index = int(key)
-                check.require(str(index) == key, "invalid mixed spec block index")
-                mixed[index] = tuple(map(mixed_spec_from_json, value if isinstance(value, list) else [value]))
-            spec["mixed_specs"] = mixed
-        for name in ("b2_losses", "wire_bytes", "isolated_phase_ms", "resident_bytes", "role_blob_bytes"):
-            if name in ("resident_bytes", "role_blob_bytes") and spec.get(name) is None:
+        check.require("mixed_specs" not in spec, "mixed schedule specifications are retired")
+        for name in ("b2_losses", "wire_bytes", "isolated_phase_ms", "resident_bytes"):
+            if name == "resident_bytes" and spec.get(name) is None:
                 continue
             table = check.mapping(spec[name], where=name)
             rows = {k: check.mapping(v, where=f"{name}.{k}") for k, v in table.items()}

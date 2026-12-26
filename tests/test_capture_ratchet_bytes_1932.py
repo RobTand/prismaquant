@@ -13,7 +13,7 @@ import pytest
 
 from prismaquant import capture_layer_chain as chain
 from prismaquant import digests
-from prismaquant import tessera_campaign
+from prismaquant import calibration_capture
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import dispatch_capture_chain as dispatch  # noqa: E402
@@ -64,7 +64,7 @@ def test_json_writer_native_refusal_after_parent_creation(tmp_path, value):
 def test_capture_execution_receipt_emits_literal_bytes(tmp_path):
     writer = SimpleNamespace(load_execution={"rows": ["\u00e9", float("nan")]},
                              seal_load_execution={"sha": "x"})
-    tessera_campaign._write_capture_load_execution(
+    calibration_capture._write_capture_load_execution(
         SimpleNamespace(cache_dir=tmp_path), writer, guard=None, resources={"z": 1})
     assert (tmp_path / "capture-load-execution.json").read_bytes() == (
         b'{\n  "memory_guard": null,\n  "replay": {\n    "rows": [\n'
@@ -76,7 +76,7 @@ def test_capture_execution_receipt_emits_literal_bytes(tmp_path):
 
 @pytest.mark.parametrize("writer", [None, SimpleNamespace(load_execution=None)])
 def test_capture_execution_absence_has_no_io(tmp_path, writer):
-    tessera_campaign._write_capture_load_execution(
+    calibration_capture._write_capture_load_execution(
         SimpleNamespace(cache_dir=tmp_path), writer, guard=None, resources={})
     assert not list(tmp_path.iterdir())
 

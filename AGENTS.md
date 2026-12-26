@@ -7,7 +7,7 @@ Before implementing new functionality, read this file,
 **GGUF is deprecated, per Rob on 2026-10-17.** Preserve the existing GGUF code,
 but do not fix, enhance or extend it. The GGUF contracts below describe the
 retained implementation, not an ongoing support commitment. Focus new work on
-the supported compressed-tensors and Tessera paths within their existing gates.
+the supported compressed-tensors and PQX/URTQ1 paths within their existing gates.
 
 ## Repository change delivery
 
@@ -50,81 +50,17 @@ Do not create a bookkeeping issue just to deliver a slice.
    appear in research menus before it is production-ready, but it must not
    become a production default until the engine for its container loads it,
    generates correctly, and uses a performant kernel on representative shapes.
-   Three containers, three gates: `compressed-tensors` on vanilla vLLM (no
-   PrismaQuant kernels); GGUF on llama.cpp and the vLLM GGUF plugin, gated
-   additionally on bit-exactness against `gguf-py`; and the Tessera wire on
-   **Tessera's own** vLLM plugin (package `tessera.serving`, entry point
-   `tessera = "tessera.serving:register"` under `vllm.general_plugins`,
-   registering `quant_method = "tessera"`), pinned by
-   `prismaquant/tessera_runtime/tessera_serving_runtime_pin.json`. That lane
-   has no enable flag — the checkpoint's `quant_method` selects the plugin, and
-   the single operator knob is `TESSERA_SERVE_MODE=resident|streamed` — and it
-   is gated on stock vLLM with the plugin installed, subject to the Qwen4
-   exception below. It requires `device_qualified` native cells in Tessera's
-   packaged `runtime_contract.json`. Each cell must declare
-   `requires_plugin: "tessera"` because stock vLLM needs the plugin to read
-   these bytes.
-   **Qwen4 exception** (Rob, 2026-12-04 14:23 UTC, Tessera #2425 and #2428).
-   The reviewed image carries the four-line component-boundary mapper patch
-   in `vllm/model_executor/models/qwen3_5.py`. It scopes
-   `.in_proj_qkv.`, `.in_proj_z.`, `.in_proj_b.`, and `.in_proj_a.`.
-   Each Qwen4 cell must declare `runtime.exact_image_only: true` with
-   `must_understand: ["exact_image_only"]` and name the reviewed image.
-   Contract v89 names `sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799`
-   and its derivatives `sha256:a9f987fdbd3e4493973ca4715eeb707620ef7d4fb3c8c391a0a9b7d730fbb70d`
-   (Tessera `16ac8ab3fa37`) and `sha256:bb9a79c4709c1d2aed234b486b17175bac662764ac40e210b53794b63532259d`
-   (Tessera `980c6d76b353`). These three images carry the same patched file
-   (SHA-256 `26bc836a98a0707cbefcebb90c93ef0d6f1ea31a3e1bcc262eeb64fe94fae3d6`).
-   Image `192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:008bfe7b637722ea22255f2149c19755faee6a14bac58c1e2f9f9d9c1db8e61e`
-   (Tessera `46de4f36c438`) has 16 cells for eager, resident TP1 routes only.
-   At Tessera `fd7b0af2d198` the Qwen4 body and MTP draft use the v91 staging RC image
-   `192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:593d0337c08e3e02af8967725bef192ce3da29e97a4f62eaddb4ce9625d370bc`
-   (Tessera `83b282dd4abb`; Tessera #3210 calls its vLLM unpatched). Its 8 cells cover eager, resident
-   TP1 BF16 dense and routed and E4M3 dense T1 and T2 only. E2M1 and routed E4M3 have no cell on it.
-   Each cell requires its full image reference.
-   Admission is pinned to an **exact Tessera commit plus the SHA-256 of the
-   `runtime_contract.json` that commit packages** (pin schema
-   `prismaquant.tessera_serving_runtime_pin.v2`, 2026-09-04: Rob retired the
-   release-tag requirement). `require_pinned_tessera_runtime` refuses unless
-   the pin equals the reader's three pinned constants AND the installed
-   contract hashes to the pinned digest, so any other Tessera on `PYTHONPATH`
-   still answers False for every rung — by the pin, not by an edit.
-   `version_is_release` is recorded and advisory; no gate reads it. It is
-   limited by each matched cell's published scope and the closed-world TP
-   ceiling. Read each matched cell's evidence and lane schema from the
-   current pinned runtime's packaged contract. The recorded routed pair from
-   v22 was historical, not a claim about today's cell roster. The historical
-   v39 GLM-image cells carried route-only evidence with smoke not recorded,
-   which the unchanged status-only evidence gate permits; that is not new
-   served KL or a shipped PrismaQuant MoE artifact. Preserve
-   `lane_eligibility.cell_evidence_admits` and the independent export and
-   serving gates; do not infer admission beyond a matched cell. The non-vLLM-native lanes are
-   sanctioned. Core vLLM patches require an explicit exception.
-   Tessera is a numerical-format dependency and Layer 1 of the AV1/MP3
-   boundary (Rob, 2026-12-17, #6491). Tessera holds what a reader or a GPU
-   kernel needs: bitstream, wire, pack, decode, serving kernels, resident
-   pricing and serving plan. PrismaQuant holds Layer 2, which a reader cannot
-   see: encoder search, calibration, Hessians, optimization and PACT. Write
-   new Layer 2 code in PrismaQuant and call only Tessera's public Layer 1
-   contract: no private `_` names, and no new import of a Layer 2, `_dev` or
-   mixed Tessera module. `tests/test_tessera_core_boundary.py` enforces this
-   with shrink-only allowlists under `tests/boundary_allowlists/`
-   (`docs/ARCHITECTURE.md` §8.11). Prefer published interfaces and keep serving-specific
-   imports in integration or measurement paths running in their declared
-   runtime. Ordinary metadata work should use the producer metadata APIs
-   without loading the serving stack. Use the external package rather than
-   vendoring or forking it. Imports do not replace the immutable pin,
-   packaged contract, or independent export and serving gates.
+   Use vanilla vLLM for `compressed-tensors`. Do not add PrismaQuant kernels
+   to that lane. Use `prismaquant.pqx_compile` for native PQX releases with
+   URTQ1, FP8 E4M3 and BF16. PQX is a format-only lane. The shell pipeline
+   does not select it for automatic export. Preserve the deprecated GGUF
+   path and its bit-exact checks against `gguf-py`.
 
-   **A fourth container was retired on 2026-09-02.** The codebook lane
-   (NVFP4-CB / FP8-CB) served by the separately released
-   [`gridbook`](https://github.com/RobTand/gridbook) plugin was removed from
-   PrismaQuant by Robert's decision — *"put Tessera in PrismaQuant and remove
-   Gridbook"* — and archived whole at `archive/gridbook_lane_2026-09-02/`. Its
-   pin, exporter, serving profiles, ship gates and lane documents are gone from
-   the live tree; the Tessera wire is its successor. Do not re-add a Gridbook
-   pin, a `gridbook_runtime/` directory, or an `EXPORT_CONTAINER=nvfp4_cb`
-   path: `run-pipeline.sh` refuses that container with `exit 2`.
+   Use the public `vllm-pqx` APIs and the pin in `prismaquant/pqx_runtime.py`.
+   Verify the runtime contract before pricing or admitting a PQX route.
+   Keep export and serving checks independent. Load the serving stack only
+   in its declared environment. Use producer metadata for metadata checks.
+   Core vLLM patches require an explicit exception.
 6. **Measure on the same calibration contract.** New levers need apples-to-
    apples KL, bpp, and runtime measurements. Compare against the relevant
    shipped or current baseline using the same calibration set, sequence
@@ -369,7 +305,7 @@ Before finishing:
 - Leave experimental methods opt-in until the validation gate in
   `docs/design/design_guidelines.md` is satisfied.
 
-## PACT v2 & Tessera Serving Standing Traps (2026-12-02)
+## PACT v2 & PQX Serving Standing Traps
 
 1. **Zero-byte resident reconciliation (`#5575`, `pact_v2_promotion.py`).**
    Verify live vLLM `resident_tensors(mod)` unique CUDA storage matches solver
@@ -389,31 +325,27 @@ Before finishing:
    receipts lack repeat-tail series (explicit numeric `--tail-eta` keeps its
    supplied value).
 4. **Explicit `PASSTHROUGH` for eligible plan entries and hybrid schedules (`#5576`, `#5592`, `#5594`).**
-   For eligible exporter plan entries that the model profile pins to BF16
-   (such as LFM2.5 checkpoint tensors `model.layers.<N>.conv.in_proj.weight`
-   and `model.layers.<N>.conv.out_proj.weight` — not vLLM's `short_conv`
-   names, and excluding non-plan tensors like norms), emit explicit
-   `"PASSTHROUGH"` in raw `--plan-json` (omission applies the default grid,
-   and `--cached-units` refuses vLLM's sliced `short_conv.in_proj`). Per-block
+   Preserve explicit `"PASSTHROUGH"` for eligible entries that the profile
+   pins to BF16. For LFM2.5, use the checkpoint names
+   `model.layers.<N>.conv.in_proj.weight` and `model.layers.<N>.conv.out_proj.weight`.
+   Exclude norms and other tensors outside the plan. In historical plans,
+   omission from `--plan-json` applied the default grid. The `--cached-units`
+   path refused vLLM's sliced `short_conv.in_proj`. Per-block
    `candidate_formats` menus for hybrid dense+MoE schedules and `fixed_owners`
    propagation from `fixed_wire_manifest` into `PhysicalSchedule` / `bind_fixed`
    landed in `#5594`; `#5592` validated per-block menus and `ModelTopology`
    `fixed_resident` accounting end-to-end on `LFM2.5-8B-A1B` (`fixed_wire = 0`,
    without exercising `fixed_wire_manifest` -> `fixed_owners` propagation).
-5. **Pinned `runtime_contract.json` vs live MoE telemetry.**
-   Verify cell agreement via `tessera.serving.census.cell_launch_agreement` and
-   state the active matching mode: when `kernel_build` is supplied, the runtime
-   matcher compares that build key, and the routed census supplies a symbol
-   alias, so check literal image digest and raw `(symbol, decoder)` separately
-   whenever literal equality is required. Never infer qualification beyond
-   matched cells or assume historical decoder names match current
-   `WINDOW_CLASS_LAUNCHES` symbols. For routed MoE stacks, bind all leaf
-   members in producer order (`export_serving.py`), charge actual container
-   lengths (not bare blob lengths), do not reuse dense-only shape equality
-   against routed TP1 telemetry (`N=3584, K=2048` vs aggregate manifest
-   `rows=5632`), and reduce routed A4 input scales to the runtime's two
-   operative group scales (`w13`, `w2` per `nvfp4_moe_route.py`) in B2
-   scoring.
+5. **PQX runtime and MoE telemetry.**
+   Check the runtime package, commit, contract digest and wheel digest in the
+   served receipt. Use the bind-time static route census. Reject any fallback
+   route. Keep that census separate from the per-leaf activation census and
+   the same-process allocator census after load. Compare allocated and
+   reserved bytes per rank against the declared limit.
+   Bind routed leaves in producer order. Include MoE tables and slab padding
+   in resident bytes. Use the actual payload lengths for wire costs. Do not
+   infer routed shapes from dense telemetry. For routed A4 scoring, use
+   the two group scales (`w13`, `w2`) only when the runtime uses them.
 6. **Exact 4D solver & replay attribution (`#5574`, `pact_exact_v2.py`).**
    Require byte-identical `replay_pareto_v2` verification on every promoted
    proposal. Check `dominance_checks` before attributing recoveries to 4D CDQ

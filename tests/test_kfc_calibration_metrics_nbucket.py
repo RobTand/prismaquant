@@ -1,25 +1,16 @@
 """KFC calibration and allocation contracts. One CPU and at most 2 GiB per test."""
-from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 from safetensors.torch import save_file
-from tessera.fused_frame import pack_fused
-from tessera.serving.dispatch_spec import routed_class_launch_pair
 
 from prismaquant import on_policy_sampling, on_policy_traces as traces, pact_campaign_gold as gold
-from prismaquant.activation_operators import resolve_activation_contract
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from prismaquant.pact_campaign_hessian import _routed_coverage
-from prismaquant.pact_continuous_surface import B2Curve
-from prismaquant.pact_expert_classes import RoutedStorage, _class_cuts, partition_experts
 from prismaquant.pact_routed_tiered_dp import TieredDPConfig, default_target_rungs, solve_tiered_frontier, solve_tiered_per_expert_dp
-from prismaquant.pact_v2_mixed_domain import compose_spec_menus, mixed_spec_from_json
-from tests.pact_mixed_fixtures import backing, controls, routed_size, seal, setup_scope, trial
-from tests.pact_timing_fixtures import held_out_capture, pin_timing_capture, routed_control_capture
-from tests.pact_v2_fixtures import BF, D
+from tests.pact_v2_fixtures import BF
 
 KFC = (512, 640, 768, 896, 1024, 1280)
 EIGHT = (512, 640, 768, 896, 1024, 1152, 1280, 1408)
@@ -126,77 +117,6 @@ def test_all_tiers_are_reachable_with_exact_integer_budgets(tiers, winner, targe
         solve_tiered_per_expert_dp([1]*8, costs, target + 1, cfg)
 
 
-@pytest.mark.parametrize("classes", [5, 6])
-def test_six_class_menu_needs_a_measured_six_class_lane(tmp_path, classes):
-    module = "model.layers.0.mlp.experts"
-    roles = tuple(f"{module}.{e}.{p}_proj" for e in range(8) for p in ("gate", "up", "down"))
-    lane = routed_class_launch_pair("value")
-    raw = setup_scope(tmp_path, module, roles, KFC, lane=routed_class_launch_pair("value", uniform=True), experts=8)
-    flat = [q for q in (*KFC[:classes], *([512] * (8 - classes))) for _ in range(2)]
-    deltas = controls(lane, [(q, 0) for q in KFC])
-    model = dict(kind="routed_class_additive_v1", operator=f"768/{module}", phase=D, lane=lane,
-                 predicate="executed_lane_and_routed_classes_v1", reference_q256=768, reference_ticks=100,
-                 covered_w13_rungs=KFC, covered_w2_rungs=KFC, class_count_bounds=(classes, classes),
-                 routing_histogram=tuple(range(1, 9)), w13_deltas=deltas, w2_deltas=deltas,
-                 class_overhead_ticks=controls(lane, [(classes, 5)]), held_out=[trial(lane, flat[2:] + flat[:2], 105)], evidence="fit")
-    model["held_out"][0]["aa_evidence"] = "fit"
-    raw["fused_models"] = [model]
-    capture = routed_control_capture(model["operator"], D, lane, 768, 100, [
-        *((group, q, 100) for group in ("w13", "w2") for q in KFC), ("class_count", classes, 105, dict(q=flat))])
-    pin_timing_capture(tmp_path, raw, "fit", dict(routed_controls=[capture], held_out=[held_out_capture(model)]))
-    table = bytes(1 << 15)
-    (tmp_path / "table").write_bytes(table)
-    digest = bytes_sha256hex(table)
-    storage = RoutedStorage(BF, resolve_activation_contract(BF), "sm_121", "value", 256, 256, ((digest,)*3,)*8)
-    raw["resident_inventory"] = [backing(f"{q}/{module}", module, "stack", storage.parts([(q,q)]*8)[0]) for q in KFC]
-    for q in KFC:
-        for i in range(len(roles)):
-            raw["evidence"][f"served_table.0.{module}.{BF}.bf16_unquantized.{i}.{q}"] = dict(
-                path="table", byte_count=len(table), sha256=digest)
-    receipt, _ = seal(tmp_path, raw)
-    formats = {q: receipt.scope.operators[f"{q}/{module}"].formats[0] for q in KFC}
-    winner = (*KFC, 512, 512)
-    losses = {r: {f: int(q < winner[i//3]) for q, f in formats.items()} for i, r in enumerate(roles)}
-    blobs = {(r, f): 1 for r in roles for f in formats.values()}
-    size = sum(len(pack_fused([(r.split(".")[-1], 256, b"x")])) for r in roles)
-    wire = {(module, f): size for f in formats.values()}
-    times = {(D, f"{q}/{module}"): 100 for q in KFC}
-    spec = mixed_spec_from_json(dict(kind="routed_mixed", granularity="tiered_dp", tier_rungs=list(KFC), target_rungs=[768]))
-    assert spec.max_strata == 4
-    menu, = compose_spec_menus(spec, receipt, module, roles, "input", losses, wire, blobs, times)
-    if classes == 5:
-        assert menu.options == ()
-    else:
-        option, = menu.options
-        assert option.assignment == {role: formats[winner[i//3]] for i, role in enumerate(roles)}
-        assert option.resident_bytes == (routed_size(BF, [(768, 768)]*8),) and option.wire_bytes == size
-
-
-def test_continuous_partition_prices_eight_distinct_profiles():
-    contract = resolve_activation_contract(BF)
-    anchors = {BF + "_R512": dict(b2=1., shape=[512, 512]), BF + "_R1408": dict(b2=0., shape=[512, 512])}
-    curves = {}
-    for i, q in enumerate(EIGHT):
-        for p in ("gate", "up", "down"):
-            name = f"experts.{i}.{p}_proj"
-            curves[name] = replace(B2Curve.fit(name, BF, "routed_moe", contract, anchors), rates=(q,))
-    storage = RoutedStorage(BF, contract, "sm_121", "value", 512, 512, (("a"*64,)*3,)*8)
-    result = partition_experts(curves, storage, max_classes=8, byte_price=1)
-    assert [c["q256"]["w2"][0] for c in result.metadata["expert_classes"]] == list(EIGHT)
-    assert result.choice.resident_bytes == storage.parts([(q, q) for q in EIGHT])[0]
-    for invalid in (0, 9, True):
-        with pytest.raises(ValueError, match="max_classes"):
-            partition_experts(curves, storage, max_classes=invalid, byte_price=1)
-
-
-def test_five_spans_can_reuse_two_profiles():
-    # Opening C for the middle expert costs 15. Reusing A costs one loss unit plus one for opening B.
-    a, b = [0, 10, 10], [10, 0, 10]
-    left = np.cumsum([[0]*3, a, b, [1, 10, 0], b, a], axis=0, dtype=float)
-    cuts = list(_class_cuts((left, None), (np.zeros((6, 1)), None), 5, {1: 0, 2: 1, 3: 15}))
-    assert [(i, j, q) for i, j, q, _ in cuts[-1]] == [(0, 1, 0), (1, 2, 1), (2, 3, 0), (3, 4, 1), (4, 5, 0)]
-
-
 def test_release_keeps_four_classes_by_default_and_can_select_eight():
     from prismaquant.pact_release_schedule import share_releases
 
@@ -229,11 +149,9 @@ def test_mtp_extra_linears_keep_their_bf16_source_bytes(tmp_path):
         tensors[prefix + ".mlp.experts.gate_up_proj"] = torch.zeros(2, 512, 256, dtype=torch.bfloat16)
         tensors[prefix + ".mlp.experts.down_proj"] = torch.zeros(2, 256, 256, dtype=torch.bfloat16)
     save_file(tensors, tmp_path / "model.safetensors")
-    fmt = BF + "_R1024"
-    plan, _ = campaign_plan_documents(dict(model=".", tensor_parallel=1, lane="tessera", packed_source_layout="out_first_chunked",
-        candidate_formats=dict(dense=[fmt], routed_moe=[fmt]), mtp_formats=dict(dense=fmt, routed_moe=fmt)), tmp_path)
-    draft = plan["mtp_plan"]
-    assert set(draft["formats"]) == {"mtp.layers.0.self_attn.o_proj", "mtp.layers.0.mlp.experts"}
+    plan, _ = campaign_plan_documents(dict(model=".", tensor_parallel=1, packed_source_layout="out_first_chunked",
+        candidate_formats=dict(dense=["BF16"], routed_moe=["BF16"])), tmp_path)
+    assert plan["lane"] == "pqx"
     for name in extra:
         assert plan["fixed_source_bytes"][name + ".weight"] == 256 * 256 * 2
-        assert name not in draft["source_keys"] and name + ".weight" not in draft["entries"]
+        assert name not in plan["source_keys"]

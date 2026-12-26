@@ -82,7 +82,7 @@
       }
     },
     "state": "failed",
-    "test_stdout_tail": [
+    "retained_test_stdout_tail": [
       "E         ",
       "E       assert 0 != 0",
       "E        +  where 0 = CompletedProcess(args=['/home/rob/venvs/pq-cpu312/bin/python', '-m', 'prismaquant.select_validated_frontier', '--valid...elect] summary -> /home/rob/tmp/pytest-of-rob/pytest-3237/test_selector_refuses_destinat6/selection.json\\n', stderr='').returncode",
@@ -95,9 +95,9 @@
       "",
       "-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
       "=========================== short test summary info ============================",
-      "FAILED tests/test_select_validated_frontier.py::test_selector_refuses_destination_claims_for_changed_assignment[tessera_expert_wires]",
-      "FAILED tests/test_select_validated_frontier.py::test_selector_refuses_destination_claims_for_changed_assignment[tessera_activation_static_scales]",
-      "FAILED tests/test_select_validated_frontier.py::test_selector_refuses_destination_claims_for_changed_assignment[tessera_serving_scope]",
+      "test_selector_refuses_destination_claims_for_changed_assignment[expert_wires]",
+      "test_selector_refuses_destination_claims_for_changed_assignment[activation_static_scales]",
+      "test_selector_refuses_destination_claims_for_changed_assignment[serving_scope]",
       "FAILED tests/test_select_validated_frontier.py::test_selector_refuses_destination_claims_for_changed_assignment[serving_lane_provenance]",
       "FAILED tests/test_select_validated_frontier.py::test_selector_refuses_destination_claims_for_changed_assignment[serve_constraints]",
       "FAILED tests/test_select_validated_frontier.py::test_selector_refuses_destination_claims_for_changed_assignment[measured_runtime_search]",

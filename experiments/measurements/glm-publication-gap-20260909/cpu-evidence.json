@@ -21,7 +21,7 @@
       "source_diff_from_commit": [
         ".pbrun-closure.e4954107e0ffccc8.json"
       ],
-      "stdout_tail": "{\"plan\": \"/mnt/shared/tessera-measurements/glm-canonical-census-20260908/publication-gap-optimization-02/plan.json\", \"sha256\": \"d0539b9d372bdbd849b2f22d1eadd0e9989444b8d3ce4a06fde2fd53053bba3d\", \"memory_gib\": 104, \"publication_staging_bytes\": {\"0\": 0, \"268435456\": 268435456}}\n"
+      "stdout_tail": "{\"plan\": \"glm-canonical-census-20260908/publication-gap-optimization-02/plan.json\", \"sha256\": \"d0539b9d372bdbd849b2f22d1eadd0e9989444b8d3ce4a06fde2fd53053bba3d\", \"memory_gib\": 104, \"publication_staging_bytes\": {\"0\": 0, \"268435456\": 268435456}}\n"
     }
   ]
 }

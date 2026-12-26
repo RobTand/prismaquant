@@ -391,7 +391,6 @@ def _raw_task_output_types(raw, config) -> dict[str, str]:
 
 def verify_serving_backend_witness(
     backend: dict, *, prove_files: bool = True, publication: dict[str, str] | None = None,
-    require_runtime=None,
 ) -> dict[str, object]:
     """Authenticate configured serving witness binding via served_task_witness_core."""
     from .served_task_witness_core import load_served_task_witness_expected, verify_witness_publication
@@ -422,7 +421,6 @@ def verify_serving_backend_witness(
         served_dir=served_dir if prove_files else None,
         tokenizer_dir=tokenizer_dir if prove_files else None,
         prove_files=prove_files,
-        require_runtime=require_runtime,
     )
     summary["expected"] = {
         "path": str((Path.cwd() / expected_ref["path"]).resolve()),

@@ -266,6 +266,5 @@ def test_corrupt_zstd_is_not_silently_passed_when_supported(tmp_path, scan):
 def test_portable_core_matches_cross_repo_pin():
     expected = (SCANNER.with_suffix('.sha256')).read_text().split()[0]
     assert hashlib.sha256(SCANNER.read_bytes()).hexdigest() == expected, (
-        'Change the shared scanner core only in step across PrismaQuant, TL3, '
-        'PrismaBuild and Tessera; vendor byte-identical files and update each pin.'
+        'Update the shared scanner core and its pin in each project that uses it.'
     )

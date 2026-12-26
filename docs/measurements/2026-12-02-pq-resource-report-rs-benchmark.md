@@ -126,7 +126,7 @@ source of `206f05f9`, before the fixes, they fail (4 cleanup cases and the race 
 `/mnt/shared/flux-jobs/pq5648-red5-WhXwI1`, job `f64CGfMxzEs`), so they test the faults.
 
 The 23 suites are `tests/test_full_engine_resource_report*.py`, `test_runtime_*`,
-`test_transient_charge_boundary.py`, `test_tolerant_tessera_readers.py`,
+`test_transient_charge_boundary.py`, `test_tolerant_record_readers.py`,
 `test_native_receipt_table*.py`, `test_measured_runtime_prices.py` and the others that
 name the consumer or `runtime_provenance`. One test
 (`test_all_six_readers_admit_fields_through_the_one_helper`) spies on the Python reader,

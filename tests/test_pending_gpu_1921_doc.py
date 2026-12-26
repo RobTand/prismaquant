@@ -17,7 +17,7 @@ ROW_TITLES = (
     "current selected MTP whole-artifact/cache/wire/byte qualification",
     "MTP served-load/speculative correctness",
     "matched MTP BF16/EXL3 acceptance and speed/quality A/B",
-    "exact-pin admitted per-shape Tessera rung quality/cost/byte/runtime panel",
+    "exact-pin admitted per-shape PQX rung quality/cost/byte/runtime panel",
     "selected original-wire cache/export/full-artifact witnesses",
     "plugin recognition/TP/mixed-rung output and BF16/EXL3 serving A/B",
 )

@@ -5,19 +5,6 @@
     "path": "/mnt/shared/prismabuild-fleet/pb-queue/done/d33e5d2b8969084fc8f34fb66a715ae38ecf3363c7c2d645d09036dc78531754.json",
     "sha256": "dc1aad0e5fcfee1a7ddd318f13c6ebc4c1cdc104a2d4e7020353d3a6c23b53d7"
   },
-  "source_snapshot": {
-    "commit": "be8d0396d96a681edc91423af6aa3d132e9b7087",
-    "input": {
-      "bytes": 26638497,
-      "id": "pbrun.checkout-snapshot",
-      "sha256": "749992d5d05176f3029bd39df79279654e0abfd5de115694f32e01d28a166228"
-    },
-    "parent": "7f4d6fe2d229fe84db3be09b45d83de223a900ac",
-    "refs": {},
-    "schema": "prismaquant.prismabuild.pbrun_checkout_snapshot.v2",
-    "subdirectory": "."
-  },
-  "source_diff": "A\t.pbrun-closure.0e59a94a5e18f879.json\nM\tprismaquant/glm_source_derivative.py\nM\ttools/tessera_campaign_container.py\n",
   "build_source_checks": {
     "tools/build_glm_derivative_image.py": "ea0baa40383c88ff65a84c2a4210d0d2421f9f5eef5b3210be415ebccba839c6",
     "prismaquant/glm_source_derivative.py": "d46db7f1f5281d90f90e36e0eadf1e71903f8d109c10455565b06c2fa183c655"
@@ -113,7 +100,74 @@
     "start_unix": 1788882971.1400602,
     "wall_seconds": 97.75457978248596
   },
-  "receipt": {
+  "claims": [
+    {
+      "schema": "prismaquant.prismabuild.pbmcp.v1",
+      "tool": "pb_verify_claim",
+      "generated_unix": 1788883829.149837,
+      "deadline_s": 5.0,
+      "complete": true,
+      "timed_out": [],
+      "unavailable": [],
+      "abandoned_readers": [],
+      "generation": "437ad81b1129-1788868060-209c40b934b6",
+      "generation_stale": false,
+      "started_from_generation": true,
+      "sha256": "5f1fffa520c360e25130a384a7ab14be8316b86d475d9c6b36ca539c971c74ab",
+      "cas_root": "/mnt/shared/prismabuild-fleet/cas",
+      "claim_path": "/mnt/shared/prismabuild-fleet/cas/local-results/v1/5f/5f1fffa520c360e25130a384a7ab14be8316b86d475d9c6b36ca539c971c74ab.json",
+      "claim": {
+        "action_key": "d33e5d2b8969084fc8f34fb66a715ae38ecf3363c7c2d645d09036dc78531754",
+        "action_manifest_sha256": "3405eebe37c933291993429b0171f4e34da9c1603c7cc8c813b5fca48b53e619",
+        "checkout_root": "/home/rob/tmp/prismabuild-checkouts/d33e5d2b8969.x96tvvx4/checkout",
+        "claim_sha256": "5f1fffa520c360e25130a384a7ab14be8316b86d475d9c6b36ca539c971c74ab",
+        "result_path": "pbrun_result.0e59a94a5e18f879.txt",
+        "schema": "prismaquant.prismabuild.local_result_claim.v1",
+        "working_directory": "."
+      },
+      "checks": {
+        "claim_present": true,
+        "claim_addressed_correctly": true,
+        "claim_digest_matches_body": true,
+        "receipt_present": true,
+        "receipt_self_consistent": true,
+        "receipt_binds_the_claims_manifest": true,
+        "payload_present": true,
+        "payload_bytes_match": true,
+        "payload_sha256_match": true
+      },
+      "not_checked": [
+        "worker attestation (needs the full action manifest; core.PrismaBuildCAS.lookup is the verifier)"
+      ],
+      "receipt_path": "/mnt/shared/prismabuild-fleet/cas/actions/v3/d3/d33e5d2b8969084fc8f34fb66a715ae38ecf3363c7c2d645d09036dc78531754.json",
+      "payload_path": "/mnt/shared/prismabuild-fleet/cas/blobs/29/29c49d89080889cf2c8189958dd43098b76a220fbd92c63b8b95769d98f6dbb5",
+      "payload": {
+        "present": true,
+        "bytes": 22612,
+        "sha256": "29c49d89080889cf2c8189958dd43098b76a220fbd92c63b8b95769d98f6dbb5"
+      },
+      "checks_passed": true,
+      "attestation_verified": null
+    }
+  ],
+  "output": {
+    "path": "/mnt/shared/prismabuild-fleet/cas/blobs/29/29c49d89080889cf2c8189958dd43098b76a220fbd92c63b8b95769d98f6dbb5",
+    "sha256": "29c49d89080889cf2c8189958dd43098b76a220fbd92c63b8b95769d98f6dbb5",
+    "bytes": 22612
+  },
+  "original_source_snapshot": {
+    "commit": "be8d0396d96a681edc91423af6aa3d132e9b7087",
+    "input": {
+      "bytes": 26638497,
+      "id": "pbrun.checkout-snapshot",
+      "sha256": "749992d5d05176f3029bd39df79279654e0abfd5de115694f32e01d28a166228"
+    },
+    "parent": "7f4d6fe2d229fe84db3be09b45d83de223a900ac",
+    "refs": {},
+    "schema": "prismaquant.prismabuild.pbrun_checkout_snapshot.v2",
+    "subdirectory": "."
+  },
+  "original_receipt": {
     "action_key": "d33e5d2b8969084fc8f34fb66a715ae38ecf3363c7c2d645d09036dc78531754",
     "action_manifest_sha256": "3405eebe37c933291993429b0171f4e34da9c1603c7cc8c813b5fca48b53e619",
     "producer": {
@@ -180,59 +234,34 @@
     },
     "schema": "prismaquant.prismabuild.cas_receipt.v3"
   },
-  "claims": [
-    {
-      "schema": "prismaquant.prismabuild.pbmcp.v1",
-      "tool": "pb_verify_claim",
-      "generated_unix": 1788883829.149837,
-      "deadline_s": 5.0,
-      "complete": true,
-      "timed_out": [],
-      "unavailable": [],
-      "abandoned_readers": [],
-      "generation": "437ad81b1129-1788868060-209c40b934b6",
-      "generation_stale": false,
-      "started_from_generation": true,
-      "sha256": "5f1fffa520c360e25130a384a7ab14be8316b86d475d9c6b36ca539c971c74ab",
-      "cas_root": "/mnt/shared/prismabuild-fleet/cas",
-      "claim_path": "/mnt/shared/prismabuild-fleet/cas/local-results/v1/5f/5f1fffa520c360e25130a384a7ab14be8316b86d475d9c6b36ca539c971c74ab.json",
-      "claim": {
-        "action_key": "d33e5d2b8969084fc8f34fb66a715ae38ecf3363c7c2d645d09036dc78531754",
-        "action_manifest_sha256": "3405eebe37c933291993429b0171f4e34da9c1603c7cc8c813b5fca48b53e619",
-        "checkout_root": "/home/rob/tmp/prismabuild-checkouts/d33e5d2b8969.x96tvvx4/checkout",
-        "claim_sha256": "5f1fffa520c360e25130a384a7ab14be8316b86d475d9c6b36ca539c971c74ab",
-        "result_path": "pbrun_result.0e59a94a5e18f879.txt",
-        "schema": "prismaquant.prismabuild.local_result_claim.v1",
-        "working_directory": "."
-      },
-      "checks": {
-        "claim_present": true,
-        "claim_addressed_correctly": true,
-        "claim_digest_matches_body": true,
-        "receipt_present": true,
-        "receipt_self_consistent": true,
-        "receipt_binds_the_claims_manifest": true,
-        "payload_present": true,
-        "payload_bytes_match": true,
-        "payload_sha256_match": true
-      },
-      "not_checked": [
-        "worker attestation (needs the full action manifest; core.PrismaBuildCAS.lookup is the verifier)"
-      ],
-      "receipt_path": "/mnt/shared/prismabuild-fleet/cas/actions/v3/d3/d33e5d2b8969084fc8f34fb66a715ae38ecf3363c7c2d645d09036dc78531754.json",
-      "payload_path": "/mnt/shared/prismabuild-fleet/cas/blobs/29/29c49d89080889cf2c8189958dd43098b76a220fbd92c63b8b95769d98f6dbb5",
-      "payload": {
-        "present": true,
-        "bytes": 22612,
-        "sha256": "29c49d89080889cf2c8189958dd43098b76a220fbd92c63b8b95769d98f6dbb5"
-      },
-      "checks_passed": true,
-      "attestation_verified": null
+  "fixture_note": "The original action and receipt above refer to the original output. The local log uses a relative archive path. The synthetic receipt below tests byte and source checks only.",
+  "source_snapshot": {
+    "input": {
+      "id": "fixture.source",
+      "sha256": "ccfc7117a6e9d35be1308480622cba1e319699d03b33befae72295919efa31db",
+      "bytes": 330
     }
-  ],
-  "output": {
-    "path": "/mnt/shared/prismabuild-fleet/cas/blobs/29/29c49d89080889cf2c8189958dd43098b76a220fbd92c63b8b95769d98f6dbb5",
-    "sha256": "29c49d89080889cf2c8189958dd43098b76a220fbd92c63b8b95769d98f6dbb5",
-    "bytes": 22612
+  },
+  "receipt": {
+    "schema": "prismaquant.prismabuild.cas_receipt.v3",
+    "action_key": "dfbbbf4d6e7e01cd14944396da0493de1ed4e9e8f830c6e0329d67a86ee52798",
+    "action_manifest_sha256": "e7faeec5a168a3ad8b5c3db75b11978c5c33ee4bc4559c490478d8f9aef0f07b",
+    "producer": {
+      "action_key": "dfbbbf4d6e7e01cd14944396da0493de1ed4e9e8f830c6e0329d67a86ee52798",
+      "inputs": [
+        {
+          "id": "fixture.source",
+          "sha256": "ccfc7117a6e9d35be1308480622cba1e319699d03b33befae72295919efa31db",
+          "bytes": 330
+        }
+      ],
+      "schema": "prismaquant.prismabuild.worker_attestation.v2",
+      "attestation_sha256": "50fb10b7dd3d285fe6cd2dc1306dac621438a74c6bba2d57b01846c037bc390b"
+    },
+    "result": {
+      "bytes": 22484,
+      "sha256": "e34f40a30abc8f433965f36ff47c622f90cf2960538a8cb940770406258aea2e"
+    },
+    "receipt_sha256": "43ca4c6b9822a065fd1055f1f1eeb7f9150c0918d95d8de9fd44fafb513ee68d"
   }
 }

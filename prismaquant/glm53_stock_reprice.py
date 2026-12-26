@@ -116,8 +116,7 @@ ANCHOR_MEASUREMENT_CONTRACT = (
     "re-derive. Computing one KL-adjoint backward per unit would multiply "
     "probe cost by the unit count. The batched harvest therefore stays "
     "batched, and the campaign consumes its finished scalars through "
-    "anchors_from_measured_scalars -- exactly the interface cb_anchored_cost "
-    "uses (anchors_from_streamed_payload). A measured row must carry "
+    "anchors_from_measured_scalars. A measured row must carry "
     "dw_source='production_render' and production_anchor_measured=True."
 )
 

@@ -146,7 +146,7 @@ unsupported cells. Speed/residency/cost conclusions require before/after in-proc
 profiles, aligned both-box Netdata and GB10 work-per-joule/power-envelope evidence.
 No improvement or parent acceptance is asserted here.
 
-## 4. exact-pin admitted per-shape Tessera rung quality/cost/byte/runtime panel
+## 4. exact-pin admitted per-shape PQX rung quality/cost/byte/runtime panel
 
 ### Inputs
 
@@ -158,7 +158,7 @@ matrix; distinguish measured, refused and still-pending cells.
 ### Identities
 
 Bind calibration/source/processor/configuration and selected recipe digests to each
-unit, shape, rung and original-wire digest. Record the exact Tessera commit and
+unit, shape, rung and original-wire digest. Record the exact PQX runtime commit and
 SHA-256 of its packaged runtime contract, producer/runtime images, hardware and
 per-cell scope. The actual pin, contract hash and panel receipt identities remain
 pending, not inferred from a release label or a historical panel.
@@ -213,7 +213,7 @@ BF16/EXL3 serving A/B requests and quality/performance observations.
 ### Identities
 
 Bind calibration/source/processor/configuration, selected recipe, shape/rung roster,
-original-wire and artifact digests to the plugin/runtime image, exact Tessera commit
+original-wire and artifact digests to the plugin/runtime image, exact PQX runtime commit
 and packaged-contract SHA-256, hardware/TP topology and request/observation manifests.
 Record BF16/EXL3 control identities and comparison settings independently. All
 actual pins, tolerances, telemetry and serving receipt identities remain pending.

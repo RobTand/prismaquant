@@ -1,4 +1,4 @@
-"""A mixed PQX menu (URTQ1, BF16, FP8_E4M3, FP8_E4M3_BLOCK) plans, renders and scores with Tessera blocked (R1 P1-02)."""
+"""A mixed PQX menu (URTQ1, BF16, FP8_E4M3, FP8_E4M3_BLOCK) plans, renders and scores without the external runtime (R1 P1-02)."""
 import subprocess
 import sys
 from pathlib import Path
@@ -7,10 +7,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = r"""
 import sys
-sys.modules["tessera"] = None  # any Tessera import fails
+sys.modules["pqx"] = None
 import torch
+torch.manual_seed(3)
 from dataclasses import asdict
-from prismaquant import urtq_spec, pact_campaign_hessian, pact_campaign_probe  # noqa: F401  import without Tessera
+from prismaquant import urtq_spec, pact_campaign_hessian, pact_campaign_probe  # noqa: F401
 from prismaquant.pqx_cache import PqxCache
 from prismaquant.pqx_pool import CacheKey
 from prismaquant.pact_campaign_plan import _pqx_format_entry, format_entry
@@ -19,7 +20,7 @@ from prismaquant.pact_campaign_wire import render_groups, scored_wires
 
 menu = ["URTQ1_KA4_M0000", "BF16", "FP8_E4M3", "FP8_E4M3_BLOCK"]
 assert [_pqx_format_entry(f)["q256"] for f in menu] == [1024, 4096, 2048, 2048]  # The PQX plan's entries.
-for native in menu[1:]:  # Outside the PQX plan a native name is no trellis or Tessera format.
+for native in menu[1:]:  # Only the PQX plan accepts native leaf names.
     try:
         format_entry(native)
     except ValueError:
@@ -48,15 +49,15 @@ scores, seen = measure_b2(torch.zeros(1, 4, dtype=torch.long), {}, renders, menu
 assert set(scores) == {("p", f) for f in menu} and scores["p", "BF16"] == 0.0 and scores["p", "FP8_E4M3_BLOCK"] > 0
 absent = {}  # An absent expert: trellis headers are verified, native leaves have no producer role.
 for group in render_groups(catalog, menu, "p", root):
-    for name, row in pact_campaign_probe._unrouted_cells({"p": weight}, [f for f, _ in group], root, catalog, {}).items():
+    for name, row in pact_campaign_probe._unrouted_cells({"p": weight}, [f for f, _ in group], root, catalog).items():
         absent.setdefault(name, {}).update(row)
 assert absent["p"].keys() == set(menu) and absent["p"]["FP8_E4M3_BLOCK"] == {"shape": [32, 64], "render": "stock_quantizer"}
-assert not any(name == "tessera" or name.startswith("tessera.") for name, mod in sys.modules.items() if mod)
+assert not any(name == "pqx" or name.startswith("pqx.") for name, mod in sys.modules.items() if mod)
 print("OK")
 """
 
 
-def test_mixed_pqx_menu_runs_with_tessera_blocked(tmp_path):
+def test_mixed_pqx_menu_runs_with_pqx_blocked(tmp_path):
     result = subprocess.run([sys.executable, "-c", SCRIPT, str(tmp_path)], cwd=ROOT, capture_output=True, text=True)
     assert result.returncode == 0 and result.stdout.strip() == "OK", result.stderr[-2000:]
 

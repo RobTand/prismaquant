@@ -41,7 +41,6 @@ legacy pickle deserialization. Process admission remains necessary.
 No format arithmetic, calibration rows, source identities, cost-row schema,
 residency policy, or public measurement arguments change. The alias-aware
 architecture freeze detects imported/assigned constructors without growing
-its shrink-only allowlist. This legacy batched-cost path is not G2's fresh
-Tessera pricing path; this migration establishes no G2 or production GPU
+its shrink-only allowlist. These tests do not establish a production GPU
 speedup. CPU regressions compare prefetch-on/off rows exactly and replay the
 existing producer's verified-activation contract.

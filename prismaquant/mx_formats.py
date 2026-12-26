@@ -174,11 +174,7 @@ def mxfp8_ue8m0_shared_exponent(amax: torch.Tensor) -> torch.Tensor:
     lands on an integer and ``ceil`` returns it unchanged, giving an exponent
     one too small and an element that saturates at 448 — the very thing the
     rule exists to prevent. Measured over 6e6 sampled maxima: 15 saturations
-    for the log2 form, 0 for this one. The Gridbook consumer's reference
-    quantizer (gridbook/mxfp8.py ``quantize_mxfp8``) currently uses the log2
-    form on its ACTIVATION path, so until that is reconciled the served A side
-    can saturate on a group this emulation would not. Producer-side weights
-    are unaffected: they are encoded here.
+    for the log2 form, 0 for this one. The retired activation quantizer used the log2 form.
 
     An all-zero group has no constraint; it is pinned to the bottom of the
     range (byte 0), which is also what compressed-tensors emits, so the two

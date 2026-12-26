@@ -11,49 +11,34 @@ Three properties, in the order they matter.
     missing or retired interpreter stamps and continues by default; explicit
     certified mode refuses. Malformed inventory, unknown tags, mixed instruction
     sets and incompatible container device runtimes still refuse in either mode.
-*   **A weights-only class cannot be handed Hessian-aware work.** That is the
-    gfx1201/sm121 wire divergence (RobTand/tessera#472) expressed as a gate
-    rather than a comment.
+*   A weights-only class must refuse Hessian-aware work. The wire differs between gfx1201 and sm121.
 """
 from __future__ import annotations
 
 from container_admission import ADMISSION, CIDFILE, with_admission
 import json
-from pathlib import Path
-import sys
 
 import pytest
 
-from prismaquant import tessera_campaign_rows as campaign_rows
-
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-if str(ROOT / "tools") not in sys.path:
-    sys.path.insert(0, str(ROOT / "tools"))
-
-import tessera_campaign_container as container_tool  # noqa: E402
-from prismaquant import tessera_campaign_rows as rows
-from prismaquant.tessera_campaign_cli import campaign_argument_parser
+from prismaquant import campaign_rows, pact_campaign_container as container_tool
+from prismaquant.calibration_cli import capture_argument_parser
 
 
 ROCM_PYTHON = "/home/rob/ml-venvs/torch-rocm7/bin/python"
 GB10_PYTHON = "/home/rob/gb10-venvs/example/bin/python"
-SDK3_PYTHON = "/home/rob/venvs/pq-pb95a59051-tessera-b40c93cb/bin/python"
-SDK4_PYTHON = "/home/rob/venvs/pq-pbdc4803-tessera-b40c93cb/bin/python"
+SDK3_PYTHON = "/fixture/retired/bin/python"
+SDK4_PYTHON = "/fixture/active/bin/python"
 SDK4_TRAIN_PYTHON = "/home/rob/venvs/pq-task-suite-layer-20261008/bin/python"
 SDK5_PYTHON = "/home/rob/venvs/pq-task-suite-layer-sdk5-20261009/bin/python"
 
 
 def fleet() -> dict:
-    """The tracked attestation table, plus one attested GB10 host interpreter.
-
-    The tracked table attests the fleet's canonical SDK4 interpreter on
-    ``gb10``; this fixture needs the spec's own example path instead, so a test
-    that wants a non-containerised default class injects the entry it needs
-    rather than borrowing the tracked one.
-    """
-    table = json.loads(json.dumps(campaign_rows.load_fleet_interpreters()))
+    """Add test interpreters without changing the tracked placement records."""
+    table = campaign_rows.load_fleet_interpreters()
+    for tag in ("dl380g10", "gb10", "sparky", "sparklina"):
+        shape = table["tags"][tag]
+        shape["interpreters"][SDK4_PYTHON] = {"attested_by": "1" * 64}
+        shape["retired_interpreters"] = {SDK3_PYTHON: {"attested_by": "2" * 64}}
     table["tags"]["gb10"]["interpreters"][GB10_PYTHON] = {
         "attested_by": "0" * 64, "observed": "fixture"}
     return table
@@ -62,7 +47,7 @@ def fleet() -> dict:
 def base_spec(**extra) -> dict:
     spec = {
         "model": "/models/example",
-        "campaign_argv": ["--families", "tessera16"],
+        "campaign_argv": ["--max-act-rows", "512"],
         "cwd": "/home/rob/example",
         "python": GB10_PYTHON,
         "env": {"OMP_NUM_THREADS": "1"},
@@ -83,7 +68,7 @@ def build(spec, **kwargs) -> dict:
 def test_default_class_row_is_unchanged_for_a_spec_with_no_classes():
     row = build(base_spec())
     assert row == {
-        "argv": [GB10_PYTHON, "-u", "-m", "prismaquant.tessera_campaign",
+        "argv": [GB10_PYTHON, "-u", "-m", "prismaquant.calibration_capture",
                  "--model", "/models/example"],
         "cwd": "/home/rob/example",
         "demand": {"gpu": 1, "cpu": 4, "mem_gb": 34},
@@ -111,7 +96,7 @@ def test_a_container_spec_builds_the_same_argv_as_before():
         "mounts": [{"source": "/mnt/shared", "target": "/mnt/shared"}]})
     row = build(spec)
     assert row["argv"][:4] == ["python3", "-m",
-                               "tools.tessera_campaign_container", "--spec"]
+                               "prismaquant.pact_campaign_container", "--spec"]
     embedded = json.loads(row["argv"][4])
     assert embedded == {"container": spec["container"],
                         "env": {"OMP_NUM_THREADS": "1"}}
@@ -124,13 +109,13 @@ def test_a_container_spec_builds_the_same_argv_as_before():
 def test_a_class_overrides_placement_and_merges_its_environment():
     spec = base_spec(classes={
         "rocm-encode": {"python": ROCM_PYTHON, "tags": ["gfx1201"], "cpus": 4,
-                        "env": {"TESSERA_EXAMPLE": "1"},
+                        "env": {"PRISMAQUANT_EXAMPLE": "1"},
                         "wire_shared": False, "weights_only": True}})
     row = build(spec, module="prismaquant.example_encode",
                 row_class_name="rocm-encode")
     assert row["argv"][0] == ROCM_PYTHON
     assert row["tags"] == ["gfx1201"]
-    assert row["env"] == {"OMP_NUM_THREADS": "1", "TESSERA_EXAMPLE": "1"}
+    assert row["env"] == {"OMP_NUM_THREADS": "1", "PRISMAQUANT_EXAMPLE": "1"}
     assert row["demand"] == {"gpu": 1, "cpu": 4, "mem_gb": 34}
 
 
@@ -286,7 +271,7 @@ def test_a_weights_only_class_may_not_run_the_campaign_module():
     try:
         build(rocm_spec(), row_class_name="rocm-encode")
     except campaign_rows.RowClassRefused as error:
-        assert "prismaquant.tessera_campaign" in str(error)
+        assert "prismaquant.calibration_capture" in str(error)
     else:
         raise AssertionError("a weights-only class ran the campaign module")
 
@@ -384,8 +369,8 @@ def test_retired_interpreters_refuse_in_certified_mode(tag, class_name, monkeypa
     spec = base_spec(python=SDK4_PYTHON, tags=[tag], classes={
         class_name: {"python": SDK3_PYTHON}})
     with pytest.raises(campaign_rows.RowClassRefused):
-        campaign_rows.validate_row_classes(spec)
-    shape = campaign_rows.load_fleet_interpreters()["tags"][tag]
+        campaign_rows.validate_row_classes(spec, fleet=fleet())
+    shape = fleet()["tags"][tag]
     assert SDK3_PYTHON not in shape["interpreters"]
 
 
@@ -396,11 +381,11 @@ def test_retired_interpreters_continue_in_default_dev_mode(
     monkeypatch.delenv("PRISMAQUANT_DEV_MODE", raising=False)
     spec = base_spec(python=SDK4_PYTHON, tags=[tag], classes={
         class_name: {"python": SDK3_PYTHON}})
-    records = campaign_rows.validate_row_classes(spec)
+    records = campaign_rows.validate_row_classes(spec, fleet=fleet())
     record = next(record for record in records if record["class"] == class_name)
     assert record["python"] == SDK3_PYTHON
     assert "[DEV-MODE]" in capsys.readouterr().out
-    assert SDK3_PYTHON not in campaign_rows.load_fleet_interpreters()["tags"][tag][
+    assert SDK3_PYTHON not in fleet()["tags"][tag][
         "interpreters"]
 
 
@@ -408,16 +393,17 @@ def test_unattested_interpreter_continues_in_default_dev_mode(monkeypatch, capsy
     monkeypatch.delenv("PRISMAQUANT_DEV_MODE", raising=False)
     python = "/home/rob/no/such/python"
     spec = base_spec(python=SDK4_PYTHON, classes={"probe": {"python": python}})
-    records = campaign_rows.validate_row_classes(spec)
+    records = campaign_rows.validate_row_classes(spec, fleet=fleet())
     assert records[0]["python"] == python
     assert "[DEV-MODE]" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("tag", ["dl380g10", "gb10", "sparky", "sparklina"])
-def test_active_sdk4_interpreters_validate_explicit_classes(tag):
+def test_active_sdk4_interpreters_validate_explicit_classes(tag, monkeypatch):
+    monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "0")
     spec = base_spec(python=SDK4_PYTHON, tags=[tag], classes={"default": {}})
-    records = campaign_rows.validate_row_classes(spec)
-    assert records == [{"class": "default", "isa": campaign_rows.load_fleet_interpreters()[
+    records = campaign_rows.validate_row_classes(spec, fleet=fleet())
+    assert records == [{"class": "default", "isa": fleet()[
         "tags"][tag]["isa"], "tags": [tag], "python": SDK4_PYTHON, "cpus": 4,
         "containerized": False, "wire_shared": True, "weights_only": False}]
 
@@ -486,13 +472,13 @@ def test_container_spec_refuses_a_string_readonly():
 # Admission charges the activation row cap the campaign will actually execute.
 
 def test_resident_demand_tracks_effective_cli_cap_and_execution_default(monkeypatch):
-    monkeypatch.setattr(rows, '_model_bytes', lambda model: 1024)
+    monkeypatch.setattr(campaign_rows, '_model_bytes', lambda model: 1024)
     census = {'unit_shapes': {'one': [3, 4], 'two': [5, 8]}}
     spec = {'model': '/source', 'campaign_argv': [], 'headroom_gb': 0}
-    execution_default = campaign_argument_parser().get_default('max_act_rows')
-    before = rows.row_memory_demand(spec, ['one', 'two'], census)
+    execution_default = capture_argument_parser().get_default('max_act_rows')
+    before = campaign_rows.row_memory_demand(spec, ['one', 'two'], census)
     assert before['plan_bytes'] == 1024 + 4 * (4**2 + 8**2) + 4 * 12 * execution_default
-    after = rows.row_memory_demand({**spec, 'campaign_argv': [
+    after = campaign_rows.row_memory_demand({**spec, 'campaign_argv': [
         '--max-act-rows=1536', '--max-act-rows', '2048']}, ['one', 'two'], census)
     assert after['demand_bytes'] - before['demand_bytes'] == 4 * 12 * (2048 - execution_default)
 
@@ -500,11 +486,11 @@ def test_resident_demand_tracks_effective_cli_cap_and_execution_default(monkeypa
 @pytest.mark.parametrize('argv', [[], ['--max-act-rows', '1024']])
 def test_shadow_activation_cap_cannot_change_admission_without_changing_execution(
         monkeypatch, streaming, argv):
-    monkeypatch.setattr(rows, '_model_bytes', lambda model: 0)
+    monkeypatch.setattr(campaign_rows, '_model_bytes', lambda model: 0)
     spec = {'model': '/source', 'campaign_argv': (['--streaming'] if streaming else []) + argv,
             'max_act_rows': 2}
-    with pytest.raises(rows.RowClassRefused, match='max_act_rows differs from execution'):
-        rows.row_memory_demand(spec, ['one'], {'unit_shapes': {'one': [3, 4]}})
+    with pytest.raises(campaign_rows.RowClassRefused, match='max_act_rows differs from execution'):
+        campaign_rows.row_memory_demand(spec, ['one'], {'unit_shapes': {'one': [3, 4]}})
 
 def test_streamed_plan_uses_the_same_default_and_accepts_a_matching_shadow(monkeypatch):
     from prismaquant import autoscale
@@ -513,8 +499,8 @@ def test_streamed_plan_uses_the_same_default_and_accepts_a_matching_shadow(monke
                         lambda model, **options: seen.append(options) or {'memory_bytes': 0})
     census = {'unit_shapes': {'one': [3, 4]}, 'counts': {'one': 10000}}
     spec = {'model': '/source', 'campaign_argv': ['--streaming']}
-    rows.streamed_resource_plan(spec, census, ['one'])
-    rows.streamed_resource_plan({**spec, 'campaign_argv': ['--streaming', '--max-act-rows=2048'],
+    campaign_rows.streamed_resource_plan(spec, census, ['one'])
+    campaign_rows.streamed_resource_plan({**spec, 'campaign_argv': ['--streaming', '--max-act-rows=2048'],
                                  'max_act_rows': 2048}, census, ['one'])
     assert [item['max_act_rows'] for item in seen] == [
-        campaign_argument_parser().get_default('max_act_rows'), 2048]
+        capture_argument_parser().get_default('max_act_rows'), 2048]

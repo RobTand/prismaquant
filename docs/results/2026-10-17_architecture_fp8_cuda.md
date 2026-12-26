@@ -17,7 +17,7 @@ the assigned CPU affinity and bounded native threads to one.
 The container was
 `eugr/spark-vllm@sha256:0afec8d4f79f44685a1ddf758659d33aef3b0f3ec9068e5a7cd1108d30e5581c`,
 with PyTorch 2.13.0+cu130, CUDA 13.0 and Python 3.12.3. It used the existing
-Tessera API wheel for commit `aaa417003f0ee690e8ace138acd18df7f9531369`,
+producer API wheel for commit `aaa417003f0ee690e8ace138acd18df7f9531369`,
 whose wheel SHA-256 is
 `5823979dbba0404b5e926dccacab9a2acd4ab15f32ace7db79022f541c32fae5`.
 The packaged contract SHA-256 remained

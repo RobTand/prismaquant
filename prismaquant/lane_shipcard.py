@@ -1,37 +1,8 @@
 """Open a ship record for ANY export lane, with the slots that lane declares.
 
-**The gap this closes.**  ``shipcard.py``'s contract is that the build lane
-OPENS a record and the serve lane CLOSES it, and ``tools/publish_artifact.py``
-refuses an artifact whose slots are not closed.  Until 2026-09-03 the only
-thing in the tree that opened one was ``export_native_compressed.py`` --- the
-*native lane's* exporter.  The GGUF arm exits before the driver's shipcard
-block and writes no card; the Tessera arm calls Tessera's own exporter, which
-has no concept of a PrismaQuant shipcard, and then exits at
-``run-pipeline.sh:2432`` --- 130 lines above the block that would have printed
-one.
-
-So on two of the three sanctioned lanes the chain
-
-    gate declared in ``lane_specs/<lane>.json``
-      -> slot opened by the build lane
-      -> filled by the serve lane
-      -> refused on by ``publish_artifact``
-
-was broken at its second link, and every gate those lanes declare was enforced
-by nothing.  ``publish_artifact`` still refused such an artifact --- but for
-*absence of a card*, which an operator closes by writing one by hand with the
-base slots, and a hand-written base card never carries the lane's own gates.
-A refusal you can dissolve by writing an emptier file is not the refusal the
-declaration described (RobTand/prismaquant#119, principle 9: registry support
-alone is not enough).
-
-**What this module does not do.**  It does not RUN a gate.  Every Tessera gate
-needs a fresh vLLM container with the pinned plugin editable-installed, and
-the build lane must not be spawning those inside a pipeline run; building that
-runner is R16's open half and stays with #119.  What this does is make the
-declaration and the enforcement the same object, so a gate that is not run is
-an *unfilled slot on a real card* --- visible, refused on at publication, and
-countable --- rather than a sentence in a JSON file nothing reads.
+The build opens one slot for each declared gate. The serving process
+fills the slots. Publication refuses a card with missing evidence.
+This module opens the card and leaves gate execution to the lane.
 """
 from __future__ import annotations
 
@@ -87,7 +58,7 @@ def _lane_build(spec: LaneSpec, build: Mapping[str, Any] | None) -> dict[str, An
     # second obligation is derived from it: `shipcard._is_rate_axis_artifact`
     # ORs the card's build block with the artifact's own `config.json`, and
     # ORing is the whole design -- an obligation a single erasure removes is
-    # not an obligation (#121). Without the stamp the Tessera lane's
+    # not an obligation (#121). Without the stamp a rate lane's
     # `uniform_control` slot would rest on `config.json` alone, so a card
     # opened beside a checkpoint whose config went missing would owe the
     # control nothing. A caller that already declared the key keeps it.
@@ -228,10 +199,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="JSON file of build-lane facts to stamp")
     p_open.add_argument("--shipcard", default=None,
                         help="write here instead of <artifact>/shipcard.json")
-    p_open.add_argument("--build-sha256", help="SHA-256 of the Tessera build anchor")
-    existing = p_open.add_mutually_exclusive_group()
-    existing.add_argument("--overwrite", action="store_true")
-    existing.add_argument("--keep-existing", action="store_true")
+    p_open.add_argument("--overwrite", action="store_true")
 
     p_preflight = sub.add_parser(
         "preflight", help="report all shipcard refusals as JSON without writes")
@@ -273,16 +241,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         build: dict[str, Any] | None = None
-        check_completed = None
-        if args.cmd == "open" and args.build_sha256 is not None:
-            if not args.build_json or canonical_export_lane(args.lane) != "tessera":
-                p.error("--build-sha256 requires --lane tessera and --build-json")
-            from .tessera_export_lane import read_completion_build
-
-            build, check_completed = read_completion_build(args.build_json, args.build_sha256)
-        elif args.cmd == "open" and args.keep_existing:
-            p.error("--keep-existing requires --build-sha256")
-        elif args.build_json:
+        if args.build_json:
             build = json.loads(Path(args.build_json).read_text(
                 encoding="utf-8"))
             if not isinstance(build, dict):
@@ -295,8 +254,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1 if report["problems"] else 0
         path = open_lane_shipcard(
             args.artifact, args.lane, build=build,
-            shipcard_path=args.shipcard, overwrite=args.overwrite,
-            keep_existing=args.keep_existing, check_completed=check_completed)
+            shipcard_path=args.shipcard, overwrite=args.overwrite)
     except (RuntimeError, ValueError, OSError) as exc:
         print(f"[lane-shipcard] ERROR: {exc}", file=sys.stderr)
         return 2

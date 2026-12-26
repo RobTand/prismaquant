@@ -1,16 +1,12 @@
 """PQ #1384: tensor digest sites keep their bytes under one owner.
 
-Each site below hashed a tensor's raw host bytes with its own copy of one
-recipe. Each now binds or calls ``prismaquant.tensor_digests``. The outcomes
-of the pre-move code on every input here (the returned digest or identity,
-key order included, or the exception type, ``str()`` and chained cause) are
-frozen in ``fixtures/tensor_digests_1384_portable.json`` (``tests/golden_table.py``),
-and each call exercises its active consumer. The archived sample-parallel
-site replays its frozen outcomes through the tensor-digest owner. The CPU rows were recorded
-from main at 2cd57b53dc4 through PB action 733e778ebc78; the 94 CUDA rows
-were then checked against the pre-change functions on a GB10 in action
-e2b14fa8a90c. Every CUDA outcome matched its corresponding CPU row. The
-original seeded-RNG fixture remains as historical evidence from the first run.
+``fixtures/tensor_digests_1384_portable.json`` records digest values, key order
+and exact refusals for the consumers of ``prismaquant.tensor_digests``.
+PB action 733e778ebc78 recorded the original CPU rows at 2cd57b53dc4.
+All 94 CUDA rows matched on GB10 in action e2b14fa8a90c.
+Only the Hessian return values now use the ``prismaquant.hessian_capture.v1``
+header. The tensor bytes and the scalar refusal stay the same.
+The original seeded-RNG fixture remains historical evidence.
 
 Inputs cover every dtype the sites stamp (float32, bf16, fp16, fp8, int64,
 int32, uint8, bool), empty, zero-dimensional and non-contiguous tensors, a
@@ -120,7 +116,7 @@ def test_calibration_data_hash_keeps_its_value(device):
 
 
 # ---------------------------------------------------------------------------
-# Tessera's capture digest: a per-unit header, NUL, then bytes.
+# Hessian capture digest: a per-unit header, NUL, then bytes.
 # ---------------------------------------------------------------------------
 PROVENANCE = {"text_sha256": "a" * 64, "fit_ids_sha256": "b" * 64,
               "fit_tokens": 4096, "hessian_role": "fit"}
@@ -128,7 +124,7 @@ PROVENANCE = {"text_sha256": "a" * 64, "fit_ids_sha256": "b" * 64,
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_hessian_capture_digest_keeps_its_value(device):
-    fn = _site("prismaquant.tessera_export_lane.hessian_capture_sha256")
+    fn = _site("prismaquant.hessian_capture.hessian_capture_sha256")
     tensors = _tensors(device)
     GOLDEN.call(lambda: fn({"model.layers.0.mlp.up_proj": tensors[0]}, PROVENANCE))
     GOLDEN.call(lambda: fn({

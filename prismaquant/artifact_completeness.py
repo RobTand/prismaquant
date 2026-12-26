@@ -814,19 +814,8 @@ def check_artifact_completeness(
 #: Module components a config-group target may COLLAPSE away. A shared-MLP
 #: block lives under ``…mlp.shared_mlp.<leaf>`` / ``…mlp.shared_experts.<leaf>``
 #: on disk, but its target is written against the collapsed ``…mlp.<leaf>``.
-#: The consumer bridges the same gap at load (measured on the Gridbook lane,
-#: retired 2026-09-02 -- archive/gridbook_lane_2026-09-02/ -- whose loader
-#: spelled it ``_alias_collapsed_shared_prefixes``), so recognizing it here
-#: is matching the consumer, not inventing a rule.
+#: The historical loader used the same aliases at load time.
 _COLLAPSIBLE_COMPONENTS = ("shared_mlp", "shared_experts")
-
-
-# THE FIFTH NAMESPACE -- a DSpark CB sidecar's physical -> construction
-# bridge -- lived here, in two resolvers that read the archived
-# prismaquant.dspark_source_metadata.  It existed only for the Gridbook
-# lane's one CB sidecar artifact, and that lane retired 2026-09-02 (see
-# archive/gridbook_lane_2026-09-02/).  The four other namespaces below are
-# lane-independent and untouched.
 
 
 def _unit_variants(unit: str, profile=None) -> set[str]:
@@ -895,11 +884,6 @@ def _fused_member_units(unit: str, fused_leaves, profile=None) -> tuple[str, ...
     For routed units we therefore fall back to the profile's declarative
     packed-expert decomposition, which is the *same* mapping the exporter used
     to emit the halves (``deepseek_v4.json`` ``packed_experts.projection_splits``).
-    The consumer keeps its own copy for the identical reason — the Gridbook
-    lane (retired 2026-09-02, archive/gridbook_lane_2026-09-02/) carried a
-    ``_FUSED_FALLBACK`` table precisely because DeepseekV4 has no
-    ``packed_modules_mapping`` — so this teaches the checker the table the
-    serving stack already uses rather than inventing a rule.
 
     The EVERY-member requirement at the call site is untouched, and the
     consumer refuses a partially-declared stack the same way, so checker and

@@ -1,4 +1,4 @@
-"""Tune existing Tessera output-row scales on a frozen QAD student."""
+"""Tune row scales on a frozen QAD student."""
 from collections import defaultdict
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -13,9 +13,6 @@ from torch import Tensor, nn
 from torch.nn.utils import parametrize
 
 from .contract_checks import Contract
-from .digests import bytes_sha256hex, file_sha256hex
-from .io_engine import ordered_io_windows
-from .pact_checkpoint_files import tensor_parts
 
 CHECK = Contract(prefix="QAD refused: ")
 require = CHECK.require
@@ -24,40 +21,7 @@ DIAG_SV_MAX_FP16 = 65504.0
 
 
 def load_diag_sv_codec():
-    try:
-        from tessera.diag_sv_wire import read_wire_diag_sv, rewrite_wire_diag_sv
-    except ImportError as exc:
-        raise CHECK.exception("tune_diag_sv requires tessera.diag_sv_wire (RobTand/tessera#3193)") from exc
-    return read_wire_diag_sv, rewrite_wire_diag_sv
-
-
-def _has_channel_release(blob: bytes) -> bool:
-    from tessera.container import parse_head
-    from tessera.manifest import ScalePlaneKind
-    from tessera.planes import PlaneKind
-
-    manifest = parse_head(blob).manifest
-    plane = manifest.plane(PlaneKind.RELEASE)
-    return manifest.scale_plane.kind is ScalePlaneKind.CHANNEL and plane is not None and plane.element_count > 0
-
-
-def wire_members(root, modules, mapping, *, only=None):
-    """Match each frame member to its manifest role in producer order."""
-    from safetensors import safe_open
-    from tessera.fused_frame import parse_fused
-
-    for owner, module in modules.items():
-        groups = defaultdict(list)
-        for index, role in enumerate(module["roles"]):
-            groups[role.get("wire", owner + ".wire_bytes")].append((index, role))
-        for wire, roles in groups.items():
-            if only is not None and wire not in only:
-                continue
-            with safe_open(root / mapping[wire], framework="pt") as shard:
-                frame = parse_fused(shard.get_tensor(wire).numpy().tobytes())
-            for j, ((index, role), member) in enumerate(zip(roles, frame, strict=True)):
-                require((member.name, member.rows) == (role["role"], role["rows"]), f"role differs at {wire}")
-                yield owner, index, wire, j, role, member
+    raise CHECK.exception("the DIAG_SV checkpoint codec is retired")
 
 
 def source_position(role):
@@ -95,21 +59,6 @@ class DiagSvSlot:
     row_offset: int
     source_slice: dict | None
     old_sv: Tensor
-
-
-def collect_diag_sv_slots(root, modules, mapping, *, codec_fns=None) -> tuple[list[DiagSvSlot], int]:
-    read, _ = codec_fns or load_diag_sv_codec()
-    slots, skipped = [], 0
-    for owner, index, wire, j, role, member in wire_members(root, modules, mapping):
-        blob = member.blob
-        sv = None if blob.startswith(b"MCW1") or _has_channel_release(blob) else read(blob)
-        if sv is None:
-            skipped += 1
-            continue
-        require(sv.device.type == "cpu" and sv.dtype == torch.float16 and sv.shape == (member.rows,)
-                and torch.isfinite(sv).all() and (sv > 0).all(), f"invalid DIAG_SV at {wire}")
-        slots.append(DiagSvSlot(owner, index, wire, j, member.name, member.rows, *source_position(role), sv.clone()))
-    return slots, skipped
 
 
 class _RowScaleParam(nn.Module):
@@ -201,89 +150,3 @@ def write_tensor_span(span, data, key):
     with open(path, "r+b") as handle:
         handle.seek(start)
         require(handle.write(data) == end - start, f"short write for {key}")
-
-
-FILE_WORKERS = 4  # Each worker owns one file and holds one frame of it.
-
-
-def _rewrite_file(wires, failures, changes, modules, digests, tables, codec_fns):
-    """Rewrite the changed wires of one file in key order. Return ``[(key, digest, pins)]``.
-
-    ``failures`` holds the errors of all files by key. A worker stops at its own error and before each wire that follows an
-    error in key order, so the least failing key is always found and no later wire starts. The caller applies the pins to the
-    roles in ``modules``: a worker writes nothing but its file."""
-    from tessera.fused_frame import pack_fused, parse_fused
-    from tessera.shared_alphabet import hydrate_shared_alphabet
-    from tessera.unit_codec import window_table_bytes
-
-    read, rewrite = codec_fns
-    done = []
-    for key, span in wires:
-        if any(failed < key for failed in tuple(failures)):
-            break
-        try:
-            path, start, end = span
-            with open(path, "rb") as handle:
-                handle.seek(start)
-                raw = handle.read(end - start)
-            require(bytes_sha256hex(raw) == digests[key], f"wire changed before rewrite at {key}")
-            members, pins = [(m.name, m.rows, m.blob) for m in parse_fused(raw)], []
-            for slot, sv in changes[key]:
-                name, rows, blob = members[slot.member_index]
-                require((name, rows) == (slot.member_name, slot.member_rows), f"wrong DIAG_SV member at {key}")
-                updated = rewrite(blob, sv)
-                require(len(updated) == len(blob) and torch.equal(read(updated), sv), f"invalid DIAG_SV rewrite at {key}")
-                members[slot.member_index] = name, rows, updated
-                role = modules[slot.owner]["roles"][slot.role_index]
-                pins.append((role, bytes_sha256hex(hydrate_shared_alphabet(updated, tables, window_table_bytes))
-                             if "cached_blob_sha256" in role else None))
-            frame = pack_fused(members)
-            require(len(frame) == len(raw), f"wire length changed at {key}")
-            write_tensor_span(span, frame, key)
-        except Exception as error:
-            failures[key] = error
-            break
-        done.append((key, bytes_sha256hex(frame), pins))
-    return done
-
-
-def rewrite_diag_sv_wires(root, manifest_doc, mapping, digests, tables, slots, new_svs, *,
-                          codec_fns=None, retained_updates=()):
-    """Replace changed members in staged shards and refresh only existing pins.
-
-    One worker owns each file, by its inode. Several failures raise the one of the least key, as a serial walk does. A refusal
-    leaves the manifest as it was, but wires can be rewritten already: discard the staged files."""
-    codec_fns = codec_fns or load_diag_sv_codec()
-    changes = defaultdict(list)
-    for slot, sv in zip(slots, new_svs, strict=True):
-        if not torch.equal(slot.old_sv, sv):
-            changes[slot.wire_key].append((slot, sv))
-    require(not changes or "vocab_swap" not in manifest_doc, "cannot change a vocab_swap checkpoint")
-    files, failures, changed, dirty = defaultdict(list), {}, 0, False
-    for key, (_, span) in tensor_parts(root, mapping, changes, {}).items():
-        stat = Path(span[0]).stat()
-        files[stat.st_dev, stat.st_ino].append((key, span))
-    results = [result for _, result in ordered_io_windows(files.values(), lambda pool, wires: pool.submit(
-        _rewrite_file, wires, failures, changes, manifest_doc["modules"], digests, tables, codec_fns).result, FILE_WORKERS)]
-    if failures:
-        raise failures[min(failures)]
-    rows = sorted(chain.from_iterable(results), key=itemgetter(0))
-    updates = {key: digest for key, digest, _ in rows}
-    if updates:
-        names = {mapping[key] for key in updates.keys() | set(retained_updates)}
-        sections = [pins for section in ("release", "export_partition")
-                    if isinstance(pins := manifest_doc.get(section, {}).get("output_sha256"), dict)]
-        pinned = sorted(names & set().union(*sections))
-        hashes = dict(ordered_io_windows(pinned, lambda pool, name: pool.submit(file_sha256hex, root / name).result,
-                                         FILE_WORKERS))
-        for pins in sections:
-            fresh = {name: hashes[name] for name in pins.keys() & hashes.keys()}
-            pins.update(fresh)
-            dirty = dirty or bool(fresh)
-    for _, _, pins in rows:
-        for role, pin in pins:
-            if pin is not None:
-                role["cached_blob_sha256"], dirty = pin, True
-            changed += 1
-
-    return updates, changed, dirty

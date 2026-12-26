@@ -83,12 +83,12 @@ class _GatePassed(Exception):
 @pytest.fixture
 def past_the_gate(monkeypatch):
     """Stop ``main`` at its first step after the identity gates."""
-    import prismaquant.tessera_joint_aura as aura_mod
+    import prismaquant.joint_stage_b_head as aura_mod
 
     def stop(*_args, **_kwargs):
         raise _GatePassed()
 
-    monkeypatch.setattr(aura_mod, "load_joint_anchor_plan", stop)
+    monkeypatch.setattr(aura_mod, "read_joint_stage_plan", stop)
 
 
 def test_sealed_digest_follows_the_dispatcher_rule(identity_files):

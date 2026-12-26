@@ -407,7 +407,7 @@ def test_two_term_joint_pricing_keeps_fp32_residual_without_a_scale(monkeypatch)
 
     monkeypatch.setenv("PRISMAQUANT_PROD_ACT_SCALES", "1")
     name = "layer"
-    fmt = "TESSERA_E4M3_K1_R1024@" + FP8_T2
+    fmt = "PQ_FP8_R1024@" + FP8_T2
     spec = replace(_spec(fmt, fp8_two_term_qdq), activation_contract=FP8_T2)
     x = torch.tensor([[448., 432., 426.]], dtype=torch.bfloat16)
     weight = torch.tensor([[0., 0., 2.]], dtype=x.dtype)
@@ -444,7 +444,7 @@ def test_assignment_forward_accumulates_two_term_input_in_fp32(tmp_path, grouped
     from prismaquant.production_weight_cache import ProductionWeightCache
 
     name = "0"
-    base = "TESSERA_E4M3_K1_R1024"
+    base = "PQ_FP8_R1024"
     weight = torch.tensor([[0., -1., 1.]], dtype=torch.bfloat16).repeat(384, 1)
     class GroupedLinear(torch.nn.Linear):
         def forward(self, x):

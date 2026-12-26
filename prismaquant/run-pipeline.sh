@@ -6,12 +6,6 @@
 #   MODEL_PATH=/path/to/Qwen3.6-35B-A3B \
 #   WORK_DIR=./dq-runs/qwen36 \
 #   FORMATS=NVFP4,FP8_DYNAMIC,BF16 \
-#     (FORMATS also accepts the menu TOKEN `TESSERA`, which stands for
-#      Tessera's continuous rate axis across its three serialisable families
-#      -- E2M1 arity 1 and 2 on the NVFP4/W4A4 route, E4M3 arity 1 on the
-#      FP8/W8A8 route. It is a token and not a format because the realisable
-#      rung set depends on each unit's column count: one 0.6B Linear carries
-#      thousands of legal rungs. See the TESSERA COST STAGE guard below.)
 #   TARGET_BITS=4.75 \
 #   VISUAL_FORMAT=BF16 \
 #   ./prismaquant/run-pipeline.sh
@@ -34,27 +28,6 @@ MODEL_PATH="$(realpath -e -- "${MODEL_PATH:?Set MODEL_PATH to the source HF mode
 export MODEL_PATH
 : "${WORK_DIR:?Set WORK_DIR to a writable directory for artifacts}"
 : "${FORMATS:=NVFP4,FP8_DYNAMIC,BF16}"
-
-# --- TESSERA COST STAGE -----------------------------------------------------
-# The `TESSERA` menu token is priced by its OWN cost stage
-# (`python -m prismaquant.tessera_campaign`), not by the incremental cost
-# stages: a Tessera rung has no rate a shape-free menu can enumerate, and every
-# rung costs its own encode (the "embedded ladder" is a decode-time COMPLETION
-# axis and does not exist on the serialised wire), so the campaign measures a
-# few anchors per (unit, family) and interpolates between them under a
-# leave-one-anchor-out gate. Until that stage is wired into this orchestrator,
-# a run that asks for the token must be handed the campaign's cost.pkl
-# explicitly. Refusing is better than emitting a cost table with no Tessera
-# column and an allocation that silently contains none.
-if [[ ",${FORMATS}," == *",TESSERA,"* ]]; then
-  if [[ -z "${COST_PATH_OVERRIDE:-}" ]]; then
-    echo "[pipeline] ERROR: FORMATS contains the TESSERA menu token, whose cost stage is prismaquant.tessera_campaign and is not yet run by this orchestrator. Produce it first:" >&2
-    echo "[pipeline]   PRISMAQUANT_TESSERA_MENU=research python -m prismaquant.tessera_campaign --model \"\$MODEL_PATH\" --out \"\$WORK_DIR/artifacts/cost.pkl\" --cache-dir \"\$WORK_DIR/artifacts/tessera-cache\"" >&2
-    echo "[pipeline] then re-run with COST_PATH_OVERRIDE pointing at it and COST_MODE matching its explicit provenance.cost_mode. The available Tessera menu comes from the reviewed producer contract and the explicit serving target, not a fixed rung roster. Research mode admits serialisable rungs but does not attest them for export." >&2
-    echo "[pipeline] The campaign also writes the export leg's PRICED INPUTS beside its --cache-dir; hand them back on the re-run or the Tessera export preflight refuses (RobTand/prismaquant#193): TESSERA_HESSIAN=\"\$WORK_DIR/artifacts/tessera-cache/hessian_capture.pt\" TESSERA_INPUT_SCALES=\"\$WORK_DIR/artifacts/tessera-cache/input_scales.safetensors\". A weights-only (--hessian off) campaign supplies neither." >&2
-    exit 2
-  fi
-fi
 : "${TARGET_BITS:=4.75}"
 : "${PARETO_TARGETS:=4.5,4.6,4.7,4.75,4.85,5.0,5.25,5.5,6.0,7.0,8.25}"
 # TARGET_DISK_GB (re-vet R1, closes debt D12): the byte budget is the
@@ -86,84 +59,10 @@ fi
 # to +7.7% KLD (top-1 at parity). See docs/lanes/gguf.md.
 : "${EXPORT_CONTAINER:=compressed-tensors}"
 if [[ "$EXPORT_CONTAINER" == "nvfp4_cb" ]]; then
-  # RETIRED 2026-09-02.  Rob: "put Tessera in PrismaQuant and remove Gridbook".
-  # The codebook container was served only by the separately released Gridbook
-  # vLLM plugin, and that lane -- its pins, its packaged runtime contract, its
-  # exporter, its route-status gate and its validators -- is now at
-  # archive/gridbook_lane_2026-09-02/.  A driver that still accepted this
-  # container would allocate and render bytes no sanctioned runtime reads, so
-  # it fails here rather than after an export's GPU hours.  The sanctioned
-  # containers are compressed-tensors (vanilla vLLM), gguf, and the Tessera
-  # wire.
-  echo "[pipeline] ERROR: EXPORT_CONTAINER=nvfp4_cb is RETIRED. The Gridbook codebook serving lane was removed on 2026-09-02; see archive/gridbook_lane_2026-09-02/README.md. Use compressed-tensors, gguf, or the Tessera lane." >&2
+  echo "[pipeline] ERROR: EXPORT_CONTAINER=nvfp4_cb is RETIRED. The codebook serving lane was removed on 2026-09-02. Use compressed-tensors." >&2
   exit 2
 fi
 [[ -z "${WALK_GATE_EXECUTION:-}" ]] || { echo "[pipeline] ERROR: WALK_GATE_EXECUTION was removed (#3415): [3d] meta-loads the model, so it runs only the fake trace. For a real forward, run python3 -m prismaquant.model_walk --execution real --materialize as a separate gate job." >&2; exit 2; }
-# Tessera lane knobs. TESSERA_REPO is where the pinned release's checkout
-# lives: PrismaQuant NAMES Tessera's own plan translator and exporter rather
-# than vendoring either (the same "named, not copied" boundary
-# lane_specs/tessera.json already uses for the serve script and the route
-# census), because a wire recipe with two homes is how the two halves of one
-# format drift apart. TESSERA_SERVE_MODE is the plugin's single operator knob
-# and is DECLARED rather than defaulted silently: it changes the footprint the
-# artifact occupies and is folded into vLLM's compile-cache key.
-: "${TESSERA_REPO:=/home/rob/tessera}"
-# EXPORTED, not merely set: the lane preflight resolves each declared producer
-# tool through the env var the DECLARATION names (lane_specs/tessera.json's
-# producer_tools[].repo_env), so the child process has to be able to read it.
-# It was a shell-local variable while the existence check was a loop in this
-# file, which is exactly the coupling that moved.
-export TESSERA_REPO
-# Keep the existing unscoped default, but do not turn it into an operator's
-# declaration when a v5 runtime target is requested below.
-TESSERA_SERVE_MODE_EXPLICIT=${TESSERA_SERVE_MODE+x}
-: "${TESSERA_SERVE_MODE:=resident}"
-TESSERA_SCOPE_ARGS=()
-if [[ -n "${TESSERA_PLATFORM:-}${TESSERA_RUNTIME_IMAGE:-}${TESSERA_EXECUTION_MODE:-}" ]]; then
-  if [[ "$TESSERA_SERVE_MODE_EXPLICIT" != "x" ]]; then
-    echo "[pipeline] ERROR: an explicit Tessera runtime target requires TESSERA_SERVE_MODE=resident|streamed; the legacy default is not a scoped declaration." >&2
-    exit 2
-  fi
-  [[ -z "${TESSERA_PLATFORM:-}" ]] || TESSERA_SCOPE_ARGS+=(--tessera-platform "$TESSERA_PLATFORM")
-  [[ -z "${TESSERA_RUNTIME_IMAGE:-}" ]] || TESSERA_SCOPE_ARGS+=(--tessera-runtime-image "$TESSERA_RUNTIME_IMAGE")
-  [[ -z "${TESSERA_EXECUTION_MODE:-}" ]] || TESSERA_SCOPE_ARGS+=(--tessera-execution-mode "$TESSERA_EXECUTION_MODE")
-  TESSERA_SCOPE_ARGS+=(--tessera-residency "$TESSERA_SERVE_MODE")
-fi
-# The inputs the allocation was PRICED under, handed back to the exporter.
-# TESSERA_HESSIAN is the campaign's hessian_capture.pt (the exact XtX per unit
-# the cost table and any H-aware bytes were built on); TESSERA_INPUT_SCALES is
-# its input_scales.safetensors (one static input_global_scale per unit, fused
-# siblings unified -- the value the W4A4 costs were scored under and the value
-# the serve reads as trellis_input_global_scale). Both default to unset, and
-# the lane preflight FAILS CLOSED when the allocation declares a priced
-# requirement these do not satisfy (RobTand/prismaquant#193): an export
-# without them would build an artifact that is not the artifact priced.
-: "${TESSERA_HESSIAN:=}"
-: "${TESSERA_INPUT_SCALES:=}"
-# A completed original-cohort bundle for a selected MTP scope. The preflight
-# verifies its exact child receipts; Tessera authenticates each cached blob.
-: "${TESSERA_CACHED_UNITS:=}"
-: "${TESSERA_SOURCE_DIGEST_CACHE:=}"
-# `as-allocated` plans exactly the units the allocation names and spells every
-# other body Linear BF16 explicitly. `broadcast-by-role` EXTRAPOLATES a
-# single-layer allocation to every depth and stamps itself as an
-# extrapolation; it is never the default, because silence must not become a
-# 4-bit rung.
-: "${TESSERA_PLAN_COVER:=as-allocated}"
-# TESSERA_RESEARCH_ROUTE_OVERRIDE (#1275) is the explicit per-run admission of
-# a research route: its value is the operator's REASON, stamped on the shipcard
-# with the route histogram.  It is the ONLY way an emulation_only serving
-# profile (glm_packed_research_sm121) reaches the Tessera export lane; the
-# preflight below and tessera_export_lane refuse it for any other profile.
-: "${TESSERA_RESEARCH_ROUTE_OVERRIDE:=}"
-TESSERA_RESEARCH_OVERRIDE_ARGS=()
-if [[ -n "$TESSERA_RESEARCH_ROUTE_OVERRIDE" ]]; then
-  if [[ "$EXPORT_CONTAINER" != "tessera" ]]; then
-    echo "[pipeline] ERROR: TESSERA_RESEARCH_ROUTE_OVERRIDE applies only to EXPORT_CONTAINER=tessera." >&2
-    exit 2
-  fi
-  TESSERA_RESEARCH_OVERRIDE_ARGS=(--research-route-override "$TESSERA_RESEARCH_ROUTE_OVERRIDE")
-fi
 if [[ "$EXPORT_CONTAINER" == "gguf" ]]; then
   : "${ACTIVATION_ROWS_LIMIT:=1024}"
 else
@@ -228,14 +127,12 @@ if ! TARGET_PROFILE_RESOLVED="$(
   PQ_EXPORT_CONTAINER="$EXPORT_CONTAINER" \
   PQ_TARGET_PROFILE="$TARGET_PROFILE" \
   PQ_TARGET_PROFILE_DEFAULT="$TARGET_PROFILE_DEFAULT" \
-  PQ_RESEARCH_ROUTE_OVERRIDE="$TESSERA_RESEARCH_ROUTE_OVERRIDE" \
   python3 - <<'PY'
 import os
 import sys
 
 from prismaquant.model_profiles import detect_profile
 from prismaquant.serving_profiles import (
-    load_serving_profile,
     require_lane_supported,
     resolve_target_profile,
 )
@@ -246,16 +143,11 @@ resolved = resolve_target_profile(
     os.environ.get("PQ_TARGET_PROFILE") or None,
     default=os.environ["PQ_TARGET_PROFILE_DEFAULT"],
 )
-# #1275: an explicit per-run research-route override is the ONLY admission of
-# an undeclared lane, and only for an emulation_only research profile.  Any
-# other profile keeps the declared-lane refusal exactly as it was.
-research_override = bool(os.environ.get("PQ_RESEARCH_ROUTE_OVERRIDE", "").strip())
-if not (research_override and load_serving_profile(resolved).emulation_only):
-    try:
-        require_lane_supported(profile, os.environ["PQ_EXPORT_CONTAINER"])
-    except SystemExit as exc:
-        print(str(exc), file=sys.stderr)
-        raise SystemExit(2) from None
+try:
+    require_lane_supported(profile, os.environ["PQ_EXPORT_CONTAINER"])
+except SystemExit as exc:
+    print(str(exc), file=sys.stderr)
+    raise SystemExit(2) from None
 print(resolved)
 PY
 )"; then
@@ -375,52 +267,6 @@ if [[ "$EXPORT_CONTAINER" == "gguf" ]]; then
   fi
 fi
 
-# Tessera lane consistency gates read the packaged contract and release pin,
-# rather than assuming the checkpoint's class or requested runtime is served.
-#
-#   * the checkpoint's structure must be one the packaged contract declares
-#     (a checkpoint class does not determine the structure of each unit);
-#   * lane_specs/tessera.json's `served_activation_quantization.executes` must
-#     EQUAL what the contract's formats[] rows imply;
-#   * the INSTALLED Tessera must be the pinned commit AND its packaged
-#     runtime_contract.json must hash to the pinned SHA-256.
-#
-# A scoped contract (lane schema v5/v6) additionally requires an explicit
-# runtime target. The selected-unit check runs again immediately before
-# translation, when the allocation exists. A development pin does not bypass
-# the release export gate.
-if [[ "$EXPORT_CONTAINER" == "tessera" ]]; then
-  if ! python3 -m prismaquant.tessera_export_lane --model "$MODEL_PATH" \
-      --target-profile "$TARGET_PROFILE_RESOLVED" "${TESSERA_SCOPE_ARGS[@]}"; then
-    exit 2
-  fi
-  # The two Tessera-repository tools this arm shells out to are NOT listed
-  # here. They are declared in lane_specs/tessera.json's `producer_tools`,
-  # with each tool's stability and tracking issue, and the preflight above
-  # iterates that declaration (tessera_export_lane.require_producer_tools).
-  # A roster in this loop was a roster in a driver: it named two paths for one
-  # lane, a reader of the lane spec could not see it, and a fourth lane would
-  # have needed a fourth loop.
-  case "$TESSERA_SERVE_MODE" in
-    resident|streamed) ;;
-    *)
-      echo "[pipeline] ERROR: TESSERA_SERVE_MODE must be 'resident' or 'streamed' (the two residencies the packaged contract's cells receipt); got '${TESSERA_SERVE_MODE}'." >&2
-      exit 2
-      ;;
-  esac
-  # Checked here and not only by the translator's argparse `choices`, because
-  # the translator does not run until the export stage: a typo would otherwise
-  # cost the whole probe/cost/render run before anything refused it, and
-  # refusing before GPU hours is this block's entire purpose.
-  case "$TESSERA_PLAN_COVER" in
-    as-allocated|broadcast-by-role) ;;
-    *)
-      echo "[pipeline] ERROR: TESSERA_PLAN_COVER must be 'as-allocated' or 'broadcast-by-role'; got '${TESSERA_PLAN_COVER}'." >&2
-      exit 2
-      ;;
-  esac
-fi
-
 if [[ "$DEVICE" != cuda* || "$EXPORT_DEVICE" != cuda* ]]; then
   echo "[pipeline] ERROR: PrismaQuant production pipeline is GPU-or-bust; DEVICE and EXPORT_DEVICE must be cuda*" >&2
   exit 2
@@ -454,11 +300,8 @@ if ! FORMAT_POLICY_TEXT="$(
   PQ_ALLOW_PINNED="$ALLOW_PINNED" \
   PQ_EXPORT_CONTAINER="$EXPORT_CONTAINER" \
   PQ_BODY_FORMATS="$FORMATS" \
-  PQ_PREPRICED_COST_REPORT="$PREPRICED_COST_REPORT" \
-  python3 - --target-profile "${TARGET_PROFILE_RESOLVED:-}" "${TESSERA_SCOPE_ARGS[@]}" <<'PY'
+  python3 - --target-profile "${TARGET_PROFILE_RESOLVED:-}" <<'PY'
 import argparse
-import json
-from pathlib import Path
 import os
 import sys
 
@@ -467,22 +310,14 @@ from prismaquant.fixed_head import remaining_profile_pins
 from prismaquant.output_head import native_output_head_formats
 from prismaquant.model_profiles import detect_profile
 from prismaquant.serving_profiles import load_serving_profile
-from prismaquant.tessera_lane import is_tessera_format_name
-from prismaquant.tessera_serving_scope import (
-    add_serving_scope_arguments,
-    serving_target_from_args,
-)
 
 profile = detect_profile(os.environ["MODEL_PATH"])
 parser = argparse.ArgumentParser()
 parser.add_argument("--target-profile", default=None)
-add_serving_scope_arguments(parser)
-scope_args = parser.parse_args()
 try:
-    serving_profile = load_serving_profile(scope_args.target_profile or None)
-    target = serving_target_from_args(scope_args, target_platform=serving_profile.target_platform)
+    serving_profile = load_serving_profile(parser.parse_args().target_profile or None)
 except (OSError, ValueError) as exc:
-    print(f"[pipeline] ERROR: invalid Tessera serving target: {exc}", file=sys.stderr)
+    print(f"[pipeline] ERROR: invalid serving profile: {exc}", file=sys.stderr)
     raise SystemExit(2) from None
 formats = []
 seen = set()
@@ -490,29 +325,8 @@ for raw in os.environ["PQ_BODY_FORMATS"].split(","):
     value = raw.strip()
     if not value:
         continue
-    if value == "TESSERA":
-        # This is a token, never a shape-free FormatSpec. Its cost columns and
-        # per-unit admission are resolved by the allocator. The separate cost
-        # override stage-graph repair is tracked in PrismaQuant #184.
-        if not os.environ["PQ_PREPRICED_COST_REPORT"]:
-            print("[pipeline] ERROR: TESSERA menu token requires COST_PATH_OVERRIDE", file=sys.stderr)
-            raise SystemExit(2)
-        if value not in seen:
-            seen.add(value)
-            formats.append(value)
-        continue
     fmt = fr.get_format(value).name
-    if target is not None and is_tessera_format_name(fmt):
-        from prismaquant.tessera_wire_plan import tessera_rung_is_serialisable
-
-        # No unit topology exists at this name-only boundary. Check bytes can
-        # be written, then let the allocator and selected-export gate ask the
-        # same complete context for each actual unit; never fabricate a
-        # model-wide dense or routed claim just to pass this preliminary check.
-        eligible = tessera_rung_is_serialisable(fmt)
-    else:
-        eligible = fr.format_is_producer_eligible(fmt)
-    if not eligible:
+    if not fr.format_is_producer_eligible(fmt):
         print(
             f"[pipeline] ERROR: FORMATS contains reader-only {fmt}; legacy "
             "wire ids may be inspected but cannot enter a new cost/allocator/"
@@ -527,17 +341,10 @@ container = os.environ["PQ_EXPORT_CONTAINER"]
 head_formats = ()
 if container == "compressed-tensors" and getattr(serving_profile.export_lane, "id", None) == "compressed_tensors":
     head_formats = native_output_head_formats(os.environ["MODEL_PATH"], profile)
-elif container == "tessera" and target is not None:
-    from prismaquant.tessera_menu import tessera_output_head_formats
-
-    report = os.environ["PQ_PREPRICED_COST_REPORT"]
-    tp_degree = json.loads(Path(report).read_text())["tp_degree"] if report else 1
-    head_formats = tessera_output_head_formats(
-        os.environ["MODEL_PATH"], profile, target.context("dense"), tensor_parallel=tp_degree,
-    )
 print(",".join(formats))
 print(",".join(sorted(head_formats)))
-print(target.platform if target is not None else "-")
+# Preserve an empty head-format line when the shell strips trailing newlines.
+print("-")
 for pin in remaining_profile_pins(profile, allow_pinned=os.environ["PQ_ALLOW_PINNED"]):
     print(pin)
 PY
@@ -552,14 +359,6 @@ if (( ${#FORMAT_POLICY_LINES[@]} < 3 )); then
 fi
 COST_FORMATS="${FORMAT_POLICY_LINES[0]}"
 OUTPUT_HEAD_FORMATS="${FORMAT_POLICY_LINES[1]}"
-TESSERA_RESOLVED_PLATFORM=""
-TESSERA_SCOPE_RESIDENCY=""
-TESSERA_SCOPE_TARGET_PROFILE=""
-if [[ ${#TESSERA_SCOPE_ARGS[@]} -gt 0 ]]; then
-  TESSERA_RESOLVED_PLATFORM="${FORMAT_POLICY_LINES[2]}"
-  TESSERA_SCOPE_RESIDENCY="$TESSERA_SERVE_MODE"
-  TESSERA_SCOPE_TARGET_PROFILE="$TARGET_PROFILE_RESOLVED"
-fi
 REMAINING_PROFILE_PINS=("${FORMAT_POLICY_LINES[@]:3}")
 PROBE_HEAD_ARGS=(--no-include-lm-head)
 if [[ -n "$OUTPUT_HEAD_FORMATS" ]]; then
@@ -724,10 +523,7 @@ VALIDATED_FRONTIER_CALIB_SKIP_FIRST="$(python3 -m prismaquant.pipeline \
 VALIDATED_FRONTIER_SKIP_CALIB="$VALIDATED_FRONTIER_CALIB_SKIP_FIRST"
 # Imatrix (column-weight) harvest. CB_COL_WEIGHTS is named for the lane that
 # first needed it; the harvest is what the GGUF lane and every imatrix-weighted
-# cost cache read, so it stays. `CB_EXPERT_EMPIRICAL` went with the Gridbook
-# codebook lane on 2026-09-02, and the lane's cost/render code, including the
-# K-rung ladder that CB_LADDER_INTERP drove, was archived on 2026-09-25 (#1304;
-# archive/gridbook_lane_2026-09-02/README.md). CB_EXPERT_NSAMPLES /
+# cost cache read, so it stays. The retired settings CB_EXPERT_NSAMPLES /
 # CB_EXPERT_SEQLEN / CB_EXPERT_SAMPLE / CB_LADDER_INTERP now drive nothing.
 # Their defaults stay only because the stage-settings hash below records them:
 # dropping a hashed entry changes the hash of every existing WORK_DIR and would
@@ -770,12 +566,7 @@ export PRISMAQUANT_ACTIVATION_FAIR_PRICING="${ACTIVATION_FAIR_PRICING}"
 # SERVE_DISPATCH_TABLE — measured per-(format-family, phase, M-regime, lane)
 #   serving costs, every row citing its source document, date, GPU identity,
 #   measured quantity, units and the derivation that produced the ratio. A row
-#   without a source is refused at load. The in-tree EXAMPLE table was built
-#   from published codebook-lane measurements and went to
-#   archive/gridbook_lane_2026-09-02/prismaquant/serve_dispatch_tables/ with
-#   that lane on 2026-09-02; it was PROPOSAL DATA, never a qualified serving
-#   model for any hardware. There is no in-tree example today: supply a
-#   measured table or leave this empty.
+#   without a source is refused at load. Supply a measured table or leave this empty.
 # SERVE_WORKLOAD_MIX — which M-regimes the workload actually runs, e.g.
 #   "prefill:dense_prefill_1400=1.0,decode:decode_batch1=1.0". Per-phase
 #   weights must sum to 1.0. There is deliberately no default: policy §1
@@ -800,7 +591,7 @@ export PRISMAQUANT_ACTIVATION_FAIR_PRICING="${ACTIVATION_FAIR_PRICING}"
 : "${SERVE_KV_BYTES:=0}"
 : "${SERVE_PEAK_SCRATCH_BYTES:=0}"
 if [[ -z "$SERVE_DISPATCH_TABLE" ]] && [[ -n "$SLO_PREFILL_P95_TTFT_MS$SLO_DECODE_P95_ITL_MS$SLO_DECODE_P05_TPS" ]]; then
-  echo "[pipeline] ERROR: a latency SLO was set but SERVE_DISPATCH_TABLE is empty. Latency constraints are priced from MEASURED rows; there is no built-in cost model to fall back on, and inventing one is exactly what the constrained-Pareto axis exists to prevent (ultraplan_perf_2026-08-01 §6, P5c). Point SERVE_DISPATCH_TABLE at a measured table for your own hardware; the retired codebook lane's example table is at archive/gridbook_lane_2026-09-02/ and was PROPOSAL DATA." >&2
+  echo "[pipeline] ERROR: a latency SLO was set but SERVE_DISPATCH_TABLE is empty. Point SERVE_DISPATCH_TABLE at a measured table for your hardware." >&2
   exit 2
 fi
 if [[ -z "$SERVE_DISPATCH_TABLE" ]] && [[ -n "$SERVE_DEVICE_BUDGET_BYTES" ]]; then
@@ -1045,10 +836,7 @@ STAGE_SETTINGS_ENV=(
   "SERVE_DEVICE_BUDGET_BYTES=${SERVE_DEVICE_BUDGET_BYTES:-}"
   "SERVE_KV_BYTES=${SERVE_KV_BYTES:-0}"
   "SERVE_PEAK_SCRATCH_BYTES=${SERVE_PEAK_SCRATCH_BYTES:-0}"
-  # The CB_* and PRISMAQUANT_CB_* entries below configured the retired
-  # Gridbook codebook lane, whose cost/render code was archived on 2026-09-25
-  # (#1304, archive/gridbook_lane_2026-09-02/). Nothing reads them now. They
-  # stay in the hash on purpose: removing an entry changes the settings hash
+  # Keep the retired codebook settings in the hash. Removing an entry changes the settings hash
   # of every existing WORK_DIR and forces a loud rebuild with no computational
   # cause. Drop them only together with a deliberate hash-version bump.
   "CB_SCALE_CODING=${CB_SCALE_CODING:-}"
@@ -1083,13 +871,6 @@ STAGE_SETTINGS_ENV=(
   "VALIDATED_FRONTIER_CALIB_REPEATS=$VALIDATED_FRONTIER_CALIB_REPEATS"
   "VALIDATED_FRONTIER_CALIB_SKIP_FIRST=$VALIDATED_FRONTIER_CALIB_SKIP_FIRST"
   "VALIDATED_FRONTIER_KL_SCOPE=$VALIDATED_FRONTIER_KL_SCOPE"
-  "TESSERA_PLAN_COVER=$TESSERA_PLAN_COVER"
-  "TESSERA_RESEARCH_ROUTE_OVERRIDE=$TESSERA_RESEARCH_ROUTE_OVERRIDE"
-  "TESSERA_PLATFORM=$TESSERA_RESOLVED_PLATFORM"
-  "TESSERA_RUNTIME_IMAGE=${TESSERA_RUNTIME_IMAGE:-}"
-  "TESSERA_EXECUTION_MODE=${TESSERA_EXECUTION_MODE:-}"
-  "TESSERA_RESIDENCY=$TESSERA_SCOPE_RESIDENCY"
-  "TESSERA_TARGET_PROFILE=$TESSERA_SCOPE_TARGET_PROFILE"
   "${RENDER_ENV_SETTINGS[@]}"
 )
 STAGE_SETTINGS_ARGS=()
@@ -1490,7 +1271,6 @@ ALLOCATOR_PROFILE_ARGS=(--target-profile-default "$TARGET_PROFILE_DEFAULT")
 if [[ -n "$TARGET_PROFILE" ]]; then
   ALLOCATOR_PROFILE_ARGS+=(--target-profile "$TARGET_PROFILE")
 fi
-ALLOCATOR_PROFILE_ARGS+=("${TESSERA_SCOPE_ARGS[@]}")
 if [[ -n "$ALLOW_PINNED" ]]; then
   ALLOCATOR_PROFILE_ARGS+=(--allow-pinned "$ALLOW_PINNED")
 fi
@@ -2054,254 +1834,6 @@ WALK_GATE_ARGS=(
   --override-reason "$PRISMAQUANT_WALK_GATE_OVERRIDE"
 )
 "${WALK_GATE_ARGS[@]}" 2>&1 | tee "${WORK_DIR}/logs/model_walk.log"
-
-if [[ "$EXPORT_CONTAINER" == "tessera" ]]; then
-  # Tessera lane: one blob per vLLM module on the Tessera wire, served by
-  # Tessera's OWN vLLM plugin (package `tessera.serving`, entry point under
-  # vllm.general_plugins, quant_method "tessera"). There is no enable flag --
-  # the checkpoint selects the plugin. Scoped targets additionally bind the
-  # exact image and execution mode rather than inheriting wrapper defaults.
-  #
-  # ONE CALL OUT, ZERO CODECS IN. The layer_config -> plan translation lives
-  # in THIS repository (`python -m prismaquant.tessera_plan_writer`, #1587:
-  # the `TESSERA_<BASE>_K<arity>_R<rung>` spelling and the charged-bits
-  # accounting are the producer's own records, not the exporter's), and the
-  # encode is Tessera's supported package entry point
-  # (`python -m tessera.export_serving`, RobTand/tessera#687), NAMED here and
-  # run with the pin-verified checkout first on its PYTHONPATH, never copied:
-  # a second copy of either in this repository would be a second place a
-  # wire recipe can drift, which is exactly what the producer/consumer
-  # boundary exists to prevent. The lane preflight above has already refused
-  # if TESSERA_REPO does not hold the declared exporter.
-  # Re-read the allocation's scope and actual source header dimensions even
-  # when an old plan exists: a cached plan is not an admission receipt.
-  TESSERA_BUILD_JSON="${WORK_DIR}/artifacts/tessera_build.json"
-  # The priced inputs, threaded to the preflight (which refuses when the
-  # allocation declares a requirement they do not satisfy) and to the exporter
-  # (which consumes them). Built inside the arm so the block is self-contained.
-  TESSERA_PRICED_INPUT_ARGS=()
-  if [[ -n "${TESSERA_HESSIAN:-}" ]]; then
-    TESSERA_PRICED_INPUT_ARGS+=(--hessian "$TESSERA_HESSIAN")
-  fi
-  if [[ -n "${TESSERA_INPUT_SCALES:-}" ]]; then
-    TESSERA_PRICED_INPUT_ARGS+=(--input-scales "$TESSERA_INPUT_SCALES")
-  fi
-  TESSERA_PREFLIGHT_CACHE_ARGS=(--write-cached-expert-units)
-  if [[ -n "${TESSERA_CACHED_UNITS:-}" ]]; then
-    TESSERA_PREFLIGHT_CACHE_ARGS=(--cached-units "$TESSERA_CACHED_UNITS")
-  fi
-  if ! TESSERA_BUILD_SHA256=$(python3 -m prismaquant.tessera_export_lane --model "$MODEL_PATH" \
-      --assignment "${WORK_DIR}/artifacts/layer_config.json" \
-      --write-build-json "$TESSERA_BUILD_JSON" \
-      --print-build-sha256 \
-      "${TESSERA_PREFLIGHT_CACHE_ARGS[@]}" \
-      --target-profile "$TARGET_PROFILE_RESOLVED" "${TESSERA_SCOPE_ARGS[@]}" \
-      "${TESSERA_PRICED_INPUT_ARGS[@]}" \
-      "${TESSERA_RESEARCH_OVERRIDE_ARGS[@]}"); then
-    exit 2
-  fi
-  TESSERA_PLAN="${WORK_DIR}/artifacts/tessera_plan.json"
-  # The allocator always rewrites its recipe. A path or a newly generated
-  # build anchor cannot establish which allocation an existing plan translated.
-  TESSERA_ASSIGNMENT_DIGEST=$(sha256sum "${WORK_DIR}/artifacts/layer_config.json")
-  TESSERA_ASSIGNMENT_DIGEST=${TESSERA_ASSIGNMENT_DIGEST%% *}
-  # Packed allocator keys are projected to source units by the admitted
-  # preflight. Only the translator consumes this derived, content-bound view;
-  # the original allocation remains the build and serving-census identity.
-  TESSERA_PLAN_ASSIGNMENT=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("plan_assignment", sys.argv[2]))' "$TESSERA_BUILD_JSON" "${WORK_DIR}/artifacts/layer_config.json")
-  TESSERA_PLAN_ASSIGNMENT_DIGEST=""
-  if [[ "$TESSERA_PLAN_ASSIGNMENT" != "${WORK_DIR}/artifacts/layer_config.json" ]]; then
-    TESSERA_PLAN_ASSIGNMENT_EXPECTED=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["plan_assignment_sha256"])' "$TESSERA_BUILD_JSON")
-    TESSERA_PLAN_ASSIGNMENT_DIGEST=$(sha256sum "$TESSERA_PLAN_ASSIGNMENT")
-    TESSERA_PLAN_ASSIGNMENT_DIGEST=${TESSERA_PLAN_ASSIGNMENT_DIGEST%% *}
-    if [[ "$TESSERA_PLAN_ASSIGNMENT_DIGEST" != "$TESSERA_PLAN_ASSIGNMENT_EXPECTED" ]]; then
-      echo "[pipeline] ERROR: derived Tessera plan assignment changed after preflight." >&2
-      exit 2
-    fi
-  fi
-  require_stage_settings "$TESSERA_PLAN" tessera-plan \
-    "PLAN_ASSIGNMENT_DIGEST=$TESSERA_PLAN_ASSIGNMENT_DIGEST" \
-    "ASSIGNMENT_DIGEST=$TESSERA_ASSIGNMENT_DIGEST"
-  if [[ ! -f "$TESSERA_PLAN" ]]; then
-    echo "[pipeline] [4/4] translating layer_config.json -> Tessera plan (cover=${TESSERA_PLAN_COVER}) ..."
-    # Write-then-rename: a crashed translation must not leave a partial plan
-    # that the skip-gate above then trusts. The writer is PrismaQuant's own
-    # module (#1587) -- no --prismaquant flag: there is no translation layer
-    # left to point at this repository.
-    python3 -m prismaquant.tessera_plan_writer \
-      "$TESSERA_PLAN_ASSIGNMENT" \
-      "$MODEL_PATH" \
-      "${TESSERA_PLAN}.tmp" \
-      --cover "$TESSERA_PLAN_COVER" \
-      2>&1 | tee "${WORK_DIR}/logs/tessera_plan.log"
-    if [[ "$TESSERA_PLAN_ASSIGNMENT" != "${WORK_DIR}/artifacts/layer_config.json" ]]; then
-      TESSERA_PLAN_ASSIGNMENT_DIGEST=$(sha256sum "$TESSERA_PLAN_ASSIGNMENT")
-      if [[ "${TESSERA_PLAN_ASSIGNMENT_DIGEST%% *}" != "$TESSERA_PLAN_ASSIGNMENT_EXPECTED" ]]; then
-        echo "[pipeline] ERROR: derived Tessera plan assignment changed during translation." >&2
-        exit 2
-      fi
-    fi
-    mv "${TESSERA_PLAN}.tmp" "$TESSERA_PLAN"
-    # The writer writes `<out>.provenance.json` beside the plan: the source
-    # path, the allocation's own __prismaquant__ block, the coverage
-    # decision, and the per-unit shape/rung/wire-bytes table an export is
-    # checked against. It moves with the plan, not after it. An explicit `if`
-    # rather than `[[ ... ]] &&` because a false test would be this block's
-    # exit status under `set -e`.
-    if [[ -f "${TESSERA_PLAN}.tmp.provenance.json" ]]; then
-      mv "${TESSERA_PLAN}.tmp.provenance.json" "${TESSERA_PLAN}.provenance.json"
-    fi
-  else
-    echo "[pipeline] [4/4] Tessera plan exists, skipping"
-  fi
-
-  # Read the cache path, its pin and the producer mode from one build anchor.
-  TESSERA_CACHED_UNIT_ARGS=()
-  TESSERA_CACHE_FIELDS=$(python3 -c '
-import json, sys
-anchor = json.load(open(sys.argv[1]))
-for key, default in (("cached_units", ""), ("cached_units_sha256", ""),
-                     ("cached_expert_units", ""), ("cached_encoder_source_proof_mode", "strict")):
-    value = anchor.get(key, default)
-    if not isinstance(value, str) or "\n" in value or "\0" in value or (key == "cached_encoder_source_proof_mode" and not value):
-        sys.exit(f"Invalid {key} in the Tessera build anchor")
-    print(value)
-' "$TESSERA_BUILD_JSON") || exit 2
-  mapfile -t TESSERA_CACHE <<< "$TESSERA_CACHE_FIELDS"
-  TESSERA_CACHED_UNITS=${TESSERA_CACHE[0]}
-  TESSERA_CACHED_UNITS_SHA256=${TESSERA_CACHE[1]}
-  TESSERA_CACHED_EXPERT_UNITS=${TESSERA_CACHE[2]}
-  if [[ -n "$TESSERA_CACHED_UNITS" ]]; then
-    if [[ ! "$TESSERA_CACHED_UNITS_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
-      echo "[pipeline] Missing or invalid cached_units_sha256 in $TESSERA_BUILD_JSON" >&2
-      exit 2
-    fi
-    TESSERA_CACHED_UNIT_ARGS+=(--cached-units "$TESSERA_CACHED_UNITS")
-    TESSERA_CACHED_UNIT_ARGS+=(--cached-units-sha256 "$TESSERA_CACHED_UNITS_SHA256")
-  elif [[ -n "$TESSERA_CACHED_EXPERT_UNITS" ]]; then
-    TESSERA_CACHED_UNIT_ARGS+=(--cached-expert-units "$TESSERA_CACHED_EXPERT_UNITS")
-  fi
-  if ((${#TESSERA_CACHED_UNIT_ARGS[@]})); then
-    TESSERA_CACHED_UNIT_ARGS+=(--cached-encoder-source-proof-mode "${TESSERA_CACHE[3]}")
-  fi
-  if [[ -n "${TESSERA_SOURCE_DIGEST_CACHE:-}" ]]; then
-    TESSERA_CACHED_UNIT_ARGS+=(--source-digest-cache "$TESSERA_SOURCE_DIGEST_CACHE")
-  fi
-
-  echo "[pipeline] [4/4] exporting to the Tessera wire ..."
-  # The capture and scale paths can be republished by another campaign. The
-  # build digest came directly from preflight's owned bytes; the exporter
-  # checks that expectation and its actual loaded H/scales before publication.
-  # The same priced inputs the preflight just validated, handed to the encode:
-  # the Hessian that shaped the priced bytes and the static activation scales
-  # the W4A4 costs were scored under. Omitting them here while the preflight
-  # accepted an H-free/scale-free allocation is the weights-only lane and
-  # correct; omitting them on an H-aware allocation is unreachable -- the
-  # preflight exits 2 above before this line runs.
-  # The reuse authority rides only when the checkout's contract attests the
-  # exporter takes it (Tessera contract v40+); a pin whose contract has no
-  # producer_interface block gets today's argv, and a pin whose block does
-  # not list the exporter refuses rather than silently dropping the option
-  # (#1587). The reader is stdlib-only and runs by path, so this JSON read
-  # does not import the prismaquant package (torch, transformers) first.
-  if ! TESSERA_AUTHORITY_LINES=$(python3 -c 'import runpy, sys; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")' \
-      "${PIPELINE_SCRIPT_DIR}/tessera_producer_interface.py" \
-      "${TESSERA_REPO%/}" "${PIPELINE_SCRIPT_DIR}/tessera_reuse_authority.py"); then
-    exit 2
-  fi
-  TESSERA_AUTHORITY_ARGS=()
-  if [[ -n "$TESSERA_AUTHORITY_LINES" ]]; then
-    mapfile -t TESSERA_AUTHORITY_ARGS <<< "$TESSERA_AUTHORITY_LINES"
-  fi
-  # The exporter resolves from the pin-verified checkout FIRST: a Tessera
-  # installed beside the checkout (the PB venvs install one non-editable)
-  # must never answer `python -m tessera.export_serving` while a different
-  # checkout wrote the plan the preflight checked (principle 8).
-  PYTHONPATH="${TESSERA_REPO%/}/src${PYTHONPATH:+:$PYTHONPATH}" python3 -m tessera.export_serving \
-    "$MODEL_PATH" "${WORK_DIR}/exported" \
-    --plan-json "$TESSERA_PLAN" \
-    --priced-inputs "$TESSERA_BUILD_JSON" \
-    --priced-inputs-sha256 "$TESSERA_BUILD_SHA256" \
-    "${TESSERA_AUTHORITY_ARGS[@]}" \
-    --device "$EXPORT_DEVICE" \
-    "${TESSERA_PRICED_INPUT_ARGS[@]}" \
-    "${TESSERA_CACHED_UNIT_ARGS[@]}" \
-    2>&1 | tee "${WORK_DIR}/logs/export.log"
-
-  # Check the completed directory before the ship record can progress.
-  TESSERA_CARD_ARGS=()
-  if [[ -f "${WORK_DIR}/exported/shipcard.json" ]]; then
-    TESSERA_CARD_ARGS+=(--keep-existing)
-  fi
-  if [[ -z "$TESSERA_BUILD_SHA256" ]]; then
-    # Keep a legacy card without a digest only for an unbudgeted allocation.
-    if [[ ${#TESSERA_CARD_ARGS[@]} -eq 0 ]] || ! python3 -c '
-import json
-import sys
-from prismaquant.footprint import whole_artifact_budget_from_assignment_payload
-with open(sys.argv[1], encoding="utf-8") as source:
-    payload = json.load(source)
-sys.exit(whole_artifact_budget_from_assignment_payload(payload, where="Tessera completion") is not None)
-' "${WORK_DIR}/artifacts/layer_config.json"; then
-      echo "[pipeline] ERROR: Tessera completion requires the preflight build digest." >&2
-      exit 2
-    fi
-  elif ! python3 -m prismaquant.lane_shipcard open \
-         --lane tessera --artifact "${WORK_DIR}/exported" \
-         --build-json "$TESSERA_BUILD_JSON" --build-sha256 "$TESSERA_BUILD_SHA256" \
-         "${TESSERA_CARD_ARGS[@]}"; then
-    echo "[pipeline] ERROR: Tessera completion failed." >&2
-    exit 2
-  fi
-  echo
-  echo "[pipeline] done."
-  echo "  Artifact: ${WORK_DIR}/exported"
-  # Print a shell-safe recipe for the same target admission just checked.
-  # Legacy context-free callers retain the wrapper's image/mode defaults.
-  TESSERA_PRINT_SERVE=("TESSERA_SERVE_MODE=${TESSERA_SERVE_MODE}" "TS=${TESSERA_REPO%/}")
-  if [[ -n "${TESSERA_RUNTIME_IMAGE:-}" ]]; then
-    TESSERA_PRINT_SERVE+=("IMAGE=$TESSERA_RUNTIME_IMAGE")
-    case "$TESSERA_EXECUTION_MODE" in
-      eager) TESSERA_PRINT_SERVE+=(TESSERA_LANE_EAGER=1) ;;
-      compiled) TESSERA_PRINT_SERVE+=(TESSERA_LANE_EAGER=0) ;;
-      *) echo "[pipeline] ERROR: invalid scoped Tessera execution mode" >&2; exit 2 ;;
-    esac
-  fi
-  TESSERA_PRINT_SERVE+=(bash "${TESSERA_REPO%/}/experiments/tessera_plugin_served.sh"
-    "${WORK_DIR}/exported" '<arm>' "$TESSERA_SERVE_MODE")
-  printf '  Serve:      '
-  printf ' %q' "${TESSERA_PRINT_SERVE[@]}"
-  printf '\n'
-  echo "  Run the route census inside the same verified runtime image; keep its complete raw JSON."
-  TESSERA_PRINT_CENSUS=("TESSERA_SERVE_MODE=${TESSERA_SERVE_MODE}" python3
-    "${TESSERA_REPO%/}/tools/tessera_route_census.py" "${WORK_DIR}/exported"
-    '<raw-census.json>' --runtime-image "${TESSERA_RUNTIME_IMAGE:-<verified-image@sha256:digest>}")
-  if [[ "${TESSERA_EXECUTION_MODE:-}" == "compiled" ]]; then
-    TESSERA_PRINT_CENSUS+=(--compiled)
-    echo "  Note: the producer's combined dense compiled trace cannot prove per-regime route agreement."
-  fi
-  printf '  Route census:'
-  printf ' %q' "${TESSERA_PRINT_CENSUS[@]}"
-  printf '\n'
-  printf '  Close census:'
-  printf ' %q' python3 -m prismaquant.shipcard_cli fill-route-census \
-    "${WORK_DIR}/exported/shipcard.json" --census '<raw-census.json>' \
-    --layer-config "${WORK_DIR}/artifacts/layer_config.json" --model-dir "${WORK_DIR}/exported"
-  printf '\n'
-  # Principle 14's serve-side leg (#575): the eager serve counts its own
-  # dispatches when every rank has TESSERA_ROUTE_TRACE set, and route.trace
-  # stays unfilled -- so the card stays unpublishable -- until every rank's
-  # trace agrees with the priced contracts. A missing rank exits 3.
-  echo "  Route trace: start the eager serve through prismaquant.serve_checkpoint with TESSERA_ROUTE_TRACE=<routes-rank<N>.json> on every rank."
-  echo "  Serve manifest: while it serves, run tools.serve_fingerprint write --out <serve_manifest.json> --source-checkpoint ${WORK_DIR}/exported --base-url <url> inside the serving container."
-  printf '  Close trace: '
-  printf ' %q' python3 -m prismaquant.shipcard_cli fill-route-trace \
-    "${WORK_DIR}/exported/shipcard.json" --trace '<routes-rank0.json>' \
-    --expected-ranks '<world-size>' --model-dir "${WORK_DIR}/exported" --serve-manifest '<serve_manifest.json>'
-  printf '\n'
-  echo "  Verify:      python -m prismaquant.shipcard_cli verify ${WORK_DIR}/exported/shipcard.json"
-  exit 0
-fi
 
 if [[ "$EXPORT_CONTAINER" == "gguf" ]]; then
   # GGUF lane: one artifact serves llama.cpp natively and vLLM via the

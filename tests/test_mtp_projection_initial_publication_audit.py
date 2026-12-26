@@ -1,10 +1,10 @@
 """Exercise the real tiny-checkpoint projection and its final publication race."""
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -15,30 +15,26 @@ def _sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _projection_args(env, name, *, q256=256):
-    census = copy.deepcopy(env.census)
-    for request in census["expert_projection"]["request"].values():
-        request["q256"] = q256
-    census_path = env.root / f"{name}-census.json"
-    census_path.write_text(json.dumps(census))
+def _projection_args(env, name):
     plan_path = env.root / f"{name}-plan.json"
     plan_path.write_text(json.dumps({
         "model": str(env.source),
-        "inputs": {"census": {"path": str(census_path), "sha256": _sha(census_path)}},
+        "inputs": {"census": {"path": str(env.census_path), "sha256": _sha(env.census_path)}},
     }))
     out = env.root / name
     return ["--phase", "projection", "--plan", str(plan_path),
             "--plan-sha256", _sha(plan_path), "--out", str(out)], out
 
 
-def _produce(env, name, *, q256=256):
+def _produce(env, name):
     from tools import glm_mtp_capture as cli
 
-    argv, out = _projection_args(env, name, q256=q256)
+    argv, out = _projection_args(env, name)
     assert cli.main(argv) == 0
     path = out / "mtp-projection.json"
     report = json.loads((out / "projection-run.json").read_bytes())
     assert report["projection"]["sha256"] == _sha(path)
+    assert report["producer_schema"] == env.census["expert_projection"]["producer"]["schema"]
     return path.read_bytes()
 
 
@@ -62,14 +58,18 @@ def _interleave_winner(monkeypatch, target, winner):
     return observed
 
 
-def test_distinct_projection_winner_is_preserved_and_loser_refuses(mtp_source, monkeypatch):
+def test_distinct_projection_winner_is_preserved_and_loser_refuses(mtp_source, monkeypatch, tmp_path_factory):
+    from tests import test_glm_mtp_capture as fixture
     from tools import glm_mtp_capture as cli
 
     env = mtp_source
-    winner = _produce(env, "winner", q256=512)
-    expected_current = _produce(env, "current-control", q256=256)
-    assert json.loads(winner)["request"] != json.loads(expected_current)["request"]
-    argv, out = _projection_args(env, "contended", q256=256)
+    with monkeypatch.context() as patch:
+        other = fixture.mtp_source.__wrapped__(
+            SimpleNamespace(param=fixture.torch.bfloat16), tmp_path_factory.mktemp("other-source"), patch)
+        winner = _produce(other, "winner")
+    expected_current = _produce(env, "current-control")
+    assert json.loads(winner)["producer"]["source"] != json.loads(expected_current)["producer"]["source"]
+    argv, out = _projection_args(env, "contended")
     target = out / "mtp-projection.json"
     observed = _interleave_winner(monkeypatch, target, winner)
     refusal = None

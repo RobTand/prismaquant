@@ -35,9 +35,8 @@ SCOPE = 'pwc_serialized_upper_bound'
 #: targets, joined from ``extension-r1024-02/workspace/plan.json`` members to
 #: ``census.json`` ``unit_shapes`` and to the candidate ``.pt`` file sizes the
 #: run's own data manifest records. ``statistics_bytes`` is
-#: ``numel * 4 * (1 + act-quantizing groups)``; the shipped menus put every
-#: ``TESSERA_E4M3_K1_R*`` rung in one activation group beside one weight-only
-#: ``TESSERA_BF16_K1_R*`` group, so the multiplier is two.
+#: ``numel * 4 * (1 + act-quantizing groups)``. The FP8 rungs share one activation
+#: group. The BF16 rungs quantize only weights, so the multiplier is two.
 #:   name, statistics_bytes, render_bytes, largest_serialized_bytes,
 #:   candidate_delta_bytes, candidate_count
 DENSE_MLP = ('model.language_model.layers.0.mlp.down_proj',

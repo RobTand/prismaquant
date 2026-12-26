@@ -24,7 +24,7 @@ _BUDGET_EVICTORS: "weakref.WeakSet[object]" = weakref.WeakSet()
 MIN_HOST_FLOOR_BYTES = 3*1024**3
 
 #: ``MemAvailable`` when the Sparks hung on 2026-09-14: a vLLM A8 routed-expert
-#: load (tessera#501) took both GB10s down at 8.5 GiB available, memory PSI
+#: load (runtime issue #501) took both GB10s down at 8.5 GiB available, memory PSI
 #: full 89 (PQ #1158). It is the measured edge of the failure the host floor
 #: exists to refuse, so a floor at or below it admits that failure.
 HANG_MEM_AVAILABLE_BYTES = int(8.5*1024**3)
@@ -34,9 +34,8 @@ HANG_MEM_AVAILABLE_BYTES = int(8.5*1024**3)
 #: full avg10 20 and above. It is fleet configuration: no repository holds it,
 #: and nothing a row can read at run time publishes its floor (no PrismaBuild
 #: offer field, host announcement or launch environment carries it). So the
-#: value is restated here from the served receipts that record it, Tessera
-#: ``docs/measurements/tessera-glm53-a4-stub-tp2-served-2026-09-14.md`` and
-#: ``tessera-glm53-a4-stub-tp2-world-size-2026-09-15.md`` ("Memory watchdog").
+#: value comes from the GLM-5.3 A4 stub TP2 serving receipts of
+#: 2026-09-14 and 2026-09-15.
 #: Its scope is the two GB10s; no other box's watchdog is recorded. A watchdog
 #: that moves its floor must move this line with it.
 BOX_WATCHDOG_FLOOR_BYTES = 16*1024**3
@@ -290,7 +289,7 @@ class CaptureMemoryGuard:
     caller that admits a plan against the raw cap is out by whatever this
     process already held. ``baseline`` is that floor, measured at the first
     ``check``, and ``baseline_bytes`` is what such a caller subtracts. It stays
-    the raw charge (``memory.current`` plus CUDA): the Tessera lane subtracts
+    the raw charge (``memory.current`` plus CUDA): the caller subtracts
     it from its cap, and ``baseline['committed_bytes']`` is recorded beside it.
     ``peak_checkpoint`` and ``peak_by_checkpoint_prefix`` say where the peak
     was observed, so a plan that undercharges is attributable from one

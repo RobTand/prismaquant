@@ -9,10 +9,10 @@ import json
 
 import pytest
 
-from prismaquant import tessera_calibration_cache as cache
-from prismaquant import tessera_campaign as campaign
+from prismaquant import calibration_capture_cache as cache
+from prismaquant import calibration_capture as campaign
 from prismaquant import capture_layer_chain as chain
-from prismaquant.tessera_campaign_requests import CaptureJoinRequest, CapturePrepRequest
+from prismaquant.calibration_requests import CaptureJoinRequest, CapturePrepRequest
 
 
 def test_no_source_claim_can_qualify_automatic_recording():
@@ -38,7 +38,7 @@ def test_direct_bookends_refuse_before_census_tokenizer_recording_or_join(tmp_pa
     else:
         request = CapturePrepRequest(model='missing-source', nsamples=1, seqlen=4,
             seed=0, layer_stride=1, calibration_input_receipt=None,
-            calibration_census=census, units=None, research_exact_member=None,
+            calibration_census=census, units=None,
             allow_pinned=None, pinned_roster_only=False, max_act_rows=1,
             attention_implementation='eager', capture_chain_ranges=[(0, 1)],
             capture_chain_boundary_storage={}, capture_calibration_out=output)
@@ -68,7 +68,7 @@ def test_cli_refuses_automatic_recording_before_model_reads(tmp_path, monkeypatc
             '--cache-dir', str(tmp_path / 'cache'), '--streaming',
             '--capture-calibration-out', str(tmp_path / 'capture'),
             '--calibration-census', str(tmp_path / 'missing-census.json'),
-            '--attention-implementation', 'eager', '--hessian', 'require',
+            '--attention-implementation', 'eager',
             '--streaming-capture-policy', policy]
     if route != 'monolith':
         args += ['--capture-chain', route]

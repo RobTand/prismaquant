@@ -424,9 +424,9 @@ def test_import_and_bind_without_optional_packages(tmp_path):
     subprocess.run([sys.executable, "-B", "-c", """
 import runpy, sys
 from pathlib import Path
-sys.modules["tessera"] = sys.modules["exllamav3"] = None
+sys.modules["pqx"] = sys.modules["exllamav3"] = None
 ns = runpy.run_path(sys.argv[1])
 schedule = ns["_prices"](Path(sys.argv[2]), ns["_units"](), compat_profile="extended", must_understand=[ns["MIXED"]])
 assert len(ns["bind_pqx_problem"](schedule, ns["CAPS"]).plan.blocks) == 4
-assert not any(k.split(".")[0] in ("tessera", "exllamav3") and v is not None for k, v in sys.modules.items())
+assert not any(k.split(".")[0] in ("pqx", "exllamav3") and v is not None for k, v in sys.modules.items())
 """, __file__, str(tmp_path)], check=True, timeout=120)

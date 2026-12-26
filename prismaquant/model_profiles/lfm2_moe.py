@@ -60,7 +60,7 @@ Linears ``conv.in_proj`` and ``conv.out_proj``. Stock vLLM v0.26.0 creates
 ``ShortConv`` without a quantization config. Compressed-tensors load failed
 with ``KeyError`` for ``short_conv.out_proj.input_global_scale``. Stock vLLM v0.28
 passes ``quant_config`` to ``ShortConv`` and its ``out_proj`` Linear.
-The 2026-09-06 Tessera run refused strict cell qualification for
+The 2026-09-06 serving run refused strict cell qualification for
 ``short_conv.out_proj``. Cached export with ``--cached-units`` refuses the
 three row slices of ``short_conv.in_proj``.
 

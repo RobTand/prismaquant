@@ -1,7 +1,7 @@
 """The original source's closed publisher roster and its strict control reads.
 
 The leaf of :mod:`prismaquant.source_generation`: the owner of original source
-material (``tessera_calibration_cache.CaptureSourceAuthentication``) projects
+material (``calibration_capture_cache.CaptureSourceAuthentication``) projects
 its whole-file coordinates here without importing the authority layer above.
 """
 from __future__ import annotations

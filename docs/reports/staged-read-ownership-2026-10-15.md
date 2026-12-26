@@ -43,7 +43,7 @@ absolute interpreter. PB assigned affinity remained intact.
   read error and open refusal. It observes real descriptor closure and real
   pin removal before accounting; every failed read counts zero successful bytes.
 - After PB91f4508b45f7 + PB7f9456b07d01:209 passed and 2 inherited guard failures,
-  0 skipped. The failure names are solely the existing Tessera table/routed-tool
+  0 skipped. The failure names are solely the existing producer table/routed-tool
   ownership sites, not S1. Original-base PB2d775f1b859f reproduced exactly the
   same 2 guard failures and 5 passes. Root's existing e5158e3458/14ebc1ca31/
   e02ba9da27 fixes were applied without waivers. PB6ce4336d14db then passed 9,

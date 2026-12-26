@@ -1,13 +1,10 @@
 """Runtime search must receive alternatives before byte/loss pruning."""
 
 from __future__ import annotations
-import hashlib
-import itertools
 
 import pytest
 
 from prismaquant import allocator_candidates as ac
-from prismaquant import tessera_runtime_contract as trc
 from prismaquant.allocator_solver import Candidate
 from prismaquant.allocator_solver import (
     FormatRankUnknown,
@@ -15,11 +12,10 @@ from prismaquant.allocator_solver import (
     promote_fused,
 )
 from prismaquant.model_profiles import DefaultProfile
-from prismaquant.tessera_formats import format_promotion_class
 
 
 def _candidate(index, size, loss):
-    return Candidate(f"TESSERA_E4M3_K1_R{256 + index}", size / 100,
+    return Candidate(f"EXL3_K{2 + index}", size / 100,
                      size, loss)
 
 
@@ -38,63 +34,6 @@ def test_runtime_mode_retains_byte_loss_dominated_routes(precision):
     # measurement has reached the reducer, so it cannot discard one.
     assert result["linear"] == rows
     assert report["runtime_frontier_preserved"] is True
-
-
-def _licence():
-    path = trc.contract_path()
-    return trc.read_tessera_contract(str(path), hashlib.sha256(path.read_bytes()).hexdigest(),
-                        "runtime-preservation-test").fused_module
-
-
-def test_runtime_group_fold_preserves_every_coherent_combination():
-    members = ["q", "k"]
-    rows = {name: [_candidate(0, 100, 1.0), _candidate(1, 100, 2.0)]
-            for name in members}
-    ordinary = ac.tessera_group_composites(
-        members, rows, 1600, licence=_licence())
-    assert len(ordinary) == 1
-    report = {}
-    options = ac.tessera_group_composites(
-        members, rows, 1600, licence=_licence(), report=report,
-        preserve_runtime_frontier=True)
-    expected = {tuple(c.fmt for c in pair)
-                for pair in itertools.product(*(rows[m] for m in members))}
-    assert {tuple(c.member_formats[m] for m in members) for c in options} == expected
-    assert len(options) == 4
-
-
-def test_runtime_group_fold_refuses_cap_instead_of_dropping_alternatives(monkeypatch):
-    monkeypatch.setattr(ac, "_GROUP_FOLD_MAX_PAIRS", 3)
-    rows = {name: [_candidate(0, 100, 1.0), _candidate(1, 100, 2.0)]
-            for name in ("q", "k")}
-    with pytest.raises(AssertionError, match="guard"):
-        ac.tessera_group_composites(
-            list(rows), rows, 1600, licence=_licence(),
-            preserve_runtime_frontier=True)
-
-
-def test_runtime_aggregation_has_one_option_per_expanded_operator(monkeypatch):
-    from types import SimpleNamespace
-    from prismaquant import format_registry as fr, tessera_menu
-
-    monkeypatch.setattr(tessera_menu, "fused_module_licence", _licence)
-    members = ["layer.q_proj", "layer.k_proj"]
-    rows = {name: [_candidate(0, 100, 1.0), _candidate(1, 100, 2.0)]
-            for name in members}
-    stats = {name: {"n_params": 800, "in_features": 20,
-                    "out_features": 40, "h_trace": 1.0} for name in members}
-    costs = {name: {c.fmt: {"predicted_dloss": c.predicted_dloss}
-                   for c in options} for name, options in rows.items()}
-    specs = [fr.get_format(c.fmt) for c in rows[members[0]]]
-    profile = SimpleNamespace(fused_sibling_group=lambda name: "layer.qkv")
-    grouped_stats, _, grouped = ac.aggregate_fused_siblings(
-        stats, costs, specs, rows, profile, preserve_runtime_frontier=True)
-    unit, options = next(iter(grouped.items()))
-    recipes = [tuple(sorted(ac.expand_fused_sibling_assignment(
-        {unit: candidate.fmt}, grouped_stats).items())) for candidate in options]
-    # A uniform per-name choice and its composite twin execute the same
-    # operator. Retaining both makes final runtime re-binding ambiguous.
-    assert len(recipes) == len(set(recipes)) == 4
 
 
 def test_the_uncalled_flashinfer_wrapper_stays_deleted():
@@ -200,44 +139,11 @@ def test_a_fully_ranked_assignment_promotes_exactly_as_before():
 
 # --- Moved from tests/test_promote_fused_licence.py (#6031). ---
 # ``promote_fused`` threads the rung licence instead of collapsing it.
-#
-# Issue #169. ``allocator_solver.promote_fused`` forwarded to
-# ``promote_serving_units`` without ``fused_licence``, and its legacy per-group
-# repass then asserted it "cannot write" -- reasoning that was true before #140
-# (a connected component is a superset of each group it contains, so every
-# group is already uniform) and is false after it (a licensed fused group is
-# legitimately NOT uniform). On a licensed assignment the repass either
-# collapsed every member to ``max(ranks)`` -- silently discarding exactly the
-# per-member rungs #140 exists to preserve -- or tripped the post-check with
-# "siblings have mixed formats after promotion", blaming a LEGAL licensed
-# assignment for being unservable.
-#
-# So, with the pinned contract licensing ``q256: per_member``, a fused group
-# of Tessera rungs driven through ``promote_fused`` keeps its per-member rates;
-# with ``q256: shared`` -- or no licence at all -- it lands on one rung. The
-# licences below are constructed, not read off the installed contract: what is
-# pinned is the rule (the ``q256`` word decides), not today's field roster.
-
-_LO, _HI = "TESSERA_E2M1_K2_R512", "TESSERA_E2M1_K2_R896"
+_LO, _HI = "EXL3_K2", "EXL3_K3P5"
 
 
 def _rank():
     return {_LO: 0, _HI: 1}
-
-
-def _constructed_licence(q256):
-    """The pinned contract's ``fused_module`` block, as the solver reads it."""
-    from prismaquant.tessera_runtime_contract import (
-        FUSED_MODULE_SCHEMA,
-        FusedModuleLicence,
-    )
-
-    return FusedModuleLicence(
-        schema=FUSED_MODULE_SCHEMA,
-        fields={"q256": q256},
-        sidecar_q256="int_or_per_role_list",
-        mixed_rung_receipt=False,
-    )
 
 
 class _FusedProfile:
@@ -260,25 +166,8 @@ def _mixed_assignment():
             _FUSED_MEMBERS[2]: _LO}
 
 
-def test_promote_fused_keeps_per_member_rates_under_a_per_member_licence():
-    """The #169 arm: the licensed path preserves what the repass collapsed."""
+def test_promote_fused_collapses_without_a_per_member_licence():
     assignment = _mixed_assignment()
     legal = {m: set(_rank()) for m in _FUSED_MEMBERS}
-    out = promote_fused(
-        dict(assignment), _rank(), profile=_FusedProfile(),
-        legal_formats=legal, fused_licence=_constructed_licence("per_member"))
-    assert out == assignment
-    assert {format_promotion_class(f) for f in out.values()} == {
-        "TESSERA_E2M1_K2"}
-    assert len(set(out.values())) == 2, out
-
-
-def test_promote_fused_collapses_without_a_per_member_licence():
-    """A re-tightened contract -- or none at all -- is one rung per group."""
-    for licence in (_constructed_licence("shared"), None):
-        assignment = _mixed_assignment()
-        legal = {m: set(_rank()) for m in _FUSED_MEMBERS}
-        out = promote_fused(
-            dict(assignment), _rank(), profile=_FusedProfile(),
-            legal_formats=legal, fused_licence=licence)
-        assert set(out.values()) == {_HI}, (licence, out)
+    out = promote_fused(assignment, _rank(), profile=_FusedProfile(), legal_formats=legal)
+    assert set(out.values()) == {_HI}

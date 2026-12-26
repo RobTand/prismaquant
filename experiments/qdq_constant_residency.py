@@ -23,10 +23,10 @@ from prismaquant import format_registry as fr
 from prismaquant import nvfp4_activation_contract as owner
 from prismaquant.joint_aura import SignedJointProjectionLease, activation_identity, prefetch_joint_cache
 from prismaquant.production_weight_cache import _cb_cache_tensor_identity
-from prismaquant.tessera_calibration_cache import prefetch_capture, require_capture_contract
+from prismaquant.calibration_capture_cache import prefetch_capture, require_capture_contract
 
 
-ROOT = Path('/mnt/shared/tessera-measurements/first-model-20260907')
+ROOT = Path('/mnt/shared/pq-measurements/first-model-20260907')
 NAME = 'model.layers.23.feed_forward.experts.0.w1'
 
 

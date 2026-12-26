@@ -3,33 +3,50 @@
 A stack measurement binds every original source/PWC/wire member and the actual
 captured routed invocation. It never adds leaf medians or creates a new group
 cost. Native loading, fused execution and resource collection belong to the
-separate Tessera producer; fixed/full-model resources remain unknown here.
+separate runtime producer; fixed/full-model resources remain unknown here.
 """
 from __future__ import annotations
 
-import inspect
 import json
 import math
 from pathlib import Path
 import re
 
+from .activation_operators import format_operator
 from .digests import DIRECT_ASCII_SPACED_STRICT, bytes_sha256hex
 from .joint_aura import require_native_source_execution
 from prismaquant.joint_aura_rows import joint_identity_sha256, validate_joint_aura_entry
-from .measured_runtime_prices import RuntimeBinding
-from .native_operator_panel import (PHASES, ROUTE_FIELDS, ROUTE_OPTIONAL_FIELDS, RUNTIME_FIELDS,
-                                    RUNTIME_OPTIONAL_FIELDS, _admit, _bytes, _equal, _executed,
-                                    _number, _sha, operator_route_identity)
-from .tessera_formats import parse_tessera_format_name
+from .measured_runtime_prices import OperatorMeasurement, RuntimeBinding
+from .native_execution_contract import (
+    PHASES, RUNTIME_FIELDS, RUNTIME_OPTIONAL_FIELDS, admit_panel_record as _admit,
+    require_panel_match as _equal, _executed, require_panel_digest as _sha, operator_route_identity,
+)
+
+ROUTE_FIELDS = ("state", "shape")
+ROUTE_OPTIONAL_FIELDS = ("reason", "platform", "kernel_schedule", "kind", "policy", "symbol",
+                         "decoder", "contract", "tile_m")
+
+
+def _moe_nonnegative_number(value, name):
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name}: finite nonnegative number required")
+    return value
+
+
+def _moe_byte_count(value, name):
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{name}: nonnegative integer bytes required")
+    return value
+
 
 INPUT_SCHEMA = "prismaquant.native_moe_inputs.v1"
-PANEL_SCHEMA = "tessera.native_moe_panel.v1"
+PANEL_SCHEMA = "pqx.native_moe_panel.v1"
 #: One rank's own cut record: the window, not a quality identity.
 RANK_RENDER_SCHEMA = "prismaquant.native_moe_rank_render.v1"
 #: The LFM stack this panel was built for, in the shape its validator reads.
 LFM_STACK = "lfm2_moe"
 LFM_EXPERTS = 32
-FORMAT = "TESSERA_E4M3_K1_R1024"
+FORMAT = "PQ_FP8_R1024"
 ROLES = ("w1", "w3", "w2")
 EXECUTION = {"owner_kind": "complete_routed_moe", "mode": "resident",
              "execution_mode": "eager", "tensor_parallel": 1, "expert_parallel": 1,
@@ -96,7 +113,7 @@ GLM_SHAPE_FIELDS = {"geometry_version", "geometry_id", "source_id", "n_routed_ex
                     "routed_scaling_factor", "swiglu_limit", "gated", "tensor_parallel",
                     "tensor_parallel_cut_axis"}
 #: The producer's canonical wire spelling for each role this consumer prices,
-#: pinned from Tessera's ``MOE_SHARD_PROJECTIONS``. The serving package is not
+#: pinned from the runtime's ``MOE_SHARD_PROJECTIONS``. The serving package is not
 #: importable from here (AGENTS.md principle 5), so the table is restated and
 #: CHECKED: a member whose name is neither this spelling nor the role spelling
 #: is refused, and the producer keeps the source spelling because its wire
@@ -106,20 +123,10 @@ ROLE_PROJECTIONS = {"w1": "gate_proj", "w3": "up_proj", "w2": "down_proj"}
 
 
 def owner_format(shape, format_name):
-    """The one format a whole routed owner holds, validated as Tessera-shaped.
-
-    A whole owner is ONE format for all of its members -- that is the serving
-    constraint and the producer asserts it per member -- but WHICH format is a
-    parameter, not a constant. It was `FORMAT` (E4M3 K1 R1024) everywhere, which
-    silently capped the owner at one rung of one family and is exactly the kind
-    of wiring that makes an A4/A8/A16 experiment unreachable while the geometry
-    validator looks complete.
-    """
-    parsed = parse_tessera_format_name(format_name)
-    if parsed is None:
-        raise ValueError(f"native MoE owner format {format_name!r} is not a Tessera format")
-    if format_name != format_name.strip():
-        raise ValueError("native MoE owner format must be trimmed")
+    """Require one canonical rate for the complete routed owner."""
+    format_operator(format_name)
+    if not re.fullmatch(r"PQ_\w+_R[1-9][0-9]*", format_name):
+        raise ValueError(f"invalid native MoE owner format {format_name!r}")
     return format_name
 
 
@@ -290,7 +297,7 @@ def member_intermediate_width(shape):
 def container_member_shape(shape, role):
     """The WHOLE container one expert role frames: the module's own geometry.
 
-    A Tessera checkpoint holds one whole unit per role whatever world serves it
+    A routed checkpoint holds one whole unit per role whatever world serves it
     -- the artifact is tensor-parallel agnostic -- so this is the geometry the
     wire's own identity names and the geometry every rank's cut is taken from.
     The rank-local reading is :func:`rank_local_member_shape`.
@@ -327,42 +334,6 @@ def member_window(shape, role):
         return (0, rows), (lo, hi), "column"
     return (lo, hi), (0, cols), "row"
 
-
-def decoded_rank_member(blob, shape, role, *, device, where):
-    """The original wire's own decode, cut to THIS rank's window.
-
-    The artifact holds the WHOLE module, so what this rank must hold is the cut
-    the loader itself makes. Above a world of one that cut goes through the
-    wire format's own cutter -- ``tessera.slicing.can_shard``/``slice_unit``,
-    the producer-neutral primitive the loader calls -- never through an import
-    of the serving route (AGENTS.md principle 5) and never by slicing encoded
-    planes here. A row cut of a trellis unit carries the state its first
-    surviving row starts from; the cutter computes that state, this module
-    does not. Comparing the whole container against a rank-local render would
-    compare two widths and pass only at a world of one.
-    """
-    import torch
-    from tessera import unit_artifact
-    if geometry_family(shape) != "glm53_next_routed_stack_v1":
-        decoded = unit_artifact.read_unit_artifact(blob, device=str(device))
-        return decoded.to(torch.bfloat16)
-    rows, cols, axis = member_window(shape, role)
-    world = shape["tensor_parallel"]
-    if world == 1:
-        decoded = unit_artifact.read_unit_artifact(blob, device=str(device))
-        return decoded.to(torch.bfloat16)
-    from tessera.slicing import can_shard, slice_unit
-    parsed = unit_artifact.parse_unit_artifact(blob, str(device))
-    if can_shard(parsed, world, axis) is not True:
-        raise ValueError(
-            f"{where}: this rank's {axis} cut of a {world}-way world is not a cut this "
-            "wire format admits")
-    cut = slice_unit(parsed, rows=rows, cols=cols)
-    # The forests are the parent's: ALPHABET and DESCENDANT are whole-unit and
-    # travel across a cut untouched, and the cut keeps the parent's rates per
-    # surviving column, so the shard decodes against the table it was written
-    # from -- bit for bit the parent's own window.
-    return unit_artifact.reconstruct_unit(cut, parsed.forests, parsed.code).to(torch.bfloat16)
 
 
 #: Parsed qualified quality preparations by ``(binding sha256, PWC sha256)``.
@@ -416,8 +387,7 @@ def _qualified_quality_members(binding, *, members, source_model, calibration):
     from .cost_stage_checkpoint import canonical_json_sha256
     from .production_weight_cache import ProductionWeightCache
     from .stage_inputs import read_bound as _read_bound
-    from .tessera_joint_aura import (HISTORICAL_WIRE_VALIDATION, PREPARED_SCHEMA,
-                                     RENDER_COMPARISON_BY_ORIGIN)
+    from .joint_head_walk_quanta import PREPARED_SCHEMA, RENDER_COMPARISON_BY_ORIGIN
 
     completion_raw = _read_bound(binding, "native full-quality preparation")
     completion = json.loads(completion_raw)
@@ -465,7 +435,7 @@ def _qualified_quality_members(binding, *, members, source_model, calibration):
         _sha(proof["render_file_sha256"], f"{name} qualified render file")
         result[name] = dict(proof)
     return result, {"prepared": binding, "plan_sha256": completion["plan_sha256"],
-                    "wire_validation": HISTORICAL_WIRE_VALIDATION,
+                    "wire_validation": "historical_prepared_identity; current_bytes_require_export_gate",
                     "inputs": metadata["inputs"]}
 
 
@@ -684,7 +654,7 @@ def _expect_member_roster(unit, members, shape, *, count, pattern, where):
                 or member["unit"] not in _member_unit_names(unit, expert, role)
                 or member["format"] != shape["format"]):
             raise ValueError("native MoE expert-role member ordering/format differs")
-        # The member's own shape is the CONTAINER: a Tessera checkpoint holds
+        # The member's own shape is the CONTAINER: a routed checkpoint holds
         # one whole unit per role whatever world serves it, so the module's
         # geometry is what the wire identity names. This rank's own cut is the
         # render, and a roster that claimed it here would describe the shard as
@@ -875,7 +845,7 @@ def _validate_original_source_acquisition(capture, *, source_model_identity,
     from .source_generation import (_control, _session, _full_calibration, _binding,
         ORIGINAL_AUTHORITY_KEYS, ORIGINAL_STATIC_AUTHORITY_KEYS, normalize_original_source_static_authority)
     from .stage_inputs import require_source_identity
-    from .tessera_calibration_cache import validate_original_source_material_receipt
+    from .calibration_capture_cache import validate_original_source_material_receipt
 
     if (expected_original_authority is None or expected_original_session is None
             or original_source_authority is None or source_model_identity is None
@@ -1116,201 +1086,62 @@ def packed_reference(experts_module, x, ids, weights, gate_up_weight, down_weigh
         intermediate_quantize=lambda value: _activation_qdq(value, spec, cache.activation_max_abs or {}, intermediate_unit))
 
 
-def prepare_moe_inputs(cache, source_weights, phase_tensors, *, unit, members, shape, routing,
-                       calibration_receipt, routing_capture, experts_module, profile,
-                       wire_blobs, wire_records, encoding_identities, numerics,
-                       max_resident_bytes, max_temporary_bytes, runtime_image, serving_config_sha256, probe_request,
-                       format_name=FORMAT, probe_calibration_receipt=None, probe_scope=None,
-                       quality_prepared=None, quality_source_model=None, retain_source_tensors=True):
-    """Prepare one complete routed reference from existing resident PWC data.
+def validate_native_numerics(error, numerics, *, phase, kind, exact=False):
+    """The shared frozen numerical gate for dense and whole routed operators.
 
-    Member records explicitly declare the expert/role order. Source tensors and
-    producer encoding identities are independent inputs; they must not be copied
-    from an unverified wire record. The caller pins their source artifact bytes.
+    ``exact`` is the activation representation's gate and it has no tolerance.
+    Given the same ``x``, the same ``G`` and a bit-identical stored scale, the
+    two sides compute the same integer code; the honest per-element bound is
+    zero.  The comparison is reported on dequantised bf16, but with a fixed
+    scale the dequantisation is injective over the sixteen codes -- adjacent
+    E2M1 magnitudes differ by at least 33% relative and bf16's spacing is
+    2^-7, so distinct codes stay distinct through the cast -- which makes
+    exact value agreement exact CODE agreement, up to the two zero codes that
+    dequantise to the same number and that no GEMM can tell apart.
+
+    So a nonzero ``max_abs_error`` here is a wrong activation, not a rounding
+    epsilon, and there is no value of ``atol`` that separates the two.  On
+    2026-09-13 the tolerance let ``v_proj`` decode through at 0.0078125 while
+    ``o_proj`` (0.0957) and ``v_proj`` prefill (0.1436) failed -- three code
+    flips, one verdict apart, decided by a constant derived from nothing.
     """
-    import torch
-    from tessera.cached_unit import verify_cached_unit, tensor_identity as producer_tensor_identity
-    from . import format_registry as fr
-    from .joint_aura import activation_identity, prefetch_joint_cache
-    from .production_weight_cache import ProductionWeightCache, _cb_cache_tensor_identity
-    from .routed_experts import PACKED_EXPERTS_FORWARD_OPERATION_ID
-    _no_preclip()
-    format_name = owner_format(shape, format_name)
-    shape = {**shape, "format": format_name}
-    execution = owner_execution(shape, format_name=format_name)
-    rank_local = shape.get("tensor_parallel", 1) > 1
-    if rank_local and (quality_prepared is None or quality_source_model is None):
-        raise ValueError("native rank-local preparation requires independently bound "
-                         "full-quality preparation")
-    _member_roster(unit, members, shape)
-    validate_routing(routing)
-    _calibration_and_capture(calibration_receipt, routing_capture, unit=unit, shape=shape, routing=routing)
-    _probe_calibration({"calibration": calibration_receipt, "probe_calibration": probe_calibration_receipt,
-                        "probe_scope": probe_scope})
-    if set(numerics) != {"atol", "rtol"}:
-        raise ValueError("native MoE needs predeclared numerical tolerances")
-    for name, value in numerics.items():
-        _number(value, name)
-    if re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", runtime_image) is None:
-        raise ValueError("native MoE requires an immutable image RepoDigest")
-    _sha(serving_config_sha256, "serving configuration")
-    if not isinstance(cache, ProductionWeightCache):
-        raise TypeError("native MoE requires the actual ProductionWeightCache")
-    expected_profile = ("lfm2_moe" if geometry_family(shape) == "lfm2_moe_routed_stack_v1"
-                        else "glm5_next")
-    expected_experts = shape["experts"] if "experts" in shape else shape["n_routed_experts"]
-    if (profile.name != expected_profile
-            or type(experts_module).__name__ not in profile.packed_expert_module_class_names()
-            or getattr(experts_module, "num_experts", None) != expected_experts):
+    if error.get("status") != "passed" or error.get("finite") is not True:
+        raise ValueError(f"{phase}: refused native {kind} comparison")
+    _equal({key: error[key] for key in ("atol", "rtol")}, numerics, f"{phase} tolerance")
+    if _moe_nonnegative_number(error["max_normalized_error"], "normalized numerical error") > 1:
+        raise ValueError(f"{phase}: numerical error exceeds frozen tolerance")
+    if exact and _moe_nonnegative_number(error.get("max_abs_error"), f"{kind} absolute error") != 0.0:
         raise ValueError(
-            f"native MoE reference requires the source profile's actual packed "
-            f"{expected_profile} experts module")
-    names = [member["unit"] for member in members]
-    for values in (source_weights, wire_blobs, wire_records, encoding_identities):
-        if set(values) != set(names):
-            raise ValueError("native MoE source/wire/encoding coverage must equal all declared members")
-    if set(phase_tensors) != set(PHASES) or set(routing_capture["phases"]) != set(PHASES):
-        raise ValueError("native MoE requires captured prefill and decode invocations")
-    for phase in PHASES:
-        observed = phase_tensors[phase]
-        if set(observed) != {"input", "topk_ids", "topk_weights", "source_topk_ids", "source_topk_weights"}:
-            raise ValueError("native MoE phase tensor set differs")
-        _validate_phase_tensors(observed["input"], observed["topk_ids"], observed["topk_weights"], shape, cuda=True)
-        for key in ("input", "topk_ids", "topk_weights"):
-            tensor = observed[key]
-            _equal(_cb_cache_tensor_identity(tensor), routing_capture["phases"][phase][key], f"captured {phase} {key}")
-            _equal(str(tensor.dtype), routing[{"input": "input_dtype", "topk_ids": "topk_ids_dtype",
-                                              "topk_weights": "topk_weights_dtype"}[key]], f"{phase} supplied dtype")
-            _equal(str(tensor.device), routing["device"], f"{phase} supplied device")
-        validate_transport(observed, routing_capture["phases"][phase]["transport"])
-    device = phase_tensors["prefill"]["input"].device
-    if phase_tensors["decode"]["input"].device != device:
-        raise ValueError("native MoE phases must share the resident reference device")
-    packed_bytes = sum(math.prod(container_member_shape(shape, member['role'])) * 2 for member in members)
-    # One gate/up+down pack plus the largest transient decoded member. Input,
-    # output and GEMM activations are covered separately by PB's action budget.
-    required = packed_bytes + max(math.prod(container_member_shape(shape, member['role'])) * 2 for member in members)
-    if required > _bytes(max_temporary_bytes, "temporary packing budget"):
-        raise ValueError("native MoE reference pack exceeds its explicit temporary budget")
-    prefetch = prefetch_joint_cache(cache, names, {name: [format_name] for name in names},
-                                   max_resident_bytes=max_resident_bytes)
-    spec = fr.get_format(format_name)
-    tensors, actual_members, rendered = {}, [], {}
-    for member in members:
-        name = member["unit"]
-        role = member["role"]
-        # PWC prefetch materializes disk shards on CPU. Use the same explicit
-        # device transfer as the dense native reference; preserve stored dtype.
-        source, full_render = source_weights[name], cache.get(name, format_name).to(device=device)
-        if list(full_render.shape) != container_member_shape(shape, role):
-            raise ValueError(f"{name}: PWC must retain the full quality render")
-        if rank_local:
-            rows, cols, _axis = member_window(shape, role)
-            render = full_render[rows[0]:rows[1], cols[0]:cols[1]].contiguous()
-        else:
-            render = full_render
-        # The source is the WHOLE container the wire's own identity names; the
-        # render is THIS rank's cut of it. The two are the same tensor only at a
-        # world of one, so comparing them as one shape would refuse every real
-        # TP2 panel and accept only the TP1 spelling that hides the cut.
-        if ((source.device.type not in ("cpu", "cuda") or
-             source.device.type == "cuda" and source.device != device)
-                or render.device != device or source.dtype != torch.bfloat16
-                or render.dtype != torch.bfloat16
-                or list(source.shape) != container_member_shape(shape, role)
-                or list(render.shape) != rank_local_member_shape(shape, role)
-                or not bool(torch.isfinite(source).all())
-                or not bool(torch.isfinite(render).all())):
-            raise ValueError(
-                f"native MoE source/PWC tensor is not the declared resident BF16 member: {name} "
-                f"(source {list(source.shape)} of container {container_member_shape(shape, role)}, "
-                f"render {list(render.shape)} of this rank's "
-                f"{rank_local_member_shape(shape, role)})")
-        _equal(encoding_identities[name]["source"], producer_tensor_identity(source), f"{name} encoder source")
-        _equal(encoding_identities[name]["unit"], name, f"{name} encoder unit")
-        verify_cached_unit(wire_blobs[name], wire_records[name], encoding_identities[name])
-        decoded = decoded_rank_member(wire_blobs[name], shape, role, device=device,
-                                      where=f"{name} wire/PWC")
-        _equal(_cb_cache_tensor_identity(decoded), _cb_cache_tensor_identity(render), f"{name} wire/PWC")
-        del decoded
-        activation = activation_identity(spec, cache.activation_max_abs or {}, name)
-        if activation["clip_enabled"]:
-            raise ValueError("native MoE reference refuses activation preclip")
-        if spec.static_activation_contract is not None and activation["input_global_scale"] is None:
-            raise ValueError("native A4 reference requires executed static scales")
-        actual_members.append({**member, "source_weight": _cb_cache_tensor_identity(source),
-            "rendered_weight": _cb_cache_tensor_identity(render), "activation": activation,
-            "wire": {"blob_sha256": bytes_sha256hex(wire_blobs[name]),
-                     "blob_bytes": len(wire_blobs[name]), "record": wire_records[name]}})
-        if rank_local:
-            actual_members[-1]["quality_rendered_weight"] = _cb_cache_tensor_identity(full_render)
-        if retain_source_tensors:
-            tensors["source_weight/" + name] = source
-        tensors["rendered_weight/" + name] = render
-        rendered[name] = render
-    if spec.static_activation_contract is not None:
-        for stage_roles in (("w1", "w3"), ("w2",)):
-            scales = {m["activation"]["input_global_scale"] for m in actual_members if m["role"] in stage_roles}
-            if len(scales) != 1:
-                raise ValueError("native A4 references require one executed group scale per stage")
-    quality_context = None
-    if rank_local:
-        # The historical render was qualified under the campaign's own full
-        # calibration draw, not under the bounded first-sequence probe screen,
-        # so the parent receipt is what the qualification is bound to.
-        quality_members, quality_context = _qualified_quality_members(
-            quality_prepared, members=actual_members, source_model=quality_source_model,
-            calibration=calibration_receipt)
-        for member in actual_members:
-            quality = quality_members[member["unit"]]
-            _equal(member["quality_rendered_weight"], quality["rendered_weight"],
-                   f"{member['unit']} actual full PWC render")
-            member["rank_render_proof"] = _rank_render_proof(member, shape, quality)
-    # Reuse the format/profile's declared gate/up roles. This pack is discarded
-    # before the producer's native preparation and never persisted as a cache.
-    roster = _shape_for_roster(shape)
-    # THIS rank's own width and THIS roster's own member names: the pack holds
-    # the rank-local experts the render loop just checked, and a member spelled
-    # in the source's projection vocabulary must be found by the name it
-    # declares rather than by a name this module would have invented.
-    width = member_intermediate_width(shape)
-    by_role = {(member["expert"], member["role"]): member["unit"] for member in members}
-    with torch.inference_mode():
-        gate_up = torch.empty(roster["experts"], 2 * width, shape["hidden_size"],
-                              dtype=torch.bfloat16, device=device)
-        for expert in range(roster["experts"]):
-            for role_index, role in enumerate(ROLES[:2]):
-                gate_up[expert, role_index * width:(role_index + 1) * width].copy_(
-                    rendered[by_role[(expert, role)]])
-        down = torch.stack([rendered[by_role[(expert, "w2")]] for expert in range(roster["experts"])])
-        phases = {}
-        from .perturbed_x_cache import _activation_qdq
-        for phase in PHASES:
-            values = {key: phase_tensors[phase][key] for key in ("input", "topk_ids", "topk_weights")}
-            output = packed_reference(experts_module, values["input"], values["topk_ids"], values["topk_weights"],
-                                      gate_up, down, spec=spec, cache=cache,
-                                      input_unit=by_role[(0, "w1")], intermediate_unit=by_role[(0, "w2")])
-            qdq = _activation_qdq(values["input"], spec, cache.activation_max_abs or {}, by_role[(0, "w1")])
-            for key, value in {**values, "reference_qdq": qdq, "reference_output": output}.items():
-                tensors[f"{phase}.{key}"] = value
-            phases[phase] = {"m": values["input"].shape[0], "transport": routing_capture["phases"][phase]["transport"], **{key: _cb_cache_tensor_identity(tensors[f"{phase}.{key}"])
-                for key in ("input", "topk_ids", "topk_weights", "reference_qdq", "reference_output")}}
-    del gate_up, down
-    reference_file = Path(inspect.getfile(type(experts_module)))
-    return {"schema": INPUT_SCHEMA, "unit": unit, "format": format_name, "shape": dict(shape),
-            **({"source_acquisition":routing_capture["source_acquisition"]} if "source_acquisition" in routing_capture else {}),
-            **({"quality_preparation": quality_context} if quality_context is not None else {}),
-            "members": actual_members, "profile_role_order": list(ROLES), "routing": dict(routing), "execution": execution,
-            "calibration": calibration_receipt, "probe_calibration": probe_calibration_receipt,
-            "probe_scope": probe_scope, "routing_capture": routing_capture,
-            "routing_capture_sha256": joint_identity_sha256(routing_capture),
-            "numerics": dict(numerics), "runtime_image": runtime_image, "serving_config_sha256": serving_config_sha256, "probe_request": probe_request,
-            "reference": {"operation": PACKED_EXPERTS_FORWARD_OPERATION_ID,
-                          "module_class": f"{type(experts_module).__module__}.{type(experts_module).__qualname__}",
-                          "module_source_sha256": bytes_sha256hex(reference_file.read_bytes()),
-                          "profile": profile.name, "temporary_pack_bytes": packed_bytes,
-                          "activation_preclip": False, "format": format_name},
-            "prefetch": prefetch, "phases": phases}, tensors
+            f"{phase}: the runtime's {kind} differs from PrismaQuant's by "
+            f"{error['max_abs_error']!r}. With a bit-identical stored scale "
+            "that is at least one E2M1 code flipped, not a rounding "
+            "difference: the priced activation residual and the executed one "
+            "are different objects (RobTand/prismaquant#567, principle 8). "
+            "Fix the oracle against the runtime's published quantiser table; "
+            "widening a tolerance here admits a wrong activation.")
+
+
+def native_operator_measurement(timing, *, path, expected_sha256):
+    """Keep exact repeated whole-apply observations through the existing type."""
+    if timing.get("sample_unit") != "single_apply":
+        raise ValueError("native timing is not repeated individual operator invocations")
+    return OperatorMeasurement.from_dict({key: timing[key] for key in
+        ("method", "samples_ms", "warmup_iterations")} | {
+            "receipt_path": str(path), "receipt_sha256": expected_sha256})
+
+
+def native_operator_scratch(bound, *, phase):
+    """Read the producer's conservative two-domain bound; retain its scope."""
+    if (not isinstance(bound, dict) or bound.get("status") != "complete_operator_bound"
+            or bound.get("full_model_fixed_resources_complete") is not False
+            or bound.get("composition") != "sum_of_independent_peaks_including_output"):
+        raise ValueError(f"{phase}: native resource scope/bound mismatch")
+    native = _moe_byte_count(bound["external_native_peak_bytes"], "external native peak")
+    torch_peak = _moe_byte_count(bound["torch_peak_increment_bytes"], "torch peak")
+    scratch = _moe_byte_count(bound["peak_scratch_bytes"], "scratch")
+    if scratch != native + torch_peak:
+        raise ValueError(f"{phase}: resource peaks do not compose to the declared bound")
+    return scratch
 
 
 def validate_transport(values, transport):
@@ -1362,7 +1193,7 @@ def _transport_identity(phase):
             _equal(source, supplied, f"{name} unchanged transport")
 
 
-#: What this reader consumes from Tessera's published routed-MoE records; the
+#: What this reader consumes from the published routed-MoE records; the
 #: rule is the dense reader's (#1548, #1565). An empty workspace slot is the one
 #: place a missing field is the meaning: it must not carry an allocated slot's
 #: geometry, whatever else a runtime adds to it.
@@ -1383,14 +1214,14 @@ MOE_RECEIPT_PHASE_FIELDS = ("input", "topk_ids", "topk_weights", "reference_qdq"
 
 
 def _workspace_identity(workspace):
-    if (workspace.get("schema") != "tessera.native_moe_workspace.v1"
+    if (workspace.get("schema") != "pqx.native_moe_workspace.v1"
             or workspace.get("owner") != "vllm.WorkspaceManager"
             or type(workspace.get("num_ubatches")) is not int or workspace["num_ubatches"] != 1
             or type(workspace.get("num_lanes")) is not int or workspace["num_lanes"] != 1
             or workspace.get("locked") is not True or not isinstance(workspace.get("slots"), list)):
         raise ValueError("native MoE workspace is not a frozen single-lane runtime allocation")
     _admit(workspace, "MoE workspace", WORKSPACE_FIELDS)
-    _bytes(workspace["resident_bytes"], "workspace resident")
+    _moe_byte_count(workspace["resident_bytes"], "workspace resident")
     seen = set()
     for slot in workspace["slots"]:
         index = slot["index"]
@@ -1405,7 +1236,7 @@ def _workspace_identity(workspace):
             continue
         _admit(slot, "MoE workspace slot", WORKSPACE_SLOT_FIELDS)
         for name in ("storage_bytes", "logical_bytes", "storage_offset"):
-            _bytes(slot[name], f"workspace {name}")
+            _moe_byte_count(slot[name], f"workspace {name}")
         if (slot["device"] != "cuda:0" or not isinstance(slot["dtype"], str)
                 or not isinstance(slot["shape"], list) or not isinstance(slot["stride"], list)
                 or len(slot["shape"]) != len(slot["stride"])
@@ -1483,18 +1314,11 @@ def _qualified_source_execution(inputs, probe, path, expected_sha256):
 def validate_compact_native_route(inputs, route):
     """Check preflight route facts without importing the serving runtime.
 
-    Tessera checks the actual launch against its own versioned table. This
-    consumer checks that the frozen declaration has the format's same owner
-    and activation contract, and explicitly refuses stock materialisation.
+    The receipt must bind the same family and activation as the selected format.
     """
-    fmt = inputs["format"]
-    families = (("TESSERA_E2M1_", "TESSERA_NVFP4", "e2m1_group16_ue4m3_static"),
-                ("TESSERA_E4M3_", "TESSERA_FP8", "fp8_per_token_dynamic"),
-                ("TESSERA_BF16_", "TESSERA_BF16", "bf16_unquantized"))
-    matches = [(family, contract) for prefix, family, contract in families if fmt.startswith(prefix)]
-    if len(matches) != 1:
+    family, contract = format_operator(inputs["format"])
+    if family not in ("PQ_FP4", "PQ_FP4_K1", "PQ_FP8", "PQ_BF16"):
         raise ValueError("whole native owner format has no declared family")
-    family, contract = matches[0]
     if (route.get("kind") != "moe" or route.get("policy") != f"{family}:resident"
             or route.get("contract") != contract):
         raise ValueError("native MoE route family/residency/activation differs")
@@ -1515,7 +1339,7 @@ def freeze_moe_panel(inputs, preflight, cost_rows, *, cost_sha256,
     _sha(cost_sha256, "cost payload")
     if inputs.get("schema") != INPUT_SCHEMA:
         raise ValueError("native MoE input schema unsupported")
-    if (preflight.get("schema") != "tessera.native_moe_preflight.v1"
+    if (preflight.get("schema") != "pqx.native_moe_preflight.v1"
             or preflight.get("status") != "untimed_preparation"):
         raise ValueError("native MoE panel requires untimed producer preparation")
     _admit(preflight, "MoE preflight", MOE_PREFLIGHT_FIELDS)
@@ -1623,7 +1447,7 @@ def freeze_moe_panel(inputs, preflight, cost_rows, *, cost_sha256,
     if route.get("decoder") == "torch_materialize_stock":
         # Retain historical FP8 receipt intake. New packed execution preparation
         # explicitly refuses this route in validate_compact_native_route.
-        for key, expected in (("kind", "moe"), ("policy", "TESSERA_FP8:resident"),
+        for key, expected in (("kind", "moe"), ("policy", "PQ_FP8:resident"),
                               ("contract", "fp8_per_token_dynamic")):
             _equal(route[key], expected, f"native route {key}")
         if not isinstance(route["symbol"], str) or re.fullmatch(r"vllm\.fused_moe\.modular_kernel:.+", route["symbol"]) is None:
@@ -1684,15 +1508,10 @@ def consume_moe_receipt(path, *, expected_sha256, expected_panel, memory_trace_p
     rule for it is invented here; the observation remains inadmissible as a
     complete allocator runtime table.
     """
-    from .native_operator_panel import (native_operator_measurement, native_operator_scratch,
-                                        validate_native_numerics)
     raw = Path(path).read_bytes()
     _equal(bytes_sha256hex(raw), _sha(expected_sha256, "receipt"), "receipt file")
     receipt = json.loads(raw)
-    if receipt.get("schema") == "prismaquant.native_moe_late_binding.v1":
-        from .native_panel_binding import resolve_execution_binding
-        receipt = resolve_execution_binding(receipt, expected_panel)
-    if (receipt.get("schema") != "tessera.native_moe_operator_receipt.v1"
+    if (receipt.get("schema") != "pqx.native_moe_operator_receipt.v1"
             or receipt.get("status") != "timing_admissible"):
         raise ValueError("native MoE receipt has no admitted whole-apply observation")
     if expected_panel.get("schema") != PANEL_SCHEMA:
@@ -1731,7 +1550,7 @@ def consume_moe_receipt(path, *, expected_sha256, expected_panel, memory_trace_p
     resources = _admit(receipt["resources"], "MoE receipt resources", MOE_RESOURCE_FIELDS,
                        MOE_RESOURCE_OPTIONAL_FIELDS)
     complete = resources.get("status") == "complete_operator_bound"
-    workspace_bytes = _bytes(resources["workspace_resident_bytes"], "runtime workspace resident")
+    workspace_bytes = _moe_byte_count(resources["workspace_resident_bytes"], "runtime workspace resident")
     _equal(workspace_bytes, expected_panel["workspace"]["resident_bytes"], "workspace accounting")
     _equal(resources["workspace_sha256"], expected_panel["workspace_sha256"], "resource workspace")
     if complete:
@@ -1776,8 +1595,8 @@ def consume_moe_receipt(path, *, expected_sha256, expected_panel, memory_trace_p
             "panel_sha256": joint_identity_sha256(expected_panel), "receipt_sha256": expected_sha256,
             "cost_sha256": expected_panel["cost_sha256"], "probe_scope": expected_panel.get("probe_scope"),
             "phases": observations,
-            "serialized_unit_bytes": sum(_bytes(member["wire"]["blob_bytes"], "member wire") for member in members),
-            "resident_bytes": _bytes(resources["resident_bytes"], "native layer resident"),
+            "serialized_unit_bytes": sum(_moe_byte_count(member["wire"]["blob_bytes"], "member wire") for member in members),
+            "resident_bytes": _moe_byte_count(resources["resident_bytes"], "native layer resident"),
             "workspace_resident_bytes": workspace_bytes, "workspace_sha256": expected_panel["workspace_sha256"],
             "full_model_resources": None, "runtime_table_admissible": False,
             "unknown": ["fixed_and_full_model_resources", "cross_operator_workspace_composition"]
@@ -1818,7 +1637,7 @@ def routed_boundary_inputs(payload, *, calibration_receipt, capture_manifest, de
         _equal(capture_manifest["authority"], expected_original_authority, "independently expected capture authority")
         _equal(capture_manifest["session"], expected_original_session, "independently expected capture session")
         _equal(capture_manifest["calibration"], calibration_receipt, "scoped original full calibration")
-    elif (capture_manifest.get("schema") != "prismaquant.tessera_calibration_cache.v2"
+    elif (capture_manifest.get("schema") != "prismaquant.calibration_cache.v2"
           or capture_manifest.get("status") != "complete"):
         raise ValueError("native MoE requires an original PAC boundary and canonical capture v2")
     shape, unit = metadata["shape"], metadata["unit"]

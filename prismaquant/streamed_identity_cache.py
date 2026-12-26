@@ -21,7 +21,7 @@ def stat_fingerprint(path: str | Path, observed: os.stat_result) -> dict[str, ob
     """The six-field stat record of one source shard, from a stat taken by the caller.
 
     One constructor for every cache that records or compares shard stats (the
-    streamed identity cache, the capture owner's adoption, Tessera's digest
+    streamed identity cache, the capture owner's adoption, the producer's digest
     adoption), so the fields and their types cannot drift between them.
     """
     return {

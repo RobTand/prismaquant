@@ -68,7 +68,7 @@ def roster(study: Path, report: dict) -> list[dict]:
 def verify_declared_anchor_predictions(dataset_npz: Path, study: Path, models: list[dict], *, stage: str) -> None:
     with np.load(dataset_npz, allow_pickle=False) as archive:
         rates, values = archive["rates"], archive["values"]
-        selected = ((archive["families"] == "TESSERA_E4M3_K1")
+        selected = ((archive["families"] == "PQ_FP8")
                     & (archive["roles"] == "expert"))
         final = np.asarray(archive["layers"], dtype=np.int64) % 5 == 3
         selected &= final if stage == "final" else ~final

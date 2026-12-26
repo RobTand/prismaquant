@@ -1,7 +1,6 @@
 # Streamed gold companion — 2026-09-08
 
-The first release objective is one measured bitrate-matched GLM Tessera/EXL3
-comparison. This instrument supplies a shared authenticated teacher; it does
+The study aimed to compare GLM with EXL3 at the same bitrate. This instrument supplies a shared authenticated teacher; it does
 not establish either engine's superiority. Six-variant allocation is deferred.
 
 The BF16 source exceeds the resident memory of one or two Sparks. The existing
@@ -88,21 +87,18 @@ audit also verifies canonical CAS receipt and result bytes. The failed action
 has no successful CAS receipt. Additional review-driven identity checks and
 shared-reader integration require final validation after this initial result.
 
-The existing generic teacher-payload contract file was also collected explicitly
-from `archive/gridbook_lane_2026-09-02/tests/test_full_kl_teacher_payload.py`;
-it imports the live tools directly. PB action
+The historical teacher-payload test action
 `69a5591d1e0565b28d077ed486484c6d8588869212716bc66b91533b44e2a1d7`
 passed all 44 tests with zero skips, including the SciPy statistic comparison,
 in 41.12 seconds. DL CPU4/native1 used 6,220,759,040 peak cgroup bytes under
-12 GiB admission. Its CAS receipt, actual result and source bundle are verified
-in `legacy-contract-audit.json`. The separate archived full-KL math file with a
+12 GiB admission. The audit verified its receipt, result and source bundle. The separate archived full-KL math file with a
 path-based collection skip was not counted as validation.
 
 
 The model-bound reader implementation is integrated from `1a41c04c`, with
 canonical cached Salesforce/WikiText fingerprint fix `ddb9e2af`. The accepted
 materialization locator is
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/model-bound-wikitext-inputs-01/glm-wikitext-inputs.v2.json`,
+`glm-canonical-census-20260908/model-bound-wikitext-inputs-01/glm-wikitext-inputs.v2.json`,
 SHA `eb7c36a6211796bdaf523c20ca3583cbe4794e9583a11f3ec5f124641b374652`.
 Raman owns its PB materialization and source/CAS audits. Its full-KL tensor SHA
 is `d6549876d0bdef6ab5c5882003447ab4cd1df9bb05f1b4190ae4ed6294f595aa`.

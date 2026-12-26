@@ -181,7 +181,7 @@ class FluxJobsTests(unittest.TestCase):
 
     def test_each_host_owns_its_container_and_collect_checks_both(self):
         from prismaquant import native_results
-        from tools.tessera_campaign_container import native_admission
+        from prismaquant.pact_campaign_container import native_admission
 
         self.profile.update(config_sha256='c' * 64, r_sha256='d' * 64)
         hosts = ['sparky', 'sparklina']
@@ -365,7 +365,7 @@ class FluxJobsTests(unittest.TestCase):
 
     def test_a_row_passes_its_stage_b_spill_settings_in_checked_form_only(self):
         # #6312: the preflight of a native row refused a declared Stage B spill, as it refuses each application setting.
-        from tools import tessera_campaign_container as adapter
+        from prismaquant import pact_campaign_container as adapter
         names = (*adapter.STAGE_B_SPILL_ENV, adapter.SCRATCH_TIERS_ENV)
         tiers = json.dumps([{'path': '/scratch/nvme', 'bytes_per_second': 1.5e9, 'max_bytes': 1 << 30}])
         declared = dict(zip(names, ('/scratch/spill', '4096', tiers)))
@@ -426,7 +426,7 @@ class FluxJobsTests(unittest.TestCase):
     def test_a_worker_is_admitted_with_the_spill_settings_of_its_saved_launch_only(self):
         # #6312 R1: the admission of a worker rebuilt the saved launch without its spill settings, so each row with
         # a Stage B spill was refused in its own job.
-        from tools import tessera_campaign_container as adapter
+        from prismaquant import pact_campaign_container as adapter
         root, ceiling, listed = (*adapter.STAGE_B_SPILL_ENV, adapter.SCRATCH_TIERS_ENV)
         spill = {root: '/scratch/spill', ceiling: '4096'}
         rdma = spill | {listed: json.dumps([
@@ -697,7 +697,7 @@ esac
 
     def test_real_container_admission_consumes_real_launch_profile(self):
         from prismaquant import native_results
-        from tools.tessera_campaign_container import native_admission
+        from prismaquant.pact_campaign_container import native_admission
 
         self.live_instance()
         with self.mock_instance(), patch.object(jobs, '_source_identity', return_value=self.source):
@@ -1129,7 +1129,7 @@ esac
         self.assertTrue(json.loads((self.record / 'cleanup.json').read_text())['removed'])
 
     def test_launcher_allow_lists_have_no_secret_like_names(self):
-        from tools import tessera_campaign_container as adapter
+        from prismaquant import pact_campaign_container as adapter
         from prismaquant import staged_manifest
         names = {*jobs._environment(self.record, {'XDG_RUNTIME_DIR': '/run/user/1000'}),
                  *adapter.AMBIENT_SETTINGS, *adapter.BOUNDED_CAPTURE_ENV,

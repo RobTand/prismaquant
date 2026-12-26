@@ -191,11 +191,10 @@ def _assert_reuse(selected, original, change):
 
 def test_assignment_reader_refuses_nonexportable_selection_request(tmp_path):
     from prismaquant.layer_config import load_assignment
-    from prismaquant.tessera_materialization import REQUEST_SCHEMA
 
     path = tmp_path / "selection.json"
     path.write_text(json.dumps({
-        "schema": REQUEST_SCHEMA,
+        "schema": "fixture.selection_request.v1",
         "status": "selection_only_nonexportable",
         "assignment": {"q": "NVFP4"},
     }))

@@ -2,7 +2,7 @@
 
 The existing MTP group-product selector owns the numerical choice. This
 handoff only binds its explicit fixed group formats to a fresh body-only layer
-config and then uses the existing M3 receipt backfill for exact cached wires.
+config.
 """
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ from pathlib import Path
 
 from prismaquant import format_registry as fr
 from prismaquant.allocator_candidates import selection_serving_lane_provenance
-from prismaquant.allocator import _mtp_rung_attestation, _mtp_scope_inputs
 from prismaquant.cost_stage_checkpoint import publish_new_bytes
 from prismaquant.digests import DIRECT_ASCII_SPACED_LAX, bytes_sha256hex
 from prismaquant.footprint import (
@@ -21,13 +20,12 @@ from prismaquant.footprint import (
     whole_artifact_budget_stamp,
 )
 from prismaquant.glm_mtp_selection import (
-    add_mtp_scope_arguments, backfill_mtp_selection_wires, load_mtp_cost, select_mtp_rungs,
+    add_mtp_scope_arguments, load_mtp_cost, select_mtp_rungs,
 )
 from prismaquant.model_profiles import detect_profile
 from prismaquant.layer_config import canonicalize_format
 from prismaquant.serving_profiles import load_serving_profile
-from prismaquant.tessera_lane import allocation_allowability_arguments, allocation_rung_allowability
-from prismaquant.tessera_serving_scope import (
+from prismaquant.serving_scope import (
     add_serving_scope_arguments, scope_provenance, serving_scope_tp_degree, serving_target_from_args,
     unit_structure_from_profile,
 )
@@ -52,19 +50,17 @@ def main() -> int:
     parser.add_argument("--output", required=True)
     add_serving_scope_arguments(parser)
     add_mtp_scope_arguments(parser)
-    allocation_allowability_arguments(parser)
     args = parser.parse_args()
 
     output = Path(args.output)
     if output.exists():
         parser.error("output already exists; historical inputs are immutable")
     body_path = Path(args.body_layer_config)
-    cost_path = Path(args.mtp_joint_cost)
     body_raw = body_path.read_bytes()
     if bytes_sha256hex(body_raw) != args.expect_body_sha256:
         parser.error("body layer config differs from expected bytes")
     try:
-        cost = load_mtp_cost(cost_path, expected_sha256=args.expect_cost_sha256)
+        cost = load_mtp_cost(args.mtp_joint_cost, expected_sha256=args.expect_cost_sha256)
     except ValueError as error:
         parser.error(str(error))
     body = json.loads(body_raw)
@@ -76,7 +72,7 @@ def main() -> int:
     body_meta = body["__prismaquant__"]
     if body_meta.get("target_profile") != args.target_profile:
         parser.error("body target profile differs from MTP serving target")
-    body_scope = body_meta.get("tessera_serving_scope")
+    body_scope = body_meta.get("serving_scope")
     body_lane = body_meta.get("serving_lane_provenance")
     if (not isinstance(body_scope, dict) or
             not isinstance(body_scope.get("by_unit"), dict) or
@@ -96,12 +92,22 @@ def main() -> int:
         args, target_platform=load_serving_profile(args.target_profile).target_platform)
     if target is None:
         parser.error("MTP serving target must be explicit")
-    stats, contexts = _mtp_scope_inputs(payload, target, profile, routing=args.mtp_routing)
+    contexts = {name: target.context(unit_structure_from_profile(name, profile))
+                for name in payload["costs"]}
+    stats = {name: {"unit_structure": ctx.structure} for name, ctx in contexts.items()}
+    if args.mtp_routing is not None:
+        for row in stats.values():
+            if row["unit_structure"] == "routed_moe":
+                row["routing"] = args.mtp_routing
+
+    def eligible(unit, rung):
+        return fr.format_is_producer_eligible(rung, context_by_unit={unit: contexts[unit]})
+
     record = select_mtp_rungs(
         payload, byte_budget=args.mtp_byte_budget, constants=constants,
-        fixed_formats=fixed, eligible=_mtp_rung_attestation(target, profile),
+        fixed_formats=fixed, eligible=eligible,
         stats=stats, context_by_unit=contexts, target_profile=args.target_profile,
-        rung_allowability=allocation_rung_allowability(args), allowability_m=args.mtp_regime,
+        allowability_m=args.mtp_regime,
         allowability_tensor_parallel=body_tp)
     assignment = record.pop("assignment")
     if set(assignment) & set(body):
@@ -130,8 +136,8 @@ def main() -> int:
     complete_assignment = {name: canonicalize_format(value) for name, value
                            in result.items() if name != "__prismaquant__"}
     body_scope_names = set(body_scope["by_unit"])
-    contexts = {name: target.context(unit_structure_from_profile(name, profile))
-                for name in body_scope_names | set(assignment)}
+    contexts.update({name: target.context(unit_structure_from_profile(name, profile))
+                     for name in body_scope_names})
     combined_scope = scope_provenance(target, contexts, tp_degree=body_tp)
     if (combined_scope["target"] != body_scope["target"] or
             any(combined_scope["by_unit"][name] != body_scope["by_unit"][name]
@@ -157,7 +163,7 @@ def main() -> int:
                       + sum(fmt == "BF16" for fmt in assignment.values()),
     }
     result["__prismaquant__"] = {**body_meta,
-        "tessera_serving_scope": combined_scope,
+        "serving_scope": combined_scope,
         "serving_lane_provenance": combined_lane,
         "assignment_payload_bits_total": (
             float(body_meta["assignment_payload_bits_total"])
@@ -169,8 +175,8 @@ def main() -> int:
             selection_assignment=complete_assignment,
             excluded_source_prefixes=(
                 original_budget.get("excluded_source_prefixes") or ())),
-        "mtp_selection": {**record, "cost_path": str(cost_path),
-                          "units": len(assignment),
+        "mtp_selection": {**record, "cost_path": cost.path,
+                          "mtp_joint_cost_sha256": cost.sha256, "units": len(assignment),
                           "budget_rebase": {
                               "schema": "prismaquant.mtp_budget_rebase.v1",
                               "body_export": str(Path(args.observed_body_export).resolve()),
@@ -182,7 +188,6 @@ def main() -> int:
                               "mtp_source_bf16_bytes": mtp_source_bytes,
                               "mtp_selected_wire_and_source_bytes": selected_bytes,
                           }}}
-    result = backfill_mtp_selection_wires(result, cost)
     if any(result[name] != value for name, value in body.items()
            if name != "__prismaquant__"):
         raise ValueError("MTP selection changed a body format")
@@ -191,7 +196,6 @@ def main() -> int:
         parser.error("output already exists; refusing overwrite")
     print(DIRECT_ASCII_SPACED_LAX.text({"output": str(output), "sha256": bytes_sha256hex(raw),
         "body_sha256": args.expect_body_sha256, "mtp_cost_sha256": cost.sha256,
-        "selected_mtp_wires": len(result["__prismaquant__"]["mtp_selection"]["mtp_expert_wires"]),
         "rung": record["rung"], "resident_bytes": record["resident_bytes"], "E": record["E"],
         "whole_artifact_payload_bytes": payload_bytes, "whole_artifact_reserve_bytes": reserve_bytes,
         "whole_artifact_budget_bytes": args.whole_artifact_budget_bytes}))

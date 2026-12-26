@@ -2,20 +2,19 @@
 from __future__ import annotations
 
 import hashlib
-from importlib import metadata
 import io
 import json
 from pathlib import Path
 import shutil
-import sys
 import tarfile
 
 import pytest
 
-from prismaquant import digests, runtime_provenance, tessera_reader
+from prismaquant import digests, runtime_provenance
 from prismaquant.measured_runtime_prices import RuntimePriceError, identity_sha256, parse_runtime_context
 
 
+SOURCE_SUFFIXES = {".py", ".cu", ".cuh", ".cpp", ".h"}
 V1 = 'prismaquant.source_tree.v1'
 V2 = 'prismaquant.source_tree.v2'
 CPP = (b'constexpr char embedded[] = R"BIN(before\0after)BIN";\n'
@@ -28,7 +27,7 @@ CPP = (b'constexpr char embedded[] = R"BIN(before\0after)BIN";\n'
 def legacy(files):
     result = hashlib.sha256()
     for name in sorted(files, key=Path):
-        if Path(name).suffix in tessera_reader.SOURCE_SUFFIXES:
+        if Path(name).suffix in SOURCE_SUFFIXES:
             result.update(name.encode('utf-8') + b'\0' + files[name] + b'\0')
     return result.hexdigest()
 
@@ -36,42 +35,29 @@ def legacy(files):
 def framed(files):
     result = hashlib.sha256(V2.encode('ascii') + b'\0')
     for name in sorted(files, key=lambda name: name.encode('utf-8')):
-        if Path(name).suffix in tessera_reader.SOURCE_SUFFIXES:
+        if Path(name).suffix in SOURCE_SUFFIXES:
             encoded, content = name.encode('utf-8'), files[name]
             result.update(len(encoded).to_bytes(8, 'big') + encoded)
             result.update(len(content).to_bytes(8, 'big') + content)
     return result.hexdigest()
 
 
-def profiles(caller, files, root):
-    if caller == 'producer':
-        return runtime_provenance._source_profiles(files)
-    root.mkdir()
-    for name, raw in files.items():
-        path = root / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(raw)
-    return tessera_reader._source_tree_profiles(root)[0]
-
-
-@pytest.mark.parametrize('caller', ['producer', 'reader'])
-def test_counterexample_keeps_v1_but_separates_v2(tmp_path, caller):
+def test_counterexample_keeps_v1_but_separates_v2():
     merged = {'__init__.py': b'', 'a.py': b'first\0b.py\0second'}
     split = {'__init__.py': b'', 'a.py': b'first', 'b.py': b'second'}
-    left = profiles(caller, merged, tmp_path / 'merged')
-    right = profiles(caller, split, tmp_path / 'split')
+    left = runtime_provenance._source_profiles(merged)
+    right = runtime_provenance._source_profiles(split)
     assert left[V1] == right[V1] == legacy(split)
     assert left[V2] == framed(merged) != framed(split) == right[V2]
 
 
-@pytest.mark.parametrize('caller', ['producer', 'reader'])
-def test_legitimate_cpp_nul_is_accepted_and_stable(tmp_path, caller):
+def test_legitimate_cpp_nul_is_accepted_and_stable():
     files = {'__init__.py': b'', 'embedded.cpp': CPP}
     expected = {V1: '02f1f416bc3b045161dd9e984b7431c3219c71e0812a2280f4c855cdedc4c0d9',
                 V2: framed(files)}
     assert len(CPP) == 196 and CPP.count(b'\0') == 1
-    assert profiles(caller, files, tmp_path / 'first') == expected
-    assert profiles(caller, files, tmp_path / 'second') == expected
+    assert runtime_provenance._source_profiles(files) == expected
+    assert runtime_provenance._source_profiles(files) == expected
 
 
 def test_byte_order_u64_lengths_and_profile_tag():
@@ -104,36 +90,6 @@ def test_gate_v2_mismatch_fails_even_when_v1_matches():
 def test_gate_refuses_malformed_or_unrecognized_profiles(bad):
     with pytest.raises(ValueError):
         digests.compare_source_profiles(bad, {V1: 'a' * 64})
-
-
-def test_reader_reports_legacy_framing_and_dual_profiles(tmp_path):
-    root = tmp_path / 'tessera'
-    root.mkdir()
-    (root / '__init__.py').write_text('MARKER = "reader"\n# source-profile metadata regression\n')
-    (root / 'cached_unit.py').write_text('def verify_cached_unit(*args): return __name__, args\n')
-    (root / 'unit_artifact.py').write_text(
-        'def read_unit_artifact(*args, **kwargs): return __name__, args, kwargs\n')
-    both = tessera_reader._source_tree_profiles(root)[0]
-    declared = {'path': str(root), 'source_sha256': both[V1]}
-    namespace = 'tessera_reader_' + both[V2]
-    assert namespace not in sys.modules
-    try:
-        reader = tessera_reader.load_declared_reader(declared)
-        assert reader is not None
-        assert reader.identity['source_framing']['status'] == 'legacy_framing'
-        assert reader.identity['source_profiles'] == both
-        dual = tessera_reader.load_declared_reader({**declared, 'source_profiles': both})
-        assert dual is not None
-        assert dual.identity['source_framing']['status'] == 'framed_v2'
-        with pytest.raises(ValueError, match='v2.*mismatch'):
-            tessera_reader.load_declared_reader({**declared, 'source_profiles': {**both, V2: '0' * 64}})
-    finally:
-        for name in tuple(sys.modules):
-            if name == namespace or name.startswith(namespace + '.'):
-                del sys.modules[name]
-        for finder in tuple(sys.meta_path):
-            if isinstance(finder, tessera_reader._ReaderFinder) and finder.namespace == namespace:
-                sys.meta_path.remove(finder)
 
 
 class Evidence:
@@ -179,8 +135,8 @@ def relation_inputs(tmp_path_factory):
     image_id = "sha256:" + "8" * 64
     served_artifact = root / "served-artifact"
     served_artifact.mkdir()
-    (served_artifact / "tessera_serving_manifest.json").write_text(json.dumps(
-        {"modules": {"synthetic-module": {"family": "TESSERA_BF16"}}}))
+    (served_artifact / "serving_manifest.json").write_text(json.dumps(
+        {"modules": {"synthetic-module": {"family": "PQ_BF16"}}}))
     config = evidence.put("config.json", {"runtime_image": image, "engine_args": {}, "environment": {},
         "artifact": {"path": str(served_artifact), "scope": "synthetic served artifact"}})
     package_files = {name: {"sha256": hashlib.sha256(name.encode()).hexdigest(), "bytes": len(name)}
@@ -189,7 +145,7 @@ def relation_inputs(tmp_path_factory):
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as archive:
         for name, raw in dict(source_files, **{"_dev/example.py": b"synthetic development source"}).items():
-            info = tarfile.TarInfo("src/tessera/" + name)
+            info = tarfile.TarInfo("src/pqx/" + name)
             info.size = len(raw)
             archive.addfile(info, io.BytesIO(raw))
     archive_ref = evidence.raw("plugin.tar", buffer.getvalue())
@@ -200,15 +156,15 @@ def relation_inputs(tmp_path_factory):
     installed_sha256 = installed_digest.hexdigest()
     installation = {"registry_base": image, "launcher_declared_image_id": image_id, "core_manifest_sha256": "1" * 64,
                     "core_files_unchanged": 42, "plugin_files": package_files, "plugin_source_commit": "2" * 40,
-                    "plugin_archive_sha256": archive_ref["sha256"], "plugin_entrypoints": {"tessera": "tessera.serving:register"}}
+                    "plugin_archive_sha256": archive_ref["sha256"], "plugin_entrypoints": {"pqx": "pqx.serving:register"}}
     installer = evidence.put("installation.json", installation)
-    package = {"schema": "tessera.loaded_package_identity.v1", "package_path": "/installed/tessera",
+    package = {"schema": "pqx.loaded_package_identity.v1", "package_path": "/installed/pqx",
                "installer_evidence_sha256": installer["sha256"], "encoder_source_sha256": installed_sha256,
                "package_files": package_files, "package_files_unchanged_from_installer": True,
-               "module_identity_errors": [], "loaded_tessera_modules": {
-                   name: {"file": "/installed/tessera/" + filename, "origin": "/installed/tessera/" + filename,
+               "module_identity_errors": [], "loaded_runtime_modules": {
+                   name: {"file": "/installed/pqx/" + filename, "origin": "/installed/pqx/" + filename,
                           "sha256": package_files[filename]["sha256"]}
-                   for name, filename in (("tessera", "__init__.py"), ("tessera.cached_unit", "cached_unit.py"))}}
+                   for name, filename in (("pqx", "__init__.py"), ("pqx.cached_unit", "cached_unit.py"))}}
     post_package = evidence.put("package.json", package)
     runs = {}
     for name, scope in (("native", "native_operator"), ("engine", "full_engine")):
@@ -218,11 +174,11 @@ def relation_inputs(tmp_path_factory):
         harness = evidence.raw(name + "-harness.py", b"synthetic harness source")
         analysis = evidence.raw(name + "-analysis.py", b"synthetic analysis source")
         loaded_path = "/measurement/" + name + "-observer.so"
-        base = {"schema": "tessera.native_dense_runtime.v1", "image": image,
+        base = {"schema": "pqx.native_dense_runtime.v1", "image": image,
                 "execution": {"mode": "resident", "execution_mode": "eager", "tensor_parallel": 1},
                 "gpu": {"uuid": "synthetic-gpu", "capability": [12, 1]},
                 "versions": {"torch": "synthetic"}, "arithmetic": {"tf32": False},
-                "source": {"tessera_package_sha256": installed_sha256,
+                "source": {"runtime_package_sha256": installed_sha256,
                            "runtime_contract_sha256": package_files["serving/runtime_contract.json"]["sha256"],
                            "harness_sha256": harness["sha256"]},
                 "image_declaration": {"record": {"refused": False, "present": True, "gated": True,
@@ -238,7 +194,7 @@ def relation_inputs(tmp_path_factory):
             sources["resource_analysis_source_sha256"] = analysis
             audit = {"native_returncode": 0, "manifest_sha256": "1" * 64, "stock_files_unchanged": 42}
         else:
-            raw = {"schema": "tessera.full_engine_runtime.v1", "base": base,
+            raw = {"schema": "pqx.full_engine_runtime.v1", "base": base,
                    "actual_execution": base["execution"], "configuration_sha256": config["sha256"],
                    "loaded_package": package, "execution": {"engine_args": {}, "environment": {}},
                    "source": {"full_engine_worker_sha256": harness["sha256"]},
@@ -253,7 +209,7 @@ def relation_inputs(tmp_path_factory):
                       "instrumentation": {"artifacts": {}, "libraries": [{"role": "resource_collector", "loaded_path": loaded_path,
                           "artifact": binary, "source": source, "build_receipt": build}], "python_sources": sources}}
     relation = {"schema": "prismaquant.runtime_provenance_relation.v1", "configuration": config, "image_manifest": manifest, "runs": runs,
-                "package_source": {"archive": archive_ref, "prefix": "src/tessera", "excluded_files": ["_dev/example.py"]},
+                "package_source": {"archive": archive_ref, "prefix": "src/pqx", "excluded_files": ["_dev/example.py"]},
                 "full_engine_run_id": "engine", "production_dependencies": [{"native_run_id": "native",
                     "native_path": "/usr/lib/libtorch.so", "full_engine_path": "/usr/lib/libtorch.so", "sha256": "5" * 64}],
                 "full_engine_extra_libraries": {"/usr/lib/engine-extra.so": {"sha256": "6" * 64, "scope": "full_engine"}}}
@@ -337,9 +293,9 @@ def test_runtime_relation_v2_compares_strong_profiles_not_cross_run_v1(relation_
         run['post_package'] = dict(package_ref)
         raw = evidence.get(run['runtime'])
         base = raw if name == 'native' else raw['base']
-        base['source']['tessera_package_sha256'] = '9' * 64 if name == 'native' else both[V1]
-        base['source']['tessera_package_source_profiles'] = {
-            V1: base['source']['tessera_package_sha256'], V2: both[V2]}
+        base['source']['runtime_package_sha256'] = '9' * 64 if name == 'native' else both[V1]
+        base['source']['runtime_package_source_profiles'] = {
+            V1: base['source']['runtime_package_sha256'], V2: both[V2]}
         if name == 'engine':
             raw['loaded_package'] = package
         evidence.replace(run['runtime'], raw)
@@ -352,39 +308,6 @@ def test_runtime_relation_v2_compares_strong_profiles_not_cross_run_v1(relation_
     assert all(run['source_framing']['status'] == 'framed_v2' for run in result['runs'].values())
 
 
-def test_actual_installed_git_v1_identity_is_unchanged():
-    try:
-        distribution = metadata.distribution('tessera-quant')
-    except metadata.PackageNotFoundError:
-        pytest.skip('needs an installed Git-provenanced Tessera distribution')
-    direct_url = distribution.read_text('direct_url.json')
-    if direct_url is None:
-        pytest.skip('needs Tessera Git direct_url.json provenance')
-    url = json.loads(direct_url)
-    if url.get('vcs_info', {}).get('vcs') != 'git':
-        pytest.skip('needs a non-editable Git-provenanced Tessera install')
-    commit = url['vcs_info']['commit_id']
-    assert len(commit) == 40 and all(c in '0123456789abcdef' for c in commit)
-    assert not url.get('dir_info', {}).get('editable', False)
-    root = Path(str(distribution.locate_file('tessera'))).resolve()
-    # A qualified non-editable install may be shared through a base-venv .pth.
-    # Actual file-map and imported encoder ownership define source identity.
-    files = {p.relative_to(root).as_posix(): p.read_bytes() for p in sorted(root.rglob('*'))
-             if p.is_file() and p.suffix in tessera_reader.SOURCE_SUFFIXES}
-    expected = legacy(files)
-    assert runtime_provenance._source_digest(files) == expected
-    assert tessera_reader._source_tree(root)[0] == expected
-    import tessera.cached_unit as installed_encoder
-    assert installed_encoder.__file__ is not None
-    assert Path(installed_encoder.__file__).resolve().parent == root
-    installed_encoder.encoder_source_sha256.cache_clear()
-    assert installed_encoder.encoder_source_sha256() == expected
-    print(json.dumps({'actual_package': str(root), 'commit': commit,
-                      'files': len(files), 'legacy_sha256': expected}, sort_keys=True))
-
-
-# Moved from test_spaced_json_profile_routing_1884 (PQ #6031).
-# Keep default-spaced identity JSON while consolidating its encoding owner.
 def test_spaced_profile_addition_keeps_legacy_positional_compact_constructor():
     profile = digests.JsonProfile("legacy-positional", True, True, str)
     assert profile.encoded({"v": "雪", "n": float("nan")}) == br'{"n":NaN,"v":"\u96ea"}'

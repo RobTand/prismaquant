@@ -1,6 +1,6 @@
 # Rate-surface Rust core: before/after (PQ #5643)
 
-Date: 2026-12-02. Code under test: `rust/crates/pq-rate-surface-rs` and the bridge in `prismaquant/tessera_rate_surface.py`.
+Date: 2026-12-02. Code under test: `rust/crates/pq-rate-surface-rs` and the bridge in `prismaquant/rate_surface.py`.
 Engine switch: `PQ_RATE_SURFACE_RS=<binary>`. Unset, the Python reference runs.
 Revisions: the timing, memory and Netdata tables and the transfer-gate, production-gate and `densify_rate_surface` profiles ran on 91055f7f7
 (job `bench3`); the binary's own memory ran on the same commit (job `rss`). The `allocation_regret` profile ran on 9deed84e2 with the binary
@@ -21,7 +21,7 @@ The production gate's solver (`problem.prepare`) stays in Python: it is the scal
 `fit_stack_transfer_law`, `predict_stack_rates`, `leave_one_anchor_out` and `uniform_column_schedule` stay in Python: a lone call
 is dominated by a process spawn, and the gates fit their own laws inside the binary. Surfaces with an `allowability` (canonical quality),
 subclasses of the sample or surface types, and stacks that disagree on projections, currency or target rungs stay in Python by design.
-Scope: Rust takes every rate-surface evaluation that is a pure numeric loop; nothing in `tessera_campaign_table.py` changes.
+Scope: Rust takes every rate-surface evaluation that is a pure numeric loop; nothing in `calibration_census.py` changes.
 
 ## Method
 
@@ -44,8 +44,8 @@ at 63 rungs; `allocation_regret` on 400 units with 6 rungs each (3 anchors, so 3
 | `densify_rate_surface`, 63 rungs | 2.095 / 2.091 | 2.066 / 2.048 | 2.029 / 2.014 | 1.03x (not significant) |
 | `allocation_regret`, 400 units | 1.041 / 1.041 | 0.964 / 0.964 | **0.0479 / 0.0491** | 22x |
 
-`densify_rate_surface` does not speed up: its time is lazy imports and candidate building (`build_tessera_allocator_candidate`,
-`tessera_served_wire_recipe`), and the 63 chords it prices take microseconds in Python. The batched call is there for scope, and costs one spawn.
+The 63-chord case spent most of its time importing modules and constructing
+candidates. The batched call added one process launch.
 The three repetitions of one cell span up to 40% (for example 1.15-1.65 s for the same Python run): the host was busy, see below.
 
 ## Peak memory
@@ -87,12 +87,12 @@ not from the chords. `after (rust)` (0.068 s profiled): `select.poll` 0.037 s (w
 `fork_exec` 0.004 s, `_rs_floats` 0.005 s cumulative; the whole call is 3 spawns (one `predict`, two `greedy`).
 
 `densify_rate_surface` 63 rungs, `before` and `after (rust)` profile alike (3.29 s and 3.46 s profiled): extension and bytecode loading
-(`_imp.create_dynamic` 0.29 s, `marshal.loads` 0.14 s), `alphabet.tuple_grid` 0.22 s, `build_tessera_allocator_candidate` 0.54 s cumulative.
+(`_imp.create_dynamic` 0.29 s, `marshal.loads` 0.14 s), `alphabet.tuple_grid` 0.22 s, candidate construction 0.54 s cumulative.
 `predict` does not appear in the top rows of either.
 
 ## Parity
 
-`tests/test_tessera_rate_surface.py` holds the differential oracle: the Python reference runs with the variable unset, then the
+`tests/test_rate_surface.py` holds the differential oracle: the Python reference runs with the variable unset, then the
 Rust core with it set, and the full results (or the exception type and message) must be equal with `==`, so every float matches bit for bit.
 Each test also records `(op, exit status)` of every spawn, so a pass proves which call Rust served and which it refused.
 Cases: 120 transfer gates (including overflow and invalid inputs), 200 `allocation_regret` runs with interior rungs, 200 `_greedy_allocate` runs,
@@ -111,7 +111,7 @@ Build: `cargo build --release --locked` in `rust/crates/pq-rate-surface-rs`. Run
 Prints one JSON line: wall s, cpu s (self+children), peak RSS MiB (self, children), sha256 of the result.
 With `profile` it runs the same call under cProfile and prints the top rows by tottime and cumtime instead."""
 import cProfile, hashlib, io, itertools, json, math, pstats, random, resource, sys, time, types
-import prismaquant.tessera_rate_surface as rates
+import prismaquant.rate_surface as rates
 
 def gate_case(stacks, experts, sampled, projections, targets, seed=0):
     rng = random.Random(seed)
@@ -136,7 +136,7 @@ def regret_case(units, grid=6, seed=0):
     surfaces, truth, sizes = {}, {}, {}
     for u in range(units):
         steps = [2.0 ** -(i * 0.7 + rng.uniform(0, 0.3)) for i in range(grid)]
-        surfaces[f"u{u}"] = rates.TesseraRateSurface(f"u{u}", "TESSERA_E2M1_K1", "tight", "c", tuple(g[i] for i in anchors),
+        surfaces[f"u{u}"] = rates.ChordRateSurface(f"u{u}", "PQ_FP4_K1", "tight", "c", tuple(g[i] for i in anchors),
                                                      tuple(steps[i] for i in anchors), (0.1,) * 3)
         truth[f"u{u}"] = dict(zip(g, steps))
         sizes[f"u{u}"] = {q: q * rng.randint(1, 3) for q in g}
@@ -172,7 +172,7 @@ elif name == "production-gate-12x128":
     WORK = lambda: rates.production_stack_transfer_regret_gate(records, problem=Problem(6), population=population,
         format_rates={"A": 960, "B": 640}, byte_budget=450, draws=64, seed=7)
 elif name == "densify-64-rungs":
-    surface = rates.TesseraRateSurface("u", "TESSERA_E2M1_K1", "tight", "c", (256, 512, 768), (4.0, 2.0, 1.0), (0.1,) * 3)
+    surface = rates.ChordRateSurface("u", "PQ_FP4_K1", "tight", "c", (256, 512, 768), (4.0, 2.0, 1.0), (0.1,) * 3)
     alphabets = {1: [0] * 4, 2: [0] * 8, 3: [0] * 16}
     WORK = lambda: [(c.body_rate_q256, c.predicted_dloss_mean) for c in rates.densify_rate_surface(
         surface, (96, 256), q256_values=range(264, 768, 8), alphabets=alphabets)]

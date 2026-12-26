@@ -1,10 +1,7 @@
 """Shared CPU measurements for dense and routed campaign price tests."""
 from fractions import Fraction
 
-from tessera.fused_frame import pack_fused
-from tessera.metadata import FP8_T2, NVFP4_T2
-from tessera.regdirect_launch import REGDIRECT_T2_PAIR
-from tessera.serving.dispatch_spec import ROUTED_WINDOW_NVFP4_T2, routed_class_launch_pair
+from prismaquant.activation_operators import FP8_T2, NVFP4_T2
 
 from prismaquant.commingling_receipt import ComminglingReceipt, ComminglingScope
 from prismaquant.pact_v2_block import OperatorUse
@@ -23,10 +20,7 @@ def controls(lane, pairs):
 def setup_scope(root, module, roles, rungs, *, family=BF, contract=None, lane=("native", "decoder"), experts=0):
     raw = receipt_fixture(root)
     scope = raw["scope"]
-    from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
-    runtime = load_tessera_serving_runtime_pin()
-    scope.update(tessera_commit=runtime.commit, contract_sha256=runtime.contract_sha256)
-    scope.update(phases={D: scope["phases"][D]}, fixed_launches={D: []}, tessera_e4m3_decode_once="0",
+    scope.update(phases={D: scope["phases"][D]}, fixed_launches={D: []},
                  required_fused_strata=["corner"])
     if experts:
         scope.update(structure="routed_moe", routing_histogram={f"0/{e}": e+1 for e in range(experts)},
@@ -63,38 +57,17 @@ def routed_catalog_and_times(receipt, uses, blobs):
     use, = uses
     op = receipt.scope.operators[use.operator]
     fmts = [op.candidate(q) for q in (768, 1024)]
-    frames = {(use.module, fmt): sum(len(pack_fused([(m.rsplit(".", 1)[-1], 256, bytes(blobs[m, fmt]))]))
-                                     for m in use.members) for fmt in fmts}
+    frames = {(use.module, fmt): sum(blobs[m, fmt] for m in use.members) for fmt in fmts}
     times = {(D, use.operator): 100, (D, f"1024/{use.module}"): 101}
     return frames, times
 
 
 def routed_size(family, profiles):
-    """Count the native storage from each expert's two projection rates."""
-    from hashlib import sha256
-    from tessera.export_serving import routed_stack_resident_bytes
-    from tessera.metadata import REGDIRECT_LIBRARY, TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4
-
-    experts = len(profiles)
-    contract = {BF: None, FP8: FP8_T2, FP4: NVFP4_T2}[family]
-    projections = ("gate_proj", "up_proj", "down_proj")
-    hidden, intermediate = (2048, 512) if experts == 256 else (256, 256)
-    native_family = {FP8:TESSERA_FP8, FP4:TESSERA_NVFP4, BF:TESSERA_BF16}[family]
-    # All fixture projections share one L14 table per family.
-    table_sha256 = sha256(bytes((1 << 14) * (2 if family == BF else 1))).hexdigest()
-    layouts = []
-    for e,(g,d) in enumerate(profiles):
-        for proj in projections:
-            down = proj == "down_proj"
-            cols = intermediate if down else hidden
-            rate = (d if down else g) // (128 if family == FP4 else 256)
-            layouts.append(dict(expert=e,group="w2" if down else "w13",projection=proj,rows=hidden if down else intermediate,
-                                cols=cols,rates=(rate,)*cols,window_bits=14,table_sha256=table_sha256))
-    from tessera.expert_classes import build_expert_metadata
-    classes = build_expert_metadata(dict(w13=[[g,g] for g,d in profiles],w2=[[d] for g,d in profiles]))
-    return sum(routed_stack_resident_bytes(native_family,experts,layouts,expert_classes=classes["expert_classes"],
-                                           native_library={BF: "value", FP8: REGDIRECT_LIBRARY, FP4: None}[family],
-                                           activation_contract=contract))
+    """Sum explicit synthetic role prices. No runtime qualification is implied."""
+    width = 2048 if len(profiles) == 256 else 256
+    height = 512 if len(profiles) == 256 else 256
+    plane = {BF: 0, FP8: 1024, FP4: 2048}[family]
+    return sum((2 * g + d) * width * height // 2048 + 3 * plane for g, d in profiles)
 
 
 def routed_case(root, family, experts, multiclass, *, lfm=False, scale_groups=None):
@@ -103,8 +76,8 @@ def routed_case(root, family, experts, multiclass, *, lfm=False, scale_groups=No
     roles = tuple(f"{module}.{e}.{p}" for e in range(experts) for p in projections)
     qs = (768,1024)
     contract = {BF: None, FP8: FP8_T2, FP4: NVFP4_T2}[family]
-    uniform = {BF: routed_class_launch_pair("value",uniform=True), FP8: REGDIRECT_T2_PAIR, FP4: ROUTED_WINDOW_NVFP4_T2}[family]
-    lane = routed_class_launch_pair("value") if family == BF and multiclass else uniform
+    uniform = ("fixture::routed", family)
+    lane = ("fixture::multiclass", family) if family == BF and multiclass else uniform
     raw = setup_scope(root, module, roles, qs, family=family, contract=contract, lane=uniform, experts=experts)
     uses = (OperatorUse(f"768/{module}",module,roles),)
     bounds = (2,2) if multiclass else (1,1)
@@ -178,7 +151,7 @@ def dense_case(root, roles=("gate", "up"), module=None, *, capture_roles=None):
         key = f"{q}/{module}"
         rows = raw["resident_inventory"]
         rows.append(backing(key,module,"fixed.scale",3))
-        rows.extend(backing(key,module,f"tessera_native.roles.{i}.words",10+i+j*4) for i in range(len(roles)))
+        rows.extend(backing(key,module,f"fixture.roles.{i}.words",10+i+j*4) for i in range(len(roles)))
     losses = {m: {BF+"_R1024": 20*i+1, BF+"_R1088": 0} for i,m in enumerate(roles)}
     blobs = {(m,BF+f"_R{q}"): 20+j*5 for m in roles for j,q in enumerate(qs)}
     return raw, uses, losses, blobs
@@ -187,7 +160,7 @@ def dense_case(root, roles=("gate", "up"), module=None, *, capture_roles=None):
 def dense_catalog(uses, blobs, wire_roles=None):
     use, = uses
     roles = use.members if wire_roles is None else wire_roles
-    header = len(pack_fused([(r, 1, b"x") for r in roles])) - len(roles)
+    header = sum(len(role.encode()) + 4 for role in roles)
     return {(use.module, BF + f"_R{q}"): header + sum(blobs[m, BF + f"_R{q}"] for m in use.members) for q in (1024, 1088)}
 
 

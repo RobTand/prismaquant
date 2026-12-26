@@ -90,15 +90,15 @@ def test_dotted_component_preserves_the_distinct_literal_search(name):
 
 @pytest.mark.parametrize('stride', [0, 1, 2, 7])
 def test_campaign_layer_stride_keeps_its_own_unmatched_name_policy(stride):
-    from prismaquant.tessera_campaign import _campaign_layer_scope
+    from prismaquant.calibration_census import capture_layer_scope
     legacy = re.compile(r'\.layers\.(\d+)\.')
     expected = [name for name in NAMES if stride <= 1 or legacy.search(name) is None
                 or int(legacy.search(name).group(1)) % stride == 0]
-    assert _campaign_layer_scope(NAMES, stride) == expected
+    assert capture_layer_scope(NAMES, stride) == expected
 
 
 def test_all_three_dotted_search_sites_import_the_same_owner():
-    for module_name, function_name in [('prismaquant.tessera_campaign', '_campaign_layer_scope'),
+    for module_name, function_name in [('prismaquant.calibration_census', 'capture_layer_scope'),
             ('prismaquant.export_native_compressed', '_bf16_packed_expert_ignore_regex')]:
         module = import_module(module_name)
         tree = ast.parse(Path(module.__file__).read_text())

@@ -7,7 +7,9 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from prismaquant import glm_mtp_capture, tessera_campaign
+from prismaquant import glm_mtp_capture
+from prismaquant.calibration_census import calibration_census
+from prismaquant.calibration_census import require_census_draw
 from prismaquant.calibration_data import load_calibration_input
 
 
@@ -30,7 +32,7 @@ def _census_inputs(tmp_path, *, with_receipt=True):
     }
     if with_receipt:
         identity["calibration_input"] = receipt
-    base = tessera_campaign.calibration_census(
+    base = calibration_census(
         {"body": 8}, {"body": 1.0},
         args=SimpleNamespace(model="synthetic", nsamples=2, seqlen=4, seed=0,
                              layer_stride=1),
@@ -59,7 +61,7 @@ def test_mtp_census_preserves_bound_calibration_input(tmp_path):
 
     assert arguments == original
     assert census["calibration_input"] == identity["calibration_input"]
-    tessera_campaign.require_census_draw(census, identity, where="calibration capture")
+    require_census_draw(census, identity, where="calibration capture")
 
 
 @pytest.mark.parametrize("change", ["changed", "dropped"])
@@ -72,7 +74,7 @@ def test_mtp_census_reader_refuses_changed_or_dropped_receipt(tmp_path, change):
         del census["calibration_input"]
 
     with pytest.raises(RuntimeError, match="calibration input receipt differs"):
-        tessera_campaign.require_census_draw(census, identity, where="calibration capture")
+        require_census_draw(census, identity, where="calibration capture")
 
 
 @pytest.mark.parametrize("field", ["text_sha256", "fit_ids_sha256"])
@@ -82,7 +84,7 @@ def test_mtp_census_reader_refuses_different_draw(tmp_path, field):
     changed_identity = {**identity, field: hashlib.sha256(b"different draw").hexdigest()}
 
     with pytest.raises(RuntimeError, match=field):
-        tessera_campaign.require_census_draw(
+        require_census_draw(
             census, changed_identity, where="calibration capture")
 
 
@@ -93,4 +95,4 @@ def test_mtp_census_without_optional_receipt_keeps_legacy_draw(tmp_path):
 
     assert arguments == original
     assert "calibration_input" not in census
-    tessera_campaign.require_census_draw(census, identity, where="calibration capture")
+    require_census_draw(census, identity, where="calibration capture")

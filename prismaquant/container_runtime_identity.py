@@ -199,12 +199,7 @@ def _receipt_sha256(
             "implementation receipt commit does not match the mounted "
             f"PrismaQuant commit {expected_commit}"
         )
-    # --require-receipt-image also pinned the receipt's campaign image, but it
-    # read that image from a `gridbook_runtime` block (retired 2026-09-02, see
-    # archive/gridbook_lane_2026-09-02/) that only one lane wrote, and only
-    # that lane's archived drivers ever passed the flag. The image tag
-    # itself is still fatal on its own: _validate_identity requires an
-    # immutable digest-pinned image_ref, and verify_mounted_runtime compares it.
+    # verify_mounted_runtime checks the digest-pinned image separately.
     return hashlib.sha256(data).hexdigest()
 
 

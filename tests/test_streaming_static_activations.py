@@ -1,5 +1,6 @@
 """Static activation identity survives sparse, transient production renders."""
 from copy import deepcopy
+from dataclasses import replace
 from hashlib import sha256
 from types import SimpleNamespace
 
@@ -10,7 +11,6 @@ from torch import nn
 from prismaquant import format_registry as fr
 import prismaquant.streaming_production_cache as streaming
 from prismaquant.joint_aura import activation_identity
-from prismaquant.tessera_hessian import calibration_identity
 from prismaquant.model_profiles.default import DefaultProfile
 from prismaquant.streamed_model_identity import _streamed_identity_record
 
@@ -25,14 +25,16 @@ def _model_identity(label):
 
 @pytest.mark.parametrize('one_at_a_time', [False, True])
 @pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
-    not torch.cuda.is_available(), reason='real Tessera anchor render needs CUDA'))])
-def test_tessera_only_transient_anchor_keeps_fused_static_identity(
+    not torch.cuda.is_available(), reason='native anchor render needs CUDA'))])
+def test_transient_anchor_keeps_fused_static_identity(
         monkeypatch, one_at_a_time, device):
     from prismaquant import native_render_codec
 
-    fmt = 'TESSERA_E2M1_K1_R768'
+    fmt = 'PQ_FP4_R768'
     spec = fr.get_format(fmt)
     assert spec.static_activation_contract.measured_as_served
+    monkeypatch.setitem(fr.REGISTRY, fmt, replace(
+        spec, quantize_dequantize=fr.get_format('NVFP4').quantize_dequantize))
     model = nn.Module()
     model.model = nn.Module()
     model.model.config = SimpleNamespace(layer_types=())
@@ -57,13 +59,11 @@ def test_tessera_only_transient_anchor_keeps_fused_static_identity(
         def load_with_row_indices(self, name):
             return torch.full((4, 256), maxima[name]), None
 
-    # The CPU arm isolates activation plumbing; the GPU arm uses the actual
-    # Tessera weight renderer and the same static activation scoring oracle.
     if device == 'cpu':
         monkeypatch.setattr(streaming, 'render_production_weight',
                             lambda weight, *_args, **_kwargs: weight.detach().clone())
     def refuse_native_weight_globals(*_args, **_kwargs):
-        raise AssertionError('Tessera-only plan requested native NVFP4 weight globals')
+        raise AssertionError('A PACT rate requested native NVFP4 weight globals')
     monkeypatch.setattr(native_render_codec, 'compute_nvfp4_joint_global', refuse_native_weight_globals)
     consumer = {'schema': 'test.static-anchor-consumer.v1'}
     plan = {name: (fmt,) for name in modules}
@@ -71,9 +71,6 @@ def test_tessera_only_transient_anchor_keeps_fused_static_identity(
         model, act_index=Activations(), formats_by_qname=plan,
         levers={
             'gptq': False, 'joint_scale_opt': False,
-            'tessera_hessian_identity': calibration_identity(
-                'synthetic four-row fused-static-scale fixture',
-                [torch.arange(4)], fit_tokens=4),
         }, profile=profile,
         device=device, col_weights={},
         calibration_hash='c' * 64, arm_identity={'arm': 'static-anchor-regression'},

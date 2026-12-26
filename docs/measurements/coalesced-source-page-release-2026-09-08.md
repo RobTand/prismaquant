@@ -65,7 +65,7 @@ is not used as a saturation claim. PB ended with exit 0, no OOM, complete
 scope cleanup and independently empty local Docker process listing.
 
 Attributable artifacts are under
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/coalesced-source-pages-01/`:
+`glm-canonical-census-20260908/coalesced-source-pages-01/`:
 
 - `native-invocation.json` records the complete command and sealed container.
 - `native-abba-01/measurement.json` records every arm, source stat, exact keys,

@@ -1094,7 +1094,7 @@ def measure_assignment_kl(
                     f"{hooks.skipped[:3]}"
                 )
         # A unit whose spec is measured under the served static-scale
-        # activation contract (a Tessera W4A4 rung) is priced through the
+        # activation contract (a static W4A4 rung) is priced through the
         # served oracle at ITS calibrated G, or not at all: the hook refuses
         # by name, and this asks the same question before the first forward
         # so the refusal lists every such unit rather than the first one the

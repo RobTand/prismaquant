@@ -1,6 +1,6 @@
 {
   "scope": "first source layer over all25 ordered B1 windows; no repeated profiling forward",
-  "trace_path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/tr3-teacher-04/artifact/first-layer.trace.json",
+  "trace_path": "glm-canonical-census-20260908/tr3-teacher-04/artifact/first-layer.trace.json",
   "trace_sha256": "b9ee29f32d6d06d845979754cae0971a557b73c9b614bbbd6856326bda601da9",
   "trace_bytes": 136280505,
   "events": 377938,

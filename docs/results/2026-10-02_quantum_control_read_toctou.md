@@ -46,9 +46,7 @@ old digest.
 - Compile: `17e48c209325` `py_compile` on the one changed production module,
   the existing (unchanged) owner `stage_inputs.py`, and the test module, rc 0.
 
-Environment: qualified CPU interpreter
-`/home/rob/venvs/pq-pb95a59051-tessera-b40c93cb/bin/python`
-(prismabuild `95a59051`, tessera-quant `b40c93cb`), PB runtime
+The CPU runs used PrismaBuild `95a59051`, producer `b40c93cb`, PB runtime
 `5b6b97c0f717`, one CPU / 4 GiB per file, native threads 1, priority -10,
 180-240 s bounds. Receipts in
 `/home/rob/tmp/astra-resume-20261002/pq_spill/toctou-*.log` and `toctou-*.json`.

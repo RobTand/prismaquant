@@ -143,15 +143,6 @@ FIRED = 2
 PASSED = 0
 
 
-# RETIRED 2026-09-02 with the Gridbook codebook lane
-# (archive/gridbook_lane_2026-09-02/). Every gate these tests executed --
-# the CB learned-bundle trainer-version enum and its four v2 preconditions,
-# CB_ACTIVATION_SCOPE, the three `EXPORT_CONTAINER=nvfp4_cb` preconditions,
-# and the three CB producer-policy resolutions -- lived behind that container,
-# which now `exit 2`s before any of them is reached. They are deleted, not
-# skipped: a gate test for a gate that cannot be reached asserts nothing.
-
-
 def test_gate_python_path_preserves_pytest_virtual_environment():
     """The controlled PATH must not resolve the venv launcher to `/usr/bin`."""
     selected = shutil.which("python3", path=f"{VENV_BIN}:/usr/bin:/bin")
@@ -224,7 +215,6 @@ def test_format_policy_resolver_failure_fires(scratch):
             {"MODEL_PATH": str(model_path), "ALLOW_PINNED": "", "FORMATS": formats,
              "EXPORT_CONTAINER": "compressed-tensors", "TARGET_PROFILE_RESOLVED": "vllm_packed_moe",
              "PREPRICED_COST_REPORT": ""},
-            preamble="TESSERA_SCOPE_ARGS=()",
         )
 
     assert status("NVFP4,FP8_DYNAMIC,BF16") == PASSED
@@ -275,30 +265,8 @@ def test_aura_checkpoint_dir_requires_absolute_path():
 
 
 # --------------------------------------------------------------------------
-# CB producer policy / target platform / Gridbook contract pin
+# Scratch directories and thread limits
 # --------------------------------------------------------------------------
-
-
-def _producer_policy_block() -> str:
-    return extract_block(
-        'if [[ -n "$CB_PRODUCER_POLICY" ]]; then',
-        "declares producer_policy=",
-    )
-
-
-def _producer_status(policy: str, platform: str, contract: str) -> int:
-    return run_block(
-        _producer_policy_block(),
-        {
-            "CB_PRODUCER_POLICY": policy,
-            "CB_TARGET_PLATFORM": platform,
-            "TARGET_PROFILE_RESOLVED": "qwen38_rtx4090_fp8_cb",
-            "GRIDBOOK_PRODUCER_RUNTIME_CONTRACT": contract,
-        },
-        preamble="CB_EXPORT_ARGS=(placeholder)",
-    )
-
-
 
 
 def test_scratch_owners_cannot_delete_each_others_models():
@@ -325,27 +293,22 @@ def test_gate_subprocess_has_bounded_native_threads():
     assert run_block('if [[ ' + condition + ' ]]; then :; else exit 2; fi', {}) == PASSED
 
 
-@pytest.mark.parametrize("tp_degree,expected", [(1, "--include-lm-head"), (4, "--no-include-lm-head")])
-def test_probe_menu_uses_the_prepriced_tp_degree(tmp_path, tp_degree, expected):
+@pytest.mark.parametrize("tied,expected", [(False, "--include-lm-head"), (True, "--no-include-lm-head")])
+def test_probe_menu_only_includes_an_independent_native_head(tmp_path, tied, expected):
     import json
     import torch
     from safetensors.torch import save_file
 
     (tmp_path / "config.json").write_text(json.dumps({
-        "model_type": "glm5_next", "architectures": ["Glm5NextForConditionalGeneration"],
-        "vocab_size": 64, "hidden_size": 256, "tie_word_embeddings": False,
+        "model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"],
+        "vocab_size": 64, "hidden_size": 256, "tie_word_embeddings": tied,
     }))
     save_file({"lm_head.weight": torch.zeros((64, 256), dtype=torch.bfloat16)},
               tmp_path / "model.safetensors")
-    report = tmp_path / "prepriced.json"
-    report.write_text(json.dumps({"tp_degree": tp_degree}))
     script = _script_path().read_text()
     block = script[script.index("if ! FORMAT_POLICY_TEXT="):script.index("EXPORT_PIN_ARGS=(--ignore")]
     block += f'\n[[ "${{PROBE_HEAD_ARGS[0]}}" == "{expected}" ]]'
-    image = "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a"
     assert run_block(block, {
-        "MODEL_PATH": str(tmp_path), "ALLOW_PINNED": "", "EXPORT_CONTAINER": "tessera",
-        "FORMATS": "TESSERA", "PREPRICED_COST_REPORT": str(report),
-        "TESSERA_SERVE_MODE": "resident", "TARGET_PROFILE_RESOLVED": "research",
-    }, preamble=f"TESSERA_SCOPE_ARGS=(--tessera-platform sm_121 --tessera-execution-mode eager "
-                f"--tessera-residency resident --tessera-runtime-image {image})") == PASSED
+        "MODEL_PATH": str(tmp_path), "ALLOW_PINNED": "", "EXPORT_CONTAINER": "compressed-tensors",
+        "FORMATS": "BF16", "TARGET_PROFILE_RESOLVED": "vllm_packed_moe",
+    }) == PASSED

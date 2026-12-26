@@ -51,13 +51,13 @@ def test_wire_bridge_preserves_slice_order_receipts_and_binary_data(tmp_path):
     data = {"hi": b"\x00\xff\n", "lo": b"second\n"}
     parts = [role(raw, rel_path=name, identity={"dense_slice": i}, producer={"id": "a"})
              for i, (name, raw) in enumerate(data.items())]
-    original = {"TESSERA_A": {"tensor": parts}}
+    original = {"PQ_A": {"tensor": parts}}
     writer = ShardedCatalogWriter(tmp_path)
     writer.import_wire_catalog("body", original, read_role=lambda r: (bytes([x]) for x in data[r["rel_path"]]))
-    entry = ShardedCatalogReader(tmp_path, writer.finish()).lookup("TESSERA_A", "body", "tensor")
+    entry = ShardedCatalogReader(tmp_path, writer.finish()).lookup("PQ_A", "body", "tensor")
     exported = entry.export_wire_catalog()
     assert exported == original
-    assert catalog_roles(exported, "TESSERA_A", "tensor") == parts
+    assert catalog_roles(exported, "PQ_A", "tensor") == parts
     assert [extent.read() for extent in entry.extents] == list(data.values())
     assert entry.extents[1].offset == entry.extents[0].offset + 3
 
@@ -65,14 +65,14 @@ def test_wire_bridge_preserves_slice_order_receipts_and_binary_data(tmp_path):
 def test_only_historical_wave2c_records_can_bind_different_source_bytes(tmp_path):
     record = role(b"export", rel_path="q.wire")
     record["source_wire_sha256"] = sha256(b"original").hexdigest()
-    cells = {"TESSERA_F": {"q": record}}
+    cells = {"PQ_F": {"q": record}}
     writer = ShardedCatalogWriter(tmp_path)
     with pytest.raises(ValueError, match="invalid physical wire"):
         writer.import_wire_catalog("body", cells, read_role=lambda _: b"export")
     historical = Wave2CRecords(dict(schema="pact.lfm2_moe.wave2c.shared_export_cache.v1", catalog=cells))
     writer.import_wire_catalog("body", historical, read_role=lambda _: b"export")
     entry, = ShardedCatalogReader(tmp_path, writer.finish())
-    assert catalog_roles(entry.export_wire_catalog(), "TESSERA_F@alias", "q") == [record]
+    assert catalog_roles(entry.export_wire_catalog(), "PQ_F@alias", "q") == [record]
     assert entry.extents[0].read() == b"export"
 
 

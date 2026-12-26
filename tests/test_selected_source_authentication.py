@@ -3,38 +3,31 @@
 import hashlib
 import importlib.metadata
 import json
+import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
-
-from prismaquant import tessera_calibration_forward as calibration_forward
-from prismaquant import tessera_campaign_selection as campaign_selection
-import os
-import sys
 from safetensors.torch import save_file
 
+from prismaquant.calibration_census import CAPTURE_UNITS_SCHEMA, calibration_census
+from prismaquant.calibration_data import calibration_identity
+from selected_source_auth_fixtures import check_selected_source, complete_source
 
-def selected_source_fixture(monkeypatch, tmp_path, *, priced=False):
-    """One selected-source campaign on CPU: a real shard reader, a real capture.
 
-    Returns the campaign module, the full selected argv (streaming, units,
-    census, capture and its hash), and the observation lists the
-    authentication test reads.  ``priced`` gives the unit a one-rung menu so
-    the run encodes and journals one anchor instead of stopping at the
-    empty-menu refusal.
-    """
-    import prismaquant
-    from safetensors.torch import save_file
-    from prismaquant import autoscale, cost_streaming, layer_streaming
-    from prismaquant import tessera_calibration_cache as cc
-    from test_tessera_campaign_resume import _main_fixture, UNIT
+def selected_source_fixture(monkeypatch, tmp_path):
+    """Read the selected layer and head through the capture owner's shard reader."""
+    from prismaquant import campaign_rows, cost_streaming, layer_streaming
+    from prismaquant import calibration_capture_cache as cc
+    from calibration_capture_fixtures import _main_fixture, UNIT
 
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
-    campaign, _, argv, model, inputs = _main_fixture(monkeypatch, tmp_path, priced=priced, out_features=32)
+    campaign, _, argv, model, inputs = _main_fixture(monkeypatch, tmp_path, out_features=32)
     model.config = SimpleNamespace(_attn_implementation='eager')
-    model.lm_head = torch.nn.Linear(256, 32, bias=False, dtype=torch.bfloat16)
+    model.lm_head = torch.nn.Linear(256, 32, bias=False, device="meta")
+    model.lm_head.weight = torch.nn.Parameter(torch.ones(32, 256, dtype=torch.bfloat16), requires_grad=False)
     selected = model.model.layers[0].proj.weight.detach().clone()
     source = tmp_path/'source'
     source.mkdir()
@@ -56,10 +49,10 @@ def selected_source_fixture(monkeypatch, tmp_path, *, priced=False):
         dtype='torch.bfloat16', layers_prefix='model.layers.', num_layers=1,
         persistent_tensors=2, derived_buffers=0,
         state_sha256='a'*64, source_map_sha256='b'*64)
-    calibration = campaign.th.calibration_identity(inputs['text'], inputs['tokens'], fit_tokens=4,
+    calibration = calibration_identity(inputs['text'], inputs['tokens'], fit_tokens=4,
         source='wikitext-2-raw-v1/train', split_role='calibration', model=str(source),
         seed=0, nsamples=32, seqlen=512, fit_tokens_min=4)
-    census = campaign.calibration_census({UNIT:4}, {UNIT:3.},
+    census = calibration_census({UNIT:4}, {UNIT:3.},
         args=SimpleNamespace(model=str(source), nsamples=32, seqlen=512, seed=0, layer_stride=1),
         groups={'u:'+UNIT:[UNIT]}, dense_targets=[UNIT], expert_targets=[],
         shapes={UNIT:[32,256]}, identity=calibration, model_load_contract=contract,
@@ -72,129 +65,42 @@ def selected_source_fixture(monkeypatch, tmp_path, *, priced=False):
     complete = cc.publish_capture(tmp_path/'capture', census_path=census_path,
         identity=canonical, acts={UNIT:inputs['rows']}, hessians={UNIT:inputs['hessian']},
         counts=census['counts'], maxima=census['max_abs'])
-    manifest_before = Path(complete['path']).read_bytes()
-    copied, hashed, identities = [], [], []
-    original_hash, original_identity = cc.sha256, cc.capture_identity
+    copied, hashed = [], []
+    original_hash = cc.sha256
 
     def counting_hash(path, **kwargs):
         if Path(path).suffix == '.safetensors':
             hashed.append((Path(path).name, Path(path).stat().st_size))
         return original_hash(path, **kwargs)
 
-    def record_identity(*args, **kwargs):
-        result = original_identity(*args, **kwargs)
-        identities.append(result)
-        return result
-
     def build(*_args, **kwargs):
-        # Keep the public campaign orchestration, and the actual shard reader.
-        # Only model construction is the existing small orchestration fixture.
-        authentication = kwargs.get('source_authentication')
-        owned = {} if authentication is None else {'source_authentication': authentication}
+        owned = {'source_authentication': kwargs['source_authentication']}
         shards, keys = layer_streaming._build_weight_map(str(source), **owned)
         layer_streaming._materialize(model, ['lm_head.'], shards, keys,
             torch.device('cpu'), torch.bfloat16, **owned)
 
-        def snapshot(names, **_kwargs):
-            assert names == [UNIT]
-            values = layer_streaming._read_layer_to_device('model.layers.0.', shards, keys,
-                torch.bfloat16, torch.device('cpu'), **owned)
-            value = values[UNIT+'.weight'].clone()
-            copied.append(value)
-            return {UNIT:value}, dict(schema='prismaquant.selected_source_weights.v1',
-                source_forward_count=0)
-
-        return SimpleNamespace(model=model, snapshot_selected_weights=snapshot, shutdown=lambda: None)
+        values = layer_streaming._read_layer_to_device('model.layers.0.', shards, keys,
+            torch.bfloat16, torch.device('cpu'), **owned)
+        copied.append(values[UNIT+'.weight'].clone())
+        return SimpleNamespace(model=model, shutdown=lambda: None)
 
     monkeypatch.setattr(cc, 'sha256', counting_hash)
-    monkeypatch.setattr(cc, 'capture_identity', record_identity)
     monkeypatch.setattr(cost_streaming, 'build_streamed_causal_lm', build)
-    monkeypatch.setattr(autoscale, 'selected_anchor_resources', lambda *a, **k: dict(
-        memory_bytes=1024**3, selected_source_weight_bytes=selected.numel()*2,
-        # The campaign builds the encoder memo with the capacity the plan
-        # charged for, so a stub plan publishes one too.
-        encoder_memo_capacity=1,
-        phases={'resident_anchors': {'factorization_scratch_bytes': 4*256**2*4}}))
-    monkeypatch.setattr(calibration_forward, 'capture_activation_statistics', lambda *a, **k: pytest.fail('repeated forward'))
+    monkeypatch.setattr(campaign_rows, 'selected_capture_resources', lambda *a, **k: dict(memory_bytes=1024**3))
     selection = tmp_path/'selection.json'
-    selection.write_text(json.dumps(dict(schema=campaign_selection.UNITS_SCHEMA,
-        groups=[dict(key='u:'+UNIT, members=[UNIT])])) )
+    selection.write_text(json.dumps(dict(schema=CAPTURE_UNITS_SCHEMA,
+        groups=[dict(key='u:'+UNIT, members=[UNIT])])))
     argv[argv.index('--model')+1] = str(source)
-    argv[argv.index('--hessian')+1] = 'require'
     selected_argv = [*argv, '--attention-implementation', 'eager', '--streaming',
         '--streaming-cache-headroom-gb', '0', '--units', str(selection),
         '--calibration-census', str(census_path), '--calibration-cache', complete['path'],
         '--calibration-cache-sha256', complete['sha256'], '--nsamples', '32',
         '--seqlen', '512', '--layer-stride', '1', '--max-act-rows', '4']
-    state = dict(copied=copied, hashed=hashed, identities=identities, selected=selected,
-                 canonical=canonical, complete=complete, manifest_before=manifest_before,
-                 source=source)
-    return campaign, selected_argv, state
+    return campaign, selected_argv, dict(copied=copied, hashed=hashed, selected=selected, source=source)
 
 
-def test_selected_campaign_hashes_only_consumed_shards_and_preserves_identity(
-    monkeypatch, tmp_path,
-):
-    """The public selected path must not hash an untouched payload shard."""
-    campaign, selected_argv, state = selected_source_fixture(monkeypatch, tmp_path)
-    copied, hashed, identities = state['copied'], state['hashed'], state['identities']
-    selected, canonical, complete = state['selected'], state['canonical'], state['complete']
-    manifest_before, source = state['manifest_before'], state['source']
-    assert campaign.main([*selected_argv, '--campaign-identity-bytes', '1048576']) == campaign.EXIT_EMPTY_MENU
-    assert copied and torch.equal(copied[0], selected)
-    assert identities and all(value == canonical for value in identities)
-    assert hashlib.sha256(Path(complete['path']).read_bytes()).hexdigest() == complete['sha256']
-    assert Path(complete['path']).read_bytes() == manifest_before
-    expected = sorted((name, (source/name).stat().st_size)
-        for name in ('head.safetensors', 'selected.safetensors'))
-    print({'hashed_shards': hashed, 'hashed_payload_bytes': sum(size for _,size in hashed),
-           'required_payload_bytes': sum(size for _,size in expected)})
-    assert sorted(hashed) == expected
-
-
-@pytest.fixture
-def complete_source(tmp_path):
-    from safetensors.torch import save_file
-    from prismaquant import tessera_calibration_cache as cc
-    root = tmp_path/'model'
-    root.mkdir()
-    (root/'config.json').write_text('{}')
-    (root/'chat_template.jinja').write_text('immutable auxiliary')
-    tensors = {'head.safetensors': {'lm_head.weight': torch.ones(2, 2)},
-        'selected.safetensors': {'model.layers.0.a.weight': torch.arange(4.).reshape(2, 2),
-                                 'model.layers.0.b.weight': torch.ones(2, 2)*3},
-        'unused.safetensors': {'model.layers.1.a.weight': torch.ones(2, 2)*9}}
-    mapping = {}
-    for name, values in tensors.items():
-        save_file(values, str(root/name))
-        mapping.update(dict.fromkeys(values, name))
-    (root/'model.safetensors.index.json').write_text(json.dumps({'weight_map': mapping}))
-    version = importlib.metadata.version('transformers')
-    contract = dict(schema='prismaquant.streaming_initialization.v1',
-        scope='streamed_text_source_forward', status='completed', transformers_version=version,
-        model_class='SyntheticSource', dtype='torch.bfloat16', layers_prefix='model.layers.',
-        num_layers=2, persistent_tensors=4, derived_buffers=0,
-        state_sha256='a'*64, source_map_sha256='b'*64)
-    source = dict(files={name: cc.sha256(root/name) for name in tensors}, tensors=mapping,
-        config_sha256=cc.sha256(root/'config.json'),
-        auxiliary_sha256={'chat_template.jinja': cc.sha256(root/'chat_template.jinja')})
-    census = dict(model=str(root), model_load_contract=contract,
-        capture_runtime=dict(torch=torch.__version__, cuda=torch.version.cuda, transformers=version),
-        attention_implementation='eager', nsamples=2, seqlen=2, seed=0, layer_stride=1,
-        counts={'a':2}, max_abs={'a':3.}, unit_shapes={'a':[2,2]},
-        anchor_groups={'u:a':['a']}, expert_projection={'producer': {'source':source}})
-    census_path = tmp_path/'census.json'
-    census_path.write_text(json.dumps(census))
-    canonical = cc.capture_identity(census_path, calibration={'fit_ids_sha256':'draw'},
-        max_act_rows=2, model_load_contract=contract, attention_implementation='eager')
-    capture = cc.publish_capture(tmp_path/'capture', census_path=census_path, identity=canonical,
-        acts={'a':torch.ones(2,2)}, hessians={'a':torch.eye(2)},
-        counts=census['counts'], maxima=census['max_abs'])
-    kwargs = dict(census_path=census_path, capture_path=capture['path'],
-        expected_sha256=capture['sha256'], model=str(root), max_act_rows=2,
-        attention_implementation='eager', calibration_parameters=dict(nsamples=2,seqlen=2,seed=0))
-    return SimpleNamespace(root=root, census=census, canonical=canonical, kwargs=kwargs,
-                           tensors=tensors, capture=capture)
+def test_selected_campaign_hashes_only_consumed_shards_and_preserves_identity(monkeypatch, tmp_path):
+    check_selected_source(monkeypatch, tmp_path)
 
 
 def _mutate_preserving_mtime(path):
@@ -213,7 +119,7 @@ def test_complete_source_finish_reuses_authenticated_shard_and_refuses_mutation(
 ):
     """A joint prepare may defer a SHA, but must finish the complete roster."""
     from safetensors import safe_open
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
 
     f = complete_source
     hashed = []
@@ -251,7 +157,7 @@ def test_legacy_adopted_source_proof_hashes_once_on_use(
     """A legacy proof binds the expected digest for one live index pass."""
     from safetensors import safe_open
     from prismaquant import streamed_identity_cache
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
 
     f = complete_source
     shards = []
@@ -310,8 +216,8 @@ def test_the_owner_adopts_the_proof_its_pass_just_wrote(complete_source, monkeyp
     gate. The owner now adopts the cache the pass wrote, once, and the
     completion gate reads no payload bytes."""
     from prismaquant import streamed_identity_cache
-    from prismaquant import tessera_calibration_cache as cc
-    from prismaquant.tessera_joint_aura import _adopt_built_source_identity
+    from prismaquant import calibration_capture_cache as cc
+    from prismaquant.streamed_model_identity import adopt_built_source_identity
 
     f = complete_source
     shards, fingerprints = [], []
@@ -331,11 +237,11 @@ def test_the_owner_adopts_the_proof_its_pass_just_wrote(complete_source, monkeyp
                         lambda *_a, **_k: (identity['checkpoint_weight_map'],
                                            [Path(row['path']) for row in shards]))
     with cc.authenticate_selected_capture_source(**f.kwargs) as owner:
-        assert _adopt_built_source_identity(owner, tmp_path / 'absent.json') == 0
+        assert adopt_built_source_identity(owner, tmp_path / 'absent.json') == 0
         assert owner.adopted_identity_cache_sha256 is None
-        assert _adopt_built_source_identity(owner, cache) == len(shards)
+        assert adopt_built_source_identity(owner, cache) == len(shards)
         assert owner.adopted_identity_cache_sha256 is not None
-        assert _adopt_built_source_identity(owner, cache) == 0
+        assert adopt_built_source_identity(owner, cache) == 0
         assert owner.authenticate_complete_source()['payload_bytes_hashed'] == 0
 
 
@@ -352,7 +258,7 @@ def test_adoption_admits_another_nfs_mount_and_refuses_another_object(
     on another, whose st_dev differs, in certified mode. Any other field
     difference is refused. The owner uses the identity cache's own predicate."""
     from prismaquant import streamed_identity_cache
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
 
     monkeypatch.setenv('PRISMAQUANT_DEV_MODE', '0')
     monkeypatch.setattr(streamed_identity_cache, '_mount_filesystem_type', lambda _path: fstype)
@@ -385,7 +291,7 @@ def test_adoption_admits_another_nfs_mount_and_refuses_another_object(
 
 @pytest.mark.parametrize('name', ['config.json', 'model.safetensors.index.json', 'chat_template.jinja'])
 def test_metadata_tampering_refused_before_source_construction(complete_source, name):
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
     _mutate_preserving_mtime(complete_source.root/name)
     with pytest.raises(RuntimeError, match='content differs'):
         cc.authenticate_selected_capture_source(**complete_source.kwargs)
@@ -394,7 +300,7 @@ def test_metadata_tampering_refused_before_source_construction(complete_source, 
 @pytest.mark.parametrize('change', ['missing_hash', 'wrong_hash', 'partial', 'missing_entry',
                                     'identity_units', 'census_draw', 'census_roster'])
 def test_complete_capture_and_census_binding_fail_closed(complete_source, change):
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
     f = complete_source
     kwargs = dict(f.kwargs)
     if change == 'missing_hash':
@@ -424,7 +330,7 @@ def test_complete_capture_and_census_binding_fail_closed(complete_source, change
 
 
 def test_new_source_roster_entry_is_not_accepted(complete_source):
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
     (complete_source.root/'new.json').write_text('{}')
     with pytest.raises(RuntimeError, match='roster changed'):
         cc.authenticate_selected_capture_source(**complete_source.kwargs)
@@ -432,7 +338,7 @@ def test_new_source_roster_entry_is_not_accepted(complete_source):
 
 def test_unconsumed_payload_is_not_hashed_but_later_consumption_is_refused(complete_source, monkeypatch):
     from safetensors import safe_open
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
     f = complete_source
     _mutate_preserving_mtime(f.root/'unused.safetensors')
     owner = cc.authenticate_selected_capture_source(**f.kwargs)
@@ -466,7 +372,7 @@ def test_threaded_shared_shard_hashes_once_and_preserves_read_bytes(complete_sou
     import threading
     from concurrent.futures import ThreadPoolExecutor
     from safetensors import safe_open
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
     f = complete_source
     with cc.authenticate_selected_capture_source(**f.kwargs) as owner:
         original, hashed = cc.sha256, []
@@ -499,7 +405,7 @@ def test_threaded_shared_shard_hashes_once_and_preserves_read_bytes(complete_sou
 def test_owned_descriptor_refuses_path_replacement_before_factory_returns(complete_source):
     import os
     from prismaquant.residency_shard_reader import DescriptorShardReader
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
     f = complete_source
     owner = cc.authenticate_selected_capture_source(**f.kwargs)
     path = f.root/'selected.safetensors'
@@ -530,7 +436,7 @@ def test_owned_descriptor_refuses_path_replacement_before_factory_returns(comple
 def test_mutation_after_hash_is_rejected_and_descriptors_close(complete_source, monkeypatch):
     import os
     from safetensors import safe_open
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
     f = complete_source
     owner = cc.authenticate_selected_capture_source(**f.kwargs)
     original, descriptors = cc.sha256, []
@@ -553,7 +459,7 @@ def test_mutation_after_hash_is_rejected_and_descriptors_close(complete_source, 
 
 def test_read_lease_prevents_close_and_slice_escape(complete_source):
     from safetensors import safe_open
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
     f = complete_source
     owner = cc.authenticate_selected_capture_source(**f.kwargs)
     with owner.safe_open(safe_open, f.root/'selected.safetensors', framework='pt') as handle:
@@ -571,7 +477,7 @@ def test_read_lease_prevents_close_and_slice_escape(complete_source):
 
 def test_unknown_source_path_refused_before_open(complete_source):
     from safetensors import safe_open
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
     f = complete_source
     with cc.authenticate_selected_capture_source(**f.kwargs) as owner:
         with pytest.raises(RuntimeError, match='absent from the sealed roster'):
@@ -582,7 +488,7 @@ def test_layer_reader_drains_other_owned_chunks_before_error(complete_source, mo
     import threading
     import time
     from prismaquant.residency_shard_reader import DescriptorShardReader
-    from prismaquant import layer_streaming as ls, tessera_calibration_cache as cc
+    from prismaquant import layer_streaming as ls, calibration_capture_cache as cc
     f = complete_source
     started, finished = threading.Event(), threading.Event()
     class Reader:
@@ -619,8 +525,8 @@ def test_layer_reader_drains_other_owned_chunks_before_error(complete_source, mo
 
 
 def test_projected_tensor_and_scale_readers_share_source_authentication(complete_source, monkeypatch):
-    from prismaquant import layer_streaming as ls, tessera_calibration_cache as cc
-    from prismaquant.tessera_expert_projection import source_unit_weight
+    from prismaquant import layer_streaming as ls, calibration_capture_cache as cc
+    from prismaquant.expert_projection import source_unit_weight
     f = complete_source
     with cc.authenticate_selected_capture_source(**f.kwargs) as owner:
         original, hashed = cc.sha256, []
@@ -646,7 +552,7 @@ def test_projected_tensor_and_scale_readers_share_source_authentication(complete
 def test_metadata_read_lease_prevents_concurrent_close(complete_source, monkeypatch):
     import threading
     from concurrent.futures import ThreadPoolExecutor
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
     f = complete_source
     with cc.authenticate_selected_capture_source(**f.kwargs) as owner:
         entered, resume = threading.Event(), threading.Event()
@@ -668,7 +574,7 @@ def test_metadata_read_lease_prevents_concurrent_close(complete_source, monkeypa
 
 
 def test_manifest_hash_and_parse_use_the_same_bytes(complete_source, monkeypatch):
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
     f = complete_source
     path = Path(f.capture['path'])
     original = Path.read_bytes
@@ -686,7 +592,7 @@ def test_manifest_hash_and_parse_use_the_same_bytes(complete_source, monkeypatch
 def test_fifo_source_replacement_refuses_without_blocking(complete_source):
     import multiprocessing
     import os
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
     f = complete_source
     path = f.root/'selected.safetensors'
     path.unlink()
@@ -721,7 +627,7 @@ def test_fifo_source_replacement_refuses_without_blocking(complete_source):
 
 @pytest.mark.parametrize('failure', ['enter', 'exit'])
 def test_underlying_context_failure_releases_read_lease(complete_source, failure):
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
     f = complete_source
     calls = []
     class Failing:
@@ -749,7 +655,7 @@ def test_underlying_context_failure_releases_read_lease(complete_source, failure
 @pytest.mark.parametrize('failure', ['body', 'completion'])
 def test_owner_keeps_the_first_failure(complete_source, failure):
     from safetensors import safe_open
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
 
     f = complete_source
     owner = cc.authenticate_selected_capture_source(**f.kwargs)
@@ -773,7 +679,7 @@ def test_owner_keeps_the_first_failure(complete_source, failure):
 
 def test_legitimate_hf_style_source_symlink_preserves_authentication(complete_source, tmp_path):
     from safetensors import safe_open
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
     f = complete_source
     path = f.root/'selected.safetensors'
     blob = tmp_path/'hub-blob'
@@ -790,7 +696,7 @@ def test_page_advice_keeps_the_authenticated_descriptor_leased(tmp_path, monkeyp
     import os
     from safetensors import safe_open
     from safetensors.torch import save_file
-    from prismaquant import layer_streaming as ls, tessera_calibration_cache as cc
+    from prismaquant import layer_streaming as ls, calibration_capture_cache as cc
 
     page = os.sysconf('SC_PAGE_SIZE')
     path = tmp_path / 'weights.safetensors'
@@ -857,7 +763,7 @@ def test_a_row_with_an_adoptable_proof_hashes_no_payload_shard(monkeypatch, tmp_
     campaign, argv, state = selected_source_fixture(monkeypatch, tmp_path)
     proof, digest = _write_proof(state['source'], tmp_path / 'source-identity.json')
     state['hashed'].clear()
-    assert campaign.main(_proof_argv(argv, proof, digest)) == campaign.EXIT_EMPTY_MENU
+    assert campaign.main(_proof_argv(argv, proof, digest)) == 0
     assert state['hashed'] == []
     assert state['copied'] and torch.equal(state['copied'][0], state['selected'])
     assert '[source] adopted 3 full-file SHA proofs' in capsys.readouterr().out
@@ -890,7 +796,7 @@ def test_pinned_index_matches_the_roster_and_checks_header_metadata(tmp_path, mo
     from safetensors import safe_open
     from safetensors.torch import save_file
     from prismaquant.mapped_weights import DescriptorShardReader
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
 
     root = tmp_path / 'model'
     root.mkdir()
@@ -948,7 +854,7 @@ def test_pinned_index_matches_the_roster_and_checks_header_metadata(tmp_path, mo
 @pytest.fixture
 def pinned_shard(tmp_path):
     from safetensors.torch import save_file
-    from prismaquant.tessera_calibration_cache import CaptureSourceAuthentication
+    from prismaquant.calibration_capture_cache import CaptureSourceAuthentication
 
     root = tmp_path / 'model'
     root.mkdir()
@@ -1063,7 +969,7 @@ def test_a_shard_restamped_after_the_proof_refuses_adoption_and_hashes_fresh(
     if predicate == 'admit-anything':
         monkeypatch.setattr(streamed_identity_cache, 'stat_fingerprint_reusable', lambda *_a: True)
     state['hashed'].clear()
-    assert campaign.main(_proof_argv(argv, proof, digest)) == campaign.EXIT_EMPTY_MENU
+    assert campaign.main(_proof_argv(argv, proof, digest)) == 0
     assert torch.equal(state['copied'][0], state['selected'])
     out = capsys.readouterr().out
     if predicate == 'production':
@@ -1080,7 +986,7 @@ def test_a_proof_file_that_differs_from_its_declared_digest_is_not_adopted(
     campaign, argv, state = selected_source_fixture(monkeypatch, tmp_path)
     proof, _ = _write_proof(state['source'], tmp_path / 'source-identity.json')
     state['hashed'].clear()
-    assert campaign.main(_proof_argv(argv, proof, '0' * 64)) == campaign.EXIT_EMPTY_MENU
+    assert campaign.main(_proof_argv(argv, proof, '0' * 64)) == 0
     assert 'differs from its declared SHA256' in capsys.readouterr().out
     assert sorted(name for name, _ in state['hashed']) == [
         'head.safetensors', 'selected.safetensors']
@@ -1100,7 +1006,7 @@ def test_a_malformed_proof_is_refused_and_the_row_hashes_fresh(monkeypatch, tmp_
                         lambda *_a, **_k: (record, malformed))
     digest = hashlib.sha256(proof.read_bytes()).hexdigest()
     state['hashed'].clear()
-    assert campaign.main(_proof_argv(argv, proof, digest)) == campaign.EXIT_EMPTY_MENU
+    assert campaign.main(_proof_argv(argv, proof, digest)) == 0
     out = capsys.readouterr().out
     assert 'streamed source identity cache shard coverage differs' in out
     assert 'payload reads use the current source-authentication policy' in out
@@ -1126,7 +1032,7 @@ def test_the_proof_flags_go_together_and_only_on_a_selected_row(monkeypatch, tmp
     plain = list(argv)
     at = plain.index('--calibration-cache')
     assert plain[at + 2] == '--calibration-cache-sha256'
-    del plain[at:at + 4]
+    plain[at:at + 4] = ['--capture-calibration-out', str(tmp_path / 'new-capture')]
     with pytest.raises(SystemExit):
         campaign.main(_proof_argv(plain, tmp_path / 'p.json', '0' * 64))
     assert 'requires selected streaming capture reuse' in capsys.readouterr().err
@@ -1172,7 +1078,7 @@ def test_mapped_weights_slice_after_first_import_under_torch_context(tmp_path, c
 #
 # * The source hash runs in ``source_preparation``. The first payload read of a
 #   file hashes the whole file, once per row, a block at a time with each
-#   block's pages released (``tessera_calibration_cache.sha256`` with
+#   block's pages released (``calibration_capture_cache.sha256`` with
 #   ``release_read_pages``). So its charge is one hash window per distinct file,
 #   not per layer.
 # * ``resident_anchors`` and ``stream_projection`` read only the projection's
@@ -1241,7 +1147,7 @@ def test_selected_row_is_not_charged_whole_layers_it_never_reads(tmp_path, monke
         f"{grown['phases']['resident_anchors']['source_validation_bytes']} B once "
         f'only unselected tensors grew; {selected_bytes} B selected)')
 
-    from prismaquant.tessera_calibration_cache import SOURCE_HASH_BLOCK_BYTES
+    from prismaquant.calibration_capture_cache import SOURCE_HASH_BLOCK_BYTES
     hash_window = 2 * SOURCE_HASH_BLOCK_BYTES
     # The projection's page window (the selected tensors), its two per-unit
     # copies, and one serial hash window.
@@ -1261,7 +1167,7 @@ def test_whole_layer_snapshot_keeps_its_whole_layer_charge(tmp_path, monkeypatch
     projection window stays the layer; only the hash window is added."""
     _checkpoint(tmp_path)
     plan = _plan(tmp_path, monkeypatch, 'whole-layer-v1')
-    from prismaquant.tessera_calibration_cache import SOURCE_HASH_BLOCK_BYTES
+    from prismaquant.calibration_capture_cache import SOURCE_HASH_BLOCK_BYTES
     hash_window = 2 * SOURCE_HASH_BLOCK_BYTES
     layer_bytes = LAYERS * (SELECTED[0] * SELECTED[1] + UNSELECTED[0] * UNSELECTED[1]) * 2
     widest_weight = SELECTED[0] * SELECTED[1] * 4
@@ -1276,7 +1182,7 @@ def test_the_hash_window_is_the_block_the_guarded_hash_releases(tmp_path, monkey
     each advice covers exactly the block just digested, so a hash never holds
     more than one block of read pages."""
     import os
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
     block = cc.SOURCE_HASH_BLOCK_BYTES
     path = tmp_path / 'source.bin'
     with path.open('wb') as source:

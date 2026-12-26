@@ -9,10 +9,8 @@ pytestmark = pytest.mark.usefixtures("synthetic_graph_lane")
 import prismaquant.release_receipts as ingest
 from prismaquant import shipcard
 from test_shipcard import _artifact, _digests, _native_record
-from test_tessera_route_trace_gate import (
-    _artifact as _trace_artifact, _trace_files, _fixture_traces, contract,
-)
 from graph_lane_fixtures import synthetic_graph_lane
+
 
 
 def _inputs(tmp_path):
@@ -39,9 +37,12 @@ def _save_record(card, records):
 @pytest.mark.parametrize("damage", [None, "spec_unknown", "fingerprint", "nonfinite", "missing_count"])
 def test_full_producer_receipt_set_uses_unchanged_verifier(tmp_path, damage):
     from test_publish_artifact import _close_all_slots
+    from tests.graph_receipt_fixtures import graph_fixture
+
     model, card, records, _ = _inputs(tmp_path)
     _close_all_slots(model)
     complete = shipcard.load_shipcard(card)
+    complete["slots"]["native_export.graph"], _ = graph_fixture(model, model_sha=complete["model_sha"])
     assert shipcard.verify(complete, model_dir=model) == []
     for slot, record in complete["slots"].items():
         if record is not None and slot != "gold.kl":
@@ -151,52 +152,6 @@ def test_body_only_route_success_is_never_promoted(tmp_path):
     window.write_text(json.dumps(payload))
     report = ingest.ingest_receipts(card, window=window, records_dir=records)
     assert "route.trace" not in report["prepared_slots"]
-
-
-@pytest.mark.parametrize("damage", [None, "missing_rank", "same_path", "wrong_contract", "body_only"])
-def test_window_replays_raw_full_config_trace(tmp_path, contract, damage):
-    model, card = _trace_artifact(tmp_path)
-    traces = _fixture_traces()
-    if damage == "wrong_contract":
-        # Mutate carried bytes, not the wrapper's claimed verdict.
-        traces[0][1]["schema"] = "invalid"
-    paths = _trace_files(tmp_path, traces)
-    if damage == "missing_rank":
-        from pathlib import Path
-        Path(paths[1]).unlink()
-    if damage == "same_path":
-        paths[1] = paths[0]
-    verdict = {"schema": "prismaquant.pact_u4.route_trace/1", "platform": "sm_121",
-               "traces": dict(zip(("rank0", "rank1"), paths, strict=True)),
-               "gate": {"status": "AGREE"}}
-    payload = {"schema": "prismaquant.pact_u4.arm/1", "artifact": str(model),
-               "phases": {"2c": {"route_trace": {"verdict": verdict}}},
-               "route_trace_full_config": {"source_phase": "2c", "verdict": verdict}}
-    if damage == "body_only":
-        payload.pop("route_trace_full_config")
-        verdict["body_scope"] = {"verdict": {"status": "AGREE"}}
-    window = tmp_path / "window.json"
-    window.write_text(json.dumps(payload))
-    before = card.read_bytes()
-    result = ingest.ingest_receipts(card, window=window)
-    assert card.read_bytes() == before
-    assert "route.trace" not in result["prepared_slots"]
-    if damage is None:
-        # A U4 window names its traces but not the weights its serve loaded (#5826).
-        assert any("no engine-load checkpoint identity" in p for p in result["input_problems"]), result
-    else:
-        assert result["problems"]
-
-
-def test_lane_declares_existing_uniform_producer_and_fill_path():
-    from prismaquant.lane_declarations import load_lane_spec
-    gate = load_lane_spec("tessera").gate("uniform_control")
-    assert gate is not None
-    assert gate.shipcard_slot == "uniform_control"
-    assert "-m tessera.uniform_control verify" in gate.runner
-    assert "fill-control" in gate.runner
-    assert "--max-relative-slack" in gate.runner
-    assert " && " in gate.runner  # Never fill from a stale report after producer failure.
 
 
 def test_release_ingest_refuses_file_records_path_without_writes(tmp_path):

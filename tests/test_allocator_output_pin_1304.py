@@ -121,7 +121,6 @@ def _stock_inputs(tmp_path):
 def test_stock_menu_preserves_decisions_accounting_and_companion_bytes(tmp_path, monkeypatch):
     from prismaquant import allocator
 
-    monkeypatch.delenv("PRISMAQUANT_TESSERA_DEV_PIN", raising=False)
     monkeypatch.setattr(sys, "argv", ["allocator", *_stock_inputs(tmp_path)])
     allocator.main()
     from prismaquant.layer_config import load_assignment
@@ -146,7 +145,7 @@ def test_stock_menu_preserves_decisions_accounting_and_companion_bytes(tmp_path,
     bits = 9 * (n * 4 + (n // 16) * 8 + 64) + 5 * (n * 8 + 128 * 32)
     metadata = payload["__prismaquant__"]
     _assert_accounting(metadata, params=14 * n, bits=bits, target=6.0)
-    assert "tessera_dev_pin" not in metadata
+    assert not any(key.endswith("dev_pin") for key in metadata)
     provenance = metadata["serving_lane_provenance"]
     assert provenance["units_total"] == 14
     assert provenance["route_status_counts"] == {"no_declared_lane": 14}

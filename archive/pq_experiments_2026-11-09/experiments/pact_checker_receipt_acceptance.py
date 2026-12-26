@@ -62,7 +62,6 @@ def main():
         return 0
     scope = prices.ShapeTableScope(
         contract_sha256="0869f326543374dbd26b75e1d736befed378280d9a5724c4f170bf398aefdbaa",
-        tessera_commit="b40c93cb73745097e57a1ba4cf5b9eee166c759a",
         runtime_image_digest="localhost/prismaquant/spark-vllm-nccl230@sha256:f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5",
         tensor_parallel=1, platform="sm_121", residency="resident", execution_mode="eager")
     eligibility = prices._convert_eligibility(scope)

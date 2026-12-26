@@ -4,7 +4,7 @@
   "runtime_commit": "34388d2bfeea0e76830645aab92d15132f766bcf",
   "source_commit": "fbdeadf954c9685d94525ea37a8be3d8084987c7",
   "result": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/result.json",
+    "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/result.json",
     "sha256": "120ec323feca95391d48ba0f6ad5f00fa0e34ba3d0552b9c15124659480894d9"
   },
   "input_inventory_sha256": "61ac67337324b8bb674ed6c461b9c42e9093dca145ad7fb52625ef631afa36de",
@@ -33,8 +33,8 @@
       7002
     ],
     "probe_microbatch": 1,
-    "pwc": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/fixture/pwc",
-    "source": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/fixture/source",
+    "pwc": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/fixture/pwc",
+    "source": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/fixture/source",
     "source_cache_slots": 2,
     "source_kind": "genuinely initialized original-layout tiny GLM, initialization seed 20260826",
     "source_layers": 3,
@@ -392,7 +392,7 @@
     "status": "complete"
   },
   "telemetry": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/netdata.jsonl",
+    "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/netdata.jsonl",
     "sha256": "465b87e680afb06794f688ddc15907067ec122ba3fc44805db1aaf118c9aae00",
     "samples_by_host": {
       "sparky": 93,
@@ -452,7 +452,7 @@
       },
       "boundary_generations": [
         {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/a329bef89c8d4b6eb52514016537863b/generation.json",
+          "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/a329bef89c8d4b6eb52514016537863b/generation.json",
           "sha256": "47cc5a24e89a75396fcbb9c3a9dc09aae9dd695b74dec7d3d77524351a80b038",
           "telemetry": {
             "hot_read_misses": 0,
@@ -470,7 +470,7 @@
           }
         },
         {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/e2cad3d63f304d53ab4424ee40b01cfe/generation.json",
+          "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/e2cad3d63f304d53ab4424ee40b01cfe/generation.json",
           "sha256": "5e8aa6b3625a6ce828071f331dca661d7ba1e479d8193784bdae83d0c6550e89",
           "telemetry": {
             "hot_read_misses": 0,
@@ -488,7 +488,7 @@
           }
         },
         {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/81c398718a7047019bf7454ba492fe85/generation.json",
+          "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/81c398718a7047019bf7454ba492fe85/generation.json",
           "sha256": "989cbdf2a5b0856435147f332f441a669897ea3dd3c779272d9d141321476ca3",
           "telemetry": {
             "hot_read_misses": 0,
@@ -506,7 +506,7 @@
           }
         },
         {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/0fc1bebeecef488098e7b9a1c6d667e2/generation.json",
+          "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/0fc1bebeecef488098e7b9a1c6d667e2/generation.json",
           "sha256": "4c2d7f323eea6b73476477a86c05dbd4a09374460789d142734f2aaa598fb020",
           "telemetry": {
             "hot_read_misses": 0,
@@ -524,7 +524,7 @@
           }
         },
         {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/515c361a9ac240a4b0b0740ce31a0b82/generation.json",
+          "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/515c361a9ac240a4b0b0740ce31a0b82/generation.json",
           "sha256": "11667fdcf331cd222991854ec591b70e02c8627cd4de295f10107d54ccccbc0c",
           "telemetry": {
             "hot_read_misses": 0,
@@ -542,7 +542,7 @@
           }
         },
         {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/5c444caf431e431c9106ed59c6e6a774/generation.json",
+          "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/5c444caf431e431c9106ed59c6e6a774/generation.json",
           "sha256": "20bb891d918a36f9e7f721981be3873709511ef1b2647812c4b1c066bf0f5259",
           "telemetry": {
             "hot_read_misses": 0,
@@ -560,7 +560,7 @@
           }
         },
         {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/9404f439dab64351a4263226fa3c318f/generation.json",
+          "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/9404f439dab64351a4263226fa3c318f/generation.json",
           "sha256": "1c892c81e81454c8bdcd9bb2a02eeb260b76a962627543917421a50abcbfd842",
           "telemetry": {
             "hot_read_misses": 0,
@@ -578,7 +578,7 @@
           }
         },
         {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/367ecfaf521f405091b7b74142fabe65/generation.json",
+          "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/367ecfaf521f405091b7b74142fabe65/generation.json",
           "sha256": "1a015a616f115c8f42b5f3f45b4cb41d60faf32e24bfd52bc3605d81aad64b37",
           "telemetry": {
             "hot_read_misses": 0,
@@ -598,7 +598,7 @@
       ],
       "boundary_storage": {
         "capture_order": "layer_major",
-        "directory": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries",
+        "directory": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries",
         "max_artifact_bytes": 16777216,
         "max_auxiliary_bytes": 2097152,
         "max_resident_bytes": 2097152,
@@ -608,7 +608,7 @@
       "operator_windows": null,
       "joint_operator_memory": null,
       "trace_summary": {
-        "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/arm-0-legacy.trace.json",
+        "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/arm-0-legacy.trace.json",
         "sha256": "527aed668daf558bff0d1fb8ba7b7732d8baa32958a02f5a24f65d08a465839d",
         "bytes": 206170026,
         "event_count": 595753,
@@ -848,7 +848,7 @@
       },
       "boundary_generations": [
         {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/306e66aa02044849b49a444b221ef421/generation.json",
+          "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/306e66aa02044849b49a444b221ef421/generation.json",
           "sha256": "997a44be8b075a7213e9342904fd62616609a0e5adbc7056ad3eed3629ab7d13",
           "telemetry": {
             "hot_read_misses": 0,
@@ -866,7 +866,7 @@
           }
         },
         {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/7e2de2c4915941588b624db339384897/generation.json",
+          "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/7e2de2c4915941588b624db339384897/generation.json",
           "sha256": "bb37693f9550d2d851542dc6591a4056c34414ddc5f6a45b72d5a480382ccd34",
           "telemetry": {
             "hot_read_misses": 0,
@@ -884,7 +884,7 @@
           }
         },
         {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/2fa4d9c437c6495d94d6ac903e0693ad/generation.json",
+          "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/2fa4d9c437c6495d94d6ac903e0693ad/generation.json",
           "sha256": "77bb8fcaf9cc395d7de81f47ce8c3adeeaa4168dd16cddaffd81df56c9268fd1",
           "telemetry": {
             "hot_read_misses": 0,
@@ -904,7 +904,7 @@
       ],
       "boundary_storage": {
         "capture_order": "layer_major",
-        "directory": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries",
+        "directory": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries",
         "max_artifact_bytes": 16777216,
         "max_auxiliary_bytes": 2097152,
         "max_resident_bytes": 2097152,
@@ -940,7 +940,7 @@
         "scope": "/sys/fs/cgroup"
       },
       "trace_summary": {
-        "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/arm-1-window.trace.json",
+        "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/arm-1-window.trace.json",
         "sha256": "6543a2ed92d2b7eb1aa0b82b48ddf88691718ba731099d56ec12197841f337a8",
         "bytes": 914216231,
         "event_count": 2644051,
@@ -1180,7 +1180,7 @@
       },
       "boundary_generations": [
         {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/d479052c5ca34a5aabe9383c637f9674/generation.json",
+          "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/d479052c5ca34a5aabe9383c637f9674/generation.json",
           "sha256": "bac00b66474f4204d2be37c1014b12b27dea8eac5e1102804f8afbc5fc50d040",
           "telemetry": {
             "hot_read_misses": 0,
@@ -1198,7 +1198,7 @@
           }
         },
         {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/f0727251962a45c89ed0ed7bc2b8b4f5/generation.json",
+          "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/f0727251962a45c89ed0ed7bc2b8b4f5/generation.json",
           "sha256": "fe60dce0c220bbce23b8070a20dd922fa52607d6dedb765cde9f146788e78dcf",
           "telemetry": {
             "hot_read_misses": 0,
@@ -1216,7 +1216,7 @@
           }
         },
         {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/6c1db6092787432b879702fcfbf58149/generation.json",
+          "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/6c1db6092787432b879702fcfbf58149/generation.json",
           "sha256": "93d885d5b1f759e7f9249e998fc3cc28cb2c1f7cb897246c48364654b45a971b",
           "telemetry": {
             "hot_read_misses": 0,
@@ -1236,7 +1236,7 @@
       ],
       "boundary_storage": {
         "capture_order": "layer_major",
-        "directory": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries",
+        "directory": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries",
         "max_artifact_bytes": 16777216,
         "max_auxiliary_bytes": 2097152,
         "max_resident_bytes": 2097152,
@@ -1272,7 +1272,7 @@
         "scope": "/sys/fs/cgroup"
       },
       "trace_summary": {
-        "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/arm-2-window.trace.json",
+        "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/arm-2-window.trace.json",
         "sha256": "45738df9c5f8de8fdbdbffbc36c3277b8757fb38ba42c6342b39c7f8c3a947bd",
         "bytes": 916415077,
         "event_count": 2644049,
@@ -1512,7 +1512,7 @@
       },
       "boundary_generations": [
         {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/4696c9f4efb84f2eb3b84a034061f693/generation.json",
+          "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/4696c9f4efb84f2eb3b84a034061f693/generation.json",
           "sha256": "a9282f5930235f6672b5b726b7be6fcd0c15f244d2a08aa1e1eeb9b47d1a03c6",
           "telemetry": {
             "hot_read_misses": 0,
@@ -1530,7 +1530,7 @@
           }
         },
         {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/22f1c212c2e24f6a962d0c70f8c12f53/generation.json",
+          "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/22f1c212c2e24f6a962d0c70f8c12f53/generation.json",
           "sha256": "8ecf392041b03053ce35b157f8591dc697b55eb7bafc8d2eb99ad6865b28f2aa",
           "telemetry": {
             "hot_read_misses": 0,
@@ -1548,7 +1548,7 @@
           }
         },
         {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/ccc344bc249a482a90aacda81d34a387/generation.json",
+          "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/ccc344bc249a482a90aacda81d34a387/generation.json",
           "sha256": "9b42ce300d3986c996b5eb8b331f4792b7c0edc2e9e2f1d69d66dd5f2e823ee6",
           "telemetry": {
             "hot_read_misses": 0,
@@ -1566,7 +1566,7 @@
           }
         },
         {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/77ad8f5bf81d46acb019f9b81ffc9ab2/generation.json",
+          "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/77ad8f5bf81d46acb019f9b81ffc9ab2/generation.json",
           "sha256": "89a2337888a9f8e0c3007e314d62c6d5e47e170d11626eb23085302f05f8a47c",
           "telemetry": {
             "hot_read_misses": 0,
@@ -1584,7 +1584,7 @@
           }
         },
         {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/0a257143325f4c608107c31d31eb5ec1/generation.json",
+          "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/0a257143325f4c608107c31d31eb5ec1/generation.json",
           "sha256": "5524538b42b7e79207a3cca13f727f056c2d003e13c6f9537ef422befc6b0402",
           "telemetry": {
             "hot_read_misses": 0,
@@ -1602,7 +1602,7 @@
           }
         },
         {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/f3b4e2ac6ddd4bccb02be5313c1de1ad/generation.json",
+          "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/f3b4e2ac6ddd4bccb02be5313c1de1ad/generation.json",
           "sha256": "4246724f5bb0be6c83611cc73a131adf42561a460c3e526cf3f9c01753546532",
           "telemetry": {
             "hot_read_misses": 0,
@@ -1620,7 +1620,7 @@
           }
         },
         {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/d9dc4db12d1344fa81ee0b3af56a9d96/generation.json",
+          "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries/d9dc4db12d1344fa81ee0b3af56a9d96/generation.json",
           "sha256": "368d187976e63c8db5a93399c4a0469ad36b40cbd2a431a0388741913e515f52",
           "telemetry": {
             "hot_read_misses": 0,
@@ -1640,7 +1640,7 @@
       ],
       "boundary_storage": {
         "capture_order": "layer_major",
-        "directory": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries",
+        "directory": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/boundaries",
         "max_artifact_bytes": 16777216,
         "max_auxiliary_bytes": 2097152,
         "max_resident_bytes": 2097152,
@@ -1650,7 +1650,7 @@
       "operator_windows": null,
       "joint_operator_memory": null,
       "trace_summary": {
-        "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/arm-3-legacy.trace.json",
+        "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/arm-3-legacy.trace.json",
         "sha256": "496167291bf7dbc76a2f251bf1a9b0df6d756347c6550194936ce22637240516",
         "bytes": 207461782,
         "event_count": 595459,
@@ -1840,7 +1840,7 @@
   "calls": 21,
   "energy_ranking": "Measured repeats per GPU joule from pqteld0.5s trapezoidal power integration, including fresh source setup and ownership observer overhead. No idle subtraction; not production throughput or whole-system energy.",
   "power_trace": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/pqteld-sparklina-window.csv",
+    "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-06/pqteld-sparklina-window.csv",
     "sha256": "ca80dcfa0b65625b52109b956ad182b24d988bdb5c6d1a535d4688ac39760cd0",
     "source": "sparklina:/home/rob/pqtel/csv/pqteld-gx10-6b77-20260908.s2.csv",
     "copied_interval_unix": [

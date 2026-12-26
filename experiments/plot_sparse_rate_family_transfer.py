@@ -19,7 +19,6 @@ import numpy as np
 from experiments.sparse_rate_family_transfer import load_seal
 
 
-ROOT = Path("/mnt/shared/tessera-measurements/glm-canonical-census-20260908/sparse-rate-20260911/prospective-shared-down-l20-01")
 FILES = {
     "protocol_e4": "protocol-e4-01.json",
     "protocol_e2": "protocol-e2-01.json",
@@ -106,7 +105,7 @@ def metric_text(audit: dict, forms: list[str]) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--artifact-dir", type=Path, default=ROOT)
+    parser.add_argument("--artifact-dir", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     base = args.artifact_dir

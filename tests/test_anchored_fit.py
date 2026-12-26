@@ -5,8 +5,8 @@ import math
 import numpy as np
 import pytest
 
-from experiments.sparse_rate_gridbook_transfer import (
-    RANCHOR, RHI, RLO, anchored_prediction, floor_mixture, log_chord, rate_features,
+from experiments.sparse_rate_log_shape_transfer import (
+    MODELS, RANCHOR, RHI, RLO, SCHEMA, anchored_prediction, floor_mixture, log_chord, rate_features,
 )
 from prismaquant.anchored_fit import fit_centered_log_shape
 from prismaquant.anchored_shape import (
@@ -153,15 +153,24 @@ def test_prediction_outside_finite_positive_float_range_refuses():
             predict_anchored(fit, "c")
 
 
-GRIDBOOK_RATES = np.asarray([RLO, 864, 896, RANCHOR, 1024, RHI], dtype=np.int64)
+def test_log_shape_transfer_contract():
+    assert SCHEMA == "prismaquant.sparse_rate_log_shape_transfer.v1"
+    assert MODELS[1:3] == ("shared_logshape_two_anchor", "shared_logshape_one_anchor960")
+    rates = np.array([960, 1024, 1088])
+    assert rate_features(rates, include_hinge=True) == {
+        "960": (3.75, 0.0), "1024": (4.0, 0.0), "1088": (4.25, 0.25)}
+    assert rate_features(rates, include_hinge=False)["1088"] == (4.25,)
+
+
+PQ_LOG_SHAPE_RATES = np.asarray([RLO, 864, 896, RANCHOR, 1024, RHI], dtype=np.int64)
 
 
 @pytest.fixture(scope="module")
 def curves():
-    values = np.empty((12, len(GRIDBOOK_RATES)))
+    values = np.empty((12, len(PQ_LOG_SHAPE_RATES)))
     for unit in range(len(values)):
         left, right = 2.0 ** (-6 - unit / 10), 2.0 ** (-9 - unit / 12)
-        for column, rate in enumerate(GRIDBOOK_RATES):
+        for column, rate in enumerate(PQ_LOG_SHAPE_RATES):
             t = (rate - RLO) / (RHI - RLO)
             values[unit, column] = 2.0 ** ((1 - t) * np.log2(left) + t * np.log2(right))
     return np.frombuffer(values.tobytes(), dtype=values.dtype).reshape(values.shape)
@@ -170,27 +179,28 @@ def curves():
 @pytest.fixture(scope="module")
 def observations(curves):
     return tuple(LogShapeObservation(str(unit), str(int(rate)), float(curves[unit, column]))
-                 for unit in range(10) for column, rate in enumerate(GRIDBOOK_RATES))
+                 for unit in range(10) for column, rate in enumerate(PQ_LOG_SHAPE_RATES))
 
 
 @pytest.fixture(scope="module")
-def gridbook_shape(observations):
-    return fit_centered_log_shape(observations, rate_features(GRIDBOOK_RATES, gridbook=True))
+def hinged_shape(observations):
+    return fit_centered_log_shape(observations, rate_features(PQ_LOG_SHAPE_RATES, include_hinge=True))
 
 
-def test_anchored_gridbook_shape_keeps_exact_endpoints(curves, gridbook_shape):
-    predicted = anchored_prediction(gridbook_shape, rate_features(GRIDBOOK_RATES, gridbook=True), curves, GRIDBOOK_RATES,
+def test_anchored_hinged_shape_keeps_exact_endpoints(curves, hinged_shape):
+    features = rate_features(PQ_LOG_SHAPE_RATES, include_hinge=True)
+    predicted = anchored_prediction(hinged_shape, features, curves, PQ_LOG_SHAPE_RATES,
                                     np.arange(len(curves)) >= 10, (RLO, RHI))
     np.testing.assert_array_equal(predicted[10:, 0], curves[10:, 0])
     np.testing.assert_array_equal(predicted[10:, -1], curves[10:, -1])
 
 
 def test_rate_only_two_anchor_shape_equals_log_chord(curves, observations):
-    features = rate_features(GRIDBOOK_RATES, gridbook=False)
+    features = rate_features(PQ_LOG_SHAPE_RATES, include_hinge=False)
     shape = fit_centered_log_shape(observations, features)
     target = np.arange(len(curves)) >= 10
-    anchored = anchored_prediction(shape, features, curves, GRIDBOOK_RATES, target, (RLO, RHI))
-    np.testing.assert_allclose(anchored[target], log_chord(curves, GRIDBOOK_RATES, target)[target], rtol=2e-14, atol=0)
+    anchored = anchored_prediction(shape, features, curves, PQ_LOG_SHAPE_RATES, target, (RLO, RHI))
+    np.testing.assert_allclose(anchored[target], log_chord(curves, PQ_LOG_SHAPE_RATES, target)[target], rtol=2e-14, atol=0)
 
 
 def test_floor_mixture_uses_integer_neighbor_coordinate_and_exact_anchors():
@@ -216,8 +226,8 @@ def test_floor_mixture_reports_negative_floor_without_clamping_anchor():
     assert predicted[0, 0] == values[0, 0] and predicted[0, -1] == values[0, -1]
 
 
-def test_anchored_shape_refuses_prediction_outside_declared_rate_domain(curves, gridbook_shape):
-    correction = fit_anchor_correction(gridbook_shape, {str(RLO): curves[10, 0], str(RHI): curves[10, -1]},
-                                       {str(int(rate)): float(rate) for rate in GRIDBOOK_RATES})
+def test_anchored_shape_refuses_prediction_outside_declared_rate_domain(curves, hinged_shape):
+    correction = fit_anchor_correction(hinged_shape, {str(RLO): curves[10, 0], str(RHI): curves[10, -1]},
+                                       {str(int(rate)): float(rate) for rate in PQ_LOG_SHAPE_RATES})
     with np.testing.assert_raises(AnchoredShapeError):
         predict_anchored(correction, "outside_declared_domain")

@@ -18,7 +18,7 @@ def graph_fixture(model, *, owner=None, tensor_parallel_size=2, model_sha=None):
     scope = {
         "image": "registry/fixture@sha256:" + "1" * 64,
         "model_config_sha256": file_sha256hex(model / "config.json"),
-        "tessera_src_sha256": "3" * 64,
+        "runtime_src_sha256": "3" * 64,
         "compilation_config": {"mode": "FULL_DECODE_ONLY"},
         "speculative_tokens": 0, "max_model_len": 8448,
         "max_num_seqs": 4, "tensor_parallel_size": tensor_parallel_size,
@@ -46,7 +46,7 @@ def graph_fixture(model, *, owner=None, tensor_parallel_size=2, model_sha=None):
             "speculative_tokens", "max_model_len",
             "max_num_seqs", "tensor_parallel_size")},
         "image": scope["image"],
-        "src_sha256": scope["tessera_src_sha256"],
+        "src_sha256": scope["runtime_src_sha256"],
     }
     graph = {
         "name": "fixture-graph", "pb_action": "fixture-equality-action",
@@ -81,10 +81,10 @@ def graph_fixture(model, *, owner=None, tensor_parallel_size=2, model_sha=None):
                    for name in ("fixture-graph", "fixture-graph-r2")],
     }
     receipt = {
-        "schema": "tessera.graph_equals_eager.v2",
-        "runtime": {"image": scope["image"], "fabric": scope["fabric"]},
+        "schema": "pqx.graph_equals_eager.v2",
+        "runtime": {"image": scope["image"], "fabric": scope["fabric"],
+                    "src_sha256": scope["runtime_src_sha256"]},
         "model": {"config_sha256": scope["model_config_sha256"]},
-        "tessera": {"src_sha256": scope["tessera_src_sha256"]},
         "equality_set": {"choices_per_pass": choices},
         "eager_pool": [{"name": "fixture-eager", "execution": "eager",
                         "enforce_eager": True, **shared_scope, "passes": [

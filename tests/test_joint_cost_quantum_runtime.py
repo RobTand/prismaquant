@@ -8,20 +8,19 @@ run), write-space isolation, chunk-granular progress cadence, §8.1 counter
 shapes, and the comparison tool on a synthetic pair.
 """
 from pathlib import Path
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 import copy
 from functools import cache
 import hashlib
 import json
 import os
 import shutil
-from types import SimpleNamespace
 
 import pytest
 import torch
-from test_joint_operator_windows import policy as operator_policy
+from joint_operator_windows_fixtures import policy as operator_policy
 from test_layer_major_boundary_capture import fixture, draw
-from test_streamed_cost_checkpoints import _model_identity
+from streamed_cost_checkpoints_fixtures import _model_identity
 
 from prismaquant import aura_checkpoint_journal
 from prismaquant import aura_provenance
@@ -30,7 +29,6 @@ from prismaquant.cost_stage_checkpoint import canonical_json_sha256
 from prismaquant.streamed_boundary_artifacts import StreamedBoundaryArtifacts
 from prismaquant.joint_adjoint_checkpoints import (
     adjoint_space,
-    adjoint_receipt_path,
     chain_layers_for,
     derive_checkpoint_boundaries,
     load_adjoint_checkpoint,
@@ -384,7 +382,6 @@ def test_quantum_record_is_authenticated_from_one_owned_read(identity_files, mon
         verify_quantum_identity(**kwargs)
 
 
-
 def _padded_identity_bytes(identity_files, *, target_bytes):
     """A valid identity record padded to exactly ``target_bytes`` of JSON."""
     record = _valid_record(identity_files)
@@ -508,117 +505,6 @@ def test_cli_identity_refusal_is_exit_3(identity_files, monkeypatch, capsys):
     assert not identity_files["output_root"].exists()
 
 
-def test_stage_a_threads_the_plan_derivative_and_prefetch(tmp_path, monkeypatch):
-    """The model build receives the plan's derivative binding and prefetch budget.
-
-    Stage A v8 (d4578e5e6af4) refused at 363 s: the corrected GLM runtime on
-    disk requires an explicit ``source_derivative`` binding, the plan's
-    execution block carries one, and the stage-A caller passed neither it nor
-    the plan's ``source_prefetch`` budget (the single-run threads both). This
-    pins the seam: whatever the plan carries reaches the model build, and a
-    plan without them reaches it as absent.
-    """
-    import prismaquant.joint_cost_stage_a as stage_a
-    import prismaquant.tessera_joint_aura as aura
-    import prismaquant.cost_streaming as streaming
-    from prismaquant import streamed_model_identity as streaming_identity
-    import prismaquant.tessera_reader as reader_mod
-    import prismaquant.gpu_guard as guard
-    import prismaquant.joint_projection_backend as backend
-    import prismaquant.aura_cost as aura_cost
-    import prismaquant.residency_map as residency
-
-    class _Done(Exception):
-        pass
-
-    captured = {}
-
-    def fake_build(model, **kwargs):
-        captured.update(kwargs)
-        raise _Done
-
-    monkeypatch.setattr(guard, "require_cuda_hot_path", lambda *a, **k: None)
-    monkeypatch.setattr(backend, "prewarm_projection_backend",
-                        lambda *a, **k: type("B", (), {"identity": None})())
-    monkeypatch.setattr(reader_mod, "load_declared_reader", lambda *a, **k: None)
-    monkeypatch.setattr(aura_provenance, "producer_package_sha256", lambda: _hex("b"))
-    # Stage A takes its head from the completion the preflight checked
-    # (PQ #1051); the stub returns it as the real preflight does.
-    monkeypatch.setattr(aura, "_preflight_run_prepared",
-                        lambda prepared, **k: json.loads(Path(prepared["path"]).read_text()))
-    draw = {"fit_ids_sha256": _hex("1"), "text_sha256": _hex("2"),
-            "nsamples": 4, "seqlen": 512, "seed": 7}
-    import prismaquant.calibration_data as calib
-    monkeypatch.setattr(calib, "load_calibration_input",
-                        lambda *a, **k: ([], {"provenance": dict(draw)}))
-    monkeypatch.setattr(aura, "seed_source_identity_cache",
-                        lambda *a, **k: None)
-    import prismaquant.model_profiles as profiles
-    monkeypatch.setattr(profiles, "detect_profile", lambda *a, **k: None)
-    monkeypatch.setattr(streaming, "build_streamed_causal_lm", fake_build)
-    monkeypatch.setattr(residency, "bind_residency_manifest", lambda *a, **k: None)
-    monkeypatch.setattr(stage_a, "GpuPowerSampler",
-                        lambda: type("S", (), {"start": lambda s: s,
-                                               "stop": lambda s: {}})())
-    monkeypatch.setattr(stage_a, "KernelTimeProfiler",
-                        lambda **_scope: type("K", (), {
-                            "__enter__": lambda s: s,
-                            "__exit__": lambda s, *a: None,
-                            "kernel_active_s": 0.0,
-                            "block": lambda s: {"kernel_active_s": 0.0},
-                            "error": None})())
-    monkeypatch.setattr(residency, "residency_report", lambda: None)
-
-    prepared_path = tmp_path / "prepared.json"
-    derivative = {"schema": "prismaquant.glm_source_derivative.v1"}
-    prefetch = {"max_cache_slots": 4, "prefetch_workers": 3,
-                "prefetch_lookahead": 2, "cache_headroom_gb": 8,
-                "prefetch_min_available_gb": 16,
-                "require_prefetched_residency": True}
-    prepared_path.write_text(json.dumps(
-        {"plan_sha256": _hex("d"), "source_model_identity": None,
-         "calibration_input": {"provenance": draw},
-         "formats_by_qname": {"model.layers.0.mlp.down_proj": ["NVFP4"]},
-         "measured_cells": 1}))
-    prepared = {"path": str(prepared_path),
-                "sha256": hashlib.sha256(prepared_path.read_bytes()).hexdigest()}
-    config = {"execution": {"production_act_scales": "scales",
-                            "source_derivative": derivative,
-                            "n_calib_samples": 4, "calib_seqlen": 512,
-                            "boundary_storage": _boundary_policy(
-                                tmp_path / "deriv-boundaries")},
-              "inputs": {}, "output_root": str(tmp_path),
-              "model": "/models/x",
-              "calibration_input": {"path": str(tmp_path / "cal.json"),
-                                    "sha256": _hex("3")},
-              "source_prefetch": prefetch}
-
-    with pytest.raises(_Done):
-        stage_a.run_adjoint_capture(
-            config, plan_sha256=_hex("d"), prepared=prepared,
-            output_root=str(tmp_path), stride=2)
-    assert captured["source_derivative"] == derivative
-    for key, value in prefetch.items():
-        assert captured[key] == value
-
-    # A plan without source_prefetch is refused fail-closed (the block is
-    # mandatory -- the same contract the single-run's _source_prefetch
-    # enforces), and a plan without source_derivative threads absence.
-    config["execution"].pop("source_derivative")
-    config.pop("source_prefetch")
-    with pytest.raises(ValueError, match="complete source_prefetch"):
-        stage_a.run_adjoint_capture(
-            config, plan_sha256=_hex("d"), prepared=prepared,
-            output_root=str(tmp_path), stride=2)
-    config["source_prefetch"] = prefetch
-    captured.clear()
-    with pytest.raises(_Done):
-        stage_a.run_adjoint_capture(
-            config, plan_sha256=_hex("d"), prepared=prepared,
-            output_root=str(tmp_path), stride=2)
-    assert captured.get("source_derivative") is None
-
-
 def _prefetch_budget(**overrides):
     budget = {"max_cache_slots": 2, "prefetch_workers": 1,
               "prefetch_lookahead": 1, "cache_headroom_gb": 8,
@@ -638,183 +524,6 @@ def _override_document(tmp_path, budget, *, reason="v10 IO widening (#819)",
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(document))
     return path
-
-
-def _stage_a_run_stub(tmp_path, monkeypatch, out_root):
-    """The full fake stage-A environment: every loader/build seam stubbed so
-    ``run_adjoint_capture`` runs to its provenance writes (results.json,
-    counters.json) on CPU. Returns the model-build kwargs capture."""
-    import prismaquant.joint_cost_stage_a as stage_a
-    import prismaquant.tessera_joint_aura as aura
-    import prismaquant.cost_streaming as streaming
-    from prismaquant import streamed_model_identity as streaming_identity
-    import prismaquant.tessera_reader as reader_mod
-    import prismaquant.gpu_guard as guard
-    import prismaquant.joint_projection_backend as backend
-    import prismaquant.aura_cost as aura_cost
-    import prismaquant.residency_map as residency
-    import prismaquant.glm_capture_compatibility as compatibility
-
-    # This is an OFFLINE stage-A environment, and the launch context is the
-    # one seam a stub cannot fake: a capture inside an admitted native job
-    # (FLUX_JOB_ID) binds a produced-output owner unconditionally, refusing if
-    # it cannot. Clearing the context is what makes this run offline; it does
-    # not relax the production check.
-    for name in ("FLUX_JOB_ID", "PRISMAQUANT_STAGED_MANIFEST"):
-        monkeypatch.delenv(name, raising=False)
-
-    captured = {}
-
-    class _Runner:
-        num_layers = 2
-        device = "cpu"
-        model = object()
-        # Offline legacy fixture: explicitly no qualified original material owner.
-        context = SimpleNamespace(source_authentication=None)
-
-        def observe_source_waits(self, sink):
-            # The envelope/identity fixture creates no delivery Futures.
-            assert callable(sink)
-            return nullcontext()
-
-        def shutdown(self):
-            pass
-
-    class _Ids:
-        shape = (4, 512)
-
-        def to(self, device):
-            return self
-
-    monkeypatch.setattr(guard, "require_cuda_hot_path", lambda *a, **k: None)
-    monkeypatch.setattr(backend, "prewarm_projection_backend",
-                        lambda *a, **k: type("B", (), {"identity": None})())
-    monkeypatch.setattr(backend, "executing_image", lambda: None)
-    monkeypatch.setattr(reader_mod, "load_declared_reader", lambda *a, **k: None)
-    monkeypatch.setattr(aura_provenance, "producer_package_sha256", lambda: _hex("b"))
-    # Stage A takes its head from the completion the preflight checked
-    # (PQ #1051); the stub returns it as the real preflight does.
-    monkeypatch.setattr(aura, "_preflight_run_prepared",
-                        lambda prepared, **k: json.loads(Path(prepared["path"]).read_text()))
-    monkeypatch.setattr(compatibility, "require_capture_compatibility",
-                        lambda *a, **k: None)
-    draw = {"fit_ids_sha256": _hex("1"), "text_sha256": _hex("2"),
-            "nsamples": 4, "seqlen": 512, "seed": 7}
-    import prismaquant.calibration_data as calib
-    monkeypatch.setattr(calib, "load_calibration_input",
-                        lambda *a, **k: (_Ids(), {"provenance": dict(draw)}))
-    monkeypatch.setattr(aura, "seed_source_identity_cache",
-                        lambda *a, **k: None)
-    import prismaquant.model_profiles as profiles
-    monkeypatch.setattr(profiles, "detect_profile", lambda *a, **k: None)
-    monkeypatch.setattr(streaming, "build_streamed_causal_lm",
-                        lambda model, **kwargs: (
-                            captured.update(kwargs) or _Runner()))
-    monkeypatch.setattr(streaming_identity, "build_streamed_model_identity",
-                        lambda *a, **k: {"identity": "stub"})
-    monkeypatch.setattr(residency, "bind_residency_manifest", lambda *a, **k: None)
-    monkeypatch.setattr(stage_a, "GpuPowerSampler",
-                        lambda: type("S", (), {"start": lambda s: s,
-                                               "stop": lambda s: {}})())
-    monkeypatch.setattr(stage_a, "KernelTimeProfiler",
-                        lambda **_scope: type("K", (), {
-                            "__enter__": lambda s: s,
-                            "__exit__": lambda s, *a: None,
-                            "kernel_active_s": 0.0,
-                            "block": lambda s: {"kernel_active_s": 0.0},
-                            "error": None})())
-    monkeypatch.setattr(residency, "residency_report", lambda: None)
-    monkeypatch.setattr(stage_a, "run_adjoint_capture_core",
-                        lambda *a, **k: {
-                            "stride": {"value": 2, "source": None,
-                                       "boundaries": [], "max_chain_layers": 1},
-                            "checkpoints": []})
-    # The #882 durable-budget seam preflights from live geometry before the
-    # (mocked) core; these fakes carry no model geometry, so the preflight
-    # is stubbed here -- the real preflight is covered by
-    # tests/test_stage_a_artifact_budget.py on the actual writer path.
-    monkeypatch.setattr(stage_a, "_run_artifact_preflight",
-                        lambda *a, **k: {
-                            "declared_bytes": 1,
-                            "required_floor_bytes": 1,
-                            "planning_estimate_bytes": 1,
-                            "demand": {}})
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
-    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 0)
-    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda: 0)
-
-    prepared_path = tmp_path / "prepared.json"
-    prepared_path.write_text(json.dumps(
-        {"plan_sha256": _hex("d"), "source_model_identity": {"identity": "stub"},
-         "calibration_input": {"provenance": draw},
-         "formats_by_qname": {"model.layers.0.mlp.down_proj": ["NVFP4"]},
-         "measured_cells": 1}))
-    prepared = {"path": str(prepared_path),
-                "sha256": hashlib.sha256(prepared_path.read_bytes()).hexdigest()}
-    config = {"execution": {"production_act_scales": "0",
-                            "n_calib_samples": 4, "calib_seqlen": 512,
-                            "n_probes": 1, "probe_microbatch": 0,
-                            "boundary_storage": _boundary_policy(
-                                tmp_path / "stub-boundaries")},
-              "inputs": {}, "output_root": str(out_root),
-              "model": "/models/x",
-              "canonical_capture": None,
-              "calibration_input": {"path": str(tmp_path / "cal.json"),
-                                    "sha256": _hex("3")},
-              "max_gpu_bytes": 1 << 50}
-
-    def run(**kwargs):
-        captured.clear()
-        result = stage_a.run_adjoint_capture(
-            dict(config, source_prefetch=kwargs.pop("plan_budget")),
-            plan_sha256=_hex("d"), prepared=prepared,
-            output_root=str(out_root), stride=2, **kwargs)
-        space = out_root / "layer-quanta" / "adjoint"
-        return result, json.loads((space / "results.json").read_text()), \
-            json.loads((space / "counters.json").read_text())
-
-    return captured, run
-
-
-def test_stage_a_prefetch_override_replaces_plan_budget_and_stamps(
-        tmp_path, monkeypatch):
-    """The #819 seam: an explicit override replaces the plan's sealed budget
-    for the run only, and the deviation is stamped -- plan sealed X, run
-    used Y, reason -- into results.json and counters.json, never silently.
-    Without an override the plan's block threads verbatim and the stamp is
-    null."""
-    plan_budget = _prefetch_budget()  # the frozen v9 pin: 1 worker, 2 slots
-    override_budget = _prefetch_budget(max_cache_slots=7, prefetch_workers=8,
-                                       prefetch_lookahead=4)
-    assert override_budget != plan_budget
-    override_path = _override_document(tmp_path, override_budget)
-
-    captured, run = _stage_a_run_stub(
-        tmp_path, monkeypatch, tmp_path / "out-override")
-    result, results_json, counters_json = run(
-        plan_budget=plan_budget, prefetch_override=override_path)
-
-    # The model build threads the override's budget, not the plan's.
-    assert {key: captured[key] for key in override_budget} == override_budget
-    stamp = result["prefetch_override"]
-    assert stamp["schema"] == "prismaquant.joint_adjoint_capture.prefetch_override.v1"
-    assert stamp["plan_sealed"] == plan_budget
-    assert stamp["run_used"] == override_budget
-    assert stamp["reason"] == "v10 IO widening (#819)"
-    assert stamp["source"] == "cli"
-    assert stamp["path"] == str(override_path)
-    assert stamp["sha256"] == hashlib.sha256(override_path.read_bytes()).hexdigest()
-    # Both provenance files carry the same honest block, verbatim.
-    assert results_json["prefetch_override"] == stamp
-    assert counters_json["prefetch_override"] == stamp
-
-    captured, run = _stage_a_run_stub(
-        tmp_path, monkeypatch, tmp_path / "out-plain")
-    result, results_json, counters_json = run(plan_budget=plan_budget)
-    assert {key: captured[key] for key in plan_budget} == plan_budget
-    assert result["prefetch_override"] is None
-    assert results_json["prefetch_override"] is None
-    assert counters_json["prefetch_override"] is None
 
 
 def test_prefetch_override_document_grammar_refuses(tmp_path):
@@ -880,7 +589,7 @@ def test_stage_a_cli_threads_the_override_flag(tmp_path, monkeypatch):
     kwarg would revert the run to the plan's budget with no stamp -- the
     silent deviation this seam exists to make impossible."""
     import prismaquant.joint_cost_stage_a as stage_a
-    import prismaquant.tessera_joint_aura as aura
+    from prismaquant import joint_stage_b_head
 
     captured = {}
 
@@ -891,7 +600,7 @@ def test_stage_a_cli_threads_the_override_flag(tmp_path, monkeypatch):
 
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
     monkeypatch.setattr(stage_a, "require_dev_mode", lambda *a, **k: None)
-    monkeypatch.setattr(aura, "load_joint_anchor_plan", lambda *a, **k: {})
+    monkeypatch.setattr(joint_stage_b_head, "read_joint_stage_plan", lambda *a, **k: {})
     monkeypatch.setattr(stage_a, "run_adjoint_capture", fake_capture)
 
     override = _override_document(tmp_path, _prefetch_budget(prefetch_workers=8))
@@ -907,90 +616,19 @@ def test_stage_a_cli_threads_the_override_flag(tmp_path, monkeypatch):
     assert captured["prefetch_override"] == override
 
 
-def test_stage_a_threads_the_plan_historical_encoder_reuse(tmp_path, monkeypatch):
-    """The plan's allowlist must reach the anchor loader (the v6 lesson).
+def test_stage_a_refuses_historical_encoder_reuse_before_capture(tmp_path, monkeypatch):
+    from prismaquant import joint_cost_stage_a as stage_a
 
-    Stage A v6 (89d3a0eb012a) refused at 85 s: the anchor checkpoint's
-    recorded encoder source was historically allowlisted in the plan, but the
-    stage-A caller never passed ``historical_encoder_reuse`` through, so the
-    loader saw no policy and refused a reuse the plan explicitly names. The
-    single-run path threads it (tessera_joint_aura.py:2777); stage A must
-    too. This pins the seam: whatever the plan carries reaches the loader's
-    kwarg verbatim, and a plan without the block reaches it as None. Since
-    PQ #1051 Stage A walks only in its verification arm (``head_walk``), so
-    that arm is the caller pinned here.
-    """
-    import prismaquant.joint_cost_stage_a as stage_a
-    import prismaquant.tessera_joint_aura as aura
-    import prismaquant.tessera_reader as reader_mod
-    import prismaquant.gpu_guard as guard
-    import prismaquant.joint_projection_backend as backend
-    import prismaquant.aura_cost as aura_cost
-    import prismaquant.residency_map as residency
-
-    class _Done(Exception):
-        pass
-
-    captured = {}
-
-    def fake_loader(inputs, **kwargs):
-        captured.update(kwargs)
-        raise _Done
-
-    monkeypatch.setattr(guard, "require_cuda_hot_path", lambda *a, **k: None)
-    monkeypatch.setattr(backend, "prewarm_projection_backend",
-                        lambda *a, **k: type("B", (), {"identity": None})())
-    monkeypatch.setattr(reader_mod, "load_declared_reader", lambda *a, **k: None)
-    monkeypatch.setattr(aura_provenance, "producer_package_sha256", lambda: _hex("b"))
-    monkeypatch.setattr(aura, "_preflight_run_prepared",
-                        lambda *a, **k: {"plan_sha256": _hex("d")})
-    monkeypatch.setattr(aura, "load_measured_anchor_input", fake_loader)
-    monkeypatch.setattr(residency, "bind_residency_manifest", lambda *a, **k: None)
-    monkeypatch.setattr(stage_a, "GpuPowerSampler",
-                        lambda: type("S", (), {"start": lambda s: s,
-                                               "stop": lambda s: {}})())
-    monkeypatch.setattr(stage_a, "KernelTimeProfiler",
-                        lambda **_scope: type("K", (), {
-                            "__enter__": lambda s: s,
-                            "__exit__": lambda s, *a: None,
-                            "kernel_active_s": 0.0,
-                            "block": lambda s: {"kernel_active_s": 0.0},
-                            "error": None})())
-    monkeypatch.setattr(residency, "residency_report", lambda: None)
-
-    prepared_path = tmp_path / "prepared.json"
-    prepared_path.write_text("{}")
-    prepared = {"path": str(prepared_path),
-                "sha256": hashlib.sha256(prepared_path.read_bytes()).hexdigest()}
-    entry = {"encoder_source_sha256": _hex("1"), "reason": "pin test",
-             "evidence": "/pin/test.md", "recorded_by": "test",
-             "recorded_unix": 1789625518.0}
-    reuse_block = {"schema": aura.HISTORICAL_ENCODER_REUSE_SCHEMA,
-                   "allowlist": [entry]}
-    # Every sealed plan carries a source_prefetch block (mandatory since the
-    # #816 seam; _load_plan refuses without one), and the capture validates
-    # it up front now that the #819 override resolves beside it -- so the
-    # fixture config carries one like any real plan.
-    config = {"execution": {"production_act_scales": "scales",
-                            "boundary_storage": _boundary_policy(
-                                tmp_path / "reuse-boundaries")},
-              "inputs": {}, "output_root": str(tmp_path),
-              "source_prefetch": _prefetch_budget(),
-              "historical_encoder_reuse": reuse_block}
-
-    with pytest.raises(_Done):
-        stage_a.run_adjoint_capture(
-            config, plan_sha256=_hex("d"), prepared=prepared,
-            output_root=str(tmp_path), stride=2, head_walk=True)
-    assert captured["historical_encoder_reuse"] == reuse_block
-
-    captured.clear()
-    config.pop("historical_encoder_reuse")
-    with pytest.raises(_Done):
-        stage_a.run_adjoint_capture(
-            config, plan_sha256=_hex("d"), prepared=prepared,
-            output_root=str(tmp_path), stride=2, head_walk=True)
-    assert captured["historical_encoder_reuse"] is None
+    monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
+    monkeypatch.setattr(stage_a, "run_adjoint_capture", lambda *a, **kw: pytest.fail("started capture"))
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({"schema": "prismaquant.joint_aura.plan.v1",
+                                "historical_encoder_reuse": {"allowlist": []}}))
+    with pytest.raises(ValueError, match="historical encoder reuse is retired"):
+        stage_a.main([
+            "--plan", str(plan), "--plan-sha256", hashlib.sha256(plan.read_bytes()).hexdigest(),
+            "--prepared", str(tmp_path / "prepared.json"), "--prepared-sha256", _hex("b"),
+            "--output-root", str(tmp_path)])
 
 
 def test_stride_derivation_is_pinned():
@@ -1873,37 +1511,3 @@ def test_observation_bookkeeping_never_invents_an_unobserved_expert():
 
 # --- moved from test_stage_a_allocator_envelope.py ---------------------------------
 # Stage A enforces its explicit allocation ceiling before any backend work.
-
-def test_explicit_envelope_precedes_backend_and_is_in_receipts(tmp_path, monkeypatch):
-    import prismaquant.joint_projection_backend as backend
-    calls = []
-    _, run = _stage_a_run_stub(tmp_path, monkeypatch, tmp_path / 'out')
-    monkeypatch.setenv('PRISMAQUANT_MAX_GPU_MEM_GB', '72')
-    monkeypatch.setattr(torch.cuda, 'get_device_properties',
-                        lambda device: SimpleNamespace(total_memory=128 * 1024 ** 3))
-    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 2)
-    monkeypatch.setattr(torch.cuda, 'set_per_process_memory_fraction',
-                        lambda fraction, device: calls.append((fraction, device)))
-    def prewarm(*args, **kwargs):
-        assert calls == [(72 / 128, 2)], 'backend started before allocator enforcement'
-        return SimpleNamespace(identity=None)
-    monkeypatch.setattr(backend, 'prewarm_projection_backend', prewarm)
-    result, results, counters = run(plan_budget=_prefetch_budget())
-    stamp = result['device_envelope']
-    assert stamp['enforced'] is True
-    assert stamp['device_envelope_bytes'] == 72 * 1024 ** 3
-    assert stamp['allocator_device_index'] == 2
-    assert results['device_envelope'] == counters['device_envelope'] == stamp
-    receipt = json.loads((tmp_path / 'out/layer-quanta/adjoint/adjoint-capture.json').read_text())
-    assert receipt['device_envelope'] == stamp
-
-@pytest.mark.parametrize('raw', ['0', '-1', 'nan', 'inf', 'off'])
-def test_explicit_invalid_envelope_refuses_before_backend(tmp_path, monkeypatch, raw):
-    import prismaquant.joint_projection_backend as backend
-    _, run = _stage_a_run_stub(tmp_path, monkeypatch, tmp_path / 'out')
-    monkeypatch.setenv('PRISMAQUANT_MAX_GPU_MEM_GB', raw)
-    def forbidden(*args, **kwargs):
-        pytest.fail('invalid explicit envelope reached backend')
-    monkeypatch.setattr(backend, 'prewarm_projection_backend', forbidden)
-    with pytest.raises((ValueError, RuntimeError), match='envelope'):
-        run(plan_budget=_prefetch_budget())

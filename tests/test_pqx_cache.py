@@ -37,13 +37,13 @@ def _cap_cache_test_threads():
         torch.set_num_threads(old)
 
 
-def test_cache_modules_import_without_torch_exllamav3_safetensors_or_tessera():
+def test_cache_modules_import_without_torch_exllamav3_safetensors_or_pqx():
     subprocess.run([sys.executable, "-c", """
 import sys
-for name in ('torch', 'exllamav3', 'safetensors', 'numpy', 'tessera'):
+for name in ('torch', 'exllamav3', 'safetensors', 'numpy', 'pqx'):
     sys.modules[name] = None
 from prismaquant import pqx_backend, pqx_cache, exl3_encode, pqx_header, pqx_pool
-assert not any(m.startswith('prismaquant.tessera') for m in sys.modules)
+assert not any(m.startswith('prismaquant.pqx_runtime') for m in sys.modules)
 """], check=True)
 
 

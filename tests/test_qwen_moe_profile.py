@@ -242,11 +242,6 @@ def test_qwen36_35b_official_config_resolves_to_its_producer_profile(
     assert profile.vllm_architecture_class() == (
         "Qwen3_5MoeForConditionalGeneration"
     )
-    # Renamed from `..._resolves_to_gridbook_producer_id` and narrowed on
-    # 2026-09-02: `nvfp4_cb` left the tuple with the Gridbook lane
-    # (archive/gridbook_lane_2026-09-02/). What the test is for -- that the
-    # official 35B config resolves to this profile and this vLLM class -- is
-    # unchanged.
     assert profile.supported_export_lanes() == ("compressed-tensors",)
 
 

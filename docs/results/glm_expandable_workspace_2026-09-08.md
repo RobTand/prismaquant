@@ -100,7 +100,7 @@ before/after output artifacts. No test skips or missing runtime tools are
 hidden by these checks; this PR changes experiment helpers and this report.
 
 Evidence root:
-`/mnt/shared/tessera-measurements/glm-streaming-source-20260907/`.
+`glm-streaming-source-20260907/`.
 The exact new command and source binding are in
 `workspace-prefix-07-submission.json`; full results, traces, hashes and telemetry
 are under `workspace-prefix-07-expandable/`, compared with

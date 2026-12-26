@@ -48,7 +48,7 @@ from .footprint import (
     plain_source_dtype_tensor_payload_breakdown,
 )
 # ``trellis_menu`` stood here on the PR's base and does not follow it in: the
-# Gridbook trellis rate surface was archived on 2026-09-02 and this file's
+# codebook trellis rate surface was archived on 2026-09-02 and this file's
 # reference to it is now a refusal, not a call.
 from .name_projection import (
     MAPPED,
@@ -96,7 +96,7 @@ from .serving_profiles import (
 AURA_SUPERSURROGATE_ALLOCATOR_SEMANTICS = True
 
 # Serving-route token for a passthrough whose bytes the model's OWN loader
-# consumes, with no Gridbook codec in the path.
+# consumes, with no codebook codec in the path.
 
 
 def serialized_candidate_payload(
@@ -345,7 +345,7 @@ def _tensor_parallel_applicability(
     what a rule like NVFP4's ``in_features_multiple_of: 16`` needs.  This is the
     second half, for a format whose *layout* has its own shard granularity that
     no JSON rule can state: a lane family's rung can be legal on a tensor and
-    illegal on an Nth of it (a Tessera unit's trellis runs across ``arity x
+    illegal on an Nth of it (a rate-addressed unit's trellis runs across ``arity x
     32``, and its rate schedule is realisable only over column counts the
     Bresenham root divides).
 
@@ -513,7 +513,7 @@ def check_stats_format_applicability(
     )
 
 
-#: The Tessera anchor campaign's fitted rows (``tessera_campaign.py``). Kept
+#: Fitted anchor rows. Kept
 #: as its own spelling rather than reusing the retired RD ladder's
 #: ``band_interpolated``/``mixed`` (codebook lane, archived 2026-09-25, #1304;
 #: ``schemas.refuse_retired_ladder_cost_source`` refuses those) because the
@@ -590,7 +590,7 @@ class CensusLooBandError(ValueError):
 
 
 def _census_cell_family(row: Mapping, fmt: str) -> str | None:
-    family = row.get("tessera_family")
+    family = row.get("rate_family")
     if isinstance(family, str) and family:
         return family
     if fr.parse_family_rung(fmt) is None:
@@ -646,11 +646,11 @@ def drop_census_interpolated_within_loo(
             1 for rows in costs.values() if isinstance(rows, Mapping)
             for row in rows.values()
             if isinstance(row, Mapping)
-            and row.get("cost_source") == priced_cell.TESSERA_INTERPOLATED_COST_SOURCE
+            and row.get("cost_source") == priced_cell.CAMPAIGN_INTERPOLATED_COST_SOURCE
         )
         if interpolated_rows:
             raise CensusLooBandError(
-                f"{interpolated_rows} {priced_cell.TESSERA_INTERPOLATED_COST_SOURCE} cost "
+                f"{interpolated_rows} {priced_cell.CAMPAIGN_INTERPOLATED_COST_SOURCE} cost "
                 "row(s) but the cost payload carries no leave_one_anchor_out "
                 "table: the interpolation error that bounds these predictions "
                 "is unknown, so they cannot be told apart from measured rungs. "
@@ -683,7 +683,7 @@ def drop_census_interpolated_within_loo(
             if isinstance(price, QualityPrice) and price.source == "second_moment":
                 family, band = price.scope.family, price.max_abs_log2_error
                 scope, loss = price.scope, price.row["predicted_dloss"]
-            elif price is None and row.get("cost_source") == priced_cell.TESSERA_INTERPOLATED_COST_SOURCE:
+            elif price is None and row.get("cost_source") == priced_cell.CAMPAIGN_INTERPOLATED_COST_SOURCE:
                 family = _census_cell_family(row, cand.fmt)
                 band = _census_loo_band(loo, name, family)
                 scope, loss = None, cand.predicted_dloss
@@ -702,7 +702,7 @@ def drop_census_interpolated_within_loo(
                     dominated_witnesses.setdefault(name, {})[cand.fmt] = witnesses
     if missing:
         raise CensusLooBandError(
-            f"{len(missing)} {priced_cell.TESSERA_INTERPOLATED_COST_SOURCE} candidate(s) "
+            f"{len(missing)} {priced_cell.CAMPAIGN_INTERPOLATED_COST_SOURCE} candidate(s) "
             "have no finite leave_one_anchor_out max_abs_log2_error for their "
             f"(unit, family) (first: {missing[0]}). Without the measured "
             "interpolation error a prediction cannot be told apart from a "
@@ -711,7 +711,7 @@ def drop_census_interpolated_within_loo(
         if interpolated:
             print(
                 f"[alloc] census LOO band guard: preserved all {interpolated} "
-                "interpolated Tessera candidate(s) (preserve_runtime_frontier=True); "
+                "interpolated rate candidate(s) (preserve_runtime_frontier=True); "
                 "LOO bands validated",
                 flush=True,
             )
@@ -765,7 +765,7 @@ def drop_census_interpolated_within_loo(
     if interpolated:
         print(
             f"[alloc] census LOO band guard: dropped {dropped} of "
-            f"{interpolated} interpolated Tessera candidate(s) on "
+            f"{interpolated} interpolated rate candidate(s) on "
             f"{len(per_unit)} unit(s) ({kept_by_group} kept because the group "
             "lacks a common measured witness); band = each (unit, "
             "family)'s measured leave_one_anchor_out max_abs_log2_error, "
@@ -1216,7 +1216,7 @@ def reduce_continuous_menu(
     :func:`packed_serving_group_members`). Dominance is exact only for a unit
     the DP chooses independently.
 
-    A Tessera family addresses a rate axis at a 1/256-bpp quantum, so one unit
+    A rate family addresses a rate axis at a 1/256-bpp quantum, so one unit
     can carry thousands of legal rungs where a stock menu carries five. Two
     reductions apply, and they are kept apart because they license different
     claims and a receipt has to be able to say which one made a result look
@@ -1235,9 +1235,9 @@ def reduce_continuous_menu(
       this solver at this precision and no stronger; skipped entirely when
       ``bit_precision`` is None.
 
-    Non-Tessera candidates are never touched -- they are partitioned out
+    Candidates outside the rate axis are never touched -- they are partitioned out
     before either reduction and concatenated back after -- so a run with no
-    Tessera rung on the menu is byte-identical to one built before this
+    rate rung on the menu is byte-identical to one built before this
     function existed.
     """
     # Until whole-operator measurements are attached, no byte/loss comparison
@@ -1277,12 +1277,12 @@ def reduce_continuous_menu(
         if name in deferred:
             out[name] = cands
             continue
-        tessera = [c for c in cands if on_rate_axis(c.fmt)]
-        if not tessera:
+        rate_candidates = [c for c in cands if on_rate_axis(c.fmt)]
+        if not rate_candidates:
             out[name] = cands
             continue
         others = [c for c in cands if not on_rate_axis(c.fmt)]
-        rows = [(int(c.memory_bytes), float(c.predicted_dloss), c) for c in tessera]
+        rows = [(int(c.memory_bytes), float(c.predicted_dloss), c) for c in rate_candidates]
         n_menu = len(rows)
         rows = prune_dominated(rows)
         n_dom = len(rows)
@@ -1306,7 +1306,7 @@ def reduce_continuous_menu(
             "menu": n_menu,
             "after_dominance": n_dom,
             "after_bin_collapse": n_bins,
-            "non_tessera": len(others),
+            "non_rate": len(others),
             "n_params": n_params,
         }
     if per_unit:
@@ -1314,7 +1314,7 @@ def reduce_continuous_menu(
         dom_total = sum(v["after_dominance"] for v in per_unit.values())
         bin_total = sum(v["after_bin_collapse"] for v in per_unit.values())
         print(
-            f"[alloc] tessera menu: {len(per_unit)} unit(s), "
+            f"[alloc] rate menu: {len(per_unit)} unit(s), "
             f"{menu_total} rung(s) -> {dom_total} after dominance -> "
             f"{bin_total} after bin collapse "
             f"(bit_precision={bit_precision})",
@@ -1337,47 +1337,17 @@ RETIRED_TRELLIS_SURFACE_ENV = "PRISMAQUANT_TRELLIS_SURFACE"
 
 
 def refuse_retired_trellis_surface(env: Mapping[str, str] | None = None) -> None:
-    """Refuse a run that still asks for the retired Gridbook trellis surface.
-
-    ``PRISMAQUANT_TRELLIS_SURFACE`` used to point at a manifest of trellis
-    rungs priced on the ``gridbook.trellis.wire.v1`` byte model, offered to
-    the DP through an opt-in seam that itself refused (the eight unwired
-    links). Robert retired the Gridbook lane on 2026-09-02, so the wire, its
-    menu and that seam were archived under
-    ``archive/trellis_wire_2026-09-02/``.
-
-    Dropping the variable instead of refusing on it would let a stale driver
-    keep exporting it and get a *different* allocation with no diagnostic --
-    a gate that fails open, which is the failure class of prismaquant#120.
-    The rungs no longer exist, so a run that asks for them cannot be honoured
-    at any level; it has to stop here rather than silently allocate on the
-    stock menu and look successful.
-
-    Tessera's continuous surface is the successor and needs no flag: it is
-    reduced into every menu unconditionally by
-    :func:`reduce_continuous_menu`. Its wire is ``prismaquant.tessera.v1``,
-    a different plane set, deliberately not a port of the Gridbook one.
-    """
+    """Refuse stale drivers that would silently allocate on the stock menu."""
 
     src = os.environ if env is None else env
     value = src.get(RETIRED_TRELLIS_SURFACE_ENV)
     if not value:
         return
     raise ValueError(
-        f"{RETIRED_TRELLIS_SURFACE_ENV}={value!r} is set, but the Gridbook "
-        f"trellis rate surface it names has been retired. Its wire "
-        f"(gridbook.trellis.wire.v1), its rung vocabulary (TCQ_*_R256) and "
-        f"its menu seam were archived under "
-        f"archive/trellis_wire_2026-09-02/ when Robert retired the Gridbook "
-        f"lane on 2026-09-02 (RobTand/prismaquant#118); the supported "
-        f"containers are compressed-tensors and Tessera; GGUF is retained "
-        f"but deprecated. This run is "
-        f"refused rather than ignoring the flag, because ignoring it would "
-        f"hand a stale manifest a DIFFERENT allocation with no diagnostic. "
-        f"Unset {RETIRED_TRELLIS_SURFACE_ENV} to solve on the stock menu; "
-        f"Tessera's continuous rungs (wire prismaquant.tessera.v1) are the "
-        f"successor surface and are already reduced into every menu with no "
-        f"flag at all."
+        f"{RETIRED_TRELLIS_SURFACE_ENV}={value!r} requests the retired trellis "
+        "rate surface (retired.trellis.wire.v1). See archive/trellis_wire_2026-09-02/ "
+        "and RobTand/prismaquant#118. "
+        f"Unset {RETIRED_TRELLIS_SURFACE_ENV} to solve on the stock menu."
     )
 
 
@@ -1396,8 +1366,8 @@ def campaign_output_mse_row(row, format_name):
             and bool(row.get('currency'))
             and isinstance(row.get('hessian_identity'), Mapping)
             and row.get('cost_source') in (
-                'tessera_campaign_measured', 'tessera_campaign_measured_stack_sample',
-                priced_cell.TESSERA_INTERPOLATED_COST_SOURCE)
+                'campaign_measured', 'campaign_measured_stack_sample',
+                priced_cell.CAMPAIGN_INTERPOLATED_COST_SOURCE)
             and fr.parse_family_rung(format_name) is not None)
 
 
@@ -1457,7 +1427,7 @@ def _group_member_prices(members, stats, candidates, resolver, gains, ucb_z):
                     raise ValueError(f"{member}/{cand.fmt}: quality hedge requires measured paired signed probes")
                 continue
             if price is not None:
-                if stats[member].get("_tessera_wire_structure", price.scope.served_structure) != price.scope.served_structure:
+                if stats[member].get("_wire_structure", price.scope.served_structure) != price.scope.served_structure:
                     raise ValueError(f"{member}: candidate bytes and quality price use different wire structures")
                 cell = _quality_cell(price, gains.get(cand.fmt, 1.0), ucb_z)
                 prices[member, cand.fmt] = price
@@ -1501,11 +1471,11 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
                      mask_records: list[dict] | None = None,
                      activation_pricing: ActivationFairPricing | None = None,
                      bit_precision: float | None = None,
-                     tessera_menu_report: dict | None = None,
+                     rate_menu_report: dict | None = None,
                      context_by_unit: Mapping[str, ServingContext] | None = None,
                      preserve_runtime_frontier: bool = False,
                      defer_menu_reduction: Collection[str] | None = None,
-                     tessera_menu_mode: str | None = None,
+                     rate_menu_mode: str | None = None,
                      census_loo: Mapping | None = None,
                      census_loo_groups: Mapping[object, Collection[str]] | None = None,
                      rung_allowability: Mapping | None = None,
@@ -1634,7 +1604,7 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
             if entry is None or "error" in entry:
                 continue
             structure = None
-            tensor_name = s.get("_tessera_tensor_name", name)
+            tensor_name = s.get("_source_tensor_name", name)
             if getattr(spec.bits_for_shape_fn, "unit_bytes", None):
                 if quality is not None:
                     structure = quality.scope.served_structure
@@ -1644,7 +1614,7 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
                     structure = serving_context.structure
                 elif production_allocation:
                     structure = s.get("_allowability_structure", s.get("unit_structure"))
-                s["_tessera_wire_structure"] = structure
+                s["_wire_structure"] = structure
             verdict = check_stats_format_applicability(
                 s,
                 spec,
@@ -1695,9 +1665,9 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
                     (production_allocation or rung_allowability is not None
                      or admission.requires_serving_context or serving_context is not None)
                     and not admission.admits(
-                        family_hook(family, "menu_mode_in_force")(tessera_menu_mode))
+                        family_hook(family, "menu_mode_in_force")(rate_menu_mode))
                 ):
-                    reason = "tessera_serving_context"
+                    reason = "serving_context"
                     if mask_records is not None:
                         mask_records.append({
                             "qname": name,
@@ -1852,7 +1822,7 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
         )
         raise ValueError(
             f"{len(unserved_units)} Linear(s) have no serving-eligible format "
-            "left after Tessera serving-context admission:\n"
+            "left after serving-context admission:\n"
             f"{detail}\n"
             "Provide each unit's explicit attested serving context or a legal "
             "fallback format. Refusing to omit these units from the allocation."
@@ -1892,17 +1862,17 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
         costs,
         census_loo,
         fused_groups=census_loo_groups,
-        report=tessera_menu_report,
+        report=rate_menu_report,
         preserve_runtime_frontier=preserve_runtime_frontier,
         quality_resolver=quality_resolver,
     )
-    # Continuous Tessera rungs, reduced to what this DP can distinguish. A
-    # no-op on a menu with no Tessera rung in it (see reduce_continuous_menu).
+    # Continuous rate rungs, reduced to what this DP can distinguish. A
+    # no-op on a menu with no rate rung in it (see reduce_continuous_menu).
     out = reduce_continuous_menu(
         out,
         stats,
         bit_precision=bit_precision,
-        report=tessera_menu_report,
+        report=rate_menu_report,
         preserve_runtime_frontier=preserve_runtime_frontier,
         defer_reduction=defer_menu_reduction,
     )
@@ -2044,7 +2014,7 @@ def _summarize_serving_lanes(
         # requires this histogram, with ``activation_contracts``, to travel
         # next to any bpp or KL claim: ``shipcard.route_histogram_claim``
         # copies both onto the card (#1377). The fused mid-M counters that
-        # stood here belonged to the Gridbook lane retired 2026-09-02; no
+        # stood here belonged to the codebook lane retired 2026-09-02; no
         # pinned runtime publishes a fused mid-M table, so they counted every
         # unit with a lane as "fallback" whatever its route status said.
         "route_status_counts": dict(sorted(route_status_counts.items())),
@@ -2274,7 +2244,7 @@ _FUSED_SIBLING_MARKER = ".__siblings__."
 _GROUP_FOLD_MAX_PAIRS = 8_000_000
 
 
-#: The licence a group knapsack has when no Tessera runtime contract is
+#: The licence a group knapsack has when no serving runtime contract is
 #: pinned: none.  Not ``"shared"`` and not ``"per_member"`` -- the *absence*
 #: of a statement, which is a third state a receipt has to be able to tell
 #: from the other two.
@@ -2284,9 +2254,7 @@ FUSED_LICENCE_UNPINNED = "unpinned"
 def _fused_group_licence(licence) -> "tuple[str, frozenset[str]]":
     """``(the q256 licence, the shared fields this fold can hold fixed)``.
 
-    ``licence`` is a
-    :class:`~prismaquant.tessera_runtime_contract.FusedModuleLicence` or
-    ``None``.  Every field is looked up through
+    The licence can be None. The allocator checks each field with
     :meth:`FusedModuleLicence.licence_for`, which RAISES when the contract is
     silent about it -- silence is not permission, and a block that stopped
     publishing ``body`` would otherwise quietly stop partitioning on it.
@@ -2295,11 +2263,7 @@ def _fused_group_licence(licence) -> "tuple[str, frozenset[str]]":
     fold cannot hold fixed a thing it cannot compute, and enumerating as
     though the field were not there is exactly the assertion reading a table
     exists to avoid.  Which fields those are is a rule, not a roster: the
-    licensing lane publishes its vocabulary (``fused_module_fields``; for
-    Tessera ``tessera_formats.FUSED_MODULE_RUNG_FIELDS`` are the ones a rung
-    decides and ``FUSED_MODULE_SHAPE_FIELDS`` the ones fixed before the
-    allocator chooses anything), so a field outside both is an unknown
-    vocabulary.
+    licensing lane publishes both the rung fields and the shape fields.
     """
     if licence is None:
         return FUSED_LICENCE_UNPINNED, frozenset()
@@ -2312,11 +2276,11 @@ def _fused_group_licence(licence) -> "tuple[str, frozenset[str]]":
     unknown = sorted(licence.shared_fields() - known)
     if unknown:
         raise NotImplementedError(
-            "the pinned Tessera contract's fused_module block marks "
+            "the pinned serving contract's fused_module block marks "
             f"{unknown} as fields one fused module's roles must SHARE, and "
             "this allocator cannot evaluate them, so it cannot hold them "
             "fixed across a group. Map them in "
-            "tessera_formats.FUSED_MODULE_RUNG_FIELDS (a rung decides it) or "
+            "a rung field or "
             "FUSED_MODULE_SHAPE_FIELDS (it is fixed before the allocator "
             "chooses) and say which; folding as though the field were absent "
             "would be the assertion reading the contract exists to prevent."
@@ -2344,7 +2308,7 @@ def _fused_licence_stamp(licence, rate: str, shared: "frozenset[str]",
                          declined_reason: "str | None" = None) -> dict:
     """The ``__licence__`` row: what was read, and what it licensed.
 
-    Written for every group with a Tessera rung on a member's menu, folded or
+    Written for every group with a rate rung on a member's menu, folded or
     not -- a receipt kept only on success cannot record WHY a group has one
     rung, which is the one case it has to be able to answer. A group whose
     members carry only stock formats never asks the licence question and gets
@@ -2354,7 +2318,7 @@ def _fused_licence_stamp(licence, rate: str, shared: "frozenset[str]",
     same read picks up).
     """
     stamp = {
-        "source": "tessera_runtime_contract:fused_module",
+        "source": "runtime_contract:fused_module",
         "q256": rate,
         # What the CONTRACT marks shared, and the subset of it this fold
         # evaluates from a rung. The two differ on purpose: ``columns`` and
@@ -2407,7 +2371,7 @@ def _legacy_fused_frontier(menus, pareto, label, *, stream=False):
     return frontier, sizes
 
 
-def tessera_group_composites(
+def rate_group_composites(
     members: list[str],
     candidates: dict[str, list["Candidate"]],
     n_params: int,
@@ -2458,7 +2422,7 @@ def tessera_group_composites(
                 # a whole-group option fed back in, which is not a member menu
                 # entry. Refuse rather than fold an option of an option.
                 raise AssertionError(
-                    f"{member} carries {cand.fmt!r}, which is not a Tessera "
+                    f"{member} carries {cand.fmt!r}, which is not a rate "
                     "rung name but does not promote to itself either; the "
                     "group knapsack folds member RUNGS."
                 )
@@ -2467,7 +2431,14 @@ def tessera_group_composites(
         by_member.append(cells)
 
     if not any(by_member):
-        # Writing __licence__ here would give a stock group a Tessera menu.
+        # No member's menu carries a rate rung at all, so the licence
+        # question never arises here: this group belongs entirely to the
+        # per-NAME path, which is production today and every stock model. It
+        # matters that this returns BEFORE the stamp: a receipt written here
+        # would put a licence nobody read (and, unpinned, one that does not
+        # exist) on every fused group of every run, and the caller would hang
+        # a ``_rate_group_menu`` off a super item that has no rate
+        # option in it.
         return []
 
     shared_classes = set(by_member[0])
@@ -2480,12 +2451,12 @@ def tessera_group_composites(
             report["__licence__"] = _fused_licence_stamp(
                 licence, rate_licence, shared, folded=False,
                 note=(
-                    "the pinned Tessera contract does not license a rate per "
+                    "the pinned serving contract does not license a rate per "
                     "member (fused_module.fields.q256 = "
                     f"{rate_licence!r}), so this group keeps one rung per "
                     "option"
                     if rate_licence != FUSED_LICENCE_UNPINNED else
-                    "no Tessera runtime contract is pinned, so there is no "
+                    "no serving runtime contract is pinned, so there is no "
                     "fused_module licence to read and the fold declines "
                     "rather than assert one"))
         return []
@@ -2591,7 +2562,7 @@ def aggregate_fused_siblings(
     can also permit different rates within one shared signature. The optional
     quality resolver prices both kinds of option from the same member scopes.
 
-    A group whose members share neither a legal format NOR a Tessera coherence
+    A group whose members share neither a legal format NOR a rate coherence
     class the contract frees is a HARD ERROR, not a fallback to individual
     rows. Fused siblings (q/k/v, gate/up) must load
     under ONE format — that is a serving invariant, not a preference — so
@@ -2614,9 +2585,9 @@ def aggregate_fused_siblings(
     # Principle 14: what one fused module's roles may disagree about is a fact
     # about the serving runtime, so it is read from the table that runtime
     # publishes -- once per aggregation, not once per group, and through the
-    # licensing lane's hook, which for Tessera is ``tessera_menu``'s declared
+    # licensing lane's hook for the declared
     # one read, so the licence and the route admission cannot come from two
-    # different Tessera builds inside one run. ``None`` is "no runtime is
+    # different runtime builds inside one run. ``None`` is "no runtime is
     # pinned", which is production with the dev pin unset, and the fold
     # declines rather than assuming the licence it used to assert in a
     # docstring (#132).
@@ -2659,7 +2630,7 @@ def aggregate_fused_siblings(
         menus, prices = _group_member_prices(members, stats, candidates, quality_resolver, gains, ucb_z)
         member_by_name = {m: {c.fmt: c for c in menus[m]} for m in members}
         member_format_intersection = set.intersection(*(set(rows) for rows in member_by_name.values()))
-        structures = {m: stats[m].get("_tessera_wire_structure",
+        structures = {m: stats[m].get("_wire_structure",
                          stats[m].get("_allowability_structure", stats[m].get("unit_structure"))) for m in members}
         for (member, _fmt), price in prices.items():
             if structures[member] not in (None, price.scope.served_structure):
@@ -2833,8 +2804,8 @@ def aggregate_fused_siblings(
                 ),
             ))
         # One family per group, a rate per member: the group's exact
-        # multi-choice knapsack over its members' Tessera menus, kept as a
-        # Pareto set. See ``tessera_group_composites``. Built AFTER the
+        # multi-choice knapsack over its members' rate menus, kept as a
+        # Pareto set. See ``rate_group_composites``. Built AFTER the
         # per-NAME options above so that a uniform-rung option exists in both
         # constructions and can be cross-checked.
         group_report: dict = {}
@@ -2847,9 +2818,9 @@ def aggregate_fused_siblings(
         # worse legal allocation -- and it is stamped into the group report so
         # a receipt cannot quote an ablated run as a result.
         fold_enabled = os.environ.get(
-            "PRISMAQUANT_TESSERA_GROUP_KNAPSACK", "1").strip() not in ("0", "off")
+            "PRISMAQUANT_RATE_GROUP_KNAPSACK", "1").strip() not in ("0", "off")
         composites = (
-            tessera_group_composites(
+            rate_group_composites(
                 members, menus, n_params, licence=fused_licence,
                 structure_by_member=structures, bounded_quality=quality_resolver is not None,
                 compose_tuples=None if quality_resolver is None else getattr(quality_resolver, "compose_tuples", None),
@@ -2866,7 +2837,7 @@ def aggregate_fused_siblings(
         if not fold_enabled:
             group_report["__ablation__"] = {
                 "group_knapsack": False,
-                "note": "PRISMAQUANT_TESSERA_GROUP_KNAPSACK=0: one rung per "
+                "note": "PRISMAQUANT_RATE_GROUP_KNAPSACK=0: one rung per "
                         "fused group, which is not the constraint the pinned "
                         "contract's fused_module block states",
             }
@@ -2955,7 +2926,7 @@ def aggregate_fused_siblings(
         # exactly the runs that produced no composite, and both were
         # unreachable while this line sat inside ``if composites``.
         if group_report:
-            stats_ext[super_name]["_tessera_group_menu"] = dict(group_report)
+            stats_ext[super_name]["_rate_group_menu"] = dict(group_report)
 
         if not cands:
             # Unreachable via the intersection (a common candidate format
@@ -2965,7 +2936,7 @@ def aggregate_fused_siblings(
             # stats_ext/costs_ext are already written, so returning here would
             # drop the group from the DP silently.
             reason = shared_shape_reason or (
-                f"share no priced uniform format or permitted Tessera tuple (q256 licence: {_q256_licence!r})")
+                f"share no priced uniform format or permitted rate tuple (q256 licence: {_q256_licence!r})")
             raise AssertionError(
                 _fused_group_menu_error(
                     super_name,
@@ -3023,7 +2994,7 @@ def expand_fused_sibling_assignment(assignment: dict[str, str],
     """Expand a fused-sibling super-item assignment back to its members.
 
     A stock format broadcasts: every member takes the one format, which is
-    what the runtime requires of them. A whole-GROUP Tessera option carries a
+    what the runtime requires of them. A whole-GROUP rate option carries a
     rung per member instead (``_fused_member_formats``, written by
     ``aggregate_fused_siblings``), because the shared decoder is the serving
     constraint and the shared rate is not. A group option whose map is missing

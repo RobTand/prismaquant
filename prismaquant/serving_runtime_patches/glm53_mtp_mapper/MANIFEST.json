@@ -5,14 +5,14 @@
   "attested": false,
   "base_image": "192.168.1.107/prismaquant/spark-vllm-nccl230@sha256:a5424378322071f4c33e63d1372a2bb028e46b03f0da0e5edb0cdd7418e2cebb",
   "base_image_local_name": "localhost/prismaquant/spark-vllm-nccl230@sha256:a5424378322071f4c33e63d1372a2bb028e46b03f0da0e5edb0cdd7418e2cebb",
-  "base_image_note": "eugr/spark-vllm@sha256:0afec8d4f79f44685a1ddf758659d33aef3b0f3ec9068e5a7cd1108d30e5581c with libnccl 2.31.2 replaced by 2.30.7; the image the routed Tessera E2M1_K2 cells name. Its MLA sparse-attention sources are stock, which Tessera's GLM53 NoPE backend requires.",
+  "base_image_note": "eugr/spark-vllm@sha256:0afec8d4f79f44685a1ddf758659d33aef3b0f3ec9068e5a7cd1108d30e5581c with libnccl 2.31.2 replaced by 2.30.7; the image the routed PQ_FP4 cells name. Its MLA sparse-attention sources are stock, which the GLM53 NoPE backend requires.",
   "base_vllm_version": "0.28.1rc1.dev397+gfd4a15126.d20260904",
   "base_flashinfer_version": "0.6.18",
   "derived_image": "192.168.1.107/prismaquant/spark-vllm-nccl230@sha256:f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5",
   "derived_image_local_name": "localhost/prismaquant/spark-vllm-nccl230@sha256:f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5",
   "derived_image_registry_tag": "a5424378-mtpmap1",
   "derived_image_local_id": null,
-  "derived_image_note": "The digest is the OCI image index digest; the 192.168.1.107 name is the pullable copy (plain HTTP, port 80). The localhost name resolves on both Sparks and is the name a Tessera runtime cell uses: sparky (containerd image store) reports the digest as the image Id; sparklina (overlay2) holds it as a RepoDigest over config sha256:9e6882df27dd5274bcb8fe048a0c435c531bbd794247cfc964556cf7d60fbc7d.",
+  "derived_image_note": "The digest is the OCI image index digest; the 192.168.1.107 name is the pullable copy (plain HTTP, port 80). The localhost name resolves on both Sparks and is the name a runtime cell uses: sparky (containerd image store) reports the digest as the image Id; sparklina (overlay2) holds it as a RepoDigest over config sha256:9e6882df27dd5274bcb8fe048a0c435c531bbd794247cfc964556cf7d60fbc7d.",
   "derived_image_container_content": "content:sha256:bc83eecebc8063b17f42340d3cbb2f21d43a499de75398023562145742a638ca",
   "derived_image_built_on": "sparky",
   "build": {
@@ -48,16 +48,16 @@
   },
   "qualification": {
     "status": "served_census_receipt_valid",
-    "model": "/mnt/shared/tessera-runs/moe/glm53-pact-balanced-20260928/body-mtp/exported (GLM-5.3-Flash PACT BAL Tessera export, body + MTP layer 45)",
+    "model": "/mnt/shared/pq-runs/moe/glm53-pact-balanced-20260928/body-mtp/exported (GLM-5.3-Flash PACT BAL export, body + MTP layer 45)",
     "model_layers": 45,
     "full_model_layers": 45,
-    "dtype": "Tessera mixed (BAL export: TESSERA_NVFP4 / TESSERA_FP8 / TESSERA_BF16)",
+    "dtype": "Mixed precision (BAL export: PQ_FP4 / PQ_FP8 / PQ_BF16)",
     "tensor_parallel": 2,
     "modes_ready": [
       "eager"
     ],
     "checks_passed": [
-      "Run u4-BAL-20260928T0540Z-2c-r6-2c (Tessera f18f08b5, 2026-09-28): MTP k=1 speculative serve on the derived image, census verdict 'served' with 0 problems.",
+      "Run u4-BAL-20260928T0540Z-2c-r6-2c (runtime f18f08b5, 2026-09-28): MTP k=1 speculative serve on the derived image, census verdict 'served' with 0 problems.",
       "The census receipt validates: receipt-validation.json reports verdict VALID, 98 checks, 0 failed.",
       "The route trace names all 133 priced modules at every M on both ranks, with 0 unnamed; the drafter's layer-45 experts trace as model.layers.45.mlp.experts, the name this patch's mapper gives the checkpoint target model.language_model.layers.45.mlp.experts, and the route.trace gate agrees per module (PQ #1490).",
       "Dockerfile self-check: the mapper translates the layer-45 expert target; the four MLA sources hash to the stock values.",
@@ -74,8 +74,8 @@
   },
   "receipts": {
     "issue": "https://github.com/RobTand/prismaquant/issues/1282",
-    "census_receipt": "/mnt/shared/tessera-measurements/glm-pact-u4-20260927/results/BAL-2c-r6/run/2c-evidence/draft-route-census.json",
-    "census_receipt_validation": "/mnt/shared/tessera-measurements/glm-pact-u4-20260927/results/BAL-2c-r6/run/2c-evidence/receipt-validation.json",
+    "census_receipt": "/mnt/shared/pq-measurements/glm-pact-u4-20260927/results/BAL-2c-r6/run/2c-evidence/draft-route-census.json",
+    "census_receipt_validation": "/mnt/shared/pq-measurements/glm-pact-u4-20260927/results/BAL-2c-r6/run/2c-evidence/receipt-validation.json",
     "census_run_id": "u4-BAL-20260928T0540Z-2c-r6-2c"
   }
 }

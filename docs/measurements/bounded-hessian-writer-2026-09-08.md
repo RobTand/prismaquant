@@ -83,7 +83,7 @@ run. Each native action exited zero, recorded completed resource cleanup, and
 was followed by an independently empty Docker listing.
 
 Evidence root:
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/bounded-hessian-writer-01/`.
+`glm-canonical-census-20260908/bounded-hessian-writer-01/`.
 `baseline-invocation.json`, `bounded-invocation.json` and
 `native-final-invocation.json` seal the exact commands and source snapshots.
 `audit.json` verifies terminal hashes, exit statuses, CAS receipts and result

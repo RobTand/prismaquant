@@ -15,5 +15,4 @@ Power fields in the JSON are sampled box-window telemetry. The initial endpoint 
 | e2_endpoint_right | `8e5c87ddba0e` | `e2529e98b766` | 1 |
 | e2_terminal | `505a95f6a747` | `7d84d6c6e451` | 1 |
 
-Canonical machine-readable ledger: `complete-eight-action-curve-manifest-01.json`.
-Terminal resource fields: `complete-eight-action-resource-summary-01.json`.
+This extract preserves the action IDs and counts. It excludes the original curve data.

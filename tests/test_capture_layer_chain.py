@@ -4,8 +4,8 @@ from pathlib import Path
 
 import torch
 
-from prismaquant import tessera_calibration_cache as cc
-from test_tessera_calibration_cache import capture  # noqa: F401  (fixture)
+from prismaquant import calibration_capture_cache as cc
+from calibration_capture_fixtures import capture  # noqa: F401  (fixture)
 
 
 def test_writer_finish_publishes_journal_completed_records(capture, tmp_path):  # noqa: F811
@@ -83,7 +83,7 @@ class _Chain:
 
     def __init__(self, tmp_path, *, dtype=torch.bfloat16, n_batches=2, root=None,
                  prepare=True):
-        from prismaquant import tessera_calibration_cache as cache
+        from prismaquant import calibration_capture_cache as cache
         self.cache = cache
         self.source = tmp_path / "source"
         self.source.mkdir()
@@ -291,7 +291,7 @@ def test_join_publishes_the_monolith_manifest_without_reading_an_entry(tmp_path,
     boundary = fixture.boundary_files()
     assert boundary and all(path.is_file() for path in boundary)
     expected = json.loads(Path(fixture.monolith()["path"]).read_text())
-    from prismaquant import tessera_calibration_cache as cache
+    from prismaquant import calibration_capture_cache as cache
     for name in ("_reverify_capture_entry", "_verified_capture_entry", "_validate_tensors"):
         monkeypatch.setattr(cache, name, lambda *_a, **_k: pytest.fail("the join read an entry"))
     record = chain.join(fixture.root, census_path=fixture.census)
@@ -430,7 +430,7 @@ def test_join_refuses_an_entry_changed_after_its_quantum_verified_it(tmp_path):
     (["--capture-layer-range", "0:1"], "require --capture-chain"),
 ])
 def test_capture_chain_arguments_refuse(tmp_path, capsys, extra, match):
-    from prismaquant import tessera_campaign as campaign
+    from prismaquant import calibration_capture as campaign
     argv = ["--model", str(tmp_path / "model"), "--out", str(tmp_path / "out.pkl"),
             "--cache-dir", str(tmp_path / "cache"), "--streaming",
             "--capture-calibration-out", str(tmp_path / "capture"),

@@ -1,6 +1,6 @@
 {
   "schema": "prismaquant.joint_aura.microbatch_evidence.v1",
-  "artifact_root": "/mnt/shared/tessera-measurements/pq318-joint-microbatch-20260907",
+  "artifact_root": "pq318-joint-microbatch-20260907",
   "artifacts": [
     {
       "path": "rows3-batch3/calibration_subset.safetensors",
@@ -1133,5 +1133,10 @@
       "sha256": "a74a309609d296f8e8bb12f45e3434b0036f4e29dc115e996d4d488a0186aefb"
     }
   ],
-  "full_canonical_cost_status": "qualified_activation_qdq_full_512_row_run_passed"
+  "full_canonical_cost_status": "qualified_activation_qdq_full_512_row_run_passed",
+  "extract": {
+    "source_commit": "71aa1559124fafe11ba94c6034b97f45341c0f44",
+    "source_sha256": "4fe82750568af22e9669529d77268147d04465faaf3907bbedbe5d4c89643071",
+    "scope": "Historical extract. Execution identities and verdicts refer to the original evidence only."
+  }
 }

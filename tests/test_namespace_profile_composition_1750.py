@@ -8,10 +8,11 @@ from pathlib import Path
 
 import pytest
 
+from tools import pact_campaign_container as launcher
 from tools import pq_admitted_profile as profiler
 from tools import pq_profile_artifact as profile_contract
-from tools import tessera_campaign_namespace as namespace
-from tools import tessera_campaign_container as adapter
+from tools import pact_campaign_namespace as namespace
+from prismaquant import pact_campaign_container as adapter
 
 
 @pytest.fixture(autouse=True)
@@ -26,7 +27,7 @@ def seal_fixture_request(kwargs):
     rows = kwargs["requests"]
     key = profile_contract.canonical_json_sha256(rows[0], where="fixture request")
     kwargs["selected"] = [key]
-    kwargs["reconciliation"] = {"schema": "prismaquant.tessera_namespace_reconciliation.v1",
+    kwargs["reconciliation"] = {"schema": "prismaquant.pact_namespace_reconciliation.v1",
         "requests_sha256": profile_contract.canonical_json_sha256(rows, where="fixture roster"),
         "evidence": kwargs["expected_evidence"], "status": {key: "unfinished"}}
     kwargs["readsets"] = {key: {"path": rows[0]["data_manifest"], "sha256": "2" * 64}}
@@ -36,23 +37,23 @@ def seal_fixture_request(kwargs):
 def arguments(tmp_path, *, profiled=True, checkout="/reviewed/checkout", commit="b" * 40):
     env = {"TMPDIR": "/old/tmp", "HF_HOME": "/old/hf", "PYTHONPATH": "/workspace"}
     paths = [str(tmp_path)]
-    spec = {"container": {"image": "sha256:" + "f" * 64, "content_sha256": "e" * 64}, "env": env}
+    spec = {"pact_stage": "stage1", "container": {"image": "sha256:" + "f" * 64, "content_sha256": "e" * 64}, "env": env}
     if profiled:
         paths.append(str(profile_contract.PROFILE_LOCAL_ROOT))
-        spec["namespace_profile"] = {"schema": "prismaquant.tessera_namespace_profile.v1",
+        spec["namespace_profile"] = {"schema": "prismaquant.pact_namespace_profile.v1",
             "profiler": {"path": "/readonly/py-spy", "sha256": "3" * 64},
             "observations": "/old/profile", "row_s": 900,
             "profile_local": str(profile_contract.PROFILE_LOCAL_ROOT / "unbound")}
     spec["container"]["mounts"] = [{"source": path, "target": path, "readonly": False} for path in paths]
-    argv = ["python3", "-m", "tools.tessera_campaign_container", "--spec", json.dumps(spec), "--",
-            "python", "-m", "prismaquant.tessera_campaign", "--out", "/old/cost.pkl", "--cache-dir", "/old/cache",
-            "--checkpoint", "/old/cost.anchors.json", "--model", "/readonly/model", "--units", "/readonly/selection.json"]
+    argv = ["python3", "-m", "prismaquant.pact_campaign_container", "--spec", json.dumps(spec), "--",
+            "python3", "-m", "prismaquant.pact_campaign", "stage1",
+            "/readonly/spec.json", "/old/output"]
     if profiled:
         argv = profiler.profiled_row_command(argv, destination="/old/profile/child-profile.speedscope",
                                             profiler_executable="/readonly/py-spy")
     row = {"argv": argv, "env": env, "cwd": checkout, "data_manifest": "/readonly/readset.json",
            "demand": {"cpu": 2, "mem_gb": 8, "gpu": 1}}
-    provenance = {"tessera_commit": "c" * 40, "native_profile": ADMISSION["profile"],
+    provenance = {"runtime_commit": "c" * 40, "native_profile": ADMISSION["profile"],
                   "native_runtime_sha256": "f" * 64, "container_content_sha256": "e" * 64}
     return {"requests": [row], "expected_evidence": {"path": "/readonly/reconciliation.json", "sha256": "1" * 64},
             "provenance": provenance, "expected_provenance": provenance, "reviewed_commit": "a" * 40,
@@ -166,7 +167,7 @@ def real_source_row(tmp_path, source_seed):
 def test_real_git_composed_admission_reaches_docker_boundary_only_after_checks(real_source_row, monkeypatch):
     checkout, commit, row = real_source_row
     spec = json.loads(row["argv"][4])
-    assert adapter.validate_namespace_launch(spec, row["argv"][6:], cwd=str(checkout), environ=row["env"]) == commit
+    assert namespace.validate_namespace_launch(spec, row["argv"][6:], cwd=str(checkout), environ=row["env"]) == commit
     monkeypatch.chdir(checkout)
     for key, value in row["env"].items():
         monkeypatch.setenv(key, value)
@@ -178,12 +179,12 @@ def test_real_git_composed_admission_reaches_docker_boundary_only_after_checks(r
         raise DockerBoundary()
     monkeypatch.setattr(adapter, "inspect_or_load", inspect)
     with pytest.raises(DockerBoundary):
-        adapter.main(["--spec", json.dumps(spec), "--", *row["argv"][6:]])
+        launcher.main(["--spec", json.dumps(spec), "--", *row["argv"][6:]])
     assert reached == [spec["container"]]
     payload = profiler.profiled_workload_parts(row["argv"],
         destination=str(Path(profile(row)["observations"]) / "child-profile.speedscope"),
         profiler_executable=profile(row)["profiler"]["path"])
-    assert row["argv"][payload:payload + 3] == ["python", "-m", "prismaquant.tessera_campaign"]
+    assert row["argv"][payload:payload + 3] == ["python3", "-m", "prismaquant.pact_campaign"]
 
 
 @pytest.mark.parametrize("change", ["schema", "extra", "row_s", "binary", "digest", "wrapper", "flag", "nested", "child_out", "payload"])
@@ -220,7 +221,7 @@ def test_published_instrumentation_tamper_refuses_before_docker(real_source_row,
     monkeypatch.chdir(checkout)
     for key, value in row["env"].items(): monkeypatch.setenv(key, value)
     with pytest.raises(RuntimeError):
-        adapter.main(["--spec", json.dumps(spec), "--", *row["argv"][6:]])
+        launcher.main(["--spec", json.dumps(spec), "--", *row["argv"][6:]])
 
 
 @pytest.mark.parametrize("mount", ["missing", "readonly", "remapped"])
@@ -272,9 +273,9 @@ def test_host_runs_sealed_wrapper_and_observes_campaign_output(tmp_path, row, mo
     assert command == row["argv"]
     assert command.count("tools.pq_profile_child") == 1
     binding = namespace.require_namespace_publication(row)
-    expected_cost = binding["root"] + "/" + binding["request_key"] + "/cost.pkl"
-    assert kwargs["target_out"] == expected_cost
-    assert observer[observer.index("--target-out") + 1] == expected_cost
+    expected_output = binding["root"] + "/" + binding["request_key"] + "/output"
+    assert kwargs["target_out"] == expected_output
+    assert observer[observer.index("--target-out") + 1] == expected_output
 
 
 @pytest.mark.parametrize("argument", ["--observations", "--profile-local", "--profiler-executable", "--row-s"])
@@ -312,4 +313,4 @@ def test_declared_profile_without_namespace_binding_refuses_before_docker(real_s
     if schema == "unknown": spec["namespace_profile"]["schema"] += ".unsupported"
     monkeypatch.chdir(checkout)
     with pytest.raises(RuntimeError, match="namespace"):
-        adapter.main(["--spec", json.dumps(spec), "--", *row["argv"][6:]])
+        launcher.main(["--spec", json.dumps(spec), "--", *row["argv"][6:]])

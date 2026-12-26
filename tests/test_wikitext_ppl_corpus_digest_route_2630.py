@@ -56,8 +56,6 @@ _BASE_FILES = {'prismaquant': {'loopback_http.py': {'bytes': 2285,
                                                  'sha256': '3dfd7182b80fa9bc6a15f076d9465efb33e20dfce30853f000fa452256fdecd6'},
                               'measurement_fidelity.py': {'bytes': 1198,
                                                'sha256': '98e3be45bd3495c7c727ef887524a3929ab228428bb37a45792c067f56b11f51'}},
- 'prismaquant/tessera_runtime': {'tessera_serving_runtime_pin.json': {'bytes': 5359,
-                                                                      'sha256': 'eacef6d02b58d029c36c2b02d7695c80379381f12a01a6c2efc2fa60d4be4150'}},
  'tools': {'dsv4_wikitext_inputs.py': {'bytes': 23804,
                                        'sha256': 'f5c9523a57a72fb1cebcb8e03e344197fb7eaebcd7c92f05c0f77cabe0e13f8a'},
            'full_kl_teacher_payload.py': {'bytes': 58965,
@@ -158,7 +156,7 @@ def test_corpus_refusal_before_owner_calls(monkeypatch, tmp_path, owner_calls, s
     assert not owner_calls
 
 
-def test_gold_producer_identity_tracks_tool_and_tessera_pin(monkeypatch):
+def test_gold_producer_identity_tracks_tool_and_fingerprint(monkeypatch):
     monkeypatch.setattr(serve_fingerprint, "git_provenance", lambda: {
         "commit": "b97871ab1d425616949ebe365b3ec6489be6e1aa", "dirty": False, "tree": None,
     })
@@ -168,8 +166,6 @@ def test_gold_producer_identity_tracks_tool_and_tessera_pin(monkeypatch):
     assert live.keys() == base.keys()
     tool = "tools/measure_vllm_wikitext_ppl.py"
     assert live.pop(tool)["sha256"] != base.pop(tool)["sha256"]
-    pin = "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json"
-    base[pin] = {"bytes": 6056, "sha256": "3afb133524bad46aacb8e2ec7e73490f52611ec317e534c903d0c4bac03cd4ff"}
     fp = "tools/serve_fingerprint.py"
-    base[fp] = {"bytes": 156834, "sha256": "ae8aacfd84744a980c6fbfa7bdbfeef049c77d071a477b75f0985f00ca363aaa"}
+    base[fp] = {"bytes": 118023, "sha256": "7f506fa2f2b7f816ad37ad6c4d84c0e4211eae717c863e68aafedd5f2a477e72"}
     assert live == base

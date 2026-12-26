@@ -107,7 +107,7 @@ def stage_prices(root):
         with pytest.raises((ValueError, KeyError)):
             static_activation_contract_for(fmt)
     assert format_entry(HALF) == dict(grid="mul1", q256=384)
-    assert allowed_decoder_rates([K1, HALF, "TESSERA_BF16_K1_R512"], "EXL3_MUL1", "fp16_unquantized") == {256, 384}
+    assert allowed_decoder_rates([K1, HALF, "PQ_BF16_R512"], "EXL3_MUL1", "fp16_unquantized") == {256, 384}
     k = key()
     size = cache.PqxCache(root).put_tensors(k, tensors(2))["size"]
     record = dict(cache_key=asdict(k), size=size, file=k.path)
@@ -125,10 +125,10 @@ def stage_prices(root):
     assert cells[k.unit][K2] == dict(shape=[257, 129], wire_sha256=None, cache_key=asdict(k), cache_path=k.path, cache_size=size)
     assert torch.equal(renders[k.unit, K2], expected())
     with patch.object(os, "pread", wraps=os.pread) as reads:
-        assert _unrouted_cells(weights, [K2], path, catalog, {}) == cells
+        assert _unrouted_cells(weights, [K2], path, catalog) == cells
         assert [(c.args[1], c.args[2]) for c in reads.call_args_list] == [(8, 0), (size - 25860 - 8, 8)]
     with pytest.raises(ValueError):
-        _unrouted_cells({k.unit: weight[:2]}, [K2], path, catalog, {})
+        _unrouted_cells({k.unit: weight[:2]}, [K2], path, catalog)
     for change in (dict(file="other"), dict(size=size + 1), dict(in_pad=128), dict(out_pad=256),
                    dict(cache_key=asdict(replace(k, rate=1))),
                    dict(cache_key=asdict(replace(k, unit="other")))):
@@ -180,7 +180,7 @@ def test_stage1_reads_second_pool(tmp_path, owner, pinned):
     renders, cells = scored_wires(weights, [K2], pools, catalog, {}, {}, exl3_backend=Decoder(2))
     assert torch.equal(renders[k.unit, K2], expected())
     assert cells[k.unit][K2]["cache_size"] == pin["size"]
-    assert _unrouted_cells(weights, [K2], pools, catalog, {}) == cells
+    assert _unrouted_cells(weights, [K2], pools, catalog) == cells
     assert not list(drive0.iterdir())
     if owner != "spec":
         with pytest.raises(ValueError, match="wire producer and B2 differ on pools"):
@@ -240,7 +240,6 @@ def rust_allocation(root):
     workload = write(root, "workload.json", codec.encoded(dict(unit="step", denominator=1, phases=[[1, 1]])))
     for name, ref in (("workload", workload), ("physical-schedule", json.loads((root / "prices.json").read_bytes())["schedule"])):
         args += ["--pact-" + name, str(root / ref["path"]), "--pact-" + name + "-sha256", ref["sha256"]]
-    assert cli.find_spec("tessera") is None
     assert cli.main(["--output", str(output), *args]) == 0
     doc = json.loads(output.read_bytes())
     assert doc["independent_python_verified"] and doc["receipt_sha256"] is None and doc["time_claim"] == "capacity_only"
@@ -253,7 +252,7 @@ def rust_allocation(root):
 def test_stage_and_rust_without_optional_packages(tmp_path):
     subprocess.run([sys.executable, "-c", """
 import sys, runpy
-sys.modules['tessera'] = sys.modules['exllamav3'] = None
+sys.modules['pqx'] = sys.modules['exllamav3'] = None
 ns = runpy.run_path(sys.argv[1])
 ns['torch'].set_num_threads(1)
 for check in ('stage_prices', 'rust_allocation'):
@@ -280,9 +279,10 @@ def test_fixed_tables_and_two_rank_prices(tmp_path):
     unit = dict(in_features=129, out_features=130, has_bias=True, allow_half_bits=False, tp_axis="column", structure="dense")
     times = {"1": "0.05", "32": "0.2"}
     schedule = prices(tmp_path, {"q": unit}, {"q": {f: dict(b2=0.5, phase_ms=times) for f in (K1, HALF, K2)}},
-                      receipt=dict(path="unused-stage2.json", sha256="a" * 64),
                       fixed_wire=7, fixed_resident=[1, 3], allowed_formats=[K2],
                       embedding=dict(vocab_size=3, hidden_size=257), ngram=dict(rows=2, dim=16, bits=3))
+    with pytest.raises(ValueError, match="without legacy commingling inputs"):
+        assemble_prices(dict(lane="pqx", receipt=dict(path="unused-stage2.json", sha256="a" * 64)), tmp_path, tmp_path)
     assert schedule["fixed_wire"] == 1565 and schedule["fixed_resident"] == [1543, 1545]
     workload = balanced_workload_spec(1, 32)
     caps = replace(CAPS, latency_ms="0.125")
@@ -596,7 +596,7 @@ def test_pqx_output_head_and_routed_experts_score_fp8_at_a16_while_dense_body_ke
     )
     a16_only = stage1_a16_only_members(pqx_plan, rosters)
     assert a16_only == frozenset({head, expert})
-    assert stage1_a16_only_members(dict(pqx_plan, lane="tessera"), rosters) == frozenset()
+    assert stage1_a16_only_members(dict(pqx_plan, lane="other"), rosters) == frozenset()
     assert stage1_a16_only_members(dict(pqx_plan, output_head_tensor=None), rosters) == frozenset({expert})
 
     # Real FP8_E4M3 weight + real activation quantizer with outlier-heavy input: head matches exact weight-only A16,

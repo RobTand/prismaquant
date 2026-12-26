@@ -1,6 +1,6 @@
 """The projected-unit tensor check compares on the device, one sync per pass (PQ #1935).
 
-``_checked_projected_units`` read each unit's source tensor and copied the
+``checked_projected_units`` read each unit's source tensor and copied the
 live view to the host (``.cpu()``) to compare it there: one device sync and
 one pageable allocation per unit, thousands per GLM-5.3 layer, with the GPU
 idle at ~15 W. It now stages the source bytes to the live tensor's device and
@@ -10,7 +10,7 @@ The retained host equality semantics accept opposite signed zeros and
 reject matching NaNs; this is not bitwise equality.
 
 ``_reference_check_unit`` and ``_reference_checked_units`` retain the old
-comparison logic from ``prismaquant/tessera_campaign.py`` at f5869e0c, with
+comparison logic from ``the campaign`` at f5869e0c, with
 renamed local calls and updated documentation.
 """
 from __future__ import annotations
@@ -20,8 +20,8 @@ import torch
 from safetensors.torch import save_file
 
 from cuda_sync_sites import sync_sites
-from prismaquant import tessera_campaign as campaign
-from prismaquant.tessera_campaign import (
+from prismaquant import expert_projection as projection
+from prismaquant.expert_projection import (
     PROJECTED_BYTES_REFUSAL, _measured_projected_units, _read_projected_unit)
 
 
@@ -124,7 +124,7 @@ def _description(name, tensor_name, live, dtype=torch.bfloat16, shape=(ROWS, COL
 def test_equal_units_pass_and_return_their_records(six_unit_shards, device, release):
     root, source, bound, live = _source(six_unit_shards, 6, write=False)
     weights = {name: t.to(device) for name, t in live.items()}
-    got = campaign._checked_projected_units(bound, weights=weights, model_path=root,
+    got = projection.checked_projected_units(bound, weights=weights, model_path=root,
                                             source=source, release_source_pages=release)
     assert got == _measured_projected_units(bound)
     assert got == _reference_checked_units(bound, weights=weights, model_path=root,
@@ -140,7 +140,7 @@ def test_a_one_byte_mismatch_refuses_and_names_the_unit(six_unit_shards, device,
     kwargs = dict(weights=weights, model_path=root, source=source,
                   release_source_pages=release)
     with pytest.raises(RuntimeError) as new:
-        campaign._checked_projected_units(bound, **kwargs)
+        projection.checked_projected_units(bound, **kwargs)
     assert str(new.value) == PROJECTED_BYTES_REFUSAL.format(
         units=_description("u3", "t3", weights["u3"]))
     with pytest.raises(RuntimeError) as old:
@@ -159,7 +159,7 @@ def test_every_mismatch_is_named_in_check_order(tmp_path, device):
     weights = {name: t.to(device) for name, t in live.items()}
     kwargs = dict(weights=weights, model_path=root, source=source)
     with pytest.raises(RuntimeError) as new:
-        campaign._checked_projected_units(bound, **kwargs)
+        projection.checked_projected_units(bound, **kwargs)
     with pytest.raises(RuntimeError) as old:
         _reference_checked_units(bound, **kwargs)
     assert str(new.value) == str(old.value)
@@ -173,10 +173,10 @@ def test_every_mismatch_is_named_in_check_order(tmp_path, device):
 def test_the_single_unit_check_keeps_its_contract(tmp_path):
     root, source, bound, live = _source(tmp_path, 2)
     unit = bound["s0"]["u0"]
-    assert campaign._check_projected_unit("u0", unit, live=live["u0"], model_path=root,
+    assert projection._check_projected_unit("u0", unit, live=live["u0"], model_path=root,
                                           source=source) is None
     _flip_one_byte(live["u0"], 1, 1)
-    assert campaign._check_projected_unit(
+    assert projection._check_projected_unit(
         "u0", unit, live=live["u0"], model_path=root, source=source) == _reference_check_unit(
         "u0", unit, live=live["u0"], model_path=root, source=source)
 
@@ -189,11 +189,11 @@ def test_the_mismatch_test_bites_when_the_comparison_is_stubbed(six_unit_shards,
     weights = {name: t.to(device) for name, t in live.items()}
     kwargs = dict(weights=weights, model_path=root, source=source)
     with pytest.raises(RuntimeError):
-        campaign._checked_projected_units(bound, **kwargs)
-    monkeypatch.setattr(campaign, "_device_differs",
+        projection.checked_projected_units(bound, **kwargs)
+    monkeypatch.setattr(projection, "_device_differs",
                         lambda live, staged: torch.zeros((), dtype=torch.bool, device=live.device))
-    monkeypatch.setattr(campaign, "_host_differs", lambda live, weight: False)
-    assert campaign._checked_projected_units(bound, **kwargs) == _measured_projected_units(bound)
+    monkeypatch.setattr(projection, "_host_differs", lambda live, weight: False)
+    assert projection.checked_projected_units(bound, **kwargs) == _measured_projected_units(bound)
 
 
 @pytest.mark.skipif('cuda' not in DEVICES, reason="counts CUDA host syncs")
@@ -202,10 +202,10 @@ def test_the_check_syncs_once_per_pass_not_once_per_unit(tmp_path):
     root, source, bound, live = _source(tmp_path, count)
     weights = {name: t.cuda() for name, t in live.items()}
     kwargs = dict(weights=weights, model_path=root, source=source)
-    campaign._checked_projected_units(bound, **kwargs)  # warm the pinned staging cache
+    projection.checked_projected_units(bound, **kwargs)  # warm the pinned staging cache
     old = sync_sites(lambda: _reference_checked_units(bound, **kwargs))
     assert len(old) >= count, old  # the instrument sees the per-unit loop
-    new = sync_sites(lambda: campaign._checked_projected_units(bound, **kwargs))
+    new = sync_sites(lambda: projection.checked_projected_units(bound, **kwargs))
     assert len(new) <= 1, new
 
 
@@ -215,13 +215,13 @@ def test_the_check_syncs_once_per_pass_not_once_per_unit(tmp_path):
 def test_device_comparison_preserves_equal_semantics(monkeypatch, device, dtype):
     source = torch.tensor([[0, 1], [2, 0]], dtype=dtype)
     unit = dict(source_tensor="source", rows=2, cols=2)
-    monkeypatch.setattr(campaign, "_read_projected_unit", lambda *a, **kw: (source, lambda: None))
+    monkeypatch.setattr(projection, "_read_projected_unit", lambda *a, **kw: (source, lambda: None))
     monkeypatch.setitem(globals(), "_read_projected_unit", lambda *a, **kw: (source, lambda: None))
     live = source.to(device).clone()
     kwargs = dict(live=live, model_path="unused", source={})
-    assert campaign._check_projected_unit("unit", unit, **kwargs) is None
+    assert projection._check_projected_unit("unit", unit, **kwargs) is None
     live[0, 0] = 1
-    assert campaign._check_projected_unit("unit", unit, **kwargs) == _reference_check_unit("unit", unit, **kwargs)
+    assert projection._check_projected_unit("unit", unit, **kwargs) == _reference_check_unit("unit", unit, **kwargs)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -230,10 +230,10 @@ def test_nan_and_signed_zero_keep_the_host_verdict(monkeypatch, device):
     for source, live in [
         (torch.tensor([[0., -0.]]), torch.tensor([[-0., 0.]])),
         (torch.tensor([[float("nan"), 0.]]), torch.tensor([[float("nan"), 0.]]))]:
-        monkeypatch.setattr(campaign, "_read_projected_unit", lambda *a, **kw: (source, lambda: None))
+        monkeypatch.setattr(projection, "_read_projected_unit", lambda *a, **kw: (source, lambda: None))
         monkeypatch.setitem(globals(), "_read_projected_unit", lambda *a, **kw: (source, lambda: None))
         kwargs = dict(live=live.to(device), model_path="unused", source={})
-        assert campaign._check_projected_unit("unit", unit, **kwargs) == _reference_check_unit("unit", unit, **kwargs)
+        assert projection._check_projected_unit("unit", unit, **kwargs) == _reference_check_unit("unit", unit, **kwargs)
 
 
 def test_authentication_owner_and_release_are_forwarded(monkeypatch):
@@ -243,9 +243,9 @@ def test_authentication_owner_and_release_are_forwarded(monkeypatch):
     def read(name, unit, **kwargs):
         observed.append(kwargs)
         return source, lambda: released.append(name)
-    monkeypatch.setattr(campaign, "_read_projected_unit", read)
+    monkeypatch.setattr(projection, "_read_projected_unit", read)
     unit = dict(source_tensor="source", rows=2, cols=3)
-    assert campaign._check_projected_unit("unit", unit, live=source.clone(),
+    assert projection._check_projected_unit("unit", unit, live=source.clone(),
         model_path="unused", source={}, source_authentication=owner,
         release_source_pages=True) is None
     assert observed[0]["source_authentication"] is owner
@@ -270,17 +270,17 @@ def test_async_copy_owns_source_before_release_and_allocator_reuse(monkeypatch):
             weight.fill_(-1000)
             released.append(name)
         return weight, release
-    monkeypatch.setattr(campaign, "_read_projected_unit", read)
+    monkeypatch.setattr(projection, "_read_projected_unit", read)
     bound = {"stack": {name: dict(source_tensor=name, rows=128, cols=256) for name in original}}
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        checks = [campaign._start_projected_unit_check(name, unit, live=live[name],
+        checks = [projection._start_projected_unit_check(name, unit, live=live[name],
             model_path="unused", source={}, release_source_pages=True,
-            source_authentication=owner) for name, unit in campaign._measured_projected_units(bound).items()]
+            source_authentication=owner) for name, unit in projection._measured_projected_units(bound).items()]
         for _ in range(64):
             recycled = torch.empty((128, 256), dtype=torch.float32, pin_memory=True)
             recycled.fill_(-2000)
-        assert campaign._settle_projected_unit_checks(checks) == [None] * count
+        assert projection._settle_projected_unit_checks(checks) == [None] * count
     assert sorted(released) == sorted(original)
     assert all(check.flag is None for check in checks)

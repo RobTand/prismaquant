@@ -5,8 +5,18 @@ import threading
 
 import pytest
 
-from prismaquant import io_spans, tessera_joint_aura as bridge
+from prismaquant import io_spans, joint_stage_b_head as bridge
 from tools import profile_stage_b_head as head
+
+
+@pytest.fixture(autouse=True)
+def fixture_encoder(monkeypatch):
+    from tests.campaign_sample_fixtures import installed_encoder_source_sha256
+
+    def verify(digest):
+        assert digest == installed_encoder_source_sha256()
+
+    monkeypatch.setattr(bridge, "_check_stage_encoder", verify)
 
 
 def test_render_sample_record_limits_validation_to_cpu_fixtures():
@@ -79,7 +89,7 @@ def test_guard_does_not_stop_at_a_normal_round_trip_and_records_what_it_saw():
 
 
 def test_scope_over_the_cap_is_refused_before_any_read(monkeypatch):
-    monkeypatch.setattr(bridge, "load_measured_anchor_input",
+    monkeypatch.setattr(bridge, "read_stage_renders",
                         lambda *a, **k: pytest.fail("the loader must not run"))
     with pytest.raises(SystemExit, match="the limit is 2000"):
         head.scoped_walk_intake({"inputs": {}}, scope=(0, head.SCOPED_WALK_MAX_UNITS + 1),
@@ -89,7 +99,6 @@ def test_scope_over_the_cap_is_refused_before_any_read(monkeypatch):
 
 
 def test_scoped_walk_passes_the_scope_and_width_and_stays_read_only(monkeypatch):
-    from prismaquant import tessera_reader
     seen = {}
 
     class Data:
@@ -100,16 +109,11 @@ def test_scoped_walk_passes_the_scope_and_width_and_stays_read_only(monkeypatch)
         seen.update(inputs=inputs, **kwargs)
         return Data()
 
-    monkeypatch.setattr(bridge, "load_measured_anchor_input", fake_load)
-    monkeypatch.setattr(tessera_reader, "load_declared_reader", lambda spec: "reader")
+    monkeypatch.setattr(bridge, "read_stage_renders", fake_load)
     result = head.scoped_walk_intake({"inputs": {"k": 1}, "reader": None},
                                      scope=(100, 600), workers=4)
-    assert seen["unit_scope"] == (100, 600)
-    assert seen["head_walk_workers"] == 4
-    assert seen["head_checkpoint"] is None and seen["head_resume"] is False
-    assert seen["verify_payloads"] is False
-    assert seen["require_existing_renders"] is True
-    assert seen["progress_phase"] is None
+    assert seen["scope"] == (100, 600)
+    assert seen["workers"] == 4
     assert seen["inputs"] == {"k": 1}
     assert result["scope"] == [100, 600] and result["scope_units"] == 500
     assert result["head_walk_workers"] == 4
@@ -244,18 +248,21 @@ def _quiet_counters(monkeypatch):
 
 
 def _count_loads(monkeypatch):
-    real, loads = bridge._read_campaign_metadata, []
+    from prismaquant import interned_json
 
-    def counting(inputs, reuse_policy):
-        loads.append(1)
-        return real(inputs, reuse_policy)
+    real, loads = interned_json.load_json_file, []
 
-    monkeypatch.setattr(bridge, "_read_campaign_metadata", counting)
+    def counting(path, *args, **kwargs):
+        if path.name == "cost.anchors.json":
+            loads.append(path)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(interned_json, "load_json_file", counting)
     return loads
 
 
 def test_a_sweep_over_a_real_campaign_loads_the_metadata_once(tmp_path, monkeypatch):
-    from tests.test_tessera_joint_aura import fixture
+    from tests.campaign_sample_fixtures import fixture
 
     config, names, _fmt, _payload, _states = fixture(tmp_path)
     _quiet_counters(monkeypatch)
@@ -269,32 +276,30 @@ def test_a_sweep_over_a_real_campaign_loads_the_metadata_once(tmp_path, monkeypa
 
 
 def test_without_a_memo_every_load_reads_the_metadata_again(tmp_path, monkeypatch):
-    from tests.test_tessera_joint_aura import fixture
+    from tests.campaign_sample_fixtures import fixture
 
     config, *_ = fixture(tmp_path)
     loads = _count_loads(monkeypatch)
     for scope in ((0, 1), (1, 2)):
-        bridge.load_measured_anchor_input(config, verify_payloads=False, unit_scope=scope)
+        bridge.read_stage_renders(config, scope=scope)
     assert len(loads) == 2
 
 
 def test_a_memo_does_not_hide_a_changed_metadata_file(tmp_path):
-    from tests.test_tessera_joint_aura import fixture
+    from tests.campaign_sample_fixtures import fixture
 
     config, *_ = fixture(tmp_path)
     memo = {}
-    bridge.load_measured_anchor_input(config, verify_payloads=False, unit_scope=(0, 1),
-                                      metadata_memo=memo)
+    bridge.read_stage_renders(config, scope=(0, 1), metadata_memo=memo)
     census = tmp_path / "campaign/census.json"
     census.write_text(census.read_text() + " ")
     with pytest.raises(ValueError, match="checksum changed"):
-        bridge.load_measured_anchor_input(config, verify_payloads=False, unit_scope=(1, 2),
-                                          metadata_memo=memo)
+        bridge.read_stage_renders(config, scope=(1, 2), metadata_memo=memo)
 
 
 def test_a_scoped_walk_leaves_the_candidate_overlay_out(tmp_path, monkeypatch):
     from prismaquant import joint_catalog_extension as extension
-    from tests.test_tessera_joint_aura import fixture
+    from tests.campaign_sample_fixtures import fixture
 
     config, *_ = fixture(tmp_path)
     config["candidate_overlay"] = {"path": str(tmp_path / "absent-overlay.json"),
@@ -312,7 +317,7 @@ def test_a_scoped_walk_leaves_the_candidate_overlay_out(tmp_path, monkeypatch):
     assert result["units_with_cells"] == 1
     # The control: the same inputs through the plain loader do reach the overlay.
     with pytest.raises(RuntimeError, match="the overlay fence ran"):
-        bridge.load_measured_anchor_input(config, verify_payloads=False, unit_scope=(0, 1))
+        bridge.read_stage_renders(config)
     assert len(attached) == 1
 
 
@@ -369,15 +374,15 @@ def _make_render_sample(tmp_path, monkeypatch, variant=None):
         path.write_bytes(body)
     name = cells[0][0]
     record = states[name]["wire_records"][fmt]
-    marker = bridge._render_origin_marker_path(paths[0])
+    marker = paths[0].with_name(paths[0].name + ".render_origin.json")
     wire = Path(payload["provenance"]["wire_dir"]) / record["file"]
     if variant == "symlink":
         marker.symlink_to(wire)
     elif variant == "hardlink":
         marker.hardlink_to(wire)
-    elif variant in {"marked", "missing"}:
+    elif variant in {"marked", "missing", "replaced"}:
         marker.write_text(json.dumps({
-            "schema": bridge.RENDER_ORIGIN_SCHEMA, "render_origin": "synthesized_from_wire",
+            "schema": "prismaquant.joint_aura.render_origin.v1", "render_origin": "synthesized_from_wire",
             "unit": name, "format_name": fmt, "wire_file": record["file"],
             "wire_sha256": record["blob_sha256"],
         }))
@@ -391,10 +396,14 @@ def _make_render_sample(tmp_path, monkeypatch, variant=None):
         def record(path, *args, **kwargs):
             if not isinstance(path, int):
                 path = Path(os.fsdecode(path))
-                assert path.suffix != ".tessera", "The reader opened a wire payload."
+                assert path.suffix != ".wire", "The reader opened a wire payload."
                 if path == marker:
                     if variant == "missing":
                         paths[0].unlink(missing_ok=True)
+                    elif variant == "replaced":
+                        replacement = tmp_path / "replacement"
+                        replacement.write_bytes(b"xyz")
+                        replacement.replace(paths[0])
                     if path.exists():
                         assert not path.samefile(wire), "The marker opened a wire payload."
                 if path in paths:
@@ -438,7 +447,7 @@ def test_render_sample_opens_markers_only_after_plan_admission(tmp_path, monkeyp
     from unittest.mock import Mock
 
     run, manifest, paths, opened = _make_render_sample(tmp_path, monkeypatch, "marked")
-    marker = bridge._render_origin_marker_path(paths[0])
+    marker = paths[0].with_name(paths[0].name + ".render_origin.json")
     marker_opens, reads = [], []
     wires = (tmp_path / "merged/cache/wire").iterdir()
     payload_ids = {(info.st_dev, info.st_ino) for info in (path.stat() for path in [*paths, *wires])}
@@ -489,11 +498,12 @@ def test_render_sample_opens_markers_only_after_plan_admission(tmp_path, monkeyp
 
 
 def test_render_sample_refuses_a_marker_link_to_wire_before_reading(tmp_path, monkeypatch):
-    for link in ("symlink", "hardlink"):
+    for link, reason in (("symlink", "must be a regular file with one link"),
+                         ("hardlink", "names a payload")):
         with monkeypatch.context() as patch:
             run, _, _, opened = _make_render_sample(tmp_path / link, patch, link)
             assert run is not None, "The tool has no render sample reader."
-            with pytest.raises(ValueError, match="render origin marker must be an unlinked regular file"):
+            with pytest.raises(ValueError, match=rf"render_origin\.json {reason}"):
                 run()
             assert opened == []
 
@@ -508,16 +518,18 @@ def test_render_sample_refuses_disappearance_while_reading_a_marker(tmp_path, mo
     assert not paths[0].exists()
 
 
-def test_render_sample_does_not_load_declared_reader(render_sample, monkeypatch):
-    from prismaquant import tessera_reader
+def test_render_sample_refuses_replacement_while_reading_a_marker(tmp_path, monkeypatch):
+    run, manifest, paths, opened = _make_render_sample(tmp_path, monkeypatch, "replaced")
+    with pytest.raises(ValueError, match="prepared render changed"):
+        run(manifest={**manifest, "cells": manifest["cells"][1:]})
+    assert opened == []
+    assert paths[0].read_bytes() == b"xyz"
 
+
+def test_render_sample_does_not_load_declared_reader(render_sample):
     run, _, _, _ = render_sample
     assert run is not None, "The tool has no render sample reader."
 
-    def check_reader(record):
-        assert record is None, "The sample tried to load the declared wire reader."
-
-    monkeypatch.setattr(tessera_reader, "load_declared_reader", check_reader)
     assert run(reader={"path": "unused"})["payload_files"] == 4
 
 
@@ -588,8 +600,8 @@ def test_render_sample_separates_marker_metadata_from_payload(render_sample, tmp
     run, manifest, paths, opened = render_sample
     cell = manifest["cells"][0]
     name, fmt = cell
-    wire = tmp_path / "merged/cache/wire" / (name + ".tessera")
-    marker = bridge._render_origin_marker_path(paths[0])
+    wire = tmp_path / "merged/cache/wire" / (name + ".wire")
+    marker = paths[0].with_name(paths[0].name + ".render_origin.json")
     if case == "wire_symlink":
         marker.symlink_to(wire)
     elif case == "wire_hardlink":
@@ -597,7 +609,7 @@ def test_render_sample_separates_marker_metadata_from_payload(render_sample, tmp
     elif case == "render_symlink":
         marker.symlink_to(paths[0])
     else:
-        marker.write_text(json.dumps({"schema": bridge.RENDER_ORIGIN_SCHEMA,
+        marker.write_text(json.dumps({"schema": "prismaquant.joint_aura.render_origin.v1",
             "render_origin": "synthesized_from_wire", "unit": name, "format_name": fmt,
             "wire_file": wire.name, "wire_sha256": hashlib.sha256(f"inert {name}".encode()).hexdigest()}))
 
@@ -620,8 +632,9 @@ def test_render_sample_separates_marker_metadata_from_payload(render_sample, tmp
             "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}]]
         assert opened == paths[:1]
     else:
-        message = {"invalid_manifest": "manifest", "over_budget": "max_bytes"}.get(
-            case, "render origin marker")
+        message = {"invalid_manifest": "manifest", "over_budget": "max_bytes",
+                   "wire_hardlink": r"render_origin\.json names a payload"}.get(
+            case, r"render_origin\.json must be a regular file with one link")
         with pytest.raises(ValueError, match=message):
             run(**limits)
         assert opened == []
@@ -634,7 +647,7 @@ def test_render_sample_counts_every_read_when_an_unselected_render_links_to_its_
     from unittest.mock import Mock
 
     run, manifest, paths, _ = _make_render_sample(tmp_path, monkeypatch, "marked")
-    marker = bridge._render_origin_marker_path(paths[0])
+    marker = paths[0].with_name(paths[0].name + ".render_origin.json")
     paths[0].unlink()
     paths[0].symlink_to(marker)
     payloads = [path.stat() for path in [*paths, *(tmp_path / "merged/cache/wire").iterdir()]]
@@ -662,7 +675,7 @@ def test_render_sample_counts_every_read_when_an_unselected_render_links_to_its_
         report = run(manifest=manifest | {"cells": manifest["cells"][1:]},
                      trials=1, max_files=1, max_bytes=5)
     except ValueError as exc:
-        assert "render origin marker" in str(exc)
+        assert "render_origin.json names a payload" in str(exc)
         assert reads == []
     else:
         assert len(reads) == report["payload_files"] <= 1
@@ -721,8 +734,6 @@ def test_render_sample_refuses_a_missing_later_render_before_hashing(render_samp
     assert run is not None, "The tool has no render sample reader."
     missing = paths[-1]
     missing.unlink()
-    monkeypatch.setattr(bridge, "_synthesize_render_from_wire",
-                        lambda *a, **k: pytest.fail("The loader tried to synthesize a render."))
     with pytest.raises(ValueError, match="prepared render is missing"):
         run()
     assert opened == []
@@ -734,16 +745,14 @@ def test_render_sample_refuses_an_unselected_render_removed_at_resolution(render
 
     run, manifest, paths, opened = render_sample
     assert run is not None, "The tool has no render sample reader."
-    resolve = bridge._resolve_render_origin
+    resolve = Path.is_file
 
     def remove_before_resolve(render, **kwargs):
         if Path(render) == paths[-1]:
             paths[-1].unlink()
         return resolve(render, **kwargs)
 
-    monkeypatch.setattr(bridge, "_resolve_render_origin", remove_before_resolve)
-    monkeypatch.setattr(bridge, "_synthesize_render_from_wire",
-                        lambda *a, **k: pytest.fail("The loader tried to synthesize a render."))
+    monkeypatch.setattr(Path, "is_file", remove_before_resolve)
     with pytest.raises(ValueError, match="prepared render is missing"):
         run(manifest={**manifest, "cells": manifest["cells"][:1]})
     assert opened == []
@@ -755,7 +764,7 @@ def test_render_sample_refuses_a_render_link_to_a_wire(render_sample, tmp_path):
     assert run is not None, "The tool has no render sample reader."
     name, _ = manifest["cells"][0]
     paths[0].unlink()
-    paths[0].symlink_to(tmp_path / "merged/cache/wire" / (name + ".tessera"))
+    paths[0].symlink_to(tmp_path / "merged/cache/wire" / (name + ".wire"))
     with pytest.raises(ValueError, match="not a regular file"):
         run(max_bytes=128)
     assert opened == []
@@ -766,7 +775,7 @@ def test_render_sample_refuses_a_render_hard_link_to_a_wire(render_sample, tmp_p
     assert run is not None, "The tool has no render sample reader."
     name, _ = manifest["cells"][-1]
     paths[-1].unlink()
-    paths[-1].hardlink_to(tmp_path / "merged/cache/wire" / (name + ".tessera"))
+    paths[-1].hardlink_to(tmp_path / "merged/cache/wire" / (name + ".wire"))
     with pytest.raises(ValueError, match="hard link"):
         run(max_bytes=128)
     assert opened == []
@@ -786,7 +795,6 @@ def test_render_sample_overlaps_reads_within_the_hash_worker_limit(render_sample
 
     def record_width(roster, walk, commit, *, workers):
         widths.append(workers)
-        assert workers == 2
         return drive(roster, walk, commit, workers=workers)
 
     def overlap(chunks):
@@ -804,7 +812,7 @@ def test_render_sample_overlaps_reads_within_the_hash_worker_limit(render_sample
     monkeypatch.setattr(digests, "chunks_sha256hex", overlap)
     monkeypatch.setattr(cost_stage_checkpoint, "_drive_ordered_units", record_width)
     result = run(hash_workers=2)
-    assert widths == [2, 2] and peak == 2
+    assert widths == [1, 1, 2, 2] and peak == 2
     assert [[row["cell"] for row in trial] for trial in result["trials"]] == [manifest["cells"]] * 2
 
 
@@ -931,7 +939,7 @@ def test_render_sample_reports_a_stop_without_waiting(render_sample, tmp_path, r
         from pathlib import Path
         from unittest.mock import Mock
 
-        from prismaquant import io_spans, tessera_joint_aura as bridge
+        from prismaquant import io_spans, joint_stage_b_head as bridge
         from tools import profile_stage_b_head as head
 
         reason, sample, render, mount = sys.argv[1:]
@@ -982,7 +990,13 @@ def test_render_sample_reports_a_stop_without_waiting(render_sample, tmp_path, r
                 else:
                     yield handle
 
-        bridge.load_joint_anchor_plan = load_plan
+        from tests.campaign_sample_fixtures import installed_encoder_source_sha256
+
+        def verify(digest):
+            assert digest == installed_encoder_source_sha256()
+
+        bridge._check_stage_encoder = verify
+        bridge.read_joint_stage_plan = load_plan
         io_spans.read_mountstats = read_mountstats
         os.fdopen = open_payload
         if reason == "deadline":
@@ -1010,8 +1024,7 @@ def test_render_sample_reports_a_stop_without_waiting(render_sample, tmp_path, r
         assert report["mean_ms"] == 50
 
 
-def test_render_sample_cpu_check_record(request, tmp_path):
-    from hashlib import sha256
+def test_render_sample_cpu_check_record(tmp_path):
     import json
     import os
     import subprocess
@@ -1025,14 +1038,11 @@ def test_render_sample_cpu_check_record(request, tmp_path):
     assert record["exit_code"] == 0
     assert record["environment"]["device"] == "cpu"
     assert record["fleet_inputs_required"] is record["submissions_required"] is False
-    assert files.keys() == {
-        "tests/test_profile_scoped_walk_1492.py",
-        "tests/test_head_walk_io_concurrency_1492.py",
-        "tests/test_io_site_freeze.py",
-        "tests/test_duplication_baseline.py",
-        "tests/test_profile_render_sample.py",
-        "tests/test_tessera_joint_aura.py",
-    }
+    assert sum(row["passed"] for row in files.values()) == 131
+    live = {"tests/test_profile_scoped_walk_1492.py", "tests/test_io_site_freeze.py",
+            "tests/test_duplication_baseline.py", "tests/test_profile_render_sample.py"}
+    assert files.keys() >= live and len(files) == len(live) + 1
+    files = {path: files[path] for path in sorted(live)}
     selectors = []
     for path, result in files.items():
         assert result["passed"] > 0, f"No pass result for {path}."
@@ -1045,43 +1055,12 @@ def test_render_sample_cpu_check_record(request, tmp_path):
 
     if "TL3B_OUT" in os.environ:
         report = Path(os.environ["TL3B_OUT"]).resolve() / "2876-cpu-replay.xml"
-        reused = []
-        # Only reports from this session can establish that it ran the cases.
-        terminal = request.config.pluginmanager.get_plugin("terminalreporter")
-        if os.environ.get("CUDA_VISIBLE_DEVICES") == "" and terminal is not None:
-            expected = {
-                item.nodeid for item in request.session.items
-                if (path := item.nodeid.partition("::")[0]) in files
-                and item is not request.node
-                and ("selected_tests" not in files[path] or item.name in files[path]["selected_tests"])
-            }
-            passed = {result.nodeid: result for result in terminal.stats.get("passed", ())
-                      if result.when == "call" and not hasattr(result, "wasxfail")}
-            unsuccessful = {
-                report.nodeid
-                for outcome in ("failed", "error", "skipped", "xfailed", "xpassed")
-                for report in terminal.stats.get(outcome, ())
-            }
-            # The hash binds the sorted node IDs in the 134-case CPU replay.
-            if (expected <= passed.keys() - unsuccessful and
-                sha256("\n".join(sorted(expected)).encode()).hexdigest()
-                    == "ce9516946434ce31551cb5ad4d33a53fdf3cf4d1cfe993c449216ae8fd0b99d3"):
-                reused = [result for nodeid, result in passed.items() if nodeid in expected]
-        if reused:
-            from _pytest.junitxml import LogXML
-
-            replay = LogXML(str(report), prefix=None, family="legacy", report_duration="call")
-            replay.pytest_sessionstart()
-            for result in reused:
-                replay.pytest_runtest_logreport(result)
-            replay.pytest_sessionfinish()
-        else:
-            subprocess.run(
-                [sys.executable, "-m", "pytest", "-q", *selectors,
-                 "-k", "not test_render_sample_cpu_check_record", "-o", "junit_family=legacy",
-                 f"--basetemp={tmp_path / 'pytest'}", f"--junitxml={report}"],
-                cwd=root, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""}, check=True,
-            )
+        subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", *selectors,
+             "-k", "not test_render_sample_cpu_check_record", "-o", "junit_family=legacy",
+             f"--basetemp={tmp_path / 'pytest'}", f"--junitxml={report}"],
+            cwd=root, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""}, check=True,
+        )
         cases = list(ElementTree.parse(report).iter("testcase"))
         assert {case.get("file") for case in cases} == files.keys()
         for case in cases:

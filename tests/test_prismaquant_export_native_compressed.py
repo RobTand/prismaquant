@@ -1411,18 +1411,7 @@ class TestRoundTrip(unittest.TestCase):
                         continue
 
                     if fmt == "MXFP8_UE8M0_G32":
-                        # RENDER-ONLY since 2026-09-02, so there is no served
-                        # side to compare against. This rung was never a
-                        # compressed-tensors scheme: the CB STREAMING exporter
-                        # wrote its planes itself, and this branch packed with
-                        # that exporter's `_requant_pack` before decoding with
-                        # the stock served E8M0 formula. That exporter is in
-                        # archive/gridbook_lane_2026-09-02/ and nothing else
-                        # writes this format, so the rung joins MXFP4_SOURCE as
-                        # a live FormatSpec with no writer (debt D34). The
-                        # registry render is unchanged and still reachable; what
-                        # cannot be asserted is that it equals bytes some
-                        # exporter emits, because none does.
+                        # The registry renders this format. No exporter writes it.
                         continue
 
                     if fmt in {"MXFP8_E4M3", "MXFP8_E5M2", "MXFP8A16"}:
@@ -1489,10 +1478,7 @@ class TestRoundTrip(unittest.TestCase):
                         # is no render to compare against a serve: the
                         # exporter copies the checkpoint's own weight bytes.
                         # Only contracts whose activation path is also the
-                        # identity may claim zero end-to-end loss. Gridbook's
-                        # raw block-FP8 W8A16 source route satisfies that
-                        # identity contract; the separate direct G32 MXFP8
-                        # re-quantization route remains W8A8.
+                        # identity may claim zero end-to-end loss.
                         spec = fr.get_format(fmt)
                         torch.testing.assert_close(
                             spec.quantize_dequantize(W), W)

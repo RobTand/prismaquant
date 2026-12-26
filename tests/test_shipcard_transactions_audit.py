@@ -124,6 +124,7 @@ def _race(path, operation, records):
 def test_concurrent_slot_fills_preserve_both_acknowledged_records(artifact):
     card = shipcard.open_shipcard(artifact)
     path = artifact / shipcard.SHIPCARD_FILENAME
+    shipcard.ensure_optional_slot(path, "native_export.graph")
     records = {role: _slot_record(card, slot) for role, slot in (
         ("first", "native_export.eager"), ("second", "native_export.graph"),
     )}
@@ -153,6 +154,7 @@ def test_sequential_fills_preserve_identity_and_reserved_bytes(artifact):
     original_files = {entry.name for entry in artifact.iterdir()}
     original_sha = shipcard.compute_model_sha(artifact)
     original_bytes = shipcard.artifact_bytes(artifact)
+    shipcard.ensure_optional_slot(path, "native_export.graph")
     for slot in ("native_export.eager", "native_export.graph"):
         record = _slot_record(card, slot)
         shipcard.fill_slot(path, slot, record)

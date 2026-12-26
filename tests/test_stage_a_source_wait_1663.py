@@ -6,22 +6,9 @@ import json
 import pytest
 
 from prismaquant import io_spans, streaming_model
+from stage_a_source_wait_fixtures import _Delivery
+from test_stage_a_head_skip import ONE, _campaign, _capture, fixture_encoder  # noqa: F401
 from test_streamed_prefetch_scheduling import _make_ctx
-
-
-class _Delivery:
-    def __init__(self, value, *, ready=False, error=None):
-        self.value, self.ready, self.error = value, ready, error
-        self.calls = 0
-
-    def done(self):
-        return self.ready
-
-    def result(self):
-        self.calls += 1
-        if self.error is not None:
-            raise self.error
-        return self.value
 
 
 @pytest.mark.parametrize("ready", [False, True])
@@ -80,7 +67,6 @@ def test_source_wait_without_observer_keeps_delivery_semantics(monkeypatch):
 
 def test_stage_a_reports_source_component_without_claiming_whole_row_instrumented(
         tmp_path, monkeypatch):
-    from test_stage_a_head_skip import ONE, _campaign, _capture
     from prismaquant.joint_adjoint_checkpoints import adjoint_space
 
     campaign = _campaign(tmp_path, implementation=ONE)

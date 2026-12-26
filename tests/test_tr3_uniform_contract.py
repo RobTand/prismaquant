@@ -145,6 +145,6 @@ def test_digestless_teacher_evidence_and_mismatched_serving_stack_refuse(arms):
     # Tampered native_extension_status inside serve_manifest refuses.
     k_bad_ext = json.loads(json.dumps(arms[1]))
     k_bad_ext["metrics"]["serve_manifest"]["native_extension_status"] = [
-        {"module_name_prefix": "tessera_window_gemv", "resident": True}
+        {"module_name_prefix": "unattested_kernel", "resident": True}
     ]
     assert any("native_extension_status" in p for p in _problems(c_arm, k_bad_ext))

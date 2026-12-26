@@ -67,7 +67,7 @@ def main():
     name = 'test_tensor_digest_owner_recipes_2638.py'
     source = (root / 'tests' / name).read_text()
     baseline = json.loads((root / 'tests/fixtures/duplication_baseline.json').read_text())
-    assert 'hashlib:prismaquant/tessera_hessian.py::token_ids_sha256' not in baseline['primitive_digest_sites']
+    assert 'hashlib:prismaquant/calibration_data.py::token_ids_sha256' not in baseline['primitive_digest_sites']
     digest = DIRECT_ASCII_STRICT.sha256(baseline)
     old_source = source
     source = re.sub(r'TOKEN_ONLY_BASELINE_SHA256 = "[0-9a-f]{64}"',

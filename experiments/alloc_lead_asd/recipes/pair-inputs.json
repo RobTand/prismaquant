@@ -33,7 +33,7 @@
       "sha256": "2325da0f15bb848e018c5ae071b7943332e9f871d6b60e2ed22ca97d4cb993d2"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/alloc-lead-asd/inputs_qwen3.safetensors",
+      "path": "/mnt/shared/prismaquant-measurements/alloc-lead-asd/inputs_qwen3.safetensors",
       "offset": 0,
       "bytes": 2622456,
       "sha256": "74ddf32461f4c041d3743db280aa0df5a7de69937a5dc92208623a1173bdbd68"

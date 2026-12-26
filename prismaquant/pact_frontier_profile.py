@@ -14,7 +14,7 @@ It reads only the existing owner API and plain config dicts.
 
 Sources (read-only, never edited here):
 - harness /home/rob/tmp/eng-pact-pricing-20261006
-- frontier /mnt/shared/tessera-measurements/pact-frontier-d43-20261006/frontier.py
+- frontier /mnt/shared/pq-measurements/pact-frontier-d43-20261006/frontier.py
 - adapter checkout /home/rob/tmp/eng-pact-energy-20261007
 """
 

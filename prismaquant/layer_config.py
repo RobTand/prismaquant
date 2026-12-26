@@ -8,7 +8,6 @@ silently disagree about the same recipe.
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -269,12 +268,6 @@ _RETIRED_CODEBOOK_DATA_TYPES = {"nvfp4_cb": "NVFP4_CB_K", "fp8_cb": "FP8_CB_K"}
 # UE8M0 block exponent. See ``source_read_plan.check_mxfp4_scale_fmt`` for decode.
 _UE8M0_SCALE_FMTS = frozenset({"ue8m0", "e8m0"})
 
-#: Shape of a Tessera rung name. The authority for a rung's *legality* is
-#: ``tessera_formats.parse_tessera_format_name``; this is only the shape test
-#: that keeps a malformed recipe out of a torch-free parser, and it is
-#: deliberately the same anchored family/arity/rung grammar.
-_TESSERA_FORMAT_NAME = re.compile(r"^TESSERA_[A-Z0-9]+_K\d+_R\d+$")
-
 
 def canonicalize_format(entry: dict | str | int) -> str:
     """Map a layer-config entry to an export/runtime format name.
@@ -295,28 +288,6 @@ def canonicalize_format(entry: dict | str | int) -> str:
             refuse_retired_codebook_format(
                 f"{_RETIRED_CODEBOOK_DATA_TYPES[dt]}{int(entry.get('cb_k', 0))}"
             )
-        if dt == "tessera":
-            # A Tessera rung is a point on a continuous rate axis, not a
-            # scheme: thousands of rungs per shape across four families, and
-            # family plus the 1/256-bpp rung is the whole identity. So the
-            # entry records the NAME rather than fields this module would have
-            # to recompose -- recomposing it would put a second copy of
-            # ``tessera_formats``'s grammar in a deliberately torch-free
-            # parser, and a second copy of a grammar is a drift bug waiting
-            # for a family to be added. The name is validated for shape here
-            # and for legality by ``get_format`` (which parses the rung and
-            # refuses an illegal one); this module stays a mapper.
-            name = str(entry.get("tessera_format", ""))
-            from .activation_operators import base_rate_format, is_mcw1_format
-            if not _TESSERA_FORMAT_NAME.fullmatch(base_rate_format(name)) or is_mcw1_format(name):
-                raise ValueError(f"unsupported tessera scheme: {entry!r}")
-            if "activation_contract" in entry and not isinstance(entry["activation_contract"], str):
-                raise ValueError(f"invalid activation_contract for {name}")
-            if "@" in name or "activation_contract" in entry:
-                from .activation_operators import candidate_format
-
-                return candidate_format(name, entry.get("activation_contract"))
-            return name
         if dt == "nv_fp" and bits == 4:
             return "NVFP4"
         if dt == "mx_fp" and bits == 4:
@@ -360,7 +331,7 @@ def canonicalize_format(entry: dict | str | int) -> str:
             if group_size == 32:
                 # Same split as the group-128 case immediately above, one
                 # granularity down: an explicit UE8M0 scale_fmt names the
-                # Gridbook-native rung whose scale plane is float8_e8m0fnu and
+                # rung whose scale plane is float8_e8m0fnu and
                 # whose encoder is the saturating-ceil rule, NOT the stock
                 # compressed-tensors MXFP8 scheme (uint8 scales, OCP rule).
                 # Absent scale_fmt keeps the historical reading.
@@ -375,16 +346,20 @@ def canonicalize_format(entry: dict | str | int) -> str:
         raise ValueError(f"unsupported scheme: {entry!r}")
     if isinstance(entry, str):
         value = entry.lower()
+        canonical = entry.upper()
+        if canonical.startswith(("EXL3_", "URTQ1_")):
+            from .urtq_lane import trellis_lane
+
+            trellis_lane(canonical).parse_format_name(canonical)
+            return canonical
+        if canonical == "FP8_E4M3_BLOCK":
+            return canonical
         base, separator, operator = entry.partition("@")
-        from .activation_operators import base_rate_format, is_mcw1_format, parse_mcw1_format
-        if is_mcw1_format(entry.upper()):  # an E8 lookup body: the strict MCW1 grammar, never a scheme
-            parse_mcw1_format(entry.upper())
-            return entry.upper()
-        if _TESSERA_FORMAT_NAME.fullmatch(base_rate_format(base.upper())):
-            if separator:
-                return canonicalize_format({"data_type": "tessera", "tessera_format": base.upper(),
-                                            "activation_contract": operator})
-            return base.upper()
+        if base.upper().startswith("PQ_"):
+            from .activation_operators import candidate_format, format_operator
+
+            format_operator(f"{base.upper()}{separator}{operator}")
+            return candidate_format(base.upper(), operator if separator else None)
         if value.upper() in _GGUF_FORMAT_NAMES:
             return value.upper()
         refuse_retired_codebook_format(value)
@@ -436,10 +411,8 @@ EMBEDDING_LOOKUP_OWNERS = ("model.embed_tokens", "model.language_model.embed_tok
 
 
 def require_embedding_owner_for_host_format(name: str, fmt: str) -> str:
-    """A host lookup and an MCW1 body are input embedding formats only (Tessera WIRE.md D6)."""
-    from .activation_operators import is_mcw1_format
-
-    if (fmt == "BF16_HOST" or is_mcw1_format(fmt)) and name not in EMBEDDING_LOOKUP_OWNERS:
+    """Only an input embedding can use a host lookup."""
+    if fmt == "BF16_HOST" and name not in EMBEDDING_LOOKUP_OWNERS:
         raise ValueError(f"{fmt} is not an input embedding at {name}")
     return fmt
 

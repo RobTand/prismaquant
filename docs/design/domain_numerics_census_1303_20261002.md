@@ -90,7 +90,7 @@ PrismaBuild OLD action `fcb94170979e54306afa431204c6285c675d32cb3ae6b3c2349d3e2c
 produced 13 raw-bit/refusal compatibility passes and 13 expected missing-route
 failures, zero skips, with all 26 outcomes reconciled. GREEN used
 `pbtest.py --checkout <owned-worktree> --python
-/home/rob/venvs/pq-pb95a59051-tessera-b40c93cb/bin/python --shards 4
+<qualified-python> --shards 4
 --workers-per-shard 2 --threads-per-shard 1 --cpus-per-shard 2 --mem-gb 6
 --priority -10 --timeout-s 300 --wait-s 900` on the two new consumer files
 and `test_expert_empirical_cost`, `test_kl_measurement_teacher_pairing`,
@@ -100,7 +100,7 @@ The duplication baseline is unchanged. Four-module `compileall -q` passed
 through PB action `bf68d57882a2da9328e918e54e2d14ba4ad1001c24bf65a17cd116c3af9a1d15`.
 
 Environment: dl380g10, CPU, Python 3.14.4, torch 2.11.0+cpu, Transformers
-5.16.1; pbtest verified installed PB `95a59051...` and Tessera `b40c93cb...`
+5.16.1. The runner verified the installed PB `95a59051...`
 Git provenance. Terminal records, logs and hashed CAS claim/payload checks
 were consumed; the claim verifier does not verify worker attestation.
 Test snapshots contain the same four changed source/test blobs and shared

@@ -9,9 +9,9 @@
     "source_diff": [
       ".pbrun-closure.e78988907164f1df.json"
     ],
-    "actual_failed_lines": [
-      "FAILED tests/test_tessera_calibration_cache.py::test_export_input_page_release_does_not_reread_the_archive",
-      "FAILED tests/test_tessera_calibration_cache.py::test_completed_anchor_page_release_does_not_reread_the_entries"
+    "retained_actual_failed_lines": [
+      "test_export_input_page_release_does_not_reread_the_archive",
+      "test_completed_anchor_page_release_does_not_reread_the_entries"
     ],
     "summary": "2 failed, 32 passed",
     "no_success_receipt_claim": true
@@ -42,8 +42,8 @@
     "source_diff": [
       ".pbrun-closure.d67de7c591d430bb.json"
     ],
-    "actual_failed_lines": [
-      "FAILED tests/test_tessera_selected_source.py::test_selected_capture_cli_reaches_existing_streamed_source"
+    "retained_actual_failed_lines": [
+      "test_selected_capture_cli_reaches_existing_streamed_source"
     ],
     "summary": "1 failed, 10 passed",
     "no_success_receipt_claim": true

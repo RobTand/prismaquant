@@ -1,6 +1,6 @@
 """The capture guard's host floor is the box watchdog's, above the hang (PQ #1158).
 
-On 2026-09-14 a vLLM A8 routed-expert load (tessera#501) hung both Sparks at
+On 2026-09-14 a vLLM A8 routed-expert load hung both Sparks at
 8.5 GiB ``MemAvailable``, memory PSI full 89. The box watchdog set after that
 hang acts below 16 GiB ``MemAvailable`` on each GB10. The guard's default host
 floor was 8 GiB, under the hang itself: it admitted an allocation that left the
@@ -31,8 +31,7 @@ GiB = 1024**3
 
 #: ``MemAvailable`` when the 2026-09-14 A8 load hung both Sparks (PQ #1158).
 HANG_MEM_AVAILABLE_BYTES = int(8.5 * GiB)
-#: The GB10 box watchdog's ``MemAvailable`` floor, set after that hang (Tessera
-#: ``docs/measurements/tessera-glm53-a4-stub-tp2-served-2026-09-14.md``).
+#: The GB10 watchdog sets this MemAvailable floor after the 2026-09-14 hang.
 WATCHDOG_FLOOR_BYTES = 16 * GiB
 #: An idle GB10 (see the module docstring).
 IDLE_MEM_AVAILABLE_BYTES = int(115.638 * GiB)

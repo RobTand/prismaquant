@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from prismaquant import dag_flux_backend as adapter, flux_jobs as flux, io_engine, pact_campaign_io as pio
-from prismaquant import pact_campaign_jobs as jobs, pact_campaign_reconcile as controller, tessera_campaign_rows as rows
+from prismaquant import pact_campaign_jobs as jobs, pact_campaign_reconcile as controller, campaign_rows as rows
 from prismaquant.dag_graph import CampaignGraph, Node, _pact_edges
 from prismaquant.dag_protocol import AdmissionHold, DiskUsage, FailureClass, JobSpec, JobState, JobStatus, ResourceReq, SubmissionRecord
 from prismaquant.dag_reconciler import ControllerLedger, Reconciler
@@ -434,7 +434,8 @@ def test_container_admits_only_the_role_of_its_operation(tmp_path, container, mo
 def test_each_real_command_of_a_gpu_stage_names_its_operation(tmp_path, container, monkeypatch, stage):
     """Neon R2-P1-1: the launcher's ``-B`` and the runtime child of three stages lost the operation, so no added host ran."""
     from tests.container_admission import ADMISSION
-    from tools import pact_runtime_measure, tessera_campaign_container as runner
+    from tools import pact_runtime_measure
+    from prismaquant import pact_campaign_container as runner
 
     ref = eligibility(tmp_path, spark3(tmp_path, **all_roles(tmp_path)))
     monkeypatch.setitem(runner._spec_contract, "validate_pact_mounts", lambda *_args, **_kwargs: None)
@@ -468,13 +469,14 @@ def test_an_x86_encoder_passes_the_wire_check_of_its_own_platform(tmp_path, cont
     ref = eligibility(tmp_path, trixie(tmp_path))
     container.start("trixie", "wire-shard", "encode", ref)
     pio.require_wire_host("x86_64-cuda")
-    from prismaquant import pact_campaign_wire as wire
     env = dict(producers={"x86_64-cuda": IMAGE}, serving=dict(image=IMAGE))
-    def reached_environment(*args):
-        raise RuntimeError("checking producer image")
-    monkeypatch.setattr(wire, "measured_environment", reached_environment)
-    with pytest.raises(RuntimeError, match="checking producer image"):
-        wire._wire_provenance(dict(environment=env), dict(environment=env, producer_platform="x86_64-cuda"))
+    plan = dict(lane="pqx", environment=env)
+    inputs = dict(environment=env, producer_platform="x86_64-cuda", image=IMAGE)
+    producer = pio.expected_wire_producer(plan, inputs)
+    assert (producer["platform"], producer["gpu_arch"], producer["image"]) == ("x86_64-cuda", "sm_86", IMAGE)
+    pio.require_wire_producer_receipt(plan, dict(inputs=inputs, producer=producer))
+    with pytest.raises(ValueError, match="producer receipt differs"):
+        pio.require_wire_producer_receipt(plan, dict(inputs=inputs, producer=dict(producer, gpu_arch="sm_121")))
     for platform, reason in (("aarch64-cuda", "require a Spark"), ("x86_64-rocm", "gfx1201")):
         with pytest.raises(ValueError, match=reason):
             pio.require_wire_host(platform)
@@ -482,8 +484,6 @@ def test_an_x86_encoder_passes_the_wire_check_of_its_own_platform(tmp_path, cont
             pio.require_worker_host(pio.WIRE_PLACEMENT[platform])
     container.start("celestia")
     pio.require_wire_host("x86_64-rocm")
-    with pytest.raises(ValueError, match="x86_64-cuda producer"):
-        wire._wire_provenance(dict(environment=env), dict(environment=env, producer_platform="x86_64-cuda"))
     with pytest.raises(ValueError, match="x86_64-cuda producer"):
         pio.require_wire_host("x86_64-cuda")
     capture = eligibility(tmp_path, trixie(tmp_path, qualifications=dict(capture=held(tmp_path, numeric_class="sm_121"))), name="c.json")
@@ -612,12 +612,13 @@ def test_a_host_qualifies_for_the_final_image_of_its_operation(tmp_path, launch)
             role: held(tmp_path, image=image, numeric_class="sm_121")}), name=f"{image[-8:]}-{role}.json"))
 
     old, new = (document(image, "serving") for image in (QWEN4_PLAN_IMAGE, QWEN4_IMAGE))
-    assert launch("stage4", QWEN4_IMAGE, **new).image == QWEN4_IMAGE
-    upgraded = launch("stage4", override=QWEN4_IMAGE, **new)
+    upgraded = launch("stage4", QWEN4_IMAGE, **new)
     assert upgraded.image == QWEN4_IMAGE
+    with pytest.raises(ValueError, match="different campaign environment"):
+        launch("stage4", override=QWEN4_IMAGE, **new)
     target = str(pio.host_eligibility_file("serving", new["host_eligibility"]["sha256"]))
     assert upgraded.mounts[target] == dict(source=new["host_eligibility"]["path"], target=target, readonly=True)
-    for spec in (dict(override=QWEN4_IMAGE, **old), new):
+    for spec in (dict(serving=QWEN4_IMAGE, **old), new):
         with pytest.raises(ValueError, match="spark3 is not qualified for serving.*another image"):
             launch("stage4", **spec)
     # wire-mtp runs the serving image, although its platform also has a producer image. Only wire-shard runs the latter.
@@ -631,7 +632,7 @@ def test_a_host_qualifies_for_the_final_image_of_its_operation(tmp_path, launch)
         launch("wire-shard", QWEN4_IMAGE, producers=producers, row=row, experts_per_shard=1, **document(QWEN4_IMAGE, "encode"))
     # The controller resolves the same image from the recipe section of the stage.
     env = pinned(tmp_path, "controller-env.json", dict(serving=dict(image=QWEN4_IMAGE)))
-    plan = upgraded.plan
+    plan = launch("stage4", **old).plan
     docs = dict(selection=dict(stage4=dict(environment=env)), measurement=dict(export=dict(environment=env), measure={}), draw={})
     for stage, image in (("stage4", QWEN4_IMAGE), ("export-arm", QWEN4_IMAGE), ("measure", QWEN4_PLAN_IMAGE),
                          ("wire-mtp", QWEN4_PLAN_IMAGE), ("capture", GLM_IMAGE), ("stage1", GLM_IMAGE)):

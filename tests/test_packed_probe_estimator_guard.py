@@ -56,6 +56,6 @@ def test_retired_codebook_rung_is_refused_by_explicit_cost_menu(tmp_path):
     # The retired codebook lane, archived 2026-09-25, #1304.
     p = _write_probe(tmp_path, {}, DENSE)
     act = _write_act_cache(tmp_path, DENSE)
-    with pytest.raises(SystemExit, match="gridbook_lane"):
+    with pytest.raises(SystemExit, match="retired_codebook_lane_2026-09-02"):
         prepare_cost_context(p, act, "FP8_CB_K29", True)
 

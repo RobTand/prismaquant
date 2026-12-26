@@ -81,15 +81,14 @@ def main(argv=None):
     if (not isinstance(command, list) or not command or
             any(not isinstance(part, str) for part in command)):
         raise RuntimeError('launch must carry a nonempty string argv')
-    spec = (json.loads(command[4])
-            if command[:4] == ['python3', '-m', 'tools.tessera_campaign_container', '--spec'] else {})
+    boundary, inner = profile_row_parts(command)
+    spec = json.loads(command[command.index('--spec', 3, boundary) + 1]) if boundary else {}
     if 'namespace_binding' in spec or 'namespace_profile' in spec:
-        from tools.tessera_campaign_namespace import (
-            namespace_profile_record, namespace_request_parts, require_namespace_publication)
+        from tools.pact_campaign_namespace import (
+            namespace_profile_record, require_namespace_publication)
         profile = namespace_profile_record(spec)
         if profile is None or 'namespace_binding' not in spec:
             raise RuntimeError('namespace profiling must be prepared before binding and publication')
-        _, _, inner_start = namespace_request_parts(row)
         require_namespace_publication(row)
         expected = (profile['observations'], profile['profile_local'], profile['profiler']['path'], profile['row_s'])
         if (args.observations, args.profile_local, args.profiler_executable, args.row_s) != expected:
@@ -97,11 +96,12 @@ def main(argv=None):
         local = Path(args.profile_local)
         if local.exists() or local.is_symlink():
             raise FileExistsError('refusing stale namespace profile-local output directory')
-        target = command[command.index('--out', inner_start) + 1]
+        target = command[-1]
         child_profile = Path(profile['observations']) / 'child-profile.speedscope'
         observed_command = command
     else:
-        target = command[command.index('--out') + 1]
+        from prismaquant.campaign_container_spec import pact_container_stage
+        target = inner[-1] if pact_container_stage(spec, inner) else inner[inner.index('--out') + 1]
         child_profile = Path(args.observations).resolve() / 'child-profile.speedscope'
         observed_command = profiled_row_command(command, destination=child_profile,
                                                 profiler_executable=args.profiler_executable)

@@ -41,7 +41,7 @@ for the second. Both ran in the existing admitted container frontend. This is
 from an all-green corrected-image suite.
 
 Raw sealed requests, source bundles and logs were read and hash-verified.
-`/mnt/shared/tessera-measurements/pq1962-sol-20261002/pq2032-selector-source-bindings.json`
+`pq1962-sol-20261002/pq2032-selector-source-bindings.json`
 records exact snapshots, request/source/CAS hashes, byte-exact test module
 comparison and AST equality of all three selector methods against the review
 code. Main-base integration changes no qualified selector/test owner.

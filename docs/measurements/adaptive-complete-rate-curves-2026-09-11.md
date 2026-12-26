@@ -29,7 +29,7 @@ fitted and audited independently. The ordinate is measured
 joint AURA, a serving latency, or a new serving qualification.
 
 The frozen measurement plans bind the source weight identity, capture and census
-hashes, Tessera producer `d403cc5a3199a348cc7ee6262f4adbdab8138745`, and
+hashes, historical producer `d403cc5a3199a348cc7ee6262f4adbdab8138745`, and
 campaign module SHA-256
 `93785e0915ecd7e7e5fdb053f23c3c0182c71566700043b19d1a729790a57266`.
 Calibration uses seed 0, 512 samples of length 512, the selected-tensor streaming
@@ -37,7 +37,7 @@ path, required Hessians, `max_act_rows=512`, eager attention and TP=1. Every
 published curve point has a measured receipt bound to its frozen plan.
 
 Evidence root:
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/sparse-rate-20260911/`.
+`glm-canonical-census-20260908/sparse-rate-20260911/`.
 The curve files and measurement plans are in `complete-down-curve-01/`.
 
 ## Predeclared policy and original result
@@ -120,10 +120,10 @@ Results and profiles are under `adaptive-raw-{bf16,e4m3,e2m1}-01/`, with
 ## Source structure and exploratory family transfer
 
 At the pinned producer, `bresenham_rate_schedule` mixes the two adjacent
-integer column rates with an exact quota (`src/tessera/grammar.py:279–327`).
+integer column rates with an exact quota.
 For these 2,048-column K1 curves, one q256 step adds eight upper-rate columns
 in total but can reassign many existing columns. LDLQ then propagates block
-residuals and refits a shared scale plane (`src/tessera/encode.py:3352–3421`).
+residuals and refits a shared scale plane.
 The effect is source dependent; a small integer phase is not the complete
 state of the encoder.
 
@@ -219,7 +219,7 @@ or serving gate changed.
 
 ## Follow-up completed — 2026-09-12 UTC
 
-The [prospective layer-20 study](prospective-family-transfer-2026-09-11.md)
+The prospective layer-20 study
 fixed these paired-family forms before acquisition and sealed each prediction
 set before measuring its target interior. Both E4M3 forms and E2M1 endpoint
 interpolation passed the original screen on that second shared-down Linear.

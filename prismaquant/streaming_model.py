@@ -1754,7 +1754,7 @@ def _prefetch_widening_note(*, max_cache_slots, cache_slots, memory_slots,
     return (f"prefetch note: sealed max_cache_slots={max_cache_slots} "
             f"underuses {basis} (admitted_slots={admitted}, "
             f"cache_slots={cache_slots}, memory_slots={memory_slots}); re-seal with "
-            f"recommend_source_prefetch numbers to widen the window")
+            "stage_inputs.recommend_source_prefetch numbers to widen the window")
 
 
 def _build_streaming_context(model_path: str, *,

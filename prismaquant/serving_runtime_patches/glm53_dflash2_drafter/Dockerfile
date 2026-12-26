@@ -1,7 +1,7 @@
 # GLM-5.3 DFlash2 drafter on the GLM serving image (GB10 / sm121).
 #
 # FROM the registry digest of the glm53_kpool_tail_slot_mapping derived image,
-# the image the GLM Tessera cells name:
+# the image the GLM runtime cells name:
 #   192.168.1.107/prismaquant/spark-vllm-nccl230@sha256:c2e75e03...
 #   (vLLM 0.28.1rc1.dev397+gfd4a15126.d20260904, flashinfer 0.6.18)
 #
@@ -12,7 +12,7 @@
 # - v1/core/kv_cache_utils.py: the drafter's sliding-window layers leave the
 #   GLM5-next fast-path guard and form one standalone group, so the model no
 #   longer falls back to the generic page path that rescales the kpool tail.
-# The MLA sparse-attention sources stay stock, so Tessera's GLM53 NoPE
+# The MLA sparse-attention sources stay stock, so the GLM53 NoPE
 # backend, which requires them unchanged, still loads.
 ARG BASE=192.168.1.107/prismaquant/spark-vllm-nccl230@sha256:c2e75e03cfc52c15489b40fe58e65acb7347f6fa3ddf2e81afda86760698147b
 FROM ${BASE}

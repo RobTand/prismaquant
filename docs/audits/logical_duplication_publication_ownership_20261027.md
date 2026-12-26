@@ -68,7 +68,7 @@ A separate commit corrects five encountered claims in four files:
   past tense and identifies CB layout coverage as archived history.
 - The inherited export-lane docstring uses a derived-profile example without
   implying that the retired CB lane is active.
-- The Tessera structure docstring calls v21 then pinned, preserving its
+- The producer structure docstring calls v21 then pinned, preserving its
   historical gate event without presenting it as the current pin.
 - The serving-runtime patch overview distinguishes recorded sets from the
   two unbuilt source candidates and their missing qualification manifests.

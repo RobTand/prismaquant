@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from experiments import glm_full_capture_profile as profile
-from prismaquant.tessera_calibration_forward import capture_activation_statistics
+from prismaquant.calibration_forward import capture_activation_statistics
 
 
 @pytest.fixture(autouse=True)

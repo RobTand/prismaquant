@@ -780,9 +780,9 @@ class ModelProfile(ABC):
         """The name the serving runtime's module tree gives a priced target.
 
         ``config_groups`` targets are checkpoint names. Route telemetry
-        (Tessera's ``TESSERA_ROUTE_TRACE``) records each dispatching layer's
+        records each dispatching layer's
         ``prefix``, which is the name vLLM built the module under. The
-        ``route.trace`` gate (`tessera_route_trace_gate`, PQ #1490) maps each
+        ``route.trace`` gate (PQ #1490) maps each
         priced target through this method before it compares the two.
 
         ``config`` is the artifact's parsed ``config.json``. A profile that
@@ -1205,7 +1205,7 @@ class ModelProfile(ABC):
         """`EXPORT_CONTAINER` lanes this architecture is actually wired for.
 
         Lane eligibility is a per-architecture fact, not an operator
-        preference: the Tessera lane needs the pinned external reader to
+        preference: a plugin lane needs its pinned reader to
         declare the arch's expert layout in its packaged runtime contract, and the deprecated GGUF lane needs
         a llama.cpp-side arch. Where that wiring is missing the run still
         *completes* and the artifact serves uninitialised memory — coherent

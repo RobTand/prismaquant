@@ -6,7 +6,7 @@
   "source_runtime": "34388d2bfeea0e76830645aab92d15132f766bcf",
   "model": "/mnt/shared/models/GLM-5.3-Flash-BF16",
   "source_files": {
-    "path": "/mnt/shared/tessera-measurements/glm-streaming-source-20260907/workspace-prefix-inputs-03/source-files.json",
+    "path": "glm-streaming-source-20260907/workspace-prefix-inputs-03/source-files.json",
     "sha256": "f05c8d55f091e2fa4a2663f8b983f3137e94d0f153648b35c336b8e4ecea082c",
     "files": 21,
     "bytes": 73904396020,
@@ -15,7 +15,7 @@
   "config_sha256": "33e63ec7fe607658be712bd6dd3c16c6549960d8e7f0483d34b939881b55f943",
   "index_sha256": "e6007bd58fb7e07f9fe69544257ee2713f252ef5855bbf685b48c991d524ef0f",
   "calibration_input": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/exact-calibration-input-01/calibration_tokens.safetensors",
+    "path": "glm-canonical-census-20260908/exact-calibration-input-01/calibration_tokens.safetensors",
     "sha256": "9cd1fa129f249abd80d22efaeb8bc7e8b2d3b4252f173a8c6f2b2e496a4f8329",
     "shape": [
       512,

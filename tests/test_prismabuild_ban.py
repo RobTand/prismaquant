@@ -29,7 +29,6 @@ REFUSAL_TOKENS = {
     "experiments/build_kda_kernel_qualification.py": ('"pb_action": key',),
     "tests/test_graph_shipcard_receipt.py": ('arm.pop("pb_action")', 'arm["pb_action"] = recorded_id if mismatch else "different-recorded-id"'),
     "tests/graph_receipt_fixtures.py": ('"pb_action": "fixture-equality-action"', 'graph["pb_action"]'),
-    "tests/test_pq1317_gpu_qualification_package.py": ('["pb_action"]',),
     "tests/test_bazel_inputs.py": ("'PRISMABUILD_'",),
     "tests/test_container_cache_charge_1091.py": ('"PRISMABUILD_"',),
     "tests/test_dispatch_joint_quanta.py": ('"PRISMABUILD_"', "'PRISMABUILD_'"),
@@ -38,7 +37,7 @@ REFUSAL_TOKENS = {
         '"PRISMABUILD_ACTION_PROGRESS_PATH"', '"PRISMABUILD_ACTION_PROGRESS_TOKEN"'),
     "tests/test_native_staged_readers.py": ("'PRISMABUILD_ACTION_KEY'", "'PRISMABUILD_READER_HELPER_ROOT'",
         "'client_sdk'", "'sdk_submodule'"),
-    "tests/test_tessera_campaign_container.py": (
+    "tests/test_pact_campaign_container.py": (
         '"PRISMABUILD_ACTION_PROGRESS_PATH"', '"PRISMABUILD_ACTION_PROGRESS_TOKEN"',
         '"PRISMABUILD_ACTION_PROGRESS"', "'PRISMABUILD_ACTION_KEY'", "'PRISMABUILD_ACTION_NONCE'",
         "'PRISMABUILD_ACTION_SCOPE'", "'PRISMABUILD_READER_HELPER_ROOT'", "'PRISMABUILD_QUEUE_ROOT'",

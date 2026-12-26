@@ -9,7 +9,6 @@ served validation remain independent gates. No measured table ships here.
 """
 from __future__ import annotations
 
-import json
 import math
 import statistics
 from dataclasses import dataclass, replace
@@ -40,7 +39,7 @@ RESOURCE_FIELDS = ("prefill_ms", "decode_ms", "serialized_bytes", "resident_byte
                    "peak_scratch_bytes", "activation_bytes", "kv_bytes")
 RESOURCE_FIELDS_WITH_OFF_STEP = RESOURCE_FIELDS + (OFF_STEP_FIELD,)
 #: A native row's returned output per measured phase, in logical bytes -- the
-#: observation's ``output_bytes`` (``native_operator_panel.consume_native_receipt``).
+#: observation's ``output_bytes`` (``native_moe_panel.consume_moe_receipt``).
 #: Under ``transient_charge_boundary`` v1 the returned output is native-row-owned
 #: and already inside ``peak_scratch_bytes``; this field is the witness the
 #: escape check (design §2.3 item 3) identifies it by, never a charge. Optional
@@ -177,28 +176,8 @@ class RuntimeContext:
                                             for fmt, route in sorted(formats.items())})
         object.__setattr__(self, "operator_routes", MappingProxyType(routes))
         if self.native_cohort is not None:
-            from .native_runtime_cohort import validate_cohort
-            validate_cohort(self.native_cohort)
-            if self.runtime_identity_kind != PROVENANCE_IDENTITY_KIND:
-                raise RuntimePriceError("native cohort requires an explicit provenance relation")
-            contexts=self.native_cohort["operator_contexts"]
-            expected={unit+"@"+fmt for unit,formats in routes.items() for fmt in formats}
-            if set(contexts)!=expected:
-                raise RuntimePriceError("native cohort operator coverage differs from routes")
-            structures={value["structure"] for value in contexts.values()}
-            expected_structure=MIXED_NATIVE_STRUCTURE if len(structures)>1 else next(iter(structures))
-            if self.serving_context.structure!=expected_structure:
-                raise RuntimePriceError("native cohort structure differs from retained operators")
-            for value in contexts.values():
-                for route in value["routes"].values():
-                    if identity_sha256(route)!=identity_sha256(json.loads(routes[value["unit"]][value["format"]])):
-                        raise RuntimePriceError("native cohort route differs from retained operator")
-            common=self.native_cohort["common"]
-            if (common["gpu"]["uuid"]!=self.gpu_identity or common["image"]!=self.serving_context.runtime_image
-                    or common["execution"]!={"mode":self.serving_context.residency,
-                        "execution_mode":self.graph_mode,"tensor_parallel":self.tensor_parallel}):
-                raise RuntimePriceError("native cohort shared runtime differs from context")
-        elif isinstance(self.serving_context, MixedNativeServingContext):
+            raise RuntimePriceError("native cohort contexts are retired")
+        if isinstance(self.serving_context, MixedNativeServingContext):
             raise RuntimePriceError("mixed native context requires retained operator contexts")
 
     def operator_route(self, unit: str, fmt: str) -> str:
@@ -208,8 +187,7 @@ class RuntimeContext:
             raise RuntimePriceError(f"missing expected operator route for {(unit, fmt)}") from exc
 
     def as_dict(self) -> dict:
-        return {"schema": COHORT_CONTEXT_SCHEMA if self.native_cohort is not None else (PROVENANCE_CONTEXT_SCHEMA if self.runtime_identity_kind else CONTEXT_SCHEMA),
-                **({"native_cohort":self.native_cohort} if self.native_cohort is not None else {}),
+        return {"schema": PROVENANCE_CONTEXT_SCHEMA if self.runtime_identity_kind else CONTEXT_SCHEMA,
                 **({"runtime_identity_kind": self.runtime_identity_kind} if self.runtime_identity_kind else {}),
                 "serving_context": self.serving_context.as_dict(),
                 **{name: getattr(self, name) for name in (
@@ -225,19 +203,19 @@ def parse_runtime_context(payload: Mapping) -> RuntimeContext:
               "calibration_sha256", "prompt_tokens", "batch_size", "tensor_parallel", "graph_mode", "operator_routes")
     if not isinstance(payload, Mapping):
         raise RuntimePriceError("runtime context: expected an object")
-    if payload.get("schema") in (PROVENANCE_CONTEXT_SCHEMA, COHORT_CONTEXT_SCHEMA):
+    if payload.get("schema") == COHORT_CONTEXT_SCHEMA or "native_cohort" in payload:
+        raise RuntimePriceError("native cohort contexts are retired")
+    if payload.get("schema") == PROVENANCE_CONTEXT_SCHEMA:
         fields += ("runtime_identity_kind",)
         if payload.get("runtime_identity_kind") != PROVENANCE_IDENTITY_KIND:
             raise RuntimePriceError("v2 runtime context requires an explicit provenance relation identity")
-    if payload.get("schema")==COHORT_CONTEXT_SCHEMA:
-        fields += ("native_cohort",)
     if CONTEXT_BOUNDARY_FIELD in payload:
         # Optional on the wire, never defaulted: a context that omits it names
         # no boundary, and a null value is refused rather than read as none.
         fields += (CONTEXT_BOUNDARY_FIELD,)
         _string(payload[CONTEXT_BOUNDARY_FIELD], "runtime context " + CONTEXT_BOUNDARY_FIELD)
     _object(payload, fields, "runtime context")
-    if payload["schema"] not in (CONTEXT_SCHEMA, PROVENANCE_CONTEXT_SCHEMA, COHORT_CONTEXT_SCHEMA):
+    if payload["schema"] not in (CONTEXT_SCHEMA, PROVENANCE_CONTEXT_SCHEMA):
         raise RuntimePriceError(f"runtime context schema must be {CONTEXT_SCHEMA}")
     serving = _object(payload["serving_context"], ("platform", "structure", "residency", "runtime_image", "execution_mode"), "serving_context")
     try:
@@ -652,11 +630,7 @@ def admitted_fixed_resources(table: MeasuredRuntimeTable) -> RuntimeResources:
     here, so a fixed-resource refusal is spent where the fixed resources are
     used rather than where the priced rows are.
 
-    A v1 table carries no `runtime_provenance` and calls no gate, so it is
-    refused here rather than lent an unattested charge (PQ #560 defect 3: the
-    v1 schema stays parseable so history remains readable, but it prices
-    nothing and budgets nothing; re-emit through
-    `native_receipt_table.emit_native_receipt_table` as v2).
+    A v1 table has no producer provenance. Only v2 tables can supply a charge.
     """
     if table.runtime_provenance is None:
         raise RuntimePriceError(

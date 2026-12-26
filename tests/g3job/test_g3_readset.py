@@ -27,8 +27,9 @@ def fixture(tmp_path=None):
         (tmp_path / 'model.safetensors.index.json').write_text(json.dumps({'weight_map': dict.fromkeys(tensors, 'model.safetensors')}))
     row = {'qname': q, 'kind': 'routed', 'role': 'gate_proj', 'expert': 0,
            'source_sha256': L.tensor_sha256(tensors[q + '.weight']),
-           'a8_rendered_shape': [2, 4],
-           'a8_rendered_sha256': 'a' * 64, 'a8_wire': {'shard': 'candidate', 'offset': 3, 'length': 4}}
+           'a8_format': 'EXL3', 'a8_rendered_shape': [2, 4],
+           'a8_rendered_sha256': 'a' * 64, 'a8_wire': {'root': 'exl3', 'ranges': [['candidate', 3, 4]],
+               'member_bytes': 4, 'wire_sha256': G.sha_bytes(b'DEFG')}}
     return q, tensors, row
 
 
@@ -47,9 +48,9 @@ def test_wire_range_refuses_a_short_file_without_changes(tmp_path):
 def test_manifest_pick_reaches_the_source_read_plan(tmp_path):
     from g3_readset import SourceReads
     q, _, row = fixture(tmp_path)
-    row.update(pick={"local": "wire"}, formats={"wire": {
+    row.update(pick={"local": "EXL3"}, formats={"EXL3": {
         "rendered_sha256": row["a8_rendered_sha256"], "rendered_shape": [2, 4],
-        "wire": row["a8_wire"], "contract": "bf16_unquantized",
+        "wire": row["a8_wire"], "contract": "exl3_weight_only",
     }})
     with patch.dict(G.ARMS):
         G.register_picks({"picks": ["local"], "rows": [row]})
@@ -74,7 +75,7 @@ def test_omission_uses_requested_arm_plan_and_preserves_unassigned_source(tmp_pa
 def test_source_gate_does_not_hash_overwritten_rows():
     q, tensors, row = fixture()
     plan, _ = G.plan_arms(['a8_w'], {0: [row]})
-    inst = G.MultiInstaller(None, ['a8_w'], {0: [row]}, plan, {'a8': '/'}, None, 1)
+    inst = G.MultiInstaller(None, ['a8_w'], {0: [row]}, plan, {'exl3': '/'}, 1)
     got = inst.source_gate(0, [torch.full_like(tensors[q + '.weight'], 123)])
     assert got['source_hashes'] == 0
     assert inst.counts['a8_w']['source_verified'] == 0
@@ -115,7 +116,7 @@ def test_manifest_omits_unused_source_and_tracks_repeated_teacher_reads(tmp_path
     (teacher / 'w.npy').write_bytes(b'array')
     specs = [(teacher, {'windows': [{'window_id': 'w', 'path': 'w.npy', 'bytes': 5, 'sha256': hashlib.sha256(b'array').hexdigest()}]})]
     reads = SourceReads(tmp_path, ['a8_w', 'a8_wa'], {0: [row]})
-    manifest = build_manifest(reads, ['a8_w', 'a8_wa'], {0: [row]}, {'a8': str(tmp_path)}, specs, ['w'], mount_prefix=str(tmp_path))
+    manifest = build_manifest(reads, ['a8_w', 'a8_wa'], {0: [row]}, {'exl3': str(tmp_path)}, specs, ['w'], mount_prefix=str(tmp_path))
     layers = manifest['read_plan']['phases']
     assert [p['name'] for p in layers] == ['setup', 'layer-00', 'teachers']
     source = reads.entries['model.safetensors'][q + '.weight']
@@ -309,7 +310,7 @@ def test_d32_does_not_suspend_two_data_digest_comparability(tmp_path, monkeypatc
 def test_authenticated_reads_use_the_declared_shard_and_borrow_its_descriptor(
         tmp_path, monkeypatch, planned_header):
     import g3_source_reads
-    from prismaquant.tessera_calibration_cache import CaptureSourceAuthentication
+    from prismaquant.calibration_capture_cache import CaptureSourceAuthentication
 
     q, tensors, row = fixture(tmp_path)
     shard = tmp_path / "model.safetensors"
@@ -356,7 +357,7 @@ def test_authenticated_g3_reader_checks_known_header_and_ignores_stale_entries(t
     import threading
     from types import SimpleNamespace
     import g3_source_reads
-    from prismaquant.tessera_calibration_cache import CaptureSourceAuthentication
+    from prismaquant.calibration_capture_cache import CaptureSourceAuthentication
 
     model = tmp_path / "model"
     model.mkdir()
@@ -405,7 +406,7 @@ def test_authenticated_g3_reader_checks_known_header_and_ignores_stale_entries(t
 def test_strict_completion_checks_config_bytes(tmp_path, monkeypatch, recording, staged):
     from staged_native_fixtures import bind, publish_inputs
     from prismaquant import staged_tier_policy
-    from prismaquant.tessera_calibration_cache import CaptureSourceAuthentication
+    from prismaquant.calibration_capture_cache import CaptureSourceAuthentication
 
     model = tmp_path / "model"
     model.mkdir()
@@ -438,7 +439,7 @@ def test_strict_completion_checks_config_bytes(tmp_path, monkeypatch, recording,
 def test_second_staged_lease_checks_header_without_reading_payload(tmp_path, monkeypatch, recording):
     from staged_native_fixtures import bind, publish_inputs
     from prismaquant import layer_streaming
-    from prismaquant.tessera_calibration_cache import CaptureSourceAuthentication
+    from prismaquant.calibration_capture_cache import CaptureSourceAuthentication
 
     model = tmp_path / "model"
     model.mkdir()
@@ -469,7 +470,7 @@ def test_second_staged_lease_checks_header_without_reading_payload(tmp_path, mon
 def test_stale_staged_shard_size_is_refused_on_read_and_completion(tmp_path, monkeypatch, first_read):
     from staged_native_fixtures import bind, publish_inputs
     from prismaquant import layer_streaming, staged_tier_policy
-    from prismaquant.tessera_calibration_cache import CaptureSourceAuthentication
+    from prismaquant.calibration_capture_cache import CaptureSourceAuthentication
 
     model = tmp_path / "model"
     model.mkdir()
@@ -498,7 +499,7 @@ def test_multiple_staged_tensor_reads_on_one_lease_succeed(tmp_path, monkeypatch
     import hashlib
     from staged_native_fixtures import bind, publish_inputs
     from prismaquant import layer_streaming
-    from prismaquant.tessera_calibration_cache import CaptureSourceAuthentication
+    from prismaquant.calibration_capture_cache import CaptureSourceAuthentication
 
     model = tmp_path / "model"
     model.mkdir()

@@ -542,14 +542,6 @@ def _position_kl(t_ids_row, t_lps_row, s_ids_row, s_lps_row) -> tuple[float, flo
     return kl, top1
 
 
-# _assert_teacher_matches_candidate_source() bound the streamed BF16
-# teacher's source identity to the candidate's quant_config provenance.
-# Its whole body was gated on --dsv4-gridbook-contract, retired 2026-09-02
-# with its lane -- archive/gridbook_lane_2026-09-02/. Nothing else set it, so
-# the
-# check never ran on another lane.
-
-
 def _teacher_calibration_fields(payload: dict, teacher_evidence) -> dict:
     extra: dict = {}
     cal_sha = None
@@ -819,9 +811,6 @@ def main() -> int:
         "numbers are then the DRAFT model's, not the artifact's; the shipcard "
         "refuses such a record (see tools/spec_decode_guard.py).")
     parser.add_argument("--max-num-batched-tokens", type=int, default=None)
-    # --dsv4-gridbook-contract forced the one-Spark DSv4 gold-measurement
-    # runtime contract; retired 2026-09-02 with its lane, see
-    # archive/gridbook_lane_2026-09-02/.
     parser.add_argument(
         "--serve-image",
         default=None,

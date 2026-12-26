@@ -10,8 +10,12 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("transformers")
 
 from prismaquant import glm_mtp_capture
-from prismaquant import tessera_calibration_cache as cc
-from prismaquant import tessera_campaign as tc
+from prismaquant import calibration_capture_cache as cc
+from prismaquant.calibration_census import calibration_census
+from prismaquant.calibration_census import (
+    GLM_ATTENTION_ALLOW_PINNED, _derived_census_base, capture_roster,
+    census_token_counts, pinned_roster_block, require_census_draw,
+)
 from prismaquant.digests import indent2_json_file_bytes
 from prismaquant.model_profiles.glm5_next import Glm5NextProfile
 from prismaquant.perturbed_x_cache import activation_cache_filename
@@ -58,8 +62,8 @@ def test_scoped_roster_lists_every_kda_mla_and_kv_b_unit():
     units = _attention_units()
     indexer = [_prefix(layer) + leaf for layer in MLA_LAYERS for leaf in INDEXER_LEAVES]
     body = ["model.language_model.layers.0.mlp.down_proj"]
-    roster = tc.campaign_roster(body + sorted(units) + indexer, Glm5NextProfile(),
-                                allow_pinned=tc.GLM_ATTENTION_ALLOW_PINNED,
+    roster = capture_roster(body + sorted(units) + indexer, Glm5NextProfile(),
+                                allow_pinned=GLM_ATTENTION_ALLOW_PINNED,
                                 pinned_roster_only=True)
     assert set(roster.dense) == set(units)
     assert set(roster.lifted) == set(units)
@@ -105,20 +109,20 @@ def test_derived_census_names_base_draw_and_full_attention_scope(tmp_path, calib
     units = _attention_units()
     base, ref = _write_base(tmp_path, tmp_path / "source", calibration_input)
     census, counts = _attention_census(base, ref, units)
-    tc.require_census_draw(census, base, where="same attention draw")
+    require_census_draw(census, base, where="same attention draw")
     if calibration_input is None:
         assert "calibration_input" not in census
     else:
         assert census["calibration_input"] == calibration_input
         other_draw = dict(base, calibration_input=dict(calibration_input, artifact_sha256="b" * 64))
         with pytest.raises(RuntimeError, match="calibration input receipt differs"):
-            tc.require_census_draw(census, other_draw, where="different attention draw")
+            require_census_draw(census, other_draw, where="different attention draw")
     assert census["attention_extension"]["base_census"] == ref
     assert census["attention_extension"]["base_census"]["sha256"] == ref["sha256"]
     assert set(census["counts"]) == set(units)
     assert (census["nsamples"], census["seqlen"]) == (512, 512)
-    assert tc.census_token_counts(census, {}) == (262144, 13)
-    assert tc.census_token_counts(census, counts) == (262144, 13)
+    assert census_token_counts(census, {}) == (262144, 13)
+    assert census_token_counts(census, counts) == (262144, 13)
     with pytest.raises(RuntimeError, match="exactly its units"):
         glm_mtp_capture.attention_census(
             base_census=base, base_census_ref=ref, units=units,
@@ -131,7 +135,7 @@ def test_body_census_without_flags_stays_byte_identical():
     """A census built without the scoped flags carries no new key, so the body
     output stays byte identical."""
     args = argparse.Namespace(model="m", nsamples=4, seqlen=8, seed=0, layer_stride=1)
-    payload = tc.calibration_census(
+    payload = calibration_census(
         {"a": 16}, {"a": 1.0}, args=args, groups={"u:a": ["a"]},
         dense_targets=["a"], expert_targets=[], shapes={"a": (8, 4)},
         identity={"text_sha256": "t", "fit_ids_sha256": "f"})
@@ -141,11 +145,11 @@ def test_body_census_without_flags_stays_byte_identical():
                             "layer_stride", "text_sha256", "fit_ids_sha256",
                             "counts", "max_abs", "unit_shapes", "anchor_groups",
                             "dense_targets", "expert_targets", "expert_projection"}
-    assert tc._derived_census_base(payload) is None
+    assert _derived_census_base(payload) is None
     # Freeze the pre-attention body values as well as its keys. No historical
     # checkout is required, and a changed scalar or serialization cannot pass.
     expected = {
-        "schema": "prismaquant.tessera_campaign_census.v1",
+        "schema": "prismaquant.calibration_census.v1",
         "model": "m", "nsamples": 4, "seqlen": 8, "seed": 0, "layer_stride": 1,
         "text_sha256": "t", "fit_ids_sha256": "f",
         "counts": {"a": 16}, "max_abs": {"a": 1.0}, "unit_shapes": {"a": [8, 4]},
@@ -189,10 +193,10 @@ def test_attention_capture_holds_one_h_row_per_unit(tmp_path):
         counts=body_counts, maxima=body_max)
     ref = {"path": str(body_path),
            "sha256": hashlib.sha256(body_path.read_bytes()).hexdigest()}
-    roster = tc.campaign_roster(
-        sorted(units), Glm5NextProfile(), allow_pinned=tc.GLM_ATTENTION_ALLOW_PINNED,
+    roster = capture_roster(
+        sorted(units), Glm5NextProfile(), allow_pinned=GLM_ATTENTION_ALLOW_PINNED,
         pinned_roster_only=True)
-    lift = argparse.Namespace(allow_pinned=tc.GLM_ATTENTION_ALLOW_PINNED,
+    lift = argparse.Namespace(allow_pinned=GLM_ATTENTION_ALLOW_PINNED,
                               pinned_roster_only=True)
     census = glm_mtp_capture.attention_census(
         base_census=body_census, base_census_ref=ref, units=units,
@@ -201,7 +205,7 @@ def test_attention_capture_holds_one_h_row_per_unit(tmp_path):
         groups={f"u:{name}": [name] for name in units},
         model_load_contract=contract, attention_implementation="eager",
         capture_runtime=_runtime(), expert_projection=None,
-        pinned_roster=tc.pinned_roster_block(lift, roster))
+        pinned_roster=pinned_roster_block(lift, roster))
     rows, hessians, maxima = {}, {}, {}
     for name, shape in units.items():
         value = torch.randn(16, shape[1], dtype=torch.float32)

@@ -1,6 +1,6 @@
 # GLM-5.3-Flash MTP drafter quantization-target mapping on the GLM serving image (GB10 / sm121).
 #
-# FROM the registry digest of the image the routed Tessera cells already name:
+# FROM the registry digest of the image the routed runtime cells already name:
 #   192.168.1.107/prismaquant/spark-vllm-nccl230@sha256:a5424378...
 #   (= localhost/prismaquant/spark-vllm-nccl230@sha256:a5424378..., which is
 #    eugr/spark-vllm@sha256:0afec8d4... with libnccl 2.31.2 replaced by 2.30.7;
@@ -8,7 +8,7 @@
 #
 # One Python source edit -- no compile, no new wheels, no vendored runtime. The
 # MLA sparse-attention sources stay stock, so a runtime that requires them
-# unchanged (Tessera's GLM53 NoPE backend) still loads.
+# unchanged (the GLM53 NoPE backend) still loads.
 ARG BASE=192.168.1.107/prismaquant/spark-vllm-nccl230@sha256:a5424378322071f4c33e63d1372a2bb028e46b03f0da0e5edb0cdd7418e2cebb
 FROM ${BASE}
 

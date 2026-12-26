@@ -24,18 +24,6 @@ HIDDEN = 512
 INTERMEDIATE = 1024
 # 272 % 16 == 0 (legal for NVFP4's group-16) but 272 % 32 != 0 (illegal for
 # MXFP8's 32-value MX block): the one shape that separates the two endpoints.
-#
-# Re-keyed 2026-09-02. This was `GROUP_ILLEGAL_IN`, and the separating rule was
-# FP8_CB_K36's group-256 gate, declared by the retired Gridbook lane's serving
-# profile (archive/gridbook_lane_2026-09-02/). That was the only spec in the
-# repo that declared a CB shape rule, so the tests below would have gone green
-# for the wrong reason -- every CB rung is now `profile_mismatch`, which makes
-# a "this member is illegal" assertion pass without exercising anything. This
-# file is synthetic and its subject is the *mechanism* (unit atomicity,
-# fallback, legality round-trip), not the rung, so it is re-keyed onto a live
-# profile and a live shape rule of the same shape: MXFP8_E4M3 under
-# `research`, whose 32-value MX block gate separates 272 from 512 exactly as
-# the group-256 gate did.
 GROUP_ILLEGAL_IN = 272
 
 
@@ -230,7 +218,7 @@ def test_retired_codebook_rung_cannot_enter_a_uniform_assignment(
         graph, profile):
     # The retired codebook lane, archived 2026-09-25, #1304: the name no
     # longer resolves, and both gates refuse it by the archive's name.
-    with pytest.raises(fr.RetiredFormatError, match="gridbook_lane"):
+    with pytest.raises(fr.RetiredFormatError, match="retired_codebook_lane_2026-09-02"):
         build_uniform_assignment(
             graph,
             "FP8_CB_K29",
@@ -239,7 +227,7 @@ def test_retired_codebook_rung_cannot_enter_a_uniform_assignment(
             source_kinds=_bf16_sources(graph),
         )
 
-    with pytest.raises(AssertionError, match="gridbook_lane"):
+    with pytest.raises(AssertionError, match="retired_codebook_lane_2026-09-02"):
         assert_assignment_legal(
             {"model.layers.0.mlp.down_proj": "FP8_CB_K29"},
             graph,

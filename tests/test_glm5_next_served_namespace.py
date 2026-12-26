@@ -9,7 +9,6 @@ model's bare ``model.layers.N.…`` namespace, everything else to the body's
 from __future__ import annotations
 
 import json
-import pathlib
 import sys
 
 import pytest
@@ -18,9 +17,24 @@ from prismaquant.model_profiles.default import DefaultProfile
 from prismaquant.model_profiles.glm5_next import Glm5NextProfile
 from prismaquant.model_profiles.registry import detect_profile, profile_from_config
 
-ROOT = pathlib.Path(__file__).resolve().parents[1]
-BAL_CONFIG = ROOT / "tests" / "fixtures" / "tessera_route_trace_1490" / "config.json"
-M44E1_CONFIG = ROOT / "tests" / "fixtures" / "tessera_route_trace_m44e1" / "config.json"
+BAL_CONFIG = {
+    "architectures": ["Glm5NextForConditionalGeneration"],
+    "model_type": "glm5_next",
+    "text_config": {
+        "model_type": "glm5_next_text",
+        "num_hidden_layers": 45,
+        "num_nextn_predict_layers": 1,
+    },
+}
+M44E1_CONFIG = {
+    "architectures": ["Glm5NextForConditionalGeneration"],
+    "model_type": "glm5_next",
+    "text_config": {
+        "model_type": "glm5_next_text",
+        "num_hidden_layers": 4,
+        "num_nextn_predict_layers": 0,
+    },
+}
 
 
 def _text(first, count):
@@ -29,7 +43,7 @@ def _text(first, count):
 
 @pytest.fixture(scope="module")
 def bal_config_text():
-    return BAL_CONFIG.read_text()
+    return json.dumps(BAL_CONFIG)
 
 
 def test_the_bal_config_puts_the_draft_at_layer_45(bal_config_text):
@@ -49,7 +63,7 @@ def test_the_bal_config_puts_the_draft_at_layer_45(bal_config_text):
 
 def test_no_nextn_layers_is_no_draft_range():
     """The m44e1 4-layer artifact states ``num_nextn_predict_layers: 0``."""
-    config = json.loads(M44E1_CONFIG.read_text())
+    config = json.loads(json.dumps(M44E1_CONFIG))
     profile = Glm5NextProfile()
     assert profile.mtp_draft_layer_range(config) == range(4, 4)
     for layer in (0, 3, 4):

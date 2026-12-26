@@ -13,7 +13,7 @@ checkpoint files, 31.242 GiB of Hessians and 7.749 GiB of scoring rows. The old
 finalization tensor floor was 93.756 GiB, excluding runtime, allocator and
 workspace overhead. This is source-derived sizing, not a measured process peak.
 The sizing artifact is
-`/mnt/shared/tessera-measurements/first-model-20260907/capture-reuse/baseline-sizing.json`.
+`first-model-20260907/capture-reuse/baseline-sizing.json`.
 
 The live-reference regression failed on the original collector in PrismaBuild
 `69ef257b14aa398dffeaf804e19dd3d769290cab566eabf9aca0a325918ff48c`:

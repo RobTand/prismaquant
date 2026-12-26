@@ -251,7 +251,7 @@ def test_patch_scripts_are_the_recorded_bytes():
         ("patch_glm5_drafter_kv_group.py",
          "b54ee689afce7d31e14d6c72ab028b518abbe9819a11b7e4eaea1966104a31f3"),
         ("selfcheck_glm53_dflash2_drafter.py",
-         "e7f562928a61f621f6eb1ad18bf1c85d0fd06ecc905d449cd471441b03ef0e9b"),
+         "b303390eceb3bf0653fccb9aca14b8e27a3b0aff08c4d9825c44d4b7887d28de"),
     ):
         body = (PATCH_DIR / name).read_bytes()
         assert hashlib.sha256(body).hexdigest() == digest, name

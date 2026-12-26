@@ -4,7 +4,7 @@ R13 (`docs/audits/architecture_re-vet_2026-07-30.md`). The build lane and the
 serve lane are separated by a physical boundary: `vllm` is not importable in the
 build venv, so `run-pipeline.sh` cannot run a ship gate and never should. What it
 *can* do is **open a record with required, empty slots** that only the serve lane
-can close. `python -m prismaquant.shipcard_cli verify` then exits non-zero until every slot holds a
+can close. `python -m prismaquant.shipcard_cli verify` then exits non-zero until every required slot holds a
 record whose `model_sha` matches the artifact on disk — which turns "we never ran
 the gate" from a silent omission into an explicit refusal.
 
@@ -21,46 +21,17 @@ Base slots (required for every artifact):
 | Slot | Filled by |
 |---|---|
 | `native_export.eager` | `validate_native_export.py --shipcard` (eager arm) |
-| `native_export.graph` | `validate_native_export.py --shipcard --no-enforce-eager` |
 | `ship_gate` | `python -m tools.serve_fingerprint validate ... --shipcard` |
 | `gold.kl` | `python -m prismaquant.shipcard_cli fill --slot gold.kl --record <full_kl json>` |
 | `gold.ppl` | `python -m prismaquant.shipcard_cli fill --slot gold.ppl --record <ppl json>` |
 
-One lane-scoped slot, required only where it is definable — a **rate-axis**
-artifact (today: the Tessera container), whose allocation is a claim that
-choosing a rung per Linear beats spending the same bytes everywhere:
+Verification also requires `native_export.graph` when a lane declares it or a
+card supplies a record. Replay requires the lane's graph equality verifier.
 
-| Slot | Filled by |
-|---|---|
-| `uniform_control` | `python -m prismaquant.shipcard_cli fill-control` |
-
-And three lane-declared evidence slots, each required of cards stamped with
-the lane that declares it. `route.census` is principle 12's second leg, the
-priced-vs-served route comparison (#136, Tessera #126): the exact
-price/artifact/runtime-bound census, or historical unscoped rows with their
-known substitute set. `route.trace` and `route.sweep` are principle 14's
-serve-side leg on their own lanes (#575, #631) — the same question asked of
-two runtimes that answer it differently, which is why they are two slots:
-
-| Slot | Lane | Filled by |
-|---|---|---|
-| `route.census` | tessera | `python -m prismaquant.shipcard_cli fill-route-census`, replayed from the carried records by `verify` |
-| `route.trace` | tessera | `python -m prismaquant.shipcard_cli fill-route-trace`, from the plugin's own `TESSERA_ROUTE_TRACE` counters |
-| `route.sweep` | compressed-tensors | `python -m prismaquant.shipcard_cli fill-route-sweep`, from `validate_native_export --route-sweep-out` reading the live engine through vLLM's own `LLM.apply_model` |
-
-That claim was measured false on 2026-09-02 (2.00x worse served KL than the
-byte-matched uniform arm at 4.0 bpp) while every other check passed, so it is
-a refusal here rather than a note. `shipcard_cli override-control` is the
-deliberate, basename-confirmed, stamped escape hatch.
-
-Until 2026-09-02 the retired Gridbook codebook lane opened three further
-slots of its own (``perf.matched_budget_parity``, ``rtx4090.fp8_cb`` and the
-DSv4 Gridbook gold contract).  They went into
-``archive/gridbook_lane_2026-09-02/`` with the lane: a slot no live lane can
-open is a gate that only teaches operators to reach for
-``--force-unverified``.  A previously shipped Gridbook artifact therefore no
-longer re-verifies here; its card and the verifiers that read it are in the
-archive.
+Rate-axis artifacts require a byte-matched uniform control. Use
+`python -m prismaquant.shipcard_cli fill-control` to record both measurements.
+The compressed-tensors lane requires `route.sweep`. Use
+`python -m prismaquant.shipcard_cli fill-route-sweep` with each rank's live engine observation.
 
 The two `gold.*` slots additionally require `spec_decode_detected: false` on the
 record that produced the number — vLLM routes echo+logprobs through the draft
@@ -97,7 +68,7 @@ from .shipcard_slots import (
     GOLD_SLOTS,
     OPTIONAL_SLOTS,
     REQUIRED_SLOTS,
-    TESSERA_SERVING_MANIFEST_FILENAME,
+    SERVING_MANIFEST_FILENAME,
     UNIFORM_CONTROL_OVERRIDE_SCHEMA,
     UNIFORM_CONTROL_SLOT,
     compute_kl_ratio,
@@ -114,41 +85,6 @@ from .shipcard_slots import (
 )
 
 SCHEMA = "prismaquant.shipcard/1"
-
-#: Claims that can be attached to an already exported artifact.  Missing/null
-#: claims remain non-blocking for target-only artifacts, but every non-null
-#: recognized claim is verified automatically.  The only member until
-#: 2026-09-02 was ``mtp.dspark``, written by the retired Gridbook lane's DSpark
-#: sidecar validator; it went into the archive with that lane.
-#:
-#: ``uniform_control`` is optional only in the sense that a format-menu
-#: artifact has no rate axis for it to be about; on a rate-axis artifact
-#: :func:`required_slots` makes it mandatory and its absence is UNFILLED.
-
-#: Slots a LANE opens beyond the base set, because its own declaration names a
-#: gate the base set has nowhere to put.  Precedent: the retired Gridbook
-#: codebook lane opened three of these off the artifact's own config.
-#:
-#: ``route.census`` is principle 12's second leg -- the per-module route
-#: histogram the serve actually emitted, against the histogram the artifact was
-#: PRICED on.  The Tessera lane declared that gate from the day the lane
-#: existed and gave it ``shipcard_slot: null``, so the check was named and
-#: recorded nowhere; a gate nothing can record is a gate nothing can refuse on
-#: (RobTand/prismaquant#119).
-#:
-#: There is deliberately NO enumerated roster of these here
-#: (RobTand/prismaquant#162).  The vocabulary is derived -- every
-#: ``shipcard_slot`` any ``lane_specs/<lane>.json`` declares, union the base
-#: set (:func:`all_slots`, served to attribute readers as ``ALL_SLOTS``).
-#: WHICH lanes open which slot is read from that lane's own ``gates[]``
-#: (:func:`lane_gate_slots`); WHETHER a derived slot is admittable is read
-#: from :func:`lane_slot_verifiers` -- the verifier :func:`verify` replays for
-#: it, registered by the lane's plugin (``route.census``'s is the #136
-#: priced-vs-served replay, in ``tessera_shipcard``) or, for a data-only lane,
-#: in ``shipcard_slots.ship_slot_registry``. A lane that declares a slot with no
-#: verifier is REFUSED at parse time -- a slot with no verifier is a slot any
-#: record closes -- so adding a fourth lane with a novel gate is one spec
-#: file plus one verifier entry, and there is no second list to forget.
 
 
 def _base_slots() -> tuple[str, ...]:
@@ -225,15 +161,7 @@ SHIPCARD_RESERVED_BYTES = 256 * 1024
 WEIGHT_CONTENT_MANIFEST_SCHEMA = "prismaquant.weight_content_manifest/1"
 WEIGHT_CONTENT_MANIFEST_FILENAME = "weight_content_manifest.json"
 WEIGHT_STAT_ATTESTATION_SCHEMA = "prismaquant.weight_stat_attestation/1"
-# Orphaned 2026-09-02, kept deliberately. `SAFETENSORS_CONTENT_RECEIPT_SCHEMA`,
-# `validate_safetensors_content_receipt` and
-# `safetensors_content_receipt_manifest` have no live caller since the strict
-# RTX4090 FP8-CB publication gate -- their only consumer -- retired with the
-# Gridbook lane (archive/gridbook_lane_2026-09-02/). They are a lane-neutral
-# mechanism (span-hash a safetensors file's *content*, not just its header) and
-# the schema string is stamped into receipts that exist on disk, so deleting
-# them would strand those receipts unreadable rather than merely unused.
-# Recorded as debt D34.
+# Existing receipts bind the content of each safetensors span.
 SAFETENSORS_CONTENT_RECEIPT_SCHEMA = (
     "prismaquant.safetensors_content_receipt/1"
 )
@@ -917,7 +845,7 @@ def open_checkpoint_snapshot(
         config_stat = cfg_entry[1] if cfg_entry is not None else None
 
         manifest_frozen = (
-            frozen_files.get(TESSERA_SERVING_MANIFEST_FILENAME)
+            frozen_files.get(SERVING_MANIFEST_FILENAME)
             if frozen_files is not None
             else None
         )
@@ -975,12 +903,12 @@ def open_checkpoint_snapshot(
             else:
                 absent_set.add("config.json")
             if manifest_entry is not None:
-                prehashed[TESSERA_SERVING_MANIFEST_FILENAME] = (
+                prehashed[SERVING_MANIFEST_FILENAME] = (
                     manifest_entry["manifest_bytes"],
                     manifest_entry["manifest_sha256"],
                 )
             else:
-                absent_set.add(TESSERA_SERVING_MANIFEST_FILENAME)
+                absent_set.add(SERVING_MANIFEST_FILENAME)
             scopes = (
                 ((False, False), (True, False), (False, True))
                 if compute_legacy_scopes
@@ -1069,7 +997,7 @@ def open_checkpoint_snapshot(
             )
             drift.extend(
                 _check_single_file_unchanged(
-                    TESSERA_SERVING_MANIFEST_FILENAME,
+                    SERVING_MANIFEST_FILENAME,
                     manifest_entry is not None,
                     manifest_stat,
                 )
@@ -2287,10 +2215,9 @@ def lane_gate_slots(lane: str | None) -> tuple[str, ...]:
     Read from ``lane_specs/<lane>.json``, so a lane that declares a gate opens
     that gate's slot without an edit here. An absent lane resolves to ``()``;
     an unknown declaration refuses. :func:`required_slots` derives the lane
-    from the artifact, build block and card, then UNIONS its obligations with
-    :data:`REQUIRED_SLOTS` and never replaces it, so no lane can subtract a
-    base requirement by under-declaring (the GGUF lane declares no
-    ``native_export.graph`` gate and is still required to close that slot).
+    from the artifact, build block and card. Lane gates can add requirements
+    to :data:`REQUIRED_SLOTS`, including ``native_export.graph``. They cannot
+    remove a base requirement.
 
     A declared slot with no verifier in :func:`lane_slot_verifiers` RAISES.
     Filtering it away would mean the lane declared a gate, the card never
@@ -2320,8 +2247,7 @@ def lane_gate_slots(lane: str | None) -> tuple[str, ...]:
     # never opened it, and `verify` passed an artifact that closed nothing --
     # silently, which is the exact shape #119 reported one link earlier.
     # Raising says which lane and which slot, so the fix is registering the
-    # verifier beside the slot. Base slots need no entry: their replay is the
-    # generic checks (plus the gold/uniform branches in `verify`).
+    # verifier beside the slot. The core registry owns the base slots.
     base = set(REQUIRED_SLOTS) | set(OPTIONAL_SLOTS)
     verifiers = lane_slot_verifiers()
     unknown = [
@@ -2460,24 +2386,6 @@ def _assemble_shipcard(
     }
     if resolved_lane:
         card["lane"] = resolved_lane
-    quant_path = root / "quant_config.json"
-    if quant_path.is_file():
-        try:
-            quant_config = json.loads(quant_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            quant_config = None
-        provenance = quant_config.get("provenance") if isinstance(
-            quant_config, Mapping
-        ) else None
-        # Principle 9 requires the artifact's route disposition -- a declared
-        # non-native target or an explicit override -- to be stamped on the
-        # card, and principle 12 requires the route census to travel with the
-        # bpp claim rather than only inside quant_config.  The exporters that
-        # stamped ``provenance.cb_route_status`` were the retired Gridbook
-        # lane's, and both the field and its two summarisers went into
-        # ``archive/gridbook_lane_2026-09-02/`` with them.  The live stamp is
-        # ``build.route_histogram`` (``route_histogram_claim``, #1377), which
-        # the exporter writes into the build block beside ``achieved_bpp``.
     if attested_weight_stats is not None:
         if read_weight_content_manifest(root) is None:
             raise ValueError("a stat attestation requires an exact weight content manifest")
@@ -2626,10 +2534,7 @@ def load_shipcard(path: str | os.PathLike) -> dict[str, Any]:
     return card
 
 
-#: A route-evidence fill's exit status when no usable observation exists
-#: (`fill-route-sweep`, and the lane commands that fill `route.trace`).
-#: Distinct from a refusal (1) and a usage error (2), so a wrapper cannot read
-#: "not verified" as either a pass or a disagreement.
+#: The route sweep has no usable observation.
 EXIT_NOT_VERIFIED = 3
 
 
@@ -2661,7 +2566,7 @@ def fill_rank_slot(args, slot, lane, paths, make, not_verified, refused) -> int:
             return EXIT_NOT_VERIFIED
     try:
         with open_checkpoint_snapshot(
-            model_dir, card=card, verify_weight_content=slot in ("route.sweep", "route.trace"),
+            model_dir, card=card, verify_weight_content=True,
         ) as snapshot:
             record = make(rows, card=card, checkpoint_snapshot=snapshot)
             drift = snapshot["check_unchanged"]()
@@ -2976,7 +2881,7 @@ def verify_gold_producer_record(
         else None
     )
     if rec_manifest_sha is not None and rec_manifest_sha != snap_manifest_sha:
-        problems.append("gold producer record tessera_serving_manifest_sha256 differs")
+        problems.append("gold producer record serving_manifest_sha256 differs")
     measured = record.get("measured_model")
     if not isinstance(measured, str) or not measured.strip():
         problems.append("gold producer record measured_model differs from the control path")
@@ -3064,13 +2969,7 @@ def uniform_control_summary(
 ) -> dict[str, Any]:
     """The control verdict as data, to print beside a published bpp claim.
 
-    Principle 12: every published size or quality claim carries the honesty
-    that qualifies it.  A bpp on a rate-axis artifact is a claim that those
-    bytes were spent well, so the verdict of the arm that tests it travels
-    with the number.  ``applicable: False`` is a stated scope, not silence:
-    a format-menu artifact has no rung axis, `tessera.control.uniform_control`
-    refuses to build a control for it, and requiring one would be a gate no
-    correct artifact can pass.
+    A rate-axis artifact must show how its measured KL compares with a byte-matched uniform control.
     """
     record = (card.get("slots") or {}).get(UNIFORM_CONTROL_SLOT)
     rate_axis = _is_rate_axis_artifact(card, model_dir=model_dir)
@@ -3288,13 +3187,7 @@ def required_slots(
 #: counts, copied onto the card beside ``achieved_bpp`` (principle 12, #1377).
 ROUTE_HISTOGRAM_SCHEMA = "prismaquant.route_histogram.v1"
 
-#: The explicit per-run admission of a research export route (#1275): the
-#: Tessera lane's route gate refuses a unit whose route is not backed and
-#: device_qualified, and this record is the ONLY way past it.  It names the
-#: emulation-only serving profile, the operator's reason, the target platform
-#: and exactly the units the override admitted, so a card can never claim a
-#: route the gate did not see (principle 9: an unbacked route is a serving
-#: gap, reported on the card, never silently served).
+#: Record the profile, reason, platform and units admitted by a research override.
 RESEARCH_ROUTE_OVERRIDE_SCHEMA = "prismaquant.research_route_override/1"
 
 

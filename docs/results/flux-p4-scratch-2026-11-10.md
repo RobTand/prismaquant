@@ -6,7 +6,7 @@ The P-4 conform live probe on sparklina observed no instance-provided
 
 Evidence retained at:
 
-- `/mnt/shared/flux-migration/pq-tessera/jobs/p4-conform-01-probe/`
-- `/mnt/shared/flux-migration/pq-tessera/evidence/p4-conform/scratch-config-observation.json`
+- Historical job directory `p4-conform-01-probe/`
+- Observation file `scratch-config-observation.json`
 
 This is a dated observation, not a requirement that the instance omit the setting.

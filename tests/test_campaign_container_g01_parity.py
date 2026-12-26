@@ -1,9 +1,4 @@
-"""The adapter's create flags and cleanup keep the accepted Tessera G01 controls.
-
-The controls are a committed extract of tools/_suite_container.py at the pinned
-Tessera commit (read, never imported). Admitted proof jobs re-verify the extract
-against the Tessera source blob; this unit test pins the adapter to the extract.
-"""
+"""Check the adapter's create flags and cleanup against the recorded G01 controls."""
 import importlib
 import json
 from pathlib import Path
@@ -11,7 +6,7 @@ from pathlib import Path
 from container_admission import ADMISSION, CIDFILE
 
 CONTROLS = json.loads((Path(__file__).parent / "fixtures" / "g01_suite_container_controls.json").read_text())
-runner = importlib.import_module("tools.tessera_campaign_container")
+runner = importlib.import_module("prismaquant.pact_campaign_container")
 
 
 def _argv(machine, monkeypatch):

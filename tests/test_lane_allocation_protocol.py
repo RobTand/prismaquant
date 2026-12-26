@@ -28,14 +28,15 @@ def _protocol() -> list[str]:
                   if not name.startswith("_"))
 
 
-def test_the_tessera_plugin_is_the_allocation_lane():
-    assert allocator._allocation_lane() is lane_spec.lane_plugin("tessera")
+def test_the_stock_lane_owns_allocation():
+    assert lane_spec.single_lane_plugin("allocation_menu") is None
+    assert allocator._allocation_lane() is allocator._StockAllocationLane
 
 
-def test_the_tessera_plugin_implements_the_whole_protocol():
-    plugin = lane_spec.lane_plugin("tessera")
-    missing = [name for name in _protocol() if not callable(getattr(plugin, name, None))]
-    assert not missing, missing
+def test_the_format_only_plugin_does_not_override_the_allocation_protocol():
+    plugin = lane_spec.lane_plugin("pqx")
+    assert plugin is not None
+    assert not [name for name in _protocol() if hasattr(plugin, name)]
 
 
 def test_the_stock_lane_answers_without_a_lane(monkeypatch):
@@ -52,6 +53,12 @@ def test_the_stock_lane_answers_without_a_lane(monkeypatch):
     assert (menu.formats, menu.widths, menu.refusal_cause) == (["NVFP4", "BF16"], {}, "")
     assert lane.allocation_hessian_identity({}, {}) == {}
     assert lane.allocation_runtime_identity() == {}
+    assert lane.allocation_rung_allowability(args) is None
+    assert lane.allocation_scope_meta(None, {}) == {}
+    with pytest.raises(LookupError, match="no lane publishes a pinned runtime contract"):
+        lane.allocation_shape_price_scope(None, tensor_parallel=1)
+    with pytest.raises(LookupError, match="no lane writes a selection request"):
+        lane.write_allocation_selection_request(None)
     assert lane.allocation_layer_config_meta(menu_report={}) == {}
     assert lane.allocation_selection_meta(menu_report={}) == {}
     assert lane.allocation_selection_request_path(args) is None
@@ -67,25 +74,21 @@ def test_the_stock_lane_answers_without_a_lane(monkeypatch):
             artifact_size_for=lambda assignment: None, canonical_format=str)
 
 
-def test_the_lane_owns_its_flags():
-    parser = argparse.ArgumentParser()
-    lane_spec.lane_plugin("tessera").allocation_arguments(parser)
-    flags = {action.dest for action in parser._actions}
-    assert {"tessera_platform", "tessera_runtime_image", "tessera_execution_mode",
-            "tessera_residency", "tessera_materialization_plan"} <= flags
+def test_the_stock_lane_adds_no_flags():
+    parser = argparse.ArgumentParser(add_help=False)
+    allocator._allocation_lane().allocation_arguments(parser)
+    assert parser._actions == []
 
 
-def test_the_selection_meta_keeps_its_stamp_order():
-    """selection.json writes these three keys on every run, in this order."""
-    meta = lane_spec.lane_plugin("tessera").allocation_selection_meta(
+def test_stock_selection_carries_no_lane_stamps():
+    meta = allocator._allocation_lane().allocation_selection_meta(
         menu_report={}, menu_report_agg={}, menu_widths={},
         group_menu_report={}, dev_pin={"commit": "x"})
-    assert list(meta) == ["tessera_group_knapsack", "tessera_dev_pin", "tessera_menu"]
-    assert meta["tessera_menu"] == {"per_linear": {}, "aggregated": {}}
+    assert meta == {}
 
 
 def test_a_stock_layer_config_carries_no_lane_block():
-    meta = lane_spec.lane_plugin("tessera").allocation_layer_config_meta(
+    meta = allocator._allocation_lane().allocation_layer_config_meta(
         menu_report={}, menu_report_agg={}, menu_widths={}, group_menu_report={},
         hessian_identity={}, dev_pin={}, assignment={"u": "NVFP4"},
         cost_data={"costs": {}})
@@ -97,7 +100,7 @@ def test_importing_the_allocator_imports_no_lane_module():
         import sys
         import prismaquant.allocator
         loaded = sorted(m for m in sys.modules
-                        if m == "tessera" or m.startswith(("tessera.", "prismaquant.tessera_")))
+                        if m == "pqx" or m.startswith(("pqx.", "prismaquant.urtq_lane", "prismaquant.exl3_lane")))
         assert not loaded, loaded
     """)
     subprocess.run([sys.executable, "-c", code], cwd=ROOT, check=True)

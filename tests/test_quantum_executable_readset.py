@@ -644,7 +644,7 @@ def run_adjoint_capture_core_alias(runner, calib, tmp_path, plan_sha,
                                    execution=None,
                                    campaign_scope=None):
     import test_joint_cost_quantum_runtime as rt
-    import test_streamed_cost_checkpoints as tsc
+    from streamed_cost_checkpoints_fixtures import _model_identity
     import prismaquant.aura_cost as aura
     from prismaquant.joint_cost_stage_a import run_adjoint_capture_core
     if execution is None:
@@ -654,7 +654,7 @@ def run_adjoint_capture_core_alias(runner, calib, tmp_path, plan_sha,
     return run_adjoint_capture_core(
         runner, calib, execution=execution,
         output_root=str(tmp_path / "campaign"), stride=2,
-        source_model_identity=tsc._model_identity("joint-source"),
+        source_model_identity=_model_identity("joint-source"),
         unit_roster_sha256=roster_sha, plan_sha256=plan_sha,
         prepared_sha256=prepared_sha, read_manifest_sha256=parent_sha,
         implementation_sha256=aura_provenance.producer_package_sha256(),
@@ -1014,7 +1014,7 @@ def _expert_policy_budget(linears):
     derive from that preflight, never hand-set.
     """
     import test_joint_cost_quantum_runtime as rt
-    from test_joint_operator_windows import policy as operator_policy
+    from joint_operator_windows_fixtures import policy as operator_policy
     from prismaquant import format_registry as fr
     from prismaquant.joint_statistics_plan import (
         plan_joint_statistics_target_windows)
@@ -1639,7 +1639,7 @@ def test_cli_executable_readsets_end_to_end(tmp_path):
 
 def test_cli_builds_extra_head_reads_from_the_bound_fresh_draw_plan(tmp_path):
     import regenerate_joint_quanta as regen
-    from test_tessera_joint_eval_panel import _encoding_calibration, _fresh_draw
+    from joint_eval_panel_fixtures import _encoding_calibration, _fresh_draw
     campaign = _exec_campaign(tmp_path)
     encoding, _ = _encoding_calibration(tmp_path)
     draw, _ = _fresh_draw(tmp_path, encoding)

@@ -104,7 +104,7 @@ def test_packed_render_refuses_a_retired_codebook_rung(tmp_path):
     # #1304) must refuse; it must not skip the expert or render it as BF16.
     model = _model()
     full = EXPERT_NAMES[0]
-    with pytest.raises(fr.RetiredFormatError, match="gridbook_lane"):
+    with pytest.raises(fr.RetiredFormatError, match="retired_codebook_lane_2026-09-02"):
         fill_packed_expert_cache_entries(
             _empty_cache(),
             model,

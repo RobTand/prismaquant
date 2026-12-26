@@ -5,7 +5,7 @@ from unittest.mock import patch
 import pytest
 from tools import dispatch_stage_a_split as stage
 from tools import dispatch_joint_quanta as joint
-from prismaquant import flux_jobs as jobs, tessera_campaign_rows as rows
+from prismaquant import flux_jobs as jobs, campaign_rows as rows
 
 
 def row(**extra):

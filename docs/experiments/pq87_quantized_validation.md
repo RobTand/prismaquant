@@ -8,7 +8,7 @@ small PPL screens. The policy implementation is recorded in
 
 The committed `archive/pq_experiments_2026-11-09/experiments/pq87_validation_manifest.json` selects Qwen3-0.6B:
 shared BF16 source from the #113 input freeze and the existing native NVFP4
-reference under `tessera-runs/bf16/refs`. Read-only PrismaBuild inventory
+reference under `bf16/refs`. Read-only PrismaBuild inventory
 `74cbc51063720a960483cd2be87cedea20bf39d197500d1f9b1eb298bb51aaf8`
 found 1,503,300,328 BF16 safetensors bytes and 870,290,032 candidate bytes,
 identical `tokenizer.json` and `tokenizer_config.json` hashes, and a candidate
@@ -115,10 +115,7 @@ and owner cleanup before handoff; no scheduler/runtime change is made here.
 
 Remaining after this first campaign: an additional representative model/shape
 population with its own BF16 control; actual heldout/gold/downstream evidence
-sufficient for any proposed shipping-default promotion. Existing Gridbook-only
-reproduction claims remain third-party/historical and are not substituted by
-Qwen measurements. Nothing here reinstates the retired Gridbook lane or
-waives that difference in scope. #87 stays open until the agreed shipping fix
+sufficient for any proposed shipping-default promotion. #87 stays open until the agreed shipping fix
 and required evidence are complete.
 
 ## Controller verification, not served validation
@@ -136,7 +133,7 @@ visibility and OMP/MKL/OpenBLAS thread limits of one with the existing
 `e33b8cd1d7ec6d47` completed with rc0 for the four touched Python files.
 Exact commands, exclusions, terminal records, CAS receipts and rehashed result
 payloads are under
-`/mnt/shared/tessera-runs/measurement-208-183-2026-09-05/pq208-stack-*`.
+`measurement-208-183-2026-09-05/pq208-stack-*`.
 Green CAS receipt: `5d2fa2ee4c956bbd0b12a35a17d1bc7cf12bd2cf42f04c3b8ac452198833cb29`;
 812-byte result: `900b9439b7c7e462cf158ef7f4644c3148580ffb76b6f5fa335cc464782de436`.
 These CPU checks do not constitute a candidate policy observation.

@@ -17,7 +17,7 @@ def serving_scope_tp_degree(scope: Mapping) -> int:
     """Resolve the serving world. Legacy scopes without a degree mean TP1."""
     tp_degree = scope.get("tp_degree", 1)
     if type(tp_degree) is not int or tp_degree < 1:
-        raise ValueError("Tessera serving scope requires a positive integer TP degree")
+        raise ValueError("The serving scope requires a positive integer TP degree")
     return tp_degree
 
 
@@ -28,7 +28,7 @@ def serving_scope_world(scope: Mapping) -> int:
         return tp_degree
     ep, world = scope.get("ep_degree"), scope.get("world_size")
     if type(ep) is not int or ep < 1 or type(world) is not int or world != tp_degree * ep:
-        raise ValueError("Tessera serving scope requires integer ep_degree >= 1 and world_size = tp_degree x ep_degree")
+        raise ValueError("The serving scope requires integer ep_degree >= 1 and world_size = tp_degree x ep_degree")
     return world
 
 
@@ -38,24 +38,24 @@ def reconcile_explicit_tp(*metadata: Mapping, requested: int | None = None) -> i
     if requested is not None:
         degrees.add(serving_scope_tp_degree({"tp_degree": requested}))
     for block in metadata:
-        scope = block.get("tessera_serving_scope", {})
+        scope = block.get("serving_scope", {})
         if not isinstance(scope, Mapping):
-            raise ValueError("tessera_serving_scope must be an object")
+            raise ValueError("serving_scope must be an object")
         target = scope.get("target")
         units = scope.get("by_unit")
         if ((isinstance(target, Mapping) and "tp_degree" in target)
                 or (isinstance(units, Mapping)
                     and any(isinstance(unit, Mapping) and "tp_degree" in unit for unit in units.values()))):
-            raise ValueError("unsupported TP degree inside tessera_serving_scope target or unit context")
+            raise ValueError("unsupported TP degree inside serving_scope target or unit context")
         degrees.update(serving_scope_tp_degree(part) for part in (block, scope) if "tp_degree" in part)
     if len(degrees) > 1:
-        raise ValueError(f"conflicting Tessera TP degrees: {sorted(degrees)}")
+        raise ValueError(f"conflicting TP degrees: {sorted(degrees)}")
     return next(iter(degrees), None)
 
 
 def _check_recipe_container(metadata: Mapping, *, where: str) -> None:
-    if "tessera_serving_scope" in metadata and metadata.get("export_container", "tessera") != "tessera":
-        raise ValueError(f"{where}: export_container conflicts with tessera_serving_scope")
+    if "serving_scope" in metadata and metadata.get("export_container", "pqx") != "pqx":
+        raise ValueError(f"{where}: export_container conflicts with serving_scope")
 
 
 def recipe_serving_metadata(payload: Mapping, *, base: Mapping | None = None, where: str = "recipe") -> dict:
@@ -80,32 +80,32 @@ def recipe_serving_metadata(payload: Mapping, *, base: Mapping | None = None, wh
     metadata = (payload, reserved, base or {})
     degree = reconcile_explicit_tp(*metadata)
     resolved = {}
-    for key in ("export_container", "tessera_serving_scope"):
+    for key in ("export_container", "serving_scope"):
         for index, block in enumerate(metadata):
             if key not in block:
                 continue
             value = block[key]
-            if key == "tessera_serving_scope":
+            if key == "serving_scope":
                 value = {name: val for name, val in value.items() if name != "tp_degree"}
             if resolved.setdefault(key, value) != value:
                 sources = "with the base assignment" if index == 2 else "between top-level and reserved metadata"
                 raise ValueError(f"{where}: {key} conflicts {sources}")
-    scope = resolved.get("tessera_serving_scope")
+    scope = resolved.get("serving_scope")
     if degree is not None and scope is None:
-        raise ValueError(f"{where}: explicit TP degree requires tessera_serving_scope")
+        raise ValueError(f"{where}: explicit TP degree requires serving_scope")
     _check_recipe_container(resolved, where=where)
     if scope is not None:
         if (set(scope) - {"ep_degree", "world_size"} != {"target", "by_unit"}
                 or not all(isinstance(scope[k], Mapping) for k in ("target", "by_unit"))):
-            raise ValueError(f"{where}: tessera_serving_scope requires target and by_unit objects")
+            raise ValueError(f"{where}: serving_scope requires target and by_unit objects")
         target = scope["target"]
         required_target = {"platform", "runtime_image", "execution_mode", "residency"}
         if not (required_target <= set(target) <= (required_target | {"graph_mode"})):
-            raise ValueError(f"{where}: invalid tessera_serving_scope target fields: {sorted(target)}")
+            raise ValueError(f"{where}: invalid serving_scope target fields: {sorted(target)}")
         try:
             ServingContext(structure=STRUCTURE_DENSE, **target)
         except TypeError as exc:
-            raise ValueError(f"{where}: invalid tessera_serving_scope target: {exc}") from exc
+            raise ValueError(f"{where}: invalid serving_scope target: {exc}") from exc
         if degree is not None:
             scope["tp_degree"] = degree
         serving_scope_world(scope)

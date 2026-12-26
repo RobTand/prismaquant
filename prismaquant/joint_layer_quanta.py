@@ -782,8 +782,7 @@ def build_adjoint_manifest(plan: Mapping, parent_manifest: Mapping,
     layer phase's source-extent entries only (paths under the plan's model
     dir); the shared head prefix is tiled verbatim, less the head walk's
     reads. Stage A takes its head from the prepared completion (PQ #1051), so
-    when the plan names its ``inputs``, every head entry the walk would read
-    (``tessera_joint_aura.head_walk_read_set``) is left out, and
+    when the plan names its ``inputs``, it omits the head reads and
     ``annotations.head_walk_reads_dropped`` counts them. Renders never enter
     this manifest.
 

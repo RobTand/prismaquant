@@ -1,87 +1,19 @@
-"""Re-take fused-group enumeration at the v69 image scopes, PQ #3720.
-
-IMG-N dense BF16 and E4M3 each cover 511 rates. IMG-G routed E4M3
-covers 512 rates, including upstream R768. Routed E2M1 covers R896.
-Both groups fit below the unchanged complete-combination guard.
-"""
-from __future__ import annotations
-
-import json
-
+"""Complete combination counts for synthetic dense and routed menus."""
 import pytest
 
 from prismaquant import allocator_candidates as ac
-from prismaquant import tessera_legal_domain as domain
-from prismaquant import tessera_menu as tm
-from prismaquant import tessera_runtime_contract as trc
 from prismaquant.allocator_solver import Candidate
-from prismaquant.lane_eligibility import ServingContext
-from prismaquant.tessera_glm_ownership import glm_fused_sibling_leaf_mapping
+from prismaquant.glm_fused_ownership import glm_fused_sibling_leaf_mapping
+from tests.pact_shared_fixtures import FusedModuleLicence, synthetic_rate_lane
 
-#: Largest real fused-group member shape: dense MLP gate/up
-#: (``glm_linear_shapes``: rows = intermediate_size 12288, columns =
-#: hidden_size 4096).
-DENSE_GATE_UP_SHAPE = (12288, 4096)
-#: Routed expert gate/up member shape (moe_intermediate_size 2048).
-ROUTED_GATE_UP_SHAPE = (2048, 4096)
-
-#: The 8M refusal is the adoption gate. This file pins it; any move
-#: re-qualifies every count below.
 GUARD_PAIRS = 8_000_000
-
-
-def _installed_fused_licence():
-    snapshot = trc.installed_runtime_snapshot()
-    return trc.read_tessera_contract(snapshot.path, snapshot.sha256, "installed").fused_module
-
-
-def _scope_for(family: str, structure: str) -> ServingContext:
-    """One scope read from the contract's own first matching cell."""
-    cells = json.loads(trc.contract_path().read_text())[
-        "lane_eligibility"]["cells"]
-    cell = next(
-        c for c in cells
-        if c["family"] == family and c["structure"] == structure)
-    return ServingContext(
-        platform=cell["platform"], structure=structure, residency="resident",
-        runtime_image=cell["runtime"]["image"],
-        execution_mode=cell["runtime"]["execution_modes"][0])
-
-
-@pytest.fixture(scope="module")
-def dense_menu():
-    """Full attested menu at the largest real fused-group member shape."""
-    assert DENSE_GATE_UP_SHAPE in domain.GLM53_LINEAR_SHAPES
-    return tm.expand_tessera_menu(
-        list(DENSE_GATE_UP_SHAPE), mode=tm.MENU_ATTESTED,
-        serving_context=_scope_for("TESSERA_BF16_K1", "dense"))
-
-
-@pytest.fixture(scope="module")
-def routed_menu():
-    """Full attested menu at the routed expert gate/up member shape."""
-    assert ROUTED_GATE_UP_SHAPE in domain.GLM53_LINEAR_SHAPES
-    return tm.expand_tessera_menu(
-        list(ROUTED_GATE_UP_SHAPE), mode=tm.MENU_ATTESTED,
-        serving_context=_scope_for("TESSERA_E4M3_K1", "routed_moe"))
-
-
-def _candidates(names: list[str], rungs) -> dict[str, list[Candidate]]:
-    """Member menus from real byte sizes. Costs stay 0.0: pair counts in
-    complete-combination mode do not read costs (sorted, never pruned)."""
-    return {
-        m: [Candidate(fmt=r.format_name, bits_per_param=r.bits_per_param,
-                       memory_bytes=r.memory_bytes, predicted_dloss=0.0)
-            for r in rungs]
-        for m in names
-    }
 
 
 def test_combination_guard_stays_at_8m():
     assert ac._GROUP_FOLD_MAX_PAIRS == GUARD_PAIRS
 
 
-def test_glm_fused_members_come_from_the_runtime():
+def test_glm_fused_member_mapping():
     mapping = glm_fused_sibling_leaf_mapping()
     assert {k: list(v) for k, v in mapping.items()} == {
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -90,54 +22,29 @@ def test_glm_fused_members_come_from_the_runtime():
         "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
         "wk_weights_proj": ["wk", "weights_proj"],
     }
-    licence = _installed_fused_licence()
-    assert licence.licence_for("q256") == "per_member"
-    assert sorted(licence.shared_fields()) == [
-        "activation_contract", "body", "columns", "family", "grid", "plane", "structure"]
-    assert sorted(licence.per_member_fields()) == ["q256", "rows"]
 
 
-def test_dense_gate_up_fits_in_complete_combination_mode(dense_menu):
-    by_family: dict[str, int] = {}
-    for rung in dense_menu:
-        by_family[rung.family] = by_family.get(rung.family, 0) + 1
-    assert by_family == {"TESSERA_BF16_K1": 511, "TESSERA_E4M3_K1": 511}
-    members = ["model.layers.0.mlp.gate_proj", "model.layers.0.mlp.up_proj"]
-    options = ac.tessera_group_composites(
-        members, _candidates(members, dense_menu), 2 * 12288 * 4096,
-        licence=_installed_fused_licence(), preserve_runtime_frontier=True)
-    assert len(options) == 522242 < GUARD_PAIRS
+@pytest.mark.parametrize("structure,counts,expected", [
+    ("mlp", {"PQ_BF16": 511, "PQ_FP8": 511}, 522242),
+    ("mlp.experts.0", {"PQ_FP8": 512, "PQ_FP4": 1}, 262145),
+])
+def test_complete_fold_stays_within_guard(synthetic_rate_lane, structure, counts, expected):
+    members = [f"model.layers.0.{structure}.{role}_proj" for role in ("gate", "up")]
+    candidates = [Candidate(f"{family}_R{q}", 0., q, 0.)
+                  for family, count in counts.items() for q in range(896, 896 + count)]
+    report = {}
+    options = ac.rate_group_composites(
+        members, dict.fromkeys(members, candidates), 2 * 2048 * 4096,
+        licence=FusedModuleLicence(), report=report, preserve_runtime_frontier=True)
+    assert len(options) == expected < GUARD_PAIRS
+    for family, count in counts.items():
+        cell, = [v for k, v in report.items() if k.startswith(family + "[")]
+        assert cell["member_menu"] == [count, count]
+        assert cell["fold_frontier"] == [count, count * count]
+        assert cell["options"] == count * count
 
 
-def test_routed_gate_up_fits_in_complete_combination_mode(routed_menu):
-    """The v69 predicate admits E2M1 R896 beside 512 E4M3 rates on IMG-G."""
-    by_family: dict[str, int] = {}
-    for rung in routed_menu:
-        by_family[rung.family] = by_family.get(rung.family, 0) + 1
-    assert by_family == {"TESSERA_E4M3_K1": 512, "TESSERA_E2M1_K2": 1}
-    members = ["model.layers.3.mlp.experts.0.gate_proj",
-               "model.layers.3.mlp.experts.0.up_proj"]
-    cands = _candidates(members, routed_menu)
-    report: dict = {}
-    options = ac.tessera_group_composites(
-        members, cands, 2 * 2048 * 4096,
-        licence=_installed_fused_licence(), report=report,
-        preserve_runtime_frontier=True)
-    assert len(options) == 262145
-    e4m3 = report["TESSERA_E4M3_K1[grid=E4M3,body=WINDOW,plane=channel,activation_contract=fp8_per_token_dynamic]"]
-    assert e4m3["member_menu"] == [512, 512]
-    assert e4m3["fold_frontier"] == [512, 262144]
-    assert e4m3["options"] == 262144
-    e2m1 = report["TESSERA_E2M1_K2[grid=E2M1x2,body=TCQ,plane=lut16,activation_contract=e2m1_group16_ue4m3_static]"]
-    assert e2m1["member_menu"] == [1, 1]
-    assert e2m1["fold_frontier"] == [1, 1]
-    assert e2m1["options"] == 1
-    assert max(step for cell in report.values()
-               if isinstance(cell, dict) and "fold_frontier" in cell
-               for step in cell["fold_frontier"]) == 262144 < GUARD_PAIRS
-
-
-def test_six_member_kda_group_carries_no_tessera_menu():
+def test_stock_kda_group_bypasses_the_fold(synthetic_rate_lane):
     """The largest member-count group (6 KDA projections) is pinned, so
     its stock-only menu never reaches the fold and the cap is moot."""
     from prismaquant import format_registry as fr
@@ -151,7 +58,7 @@ def test_six_member_kda_group_carries_no_tessera_menu():
                             predicted_dloss=1.0)]
              for m in members}
     report: dict = {}
-    assert ac.tessera_group_composites(
+    assert ac.rate_group_composites(
         members, cands, 6 * 4096 * 4096,
-        licence=_installed_fused_licence(), report=report) == []
+        licence=FusedModuleLicence(), report=report) == []
     assert report == {}

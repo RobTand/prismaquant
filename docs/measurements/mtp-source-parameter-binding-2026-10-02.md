@@ -51,10 +51,10 @@ compiled the touched module and new test file, exit 0. Its result is
 All validation was CPU-only on dl380g10, priority -10, one reserved CPU and
 native threads one per action, preserving PB-assigned affinity. Test actions
 reserved 4 GiB, GREEN shards had hard 300-second limits; RED had 180 seconds.
-Compilation reserved 1 GiB with a hard 60-second limit. Interpreter:
-`/home/rob/venvs/pq-pb95a59051-tessera-b40c93cb/bin/python`, Python 3.14.4,
+Compilation reserved 1 GiB with a hard 60-second limit. The run used
+the Python environment with build pins `95a59051` and `b40c93cb`, Python 3.14.4,
 Torch 2.11.0+cpu, Transformers 5.16.1, pytest 9.1.1. Published pin preflight
-verified PB `95a59051d48cda82eea7927f31870c6c862d7174` and Tessera
+verified PB `95a59051d48cda82eea7927f31870c6c862d7174` and producer
 `b40c93cb73745097e57a1ba4cf5b9eee166c759a`, including RECORD/import ownership.
 
 | Compiled/contract source | SHA-256 |
@@ -70,7 +70,7 @@ Independent bare-Git readback reproduced all three current digests. All 13
 GREEN test/compile terminal records and CAS receipts were read back with a
 complete, non-timeout query; their actual result lengths and SHA-256 matched.
 The report and compiled files remain in
-`/mnt/shared/tessera-measurements/pq-serving-instrumentation-20261002/`,
+`pq-serving-instrumentation-20261002/`,
 including `mtp-source-count-regressions.json` and `mtp-source-count-red.xml`.
 The lane retains `mtp-source-count-receipts.json`,
 `mtp-source-count-cas-readback.json` and the bare source repository.
@@ -88,7 +88,7 @@ the qualified published 5b6b97 generation. CPU resource profiles include
 Netdata but report a missing pqteld CSV; this is no performance/energy claim.
 
 A separate prose commit corrects the canonical MTP selector's docstring from
-the retired live Gridbook script to its current GLM selector/allocator
+the retired script to its current GLM selector/allocator
 integration. Original commit `a0f07996874d3980fdb1448019a5e0343f99f8a0`
 has CPU compile action
 `5211723481e9d843653f1e417097239725b4d402b1011eb77a5bbe21ee68f68a`,

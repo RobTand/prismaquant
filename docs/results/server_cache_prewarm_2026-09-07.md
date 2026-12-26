@@ -37,7 +37,7 @@ hashes were independently verified. CAS receipt SHA256:
 output SHA256:
 `2c43d59f06dbf5bd64c627a9189a0de9248077b0c96cfa4a4ddbf7f4b253a734`.
 The sealed PB request retains the exact invocation. Evidence under
-`/mnt/shared/tessera-measurements/first-model-20260907/server-prewarm/lfm-source-01/`
+`first-model-20260907/server-prewarm/lfm-source-01/`
 contains `receipt.json`, `reader.pstats`, before/after ARC, memory, pressure,
 block-I/O and process-I/O counters, plus `netdata-three-hosts.json` (17 raw
 series covering dl380g10 and both Sparks). Raw Netdata SHA256:

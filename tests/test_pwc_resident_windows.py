@@ -15,7 +15,7 @@ from prismaquant.production_weight_cache import ProductionWeightCache
 def make_cache(tmp_path_factory):
     """Share archive bytes. Give each test its own files and expected tensors."""
     root = tmp_path_factory.mktemp('window-archives')
-    keys = tuple((f'unit{index}', 'TESSERA_E4M3_K1_R1024') for index in range(5))
+    keys = tuple((f'unit{index}', 'PQ_FP8_R1024') for index in range(5))
     for index, (name, _) in enumerate(keys):
         torch.save(torch.arange(16, dtype=torch.bfloat16).reshape(4, 4) + index,
                    root / f'{name}.pt')
@@ -340,7 +340,7 @@ def test_resident_lookup_of_a_retired_codebook_key_refuses():
 
     key = ('a', 'FP8_CB_K28')
     cache = ProductionWeightCache({key: torch.zeros(2, 2)}, {})
-    with pytest.raises(RetiredFormatError, match='gridbook_lane'):
+    with pytest.raises(RetiredFormatError, match='retired_codebook_lane_2026-09-02'):
         cache.get_resident(*key)
 
 

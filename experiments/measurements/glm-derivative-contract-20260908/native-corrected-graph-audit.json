@@ -54,11 +54,9 @@
     "prismaquant/perturbed_x_cache.py": "b4b7374513eb631218ada192699d3b62228b671426241f3c1969b81c99c4444c",
     "prismaquant/sensitivity_probe.py": "647ee0b19d9376a26af6d55e4cbd42a32795d750f543e3fcb303bc3e62ae1491",
     "prismaquant/streaming_model.py": "4d4b75edc2cbf2fde3b5bb0e4c331b8b3705fef77b24700ef3a18cc315de90f9",
-    "prismaquant/tessera_joint_aura.py": "e0f48a5f0ae5ad2eadc1ef1a375c68f18671994d3a007fb390f6cd2f0041a203",
     "tests/test_glm_original_graph_profile.py": "0bae400278a840c7691ba3f5daf82502635ac63d6e543f57cfeeea2d4e3dcc0d",
     "tests/test_glm_source_derivative.py": "17837e9f66de522806358952ec579043a3bd6aba8703c7103a7133e2badcc58f",
-    "tools/container_runtime_identity.py": "28a215446e101f41f203db72bc0e0a4c3edfa566e7b5419defff92b684a102fe",
-    "tools/tessera_campaign_container.py": "79f7c4a6a7c2fb31f3486cce49a0bf675bdbe290c61388ab6e85b29a5b3f54f6"
+    "tools/container_runtime_identity.py": "28a215446e101f41f203db72bc0e0a4c3edfa566e7b5419defff92b684a102fe"
   },
   "receipt": {
     "action_key": "abad03ae5f0d53afc801b6a206501a41b9a52bebb8bc850a130a6da1ed6ff91d",
@@ -203,12 +201,12 @@
     "bytes": 3282
   },
   "native_result": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/native-corrected-graph-01/result.json",
+    "path": "glm-canonical-census-20260908/joint-original-graph-implementation-01/native-corrected-graph-01/result.json",
     "sha256": "4126fe86231a1c4ae8dbaee6026bc2781de7ee0a458b2e9a84dd22daadb47e2f",
     "bytes": 6362692
   },
   "original_native_reference": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/native-diagnostic-01/result.json",
+    "path": "glm-canonical-census-20260908/joint-original-graph-implementation-01/native-diagnostic-01/result.json",
     "sha256": "b4463c10d5ecc9d8fb6e7f58957d4450f8eac3ab808cf70bb9969fb1173b4a42",
     "bytes": 721791
   },
@@ -31054,7 +31052,7 @@
     {
       "layer": 0,
       "arm": "unobserved_isolated_baseline",
-      "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/native-corrected-graph-01/layer0_unobserved_isolated_baseline.trace.json",
+      "path": "glm-canonical-census-20260908/joint-original-graph-implementation-01/native-corrected-graph-01/layer0_unobserved_isolated_baseline.trace.json",
       "sha256": "1a5fc62f72722363fca8967f8540c2ebe3099ea4f72bb0917500de05a9d84a6b",
       "bytes": 11439151,
       "categories": {
@@ -31104,7 +31102,7 @@
     {
       "layer": 0,
       "arm": "nonfinal_fork_replay",
-      "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/native-corrected-graph-01/layer0_nonfinal_fork_replay.trace.json",
+      "path": "glm-canonical-census-20260908/joint-original-graph-implementation-01/native-corrected-graph-01/layer0_nonfinal_fork_replay.trace.json",
       "sha256": "0137d674323c2c5354d8fc0742c7ff430e72846e3db1972c594cc9fa8f1a7f0d",
       "bytes": 11383421,
       "categories": {
@@ -31154,7 +31152,7 @@
     {
       "layer": 0,
       "arm": "final_original_owner_replay",
-      "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/native-corrected-graph-01/layer0_final_original_owner_replay.trace.json",
+      "path": "glm-canonical-census-20260908/joint-original-graph-implementation-01/native-corrected-graph-01/layer0_final_original_owner_replay.trace.json",
       "sha256": "cf5ce9f772861034f65b3e0eccc94cbb2f320d53cd7f94948131354ef5a3657f",
       "bytes": 11408154,
       "categories": {
@@ -31204,7 +31202,7 @@
     {
       "layer": 3,
       "arm": "unobserved_isolated_baseline",
-      "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/native-corrected-graph-01/layer3_unobserved_isolated_baseline.trace.json",
+      "path": "glm-canonical-census-20260908/joint-original-graph-implementation-01/native-corrected-graph-01/layer3_unobserved_isolated_baseline.trace.json",
       "sha256": "3d186fc7647aa88de891134791dfc537d99837cef00377e791e019bcb5d485b3",
       "bytes": 10603325,
       "categories": {
@@ -31254,7 +31252,7 @@
     {
       "layer": 3,
       "arm": "nonfinal_fork_replay",
-      "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/native-corrected-graph-01/layer3_nonfinal_fork_replay.trace.json",
+      "path": "glm-canonical-census-20260908/joint-original-graph-implementation-01/native-corrected-graph-01/layer3_nonfinal_fork_replay.trace.json",
       "sha256": "595b43d8fb4e651830096808136b0da3177574ebdad49aeb4a03c214dd75cb82",
       "bytes": 10607956,
       "categories": {
@@ -31304,7 +31302,7 @@
     {
       "layer": 3,
       "arm": "final_original_owner_replay",
-      "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/native-corrected-graph-01/layer3_final_original_owner_replay.trace.json",
+      "path": "glm-canonical-census-20260908/joint-original-graph-implementation-01/native-corrected-graph-01/layer3_final_original_owner_replay.trace.json",
       "sha256": "8f874151741f2dc4e98c621898cd8d4598a800d431e8a18d75999d2290b2c61d",
       "bytes": 10610860,
       "categories": {
@@ -31354,7 +31352,7 @@
     {
       "layer": 4,
       "arm": "unobserved_isolated_baseline",
-      "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/native-corrected-graph-01/layer4_unobserved_isolated_baseline.trace.json",
+      "path": "glm-canonical-census-20260908/joint-original-graph-implementation-01/native-corrected-graph-01/layer4_unobserved_isolated_baseline.trace.json",
       "sha256": "4cf3a5f9dc4201e0039a2a5bfd2ae557d8b34a9b6d86cd050e3dddda27c3bdf8",
       "bytes": 17769135,
       "categories": {
@@ -31404,7 +31402,7 @@
     {
       "layer": 4,
       "arm": "nonfinal_fork_replay",
-      "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/native-corrected-graph-01/layer4_nonfinal_fork_replay.trace.json",
+      "path": "glm-canonical-census-20260908/joint-original-graph-implementation-01/native-corrected-graph-01/layer4_nonfinal_fork_replay.trace.json",
       "sha256": "044e4909203818d7d9c303f61d04c033260f3b32ad326789f5c636345a009172",
       "bytes": 17838326,
       "categories": {
@@ -31454,7 +31452,7 @@
     {
       "layer": 4,
       "arm": "final_original_owner_replay",
-      "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/native-corrected-graph-01/layer4_final_original_owner_replay.trace.json",
+      "path": "glm-canonical-census-20260908/joint-original-graph-implementation-01/native-corrected-graph-01/layer4_final_original_owner_replay.trace.json",
       "sha256": "77af7e89e8af793f3196a71d357030e86fb85305d1cf49103ac59cf4fd979c76",
       "bytes": 17823184,
       "categories": {
@@ -31503,7 +31501,7 @@
     }
   ],
   "netdata": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/native-corrected-graph-01/netdata.jsonl",
+    "path": "glm-canonical-census-20260908/joint-original-graph-implementation-01/native-corrected-graph-01/netdata.jsonl",
     "sha256": "bf1bf2eaacb518915bda708a906a60bd3631d971b84e0cb51fa83b49ffdb4fd5",
     "bytes": 4072765,
     "samples_by_host": {

@@ -6,12 +6,12 @@ The campaign can capture the whole census once, store exact float32 scoring
 prefixes and uncapped Hessians through the existing activation-cache writer,
 and reuse selected units in each anchor or materialization quantum. The
 existing cost-stage journal seals per-unit file receipts. The manifest is
-`prismaquant.tessera_calibration_cache.v2`, with a complete unit roster and
+`prismaquant.calibration_capture_cache.v2`, with a complete unit roster and
 identity bound to canonical checkpoint initialization, actual attention
 backend, Torch/CUDA/Transformers runtime, census, complete source checkpoint
 bytes, exact calibration draw and per-unit geometry.
 
-The public flow is `dispatch_tessera_campaign capture`, followed by
+The public flow is the capture request, followed by
 `plan --calibration-cache <capture_manifest.json>`. Each row carries the exact
 manifest SHA256 and verifies selected artifacts before making X/H resident.
 Missing, stale or incomplete captures fail closed. Selected-wire materialization
@@ -25,7 +25,7 @@ forward or alter default reservoir sampling.
 CPU and compile validation passed through PrismaBuild action
 `b2b5bac37cc59636019d06897ae99f6b945d3a467535f74b80e8d71e89c8beee` on dl380g10:
 **176 passed, no skips**, exit 0, 70.58 seconds. Eight pytest workers used the
-scoped `pq-cpu312` environment with pinned Tessera producer imports and one
+scoped `pq-cpu312` environment with pinned historical producer imports and one
 OMP/MKL/OpenBLAS thread each; aggregate demand was eight CPUs and 20 GiB.
 Compile checks covered all touched production modules and measurement harnesses.
 The tests cover exact X/H precision, selective prefetch, source/draw/scope/
@@ -36,7 +36,7 @@ reservoir sampling, and native input contracts. Actual inspected CAS payload:
 `/mnt/shared/prismabuild-fleet/cas/blobs/46/4605bb918e52c1ed53800a40813b9b852d2500fabba8ee48c2a6726c9e2bd119`.
 
 The canonical full-model census is
-`/mnt/shared/tessera-measurements/first-model-20260907/canonical-census-512/census.json`,
+`first-model-20260907/canonical-census-512/census.json`,
 SHA256 `62d41825f84edd280de46bbb89893676fae8203563834dc95d8ad29c05bad04d`.
 The draw is 512 samples of 512 tokens; its int32 token digest is
 `ed77a9890e02ae0b6bac2cbaa8fab4dd27617d7b57635976b689badaf8d5a8e4`.
@@ -79,7 +79,7 @@ roster, file presence, three representative artifact hashes and the boundary
 hash. Each reuse quantum additionally rehashes its selected files.
 
 Evidence root:
-`/mnt/shared/tessera-measurements/first-model-20260907/capture-reuse/canonical/`.
+`first-model-20260907/capture-reuse/canonical/`.
 The completed `capture_manifest.json` SHA256 is
 `db3cd996ee8a3ac82d62c6e7e2f23cdb995874b831adcf9360acdae682654823`.
 `verified-receipt.json` links the terminal, CAS, token, profile and boundary
@@ -132,7 +132,7 @@ read at
 `/mnt/shared/prismabuild-fleet/cas/blobs/84/84b67475c6831a43c7b03f404e1827e81e051539ff87f0186d9ece2d46e7d349`;
 the broker's separate termination receipt reports `result.ok=true`.
 The evidence root is
-`/mnt/shared/tessera-measurements/first-model-20260907/capture-reuse/canonical-compare/`.
+`first-model-20260907/capture-reuse/canonical-compare/`.
 `verified-receipt.json` binds terminal/CAS, all seven profiles and derived
 results; `receipt.json`, `derived-metrics.json`, `netdata-both-hosts.json` and
 `frozen-source/` retain timings, raw telemetry, analysis code, exact harness
@@ -196,7 +196,7 @@ saturation or rank implementations.
 Every arm passed exact equality of all 96 scoring-input tensors, full Hessians,
 counts and maxima against the canonical per-unit files. Forward arm 0 and
 cached arm 1 also encoded expert 0's w1/w2/w3 using
-`TESSERA_E4M3_K1_R1024`; all three wire hashes, sizes and scored `dloss` values
+`PQ_FP8_R1024`; all three wire hashes, sizes and scored `dloss` values
 match exactly. The six output wire files were independently rehashed.
 The dloss values are 0.00011898282848830734, 0.0000005687553539246437 and
 0.00009622986960623945 respectively. This validates identical bytes and scored

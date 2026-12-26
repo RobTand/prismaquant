@@ -13,7 +13,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from prismaquant import source_generation as sg, tessera_calibration_cache as cc
+from prismaquant import source_generation as sg, calibration_capture_cache as cc
 from prismaquant.calibration_data import load_calibration_input
 from prismaquant.streamed_model_identity import build_streamed_model_identity
 from prismaquant.digests import canonical_json_sha256
@@ -388,14 +388,14 @@ def test_reader_observations_without_selected_native_context_refuse(authority_ca
             authority_case['authority'], result, authority_case['authority']['runtime'])
 
 
-@pytest.mark.parametrize('axis', ['prismaquant_source_sha256', 'tessera_source_sha256',
+@pytest.mark.parametrize('axis', ['prismaquant_source_sha256',
     'container_content_sha256', 'modeling_source', 'model_class', 'profile', 'config',
     'versions', 'arithmetic', 'material_pipeline', 'native_runtime'])
 def test_producer_runtime_requires_its_independently_bound_complete_expectation(authority_case, axis):
     """Actual CPU runtime metadata, not a mock selected producer/source qualification."""
     observed = authority_case['packet']['runtime']
     expected = copy.deepcopy(observed)
-    if axis in ('prismaquant_source_sha256', 'tessera_source_sha256', 'container_content_sha256'):
+    if axis in ('prismaquant_source_sha256', 'container_content_sha256'):
         expected[axis] = '0' * 64
     elif axis in ('model_class', 'profile'):
         expected[axis] += '.other'

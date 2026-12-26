@@ -6,10 +6,9 @@ records three decisions Rob can accept or amend, the code delta that follows
 from each, and the tests that pin it. Every line reference was re-read on
 2026-09-18 against `origin/main` at `d6c336d346`.
 
-Related: debt D37 and D39 in `docs/ARCHITECTURE.md` §12;
-RobTand/prismaquant#570 (D39 leg b), #559, #716; RobTand/tessera#399 and
-#400; `docs/design/runtime_fixed_resource_admission.md` (the 2026-09-08
-producer contract this document extends, not replaces).
+See PrismaQuant #570, #559 and #716 and the
+[fixed resource contract](runtime_fixed_resource_admission.md).
+This design describes the accounting rules. Historical observations cannot qualify PQX.
 
 ## 0. One page for Rob
 
@@ -26,7 +25,7 @@ rules, and define "equal" as ownership, not arithmetic.** A boundary version
 (`prismaquant.transient_charge_boundary.v1`) is a PrismaQuant registry entry
 that names the native bound's own `composition` string
 (`sum_of_independent_peaks_including_output`) and the full-engine partition
-schema (`tessera.full_engine_resource_partition.v1`), and maps each transient
+schema (`pqx.full_engine_resource_partition.v1`), and maps each transient
 term to one owner. The table's context and the report both carry the name.
 "Equal" under v1 is a membership identity on the one measured assignment:
 every allocation made inside a unit's interval belongs to that unit, every
@@ -66,8 +65,8 @@ the rejected per-route-class alternative is written down in §4 so nobody
 rebuilds it by accident.
 
 **What it costs.** One full-engine run per (model, configuration) on a mixed
-artifact, in both `resources` and `timings` observation modes, plus the #399
-derivation layer in Tessera (§5). No GPU measurement is claimed here.
+artifact, in both `resources` and `timings` observation modes, plus the
+derivation layer in the producer (§5). No GPU measurement is claimed here.
 
 **What it refuses.** A table or report with no boundary, or with different
 boundaries; a report whose partition classifies a fixed-owned allocation inside
@@ -103,8 +102,7 @@ Measured slack on the 2026-09-18 capture: reserved 1,201,668,096 B against
 allocated 1,098,421,248 B, a slack of 103,246,848 B (9.40% of allocated).
 The registry records the decision as data (`device_budget`, §2.2). For the
 reserved witness to transfer from capture to serve, the configuration
-document must also record `PYTORCH_CUDA_ALLOC_CONF` (absent is a value);
-that is a Tessera configuration-document field, owed.
+document must also record `PYTORCH_CUDA_ALLOC_CONF`, including absence.
 
 ## 1. The quantities, exactly
 
@@ -114,7 +112,7 @@ that produces it.
 
 ### 1.1 A native operator row
 
-One row prices one `(unit, format)` from a Tessera native receipt
+One row prices one `(unit, format)` from a native receipt
 (`prismaquant/native_receipt_table.py:386-407`). Its transient fields:
 
 | Field | What it is | Interval | Bound |
@@ -125,8 +123,7 @@ One row prices one `(unit, format)` from a Tessera native receipt
 | `kv_bytes` | `0` (`:407`). | — | A native row sees no cache. |
 
 The torch increment is `torch.cuda.max_memory_allocated() - before` after
-`reset_peak_memory_stats()` around the apply (Tessera pinned tree
-`experiments/bench_native_operator.py:494-498`). `max_memory_allocated`
+`reset_peak_memory_stats()` around the apply. `max_memory_allocated`
 returns the `allocated_bytes.all.peak` statistic (installed torch 2.11.0
 `torch/cuda/memory.py:548`), which PyTorch documents against the separate
 `requested_bytes` statistic that excludes "allocation rounding" (`:297-299`).
@@ -153,9 +150,8 @@ Each allocation gets one `(owner_class, lifetime_class, unit)` from `_classify`
 - Ownership second. One supported class from `("fixed", "candidate", "kv")`
   (`:164`); `shared` and `unknown` classify nothing (`:167`).
 
-The producer derives `lifetime_scope` from the unit intervals it recorded
-(Tessera `experiments/full_engine_resources.py:985-990`). Its per-allocation
-`bytes` is the requested size from the allocator history (`:941-950`), and
+The producer derives `lifetime_scope` from the recorded unit intervals.
+The per-allocation `bytes` field gives the requested size from allocator history, and
 the ledger says so about itself: `torch_observed_live_peak_scope =
 "requested_allocation_bytes_excluding_allocator_rounding"` (`:1003`). The
 rounded block size is recorded beside it per allocation as
@@ -194,7 +190,7 @@ PrismaQuant may not assert how the serving runtime classified its bytes.
 Both producers already freeze their own rule as data: the native bound's
 `composition` string (`native_operator_panel.py:500`, a producer field the
 consumer compares verbatim) and the partition's schema name
-(`full_engine_resource_report.py:39`, `tessera.full_engine_resource_partition.v1`).
+(`full_engine_resource_report.py:39`, `pqx.full_engine_resource_partition.v1`).
 A boundary version is therefore a PrismaQuant registry entry that **pairs**
 those two producer-declared rules with an ownership map. PrismaQuant asserts
 nothing about the runtime; it asserts which pair of published rules its map is
@@ -217,7 +213,7 @@ the noun is the docstring's own phrase.
     "activation_bytes_is": "logical_input_shape_witness"
   },
   "full_engine": {
-    "partition_schema": "tessera.full_engine_resource_partition.v1",
+    "partition_schema": "pqx.full_engine_resource_partition.v1",
     "byte_extent": "requested_allocation_bytes_excluding_allocator_rounding",
     "returned_output_lifetime_class": "activation",
     "step_coverage_required": "complete"
@@ -318,8 +314,8 @@ interval.
 
 ### 3.1 Shared activations (the unit's input)
 
-During `u`'s interval the engine holds `u`'s input. In every architecture
-Tessera serves, that input is produced by a non-Linear op: layer norm for
+During `u`'s interval the engine holds `u`'s input.
+A preceding operation produces this input. Examples include layer norm for
 `q/k/v_proj` and `gate/up_proj`, attention for `o_proj`, the gated product for
 `down_proj`, the router dispatch for a routed expert. That op is fixed-owned,
 its output is allocated outside any unit interval, and its byte size does not
@@ -392,8 +388,7 @@ the composition. Decided 2026-09-18 (§0): the search charges the
 allocated-block composition; the ship gate compares the reserved extent on
 the exported point; the slack is a witness. v1 requires the report to observe
 both allocator readings at one instant as `observations.reservation_slack`
-(`allocated_bytes`, `reserved_bytes`, `sampled_at`, `scope`; the segment
-events at Tessera `full_engine_resources.py:931` already exist) and the
+(`allocated_bytes`, `reserved_bytes`, `sampled_at`, `scope`) and the
 consumer recomputes the difference (`reservation_slack_bytes`) rather than
 reading a slack the producer wrote. A report that does not observe it refuses
 by name (`reservation_slack_refusals`), so the witness the ship gate reads is
@@ -515,26 +510,15 @@ fixed charge is added at the end per `S`. Cheap to run, and useless until
 `F(S)` is measured for the mixed subsets, which is what (d) measures once for
 the full set. Nobody should build it before that measurement exists.
 
-## 5. The #399 derivation layer, as a plan
+## 5. Derive the fixed charges
 
-Tessera #400 merged the raw observer; #399 owns turning its capture into a
-report a gate can read. Today the analysis hard-sets the answer:
-`analyze_engine_resource_ledger` returns `status: incomplete`,
-`admission: not_implemented`, `fixed_resources: None`, `timings: None`,
-`full_model_fixed_resources_complete: False` (Tessera worktree
-`experiments/full_engine_resources.py:789-797`), and the timing observer
-emits `"timings": None, "admission": "not_implemented"`
-(`experiments/full_engine_timings.py:287`). The report consumer on the
-PrismaQuant side already refuses `prefill_ms`, `decode_ms` and
-`serialized_bytes` by name because no schema version carries them
-(`runtime_provenance.py:476, :924-931`).
+Reject incomplete reports. A missing timing measurement cannot support a zero charge.
+Require the producer to retain raw observations so the consumer can recompute each charge.
 
 ### 5.1 The report the observer must emit
 
-`tessera.full_engine_resource_report.v1`, extended in place (same schema
-name; the consumer's `_OBSERVATION_FIELDS` and `_PARTITION_FIELDS` grow, so
-an older report refuses on its missing fields by name rather than being read
-as a later one):
+The following fields describe the proposed extension to the v1 report.
+A consumer must reject older reports that lack the required fields.
 
 - `reference.transient_charge_boundary`: the boundary name the partition was
   classified against (§2.2).
@@ -597,7 +581,7 @@ that a producer number is a claim the consumer recomputes and never reads.
 
 | Piece | Repo |
 |---|---|
-| Observer, capture, ledger, positional classification, timing gaps, serialized extents, boundary stamp, report emission | Tessera (#399) |
+| Observer, capture, ledger, positional classification, timing gaps, serialized extents, boundary stamp, report emission | Runtime producer |
 | Boundary registry, identity checks 1 to 5, gate delta, route-class coverage, solver composition flag, context field, emitter exit 0 | PrismaQuant (this design) |
 | The mixed artifact, its configuration document, the 21-cell re-freeze | #570 option A, unchanged |
 
@@ -610,7 +594,7 @@ carries no reference stamp); the workspace row fields of §6.2 are not added
 (no receipt records them, and a field nothing writes is a default); §6.6
 item 3's timing refusal is the gate's existing `carries no timing partition`
 sentence; and the consumer additionally reads the
-`tessera.full_engine_resource_report.v2` envelope, which the coordinator put
+`pqx.full_engine_resource_report.v2` envelope, which the coordinator put
 in scope because the consumer refused v2 by schema string before any boundary
 logic ran. The v2 membership recomputation from `owner_views` is not
 implemented and is named by the consumer as its own gap.
@@ -642,7 +626,7 @@ implemented and is named by the consumer as its own gap.
   receipt's `composition` is the one v1 names, and refuses otherwise.
 - The scalar `RuntimeResources` gains optional `workspace_resident_bytes` and
   `workspace_sha256` on the same appear-only-when-set pattern, read from the
-  receipt when Tessera records them, so §3.4 has a field to land in.
+  receipt when the producer records them, so §3.4 has a field to land in.
 
 ### 6.3 Gate delta in `runtime_provenance._fixed_resource_refusals`
 
@@ -715,17 +699,15 @@ sentence). The implementing PR updates them to the named refusals and says so.
 
 ## 7. What this does not do
 
-- It does not price the fp4 route class. The 2026-09-18 `TESSERA_E2M1_K2`
-  cells are held by #715 (the panel stamp lacks the attested image scope) and
-  #717 (three of seven cells refuse on a one-code flip).
+- The September FP4 measurements lack the required image scope. Three of seven
+  cells failed the exact code check. They do not provide valid prices.
 - It does not stamp the executing image. #716 closed the binder for the
   native-cell driver; the production paths still owe
   `image_content_sha256`.
 - It does not touch the sealed GLM-5.3-Flash campaign, its pin, its
   configuration digest or any PrismaBuild action.
-- It does not weaken the Tessera menu gate. #572's residual stands: the
-  pinned contract attests one rung per family, so the DP's second axis is the
-  three route classes, not a rate sweep.
+- PACT search bounds do not prove that a device supports a given operator.
+  Require explicit evidence for each concrete device.
 - It does not change `admit_fixed_resources`, `build_runtime_resources`,
   `solve_runtime_frontier` or any test. The delta in §6 is a plan.
 - The reservation-slack question in §0 is decided (2026-09-18) and the

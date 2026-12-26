@@ -13,17 +13,17 @@ from prismaquant.measured_runtime_prices import RuntimeBinding
 from prismaquant.pact_exact_v2 import PlacementRule, exact_column
 from prismaquant.pact_quality_resolver import QualityScopeKey, ScopedSecondMomentResolver
 from prismaquant.pact_v2_binder import (
-    BlockOption, OperatorUse, PhysicalSchedule, PinnedFile, TraceEdge, WorkloadCaps, WorkloadSpec,
+    BlockOption, OperatorUse, PhysicalSchedule, PinnedFile, PQX_BYTE_SCOPE, TraceEdge, WorkloadCaps, WorkloadSpec,
     bind_commingling_plan, decode_workload, solve_and_publish_v2,
 )
 
-BF, FP8, FP4 = "TESSERA_BF16_K1", "TESSERA_E4M3_K1", "TESSERA_E2M1_K2"
+BF, FP8, FP4 = "PQ_BF16", "PQ_FP8", "PQ_FP4"
 QWEN4_IMAGE = ("192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:"
                "593d0337c08e3e02af8967725bef192ce3da29e97a4f62eaddb4ce9625d370bc")
-QWEN4_CODE = dict(tessera_commit="83b282dd4abbee2d92c022da5710ad2b4ea6e727",
+QWEN4_CODE = dict(pqx_commit="4" * 40,
                  serving_source_sha256="ac6ff3138cffc839b9d0bb9285869ec139949bd057cf369c8b34f093065f7d36")
 QWEN4_ARCH = "Qwen4MoeForConditionalGeneration"
-BF16_LAUNCH = ("tessera::fused_window_dense", "native_fused_window_dense_bf16")
+BF16_LAUNCH = ("fixture::fused_window_dense", "native_fused_window_dense_bf16")
 QKVZ_UNITS = tuple("model.layers.1.linear_attn.in_proj_" + suffix for suffix in ("qkv", "z"))
 QKVZ = QKVZ_UNITS[0] + "z"
 D, P = "generation", "prompt"
@@ -58,8 +58,8 @@ def price(ticks, *, hold=False):
 def receipt_fixture(root, *, ranks=1):
     source = pin(root, "trials", [0, 1, -1])
     scope = dict(checkpoint_kind="operator_fixture", checkpoint_sha256="1"*64, profile_sha256="2"*64,
-                 runtime_image_digest="sha256:"+"3"*64, tessera_commit="4"*40, contract_sha256="5"*64,
-                 kernel_build_sha256="6"*64, tessera_serve_mode="resident", tessera_e4m3_decode_once="1",
+                 runtime_image_digest="sha256:"+"3"*64, contract_sha256="5"*64,
+                 kernel_build_sha256="6"*64, serve_mode="resident",
                  forward_compiled=False, execution_mode="eager", runtime_flags={}, tensor_parallel=ranks,
                  rank_ownership=[f"rank{r}" for r in range(ranks)], structure="dense", phases=PHASES,
                  operators={}, fixed_launches={p: [] for p in PHASES}, routing_trace_sha256=None, routing_histogram={},
@@ -139,7 +139,7 @@ def member_prices(family, member, rungs, errors):
                     "source_weight": {**weights, "content_sha256": "a" * 64},
                     "rendered_weight": {**weights, "content_sha256": f"{rung:064x}"},
                     "activation": {"schema": "prismaquant.joint_aura.activation.v1",
-                                   "quantizes_input": family != "TESSERA_BF16_K1",
+                                   "quantizes_input": family != "PQ_BF16",
                                    "activation_max_abs": 2.0, "input_global_scale": 1.0},
                     "arithmetic": arithmetic, "probe_identity_sha256": probe_sha}
         components = [dict(activation=0.0, weight=float(w) - 0.5, mixed=0.5, total=float(w)) for w in (error, 0)]
@@ -185,7 +185,7 @@ def build_menu_case(tmp_path):
             register(wire, key, op_row(family, "attn.qk", ("q", "k"), qs))
             uses[tuple(sorted(fmts.items()))] = (OperatorUse(key, "attn.qk", tuple(roles)),)
             ids = {m: resolved[m, q].row["joint_operator_identity_sha256"] for m, q in zip(roles, qs)}
-            binding = RuntimeBinding(fmts, ids, dict.fromkeys(roles, (1024, 1024)), "TSRFUSE1 per_member")
+            binding = RuntimeBinding(fmts, ids, dict.fromkeys(roles, (1024, 1024)), "pact_v2 per_member")
             size = CELLS * sum(qs) // 2048
             bindings.append(MeasuredTuplePrice(binding, size, (size + 2 * decoded,), time))
         result = compose_enumerated_domain("attn.qk", roles, bindings, phases=tuple(PHASES))
@@ -222,53 +222,18 @@ def one_block(root, wire, option, **schedule_args):
     return Case(root, wire, replace(schedule, **schedule_args))
 
 
-def historical_frontier_inputs(tmp_path):
-    wire = receipt_fixture(tmp_path)
-    menu = []
-    for loss, size, rung in ((0, 1, 1024), (1, 0, 512)):
-        key = f"op-{rung}"
-        register(wire, key, op_row(BF, "x", ("x",), (rung,)))
-        menu.append(BlockOption({"x": BF+f"_R{rung}"}, loss, size, {D: 0}, (OperatorUse(key, "x", ("x",)),),
-                                (0,), (0,), (0,)))
-    wire["checkpoint_rows"] = [dict(phase=D, active_set=[BF], price=price(0))]
-    return one_block(tmp_path, wire, menu[0], blocks=(tuple(menu),)).inputs(goal="frontier")
-
-
-def mcw1_unit(N, D, kind, k_hot, k_cold=None, split_row=0, carried_rows=()):
-    """A valid MCW1 v1.4 unit in the Tessera D12 layout: FP16 scales of 1.0, zero labels and, in each carried row,
-    one carry with root code 0 in tile 0. A carried tile holds ceil(nb/32) mask words and one code, padded to 4 bytes."""
-    import struct
-
-    k_cold = k_hot if k_cold is None else k_cold
-
-    def align(n):
-        return -(-n // 256) * 256
-
-    def stride(k):
-        return 4 * -(-(D * k) // 64)
-    ntile, carried = -(-(D // 8) // 256), set(carried_rows)
-    segment = struct.pack("<I", 1) + bytes(4 * -(-min(256, D // 8) // 32) - 4) + b"\0"
-    segment += bytes(-len(segment) % 4)
-    words = [0]
-    for row in range(N):
-        for tile in range(ntile):
-            words.append(words[-1] + (len(segment) // 4 if kind and tile == 0 and row in carried else 0))
-    carry = 4 * words[-1]
-    labels = split_row * stride(k_hot) + (N - split_row) * stride(k_cold) + 16
-    labels_offset = 256 + align(2 * N)
-    end = labels_offset + align(labels)
-    hdr_offset = hdr_bytes = blob_offset = blob_bytes = 0
-    if kind:
-        hdr_offset, hdr_bytes = end, 4 * (N * ntile + 1)
-        blob_offset, blob_bytes = hdr_offset + align(hdr_bytes), carry + 16
-        end = blob_offset + align(blob_bytes)
-    out = bytearray(end)
-    out[:256] = struct.pack("<4sHHIIIBBBBIIIBBHQ9QI", b"MCW1", 1, 4, 4 if split_row else 0, N, D,
-                            0 if split_row else k_hot, kind, 0, 0, ntile, stride(k_hot), split_row, k_hot, k_cold, 0,
-                            split_row * stride(k_hot), 256, 2 * N, labels_offset, labels, hdr_offset, hdr_bytes,
-                            blob_offset, blob_bytes, end, stride(k_cold)).ljust(256, b"\0")
-    out[256:256 + 2 * N] = struct.pack("<H", 0x3C00) * N
-    if kind:
-        out[hdr_offset:hdr_offset + hdr_bytes] = struct.pack(f"<{len(words)}I", *words)
-        out[blob_offset:blob_offset + carry] = segment * (carry // len(segment))
-    return bytes(out)
+def historical_frontier_inputs(tmp_path, names=("x",), *, rates=(4, 3), goal="frontier"):
+    units = {name: dict(structure="dense", in_features=128, out_features=128) for name in names}
+    blocks = []
+    for name in names:
+        menu = []
+        for loss, rate in enumerate(rates):
+            # A 128 x 128 trellis, two FP16 scale vectors and a disk-only I32 marker.
+            resident = 2048 * rate + 512
+            menu.append(asdict(BlockOption({name: f"EXL3_K{rate}"}, loss, resident + 4, {"1": 0},
+                                           (), (resident,), (0,), (0,))))
+        blocks.append(menu)
+    fixed = dict(fixed_wire=0, fixed_resident=[0])
+    schedule = dict(lane="pqx", byte_scope=PQX_BYTE_SCOPE, units=units, blocks=blocks, fixed=fixed, **fixed)
+    return dict(schedule=pin(tmp_path, "menu", schedule), workload=decode_workload(), caps=WIDE,
+                objective="decode_ms", goal=goal)

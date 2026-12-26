@@ -3,7 +3,7 @@
   "reviewed_utc": "2026-09-09",
   "scope": "Read-only audit of retained native artifacts, logs, listed producer source hashes and KL summaries; no new native execution.",
   "full_panel": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/tr3-exl3-full-02/full-vocabulary-kl.json",
+    "path": "glm-canonical-census-20260908/tr3-exl3-full-02/full-vocabulary-kl.json",
     "sha256": "aec1930207bd18e680727ab4fac09515f30462443946dc8a87b723405f8d6ee5",
     "bytes": 1730734,
     "windows": 25,
@@ -20,7 +20,7 @@
     }
   },
   "qualification": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/tr3-exl3-full-02/native-hook-qualification.json",
+    "path": "glm-canonical-census-20260908/tr3-exl3-full-02/native-hook-qualification.json",
     "sha256": "a92681e51cd5a361b7fd9ca139c217f328ec07e248c4c01553935f4c1f75d574",
     "bytes": 300437,
     "windows": 1,
@@ -37,7 +37,7 @@
     }
   },
   "repeatability": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/tr3-exl3-repeatability-03/repeatability.json",
+    "path": "glm-canonical-census-20260908/tr3-exl3-repeatability-03/repeatability.json",
     "sha256": "3ffd86be50092261d31cca61877822cb007d327207b41d2d52d4d605e41090a6",
     "bytes": 42004958,
     "means": [

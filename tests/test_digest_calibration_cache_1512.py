@@ -1,4 +1,4 @@
-"""Golden byte tests for the tessera_calibration_cache digest consolidation (PQ #1512).
+"""Golden byte tests for the calibration_capture_cache digest consolidation (PQ #1512).
 
 The fixture records the OLD outputs of every consolidated site, captured on the
 pre-change tree (ratchet head bddf455bdba) by a PrismaBuild run of the golden
@@ -23,8 +23,8 @@ from prismaquant.digests import (
     indent2_json_file_bytes,
     text_sha256hex,
 )
-from prismaquant import tessera_calibration_cache as calibration_cache
-from prismaquant.tessera_calibration_cache import (
+from prismaquant import calibration_capture_cache as calibration_cache
+from prismaquant.calibration_capture_cache import (
     _load_execution,
     fold_load_receipt,
     merge_load_execution,

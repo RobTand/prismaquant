@@ -215,34 +215,6 @@ def test_split_format_group_fused_units_resolve_through_the_projection():
     ) == ()
 
 
-# `test_a_sidecar_alias_map_is_empty_without_a_published_sidecar` was deleted
-# on 2026-09-02. It pinned `completeness._dspark_sidecar_aliases`, the opt-in
-# resolver for the DSpark CB sidecar's physical->construction alias map. The
-# sidecar was a Gridbook codebook-lane artifact and the resolver went to
-# archive/gridbook_lane_2026-09-02/ with the lane; nothing publishes a
-# `dspark_cb_sidecar` record any more.
-
-
-# --- THE FIFTH NAMESPACE: DSpark physical vs construction — REMOVED --------
-#
-# Deleted on 2026-09-02 with the Gridbook codebook lane
-# (archive/gridbook_lane_2026-09-02/). The section covered the DSpark CB
-# sidecar: a draft ships its tensors as `mtp.{stage}.<tail>` while vLLM builds
-# those blocks as body layers past the end of the body, so the CB exporter
-# wrote their config-group targets as
-# `model.layers.{num_hidden_layers+stage}.<tail>`
-# (`_cb_target_name` -> `dspark_cb_construction_target_for_physical_output`).
-# The three tests here proved the completeness bridge resolved that spelling
-# on a declared sidecar, refused it for the wrong stage, and stayed inert
-# everywhere else.
-#
-# The exporter that wrote those targets, the resolver that read them, and the
-# `dspark_cb_sidecar` provenance record are all archived; the `mtp.dspark`
-# shipcard slot went with them. Nothing produces a DSpark CB sidecar, so the
-# bridge has no artifact to bridge. The other four namespaces in this file are
-# unaffected and still run.
-
-
 @pytest.fixture()
 def no_profile(monkeypatch):
     """The bridge is architecture arithmetic, not a profile map: it must work

@@ -33,7 +33,7 @@ def wheel(monkeypatch, tmp_path):
 
 
 def test_select_without_catalog_engine():
-    low, high = "TESSERA_BF16_K1_R1024", "TESSERA_BF16_K1_R2048"
+    low, high = "PQ_BF16_R1024", "PQ_BF16_R2048"
     file = dict(bytes=4, sha256="a" * 64)
     empty = dict(shards=[], resident_bytes=0, params=0)
     table = codec.encoded(dict(

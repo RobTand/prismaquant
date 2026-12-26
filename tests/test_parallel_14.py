@@ -22,9 +22,8 @@ from types import MappingProxyType, SimpleNamespace
 import pytest
 
 from prismaquant import pact_campaign_control as control, pact_release_master as release, pact_v2_binder as binder, pact_v2_block as block
-from prismaquant import pact_stage2_affine as affine, pact_v2_mixed_domain as mixed
+from prismaquant import pact_stage2_affine as affine, pact_campaign_mixed as mixed
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
-from prismaquant.fused_tuple_pruner import RoleAlternative, _sharing_mode
 from prismaquant.pact_campaign_roles import format_lane
 from prismaquant.pact_continuous_surface import Choice, water_fill
 from prismaquant.pact_frontier_acquisition import propose
@@ -33,8 +32,7 @@ from prismaquant.pact_release_schedule import share_releases, verified_release_r
 from prismaquant.pact_release_sharing import ReleaseBlock, ReleaseOption
 from prismaquant.pact_v2_block import MapTask, checked_map
 from prismaquant.select_validated_frontier import _rank, _surrogate_pairs, worst_rank_inversion
-from tests.pact_mixed_fixtures import dense_case, dense_catalog, dense_times, routed_case, routed_catalog_and_times, seal
-from tests.pact_v2_fixtures import BF, D, WIDE, build_menu_case, pin
+from tests.pact_v2_fixtures import BF, WIDE, build_menu_case, historical_frontier_inputs, pin
 
 def thread_map(workers, fn, items):
     with ThreadPoolExecutor(workers) as pool:
@@ -67,7 +65,7 @@ def reversed_map(fn, items, exits=None):
 
 def historical_releases():
     """The recorded five-cap Blackwell release problem of 232 blocks."""
-    source = json.loads(gzip.decompress(Path("tests/fixtures/pact_v86_blackwell_block_prices.json.gz").read_bytes()))
+    source = json.loads(gzip.decompress(Path("tests/fixtures/pact_blackwell_block_prices.json.gz").read_bytes()))
     blocks, payload = {}, {}
     for name, entries in source["blocks"].items():
         menu = []
@@ -85,7 +83,7 @@ def one_block_schedule(rows):
     """``(schedule, catalog, plan, members)`` of one block from ``(resident bytes, loss, rate, wire bytes)`` rows."""
     options, catalog = [], {}
     for size, loss, rate, wire in rows:
-        fmt, digest = f"TESSERA_E4M3_K1_R{rate}", bytes_sha256hex(bytes([rate % 251]) * wire)
+        fmt, digest = f"PQ_FP8_R{rate}", bytes_sha256hex(bytes([rate % 251]) * wire)
         catalog[fmt] = {"w": dict(blob_sha256=digest, source_wire_sha256=digest, blob_bytes=wire)}
         options.append(dict(operators=[dict(module="b")], assignment={"w": fmt}, resident_bytes=[size], wire_bytes=wire, loss=loss))
     return (dict(scope_digest="e" * 64, blocks=[options], fixed_resident=[0], fixed_wire=0), catalog,
@@ -333,74 +331,51 @@ def test_a_cap_of_the_sharing_policy_is_checked_too():
 
 
 # --------------------------------------------------------------------------------------------- menus and cases
-def _same_menus(left, right):
-    assert left == right  # Dataclass equality: exact loss and duration tokens, option order, admitted formats.
-    for a, b in zip(left, right, strict=True):
-        assert [(o.loss, dict(o.phase_ms), list(o.assignment.items()), o.resident_bytes, o.wire_bytes) for o in a.options] == [
-            (o.loss, dict(o.phase_ms), list(o.assignment.items()), o.resident_bytes, o.wire_bytes) for o in b.options]
-        assert a.tuple_extensions == b.tuple_extensions
+def _pqx_menu(kind):
+    if kind == "dense":
+        units = {"q": dict(structure="dense", in_features=128, out_features=128)}
+    else:
+        units = {f"layer.experts.{e}.down": dict(structure="routed_moe", in_features=128, out_features=128,
+                                                moe_role=["layer", e, "down"]) for e in range(2)}
+    costs = {name: {"BF16": dict(b2=0), "EXL3_K2": dict(b2=2)} for name in units}
+    return list(mixed.pqx_block_options(units, costs, gated=True, degree=1, phase_ms={"1": "0.025"},
+                                        compat_profile="extended", must_understand=("per_expert_mixed_k",)))
 
 
-@pytest.mark.parametrize("roles", [("gate", "up"), ("q", "k", "v")])
-def test_dense_menus_do_not_depend_on_the_map(tmp_path, processes, roles):
-    raw, uses, losses, blobs = dense_case(tmp_path, roles)
-    receipt, _ = seal(tmp_path, raw)
-    use, = uses
-    spec = mixed.DenseMixedSpec(roles)
-    args = (spec, receipt, use.module, use.members, receipt.scope.operators[use.operator].alias, losses,
-            dense_catalog(uses, blobs), blobs, dense_times(uses))
-    expected = mixed.compose_spec_menus(*args)
-    assert len(expected[0].options) > 1
-    for run in (*THREADS.values(), *processes.values()):
-        _same_menus(mixed.compose_spec_menus(*args, ordered_map=run), expected)
+def _routed_tiers(target):
+    from prismaquant.pact_routed_tiered_dp import solve_tiered_per_expert_dp
+    return solve_tiered_per_expert_dp([.5, .5], [[10, 6, 1], [3, 2, 1]], target).expert_rungs
 
 
-@pytest.mark.parametrize("granularity", ["per_projection", "per_expert"])
-def test_routed_menus_do_not_depend_on_the_map(tmp_path, processes, granularity):
-    receipt, _, uses, losses, blobs, _ = routed_case(tmp_path, BF, 2, granularity == "per_expert")
-    frames, times = routed_catalog_and_times(receipt, uses, blobs)
-    use, = uses
-    args = (mixed.RoutedMixedSpec(granularity), receipt, use.module, use.members,
-            receipt.scope.operators[use.operator].alias, losses, frames, blobs, times)
-    expected = mixed.compose_spec_menus(*args)
-    assert expected[0].options
-    for run in (*THREADS.values(), *processes.values()):
-        _same_menus(mixed.compose_spec_menus(*args, ordered_map=run), expected)
-
-
-def test_each_scope_gets_the_sharing_policy_of_the_builder_and_scopes_never_nest_a_map(monkeypatch):
-    """Two format scopes: the map runs the scopes and each scope runs its options in turn. One scope: the reverse."""
-    seen = []
-
-    def compose(receipt, uses, *args, ordered_map, **options):
-        seen.append((uses[0].operator, _sharing_mode(False), ordered_map))
-        return uses[0].operator
-
-    monkeypatch.setattr(mixed, "compose_routed_moe_mixed_options", compose)
-    ops = {key: SimpleNamespace(modules=("m",), alias="a", rank=0, structure="dense", format_scope=("family", key, "act"))
-           for key in "xy"}
-    run = partial(thread_map, 2)
-    for keys in ("xy", "x"):
-        receipt = SimpleNamespace(scope=SimpleNamespace(operators={k: ops[k] for k in keys}),
-                                  fused_models=[SimpleNamespace(operator=k, kind="routed_class_additive_v1") for k in keys])
-        with RoleAlternative.sharing_scope(True):
-            menus = mixed.compose_spec_menus(mixed.RoutedMixedSpec("per_expert"), receipt, "m", ("r",), "a", {}, {}, {}, {},
-                                             ordered_map=run)
-        assert menus == tuple(keys)
-        assert sorted(seen, key=lambda row: row[0]) == [(k, True, run if keys == "x" else map) for k in keys]
-        seen.clear()
-    assert _sharing_mode(False) is False
+def test_pqx_menus_and_routed_tiers_keep_the_ordered_answers(processes):
+    for fn, tasks in ((_pqx_menu, [("q", "dense"), ("experts", "routed")]), (_routed_tiers, [(n, n) for n in (512, 640, 768)])):
+        expected = checked_map(map, fn, tasks)
+        if fn is _pqx_menu:
+            dense, routed = expected
+            assert len(dense) == 1 and len(routed) == 2
+            for bf, trellis in dense + routed:
+                assert (bf["wire_bytes"], bf["loss"], bf["phase_ms"]["1"]) == (32768, "0", "1/40")
+                assert (trellis["loss"], trellis["wire_bytes"]) == ("2", 4612)
+        else:
+            assert expected == [(512, 512), (768, 512), (768, 768)]
+        for run in (*THREADS.values(), *processes.values()):
+            assert checked_map(run, fn, tasks) == expected
+        _refuses(lambda run: checked_map(run, fn, tasks))
+        old = _replay()
+        checked_map(old, fn, tasks)
+        with pytest.raises(ValueError, match="the ordered map lost"):
+            checked_map(old, fn, tasks)
 
 
 def test_schedule_blocks_and_batched_cases_do_not_depend_on_the_map(tmp_path, processes):
-    menu = build_menu_case(tmp_path)
-    inputs = menu.inputs()
+    physical = build_menu_case(tmp_path).inputs()["schedule"]
+    inputs = historical_frontier_inputs(tmp_path, ("q", "k", "v"))
     cases = [inputs | dict(caps=binder.replace(WIDE, latency_ms=cap)) for cap in ("0.135", "0.2", None)]
     expected = [codec.encoded(d) for d in binder.solve_and_publish_batch_v2(cases)]
     assert expected == [codec.encoded(binder.solve_and_publish_v2(**case)) for case in cases]
-    schedule = binder.PhysicalSchedule.read(inputs["schedule"])
+    schedule = binder.PhysicalSchedule.read(physical)
     for run in (*THREADS.values(), *processes.values()):
-        assert binder.PhysicalSchedule.read(inputs["schedule"], ordered_map=run) == schedule
+        assert binder.PhysicalSchedule.read(physical, ordered_map=run) == schedule
         assert [codec.encoded(d) for d in binder.solve_and_publish_batch_v2(cases, ordered_map=run)] == expected
 
 
@@ -408,15 +383,18 @@ def test_threads_keep_the_shared_plan_of_a_replay_cache(tmp_path, monkeypatch):
     menu = build_menu_case(tmp_path)
     inputs = menu.inputs()
     scope = pin(tmp_path, "scope", inputs["expected_scope"])
-    cached = inputs | dict(expected_scope=scope, replay_cache=binder.ReplayBindingCache(inputs["receipt"], inputs["schedule"], scope))
-    cases = [cached | dict(caps=binder.replace(WIDE, latency_ms=cap)) for cap in ("0.135", "0.2", "0.3")]
-    plans, solve = [], binder.solve_pact_v2_batch
-    monkeypatch.setattr(binder, "solve_pact_v2_batch", lambda items, **kw: plans.append({id(p.plan) for p, *_ in items}) or solve(items, **kw))
-    expected = [codec.encoded(d) for d in binder.solve_and_publish_batch_v2(cases)]
+    cache = binder.ReplayBindingCache(inputs["receipt"], inputs["schedule"], scope)
+    caps = [binder.replace(WIDE, latency_ms=cap) for cap in ("0.135", "0.2", "0.3")]
+
+    def bind(cap):
+        return cache.bind(inputs["workload"], cap, "decode_ms", False, None).problem
+
     for run in THREADS.values():
-        assert [codec.encoded(d) for d in binder.solve_and_publish_batch_v2(cases, ordered_map=run)] == expected
-    assert {len(p) for p in plans} == {1}  # One engine run for all cases.
-    bad = [cases[0], cases[1] | dict(objective="first"), cases[2] | dict(objective="last")]
+        problems = list(run(bind, caps))
+        assert len({id(p.plan) for p in problems}) == 1
+        assert [Fraction(p.caps.latency, p.ticks_per_ms) for p in problems] == [Fraction(c.latency_ms) for c in caps]
+    pqx = historical_frontier_inputs(tmp_path)
+    bad = [pqx, pqx | dict(objective="first"), pqx | dict(objective="last")]
     for run in THREADS.values():
         with pytest.raises(ValueError, match="objective or goal: first"):
             binder.solve_and_publish_batch_v2(bad, ordered_map=run)
@@ -456,29 +434,33 @@ def test_read_ahead_holds_at_most_one_window_and_stops_with_its_caller():
 class Weights(dict):
     """The artifact of an arm. ``asked`` gets its name when the control reads its recorded digest."""
     def __init__(self, name, asked):
-        super().__init__(weight_content_sha256="recorded")
+        super().__init__(weight_content_sha256="recorded", quantizable_params=1)
         self.name, self.asked = name, asked
 
     def __getitem__(self, key):
-        self.asked.append(self.name)
+        if key == "weight_content_sha256":
+            self.asked.append(self.name)
         return super().__getitem__(key)
 
 
 @pytest.fixture
 def fill(tmp_path, monkeypatch):
     """``fill(digest)`` runs ``fill_control`` with that hash of a checkpoint and gives the arms whose record was read."""
-    pytest.importorskip("tessera.uniform_control")
     monkeypatch.setattr(control, "require_spark_host", lambda: None)
-    monkeypatch.setattr(control, "read_pin", lambda *_: dict(control={}))
+    monkeypatch.setattr("prismaquant.pact_v2_promotion.validated_pact_v2_receipt",
+                        lambda _: SimpleNamespace(pqx={"selected": {}, "control": {}}))
+    for path in ("one", "two", "out/p"):
+        (tmp_path / path).mkdir(parents=True)
+    (tmp_path / "out/p/admitted.json").write_text("{}")
 
     def run(digest):
         asked = []
         monkeypatch.setattr(control, "served_weight_digest", digest)
         arms = dict(p=dict(kind="pact", artifact=Weights("candidate", asked)), u=dict(kind="uniform", artifact=Weights("control", asked)))
-        spec = dict(control="u", candidate_dir="one", control_dir="two", control_plan_report={})
-        with pytest.raises(ValueError, match="shipcard checkpoint differs"):
+        spec = dict(control="u", candidate_dir="one", control_dir="two")
+        with pytest.raises(ValueError, match="selected differs from the promoted PQX"):
             control.fill_control(spec, tmp_path, tmp_path / "out", "p", arms)
-        assert not (tmp_path / "out").exists()
+        assert not (tmp_path / "out/control-measured.json").exists()
         return asked
     return run
 
@@ -631,40 +613,13 @@ def test_a_duplicate_cap_refuses_the_solve_and_the_check_takes_no_map():
 
 
 def test_faulty_maps_cannot_change_a_schedule_or_a_document(tmp_path):
-    inputs = build_menu_case(tmp_path).inputs()
+    physical = build_menu_case(tmp_path).inputs()["schedule"]
+    inputs = historical_frontier_inputs(tmp_path, ("q", "k"))
     cases = [inputs | dict(caps=binder.replace(WIDE, latency_ms=cap)) for cap in ("0.135", "0.2", None)]
     blocks = json.loads(Path(inputs["schedule"].path).read_bytes())["blocks"]
     assert len(blocks) > 1
-    _refuses(lambda run: binder.PhysicalSchedule.read(inputs["schedule"], ordered_map=run))
+    _refuses(lambda run: binder.PhysicalSchedule.read(physical, ordered_map=run))
     _refuses(lambda run: binder.solve_and_publish_batch_v2(cases, ordered_map=run))
-
-
-def test_faulty_maps_cannot_change_a_menu(tmp_path):
-    raw, uses, losses, blobs = dense_case(tmp_path, ("gate", "up"))
-    receipt, _ = seal(tmp_path, raw)
-    use, = uses
-    alias = receipt.scope.operators[use.operator].alias
-    dense = (mixed.DenseMixedSpec(("gate", "up")), receipt, use.module, use.members, alias, losses, dense_catalog(uses, blobs), blobs, dense_times(uses))
-    _refuses(lambda run: mixed.compose_spec_menus(*dense, ordered_map=run))
-
-
-def test_faulty_maps_cannot_drop_a_captured_routed_tuple(tmp_path, monkeypatch):
-    receipt, _, uses, losses, blobs, _ = routed_case(tmp_path, BF, 2, True)
-    frames, times = routed_catalog_and_times(receipt, uses, blobs)
-    use, = uses
-    args = (mixed.RoutedMixedSpec("per_expert"), receipt, use.module, use.members, receipt.scope.operators[use.operator].alias, losses, frames, blobs, times)
-    sizes = []
-    mixed.compose_spec_menus(*args, ordered_map=lambda fn, items: sizes.append(len(items)) or list(map(fn, items)))
-    assert sizes[0] >= 1
-    _refuses(lambda run: mixed.compose_spec_menus(*args, ordered_map=run), [f for f in FAULTS if sizes[0] > 1 or f not in ("duplicate", "swapped")])
-
-
-def test_faulty_maps_cannot_change_the_menu_of_a_scope(monkeypatch):
-    monkeypatch.setattr(mixed, "compose_routed_moe_mixed_options", lambda receipt, uses, *args, **options: uses[0].operator)
-    ops = {key: SimpleNamespace(modules=("m",), alias="a", rank=0, structure="dense", format_scope=("family", key, "act")) for key in "xy"}
-    receipt = SimpleNamespace(scope=SimpleNamespace(operators=ops),
-                              fused_models=[SimpleNamespace(operator=k, kind="routed_class_additive_v1") for k in "xy"])
-    _refuses(lambda run: mixed.compose_spec_menus(mixed.RoutedMixedSpec("per_expert"), receipt, "m", ("r",), "a", {}, {}, {}, {}, ordered_map=run))
 
 
 def test_faulty_maps_cannot_change_a_proposal():
@@ -698,7 +653,7 @@ def test_the_package_does_not_change_the_pickling_of_read_only_maps():
     import inspect
 
     code = ("import copy, dataclasses, pickle\nfrom copy import deepcopy\nfrom types import MappingProxyType\n" + inspect.getsource(_pickling)
-            + "before = _pickling()\nimport prismaquant.pact_release_schedule, prismaquant.pact_v2_binder, prismaquant.pact_v2_mixed_domain\n"
+            + "before = _pickling()\nimport prismaquant.pact_release_schedule, prismaquant.pact_v2_binder, prismaquant.pact_campaign_mixed\n"
             "assert _pickling() == before, (before, _pickling())\nprint(*before, sep='\\n')\n")
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
@@ -764,8 +719,8 @@ def _replay():
 
 
 def test_previous_bind_cannot_attest_a_new_mode_or_receipt(tmp_path):
-    inputs = build_menu_case(tmp_path).inputs()
-    for override in (dict(mode="invalid-mode"), dict(receipt=None)):
+    inputs = historical_frontier_inputs(tmp_path)
+    for override in (dict(mode="invalid-mode"), dict(receipt=inputs["schedule"])):
         run = _replay()
         binder.solve_and_publish_batch_v2([inputs], ordered_map=run)
         with pytest.raises(ValueError, match="the ordered map lost"):

@@ -21,7 +21,7 @@ TODO after PR A: switch the graph job from the Python-import bridge to Bazel's
 The selector follows reverse imports, relative imports,
 test helpers, and literal repository paths. A change it cannot explain selects the
 full population. Changes to gate tooling, workflows, conftest files, pytest configuration,
-constraints, dependency declarations, or the Tessera pin select the full population.
+constraints or dependency declarations select the full population.
 Non-Python runtime files under `prismaquant/` or `tools/`, and `run-pipeline.sh`,
 also select the full population. Missing or deleted non-documentation paths select
 the full population even when a test names a same-named temporary fixture.
@@ -99,8 +99,7 @@ exactly once. Initial placements start on ARM in both modes; full workflow rerun
 swap the architecture assigned to every shard.
 
 The runners are GitHub-hosted `ubuntu-24.04` and `ubuntu-24.04-arm`. CI uses no
-fleet admission or fleet runner. Python 3.12, CPU torch, the resolved Tessera
-commit, and `uv pip install -c .github/ci-constraints.txt -e '.[test]'`
+fleet admission or fleet runner. Python 3.12, CPU torch, and `uv pip install -c .github/ci-constraints.txt -e '.[test]'`
 preserve the existing CPU installation. The retired execution system's client is
 no longer a dependency: no dependency group installs it and tests that drove it were
 ported to the native stack or deleted.
@@ -158,8 +157,8 @@ Assertion failures and hard pytest or process timeouts still fail, with no
 budget rerun. Missing verdicts retain the infrastructure retry policy above.
 Rob changed time overruns to warnings on 2026-11-03 because rerunning slow tests
 adds load to the shared executors. The budget-growth policy below still applies.
-Four files have measured `file_seconds` exceptions: the duplication baseline,
-`tessera_legal_domain`, `quality_prefill_dry_run`, and `tessera_campaign`. Their module fixtures or
+The gate lists measured `file_seconds` exceptions in `tools/ci/gate_budget.json`.
+For these files, module fixtures or
 cached derivations charge setup to whichever test runs first on a worker. Each
 file limit covers the sum of all JUnit setup, call, and teardown durations across
 all shards. The aggregate warns when that sum exceeds the file limit. The hosted
@@ -236,8 +235,8 @@ base64 and URL-encoded values, including gzip members, and never prints values.
 It uses standard-library `compression.zstd` when available; otherwise zstd is
 reported as "not scanned". Unset/empty secrets do not fail fork PRs. Exit 1
 means a detected value; exit 75 means unreadable or incomplete input.
-Vendor the core and SHA-256 pin in step across PrismaQuant, TL3
-and Tessera. Static tests reject secret command-line flags and expressions
+Keep the core and SHA-256 pin in sync across PrismaQuant and TL3.
+Static tests reject secret command-line flags and expressions
 outside step-level `env`. Authentication belongs in the external
 `~/.config/buildbuddy/bazelrc` or a Python API client's environment-fed HTTP header.
 
@@ -257,7 +256,7 @@ python tools/ci/gate_partition.py shard --files-from files.txt \
 ```
 
 Agents submit development tests through admitted Flux jobs from a committed, detached
-worktree. The interpreter must match `tools/resolve_tessera_dev_pin.py`.
+worktree.
 Submit the gate contracts as admitted Flux jobs (see the flux skill); the file list is:
 
 ```text

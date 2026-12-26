@@ -10,12 +10,7 @@ across fused siblings. It computes the canonical mapping digest stored in
 quantization and dequantization functions here as a reference for serving
 arithmetic.
 
-Old artifacts can lack both the contract record and scalar tensors; legacy
-native artifacts may carry an unversioned/defaultable scalar.  Both remain
-readable by their baseline paths.  No live exporter emits the versioned
-contract record: the CB export path retired with the Gridbook lane
-(``archive/gridbook_lane_2026-09-02/``), and the legacy native config
-claims no versioned fused contract.
+The native loader can also read old artifacts without versioned scalar records.
 """
 from __future__ import annotations
 
@@ -72,7 +67,7 @@ FP4_GROUP_SIZE = 16
 SERVED_QUANTIZER_BACKEND_MODEL = "prismaquant_model"
 SERVED_QUANTIZER_BACKEND_REGISTERED_OP = "registered_scaled_fp4_quant"
 #: The operator's registered name, spelled once.  Its home is the ``_C``
-#: namespace vLLM's extension registers into; nothing here imports Tessera.
+#: namespace of the vLLM extension.
 SERVED_QUANTIZER_OP = "scaled_fp4_quant"
 #: The implementation of the registered-operator leg's dequantisation: the
 #: operator decides the codes, and these two Triton kernels
@@ -97,11 +92,11 @@ INPUT_GLOBAL_SCALE_POLICY_METADATA_KEY = "input_global_scale_policy"
 # ---------------------------------------------------------------------------
 # What a static ``input_global_scale`` MAPS onto is a second question beside
 # the policy that produced each value.  PrismaQuant prices one scale per unit,
-# so on the Tessera routed NVFP4 wire it prices one per EXPERT projection.
+# so for routed NVFP4 weights it prices one per EXPERT projection.
 # The routed stage it would execute on takes one activation scale per
 # ``(module, stage)`` -- the minimum ``input_global_scale`` of the group, w13
 # and w2 separately.  Scope of that statement: vLLM FLASHINFER_CUTLASS behind
-# Tessera #507's ``nvfp4_moe_route``, read from source and from the probe
+# the routed NVFP4 kernel, read from source and from the probe
 # receipt ``nvfp4_moe_oracle_probe_spark_a5424378.json``.  It is prose, and no
 # gate reads it; the design note
 # ``docs/design/routed_executed_scale_grouping_2026-09-14.md`` carries the
@@ -139,7 +134,7 @@ def _served_nvfp4_act_qdq_enabled() -> bool:
     Closes the M18-residual/C1 measurement gap the 2026-07-02 audit flagged;
     default-off pending a served correlation study (the dynamic path is the
     long-standing screen baseline).  A spec whose contract says
-    ``measured_as_served`` (a Tessera W4A4 rung) does not consult this lever:
+    ``measured_as_served`` (a static W4A4 rung) does not consult this lever:
     the served oracle is its only measurement."""
     return os.environ.get(
         "PRISMAQUANT_NVFP4_ACT_EMULATE_SERVED_SCALES", "0") == "1"
@@ -333,9 +328,7 @@ def routed_static_scale_grouping(unit_names, *, profile=None) -> dict | None:
     absence.  A per-expert name that does not resolve to a ``(module, stage)``
     group raises: it cannot be declared anything.
 
-    The one producer of the declaration; the allocator
-    (``joint_served_activation.priced_static_scales``) and selected-wire completion
-    (``tessera_materialization``) both call it (#624).
+    The allocator uses this declaration to price static scales.
     """
 
     routed = False
@@ -367,7 +360,7 @@ def routed_executed_max_abs(
     ``(effective, declaration)``.  The routed stage takes one activation scale
     per ``(module, stage)`` -- ``min_e G_e``, equivalently the largest ``amax``
     of the group, w13 and w2 separately
-    (``tessera/serving/nvfp4_moe_route.py`` ``gs13 = 1 / input_small["w13"].max()``
+    (``static_input_global_scale`` ``gs13 = 1 / input_small["w13"].max()``
     and the same reduction in vLLM ``amax_for_moe_activation_quant``).  This
     function is that reduction on the calibration side, so a joint price stops
     reading each expert's own scale where the artifact cannot execute it.
@@ -488,7 +481,7 @@ def routed_executed_max_abs(
         # environment, so a replay cannot silently pick up a different one.
         "input_global_scale_policy": canonical_policy,
         "roster_complete": bool(expected_members is not None),
-        "source": ("tessera/serving/nvfp4_moe_route.py gs13 = 1 / "
+        "source": ("static_input_global_scale gs13 = 1 / "
                    "input_small['w13'].max(), and vLLM "
                    "amax_for_moe_activation_quant: one scale per (module, stage)"),
     }
@@ -621,8 +614,7 @@ NVFP4_STAGE_CALIBRATION_SOURCES = {
 #: (``t = |x| * G / stored_scale``).  Every one of them is a point where the
 #: rounding RULE decides -- not the arithmetic -- so a quantiser attestation
 #: that omits one attests nothing about the thing that is actually in dispute.
-#: :func:`prismaquant.tessera_runtime_contract.require_activation_quantizer_attested`
-#: refuses a published table that does not cover all seven.
+#: An attestation must cover all seven midpoints.
 E2M1_MIDPOINTS = tuple(
     (_E2M1_POSITIVE[i] + _E2M1_POSITIVE[i + 1]) / 2.0
     for i in range(len(_E2M1_POSITIVE) - 1)
@@ -829,6 +821,53 @@ def select_mse_grid_input_global_scale(
             best_error = error
             best_scale = candidate
     return float(best_scale)
+
+
+def static_input_global_scale(scales, device):
+    """Reduce routed scales with both reciprocal rounding steps."""
+    torch = _this.torch
+    return (1.0 / (1.0 / scales).max()).to(device=device, dtype=torch.float32).reshape(())
+
+
+FUSED_INPUT_SCALE_ULP = 2.0**-7
+
+
+def shared_input_global_scale(scales: list[float], names: list[str] | None = None) -> float:
+    """Use the smallest fused scale. Reject spreads larger than one BF16 step."""
+    if not scales:
+        raise ValueError("shared_input_global_scale needs at least one member scale")
+    names = names or [f"member{i}" for i in range(len(scales))]
+    if len(names) != len(scales):
+        raise ValueError("shared_input_global_scale needs one name per scale")
+    values = []
+    for name, value in zip(names, scales):
+        value = float(value)
+        if not (value > 0 and math.isfinite(value)):
+            raise ValueError(f"{name}: input_global_scale must be a finite positive scalar, got {value!r}")
+        values.append(value)
+    low = min(values)
+    if max(values) > low * (1.0 + FUSED_INPUT_SCALE_ULP):
+        spread = ", ".join(f"{n}={v:g}" for n, v in zip(names, values))
+        raise ValueError(f"fused members' input_global_scale values diverge beyond one bf16 ULP: {spread}")
+    return low
+
+
+def source_input_scale_key(tensor: str) -> str:
+    return tensor.removesuffix(".weight") + ".input_global_scale"
+
+
+def payload_input_scale_key(wire: str) -> str:
+    stem, suffix = wire.rsplit(".", 1)
+    return stem + {"wire": ".input_global_scale", "wire_bytes": ".trellis_input_global_scale"}[suffix]
+
+
+def static_input_scales_from_maxima(max_abs: Mapping[str, float], *, profile=None):
+    """Return FP32 scales and their policy. Use the largest positive maximum per fused group."""
+    policy = resolve_input_global_scale_policy()
+    positive = {name: value for name, raw in max_abs.items() if (value := float(raw)) > 0.0}
+    unified = unify_fused_sibling_max_abs(positive, profile=profile, tolerate_profile_errors=True)
+    scales = {name: input_global_scale_from_max_abs(value, policy=policy) for name, value in unified.items()}
+    return scales, policy
 
 
 def calibrated_input_global_scales(
@@ -1113,10 +1152,7 @@ def routed_moe_attested_module_names(
     ``export_nvfp4_cb_streaming.assert_routes_reconcile`` proves that scope is
     disjoint from this one before an artifact ships.  The K0.2 record's own
     field set stays byte-identical, because it is a pinned cross-repository
-    contract whose consumer rejects unknown keys outright
-    (archive/gridbook_lane_2026-09-02/tests/test_gridbook_attestation_interop.py,
-    archived 2026-09-02 with the lane) — widening it "additively" is
-    exactly the failure that test exists to catch.
+    contract whose consumer rejects unknown keys outright.
     """
 
     if not isinstance(record, Mapping):
@@ -1448,11 +1484,7 @@ def nvfp4_e2m1_magnitude_index(normalized: _this.torch.Tensor) -> _this.torch.Te
     an exact midpoint round-to-nearest-even selects the candidate whose encoded
     index has an even least-significant bit, rather than always selecting the
     lower magnitude -- which is what makes this rule, and not merely this
-    arithmetic, the thing a runtime attestation has to confirm.  Both
-    :func:`nvfp4_activation_qdq_served` and
-    :func:`prismaquant.tessera_runtime_contract.require_activation_quantizer_attested`
-    call it, so an attested rule and a priced rule cannot be two objects
-    (principle 8).
+    arithmetic, the thing a runtime attestation has to confirm.
     """
     positive = _e2m1_positive_table(normalized.device)
     magnitude = normalized.abs().contiguous()
@@ -1472,15 +1504,7 @@ def nvfp4_e2m1_magnitude_index(normalized: _this.torch.Tensor) -> _this.torch.Te
     return torch.where(choose_upper, upper_index, lower_index)
 
 
-#: How a published code decomposes: bit 3 is the sign (1 = negative) and bits
-#: 0..2 index :data:`_E2M1_POSITIVE`.  That is the order the runtime's own
-#: ``E2M1_VALUES`` table is indexed in -- Tessera's
-#: ``represented_native_input`` reads ``levels[codes]`` with exactly these
-#: nibbles -- and what pins it in a published attestation is that table's
-#: ``grid`` field, which
-#: :func:`prismaquant.tessera_runtime_contract.require_activation_quantizer_attested`
-#: compares rather than assumes.  A table under another grid is refused, not
-#: read with this decomposition.
+#: Bit 3 gives the sign. Bits 0 through 2 index the positive E2M1 table.
 E2M1_CODE_LAYOUT = "sign_bit_3_magnitude_index_bits_0_2"
 
 
@@ -1781,8 +1805,7 @@ def _nvfp4_activation_qdq_registered_op(
 
     AN EMPTY ACTIVATION IS ALLOCATED, NEVER LAUNCHED.  ``scaled_fp4_quant``
     derives its launch grid from the token count, so a zero-row activation asks
-    for an empty grid: measured on the pinned image (2026-09-17, Tessera's
-    binding of the SAME registered operator) the call returns,
+    for an empty grid. On the measured image (2026-09-17), the call returns,
     ``torch.cuda.synchronize()`` reports nothing, and the next CHECKED launch
     anywhere in the process raises ``CUDA error: invalid argument`` -- the
     error is sticky in the context, so an empty activation batch poisons an
@@ -2315,14 +2338,14 @@ class StaticActivationContract:
     ``static_activation_contract`` so the question "which activation quantizer
     does this spec serve, and what is its G for this unit" is answered by the
     spec -- never by comparing the format's NAME to ``"NVFP4"``, which a
-    Tessera rung routed through the same kernel does not have.
+    different format on the same kernel need not have.
 
     ``measured_as_served`` is the measurement policy the spec asks for:
 
     * ``False`` -- stock ``NVFP4``: the dynamic RTN stays the long-standing
       screen baseline and the served emulation is the documented env opt-in
       (``PRISMAQUANT_NVFP4_ACT_EMULATE_SERVED_SCALES``, runtime_flags.md);
-    * ``True`` -- a Tessera W4A4 rung: the plugin has no dynamic path, so the
+    * ``True`` -- a static W4A4 rung. The
       served oracle IS the measurement, in the hooks and the cache scorer as
       it already is in the campaign (#196), and a unit without a calibrated
       maximum refuses (:class:`ActivationScaleContractError`) rather than
@@ -2434,6 +2457,12 @@ NVFP4_SERVED_ACTIVATION_CONTRACT = StaticActivationContract()
 
 
 __all__ = [
+    "FUSED_INPUT_SCALE_ULP",
+    "static_input_global_scale",
+    "shared_input_global_scale",
+    "source_input_scale_key",
+    "payload_input_scale_key",
+    "static_input_scales_from_maxima",
     "ACTIVATION_SCALE_GROUPING_PER_UNIT",
     "ACTIVATION_SCALE_GROUPING_EXECUTED",
     "ActivationScaleContractError",

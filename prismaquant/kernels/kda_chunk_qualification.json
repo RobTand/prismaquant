@@ -2,7 +2,7 @@
  "criterion": "For every case, path (fp32, bf16) and tensor (o, dq, dk, dv, dg, dbeta), against a float64 run of the executed fallback source: the kernel's largest element error exceeds the FP32 fallback's by at most 2u max|ref|, and its relative Frobenius error exceeds the fallback's by at most 2u, u the unit roundoff of the path's dtype (the two implementations' final roundings); no non-finite value where the fallback has none; and two kernel runs are bit-equal.",
  "development_runs": [
   {
-   "artifact": "/mnt/shared/tessera-measurements/ws-kdak-1199/smoke-01/numerics.json",
+   "artifact": "/mnt/shared/pq-measurements/ws-kdak-1199/smoke-01/numerics.json",
    "artifact_receipt_sha256": "0086d34531f3339c93fae0eb1b1151266c916e13e39318e0ba07be8aadd6de8c",
    "cases": [
     "glm_gate_random",
@@ -44,7 +44,7 @@
    "verdict_computed_by_the_run": false
   },
   {
-   "artifact": "/mnt/shared/tessera-measurements/ws-kdak-1199/smoke-02/numerics.json",
+   "artifact": "/mnt/shared/pq-measurements/ws-kdak-1199/smoke-02/numerics.json",
    "artifact_receipt_sha256": "bdb884cdb6c9ac54c3803dde3dd2280847e87e81f8dae2799e6e7f659566b58d",
    "cases": [
     "glm_gate_random",
@@ -75,7 +75,7 @@
    "verdict_computed_by_the_run": false
   },
   {
-   "artifact": "/mnt/shared/tessera-measurements/ws-kdak-1199/smoke-04-lina/numerics.json",
+   "artifact": "/mnt/shared/pq-measurements/ws-kdak-1199/smoke-04-lina/numerics.json",
    "artifact_receipt_sha256": "1632531a311bce25fe83c0db6e94bbe72e8a8cb5b3666ba0c5851c42f5965929",
    "cases": [
     "glm_gate_random",
@@ -106,7 +106,7 @@
    "verdict_computed_by_the_run": true
   },
   {
-   "artifact": "/mnt/shared/tessera-measurements/ws-kdak-1199/smoke-05-sparky/numerics.json",
+   "artifact": "/mnt/shared/pq-measurements/ws-kdak-1199/smoke-05-sparky/numerics.json",
    "artifact_receipt_sha256": "be42578e07316c0db37da84b441337419c5edf527a9908684e7dab2b74f1e5ca",
    "cases": [
     "glm_gate_random"
@@ -131,7 +131,7 @@
  ],
  "evidence": [
   {
-   "artifact": "/mnt/shared/tessera-measurements/ws-kdak-1199/num-05/numerics.json",
+   "artifact": "/mnt/shared/pq-measurements/ws-kdak-1199/num-05/numerics.json",
    "artifact_receipt_sha256": "781b791c25c0ce0b406db80c37a11c8d6dac125b522523f75fd7598d94d370de",
    "gate": "For every case, path (fp32, bf16) and tensor (o, dq, dk, dv, dg, dbeta), against a float64 run of the executed fallback source: the kernel's largest element error exceeds the FP32 fallback's by at most 2u max|ref|, and its relative Frobenius error exceeds the fallback's by at most 2u, u the unit roundoff of the path's dtype (the two implementations' final roundings); no non-finite value where the fallback has none; and two kernel runs are bit-equal.",
    "host": "sparky",
@@ -145,7 +145,7 @@
    }
   },
   {
-   "artifact": "/mnt/shared/tessera-measurements/ws-kdak-1199/smoke-06-fp64/numerics.json",
+   "artifact": "/mnt/shared/pq-measurements/ws-kdak-1199/smoke-06-fp64/numerics.json",
    "artifact_receipt_sha256": "2a3d6e1bb2130b89f5723be74f943f87ff57cae736d19c5815f994bcbee944d0",
    "cases": [
     "glm_gate_random",
@@ -169,7 +169,7 @@
    }
   },
   {
-   "artifact": "/mnt/shared/tessera-measurements/ws-kdak-1199/smoke-07-sparky/numerics.json",
+   "artifact": "/mnt/shared/pq-measurements/ws-kdak-1199/smoke-07-sparky/numerics.json",
    "artifact_receipt_sha256": "1ba9439de9f3ed326fd1af12b954bc307a11a28b4e4b88ddab76110aef602081",
    "cases": [
     "glm_gate_random"
@@ -331,7 +331,7 @@
  },
  "rejected_attempts": [
   {
-   "artifact": "/mnt/shared/tessera-measurements/ws-kdak-1199/num-04/numerics.json",
+   "artifact": "/mnt/shared/pq-measurements/ws-kdak-1199/num-04/numerics.json",
    "artifact_receipt_sha256": "8f541d50134cf7f5748c6c5e24ae0c6e0ba3df728a3ffa2da69463c4fa4937da",
    "cells": 108,
    "failures": [

@@ -11,7 +11,7 @@ import weakref
 import pytest
 
 from prismaquant.io_engine import IOEngine
-from prismaquant.tessera_publication import (
+from prismaquant.bounded_publication import (
     BoundedPublisher, PublicationError, PublicationJob,
 )
 

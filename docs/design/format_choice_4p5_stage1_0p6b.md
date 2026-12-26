@@ -7,11 +7,7 @@ larger. That misses the protocol's <=0.1% exact-byte tolerance. The pair is
 useful for performance iteration, but any native-parity decision must be rerun
 under an exact whole-artifact byte constraint.
 
-**Historical execution note (2026-08-01):** this run predated removal of the
-vendored Gridbook tree. Its old copy/editable-install commands are intentionally
-not reusable. Current reproduction must resolve the exact external runtime via
-`prismaquant/gridbook_runtime/gridbook_runtime_pin.json` and `gridbook_runtime.sh`; a result that
-cannot attest that commit is invalid.
+This record preserves an August 2026 comparison. Its original setup is obsolete.
 
 Executes the endpoint half of `docs/design/format_choice_4p5.md` §5 Stage 1 /
 §5 Stage 2 ("Endpoints first"): two *pure* single-format builds of the same
@@ -93,7 +89,7 @@ drive a uniform endpoint through the stock orchestrator.)
 
 | | arm N | arm C |
 |---|---|---|
-| container | stock `compressed-tensors` | `nvfp4_cb` (gridbook) |
+| container | stock `compressed-tensors` | historical codebook arm |
 | format (every unit) | `NVFP4` | `FP8_CB_K36` |
 | nominal rate | 4.5 bpw (4b + fp8/16 scale) | 4.5 bpw index stream |
 | serving profile | `vllm_packed_moe` | `nvfp4_cb` |
@@ -116,50 +112,6 @@ native-path export"). This is a full execution-contract endpoint comparison,
 not a weight-encoding comparison: format, render, container/backend, and
 activation quantization all change together. In particular native is W4A4
 while FP8-CB is A8.
-
-## 3. Builds — exact commands
-
-```bash
-# --- the two uniform assignments (CPU / meta-device only) -------------------
-cd /home/rob/prismaquant
-PYTHONPATH=. TMPDIR=/home/rob/dq-runs/tmp \
-/home/rob/dq-runs/venvs/prismaquant-cu130/bin/python -m tools.make_uniform_assignment \
-  --model /home/rob/models/Qwen3-0.6B --format NVFP4 \
-  --out    /home/rob/dq-runs/fc45-0p6b-nvfp4/artifacts/uniform_layer_config.json \
-  --report /home/rob/dq-runs/fc45-0p6b-nvfp4/artifacts/uniform_assignment_report.json
-
-PYTHONPATH=. TMPDIR=/home/rob/dq-runs/tmp \
-/home/rob/dq-runs/venvs/prismaquant-cu130/bin/python -m tools.make_uniform_assignment \
-  --model /home/rob/models/Qwen3-0.6B --format FP8_CB_K36 --target-profile nvfp4_cb \
-  --out    /home/rob/dq-runs/fc45-0p6b-fp8cb/artifacts/uniform_layer_config.json \
-  --report /home/rob/dq-runs/fc45-0p6b-fp8cb/artifacts/uniform_assignment_report.json
-```
-
-Both report `units=112 assigned=196 omitted=0 achieved_bits=4.5000`.
-
-```bash
-# --- arm N: native container, uniform NVFP4 --------------------------------
-export PATH=/home/rob/dq-runs/venvs/prismaquant-cu130/bin:$PATH
-export TMPDIR=/home/rob/dq-runs/tmp PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-MODEL_PATH=/home/rob/models/Qwen3-0.6B \
-WORK_DIR=/home/rob/dq-runs/fc45-0p6b-nvfp4 \
-FORMATS=NVFP4 TARGET_BITS=4.5 PARETO_TARGETS=4.5 \
-NSAMPLES=32 SEQLEN=1024 COST_MODE=local DEVICE=cuda EXPORT_DEVICE=cuda \
-  bash prismaquant/run-pipeline.sh
-
-# --- arm C: CB container, uniform FP8_CB_K36 -------------------------------
-MODEL_PATH=/home/rob/models/Qwen3-0.6B \
-WORK_DIR=/home/rob/dq-runs/fc45-0p6b-fp8cb \
-EXPORT_CONTAINER=nvfp4_cb TARGET_PROFILE=nvfp4_cb \
-PRODUCTION_CACHE=0 PRODUCTION_RECACHE=0 \
-FORMATS=FP8_CB_K36 TARGET_BITS=4.5 PARETO_TARGETS=4.5 \
-NSAMPLES=32 SEQLEN=1024 COST_MODE=local \
-CB_CODEBOOK_SOURCE=lattice CB_SCALE_SWEEP=1 CB_SCALE_CODING=two_tier \
-CB_LADDER_INTERP=0 DEVICE=cuda EXPORT_DEVICE=cuda \
-  bash prismaquant/run-pipeline.sh
-```
-
-(The launchers are checked in at `<work_dir>/run_armN.sh` / `run_armC.sh`.)
 
 ## 4. Bytes
 
@@ -248,62 +200,6 @@ it holds.** The caveats:
 and `lattice` codebooks, each interior rung really is O(flipped units) of encode
 plus an O(artifact) byte copy. Nothing equivalent exists on the native side, so
 the native endpoint and any native-container variant are always full re-exports.
-
-### (b) Mixed-container delegation — do substituted stock-NVFP4 groups reach vLLM's native path?
-
-**Yes, and it is verified in-container.** External Gridbook `gridbook/config.py`
-splits `config_groups` on the presence of a `"scheme"` key — CB groups have it,
-stock compressed-tensors groups do not (`:161-172`) — and builds a **real
-`CompressedTensorsConfig`** over the stock groups, re-keyed to
-`quant_method="compressed-tensors"` with every CB target added to CT's ignore
-list and a valid `mixed-precision` top-level format (`:196-214`). At dispatch,
-a Linear that resolves no CB scheme and is not explicitly ignored is handed
-straight to `self.ct_config.get_quant_method(layer, _canonical_prefix(prefix))`
-(`:350-355`); embeddings (`:357-362`) and stock FusedMoE stacks (`:366-374`)
-delegate the same way, and `apply_vllm_mapper` keeps the delegated config's
-namespace in lockstep (`:408-425`). The exporter is the other half: stock rungs
-are written with the exact CT scheme vocabulary and **no** `"scheme"` key —
-"the presence of a `scheme` key is the CB-vs-stock dispatch marker"
-(`export_nvfp4_cb.py:706-735`).
-
-Verified by running Gridbook's `tests/test_delegation.py` inside
-`vllm-node:latest` (vLLM `0.23.1rc1.dev764`) — 5/5 pass, including
-`test_ct_owns_stock_and_ignores_cb`, which resolves a stock prefix through
-vLLM's own `find_matched_target`. Pushing one step further, asking the delegated
-config to build the scheme for the stock NVFP4 group reaches vLLM's **NVFP4
-kernel selector** and fails only for lack of a CUDA driver in that CPU-only
-container:
-
-```
-ct_config: CompressedTensorsConfig | CT ignore includes CB target: True
-CT target_scheme_map keys: ['re:.*mlp.gate_proj$', 're:.*mlp.up_proj$', 're:.*self_attn.*_proj$']
-    re:.*mlp.gate_proj$ -> ValueError Failed to find a kernel that can implement the NVFP4 linear layer
-```
-
-i.e. the substituted group is being priced by vLLM's stock NVFP4 kernel
-registry, not silently dropped to an unquantized or Triton fallback. **The speed
-benefit is architecturally real**: the ladder can serve every rung — endpoints
-included — through one gridbook container.
-
-**Not verified here:** that on a live Blackwell GPU the selector lands on the
-CUTLASS block-scaled kernel rather than a slower NVFP4 path, and the resulting
-tok/s. A GPU container could not be launched — the box's GPU-exclusivity guard
-refuses a second `--gpus` container while the serve on :8000 holds the pool:
-
-```
-GPU-exclusivity guard: serving container [pq_laguna 0.0.0.0:8000->8000/tcp] is running and
-holds most of the 128 GB unified pool. ... Stop the serve first
-```
-
-That check belongs to the same box window as the ladder's timing readouts.
-
-## 8. Command provenance
-
-See §3 for the builds and §5 for the measurements. The original one-offs copied
-the then-vendored runtime into mutable snapshots; those commands were removed
-when the two-tree design was retired. Git history preserves them for forensic
-reconstruction. A current rerun must use the immutable external pin helper and
-record Gridbook's resolved commit in the serve fingerprint.
 
 ## 9. Blocked / not done
 

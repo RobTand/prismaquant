@@ -116,7 +116,7 @@ high-water figures cannot establish a per-arm peak-memory improvement.
 ## Reproduction and attributable artifacts
 
 Artifact root:
-`/mnt/shared/tessera-measurements/first-model-20260907/joint-fused-projection`.
+`first-model-20260907/joint-fused-projection`.
 All execution used PrismaBuild and the existing pinned container
 `eugr/spark-vllm@sha256:0afec8d4f79f44685a1ddf758659d33aef3b0f3ec9068e5a7cd1108d30e5581c`.
 Native threads are bounded to one, compile workers to four. The measured worker
@@ -158,8 +158,8 @@ python3 /mnt/shared/prismabuild-fleet/repo/tools/pbrun.py \
   --gpu --cpus 4 --demand mem_gb=12 --gpu-memory-gb 8 \
   --measurement --timeout-s 1500 --detach -- \
   bash experiments/joint_projection_reduce_run.sh bench \
-  --output /mnt/shared/tessera-measurements/first-model-20260907/joint-fused-projection/actual-ab-repeat \
-  --source-receipt /mnt/shared/tessera-measurements/first-model-20260907/qdq-residency/source-capture-01/receipt.json \
+  --output first-model-20260907/joint-fused-projection/actual-ab-repeat \
+  --source-receipt first-model-20260907/qdq-residency/source-capture-01/receipt.json \
   --source-sha256 bf5337381562e2b4ae1fbdb672e85f198679e2848487b291590d7810990872d3
 ```
 

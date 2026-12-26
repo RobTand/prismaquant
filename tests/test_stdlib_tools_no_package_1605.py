@@ -1,25 +1,4 @@
-"""Stdlib-only tools must load with the repo off ``sys.path`` (issue #1605).
-
-``tools/serve_fingerprint.py`` and ``tools/prismaquant_runtime_snapshot.py``
-run inside serving containers from a bootstrap with no installed package
-(``prismaquant/tessera_runtime_contract.py:3477-3480`` and the snapshot
-module docstring). ``prismaquant/container_runtime_identity.py`` is likewise
-stdlib-only. A delegation to ``prismaquant.schemas`` inside any of their
-loader paths dies with ``ModuleNotFoundError`` in the container while every
-in-repo test stays green, because each test process can import the package.
-
-Each case below rebuilds the container layout under a fresh directory -- the
-source file at its real ``tools/`` or ``prismaquant/`` bootstrap path plus,
-for the fingerprint, the pin data
-file its module-level table reads through ``__file__`` -- then loads the
-tool standalone in a subprocess whose ``sys.path`` has the real repo root
-and ``tools/`` scrubbed (``cwd`` is the case root, ``PYTHONPATH`` is unset)
-and whose import system refuses ``prismaquant`` outright (an editable
-install resolves it through a meta-path finder, not ``sys.path``), and
-exercises the loader. The fingerprint and snapshot cases fail on the
-pre-revert head and pass after it.
-"""
-
+"""Load each tool with its container layout and no installed package (#1605)."""
 from __future__ import annotations
 
 import json
@@ -29,10 +8,7 @@ import shutil
 import subprocess
 import sys
 
-import pytest
-
 REPO = Path(__file__).resolve().parents[1]
-PIN_RELATIVE = Path("prismaquant") / "tessera_runtime" / "tessera_serving_runtime_pin.json"
 DIGEST_RELATIVE = Path("prismaquant") / "digests.py"
 
 _CHILD = (
@@ -80,20 +56,6 @@ CARD = {
     }],
 }
 
-_PIN_ACCEPT = (
-    "got = mod._read_tessera_serving_pin_payload(Path(payload))\n"
-    "assert got == {'a': 1}, got\n"
-    "print('PIN-OK')\n"
-)
-_PIN_REFUSE = (
-    "try:\n"
-    "    mod._read_tessera_serving_pin_payload(Path(payload))\n"
-    "except ValueError as exc:\n"
-    "    assert 'repeats JSON key' in str(exc), exc\n"
-    "    print('PIN-DUP-OK')\n"
-    "else:\n"
-    "    raise SystemExit('duplicate pin key accepted')\n"
-)
 _MODELS_ACCEPT = (
     "got = mod.models_endpoint_binding_from_bytes(\n"
     "    Path(payload).read_bytes(), request_url='http://x/v1',\n"
@@ -131,16 +93,12 @@ _CRI_REFUSE = (
 )
 
 
-def _stage(workdir: Path, tool: str, with_pin: bool = False) -> Path:
+def _stage(workdir: Path, tool: str) -> Path:
     """Stage a standalone source file at its real bootstrap-relative path."""
     root = workdir / "container"
     destination = root / tool
-    destination.parent.mkdir(parents=True)
+    destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(REPO / tool, destination)
-    if with_pin:
-        pin = root / PIN_RELATIVE
-        pin.parent.mkdir(parents=True)
-        shutil.copy2(REPO / PIN_RELATIVE, pin)
     if tool in ("tools/serve_fingerprint.py", "tools/prismaquant_runtime_snapshot.py"):
         owner = root / DIGEST_RELATIVE
         owner.parent.mkdir(exist_ok=True)
@@ -165,18 +123,8 @@ def _write(root: Path, name: str, text: str) -> Path:
     return path
 
 
-def test_pin_loader_runs_without_the_package(tmp_path: Path) -> None:
-    root = _stage(tmp_path, "tools/serve_fingerprint.py", with_pin=True)
-    out = _run_isolated(root, "tools/serve_fingerprint.py", _PIN_ACCEPT,
-                        _write(root, "pin.json", '{"a": 1}'))
-    assert "PIN-OK" in out
-    out = _run_isolated(root, "tools/serve_fingerprint.py", _PIN_REFUSE,
-                        _write(root, "dup.json", '{"a": 1, "a": 2}'))
-    assert "PIN-DUP-OK" in out
-
-
 def test_models_endpoint_loader_runs_without_the_package(tmp_path: Path) -> None:
-    root = _stage(tmp_path, "tools/serve_fingerprint.py", with_pin=True)
+    root = _stage(tmp_path, "tools/serve_fingerprint.py")
     out = _run_isolated(
         root, "tools/serve_fingerprint.py", _MODELS_ACCEPT,
         _write(root, "models.json", json.dumps(CARD)))
@@ -185,7 +133,7 @@ def test_models_endpoint_loader_runs_without_the_package(tmp_path: Path) -> None
 
 def test_serve_fingerprint_refuses_a_missing_digest_owner(tmp_path: Path) -> None:
     tool = "tools/serve_fingerprint.py"
-    root = _stage(tmp_path, tool, with_pin=True)
+    root = _stage(tmp_path, tool)
     accepted = (
         "import hashlib\n"
         "assert mod._canonical_sha256({}) == hashlib.sha256(b'{}').hexdigest()\n"
@@ -260,16 +208,12 @@ def test_container_identity_loader_runs_without_the_package(tmp_path: Path) -> N
     assert "CRI-DUP-OK" in out
 
 
-@pytest.mark.parametrize("script,option", [
-    ("stageb_a4_quantizer_launch.py", "--group-policy-sha256"),
-])
-def test_host_image_launcher_help_before_package_or_device_access(tmp_path, script, option):
-    """Only the deployed launcher/public stdlib owner exist; PQ is denied."""
-    relative = "experiments/" + script
+def test_host_image_launcher_help_before_package_or_device_access(tmp_path):
+    """The image driver can show help with only its standard library dependencies."""
+    relative = "tools/build_glm_derivative_image.py"
     root = _stage(tmp_path, relative)
-    owner = root / "prismaquant/container_runtime_identity.py"
-    owner.parent.mkdir(parents=True)
-    shutil.copy2(REPO / "prismaquant/container_runtime_identity.py", owner)
+    for name in ("container_runtime_identity.py", "glm_source_derivative.py", "digests.py"):
+        _stage(tmp_path, "prismaquant/" + name)
     before = (
         "import subprocess\n"
         "def no_process(*args, **kwargs):\n"
@@ -278,11 +222,11 @@ def test_host_image_launcher_help_before_package_or_device_access(tmp_path, scri
         "    setattr(subprocess, name, no_process)\n"
         "class NoDevicePackage:\n"
         "    def find_spec(self, name, path=None, target=None):\n"
-        "        if name.split('.')[0] in ('torch', 'tessera'):\n"
+        "        if name.split('.')[0] in ('torch', 'pqx', 'vllm_pqx', 'pqx_ext'):\n"
         "            raise AssertionError('--help imported device package: ' + name)\n"
         "sys.meta_path.insert(0, NoDevicePackage())\n"
         "sys.argv = [tool, '--help']\n"
     )
-    out = _run_isolated(root, relative, "", _write(root, "unused", ""), before=before)
+    out = _run_isolated(root, relative, "mod.main()", _write(root, "unused", ""), before=before)
     assert "usage:" in out
-    assert option in out
+    assert "--base-archive" in out

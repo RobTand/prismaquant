@@ -1,5 +1,8 @@
 # Run source transition for the sealed GLM-5.3-Flash prepare — 2026-09-18
 
+This record applies only to the original joint runner and its sealed inputs.
+The source transition described here has been retired.
+
 ## What failed
 
 PrismaBuild action `4bafaaeb6a0e3d50873506885be9fdc3809ebb996f0d1655b8c898a1171cccfd`
@@ -7,7 +10,7 @@ PrismaBuild action `4bafaaeb6a0e3d50873506885be9fdc3809ebb996f0d1655b8c898a1171c
 its intake for about 50 minutes and then raised
 
     RuntimeError: prepared render tensor proof differs for
-    model.language_model.layers.0.mlp.down_proj@TESSERA_BF16_K1_R1024
+    model.language_model.layers.0.mlp.down_proj@PQ_BF16_R1024
 
 from the `prepared_render_identities` block of `compute_aura_cost_streamed`
 (`prismaquant/aura_cost.py`). No checkpoint was written. The prepare stage had
@@ -92,7 +95,7 @@ The contract binds the sealed prepare:
 | measured_cells | 197990 |
 
 `source_proof` reverses the exact rewrites (four `aura_cost.py` hunks and the
-import glue in `tessera_joint_aura.py`), omits only the two new modules, hashes
+import glue in the joint runner), omits only the two new modules, hashes
 every remaining package byte with the complete-package algorithm and requires
 the sealed digest. A one-byte change anywhere else, a missing module or an
 extra file is refused (`tests/test_joint_aura_run_transition.py`).
@@ -114,7 +117,7 @@ Differences from the 2026-09-07 contract, and why:
 - **The git identity override is accepted, and verified.** The campaign image
   has no git binary, and `aura_provenance.checkpoint_git_commit()` needs one unless
   `PRISMAQUANT_IDENTITY_GIT_COMMIT` names the commit. The launcher
-  (`tools/tessera_campaign_container.py`) reads HEAD on the host, refuses a
+  (`prismaquant/pact_campaign_container.py`) reads HEAD on the host, refuses a
   checkout whose tracked `prismaquant/` bytes differ from it (the check the
   variable disables inside the container, performed over the whole package
   instead of just the declared AURA checkpoint owners), reports it on its JSON line and hands it to
@@ -127,7 +130,7 @@ actual execution identity.
 
 ## Receipt
 
-`/mnt/shared/tessera-runs/receipts/glm53-flash-run-transition-20260918/transition.json`,
+`receipts/glm53-flash-run-transition-20260918/transition.json`,
 sha256 `ef7197fee1e0e2c461731246c535cc2466bd20931904b26094f190a64c0f50e3`, created
 on the x86 lane from the branch checkout (PrismaBuild key `4cc44a59fc1c`;
 `git_parent_commit` `854c89e811`, producer package
@@ -135,16 +138,10 @@ on the x86 lane from the branch checkout (PrismaBuild key `4cc44a59fc1c`;
 change under `prismaquant/` on the branch changes the producer digest and needs
 a new receipt.
 
-## Submission
+## Historical submission
 
-`tools/dispatch_tessera_campaign.py submit-joint run --resume` accepts
-`--source-transition PATH` (digest computed, or checked when given), forwards
-both to the pass, and declares the receipt as a head read of the joint pass
-manifest (`experiments/glm_data_manifests.py`).
-
----
-
-# Second version: a retained-budget-only plan correction (PQ #747)
+The original resume request included the source transition and its SHA-256.
+That request was specific to the sealed campaign.
 
 ## What failed, again
 
@@ -158,7 +155,7 @@ demands 33,554,432 and whose largest demands 201,326,592. `max_windows_per_layer
 and #745 derives every demand-driven cap from the roster it must admit, so a
 corrected plan is available on demand.
 
-Nothing could run it. `tessera_joint_aura.execute` compares
+Nothing could run it. The joint runner compares
 `prepared.plan_sha256` with the running plan's digest in two places, and
 `joint_aura_run_transition._CONTRACT` pins the sealed plan digest as a literal.
 A re-prepare costs 7.41 hours at an aggregate read rate of 233 MB/s (#725), and
@@ -195,7 +192,7 @@ substitution is what this version admits.
 
 The prepare command never reads the budget. `compute_aura_cost_streamed` is
 given `retained_operator_windows` only on the cost leg
-(`tessera_joint_aura.py`, the `command == "run"` call); `prepare_cache` is not
+(the joint runner, the `command == "run"` call); `prepare_cache` is not
 given it at all. Two places touch the block for both commands and neither
 produces a measured byte: `_operator_window_policy` calls
 `normalize_retained_execution`, which validates and returns a normalized copy,
@@ -256,7 +253,7 @@ holds the record is bound by its own digest besides. The loader re-derives the d
 from the bound plans and requires the recorded one to equal it, so the record a
 reader sees is the record the gate read.
 
-`tessera_joint_aura.execute` asks which plan digest the prepared record must
+The joint runner asks which plan digest the prepared record must
 carry, at both places that compared it, through
 `joint_aura_transitions.transition_prepared_plan_sha256`. That is a literal
 table keyed by verified capability type: the resume transition and
@@ -271,7 +268,7 @@ executing package.
 `_SOURCE_REWRITES` is this module's own literal table, not a reference to the
 sibling's: an edit there must never move this proof. It carries nine hunks over
 two files -- five in `aura_cost.py`, the install-time render proof and its
-import glue, and four in `tessera_joint_aura.py`, that file's import glue plus
+import glue, and four in the joint runner, that file's import glue plus
 the three that wire `prepared_plan_sha256` -- and `_NEW_FILES` names the three
 transition modules. `tools/generate_transition_rewrites.py` chose that split;
 `meta_skeleton_render_proof_v1`'s hand-written table expresses the same change

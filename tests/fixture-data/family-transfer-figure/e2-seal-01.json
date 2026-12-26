@@ -9,12 +9,12 @@
   },
   "inputs": {
     "e2_left": {
-      "curve_sha256": "83962f8dc802e39f0a70dd662914070706e476f42206bff5fa2513988681d5be",
-      "plan_sha256": "c0b324ad8cb9393efc522ffd35724c32f22d13648b932ffc35e8a5360e3f40fc"
+      "curve_sha256": "1787e91e15a1626c4cac515341d9944e1e3703c72c378e95e807405188a11f9c",
+      "plan_sha256": "d9d1f111005b5da22de1eb25406970e655ef83fa7a229547f7c1a80fe40c78ec"
     },
     "e2_right": {
-      "curve_sha256": "c6be0887a72a61e336f7cda9b26065b9ab669365e5a8f63c22dbd499a9458dad",
-      "plan_sha256": "414f623e5a2f606f694428a624f3bcc30f4ccd1f2ca0e435f332308308351841"
+      "curve_sha256": "36c536b3f92aeb08ff888eb44e0fda9f24be91c28246a9d1f298f141ad45340e",
+      "plan_sha256": "1339c3a30dec52da53e0485d2426c9c8f2e1d8493569d67a4e136befe08e8253"
     }
   },
   "measured_prediction_distinction": "all values in predictions are pre-measurement predictions",
@@ -276,9 +276,9 @@
       "rate": 895
     }
   ],
-  "protocol_sha256": "0251dc7d513573ca156cd69c13eb403a4410f419b5b59bede4376953b9dbba1c",
+  "protocol_sha256": "564eb59ff753a28a4737e7ec966f9adda07bbd58860145a13c24d57396636fee",
   "qualification": "research audit only; no broad qualification or time-savings claim",
   "research_only": true,
   "schema": "prismaquant.prospective_paired_family_transfer_seal.v1",
-  "seal_sha256": "1dad5f7ae2bd7e98ab756681c61755a43efa4631627d4320ff6d22b529731f4f"
+  "seal_sha256": "f1d568a0b45fbc9b87cc1cfc3e33107b8db02aaec1bb119ce8fd618fdba47ff6"
 }

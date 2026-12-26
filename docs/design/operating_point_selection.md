@@ -55,7 +55,7 @@ system:
   * **The publication envelope** (primary): the cross-session / cross-stack
     reproducibility of the gold numbers themselves (the class of drift the
     house already documents: KL readings moving 4-8x across sessions until
-    provenance-pinned, +-0.7 % on the pinned gridbook gold lane, conf-KL
+    provenance-pinned, conf-KL
     +-17 % under a CUDA-extension change). A quality difference smaller than
     what the shop could reproducibly CLAIM is, by its own epistemics, not a
     claimable difference. Measured once per model+stack by re-running the

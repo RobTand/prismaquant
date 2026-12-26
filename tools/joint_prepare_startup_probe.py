@@ -1,8 +1,8 @@
 """Prove the bounded PREPARE row's child environment before the loader runs.
 
-Run INSIDE the admitted container, through ``tools.tessera_campaign_container``:
+Run INSIDE the admitted container, through ``prismaquant.pact_campaign_container``:
 
-    python3 -m tools.tessera_campaign_container --spec "<sealed a2v4 spec>" \
+    python3 -m prismaquant.pact_campaign_container --spec "<sealed a2v4 spec>" \
         --cpu-only -- python3 -m tools.joint_prepare_startup_probe \
         --plan <sealed joint plan> --plan-sha256 <sha>
 
@@ -28,7 +28,8 @@ def main(argv=None) -> int:
     parser.add_argument("--plan-sha256", default=None)
     args = parser.parse_args(argv)
 
-    from prismaquant import autoscale, memory_management, tessera_joint_aura
+    from prismaquant import autoscale, memory_management
+    from prismaquant.joint_stage_b_head import read_joint_stage_plan
     from prismaquant.digests import DIRECT_ASCII_INDENT1_LAX, bytes_sha256hex
 
     # 1. The environment the pass will require at its first bounded step.
@@ -46,7 +47,7 @@ def main(argv=None) -> int:
         if actual != args.plan_sha256:
             raise SystemExit(
                 f"plan {plan_path} hashes to {actual}, not {args.plan_sha256}")
-    config = tessera_joint_aura.load_joint_anchor_plan(plan_path, args.plan_sha256,
+    config = read_joint_stage_plan(plan_path, args.plan_sha256,
                                            projection_runtime=False)
 
     # 4. The two budgets, held apart. ``check`` needs a device, so nothing here

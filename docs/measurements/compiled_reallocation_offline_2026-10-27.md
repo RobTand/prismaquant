@@ -7,22 +7,9 @@ establish real compiled allocation parity or complete the release criterion.
 
 ## Finding and change
 
-The pinned publisher contract has eager populations and no complete compiled
-population. The existing allocator correctly refuses compiled allocation.
-Compiled batch cells with eager-only decode also remain insufficient.
-
-No production defect was found in this path. The missing engineering coverage
-was a cross-mode allocation comparison and the batch-only compiled case.
-The change adds five regression cases and exposes the existing scope fixture's
-payload for reuse. It changes no allocator, admission rule, pin, export gate,
-route-receipt verifier, cache, default, or serving behavior.
-
-The retained runtime pin is Tessera
-`aaa417003f0ee690e8ace138acd18df7f9531369`, with contract SHA-256
-`ee065629b081d913a0351e43160c5c6e1bd38fa628cafd51e756e9caf3bb334e`.
-The pinned refusal test authenticates those actual installed bytes through
-`read_tessera_contract` and checks all declared cell/rung/residency contexts.
-It also requires an eager positive witness, avoiding a vacuous empty-table pass.
+The original study lacked a complete compiled population. Eager decode and
+compiled batch observations cannot establish compiled decode coverage.
+The CPU tests used an eager control and checked rejection of incomplete data.
 
 ## Fixture boundaries
 
@@ -63,10 +50,7 @@ host-draining measurement. All 111 collected cases ran and passed, with no skips
 | Existing scoped route receipt | 85 passed | `9274c646274e7a085a535c5de8dbdd642e541c06e5360e885456ca40fd895813` |
 | Compile both touched test files | Exit 0 | `7fac900d580ffd5c9c7eb9923c9b8d9d66da515aa4d41440f336b6db223ed23d` |
 
-The test interpreter was
-`/home/rob/venvs/pq-pin-aaa41700-pb20261016-git/bin/python`.
-PrismaBuild's dependency preflight verified the exact Tessera commit above and
-PrismaBuild SDK `027103d9a8417e06c7f13356e58779a313cd7088`.
+The CPU runner used PrismaBuild SDK `027103d9a8417e06c7f13356e58779a313cd7088`.
 The retained environment records Python 3.14.4, CPU PyTorch 2.11.0 and
 Transformers 5.17.0.
 
@@ -84,18 +68,6 @@ claims, reports and source verification. This check does not claim an independen
 worker-attestation audit.
 
 The retained commands are reproducible from the task worktree:
-
-```bash
-python3 /mnt/shared/prismabuild-fleet/repo/tools/fleet/pbtest.py \
-  --checkout /home/rob/paperclip-worktrees/prismaquant/PRI-14 \
-  --python /home/rob/venvs/pq-pin-aaa41700-pb20261016-git/bin/python \
-  --tag x86 --workers-per-shard 1 --threads-per-shard 1 --mem-gb 6 \
-  --timeout-s 240 --wait-s 600 \
-  --json /mnt/shared/paperclip-runs/PRI-14/x86-v1.json \
-  tests/test_tessera_compiled_allocation.py \
-  tests/test_tessera_scope_endpoints.py tests/test_tessera_scoped_route_receipt.py
-```
-
 Long-lived clients use a transient user unit, here `pb-pri14-x86-v1`.
 The compile action used the same interpreter with `-m compileall -q` and
 the two touched test paths, through `pbrun.py --tag x86 --cpus 1

@@ -360,10 +360,6 @@ JUDGE_ONLY_PATHS: tuple[str, ...] = (
     # Documentation and tests are not executable stack under any entry point.
     "docs/",
     "tests/",
-    # Three lane-owned entries (the CB endpoint gate, the W8A16 export-handoff
-    # closure and the CB validate launcher) left this list when the Gridbook
-    # lane retired 2026-09-02; see archive/gridbook_lane_2026-09-02/.
-    #
     # Classifies a checkpoint's units for the cover proof. Host-side only in the
     # gate's path; the exporter imports it too, but export already happened.
     "prismaquant/artifact_completeness.py",

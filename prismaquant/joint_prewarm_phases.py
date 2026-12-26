@@ -30,21 +30,7 @@ def phase_name(layer: int, part: int) -> str:
 def load_prepare_read_set(
     path: str, sha256: str, plan_sha256: str
 ) -> "tuple[dict[str, str], dict | None, tuple[str, ...]]":
-    """The sealed phase table, the sealed replay frontier and the phase names,
-    from one read.
-
-    A fresh manifest carries no replay block, so the second element is
-    ``None``. A resumed one names the journal units ``_qualification_replay``
-    will re-read, their exact order and the journal identity they were
-    committed under (RobTand/prismaquant#607); ``sealed_from_annotations``
-    refuses a half-sealed block rather than reporting against a guess.
-
-    The third element is why a resumed walk can still announce a phase that
-    carries no unit of its own: a layer whose units are all replayed has a
-    phase when it declares source extents, and the action has to know whether
-    ``phase_name(layer, 0)`` is one the storage role is waiting on before it
-    announces it.
-    """
+    """Read a sealed phase table without replay annotations."""
     blob = Path(path).read_bytes()
     if bytes_sha256hex(blob) != sha256:
         raise RuntimeError("joint prepare data manifest changed after submission")
@@ -52,7 +38,7 @@ def load_prepare_read_set(
     manifest = json.loads(decoded)
     annotations = manifest.get("annotations")
     if (not isinstance(annotations, dict)
-            or annotations.get("entry_point") != "prismaquant.tessera_joint_aura:prepare"
+            or annotations.get("entry_point") != "prismaquant.joint_aura:prepare"
             or annotations.get("plan_sha256") != plan_sha256):
         raise RuntimeError("joint prepare data manifest has a foreign plan or command")
     starts = annotations.get("phase_start_units")
@@ -67,26 +53,6 @@ def load_prepare_read_set(
         raise RuntimeError("joint prepare data manifest has invalid unit frontiers")
     if HEAD_PHASE not in declared or not starts:
         raise RuntimeError("joint prepare data manifest has incomplete frontiers")
-    return starts, _sealed_replay(annotations), tuple(declared)
-
-
-#: The sealed-frontier definitions, loaded by path like this module itself.
-#: The CPU environment that builds a data manifest has no GPU image, so
-#: neither file may import the ``prismaquant`` package.
-_REPLAY_MODULE = None
-
-
-def _sealed_replay(annotations: dict):
-    global _REPLAY_MODULE
-    if _REPLAY_MODULE is None:
-        import importlib.util
-        import os
-
-        spec = importlib.util.spec_from_file_location(
-            "joint_replay_frontier",
-            os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                         "joint_replay_frontier.py"))
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        _REPLAY_MODULE = module
-    return _REPLAY_MODULE.sealed_from_annotations(annotations)
+    if any(key.startswith("replay_") for key in annotations):
+        raise RuntimeError("replay annotations are retired")
+    return starts, None, tuple(declared)

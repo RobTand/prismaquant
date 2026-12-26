@@ -12,10 +12,10 @@ bindings. Both modes use the actual corrected GLM runtime, the authenticated
 model config, and the existing streaming meta constructor. The original
 producer gates and compatibility issuer remain unchanged.
 
-`pending-plan.json` is the reviewed provisional input. Its SHA256 is
+The original provisional plan had SHA256
 `6f59204d81a178baa8e6ea1852b836aced9c59bbded1d9399336235d1b333c0a`.
-It is also frozen at
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/compatibility-issuance-pending-plan.json`.
+The local copy uses relative paths. The original plan was stored at
+`glm-canonical-census-20260908/joint-original-graph-implementation-01/compatibility-issuance-pending-plan.json`.
 Exactly four fields are pending: `capture`, `producer.terminal`,
 `producer.receipt`, and `producer.output`. Pending fields are permitted only
 for preflight. A partial mixture is rejected. No compatibility receipt was
@@ -28,16 +28,8 @@ ran CPU-only on sparklina with 2 CPUs, 8 GiB and native threads bounded to one.
 The `gb10` eligibility tag reflects the existing ARM corrected-container
 runtime dependency; no GPU resources were requested. The wrapper preserved
 PB CPU affinity, omitted GPU exposure and set `CUDA_VISIBLE_DEVICES=''`.
-`cpu-campaign.json` records the exact image content, archive, mounts, command,
-environment and independent compile action. It was submitted with:
-
-```bash
-python3 /mnt/shared/prismabuild-fleet/repo/tools/pbcampaign.py \
-  /mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/compatibility-issuance-cpu-campaign-01.json \
-  --detach
-```
-
-The actual CLI result in `actual-preflight-output.txt` reports:
+The local campaign record omits the retired launcher and mount list.
+The preflight excerpt in `actual-preflight-output.txt` shows the following results.
 
 - Corrected image content SHA256 `d0256efb83294e879ca33dd2d3131e861221c415ac5b024c2415e51c5467f026`.
 - All model parameters on meta, CUDA unavailable and uninitialized.
@@ -70,7 +62,7 @@ python3 /mnt/shared/prismabuild-fleet/repo/tools/pbtest.py \
   --python /home/rob/venvs/pq-cpu312/bin/python \
   --workers-per-shard 1 --threads-per-shard 1 --mem-gb 4 \
   --priority -10 --timeout-s 300 \
-  --json /mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/compatibility-issuance-cpu-tests-01.json \
+  --json glm-canonical-census-20260908/joint-original-graph-implementation-01/compatibility-issuance-cpu-tests-01.json \
   tests/test_glm_capture_compatibility_cli.py \
   tests/test_glm_source_derivative.py tests/test_export_resume_source_identity.py \
   tests/test_prismaquant_visual_phase2.py tests/test_streaming_attention_backend.py \
@@ -109,16 +101,9 @@ canonical CAS receipt JSON, and actual CAS output bytes. Preserve the reviewed
 request, original image/source, corrected derivative policy and native proof
 bindings. Hash the entire final plan after those substitutions.
 
-Use the first action in `cpu-campaign.json` as the existing CPU-only corrected
-container invocation, changing only the checkout to the reviewed integration
-checkout and the CLI's plan path/digest. Run complete-plan `preflight` through
-PB, inspect its terminal/CAS result, then issue through the same invocation with
-`issue`. Do not fabricate completion artifacts or run issuance against the
-pending plan. Issuance verifies the completed original capture and producer
-before constructing the meta skeleton, revalidates all existing compatibility
-gates immediately before publication, and writes the new sidecar with
-exclusive-create semantics. Existing output causes refusal. The original
-capture remains the bound input; it is never rewritten.
+The retained campaign is historical. It cannot issue a receipt.
+The issuer required a completed capture and producer record before model construction.
+It checked compatibility again before exclusive publication of the sidecar.
 
 ## Root integration check
 

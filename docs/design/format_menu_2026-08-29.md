@@ -1,4 +1,4 @@
-# The definitive format menu — 4-bit and 8-bit
+# Historical 4-bit and 8-bit format study
 
 **Status:** measured verdict for the 4-bit **and** 8-bit menus, joined on one
 corpus under one metric and reported only where two price brackets agree.
@@ -39,7 +39,6 @@ shipped-tier render. **No verdict cell changes.**
 | Were the CB cells rendered at the tier production ships? | **No — at `max`, which is not an upper bound.** fp8 CB gains a median +0.998 dB at K48 under `balanced`, 24 of 24 tensors; fp4 CB is unaffected (≤2.6e-10 dB). Re-solving the four-family menu on the shipped-tier render moves **no** selected, retired, or contested cell. | §6.4 |
 | Why do they survive? | Not quality — position. They are the only rungs that exist below the 1.283 bpw trellis floor. Under an unweighted metric **zero** CB rungs are ever selected. | §3.2 |
 | Can the trellis go below 1.283 bpw? | **No — structurally.** The v1 wire requires ≥1 coded bit per weight. | §2 |
-| Does the trellis have a runtime kernel? | **Yes, and it is landed** (gridbook `1a57b31`, ABI 3). In-tree: **5.37×** the scan-free decoder on E2M1, **2.46×** on E4M3, **5.80×/3.18× work per joule**; 24/24 external golden vectors through the landed path; **rate-insensitive**. Landed as *research ops* — no runtime-contract cell, so every trellis rung is still **unbacked** until a release attests a route (principle 14). | §5 |
 | Is the low-rate FP8 trellis viable for AMD / pre-Blackwell? | **Yes.** Decode + `_scaled_mm` is 2.22× faster than the BF16 matmul it replaces, decode cost included. | §4 |
 | Is the 8-bit trellis competitive with the FP8 books on quality? | **Against the fixed-lattice book, yes below ≈5.0 bpw** — trellis +2.3 dB at 4.0, book +8.8 dB at 6.0 on the shipped-tier render (+7.8 as published, §6.4). **Against the learned book, measured 2026-08-29, the crossover collapses where the brackets let the comparison be made**: in the production bracket `fp8_cb_learned@32` beats `tcq_e4m3@4.0` on 24/24 tensors at matched bytes, median **+2.34 dB** for +0.002 bpw. The penalty bracket charges the trellis +0.273 bpw, so it holds no byte-matched pairing at all and its nearest one reverses. The two brackets do not agree, so that is an exposure, not a verdict. | §6, §7 |
 | Does the 8-bit book beat raw FP8? | **Yes, by more than published.** `fp8_cb@48` = **35.14 dB** at 6.008 bpw on the shipped-tier render (34.15 dB at the tier the ladder used, §6.4) vs a plain e4m3 cast at 31.57 dB and 8.008 bpw — **+3.57 dB at 75% of the bytes**. | §6.1 |
@@ -50,14 +49,14 @@ shipped-tier render. **No verdict cell changes.**
 
 ## 2. The trellis floor is 1.283 bpw, and it is structural
 
-`gridbook.trellis.wire.v1` cannot encode below **1.0 body bit per weight**:
+The experimental code requires at least one body bit per weight.
 
-- `validate_schedule` rejects any column whose rate is outside `1 <= rate <= native_bits(family)` — `gridbook/trellis.py:264`.
-- `derived_schedule` refuses `q256 < SUPERBLOCK`, i.e. fewer than 256 body bits per 256 weights — `gridbook/trellis.py:232`.
+- Each column has a rate in `1 <= rate <= native_bits(family)`.
+- A 256-weight superblock requires at least 256 body bits.
 
 This is not a tuning limit. Each coded position stores exactly one input bit
 `u`, and the 256-state register is built from the `u` bits of the previous 8
-coded columns (`MEMORY_ORDER = 8`, `gridbook/trellis.py:42`). Remove `u` and the
+coded columns (`MEMORY_ORDER = 8`). Remove `u` and the
 state machine has no input. **Rate ≥ 1 is intrinsic to a rate-1/1 tail-biting
 convolutional code with per-position input.**
 
@@ -185,122 +184,6 @@ contract, not a concession.
 **Honest label:** this is a **lane-feasibility probe on synthetic wires at
 M=512**, not a serving result. It is prefill-shaped; decode-shaped traffic
 rides the fused GEMV instead (§5).
-
----
-
-## 5. The runtime kernel — the trellis has one now
-
-The trellis had never had a production decoder. The research kernel
-(`gridbook/csrc/trellis_r256.cu`) re-read an int64 plan per row and walked bits
-byte-serially — roughly 150 B of memory traffic per 2-bit weight, and a plan
-footprint (300,032 B) 10× the size of the payload it described.
-
-Two replacements were written. **v2 is warp-resident**: one warp owns one
-(row, superblock), 32 lanes × 8 columns, and the u-bit history mask is built
-with 8 `__ballot_sync()` calls — no CTA barrier and no shared-memory atomics on
-the all-coded path. Body words are staged bit-aligned to the block start, so no
-byte shift survives into the decode. It also exposes a fused GEMV that never
-materialises a weight.
-
-**Correctness.** Both kernels reproduce all **24 external golden vectors** —
-`native_codes_sha256` and `native_packed_sha256` digests generated 2026-08-25 by
-independent Stage-3/Stage-5 references, *not* by `gridbook.trellis`
-(`tests/test_trellis_stage_reference_vectors.py`). Coverage includes the
-minimum tail-biting block (T′=8), short blocks at 17/31/63/127/129/255/264/265/
-300/511 columns, both wire layouts, and E4M3 shaped rates 3–6 with rate-8
-bypass. `24 cases, 0 failures`. Expand is **bit-identical** to the reference in
-both fp32 and bf16.
-
-**Measured, lina (GB10), 1024×4096, E2M1 q256=512, 20 s sustained arms:**
-
-| arm | ms/iter | speedup | mean W | envelope | MW/J |
-|---|---|---|---|---|---|
-| research_native_packed | 0.45060 | 1.00× | 54.9 | 39.2% | 169 |
-| fast v1 native | 0.09852 | 4.57× | 55.4 | 39.6% | 769 |
-| **v2 native** | **0.06692** | **6.73×** | 71.9 | 51.3% | **872** |
-| v2 expand bf16 | 0.07084 | 6.36× | 74.0 | 52.8% | 800 |
-| v2 fused gemv | 0.07100 | 6.35× | 75.4 | 53.9% | 783 |
-| research expand fp32 | 4.89032 | 0.09× | 18.1 | 13.0% | 47 |
-| research dequant gemv | 9.22118 | 0.05× | 18.2 | 13.0% | 25 |
-
-**5.15× the work per joule** of the research decoder. Per principle 15 the
-utilization column is omitted deliberately: it read 96% on *both* sides of this
-change and would have read 96% on a decoder ten times worse. Power against the
-envelope is the signal, and it moved 39% → 51%.
-
-**Matched-bytes comparison, same box, same semantics:** gridbook's own bench
-gives `matched_codebook_expand` (NVFP4_CB_K18) at **0.07139 ms**. v2 expand
-bf16 is **0.07084 ms** emitting the same scaled-BF16 output — at or below CB
-parity, while the trellis wire is **22,414 bytes smaller** than the CB rung it
-is matched against.
-
-**E4M3 on the same kernel, same box** (lina, 1024×4096, q256=1152 → 4.512 bpw,
-parity `all_green`):
-
-| arm | ms/iter | speedup | mean W | env% | MW/J |
-|---|---|---|---|---|---|
-| research_native_packed | 0.18367 | 1.00× | 79.03 | 56.5% | 289.0 |
-| fast v1 native | 0.09744 | 1.89× | 60.38 | 43.1% | 712.9 |
-| **v2 native** | **0.06254** | **2.94×** | 72.46 | 51.8% | **925.6** |
-| v2 expand bf16 | 0.06655 | 2.76× | 79.55 | 56.8% | 792.3 |
-| v2 fused gemv | 0.06850 | 2.68× | 77.12 | 55.1% | 794.0 |
-
-Power is the pqteld series on lina (`gx10-6b77`), attributed per arm over its own
-window (n=36 samples/arm, `logs/ab_v2_e4m3_q1152.power.json`). Ranked by work per
-joule — the GB10 metric, since `gpu_utilization` is non-diagnostic there
-(principle 15) — **v2 native is 3.20× the research decoder at 92% of its power**,
-so the speedup is real work, not a higher duty cycle. Both arms sit near half the
-~140 W envelope, which says the decoder still has headroom and is not
-power-limited.
-
-**Landed in gridbook** (`1a57b31`, branch `claude/trellis-v2-decoder`). The
-in-tree numbers are lower than the standalone A/B above because the landed path
-also carries the prepared-wire fingerprint check and the custom-op dispatch;
-they are the ones to cite. Median of 200 iterations at 1024×4096, this tree vs
-`2dcd538` built from a worktree:
-
-| family | path | 2dcd538 | v2 | speedup |
-|---|---|---|---|---|
-| E2M1 | native packed decode | 0.43722 ms | 0.08138 ms | **5.37×** |
-| E4M3 | native packed decode | 0.18989 ms | 0.07734 ms | **2.46×** |
-| both | `decode_codes`, `dequant_gemv` | unchanged | unchanged | 1.00× |
-
-Second instrument: 30 s decode-only loops attributed against the pqteld series
-(`power_draw_w`, 60 samples per window), both families, same tree pair:
-
-| family | 2dcd538 | v2 | work/joule | power | envelope |
-|---|---|---|---|---|---|
-| E2M1 | 32.0 calls/J @ 69.19 W | 185.7 calls/J @ 82.77 W | **5.80×** | 120% | 59% |
-| E4M3 | 59.5 calls/J @ 94.51 W | 189.0 calls/J @ 86.85 W | **3.18×** | 92% | 62% |
-
-Both families land near 187 calls/J — the same rate-insensitivity the in-process
-timings show, now confirmed at the box. E2M1 buys its 5.80× by drawing *more*
-power (69 → 83 W) and getting far more work for it; E4M3 buys its 3.18× while
-drawing *less*. Neither exceeds 62% of the ~140 W envelope, so headroom remains
-on both. The loop shape (1024×4096, no dispatch amortization) differs from the
-in-tree bench above, so its raw throughput ratios (6.96× E2M1, 2.94× E4M3) run
-higher than the 5.37×/2.46× that are the numbers to cite.
-
-Two scope limits travel with this. The **fused GEMV deliberately did not land**:
-the warp-resident form reduces per-superblock partials with `atomicAdd`, ~2.7×
-faster but not run-to-run deterministic, and this repo quarantines irreproducible
-numbers — a deterministic fixed-order reduction is the way to claim it. And the
-kernel landed as **research ops only**: no quantization config, producer,
-chooser, or runtime-contract cell, so the rungs are *in-tree*, not *backed*.
-
-The E4M3 multiple is smaller than E2M1's 6.73× only because the *research*
-baseline was already 2.5× faster on E4M3 (0.1837 vs 0.4506 ms). The number that
-matters is the absolute one: **v2 decodes E4M3 at 4.512 bpw in 0.06254 ms and
-E2M1 at 2.0 bpw in 0.06692 ms** — within 7% of each other across a 2.3× spread in
-rate. The decoder is essentially **rate-insensitive**, which is what makes a
-low-rate portability lane (§4) and a high-rate lane the same kernel.
-
-The recorded negative in `docs/TRELLIS-R256-RESEARCH.md` (E4M3 R1152 at 12.1×
-slower than FP8_CB_K36) was measured against the research decoder, and its two
-halves ran on *different boxes* — E4M3 on lina, E2M1 on sparky, never one box.
-**Half of the re-measurement is now done** (the table above, one box). The
-matched `FP8_CB_K36` half on that same box is still owed; until it lands the
-negative is neither confirmed nor withdrawn — do not cite it either way.
 
 ---
 
@@ -624,9 +507,7 @@ baseline — but it has to land between runs, not during one
   not all eighteen; the `fast` tier was measured only on the 3-tensor probe; and
   no ladder file stamps the tier it used, so this document is the only place the
   tier is recorded until that provenance lands.
-- **Backing.** `FP8_CB_K` rungs are backed on sm120 with a cited preflight row.
-  The trellis rungs have a *research-proven kernel as of today* and remain
-  **unbacked in gridbook** until it is landed and attested per principle 14.
+- **Scope.** The measured errors do not establish kernel eligibility.
 - **The learned-CB question is CLOSED on the 4-bit axis and MEASURED on the
   8-bit one, where it inverts** (fp4: measured 2026-08-29 on sparklina,
   `hull_results.learnedcb-20260829.json`, 24/24 tensors, reproduction gate PASS
@@ -755,94 +636,3 @@ baseline — but it has to land between runs, not during one
 - **JSO is closed** (§8), not open: R≥3 ON, R=2 OFF.
 
 ---
-
-## 8. Open items
-
-1. **Make the trellis servable** — re-scoped 2026-08-29 by measurement, see
-   `trellis_serving_gap_2026-08-29.md`. v2 *is* landed in gridbook
-   (`1a57b31`, `c9bcf40`), but landing a decoder is not a serving path: `trellis`
-   appears in three gridbook modules and **none is a `LinearMethod`**, so no
-   config scheme recognises the wire and no loader accepts it. The contract
-   (v11) has no trellis cells, which is why the producer gate correctly resolves
-   every trellis unit to `unattested`. Order: (a) `TrellisLinearMethod`;
-   (b) a deterministic fixed-order GEMV, since the fused one is withheld for
-   `atomicAdd` nondeterminism; (c) routed-MoE evidence, all of the above being
-   dense; (d) *then* the release-keyed contract bump — which is two steps, not
-   one: **today the pinned serving release (0.8.11) publishes no
-   `lane_eligibility` table at all**, so every unit resolves `unattested`, CB
-   included, and the consumer hard-requires schema `v1` while the tree publishes
-   `v2` — a v2 parser is owed before any cell can be attested.
-   **And first, §4 of that doc:** every route reachable from `torch._scaled_mm`
-   on GB10 is A=W (fp4×fp4, fp8×fp8 — bf16×fp4, fp8×fp4 and bf16×fp8 all
-   refused), so the fast *batch* lanes are **W4A4/W8A8** while this entire menu
-   prices **W*A16**. That fork must be settled before the menu can be called
-   final for the native lane. Bounded, first-order: it does **not** reopen the
-   within-grid CB retirements (activation format is common to both arms); it
-   does reopen the cross-grid ~5.0 bpw crossover. Decode-lane work (b) is
-   fork-independent — GEMV is already W*A16.
-2. ~~Run the 8-bit hull sweep~~ — **DONE** (§6); both brackets `SELFCHECK PASS`,
-   `rc=0`.
-3. ~~Fix the E4M3 alphabet's tail span and re-measure rungs 3–6~~ — **DONE, and
-   it did not pay** (§6.2). The truncation was a Lloyd local optimum, the exact
-   1-D DP recovers it entirely, and the re-measured ladder went the wrong way in
-   one bracket and at R2 in both. `lloyd` stays the default; `exact_dp` is
-   research and opt-in via `E4M3_ALPHABET`. Successor lever: a partition-aware
-   selector (§7).
-4. ~~Charge fp8-CB its per-row scale plane in the driver~~ — **DONE**.
-   `apply_cb_scale_fix.py` applied 2026-08-29 (`row_scale_bytes = rows * 4`); the
-   sibling bpw identity assertion was updated to include the row plane. Both
-   brackets re-run, `SELFCHECK PASS 96/96`. The verdict re-solves to the same
-   13 selected / 20 retired-both / 6 contested as the post-hoc correction gave —
-   which is the evidence the two paths were already consistent. **Still owed:**
-   the two canonical bracket files this document cites are the pre-fix pair, so
-   `menu_selection_4families.py` reaches its verdict through the post-hoc
-   correction. Re-point it at post-fix files, or keep the correction, but do not
-   read the doc as saying the correction is dead code (§7).
-5. Re-measure the E4M3-vs-FP8_CB_K36 negative — **half done**: v2 E4M3 at
-   q256=1152 (4.512 bpw, 1024×4096, lina) is `0.06254 ms`, **2.94×** the research
-   decoder, parity `all_green`. The matched `FP8_CB_K36` half on the same box is
-   still owed before the negative can be cited or withdrawn.
-6. ~~Harvest `tcqjso-postpin-20260829`~~ — **DONE**. R=2 JSO loses 6 of 8 cells
-   (median +8.02%); R=3 JSO wins 8 of 8 (median −3.35%). The 2026-08-28 SSE screen
-   inverted on the KL gold lane. Standing recommendation: **R≥3 JSO ON, R=2 OFF**;
-   quarantine lifted (`RETRACTION_tcq_r2_jso_20260828.md`, closed section).
-7. Decide whether a v2 sub-1.0-bit wire family is worth designing — it is the only
-   thing that would retire the last fp4 lattice CB rungs (§6.3).
-8. ~~Run the learned-CB arms on **both** axes~~ — **DONE, and the 8-bit half
-   inverts the 4-bit finding** (§7). fp4: the book decays to +0.008…+0.013 dB in
-   the production band and no retirement was at risk. fp8: the learned book
-   dominates the fixed one on quality *and* bytes at four of five adjacent
-   rung pairs, and would take the whole top of the menu. Successor item 10.
-9. **Stamp `encode_tier` into both ladders' results provenance** (§6.4). Pure
-   provenance: it changes no rendering and cannot invalidate a baseline, but it
-   must land between runs, not during one.
-10. **Re-check the learned fp8 book on a bf16 corpus before any menu change**
-    (§7). K44/K48 sit above this corpus's ~4.7-bit content ceiling and the
-    learned arm reaches 43.7/46.8 dB — above the lossless 8.008 bpw cast — so
-    the direction is measured but the size is corpus-scoped. The four-family
-    sweep is re-runnable in seconds once a bf16-corpus ladder exists
-    (`docs/design/resolve_menu_at_shipped_tier.py --with-learned-fp8`).
-
----
-
-## Addendum, 2026-08-29 — both families now have a native lane
-
-The 8-bit and 4-bit trellis families each have a Gridbook `LinearMethod`:
-
-| family | lane | native shape | measured identity | portability |
-|---|---|---|---|---|
-| E4M3 | `trellis_e4m3_lane.py` | W8A8 `fp8×fp8` | `torch.equal`, 4/4 shapes | Ada / Hopper / AMD hipBLASLt |
-| E2M1 | `trellis_e2m1_lane.py` | W4A4 `fp4×fp4` | max abs err **0**, 8/8 shapes | **Blackwell only** |
-
-Neither needs a scale bridge; the E2M1 "missing bridge" recorded on
-2026-08-29 was **retracted the same day** (it described the E4M3 family's
-contract). E2M1 needs only the cuBLAS 128×4 blocking of the plane it already
-carries.
-
-**This does not finalize the menu for the native lane.** Both lanes execute an
-activation contract (`fp8_per_token_dynamic`, `e2m1_group16_ue4m3_static`) that
-the entire ladder — weight-only corpus SSE, which prices W\*A16 — has never
-priced. Within-grid verdicts hold the activation format fixed on both arms and
-plausibly survive; the **cross-grid ~5.0 bpw crossover is a W4A4-vs-W8A8
-question** once activations are priced, and it is open. See
-`trellis_e2m1_lane_2026-08-29.md` and `trellis_serving_gap_2026-08-29.md`.

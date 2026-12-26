@@ -1,7 +1,6 @@
 # GLM-5.3 MTP BF16-grid R1024 fixed selection — 2026-09-26
 
-Rob selected the closest Tessera compute-route analogue to the completed
-EXL3 comparison checkpoint: compact Tessera BF16-grid R1024 for the 864 MTP
+This historical control used a compact BF16 grid at R1024 for all 864 MTP
 routed experts, source BF16 for the three shared-expert Linears. This leaves
 the exported body allocation unchanged. The earlier E4M3-grid R1024 MTP
 selection remains a valid research measurement but is superseded for this
@@ -17,12 +16,8 @@ The fixed-group input is
 `fadeb7af63418145b1b9b266fafa96932a13fd7322282067b9f2363951c65dad`.
 The source body config is the exact completed export input, SHA-256
 `b0cc6063d49ede76b5e5e0b1b00ca0c76a4f0b857dd108b47e38dbc03e14e657`.
-These paths are under
-`/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/`.
-
-`tools/reselect_mtp_fixed.py` invokes the existing MTP group-product selector
-with those three fixed formats intersected with the pinned runtime's cell
-eligibility, then uses the existing bound-cost receipt join. PrismaBuild CPU
+The group selector checked the fixed formats and joined the bound cost receipts.
+The original CPU check ran as PrismaBuild
 action `370bdce3b3c2b59c19bc6a01fedcae9ee257a9826d4ace3fa9a0b639691d7213`
 passed (CAS receipt SHA-256
 `d4d165eee8b6675aa48f138f19d5bd53f68866c022fff16465263b95963746e4`).
@@ -32,7 +27,7 @@ The final metadata-corrected layer config is
 It selects 3,707,898,528 bytes and reports MTP-head self-KL proxy
 `E=0.0005112509337531043`. The prior 4.068181779 body bpp and exact body
 unit choices are unchanged. The original body plus MTP assignment has 37,414
-units: 37,173 Tessera routes backed with a serve flag, 241 plain BF16; 36,302
+units: 37,173 encoded routes backed with a serve flag, 241 plain BF16; 36,302
 W16A16 and 871 W8A8 activation contracts. This full census replaces an
 intermediate body-only route histogram; that intermediate config is retained
 as bounded evidence and is not the final handoff.
@@ -49,52 +44,12 @@ making the provisional reserve 92,806,285 bytes and upper estimate
 selection estimate, not a claimed final file inventory; the exporter must
 stat every output file and refuse if the actual total exceeds the ceiling.
 
-The BF16 MTP original v1 child has 864 unchanged historical receipts, SHA-256
-`5eea17d8aa7aa47094fcf7b514fcca51e65c00a16c17719bad46dbde939ad35e`
-(PB `34184c72...`, CAS `62f5b280...`). The unchanged body v1 child plus
-that MTP child form a disjoint 37,173-unit Tessera v3 bundle, SHA-256
-`f4e18d18b0318ada48847cf7398f964ec7a65a116d49e353fef69b1e27069ee5`
-(PB `23ce7b7a...`, CAS `eb228c04...`). The body/MTP Hessian collection is
-unchanged, SHA-256 `15bcd34cb73e73d4ea43c4bea80c1cb08724a7e7dc393932bf3ea1b2c4331a43`.
-PQ's full actual preflight under Tessera `d2a6455025...` passed PB
-`518f529d13de05a46e5fe32e57bd2d0c5f888268fb63df533311ecc95686caf5`
-(CAS `d42dc322...`), including the BF16 R1024 runtime cell and all selected
-original receipts. Its build SHA is
-`f90ac64acb973820303c799554a74550dedb5e75580d70029dc0dec171b9043b`.
-Tessera's plan translator wrote the 584-entry plan at
-`integration/bf16-fixed-20260926/tessera_plan.json`, SHA-256
-`f94981e6296a7263d715ad91bf07e58477a69c39726ffd0e2fa7a9b9b6ec7d11`
-(PB `d1898b42...`, CAS `5d10f8f9...`). The optional PrismaQuant charged-bpp
-annotations in its provenance sidecar are null because the host-local PQ
-worktree was unavailable on the dl380 worker; the plan itself and PQ
-preflight have exact source names, rates and coverage.
+## Historical export checks
 
-The pin then moved to Tessera's MTP mapper commit `09d6559d7…`. The refreshed
-full preflight at that pin passed PB
-`0f2de41f0994757f80f820c56d93acdb4ba7bbb74d3b5c04b2367140a5f3ea93`
-(CAS receipt SHA-256 `7532f773e9cd…`) with 37,173 scoped selected units and
-the same build SHA, `f90ac64a…`. The pin tests passed in PB `9e1233ec…`.
-
-## Combined export
-
-PB `0e39638c2fc0ca4bc655b1d1f07e6100793373a263a9ede0cd44d5b06e351717` ran
-Tessera `09d6559d7…`'s `experiments/export_tessera_serving.py` on CPU. Its
-inputs were the plan, the `f90ac64a…` build, the Hessian collection and the
-v3 cached-unit bundle above, and it wrote
-`/mnt/shared/tessera-runs/moe/glm53-body-mtp-bf16-r1024-20260926/exported`.
-The exporter finished: the last line of its `export.log` is the `elapsed` line
-naming that output. **The action itself failed** (exit 1, no CAS receipt).
-The inline gate that the sealed request runs after the exporter read
-`cached_units.hessian_identity.established`. The manifest carries the
-by-producer identity schema
-(`tessera.cached_unit_hessian_identity.by_producer.v1`), which records
-`established` per producer, so the gate raised `KeyError`. That gate was
-campaign-local code in the request, not PrismaQuant code.
-
-PB `014fb213d82f2413204aea96fc48fe6f13a82b5e60bdfae90c1ba511d5b1100e`
-re-applied the same checks read-only, reading the per-producer schema. It
-also **exited 1 with no CAS receipt**. Every check before the last one
-passed:
+The original export combined 864 MTP receipts with the unchanged body.
+Two CPU checks failed. The first expected a single producer identity.
+The second read both producer identities and failed the strict byte ceiling.
+It exited 1 without a CAS receipt. It established the following facts before refusal.
 
 - The exporter log ends with the finished line for this output.
 - 37,173 planned units, with a 37,152-unit routed-expert intake.
@@ -110,17 +65,14 @@ passed:
 
 The last check, the strict all-file ceiling, refused:
 175,643,087,583 B > 175,642,157,752 B, over by **929,831 B**.
-`tessera_serving_manifest.json` is written with `indent=2` (42,445,119 B).
+The export stored the serving manifest as indented JSON (42,445,119 B).
 The same object in compact JSON is 29,341,610 B, so the whitespace alone is
-13,103,509 B (Tessera #635). By Rob's decision the artifact is **not
+13,103,509 B. By Rob's decision the artifact is **not
 re-exported** over this miss. It stands as exported, and the ceiling
 acceptance criterion in PR #1416 is waived by that decision, not met.
 
-A separate read-only metadata check of the same directory (PB
-`30cdff440a69…`, launcher `tools/check-mtp-artifact.py`) found 120 shards,
-38,764 indexed tensors and 58 config groups. It also found
-`model.language_model.layers.45.mlp.experts` declaring `TESSERA_BF16` at rung
-1024, with no refusals.
+A separate metadata read found 120 shards, 38,764 indexed tensors and 58 config groups.
+Layer 45 used the BF16 grid at R1024.
 
 ### Size against the EXL3 reference
 
@@ -137,11 +89,9 @@ This is a size comparison only. It makes no quality, speed or serving claim.
 
 ## TP2 MTP draft census: not run
 
-The planned census was an eager TP2 vLLM serve with a one-step GLM MTP
-speculative config. It used image
-`localhost/prismaquant/spark-vllm-nccl230@sha256:f8dbe1a0…e1b7f5` and Tessera
-`09d6559d7`, with rank 0 on sparklina and rank 1 on sparky. It did **not run**:
-the derived per-rank footprint does not fit sparky. Nothing was served, and
+The team planned eager TP2 vLLM serving with one speculative step.
+The run could not start. The estimated footprint exceeded the memory budget on sparky.
+No server ran. The estimate supplies no generation, acceptance or memory-fit evidence
 this document makes no generation, draft-route, acceptance or memory-fit claim
 for the artifact.
 
@@ -170,10 +120,5 @@ measurements. A real TP2 load is still the only per-rank measurement.
 
 ## Path expansion correction — 2026-09-27
 
-The relative `m6/...` and `integration/...` evidence paths above are under
-`/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/ws-mtp-20260925/`,
-not directly under `/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/`.
-For example, the bound MTP cost is
-`/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/ws-mtp-20260925/m6/layer45/merged-cost.pkl`.
-This corrects path expansion only; it changes no historical digest, measurement,
-selection, gate or runtime claim.
+Resolve `m6/` and `integration/` relative to `ws-mtp-20260925/` in the original campaign.
+The correction does not change any historical digest or measurement.

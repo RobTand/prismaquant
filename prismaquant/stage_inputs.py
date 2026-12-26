@@ -145,6 +145,30 @@ def source_prefetch(config):
     return dict(prefetch)
 
 
+def recommend_source_prefetch(*, cache_bytes, layer_bytes, cpu_count,
+                              cache_headroom_gb, prefetch_min_available_gb):
+    """Derive explicit ``source_prefetch`` numbers from measured budgets.
+
+    The plan owns the headroom and the minimum available memory.
+    """
+    for label, value in (("cache_bytes", cache_bytes), ("layer_bytes", layer_bytes),
+                         ("cpu_count", cpu_count)):
+        require(type(value) is int and value > 0,
+                f"recommended source_prefetch requires positive {label}")
+    slots = max(2, cache_bytes // layer_bytes)
+    workers = min(4, slots, cpu_count)
+    lookahead = min(workers, slots - 1)
+    recommendation = {
+        "max_cache_slots": slots,
+        "prefetch_workers": workers,
+        "prefetch_lookahead": lookahead,
+        "cache_headroom_gb": cache_headroom_gb,
+        "prefetch_min_available_gb": prefetch_min_available_gb,
+        "require_prefetched_residency": True,
+    }
+    return source_prefetch({"source_prefetch": recommendation})
+
+
 #: The keys of a producer's source identity record.
 SOURCE_IDENTITY_KEYS = ("auxiliary_sha256", "config_sha256", "files", "tensors")
 

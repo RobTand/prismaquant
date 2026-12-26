@@ -13,7 +13,7 @@ block_size]`` without a mask. The kpool tail has ONE 4-token circular block per
 request, in a row 32 entries wide, so every position at or past 128 reads past
 its row, and every position at or past 1024 (row 0) reads past the whole
 1 KiB table. The CUDA memcheck tool reports the read at ``block_table.py:344``
-for group 1 (tessera#508). The values it produces are never used: the
+for group 1 (runtime issue #508). The values it produces are never used: the
 kpool-tail metadata builder overwrites the tail row with
 ``block_table[req, 0] * 4 + position % 4`` whenever it has positions. The read
 is the defect, and when it leaves the allocation it is an illegal memory

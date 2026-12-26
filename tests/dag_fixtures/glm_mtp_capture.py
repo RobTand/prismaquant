@@ -9,7 +9,7 @@ import pytest
 from safetensors.torch import save_file
 from prismaquant import genuine_weight_initialization
 from prismaquant import glm_mtp
-from prismaquant import tessera_hessian as th
+from prismaquant import calibration_data as th
 from prismaquant.model_profiles.glm5_next import Glm5NextProfile
 from tests.dag_fixtures.glm5_next_streamed_forward_parity import _build_tiny_model, _torch_only_causal_conv1d
 from tests.dag_fixtures.glm_mtp_layer import BACKBONE, _randomize, _text_config
@@ -66,7 +66,7 @@ CALIBRATION_TEXT = "the tiny MTP checkpoint's calibration corpus"
 
 
 def _calibration_rows(ids):
-    """The draw as ``tessera_campaign._calibration_tokens`` returns it."""
+    """The draw as ``calibration_capture._calibration_tokens`` returns it."""
     return [ids[index:index + 1] for index in range(ids.shape[0])]
 
 
@@ -86,7 +86,7 @@ BODY_REQUEST = {"grid": "E4M3", "q256": 256, "source_layout": "unpacked_per_expe
 
 def _producer(monkeypatch):
     """The explicitly declared public producer, not the serving interpreter."""
-    from projection_producer_fixture import require_projection_producer
+    from expert_projection_fixtures import require_projection_producer
     return require_projection_producer(monkeypatch)
 
 
@@ -110,7 +110,7 @@ def mtp_source(request, tmp_path, monkeypatch):
 
     The MTP layer is stored in float32 unless the test asks for another dtype
     (``indirect`` parametrization). A ``{"dtype": ..., "wide": True}``
-    parameter widens the model to 256-column Linears, a complete Tessera
+    parameter widens the model to 256-column Linears, a complete
     superblock width; CHANNEL-plane encodes also admit narrower units."""
     param = getattr(request, "param", torch.float32)
     mtp_dtype, wide = ((param["dtype"], param.get("wide", False))
@@ -119,12 +119,13 @@ def mtp_source(request, tmp_path, monkeypatch):
     from safetensors import safe_open
     from transformers import AutoConfig
 
-    from prismaquant import tessera_calibration_cache as cc
-    from prismaquant.tessera_campaign import calibration_census
+    from prismaquant import calibration_capture_cache as cc
+    from prismaquant.calibration_census import calibration_census
+    from prismaquant.checkpoint_identity import source_identity
+    from prismaquant.expert_projection import PROJECTION_SCHEMA
 
     monkeypatch.setenv("PRISMAQUANT_TMPDIR", str(tmp_path / "staging"))
     _producer(monkeypatch)
-    serving_parts = pytest.importorskip("tessera.serving_parts")
     # The profile names GLM-5.3-Flash's MTP layer by its index, 45, and the
     # streamed loader drops it by that name. Here the MTP layer is 2.
     monkeypatch.setattr(glm5_profile, "_MTP_LAYER_RE",
@@ -162,7 +163,7 @@ def mtp_source(request, tmp_path, monkeypatch):
         num_layers=BACKBONE, persistent_tensors=2, derived_buffers=0,
         state_sha256="a" * 64, source_map_sha256="b" * 64)
     # The draw a campaign row recomputes from its own tokens
-    # (``tessera_campaign._calibration_tokens``, which a campaign test replaces
+    # (``calibration_capture._calibration_tokens``, which a campaign test replaces
     # with CALIBRATION_TEXT and these ids): the body census's rows give the
     # (max, min) pair, as the real body census's do.
     ids = torch.randint(2, 128, (N_SEQUENCES, SEQ_LEN), generator=torch.Generator().manual_seed(31))
@@ -170,10 +171,7 @@ def mtp_source(request, tmp_path, monkeypatch):
         CALIBRATION_TEXT, _calibration_rows(ids), fit_tokens=4,
         source="wikitext-2-raw-v1/train", split_role="calibration", model=str(source),
         seed=0, nsamples=N_SEQUENCES, seqlen=SEQ_LEN, fit_tokens_min=4)
-    # The body census's producer block: the producer's own seal of this
-    # checkpoint, and the nominal question the body asked for each stack.
-    producer = {"schema": "tessera.expert_projection.v1",
-                "source": serving_parts.source_identity(source), "stacks": {}}
+    producer = {"schema": PROJECTION_SCHEMA, "source": source_identity(source), "stacks": {}}
     census = calibration_census(
         {DENSE_UNIT: 4}, {DENSE_UNIT: 3.0},
         args=SimpleNamespace(model=str(source), nsamples=N_SEQUENCES, seqlen=SEQ_LEN,
@@ -181,15 +179,14 @@ def mtp_source(request, tmp_path, monkeypatch):
         groups={"u:" + DENSE_UNIT: [DENSE_UNIT]}, dense_targets=[DENSE_UNIT],
         expert_targets=[], shapes={DENSE_UNIT: dense_shape},
         identity={key: calibration[key] for key in ("text_sha256", "fit_ids_sha256")},
-        expert_projection={"producer": producer, "request": {
-            "model.language_model.layers.1.mlp.experts": dict(BODY_REQUEST)}},
+        expert_projection={"producer": producer},
         model_load_contract=contract,
         attention_implementation="eager", capture_runtime=_runtime())
     census_path = tmp_path / "census.json"
     census_path.write_text(json.dumps(census))
     canonical = cc.capture_identity(census_path, calibration=calibration, max_act_rows=MAX_ROWS,
         model_load_contract=contract, attention_implementation="eager")
-    rows = torch.randn(4, dense_shape[1])
+    rows = torch.randn(4, dense_shape[1], generator=torch.Generator().manual_seed(32))
     capture = cc.publish_capture(tmp_path / "canonical", census_path=census_path,
         identity=canonical, acts={DENSE_UNIT: rows}, hessians={DENSE_UNIT: rows.T @ rows},
         counts=census["counts"], maxima=census["max_abs"])

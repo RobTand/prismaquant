@@ -58,7 +58,7 @@ from prismaquant.mtp_production_cache import (
 )
 from prismaquant.perturbed_x_cache import calibration_data_hash
 from prismaquant.layer_config import canonicalize_assignment, layer_config_entries
-from prismaquant.tessera_serving_scope import recipe_serving_metadata
+from prismaquant.serving_scope import recipe_serving_metadata
 from prismaquant.production_weight_cache import (
     canonical_cache_candidate, _resolve_production_render_levers,
     fill_production_weight_cache, _load_col_weights,
@@ -169,7 +169,7 @@ def _cache_head_formats(model_path, profile, meta, assignment, *, formats=()):
     from prismaquant import format_registry as fr
 
     return fr.output_head_formats(
-        model_path, profile, tessera_scope=meta.get("tessera_serving_scope"),
+        model_path, profile, serving_scope=meta.get("serving_scope"),
         assignment=assignment, requested_formats=formats,
         **({"export_container": meta["export_container"]} if "export_container" in meta else {}),
     )

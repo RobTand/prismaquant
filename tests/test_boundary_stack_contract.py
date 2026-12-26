@@ -318,6 +318,15 @@ def test_stack_binding_copies_nested_contract_and_manifest(bindings):
     assert proof["manifest"]["package_versions"] == {"vllm": "pinned"}
 
 
+def test_shipcard_replays_the_written_extension_status():
+    from prismaquant import shipcard_slots as ss
+
+    manifest = sf.self_manifest(image=IMAGE)
+    assert manifest["native_extension_status"] == []
+    assert ss._replay_native_extension_status(manifest) is None
+    assert ss._serve_manifest_fingerprint(manifest) == manifest["serve_fingerprint"]
+
+
 def test_shipcard_slots_serve_manifest_fingerprint_parity_with_serve_fingerprint(bindings):
     """Finding 4: pure-Python shipcard_slots helpers match tools.serve_fingerprint bit-for-bit."""
     from prismaquant import shipcard_slots as ss
@@ -340,7 +349,7 @@ def test_shipcard_slots_serve_manifest_fingerprint_parity_with_serve_fingerprint
     ("unlisted", "files differ from finalized inventory"),
     ("symlink", "contains symlink"),
 ])
-def test_finalized_inventory_after_two_census_fills(tmp_path, damage, refusal):
+def test_finalized_inventory_with_two_census_files(tmp_path, damage, refusal):
     root = tmp_path / "artifact"
     root.mkdir()
     card = root / "shipcard.json"
@@ -354,14 +363,13 @@ def test_finalized_inventory_after_two_census_fills(tmp_path, damage, refusal):
         if config.stat().st_size == sizes[config.name]:
             break
         sizes[config.name] = config.stat().st_size
-    open_shipcard(root, lane="tessera")
+    open_shipcard(root)
     before = sf.artifact_binding(root)
     evidence = []
     for raw in (b'{"checkpoint":"/first"}', b'{"checkpoint":"/second"}'):
         digest = hashlib.sha256(raw).hexdigest()
         path = root / f"shipcard.route-census-{digest}.json"
         path.write_bytes(raw)
-        fill_slot(card, "route.census", {"census_evidence_sha256": digest})
         evidence.append(path)
     retained, current = evidence
     assert retained.is_file() and current.is_file()

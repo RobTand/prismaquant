@@ -10,8 +10,8 @@
         "readonly": true
       },
       {
-        "source": "/mnt/shared/tessera-measurements/pq1962-sol-20261002",
-        "target": "/mnt/shared/tessera-measurements/pq1962-sol-20261002",
+        "source": "/mnt/shared/prismaquant-measurements/pq1962-sol-20261002",
+        "target": "/mnt/shared/prismaquant-measurements/pq1962-sol-20261002",
         "readonly": false
       },
       {
@@ -23,17 +23,18 @@
   },
   "cpu_memory_gb": 8,
   "env": {
-    "PYTHONPATH": "/workspace:/workspace/tests:/mnt/shared/tessera-measurements/pq1962-sol-20261002/deps-xxhash37",
+    "PQ_XXHASH_ROOT": "/mnt/shared/prismaquant-measurements/pq1962-sol-20261002/deps-xxhash37",
+    "PYTHONPATH": "/workspace:/workspace/tests:/mnt/shared/prismaquant-measurements/pq1962-sol-20261002/deps-xxhash37",
     "OMP_NUM_THREADS": "1",
     "MKL_NUM_THREADS": "1",
     "OPENBLAS_NUM_THREADS": "1",
     "NUMEXPR_NUM_THREADS": "1",
     "HF_HUB_OFFLINE": "1",
     "TRANSFORMERS_OFFLINE": "1",
-    "HF_HOME": "/mnt/shared/tessera-measurements/pq1962-sol-20261002/tmp/huggingface",
-    "XDG_CACHE_HOME": "/mnt/shared/tessera-measurements/pq1962-sol-20261002/tmp/xdg",
-    "TMPDIR": "/mnt/shared/tessera-measurements/pq1962-sol-20261002/tmp",
-    "PRISMAQUANT_TMPDIR": "/mnt/shared/tessera-measurements/pq1962-sol-20261002/tmp",
+    "HF_HOME": "/mnt/shared/prismaquant-measurements/pq1962-sol-20261002/tmp/huggingface",
+    "XDG_CACHE_HOME": "/mnt/shared/prismaquant-measurements/pq1962-sol-20261002/tmp/xdg",
+    "TMPDIR": "/mnt/shared/prismaquant-measurements/pq1962-sol-20261002/tmp",
+    "PRISMAQUANT_TMPDIR": "/mnt/shared/prismaquant-measurements/pq1962-sol-20261002/tmp",
     "PRISMAQUANT_DEV_MODE": "1",
     "PRISMAQUANT_STAGE_B_SPILL_ROOT": "/home/rob/tmp/pq1962-tiny-spill",
     "PRISMAQUANT_STAGE_B_SPILL_MAX_BYTES": "16777216",

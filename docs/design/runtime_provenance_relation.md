@@ -2,7 +2,7 @@
 
 Research boundary for PrismaQuant #323. No measured runtime table is admitted by
 this change: the producer still lacks a qualified, recomputable full-engine fixed
-resource and timing partition (Tessera #399). Native operator evidence and raw
+resource and timing partition. Native operator evidence and raw
 engine ledgers retain their original scopes. The [fixed-resource design](runtime_fixed_resource_admission.md)
 specifies the exact observation, accounting and topology prerequisites for
 PrismaQuant #420; it does not add a positive admission path.
@@ -41,17 +41,16 @@ The `runtime_field` is `null` for a standalone runtime observation and `runtime`
 for an original native preflight/receipt envelope. Embedded intake verifies the
 original `runtime_sha256`; it does not edit the envelope or discard its other
 fields. Native dense and routed schemas remain distinct. Full-engine intake
-reads `tessera.full_engine_runtime.v1`, including its actual execution and
+reads `pqx.full_engine_runtime.v1`, including its actual execution and
 embedded loaded-package observation.
 
 The shared coordinates include pinned image and config identities, full GPU
 identity, arithmetic and library versions, stock-core manifest and file count,
 plugin archive/revision/entrypoints, installed file roster, and the independently
 recomputed package seals. Installer and post-run core audits must agree. Every
-loaded Tessera module must provide its canonical `__file__`, `__spec__.origin`
-and actual byte digest, within the installed package roster; the package and
-`cached_unit` modules must be observed. This is artifact intake: PrismaQuant
-imports no Tessera serving runtime.
+loaded plugin module must provide its canonical `__file__`, `__spec__.origin`
+and actual byte digest within the installed package roster.
+Verify these records without importing the serving runtime.
 
 Instrumentation declares `libraries`, `python_sources`, and `artifacts`.
 Resource collectors and optional BLAS workspace observers have separate loaded
@@ -109,7 +108,7 @@ world's own recomputed terms.
 so it still refuses every current fixed-resource claim -- by name rather than
 unconditionally. A `complete` status, opaque hashed proof, whole-engine peak, or
 raw ledger does not prove a full partition, and none of them is recomputable:
-`full_model_resources` must reference one `tessera.full_engine_resource_report.v1`
+`full_model_resources` must reference one `pqx.full_engine_resource_report.v1`
 document, which `full_engine_resource_report` recomputes from `observations` and
 `partition` without reading its `derived` block. At that schema version only
 `fixed_scratch` and `candidate_scratch` are reachable and there is no timing
@@ -120,21 +119,18 @@ measurements.
 
 ## Retained producer evidence
 
-The actual native `prepare-05` and engine `full-engine-startup-r4` artifacts under
-`/mnt/shared/tessera-native376-resource/` use the same selected configuration
+The historical native and engine observations used the same configuration
 `f5064609...` and matching common-path native library bytes. They ran on different
 GPU UUIDs, so that pair refuses the shared-device gate. A future same-device run
 must supply its own fresh artifacts; neither observation can be relabeled.
 
-The raw image witness is retained at
-`/mnt/shared/tessera-native376-resource/runtime-provenance-323/image-manifest.json`.
+The original image witness came from `runtime-provenance-323/image-manifest.json`.
 Its bytes hash to `4e31c581716a5cb9ef31eddb0a425842b75cab07d5cd63fb9572e69ae8794c33`
 and its config digest is
 `b6801f819d2566b099a4e73801dc70eae9c8f5989a223f30064b3cc8dee428cc`.
 This establishes two Docker ID representations of the same pinned manifest.
 
-The original plugin archive is
-`/mnt/shared/tessera-clean-runtime-20260907/tessera-382-source.tar`, SHA-256
+The original plugin archive had SHA-256
 `2703772a800c14ac1288df49e652913dc6d3678ec8a4c07ffd1f8ebe8372dbe1`.
 The producer source-tree seal `57809bff...` and installed-subset seal
 `8239d565...` are distinct: the installation omits five `_dev` Python files.
@@ -154,7 +150,7 @@ relation refuses an installation that declares both or neither.
   compact JSON map `{archive member: sha256}` of the build metadata plus every
   file under `src/`, and records the map's size as `plugin_source_members`.
   `_source_tree_identity` recomputes that seal from the declared archive's own
-  bytes and equates both, the way `_source_digest` already recomputes Tessera's
+  bytes and equates both, the way `_source_digest` already recomputes the producer's
   source-byte seal. The archive therefore carries the build metadata beside the
   package prefix, so one artifact answers all three identities.
 
@@ -165,7 +161,7 @@ The image the relation checks is the record's `required` field.
 `serving/runtime_image.resolve` sets `required` to the contract pin only when
 the requested repository is the pinned repository (`reason` `pinned`), and to
 the explicitly requested digest otherwise (`reason` `explicit_digest`); `pinned`
-keeps naming Tessera's packaged default either way. Only those two `reason`
+keeps naming the runtime's packaged default either way. Only those two `reason`
 values are admitted, and `pinned` must equal the image only under `pinned`.
 
 `selection.configuration_sha256` is the native launcher's stamp

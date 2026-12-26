@@ -1,21 +1,12 @@
 # Reader SHA-256 grammar: #3316
 
-## Changed sites
-
-`prismaquant/tessera_reader.py::load_declared_reader` now calls
-`digests.is_sha256hex` instead of its bare regex.
-The digest import adds the predicate.
-The file removes the unused `re` import.
-The caller keeps `str(record['source_sha256'])` and its error.
-`prismaquant/digests.py` owns the same full-match grammar.
-It accepts string subclasses.
-Dependency edges stay unchanged.
-Callers remain in `g3_v2.py`, `joint_cost_quantum.py`,
-`joint_cost_stage_a.py`, and `tessera_joint_aura.py` under `prismaquant/`.
+The reader audit checked that `digests.is_sha256hex` owns the full-match
+grammar. It accepts string subclasses. The caller retained its string
+conversion and refusal behavior.
 
 ## Evidence
 
-`tests/test_tessera_reader_namespace.py` records real predicate calls.
+The test recorded calls to the shared predicate.
 Base reports `wrapper did not record the owner calls`.
 Receipt: `8d292f90505cd91ab2545ac4a17977333c64d894ac57c717fcfb5e2f6be46d9a`.
 Checking must confirm this advisory proof.

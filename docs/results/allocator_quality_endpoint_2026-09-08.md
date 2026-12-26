@@ -2,7 +2,7 @@
 
 The completed LFM2.5-8B-A1B joint probe now produces the exact zero-predicted-loss
 16-bpp endpoint: **2,142 BF16 units**, replacing the previous 2,141 BF16 units
-plus `model.layers.10.self_attn.out_proj@TESSERA_BF16_K1_R1024`.
+plus `model.layers.10.self_attn.out_proj@PQ_BF16_R1024`.
 The remaining **113 budget rows and 35 distinct lower-budget assignment files
 are unchanged**. The original probe and its bytes were not modified or repeated.
 
@@ -76,11 +76,11 @@ production code, tests, fixture and architecture; the later measurement helper
 is the only additional source file in the committed tree.
 
 Evidence under
-`/mnt/shared/tessera-measurements/first-model-20260907/allocation-preparation-01/`:
+`first-model-20260907/allocation-preparation-01/`:
 `endpoint-diagnostic-01/solver-inputs.json` and
 `endpoint-validation-01/{result.json,root-audit.json,allocator.pstats,profile-top.txt,frontier/}`,
 plus the three host telemetry files. The test manifest is
-`/mnt/shared/tessera-measurements/allocator-endpoint-tests-20260908.json`.
+`allocator-endpoint-tests-20260908.json`.
 Reproduce through PB using the checked-in
 `experiments/allocator_endpoint_validation.py` with a fresh output location;
 its frozen input/reference paths identify this retained experiment.

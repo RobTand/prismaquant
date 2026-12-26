@@ -12,10 +12,10 @@ ROOT = Path(__file__).resolve().parents[1]
 CANDIDATES = (
     "layer_state_cache", "weight_session", "artifact_collection",
     "artifact_collection_legacy", "proposal_validation", "quality_prefill_screen",
-    "tessera_full_domain_ledger", "quality_prefill_coverage", "fisher_col_weights",
+    "quality_prefill_coverage", "fisher_col_weights",
     "per_row_pricing", "production_cache_stripes", "speed_quality_frontier",
     "shard_layout", "shard_commit_progress", "index_entropy",
-    "tessera_reduced_schedule_repair", "sensitivity_coverage", "stage_a_local_spool",
+    "sensitivity_coverage", "stage_a_local_spool",
 )
 
 

@@ -1,7 +1,7 @@
 {
   "schema": "prismaquant.partial_capture_netdata_observation.v1",
   "source": "full-capture-profile-03/netdata.jsonl",
-  "retained_path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/full-capture-trace-analysis-01/netdata-collections-0-3-4.jsonl",
+  "retained_path": "glm-canonical-census-20260908/full-capture-trace-analysis-01/netdata-collections-0-3-4.jsonl",
   "sha256": "209c922862284c2a4ddf79b7dcd275cb6bdddc7d7833eca71db2da98728be036",
   "scope": "Both-host observations during complete collector intervals; CPU busy excludes idle/iowait/steal, power is coarse Netdata gauge. Continuous source is still live; only this fixed slice is hashed.",
   "rows": [

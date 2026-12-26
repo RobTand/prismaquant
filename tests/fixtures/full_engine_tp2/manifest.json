@@ -1,0 +1,26 @@
+{
+  "raw_resource_plan": {
+    "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/resource/observer-plan.json",
+    "sha256": "a18d010908e192b78e79788b425d459c1cb0cc2a72b24e55ea86bac6a7501c8d"
+  },
+  "raw_resource_run": {
+    "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/resource/run.json",
+    "sha256": "420edd5b140f9e0aee3c27acd9c03b7df4d960aa84206eb58b3259f9dc510041"
+  },
+  "reports": [
+    {
+      "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/report-rank0.json",
+      "sha256": "9ba587cc77e6693622d0a8ec015159c29c3345b8c75d1fd3c8bd50523ffbdd84"
+    },
+    {
+      "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/report-rank1.json",
+      "sha256": "60a51432c4280fe013b76ee1e6a804f6c85a87b383d3462b5b347aaba1af1503"
+    }
+  ],
+  "schema": "pqx.synthetic_tp2_protocol_fixture.v1",
+  "scope": "CPU parser fixture only; no GPU measurement or admission",
+  "timing_observation": {
+    "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing-observation.json",
+    "sha256": "d34000e66998030ebb65086dec2bc8b24ef2b614e2c0ae48c39ce4a15a64523c"
+  }
+}

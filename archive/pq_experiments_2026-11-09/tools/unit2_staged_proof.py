@@ -93,7 +93,7 @@ def cleanup(plan):
 
 
 def controller():
-    from prismaquant import tessera_campaign_rows as rows, flux_jobs
+    from prismaquant import campaign_rows as rows, flux_jobs
     from prismaquant.staged_manifest import publish_staged_json, SCHEMA
     out = Path(os.environ['OUT'])
     phase = out / 'phase'; phase.mkdir()

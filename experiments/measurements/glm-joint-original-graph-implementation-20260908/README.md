@@ -122,7 +122,7 @@ KV state. No default, serving lane or production architecture contract changes.
 Evidence files in this directory include the final CPU campaign, two audited
 PB receipts, compact actual-input summary and frozen invocation. Full inputs,
 output and audit logs live under
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/`.
+`glm-canonical-census-20260908/joint-original-graph-implementation-01/`.
 
 ## Update at 14:59 UTC: first native attempt failed; helper corrected
 

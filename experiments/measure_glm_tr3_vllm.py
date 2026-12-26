@@ -41,6 +41,8 @@ activate_prismaquant_source()
 import numpy as np
 import torch
 
+from prismaquant.checkpoint_identity import parse_checkpoint_identity
+from prismaquant.digests import is_sha256hex
 from experiments.glm_tr3_full_vocab import (
     CONTEXT_LENGTH, LOGITS_LAYOUTS, PANEL_SHA256, TOKENIZER_SHA256, VOCAB_SIZE, WINDOW_COUNT,
     PromptLogitsCapture, bound_json, bound_json_bytes, cached_checkpoint_identity,
@@ -715,8 +717,7 @@ def _tr3_gold_record(
     model_sha,
     model,
     spec_decode_detected,
-    weight_content_sha256=None,
-    tessera_serving_manifest_sha256=None,
+    staged_identity=None,
 ):
     """Called only by the completed measurement, never by a saved-result importer."""
     from prismaquant.shipcard_slots import make_record
@@ -740,16 +741,15 @@ def _tr3_gold_record(
     manifest = result["serve_manifest"]
     if producer["git_dirty"] is not False:
         raise ValueError("gold producer must be an independently frozen clean source")
-    ckpt_metrics = {}
-    if weight_content_sha256 is None and tessera_serving_manifest_sha256 is None:
-        if isinstance(model, (str, os.PathLike)) and Path(model).is_dir():
-            observed = checkpoint_identity(model)
-            weight_content_sha256 = observed.get("weight_content_sha256")
-            tessera_serving_manifest_sha256 = observed.get("tessera_serving_manifest_sha256")
-    if isinstance(weight_content_sha256, str) and len(weight_content_sha256) == 64:
-        ckpt_metrics["weight_content_sha256"] = weight_content_sha256
-    if isinstance(tessera_serving_manifest_sha256, str) and len(tessera_serving_manifest_sha256) == 64:
-        ckpt_metrics["tessera_serving_manifest_sha256"] = tessera_serving_manifest_sha256
+    if not is_sha256hex(model_sha):
+        raise ValueError("gold record requires a model digest")
+    if staged_identity is None and Path(model).is_dir():
+        staged_identity = checkpoint_identity(model)
+    digests = {}
+    if staged_identity is not None:
+        digests = parse_checkpoint_identity(staged_identity)
+        if digests.pop("model_sha") != model_sha:
+            raise ValueError("gold record model differs from the checkpoint")
     return make_record(
         slot="gold.kl", tool="experiments/measure_glm_tr3_vllm.py", passed=True,
         model_sha=model_sha, spec_decode_detected=spec_decode_detected,
@@ -763,7 +763,7 @@ def _tr3_gold_record(
                  "teacher_evidence": {"teacher_sha256": binding["teacher_sha256"],
                                       "source_execution": result["teacher_source_execution"]},
                  "serve_manifest": manifest,
-                 **ckpt_metrics},
+                 **digests},
         detail="Measured sealed TR3 final panel; no-spec full-vocabulary FP64 KL",
         extra={"measured_model": str(model), "runtime_binding": binding,
                "measurement_schema": "prismaquant.glm_tr3_gold_record.v1"})
@@ -991,8 +991,7 @@ def measure(args):
                 atomic_json_write(_tr3_gold_record(
                     result, model_sha=gold_model_sha, model=model,
                     spec_decode_detected=spec_decode_detected,
-                    weight_content_sha256=staged_ckpt_id.get("weight_content_sha256"),
-                    tessera_serving_manifest_sha256=staged_ckpt_id.get("tessera_serving_manifest_sha256"),
+                    staged_identity=staged_ckpt_id,
                 ), gold_output)
             return result
         finally:

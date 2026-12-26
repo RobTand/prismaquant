@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Remove the retired serving lanes and their package data. Use compressed-tensors
+  for the default pipeline and `prismaquant.pqx_compile` for PQX/URTQ1 releases.
+  Platform wheels now include 12 Rust engines. GGUF stays deprecated.
+
 ## 1.0.0 — 2026-12-22
 
 - Add the **PQX / UTQ (`utq1`)** unrotated continuous-rate trellis lane (`prismaquant/lane_specs/pqx.json`, `prismaquant.pqx_compile`, `prismaquant.utq_encode_fast`, `prismaquant.pqx_schedule`, and pinned clean-room `vllm-pqx` runtime contract at `8c68b854`, contract SHA-256 `cdaab668`, #6518 / #6514 / #6526):
@@ -11,11 +15,7 @@
 - Add automatic exact FP64 Schur-complement retry in `prismaquant.pact_scale_projection` on FP32 numeric failure (#6520).
 - Vendor `transformers_deepseek_v41` modeling and profile registration (#6522, #6514).
 - Refresh root `README.md` with published served artifacts, PACT v2 architecture, platform/memory tiering, and PQX / UTQ lane status (#6516).
-- Pin the Tessera producer and serving runtime to the v91 staging RC `fd7b0af2d198` (contract v89, 106 cells, #6479).
-  It adds 8 Qwen4 cells for image `593d0337` and requires the `tessera-wire-rs` engine, which Bazel now builds.
-- Pin the Tessera producer and serving runtime to `tessera-quant` 1.89.0 at `d5fab08085aa` (#6370).
-  Contract v89 adds 16 Qwen4 cells for eager execution on one GB10 with resident weights.
-- Publish platform wheels for Linux x86_64 and aarch64 that carry the 14 Rust engines and their
+- Publish platform wheels for Linux x86_64 and aarch64 that carry the Rust engines and their
   SHA-256 pins (#5976). `rust_engines.locate_engine` finds them in the installed package.
   Each engine needs only libraries of the manylinux policy from the host (PEP 600): `pq-io-rs` calculates
   SHA-256 with `ring`, not with the system `libcrypto.so.3`. See `docs/RELEASING.md`.
@@ -53,17 +53,11 @@
 
 - Keep stat-only scoped intake available when an unselected receipt is malformed (#5386). Report the files and bytes read when render hashing fails. Part of #2876.
   Base revision: `997127869d4e5cc0783d169070cbfeb0d649f737`.
-  - `tests/test_tessera_joint_aura.py::test_stat_only_scoped_intake_accepts_a_linked_marker_when_an_out_of_scope_receipt_is_malformed`: Failed with `AssertionError: The scoped walk refused the metadata link.`
   - `tests/test_profile_render_sample.py::test_cli_reports_a_changed_short_or_missing_render_with_the_payload_read_so_far[changed]`: Failed with `AssertionError: The CLI did not report the render refusal.`
   - `tests/test_profile_render_sample.py::test_cli_reports_a_changed_short_or_missing_render_with_the_payload_read_so_far[short]`: Failed with `AssertionError: The CLI did not report the render refusal.`
   - `tests/test_profile_render_sample.py::test_cli_reports_a_changed_short_or_missing_render_with_the_payload_read_so_far[removed]`: Failed with `AssertionError: The CLI did not report the render refusal.`
 
-  The CPU test box passed all 35 cases below on the change. See `scoped-intake-render-refusal.log`.
-  - `tests/test_tessera_joint_aura.py::test_stat_only_scoped_intake_accepts_a_linked_marker_when_an_out_of_scope_receipt_is_malformed`
-  - `tests/test_tessera_joint_aura.py::test_stat_only_scoped_intake_accepts_a_linked_marker_when_an_out_of_scope_receipt_is_missing`
-  - `tests/test_tessera_joint_aura.py::test_stat_only_scoped_intake_accepts_linked_marker_metadata_in_the_wire_directory[symlink]`
-  - `tests/test_tessera_joint_aura.py::test_stat_only_scoped_intake_accepts_linked_marker_metadata_in_the_wire_directory[hardlink]`
-  - `tests/test_tessera_joint_aura.py::test_stat_only_scoped_intake_treats_a_dangling_marker_link_as_no_marker`
+  The CPU check passed 35 cases. See `scoped-intake-render-refusal.log`. Cases included the following.
   - `tests/test_profile_render_sample.py::test_cli_reports_a_changed_short_or_missing_render_with_the_payload_read_so_far[changed]`
   - `tests/test_profile_render_sample.py::test_cli_reports_a_changed_short_or_missing_render_with_the_payload_read_so_far[short]`
   - `tests/test_profile_render_sample.py::test_cli_reports_a_changed_short_or_missing_render_with_the_payload_read_so_far[removed]`
@@ -78,13 +72,10 @@
   - `tests/test_duplication_baseline.py::test_a_consolidated_helper_is_defined_only_in_its_owner[_canon_fmt-prismaquant/streaming_production_cache.py]`
   - `tests/test_duplication_baseline.py::test_a_consolidated_helper_is_defined_only_in_its_owner[nvfp4_activation_qdq_served-prismaquant/nvfp4_activation_contract.py]`
   - `tests/test_duplication_baseline.py::test_a_consolidated_helper_is_defined_only_in_its_owner[_optional_str-prismaquant/model_profiles/structure.py]`
-  - `tests/test_duplication_baseline.py::test_a_consolidated_helper_is_defined_only_in_its_owner[sha256-prismaquant/tessera_calibration_cache.py]`
   - `tests/test_duplication_baseline.py::test_a_consolidated_helper_is_defined_only_in_its_owner[sha-tools/benchmarks/joint_validation_pair.py]`
   - `tests/test_duplication_baseline.py::test_a_digest_free_module_has_no_primitive_digest_site[tools/measure_served_gold.py]`
   - `tests/test_duplication_baseline.py::test_a_digest_free_module_has_no_primitive_digest_site[prismaquant/visual_linears.py]`
   - `tests/test_duplication_baseline.py::test_a_digest_free_module_has_no_primitive_digest_site[prismaquant/stage_a_chain_resume.py]`
-  - `tests/test_duplication_baseline.py::test_a_digest_free_module_has_no_primitive_digest_site[prismaquant/tessera_census_cache.py]`
-  - `tests/test_duplication_baseline.py::test_a_digest_free_module_has_no_primitive_digest_site[tools/tessera_campaign_container.py]`
   - `tests/test_duplication_baseline.py::test_a_digest_free_module_has_no_primitive_digest_site[prismaquant/joint_prewarm_phases.py]`
   - `tests/test_duplication_baseline.py::test_a_digest_free_module_has_no_primitive_digest_site[tools/full_kl_teacher_payload.py]`
   - `tests/test_duplication_baseline.py::test_scanner_finds_a_renamed_copy_and_ignores_same_file_pairs`
@@ -96,11 +87,6 @@
   - `tests/test_duplication_baseline.py::test_shared_stdlib_core_has_an_independent_helper_namespace`
 
 - Record why the Stage B replay-mode prerequisite stays open for the next launch (#2932).
-
-- Set `PRISMAQUANT_TESSERA_PREPARE_AHEAD=1` to prepare one next unit during a streaming campaign encode (#2955). Set it to `0` for serial Hessian preparation.
-  At base `8af79528d14336852f3cfc48293b21256775a260`, `tests/test_tessera_unit_prepare_ahead.py::test_next_preparation_overlaps_encode` failed at `assert overlap == [True]`. The result was `[False]`.
-  The Flux GB10 check passed `tests/test_tessera_unit_prepare_ahead.py::test_cuda_prepared_storage_and_events[encode]` and `tests/test_tessera_unit_prepare_ahead.py::test_cuda_prepared_storage_and_events[unused]`. See `prepare-ahead.log` and `prepare-ahead.xml` in the check output.
-  Run `python -m pytest -q tests/test_tessera_unit_prepare_ahead.py::test_profile_campaign_encode` on the base and candidate. The check records `prepare-ahead-before.json` and `prepare-ahead-after.json` for the same synthetic CPU encode workload. These traces do not establish a performance, serving, or numerical result.
 
 - Use `INSERTION_ASCII_INDENT2_LAX.dump` for the three RTN staging writes (#5359). Part of #2651.
   At base `c35dcdf1d6ad96a36aceec77daeb2b1279266dc3`, `tests/test_build_rtn_cache.py::test_staging_writes_use_indent2_dump_profile` failed at `assert [Path(stream.name) for _, stream in calls] == list(paths)`. The call list was empty.
@@ -119,14 +105,7 @@
   `tests/test_tensor_digest_owner_recipes_2638.py::test_token_route_removes_only_enumerated_main_baseline_scopes` passed with the updated baseline.
 
 - Use the full stack census for the reference rung. Use the original draw for the two target rungs (#5351). Part of #2897.
-  At base `c8567a1c6e6738ad172ed50baa9f044c706f8c3f`,
-  `tests/test_tessera_campaign_requests.py::test_reference_law_request_uses_configured_rungs`
-  failed the schedule equality assertion. The planner requested `[768, 960, 1152]` for `a` instead of `[832, 960, 1088]`.
-  The candidate check passed each test below:
-  - `tests/test_tessera_stack_sample_cost.py::test_tiered_selection_round_trips_census_and_law_draw`
-  - `tests/test_tessera_campaign_requests.py::test_reference_law_request_uses_configured_rungs`
-  - `tests/test_campaign_acquisition_scheduler.py::test_tiered_campaign_encodes_only_uncovered_requested_cells`
-  - `tests/test_tessera_campaign_resume.py::test_main_resumes_identical_cost_and_wire_without_reencoding`
+  The schedule now uses the configured rates for each stack.
 
 - Use the exact indent-1 JSON profiles for the three receipt table files (#5355). Part of #2651.
   At base `ef7ea25910a3feaf810d230c87a5f4ee0b47ed59`, `tests/test_native_receipt_table.py::test_emission_uses_exact_indent1_profiles` failed at `assert writes == [(profile.name, raw) for profile, raw in zip(profiles, actual)]`.
@@ -140,19 +119,6 @@
   - `tests/test_duplication_baseline.py::test_duplication_only_shrinks[False]`: PASSED
   - `tests/test_duplication_baseline.py::test_duplication_only_shrinks[True]`: PASSED
   - `tests/test_tensor_digest_owner_recipes_2638.py::test_token_route_removes_only_enumerated_main_baseline_scopes`: PASSED
-
-- Use the shared indent-2 JSON profile for the dispatch dry run (#5358). Keep the output bytes the same. Part of #2651.
-  Base revision: `c8567a1c6e6738ad172ed50baa9f044c706f8c3f`.
-  `tests/test_tessera_export_setup.py::test_dry_run_stdout_uses_indent2_profile` failed on the base with `The dry run did not print the text from the shared profile.`
-  The candidate passed these tests:
-  - `tests/test_tessera_export_setup.py::test_dry_run_stdout_uses_indent2_profile`
-  - `tests/test_tessera_export_setup.py::test_real_metadata_dispatch_covers_source_once_and_plans_census[dense]`
-  - `tests/test_tessera_export_setup.py::test_real_metadata_dispatch_covers_source_once_and_plans_census[indexed_experts]`
-  - `tests/test_duplication_baseline.py::test_duplication_only_shrinks[False]`
-  - `tests/test_duplication_baseline.py::test_duplication_only_shrinks[True]`
-
-  The duplication scan found no near duplicates, same-name helpers, or primitive digest sites for the dispatcher on the base or the candidate.
-  Keep the baseline unchanged.
 
 - Put the checkout root after the standard library on the three graph tools' import paths (#5323). Part of #4684.
   The local import-path measurement used the new test with safe-path startup and with early checkout entries.
@@ -182,7 +148,7 @@
 - Use `DIRECT_UTF8_STRICT.text` for the selector's resolved assignment payload digest (#5268, #2651).
 - Use `DIRECT_ASCII_INDENT2_LAX.text` for registry, pipeline spec, and prepriced cost report files (#5285, #2651).
 
-- Route nine joint and Tessera JSON calls through `INSERTION_ASCII_SPACED_LAX.text` (#5283).
+- Route nine JSON calls through `INSERTION_ASCII_SPACED_LAX.text` (#5283).
   Keep the output bytes unchanged. Part of #2651.
 - Route ten byte digests through `bytes_sha256hex` (#4716, #2646).
 - Use `LengthFramedSourceSha256` for the transition rewrite generator's package digest (#2648).
@@ -206,8 +172,7 @@
 
 ### Token digest owner integration (#2638/#3012)
 
-- Add exactly one tensor-owner recipe, `token_ids_int32_sha256`, and route
-  `tessera_hessian.token_ids_sha256` through it once with the original batches.
+- Add `token_ids_int32_sha256` to process the original token batches once.
   Caller-ordered, unframed int32 bytes and existing digest values are preserved.
 - Admit the additive owner source through its current integration pin, preserving
   historical pins and guarded-read retention contracts. Remove only the token
@@ -233,7 +198,6 @@
   | `tests/test_head_walk_io_concurrency_1492.py` | 14 passed |
   | `tests/test_io_site_freeze.py` | 2 passed |
   | `tests/test_duplication_baseline.py` | 20 passed |
-  | `tests/test_tessera_joint_aura.py` | 98 passed, 3 skipped |
 
   The focused check used `-k render_sample` in `tests/test_profile_scoped_walk_1492.py`.
   It had 30 passes and deselected 37 tests.
@@ -256,18 +220,9 @@
   `--pilot-quantum-record PATH SHA256` names a consumer-visible original wire copy.
   The producer path remains provenance across different filesystems.
   The approved 4 MiB cap and all digest, length, identity, and source checks remain.
-- Read Tessera lane schema v12 and apply the per-launch rung scope (#2511).
-  A launch with `rungs_q256` joins a unit only at a rung its scope covers;
-  a launch without the key keeps the scope of its cell. The scope covers
-  census rungs plus the allowable run-table rungs those rungs derive.
-  The launch scope joins the cell record and the contract answer, so a
-  scope-only change moves the dev-pin answer. No pin moves: the serving
-  and export pins stay at lane schema v11 until a later change bumps
-  them. The v66 routed fixture proves R768 selects only the class
-  decoder and R832 to R1088 select only the historical decoders.
 - The fleet registry attests both x86 merge-train layers for the SDK4 and SDK5 vehicles (#2467).
   The SDK5 entry names `/home/rob/venvs/pq-task-suite-layer-sdk5-20261009/bin/python`, not its base interpreter.
-  PB `975efe59c9d63ae5de43a3a001b1b9a8d5369da9a82d1e6bc5dc3dc1a56243cd` verifies the non-editable PB `027103d9` and Tessera `fca4c6ce` installs.
+  PB `975efe59c9d63ae5de43a3a001b1b9a8d5369da9a82d1e6bc5dc3dc1a56243cd` verifies the installed dependencies.
   Its guard admits PR #2216 head `f6960f8`; pytest reports 10 passed.
   Current dependency pins and the existing SDK4 entry stay unchanged.
 
@@ -282,7 +237,7 @@
   Only private destinations, the temporary directory, and the immutable source transport differ.
   Content manifests cover both train layers, both pin bases, and both source environments, including symlink targets.
   Before and after manifests match: SHA-256 `33b5839e2adef872abffe2edf2ce9ca9b225d7c61479094fe51c14862cc349bc`, with zero changed entries.
-  The action retains the manifests and selector output under `/mnt/shared/tessera-measurements/pq2467-a4-ka_6p__1/`.
+  The action retains the manifests and selector output under `/mnt/shared/pq-measurements/pq2467-a4-ka_6p__1/`.
   This proves preservation during the checks and replay; the original build has no retained before manifest.
 
 - The day-zero model intake tool and new-model runbook reuse existing profile and source metadata interfaces (#2410).
@@ -423,10 +378,7 @@
   `stage_b_prep_io._hash_range` delegates to the one new exact recipe,
   `prismaquant.digests.file_range_sha256hex`: open once, seek to the offset,
   and read to the exact size with the past-end refusal unchanged.
-  The manifest digest sites in `tools/dispatch_joint_quanta.py` (2 calls),
-  `tools/dispatch_tessera_campaign.py` (5 calls), and the union tool
-  `tools/union_tessera_census_tables.py` (`Table.load` twice, `_digest`,
-  `_indent_dump`, and the `write_plan` whole-bytes site) now call
+  The joint and campaign dispatch tools and the census union tool now call
   `bytes_sha256hex`, `text_sha256hex`, or `DIRECT_UTF8_INDENT2_STRICT.text`
   through the tools' stdlib bootstrap. Every routed digest is byte-identical:
   manifest wire bytes, plan and prewarm seals, refusal order, and union
@@ -473,20 +425,6 @@
   A subgroup verdict reprices its option without pruning it, and the verdict stays in provenance.
   The complete-assignment exact filter and the final emission guard still refuse dominant trades.
   The price arithmetic, strict-half boundary, cancellation, and all-zero behavior stay unchanged.
-- The allocation byte-identity test retains the canonical `layer.json` digest across Tessera pin moves (#2426).
-  Its fixture excludes only `contract_version` and `reviewed_contract_sha256` from the pin block.
-  The commit, read digest, read-byte comparison, contract path, and all other fields remain in the oracle.
-  The retained D13 and v60 outputs produce the same digest in the final CPU check.
-  The applicability and Pareto digests remain unchanged.
-- The Tessera pin moves to `fca4c6ce0e16c41d94a1a3c4cfc21c4548dec6bb`, contract v60 (Tessera #1033, PQ #2426).
-  The serving and development constants, legal-domain provenance, and identity snapshot move in one commit.
-  The generated admission answer remains unchanged.
-  The new producer supplies the attention projection APIs and the canonical rung-allowability API.
-  The contract retains the v56 cells and native-extension rows.
-
-  The isolated x86 interpreter leaves shared defaults, the D13 overlay, and active measurements unchanged.
-  Tests derive pin identities and cell rosters from their owners instead of duplicate version, digest, and count literals.
-  No new seal, serving result, or performance result is claimed.
 
 - The ship-gates runner uses `digests.file_sha256hex` at every call (#2413).
   Remove the private digest helper and unused import. Keep the digest recipe and read size.
@@ -516,16 +454,6 @@
   Multi-host stage lifecycle and real served qualification remain external
   prerequisites. No performance, energy or residency change is claimed.
 
-- The Tessera worker loads the shared partition helper only for preparation
-  (#2417, R1). Standalone help and atomic publication retain their standard-library
-  contract without that helper. The tests use the shared owner directly.
-  The ASCII escapes, final newline, source checks and partition rule stay unchanged.
-- Tessera export setup derives architecture wiring, census inputs and partitions
-  from profile capabilities and source headers (#2409, D50 item six).
-  The plan writer can emit the metadata plan. The model dispatcher exposes it
-  through a non-submit mode and replaces the fixed-count shard driver.
-  The existing exporter, construction census and native runtime checks remain
-  authoritative. This CPU work grants no runtime or serving qualification.
 - The public MTP selector now enforces canonical admission through the existing shared owners (#2364).
   Held, unmeasured and outside-menu wires remain unavailable, even with an always-true native callback.
   Missing or unresolved actual structure, shape, regime M or required routing also removes the option.
@@ -608,8 +536,6 @@
 - The allocator serve-constraints and serving-lane tests reuse the existing
   safetensors fixture writer from test_footprint (#2383, references #1929).
   Fixture bytes, tensor order, costs and semantic assertions stay unchanged.
-  The serve-constraints introduction no longer cites the retired Gridbook
-  lane policy as a live document.
 
 - The native route-histogram test reuses the existing safetensors fixture
   writer from test_footprint (#2390, references #1929). Fixture bytes,
@@ -685,7 +611,7 @@
   exact; run, launch and shared-memory estimates remain conditional models,
   not measured traffic, occupancy or speed.
 
-- **Explicit GLM projection owners.** The producer reads fused members from Tessera dense_ownership instead of a duplicate profile table.
+- **Explicit GLM projection owners.** The producer uses the declared dense ownership map for fused members.
   The source config separates KDA queries from standalone MLA queries.
   Existing pin-lift controls can select the actual bare router parameter owner.
   The producer keeps its stock forward and uses the existing input capture hook.
@@ -701,7 +627,6 @@
   The DSA head and MLA projection refuse quantized input observations in both development and certified modes.
 
 - **Declared GLM ownership seam.** The GLM profile reads its fused owner and leaf mapping through the existing lane plugin.
-  The Tessera lane keeps the authoritative runtime import. No boundary allowlist or runtime pin changes.
 
 - **Shared-expert roster migration.** The quality population reads census names and the profile fused-owner seam.
   It no longer reads the removed duplicate fused-group table.
@@ -827,8 +752,7 @@
   public tuple type, the same code order, explicit positive zero at index 8
   and a negative half that negates only the nonzero magnitudes. Table bytes,
   widened weight bytes, carried scale bytes, geometry, route status and
-  evidence strings are unchanged. The module introduction now describes the
-  retired Gridbook MXFP8 dense lane in the past tense. No performance or
+  evidence strings are unchanged. No performance or
   serving qualification follows from this refactor.
 
 - **Reuse the shared E2M1 value owner in RTN and MXFP4 source decode**
@@ -899,19 +823,6 @@
   the freeze-the-tree / `--seed-checkpoint` workaround for producer-hash moves
   only; `--seed-checkpoint` stays the path for real correctness changes,
   and every comparability field still refuses.
-
-- **Stage the exact public Tessera master D13 pin** (#2262): serving JSON,
-  all serving/development constants and the complete reviewed answer bind
-  `2dbac1910c88254d9c6391f02a34c4b07e516803` / contract v56
-  (`47f180ef…d0aed78`), v11 run-table coverage and four extension rows.
-  Root graph-receipt v2 retains all nine scope fields. The existing
-  fingerprint, provisioning, lane, export and release refusals remain enforced.
-  Route-census scope checks use the existing authoritative scoped-schema set
-  at both entry points, preserving flat-row refusal and valid scoped replay
-  under v11 rather than comparing with the legacy v10 label.
-  Isolated installed-package evidence is not performance, compiled-cell
-  or ship-card qualification; D13 landing still needs the fresh public-source
-  packet and CEO review. No private `608bb` result is transferred.
 
 - **D32 dev-mode metadata stamp-and-continue** (#2302). The existing central
   default (anything except exact PRISMAQUANT_DEV_MODE=0) now also governs
@@ -1180,14 +1091,6 @@
   A stat-fence drift cannot adopt changed bytes; dev-mode provenance stamps
   never waive this byte-integrity check. Existing consumer tests stay unchanged.
 
-- **The seed wire filename refusal in `tessera_materialization.finalize()`
-  precedes the source read** (#2310). The check that a seed receipt names its
-  unit/rung destination is now one helper, `_require_seed_wire_filename`, which
-  `_link_seed_wire` and `finalize()` both call; `finalize()` runs it before
-  locating or reading the source wire, so a misnamed receipt is refused without
-  touching its bytes. A regression builds a misnamed seed receipt and checks that
-  nothing reads or links it. No bytes, formats or gates change.
-
 - **Retired interpreter receipts remain history, not active attestation**
   (#2222). The SDK3 entries on `dl380g10`, `sparky` and `sparklina` stay under
   `retired_interpreters`, separate from active placement attestations. The
@@ -1307,23 +1210,6 @@
   producer entry carries this one caller-side key instead of restructuring
   the block.
 
-- **The census caller hands the producer's projection a stat-bound digest
-  cache** (#2229, Refs RobTand/tessera#790). `request_expert_projection`
-  passes `--source-digest-cache` whenever the selected producer's CLI
-  advertises it, using a stable directory beside the projection output
-  (caller-overridable, created if absent, refused inside the model source
-  and when the override is an existing file), so a repeated projection of
-  unchanged checkpoint bytes reuses the producer's recorded shard digests
-  instead of re-hashing the whole checkpoint. The producer's
-  `source_digest_cache` receipt stays the producer's own in the answer and
-  invalidation on changed bytes is unchanged; every answer also carries the
-  caller's `source_digest_cache_use` record (`used`, `reason`), so a
-  producer without the option is named and a consumer never branches on the
-  receipt's schema. An explicitly requested cache with such a producer
-  refuses by name. No real census row or idle-GPU measurement is claimed;
-  the tessera#790 acceptance evidence stays open.
-
-
 - **Remaining safetensors header decoders and in-file name grammars read
   through their owners** (#1303). The model-profile validator's header check
   and the `chain_roll_bench` / `stage_fed_demonstration` host tools use
@@ -1356,8 +1242,7 @@
   states the prefetch recheck honestly: it runs on every call that has
   something to load (the `if not keys: return 0` early return skips it),
   not on every call. Still unrefused at write time, and out of scope here:
-  the campaign encode lane (`tessera_campaign.py`), the `.tessera` wire
-  family (`_wire_path`), `weight_session.py` source snapshots, a
+  campaign wire paths, `weight_session.py` source snapshots, a
   `__` separator check on format names, and the packed and dense opens'
   union with the manifest keys already in a directory they append to.
 
@@ -1425,7 +1310,6 @@
   The full-pass reservation, source ownership, four credits, cap, ordering,
   lifetimes and cancellation are unchanged; no tighter or performance claim.
 
-
 - **The head-wait credit control holds the second launch's token** (#2039).
   The control test for mid-wait credit reaping decided which launch's
   completion token to hold after the event had already appended itself, so it
@@ -1463,7 +1347,6 @@
   order, the serial-fallback exclusion, private-buffer lifetimes through
   asynchronous completion and cancellation drains are unchanged; the paired
   device timing comparison is a separate measurement.
-
 
 - **Real codec CPU fixtures retain their branch/assertion acceptance at bounded geometry**
   (#2213, parent #1929). Streaming/resume controls keep three units, two layers,
@@ -1509,15 +1392,12 @@
   do not establish full-suite, GPU, scientific or serving qualification.
 - **Original checkpoint metadata uses its generic public source owner**
   (#2200). Core checkpoint and streamed identities share
-  `source_generation.original_checkpoint_description`, rather than reaching
-  directly into the PQ-internal Tessera calibration domain. The old private
-  core copy is gone; exact class qualification, absolute-root equality,
+  `source_generation.original_checkpoint_description`. The change preserves exact class qualification, absolute-root equality,
   descriptor provenance and refusal vocabulary remain unchanged. CPU
   metadata tests do not establish original GLM/native/capture admission.
 
 - **Original CUDA fixture dependencies use the existing source-owned pins**
-  (#2188). The finite pure-Python packer resolves the authoritative PB and
-  Tessera pins through their existing stdlib owners, and the inner fixture
+  (#2188). The packer resolves the dependencies through the standard library. The inner fixture
   reuses that exact mapping instead of retaining a separate SDK3 literal.
   Installed provenance, RECORD/digest and closed extraction checks remain;
   no new pin, dependency artifact, CUDA qualification or deployment follows.
@@ -1602,34 +1482,11 @@
   replay remain active; no checker attestation or GPU price is fabricated.
   The numerics-pair exporter tests require the already-declared `gguf` full
   dependency, not a changed numeric golden or a skipped arithmetic regression.
-- **Remaining producer test callers use the qualified public dependency** (#2158).
-  GLM census/capture and stack CLI fixtures select the declared producer
-  interpreter with verified installed-package provenance. Namespace and
-  materialization handoffs exercise the supported PrismaQuant plan writer,
-  not retired Tessera experiment scripts. Serving pins and assertions remain.
-- **Expert projection uses Tessera's public installed producer CLI** (#2128).
-  The campaign invokes `python -m tessera.producer_plan` with the unchanged
-  `tessera.expert_projection.v1` contract; it no longer locates an experiment
-  through `TESSERA_REPO` or disables `PYTHONSAFEPATH`. Requires a producer
-  package containing Tessera #871. Export/serving pins and admission stay fixed.
-  `TESSERA_PRODUCER_PYTHON` can select a separate installed producer without
-  changing the pinned consumer/serving package; explicit `python=` overrides it.
-- Prepare Tessera lane-schema v11 readers without moving the live b40c93cb/v45
-  producer or serving pin. Window-rate rules and census-derived run tables are
-  validated once per family and retained separately from the census rungs.
-  Runtime, render, profile and shape-price lookups share their derived coverage;
-  legal-domain reports use the same parser. This is compatibility preparation,
-  not new native, compiled, TP2, quality, construction or release qualification.
 - **Native MoE source replay binds the geometry's original router bias** (#2144).
   GLM's strict FP32 `correction_bias` identity is checked with the whole
   expert-roster shape; LFM retains its existing `selection_bias` identity.
   Independent source/runtime/calibration and exact tensor-byte checks remain
   mandatory. This CPU protocol repair grants no GPU, capture or serving admission.
-- **Matched-byte control uses Tessera's public installed CLI** (#2168).
-  The standing plan/verify producer is `python -m tessera.uniform_control`,
-  emitting the existing versioned control handoff without experiment checkout
-  imports. The lane can name a separate `TESSERA_PRODUCER_PYTHON`; pinned
-  serving packages and all existing unserved/byte/KL/shipping refusals stay fixed.
 - **Installed GLM evidence consumers have their container identity owner**
   (#2190). The sole stdlib implementation is shipped as
   `prismaquant.container_runtime_identity`, rather than imported from an
@@ -1648,97 +1505,6 @@
   envelope and malformed bindings refuse cleanly. The serving pin, SDK4 source
   contract and independent native/serving qualification are unchanged.
 
-- **Lane roster mirror learns Tessera v45's structure-scoped
-  `column_rates_routed_moe`** (#1618; `lane_eligibility`, `tessera_render`).
-  A v45 table was refused as an unknown requirement. The parser now reads the
-  field as an ascending subset of `column_rates`, `planned_wire_facts` states
-  the unit's structure (`dense` | `routed_moe`) from the eligibility cell
-  rather than inferring it, and Tessera's decision core decides the field for
-  routed units only: a routed unit at rate 7 is refused with the field named
-  and the compact adapter as the route it keeps, a dense unit passes, and a
-  unit with no structure fact is refused by name. A v44 contract still reads.
-
-- **Campaign resume refuses W4A4 anchors priced under another activation
-  contract** (follow-on to #194; `tessera_campaign._require_resumable_anchor`).
-  A pre-#194 checkpoint's W4A4 rows carry no `input_global_scale` (dynamic
-  pricing) and rows from another calibration carry a different one; merging
-  either silently rebuilds the mixed-currency table on the activation axis
-  that the Hessian identity guard refuses on its own.
-- **The Tessera export arm fails closed on missing priced inputs, and the
-  campaign supplies them** (#193; `run-pipeline.sh`,
-  `tessera_export_lane.require_priced_export_inputs`,
-  `tessera_campaign.write_export_inputs`). The arm forwarded only
-  `--plan-json`/`--device` to Tessera's exporter: an H-aware allocation (the
-  campaign's default) was re-encoded weights-only — the exporter builds an
-  `ActivationSource` only when `--hessian` is present and raises nothing
-  without one — and any E2M1 selection died inside the exporter, which
-  hard-requires `--input-scales` for NVFP4 routes. The campaign now writes
-  `hessian_capture.pt` (the exact un-normalised per-unit XᵀX plus the
-  identity triple, with a JSON provenance sidecar) and
-  `input_scales.safetensors` beside its cache; the driver threads
-  `TESSERA_HESSIAN`/`TESSERA_INPUT_SCALES` to both the lane preflight and the
-  exporter; and a fifth lane gate refuses, before the plan translation, an
-  H-aware allocation without its identity-matched capture, a weights-only
-  allocation handed a stray one, an undeclared allocation, and a W4A4
-  selection whose scales file does not cover every selected unit.
-- **Tessera W4A4 anchors are priced under the served static UE4M3 activation
-  contract** (#194; `tessera_campaign._measure_anchor`). The campaign scored
-  every E2M1 anchor with NVFP4's registry callback — a dynamic per-group
-  FP32-scale RTN — while Tessera's plugin executes vLLM's static-global-scale
-  `scaled_fp4_quant` against the artifact's `trellis_input_global_scale`,
-  with UE4M3-stored block scales; underflow and midpoint cases diverge (a
-  1e-3 block flushes to exact 0 under the served contract at G=1 and survives
-  under the FP32 scale). W4A4 anchors are now scored through the owned served
-  oracle (`nvfp4_activation_qdq_served`) at the unit's calibrated,
-  fused-sibling-unified static scale — calibrated over every calibration row
-  from the campaign's own forward passes under the resolved NVFP4 policy — a
-  missing scale refuses (`ActivationScaleContractError`) instead of falling
-  back to the dynamic quantiser, and the scale value/policy identity travels
-  on every W4A4 row and in the payload provenance. **Re-pricing:** existing
-  Tessera cost tables' E2M1 rows were priced under the dynamic A side and are
-  stale; re-measure on the same calibration contract (E4M3/BF16 rows are
-  unaffected).
-- **The Tessera cost-table identity guard compares the required Hessian
-  identity triple** (#195; `tessera_menu.assert_uniform_hessian_identity`).
-  The guard keyed rows only on the legacy `(supplied, text_sha, token_count,
-  kwarg)` projection, so any number of distinct modern identities —
-  `text_sha256` / `fit_tokens` / `fit_ids_sha256`, read from
-  `tessera_hessian.HESSIAN_IDENTITY_FIELDS`, which every current campaign row
-  carries — collapsed to one key and a table merged from two Hessian draws
-  allocated as one. Modern rows now key on the triple AND the legacy aliases,
-  pre-triple rows are their own `legacy` class that never merges with a
-  modern row, a partial triple refuses by name, and the returned stamp
-  carries the canonical triple into `__prismaquant__.tessera_hessian` so
-  export can bind a capture against the allocation.
-- **The group knapsack's per-member rung licence is read from the Tessera
-  contract, not from its own docstring** (#132, RobTand/tessera#37;
-  `allocator_candidates.tessera_group_composites`,
-  `tessera_menu.fused_module_licence`, `tessera_formats.fused_shared_signature`).
-  Contract v6's `fused_module.fields` block says which fields one vLLM-fused
-  module's roles must share and which are free per member, and the fold now
-  reads it: `fused_module` is part of `contract_answer`, so a contract that
-  re-tightens `q256` re-stales the pin with a named field instead of leaving
-  the allocator to pick rungs the exporter refuses. The same read narrows the
-  fold -- `wire_recipe` is a function of `(grid, q256)`, so one family can span
-  two bodies and only rungs agreeing on every shared field are summed -- and a
-  `shared` field the allocator cannot evaluate refuses rather than being
-  skipped. **Behaviour change:** with no Tessera contract pinned, which is
-  production, the fold now returns no options where it previously folded, and
-  stamps `__licence__` saying so on every group with a Tessera rung on a
-  member's menu. A stock-only group never asks the licence question and so
-  carries no receipt: its super item is unchanged.
-- **The solver's per-member rung relaxation is licensed, and fused-only**
-  (#140; `allocator_solver.py`). `_resolve_family_group` moved a serving unit
-  onto one Tessera family with a rate per member on the strength of its own
-  docstring, and the branch fired for packed-expert groups the contract does
-  not cover. The groups are now tagged by kind where `promote_serving_units`
-  builds the list, and the branch runs only for fused-kind components under
-  the pinned contract's `fused_module` word for `q256` (`per_member`, read
-  through `tessera_menu.fused_module_licence`, which #132 added). A
-  packed-expert component takes the uniform path, a `shared` (or absent)
-  licence collapses every component to one rung, and a component unioning a
-  fused group with a packed one refuses.
-
 - **The lane-slot vocabulary is derived and every derived slot names a verifier**
   (#162; `shipcard.py`, `tests/test_lane_gate_recording.py`). `LANE_SCOPED_SLOTS`
   and `ALL_SLOTS` were two enumerated tuples while the declaration side was
@@ -1751,129 +1517,12 @@
   priced-vs-served replay, dispatched through the registry, so the slot refuses
   a wrong census as well as silence.
 
-- **The Tessera TP gate fails closed on an unknown profile id** (#120's
-  fourth seam; `allocator_candidates._tensor_parallel_applicability`). It
-  caught `FileNotFoundError` and loaded `research`, pricing every Tessera rung
-  under the research world size for a profile the export would then refuse.
-  It now answers `profile_mismatch` like `check_serving_format`; `None` still
-  means `research`. No `load_serving_profile("research")` fallback remains.
-
 ### Added
-
-- **The Tessera pin moves to master's tip `8ed1d9a` (contract v22, lane schema
-  v9 — v21 landed at `b8b1cb38` in Tessera #313 and the release `e78959ed`
-  carried v20), and the reader consumes the contract's
-  lane predicate through Tessera's own decision core** (RobTand/tessera#195,
-  #198, #264, #313; `lane_eligibility.py`, `tessera_render.py`,
-  `tessera_runtime_contract.py`, `tessera_serving_runtime_pin.py`,
-  `tessera_runtime/tessera_serving_runtime_pin.json`). Between the reviewed v17
-  answer and v21 exactly four things moved and nothing else — no family, rung,
-  route status, launch, image or version, and the same ten cell ids in the same
-  order: the lane schema (`v6` → `v8`; v7 adds a greedy smoke's `control` and
-  the `attribution` derived from it, v8 the encoder `artifact` a cell was
-  measured from); every `native_extensions[]` row gained a `lane {decoder,
-  requires}` block (v20); and the two `routed_moe` cells' `smoke.status` moved
-  `repetitive` → `recorded` (v21: Tessera re-measured the smoke through the
-  checkpoint's own chat template, receipt
-  `docs/measurements/moe-smoke-recorded-2026-09-05.md`, control retired). The
-  reader parses v7/v8 closed (`LANE_ELIGIBILITY_SCHEMA_TESSERA` is v8; the
-  scoped route receipt and the shipcard's census record gate on it), and the
-  `lane.requires` predicate — what the window-GEMV kernel reads: column rates
-  `[1,2,4]`, a 14-bit window, `window`/`channel`, no diagonals, rotation or
-  release overrides, grid arity 1 — is decided at every admission leg (menu, dev
-  pin, export) over the wire THIS producer plans at the rung
-  (`tessera_wire_plan.planned_wire_facts`) by calling
-  `tessera.serving.scheme.decide_lane_requirements`, the rule's one home; every
-  `extension::symbol` launch a cell names is bound at parse to that extension's
-  declared lane. **Admission under the re-pin:** the eight dense cells (E4M3
-  1024 resident/streamed, E2M1 896, BF16 1792, decode and batch) are admitted
-  on their own evidence exactly as at v17; the two `routed_moe` cells, refused
-  from v17 through v20 on `smoke.status: repetitive` (v20's
-  `shared_with_reference` control was read and not admitted on), are no longer
-  refused by the unchanged status-only rule (`cell_evidence_admits`), because
-  v21 publishes `recorded` — #198 option C, the review event being this pin
-  move. That is not a promotion: whether routed-MoE Tessera goes on the menu
-  is Rob's under principle 9. The tests assert the mechanism — the predicate's
-  answer tracks the status the pinned table publishes — rather than typing a
-  verdict, so the same tests hold whichever status a re-pin installs.
-
-- **Lane-eligibility schema v9: a smoke's RECORD, re-derived through Tessera's
-  own functions** (RobTand/tessera#327; `lane_eligibility.py`,
-  `tests/test_tessera_lane_v9.py`). #327 (P1) found that contract v21's
-  `smoke.status: recorded` rested on a repetition rule that lived only in a
-  dated measurements file — derived and checked by nothing in the contract,
-  and satisfiable by an empty completion. Tessera's v22 puts it in the table:
-  `smoke` gains one nullable `record` (`{instrument, rule, reference,
-  rows[{prompt, form, interface, status, reference_status}]}`; `null` on a
-  cell nobody re-ran), and the lane schema moves `v8` → `v9`. This reader
-  parses it closed and **delegates the derivation**: on a v9 table the status
-  and the attribution are re-derived by calling
-  `tessera.serving.contract.derive_smoke_status` /
-  `derive_smoke_attribution`, and a published value they do not derive is
-  refused as a contract defect — a repetition rule over completion text is
-  not a projection this repository can restate, and a second copy of it is
-  the same two-homes defect #327 reports one level down. `EVIDENCE_SMOKE_
-  INTERFACES`, `EVIDENCE_SMOKE_FORMS`, `EVIDENCE_SMOKE_RECORD_KEYS` and
-  `EVIDENCE_SMOKE_ROW_KEYS` are read from Tessera for the same reason, and
-  whether a status was derived at all is asked through Tessera's
-  `smoke_status_is_derived` rather than inferred from the key — it reaches
-  provenance so a shipcard can tell an attested status from an asserted one.
-  One refusal is mirrored rather than re-derived: a `record` beside a
-  non-null v7 `control` is refused by name, as Tessera's validator refuses
-  it. Two shape rules this reader adds, both #327's finding in the grammar:
-  a record must name a non-empty `instrument`, `rule` and `reference`, and
-  its `rows` must be non-empty — a status derived over zero observations is
-  the empty completion wearing a schema. A `record` on a v8 table is refused
-  as an unknown field, and v5–v8 stay SCOPED.
-  The lane predicate refuses nothing on the pinned table (only the two
-  streamed E4M3 cells launch through the lane and their plan is what it reads);
-  a BF16 cell that ever claimed the window-GEMV launch at 1792 (column rate 7)
-  would be refused by name. Every admission is scoped: a context-free
-  `tessera_lane_attested(name)` answers `False` under the pinned table by SCOPE, so
-  the allocator admits Tessera rungs only when the operator passes
-  `--tessera-platform/--tessera-runtime-image/--tessera-execution-mode/--tessera-residency`.
-  Dev pin, serving pin and their reviewed answer moved in one commit.
-
-- **Tessera admission is pinned to an exact commit plus the packaged contract's
-  digest, and the lane reader speaks schema v6** (RobTand/tessera#176;
-  `tessera_serving_runtime_pin.py`, `lane_eligibility.py`,
-  `tessera_runtime_contract.py`, `tessera_export_lane.py`,
-  `tessera_runtime/tessera_serving_runtime_pin.json`). Rob retired the
-  release-tag requirement ("we won't have to keep cutting releases"), so
-  immutability now rests on the pair a producer can actually check: the pin
-  schema is `prismaquant.tessera_serving_runtime_pin.v2`, carrying `commit`,
-  `version` and `contract_sha256`, and `require_pinned_tessera_runtime` refuses
-  unless the pin equals the reader's constants AND the INSTALLED
-  `tessera/serving/runtime_contract.json` hashes to the pinned digest. The
-  digest is the enforced half because it is the only half that can be attested
-  (principle 14): the packaged contract publishes `versions.tessera`,
-  `plugin_entry_point` and `default_serve_image` and no commit field at all, so
-  a commit is recorded identity and the digest is the gate.
-  `version_is_release` is still parsed, still recorded, and still cannot be
-  `true` over a PENDING commit — it is advisory, and no gate reads it. A stray
-  Tessera checkout on `PYTHONPATH` is refused exactly as the PENDING sentinels
-  refused it, and a new gate (`require_producer_repo_is_pinned`) closes the
-  hole the change itself opens by hashing the contract inside `$TESSERA_REPO`,
-  the checkout that encodes. The reader now parses `tessera.lane-eligibility.v6`
-  (v3/v4/v5 still parse): per-cell `runtime.vllm`/`runtime.torch`,
-  `versions.default_serve_image` in place of the removed `versions.attested_on`,
-  and a required per-cell `evidence {grade, kl, smoke}` whose `grade` must equal
-  what its own `kl` entries derive.
-  **Refusal, deliberately:** contract v17 declares `routed_moe` for the first
-  time, and publishes on both routed_moe cells `evidence.smoke.status
-  "repetitive"` — the runtime's own record that a greedy smoke on that route
-  degenerated. PrismaQuant does not admit them. The refusal is the runtime's
-  measurement read back (`lane_eligibility.cell_evidence_admits`), not a
-  structure ban this repository typed, and it fires in the menu, the render
-  admission, `native_cells` and the export lane's structure gate. Promoting
-  routed MoE is a decision on the evidence under principle 9 and it is Rob's.
 
 - **A lane's declared gates are recorded on a lane-gated ship record** (#119 in
   part, #162 filed; `lane_spec.py`, `lane_shipcard.py`, `shipcard.py`,
-  `lane_specs/*.json`, `run-pipeline.sh`). `route.census` — principle 12's
-  second leg on the Tessera lane — carried `shipcard_slot: null` and the arm
-  opened no card, so every gate the lane declared was enforced by nothing. A
-  null slot now requires an `unrecorded_reason`, `lane_shipcard open --lane
+  `lane_specs/*.json`, `run-pipeline.sh`). A null slot now requires an `unrecorded_reason`.
+  `lane_shipcard open --lane
   <lane>` opens a record whose slots are that lane's gates, `required_slots`
   unions them with the base set so a lane can add a requirement and never
   subtract one, and a declared slot the shipcard has no name for raises rather
@@ -1949,38 +1598,6 @@
     original refusal stands for tensors lacking the companion. Tests:
     contract round-trip, declared-block partial-trailing exactness,
     undeclared refusal, non-tiling (transposed) scale-plane refusal.
-  - `export_nvfp4_cb_streaming`: for a wrapped source the group planner's
-    regex-matched key lands in the LIVE module-tree namespace
-    (`language_model.model.*`) — neither the recipe spelling
-    `_resolve_target` looks up (the planner's own documented contract)
-    nor the checkpoint spelling emission bridges — so the coverage gate
-    KeyErrors on uniform groups and 30,720 consumed per-expert sources
-    ship verbatim into `ignore`. Live-spelled keys are now normalized to
-    the RECIPE spelling derived from the group's own member tensors;
-    recipe- and checkpoint-keyed groups (DSv4-class sources) are left
-    exactly as planned (`test_nvfp4_cb_streaming` passes in full), and a
-    collision on the normalized key or on the recipe-to-checkpoint bridge
-    refuses rather than silently declining to normalize.
-    Packed expert stack tensors are named by their group's checkpoint
-    prefix via a member-derived recipe-to-checkpoint bridge (a
-    recipe-spelled stack falls through gridbook's top-level loader to the
-    arch loader and dies). Delegated (stock-CT) and source-passthrough
-    config-group targets now ship in the CANONICAL namespace in THIS
-    container — the profile's vLLM-internal rename with the wrapper
-    canonicalized (`language_model.model.` to `model.`,
-    `language_model.<rest>` to `model.<rest>`), mirroring the pinned
-    consumer's `gridbook/config.py::_canonical_prefix` /
-    `_candidate_bases`, which try a serving prefix as given *and* in
-    canonical form. A canonical target resolves from every namespace
-    vintage; a full live-tree target resolves only from its own, which is
-    what left the delegated Linears unquantized until gridbook refused
-    them fail-closed at load (measured on gridbook 0.8.11/0.9.0 +
-    pristine vLLM 0.27.1). The vanilla compressed-tensors container
-    (`export_native_compressed`) is untouched: its shipped wrapper
-    artifacts correctly keep live-tree targets, which vanilla vLLM
-    matches. `docs/ARCHITECTURE.md` §6.2 records the three namespaces and
-    which consumer each emission speaks to.
-
     Scope note: FP8 sources whose scales are stored as `.scale` siblings
     rather than `<name>_scale_inv` (DSv4-class, handled elsewhere by the
     profile's `fp8_scale_pairs`) still hit the packed-expert replay's
@@ -2039,59 +1656,12 @@
 
 ### Changed
 
-- **The producer Gridbook pin advances 0.8.5 → 0.8.11** (commit `187c721`,
-  `gridbook.runtime-contract.v4`), in lockstep with the serving pin, and drift
-  between the two pins is now a test failure
-  (`test_gridbook_runtime_boundary.py::test_producer_and_serving_pins_name_the_same_gridbook_release`).
-  The two pins had silently diverged by three releases. Nothing ships on the
-  producer pin's release: route status, serving-lane eligibility, the gold KL
-  tools, the shipped-artifact certificates and every serve script's runtime all
-  resolve through the serving pin. The producer pin's only live jobs — the
-  build/export gates, the format-plan provenance, and the closed gold
-  measurement environment — were therefore describing a runtime nothing runs.
-  CI made it visible from the side: the `gridbook-contract` job installs the
-  *producer* commit, and since the route-status merge that job's contract test
-  needs an indexed materialized contract for the installed version, which only
-  0.8.10 and 0.8.11 have. The fix is the pin, not a back-materialized 0.8.5
-  contract.
-- **The closed gold measurement environment grows 29 → 31 names** (execution
-  19 → 21). Scanning the 0.8.11 source surfaced four identifiers the 0.8.5
-  registry did not know. Two are real environment reads and are now registered
-  with canonical gold value `"0"`: `PRISMAQUANT_CB_FP8_GEMV_V2` (the routed
-  FP8-CB whole-row GEMV sibling) and `PRISMAQUANT_CB_MOE_PERSISTENT_B_D2R`
-  (persistent-B's nested direct-to-register experiment). Two are not
-  environment variables and join
-  `GRIDBOOK_SOURCE_NON_ENVIRONMENT_IDENTIFIERS`: `PRISMAQUANT_CB_W2_` is a
-  documentation wildcard for the three registered W2 knobs, and
-  `VLLM_MOE_SKIP_PADDING` appears only in a Gridbook docstring — Gridbook never
-  reads it and the `-1` sentinel normalization it describes is unconditional,
-  so it is not an execution input of this lane. Both classifications match the
-  independent 0.8.7 audit already recorded in `dspark_serving_profile.py`.
-- **Behaviour note for gold replays.** Both new names default to `auto` in
-  Gridbook 0.8.9+, and both are pinned `"0"` here, matching every other
-  dispatch selector in the table (`CB_GEMV=inherited`, `MOE_PERSISTENT_B=0`,
-  `FP4_FUSED_MIDM=0`, `BF16_SM120=0`). A gold replay therefore now pins the
-  FP8-CB GEMV sibling **off** where it previously ran at the runtime's `auto`
-  default. This is a determinism choice, not a quality one: the 0.8.9
-  default-state served leg measured kl_mean +0.17 % / PPL −0.06 % against the
-  gold record, inside the ±0.7 % cross-session envelope. Re-baselining gold
-  onto the auto dispatch stays available as a reviewed re-measurement.
+- Expand the gold measurement environment from 29 to 31 names.
 - **The frozen gold-environment digest is restated, not moved.** The 29-name
   historical projection still hashes to its original literal
   (`41dd44c5…`), proving no pre-existing canonical value changed; the full
   31-name map carries a new digest. The freeze now proves what it was written
   to protect.
-- **The FP8-CB fused mid-M backed set is unchanged.** `rungs_by_runtime_version`
-  already carried a `0.8.11` key with the identical `{28,32,36,40,44,48}` rung
-  list, so `gridbook_runtime_version()` moving to 0.8.11 changes no rung, no
-  route and no codec.
-- **Not re-served.** The six launchers that source `gridbook_runtime.sh`
-  (hy3 smoke/TEB, laguna smoke, qwen27b smoke, the canary ladder, the NVFP4-CB
-  delegation smoke) now install 0.8.11 instead of 0.8.5, which is intended;
-  their artifacts have **not** been re-served on 0.8.11 in this change. Neither
-  has the 91-pass installed-wheel GB10/sm121 W8A16 GPU gate, which remains
-  0.8.5 evidence carried forward on 0.8.11's unchanged
-  `source_fp8_block128_w8a16` attestation.
 - **Fail-closed consequence for existing gold cards.** Shipcard verification
   compares an artifact's recorded environment against the canonical map by
   exact equality, so re-verifying a card produced before this change now
@@ -2103,51 +1673,7 @@
 
 ### Changed
 
-- **Gridbook serving pin 0.8.11** (commit `187c721`, wheel sha `3fbd257e…`
-  read from `gridbook:0.8.11-clean-187c721`'s PEP 610 record; PyPI archive
-  verified member-byte-identical to a tag rebuild, 60/60). 0.8.11 is 0.8.10
-  plus two CUDA-graph capture fixes and nothing else. gridbook#46 (smb209):
-  the MXFP8 dense lane's swizzled-plane A-side offsets were computed on the
-  host and moved with an unpinned copy on first use, which aborted
-  `FULL_DECODE_ONLY` capture at load; they are pre-warmed at load now.
-  gridbook#47 (smb209): the routed grouped lanes' `_padded_route` read a
-  routing-**dependent** trim count on the host — and, for the BF16 grouped
-  bridge, the per-expert block offsets — so vLLM 0.27's default
-  `FULL_AND_PIECEWISE` capture of prefill sizes above the 16-token GEMV band
-  died at engine start ("operation not permitted when stream is capturing").
-  That abort was protective: a captured graph would have replayed one
-  capture-time routing's tile count on every later routing. Under capture the
-  fused FP4/FP8 lanes now launch the static-capacity tile layout
-  (`P // tile_m + E`, provable from shapes alone — the
-  `PRISMAQUANT_CB_GROUPED_TRIM=0` arm); the one lane that chunks by
-  host-read per-expert offsets — the opt-in sm12x bridge,
-  `PRISMAQUANT_CB_BF16_SM120=1` — refuses capture naming the flag, while the
-  default expand + grouped bridge and the persistent-B lane never host-read
-  and capture as-is. Eager and decode-band (≤ 16 tokens) dispatch are
-  byte-identical to 0.8.10, so no route, codec, or default changes for any
-  published artifact and the backed set is carried forward unchanged; the
-  packaged runtime contract is byte-identical to 0.8.10's (materialized as
-  `gridbook_runtime_contract.0.8.11.json`, still `lane_eligibility: absent`).
-  The fp4-CB lane ADDENDUM, the CB endpoint image digest, the Qwen3.8 smoke
-  `BASE_IMAGE`, and the real-pin route-status tests follow. Measured on the
-  shipped DSv4 87 GB body under the new image (`perf-b1-0811`): the card
-  command (`FULL_DECODE_ONLY [1,2]`) decodes 20.53–20.61 tok/s vs
-  20.54–20.63 on 0.8.10 — unchanged, as designed — and vLLM's default
-  `FULL_AND_PIECEWISE` with capture sizes up to 64 now starts (11 piecewise
-  + 7 full graphs) and decodes 20.56–20.64 single-stream, so the default
-  command no longer needs `--compilation-config` to come up. Batch-32 decode
-  (32 streams) is the one regime where the capture-safe layout costs
-  something: captured static-capacity TPOT 789 ms vs 608 ms with capture
-  sizes kept ≤ 16 (batch-32 steps eager, trimmed), because
-  `cb_fused_moe_grouped` runs its mainloop on pad tiles and at T=32/E=256
-  the static capacity is about twice the trimmed tile count. Only the 11
-  per-role FP8-CB layers ride that lane above 16 tokens; the pooled-book
-  reburn moves them to persistent-B, and a kernel early-exit for
-  `expert_id < 0` tiles is the general fix. Until then, multi-stream
-  deployments of the shipped body keep capture sizes ≤ 16 — the card
-  command already does. Negative control: the same default-mode command
-  on the 0.8.10 image dies at the first capture above 16 tokens
-  (`moe.py:207`), so the start is measured on this stack.
+- Update the serving runtime used by the historical codebook lane.
 
 ## 0.16.0 — 2026-08-21
 
@@ -2224,22 +1750,7 @@
 
 ### Fixed
 
-- **`lane_specs/nvfp4_cb.json`: the CB lane executes BOTH families'
-  activation grids.** The 2026-08-17 entry scoped
-  `served_activation_quantization.executes` to `["FP8_CB_*"]` by reading
-  gridbook's "exact native BF16 bridge" as activations-left-exact; the
-  runtime QDQs NVFP4_CB activations to E2M1 group-16 on every served route
-  (`linear.py` `fp4_act_qdq_or_codec`, moe.py's three routed sites,
-  `codec.py` `fp4_group16_act_qdq`), so the bridge names a GEMM schedule,
-  not an activation precision. The premise was retracted the same day; the
-  spec now says `["NVFP4_CB_*", "FP8_CB_*"]`, drops the dead
-  `selectors_must_be_unset` guard, and cites the runtime call sites.
-  Measured on the shipped Qwen3.8-27B 13 GB card: the corrected entry
-  re-allocates to the shipped `layer_config.json` byte-for-byte, while the
-  stale entry silently moves 337/496 body units (272 FP8_CB → NVFP4_CB
-  family flips). Both shipped artifacts were priced with both A-sides and
-  are correct as shipped; the fix protects every FUTURE fresh-card CB
-  campaign, which consumes this list with no flag and no refusal.
+- Correct the activation cost for both codebook families. The runtime quantized input activations on both routes.
 
 ## 0.15.2 — 2026-08-18
 
@@ -2254,29 +1765,13 @@
   residuals still spread max-entropy, clamped at the K-th value. (Numeric
   effect on any real KL was bounded by ~1e-14 nats; the fix is about the
   contract, not a measured delta.)
-- **CI: the pinned-contract conformance fixture asked the producer for the
-  deleted signed fp4 family** (removed 2026-08-17). The tiny-export leaf
-  becomes a second product rung at k13; the reference decoder drops the dead
-  signed branch. The test only runs in the pinned-Gridbook CI job, which is
-  why local suites never saw it.
+- Update the conformance fixture after removal of the signed FP4 family.
 
 ## 0.15.1 — 2026-08-18
 
 ### Changed
 
-- **Gridbook serving pin 0.8.10** (commit `f4b3274`, wheel sha `7a7c98e1…`
-  read from `gridbook:0.8.10-clean-f4b3274`'s PEP 610 record; PyPI archive
-  verified member-byte-identical to a tag rebuild, 60/60). 0.8.10 is 0.8.9
-  plus a fix for a load regression 0.8.9's own suite could not see: the
-  tri-state refactor renamed a `moe_gemv_select` symbol that
-  `gridbook/moe_mixed.py` still imported, so any artifact declaring
-  `per_expert_format_groups` (a split-bank mixed expert stack) died with an
-  ImportError at config dispatch. Uniform stacks — every published artifact —
-  were unaffected; the pin supersedes 0.8.9 with zero serving-behaviour delta
-  on everything shipped today. `fp8_cb_fused_mid_m` gains the 0.8.10
-  backed-set key carried forward unchanged (the packaged runtime contract is
-  byte-unchanged since 0.8.6); the fp4-CB lane ADDENDUM, the CB endpoint
-  image digest, and the Qwen3.8 smoke BASE_IMAGE follow.
+- Update the serving runtime used by the historical codebook lane.
 
 ## 0.15.0 — 2026-08-18
 
@@ -2286,18 +1781,7 @@ integration line (`merge/proven-rescues`, 43 commits).
 
 ### Added
 
-- **Gridbook 0.8.9 serving pin — the qualified CB kernels default on.** The
-  serving runtime moves to gridbook 0.8.9 (wheel digest read from the
-  `gridbook:0.8.9-clean-23a3955` image's PEP 610 record), whose three lane
-  selectors are tri-state with unset → auto: persistent-B decode-in-mainloop
-  for routed CB MoE prefill (both payload families), the CB GEMV v2
-  dictionary kernel, and the FP8 whole-row GEMV sibling on its qualified
-  cell. Every explicit spelling keeps its 0.8.8 semantics, so the canonical
-  gold environment replays recorded routes unchanged. Default-state served
-  evidence on the shipped clean 87 GB body: kl_mean +0.17 %, PPL −0.06 % vs
-  its gold record. The `fp8_cb_fused_mid_m` backed set gains its omitted
-  0.8.8 key plus 0.8.9, and the r1–r7 served-validation instruments are
-  tracked under `scripts/pb_validation/`.
+- Enable qualified codebook kernels by default in the serving runtime.
 - **The CB ship-gate stack generalized off the DSv4 shape** — the gold
   contract is a lane read fail-closed from the artifact's own `config.json`;
   every lane's measurement scripts are tracked; a two-artifact (body +
@@ -2340,7 +1824,6 @@ integration line (`merge/proven-rescues`, 43 commits).
 - Native-execution truth is reported per batch regime (decode vs batch), not
   per unit — the "73.7 % unbacked" DSv4 reading was a regime share.
 
-
 ## 0.14.0 — 2026-08-14
 
 ### Added
@@ -2353,7 +1836,6 @@ integration line (`merge/proven-rescues`, 43 commits).
   documented reason lambda-bisection was rejected as a selector and kept only
   as a candidate generator. Diagnostic only: no pipeline stage calls it, and
   no allocation changes.
-
 
 ## 0.13.0 — 2026-08-14
 
@@ -2406,41 +1888,10 @@ integration line (`merge/proven-rescues`, 43 commits).
 
 ### Fixed
 
-- A wheel that fails the pinned-digest check is no longer published into the
-  serving-wheel cache. The cache is keyed by the *expected* digest, and the
-  materializer's first branch trusts that directory name — it takes the single
-  wheel inside and verifies it, never consulting a supplied wheel or a download.
-  Caching a rejected wheel was therefore permanent: one
-  `pip download gridbook==0.8.6` bricked the DSpark serving lane on that
-  machine, and supplying a correct wheel afterwards could not help because the
-  supplied path was never reached. The pre-`mv` verification did not abort
-  because the materializer's only caller reaches it as
-  `wheel="$(_gridbook_serving_materialize_wheel)" || return`, and Bash disables
-  `errexit` for a command substitution whose enclosing command is part of a
-  `||` list — re-arming `set -e` inside that subshell does not restore it, so
-  the function's own `set -euo pipefail` is inert on the one path that runs it.
-  All three verification sites now test their status explicitly, and the
-  fast-path refusal names the directory to remove instead of reporting only a
-  digest mismatch. Regression-tested through the download path (the only path
-  where the defect fires) and mutation-proven against the pre-fix file.
-  This defect was *armed* by publishing 0.8.6: before it existed on PyPI the
-  download failed outright and cached nothing.
-  See `docs/audits/serving_wheel_cache_poisoning_2026-08-14.md`.
+- Check the wheel digest before publishing the wheel to the serving cache.
 
 ### Changed
 
-- `docs/ARCHITECTURE.md` no longer describes the DSpark serving pin as pending
-  sentinels — it is resolved — and it no longer asserts a rule the code
-  contradicts. The doc required the digest "reported by the published PyPI
-  file"; `prismaquant/gridbook_serving_runtime_pin.py` requires the digest read
-  out of the served image and forbids substituting a PyPI or locally rebuilt
-  wheel. Both cannot govern. Measured: the two 0.8.6 wheels are
-  content-identical (all 58 archive members byte-for-byte equal, differing only
-  in zip container metadata) and the PyPI wheel was built by the release run
-  from exactly the pinned commit, so the rules select the same code and differ
-  only in which archive's digest is asserted. Which rule governs is Robert's
-  call; the doc now records the tension and the operational consequence rather
-  than hiding it.
 - The serve-environment census fix shipped in 0.12.2 is now **verified
   end-to-end on a live server** rather than by screen: the release-pinned image
   with the ship gate's exact environment block reports `consistent: true` with
@@ -2451,42 +1902,13 @@ integration line (`merge/proven-rescues`, 43 commits).
 
 ### Fixed
 
-- Serve attestations can now actually read the environment they compare. Both
-  Gridbook runtime Docker vectors set `SPT_NOENV=1`. The environment census
-  reads `/proc/<pid>/environ`, and vLLM's EngineCore renames itself through
-  `setproctitle` (`vllm/v1/engine/core.py` → `set_process_title`), which on
-  Linux overwrites the contiguous argv+envp block and destroys that file while
-  leaving the process's real `os.environ` intact. The census therefore saw a
-  destroyed remnant for the one process that runs the CB kernels, reported
-  `consistent: false`, and refused a correct server — structurally, on every
-  lane, at every commit, and it had never once been green. Measured in the
-  pinned serve image across that single call, `/proc/self/environ` went from all
-  six probed variables to zero while `os.environ` kept all six.
-  `SPT_NOENV` confines the process title to the argv area (the title truncates,
-  which is cosmetic; kernels, memory and numerics are untouched).
-  This is not a relaxation: every allowlisted name's value is still compared
-  exactly, so a genuinely mismatched EngineCore environment still fails, and
-  `SPT_NOENV` is deliberately excluded from every compared allowlist.
-  See `docs/audits/serve_env_census_setproctitle_2026-08-14.md`; §5 records why
-  this does **not** unblock the already-built DSv4-Flash 0731 artifact, whose
-  gate is bound to its own build commit.
+- Read and compare the live environment of the serving processes, including the renamed EngineCore process.
 
 ## 0.12.1 — 2026-08-13
 
 ### Fixed
 
-- Serve fingerprints now attest both supported immutable Gridbook installation
-  forms: the existing exact VCS commit and an exact release wheel. Wheel-backed
-  images must provide `PQ_GRIDBOOK_RUNTIME_WHEEL_SHA256`; PrismaQuant requires
-  the matching PEP 610 archive SHA-256 and versioned wheel filename, then still
-  verifies `direct_url.json`, `METADATA`, `RECORD`, every installed Python/CUDA
-  source byte, and the actual import origin. Unpinned wheels, digest mismatches,
-  editable/bare-directory installs, and same-version import shadows remain
-  fail-closed. The v0.12.0 VCS evidence shape remains replay-compatible.
-- Endpoint, performance, and shipcard replay accept the optional digest-bound
-  wheel identity while continuing to require the tracked Gridbook commit and
-  version. This fixes production images that correctly install a reviewed wheel
-  instead of synthesizing VCS metadata inside the image.
+- Bind serving fingerprints to the installed runtime. Replay accepts the digest of the verified wheel.
 
 ## 0.12.0 — 2026-08-12
 
@@ -2504,21 +1926,6 @@ legality and provenance gates used to reproduce and export it.
 - Preserve the production cache/prefetch contract and bounded one-Spark
   residency throughout the DSv4 path. No parallel activation or rendered-weight
   cache was introduced.
-
-- Resolve the external Gridbook 0.8.5 runtime pin to immutable commit
-  `e992e5980c96333a48149f96392d6cff56ae9e3f` and promote the raw block-128
-  E4M3/UE8M0 source lane to its dedicated W8A16 route. The installed-wheel
-  GB10/sm121 gate passed 91 tests with no skips; decode uses native source
-  GEMV and prefill uses transient BF16 expansion plus Gridbook's owned grouped
-  CUTLASS bridge. Newly exported artifacts no longer carry the obsolete
-  route-pending acknowledgement. Full-artifact serving, performance, and
-  quality remain independent shipcard gates. The exact command, image, wheel
-  identity, logs, and JUnit record are in
-  `docs/results/gridbook_0p8p5_w8a16_gate_2026-08-12.md`.
-- Make every shipping boundary require that exact Gridbook version and commit,
-  not merely a syntactically resolved release pin. Source block-FP8 remains
-  W8A16; the distinct direct group-32 MXFP8 re-encode lane remains W8A8 and
-  unbacked by default.
 
 Activation-quantization-aware AURA and MTP/DSpark re-optimization are explicitly
 post-ship work and are not part of 0.12.0.
@@ -2554,24 +1961,6 @@ first end-to-end exercise of the seams below, every one of which is fail-closed.
   learned K28–K46 alongside lattice K47/K48 instead of forcing one basis on the
   whole family. `load_bundle`'s policy stamp remains the primary guard.
 - Wire learned bundles through the production exporter.
-- Routed-MoE learned books, **producer side only and refusing by default**:
-  version-gate routed learned refs on the Gridbook per-role LUT ABI
-  (`>= 0.8.3`) so that old, prerelease, local or malformed pins refuse before
-  export. Expert bundle cells are built only from explicitly selected,
-  identity-verified K28–K33 burn shards, copying their FP16 books exactly with
-  no export-time training, LDLQ, directory search or lattice fallback.
-  Independent logical role refs are emitted for fused uniform and
-  per-expert-format stacks while their physical `gate_up_proj`/`down_proj`
-  payloads are retained.
-- **The Gridbook pin stays on the released 0.8.2** (`9f915dd`). An earlier
-  revision of this work advanced it to an "0.8.3 preparation commit"
-  `032e8158…`; that commit exists nowhere — not on the Gridbook remote, whose
-  newest tag is `v0.8.2`, and not in any checkout on the build box, where
-  `gridbook.__version__` still reads `"0.8.2"`. CI caught it at
-  `pip install gridbook @ git+…@032e8158…` and the pin was reverted before this
-  release. Consequence: the routed learned path refuses under the shipped pin,
-  which is the correct state while its ABI is unreleased, and the 0.8.2 fused
-  mid-M rung table remains the attested backed set.
 
 ### Anchored AURA — a platform-agnostic cost core with a format plugin
 
@@ -2858,22 +2247,6 @@ pending.
   classification, physical-to-construction MTP layer mapping, refusal of partial
   stages, and an atomic hardlink-sibling sidecar publisher that provably
   rewrites zero tensor bytes.
-- Gridbook runtime pin advances **0.8.0 → 0.8.1 → 0.8.2** (`9011a19` →
-  `c9c1265` → `9f915dd`), each with its matching backed-rung key
-  `[28,32,36,40,44,48]`. The 0.8.1 bump had landed without its key, which
-  emptied the fail-closed resolver's backed set and silently degraded every
-  `k%4==0` rung to the expand+GEMM fallback.
-  The advance to **0.8.2** is what makes the released pin describe the runtime
-  that actually serves: the DSV4-Flash serving images are built from Gridbook
-  0.8.2, so shipping a pin that declares `0.8.1` with `version_is_release: true`
-  would have asserted a released runtime the artifact does not run on — the
-  exact confusion `tests/test_gridbook_runtime_boundary.py` exists to prevent.
-  The rung set carries over verbatim, verified more strongly than by reading the
-  constant: `gridbook/codec.py` is **byte-unchanged** across the entire
-  v0.8.1..v0.8.2 range, so `FP8_FUSED_KBITS` cannot have moved; 0.8.2's content
-  is loader and dispatch work above the codec. **This release therefore depends
-  on Gridbook v0.8.2 being tagged and its commit pushed** — CI installs the
-  runtime from the pinned git commit and asserts the reported version matches.
 
 ### Campaign tooling
 
@@ -2922,14 +2295,9 @@ pending.
 
 ## 0.8.0 — 2026-08-03
 
-This release advances the immutable runtime boundary to Gridbook **0.8.0** at
-exact commit `9011a19228ddb96b8a49e11a20ac75c99c83998e` — the released
-`v0.8.0` tag commit — and adds the source-passthrough format family, its
-measured serving verdicts, and the MXFP8 re-quantization rung.
-
-MINOR, not patch: the allocator menu gains formats, `route_backed` is replaced
-by a three-valued `route_status`, and the runtime pin file's schema moves to
-`v2`. Persisted assignments and shipped artifacts are unaffected.
+This release adds the source-passthrough format family, its measured serving
+results and the MXFP8 re-quantization option. The three-valued `route_status`
+replaces `route_backed`. Existing assignments and shipped artifacts are unchanged.
 
 ### Source-passthrough format family (#53)
 
@@ -2992,32 +2360,6 @@ by a three-valued `route_status`, and the runtime pin file's schema moves to
   `_EXPORT_ALIGNED_BATCH_FORMATS` routes it to the registry closure and a test
   holds the two paths to each other.
 
-### Gridbook runtime pin advanced to 0.8.0, and a ratchet so it cannot drift
-
-- The pin now names Gridbook **0.8.0** at `9011a19228ddb96b8a49e11a20ac75c99c83998e`.
-  It reached that value through two intermediate bumps during development
-  (`7c0b527`, then `4d7292c`), and that is exactly what exposed the gap below.
-- **Pin schema `v1` → `v2`: the new `version_is_release` boolean.** A gridbook
-  feature merge does not bump `gridbook.__version__`, so a pin can advance to a
-  post-release master commit while still self-reporting the same version —
-  three distinct commits self-reported `0.7.0` during this work. The version
-  string alone therefore cannot say whether a runtime was ever released; the
-  commit is the identity and this flag records the rest.
-- **`rungs_by_runtime_version` is ratcheted against it**
-  (`tests/test_gridbook_runtime_boundary.py`): no key may name a runtime newer
-  than the one actually pinned, and the pinned version may appear as a key only
-  when its commit *is* that version's release. An unreleased pin backs nothing —
-  the fail-closed direction the spec's own "when the pin advances, ADD the
-  version key" rule already asked for, now enforced rather than trusted.
-- `serving_profile_specs/nvfp4_cb.json` gains the `0.8.0` key, carrying the same
-  fused mid-M rung set forward after verifying `FP8_FUSED_KBITS` is still
-  `tuple(range(28, 49, 4))` at the v0.8.0 tag commit. The block-FP8 body lane
-  moves from **BLOCKED** to **OPT-IN, NOT BACKED**: Gridbook 0.8.0 serves it
-  through its own sm120 block-scaled MXFP8 collective, correctness-audited at
-  worst rel-Frobenius 5.9e-5 over the seven real-checkpoint body shapes, but
-  behind `GRIDBOOK_MXFP8_DENSE=1` with the served timing bench still pending.
-  Available is not backed, so it prices no rung.
-
 ### Also
 
 - Stage the dual-variant DP drivers for the mid-rung and body-route questions
@@ -3032,10 +2374,7 @@ by a three-valued `route_status`, and the runtime pin file's schema moves to
 
 ## 0.7.0 — 2026-08-02
 
-This release advances the immutable runtime boundary to Gridbook 0.7.0 at exact
-commit `746473c8459acd24c71e7602d1c982da2f8fa80e`, and carries the
-DeepSeek-V4-Flash-0731 92 GB pipeline work, the cross-repository K0.2
-stage-attestation interop test, and a verified docs-truth batch.
+This release adds the DeepSeek-V4-Flash-0731 92 GB pipeline and updates the documentation.
 
 MINOR, not patch: the cost stage prices packed experts differently (per-Linear
 activation rows, declared never-routed experts) and the CB encoder was rewritten
@@ -3058,7 +2397,7 @@ unbuilt (`docs/lanes/nvfp4-cb/dsv4_readiness.md`) and that work stays paused.
   `detect_profile().checkpoint_to_live_name` so profile-rewritten names
   resolve. Pinned by `tests/test_format_choice_stage0_source.py`.
 - Added the production calibration driver `scripts/run_dsv4_flash_92gb.sh`,
-  runnable against the `gridbook:test` image, plus the exclusive-GPU
+  plus the exclusive-GPU
   old-vs-new validation harness (`tools/cb_encode_exclusive_bench.sh` and the
   `tools/cb_encode_*` / `tools/cost_*` probes behind it). The harness refuses
   to benchmark a contended GPU, stops orphaning driver containers, and
@@ -3078,31 +2417,6 @@ unbuilt (`docs/lanes/nvfp4-cb/dsv4_readiness.md`) and that work stays paused.
   dsv4-branch cost-stage flags are documented in
   `docs/design/runtime_flags.md`.
 
-### K0.2 stage attestation executed across the repository boundary
-
-- `tests/test_gridbook_attestation_interop.py` is the first place one process
-  runs **both** halves of the producer/consumer stage attestation. It builds a
-  routed-MoE record through the real emitter — a synthetic two-stage FusedMoE
-  checkpoint through `synthesize_packed_expert_activation_samples`,
-  `calibrated_input_global_scales_with_sources` and `build_execution_contract`
-  — then parses it with Gridbook's own v2 parser and verifies it
-  `attested_and_verified`, including the artifact-level K0.2 verdict read off a
-  tmp `quant_config.json` + `model.safetensors` exactly as
-  `k02_readiness_verdict` reads a real artifact.
-- It closes a real trap rather than adding tidiness. The attestation was held
-  together by 4 pinned digest hexes, 3 schema literals, and a Gridbook-side
-  fixture that hand-mirrors this emitter; neither suite ever executed the
-  other's code. Gridbook's parser requires a stage entry to declare *exactly*
-  `_STAGE_ENTRY_FIELDS` (extra keys rejected), while every digest is framed
-  over those same five fields **by name** — so an "additive, backwards-
-  compatible" producer-side field moves no hex on either side, leaves every
-  pinned-hex test green, and first surfaces at vLLM model load. The new tests
-  demonstrate that mutation end to end and name the exact load-time error.
-- Wired into the required `pinned Gridbook contract` CI job's file list, which
-  already installs the exact VCS pin. Skip semantics match the three tests
-  already there: gated on `PRISMAQUANT_REQUIRE_GRIDBOOK_CONTRACT` with
-  `importorskip` behind it.
-
 ### Docs-truth batch
 
 - Fixed eight verified defects from a corpus review — docs and one provenance
@@ -3115,64 +2429,10 @@ unbuilt (`docs/lanes/nvfp4-cb/dsv4_readiness.md`) and that work stays paused.
   them citing `kl_measurement.py` lines 2054-5516 against a 1,246-line file.
   Citations inside dated audit records were **annotated in place** per the D21
   ledger convention rather than rewritten.
-- `docs/lanes/nvfp4-cb/STANDARDS.md` now states that its FP8-CB fused rung set
-  is a hand-maintained mirror whose machine-readable form is this producer's
-  own `nvfp4_cb.json`, and that PrismaQuant CI *cannot* catch it drifting,
-  because Gridbook's packaged `runtime_contract.json` does not carry the fused
-  rung set at all.
-- The example serve-dispatch table's `provenance.source` strings were
-  normalized to byte-match the Gridbook headings they cite (U+00D7 and U+2014
-  had been ASCII stand-ins), so a `grep` against the source now resolves them.
-  No claim changed — only the citations became resolvable.
-
-### Gridbook runtime pin advanced to 0.7.0
-
-- `prismaquant/gridbook_runtime/gridbook_runtime_pin.json` now names Gridbook
-  **0.7.0** at exact commit `746473c8459acd24c71e7602d1c982da2f8fa80e` — the
-  peeled `refs/tags/v0.7.0^{}` commit, not the annotated tag object
-  (`c23393750fc53d0463892571a8854457a091ea0c`).
-- **The producer/runtime lane gate is now directional.** Gridbook 0.7.0's D0.1
-  registers `deepseek_v4` in the packaged `runtime_contract.json`, so for the
-  first time the runtime *leads* this producer on an architecture: it declares
-  it can serve DSV4, while the DSV4 CB export lane remains unlanded here
-  (`docs/lanes/nvfp4-cb/dsv4_readiness.md` gaps 1-3 — the exporter still loads
-  the whole model in `_load_skeleton`, has no fp8-block dequant-on-read, and
-  does no per-expert to packed-expert stacking). The required contract job had
-  asserted strict set EQUALITY between declared CB lanes and the runtime's
-  `producer_profiles.supported_ids`, which made the intended landing order —
-  serving contract first, exporter second — unrepresentable. It now asserts
-  CONTAINMENT (`declared ⊆ supported`). The dangerous direction is unchanged
-  and still fails closed: declaring a lane the runtime cannot serve does not
-  crash, it ships an artifact that serves uninitialised memory, so a new
-  negative-control test fabricates exactly that case and requires the check to
-  fail and name the architecture. PrismaQuant makes no DSV4 export or
-  qualification claim on the strength of the runtime's registration.
-- The `nvfp4_cb` serving profile's FP8-CB fused mid-M lane now declares
-  `"0.7.0": [28, 32, 36, 40, 44, 48]` — the SAME set as 0.5.0 and 0.6.0, and
-  added as a NEW version key rather than by editing an existing one. An
-  artifact produced under an older pin therefore stays resolvable at the route
-  it actually shipped on, and a pin with no key here still backs nothing
-  (fail-closed).
-- The set did not move because it **cannot**: 0.6.0's K1.2 resolution proved
-  `k % 4 == 0` is a format + TMA law, and `FP8_FUSED_KBITS` is still
-  `range(28, 49, 4)` at 0.7.0. The five off-law rungs of the published 27B
-  K36..K47 ladder stay permanently expand+GEMM-served and the allocator keeps
-  pricing them on the fallback row.
-- **No FP4-CB backed set was added.** Gridbook 0.7.0's contract-preserving
-  FP4-CB v2 fused mid-M kernel is *still* opt-in behind
-  `PRISMAQUANT_CB_FP4_FUSED_MIDM=1`, pending its served NATIVE-PARITY gate;
-  with the flag unset the dispatch is byte-for-byte the BF16 bridge. Available
-  is not backed, so the honest backed set for the DEFAULT contract stays empty.
 
 ## 0.6.0 — 2026-08-02
 
-This release advances the immutable runtime boundary to Gridbook 0.6.0 at exact
-commit `ca0f0f562d3f398e094bfa5356a9ce3fa47472f1`, and lands the producer-side
-items **P5a**–**P5d** of the cross-repo performance ultraplan,
-[gridbook
-`docs/audits/ultraplan_perf_2026-08-01.md`](https://github.com/RobTand/gridbook/blob/master/docs/audits/ultraplan_perf_2026-08-01.md)
-§6 ("Producer-side allocation: NVFP4 vs FP8-CB at matched bytes"), together with
-the producer half of gridbook **K0.2**.
+This release changes candidate pricing and adds constraints for latency and device memory.
 
 P5a and P5b change how candidates are **priced and described**;
 `solve_allocation`'s DP semantics are untouched. P5c adds a **second hard
@@ -3180,10 +2440,8 @@ constraint axis** — served latency and device memory — at assignment level,
 still without changing the DP and still without any λ: latency never enters
 the objective. P5d adds the D0.3 exact-rate experiment harness.
 
-The producer ABI, format menu, allocation and export defaults, and
-quality-promotion status are unchanged by the runtime advance. This release
-makes no DeepSeek-V4 (DSV4) qualification or support claim; that work remains
-paused.
+This release retains the producer ABI, format menu and pipeline defaults.
+It does not qualify DeepSeek-V4 (DSV4).
 
 ### Activation-fair pricing on the weight-only cost branches (P5a)
 
@@ -3224,31 +2482,12 @@ paused.
   provenance, and the allocator republishes it in its diagnostics and
   selection provenance.
 
-### Gridbook serving eligibility as candidate metadata (P5b)
+### Serving eligibility as candidate metadata (P5b)
 
-- Fixed the audit's third asymmetry: the producer modelled exactly one
-  gridbook kernel gate (`in_features % 256`). The `nvfp4_cb` serving profile
-  now also declares the N-dimension load gates — `out_features % 8` for the
-  fp4-CB families, `out_features % 16` for fp8-CB — per grid from the
-  `cb_layout` family table.
-- Added a declarative `serving_lanes` block: per CB format family, the served
-  activation contract (`w8a8-dynamic-e4m3` vs `w4-bf16-bridge`), the fused
-  mid-M rung set **as data keyed by the pinned Gridbook runtime version**, and
-  the fallback route. Gridbook 0.5.0 backs FP8-CB fused mid-M for
-  K ∈ {28,32,36,40,44,48}, and **Gridbook 0.6.0 — the version this release
-  pins — backs the same set** (`nvfp4_cb.json` declares both keys; 0.6.0's
-  K1.2 resolution proved `k % 4 == 0` is a format+TMA law, so the set is
-  complete rather than pending); an undeclared runtime version backs nothing.
-- Candidates carry the resolved route, and `selection.json` records which
-  selected rungs ride a backed fused lane versus the expand+GEMM fallback —
-  the producer-side mirror of gridbook K1.2, so neither repo can price an
-  unbacked fast path.
+- Record the activation contract and available kernel route for each candidate.
+  `selection.json` identifies the routes in the selected assignment.
 
 ### The constrained Pareto solver (P5c)
-
-`docs/lanes/nvfp4-cb/format-speed-policy.md` §1 specified this solver and
-deferred it ("not yet implemented"). It exists now; that paragraph has been
-replaced with what it does and what still gates promotion.
 
 - Added `prismaquant/serve_dispatch_table.py`: a torch-free declarative schema
   (`prismaquant.serve_dispatch_table.v1`) for measured per-(format-family,
@@ -3264,14 +2503,6 @@ replaced with what it does and what still gates promotion.
   arenas and arenas with no published absolute are kept as evidence but are
   never SLO-eligible: policy §5, "raw standalone kernel timing is never served
   evidence".
-- Shipped ONE example table,
-  `prismaquant/serve_dispatch_tables/gridbook_gb10_2026-08-01.example.json`,
-  populated **only** from measurements already published in Gridbook, each row
-  citing its source. It is marked proposal data in both the file and the
-  module docstring. It deliberately has **no whole-model NVFP4_CB row**: none
-  is published, so an assignment containing NVFP4_CB cannot be certified
-  against a latency SLO from it, and the evaluator refuses rather than
-  interpolating.
 - Added `prismaquant/serve_constraints.py`: policy §1's hard constraints
   (p95 TTFT, p95 ITL, p05 TPS, `resident + KV + peak_scratch`) evaluated on the
   exact expanded assignment. **No λ-blended objective anywhere.** Prefill and
@@ -3296,11 +2527,7 @@ replaced with what it does and what still gates promotion.
 - Fail-closed: a unit with no dispatch row, an arena with no absolute
   reference, and an operator-microbenchmark arena all make the phase UNPRICED
   and therefore infeasible. "We could not price it" is never "it passed".
-- Lane-aware pricing consumes P5b: a rung whose fused mid-M lane the pinned
-  Gridbook version does not instantiate is priced with its **fallback** route's
-  row, never the fused lane's. `FP8_CB_K36` (backed by 0.5.0) and
-  `FP8_CB_K37` (not) therefore take different table rows despite sharing a
-  family and a bpw class.
+- Price each candidate with its actual route, including any fallback.
 - `selection.json` records which constraints were active, which probed
   assignments the SLO axis rejected and the limit that rejected each, and
   which constraint binds at the shipped optimum. With no table and no SLOs
@@ -3321,15 +2548,13 @@ replaced with what it does and what still gates promotion.
 
 ### D0.3 exact-rate experiment harness (P5d)
 
-- Added `prismaquant/d03_exact_rate.py` and `scripts/run_d03_exact_rate.sh`:
-  the two experiments gridbook ROADMAP **D0.3** names, run against a model's
-  existing probe/cost artifacts. (i) `FP8_CB_K36` vs vanilla `NVFP4` on dense
+- Run two experiments against existing probe and cost data. Compare `FP8_CB_K36` with `NVFP4` on dense
   units at matched **exact whole-artifact bytes**, using the same non-additive
   accounting as the allocator's exact filter (shared CB codebook sidecars
-  charged once per physical identity). (ii) Below 4.5 bpw, byte-neutral sweeps
-  whose vanilla-NVFP4 promotions are **funded** by demoting other units down
-  their own CB ladder, with a reclaim pass so each point sits at the baseline
-  rate rather than under it.
+  charged once per physical identity).
+- Below 4.5 bpw, keep the byte count constant. Demote other units on their
+  CB ladder to pay for NVFP4 promotions. Use a reclaim pass to bring each
+  point to the baseline rate.
 - Each arm reports its assignment, exact bytes, predicted Δloss under the new
   activation-fair pricing, the P5c constraint verdict, and the serving-lane
   provenance (which selected rungs ride a backed fused lane).
@@ -3340,13 +2565,9 @@ replaced with what it does and what still gates promotion.
   threshold the published 0.6B endpoint pair missed at +0.154%).
 - **The harness prepares release-gate evidence; it does not claim it.** Every
   output is labelled proposal data pending the served NATIVE-PARITY protocol.
-- Packed-expert vanilla NVFP4 is **excluded** from the contest and the
-  exclusion is recorded explicitly in every report, citing gridbook **D0.2**:
-  the producer profile denies stock NVFP4/FP8 on packed expert stacks because
-  no stock-compressed-tensors packed-expert emit path exists, and building one
-  is out of scope under the one-payload / no-new-packer rule.
+- The comparison excludes packed experts because the producer lacked an export path for those stacks.
 
-### Routed-MoE stage attestation in the execution contract (gridbook K0.2)
+### Routed-MoE stage attestation in the execution contract
 
 - The NVFP4 W4A4 execution-contract record now carries a per-packed-FusedMoE
   stage section under `routed_moe_stages`
@@ -3386,49 +2607,9 @@ replaced with what it does and what still gates promotion.
   optional/defaultable — but it now refuses to render a packed FusedMoE stage
   whose sibling stage has no calibrated max-abs.
 
-### Gridbook runtime pin advanced to 0.6.0
-
-- `prismaquant/gridbook_runtime/gridbook_runtime_pin.json` now names Gridbook
-  **0.6.0** at exact commit `ca0f0f562d3f398e094bfa5356a9ce3fa47472f1` — the
-  peeled `refs/tags/v0.6.0^{}` commit, not the annotated tag object. The
-  required `pinned Gridbook contract` CI job installs that exact VCS revision
-  and checks PEP 610 provenance, the packaged `runtime_contract.json`, producer
-  profiles, rungs, layouts and emitted artifacts against it; all of it passes
-  unchanged at 0.6.0, so no producer surface moved under this advance.
-- The `nvfp4_cb` serving profile's FP8-CB fused mid-M lane now declares
-  `"0.6.0": [28, 32, 36, 40, 44, 48]` — the SAME set as 0.5.0, and added as a
-  NEW version key rather than by editing the old one. An artifact produced
-  under the 0.5.0 pin therefore stays resolvable at the route it actually
-  shipped on, and a pin with no key here still backs nothing (fail-closed).
-- That set is now known to be **complete, not partial**. Gridbook 0.6.0
-  resolved ROADMAP K1.2: `k % 4 == 0` is a format + TMA **law**, not a build
-  option — `type_size = 4k` is the packed-B TMA box's contiguous extent and
-  must be a 16-byte multiple, and the fused mainloop decodes with a single
-  sub-table width `CbSubW = k/4` while the format splits `k` over `n_sub = 4`
-  raggedly, so at k37 the true widths are `(10,9,9,9)` and a uniform decode
-  would be *wrong*, not merely unaligned. The five off-law rungs of the
-  published 27B K36..K47 ladder are therefore permanently expand+GEMM-served,
-  and the allocator prices them on the fallback row for good rather than
-  pending coverage that cannot arrive. The compiled set is queryable
-  (`cb_fused_kbits()`), so the declaration is checkable against the runtime
-  rather than transcribed from it.
-- **No FP4-CB backed set was added.** Gridbook 0.6.0's contract-preserving
-  FP4-CB v2 fused mid-M kernel exists only as an opt-in behind
-  `PRISMAQUANT_CB_FP4_FUSED_MIDM=1`, pending its served NATIVE-PARITY gate;
-  with the flag unset the dispatch is byte-for-byte the BF16 bridge. The honest
-  backed set for the DEFAULT contract is therefore still empty, and the lane's
-  `detail` records the available-versus-backed distinction and cites the flag.
-  Pricing a rung on a lane the default serve never takes is exactly the P5b
-  defect this data exists to prevent.
-
 ## 0.5.2 — 2026-08-01
 
-This patch release advances the immutable runtime boundary to Gridbook 0.5.0
-at exact commit `593f524e0a5d73b18e56d290a7b1355e66b2f9ce`.
-
-Gridbook serving is now native CUDA/CUTLASS-only. Required native kernels are
-attested at model load and missing or ineligible kernels fail closed instead of
-falling back to Triton or another serving implementation.
+The serving runtime checks kernel eligibility at load time and refuses missing kernels.
 
 The PrismaQuant producer ABI, format menu, allocation and export defaults, and
 quality-promotion status are unchanged. This release makes no DeepSeek-V4
@@ -3448,7 +2629,7 @@ enablement or a served-quality promotion.
 - Added fail-closed coverage and provenance checks plus a serve-faithful
   activation-QDQ oracle. Legacy and unstamped research artifacts remain
   readable by their baseline paths but are not eligible for static fused
-  dispatch; Gridbook's explicit rowwise fused research path remains available.
+  dispatch.
 
 ### Streaming and exact accounting
 
@@ -3465,24 +2646,7 @@ enablement or a served-quality promotion.
 
 ## 0.5.0 — 2026-08-01
 
-This release establishes the production boundary between PrismaQuant and
-Gridbook. PrismaQuant owns quantization, allocation, serialized-byte accounting,
-and artifact export; Gridbook alone owns serving code, kernels, runtime flags,
-tests, packaging, and releases.
-
-### One runtime, one producer contract
-
-- Deleted the complete vendored Gridbook runtime, CUDA/HIP sources, runtime
-  tests, and source-sync machinery (38,216 lines removed).
-- Added one immutable Gridbook commit pin, PEP 610 provenance checks, a packaged
-  consumer contract, and tiny real-artifact compatibility tests.
-- Consolidated producer-owned CB layout and export metadata in
-  `cb_layout.py` and `cb_export_config.py`, shared by resident and streaming
-  exporters.
-- Moved the sole Gridbook pin and resolver into packaged assets under
-  `prismaquant/gridbook_runtime/`. This is an intentional 0.x interface change:
-  external scripts that sourced `scripts/lib/gridbook_runtime.sh` must source
-  `prismaquant/gridbook_runtime/gridbook_runtime.sh` instead.
+PrismaQuant removed the vendored runtime. It retained allocation, byte accounting and export.
 
 ### Exact accounting and constrained selection
 
@@ -3505,15 +2669,13 @@ tests, packaging, and releases.
   `python -m prismaquant.shipcard_cli`; the packaged pipeline no longer points
   at a checkout-only `tools/shipcard.py`.
 - Distribution and clean installed-wheel gates now exercise every model,
-  serving and lane spec, both tensor-table assets, the exact Gridbook pin and
-  resolver, the pipeline, and the shipcard CLI.
+  serving and lane spec, both tensor tables, the pipeline and the shipcard CLI.
 
 ### Fused NVFP4 safety decision
 
-Gridbook's installed-wheel CUDA operator gate passed, but the teacher-backed
-LFM2.5 A/B rejected promotion (exact full-vocabulary KL 0.247178, delta NLL
-+0.054964, perplexity +5.65%). Dense and grouped fused-NVFP4 paths therefore
-remain explicit opt-ins and default off in Gridbook 0.4.1.
+The CUDA operator check passed. The teacher comparison on LFM2.5 rejected promotion
+(exact full-vocabulary KL 0.247178, delta NLL +0.054964, perplexity +5.65%).
+Dense and grouped fused NVFP4 remained opt-in.
 
 ## 0.4.1 — 2026-07-30
 

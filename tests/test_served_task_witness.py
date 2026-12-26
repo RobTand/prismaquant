@@ -63,7 +63,7 @@ def evidence(tmp_path):
             }],
         })
     witness = {
-        "schema": "tessera.endpoint_runtime_witness.v1",
+        "schema": "prismaquant.endpoint_runtime_witness.v1",
         "listener": {"endpoint": expected["endpoint"], "served_alias": expected["served_alias"],
                      "owner": owner},
         "launch": {"attempt_id": expected["attempt_id"], "ranks": expected["ranks"][:]},
@@ -123,7 +123,7 @@ def test_public_verifier_reports_recorded_scope(tmp_path, evidence, capsys):
             "--tokenizer-dir", str(tokenizer)]
     assert main(argv) == 0
     assert json.loads(capsys.readouterr().out) == {
-        "schema": "tessera.endpoint_witness_verdict.v1", "mode": "offline", "verdict": "valid",
+        "schema": "prismaquant.endpoint_witness_verdict.v1", "mode": "offline", "verdict": "valid",
         "proof_scope": "recorded_runtime_byte_binding", "current_endpoint_verified": False, "reason": None,
     }
     (tokenizer / "tokenizer.json").unlink()

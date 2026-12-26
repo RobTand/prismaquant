@@ -42,7 +42,7 @@ class _Chain:
 
     def __init__(self, tmp_path, *, dtype=torch.bfloat16, n_batches=2, root=None,
                  prepare=True):
-        from prismaquant import tessera_calibration_cache as cache
+        from prismaquant import calibration_capture_cache as cache
         self.cache = cache
         self.source = tmp_path / "source"
         self.source.mkdir()

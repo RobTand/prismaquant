@@ -725,9 +725,9 @@ REFUSING_HANDLERS = {
         except Exception as exc:
             raise SampleParallelProbeError("cannot prepare") from exc
     """,
-    "tessera_export_lane: narrow clauses that do not catch it": """
+    "export: narrow clauses that do not catch it": """
         except (OSError, ValueError, TypeError, KeyError):
-            raise TesseraExportLaneError("unreadable")
+            raise RuntimeError("unreadable")
     """,
     "no handler at all": """
         finally:

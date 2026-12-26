@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 
 from .campaign_container_spec import PACT_CAPTURE_STAGES, PACT_HOST_STAGES, PACT_MODULE, PACT_PRODUCER_STAGES, PACT_PROTECTED_TARGETS, PACT_SERVING_STAGES
-from .campaign_container_spec import mount_paths_overlap, pact_built_extensions_mount, pact_cached_producer_mount, pact_container_environment, pact_tessera_mount
+from .campaign_container_spec import mount_paths_overlap, pact_container_environment, pact_container_lane
 from .campaign_container_spec import canonical_absolute, require_unwritable_rust_engines, validate_container, validate_pact_mounts
 from .wire_producer_contract import wire_producer_images
 from .pact_embedding import is_raw_embedding_format
@@ -21,8 +21,8 @@ from .pact_campaign_plan import (
     require_wire_damping, require_wire_window_source, structural_edge_id, wire_damping_policy, wire_scale_policy,
     wire_unit_shapes, wire_window_policy,
 )
-from .pact_campaign_io import INDEX, INTERNAL_PIN_KEYS, SPARK_HOST_FILE, SPARK_PLACEMENT, WIRE_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
-from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
+from .pact_campaign_io import INDEX, INTERNAL_PIN_KEYS, SPARK_HOST_FILE, SPARK_PLACEMENT, WIRE_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, wire_roles
+from .pact_campaign_io import campaign_json, campaign_label, pin, read_pin, require, require_body_view, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
 from .pact_campaign_io import expected_wire_producer, require_wire_producer_receipt, routed_hessian_policy, sensitivity_shards_digest, stage1_sequence_batch
 from .pact_campaign_io import Stage2TokenWindows, TEACHER_REFERENCE_MODES, stage2_split, owns_lookup, route_capture_input_dirs
 from .pact_campaign_io import HOST_ROLE, admitted_host, campaign_experts, effective_image, host_eligibility_file, host_needs, pinned_bytes
@@ -212,13 +212,15 @@ def placement_blocks(spec, base, topology):
 
 
 def _placement_lane(fmt):
-    return fmt.split("_R")[0], fmt.partition("@")[2]
+    from .pact_campaign_roles import format_lane
+
+    return format_lane(fmt)[:2] if fmt.startswith("PQ_") else (fmt.split("_R")[0], fmt.partition("@")[2])
 
 
 def _fixed_counts(topology):
-    from .pact_platform_tiers import format_family
+    from .activation_operators import format_family
 
-    return Counter(format_family(fmt) if fmt == "BF16" else fmt.split("_R")[0]
+    return Counter(format_family(fmt) if fmt == "BF16" else _placement_lane(fmt)[0]
                    for fmt in topology.get("fixed_wire_manifest", {}).values() if fmt != "PASSTHROUGH")
 
 
@@ -754,7 +756,7 @@ def _wire_estimate(inputs, blocks, shapes, recipes):
                 continue
             rows, cols = shapes[name]
             work += rows * cols * n
-            # Tessera #2964/#3067 encoder workspace plus Hessian and LDL planes.
+            # Encoder workspace plus Hessian and LDL planes.
             peak = max(peak, 36 * rows * cols + 16 * cols * cols)
     return work if complete else None, max(1, count), peak
 
@@ -984,7 +986,6 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
         return
     require(capture or serving or stage in PACT_PRODUCER_STAGES, f"unknown measurement stage {stage}")
     from .flux_jobs import _source_identity
-    from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_exact_tessera_runtime_pin
     source = _source_identity(Path(__file__).resolve().parents[1])
     checkout = dict(source=source["checkout"], target="/workspace", readonly=True, commit=source["commit"])
     plan = read_pin(base, spec["plan_inputs"])
@@ -996,75 +997,28 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
         distributed = distributed_options(distributed, ep, degree=hosts, launch=True)
     topology = read_pin(base, spec["topology"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "job topology differs")
-    contract = None
-    tessera_pin = load_tessera_serving_runtime_pin()
-    require_exact_tessera_runtime_pin(tessera_pin, installed_contract_sha256=tessera_pin.contract_sha256)
-    tessera_mount = pact_tessera_mount(stage, tessera_pin.producer_commit, tessera_pin.contract_sha256)
-    # Only export-arm, Stage 2 and Stage 4 can serve an audited upgrade of the plan image (#6184). The audit reads
-    # the contract of the provisioned tree, and not the contract of the Tessera that this process installs.
-    upgrade = serving or stage == "export-arm"
-    if upgrade:
-        source = Path(tessera_mount["source"])
-        contract = pinned_campaign_contract((source if serving else source / "tessera/serving/runtime_contract.json").read_bytes())
+    pact_lane = pact_container_lane({"pact_lane": plan.get("lane", "pqx")})
+    require(spec.get("lane", pact_lane) == pact_lane, "job lane differs from plan")
+    require(not {"cached_producer_commit", "built_extensions"} & spec.keys(), "unsupported producer or extension override")
     environment = plan.get("environment")
     pins = read_pin(base, spec["environment"]) if "environment" in spec else environment
     producers = wire_producer_images(environment, pins)
     producer_platforms = stage == "wire-shard" and producers
     if environment is not None:
         for lane in (("capture",) if capture_only else ("capture", "serving")):
-            require(lane_bound(plan, pins, lane, upgrade=upgrade, contract=contract), "different campaign environment")
-            if lane == "capture":
-                require(pins[lane].get("built_extensions") is None,
-                        "built_extensions is only supported for serving stages (stage2, stage4)")
+            require(lane_bound(plan, pins, lane), "different campaign environment")
+            require(pins[lane].get("built_extensions") is None, "built extensions are unsupported")
             require(re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", pins[lane]["image"] or ""),
                     f"missing {lane} image digest")
-        if not (capture_only or serving):
-            require_plan_serving_image(plan, pins["serving"]["image"], contract=contract)
         image = effective_image(plan, spec, stage, base=base)
         require(spec.get("image", image) == image, "job override differs from campaign image")
+        if serving:
+            from .pact_campaign_io import require_plan_serving_image
+
+            require_plan_serving_image(plan, image)
     else:
         image = spec["image"]
         require(re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image), "pin the measurement image by digest")
-    built_mount = None
-    cached_producer = spec.get("cached_producer_commit")  # a declared commit is a full Git SHA, never null
-    require("cached_producer_commit" not in spec or stage == "export-arm", "cached_producer_commit is only supported for export-arm")
-    built_extensions = spec.get("built_extensions")
-    env_built = pins["serving"].get("built_extensions") if environment is not None and serving else None
-    if built_extensions is not None and env_built is not None:
-        require(built_extensions == env_built, "job built_extensions differs from campaign environment")
-    built_extensions = built_extensions if built_extensions is not None else env_built
-    if built_extensions is not None:
-        require(serving, "built_extensions is only supported for serving stages (stage2, stage4)")
-        require(isinstance(built_extensions, dict) and set(built_extensions) == {"path", "build_json_sha256"},
-                "built_extensions must declare path and build_json_sha256 only")
-    # The Tessera that wrote the cached units verifies them, and the pinned Tessera exports them (#6184).
-    cached_mount = ("cached_producer_commit" in spec or None) and pact_cached_producer_mount(cached_producer, tessera_pin.producer_commit)
-    if serving:
-        cells = require_plan_serving_image(plan, image, contract=contract)
-        cell_commit, cell_source = serving_cell_code(cells)
-        if built_extensions is not None:
-            required_names = frozenset(
-                row["module_name_prefix"]
-                for row in contract["native_extensions"]
-                if not row["module_name_prefix"].endswith("_")
-            )
-            platforms = {cell.get("platform") for cell in cells}
-            require(len(platforms) == 1 and isinstance(next(iter(platforms)), str),
-                    "qualified cells disagree on target platform_token")
-            cell_torches = {cell.get("runtime", {}).get("torch") for cell in cells if cell.get("runtime", {}).get("torch")}
-            expected_pkgs = dict(pins["serving"].get("packages", {})) if environment is not None else {}
-            if len(cell_torches) == 1:
-                expected_pkgs.setdefault("torch", next(iter(cell_torches)))
-            built_mount = pact_built_extensions_mount(
-                stage, built_extensions["path"], built_extensions["build_json_sha256"],
-                image_digest=image.rpartition("@")[2],
-                contract_sha256=tessera_pin.contract_sha256,
-                tessera_commit=cell_commit or tessera_pin.commit,
-                serving_source_sha256=cell_source,
-                platform_token=next(iter(platforms)),
-                packages=expected_pkgs,
-                required_names=required_names,
-            )
     common = {k: dict(spec[k], path=str(pin(base, spec[k]).path.resolve()))
               for k in ("plan_inputs", "topology", "refinement_domain") if k in spec}
     require(not (common.keys() | {"producer_platform", "image", "environment", "built_extensions", "cached_producer_commit"}) & spec["measurement"].keys(),
@@ -1087,10 +1041,6 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
                     for arm in spec.get("arms", {}).values()), "arm overrides refinement domain")
     if environment is not None:
         common["environment"] = pins
-    if built_extensions is not None:
-        common["built_extensions"] = built_extensions
-    if cached_producer is not None:
-        common["cached_producer_commit"] = cached_producer
     admitted = admitted_host(plan, spec, stage, base=base, platform=shard_row and shard_row.get("platform"))
     own_platform, own_placement = "aarch64-cuda", SPARK_PLACEMENT
     if admitted:
@@ -1220,7 +1170,6 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
         if admitted:  # The container repeats the host check for this one role and this one document.
             ref = spec["host_eligibility"]
             mount(pin(base, ref).path.resolve(), host_eligibility_file(HOST_ROLE[stage], ref["sha256"]))
-        from tessera import native_wire
 
         arch = platform.partition("-")[0]
         rust = fleet_root(arch)
@@ -1232,22 +1181,6 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
             writable.add(Path(payload["source_digest_cache"]))
         writable_paths = writable | {Path(t["path"]) for t in tiers or ()}
         writable_paths |= {path.resolve() for path in writable_paths}
-        pinned = [lib for lib in tessera_pin.serving_native_libraries
-                  if lib.name == native_wire.MEMFD_NAME and arch in lib.sha256]
-        if pinned or arch in native_wire.PINNED:
-            wire = native_wire.PINNED.get(arch)
-            require(isinstance(wire, tuple) and len(wire) == 2
-                    and all(isinstance(value, str) and value for value in wire),
-                    f"missing or invalid Tessera native wire pin for {arch}")
-            library, digest = wire
-            require(any(lib.abi_version == native_wire.ABI_VERSION and lib.sha256[arch] == digest for lib in pinned),
-                    "Tessera native wire library differs from the runtime pin")
-            wire_dir = Path(library).parent
-            require(wire_dir.is_absolute(), "Tessera native wire directory must be absolute")
-            wire_paths = (wire_dir, wire_dir.resolve())
-            require(not any(mount_paths_overlap(path, candidate) for path in writable_paths for candidate in wire_paths),
-                    "writable campaign directory overlaps the Tessera native wire library")
-            mount(wire_dir, wire_dir)
         if "route_capture" in payload and stage in ("capture-hessians", "capture-mtp-hessians", "stage1", "stage2"):
             prior = route_capture_input_dirs(plan, payload, base, verified=verified_routes)
             blocked = {*protected, *writable_paths, root, root.resolve()}
@@ -1295,30 +1228,19 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
                     "writable campaign directory overlaps an input or checkout")
             path.mkdir(parents=True, exist_ok=True)
             mount(path, path, readonly=False)
-        for checked in filter(None, (tessera_mount, built_mount, cached_mount)):
-            require(checked["target"] not in mounts, "campaign data overlaps a Tessera mount")
-            mounts[checked["target"]] = checked
         launch = dict(
-            pact_stage=stage,
+            pact_stage=stage, pact_lane=pact_lane,
             container=dict(image=row_image, mounts=list(mounts.values())),
             checkout_mount=checkout,
-            env=pact_container_environment(stage, row_image, tiers and codec.text(tiers), cached_producer=cached_producer,
-                                           built_extensions=built_mount is not None),
+            env=pact_container_environment(stage, row_image, tiers and codec.text(tiers), lane=pact_lane),
         )
         if producer_platforms:
             launch["producer_platform"] = platform
-        if cached_mount:
-            launch["tessera_cached_producer"] = cached_producer
-        if built_mount:
-            launch["tessera_built"] = dict(
-                path=built_mount["source"],
-                build_json_sha256=built_extensions["build_json_sha256"],
-            )
         if distributed is not None:
             launch["distributed"] = dict(distributed)
         launch_arg = codec.text(launch)
         require_unwritable_rust_engines(launch["container"]["mounts"], Path(checkout["source"]))
-        if distributed is not None or shards is not None or tiers or built_mount is not None or stage in PACT_HOST_STAGES:
+        if distributed is not None or shards is not None or tiers or stage in PACT_HOST_STAGES:
             validate_container(launch)
             validate_pact_mounts(launch, stage, launch["container"]["mounts"], Path(checkout["source"]))
             # Linux allows 32 pages per argument, including the terminator. Use 4 KiB pages.
@@ -1336,7 +1258,7 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
             row["gpus"] = 1
         if stage == "stage2":  # This row uses SPARK_PLACEMENT. Each GB10 L3 serves five performance cores.
             row["cores"] = 5
-        row["argv"] = [host_python, "-m", "tools.tessera_campaign_container", "--spec", launch_arg, "--", *row["argv"]]
+        row["argv"] = [host_python, "-m", "prismaquant.pact_campaign_container", "--spec", launch_arg, "--", *row["argv"]]
         rows.append(row)
     if capture_only or stage in ("wire-mtp", "wire-embedding"):
         if stage in ("capture-mtp-hessians", "wire-mtp"):
@@ -1579,6 +1501,10 @@ def join_stage1(spec, base, output, *, final_output=None):
     from .pact_campaign_plan import requested_formats
     from .pact_continuous_surface import observation_lower, require_b2_measurement, measurement_protocol, require_one_weight_delta
     from .pact_campaign_io import GATE_ESTIMATOR, role_digest, wire_health
+    from .pqx_spec import NATIVE_LEAF_FORMATS
+
+    pqx = plan.get("lane") == "pqx"
+    native = NATIVE_LEAF_FORMATS if pqx else ()
 
     emb = plan.get("embedding", {})
     lookup = emb.get("owner") if "formats" in emb else None
@@ -1694,6 +1620,14 @@ def join_stage1(spec, base, output, *, final_output=None):
                 if n == lookup and is_raw_embedding_format(f):
                     require(row["b2"] == 0 and row["wire_sha256"] is None and row["shape"] == emb["shape"],
                             "raw BF16 embedding must have zero B2 and no wire")
+                elif f in native:
+                    require(n not in fixed and row.get("render") == "stock_quantizer" and row.get("wire_sha256") is None
+                            and n not in catalog.get(f, {}), f"{n}/{f}: invalid native B2 observation")
+                elif pqx:
+                    entry = catalog.get(f, {}).get(n)
+                    require(n not in fixed and entry and row.get("cache_key") == entry["cache_key"]
+                            and row.get("cache_size") == entry["size"] and row.get("wire_sha256") == entry.get("sha256"),
+                            f"{n}/{f}: B2 cache pin differs from catalog")
                 else:
                     require(n not in fixed and n in catalog.get(f, {}), f"{n}/{f}: B2 row without a variable wire")
                     roles = catalog_roles(catalog, f, n)
@@ -1770,7 +1704,7 @@ def join_stage1(spec, base, output, *, final_output=None):
 
     with digest_batches("corrupt Stage 1 wire") as verify, closing(
             held_reads(enumerate([*shard_refs, *wire_refs]), read_shard)) as shards:
-        for (index, _), take in shards:
+        for (index, ref), take in shards:
             repair = index >= len(shard_refs)
             shard, root, read_cache, read_cost = take()
             inputs = shard["inputs"]
@@ -1813,12 +1747,22 @@ def join_stage1(spec, base, output, *, final_output=None):
             roster = {(n, f) for n, menu in selected.items() for f in menu}
             require(roster <= expected and (sparse is not None or roster.isdisjoint(seen)), "wrong B2 shard roster")
             seen.update(roster)
-            require(set(table) == {f for n, f in roster if not (n == lookup and is_raw_embedding_format(f))},
+            require(set(table) == {f for n, f in roster if f not in native and not (n == lookup and is_raw_embedding_format(f))},
                     "wrong wire shard formats")
+            if pqx and table:
+                from .pact_campaign_wire import stage1_wire_catalog
+                _, pinned = stage1_wire_catalog(dict(inputs, wire_shard=ref) if repair else inputs, base, plan)
             for fmt, group in table.items():
                 require(group.keys() == {n for n, menu in selected.items() if fmt in menu}, "wrong wire shard roster")
                 checks = []
                 for n, record in group.items():
+                    if repair:
+                        require(n in catalog.get(fmt, {}) and (n in fixed or (n, fmt) in owners), "wire repair lacks prior observation")
+                    if pqx:
+                        require(record == pinned.get(fmt, {}).get(n), f"{n}/{fmt}: different PQX producer pin")
+                        prior_record = catalog.setdefault(fmt, {}).setdefault(n, record)
+                        require(prior_record == record, "conflicting Stage 1 wire")
+                        continue
                     for role in catalog_roles(table, fmt, n):
                         path = root / role["file"]
                         check = (path, role["blob_sha256"], role["source_wire_sha256"], role["blob_bytes"])
@@ -1826,8 +1770,6 @@ def join_stage1(spec, base, output, *, final_output=None):
                             checks.append(check)
                             verified.add(check)
                         role["rel_path"] = str(path)
-                    if repair:
-                        require(n in catalog.get(fmt, {}) and (n in fixed or (n, fmt) in owners), "wire repair lacks prior observation")
                     _join_wire_record(catalog, fmt, n, record, repair=repair)
                 verify(checks)
             if not repair and shard["block"] not in plan["fixed_members"]:

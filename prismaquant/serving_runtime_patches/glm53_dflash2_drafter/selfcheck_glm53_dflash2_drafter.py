@@ -30,7 +30,7 @@ EXPECTED = {
     "v1/worker/gpu/block_table.py": (
         "61c004315d5af7e7eae4e2a9e6be92ea82c520327690a7f55a73bb9ce95f520a"
     ),
-    # Stock MLA sources that Tessera's GLM53 NoPE backend pins.
+    # Stock MLA sources that the GLM53 NoPE backend pins.
     "v1/attention/backends/mla/flashinfer_mla_sparse_sm120.py": (
         "a0023f72125cb0d5599b5bf940c86be1f0c9985bd62b0919f243a8fda76f4449"
     ),

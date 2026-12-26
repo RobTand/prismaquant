@@ -13,7 +13,7 @@ from prismaquant.production_weight_cache import ProductionWeightCache
 import os
 
 
-FMT = 'TESSERA_E4M3_K1_R1024'
+FMT = 'PQ_FP8_R1024'
 
 
 @lru_cache(maxsize=16)
@@ -220,7 +220,7 @@ def test_small_file_read_request_ignores_large_global_bound(tmp_path, monkeypatc
 def test_bounded_pwc_decode_is_sealed_and_mapping_outlives_buffer(
     tmp_path, monkeypatch, load_style
 ):
-    key, path = ('unit0', 'TESSERA_E4M3_K1_R1024'), tmp_path / 'unit0.pt'
+    key, path = ('unit0', 'PQ_FP8_R1024'), tmp_path / 'unit0.pt'
     expected_tensor = torch.arange(16, dtype=torch.bfloat16).reshape(4, 4)
     torch.save(expected_tensor, path)
     cache = ProductionWeightCache(weights={key: str(path)}, levers={})

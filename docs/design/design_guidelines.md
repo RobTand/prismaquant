@@ -106,9 +106,13 @@ they are not a substitute for per-Linear selection.
 
 ### vLLM and Kernel Reality
 
+Use stock vLLM for the default `compressed-tensors` export.
+PACT uses `pqx` by default. PQX requires `vllm-pqx` and `pqx-ext`.
+URTQ1 is a PQX codec. Verify each format on its target runtime.
+
 A format or transform is production-eligible only when it satisfies all of:
 
-- represented correctly in compressed-tensors export metadata;
+- represented correctly in the target container's export metadata;
 - accepted by vLLM on representative model shapes;
 - routed to a performant kernel rather than a slow fallback;
 - passes eager load/generation smoke;

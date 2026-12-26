@@ -230,13 +230,6 @@ MOVED = {
     "conftest": {
         "synthetic_graph_lane": "graph_lane_fixtures",
         "legacy_capture_mechanism": "legacy_capture_fixtures",
-        "_installed_contract": "lane_table_fixtures",
-        "set_cell_census": "lane_table_fixtures",
-        "down_convert_lane_table": "lane_table_fixtures",
-        "lane_cells_on_one_image": "lane_table_fixtures",
-        "project_lane_cells_onto_structures": "lane_table_fixtures",
-        "legacy_v4_contract": "lane_table_fixtures",
-        "legacy_v5_contract": "lane_table_fixtures",
     },
 }
 
@@ -252,6 +245,6 @@ def test_moved_names_have_one_home(old):
 def test_conftest_restores_the_activation_scale_variable_the_joint_lease_reads():
     import conftest
 
-    from prismaquant.tessera_joint_aura import ACTIVATION_SCALE_ENV
+    from prismaquant.joint_statistics_replay import ACTIVATION_SCALE_ENV
 
     assert conftest.ACTIVATION_SCALE_ENV == ACTIVATION_SCALE_ENV

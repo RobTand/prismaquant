@@ -25,7 +25,7 @@ memory. PrismaBuild selected eligible GB10 workers. The driver preserved each
 assigned CPU set, `[5, 6]`, and bounded native threads to one. The fixed image was
 `eugr/spark-vllm@sha256:0afec8d4f79f44685a1ddf758659d33aef3b0f3ec9068e5a7cd1108d30e5581c`,
 with PyTorch 2.13.0+cu130 and CUDA 13.0. The temporary dependency overlay used
-the unchanged Tessera API wheel and pytest wheels recorded in
+the unchanged producer API wheel and pytest wheels recorded in
 [the earlier FP8 qualification](2026-10-17_architecture_fp8_cuda.md).
 No active installation or runtime pin changed.
 

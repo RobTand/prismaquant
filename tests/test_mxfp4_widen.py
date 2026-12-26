@@ -255,10 +255,7 @@ def test_grouped_mxfp8_route_is_recorded_as_not_backed():
     """The capability must not be able to drift into a serving claim.
 
     Widening only applies to units that are MXFP4 in the source, and in
-    DSv4-Flash those are all routed-expert stacks. Gridbook's MXFP8 lane is
-    dense-only, so a grouped MXFP8 route is UNAUDITED on sm_121. If someone
-    audits one and flips this constant, they must also update the evidence
-    string — which is the point of pinning both.
+    DSv4-Flash those are all routed-expert stacks. There is no audit of grouped MXFP8 on sm_121.
     """
 
     from prismaquant.mxfp4_widen import (

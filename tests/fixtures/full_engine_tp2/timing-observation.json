@@ -1,0 +1,1734 @@
+{
+  "fixture_provenance": "synthetic_cpu_protocol_fixture",
+  "partition": {
+    "established": false,
+    "reason": "failed qualification: rank0.profiler_collection_health, rank1.profiler_collection_health",
+    "terms": null
+  },
+  "plan_sha256": "255766099fb738bd6624ffeea992252618a0d4077308ceea3631652a4e13afdd",
+  "qualification": {
+    "complete_world": {
+      "errors": [],
+      "passed": true,
+      "reason": null
+    },
+    "distinct_devices": {
+      "passed": true,
+      "reason": null
+    },
+    "distinct_hosts": {
+      "passed": true,
+      "reason": null
+    },
+    "identical_tokens": {
+      "passed": true,
+      "reason": null
+    },
+    "plan_binding": {
+      "passed": true,
+      "reason": null
+    },
+    "positive_warmup": {
+      "passed": true,
+      "reason": null
+    }
+  },
+  "ranks": [
+    {
+      "arms": [
+        {
+          "arm": "control",
+          "error": null,
+          "files": {
+            "capture": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-0-0-control/capture.json",
+              "sha256": "0c5f60d646f24a1ffd341cdde01be0a307a4c5ece57177c565fa05dd84d2e2a0"
+            },
+            "partition": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-0-0-control/partition.json",
+              "sha256": "d7cbfadff01c5f810e92ec5450a271ae842824b4a5efb4c00746fe4e3742f358"
+            },
+            "profile": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-0-0-control/profile.json",
+              "sha256": "9baa8e2117bbb43928bb12f2f227b8d3eff8f52c02bcfb8de4aed9db4b7e2ea2"
+            }
+          },
+          "gpu_operations": {
+            "by_step": {
+              "0": 3,
+              "1": 3
+            },
+            "outside_steps": 0,
+            "total": 6
+          },
+          "sample": 0
+        },
+        {
+          "arm": "partition",
+          "error": null,
+          "files": {
+            "capture": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-0-0-partition/capture.json",
+              "sha256": "3f37eeafeb071fe1bd2007ace7e291d79c179c753e4fb470d427ac1b7a40d599"
+            },
+            "partition": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-0-0-partition/partition.json",
+              "sha256": "f4d30bb6de70e49a762f93313a404bed7f237da830a03112e24e59f8abe46945"
+            },
+            "profile": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-0-0-partition/profile.json",
+              "sha256": "3832a1926c75fcb671447726bb16978c77476c3ae4d9c4b1c704f11626eaa95d"
+            }
+          },
+          "gpu_operations": {
+            "by_step": {
+              "0": 3,
+              "1": 3
+            },
+            "outside_steps": 0,
+            "total": 6
+          },
+          "sample": 0
+        },
+        {
+          "arm": "control",
+          "error": null,
+          "files": {
+            "capture": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-0-1-control/capture.json",
+              "sha256": "0c5f60d646f24a1ffd341cdde01be0a307a4c5ece57177c565fa05dd84d2e2a0"
+            },
+            "partition": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-0-1-control/partition.json",
+              "sha256": "d7cbfadff01c5f810e92ec5450a271ae842824b4a5efb4c00746fe4e3742f358"
+            },
+            "profile": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-0-1-control/profile.json",
+              "sha256": "9baa8e2117bbb43928bb12f2f227b8d3eff8f52c02bcfb8de4aed9db4b7e2ea2"
+            }
+          },
+          "gpu_operations": {
+            "by_step": {
+              "0": 3,
+              "1": 3
+            },
+            "outside_steps": 0,
+            "total": 6
+          },
+          "sample": 1
+        },
+        {
+          "arm": "partition",
+          "error": null,
+          "files": {
+            "capture": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-0-1-partition/capture.json",
+              "sha256": "3f37eeafeb071fe1bd2007ace7e291d79c179c753e4fb470d427ac1b7a40d599"
+            },
+            "partition": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-0-1-partition/partition.json",
+              "sha256": "f4d30bb6de70e49a762f93313a404bed7f237da830a03112e24e59f8abe46945"
+            },
+            "profile": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-0-1-partition/profile.json",
+              "sha256": "3832a1926c75fcb671447726bb16978c77476c3ae4d9c4b1c704f11626eaa95d"
+            }
+          },
+          "gpu_operations": {
+            "by_step": {
+              "0": 3,
+              "1": 3
+            },
+            "outside_steps": 0,
+            "total": 6
+          },
+          "sample": 1
+        },
+        {
+          "arm": "control",
+          "error": null,
+          "files": {
+            "capture": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-0-2-control/capture.json",
+              "sha256": "0c5f60d646f24a1ffd341cdde01be0a307a4c5ece57177c565fa05dd84d2e2a0"
+            },
+            "partition": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-0-2-control/partition.json",
+              "sha256": "d7cbfadff01c5f810e92ec5450a271ae842824b4a5efb4c00746fe4e3742f358"
+            },
+            "profile": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-0-2-control/profile.json",
+              "sha256": "9baa8e2117bbb43928bb12f2f227b8d3eff8f52c02bcfb8de4aed9db4b7e2ea2"
+            }
+          },
+          "gpu_operations": {
+            "by_step": {
+              "0": 3,
+              "1": 3
+            },
+            "outside_steps": 0,
+            "total": 6
+          },
+          "sample": 2
+        },
+        {
+          "arm": "partition",
+          "error": null,
+          "files": {
+            "capture": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-0-2-partition/capture.json",
+              "sha256": "3f37eeafeb071fe1bd2007ace7e291d79c179c753e4fb470d427ac1b7a40d599"
+            },
+            "partition": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-0-2-partition/partition.json",
+              "sha256": "f4d30bb6de70e49a762f93313a404bed7f237da830a03112e24e59f8abe46945"
+            },
+            "profile": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-0-2-partition/profile.json",
+              "sha256": "3832a1926c75fcb671447726bb16978c77476c3ae4d9c4b1c704f11626eaa95d"
+            }
+          },
+          "gpu_operations": {
+            "by_step": {
+              "0": 3,
+              "1": 3
+            },
+            "outside_steps": 0,
+            "total": 6
+          },
+          "sample": 2
+        }
+      ],
+      "device_id": 0,
+      "device_uuid": "GPU-rank-0",
+      "host": {
+        "interface": "eth0",
+        "ip": "192.168.1.107",
+        "source": "synthetic CPU fixture; no actual interface observed"
+      },
+      "host_vitals": {
+        "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/launch/rank-0/host-vitals.log",
+        "sha256": "1e6e2d7b3c6de51b6b5a69966b5781a7558db3c9beeda757caf4a79b01b00bea"
+      },
+      "observer_overhead": {
+        "decode": [
+          {
+            "control_whole_step_ms": 4.0,
+            "difference_ms": 1.5,
+            "partition_whole_step_ms": 5.5,
+            "sample": 0
+          },
+          {
+            "control_whole_step_ms": 4.0,
+            "difference_ms": 1.5,
+            "partition_whole_step_ms": 5.5,
+            "sample": 1
+          },
+          {
+            "control_whole_step_ms": 4.0,
+            "difference_ms": 1.5,
+            "partition_whole_step_ms": 5.5,
+            "sample": 2
+          }
+        ],
+        "prefill": [
+          {
+            "control_whole_step_ms": 4.0,
+            "difference_ms": 1.5,
+            "partition_whole_step_ms": 5.5,
+            "sample": 0
+          },
+          {
+            "control_whole_step_ms": 4.0,
+            "difference_ms": 1.5,
+            "partition_whole_step_ms": 5.5,
+            "sample": 1
+          },
+          {
+            "control_whole_step_ms": 4.0,
+            "difference_ms": 1.5,
+            "partition_whole_step_ms": 5.5,
+            "sample": 2
+          }
+        ]
+      },
+      "process_id": 4242,
+      "qualification": {
+        "device_exclusivity": {
+          "host": {
+            "cadence_s": 5.0,
+            "compute_app_counts": [
+              1
+            ],
+            "compute_apps": [
+              "4242"
+            ],
+            "passed": true,
+            "samples": 6,
+            "scope": "host nvidia-smi compute-process census at the launcher's cadence over the arms' spans widened by one cadence; a foreign process alive only between samples is not seen"
+          },
+          "passed": true,
+          "reason": null,
+          "worker": {
+            "passed": true,
+            "pids": [
+              4242
+            ],
+            "process_counts": [
+              1
+            ],
+            "scope": "NVML compute-process census in the worker at arm and at finish of every arm; the pid namespace is the driver's, so count and constancy are the witness"
+          }
+        },
+        "host_log_identity": {
+          "passed": true,
+          "reason": null,
+          "samples": 1
+        },
+        "observed_operation_agreement": {
+          "by_sample": {
+            "0": {
+              "control": {
+                "by_step": {
+                  "0": 3,
+                  "1": 3
+                },
+                "outside_steps": 0,
+                "total": 6
+              },
+              "partition": {
+                "by_step": {
+                  "0": 3,
+                  "1": 3
+                },
+                "outside_steps": 0,
+                "total": 6
+              }
+            },
+            "1": {
+              "control": {
+                "by_step": {
+                  "0": 3,
+                  "1": 3
+                },
+                "outside_steps": 0,
+                "total": 6
+              },
+              "partition": {
+                "by_step": {
+                  "0": 3,
+                  "1": 3
+                },
+                "outside_steps": 0,
+                "total": 6
+              }
+            },
+            "2": {
+              "control": {
+                "by_step": {
+                  "0": 3,
+                  "1": 3
+                },
+                "outside_steps": 0,
+                "total": 6
+              },
+              "partition": {
+                "by_step": {
+                  "0": 3,
+                  "1": 3
+                },
+                "outside_steps": 0,
+                "total": 6
+              }
+            }
+          },
+          "passed": true,
+          "reason": null
+        },
+        "observer_impact": {
+          "overhead": {
+            "decode": [
+              {
+                "control_whole_step_ms": 4.0,
+                "difference_ms": 1.5,
+                "partition_whole_step_ms": 5.5,
+                "sample": 0
+              },
+              {
+                "control_whole_step_ms": 4.0,
+                "difference_ms": 1.5,
+                "partition_whole_step_ms": 5.5,
+                "sample": 1
+              },
+              {
+                "control_whole_step_ms": 4.0,
+                "difference_ms": 1.5,
+                "partition_whole_step_ms": 5.5,
+                "sample": 2
+              }
+            ],
+            "prefill": [
+              {
+                "control_whole_step_ms": 4.0,
+                "difference_ms": 1.5,
+                "partition_whole_step_ms": 5.5,
+                "sample": 0
+              },
+              {
+                "control_whole_step_ms": 4.0,
+                "difference_ms": 1.5,
+                "partition_whole_step_ms": 5.5,
+                "sample": 1
+              },
+              {
+                "control_whole_step_ms": 4.0,
+                "difference_ms": 1.5,
+                "partition_whole_step_ms": 5.5,
+                "sample": 2
+              }
+            ]
+          },
+          "passed": true,
+          "policy": {
+            "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/policy.json",
+            "sha256": "9718b84360b7991f71c0fcb7a5e9372d020073798098025c39cd4f023729fad0"
+          },
+          "reason": null
+        },
+        "profiler_collection_health": {
+          "passed": false,
+          "reason": "no owned cumulative CUPTI loss witness covers Kineto reads, global and NCCL queues",
+          "witnesses": [
+            {
+              "available": true,
+              "streams": [
+                {
+                  "dropped_records": 0,
+                  "stream_id": 7
+                },
+                {
+                  "dropped_records": 0,
+                  "stream_id": 8
+                },
+                {
+                  "dropped_records": 0,
+                  "stream_id": 9
+                }
+              ]
+            },
+            {
+              "available": true,
+              "streams": [
+                {
+                  "dropped_records": 0,
+                  "stream_id": 7
+                },
+                {
+                  "dropped_records": 0,
+                  "stream_id": 8
+                },
+                {
+                  "dropped_records": 0,
+                  "stream_id": 9
+                }
+              ]
+            },
+            {
+              "available": true,
+              "streams": [
+                {
+                  "dropped_records": 0,
+                  "stream_id": 7
+                },
+                {
+                  "dropped_records": 0,
+                  "stream_id": 8
+                },
+                {
+                  "dropped_records": 0,
+                  "stream_id": 9
+                }
+              ]
+            },
+            {
+              "available": true,
+              "streams": [
+                {
+                  "dropped_records": 0,
+                  "stream_id": 7
+                },
+                {
+                  "dropped_records": 0,
+                  "stream_id": 8
+                },
+                {
+                  "dropped_records": 0,
+                  "stream_id": 9
+                }
+              ]
+            },
+            {
+              "available": true,
+              "streams": [
+                {
+                  "dropped_records": 0,
+                  "stream_id": 7
+                },
+                {
+                  "dropped_records": 0,
+                  "stream_id": 8
+                },
+                {
+                  "dropped_records": 0,
+                  "stream_id": 9
+                }
+              ]
+            },
+            {
+              "available": true,
+              "streams": [
+                {
+                  "dropped_records": 0,
+                  "stream_id": 7
+                },
+                {
+                  "dropped_records": 0,
+                  "stream_id": 8
+                },
+                {
+                  "dropped_records": 0,
+                  "stream_id": 9
+                }
+              ]
+            }
+          ]
+        },
+        "rank_identity": {
+          "passed": true,
+          "reason": null
+        },
+        "raw_evidence": {
+          "errors": [],
+          "passed": true,
+          "reason": null
+        },
+        "sample_terms": {
+          "passed": true,
+          "reason": null
+        },
+        "stream_coverage": {
+          "passed": true,
+          "reason": null
+        }
+      },
+      "rank": 0,
+      "raw_terms": {
+        "decode": {
+          "candidate_ms": {
+            "s:moe": [
+              3.0,
+              3.0,
+              3.0
+            ]
+          },
+          "fixed_gap_sum_ms": [
+            2.5,
+            2.5,
+            2.5
+          ],
+          "fixed_gaps_ms": [
+            [
+              1.0,
+              0.5,
+              1.0
+            ],
+            [
+              1.0,
+              0.5,
+              1.0
+            ],
+            [
+              1.0,
+              0.5,
+              1.0
+            ]
+          ],
+          "samples": [
+            0,
+            1,
+            2
+          ],
+          "segments": [
+            [
+              {
+                "elapsed_ms": 2.0,
+                "range_name": "apply.1",
+                "role": "apply",
+                "unit_id": "s:moe"
+              },
+              {
+                "elapsed_ms": 1.0,
+                "range_name": "reduce.1",
+                "reduction": {
+                  "collective_calls": [
+                    {
+                      "input_dtype": "torch.bfloat16",
+                      "input_shape": [
+                        512,
+                        2048
+                      ]
+                    }
+                  ],
+                  "collective_site": "vllm.model_executor.layers.fused_moe.runner.moe_runner.tensor_model_parallel_all_reduce",
+                  "effective_output_is_reduced": false,
+                  "input_dtype": "torch.bfloat16",
+                  "input_shape": [
+                    512,
+                    2048
+                  ],
+                  "is_sequence_parallel": false,
+                  "output_dtype": "torch.bfloat16",
+                  "output_is_reduced": false,
+                  "output_shape": [
+                    512,
+                    2048
+                  ],
+                  "skip_final_all_reduce": false,
+                  "tp_size": 2,
+                  "trunc_size": null
+                },
+                "role": "final_reduce",
+                "unit_id": "s:moe"
+              }
+            ],
+            [
+              {
+                "elapsed_ms": 2.0,
+                "range_name": "apply.1",
+                "role": "apply",
+                "unit_id": "s:moe"
+              },
+              {
+                "elapsed_ms": 1.0,
+                "range_name": "reduce.1",
+                "reduction": {
+                  "collective_calls": [
+                    {
+                      "input_dtype": "torch.bfloat16",
+                      "input_shape": [
+                        512,
+                        2048
+                      ]
+                    }
+                  ],
+                  "collective_site": "vllm.model_executor.layers.fused_moe.runner.moe_runner.tensor_model_parallel_all_reduce",
+                  "effective_output_is_reduced": false,
+                  "input_dtype": "torch.bfloat16",
+                  "input_shape": [
+                    512,
+                    2048
+                  ],
+                  "is_sequence_parallel": false,
+                  "output_dtype": "torch.bfloat16",
+                  "output_is_reduced": false,
+                  "output_shape": [
+                    512,
+                    2048
+                  ],
+                  "skip_final_all_reduce": false,
+                  "tp_size": 2,
+                  "trunc_size": null
+                },
+                "role": "final_reduce",
+                "unit_id": "s:moe"
+              }
+            ],
+            [
+              {
+                "elapsed_ms": 2.0,
+                "range_name": "apply.1",
+                "role": "apply",
+                "unit_id": "s:moe"
+              },
+              {
+                "elapsed_ms": 1.0,
+                "range_name": "reduce.1",
+                "reduction": {
+                  "collective_calls": [
+                    {
+                      "input_dtype": "torch.bfloat16",
+                      "input_shape": [
+                        512,
+                        2048
+                      ]
+                    }
+                  ],
+                  "collective_site": "vllm.model_executor.layers.fused_moe.runner.moe_runner.tensor_model_parallel_all_reduce",
+                  "effective_output_is_reduced": false,
+                  "input_dtype": "torch.bfloat16",
+                  "input_shape": [
+                    512,
+                    2048
+                  ],
+                  "is_sequence_parallel": false,
+                  "output_dtype": "torch.bfloat16",
+                  "output_is_reduced": false,
+                  "output_shape": [
+                    512,
+                    2048
+                  ],
+                  "skip_final_all_reduce": false,
+                  "tp_size": 2,
+                  "trunc_size": null
+                },
+                "role": "final_reduce",
+                "unit_id": "s:moe"
+              }
+            ]
+          ],
+          "unit_order": [
+            "s:moe"
+          ],
+          "whole_step_ms": [
+            5.5,
+            5.5,
+            5.5
+          ]
+        },
+        "prefill": {
+          "candidate_ms": {
+            "s:moe": [
+              3.0,
+              3.0,
+              3.0
+            ]
+          },
+          "fixed_gap_sum_ms": [
+            2.5,
+            2.5,
+            2.5
+          ],
+          "fixed_gaps_ms": [
+            [
+              1.0,
+              0.5,
+              1.0
+            ],
+            [
+              1.0,
+              0.5,
+              1.0
+            ],
+            [
+              1.0,
+              0.5,
+              1.0
+            ]
+          ],
+          "samples": [
+            0,
+            1,
+            2
+          ],
+          "segments": [
+            [
+              {
+                "elapsed_ms": 2.0,
+                "range_name": "apply.0",
+                "role": "apply",
+                "unit_id": "s:moe"
+              },
+              {
+                "elapsed_ms": 1.0,
+                "range_name": "reduce.0",
+                "reduction": {
+                  "collective_calls": [
+                    {
+                      "input_dtype": "torch.bfloat16",
+                      "input_shape": [
+                        512,
+                        2048
+                      ]
+                    }
+                  ],
+                  "collective_site": "vllm.model_executor.layers.fused_moe.runner.moe_runner.tensor_model_parallel_all_reduce",
+                  "effective_output_is_reduced": false,
+                  "input_dtype": "torch.bfloat16",
+                  "input_shape": [
+                    512,
+                    2048
+                  ],
+                  "is_sequence_parallel": false,
+                  "output_dtype": "torch.bfloat16",
+                  "output_is_reduced": false,
+                  "output_shape": [
+                    512,
+                    2048
+                  ],
+                  "skip_final_all_reduce": false,
+                  "tp_size": 2,
+                  "trunc_size": null
+                },
+                "role": "final_reduce",
+                "unit_id": "s:moe"
+              }
+            ],
+            [
+              {
+                "elapsed_ms": 2.0,
+                "range_name": "apply.0",
+                "role": "apply",
+                "unit_id": "s:moe"
+              },
+              {
+                "elapsed_ms": 1.0,
+                "range_name": "reduce.0",
+                "reduction": {
+                  "collective_calls": [
+                    {
+                      "input_dtype": "torch.bfloat16",
+                      "input_shape": [
+                        512,
+                        2048
+                      ]
+                    }
+                  ],
+                  "collective_site": "vllm.model_executor.layers.fused_moe.runner.moe_runner.tensor_model_parallel_all_reduce",
+                  "effective_output_is_reduced": false,
+                  "input_dtype": "torch.bfloat16",
+                  "input_shape": [
+                    512,
+                    2048
+                  ],
+                  "is_sequence_parallel": false,
+                  "output_dtype": "torch.bfloat16",
+                  "output_is_reduced": false,
+                  "output_shape": [
+                    512,
+                    2048
+                  ],
+                  "skip_final_all_reduce": false,
+                  "tp_size": 2,
+                  "trunc_size": null
+                },
+                "role": "final_reduce",
+                "unit_id": "s:moe"
+              }
+            ],
+            [
+              {
+                "elapsed_ms": 2.0,
+                "range_name": "apply.0",
+                "role": "apply",
+                "unit_id": "s:moe"
+              },
+              {
+                "elapsed_ms": 1.0,
+                "range_name": "reduce.0",
+                "reduction": {
+                  "collective_calls": [
+                    {
+                      "input_dtype": "torch.bfloat16",
+                      "input_shape": [
+                        512,
+                        2048
+                      ]
+                    }
+                  ],
+                  "collective_site": "vllm.model_executor.layers.fused_moe.runner.moe_runner.tensor_model_parallel_all_reduce",
+                  "effective_output_is_reduced": false,
+                  "input_dtype": "torch.bfloat16",
+                  "input_shape": [
+                    512,
+                    2048
+                  ],
+                  "is_sequence_parallel": false,
+                  "output_dtype": "torch.bfloat16",
+                  "output_is_reduced": false,
+                  "output_shape": [
+                    512,
+                    2048
+                  ],
+                  "skip_final_all_reduce": false,
+                  "tp_size": 2,
+                  "trunc_size": null
+                },
+                "role": "final_reduce",
+                "unit_id": "s:moe"
+              }
+            ]
+          ],
+          "unit_order": [
+            "s:moe"
+          ],
+          "whole_step_ms": [
+            5.5,
+            5.5,
+            5.5
+          ]
+        }
+      }
+    },
+    {
+      "arms": [
+        {
+          "arm": "control",
+          "error": null,
+          "files": {
+            "capture": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-1-0-control/capture.json",
+              "sha256": "33d0a6c4cad64a949f44a4363558f3323499d0e42da421c825e63c4729fe7362"
+            },
+            "partition": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-1-0-control/partition.json",
+              "sha256": "d7cbfadff01c5f810e92ec5450a271ae842824b4a5efb4c00746fe4e3742f358"
+            },
+            "profile": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-1-0-control/profile.json",
+              "sha256": "eb16641d776d6ff1a8867236775530c7ae8bc81bc7d3391b22a39319914a97f4"
+            }
+          },
+          "gpu_operations": {
+            "by_step": {
+              "0": 3,
+              "1": 3
+            },
+            "outside_steps": 0,
+            "total": 6
+          },
+          "sample": 0
+        },
+        {
+          "arm": "partition",
+          "error": null,
+          "files": {
+            "capture": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-1-0-partition/capture.json",
+              "sha256": "4546af1fa45807b94333fe384b3680733e01f2a47e8fec64202a724f3acaee96"
+            },
+            "partition": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-1-0-partition/partition.json",
+              "sha256": "3f0b2c729f6ebd0daac1fe55473f1acc435afc4d87431063b99fafffccc6eb75"
+            },
+            "profile": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-1-0-partition/profile.json",
+              "sha256": "d2f78e80fa2e0559e523b85bd0c4574f7e6b24b08ab1b8aad227fef963d29401"
+            }
+          },
+          "gpu_operations": {
+            "by_step": {
+              "0": 3,
+              "1": 3
+            },
+            "outside_steps": 0,
+            "total": 6
+          },
+          "sample": 0
+        },
+        {
+          "arm": "control",
+          "error": null,
+          "files": {
+            "capture": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-1-1-control/capture.json",
+              "sha256": "33d0a6c4cad64a949f44a4363558f3323499d0e42da421c825e63c4729fe7362"
+            },
+            "partition": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-1-1-control/partition.json",
+              "sha256": "d7cbfadff01c5f810e92ec5450a271ae842824b4a5efb4c00746fe4e3742f358"
+            },
+            "profile": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-1-1-control/profile.json",
+              "sha256": "eb16641d776d6ff1a8867236775530c7ae8bc81bc7d3391b22a39319914a97f4"
+            }
+          },
+          "gpu_operations": {
+            "by_step": {
+              "0": 3,
+              "1": 3
+            },
+            "outside_steps": 0,
+            "total": 6
+          },
+          "sample": 1
+        },
+        {
+          "arm": "partition",
+          "error": null,
+          "files": {
+            "capture": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-1-1-partition/capture.json",
+              "sha256": "4546af1fa45807b94333fe384b3680733e01f2a47e8fec64202a724f3acaee96"
+            },
+            "partition": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-1-1-partition/partition.json",
+              "sha256": "3f0b2c729f6ebd0daac1fe55473f1acc435afc4d87431063b99fafffccc6eb75"
+            },
+            "profile": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-1-1-partition/profile.json",
+              "sha256": "d2f78e80fa2e0559e523b85bd0c4574f7e6b24b08ab1b8aad227fef963d29401"
+            }
+          },
+          "gpu_operations": {
+            "by_step": {
+              "0": 3,
+              "1": 3
+            },
+            "outside_steps": 0,
+            "total": 6
+          },
+          "sample": 1
+        },
+        {
+          "arm": "control",
+          "error": null,
+          "files": {
+            "capture": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-1-2-control/capture.json",
+              "sha256": "33d0a6c4cad64a949f44a4363558f3323499d0e42da421c825e63c4729fe7362"
+            },
+            "partition": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-1-2-control/partition.json",
+              "sha256": "d7cbfadff01c5f810e92ec5450a271ae842824b4a5efb4c00746fe4e3742f358"
+            },
+            "profile": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-1-2-control/profile.json",
+              "sha256": "eb16641d776d6ff1a8867236775530c7ae8bc81bc7d3391b22a39319914a97f4"
+            }
+          },
+          "gpu_operations": {
+            "by_step": {
+              "0": 3,
+              "1": 3
+            },
+            "outside_steps": 0,
+            "total": 6
+          },
+          "sample": 2
+        },
+        {
+          "arm": "partition",
+          "error": null,
+          "files": {
+            "capture": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-1-2-partition/capture.json",
+              "sha256": "4546af1fa45807b94333fe384b3680733e01f2a47e8fec64202a724f3acaee96"
+            },
+            "partition": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-1-2-partition/partition.json",
+              "sha256": "3f0b2c729f6ebd0daac1fe55473f1acc435afc4d87431063b99fafffccc6eb75"
+            },
+            "profile": {
+              "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/rank-1-2-partition/profile.json",
+              "sha256": "d2f78e80fa2e0559e523b85bd0c4574f7e6b24b08ab1b8aad227fef963d29401"
+            }
+          },
+          "gpu_operations": {
+            "by_step": {
+              "0": 3,
+              "1": 3
+            },
+            "outside_steps": 0,
+            "total": 6
+          },
+          "sample": 2
+        }
+      ],
+      "device_id": 0,
+      "device_uuid": "GPU-rank-1",
+      "host": {
+        "interface": "eth0",
+        "ip": "192.168.1.108",
+        "source": "synthetic CPU fixture; no actual interface observed"
+      },
+      "host_vitals": {
+        "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/launch/rank-1/host-vitals.log",
+        "sha256": "c21bbabbd9c503c1290b52b8ca62893272b688b5a15f4cc1b8a0eba85ca46d7f"
+      },
+      "observer_overhead": {
+        "decode": [
+          {
+            "control_whole_step_ms": 4.0,
+            "difference_ms": 1.5,
+            "partition_whole_step_ms": 5.5,
+            "sample": 0
+          },
+          {
+            "control_whole_step_ms": 4.0,
+            "difference_ms": 1.5,
+            "partition_whole_step_ms": 5.5,
+            "sample": 1
+          },
+          {
+            "control_whole_step_ms": 4.0,
+            "difference_ms": 1.5,
+            "partition_whole_step_ms": 5.5,
+            "sample": 2
+          }
+        ],
+        "prefill": [
+          {
+            "control_whole_step_ms": 4.0,
+            "difference_ms": 1.5,
+            "partition_whole_step_ms": 5.5,
+            "sample": 0
+          },
+          {
+            "control_whole_step_ms": 4.0,
+            "difference_ms": 1.5,
+            "partition_whole_step_ms": 5.5,
+            "sample": 1
+          },
+          {
+            "control_whole_step_ms": 4.0,
+            "difference_ms": 1.5,
+            "partition_whole_step_ms": 5.5,
+            "sample": 2
+          }
+        ]
+      },
+      "process_id": 4243,
+      "qualification": {
+        "device_exclusivity": {
+          "host": {
+            "cadence_s": 5.0,
+            "compute_app_counts": [
+              1
+            ],
+            "compute_apps": [
+              "4243"
+            ],
+            "passed": true,
+            "samples": 6,
+            "scope": "host nvidia-smi compute-process census at the launcher's cadence over the arms' spans widened by one cadence; a foreign process alive only between samples is not seen"
+          },
+          "passed": true,
+          "reason": null,
+          "worker": {
+            "passed": true,
+            "pids": [
+              4243
+            ],
+            "process_counts": [
+              1
+            ],
+            "scope": "NVML compute-process census in the worker at arm and at finish of every arm; the pid namespace is the driver's, so count and constancy are the witness"
+          }
+        },
+        "host_log_identity": {
+          "passed": true,
+          "reason": null,
+          "samples": 1
+        },
+        "observed_operation_agreement": {
+          "by_sample": {
+            "0": {
+              "control": {
+                "by_step": {
+                  "0": 3,
+                  "1": 3
+                },
+                "outside_steps": 0,
+                "total": 6
+              },
+              "partition": {
+                "by_step": {
+                  "0": 3,
+                  "1": 3
+                },
+                "outside_steps": 0,
+                "total": 6
+              }
+            },
+            "1": {
+              "control": {
+                "by_step": {
+                  "0": 3,
+                  "1": 3
+                },
+                "outside_steps": 0,
+                "total": 6
+              },
+              "partition": {
+                "by_step": {
+                  "0": 3,
+                  "1": 3
+                },
+                "outside_steps": 0,
+                "total": 6
+              }
+            },
+            "2": {
+              "control": {
+                "by_step": {
+                  "0": 3,
+                  "1": 3
+                },
+                "outside_steps": 0,
+                "total": 6
+              },
+              "partition": {
+                "by_step": {
+                  "0": 3,
+                  "1": 3
+                },
+                "outside_steps": 0,
+                "total": 6
+              }
+            }
+          },
+          "passed": true,
+          "reason": null
+        },
+        "observer_impact": {
+          "overhead": {
+            "decode": [
+              {
+                "control_whole_step_ms": 4.0,
+                "difference_ms": 1.5,
+                "partition_whole_step_ms": 5.5,
+                "sample": 0
+              },
+              {
+                "control_whole_step_ms": 4.0,
+                "difference_ms": 1.5,
+                "partition_whole_step_ms": 5.5,
+                "sample": 1
+              },
+              {
+                "control_whole_step_ms": 4.0,
+                "difference_ms": 1.5,
+                "partition_whole_step_ms": 5.5,
+                "sample": 2
+              }
+            ],
+            "prefill": [
+              {
+                "control_whole_step_ms": 4.0,
+                "difference_ms": 1.5,
+                "partition_whole_step_ms": 5.5,
+                "sample": 0
+              },
+              {
+                "control_whole_step_ms": 4.0,
+                "difference_ms": 1.5,
+                "partition_whole_step_ms": 5.5,
+                "sample": 1
+              },
+              {
+                "control_whole_step_ms": 4.0,
+                "difference_ms": 1.5,
+                "partition_whole_step_ms": 5.5,
+                "sample": 2
+              }
+            ]
+          },
+          "passed": true,
+          "policy": {
+            "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/policy.json",
+            "sha256": "9718b84360b7991f71c0fcb7a5e9372d020073798098025c39cd4f023729fad0"
+          },
+          "reason": null
+        },
+        "profiler_collection_health": {
+          "passed": false,
+          "reason": "no owned cumulative CUPTI loss witness covers Kineto reads, global and NCCL queues",
+          "witnesses": [
+            {
+              "available": true,
+              "streams": [
+                {
+                  "dropped_records": 0,
+                  "stream_id": 7
+                },
+                {
+                  "dropped_records": 0,
+                  "stream_id": 8
+                },
+                {
+                  "dropped_records": 0,
+                  "stream_id": 9
+                }
+              ]
+            },
+            {
+              "available": true,
+              "streams": [
+                {
+                  "dropped_records": 0,
+                  "stream_id": 7
+                },
+                {
+                  "dropped_records": 0,
+                  "stream_id": 8
+                },
+                {
+                  "dropped_records": 0,
+                  "stream_id": 9
+                }
+              ]
+            },
+            {
+              "available": true,
+              "streams": [
+                {
+                  "dropped_records": 0,
+                  "stream_id": 7
+                },
+                {
+                  "dropped_records": 0,
+                  "stream_id": 8
+                },
+                {
+                  "dropped_records": 0,
+                  "stream_id": 9
+                }
+              ]
+            },
+            {
+              "available": true,
+              "streams": [
+                {
+                  "dropped_records": 0,
+                  "stream_id": 7
+                },
+                {
+                  "dropped_records": 0,
+                  "stream_id": 8
+                },
+                {
+                  "dropped_records": 0,
+                  "stream_id": 9
+                }
+              ]
+            },
+            {
+              "available": true,
+              "streams": [
+                {
+                  "dropped_records": 0,
+                  "stream_id": 7
+                },
+                {
+                  "dropped_records": 0,
+                  "stream_id": 8
+                },
+                {
+                  "dropped_records": 0,
+                  "stream_id": 9
+                }
+              ]
+            },
+            {
+              "available": true,
+              "streams": [
+                {
+                  "dropped_records": 0,
+                  "stream_id": 7
+                },
+                {
+                  "dropped_records": 0,
+                  "stream_id": 8
+                },
+                {
+                  "dropped_records": 0,
+                  "stream_id": 9
+                }
+              ]
+            }
+          ]
+        },
+        "rank_identity": {
+          "passed": true,
+          "reason": null
+        },
+        "raw_evidence": {
+          "errors": [],
+          "passed": true,
+          "reason": null
+        },
+        "sample_terms": {
+          "passed": true,
+          "reason": null
+        },
+        "stream_coverage": {
+          "passed": true,
+          "reason": null
+        }
+      },
+      "rank": 1,
+      "raw_terms": {
+        "decode": {
+          "candidate_ms": {
+            "s:moe": [
+              3.0,
+              3.0,
+              3.0
+            ]
+          },
+          "fixed_gap_sum_ms": [
+            2.5,
+            2.5,
+            2.5
+          ],
+          "fixed_gaps_ms": [
+            [
+              1.0,
+              0.5,
+              1.0
+            ],
+            [
+              1.0,
+              0.5,
+              1.0
+            ],
+            [
+              1.0,
+              0.5,
+              1.0
+            ]
+          ],
+          "samples": [
+            0,
+            1,
+            2
+          ],
+          "segments": [
+            [
+              {
+                "elapsed_ms": 2.0,
+                "range_name": "apply.1",
+                "role": "apply",
+                "unit_id": "s:moe"
+              },
+              {
+                "elapsed_ms": 1.0,
+                "range_name": "reduce.1",
+                "reduction": {
+                  "collective_calls": [
+                    {
+                      "input_dtype": "torch.bfloat16",
+                      "input_shape": [
+                        512,
+                        2048
+                      ]
+                    }
+                  ],
+                  "collective_site": "vllm.model_executor.layers.fused_moe.runner.moe_runner.tensor_model_parallel_all_reduce",
+                  "effective_output_is_reduced": false,
+                  "input_dtype": "torch.bfloat16",
+                  "input_shape": [
+                    512,
+                    2048
+                  ],
+                  "is_sequence_parallel": false,
+                  "output_dtype": "torch.bfloat16",
+                  "output_is_reduced": false,
+                  "output_shape": [
+                    512,
+                    2048
+                  ],
+                  "skip_final_all_reduce": false,
+                  "tp_size": 2,
+                  "trunc_size": null
+                },
+                "role": "final_reduce",
+                "unit_id": "s:moe"
+              }
+            ],
+            [
+              {
+                "elapsed_ms": 2.0,
+                "range_name": "apply.1",
+                "role": "apply",
+                "unit_id": "s:moe"
+              },
+              {
+                "elapsed_ms": 1.0,
+                "range_name": "reduce.1",
+                "reduction": {
+                  "collective_calls": [
+                    {
+                      "input_dtype": "torch.bfloat16",
+                      "input_shape": [
+                        512,
+                        2048
+                      ]
+                    }
+                  ],
+                  "collective_site": "vllm.model_executor.layers.fused_moe.runner.moe_runner.tensor_model_parallel_all_reduce",
+                  "effective_output_is_reduced": false,
+                  "input_dtype": "torch.bfloat16",
+                  "input_shape": [
+                    512,
+                    2048
+                  ],
+                  "is_sequence_parallel": false,
+                  "output_dtype": "torch.bfloat16",
+                  "output_is_reduced": false,
+                  "output_shape": [
+                    512,
+                    2048
+                  ],
+                  "skip_final_all_reduce": false,
+                  "tp_size": 2,
+                  "trunc_size": null
+                },
+                "role": "final_reduce",
+                "unit_id": "s:moe"
+              }
+            ],
+            [
+              {
+                "elapsed_ms": 2.0,
+                "range_name": "apply.1",
+                "role": "apply",
+                "unit_id": "s:moe"
+              },
+              {
+                "elapsed_ms": 1.0,
+                "range_name": "reduce.1",
+                "reduction": {
+                  "collective_calls": [
+                    {
+                      "input_dtype": "torch.bfloat16",
+                      "input_shape": [
+                        512,
+                        2048
+                      ]
+                    }
+                  ],
+                  "collective_site": "vllm.model_executor.layers.fused_moe.runner.moe_runner.tensor_model_parallel_all_reduce",
+                  "effective_output_is_reduced": false,
+                  "input_dtype": "torch.bfloat16",
+                  "input_shape": [
+                    512,
+                    2048
+                  ],
+                  "is_sequence_parallel": false,
+                  "output_dtype": "torch.bfloat16",
+                  "output_is_reduced": false,
+                  "output_shape": [
+                    512,
+                    2048
+                  ],
+                  "skip_final_all_reduce": false,
+                  "tp_size": 2,
+                  "trunc_size": null
+                },
+                "role": "final_reduce",
+                "unit_id": "s:moe"
+              }
+            ]
+          ],
+          "unit_order": [
+            "s:moe"
+          ],
+          "whole_step_ms": [
+            5.5,
+            5.5,
+            5.5
+          ]
+        },
+        "prefill": {
+          "candidate_ms": {
+            "s:moe": [
+              3.0,
+              3.0,
+              3.0
+            ]
+          },
+          "fixed_gap_sum_ms": [
+            2.5,
+            2.5,
+            2.5
+          ],
+          "fixed_gaps_ms": [
+            [
+              1.0,
+              0.5,
+              1.0
+            ],
+            [
+              1.0,
+              0.5,
+              1.0
+            ],
+            [
+              1.0,
+              0.5,
+              1.0
+            ]
+          ],
+          "samples": [
+            0,
+            1,
+            2
+          ],
+          "segments": [
+            [
+              {
+                "elapsed_ms": 2.0,
+                "range_name": "apply.0",
+                "role": "apply",
+                "unit_id": "s:moe"
+              },
+              {
+                "elapsed_ms": 1.0,
+                "range_name": "reduce.0",
+                "reduction": {
+                  "collective_calls": [
+                    {
+                      "input_dtype": "torch.bfloat16",
+                      "input_shape": [
+                        512,
+                        2048
+                      ]
+                    }
+                  ],
+                  "collective_site": "vllm.model_executor.layers.fused_moe.runner.moe_runner.tensor_model_parallel_all_reduce",
+                  "effective_output_is_reduced": false,
+                  "input_dtype": "torch.bfloat16",
+                  "input_shape": [
+                    512,
+                    2048
+                  ],
+                  "is_sequence_parallel": false,
+                  "output_dtype": "torch.bfloat16",
+                  "output_is_reduced": false,
+                  "output_shape": [
+                    512,
+                    2048
+                  ],
+                  "skip_final_all_reduce": false,
+                  "tp_size": 2,
+                  "trunc_size": null
+                },
+                "role": "final_reduce",
+                "unit_id": "s:moe"
+              }
+            ],
+            [
+              {
+                "elapsed_ms": 2.0,
+                "range_name": "apply.0",
+                "role": "apply",
+                "unit_id": "s:moe"
+              },
+              {
+                "elapsed_ms": 1.0,
+                "range_name": "reduce.0",
+                "reduction": {
+                  "collective_calls": [
+                    {
+                      "input_dtype": "torch.bfloat16",
+                      "input_shape": [
+                        512,
+                        2048
+                      ]
+                    }
+                  ],
+                  "collective_site": "vllm.model_executor.layers.fused_moe.runner.moe_runner.tensor_model_parallel_all_reduce",
+                  "effective_output_is_reduced": false,
+                  "input_dtype": "torch.bfloat16",
+                  "input_shape": [
+                    512,
+                    2048
+                  ],
+                  "is_sequence_parallel": false,
+                  "output_dtype": "torch.bfloat16",
+                  "output_is_reduced": false,
+                  "output_shape": [
+                    512,
+                    2048
+                  ],
+                  "skip_final_all_reduce": false,
+                  "tp_size": 2,
+                  "trunc_size": null
+                },
+                "role": "final_reduce",
+                "unit_id": "s:moe"
+              }
+            ],
+            [
+              {
+                "elapsed_ms": 2.0,
+                "range_name": "apply.0",
+                "role": "apply",
+                "unit_id": "s:moe"
+              },
+              {
+                "elapsed_ms": 1.0,
+                "range_name": "reduce.0",
+                "reduction": {
+                  "collective_calls": [
+                    {
+                      "input_dtype": "torch.bfloat16",
+                      "input_shape": [
+                        512,
+                        2048
+                      ]
+                    }
+                  ],
+                  "collective_site": "vllm.model_executor.layers.fused_moe.runner.moe_runner.tensor_model_parallel_all_reduce",
+                  "effective_output_is_reduced": false,
+                  "input_dtype": "torch.bfloat16",
+                  "input_shape": [
+                    512,
+                    2048
+                  ],
+                  "is_sequence_parallel": false,
+                  "output_dtype": "torch.bfloat16",
+                  "output_is_reduced": false,
+                  "output_shape": [
+                    512,
+                    2048
+                  ],
+                  "skip_final_all_reduce": false,
+                  "tp_size": 2,
+                  "trunc_size": null
+                },
+                "role": "final_reduce",
+                "unit_id": "s:moe"
+              }
+            ]
+          ],
+          "unit_order": [
+            "s:moe"
+          ],
+          "whole_step_ms": [
+            5.5,
+            5.5,
+            5.5
+          ]
+        }
+      }
+    }
+  ],
+  "raw_inputs": {
+    "observer_impact_policy": {
+      "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/policy.json",
+      "sha256": "9718b84360b7991f71c0fcb7a5e9372d020073798098025c39cd4f023729fad0"
+    },
+    "plan": {
+      "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/observer-plan.json",
+      "sha256": "255766099fb738bd6624ffeea992252618a0d4077308ceea3631652a4e13afdd"
+    },
+    "run": {
+      "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/timing/capture/run.json",
+      "sha256": "93573d68ebfddbeac2560004b72bc0a968ab2e420e83f4d5249c8b5860f9527e"
+    }
+  },
+  "run_identity": {
+    "assignment_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "canonical_units_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "configuration_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "model_sha256": "63cab53eca9678805ddcb129dfab8b0251de34d56bbd8aebb3d4f2cd5077dea0",
+    "runtime_manifest_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "workload_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  },
+  "schema": "pqx.full_engine_timing_observation.v2",
+  "scope": "TP2 eager/resident/batch-one observations; no fixed timing admission from producer labels",
+  "timing_samples": 3,
+  "world_size": 2
+}

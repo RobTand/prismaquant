@@ -15,7 +15,7 @@ Submit the check as an admitted Flux job (`prismaquant/flux_jobs.py`
 ```bash
 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
   "$PYTHON" -m prismaquant.lane_shipcard preflight \
-  --lane tessera --artifact "$ARTIFACT"
+  --lane compressed_tensors --artifact "$ARTIFACT"
 ```
 
 The JSON report contains:

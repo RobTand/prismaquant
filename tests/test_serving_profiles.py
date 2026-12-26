@@ -5,7 +5,6 @@ import dataclasses
 import pytest
 
 import prismaquant.format_registry as fr
-from prismaquant import serving_profile_data
 import prismaquant.serving_profiles as serving_profiles_module
 from prismaquant.serving_profiles import (
     ExportLaneSpec,
@@ -59,19 +58,9 @@ def test_serving_profile_names_are_config_discovered():
     assert VLLM_PROFILE in serving_profile_names()
 
 
-def test_serving_runtime_version_backs_nothing(monkeypatch):
-    """No pinned producer runtime -> the empty version -> the empty backed set.
-
-    It read the Gridbook producer pin until 2026-09-02 and answered "" for an
-    unreleased pin; the lane and its pin are in
-    archive/gridbook_lane_2026-09-02/, so "" is now the only answer, and this
-    test pins that it stays the FAIL-CLOSED one: "" matches no lane spec's
-    ``fused_mid_m_rungs_by_runtime_version`` key, so no rung is claimed backed.
-    """
-    monkeypatch.setattr(serving_profile_data, "_RUNTIME_VERSION", None)
-
-    assert serving_profiles_module.serving_runtime_version() == ""
-
+def test_serving_runtime_version_backs_nothing():
+    version = serving_profiles_module.serving_runtime_version()
+    assert version == ""
     spec = serving_profiles_module.ServingLaneSpec(
         id="probe",
         formats=("NVFP4",),
@@ -79,10 +68,8 @@ def test_serving_runtime_version_backs_nothing(monkeypatch):
         fallback_route="expand_gemm",
         fused_mid_m_rungs_by_runtime_version=(("9.9.9", (28,)),),
     )
-    rungs, source = spec.backed_rungs(
-        serving_profiles_module.serving_runtime_version())
-    assert rungs == ()
-    assert source == "pinned_runtime_version_not_declared"
+    assert spec.backed_rungs("9.9.9") == ((28,), "serving_profile_spec:9.9.9")
+    assert spec.backed_rungs(version) == ((), "pinned_runtime_version_not_declared")
 
 
 def test_vllm_profile_extends_runtime_shape_rules():
@@ -544,20 +531,7 @@ def test_compressed_tensors_lane_declaration_matches_exporter_behaviour():
             # nvfp4_cb-container passthroughs whose byte layouts the CT
             # exporter has no emit path for.
             #
-            # 2026-09-02: the nvfp4_cb container was retired with the Gridbook
-            # lane (archive/gridbook_lane_2026-09-02/), so those two now have
-            # NO emitting container. This is recorded rather than papered
-            # over, and the two halves are different facts:
-            #   FP8_BLOCK_UE8M0_SOURCE also lost its serve route (it was the
-            #     Gridbook plugin's), so its contract row is now
-            #     route_status=blocked and the exporter refuses a selection
-            #     carrying it without an explicit override.
-            #   MXFP4_SOURCE keeps a real serve route -- stock vLLM Marlin
-            #     MoE, measured on sm121, nothing to do with Gridbook -- and
-            #     has only lost its writer. It stays honestly priced, and it
-            #     fails CLOSED at export (the ValueError asserted below),
-            #     which is the serving-gap signal principle 1 asks for rather
-            #     than a silent fallback.
+            # The block FP8 route lost its runtime. MXFP4_SOURCE still runs on stock vLLM Marlin MoE.
             # The invariant this test still holds everywhere is the codec one:
             # a passthrough is NEVER quantized by the weight codec.
             if fmt not in emittable:
@@ -689,28 +663,9 @@ def _string_leaves(node, prefix: str = ""):
 
 
 # ---------------------------------------------------------------------------
-# No live serving profile may name a retired runtime (D34, Tessera #21)
+# Only the declared runtime families can appear in a serving profile.
 # ---------------------------------------------------------------------------
-def test_no_live_serving_profile_spec_names_the_retired_gridbook_runtime():
-    """A profile's `runtime` is a claim about who executes the bytes.
-
-    `tessera_research_sm121.json` declared `"runtime": "gridbook_plugin"` and
-    derived its `world_size: 1` from `gridbook_runtime_contract.0.9.1.json`'s
-    tensor_parallel table.  Both authorities left the tree on 2026-09-02
-    (`archive/gridbook_lane_2026-09-02/`) when Gridbook withdrew its Tessera
-    lane; the table that answers now is Tessera's OWN packaged
-    `runtime_contract.json`, whose tensor_parallel table pinned
-    TESSERA_E2M1_K2 and TESSERA_E4M3_K1 at `max_world_size` 1 (2 since
-    contract v29, on a served TP2 receipt).  Same conclusion at the time,
-    checkable derivation -- principle 14 is about the value a reader can
-    verify, not only about the verdict being right.
-
-    Historical PROSE naming Gridbook is fine and deliberate everywhere in this
-    tree (`trellis_research_sm121.json` keeps a dated "it named
-    `gridbook_plugin` until 2026-09-02" note).  What this refuses is the two
-    shapes a reader cannot check: the `runtime` VALUE, and a citation of a
-    contract file that is no longer on disk.
-    """
+def test_serving_profiles_exclude_retired_runtimes():
     import json
     from pathlib import Path
 
@@ -723,41 +678,14 @@ def test_no_live_serving_profile_spec_names_the_retired_gridbook_runtime():
     for path in specs:
         text = path.read_text()
         payload = json.loads(text)
-        runtime = str(payload.get("runtime", ""))
-        assert "gridbook" not in runtime.lower(), (
-            f"{path.name} declares runtime={runtime!r}; the Gridbook lane was "
-            f"retired 2026-09-02 (archive/gridbook_lane_2026-09-02/)")
-        # Every remaining mention must be DATED. An undated one reads as a
-        # live derivation off a runtime that no longer answers; a dated one is
-        # the history the house style keeps. This is the machine-checkable
-        # half of "record the scope or do not record the claim".
+        assert payload["runtime"] in {"vllm", "generic_gpu_kernel", "llama_cpp_or_vllm_gguf"}, path.name
         for key, value in _string_leaves(payload):
-            if "gridbook" not in value.lower():
-                continue
-            assert "2026-09-02" in value, (
-                f"{path.name}:{key} names Gridbook with no retirement date; "
-                f"date it or re-derive it from a live contract")
-
-    tessera = json.loads((root / "tessera_research_sm121.json").read_text())
-    assert tessera["runtime"] == "vllm+tessera_plugin"
-    # ...and it is the same string the lane spec uses, so the two ends of the
-    # Tessera lane name one runtime rather than two.
-    lane = json.loads(
-        (Path(serving_profiles_module.__file__).parent
-         / "lane_specs" / "tessera.json").read_text())
-    assert lane["runtime"] == tessera["runtime"]
+            assert not any(token in value.lower() for token in ("nvfp4_cb", "fp8_cb", "codebook")), (
+                path.name, key, value)
 
 
 def test_the_serve_dispatch_table_help_does_not_name_a_path_that_is_gone():
-    """`--serve-dispatch-table`'s help offered a file the tree does not ship.
-
-    It named `prismaquant/serve_dispatch_tables/gridbook_gb10_2026-08-01.
-    example.json`, which went to the archive with the Gridbook lane on
-    2026-09-02 -- `serve_dispatch_table.example_table_path()` was updated to
-    return None and the help string was not.  A CLI that points at a missing
-    file is worse than one that says there is none, because the reader spends
-    the search before learning the answer.
-    """
+    """The operator must supply a measured table. The package has no example."""
     from pathlib import Path
 
     from prismaquant.serve_dispatch_table import example_table_path
@@ -769,10 +697,11 @@ def test_the_serve_dispatch_table_help_does_not_name_a_path_that_is_gone():
     source = allocator.read_text()
     marker = '"--serve-dispatch-table"'
     start = source.index(marker)
-    end = source.index('ap.add_argument("--serve-workload-mix"', start)
+    end = source.index("ap.add_argument(", start)
     help_block = source[start:end]
+    assert "prismaquant.serve_dispatch_table.v1" in help_block
     assert "serve_dispatch_tables/" not in help_block
-    assert "archive/gridbook_lane_2026-09-02/" in help_block
+    assert "Supply a table measured on your hardware." in help_block
 
 
 # --- Moved from tests/test_runtime_shape_backend_verdict.py (#6031). ---

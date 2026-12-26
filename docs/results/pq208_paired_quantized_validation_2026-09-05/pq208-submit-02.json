@@ -11,7 +11,7 @@
     "--transport",
     "pool",
     "--cwd",
-    "/home/rob/tessera-runs/measurement-208-183-2026-09-05/pq208",
+    "measurement-208-183-2026-09-05/pq208",
     "--measurement",
     "--gpu",
     "--exclusive",
@@ -41,18 +41,19 @@
     "--manifest",
     "experiments/pq87_validation_manifest.json",
     "--out",
-    "/home/rob/tessera-runs/measurement-208-183-2026-09-05/pq208-run-02"
+    "measurement-208-183-2026-09-05/pq208-run-02"
   ],
   "started": 1788657712.5410979,
   "reason": "Attempt01 failed before server startup: NFS parent measurement-208-183-2026-09-05 is mode0700 and Docker daemon could not traverse it. Use scoped local ext4 output; archive after cleanup. No permissions changed.",
   "returncode": 1,
   "stdout": "",
-  "stderr": "pbrun: portable execution refuses a submitter repository path (a submitter checkout path):\n  - argv: /home/rob/tessera-runs/measurement-208-183-2026-09-05/pq208-run-02\nUse paths relative to --cwd, move external data outside the checkout, or ingest external data as a declared CAS input.\n",
+  "stderr": "pbrun: portable execution refuses a submitter repository path (a submitter checkout path):\n  - argv: measurement-208-183-2026-09-05/pq208-run-02\nUse paths relative to --cwd, move external data outside the checkout, or ingest external data as a declared CAS input.\n",
   "finished": 1788657712.6652458,
   "restored_symlinks": {
     "calibration/diverse-v1.jsonl": "/home/rob/dq-runs/calibration/diverse-v1.jsonl",
     "calibration/xdom-fit-v1.jsonl": "/home/rob/dq-runs/calibration/xdom-fit-v1.jsonl",
     "calibration/xdom-gate-v1.jsonl": "/home/rob/dq-runs/calibration/xdom-gate-v1.jsonl"
   },
-  "git_status_after": ""
+  "git_status_after": "",
+  "extract": {"source_commit": "71aa1559124fafe11ba94c6034b97f45341c0f44", "source_sha256": "166f64bffb21f12ce2fe4c6edb217a2782b1eadb5ac7d45dc661478f4725f5a9", "scope": "Historical extract. Execution identities and verdicts refer to the original evidence only."}
 }

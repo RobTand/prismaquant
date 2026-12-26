@@ -7,6 +7,6 @@
     "source_diff_from_commit": [
       ".pbrun-closure.6376508895255712.json"
     ],
-    "stdout_tail": "...........                                                              [100%]\n=============================== warnings summary ===============================\ntests/test_tessera_selected_source.py: 14 warnings\n  /home/rob/dq-runs/venvs/prismaquant-cu130/lib/python3.12/site-packages/torch/jit/_script.py:365: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.\n    warnings.warn(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n11 passed, 14 warnings in 7.15s\n"
+    "retained_stdout_tail_excerpt": "...........                                                              [100%]\n=============================== warnings summary ===============================\n  /home/rob/dq-runs/venvs/prismaquant-cu130/lib/python3.12/site-packages/torch/jit/_script.py:365: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.\n    warnings.warn(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n11 passed, 14 warnings in 7.15s"
   }
 ]

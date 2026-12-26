@@ -1048,7 +1048,7 @@ def test_a4_assignment_reports_include_each_emitted_scale():
     units = dense + routed
     shapes = {q: (32 if q in dense else 256, 256) for q in units}
     count = sum(rows * cols for rows, cols in shapes.values())
-    fmt = "TESSERA_E2M1_K2_R896"
+    fmt = "NVFP4"
     assignment = dict.fromkeys(units, fmt)
     stats = {q: {"unit_structure": "dense" if q in dense else "routed_moe",
                  "out_features": rows, "in_features": cols, "n_params": rows * cols}
@@ -1059,19 +1059,17 @@ def test_a4_assignment_reports_include_each_emitted_scale():
                           for q, shape in shapes.items())
     report = fp.assignment_artifact_bytes(assignment, stats, source_total_bytes=2 * count,
                                           source_manifest=None, serving=True)
-    expected = candidate_bytes + 16  # One fused dense scale and three routed scales.
+    expected = candidate_bytes + 8 * len(units)  # Two FP32 global scales per linear.
     assert report["body_quant_bytes"] == expected + report["unit_name_bytes"]
     assert assignment_bit_total(stats, assignment, {fmt: spec}) == 8 * expected
 
 
-def test_explicit_artifact_scope_prices_or_refuses_the_same_row():
-    fmt = "TESSERA_E2M1_K2_R768"
+def test_stock_artifact_scope_preserves_the_same_row():
+    fmt = "NVFP4"
     name = "layer.down_proj"
     stats = {name: {"in_features": 256, "out_features": 256}}
     args = {"source_total_bytes": 2 * 256 * 256, "source_manifest": None}
-    with pytest.raises(ValueError, match="requires a unit structure"):
-        fp.assignment_artifact_bytes({name: fmt}, stats, serving=True, **args)
     stats[name]["unit_structure"] = "dense"
     served = fp.assignment_artifact_bytes({name: fmt}, stats, serving=True, **args)
     research = fp.assignment_artifact_bytes({name: fmt}, stats, serving=False, **args)
-    assert served["artifact_payload_bytes"] == research["artifact_payload_bytes"] + 12288 + 2
+    assert served["artifact_payload_bytes"] == research["artifact_payload_bytes"]

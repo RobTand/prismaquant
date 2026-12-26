@@ -1136,3 +1136,68 @@ __all__ = [
     "mem_available_bytes", "nfs_read_bytes", "read_meminfo", "read_mountstats",
     "read_proc_io", "read_proc_status", "residency_tier_bytes", "stage_span_log",
 ]
+
+
+class CaptureWaitTelemetry:
+    """Record the waits and GPU power for one capture.
+
+    The power sampler starts before source/model work. A missing idle baseline
+    or a CPU run retains unsampled time rather than inventing a power band.
+    Closing publishes observations on both successful and failed launches.
+    """
+
+    def __init__(self):
+        self.ledger = ExposedWaitLedger()
+        self.path = self.sampler = None
+        self.device = None
+        self.started = self.gpu_work_started = None
+        self.returncode = None
+
+    def start(self, output, device):
+        self.path = Path(output).with_suffix(".waits.json")
+        self.device = str(device)
+        self.started = time.time()
+        self.sampler = GpuPowerSampler()
+        if self.device == "cuda":
+            self.sampler.start()
+
+    def before_gpu_work(self):
+        if self.device == "cuda" and self.gpu_work_started is None:
+            self.gpu_work_started = time.time()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, _type, error, _traceback):
+        if self.path is None:
+            return
+        from .cost_stage_checkpoint import atomic_write_bytes
+        from .digests import indent2_json_file_bytes
+        try:
+            power = self.sampler.stop()
+            finished = time.time()
+            snapshot = self.ledger.snapshot()
+            report = exposed_wait_report(
+                snapshot["intervals"], snapshot["takes"],
+                power_times=self.sampler.times, power_samples=self.sampler.samples,
+                interval_s=self.sampler.interval_s,
+                phase_windows=[dict(name="capture", start_unix=self.started,
+                                    end_unix=finished)], envelope_w=140.0,
+                baseline_end_unix=self.gpu_work_started)
+            report["coverage"] = "capture-prefetch-only"
+            record = dict(schema="prismaquant.capture_waits.v1",
+                passed=error is None and self.returncode == 0,
+                returncode=self.returncode, device=self.device,
+                started_unix=self.started, finished_unix=finished,
+                failure=None if error is None else f"{type(error).__name__}: {error}",
+                gpu=power, capture_prefetch_wait=report,
+                exposed_wait=dict(schema=EXPOSED_WAIT_SCHEMA, instrumented=False,
+                    reason="capture prefetch measured separately; source construction, "
+                           "checkpoint and publication waits not fully instrumented",
+                    gpu_power_envelope_w=140.0))
+            atomic_write_bytes(self.path, indent2_json_file_bytes(record))
+        except BaseException as observation_error:
+            if error is None:
+                raise
+            error.add_note("capture wait telemetry failed: "
+                           f"{type(observation_error).__name__}: {observation_error}")

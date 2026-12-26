@@ -24,8 +24,7 @@ Two rules the type enforces, both of them principle consequences:
 
 Digest grammar: ``derived_image``, when it is not ``null``, must be an exact
 ``[host[:port]/]repository@sha256:<64 lowercase hex>`` reference under the
-same grammar the lane-eligibility reader uses. Tessera v81 also accepts
-registry ports from 1 through 65535 (Tessera #2428).
+same grammar the lane-eligibility reader uses. Valid registry ports are 1 through 65535.
 """
 
 from __future__ import annotations

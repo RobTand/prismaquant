@@ -1,6 +1,6 @@
 """The Stage 1 format alias of a Stage 1b fold: ``<format>#kl_kfac_<sigma>``. A leaf with no PrismaQuant import.
 
-``#`` is no format-name character; Tessera names already use ``@``."""
+``#`` is no format-name character; rate names already use ``@``."""
 SEP = "#"
 
 

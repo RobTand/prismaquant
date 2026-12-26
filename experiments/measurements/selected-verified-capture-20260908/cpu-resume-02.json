@@ -1,8 +1,6 @@
 [
   {
-    "files": [
-      "tests/test_tessera_campaign_resume.py"
-    ],
+    "retained_files": [],
     "ran": false,
     "returncode": 1,
     "shard": 0,

@@ -71,7 +71,7 @@ roster, explicit reconciliation/readset expectations and namespace binding. The
 helper only copies metadata; it does not submit or execute anything.
 
 The existing container spec carries `namespace_profile` with exactly `schema`
-(`prismaquant.tessera_namespace_profile.v1`), `profiler` (`path`, full `sha256`),
+(`prismaquant.pact_namespace_profile.v1`), `profiler` (`path`, full `sha256`),
 `observations`, `profile_local` and positive integer `row_s`. The profiler path
 must be canonical absolute. Its SHA is a declared typed input, not verification
 that those bytes are present, staged or qualified; actual PB/read-set/dependency

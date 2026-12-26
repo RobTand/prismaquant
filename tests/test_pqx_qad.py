@@ -46,11 +46,11 @@ def seeded():
 def test_import_isolation():
     subprocess.run([sys.executable, "-B", "-c", """
 import sys
-sys.modules['exllamav3'] = sys.modules['tessera'] = None
+sys.modules['exllamav3'] = sys.modules['pqx'] = None
 before = set(sys.modules)
 import prismaquant.pqx_qad
 for name in sys.modules.keys() - before:
-    assert not name.startswith(('exllamav3', 'tessera')), name
+    assert not name.startswith(('exllamav3', 'pqx')), name
 """], check=True)
 
 

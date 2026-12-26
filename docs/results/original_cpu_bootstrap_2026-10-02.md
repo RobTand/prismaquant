@@ -32,7 +32,7 @@ ambiguity and resets its prior namespace memo when explicit index intake changes
 
 All tests and compile checks ran through PrismaBuild on dl380g10, CPU-only:
 Python 3.14.4, Torch 2.11.0+cpu, Transformers 5.16.1, PB commit
-`95a59051d48cda82eea7927f31870c6c862d7174`, Tessera commit
+`95a59051d48cda82eea7927f31870c6c862d7174`, producer commit
 `b40c93cb73745097e57a1ba4cf5b9eee166c759a`.
 The PB test wrapper checked the installed dependency pins before collection.
 
@@ -87,7 +87,7 @@ bundles into a bare audit repo and compares actual blobs to delivery HEAD.
 outcome plus compile/source differences. The packet makes no speed or energy claim.
 
 Final test command uses published `tools/pbtest.py` with the checkout above,
-`--python /home/rob/venvs/pq-pb95a59051-tessera-b40c93cb/bin/python`,
+`--python "$PYTHON"`,
 `--threads-per-shard 1 --max-clients 14 --mem-gb 4 --priority -10
 --timeout-s 300 --wait-s 900`. Exact file paths are in
 `bootstrap-final-checks.json` and the result report; PB owns placement/fanout.
@@ -159,3 +159,5 @@ above contains `original-fp8-map-{red,green}.json`,
 auditor's `--fp8-map` mode binds canonical receipts, terminal cleanup and actual
 source/test blobs to final delivery HEAD; this appended evidence is its sole
 post-validation source delta. No new original payload or GPU run was performed.
+
+`$PYTHON` is the interpreter from the run with build pins `95a59051` and `b40c93cb`.

@@ -7,14 +7,14 @@ Issues: #1458 (dependencies), #1454 (full-suite coverage).
 The original b40c93cb test environments on dl380g10, sparky, and sparklina
 now include the project runtime/test direct dependency versions from the
 reference green CI run, apart from the deliberately preserved Torch and
-PrismaBuild/Tessera identities. This repairs the named served-gold/numerics
+PrismaBuild and producer identities. This repairs the named served-gold/numerics
 collection, source-bound Transformers tests, and wider inventory gaps in
 datasets, coverage, compressed-tensors, and xxhash. It does not make the
 Python/Torch stacks identical to CI or establish a whole-suite pass. #1454
 remains open for full-suite coverage.
 
-The environments are `/home/rob/venvs/pq-pb059953bc-tessera-b40c93cb` and its
-`-tf516` sibling on each worker. The missing x86 sibling was created by the
+Each worker used the environment with build pins `059953bc` and `b40c93cb` and its
+`-tf516` sibling. The missing x86 sibling was created by the
 existing provisioning recipe: copy the environment with `cp -a`, then repoint
 local base-shadow `.pth` entries. No hardlinks or older runtime pin were used.
 
@@ -48,10 +48,10 @@ The test dependency/source closure was installed at these versions:
 | tqdm | 4.70.1 |
 
 Torch stayed at `2.11.0+cpu` on x86 and `2.11.0+cu130` on the Sparks.
-PrismaBuild stayed at `059953bc3793f539600d333cd3311773e592b0e6` and Tessera
+PrismaBuild stayed at `059953bc3793f539600d333cd3311773e592b0e6` and producer
 at `b40c93cb73745097e57a1ba4cf5b9eee166c759a`. Before/after distribution
 metadata, direct URLs, and packaged contract hashes were compared. The
-Tessera contract SHA-256 remains
+producer contract SHA-256 remains
 `0869f326543374dbd26b75e1d736befed378280d9a5724c4f170bf398aefdbaa`.
 
 The Transformers GLM module source was checked against the existing 5.16.1
@@ -73,7 +73,7 @@ The missing timeout plugin was installed through the original interpreter's
 pip, at the same version as the 83460680 source environment:
 
 ```text
-/home/rob/venvs/pq-pb059953bc-tessera-b40c93cb/bin/python -m pip install --no-deps pytest-timeout==2.4.0
+"$PYTHON" -m pip install --no-deps pytest-timeout==2.4.0
 ```
 
 Action `c550ea92019150bdbaa269e0919e2ece0ef8432a760a67c128947bdae644ebaf`
@@ -119,7 +119,7 @@ qualify the named CPU cases, not the skipped GPU cases or the entire suite.
 A wider inventory found missing x86 datasets, missing coverage tooling, and
 older compressed-tensors/xxhash distributions. A second guarded repair used
 CI-derived constraints for the support dependencies required by the missing
-direct distributions. Installed Torch, PrismaBuild, and Tessera versions were
+direct distributions. Installed Torch, PrismaBuild, and producer versions were
 explicit constraints; their distribution metadata and runtime contract were
 checked unchanged afterward. The resolver was allowed to install required
 support packages, rather than use `--no-deps` to leave an unusable closure.

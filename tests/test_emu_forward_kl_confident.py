@@ -180,20 +180,24 @@ def test_render_and_loaded_checkpoint_identities():
         swap(cw=v[None]), swap(cw=v + 1), swap(scale=v), swap(scale=v + 1))}) == 9
     with pytest.raises(ValueError, match="served activation scale"):
         swap("NVFP4")
+    from dataclasses import replace
+    spec = replace(fr.get_format("FP8_E4M3"), requires_production_render=True)
     with pytest.raises(ValueError, match="production render"):
-        swap("TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2")
+        _WeightSwapper(layer, [("p", layer, spec, None, None)], act_emulation=True)
 
 
-def test_tessera_two_terms_round_before_bf16_linear():
+def test_resident_render_rounds_activations_before_bf16_linear():
+    from dataclasses import replace
     from types import SimpleNamespace
     from prismaquant.emu_forward_kl import _WeightSwapper, fr
 
-    spec = fr.get_format("TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2")
+    spec = replace(fr.get_format("FP8_E4M3"), requires_production_render=True,
+                   activation_contract="fixture_round", activation_quantize_dequantize=torch.round)
     layer = torch.nn.Linear(3, 3, bias=False, dtype=torch.bfloat16, device="meta").to_empty(device="cpu")
     layer.weight.data.zero_()
     cache = SimpleNamespace(get_resident=lambda *_: torch.eye(3, dtype=torch.bfloat16))
     x = torch.tensor([[448., 1.0625, 2**-24]], dtype=torch.bfloat16)
     with _WeightSwapper(layer, [("p", layer, spec, None, None)], act_emulation=True, production_cache=cache) as swap:
-        assert layer(input=x).tolist() == [[448., 1.0625, 0.]]
-        assert swap.operations["p"] == {"e4m3_per_row_unfloored_t2"}
+        assert layer(input=x).tolist() == [[448., 1., 0.]]
+        assert swap.operations["p"] == {"fixture_round"}
     assert layer(x).count_nonzero() == 0

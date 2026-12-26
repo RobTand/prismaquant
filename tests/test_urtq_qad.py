@@ -75,7 +75,7 @@ def test_writer_keeps_frozen_spans_signs_and_fp16_range(tmp_path):
 
 
 def test_pqx_payload_scope_is_the_binder_byte_scope():
-    assert PQX_PAYLOAD_BPP_SCOPE == PQX_BYTE_SCOPE and set(PAYLOAD_BPP_SCOPES) == {"tessera", "pqx"}
+    assert PQX_PAYLOAD_BPP_SCOPE == PQX_BYTE_SCOPE and set(PAYLOAD_BPP_SCOPES) == {"pqx"}
 
 
 def test_default_stage4_fit_is_sv_only_and_keeps_input_scale_bits(tmp_path):

@@ -1274,12 +1274,13 @@ def _gold_call(tmp_path, spec, plan, evidence_fit, *, receipt_traces=True):
     (receipt / "stage2.json").write_bytes(stage2)
     spec = dict(spec, kind="teacher", receipt={"path": "receipt/stage2.json", "sha256": bytes_sha256hex(stage2)})
     del spec["fit_ids"]  # a gold spec pins only its gate tokens; the fit tokens come from the Stage 2 receipt
-    scope = SimpleNamespace(tessera_serve_mode="resident", tensor_parallel=1, rank_ownership=("rank0",), runtime_flags={},
+    scope = SimpleNamespace(serve_mode="resident", tensor_parallel=1, rank_ownership=("rank0",), runtime_flags={},
                             contract_sha256="c",
-                            runtime_image_digest="i", tessera_commit="t", serving_source_sha256="s",
-                            execution_mode="eager", graph_mode="none", forward_compiled=False, tessera_e4m3_decode_once=False)
-    runtime = dict(contract_sha256="c", tp=1, image_digest="i", tessera_commit="t", serving_source_sha256="s",
-                   execution_mode="eager", graph_mode="none", forward_compiled=False, decode_once=False, flags={})
+                            runtime_image_digest="i", serving_source_sha256="s",
+                            execution_mode="eager", graph_mode="none", forward_compiled=False)
+    from prismaquant.pqx_runtime import PIN
+    runtime = dict(contract_sha256="c", tp=1, image_digest="i", pqx_commit=PIN["commit"], serving_source_sha256="s",
+                   execution_mode="eager", graph_mode="none", forward_compiled=False, serve_mode="resident", flags={})
     call = lambda *a, **k: pytest.fail("scoring must not start")
     return served_arm(spec, tmp_path, tmp_path / "o", plan=dict(plan, tensor_parallel=1), modules={}, assignment={},
                       runtime=runtime, call=call, forward=call, labels=[], manifest_ref=None, scope=scope, scales=None,

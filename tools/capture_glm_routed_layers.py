@@ -56,7 +56,7 @@ def main(argv=None):
     from prismaquant.memory_management import enforce_device_envelope
     from prismaquant.native_moe_panel import routed_boundary_inputs
     from prismaquant.joint_run_progress import log_progress
-    from prismaquant.tessera_calibration_cache import (
+    from prismaquant.calibration_capture_cache import (
         authenticate_selected_capture_source,
         require_capture_contract,
     )
@@ -220,7 +220,7 @@ def _capture_original(args):
         original_source_runtime, validate_original_source_runtime)
     from prismaquant.stage_a_selected_row_diagnostic import load_original_diagnostic_issued_context
     from prismaquant.source_generation import require_original_source_authority
-    from prismaquant.tessera_calibration_cache import CaptureSourceAuthentication
+    from prismaquant.calibration_capture_cache import CaptureSourceAuthentication
 
     if dev_mode_enabled():
         raise ValueError("original authority and legacy DEV/cache source capture are mutually exclusive")

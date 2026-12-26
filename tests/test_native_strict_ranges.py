@@ -39,10 +39,9 @@ def test_whole_consumers_read_only_the_declared_nonzero_object_extent(tmp_path, 
     assert extent.object_offset == 13 and extent.object_bytes > len(raw)
     with staged_tier_policy_test_context('ssd'):
         if consumer == 'wire':
-            from prismaquant.tessera_joint_aura import _read_verified_wire_blob
-            got, digest = _read_verified_wire_blob({'wire': str(source),
-                'record': {'blob_bytes': len(raw), 'blob_sha256': sha(raw)}})
-            assert got == raw and digest == sha(raw)
+            from prismaquant.staged_whole_file import read_staged_whole_file
+            got = read_staged_whole_file(source, sha(raw), label='wire')
+            assert got == raw and sha(got) == sha(raw)
         elif consumer == 'activation':
             got, receipt = pxc.load_verified_activation_cache_entry(source,
                 expected_sha256=sha(raw), policy={'schema': 'prismaquant.verified_activation_load.v1',

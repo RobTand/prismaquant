@@ -1,5 +1,7 @@
 # PACT masked replay on LFM and Qwen4, 2026-12-12
 
+> Historical PACT measurements. Family labels use current notation. These runs do not qualify PQX.
+
 The fine grid let LFM fit **9,876,560 bytes earlier**. At the first sparse fit, it cut B2 by **12.20%**.
 On Qwen4 it cut B2 by **6.35% at 12.5 GB**. The gain fell below 0.15% from 16 GB on this ladder.
 
@@ -117,8 +119,8 @@ Both unpinned Qwen4 integer solves reached the existing 70 s limit. Their incumb
 
 Run the commands in a CPU-only Flux job from the repository root.
 Use one x86 core, 2 GiB of RAM, one native thread per library and a local output directory in `$OUT`.
-The runs used Python 3.12.12, NumPy 2.5.4, SciPy 1.18.1 and Tessera source at `23b4a4c144900089d5bf3017d411fefa1ebc7887`.
-Tessera supplies format metadata only. The replay makes no new qualification decision.
+The runs used Python 3.12.12, NumPy 2.5.4, SciPy 1.18.1 and the original runtime source at `23b4a4c144900089d5bf3017d411fefa1ebc7887`.
+The original runtime supplied only the format metadata. This replay does not qualify a runtime.
 
 | Input | SHA-256 of schedule.json |
 |---|---|

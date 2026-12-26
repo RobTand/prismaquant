@@ -4368,7 +4368,7 @@ def _write_shipcard(
     # no target profile gets no derivation: under profile None every unit
     # would read ``no_declared_lane``, a card that looks measured and is not,
     # so the card carries no histogram and no marker. The same holds for an
-    # assignment with scoped (Tessera) units, whose routes need a serving
+    # assignment with scoped units, whose routes need a serving
     # context the assignment does not carry (recompute_serving_lane_provenance).
     recipe_meta: dict = {}
     if layer_config_path:

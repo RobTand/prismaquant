@@ -410,7 +410,7 @@ def stage_a_bind_identity(config: dict, prepared: dict) -> dict:
     from .calibration_data import load_calibration_input
     from .streamed_model_identity import validate_streamed_model_identity
 
-    from .tessera_joint_eval_panel import evaluation_execution, select_evaluation
+    from .joint_eval_panel import evaluation_execution, select_evaluation
     encoding_execution = config["execution"]
     ids, calibration = load_calibration_input(
         config["calibration_input"]["path"],
@@ -501,7 +501,7 @@ def request_environment(request) -> dict:
 
     Behind the campaign container wrapper that is the container spec's
     ``env``: the wrapper forwards it into the container and never sets the
-    Stage A settings itself (``tools/tessera_campaign_container.py``). A bare
+    Stage A settings itself (``prismaquant/pact_campaign_container.py``). A bare
     Stage A command runs under the request's own environment.
     """
     command = request["params"]["command"]

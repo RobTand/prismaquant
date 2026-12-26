@@ -13,7 +13,7 @@ import pytest
 import torch
 
 from prismaquant import activation_cache_io as px
-from prismaquant import tessera_calibration_cache as cc
+from prismaquant import calibration_capture_cache as cc
 
 
 def _publish_capture(tmp_path):

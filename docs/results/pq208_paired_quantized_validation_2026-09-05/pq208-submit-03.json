@@ -11,7 +11,7 @@
     "--transport",
     "pool",
     "--cwd",
-    "/home/rob/tessera-runs/measurement-208-183-2026-09-05/pq208",
+    "measurement-208-183-2026-09-05/pq208",
     "--measurement",
     "--gpu",
     "--exclusive",
@@ -41,7 +41,7 @@
     "--manifest",
     "experiments/pq87_validation_manifest.json",
     "--out",
-    "/home/rob/tessera-runs/measurement-208-183-2026-09-05/run208-02"
+    "measurement-208-183-2026-09-05/run208-02"
   ],
   "started": 1788657734.7214334,
   "reason": "Fresh local ext4 output outside checkout; avoids pbrun lexical checkout-prefix rejection for sibling pq208-run-02. Prior submit02 rejected before sealing/admission.",
@@ -54,5 +54,6 @@
     "calibration/xdom-fit-v1.jsonl": "/home/rob/dq-runs/calibration/xdom-fit-v1.jsonl",
     "calibration/xdom-gate-v1.jsonl": "/home/rob/dq-runs/calibration/xdom-gate-v1.jsonl"
   },
-  "git_status_after": ""
+  "git_status_after": "",
+  "extract": {"source_commit": "71aa1559124fafe11ba94c6034b97f45341c0f44", "source_sha256": "f1db1cfea69d93c802da5f4566580ebcdb9ffcf1d24681dbed11ae4e2fcd07d7", "scope": "Historical extract. Execution identities and verdicts refer to the original evidence only."}
 }

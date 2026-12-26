@@ -71,13 +71,13 @@ def _candidates(wire_dir: Path, fmt: str, layers: range, experts: int):
         for expert in range(experts):
             for proj in ("gate_proj", "up_proj", "down_proj"):
                 yield wire_dir / (f"model__language_model__layers__{layer}__mlp__experts__"
-                                  f"{expert}__{proj}__{fmt}.tessera")
+                                  f"{expert}__{proj}__{fmt}.wire")
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wire-dir", required=True)
-    parser.add_argument("--format", default="TESSERA_E4M3_K1_R1024")
+    parser.add_argument("--format", default="PQ_FP8_R1024")
     parser.add_argument("--first-layer", type=int, required=True)
     parser.add_argument("--last-layer", type=int, default=44)
     parser.add_argument("--experts", type=int, default=288)

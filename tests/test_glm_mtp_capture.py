@@ -44,11 +44,11 @@ from safetensors.torch import save, save_file  # noqa: E402
 
 from prismaquant import genuine_weight_initialization  # noqa: E402
 from prismaquant import glm_mtp, glm_mtp_capture  # noqa: E402
-from prismaquant import tessera_hessian as th  # noqa: E402
+from prismaquant import calibration_data as th  # noqa: E402
 from prismaquant.export_native_compressed import _split_packed_expert_tensor  # noqa: E402
 from prismaquant.model_profiles.glm5_next import Glm5NextProfile  # noqa: E402
 from prismaquant.routed_experts import profile_declared_packed_expert_projections  # noqa: E402
-from prismaquant.tessera_calibration_forward import capture_activation_statistics
+from prismaquant.calibration_forward import capture_activation_statistics
 from tests.test_glm5_next_streamed_forward_parity import (  # noqa: E402
     _build_tiny_model, _streamed_runner, _torch_only_causal_conv1d,  # noqa: F401
 )
@@ -418,7 +418,7 @@ CALIBRATION_TEXT = "the tiny MTP checkpoint's calibration corpus"
 
 
 def _calibration_rows(ids):
-    """The draw as ``tessera_campaign._calibration_tokens`` returns it."""
+    """The draw as ``calibration_capture._calibration_tokens`` returns it."""
     return [ids[index:index + 1] for index in range(ids.shape[0])]
 LAST = BACKBONE - 1
 DENSE_UNIT = "model.language_model.layers.0.mlp.down_proj"
@@ -433,13 +433,9 @@ def _runtime():
                 transformers=importlib.metadata.version("transformers"))
 
 
-#: The nominal question the body census asked the producer for each stack.
-BODY_REQUEST = {"grid": "E4M3", "q256": 256, "source_layout": "unpacked_per_expert"}
-
-
 def _producer(monkeypatch):
-    """The explicitly declared public producer, not the serving interpreter."""
-    from projection_producer_fixture import require_projection_producer
+    """Check the local projection contract on one complete stack."""
+    from expert_projection_fixtures import require_projection_producer
     return require_projection_producer(monkeypatch)
 
 
@@ -473,7 +469,7 @@ def mtp_source(request, tmp_path, monkeypatch):
 
     The MTP layer is stored in float32 unless the test asks for another dtype
     (``indirect`` parametrization). A ``{"dtype": ..., "wide": True}``
-    parameter widens the model to 256-column Linears, a complete Tessera
+    parameter widens the model to 256-column Linears, a complete
     superblock width; CHANNEL-plane encodes also admit narrower units."""
     param = getattr(request, "param", torch.float32)
     mtp_dtype, wide = ((param["dtype"], param.get("wide", False))
@@ -482,12 +478,13 @@ def mtp_source(request, tmp_path, monkeypatch):
     from safetensors import safe_open
     from transformers import AutoConfig
 
-    from prismaquant import tessera_calibration_cache as cc
-    from prismaquant.tessera_campaign import calibration_census
+    from prismaquant import calibration_capture_cache as cc
+    from prismaquant.calibration_census import calibration_census
+    from prismaquant.checkpoint_identity import source_identity
+    from prismaquant.expert_projection import PROJECTION_SCHEMA
 
     monkeypatch.setenv("PRISMAQUANT_TMPDIR", str(tmp_path / "staging"))
     _producer(monkeypatch)
-    serving_parts = pytest.importorskip("tessera.serving_parts")
     # The profile names GLM-5.3-Flash's MTP layer by its index, 45, and the
     # streamed loader drops it by that name. Here the MTP layer is 2.
     monkeypatch.setattr(glm5_profile, "_MTP_LAYER_RE",
@@ -525,7 +522,7 @@ def mtp_source(request, tmp_path, monkeypatch):
         num_layers=BACKBONE, persistent_tensors=2, derived_buffers=0,
         state_sha256="a" * 64, source_map_sha256="b" * 64)
     # The draw a campaign row recomputes from its own tokens
-    # (``tessera_campaign._calibration_tokens``, which a campaign test replaces
+    # (``calibration_capture._calibration_tokens``, which a campaign test replaces
     # with CALIBRATION_TEXT and these ids): the body census's rows give the
     # (max, min) pair, as the real body census's do.
     ids = torch.randint(2, 128, (N_SEQUENCES, SEQ_LEN), generator=torch.Generator().manual_seed(31))
@@ -533,10 +530,7 @@ def mtp_source(request, tmp_path, monkeypatch):
         CALIBRATION_TEXT, _calibration_rows(ids), fit_tokens=4,
         source="wikitext-2-raw-v1/train", split_role="calibration", model=str(source),
         seed=0, nsamples=N_SEQUENCES, seqlen=SEQ_LEN, fit_tokens_min=4)
-    # The body census's producer block: the producer's own seal of this
-    # checkpoint, and the nominal question the body asked for each stack.
-    producer = {"schema": "tessera.expert_projection.v1",
-                "source": serving_parts.source_identity(source), "stacks": {}}
+    producer = {"schema": PROJECTION_SCHEMA, "source": source_identity(source), "stacks": {}}
     census = calibration_census(
         {DENSE_UNIT: 4}, {DENSE_UNIT: 3.0},
         args=SimpleNamespace(model=str(source), nsamples=N_SEQUENCES, seqlen=SEQ_LEN,
@@ -544,15 +538,14 @@ def mtp_source(request, tmp_path, monkeypatch):
         groups={"u:" + DENSE_UNIT: [DENSE_UNIT]}, dense_targets=[DENSE_UNIT],
         expert_targets=[], shapes={DENSE_UNIT: dense_shape},
         identity={key: calibration[key] for key in ("text_sha256", "fit_ids_sha256")},
-        expert_projection={"producer": producer, "request": {
-            "model.language_model.layers.1.mlp.experts": dict(BODY_REQUEST)}},
+        expert_projection={"producer": producer},
         model_load_contract=contract,
         attention_implementation="eager", capture_runtime=_runtime())
     census_path = tmp_path / "census.json"
     census_path.write_text(json.dumps(census))
     canonical = cc.capture_identity(census_path, calibration=calibration, max_act_rows=MAX_ROWS,
         model_load_contract=contract, attention_implementation="eager")
-    rows = torch.randn(4, dense_shape[1])
+    rows = torch.randn(4, dense_shape[1], generator=torch.Generator().manual_seed(32))
     capture = cc.publish_capture(tmp_path / "canonical", census_path=census_path,
         identity=canonical, acts={DENSE_UNIT: rows}, hessians={DENSE_UNIT: rows.T @ rows},
         counts=census["counts"], maxima=census["max_abs"])
@@ -663,7 +656,7 @@ def test_capture_publication_keeps_native_encoding_errors(tmp_path, value, error
 
 
 def test_both_phases_publish_a_capture_a_selected_consumer_accepts(mtp_source):
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
     from prismaquant.streaming_model import validate_streaming_selected_initialization_witness
 
     env = mtp_source
@@ -709,8 +702,7 @@ def test_both_phases_publish_a_capture_a_selected_consumer_accepts(mtp_source):
         # The producer's projection of the MTP stack, asked once on the meta
         # layer, then checked byte for byte against the loaded one.
         carried = glm_mtp_capture.mtp_expert_projection(
-            str(env.source), _meta_wrapper(env.text_config), PROFILE, base_census=env.census,
-            out_path=env.root / "projection" / "producer-answer.json")
+            str(env.source), _meta_wrapper(env.text_config), PROFILE, base_census=env.census)
         checked = glm_mtp_capture.check_mtp_expert_projection(
             carried, wrapper, PROFILE, model_path=str(env.source), source_authentication=owner)
         assert set(checked) == _mtp_routed(env)
@@ -791,25 +783,20 @@ def test_both_phases_publish_a_capture_a_selected_consumer_accepts(mtp_source):
     assert counts[gate] == N_SEQUENCES * (SEQ_LEN - 1) == x.shape[0]
     torch.testing.assert_close(hessians[gate], x.T @ x, rtol=1e-5, atol=1e-5)
 
-    # A later consumer binds the published capture like any selected source,
-    # and the campaign prices every routed unit on the census's projection
-    # without asking the producer again.
-    from prismaquant.tessera_campaign import (_project_expert_population,
-                                              _require_campaign_population)
-    from prismaquant.tessera_expert_projection import CARRIED_PROJECTION_SCHEMA
+    from prismaquant.calibration_census import require_capture_population
+    from prismaquant.expert_projection import CARRIED_PROJECTION_SCHEMA, project_capture_experts
 
     assert census["expert_projection"] == carried
     assert carried["schema"] == CARRIED_PROJECTION_SCHEMA
-    assert carried["request"] == {f"{prefix}mlp.experts": BODY_REQUEST}
     assert carried["producer"]["source"] == env.census["expert_projection"]["producer"]["source"]
-    population = _require_campaign_population(wrapper, PROFILE, 1)
+    population = require_capture_population(wrapper, PROFILE, 1)
     consumer = cc.authenticate_selected_capture_source(
         census_path, sealed["path"], expected_sha256=sealed["sha256"], model=str(env.source),
         max_act_rows=MAX_ROWS, attention_implementation="eager")
     try:
-        reused, projected = _project_expert_population(
+        reused, projected = project_capture_experts(
             population, weights={member.qname: member.weight for member in population.members},
-            menus={}, model_path=str(env.source), cache_dir=env.root / "campaign-cache",
+            model_path=str(env.source),
             measured=_mtp_routed(env), projection=census["expert_projection"],
             source_authentication=consumer)
     finally:
@@ -819,29 +806,26 @@ def test_both_phases_publish_a_capture_a_selected_consumer_accepts(mtp_source):
     assert not (env.root / "campaign-cache" / "expert_projection.json").exists()
 
 
-def test_projection_is_the_body_census_question_about_the_mtp_stack(mtp_source):
-    """The projection phase asks the producer once, on the meta layer, the
-    nominal question the body census recorded; a base census that recorded
-    none, or several, gives it nothing to derive from."""
+def test_projection_binds_every_mtp_expert_to_its_checkpoint_tensor(mtp_source):
+    from prismaquant.expert_projection import carried_units
+    from prismaquant.stage_inputs import ExpertProjectionError
+
     env = mtp_source
     stack = f"{PREFIX}mlp.experts"
     carried = glm_mtp_capture.mtp_expert_projection(
-        str(env.source), _meta_wrapper(env.text_config), PROFILE, base_census=env.census,
-        out_path=env.root / "answer.json")
+        str(env.source), _meta_wrapper(env.text_config), PROFILE, base_census=env.census)
     assert set(carried["stacks"]) == {stack}
     assert set(carried["stacks"][stack]) == _mtp_routed(env)
     assert carried["producer"]["stacks"][stack]["experts"] == env.text_config.n_routed_experts
-    assert carried["plan_attempts"] == [{"request": {stack: BODY_REQUEST}, "refused": None}]
-
-    mixed = json.loads(json.dumps(env.census))
-    mixed["expert_projection"]["request"]["model.language_model.layers.0.mlp.experts"] = dict(
-        BODY_REQUEST, grid="E2M1")
-    with pytest.raises(RuntimeError, match="nominal"):
-        glm_mtp_capture.mtp_projection_request(mixed, [stack])
-    silent = json.loads(json.dumps(env.census))
-    del silent["expert_projection"]["request"]
-    with pytest.raises(RuntimeError, match="nominal"):
-        glm_mtp_capture.mtp_projection_request(silent, [stack])
+    source, units, stacks = carried_units(carried)
+    assert stacks == dict.fromkeys(_mtp_routed(env), stack)
+    for name, unit in units.items():
+        assert unit["source_tensor"] == name + ".weight"
+        assert source["tensors"][unit["source_tensor"]] == "model-mtp.safetensors"
+    damaged = json.loads(json.dumps(carried))
+    damaged["stacks"][stack].pop(min(units))
+    with pytest.raises(ExpertProjectionError, match="producer projects a unit the profile does not declare"):
+        carried_units(damaged)
 
 
 def test_projection_check_refuses_a_layer_the_producer_did_not_read(mtp_source):
@@ -849,8 +833,7 @@ def test_projection_check_refuses_a_layer_the_producer_did_not_read(mtp_source):
     equal the producer's source tensors, unit by unit."""
     env = mtp_source
     carried = glm_mtp_capture.mtp_expert_projection(
-        str(env.source), _meta_wrapper(env.text_config), PROFILE, base_census=env.census,
-        out_path=env.root / "answer.json")
+        str(env.source), _meta_wrapper(env.text_config), PROFILE, base_census=env.census)
     layer, _ = glm_mtp.load_mtp_layer(env.source, env.text_config, profile=PROFILE,
                                       dtype=torch.float32, experts_implementation="eager")
     wrapper = glm_mtp.MtpCheckpointModel(layer)
@@ -866,7 +849,7 @@ def test_projection_check_refuses_a_layer_the_producer_did_not_read(mtp_source):
 def test_derived_census_must_name_the_canonical_source(mtp_source, tmp_path):
     """Only a census over the same model and producer roster may inherit the
     canonical capture's source roster, and only once it is admitted."""
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
 
     env = mtp_source
     owner = cc.authenticate_selected_capture_source(
@@ -910,7 +893,7 @@ def test_cli_runs_both_phases_from_the_body_plan(mtp_source, monkeypatch):
     """``tools/glm_mtp_capture`` reads the body's plan, its boundary entries
     and its prepared dispatch, and publishes a capture a consumer accepts."""
     from prismaquant import joint_cost_quantum
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
     from tools import glm_mtp_capture as cli
 
     env = mtp_source
@@ -975,13 +958,11 @@ def test_cli_runs_both_phases_from_the_body_plan(mtp_source, monkeypatch):
 
     # The projection publishes once, and a second run refuses before the
     # producer hashes the checkpoint again.
-    from prismaquant import tessera_expert_projection
-
     def producer_again(*_args, **_kwargs):
         raise AssertionError("the producer was asked again")
 
     with monkeypatch.context() as patch:
-        patch.setattr(tessera_expert_projection, "request_expert_projection", producer_again)
+        patch.setattr(glm_mtp_capture, "mtp_expert_projection", producer_again)
         with pytest.raises(RuntimeError, match="publishes once"):
             cli.main(["--phase", "projection", "--plan", str(plan_path),
                       "--plan-sha256", _sha(plan_path), "--out", str(projection_dir)])

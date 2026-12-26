@@ -1,7 +1,5 @@
 """When a proposal may call itself the whole-model frontier, and when it may not.
 
-Specification section 5.2 of ``docs/design/tessera_quality_prefill_experiment.md``.
-
 Section 5.2 states one equality and one consequence. The equality is between
 four memberships that are produced by four different stages and drift apart
 quietly:

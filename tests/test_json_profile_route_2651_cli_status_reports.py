@@ -2,6 +2,7 @@ import json
 from dataclasses import replace
 from types import SimpleNamespace
 
+import pytest
 import torch
 from torch import nn
 from transformers import AutoConfig
@@ -31,9 +32,6 @@ def test_listed_calls_use_insertion_ascii_spaced_lax(tmp_path, monkeypatch, caps
     monkeypatch.setattr(digests.JsonProfile, "text", observe)
     monkeypatch.setattr(export_structure, "verify_export_structure", _refuse)
     monkeypatch.setattr(release_receipts, "ingest_receipts", _refuse)
-    price = {"table_id": "caf\u00e9", "rows": 2}
-    monkeypatch.setattr(shape_runtime_prices, "load_shape_table",
-                        lambda _: SimpleNamespace(identity=lambda: price))
     path = tmp_path / "report.json"
     path.write_bytes(b"{}")
     problems = ["caf\u00e9"]
@@ -104,7 +102,6 @@ def test_listed_calls_use_insertion_ascii_spaced_lax(tmp_path, monkeypatch, caps
                     {"status": "structure_error", "error": "caf\u00e9"})
         check_print("release_receipts", release_receipts.main([str(tmp_path)]),
                     {"status": "error", "error": "caf\u00e9"})
-        check_print("shape_runtime_prices", shape_runtime_prices.main(["check", str(path)]), price)
         path.write_bytes(b"{}")
         check_print("ship_gates", ship_gates.main(["--config", "local", "--output", str(path)]), summary)
 
@@ -131,6 +128,11 @@ def test_listed_calls_use_insertion_ascii_spaced_lax(tmp_path, monkeypatch, caps
         check_calls("model_walk", *rules)
         capsys.readouterr()
         assert actual == expected, "Each site must use the profile and keep the original bytes."
+
+
+def test_shape_prices_require_a_receipt_verifier(tmp_path):
+    with pytest.raises(shape_runtime_prices.ShapeRuntimeError, match="require a supported runtime receipt verifier"):
+        shape_runtime_prices.load_shape_table(tmp_path / "prices.json")
 
 
 def _refuse(*args, **kwargs):

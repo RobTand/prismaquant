@@ -2,7 +2,7 @@
   "source": "a833c18db12c734bf981c4d16880f449669879d4",
   "runtime_commit": "34388d2bfeea0e76830645aab92d15132f766bcf",
   "ledger": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/reuse-plan-01/resource-ledger.v2.json",
+    "path": "glm-canonical-census-20260908/reuse-plan-01/resource-ledger.v2.json",
     "sha256": "dfc21a3a9988ec89db74db0f0e3502279477abfcfe97ea9a26fb45ae5a989e0c",
     "source_byte_field": "terms_bytes.source_settled",
     "source_bytes": 33315763888
@@ -18,11 +18,7 @@
     "prismaquant/memory_management.py": "e19bea17082ad4fc07972c28f7988c46aaa95c9b7a353c5650f64ff2ad16384c",
     "prismaquant/aura_cost.py": "58fa062ee010e028790c06baf925045bf272025beecc08729e7bc22b4ef9464d"
   },
-  "command": [
-    "python3",
-    "/mnt/shared/prismabuild-fleet/repo/tools/pbrun.py",
-    "--cwd",
-    "/home/rob/tmp/pq-joint-operator-windows-profile",
+  "resource_arguments": [
     "--gpu",
     "--measurement",
     "--host-class",
@@ -37,27 +33,22 @@
     "-10",
     "--timeout-s",
     "900",
-    "--detach",
-    "--",
-    "python3",
-    "-m",
-    "tools.tessera_campaign_container",
-    "--spec",
-    "{\"container\":{\"content_sha256\":\"eb8592abd71390231b49aba119e36f02ad91ea867b06df1c67af3833004d07bd\",\"image\":\"prismaquant-glm-producer:content-qualified-20260908\",\"mounts\":[{\"source\":\"/mnt/shared\",\"target\":\"/mnt/shared\"},{\"readonly\":true,\"source\":\"/home/rob/.cache/huggingface\",\"target\":\"/hf-cache\"}]},\"env\":{\"HF_DATASETS_CACHE\":\"/mnt/shared/tessera-measurements/glm-canonical-census-20260908/inputs/hf-datasets\",\"HF_HOME\":\"/hf-cache\",\"HF_HUB_OFFLINE\":\"1\",\"MAX_JOBS\":\"1\",\"MIMALLOC_PURGE_DELAY\":\"0\",\"MKL_NUM_THREADS\":\"1\",\"NUMEXPR_NUM_THREADS\":\"1\",\"OMP_NUM_THREADS\":\"1\",\"OPENBLAS_NUM_THREADS\":\"1\",\"PRISMAQUANT_DETERMINISTIC\":\"1\",\"PRISMAQUANT_LAYER_READ_THREADS\":\"1\",\"PRISMAQUANT_RELEASE_SOURCE_PAGES\":\"1\",\"PRISMAQUANT_TMPDIR\":\"/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-statistics-scale-01/staging\",\"PYTHONDONTWRITEBYTECODE\":\"1\",\"PYTHONPATH\":\"/workspace:/mnt/shared/tessera-measurements/first-model-20260907/inputs/tessera-382a1a97/src:/mnt/shared/tessera-measurements/first-model-20260907/inputs/container-compatible-deps:/mnt/shared/tessera-measurements/glm-canonical-census-20260908/inputs/capture-pytest-tools\",\"PYTORCH_ALLOC_CONF\":\"expandable_segments:True\",\"TESSERA_REPO\":\"/mnt/shared/tessera-measurements/first-model-20260907/inputs/tessera-382a1a97\",\"TORCHINDUCTOR_CACHE_DIR\":\"/tmp/glm-canonical-inductor\",\"TORCHINDUCTOR_COMPILE_THREADS\":\"1\",\"TRITON_CACHE_DIR\":\"/tmp/glm-canonical-triton\",\"XDG_CACHE_HOME\":\"/tmp/glm-canonical-cache\"}}",
-    "--",
+    "--detach"
+  ],
+  "diagnostic_command": [
     "python3",
     "-m",
     "experiments.joint_statistics_scale_profile",
     "--census",
-    "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/workspace/census.json",
+    "glm-canonical-census-20260908/workspace/census.json",
     "--census-sha256",
     "b63f7bf6c4320714b4ceb38fbd6996e032e0f0c9b82ac2a30a8337d846e358fd",
     "--ledger",
-    "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/reuse-plan-01/resource-ledger.v2.json",
+    "glm-canonical-census-20260908/reuse-plan-01/resource-ledger.v2.json",
     "--ledger-sha256",
     "dfc21a3a9988ec89db74db0f0e3502279477abfcfe97ea9a26fb45ae5a989e0c",
     "--out",
-    "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-statistics-scale-01/native-01"
+    "glm-canonical-census-20260908/joint-statistics-scale-01/native-01"
   ],
   "scope": "Actual FP32 GW and two dynamic GA backings for two consecutive 341-target windows, each 34326183936 bytes; controlled census-shape BF16 weights and geometry-derived byte remainder, one resident 32 MiB candidate, existing 16 GiB workspace reservation; independent sampled FP64 contraction and cotangent equality. No original model weights, routing, quality, end-to-end fit, or throughput qualification."
 }

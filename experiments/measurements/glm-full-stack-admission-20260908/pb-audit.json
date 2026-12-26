@@ -77,17 +77,13 @@
       "prismaquant/autoscale.py": {
         "matches_current": true,
         "sha256": "de2ac600ad7a881f427121cb49ca673e3780a94170a566b8fa50caeebcbbeb10"
-      },
-      "tools/dispatch_tessera_campaign.py": {
-        "matches_current": true,
-        "sha256": "04451226b798f2c24f6a1d96527db90b09584b8933875443b159defa90a5fd09"
       }
     },
     "state": "done",
-    "test_stdout_tail": [
+    "retained_test_stdout_tail": [
       "[dispatch] widest row demands 99 GB; --rows-per-box 1 needs 99 GB per box (spec declares 104 GB)",
       "[dispatch] 132 of 132 rows are admissible, 0 declined",
-      "{\"output\": \"/mnt/shared/tessera-measurements/glm-canonical-census-20260908/full-stack-admission-inspection-01/resource-inspection.json\", \"sha256\": \"d66555b4895bd63da5c87eca104d38da34c48903fc10de5bb5018edd6e22b307\", \"groups\": 132, \"units\": 36423, \"admissible\": 132, \"declined\": 0, \"maximum_bytes\": 105271281496}",
+      "{\"output\": \"glm-canonical-census-20260908/full-stack-admission-inspection-01/resource-inspection.json\", \"sha256\": \"d66555b4895bd63da5c87eca104d38da34c48903fc10de5bb5018edd6e22b307\", \"groups\": 132, \"units\": 36423, \"admissible\": 132, \"declined\": 0, \"maximum_bytes\": 105271281496}",
       "{\"local_result_claim_sha256\": \"5409c5c3e94b8ea332a929064d83d73cbd18df8684b84d20c5b070d015ecd7c1\", \"payload_path\": \"/mnt/shared/prismabuild-fleet/cas/blobs/2e/2e9a8404502aa9c76db05c5b482bb279e432485e43903ed57fa519918b8d707f\", \"reaped_staging_files\": 0, \"receipt\": {\"action_key\": \"b597d4bfad1fd360ef215a4452e4f00d86d7d724803e0df70095271b44fe1546\", \"action_manifest_sha256\": \"33082ad00aebbcd10226735a0fecd7a741119a2be27be12d2fdf7b11aa4f4078\", \"producer\": {\"action_key\": \"b597d4bfad1fd360ef215a4452e4f00d86d7d724803e0df70095271b44fe1546\", \"attestation_sha256\": \"1f05c284999be0dbb02223def73c6a35ac87fe782f271b1c94254b0be82e434c\", \"evidence\": {\"accelerators\": [], \"hostname\": \"dl380g10\", \"libc\": \"glibc-2.43\", \"machine\": \"x86_64\", \"slurm\": null, \"source\": \"local\", \"system\": \"linux\"}, \"executable\": {\"bytes\": 1540520, \"path\": \"/bin/bash\", \"resolved_path\": \"/usr/bin/bash\", \"sha256\": \"3efccc187bafa75ff1e37d246270ab3e7aa559f242c7a52bf3ec2a1b5450bdbd\"}, \"host_class\": null, \"inputs\": [{\"bytes\": 27143724, \"id\": \"pbrun.checkout-snapshot\", \"sha256\": \"9173b1e27fa574c5e8efb5323bcfd7220137d8fe7d86faadf77d377b3e6cbf0a\"}], \"platform_key\": \"linux-x86_64\", \"runtime\": {\"core\": {\"bytes\": 283089, \"path\": \"/mnt/shared/prismabuild-fleet/runtime-generations/437ad81b1129-1788868060-209c40b934b6/src/prismabuild/core.py\", \"resolved_path\": \"/mnt/shared/prismabuild-fleet/runtime-generations/437ad81b1129-1788868060-209c40b934b6/src/prismabuild/core.py\", \"sha256\": \"31825990dec609e2b8c719ee5a3fd04a17739a9f744bbe1438fc3bd6315a09a9\"}, \"launch_kind\": \"script\", \"launcher\": {\"bytes\": 2285, \"path\": \"/mnt/shared/prismabuild-fleet/runtime-generations/437ad81b1129-1788868060-209c40b934b6/tools/prismabuild_worker.py\", \"resolved_path\": \"/mnt/shared/prismabuild-fleet/runtime-generations/437ad81b1129-1788868060-209c40b934b6/tools/prismabuild_worker.py\", \"sha256\": \"9d6851f927ddf09e75d7eb187b49be9dbfba05274536d765077d93e26ec79418\"}, \"runtime_sha256\": \"4f8eec2f6a2b8d0b7807d5c1aa430f7830a9912055629d3b8f743e395ba2c3d6\", \"schema\": \"prismaquant.prismabuild.worker_runtime.v1\"}, \"schema\": \"prismaquant.prismabuild.worker_attestation.v2\", \"toolchain\": {\"declared\": {}, \"verified\": {}}, \"worker_id\": \"dl380g10\"}, \"receipt_sha256\": \"8cbca06c0d9d0eecc08256df6b7542c312652e214ded5a085d0bdab11a1cd4e5\", \"result\": {\"bytes\": 462, \"sha256\": \"2e9a8404502aa9c76db05c5b482bb279e432485e43903ed57fa519918b8d707f\"}, \"schema\": \"prismaquant.prismabuild.cas_receipt.v3\"}, \"recovered_declared_result\": false, \"status\": \"published\"}"
     ]
   },
@@ -169,10 +165,6 @@
       "prismaquant/autoscale.py": {
         "matches_current": true,
         "sha256": "de2ac600ad7a881f427121cb49ca673e3780a94170a566b8fa50caeebcbbeb10"
-      },
-      "tools/dispatch_tessera_campaign.py": {
-        "matches_current": true,
-        "sha256": "04451226b798f2c24f6a1d96527db90b09584b8933875443b159defa90a5fd09"
       }
     },
     "state": "done",

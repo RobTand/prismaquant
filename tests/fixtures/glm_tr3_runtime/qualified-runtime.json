@@ -753,7 +753,7 @@
           "measurement_tool": "build_streamed_full_kl_teacher",
           "schema": "prismaquant.gold_producer_identity/1",
           "source_files": {
-            "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json": {
+            "prismaquant/pqx_runtime/pqx_serving_runtime_pin.json": {
               "bytes": 1296,
               "sha256": "e7db2adf6500011325e7bf9bcf8cb9483871bb8e47f735a137f77922a7864008"
             },
@@ -790,7 +790,7 @@
               "sha256": "1170ffdb48660956dee102b7278bd7491adc4e59989d753f9a0229774a593977"
             }
           },
-          "source_files_sha256": "d1e7cc5358662b81441ba2f10f81c252f93333eb9eedab899d241bdfa3df3a02"
+          "source_files_sha256": "1f5eafb59be250a8eea81522bbdf74b6f1f0cd5a1f009b41c5418043af5532be"
         }
       }
     },
@@ -2458,7 +2458,7 @@
       }
     ]
   },
-  "runtime_binding_sha256": "c0c923d0d3347dff648d545f3fa29ad42faef2288696e63d608d7600f09e0a2e",
+  "runtime_binding_sha256": "db4c2773c077d38bdeb226b8a91326996a414d0e6750ad00f719e4892595426e",
   "schema": "prismaquant.glm_tr3_runtime_observation/1",
   "scored_windows": 0,
   "stage": "initialized_before_scoring"

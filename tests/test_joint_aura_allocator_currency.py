@@ -11,7 +11,7 @@ from prismaquant.activation_fair_pricing import (
     ActivationFairPricing, FamilyCalibration, _family_of)
 from prismaquant.cost_currency import CostCurrencyError, require_run_currency
 from prismaquant.joint_aura_rows import joint_identity_sha256, make_joint_aura_entry
-from test_joint_aura_streamed import _fixture, _run
+from joint_aura_streamed_fixtures import _fixture, _run
 
 
 @pytest.fixture(scope="module")

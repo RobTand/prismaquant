@@ -1,7 +1,7 @@
 # Campaign integration review — 2026-09-06 EDT
 
 This review covers the day's pushed main changes through PrismaQuant
-`c488b592`, Tessera `f8b87ce4`, and PrismaBuild `645f440`, plus the open primary
+`c488b592`, producer `f8b87ce4`, and PrismaBuild `645f440`, plus the open primary
 campaign issues/PRs and the follow-up fixes produced during review. The sibling
 reports are source/evidence ledgers at their stated cutoffs; later integration
 and merge status belongs here. The original working checkouts and historical
@@ -46,7 +46,7 @@ CPU-only, sparklina, 2 CPU/8 GiB, native threads1, exit0. Actual output is
 CAS receipt `ff4c90a604ea9d31c7535453c91ed9865621eaeeadc5cb62ee03a75d7683c497`;
 result `72f2398819ba32296f738add5b45ce9777d100df9de0ebaa1e25af0da70633ba`.
 Output directory:
-`/mnt/shared/tessera-measurements/astra-review-20260906/pq282-recheck-03`.
+`astra-review-20260906/pq282-recheck-03`.
 This repairs equality of the existing bounded artifact; it is not an unsampled
 full-model quality or serving qualification. The first recheck attempt failed
 at import before comparison; corrected PYTHONPATH/source-root setup was used
@@ -55,7 +55,7 @@ for the successful runs.
 ## Offpath disposition
 
 Per Rob's explicit ownership split, the following findings were filed for the
-background workers: PQ#296 source-manifest closure; Tessera#387 empty implicit
+background workers: PQ#296 source-manifest closure; producer issue #387 empty implicit
 export and #388 uniform-control cost guard; PB#301 ambiguous claim recovery,
 #302 incomplete cleanup exception boundary, #303 invalid telemetry coverage,
 #304 duplicate Netdata jobs, and #306 plugin executable/protocol mismatch.
@@ -73,10 +73,10 @@ of the uniform Horvitz–Thompson estimator.
 
 The existing mixed-LFM result supports an eager TP=1 resident sanity claim:
 22 routed owners covered, 52 dense owners unqualified, production admission
-refused. Its complete checkpoint and archives rehash cleanly. Tessera release
+refused. Its complete checkpoint and archives rehash cleanly. producer release
 pin and serving admission were not relaxed by this review.
 
-The recovered Tessera#376 native-operator snapshot remains unfinished
+The recovered producer issue #376 native-operator snapshot remains unfinished
 (39 CPU passes/10 failures, no delivered GPU pricing table); PQ#267 must not
 invent missing resource fields. PQ#237/#275 still require informative
 held-out/interpolated cost and served-quality evidence. Current sampled
@@ -119,15 +119,14 @@ The final packed-plan handoff at `feac4625` writes a separate source-expert
 assignment through the shared expansion helper, preserves the original
 allocation and its hash, and binds the derived digest in both preflight and
 the plan stage cache. It verifies the derived input before and after calling
-Tessera's unchanged translator. Final shell/producer/architecture/docs tests
+the producer's unchanged translator. Final shell/producer/architecture/docs tests
 passed31; the correctly named pipeline contracts and stage-settings tests
 passed34 separately: **65 passed, no skips**. An initial manifest lookup used
 nonexistent singular/alternate filenames for those last two files; they were
 not counted until the explicit correct-path run completed. Compilation of all
 changed Python files and the pipeline shell syntax check exited0 through PB.
 Receipts are in `final-integration-results.json` and the session evidence
-`final-stage-contracts.json`; producer/driver details remain in
-`docs/measurements/tessera-stack-driver-2026-09-06.md`.
+`final-stage-contracts.json`.
 
 Root subsequently merged PB#312 (`6a2f8671`) after its prose correction, and
 PB#313 (`67a44bb7`), the follow-up passive lock-census identity repair. The latter
@@ -135,7 +134,7 @@ has 50 passing targeted tests and a separate real btrfs holder/waiter proof;
 its exact-device and kernel-device values differ while one holder/one waiter
 are correctly identified. No collector speedup is claimed.
 
-During final validation, root identified six offpath Tessera#387/#388 serial
+During final validation, root identified six offpath producer issue #387/#388 serial
 whole-suite actions that violated the required PB work granularity and blocked
 primary GPU checks. Supported PB withdrawal retained their source/attempt
 evidence and delegated cleanup to the owning workers. These GPU runs carry no

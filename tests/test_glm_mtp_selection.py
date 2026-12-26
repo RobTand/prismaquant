@@ -23,77 +23,23 @@ torch = pytest.importorskip("torch")
 from prismaquant import format_registry as fr  # noqa: E402
 from prismaquant import joint_aura as joint  # noqa: E402
 from prismaquant import mtp_rung_selection as canon  # noqa: E402
-from prismaquant.streamed_model_identity import STREAMED_MODEL_IDENTITY_SCHEMA  # noqa: E402
-from prismaquant.glm_mtp import mtp_objective_identity, with_mtp_objective  # noqa: E402
-from _rung_publication import FAMILY, _load, allowability_cli_args, publication  # noqa: E402
+from canonical_quality_fixtures import CONSTANTS, PARAMS, _probe, _row
 
 PREFIX = "model.language_model.layers.45.mlp."
 ROUTED = tuple(f"{PREFIX}experts.{e}.{p}" for e in range(2) for p in ("gate_proj", "up_proj", "down_proj"))
 SHARED = tuple(f"{PREFIX}shared_experts.{p}" for p in ("gate_proj", "up_proj", "down_proj"))
-R1024, R832, E4M3_SHARED = "TESSERA_E4M3_K1_R1024", "TESSERA_E4M3_K1_R832", "TESSERA_E4M3_K1_R1024"
-PARAMS = 64 * 128
+R1024, R832, E4M3_SHARED = "FP8_E4M3", "NVFP4", "FP8_E4M3"
 WIRE_BYTES = {R1024: 4 * PARAMS // 8 + 16, R832: 13 * PARAMS // 32 + 16}
 
 
 def _allocator_attestation_fixture(monkeypatch):
-    """Control native attestation; real publication refusal still composes."""
-    from dataclasses import replace
-    from prismaquant import tessera_menu as menu
-
-    original = menu.route_admission
-
-    def admission(name, **scope):
-        return replace(original(name, **scope),
-                       route_status="unattested" if name == R832 else "backed",
-                       source="synthetic_mtp_attestation")
-
-    monkeypatch.setattr(menu, "route_admission", admission)
-    monkeypatch.setattr(fr, "format_is_producer_eligible", lambda name, **_: name != R832)
-
-
-def _probe(*, objective=True, seed_base=7000):
-    source_content = {
-        "config": {"fixture": "mtp selection"},
-        "weight_map": {"fixture.weight": "fixture.safetensors"},
-        "shards": [{"path": "/fixture/fixture.safetensors", "size": 1, "sha256": "a" * 64}],
-    }
-    source_model = {
-        "schema": STREAMED_MODEL_IDENTITY_SCHEMA, "source": "synthetic",
-        "resolved_commit": None, **source_content,
-        "content_sha256": joint_aura_rows.joint_identity_sha256(source_content),
-    }
-    probe = {
-        "schema": "prismaquant.joint_aura.probes.v2", "seed_base": seed_base,
-        "n_probes": 4, "calibration_sha256": "c" * 64,
-        "producer_source_sha256": "d" * 64, "source_model": source_model,
-        "distribution": "rademacher", "normalization": "global_kl_fisher",
-        "temperature": 1.0, "arithmetic": joint.arithmetic_identity(torch.float32),
-    }
-    if objective:
-        probe = with_mtp_objective(probe, mtp_objective_identity(mtp_layer=45, sequence_length=512,
-                                                                 n_sequences=512))
-    return probe
-
-
-def _row(name, fmt, signed, probe):
-    operator = {
-        "schema": "prismaquant.joint_aura.operator.v2", "qname": name,
-        "format": fmt, "probe_identity_sha256": joint_aura_rows.joint_identity_sha256(probe),
-        "source_weight": {"content_sha256": joint_aura_rows.joint_identity_sha256({"source": name}),
-                          "shape": [64, 128], "dtype": "torch.bfloat16", "logical_bytes": 2 * PARAMS},
-        "rendered_weight": {"content_sha256": joint_aura_rows.joint_identity_sha256({"render": name, "format": fmt}),
-                            "shape": [64, 128], "dtype": "torch.float32", "logical_bytes": 4 * PARAMS},
-        "activation": joint.activation_identity(fr.get_format("FP8_E4M3"), {}, name),
-        "arithmetic": probe["arithmetic"],
-    }
-    return joint_aura_rows.make_joint_aura_entry(
-        operator_identity=operator, probe_identity=probe,
-        signed_components=[dict(weight=float(x), activation=0.0, mixed=0.0, total=float(x))
-                           for x in signed])
+    from prismaquant import allocator
+    monkeypatch.setattr(allocator, "_mtp_rung_attestation",
+                        lambda *_: lambda unit, name: name != R832)
 
 
 def _payload(*, probe=None, drop=None):
-    """Routed rows at two rates, shared rows at one Tessera rate; BF16 source."""
+    """Routed rows at two rates, shared rows at one rate; BF16 source."""
     probe = probe or _probe()
     costs, wire = {}, {}
     for name in ROUTED:
@@ -123,23 +69,16 @@ def _bytes(fmt_routed, fmt_shared):
     return len(ROUTED) * WIRE_BYTES[fmt_routed] + len(SHARED) * shared
 
 
-# A cost side that varies (about 5% of the cycle across the menu), so the
-# degenerate branch is reached only for want of acceptance data.
-CONSTANTS = {"t_ms": 40.0, "d0_ms": 6.0, "c_ms_per_bit": 0.2, "source": "fixture"}
-
-
-def test_mtp_menu_uses_the_same_measured_rung_input(publication, monkeypatch):
+def test_mtp_menu_uses_the_same_measured_rung_input():
     from prismaquant.glm_mtp_selection import select_mtp_rungs
-    table = _load(publication)
-    monkeypatch.setenv("PRISMAQUANT_TESSERA_MENU", "research")
     unit = ROUTED[0]
-    names = [f"{FAMILY}_R{rate}" for rate in (1024, 1025, 1026, 1027)]
+    names = [R1024, R832, "MXFP8_E4M3"]
     payload = {"schema": "prismaquant.glm_mtp_cost.v1", "mtp_layer": 45,
         "groups": {"g": [unit]}, "params": {unit: PARAMS}, "source_dtype": {unit: "bfloat16"},
         "costs": {unit: {name: _row(unit, name, [1.0] * 4, _probe()) for name in names}},
         "wire_bytes": {unit: dict.fromkeys(names, 500)}}
     selected = select_mtp_rungs(payload, byte_budget=501, constants=CONSTANTS, formats=names,
-        rung_allowability={FAMILY: table}, eligible=lambda _unit, _rung: True)
+        eligible=lambda _unit, rung: rung == R1024)
     assert selected["assignment"] == {unit: names[0]}
     assert selected["unattested_rungs"] == dict.fromkeys(names[1:], 1)
 
@@ -192,7 +131,7 @@ def test_fixed_group_formats_intersect_the_priced_eligible_menu():
     from prismaquant.glm_mtp_selection import select_mtp_rungs
 
     payload = _payload()
-    bf16_wire = "TESSERA_BF16_K1_R1024"
+    bf16_wire = "MXFP8_E4M3"
     for name in ROUTED:
         payload["costs"][name][bf16_wire] = _row(
             name, bf16_wire, [0.040, 0.041, 0.039, 0.040],
@@ -214,7 +153,7 @@ def test_fixed_group_formats_intersect_the_priced_eligible_menu():
                          fixed_formats={"other": bf16_wire})
     with pytest.raises(ValueError, match="missing or ineligible"):
         select_mtp_rungs(payload, byte_budget=budget, constants=CONSTANTS,
-                         fixed_formats={"routed": "TESSERA_E2M1_K2_R896"})
+                         fixed_formats={"routed": "MXFP4"})
     with pytest.raises(ValueError, match="missing or ineligible"):
         select_mtp_rungs(payload, byte_budget=budget, constants=CONSTANTS,
                          fixed_formats=fixed, eligible=lambda _unit, rung: rung != bf16_wire)
@@ -315,13 +254,13 @@ def _write_payload(tmp_path, payload):
     return path, constants
 
 
-def test_allocator_stamps_the_mtp_selection_outside_body_bpp(tmp_path, monkeypatch, publication):
+def test_allocator_stamps_the_mtp_selection_outside_body_bpp(tmp_path, monkeypatch):
     from tests.test_allocator_output_pin_1304 import _stock_inputs
 
     from prismaquant import allocator
 
     _allocator_attestation_fixture(monkeypatch)
-    argv = [*_stock_inputs(tmp_path), *allowability_cli_args(publication)]
+    argv = list(_stock_inputs(tmp_path))
     allocator.main(argv)
     body = json.loads((tmp_path / "layer_config.json").read_text())
 
@@ -354,12 +293,12 @@ def test_allocator_stamps_the_mtp_selection_outside_body_bpp(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("mtp_tp", [None, 1, 2])
-def test_allocator_resolves_one_tp_world_for_body_and_mtp(tmp_path, monkeypatch, publication, mtp_tp):
+def test_allocator_resolves_one_tp_world_for_body_and_mtp(tmp_path, monkeypatch, mtp_tp):
     from prismaquant import allocator, glm_mtp_selection
     from tests.test_allocator_output_pin_1304 import _stock_inputs
 
     _allocator_attestation_fixture(monkeypatch)
-    argv = [*_stock_inputs(tmp_path), *allowability_cli_args(publication)]
+    argv = list(_stock_inputs(tmp_path))
     cost_path = tmp_path / "cost.pkl"
     costs = pickle.loads(cost_path.read_bytes())
     costs["provenance"] = {"tp_degree": 2}
@@ -407,7 +346,7 @@ def test_allocator_refuses_an_mtp_name_the_body_assigned(tmp_path):
                         "--mtp-serve-constants", str(constants)])
 
 
-# PQ #1409: one quantum prices one Tessera rate, so a layer whose attested
+# PQ #1409: one quantum prices one rate, so a layer whose attested
 # rungs sit at two rates is priced by two runs. They merge into one payload.
 
 def _part(payload, rungs, *, probe_sha=None):

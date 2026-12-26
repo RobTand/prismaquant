@@ -46,7 +46,7 @@ def producer_parallelism(plan, frames):
 
 
 def producer_fit(fit, plan, binding=None):
-    """Tessera fits the TP ranks only (serving_parts.per_rank_fit_items); an EP world adds the placement
+    """The runtime fits the TP ranks only (serving_parts.per_rank_fit_items); an EP world adds the placement
     that its export binding authenticates. A fit without a binding is returned unchanged."""
     if fit is None or plan.get("expert_parallel", 1) == 1 or "ep_size" in fit or not binding:
         return fit

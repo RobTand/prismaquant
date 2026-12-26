@@ -1,18 +1,11 @@
 # Constrained Pareto allocation: serving SLOs as a second selection axis
 
-*Ultraplan P5c. Original policy, now archived:
-[`format-speed-policy.md`](../../archive/gridbook_lane_2026-09-02/docs/lanes/nvfp4-cb/format-speed-policy.md)
-§1. Motivating audit: gridbook
-`docs/audits/ultraplan_perf_2026-08-01.md` §6, item P5c.*
-
-The serving-constraint owner remains active. Gridbook was retired on
-2026-09-02. Its measurements and examples below explain the original design;
-they do not describe a supported container or a current serving qualification.
-Sections 6–8 retain that historical example, harness and work list.
+Use measured costs for each deployment. The allocator can reject an infeasible proposal.
+A serving run must establish whether a selected artifact meets its latency limits.
 
 ## 1. The problem, and why it needed a second axis
 
-Policy §1 has always specified production selection as
+The selection problem has one objective and several hard constraints.
 
 ```text
 minimize    predicted_quality_loss(a)
@@ -25,28 +18,13 @@ subject to  exact_whole_artifact_bytes(a) <= B
             backend, shape, TP, fallback and serving-unit coupling are legal
 ```
 
-and, until this work, implemented only the byte line. The audit states the
-consequence in one sentence: *"until P1/P2 land, choosing FP8-CB over vanilla
-NVFP4 at ~4.5 bpw buys quality at a measured 1.44× dense-prefill cost, and the
-allocator should see that trade rather than discover it at the release gate."*
+## 2. Selection rules
 
-The 1.44× is not a tie-break. It is the difference between an artifact that
-meets a deployment's prefill SLO and one that does not, on a decision the
-allocator was making blind.
+**Latency limits.** Reject an assignment that misses a service limit.
+A weighted sum would let a quality gain hide a latency violation.
 
-## 2. What was deliberately NOT done
-
-**No λ.** Latency does not enter the objective — not as a weighted term, not
-as a phase-blended `serve_ms`, not as a soft penalty. Policy §1 forbids it and
-NATIVE-PARITY forbids it. The reason is not stylistic: a λ makes "1.44× slower"
-tradeable against "0.3% worse predicted Δloss" at an exchange rate nobody
-measured, and it silently converts a deployment constraint into a preference.
-An assignment that misses an SLO is **infeasible**, and infeasible is not a
-score.
-
-**No default workload mix.** Policy §1: "no default workload mix hidden in the
-allocator". A mix is a claim about what the deployment runs; the allocator does
-not get to assume one. With no serving constraints supplied, the axis is inert.
+**Workload.** Supply the deployment workload explicitly.
+Without serving constraints, the allocator uses only its usual byte and quality criteria.
 An explicit latency or device-memory constraint requires both the dispatch
 table and mix; incomplete context refuses instead of ignoring the limit.
 The separate measured-runtime-table path keeps its own admission contract.
@@ -56,13 +34,8 @@ unconstrained case are byte-identical and pinned by
 `tests/test_allocator_solver_bins.py` plus the end-to-end identity test in
 `tests/test_allocator_serve_constraints.py`.
 
-**No composition of incommensurable measurements.** Published serving numbers
-are ratios against different denominators: the 27B dense-prefill 1.44× is
-against a native compressed-tensors artifact; the fused mid-M 1.04×/1.26×/1.45×
-are against FP8-CB's *own* expand+GEMM route. Multiplying the two to get "fused
-mid-M vs native" would produce a number that looks measured and is not. The
-schema makes it impossible: each `(phase, M-regime)` arena carries exactly one
-reference route.
+**Reference costs.** Each `(phase, M-regime)` group uses one reference route.
+Ratios from different reference routes cannot establish a measured speedup.
 
 ## 3. The three pieces
 
@@ -89,11 +62,8 @@ Schema `prismaquant.serve_dispatch_table.v1`. Torch-free, stdlib only.
   only published numbers for some lanes) but policy §5 is binding: "Raw
   standalone kernel timing is never served evidence."
 
-The `lane` axis is what P5b made answerable. `FP8_CB_K36` and `FP8_CB_K37` are
-the same format family and the same bpw class; Gridbook 0.7.0 instantiates the
-fused mid-M kernel for one and not the other, permanently (K1.2 resolved to a
-`k % 4 == 0` format+TMA law). They must not be priced identically, and here
-they are not.
+The same format family can select different kernels at different shapes.
+Use the cost measured for the dispatched kernel.
 
 ### 3.2 `prismaquant/serve_constraints.py` — the aggregation and the verdict
 
@@ -201,80 +171,9 @@ Allocator flags (all optional; none supplied ⇒ pre-P5c behaviour):
 `SERVE_PEAK_SCRATCH_BYTES`, all recorded in `STAGE_SETTINGS_ENV`. Setting a
 latency SLO without a dispatch table is refused by name.
 
-## 6. The archived example table
+## 6. Serving validation
 
-`archive/gridbook_lane_2026-09-02/prismaquant/serve_dispatch_tables/gridbook_gb10_2026-08-01.example.json`.
-**Example / proposal data only**, populated exclusively from measurements
-already published in the Gridbook repository, each row citing its source:
-
-| family | phase | arena | lane | cost | source |
-|---|---|---|---|---:|---|
-| NVFP4 | prefill | `dense_prefill_1400` | native | 1.000 | BENCHMARKS 27B speed table (0.746 s TTFT(1400), the reference arm) |
-| FP8_E4M3 | prefill | `dense_prefill_1400` | native | 1.000 | same row — the published "native" artifact is mixed NVFP4/FP8 |
-| **FP8_CB** | prefill | `dense_prefill_1400` | fallback | **1.44** | BENCHMARKS 27B: 1.075 s vs 0.746 s — the audit's headline tax |
-| BF16 | prefill | `dense_prefill_1400` | native | 1.701 | BENCHMARKS 27B: 1.269 s / 0.746 s |
-| NVFP4 | decode | `decode_batch1` | native | 1.000 | BENCHMARKS 27B: 10.26 tok/s, the reference arm |
-| FP8_E4M3 | decode | `decode_batch1` | native | 1.000 | same row |
-| FP8_CB | decode | `decode_batch1` | fallback | 0.999 | BENCHMARKS 27B: 10.26 / 10.27, the slowest end of the published 10.27–10.30 band |
-| BF16 | decode | `decode_batch1` | native | 2.235 | BENCHMARKS 27B: 10.26 / 4.59 |
-| FP8_CB | prefill | `dense_mid_m_{32,64,128}` | fallback | 1.000 | KERNELS — the transient expand+GEMM denominator |
-| FP8_CB | prefill | `dense_mid_m_{32,64,128}` | fused_mid_m | 0.9615 / 0.7937 / 0.6897 | KERNELS: reciprocals of the published 1.04×/1.26×/1.45× |
-| FP8_CB | prefill | `dense_large_m_1400_gemm` | fallback / fused_mid_m | 1.000 / 4.545 | KERNELS: reciprocal of ≈0.22× — the structural ceiling |
-| NVFP4_CB | prefill | `moe_grouped_w13_bf16` | fallback | 1.2104 | BENCHMARKS 2026-08-01 DSV4 microbenchmark: 6.471 / 5.346 ms warm (the published 0.826×, inverted) |
-| NVFP4_CB | prefill | `moe_grouped_w2_bf16` | fallback | 1.0868 | same section, w2: 2.792 / 2.569 ms warm (0.920×, inverted) |
-
-Two absences are deliberate and stated in the table's own notes:
-
-* **NVFP4_CB has no whole-model row.** No published measurement gives the
-  default fp4-CB BF16-bridge quality path a whole-artifact TTFT or decode
-  number. Its only published timings are the two MoE grouped-GEMM
-  microbenchmarks, which are `operator_ms` and therefore never SLO-eligible.
-  Consequence: an assignment containing NVFP4_CB cannot be certified against a
-  prefill or decode SLO from this table, and the evaluator refuses instead of
-  interpolating. That is the honest state of the record.
-* **MoE expand ≈35% of MoE layer time at Laguna scale** is a *share*, not a
-  ratio against a named reference route, so it is a note rather than a row.
-
-## 7. P5d: the archived D0.3 exact-rate harness
-
-`prismaquant/d03_exact_rate.py` and `scripts/run_d03_exact_rate.sh`, both under
-`archive/gridbook_lane_2026-09-02/`, ran the two experiments the Gridbook
-ROADMAP D0.3 named, with the P5a pricing and these
-stamps: (i) `FP8_CB_K36` vs vanilla `NVFP4` on dense units at matched exact
-whole-artifact bytes; (ii) below 4.5 bpw, byte-neutral sweeps whose NVFP4
-promotions are funded by cheaper CB rungs elsewhere.
-
-It **prepares** release-gate evidence; it does not constitute it. Its two
-refusals are the point:
-
-* **No cross-family verdict** when P5a's band check failed — suppressing that
-  verdict is the check's entire purpose, and printing it "with a caveat" would
-  defeat it.
-* **No quality verdict** when the two arms miss the ≤0.1% whole-artifact
-  byte-match target policy §5 already names (the threshold the published 0.6B
-  endpoint pair missed at +0.154%).
-
-Packed-expert vanilla NVFP4 is **excluded** from the contest and the exclusion
-is recorded in every report: the producer profile denies stock NVFP4/FP8 on
-packed expert stacks because no stock-compressed-tensors packed-expert emit
-path exists, and building one is out of scope under the one-payload /
-no-new-packer rule. Unlocking it is gridbook **D0.2**.
-
-## 8. Historical work list at the time of this design
-
-The retired Gridbook-specific items are retained as history. They are not a
-request to restore that lane. Current supported lanes require their own
-measured dispatch inputs and serving qualification.
-
-1. **Real measured tables.** The shipped example is a worked demonstration on
-   published 27B/DSV4 numbers. A deployment needs its own table on its own
-   hardware, model and workload — A5 (baseline transfer) is otherwise doing all
-   the work.
-2. **The NVFP4_CB whole-model hole.** Until the fp4-CB quality path has a
-   published whole-artifact TTFT/decode measurement, the constraint axis cannot
-   certify any assignment containing it. Closing that hole is a measurement
-   task, not a modelling one.
-3. **Policy §7 item 4**, now the gating question: do per-layer timing tables
-   predict end-to-end ranks? The constraint axis is only as predictive as the
-   answer.
-4. **The served protocol.** Nothing here promotes anything.
+Measure each route on the deployment hardware, model and workload.
+Reject a proposal if any selected route lacks an applicable measurement.
+Check predicted ranks against end-to-end runs with the same input requests.
+Keep prefill, decode and memory limits separate.

@@ -25,9 +25,7 @@ The output is a ``prismaquant.glm_mtp_cost.v1`` payload, the input of the
 allocator's MTP path (``glm_mtp_selection``). BF16 passthrough is not a priced
 row; the selection adds it where the source is BF16.
 
-``tessera_joint_aura run`` calls :func:`compute_mtp_cost` for a plan whose
-``source_scope`` is ``mtp``, after the same prepared-cache checks as a body
-run.
+:func:`run_mtp_scope` measures the MTP layer with a prepared production cache.
 """
 from __future__ import annotations
 
@@ -350,7 +348,7 @@ def compute_mtp_cost(model, embed_tokens, lm_head, calibration_ids, hidden_state
 def run_mtp_scope(runner, *, config, data, production_cache, calibration_ids, calibration,
                   source_model, projection_backend, operator_windows, device_bytes,
                   read_ahead_bytes=256 << 20, progress=None, measurement_formats=None) -> dict:
-    """``tessera_joint_aura run`` over the ``mtp`` source scope.
+    """Measure joint costs for the MTP source scope.
 
     ``runner`` is the scoped source runner, whose model is the MTP layer
     under its checkpoint name. Installs that layer, reads the embedding and
@@ -392,7 +390,7 @@ def run_mtp_scope(runner, *, config, data, production_cache, calibration_ids, ca
     if getattr(model, "layer", None) is None or int(model.layer.layer_idx) != layer:
         raise RuntimeError("the scoped source model is not the MTP layer")
 
-    from .tessera_calibration_cache import prepare_source_owner
+    from .calibration_capture_cache import prepare_source_owner
 
     owner = prepare_source_owner(config, data)
     try:

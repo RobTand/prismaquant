@@ -256,7 +256,7 @@ def test_streamed_source_packs_bounded_fp8_expert_reads(tmp_path, monkeypatch, p
     """One CPU, 8 routed experts. Check scaled BF16 slices and the complete source witness."""
     from safetensors.torch import save_file
     from transformers import DeepseekV3Config, DeepseekV3ForCausalLM
-    from prismaquant.tessera_calibration_cache import CaptureSourceAuthentication
+    from prismaquant.calibration_capture_cache import CaptureSourceAuthentication
     from prismaquant.dev_mode import CERTIFIED_VALUE, DEV_MODE_ENV
     from prismaquant.model_runtime import genuine_weight_initialization
 

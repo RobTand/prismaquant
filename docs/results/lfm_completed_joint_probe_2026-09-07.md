@@ -69,7 +69,7 @@ utilization nor this single-run wall time establishes saturation or a speedup.
 ## Evidence and next stage
 
 All relative evidence paths below are beneath
-`/mnt/shared/tessera-measurements/first-model-20260907/full-model-joint-aura/run-03/`.
+`first-model-20260907/full-model-joint-aura/run-03/`.
 The original report is retained there as `final-cost-report-01.md`:
 
 - `run/joint-cost.pkl`, `run/results.json`, `run/source-transition.json`.

@@ -17,7 +17,7 @@ runtime code, defaults, format menu, serving gate, or tolerance changed.
 
 - Helper commit: `a833c18db12c734bf981c4d16880f449669879d4`.
   Runtime under test: `34388d2bfeea0e76830645aab92d15132f766bcf`.
-- Actual census: `/mnt/shared/tessera-measurements/glm-canonical-census-20260908/workspace/census.json`,
+- Actual census: `glm-canonical-census-20260908/workspace/census.json`,
   SHA-256 `b63f7bf6c4320714b4ceb38fbd6996e032e0f0c9b82ac2a30a8337d846e358fd`.
 - Resource ledger: `reuse-plan-01/resource-ledger.v2.json` under that shared
   measurement root, SHA-256
@@ -139,7 +139,7 @@ of those native checks.
   [window 0 audit](window-0-profile-audit.json) and
   [window 1 audit](window-1-profile-audit.json).
 - Shared raw artifact root:
-  `/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-statistics-scale-01/native-01/`.
+  `glm-canonical-census-20260908/joint-statistics-scale-01/native-01/`.
   `result.json` is 12,622,055 bytes, SHA-256
   `58e237a0d2df0864981fa94efbb8050a755bdbd0a9f18f49a51af2344a59f389`.
   The result retains sampled values, all projected terms, target rosters,

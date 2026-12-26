@@ -10,7 +10,7 @@ from experiments.glm_shared_input_replay import (
 )
 from prismaquant import routed_experts, production_weight_cache
 from prismaquant.routed_experts import profile_declared_packed_expert_projections
-from prismaquant.tessera_calibration_forward import capture_activation_statistics
+from prismaquant.calibration_forward import capture_activation_statistics
 
 
 class Lfm2MoeExperts(nn.Module):

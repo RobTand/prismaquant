@@ -1,143 +1,7 @@
-"""Serving-lane eligibility, ATTESTED from the pinned runtime's own contract.
+"""Validate serving contexts and explicit lane evidence.
 
-Principle 14: a claim about another runtime is *derived from a machine-readable
-table the pinned runtime publishes, or refused*. This module is the consumption
-half of that rule. It never encodes what a serving runtime does; it reads what
-that runtime *says* it does, from the packaged ``runtime_contract.json`` its
-installed distribution carries, and reports ``UNATTESTED`` when the pinned
-release publishes no claim covering a unit.
-
-The live publisher is Tessera's own vLLM plugin (``tessera.serving``). Until
-2026-09-02 it was the Gridbook codebook plugin, and this module was named
-``gridbook_lane_eligibility``; the Gridbook lane was retired that day (Rob:
-"put Tessera in PrismaQuant and remove Gridbook") and the module was renamed
-to the neutral name it should always have had. See
-``archive/gridbook_lane_2026-09-02/README.md``.
-
-Why this exists (the measured defect, on the retired lane). The shipped DSv4
-87 GB codebook artifact carried 11 routed FP8-CB layers whose
-``gate_proj``/``up_proj`` bound distinct learned codebooks. That runtime's
-persistent-B prefill lane refused per-role split books, so those layers took
-the announced expand+grouped-bridge route above the token threshold. Nothing in
-the producer knew: no serving-profile lane declared a structured
-``route_status``, so eligibility was not a gate input and a user discovered it
-at serve time. Its twin on the vanilla-vLLM lane is
-``units_on_fallback_route=0`` -- vacuous, because no spec declares route status
-at all, so the counter is reachable only by never having looked. (That counter
-is retired (#1377): ``route_status_counts`` is the provenance's one route
-answer, and it counts ``no_declared_lane`` rather than reading it as clean.)
-
-The shape of the fix is therefore as important as the values:
-
-* Verdicts are NEVER literals in this repository. A serving-profile lane
-  declares which eligibility key it consults; the verdict is resolved here from
-  the pinned contract.
-* Absence is LOUD and typed. When the pinned contract publishes no eligibility
-  table every unit resolves to :data:`ROUTE_STATUS_UNATTESTED`, and the
-  provenance payload omits the backed/fallback counters entirely rather than
-  reporting them as zero. A vacuous zero must be unrepresentable.
-* Route status alone never removes an honestly priced rung from the allocator's
-  menu (principle 1). It gates EXPORT, per artifact, per principle 9.
-
-Schemas v3/v4/v5, and why absence carries the whole weight
----------------------------------------------------
-``tessera.lane-eligibility.v3`` is a **closed-world cell table**. It declares
-``platforms``, ``regimes``, ``structures`` and a list of ``cells``, each cell
-naming exactly one ``(platform, family, structure, regime)`` and the rung set it
-covers -- ``rungs`` (codebook K) for a ``cb_product`` family, ``rungs_q256``
-(body bits per 256 weights) for a RATE-addressed family. Which discriminator a
-cell uses is NOT a key on the cell: it is decided by whether the cell's family
-appears in ``formats[]`` with a rate-addressed ``kind``
-(:data:`RATE_ADDRESSED_FORMAT_KINDS`), exactly as the publisher's own
-validator decides it.
-
-``tessera.lane-eligibility.v4`` adds a required non-empty ``executes`` set of
-``{symbol, decoder}`` launches and makes residency an explicit resolution
-axis. A caller must name a residency; two cells in the same scope may never
-claim the same residency. The published serve flag selects that axis, and the
-family's ``residency_modes`` bounds it. Legacy v3 tables retain their original
-resolution semantics and never acquire fabricated launch claims.
-
-``tessera.lane-eligibility.v5`` additionally requires every cell to name its
-exact image digest and execution-mode scope. Missing target context is
-unattested, never a request to use the global dense image or another cell.
-
-``tessera.lane-eligibility.v6`` requires every cell to carry ``evidence``
-(a derived grade, KL receipts, a greedy smoke's status) and the vLLM/torch
-versions it was measured under. ``v7`` (Tessera #195) adds the smoke's
-``control`` -- the reference it was compared against -- and an
-``attribution`` derived from it. ``v8`` (Tessera #198) adds
-``evidence.artifact``, the encoder scope of the KL: which commit wrote the
-bytes it was measured on, and whether a later encoder reproduces them.
-Each schema names the fields this reader consumes, and each is required at
-its own schema; see :func:`parse_cell_evidence` and, for what the reader
-DECIDES on, :func:`cell_evidence_admits`.
-
-Additive fields (#1548). A field or block this reader does not know is
-accepted and never read, so a Tessera release that adds one does not break
-this reader. A producer that adds a field an old reader may not skip lists it
-in the object's ``must_understand`` array, and this reader then refuses the
-table. Both rules live in :mod:`prismaquant.record_fields`. The ``requires``
-predicate is the exception: every key in it is a condition, so an unknown
-requirement is still refused (:func:`parse_lane_claim`).
-
-The lane predicate (contract v20, Tessera #264)
------------------------------------------------
-A cell names the LAUNCHES it executes (``executes[].decoder``); since
-contract v20 the contract also publishes, per ``native_extensions[]`` row, a
-``lane`` block naming the decoder that extension serves and -- for the
-window-GEMV kernel -- ``requires``, the predicate a unit's WIRE must satisfy
-for the kernel to read it (column rates, window bits, body, plane, no release
-overrides, no diagonals, no rotation, no start state, a scalar grid).  The
-loader refuses a unit that fails it, so a producer that selected such a unit
-would ship bytes whose serve substitutes or refuses.  This reader parses the
-predicate closed at Tessera's own vocabulary (:func:`parse_lane_claim`) and
-:func:`cell_lane_admits` decides it for a cell -- by handing THIS producer's
-planned wire (``tessera_wire_plan.planned_wire_facts``) to Tessera's own
-decision core (``tessera.metadata.decide_lane_requirements``).  The
-rule has one home and it is not in this repository; what lives here is the
-facts and the refusal.  A lane launch is made only at a rung the lane admits:
-since contract v42 a cell can name a lane launch beside a lane-free one (the
-fused routed pair beside the compact adapter), and where the lane refuses the
-plan the cell admits on the launches left (:func:`cell_rung_launches`, PQ
-#1274).
-
-One parser, and why the vocabulary is wider than one publisher
----------------------------------------------------------------
-``gridbook.lane-eligibility.v3`` was the same wire format from the retired
-lane, and this parser served both. What remains of that is vocabulary, not a
-second authority: the ``cb_product`` kind, its ``rungs`` discriminator and the
-``tcq_trellis`` rate-addressed kind are still parsed, because they are the
-closed-world grammar a v3 table is written in, and a parser that silently
-dropped a kind would mis-read a table rather than refuse it. Only
-:data:`LANE_ELIGIBILITY_SCHEMAS` decides whose tables are accepted, and since
-2026-09-02 that set names Tessera alone.
-
-The publisher's cell status vocabulary is ``backed | backed_with_serve_flag |
-fallback``. There is deliberately **no ``unbacked`` cell**: a runtime does not
-enumerate what it cannot serve, so the ONLY negative signal a v3 table carries
-is *absence* -- no cell names this platform, this family, this rung. This
-module therefore resolves an uncovered unit to :data:`ROUTE_STATUS_UNATTESTED`
-rather than inventing ``unbacked`` from silence, and the export gate fails
-closed on an unattested unit whose family the contract governs. A parser that
-silently admitted an unlisted rate would turn the one negative signal the table
-has into no signal at all.
-
-Scope, derived rather than typed. A unit is *in scope* when its payload family
-appears in the pinned contract's ``formats[]`` table -- that is the runtime
-saying "I decode these bytes", so its eligibility table is the authority for
-them. BF16, a SOURCE passthrough and a stock compressed-tensors rung derive no
-family, land out of scope, and are counted and reported rather than refused.
-The scope test comes from the published table, never from a list typed here.
-
-Vocabulary note. Principle 9's lane enum is
-``backed | backed_with_serve_flag | unbacked``; this module uses it verbatim,
-plus ``unattested`` for the no-claim state and, at *regime* granularity only,
-``fallback`` for a route that serves by an announced non-native path.
-``allocator_candidates.ROUTE_STATUS_*`` is a DIFFERENT and older tri-state
-(``backed | pending | blocked``) describing source-passthrough contracts; the
-two are deliberately not unified here -- one describes a passthrough rung's
-audit state, the other a lane's executed route under the pinned release.
+A cell can only establish the launch and scope that its measurements cover.
+Retired producer rules have no local fallback.
 """
 from __future__ import annotations
 
@@ -156,37 +20,28 @@ from .activation_operators import (
 )
 
 
-#: Schema of the eligibility table PrismaQuant consumes, published by Tessera's
-#: own vLLM plugin
-#: (``tessera.serving``, entry point ``tessera``, ``quant_method: "tessera"``).
-#: v4 adds launches/residency; v5 adds exact runtime image/execution scope;
-#: v10 turns each ``platforms`` entry from a bare key into an object that
-#: states the platform's backend and what it EXECUTES per family (Tessera
-#: #456, contract v23), so the table can say a family has no native route
-#: on a device before any cell on that device exists.
+#: The PQX eligibility table adds launches and residency in v4 and runtime
+#: scope in v5. The v10 platform entries declare the backend and the
+#: execution contract of each family, even on devices without cells.
 #: The parser owns these grammars; plugin requirements remain optional only
 #: for explicitly identified legacy v3 tables.
 #:
-#: Until 2026-09-02 this set also carried ``gridbook.lane-eligibility.v3``, the
-#: same wire format published by the retired Gridbook codebook lane. That lane
-#: was removed with Rob's decision to put Tessera in PrismaQuant and remove
-#: Gridbook; see ``archive/gridbook_lane_2026-09-02/README.md``.
-LANE_ELIGIBILITY_SCHEMA_TESSERA_V12 = "tessera.lane-eligibility.v12"
-LANE_ELIGIBILITY_SCHEMA_TESSERA_V11 = "tessera.lane-eligibility.v11"
-LANE_ELIGIBILITY_SCHEMA_TESSERA_V10 = "tessera.lane-eligibility.v10"
-LANE_ELIGIBILITY_SCHEMA_TESSERA_V9 = "tessera.lane-eligibility.v9"
-LANE_ELIGIBILITY_SCHEMA_TESSERA_V8 = "tessera.lane-eligibility.v8"
-LANE_ELIGIBILITY_SCHEMA_TESSERA_V7 = "tessera.lane-eligibility.v7"
-LANE_ELIGIBILITY_SCHEMA_TESSERA_V6 = "tessera.lane-eligibility.v6"
-LANE_ELIGIBILITY_SCHEMA_TESSERA_V5 = "tessera.lane-eligibility.v5"
-LANE_ELIGIBILITY_SCHEMA_TESSERA_V4 = "tessera.lane-eligibility.v4"
-LANE_ELIGIBILITY_SCHEMA_TESSERA_LEGACY_V3 = "tessera.lane-eligibility.v3"
+LANE_ELIGIBILITY_SCHEMA_V12 = "pqx.lane-eligibility.v12"
+LANE_ELIGIBILITY_SCHEMA_V11 = "pqx.lane-eligibility.v11"
+LANE_ELIGIBILITY_SCHEMA_V10 = "pqx.lane-eligibility.v10"
+LANE_ELIGIBILITY_SCHEMA_V9 = "pqx.lane-eligibility.v9"
+LANE_ELIGIBILITY_SCHEMA_V8 = "pqx.lane-eligibility.v8"
+LANE_ELIGIBILITY_SCHEMA_V7 = "pqx.lane-eligibility.v7"
+LANE_ELIGIBILITY_SCHEMA_V6 = "pqx.lane-eligibility.v6"
+LANE_ELIGIBILITY_SCHEMA_V5 = "pqx.lane-eligibility.v5"
+LANE_ELIGIBILITY_SCHEMA_V4 = "pqx.lane-eligibility.v4"
+LANE_ELIGIBILITY_SCHEMA_LEGACY_V3 = "pqx.lane-eligibility.v3"
 
 #: The legacy v10 schema alias. It is not the active pin or the accepted
 #: grammar roster. Scope is a property the authoritative set answers, not a
 #: single constant: see :data:`SCOPED_LANE_SCHEMAS`. Keeping an old alias
 #: must never silently demote another supported grammar to unscoped.
-LANE_ELIGIBILITY_SCHEMA_TESSERA = LANE_ELIGIBILITY_SCHEMA_TESSERA_V10
+LANE_ELIGIBILITY_SCHEMA = LANE_ELIGIBILITY_SCHEMA_V10
 
 #: The schemas whose cells carry a per-cell runtime scope, so an explicit
 #: serving context (image + execution mode) can be matched rather than
@@ -197,64 +52,64 @@ LANE_ELIGIBILITY_SCHEMA_TESSERA = LANE_ELIGIBILITY_SCHEMA_TESSERA_V10
 #: widened the PLATFORM entry and left every cell byte-identical, which is
 #: why it belongs in this set and in each evidence set below.
 SCOPED_LANE_SCHEMAS = frozenset({
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V12,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V11,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V5,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V6,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V7,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V8,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V9,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V10,
+    LANE_ELIGIBILITY_SCHEMA_V12,
+    LANE_ELIGIBILITY_SCHEMA_V11,
+    LANE_ELIGIBILITY_SCHEMA_V5,
+    LANE_ELIGIBILITY_SCHEMA_V6,
+    LANE_ELIGIBILITY_SCHEMA_V7,
+    LANE_ELIGIBILITY_SCHEMA_V8,
+    LANE_ELIGIBILITY_SCHEMA_V9,
+    LANE_ELIGIBILITY_SCHEMA_V10,
 })
 
 #: The schemas whose cells carry a required ``evidence`` block (v6 and every
 #: grammar after it), the ones whose ``smoke`` names its control and derived
-#: attribution (v7, Tessera #195) and the ones whose evidence names the
-#: artifact and encoder its KL was measured on (v8, Tessera #198). Each is a
+#: attribution (v7, runtime #195) and the ones whose evidence names the
+#: artifact and encoder its KL was measured on (v8, runtime #198). Each is a
 #: set and not an ``== V6`` so that the NEXT bump cannot silently demote the
 #: grammar it succeeds to "publishes no evidence".
 EVIDENCE_LANE_SCHEMAS = frozenset({
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V12,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V11,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V6,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V7,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V8,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V9,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V10,
+    LANE_ELIGIBILITY_SCHEMA_V12,
+    LANE_ELIGIBILITY_SCHEMA_V11,
+    LANE_ELIGIBILITY_SCHEMA_V6,
+    LANE_ELIGIBILITY_SCHEMA_V7,
+    LANE_ELIGIBILITY_SCHEMA_V8,
+    LANE_ELIGIBILITY_SCHEMA_V9,
+    LANE_ELIGIBILITY_SCHEMA_V10,
 })
 ATTRIBUTED_SMOKE_LANE_SCHEMAS = frozenset({
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V12,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V11,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V7,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V8,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V9,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V10,
+    LANE_ELIGIBILITY_SCHEMA_V12,
+    LANE_ELIGIBILITY_SCHEMA_V11,
+    LANE_ELIGIBILITY_SCHEMA_V7,
+    LANE_ELIGIBILITY_SCHEMA_V8,
+    LANE_ELIGIBILITY_SCHEMA_V9,
+    LANE_ELIGIBILITY_SCHEMA_V10,
 })
 ENCODER_SCOPED_LANE_SCHEMAS = frozenset({
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V12,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V11,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V8,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V9,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V10,
+    LANE_ELIGIBILITY_SCHEMA_V12,
+    LANE_ELIGIBILITY_SCHEMA_V11,
+    LANE_ELIGIBILITY_SCHEMA_V8,
+    LANE_ELIGIBILITY_SCHEMA_V9,
+    LANE_ELIGIBILITY_SCHEMA_V10,
 })
 
 #: The schemas whose ``smoke`` carries a ``record`` -- the rule a status was
 #: derived by, the instrument that applied it, and the (prompt, form,
-#: interface) rows it was applied to (v9, Tessera #327).  On these tables the
-#: status and the attribution are RE-DERIVED through Tessera's own functions
+#: interface) rows it was applied to (v9, runtime #327).  On these tables the
+#: status and the attribution are RE-DERIVED through the producer's functions
 #: rather than through a rule restated here; see :func:`_parse_smoke_record`.
 #: v10 republishes the same ten cells byte for byte, so it carries the
 #: record too -- a set v10 were missing from would read an attested cell as
 #: one that publishes no evidence.
 RECORDED_SMOKE_LANE_SCHEMAS = frozenset({
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V12,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V11,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V9,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V10,
+    LANE_ELIGIBILITY_SCHEMA_V12,
+    LANE_ELIGIBILITY_SCHEMA_V11,
+    LANE_ELIGIBILITY_SCHEMA_V9,
+    LANE_ELIGIBILITY_SCHEMA_V10,
 })
 
 #: The schemas whose ``platforms`` entries are OBJECTS rather than bare keys
-#: (v10, Tessera #456). Under v9 and earlier the value was never read: the
+#: (v10, runtime #456). Under v9 and earlier the value was never read: the
 #: only thing a platform key answered was whether a cell could name it, so the
 #: single way to say anything about a device was to have served on it. v10
 #: lets the document state what a platform EXECUTES per family before any cell
@@ -262,21 +117,16 @@ RECORDED_SMOKE_LANE_SCHEMAS = frozenset({
 #: measured platform fact principle 9's carve-out turns on, and the reason
 #: this bump is not additive.
 PLATFORM_AXIS_LANE_SCHEMAS = frozenset({
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V12,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V11,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V10,
+    LANE_ELIGIBILITY_SCHEMA_V12,
+    LANE_ELIGIBILITY_SCHEMA_V11,
+    LANE_ELIGIBILITY_SCHEMA_V10,
 })
 
-#: The backends a platform entry may declare. TRANSCRIBED from the publisher's
-#: own validator (``tessera.serving.contract.PLATFORM_BACKENDS``), closed the
-#: same way :data:`CELL_ROUTE_STATUSES` is. The device TYPE cannot answer this
-#: question: a ROCm torch reports ``device.type == "cuda"`` for an AMD device.
+#: The runtime contract declares the backend. On ROCm, torch reports
+#: ``device.type == "cuda"`` even for an AMD device.
 PLATFORM_BACKENDS = frozenset({"cuda", "hip"})
 
-#: The key that names the hardware, one per backend, and exactly one is
-#: present. A CUDA platform is a compute capability and a HIP platform is a
-#: gcnArchName; an entry carrying both would be two devices under one key.
-#: Transcribed from ``tessera.serving.contract.PLATFORM_ARCH_KEYS``.
+#: A platform must name exactly one hardware architecture for its backend.
 PLATFORM_ARCH_KEYS = {"cuda": "compute_capability", "hip": "gcn_arch"}
 
 #: Keys a platform entry may carry beyond the required ones. They describe the
@@ -296,32 +146,32 @@ PLATFORM_EXECUTES_UNSTATED = "unstated"
 #: repository was not handed, and an unlisted version is not treated as a
 #: subset of either supported grammar (see ``_parse_table``).
 LANE_ELIGIBILITY_SCHEMAS = frozenset({
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V12,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V11,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V10,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V9,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V8,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V7,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V6,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V5,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V4,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_LEGACY_V3,
+    LANE_ELIGIBILITY_SCHEMA_V12,
+    LANE_ELIGIBILITY_SCHEMA_V11,
+    LANE_ELIGIBILITY_SCHEMA_V10,
+    LANE_ELIGIBILITY_SCHEMA_V9,
+    LANE_ELIGIBILITY_SCHEMA_V8,
+    LANE_ELIGIBILITY_SCHEMA_V7,
+    LANE_ELIGIBILITY_SCHEMA_V6,
+    LANE_ELIGIBILITY_SCHEMA_V5,
+    LANE_ELIGIBILITY_SCHEMA_V4,
+    LANE_ELIGIBILITY_SCHEMA_LEGACY_V3,
 })
 
-#: The residency vocabulary in Tessera's v4 flag grammar. Each format row
+#: The residency vocabulary in the producer's v4 flag grammar. Each format row
 #: publishes the subset its route supports; no cell can widen that subset.
-TESSERA_RESIDENCY_MODES = frozenset({"resident", "streamed"})
-TESSERA_EXECUTION_MODES = ("eager", "compiled")
-TESSERA_GRAPH_MODES = ("none", "full_replay")
+SERVING_RESIDENCY_MODES = frozenset({"resident", "streamed"})
+SERVING_EXECUTION_MODES = ("eager", "compiled")
+SERVING_GRAPH_MODES = ("none", "full_replay")
 _LAUNCH_SCHEMAS = frozenset({
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V4,
+    LANE_ELIGIBILITY_SCHEMA_V4,
 } | SCOPED_LANE_SCHEMAS)
 #: The schemas whose cells derive rule coverage from an ``allowable_rungs``
 #: window rule (v11) and keep that coverage beside the census rungs. v12
 #: inherits the rule and adds per-launch census scopes beside it.
 _RULE_COVERAGE_SCHEMAS = frozenset({
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V12,
-    LANE_ELIGIBILITY_SCHEMA_TESSERA_V11,
+    LANE_ELIGIBILITY_SCHEMA_V12,
+    LANE_ELIGIBILITY_SCHEMA_V11,
 })
 #: ``[host[:port]/]path@sha256:<64 hex>`` in the distribution reference
 #: grammar, lowercase only: a registry port (1..65535) is part of a pinnable name.
@@ -337,12 +187,7 @@ _DIGEST_IMAGE = re.compile(
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
-#: Schema of the provenance payload this module produces. It was
-#: ``prismaquant.cb_route_attestation.v2`` until 2026-09-02, when the Gridbook
-#: codebook lane was retired: the name and its ``gridbook_serving_*`` fields
-#: both named a runtime that no longer has a lane here, and the only reader of
-#: those fields (``cb_route_status_gate``) went into the archive with it, so
-#: the rename costs no shipped artifact a reader.
+#: Schema of the route evidence this reader produces.
 ROUTE_ATTESTATION_SCHEMA = "prismaquant.lane_route_attestation.v3"
 
 # --- Principle 9's lane vocabulary, verbatim. -------------------------------
@@ -388,12 +233,8 @@ CELL_QUALIFICATIONS = frozenset({
 })
 
 # --- Schema v6: what EVIDENCE a cell rests on ------------------------------
-#: Transcribed from the publisher's own validator
-#: (``tessera.serving.contract.EVIDENCE_KL_KINDS`` /
-#: ``EVIDENCE_SMOKE_STATUSES`` / ``EVIDENCE_GRADES``), closed the same way
-#: :data:`CELL_ROUTE_STATUSES` is. A grade or status this reader does not know
-#: is a table it was not handed, and guessing at one is how an unmeasured cell
-#: gets read as a measured one.
+#: Use the published runtime contract's closed sets. An unknown grade or
+#: status cannot establish that a cell was measured.
 EVIDENCE_KL_KIND_TOPK_LOWER_BOUND = "topk_intersection_lower_bound"
 EVIDENCE_KL_KIND_FULL_VOCAB = "full_vocab"
 EVIDENCE_KL_KIND_GRAPH_EQUALITY = "graph_equality"
@@ -421,15 +262,11 @@ EVIDENCE_SMOKE_STATUSES = frozenset({
 #: instead of a new branch at every call site.
 EVIDENCE_SMOKE_REFUSALS = frozenset({EVIDENCE_SMOKE_REPETITIVE})
 
-# --- Schema v7 (Tessera #195): the CONTROL a greedy smoke was compared to ---
-#: Transcribed from ``tessera.serving.contract.EVIDENCE_CONTROL_REFERENCES`` /
-#: ``EVIDENCE_CONTROL_OUTCOMES`` / ``EVIDENCE_SMOKE_ATTRIBUTIONS`` /
-#: ``EVIDENCE_CONTROL_KEYS``. A smoke's ``control`` is either ``null`` (nobody
-#: ran the reference) or ``{reference, outcome, receipt}``: the same prompt,
-#: byte for byte, against the unquantised source the route is a quantisation
-#: of, under the smoke's own runtime and execution mode. ``outcome`` says
-#: whether the reference returned the SAME completion -- and nothing about
-#: whether the reference was healthy, which no string comparison decides.
+# --- Schema v7 (runtime #195): the CONTROL a greedy smoke was compared to ---
+#: A null control means no reference run. Otherwise the reference used
+#: the same prompt, runtime and execution mode on the unquantised source.
+#: The outcome records whether the completions matched. It cannot establish
+#: the quality of the reference.
 EVIDENCE_CONTROL_BF16_SOURCE = "bf16_source"
 EVIDENCE_CONTROL_REFERENCES = frozenset({EVIDENCE_CONTROL_BF16_SOURCE})
 EVIDENCE_OUTCOME_IDENTICAL = "identical_completion"
@@ -456,14 +293,10 @@ EVIDENCE_SMOKE_ATTRIBUTIONS = frozenset({
     EVIDENCE_ATTRIBUTION_NOT_SHARED,
 })
 
-# --- Schema v8 (Tessera #198): the ENCODER the evidence is scoped to --------
-#: Transcribed from ``tessera.serving.contract.EVIDENCE_PAYLOAD_RELATIONS`` /
-#: ``EVIDENCE_WEIGHT_ERROR_RELATIONS``. ``evidence.artifact`` is ``null`` when
-#: no encoder-reproduction comparison was recorded; otherwise it names the
-#: historical artifact a cell's KL was measured on, the encoder commit that
-#: wrote it, and a SINGLE-UNIT re-encode screen at a later commit: whether the
-#: payload bytes came out identical and how the weight SSE moved. It is a
-#: weight-space screen and never served KL; it never changes the grade.
+# --- Schema v8 (runtime #198): the ENCODER the evidence is scoped to --------
+#: When present, ``evidence.artifact`` identifies the artifact used for KL,
+#: its encoder commit, and a later single-unit re-encode comparison.
+#: Payload equality and weight SSE do not change the served KL grade.
 EVIDENCE_PAYLOAD_IDENTICAL = "identical"
 EVIDENCE_PAYLOAD_DIFFERENT = "different"
 EVIDENCE_PAYLOAD_RELATIONS = frozenset({
@@ -500,21 +333,19 @@ EVIDENCE_RECEIPT_ROOT = "docs/measurements/"
 EVIDENCE_NUMERICS_ROOT = "docs/measurements/numerics/"
 ARITHMETIC_SCOPE = "measured_m_configurations_only"
 
-#: ``native_extensions[].lane`` (contract v20, Tessera #264): the decoder an
+#: ``native_extensions[].lane`` (contract v20, runtime #264): the decoder an
 #: extension serves and, optionally, ``requires`` -- the predicate a unit's
 #: wire must satisfy for that kernel to read it. The vocabulary below is
-#: transcribed from Tessera's own contract validator
-#: (``tessera.serving.contract.LANE_FIELDS`` / ``LANE_REQUIREMENT_FIELDS``)
-#: and CLOSED here: a requirement outside it is refused by name, never
+#: closed. Reject unknown requirements.
 #: skipped, because a gate that skipped a published condition would call a
 #: unit selectable that the loader refuses. This is vocabulary, not the rule:
-#: the DECISION is Tessera's ``scheme.decide_lane_requirements`` and
+#: the DECISION is the producer's ``scheme.decide_lane_requirements`` and
 #: :func:`cell_lane_admits` calls it rather than restating it.
 LANE_FIELDS = frozenset({"decoder", "requires"})
 LANE_REQUIREMENT_FIELDS = (
     "column_rates", "window_bits", "body", "plane", "release_overrides",
     "diagonals", "rotation", "start_state", "grid_arities",
-    # Tessera v45: the rates the ROUTED-EXPERT launch reaches, a subset of
+    # Contract v45: the rates the ROUTED-EXPERT launch reaches, a subset of
     # ``column_rates`` (the gate/up launch's two tables do not fit the
     # target's shared memory at the higher rates).  STRUCTURE-scoped: decided
     # only for a ``routed_moe`` unit, over the unit's stated structure.
@@ -526,7 +357,7 @@ LANE_REQUIREMENT_LISTS = frozenset({
 #: JSON booleans: whether the lane reads units that CARRY the thing.
 LANE_REQUIREMENT_CARRIES = frozenset({"release_overrides", "diagonals", "start_state"})
 #: Checkpoint-dialect spellings, exactly as ``formats[].attested_wire`` and
-#: the lane predicate publish them; Tessera's ``route_wire_spelling`` maps
+#: the lane predicate publish them; the producer's ``route_wire_spelling`` maps
 #: them onto its manifest names at decision time.
 LANE_ROTATION_STATES = frozenset({"none", "r_in_only"})
 LANE_BODIES = frozenset({"tcq", "window"})
@@ -542,15 +373,12 @@ STRUCTURES = frozenset({STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE})
 #: lane cell -- a cell's rung vocabulary follows from its family's kind.
 FORMAT_KIND_CB_PRODUCT = "cb_product"
 FORMAT_KIND_TCQ_TRELLIS = "tcq_trellis"
-#: Tessera's discriminator for the same idea: a family addressed by a RATE
-#: (body bits per 256 weights), not by a codebook size. ``tcq_trellis`` is
-#: the retired lane's spelling of it and ``tessera_wire`` is Tessera's; both resolve to
-#: the ``rungs_q256`` rung vocabulary and to ``EligibilityCell.is_trellis``.
-FORMAT_KIND_TESSERA_WIRE = "tessera_wire"
+#: Both rate-addressed kinds use body bits per 256 weights and rungs_q256.
+FORMAT_KIND_PQX_WIRE = "pqx_wire"
 FORMAT_KINDS = frozenset({
     FORMAT_KIND_CB_PRODUCT,
     FORMAT_KIND_TCQ_TRELLIS,
-    FORMAT_KIND_TESSERA_WIRE,
+    FORMAT_KIND_PQX_WIRE,
 })
 
 #: The kinds whose rung axis is a RATE. ``EligibilityCell.is_trellis`` means
@@ -562,7 +390,7 @@ FORMAT_KINDS = frozenset({
 #: downstream cell match fails closed for the wrong reason.
 RATE_ADDRESSED_FORMAT_KINDS = frozenset({
     FORMAT_KIND_TCQ_TRELLIS,
-    FORMAT_KIND_TESSERA_WIRE,
+    FORMAT_KIND_PQX_WIRE,
 })
 
 class LaneEligibilityError(ValueError):
@@ -585,14 +413,14 @@ class ServingContext:
     def __post_init__(self) -> None:
         if self.graph_mode == "cuda_graph":
             object.__setattr__(self, "graph_mode", "full_replay")
-        if self.graph_mode not in TESSERA_GRAPH_MODES:
+        if self.graph_mode not in SERVING_GRAPH_MODES:
             raise LaneEligibilityError("serving_context.graph_mode must be none or full_replay")
         for name, value in self.as_dict().items():
             if not isinstance(value, str) or not value.strip() or value != value.strip():
                 raise LaneEligibilityError(f"serving_context.{name} must be a non-empty string")
         for name, allowed in (("structure", STRUCTURES),
-                              ("residency", TESSERA_RESIDENCY_MODES),
-                              ("execution_mode", TESSERA_EXECUTION_MODES)):
+                              ("residency", SERVING_RESIDENCY_MODES),
+                              ("execution_mode", SERVING_EXECUTION_MODES)):
             if getattr(self, name) not in allowed:
                 raise LaneEligibilityError(
                     f"serving_context.{name} must be one of {sorted(allowed)}")
@@ -620,22 +448,14 @@ class ServingContext:
         return tuple(self.as_dict().items())
 
 
-#: The default of every serving-code check: read the tracked pin's digest
-#: (:func:`tessera_serving_runtime_pin.pinned_serving_source_sha256`). It is a
-#: sentinel rather than ``None`` because ``None`` means "skip", and a caller
-#: that omits the keyword must be checked against the pin, not skipped.
+# Omission is distinct from the explicit version 2 exemption.
 PINNED_SERVING_SOURCE = object()
 
 
 def resolve_serving_source_sha256(value: Any = PINNED_SERVING_SOURCE) -> str | None:
-    """The digest a code check compares against: the argument, or the tracked pin's.
-
-    ``None`` is the v2 answer (no code check); a string is a v3 pin's digest.
-    """
+    """Read an explicit serving source digest. Only an explicit None skips the check."""
     if value is PINNED_SERVING_SOURCE:
-        from .tessera_serving_runtime_pin import pinned_serving_source_sha256
-
-        return pinned_serving_source_sha256()
+        raise LaneEligibilityError("serving source digest is required")
     if value is not None and (not isinstance(value, str) or not _SHA256.fullmatch(value)):
         raise LaneEligibilityError(
             f"serving_source_sha256 must be None or 64 lowercase hex digits, got {value!r}")
@@ -667,7 +487,7 @@ def cell_serving_code_admits(
     if stamped != pinned:
         return False, (
             f"cell {cell_id!r} was measured on serving code {stamped} "
-            f"(tessera commit {getattr(cell, 'runtime_tessera_commit', '')}), "
+            f"(runtime commit {getattr(cell, 'runtime_commit', '')}), "
             f"and the pinned serving code is {pinned}; evidence taken on other "
             "code does not attest the pinned code")
     return True, ""
@@ -700,7 +520,7 @@ def cell_matches_serving_context(
     v2 pin (no digest) matches exactly as before and a v3 pin cannot be
     skipped by a caller that passes nothing. A kernel build stands in for the
     image only on a portable cell; an ``exact_image_only`` cell matches its own
-    image reference and nothing else (tessera#2428).
+    image reference and nothing else (runtime #2428).
     """
     return (
         cell.platform == context.platform
@@ -745,7 +565,7 @@ class UnitStructuralFacts:
 
     ``k`` and ``rate_q256`` are the two rung vocabularies and they are mutually
     exclusive by construction: a ``cb_product`` family carries a codebook ``k``,
-    a RATE-addressed family (``tcq_trellis`` or ``tessera_wire``) carries a
+    a RATE-addressed family (``tcq_trellis`` or ``pqx_wire``) carries a
     rate. Neither is ever a rounded bpw.
     Both stay ``None`` when the pinned release publishes no such rung, so every
     rung predicate and every cell match fails closed rather than passing on a
@@ -839,7 +659,7 @@ class CellKlEvidence:
     regime: str
     execution_modes: tuple[str, ...]
     receipt: str
-    #: The rung the receipt was scored at, published since Tessera contract
+    #: The rung the receipt was scored at, published since runtime contract
     #: v32 (#560's D2b): a cell whose family covers several rungs must say
     #: WHICH one each KL measured, or a receipt taken at one rate stands in
     #: for every rate the cell attests.  ``None`` on every entry published
@@ -861,7 +681,7 @@ class CellKlEvidence:
 
 @dataclass(frozen=True)
 class SmokeControl:
-    """The reference a v7 greedy smoke was compared against (Tessera #195).
+    """The reference a v7 greedy smoke was compared against (runtime #195).
 
     ``outcome`` establishes exactly one thing: whether the reference returned
     the SAME completion for the same prompt under the smoke's own runtime and
@@ -879,7 +699,7 @@ class SmokeControl:
 
 @dataclass(frozen=True)
 class EvidenceArtifact:
-    """The encoder scope of a v8 cell's evidence (Tessera #198).
+    """The encoder scope of a v8 cell's evidence (runtime #198).
 
     The KL a cell publishes was measured on bytes SOME encoder wrote. This
     names that artifact and commit, and one later commit's re-encode of a
@@ -919,7 +739,7 @@ class EvidenceArtifact:
 
 @dataclass(frozen=True)
 class SmokeRecordRow:
-    """One observation behind a smoke status (v9, Tessera #327).
+    """One observation behind a smoke status (v9, runtime #327).
 
     ``prompt`` names WHICH prompt was run, never the completion it produced:
     the contract records the shape of the observation and points at a receipt
@@ -944,7 +764,7 @@ class SmokeRecordRow:
 class SmokeRecord:
     """v9's ``smoke.record``: the rule a status was derived by, and its rows.
 
-    It exists because of what Tessera #327 found in contract v21: both
+    It exists because of what runtime #327 found in contract v21: both
     ``routed_moe`` cells published ``status: "recorded"`` on an aggregation
     rule that lived only in a dated measurements file, was derived and checked
     by nothing, and was satisfiable by an empty completion. Putting the rule
@@ -1061,7 +881,7 @@ class CellEvidence:
     #: record was published AND on a pre-v9 table.
     smoke_record: SmokeRecord | None = None
     #: v9: whether ``smoke_status`` was DERIVED from that record or merely
-    #: asserted -- Tessera's ``smoke_status_is_derived``, asked rather than
+    #: asserted -- the producer's ``smoke_status_is_derived``, asked rather than
     #: inferred here. False on every pre-v9 table, where nothing could be
     #: derived because there was no record to derive from.
     smoke_status_is_derived: bool = False
@@ -1094,7 +914,7 @@ class CellEvidence:
         """The projection a re-review must see move (see ``contract_answer``).
 
         The attribution and the control's outcome are here because the
-        refusal text names them and Tessera's own consumer rule decides on
+        refusal text names them and the producer's consumer rule decides on
         them; the artifact is here because a shipcard carries it. A control
         that flips from identical to different, or an encoder scope that
         appears or vanishes, is a re-review, not a silent bump.
@@ -1117,8 +937,7 @@ class CellEvidence:
 def derive_evidence_grade(entries: Sequence[CellKlEvidence]) -> str:
     """The grade a cell's KL entries derive, from their kinds alone.
 
-    Mirrors ``tessera.serving.contract.derive_evidence_grade``. No entry means
-    ``route_only``: the census attests DISPATCH and nothing attests quality.
+    Without a KL entry the census attests only dispatch (``route_only``).
     """
     kinds = {entry.kind for entry in entries}
     if EVIDENCE_KL_KIND_FULL_VOCAB in kinds:
@@ -1129,11 +948,10 @@ def derive_evidence_grade(entries: Sequence[CellKlEvidence]) -> str:
 
 
 def derive_smoke_attribution(control: SmokeControl | None) -> str:
-    """What a smoke's control DERIVES about where the symptom lives.
+    """Classify a smoke result against its reference completion.
 
-    Mirrors ``tessera.serving.contract.derive_smoke_attribution``: no control
-    is ``unattributed``; an identical completion is ``shared_with_reference``;
-    anything else the control could say is ``not_shared_with_reference``.
+    A missing control leaves the symptom unattributed. Different completions
+    alone do not establish that the route caused the symptom.
     """
     if control is None:
         return EVIDENCE_ATTRIBUTION_UNATTRIBUTED
@@ -1143,27 +961,7 @@ def derive_smoke_attribution(control: SmokeControl | None) -> str:
 
 
 def _producer_metadata(where: str):
-    """Require the pinned producer's public metadata capabilities by name."""
-    from importlib import import_module
-
-    try:
-        module = import_module("tessera.metadata")
-    except ImportError as exc:
-        raise LaneEligibilityError(
-            f"{where} needs Tessera's public metadata API; the installed "
-            "producer does not publish tessera.metadata") from exc
-    if getattr(module, "METADATA_API_VERSION", None) != "tessera.producer-metadata.v1":
-        raise LaneEligibilityError(
-            f"{where}: incompatible Tessera metadata API version "
-            f"{getattr(module, 'METADATA_API_VERSION', None)!r}; "
-            "this reader requires tessera.producer-metadata.v1")
-    required = ("parse_smoke_record", "smoke_status_is_derived", "derive_smoke_status",
-                "derive_smoke_attribution", "decide_lane_requirements")
-    missing = [name for name in required if not callable(getattr(module, name, None))]
-    if missing:
-        raise LaneEligibilityError(
-            f"{where}: Tessera metadata API does not publish callable(s) {missing}")
-    return module
+    raise LaneEligibilityError(f"{where}: legacy producer metadata is unsupported")
 
 
 def _parse_smoke_record(payload: Any, where: str, *,
@@ -1190,74 +988,7 @@ def _parse_smoke_record(payload: Any, where: str, *,
 
 
 def _arithmetic_models_module(where: str):
-    """Require Tessera's pure-stdlib per-platform arithmetic registry (v78, #1841)."""
-    from importlib import import_module
-
-    try:
-        module = import_module("tessera.arithmetic_models")
-    except ImportError as exc:
-        raise LaneEligibilityError(
-            f"{where} needs Tessera's pure arithmetic registry; the installed "
-            "producer does not publish tessera.arithmetic_models") from exc
-    if (not isinstance(getattr(module, "ARITHMETIC_MODELS", None), Mapping)
-            or not isinstance(getattr(module, "NVIDIA_SM121_MXF4NVF4", None), str)
-            or not callable(getattr(module, "arithmetic_models_for", None))):
-        raise LaneEligibilityError(
-            f"{where}: tessera.arithmetic_models does not publish "
-            "ARITHMETIC_MODELS, NVIDIA_SM121_MXF4NVF4, and arithmetic_models_for")
-    return module
-
-
-def _legacy_arithmetic_exempt_platform(where: str) -> str:
-    module = _arithmetic_models_module(where)
-    return str(module.ARITHMETIC_MODELS[module.NVIDIA_SM121_MXF4NVF4].platform)
-
-
-def _regdirect_launch_pair() -> tuple[str, str] | None:
-    """Published Order 6C in-plugin regdirect class launch pair, if present."""
-    try:
-        from tessera.regdirect_launch import REGDIRECT_T2_PAIR
-    except ImportError:
-        return None
-    if (isinstance(REGDIRECT_T2_PAIR, tuple) and len(REGDIRECT_T2_PAIR) == 2
-            and all(isinstance(part, str) and part for part in REGDIRECT_T2_PAIR)):
-        return REGDIRECT_T2_PAIR
-    return None
-
-
-def _regdirect_platform() -> str | None:
-    """Published Order 6C regdirect target platform, if present."""
-    try:
-        from tessera.regdirect_launch import REGDIRECT_T2_PLATFORM
-    except ImportError:
-        return None
-    return REGDIRECT_T2_PLATFORM if isinstance(REGDIRECT_T2_PLATFORM, str) and REGDIRECT_T2_PLATFORM else None
-
-
-def _regdirect_library_name(where: str) -> str:
-    """Published Order 6C predicate owner extension name."""
-    name = getattr(_producer_metadata(where), "REGDIRECT_LIBRARY", None)
-    if not isinstance(name, str) or not name:
-        raise LaneEligibilityError(
-            f"{where}: tessera.metadata does not publish REGDIRECT_LIBRARY")
-    return name
-
-
-def _decoder_matches_platform(decoder: str, platform: str, where: str) -> bool:
-    """Delegate v77+ platform-decoder matching to Tessera's pure-stdlib helper."""
-    from importlib import import_module
-
-    try:
-        module = import_module("tessera.e4m3_operands")
-    except ImportError as exc:
-        raise LaneEligibilityError(
-            f"{where} needs Tessera's pure operand matcher; the installed "
-            "producer does not publish tessera.e4m3_operands") from exc
-    matcher = getattr(module, "decoder_matches_platform", None)
-    if not callable(matcher):
-        raise LaneEligibilityError(
-            f"{where}: tessera.e4m3_operands does not publish decoder_matches_platform")
-    return bool(matcher(decoder, platform))
+    raise LaneEligibilityError(f"{where}: legacy arithmetic attestations are unsupported")
 
 
 def _require_receipt(value: Any, where: str) -> str:
@@ -1378,11 +1109,8 @@ def _require_full_sha1(value: Any, where: str) -> str:
 def _parse_evidence_artifact(payload: Any, where: str) -> EvidenceArtifact | None:
     """v8's ``evidence.artifact``: ``null`` or the closed encoder-scope record.
 
-    Mirrors ``tessera.serving.contract._evidence_artifact`` rule for rule. An
-    ``identical`` payload with a weight error other than ``equal`` is refused
-    because the two cannot both be true of the same bytes; a metric other than
-    ``weight_sse`` is refused because this screen is not served KL and a
-    reader must not be widened into taking one for the other.
+    Identical payloads must have equal weight error. The only permitted
+    metric is ``weight_sse`` because the comparison measures weight error.
     """
     if payload is None:
         return None
@@ -1442,7 +1170,7 @@ def parse_cell_evidence(payload: Any, where: str, *, cell_regime: str,
                         cell_rungs: Sequence[int] | None = None,
                         cell_platform: str | None = None,
                         cell_family: str | None = None,
-                        schema: str = LANE_ELIGIBILITY_SCHEMA_TESSERA) -> CellEvidence:
+                        schema: str = LANE_ELIGIBILITY_SCHEMA) -> CellEvidence:
     """The ``evidence`` grammar at the table's schema.
 
     Every structural rule the publisher's validator enforces is re-checked
@@ -1512,12 +1240,12 @@ def parse_cell_evidence(payload: Any, where: str, *, cell_regime: str,
                 "came to stand in for decode quality")
         modes = entry["execution_modes"]
         if (not isinstance(modes, list) or not modes
-                or any(not isinstance(m, str) or m not in TESSERA_EXECUTION_MODES
+                or any(not isinstance(m, str) or m not in SERVING_EXECUTION_MODES
                        for m in modes)
                 or len(set(modes)) != len(modes)):
             raise LaneEligibilityError(
                 f"{spot}.execution_modes must be a non-empty list of distinct "
-                f"values from {sorted(TESSERA_EXECUTION_MODES)}, got {modes!r}")
+                f"values from {sorted(SERVING_EXECUTION_MODES)}, got {modes!r}")
         outside = sorted(set(modes) - set(execution_modes)) if execution_modes else []
         if outside:
             raise LaneEligibilityError(
@@ -1573,23 +1301,14 @@ def parse_cell_evidence(payload: Any, where: str, *, cell_regime: str,
     if recorded_smoke:
         record = _parse_smoke_record(
             smoke["record"], f"{where}.smoke.record", control=smoke["control"])
-        # "Is this cell's word derived, or asserted?" is a state Tessera
-        # NAMES, so it is asked rather than inferred from the key: a reader
-        # that spelled it `record is not None` would be restating the rule
-        # one level up from the one it already refuses to restate.
+        # The producer decides whether the smoke status follows from the record.
         status_is_derived = bool(_producer_metadata(f"{where}.smoke").smoke_status_is_derived(dict(smoke)))
         if status_is_derived:
             derived_status = _producer_metadata(f"{where}.smoke").derive_smoke_status(dict(smoke))
             if status != derived_status:
                 raise LaneEligibilityError(
-                    f"{where}.smoke.status is {status!r} but Tessera's own "
-                    f"derive_smoke_status derives {derived_status!r} from the "
-                    "record beside it; the status is read off the record, "
-                    "never asserted beside it. This repository does not "
-                    "re-implement the rule -- restating it here is the second "
-                    "home RobTand/tessera#327 was filed about -- so a "
-                    "disagreement is a contract defect and is refused rather "
-                    "than resolved.")
+                    f"{where}.smoke.status is {status!r} but derive_smoke_status "
+                    f"derives {derived_status!r} from the record.")
     if status == EVIDENCE_SMOKE_NOT_RECORDED:
         if smoke["receipt"] is not None:
             raise LaneEligibilityError(
@@ -1621,7 +1340,7 @@ def parse_cell_evidence(payload: Any, where: str, *, cell_regime: str,
             if attribution != derived_attribution:
                 raise LaneEligibilityError(
                     f"{where}.smoke.attribution is {attribution!r} but "
-                    "Tessera's own derive_smoke_attribution derives "
+                    "the producer's derive_smoke_attribution derives "
                     f"{derived_attribution!r} from the record beside it; the "
                     "attribution is read off the record, never asserted "
                     "beside it")
@@ -1660,11 +1379,6 @@ def parse_cell_evidence(payload: Any, where: str, *, cell_regime: str,
 def cell_evidence_admits(cell: Any) -> tuple[bool, str]:
     """Whether a cell's own published evidence lets this producer use it.
 
-    ONE predicate, read by both admission legs -- the development menu
-    (``tessera_render.tessera_attesting_cells``) and the per-artifact export
-    gate (``resolve_unit_route``) -- because a rung the menu offers and the
-    export refuses, or the reverse, is the split-brain principle 8 exists to
-    stop.
 
     What it refuses is a MEASURED serving defect, not a structure: a cell
     whose greedy smoke the runtime recorded as degenerate
@@ -1677,12 +1391,12 @@ def cell_evidence_admits(cell: Any) -> tuple[bool, str]:
     cells were refused from contract v17 through v20 on ``repetitive`` and are
     not refused at v21, which publishes ``recorded``, with no edit here either
     time. Whether that ``recorded`` is CHECKABLE is a different question and
-    not this predicate's: RobTand/tessera#327 found that v21's rule lived only
+    not this predicate's: runtime issue #327 found that v21's rule lived only
     in a dated measurements file and was satisfiable by an empty completion,
     which lane schema v9 answers by putting the rule and its rows in
-    ``smoke.record`` -- re-derived at parse through Tessera's own
+    ``smoke.record`` -- re-derived at parse through the producer's
     ``derive_smoke_status`` (:func:`_parse_smoke_record`), so a status this
-    predicate reads is one a reader could check. Whether routed-MoE Tessera is
+    predicate reads is one a reader could check. Whether routed MoE is
     PROMOTED past the menu remains a human's call (prismaquant #198).
 
     What it deliberately does NOT refuse is a low GRADE. Every cell in the
@@ -1694,7 +1408,7 @@ def cell_evidence_admits(cell: Any) -> tuple[bool, str]:
     provenance so a shipcard says which grade attested each unit.
 
     What it deliberately does NOT decide on is the v7 ATTRIBUTION.
-    Tessera's contract v18 changelog states the consumer rule it expects --
+    The contract v18 changelog states the consumer rule it expects --
     "a gate that refused on status alone now refuses on status 'repetitive'
     AND attribution other than 'shared_with_reference'" -- and on the v20
     table that rule admitted both routed-MoE cells, whose control showed the
@@ -1704,8 +1418,8 @@ def cell_evidence_admits(cell: Any) -> tuple[bool, str]:
     has never shipped on that basis is a promotion, which is a human's call.
     The refusal names the control so the reviewer sees what was read and not
     decided on; prismaquant #198 holds the decision. v21 retired the control
-    from those cells, so the branch is exercised on the v20 shape in
-    ``tests/test_tessera_lane_v8.py`` rather than on an installed cell.
+    from those cells, so the branch is exercised on synthetic v20 cell shapes
+    rather than on an installed cell.
 
     A pre-v6 cell carries no evidence block and is admitted unchanged: the
     grammar that never published the field cannot be read as publishing a
@@ -1756,7 +1470,7 @@ class LaneClaim:
     -- and otherwise a closed mapping in the contract's own vocabulary
     (:data:`LANE_REQUIREMENT_FIELDS`), lists kept as tuples. The distinction
     between ``None`` and an empty block is the publisher's: an empty
-    ``requires`` is refused at parse, exactly as Tessera's validator refuses
+    ``requires`` is refused at parse, exactly as the producer's validator refuses
     it.
     """
 
@@ -1779,17 +1493,12 @@ class LaneClaim:
 
 
 def parse_lane_claim(payload: Any, where: str, *, extension: str) -> LaneClaim:
-    """Read one ``lane`` block at Tessera's vocabulary, or refuse by name.
+    """Read one ``lane`` block in the published vocabulary, or refuse by name.
 
-    Mirrors the publisher's own validator (``tessera.serving.contract``,
-    ``_validate_lane``): required ``decoder``, optional non-empty
-    ``requires`` whose every key is a requirement this reader has learned;
-    the three list requirements non-empty, ascending, unique, positive; the
-    three carry requirements JSON booleans; ``rotation`` a non-empty unique
-    list of known states; ``body`` and ``plane`` known spellings. A block this
-    reader cannot read is a refusal of the whole table -- a lane whose
-    predicate is unreadable is a lane no gate can decide, and absent evidence
-    is not a pass.
+    The runtime contract requires ``decoder``. If present, ``requires`` must
+    name at least one known requirement. Lists of positive integers must
+    increase strictly. Carry flags must be JSON booleans. Rotation states
+    must be unique and known. An invalid lane invalidates the whole table.
 
     The block's own fields are read tolerantly (#1548): an added field beside
     ``decoder`` and ``requires`` is accepted unless the producer marks it
@@ -1826,7 +1535,7 @@ def parse_lane_claim(payload: Any, where: str, *, extension: str) -> LaneClaim:
             f"this reader cannot decide (it reads {list(LANE_REQUIREMENT_FIELDS)}). "
             "A checker that skipped a published condition would select a unit "
             "the loader refuses, so the table is refused instead: teach "
-            "lane_eligibility.LANE_REQUIREMENT_FIELDS the name once Tessera's "
+            "lane_eligibility.LANE_REQUIREMENT_FIELDS the name once the producer's "
             "scheme.decide_lane_requirements decides it.")
     parsed: dict[str, Any] = {}
     for name in LANE_REQUIREMENT_FIELDS:
@@ -1866,7 +1575,7 @@ def parse_lane_claim(payload: Any, where: str, *, extension: str) -> LaneClaim:
             parsed[name] = str(value)
     routed = parsed.get("column_rates_routed_moe")
     if routed is not None:
-        # Tessera's contract validator holds the routed set to a subset of
+        # The contract validator holds the routed set to a subset of
         # ``column_rates``: a routed launch cannot reach a rate the lane does
         # not read at all.  Mirror it so a table the loader refuses is refused
         # here at parse time, not decided against.
@@ -1896,12 +1605,7 @@ def _parse_lane_int_list(value: Any, where: str) -> tuple[int, ...]:
 def parse_lane_claims(native_extensions: Any, where: str) -> tuple[LaneClaim, ...]:
     """Every ``native_extensions[].lane`` block, in table order.
 
-    Only the two fields a lane gate reads are taken from each row -- the
-    prefix that names the row and its ``lane`` -- so the rest of the row's
-    grammar stays with ``tessera_runtime_contract._parse_native_extensions``,
-    which refuses the table on the fingerprint's behalf. A row without a
-    ``lane`` is refused here: since contract v20 every row publishes one,
-    and a launch whose lane is unstated cannot be decided.
+    Refuse a launch with no lane declaration.
     """
     if (not isinstance(native_extensions, Sequence)
             or isinstance(native_extensions, (str, bytes))):
@@ -1931,25 +1635,15 @@ def parse_lane_claims(native_extensions: Any, where: str) -> tuple[LaneClaim, ..
 @lru_cache(maxsize=64)
 def _launch_lane(symbol: str, decoder: str) -> tuple[str | None, str]:
     """Return the RDNA extension owner and the decoder its lane declares."""
-    if not (symbol.startswith("tessera::rdna_regdirect_") or decoder.startswith("native_rdna_regdirect_")):
+    if not (symbol.startswith("pqx::rdna_regdirect_") or decoder.startswith("native_rdna_regdirect_")):
         return None, decoder
-    from tessera import rdna_regdirect_launch as rdna
-
-    pair = (symbol, decoder)
-    if pair in (rdna.RDNA_DENSE_BF16_PAIR, rdna.RDNA_ROUTED_BF16_PAIR):
-        return rdna.RDNA_REGDIRECT_BF16_MODULE_PREFIX, rdna.RDNA_ROUTED_BF16_PAIR[1]
-    if pair in (rdna.RDNA_DENSE_FP8_PAIR, rdna.RDNA_ROUTED_FP8_PAIR,
-                rdna.RDNA_DENSE_FP8_T2_PAIR, rdna.RDNA_ROUTED_FP8_T2_PAIR):
-        return rdna.RDNA_REGDIRECT_E4M3_MODULE_PREFIX, rdna.RDNA_ROUTED_FP8_PAIR[1]
-    if pair in (rdna.RDNA_DENSE_A4_PAIR, rdna.RDNA_ROUTED_A4_PAIR):
-        return rdna.RDNA_REGDIRECT_A4_MODULE_PREFIX, rdna.RDNA_ROUTED_A4_PAIR[1]
-    raise LaneEligibilityError(f"unknown RDNA register-direct launch {pair!r}")
+    raise LaneEligibilityError("unsupported register-direct launch")
 
 
 def lane_claim_for_cell(cell: Any, lanes: Sequence[LaneClaim]) -> LaneClaim | None:
     """The first lane-bearing claim among this cell's launches, or ``None``.
 
-    This answers only whether a cell is lane-gated at all. Since Tessera
+    This answers only whether a cell is lane-gated at all. Since runtime
     contract v42 a cell can name several launches, some through a lane and
     some beside it, so the first claim is not the decision: whether a rung is
     admitted, and through which launches, is :func:`cell_rung_launches`
@@ -1968,7 +1662,7 @@ def lane_claims_for_cell(cell: Any, lanes: Sequence[LaneClaim]
     """Every lane whose predicate governs one of this cell's launches.
 
     :func:`lane_claim_for_cell` answers whether a cell is lane-gated at all;
-    this answers through WHICH lanes, because since Tessera contract v42 a
+    this answers through WHICH lanes, because since runtime contract v42 a
     cell can launch through a lane and beside it (PQ #1274).
     """
     return _claims_for_launches(getattr(cell, "executes", ()), lanes)
@@ -1994,23 +1688,6 @@ class NativeRungWalk:
         self.decisions = {}
         self.prefixes = None
 
-    @cached_property
-    def plugin(self):
-        from .tessera_serving_runtime_pin import TESSERA_SERVING_PLUGIN_NAME
-
-        return TESSERA_SERVING_PLUGIN_NAME
-
-    @cached_property
-    def wire_plan(self):
-        from .tessera_wire_plan import planned_wire_facts
-        from .tessera_formats import TesseraFormatError
-
-        return cache(planned_wire_facts), TesseraFormatError
-
-    @cached_property
-    def decide_lane_requirements(self):
-        return _producer_metadata("cell rung launches").decide_lane_requirements
-
 
 def _launch_covers(cell: Any, index: int, rate_q256: int) -> bool:
     """Whether the launch at ``executes[index]`` covers ``rate_q256``."""
@@ -2028,14 +1705,7 @@ def _launch_covers(cell: Any, index: int, rate_q256: int) -> bool:
 def cell_rung_launches(cell: Any, rate_q256: int | None, lanes: Sequence[LaneClaim], *,
                        _walk: NativeRungWalk | None = None,
                        ) -> tuple[bool, str, tuple[tuple[str, str], ...]]:
-    """Return admission, reason and the launches that can read this rung.
-
-    ``executes`` is the union over rungs, and Tessera decides each lane predicate.
-    Apply each launch's census scope before its lane predicate. A lane-free
-    launch can keep a cell eligible when a sibling lane refuses the wire.
-    Give the producer its own planned facts, including the cell structure.
-    A missing plan refuses the rung. An unknown requirement raises.
-    """
+    """Check launch scopes. Refuse claims that need a retired wire reader."""
     executes = tuple(getattr(cell, "executes", ()))
     scopes = tuple(getattr(cell, "launch_rungs_q256", ()) or ())
     if scopes and len(scopes) != len(executes):
@@ -2063,184 +1733,14 @@ def cell_rung_launches(cell: Any, rate_q256: int | None, lanes: Sequence[LaneCla
         claims = _walk.claims[executes]
     if not claims:
         return True, "", executes
-    cell_id = getattr(cell, "id", getattr(cell, "cell_id", "?"))
-    family = str(getattr(cell, "family", ""))
-
-    def head(claim: LaneClaim) -> str:
-        launches = sorted(symbol for symbol, decoder in executes
-                          if _launch_lane(symbol, decoder)[1] == claim.decoder)
-        return (
-            f"cell {cell_id!r} launches {launches} through the "
-            f"{claim.extension!r} lane (decoder {claim.decoder!r}), whose "
-            "published predicate this producer's planned wire")
-
-    if rate_q256 is None:
-        return False, (
-            f"{head(claims[0])} cannot be decided against: the unit's rung was "
-            "not read, and the lane reads a rate set that depends on it"), ()
-    walk = _walk or NativeRungWalk()
-    planned_wire_facts, TesseraFormatError = walk.wire_plan
-    try:
-        facts = planned_wire_facts(
-            family, int(rate_q256), structure=getattr(cell, "structure", None))
-    except TesseraFormatError as exc:
-        return False, (
-            f"{head(claims[0])} cannot be decided against: this producer "
-            f"cannot plan family {family!r} at rung {rate_q256} ({exc}), and a "
-            "plan that does not exist is not a plan the lane reads"), ()
-    decide = walk.decide_lane_requirements
-    refused: list[str] = []
-    refused_decoders: set[str] = set()
-    for claim in claims:
-        # The parser keeps lists as tuples. Include every published field.
-        key = claim.extension, tuple(claim.requires.items()), tuple(facts.items())
-        if key not in walk.decisions:
-            try:
-                walk.decisions[key] = decide(claim.extension, dict(claim.requires), facts)
-            except ValueError as exc:
-                raise LaneEligibilityError(
-                    f"{head(claim)} cannot be decided against: the lane publishes a "
-                    f"requirement Tessera's own decision core does not decide -- {exc}"
-                ) from exc
-        refusals = walk.decisions[key]
-        if refusals:
-            refused_decoders.add(claim.decoder)
-            refused.append(f"{head(claim)} for {family} R{rate_q256} fails: "
-                           + "; ".join(refusals))
-    if not refused:
-        return True, "", executes
-    launches = tuple(pair for pair in executes if _launch_lane(*pair)[1] not in refused_decoders)
-    if launches:
-        return True, "", launches
-    return False, (
-        ". ".join(refused)
-        + ". No launch the cell names is left at this rung, so the kernel "
-        "would refuse these bytes at load and the route is not admitted; the "
-        "predicate is Tessera's, read from the contract, and the plan is this "
-        "producer's -- change the plan or re-pin, never this gate."
-    ), ()
+    return False, "lane predicates require a retired wire plan", ()
 
 
-def cell_lane_admits(cell: Any, rate_q256: int | None, lanes: Sequence[LaneClaim], *,
-                     _walk: NativeRungWalk | None = None) -> tuple[bool, str]:
-    """Whether a lane a cell launches through leaves it a launch for this plan.
-
-    ONE predicate for every admission leg (the menu's
-    ``tessera_render.tessera_attesting_cells``, the development contract's
-    ``TesseraContract.native_cells``, the export gate's
-    :func:`resolve_unit_route`), beside :func:`cell_evidence_admits` and for
-    the same reason: a rung the menu offers and the export refuses is the
-    split-brain principle 8 exists to stop.  :func:`cell_rung_launches` holds
-    the rule and the reason; this is its verdict.
-    """
-    admits, why, _launches = cell_rung_launches(cell, rate_q256, lanes, _walk=_walk)
+def cell_lane_admits(cell: Any, rate_q256: int | None, lanes: Sequence[LaneClaim]
+                     ) -> tuple[bool, str]:
+    """Check all declared launch requirements for this rate."""
+    admits, why, _launches = cell_rung_launches(cell, rate_q256, lanes)
     return admits, why
-
-
-def _allowable_rung_tables(entry: Mapping[str, Any], where: str) -> dict[int, tuple[int, ...]]:
-    """Evaluate the publisher's v11 window_rate_set; never infer a new rule."""
-    rule = entry.get("allowable_rungs")
-    if rule is None:
-        return {}
-    at = f"{where}.allowable_rungs"
-    keys = {"rule", "code_arity", "range_q256", "step_q256", "run_tables",
-            "excluded_run_tables", "excluded_q256", "wire", "evidence"}
-    _require_keys(rule, at, required=keys, optional=set())
-    if rule["rule"] != "window_rate_set":
-        raise LaneEligibilityError(f"{at}.rule: unknown allowable rung rule")
-    # This is public producer grid metadata, not a serving import or vendor copy.
-    from tessera.alphabet import SERIALISABLE_GRIDS
-    grid = next((g for g in SERIALISABLE_GRIDS.values()
-                 if g.name == str(entry["grid"])), None)
-    if grid is None:
-        raise LaneEligibilityError(f"{at}: unknown serialisable grid")
-    arity = int(grid.arity)
-    cap = int(entry["native_terminal_q256"]) * arity // 256
-    if type(rule["code_arity"]) is not int or rule["code_arity"] != arity:
-        raise LaneEligibilityError(f"{at}.code_arity differs from the producer grid")
-    rng, step = rule["range_q256"], rule["step_q256"]
-    if (not isinstance(rng, list) or len(rng) != 2
-            or any(type(q) is not int for q in rng)
-            or type(step) is not int or step < 1):
-        raise LaneEligibilityError(f"{at}: invalid range_q256 or step_q256")
-    low, high = entry["reader_rate_range_q256"]
-    reader_step = entry["reader_rate_step_q256"]
-    if (not low <= rng[0] <= rng[1] <= high or step % reader_step
-            or any((q-low) % reader_step for q in rng)):
-        raise LaneEligibilityError(f"{at}: rule is outside the reader grid")
-
-    def tables(value: Any, label: str) -> tuple[tuple[int, ...], ...]:
-        if not isinstance(value, list):
-            raise LaneEligibilityError(f"{at}.{label} must be an array")
-        out = []
-        for table in value:
-            if (not isinstance(table, list) or len(table) not in (1, 2)
-                    or any(type(r) is not int for r in table)
-                    or not 1 <= table[0] <= table[-1] <= cap
-                    or (len(table) == 2 and table[1] != table[0]+1)):
-                raise LaneEligibilityError(f"{at}.{label}: invalid run table")
-            out.append(tuple(table))
-        if out != sorted(set(out)):
-            raise LaneEligibilityError(f"{at}.{label} must be ascending and distinct")
-        return tuple(out)
-
-    allowed = tables(rule["run_tables"], "run_tables")
-    excluded = tables(rule["excluded_run_tables"], "excluded_run_tables")
-    if set(allowed) & set(excluded):
-        raise LaneEligibilityError(f"{at}: a run table is both allowed and excluded")
-    ex_q = rule["excluded_q256"]
-    if (not isinstance(ex_q, list) or any(type(q) is not int for q in ex_q)
-            or ex_q != sorted(set(ex_q))
-            or any(not rng[0] <= q <= rng[1] or (q-rng[0]) % step for q in ex_q)):
-        raise LaneEligibilityError(f"{at}.excluded_q256 is outside the rule grid")
-    reached = {}
-    for q in range(rng[0], rng[1]+1, step):
-        root, remainder = divmod(q*arity, 256)
-        rates = (root, root+1) if remainder else (root,)
-        if not 1 <= rates[0] <= rates[-1] <= cap:
-            raise LaneEligibilityError(f"{at}: rung {q} exceeds the grid's rate cap")
-        reached[q] = rates
-    if set(allowed) - set(reached.values()):
-        raise LaneEligibilityError(f"{at}: run table unreachable from the rule grid")
-    wire_keys = {"body", "span", "plane", "window_bits", "seed", "sigma", "channel_sigma"}
-    expected_wires = {
-        1: (("window", 1, "channel"),),
-        2: (("window", 1, "lut16"), ("tcq", 2, "lut16")),
-    }
-
-    def _valid_wire_stamp(candidate: Mapping[str, Any]) -> bool:
-        window_bits = candidate["window_bits"]
-        return (
-            type(candidate["body"]) is str
-            and type(candidate["span"]) is int
-            and type(candidate["plane"]) is str
-            and (candidate["body"], candidate["span"], candidate["plane"]) in expected_wires.get(arity, ())
-            and type(window_bits) is int
-            and not (arity == 2 and candidate["body"] == "window" and window_bits < 1)
-            and type(candidate["seed"]) is int
-            and all(v is None or type(v) in (int, float)
-                    for v in (candidate["sigma"], candidate["channel_sigma"]))
-        )
-
-    wire = rule["wire"]
-    _require_keys(wire, f"{at}.wire", required=wire_keys, optional=set())
-    if not _valid_wire_stamp(wire):
-        raise LaneEligibilityError(f"{at}.wire: invalid window wire stamp")
-    if not isinstance(rule["evidence"], list) or not rule["evidence"]:
-        raise LaneEligibilityError(f"{at}.evidence must name repository receipts")
-    for path in rule["evidence"]:
-        if (not isinstance(path, str) or not path or path.startswith("/")
-                or ".." in path.split("/") or "\\" in path):
-            raise LaneEligibilityError(f"{at}.evidence: invalid repository path")
-    accepted = {q: rates for q, rates in reached.items()
-                if q not in ex_q and rates in allowed and rates not in excluded}
-    for stamp in entry["attested_wire"]:
-        if stamp["q256"] in accepted and (
-            not _valid_wire_stamp(stamp)
-            or any(stamp[k] != wire[k] for k in wire_keys)
-        ):
-            raise LaneEligibilityError(f"{at}.wire differs from a covered census stamp")
-    return accepted
 
 
 def _cell_rule_coverage(payload: Mapping[str, Any],
@@ -2292,7 +1792,7 @@ class EligibilityCell:
     and covers an explicit, non-empty rung list. It carries no prose: a
     validator refuses ``detail``/``rationale`` keys on a cell, because a gate
     cannot read prose (principle 14). Legacy v3 alone permits an absent plugin
-    key. v4 requires Tessera, launch declarations and residency flags; v5
+    key. v4 requires the PQX plugin, launch declarations and residency flags; v5
     additionally scopes every cell to an exact image and execution-mode set.
     """
 
@@ -2315,14 +1815,14 @@ class EligibilityCell:
     #: route is reachable in the pinned runtime as shipped. It is a
     #: machine-readable CELL field rather than prose because an export gate
     #: has to be able to refuse an artifact whose serve command would not
-    #: install the plugin -- stock vLLM has no reader for Tessera bytes, so
+    #: install the plugin -- stock vLLM has no reader for PQX bytes, so
     #: those routes are plugin-gated, not merely flag-gated. Retired-lane cells
     #: publish none and this stays "".
     requires_plugin: str = ""
     predicates: tuple[tuple[str, str, Any], ...] = ()
     #: "This cell's family is addressed by a RATE, not by a codebook size."
     #: The name is historical -- ``tcq_trellis`` was the only such kind when it
-    #: was chosen -- and ``tessera_wire`` families set it too.
+    #: was chosen -- and ``pqx_wire`` families set it too.
     is_trellis: bool = False
     #: v4's published launches, retained as pairs rather than inferred from IDs.
     executes: tuple[tuple[str, str], ...] = ()
@@ -2348,11 +1848,8 @@ class EligibilityCell:
     #: v6's required ``evidence`` block. ``None`` for pre-v6 grammars, which
     #: published no such field; see :func:`cell_evidence_admits`.
     evidence: CellEvidence | None = None
-    #: The Tessera code the cell's evidence was taken on (Tessera contract
-    #: v41, optional, both or neither): the 40-hex commit for a person, and
-    #: the ``tessera.package_source.v1`` digest a v3 pin compares
-    #: (:func:`cell_serving_code_admits`). Empty when the cell names no code.
-    runtime_tessera_commit: str = ""
+    #: A cell names the measured runtime commit and serving source digest together.
+    runtime_commit: str = ""
     runtime_serving_source_sha256: str = ""
     #: V11 preserves census rungs separately from derived rule coverage.
     covered_rungs_q256: tuple[int, ...] = ()
@@ -2362,7 +1859,7 @@ class EligibilityCell:
     runtime_must_understand: tuple[str, ...] = ()
     graph_mode: str = "none"
     legacy_activation_contract: str = ""
-    #: Optional per-platform arithmetic identity (Tessera contract v78, #1841).
+    #: Optional per-platform arithmetic identity (runtime contract v78, #1841).
     #: Empty when a legacy sm_121 cell omits it.
     arithmetic_identity: str = ""
     max_world_size: int = 1
@@ -2374,7 +1871,7 @@ class EligibilityCell:
         where: str,
         *,
         trellis_families: frozenset[str],
-        schema: str = LANE_ELIGIBILITY_SCHEMA_TESSERA_LEGACY_V3,
+        schema: str = LANE_ELIGIBILITY_SCHEMA_LEGACY_V3,
         residency_modes: Sequence[str] = (),
         covered_rungs_q256: tuple[int, ...] = (),
         run_tables: tuple[tuple[int, ...], ...] | None = None,
@@ -2445,9 +1942,9 @@ class EligibilityCell:
                     "route executes; an empty one attests nothing")
 
         requires_plugin = str(payload.get("requires_plugin", ""))
-        if is_v4 and payload["requires_plugin"] != "tessera":
+        if is_v4 and payload["requires_plugin"] != "pqx":
             raise LaneEligibilityError(
-                f"{where}.requires_plugin must be 'tessera'; stock vLLM "
+                f"{where}.requires_plugin must be 'pqx'; stock vLLM "
                 "has no reader for these bytes")
         if requires_plugin and status not in LANE_ROUTE_STATUSES:
             # Mirrors the ``requires_serve_flags`` rule below. A plugin
@@ -2552,7 +2049,7 @@ class EligibilityCell:
             runtime_vllm=runtime_vllm,
             runtime_torch=runtime_torch,
             evidence=evidence,
-            runtime_tessera_commit=runtime_commit,
+            runtime_commit=runtime_commit,
             runtime_serving_source_sha256=runtime_digest,
             covered_rungs_q256=covered_rungs_q256,
             run_tables=run_tables,
@@ -2693,7 +2190,7 @@ class EligibilityCell:
             if self.runtime_serving_source_sha256:
                 # Emitted only when the cell names its code, so a cell that
                 # names none serializes exactly as it did before v41.
-                payload["runtime"]["tessera_commit"] = self.runtime_tessera_commit
+                payload["runtime"]["commit"] = self.runtime_commit
                 payload["runtime"]["serving_source_sha256"] = (
                     self.runtime_serving_source_sha256)
         if self.arithmetic_identity:
@@ -2768,13 +2265,9 @@ def _parse_platform_entries(
 ) -> dict[str, PlatformEntry]:
     """The v10 platform grammar, transcribed from the publisher's validator.
 
-    Transcribed and not re-derived: the closed sets above mirror
-    ``tessera.serving.contract``'s, and the one rule this reader adds nothing
-    to is the last -- a non-null ``executes`` value must equal the
-    ``activation_contract`` the family's own ``formats[]`` row publishes. That
-    is what stops a platform entry from naming a contract the dispatch does
-    not run, and it is checked here rather than trusted because a value a gate
-    reads is either derived or refused (principle 14).
+    A non-null ``executes`` must equal the ``activation_contract`` in the
+    family's ``formats[]`` row. A platform cannot claim a different contract
+    from the one dispatch executes.
     """
     entries: dict[str, PlatformEntry] = {}
     for key, entry in platforms_block.items():
@@ -3293,7 +2786,7 @@ def resolve_unit_route(
         return UnitRoute(
             facts=facts, route_status=ROUTE_STATUS_UNATTESTED, in_scope=True,
             unattested_reason=legacy_runtime_scope_refusal(table.schema))
-    if is_v4 and residency not in TESSERA_RESIDENCY_MODES:
+    if is_v4 and residency not in SERVING_RESIDENCY_MODES:
         return UnitRoute(
             facts=facts,
             route_status=ROUTE_STATUS_UNATTESTED,
@@ -3301,7 +2794,7 @@ def resolve_unit_route(
             unattested_reason=(
                 f"no declared supported residency (got {residency!r}); v4 "
                 "cells require an explicit residency to identify their "
-                f"launches: {sorted(TESSERA_RESIDENCY_MODES)}"
+                f"launches: {sorted(SERVING_RESIDENCY_MODES)}"
             ),
         )
 
@@ -3634,65 +3127,7 @@ def native_rung_verdict(
     serving_context: ServingContext | None = None,
     _walk: NativeRungWalk | None = None,
 ) -> NativeRungVerdict:
-    """Decide the shape-free native rung policy before its independent pin."""
-    if serving_context is None and candidate_activation(name) is not None:
-        return NativeRungVerdict('context_missing', f"{name}: an explicit activation_contract requires serving context")
-    if not table.present:
-        return NativeRungVerdict('table_absent', 'no packaged Tessera serving contract is readable' + (f' ({table.absent_reason})' if table.absent_reason else ''))
-    walk = _walk or NativeRungWalk()
-    if walk.prefixes is None:
-        walk.prefixes = _format_prefixes(formats)
-    family, _k, rate = _resolve_payload_rung(name, walk.prefixes)
-    if rate is None:
-        return NativeRungVerdict('rung_unpublished', f"{name} resolves to no rung the packaged Tessera contract's formats table publishes")
-    if not table.governs(family):
-        return NativeRungVerdict('family_unpublished', f'the packaged Tessera contract does not publish {family}')
-    if serving_context is not None:
-        try:
-            serving_context = candidate_serving_context(name, family, serving_context)
-        except LaneEligibilityError as exc:
-            return NativeRungVerdict('activation_mismatch', str(exc))
-    scoped = table.schema in SCOPED_LANE_SCHEMAS
-    if not scoped and serving_context is not None:
-        return NativeRungVerdict('legacy_scope', legacy_runtime_scope_refusal(table.schema))
-    if scoped and serving_context is None:
-        return NativeRungVerdict('context_missing', f'{name}: the packaged Tessera {table.schema} contract requires an explicit serving context (platform, structure, residency, runtime image and execution mode)')
-    context_matched = native_rung_cells(
-        table, family, rate, serving_context=serving_context,
-        ignore_evidence=True, _walk=walk,
-    )
-    evidence_refused: list[str] = []
-    lane_refused: list[str] = []
-    admitted_cells: list[EligibilityCell] = []
-    if context_matched:
-        lanes = table.lanes
-        for cell in context_matched:
-            if id(cell) not in walk.evidence:
-                walk.evidence[id(cell)] = cell_evidence_admits(cell)
-            admits, why = walk.evidence[id(cell)]
-            if not admits:
-                evidence_refused.append(why)
-                continue
-            admits, why = cell_lane_admits(cell, rate, lanes, _walk=walk)
-            if not admits:
-                lane_refused.append(why)
-                continue
-            admitted_cells.append(cell)
-    matched = tuple(admitted_cells)
-    if not matched or (scoped and {cell.regime for cell in matched} != set(table.regimes)):
-        if evidence_refused:
-            return NativeRungVerdict('evidence', f"{name}: the packaged Tessera contract's own evidence refuses this route. " + ' '.join(sorted(set(evidence_refused))))
-        if lane_refused:
-            return NativeRungVerdict('lane_requirements', f"{name}: the packaged Tessera contract's lane predicate refuses this producer's plan on this route. " + ' '.join(sorted(set(lane_refused))))
-        if scoped:
-            return NativeRungVerdict('regime_population', f'the packaged Tessera contract has no complete native regime population with qualification=device_qualified for {family} R{rate} in serving context {serving_context.as_dict()}')
-        published = sorted(int(r) for r in formats.get(family, {}).get("candidate_rungs_q256", ()))
-        return NativeRungVerdict('cell_missing', f'the packaged Tessera contract publishes {family} at rungs {published} and no native cell with qualification=device_qualified names R{rate}')
-    TESSERA_SERVING_PLUGIN_NAME = walk.plugin
-    unstated = [cell.id for cell in matched if cell.requires_plugin != TESSERA_SERVING_PLUGIN_NAME]
-    if unstated:
-        raise LaneEligibilityError(f"{name}: cell(s) {unstated} claim a native Tessera route without declaring requires_plugin={TESSERA_SERVING_PLUGIN_NAME!r}. Stock vLLM has no reader for Tessera bytes, so every such route is plugin-gated; a cell that omits the requirement would let an artifact be admitted whose serve command need not install the runtime that reads it. This is a contract defect -- fix the packaged table, never this gate.")
-    return NativeRungVerdict('native', cells=matched, rate_q256=rate)
+    return NativeRungVerdict("pin", "no supported native runtime attestation")
 
 
 def eligibility_table_from_contract(
@@ -3712,14 +3147,7 @@ def eligibility_table_from_contract(
                 "predicates exist but are not published."
             ),
         )
-    contract_version = contract.get("contract_version", 0)
-    if type(contract_version) is not int:
-        raise LaneEligibilityError(f"{path}.contract_version must be an integer")
-    return _parse_table(
-        block, contract.get("formats", ()), version, commit, sha256,
-        native_extensions=contract.get("native_extensions"),
-        activation_axis=contract_version >= 72,
-        contract_version=contract_version, tensor_parallel=contract.get("tensor_parallel"))
+    raise LaneEligibilityError(f"{path}: legacy lane tables are unsupported")
 
 
 def _copy_cell(cell: EligibilityCell) -> EligibilityCell:
@@ -3755,7 +3183,7 @@ class LaneContractSnapshot:
 
     @cached_property
     def _eligibility(self) -> EligibilityTable:
-        version = str(self._payload.get("versions", {}).get("tessera", ""))
+        version = str(self._payload.get("versions", {}).get("pqx", ""))
         return eligibility_table_from_contract(
             self._payload, version=version, commit="", sha256=self.sha256,
             path=self.path)
@@ -3791,23 +3219,7 @@ def load_eligibility_table(
     *,
     contract_path: Path | None = None,
 ) -> EligibilityTable:
-    """Load the eligibility table the pinned SERVING runtime packages.
-
-    ``contract_path`` names the packaged ``runtime_contract.json`` of the
-    runtime whose routes are being attested; the caller resolves it from that
-    runtime's own installed package, never from a copy in this repository
-    (``tessera_render.tessera_serving_contract_path`` is the one live caller).
-
-    Until 2026-09-02 this function had a second mode: with no
-    ``contract_path`` it read Gridbook's SERVING pin and the byte-verbatim
-    contract copy indexed under ``prismaquant/gridbook_runtime/``. The
-    Gridbook lane is retired (``archive/gridbook_lane_2026-09-02/``), the
-    materialized copies went with it, and there is no default table any more.
-    Calling with neither argument is therefore not an error but an honest
-    ABSENCE: it returns a table with ``present=False``, so every unit resolves
-    to ``UNATTESTED`` and the export gate fails closed, which is exactly what
-    "no pinned runtime claims this route" should mean.
-    """
+    """Read an explicit contract. Missing tables are unattested."""
     version = str(version or "")
     commit = ""
     path: Path | None = Path(contract_path) if contract_path is not None else None
@@ -3845,13 +3257,9 @@ def load_published_formats(
 
     ``formats[]`` carries ``family``, ``name_pattern`` and, since contract v12,
     a ``kind`` discriminator: a ``cb_product`` row carries ``grid``/``mode``/
-    ``n_sub``/``rungs``, while a RATE-addressed row (``tcq_trellis`` in a
-    retired Gridbook contract, ``tessera_wire`` in Tessera's) carries
-    ``attested_rungs_q256`` (named ``candidate_rungs_q256`` before contract v2,
-    which Tessera keeps as a deprecated alias and says it drops at schema v2)
-    /``reader_rate_range_q256``/``native_terminal_q256``. A unit's payload family, sub-table split, rung
-    legality and body rate are therefore genuinely DERIVED here rather than
-    read out of a local table -- which is the point of principle 14.
+    ``n_sub``/``rungs``. Rate-addressed rows (``tcq_trellis``, ``pqx_wire``)
+    carry ``attested_rungs_q256``, ``reader_rate_range_q256`` and
+    ``native_terminal_q256``.
     """
     path = Path(contract_path) if contract_path is not None else None
     if path is None or not path.exists():
@@ -3864,7 +3272,7 @@ def _name_prefix(entry: Mapping[str, Any]) -> str:
 
     Keying on the pattern rather than on the family is what lets one resolver
     serve every kind: a CB family IS its name prefix (``FP8_CB_K``), a
-    rate-addressed family is not (``TCQ_E2M1_R256`` and ``TESSERA_E2M1_K2_R896``
+    rate-addressed family is not (``TCQ_E2M1_R256`` and ``PQ_FP4_R896``
     name rates around a 256-weight block, and are never a rung of themselves).
     """
     pattern = str(entry.get("name_pattern", ""))
@@ -3974,7 +3382,7 @@ def _published_families(formats: Any) -> tuple[frozenset[str], frozenset[str]]:
     The second set is what ``EligibilityCell.is_trellis`` is built from, and
     it holds every family whose ``kind`` is in
     :data:`RATE_ADDRESSED_FORMAT_KINDS` -- the retired lane's ``tcq_trellis`` and
-    Tessera's ``tessera_wire`` alike. Such a family's cells carry
+    ``pqx_wire`` alike. Such a family's cells carry
     ``rungs_q256``; a ``cb_product`` family's carry ``rungs``.
     """
     if not isinstance(formats, Sequence) or isinstance(formats, (str, bytes)):
@@ -4024,364 +3432,6 @@ def cell_max_world_size(cell, tensor_parallel) -> int:
     return min(unit["max_world_size"], receipt["world_size"])
 
 
-def _parse_table(block: Any, formats: Any, version: str, commit: str, sha: str,
-                 *, native_extensions: Any, activation_axis: bool = False,
-                 contract_version: int = 0, tensor_parallel: Mapping | None = None) -> EligibilityTable:
-    """Read a ``lane_eligibility`` block beside the ``native_extensions`` it launches through.
-
-    ``native_extensions`` is the contract's own table, or ``None`` when the
-    contract publishes none. It is a REQUIRED argument rather than a default
-    because every cell since v4 names the launches it executes, and a launch
-    through an extension is subject to that extension's published predicate:
-    a caller that forgets the table would build a table whose lane gate
-    passes everything, and this reader would rather not compile than do that.
-    A v3 table publishes no launches and reads ``()`` lanes.
-    """
-    where = "runtime_contract.lane_eligibility"
-    if not isinstance(block, Mapping):
-        raise LaneEligibilityError(f"{where} must be a JSON object")
-    # The schema string is checked BEFORE the key set, deliberately. An older
-    # table fails both, and "missing field(s) ['cells', 'platforms']" would
-    # send its reader off to add keys to a v2 block rather than to
-    # re-materialize the contract from a release with a supported schema.
-    if block.get("schema") not in LANE_ELIGIBILITY_SCHEMAS:
-        raise LaneEligibilityError(
-            f"{where}.schema must be one of "
-            f"{sorted(LANE_ELIGIBILITY_SCHEMAS)}, got {block.get('schema')!r}. "
-            "An older lane table is not a subset of these -- v1/v2 cells are "
-            "not platform-scoped and carry no rung list, so reading one here "
-            "would admit every rung on every platform. An unrecognised VENDOR "
-            "prefix is a table this repository was not handed at all. Either "
-            "way, re-materialize the contract from a release that publishes a "
-            "schema named above rather than editing the table.")
-    _require_keys(
-        block, where,
-        required={"schema", "platforms", "regimes", "structures", "cells"},
-        optional=set(),
-    )
-
-    platforms_block = block["platforms"]
-    if not isinstance(platforms_block, Mapping) or not platforms_block:
-        raise LaneEligibilityError(
-            f"{where}.platforms must be a non-empty JSON object keyed by "
-            "platform id")
-    platforms = tuple(str(p) for p in platforms_block)
-    families, trellis_families = _published_families(formats)
-    format_by_family = {str(e["family"]): e for e in formats}
-    contracts_by_family = {family: row.get("activation_contract")
-                           for family, row in format_by_family.items()}
-    compatible_by_family = {}
-    for family, row in format_by_family.items():
-        default = contracts_by_family[family]
-        compatible = _FAMILY_ACTIVATIONS.get(family, ())
-        if activation_axis or "activation_contracts" in row:
-            if not compatible or default != compatible[0] or row.get("activation_contracts") != list(compatible):
-                raise LaneEligibilityError(
-                    f"formats[{family}].activation_contracts must list the compatible IDs with the legacy default")
-        compatible_by_family[family] = compatible
-    platform_entries: dict[str, PlatformEntry] = {}
-    if str(block["schema"]) in PLATFORM_AXIS_LANE_SCHEMAS:
-        platform_entries = _parse_platform_entries(
-            platforms_block, contracts_by_family, where, compatible_by_family=compatible_by_family,
-            require_activations=activation_axis)
-    elif activation_axis:
-        raise LaneEligibilityError(f"{where}.platforms must publish the activation_contracts axis")
-
-    regimes = tuple(str(r) for r in block["regimes"])
-    if not regimes or len(set(regimes)) != len(regimes):
-        raise LaneEligibilityError(
-            f"{where}.regimes must be a non-empty list of unique ids")
-
-    structures = tuple(str(s) for s in block["structures"])
-    if not structures or len(set(structures)) != len(structures):
-        raise LaneEligibilityError(
-            f"{where}.structures must be a non-empty list of unique ids")
-    unknown = sorted(set(structures) - STRUCTURES)
-    if unknown:
-        raise LaneEligibilityError(
-            f"{where}.structures names {unknown}, which this repository has no "
-            f"dispatch path for; the known set is {sorted(STRUCTURES)}")
-
-    schema = str(block["schema"])
-    is_v4 = schema in _LAUNCH_SCHEMAS
-    is_scoped = schema in SCOPED_LANE_SCHEMAS
-    family_modes: dict[str, tuple[str, ...]] = {}
-    if is_v4:
-        for i, entry in enumerate(formats):
-            family = str(entry["family"])
-            modes = entry.get("residency_modes")
-            if (not isinstance(modes, list) or not modes
-                    or any(not isinstance(mode, str)
-                           or mode not in TESSERA_RESIDENCY_MODES for mode in modes)
-                    or len(set(modes)) != len(modes)):
-                raise LaneEligibilityError(
-                    f"runtime_contract.formats[{i}].residency_modes must "
-                    "publish a non-empty list of distinct supported "
-                    f"residencies {sorted(TESSERA_RESIDENCY_MODES)}")
-            family_modes[family] = tuple(modes)
-
-    allowable = ({family: _allowable_rung_tables(entry, f"formats[{family}]")
-                  for family, entry in format_by_family.items()}
-                 if schema in _RULE_COVERAGE_SCHEMAS else {})
-
-    cells_block = block["cells"]
-    if not isinstance(cells_block, Sequence) or isinstance(
-            cells_block, (str, bytes)):
-        raise LaneEligibilityError(f"{where}.cells must be a JSON array")
-    cells = []
-    for i, cell in enumerate(cells_block):
-        at = f"{where}.cells[{i}]"
-        family = str(cell.get("family", "")) if isinstance(cell, Mapping) else ""
-        tables, covered = (None, ())
-        if schema in _RULE_COVERAGE_SCHEMAS:
-            tables, covered = _cell_rule_coverage(
-                cell, allowable.get(family, {}), at)
-        cells.append(EligibilityCell.from_dict(
-            cell, at, trellis_families=trellis_families, schema=schema,
-            residency_modes=family_modes.get(family, ()),
-            covered_rungs_q256=covered, run_tables=tables,
-            allowable=allowable.get(family),
-            legacy_activation_contract=contracts_by_family.get(family) or "",
-            max_world_size=cell_max_world_size(cell, tensor_parallel)))
-    cells = tuple(cells)
-
-    for cell in cells:
-        if cell.regime not in regimes:
-            raise LaneEligibilityError(
-                f"{where}.cells[{cell.id!r}].regime {cell.regime!r} is not a "
-                f"declared regime {list(regimes)}")
-        if cell.platform not in platforms:
-            raise LaneEligibilityError(
-                f"{where}.cells[{cell.id!r}].platform {cell.platform!r} is not "
-                f"a declared platform {list(platforms)}")
-        if cell.structure not in structures:
-            raise LaneEligibilityError(
-                f"{where}.cells[{cell.id!r}].structure {cell.structure!r} is "
-                f"not a declared structure {list(structures)}")
-        if cell.family not in families:
-            raise LaneEligibilityError(
-                f"{where}.cells[{cell.id!r}].family {cell.family!r} is not "
-                f"published in runtime_contract.formats "
-                f"({sorted(families)}); a lane cell for a codec the runtime "
-                "does not publish attests a route to nothing")
-        entry = platform_entries.get(cell.platform)
-        if (entry and entry.activation_contracts
-                and cell.activation_contract not in entry.activation_contracts[cell.family]):
-            raise LaneEligibilityError(
-                f"{where}.cells[{cell.id!r}].activation_contract is outside the platform's supported IDs")
-        if activation_axis:
-            _check_derived_cell_id(cell, where)
-        if cell.arithmetic_identity:
-            declared = entry.arithmetic_identities.get(cell.family, ()) if entry else ()
-            if cell.arithmetic_identity not in declared:
-                raise LaneEligibilityError(
-                    f"{where}.cells[{cell.id!r}].arithmetic_identity "
-                    f"{cell.arithmetic_identity!r} is not declared in "
-                    f"platforms[{cell.platform!r}].arithmetic_identities[{cell.family!r}]")
-        if contract_version >= 78:
-            exempt = _legacy_arithmetic_exempt_platform(f"{where}.cells[{cell.id!r}]")
-            if cell.platform != exempt:
-                silicon_receipt = (
-                    cell.evidence.arithmetic.silicon_receipt
-                    if cell.evidence is not None and cell.evidence.arithmetic is not None
-                    else None
-                )
-                if not cell.arithmetic_identity:
-                    raise LaneEligibilityError(
-                        f"{where}.cells[{cell.id!r}].arithmetic_identity is required "
-                        f"before minting any non-{exempt} cell ({cell.platform!r})")
-                if silicon_receipt is None:
-                    raise LaneEligibilityError(
-                        f"{where}.cells[{cell.id!r}].evidence.arithmetic.silicon_receipt "
-                        f"is required before minting any non-{exempt} cell ({cell.platform!r})")
-    ids = [cell.id for cell in cells]
-    if len(set(ids)) != len(ids):
-        raise LaneEligibilityError(f"{where}.cells ids must be unique")
-
-    lanes: tuple[LaneClaim, ...] = ()
-    if is_v4:
-        extension_launches = sorted({
-            symbol for cell in cells for symbol, _decoder in cell.executes
-            if "::" in symbol})
-        if native_extensions is None and extension_launches:
-            # Refused whenever a cell names a qualified launch and no
-            # extension table is published. With a table, the decoders it
-            # serves say whether such a launch rides an extension (below);
-            # with no table there is nothing to read that against, so a
-            # launch that does ride one would pass ungated. A table whose
-            # cells launch only through torch/vLLM paths has no qualified
-            # launch, no lane to decide, and reads () lanes, exactly as a v3
-            # table does.
-            raise LaneEligibilityError(
-                f"runtime_contract publishes a {schema} lane table whose cells "
-                f"launch through an extension ({extension_launches}), but no "
-                "'native_extensions' table: the lane predicates those "
-                "launches are subject to cannot be read, so no launch through "
-                "an extension can be decided. Re-materialize the contract "
-                "from a release that publishes both, never one of them.")
-        if native_extensions is not None:
-            lanes = parse_lane_claims(
-                native_extensions, "runtime_contract.native_extensions")
-        # Bind every extension launch a cell names to the lane that serves
-        # it. The lane gate keys on the DECODER (the name Tessera's census
-        # stamps and its launch table derives cells from), so a cell that
-        # launched through an extension's symbol under another decoder name
-        # would slip past the gate; that is a contract inconsistency and it
-        # is refused here, once, where the two tables meet.
-        lane_claims_by_ext = {claim.extension: claim for claim in lanes}
-        lane_decoders = {claim.extension: claim.decoder for claim in lanes}
-        served_by_a_lane: dict[str, str] = {}
-        for claim in lanes:
-            if claim.decoder not in served_by_a_lane or claim.requires is not None:
-                served_by_a_lane[claim.decoder] = claim.extension
-        regdirect_pair = _regdirect_launch_pair()
-        regdirect_platform = _regdirect_platform()
-        for cell in cells:
-            for symbol, decoder in cell.executes:
-                if contract_version >= 77 and not _decoder_matches_platform(
-                        decoder, cell.platform, f"{where}.cells[{cell.id!r}].executes"):
-                    raise LaneEligibilityError(
-                        f"{where}.cells[{cell.id!r}].executes launches {symbol!r} "
-                        f"under decoder {decoder!r}, which does not match platform "
-                        f"{cell.platform!r}")
-                if regdirect_pair is not None and (
-                        symbol == regdirect_pair[0] or decoder == regdirect_pair[1]):
-                    # Contract v76 (#2230, Order 6C): validate the in-plugin
-                    # regdirect custom op, its exact decoder, its predicate
-                    # owner (`tessera_regdirect_routed`), and its resident
-                    # routed TESSERA_E4M3_K1 FP8_T2 scope BEFORE generic
-                    # prefix handling so no extension named `tessera` can
-                    # bypass it.
-                    regdirect_lib = _regdirect_library_name(
-                        f"{where}.cells[{cell.id!r}].executes")
-                    if symbol != regdirect_pair[0]:
-                        raise LaneEligibilityError(
-                            f"{where}.cells[{cell.id!r}].executes launches "
-                            f"{symbol!r} under decoder {decoder!r}, which "
-                            f"native_extensions[{regdirect_lib!r}].lane serves "
-                            f"for {regdirect_pair[0]!r} only")
-                    if decoder != regdirect_pair[1]:
-                        raise LaneEligibilityError(
-                            f"{where}.cells[{cell.id!r}].executes launches "
-                            f"{symbol!r} under decoder {decoder!r}, expected "
-                            f"{regdirect_pair[1]!r}; relabeling the regdirect "
-                            "decoder would bypass its lane predicate")
-                    owner = lane_claims_by_ext.get(regdirect_lib)
-                    if (owner is None or owner.decoder != decoder
-                            or owner.requires is None):
-                        raise LaneEligibilityError(
-                            f"{where}.cells[{cell.id!r}].executes launches "
-                            f"{symbol!r} under decoder {decoder!r}, which "
-                            f"requires predicate-bearing native_extensions"
-                            f"[{regdirect_lib!r}].lane")
-                    expected_activation = getattr(
-                        _producer_metadata(f"{where}.cells[{cell.id!r}].executes"),
-                        "FP8_T2", None)
-                    if not regdirect_platform:
-                        raise LaneEligibilityError(
-                            f"{where}.cells[{cell.id!r}].executes launches "
-                            f"{symbol!r}, which requires tessera.regdirect_launch."
-                            "REGDIRECT_T2_PLATFORM to verify the target platform")
-                    if (cell.family != "TESSERA_E4M3_K1"
-                            or cell.structure != STRUCTURE_ROUTED_MOE
-                            or cell.residency_modes != ("resident",)
-                            or cell.activation_contract != expected_activation
-                            or cell.platform != regdirect_platform):
-                        raise LaneEligibilityError(
-                            f"{where}.cells[{cell.id!r}].executes launches "
-                            f"{symbol!r} outside its resident routed "
-                            f"TESSERA_E4M3_K1 {expected_activation!r} scope on "
-                            f"{regdirect_platform!r}")
-                    continue
-                prefix, lane_decoder = _launch_lane(symbol, decoder)
-                if prefix is not None:
-                    from tessera.rdna_regdirect_launch import RDNA_REGDIRECT_PLATFORMS
-
-                    owner = lane_claims_by_ext.get(prefix)
-                    if (cell.platform not in RDNA_REGDIRECT_PLATFORMS
-                            or owner is None or owner.decoder != lane_decoder or owner.requires is None):
-                        raise LaneEligibilityError(f"{cell.id}: RDNA launch requires {prefix!r} on an RDNA platform")
-                    continue
-                prefix, sep, _rest = symbol.partition("::")
-                if not sep:
-                    continue        # a torch/vLLM launch: the route's own path
-                if prefix not in lane_decoders:
-                    # A qualified symbol whose prefix is not an extension's
-                    # module_name_prefix. It is NOT automatically an
-                    # extension launch: Tessera's contract v34 mints four
-                    # dense cells on `tessera::window_gemm_dense` and states
-                    # in the same entry that the launch "carries lane null
-                    # because it is a launch, not an extension lane", and the
-                    # two tables agree -- no native_extensions row declares
-                    # it, and its decoder is no lane's decoder. Such a launch
-                    # stands exactly where `torch._scaled_mm` stands: the
-                    # route's own path, gated by the cell's route status and
-                    # evidence, with no wire predicate to read
-                    # (`lane_claim_for_cell` already returns None for it).
-                    #
-                    # What the prefix rule really guarded is still guarded,
-                    # one field over and on the field the gate actually keys
-                    # on: a launch that takes a decoder some lane SERVES,
-                    # while naming an extension no row declares, would escape
-                    # that lane's predicate, so it is refused here.
-                    if decoder in served_by_a_lane:
-                        raise LaneEligibilityError(
-                            f"{where}.cells[{cell.id!r}].executes launches "
-                            f"{symbol!r} under decoder {decoder!r}, which "
-                            f"native_extensions[{served_by_a_lane[decoder]!r}]"
-                            ".lane serves, but no native_extensions row "
-                            f"declares {prefix!r}; a launch read by that "
-                            "lane must name the extension that publishes "
-                            "the predicate, or it escapes it")
-                    continue
-                if decoder != lane_decoders[prefix]:
-                    raise LaneEligibilityError(
-                        f"{where}.cells[{cell.id!r}].executes launches {symbol!r} "
-                        f"under decoder {decoder!r}, but native_extensions "
-                        f"[{prefix}].lane.decoder is {lane_decoders[prefix]!r}; a "
-                        "launch through an extension is read by that "
-                        "extension's lane, and a cell that names another "
-                        "decoder for it would escape the lane's predicate")
-        # Exact cells on different images can share a build. A portable cell
-        # on that build can match the same context as either exact cell.
-        collides = {"image": ("image",), "unscoped": ("unscoped",),
-                    "build": ("build", "exact_build"), "exact_build": ("build",)}
-        scopes: dict[tuple, str] = {}
-        for cell in cells:
-            build_kind = "exact_build" if cell.runtime_exact_image_only else "build"
-            for mode in cell.residency_modes:
-                for execution in cell.execution_modes if is_scoped else ("",):
-                    base = (cell.platform, cell.family, cell.structure, cell.regime, mode, execution,
-                            cell.activation_contract, cell.graph_mode)
-                    keys = (("image", cell.runtime_image, base),
-                            (build_kind, cell_kernel_build(cell), base)) if is_scoped else (("unscoped", base),)
-                    for scope in keys:
-                        for kind in collides[scope[0]]:
-                            previous = scopes.get((kind, *scope[1:]))
-                            if previous is not None:
-                                raise LaneEligibilityError(
-                                    f"{where}.cells {previous!r} and {cell.id!r} both cover "
-                                    f"{scope}; overlapping serving scopes make route "
-                                    "resolution depend on cell order")
-                        scopes[scope] = cell.id
-
-    return EligibilityTable(
-        present=True,
-        runtime_version=version,
-        runtime_commit=commit,
-        contract_sha256=sha,
-        schema=schema,
-        platforms=platforms,
-        platform_entries=platform_entries,
-        regimes=regimes,
-        structures=structures,
-        cells=cells,
-        families=families,
-        trellis_families=trellis_families,
-        lanes=lanes,
-    )
-
-
 def parse_kernel_build(payload: Mapping[str, Any], where: str) -> str:
     """Read the optional portable build name without a new qualification claim."""
     if "kernel_build" not in payload:
@@ -4410,7 +3460,7 @@ def cell_matches_activation_scope(
 
 def _check_derived_cell_id(cell: EligibilityCell, where: str) -> None:
     parts = [cell.family.lower(), cell.structure, cell.platform.replace("_", ""), cell.regime]
-    if len(cell.residency_modes) != len(TESSERA_RESIDENCY_MODES):
+    if len(cell.residency_modes) != len(SERVING_RESIDENCY_MODES):
         parts.extend(cell.residency_modes)
     if cell.activation_contract != cell.legacy_activation_contract:
         parts.append(cell.activation_contract)
@@ -4440,7 +3490,7 @@ def cell_key_compatibility(cells) -> dict[str, tuple]:
 
 
 def _canonical_execution_modes(modes: Sequence[str]) -> tuple[str, ...]:
-    return tuple(mode for mode in TESSERA_EXECUTION_MODES if mode in modes)
+    return tuple(mode for mode in SERVING_EXECUTION_MODES if mode in modes)
 
 
 def parse_runtime_scope(payload: Any, where: str, *, require_versions: bool = False
@@ -4463,7 +3513,7 @@ def parse_runtime_scope(payload: Any, where: str, *, require_versions: bool = Fa
     if exact and "exact_image_only" not in marked:
         raise LaneEligibilityError(f"{where}.must_understand must include exact_image_only when true")
     parse_kernel_build(payload, where)
-    if payload.get("graph_mode", "none") not in TESSERA_GRAPH_MODES:
+    if payload.get("graph_mode", "none") not in SERVING_GRAPH_MODES:
         raise LaneEligibilityError(f"{where}.graph_mode must be none or full_replay")
     image = payload["image"]
     if not isinstance(image, str) or not _DIGEST_IMAGE.fullmatch(image):
@@ -4471,11 +3521,11 @@ def parse_runtime_scope(payload: Any, where: str, *, require_versions: bool = Fa
             f"{where}.image must be an exact repository@sha256:<64 lowercase hex> reference")
     modes = payload["execution_modes"]
     if (not isinstance(modes, list) or not modes
-            or any(not isinstance(mode, str) or mode not in TESSERA_EXECUTION_MODES for mode in modes)
+            or any(not isinstance(mode, str) or mode not in SERVING_EXECUTION_MODES for mode in modes)
             or len(set(modes)) != len(modes)):
         raise LaneEligibilityError(
             f"{where}.execution_modes must be a non-empty list of distinct values from "
-            f"{sorted(TESSERA_EXECUTION_MODES)}")
+            f"{sorted(SERVING_EXECUTION_MODES)}")
     vllm = torch_version = ""
     if require_versions:
         vllm = payload["vllm"]
@@ -4488,20 +3538,11 @@ def parse_runtime_scope(payload: Any, where: str, *, require_versions: bool = Fa
     return image, _canonical_execution_modes(modes), str(vllm), str(torch_version), exact, marked
 
 
-#: The code half of a cell's ``runtime`` block (Tessera contract v41), spelled
-#: as Tessera's ``contract.RUNTIME_CODE_KEYS``: optional, both or neither.
-RUNTIME_CODE_KEYS = ("tessera_commit", "serving_source_sha256")
+RUNTIME_CODE_KEYS = ("commit", "serving_source_sha256")
 
 
 def parse_runtime_code(payload: Any, where: str) -> tuple[str, str]:
-    """``(tessera_commit, serving_source_sha256)`` a cell names, or ``("", "")``.
-
-    Both or neither, exactly as the publisher's ``cell_runtime_code`` reads
-    them: a commit with no digest gives a program nothing to compare, and a
-    digest with no commit gives a person no tree to find. The shapes are
-    checked because a malformed digest can never equal a pinned one, and a
-    table that carries one is not the table the publisher's validator admits.
-    """
+    """Return the runtime commit and source digest. A cell must supply both or neither."""
     if not isinstance(payload, Mapping):
         raise LaneEligibilityError(f"{where} must be a JSON object")
     present = [key for key in RUNTIME_CODE_KEYS if key in payload]
@@ -4511,11 +3552,11 @@ def parse_runtime_code(payload: Any, where: str) -> tuple[str, str]:
         missing = [key for key in RUNTIME_CODE_KEYS if key not in present]
         raise LaneEligibilityError(
             f"{where} names {present} without {missing}; a cell names the "
-            "Tessera code it was measured on with both fields or neither")
-    commit, digest = payload["tessera_commit"], payload["serving_source_sha256"]
+            "runtime code it was measured on with both fields or neither")
+    commit, digest = payload["commit"], payload["serving_source_sha256"]
     if not isinstance(commit, str) or not _COMMIT.fullmatch(commit):
         raise LaneEligibilityError(
-            f"{where}.tessera_commit must be a 40-hex lowercase commit, got {commit!r}")
+            f"{where}.commit must be a 40-hex lowercase commit, got {commit!r}")
     if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
         raise LaneEligibilityError(
             f"{where}.serving_source_sha256 must be 64 lowercase hex digits, got {digest!r}")
@@ -4527,7 +3568,7 @@ def parse_v4_cell_contract(
     where: str,
     *,
     residency_modes: Sequence[str],
-    schema: str = LANE_ELIGIBILITY_SCHEMA_TESSERA_LEGACY_V3,
+    schema: str = LANE_ELIGIBILITY_SCHEMA_LEGACY_V3,
     cell_rungs: tuple[int, ...] = (),
 ) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[int, ...] | None, ...], tuple[str, ...]]:
     """Parse the v4 launch set and residency selector, without runtime imports.
@@ -4547,7 +3588,7 @@ def parse_v4_cell_contract(
         raise LaneEligibilityError(
             f"{where}.executes must be a non-empty JSON array of "
             "{symbol, decoder} objects")
-    scoped_schema = schema == LANE_ELIGIBILITY_SCHEMA_TESSERA_V12
+    scoped_schema = schema == LANE_ELIGIBILITY_SCHEMA_V12
     launches: list[tuple[str, str]] = []
     scopes: list[tuple[int, ...] | None] = []
     for i, launch in enumerate(raw_executes):
@@ -4566,7 +3607,7 @@ def parse_v4_cell_contract(
         raise LaneEligibilityError(
             f"{where}.executes must not repeat a (symbol, decoder) pair")
 
-    head = "TESSERA_SERVE_MODE="
+    head = "PQX_SERVE_MODE="
     flags = payload.get("requires_serve_flags")
     if (not isinstance(flags, list)
             or any(not isinstance(flag, str) or not flag for flag in flags)):
@@ -4576,10 +3617,10 @@ def parse_v4_cell_contract(
     if len(named) != 1:
         raise LaneEligibilityError(
             f"{where}.requires_serve_flags must name exactly one "
-            "TESSERA_SERVE_MODE residency flag")
+            "PQX_SERVE_MODE residency flag")
     modes = tuple(named[0][len(head):].split("|"))
     if (len(set(modes)) != len(modes)
-            or any(mode not in TESSERA_RESIDENCY_MODES for mode in modes)):
+            or any(mode not in SERVING_RESIDENCY_MODES for mode in modes)):
         raise LaneEligibilityError(
             f"{where}.requires_serve_flags names invalid or repeated "
             f"residency values {list(modes)}")
@@ -4741,15 +3782,15 @@ __all__ = [
     "EVIDENCE_WEIGHT_ERROR_RELATIONS",
     "EvidenceArtifact",
     "SiliconArithmeticReceipt",
-    "LANE_ELIGIBILITY_SCHEMA_TESSERA",
-    "LANE_ELIGIBILITY_SCHEMA_TESSERA_V10",
-    "LANE_ELIGIBILITY_SCHEMA_TESSERA_LEGACY_V3",
-    "LANE_ELIGIBILITY_SCHEMA_TESSERA_V5",
-    "LANE_ELIGIBILITY_SCHEMA_TESSERA_V6",
-    "LANE_ELIGIBILITY_SCHEMA_TESSERA_V7",
-    "LANE_ELIGIBILITY_SCHEMA_TESSERA_V8",
-    "LANE_ELIGIBILITY_SCHEMA_TESSERA_V9",
-    "LANE_ELIGIBILITY_SCHEMA_TESSERA_V12",
+    "LANE_ELIGIBILITY_SCHEMA",
+    "LANE_ELIGIBILITY_SCHEMA_V10",
+    "LANE_ELIGIBILITY_SCHEMA_LEGACY_V3",
+    "LANE_ELIGIBILITY_SCHEMA_V5",
+    "LANE_ELIGIBILITY_SCHEMA_V6",
+    "LANE_ELIGIBILITY_SCHEMA_V7",
+    "LANE_ELIGIBILITY_SCHEMA_V8",
+    "LANE_ELIGIBILITY_SCHEMA_V9",
+    "LANE_ELIGIBILITY_SCHEMA_V12",
     "LANE_ELIGIBILITY_SCHEMAS",
     "LANE_BODIES",
     "LANE_FIELDS",
@@ -4797,7 +3838,7 @@ __all__ = [
     "QUALIFICATION_DEVICE_QUALIFIED",
     "FORMAT_KIND_CB_PRODUCT",
     "FORMAT_KIND_TCQ_TRELLIS",
-    "FORMAT_KIND_TESSERA_WIRE",
+    "FORMAT_KIND_PQX_WIRE",
     "FORMAT_KINDS",
     "RATE_ADDRESSED_FORMAT_KINDS",
     "STRUCTURE_DENSE",

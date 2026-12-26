@@ -9,7 +9,7 @@
     "python3",
     "/mnt/shared/prismabuild-fleet/repo/tools/pbrun.py",
     "--cwd",
-    "/home/rob/tessera-runs/measurement-208-183-2026-09-05/pq208",
+    "measurement-208-183-2026-09-05/pq208",
     "--transport",
     "pool",
     "--tag",
@@ -30,7 +30,7 @@
     "--",
     "/home/rob/dq-runs/venvs/prismaquant-cu130/bin/python",
     "-c",
-    "import json,hashlib\nfrom pathlib import Path\nfrom prismaquant import boundary_control as bc\nfrom experiments.pq87_paired_validation import require_ppl_measurement\nroot=Path(\"/mnt/shared/tessera-runs/measurement-208-183-2026-09-05/run208-04\")\ndef read(name): return json.loads((root/name).read_text())\ncampaign=read(\"campaign.json\")\nassert campaign[\"status\"]==\"completed\" and campaign[\"cleanup\"][\"safe\"] is True\nresult={\"campaign_sha256\":hashlib.sha256((root/\"campaign.json\").read_bytes()).hexdigest(),\"populations\":{},\"ppl\":{}}\nfor population in (\"screen\",\"heldout\"):\n control=read(\"control-\"+population+\".json\")[\"measurement\"]\n raw=read(\"candidate-\"+population+\".json\")\n candidate=raw[\"measurement\"]\n decision=bc.replay_no_new_failures(raw[\"decision\"],control,candidate)\n result[\"populations\"][population]={\"cap\":bc.replay_control(control),\"decision\":decision,\"control_fingerprint\":control[\"binding\"][\"serve_fingerprint\"],\"candidate_fingerprint\":candidate[\"binding\"][\"serve_fingerprint\"]}\nfor role in (\"control\",\"candidate\"):\n raw=read(role+\"-ppl-result.json\")\n from prismaquant.validate_quantized_model import CheckResult,EVAL_PROMPTS\n require_ppl_measurement(CheckResult(**raw),len(EVAL_PROMPTS))\n result[\"ppl\"][role]=raw\nprint(json.dumps(result,sort_keys=True))\n"
+    "import json,hashlib\nfrom pathlib import Path\nfrom prismaquant import boundary_control as bc\nfrom experiments.pq87_paired_validation import require_ppl_measurement\nroot=Path(\"measurement-208-183-2026-09-05/run208-04\")\ndef read(name): return json.loads((root/name).read_text())\ncampaign=read(\"campaign.json\")\nassert campaign[\"status\"]==\"completed\" and campaign[\"cleanup\"][\"safe\"] is True\nresult={\"campaign_sha256\":hashlib.sha256((root/\"campaign.json\").read_bytes()).hexdigest(),\"populations\":{},\"ppl\":{}}\nfor population in (\"screen\",\"heldout\"):\n control=read(\"control-\"+population+\".json\")[\"measurement\"]\n raw=read(\"candidate-\"+population+\".json\")\n candidate=raw[\"measurement\"]\n decision=bc.replay_no_new_failures(raw[\"decision\"],control,candidate)\n result[\"populations\"][population]={\"cap\":bc.replay_control(control),\"decision\":decision,\"control_fingerprint\":control[\"binding\"][\"serve_fingerprint\"],\"candidate_fingerprint\":candidate[\"binding\"][\"serve_fingerprint\"]}\nfor role in (\"control\",\"candidate\"):\n raw=read(role+\"-ppl-result.json\")\n from prismaquant.validate_quantized_model import CheckResult,EVAL_PROMPTS\n require_ppl_measurement(CheckResult(**raw),len(EVAL_PROMPTS))\n result[\"ppl\"][role]=raw\nprint(json.dumps(result,sort_keys=True))\n"
   ],
   "started": 1788662528.5356014,
   "returncode": 0,
@@ -42,5 +42,6 @@
     "calibration/xdom-gate-v1.jsonl": "/home/rob/dq-runs/calibration/xdom-gate-v1.jsonl",
     "calibration/xdom-fit-v1.jsonl": "/home/rob/dq-runs/calibration/xdom-fit-v1.jsonl"
   },
-  "git_status_after": ""
+  "git_status_after": "",
+  "extract": {"source_commit": "71aa1559124fafe11ba94c6034b97f45341c0f44", "source_sha256": "91cdc12296f68863eb0e06c7dcf4ba23a7d701976d93b1617345f24825ffead3", "scope": "Historical extract. Execution identities and verdicts refer to the original evidence only."}
 }

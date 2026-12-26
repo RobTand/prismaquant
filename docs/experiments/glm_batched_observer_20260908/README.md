@@ -35,7 +35,7 @@ CPU checks used the scoped x86 pq-cpu312 environment, CPU2/6 GiB, native threads
 one. The native action ran on Sparklina/SM121 with CPU2/8 GiB shared RAM,
 4 GiB GPU subset and native threads one. Its known producer image has content
 SHA256 `eb8592abd71390231b49aba119e36f02ad91ea867b06df1c67af3833004d07bd`,
-Torch 2.13.0+cu130 and CUDA 13.0. It reused the frozen Tessera source and the
+Torch 2.13.0+cu130 and CUDA 13.0. It reused the frozen producer source and the
 campaign’s existing dependency paths. No model weights or encoder ran.
 
 The native CUDA-only smoke preserved one eight-member 64×64 BF16 batched
@@ -47,8 +47,8 @@ it is not a GLM encoder trace-size, peak-memory or throughput measurement.
 
 Three native submission attempts failed before tests: `a5386c86cb42` lacked the
 module import path, `0ae9cde46f4b` supplied a filename where the launcher requires
-JSON, and `1538974280b0` lacked Tessera on PYTHONPATH during collection. The final
-invocation uses `python3 -m tools.tessera_campaign_container --spec JSON` with
+JSON, and `1538974280b0` lacked producer on PYTHONPATH during collection. The final
+invocation uses `python3 -m prismaquant.pact_campaign_container --spec JSON` with
 the complete known producer dependency paths. None of those attempts is a pass.
 
 ## Retained negative evidence and next gate
@@ -65,6 +65,6 @@ Width eight retains the planner’s separate 4 GiB observer allowance; this is a
 admission plan, not observed encoder fit. No performance improvement is claimed.
 
 Evidence root:
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/batched-observer-01/`.
+`glm-canonical-census-20260908/batched-observer-01/`.
 It contains exact invocation JSON, submission logs, root CAS/source audits and
 `native-pytest-v4/test_native_cuda_only_batch_tr0/attempt-822b24f9def84f9cb707b7918eb6d6a1/`.

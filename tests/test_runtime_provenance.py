@@ -11,51 +11,18 @@ from types import SimpleNamespace
 import pytest
 
 from prismaquant.measured_runtime_prices import (
-    MeasuredRuntimeRow, OperatorMeasurement, RuntimeBinding, RuntimePriceError,
-    RuntimeResources, build_runtime_resources, identity_sha256,
+    RuntimePriceError,
+    build_runtime_resources, identity_sha256,
     parse_measured_runtime_table, parse_runtime_context,
 )
-from prismaquant.native_operator_panel import operator_route_identity
 from prismaquant.native_row_admission import admit_native_rows
 from prismaquant.runtime_provenance import ArtifactReader, admit_fixed_resources, load_runtime_relation
-
-
-def context_payload():
-    return {
-        "schema": "prismaquant.measured_runtime_context.v2",
-        "runtime_identity_kind": "prismaquant.runtime_provenance_relation.v1",
-        "serving_context": {"platform": "sm_121", "structure": "dense",
-            "residency": "resident", "runtime_image": "example.invalid/runtime@sha256:" + "a" * 64,
-            "execution_mode": "eager"},
-        "gpu_identity": "synthetic-gpu", "runtime_sha256": "b" * 64,
-        "source_sha256": "c" * 64, "calibration_sha256": "d" * 64,
-        "prompt_tokens": 512, "batch_size": 1, "tensor_parallel": 1,
-        "graph_mode": "eager", "operator_routes": {"layer": {"FP8": "synthetic"}},
-    }
+from runtime_provenance_fixtures import Evidence, context_payload, relation_fixture as runtime_records
 
 
 def test_relation_context_keeps_a_distinct_derivation_identity():
     payload = context_payload()
     assert parse_runtime_context(payload).as_dict() == payload
-
-
-class Evidence:
-    def __init__(self, root):
-        self.root = root
-
-    def raw(self, name, raw):
-        path = self.root / name
-        path.write_bytes(raw)
-        return {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest()}
-
-    def put(self, name, value):
-        return self.raw(name, json.dumps(value, sort_keys=True).encode())
-
-    def get(self, reference):
-        return json.loads((self.root / reference["path"]).read_bytes())
-
-    def replace(self, reference, value):
-        reference.update(self.put(reference["path"], value))
 
 
 @cache
@@ -64,7 +31,7 @@ def _runtime_sources():
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as archive:
         for name, raw in dict(files, **{"_dev/example.py": b"synthetic development source"}).items():
-            info = tarfile.TarInfo("src/tessera/" + name)
+            info = tarfile.TarInfo("src/pqx/" + name)
             info.size = len(raw)
             archive.addfile(info, io.BytesIO(raw))
     package_files = {name: {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
@@ -76,10 +43,10 @@ def _runtime_sources():
     return buffer.getvalue(), package_files, installed_sha256
 
 
-@pytest.fixture
-def relation_fixture(tmp_path):
-    evidence = Evidence(tmp_path)
-    context = context_payload()
+@pytest.fixture(name="relation_fixture")
+def installed_relation(runtime_records, tmp_path):
+    """Add the installed package and observer records for the legacy reader."""
+    evidence, relation, context = runtime_records
     archive, package_files, installed_sha256 = _runtime_sources()
     archive_ref = evidence.raw("plugin.tar", archive)
     package_files = copy.deepcopy(package_files)
@@ -89,74 +56,61 @@ def relation_fixture(tmp_path):
         evidence.raw(name + "-harness.py", b"synthetic harness source"),
         evidence.raw(name + "-analysis.py", b"synthetic analysis source"),
     ) for name in ("native", "engine")}
-    image_id = "sha256:" + "8" * 64
-    manifest = evidence.put("image-manifest.json", {"schemaVersion": 2,
-        "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
-        "config": {"digest": image_id}})
-    image = "example.invalid/runtime@sha256:" + manifest["sha256"]
-    context["serving_context"]["runtime_image"] = image
+    image = context["serving_context"]["runtime_image"]
+    image_id = evidence.get(relation["image_manifest"])["config"]["digest"]
     served_artifact = tmp_path / "served-artifact"
     served_artifact.mkdir()
-    evidence.put(served_artifact / "tessera_serving_manifest.json",
-                 {"modules": {"synthetic-module": {"family": "TESSERA_BF16"}}})
+    evidence.put(served_artifact / "serving_manifest.json",
+                 {"modules": {"synthetic-module": {"family": "PQ_BF16"}}})
     config = evidence.put("config.json", {"runtime_image": image, "engine_args": {}, "environment": {},
         "artifact": {"path": str(served_artifact), "scope": "synthetic served artifact"}})
     installation = {"registry_base": image, "launcher_declared_image_id": image_id, "core_manifest_sha256": "1" * 64,
                     "core_files_unchanged": 42, "plugin_files": package_files, "plugin_source_commit": "2" * 40,
-                    "plugin_archive_sha256": archive_ref["sha256"], "plugin_entrypoints": {"tessera": "tessera.serving:register"}}
+                    "plugin_archive_sha256": archive_ref["sha256"], "plugin_entrypoints": {"pqx": "pqx.serving:register"}}
     installer = evidence.put("installation.json", installation)
-    package = {"schema": "tessera.loaded_package_identity.v1", "package_path": "/installed/tessera",
+    package = {"schema": "pqx.loaded_package_identity.v1", "package_path": "/installed/pqx",
                "installer_evidence_sha256": installer["sha256"], "encoder_source_sha256": installed_sha256,
                "package_files": package_files, "package_files_unchanged_from_installer": True,
-               "module_identity_errors": [], "loaded_tessera_modules": {
-                   name: {"file": "/installed/tessera/" + filename, "origin": "/installed/tessera/" + filename,
+               "module_identity_errors": [], "loaded_runtime_modules": {
+                   name: {"file": "/installed/pqx/" + filename, "origin": "/installed/pqx/" + filename,
                           "sha256": package_files[filename]["sha256"]}
-                   for name, filename in (("tessera", "__init__.py"), ("tessera.cached_unit", "cached_unit.py"))}}
+                   for name, filename in (("pqx", "__init__.py"), ("pqx.cached_unit", "cached_unit.py"))}}
     post_package = evidence.put("package.json", package)
-    runs = {}
-    for name, scope in (("native", "native_operator"), ("engine", "full_engine")):
+    for name, run in relation["runs"].items():
         binary, source, harness, analysis = observers[name]
         build = evidence.put(name + "-build.json", {"source_sha256": source["sha256"], "output_sha256": binary["sha256"]})
         loaded_path = "/measurement/" + name + "-observer.so"
-        base = {"schema": "tessera.native_dense_runtime.v1", "image": image,
-                "execution": {"mode": "resident", "execution_mode": "eager", "tensor_parallel": 1},
-                "gpu": {"uuid": "synthetic-gpu", "capability": [12, 1]},
-                "versions": {"torch": "synthetic"}, "arithmetic": {"tf32": False},
-                "source": {"tessera_package_sha256": installed_sha256,
-                           "runtime_contract_sha256": package_files["serving/runtime_contract.json"]["sha256"],
-                           "harness_sha256": harness["sha256"]},
-                "image_declaration": {"record": {"refused": False, "present": True, "gated": True,
-                    "pinned": image, "required": image, "reason": "pinned",
-                    "resolved_reference": image, "requested": image,
-                    "repo_digests": [image], "local_id": image_id, "selection": {"configuration_sha256": config["sha256"]}}},
-                "native_libraries": {"/usr/lib/libtorch.so": "5" * 64, loaded_path: binary["sha256"]}}
+        raw = evidence.get(run["runtime"])
+        base = raw.get("base", raw)
+        base["schema"] = "pqx.native_dense_runtime.v1"
+        base["source"] = {"runtime_package_sha256": installed_sha256,
+                          "runtime_contract_sha256": package_files["serving/runtime_contract.json"]["sha256"],
+                          "harness_sha256": harness["sha256"]}
+        base["image_declaration"]["record"]["selection"]["configuration_sha256"] = config["sha256"]
+        base["native_libraries"][loaded_path] = binary["sha256"]
         observer = {"library_sha256": binary["sha256"], "loaded_path": loaded_path, "analysis_source_sha256": analysis["sha256"]}
         sources = {"harness_sha256": harness}
-        if scope == "native_operator":
+        if run["scope"] == "native_operator":
             base["resource_collector"] = observer
             raw = base
             sources["resource_analysis_source_sha256"] = analysis
             audit = {"native_returncode": 0, "manifest_sha256": "1" * 64, "stock_files_unchanged": 42}
         else:
-            raw = {"schema": "tessera.full_engine_runtime.v1", "base": base,
-                   "actual_execution": base["execution"], "configuration_sha256": config["sha256"],
-                   "loaded_package": package, "execution": {"engine_args": {}, "environment": {}},
-                   "source": {"full_engine_worker_sha256": harness["sha256"]},
-                   "instrumentation": {"resource_collector": observer}}
+            raw.update(schema="pqx.full_engine_runtime.v1", configuration_sha256=config["sha256"],
+                       loaded_package=package, source={"full_engine_worker_sha256": harness["sha256"]},
+                       instrumentation={"resource_collector": observer})
             sources["full_engine_worker_sha256"] = harness
-            base["native_libraries"]["/usr/lib/engine-extra.so"] = "6" * 64
             audit = {"core_audit_" + phase: {"manifest_sha256": "1" * 64, "unchanged_files": 42}
                      for phase in ("before", "after")}
-        runs[name] = {"scope": scope, "runtime_field": None, "runtime": evidence.put(name + "-runtime.json", raw),
-                      "installation": copy.deepcopy(installer), "post_core": evidence.put(name + "-audit.json", audit),
-                      "post_package": copy.deepcopy(post_package),
-                      "instrumentation": {"artifacts": {}, "libraries": [{"role": "resource_collector", "loaded_path": loaded_path,
-                          "artifact": binary, "source": source, "build_receipt": build}], "python_sources": sources}}
-    relation = {"schema": "prismaquant.runtime_provenance_relation.v1", "configuration": config, "image_manifest": manifest, "runs": runs,
-                "package_source": {"archive": archive_ref, "prefix": "src/tessera", "excluded_files": ["_dev/example.py"]},
-                "full_engine_run_id": "engine", "production_dependencies": [{"native_run_id": "native",
-                    "native_path": "/usr/lib/libtorch.so", "full_engine_path": "/usr/lib/libtorch.so", "sha256": "5" * 64}],
-                "full_engine_extra_libraries": {"/usr/lib/engine-extra.so": {"sha256": "6" * 64, "scope": "full_engine"}}}
+        evidence.replace(run["runtime"], raw)
+        run.update(installation=copy.deepcopy(installer), post_core=evidence.put(name + "-audit.json", audit),
+                   post_package=copy.deepcopy(post_package),
+                   instrumentation={"artifacts": {}, "libraries": [{"role": "resource_collector", "loaded_path": loaded_path,
+                       "artifact": binary, "source": source, "build_receipt": build}], "python_sources": sources})
+    relation["configuration"] = config
+    relation["package_source"] = {"archive": archive_ref, "prefix": "src/pqx",
+                                   "excluded_files": ["_dev/example.py"]}
+    context["runtime_sha256"] = identity_sha256(relation)
     return evidence, relation, context
 
 
@@ -203,7 +157,7 @@ def test_relation_refuses_unproved_or_changed_coordinates(relation_fixture, muta
         raw["execution"]["tensor_parallel"] = True
     elif mutation in ("missing_origin", "foreign_origin", "module_bytes", "missing_module"):
         package = evidence.get(run["post_package"])
-        module = package["loaded_tessera_modules"]["tessera.cached_unit"]
+        module = package["loaded_runtime_modules"]["pqx.cached_unit"]
         if mutation == "missing_origin":
             module["origin"] = None
         elif mutation == "foreign_origin":
@@ -211,7 +165,7 @@ def test_relation_refuses_unproved_or_changed_coordinates(relation_fixture, muta
         elif mutation == "module_bytes":
             module["sha256"] = "7" * 64
         else:
-            del package["loaded_tessera_modules"]["tessera.cached_unit"]
+            del package["loaded_runtime_modules"]["pqx.cached_unit"]
         evidence.replace(run["post_package"], package)
     elif mutation == "missing_source":
         run["instrumentation"]["python_sources"] = {}
@@ -278,167 +232,13 @@ def test_relation_keeps_original_preflight_envelope(relation_fixture):
     evidence, relation, _ = relation_fixture
     run = relation["runs"]["native"]
     raw = evidence.get(run["runtime"])
-    envelope = {"schema": "tessera.native_dense_preflight.v1", "runtime": raw,
+    envelope = {"schema": "pqx.native_dense_preflight.v1", "runtime": raw,
                 "runtime_sha256": identity_sha256(raw), "original_other_field": "retained"}
     run["runtime"] = evidence.put("original-preflight.json", envelope)
     run["runtime_field"] = "runtime"
     result = relation_load(relation_fixture)
     assert result["runs"]["native"]["raw"] == raw
     assert evidence.get(run["runtime"]) == envelope
-
-
-@pytest.fixture
-def native_intake(relation_fixture, dense_panel_inputs):
-    from prismaquant.native_operator_panel import freeze_native_panel
-
-    evidence, relation, context = relation_fixture
-    inputs, preflight, joint = copy.deepcopy(dense_panel_inputs)
-    raw = evidence.get(relation["runs"]["native"]["runtime"])
-    inputs["runtime_image"] = raw["image"]
-    source_tree_sha = relation_load(relation_fixture)["runs"]["native"]["common"]["producer_source_tree_sha256"]
-    inputs["wire"]["record"]["identity"] = {"encoder_source_sha256": source_tree_sha}
-    preflight["operator"]["wire_record_sha256"] = identity_sha256(inputs["wire"]["record"])
-    raw["execution"] = copy.deepcopy(preflight["runtime"]["execution"])
-    evidence.replace(relation["runs"]["native"]["runtime"], raw)
-    preflight["runtime"] = raw
-    preflight["runtime_sha256"] = identity_sha256(raw)
-    panel = freeze_native_panel(inputs, preflight, joint, cost_sha256="4" * 64)
-    route_identity = operator_route_identity(panel["phases"]["prefill"]["expected_route"])
-    trace = {"fixture": "trace", "capture": {
-        "collector_library_sha256": raw["resource_collector"]["library_sha256"]}}
-    numerics = {"status": "passed", "finite": True, "max_normalized_error": .5, **inputs["numerics"]}
-    phases = {phase: {**values, "route": {**preflight["operator"]["declared_route"],
-                       "state": "served", "reason": None, "shape": "M1:N4:K4"},
-                       "numerics": numerics, "qdq_numerics": numerics,
-                       "measurement": {"method": "cuda_events", "sample_unit": "single_apply",
-                                       "samples_ms": [3., 1., 2.], "warmup_iterations": 4}}
-              for phase, values in inputs["phases"].items()}
-    bound = {"status": "complete_operator_bound", "composition": "sum_of_independent_peaks_including_output",
-             "full_model_fixed_resources_complete": False, "peak_scratch_bytes": 128,
-             "external_native_peak_bytes": 64, "torch_peak_increment_bytes": 64}
-    receipt = {"schema": "tessera.native_dense_operator_receipt.v1", "status": "timing_admissible",
-               "panel": panel, "panel_sha256": identity_sha256(panel), "operator": preflight["operator"],
-               "runtime": raw, "runtime_sha256": preflight["runtime_sha256"], "phases": phases,
-               "resources": {"status": "complete_operator_bound", "resident_bytes": 64,
-                             "trace_sha256": identity_sha256(trace),
-                             "phases": {phase: {"bound": bound} for phase in phases}}}
-    context.update(prompt_tokens=1, source_sha256=panel["source_sha256"],
-                   calibration_sha256=panel["calibration_sha256"],
-                   runtime_sha256=identity_sha256(relation),
-                   operator_routes={panel["unit"]: {panel["format"]: route_identity}})
-    panel_ref, receipt_ref, trace_ref = (evidence.put(name, value) for name, value in (
-        ("panel.json", panel), ("receipt.json", receipt), ("trace.json", trace)))
-    measurement = OperatorMeasurement.from_dict({"method": "cuda_events", "samples_ms": [3., 1., 2.],
-        "warmup_iterations": 4, "receipt_path": receipt_ref["path"], "receipt_sha256": receipt_ref["sha256"]})
-    binding = RuntimeBinding.from_dict({"member_formats": {panel["unit"]: panel["format"]},
-        "member_operator_identity_sha256": {panel["unit"]: panel["joint_operator_identity_sha256"]},
-        "member_shapes": {panel["unit"]: panel["shape"]}, "operator_route": route_identity})
-    row = MeasuredRuntimeRow(panel["unit"], panel["format"], binding,
-        RuntimeResources(prefill_ms=2., decode_ms=2., serialized_bytes=42, resident_bytes=64,
-                         peak_scratch_bytes=128, activation_bytes=8, kv_bytes=0), measurement, measurement)
-    table = SimpleNamespace(source_path=str(evidence.root / "table.json"), rows=(row,),
-        context=parse_runtime_context(context), cost_sha256=panel["cost_sha256"],
-        native_receipt_bindings=[{"unit": row.unit, "format": row.fmt, "run_id": "native",
-            "panel": panel_ref, "receipt": receipt_ref, "memory_trace": trace_ref}])
-    return evidence, table, relation_load(relation_fixture)
-
-
-@pytest.fixture(scope="module")
-def dense_panel_inputs():
-    import torch
-    from prismaquant.cost_stage_checkpoint import canonical_json_sha256
-    from prismaquant.joint_aura import arithmetic_identity
-    from prismaquant.joint_aura_rows import make_joint_aura_entry
-    from prismaquant.native_operator_panel import EXECUTION, INPUT_SCHEMA
-    from prismaquant.production_weight_cache import _cb_cache_tensor_identity
-    from prismaquant.streamed_model_identity import STREAMED_MODEL_IDENTITY_SCHEMA
-
-    label, unit, fmt = "panel-fixture", "fixture.dense", "TESSERA_BF16_K1_R1792"
-    shard = hashlib.sha256(label.encode()).hexdigest()
-    content = {"config": {"fixture": True}, "weight_map": {"fixture.weight": "fixture.weight"},
-               "shards": [{"path": f"/fixture/{label}.safetensors", "size": 1, "sha256": shard}]}
-    model = {"schema": STREAMED_MODEL_IDENTITY_SCHEMA, "source": label, "resolved_commit": None,
-             "content_sha256": canonical_json_sha256(content, where="fixture streamed model identity"), **content}
-    weight = _cb_cache_tensor_identity(torch.arange(16, dtype=torch.bfloat16).reshape(4, 4))
-    tensor = _cb_cache_tensor_identity(torch.ones(1, 4, dtype=torch.bfloat16))
-    activation = {"schema": "prismaquant.joint_aura.activation.v1", "quantizes_input": False,
-                  "activation_max_abs": None, "input_global_scale": None, "clip_enabled": False}
-    arithmetic = arithmetic_identity(torch.bfloat16)
-    request = dict(n_probes=3, seed_base=7, token_scope="causal", distribution="rademacher",
-                   normalization="global_kl_fisher", temperature=1.0)
-    probe = {"schema": "prismaquant.joint_aura.probes.v2", "source_model": model,
-             "calibration_sha256": "1" * 64, "calibration_shape": [1, 4], "calibration_dtype": "torch.int64",
-             "producer_source_sha256": "2" * 64, "arithmetic": arithmetic, **request}
-    joint = {"schema": "prismaquant.joint_aura.operator.v2", "qname": unit, "format": fmt,
-             "source_weight": weight, "rendered_weight": weight, "activation": activation,
-             "arithmetic": arithmetic, "probe_identity_sha256": identity_sha256(probe)}
-    row = make_joint_aura_entry(operator_identity=joint, probe_identity=probe, signed_components=[
-        {"weight": v, "activation": 0., "mixed": 0., "total": v} for v in (.1, -.2, .3)])
-    wire = {"blob_sha256": "3" * 64, "blob_bytes": 42, "record": {"fixture": "wire-record"}}
-    route = {"kind": "dense", "policy": "TESSERA_BF16:resident", "symbol": "torch.mm",
-             "decoder": "fixture-window", "contract": "bf16_unquantized"}
-    inputs = {"schema": INPUT_SCHEMA, "unit": unit, "format": fmt, "shape": [4, 4],
-              "source_weight": weight, "rendered_weight": weight, "activation": activation,
-              "calibration": {"calibration_sha256": "1" * 64, "shape": [1, 4], "dtype": "torch.int64"},
-              "wire": wire, "numerics": {"atol": .015625, "rtol": 0.0},
-              "numerics_derivation": {"schema": "prismaquant.native_gemm_tolerance.v1",
-                                      "scope": "gemm_output_only", "k": 4},
-              "activation_quantizer_attestation": None,
-              "probe_request": {**request, "source_model": label, "source_shards": {label + ".safetensors": shard}},
-              "phases": {phase: {"m": 1, "input": tensor, "reference_qdq": tensor, "reference_output": tensor}
-                         for phase in ("prefill", "decode")}}
-    native = {"source_weight": weight, "rendered_weight": weight, "input_global_scale": None,
-              "clip_enabled": False, "wire_sha256": wire["blob_sha256"], "native_tensors": {"fixture": weight},
-              "scheme": {"fixture": True}, "declared_route": route, "activation_contract": "bf16_unquantized"}
-    preflight = {"schema": "tessera.native_dense_preflight.v1", "status": "untimed_preparation",
-                 "operator": native, "runtime": {"execution": dict(EXECUTION)},
-                 "native_tensors_sha256": identity_sha256(native["native_tensors"]),
-                 "scheme_sha256": identity_sha256(native["scheme"])}
-    return inputs, preflight, row
-
-
-def test_native_rows_reuse_original_same_run_numerical_and_resource_gates(native_intake):
-    _, table, relation = native_intake
-    original = json.dumps(relation['record'], sort_keys=True)
-    admit_native_rows(table, relation)
-    framing = relation['wire_source_framing']
-    assert len(framing) == len(table.rows)
-    assert all(check['status'] == 'legacy_framing'
-               for row in framing for check in row['comparisons'])
-    assert json.dumps(relation['record'], sort_keys=True) == original
-    admit_native_rows(table, relation)
-    assert relation['wire_source_framing'] == framing
-
-
-@pytest.mark.parametrize("mutation", ["foreign_runtime", "foreign_cost", "foreign_source", "foreign_calibration",
-                                     "wrong_scope", "missing_row", "wrong_tokens", "foreign_trace", "wrong_samples", "installed_source_relabel"])
-def test_native_rows_refuse_cross_run_relabel_or_scope_drift(native_intake, mutation):
-    evidence, table, relation = native_intake
-    binding = table.native_receipt_bindings[0]
-    panel = evidence.get(binding["panel"])
-    if mutation == "installed_source_relabel":
-        panel["wire"]["record"]["identity"]["encoder_source_sha256"] = relation["runs"]["native"]["common"]["package_sha256"]
-    elif mutation == "foreign_runtime":
-        panel["runtime"] = relation["runs"]["engine"]["raw"]
-    elif mutation in ("foreign_cost", "foreign_source", "foreign_calibration"):
-        panel[mutation.removeprefix("foreign_") + "_sha256"] = "0" * 64
-    elif mutation == "wrong_scope":
-        binding["run_id"] = "engine"
-    elif mutation == "missing_row":
-        table.native_receipt_bindings = []
-    elif mutation == "wrong_tokens":
-        table.context = parse_runtime_context(dict(table.context.as_dict(), prompt_tokens=512))
-    elif mutation == "foreign_trace":
-        trace = evidence.get(binding["memory_trace"])
-        trace["capture"]["collector_library_sha256"] = "0" * 64
-        evidence.replace(binding["memory_trace"], trace)
-    else:
-        receipt = evidence.get(binding["receipt"])
-        receipt["phases"]["decode"]["measurement"]["samples_ms"] = [4., 1., 2.]
-        evidence.replace(binding["receipt"], receipt)
-    evidence.replace(binding["panel"], panel)
-    with pytest.raises(RuntimePriceError):
-        admit_native_rows(table, relation)
 
 
 def test_v2_parsing_cannot_supply_unadmitted_allocation_resources():
@@ -731,7 +531,7 @@ def _records(evidence, relation):
         yield run, raw, base["image_declaration"]["record"]
 
 
-def test_relation_reads_the_gated_reference_not_tesseras_packaged_pin(relation_fixture):
+def test_relation_reads_the_gated_reference_not_the_packaged_runtime_pin(relation_fixture):
     """#399 selects the lane image through required and still records the packaged default in pinned."""
     evidence, relation, _ = relation_fixture
     image = None
@@ -858,7 +658,7 @@ def test_a_declared_plugin_source_is_recomputed_not_accepted(relation_fixture, m
         relation_load(relation_fixture)
 
 
-ROUTE_LIBRARY = "/cache/extensions/tessera_nvfp4_synthetic/tessera_nvfp4_synthetic.so"
+ROUTE_LIBRARY = "/cache/extensions/pqx_nvfp4_synthetic/pqx_nvfp4_synthetic.so"
 
 
 def _native_loads_route_library(evidence, relation):
@@ -892,7 +692,7 @@ def test_one_full_engine_run_that_loaded_the_route_library_binds_it(relation_fix
 
 
 def test_a_route_library_the_full_engine_run_never_loaded_refuses_by_name(relation_fixture):
-    """The 2026-09-13 refusal: ``engine-a5`` served a uniform ``TESSERA_FP8``
+    """The 2026-09-13 refusal: ``engine-a5`` served a uniform ``PQ_FP8``
     artifact and never loaded the nvfp4 extension the fp4 cells did."""
     evidence, relation, _ = relation_fixture
     _native_loads_route_library(evidence, relation)
@@ -913,40 +713,27 @@ def test_a_second_full_engine_run_cannot_supply_the_missing_coverage(relation_fi
         relation_load(relation_fixture)
 
 
-def test_native_rows_refuse_a_route_family_the_served_artifact_never_exercised(native_intake):
-    """#570 leg (b) residual: byte coverage cannot see a route class that loads
-    no library. The 2026-09-13 control's bf16 rows were admitted against
-    engine-a5, which served a uniform-FP8 artifact and never ran a bf16 route;
-    the served manifest must now carry every priced route's family, and the
-    refusal names the family it is about."""
-    evidence, table, relation = native_intake
-    (evidence.root / "served-artifact" / "tessera_serving_manifest.json").write_text(json.dumps(
-        {"modules": {"synthetic-module": {"family": "TESSERA_FP8"}}}))
-    with pytest.raises(RuntimePriceError, match="TESSERA_BF16"):
-        admit_native_rows(table, relation)
+@pytest.mark.parametrize("families", [("PQ_FP8",), ("PQ_BF16", "PQ_FP8", "PQ_FP4")])
+def test_served_manifest_must_cover_each_priced_route(relation_fixture, families):
+    from prismaquant.runtime_provenance import _require_served_route_family, _served_artifact_families
 
-
-def test_native_rows_admit_a_served_manifest_spanning_every_priced_family(native_intake):
-    """The same gate admits when the manifest exercises every priced route:
-    the mixed artifact option A requires carries all three families in one
-    manifest, and a row bound to any of them is a price for that serve."""
-    evidence, table, relation = native_intake
-    (evidence.root / "served-artifact" / "tessera_serving_manifest.json").write_text(json.dumps(
-        {"modules": {name: {"family": family} for name, family in
-                      (("bf16-module", "TESSERA_BF16"), ("fp8-module", "TESSERA_FP8"),
-                       ("nvfp4-module", "TESSERA_NVFP4"))}}))
-    admit_native_rows(table, relation)
-
-
-def test_native_rows_refuse_an_unreadable_served_manifest(native_intake):
-    """A manifest that cannot be read refuses rather than passing silently:
-    an absent manifest is missing evidence, not an empty exercise roster."""
-    evidence, table, relation = native_intake
-    config = evidence.get(relation["record"]["configuration"])
-    config["artifact"]["path"] = str(evidence.root / "no-such-artifact")
-    evidence.replace(relation["record"]["configuration"], config)
+    evidence, _, _ = relation_fixture
+    relation = relation_load(relation_fixture)
+    path = evidence.root / "served-artifact" / "serving_manifest.json"
+    path.write_text(json.dumps({"modules": {name: {"family": name} for name in families}}))
+    served = _served_artifact_families(relation)
+    assert served == set(families)
+    for family in ("PQ_BF16", "PQ_FP8", "PQ_FP4"):
+        route = json.dumps({"policy": family + ":resident"})
+        row = SimpleNamespace(unit="layer", binding=SimpleNamespace(as_dict=lambda: {"operator_route": route}))
+        if family in families:
+            _require_served_route_family(row, served)
+        else:
+            with pytest.raises(RuntimePriceError, match=family):
+                _require_served_route_family(row, served)
+    path.unlink()
     with pytest.raises(RuntimePriceError, match="cannot read"):
-        admit_native_rows(table, relation)
+        _served_artifact_families(relation)
 
 
 @pytest.mark.parametrize("operator_route", [
@@ -963,13 +750,17 @@ def test_a_binding_naming_no_route_family_is_not_a_served_price(operator_route):
     row = SimpleNamespace(unit="synthetic-unit",
                           binding=SimpleNamespace(as_dict=lambda: {"operator_route": operator_route}))
     with pytest.raises(RuntimePriceError, match="names no served route family"):
-        _require_served_route_family(row, {"TESSERA_BF16"})
+        _require_served_route_family(row, {"PQ_BF16"})
 
 
-def test_native_rows_refuse_duplicate_receipt_binding(native_intake):
-    _, table, relation = native_intake
-    table.native_receipt_bindings.append(table.native_receipt_bindings[0].copy())
-    with pytest.raises(RuntimePriceError) as exc:
-        admit_native_rows(table, relation)
-    assert str(exc.value) == "duplicate native row receipt binding"
-    assert "wire_source_framing" not in relation
+@pytest.mark.parametrize("duplicate", [True, False])
+def test_native_rows_reject_duplicate_bindings_and_dense_panels(tmp_path, duplicate):
+    evidence = Evidence(tmp_path)
+    binding = dict(unit="layer", format="PQ_BF16_R1024", run_id="native",
+                   panel=evidence.put("panel.json", {"schema": "fixture.dense.v1"}), receipt={}, memory_trace={})
+    table = SimpleNamespace(source_path=str(tmp_path / "table.json"), context=SimpleNamespace(),
+                            rows=[SimpleNamespace(key=("layer", "PQ_BF16_R1024"))],
+                            native_receipt_bindings=[binding] * (2 if duplicate else 1))
+    reason = "duplicate native row receipt binding" if duplicate else "requires a routed MoE panel"
+    with pytest.raises(RuntimePriceError, match=reason):
+        admit_native_rows(table, {"runs": {"native": {}}, "full_engine_run_id": "engine"})

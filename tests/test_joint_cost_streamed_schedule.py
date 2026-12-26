@@ -6,7 +6,6 @@ import hashlib
 import json
 from pathlib import Path
 
-import pytest
 
 from prismaquant import aura_checkpoint_journal, cost_stage_checkpoint
 import prismaquant.aura_cost as aura
@@ -121,7 +120,7 @@ def _sealed_case_schedule(root: Path, runner, formats, cache, execution, complet
     partition_sha = hashlib.sha256(json.dumps(partition, separators=(",", ":"),
                                               ensure_ascii=False).encode()).hexdigest()
     annotations = {
-        "entry_point": "prismaquant.tessera_joint_aura:run", "mode": "retained_cost_v2",
+        "entry_point": "prismaquant.joint_cost_quantum:run", "mode": "retained_cost_v2",
         "plan": str(plan), "plan_sha256": PLAN_SHA,
         "prepared": str(prepared), "prepared_sha256": PREPARED_SHA,
         "source_owner_cap_bytes": execution["source_reserve_bytes"],

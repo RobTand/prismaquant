@@ -33,12 +33,12 @@ checkpoint rows are written.
   top-k 4. Checkpoint SHA256:
   `c9b9e3c4b3be50b576e6da8c02de1b4223614ffe131d812abf92bb84421f6217`.
 - Parent calibration: canonical int64 `[512,512]` artifact at
-  `/mnt/shared/tessera-measurements/first-model-20260907/capture-reuse/canonical/calibration_tokens.safetensors`,
+  `first-model-20260907/capture-reuse/canonical/calibration_tokens.safetensors`,
   SHA256 `a38312e3b1eeecc2a4363d2a91739ba535388036d4910bffa815d451dcb9a940`.
   WT2 train corpus SHA256:
   `aee724fa58bfbdeb3fc6803297fb6bab27b203d7c40b39ddef9b9770e5d52fe5`.
 - Actual operator subset: sole int64 `[1,512]` row 0 at
-  `/mnt/shared/tessera-measurements/pq313-packed-joint-20260907/operator-subset/calibration_tokens.safetensors`,
+  `pq313-packed-joint-20260907/operator-subset/calibration_tokens.safetensors`,
   file SHA256 `ba4482b67fa9256ce48579182504a94cfc5d29f8d0057337b22ca303373c7cc7`;
   raw int64 bytes SHA256
   `24b78ebefe086cc05dd11849766a543db3e23569a679cd201fa55a16221b3017`.
@@ -47,7 +47,7 @@ checkpoint rows are written.
   Its int32 fit-token hash is
   `b1622ee77efe13444af2d8f0dff5d156176ce8395a954fabb65a1334bc28f4af`.
 - Original decoded production cache:
-  `/mnt/shared/tessera-measurements/first-model-20260907/native-moe-wires-r1024/production.pkl`,
+  `first-model-20260907/native-moe-wires-r1024/production.pkl`,
   SHA256 `6a07cb3431476dd41a2a12a55a999cef866afddec9b1e69d3d9664eaacec9127`.
   These are the 96 existing projected E4M3 K1 R1024 wire renders fitted using
   the full canonical Hessian contract. This screen does not re-encode them.
@@ -77,7 +77,7 @@ screen prices, not a whole-block coherent quality scalar or measured KL.
 Per-row uncertainty is conditional on these fixed calibration tokens.
 
 Final cost artifact:
-`/mnt/shared/tessera-measurements/pq313-packed-joint-20260907/cost-02/joint-cost.json`,
+`pq313-packed-joint-20260907/cost-02/joint-cost.json`,
 SHA256 `fcf48abdb0e0b1d8bc324c5c938b9b68ebb821f1c5b0591aefffb4b7c3c45462`.
 Its producer package SHA256 is
 `7265e47475ded17f10b542874c289b054a1cd8c004b30d247fb510b9eeeb6405`.
@@ -144,7 +144,7 @@ A subsequent source-only run qualifies the retained first canonical MoE boundary
 without changing or recapturing it. PB action
 `e46ba7cf0b4fd2f38ed6a127bee4a3fb78010b73b223f54756eec66b1626e1fe`
 finished rc0. The proof at
-`/mnt/shared/tessera-measurements/pq313-packed-joint-20260907/source-04/results.json`
+`pq313-packed-joint-20260907/source-04/results.json`
 has SHA256 `f308e7f6fbf563884d9625721523f4247322e0bfa95876e04798438553ce8558`.
 It binds the original raw boundary artifact SHA256
 `1290dd0dcb4ebecd09aee9fd2427aae62cb9c09974a466c05dcbe1ff08c6874d`,

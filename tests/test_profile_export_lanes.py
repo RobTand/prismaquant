@@ -8,13 +8,6 @@ garbage, not a crash (commit `9a79963`, Laguna, 93% of parameters).
 
 This file pins the spec fields, profile accessors, and the preflight helper
 wired by `run-pipeline.sh`.
-
-The lane vocabulary lost `nvfp4_cb` on 2026-09-02 when the Gridbook codebook
-lane was retired (`archive/gridbook_lane_2026-09-02/`). The cases below were
-re-pointed at the lanes that remain rather than deleted: the *mechanism* — an
-architecture declares its lanes, and the preflight refuses an undeclared one —
-is exactly what the retirement leaves standing, and it is what the Tessera
-lane will be admitted through.
 """
 from __future__ import annotations
 
@@ -44,8 +37,6 @@ from prismaquant.serving_profiles import (
     require_profile_export_lane,
 )
 
-# Profiles own lane capabilities. Tessera derives its architecture roster
-# from those capabilities; it does not keep another manual roster.
 # Metadata does not attest a runtime. The exporter still checks actual module
 # kinds, source layouts, native routes and the construction census.
 # Other lanes retain their current declarations and serving-profile checks.
@@ -145,15 +136,7 @@ def test_a_lane_outside_the_vocabulary_is_refused():
 
 @pytest.mark.parametrize("lane", LANE_IDS)
 def test_every_lane_declares_a_gate_set_that_can_refuse(lane):
-    """A declared gate either closes a known shipcard slot or says why not.
-
-    This is principle 9 on the gate list itself: a gate whose result is
-    recorded nowhere is refused on by nothing, and until 2026-09-03 the
-    Tessera lane's `route.census` -- principle 12's second leg -- was exactly
-    that (`shipcard_slot: null`, no reason, nothing reading it).
-    `LaneGate.from_dict` now refuses the ambiguous form; this pins that every
-    live lane is on the right side of it.
-    """
+    """Every gate must name a shipcard slot or explain why it has none."""
     spec = lane_spec_for_container(lane)
     assert spec.gates, f"{lane}: a lane with no declared gates declares no bar"
     for gate in spec.gates:
@@ -168,14 +151,7 @@ def test_every_lane_declares_a_gate_set_that_can_refuse(lane):
 
 @pytest.mark.parametrize("lane", LANE_IDS)
 def test_every_lane_that_shells_out_declares_what_it_shells_out_to(lane):
-    """External build-tool dependencies are a value, not a bash loop.
-
-    A lane may name another repository's tool rather than vendor it -- that is
-    the boundary that keeps one wire recipe in one home. What it may not do is
-    depend on a file nobody can enumerate: the Tessera arm's two
-    `experiments/` scripts were a hardcoded loop in `run-pipeline.sh` and a
-    sentence in the spec's `notes` (RobTand/prismaquant#119).
-    """
+    """The lane must declare each external producer tool and its stability."""
     spec = lane_spec_for_container(lane)
     for tool in spec.producer_tools:
         assert tool.stability in tool.STABILITIES
@@ -233,7 +209,7 @@ def test_a_declared_lane_is_one_this_archs_serving_route_reaches(cls):
     reached = _resolved_serving_lane(profile)
     for lane in sorted(lanes - {DEFAULT_EXPORT_LANE}):
         if lane not in arch_keyed:
-            continue                    # the Tessera hole, pinned below
+            continue
         assert reached == lane, (
             f"{profile.name}: declares the {lane!r} export lane, but its "
             f"serving route reaches {reached!r} -- no in-tree serving profile "
@@ -289,22 +265,8 @@ def test_every_declared_lane_resolves_to_the_consumer_it_names():
             f"resolve")
 
 
-def test_the_tessera_lane_declares_that_it_is_not_keyed_by_serving_profile():
-    """The one lane the third conjunct cannot witness, read and not assumed.
-
-    `_lanes_keyed_by_a_serving_profile` skips Tessera because Tessera's own lane
-    spec declares no serving profiles: the plugin is chosen by the checkpoint's
-    `quant_method`, so there is no serving-profile hop for a model profile's
-    declaration to be checked against. If Tessera ever gains one, the skip in
-    the forward test above stops applying on its own and `qwen3`'s declaration
-    starts being checked -- which is why the absence is asserted here rather
-    than encoded as a lane name to ignore.
-    """
-    tessera = lane_spec_for_container("tessera")
-    assert tessera.serving_profiles == (), tessera.serving_profiles
-    assert "tessera" not in _lanes_keyed_by_a_serving_profile()
-    # And the other two are, so this is a property of Tessera rather than of
-    # the accessor returning nothing for everybody.
+def test_serving_profile_keyed_lanes():
+    assert lane_spec_for_container("pqx").serving_profiles == ()
     assert _lanes_keyed_by_a_serving_profile() == frozenset(
         {"compressed-tensors", "gguf"})
 
@@ -396,14 +358,6 @@ def test_require_lane_supported_is_inert_without_the_accessor():
     assert require_lane_supported(_Legacy(), "gguf") == "gguf"
 
 
-# `test_narrow_4090_profile_inherits_cb_serializer_by_lane_identity` was
-# deleted on 2026-09-02: it loaded `qwen38_rtx4090_fp8_cb`, one of the six CB
-# producer profiles, all of which went to archive/gridbook_lane_2026-09-02/
-# with the lane. `require_profile_export_lane` itself is still exercised by
-# `test_serving_profiles.py`; what is gone is the only lane whose serving
-# profile pinned a non-default `export_lane.id`.
-
-
 def test_no_declared_lane_run_becomes_illegal():
     """Non-regression: every (arch, lane) pair the tree declares clears the
     preflight.
@@ -430,13 +384,6 @@ def test_no_declared_lane_run_becomes_illegal():
     assert len(pairs) > len(covered), pairs        # someone declares two lanes
     for profile, lane in pairs:
         assert require_lane_supported(profile, lane) == lane
-
-
-# RETIRED 2026-09-25 (#1304): `test_every_in_tree_launch_scripts_container_is_live_or_refused_by_name`
-# swept scripts/ for `EXPORT_CONTAINER=`. The only script that set one named
-# `nvfp4_cb` and moved to archive/gridbook_lane_2026-09-02/ with the rest of
-# the lane, so the sweep had nothing left to check. The retired-lane refusal
-# it exercised is pinned above by the `RETIRED_EXPORT_LANES` test.
 
 
 def test_hyv3_dispatch_rewrites_shared_mlp_and_router():

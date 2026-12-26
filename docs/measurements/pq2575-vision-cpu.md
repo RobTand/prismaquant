@@ -3,7 +3,7 @@
 Flux CPU job `f3cTbFU6s27` on `aecdd5285` passed 689 tests and 59 subtests across 36 files. Exit status was 0.
 The gate environment used Python 3.12.12 and torch 2.15.0+cpu.
 The run covered `test_vision_*.py`, `test_visual_allocator_*.py`, and `test_allocator_*.py`.
-It also covered `test_tessera_census_cache.py`, `test_tessera_export_lane.py`, `test_tessera_expert_projection.py`,
+The original run also covered expert projection,
 `test_glm_mtp_selection.py`, `test_prismaquant_visual_format.py`, and `test_prismaquant_visual_phase2.py`.
 
 | #2575 criterion | Verdict | Evidence |

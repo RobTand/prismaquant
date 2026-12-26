@@ -138,7 +138,7 @@ class TestIncrementalMeasureQuantCost(unittest.TestCase):
                     "formats": [fmt],
                     "meta": {},
                 }, fh)
-            with self.assertRaisesRegex(fr.RetiredFormatError, "gridbook_lane"):
+            with self.assertRaisesRegex(fr.RetiredFormatError, "retired_codebook_lane_2026-09-02"):
                 merge_cost_pickles([path], root / "merged.pkl")
             self.assertFalse((root / "merged.pkl").exists())
 

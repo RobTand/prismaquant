@@ -6,7 +6,7 @@ from pathlib import Path
 from .digests import file_digest_sha256hex
 from .measured_runtime_prices import (MeasuredRuntimeTable, RuntimeContext, RuntimePriceError, RuntimeRankResources,
                                       _json as _price_json, _object, parse_measured_runtime_table)
-from .native_panel_kind import panel_kind, resolve_native_receipt_view
+from .native_moe_panel import PANEL_SCHEMA, consume_moe_receipt
 from .runtime_provenance import (ArtifactReader, _compare_sources, _equal, _require_served_route_family,
                                  _served_artifact_families, _source_claim, admit_fixed_resources, load_runtime_relation,
                                  routed_owner_rank_resources, routed_slowest_rank)
@@ -20,10 +20,7 @@ def admit_native_rows(table, relation):
         raise RuntimePriceError("native receipt bindings must be an explicit list")
     by_key = {}
     for item in bindings:
-        # A dense or single-device row prices one process, so it has no peer
-        # roster and keeps the binding shape it has always had. A ranked row
-        # carries every other rank's receipt, and a ranked row without one is
-        # refused rather than priced from the one rank that happened to write.
+        # Ranked rows must bind receipts from every peer.
         fields = ("unit", "format", "run_id", "panel", "receipt", "memory_trace")
         if "peer_receipts" in item:
             fields += ("peer_receipts",)
@@ -33,16 +30,18 @@ def admit_native_rows(table, relation):
             raise RuntimePriceError("duplicate native row receipt binding")
         by_key[key] = item
     _equal(set(by_key), {row.key for row in table.rows}, "native row receipt coverage")
-    cohort_panels, source_framing = [], []
+    if getattr(table.context, "native_cohort", None) is not None:
+        raise RuntimePriceError("native cohort contexts are retired")
+    source_framing = []
     for row in table.rows:
         binding = by_key[row.key]
         run_id = binding["run_id"]
         if run_id not in relation["runs"] or run_id == relation["full_engine_run_id"]:
             raise RuntimePriceError("native row requires its original native runtime")
         _, panel = reader.json(binding["panel"], "independent native panel")
-        cohort_panels.append(panel)
+        if not isinstance(panel, dict) or panel.get("schema") != PANEL_SCHEMA:
+            raise RuntimePriceError("native admission requires a routed MoE panel")
         receipt_path, receipt = reader.json(binding["receipt"], "native receipt")
-        receipt = resolve_native_receipt_view(receipt, panel)
         trace_path, _ = reader.bytes(binding["memory_trace"], "native memory trace")
         run = relation["runs"][run_id]
         _equal(panel["runtime"], run["raw"], "original native panel runtime")
@@ -52,34 +51,30 @@ def admit_native_rows(table, relation):
         # The priced world is a coordinate of the row, not a label: member
         # shapes, per-rank bytes and the timing that includes the collectives
         # all belong to the world the panel was measured in.
-        kind = panel_kind(panel)
-        _equal(kind.world_size(panel), table.context.tensor_parallel, "native panel world size")
+        world = panel["runtime"]["execution"]["tensor_parallel"]
+        _equal(world, table.context.tensor_parallel, "native panel world size")
+        _equal(panel.get("execution", {}).get("tensor_parallel", world), world, "native owner/runtime world size")
         if table.context.batch_size != 1:
             raise RuntimePriceError("native panel admission currently requires batch size one")
-        expected_binding = kind.row_binding(panel)
-        consume = kind.consume
-        wire_records = kind.wire_records(panel)
-        _equal(run["raw"]["schema"], kind.runtime_schema, "native runtime scope")
-        if kind.routed:
-            _equal(panel["serving_config_sha256"], relation["configuration_sha256"], "native panel configuration")
-            # A world above one is priced from every rank's own receipt, so the
-            # binding roster is read as a roster: each peer entry's receipt is
-            # rehashed, must carry the same frozen panel, and must declare the
-            # rank the roster places it at.
-            roster = [(receipt["resources"]["rank"], receipt_path, receipt, trace_path,
-                       binding["receipt"]["sha256"])]
-            for peer in binding.get("peer_receipts", ()):
-                _object(peer, ("rank", "receipt", "memory_trace"), "native peer receipt binding")
-                peer_path, peer_receipt = reader.json(peer["receipt"], "native peer receipt")
-                peer_receipt = resolve_native_receipt_view(peer_receipt, panel)
-                peer_trace, _ = reader.bytes(peer["memory_trace"], "native peer memory trace")
-                _equal(peer_receipt["panel"], panel, "native peer receipt panel")
-                _equal(peer_receipt["resources"]["rank"], peer["rank"], "native peer receipt rank")
-                roster.append((peer["rank"], peer_path, peer_receipt, peer_trace,
-                               peer["receipt"]["sha256"]))
-            roster.sort(key=lambda entry: entry[0])
-        else:
-            roster = [(0, receipt_path, receipt, trace_path, binding["receipt"]["sha256"])]
+        expected_binding = panel["runtime_binding"]
+        wire_records = [member["wire"]["record"] for member in panel["members"]]
+        _equal(run["raw"]["schema"], "pqx.native_moe_runtime.v1", "native runtime scope")
+        _equal(panel["serving_config_sha256"], relation["configuration_sha256"], "native panel configuration")
+        # A world above one is priced from every rank's own receipt, so the
+        # binding roster is read as a roster: each peer entry's receipt is
+        # rehashed, must carry the same frozen panel, and must declare the
+        # rank the roster places it at.
+        roster = [(receipt["resources"]["rank"], receipt_path, receipt, trace_path,
+                   binding["receipt"]["sha256"])]
+        for peer in binding.get("peer_receipts", ()):
+            _object(peer, ("rank", "receipt", "memory_trace"), "native peer receipt binding")
+            peer_path, peer_receipt = reader.json(peer["receipt"], "native peer receipt")
+            peer_trace, _ = reader.bytes(peer["memory_trace"], "native peer memory trace")
+            _equal(peer_receipt["panel"], panel, "native peer receipt panel")
+            _equal(peer_receipt["resources"]["rank"], peer["rank"], "native peer receipt rank")
+            roster.append((peer["rank"], peer_path, peer_receipt, peer_trace,
+                           peer["receipt"]["sha256"]))
+        roster.sort(key=lambda entry: entry[0])
         cited_paths = {rank: path for rank, path, _receipt, _trace, _sha in roster}
         cited_paths_sha256 = {rank: sha for rank, _path, _receipt, _trace, sha in roster}
         # Legacy callers retain only the original common scalar. Companion
@@ -99,7 +94,7 @@ def admit_native_rows(table, relation):
         observations = {}
         for rank, rank_path, _rank_receipt, rank_trace, rank_sha256 in roster:
             try:
-                observations[rank] = consume(rank_path, expected_sha256=rank_sha256,
+                observations[rank] = consume_moe_receipt(rank_path, expected_sha256=rank_sha256,
                                              expected_panel=panel, memory_trace_path=rank_trace)
             except (ValueError, KeyError, TypeError) as exc:
                 raise RuntimePriceError(f"native producer admission refused: {exc}") from exc
@@ -115,7 +110,7 @@ def admit_native_rows(table, relation):
             # implementation rather than a number that travelled and was trusted.
             _equal(row.resources.as_dict(), routed_owner_rank_resources(
                 panel, [(rank, rank_receipt, observations[rank]) for rank, _path, rank_receipt, _trace, _sha in roster],
-                world_size=kind.world_size(panel), where=f"native row {row.unit}"), "native row per-rank resources")
+                world_size=world, where=f"native row {row.unit}"), "native row per-rank resources")
         else:
             _equal(observation["serialized_unit_bytes"], row.resources.serialized_bytes, "native serialized bytes")
             _equal(observation["resident_bytes"], row.resources.resident_bytes, "native resident bytes")
@@ -146,10 +141,6 @@ def admit_native_rows(table, relation):
         if not ranked:
             _equal(row.resources.peak_scratch_bytes, max(scratch), "native maximum phase scratch")
             _equal(row.resources.activation_bytes, max(activation), "native maximum phase input residency")
-    if getattr(table.context, "native_cohort", None) is not None:
-        from .native_runtime_cohort import bind_cohort
-        _equal(bind_cohort(cohort_panels), table.context.native_cohort,
-               "actual native operator contexts and shared runtime cohort")
     # D39 leg (b) residual (#570): byte coverage cannot see a route class that
     # loads no library, so the served artifact's manifest must carry every
     # priced route's family. Read-only -- this adds refusals, never admission.

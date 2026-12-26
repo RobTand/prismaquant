@@ -7,11 +7,10 @@ import json
 from pathlib import Path
 import tarfile
 
-from tools.resolve_tessera_dev_pin import resolve_tessera_dev_pin
-
-PACKAGES = ('tessera-quant', 'pytest', 'pytest-timeout',
+PACKAGES = ('pytest', 'pytest-timeout',
             'pytest-xdist', 'execnet', 'pluggy', 'packaging', 'iniconfig', 'pygments')
-PINS = {'tessera-quant': resolve_tessera_dev_pin()}
+PINS: dict[str, str] = {}  # The remaining distributions have no VCS commit pins.
+
 
 def main():
     p=argparse.ArgumentParser()
@@ -23,9 +22,6 @@ def main():
     for name in PACKAGES:
         dist=metadata.distribution(name)
         direct=json.loads(dist.read_text('direct_url.json') or '{}')
-        if name in PINS:
-            if direct.get('vcs_info',{}).get('commit_id')!=PINS[name] or direct.get('dir_info',{}).get('editable'):
-                raise RuntimeError('existing dependency provenance differs: '+name)
         verified=0
         for member in dist.files or ():
             if '..' in member.parts or member.suffix=='.pyc':

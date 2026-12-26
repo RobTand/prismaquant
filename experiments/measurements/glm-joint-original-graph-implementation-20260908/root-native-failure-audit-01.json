@@ -8,7 +8,7 @@
   "source_diff": [
     ".pbrun-closure.f9ed6eba59991c1e.json"
   ],
-  "result_path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/native-01/result.json",
+  "result_path": "glm-canonical-census-20260908/joint-original-graph-implementation-01/native-01/result.json",
   "result_sha256": "28685cb8e7e774e51530aab6dd7a4238e629168752a7a7104682545347699ced",
   "authenticated_files": 16,
   "authenticated_bytes": 73884166070,

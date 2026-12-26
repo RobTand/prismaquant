@@ -51,12 +51,8 @@ End-to-end `vLLM --quantization pqx` measurements on **Qwen3-4B** at equal 4-bit
 - **AMD RX 9070 XT (`gfx1201`, ROCm, B=1/8/32):** Pre-rename URTQ reaches **KL 0.0570** (`kl_max 0.0949`, PPL **20.70**) vs **0.1222** (`kl_max 0.1557`, PPL **20.29**) for `mul1` (**2.15× lower KL**, **1.64× lower `kl_max`**) and decodes at **137.1 / 649.7 / 2,009.0 tok/s** (`0.48 / 2.15 / 6.65 tok/J`) vs `110.3 / 645.8 / 886.4 tok/s` for `mul1` (**+24.3%** at B=1, **+0.6%** at B=8, **2.27×** at B=32).
 - **Current verification & scope limits:** These receipts come from the pre-rename wire; end-to-end verification on the renamed `urtq1` wire remains pending. End-to-end prefill throughput at `B=8, M=4096` currently trails the `mul1` control (`2,911` vs `7,204 tok/s` on GB10; `5,871` vs `11,075 tok/s` on RX 9070 XT) and is under optimization; flagship `urtq1` checkpoints are in progress and not yet published.
 
-### Historical PACT v2 Validation & Pipeline Receipts
+### Historical Stage 1 Measurement
 
-The measurements below document earlier PACT v2 validation runs on the superseded Tessera lane and the decoupled Stage 1 pipeline:
-
-- **LFM2.5-8B-A1B Hybrid Dense+MoE (predecessor Tessera `T=2` lane, GB10, `2,142` quantizable Linears):** Zero-heuristic 3-family allocation (`wave2b-wire-match`, `4.06 bpp`, `5.55 GB` resident) beats uniform `BF16 R1024` on **8/8 held-out windows** (`KL 0.1928` vs `0.2124`, `PPL 49.54` vs `49.67` BF16 teacher). The Kneedle knee (`compact-3774`, `3.77 bpp`) cuts KL **−30.4%** vs uniform `E2M1@T2` (`0.1989` vs `0.2860`) and **−43.8%** vs `T=1`. Under stock vLLM `FULL_DECODE_ONLY` CUDA graphs, frontier PACT checkpoints decode **1.22–1.73× faster** than the BF16 teacher (`65.1 / 185.5 / 300.6 tok/s` at B=1/4/8 vs `53.2 / 115.5 / 173.7 tok/s`). ([Full GB10 report](docs/measurements/2026-12-03-pact-v2-lfm25-8b-a1b-t2-gb10.md))
-- **Qwen3-0.6B Full-28-Layer Crossover (predecessor Tessera lane, GB10, `196` Linears):** Under tight-RAM decode (`3.81 bpp`), PACT v2 selects W4A16+W4A8 (`0` W4A4), cutting full-vocab KL **4.46×** vs uniform W4A4 (`0.1391` vs `0.6208`, 8/8 windows) and trimming live GPU RAM **−44.8%** vs unconstrained decode. Under a prefill latency SLO with headroom, the same solver shifts to W4A8 (`2.57×` faster M512 prefill vs isolated W4A16). ([Full GB10 report](docs/measurements/2026-12-02-pact-v2-full-model-gb10-e2e.md))
 - **Qwen4-35B-A3B Stage 1 B2 Scoring (decoupled NVMe-tap pipeline, GB10):** Native `qwen4_exp` profile achieves **4.33× faster** scoring, **4.96× more work/J**, and `63.5 GB` vs `87.1 GB` peak cgroup memory on the 2-sequence GB10 Stage 1 slice at `2.34e-6` max relative diff, with untied `lm_head` and MTP support. ([Stage 1 report](docs/measurements/2026-12-07-qwen4-stage1-b2-gb10.md))
 
 ---
@@ -72,7 +68,7 @@ Stage 2: Physical Pricing        ──► exact wire bytes + live resident VRAM
             │                        + A/A-qualified kernel commingling latency (commingling_penalties.v1)
 Stage 3: PACT v2 Exact Solver    ──► pact-solve-rs integer frontier search under wire, VRAM & SLO caps
             │                        (independently repriced & verified against canonical optima)
-Stage 4: Container Export        ──► exported/ (compressed-tensors, Tessera, or PQX / URTQ via pqx_compile)
+Stage 4: Container Export        ──► exported/ (compressed-tensors or PQX / URTQ1 via pqx_compile)
             │                        (one canonical weight cache — priced bytes == shipped bytes)
 Stage 5: Served Frontier & Gate  ──► held-out full-vocab vLLM KL, PPL, tail (p99/kl_max),
                                      uniform-control dominance, route census & tamper-evident shipcard
@@ -91,12 +87,8 @@ Stage 5: Served Frontier & Gate  ──► held-out full-vocab vLLM KL, PPL, tai
 | Container | Status | Runtime | Formats & Role |
 |---|---|---|---|
 | **`compressed-tensors`** | Production (`main`) | Stock unforked vLLM (`--quantization compressed-tensors`) | Native `NVFP4` (W4A4), `FP8_DYNAMIC` / `FP8_E4M3` (W8A8), `BF16` passthrough, and lossless `FP8_SOURCE` passthrough; CUTLASS kernels on Blackwell. |
-| **`PQX` / `URTQ` (`urtq1`)** | On `main` (format-only lane; `prismaquant.pqx_compile`) | Unforked vLLM + out-of-tree `vllm-pqx` / `pqx-ext` plugin (`--quantization pqx`) | CUDA + ROCm unrotated continuous-rate trellis (14 rates: `1.0–7.0` bpw in `0.5`-bit steps, plus `8.0` bpw), native FP8 E4M3, and BF16 leaves in one `pqx-1.0` checkpoint, succeeding Tessera. |
-| **[Tessera](https://github.com/RobTand/tessera)** | Superseded predecessor (retained in `main`) | Unforked vLLM + out-of-tree `tessera.serving` plugin | `T=1`/`T=2` activation contracts (`q256` grid), fail-closed against [`tessera_serving_runtime_pin.json`](prismaquant/tessera_runtime/tessera_serving_runtime_pin.json); retained in `main` for existing export paths and historical validation records while new trellis work moves to `PQX` / `URTQ`. |
-
-*Deprecated and archived containers:*
-- **GGUF** is deprecated with no further enhancements ([historical reference](docs/lanes/gguf.md)).
-- **Gridbook** (`EXPORT_CONTAINER=nvfp4_cb`) was retired and archived 2026-09-02 ([archive](archive/gridbook_lane_2026-09-02/)).
+| **`PQX` / `URTQ` (`urtq1`)** | On `main` (format-only lane; `prismaquant.pqx_compile`) | Unforked vLLM + out-of-tree `vllm-pqx` / `pqx-ext` plugin (`--quantization pqx`) | CUDA + ROCm unrotated continuous-rate trellis (14 rates: `1.0–7.0` bpw in `0.5`-bit steps, plus `8.0` bpw), native FP8 E4M3, and BF16 leaves in one `pqx-1.0` checkpoint. |
+| **[GGUF](docs/lanes/gguf.md)** | Deprecated since 2026-10-17 | llama.cpp or vLLM with the GGUF plugin | Preserved for existing artifacts. No further fixes or enhancements. |
 
 ### Platform & Memory Tiering
 
@@ -140,7 +132,8 @@ Published `compressed-tensors` checkpoints load directly in stock vLLM (check ea
 vllm serve rdtand/Qwen3.6-27B-PrismaAURA-5.5bit-vllm --host 0.0.0.0 --port 8000
 ```
 
-For multi-tier catalog-indexed Tessera checkpoints, accept the model license on the Hub, use the image and exact Tessera install command on the model card, install this package, and select a checkpoint for your device:
+For models with a PACT checkpoint catalog, accept the model license on the Hub.
+Use the runtime on the model card. Install PrismaQuant and select a checkpoint for your device.
 
 ```sh
 pip install -e .
@@ -188,9 +181,9 @@ python -m prismaquant.allocator --formats NVFP4,FP8_DYNAMIC,BF16 \
 
 ## Rust Engines & Layout
 
-CPU hot paths (exact search, DP allocation, cryptographic I/O, catalog & shipcard verification) are implemented as **14 Rust crates** under `rust/crates/` (Rust editions 2021/2024, built via Bazel `rules_rust`, with `#![forbid(unsafe_code)]` on `pact-solve-rs`):
+CPU hot paths (exact search, DP allocation, cryptographic I/O, catalog & shipcard verification) are implemented as **12 Rust crates** under `rust/crates/` (Rust editions 2021/2024, built via Bazel `rules_rust`, with `#![forbid(unsafe_code)]` on `pact-solve-rs`):
 
-- **Search & allocation:** [`pact-solve-rs`](rust/crates/pact-solve-rs), [`pq-allocator-core-rs`](rust/crates/pq-allocator-core-rs), `pq-alloc-candidates-rs`, `pq-tessera-allocator-rs`, `pq-frontier-trace-rs`
+- **Search & allocation:** [`pact-solve-rs`](rust/crates/pact-solve-rs), [`pq-allocator-core-rs`](rust/crates/pq-allocator-core-rs), `pq-alloc-candidates-rs`
 - **Pricing & cost kernels:** `pq-anchored-cost-rs`, `pq-measured-prices-rs`, `pq-rate-surface-rs`, `pq-joint-quanta-rs`
 - **I/O, integrity & tooling:** [`pq-io-rs`](rust/crates/pq-io-rs) (fused `pread`/copy + SHA-256, safetensors streaming, async spill ring), [`pq-catalog-rs`](rust/crates/pq-catalog-rs), [`pq-shipcard-rs`](rust/crates/pq-shipcard-rs), `pq-resource-report-rs`, `pq-graph-rs`
 

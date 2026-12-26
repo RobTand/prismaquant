@@ -16,7 +16,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save
 
-from prismaquant import tessera_calibration_cache as cc
+from prismaquant import calibration_capture_cache as cc
 from native_original_fixtures import _stage_manifest
 from native_original_fixtures import _forget_state  # noqa: F401
 

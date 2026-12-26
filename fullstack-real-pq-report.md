@@ -17,13 +17,12 @@ Files (new, owned by this lane):
 ## GREEN qualification (distinct — this lane only)
 
 - PB entrypoint: `pbtest.py --checkout <this worktree> --python
-  /home/rob/venvs/pq-cu130-tessera-cc739a55/bin/python --tag gb10
+  <cpu-torch-python> --tag gb10
   --priority -10`, CPU torch env, no model compute.
 - Evidence: `/home/rob/tmp/pqchain-slice1-20260920.json`.
 - Queued action `de1824345ab7`, executed on sparky, receipt
   `14c8742add476775d7e9d6f1ae2b9794375b30de3ddc7ccdc1e040ea9bac44cf`,
-  runtime generation `0467e9e2316c-1789881139-d2055704fb70` (published PB;
-  tessera pin `cc739a55` verified).
+  runtime generation `0467e9e2316c-1789881139-d2055704fb70` (published PB).
 - Result: 10 passed, 0 xfailed. The zero-head strict xfail is gone: its
   assertion is now a positive one.
 
@@ -100,11 +99,13 @@ deterministic fixture values, not measured model quantization results.
 PB component tests merged upstream (`6deb388f`); the old PB worktree is
 retained detached. No edits made or needed there.
 
-## Repro
+## Historical command
+
+`<cpu-torch-python>` denotes the interpreter from the original CPU Torch environment.
 
 `python3 /mnt/shared/prismabuild-fleet/repo/tools/pbtest.py --checkout
 /home/rob/tmp/pq-fullstack-integration-20260920 --python
-/home/rob/venvs/pq-cu130-tessera-cc739a55/bin/python --tag gb10 --priority
+<cpu-torch-python> --tag gb10 --priority
 -10 --shards 2 --workers-per-shard 1 --threads-per-shard 1 --mem-gb 8
 --wait-s 900 --json <path-outside-checkout>
 tests/test_fullstack_real_chain.py`

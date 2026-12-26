@@ -1,6 +1,6 @@
 """SHA-256 validators share the digests owner (issue #1385).
 
-Five validators spelled their own hex check; each now calls
+These validators spelled their own hex check; each now calls
 ``digests.is_sha256hex`` with its raise type and message text unchanged.
 (Four sibling sites already delegated.) This GoldenTable pins the shared
 predicate over str/non-str, uppercase, 63/65-char and non-hex inputs, plus
@@ -19,7 +19,6 @@ from prismaquant.measured_runtime_prices import (
     RuntimePriceError,
     _sha as prices_sha,
 )
-from prismaquant.native_operator_panel import _sha as panel_sha
 from prismaquant.stage_a_chain_seed import (
     ChainSeedRefused,
     _pinned,
@@ -56,12 +55,6 @@ def test_prices_refusal():
     with pytest.raises(RuntimePriceError, match="expected lowercase SHA-256"):
         prices_sha("xyz", "w")
     assert prices_sha("0" * 64, "w") == "0" * 64
-
-
-def test_panel_refusal():
-    with pytest.raises(ValueError, match="lowercase SHA256 required"):
-        panel_sha("xyz", "n")
-    assert panel_sha("0" * 64, "n") == "0" * 64
 
 
 def test_pinned_refusal():

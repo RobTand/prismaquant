@@ -15,12 +15,6 @@ import numpy as np
 from safetensors.numpy import load as load_safetensors
 
 
-ROOT = Path('/mnt/shared/tessera-measurements')
-RUNS = ROOT / 'surrogate-diag-20260929/g3/runs'
-ANALYSIS = ROOT / 'codec-decomp-20260930/analysis/t16diag'
-CALIBRATION = ROOT / 'glm-canonical-census-20260908/exact-calibration-input-01/calibration_tokens.safetensors'
-
-
 def read(path, identities):
     raw = path.read_bytes()
     identities.append({'path': str(path), 'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()})
@@ -31,17 +25,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--metadata', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--root', type=Path, required=True)
     args = parser.parse_args()
+    runs = args.root / 'surrogate-diag-20260929/g3/runs'
+    analysis = args.root / 'codec-decomp-20260930/analysis/t16diag'
+    calibration = args.root / 'glm-canonical-census-20260908/exact-calibration-input-01/calibration_tokens.safetensors'
     identities = []
     metadata = json.loads(read(args.metadata, identities))
     probe = metadata['probe_identity']
-    raw_calibration = read(CALIBRATION, identities)
+    raw_calibration = read(calibration, identities)
     ids = load_safetensors(raw_calibration)['calibration_ids']
     assert list(ids.shape) == probe['calibration_shape'] == [512, 512]
     assert hashlib.sha256(ids.tobytes()).hexdigest() == probe['calibration_sha256']
     documents, values = {}, {}
     for arm in ('null', 'a8_routed_only_w', 'a8_routed_only_wa'):
-        root = RUNS / f'{arm}-cal1a'
+        root = runs / f'{arm}-cal1a'
         document = documents[arm] = json.loads(read(root / 'result.json', identities))
         read(root / 'per_position_kl.self.npy', identities)
         values[arm] = np.load(root / 'per_position_kl.self.npy', allow_pickle=False)
@@ -62,9 +60,9 @@ def main():
         assert document['source_initialization_contract_sha256'] == null['source_initialization_contract_sha256']
         assert document['self_teacher'] == null['self_teacher']
         assert document['producer_identity_equals_teacher04'] and document['source_execution_equals_teacher04']
-    aside = json.loads(read(ANALYSIS / 'aside_split.json', identities))
+    aside = json.loads(read(analysis / 'aside_split.json', identities))
     rows = [row for row in aside['units']
-            if row['kind'] == 'routed' and row['format'] == 'TESSERA_E4M3_K1_R1024']
+            if row['kind'] == 'routed' and row['format'] == 'PQ_FP8_R1024']
     totals = {key: sum(float(row[key]) for row in rows) for key in ('w', 'a', 'cross', 'cost')}
     totals['within_unit_predicted_WA_minus_W'] = totals['cost'] - totals['w']
     bands = {}
@@ -83,7 +81,7 @@ def main():
                        'scope': 'saved finite decoded-weight arms scored against source self-teacher; not standalone source-A KL'}
     same_rows = [window['calibration_rows'][0] for window in null['calibration_panel']['windows']]
     assert same_rows == list(range(0, 100, 4))
-    dry_path = ROOT / 'alloc-lead-asd/glm-replay/L05.dry-inputs.json'
+    dry_path = args.root / 'alloc-lead-asd/glm-replay/L05.dry-inputs.json'
     dry = json.loads(read(dry_path, identities))
     result = {'schema': 'prismaquant.research.glm_comparison_audit.v1',
               'inputs': identities, 'null_bitwise_windows': 25,

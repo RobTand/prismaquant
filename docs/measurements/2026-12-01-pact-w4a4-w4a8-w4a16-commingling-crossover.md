@@ -1,5 +1,7 @@
 # PACT W4A4, W4A8 and W4A16 crossover on GB10, 2026-12-01
 
+> Historical PACT measurements. Family labels use current notation. These runs do not qualify PQX.
+
 At 28,540,928 wire bytes, stock vLLM measured 0.03934 KL for uniform W4A16 on the Qwen3 subset.
 The narrow two-family assignment measured 0.03520. A single E4M3 family with a separate rung per Linear measured 0.03009.
 The 4.00 bpp E4M3 arm reached 0.02085 KL and 11.40 generated tok/J. Its exported wire used 1,474,560 more bytes than uniform W4A4.
@@ -12,7 +14,7 @@ The earlier search exhausted eight million transitions without returning a point
 PACT uses zero `if(expert)` or `if(spark)` selection heuristics. It compares the measured sensitivity of each Linear across eligible families and rungs.
 B2 Joint AURA (#5511) gives an unbiased estimate of the projected loss. It squares each sequence's projection before summing over sequences and averaging over probes.
 The B1 activation-floor model, `SecondMomentRateSurface` (#5504), interpolates ΔKL estimates between measured rates.
-Exact quantizable-only bytes constrain the selection. Live `resident_tensors` price each rank, including storage from `TESSERA_E4M3_DECODE_ONCE`.
+`resident_tensors` prices each rank, including storage for decoded FP8 copies.
 A/A-qualified `commingling_penalties.v1` rows price the workload in its execution mode.
 
 The December runs exercised these inputs separately. The Qwen screening solvers minimized projected loss under byte caps.
@@ -65,7 +67,7 @@ At the R896 cap, B2 mixed 16 A8 and 12 A16 units within 39 bytes of uniform A16.
 
 ## 2. Stage 1B, wide W[2..6]A16
 
-The eight `TESSERA_BF16_K1` q256 values were 512, 640, 768, 896, 1024, 1152, 1280 and 1536.
+The eight `PQ_BF16` q256 values were 512, 640, 768, 896, 1024, 1152, 1280 and 1536.
 These span two to six body bits per weight. The budget includes blob metadata.
 The fused arm picked one rung for all members of each fused module. The `TSRFUSE1` per-member arm could assign different rungs within a module under the same byte cap.
 The paired difference compares the per-member gate KL with the uniform control.
@@ -82,7 +84,7 @@ At 3.63 bpp, the A16 per-member arm reached 0.03077 gate KL versus 0.03702 for t
 
 ## 3. Stage 1C, wide W[2..6]A8
 
-`TESSERA_E4M3_K1` used the same eight q256 values and five byte caps. The table compares held-out gate KL.
+`PQ_FP8` used the same eight q256 values and five byte caps. The table compares held-out gate KL.
 The A8 and A16 per-member plans share a cap. Their realized blob sizes can differ. At all five caps, their gate KL difference was within 1.5 paired SE.
 
 | Cap (bpp) | A8 fused KL / B | A8 per-member KL / B | A16 per-member KL | A8 − A16 paired ΔKL ± SE | A8 − A16 (B) |
@@ -122,7 +124,7 @@ Each mode measured 96 cases on sparklina. Each case used one of 24 schedules at 
 The fixture used 24 private copies of Qwen layer 0 at TP=1. It ran RMSNorm, QKV, the Q slice into O, a gated MLP and residuals.
 The timing omitted attention and the KV cache. Each step counted M input tokens. All 96 graph replays matched their eager outputs.
 
-T4 means `TESSERA_E2M1_K2_R896`, T8 means `TESSERA_E4M3_K1_R1024` and T16 means `TESSERA_BF16_K1_R1024`.
+T4 means `PQ_FP4_R896`, T8 means `PQ_FP8_R1024` and T16 means `PQ_BF16_R1024`.
 CUDA events measure a full homogeneous chain in milliseconds per step. The power columns use the integral of job-local sampled watts during the counted steps.
 Each energy cell gives input tok/J and mJ/input token. The last column ranks the three homogeneous arms at that M by measured tok/J.
 
@@ -141,8 +143,8 @@ T4 had the lowest eager decode latency. Under graphs, T8 and T16 each took about
 At M1 the T4-to-T8 and T4-to-T16 latency ratios were 2.27× and 2.14×. At M8 they were 2.04× and 1.97×.
 T8 had the highest measured prefill tok/J in both modes.
 
-With `TESSERA_E4M3_DECODE_ONCE=1`, T8 used `native_fused_window_dense_e4m3mma` for decode.
-At prefill it dispatched `tessera.serving.e4m3_prefill.prefill_apply` with `native_window_decode_once_e4m3`.
+With decoded copies enabled, T8 used `native_fused_window_dense_e4m3mma` for decode.
+At prefill it dispatched the FP8 prefill kernel with `native_window_decode_once_e4m3`.
 Event throughput divided by mean sampled W gives 1,641 and 1,530 tok/J for graph M512 and M2048.
 Counting actual completed work over integrated joules gives 1,627.20 and 1,509.47 tok/J for those same windows.
 
@@ -244,7 +246,7 @@ Both measurement containers exited 0 and wrote `measurement_status=complete`. Bo
 
 ## 5. Stage 2A and 2B, served Qwen3 A/B
 
-Stock vLLM ran the Tessera plugin in resident mode with TP=1 and eager execution.
+Stock vLLM ran the original plugin in resident mode with TP=1 and eager execution.
 The gate compared each arm with the stock BF16 teacher across 151,936 vocabulary entries after each of 4,096 input positions.
 Each of eight 512-token windows contributes one observation. The table reports KL against BF16 and the paired change against uniform W4A16 R896.
 The paired SE uses the eight candidate-minus-reference differences, including comparisons across the two jobs.
@@ -303,7 +305,7 @@ The trailing 6.01 W, 4.14 W and 5.75 W readings cannot establish energy efficien
 
 The wide served experiment used `TSRFUSE1` with one E4M3 family. Eight fused modules had heterogeneous member rungs in each wide arm.
 At both caps all 16 quantized modules used `native_fused_window_dense_e4m3mma` on SM121. The native coverage receipts count zero fallback dispatches.
-This serving run disabled `TESSERA_E4M3_DECODE_ONCE`. The operator prefill benchmark enabled it.
+The serving run disabled decoded FP8 copies. The operator prefill benchmark enabled them.
 
 | Arm | Full-vocabulary KL ± SE | ΔKL vs uniform W4A16 ± paired SE |
 | --- | --- | --- |
@@ -328,7 +330,7 @@ The manifest and member receipts give q, k and v in that order, and gate before 
 | 18 | `[768, 896, 1024]` | `[768, 896]` | `[1024, 1152, 1280]` | `[768, 1024]` |
 | 27 | `[768, 640, 896]` | `[1024, 1152]` | `[768, 896, 1152]` | `[1024, 1280]` |
 
-[member_rungs.json](/mnt/shared/flux-jobs/pact-wide-a8-served-20261201/runs/run-hVAUL9UV/wide_a8_member_cap_R896_3.63bpp/member_rungs.json) · [tessera_serving_manifest.json](/mnt/shared/flux-jobs/pact-wide-a8-served-20261201/runs/run-hVAUL9UV/wide_a8_member_cap_R896_3.63bpp/tessera_serving_manifest.json) · [routes.json](/mnt/shared/flux-jobs/pact-wide-a8-served-20261201/runs/run-hVAUL9UV/wide_a8_member_cap_R896_3.63bpp/routes.json) · [native_coverage.json](/mnt/shared/flux-jobs/pact-wide-a8-served-20261201/runs/run-hVAUL9UV/wide_a8_member_cap_R896_3.63bpp/native_coverage.json) (3.63) · [member_rungs.json](/mnt/shared/flux-jobs/pact-wide-a8-served-20261201/runs/run-hVAUL9UV/wide_a8_member_cap_W4A4_4.00bpp/member_rungs.json) · [tessera_serving_manifest.json](/mnt/shared/flux-jobs/pact-wide-a8-served-20261201/runs/run-hVAUL9UV/wide_a8_member_cap_W4A4_4.00bpp/tessera_serving_manifest.json) · [routes.json](/mnt/shared/flux-jobs/pact-wide-a8-served-20261201/runs/run-hVAUL9UV/wide_a8_member_cap_W4A4_4.00bpp/routes.json) · [native_coverage.json](/mnt/shared/flux-jobs/pact-wide-a8-served-20261201/runs/run-hVAUL9UV/wide_a8_member_cap_W4A4_4.00bpp/native_coverage.json) (4.00)
+[member_rungs.json](/mnt/shared/flux-jobs/pact-wide-a8-served-20261201/runs/run-hVAUL9UV/wide_a8_member_cap_R896_3.63bpp/member_rungs.json) · [routes.json](/mnt/shared/flux-jobs/pact-wide-a8-served-20261201/runs/run-hVAUL9UV/wide_a8_member_cap_R896_3.63bpp/routes.json) · [native_coverage.json](/mnt/shared/flux-jobs/pact-wide-a8-served-20261201/runs/run-hVAUL9UV/wide_a8_member_cap_R896_3.63bpp/native_coverage.json) (3.63) · [member_rungs.json](/mnt/shared/flux-jobs/pact-wide-a8-served-20261201/runs/run-hVAUL9UV/wide_a8_member_cap_W4A4_4.00bpp/member_rungs.json) · [routes.json](/mnt/shared/flux-jobs/pact-wide-a8-served-20261201/runs/run-hVAUL9UV/wide_a8_member_cap_W4A4_4.00bpp/routes.json) · [native_coverage.json](/mnt/shared/flux-jobs/pact-wide-a8-served-20261201/runs/run-hVAUL9UV/wide_a8_member_cap_W4A4_4.00bpp/native_coverage.json) (4.00)
 
 The table ranks the arms by generated tokens per integrated GPU joule, including prefill cost. NVML polled `nvmlDeviceGetPowerUsage` at a target of 30 Hz. The BF16 teacher provides a timing control.
 
@@ -375,20 +377,20 @@ Each entry below is a unit-local B2 projected loss with the same 256-token norma
 
 | Uniform format | Dense blob B | Dense B2 sum | Routed blob B | Routed B2 sum | Dense / routed B2 | Routed legacy sum | Legacy vs B2 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `TESSERA_BF16_K1_R1024` | 44,306,976 | 0.0047603354 | 11,233,442 | 5.6398208e-06 | 844.1× | 5.2209681e-06 | -7.4% |
-| `TESSERA_E4M3_K1_R896` | 38,703,554 | 0.018290936 | 9,758,832 | 3.2509524e-05 | 562.6× | 2.9001202e-05 | -10.8% |
-| `TESSERA_E4M3_K1_R1024` | 44,208,642 | 0.014142909 | 11,135,110 | 3.7486419e-05 | 377.3× | 3.7937687e-05 | +1.2% |
-| `TESSERA_E2M1_K2_R896` | 41,390,638 | 0.15378618 | 10,424,536 | 0.00023847906 | 644.9× | 0.00033437829 | +40.2% |
+| `PQ_BF16_R1024` | 44,306,976 | 0.0047603354 | 11,233,442 | 5.6398208e-06 | 844.1× | 5.2209681e-06 | -7.4% |
+| `PQ_FP8_R896` | 38,703,554 | 0.018290936 | 9,758,832 | 3.2509524e-05 | 562.6× | 2.9001202e-05 | -10.8% |
+| `PQ_FP8_R1024` | 44,208,642 | 0.014142909 | 11,135,110 | 3.7486419e-05 | 377.3× | 3.7937687e-05 | +1.2% |
+| `PQ_FP4_R896` | 41,390,638 | 0.15378618 | 10,424,536 | 0.00023847906 | 644.9× | 0.00033437829 | +40.2% |
 
 For the six dense projections, W4A4 had 32.3× the projected loss of W4A16. The equal-count dense/routed ratios were 644.9× for W4A4 and 844.1× for W4A16. The two A8 ratios were smaller. For the sampled routed W4A4 projections, legacy whole-draw squaring exceeded B2 by 40.2%. These are measured sensitivity differences across the selected units. They do not establish a whole-model served KL or an expert allocation rule. [results.json](/mnt/shared/flux-jobs/pact-lfm-moe-crossover-20261201/runs/run-cXVuLBnk/results.json) · [fit.json](/mnt/shared/flux-jobs/pact-lfm-moe-crossover-20261201/runs/run-cXVuLBnk/fit.json) · [routes.json](/mnt/shared/flux-jobs/pact-lfm-moe-crossover-20261201/runs/run-cXVuLBnk/routes.json) · [geometry.json](/mnt/shared/flux-jobs/pact-lfm-moe-crossover-20261201/runs/run-cXVuLBnk/geometry.json) · [Per-unit projections](/mnt/shared/flux-jobs/pact-lfm-moe-crossover-20261201/runs/run-cXVuLBnk/units)
 
 | Profile | Top CUDA kernel | Calls | Self CUDA (µs) |
 | --- | --- | --- | --- |
 | [backward](/mnt/shared/flux-jobs/pact-lfm-moe-crossover-20261201/runs/run-cXVuLBnk/profiler_backward.json) | `void cutlass::Kernel2<cutlass_80_wmma_tensorop_bf16_s161616gemm_bf16_16x16_64x2_nn_align8>(cutlass_80_wmma_tensorop_bf16_s161616gemm_bf16_16x16_64x2_nn_align8::Params)` | 331 | 27,761.374 |
-| [encode_TESSERA_BF16_K1_R1024](/mnt/shared/flux-jobs/pact-lfm-moe-crossover-20261201/runs/run-cXVuLBnk/profiler_encode_TESSERA_BF16_K1_R1024.json) | `_step` | 460,544 | 2,091,538.322 |
-| [encode_TESSERA_E2M1_K2_R896](/mnt/shared/flux-jobs/pact-lfm-moe-crossover-20261201/runs/run-cXVuLBnk/profiler_encode_TESSERA_E2M1_K2_R896.json) | `_step` | 230,272 | 2,163,527.158 |
-| [encode_TESSERA_E4M3_K1_R1024](/mnt/shared/flux-jobs/pact-lfm-moe-crossover-20261201/runs/run-cXVuLBnk/profiler_encode_TESSERA_E4M3_K1_R1024.json) | `_step` | 458,752 | 2,083,048.570 |
-| [encode_TESSERA_E4M3_K1_R896](/mnt/shared/flux-jobs/pact-lfm-moe-crossover-20261201/runs/run-cXVuLBnk/profiler_encode_TESSERA_E4M3_K1_R896.json) | `_step` | 921,088 | 3,833,601.836 |
+| Encode PQ_BF16_R1024 | `_step` | 460,544 | 2,091,538.322 |
+| Encode PQ_FP4_R896 | `_step` | 230,272 | 2,163,527.158 |
+| Encode PQ_FP8_R1024 | `_step` | 458,752 | 2,083,048.570 |
+| Encode PQ_FP8_R896 | `_step` | 921,088 | 3,833,601.836 |
 
 The encoder profiles used `model.layers.2.feed_forward.experts.15.w1`. Over 400.16 s, Netdata measured 34.37 W on sparklina (24.5% of 140 W) and 5.00 W on sparky. The active GPU used 13,753.45 J, or 0.01861 distinct calibration tok/J and 53,724.42 mJ/tok. That denominator covers the teacher, routes, probes and renders. This run recorded Netdata power only. [power.json](/mnt/shared/flux-jobs/pact-lfm-moe-crossover-20261201/runs/run-cXVuLBnk/power.json) · [runtime.json](/mnt/shared/flux-jobs/pact-lfm-moe-crossover-20261201/runs/run-cXVuLBnk/runtime.json)
 
@@ -454,7 +456,7 @@ Both jobs exited 0. The earlier harness accepted `search_limit` as a measured ou
 
 The independent wire-only dynamic program retained up to 29,002 wire states. Its minimum loss was 110,481,283,254,640,474,267 / 2,361,183,241,434,822,606,848. The assignment used 155,565,350,912 wire bytes and 49,121,035,549 latency ticks at 16,777,216 ticks/ms. It met the latency cap and matched all 132 unit choices. The assignment contains 12 R832, 15 R960, 47 R1024 and 58 R1088 units. [reference.json](/mnt/shared/flux-jobs/pact-5514-dual-30EOVzjG/reference.json) · [reference.py](/mnt/shared/flux-jobs/pact-5514-dual-30EOVzjG/reference.py) · [verified-source-commit.txt](/mnt/shared/flux-jobs/pact-5514-dual-30EOVzjG/verified-source-commit.txt)
 
-The probe input SHA-256 is `099795071f0994e54924fdce8c43c1230ad59c5c96ff8ed30e25206b261e4e95`. The source identifies the `glm5_next` profile and the GLM-5.3-Flash-BF16 model. [Probe input](/mnt/shared/tessera-measurements/pact-e4m3-accuracy-20260928/corrected/hull-exact-probe-20260928/probe_inputs.json) · [Profile](/mnt/shared/tessera-measurements/pact-e4m3-accuracy-20260928/corrected/hull-exact-probe-20260928/format_applicability.json) · [Model provenance](/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/r13-stageb-20260923/topology-1278-20260925/joint-allocation.topology.pkl.receipt.json)
+The probe input SHA-256 is `099795071f0994e54924fdce8c43c1230ad59c5c96ff8ed30e25206b261e4e95`. The source identifies the `glm5_next` profile and the GLM-5.3-Flash-BF16 model. [Probe input](pact-e4m3-accuracy-20260928/corrected/hull-exact-probe-20260928/probe_inputs.json) · [Profile](pact-e4m3-accuracy-20260928/corrected/hull-exact-probe-20260928/format_applicability.json) · [Model provenance](glm-campaign-takeover-20260913/r13-stageb-20260923/topology-1278-20260925/joint-allocation.topology.pkl.receipt.json)
 
 Separate 5 ms CPU profiles sampled `solve_pact_v2/_skyline` 4,443 times before and 13 times after. The `solve_pact_v2/extend` counts were 3,011 and 22. Netdata recorded CPU and I/O on dl380g10 and both Sparks during the timing windows. This solve ran on dl380g10 without a GPU. [Before profile](/mnt/shared/flux-jobs/pact-5514-profile-before-RPoLosPi/cpu-profile.json) · [After profile](/mnt/shared/flux-jobs/pact-5514-profile-after-04Z7gvWw/cpu-profile.json) · [Three-host telemetry](/mnt/shared/flux-jobs/pact-5514-dual-30EOVzjG/netdata.json)
 
@@ -463,9 +465,9 @@ Separate 5 ms CPU profiles sampled `solve_pact_v2/_skyline` 4,443 times before a
 - **Wide BF16 K1.** The pinned dense SM121 resident cells on img-n attest q256 {832, 880, 960, 1024, 1088} with run tables `[3, 4]`, `[4]` and `[4, 5]`. Published coverage for wide run tables `[1]` through `[14]` remains open. Stage 1B measured the listed R512–R1536 candidates in the research encoder.
 - **One serving image.** Img-g has dense resident E4M3 and E2M1 cells. Img-n has dense resident E4M3 and BF16 cells. The three-family SM121 dispatch trace on img-g records actual execution. The published contract still lacks one image that attests all three families together.
 - **Mixed-rung frame.** `fused_module.fields.q256` is `per_member` and `fused_module.mixed_rung_receipt` is `false`. The eight heterogeneous modules supply benchmark evidence. The producer still needs a published mixed-rung container receipt.
-- **Per-module storage.** The served manifest gives per-module resident estimates. Its per-rank totals omit dense-module storage. The benchmark measured unique live storage 521,200 B above the manifest in each wide served arm. A product census in `tessera.serving` must publish rank, backing bytes and module owners, including decoded copies and shared storage.
+- **Per-module storage.** The served manifest gives per-module resident estimates. Its per-rank totals omit dense-module storage. The benchmark measured unique live storage 521,200 B above the manifest in each wide served arm. A product census in the runtime must publish rank, backing bytes and module owners, including decoded copies and shared storage.
 
-[Pinned runtime contract](/mnt/shared/tessera-pins/e89757b9e39866dd253ca76215c112226724921f/src/tessera/serving/runtime_contract.json) · [Exact-image cells and observed routes](/mnt/shared/flux-jobs/pact-qwen3-crossover-20261201/stage2/run-FI9N8lWr/pact_pareto_50pct_W4A4_cap_R1024/routes.json) · [Dense manifest](/mnt/shared/flux-jobs/pact-wide-a8-served-20261201/runs/run-hVAUL9UV/wide_a8_member_cap_R896_3.63bpp/tessera_serving_manifest.json) · [Ranked inventory and unresolved prices](/mnt/shared/flux-jobs/pact-commingling-aa-20261201/runs/run-rTCOPdg6/commingling_penalties.json)
+[Exact-image cells and observed routes](/mnt/shared/flux-jobs/pact-qwen3-crossover-20261201/stage2/run-FI9N8lWr/pact_pareto_50pct_W4A4_cap_R1024/routes.json) · [Ranked inventory and unresolved prices](/mnt/shared/flux-jobs/pact-commingling-aa-20261201/runs/run-rTCOPdg6/commingling_penalties.json)
 
 ## Run receipts and identities
 
@@ -494,7 +496,7 @@ Exit is the job exit status. A measured search limit, a loader coverage error an
 
 Stages 1B and 1C have no local `jobid` file. Their archived Flux jobspecs identify the payload and output directory. The finish events for decimal IDs 35789219414671360 and 35800430017511424 both record status 0. [1B output](/mnt/shared/flux-jobs/pact-wide-a16-crossover-20261201/stdout) · [1C output](/mnt/shared/flux-jobs/pact-wide-a8-crossover-20261201/stdout)
 
-The Qwen source snapshot records commit `50565f744f6f75ef15d23338e2753c6b219e7be1`. Both Spark images used Tessera `e89757b9e39866dd253ca76215c112226724921f` and contract SHA-256 `e819d2e90c0b5fe27f11283890d1fec53054d88fbe29d7f9cc473a08682e7b5a`. Img-g used `sha256:f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5` and vLLM `0.28.1rc1.dev397+gfd4a15126.d20260904`. Img-n used `sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a` and vLLM `0.30.1rc1.dev336+gaf5b4857e.d20260929`. [repo_commit.txt](/mnt/shared/flux-jobs/pact-qwen3-crossover-20261201/repo_commit.txt) · [image.txt](/mnt/shared/flux-jobs/pact-qwen3-crossover-20261201/image.txt) · [runtime.json](/mnt/shared/flux-jobs/pact-lfm-moe-crossover-20261201/runs/run-cXVuLBnk/runtime.json) · [image.txt](/mnt/shared/flux-jobs/pact-lfm-moe-crossover-20261201/runs/run-cXVuLBnk/image.txt)
+The Qwen source snapshot records commit `50565f744f6f75ef15d23338e2753c6b219e7be1`. Both Spark images used the original runtime `e89757b9e39866dd253ca76215c112226724921f` and contract SHA-256 `e819d2e90c0b5fe27f11283890d1fec53054d88fbe29d7f9cc473a08682e7b5a`. Img-g used `sha256:f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5` and vLLM `0.28.1rc1.dev397+gfd4a15126.d20260904`. Img-n used `sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a` and vLLM `0.30.1rc1.dev336+gaf5b4857e.d20260929`. [repo_commit.txt](/mnt/shared/flux-jobs/pact-qwen3-crossover-20261201/repo_commit.txt) · [image.txt](/mnt/shared/flux-jobs/pact-qwen3-crossover-20261201/image.txt) · [runtime.json](/mnt/shared/flux-jobs/pact-lfm-moe-crossover-20261201/runs/run-cXVuLBnk/runtime.json) · [image.txt](/mnt/shared/flux-jobs/pact-lfm-moe-crossover-20261201/runs/run-cXVuLBnk/image.txt)
 
 | Shared input or implementation | SHA-256 of file |
 | --- | --- |

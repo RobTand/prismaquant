@@ -45,7 +45,7 @@ from transformers.models.glm5_next import Glm5NextTextConfig  # noqa: E402
 BACKBONE, VOCAB = 2, 97
 PROFILE = Glm5NextProfile()
 PREFIX = f"model.language_model.layers.{BACKBONE}.mlp."
-BF16_RUNG, E4M3_RUNG = "TESSERA_BF16_K1_R1024", "TESSERA_E4M3_K1_R1024"
+BF16_RUNG, E4M3_RUNG = "MXFP8A16", "FP8_E4M3"
 RUNGS = (BF16_RUNG, E4M3_RUNG)
 N_SEQUENCES, LENGTH, N_PROBES, SEED_BASE = 3, 9, 3, 7000
 
@@ -396,7 +396,7 @@ def test_the_run_refuses_an_evaluation_panel_and_missing_windows():
 def test_only_the_mtp_scope_prices_operator_windows_without_exact_boundaries():
     """The body replays Stage A's boundaries; the MTP scope reads M1's
     final-hidden entries instead, so it alone needs no boundary storage."""
-    from prismaquant import tessera_joint_aura as bridge
+    from prismaquant.joint_statistics_replay import operator_window_policy
 
     windows = dict(schema=WINDOWS_SCHEMA, max_statistics_bytes=1 << 30,
                    max_candidate_bytes=1 << 20, max_render_resident_bytes=1 << 20,
@@ -404,8 +404,8 @@ def test_only_the_mtp_scope_prices_operator_windows_without_exact_boundaries():
                    max_replay_cotangent_bytes=1 << 20, prefetch_workers=1)
     body = {"max_render_bytes": 1 << 20, "execution": {"operator_windows": windows}}
     with pytest.raises(ValueError, match="exact boundary storage"):
-        bridge._operator_window_policy(body)
-    assert bridge._operator_window_policy({**body, "source_scope": "mtp"}) == windows
+        operator_window_policy(body)
+    assert operator_window_policy({**body, "source_scope": "mtp"}) == windows
 
 
 def test_the_source_model_identity_is_validated_once_not_per_row(env, monkeypatch):
@@ -433,32 +433,3 @@ def test_the_source_model_identity_is_validated_once_not_per_row(env, monkeypatc
         assert type(row["probe_identity"]) is dict
     monkeypatch.setattr(cost_streaming_identity, "validate_streamed_model_identity", original)
     assert all(joint_aura_rows.validate_joint_aura_entry(row) for row in rows)
-
-
-def test_mtp_prices_two_term_activation_from_the_qualified_base_render(env, monkeypatch):
-    from prismaquant import tessera_runtime_contract as runtime
-    from prismaquant.activation_operators import FP8_T2, candidate_format
-    from prismaquant.joint_served_activation import row_term_bindings
-    from tessera_runtime_contract_v72_fixtures import BUILDS, FIXTURE, IMAGE, PLATFORM
-
-    import hashlib
-    import json
-
-    raw = FIXTURE.read_bytes()
-    digest = hashlib.sha256(raw).hexdigest()
-    attestation = runtime._parse_activation_quantizers(json.loads(raw), str(FIXTURE))
-    monkeypatch.setattr(runtime, "packaged_activation_quantizers", lambda: (digest, attestation))
-    t2 = candidate_format(E4M3_RUNG, FP8_T2)
-    target = next(iter(env.modules))
-    env.formats[target].append(t2)
-    env.wire[target][t2] = env.wire[target][E4M3_RUNG]
-    with pytest.raises(ValueError, match="missing verified row_terms_v1 binding"):
-        env.run()
-    env.cache._joint_row_term_bindings = row_term_bindings(
-        env.formats, {FP8_T2: dict(platform=PLATFORM, executing_image=IMAGE, kernel_build=BUILDS[FP8_T2])})
-    rows = env.run()["costs"][target]
-    t1_op = rows[E4M3_RUNG]["joint_operator_identity"]
-    t2_op = rows[t2]["joint_operator_identity"]
-    assert t2_op["rendered_weight"] == t1_op["rendered_weight"]
-    assert t2_op["activation"]["row_terms_v1"]["contract_sha256"] == digest
-    assert rows[t2]["x2_per_probe"] != rows[E4M3_RUNG]["x2_per_probe"]

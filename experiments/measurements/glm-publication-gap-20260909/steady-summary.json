@@ -39,17 +39,17 @@
           "wall_seconds": 0.050151509523857385,
           "thread_cpu_seconds": 0.006552128000123503
         },
-        "MainThread:prismaquant.tessera_campaign._finish_anchor": {
+        "MainThread:campaign._finish_anchor": {
           "count": 56,
           "wall_seconds": 8.12290690978989,
           "thread_cpu_seconds": 0.831262864000081
         },
-        "MainThread:prismaquant.tessera_campaign._checkpoint_anchor_identity": {
+        "MainThread:campaign._checkpoint_anchor_identity": {
           "count": 56,
           "wall_seconds": 4.769198169116862,
           "thread_cpu_seconds": 4.763740015999815
         },
-        "MainThread:prismaquant.tessera_campaign._checkpoint_wire_record": {
+        "MainThread:campaign._checkpoint_wire_record": {
           "count": 56,
           "wall_seconds": 0.7578190288622864,
           "thread_cpu_seconds": 0.4567639039998994
@@ -62,15 +62,15 @@
       },
       "top_stack_samples": [
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/window_viterbi.py:1115:viterbi_window_fused",
+          "encoder/window_viterbi.py:1115:viterbi_window_fused",
           494
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/cached_unit.py:45:tensor_identity",
+          "encoder/cached_unit.py:45:tensor_identity",
           39
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/encode.py:2782:columns_of",
+          "encoder/encode.py:2782:columns_of",
           23
         ],
         [
@@ -78,7 +78,7 @@
           22
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/wire.py:84:_to_bits",
+          "encoder/wire.py:84:_to_bits",
           21
         ],
         [
@@ -86,11 +86,11 @@
           18
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/encode.py:2823:trellis_pass",
+          "encoder/encode.py:2823:trellis_pass",
           7
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/encode.py:2824:trellis_pass",
+          "encoder/encode.py:2824:trellis_pass",
           7
         ],
         [
@@ -98,15 +98,15 @@
           5
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/wire.py:263:pack_levels",
+          "encoder/wire.py:263:pack_levels",
           5
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/encode.py:2816:trellis_pass",
+          "encoder/encode.py:2816:trellis_pass",
           5
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/encode.py:3119:_encode_unit_steps",
+          "encoder/encode.py:3119:_encode_unit_steps",
           4
         ],
         [
@@ -114,11 +114,11 @@
           4
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/encode.py:2817:trellis_pass",
+          "encoder/encode.py:2817:trellis_pass",
           3
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/cached_unit.py:39:tensor_identity",
+          "encoder/cached_unit.py:39:tensor_identity",
           3
         ]
       ],
@@ -147,11 +147,11 @@
         "cuda_allocated_bytes": 63702368256,
         "cuda_reserved_bytes": 63715672064,
         "capture": {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/workspace/calibration-cache/capture_manifest.json",
+          "path": "glm-canonical-census-20260908/workspace/calibration-cache/capture_manifest.json",
           "sha256": "f4bcbf408d3aa81b04c1fabd1d2d7457176a95dcccdd5ed368800de5c37e277c"
         },
         "receipt": {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/publication-gap-optimization-02/native/arm-00/cache/capture-load-execution-b5e960dcab4bf97420b232014d1fe6fdbaefaf9fe1207858dca5a8b1ace55344.json",
+          "path": "glm-canonical-census-20260908/publication-gap-optimization-02/native/arm-00/cache/capture-load-execution-b5e960dcab4bf97420b232014d1fe6fdbaefaf9fe1207858dca5a8b1ace55344.json",
           "sha256": "b5e960dcab4bf97420b232014d1fe6fdbaefaf9fe1207858dca5a8b1ace55344"
         },
         "finished_unix": 1788988685.0001385
@@ -182,37 +182,37 @@
           "wall_seconds": 0.954937100817915,
           "thread_cpu_seconds": 0.11451990399996248
         },
-        "MainThread:prismaquant.tessera_campaign._finish_anchor": {
+        "MainThread:campaign._finish_anchor": {
           "count": 56,
           "wall_seconds": 1.2427948957774788,
           "thread_cpu_seconds": 0.35636564800009296
         },
-        "tessera-publication:prismaquant.production_weight_cache._canonical_rendered_weight_tensor": {
+        "publication:prismaquant.production_weight_cache._canonical_rendered_weight_tensor": {
           "count": 56,
           "wall_seconds": 0.0020390399149619043,
           "thread_cpu_seconds": 0.002001968000000104
         },
-        "tessera-publication:prismaquant.production_weight_cache._store_rendered_weight_entry": {
+        "publication:prismaquant.production_weight_cache._store_rendered_weight_entry": {
           "count": 56,
           "wall_seconds": 5.138520091655664,
           "thread_cpu_seconds": 0.3093646079999997
         },
-        "tessera-publication:prismaquant.perturbed_x_cache.release_activation_cache_file_pages": {
+        "publication:prismaquant.perturbed_x_cache.release_activation_cache_file_pages": {
           "count": 112,
           "wall_seconds": 0.04479620367055759,
           "thread_cpu_seconds": 0.008366528000000484
         },
-        "MainThread:prismaquant.tessera_campaign._checkpoint_anchor_identity": {
+        "MainThread:campaign._checkpoint_anchor_identity": {
           "count": 56,
           "wall_seconds": 6.728638002183288,
           "thread_cpu_seconds": 4.043960799999809
         },
-        "tessera-publication:prismaquant.tessera_campaign._checkpoint_wire_record": {
+        "publication:campaign._checkpoint_wire_record": {
           "count": 56,
           "wall_seconds": 0.9765574148623273,
           "thread_cpu_seconds": 0.44095265599999983
         },
-        "tessera-publication:prismaquant.cost_stage_checkpoint.write_unit": {
+        "publication:prismaquant.cost_stage_checkpoint.write_unit": {
           "count": 48,
           "wall_seconds": 0.23482658300781623,
           "thread_cpu_seconds": 0.007670480000000229
@@ -225,19 +225,19 @@
       },
       "top_stack_samples": [
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/window_viterbi.py:1115:viterbi_window_fused",
+          "encoder/window_viterbi.py:1115:viterbi_window_fused",
           513
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/cached_unit.py:45:tensor_identity",
+          "encoder/cached_unit.py:45:tensor_identity",
           40
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/wire.py:84:_to_bits",
+          "encoder/wire.py:84:_to_bits",
           17
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/encode.py:2782:columns_of",
+          "encoder/encode.py:2782:columns_of",
           16
         ],
         [
@@ -245,7 +245,7 @@
           11
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/wire.py:263:pack_levels",
+          "encoder/wire.py:263:pack_levels",
           7
         ],
         [
@@ -253,23 +253,23 @@
           6
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/encode.py:2823:trellis_pass",
+          "encoder/encode.py:2823:trellis_pass",
           5
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/encode.py:3118:_encode_unit_steps",
+          "encoder/encode.py:3118:_encode_unit_steps",
           5
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/encode.py:2816:trellis_pass",
+          "encoder/encode.py:2816:trellis_pass",
           5
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/encode.py:2824:trellis_pass",
+          "encoder/encode.py:2824:trellis_pass",
           5
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/cached_unit.py:39:tensor_identity",
+          "encoder/cached_unit.py:39:tensor_identity",
           4
         ],
         [
@@ -281,7 +281,7 @@
           3
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/encode.py:3119:_encode_unit_steps",
+          "encoder/encode.py:3119:_encode_unit_steps",
           2
         ]
       ],
@@ -310,11 +310,11 @@
         "cuda_allocated_bytes": 63702368256,
         "cuda_reserved_bytes": 63715672064,
         "capture": {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/workspace/calibration-cache/capture_manifest.json",
+          "path": "glm-canonical-census-20260908/workspace/calibration-cache/capture_manifest.json",
           "sha256": "f4bcbf408d3aa81b04c1fabd1d2d7457176a95dcccdd5ed368800de5c37e277c"
         },
         "receipt": {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/publication-gap-optimization-02/native/arm-01/cache/capture-load-execution-60a723623520ac5c0892b61ed5f741e891bccdab101fd88211177436287fe5e5.json",
+          "path": "glm-canonical-census-20260908/publication-gap-optimization-02/native/arm-01/cache/capture-load-execution-60a723623520ac5c0892b61ed5f741e891bccdab101fd88211177436287fe5e5.json",
           "sha256": "60a723623520ac5c0892b61ed5f741e891bccdab101fd88211177436287fe5e5"
         },
         "finished_unix": 1788989109.4364297
@@ -335,7 +335,7 @@
       "coverage_seconds": 137.01870727539062,
       "max_sample_gap_seconds": 0.501000165939331,
       "phases": {
-        "tessera-publication:prismaquant.tessera_campaign._checkpoint_wire_record": {
+        "publication:campaign._checkpoint_wire_record": {
           "count": 57,
           "wall_seconds": 0.9970750349457376,
           "thread_cpu_seconds": 0.45315084800000016
@@ -350,32 +350,32 @@
           "wall_seconds": 0.7037367912125774,
           "thread_cpu_seconds": 0.11351220799971884
         },
-        "MainThread:prismaquant.tessera_campaign._finish_anchor": {
+        "MainThread:campaign._finish_anchor": {
           "count": 56,
           "wall_seconds": 1.0271998150856234,
           "thread_cpu_seconds": 0.35634947199991984
         },
-        "tessera-publication:prismaquant.production_weight_cache._canonical_rendered_weight_tensor": {
+        "publication:prismaquant.production_weight_cache._canonical_rendered_weight_tensor": {
           "count": 56,
           "wall_seconds": 0.0033015039516612887,
           "thread_cpu_seconds": 0.0021529599999996762
         },
-        "tessera-publication:prismaquant.production_weight_cache._store_rendered_weight_entry": {
+        "publication:prismaquant.production_weight_cache._store_rendered_weight_entry": {
           "count": 56,
           "wall_seconds": 5.189757365733385,
           "thread_cpu_seconds": 0.3072769279999997
         },
-        "tessera-publication:prismaquant.perturbed_x_cache.release_activation_cache_file_pages": {
+        "publication:prismaquant.perturbed_x_cache.release_activation_cache_file_pages": {
           "count": 112,
           "wall_seconds": 0.06556811241898686,
           "thread_cpu_seconds": 0.009655439999999876
         },
-        "MainThread:prismaquant.tessera_campaign._checkpoint_anchor_identity": {
+        "MainThread:campaign._checkpoint_anchor_identity": {
           "count": 56,
           "wall_seconds": 6.740164728136733,
           "thread_cpu_seconds": 4.076209968000029
         },
-        "tessera-publication:prismaquant.cost_stage_checkpoint.write_unit": {
+        "publication:prismaquant.cost_stage_checkpoint.write_unit": {
           "count": 55,
           "wall_seconds": 0.29090705706039444,
           "thread_cpu_seconds": 0.00982369599999977
@@ -388,19 +388,19 @@
       },
       "top_stack_samples": [
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/window_viterbi.py:1115:viterbi_window_fused",
+          "encoder/window_viterbi.py:1115:viterbi_window_fused",
           509
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/cached_unit.py:45:tensor_identity",
+          "encoder/cached_unit.py:45:tensor_identity",
           40
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/wire.py:84:_to_bits",
+          "encoder/wire.py:84:_to_bits",
           18
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/encode.py:2782:columns_of",
+          "encoder/encode.py:2782:columns_of",
           17
         ],
         [
@@ -408,23 +408,23 @@
           12
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/cached_unit.py:39:tensor_identity",
+          "encoder/cached_unit.py:39:tensor_identity",
           8
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/wire.py:263:pack_levels",
+          "encoder/wire.py:263:pack_levels",
           8
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/encode.py:2824:trellis_pass",
+          "encoder/encode.py:2824:trellis_pass",
           8
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/encode.py:2823:trellis_pass",
+          "encoder/encode.py:2823:trellis_pass",
           7
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/encode.py:3120:_encode_unit_steps",
+          "encoder/encode.py:3120:_encode_unit_steps",
           7
         ],
         [
@@ -432,11 +432,11 @@
           4
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/encode.py:3118:_encode_unit_steps",
+          "encoder/encode.py:3118:_encode_unit_steps",
           3
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/encode.py:3124:_encode_unit_steps",
+          "encoder/encode.py:3124:_encode_unit_steps",
           3
         ],
         [
@@ -473,11 +473,11 @@
         "cuda_allocated_bytes": 63702368256,
         "cuda_reserved_bytes": 63715672064,
         "capture": {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/workspace/calibration-cache/capture_manifest.json",
+          "path": "glm-canonical-census-20260908/workspace/calibration-cache/capture_manifest.json",
           "sha256": "f4bcbf408d3aa81b04c1fabd1d2d7457176a95dcccdd5ed368800de5c37e277c"
         },
         "receipt": {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/publication-gap-optimization-02/native/arm-02/cache/capture-load-execution-83361da0c2d3e5151555d63abcea4fe28538ba2cb3200d235f2882314d1c2ac5.json",
+          "path": "glm-canonical-census-20260908/publication-gap-optimization-02/native/arm-02/cache/capture-load-execution-83361da0c2d3e5151555d63abcea4fe28538ba2cb3200d235f2882314d1c2ac5.json",
           "sha256": "83361da0c2d3e5151555d63abcea4fe28538ba2cb3200d235f2882314d1c2ac5"
         },
         "finished_unix": 1788989514.2464955
@@ -518,17 +518,17 @@
           "wall_seconds": 0.04447273339610547,
           "thread_cpu_seconds": 0.00655878400013421
         },
-        "MainThread:prismaquant.tessera_campaign._finish_anchor": {
+        "MainThread:campaign._finish_anchor": {
           "count": 56,
           "wall_seconds": 7.695640132180415,
           "thread_cpu_seconds": 0.8194277919998285
         },
-        "MainThread:prismaquant.tessera_campaign._checkpoint_anchor_identity": {
+        "MainThread:campaign._checkpoint_anchor_identity": {
           "count": 56,
           "wall_seconds": 4.766125883848872,
           "thread_cpu_seconds": 4.763327823999873
         },
-        "MainThread:prismaquant.tessera_campaign._checkpoint_wire_record": {
+        "MainThread:campaign._checkpoint_wire_record": {
           "count": 56,
           "wall_seconds": 0.6841611208510585,
           "thread_cpu_seconds": 0.44805235200007587
@@ -541,15 +541,15 @@
       },
       "top_stack_samples": [
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/window_viterbi.py:1115:viterbi_window_fused",
+          "encoder/window_viterbi.py:1115:viterbi_window_fused",
           494
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/cached_unit.py:45:tensor_identity",
+          "encoder/cached_unit.py:45:tensor_identity",
           32
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/wire.py:84:_to_bits",
+          "encoder/wire.py:84:_to_bits",
           23
         ],
         [
@@ -557,7 +557,7 @@
           22
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/encode.py:2782:columns_of",
+          "encoder/encode.py:2782:columns_of",
           21
         ],
         [
@@ -565,15 +565,15 @@
           15
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/encode.py:2823:trellis_pass",
+          "encoder/encode.py:2823:trellis_pass",
           9
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/encode.py:2824:trellis_pass",
+          "encoder/encode.py:2824:trellis_pass",
           7
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/wire.py:263:pack_levels",
+          "encoder/wire.py:263:pack_levels",
           6
         ],
         [
@@ -581,15 +581,15 @@
           5
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/cached_unit.py:96:encoding_input_identity",
+          "encoder/cached_unit.py:96:encoding_input_identity",
           5
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/encode.py:2817:trellis_pass",
+          "encoder/encode.py:2817:trellis_pass",
           5
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/cached_unit.py:39:tensor_identity",
+          "encoder/cached_unit.py:39:tensor_identity",
           4
         ],
         [
@@ -597,7 +597,7 @@
           4
         ],
         [
-          "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/first-proof-anchor-preparation-03/producer-source-387eda36/src/tessera/decode.py:582:_decode_window",
+          "encoder/decode.py:582:_decode_window",
           4
         ]
       ],
@@ -626,11 +626,11 @@
         "cuda_allocated_bytes": 63702368256,
         "cuda_reserved_bytes": 63715672064,
         "capture": {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/workspace/calibration-cache/capture_manifest.json",
+          "path": "glm-canonical-census-20260908/workspace/calibration-cache/capture_manifest.json",
           "sha256": "f4bcbf408d3aa81b04c1fabd1d2d7457176a95dcccdd5ed368800de5c37e277c"
         },
         "receipt": {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/publication-gap-optimization-02/native/arm-03/cache/capture-load-execution-ac8c77afc0c3916a6f63dab3c36970fa99000c164937a75f95c78a24adab9151.json",
+          "path": "glm-canonical-census-20260908/publication-gap-optimization-02/native/arm-03/cache/capture-load-execution-ac8c77afc0c3916a6f63dab3c36970fa99000c164937a75f95c78a24adab9151.json",
           "sha256": "ac8c77afc0c3916a6f63dab3c36970fa99000c164937a75f95c78a24adab9151"
         },
         "finished_unix": 1788989920.5403364

@@ -1,6 +1,6 @@
 """PQ #1703: census/compat strict indent-2 records delegate to digests owners.
 
-Routing: tessera_campaign._publish_capture_load_execution and
+Routing: calibration_capture._publish_capture_load_execution and
 glm_capture_compatibility.create_capture_compatibility must call
 indent2_json_file_bytes for the record and bytes_sha256hex for its digest.
 Values: the delegation is byte-identical to the verbatim old spelling
@@ -12,7 +12,7 @@ import json
 
 import pytest
 
-from prismaquant import tessera_campaign as tc
+from prismaquant import calibration_capture as tc
 from prismaquant import glm_capture_compatibility as gcc
 from prismaquant.digests import bytes_sha256hex, indent2_json_file_bytes
 from tests.delegation_recording import record_unary_calls

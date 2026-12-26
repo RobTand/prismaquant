@@ -1,21 +1,21 @@
-"""Read physical scales and reduce routed input groups with the serving kernel's loader."""
+"""Read physical scales and apply the NVFP4 activation contract to each routed group."""
 from collections import defaultdict
 from math import isfinite
 
+from prismaquant.activation_operators import requires_input_global_scale
 from prismaquant.pact_campaign_io import require, serve_runtime_request
 
 
 def reduce_groups(groups, device):
     import torch
-    from tessera.serving.nvfp4_moe_route import _static_input_global
+    from prismaquant.nvfp4_activation_contract import static_input_global_scale
 
     require(groups.keys() == {"w13", "w2"}, "incomplete routed activation scales")
-    return {group: _static_input_global(torch.tensor(values, dtype=torch.float32, device=device), device).item()
+    return {group: static_input_global_scale(torch.tensor(values, dtype=torch.float32, device=device), device).item()
             for group, values in groups.items()}
 
 
 def operative_scales(info, physical=None, *, reduce=reduce_groups):
-    from prismaquant.activation_operators import requires_input_global_scale
     if not requires_input_global_scale(info["contract"]):
         return
     if "source_layout" in info:
@@ -28,8 +28,7 @@ def operative_scales(info, physical=None, *, reduce=reduce_groups):
 
 def checkpoint_scales(checkpoint, mapping, modules):
     from safetensors import safe_open
-    from tessera.serving_parts import wire_input_scale_key
-    from prismaquant.activation_operators import requires_input_global_scale
+    from prismaquant.nvfp4_activation_contract import payload_input_scale_key
 
     expected = {name: info for name, info in modules.items() if requires_input_global_scale(info["contract"])}
     files = defaultdict(dict)
@@ -37,7 +36,7 @@ def checkpoint_scales(checkpoint, mapping, modules):
         wires = ([r["wire"] for r in info["source_roles"]] if "source_layout" in info
                  else [info["source_module"] + ".wire_bytes"])
         for wire in wires:
-            key = wire_input_scale_key(wire)
+            key = payload_input_scale_key(wire)
             files[mapping[key]][key] = wire
     values = {}
     for filename, keys in files.items():

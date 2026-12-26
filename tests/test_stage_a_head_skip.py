@@ -1,13 +1,13 @@
 """Stage A takes its head from the prepared completion (PQ #1051, part of #997).
 
 These tests drive ``run_adjoint_capture``, the action's entry point, over the
-Tessera campaign fixture: a real plan ``inputs`` block, census, anchor
+campaign fixture: a real plan ``inputs`` block, census, anchor
 catalog and prepared completion, and a calibration file holding the chain
 tests' draw. Every device seam is stubbed; the capture itself is the real
 ``run_adjoint_capture_core`` over the five-layer dense fixture model at
 stride 2. The claims:
 
-* With ``load_measured_anchor_input`` made to raise, a fresh root, a fresh
+* With ``read_stage_renders`` made to raise, a fresh root, a fresh
   root bound to a forward-recovery capsule, and a seed all complete, and a
   fresh run opens nothing under the walk's input roots.
 * A fresh root run with and without the walk seals the same roster digest
@@ -56,7 +56,7 @@ from test_joint_cost_quantum_runtime import _boundary_policy, _execution
 from test_layer_major_boundary_capture import draw
 from test_stage_a_chain_resume import CAP, ONE, THREE, TWO, _Interrupted, _at, \
     _dense_runner, _interrupted, _resume, _without
-from test_streamed_cost_checkpoints import _model_identity
+from streamed_cost_checkpoints_fixtures import _model_identity
 from prismaquant.cost_stage_checkpoint import canonical_json_sha256
 from prismaquant.joint_cost_stage_a import run_adjoint_capture_core, stage_a_forward_observer
 from prismaquant.joint_quantum_row import adjoint_read_plan_phase_names
@@ -71,6 +71,17 @@ IMAGE = "sha256:" + "9" * 64
 GENERATION = 1001
 #: A seed binds its own generation, never its source run's.
 SEED_GENERATION = 2002
+
+
+@pytest.fixture(autouse=True)
+def fixture_encoder(monkeypatch):
+    from prismaquant import joint_stage_b_head as bridge
+    from tests.campaign_sample_fixtures import installed_encoder_source_sha256
+
+    def verify(digest):
+        assert digest == installed_encoder_source_sha256()
+
+    monkeypatch.setattr(bridge, "_check_stage_encoder", verify)
 
 
 @pytest.fixture(autouse=True)
@@ -98,9 +109,9 @@ def _calibration(root):
 
 
 def _campaign(tmp_path, *, implementation):
-    """The Tessera fixture campaign, prepared under ``PLAN`` by ``implementation``."""
+    """The fixture campaign, prepared under ``PLAN`` by ``implementation``."""
     from prismaquant.calibration_data import load_calibration_input
-    from prismaquant.tessera_joint_aura import load_measured_anchor_input
+    from prismaquant import joint_stage_b_head as bridge
     inputs, names, _, payload, _ = fixture(tmp_path)
     calib_path = _calibration(tmp_path)
     _, calibration = load_calibration_input(
@@ -117,13 +128,11 @@ def _campaign(tmp_path, *, implementation):
     census_path.write_text(json.dumps(census))
     inputs["census"] = _bind(census_path)
     # The prepare's own walk, over the same inputs.
-    data = load_measured_anchor_input(
-        inputs, require_existing_renders=True, verify_payloads=False,
-        progress_phase=None)
+    data = bridge.read_stage_renders(inputs)
     prepare = tmp_path / "prepare"
     prepare.mkdir()
     completion = {
-        "schema": "prismaquant.tessera_joint_aura.prepared.v3", "status": "complete",
+        "schema": "prismaquant.joint_aura.prepared.v3", "status": "complete",
         "plan_sha256": PLAN, "implementation_sha256": implementation,
         "reader_identity": None, "projection_backend": PROJECTION,
         "source_model_identity": _model_identity("joint-source"),
@@ -181,7 +190,8 @@ def _entry(monkeypatch, *, implementation, walk, generation):
         joint_projection_backend,
         matmul_arithmetic,
         model_profiles,
-        tessera_joint_aura,
+        joint_statistics_replay,
+        joint_stage_b_head,
         residency_map,
     )
     from prismaquant import streamed_model_identity as cost_streaming_identity
@@ -192,7 +202,7 @@ def _entry(monkeypatch, *, implementation, walk, generation):
     monkeypatch.setattr(matmul_arithmetic, "pin_matmul_arithmetic", lambda *a, **k: None)
     monkeypatch.setattr(autoscale, "require_bounded_capture_environment",
                         lambda *a, **k: None)
-    monkeypatch.setenv(tessera_joint_aura.ACTIVATION_SCALE_ENV, "0")
+    monkeypatch.setenv(joint_statistics_replay.ACTIVATION_SCALE_ENV, "0")
     monkeypatch.delenv("PRISMAQUANT_MAX_GPU_MEM_GB", raising=False)
     monkeypatch.setattr(stage_a, "GpuPowerSampler", _Sampler)
     monkeypatch.setattr(stage_a, "_stage_a_kernel_profiler",
@@ -221,7 +231,7 @@ def _entry(monkeypatch, *, implementation, walk, generation):
     if not walk:
         def walked(*_args, **_kwargs):
             raise _WalkCalled("the head walk ran")
-        monkeypatch.setattr(tessera_joint_aura, "load_measured_anchor_input", walked)
+        monkeypatch.setattr(joint_stage_b_head, "read_stage_renders", walked)
 
 
 def _capture(campaign, root, monkeypatch, *, implementation=ONE, walk=False,
@@ -246,7 +256,7 @@ def _receipt(root):
 @pytest.mark.parametrize("baseline_watts", [19.0, None])
 def test_source_only_resume_reports_whole_row_waits(tmp_path, monkeypatch, baseline_watts):
     from prismaquant import (cost_streaming, joint_adjoint_checkpoints,
-                             perturbed_x_cache, tessera_reader)
+                             perturbed_x_cache, aura_provenance)
     from prismaquant.streaming_model import StreamingContext
     from prismaquant.streamed_boundary_artifacts import StreamedBoundaryArtifacts
     from produced_native_fixtures import publication
@@ -326,7 +336,7 @@ def test_source_only_resume_reports_whole_row_waits(tmp_path, monkeypatch, basel
         return descriptor_for(reference, **options)
 
     monkeypatch.setattr(native, "descriptor_for", verify_payload)
-    delay(tessera_reader, "load_declared_reader", 1)
+    delay(aura_provenance, "producer_package_sha256", 1)
     delay(joint_adjoint_checkpoints, "load_checkpoint_shared_states", 3)
     delay(perturbed_x_cache, "prefetch_exact_activation_cache_entries", 4)
     delay(perturbed_x_cache, "write_exact_activation_cache_entry", 2)
@@ -511,6 +521,16 @@ def test_the_walk_arm_refuses_a_completion_the_walk_disagrees_with(tmp_path, mon
         _capture(campaign, tmp_path / "run", monkeypatch, walk=True, prepared=_bind(path))
 
 
+def test_the_walk_refuses_a_truncated_wire_before_capture(tmp_path, monkeypatch):
+    campaign = _campaign(tmp_path, implementation=ONE)
+    cell = next(iter(campaign.data.cells.values()))
+    wire = Path(campaign.data.payload["provenance"]["wire_dir"]) / cell["record"]["file"]
+    wire.write_bytes(wire.read_bytes()[:-1])
+    with pytest.raises(ValueError, match="wire size"):
+        _capture(campaign, tmp_path / "run", monkeypatch, walk=True)
+    assert not adjoint_receipt_path(adjoint_space(tmp_path / "run")).exists()
+
+
 # -- the refusals the walk used to sit in front of ----------------------------
 
 def test_a_completion_under_another_digest_refuses(tmp_path, monkeypatch):
@@ -668,7 +688,7 @@ def test_a_seed_completes_without_the_walk(tmp_path, monkeypatch):
 
 def test_the_adjoint_manifest_head_drops_the_walk_reads(tmp_path):
     from prismaquant.joint_layer_quanta import build_adjoint_manifest
-    from prismaquant.tessera_joint_aura import merged_checkpoint_parts
+    from prismaquant.joint_head_walk_quanta import merged_checkpoint_parts
 
     campaign = _campaign(tmp_path, implementation=ONE)
     inputs = campaign.inputs
@@ -719,7 +739,7 @@ def test_the_walk_read_set_names_only_the_inputs_a_plan_binds(tmp_path):
     # A catalog extension's plan binds other inputs than the walk's: the
     # read set names what it binds and nothing else, and no parts directory
     # without a merged checkpoint.
-    from prismaquant.tessera_joint_aura import head_walk_read_set, is_head_walk_read
+    from prismaquant.joint_head_walk_quanta import head_walk_read_set, is_head_walk_read
     census, overlay = str(tmp_path / "census.json"), str(tmp_path / "overlay.json")
     read_set = head_walk_read_set({"census": {"path": census, "sha256": "a" * 64},
                                    "candidate_overlay": {"path": overlay, "sha256": "b" * 64}})

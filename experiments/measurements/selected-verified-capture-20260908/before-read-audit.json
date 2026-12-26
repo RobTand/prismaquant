@@ -268,19 +268,19 @@
   "snapshots": [
     {
       "bytes": 997729,
-      "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/selected-verified-capture-01/before-python_sampler.jsonl",
+      "path": "glm-canonical-census-20260908/selected-verified-capture-01/before-python_sampler.jsonl",
       "sha256": "b7ec484b00d8ab92bf2ed5a5a4c2855fdf24017797a111cd12ebb6d4d3eee73d"
     },
     {
       "bytes": 4169030,
-      "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/selected-verified-capture-01/before-netdata.jsonl",
+      "path": "glm-canonical-census-20260908/selected-verified-capture-01/before-netdata.jsonl",
       "sha256": "3ba5db1ca3c10903572927851d25a0f16f9c55d052b80fc27cad66d42f32852f"
     }
   ],
   "source_action": "ab1c32b1a4c8fabc1bc27161cd5e8690b106503cd868e3640e1339a487d11e38",
   "top_frame_counts": [
     {
-      "file": "/workspace/prismaquant/tessera_calibration_cache.py",
+      "file": "calibration_cache.py",
       "function": "sha256",
       "line": 40,
       "samples": 499
@@ -292,13 +292,13 @@
       "samples": 38
     },
     {
-      "file": "/workspace/prismaquant/tessera_calibration_cache.py",
+      "file": "calibration_cache.py",
       "function": "_validate_tensors",
       "line": 416,
       "samples": 28
     },
     {
-      "file": "/workspace/prismaquant/tessera_calibration_cache.py",
+      "file": "calibration_cache.py",
       "function": "sha256",
       "line": 49,
       "samples": 25
@@ -310,7 +310,7 @@
       "samples": 6
     },
     {
-      "file": "/workspace/prismaquant/tessera_calibration_cache.py",
+      "file": "calibration_cache.py",
       "function": "prefetch_capture",
       "line": 924,
       "samples": 3
@@ -334,7 +334,7 @@
       "samples": 1
     },
     {
-      "file": "/workspace/prismaquant/tessera_calibration_cache.py",
+      "file": "calibration_cache.py",
       "function": "sha256",
       "line": 30,
       "samples": 1

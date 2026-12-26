@@ -88,11 +88,11 @@ def test_shared_read_guard_refuses_symlink_to_pilot_target(tmp_path, reader):
 
 
 def test_shared_read_guard_allows_installed_distribution_metadata(tmp_path, monkeypatch):
-    path = tmp_path / 'tessera_quant-0.1.0.dist-info' / 'entry_points.txt'
+    path = tmp_path / 'pqx_quant-0.1.0.dist-info' / 'entry_points.txt'
     path.parent.mkdir()
     path.write_bytes(b'[torch.backends]')
     abspath = os.path.abspath
-    shared_path = '/mnt/shared/overlay/tessera_quant-0.1.0.dist-info/entry_points.txt'
+    shared_path = '/mnt/shared/overlay/pqx_quant-0.1.0.dist-info/entry_points.txt'
     monkeypatch.setattr(os.path, 'abspath',
                         lambda value: shared_path if os.fsdecode(value) == str(path)
                         else abspath(value))

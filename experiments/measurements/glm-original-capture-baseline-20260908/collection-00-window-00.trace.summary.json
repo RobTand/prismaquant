@@ -1,5 +1,5 @@
 {
-  "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/full-capture-profile-03/collection-00-window-00.trace.json",
+  "path": "glm-canonical-census-20260908/full-capture-profile-03/collection-00-window-00.trace.json",
   "sha256": "67a586add299eea0ce8252334df1c433bb797e382513debe2058b07d8aa7b647",
   "bytes": 8637803,
   "event_count": 20263,

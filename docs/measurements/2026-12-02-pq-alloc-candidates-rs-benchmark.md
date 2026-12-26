@@ -11,7 +11,7 @@ SHA-256 `3777e420da26967549fa042f57d5ef209f50206c6e8ecd3fb8cf29ee075cc38f`.
 The crate replaces one loop: the unbounded fused-group fold
 `allocator_candidates._legacy_fused_frontier` (member cross product, stable
 sort, strict-improvement Pareto scan or full sort, `_GROUP_FOLD_MAX_PAIRS`
-guard). That fold runs only for a fused group whose members carry Tessera
+guard). That fold runs only for a fused group whose members carry producer
 rate-axis rungs. A stock menu never reaches it. The bounded-quality path
 (`compose_tuples`) and the per-format aggregation loops stay in Python.
 
@@ -43,7 +43,7 @@ out-of-domain inputs; the RED row above reproduces those.
 
 ## Benchmark
 
-Workloads come from `bench.py`. They are synthetic Tessera rate axes at
+Workloads come from `bench.py`. They are synthetic producer rate axes at
 1/256 bpp with 0.2 % cost noise. Each engine runs in its own process.
 "Fold" columns time the `_legacy_fused_frontier` call (`perf_counter`; CPU is
 `getrusage` self plus children). "Process" is `/usr/bin/time` for the whole

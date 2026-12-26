@@ -127,7 +127,7 @@ class AssignmentSpace:
         missing: list[str] = []
         for unit, choice in assignment.items():
             entry = self.stats_for(unit)
-            # A fused or packed Tessera choice can name several scale owners.
+            # A fused or packed choice can name several scale owners.
             members = (self.unit_members(unit, choice)
                        if entry and (entry.get("_packed_group_members") or entry.get("_fused_siblings"))
                        and fr.format_family_of(choice) else {unit: choice})

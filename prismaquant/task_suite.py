@@ -239,7 +239,7 @@ def _measure_serving_tasks(config, output):
         "artifacts": [artifact(raw_path), dict(witness_summary["publication"])],
         "limitations": [
             OFFLINE_WITNESS_LIMITATION,
-            "Task measurement through the serving API does not by itself establish GPU, native Tessera, or multi-host qualification.",
+            "Task measurement through the serving API does not by itself establish GPU, native PQX, or multi-host qualification.",
         ],
     }
 

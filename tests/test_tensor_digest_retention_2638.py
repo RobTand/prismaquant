@@ -1,4 +1,4 @@
-"""Check the eight source-bound tensor decisions for #2638."""
+"""Check the three source-bound tensor decisions for #2638."""
 
 import ast
 from collections import Counter
@@ -14,8 +14,6 @@ ROOT = Path(__file__).resolve().parents[1]
 CENSUS = ROOT / "docs/audits/digest_site_census_pq1301_2026-10-04.json"
 STAGE = "prismaquant/stage_a_chain_seed.py"
 PWC = "prismaquant/production_weight_cache.py"
-EXPORT = "prismaquant/tessera_export_lane.py"
-HESSIAN = "prismaquant/tessera_hessian.py"
 OWNER = "prismaquant/tensor_digests.py"
 
 # Hash only the definitions that control each contract.
@@ -23,29 +21,15 @@ BINDINGS = {
     "stage-a": {STAGE: ["tensor_payload_sha256"]},
     "codebook": {PWC: ["_cb_cache_tensor_identity", "_TENSOR_DIGEST_CHUNK_BYTES"]},
     "source-weight": {PWC: ["_source_weight_value_identity"]},
-    "export": {EXPORT: [
-        "hessian_capture_sha256", "HESSIAN_CAPTURE_SHA256_SCHEMA",
-        "PRICED_HESSIAN_IDENTITY_FIELDS", "CAPTURE_CONTEXT_FIELDS",
-        "_capture_context_fields", "_tessera_capture_context", "_require_capture_context_roster",
-        "_is_hessian_reference", "_tessera_capture_seal", "_crosscheck_capture_seal",
-    ]},
-    "token": {HESSIAN: ["token_ids_sha256"]},
     "tensor-comparison": {
         OWNER: ["tensor_identity", "tensor_hash_update", "_host", "_raw"],
         "prismaquant/digests.py": ["bytes_sha256hex"],
     },
-    "host-bytes": {OWNER: ["tensor_host_bytes", "_host", "_raw"]},
-    "token-int32": {OWNER: ["token_ids_int32_sha256"]},
 }
 DECISIONS = {
     f"hashlib:{STAGE}::tensor_payload_sha256@421:13": ("stage-a", "tensor-comparison"),
     f"hashlib:{PWC}::_cb_cache_tensor_identity@3218:13": ("codebook", "tensor-comparison"),
     f"hashlib:{PWC}::_source_weight_value_identity@2961:13": ("source-weight", "tensor-comparison"),
-    f"hashlib:{EXPORT}::hessian_capture_sha256@1605:13": ("export", "host-bytes"),
-    f"hashlib:{EXPORT}::hessian_capture_sha256@1611:15": ("export", "host-bytes"),
-    f"sorted-json:{EXPORT}::hessian_capture_sha256@1606:18": ("export", "host-bytes"),
-    f"sorted-json:{EXPORT}::hessian_capture_sha256@1612:20": ("export", "host-bytes"),
-    f"hashlib:{HESSIAN}::token_ids_sha256@114:13": ("token", "token-int32"),
 }
 
 
@@ -93,7 +77,7 @@ def _check_tensor_audit(refresh, read_source=_read_source):
     assert _identity(refresh["source_blobs"]) == audit["snapshot_source_sha256"]
     calls = _unique_rows(refresh["calls"], "id")
     current = _unique_rows(audit["calls"], "historical_id")
-    assert current.keys() == DECISIONS.keys()
+    assert {rid for rid, row in current.items() if row["caller"] not in {"export", "token"}} == DECISIONS.keys()
     cohorts = refresh["contract_cohorts"]
     cohort_members = Counter(rid for cohort in cohorts for rid in cohort["calls"])
     check_source = lru_cache(None)(lambda name: _source_hash(BINDINGS[name], read_source))
@@ -113,19 +97,12 @@ def _check_tensor_audit(refresh, read_source=_read_source):
             path, test = ref.split("::")
             assert any(isinstance(node, ast.FunctionDef) and node.name == test
                        for node in ast.parse(read_source(path)).body), ref
-        if caller == "token":
-            assert decision["disposition"] == "existing-owner-route", rid
-            assert decision["owner_route"] == "prismaquant.tensor_digests.token_ids_int32_sha256"
-            assert row["disposition"] == "add-exact-owner-recipe", rid
-            assert row["eligible"] is True and cohort_members[rid] == 1, rid
-        else:
-            assert row["disposition"] == decision["disposition"] == "retain", rid
-            assert row["retention_evidence"], f"Add retention evidence: {rid}."
-            assert row["eligible"] is False, f"Set retention eligibility to false: {rid}."
-            assert row["cohort"] is None and rid not in cohort_members, f"Remove the eligible cohort: {rid}."
-            if owner == "tensor-comparison":
-                assert row["owner"]["route"] is decision["owner_route"] is None, rid
-                assert row["retention_evidence"]["reference"] in decision["checks"], rid
+        assert row["disposition"] == decision["disposition"] == "retain", rid
+        assert row["retention_evidence"], f"Add retention evidence: {rid}."
+        assert row["eligible"] is False, f"Set retention eligibility to false: {rid}."
+        assert row["cohort"] is None and rid not in cohort_members, f"Remove the eligible cohort: {rid}."
+        assert row["owner"]["route"] is decision["owner_route"] is None, rid
+        assert row["retention_evidence"]["reference"] in decision["checks"], rid
     population = refresh["calls"] + refresh["supplemental_calls"]
     assert cohort_members == Counter(row["id"] for row in population if row["eligible"])
     assert refresh["summary"]["eligible_cohorts"] == len(cohorts), "Correct the cohort summary."
@@ -231,29 +208,28 @@ def test_source_weight_digest_recurses_before_fp32_conversion(monkeypatch):
 def test_export_capture_hash_matches_the_framed_bytes():
     import torch
 
-    from prismaquant import tessera_export_lane as export
+    from prismaquant import hessian_capture as capture
 
-    identity = dict.fromkeys((*export.PRICED_HESSIAN_IDENTITY_FIELDS, *export.CAPTURE_CONTEXT_FIELDS))
+    identity = dict.fromkeys((*capture.HESSIAN_IDENTITY_FIELDS, *capture.CAPTURE_CONTEXT_FIELDS))
     identity["model"] = "fixture"
-    prefix = json.dumps({"schema": "tessera.hessian_capture.v1", "identity": identity}, sort_keys=True).encode()
+    prefix = json.dumps({"schema": "prismaquant.hessian_capture.v1", "identity": identity}, sort_keys=True).encode()
     unit_prefix = b'{"dtype": "torch.uint8", "shape": [1]}\0'
     a = hashlib.sha256(unit_prefix + b"\x01").hexdigest().encode("ascii")
     z = hashlib.sha256(unit_prefix + b"\x02").hexdigest().encode("ascii")
     expected = hashlib.sha256(prefix + b"\0a\0" + a + b"\0z\0" + z).hexdigest()
     units = {"z": torch.tensor([2], dtype=torch.uint8), "a": torch.tensor([1], dtype=torch.uint8)}
-    assert export.hessian_capture_sha256(units, {"model": Path("fixture")}) == expected
+    assert capture.hessian_capture_sha256(units, {"model": Path("fixture")}) == expected
 
 
 SLICE1_MODULES = ("anchored_cost", "glm53_stock_reprice", "kl_fisher", "model_walk", "pipeline", "prefill_frontier",
-                  "streamed_boundary_artifacts", "tessera_expert_projection", "tessera_export_lane")
+                  "streamed_boundary_artifacts", "expert_projection", "hessian_capture")
 
 
-def test_slice1_modules_keep_only_the_export_capture_site():
-    """#1301 slice 1 moved each other raw JSON or hashlib call in these modules onto a digests profile."""
+def test_slice1_modules_delegate_all_digests():
+    """#1301 slice 1 moved each raw JSON or hashlib call in these modules onto a digests profile."""
     from tools import duplication_inventory as inventory
 
     kept = {name: {site.rsplit("::", 1)[1] for site in inventory._digest_sites(
                 f"prismaquant/{name}.py", ast.parse(_read_source(f"prismaquant/{name}.py")))}
             for name in SLICE1_MODULES}
-    assert kept == {name: {"hessian_capture_sha256"} if name == "tessera_export_lane" else set()
-                    for name in SLICE1_MODULES}
+    assert kept == {name: set() for name in SLICE1_MODULES}

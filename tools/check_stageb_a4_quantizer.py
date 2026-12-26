@@ -11,7 +11,7 @@ from prismaquant.nvfp4_activation_contract import ServedQuantizerUnboundError
 from prismaquant.perturbed_x_cache import _activation_qdq
 
 
-fmt = "TESSERA_E2M1_K2_R896"
+fmt = "PQ_FP4_R896"
 spec = format_registry.get_format(fmt)
 name = "qualification.a4"
 x = torch.linspace(-10, 10, 4096, device="cuda", dtype=torch.bfloat16).reshape(4, 1024)

@@ -24,7 +24,7 @@ from .kernels import joint_projection_reduce as kernel
 from .digests import file_sha256hex
 
 #: The executing image identity, stamped into the container by
-#: ``tools/tessera_campaign_container.py`` from ``docker image inspect`` of the
+#: ``prismaquant/pact_campaign_container.py`` from ``docker image inspect`` of the
 #: image it launched. It is the only in-container source of that identity that
 #: is measured rather than asserted: the launcher refuses a spec that sets this
 #: variable itself, and a process cannot otherwise read the image it runs in.

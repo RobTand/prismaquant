@@ -83,7 +83,8 @@ def _mark_fully_loaded_modules(model) -> None:
             module._is_hf_initialized = True
 
 
-def _polyfill_transformers() -> None:
+def _polyfill_transformers() -> bool:
+    patched = False
     try:
         # OutputRecorder: transformers.utils.generic → transformers.modeling_utils
         import transformers.utils.generic as _gen
@@ -99,35 +100,36 @@ def _polyfill_transformers() -> None:
         # loads must still initialize missing state, including nonpersistent
         # buffers that Transformers rematerializes with empty_like.
         import transformers.modeling_utils as _mu
-        if hasattr(_mu, "PreTrainedModel") and \
-                not getattr(_mu.PreTrainedModel, "_prismaquant_init_noop", False):
-            model_class = _mu.PreTrainedModel
-            real_initialize = model_class._initialize_weights
-            real_missing = model_class._initialize_missing_keys
+        if hasattr(_mu, "PreTrainedModel"):
+            if not getattr(_mu.PreTrainedModel, "_prismaquant_init_noop", False):
+                model_class = _mu.PreTrainedModel
+                real_initialize = model_class._initialize_weights
+                real_missing = model_class._initialize_missing_keys
 
-            def _initialize_for_checkpoint(self, *args, **kwargs):
-                if _checkpoint_initializing.get() or _genuine_initializing.get():
-                    return real_initialize(self, *args, **kwargs)
-                return None
+                def _initialize_for_checkpoint(self, *args, **kwargs):
+                    if _checkpoint_initializing.get() or _genuine_initializing.get():
+                        return real_initialize(self, *args, **kwargs)
+                    return None
 
-            def _initialize_missing_checkpoint_state(self, *args, **kwargs):
-                import transformers
-                # An unsuccessful repeated finalization must not retain an
-                # earlier completion descriptor.
-                clear_pretrained_initialization_contract(self)
-                _mark_fully_loaded_modules(self)
-                token = _checkpoint_initializing.set(True)
-                try:
-                    result = real_missing(self, *args, **kwargs)
-                finally:
-                    _checkpoint_initializing.reset(token)
-                record_pretrained_initialization(
-                    self, transformers_version=transformers.__version__)
-                return result
+                def _initialize_missing_checkpoint_state(self, *args, **kwargs):
+                    import transformers
+                    # An unsuccessful repeated finalization must not retain an
+                    # earlier completion descriptor.
+                    clear_pretrained_initialization_contract(self)
+                    _mark_fully_loaded_modules(self)
+                    token = _checkpoint_initializing.set(True)
+                    try:
+                        result = real_missing(self, *args, **kwargs)
+                    finally:
+                        _checkpoint_initializing.reset(token)
+                    record_pretrained_initialization(
+                        self, transformers_version=transformers.__version__)
+                    return result
 
-            model_class._initialize_weights = _initialize_for_checkpoint
-            model_class._initialize_missing_keys = _initialize_missing_checkpoint_state
-            model_class._prismaquant_init_noop = True
+                model_class._initialize_weights = _initialize_for_checkpoint
+                model_class._initialize_missing_keys = _initialize_missing_checkpoint_state
+                model_class._prismaquant_init_noop = True
+            patched = True
     except Exception:
         pass
     try:
@@ -194,6 +196,7 @@ def _polyfill_transformers() -> None:
         register_deepseek_v41()
     except Exception:
         pass
+    return patched
 
 
 @_contextlib.contextmanager
@@ -236,9 +239,10 @@ def initialize_model_runtime() -> None:
         if _runtime_initialized:
             return
         _ensure_triton_cache_writable()
-        _polyfill_transformers()
+        patched = _polyfill_transformers()
         pin_fla_configs()
-        _runtime_initialized = True
+        if patched:
+            _runtime_initialized = True
 
 
 def load_bound_causal_lm(config, config_root, **kwargs):

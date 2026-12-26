@@ -137,7 +137,7 @@ def campaign(tmp_path_factory):
     }
     units = [f"model.layers.{layer}.mlp.gate_proj" for layer in (0, 1)]
     prepared = {"formats_by_qname": {
-        name: ["TESSERA_BF16_K1_R1792", "TESSERA_E4M3_K1_R896"] for name in units}}
+        name: ["PQ_BF16_R1792", "PQ_FP8_R896"] for name in units}}
     plan = {"output_root": str(tmp / "campaign"),
             "model": str(tmp / "pool" / "model"),
             "distributed_campaign": {}}
@@ -298,13 +298,13 @@ def test_nonzero_offset_range_serves_its_tensor_from_stage(staged, campaign, mon
 
 
 def test_wire_blob_is_served_from_native_stage(staged, campaign, monkeypatch):
-    from prismaquant.tessera_joint_aura import _read_verified_wire_blob
+    from prismaquant.staged_whole_file import read_staged_whole_file
     resolver = _bind_slice(monkeypatch, staged, campaign, 'layer-000')
     wire = campaign['wire']
-    cell = {'record': {'blob_bytes': wire['bytes'], 'blob_sha256': wire['sha256']}, 'wire': wire['path']}
-    blob, digest = _read_verified_wire_blob(cell)
+    blob = read_staged_whole_file(Path(wire["path"]), wire["sha256"], label="wire")
+    assert len(blob) == wire["bytes"]
     assert blob == hashlib.sha256(b'chain-wire').digest() * 64
-    assert digest == wire['sha256']
+    assert hashlib.sha256(blob).hexdigest() == wire["sha256"]
     assert resolver.report()['bytes_from_pool'] == 0 and resolver._windows == 0
 
 

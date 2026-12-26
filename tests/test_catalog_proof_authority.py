@@ -5,10 +5,9 @@ import pickle
 from pathlib import Path
 
 import pytest
-from tests.test_joint_catalog_extension import _pair, _write
+from tests.test_joint_catalog_extension import ADDED_FORMAT, _pair, _write, catalog_contract
 from tests.test_joint_quanta_join import campaign, probe
-from prismaquant.joint_catalog_extension import (
-    R13_ADDED_FORMAT as ADDED_FORMAT, verify_catalog_pair, validated_encoder_adoption)
+from prismaquant.joint_catalog_extension import verify_catalog_pair, validated_encoder_adoption
 
 
 def _adoption(inputs):
@@ -81,7 +80,7 @@ def test_missing_encoder_proof_refuses_in_current_certified_mode(
     tmp_path, monkeypatch, campaign, probe, dev_warm,
 ):
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
-    added = {"TESSERA_E4M3_K1_R1152": sorted(campaign["roster"])}
+    added = {"PQ_FP8_R1152": sorted(campaign["roster"])}
     inputs, _, _ = _pair(tmp_path, campaign, probe, added=added, proof=False)
     if dev_warm:
         assert verify_catalog_pair(inputs)["added_cells"] == len(campaign["roster"])

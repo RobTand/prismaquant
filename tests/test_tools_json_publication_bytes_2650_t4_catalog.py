@@ -8,6 +8,7 @@ The builder reads a common input tree. Each test owns its output file.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import pickle
 import re
@@ -19,14 +20,17 @@ import pytest
 from prismaquant import format_registry as fr
 from prismaquant.cost_stage_checkpoint import canonical_json_sha256, unit_path, write_unit
 from prismaquant.digests import JsonProfile, bytes_sha256hex as sha
-from prismaquant.joint_aura import activation_identity
 from prismaquant.joint_catalog_extension import added_format_recipes
-from prismaquant.tessera_joint_aura import STAGE
+from prismaquant.joint_stage_b_head import RENDER_JOURNAL_STAGE as STAGE
 from tools import assemble_t4_overlay as assemble
 from tools import build_t4_overlay_catalog as builder
 
+FMT = "PQ_FP4_R896"
+CONTRACT = {"formats": [dict(family="PQ_FP4", kind="pqx_wire", grid="E2M1x2",
+                             reader_rate_range_q256=[896, 896], reader_rate_step_q256=1,
+                             attested_wire=[dict(q256=896, span=2)])]}
 QNAME = "model.language_model.layers.3.mlp.experts.7.down_proj"
-OLDFMT = "TESSERA_E4M3_K1_R1024"
+OLDFMT = "PQ_FP8_R1024"
 SEAL = "5" * 64
 IDENTITY = {"unit": QNAME, "source": {"sha256": "1" * 64}, "projection": "down",
             "calibration": {"sha256": "2" * 64}, "encoder_fixture_id": "f" * 64,
@@ -76,21 +80,21 @@ def catalog_inputs(tmp_path_factory):
                state={"wire_records": {OLDFMT: {"blob_sha256": verified["wire_sha256"], "identity": old_identity}}})
     base = root / "base"
     workspace = base / builder.LEGACY_WORKSPACE_COST.relative_to(builder.BASE).parent
-    fmt = builder.FMT
+    fmt = FMT
     wire = workspace / "wires" / f"{fmt}.tsr"
     _write(wire, b"w" * 100)
     _write(root / "e2m1-row" / "cache" / f"{QNAME.replace('.', '_')}__{fmt}.pt", b"r" * 200)
     record = {"file": wire.name, "blob_bytes": 100,
-              "identity": {**IDENTITY, "encoder_source_sha256": "8" * 64, "recipe": added_format_recipes()(fmt)}}
-    scale = activation_identity(fr.get_format(fmt), maxima, QNAME)["input_global_scale"]
+              "identity": {**IDENTITY, "encoder_source_sha256": "8" * 64, "recipe": added_format_recipes(CONTRACT)(fmt)}}
+    scale = 6.0 / maxima[QNAME]
     anchor = {"qname": QNAME, "family": fmt.rsplit("_R", 1)[0], "format_name": fmt,
               "body_rate_q256": int(fmt.rsplit("_R", 1)[1]), "dloss": 1e-5, "activation_contract": "fixture",
               "activation_quantized": True, "input_global_scale": scale, "wire_bytes": 100}
-    scalar = {"output_mse": anchor["dloss"], "tessera_family": anchor["family"],
-              "tessera_body_rate_q256": anchor["body_rate_q256"], "activation_contract": "fixture",
+    scalar = {"output_mse": anchor["dloss"], "rate_family": anchor["family"],
+              "body_rate_q256": anchor["body_rate_q256"], "activation_contract": "fixture",
               "activation_quantized": True, "input_global_scale": scale, "wire_bytes": 100,
-              "output_mse_measured": True, "cost_source": "tessera_campaign_measured",
-              "tessera_provenance": "measured", "currency": builder.MEASURED_CURRENCY}
+              "output_mse_measured": True, "cost_source": "campaign_measured",
+              "cost_provenance": "measured", "currency": builder.MEASURED_CURRENCY}
     parts = workspace / "cost.anchors.json.parts"
     write_unit(parts, stage=STAGE, qname=QNAME, identity_sha256=SEAL,
                state={"anchors": [anchor], "wire_records": {fmt: record}})
@@ -98,7 +102,7 @@ def catalog_inputs(tmp_path_factory):
         "identity_sha256": SEAL, "stage": STAGE,
         "units": [{"qname": QNAME, "file": str(unit_path(parts, QNAME).relative_to(parts))}]}).encode())
     cost = {"costs": {QNAME: {fmt: scalar}}, "provenance": {"wire_dir": str(workspace / "wires")},
-            "tessera_expert_wires": {QNAME: {fmt: record}}}
+            "expert_wires": {QNAME: {fmt: record}}}
     _write(workspace / "cost.pkl", pickle.dumps(cost))
     _write(workspace.parent / "plan.json",
            json.dumps({"rows": [{"dir": str(root / "e2m1-row"), "members": [QNAME]}]}).encode())
@@ -121,6 +125,12 @@ def _build(tmp_path, monkeypatch, catalog_inputs, *, occupied=False):
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_bytes(b"kept\n")
 
+    spec = fr.get_format("NVFP4")
+    contract = replace(spec.static_activation_contract, measured_as_served=True)
+    monkeypatch.setenv("PRISMAQUANT_NVFP4_INPUT_GSCALE_FP8_RANGE", "0")
+    monkeypatch.setitem(fr.REGISTRY, FMT, replace(spec, name=FMT, static_activation_contract=contract))
+    monkeypatch.setattr(builder, "FMT", FMT)
+    monkeypatch.setattr(builder, "added_format_recipes", lambda: added_format_recipes(CONTRACT))
     monkeypatch.setattr(builder, "PROOF", proof)
     monkeypatch.setattr(builder, "PROOF_SHA256", proof_sha)
     monkeypatch.setattr(builder, "catalog_view", view)

@@ -8,7 +8,7 @@
       ".pbrun-closure.96d7dfd015f63371.json",
       "docs/ARCHITECTURE.md"
     ],
-    "stdout_tail": ".......................................                                  [100%]\n=============================== warnings summary ===============================\ntests/test_tessera_campaign_fanout.py: 14 warnings\n  /home/rob/venvs/pq-cpu312/lib/python3.12/site-packages/torch/jit/_script.py:362: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.\n    warnings.warn(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n39 passed, 14 warnings in 10.49s\n"
+    "retained_stdout_tail_excerpt": ".......................................                                  [100%]\n=============================== warnings summary ===============================\n  /home/rob/venvs/pq-cpu312/lib/python3.12/site-packages/torch/jit/_script.py:362: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.\n    warnings.warn(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n39 passed, 14 warnings in 10.49s"
   },
   {
     "action": "f205a915b6ba48aa5ecb6213451ee689fc0b59f814ea5aafa22e39942d52e483",
@@ -19,7 +19,7 @@
       ".pbrun-closure.7147c66d9788ec8d.json",
       "docs/ARCHITECTURE.md"
     ],
-    "stdout_tail": ".......                                                                  [100%]\n=============================== warnings summary ===============================\ntests/test_tessera_campaign_container.py: 14 warnings\n  /home/rob/venvs/pq-cpu312/lib/python3.12/site-packages/torch/jit/_script.py:362: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.\n    warnings.warn(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n7 passed, 14 warnings in 4.75s\n"
+    "retained_stdout_tail_excerpt": ".......                                                                  [100%]\n=============================== warnings summary ===============================\n  /home/rob/venvs/pq-cpu312/lib/python3.12/site-packages/torch/jit/_script.py:362: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.\n    warnings.warn(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n7 passed, 14 warnings in 4.75s"
   },
   {
     "action": "ed6d9013c79e827286ee36809faa9933b2ec289f583bc490648a9a058a5c058a",
@@ -52,6 +52,6 @@
       ".pbrun-closure.f1b5235cfc45c2ec.json",
       "docs/ARCHITECTURE.md"
     ],
-    "stdout_tail": ".....s                                                                   [100%]\n=============================== warnings summary ===============================\ntests/test_tessera_stack_driver_integration.py: 14 warnings\n  /home/rob/venvs/pq-cpu312/lib/python3.12/site-packages/torch/jit/_script.py:362: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.\n    warnings.warn(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n5 passed, 1 skipped, 14 warnings in 5.92s\n"
+    "retained_stdout_tail_excerpt": ".....s                                                                   [100%]\n=============================== warnings summary ===============================\n  /home/rob/venvs/pq-cpu312/lib/python3.12/site-packages/torch/jit/_script.py:362: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.\n    warnings.warn(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n5 passed, 1 skipped, 14 warnings in 5.92s"
   }
 ]

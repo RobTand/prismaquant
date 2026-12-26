@@ -14,9 +14,19 @@ from unittest.mock import Mock
 
 import pytest
 
-from prismaquant import cost_stage_checkpoint, io_spans, tessera_joint_aura
+from prismaquant import cost_stage_checkpoint, io_spans, joint_stage_b_head as bridge, stage_inputs
 from tests import campaign_sample_fixtures
 from tools import profile_stage_b_head as head
+
+
+@pytest.fixture(autouse=True)
+def fixture_encoder(monkeypatch):
+    from tests.campaign_sample_fixtures import installed_encoder_source_sha256
+
+    def verify(digest):
+        assert digest == installed_encoder_source_sha256()
+
+    monkeypatch.setattr(bridge, "_check_stage_encoder", verify)
 
 
 @pytest.fixture
@@ -30,7 +40,7 @@ def sample_args(tmp_path):
     missing = {"path": str(tmp_path / "absent"), "sha256": "0" * 64}
     plan = tmp_path / "joint.json"
     plan.write_text(json.dumps({
-        "schema": tessera_joint_aura.SCHEMA, "inputs": inputs,
+        "schema": "prismaquant.joint_aura.plan.v1", "inputs": inputs,
         "canonical_capture": missing, "source_identity_cache": missing,
         "source_digest_cache": missing, "profile_tool": "cprofile",
         "max_render_bytes": 64, "max_gpu_bytes": 1, "min_free_gib": 0,
@@ -85,7 +95,7 @@ def test_cli_reports_local_content_and_selected_storage(sample_args, tmp_path, m
     assert [row["sha256"] for row in report["trials"][0]] == [
         hashlib.sha256(b"inert render").hexdigest()] * 2
     assert report["head_walk_workers"] == 2
-    assert report["file_hash_workers"] == 3 and widths == [3]
+    assert report["file_hash_workers"] == 3 and widths == [2, 2, 1, 3]
     assert report["cpu_s"] >= 0 and report["peak_rss_kib"] == 8
     assert report["proc_io"] == {"rchar": 24}
     assert report["storage_mount"] == str(tmp_path)
@@ -139,7 +149,7 @@ def test_cli_reports_stop_while_plan_read_blocks(sample_args, reason):
 def test_cli_reads_no_payload_given_as_the_manifest_before_the_checks(
         sample_args, tmp_path, monkeypatch, capsys, payload_kind, alias):
     directory, pattern = {"render": ("campaign/rows/row-0000/cache", "*.pt"),
-                          "wire": ("merged/cache/wire", "*.tessera")}[payload_kind]
+                          "wire": ("merged/cache/wire", "*.wire")}[payload_kind]
     payload = min((tmp_path / directory).glob(pattern))
     manifest = tmp_path / "alias.json"
     if alias == "direct":
@@ -198,13 +208,14 @@ def test_cli_reports_a_changed_short_or_missing_render_with_the_payload_read_so_
     paths = [cache / cache_weight_filename(*cell) for cell in json.loads(manifest.read_text())["cells"]]
     sample_args[sample_args.index("--file-hash-workers") + 1] = "1"
     if failure == "changed":
-        drive = cost_stage_checkpoint._drive_ordered_units
+        real_open = os.open
 
-        def change_before_read(plan, *args, **kwargs):
-            os.truncate(paths[0], paths[0].stat().st_size + 1)
-            return drive(plan, *args, **kwargs)
+        def change_before_read(path, *args, **kwargs):
+            if path == paths[0]:
+                os.truncate(path, path.stat().st_size + 1)
+            return real_open(path, *args, **kwargs)
 
-        monkeypatch.setattr(cost_stage_checkpoint, "_drive_ordered_units", change_before_read)
+        monkeypatch.setattr(os, "open", change_before_read)
         counts = (0, 0)
     elif failure == "short":
         fdopen = os.fdopen
@@ -321,9 +332,13 @@ def _block_plan(reason, argv, *, payload=False):
     io_spans.PeriodicSampler = wait_for_read
     io_spans.read_mountstats = read_mountstats
     if payload:
+        def verify(digest):
+            assert digest == campaign_sample_fixtures.installed_encoder_source_sha256()
+
+        bridge._check_stage_encoder = verify
         os.fdopen = read_payload
     else:
-        tessera_joint_aura._read_bound = read_plan
+        stage_inputs.read_bound = read_plan
     return head.main(argv)
 
 

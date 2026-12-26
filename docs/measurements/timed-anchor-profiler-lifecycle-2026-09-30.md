@@ -19,7 +19,7 @@ Baseline: `bdb859836d6dbde3f0ce9c55f995e750ebed3726`.
 
 The recorded diff has 93 insertions and 57 deletions; SHA-256 `1672c9af5cc705d75d1e3a6e03588e2a35682043cfbcecfed7652614554c6447`. The subsequent measurement document does not change these executable bytes.
 
-Final CPU environment: x86_64, Python 3.14.4, Torch 2.11.0+cpu, pytest 9.1.1, Transformers 5.16.1. Tessera pin remains `b40c93cb73745097e57a1ba4cf5b9eee166c759a`. These CPU tests and compile checks used admitted PrismaBuild, priority -10, explicit 600-second timeout/observation, aggregate two CPU and 4 GiB, native threads one and preserved affinity. The release-window sentinel was checked immediately before each client.
+Final CPU environment: x86_64, Python 3.14.4, Torch 2.11.0+cpu, pytest 9.1.1, Transformers 5.16.1. producer pin remains `b40c93cb73745097e57a1ba4cf5b9eee166c759a`. These CPU tests and compile checks used admitted PrismaBuild, priority -10, explicit 600-second timeout/observation, aggregate two CPU and 4 GiB, native threads one and preserved affinity. The release-window sentinel was checked immediately before each client.
 
 ## RED and GREEN
 
@@ -38,7 +38,7 @@ Literal GREEN skips:
 
 Parent verified terminal status/exit, full stdout/stderr descriptor hashes and lengths, JUnit counts and the successful CAS result payload. GREEN terminal SHA-256: `51f5e93d158fe74fe60eac24c98059f31b504ffed704c08cec8e8f0aa7334c81`; successful receipt `8b5f67245419318f38d7ba917ad33ae4a965b8758f516c4f333d7a09408ab2b1`; CAS result `47566e30b47c73fa3c185d33bf4573ad758b4e60b9160847003ac4acba674aaf`, 12916 bytes. RED terminal SHA-256: `c7d69e767e32e50bf9bee6babaee3ba774f272ba0ec4a6e69eee59aa7b4a34f8`. Failed actions have no success receipt.
 
-Exact commands, source snapshots, runtime inventories, JUnit, result manifests and copied canonical logs are under `/mnt/shared/tessera-measurements/pq1245-cuda-window-20260930/audit/`, `/mnt/shared/tessera-measurements/pq1245-cuda-window-20260930/cpu-red-x86/` and `/mnt/shared/tessera-measurements/pq1245-cuda-window-20260930/cpu-green-final/`. The exact CPU driver is `/mnt/shared/tessera-measurements/pq1245-cuda-window-20260930/audit/pq1245-cpu-final-driver.py`, SHA-256 `b0b2cc1fafefee13310fa953ccc5bb0770c6ee69f5269e95d4f88f463ea1489b`.
+Exact commands, source snapshots, runtime inventories, JUnit, result manifests and copied canonical logs are under `pq1245-cuda-window-20260930/audit/`, `pq1245-cuda-window-20260930/cpu-red-x86/` and `pq1245-cuda-window-20260930/cpu-green-final/`. The exact CPU driver is `pq1245-cuda-window-20260930/audit/pq1245-cpu-final-driver.py`, SHA-256 `b0b2cc1fafefee13310fa953ccc5bb0770c6ee69f5269e95d4f88f463ea1489b`.
 
 Independent fresh review found no issues and accepted only a CPU lifecycle delivery boundary. No global type-clean or native CUDA claim is made; unchanged baseline heterogeneous-result advisories remain documented in the audit.
 
@@ -58,7 +58,7 @@ The exactly-one-real-first-kernel/no-later-kernel native regression remains mand
 
 ## Disclosed unsuccessful attempts
 
-- `64427d9312f2d33d3ffe80a8544a0d380f234efad8fc83a4df6a8408223b67a1`: wrapper failed before pytest because distribution metadata was requested as `tessera` instead of `tessera-quant`. This is not behavioral RED.
+- `64427d9312f2d33d3ffe80a8544a0d380f234efad8fc83a4df6a8408223b67a1`: wrapper failed before pytest because distribution metadata was requested as the import name instead of the distribution name. This is not behavioral RED.
 - `c8dc9cf16dc4c86cdd8caa1b3b421e8bcc063e003984b8b7c40d16f1180adb40`: two CPU assertion failures on sparky, incorrectly routed instead of required x86. Disclosed and superseded by the correct-x86 RED above; no GPU work occurred.
 - `31168ee3602830520636f60d5c28e30b2d0f6cace537790269cbb8bb857a0916`: 39 passed/three skipped before final typing/test edits, not final-source acceptance.
 - The initial native worker timed out after 1800000 ms. Its partial diff was retained and the same native/model/tool contract resumed. No alternate CLI, local test/compile, Docker or admission bypass was used.

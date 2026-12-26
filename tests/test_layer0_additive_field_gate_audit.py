@@ -14,7 +14,7 @@ from tools import cost_layer0_identity_gate as gate
 
 
 QNAME = "model.layers.0.self_attn.q_proj"
-FORMAT = "TESSERA_E2M1_K2_R128"
+FORMAT = "PQ_FP4_R128"
 
 
 def _invoke(tmp_path, monkeypatch, shipped_payload, new_payload):

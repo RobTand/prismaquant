@@ -1,0 +1,43 @@
+{
+  "canonical_source": {
+    "files": {
+      "config.json": "1111111111111111111111111111111111111111111111111111111111111111",
+      "pqx_serving_manifest.json": "2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    "ignore": [],
+    "manifest_totals": {
+      "units": 1
+    },
+    "schema": "pqx.artifact_observer_source.v1"
+  },
+  "fixture_provenance": "synthetic_cpu_protocol_fixture",
+  "identity": {
+    "assignment_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "canonical_units_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "configuration_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "model_sha256": "63cab53eca9678805ddcb129dfab8b0251de34d56bbd8aebb3d4f2cd5077dea0",
+    "runtime_manifest_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "workload_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  },
+  "rank_runtime_evidence": {
+    "0": {
+      "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/resource/runtime-rank0.json",
+      "sha256": "a66da9e66eb2e4fa334b5d8d3b01c0bc6e9e8cdfd8b9e0abc17df1e075f36900"
+    },
+    "1": {
+      "path": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/resource/runtime-rank1.json",
+      "sha256": "a66da9e66eb2e4fa334b5d8d3b01c0bc6e9e8cdfd8b9e0abc17df1e075f36900"
+    }
+  },
+  "schema": "pqx.stock_engine_resource_observer_plan.v1",
+  "selected_configuration": {
+    "engine_args": {
+      "speculative_config": null,
+      "tensor_parallel_size": 2
+    },
+    "environment": {
+      "PQX_SERVE_MODE": "resident"
+    }
+  },
+  "world_size": 2
+}

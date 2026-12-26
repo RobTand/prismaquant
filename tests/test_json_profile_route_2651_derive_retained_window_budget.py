@@ -62,7 +62,7 @@ def test_cache_and_report_use_owner_profiles(tmp_path, monkeypatch, capsysbinary
         max_windows_per_layer=8,
     )
     plan.write_text(json.dumps({
-        "schema": "prismaquant.tessera_joint_aura.plan.v1", "max_gpu_bytes": 32 * mib,
+        "schema": "prismaquant.joint_aura.plan.v1", "max_gpu_bytes": 32 * mib,
         "execution": {
             "retained_operator_windows": {
                 "schema": EXECUTION_SCHEMA, "budget": budget.as_dict(),

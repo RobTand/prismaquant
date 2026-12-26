@@ -92,7 +92,6 @@ def load_source_model(config, state_dict, *, dtype, device):
 def load_staged_inputs(manifest_sha256):
     """Use the existing PB lease reader once for the diagnostic's source inputs."""
     model_path = Path("/mnt/shared/models/qwen3-small-alloc-lead/Qwen3-0.6B")
-    input_path = Path("/mnt/shared/tessera-measurements/alloc-lead-asd/inputs_qwen3.safetensors")
     activate_staged_tier_policy("ssd")
     bind_residency_manifest(manifest_sha256)
     manifest_path = Path(__file__).with_name("recipes") / "pair-inputs.json"
@@ -116,7 +115,7 @@ def load_staged_inputs(manifest_sha256):
     raw = read(model_path / "model.safetensors")
     state_dict = load_safetensors(raw)
     del raw
-    raw = read(input_path)
+    raw = read(next(path for path, digest in bindings.items() if digest == INPUT_SHA))
     tokens = load_safetensors(raw)
     del raw
     ids = tokens["fit_s42"][:4].contiguous()
@@ -139,7 +138,6 @@ def main():
     torch.set_num_interop_threads(1)
     config, generation_config, state_dict, ids = load_staged_inputs(args.data_manifest_sha256)
     model_path = Path("/mnt/shared/models/qwen3-small-alloc-lead/Qwen3-0.6B")
-    input_path = Path("/mnt/shared/tessera-measurements/alloc-lead-asd/inputs_qwen3.safetensors")
     identity = {
         "schema": "prismaquant.research.surrogate_dtype_pair.v1",
         "screen_only": True, "n_sequences": 4, "sequence_length": 512,
@@ -184,7 +182,7 @@ def main():
         if not finite or not identical:
             raise RuntimeError(f"{dtype} repeated clean forward fails null gate")
         stem = str(output / dtype)
-        job = argparse.Namespace(model=str(model_path), inputs=str(input_path), text="fit_s42",
+        job = argparse.Namespace(model=str(model_path), text="fit_s42",
             n_seqs=4, n_probes=8, seed_base=7000, dtype=dtype, n_single=0,
             layer_arms=False, dz_dtype="float32", pricing_from=None, profile=True,
             smoke_first=False, output=stem, deterministic_backward=args.deterministic_backward)

@@ -1,6 +1,6 @@
 [
   {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-allocator-turnover-01/native-01/before_allocator_retirement.trace.json",
+    "path": "glm-canonical-census-20260908/joint-allocator-turnover-01/native-01/before_allocator_retirement.trace.json",
     "sha256": "76ff2f76c7d164d87305f2b05efd9aae77be8ad4293f09f43584ccac49594c3d",
     "bytes": 2637616,
     "categories": {
@@ -78,7 +78,7 @@
     "scope": "Raw event observations; nested durations overlap. Before includes allocation/touch and old guard; after includes retirement and sampled identity. No comparable throughput delta is inferred."
   },
   {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-allocator-turnover-01/native-01/after_allocator_retirement.trace.json",
+    "path": "glm-canonical-census-20260908/joint-allocator-turnover-01/native-01/after_allocator_retirement.trace.json",
     "sha256": "504bca6020612d702a8a0bd312b9fad8a73de3863ba5fda2fe7b101035aefa86",
     "bytes": 1258470,
     "categories": {

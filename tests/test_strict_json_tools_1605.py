@@ -45,23 +45,6 @@ def _write(path: Path, text: str) -> Path:
     return path
 
 
-def test_pin_loader_accepts_and_refuses(tmp_path: Path) -> None:
-    good = _write(tmp_path / "pin.json", '{"a": 1}')
-    assert sf._read_tessera_serving_pin_payload(good) == {"a": 1}
-    with pytest.raises(ValueError, match="serving pin repeats JSON key 'a'"):
-        sf._read_tessera_serving_pin_payload(
-            _write(tmp_path / "dup.json", '{"a": 1, "a": 2}'))
-    with pytest.raises(ValueError, match="not valid JSON"):
-        sf._read_tessera_serving_pin_payload(
-            _write(tmp_path / "bad.json", '{"a":'))
-    with pytest.raises(ValueError, match="must be a JSON object"):
-        sf._read_tessera_serving_pin_payload(
-            _write(tmp_path / "list.json", '[1, 2]'))
-    # No constant= here: NaN still parses as today.
-    assert math.isnan(sf._read_tessera_serving_pin_payload(
-        _write(tmp_path / "nan.json", '{"a": NaN}'))["a"])
-
-
 def test_models_endpoint_binding_accepts_and_refuses() -> None:
     bound = sf.models_endpoint_binding_from_bytes(
         json.dumps(CARD).encode(), request_url="http://x/v1",

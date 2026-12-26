@@ -173,29 +173,10 @@ def test_passthrough_provenance_cannot_be_forged_for_another_format():
 # ---------------------------------------------------------------------------
 # 3. Route status: what each passthrough's bytes actually execute on
 # ---------------------------------------------------------------------------
-#
-# The legality cases that used to live here drove `build_candidates` and
-# `selection_serving_lane_provenance` through `target_profile="nvfp4_cb"`.
-# That profile went with the Gridbook codebook lane on 2026-09-02
-# (archive/gridbook_lane_2026-09-02/), and MXFP4_SOURCE had no other one: it
-# is the lane's orphan -- a rung with a real stock-vLLM Marlin route, no
-# serving profile that offers it, and no exporter that writes it, since the
-# CB container was its only writer. Those tests are deleted rather than
-# re-pointed at `vllm_packed_moe`, which denies the rung outright and would
-# have turned a real capability loss into a green assertion.
+
 
 def test_route_status_is_the_verdict_each_route_actually_earned():
-    """Two passthroughs, two different verdicts, both from measurements.
-
-    Updated 2026-09-02, when the Gridbook codebook lane was retired
-    (archive/gridbook_lane_2026-09-02/). The block-128 UE8M0 body route was
-    that plugin's `Fp8SourceW8A16LinearMethod` and nothing else executes those
-    bytes, so its verdict flipped to BLOCKED -- by the runtime going away, not
-    by an opinion. MXFP4_SOURCE never rode Gridbook: it serves on stock vLLM
-    Marlin MoE, so its verdict is untouched. (Its *writer* was the CB
-    container and it has none today; that is an exporter fact, not a route
-    fact, and this test deliberately does not conflate them.)
-    """
+    """Marlin MoE serves MXFP4. The block-128 UE8M0 route lost its only runtime."""
     mxfp4 = SOURCE_PASSTHROUGH_CONTRACTS["MXFP4_SOURCE"]
     body = SOURCE_PASSTHROUGH_CONTRACTS["FP8_BLOCK_UE8M0_SOURCE"]
     assert mxfp4.route_status == ROUTE_STATUS_BACKED

@@ -13,7 +13,6 @@ partition, the fixed member roster the partition does not name -- are asserted a
 one test that says so, never dressed up as checks.
 """
 import copy
-from functools import cache
 import hashlib
 import json
 from pathlib import Path
@@ -25,15 +24,13 @@ from prismaquant.measured_runtime_prices import (
     RuntimePriceError, RuntimeResources, parse_runtime_context,
 )
 from prismaquant.runtime_provenance import admit_fixed_resources
+from runtime_fixed_admission_fixtures import (
+    CALIBRATION_SHA, CAPTURE_SHA, CLOSED_CANDIDATE_SCRATCH, CLOSED_FIXED_SCRATCH, CLOSED_UNITS,
+    CONFIGURATION_SHA, GPU_IDENTITY, RUNTIME_MANIFEST_SHA, SOURCE_SHA, agreeing_report,
+    agreeing_report_bytes,
+)
 
 PREFIX = "no qualified recomputable full-engine resource partition: "
-CAPTURE_SHA = "c" * 64
-SOURCE_SHA = "c" * 64
-CALIBRATION_SHA = "d" * 64
-CONFIGURATION_SHA = "a" * 64
-RUNTIME_MANIFEST_SHA = "e" * 64
-GPU_IDENTITY = "synthetic-gpu"
-
 #: What `load_runtime_relation` returns, reduced to the three members this gate
 #: reads. No run is handed another run's digest: the full-engine manifest below
 #: is the full-engine run's own.
@@ -43,10 +40,6 @@ RELATION = {"runs": {"engine": {"sha256": RUNTIME_MANIFEST_SHA},
             "configuration_sha256": CONFIGURATION_SHA}
 
 ROW_RESIDENT_BYTES = 1600
-CLOSED_UNITS = ("unit.a", "unit.b")
-CLOSED_FIXED_SCRATCH = 5000
-CLOSED_CANDIDATE_SCRATCH = {"unit.a": 1500, "unit.b": 1300}
-REPORT = Path(__file__).with_name("fixtures") / "full_engine_resource_report.synthetic.json"
 
 
 def context_payload(**overrides):
@@ -65,72 +58,6 @@ def context_payload(**overrides):
     }
     payload.update(overrides)
     return payload
-
-
-@cache
-def agreeing_report_bytes():
-    """Fill the synthetic report envelope with the admission arithmetic fixture."""
-    report = json.loads(REPORT.read_bytes())
-    identity = report["identity"]["run"]
-    identity.update(model_sha256=SOURCE_SHA, configuration_sha256=CONFIGURATION_SHA,
-                    runtime_manifest_sha256=RUNTIME_MANIFEST_SHA, device_uuid=GPU_IDENTITY)
-    report["identity"].update(capture_sha256=CAPTURE_SHA,
-                              fixture_provenance="synthetic CPU-only arithmetic fixture")
-    report["reference"].update(canonical_census={"units": list(CLOSED_UNITS)},
-                               runtime_binding={"member_formats": {}},
-                               selected_rows=[{"unit": unit, "format": "NVFP4"}
-                                              for unit in CLOSED_UNITS])
-    report["workload"].update(calibration={"sha256": CALIBRATION_SHA},
-                              prompt_ids=[0, 1], sampling={"greedy": True})
-    allocations, membership = [], []
-    # Address, interval, bytes, scope, owner, lifetime and unit.
-    rows = [(1000, 1, None, 4096, "outside_units", "fixed", "resident", None),
-            (1100, 2, None, 2048, "outside_units", "kv", "resident", None),
-            (2000, 10, 14, 1000, "inside_unit", "fixed", "scratch", "unit.a"),
-            (3000, 12, 20, 2000, "inside_unit", "fixed", "scratch", "unit.a"),
-            (4000, 14, 18, 3000, "inside_unit", "fixed", "scratch", "unit.a"),
-            (5000, 11, 13, 700, "inside_unit", "candidate", "scratch", "unit.a"),
-            (6000, 12, 16, 800, "inside_unit", "candidate", "scratch", "unit.a"),
-            (7000, 30, 34, 1200, "inside_unit", "candidate", "scratch", "unit.b"),
-            (8000, 34, 38, 1300, "inside_unit", "candidate", "scratch", "unit.b"),
-            (9000, 12, 40, 500, "escapes_unit", "candidate", "activation", "unit.a"),
-            (9100, 31, 36, 900, "escapes_unit", "candidate", "activation", "unit.b"),
-            (9200, 15, None, 1600, "inside_unit", "candidate", "resident", "unit.b")]
-    for index, (address, begin, end, size, scope, owner, lifetime, unit) in enumerate(rows):
-        extent = dict(allocation_id=f"0:{address}:1", allocate_index=begin,
-                      free_completed_index=end, bytes=size)
-        allocations.append(dict(extent, address=address, allocator_block_bytes_observed=[size],
-                                free_requested_index=None if end is None else end - 1,
-                                generation=1, lifetime_scope=scope, observed_categories=[owner],
-                                observed_owners=[f"owner.{index}"], scope_stack=[] if unit is None else [unit],
-                                unit_invocation=None if unit is None else f"{unit}:0"))
-        membership.append(dict(extent, lifetime_class=lifetime, owner_class=owner, unit=unit))
-    observations = report["observations"]
-    observations.update(capture_sha256=CAPTURE_SHA, checkpoints=[], external_native_peak_bytes=2048,
-                        torch_allocations=allocations, torch_observed_live_peak_bytes=14044)
-    observations["cuda_argument_domains"].update(
-        handled_api_keys=["cudaMalloc"], scope="observed pinned-host lifetimes", status="observed")
-    partition = report["partition"]
-    partition.update(capture_sha256=CAPTURE_SHA, identity=dict(identity), membership=membership,
-                     unclassified_allocations=[], units=list(CLOSED_UNITS))
-    for name, domain in partition["domains"].items():
-        evidence = {"history_join": ["unattributed_external_records"],
-                    "external_closure": ["external_native_peak_bytes"]}.get(name, [])
-        domain.update(state="closed" if evidence else "open", evidence=evidence,
-                      reason=None if evidence else "no implemented check")
-    # The fixed peak is 2000 + 3000 after the free at index 14. The whole
-    # live peak is 14044 at index 15. Frees at the same index settle first.
-    for claim in (partition, report["derived"]):
-        claim["terms"].update(fixed_scratch=CLOSED_FIXED_SCRATCH,
-                              candidate_scratch=CLOSED_CANDIDATE_SCRATCH)
-        claim["scope"].update(unclassified_allocation_count=0,
-                              unavailable_terms=sorted(k for k, v in claim["terms"].items() if v is None))
-        claim["non_step_transient_peak_bytes"] = 0
-    return json.dumps(report, sort_keys=True, allow_nan=False).encode()
-
-
-def agreeing_report():
-    return json.loads(agreeing_report_bytes())
 
 
 def written(tmp_path, report, name):
@@ -424,7 +351,7 @@ def test_a_receipt_with_no_resources_keeps_the_incomplete_refusal(tmp_path):
 
 def test_a_tampered_report_that_keeps_the_receipt_s_hash_refuses(tmp_path):
     table = build_table(tmp_path, agreeing_report_bytes(), rows=(), fixed_assignment={})
-    (tmp_path / "report.json").write_bytes(b'{"schema": "tessera.full_engine_resource_report.v1"}')
+    (tmp_path / "report.json").write_bytes(b'{"schema": "pqx.full_engine_resource_report.v1"}')
     with pytest.raises(RuntimePriceError, match="artifact SHA-256"):
         admit_fixed_resources(table, RELATION)
 

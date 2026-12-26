@@ -6,7 +6,7 @@ host (mode 0700, no follow of raced symlinks), then execs the campaign
 container launcher with the unchanged remainder argv.
 
 Usage: ``python3 -m tools.run_with_scratch_dirs --dir D [--dir D...] --
-python3 -m tools.tessera_campaign_container --spec ... -- ...``.
+python3 -m prismaquant.pact_campaign_container --spec ... -- ...``.
 """
 from __future__ import annotations
 

@@ -43,8 +43,8 @@ def load_pact_baseline(path: Path, expected_sha256: str, *, table_identity: dict
     if len(names) != len(set(names)):
         raise PrefillFrontierError("PACT baseline has duplicate canonical assignment names")
     meta = layer_config_metadata(payload)
-    declared_serving = meta.get("tessera_serving_scope")
-    if "tessera_serving_scope" in meta:
+    declared_serving = meta.get("serving_scope")
+    if "serving_scope" in meta:
         _equal(declared_serving, _as_json(serving_scope), "PACT baseline declared serving scope")
     replay = meta.get("prefill_frontier_replay")
     if "prefill_frontier_replay" in meta:

@@ -60,7 +60,7 @@ td span.rounded { display: inline-block; border-radius: 4px; padding: 0 .35rem; 
           Snapshot origin/main <span class="font-mono">138069b7993</span>, committed 2026-10-12. Reviewed 2026-10-13 in two rounds by eight read-only Opus reviewers.
           Round 1 read the four hottest clusters: 87 files, 42% of package lines, 58% of the changes in 30 days.
           Round 2 read the allocator and cost core, the probes and PrismaSnap, export and the ship gates, and mapped the rest, with two clusters read in depth.
-          The lead re-checked every defect below and the headline counts in code. <span class="font-mono">tools/</span>, <span class="font-mono">experiments/</span> and the Tessera repo are out of scope.
+          This historical extract retains findings about PrismaQuant. Counts refer to the original review.
         </p>
 
         <nav class="grid md:grid-cols-4 gap-4 pt-2">
@@ -74,14 +74,7 @@ td span.rounded { display: inline-block; border-radius: 4px; padding: 0 .35rem; 
             </ul>
           </div>
           <div class="rounded-xl border border-slate-200 bg-white p-4">
-            <div class="schematic text-slate-500">Tessera contract and admission</div>
-            <ul class="mt-2 space-y-1.5 text-sm">
-              <li class="flex items-center gap-2"><span class="w-2 h-2 rounded-full bg-emerald-500"></span><a href="#a1" class="hover:underline">A1 Pinned runtime</a></li>
-              <li class="flex items-center gap-2"><span class="w-2 h-2 rounded-full bg-emerald-500"></span><a href="#a2" class="hover:underline">A2 Cell verdict</a></li>
-            </ul>
-          </div>
-          <div class="rounded-xl border border-slate-200 bg-white p-4">
-            <div class="schematic text-slate-500">Tessera campaign and tools/</div>
+            <div class="schematic text-slate-500">Campaign and tools/</div>
             <ul class="mt-2 space-y-1.5 text-sm">
               <li class="flex items-center gap-2"><span class="w-2 h-2 rounded-full bg-emerald-500"></span><a href="#t1" class="hover:underline">T1 Campaign table</a></li>
               <li class="flex items-center gap-2"><span class="w-2 h-2 rounded-full bg-emerald-500"></span><a href="#t2" class="hover:underline">T2 Row request</a></li>
@@ -252,16 +245,13 @@ td span.rounded { display: inline-block; border-radius: 4px; padding: 0 .35rem; 
             </ul>
             <div class="flex flex-wrap content-start gap-1.5"><p class="label">Evidence</p>
               <span class="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700">stages A and B import the same 7 private names</span>
-              <span class="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700">tessera_private.txt: 7 of 12 lines</span>
             </div>
           </div>
           <p class="text-sm text-slate-500">Risk: the stage-specific branches can turn the session into a parameter bag.</p>
           <p class="label">Files</p>
           <ul class="font-mono text-sm text-slate-700 space-y-0.5">
-            <li>prismaquant/tessera_joint_aura.py:2841 execute</li>
             <li>prismaquant/joint_cost_stage_a.py:2685 run_adjoint_capture</li>
             <li>prismaquant/joint_cost_quantum.py:3934 run_layer_quantum</li>
-            <li>tests/boundary_allowlists/tessera_private.txt</li>
           </ul>
         </article>
 
@@ -303,107 +293,10 @@ td span.rounded { display: inline-block; border-radius: 4px; padding: 0 .35rem; 
         </article>
       </section>
 
-      <!-- ============================== CLUSTER A ============================== -->
-      <section class="space-y-10">
-        <div class="border-b border-slate-300 pb-3">
-          <h2 class="font-serif text-3xl">Tessera runtime contract and admission</h2>
-          <p class="text-sm text-slate-600 mt-1"><span class="font-mono">tessera_runtime_contract.py</span> has 19,834 lines. Every commit to the pin module in 30 days also edited it, 26 of 26.</p>
-        </div>
-
-        <!-- A1 -->
-        <article id="a1" class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-5">
-          <div class="flex flex-wrap items-baseline gap-3">
-            <span class="font-mono text-xs text-slate-400">A1</span>
-            <h3 class="font-serif text-2xl">Own the pinned Tessera runtime in one module</h3>
-          </div>
-          <div class="flex flex-wrap gap-2">
-            <span class="rounded-full border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-800">Strong</span>
-            <span class="rounded-full border border-slate-300 px-2.5 py-0.5 text-xs text-slate-600">local-substitutable</span>
-          </div>
-          <dl class="grid md:grid-cols-[6.5rem_1fr] gap-x-4 gap-y-2">
-            <dt class="schematic text-slate-500 pt-1">Problem</dt>
-            <dd>Two pins name one Tessera build. Nothing sets the dev pin in production, so every fact that only it supplies is absent.</dd>
-            <dt class="schematic text-slate-500 pt-1">Solution</dt>
-            <dd>One module owns the pin, one verified read, one parse and one cache. Callers get facts, not paths. The reviewed answer becomes a test-checked file.</dd>
-          </dl>
-          <div class="grid md:grid-cols-2 gap-4">
-            <p class="label">Wins</p>
-            <ul class="list-disc pl-5 space-y-1 text-sm">
-              <li>Delete about 17k generated lines</li>
-              <li>A re-pin edits one file</li>
-              <li>Locality: one pin check</li>
-              <li>The TP&gt;1 menu stops vanishing</li>
-            </ul>
-            <div class="flex flex-wrap content-start gap-1.5"><p class="label">Evidence</p>
-              <span class="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700">~23 of 26 pin commits are re-pins</span>
-              <span class="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700">re-pin 45019bc: 13 literals, 174 doc lines</span>
-              <span class="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700">19 test files call private _parse</span>
-            </div>
-          </div>
-          <div class="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-900">
-            <span class="font-semibold">Latent defect.</span> With the dev pin unset, <span class="font-mono">tessera_tp_world_attested</span> refuses every Tessera rung at TP&gt;1 with "no Tessera runtime contract is pinned". All Tessera profiles use TP=1 today, so nothing fails yet.
-          </div>
-          <div class="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
-            This reopens two choices: the two-key rule of the pin module, at tessera_serving_runtime_pin.py:52-60, and the "answer, not bytes" rationale of issue #38. It is worth reopening, because the answer survives as a reviewed file. Only its home moves. The FROZEN_PINS copy in the legal domain folds in here.
-          </div>
-          <p class="label">Files</p>
-          <ul class="font-mono text-sm text-slate-700 space-y-0.5">
-            <li>prismaquant/tessera_runtime_contract.py:541-17557 TESSERA_DEV_PIN_ANSWER, :19793 load_tessera_contract</li>
-            <li>prismaquant/tessera_serving_runtime_pin.py:52-60, 967-1053</li>
-            <li>prismaquant/tessera_runtime/tessera_serving_runtime_pin.json</li>
-            <li>prismaquant/tessera_menu.py:365-515</li>
-            <li>prismaquant/tessera_legal_domain.py:625-638 FROZEN_PINS</li>
-            <li>prismaquant/serving_profiles.py:57-137 · tessera_lane.py:305-405 · tessera_shipcard.py:392-410</li>
-          </ul>
-        </article>
-
-        <!-- A2 -->
-        <article id="a2" class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-5">
-          <div class="flex flex-wrap items-baseline gap-3">
-            <span class="font-mono text-xs text-slate-400">A2</span>
-            <h3 class="font-serif text-2xl">Decide cell admission in one verdict</h3>
-          </div>
-          <div class="flex flex-wrap gap-2">
-            <span class="rounded-full border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-800">Strong</span>
-            <span class="rounded-full border border-slate-300 px-2.5 py-0.5 text-xs text-slate-600">in-process</span>
-          </div>
-          <dl class="grid md:grid-cols-[6.5rem_1fr] gap-x-4 gap-y-2">
-            <dt class="schematic text-slate-500 pt-1">Problem</dt>
-            <dd>One parser reads the cell grammar, but seven callers compose the "served natively?" verdict, and three of the compositions disagree.</dd>
-            <dt class="schematic text-slate-500 pt-1">Solution</dt>
-            <dd><span class="font-mono">lane_eligibility</span> returns one typed verdict for a rung or for the facts of a unit. The verdict holds the status, cells, flags, plugins and refusal kind.</dd>
-          </dl>
-          <div class="grid md:grid-cols-2 gap-4">
-            <p class="label">Wins</p>
-            <ul class="list-disc pl-5 space-y-1 text-sm">
-              <li>Leverage: one verdict, six callers</li>
-              <li>Menu and export cannot disagree</li>
-              <li>One test per refusal kind</li>
-            </ul>
-            <div class="flex flex-wrap content-start gap-1.5"><p class="label">Evidence</p>
-              <span class="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700">disagreements: plugin, predicate, qualification</span>
-              <span class="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700">_NATIVE_ROUTE_STATUSES defined 3 times</span>
-              <span class="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700">lane_eligibility: 125 public names, 37 test-only</span>
-            </div>
-          </div>
-          <p class="text-sm text-slate-500">Principle 9 stays. <span class="font-mono">route_status</span> remains a structured lane field, and the lane resolver becomes one more caller.</p>
-          <p class="label">Files</p>
-          <ul class="font-mono text-sm text-slate-700 space-y-0.5">
-            <li>prismaquant/lane_eligibility.py:2711-2978</li>
-            <li>prismaquant/tessera_render.py:236-420</li>
-            <li>prismaquant/tessera_runtime_contract.py:17897-17931 native_cells</li>
-            <li>prismaquant/tessera_export_lane.py:1410-1427</li>
-            <li>prismaquant/tessera_route_receipt.py:476-487</li>
-            <li>prismaquant/serving_profiles.py:669-763 · tessera_legal_domain.py:806-888</li>
-          </ul>
-        </article>
-      </section>
-
       <!-- ============================== CLUSTER T ============================== -->
       <section class="space-y-10">
         <div class="border-b border-slate-300 pb-3">
-          <h2 class="font-serif text-3xl">Tessera campaign rows and the tools seam</h2>
-          <p class="text-sm text-slate-600 mt-1"><span class="font-mono">tessera_campaign.py</span> has 9,367 lines and 152 top-level defs. <span class="font-mono">tools/</span> has 167 files and 59.9k lines, and 13 of those files hold 42% of the lines.</p>
+          <h2 class="font-serif text-3xl">Campaign rows and the tools seam</h2>
         </div>
 
         <!-- T1 -->
@@ -440,11 +333,7 @@ td span.rounded { display: inline-block; border-radius: 4px; padding: 0 .35rem; 
           </div>
           <p class="label">Files</p>
           <ul class="font-mono text-sm text-slate-700 space-y-0.5">
-            <li>tools/dispatch_tessera_campaign.py:161 PLAN_SCHEMA, :3935-4306 merge_payloads</li>
-            <li>tools/union_tessera_census_tables.py · tools/reseal_campaign_identity.py</li>
             <li>experiments/glm_data_manifests.py</li>
-            <li>prismaquant/tessera_campaign.py:2155 campaign_cost_payload</li>
-            <li>prismaquant/joint_catalog_extension.py:427, 488, 857, 891 · tessera_joint_aura.py:811 · tessera_materialization.py:115</li>
           </ul>
         </article>
 
@@ -480,9 +369,6 @@ td span.rounded { display: inline-block; border-radius: 4px; padding: 0 .35rem; 
           <p class="text-sm text-slate-500">R23 stays untouched. <span class="font-mono">run-pipeline.sh</span> does not run the campaign.</p>
           <p class="label">Files</p>
           <ul class="font-mono text-sm text-slate-700 space-y-0.5">
-            <li>prismaquant/tessera_campaign.py:6705 _main, 2,620 lines</li>
-            <li>tools/dispatch_tessera_campaign.py:733, 738, 1608-1630</li>
-            <li>tools/tessera_campaign_container.py:1265</li>
             <li>experiments/glm_arc_prewarm.py:166</li>
             <li>tests/test_routed_resume_admission_1761.py:33-50</li>
           </ul>
@@ -518,10 +404,8 @@ td span.rounded { display: inline-block; border-radius: 4px; padding: 0 .35rem; 
           </div>
           <p class="label">Files</p>
           <ul class="font-mono text-sm text-slate-700 space-y-0.5">
-            <li>prismaquant/tessera_campaign.py:3654 _collect_activations, :479-853 _measure_anchor*, :2452 _checkpoint_identity_api</li>
-            <li>prismaquant/tessera_materialization.py:248-357</li>
             <li>prismaquant/glm_mtp_capture.py:313-390</li>
-            <li>prismaquant/joint_stage_b_head.py:404 · tessera_joint_aura.py:898, 1560, 1611</li>
+            <li>prismaquant/joint_stage_b_head.py:404</li>
           </ul>
         </article>
 
@@ -556,8 +440,6 @@ td span.rounded { display: inline-block; border-radius: 4px; padding: 0 .35rem; 
           <p class="text-sm text-slate-500">The CLI is already a gated seam. The gain is locality, not safety.</p>
           <p class="label">Files</p>
           <ul class="font-mono text-sm text-slate-700 space-y-0.5">
-            <li>tools/dispatch_tessera_campaign.py:119, 1792, 2828, 2863</li>
-            <li>tools/tessera_fleet/common.py:30, 95, 112</li>
             <li>tools/dispatch_joint_quanta.py:91-92 · submit_quantum_cache_row.py:103 · g3job/g3_submit.py:26</li>
             <li>tools/dispatch_capture_chain.py · tools/dispatch_stage_a_split.py · prismaquant/pbwait_table.py</li>
           </ul>
@@ -609,7 +491,7 @@ td span.rounded { display: inline-block; border-radius: 4px; padding: 0 .35rem; 
             <li>prismaquant/io_engine.py:321-661</li>
             <li>prismaquant/staged_whole_file.py:111-215</li>
             <li>prismaquant/perturbed_x_cache.py:690-830, 2009-2081, 2248-2337</li>
-            <li>prismaquant/joint_adjoint_checkpoints.py:1615-1707 · tessera_joint_aura.py:165-267</li>
+            <li>prismaquant/joint_adjoint_checkpoints.py:1615-1707</li>
             <li>prismaquant/residency_shard_reader.py:858-1281 · residency_map.py:1069-1306</li>
             <li>prismaquant/staged_lease.py:1234-1300</li>
           </ul>
@@ -724,8 +606,7 @@ td span.rounded { display: inline-block; border-radius: 4px; padding: 0 .35rem; 
           <p class="label">Files</p>
           <ul class="font-mono text-sm text-slate-700 space-y-0.5">
             <li>prismaquant/production_weight_cache.py:109-135, 183-233, 2148-2214, 4154-5757</li>
-            <li>prismaquant/tessera_joint_aura.py:702-722, 1379</li>
-            <li>prismaquant/tessera_campaign.py:738-795 · streaming_production_cache.py:301-330</li>
+            <li>streaming_production_cache.py:301-330</li>
           </ul>
         </article>
       </section>
@@ -836,7 +717,6 @@ td span.rounded { display: inline-block; border-radius: 4px; padding: 0 .35rem; 
             <ul class="list-disc pl-5 space-y-1 text-sm">
               <li>Mutual exclusion by structure</li>
               <li>One device-bytes formula</li>
-              <li>Tessera scope through the lane seam</li>
             </ul>
             <div class="flex flex-wrap content-start gap-1.5"><p class="label">Evidence</p>
               <span class="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700">dispatch 1,720 · measured 4,413 · shape 2,330 lines</span>
@@ -879,7 +759,7 @@ td span.rounded { display: inline-block; border-radius: 4px; padding: 0 .35rem; 
           <ul class="font-mono text-sm text-slate-700 space-y-0.5">
             <li>prismaquant/measure_quant_cost.py:1012-1341</li>
             <li>prismaquant/native_moe_panel.py:1118, 1315 · routed_experts.py:426-427</li>
-            <li>prismaquant/production_weight_cache.py:2940, 7328 · tessera_campaign.py:3811</li>
+            <li>prismaquant/production_weight_cache.py:2940, 7328</li>
           </ul>
         </article>
       </section>
@@ -965,7 +845,7 @@ td span.rounded { display: inline-block; border-radius: 4px; padding: 0 .35rem; 
             <li>prismaquant/incremental_probe.py:537-556, 2826-2833</li>
             <li>prismaquant/model_walk.py:1707-1765</li>
             <li>prismaquant/sensitivity_probe.py:1144-1197 · model_profiles/base.py:274-276</li>
-            <li>prismaquant/tessera_campaign.py:4977-5035 · name_projection.py:137</li>
+            <li>name_projection.py:137</li>
           </ul>
         </article>
 
@@ -1115,7 +995,7 @@ td span.rounded { display: inline-block; border-radius: 4px; padding: 0 .35rem; 
             </div>
           </div>
           <div class="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-900">
-            <span class="font-semibold">Two defects.</span> First, a live gap: native cards bind only the names and sizes of the weight files (<span class="font-mono">shipcard.py:401-410</span>). A same-size byte edit, such as the documented in-place <span class="font-mono">input_global_scale</span> patch, passes verify and publication on the old records. Second, with an edited card: delete <span class="font-mono">"lane"</span> and the card no longer owes <span class="font-mono">route.sweep</span>, or <span class="font-mono">route.census</span> and <span class="font-mono">route.trace</span> on Tessera.
+            <span class="font-semibold">Two defects.</span> First, a live gap: native cards bind only the names and sizes of the weight files (<span class="font-mono">shipcard.py:401-410</span>). A same-size byte edit, such as the documented in-place <span class="font-mono">input_global_scale</span> patch, passes verify and publication on the old records. Second, with an edited card: delete <span class="font-mono">"lane"</span> and the card no longer owes <span class="font-mono">route.sweep</span>, or <span class="font-mono">route.census</span> and <span class="font-mono">route.trace</span>.
           </div>
           <p class="text-sm text-slate-500">R13 and R16 stay. The card remains the refusal contract.</p>
           <p class="label">Files</p>
@@ -1305,7 +1185,6 @@ td span.rounded { display: inline-block; border-radius: 4px; padding: 0 .35rem; 
               <tr><td class="py-2 pr-3">4</td><td class="py-2 pr-3">Some render inputs are in no record: the JSO scale levels, the joint-scale global grid and span, and the GPTQ damp roles.</td><td class="py-2 pr-3 font-mono text-xs">export_native_compressed.py:326-337, 623-639, 2958</td><td class="py-2 pr-3"><span class="rounded bg-amber-100 px-1.5 py-0.5 text-xs font-medium text-amber-800">Latent</span> Default values are safe.</td><td class="py-2"><a href="#e1" class="underline">E1</a></td></tr>
               <tr><td class="py-2 pr-3">5</td><td class="py-2 pr-3">Held-out windows can reuse probe text, because packing restarts at the first text.</td><td class="py-2 pr-3 font-mono text-xs">sensitivity_probe.py:3338-3351</td><td class="py-2 pr-3"><span class="rounded bg-amber-100 px-1.5 py-0.5 text-xs font-medium text-amber-800">Latent</span> Defaults are safe. Small corpora trigger it.</td><td class="py-2"><a href="#p3" class="underline">P3</a></td></tr>
               <tr><td class="py-2 pr-3">6</td><td class="py-2 pr-3">A card without a "lane" key owes no lane slots.</td><td class="py-2 pr-3 font-mono text-xs">shipcard.py:3238, 1419-1434</td><td class="py-2 pr-3"><span class="rounded bg-amber-100 px-1.5 py-0.5 text-xs font-medium text-amber-800">Latent</span> Needs an edited card.</td><td class="py-2"><a href="#e2" class="underline">E2</a></td></tr>
-              <tr><td class="py-2 pr-3">7</td><td class="py-2 pr-3">With the dev pin unset, the Tessera menu refuses every rung at TP&gt;1.</td><td class="py-2 pr-3 font-mono text-xs">tessera_menu.py:474-515</td><td class="py-2 pr-3"><span class="rounded bg-amber-100 px-1.5 py-0.5 text-xs font-medium text-amber-800">Latent</span> All Tessera profiles use TP=1.</td><td class="py-2"><a href="#a1" class="underline">A1</a></td></tr>
               <tr><td class="py-2 pr-3">8</td><td class="py-2 pr-3">A failed pin release gets no retry under an autofs-stacked NFS mount.</td><td class="py-2 pr-3 font-mono text-xs">staged_lease.py:1234-1300</td><td class="py-2 pr-3"><span class="rounded bg-amber-100 px-1.5 py-0.5 text-xs font-medium text-amber-800">Latent</span> The PB queue root has its own NFS row.</td><td class="py-2"><a href="#s1" class="underline">S1</a></td></tr>
               <tr><td class="py-2 pr-3">9</td><td class="py-2 pr-3">The MoE <span class="font-mono">freeze_execution_panel</span> calls a deleted function.</td><td class="py-2 pr-3 font-mono text-xs">native_moe_execution_binding.py:52</td><td class="py-2 pr-3"><span class="rounded bg-amber-100 px-1.5 py-0.5 text-xs font-medium text-amber-800">Latent</span> No caller today.</td><td class="py-2"><a href="#r1" class="underline">R1</a></td></tr>
               <tr><td class="py-2 pr-3">10</td><td class="py-2 pr-3">Issue #2443 is half closed. The profile and the exporter still swallow a registry failure.</td><td class="py-2 pr-3 font-mono text-xs">model_profiles/base.py:334-335 · export_native_compressed.py:7780-7781</td><td class="py-2 pr-3"><span class="rounded bg-amber-100 px-1.5 py-0.5 text-xs font-medium text-amber-800">Latent</span></td><td class="py-2"><a href="#e3" class="underline">E3</a></td></tr>
@@ -1324,11 +1203,10 @@ td span.rounded { display: inline-block; border-radius: 4px; padding: 0 .35rem; 
         <div class="rounded-2xl border border-slate-200 bg-white p-6 space-y-3">
           <h2 class="font-serif text-xl">Found on the way</h2>
           <ul class="text-sm space-y-2 list-disc pl-5">
-            <li><span class="font-medium">No production importer and no CLI reference</span>, checked by script, about 6.1k lines: <span class="font-mono">layer_state_cache</span> 587, <span class="font-mono">weight_session</span> 561, <span class="font-mono">artifact_collection</span> and <span class="font-mono">artifact_collection_legacy</span> 1,520 (they import only each other), <span class="font-mono">proposal_validation</span> 546, <span class="font-mono">quality_prefill_screen</span> 430, <span class="font-mono">tessera_full_domain_ledger</span> 332, <span class="font-mono">quality_prefill_coverage</span> 298, <span class="font-mono">fisher_col_weights</span> 261, <span class="font-mono">per_row_pricing</span> 260, <span class="font-mono">production_cache_stripes</span> 228, <span class="font-mono">speed_quality_frontier</span> 226, <span class="font-mono">shard_layout</span> 206, <span class="font-mono">shard_commit_progress</span> 201, <span class="font-mono">index_entropy</span> 151, <span class="font-mono">tessera_reduced_schedule_repair</span> 129, <span class="font-mono">sensitivity_coverage</span> 108, <span class="font-mono">stage_a_local_spool</span> 12.</li>
             <li><span class="font-medium">Staged on purpose, so decide or keep:</span> <span class="font-mono">pact_frontier_profile</span> (D50), <span class="font-mono">produced_render_publication</span> (#870), <span class="font-mono">sensitivity_card_allocate</span> (§4.8), <span class="font-mono">gguf_kl_evaluator</span> (D26), <span class="font-mono">serving_runtime_patch_set</span> (D38).</li>
             <li><span class="font-medium">Retired but still imported:</span> the sample-parallel lane, 5.2k lines. <span class="font-mono">incremental_probe</span> imports it, refuses it at parse time, and spends about 1,000 more lines on it.</li>
             <li><span class="font-medium">Unreachable inside live modules:</span> 756 lines of <span class="font-mono">anchored_cost</span> that only tests reach, <span class="font-mono">kl_measurement.l2_cost_value</span>, and two stats maps in <span class="font-mono">allocator_candidates</span> with no reader. <span class="font-mono">union_production_cache</span> (1,923 lines) has no caller in the repo; it is a manual CLI.</li>
-            <li><span class="font-medium">Stale prose:</span> <span class="font-mono">io_engine.py:6-7</span> says one caller, and 14 modules import it. <span class="font-mono">tessera_allocator.py</span> says the pipeline does not import it, but <span class="font-mono">tessera_rate_surface.py:72</span> does. <span class="font-mono">tessera_export_lane.py:1196</span> says fold and gate cannot disagree. ARCHITECTURE.md:21102-21108 says <span class="font-mono">shard_layout</span> owns the partition rule; it does not. ARCHITECTURE.md still shows the sample-parallel lane as live. §12 D30(3) is still open, but 300648305ac fixed it.</li>
+            <li>The I/O engine had 14 importers at the review date. Its module description listed one.</li>
             <li><span class="font-medium">Small merges:</span> fold <span class="font-mono">joint_replay_metadata</span> into the spill. Drop the 45-name re-export of <span class="font-mono">joint_adjoint_slices</span> from <span class="font-mono">joint_adjoint_checkpoints</span>. Make <span class="font-mono">_aligned_buffer</span> public. Finish the #1301 move off the digest re-exports in <span class="font-mono">cost_stage_checkpoint</span>. Split <span class="font-mono">autoscale</span>, which does three jobs.</li>
             <li><span class="font-medium">One root cause to examine:</span> the implementation identity hashes the whole package (<span class="font-mono">aura_cost.py:147</span>). So each fix after a sealed prepare needs a transition module, and five exist now.</li>
           </ul>
@@ -1336,9 +1214,8 @@ td span.rounded { display: inline-block; border-radius: 4px; padding: 0 .35rem; 
         <div class="rounded-2xl border border-slate-200 bg-white p-6 space-y-3">
           <h2 class="font-serif text-xl">Examined and left alone</h2>
           <ul class="text-sm space-y-2 list-disc pl-5">
-            <li><span class="font-mono">tessera_lane.py</span>: shallow on purpose. It is the seam that keeps core free of Tessera imports (PQ #1550).</li>
             <li><span class="font-mono">digests.py</span>: deep. A shrink-only census guards new digest sites.</li>
-            <li><span class="font-mono">joint_aura.py</span>, <span class="font-mono">joint_statistics_replay.py</span>, <span class="font-mono">stage_a_produced_output.py</span>, <span class="font-mono">tessera_expert_projection.py</span>: deep, with many callers.</li>
+            <li><span class="font-mono">joint_aura.py</span>, <span class="font-mono">joint_statistics_replay.py</span>, <span class="font-mono">stage_a_produced_output.py</span>, <span class="font-mono">expert_projection.py</span>: deep, with many callers.</li>
             <li><span class="font-mono">allocator_solver</span>: deep, and its <span class="font-mono">Candidate</span> is a narrow interface. <span class="font-mono">select_validated_frontier</span>: sound; its knee is a diagnostic (R1).</li>
             <li><span class="font-mono">footprint</span>, <span class="font-mono">nvfp4_activation_contract</span>, <span class="font-mono">name_projection</span>, <span class="font-mono">gguf_formats</span>: single owners with many callers.</li>
             <li><span class="font-mono">lane_spec</span> and <span class="font-mono">lane_shipcard</span>: a sound data seam (R16). <span class="font-mono">compressed_route_sweep</span> and its gate: the principle-14 split.</li>
@@ -1346,7 +1223,7 @@ td span.rounded { display: inline-block; border-radius: 4px; padding: 0 .35rem; 
             <li>GLM family: it has one adapter, so a seam would be hypothetical. <span class="font-mono">model_profiles/base.py</span> and <span class="font-mono">glm5_next.py</span> change together because the R26/R27 accessor seam works as designed.</li>
             <li><span class="font-mono">staged_lease.py</span>, <span class="font-mono">memory_management</span>, <span class="font-mono">io_spans</span>, <span class="font-mono">dev_mode</span>, <span class="font-mono">schemas</span>, <span class="font-mono">stage_inputs</span>, <span class="font-mono">LayerCache</span>, <span class="font-mono">PerturbedActivationCache</span>: each owns one fact for many callers.</li>
           </ul>
-          <p class="text-xs text-slate-500 pt-2">Not reviewed: <span class="font-mono">tools/</span> beyond about 15 files, <span class="font-mono">experiments/</span>, the tests as a body, <span class="font-mono">run-pipeline.sh</span> and the Tessera repo. The count scripts are in <span class="font-mono">/home/rob/fleet/ceo/exec/archreview-20261013/scratch/</span>.</p>
+          <p class="text-xs text-slate-500 pt-2">Not reviewed: <span class="font-mono">tools/</span> beyond about 15 files, <span class="font-mono">experiments/</span>, the tests as a body, <span class="font-mono">run-pipeline.sh</span>. The count scripts are in <span class="font-mono">/home/rob/fleet/ceo/exec/archreview-20261013/scratch/</span>.</p>
         </div>
       </section>
 

@@ -1,7 +1,6 @@
 """The stage report tools publish the same JSON bytes through bound profiles.
 
-The literals come from the unedited tools. Stubs replace the heavy inputs of
-each ``main``, so that the bytes do not depend on paths or times. CPU-only.
+Stubs keep paths and times fixed. The tools publish the files and reports.
 """
 from __future__ import annotations
 
@@ -11,7 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from prismaquant import io_spans, tessera_joint_aura as aura
+from prismaquant import io_spans, joint_stage_b_head as aura
+from prismaquant.cost_stage_checkpoint import publish_new_bytes
 from prismaquant.digests import JsonProfile
 from tools import dispatch_stage_a_split as split
 from tools import profile_stage_b_head as head
@@ -23,13 +23,12 @@ STAGE_A = (b'{\n  "inf": Infinity,\n  "ints": {\n    "2": "two",\n    "10": "ten
            b'  "mixed": {\n    "a": {},\n    "b": [\n      1,\n      2.5,\n      [],\n      {}\n    ]\n  },\n'
            b'  "nan": NaN,\n  "nested": [\n    [\n      1,\n      [\n        2\n      ]\n    ],\n'
            b'    {\n      "z": {}\n    }\n  ],\n  "text": "caf\\u00e9 \\u2603 \\ud83d\\ude00"\n}\n')
-RESELECT = (b'{"E": NaN, "body_sha256": "b1425e8e14afbf5c4ab02bfcafae5fe88eb79dca7389127417f9820481bf56e7", '
+RESELECT_SHA = "40f27d2847e4d47a513b82f34202b36b32a43cb79c4b87224582b1c49ff46539"
+RESELECT = (b'{"E": NaN, "body_sha256": "276f1b7d58adb89827cd0cd2989ceb9b407f4053c4ab2551b959f274481cf99f", '
             b'"mtp_cost_sha256": "cost-\\u00e9\\u2603", "output": "selected.json", "resident_bytes": 7, '
-            b'"rung": "caf\\u00e9 \\u2603", "selected_mtp_wires": 1, "sha256": '
-            b'"07bc94012cecce13e8e2abfdaa4cd76718bf7384ad87cc1c47385f01b8d7e471", '
+            b'"rung": "caf\\u00e9 \\u2603", "sha256": "' + RESELECT_SHA.encode() + b'", '
             b'"whole_artifact_budget_bytes": 2, "whole_artifact_payload_bytes": 2, '
             b'"whole_artifact_reserve_bytes": 50}\n')
-RESELECT_SHA = "07bc94012cecce13e8e2abfdaa4cd76718bf7384ad87cc1c47385f01b8d7e471"
 HEAD = (b'STAGE_B_HEAD_PROFILE {"cpu_s": 0.5, "edge": {"inf": Infinity, "ints": {"2": "two", "10": "ten"}, '
         b'"mixed": {"a": {}, "b": [1, 2.5, [], {}]}, "nan": NaN, "nested": [[1, [2]], {"z": {}}], '
         b'"text": "caf\\u00e9 \\u2603 \\ud83d\\ude00"}, "host": "h\\u00f6st", "layer": 3, '
@@ -82,21 +81,25 @@ def _reselect(tmp_path, monkeypatch, rung="caf\u00e9 \u2603"):
     monkeypatch.chdir(tmp_path)
     body = json.dumps({"__prismaquant__": {
         "target_profile": "tp", "assignment_payload_bits_total": 8.0,
-        "tessera_serving_scope": {"target": "T", "by_unit": {}},
+        "serving_scope": {"target": "T", "by_unit": {}},
         "serving_lane_provenance": {"by_unit": {}, "activation_pricing_branches": {}}}}).encode()
     for name, text in (("body.json", body.decode()), ("fixed.json", "{}"), ("constants.json", "{}")):
         (tmp_path / name).write_text(text)
-    record = {"assignment": {}, "resident_bytes": 7, "rung": rung, "E": EDGE["nan"]}
+    record = {"assignment": {}, "resident_bytes": 7, "rung": "caf\u00e9 \u2603", "E": 0.5}
+
+    def publish(path, raw):
+        # Exercise the lax summary only after the strict selection has been written.
+        published = publish_new_bytes(path, raw)
+        record.update(rung=rung, E=EDGE["nan"])
+        return published
+
     stubs = {
         "load_mtp_cost": lambda path, expected_sha256: SimpleNamespace(
-            payload={"groups": {}, "costs": {}}, sha256="cost-\u00e9\u2603"),
+            path=path, payload={"groups": {}, "costs": {}}, sha256="cost-\u00e9\u2603"),
         "detect_profile": lambda model: "profile",
         "load_serving_profile": lambda name: SimpleNamespace(target_platform="sm121"),
         "serving_target_from_args": lambda args, target_platform: object(),
-        "_mtp_scope_inputs": lambda *a, **k: ({}, {}),
-        "_mtp_rung_attestation": lambda *a: None,
-        "select_mtp_rungs": lambda *a, **k: dict(record),
-        "allocation_rung_allowability": lambda args: None,
+        "select_mtp_rungs": lambda *a, **k: record,
         "whole_artifact_budget_from_assignment_payload": lambda *a, **k: {
             "selection_tensor_payload_bytes": 100},
         "recursive_regular_file_bytes": lambda path: 150,
@@ -104,18 +107,17 @@ def _reselect(tmp_path, monkeypatch, rung="caf\u00e9 \u2603"):
         "scope_provenance": lambda target, contexts, *, tp_degree: {"target": "T", "by_unit": {}},
         "selection_serving_lane_provenance": lambda *a, **k: {"by_unit": {}},
         "whole_artifact_budget_stamp": lambda **k: {},
-        "backfill_mtp_selection_wires": lambda result, cost: {
-            "__prismaquant__": {"mtp_selection": {"mtp_expert_wires": {"w": 1}}}, "t": "caf\u00e9"},
+        "publish_new_bytes": publish,
     }
     for name, stub in stubs.items():
         monkeypatch.setattr(reselect, name, stub)
     argv = ["reselect_mtp_fixed.py", "--body-layer-config", "body.json", "--expect-body-sha256",
             hashlib.sha256(body).hexdigest(), "--mtp-joint-cost", "cost.pkl", "--expect-cost-sha256", "0",
-            "--mtp-byte-budget", "1", "--whole-artifact-budget-bytes", "2", "--observed-body-export", "e",
+            "--mtp-byte-budget", "1", "--whole-artifact-budget-bytes", "2", "--observed-body-export", "/body-export",
             "--new-metadata-allowance-bytes", "0", "--mtp-serve-constants", "constants.json",
             "--fixed-formats", "fixed.json", "--model", "m", "--target-profile", "tp",
-            "--output", "selected.json", "--tessera-platform", "sm121", "--tessera-runtime-image", "i@sha256:" + "a" * 64,
-            "--tessera-execution-mode", "eager", "--tessera-residency", "resident"]
+            "--output", "selected.json", "--serving-platform", "sm121", "--serving-runtime-image", "i@sha256:" + "a" * 64,
+            "--serving-execution-mode", "eager", "--serving-residency", "resident"]
     monkeypatch.setattr("sys.argv", argv)
     return tmp_path / "selected.json"
 
@@ -146,7 +148,7 @@ def _head(tmp_path, monkeypatch, result):
 
     monkeypatch.setattr(io_spans, "read_proc_io", seq({"read": 10}, {"read": 25}))
     monkeypatch.setattr(io_spans, "read_proc_status", lambda: {"VmHWM": 5120})
-    monkeypatch.setattr(aura, "load_joint_anchor_plan", lambda *a, **k: {})
+    monkeypatch.setattr(aura, "read_joint_stage_plan", lambda *a, **k: {})
     monkeypatch.setattr(head, "mount_ops", seq({"_bytes": 5, "READ": 2}, {"_bytes": 9, "READ": 7}))
     monkeypatch.setattr(head, "slice_intake", lambda *a, **k: result)
     monkeypatch.setattr(head, "time", SimpleNamespace(monotonic=seq(1.0, 3.5), process_time=seq(0.5, 1.0)))

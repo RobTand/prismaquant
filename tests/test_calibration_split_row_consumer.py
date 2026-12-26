@@ -15,7 +15,7 @@ import torch
 from experiments.indomain_split_stats import (
     FIT, HELDOUT, DisjointRowMoments,
 )
-from prismaquant.tessera_calibration_forward import capture_activation_statistics
+from prismaquant.calibration_forward import capture_activation_statistics
 
 
 class Lfm2MoeExperts(torch.nn.Module):

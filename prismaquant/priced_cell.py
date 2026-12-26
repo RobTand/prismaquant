@@ -274,12 +274,12 @@ def cost_entry_is_source_passthrough(
         return False
     return not spec.act_quant_changes_input
 
-TESSERA_INTERPOLATED_COST_SOURCE = "tessera_campaign_interpolated"
+CAMPAIGN_INTERPOLATED_COST_SOURCE = "campaign_interpolated"
 
 def cost_entry_is_band_interpolated(cost_entry: dict) -> bool:
     """Whether this row's cost was FITTED from anchors, not measured.
 
-    Stamped by the Tessera anchor campaign. Such a row is not a guess — the
+    Stamped by the anchor campaign. Such a row is not a guess — the
     fit had to clear the campaign's leave-one-anchor-out check — but it IS a
     prediction, and a shipped artifact must be able to say which of its
     selected prices were predictions. A row the retired RD ladder stamped
@@ -287,7 +287,7 @@ def cost_entry_is_band_interpolated(cost_entry: dict) -> bool:
     #1304) refuses here instead of being priced.
     """
     refuse_retired_ladder_cost_source(cost_entry)
-    return cost_entry.get("cost_source") == TESSERA_INTERPOLATED_COST_SOURCE
+    return cost_entry.get("cost_source") == CAMPAIGN_INTERPOLATED_COST_SOURCE
 
 def cost_entry_is_exact_by_construction(
     cost_entry: dict,

@@ -52,4 +52,4 @@ Read the three edits back and check that the rules, scope, and diagnostics match
 
 ## Operations follow-up
 
-Vendoring the detector into PrismaBuild, PrismaQuant and Tessera belongs to their own units.
+Vendoring the detector into PrismaBuild, PrismaQuant and producer belongs to their own units.

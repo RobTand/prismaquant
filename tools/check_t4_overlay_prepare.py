@@ -5,12 +5,11 @@ Runs on the four bindings ``assemble_t4_overlay.py`` publishes
 
 1. ``joint_catalog_extension.verify_catalog_pair``: scientific identity,
    strict additivity, per-cell qualification and source/H adoption.
-2. ``tessera_joint_aura.load_measured_anchor_input`` on the extended plan's
+2. ``joint_stage_b_head.read_stage_renders`` on the extended plan's
    inputs. Its ``candidate_overlay`` intake runs ``attach_candidate_overlay``
    against the original measured journal, which is the check the first catalog
    failed on every cell.
-3. The model-free half of the check a cost run makes on a prepared completion
-   (``tessera_joint_aura``, the ``prepared`` branch): schema and status, plan
+3. Model-free checks of the prepared completion, including schema, status, plan
    digest, the ordered candidate roster, cell count, render census, PWC
    inputs, verified-cell coverage, render paths, render origins and wire
    digests.
@@ -58,13 +57,14 @@ def refuse_model_reads(model_root):
 
 def check_completion(completion, *, plan_sha256, data, cache):
     """The model-free prepared-completion checks, in the cost run's order."""
-    from prismaquant.tessera_joint_aura import PREPARED_SCHEMA, render_origin_census
+    from prismaquant.joint_head_walk_quanta import PREPARED_SCHEMA
+    from prismaquant.joint_catalog_extension import count_render_origins
 
     assert completion.get('schema') == PREPARED_SCHEMA, completion.get('schema')
     assert completion.get('status') == 'complete'
     assert completion.get('plan_sha256') == plan_sha256, 'prepared plan_sha256'
     assert completion.get('measured_cells') == len(data.cells), 'prepared measured_cells'
-    census = render_origin_census(cell['render_origin'] for cell in data.cells.values())
+    census = count_render_origins(cell['render_origin'] for cell in data.cells.values())
     for key in ('render_origins', 'render_comparisons'):
         assert completion.get(key) == census[key], 'prepared ' + key
         assert cache.metadata.get(key) == census[key], 'prepared cache ' + key
@@ -90,7 +90,7 @@ def main():
     assert not out.exists(), out
     from prismaquant.joint_catalog_extension import catalog_view, verify_catalog_pair
     from prismaquant.production_weight_cache import ProductionWeightCache
-    from prismaquant.tessera_joint_aura import load_measured_anchor_input
+    from prismaquant.joint_stage_b_head import read_stage_renders
 
     started = time.monotonic()
     inputs = bound_json({'path': args.inputs, 'sha256': args.inputs_sha256})
@@ -98,8 +98,7 @@ def main():
     refuse_model_reads(plan['model'])
     evidence = verify_catalog_pair(inputs)
     print(INSERTION_ASCII_SPACED_LAX.text({'step': 'verify_catalog_pair', 's': round(time.monotonic() - started, 1)}), flush=True)
-    data = load_measured_anchor_input(plan['inputs'], verify_payloads=False, require_existing_renders=True,
-                                      historical_encoder_reuse=plan.get('historical_encoder_reuse'))
+    data = read_stage_renders(plan['inputs'])
     catalog = bound_json(plan['inputs']['candidate_overlay'])
     added_formats = catalog_view(catalog)['formats']
     catalog_pairs = {(cell['qname'], cell['format']) for cell in catalog['cells']}
@@ -108,7 +107,7 @@ def main():
         if pair in catalog_pairs:
             added_by_format[pair[1]] += 1
     added = sum(added_by_format.values())
-    print(INSERTION_ASCII_SPACED_LAX.text({'step': 'load_measured_anchor_input', 'cells': len(data.cells),
+    print(INSERTION_ASCII_SPACED_LAX.text({'step': 'read_stage_renders', 'cells': len(data.cells),
                                           'added': added, 's': round(time.monotonic() - started, 1)}), flush=True)
     completion = bound_json(inputs['extended_prepared'])
     raw = Path(completion['production_cache']['path']).read_bytes()
@@ -121,7 +120,7 @@ def main():
               'evidence': evidence, 'loader_cells': len(data.cells), 'loader_units': len(data.formats_by_qname),
               'loader_added_cells': added, 'added_formats': list(added_formats),
               'loader_added_cells_by_format': added_by_format,
-              'scope': 'verify_catalog_pair + load_measured_anchor_input(verify_payloads=False) + '
+              'scope': 'verify_catalog_pair + read_stage_renders + '
                        'model-free prepared-completion checks; opens under the source model refused',
               'seconds': round(time.monotonic() - started, 1)}
     raw = (DIRECT_ASCII_INDENT2_LAX.text(result) + '\n').encode()

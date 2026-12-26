@@ -7,8 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from prismaquant.joint_served_activation import FORMAT
 from prismaquant.joint_stageb_resources import derive_policy, verify_policy, require_plan_resources
+
+
+FORMAT = "PQ_FP4_R896"
 
 
 def bound(path, value, binary=False):
@@ -28,14 +30,21 @@ def _inputs(tmp_path, monkeypatch, *, added=None, activation_formats=None):
     ``added`` (``{format: qnames}``), a v2 catalog adds those cells, and the
     served activation policy prices ``activation_formats``.
     """
-    from prismaquant import model_profiles
+    from dataclasses import replace
+    from prismaquant import joint_served_activation, model_profiles, stock_formats
+
+    # The synthetic roster needs distinct descriptors for each activation policy.
+    monkeypatch.setattr(joint_served_activation, "FORMAT", FORMAT)
+    for name in (FORMAT, R768, "PQ_FP4_R640", "PQ_FP8_R1024", "PQ_FP8_R1152"):
+        spec = stock_formats.REGISTRY["NVFP4" if name.startswith("PQ_FP4") else "FP8_E4M3"]
+        monkeypatch.setitem(stock_formats.REGISTRY, name, replace(spec, name=name))
     from prismaquant.production_weight_cache import ProductionWeightCache
     from prismaquant.joint_retained_window_plan import RetainedWindowBudget
     from prismaquant.joint_served_activation import derive_policy as activation_policy
     monkeypatch.setattr(model_profiles, 'detect_profile', lambda _: None)
     names = list(NAMES)
     tmp_path.mkdir(parents=True, exist_ok=True)
-    fmt = 'TESSERA_E4M3_K1_R1024'
+    fmt = 'PQ_FP8_R1024'
     budget = RetainedWindowBudget(64 << 20, 1 << 20, 1 << 20, 1 << 20,
         1 << 20, 1 << 20, 1 << 20, 4096, 1 << 20, 16, 1 << 20, 1 << 20, 1)
     plan = {'execution': {'seed_base': 7, 'n_probes': 2, 'probe_microbatch': 1,
@@ -153,18 +162,18 @@ def test_resource_formats_resolve_once_per_invocation(resource_fixture, monkeypa
     monkeypatch.setattr(fr, "get_format", counted)
     actual = derive_policy(inputs, **LIMITS)
     assert actual == expected
-    tessera_calls = {name: count for name, count in calls.items()
-                     if name.startswith("TESSERA_")}
-    assert tessera_calls and all(count == 1 for count in tessera_calls.values())
+    pact_calls = {name: count for name, count in calls.items()
+                     if name.startswith("PQ_")}
+    assert pact_calls and all(count == 1 for count in pact_calls.values())
 
     calls.clear()
     assert derive_policy(inputs, **LIMITS) == expected
     assert {name: count for name, count in calls.items()
-            if name.startswith("TESSERA_")} == tessera_calls
+            if name.startswith("PQ_")} == pact_calls
 
     # A subsequent invocation must see a substituted resolver and its refusal.
     def refused(name):
-        if name.startswith("TESSERA_"):
+        if name.startswith("PQ_"):
             raise RuntimeError("changed invocation admission")
         return resolve(name)
 
@@ -410,8 +419,8 @@ def test_the_chain_receipt_is_read_once_for_a_complete_roll(tmp_path):
 
 # -- a v2 catalog over several formats (PQ #1437) ------------------------------
 
-R768 = 'TESSERA_E2M1_K2_R768'
-E4M3 = 'TESSERA_E4M3_K1_R1152'
+R768 = 'PQ_FP4_R768'
+E4M3 = 'PQ_FP8_R1152'
 
 
 def test_a_v2_catalog_derives_with_every_added_format_before_bf16(tmp_path, monkeypatch):
@@ -439,9 +448,9 @@ def test_a_v2_catalog_refuses_a_routed_a4_rung_the_policy_does_not_price(tmp_pat
     if case == 'member_missing_a_policy_format':
         added[R768] = names[1:]
     elif case == 'a4_format_outside_the_policy':
-        added['TESSERA_E2M1_K2_R640'] = names
+        added['PQ_FP4_R640'] = names
     else:
-        added['TESSERA_E4M3_K1_R1024'] = names[:1]
+        added['PQ_FP8_R1024'] = names[:1]
     inputs, _plan, _ = _inputs(tmp_path, monkeypatch, added=added, activation_formats=[R768, FORMAT])
     with pytest.raises(ValueError, match=match):
         derive_policy(inputs, **LIMITS)

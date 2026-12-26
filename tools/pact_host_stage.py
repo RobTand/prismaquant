@@ -1,11 +1,4 @@
-"""Run a host PACT stage on the provisioned Tessera producer tree.
-
-The container launcher checks the mounted tree before a container stage
-starts. A host stage has no container, and importing PrismaQuant imports
-Tessera, so this standard-library step checks the tree first. It then runs
-the stage with only the checkout and that tree on the import path, and with
-no bytecode writes.
-"""
+"""Run a host PACT stage with the campaign checkout first on the import path."""
 import json
 import os
 from pathlib import Path
@@ -32,18 +25,14 @@ def host_stage_command(stage, operands, *, environ, executable):
         raise SystemExit(f"usage: python -I -B {Path(__file__).name} (export-arm|wire-embedding) SPEC OUTPUT | run --worker ... | run --check-worker")
     if "PACT_IMAGE_DIGEST" in environ:
         raise SystemExit("a launcher image digest names a container stage, not a host stage")
-    # All host imports need the full producer tree used by export-arm.
-    tree = _spec["pinned_tessera_mount"](CHECKOUT, "export-arm")["source"]
     # Native solver and Rayon threads use the CPUs that Flux admitted, unless the caller sets them.
     try:
         threads = str(max(1, len(os.sched_getaffinity(0))))
     except (AttributeError, OSError):
         threads = str(os.cpu_count() or 1)
     env = {"PACT_SOLVE_THREADS": threads, "RAYON_NUM_THREADS": threads} | dict(
-        environ, PYTHONPATH=f"{CHECKOUT}{os.pathsep}{tree}", PYTHONDONTWRITEBYTECODE="1", **{_spec["SAFE_PATH_ENV"]: "1"})
+        environ, PYTHONPATH=str(CHECKOUT), PYTHONDONTWRITEBYTECODE="1", **{_spec["SAFE_PATH_ENV"]: "1"})
     if worker:
-        if not (Path(tree) / "tessera/__init__.py").is_file():
-            raise ValueError("missing pinned Tessera package")
         env["PYTHONNOUSERSITE"] = "1"
         if len(operands) == 5 and operands[0] == "--worker" and operands[1].startswith("g3_"):
             return [executable, "-B", "-m", _spec["G3_WORKER_MODULE"], *operands[1:]], env

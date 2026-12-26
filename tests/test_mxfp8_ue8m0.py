@@ -17,20 +17,7 @@ Six things are pinned here, in the order they matter:
   6. cost-measurement wiring — the batched render agreeing with the
      unbatched one.
 
-Updated 2026-09-02, when the Gridbook codebook lane was retired to
-``archive/gridbook_lane_2026-09-02/``.  This rung was MX-FP8 FOR THAT LANE:
-``nvfp4_cb`` was the only serving profile that offered it, the only one that
-declared its ``mxfp8_ue8m0_g32`` serving lane, and ``cb_export_config`` /
-``export_nvfp4_cb_streaming`` were the only writers of its
-``mxfp8_e4m3_e8m0_g32`` wire.  All three are archived.  What survives is the
-registry declaration, the encoder, the exactness property and the cost
-plumbing — so item 5 is now the wire id alone, and the section-4 menu tests
-resolve against ``research``.  ``research`` is ``emulation_only`` and its own
-rationale says it exists "to keep research rungs with no served path
-measurable end-to-end in the emulation harness"; that is exactly this rung's
-status today.  Green here means the menu MECHANICS work, not that anything
-ships: the compressed-tensors profiles deny the format outright
-(``exporter_cannot_emit``), which is why they are not the re-point target.
+The research profile tests emulation. No active exporter writes this wire.
 """
 import math
 
@@ -110,10 +97,7 @@ def test_the_registry_declares_the_mx_group32_e4m3_contract():
     assert spec.weight_element_dtype == "fp8_e4m3"
     assert spec.family == "mx"
     assert spec.scale_block_shape is None
-    # W8A8, matching the Gridbook lane: activations are quantized dynamically
-    # to the SAME per-32 E8M0 grid. This is what makes the cost stage measure
-    # a real A-side error, and it is why the exactness claim below is about
-    # the WEIGHT plane rather than the layer output.
+    # W8A8 applies the same per-32 E8M0 grid to activations. Only the weight plane is exact.
     assert spec.act_bits == 8
     assert spec.act_dtype_name == "fp8_e4m3"
     assert spec.act_group_size == 32
@@ -185,10 +169,6 @@ def test_the_exponent_is_computed_exactly_not_through_log2():
     of two, ``log2`` lands on an integer, ``ceil`` returns it unchanged, and
     the resulting exponent is one too small — so the group's own maximum
     saturates at 448, which is the one thing the rule exists to prevent.
-
-    This is not hypothetical; it is where the Gridbook consumer's reference
-    quantizer currently sits, so the divergence is recorded rather than
-    guessed at.
     """
     def via_log2(amax):
         return torch.clamp(
@@ -474,14 +454,6 @@ def test_a_measured_activation_side_passes_menu_admission():
     assert FMT in chosen
     assert chosen[FMT].predicted_dloss > 0.0
     assert chosen[FMT].bits_per_param == 8.25
-    # The two serving-lane assertions that stood here
-    # (``serving_lane.lane_id == "mxfp8_ue8m0_g32"`` and
-    # ``serving_lane.fused_mid_m_backed is False``) were deleted 2026-09-02:
-    # the lane was declared in prismaquant/serving_profile_specs/nvfp4_cb.json
-    # and went to archive/gridbook_lane_2026-09-02/ with the Gridbook codebook
-    # lane.  No surviving profile declares a serving lane, so
-    # ``chosen[FMT].serving_lane`` is ``None`` for every profile and there is
-    # no route left to assert.
     # Priced from the row's own A-side-inclusive predicted_dloss, not
     # short-circuited: the weight side is exactly lossless here and would
     # otherwise read as free. A measured row takes no family transfer (#3448).
@@ -516,33 +488,6 @@ def test_requantization_is_still_capped_by_the_source_bit_rate():
         assert verdict.legal is legal, (
             source_kind, verdict.reason, verdict.detail)
         assert verdict.reason == reason
-
-
-# --- DELETED 2026-09-02 ------------------------------------------------------
-#
-# Two tests are gone from here:
-#
-#   test_the_body_and_attention_menus_carry_it_and_packed_experts_do_not
-#   test_the_expert_cost_menu_stays_below_source_as_defense_in_depth
-#
-# The first asserted that the ``nvfp4_cb`` container offered this rung on the
-# dense body and attention menus but DENIED it on a packed expert, by the
-# container's own ``cb_packed_expert_stock_ct_unsupported`` rule rather than
-# by a format-specific special case.  Both the profile and that rule went to
-# archive/gridbook_lane_2026-09-02/ with the Gridbook codebook lane.  It is
-# deleted rather than re-pointed: ``research`` declares no packed-expert rule
-# and would call every one of the three cases legal, and the compressed-
-# tensors profiles deny the rung outright (``exporter_cannot_emit``) --- so
-# neither target can express "carried here, denied there".
-#
-# The second read the menu out of scripts/run_dsv4_mxfp4_cost.sh and checked
-# every entry priced at or below 4.25 effective bits while this 8.25-bit rung
-# stayed out of it.  That driver is a CB-lane cost driver and is archived at
-# archive/gridbook_lane_2026-09-02/scripts/run_dsv4_mxfp4_cost.sh, so the
-# menu it asserted about is no longer a menu any live path builds.  The
-# general allocator gate it called "defense in depth" for is the authoritative
-# one and is still covered by test_requantization_is_still_capped_by_the_
-# source_bit_rate above.
 
 
 def test_it_is_masked_where_the_group_does_not_divide_the_input():
@@ -588,50 +533,6 @@ def test_the_wire_id_is_pinned_and_globally_unique():
         fr.get_format(name)          # every id names a registered format
 
 
-# --- DELETED 2026-09-02 ------------------------------------------------------
-#
-# Five tests are gone from here:
-#
-#   test_the_serving_lane_is_declared_and_honestly_unbacked
-#   test_the_lane_only_becomes_backed_when_a_runtime_version_declares_it
-#   test_the_config_group_declares_the_w8a8_activation_contract
-#   test_the_exporter_plans_a_weight_and_scale_pair_at_the_declared_dtypes
-#   test_the_exporter_packer_is_the_same_codec_the_registry_prices
-#
-# The first two pinned this rung's serving-lane declaration: lane_id
-# "mxfp8_ue8m0_g32", rung None, honestly UNBACKED with an absent (not empty)
-# fused_mid_m key, and the W8A8 activation contract
-# "w8a8-dynamic-mxfp8-e4m3-group32-ue8m0" filed under no CB contract.  That
-# declaration lived in the ``serving_lanes`` block of
-# prismaquant/serving_profile_specs/nvfp4_cb.json --- the only spec in the
-# repo that ever had one --- and went with the Gridbook codebook lane to
-# archive/gridbook_lane_2026-09-02/.  No surviving profile declares a lane, a
-# route_status or an activation_contract for anything, so there is nothing
-# left to read.  Re-pointing them at ``research`` (which admits the format)
-# would only assert ``serving_lane_route(...) is None``, i.e. restate the
-# capability loss as a green route test.
-#
-# The last three pinned the WIRE WRITERS: that
-# ``cb_export_config.requant_native_config_group`` emits a config group
-# declaring 8-bit fp8_e4m3 weights AND uint8_e8m0 group-32 dynamic input
-# activations with ``source_passthrough: False``; that
-# ``export_nvfp4_cb_streaming._requant_output_specs`` plans exactly a
-# (weight float8_e4m3fn, weight_scale float8_e8m0fnu [N, K/32]) pair and
-# raises on a K that is not a multiple of the group; and that
-# ``_requant_pack`` is bit-for-bit the codec ``format_registry`` prices, so
-# emulation and shipped bytes are one rendering.  Both modules are archived
-# and ``mxfp8_e4m3_e8m0_g32`` has no surviving writer anywhere in
-# prismaquant/: the id is still NAMED --- by the allocator's
-# ``REQUANT_WIRE_FORMAT_IDS`` and
-# two comments in mxfp4_widen.py --- but nothing packs bytes for it.  There is no
-# exporter to test, so no importorskip: the modules are gone permanently.
-#
-# What this leaves: the rung is registry-priceable and renderable (sections
-# 1-3 and 6 below), and its wire id is still reserved and unique
-# (test_the_wire_id_is_pinned_and_globally_unique above), but nothing offers
-# it in a served menu and nothing writes it.  That is debt D34, recorded.
-
-# ---------------------------------------------------------------------------
 # 6. cost measurement wiring
 # ---------------------------------------------------------------------------
 

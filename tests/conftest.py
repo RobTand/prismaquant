@@ -132,12 +132,7 @@ def _restore_profile_detection_globals():
     while ``_QWEN3_REGISTERED`` is restored to True, which is what makes the
     entry permanent. Every later ``detect_profile()`` on a qwen3 checkpoint in
     that process then answers ``DefaultProfile``, whose ``structure_spec()`` is
-    None, so ``tessera_serving_scope.unit_structure_from_profile`` refuses with
-    "explicit Tessera scope needs a declared model profile". That is how
-    ``tests/test_tessera_export_scope.py`` came to pass alone and fail in
-    company -- on whichever xdist worker happened to draw the two files in that
-    order, which is why it was invisible in a serial run (``test_tessera_*``
-    sorts before ``test_vendored_*``).
+    None. The serving scope then refuses the undeclared model profile.
 
     Restoring is silent and unconditional rather than an assertion. Several
     tests perturb this state deliberately and are right to; the defect is never
@@ -231,7 +226,7 @@ def _no_staged_tier_policy_carried_between_tests():
     activates it from its sealed args. A per-module reset (PQ #845) covers
     only the module that carries it; several modules drive the same entry
     points without one, and CI distributes tests with ``--dist worksteal``,
-    so which tests run after a leaker is luck. On PR #901 it was nine tessera
+    so which tests run after a leaker is luck. On PR #901 it was nine
     tests on one worker, each refused ``readset-not-staged`` (PQ #906).
     """
     def deactivate(policy):
@@ -244,7 +239,7 @@ def _no_staged_tier_policy_carried_between_tests():
             deactivate(policy)
 
 
-#: ``prismaquant.tessera_joint_aura.ACTIVATION_SCALE_ENV``, written out so this
+#: ``prismaquant.joint_statistics_replay.ACTIVATION_SCALE_ENV``, written out so this
 #: file does not import the joint lease; ``tests/test_conftest_reach.py`` pins
 #: that the two agree.
 ACTIVATION_SCALE_ENV = "PRISMAQUANT_PROD_ACT_SCALES"
@@ -312,11 +307,8 @@ def pytest_sessionfinish(session, exitstatus):
     session.exitstatus = pytest.ExitCode.OK
 
 
-#: Distributions whose versions decide what this suite can run. The GLM
-#: modules need transformers >= 5.16 (``test_glm5_next_streamed_forward_parity``
-#: and the five modules that import from it), and Tessera is pinned
-#: (``tools/resolve_*_dev_pin.py``).
-ENVIRONMENT_DISTRIBUTIONS = ("torch", "transformers", "tessera-quant")
+#: GLM tests need transformers >= 5.16.
+ENVIRONMENT_DISTRIBUTIONS = ("torch", "transformers")
 
 
 def environment_line() -> str:

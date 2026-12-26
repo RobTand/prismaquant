@@ -1,7 +1,5 @@
 """The ``coverage_first_v1`` screen: what the initial menu may and may not drop.
 
-Specification section 5.4 of ``docs/design/tessera_quality_prefill_experiment.md``.
-
 ``coverage_first_v1`` is the experiment's *initial* screen policy, and its
 defining property is negative: **it never prunes**. It retains the mandatory
 boundary and control candidates, the frozen per-stratum interior draw, and at

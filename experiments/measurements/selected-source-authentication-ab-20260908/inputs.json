@@ -7,7 +7,7 @@
     "text_sha256": "aee724fa58bfbdeb3fc6803297fb6bab27b203d7c40b39ddef9b9770e5d52fe5"
   },
   "calibration_input": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/exact-calibration-input-01/calibration_tokens.safetensors",
+    "path": "glm-canonical-census-20260908/exact-calibration-input-01/calibration_tokens.safetensors",
     "sha256": "9cd1fa129f249abd80d22efaeb8bc7e8b2d3b4252f173a8c6f2b2e496a4f8329"
   },
   "capture": {
@@ -16,7 +16,7 @@
     "status": "AWAIT_ORIGINAL_COMPLETE_CAPTURE"
   },
   "census": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/workspace/census.json",
+    "path": "glm-canonical-census-20260908/workspace/census.json",
     "sha256": "b63f7bf6c4320714b4ceb38fbd6996e032e0f0c9b82ac2a30a8337d846e358fd"
   },
   "container": {

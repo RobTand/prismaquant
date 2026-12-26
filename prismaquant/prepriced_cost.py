@@ -1,7 +1,7 @@
 """Read-only preflight for an explicitly supplied pipeline cost table.
 
 This is an intake gate, not a new cost producer or an acceptance override.
-The existing schema, currency, research-provenance and Tessera Hessian owners
+The existing schema, currency, research-provenance and Hessian owners
 decide their own contracts. Model references match exactly. Native FP8 cells
 also require their measured source binding or a validated independent joint
 or sparse-anchor source contract. Allocator and export gates still own
@@ -54,8 +54,8 @@ def _require_sha256(value: Any, *, where: str) -> str:
 def _model_binding(payload: Mapping, model: str) -> dict[str, Any]:
     """Follow the metadata edges written by existing cost producers only.
 
-    Monolithic/incremental cost writes ``meta.model``; AURA, the Tessera
-    campaign and empirical expert cost write ``provenance.model``. Incremental
+    Monolithic/incremental cost writes ``meta.model``; AURA and
+    empirical expert cost write ``provenance.model``. Incremental
     merge retains each shard's metadata in ``meta.shards`` (including its
     ``incremental_shard`` stamp). Production render wraps its baseline metadata
     in ``meta.baseline_meta``. No model-name or source-path heuristic is used.
@@ -336,9 +336,14 @@ def validate_prepriced_cost(
         hessian.pop("row_capture_sha256", None)
         binding = _model_binding(payload, model)
         validate_native_cost_source_for_model(payload, model=model, where=str(source))
-        usable = sum(
-            "error" not in row
-            for rows in payload["costs"].values() for row in rows.values())
+        usable = 0
+        for name, rows in payload["costs"].items():
+            for fmt, row in rows.items():
+                if "error" in row:
+                    continue
+                if "currency" in row and row["currency"] != currency["expected_currency"]:
+                    raise ValueError(f"{name}/{fmt}: currency {row['currency']!r} conflicts with {cost_mode}")
+                usable += 1
         if not usable:
             raise ValueError("costs contains no usable cost rows; an external override cannot supply measurements")
         formats = sorted({fmt for rows in payload["costs"].values() for fmt in rows})
@@ -364,7 +369,7 @@ def validate_prepriced_cost(
         "units": len(payload["costs"]),
         "usable_rows": usable,
         "currency": currency,
-        "tessera_hessian_identity": hessian,
+        "hessian_identity": hessian,
         "model_binding": binding,
     }
 

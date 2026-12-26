@@ -20,14 +20,14 @@ from prismaquant import joint_layer_quanta as jl
 from prismaquant.joint_layer_quanta import _windows_by_layer
 
 
-JOINT_PANEL = "/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/allocation/joint-panel"
+JOINT_PANEL = "/mnt/shared/pq-measurements/glm-campaign-takeover-20260913/allocation/joint-panel"
 OUTPUT_ROOT = os.path.join(
     JOINT_PANEL, "complete-512-seed237.executed-group.r607.a2v4.encoder-reuse-02")
 PLAN_PATH = os.path.join(
     JOINT_PANEL, "complete-512-seed237.executed-group.r607.a2v4.encoder-reuse-02.plan.json")
 PREPARED_PATH = os.path.join(OUTPUT_ROOT, "prepare", "prepared.json")
 MANIFEST_PATH = os.path.join(
-    OUTPUT_ROOT, "data-manifests", "prismaquant.tessera_joint_aura.run.json.gz")
+    OUTPUT_ROOT, "data-manifests", "prismaquant.joint_cost_quantum.run.json.gz")
 
 # The plan pin tracks the accepted takeover (manifest produced_by.plan_sha256,
 # issue #839). The retired hostcap32 plan below carries only the sealed
@@ -137,11 +137,11 @@ def _synthetic_inputs():
         "entry_count": len(entries),
         "total_bytes": total,
         "annotations": {
-            "entry_point": "prismaquant.tessera_joint_aura:run",
+            "entry_point": "prismaquant.joint_cost_quantum:run",
             "plan_sha256": "0" * 64,
             "layers": [0, 1],
             "campaign_scope": {"schema": "s", "kind": "fixture"},
-            "argv": ["python3", "-m", "prismaquant.tessera_joint_aura", "run",
+            "argv": ["python3", "-m", "prismaquant.joint_cost_quantum", "run",
                      "--prepared", "/mnt/shared/inputs/prepared.json",
                      "--prepared-sha256", "1" * 64],
             "phases": phases,
@@ -402,7 +402,7 @@ def test_real_plan_adjoint_manifest():
     assert running == head_end
     # Stage A takes its head from the prepared completion (PQ #1051), so
     # the head keeps the parent's entries less the head walk's reads.
-    from prismaquant.tessera_joint_aura import head_walk_read_set, is_head_walk_read
+    from prismaquant.joint_head_walk_quanta import head_walk_read_set, is_head_walk_read
     read_set = head_walk_read_set(_load_plan()["inputs"])
     parent_head = parent["entries"][:head_count]
     kept = [e for e in parent_head if not is_head_walk_read(e["path"], read_set)]

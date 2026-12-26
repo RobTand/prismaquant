@@ -13,19 +13,19 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5111607142857144,
           "memory_bytes": 6443008,
           "predicted_dloss": 0.006304780365598535
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R1024",
+          "fmt": "PQ_FP8_R1024",
           "bits_per_param": 4.011160714285714,
           "memory_bytes": 7360512,
           "predicted_dloss": 0.001804353518227313
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R1152",
+          "fmt": "PQ_FP8_R1152",
           "bits_per_param": 4.511160714285714,
           "memory_bytes": 8278016,
           "predicted_dloss": 0.0007034233101471547
@@ -43,7 +43,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5111607142857144,
           "memory_bytes": 6443008,
           "predicted_dloss": 0.00122667058257037
@@ -61,13 +61,13 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5390625,
           "memory_bytes": 1855488,
           "predicted_dloss": 0.004566241945956486
         },
         {
-          "fmt": "TESSERA_BF16_K1_R1024",
+          "fmt": "PQ_BF16_R1024",
           "bits_per_param": 4.0703125,
           "memory_bytes": 2134016,
           "predicted_dloss": 0.00029748423740553554
@@ -85,13 +85,13 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5390625,
           "memory_bytes": 1855488,
           "predicted_dloss": 0.0010260786803534343
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R1152",
+          "fmt": "PQ_FP8_R1152",
           "bits_per_param": 4.5390625,
           "memory_bytes": 2379776,
           "predicted_dloss": 0.0006637849603100441
@@ -109,25 +109,25 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5390625,
           "memory_bytes": 1855488,
           "predicted_dloss": 0.0117397572653755
         },
         {
-          "fmt": "TESSERA_BF16_K1_R896",
+          "fmt": "PQ_BF16_R896",
           "bits_per_param": 3.5703125,
           "memory_bytes": 1871872,
           "predicted_dloss": 0.0023402171734250264
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R1024",
+          "fmt": "PQ_FP8_R1024",
           "bits_per_param": 4.0390625,
           "memory_bytes": 2117632,
           "predicted_dloss": 0.0008918009082313055
         },
         {
-          "fmt": "TESSERA_BF16_K1_R1152",
+          "fmt": "PQ_BF16_R1152",
           "bits_per_param": 4.5703125,
           "memory_bytes": 2396160,
           "predicted_dloss": 0.0004398715591219914
@@ -145,19 +145,19 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5390625,
           "memory_bytes": 1855488,
           "predicted_dloss": 0.016354091080306443
         },
         {
-          "fmt": "TESSERA_BF16_K1_R896",
+          "fmt": "PQ_BF16_R896",
           "bits_per_param": 3.5703125,
           "memory_bytes": 1871872,
           "predicted_dloss": 0.0016861841011920693
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R1024",
+          "fmt": "PQ_FP8_R1024",
           "bits_per_param": 4.0390625,
           "memory_bytes": 2117632,
           "predicted_dloss": 0.0013209105190431151
@@ -175,13 +175,13 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5390625,
           "memory_bytes": 1855488,
           "predicted_dloss": 0.004822636637908629
         },
         {
-          "fmt": "TESSERA_BF16_K1_R896",
+          "fmt": "PQ_BF16_R896",
           "bits_per_param": 3.5703125,
           "memory_bytes": 1871872,
           "predicted_dloss": 0.0003802799663727677
@@ -199,19 +199,19 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5390625,
           "memory_bytes": 1855488,
           "predicted_dloss": 0.011414626003454399
         },
         {
-          "fmt": "TESSERA_BF16_K1_R896",
+          "fmt": "PQ_BF16_R896",
           "bits_per_param": 3.5703125,
           "memory_bytes": 1871872,
           "predicted_dloss": 0.0010298967008860451
         },
         {
-          "fmt": "TESSERA_BF16_K1_R1024",
+          "fmt": "PQ_BF16_R1024",
           "bits_per_param": 4.0703125,
           "memory_bytes": 2134016,
           "predicted_dloss": 0.0005660441150281701
@@ -229,7 +229,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5438988095238093,
           "memory_bytes": 156073984,
           "predicted_dloss": 0.0010489913931271612
@@ -247,7 +247,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5438988095238093,
           "memory_bytes": 156073984,
           "predicted_dloss": 0.0009903385281851888
@@ -265,7 +265,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5438988095238093,
           "memory_bytes": 156073984,
           "predicted_dloss": 0.000975168255508065
@@ -283,7 +283,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5438988095238093,
           "memory_bytes": 156073984,
           "predicted_dloss": 0.001510986977513534
@@ -301,7 +301,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5438988095238093,
           "memory_bytes": 156073984,
           "predicted_dloss": 0.0008176509260202327
@@ -319,7 +319,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5438988095238093,
           "memory_bytes": 156073984,
           "predicted_dloss": 0.0005798116623155694
@@ -337,7 +337,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5438988095238093,
           "memory_bytes": 156073984,
           "predicted_dloss": 0.001417692148961959
@@ -355,7 +355,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5438988095238093,
           "memory_bytes": 156073984,
           "predicted_dloss": 0.0011552693679756
@@ -373,7 +373,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5438988095238093,
           "memory_bytes": 156073984,
           "predicted_dloss": 0.0006601255254514348
@@ -391,7 +391,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5438988095238093,
           "memory_bytes": 156073984,
           "predicted_dloss": 0.0009712827259834322
@@ -409,7 +409,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5438988095238093,
           "memory_bytes": 156073984,
           "predicted_dloss": 0.008626966777560422
@@ -427,7 +427,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5438988095238093,
           "memory_bytes": 156073984,
           "predicted_dloss": 0.0011852857690366717
@@ -445,7 +445,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5438988095238093,
           "memory_bytes": 156073984,
           "predicted_dloss": 0.0006852360763392278
@@ -463,7 +463,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5438988095238093,
           "memory_bytes": 156073984,
           "predicted_dloss": 0.0005865597754269874
@@ -481,7 +481,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5438988095238093,
           "memory_bytes": 156073984,
           "predicted_dloss": 0.0007415927362775366
@@ -499,7 +499,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5438988095238093,
           "memory_bytes": 156073984,
           "predicted_dloss": 0.00832176817320481
@@ -517,7 +517,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5438988095238093,
           "memory_bytes": 156073984,
           "predicted_dloss": 0.0046356053370413715
@@ -535,7 +535,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5438988095238093,
           "memory_bytes": 156073984,
           "predicted_dloss": 0.008839667490985737
@@ -553,7 +553,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5438988095238093,
           "memory_bytes": 156073984,
           "predicted_dloss": 0.002768939557967569
@@ -571,7 +571,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5438988095238093,
           "memory_bytes": 156073984,
           "predicted_dloss": 0.0025994202463908204
@@ -589,7 +589,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5438988095238093,
           "memory_bytes": 156073984,
           "predicted_dloss": 0.0029779786669550594
@@ -607,7 +607,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5438988095238093,
           "memory_bytes": 156073984,
           "predicted_dloss": 0.0029535343819712453
@@ -625,7 +625,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5167410714285716,
           "memory_bytes": 12906496,
           "predicted_dloss": 0.005640354487604853
@@ -643,13 +643,13 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5167410714285716,
           "memory_bytes": 12906496,
           "predicted_dloss": 0.014150081178882954
         },
         {
-          "fmt": "TESSERA_BF16_K1_R1024",
+          "fmt": "PQ_BF16_R1024",
           "bits_per_param": 4.025669642857143,
           "memory_bytes": 14774272,
           "predicted_dloss": 0.0106168963347829
@@ -667,7 +667,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5703125,
           "memory_bytes": 2807808,
           "predicted_dloss": 0.01075845580400904
@@ -685,7 +685,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5703125,
           "memory_bytes": 2807808,
           "predicted_dloss": 0.00477868836974173
@@ -703,7 +703,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5703125,
           "memory_bytes": 2807808,
           "predicted_dloss": 0.008174959412094595
@@ -721,7 +721,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5703125,
           "memory_bytes": 2807808,
           "predicted_dloss": 0.01999972752863082
@@ -739,7 +739,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5703125,
           "memory_bytes": 2807808,
           "predicted_dloss": 0.009044566423585611
@@ -757,7 +757,7 @@
           "predicted_dloss": 0.0
         },
         {
-          "fmt": "TESSERA_E4M3_K1_R896",
+          "fmt": "PQ_FP8_R896",
           "bits_per_param": 3.5703125,
           "memory_bytes": 2807808,
           "predicted_dloss": 0.02458035252275414

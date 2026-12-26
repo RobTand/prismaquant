@@ -148,13 +148,13 @@ def test_command_matches_the_documented_lane_harness():
 # --------------------------------------------------------------------------
 def test_export_and_format_only_lanes_are_declared():
     assert set(lane_spec_names()) == {
-        "compressed_tensors", "gguf", "tessera", "pqx"}
+        "compressed_tensors", "gguf", "pqx"}
     containers = {s.export_container for s in all_lane_specs()}
-    assert containers == {"compressed-tensors", "gguf", "tessera", "pqx"}
+    assert containers == {"compressed-tensors", "gguf", "pqx"}
 
 
 @pytest.mark.parametrize(
-    "container", ["compressed-tensors", "gguf", "tessera", "pqx"])
+    "container", ["compressed-tensors", "gguf", "pqx"])
 def test_every_lane_declares_the_four_things(container):
     spec = lane_spec_for_container(container)
     assert spec.endpoint.kind in {"openai", "llama_server", "none"}
@@ -200,8 +200,10 @@ def test_compressed_serve_command_launches_checkpoint_binding():
     spec = lane_spec_for_container("compressed-tensors")
     cmd = spec.render_serve_command(
         NAME="fixture", MODEL="/dqruns/model", SERVED_NAME="alias", MAXLEN="2048", UTIL="0.5",
+        VLLM_IMAGE="fixture/vllm:cpu",
     )
     start = cmd.index("python3")
+    assert cmd[start - 1] == "fixture/vllm:cpu"
     mount = cmd.index("/home/rob/prismaquant:/repo:ro")
     env = cmd.index("PYTHONPATH=/repo")
     assert cmd[mount - 1] == "-v" and mount < start
@@ -238,28 +240,11 @@ def test_gguf_lane_names_the_llama_perplexity_adapter():
     assert callable(getattr(mod, attr))
 
 
-def test_native_and_plugin_share_the_endpoint_agnostic_ship_gate():
-    """The R16 finding in one assertion: a plugin lane is wiring, not
-    capability — both lanes run the SAME ship-gate script on the SAME
-    endpoint kind.
-
-    Renamed from `test_native_and_cb_share_...` on 2026-09-02 and re-pointed
-    from `nvfp4_cb` to `tessera`. The finding is about lane-shape, not about
-    which plugin, so it survives the Gridbook retirement
-    (archive/gridbook_lane_2026-09-02/) with its subject intact — and Tessera
-    is the plugin lane it now has to hold for.
-    """
+def test_native_and_format_only_lanes_share_the_gold_kl_runner():
     native = load_lane_spec("compressed_tensors")
-    plugin = load_lane_spec("tessera")
+    plugin = load_lane_spec("pqx")
     assert native.endpoint.kind == plugin.endpoint.kind == "openai"
-    assert (native.gate("ship_gate.ppl_p99nll").runner
-            == plugin.gate("ship_gate.ppl_p99nll").runner)
-
-
-# `test_cb_gold_ppl_runner_names_offline_wikitext_input` was deleted on
-# 2026-09-02. It pinned the `gold.ppl` gate runner of the `nvfp4_cb` lane spec,
-# specifically that it carried `--dsv4-gridbook-contract` and offline
-# `--wikitext-inputs`. That lane spec is in archive/gridbook_lane_2026-09-02/
-# and the `--dsv4-gridbook-contract` flag went with it; no surviving lane
-# declares a `gold.ppl` gate, so the assertion has no subject rather than a
-# new home.
+    assert native.gate("gold.kl").runner == plugin.gate("gold.kl").runner == "tools/measure_vllm_full_kl.py"
+    assert native.gate("ship_gate.ppl_p99nll").shipcard_slot == "ship_gate"
+    assert plugin.gate("ship_gate.ppl_p99nll") is None
+    assert not plugin.wired_architectures

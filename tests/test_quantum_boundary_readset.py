@@ -29,7 +29,7 @@ from prismaquant.joint_layer_quanta import (ADJOINT_CAPTURE_SCHEMA, MANIFEST_SCH
 from prismaquant.perturbed_x_cache import write_exact_activation_cache_entry
 
 RECOVERY_RECORDS = (
-    "/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913"
+    "/mnt/shared/pq-measurements/glm-campaign-takeover-20260913"
     "/allocation/joint-panel/stage-a-recovery-20260920/records")
 STRIDED = [8]
 N_PROBES = 2

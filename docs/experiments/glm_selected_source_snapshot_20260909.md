@@ -67,7 +67,7 @@ whole-host electrical power.
 ## Evidence and validation
 
 Artifacts live under
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/selected-source-snapshot-optimization-03/`:
+`glm-canonical-census-20260908/selected-source-snapshot-optimization-03/`:
 `plan.json`, `native/result.json`, `native-analysis.json`,
 `native-power-window.json`, per-arm profiles and parity records, and
 `native-cas-source-audit.json`. The analysis script used is retained beside this

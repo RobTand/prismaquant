@@ -1,10 +1,10 @@
 """Build joint campaign fixtures for kept runtime tests."""
 
 from prismaquant.render_cache_paths import cache_weight_filename
-from prismaquant import tessera_campaign_scope as campaign_scope
+from prismaquant.cost_stage_checkpoint import MANIFEST_SCHEMA, UNIT_SCHEMA
+from prismaquant.joint_stage_b_head import RENDER_JOURNAL_STAGE
 
 import hashlib
-import importlib.util
 import json
 import pickle
 import shutil
@@ -19,13 +19,6 @@ if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
 
-#: The sealed replay frontier's own definitions, loaded the way the producer
-#: loads them: no ``prismaquant`` package, no GPU image.
-_replay_spec = importlib.util.spec_from_file_location(
-    "joint_replay_frontier",
-    ROOT / "prismaquant" / "joint_replay_frontier.py")
-replay_frontier = importlib.util.module_from_spec(_replay_spec)
-_replay_spec.loader.exec_module(replay_frontier)
 
 PREFIX = "model.language_model.layers."
 UNITS = {
@@ -36,15 +29,15 @@ UNITS = {
 #: wire blob is written into the same directory, because that is exactly how
 #: the frozen campaign looks: the row caches hold the whole menu and the joint
 #: pass opens only the anchors.
-MEASURED = ("TESSERA_BF16_K1_R832", "TESSERA_E4M3_K1_R1024")
-UNMEASURED = "TESSERA_E2M1_K2_R896"
+MEASURED = ("PQ_BF16_R832", "PQ_FP8_R1024")
+UNMEASURED = "PQ_FP4_R896"
 
 TENSOR_BYTES = 2 * (1 << 20)
 PRODUCED_BY = {"tool": "test", "commit": "0" * 40}
 
 
 def _wire_filename(qname: str, fmt: str) -> str:
-    return qname.replace(".", "__") + "__" + fmt + ".tessera"
+    return qname.replace(".", "__") + "__" + fmt + ".wire"
 
 
 def _write_unit_shard(parts: Path, qname: str, wire_bytes: dict) -> str:
@@ -59,7 +52,7 @@ def _write_unit_shard(parts: Path, qname: str, wire_bytes: dict) -> str:
     payload = pickle.dumps(state, protocol=pickle.HIGHEST_PROTOCOL)
     envelope = {
         "schema": 'prismaquant.cost_stage_checkpoint.unit.v1',
-        "stage": "Tessera campaign",
+        "stage": RENDER_JOURNAL_STAGE,
         "qname": qname,
         "identity_sha256": "1" * 64,
         "payload_sha256": hashlib.sha256(payload).hexdigest(),
@@ -116,7 +109,7 @@ def _workspace(scratch: Path) -> dict:
                      "groups": [f"g:{layer}"]})
     census = workspace / "census.json"
     census.write_text(json.dumps({
-        "schema": "prismaquant.tessera_campaign_census.v1",
+        "schema": "prismaquant.pact_campaign_census.v1",
         "model": str(model),
         # The draw, not just the window count: the campaign scope binds which
         # corpus revision and tokenizer ids the calibration windows came from.
@@ -130,7 +123,7 @@ def _workspace(scratch: Path) -> dict:
     }))
     campaign_plan = workspace / "plan.json"
     campaign_plan.write_text(json.dumps({
-        "schema": "prismaquant.tessera_campaign_plan.v1",
+        "schema": "prismaquant.pact_campaign_plan.v1",
         "model": str(model),
         "census": str(census),
         "calibration_cache": {"path": str(capture_manifest)},
@@ -168,7 +161,7 @@ def _workspace(scratch: Path) -> dict:
     checkpoint = merged / "cost.anchors.json"
     checkpoint.write_text(json.dumps({
         "schema": 'prismaquant.cost_stage_checkpoint.manifest.v1',
-        "stage": "Tessera campaign",
+        "stage": RENDER_JOURNAL_STAGE,
         "units": checkpoint_units,
     }))
 
@@ -185,7 +178,7 @@ def _workspace(scratch: Path) -> dict:
     output_root = scratch / "joint-01"
     plan = scratch / "plan.inputs-resolved.json"
     plan.write_text(json.dumps({
-        "schema": 'prismaquant.tessera_joint_aura.plan.v1',
+        "schema": 'prismaquant.joint_aura.plan.v1',
         "model": str(model),
         "output_root": str(output_root),
         "calibration_input": {"path": str(calibration), "sha256": digest(calibration)},
@@ -215,10 +208,9 @@ def _workspace(scratch: Path) -> dict:
     # The campaign identity is fixed outside the plan: a joint submission names
     # the campaign it belongs to, and the plan's own bound census cannot show
     # that by itself.
-    scope = campaign_scope.joint_campaign_scope(json.loads(plan.read_text()))
+    scope = json.loads(plan.read_text())["inputs"]
     campaign_identity = scratch / "campaign-identity.json"
-    campaign_identity.write_text(json.dumps(campaign_scope.campaign_identity(scope),
-                                            sort_keys=True))
+    campaign_identity.write_text(json.dumps(scope, sort_keys=True))
     return {"plan": plan, "workspace": workspace, "wire_dir": wire_dir,
             "checkpoint": checkpoint, "parts": parts, "names": names,
             "shard": shard, "captures": captures, "model": model,
@@ -276,7 +268,7 @@ def workspace_with_sealed_checkpoint(scratch):
     checkpoint = Path(fixture["checkpoint"])
     document = json.loads(checkpoint.read_text())
     identity = {
-        "campaign_schema": "prismaquant.tessera_joint_cost.v1",
+        "campaign_schema": "prismaquant.joint_cost.v1",
         "currency": "fixture",
         "units": sorted(fixture["names"]),
         "prismaquant_source_sha256": "a" * 64,
@@ -290,10 +282,8 @@ def workspace_with_sealed_checkpoint(scratch):
     plan["inputs"]["merged_checkpoint"]["sha256"] = hashlib.sha256(
         checkpoint.read_bytes()).hexdigest()
     plan_path.write_text(json.dumps(plan))
-    fixture["scope"] = campaign_scope.joint_campaign_scope(
-        json.loads(plan_path.read_text()))
-    Path(fixture["campaign_identity"]).write_text(json.dumps(
-        campaign_scope.campaign_identity(fixture["scope"]), sort_keys=True))
+    fixture["scope"] = plan["inputs"]
+    Path(fixture["campaign_identity"]).write_text(json.dumps(fixture["scope"], sort_keys=True))
     return fixture, document["identity_sha256"]
 
 
@@ -317,8 +307,8 @@ def plant_journal(fixture, completed, *, checkpoint_sha256, roster=None):
             continue
         payload = pickle.dumps({"fixture": name}, protocol=pickle.HIGHEST_PROTOCOL)
         envelope = {
-            "schema": replay_frontier.JOURNAL_UNIT_SCHEMA,
-            "stage": replay_frontier.QUALIFICATION_STAGE,
+            "schema": UNIT_SCHEMA,
+            "stage": RENDER_JOURNAL_STAGE,
             "qname": name,
             "identity_sha256": identity_sha256,
             "payload_sha256": hashlib.sha256(payload).hexdigest(),
@@ -327,8 +317,8 @@ def plant_journal(fixture, completed, *, checkpoint_sha256, roster=None):
         (journal / relative).write_bytes(
             pickle.dumps(envelope, protocol=pickle.HIGHEST_PROTOCOL))
     (journal / "manifest.json").write_text(json.dumps({
-        "schema": replay_frontier.JOURNAL_MANIFEST_SCHEMA,
-        "stage": replay_frontier.QUALIFICATION_STAGE,
+        "schema": MANIFEST_SCHEMA,
+        "stage": RENDER_JOURNAL_STAGE,
         "identity_sha256": identity_sha256,
         "identity": identity,
         "units": units,
@@ -346,7 +336,7 @@ def _prepared_fixture(scratch):
     cache = scratch / "production.pkl"
     cache.write_bytes(b"p" * 5000)
     prepared.write_text(json.dumps({
-        "schema": 'prismaquant.tessera_joint_aura.prepared.v3',
+        "schema": 'prismaquant.joint_aura.prepared.v3',
         "status": "complete",
         "production_cache": {"path": str(cache), "sha256": None},
     }))

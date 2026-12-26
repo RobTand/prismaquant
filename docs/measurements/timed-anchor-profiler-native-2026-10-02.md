@@ -56,7 +56,7 @@ so root explicitly approved the existing 2.11 native environment for this
 control. No install, rebuild or host-service change occurred.
 
 Before CUDA, published `pbtest_pins.check_pins` verified the installed
-PrismaBuild Git commit `95a59051d48cda82eea7927f31870c6c862d7174` and Tessera
+PrismaBuild Git commit `95a59051d48cda82eea7927f31870c6c862d7174` and producer
 `b40c93cb73745097e57a1ba4cf5b9eee166c759a`, their RECORD bytes and import
 ownership. The driver refused a different Torch/CUDA or observer/test digest.
 
@@ -77,7 +77,7 @@ result is `294172c29529a2b2e958b219d5d20df69c3eee8d57f38169c0c83e24bed1f72e`,
 
 Raw trace/result/progress/profile text, both-host Netdata JSONL, Python
 stack/IO samples, runtime identity, JUnit and summary are under
-`/mnt/shared/tessera-measurements/pq-serving-instrumentation-20261002/native-window/`.
+`pq-serving-instrumentation-20261002/native-window/`.
 The driver is retained beside that directory as `native_window_1245.py`.
 It invoked only
 `test_native_timed_cuda_window_excludes_later_work` and

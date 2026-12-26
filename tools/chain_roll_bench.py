@@ -219,7 +219,7 @@ def cmd_host(args) -> int:
              "--arm", f"base={base}", "--arm", "head=/workspace",
              "--out", str(scratch / "out"), "--scratch", str(scratch),
              *args.drive_args]
-    command = [sys.executable, "-m", "tools.tessera_campaign_container",
+    command = [sys.executable, "-m", "prismaquant.pact_campaign_container",
                "--spec", args.spec, "--", *drive]
     return subprocess.run(command).returncode
 

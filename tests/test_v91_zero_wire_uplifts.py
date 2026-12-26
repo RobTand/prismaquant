@@ -1,14 +1,9 @@
-"""v91 zero-wire uplifts (#6457): tiered routed DP, BF16_K1 R640/R896, LDLQ sigma, routed Hessian eps, unpacked 4K.
+"""v91 zero-wire uplifts (#6457): tiered routed DP, LDLQ sigma, routed Hessian eps, unpacked 4K.
 
 One CPU, under 512 MiB. Expected values are hand-derived in each test, not recomputed by the module under test.
 """
-from contextlib import contextmanager
-from dataclasses import asdict, replace
 from fractions import Fraction
-from functools import partial
 from itertools import product
-from types import SimpleNamespace
-from unittest.mock import Mock
 import math
 import pickle
 import zlib
@@ -16,17 +11,13 @@ import zlib
 import numpy as np
 import pytest
 import torch
-from safetensors.torch import save, save_file
 
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
-from prismaquant.pact_campaign_io import DEFAULT_MOE_HESSIAN_EPS, campaign_json, routed_hessian_policy, write
+from prismaquant.pact_campaign_io import DEFAULT_MOE_HESSIAN_EPS, routed_hessian_policy, write
 from prismaquant.pact_routed_tiered_dp import (
     DEFAULT_MIN_RUNG_Q256, DEFAULT_PRIOR_BETA, TieredDPConfig, default_target_rungs, solve_tiered_frontier,
     solve_tiered_per_expert_dp)
 from tests.pact_campaign_checkout import put  # noqa: F401
-from tests.pact_mixed_fixtures import backing, routed_case, routed_catalog_and_times, seal
-from tests.pact_timing_fixtures import pin_measured_tuples
-from tests.pact_v2_fixtures import BF, D, FP4
 
 TIERS = (512, 640, 768)
 
@@ -162,341 +153,6 @@ def test_uneven_tiers_skip_unreachable_targets():
             solve_tiered_per_expert_dp(mass, b2, 640, TieredDPConfig((512, 768, 896)))
 
 
-def _tiered(**fields):
-    from prismaquant.pact_v2_mixed_domain import mixed_spec_from_json
-    return mixed_spec_from_json(dict(kind="routed_mixed", granularity="tiered_dp", **fields))
-
-
-def test_tiered_spec_json_is_fail_closed():
-    from prismaquant.pact_v2_mixed_domain import RoutedMixedSpec
-
-    spec = _tiered(tier_rungs=[768, 1024], target_rungs=[896], tier_mode="routing_only")
-    assert (spec.tier_rungs, spec.target_rungs, spec.tier_config().tier_mode) == ((768, 1024), (896,), "routing_only")
-    assert _tiered().tier_config() == TieredDPConfig()
-    for bad in (dict(tier_rungs=[384, 640]), dict(tier_rungs=[512, True]), dict(tier_rungs="512"),
-                dict(target_rungs=[640.0]), dict(prior_beta=2)):
-        with pytest.raises(ValueError):
-            _tiered(**bad)
-    with pytest.raises(ValueError, match="granularity tiered_dp"):
-        RoutedMixedSpec("expert_strata", tier_rungs=(512, 640))
-
-
-TIER_DEFAULTS = dict(tier_rungs=None, tier_mode="full", prior_beta=DEFAULT_PRIOR_BETA,
-                     min_rung_q256=DEFAULT_MIN_RUNG_Q256, max_cold_p95_mult=None, target_rungs=None)
-
-
-@pytest.mark.parametrize("key,value", TIER_DEFAULTS.items())
-def test_explicit_tier_defaults_require_tiered_dp(key, value):
-    from prismaquant.pact_v2_mixed_domain import RoutedMixedSpec, mixed_spec_from_json
-
-    fields = {key: value}
-    reason = "tiered_dp fields require granularity tiered_dp"
-    with pytest.raises(ValueError, match=reason):
-        RoutedMixedSpec("per_expert", **fields)
-    with pytest.raises(ValueError, match=reason):
-        mixed_spec_from_json(dict(kind="routed_mixed", granularity="per_expert", **fields))
-    assert RoutedMixedSpec("tiered_dp", **fields) == _tiered()
-
-
-@pytest.mark.parametrize("granularity", ["per_expert", "tiered_dp"])
-def test_routed_spec_public_defaults_survive_pickle(granularity):
-    from prismaquant.pact_v2_mixed_domain import RoutedMixedSpec, mixed_spec_from_json
-
-    spec = RoutedMixedSpec(granularity)
-    assert spec == mixed_spec_from_json(dict(kind="routed_mixed", granularity=granularity))
-    assert asdict(spec) == dict(granularity=granularity, max_strata=4, max_extensions=8_000_000,
-                                max_dominance_checks=8_000_000, **TIER_DEFAULTS)
-    assert pickle.loads(pickle.dumps(spec)) == spec
-
-
-def test_tiered_spec_prices_binds_and_frames(tmp_path):
-    from prismaquant.pact_v2_mixed_domain import compose_routed_moe_mixed_options, compose_spec_menus
-
-    # Two BF16 experts, routed 1:2. B2 at R768 is 1+2+3 = 6 and 4+5+6 = 15; R1024 is free. The one R896 target
-    # moves one expert up; the hotter, more sensitive expert 1 wins.
-    receipt, _, (use,), losses, blobs, resident = routed_case(tmp_path, BF, 2, True)
-    module, members = use.module, use.members
-    op = receipt.scope.operators[use.operator]
-    low, high = op.candidate(768), op.candidate(1024)
-    wire, times = routed_catalog_and_times(receipt, [use], blobs)
-    spec = _tiered(tier_rungs=[768, 1024])
-    menu, = compose_spec_menus(spec, receipt, module, members, "input", losses, wire, blobs, times)
-    option, = menu.options
-    assert option.assignment == dict.fromkeys(members[:3], low) | dict.fromkeys(members[3:], high)
-    assert Fraction(option.loss) == 6 and option.time_source == "routed_class_additive_v1"
-    assert option.resident_bytes == (resident([(768, 768), (1024, 1024)]),)
-    assert menu.admitted_formats == dict.fromkeys(members, frozenset((low, high)))
-    masked, = compose_spec_menus(_tiered(tier_rungs=[768, 1024], target_rungs=[768, 896]), receipt,
-                                 module, members, "input", losses, wire, blobs, times, excluded_cells={(members[0], low)})
-    alternative, = masked.options
-    assert alternative.assignment == dict.fromkeys(members[:3], high) | dict.fromkeys(members[3:], low)
-    assert Fraction(alternative.loss) == 15
-    compose = partial(compose_routed_moe_mixed_options, receipt, [use], losses, blobs, granularity="tiered_dp",
-                      wire_bytes=wire, isolated_phase_ms=times)
-    # The cold expert keeps R768 where its interpolated R896 reference is half as sensitive: 18 / 9 = 2.
-    assert compose(tier_config=TieredDPConfig((768, 1024), max_cold_p95_mult=2.0)).options == (option,)
-    assert compose(tier_config=TieredDPConfig((768, 1024), max_cold_p95_mult=1.5)).options == ()
-    assert compose(tier_config=TieredDPConfig((768, 1024), tier_mode="routing_only")).options == (option,)
-    with pytest.raises(ValueError, match="covers every tier rung"):
-        compose(tier_config=TieredDPConfig((768, 1280)))
-    with pytest.raises(ValueError, match="target_rungs"):
-        compose(tier_config=TieredDPConfig((768, 1024)), target_rungs=())
-    with pytest.raises(ValueError, match="granularity tiered_dp"):
-        compose_routed_moe_mixed_options(receipt, [use], losses, blobs, granularity="per_expert", wire_bytes=wire,
-                                         isolated_phase_ms=times, tier_config=TieredDPConfig((768, 1024)))
-
-    _bind_and_frame(tmp_path, receipt, losses, blobs, wire, times, spec, module, members, {768: low, 1024: high}, option)
-
-
-def _bind_and_frame(tmp_path, receipt, losses, blobs, wire, times, spec, module, members, fmts, option):
-    """Bind the priced tiered option through the physical schedule and frame its wires."""
-    from prismaquant.pact_campaign_mixed import modeled_frame, wire_cells
-    from prismaquant.pact_v2_block import BlockOption
-    from prismaquant.pact_v2_schedule_builder import BlockTopology, ModelTopology, build_physical_schedule
-
-    block = BlockTopology(0, module, module, members, "input", module,
-                          candidate_formats=tuple((str(q), fmt) for q, fmt in fmts.items()))
-    roles, catalog, costs = [], {}, {}
-    for m in members:
-        _, expert, projection = m.rsplit(".", 2)
-        roles.append(dict(role=projection, expert=int(expert), group="w2" if projection == "down_proj" else "w13",
-                          tensor=m + ".weight", rows=256, cols=256))
-        for fmt in fmts.values():
-            blob = bytes(blobs[m, fmt])
-            sha = bytes_sha256hex(blob)
-            catalog.setdefault(fmt, {})[m] = dict(blob_bytes=len(blob), blob_sha256=sha, source_wire_sha256=sha,
-                                                  rel_path=write(tmp_path, f"{m}-{fmt}.wire", blob)["path"])
-            costs.setdefault(m, {})[fmt] = dict(wire_sha256=sha, shape=[256, 256])
-    parts = {}
-    anchors, cells, headers = wire_cells(module, dict(roles=roles, source_layout="unpacked_per_expert"), block, [spec],
-                                         catalog, costs, wire, parts, directory=tmp_path)
-    priced = build_physical_schedule(ModelTopology((anchors,), ()), receipt, losses, wire, times,
-                                     mixed_specs={0: spec}, role_blob_bytes=parts, byte_scope="frames")
-    bound = next(BlockOption.from_json(o) for o in priced.schedule["blocks"][0]
-                 if o["time_source"] == "routed_class_additive_v1")
-    assert bound.assignment == option.assignment and bound.wire_bytes == option.wire_bytes
-    frame, local = modeled_frame(bound, members, cells, headers, module, 1)
-    assert local == [bound.wire_bytes] and sum(frame["projections"].values()) == bound.wire_bytes
-
-
-DP_TUPLE = (768, 768, 768, 1024, 1024, 1024)
-SPLIT_TUPLE = (768, 768, 1024, 1024, 1024, 1024)
-
-
-def _with_captures(root, ref, use, times, captures):
-    from tests.pact_mixed_fixtures import routed_size
-
-    raw = ref.read_json()
-    raw.pop("schema")
-    raw["checkpoint_rows"] = []
-    operators = raw["scope"]["operators"]
-    model, = raw["fused_models"]
-    for key, (rungs, ticks, fields) in captures.items():
-        op = operators[key] = dict(operators[use.operator], reference_rungs=list(rungs), launches={D: model["lane"]}, **fields)
-        pairs = list(zip(rungs[::3], rungs[2::3], strict=True))
-        raw["resident_inventory"].append(backing(key, use.module, "stack", routed_size(op["family"], pairs)))
-        times[D, key] = ticks
-    pin_measured_tuples(root, raw, [(D, [key], times[D, key]) for key in captures])
-    return seal(root, raw)[0]
-
-
-@pytest.mark.parametrize("measured,cap", [(True, None), (True, 2.0), (True, 1.5), (False, None)])
-def test_tiered_menu_prices_only_admitted_captures(tmp_path, monkeypatch, measured, cap):
-    from prismaquant import pact_v2_mixed_domain as mixed
-
-    receipt, ref, (use,), losses, blobs, _ = routed_case(tmp_path, BF, 2, True)
-    wire, times = routed_catalog_and_times(receipt, [use], blobs)
-    config = TieredDPConfig((768, 1024), max_cold_p95_mult=cap)
-    compose = partial(mixed.compose_routed_moe_mixed_options, operators=[use], b2_losses=losses, blob_bytes=blobs,
-                      wire_bytes=wire, isolated_phase_ms=times, granularity="tiered_dp", tier_config=config)
-    expected = compose(receipt)
-    # The cold expert's ratio is 2. A cap of 1.5 drops the only target but still charges one extension.
-    assert expected.tuple_extensions == 1 and len(expected.options) == int(cap != 1.5)
-    captures = {"split": (SPLIT_TUPLE, 105, {}), "off": ((512,) * 3 + (768,) * 3, 99, {})}
-    if measured:
-        captures["dp"] = (DP_TUPLE, 106, {})
-    receipt = _with_captures(tmp_path, ref, use, times, captures)
-    # R512 has neither B2 losses nor blobs. Eager composition must still refuse it.
-    with pytest.raises(ValueError, match="missing role blob bytes"):
-        compose(receipt, granularity="per_expert", tier_config=None)
-    price = Mock(wraps=mixed._routed_capture)
-    ticks = Mock(wraps=mixed._measured_ticks)
-    ordered = Mock(wraps=map)
-    monkeypatch.setattr(mixed, "_routed_capture", price)
-    monkeypatch.setattr(mixed, "_measured_ticks", ticks)
-    use_capture = measured and cap != 1.5
-    if use_capture:
-        option, = expected.options
-        exact = replace(option, operators=(replace(use, operator="dp"),), time_source="measured_whole_tuple")
-        expected = replace(expected, options=(exact,))
-    assert compose(receipt, ordered_map=ordered) == expected
-    if use_capture:
-        ordered.assert_called_once()
-        assert [task.identity for task in ordered.call_args.args[1]] == [DP_TUPLE]
-        assert [call.args[-1] for call in price.call_args_list] == [DP_TUPLE]
-        assert [call.args[1] for call in ticks.call_args_list] == [[DP_TUPLE]]
-    else:
-        ordered.assert_not_called()
-        price.assert_not_called()
-        ticks.assert_not_called()
-
-
-@pytest.mark.parametrize("family", [BF, FP4])
-def test_tiered_menu_matches_eager_pricing_and_profile_order(tmp_path, family):
-    from prismaquant.pact_v2_mixed_domain import ComposedBlockMenu, compose_routed_moe_mixed_options
-
-    receipt, ref, (use,), losses, blobs, _ = routed_case(tmp_path, family, 2, True)
-    wire, times = routed_catalog_and_times(receipt, [use], blobs)
-    captures = {"dp": (DP_TUPLE, 106, {}), "split": (SPLIT_TUPLE, 105, {})}
-    if family == FP4:
-        # The implicit group maps to the same format as the integer and sorts after it.
-        captures["implicit"] = (DP_TUPLE, 106, dict(default_scale_group_k=16))
-    receipt = _with_captures(tmp_path, ref, use, times, captures)
-    compose = partial(compose_routed_moe_mixed_options, receipt=receipt, operators=[use], b2_losses=losses,
-                      blob_bytes=blobs, wire_bytes=wire, isolated_phase_ms=times, granularity="tiered_dp",
-                      tier_config=TieredDPConfig((768, 1024)))
-    eager = compose(granularity="per_expert", tier_config=None)
-    op = receipt.scope.operators[use.operator]
-    prices = {tuple(o.assignment.values()): o for o in eager.options if o.time_source == "measured_whole_tuple"}
-    assert tuple(map(op.candidate, SPLIT_TUPLE)) in prices
-    exact = prices[tuple(map(op.candidate, DP_TUPLE))]
-    assert exact.operators[0].operator == ("implicit" if family == FP4 else "dp")
-    assert exact.phase_ms == {D: "106"}
-    expected = ComposedBlockMenu((exact,), 1, dict.fromkeys(use.members, frozenset(map(op.candidate, DP_TUPLE))))
-    assert compose() == expected
-
-    def transport(fn, tasks):
-        received = pickle.loads(pickle.dumps(tasks))
-        return pickle.loads(pickle.dumps(list(map(fn, received))))
-
-    assert compose(ordered_map=transport) == expected
-    with pytest.raises(ValueError, match="ordered map lost"):
-        compose(ordered_map=lambda fn, tasks: [])
-    unused = Mock(side_effect=AssertionError("no DP assignment to price"))
-    assert compose(target_rungs=(768,), ordered_map=unused) == replace(expected, options=())
-    with pytest.raises(ValueError, match="search_limit"):
-        compose(max_extensions=0, ordered_map=unused, tier_config=TieredDPConfig((768, 1024), max_cold_p95_mult=1.5))
-    with pytest.raises(ValueError, match="covers every tier rung"):
-        compose(tier_config=TieredDPConfig((512, 1024)), ordered_map=unused)
-    with pytest.raises(ValueError, match="no common routed domain"):
-        compose(receipt=replace(receipt, fused_models=()), ordered_map=unused)
-
-
-def test_tiered_menu_keeps_modeled_and_measured_options_in_target_order(tmp_path):
-    from prismaquant.pact_v2_mixed_domain import compose_routed_moe_mixed_options
-
-    receipt, ref, (use,), losses, blobs, _ = routed_case(tmp_path, BF, 4, True)
-    wire, times = routed_catalog_and_times(receipt, [use], blobs)
-    compose = partial(compose_routed_moe_mixed_options, operators=[use], b2_losses=losses, blob_bytes=blobs,
-                      wire_bytes=wire, isolated_phase_ms=times, granularity="tiered_dp", tier_config=TieredDPConfig((768, 1024)))
-    modeled = compose(receipt)
-    first, middle, last = modeled.options
-    # Targets R832, R896 and R960 promote experts 1, 3 and 2 in that order.
-    low, high = (768,) * 3, (1024,) * 3
-    captures = {"last": (low + high * 3, 106, {}), "first": (low + high + low * 2, 105, {})}
-    receipt = _with_captures(tmp_path, ref, use, times, captures)
-    first = replace(first, operators=(replace(use, operator="first"),), time_source="measured_whole_tuple")
-    last = replace(last, operators=(replace(use, operator="last"),), time_source="measured_whole_tuple")
-    assert modeled.tuple_extensions == 3
-    assert compose(receipt) == replace(modeled, options=(first, middle, last))
-
-
-def _three_tier_case(root):
-    """Three BF16 experts routed 1:2:3 over R512/R768/R1024; the routed lane admits two and three classes."""
-    from tessera.fused_frame import pack_fused
-    from tessera.serving.dispatch_spec import routed_class_launch_pair
-    from prismaquant.pact_v2_block import OperatorUse
-    from tests.pact_mixed_fixtures import controls, routed_size, setup_scope, trial
-    from tests.pact_timing_fixtures import held_out_capture, pin_timing_capture, routed_control_capture
-
-    module = "model.layers.0.mlp.experts"
-    roles = tuple(f"{module}.{e}.{p}" for e in range(3) for p in ("gate_proj", "up_proj", "down_proj"))
-    qs, hist, lane = (512, 768, 1024), (1, 2, 3), routed_class_launch_pair("value")
-    raw = setup_scope(root, module, roles, qs, lane=routed_class_launch_pair("value", uniform=True), experts=3)
-    w13, w2, overhead = {512: -2, 768: 0, 1024: 3}, {512: 1, 768: 0, 1024: -2}, {2: 5, 3: 7}
-
-    def ticks(pairs):  # the routed class-additive model's own prediction
-        total = sum(n * (w13[g] + w2[d]) for n, (g, d) in zip(hist, pairs))
-        return 100 + round(Fraction(total, sum(hist))) + overhead[len(set(pairs))]
-
-    def flat(pairs):
-        return [q for pair in pairs for q in pair]
-
-    two, three = [(768, 768), (1024, 1024), (1024, 1024)], [(512, 512), (768, 768), (1024, 1024)]
-    model = dict(kind="routed_class_additive_v1", operator=f"768/{module}", phase=D, lane=lane,
-                 predicate="executed_lane_and_routed_classes_v1", reference_q256=768, reference_ticks=100,
-                 covered_w13_rungs=qs, covered_w2_rungs=qs, class_count_bounds=(2, 3), routing_histogram=hist,
-                 w13_deltas=controls(lane, w13.items()), w2_deltas=controls(lane, w2.items()),
-                 class_overhead_ticks=controls(lane, overhead.items()),
-                 held_out=[trial(lane, flat(three), ticks(three))], evidence="routed-3")
-    model["held_out"][0]["aa_evidence"] = "routed-3"
-    raw["fused_models"] = [model]
-    capture = routed_control_capture(model["operator"], D, lane, 768, 100, [
-        *(("w13", q, 100 + t) for q, t in w13.items()), *(("w2", q, 100 + t) for q, t in w2.items()),
-        ("class_count", 2, ticks(two), dict(q=flat(two))), ("class_count", 3, ticks(three), dict(q=flat(three)))])
-    pin_timing_capture(root, raw, "routed-3", dict(routed_controls=[capture], held_out=[held_out_capture(model)]))
-    raw["resident_inventory"] = [backing(f"{q}/{module}", module, "stack", routed_size(BF, [(q, q)] * 3)) for q in qs]
-    table = bytes(1 << 15)  # one shared BF16 L14 table, as routed_case serves it
-    (root / "served-table").write_bytes(table)
-    for q in qs:
-        for i in range(len(roles)):
-            raw["evidence"][f"served_table.0.{module}.{BF}.bf16_unquantized.{i}.{q}"] = dict(
-                path="served-table", byte_count=len(table), sha256=bytes_sha256hex(table))
-    receipt, ref = seal(root, raw)
-    fmts = {q: receipt.scope.operators[f"{q}/{module}"].formats[0] for q in qs}
-    # Per-role B2 halves per rung; expert e's losses are 2**e times expert 0's.
-    losses = {r: {fmts[q]: 2 ** (i // 3) * (1024 - q) // 256 for q in qs} for i, r in enumerate(roles)}
-    blobs = {(r, fmts[q]): q // 256 for r in roles for q in qs}
-    wire = {(module, fmt): sum(len(pack_fused([(m.rsplit(".", 1)[-1], 256, bytes(blobs[m, fmt]))])) for m in roles)
-            for fmt in fmts.values()}
-    times = {(D, f"{q}/{module}"): 100 + w13[q] + w2[q] for q in qs}
-    return receipt, OperatorUse(f"768/{module}", module, roles), losses, blobs, wire, times, fmts, ref
-
-
-def test_three_class_tiered_spec_prices_binds_and_frames(tmp_path):
-    from prismaquant.pact_v2_mixed_domain import compose_spec_menus
-    from tests.pact_mixed_fixtures import routed_size
-
-    receipt, use, losses, blobs, wire, times, fmts, ref = _three_tier_case(tmp_path)
-    module, members = use.module, use.members
-    spec = _tiered(tier_rungs=[512, 768, 1024])
-    menu, = compose_spec_menus(spec, receipt, module, members, "input", losses, wire, blobs, times)
-    option, = menu.options
-    # The one default target R768 over three experts: cold expert 0 takes R512 and hot expert 2 R1024.
-    # Group B2 (512, 768, 1024) is (6, 3, 0), (12, 6, 0) and (24, 12, 0); the planned objective picks
-    # 6.9 + 6 + 0 over every other permutation and over the one-class tuple, which the lane does not admit.
-    assert option.assignment == {m: fmts[q] for m, q in zip(members, [q for q in (512, 768, 1024) for _ in range(3)])}
-    assert Fraction(option.loss) == 12 and option.time_source == "routed_class_additive_v1"
-    assert option.resident_bytes == (routed_size(BF, [(512, 512), (768, 768), (1024, 1024)]),)
-    assert menu.admitted_formats == dict.fromkeys(members, frozenset(fmts.values()))
-    _bind_and_frame(tmp_path, receipt, losses, blobs, wire, times, spec, module, members, fmts, option)
-
-    rungs = (512,) * 3 + (768,) * 3 + (1024,) * 3
-    measured = _with_captures(tmp_path, ref, use, times, {"three": (rungs, 107, {})})
-    actual, = compose_spec_menus(spec, measured, module, members, "input", losses, wire, blobs, times)
-    exact = replace(option, operators=(replace(use, operator="three"),), time_source="measured_whole_tuple")
-    assert actual == replace(menu, options=(exact,))
-
-
-# Deliverable 2: fractional BF16_K1 routed rungs.
-
-def test_bf16_k1_routed_r640_r896_have_attested_served_wires():
-    from prismaquant.activation_operators import resolve_activation_contract
-    from prismaquant.pact_continuous_surface import continuous_domain, sparse_pact_anchors
-    from prismaquant.tessera_formats import tessera_served_route_refusal, tessera_served_wire_recipe
-
-    family = "TESSERA_BF16_K1"
-    domain = continuous_domain(family, "routed_moe", resolve_activation_contract(family))
-    assert {640, 896} <= set(domain.rates) and {640, 896} <= set(sparse_pact_anchors(domain))
-    for q in (640, 896):
-        assert tessera_served_route_refusal(family, q, structure="routed_moe") is None
-        assert tessera_served_wire_recipe(family, q, structure="routed_moe") is not None
-    dense = continuous_domain("TESSERA_E4M3_K1", "dense", resolve_activation_contract("TESSERA_E4M3_K1"))
-    assert 896 in sparse_pact_anchors(dense)
-
-
-# Deliverable 3: topology-aware LDLQ sigma.
-
 def test_wire_damping_policy_is_planned_and_echoed_only():
     from prismaquant.pact_campaign_plan import RECOMMENDED_LDLQ_SIGMA, wire_damping_policy
 
@@ -517,56 +173,6 @@ def test_wire_damping_policy_is_planned_and_echoed_only():
 
 DENSE = dict(source_keys={"model.layers.0.o_proj": "model.layers.0.o_proj.weight"}, expert_units={}, stacks={})
 MOE = DENSE | dict(stacks={"moe": {}}, expert_units={"moe.0.w1": dict(tensor="moe.0.w1.weight")})
-
-
-def test_export_uses_only_the_wired_body_and_mtp_topologies():
-    from prismaquant.pact_campaign_plan import export_ldlq_sigma
-
-    assert export_ldlq_sigma(DENSE) is None and export_ldlq_sigma(MOE) is None
-    assert export_ldlq_sigma(DENSE | dict(ldlq_sigma="role_aware")) == (0.05, None)
-    assert export_ldlq_sigma(MOE | dict(ldlq_sigma={"dense": 0.5, "routed_moe": 0.5})) == (0.5, None)
-    assert export_ldlq_sigma(MOE | dict(ldlq_sigma={"dense": 1.0})) == (1.0, None)
-    routed_only = MOE | dict(source_keys={}, ldlq_sigma="role_aware")
-    assert export_ldlq_sigma(routed_only) == (1.0, None)
-    assert export_ldlq_sigma(MOE | dict(ldlq_sigma={"routed_moe": 0.25})) == (1.0, 0.25)
-    for plan in (MOE | dict(ldlq_sigma="role_aware"), MOE | dict(ldlq_sigma={"dense": 0.05}),
-                 DENSE | dict(mtp_plan=dict(stacks={"mtp.moe": {}}), ldlq_sigma="role_aware"),
-                 routed_only | dict(mtp_plan=dict(source_keys={"mtp.o_proj": "mtp.o_proj.weight"}))):
-        assert export_ldlq_sigma(plan) == (0.05, 1.0)
-    with pytest.raises(ValueError, match="ldlq_sigma requires"):
-        export_ldlq_sigma(dict(source_keys={}, stacks={}, ldlq_sigma="role_aware"))
-
-
-def test_supplied_export_records_the_planned_sigma():
-    from prismaquant.pact_campaign_plan import require_export_damping
-
-    def served(sigma):
-        return dict(activation_aware=dict(ldlq_sigma=sigma))
-
-    dense = DENSE | dict(ldlq_sigma={"dense": 0.05})
-    require_export_damping(dense, served(0.05))
-    require_export_damping(dense, served(0.05), dict(ldlq_sigma={"dense": 0.05}))
-    require_export_damping(MOE | dict(source_keys={}, ldlq_sigma="role_aware"), served(1))
-    for manifest in (served(1.0), served(True), served(None), served(math.nan), dict(activation_aware=None), {}):
-        with pytest.raises(ValueError, match="export ldlq_sigma"):
-            require_export_damping(dense, manifest)
-    mixed = MOE | dict(ldlq_sigma="role_aware")
-    pair = dict(activation_aware=dict(ldlq_sigma=0.05, routed_ldlq_sigma=1))
-    require_export_damping(mixed, pair)
-    for value in (None, 0.05, -1, True, math.inf, math.nan, "1"):
-        with pytest.raises(ValueError, match="routed_ldlq_sigma"):
-            require_export_damping(mixed, dict(activation_aware=dict(ldlq_sigma=0.05, routed_ldlq_sigma=value)))
-    with pytest.raises(ValueError, match="routed_ldlq_sigma"):
-        require_export_damping(mixed, served(0.05))
-    with pytest.raises(ValueError, match="unexpected export routed_ldlq_sigma"):
-        require_export_damping(dense, pair)
-    with pytest.raises(ValueError, match="differs from plan_inputs"):
-        require_export_damping(dense, served(0.05), dict(ldlq_sigma={"dense": 1.0}))
-    # A plan without the key admits a legacy checkpoint, a weights-only one and any recorded sigma, as before.
-    for manifest in ({}, dict(activation_aware=None), served(1.0), served(0.05)):
-        require_export_damping(MOE, manifest)
-    with pytest.raises(ValueError, match="differs from plan_inputs"):
-        require_export_damping(MOE, served(1.0), dict(ldlq_sigma="role_aware"))
 
 
 def _sigma_role(root, name, sigma=1.0, *, calibrated=True):
@@ -591,7 +197,7 @@ def test_wire_damping_reads_each_calibrated_wire_identity(tmp_path):
     check(MOE | dict(ldlq_sigma={"dense": 0.05}), 0.05)
     check(MOE | dict(ldlq_sigma="role_aware"), 0.05)
     check(MOE, 1.0)
-    check(MOE, None)  # a wire that records no sigma used Tessera's default
+    check(MOE, None)  # a wire that records no sigma used the default
     check(MOE, 1.0, calibrated=False)  # legacy unconfigured plans allow weights-only records
     # Only the verified embedding owner may omit calibration on a configured ldlq_sigma plan.
     emb_plan = MOE | dict(ldlq_sigma={"dense": 0.05}, embedding=dict(owner="model.embed_tokens"))
@@ -615,98 +221,6 @@ def test_wire_damping_reads_each_calibrated_wire_identity(tmp_path):
             check(plan, dense, expert)
 
 
-def test_stage1_and_join_wire_refuse_a_wire_at_another_sigma(tmp_path, put):
-    """A real-looking dense wire at Tessera's 1.0 under a plan pin and an echo that both say dense 0.05."""
-    from prismaquant.pact_campaign_jobs import wire_catalog_records
-    from prismaquant.pact_campaign_wire import stage1_wire_catalog
-
-    damping = {"dense": 0.05}
-    blocks = [dict(module=n, members=[n], candidate_formats=[["f", "f"]]) for n in ("model.layers.0.o_proj", "moe.0.w1")]
-    topo = put("topo", dict(blocks=blocks))
-    plan = MOE | dict(fixed_members={}, topology_sha256=topo["sha256"], ldlq_sigma=damping)
-    refs = dict(plan_inputs=put("plan", plan), topology=topo, source_files=put("files", {}), hessian_reference=put("fit", {}),
-                route_capture=put("routes", {}), routing_traces=put("traces", {}))
-
-    def shards(label, dense):
-        out = {}
-        for name, sigma in ((blocks[0]["module"], dense), (blocks[1]["module"], 1.0)):
-            inputs = refs | dict(block=name, start=0, end=1, ldlq_sigma=damping)
-            root = tmp_path / label / name
-            out[f"{name}-0-1"] = write(tmp_path, f"{label}/{name}/wire-shard.json", codec.encoded(
-                dict(inputs=inputs, catalog={"f": {name: _sigma_role(root, "w.wire", sigma)}})))
-        return out
-
-    good, bad = shards("good", 0.05), shards("bad", 1.0)
-    dense_ref = blocks[0]["module"] + "-0-1"
-    assert stage1_wire_catalog(dict(refs, block=blocks[0]["module"], start=0, end=1, ldlq_sigma=damping,
-                                    wire_shard=good[dense_ref]), tmp_path, plan)[0] == (tmp_path / "good" / blocks[0]["module"]).resolve()
-    with pytest.raises(ValueError, match="wire ldlq_sigma"):
-        stage1_wire_catalog(dict(refs, block=blocks[0]["module"], start=0, end=1, ldlq_sigma=damping,
-                                 wire_shard=bad[dense_ref]), tmp_path, plan)
-    assert set(wire_catalog_records(refs | dict(shards=good), tmp_path)["catalog"]["f"]) == {b["module"] for b in blocks}
-    with pytest.raises(ValueError, match="wire ldlq_sigma"):
-        wire_catalog_records(refs | dict(shards=bad), tmp_path)
-
-
-def test_plan_records_sigma_only_when_configured(tmp_path):
-    from prismaquant.pact_campaign_plan import campaign_plan_documents
-
-    model = tmp_path / "model"
-    write(model, "config.json", codec.encoded(dict(model_type="qwen3", architectures=["Qwen3ForCausalLM"],
-        num_hidden_layers=1, hidden_size=256, vocab_size=64, tie_word_embeddings=False)))
-    save_file({n: torch.zeros(64, 256, dtype=torch.bfloat16) for n in
-               ("model.layers.0.self_attn.o_proj.weight", "model.embed_tokens.weight", "lm_head.weight")},
-              model / "model.safetensors")
-    spec = dict(model=str(model), lane="tessera", tensor_parallel=1, candidate_formats={"dense": ["TESSERA_E4M3_K1_R1024"]})
-
-    def build(options):
-        plan, topology = campaign_plan_documents(spec | options, tmp_path)
-        return codec.encoded(plan), codec.encoded(topology)
-
-    original, topology = build({})
-    assert not {"ldlq_sigma", "window_source", "window_source_kurtosis_threshold"} & campaign_json(original).keys()
-    assert build(dict(window_source="gaussian")) == (original, topology)
-    planned = codec.encoded(campaign_json(original) | dict(window_source="auto_student_t5"))
-    assert build(dict(window_source="auto:gaussian,student_t:5", window_source_kurtosis_threshold=0.5)) == (planned, topology)
-    damped = codec.encoded(campaign_json(original) | dict(ldlq_sigma={"dense": 0.05, "routed_moe": 1.0}))
-    assert build(dict(ldlq_sigma="role_aware")) == (damped, topology)
-    assert campaign_json(build(dict(ldlq_sigma={"dense": 0.05}))[0])["ldlq_sigma"] == {"dense": 0.05}
-    with pytest.raises(ValueError, match="ldlq_sigma"):
-        build(dict(ldlq_sigma={"routed_moe": 0}))
-
-
-def test_wire_opens_one_activation_per_topology_sigma(tmp_path, monkeypatch):
-    from prismaquant import pact_campaign_wire as wire
-
-    calls = []
-
-    @contextmanager
-    def activation(plan, spec, base, units, **options):
-        calls.append((list(units), options))
-        yield options.get("ldlq_sigma", "tessera-default")
-
-    monkeypatch.setattr(wire, "_wire_activation", activation)
-    plan = dict(stacks={"moe": {}}, expert_units={"moe.0.w1": dict(tensor="moe.0.w1.weight")},
-                source_keys={"attn": "attn.weight"})
-    members = {"attn": ["attn"], "moe": ["moe.0.w1"]}
-    with wire._wire_activations(plan, {}, tmp_path, plan, members) as source:
-        assert (source("attn"), source("moe")) == ("tessera-default",) * 2
-    assert calls == [(["attn", "moe.0.w1"], {})]
-    calls.clear()
-    damped = plan | dict(ldlq_sigma={"dense": 0.05, "routed_moe": 1.0})
-    with wire._wire_activations(damped, dict(ldlq_sigma="role_aware"), tmp_path, damped, members, mtp=True) as source:
-        assert (source("attn"), source("moe")) == (0.05, 1.0)
-    assert calls == [(["attn"], dict(mtp=True, ldlq_sigma=0.05)), (["moe.0.w1"], dict(mtp=True, ldlq_sigma=1.0))]
-    calls.clear()
-    with wire._wire_activations(plan | dict(ldlq_sigma={"dense": 0.05}), {}, tmp_path, plan, members) as source:
-        assert (source("attn"), source("moe")) == (0.05, "tessera-default")
-    with pytest.raises(ValueError, match="ldlq_sigma differs"):
-        with wire._wire_activations(damped, dict(ldlq_sigma={"dense": 0.05}), tmp_path, damped, members):
-            pass
-
-
-# Deliverable 4: routed MoE Hessian eps default.
-
 def test_routed_hessian_policy_default_and_legacy():
     assert DEFAULT_MOE_HESSIAN_EPS == 0.10
     mode = "routing_weighted_gate_up"
@@ -729,7 +243,7 @@ def test_stage1_and_join_compare_the_resolved_hessian_policy(tmp_path, put):
     from prismaquant.pact_campaign_jobs import draw_field, names_field
     from prismaquant.pact_campaign_wire import stage1_wire_catalog
 
-    def consume(label, b2, wire, plan=dict(stacks={})):
+    def consume(label, b2, wire, plan=dict(stacks={}, lane="pqx")):
         ref = put(label, dict(inputs=wire, catalog={}))
         return stage1_wire_catalog(dict(wire_shard=ref) | b2, tmp_path, plan)
 
@@ -743,10 +257,6 @@ def test_stage1_and_join_compare_the_resolved_hessian_policy(tmp_path, put):
             consume(f"differ-{i}", b2, producer)
     with pytest.raises(ValueError, match="moe_hessian_mode"):
         consume("mode", dict(moe_hessian_mode="shared"), {})
-    damped = dict(stacks={}, expert_units={}, ldlq_sigma={"dense": 0.05, "routed_moe": 1.0})
-    assert consume("sigma", {}, dict(ldlq_sigma="role_aware"), damped) == (tmp_path, {})
-    with pytest.raises(ValueError, match="ldlq_sigma differs"):
-        consume("sigma-differs", {}, dict(ldlq_sigma={"dense": 0.05}), damped)
     # A join compares the blend by its resolved value: a legacy draw keeps its null field.
     pin = dict(path="x", sha256="a" * 64)
     assert draw_field(dict(fit_ids=pin), "fit_ids") == "a" * 64 and draw_field({}, "moe_hessian_eps") is None
@@ -1016,7 +526,6 @@ def test_cli_unpacked_4k_preset_publishes_a_checked_pair(tmp_path, monkeypatch):
 AUTO = dict(window_source="auto_student_t5")
 THRESHOLD = "window_source_kurtosis_threshold"
 WINDOW = AUTO | {THRESHOLD: -2.5}
-CHANNEL = dict(body="window", plane="channel", sigma=None)
 
 
 def test_window_source_canonicalization_and_partial_echoes():
@@ -1044,162 +553,3 @@ def test_window_source_canonicalization_and_partial_echoes():
     for value in (True, False, math.nan, math.inf, -math.inf, 10**400, "1"):
         with pytest.raises(ValueError, match=THRESHOLD):
             policy(AUTO, {THRESHOLD: value})
-
-
-def test_window_source_grammar_and_tessera_validator(monkeypatch):
-    import tessera.grammar as grammar
-    from tessera.errors import GrammarError
-    from prismaquant.pact_campaign_plan import wire_window_policy as policy
-
-    monkeypatch.delattr(grammar, "validate_window_source", raising=False)
-    eight = "auto:" + ",".join(f"student_t:{i}" for i in range(10, 18))
-    assert policy(dict(window_source=eight)) == dict(window_source=eight)
-    for source in ("", 5, False, " ", " gaussian", "gaussian\n", "auto:gaussian", "auto:gaussian,auto_student_t5",
-                   "auto:auto:gaussian,laplace", "auto:student_t5,student_t:5", eight + ",laplace",
-                   *("student_t:" + v for v in ("", "05", "5.", ".5", "+5", "-5", "1_0", "2.0", "1", "nan",
-                                                "inf", "1e309", " 5", "5\n"))):
-        with pytest.raises(ValueError, match="window_source"):
-            policy(dict(window_source=source))
-    def validate(value, *, allow_auto):
-        assert allow_auto
-        raise (GrammarError if value == "laplace" else ValueError)("producer veto")
-    monkeypatch.setattr(grammar, "validate_window_source", validate, raising=False)
-    for name in ("laplace", "student_t5"):
-        with pytest.raises(ValueError, match="producer veto"):
-            policy(dict(window_source=name))
-
-
-def test_window_source_does_not_import_torch_or_encode():
-    import json
-    import os
-    import subprocess
-    import sys
-
-    script = (
-        "import json, sys\n"
-        "sys.path[:] = json.loads(sys.argv[1])\n"
-        "class _Block:\n"
-        "    def find_spec(self, name, path=None, target=None):\n"
-        "        if name in ('torch', 'tessera.encode') or name.startswith(('torch.', 'tessera.encode.')):\n"
-        "            raise ModuleNotFoundError(f'No module named {name!r}', name=name)\n"
-        "sys.meta_path.insert(0, _Block())\n"
-        "from prismaquant.pact_campaign_plan import _window_source, wire_window_policy\n"
-        "assert _window_source('student_t:5') == 'student_t5'\n"
-        "assert wire_window_policy({'window_source': 'auto:gaussian,student_t:5'}) == {'window_source': 'auto_student_t5'}\n"
-        "try:\n"
-        "    _window_source('auto:gaussian')\n"
-        "except ValueError as exc:\n"
-        "    assert 'window_source' in str(exc)\n"
-        "else:\n"
-        "    raise AssertionError('expected ValueError for singleton auto window_source')\n"
-        "assert 'tessera.grammar' in sys.modules\n"
-        "assert 'torch' not in sys.modules and 'tessera.encode' not in sys.modules\n"
-    )
-    search_path = [os.path.abspath(entry or ".") for entry in sys.path]
-    proc = subprocess.run(
-        [sys.executable, "-I", "-B", "-c", script, json.dumps(search_path)],
-        capture_output=True, text=True, check=False, timeout=60,
-    )
-    assert proc.returncode == 0, proc.stderr or proc.stdout
-
-
-def test_window_recipe_fields_follow_sigma_and_embedding_ownership():
-    from prismaquant.pact_campaign_plan import expected_recipe_window_source, require_wire_window_source
-    from prismaquant.pact_campaign_wire import _check_recipe
-
-    def role(recipe):
-        return dict(identity=dict(recipe=recipe))
-    plan = WINDOW | dict(embedding=dict(owner="lookup"))
-    for bare in (dict(body="tcq"), dict(body="mcw1"), dict(body="window", plane="mx", sigma=None),
-                 dict(body="window", plane="lut", sigma=None)):
-        assert expected_recipe_window_source(WINDOW, bare) == {}
-        assert expected_recipe_window_source(dict(window_source="auto:laplace,gaussian"), bare) == {}
-        _check_recipe(role(bare)["identity"], WINDOW)
-        for source in ("laplace", "student_t:3", "auto:student_t:3,laplace"):
-            with pytest.raises(ValueError, match="window_source"):
-                _check_recipe(dict(recipe=bare), dict(window_source=source))
-        with pytest.raises(ValueError, match="unexpected window_source"):
-            _check_recipe(dict(recipe=bare | WINDOW), WINDOW)
-    for recipe in (CHANNEL, dict(body="window", plane="lut", sigma=0.7)):
-        assert expected_recipe_window_source(WINDOW, recipe) == WINDOW
-        _check_recipe(dict(recipe=recipe | WINDOW), WINDOW | dict(scale_refit=4))
-        with pytest.raises(ValueError, match="window_source"):
-            _check_recipe(dict(recipe=dict(body="tcq")), WINDOW, recipe=SimpleNamespace(to_config=lambda: recipe))
-    ok = role(CHANNEL | WINDOW)
-    require_wire_window_source(plan, {"f": {"dense": [ok, role(dict(body="tcq"))], "lookup": role(CHANNEL)}})
-    require_wire_window_source({}, {"f": {"legacy": dict(identity={})}})
-    for bad in (None, {}, CHANNEL, CHANNEL | AUTO, CHANNEL | AUTO | {THRESHOLD: False}):
-        with pytest.raises(ValueError, match="window_source"):
-            require_wire_window_source(plan, {"f": {"dense": [ok, role(bad)]}})
-    for p in (plan, {}):
-        with pytest.raises(ValueError, match="unexpected window_source"):
-            require_wire_window_source(p, {"f": {"lookup": ok}})
-    with pytest.raises(ValueError, match=THRESHOLD):
-        _check_recipe(dict(recipe=CHANNEL | {THRESHOLD: None}), {})
-
-
-def test_window_options_reach_all_planes_and_require_producer_support():
-    from tessera import export
-    from tessera.export_serving import cached_input_identity
-    from tessera.manifest import ScalePlaneKind
-    from prismaquant.pact_campaign_wire import _format_scale_policy, _require_options
-
-    for grid, plane in (("E2M1x2", ScalePlaneKind.LUT), ("BF16", ScalePlaneKind.MX), ("E4M3", ScalePlaneKind.CHANNEL)):
-        options = _format_scale_policy(WINDOW, SimpleNamespace(name=grid), SimpleNamespace(scale_plane=plane))
-        assert options == WINDOW
-    for fn in (cached_input_identity, export.encode_linears_planes):  # The pinned producer has D15.
-        _require_options(fn, WINDOW)
-    for key in WINDOW:  # A producer before D15 refuses each option by name.
-        with pytest.raises(ValueError, match=key):
-            _require_options(lambda *, q256: None, {key: WINDOW[key]})
-    with pytest.raises(ValueError, match=THRESHOLD):
-        _require_options(lambda *, window_source: None, WINDOW)
-
-
-def test_export_requires_exact_canonical_window_fields():
-    from prismaquant.pact_campaign_plan import require_export_window_source
-
-    require_export_window_source(WINDOW, WINDOW, {THRESHOLD: -2.5})
-    require_export_window_source(AUTO | {THRESHOLD: 0.0}, AUTO | {THRESHOLD: 0.0})
-    require_export_window_source(AUTO | {THRESHOLD: -0.0}, AUTO | {THRESHOLD: 0.0})
-    for doc in (None, [], {}, AUTO, WINDOW | dict(window_source="auto:gaussian,student_t:5"),
-                *(AUTO | {THRESHOLD: v} for v in (True, math.inf, math.nan, "-2.5", 1))):
-        with pytest.raises(ValueError, match="window_source"):
-            require_export_window_source(WINDOW, doc)
-    for plan, doc in (({}, dict(window_source="gaussian")), (AUTO, AUTO | {THRESHOLD: 0.5}),
-                      (AUTO | {THRESHOLD: 0.0}, AUTO | {THRESHOLD: -0.0}),
-                      (AUTO | {THRESHOLD: 0.0}, AUTO | {THRESHOLD: 0}),
-                      (AUTO | {THRESHOLD: 1.0}, AUTO | {THRESHOLD: 1}),
-                      (AUTO | {THRESHOLD: 1.0}, AUTO | {THRESHOLD: True})):
-        with pytest.raises(ValueError, match="window_source"):
-            require_export_window_source(plan, doc)
-
-
-def test_stage1_and_both_joins_check_the_window_in_the_physical_wire(tmp_path, put):
-    from prismaquant.pact_campaign_jobs import join_stage1, wire_catalog_records
-    from prismaquant.pact_campaign_wire import stage1_wire_catalog
-
-    topo = put("topology", dict(blocks=[], fixed_wire_manifest={"dense": "f"}))
-    plan = DENSE | WINDOW | dict(topology_sha256=topo["sha256"], fixed_members={"dense": ["dense"]})
-    refs = dict(plan_inputs=put("plan", plan), topology=topo, source_files=put("files", {"model": "a"*64}),
-                hessian_reference=put("fit", {}), fit_ids=write(tmp_path, "ids", save({"input_ids": torch.ones(1, 3)})))
-    bounds = dict(block="dense", start=0, end=1)
-    inputs = refs | bounds | dict(k_probes=1, seed_base=1)
-    role = _sigma_role(tmp_path, "dense.wire")
-    for label, recipe in (("ok", CHANNEL | WINDOW), ("wrong", CHANNEL | AUTO)):
-        role["identity"]["recipe"] = recipe
-        shard = put(label, dict(inputs=inputs, catalog={"f": {"dense": role}}))
-        b2 = put(label + "-b2", dict(inputs=inputs, cache=shard, **bounds))
-        read = partial(stage1_wire_catalog, inputs | dict(wire_shard=shard), tmp_path, plan)
-        wires = partial(wire_catalog_records, refs | dict(shards={"dense-0-1": shard}), tmp_path)
-        join = partial(join_stage1, refs | dict(shards=[b2]), tmp_path, tmp_path / label.upper())
-        if label == "ok":
-            assert read()[1]["f"]["dense"] == role
-            assert wires()["catalog"]["f"]["dense"]["identity"]["recipe"] == recipe
-            join()
-            joined = campaign_json((tmp_path / "OK/catalog.json").read_bytes())
-            assert joined["catalog"]["f"]["dense"]["identity"]["recipe"] == recipe
-        else:
-            for consume in (read, wires, join):
-                with pytest.raises(ValueError, match=THRESHOLD):
-                    consume()

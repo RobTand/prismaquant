@@ -1,10 +1,6 @@
 # Architecture re-vet — 2026-07-30
 
-> **Frozen audit snapshot.** This document records the repository as it existed
-> on 2026-07-30. On 2026-07-31/08-01 the gfx1151 work was canceled and removed,
-> and the two-tree Gridbook design was retired: Gridbook now has one external
-> canonical repository consumed through one immutable pin and packaged runtime
-> contract. Paths under `plugins/gridbook/` below are historical and do not exist.
+> Historical extract. The original review describes the repository on 2026-07-30.
 
 **Date** 2026-07-30 · **HEAD** `ef50495` (`claude/docs-consolidation`; docs consolidation complete, tests 1563/0) · **Input** `docs/ARCHITECTURE.md` + six lens reviews in `scratch/doc-consolidation-2026-07-30/revet/`.
 
@@ -26,10 +22,8 @@ Ranked by leverage-per-risk, fundamentals first. "Lens" credits the arguing revi
 | **R4** | Retire L2/L3 from the spine; archive-wall the L3 probe — **IMPLEMENTED 2026-07-30** (measured: 97 symbols / ~4.3k lines out of `kl_measurement.py`, not the ~15 functions estimated) | FUNDAMENTAL | M | near-zero | L6 |
 | **R5** | `pipeline.py`: settings-hash authority — **RESOLVED for Lens 2, IMPLEMENTED 2026-07-30** (D6 + D10 closed; 16 guard sites / 15 artifacts) | FUNDAMENTAL | M | low | L2 vs L6 |
 | **R6** | Lane eligibility becomes model configuration — **IMPLEMENTED 2026-07-30** (spec side wave 2, `run-pipeline.sh` preflight wave 3) | FUNDAMENTAL | M | low, additive | L4 |
-| **R7** | Strix Halo enters **serving-only**, GGUF-first; no ROCm build stack in scope — **ACCEPTED 2026-07-30**, then **PARTLY SUPERSEDED the same day**: Robert funded the CB kernel port, a gfx1151 box arrived, and option B's entry test is passed (HIP kernels authored + parity-verified + benchmarked in `plugins/gridbook/gridbook/csrc_hip/`, still unserved). Quantization-stays-on-the-Spark is unchanged; A still unrun | FUNDAMENTAL | S | none | L4 |
 | **R8** | `spec.match`: implement the reader (`SpecMatchProfile`, zero-Python Tier A) **or** delete the dead field | FUNDAMENTAL | M / S | med — detection order | L3 |
 | **R9** | D1 tail-veto: emit `kl_p99`/`kl_max`/`nll_p99` from tensors already in hand; veto in `_frontier_from_rows` | STRUCTURAL | M | zero default-off | L1 + L5 |
-| **R10** | Gridbook per-arch CB loader list → data + serve-time "every CB expert tensor consumed" assertion (D3) | STRUCTURAL | M | low | L3 + L4 |
 | **R11** | `spec.default_serving_profile` authoritative; allocator stamps resolved profile into `layer_config.json` — **IMPLEMENTED 2026-07-30**, D4 closed, non-regression 0/614 + 0/500 | STRUCTURAL | S | low | L3 |
 | **R12** | Route MTP through the profile; add `mtp_source_prefix()`; delete `mtp_module.py` (D2) | STRUCTURAL | M | med — probe + export | L3 |
 | **R13** | `exported/shipcard.json` — a refusal contract the build lane opens and the serve lane must close — **IMPLEMENTED 2026-07-30** (run-pipeline echo deferred) | STRUCTURAL | M | none | L5 |
@@ -47,7 +41,6 @@ Ranked by leverage-per-risk, fundamentals first. "Lens" credits the arguing revi
 | **R25** | Archive-wall block-output-match; close D16 as *unreachable*, not *unmeasured* — do not A/B it — **IMPLEMENTED 2026-07-30**, D16 closed as *unreachable* | HYGIENE | S | none on shipping recipe | L5 |
 | **R26** | Conformance test: every declared spec field has a reader (the pattern behind 4 of 5 plugin leaks) | HYGIENE | S | none | L3 |
 | **R27** | Two accessor moves: `streaming_model.py:98-104` arch predicate → spec bool; probe's `MiniMaxM2Experts` → accessor | HYGIENE | S | ~zero | L3 |
-| **R28** | Phantom flags (`PRISMAQUANT_FISHER_CAP_MULTIPLIER` has zero readers), S13–S16 label inversion, `last_token_kl` rename — **D27 (gridbook version skew) resolved 2026-07-30 under R10**, the rest open | HYGIENE | S | none | L6+L5+L1 |
 
 ---
 
@@ -307,21 +300,6 @@ Closes **D4** / §8.5 L1.
 
 **Outcome: ACCEPTED, implemented 2026-07-30** — `mtp_source_prefix()` + generic `read_mtp_source_state_dict()` / packed-expert-aware `load_mtp_state_dict()` added to `ModelProfile`, all three call sites repointed, the Qwen `MtpModule` moved verbatim into `qwen3_5.py` (absorbing both dead near-copies), `prismaquant/mtp_module.py` deleted, DSv4 on the hy_v3 route (`has_mtp → False` + `"mtp."` passthrough); gated by parameter-name-set equality against the pre-move layout plus the conformance ratchet (no local Qwen3.5 checkpoint was available for the byte-diff).
 
-### R10 (L3 P3 + L4 hygiene) — Gridbook registry as data + a serve-time assertion that cannot be bypassed · STRUCTURAL
-
-**What.** (i) Replace `plugin.py:66-118`'s `try/except ImportError` chain with a module-path tuple fed to `_install_on_module_classes` (`:38-63`) — already the version-robust, name-agnostic, inert-for-non-CB form; the three hardcoded class imports become `("…models.hy_v3", "…hy_v3_mtp", "…laguna", "…qwen3_5", "…qwen3_5_mtp")`. Gridbook ships into the vLLM container and cannot import `prismaquant.model_profiles`, so it needs its own registry — JSON sidecar or in-code tuple, either is data. Over-installing is explicitly harmless (`:44-46`). (ii) The assertion is the part that matters and **cannot live in the wrapper** — the failure mode is that the wrapper was never installed. Anchor it on `process_weights_after_loading` (`moe.py:200`), which vLLM calls for every CB MoE layer on every load path: set `_pq_cb_filled = False` on `w13_cb_qweight`/`w2_cb_qweight` at `create_weights` (`moe.py:120-142`), set True in both fill paths (the instance hook in `moe.py`, and `moe_toplevel_loader.load_weights` at its `loaded.add(mapped)` site), and raise naming the model class and missing module path if still False. Zero extra memory, arch-independent, fires once per layer.
-
-**Why now.** Current failure mode is *coherent-looking garbage generation* — the FusedMoE serves uninitialised memory (auto-memory `gridbook_new_moe_arch_checklist`; commit `9a79963`, Laguna, 93% of params). No detection, no test. DSv4 is an unwired TODO at `plugin.py:117-118`, Laguna's DFlash drafter at `:94-95`. Every new CB-lane arch pays a debug session. **Lens 4 adds:** this is the prerequisite to R6 and to any CB-as-default or PyPI hand-off claim — silent-garbage-on-a-new-arch is the one failure mode that makes both unsafe.
-
-**Cost** M. **Risk** low to shipped behaviour (the wrap is idempotent and inert); the assertion could false-positive on an EP/PP-absent expert shard — scope it to params the local rank registered, which `params_dict` already gives. **Verdict-request.** Approve the assertion location; JSON sidecar (third-party extensible) vs in-code tuple (simpler).
-
-> **OUTCOME — ACCEPTED and IMPLEMENTED 2026-07-30** (Robert; assertion location approved, **in-code tuple** chosen, JSON sidecar left as the documented upgrade path). Closes **D3**; the D27 version item was folded into the same change (below).
-> - **(i) Registry as data.** `_CB_TOPLEVEL_MODULE_PATHS` (`plugins/gridbook/gridbook/plugin.py:91-118`) — five module paths (`hy_v3`, `hy_v3_mtp`, `laguna`, `qwen3_5`, `qwen3_5_mtp`), each fed to `_install_on_module_classes` (`:38-63`); the three hardcoded class imports are gone. DSv4 is now a **commented candidate line naming the module path to check** (`:114-117`), not a bare TODO. A comment invites the JSON sidecar if third parties ever need to extend it.
-> - **(ii) The unbypassable assertion.** `gridbook/cb_fill_guard.py` (new, import-light — no torch, no vLLM at module scope). `create_weights` stamps `_pq_cb_filled = False` on `w13/w2_cb_qweight` (`moe.py:147`, `:154`); **both** fill paths stamp `True` (per-layer instance hook `moe.py:199`; `moe_toplevel_loader.py:583`, at the `loaded.add` site); `process_weights_after_loading` (`moe.py:213-217`) raises, naming the model class (best-effort via `get_current_vllm_config` + vLLM's model registry, all failure-tolerant), the module paths the wrap *did* install on, and the registry line to add. No env bypass. Scoped per the EP/PP caveat: absent or zero-element stacks are skipped; a registered non-empty stack with no sentinel counts as unfilled.
-> - **Tests.** `plugins/gridbook/tests/test_cb_fill_guard.py` — 7 tests, torch-only, no vLLM: unwired synthetic top-level arch raises (and the message names `_CB_TOPLEVEL_MODULE_PATHS`), wired passes, per-layer path passes, partial fill raises, EP/PP scoping, untracked-param strictness, plus an AST check that the registry is a literal tuple and no `vllm.model_executor.models.*` class import remains in `plugin.py`.
-> - **Not covered by test:** the full `process_weights_after_loading` call requires vLLM (absent from the build venv); the guard is exercised at its contract boundary instead. First CB serve on any arch is the end-to-end check.
-> - **Docs updated:** `ARCHITECTURE.md` §8.5 L3 (FIXED + mechanism), §9.2 per-arch wiring, §8.3 Tier D (7)/(8), §8.4 matrix, DIAGRAM-3 GBPLUG node, §12 D3/D27; `plugins/gridbook/README.md` per-arch section + version block.
-
 ### R22 / R27 / R26 (L3 P5, P4, P7) — authoring and the pattern fix
 
 **R22 — `minimax_m2` spec + `deepseek_v4` default: pure authoring, nothing blocking.** `minimax_m2.py`'s 8 overrides (`:69,:86,:91,:101,:104,:110,:133,:137`) are all expressible in `prismaquant.model_structure.v1` today — `fused_sibling_group` → `fused_groups`; `packed_expert_param_names`/`per_expert_moe_regex` → `packed_experts` + `moe`; the three name maps → `naming.{live_to_recipe,recipe_to_source,recipe_to_vllm}` regex rules, which `base.py:314-318` gives precedence over the vLLM mapper and `lfm2_moe.json` already exercises. `deepseek_v4.json` needs one key; the only judgement is *which value* — its lane is undecided (vLLM 0.20 native vs CB) and its current fallback `research` carries **no format allow-list**, so `vllm_packed_moe` is the conservative, provably-tighter choice and a prerequisite for R11's default to mean anything. **Cost** M+S. **Risk** minimax is unshipped since M2.7; the check is that spec-derived accessors return values identical to the deleted Python on the M2.7 checkpoint before the Python goes. **Verdict-request.** DSv4's serving profile value.
@@ -374,10 +352,7 @@ Core-stack architecture literals in control flow: **3 → 0**.
 `ModelProfile.supported_export_lanes()` / `preferred_export_lane()`, defaulting to
 `["compressed-tensors"]` / `"compressed-tensors"` when absent — strictly additive, so no run
 that is legal today became illegal (a test enumerates every in-tree launch script's
-`(arch, EXPORT_CONTAINER)` pair). The honest CB set is declared as exactly the four wired
-archs — `qwen3_5`, `qwen3_5_dense`, `hy_v3`, `laguna` — with `hy_v3` also GGUF and preferring
-it, and `laguna` preferring `nvfp4_cb`; a conformance test pins that declaration against the
-gridbook loader list so over-declaring fails. `require_lane_supported(profile,
+`(arch, EXPORT_CONTAINER)` pair). `require_lane_supported(profile,
 export_container)` (`serving_profiles.py`) is the preflight and refuses with the declared set
 and the failure mode named. **`run-pipeline.sh` is NOT wired** — that was wave 3.
 
@@ -387,52 +362,6 @@ EXPORT_CONTAINER)` -> `resolve_target_profile(...)`, refusing an undeclared lane
 naming the declared set and the failure mode. The same block resolves the serving profile once
 (`TARGET_PROFILE_RESOLVED`), which the GGUF/CB consistency gates, the pipeline spec and the
 allocator now all read — so lane eligibility and profile resolution can no longer disagree.
-
-### R7 (L4 P3) — Strix Halo: enter as a *serving-only* target, GGUF first · FUNDAMENTAL
-
-Quantization stays on the Spark in all three options; Strix is a serving box. That decoupling is load-bearing — the probe/cost/render/export stack (all CUDA, `gpu_guard.require_cuda_hot_path`) then needs **zero** ROCm work.
-
-| Entry | Buys | Blocks / costs | First milestone |
-|---|---|---|---|
-| **A. GGUF-first (recommended, S)** | A real Strix readout with zero new code: `rdtand/Hy3-…-2.8bit-gguf-vllm` exists and llama.cpp serves ROCm/gfx1151. | Nothing. Caps at the IQ prefill tax (42 tok/s on Spark) — the number we would be measuring. | Serve the shipped 2.8 bpp Hy3 GGUF on Strix; record prefill/decode/TEB. No port, no build. |
-| **B. HIP/CK port of CB kernels (L+)** | The lane's thesis (tensor-core CB removes the IQ dequant tax) on the new box. | `gb/csrc/cutlass_fork/*` is CUTLASS + sm_120 (R6 smem LUT, TileM feasibility, TMA). A rewrite, not a port — and it doubles the kernel surface we maintain forever. | Port **one** kernel — dense decode GEMV (`gb/linear.py:46-53`) — and bit-exactness-check it against CUDA on the same artifact. If that one is uneconomic, B is uneconomic. |
-| **C. Wait for upstream vLLM-ROCm (S, passive)** | The zero-maintained-code promise, on Strix, free. | Depends on upstream W4A4/W8A8 ROCm maturity; unknowable schedule; the weakest accuracy lane per §9.2. | A dated tracking note: which vLLM version first routes NVFP4/FP8 to a performant gfx1151 kernel. |
-
-**Ordering.** **A now; C in parallel as passive tracking; B only if A's measured Strix prefill tax is both large and load-bearing for a real workload.** A also answers what nothing else does: does the box hold a 100 GB-class artifact at all? **Cost** A: S. **Risk** none. **Verdict-request.** Confirm serving-only framing (no ROCm build stack in scope) and approve A.
-
-> **OUTCOME — ACCEPTED 2026-07-30 (wave 4). Serving-only framing confirmed; option A approved; no ROCm build stack in scope.**
-> Quantization stays on the Spark in every option, so the probe/cost/render/export stack needs **zero** ROCm work — that decoupling is the ruling's load-bearing half. **Milestone (A):** serve the shipped Hy3 2.8 bpp GGUF on Strix and record prefill / decode / ToolEvalBench, *when the box exists* — nothing here is blocked on code, so the item's state is "blocked: no box", not "in progress". **C is tracked passively** as a dated row (which vLLM version first routes NVFP4/FP8 to a *performant* gfx1151 kernel — registry support is not enough, per core principle 9); nothing observed yet. **B is not funded** and its entry test is unchanged: one kernel (dense decode GEMV) bit-exactness-checked against CUDA, and if that one is uneconomic B is uneconomic.
-> Recorded as a dated table in `docs/lanes/gguf.md` ("Hardware targets — Strix Halo tracking"), which is where the readout will land. §10's "Strix Halo — planned, nothing designed or built" stays accurate until A produces a measurement. **Still blocked on hardware per Robert 2026-07-30** — no box, so nothing to measure; the item stays "blocked: no box", not "in progress".
-
-> **⚠ SUPERSEDED IN PART — 2026-07-30, later the same day.** Robert directly commissioned the
-> thing this ruling declined: *"build fp8 vllm kernels that target strix halo and support codebook
-> formats"*, and a gfx1151 box arrived. **Option B is now funded and its entry test is PASSED.**
-> The test as written above was "port one kernel — dense decode GEMV — and bit-exactness-check it";
-> what landed is broader (decode GEMV for fp8-CB *and* NVFP4_CB two-tier, plus a bf16 WMMA
-> prefill GEMM, the expander and the fused activation QDQ, in
-> `plugins/gridbook/gridbook/csrc_hip/`), and it is checked **not** against CUDA but against an
-> fp64 torch reference at a 1-bf16-ULP gate — 34 pytest + 44 standalone cases green on the device.
-> Bit-exactness against CUDA is not an available gate and the entry test should be read as amended:
-> this device's WMMA unit is measurably not exactly-rounded (~0.5 f32 ULP), so a relative gate is
-> the tightest defensible one. B's stated cost — "it doubles the kernel surface we maintain
-> forever" — **stands and is now real**; nothing here retires it.
->
-> **What did NOT change.** (a) Quantization stays on the Spark: probe/cost/render/export are CUDA
-> and need zero ROCm work — the ruling's load-bearing half survives intact. (b) The concern that
-> `gb/csrc/cutlass_fork/*` is "a rewrite, not a port" was **correct**: none of the CUTLASS/sm_120
-> code was ported; the HIP kernels are independently derived against the format spec, sharing only
-> `LAYOUT.md`. (c) A is still unrun — no GGUF serve on Strix, no vLLM-ROCm serve of anything, so
-> there is **no serving metric on this hardware yet** and §10's readout must not be read as one.
-> (d) C stays passive tracking. **New state:** B = "kernels authored, parity-verified and
-> benchmarked standalone; unserved". `docs/lanes/gguf.md`'s tracking table still owns A.
-
-### R21 (L4 P4) — Persist the auto-tuner's timings; defer λ · STRUCTURAL
-
-**What.** Give `gb/moe_autotune.py`'s per-candidate timings a durable sink instead of a print (`moe.py:1400-1405` is `print()`; the `log=` callback at `moe_autotune.py:111,138-150` has no persistent consumer). Emit a per-(format, shape-regime, box) ms table. Do **not** add λ yet. **Why not λ.** §9.2 confirms it is unimplemented, and `Candidate` (`allocator_solver.py:40-46`) carries `fmt / bits_per_param / memory_bytes / predicted_dloss` — no time term anywhere. Implementing λ today optimizes against a cost table that does not exist, on a lane that is not default, against a tax the kernel campaign moved 12×→1.75× in one week: a heuristic in an objective's clothes. **Strix is not the forcing function** *unless* R7-B is funded — under R7-A the only Strix lane is GGUF, one compute path per rung, nothing to trade. The real forcing function is two measured serving-cost tables that **disagree in ranking**; persisting the tuner output is what makes that observable, costs an afternoon, and pays for itself as kernel-campaign regression data regardless. **Cost** S, **risk** none. **Verdict-request.** Agree λ stays specified-not-implemented until two boxes' tables disagree?
-
-> **OUTCOME — ACCEPTED and IMPLEMENTED 2026-07-30 (wave 4). Timings persisted; λ stays specified-not-implemented.**
-> `moe_autotune.py` gained a durable append-only JSONL sink: one row per tuned layer carrying the three keys that make a serving-cost table comparable — **(format, shape regime, box)** — plus `{candidate: ms}`, the chosen path and whether it was forced. Box identity is the CUDA device name (a ms number without it cannot answer "do two boxes disagree"); the token count is bucketed by power of two because the crossover this table exists to locate is a property of the M tile, while expert count and intermediate size are recorded exactly because the round-2 taxes scale with expert *size*. Path is `PRISMAQUANT_CB_AUTOTUNE_LOG`, else `<PRISMAQUANT_CB_ARTIFACT_DIR>/cb_autotune_timings.jsonl`, else off; an unwritable path degrades to a stderr warning and **never fails a serve**, like every other gate on that path. The stderr line is unchanged, and the `log=` callback stays compatible with its pre-sink three-positional-argument form.
-> **The λ ruling is recorded in code, not only in prose:** a test asserts `allocator_solver.Candidate` carries no time field, so "persist the timings" cannot be mistaken for "the allocator now optimizes latency". The forcing function is unchanged — **two measured tables that disagree in RANKING** — and this sink is what would make that observable. Tests: `plugins/gridbook/tests/test_moe_autotune_sink.py` (torch-only, no vLLM, no GPU).
 
 ### R16 (L4 P5) — One lane-uniform ship gate: `LaneSpec` · STRUCTURAL
 
@@ -446,7 +375,6 @@ Quantization stays on the Spark in all three options; Strix is a serving box. Th
 >
 > **ADDENDUM — Robert delegated; ruling 2026-07-30: publish-blocking, pipeline advisory.** The deferred question is answered without touching a single lane's run: pipeline gates **stay advisory** (the build/serve boundary is physical — `vllm` is not importable in the build venv), and the **blocking point is publication**. `tools/publish_artifact.py <artifact_dir> --repo-id rdtand/<name>` wraps `huggingface_hub.upload_folder` (imported **lazily**, so the build venv degrades to printing the exact `hf upload ...` line rather than failing), and before it uploads anything — or prints anything copy-pasteable — it runs `prismaquant.shipcard.verify` as a **library call** and REFUSES on failure, listing every unfilled or failing slot. `--force-unverified` requires the artifact directory's basename **re-typed** (interactive prompt, or `--confirm-name` for scripts) and stamps `forced_unverified: true` plus the overridden problems into the shipcard, so an ungated ship is visible on the artifact forever. Tests: `tests/test_publish_artifact.py` (10) — verified pass, unfilled/failed/spec-tainted/missing-card refusals with the assertion that **no upload command is printed on a refusal**, the wrong-basename usage refusal, and the forced path's stamp. Docs: ARCHITECTURE §7.1 (new row in the what-runs-where table + the ruling), CLAUDE.md §5 gates.
 
-**L4 hygiene (→ R28).** **D27 is CLOSED** (2026-07-30, folded into R10's landing): the skew was real but benign — releases are cut from the standalone `/home/rob/gridbook` repo (PyPI 0.1.1), the in-tree copy is the *development head* and is ahead of the release in kernel work, and it now says so (`__version__ = "0.2.0.dev0"`, plus a version block in `plugins/gridbook/README.md` naming the release source). **D15** (`CB_SCALE_CODING=v1`, `CB_EXPERT_EMPIRICAL=1` defaults contradict every shipped driver) and **D27** (version skew) are cheap and load-bearing for any "CB is the product" claim; **D14** (gridbook README materially wrong) is the lane's most-read file. **D21:** resolve the two Hy3 CB repo ids against the Hub before either is cited again. Fold the R7-A Strix readout into `docs/lanes/gguf.md` as a hardware row; §10's "Strix Halo — planned, nothing designed or built" stays accurate until then.
 
 ---
 
@@ -482,7 +410,7 @@ Quantization stays on the Spark in all three options; Strix is a serving box. Th
 
 ### R15 (L5 P4) — Mechanize §7.4: a serve fingerprint the comparator refuses to cross · STRUCTURAL
 
-**What.** §7.4's rule ("identical extension residency, ±20% is not evidence") is prose with no enforcement. Mechanize the enforceable subset: (1) the serve wrapper writes `serve_manifest.json` next to the artifact — full launch argv, image tag, `vllm`/`torch`/driver versions, GPU name, `enforce_eager`, `--quantization`, and the resident-extension list read from the **server's** `/proc/<pid>/maps` (basenames of `.so` matching `gridbook|prismaquant|flashinfer|causal_conv1d|fla`). This must be server-side — the measuring client cannot see the server's address space, which is exactly why the ±17% drift was invisible for so long. (2) `serve_fingerprint = sha256(canonical_json(manifest_minus_argv_paths))`, stamped into every gold-lane result dict (`measure_vllm_full_kl.py:388-406`, `:430-446`; `measure_vllm_wikitext_ppl.py`) alongside a `git_commit` (which those tools do not record today — `grep -n "git\|commit"` → 0 hits, so gold-lane numbers are currently *less* provenanced than the surrogate KL JSONs at `validate_assignments_kl.py:280-305`). (3) `tools/kl_ab.py A.json B.json` refuses when fingerprints differ; `--allow-cross-fingerprint` downgrades the output from a delta to a **range**, printing the §7.4 ±20% band and the differing manifest keys, so an unavoidable cross-stack comparison is still quoted honestly.
+**What.** §7.4's rule ("identical extension residency, ±20% is not evidence") is prose with no enforcement. Mechanize the enforceable subset: (1) the serve wrapper writes `serve_manifest.json` next to the artifact — full launch argv, image tag, `vllm`/`torch`/driver versions, GPU name, `enforce_eager`, `--quantization`, and the resident-extension list read from the **server's** `/proc/<pid>/maps` (basenames of `.so` matching `prismaquant|flashinfer|causal_conv1d|fla`). This must be server-side — the measuring client cannot see the server's address space, which is exactly why the ±17% drift was invisible for so long. (2) `serve_fingerprint = sha256(canonical_json(manifest_minus_argv_paths))`, stamped into every gold-lane result dict (`measure_vllm_full_kl.py:388-406`, `:430-446`; `measure_vllm_wikitext_ppl.py`) alongside a `git_commit` (which those tools do not record today — `grep -n "git\|commit"` → 0 hits, so gold-lane numbers are currently *less* provenanced than the surrogate KL JSONs at `validate_assignments_kl.py:280-305`). (3) `tools/kl_ab.py A.json B.json` refuses when fingerprints differ; `--allow-cross-fingerprint` downgrades the output from a delta to a **range**, printing the §7.4 ±20% band and the differing manifest keys, so an unavoidable cross-stack comparison is still quoted honestly.
 
 **Why now.** The mechanism is understood and dated (2026-07-19, conf-KL 0.01134 vs 0.01328 on the same 27B keyed only on `.so` residency). The next CB-vs-native A/B is exactly the shape that trips it. **Cost** M. **Risk** none — refusal only fires on new-format JSONs; legacy JSONs lacking a fingerprint compare as today with a printed warning. **Verdict-request.** Is `/proc/<pid>/maps` acceptable as the residency proxy, or should the fingerprint also include a one-shot kernel-selection probe (a fixed GEMM whose chosen cuBLAS algo id is recorded)?
 
@@ -573,11 +501,9 @@ Quantization stays on the Spark in all three options; Strix is a serving box. Th
 **L6 hygiene (→ R28).** **Phantom flags:** `PRISMAQUANT_FISHER_CAP_MULTIPLIER` is named in **CLAUDE.md:423** as the robust-Fisher-clip lever *pending promotion* — accurately labelled as unbuilt, but pending since 2026-05-19 with **zero code readers**; promote it or strike the entry. Same for `PRISMAQUANT_CB_SCALE_RECOMPOSE` (`two-tier-scale-spec.md:261`) + the two D18 entries. Implement or strike. (~15 other "zero-reader" flags are false positives — they live in `csrc/cb_gemv.cu` or are composed as `f"{name}_MIN_CALLS"`.) **S13–S16: the label is inverted, not the code.** §9.2 calls the signed CB rungs "research-only", but they are allow-listed in the **served** profile (`nvfp4_cb.json:30-33,93-96`), emitted (`export_nvfp4_cb.py:77,278`) and CUDA-served (`gb/linear.py:301`). **KEEP** — the only 2.125–2.5 bpw fp4 ladder — and fix the label. If they really are research-only they must come out of the served allow-list: the allocator can pick them today.
 
 > **OUTCOME — R28 hygiene batch ACCEPTED and IMPLEMENTED 2026-07-30** (Robert). Five items:
-> - **S13–S16 label** fixed in `ARCHITECTURE.md` §9.2 after re-verifying all three claims (served allow-list `serving_profile_specs/nvfp4_cb.json:30-33` + `:93-96`; emitted `export_nvfp4_cb.py:77,278`; CUDA-served as the `n_sub == 1` path in `plugins/gridbook/gridbook/linear.py:295-305`). Rungs **KEPT**, relabelled production. One correction to this audit's wording: they are *not* "the only 2.125–2.5 bpw fp4 ladder" — `NVFP4_CB_K13..K16` occupy the same nominal band at 0.125 bpw steps; the distinction is the codebook family (sign-magnitude), not the rate.
 > - **UCB knobs** marked RESEARCH-ONLY in `runtime_flags.md:42-43` with the thin-calib regime named (z=2, −8.0%) against the production-calib decision (z=0, 6/252 churn, served parity), plus a §4.3 pointer. Confirmed no driver sets either (zero `UCB` occurrences in `run-pipeline.sh`; only test files set them). A stale cite in the row was corrected (`allocator_candidates.py:305` → `_cost_ucb_z` at `:450-453`).
 > - **`PRISMAQUANT_FISHER_CAP_MULTIPLIER` — the "promote it or strike it" fork resolved by PROMOTING.** Implemented as an opt-in lever: `allocator.clip_probe_fisher_outliers` (`:1166-1280`), called at `:1579` immediately *after* `renormalize_probe_fisher` (it clips the finalized scalar, not the raw accumulator). Ports the reference tool's role regex verbatim, so MoE experts and sidecars are skipped exactly as in `/home/rob/dq-runs/robust_fisher_clip.py` and `h_trace_per_expert` is never touched. Unset ⇒ byte-identical no-op; a malformed value is a hard `SystemExit`, not a silent skip. 7 tests in `tests/test_fisher_normalization.py:390-495`. **Still research**: the 2026-05-19 ~5% PPL win at 6.0 bpp on 4B is a small-scale screen with no served A/B — `CLAUDE.md` now says "wired, still research" rather than "pending promotion".
 > - **`PRISMAQUANT_CB_SCALE_RECOMPOSE`** annotated NOT IMPLEMENTED at `two-tier-scale-spec.md:259-265` (zero readers tree-wide) rather than struck — it is the M0 bullet of a forward-looking spec, so marking it unbuilt is the honest fix; deliberately absent from `runtime_flags.md`.
-> - **D21 resolved.** Canonical id is `rdtand/Hy3-295B-A21B-prismaquant-gridbook-2.9bit-vllm`; **both** older ids 307-redirect to it, so the register's premise ("at most one is live") was wrong — they are renames, not rivals. `prod_hy3_results.md:248-251,313-320` annotated in place (history preserved), `ARCHITECTURE.md` §9.2 + §12 D21 flipped to RESOLVED. `scratch/gridbook-launch-post.md` still carries a third variant; left alone as out-of-scope.
 >
 > Suite: 99 passed across `test_fisher_normalization` / `test_architecture_doc` / `test_docs_staleness` / three allocator files / `test_aura_cost`.
 >
@@ -589,9 +515,7 @@ Quantization stays on the Spark in all three options; Strix is a serving box. Th
 > every shipped MoE CB driver sets). Pinned by
 > `tests/test_architecture_doc.py::test_cb_defaults_match_the_shipped_drivers`, which asserts the
 > shell default *against the drivers themselves* so the pair cannot drift apart again. No shipped
-> run changes: every driver sets both explicitly. **D14** is also closed — the gridbook README
-> rewrite landed earlier the same day (delegation table, MoE section, version block); none of the
-> four wrong claims survives.
+> Every driver sets both values explicitly.
 
 
 ---
@@ -610,7 +534,6 @@ Null findings and buried ideas the panel declined to revive. Load-bearing for tr
 - **No auto-running the ship gate inside `run-pipeline.sh`** — §3.2's "nothing validates the artifact" is a physical lane boundary (`vllm` not importable in the build venv), not laziness; embedding a docker serve would make the build tool own the serving stack. The shipcard (R13) is the answer. (L2, L5)
 - **No `pipeline.py` modelling of the 10 executed-but-unmodelled stages** — fiction-surface without teeth; R5's narrow job is the whole value. (L2)
 - **KEEP the research formats.** `NVFP4A16 / MXFP8A16 / INT8_W8A16 / MXFP6_* / *_E5M2` are registry declarations plus explicit `deny_formats` rules. Those rules *are* the institutional memory ("no vLLM kernel", "E5M2 is kv-cache-only"), and the exporter hard-fails rather than silently BF16-coercing (`nvfp4_cb.json:11`). Deleting them deletes the refusal, not the format. (L6)
-- **KEEP `l2_pipeline` (gridbook)** as DIAGNOSTIC-ONLY: 211 L + 370 L test, already excluded from `auto` after wedging live serving 3× (`afc64ec`). It is the record of a negative result on the hottest open perf question (MoE prefill); its guard is one `if`. (L6)
 - **KEEP `vllm_qwen3_5_packed_moe.json`** — 6 lines, pure `extends`, three live references (`.github/scripts/check_installed.py:27`, `test_serving_profiles.py:54`, `test_allocator_packed_group_units.py:661`) + unknown shipped-metadata exposure. Cost to keep ≈ 0; cost to delete = a metadata audit. (L6)
 - **KEEP `_RD_LOG_LINEAR_R2_THRESHOLD`** — honestly labelled a diagnostic threshold (`allocator.py:322-326`), not a heuristic in the objective. (L1)
 - **KEEP `validation_harness` non-blocking** — it is a *measurement* registry, not a gate; the shipcard should be the thing that refuses. (L5)

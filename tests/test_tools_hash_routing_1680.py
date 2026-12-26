@@ -79,7 +79,7 @@ def test_budget_cli_refuses_a_plan_without_retained_operator_windows(tmp_path):
     prepared = tmp_path / "retained-budget-fixture-prepared.json"
     census = tmp_path / "retained-budget-fixture-census.json"
     output = tmp_path / "retained-budget-fixture-output.json"
-    plan.write_text('{"schema":"prismaquant.tessera_joint_aura.plan.v1","execution":{}}')
+    plan.write_text('{"schema":"prismaquant.joint_aura.plan.v1","execution":{}}')
     prepared.write_text('{"status":"complete"}')
 
     with pytest.raises(SystemExit) as error:

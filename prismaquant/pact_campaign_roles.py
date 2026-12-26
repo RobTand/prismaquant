@@ -1,22 +1,19 @@
 """Platform and role identities for the PACT checkpoint catalog."""
 
 from functools import lru_cache
-import os
 import re
-from types import MappingProxyType
 
 from .urtq_lane import trellis_lane
 from .activation_operators import (
-    MCW1_FAMILY, candidate_format, e2m1_multiclass_supported, family_default_scale_group_k, grid_family, is_mcw1_format,
-    mcw1_fields_format, resolve_activation_contract, validate_routed_formats,
+    candidate_format, family_default_scale_group_k, format_operator, grid_family, resolve_activation_contract, validate_routed_formats,
 )
 from .digests import DIRECT_ASCII_STRICT as codec
 from .model_structure_metadata import checkpoint_capabilities, declared_checkpoint_capabilities
 from .pact_embedding import EMBEDDING_OWNERS, HOST_BF16_FORMAT, embedding_owners
-from .pact_platform_tiers import TIER_ORDER as EDITIONS, format_family, resolve_platform_tier, tier_admits_format
+from .pact_platform_tiers import TIER_ORDER as EDITIONS, resolve_platform_tier, tier_admits_format
 
 
-_FORMAT = re.compile(r"(TESSERA_(?:BF16_K1|E4M3_K1|E2M1_K2))_R([1-9][0-9]*)(?:_S[1-9][0-9]*)?(?:@([a-z0-9_]+))?")
+_FORMAT = re.compile(r"(PQ_(?:BF16|FP8|FP4(?:_K1)?|INT8))_R([1-9][0-9]*)(?:_S[1-9][0-9]*)?(?:@([a-z0-9_]+))?")
 PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 MAX_ROUTED_CLASSES = 8
 OPTIONAL_HEADS = ("vision", "mtp")
@@ -37,200 +34,8 @@ def embedding_owner(name: str, config=None) -> str:
     return name.removesuffix(".weight")
 
 
-def _parse_qwen4_mtp_vocab_source(source: str) -> bool:
-    import ast
-
-    tree = ast.parse(source)
-    names = set()
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef):
-            names.add(node.name)
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    names.add(target.id)
-    return "_QWEN4_DRAFT_ARCHITECTURE" in names and "_Qwen4DraftLoad" in names
-
-
-@lru_cache(maxsize=1)
-def _tessera_qwen4_mtp_vocab_capable() -> bool:
-    """Inspect Tessera's source without importing tessera.serving.mtp_draft_lifetime or torch."""
-    from importlib.resources import files
-
-    path = files("tessera").joinpath("serving", "mtp_draft_lifetime.py")
-    return path.is_file() and _parse_qwen4_mtp_vocab_source(path.read_text(encoding="utf-8"))
-
-
-def tessera_supports_qwen4_mtp_shared_vocab() -> bool:
-    """True iff installed Tessera includes Qwen4ExpMTP target lm_head + embed_tokens sharing (#2753)."""
-    return _tessera_qwen4_mtp_vocab_capable()
-
-
-def _parse_qwen4_mtp_wires_source(source: str) -> bool:
-    import ast
-
-    tree = ast.parse(source)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name == "_qwen4_mtp_lookup":
-            pairs = set()
-            for sub in ast.walk(node):
-                if (isinstance(sub, ast.Tuple) and len(sub.elts) == 2
-                        and isinstance(sub.elts[0], ast.Constant) and isinstance(sub.elts[0].value, str)
-                        and isinstance(sub.elts[1], ast.Attribute)):
-                    pairs.add((sub.elts[0].value, sub.elts[1].attr))
-            return ("wire", "target_scheme") in pairs and ("ignore", "ignore") in pairs
-    return False
-
-
-@lru_cache(maxsize=1)
-def _tessera_qwen4_mtp_wires_capable() -> bool:
-    """Inspect Tessera's source without importing tessera.serving.config or vllm."""
-    from importlib.resources import files
-
-    path = files("tessera").joinpath("serving", "config.py")
-    return path.is_file() and _parse_qwen4_mtp_wires_source(path.read_text(encoding="utf-8"))
-
-
-def tessera_supports_qwen4_mtp_wires() -> bool:
-    """True iff installed Tessera serves quantized Qwen4ExpMTP mtp.layers.* wires (#2756)."""
-    return _tessera_qwen4_mtp_wires_capable()
-
-
-@lru_cache(maxsize=1)
-def _mtp_export_architectures() -> dict[str, str]:
-    """The MTP drafts that Tessera's exporter selects (#2747 PR 3), from its stdlib-only checkpoint descriptors (G2)."""
-    from tessera.source_descriptor import MTP_DRAFT_ARCHITECTURES
-
-    return dict(MTP_DRAFT_ARCHITECTURES)
-
-
-def tessera_supports_mtp_export(architectures) -> bool:
-    """True iff installed Tessera exports selected mtp.* weights for every architecture (#2747 PR 3)."""
-    archs = (architectures,) if isinstance(architectures, str) else tuple(architectures or ())
-    return bool(archs) and set(archs) <= set(_mtp_export_architectures())
-
-
-def _parse_embedding_cached_export_source(export_source: str, parts_source: str) -> bool:
-    import ast
-
-    export_tree = ast.parse(export_source)
-    strings = [n.value for n in ast.walk(export_tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
-    if any("embedding_gather does not support --partition" in s for s in strings):
-        return False
-    if not (any("embedding_gather does not support --require-lane" in s for s in strings)
-            and any("tied_vocab does not support --partition" in s for s in strings)):
-        return False
-    parts_tree = ast.parse(parts_source)
-    for node in ast.walk(parts_tree):
-        if isinstance(node, ast.FunctionDef) and node.name == "merge_serving_parts":
-            return any(
-                isinstance(c, ast.Constant) and c.value == "embedding_gather"
-                for c in ast.walk(node)
-            )
-    return False
-
-
-@lru_cache(maxsize=1)
-def _tessera_embedding_cached_export_capable() -> bool:
-    """Inspect Tessera's exporter for embedding_gather + --cached-units/--partition support (#2765)."""
-    from importlib.resources import files
-
-    root = files("tessera")
-    export_path, parts_path = root.joinpath("export_serving.py"), root.joinpath("serving_parts.py")
-    if not (export_path.is_file() and parts_path.is_file()):
-        return False
-    return _parse_embedding_cached_export_source(
-        export_path.read_text(encoding="utf-8"), parts_path.read_text(encoding="utf-8"),
-    )
-
-
-def tessera_supports_embedding_cached_export() -> bool:
-    """True iff installed Tessera exports embedding_gather alongside --cached-units/--partition (#2765)."""
-    return _tessera_embedding_cached_export_capable()
-
-
-def _parse_embed_placement_sources(structure: str, plan: str, config: str) -> bool:
-    """Tessera C10: the plan states a placement, and the serving config honours each declared one."""
-    import ast
-
-    placements = any(isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "EMBED_PLACEMENTS"
-                                                          for t in node.targets)
-                     and ast.literal_eval(node.value) == ("host_pinned", "device") for node in ast.parse(structure).body)
-    functions = {node.name for node in ast.walk(ast.parse(plan)) if isinstance(node, ast.FunctionDef)}
-    served = {node.name for node in ast.walk(ast.parse(config)) if isinstance(node, ast.FunctionDef)}
-    return placements and "passthrough_placement" in functions and "embed_placement_for" in served
-
-
-@lru_cache(maxsize=1)
-def _tessera_embed_placement_capable() -> bool:
-    """Inspect the installed Tessera source without importing tessera.serving or vllm."""
-    from importlib.resources import files
-
-    root = files("tessera")
-    paths = (root.joinpath("structure.py"), root.joinpath("serving_plan.py"), root.joinpath("serving", "config.py"))
-    return all(path.is_file() for path in paths) and _parse_embed_placement_sources(
-        *(path.read_text(encoding="utf-8") for path in paths))
-
-
-def tessera_supports_embed_placement() -> bool:
-    """True iff the installed Tessera serves a declared embed_tokens placement (Tessera C10).
-
-    Tessera d5fab080 and fd7b0af2d198 both publish contract v89, so the contract cannot answer: the served source does."""
-    return _tessera_embed_placement_capable()
-
-
-#: The D12 and C11 producer surface that PrismaQuant calls for an MCW1 lookup: {module: names it must define}.
-MCW1_PRODUCER_SURFACE = {
-    ("mcw1.py",): ("encode_mcw1", "decode_mcw1"),
-    ("mcw1_wire.py",): ("parse_mcw1", "mcw1_slice_resident_bytes"),
-    ("mcw1_plan.py",): ("normalize_mcw1_entry",),
-    ("cached_unit.py",): ("mcw1_input_identity",),
-    ("embedding_export.py",): ("plan_embedding", "pack_embedding"),
-    ("resident_pricing.py",): ("mcw1_rank_resident_bytes", "mcw1_estimated_bytes"),
-}
-#: Modules that must spell the MCW1 body: the MCW1 plan normalizer, the exporter and the served gather (Tessera C11).
-MCW1_BODY_SOURCES = (("mcw1_plan.py",), ("embedding_export.py",), ("serving", "embedding.py"))
-#: Modules that must invoke the MCW1 plan validator entry point (Tessera C11 serving_plan delegates to mcw1_plan).
-MCW1_VALIDATOR_CALLS = {("serving_plan.py",): ("normalize_mcw1_entry",)}
-
-
-def _parse_mcw1_sources(sources) -> bool:
-    """Tessera C11: each producer surface defines its names, each body source spells ``MCW1``, and serving_plan calls it."""
-    import ast
-
-    trees = {path: ast.parse(text) for path, text in sources.items()}
-    defined = {path: {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)} for path, tree in trees.items()}
-    spelled = {path for path, tree in trees.items()
-               if any(isinstance(n, ast.Constant) and n.value in ("MCW1", b"MCW1") for n in ast.walk(tree))}
-    called = {path: {n.func.id if isinstance(n.func, ast.Name) else n.func.attr
-                     for n in ast.walk(tree)
-                     if isinstance(n, ast.Call) and isinstance(n.func, (ast.Name, ast.Attribute))}
-              for path, tree in trees.items()}
-    return (all(set(names) <= defined.get(path, set()) for path, names in MCW1_PRODUCER_SURFACE.items())
-            and set(MCW1_BODY_SOURCES) <= spelled
-            and all(set(names) <= called.get(path, set()) for path, names in MCW1_VALIDATOR_CALLS.items()))
-
-
-@lru_cache(maxsize=1)
-def _tessera_mcw1_embedding_capable() -> bool:
-    """Inspect the installed Tessera source without importing torch, tessera.serving or vllm."""
-    from importlib.resources import files
-
-    root = files("tessera")
-    paths = {path: root.joinpath(*path) for path in (*MCW1_PRODUCER_SURFACE, *MCW1_BODY_SOURCES, *MCW1_VALIDATOR_CALLS)}
-    return all(path.is_file() for path in paths.values()) and _parse_mcw1_sources(
-        {key: path.read_text(encoding="utf-8") for key, path in paths.items()})
-
-
-def tessera_supports_mcw1_embedding() -> bool:
-    """True iff the installed Tessera encodes, exports, prices and serves an MCW1 lookup (Tessera C11).
-
-    Tessera d5fab080 cannot: planning and pricing still work offline, and each live encode, export and package refuses."""
-    return _tessera_mcw1_embedding_capable()
-
-
 def tie_word_embeddings_flags(config) -> list[bool]:
-    """Collect explicit tie_word_embeddings booleans across root and text_config (matching Tessera)."""
+    """Collect explicit tie_word_embeddings booleans across root and text_config."""
     text = config.get("text_config", config)
     scopes = (config, text) if text is not config else (config,)
     ties = [scope["tie_word_embeddings"] for scope in scopes if "tie_word_embeddings" in scope]
@@ -260,29 +65,7 @@ def qwen4_mtp_shares_vocab(config) -> bool:
     )
     if type(dedicated) is not bool:
         raise ValueError("mtp_use_dedicated_embeddings must be a boolean")
-    if dedicated:
-        return False
-    return tessera_supports_qwen4_mtp_shared_vocab()
-
-
-def _parse_selective_embedding_owners_source(source: str) -> dict[str, str]:
-    import ast
-
-    for node in ast.parse(source).body:
-        if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "SELECTIVE_EMBEDDING_OWNERS" for t in node.targets
-        ):
-            value = ast.literal_eval(node.value)
-            return dict(value) if isinstance(value, dict) else {}
-    return {}
-
-
-@lru_cache(maxsize=1)
-def _selective_embedding_owners() -> dict[str, str]:
-    from importlib.resources import files
-
-    path = files("tessera").joinpath("embedding_export.py")
-    return _parse_selective_embedding_owners_source(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    return not dedicated
 
 
 def _mapped_module(vllm_module_name, entry, module, *, strict=True):
@@ -318,8 +101,7 @@ def censused_embedding_owner(architectures, tensor, *, contract=None):
         and any(row["class"] == "VocabParallelEmbedding" and row["prefix_pattern"] == runtime
                 for row in entry.get("offered_non_linear", ()))
     )
-    selective = _selective_embedding_owners().get(entry.get("architecture")) == runtime
-    if not (offered or selective):
+    if not offered:
         raise ValueError(f"{tensor}: no admitted VocabParallelEmbedding for {entry.get('architecture')!r} at {runtime!r}")
     return owner, runtime
 
@@ -330,31 +112,14 @@ def is_weight_only_embedding_format(fmt: str) -> bool:
 
 
 def _serving_contract_mapper(architectures, contract):
-    """The censused entry and the name mapper; the packaged contract is loaded again only when its file or loader changes."""
-    from importlib.resources import as_file
-    from tessera.serving.contract import contract_path, construction_entry, load_serving_contract, vllm_module_name
-
+    """Require an explicit construction census and its loader name mapper."""
     if contract is None:
-        with as_file(contract_path()) as path:
-            stat = os.stat(path)
-        contract = _frozen_contract(os.fspath(path), stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size,
-                                    load_serving_contract)
-    return construction_entry(architectures, contract), vllm_module_name
-
-
-@lru_cache(maxsize=1)
-def _frozen_contract(path, dev, ino, mtime_ns, size, load):
-    """A deeply read-only copy that no other caller of Tessera's contract can change."""
-    def freeze(value):
-        if isinstance(value, dict):
-            return MappingProxyType({key: freeze(item) for key, item in value.items()})
-        return tuple(map(freeze, value)) if isinstance(value, list) else value
-
-    return freeze(load())
+        raise ValueError("serving targets require an explicit construction census")
+    return contract.construction_entry(architectures), contract.vllm_module_name
 
 
 def validate_serving_targets(quantization, modules, *, architectures, contract=None):
-    """Check the checkpoint names that the Tessera loader reads."""
+    """Check the checkpoint names that the loader reads."""
     groups = quantization.get("config_groups") if isinstance(quantization, dict) else None
     if not isinstance(groups, dict) or len(groups) != len(modules):
         raise ValueError("config groups differ from the producer module roster")
@@ -412,16 +177,8 @@ def _mapped_head_owner(entry, tensor, *, vllm_module_name):
 
 
 def _resolve_head_owner(architectures, tensor, contract=None):
-    import tessera.export_serving as export_serving
-
-    mapped = getattr(export_serving, "mapped_head_owner", None)
-    offered = getattr(export_serving, "offered_head_owners", None)
-    if mapped is not None and offered is not None:
-        entry = export_serving.construction_entry(architectures, contract)
-        owner = mapped(entry, tensor, offered(entry), required=True)
-    else:
-        entry, vllm_module_name = _serving_contract_mapper(architectures, contract)
-        owner = _mapped_head_owner(entry, tensor, vllm_module_name=vllm_module_name)
+    entry, vllm_module_name = _serving_contract_mapper(architectures, contract)
+    owner = _mapped_head_owner(entry, tensor, vllm_module_name=vllm_module_name)
     if owner is None:
         raise ValueError(f"construction census lacks an output head for {tensor}")
     return owner
@@ -452,58 +209,12 @@ def format_lane(fmt):
     if match is None:
         if (lane := trellis_lane(fmt)) is not None:
             return lane.format_lane(fmt)
-        raise ValueError(f"unknown Tessera catalog format {fmt!r}")
+        raise ValueError(f"unknown PACT catalog format {fmt!r}")
     family, q256, operator = match.groups()
     if candidate_format(fmt) != fmt:
-        raise ValueError(f"noncanonical Tessera catalog format {fmt!r}")
-    format_family(fmt)
-    rate = int(q256)
-    if rate > _common_body_ceiling(family):
-        # Only the high rates depend on which body the producer selects.
-        if parser := _structure_aware_rate_parser():
-            parser(fmt, structure="dense")
-        else:
-            low, high = _producer_wire_bounds(family)
-            if not low <= rate <= high:
-                raise ValueError(f"{family} body_rate_q256 must be in [{low}, {high}], got {rate}")
-    return family, resolve_activation_contract(family, operator), rate
-
-
-@lru_cache(maxsize=3)
-def _common_body_ceiling(family):
-    from tessera.grammar import Q256_UNIT
-
-    grid, arity = family.removeprefix("TESSERA_").split("_K")
-    if grid.startswith("BF"):
-        bits = int(grid[2:])
-    else:
-        exponent, mantissa = grid[1:].split("M")
-        bits = 1 + int(exponent) + int(mantissa)
-    # TCQ spends one bit from each tuple. WINDOW can also encode these rates.
-    return bits * Q256_UNIT - Q256_UNIT // int(arity)
-
-
-@lru_cache(maxsize=1)
-def _structure_aware_rate_parser():
-    from inspect import signature
-    from .tessera_formats import parse_tessera_format_name
-
-    return parse_tessera_format_name if "structure" in signature(parse_tessera_format_name).parameters else None
-
-
-@lru_cache(maxsize=3)
-def _producer_wire_bounds(family):
-    from tessera.alphabet import BF16_GRID, E2M1_GRID, E4M3_GRID, tuple_grid
-    from tessera.grammar import Q256_UNIT
-    from tessera.manifest import BodyKind
-    from tessera.wire_recipes import rung_ceiling, tcq_cap_q256, wire_recipe
-
-    base, arity = family.removeprefix("TESSERA_").split("_K")
-    grid = {"BF16": BF16_GRID, "E4M3": E4M3_GRID, "E2M1": E2M1_GRID}[base]
-    if arity != "1":
-        grid = tuple_grid(grid, int(arity))
-    high = rung_ceiling(grid) if wire_recipe(grid).body == BodyKind.WINDOW else tcq_cap_q256(grid)
-    return Q256_UNIT // grid.arity, high
+        raise ValueError(f"noncanonical PACT catalog format {fmt!r}")
+    family, operator = format_operator(fmt)
+    return family, operator, int(q256)
 
 
 def require_distinct_block_owners(owners):
@@ -515,12 +226,15 @@ def require_distinct_block_owners(owners):
             raise ValueError(f"invalid or duplicate {kind} module owner")
 
 
-def tier_admits(edition, fmt, *, fixed=False):
-    """``fixed`` admits the weight-only lookup formats. A block format must have a Tessera catalog lane (D6)."""
+def tier_admits(edition, fmt, *, fixed=False, supported_operators=None):
+    """Admit raw lookups only as fixed owners. Concrete devices require an operator table."""
+    from .pact_platform_tiers import device_platform
+    if device_platform(edition) is not None and supported_operators is None:
+        raise ValueError(f"{edition} requires a caller-supplied supported_operators mapping")
     try:
-        if not fixed or fmt not in ("BF16", "PASSTHROUGH", HOST_BF16_FORMAT) and not is_mcw1_format(fmt):
+        if not fixed or fmt not in ("BF16", "PASSTHROUGH", HOST_BF16_FORMAT):
             format_lane(fmt)
-        return tier_admits_format(edition, fmt)
+        return tier_admits_format(edition, fmt, supported_operators)
     except (TypeError, ValueError):
         return False
 
@@ -563,21 +277,14 @@ def validate_role_formats(role_formats, *, matrix=None):
         validate_routed_formats(tuple(role_formats.values()))
         if any(gate != up for gate, up, _ in matrix):
             raise ValueError("gate and up need the same q256")
-        if next(iter(lanes))[0] == "TESSERA_E2M1_K2" and len(set(matrix)) != 1 and not e2m1_multiclass_supported():
-            raise ValueError("NVFP4 experts disagree on their rate schedule")
 
 
 _ROLE_FIELDS = ("tensor", "role", "rows", "cols", "row_offset", "source_rows", "padding_rows",
                 "expert", "group", "source_tensor", "source_slice", "source_layout", "scale_group_k")
 
 
-_MCW1_FIELDS = ("family", "body", "kind", "k_hot", "k_cold", "split_row", "target_bpw", "alpha")
-
-
 def role_shape(role):
-    """An MCW1 role also binds its body; every other role keeps its earlier digest."""
-    mcw1 = role.get("family") == MCW1_FAMILY or role.get("body") == "MCW1"
-    return {k: role[k] for k in _ROLE_FIELDS + (_MCW1_FIELDS if mcw1 else ()) if k in role}
+    return {k: role[k] for k in _ROLE_FIELDS if k in role}
 
 
 def modeled_roles_digest(roles):
@@ -585,52 +292,19 @@ def modeled_roles_digest(roles):
         ("q256", "cached_blob_sha256", "blob_bytes", "wire", "storage_expert") if k in r} for r in roles])
 
 
-def mcw1_module_format(module):
-    """The canonical MCW1 format of one manifest module: one embed_tokens role of an untied input embedding (D6)."""
-    roles = module.get("roles")
-    if not (module.get("structure") == "embedding_gather" and module.get("body") == "MCW1"
-            and isinstance(roles, list) and len(roles) == 1 and roles[0].get("role") == "embed_tokens"
-            and isinstance(roles[0].get("tensor"), str) and is_embedding_weight(roles[0]["tensor"])):
-        raise ValueError("an MCW1 module is one embed_tokens role of an input embedding_gather")
-    role, = roles
-    if {"grid", "q256"} & (module.keys() | role.keys()) or any(
-            role[k] != module.get(k) for k in _MCW1_FIELDS if k in role):
-        raise ValueError("an MCW1 module or role names a trellis grid or a different body")
-    field = {k: module.get(k) for k in ("kind", "k_hot", "k_cold", "split_row", "target_bpw", "alpha")}
-    rows, cols = role.get("rows"), role.get("cols")
-    if (type(rows) is not int or type(cols) is not int or [rows, cols] != [module.get("rows"), module.get("cols")]
-            or cols <= 0 or cols % 8 or type(field["split_row"]) is not int or not 0 <= field["split_row"] < rows):
-        raise ValueError("invalid MCW1 module geometry")
-    return mcw1_fields_format(**field)
-
-
-def role_expert_metadata(roles, *, family="TESSERA_E2M1_K2", default_k=None, **kwargs):
-    from .activation_operators import routed_expert_metadata
-
-    if default_k is None:
-        default_k = family_default_scale_group_k(family)
-
-    def groups(field):
-        matrix = routed_rungs((r["expert"], r["role"], r.get(field, default_k)) for r in roles)
-        return {"w13": [list(row[:2]) for row in matrix], "w2": [list(row[2:]) for row in matrix]}
-
-    return routed_expert_metadata(groups("q256"), groups("scale_group_k"), family=family, **kwargs)
+_FAMILY_TO_GRID = {"PQ_BF16": "BF16", "PQ_FP8": "E4M3", "PQ_FP4": "E2M1x2", "PQ_FP4_K1": "E2M1"}
 
 
 def module_role_formats(module, unit_by_tensor, *, candidates=()):
     """Bind manifest roles to their canonical assignment units."""
-    from tessera.metadata import ROUTES, module_activation_contract
-    from .tessera_formats import TesseraFormatError, validate_scale_group, weight_scale_bytes
-
     family = module["family"]
-    if family == MCW1_FAMILY:
-        fmt = mcw1_module_format(module)
-        return {unit_by_tensor[module["roles"][0]["tensor"]]: fmt}, "bf16_unquantized"
-    contract = module_activation_contract(family, module, "catalog frame")
-    grid, = ROUTES[family]["grids"]
+    grid = module["grid"] if "grid" in module else _FAMILY_TO_GRID.get(family)
+    if grid is None:
+        raise KeyError("grid")
     weight = grid_family(grid)
-    if "scale_group_k" in module:
-        validate_scale_group(weight, module["scale_group_k"])
+    if family != weight:
+        raise ValueError("module grid differs from its family")
+    contract = resolve_activation_contract(family, module.get("activation_contract"))
     formats = {}
     default_k = module.get("scale_group_k", family_default_scale_group_k(weight))
     groups = [r.get("scale_group_k", default_k) for r in module["roles"]]
@@ -641,10 +315,7 @@ def module_role_formats(module, unit_by_tensor, *, candidates=()):
             raise ValueError(f"manifest role changes the lane at {unit}")
         if "scale_group_k" in role or "scale_group_k" in module:
             scale_group_k = role.get("scale_group_k", module.get("scale_group_k"))
-            try:
-                weight_scale_bytes(weight, role.get("rows"), role.get("cols"), scale_group_k)
-            except TesseraFormatError as exc:
-                raise ValueError(f"{exc} at {unit}") from exc
+            candidate_format(f"{weight}_R{role['q256']}", scale_group_k=scale_group_k)
             if not varied and module.get("scale_group_k", scale_group_k) != scale_group_k:
                 raise ValueError(f"manifest role changes scale_group_k at {unit}")
         q256 = role["q256"]
@@ -653,15 +324,13 @@ def module_role_formats(module, unit_by_tensor, *, candidates=()):
         fmt = candidate_format(f"{weight}_R{q256}", contract)
         if "scale_group_k" in role or "scale_group_k" in module:
             scaled = candidate_format(fmt, scale_group_k=scale_group_k)
-            if weight == "TESSERA_E4M3_K1" or scaled in candidates or (varied and fmt not in candidates):
+            if weight == "PQ_FP8" or scaled in candidates or (varied and fmt not in candidates):
                 fmt = scaled
         if formats.setdefault(unit, fmt) != fmt:
             raise ValueError(f"dense slices disagree on q256 at {unit}")
     matrix = (routed_rungs((r["expert"], r["role"], r["q256"]) for r in module["roles"])
               if module.get("structure") == "routed_moe" else None)
     validate_role_formats(formats, matrix=matrix)
-    if varied and (matrix or "source_layout" in module):
-        role_expert_metadata(module["roles"], family=weight, default_k=default_k)
     return formats, contract
 
 

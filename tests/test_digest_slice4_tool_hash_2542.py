@@ -11,10 +11,10 @@ from tools import duplication_inventory as inventory
 
 ROOT = Path(__file__).resolve().parents[1]
 # Stems, not paths: a literal path would make each tool a library edge of this test.
-MIGRATED = ("audit_existing_t4", "audit_t4_render_paths", "build_stagea_forward_recovery_package",
+MIGRATED = ("build_stagea_forward_recovery_package",
             "build_stagea_seed_package", "build_stagea_split_package", "check_readset_coverage",
-            "pilot_existing_t4", "prepare_extended_joint_quanta", "profile_stage_b_head",
-            "provision_tessera_pin", "publish_artifact", "regenerate_joint_quanta", "reselect_mtp_fixed",
+            "prepare_extended_joint_quanta", "profile_stage_b_head",
+            "publish_artifact", "regenerate_joint_quanta", "reselect_mtp_fixed",
             "stage_b_preparation_submission")
 PAYLOADS = (b"", b"\x00", "café \U0001F600".encode(), bytearray(b"ab" * 4097), memoryview(b"xyz" * 999))
 TEXTS = ("", "café ☃ \U0001F600", "\ud800")
@@ -72,4 +72,3 @@ def test_migrated_tools_keep_no_primitive_digest_site():
     for stem in MIGRATED:
         rel = f"tools/{stem}.py"
         assert not inventory._digest_sites(rel, ast.parse((ROOT / rel).read_text(encoding="utf-8"))), rel
-

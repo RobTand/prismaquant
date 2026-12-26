@@ -8,18 +8,9 @@ R3B-03.
 
 ## Why the helper is kept
 
-`prismaquant/tessera_sampled_stack_proposal.py` still emits an
-`independent_selected_assignment_validation` block with
-`required_for_production_promotion: true`, `status: pending` and
-`validation_helper_schema: prismaquant.sampled_proposal_validation.v1`. This
-module is the only implementation of that schema
-(`SAMPLED_PROPOSAL_VALIDATION_SCHEMA`, `validate_sampled_proposal`). The
-block's `validation_helper_archive` field names the file in this wall.
-
-No live gate, exporter or allocator reads that block. The proposal stays a
-research proposal whose required validation has not run, and no live code can
-run it. This wall does not promote a proposal and does not make the
-validation a gate.
+`validate_sampled_proposal` implements the independent check for
+`prismaquant.sampled_proposal_validation.v1`. It records the result of a
+held-out comparison. No live gate, exporter or allocator uses this helper.
 
 ## What the helper does
 
@@ -56,8 +47,7 @@ the deleting commit. Both blobs equal the files at the refactor base
    their owners (`prismaquant/digests.py` for the digest) or record a reviewed
    exception.
 3. Re-add the gate-table row in `docs/ARCHITECTURE.md` that
-   `d91ed9c5dd` removed ("Sampled whole-stack proposal comparison"), and
-   point the proposal's `validation_helper_archive` field at the live module.
+   `d91ed9c5dd` removed ("Sampled whole-stack proposal comparison").
 
 A static import check at the commit that added this wall found that the
 module's only package import, `cost_stage_checkpoint.canonical_json_sha256`,

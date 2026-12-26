@@ -96,7 +96,7 @@ def act_bits_quantize_input(act_bits: "int | None") -> bool:
     """The predicate of ``FormatSpec.act_quant_changes_input``, for callers
     that hold an ``act_bits`` value without a ``FormatSpec`` around it.
 
-    A Tessera route record is the case this exists for: it carries the same
+    A rate-addressed route record is the case this exists for: it carries the same
     three ``act_*`` fields as a spec, is turned into config metadata before a
     spec exists, and must reach the same answer.  One definition, two entry
     points -- re-deriving it a third time is what
@@ -145,7 +145,7 @@ class FormatSpec:
     # positional constructor ABI.
     exact_bits_per_param: "Fraction | None" = None
     # A *shape-dependent* exact rate, for formats whose serialized size is not
-    # a rate at all.  A Tessera unit whose wire recipe carries a per-unit plane
+    # a rate at all.  A unit whose wire recipe carries a per-unit plane
     # -- one fp16 per output row (CHANNEL), or a 2**L window table for the
     # whole tensor -- costs a different number of bits per parameter on a
     # 2048x4096 tensor than on a 96x768 one, so no scalar can state it.  When
@@ -163,7 +163,7 @@ class FormatSpec:
     # one place a consumer that holds a calibrated maximum -- the assignment-KL
     # hooks, the production cache scorer, the campaign -- learns which served
     # quantiser and which G rule the spec is priced under.  It is a property
-    # of the spec, not of its name: a Tessera rung routed through the NVFP4
+    # of the spec, not of its name: a rate rung routed through the NVFP4
     # kernel carries the same contract as ``NVFP4`` with no "NVFP4" in its
     # name (#205).  None for dynamic W8A8 (FP8, MX) and A16 rows.  Kept last
     # to preserve the positional constructor ABI.
@@ -387,7 +387,7 @@ def canonical_stock_format_name(name: str) -> str:
     ``get_format`` to refuse by name.  No two registered names differ only by
     case (pinned by ``tests/test_format_registry.py``), so the answer is
     unambiguous.  It is a linear scan over ~80 rows on the MISS path only,
-    which is also the path every synthesized Tessera rung takes; that is
+    which is also the path every synthesized rate rung takes; that is
     string comparison against a fixed-size table, not a hot-loop cost.
     """
     raw = str(name).strip()
@@ -583,7 +583,7 @@ def _mxfp8_ue8m0_weight_rtn(w: _registry.torch.Tensor) -> _registry.torch.Tensor
 def _mxfp8_ue8m0_activation_rtn(x: _registry.torch.Tensor) -> _registry.torch.Tensor:
     """MXFP8_UE8M0_G32 ACTIVATION RTN — dynamic per-32 E8M0, same ceil rule.
 
-    Mirrors the A side the retired Gridbook lane executed (its
+    Mirrors the A side the retired codebook lane executed (its
     ``Mxfp8DenseLinearMethod`` quantized activations to MXFP8 per 32-element
     group each forward; lane retired 2026-09-02), so ``output_mse`` measured
     through this closure is the W8A8 error of that contract rather than
@@ -742,7 +742,7 @@ register_format(FormatSpec(
 # MXFP8_UE8M0_G32 uses the saturating-ceil rule. It preserves E4M3 weights
 # with block-128 power-of-two source scales because each 32-element group
 # lies in one source block. It still quantizes activations for W8A8 pricing.
-# The retired Gridbook lane used this E8M0 wire. No active lane admits it.
+# The retired codebook lane used this E8M0 wire. No active lane admits it.
 # MXFP8 continues to resolve to MXFP8_E4M3 for persisted assignments.
 register_format(FormatSpec(
     name="MXFP8_UE8M0_G32",

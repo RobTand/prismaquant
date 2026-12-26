@@ -15,7 +15,7 @@ import pytest
 
 from prismaquant.digests import bytes_sha256hex
 from prismaquant.shipcard import (
-    _require_protected_path_chain, load_shipcard, open_shipcard, verify, write_shipcard,
+    _require_protected_path_chain, ensure_optional_slot, load_shipcard, open_shipcard, verify,
 )
 from tests.graph_receipt_fixtures import graph_fixture
 
@@ -43,8 +43,8 @@ def native_graph(protected_tmp, monkeypatch):
     model.mkdir()
     (model / "config.json").write_text('{"model_type":"qwen3"}')
     (model / "model.safetensors").write_bytes(b"tiny native weights")
-    card = open_shipcard(model, build={"achieved_bpp": {"value": 4.75}})
-    write_shipcard(model / "shipcard.json", card)
+    open_shipcard(model, build={"achieved_bpp": {"value": 4.75}})
+    ensure_optional_slot(model / "shipcard.json", "native_export.graph")
     producer, _ = graph_fixture(model, tensor_parallel_size=1)
     scope = producer["metrics"]["serve_scope"]
 
@@ -66,7 +66,7 @@ def native_graph(protected_tmp, monkeypatch):
     )
     observed_ranks = [{"rank": 0, "tensor_parallel_size": 1,
                        "image": scope["image"], "fabric": "none",
-                       "tessera_src_sha256": scope["tessera_src_sha256"],
+                       "runtime_src_sha256": scope["runtime_src_sha256"],
                        "model_config_sha256": scope["model_config_sha256"]}]
     calls = []
 
@@ -108,8 +108,8 @@ def native_graph(protected_tmp, monkeypatch):
     module.SamplingParams = lambda **kwargs: kwargs
     monkeypatch.setitem(sys.modules, "vllm", module)
     monkeypatch.setattr(native, "_graph_image", lambda: scope["image"], raising=False)
-    monkeypatch.setattr(native, "_graph_tessera_source_sha256",
-                        lambda: scope["tessera_src_sha256"], raising=False)
+    monkeypatch.setattr(native, "_graph_runtime_source_sha256",
+                        lambda: scope["runtime_src_sha256"], raising=False)
     args = types.SimpleNamespace(
         graph_receipt=producer["metrics"]["graph_receipt_path"],
         compilation_config='{"mode":3,"cudagraph_capture_sizes":[1,2]}',
@@ -498,6 +498,7 @@ def test_eager_verdict_keeps_loaded_checkpoint(native_graph, eager):
     old_weights = (model / "model.safetensors").read_bytes()
     (replacement / "model.safetensors").write_bytes(b"x" * len(old_weights))
     open_shipcard(replacement)
+    ensure_optional_slot(replacement / "shipcard.json", "native_export.graph")
     model.rename(model.parent / "retired")
     replacement.rename(model)
     native._record_arm(args, model, None, result)
@@ -605,7 +606,7 @@ def test_graph_native_missing_observations_refuse(native_graph, monkeypatch, mis
         ranks.clear()
     else:
         monkeypatch.setattr(native, "_graph_image" if missing == "image"
-                            else "_graph_tessera_source_sha256", lambda: None)
+                            else "_graph_runtime_source_sha256", lambda: None)
     result = native._run_arm(args, model, None, enforce_eager=False)
     assert not result["passed"], result
 
@@ -701,7 +702,7 @@ def test_graph_image_observes_container_manifest_instead_of_environment(monkeypa
                         "0::/docker/" + container if str(path) == "/proc/self/cgroup"
                         else "" if str(path) == "/proc/self/mountinfo"
                         else original(path, *args, **kwargs))
-    monkeypatch.setenv("TESSERA_RUNTIME_IMAGE", "unobserved caller image")
+    monkeypatch.setenv("SERVING_RUNTIME_IMAGE", "unobserved caller image")
     commands = []
 
     def inspect(command, **kwargs):

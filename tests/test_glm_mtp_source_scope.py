@@ -20,8 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from prismaquant import tessera_calibration_forward as calibration_forward
-from prismaquant import tessera_campaign_selection as campaign_selection
+from prismaquant import calibration_forward
 
 torch = pytest.importorskip("torch")
 pytest.importorskip(
@@ -171,7 +170,7 @@ def test_scoped_source_snapshots_the_mtp_layer_through_the_body_loader(
         mtp_source, published_mtp_capture):
     """The ``mtp`` scope reads layer 45's selected tensors with the body's
     loader, under their checkpoint names, and nothing else."""
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
     from prismaquant.autoscale import selected_anchor_resources
     from prismaquant.cost_streaming import build_streamed_causal_lm
 
@@ -242,8 +241,8 @@ def test_both_runners_satisfy_the_selected_source_protocol(mtp_source, published
     import ast
     import inspect
 
-    from prismaquant import tessera_calibration_cache as cc
-    from prismaquant import tessera_campaign
+    from prismaquant import calibration_capture_cache as cc
+    from prismaquant import calibration_capture
     from prismaquant.streamed_boundary_artifacts import SELECTED_SOURCE_MEMBERS
     from prismaquant.cost_streaming import SelectedSource, build_streamed_causal_lm
 
@@ -276,71 +275,11 @@ def test_both_runners_satisfy_the_selected_source_protocol(mtp_source, published
     finally:
         owner.close()
 
-    tree = ast.parse(inspect.getsource(tessera_campaign))
+    tree = ast.parse(inspect.getsource(calibration_capture))
     used = {node.attr for node in ast.walk(tree)
             if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
             and node.value.id == "runner"}
     assert used - WHOLE_SCOPE_RUNNER_USES <= set(SELECTED_SOURCE_MEMBERS), used
-
-
-@pytest.mark.parametrize("mtp_source", [{"dtype": torch.bfloat16, "independent": True}], indirect=True)
-def test_campaign_row_prices_mtp_units_from_the_mtp_capture(
-        mtp_source, published_mtp_capture, monkeypatch, tmp_path):
-    """A ``--source-scope mtp`` row prices the shared expert and the routed
-    stack from the MTP capture; its recomputed capture identity is the
-    manifest's, and it reads no body layer."""
-    from prismaquant import tessera_campaign as campaign
-
-    env = mtp_source
-    # The producer's CHANNEL plane and exact whole-unit quota admit partial
-    # superblocks. R1024 really encodes both (32, 64) and (64, 32), so the
-    # existing tiny source prices the same shared unit and all twelve routed
-    # projections without a second, artificially widened model domain.
-    assert env.text_config.n_routed_experts == 4
-    assert env.text_config.num_experts_per_tok == 2
-    published = published_mtp_capture
-    census = published.census
-    groups = [f"u:{SHARED_DOWN}", f"s:{STACK}"]
-    selection = tmp_path / "units.json"
-    selection.write_text(json.dumps(dict(
-        schema=campaign_selection.UNITS_SCHEMA, model=str(env.source), layer_stride=1,
-        groups=[dict(key=key, members=census["anchor_groups"][key]) for key in groups])))
-    monkeypatch.setattr(campaign, "_calibration_tokens",
-                        lambda *_args, **_kwargs: (_calibration_rows(env.ids), CALIBRATION_TEXT))
-
-    def no_forward(*_args, **_kwargs):
-        pytest.fail("a selected MTP row must not run a calibration forward")
-
-    monkeypatch.setattr(calibration_forward, "capture_activation_statistics", no_forward)
-    original_menus = campaign.expand_menus_for_targets
-
-    def one_rung(weights, targets, **kwargs):
-        menus = original_menus(weights, targets, **kwargs)
-        return {name: [row for row in rows if row.format_name == "TESSERA_E4M3_K1_R1024"]
-                for name, rows in menus.items()}
-
-    monkeypatch.setattr(campaign, "expand_menus_for_targets", one_rung)
-    out = tmp_path / "mtp-cost.pkl"
-    assert campaign.main([
-        "--model", str(env.source), "--out", str(out), "--cache-dir", str(tmp_path / "cache"),
-        "--menu-mode", "research", "--nsamples", str(N_SEQUENCES), "--seqlen", str(SEQ_LEN),
-        "--max-act-rows", str(MAX_ROWS), "--attention-implementation", "eager",
-        "--streaming", "--streaming-cache-headroom-gb", "0", "--units", str(selection),
-        "--calibration-census", str(published.census_path),
-        "--calibration-cache", published.capture["path"],
-        "--calibration-cache-sha256", published.capture["sha256"],
-        "--source-snapshot-policy", "selected-tensors-v1", "--source-scope", "mtp",
-        "--max-rounds", "1"]) == 0
-    with out.open("rb") as handle:
-        payload = pickle.load(handle)
-    priced = {name for key in groups for name in census["anchor_groups"][key]}
-    assert set(payload["costs"]) == priced
-    assert {f"{STACK}.{e}.{p}" for e in range(int(env.text_config.n_routed_experts))
-            for p in ("gate_proj", "up_proj", "down_proj")} <= priced
-    receipt = payload["provenance"]["selected_source_preparation"]
-    assert receipt["source_forward_count"] == 0
-    assert [row["layer"] for row in receipt["layers"]] == [BACKBONE]
-    assert all(key.startswith(PREFIX) for key in receipt["source_tensor_keys"])
 
 
 @pytest.mark.parametrize("mtp_source", [torch.bfloat16], indirect=True)
@@ -349,8 +288,8 @@ def test_scoped_source_installs_the_mtp_layer_without_a_body_forward(
     """Preparation (PQ #1338) installs the scope's layer to verify renders
     against their live source weights; the scope still runs no body forward
     and reads no layer outside itself."""
-    from prismaquant import tessera_calibration_cache as cc
-    from prismaquant import tessera_joint_aura as bridge
+    from prismaquant import calibration_capture_cache as cc
+    from prismaquant.routed_experts import profile_declared_packed_expert_projections
     from prismaquant.cost_streaming import build_streamed_causal_lm
 
     env = mtp_source
@@ -376,8 +315,9 @@ def test_scoped_source_installs_the_mtp_layer_without_a_body_forward(
             with pytest.raises(RuntimeError, match="outside the source scope"):
                 runner.context.install(0)
             runner.context.install(BACKBONE)
-            targets = bridge._live_targets(runner, units)
-            installed = {name: target.weight.detach().clone() for name, target in targets.items()}
+            targets = dict(runner.model.named_modules())
+            targets.update((m.qname, m) for m in profile_declared_packed_expert_projections(runner.model, PROFILE))
+            installed = {name: targets[name].weight.detach().clone() for name in units}
             runner.context.unload(BACKBONE)
         finally:
             runner.shutdown()

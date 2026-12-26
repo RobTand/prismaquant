@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import os
-import re
 from pathlib import Path
 import shutil
 import stat
@@ -95,20 +94,17 @@ def _publish_case(name, doc, *, root, inputs):
 
 
 def solve_campaign(spec, base, output, *, schedule_base=None):
-    """Solve every case on one verified snapshot of the receipt and schedule, in one engine run per plan."""
+    """Solve every case against one pinned PQX schedule."""
+    require(spec.get("lane", "pqx") == "pqx" and not {"scope", "receipt"} & spec.keys(),
+            "a PQX solve requires a schedule without commingling inputs")
     if spec.get("lane") == "pqx":
         from .pqx_tiered_solve import solve_tiers
 
         return solve_tiers(spec, base, output, _publish_case)
-    from .pact_v2_binder import ReplayBindingCache
-
-    receipt = pin(base, spec["receipt"])
-    scope = pin(base, spec["scope"])
     cases = spec["cases"]
     require(cases, "specify solve cases")
     schedule = pin(schedule_base or base, spec["schedule"])
-    cache = ReplayBindingCache(receipt, schedule, scope)
-    inputs = [campaign_case_inputs(spec, case, receipt=receipt, schedule=schedule, scope=scope, replay_cache=cache)
+    inputs = [campaign_case_inputs(spec, case, schedule=schedule)
               for case in cases.values()]
     docs = _stage_attr("solve_and_publish_batch_v2")(inputs)
     results = dict(_publish_case(name, doc, root=output, inputs=case)
@@ -214,14 +210,14 @@ def replay_campaign(spec, base, output):
         path = output / name
         return dict(path=name, sha256=file_sha256hex(path))
 
-    shared = {key: spec[key] for key in ("scope", "receipt")}
-    price(shared | spec["price"], base, output / "prices", replay_recipe=spec)
-    solve_campaign(shared | spec["solve"] | {"schedule": generated("prices/schedule.json")},
-          base, output / "solve", schedule_base=output)
+    require(not {"scope", "receipt"} & spec.keys(), "PQX replay takes no commingling receipt")
+    price(spec["price"], base, output / "prices", replay_recipe=spec)
+    solve_campaign(spec["solve"] | {"schedule": generated("prices/schedule.json")},
+                   base, output / "solve", schedule_base=output)
     solved = generated("solve/stage3_frontier_summary.json")
     _stage_attr("report_campaign")(spec["report"] | {"prices": generated("prices/prices.json"), "solved": solved},
            output, output / "report", spec_base=base, replay_recipe=spec)
-    _stage_attr("select")(spec["select"] | {"scope": spec["scope"], "frontier_summary": solved, "prices": generated("prices/prices.json")},
+    _stage_attr("select")(spec["select"] | {"frontier_summary": solved, "prices": generated("prices/prices.json")},
            base, output / "select", frontier_base=output, replay_recipe=spec)
     for path, digest in spec.get("expected_outputs", {}).items():
         require(file_sha256hex(output / path) == digest, f"recorded result differs at {path}")
@@ -328,32 +324,6 @@ def _stage_scratch(root: Path, *, vllm_rpc: bool = False, resolve_fla_config: bo
                     raise
 
 
-def _require_pinned_producer(stage):
-    """Recheck the producer tree that tools.pact_host_stage checked, and that Tessera came from it."""
-    from importlib.util import find_spec
-    from .campaign_container_spec import pinned_tessera_mount
-
-    tree = Path(pinned_tessera_mount(Path(__file__).resolve().parents[1], stage)["source"])
-    found = find_spec("tessera")
-    require(found is not None and found.origin is not None
-            and Path(found.origin).resolve() == tree / "tessera" / "__init__.py",
-            f"{stage} imported Tessera from outside its provisioned producer tree")
-
-
-def _cached_producer_tree(spec):
-    """The tree of the Tessera that wrote the cached units: the launcher's mount in a container, the checked tree on a host."""
-    from .campaign_container_spec import CACHED_PRODUCER_ENV, TESSERA_CACHED_PRODUCER_TARGET, pinned_cached_producer_mount
-    from .pact_campaign_io import container_stage
-
-    commit = spec.get("cached_producer_commit")
-    require("cached_producer_commit" not in spec or isinstance(commit, str) and re.fullmatch("[0-9a-f]{40}", commit),
-            "cached_producer_commit must be a full Git SHA")
-    if container_stage():  # the launcher checked its commit and its mount; the job file must name that commit or none
-        require(os.environ.get(CACHED_PRODUCER_ENV) == commit, "cached producer commit differs from the launcher")
-        return None if commit is None else TESSERA_CACHED_PRODUCER_TARGET
-    return None if commit is None else Path(pinned_cached_producer_mount(Path(__file__).resolve().parents[1], commit)["source"])
-
-
 def main(argv=None, *, stage1=None):
     """``stage1`` replaces Stage 1 (``pact_stage1b_run`` passes the folding Stage 1)."""
     argv = sys.argv[1:] if argv is None else argv
@@ -388,10 +358,10 @@ def main(argv=None, *, stage1=None):
         if args.stage == "wire-shard" and "shards" in spec:
             require(not output.parent.is_symlink() and not output.is_symlink(), "bundle output directory must not be a symlink")
         output.parent.mkdir(parents=True, exist_ok=True)
-        from .campaign_container_spec import PACT_CAPTURE_STAGES, PACT_HOST_STAGES, PACT_LANE_ENV, PACT_LANES
+        from .campaign_container_spec import PACT_CAPTURE_STAGES, PACT_LANE_ENV, PACT_LANES
         from .pact_campaign_io import container_stage, read_pin
         if container_stage():
-            lane = os.environ.get(PACT_LANE_ENV, "tessera")
+            lane = os.environ.get(PACT_LANE_ENV, "pqx")
             require(lane in PACT_LANES, f"invalid container pact_lane {lane!r}")
             if "lane" in spec:
                 spec_lane = spec["lane"]
@@ -400,11 +370,11 @@ def main(argv=None, *, stage1=None):
             if "plan_inputs" in spec:
                 plan = read_pin(base, spec["plan_inputs"])
                 require(isinstance(plan, dict), "plan_inputs must be a JSON object")
-                plan_lane = plan.get("lane", "tessera")
+                plan_lane = plan.get("lane", "pqx")
                 require(type(plan_lane) is str and plan_lane in PACT_LANES, f"invalid plan lane {plan_lane!r}")
                 require(plan_lane == lane, f"container pact_lane {lane!r} differs from plan lane {plan_lane!r}")
-        if args.stage in PACT_HOST_STAGES and spec.get("lane") != "pqx" and not container_stage():
-            _require_pinned_producer(args.stage)
+        require("cached_producer_commit" not in spec and "built_extensions" not in spec,
+                "unsupported producer or extension override")
         with _staging_dir(output.parent, f".{output.name}-") as tmp, _stage_scratch(
             tmp,
             vllm_rpc=args.stage in ("stage2", "stage4"),
@@ -433,15 +403,8 @@ def main(argv=None, *, stage1=None):
             elif args.stage in ("capture-routes", "stage2", "stage4"):
                 runtime_command([*MEASURE_COMMAND, args.stage],
                                 dict(spec=spec, base=str(base), output=str(staged)))
-            elif args.stage == "wire-shard":
-                from .pact_campaign_wire import wire_shard
-                wire_shard(spec, base, staged)
-            elif args.stage == "wire-mtp":
-                from .pact_campaign_wire import wire_mtp
-                wire_mtp(spec, base, staged)
-            elif args.stage == "wire-embedding":
-                from .pact_campaign_wire import wire_embedding
-                wire_embedding(spec, base, staged)
+            elif args.stage in ("wire-shard", "wire-mtp", "wire-embedding"):
+                raise ValueError("Stage 1 requires a pinned PQX pool")
             elif args.stage == "stage1":
                 if stage1 is None:
                     from .pact_campaign_probe import stage1
@@ -469,9 +432,7 @@ def main(argv=None, *, stage1=None):
                 from .pqx_export import export_pqx_arm
                 export_pqx_arm(spec, base, staged)
             elif args.stage == "export-arm":
-                from .pact_campaign_offload import export_arm
-                _stage_attr("export_plan")(spec, base, staged)
-                export_arm(spec, base, staged, cached_producer=_cached_producer_tree(spec))
+                raise ValueError("use pqx_compile.compile_pqx_checkpoint to export a PQX allocation")
             elif args.stage == "export-plan":
                 _stage_attr("export_plan")(spec, base, staged)
             elif args.stage == "body-source":
@@ -493,7 +454,7 @@ def main(argv=None, *, stage1=None):
                 try:
                     os.fsync(parent_fd)
                     if args.stage in ("capture-hessians", "capture-mtp-hessians"):
-                        from .tessera_calibration_cache import open_hessian_reference
+                        from .calibration_capture_cache import open_hessian_reference
                         with open_hessian_reference(output.resolve() / "hessian_capture.references.json"):
                             pass
                 except BaseException:

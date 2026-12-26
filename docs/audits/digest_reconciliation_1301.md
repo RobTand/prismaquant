@@ -29,7 +29,7 @@ evidence. Follow their exact call manifests before editing a consumer.
 
 PRI-225 serializes shared digest-owner, census and baseline changes. A parked
 handoff is reused through its existing issue. It is not a second migration.
-GGUF remains deprecated and Tessera implementation tasks remain parked under
+GGUF remains deprecated and producer implementation tasks remain parked under
 the current authorization.
 
 ## Reproduce current observations

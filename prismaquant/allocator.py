@@ -559,15 +559,7 @@ def _allowed_format(target_profile: str, name: str, fmt: str) -> bool:
 def _allowed_candidate(
     target_profile: str, name: str, candidate: Candidate,
 ) -> bool:
-    """Legality of one candidate, whole-group options included.
-
-    A whole-group Tessera option is not a format name and the serving profile
-    has no row for it; asking about the name would be asking the wrong
-    question. What the profile can answer is whether each MEMBER's rung is
-    legal for that member, which is exactly the option's legality -- and it is
-    strictly stronger than the old per-NAME check, which asked once about a
-    single shared name.
-    """
+    """Check each member of a group against the serving profile."""
     member_formats = getattr(candidate, "member_formats", None)
     if member_formats:
         return all(
@@ -674,8 +666,7 @@ class _StockAllocationLane:
     """The allocation protocol's answers when no lane plugin provides it.
 
     Each method is the stock half of a step a lane plugin can take over
-    (``lane_specs/<lane>.json`` ``plugin``; for Tessera,
-    ``prismaquant.tessera_lane``): no lane flags, no serving target, a menu
+    through the lane spec. The stock lane has no flags or serving target, a menu
     the registry resolves as given, and no lane metadata. It is also the
     protocol's one written statement, so a fourth lane knows what to provide.
     """
@@ -703,7 +694,11 @@ class _StockAllocationLane:
 
     @staticmethod
     def allocation_unit_structure(unit, profile, *, stats=None):
-        raise LookupError("no lane provides unit structure")
+        if profile is None:
+            raise LookupError("no lane provides unit structure")
+        from .serving_scope import unit_structure_from_profile, unit_structure_from_stats
+        return (unit_structure_from_profile(unit, profile) if stats is None
+                else unit_structure_from_stats(unit, stats, profile))
 
     @staticmethod
     def allocation_scope_meta(serving_target, context_by_unit, *, tp_degree=1) -> dict:
@@ -896,16 +891,7 @@ def _is_mtp_linear(name: str) -> bool:
 
 
 def _canonical_candidate_format(fmt: str) -> str:
-    """Canonical registry name, or the name itself for a whole-group option.
-
-    A whole-group Tessera option (``TESSERA_<F>_K<n>_G<i>``) is deliberately
-    not resolvable to a ``FormatSpec``: it stands for a different rung on each
-    member of a serving unit, so there is no single rate a spec could carry.
-    Its own name IS its canonical identity, and it can only ever appear
-    against a super-item key -- an EXPANDED assignment holds real rungs. So
-    the identity comparisons below stay exact without asking the registry a
-    question it should refuse.
-    """
+    """Use the group name for a composite and the registry name for a single format."""
     if fr.is_whole_group_option(fmt):
         return str(fmt)
     return fr.get_format(fmt).name
@@ -1531,9 +1517,8 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
             "producer projection with exact price rows and a serving-legal "
             "rung are eligible; dense, shared, stack-only sampled and "
             "profile-ineligible rows stay grouped. The mixed per-unit "
-            "assignment needs the installed Tessera v57 per-unit capability "
-            "and is carried with exact per-unit receipts. Default off: without "
-            "it the run is byte-identical to today. Requires --target-disk-gb."
+            "assignment requires per-unit runtime support and exact per-unit receipts. "
+            "Requires --target-disk-gb."
         ),
     )
     ap.add_argument(
@@ -1560,8 +1545,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
                     help="Comma-separated format names to consider; empty=all")
     ap.add_argument("--allow-pinned", default="",
                     help="Comma-separated substrings of non-head profile pins to lift")
-    ap.add_argument("--export-container", choices=("compressed-tensors", "tessera", "gguf"),
-                    help="Artifact container. An explicit Tessera serving scope selects Tessera by default.")
+    ap.add_argument("--export-container", choices=("compressed-tensors", "gguf"), help="Artifact container.")
     ap.add_argument("--pareto-targets",
                     default="4.5,4.6,4.7,4.75,4.85,5.0,5.25,5.5,6.0,7.0,8.25",
                     help="Comma-separated budgets to sweep for Pareto curve")
@@ -1733,15 +1717,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
                     help="Path to a measured serve dispatch table "
                          "(prismaquant.serve_dispatch_table.v1): per "
                          "(format-family, phase, M-regime, lane) relative "
-                         "serving costs, every row citing its source. The "
-                         "tree ships NO example table since 2026-09-02 "
-                         "(serve_dispatch_table.example_table_path() returns "
-                         "None): the only one it ever had was PROPOSAL DATA "
-                         "built from the retired Gridbook codebook lane's "
-                         "published measurements, and it went to "
-                         "archive/gridbook_lane_2026-09-02/ with that lane. "
-                         "Point this at a table measured on your own "
-                         "hardware.")
+                         "serving costs. Supply a table measured on your hardware.")
     ap.add_argument("--measured-runtime-table", default=None,
                     help="Research-only measured whole-operator runtime table. "
                          "Uses exact discrete bytes/quality/prefill/decode/residency "
@@ -1903,8 +1879,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
             ap.error("--pact-time-ceiling-ms must be positive and finite")
         if args.serve_device_budget_bytes is not None or args.rank_device_budget_bytes is not None:
             ap.error("--pact-shape-table prices no device residency, scratch or activation, "
-                     "so no device budget is evaluated in PACT mode; the resident-bytes "
-                     "table is Tessera's (RobTand/tessera#624)")
+                     "so no device budget is evaluated in PACT mode")
         for flag, value in (("--measured-runtime-table", args.measured_runtime_table),
                             ("--measured-runtime-context", args.measured_runtime_context),
                             ("--measured-runtime-rank-partition",
@@ -2256,13 +2231,13 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
         raise SystemExit(f"[alloc] ERROR: unknown target profile {target_profile!r}")
     print(f"[alloc] target profile: {target_profile}", flush=True)
     from .serving_profiles import load_serving_profile
-    tessera_serving_target = lane.allocation_serving_target(
+    serving_target = lane.allocation_serving_target(
         args, target_platform=load_serving_profile(target_profile).target_platform)
     from .serving_scope_metadata import cost_input_tp_degree, recipe_serving_metadata, reconcile_explicit_tp
 
     serving_metadata = {"export_container": args.export_container} if args.export_container is not None else {}
-    if tessera_serving_target is not None:
-        serving_metadata.update(lane.allocation_scope_meta(tessera_serving_target, {}))
+    if serving_target is not None:
+        serving_metadata.update(lane.allocation_scope_meta(serving_target, {}))
     recipe_serving_metadata(serving_metadata, where="allocator arguments")
     rung_allowability = lane.allocation_rung_allowability(args)
     _mtp_selection_memo: list = []
@@ -2271,7 +2246,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
         """``(cost input, record)``, selected once: the card and stamp read one choice."""
         if not _mtp_selection_memo:
             _mtp_selection_memo.append(_select_mtp(
-                args, serving_target=tessera_serving_target, profile=model_profile,
+                args, serving_target=serving_target, profile=model_profile,
                 rung_allowability=rung_allowability, target_profile=target_profile))
         return _mtp_selection_memo[0]
 
@@ -2310,20 +2285,16 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
     require_no_research_exact_member_scalar(cost_data)
     from prismaquant.joint_aura_rows import prepare_joint_aura_identities
     prepare_joint_aura_identities(cost_data)
-    # One DP prices in one currency: a cost table carrying Tessera-currency
-    # rows (output_mse under the route's activation contract) is admissible
-    # only on the objective those rows measure (render-score). Read from the
-    # table's attested provenance['cost_mode'], never the environment
-    # (RobTand/prismaquant#127).
+    # Check the objective against the cost table's recorded currency.
     from .cost_currency import CostCurrencyError, require_run_currency
     try:
         cost_currency_report = require_run_currency(cost_data)
     except CostCurrencyError as exc:
         raise SystemExit(f"[alloc] ERROR: cost currency: {exc}") from None
-    if cost_currency_report["tessera_rows"]:
+    if cost_currency_report["rate_rows"]:
         print(
-            f"[alloc] cost currency: {cost_currency_report['tessera_rows']} "
-            f"Tessera rows in {cost_currency_report['expected_currency']!r} "
+            f"[alloc] cost currency: {cost_currency_report['rate_rows']} "
+            f"priced rows in {cost_currency_report['expected_currency']!r} "
             f"(COST_MODE={cost_currency_report['cost_mode']!r})",
             flush=True,
         )
@@ -2359,11 +2330,11 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
     # One Hessian identity per cost table, or refuse: the lane whose rungs
     # consume a per-unit XtX owns the rule and reports what it found, so "no
     # claim" stays distinguishable from "a matching claim" (principle 14).
-    tessera_hessian_identity = lane.allocation_hessian_identity(costs, cost_data)
+    hessian_identity = lane.allocation_hessian_identity(costs, cost_data)
 
     # Which runtime contract answered this run's route queries, if any: one
     # fact per run, read once through the lane's one contract read.
-    tessera_dev_pin = lane.allocation_runtime_identity()
+    runtime_pin = lane.allocation_runtime_identity()
 
     allow_pinned = list(parse_allow_pinned(args.allow_pinned))
     named_vision = {
@@ -2382,27 +2353,10 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
                  if name in named_vision or not _is_visual_linear(name, model_profile)}
     requested_formats = [s.strip() for s in args.formats.split(",") if s.strip()] or cost_data["formats"]
     export_container = args.export_container
-    if export_container is None and (
-        tessera_serving_target is not None or any(
-            fmt == "TESSERA" or (
-                (family := fr.format_family_of(fmt)) is not None
-                and family.lane == "tessera"
-                and fmt.startswith(family.name_prefix)
-            )
-            for fmt in requested_formats
-        )
-    ):
-        export_container = "tessera"
-        serving_metadata["export_container"] = export_container
     from .output_head import native_output_head_formats
 
     head_formats = frozenset()
-    if export_container == "tessera" and tessera_serving_target is not None:
-        head_formats = lane.allocation_head_formats(
-            probe_model_path, model_profile, tessera_serving_target.context("dense"),
-            tensor_parallel=tp_degree,
-        )
-    elif export_container in (None, "compressed-tensors"):
+    if export_container in (None, "compressed-tensors"):
         lane_profile = load_serving_profile(target_profile)
         if (getattr(lane_profile.export_lane, "id", None) == "compressed_tensors"
                 and _allowed_format(target_profile, model_profile.lm_head_name(), "FP8_E4M3")):
@@ -2451,11 +2405,11 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
         )
     stats = _mark_weight_only_nvfp4_stats(stats, model_profile)
     accounting_stats = dict(stats)
-    tessera_context_by_unit = lane.allocation_contexts(
-        tessera_serving_target, accounting_stats, model_profile)
-    if tessera_serving_target is not None:
+    context_by_unit = lane.allocation_contexts(
+        serving_target, accounting_stats, model_profile)
+    if serving_target is not None:
         serving_metadata.update(lane.allocation_scope_meta(
-            tessera_serving_target, tessera_context_by_unit, tp_degree=tp_degree))
+            serving_target, context_by_unit, tp_degree=tp_degree))
     recipe_serving_metadata(serving_metadata, where="allocator serving metadata")
     if rung_allowability is not None:
         if any(owner.scoped for owner in rung_allowability.values()):
@@ -2463,23 +2417,20 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
                 row["_allowability_structure"] = lane.allocation_unit_structure(
                     name, model_profile, stats=row)
 
-    # A lane's menu TOKEN (``TESSERA``) is not a format: the lane expands it to
-    # the rungs this run priced that its pinned runtime attests, prints the
-    # narrowing, and refuses a token that expands to nothing.
     menu = lane.allocation_menu(
         requested_formats, cost_data.get("formats", ()),
-        context_by_unit=tessera_context_by_unit,
+        context_by_unit=context_by_unit,
         is_producer_eligible=fr.format_is_producer_eligible)
     fmt_names = menu.formats
-    tessera_menu_widths = menu.widths
+    menu_widths = menu.widths
     if rung_allowability is not None:
-        tessera_menu_widths["rung_allowability"] = {
+        menu_widths["rung_allowability"] = {
             family: table.provenance() for family, table in rung_allowability.items()}
     try:
         specs = fr.require_producer_formats(
             fmt_names, where="new allocator assignment menu",
-            **({"context_by_unit": tessera_context_by_unit}
-               if tessera_context_by_unit is not None else {}),
+            **({"context_by_unit": context_by_unit}
+               if context_by_unit is not None else {}),
         )
     except ValueError as exc:
         # The fatal line is the one an operator greps for, so the diagnosis
@@ -2676,7 +2627,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
         )
 
     candidate_mask_records: list[dict] = []
-    tessera_menu_report: dict = {}
+    menu_report: dict = {}
     # Packed-group and fused-sibling members are intersected by format NAME
     # before the DP sees them, so their menus must reach aggregation whole: a
     # rung dominated for one member can still be on the group's own frontier.
@@ -2707,11 +2658,11 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
         target_profile=target_profile,
         mask_records=candidate_mask_records,
         activation_pricing=activation_pricing,
-        # The DP's own bin width, so a continuous Tessera menu is reduced to
+        # The DP's own bin width, so a continuous menu is reduced to
         # what THIS solver can distinguish rather than to a taste constant.
         bit_precision=float(args.bit_precision),
-        tessera_menu_report=tessera_menu_report,
-        context_by_unit=tessera_context_by_unit,
+        rate_menu_report=menu_report,
+        context_by_unit=context_by_unit,
         rung_allowability=rung_allowability,
         allowability_m=args.pact_regime,
         allowability_tensor_parallel=tp_degree,
@@ -2766,7 +2717,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
             target_profile=target_profile,
             mask_records=candidate_mask_records,
             activation_pricing=activation_pricing,
-            context_by_unit=tessera_context_by_unit,
+            context_by_unit=context_by_unit,
             rung_allowability=rung_allowability,
             allowability_m=args.pact_regime,
             allowability_tensor_parallel=tp_degree,
@@ -2942,19 +2893,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
     # DP items, so promote_fused is a no-op on them and the overshoot-
     # tightening loop collapses to a single pass. Must run AFTER the MoE
     # aggregation (it skips `.__fused__.` and packed-group entries explicitly).
-    #
-    # A super item carries one candidate per stock format NAME *and*, for each
-    # (family, shared-signature) cell its members share, the group's own exact
-    # multi-choice knapsack over their rungs (tessera_group_composites). So
-    # the DP CAN return a mixed-rung group -- one decoder, a rate per member --
-    # WHERE the pinned Tessera contract's fused_module block licenses it
-    # (fields.q256 = per_member since contract v6); this comment used to say
-    # the opposite, and the one-rung reading cost 1.12-1.29x in Δloss on the
-    # Qwen3-0.6B continuous menu. It then asserted the licence instead of
-    # reading it, which is the defect prismaquant #132 closed: with no
-    # contract pinned there are no composites at all, and the __licence__
-    # stamp below says so.
-    tessera_group_menu_report: dict = {}
+    group_menu_report: dict = {}
     if not args.no_fused_aggregation:
         stats, costs, candidates = aggregate_fused_siblings(
             stats, costs, specs_sorted, candidates, pricing_policy=pricing_policy, profile=model_profile,
@@ -2971,12 +2910,12 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
         # produced, per (group, cell) --
         # "how big is the option set the DP now chooses from" is the number
         # that says whether the exact constraint is affordable.
-        tessera_group_menu_report = {
-            name: dict(stats[name].get("_tessera_group_menu") or {})
+        group_menu_report = {
+            name: dict(stats[name].get("_rate_group_menu") or {})
             for name in candidates
-            if stats.get(name, {}).get("_tessera_group_menu")
+            if stats.get(name, {}).get("_rate_group_menu")
         }
-        for name, per_class in sorted(tessera_group_menu_report.items()):
+        for name, per_class in sorted(group_menu_report.items()):
             for label, row in sorted(per_class.items()):
                 if label.startswith("__"):
                     # A stamp, not a fold: ``__licence__`` (what the pinned
@@ -2984,10 +2923,10 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
                     # off). Printed as itself so a run that produced no
                     # composite says why, instead of KeyError-ing on a
                     # ``member_menu`` it never had.
-                    print(f"[alloc] tessera group knapsack {name} {label}: "
+                    print(f"[alloc] group knapsack {name} {label}: "
                           f"{row}", flush=True)
                     continue
-                print(f"[alloc] tessera group knapsack {name} {label}: "
+                print(f"[alloc] group knapsack {name} {label}: "
                       f"member menus {row['member_menu']} -> fold "
                       f"{row['fold_frontier']} -> {row['options']} options",
                       flush=True)
@@ -3003,19 +2942,12 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
     aggregated_candidate_names = tuple(candidates)
     candidates = filter_candidates_for_profile(candidates, target_profile)
 
-    # The aggregated super items were built one candidate per format NAME,
-    # straight from `specs_sorted` -- they never passed through the reduction
-    # `build_candidates` applies to per-Linear menus. On a continuous Tessera
-    # menu that is the difference between a group carrying five rungs and one
-    # carrying several thousand, so the reduction is re-applied here, on the
-    # post-aggregation dict, with the same two exact steps (dominance, then
-    # this DP's own charged bins). Non-Tessera items are partitioned out and
-    # returned untouched, so a stock run is byte-identical.
-    tessera_menu_report_agg: dict = {}
+    # Apply the same menu reduction to groups and individual units.
+    menu_report_agg: dict = {}
     candidates = reduce_continuous_menu(
         candidates, stats,
         bit_precision=float(args.bit_precision),
-        report=tessera_menu_report_agg,
+        report=menu_report_agg,
         **({"preserve_runtime_frontier": True} if runtime_frontier_candidates else {}),
     )
 
@@ -3196,7 +3128,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
         )
         try:
             pact_scope, pact_eligibility, pact_formats = lane.allocation_shape_price_scope(
-                tessera_serving_target, tensor_parallel=args.pact_tensor_parallel)
+                serving_target, tensor_parallel=args.pact_tensor_parallel)
         except (LookupError, ValueError) as exc:
             raise SystemExit(f"[alloc] ERROR: PACT shape table scope: {exc}") from None
         try:
@@ -3217,7 +3149,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
                             raise ValueError(f"{name}: PACT has no independent shape")
                         member_shapes[name] = _shape_from_stats(entry)
                         member_structure[name] = lane.allocation_unit_context(
-                            tessera_serving_target, name, model_profile).structure
+                            serving_target, name, model_profile).structure
                     # One PACT option represents one served operator, including its shared scales.
                     payload = assignment_space.payload(members, require_all_stats=True)
                     operator_options[unit].append(replace(option,
@@ -3250,7 +3182,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
         for cand in candidates.get(name, ()):
             if cand.fmt == fmt:
                 return cand.serving_lane
-        context = None if tessera_context_by_unit is None else tessera_context_by_unit.get(name)
+        context = None if context_by_unit is None else context_by_unit.get(name)
         key = (fmt, None if context is None else context.key())
         if key not in _serve_lane_cache:
             _serve_lane_cache[key] = serving_lane_route(
@@ -3486,16 +3418,16 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
         from .allocator_candidates import require_assignment_rung_allowability
         final_scope_stats = assignment_space.scope_stats()
         final_scopes = _final_allowability_scopes(
-            assignment_expanded, tessera_context_by_unit, final_scope_stats, rung_allowability,
+            assignment_expanded, context_by_unit, final_scope_stats, rung_allowability,
             m=args.pact_regime, tensor_parallel=tp_degree,
             research_specs=format_specs if load_serving_profile(target_profile).emulation_only else None)
         require_assignment_rung_allowability(assignment_expanded, target_profile=target_profile,
-            context_by_unit=tessera_context_by_unit, rung_allowability=rung_allowability,
+            context_by_unit=context_by_unit, rung_allowability=rung_allowability,
             allowability_scope_by_unit=final_scopes, tp_degree=tp_degree)
         if rung_allowability is not None:
-            tessera_menu_widths["rung_allowability_scopes"] = {
+            menu_widths["rung_allowability_scopes"] = {
                 name: scope for name, scope in final_scopes.items() if scope is not None}
-            tessera_menu_widths["canonical_quality"] = {
+            menu_widths["canonical_quality"] = {
                 name: row["canonical_quality"]
                 for name, fmt in assignment_expanded.items()
                 if (row := materialized_cost_rows.get(name, {}).get(fmt)) is not None
@@ -3664,11 +3596,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
                     "[alloc] ERROR: the emitted assignment at "
                     f"target_bits={args.target_bits} misses a hard serving "
                     f"constraint — {violated}. Binding: "
-                    f"{final_serve_feasibility.binding_constraint}. Policy §1 "
-                    "(archive/gridbook_lane_2026-09-02/docs/lanes/nvfp4-cb/"
-                    "format-speed-policy.md) makes these "
-                    "hard constraints, not penalties: there is no λ that trades "
-                    "them against predicted Δloss. Raise the SLO, widen "
+                    f"{final_serve_feasibility.binding_constraint}. Raise the SLO, widen "
                     "--formats, adjust --serve-workload-mix, or supply a dispatch "
                     "table that prices this menu's format families."
                 )
@@ -3699,10 +3627,10 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
             "target_profile": target_profile,
             # Every allocation names the route each selected unit rides, so
             # the exporter can stamp the principle-12 histogram on the card
-            # (#1387). Only a Tessera allocation also declares a scope.
+            # (#1387). The lane can also declare a serving scope.
             "serving_lane_provenance": selection_serving_lane_provenance(
                 assignment_expanded, candidates, target_profile,
-                context_by_unit=tessera_context_by_unit),
+                context_by_unit=context_by_unit),
             **serving_metadata,
             "target_profile_requested": args.target_profile,
             "target_profile_default": str(args.target_profile_default or "research"),
@@ -3734,12 +3662,12 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
             # contract that answered. Absent when no lane rung is on the menu,
             # so a stock run's metadata is unchanged.
             **lane.allocation_layer_config_meta(
-                menu_report=tessera_menu_report,
-                menu_report_agg=tessera_menu_report_agg,
-                menu_widths=tessera_menu_widths,
-                group_menu_report=tessera_group_menu_report,
-                hessian_identity=tessera_hessian_identity,
-                dev_pin=tessera_dev_pin,
+                menu_report=menu_report,
+                menu_report_agg=menu_report_agg,
+                menu_widths=menu_widths,
+                group_menu_report=group_menu_report,
+                hessian_identity=hessian_identity,
+                dev_pin=runtime_pin,
                 assignment=assignment_expanded,
                 cost_data=cost_data),
             **({"solve_diagnostics": {
@@ -3768,7 +3696,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
             # Only when --routed-unit-rates spent the serialized-byte headroom,
             # so a default run writes byte-identical layer-config metadata.
             **({
-                "tessera_routed_unit_rates": routed_unit_rates_record,
+                "routed_unit_rates": routed_unit_rates_record,
             } if routed_unit_rates_record is not None else {}),
             # Only when the constraint axis actually ran, so an unconstrained run
             # writes byte-identical layer-config metadata (the "constraints were
@@ -4142,7 +4070,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
                 table_identity=dict(pact_pricing.table_identity), scope=dict(vars(pact_scope)),
                 regime_m=args.pact_regime, tensor_parallel=args.pact_tensor_parallel,
                 serving_scope=lane.allocation_scope_meta(
-                    tessera_serving_target, tessera_context_by_unit, tp_degree=tp_degree)["tessera_serving_scope"])
+                    serving_target, context_by_unit, tp_degree=tp_degree)["serving_scope"])
             roster = set(fixed_format_assignment)
             for members in pact_option_members.values():
                 roster.update(members)
@@ -5372,20 +5300,20 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
             "activation_fair_pricing": activation_pricing.as_dict(),
             "serving_lane_provenance": selection_serving_lane_provenance(
                 chosen_info["assignment"], candidates, target_profile,
-                context_by_unit=tessera_context_by_unit),
+                context_by_unit=context_by_unit),
             **(lane.allocation_scope_meta(
-                tessera_serving_target, tessera_context_by_unit, tp_degree=tp_degree)
-               if tessera_serving_target is not None else {}),
+                serving_target, context_by_unit, tp_degree=tp_degree)
+               if serving_target is not None else {}),
             # The lane's menu widths and reductions before the DP saw them (see
             # reduce_continuous_menu), its group knapsack and the runtime
             # contract that answered: without them a coarse-looking set of
             # selected rates cannot be attributed.
             **lane.allocation_selection_meta(
-                menu_report=tessera_menu_report,
-                menu_report_agg=tessera_menu_report_agg,
-                menu_widths=tessera_menu_widths,
-                group_menu_report=tessera_group_menu_report,
-                dev_pin=tessera_dev_pin),
+                menu_report=menu_report,
+                menu_report_agg=menu_report_agg,
+                menu_widths=menu_widths,
+                group_menu_report=group_menu_report,
+                dev_pin=runtime_pin),
             # Solver work per solved target. No wall time: the file must be a
             # function of its inputs, because run-pipeline digests it (#3404).
             "solve_diagnostics": {

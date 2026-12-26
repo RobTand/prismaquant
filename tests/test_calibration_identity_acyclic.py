@@ -4,18 +4,19 @@ from pathlib import Path
 from tools.ci.gate_select import dependencies
 
 ROOT = Path(__file__).resolve().parents[1]
-CALIBRATION = ROOT / "prismaquant/tessera_calibration_cache.py"
+CALIBRATION = ROOT / "prismaquant/calibration_capture_cache.py"
+HESSIAN = ROOT / "prismaquant/hessian_capture.py"
 ACTIVATION_IO = ROOT / "prismaquant/activation_cache_io.py"
 IDENTITY_CACHE = ROOT / "prismaquant/streamed_identity_cache.py"
 
 
 def test_calibration_imports_point_downward():
     forbidden = {"prismaquant.perturbed_x_cache", "prismaquant.streamed_model_identity"}
-    for path in (CALIBRATION, ACTIVATION_IO, IDENTITY_CACHE):
+    for path in (CALIBRATION, HESSIAN, ACTIVATION_IO, IDENTITY_CACHE):
         imports, _ = dependencies(path.read_text(), path.relative_to(ROOT).as_posix(), production=True)
         assert imports.isdisjoint(forbidden), (path, imports & forbidden)
         if path != CALIBRATION:
-            assert "prismaquant.tessera_calibration_cache" not in imports
+            assert "prismaquant.calibration_capture_cache" not in imports
 
 
 def test_entry_io_and_identity_reexports():

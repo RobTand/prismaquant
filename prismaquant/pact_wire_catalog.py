@@ -1,4 +1,4 @@
-"""Physical Tessera role records shared by campaign I/O and continuous pricing."""
+"""Physical wire role records shared by campaign I/O and continuous pricing."""
 from copy import deepcopy
 from functools import lru_cache
 
@@ -25,7 +25,7 @@ def role_digest(digests):
 
 
 def physical_identity(identity):
-    """Tessera records the served scale on a dense slice after it derives the encoding inputs."""
+    """The producer records the served scale on a dense slice after it derives the encoding inputs."""
     if "dense_slice" in identity and "input_global_scale" in identity:
         return {k: v for k, v in identity.items() if k != "input_global_scale"}
     return identity

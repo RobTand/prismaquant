@@ -4,7 +4,6 @@ import math
 
 import pytest
 
-from prismaquant import priced_cell
 from prismaquant import allocator_candidates as ac
 from prismaquant.model_profiles import DefaultProfile
 from test_joint_aura_assignment_diagnostics import _row, _rebuild
@@ -224,60 +223,6 @@ def test_unchanged_assignment_never_refuses_and_is_exact_zero():
 def test_invalid_hedge_parameter_refuses(z):
     with pytest.raises(ValueError, match="ucb_z"):
         _price({"model.layers.5.self_attn.q_proj": ([1, 2], [2, 3])}, z=z)
-
-
-def _mixed_fixture():
-    from prismaquant.allocator_solver import Candidate
-    low, high = "TESSERA_E4M3_K1_R832", "TESSERA_E4M3_K1_R864"
-    names = [f"model.layers.5.self_attn.{role}_proj" for role in ("q", "k")]
-    costs = {name: {low: _row(name, signed, fmt=low), high: _row(name, [1, 1], fmt=high)}
-             for name, signed in zip(names, ([1, 3], [3, 1]))}
-    candidates = {name: [Candidate(fmt, 0, 10 + 10*i,
-                                   row["predicted_dloss"] + 2*row["predicted_dloss_stderr"])
-                         for i, (fmt, row) in enumerate(costs[name].items())] for name in names}
-    return names, costs, candidates, {name: high for name in names}
-
-
-def test_mixed_rate_ucb_matches_every_complete_common_probe_combination():
-    from itertools import product
-    from test_allocator_sibling_aggregation import _installed_fused_licence
-    names, costs, candidates, baseline = _mixed_fixture()
-    report = {}
-    options = ac.tessera_group_composites(
-        names, candidates, 8, licence=_installed_fused_licence(), ucb_z=2,
-        costs=costs, baseline_assignment=baseline, profile=DefaultProfile(), report=report)
-    assert len(options) == 4
-    assert any(len(set(o.member_formats.values())) == 2 for o in options)
-    expected = {}
-    for formats in product(*(costs[name] for name in names)):
-        assignment = dict(zip(names, formats))
-        paired = ac.price_paired_rate_trade(costs, assignment, baseline,
-                                           profile=DefaultProfile(), ucb_z=2)
-        expected[tuple(formats)] = paired["predicted_dloss"]
-    for option in options:
-        assert option.predicted_dloss == expected[tuple(option.member_formats[n] for n in names)]
-        assert report["__paired_trades__"][option.fmt]["predicted_dloss"] == option.predicted_dloss
-    low = [o for o in options if o.memory_bytes == 20][0]
-    assert low.predicted_dloss == 5.0  # correlated deltas cancel, unlike marginal UCB=13
-
-
-def test_fused_uniform_and_mixed_prices_share_one_paired_cost_table(monkeypatch):
-    from prismaquant import format_registry as fr
-    from prismaquant import tessera_runtime_contract as trc
-    from test_allocator_sibling_aggregation import _FakeProfile
-    monkeypatch.setenv(trc.TESSERA_DEV_PIN_ENV, trc.TESSERA_DEV_PIN_COMMIT)
-    monkeypatch.setenv("PRISMAQUANT_COST_UCB_Z", "2")
-    names, costs, candidates, baseline = _mixed_fixture()
-    stats = {n: {"n_params": 4, "h_trace": 10, "n_tokens_seen": 2,
-                 "in_features": 2, "out_features": 2} for n in names}
-    specs = [fr.get_format(fmt) for fmt in costs[names[0]]]
-    grouped_stats, grouped_costs, grouped = ac.aggregate_fused_siblings(
-        stats, costs, specs, candidates, _FakeProfile(), baseline_assignment=baseline)
-    group = next(iter(grouped))
-    for candidate in grouped[group]:
-        row = grouped_costs[group][candidate.fmt]
-        assert priced_cell.cost_entry_predicted_dloss(grouped_stats[group], row) == candidate.predicted_dloss
-        assert row["paired_rate_trade"]["candidate_point_cost"] == row["predicted_dloss"]
 
 
 def test_packed_menu_refuses_dominated_trade_but_keeps_baseline(monkeypatch):
@@ -643,57 +588,6 @@ def test_subgroup_menu_option_survives_reprice_when_complete_layer_is_valid():
     assert invalid["routed_layers"][layer]["dominant_experts"] == ["0"]
 
 
-def test_subgroup_composite_survives_fold_when_complete_layer_is_valid():
-    """The mixed-group fold keeps a subgroup-refused composite (#2288).
-
-    Members are expert 0's fused projections, priced against the complete
-    two-expert baseline roster. Every mixed option refuses on the subgroup
-    denominator, but the complete layer splits the change exactly in half.
-    """
-    from itertools import product
-    from prismaquant.allocator_solver import Candidate
-    from test_allocator_sibling_aggregation import _installed_fused_licence
-    layer = "model.layers.5.mlp.experts"
-    members = [f"{layer}.0.{role}_proj" for role in ("gate", "up")]
-    rest = [f"{layer}.1.{role}_proj" for role in ("gate", "up")]
-    low, high = "TESSERA_E4M3_K1_R832", "TESSERA_E4M3_K1_R864"
-    costs = {name: {low: _row(name, [1, 1], fmt=low), high: _row(name, [3, 3], fmt=high)}
-             for name in members + rest}
-    candidates = {name: [Candidate(fmt, 0, 10 + 10 * i, 1.0 + float(i))
-                         for i, fmt in enumerate((low, high))]
-                  for name in members}
-    baseline = dict.fromkeys(members + rest, high)
-    report = {}
-    options = ac.tessera_group_composites(
-        members, candidates, 8, licence=_installed_fused_licence(), ucb_z=2,
-        costs=costs, baseline_assignment=baseline, profile=DefaultProfile(), report=report)
-    assert len(options) == 4
-    assert sorted(tuple(o.member_formats[m] for m in members) for o in options) == sorted(
-        product((low, high), repeat=2))
-    expected = {}
-    for formats in product((low, high), repeat=2):
-        assignment = dict(zip(members, formats))
-        paired = ac.price_paired_rate_trade(costs, assignment,
-                                            {m: baseline[m] for m in members},
-                                            profile=DefaultProfile(), ucb_z=2)
-        expected[formats] = paired["predicted_dloss"]
-    for option in options:
-        key = tuple(option.member_formats[m] for m in members)
-        assert option.predicted_dloss == expected[key]
-        assert report["__paired_trades__"][option.fmt]["predicted_dloss"] == option.predicted_dloss
-    refused = report["__paired_trades__"]
-    assert sum(1 for trade in refused.values() if trade["refused"]) == 3
-    complete = ac.price_paired_rate_trade(
-        costs, dict.fromkeys(members + rest, low), baseline,
-        profile=DefaultProfile(), ucb_z=2)
-    assert complete["refused"] is False
-    dominated = dict(dict.fromkeys(members, low), **dict.fromkeys(rest, high))
-    invalid = ac.price_paired_rate_trade(costs, dominated, baseline,
-                                         profile=DefaultProfile(), ucb_z=2)
-    assert invalid["refused"] is True
-    assert invalid["routed_layers"][layer]["dominant_experts"] == ["0"]
-
-
 def test_real_cli_packed_menu_emits_and_final_guard_refuses_dominant_trade(tmp_path, monkeypatch):
     """Public-path smoke: packed reprice emits, the final guard still refuses (#2288)."""
     import json
@@ -769,33 +663,6 @@ def test_unattributable_baseline_member_keeps_reprice_option():
     assert report[group][LOW]["refused"] is True
     assert report[group][LOW]["routed_layers"][layer]["dominant_experts"] == ["0"]
     assert [c.fmt for c in repriced[group]] == [LOW, HIGH]
-
-
-def test_unattributable_baseline_member_keeps_fold_composites():
-    """The same fail-open rule holds on the mixed-group fold (#2288 R1)."""
-    from prismaquant.allocator_solver import Candidate
-    from test_allocator_sibling_aggregation import _installed_fused_licence
-    layer = "model.layers.5.mlp.experts"
-    members = [f"{layer}.0.{role}_proj" for role in ("gate", "up")]
-    low, high = "TESSERA_E4M3_K1_R832", "TESSERA_E4M3_K1_R864"
-    costs = {name: {low: _row(name, [1, 1], fmt=low), high: _row(name, [3, 3], fmt=high)}
-             for name in members}
-    candidates = {name: [Candidate(fmt, 0, 10 + 10 * i, 1.0 + float(i))
-                         for i, fmt in enumerate((low, high))]
-                  for name in members}
-    fault = f"{layer}.9.gate_proj"
-    baseline = dict.fromkeys(members, high)
-    baseline[fault] = high
-    profile = _AttributionFaultProfile()
-    profile.fault_name = fault
-    report = {}
-    options = ac.tessera_group_composites(
-        members, candidates, 8, licence=_installed_fused_licence(), ucb_z=2,
-        costs=costs, baseline_assignment=baseline, profile=profile, report=report)
-    assert len(options) == 4
-    refused = report["__paired_trades__"]
-    assert sum(1 for trade in refused.values() if trade["refused"]) == 3
-    assert refused[options[0].fmt]["predicted_dloss"] == options[0].predicted_dloss
 
 
 def test_real_cli_baseline_only_run_still_runs_census_loo_guard(tmp_path, monkeypatch):

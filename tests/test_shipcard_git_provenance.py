@@ -14,17 +14,7 @@ def _git_unavailable(*_args, **_kwargs):
 def test_export_shipcard_uses_explicit_clean_git_identity_without_worktree(
     tmp_path, monkeypatch,
 ):
-    """Renamed and re-pointed on 2026-09-02.
-
-    This drove `shipcard.open_cb_export_shipcard`, the Gridbook lane's
-    card-opening wrapper, which retired with the lane
-    (archive/gridbook_lane_2026-09-02/). The subject is the *identity*, not the
-    wrapper: an exporter running where `git` is unavailable must still stamp a
-    clean commit from `PRISMAQUANT_IDENTITY_GIT_*` rather than inventing one.
-    So it now composes the card exactly the way the surviving native exporter
-    does. `export_native_compressed._write_shipcard` records
-    `git_provenance()` in `build["git"]` before it opens the card.
-    """
+    """The native exporter must record the explicit commit when Git is unavailable."""
     model = tmp_path / "artifact"
     model.mkdir()
     (model / "config.json").write_text("{}")

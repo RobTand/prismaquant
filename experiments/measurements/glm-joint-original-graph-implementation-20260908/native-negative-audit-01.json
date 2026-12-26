@@ -3,7 +3,7 @@
   "action_key": "5dac548ddf0844d62873aefb9201bbc42e72a85a07a9615e3b50cd609a30c17a",
   "status": "failed_before_original_layer_forward",
   "native_result": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/native-01/result.json",
+    "path": "glm-canonical-census-20260908/joint-original-graph-implementation-01/native-01/result.json",
     "sha256": "28685cb8e7e774e51530aab6dd7a4238e629168752a7a7104682545347699ced",
     "bytes": 616184
   },
@@ -437,7 +437,7 @@
     "metadata_only_payload_bytes": 0
   },
   "netdata": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/native-01/netdata.jsonl",
+    "path": "glm-canonical-census-20260908/joint-original-graph-implementation-01/native-01/netdata.jsonl",
     "sha256": "90b76895956d7f8d48fc3b585fcbf1caec2c7820b4e9e77274a0fa9afa027e49",
     "bytes": 3406307,
     "hosts": {

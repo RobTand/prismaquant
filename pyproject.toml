@@ -81,6 +81,7 @@ include = ["prismaquant*"]
 prismaquant = [
     "*.sh",
     "rust_bins_manifests.json",
+    "fleet_interpreters.json",
     "joint_aura_*_transition_rewrites.json",
     "kernels/*.cpp",
     "kernels/*.cu",
@@ -95,9 +96,6 @@ prismaquant = [
     "serving_runtime_patches/*/*.sh",
     "lane_specs/*.json",
     "lane_specs/glm_fused_ownership/*.json",
-    "tessera_runtime/shape_time_checker_config.json",
-    "tessera_runtime/reviewed_answer.json",
-    "tessera_runtime/tessera_serving_runtime_pin.json",
 ]
 
 [tool.tl3.harness]

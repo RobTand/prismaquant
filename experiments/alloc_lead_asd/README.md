@@ -22,8 +22,8 @@ single-unit and per-layer arms in this initial screen.
 The runtime uses the existing campaign container adapter, which authenticates
 the declared scientific image content and source import before launching the
 immutable local image ID. The recipe declares a separate PrismaBuild portable
-image reference; those two hashes have different schemas. Tokens and models
-are already on the shared mount. Their complete files are declared in one
+image reference; those two hashes have different schemas. Stage the tokens and models at the paths in the input manifest.
+Set `PQ_GUARD_OBSERVATIONS` to the directory with the FP32 pair results. Their complete files are declared in one
 startup phase and staged by PrismaBuild. The existing whole-file reader opens
 each file through a lifetime-pinned window, RAM first when offered and SSD
 otherwise; pool reads refuse. Its owned bytes supply digest verification and
@@ -76,8 +76,7 @@ model, not pretrained H9 results or GLM quality evidence.
 The CAS payload was read and its SHA256 verified as
 `371f03a441a4d53b2abccf3e581e5e38bdd4f7dd285c9ff77c7e5c1096defd39`;
 receipt `88b81f27d76e4d05415ffbe4628ee16295ab3d1626ad16470946304aebe9919a`.
-The retired execution system kept terminal and CAS records for this action; they are historical and not read by any tool. Outputs are
-`/mnt/shared/tessera-measurements/pq1962-sol-20261002/container-qualify/`.
+The terminal and CAS records describe the historical run.
 
 ## Loader regression and correction
 

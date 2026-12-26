@@ -68,11 +68,6 @@ WIKITEXT_REVISION = "b08601e04326c79dfdd32d625aee71d232d685c3"
 WIKITEXT_PPL_CALIBRATION_SCHEMA = (
     "prismaquant.wikitext_ppl_calibration/1"
 )
-# The DSv4 gold corpus/tokenizer value identities lived here and were asserted
-# only under --dsv4-gridbook-contract, retired 2026-09-02 with its lane; see
-# archive/gridbook_lane_2026-09-02/. The digests themselves are not lost --
-# prismaquant/shipcard.py keeps the same five DSV4_WIKITEXT_*/DSV4_TOKENIZER_*
-# receipts, which is where a shipped record is checked against them.
 _CORPUS_CONSTRUCTION = {
     "row_filter": "include iff bool(text.strip()); preserve text verbatim",
     "join_separator": "\n\n",
@@ -187,10 +182,7 @@ def _load_measurement_ids(
 ) -> tuple[list[int], dict[str, object]]:
     """Load generic corpus tokens, or a pre-tokenized offline input payload.
 
-    The offline payload used to be selected by the Gridbook lane's contract
-    flag (retired 2026-09-02, archive/gridbook_lane_2026-09-02/). It is a
-    lane-independent capability -- it keeps `datasets`/pyarrow out of the
-    serving image -- so it is now selected by naming --wikitext-inputs.
+    Use --wikitext-inputs to keep datasets and pyarrow out of the serving image.
     """
     if not getattr(args, "wikitext_inputs", None):
         if tokenizer is None:
@@ -301,10 +293,6 @@ def _ppl_calibration_contract(
         raise RuntimeError("WikiText PPL scored-token count is inconsistent")
     selected_sha256 = _canonical_sha256(ids)
     chunk_starts = list(range(0, len(ids), int(args.seqlen)))
-    # The corpus/token/tokenizer value-identity assertions that ran here were
-    # gated on --dsv4-gridbook-contract, retired 2026-09-02 with its lane (see
-    # archive/gridbook_lane_2026-09-02/). The contract below still records
-    # every one of those identities, so a consumer can still check them.
     contract = {
         "schema": WIKITEXT_PPL_CALIBRATION_SCHEMA,
         "dataset": {
@@ -414,9 +402,6 @@ def main() -> int:
         "is then the DRAFT model's, not the artifact's; the shipcard refuses "
         "such a record (see tools/spec_decode_guard.py).")
     parser.add_argument("--max-num-batched-tokens", type=int, default=None)
-    # --dsv4-gridbook-contract forced the one-Spark DSv4 gold-measurement
-    # runtime contract; retired 2026-09-02 with its lane, see
-    # archive/gridbook_lane_2026-09-02/.
     parser.add_argument(
         "--serve-image",
         default=None,

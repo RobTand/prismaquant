@@ -145,7 +145,7 @@
   "heldout_claim": false,
   "helper_sha256": "80239bfedb9d72ad7a693059814d6e602fd4e3e22ba4c50987a980a525f4cbb0",
   "input_file": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/model-bound-wikitext-inputs-01/glm-wikitext-inputs.v2.json",
+    "path": "glm-canonical-census-20260908/model-bound-wikitext-inputs-01/glm-wikitext-inputs.v2.json",
     "sha256": "eb7c36a6211796bdaf523c20ca3583cbe4794e9583a11f3ec5f124641b374652"
   },
   "input_semantic_sha256": "460e2adb87cd6fa70794145d8c5b496f8bb338a154ba526ff6c85f85bab3296e",
@@ -189,10 +189,15 @@
     "tokens": 8192
   },
   "prior_reconstruction": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/exact-calibration-input-01/reconstruction.json",
+    "path": "glm-canonical-census-20260908/exact-calibration-input-01/reconstruction.json",
     "sha256": "bd67c7d78dfcaa8eff568a2a843cfdf211611b145bcc2459da84407c3eb94c51"
   },
   "schema": "prismaquant.glm_wikitext_token_overlap.v1",
   "semantics": "Longest exact contiguous token matches against each original 512-token calibration window; negative separators prohibit crossing calibration-window boundaries. Coverage unions matching evaluation positions at each stated minimum length.",
-  "status": "COMPLETE_TOKEN_VALUE_AUDIT"
+  "status": "COMPLETE_TOKEN_VALUE_AUDIT",
+  "extract": {
+    "source_commit": "71aa1559124fafe11ba94c6034b97f45341c0f44",
+    "source_sha256": "30a0261a304c16a7e914b293bd06b5749290711ab147eefb59752a5d7b35048e",
+    "scope": "Historical extract. Execution identities and verdicts refer to the original evidence only."
+  }
 }

@@ -217,7 +217,7 @@ def test_layer_state_cache_refuses_a_retired_codebook_rung(monkeypatch):
     model = _TinyCausalLM(layers=2, use_lm_head=False).eval()
     cache = LayerHiddenStateCache(model)
 
-    with pytest.raises(RetiredFormatError, match="gridbook_lane_2026-09-02"):
+    with pytest.raises(RetiredFormatError, match="NVFP4_CB_K16"):
         cache.populate(
             {"model.layers.0.proj": "NVFP4_CB_K16"},
             _calib_ids(batch=1, seq=3),

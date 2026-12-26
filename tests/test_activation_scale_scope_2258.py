@@ -4,24 +4,79 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from test_joint_cost_quantum_runtime import _prefetch_budget, _stage_a_run_stub
+from test_joint_cost_quantum_runtime import _prefetch_budget
 from test_quantum_failure_counters import _Sampler, _record
 
 from prismaquant import aura_provenance
 from prismaquant import joint_cost_quantum as quantum
 from prismaquant import joint_cost_stage_a as stage_a
-from prismaquant.tessera_joint_aura import ACTIVATION_SCALE_ENV
+from prismaquant.joint_statistics_replay import ACTIVATION_SCALE_ENV
 
 
 class WorkloadError(RuntimeError):
     pass
 
 
+def _stage_a_run_stub(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from prismaquant import (
+        cost_streaming, glm_capture_compatibility, gpu_guard, joint_projection_backend,
+        joint_statistics_replay, residency_map,
+    )
+    from prismaquant.joint_head_walk_quanta import PREPARED_SCHEMA
+
+    for key in ("FLUX_JOB_ID", "PRISMAQUANT_STAGED_MANIFEST", stage_a.KERNEL_PROFILE_ENV):
+        monkeypatch.delenv(key, raising=False)
+    source = {"identity": "stub"}
+    runner = SimpleNamespace(device="cpu", num_layers=2, model=object(), shutdown=lambda: None,
+                             context=SimpleNamespace(source_authentication=None),
+                             observe_source_waits=lambda sink: nullcontext())
+    calibration = {"provenance": {"fit_ids_sha256": "1" * 64, "text_sha256": "2" * 64,
+                                  "nsamples": 4, "seqlen": 512, "seed": 7}}
+    completion = dict(schema=PREPARED_SCHEMA, status="complete", implementation_sha256="b" * 64,
+                      plan_sha256="d" * 64, source_model_identity=source, calibration_input=calibration,
+                      formats_by_qname={"model.layers.0.mlp.down_proj": ["NVFP4"]}, measured_cells=1)
+    from prismaquant.pact_campaign_io import write
+    import json
+    prepared = write(tmp_path, "prepared.json", json.dumps(completion).encode())
+    prepared = dict(path=str(tmp_path / prepared["path"]), sha256=prepared["sha256"])
+    for module, attr in ((gpu_guard, "require_cuda_hot_path"),
+                         (glm_capture_compatibility, "require_capture_compatibility"),
+                         (residency_map, "bind_residency_manifest"), (residency_map, "residency_report"),
+                         (joint_statistics_replay, "seed_source_identity_cache"),
+                         (joint_projection_backend, "executing_image"), (stage_a, "stage_a_source_profile"),
+                         (torch.cuda, "synchronize")):
+        monkeypatch.setattr(module, attr, lambda *a, **kw: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda: 0)
+    monkeypatch.setattr(joint_projection_backend, "prewarm_projection_backend",
+                        lambda *a, **kw: SimpleNamespace(identity=None))
+    monkeypatch.setattr(aura_provenance, "producer_package_sha256", lambda: "b" * 64)
+    monkeypatch.setattr(cost_streaming, "build_streamed_causal_lm", lambda *a, **kw: runner)
+    monkeypatch.setattr(stage_a, "_stage_a_source_identity", lambda *a: source)
+    monkeypatch.setattr(stage_a, "GpuPowerSampler", _Sampler)
+    monkeypatch.setattr(stage_a, "load_stage_a_calibration",
+                        lambda config: (torch.zeros((4, 512), dtype=torch.long), calibration))
+    monkeypatch.setattr(stage_a, "_run_artifact_preflight", lambda *a: dict(
+        declared_bytes=1, required_floor_bytes=1, planning_estimate_bytes=1, demand={}))
+    boundary = dict(schema="prismaquant.aura.boundary_storage.v2", directory=str(tmp_path / "boundaries"),
+                    max_resident_bytes=1280, max_auxiliary_bytes=1 << 20, max_artifact_bytes=1 << 24,
+                    prefetch_batches=2, capture_order="layer_major")
+    out = str(tmp_path / "capture")
+    config = dict(execution=dict(production_act_scales="0", n_calib_samples=4, calib_seqlen=512,
+                                 n_probes=1, probe_microbatch=0, boundary_storage=boundary),
+                  inputs={}, output_root=out, model="/models/x", canonical_capture=None,
+                  source_prefetch=_prefetch_budget(), max_gpu_bytes=1 << 50,
+                  calibration_input=dict(path=str(tmp_path / "cal.json"), sha256="3" * 64))
+    return lambda: stage_a.run_adjoint_capture(config, plan_sha256="d" * 64, prepared=prepared,
+                                                output_root=out, stride=2)
+
+
 def _quantum_run_stub(tmp_path, monkeypatch):
     """Keep the entry point, output publisher and teardown real; stub device work."""
     from prismaquant import (
         aura_cost, gpu_guard, joint_dispatch_pilot, joint_projection_backend,
-        joint_stage_b_head, joint_stageb_resources, residency_map, tessera_reader,
+        joint_stage_b_head, joint_stageb_resources, residency_map,
     )
 
     monkeypatch.setattr(gpu_guard, "require_cuda_hot_path", lambda *a, **k: None)
@@ -31,7 +86,6 @@ def _quantum_run_stub(tmp_path, monkeypatch):
     monkeypatch.setattr(joint_projection_backend, "executing_image", lambda: "fixture-image")
     monkeypatch.setattr(joint_projection_backend, "prewarm_projection_backend",
                         lambda *a, **k: SimpleNamespace(identity=None))
-    monkeypatch.setattr(tessera_reader, "load_declared_reader", lambda *a, **k: None)
     monkeypatch.setattr(aura_provenance, "producer_package_sha256", lambda: "b" * 64)
     monkeypatch.setattr(quantum, "GpuPowerSampler", _Sampler)
     monkeypatch.setattr(quantum, "bind_joint_served_quantizer", lambda formats: {})
@@ -82,8 +136,7 @@ def test_entry_restores_activation_scale_environment(
     from prismaquant import matmul_arithmetic
 
     if entry == "stage-a":
-        _captured, invoke = _stage_a_run_stub(tmp_path, monkeypatch, tmp_path / "capture")
-        run = lambda: invoke(plan_budget=_prefetch_budget())[0]
+        run = _stage_a_run_stub(tmp_path, monkeypatch)
         module, core = stage_a, "run_adjoint_capture_core"
         payload = {"stride": {"value": 2, "source": None,
                               "boundaries": [], "max_chain_layers": 1},

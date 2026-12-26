@@ -48,7 +48,7 @@
         "--inputs",
         "experiments/measurements/selected-source-authentication-ab-20260908/inputs.json",
         "--output",
-        "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/selected-source-authentication-ab-01/resource-plan.json"
+        "glm-canonical-census-20260908/selected-source-authentication-ab-01/resource-plan.json"
       ],
       "telemetry": {
         "action_key": "61500b06ffdaed987d613d46f5f40823d8e6eee0f792b73dfd83fcec21e3f7f7",
@@ -431,7 +431,7 @@
         "--inputs",
         "experiments/measurements/selected-source-authentication-ab-20260908/inputs.json",
         "--output",
-        "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/selected-source-authentication-ab-01/resource-plan.json"
+        "glm-canonical-census-20260908/selected-source-authentication-ab-01/resource-plan.json"
       ],
       "telemetry": {
         "action_key": "2909e1917790d542349fbca4a1623574000668e5175fdaf53488cbaf2b627da2",

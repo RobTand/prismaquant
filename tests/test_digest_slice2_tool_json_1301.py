@@ -8,7 +8,6 @@ from types import SimpleNamespace
 import pytest
 
 from prismaquant import digests
-from tools import dspark_memavailable_sampler as sampler
 from tools import duplication_inventory as inventory
 from tools import measure_wire_rehash_readers as rehash
 from tools import vllm_prompt_smoke as smoke
@@ -29,7 +28,7 @@ ORIGINAL_KWARGS = {
 MIGRATED = ("band_serial_handoff_live_pair", "build_glm_derivative_image", "capture_glm_routed_layers",
             "capture_glm_routing_replay", "check_stageb_a4_group_quantizer", "check_stageb_a4_quantizer",
             "derive_retained_window_budget", "device_envelope_probe", "dispatch_joint_quanta",
-            "dspark_memavailable_sampler", "extract_layer8_native_metadata", "glm_mtp_capture",
+            "glm_mtp_capture",
             "measure_wire_rehash_readers", "vllm_prompt_smoke")
 
 
@@ -86,20 +85,6 @@ def test_migrated_tools_keep_no_sorted_json_site():
     assert not {site for site in sites if site.startswith("sorted-json:")}
     assert {site for site in sites if "rehash" in site} == {
         "hashlib:tools/measure_wire_rehash_readers.py::_hash"}
-
-
-def test_sampler_rows_and_error_record_keep_their_bytes(tmp_path, monkeypatch):
-    monkeypatch.setattr(sampler, "_utc_now", lambda: "2026-12-09T00:00:00Z")
-    monkeypatch.setattr(sampler, "_mem_available", lambda: 4096)
-    ledger = tmp_path / "samples.jsonl"
-    ledger.touch()
-    sampler._append_sample(ledger, sequence=3, phase="ready")
-    assert ledger.read_bytes() == (
-        b'{"mem_available_bytes":4096,"observed_at":"2026-12-09T00:00:00Z","phase":"ready","sequence":3}\n')
-    sampler._record_error(tmp_path, ValueError("bad \u00e9"))
-    assert (tmp_path / "error.json").read_bytes() == (
-        b'{\n  "detail": "bad \\u00e9",\n  "error_type": "ValueError",\n'
-        b'  "observed_at": "2026-12-09T00:00:00Z",\n  "schema": "prismaquant.dspark_memory_sampler_error.v1"\n}\n')
 
 
 def test_rehash_sweep_keeps_its_arm_line_and_report_bytes(tmp_path, monkeypatch, capsys):

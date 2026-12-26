@@ -1,21 +1,15 @@
-"""The synthetic-graph-lane fixture (moved out of ``tests/conftest.py``, #3215).
-
-A helper module, not a test module. A test with producer-shaped synthetic
-graph records imports ``synthetic_graph_lane`` from here, so only those tests
-depend on ``prismaquant.tessera_lane`` through it.
-"""
-from __future__ import annotations
-
+"""Synthetic graph verification for shipcard tests."""
 import pytest
+
+from prismaquant import lane_spec
+
+
+def bind_graph_verifier(monkeypatch, verify):
+    original = lane_spec.single_lane_hook
+    monkeypatch.setattr(lane_spec, "single_lane_hook", lambda name:
+                        verify if name == "graph_equality_verify" else original(name))
 
 
 @pytest.fixture
 def synthetic_graph_lane(monkeypatch):
-    """Isolate unrelated card policies from external numerical qualification.
-
-    Requested explicitly by tests with producer-shaped synthetic graph records.
-    Real numerical and unavailable-verifier tests do not request this fixture.
-    """
-    from prismaquant import tessera_lane
-
-    monkeypatch.setattr(tessera_lane, "graph_equality_verify", lambda receipt, scope: None)
+    bind_graph_verifier(monkeypatch, lambda receipt, scope: None)

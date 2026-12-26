@@ -1,5 +1,5 @@
 {
-  "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/cpu-preflight-final-01/result.json",
+  "path": "glm-canonical-census-20260908/joint-original-graph-implementation-01/cpu-preflight-final-01/result.json",
   "sha256": "c01724489bba2a2c59732be48895ca2cda1653a3cfe35f1a9e2fb30de210bc15",
   "bytes": 458317,
   "status": "cpu_preflight_complete_native_not_run",

@@ -37,7 +37,7 @@ def test_native_launcher_preserves_scientific_bindings_without_dispatch():
             namespace['require_argument'](changed, '--forward-recovery', '/fixture/capsule.json')
     tree = ast.parse(text)
     assert "--launch" not in text
-    assert not any(isinstance(node, ast.ImportFrom) and node.module == 'prismaquant.tessera_campaign_rows'
+    assert not any(isinstance(node, ast.ImportFrom) and node.module == 'prismaquant.campaign_rows'
                and any(name.name == 'submit_rows' for name in node.names) for node in ast.walk(tree))
     assert 'pbrun' not in text and 'PRISMABUILD' not in text
 

@@ -17,7 +17,7 @@ observed Torch CPU or runner-device CUDA RNG consumption. This does not certify
 arbitrary mutable custom models or other RNG domains.
 
 Evidence root:
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/`.
+`glm-canonical-census-20260908/`.
 `layer-major-boundary-implementation-01/` holds terminal/log audits, verified CAS
 receipt/result hashes and `native-evidence-audit.json`. Exact native command and
 container environment are in `layer-major-boundary-native-invocation-02.json`.

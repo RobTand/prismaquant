@@ -215,7 +215,7 @@ def _cmd_fill(args: argparse.Namespace) -> int:
 
 
 def _cmd_fill_control(args: argparse.Namespace) -> int:
-    """Close `uniform_control` from Tessera's block plus the control's own KL."""
+    """Close `uniform_control` with the control block and its measured KL."""
     card = load_shipcard(args.shipcard)
     model_dir = args.model_dir or str(Path(args.shipcard).resolve().parent)
     try:
@@ -250,11 +250,8 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
     if not measured and not args.allow_unserved:
         print(
             f"[shipcard] REFUSED: {args.control_block} carries an UNSERVED "
-            "verdict — the control was built and priced but neither arm was "
-            "served. A built control is not a passed gate. Re-run Tessera's "
-            "`python -m tessera.uniform_control verify` with both served KLs, or "
-            "pass --allow-unserved to record the absence (verify will still "
-            "refuse).",
+            "verdict. Supply both served KL measurements, or pass --allow-unserved "
+            "to record the missing evidence. Verification will still refuse it.",
             file=sys.stderr)
         return 2
 
@@ -328,7 +325,7 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
         and receipt_manifest_sha != ctrl_snap["manifest_summary"]["manifest_sha256"]
     ):
         print(
-            f"[shipcard] REFUSED: control record tessera_serving_manifest_sha256 "
+            f"[shipcard] REFUSED: control record serving_manifest_sha256 "
             f"{receipt_manifest_sha[:12]} != control manifest "
             f"{ctrl_snap['manifest_summary']['manifest_sha256'][:12]}",
             file=sys.stderr,
@@ -348,7 +345,7 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
         if require_manifests and (receipt_weight_sha is None or receipt_manifest_sha is None):
             print(
                 "[shipcard] REFUSED: control producer record lacks cryptographic "
-                "weight_content_sha256 and tessera_serving_manifest_sha256 binding",
+                "weight_content_sha256 and serving_manifest_sha256 binding",
                 file=sys.stderr,
             )
             return 2
@@ -363,7 +360,7 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
                 print(
                     "[shipcard] REFUSED: measured uniform_control control record "
                     "must carry cryptographic model_sha, weight_content_sha256, "
-                    "and tessera_serving_manifest_sha256",
+                    "and serving_manifest_sha256",
                     file=sys.stderr,
                 )
                 return 2
@@ -385,7 +382,7 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
         if receipt_weight_sha is not None:
             carried_metrics.setdefault("weight_content_sha256", receipt_weight_sha)
         if receipt_manifest_sha is not None:
-            carried_metrics.setdefault("tessera_serving_manifest_sha256", receipt_manifest_sha)
+            carried_metrics.setdefault("serving_manifest_sha256", receipt_manifest_sha)
         if "calibration_contract_sha256" not in carried_metrics:
             te = payload.get("teacher_evidence")
             if isinstance(te, dict) and isinstance(te.get("calibration_contract_sha256"), str):
@@ -621,14 +618,13 @@ def main(argv: list[str] | None = None) -> int:
 
     p_control = sub.add_parser(
         "fill-control",
-        help="close uniform_control from Tessera's control block plus the "
+        help="close uniform_control with the control block and the "
              "control checkpoint's own served KL",
     )
     p_control.add_argument("shipcard")
     p_control.add_argument(
         "--control-block", required=True,
-        help="JSON from tessera.control.control_block() / Tessera's "
-             "python -m tessera.uniform_control verify")
+        help="JSON control block or verification report from the lane producer")
     p_control.add_argument(
         "--control-record", required=True,
         help="the CONTROL checkpoint's gold KL result JSON, written by the "
@@ -664,10 +660,6 @@ def main(argv: list[str] | None = None) -> int:
     p_override.add_argument("--model-dir", default=None)
     p_override.set_defaults(func=_cmd_override_control)
 
-    # A lane's own evidence slots are filled by commands its plugin registers
-    # (decoupling step 6, PQ #1553): `fill-route-census` and
-    # `fill-route-trace` come from the Tessera lane, which is why this module
-    # names neither.
     from prismaquant.lane_spec import lane_hooks
 
     for _lane, register in lane_hooks("shipcard_cli_commands"):

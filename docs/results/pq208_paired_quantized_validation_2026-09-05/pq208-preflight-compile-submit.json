@@ -9,7 +9,7 @@
     "python3",
     "/mnt/shared/prismabuild-fleet/repo/tools/pbrun.py",
     "--cwd",
-    "/home/rob/tessera-runs/measurement-208-183-2026-09-05/pq208",
+    "measurement-208-183-2026-09-05/pq208",
     "--transport",
     "pool",
     "--cpus",
@@ -43,5 +43,6 @@
     "calibration/xdom-gate-v1.jsonl": "/home/rob/dq-runs/calibration/xdom-gate-v1.jsonl",
     "calibration/xdom-fit-v1.jsonl": "/home/rob/dq-runs/calibration/xdom-fit-v1.jsonl"
   },
-  "git_status_after": " M docs/ARCHITECTURE.md\n M docs/experiments/pq87_quantized_validation.md\n M experiments/pq87_paired_validation.py\n M tests/test_measure_boundary_control_identity.py\n M tools/measure_boundary_control.py\n?? docs/results/pq208_paired_quantized_validation_2026-09-05.md\n"
+  "git_status_after": " M docs/ARCHITECTURE.md\n M docs/experiments/pq87_quantized_validation.md\n M experiments/pq87_paired_validation.py\n M tests/test_measure_boundary_control_identity.py\n M tools/measure_boundary_control.py\n?? docs/results/pq208_paired_quantized_validation_2026-09-05.md\n",
+  "extract": {"source_commit": "71aa1559124fafe11ba94c6034b97f45341c0f44", "source_sha256": "eb2387ff3e76f378a8c3ae63e2bc894ac446cc471ec6162a304f0dec85b945c4", "scope": "Historical extract. Execution identities and verdicts refer to the original evidence only."}
 }

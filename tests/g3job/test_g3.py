@@ -1,107 +1,46 @@
-"""CPU tests for the G3 offline decoded-forward evaluator (g3_lib.py), run through PB x86.
-
-(a) the substitution swaps exactly the Tessera-quantized tensors: the priced-Linear -> slice map
-    is the streamed loader's own per-expert packing, the rows partition every Tessera tensor of a
-    layer, nothing else in the layer changes, and the manifest covers every wire the panel
-    forward executes;
-(b) the hash gate refuses corrupted, truncated and wrong-unit blobs and a perturbed decode, on
-    real T8R wires, and leaves the layer bitwise unchanged when it refuses;
-(c) the W+A QDQ is the runtime_contract.json sm_121 TESSERA_E4M3_K1 contract
-    (fp8_per_token_dynamic) as the pinned Tessera test restates the kernel, on that test's own
-    input classes, with the served TP2 slicing, and the hooks put it exactly where it belongs.
-"""
+"""Check G3 substitution, activation arithmetic, EXL3 integrity and read scheduling on CPU."""
 from __future__ import annotations
 
-import ast
-import functools
-import io
 import json
 import os
 import re
-import struct
 import sys
 from pathlib import Path
 
 import pytest
 import torch
 
-pytestmark = pytest.mark.fleet_data
 
 HERE = Path(__file__).resolve().parents[2] / "tools" / "g3job"
 sys.path.insert(0, str(HERE))
-PIN = Path(os.environ.get("TESSERA_PIN", "/mnt/shared/tessera-pins/b40c93cb73745097e57a1ba4cf5b9eee166c759a"))
-PQ = Path(os.environ.get("PQ_SRC", "/mnt/shared/tessera-measurements/surrogate-diag-20260929/src/pq-7882eda3"))
-MANIFEST = Path(os.environ.get("G3_MANIFEST",
-                               "/mnt/shared/tessera-measurements/surrogate-diag-20260929/g3/unit_manifest_v2.json"))
-SOURCE = Path("/mnt/shared/models/GLM-5.3-Flash-BF16")
-PAYLOAD_SHA = "6f158c986b2aa21f5e41e9960b0403b25efc9ae6f44d7b93b6d294869fd27341"
+PQ = HERE.parents[1]
 
 import g3_lib as L  # noqa: E402
 
 torch.set_num_threads(int(os.environ.get("NTHREADS", os.environ.get("OMP_NUM_THREADS", "1"))))
 
 
-# ============================================================== (c) the activation contract
-@functools.cache
-def _pinned_namespace():
-    """The pinned test's input classes and `_kernel_arithmetic`, executed from its own source."""
-    route = ast.parse((PIN / "tests" / "test_serving_fp8_route.py").read_text())
-    fp8_max = None
-    for node in route.body:
-        if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "FP8_MAX" for t in node.targets):
-            fp8_max = ast.literal_eval(node.value)
-    assert fp8_max == 448.0
-    tree = ast.parse((PIN / "tests" / "test_native_fp8_quant.py").read_text())
-    want = {"MIN_SCALE", "_e4m3_positive_values", "_bf16_exact", "_random", "_tiny_amax", "_outliers",
-            "_powers_of_two", "MIDPOINT_SCALES", "_midpoints", "CLASSES", "_kernel_arithmetic"}
-    body = []
-    for node in tree.body:
-        names = set()
-        if isinstance(node, ast.FunctionDef):
-            names = {node.name}
-        elif isinstance(node, ast.Assign):
-            names = {getattr(t, "id", None) for t in node.targets}
-        if names & want:
-            body.append(node)
-    mod = ast.Module(body=body, type_ignores=[])
-    ns = {"torch": torch, "FP8_MAX": fp8_max}
-    exec(compile(mod, str(PIN / "tests" / "test_native_fp8_quant.py"), "exec"), ns)
-    assert want <= set(ns), sorted(want - set(ns))
-    return ns
+def _reference_fp8(x):
+    scale = (x.float().abs().amax(dim=1, keepdim=True) / 448).clamp_min(1 / (448 * 512))
+    return (x.float() / scale).clamp(-448, 448).to(torch.float8_e4m3fn), scale
 
 
-def test_contract_table_names_fp8_per_token_dynamic_for_e4m3_on_sm121():
-    contract = json.loads((PIN / "src" / "tessera" / "serving" / "runtime_contract.json").read_text())
-    executes = contract["lane_eligibility"]["platforms"]["sm_121"]["executes"]
-    assert executes["TESSERA_E4M3_K1"] == "fp8_per_token_dynamic"
-    native = (PIN / "src" / "tessera" / "serving" / "native_ops.py").read_text()
-    assert "dynamic_per_token_scaled_fp8_quant" in native
-    print("CONTRACT sm_121 executes", executes)
-
-
-def test_min_scale_is_the_pinned_floor():
-    assert L.MIN_SCALE == _pinned_namespace()["MIN_SCALE"]
-    assert L.FP8_MAX == 448.0
-
-
-def test_qdq_is_the_pinned_kernel_arithmetic():
-    ns = _pinned_namespace()
-    for name in sorted(ns["CLASSES"]):
-        x = ns["CLASSES"][name]()
-        q_k, s_k = ns["_kernel_arithmetic"](x)
-        q, s = L.fp8_per_token_dynamic(x)
-        codes_differ = int((q.view(torch.uint8) != q_k.view(torch.uint8)).sum())
-        scales_differ = int((s != s_k).sum())
-        deq = L.qdq_rows(x, 1)
-        ref = (q_k.float() * s_k).to(x.dtype)
-        deq_differ = int((deq.view(torch.int16) != ref.view(torch.int16)).sum())
-        print(f"QDQ {name} shape={tuple(x.shape)} codes_differ={codes_differ} scales_differ={scales_differ} "
-              f"deq_differ={deq_differ}")
-        assert (codes_differ, scales_differ, deq_differ) == (0, 0, 0), name
+def test_qdq_preserves_codes_scales_and_bf16_values():
+    assert L.FP8_MAX == 448 and L.MIN_SCALE == torch.tensor(1 / (448 * 512)).item()
+    x = torch.randn((8, 256), generator=torch.Generator().manual_seed(73)).bfloat16()
+    x[0].zero_()
+    x[1] *= 1e-6
+    x[2, 0] = 65536
+    x[3, :5] = torch.tensor([448, 1.0625, -1.1875, 0, 2])
+    codes, scale = _reference_fp8(x)
+    q, s = L.fp8_per_token_dynamic(x)
+    assert torch.equal(q.view(torch.uint8), codes.view(torch.uint8))
+    assert torch.equal(s, scale)
+    assert torch.equal(L.qdq_rows(x), (codes.float() * scale).bfloat16())
 
 
 def _deq_kernel(x2d):
-    q, s = _pinned_namespace()["_kernel_arithmetic"](x2d)
+    q, s = _reference_fp8(x2d)
     return (q.float() * s).to(x2d.dtype)
 
 
@@ -189,7 +128,7 @@ def _per_expert_source(layer, L_idx, seed=3):
 
 
 def _rows(layer, L_idx, src=None):
-    """Manifest-shaped rows for every Tessera unit of one layer, with source identities taken
+    """Manifest-shaped rows for every EXL3 unit of one layer, with source identities taken
     from the checkpoint-style tensors (routed) or the live Linear (shared/dense)."""
     rows = []
     mlp = layer.mlp
@@ -225,7 +164,7 @@ def _replacements(layer, rows, seed):
     return reps
 
 
-TESSERA_PARAMS = {"mlp.experts.gate_up_proj", "mlp.experts.down_proj",
+MLP_PARAMS = {"mlp.experts.gate_up_proj", "mlp.experts.down_proj",
                   "mlp.shared_experts.gate_proj.weight", "mlp.shared_experts.up_proj.weight",
                   "mlp.shared_experts.down_proj.weight",
                   "mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight"}
@@ -251,9 +190,9 @@ def test_substitution_swaps_exactly_the_rows(kind, subset):
     reps = _replacements(layer, rows, seed=11)
     chosen = rows if subset == "all" else rows[::3]
     tensors = {r["qname"]: reps[r["qname"]] for r in chosen}
-    # coverage: every element of every Tessera tensor belongs to exactly one row
+    # coverage: every element of every EXL3 tensor belongs to exactly one row
     params = dict(layer.named_parameters())
-    marks = {n: torch.zeros(p.shape, dtype=torch.int32) for n, p in params.items() if n in TESSERA_PARAMS}
+    marks = {n: torch.zeros(p.shape, dtype=torch.int32) for n, p in params.items() if n in MLP_PARAMS}
     for r in rows:
         v = L.unit_view(layer, r)
         for n, p in params.items():
@@ -267,12 +206,12 @@ def test_substitution_swaps_exactly_the_rows(kind, subset):
                 flat.index_add_(0, off + (coords * strides).sum(dim=1), torch.ones(v.numel(), dtype=torch.int32))
     for n, m in marks.items():
         assert int(m.min()) == 1 and int(m.max()) == 1, f"{n}: rows do not partition the tensor"
-    assert set(marks) == (TESSERA_PARAMS & set(params))
+    assert set(marks) == (MLP_PARAMS & set(params))
     res = L.substitute(layer, rows, tensors)
     assert res["copied"] == len(chosen)
     after = _snapshot(layer)
     changed = {n for n in before if not torch.equal(before[n], after[n])}
-    assert changed <= TESSERA_PARAMS
+    assert changed <= MLP_PARAMS
     for r in rows:
         v = L.unit_view(layer, r)
         if r["qname"] in tensors:
@@ -282,7 +221,7 @@ def test_substitution_swaps_exactly_the_rows(kind, subset):
             if want is not None:
                 assert torch.equal(v, want)
     for n in before:
-        if n not in TESSERA_PARAMS:
+        if n not in MLP_PARAMS:
             assert torch.equal(before[n], after[n]), n
     print(f"SUBSTITUTE {kind}/{subset}: rows={len(rows)} copied={res['copied']} checked={res['checked']} "
           f"changed_params={sorted(changed)}")
@@ -307,7 +246,7 @@ def test_source_gate_refuses_a_wrong_map_and_copies_nothing():
 
 
 # ============================================================== the W+A hooks
-def test_wa_hooks_quantize_exactly_the_tessera_gemm_inputs_and_remove_cleanly():
+def test_wa_hooks_quantize_exactly_the_mlp_gemm_inputs_and_remove_cleanly():
     layer = _moe_layer(seed=21)
     _per_expert_source(layer, 4, seed=22)
     mlp = layer.mlp
@@ -359,7 +298,7 @@ def test_wa_hooks_quantize_exactly_the_tessera_gemm_inputs_and_remove_cleanly():
     cls_gate = type(mlp.experts)._apply_gate
     for gu, out in gate_calls:
         assert torch.equal(out, L.qdq_rows(cls_gate(mlp.experts, gu), 2))
-    # only Tessera GEMMs carry hooks: router and everything else untouched
+    # only EXL3 GEMMs carry hooks: router and everything else untouched
     hooked_mods = {n for n, m in layer.named_modules() if m._forward_pre_hooks}
     assert hooked_mods == {"mlp.experts", "mlp.shared_experts.gate_proj", "mlp.shared_experts.up_proj",
                            "mlp.shared_experts.down_proj"}, hooked_mods
@@ -399,306 +338,8 @@ def test_wa_hooks_on_a_dense_layer():
         assert torch.equal(mlp(x), plain)
 
 
-# ============================================================== (b) the hash gate, real wires
-def _manifest():
-    if not MANIFEST.exists():
-        pytest.fail(f"manifest {MANIFEST} not built yet")
-    return json.loads(MANIFEST.read_text())
-
-
-_M = None
-
-
-def M():
-    global _M
-    if _M is None:
-        _M = _manifest()
-        _M["by_q"] = {r["qname"]: r for r in _M["rows"]}
-    return _M
-
-
-def _root(arm, loc):
-    """The directory a manifest wire location is read from (v2 rows carry an explicit root)."""
-    key = loc.get("root", arm)
-    return {"t8r": M()["t8r_export"], "a8": M()["a8_export"], "wirecache": M().get("wire_cache")}[key]
-
-
-def _blob(row, arm):
-    loc = row[arm + "_wire"]
-    root = _root(arm, loc)
-    off, n = L.member_location(loc)
-    return L.read_range(os.path.join(root, loc["shard"]), off, n)
-
-
-def _source_tensor(qname, weight_map):
-    name = qname + ".weight"
-    path = SOURCE / weight_map[name]
-    with open(path, "rb") as f:
-        n = struct.unpack("<Q", f.read(8))[0]
-        meta = json.loads(f.read(n))[name]
-    a, b = meta["data_offsets"]
-    raw = L.read_range(str(path), 8 + n + a, b - a)
-    assert meta["dtype"] == "BF16"
-    return torch.frombuffer(bytearray(raw), dtype=torch.bfloat16).reshape(meta["shape"])
-
-
-def _decoder():
-    from tessera.unit_artifact import read_unit_artifact
-    return read_unit_artifact
-
-
-def test_manifest_is_complete_and_bound_to_the_payload():
-    m = M()
-    assert m["payload_sha256"] == PAYLOAD_SHA
-    assert m["problems"] == []
-    assert m["n_rows"] == 36423 == len(m["rows"])
-    per_layer = {int(k): v for k, v in m["rows_per_layer"].items()}
-    assert per_layer == {**{i: 3 for i in range(3)}, **{i: 867 for i in range(3, 45)}}
-    assert set(m["fused_member_names"]) == {"gate_proj", "up_proj", "down_proj"}
-    for r in m["rows"]:
-        for arm in ("t8r", "a8"):
-            assert re.fullmatch(r"[0-9a-f]{64}", r[arm + "_rendered_sha256"])
-            assert r[arm + "_member_bytes_equals_priced"] is True
-        assert re.fullmatch(r"[0-9a-f]{64}", r["source_sha256"])
-    print("MANIFEST counts", m["counts_kind_format"])
-
-
-@pytest.mark.parametrize("arm", ["t8r", "a8"])
-def test_manifest_covers_every_wire_the_panel_forward_executes(arm):
-    m = M()
-    root = Path(m[arm + "_export"])
-    wm = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
-    wires = {n for n in wm if n.endswith(".wire") or n.endswith(".wire_bytes")}
-    used = {r[arm + "_wire"]["tensor"] for r in m["rows"]}
-    assert used <= wires, sorted(used - wires)[:5]
-    extra = sorted(wires - used)
-    body = re.compile(r"^model\.language_model\.layers\.(\d+)\.")
-    executed_extra = [n for n in extra if body.match(n) and int(body.match(n).group(1)) < 45]
-    print(f"WIRES {arm}: export={len(wires)} manifest={len(used)} extra={len(extra)} "
-          f"extra_in_body={len(executed_extra)} extra_names={json.dumps(extra[:60])}")
-    assert executed_extra == []
-
-
-def test_framing_restatement_agrees_with_tessera_parse_fused():
-    from tessera.fused import parse_fused
-    m = M()
-    for q in ("model.language_model.layers.10.mlp.shared_experts.gate_proj",
-              "model.language_model.layers.0.mlp.gate_proj",
-              "model.language_model.layers.5.mlp.experts.7.down_proj"):
-        loc = m["by_q"][q]["t8r_wire"]
-        data = L.read_range(os.path.join(m["t8r_export"], loc["shard"]), loc["offset"], loc["length"])
-        mine = L.unwrap_members(data)
-        theirs = {mm.name: mm.blob for mm in parse_fused(data)}
-        assert mine == theirs, q
-        off, n = L.member_location(loc)
-        assert data[off - loc["offset"]: off - loc["offset"] + n] == theirs[loc["member"]]
-
-
-def _flip(blob, at):
-    b = bytearray(blob)
-    b[at] ^= 0x5A
-    return bytes(b)
-
-
-def test_hash_gate_accepts_the_right_blob_and_refuses_every_corruption():
-    decode = _decoder()
-    m = M()
-    q = "model.language_model.layers.5.mlp.experts.0.gate_proj"
-    q_other = "model.language_model.layers.5.mlp.experts.1.gate_proj"
-    row, other = m["by_q"][q], m["by_q"][q_other]
-    blob = _blob(row, "t8r")
-    good = L.decode_gated(blob, row["t8r_rendered_sha256"], q, decoder=decode)
-    outcomes = {}
-    # a valid blob of another unit decodes cleanly and is refused by the gate alone
-    wrong = decode(_blob(other, "t8r"), device="cpu").to(torch.bfloat16)
-    assert wrong.shape == good.shape
-    with pytest.raises(L.HashGateError):
-        L.check_identity(wrong, row["t8r_rendered_sha256"], q)
-    outcomes["wrong_unit"] = "HashGateError"
-    # one element nudged by one bf16 ulp
-    nudged = good.clone()
-    nudged.view(torch.int16).view(-1)[12345] ^= 1      # one bf16 ulp in one element
-    assert not torch.equal(nudged, good)
-    with pytest.raises(L.HashGateError):
-        L.check_identity(nudged, row["t8r_rendered_sha256"], q)
-    outcomes["one_element"] = "HashGateError"
-    # corrupted and truncated blobs: refused by the decoder or by the gate, never accepted
-    for label, bad in (("flip_head", _flip(blob, 3)), ("flip_mid", _flip(blob, len(blob) // 2)),
-                       ("flip_last", _flip(blob, len(blob) - 1)), ("truncated", blob[:-17]),
-                       ("empty", b"")):
-        try:
-            L.decode_gated(bad, row["t8r_rendered_sha256"], q, decoder=decode)
-        except L.HashGateError:
-            outcomes[label] = "HashGateError"
-        except Exception as exc:  # the decoder's own refusal
-            outcomes[label] = type(exc).__name__
-        else:
-            pytest.fail(f"{label}: a corrupted blob was accepted")
-    print("HASH-GATE outcomes", outcomes)
-
-
-def test_hash_gate_on_a_real_shape_layer_copies_only_verified_bytes():
-    """One real GLM-5.3 routed expert (layer 5, expert 0) installed from the BF16 source into a
-    packed slot: the source gate proves the slot, the right decode is copied, a wrong-unit decode
-    is refused with the slot bitwise unchanged."""
-    decode = _decoder()
-    m = M()
-    base = "model.language_model.layers.5.mlp.experts.0"
-    weight_map = json.loads((SOURCE / "model.safetensors.index.json").read_text())["weight_map"]
-    srcs = {role: _source_tensor(f"{base}.{role}", weight_map)
-            for role in ("gate_proj", "up_proj", "down_proj")}
-    I, H = srcs["gate_proj"].shape
-
-    class Ex(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.gate_up_proj = torch.nn.Parameter(torch.cat([srcs["gate_proj"], srcs["up_proj"]])[None].clone(),
-                                                   requires_grad=False)
-            self.down_proj = torch.nn.Parameter(srcs["down_proj"][None].clone(), requires_grad=False)
-
-    class Mlp(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.experts = Ex()
-
-    layer = _Layer(Mlp())
-    rows = []
-    for role in ("gate_proj", "up_proj", "down_proj"):
-        r = dict(m["by_q"][f"{base}.{role}"])
-        assert r["expert"] == 0 and r["kind"] == "routed"
-        r["rendered_sha256"] = r["t8r_rendered_sha256"]
-        rows.append(r)
-    before = _snapshot(layer)
-    res = L.substitute(layer, rows, {}, check_rendered=False)
-    assert res == {"checked": 3, "copied": 0}
-    decoded = {r["qname"]: L.decode_gated(_blob(r, "t8r"), r["t8r_rendered_sha256"], r["qname"], decoder=decode)
-               for r in rows}
-    bad = dict(decoded)
-    bad[rows[0]["qname"]] = decoded[rows[1]["qname"]]     # up's decode offered as gate's
-    with pytest.raises(L.HashGateError):
-        L.substitute(layer, rows, bad)
-    after = _snapshot(layer)
-    assert all(torch.equal(before[n], after[n]) for n in before)
-    res = L.substitute(layer, rows, decoded)
-    assert res == {"checked": 6, "copied": 3}
-    for r in rows:
-        assert torch.equal(L.unit_view(layer, r), decoded[r["qname"]])
-    rel = {r["role"]: float((decoded[r["qname"]].float() - srcs[r["role"]].float()).norm()
-                            / srcs[r["role"]].float().norm()) for r in rows}
-    print(f"REAL-LAYER L5e0 {m['by_q'][base + '.gate_proj']['t8r_format']} I={I} H={H} decoded_rel_err={rel}")
-
-
-# ============================================================== (d) the pre-registered law-fit pick
-LAWFIT_CSV = Path("/mnt/shared/tessera-measurements/surrogate-diag-20260929/out9/lawfit_total_pick.csv")
-LAWFIT_CSV_SHA = "2a1c7ddabcb2b14175fdad1e80359758bace0a43fa4ca7f491c651e63e6e2b4a"
-LAWFIT_JSON = Path("/mnt/shared/tessera-measurements/surrogate-diag-20260929/out9/lawfit.json")
-
-
-def test_lawfit_manifest_is_exactly_the_preregistered_pick():
-    import csv
-    import hashlib
-    m = M()
-    assert m["schema"] == "surrogate-diag.g3.unit_manifest.v2"
-    assert m["lawfit_csv_sha256"] == LAWFIT_CSV_SHA
-    raw = LAWFIT_CSV.read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == LAWFIT_CSV_SHA
-    pick = {r["qname"]: r["format"] for r in csv.DictReader(io.StringIO(raw.decode(), newline=""))}
-    assert len(pick) == len(m["rows"]) == 36423
-    roots = {"t8r": 0, "a8": 0, "wirecache": 0}
-    for r in m["rows"]:
-        assert r["lawfit_format"] == pick[r["qname"]]
-        assert re.fullmatch(r"[0-9a-f]{64}", r["lawfit_rendered_sha256"])
-        assert r["lawfit_member_bytes_equals_priced"] is True
-        loc = r["lawfit_wire"]
-        roots[loc["root"]] += 1
-        if loc["root"] == "t8r":
-            assert r["lawfit_format"] == r["t8r_format"]
-            assert r["lawfit_rendered_sha256"] == r["t8r_rendered_sha256"]
-            assert {k: v for k, v in loc.items() if k != "root"} == r["t8r_wire"]
-        elif loc["root"] == "a8":
-            assert r["lawfit_format"] == r["a8_format"] != r["t8r_format"]
-            assert r["lawfit_rendered_sha256"] == r["a8_rendered_sha256"]
-            assert {k: v for k, v in loc.items() if k != "root"} == r["a8_wire"]
-        else:
-            assert r["lawfit_format"] not in (r["t8r_format"], r["a8_format"])
-            assert loc["shard"] == r["qname"].replace(".", "__") + "__" + r["lawfit_format"] + ".tessera"
-            assert loc["offset"] == 0 and loc["member"] is None and loc["length"] == loc["member_bytes"]
-    assert roots == m["lawfit_roots"]
-    fit = json.loads(LAWFIT_JSON.read_text())["d_candidate"]
-    assert fit["csv_sha256"] == LAWFIT_CSV_SHA
-    total = sum(r["lawfit_priced_wire_bytes"] for r in m["rows"])
-    print(f"LAWFIT roots={roots} priced_wire_bytes={total} dp_wire_bytes={fit['wire_bytes']:.0f} "
-          f"budget={fit['budget']:.0f} wirecache_units={len(m['lawfit_wirecache_units'])}")
-    assert total == int(fit["wire_bytes"])
-
-
-def _lawfit_probe_rows():
-    """One law-fit row per (root, kind, role) class, deterministic: the first in manifest order."""
-    seen = {}
-    for r in M()["rows"]:
-        key = (r["lawfit_wire"]["root"], r["kind"], r["role"])
-        seen.setdefault(key, r)
-    return seen
-
-
-def test_lawfit_rows_decode_to_the_priced_rendered_identity_through_the_runners_reader():
-    import g3_offline_decoded_kl as R
-    assert R.ARMS["lawfit_w"] == ("lawfit", False) and R.ARMS["lawfit_wa"] == ("lawfit", True)
-    decode = _decoder()
-    m = M()
-    probes = _lawfit_probe_rows()
-    assert {k[0] for k in probes} == {"t8r", "a8", "wirecache"}
-    wc = {k for k in probes if k[0] == "wirecache"}
-    assert {(k[1], k[2]) for k in wc} >= {("routed", "down_proj"), ("shared", "gate_proj"),
-                                          ("shared", "up_proj"), ("shared", "down_proj"),
-                                          ("dense", "down_proj")}, sorted(wc)
-    reader = R.WireReader("lawfit", {}, {"t8r": m["t8r_export"], "a8": m["a8_export"],
-                                         "wirecache": m["wire_cache"]})
-    for key, r in sorted(probes.items(), key=lambda kv: str(kv[0])):
-        blob = reader._read(r)
-        assert blob == _blob(r, "lawfit")
-        assert len(blob) == r["lawfit_priced_wire_bytes"]
-        dec = L.decode_gated(blob, r["lawfit_rendered_sha256"], r["qname"], decoder=decode)
-        print(f"LAWFIT-DECODE {key} {r['qname']} {r['lawfit_format']} {tuple(dec.shape)} ok")
-    # a wire-cache blob of another format of the same Linear is refused by the gate
-    k = next(k for k in sorted(wc) if k[1] == "routed")
-    r = probes[k]
-    other = m["by_q"][r["qname"]]
-    wrong = decode(_blob(other, "t8r"), device="cpu").to(torch.bfloat16)
-    with pytest.raises(L.HashGateError):
-        L.check_identity(wrong, r["lawfit_rendered_sha256"], r["qname"])
-
-
 # ============================================================== (e) the multi-arm single pass
 PASS_ARMS = ["null", "a8_w", "a8_wa", "lawfit_w", "lawfit_wa", "t8r_w", "t8r_wa"]
-
-
-def test_multi_plan_decodes_each_distinct_rendered_identity_once_per_layer():
-    import g3_offline_decoded_kl as R
-    by_layer = {}
-    for r in M()["rows"]:
-        by_layer.setdefault(int(r["layer"]), []).append(r)
-    plan, totals = R.plan_arms(PASS_ARMS, by_layer)
-    print("MULTI-PLAN", json.dumps(totals))
-    assert totals["a8_w"] == {"decoded": 36423, "carried": 0}
-    assert totals["lawfit_w"]["decoded"] == 20001 and totals["t8r_w"]["decoded"] == 9573
-    for a in ("a8_wa", "lawfit_wa", "t8r_wa"):
-        assert totals[a] == {"decoded": 0, "carried": 36423}
-    assert sum(t["decoded"] for t in totals.values()) == 65997
-    # every arm ends each layer with exactly its own rendered identity on every row
-    for layer, steps in plan.items():
-        rows = by_layer[layer]
-        installed = [None] * len(rows)
-        for k, arm in enumerate(PASS_ARMS):
-            key = R.ARMS[arm][0]
-            for i in steps[k]["decode"]:
-                installed[i] = rows[i][key + "_rendered_sha256"]
-            if key is not None:
-                assert installed == [r[key + "_rendered_sha256"] for r in rows], (layer, arm)
-    with pytest.raises(SystemExit):
-        R.plan_arms(["a8_w", "null"], by_layer)
-    with pytest.raises(SystemExit):
-        R.plan_arms(["null", "a8_w", "a8_w"], by_layer)
 
 
 def test_multi_installer_puts_each_arms_weights_on_every_row_and_gates_every_decode(monkeypatch):
@@ -718,14 +359,13 @@ def test_multi_installer_puts_each_arms_weights_on_every_row_and_gates_every_dec
             blob = f"{key}|{r['qname']}".encode()
             table[blob] = t
             r[key + "_rendered_sha256"] = L.tensor_sha256(t)
-            r[key + "_wire"] = {"root": key, "shard": "x", "offset": 0, "length": len(blob),
-                                "member": None, "member_bytes": len(blob)}
+            r[key + "_format"] = "EXL3"
+            r[key + "_rendered_shape"] = list(t.shape)
     monkeypatch.setattr(R.WireReader, "_read", lambda self, row: f"{self.arm}|{row['qname']}".encode())
-    decoder = lambda blob, device="cpu": table[blob].clone()
+    monkeypatch.setattr(R.g3_exl3, "decode_wire", lambda blob, cols, rows, device: table[blob].clone())
     by_layer = {4: rows}
     plan, totals = R.plan_arms(PASS_ARMS, by_layer)
-    inst = R.MultiInstaller(None, PASS_ARMS, by_layer, plan, {"a8": "/", "t8r": "/", "lawfit": "/"},
-                            decoder, 2)
+    inst = R.MultiInstaller(None, PASS_ARMS, by_layer, plan, {"exl3": "/"}, 2)
     views = [L.unit_view(layer, r) for r in rows]
     inst.source_gate(4, views)
     for k, arm in enumerate(PASS_ARMS):
@@ -748,8 +388,7 @@ def test_multi_installer_puts_each_arms_weights_on_every_row_and_gates_every_dec
     print("MULTI-INSTALL", json.dumps(c))
     # a decode that does not hash to its arm's rendered identity aborts the install
     table[f"a8|{rows[5]['qname']}".encode()] = table[f"t8r|{rows[5]['qname']}".encode()]
-    inst2 = R.MultiInstaller(None, PASS_ARMS, by_layer, plan, {"a8": "/", "t8r": "/", "lawfit": "/"},
-                             decoder, 2)
+    inst2 = R.MultiInstaller(None, PASS_ARMS, by_layer, plan, {"exl3": "/"}, 2)
     layer2 = _moe_layer()
     _per_expert_source(layer2, 4)
     views2 = [L.unit_view(layer2, r) for r in rows]
@@ -940,8 +579,8 @@ def test_multi_installer_holds_at_most_one_layer_of_wires_per_arm(monkeypatch):
                 blob = f"{key}|{r['qname']}".encode()
                 table[blob] = t
                 r[key + "_rendered_sha256"] = L.tensor_sha256(t)
-                r[key + "_wire"] = {"root": key, "shard": "x", "offset": 0, "length": len(blob),
-                                    "member": None, "member_bytes": len(blob)}
+                r[key + "_format"] = "EXL3"
+                r[key + "_rendered_shape"] = list(t.shape)
         by_layer[Li] = rows
     reads = []
 
@@ -949,9 +588,9 @@ def test_multi_installer_holds_at_most_one_layer_of_wires_per_arm(monkeypatch):
         reads.append((self.arm, row["qname"].split(".layers.")[1].split(".")[0]))
         return f"{self.arm}|{row['qname']}".encode()
     monkeypatch.setattr(R.WireReader, "_read", _read)
-    decoder = lambda blob, device="cpu": table[blob].clone()
+    monkeypatch.setattr(R.g3_exl3, "decode_wire", lambda blob, cols, rows, device: table[blob].clone())
     plan, _totals = R.plan_arms(PASS_ARMS, by_layer)
-    inst = R.MultiInstaller(None, PASS_ARMS, by_layer, plan, {"a8": "/", "t8r": "/", "lawfit": "/"}, decoder, 2)
+    inst = R.MultiInstaller(None, PASS_ARMS, by_layer, plan, {"exl3": "/"}, 2)
     assert not any(inst.pending_layers().values())
     inst.prefetch_first()
     first = inst.pending_layers()
@@ -1068,40 +707,6 @@ def test_wa_hooks_skip_passthrough_units_and_nothing_else():
         L.install_wa_hooks(layer, tp=2, skip={("routed", "down_proj")})
 
 
-def test_placement_plan_on_the_real_manifest():
-    import g3_offline_decoded_kl as R
-    by_layer = {}
-    for r in M()["rows"]:
-        by_layer.setdefault(int(r["layer"]), []).append(r)
-    n_shared = sum(1 for r in M()["rows"] if r["kind"] == "shared")
-    n_dense = sum(1 for r in M()["rows"] if r["kind"] == "dense")
-    n_routed = sum(1 for r in M()["rows"] if r["kind"] == "routed")
-    assert (n_routed, n_shared, n_dense) == (36288, 126, 9)
-    plan, totals = R.plan_arms(PLACEMENT_ARMS, by_layer)
-    print("PLACEMENT-PLAN", json.dumps(totals))
-    assert totals["a8_routed_only_w"] == {"decoded": n_routed, "carried": 0, "source_kept": n_shared + n_dense}
-    assert totals["a8_routed_only_wa"] == {"decoded": 0, "carried": n_routed, "source_kept": n_shared + n_dense}
-    assert totals["a8_shared_src_w"] == {"decoded": n_dense, "carried": n_routed, "source_kept": n_shared}
-    assert totals["a8_shared_src_wa"] == {"decoded": 0, "carried": n_routed + n_dense, "source_kept": n_shared}
-    assert totals["a8_w"] == {"decoded": n_shared, "carried": n_routed + n_dense}
-    assert totals["a8_wa"] == {"decoded": 0, "carried": 36423}
-    # replaying the plan leaves every arm on exactly its own identities (source for kept kinds)
-    for layer, steps in plan.items():
-        rows = by_layer[layer]
-        installed = [None] * len(rows)
-        for k, arm in enumerate(PLACEMENT_ARMS):
-            for i in steps[k]["decode"]:
-                installed[i] = rows[i]["a8_rendered_sha256"]
-            assert installed == R.arm_wants(arm, rows), (layer, arm)
-            for i in steps[k]["decode"]:
-                assert rows[i]["kind"] not in R.SRC_KINDS.get(arm, ()), (layer, arm)
-    # an order that would need a source slice back is refused
-    with pytest.raises(SystemExit):
-        R.plan_arms(["a8_w", "a8_shared_src_w"], by_layer)
-    with pytest.raises(SystemExit):
-        R.plan_arms(["a8_shared_src_w", "a8_routed_only_w"], by_layer)
-
-
 def test_placement_installer_keeps_source_rows_bitwise_and_counts_them(monkeypatch):
     import g3_offline_decoded_kl as R
     layer = _moe_layer(seed=51)
@@ -1115,14 +720,13 @@ def test_placement_installer_keeps_source_rows_bitwise_and_counts_them(monkeypat
         blob = f"a8|{r['qname']}".encode()
         table[blob] = t
         r["a8_rendered_sha256"] = L.tensor_sha256(t)
-        r["a8_wire"] = {"root": "a8", "shard": "x", "offset": 0, "length": len(blob), "member": None,
-                        "member_bytes": len(blob)}
+        r.update(a8_format="EXL3", a8_rendered_shape=list(t.shape))
     monkeypatch.setattr(R.WireReader, "_read", lambda self, row: f"{self.arm}|{row['qname']}".encode())
-    decoder = lambda blob, device="cpu": table[blob].clone()
+    monkeypatch.setattr(R.g3_exl3, "decode_wire", lambda blob, cols, rows, device: table[blob].clone())
     by_layer = {4: rows}
     arms = ["a8_routed_only_w", "a8_routed_only_wa", "a8_shared_src_w", "a8_w"]
     plan, _ = R.plan_arms(arms, by_layer)
-    inst = R.MultiInstaller(None, arms, by_layer, plan, {"a8": "/"}, decoder, 2)
+    inst = R.MultiInstaller(None, arms, by_layer, plan, {"exl3": "/"}, 2)
     views = [L.unit_view(layer, r) for r in rows]
     shared_src = {r["qname"]: L.unit_view(layer, r).clone() for r in rows if r["kind"] == "shared"}
     inst.source_gate(4, views)
@@ -1203,7 +807,7 @@ def test_exl3_wire_is_read_from_its_ranges_and_gated_on_the_prepass_framing(monk
         R.WireReader("pick_x", {}, {"exl3": None})._read({"qname": "q", "pick_x_wire": loc})
 
 
-def test_installer_decodes_exl3_rows_with_exl3_torch_and_others_with_the_tessera_reader():
+def test_installer_decodes_exl3_rows_with_exl3_torch_and_refuses_other_formats():
     import g3_offline_decoded_kl as R
     from g3_pq_policy import g3_exl3 as X
     g = torch.Generator().manual_seed(71)
@@ -1214,12 +818,12 @@ def test_installer_decodes_exl3_rows_with_exl3_torch_and_others_with_the_tessera
     mcg = torch.tensor([0x4BAC23ED], dtype=torch.int32)
     blob = X.pack_wire(suh.numpy().tobytes(), svh.numpy().tobytes(), tr.numpy().tobytes(), mcg.numpy().tobytes())
     inst = R.MultiInstaller.__new__(R.MultiInstaller)
-    inst.decoder = lambda b, device="cpu": ("tessera", b)
     row = {"pick_x_format": "EXL3", "pick_x_rendered_shape": [out_f, in_f]}
     got = inst.decode_unit("pick_x", row, blob, "cpu")
     want = X.effective_weight(tr, suh, svh)
     assert got.shape == (out_f, in_f) and torch.equal(got, want)
-    assert inst.decode_unit("pick_x", {"pick_x_format": "TESSERA_E4M3_K1_R1024"}, b"w", "cpu") == ("tessera", b"w")
-    assert inst.decode_unit("a8", {}, b"w", "cpu") == ("tessera", b"w")
+    for invalid in ("RETIRED", "SOURCE", None):
+        with pytest.raises(ValueError, match="unsupported G3 wire format"):
+            inst.decode_unit("pick_x", {"pick_x_format": invalid}, b"w", "cpu")
     with pytest.raises(ValueError):
         inst.decode_unit("pick_x", row, blob[:-1], "cpu")        # a wire of the wrong length is refused

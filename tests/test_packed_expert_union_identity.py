@@ -26,13 +26,14 @@ from __future__ import annotations
 import pickle
 import shutil
 from copy import deepcopy
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 
 import pytest
 import torch
 
-from prismaquant import union_production_cache as union
+from prismaquant import format_registry as fr, union_production_cache as union
 from prismaquant.production_weight_cache import (
     ProductionWeightCache,
     fill_packed_expert_cache_entries,
@@ -45,6 +46,7 @@ from test_union_production_cache import CODE_IDENTITY, _source_identity
 
 DENSE_QNAME = "model.dense"
 DENSE_FMT = "NVFP4"
+PACKED_FP8 = "PQ_FP8_R1024"
 CALIB_HASH = "4" * 32
 FULL_ASSIGNMENT = {DENSE_QNAME: DENSE_FMT, **ASSIGNMENT}
 SETTINGS = {
@@ -59,6 +61,14 @@ def _stable_current_code(monkeypatch):
     monkeypatch.setattr(
         union, "_current_code_identity", lambda: dict(CODE_IDENTITY)
     )
+
+
+@pytest.fixture
+def packed_fp8(monkeypatch):
+    """Use one stock weight render with the two real FP8 activation operators."""
+    spec = replace(fr.get_format(PACKED_FP8), quantize_dequantize=fr.get_format("FP8_E4M3").quantize_dequantize)
+    monkeypatch.setitem(fr.REGISTRY, PACKED_FP8, spec)
+    return PACKED_FP8
 
 
 def _base_metadata() -> dict:
@@ -426,7 +436,7 @@ def test_packed_fill_refuses_a_colliding_expert_pair_before_any_write(
     assert not any(cache_dir.iterdir())
 
 
-def _tessera_packed_lm():
+def _packed_lm():
     from test_packed_expert_cross_domain_gate import TinyPackedExperts
 
     torch.manual_seed(11)
@@ -437,7 +447,7 @@ def _tessera_packed_lm():
 
 @pytest.fixture(scope="module")
 def first_packed_fill(tmp_path_factory):
-    """One real TESSERA_E4M3_K1_R1024 fill per lever set; each test gets its own copy and the RNG state it left."""
+    """Copy the first packed fill and RNG state for each set of render options."""
     filled = {}
 
     def clone(weights, levers, **kwargs):
@@ -446,13 +456,13 @@ def first_packed_fill(tmp_path_factory):
             src = tmp_path_factory.mktemp("packed-fill") / "weights"
             cache = _packed_only_cache(src)
             assert "mlp.experts.down_proj" in fill_packed_expert_cache_entries(
-                cache, _tessera_packed_lm(), torch.arange(32).reshape(2, 16),
-                render_assignment={"mlp.experts.down_proj": "TESSERA_E4M3_K1_R1024"}, levers=levers,
+                cache, _packed_lm(), torch.arange(32).reshape(2, 16),
+                render_assignment={"mlp.experts.down_proj": PACKED_FP8}, levers=levers,
                 profile=None, cache_dir=src, progress=False, **kwargs)
             filled[key] = src, pickle.dumps(cache), torch.get_rng_state()
         src, blob, state = filled[key]
         shutil.copytree(src, weights)
-        cache, model = pickle.loads(blob), _tessera_packed_lm()
+        cache, model = pickle.loads(blob), _packed_lm()
         cache.cache_dir = str(weights)
         torch.set_rng_state(state)
         return cache, model
@@ -461,20 +471,20 @@ def first_packed_fill(tmp_path_factory):
 
 @pytest.mark.parametrize("replaced,resident", [(False, False), (True, False), (False, True), (True, True)],
                          ids=["intact", "replaced-shard", "resident", "replaced-resident-shard"])
-def test_packed_retry_keeps_both_candidate_scores_for_one_weight(tmp_path, first_packed_fill, replaced, resident):
+def test_packed_retry_keeps_both_candidate_scores_for_one_weight(tmp_path, first_packed_fill, packed_fp8, replaced, resident):
     from prismaquant.activation_operators import FP8_T2, candidate_format
 
     weights = tmp_path / "weights"
-    cache, model = first_packed_fill(weights, {"gptq": False, "tessera_weights_only": True}, eval_rows_per_expert=8)
+    cache, model = first_packed_fill(weights, {"gptq": False}, eval_rows_per_expert=8)
     rows = torch.arange(32).reshape(2, 16)
     name = "mlp.experts.down_proj"
-    base = "TESSERA_E4M3_K1_R1024"
+    base = packed_fp8
     t2 = candidate_format(base, FP8_T2)
 
     def fill(fmt):
         return fill_packed_expert_cache_entries(
             cache, model, rows, render_assignment={name: fmt},
-            levers={"gptq": False, "tessera_weights_only": True}, profile=None,
+            levers={"gptq": False}, profile=None,
             eval_rows_per_expert=8, cache_dir=weights, progress=False)
 
     path = weights / cache.weights[name, base]
@@ -523,16 +533,16 @@ def test_packed_retry_keeps_both_candidate_scores_for_one_weight(tmp_path, first
 
 
 @pytest.mark.parametrize("replaced", [False, True], ids=["intact", "replaced-shard"])
-def test_packed_retry_verifies_backing_after_enabling_lru(tmp_path, first_packed_fill, replaced):
+def test_packed_retry_verifies_backing_after_enabling_lru(tmp_path, first_packed_fill, packed_fp8, replaced):
     from prismaquant.activation_operators import FP8_T2, candidate_format
 
     bundle = tmp_path / "packed"
     weights = bundle / "weights"
-    levers = {"gptq": True, "tessera_weights_only": True}
+    levers = {"gptq": True}
     original, model = first_packed_fill(weights, levers)
     rows = torch.arange(32).reshape(2, 16)
     qname = "mlp.experts.down_proj"
-    base = "TESSERA_E4M3_K1_R1024"
+    base = packed_fp8
     t2 = candidate_format(base, FP8_T2)
 
     def fill(cache, fmt):
@@ -574,7 +584,7 @@ def test_packed_retry_verifies_backing_after_enabling_lru(tmp_path, first_packed
 
 @pytest.mark.parametrize("legacy_t2_shards,dense_pending", [(0, False), (0, True), (1, False), (2, False)],
                          ids=["packed-only", "with-dense-pending", "legacy-t2-only", "legacy-two-repairs"])
-def test_packed_retry_repairs_a_reserved_score(tmp_path, legacy_t2_shards, dense_pending):
+def test_packed_retry_repairs_a_reserved_score(tmp_path, packed_fp8, legacy_t2_shards, dense_pending):
     from prismaquant.activation_operators import FP8_T2, candidate_format
     from test_packed_expert_cross_domain_gate import TinyPackedExperts
 
@@ -599,8 +609,7 @@ def test_packed_retry_repairs_a_reserved_score(tmp_path, legacy_t2_shards, dense
     fmt = "NVFP4"
     if legacy_t2_shards:
         model.mlp.experts = TinyPackedExperts(intermediate_size=256)
-        cache.levers["tessera_weights_only"] = True
-        fmt = candidate_format("TESSERA_E4M3_K1_R1024", FP8_T2)
+        fmt = candidate_format(packed_fp8, FP8_T2)
     base = fmt.partition("@")[0]
     assignment = {DENSE_QNAME: DENSE_FMT, **dict.fromkeys(qnames, fmt)}
     cache.metadata["requested_formats"] = sorted(set(assignment.values()))
@@ -674,7 +683,7 @@ def test_packed_retry_reuses_int4_score(tmp_path, monkeypatch):
     assert cache.metadata["requested_entries"] == 1
 
 
-def test_resident_dense_then_packed_retry_keeps_disk_scores(tmp_path, monkeypatch):
+def test_resident_dense_then_packed_retry_keeps_disk_scores(tmp_path, monkeypatch, packed_fp8):
     import json
 
     from prismaquant import production_weight_cache as pwc
@@ -701,7 +710,7 @@ def test_resident_dense_then_packed_retry_keeps_disk_scores(tmp_path, monkeypatc
     names = ("left", "right")
     packed_names = sorted(ASSIGNMENT)
     shared_name = "mlp.experts.down_proj"
-    base = "TESSERA_E4M3_K1_R1024"
+    base = packed_fp8
     t2 = candidate_format(base, FP8_T2)
     formats = ("FP8_E4M3", "NVFP4", base)
     assignment = dict.fromkeys(packed_names, formats[1]) | dict.fromkeys(names, formats[0])
@@ -712,7 +721,7 @@ def test_resident_dense_then_packed_retry_keeps_disk_scores(tmp_path, monkeypatc
         weights = bundle / "weights"
         dense_kwargs = dict(qnames=names, formats=formats, render_qnames=[dense_name],
                             render_assignment=assignment, cache_dir=weights, progress=False,
-                            levers={"gptq": True, "tessera_weights_only": True})
+                            levers={"gptq": True})
         packed_kwargs = dict(render_assignment=assignment, include_qnames=[packed_name],
                              profile=None, cache_dir=weights, progress=False)
         cache = pwc.fill_production_weight_cache(model, rows, **dense_kwargs)

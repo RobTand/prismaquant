@@ -165,30 +165,31 @@ def producer_digest():
 
 @pytest.fixture
 def failing_head(tmp_path, monkeypatch):
-    """``run_layer_quantum`` failing in its no-slice head intake."""
+    """``run_layer_quantum`` failing in its prepared head intake."""
     import prismaquant.gpu_guard as gpu_guard
     import prismaquant.joint_cost_quantum as quantum
     import prismaquant.joint_projection_backend as backend
     import prismaquant.residency_map as residency
-    import prismaquant.tessera_joint_aura as aura
+    import prismaquant.joint_stage_b_head as head
+    from prismaquant.joint_statistics_replay import ACTIVATION_SCALE_ENV
 
     monkeypatch.setattr(gpu_guard, "require_cuda_hot_path", lambda *a, **k: None)
     monkeypatch.setattr(backend, "executing_image", lambda: "fixture-image")
     monkeypatch.setattr(backend, "prewarm_projection_backend",
                         lambda *a, **k: SimpleNamespace(identity={"name": "torch"}))
     monkeypatch.setattr(quantum, "bind_joint_served_quantizer", lambda formats: {})
-    monkeypatch.setattr(aura, "_preflight_run_prepared", lambda *a, **k: None)
+    monkeypatch.setattr(head, "read_quantum_head_slice", lambda *a, **k: ({}, {}, {}))
     monkeypatch.setattr(residency, "residency_report", lambda: None)
     # The staged manifest bind is another owner's seam; this test is about the counters of a head failure.
     monkeypatch.setattr(residency, "bind_residency_manifest", lambda digest: None)
     sampler = _Sampler()
     monkeypatch.setattr(quantum, "GpuPowerSampler", lambda: sampler)
-    monkeypatch.setenv(aura.ACTIVATION_SCALE_ENV, "0")
+    monkeypatch.setenv(ACTIVATION_SCALE_ENV, "0")
 
     def intake(inputs, **kwargs):
         raise _Stop("head intake refused")
 
-    monkeypatch.setattr(aura, "load_measured_anchor_input", intake)
+    monkeypatch.setattr(head, "read_prepared_head", intake)
     prepared = tmp_path / "prepared.json"
     prepared.write_text(json.dumps({"formats_by_qname": {}}))
     record = _record(tmp_path, counters=str(tmp_path / "layer-044" / "counters.json"))

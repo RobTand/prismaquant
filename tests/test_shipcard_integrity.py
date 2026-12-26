@@ -16,6 +16,7 @@ from tests.graph_receipt_fixtures import graph_fixture
 from tools.publish_artifact import check_shipcard
 from graph_lane_fixtures import synthetic_graph_lane
 
+
 pytestmark = pytest.mark.usefixtures("synthetic_graph_lane")
 
 
@@ -103,9 +104,15 @@ def test_same_size_native_weight_edit_refuses_verification_and_publication(artif
 
 @pytest.mark.parametrize("method,expected", [
     ("compressed-tensors", {"route.sweep"}),
-    ("tessera", {"route.census", "route.trace", "uniform_control"}),
+    ("pqx", {"uniform_control"}),
 ])
-def test_artifact_rederives_lane_slots_after_card_lane_and_build_erasure(artifact, method, expected):
+def test_artifact_rederives_lane_slots_after_card_lane_and_build_erasure(artifact, method, expected, monkeypatch):
+    from dataclasses import replace
+    from prismaquant import lane_declarations as lanes
+
+    if method == "pqx":
+        profile = replace(lanes.load_lane_spec(method), wired_architectures=frozenset({"fixture"}))
+        monkeypatch.setattr(lanes, "declared_lane_specs", lambda: (profile,))
     config = {"model_type": "fixture", "quantization_config": {"quant_method": method}}
     (artifact / "config.json").write_text(json.dumps(config))
     card = open_shipcard(artifact, lane=method, build={"export_container": method})
@@ -114,9 +121,15 @@ def test_artifact_rederives_lane_slots_after_card_lane_and_build_erasure(artifac
     assert expected <= set(required_slots(card, model_dir=artifact))
 
 
+def test_format_only_pqx_has_no_export_control_slot(artifact):
+    card = open_shipcard(artifact, lane="pqx", build={"export_container": "pqx"})
+    assert "uniform_control" not in card["slots"]
+    assert "uniform_control" not in required_slots(card, model_dir=artifact)
+
+
 def test_conflicting_card_and_artifact_lane_facts_refuse(artifact):
     (artifact / "config.json").write_text(json.dumps({
-        "model_type": "fixture", "quantization_config": {"quant_method": "tessera"}}))
+        "model_type": "fixture", "quantization_config": {"quant_method": "pqx"}}))
     card = {"lane": "compressed-tensors", "build": {}, "slots": {}}
     assert any("lane" in problem and "conflict" in problem
                for problem in verify(card, model_dir=artifact, required=[]))

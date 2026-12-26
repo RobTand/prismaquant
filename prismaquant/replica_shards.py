@@ -75,7 +75,7 @@ def runtime_identity(device="cpu", *, commit=None):
     return {"git_commit": commit or read_producer_git_commit(), "package_sha256": _package_sha256(),
             "torch": torch.__version__, "cuda": torch.version.cuda, "device": device.type,
             "cpu_arch": platform.machine(), "transformers": installed_version("transformers"),
-            "tessera": installed_version("tessera-quant"), "compressed_tensors": installed_version("compressed-tensors"),
+            "vllm_pqx": installed_version("vllm-pqx"), "compressed_tensors": installed_version("compressed-tensors"),
             "device_name": torch.cuda.get_device_name(device) if cuda else None,
             "image": os.environ.get("PACT_IMAGE_DIGEST") or os.environ.get("PQ_SERVE_IMAGE")}
 

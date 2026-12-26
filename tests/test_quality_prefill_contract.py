@@ -4,10 +4,6 @@ import copy
 import hashlib
 import itertools
 import json
-import runpy
-import sys
-from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -39,9 +35,6 @@ from prismaquant.quality_prefill_contract import (
 )
 from prismaquant.digests import canonical_json_bytes as digest_canonical_json_bytes, canonical_json_sha256
 
-
-ROOT = Path(__file__).resolve().parents[1]
-DRIVER = ROOT / "experiments" / "tessera_quality_prefill.py"
 
 _A = "a" * 64
 _B = "b" * 64
@@ -245,13 +238,6 @@ def frozen_manifest_json():
     return json.dumps(freeze_manifest(resolved_manifest()))
 
 
-@pytest.fixture
-def frozen_path(tmp_path, frozen_manifest_json):
-    path = tmp_path / "frozen.json"
-    path.write_text(frozen_manifest_json, encoding="utf-8")
-    return path
-
-
 def test_a_duplicate_json_key_is_a_refusal(frozen_manifest_json):
     doubled = frozen_manifest_json.replace('"experiment_id"', '"experiment_id": "x", "experiment_id"', 1)
     with pytest.raises(QualityPrefillContractError, match="duplicate JSON member"):
@@ -445,107 +431,6 @@ def test_the_initial_states_cover_the_whole_dag():
     assert all(item.state == "planned" for item in states.values())
 
 
-@pytest.fixture
-def run_cli(monkeypatch, capfd):
-    def run(*argv):
-        with monkeypatch.context() as patch, pytest.raises(SystemExit) as exit_info:
-            patch.chdir(ROOT)
-            patch.setattr(sys, "argv", [str(DRIVER), *argv])
-            patch.setattr(sys, "path", [str(DRIVER.parent), str(ROOT), *sys.path])
-            runpy.run_path(str(DRIVER), run_name="__main__")
-        stdout, stderr = capfd.readouterr()
-        return SimpleNamespace(returncode=exit_info.value.code, stdout=stdout, stderr=stderr)
-    return run
-
-
-def test_help_lists_all_six_commands_and_exits_zero(run_cli):
-    result = run_cli("--help")
-    assert result.returncode == 0, result.stderr
-    for command in ("plan", "freeze", "status", "collect", "solve", "report"):
-        assert command in result.stdout, command
-
-
-def test_the_driver_plans_a_draft_and_refuses_to_freeze_it(tmp_path, run_cli):
-    path = tmp_path / "draft.json"
-    path.write_text(json.dumps(draft_manifest()), encoding="utf-8")
-    planned = run_cli("plan", "--manifest", str(path))
-    assert planned.returncode == 0, planned.stderr
-    payload = json.loads(planned.stdout)
-    assert payload["freezable"] is False
-    assert payload["unresolved_inputs"] == list(RESOLVABLE_INPUTS)
-    assert payload["phase_count"] == len(PHASE_DAG)
-
-    refused = run_cli("freeze", "--manifest", str(path), "--out", str(tmp_path / "frozen.json"))
-    assert refused.returncode == 2
-    for name in RESOLVABLE_INPUTS:
-        assert name in refused.stderr
-    assert not (tmp_path / "frozen.json").exists()
-
-
-def test_the_driver_freezes_a_resolved_manifest_once(tmp_path, run_cli):
-    path = tmp_path / "resolved.json"
-    out = tmp_path / "frozen.json"
-    path.write_text(json.dumps(resolved_manifest()), encoding="utf-8")
-    first = run_cli("freeze", "--manifest", str(path), "--out", str(out))
-    assert first.returncode == 0, first.stderr
-    identity = json.loads(first.stdout)["identity_sha256"]
-    assert identity == freeze_manifest(resolved_manifest())["identity_sha256"]
-    again = run_cli("freeze", "--manifest", str(path), "--out", str(out))
-    assert again.returncode == 2
-    assert "published once" in again.stderr
-
-
-def test_collect_and_solve_refuse_an_unfrozen_manifest(tmp_path, run_cli):
-    path = tmp_path / "draft.json"
-    path.write_text(json.dumps(draft_manifest()), encoding="utf-8")
-    for argv in (
-        ("collect", "--manifest", str(path), "--phase", PHASE_DAG[0].phase,
-         "--record-dir", str(tmp_path / 'records')),
-        ("solve", "--manifest", str(path), "--price-table", str(path)),
-    ):
-        result = run_cli(*argv)
-        assert result.returncode == 2, argv
-        assert "REFUSED" in result.stderr
-
-
-def _frozen_with_roster(tmp_path, digest: str | None = None):
-    """Freeze a manifest whose first phase names a roster file on disk."""
-
-    frozen = tmp_path / "frozen.json"
-    roster = tmp_path / "roster.json"
-    body = '{"tasks": []}'
-    roster.write_text(body, encoding="utf-8")
-    manifest = resolved_manifest()
-    phase = PHASE_DAG[0].phase
-    manifest["execution"]["phases"][phase]["task_roster"] = {
-        "path": "/" + str(roster).lstrip("/"),
-        "sha256": digest or hashlib.sha256(body.encode("utf-8")).hexdigest(),
-        "bytes": len(body.encode('utf-8')),
-    }
-    frozen.write_text(json.dumps(freeze_manifest(manifest)), encoding="utf-8")
-    return frozen, phase
-
-
-def test_collect_refuses_a_malformed_frozen_roster(tmp_path, run_cli):
-    frozen, phase = _frozen_with_roster(tmp_path)
-    result = run_cli("collect", "--manifest", str(frozen), "--phase", phase,
-                     '--record-dir', str(tmp_path / 'records'))
-    assert result.returncode == 2
-    assert 'missing' in result.stderr
-    assert not (tmp_path / 'records').exists()
-
-
-def test_collect_refuses_a_roster_whose_bytes_do_not_match_its_reference(tmp_path, run_cli):
-    """A path string is not an identity: the declared digest is checked."""
-
-    frozen, phase = _frozen_with_roster(tmp_path, digest=_A)
-    result = run_cli("collect", "--manifest", str(frozen), "--phase", phase,
-                     '--record-dir', str(tmp_path / 'records'))
-    assert result.returncode == 2
-    assert "REFUSED" in result.stderr
-    assert "digest" in result.stderr
-
-
 def _frontier_point(index, quality, currency, status):
     return {
         "point_id": f"point-{index}",
@@ -566,7 +451,7 @@ def envelope_body(kind: str) -> dict:
         return {
             "candidate_id": "cand-1",
             "unit_map": _ref("unit-map"),
-            "family": "tessera_trellis",
+            "family": "PQ_BF16",
             "rate_q256": 1024,
             "recipe": _ref("recipe"),
             "activation_contract": "w4a16",
@@ -670,7 +555,7 @@ def envelope_body(kind: str) -> dict:
             "controls": ["control-1"],
             "omissions": ["the prefill runtime table is not yet acquired"],
             "evidence_links": [_ref("evidence")],
-            "commands": ["experiments/tessera_quality_prefill.py report"],
+            "commands": ["report --manifest frozen.json"],
         }
     raise AssertionError(f"no fixture for envelope {kind!r}")
 
@@ -743,71 +628,6 @@ def test_a_point_is_never_both_proposed_and_served():
     body["served_points"][0]["point_id"] = "point-1"
     with pytest.raises(QualityPrefillContractError):
         seal_envelope("frontier_report", body)
-
-
-def test_collect_walks_the_legal_chain_and_publishes_the_advanced_state(
-        tmp_path, monkeypatch, capsys, frozen_path):
-    """A submitted phase reaches 'complete' only via running -> collecting."""
-
-    phase = PHASE_DAG[0].phase
-    state_in = tmp_path / "state.json"
-    states = {
-        name: {"state": "planned", "attempt": 1, "reason": ""}
-        for name in initial_phase_states()
-    }
-    states[phase] = {"state": "submitted", "attempt": 1, "reason": ""}
-    state_in.write_text(json.dumps(states), encoding="utf-8")
-
-    from experiments import tessera_quality_prefill as cli
-    result_body = seal_envelope('phase_result', envelope_body('phase_result'))
-    # This is the state-projection seam. Actual driver/child authority is proved
-    # separately by the admitted native lifecycle, never by this fixture.
-    monkeypatch.setattr(cli.quality_prefill_records, 'collect_phase_result',
-        lambda *args, **kwargs: ({'state': 'complete'}, result_body))
-    traversed = []
-    def observed(current, target, **kwargs):
-        traversed.append((current.state, target))
-        return transition(current, target, **kwargs)
-    monkeypatch.setattr(cli, 'transition', observed)
-    state_out = tmp_path / "state-out.json"
-    result = cli.main([
-        "collect",
-        "--manifest", str(frozen_path),
-        "--phase", phase,
-        "--state", str(state_in),
-        "--record-dir", str(tmp_path / 'records'),
-        "--state-out", str(state_out),
-    ])
-    assert result == 0, capsys.readouterr().err
-    assert json.loads(state_out.read_text())[phase]["state"] == "complete"
-    assert traversed[-3:] == [('submitted', 'running'), ('running', 'collecting'), ('collecting', 'complete')]
-
-
-def test_collect_refuses_a_phase_that_was_never_submitted(tmp_path, run_cli, frozen_path):
-    result = run_cli(
-        "collect",
-        "--manifest", str(frozen_path),
-        "--phase", PHASE_DAG[0].phase,
-        "--record-dir", str(tmp_path / 'never-submitted'),
-    )
-    assert result.returncode == 2
-    assert "REFUSED" in result.stderr
-    assert not (tmp_path / 'never-submitted').exists()
-
-
-def test_a_state_file_may_not_carry_an_unknown_phase_state(tmp_path, run_cli, frozen_path):
-    state_in = tmp_path / "state.json"
-    states = {
-        name: {"state": "planned", "attempt": 1, "reason": ""}
-        for name in initial_phase_states()
-    }
-    states[PHASE_DAG[0].phase]["state"] = "nearly_done"
-    state_in.write_text(json.dumps(states), encoding="utf-8")
-    result = run_cli(
-        "status", "--manifest", str(frozen_path), "--state", str(state_in)
-    )
-    assert result.returncode == 2
-    assert "unknown state" in result.stderr
 
 
 @pytest.mark.parametrize("kind", sorted(ENVELOPE_VALIDATORS))

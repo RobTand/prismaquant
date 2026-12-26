@@ -7,11 +7,9 @@ manifest), runs that layer on the plan's streamed BF16 source, then the
 model's collapse and final norm, and writes each sequence's post-final-norm
 hidden state as an exact entry under ``--out``.
 
-``--phase projection`` asks the producer once for its projection of the MTP
-layer's routed stack, the question the body census asked for its stacks, and
-writes the block a census carries as ``mtp-projection.json`` under ``--out``.
-It loads no weights and needs no GPU: the producer's cost is hashing the
-checkpoint to seal its source.
+``--phase projection`` checks the MTP stack against the checkpoint headers
+and the source digests in the body census. It writes ``mtp-projection.json``
+under ``--out`` without loading the weights.
 
 ``--phase capture`` loads the MTP layer from the checkpoint, checks the
 projection's source bytes against it, and runs the body campaign's collector
@@ -101,7 +99,7 @@ def _peak_memory():
 def _plan_inputs(args):
     """The plan, the calibration draw and the canonical capture's source owner."""
     from prismaquant import glm_mtp_capture as cap
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
     from prismaquant.calibration_data import load_calibration_input
 
     plan, plan_sha256 = cap.read_bound_json(args.plan, args.plan_sha256)
@@ -214,9 +212,9 @@ def projection_phase(args):
         raise RuntimeError(f"{path} exists; the projection publishes once")
     out.mkdir(parents=True, exist_ok=True)
     wrapper = glm_mtp.MtpCheckpointModel(glm_mtp.mtp_layer_skeleton(_text_config(plan["model"])))
-    print(f"[mtp-projection] asking the producer for {plan['model']}", flush=True)
+    print(f"[mtp-projection] checking source headers for {plan['model']}", flush=True)
     carried = cap.mtp_expert_projection(plan["model"], wrapper, detect_profile(plan["model"]),
-                                        base_census=base, out_path=out / "producer-answer.json")
+                                        base_census=base)
     if path.exists():
         raise RuntimeError(f"{path} exists; the projection publishes once")
     raw = (DIRECT_ASCII_INDENT2_STRICT.text(carried) + "\n").encode()
@@ -231,7 +229,7 @@ def projection_phase(args):
         "plan": {"path": str(Path(args.plan).resolve()), "sha256": plan_sha256},
         "stacks": sorted(carried["stacks"]),
         "units": sum(len(units) for units in carried["stacks"].values()),
-        "request": carried["request"], "tool": carried["tool"],
+        "producer_schema": carried["producer"]["schema"],
         "seconds": {"total": time.monotonic() - started},
     }
 
@@ -262,6 +260,7 @@ def capture_phase(args):
             f"model.language_model.layers.{body_layer}.mlp.experts"]["experts"]
         base, _ = cap.read_bound_json(plan["inputs"]["census"]["path"],
                                       plan["inputs"]["census"]["sha256"])
+        cap.require_mtp_projection_source(projection, base)
         text_config = _text_config(plan["model"])
         profile = detect_profile(plan["model"])
         device = torch.device(args.device)

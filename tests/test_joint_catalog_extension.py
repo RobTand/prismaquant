@@ -12,7 +12,7 @@ import pytest
 
 from prismaquant.cost_stage_checkpoint import canonical_json_sha256
 from prismaquant.joint_catalog_extension import (
-    ADOPTION_SCHEMA, CATALOG_SCHEMA_V1, CATALOG_SCHEMA_V2, R13_ADDED_FORMAT as ADDED_FORMAT,
+    ADOPTION_SCHEMA, CATALOG_SCHEMA_V1, CATALOG_SCHEMA_V2,
     added_format_recipe, create_extension, extended_roster, require_extension, verify_catalog_pair,
 )
 from prismaquant.joint_adjoint_slices import (
@@ -20,7 +20,7 @@ from prismaquant.joint_adjoint_slices import (
     write_band_receipt)
 from prismaquant.joint_layer_quanta import check_adjoint_run_header, layer_quanta
 from prismaquant.production_weight_cache import ProductionWeightCache
-from prismaquant.tessera_joint_aura import PREPARED_SCHEMA
+from prismaquant.joint_head_walk_quanta import PREPARED_SCHEMA
 from tests.test_joint_quanta_join import campaign, probe
 from tests.test_stage_b_band_binding import band_from_receipt, synthetic_receipt
 
@@ -32,12 +32,20 @@ def _write(root, name, value, *, binary=False):
     return {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest()}
 
 
+ADDED_FORMAT = "PQ_FP4_R896"
 FIXTURE = 'f'*64
+
+
+@pytest.fixture(autouse=True)
+def catalog_contract(monkeypatch):
+    from prismaquant import joint_catalog_extension
+
+    monkeypatch.setattr(joint_catalog_extension, "_read_catalog_wire_contract", _contract)
 
 
 def _recipe(family, rate):
     """Return the body and plane recorded in a wire receipt."""
-    if family == 'TESSERA_E2M1_K2':
+    if family == 'PQ_FP4':
         return ('tcq', 'lut16') if rate >= 896 else ('window', 'lut16')
     return ('window', 'channel')
 
@@ -57,12 +65,12 @@ def _arm_result(old, new):
     rates = (832, 960, 1088)
     for rate in rates:
         for j in range(4):
-            cell(f'layers.0.mlp.experts.{j}.down_proj', 'TESSERA_E4M3_K1', rate)
+            cell(f'layers.0.mlp.experts.{j}.down_proj', 'PQ_FP8', rate)
     for rate in rates:
-        for family in ('TESSERA_BF16_K1', 'TESSERA_E4M3_K1'):
+        for family in ('PQ_BF16', 'PQ_FP8'):
             for j in range(2):
                 cell(f'layers.{j}.mlp.gate_proj', family, rate)
-    cell('layers.0.mlp.up_proj', 'TESSERA_E2M1_K2', 896)
+    cell('layers.0.mlp.up_proj', 'PQ_FP4', 896)
     return dict(kind='dense', comparison=dict(
         kind='comparison', ok=True, old_pins=old, new_pins=new, identity_matches_with_pins_substituted=True,
         dropped_settings=[], cells=cells), fused_engagement=dict(summary=dict(ENGAGED)))
@@ -95,15 +103,6 @@ def _encoder_proof(tmp_path):
     return _write(tmp_path, 'source-proof.json', proof)
 
 
-def _scope_bindings(tmp_path, qnames):
-    """A census, campaign plan, calibration, capture and checkpoint the
-    original plan binds, the way a real joint plan binds them, so the one
-    scope builder (``joint_campaign_scope``) can derive the campaign's scope
-    from the plan alone."""
-    from tests.test_joint_campaign_scope import _bind
-    return _bind(tmp_path / 'scope', list(qnames), {'g0': list(qnames)})
-
-
 def _receipt(inputs, campaign, probe, *, scope, identity=None):
     """The original run's completed receipt over the pair ``inputs``."""
     qnames = campaign['roster']
@@ -121,14 +120,10 @@ def _receipt(inputs, campaign, probe, *, scope, identity=None):
                   **(identity or {})})
 
 
-def _pair(tmp_path, campaign, probe, *, scoped=False, identity=None, added=None, proof=True):
+def _pair(tmp_path, campaign, probe, *, identity=None, added=None, proof=True):
     """``(inputs, receipt, capture)`` of a synthetic catalog pair.
 
-    With ``scoped``, the original plan binds real scope artifacts
-    (:func:`_scope_bindings`) and the receipt seals ``campaign_scope: None``,
-    the way R13 sealed it (PQ #1126): the run declared no scope, and only the
-    plan it ran can say which campaign it answers for. ``identity`` overrides
-    run-identity fields of the receipt. ``added`` maps each added format to
+    The identity overrides run-identity fields of the receipt. ``added`` maps each added format to
     the qnames it covers (default: the R13 format on every unit); the
     extended plan binds a catalog declaring exactly those cells. Without
     ``proof`` the added cells name no reseal proof.
@@ -136,18 +131,18 @@ def _pair(tmp_path, campaign, probe, *, scoped=False, identity=None, added=None,
     tmp_path.mkdir(parents=True, exist_ok=True)
     qnames = campaign['roster']
     added = {ADDED_FORMAT: list(qnames)} if added is None else added
-    oldfmt = 'TESSERA_E4M3_K1_R1024'
+    oldfmt = 'PQ_FP8_R1024'
     source = {'content_sha256': '1'*64, 'shape': [4, 4], 'dtype': 'torch.bfloat16', 'logical_bytes': 32}
     proof = _encoder_proof(tmp_path) if proof else None
     old_weights, old_cells, new_weights, new_cells = {}, {}, {}, {}
     declared, rosters = [], {}
     for name in qnames:
-        identity = {'unit': name, 'source': {'sha256': '2'*64, 'shape': [4, 4]},
+        encoding_identity = {'unit': name, 'source': {'sha256': '2'*64, 'shape': [4, 4]},
             'projection': {'kind': 'synthetic'}, 'calibration': {'hessian_sha256': '3'*64},
             'encoder_fixture_id': 'f'*64, 'encoder_source_sha256': '4'*64,
-            'recipe': {**added_format_recipe(ADDED_FORMAT), 'grid': 'E4M3', 'q256': 1024, 'span': 1}}
+            'recipe': added_format_recipe(oldfmt, contract=_contract())}
         oldcell = {'source_weight': source, 'rendered_weight': {**source, 'content_sha256': '5'*64},
-            'activation': {'input_global_scale': None}, 'encoding_identity_sha256': canonical_json_sha256(identity, where="synthetic identity"),
+            'activation': {'input_global_scale': None}, 'encoding_identity_sha256': canonical_json_sha256(encoding_identity, where="synthetic identity"),
             'wire_sha256': '6'*64, 'render_file_sha256': '7'*64,
             'render_origin': 'encoded', 'render_comparison': 'independent_render_vs_wire'}
         old_weights[name, oldfmt] = '/fixture/' + name + '.old.pt'
@@ -156,11 +151,11 @@ def _pair(tmp_path, campaign, probe, *, scoped=False, identity=None, added=None,
         for fmt, names in sorted(added.items()):
             if name not in names:
                 continue
-            candidate = {**copy.deepcopy(identity), 'recipe': added_format_recipe(fmt), 'encoder_source_sha256': '8'*64}
+            candidate = {**copy.deepcopy(encoding_identity), 'recipe': added_format_recipe(fmt, contract=_contract()), 'encoder_source_sha256': '8'*64}
             newcell = {**copy.deepcopy(oldcell), 'activation': {'input_global_scale': 0.5},
                 'encoding_identity_sha256': canonical_json_sha256(candidate, where="synthetic candidate"),
                 'catalog_source_adoption': {'schema': ADOPTION_SCHEMA,
-                    'reference_pair': [name, oldfmt], 'reference_encoding_identity': identity,
+                    'reference_pair': [name, oldfmt], 'reference_encoding_identity': encoding_identity,
                     'candidate_encoding_identity': candidate, 'encoder_source_proof': proof}}
             new_weights[name, fmt] = '/fixture/' + name + '.' + fmt + '.pt'
             new_cells[name, fmt] = newcell
@@ -174,21 +169,12 @@ def _pair(tmp_path, campaign, probe, *, scoped=False, identity=None, added=None,
         'projection_backend': {'backend': 'synthetic'},
         'calibration_input': {'artifact_sha256': '9'*64, 'calibration_sha256': probe['calibration_sha256'],
                               'shape': probe['calibration_shape']}}
-    oldplan = {'schema': 'prismaquant.tessera_joint_aura.plan.v1', 'model': '/mnt/shared/models/TEST',
+    oldplan = {'schema': 'prismaquant.joint_aura.plan.v1', 'model': '/mnt/shared/models/TEST',
         'calibration_input': {'path': '/fixture/calib.pt', 'sha256': '9'*64},
         'inputs': {'fixture': 'old'}, 'output_root': str(tmp_path / 'old-output'),
         'retained_window_budget_derivation': {'windows_by_layer': {str(i): 1 for i in range(3)}},
         'execution': {'n_probes': probe['n_probes'], 'seed_base': probe['seed_base'],
                       'source_derivative': {'fixture': 'bf16-exact'}, 'temperature': 1.0}}
-    if scoped:
-        bindings = _scope_bindings(tmp_path, qnames)
-        oldplan['calibration_input'] = bindings['calibration_input']
-        oldplan['canonical_capture'] = bindings['canonical_capture']
-        oldplan['inputs'] = {'census': bindings['census'], 'campaign_plan': bindings['campaign_plan'],
-                             'merged_checkpoint': bindings['merged_checkpoint'],
-                             'required_source_units': len(qnames), 'required_campaign_groups': 1}
-        oldplan['execution'].update(calib_seqlen=512, n_calib_samples=512)
-        common['calibration_input']['artifact_sha256'] = bindings['calibration_input']['sha256']
     catalog = {'schema': CATALOG_SCHEMA_V2, 'formats': sorted({cell['format'] for cell in declared}),
                'sources': [{'cost': {'path': '/fixture/cost.pkl', 'sha256': 'c'*64}, 'reseal_proof': proof}],
                'cell_sources': [0] * len(declared), 'cells': declared}
@@ -208,7 +194,7 @@ def _pair(tmp_path, campaign, probe, *, scoped=False, identity=None, added=None,
             'formats_by_qname': {name: (rosters[name] if label == 'extended' else [oldfmt, 'BF16'])
                                  for name in qnames}, 'measured_cells': len(cells)}
         inputs[label+'_prepared'] = _write(tmp_path, label+'-prepared.json', prepared)
-    receipt = _receipt(inputs, campaign, probe, scope=None if scoped else campaign['scope'],
+    receipt = _receipt(inputs, campaign, probe, scope=campaign['scope'],
                        identity=identity)
     capture = _write(tmp_path, 'capture.json', receipt)
     return inputs, receipt, capture
@@ -222,7 +208,7 @@ def test_v4_binds_fresh_units_to_the_body_capture(tmp_path, campaign, probe, mon
     from prismaquant.joint_layer_quanta import bind_adjoint_slice, qname_layer
     from prismaquant.joint_quanta_join import stage_a_expected_slices
     from prismaquant.model_profiles.glm5_next import Glm5NextProfile
-    from prismaquant.tessera_campaign import GLM_ATTENTION_ALLOW_PINNED, campaign_roster
+    from prismaquant.calibration_census import GLM_ATTENTION_ALLOW_PINNED, capture_roster
 
     monkeypatch.setenv('PRISMAQUANT_DEV_MODE', '0')
     body = [f'model.language_model.layers.{i}.mlp.down_proj' for i in range(3)]
@@ -232,7 +218,7 @@ def test_v4_binds_fresh_units_to_the_body_capture(tmp_path, campaign, probe, mon
     lifted = [name.replace('mlp.down_proj', 'self_attn.' + leaf)
               for name, leaves in zip(body, (kda, kda, mla)) for leaf in leaves]
     indexer = body[-1].replace('mlp.down_proj', 'self_attn.indexer.wk')
-    attention = campaign_roster(body + lifted + [indexer], Glm5NextProfile(),
+    attention = capture_roster(body + lifted + [indexer], Glm5NextProfile(),
                                 allow_pinned=GLM_ATTENTION_ALLOW_PINNED, pinned_roster_only=True)
     assert set(attention.dense) == set(lifted)
     assert indexer in attention.pinned
@@ -347,35 +333,10 @@ def test_v4_binds_fresh_units_to_the_body_capture(tmp_path, campaign, probe, mon
     assert {path: path.read_bytes() for path in body_paths} == before
 
 
-def _campaign_identity(tmp_path, inputs):
-    """The frozen campaign identity an operator seals once, bound by path and digest."""
-    from prismaquant.tessera_campaign_scope import (campaign_identity, joint_campaign_scope)
-    plan = json.loads(Path(inputs['original_plan']['path']).read_bytes())
-    return _write(tmp_path, 'campaign-identity.json', campaign_identity(joint_campaign_scope(plan)))
-
-
-def _expected_scope(inputs, identity):
-    """Build the campaign scope from the original plan and identity."""
-    from prismaquant.tessera_campaign_scope import (joint_campaign_scope)
-    plan = json.loads(Path(inputs['original_plan']['path']).read_bytes())
-    return {**joint_campaign_scope(plan), 'campaign_identity_sha256': identity['sha256']}
-
-
 def _adopt_scope(campaign, scope):
     """The parent manifest the Stage B prepare extends annotates ``scope``."""
     campaign['scope'] = scope
     campaign['parent_manifest']['annotations']['campaign_scope'] = scope
-
-
-def _scoped_case(tmp_path, campaign, probe, *, identity=None):
-    """A null-scope original run over a scoped plan, its identity file, and
-    the parent whose annotated scope is the one the plan derives."""
-    inputs, receipt, capture = _pair(tmp_path, campaign, probe, scoped=True, identity=identity)
-    assert receipt['run_identity']['campaign_scope'] is None
-    campaign_identity = _campaign_identity(tmp_path, inputs)
-    scope = _expected_scope(inputs, campaign_identity)
-    _adopt_scope(campaign, scope)
-    return inputs, receipt, capture, campaign_identity, scope
 
 
 def _site_args(inputs, campaign):
@@ -438,80 +399,17 @@ def _rescoped_record(record, scope):
     return other
 
 
-def test_a_null_scope_run_is_admitted_through_the_derived_scope_at_every_site(tmp_path, campaign, probe):
-    """R13 sealed ``campaign_scope: null`` (no forward-recovery capsule, a plan
-    that declares no scope), while the parent it read annotates the campaign's
-    ``complete_campaign`` scope (PQ #1126). The extension derives the scope
-    once from the original plan with the one scope builder, binds the frozen
-    identity file, and the generator, the dispatcher, the quantum and the joiner admit
-    the run under it."""
-    from prismaquant.joint_catalog_extension import SCHEMA_V3, DERIVED_SCOPE_SCHEMA
-    inputs, receipt, capture, identity, scope = _scoped_case(tmp_path, campaign, probe)
-    header = stage_a_run_header(receipt)
-    args = _site_args(inputs, campaign)
-    # Without the identity file, the null scope cannot be derived: refuse.
-    with pytest.raises(ValueError, match='campaign-identity'):
-        create_extension(inputs=inputs, adjoint_capture=capture, output=tmp_path/'no-identity.json')
-    assert not (tmp_path/'no-identity.json').exists()
-    bound = create_extension(inputs=inputs, adjoint_capture=capture, output=tmp_path/'extension.json',
-                             campaign_identity=identity)
-    document = json.loads(Path(bound['path']).read_bytes())
-    assert document['schema'] == SCHEMA_V3
-    block = document['original_campaign_scope']
-    assert block['schema'] == DERIVED_SCOPE_SCHEMA
-    assert block['scope'] == scope
-    assert block['derived_from']['original_plan'] == inputs['original_plan']
-    assert block['derived_from']['campaign_identity'] == identity
-    assert block['derived_from']['require_scope'] == 'complete_campaign'
-    # The sealed identity is null; the effective one is the derived scope.
-    effective = require_extension(bound, run_header=header, plan_sha256=args['plan_sha256'],
-                                  prepared_sha256=args['prepared_sha256'])
-    assert effective['campaign_scope'] == scope
-    assert {k: v for k, v in effective.items() if k != 'campaign_scope'} == \
-        {k: v for k, v in header['run_identity'].items() if k != 'campaign_scope'}
-    assert check_adjoint_run_header(header, **args, catalog_extension=bound) == \
-        stage_a_run_header_sha256(header)
-    records = _all_four_sites(tmp_path, inputs, receipt, capture, campaign, bound)
-    assert len(records) == 3
-    assert all(record['campaign']['campaign_scope'] == scope for record in records)
-    # The first sealed band of the run creates the same bytes as the receipt.
-    band = band_from_receipt(receipt, 3)
-    band_path = tmp_path/'band-003.json'
-    band_file = {'path': str(band_path), 'sha256': write_band_receipt(band_path, band)}
-    from_band = create_extension(inputs=inputs, adjoint_capture=band_file, campaign_identity=identity,
-                                 output=tmp_path/'extension-from-band.json')
-    assert from_band['sha256'] == bound['sha256']
-
-
-def test_v3_extension_returns_an_independent_frozen_campaign_binding(tmp_path, campaign, probe):
-    from prismaquant.joint_catalog_extension import extension_campaign_identity
-    inputs, _, capture, identity, _ = _scoped_case(tmp_path, campaign, probe)
-    bound = create_extension(inputs=inputs, adjoint_capture=capture, output=tmp_path/'extension.json',
-                             campaign_identity=identity)
-    path = Path(bound['path'])
-    raw = path.read_bytes()
-    document = json.loads(raw)
-    before = copy.deepcopy(document)
-    result = extension_campaign_identity(document)
-    assert isinstance(result, dict)
-    assert result == identity
-    result['path'] = '/changed-by-caller'
-    assert document == before
-    assert path.read_bytes() == raw
-
-
-def test_a_derived_scope_that_is_not_the_parents_refuses_at_every_site(tmp_path, campaign, probe):
-    """The parent annotates another campaign (here, another checkpoint digest):
-    the derived scope is still this plan's, and it is not the parent's, so the
-    generator, the dispatcher, the quantum and the joiner refuse."""
+def test_a_sealed_scope_that_is_not_the_parents_refuses_at_every_site(tmp_path, campaign, probe):
+    """The generator, dispatcher, quantum and joiner all check the original scope."""
     from prismaquant.joint_cost_quantum import QuantumIdentityRefused, verify_quantum_identity
     from prismaquant.joint_quanta_join import JoinRefused, _check_stage_a_header
     from tools.dispatch_joint_quanta import DispatchRefused, check_stage_a_proofs
-    inputs, receipt, capture, identity, scope = _scoped_case(tmp_path, campaign, probe)
-    bound = create_extension(inputs=inputs, adjoint_capture=capture, output=tmp_path/'extension.json',
-                             campaign_identity=identity)
+    inputs, receipt, capture = _pair(tmp_path, campaign, probe)
+    bound = create_extension(inputs=inputs, adjoint_capture=capture, output=tmp_path/'extension.json')
     records = _all_four_sites(tmp_path, inputs, receipt, capture, campaign, bound)
-    other = {**scope, 'campaign_checkpoint_sha256': '0' * 64}
+    assert len(records) == 3
+    assert all(record['campaign']['campaign_scope'] == campaign['scope'] for record in records)
+    other = {**campaign['scope'], 'campaign': 'another-campaign'}
     header = stage_a_run_header(receipt)
     with pytest.raises(ValueError, match='another scope'):
         check_adjoint_run_header(header, **{**_site_args(inputs, campaign), 'scope': other},
@@ -544,144 +442,86 @@ def test_a_derived_scope_that_is_not_the_parents_refuses_at_every_site(tmp_path,
                               {record['quantum_id']: record for record in rescoped})
 
 
-def test_a_null_scope_proof_without_a_derived_scope_refuses(tmp_path, campaign, probe):
-    """No extension, or an extension that derives nothing (a v2 document
-    bound to the null-scope header), leaves the sealed null, which never
-    equals the parent's scope. ``null == null`` never admits either."""
-    from prismaquant.joint_catalog_extension import SCHEMA
+def test_a_missing_stage_a_scope_cannot_be_derived_from_a_plan(tmp_path, campaign, probe):
     from prismaquant.joint_layer_quanta import check_adjoint_run_identity
-    inputs, receipt, capture, identity, scope = _scoped_case(tmp_path, campaign, probe)
+
+    inputs, receipt, capture = _pair(tmp_path, campaign, probe, identity={"campaign_scope": None})
     header = stage_a_run_header(receipt)
     args = _site_args(inputs, campaign)
-    # Without an extension the header answers for the original plan; asked
-    # under that plan, the sealed null is what refuses, not the plan digest.
-    with pytest.raises(ValueError, match='another scope'):
+    assert header["run_identity"]["campaign_scope"] is None
+    with pytest.raises(ValueError, match="another scope"):
         check_adjoint_run_header(header, **{**args,
-                                            'plan_sha256': inputs['original_plan']['sha256'],
-                                            'prepared_sha256': inputs['original_prepared']['sha256']})
-    with pytest.raises(ValueError):
-        check_adjoint_run_header(header, **args)
-    bound = create_extension(inputs=inputs, adjoint_capture=capture, output=tmp_path/'extension.json',
-                             campaign_identity=identity)
-    document = json.loads(Path(bound['path']).read_bytes())
-    del document['original_campaign_scope']
-    document['schema'] = SCHEMA
-    v2 = _write(tmp_path, 'v2-on-null.json', document)
-    with pytest.raises(ValueError, match='no campaign scope'):
-        require_extension(v2, run_header=header, plan_sha256=args['plan_sha256'],
-                          prepared_sha256=args['prepared_sha256'])
-    with pytest.raises(ValueError, match='no campaign scope|another scope'):
-        check_adjoint_run_header(header, **args, catalog_extension=v2)
-    # A consumer handed no scope at all is refused before any comparison.
+            "plan_sha256": inputs["original_plan"]["sha256"],
+            "prepared_sha256": inputs["original_prepared"]["sha256"]})
     for unset in (None, {}):
-        with pytest.raises(ValueError, match='scope'):
-            check_adjoint_run_identity(header, plan_sha256=args['plan_sha256'],
-                                       prepared_sha256=args['prepared_sha256'], scope=unset,
-                                       catalog_extension=bound)
-        with pytest.raises(ValueError, match='scope'):
-            check_adjoint_run_identity(
-                {**header, 'run_identity': {**header['run_identity'],
-                                            'plan_sha256': args['plan_sha256'],
-                                            'prepared_sha256': args['prepared_sha256']}},
-                plan_sha256=args['plan_sha256'], prepared_sha256=args['prepared_sha256'], scope=unset)
+        with pytest.raises(ValueError, match="scope"):
+            check_adjoint_run_identity(header, plan_sha256=args["plan_sha256"],
+                                       prepared_sha256=args["prepared_sha256"], scope=unset)
+    output = tmp_path / "extension.json"
+    with pytest.raises(ValueError, match="the original run sealed no campaign scope"):
+        create_extension(inputs=inputs, adjoint_capture=capture, output=output)
+    assert not output.exists()
 
 
-def test_a_sealed_scope_other_than_the_parents_refuses_even_with_an_extension(tmp_path, campaign, probe):
-    """A run that sealed a scope answers for that scope: the extension derives
-    nothing over it, and a parent annotating another scope refuses."""
-    inputs, receipt, capture = _pair(tmp_path, campaign, probe)
-    bound = create_extension(inputs=inputs, adjoint_capture=capture, output=tmp_path/'extension.json')
-    header = stage_a_run_header(receipt)
-    args = _site_args(inputs, campaign)
-    assert check_adjoint_run_header(header, **args, catalog_extension=bound)
-    other = {**campaign['scope'], 'campaign': 'another-campaign'}
-    with pytest.raises(ValueError, match='another scope'):
-        check_adjoint_run_header(header, **{**args, 'scope': other}, catalog_extension=bound)
-    _adopt_scope(campaign, other)
-    with pytest.raises(ValueError, match='another scope'):
-        _all_four_sites(tmp_path, inputs, receipt, capture, campaign, bound)
-    # A sealed scope with a derived block on top refuses: the sealed scope rules.
-    inputs2, receipt2, capture2, identity, scope = _scoped_case(tmp_path/'scoped', campaign, probe)
-    derived = create_extension(inputs=inputs2, adjoint_capture=capture2, campaign_identity=identity,
-                               output=tmp_path/'derived.json')
-    document = json.loads(Path(derived['path']).read_bytes())
-    sealed = copy.deepcopy(receipt2)
-    sealed['run_identity']['campaign_scope'] = scope
-    document['adjoint_run_header'] = stage_a_run_header(sealed)
-    document['adjoint_run_header_sha256'] = canonical_json_sha256(
-        document['adjoint_run_header'], where='sealed header')
-    forged = _write(tmp_path, 'derived-over-sealed.json', document)
-    with pytest.raises(ValueError, match='sealed'):
-        require_extension(forged, run_header=stage_a_run_header(sealed),
-                          plan_sha256=inputs2['extended_plan']['sha256'],
-                          prepared_sha256=inputs2['extended_prepared']['sha256'])
-
-
-@pytest.mark.parametrize('change', ['bytes', 'identity_field', 'checkpoint', 'kind', 'windows',
-                                    'identity_binding', 'plan_binding', 'artifact_binding',
-                                    'identity_stamp', 'rule'])
-def test_a_tampered_derived_scope_refuses(tmp_path, campaign, probe, change):
-    """Every field of the embedded scope is rechecked cheaply by consumers:
-    the identity file's fields, the plan's stated digests and counts, and the
-    bindings the derivation names. Changed bytes under the bound digest
-    refuse before any field is read."""
-    from prismaquant.tessera_campaign_scope import (campaign_identity)
-    inputs, receipt, capture, identity, scope = _scoped_case(tmp_path, campaign, probe)
-    bound = create_extension(inputs=inputs, adjoint_capture=capture, output=tmp_path/'extension.json',
-                             campaign_identity=identity)
-    header = stage_a_run_header(receipt)
-    args = _site_args(inputs, campaign)
-    document = json.loads(Path(bound['path']).read_bytes())
-    block = document['original_campaign_scope']
-    if change == 'bytes':
-        Path(bound['path']).write_bytes(Path(bound['path']).read_bytes() + b'\n')
-        tampered = bound
-    else:
-        if change == 'identity_field': block['scope']['source_unit_count'] += 1
-        elif change == 'checkpoint': block['scope']['campaign_checkpoint_sha256'] = '0' * 64
-        elif change == 'kind': block['scope']['kind'] = 'diagnostic'
-        elif change == 'windows': block['scope']['window_count'] = 16
-        elif change == 'identity_stamp': block['scope']['campaign_identity_sha256'] = '0' * 64
-        elif change == 'rule': block['rule'] = 'operator_declared'
-        elif change == 'plan_binding':
-            block['derived_from']['original_plan'] = {**inputs['original_plan'], 'sha256': '0' * 64}
-        elif change == 'artifact_binding':
-            block['derived_from']['bound_artifacts']['census']['sha256'] = '0' * 64
-        elif change == 'identity_binding':
-            # Another identity file whose fields agree with the tampered scope:
-            # the plan's stated digests and the parent's scope still refuse.
-            forged = campaign_identity({**block['scope'], 'campaign_checkpoint_sha256': '0' * 64})
-            block['derived_from']['campaign_identity'] = _write(tmp_path, 'forged-identity.json', forged)
-            block['scope']['campaign_checkpoint_sha256'] = '0' * 64
-        tampered = _write(tmp_path, 'tampered.json', document)
-    with pytest.raises(ValueError):
-        require_extension(tampered, run_header=header, plan_sha256=args['plan_sha256'],
-                          prepared_sha256=args['prepared_sha256'])
-    with pytest.raises(ValueError):
-        check_adjoint_run_header(header, **args, catalog_extension=tampered)
+@pytest.mark.parametrize("has_scope", [True, False])
+def test_an_external_identity_cannot_supply_or_replace_a_stage_a_scope(tmp_path, campaign, probe, has_scope):
+    inputs, _, capture = _pair(tmp_path, campaign, probe,
+                               identity={} if has_scope else {"campaign_scope": None})
+    identity = _write(tmp_path, "campaign-identity.json", campaign["scope"])
+    output = tmp_path / "extension.json"
+    with pytest.raises(ValueError, match="the Stage A header must seal its own campaign scope"):
+        create_extension(inputs=inputs, adjoint_capture=capture, output=output, campaign_identity=identity)
+    assert not output.exists()
 
 
 def test_a_sealed_scope_header_keeps_the_v2_document_and_its_identity(tmp_path, campaign, probe):
-    """A run that sealed its scope creates the v2 bytes it always did, with
-    or without an identity binding in hand, and consumers get the sealed
-    identity unchanged. Existing v2 documents keep verifying."""
-    from prismaquant.joint_catalog_extension import SCHEMA
-    inputs, receipt, capture = _pair(tmp_path, campaign, probe, scoped=True)
-    receipt['run_identity']['campaign_scope'] = campaign['scope']
-    capture = _write(tmp_path, 'sealed-capture.json', receipt)
-    identity = _campaign_identity(tmp_path, inputs)
-    plain = create_extension(inputs=inputs, adjoint_capture=capture, output=tmp_path/'plain.json')
-    with_identity = create_extension(inputs=inputs, adjoint_capture=capture, campaign_identity=identity,
-                                     output=tmp_path/'with-identity.json')
-    assert plain['sha256'] == with_identity['sha256']
-    document = json.loads(Path(plain['path']).read_bytes())
-    assert document['schema'] == SCHEMA
-    assert 'original_campaign_scope' not in document
+    from prismaquant.joint_catalog_extension import SCHEMA, extension_campaign_identity
+
+    inputs, receipt, capture = _pair(tmp_path, campaign, probe)
+    plain = create_extension(inputs=inputs, adjoint_capture=capture, output=tmp_path / "plain.json")
+    document = json.loads(Path(plain["path"]).read_bytes())
+    assert document["schema"] == SCHEMA == "prismaquant.joint_catalog_extension.v2"
+    assert "original_campaign_scope" not in document
+    assert extension_campaign_identity(document) is None
     header = stage_a_run_header(receipt)
     args = _site_args(inputs, campaign)
-    assert require_extension(plain, run_header=header, plan_sha256=args['plan_sha256'],
-                             prepared_sha256=args['prepared_sha256']) == header['run_identity']
-    assert check_adjoint_run_header(header, **args, catalog_extension=plain)
+    assert require_extension(plain, run_header=header, plan_sha256=args["plan_sha256"],
+                             prepared_sha256=args["prepared_sha256"]) == header["run_identity"]
+    assert check_adjoint_run_header(header, **args, catalog_extension=plain) == stage_a_run_header_sha256(header)
+
+
+@pytest.mark.parametrize("change, refusal", [
+    ("retired_v3", "extension schema differs"),
+    ("derived_scope", "a derived campaign scope cannot replace the Stage A scope"),
+    ("changed_scope", "original Stage A run header digest"),
+    ("rehashed_scope", "original Stage A run header"),
+    ("missing_scope", "the original run sealed no campaign scope"),
+])
+def test_a_replaced_scope_refuses_even_with_a_new_file_digest(tmp_path, campaign, probe, change, refusal):
+    from prismaquant.joint_catalog_extension import extension_campaign_identity
+
+    inputs, receipt, capture = _pair(tmp_path, campaign, probe)
+    bound = create_extension(inputs=inputs, adjoint_capture=capture, output=tmp_path / "extension.json")
+    document = json.loads(Path(bound["path"]).read_bytes())
+    header = stage_a_run_header(receipt)
+    changed = document["adjoint_run_header"]
+    if change == "retired_v3":
+        document["schema"] = "prismaquant.joint_catalog_extension.v3"
+    elif change == "derived_scope":
+        document["original_campaign_scope"] = {"scope": campaign["scope"]}
+        with pytest.raises(ValueError, match="derived campaign scope is retired"):
+            extension_campaign_identity(document)
+    else:
+        missing = change == "missing_scope"
+        changed["run_identity"]["campaign_scope"] = None if missing else {"campaign": "foreign"}
+        if change != "changed_scope":
+            document["adjoint_run_header_sha256"] = canonical_json_sha256(changed, where="changed header")
+        if missing:
+            header = changed
+    forged = _write(tmp_path, "forged.json", document)
+    with pytest.raises(ValueError, match=refusal):
+        require_extension(forged, run_header=header, plan_sha256=inputs["extended_plan"]["sha256"],
+                          prepared_sha256=inputs["extended_prepared"]["sha256"])
 
 
 def test_v1_extension_reads_its_bound_capture_and_keeps_the_sealed_identity(tmp_path, campaign, probe):
@@ -814,7 +654,7 @@ def test_extension_refuses_scientific_or_original_candidate_drift(tmp_path, camp
     prepared = json.loads(Path(inputs['extended_prepared']['path']).read_bytes())
     cache = pickle.loads(Path(prepared['production_cache']['path']).read_bytes())
     pair = next(p for p in cache.weights if p[1] == ADDED_FORMAT)
-    oldpair = (pair[0], 'TESSERA_E4M3_K1_R1024')
+    oldpair = (pair[0], 'PQ_FP8_R1024')
     if change == 'source': prepared['source_model_identity']['content_sha256'] = '0'*64
     elif change == 'calibration': prepared['calibration_input']['calibration_sha256'] = '0'*64
     elif change == 'qnames': del prepared['formats_by_qname'][pair[0]]
@@ -914,9 +754,9 @@ def _overlay_case(tmp_path, campaign, probe, *, row_hessian=_SYNTHETIC_HESSIAN,
         anchor = {'dloss': 1.0, 'family': family, 'body_rate_q256': int(rate),
                   'input_global_scale': 0.5, 'wire_bytes': 4,
                   'activation_contract': 'fp4_e2m1', 'activation_quantized': True}
-        scalar_costs.setdefault(name, {})[fmt] = {'output_mse_measured': True, 'cost_source': 'tessera_campaign_measured',
-            'tessera_provenance': 'measured', 'currency': 'output_mse_under_route_activation_contract',
-            'output_mse': 1.0, 'tessera_family': anchor['family'], 'tessera_body_rate_q256': int(rate),
+        scalar_costs.setdefault(name, {})[fmt] = {'output_mse_measured': True, 'cost_source': 'campaign_measured',
+            'cost_provenance': 'measured', 'currency': 'output_mse_under_route_activation_contract',
+            'output_mse': 1.0, 'rate_family': anchor['family'], 'body_rate_q256': int(rate),
             'input_global_scale': 0.5, 'wire_bytes': 4, 'activation_contract': anchor['activation_contract'],
             'activation_quantized': True, 'hessian_identity': copy.deepcopy(row_hessian)}
         paths = {}
@@ -994,7 +834,7 @@ def test_overlay_subset_keeps_independent_expert_receipts_for_only_selected_unit
     original = copy.deepcopy(data.cells)
     data.payload['costs'] = {name: {}}
     old = {fmt: copy.deepcopy(cell['record']) for (_, fmt), cell in original.items()}
-    data.payload['tessera_expert_wires'] = {name: old}
+    data.payload['expert_wires'] = {name: old}
     before = {path: path.read_bytes() for path in tmp_path.rglob('*') if path.is_file()}
     row = next(row for row in case.rows if row['qname'] == name)
     expected = {name: {**copy.deepcopy(old), ADDED_FORMAT: copy.deepcopy(row['record'])}}
@@ -1005,10 +845,10 @@ def test_overlay_subset_keeps_independent_expert_receipts_for_only_selected_unit
     assert set(result.cells) == set(original) | {(name, ADDED_FORMAT)}
     assert {pair: result.cells[pair] for pair in original} == original
     assert result.payload['costs'] == {name: case.scalar_costs[name]}
-    assert result.payload['tessera_expert_wires'] == expected
+    assert result.payload['expert_wires'] == expected
     assert set(result.formats_by_qname) == {name}
     result.cells[name, ADDED_FORMAT]['record']['identity']['unit'] = 'changed'
-    assert result.payload['tessera_expert_wires'] == expected
+    assert result.payload['expert_wires'] == expected
     assert {path: path.read_bytes() for path in tmp_path.rglob('*') if path.is_file()} == before
 
 
@@ -1060,106 +900,8 @@ def test_overlay_fence_rehashes_a_wire_whose_stat_drifted(tmp_path, campaign, pr
 # had exactly this shape and the loader refused it on the references files'
 # capture seals, which differ whenever the unit rosters do.
 _EXTRA_DENSE = 'model.layers.0.mlp.shared_expert.down_proj'
-_REFERENCE_POLICY = dict(schema='tessera.hessian_reference_load.v1', max_metadata_bytes=1024**2,
+_REFERENCE_POLICY = dict(schema='prismaquant.hessian_reference_load.v1', max_metadata_bytes=1024**2,
                          max_file_bytes=1024**2, max_hessian_bytes=1024**2)
-
-
-def _canonical_capture(root, names, *, max_abs=4.0, act_value=1.0, census=None):
-    """Publish one complete canonical capture; ``census`` reuses an existing census file."""
-    import torch
-    from prismaquant import tessera_calibration_cache as cc
-    from tests.test_tessera_calibration_cache import canonical_fields, identity
-    from tests.test_tessera_priced_export_inputs import TRIPLE
-    root.mkdir(parents=True)
-    if census is None:
-        model = root/'source'
-        model.mkdir()
-        (model/'config.json').write_text('{}')
-        (model/'model.safetensors').write_bytes(b'fixture')
-        document = dict(model=str(model), counts=dict.fromkeys(names, 5), max_abs=dict.fromkeys(names, max_abs),
-                        unit_shapes={name: [3, 2] for name in names}, layer_stride=1,
-                        anchor_groups={'u:'+name: [name] for name in names}, **canonical_fields())
-        census = root/'census.json'
-        census.write_text(json.dumps(document))
-    document = json.loads(census.read_text())
-    calibration = dict(TRIPLE, model=document['model'], seqlen=8, source='fixture')
-    H = {name: torch.eye(2)*(3+i) for i, name in enumerate(names)}
-    record = cc.publish_capture(root/'capture', census_path=census,
-        identity=identity(census, calibration=calibration, max_act_rows=2),
-        acts={name: torch.full((2, 2), act_value) for name in names}, hessians=H,
-        counts=document['counts'], maxima=document['max_abs'])
-    return dict(record=record, census=census, calibration=calibration, H=H, counts=document['counts'])
-
-
-def _workspace_hessian(root, canonical, units, *, census_copy=False, override=None):
-    """One workspace's reference file over ``units`` and the H provenance its cost run stamps."""
-    import shutil
-    from prismaquant import tessera_calibration_cache as cc
-    from prismaquant import tessera_campaign as tc
-    root.mkdir(parents=True)
-    census = canonical['census']
-    if census_copy:
-        # Same census bytes under another workspace's path, as each GLM
-        # extension workspace keeps its own census.json.
-        census = root/'census.json'
-        shutil.copyfile(canonical['census'], census)
-    hessians = {name: canonical['H'][name] for name in units}
-    hessians.update(override or {})
-    path, _, digest = tc.write_export_inputs(root, hessians=hessians, hessian_rows=canonical['counts'],
-        hessian_identity=canonical['calibration'], static_scales={}, static_scale_policy='fixture',
-        hessian_reference=dict(canonical_capture=canonical['record'], census_path=census,
-                               load_policy=_REFERENCE_POLICY))
-    binding = cc.hessian_reference_binding(canonical['record']['sha256'], cc.sha256(census))
-    triple = {key: canonical['calibration'][key] for key in ('text_sha256', 'fit_ids_sha256', 'fit_tokens')}
-    row = dict(triple, supplied=True, capture_sha256=digest, reference_binding=binding)
-    return row, dict(row, capture_path=str(path))
-
-
-@pytest.mark.parametrize('change', [None, 'unit_digest', 'canonical', 'census', 'absent_from_panel',
-                                    'stale_row_seal', 'unbound_panel'])
-def test_overlay_intake_compares_hessian_content_not_reference_files(tmp_path, campaign, probe, change):
-    """The H an overlay row was priced under is its content, not a references file's seal."""
-    from prismaquant.joint_catalog_extension import attach_candidate_overlay
-    # ``_pair`` adds the overlay format to every roster unit, so the overlay
-    # prices all of them; the panel additionally commits one dense unit.
-    qnames = priced = sorted(campaign['roster'])
-    shared = _canonical_capture(tmp_path/'canonical', [*qnames, _EXTRA_DENSE])
-    overlay_units = priced
-    panel_units = [*qnames, _EXTRA_DENSE]
-    if change == 'absent_from_panel':
-        panel_units = [name for name in panel_units if name != priced[0]]
-    override = {priced[0]: shared['H'][priced[0]]*7} if change == 'unit_digest' else None
-    row, overlay_prov = _workspace_hessian(tmp_path/'overlay', shared, overlay_units, census_copy=True,
-                                           override=override)
-    panel_capture = shared
-    if change == 'canonical':
-        # Same census and same H, sealed as a different canonical capture.
-        panel_capture = _canonical_capture(tmp_path/'canonical-2', [*qnames, _EXTRA_DENSE],
-                                           act_value=2.0, census=shared['census'])
-    elif change == 'census':
-        panel_capture = _canonical_capture(tmp_path/'canonical-3', [*qnames, _EXTRA_DENSE], max_abs=9.0)
-    _, panel_prov = _workspace_hessian(tmp_path/'panel', panel_capture, panel_units)
-    if change == 'stale_row_seal':
-        row = dict(row, capture_sha256='0'*64)
-    elif change == 'unbound_panel':
-        panel_prov = {key: value for key, value in panel_prov.items() if key != 'reference_binding'}
-    # The shape the loader met: one draw, different reference files and seals.
-    assert overlay_prov['capture_path'] != panel_prov['capture_path']
-    assert row['capture_sha256'] != panel_prov['capture_sha256']
-    case = _overlay_case(tmp_path/'case', campaign, probe, row_hessian=row,
-                         panel_hessian=panel_prov, overlay_hessian=overlay_prov)
-    data, bound = case.bind()
-    if change is None:
-        result = attach_candidate_overlay(data, bound, verify_payloads=True)
-        assert len(result.cells) == 12
-        assert all(ADDED_FORMAT in formats for formats in result.formats_by_qname.values())
-        assert result.payload['costs'] == case.scalar_costs
-        return
-    expected = {'unit_digest': 'unit Hessian', 'canonical': 'canonical capture and census',
-                'census': 'canonical capture and census', 'absent_from_panel': 'no Hessian in the panel',
-                'stale_row_seal': 'capture seal', 'unbound_panel': 'capture_sha256 differs'}[change]
-    with pytest.raises(ValueError, match=expected):
-        attach_candidate_overlay(data, bound, verify_payloads=True)
 
 
 # The sealed GLM Stage A prepared completion ends every roster in BF16, and
@@ -1167,8 +909,7 @@ def test_overlay_intake_compares_hessian_content_not_reference_files(tmp_path, c
 # Stage B re-checks the prepared roster against the loaded one in order
 # (joint_cost_quantum.run_layer_quantum), so the loader, the assembler and
 # the pair check must all produce exactly this order (RobTand/prismaquant#990).
-_SEALED_ROSTERS = json.loads((Path(__file__).parent / 'fixtures'
-                              / 'glm_sealed_prepared_rosters.json').read_text())
+_SEALED_ROSTERS = json.loads((Path(__file__).parent / "fixtures/glm_sealed_prepared_rosters.json").read_text())
 
 
 def test_sealed_roster_fixture_is_bf16_terminal_and_extends_before_it():
@@ -1244,40 +985,38 @@ _K1_WIRE = {'body': 'window', 'span': 1, 'plane': 'channel', 'window_bits': 14, 
 
 def _contract(**e2m1_changes):
     """A two-family ``runtime_contract.json`` ``formats`` table, shaped as the pinned one."""
-    e2m1 = {'kind': 'tessera_wire', 'family': 'TESSERA_E2M1_K2', 'grid': 'E2M1x2',
-            'name_pattern': 'TESSERA_E2M1_K2_R{k}', 'reader_rate_range_q256': [128, 896],
+    e2m1 = {'kind': 'pqx_wire', 'family': 'PQ_FP4', 'grid': 'E2M1x2',
+            'name_pattern': 'PQ_FP4_R{k}', 'reader_rate_range_q256': [128, 896],
             'reader_rate_step_q256': 128,
             'attested_wire': [{'q256': q, **_WIRE} for q in (128, 512, 896)]}
     e2m1.update(e2m1_changes)
-    e4m3 = {'kind': 'tessera_wire', 'family': 'TESSERA_E4M3_K1', 'grid': 'E4M3',
-            'name_pattern': 'TESSERA_E4M3_K1_R{k}', 'reader_rate_range_q256': [256, 2048],
+    e4m3 = {'kind': 'pqx_wire', 'family': 'PQ_FP8', 'grid': 'E4M3',
+            'name_pattern': 'PQ_FP8_R{k}', 'reader_rate_range_q256': [256, 2048],
             'reader_rate_step_q256': 1, 'attested_wire': [{'q256': q, **_K1_WIRE} for q in (832, 1088)]}
     return {'formats': [e2m1, e4m3]}
 
 
 def test_an_added_recipe_is_the_attested_template_with_its_q256():
     """The recipe comes from the contract's ``attested_wire`` table, the rung substituted."""
-    assert added_format_recipe('TESSERA_E2M1_K2_R640', contract=_contract()) == {
+    assert added_format_recipe('PQ_FP4_R640', contract=_contract()) == {
         **_WIRE, 'grid': 'E2M1x2', 'q256': 640}
     # A K1 family's rungs are any q256 on its step, attested or not.
-    assert added_format_recipe('TESSERA_E4M3_K1_R1152', contract=_contract()) == {
+    assert added_format_recipe('PQ_FP8_R1152', contract=_contract()) == {
         **_K1_WIRE, 'grid': 'E4M3', 'q256': 1152}
-    # The pinned contract derives the recipe the R13 catalog carried as a literal.
-    assert added_format_recipe(ADDED_FORMAT) == {
-        'body': 'window', 'channel_sigma': None, 'grid': 'E2M1x2', 'plane': 'lut16', 'q256': 896,
-        'seed': 0, 'sigma': None, 'span': 1, 'window_bits': 14}
+    assert added_format_recipe(ADDED_FORMAT, contract=_contract()) == {
+        **_WIRE, 'grid': 'E2M1x2', 'q256': 896}
 
 
 @pytest.mark.parametrize('fmt,changes,match', [
-    ('TESSERA_E2M1_K2_R640', {'attested_wire': [{'q256': 128, **_WIRE}, {'q256': 896, **_WIRE, 'span': 1}]},
+    ('PQ_FP4_R640', {'attested_wire': [{'q256': 128, **_WIRE}, {'q256': 896, **_WIRE, 'span': 1}]},
      'disagree'),
-    ('TESSERA_E2M1_K2_R1024', {}, 'outside the reader range'),
-    ('TESSERA_E4M3_K1_R2049', {}, 'outside the reader range'),
-    ('TESSERA_E4M3_K1_R255', {}, 'outside the reader range'),
-    ('TESSERA_E2M1_K2_R700', {}, 'off the reader step'),
-    ('TESSERA_BF16_K1_R1024', {}, '0 format rows'),
-    ('TESSERA_E2M1_K2', {}, 'FAMILY_R<q256>'),
-    ('TESSERA_E2M1_K2_R640', {'attested_wire': []}, 'no attested_wire'),
+    ('PQ_FP4_R1024', {}, 'outside the reader range'),
+    ('PQ_FP8_R2049', {}, 'outside the reader range'),
+    ('PQ_FP8_R255', {}, 'outside the reader range'),
+    ('PQ_FP4_R700', {}, 'off the reader step'),
+    ('PQ_BF16_R1024', {}, '0 format rows'),
+    ('PQ_FP4', {}, 'FAMILY_R<q256>'),
+    ('PQ_FP4_R640', {'attested_wire': []}, 'no attested_wire'),
 ])
 def test_an_added_recipe_refuses_a_disagreeing_table_or_an_unreadable_rung(fmt, changes, match):
     with pytest.raises(ValueError, match=match):
@@ -1289,10 +1028,10 @@ def test_several_added_formats_go_sorted_before_the_terminal_bf16():
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
     import assemble_t4_overlay as assemble
-    base = ['TESSERA_BF16_K1_R1024', 'TESSERA_E4M3_K1_R1024', 'TESSERA_E4M3_K1_R832', 'BF16']
-    added = ['TESSERA_E4M3_K1_R1152', 'TESSERA_E2M1_K2_R768', 'TESSERA_BF16_K1_R960']
-    expected = ('TESSERA_BF16_K1_R1024', 'TESSERA_E4M3_K1_R1024', 'TESSERA_E4M3_K1_R832',
-                'TESSERA_BF16_K1_R960', 'TESSERA_E2M1_K2_R768', 'TESSERA_E4M3_K1_R1152', 'BF16')
+    base = ['PQ_BF16_R1024', 'PQ_FP8_R1024', 'PQ_FP8_R832', 'BF16']
+    added = ['PQ_FP8_R1152', 'PQ_FP4_R768', 'PQ_BF16_R960']
+    expected = ('PQ_BF16_R1024', 'PQ_FP8_R1024', 'PQ_FP8_R832',
+                'PQ_BF16_R960', 'PQ_FP4_R768', 'PQ_FP8_R1152', 'BF16')
     assert extended_roster(base, added) == expected
     assert extended_roster(base, list(reversed(added))) == expected
     # One format is the R13 case.
@@ -1304,7 +1043,7 @@ def test_several_added_formats_go_sorted_before_the_terminal_bf16():
         assemble.add_overlay_formats(rosters, cells)
         assert rosters == {'u': list(expected)}
     with pytest.raises(ValueError, match='already in the base roster'):
-        extended_roster(base, ['TESSERA_E4M3_K1_R832'])
+        extended_roster(base, ['PQ_FP8_R832'])
     with pytest.raises(ValueError, match='terminal BF16'):
         extended_roster(base[:-1], added)
 
@@ -1312,7 +1051,7 @@ def test_several_added_formats_go_sorted_before_the_terminal_bf16():
 def _multi_format(campaign):
     """Three added formats with different coverage: one on every unit, two on halves."""
     names = sorted(campaign['roster'])
-    return {ADDED_FORMAT: names, 'TESSERA_E2M1_K2_R768': names[::2], 'TESSERA_E4M3_K1_R1152': names[1::2]}
+    return {ADDED_FORMAT: names, 'PQ_FP4_R768': names[::2], 'PQ_FP8_R1152': names[1::2]}
 
 
 def test_a_multi_format_catalog_pair_verifies_and_attaches_in_one_order(tmp_path, campaign, probe):
@@ -1327,7 +1066,7 @@ def test_a_multi_format_catalog_pair_verifies_and_attaches_in_one_order(tmp_path
     extended = json.loads(Path(inputs['extended_prepared']['path']).read_bytes())['formats_by_qname']
     for name, roster in extended.items():
         unit = [fmt for fmt, names in added.items() if name in names]
-        assert roster == list(extended_roster(['TESSERA_E4M3_K1_R1024', 'BF16'], unit))
+        assert roster == list(extended_roster(['PQ_FP8_R1024', 'BF16'], unit))
     case = _overlay_case(tmp_path/'overlay', campaign, probe, added=added, schema=CATALOG_SCHEMA_V2)
     data, bound = case.bind()
     result = attach_candidate_overlay(data, bound, verify_payloads=True)
@@ -1343,7 +1082,7 @@ def test_a_multi_format_pair_refuses_an_undeclared_or_misrecipied_cell(tmp_path,
     plan = json.loads(Path(inputs['extended_plan']['path']).read_bytes())
     catalog = json.loads(Path(plan['inputs']['candidate_overlay']['path']).read_bytes())
     if change == 'undeclared_cell':
-        index = next(i for i, cell in enumerate(catalog['cells']) if cell['format'] == 'TESSERA_E2M1_K2_R768')
+        index = next(i for i, cell in enumerate(catalog['cells']) if cell['format'] == 'PQ_FP4_R768')
         del catalog['cells'][index], catalog['cell_sources'][index]
     elif change == 'unsorted_formats':
         catalog['formats'] = list(reversed(catalog['formats']))
@@ -1360,14 +1099,14 @@ def test_a_multi_format_pair_refuses_an_undeclared_or_misrecipied_cell(tmp_path,
     else:
         prepared = json.loads(Path(inputs['extended_prepared']['path']).read_bytes())
         cache = pickle.loads(Path(prepared['production_cache']['path']).read_bytes())
-        pair = next(p for p in cache.weights if p[1] == 'TESSERA_E4M3_K1_R1152')
+        pair = next(p for p in cache.weights if p[1] == 'PQ_FP8_R1152')
         cell = cache.metadata['verified_cells'][pair]
         identity = cell['catalog_source_adoption']['candidate_encoding_identity']
-        identity['recipe'] = added_format_recipe('TESSERA_E4M3_K1_R1088')
+        identity['recipe'] = added_format_recipe('PQ_FP8_R1088', contract=_contract())
         cell['encoding_identity_sha256'] = canonical_json_sha256(identity, where='synthetic identity')
         prepared['production_cache'] = _write(tmp_path, 'changed.pkl', cache, binary=True)
         inputs['extended_prepared'] = _write(tmp_path, 'changed-prepared.json', prepared)
-        match = 'added candidate recipe for TESSERA_E4M3_K1_R1152'
+        match = 'added candidate recipe for PQ_FP8_R1152'
     with pytest.raises(ValueError, match=match):
         verify_catalog_pair(inputs)
 
@@ -1378,7 +1117,7 @@ def test_a_cell_with_no_reseal_proof_is_admitted_in_dev_mode_only(tmp_path, camp
     admit such a cell with one [DEV-MODE] line per stratum, and certified mode
     refuses it. The source/H and fixture walls hold in both modes."""
     from prismaquant.joint_catalog_extension import attach_candidate_overlay
-    added = {'TESSERA_E4M3_K1_R1152': sorted(campaign['roster'])}
+    added = {'PQ_FP8_R1152': sorted(campaign['roster'])}
     inputs, _, _ = _pair(tmp_path/'pair', campaign, probe, added=added, proof=False)
     case = _overlay_case(tmp_path/'overlay', campaign, probe, added=added, proof=False,
                          schema=CATALOG_SCHEMA_V2)
@@ -1392,10 +1131,10 @@ def test_a_cell_with_no_reseal_proof_is_admitted_in_dev_mode_only(tmp_path, camp
     capsys.readouterr()
     assert verify_catalog_pair(inputs)['added_cells'] == len(campaign['roster'])
     stamps = [line for line in capsys.readouterr().out.splitlines() if '[DEV-MODE]' in line]
-    assert len(stamps) == 1 and 'dense:TESSERA_E4M3_K1' in stamps[0]
+    assert len(stamps) == 1 and 'dense:PQ_FP8' in stamps[0]
     data, bound = case.bind()
     result = attach_candidate_overlay(data, bound, verify_payloads=True)
-    assert all('TESSERA_E4M3_K1_R1152' in roster for roster in result.formats_by_qname.values())
+    assert all('PQ_FP8_R1152' in roster for roster in result.formats_by_qname.values())
     # A source/H wall still refuses in dev mode.
     def drift(rows, _costs):
         rows[0]['record']['identity']['calibration']['hessian_sha256'] = '0'*64
@@ -1417,12 +1156,12 @@ def test_a_proof_that_does_not_cover_the_candidate_stratum_is_a_seal(tmp_path, c
     assert validated_encoder_adoption(adoption, fmt=ADDED_FORMAT)['encoder_source_proof_covered'] is True
     adoption['candidate_encoding_identity']['unit'] = 'model.layers.0.mlp.experts.0.down_proj'
     with pytest.raises(ValueError, match='does not cover the added candidate stratum'):
-        validated_encoder_adoption(adoption, fmt='TESSERA_BF16_K1_R1152')
+        validated_encoder_adoption(adoption, fmt='PQ_BF16_R1152')
     monkeypatch.setenv('PRISMAQUANT_DEV_MODE', '1')
-    result = validated_encoder_adoption(adoption, fmt='TESSERA_BF16_K1_R1152')
+    result = validated_encoder_adoption(adoption, fmt='PQ_BF16_R1152')
     assert result['encoder_source_proof_covered'] is False
     assert result['proof'] is None and result['producer_package'] is None
     # The fixture wall is not a seal.
     adoption['candidate_encoding_identity']['encoder_fixture_id'] = 'e'*64
     with pytest.raises(ValueError, match='adopted encoder fixture'):
-        validated_encoder_adoption(adoption, fmt='TESSERA_BF16_K1_R1152')
+        validated_encoder_adoption(adoption, fmt='PQ_BF16_R1152')

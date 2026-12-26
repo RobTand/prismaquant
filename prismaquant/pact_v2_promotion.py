@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields, replace
@@ -20,21 +21,19 @@ from .layer_config import (
     PACT_V2_RECEIPT_PIN,
     PACT_V2_SERVED_VALIDATION_SCHEMA,
     SERVED_VALIDATION_KEY,
-    canonicalize_assignment,
     canonicalize_format,
     layer_config_metadata,
     require_embedding_owner_for_host_format,
 )
 
 _INPUTS_KEY = "pact_v2_served_validation_inputs"
-_TESSERA_INPUT_KEYS = frozenset({"proposal_json", "receipt_json", "max_resident_delta_bytes"})
-_PQX_INPUT_KEYS = _TESSERA_INPUT_KEYS | frozenset({"schedule_json"})
+_PQX_INPUT_KEYS = frozenset({"proposal_json", "receipt_json", "max_resident_delta_bytes", "schedule_json"})
 _PQX_BIAS_DTYPES = frozenset({"FP16", "BF16", "FP32"})
 _ADMITTED_META_KEYS = frozenset({
     "selection_status", "research_only", "certifies_placement", "certifies_p95", "proposal_provenance",
     SERVED_VALIDATION_KEY, _INPUTS_KEY,
 })
-_EXPORT_METADATA_KEYS = frozenset({"tessera_hessian", "tessera_serving_scope"})
+_EXPORT_METADATA_KEYS = frozenset({"hessian", "serving_scope"})
 _HESSIAN_DIGESTS = frozenset({"text_sha", "text_sha256", "fit_ids_sha256", "capture_sha256"})
 _HESSIAN_COUNTS = frozenset({"token_count", "fit_tokens", "stamped_rows", "legacy_rows", "unstamped_rows"})
 _DIGEST_FIELDS = (
@@ -43,10 +42,10 @@ _DIGEST_FIELDS = (
 )
 _TAIL_FIELDS = frozenset({"kl_p95", "kl_p99", "kl_max"})
 _METRICS = {"bpp": "payload_bpp", "kl": "full_vocab_kl_mean", "kl_stderr": "full_vocab_kl_stderr", "ppl": "ppl"}
-PACT_V2_PAYLOAD_BPP_SCOPE = "tsrfuse1_quantizable_container_bytes"
+PACT_V2_PAYLOAD_BPP_SCOPE = "pact_v2_quantizable_container_bytes"
 #: The PQX lane counts the payload bytes that ``validate_pqx_assignment`` prices (``PQX_BYTE_SCOPE``).
 PQX_PAYLOAD_BPP_SCOPE = "pqx_safetensors_v1_payload_bytes"
-PAYLOAD_BPP_SCOPES = MappingProxyType({"tessera": PACT_V2_PAYLOAD_BPP_SCOPE, "pqx": PQX_PAYLOAD_BPP_SCOPE})
+PAYLOAD_BPP_SCOPES = MappingProxyType({"pqx": PQX_PAYLOAD_BPP_SCOPE})
 #: A PQX served receipt. Its ``pqx`` block binds the lane and population, the runtime pin, the assignment, the fitted
 #: artifact, the evaluation and fit draws, the bind-time route census and the fitted matched-byte uniform control.
 PQX_SERVED_VALIDATION_SCHEMA = "prismaquant.pact_v2_served_validation.pqx.v1"
@@ -165,7 +164,6 @@ class PactV2ServedValidation:
     exported_wire_sha256: str
     runtime_contract_sha256: str
     serve_mode: str
-    tessera_e4m3_decode_once: str
     teacher_logits_sha256: str
     eval_window_count: int
     payload_bpp: float
@@ -200,24 +198,20 @@ class PactV2ServedValidation:
 
     @property
     def payload_scope(self) -> str:
-        """The byte population, from the receipt itself: the PQX schema binds it; v1 receipts are Tessera."""
-        return PQX_PAYLOAD_BPP_SCOPE if self.schema == PQX_SERVED_VALIDATION_SCHEMA else PACT_V2_PAYLOAD_BPP_SCOPE
+        return PQX_PAYLOAD_BPP_SCOPE
 
     @classmethod
     def parse(cls, raw: bytes) -> PactV2ServedValidation:
         document = dict(_check.mapping(_validation_json(raw), where="receipt"))
-        pqx = document.get("schema") == PQX_SERVED_VALIDATION_SCHEMA
-        _check.require(pqx == ("pqx" in document), "a PQX receipt, and only one, carries the pqx block")
-        if pqx:  # Tessera fields are optional on the PQX lane.
-            document.setdefault("tessera_e4m3_decode_once", "unset")
+        _check.require(document.get("schema") == PQX_SERVED_VALIDATION_SCHEMA and "pqx" in document,
+                       "a served PQX receipt requires the PQX schema and pqx block")
         optional = _OPTIONAL_METRICS | _OPTIONAL_DIGEST_FIELDS | {"teacher_reference_mode", "pqx"}
         values = dict(_check.exact_mapping(document, keys=_REQUIRED_RECEIPT_FIELDS | (document.keys() & optional),
                                            where="receipt"))
         _check.require(values.get("teacher_reference_mode", TEACHER_REFERENCE_MODES[0]) in TEACHER_REFERENCE_MODES,
                        "invalid teacher_reference_mode")
         for name, allowed in (
-            ("schema", (PACT_V2_SERVED_VALIDATION_SCHEMA, PQX_SERVED_VALIDATION_SCHEMA)), ("verdict", ("pass",)),
-            ("serve_mode", ("resident", "streamed")), ("tessera_e4m3_decode_once", ("unset", "0", "1")),
+            ("verdict", ("pass",)), ("serve_mode", ("resident", "streamed")),
         ):
             _check.require(values[name] in allowed, f"invalid {name}")
         for name in _DIGEST_FIELDS:
@@ -240,8 +234,7 @@ class PactV2ServedValidation:
                 _check.require(len(values[name]) == len(values["live_resident_bytes"]),
                                f"{name} has a different rank count")
         values.update(frontier_observations(document, resident_by_rank=values["live_resident_bytes"]))
-        if pqx:
-            values["pqx"] = _validate_pqx_block(values["pqx"], values)
+        values["pqx"] = _validate_pqx_block(values["pqx"], values)
         return cls(**values)
 
     def _optional_metrics(self) -> dict:
@@ -538,7 +531,7 @@ def _validate_pqx_block(value, receipt) -> dict:
         out["upper_control"] = upper_control
     return out
 _SUMMARY_FIELDS = _REQUIRED_RECEIPT_FIELDS - {
-    "proposal_config_sha256", "serve_mode", "tessera_e4m3_decode_once", "eval_window_count",
+    "proposal_config_sha256", "serve_mode", "eval_window_count",
     "solver_resident_by_rank", "resident_cap_bytes", "verdict",
 }
 
@@ -559,41 +552,41 @@ def _proposal_stamp(meta: Mapping) -> Mapping:
     return replay
 
 
-def _validate_tessera_hessian(value, selected: set[str]) -> None:
-    block = _check.mapping(value, where="tessera_hessian")
+def _validate_hessian(value, selected: set[str]) -> None:
+    block = _check.mapping(value, where="hessian")
     allowed = _HESSIAN_DIGESTS | _HESSIAN_COUNTS | {
         "supplied", "identity_schema", "kwarg", "reference_binding", "unit_capture_sha256",
     }
-    _check.require(block.keys() <= allowed, "tessera_hessian contains unknown fields")
+    _check.require(block.keys() <= allowed, "hessian contains unknown fields")
     supplied = block.get("supplied")
-    _check.require(type(supplied) is bool, "tessera_hessian.supplied must be a boolean")
+    _check.require(type(supplied) is bool, "hessian.supplied must be a boolean")
     required = {"text_sha256", "fit_ids_sha256", "fit_tokens", "capture_sha256"} if supplied else set()
-    _check.require(all(block.get(key) is not None for key in required), "tessera_hessian requires a bound fit capture")
+    _check.require(all(block.get(key) is not None for key in required), "hessian requires a bound fit capture")
     for key in _HESSIAN_DIGESTS:
         if (value := block.get(key)) is not None:
-            _check.sha256(value, where=f"tessera_hessian.{key}")
+            _check.sha256(value, where=f"hessian.{key}")
     for key in _HESSIAN_COUNTS:
         if (value := block.get(key)) is not None:
-            _receipt_count(value, f"tessera_hessian.{key}", minimum=int(key == "fit_tokens" and supplied))
-    _check.require(block.get("identity_schema") in (None, "modern", "legacy"), "invalid tessera_hessian.identity_schema")
+            _receipt_count(value, f"hessian.{key}", minimum=int(key == "fit_tokens" and supplied))
+    _check.require(block.get("identity_schema") in (None, "modern", "legacy"), "invalid hessian.identity_schema")
     if (kwarg := block.get("kwarg")) is not None:
         _check.require(isinstance(kwarg, (list, tuple)) and all(type(name) is str for name in kwarg),
-                       "tessera_hessian.kwarg must be an array of names")
+                       "hessian.kwarg must be an array of names")
     binding = block.get("reference_binding")
     rebound = block.get("unit_capture_sha256")
     if not supplied:
         _check.require(all(block.get(k) is None for k in ("capture_sha256", "reference_binding", "unit_capture_sha256")),
-                       "weights-only tessera_hessian must have no capture binding")
+                       "weights-only hessian must have no capture binding")
     if binding is not None:
-        from tessera.hessian_capture import normalize_reference_binding
+        from .hessian_capture import normalize_reference_binding
 
         normalize_reference_binding(binding)
     if rebound is not None:
-        units = _check.mapping(rebound, where="tessera_hessian.unit_capture_sha256")
-        _check.require(binding is not None and units.keys() <= selected, "invalid tessera_hessian unit capture roster")
+        units = _check.mapping(rebound, where="hessian.unit_capture_sha256")
+        _check.require(binding is not None and units.keys() <= selected, "invalid hessian unit capture roster")
         for unit, digest in units.items():
-            _check.require(_check.sha256(digest, where=f"tessera_hessian capture for {unit}") != block["capture_sha256"],
-                           f"tessera_hessian capture for {unit} must differ from the primary capture")
+            _check.require(_check.sha256(digest, where=f"hessian capture for {unit}") != block["capture_sha256"],
+                           f"hessian capture for {unit} must differ from the primary capture")
 
 
 def _validate_export_metadata(export: dict, receipt: PactV2ServedValidation, assignment: Mapping) -> None:
@@ -601,36 +594,36 @@ def _validate_export_metadata(export: dict, receipt: PactV2ServedValidation, ass
     _check.require(digest == receipt.export_metadata_sha256, "export_metadata_sha256 mismatch")
     if not export:
         return
-    selected = {name for name, fmt in canonicalize_assignment(assignment).items() if fmt.startswith("TESSERA_")}
-    if "tessera_hessian" in export:
-        _validate_tessera_hessian(export["tessera_hessian"], selected)
-    if "tessera_serving_scope" in export:
-        from .tessera_serving_scope import ServingTarget, serving_scope_world
+    selected = set(assignment)
+    if "hessian" in export:
+        _validate_hessian(export["hessian"], selected)
+    if "serving_scope" in export:
+        from .serving_scope import ServingTarget, serving_scope_world
 
-        scope = _check.mapping(export["tessera_serving_scope"], where="tessera_serving_scope")
+        scope = _check.mapping(export["serving_scope"], where="serving_scope")
         _check.require(set(scope) - {"tp_degree", "ep_degree", "world_size"} == {"target", "by_unit"},
-                       "invalid tessera_serving_scope fields")
+                       "invalid serving_scope fields")
         # A TP-only scope serves tp_degree ranks. An EP scope serves world_size = tp_degree x ep_degree ranks.
         _check.require(serving_scope_world(scope) == len(receipt.live_resident_bytes),
-                       "tessera_serving_scope TP degree differs from the served rank count")
+                       "serving_scope TP degree differs from the served rank count")
         try:
-            target = ServingTarget(**_check.mapping(scope["target"], where="tessera_serving_scope.target"))
+            target = ServingTarget(**_check.mapping(scope["target"], where="serving_scope.target"))
         except TypeError as exc:
-            raise _check.exception("invalid tessera_serving_scope.target fields") from exc
-        _check.require(target.residency == receipt.serve_mode, "tessera_serving_scope target differs from serve_mode")
-        units = _check.mapping(scope["by_unit"], where="tessera_serving_scope.by_unit")
-        _check.require(selected <= units.keys(), "tessera_serving_scope omits a selected unit")
+            raise _check.exception("invalid serving_scope.target fields") from exc
+        _check.require(target.residency == receipt.serve_mode, "serving_scope target differs from serve_mode")
+        units = _check.mapping(scope["by_unit"], where="serving_scope.by_unit")
+        _check.require(selected <= units.keys(), "serving_scope omits a selected unit")
         for name, context in units.items():
-            _check.string(name, where="tessera_serving_scope.by_unit key")
-            context = _check.mapping(context, where=f"tessera_serving_scope.by_unit[{name}]")
+            _check.string(name, where="serving_scope.by_unit key")
+            context = _check.mapping(context, where=f"serving_scope.by_unit[{name}]")
             _check.require(context == target.context(context.get("structure")).as_dict(),
-                           f"tessera_serving_scope context for {name} differs from the target")
+                           f"serving_scope context for {name} differs from the target")
 
 
 def _validate_uniform_control(value, receipt: PactV2ServedValidation, assignment: Mapping) -> None:
     control = _check.mapping(value, where="uniform_control")
     status = control.get("status")
-    formats = set(canonicalize_assignment(assignment).values())
+    formats = set(assignment.values())
     expected = ("not_applicable",) if len(formats) == 1 else ("outstanding", "acknowledged")
     _check.require(status in expected, "uniform_control status differs from the assignment")
     keys = {"status", "rate_axis_formats", "selected_label", "selected_measured_kl", "selected_bpp",
@@ -674,22 +667,17 @@ def _validated_config(
         if field != "frontier_sha256" or field in stamp:
             _check.require(stamp.get(field) == getattr(receipt, field), f"proposal {field} mismatch")
     _check.require(DIRECT_ASCII_STRICT.sha256(assignment) == receipt.assignment_sha256, "assignment_sha256 mismatch")
-    # The schema is bound to the assignment, at admission and on every replay: a PQX trellis needs the PQX gate, and
-    # only a PQX assignment may use it.
-    trellis = any(trellis_lane(fmt) for fmt in assignment.values())
-    _check.require(trellis == (receipt.pqx is not None)
-                   and (receipt.pqx is None or all(pqx_format(fmt) for fmt in assignment.values())),
-                   "a PQX trellis assignment needs the PQX receipt schema, and only a PQX assignment may use it")
+    _check.require(receipt.pqx is not None and any(trellis_lane(fmt) for fmt in assignment.values())
+                   and all(pqx_format(fmt) for fmt in assignment.values()),
+                   "a PQX receipt requires a PQX assignment with a trellis")
     _validate_export_metadata(export, receipt, assignment)
 
     _receipt_count(tolerance, "max_resident_delta_bytes")
-    verified_receipt = receipt
     inputs_block = {"proposal_json": proposal.decode("utf-8"), "receipt_json": receipt_raw.decode("utf-8"),
                     "max_resident_delta_bytes": tolerance}
     if max_reserved_delta_bytes is not None:
         _receipt_count(max_reserved_delta_bytes, "max_reserved_delta_bytes")
         inputs_block["max_reserved_delta_bytes"] = max_reserved_delta_bytes
-        _check.require(receipt.pqx is not None, "max_reserved_delta_bytes requires a PQX receipt with allocator_census")
         alloc = receipt.pqx["allocator_census"]
         _check.require(alloc["max_reserved_delta_bytes"] <= max_reserved_delta_bytes,
                        f"receipt max_reserved_delta_bytes {alloc['max_reserved_delta_bytes']} B exceeds ceiling {max_reserved_delta_bytes} B")
@@ -699,30 +687,26 @@ def _validated_config(
                 require_reserved_delta(rs, al, max_reserved_delta_bytes=max_reserved_delta_bytes, resident_bytes=lv)
             except ValueError as exc:
                 _check.fail(f"rank {rank} {exc}")
-    if receipt.pqx is not None:
-        _check.require(tolerance == 0, "PQX standing admits no resident byte tolerance")
-        _check.require(schedule_raw is not None, "PQX standing requires a pinned schedule and schedule_sha256")
-        _check.require(stamp.get("schedule_sha256") == bytes_sha256hex(schedule_raw),
-                       "proposal schedule_sha256 differs from the pinned schedule")
-        _check.require(receipt.pqx["unit_shapes"].keys() == assignment.keys()
-                       and receipt.pqx["control"]["assignment"].keys() == assignment.keys(),
-                       "the uniform control assignment roster differs from the selected assignment")
-        allowed_formats = set(receipt.pqx["allowed_formats"])
-        _check.require(all(fmt in allowed_formats for fmt in assignment.values()),
-                       "selected assignment uses a format outside pqx.allowed_formats")
-        control_slack = _validate_pqx_against_schedule(receipt, assignment, schedule_raw)
-        if any(str(fmt).startswith("URTQ1_") for fmt in assignment.values()):
-            _check.require(receipt.pqx["route_census"].get("urtq1", {}).get("native", 0) >= 1,
-                           "an URTQ1 assignment has no native URTQ1 route")
-        inputs_block["schedule_json"] = schedule_raw.decode("utf-8")
-        verified_receipt = replace(receipt, pqx=dict(receipt.pqx, control_slack=control_slack))
-    else:
-        _check.require(schedule_raw is None, "Tessera admission does not accept a PQX schedule")
+    _check.require(tolerance == 0, "PQX standing admits no resident byte tolerance")
+    _check.require(schedule_raw is not None, "PQX standing requires a pinned schedule and schedule_sha256")
+    _check.require(stamp.get("schedule_sha256") == bytes_sha256hex(schedule_raw),
+                   "proposal schedule_sha256 differs from the pinned schedule")
+    _check.require(receipt.pqx["unit_shapes"].keys() == assignment.keys()
+                   and receipt.pqx["control"]["assignment"].keys() == assignment.keys(),
+                   "the uniform control assignment roster differs from the selected assignment")
+    allowed_formats = set(receipt.pqx["allowed_formats"])
+    _check.require(all(fmt in allowed_formats for fmt in assignment.values()),
+                   "selected assignment uses a format outside pqx.allowed_formats")
+    control_slack = _validate_pqx_against_schedule(receipt, assignment, schedule_raw)
+    if any(str(fmt).startswith("URTQ1_") for fmt in assignment.values()):
+        _check.require(receipt.pqx["route_census"].get("urtq1", {}).get("native", 0) >= 1,
+                       "an URTQ1 assignment has no native URTQ1 route")
+    inputs_block["schedule_json"] = schedule_raw.decode("utf-8")
+    verified_receipt = replace(receipt, pqx=dict(receipt.pqx, control_slack=control_slack))
     for rank, (live, solver) in enumerate(zip(receipt.live_resident_bytes, receipt.solver_resident_by_rank)):
         cap = receipt.resident_cap_bytes
         _check.require(cap is None or live <= cap[rank], f"rank {rank} exceeds resident_cap_bytes")
-        _check.require(abs(live - solver) <= tolerance, f"rank {rank} resident byte delta exceeds the tolerance")
-        _check.require(cap is not None or live == solver, f"rank {rank} resident byte delta requires a resident cap")
+        _check.require(live == solver, f"rank {rank} resident byte delta must be zero")
 
     return ({**assignment, LAYER_CONFIG_META_KEY: {
         "selection_status": "validated", "research_only": False, "certifies_placement": False, "certifies_p95": False,
@@ -748,9 +732,8 @@ def _check_frontier(
     doc = _check.mapping(_validation_json(raw), where="frontier")
     _check.require(doc.get("schema") == "prismaquant.pact_frontier.v2" and doc.get("status") == "complete"
                    and doc.get("scope_digest") == receipt.scope_digest, "frontier schema, status, or scope differs")
-    if receipt.pqx is not None:
-        _check.require(schedule_sha256 is not None and doc.get("schedule_sha256") == schedule_sha256,
-                       "frontier schedule_sha256 differs from the pinned schedule")
+    _check.require(schedule_sha256 is not None and doc.get("schedule_sha256") == schedule_sha256,
+                   "frontier schedule_sha256 differs from the pinned schedule")
     provenance = ("solver_backend", "solver_binary_sha256", "replay_backend", "independent_python_verified")
     if any(k in doc for k in provenance):
         _check.require(all(k in doc for k in provenance), "incomplete frontier solver provenance")
@@ -768,9 +751,9 @@ def _check_frontier(
     _check.require(len(matches) == 1, "frontier must contain exactly one matching point_id")
     point, = matches
     scope = doc.get("byte_scope")
-    _check.require(scope == receipt.payload_scope if receipt.pqx is not None else scope in (None, receipt.payload_scope),
+    _check.require(scope == receipt.payload_scope,
                    "frontier byte_scope differs from the receipt's payload scope")
-    _check.require(receipt.pqx is None or point.get("wire_bytes") == receipt.pqx["selected"]["payload_bytes"],
+    _check.require(point.get("wire_bytes") == receipt.pqx["selected"]["payload_bytes"],
                    "the selected arm's payload bytes differ from the pinned frontier point")
     _check.require(DIRECT_ASCII_STRICT.sha256({k: v for k, v in point.items() if k != "point_id"}) == receipt.point_id
                    and point.get("assignment_sha256") == receipt.assignment_sha256
@@ -795,13 +778,13 @@ def _check_frontier(
 def admit_served_pact_v2_proposal(
     proposal_config: str | Path, served_validation_receipt: str | Path, output: str | Path, *,
     proposal_config_sha256: str, served_validation_receipt_sha256: str, frontier: str | Path,
-    frontier_sha256: str, expected_teacher_sha256: str, expected_runtime_contract_sha256: str,
+    frontier_sha256: str, expected_teacher_sha256: str,
     expected_exported_wire_sha256: str, max_resident_delta_bytes: int = 0,
     max_reserved_delta_bytes: int | None = None,
-    tessera_hessian: Mapping | None = None, tessera_serving_scope: Mapping | None = None,
+    hessian: Mapping | None = None, serving_scope: Mapping | None = None,
     schedule: str | Path | None = None, schedule_sha256: str | None = None,
 ) -> Path:
-    """Publish served standing. PQX receipts require a pinned schedule; Tessera receipts pin any supplied export metadata."""
+    """Publish served standing. Require a pinned schedule and matching export metadata."""
     proposal = _pinned_validation_input(proposal_config, proposal_config_sha256, "proposal config")
     receipt_raw = _pinned_validation_input(served_validation_receipt, served_validation_receipt_sha256, "receipt")
     _check.require((schedule is None) == (schedule_sha256 is None),
@@ -810,12 +793,11 @@ def admit_served_pact_v2_proposal(
                     if schedule is not None else None)
     receipt = PactV2ServedValidation.parse(receipt_raw)
     for expected, field in ((expected_teacher_sha256, "teacher_logits_sha256"),
-                            (expected_runtime_contract_sha256, "runtime_contract_sha256"),
                             (expected_exported_wire_sha256, "exported_wire_sha256")):
         _check.require(_check.sha256(expected, where=f"expected {field}") == getattr(receipt, field),
                        f"{field} mismatch")
     export = {key: dict(_check.mapping(value, where=key)) for key, value in (
-        ("tessera_hessian", tessera_hessian), ("tessera_serving_scope", tessera_serving_scope),
+        ("hessian", hessian), ("serving_scope", serving_scope),
     ) if value is not None}
     validated, _ = _validated_config(proposal, receipt, receipt_raw, max_resident_delta_bytes, export,
                                      schedule_raw=schedule_raw, max_reserved_delta_bytes=max_reserved_delta_bytes)
@@ -842,15 +824,13 @@ def validated_pact_v2_receipt(payload) -> PactV2ServedValidation | None:
     receipt_raw = receipt_text.encode("utf-8")
     receipt = PactV2ServedValidation.parse(receipt_raw)
     inputs = _check.exact_mapping(raw_inputs, where=_INPUTS_KEY,
-                                  keys=_TESSERA_INPUT_KEYS if receipt.pqx is None else _PQX_INPUT_KEYS
+                                  keys=_PQX_INPUT_KEYS
                                   | (raw_inputs.keys() & {"max_reserved_delta_bytes"}))
     proposal = inputs["proposal_json"]
     _check.require(type(proposal) is str, "admission inputs must contain JSON text")
-    schedule_raw: bytes | None = None
-    if receipt.pqx is not None:
-        schedule_text = inputs["schedule_json"]
-        _check.require(type(schedule_text) is str, "admission inputs must contain JSON text")
-        schedule_raw = schedule_text.encode("utf-8")
+    schedule_text = inputs["schedule_json"]
+    _check.require(type(schedule_text) is str, "admission inputs must contain JSON text")
+    schedule_raw = schedule_text.encode("utf-8")
     expected, verified_receipt = _validated_config(
         proposal.encode("utf-8"), receipt, receipt_raw, inputs["max_resident_delta_bytes"], export,
         schedule_raw=schedule_raw, max_reserved_delta_bytes=inputs.get("max_reserved_delta_bytes"),
@@ -879,20 +859,23 @@ def build_validated_frontier_row(admitted_config_path: str | Path, *, label: str
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify a served PACT v2 proposal for frontier selection.")
+    parser.add_argument("--pact-lane", choices=("pqx",), default=os.environ.get("PACT_LANE", "pqx"))
     for flag in ("proposal-config", "served-validation-receipt", "frontier", "output"):
         parser.add_argument(f"--{flag}", type=Path, required=True)
     for flag in ("proposal-config-sha256", "served-validation-receipt-sha256", "frontier-sha256",
-                 "expected-teacher-sha256", "expected-runtime-contract-sha256", "expected-exported-wire-sha256"):
+                 "expected-teacher-sha256", "expected-exported-wire-sha256"):
         parser.add_argument(f"--{flag}", required=True)
     parser.add_argument("--schedule", type=Path, help="Pinned PQX schedule JSON (required for PQX receipts).")
     parser.add_argument("--schedule-sha256", help="SHA-256 of the pinned PQX schedule JSON.")
     parser.add_argument("--max-resident-delta-bytes", type=int, default=0,
-                        help="Set the permitted byte difference per rank. A nonzero difference requires a resident cap.")
+                        help="Require zero difference in resident bytes on each rank.")
     parser.add_argument("--max-reserved-delta-bytes", type=int, default=None,
                         help="Optional per-rank allocator reserved-minus-allocated ceiling enforced on PQX receipts.")
     for field in sorted(_EXPORT_METADATA_KEYS):
         parser.add_argument(f"--{field.replace('_', '-')}", type=Path, help="Read a JSON object pinned by the receipt.")
     options = vars(parser.parse_args(argv))
+    if options.pop("pact_lane") != "pqx":
+        parser.error("promotion requires PACT_LANE=pqx")
     try:
         for field in _EXPORT_METADATA_KEYS:
             if (path := options[field]) is not None:

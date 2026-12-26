@@ -124,24 +124,6 @@ def test_metadata_issuer_does_not_reuse_an_existing_session_root(authority_case)
     assert before == {path: path.read_bytes() for path in case['entries_path'].parent.rglob('*.json')}
 
 
-def test_missing_original_cuda_admission_precedes_every_legacy_pricing_join(authority_case, monkeypatch):
-    case = authority_case
-    from prismaquant import cost_streaming, model_profiles, tessera_joint_aura
-    before = case['owner'].receipt()
-    def forbidden(*args, **kwargs):
-        pytest.fail('runtime entered source/profile/pricing/model/output before actual original device refusal')
-    monkeypatch.setattr(case['owner'], '_open_source_state', forbidden)
-    monkeypatch.setattr(model_profiles, 'detect_profile', forbidden)
-    monkeypatch.setattr(cost_streaming, 'build_streamed_causal_lm', forbidden)
-    monkeypatch.setattr(tessera_joint_aura, '_preflight_run_prepared', forbidden)
-    monkeypatch.setattr(tessera_joint_aura, 'seed_source_identity_cache', forbidden)
-    with pytest.raises(RuntimeError, match='GPU loads/transfers are not qualified'):
-        stage_a.run_original_diagnostic_capture(case['authority_input'], case['plan_input'],
-            case['plan']['original_session_preparation'], source_authentication=case['owner'])
-    assert case['owner'].receipt() == before
-    assert not any(case['entries_path'].iterdir())
-
-
 def test_plain_execution_grammar_preserves_full_draw_and_refuses_legacy_or_recursive_fields(authority_case):
     case = authority_case
     assert sg.normalize_original_diagnostic_execution(case['execution']) == case['execution']

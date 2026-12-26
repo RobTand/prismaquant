@@ -13,9 +13,9 @@ record, not a claim that every pending unit is finished.
 | J4 row contract | Implemented shared phase order, compute meaning and authenticated argv/resource contract. |
 | A1 reviewed pin | Implemented captured contract snapshot, packaged reviewed answer, private maps and exact TP fallback. |
 | A2 admission | Implemented typed rung verdicts and canonical cells; preserve separate menu, serving and export policies. |
-| T1 campaign metadata | Table/payload/merge, census union, reseal and source readset owners implemented. Complete repository-boundary migration waits on additional public Tessera APIs. |
+| T1 campaign metadata | Table/payload/merge, census union, reseal and source readset owners implemented. Complete repository-boundary migration waits on additional public producer APIs. |
 | T2 requests | Implemented actual parser, typed phase requests/runners, shared scope and menu/projection, raw acquisition/checkpoint mapping and synchronous loaded census/pricing execution. All direct callers migrated. Final composed verification follows unit qualification. |
-| T3 measurement | Calibration-forward and wire-custody owners implemented. Selected-wire recipe and cell-measurement migration waits on additional public Tessera APIs. |
+| T3 measurement | Calibration-forward and wire-custody owners implemented. Selected-wire recipe and cell-measurement migration waits on additional public producer APIs. |
 | T4 fleet port | Reject another generic client. Published CLI and shared row parser already own the protocol; Joint has Gateway/FakeGateway. Preserve domain-specific complete-set, chain-output and key-verdict checks. |
 | S1 staged reads | Implemented shared mount facts, topmost-NFS retry and checkpoint whole-entry transaction. Implemented grouped acquisition and shared counters in staged_lease. Borrowed descriptor and sealed-buffer lifetimes stay distinct. |
 | S2 block walk | Implemented ordinary forward/capture/expert lifetime owner and prefetch-failure cleanup. Fisher work retains distinct tape and source policies. |
@@ -53,9 +53,9 @@ The native recipe migration rejects historical incomplete native recipes during
 repack. Those artifacts require re-rendering. Reconstructing a recipe from the
 current ambient environment would silently change artifact meaning.
 
-The first serving-free Tessera metadata API is integrated at exact API-only
+The first serving-free producer metadata API is integrated at exact API-only
 commit `d2e98b3cb2fcb6fdc27a552442ea021ee02da8ff`. Additional public producer APIs
-remain requested through `/mnt/shared/agent-mailbox`; the separate Tessera source
+remain requested through `/mnt/shared/agent-mailbox`; the separate producer source
 is not edited by this swarm. The existing v60 contract, 22-cell scope and exact
 code/JSON admission gates stay authoritative. Current checks grant no new format,
 serving lane, quality or performance qualification.
@@ -107,14 +107,6 @@ Detailed source grounding is in the local `reports/fleet-port-design.md`.
 
 
 ## Integration update, 2026-10-15 04:03 UTC
-
-The table above records the earlier review checkpoint. Readset ownership is now
-implemented in `b86a87a8f1`, with its actual path/phase source closure repaired in
-`6dc41ff8c9`. Cold scalar Joint row validation is implemented in `60e749c5dc`.
-T1's remaining repository-boundary work depends on the additional public producer
-APIs; eleven runtime imports remain in `tessera_campaign`, `tessera_lane` and
-`tessera_route_receipt`. Public producer planning APIs named `serving_plan` and
-`serving_parts` are separate from the forbidden serving-runtime package.
 
 T3 capture and wire custody are implemented in `7ecd85752b` and `fa84d81d32`.
 Selected-wire recipe/cell ownership still depends on those producer APIs; no
@@ -171,7 +163,7 @@ changed scope, admission, sampling or census behavior. The menu/projection
 operation, raw acquisition wire ownership and final typed loaded-campaign
 execution remain in progress. Cache constructors and their census effects
 must retain their current order and lifetime. Final composed verification and
-the additional Tessera producer API handoff remain outstanding.
+the additional historical producer API handoff remain outstanding.
 
 
 ## Independent implementation checkpoint
@@ -181,13 +173,6 @@ accepted T2 implementation. All 515 cases in its 25-file qualification pass
 without skips; source parity, compile and binding proofs also pass. Root files
 match the qualified capsule. Final composed CPU, task-suite fixture, declared
 data and compile checks remain pending at this checkpoint.
-
-The API-dependent remainder is still T1 repository-boundary completion and
-T3 selected-wire/cell measurement. The initial metadata API is integrated;
-the additional API-only backport has no producer acknowledgement. The canonical
-brief is `/mnt/shared/agent-mailbox/contexts/prismaquant-refactor-20261014/tessera-additional-producer-api-handoff.md`.
-No algorithms are copied into PrismaQuant and the separate Tessera repository
-remains untouched. This checkpoint does not mark those remaining items done.
 
 
 ## Final independent result, 2026-10-15 06:42 UTC
@@ -222,27 +207,20 @@ generated data and is a source-size observation, not a performance claim.
 | --- | --- |
 | Laziness Protocol; Subtract Before You Add | Remove unreachable producers, unused reexports and obsolete APIs. Reject generic stage sessions, runtime adapters and another fleet client. |
 | Model the Domain; Foundational Thinking; Type System Discipline | Use actual census/pricing and resident/selected request variants, calibration statistics and resolved scope. Keep requested thread counts separate from the execution cap. |
-| Boundary Discipline | Keep raw CLI wire separate from internal policy, refuse unreadable HF artifacts before optional backend imports, and request public Tessera APIs instead of copying serving algorithms. |
+| Boundary Discipline | Keep raw CLI wire separate from internal policy, refuse unreadable HF artifacts before optional backend imports, and request public producer APIs instead of copying serving algorithms. |
 | Migrate Callers Then Delete Legacy APIs; Outcome-Oriented Execution | Move all live callers in each unit, including manual instrumentation. Keep no compatibility facade for the deleted checkpoint API. |
 | Separate Before Serializing Shared State | Give workers isolated branches and worktrees; use immutable root-composed source snapshots for admitted tests. |
 | Build the Lever; Encode Lessons in Structure | Bind proof baselines to their recorded root commit, check actual function global dependencies, derive final test populations from Git and reconcile published outcomes and receipts. |
 | Prove It Works; Fix Root Causes; Sequence Work into Verifiable Units | Replace source execution and wall-clock assertions with real entry-point, custody, clock and lifecycle checks. Retain independent historical byte oracles and verify every integrated unit through PrismaBuild. |
-| Never Block on the Human; Guard the Context Window | Complete independent PrismaQuant work while the producer API handoff waits, with bounded independent reviews and no edits to the separate Tessera repository. |
+| Never Block on the Human; Guard the Context Window | Complete independent PrismaQuant work while the producer API handoff waits, with bounded independent reviews and no edits to the separate producer repository. |
 
 T1 repository-boundary completion and T3 selected-wire/cell measurement remain
-blocked on additional public Tessera APIs. Eleven serving-runtime imports remain
+blocked on additional public producer APIs. Eleven serving-runtime imports remain
 in three production files. The first serving-free API delivery at exact
 `d2e98b3cb2fcb6fdc27a552442ea021ee02da8ff` is integrated; the existing v60 contract,
 22-cell scope and code/JSON pin remain authoritative. No algorithms are copied,
-no gate is tightened as a workaround, and the separate Tessera repository is
+no gate is tightened as a workaround, and the separate producer repository is
 untouched by this swarm.
-
-The canonical producer brief is
-`/mnt/shared/agent-mailbox/contexts/prismaquant-refactor-20261014/tessera-additional-producer-api-handoff.md`.
-Message `1792044309004-a9236dee` asks the producer and parent coordinators to
-resume an active owner and deliver the API-only handoff. No acknowledgement or
-additional API delivery is recorded at this checkpoint. The consumer cannot
-complete those remaining items by editing the other swarm's repository.
 
 All 36 reviewed PRs remain open. The plan retains one locally incorporated
 change, 22 independent changes, seven unrelated changes, two blocked changes and
@@ -262,32 +240,12 @@ that commit. The packaged v60 contract retains SHA-256
 its 22-cell scope and the reviewed eligibility answer. Schema v2 binds contract
 bytes; installed Git provenance is qualified separately.
 
-T1 now consumes public metadata directly for fused ownership and scoped image
-receipt replay. The existing campaign table/payload, census union, reseal and
-source-readset owners remain authoritative. Static inspection finds no
-`tessera.serving` imports in `prismaquant/`; cold subprocess cases also refuse
-serving, Torch, Transformers, Triton and vLLM imports while replaying metadata.
-
-T3 adds `tessera_cell_measurement`. Its frozen `CellRecipe` owns resolved served
-wire, encoder inputs and activation admission. Campaign and selected-wire
-materialization share scalar/batch measurement, per-plane memoization, scoring,
-publication and resume checks. Callers retain resident prefetch and publication
-lifetime. Indexer a32/FP32 and MLA a16/BF16 cache values and single-matrix charges
-are preserved. The obsolete APIs and encode adapter are removed, including
-profiler callers. The reseal driver binds its declared source tree before
-importing that tree's measurement owner.
-
 The composed checks exposed remaining test migrations. They now use complete
 anchors, explicit numerical-runtime initialization, the live codec/digest owners,
 and clocks at both measurement and row owners. Historical byte oracles remain
 unchanged. The private-import allowlist shrank by the removed MTP capture import.
 The refreshed October 16 pre-dispatch packet records the new API pin while
 retaining the October 9 packet and its historical price/estimate evidence.
-
-Three encountered corrections are separate commits: the PR template now permits
-an open parent reference; the pin docstring distinguishes contract binding from
-installed Git provenance; the provisioner reads the packaged contract from the
-Tessera package root without initializing `tessera.serving`.
 
 The [original review](../reviews/prismaquant-architecture-review-20261014.html)
 is preserved byte-for-byte, SHA-256
@@ -297,7 +255,7 @@ remain in force. A read-only refresh at 13:44 UTC found all 36 existing PRs open
 at unchanged heads, main still at `138069b7993`, and parent #1295 open. The final
 verification report records the qualification and delivery evidence separately.
 
-The Tessera producer's selected integration remains failed on its two recorded
+The historical producer's selected integration remains failed on its two recorded
 baseline controls. Its API delivery carries CPU evidence. Later architecture
 implementation `53bcd17e3a88c93237465bd7be740f98cd2abc47` and archival head
 `c70188a791402843ec6be7e50d426e784d5e1f74` have separate ownership and evidence;
@@ -327,7 +285,7 @@ The full CLI batch/resume case still requires its frozen x86 CUDA producer
 environment; five unchanged fleet-data files remain outside the hermetic run.
 Device, private-scratch and missing-dependency skips retain their actual reasons.
 Those limits do not stand for new serving, quality or performance qualification.
-The separate Tessera architecture delivery and v69 contract remain outside the
+The separate producer architecture delivery and v69 contract remain outside the
 API-only v60 adoption.
 
 Delivery uses `sol/refactor-simplify-20261014` and `Refs #1295`. The parent issue's
@@ -344,7 +302,7 @@ PR #2695 is replaced for that branch-name correction alone. The 36 prior PRs
 and their dispositions are unaffected.
 
 
-The exact API commit is now published on Tessera's dedicated consumer ref
+The exact API commit is now published on the producer's dedicated consumer ref
 `prismaquant-1295-api-aaa417`, resolving GitHub's initial checkout failure.
 Its SHA and v60 contract digest are unchanged. Publication from an isolated bare
 repository changes no source files, main branch or existing producer refs.
@@ -355,20 +313,8 @@ accepted numerical matrix remain unchanged.
 
 ## Claude review scope corrections, 2026-10-16
 
-The A1 row describes the delivered snapshot and reviewed-answer ownership, not
-every proposed simplification. The "re-pin edits one file" and "one pin check"
-sub-items are rejected. Development reviewed-answer qualification and exact
-serving admission answer different questions. The independent serving reader
-constants must continue to agree with the tracked pin and the installed contract
-digest, as required by `AGENTS.md`. Deriving those guard constants from the pin
-JSON would defeat that independent comparison. A re-pin therefore still updates
-the reviewed values and their fixtures together. `tessera_legal_domain.FROZEN_PINS`
-records the pins under which its historical inventory was audited; its separate
-live-pin comparison detects drift. Replacing that historical record with today's
-pin would erase the provenance it checks. No pin values change in this correction.
-
 S2 is partial. The shared walk owns ordinary forward, capture and expert-format
-fork lifetimes. The remaining AURA reverse, Stage A, Joint quantum, Tessera, MTP,
+fork lifetimes. The remaining AURA reverse, Stage A, Joint quantum, producer, MTP,
 selected-layer and export walks retain their distinct source phases, tapes,
 settlement, trim accounting and authenticated installation policies. The caller
 inventory and reasons are in
@@ -493,21 +439,6 @@ in its own commit. None of them changes a format, default, pin, gate, serving
 lane or artifact byte, and none adds a performance or serving claim. Evidence
 paths below are under `/home/rob/tmp/pq-claude-review-20261016/fix-depth-b-r3/`.
 
-**R3B-01, fixed.** The lane reader still resolves Tessera's smoke rules per
-call, but its delegation tests had become agreement checks on the shipped
-fixture, which a local copy of the rule would also pass. The restored tests
-change the producer and require the reader to follow. They make
-`derive_smoke_status` and `derive_smoke_attribution` contradict an unchanged
-published value, and the reader must refuse. They make
-`smoke_status_is_derived` answer False, which must stop the comparison. They
-widen the interface and record-member vocabularies, which must be accepted.
-They narrow the form vocabulary or raise from `parse_smoke_record` itself,
-which must refuse. Differential grammar cases run against the public record
-validator and, where `tessera.serving` is installed beside the tests, against
-`validate_serving_contract` (`pytest.importorskip`, tests only). The 0741
-instance is also fixed: the typed runtime-image record comes from one helper,
-and a test runs Tessera's resolver and launcher export on the same image.
-
 **R3B-02, fixed.** The joint-row trap patched `_activation_penalty`, which the
 scalar path no longer calls. The test now passes a real
 `ActivationFairPricing` with a 1000x FP8 penalty and first proves the trap is
@@ -521,20 +452,6 @@ equal to the refactor base). The proposal's pending validation block keeps
 `validation_helper_archive`. Nothing is promoted and no live module imports
 the helper. ARCHITECTURE is re-stamped, and its paragraph that still described
 the helper as live code is corrected.
-
-**R3B-04, fixed by archive; the archives needed more than the finding
-named.** `layer_state_cache.py`, `weight_session.py` and their tests are
-archived byte for byte at `archive/state_prototypes_2026-10-14/`. A static AST
-check of every `prismaquant` import in the L3 and polish walls
-(`tools/archive_imports.py`, `analysis/archive_imports_*.json`) found that the
-refactor also moved five cost-entry helpers from `allocator_candidates` to
-`priced_cell` and `load_calibration` to `calibration_data`. The archived
-`weight_session.py` imports `production_weight_cache._cache_weight_leaf`,
-which `2379886723` renamed. Some L3 and polish gaps predate the refactor
-(`08612a4a46`). Every README now lists each gap, where the name lives now and
-which change introduced it. No archived source was edited and no
-compatibility alias was added. `tests/test_tessera_core_boundary.py` no longer
-names the retired `weight_session` module.
 
 **R3B-05, fixed.** The visual roundtrip class now drives
 `export_native_compressed._apply_visual_recipe_quant`, the exporter's visual
@@ -616,18 +533,6 @@ The serving-import AST guard now examines every Python file in the production
 package, rather than only the two admission readers. These changes address
 R2B-04 and R2B-06; the ValueError inheritance assertion was restored with R3B-07.
 
-PrismaBuild action
-`c13144306a05e347f5ca1c770fa5645783dceed05eb6e010fca6d101294126bb`
-ran the five complete test modules with 71 passes and no skips. A separate
-mutant snapshot inserted a lazy serving import in `tessera_route_receipt.py`
-and removed the producer-seal join. Action
-`d46924007a1c37b34d616cbeb80247da83707714464135080254d927de0182fc`
-failed at exactly the four intended assertions: the package import guard and
-the three main-run variants. This is negative evidence, not a passing action.
-The parent verified the successful receipt/result/log hashes and the failed
-terminal/log hashes. Commands and audits are under
-`/home/rob/tmp/pq-claude-review-20261016/resumed-b-parent-*`.
-
 The inline-expert test fixture now resolves its recipe once, restores the
 whole previous immutable recipe and keeps imports and fixture setup together.
 Its actual GPU body at this test revision is not covered by the CPU cohort;
@@ -697,24 +602,8 @@ format, default, pin, gate, serving lane or artifact byte changes, and nothing
 here adds a performance, serving or quality claim. Evidence paths are under
 `/home/rob/tmp/pq-claude-review-20261016/fix-depth-c-r3/`.
 
-**C-PRF-02, fixed.** When cell measurement moved to `tessera_cell_measurement`,
-the row-head profile summary replaced its `_measure_anchor_batch` and
-`_encode_and_render` needles, so a historical arm read zero for both. Both
-names are back beside `measure_cells` and `encode_tessera_unit`, and the
-docstring says the new names are wider spans, not renames. The publication A/B
-had replaced the per-unit `_finish_anchor` span with the per-batch
-`measure_cells`. It now records each under its own name: the per-unit
-successor is `_score_and_publish`, which differs from `_finish_anchor` only in
-that the direct-consumer contract lookup now runs in `CellRecipe.prepare`.
-Neither span takes the historical label. The moved encoder memo is the same
-function, so its counters keep the key
-`tessera_campaign._activation_kwargs_memo.cache_info`. A dated note beside
-`steady-summary.json`, whose bytes are unchanged, records the mapping. Old
-stacks taken verbatim from a recorded arm and new stacks on the current call
-chain pin the counts.
-
 **C-MIG-01, fixed.** `experiments/glm_probe_reduction_regret.py` imports the
-sampling owner, `tessera_campaign_table`, and records it as
+sampling owner, `calibration_census`, and records it as
 `SAMPLING_SOURCE`. Before, `draw()` and `ht_total()` raised AttributeError
 outside the import fallback. No re-export or new sampler is added. Tiny inputs
 pin the draw to the owner's, the total to one call of its Horvitz-Thompson
@@ -733,25 +622,6 @@ census fixture passes through the retained reader's `validate_qname_census`.
 This supersedes the removal rationales in
 `joint-aura-journal-refactor-2026-10-14.md` and
 `joint-campaign-ledger-refactor-2026-10-14.md`.
-
-**C-TST-02, fixed, with a second defect in the same oracle.** Two a32 indexer
-heads and two a16 `kv_b_proj` units go through `compatible_batches`, which
-splits the contracts by shape, and the real multi-unit producer on CPU. Each
-unit keeps its retained dtype, an unquantized FP32 activation, one
-direct-consumer decode, one resident-matrix charge and unmutated inputs, and
-equals the scalar path apart from wall time and batch size. The existing
-no-serving check installed its import blocker in the test process after the
-module's imports. Python returns a module already in `sys.modules` without
-asking a finder, so after another test imported `tessera.serving`, as
-`test_tessera_lane_v9.py`'s optional producer checks do, a forbidden lazy
-import passed unseen. Its `startswith("tessera.serving")` also matched the
-public `tessera.serving_parts`, which `tessera.export` imports lazily, so in a
-process that had not yet imported that module the check failed spuriously.
-The check now runs in a fresh interpreter that installs an exact
-package-and-submodule blocker before importing anything else. It runs real
-scalar and batched measurements, records attempts the code might swallow, and
-asserts nothing was preloaded, attempted or loaded. This is CPU contract
-evidence only: no serving, CLI batch/resume or performance claim.
 
 **C-DOC-01, prose fixed.** The file-digest table docstring names the moved
 site and the two retired aliases now called through their owner. The GLM
@@ -784,7 +654,7 @@ introduced unused bindings, unparenthesizes 32 one-line single-name imports,
 collapses 9 blank-line runs and merges the one statement pair R2B-07 named.
 Never removed: a pre-existing unused import, a `noqa` line, a pytest fixture
 name, a binding another module imports (`dispatch` from
-`test_tessera_campaign_container`), or the three imports C-TST-01 consumes.
+`test_pact_campaign_container`), or the three imports C-TST-01 consumes.
 Alias-back imports stay, because removing them would rename non-import code.
 Per file, the non-import AST is unchanged and the imported-binding multiset
 equals the original minus the listed removals. The ship-gate fixture's
@@ -930,14 +800,6 @@ started and process affinity is unchanged. The actual environment/default and
 out-of-affinity refusal tests remain intact. The complete file passed in the
 combined run with one admitted CPU. This was an off-task test repair found
 during required qualification.
-
-**C-COLD-01, encountered guard defect fixed (`f35c31856b`).** The old serving
-import check could pass after prior imports populated `sys.modules`, and its
-prefix check also blocked the public `tessera.serving_parts` module. Both were
-demonstrated through PB. The new fresh-process check installs an exact
-`tessera.serving` package/submodule blocker before imports, records swallowed
-attempts, and runs actual scalar and batched measurement. This supplements the
-package-wide static guard. No serving runtime was installed or imported.
 
 Depth-C composition preserves the AST-proven 107-file import cleanup, one
 duplicate-write removal, the restored owner/delegation/count assertions, actual

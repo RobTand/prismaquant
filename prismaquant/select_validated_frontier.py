@@ -14,7 +14,7 @@ from itertools import groupby
 from pathlib import Path
 
 from prismaquant import format_registry as fr
-from prismaquant.activation_operators import HOST_BF16_FORMAT, is_mcw1_format
+from prismaquant.activation_operators import HOST_BF16_FORMAT
 from prismaquant.layer_config import (
     BODY_ASSIGNMENT_BPP_SCOPE,
     HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE,
@@ -138,7 +138,7 @@ def _destination_metadata_for_assignment(
 
     An old destination cannot supply wire or scale claims for a new pick.
     Compare the complete canonical assignment, including retained BF16 units;
-    comparing only selected Tessera names would miss changed fixed resources.
+    comparing only selected rate names would miss changed fixed resources.
     """
     if not path.exists():
         return {}
@@ -191,10 +191,10 @@ def _destination_metadata_for_assignment(
         destination_serving = recipe_serving_metadata(payload, base=serving, where="destination")
     except ValueError as exc:
         raise ValueError(f"destination serving metadata conflicts with the selected assignment: {exc}") from exc
-    if scope := destination_serving.get("tessera_serving_scope"):
-        measured = serving.get("tessera_serving_scope")
+    if scope := destination_serving.get("serving_scope"):
+        measured = serving.get("serving_scope")
         if measured is None:
-            raise ValueError("destination carries an unmeasured Tessera serving scope; remeasure")
+            raise ValueError("destination carries an unmeasured serving scope; remeasure")
         if scope.get("tp_degree", 1) != measured.get("tp_degree", 1):
             raise ValueError("destination TP conflicts with the measured assignment")
     metadata.update({key: destination_serving[key] for key in destination_serving
@@ -268,7 +268,7 @@ def _measured_bpp_accounting(row: Mapping, *, pact: bool) -> tuple[str, int | No
     if any(type(value) is not int or value <= 0 for value in fields) or len(set(fields)) > 1:
         raise ValueError("invalid or conflicting measured quantizable_params; remeasure")
     count = fields[0] if fields else None
-    if pact:  # The receipt binds the scope; a missing scope is not Tessera by default.
+    if pact:  # The receipt binds the scope; a missing scope cannot imply a lane.
         if row.get("bpp_scope") not in PAYLOAD_BPP_SCOPES.values():
             raise ValueError(f"PACT row without a receipt-bound payload bpp scope: {row.get('bpp_scope')!r}")
         return row["bpp_scope"], count
@@ -303,7 +303,7 @@ def _measured_bpp_accounting(row: Mapping, *, pact: bool) -> tuple[str, int | No
 
 def _layer_config_from_assignment(assignment: Mapping[str, str], structures: Mapping[str, str] | None = None) -> dict:
     def entry(name, value):
-        if value == HOST_BF16_FORMAT or is_mcw1_format(value):
+        if value == HOST_BF16_FORMAT:
             return require_embedding_owner_for_host_format(str(name), canonicalize_format(value))
         structure = structures[name] if structures is not None else None
         return fr.get_format(value, structure=structure).autoround_config()
@@ -383,7 +383,7 @@ def rate_axis_rungs(assignment: Mapping[str, str]) -> list[str]:
     The axis is defined by the lane that owns the name grammar
     (``format_registry.rate_axis_format``, read off the lane spec's
     ``format_families``), never by a list restated here: today the only
-    rate-axis container is Tessera, and a future container adds itself by
+    rate-axis container is PQX, and a future container adds itself by
     declaring a ``rate_axis`` family in its lane spec.
     """
     return sorted({
@@ -403,7 +403,7 @@ def rate_axis_uniform_control_status(
 ) -> dict:
     """The uniform-control record stamped on a rate-axis pick (#117).
 
-    Measured 2026-09-02: a Tessera allocation served 2.00x worse KL than a
+    Measured 2026-09-02: a rate allocation served 2.00x worse KL than a
     byte-matched uniform arm while every check this stage owns passed, and an
     oracle over the same menu reaches only 0.941x of uniform -- so no ranking
     this stage can do closes the gap. Three states, all stamped in data, not
@@ -644,7 +644,7 @@ def _bind_served_row(row: Mapping, source) -> tuple[Mapping, bool]:
             raise ValueError("PACT v2 frontier row requires a receipt and assignment SHA-256")
         else:
             require_bound_assignment_policy(row, {})
-        message = "measured row cannot authenticate its Tessera serving scope; remeasure"
+        message = "measured row cannot authenticate its serving scope; remeasure"
         try:
             bound = recipe_serving_metadata(resolved) if resolved is not None else {}
             declared = recipe_serving_metadata(source if isinstance(source, Mapping) else {}, base=bound)
@@ -654,10 +654,10 @@ def _bind_served_row(row: Mapping, source) -> tuple[Mapping, bool]:
             raise ValueError(f"{message}: {exc}") from exc
         if resolved is not None and resolved.get("schema") != RESOLVED_ASSIGNMENT_SCHEMA:
             if (resolved.get("schema") != "prismaquant.validated_resolved_assignment.v1"
-                    or "tessera_serving_scope" not in bound):
+                    or "serving_scope" not in bound):
                 raise ValueError(message)
-        scope = bound.get("tessera_serving_scope")
-        if declared.get("tessera_serving_scope") != scope:
+        scope = bound.get("serving_scope")
+        if declared.get("serving_scope") != scope:
             raise ValueError(message)
         return row, scope is not None
     if verified_standing is None:
@@ -705,7 +705,7 @@ def measured_rows(
     draw = _kl_receipt.get("calibration", {}).get("calib_hash") if kl_scope is not None else None
     rows: list[dict] = []
     kl_inputs = []
-    legacy_scope = tessera_scope = False
+    legacy_scope = scoped_rows = False
     for row in results:
         path = row.get("path")
         comparison_only = row.get("comparison_only")
@@ -737,11 +737,11 @@ def measured_rows(
         bpp_f = float(bpp)
         if not (math.isfinite(kl_f) and math.isfinite(bpp_f)):
             continue
-        tessera_scope |= scoped
+        scoped_rows |= scoped
         if legacy:
             legacy_scope |= row not in _campaign_controls
-        if legacy_scope and tessera_scope:
-            raise ValueError("legacy measured row cannot authenticate its Tessera serving scope; remeasure")
+        if legacy_scope and scoped_rows:
+            raise ValueError("legacy measured row cannot authenticate its serving scope; remeasure")
         scope, count = _measured_bpp_accounting(row, pact=served or row in _campaign_controls)
         rows.append({
             "label": str(label or Path(str(path)).stem),

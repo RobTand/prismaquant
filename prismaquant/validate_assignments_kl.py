@@ -1597,7 +1597,7 @@ def _run_kl_validation(argv, resources) -> int:
     head_formats_by_row = {}
     for assignment, row in assignments:
         head_formats_by_row[row["label"], row["path"]] = fr.output_head_formats(
-            args.model, profile, tessera_scope=row.get("tessera_serving_scope"), assignment=assignment,
+            args.model, profile, serving_scope=row.get("serving_scope"), assignment=assignment,
             **({"export_container": row["export_container"]} if "export_container" in row else {}),
         )
     sidecar_shapes = {}

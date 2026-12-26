@@ -25,16 +25,15 @@ import assemble_t4_overlay as assemble  # noqa: E402
 import build_t4_overlay_catalog as builder  # noqa: E402
 import rebind_t4_qualified_results as rebind  # noqa: E402
 from prismaquant.cost_stage_checkpoint import unit_path, write_unit  # noqa: E402
-from prismaquant.tessera_campaign_table import CampaignAnchor
-from prismaquant.tessera_joint_aura import STAGE  # noqa: E402
+from prismaquant.joint_stage_b_head import RENDER_JOURNAL_STAGE as STAGE  # noqa: E402
 
-FMT = builder.FMT
+FMT = "PQ_FP4_R896"
 QNAME = "model.language_model.layers.3.mlp.experts.7.down_proj"
 SEAL = "5" * 64
 
 
 def _anchor(**changes):
-    row = {"qname": QNAME, "family": "TESSERA_E2M1_K2", "format_name": FMT,
+    row = {"qname": QNAME, "family": "PQ_FP4", "format_name": FMT,
            "body_rate_q256": 896, "dloss": 3.36e-05, "dloss_stderr": 0.0,
            "memory_bytes": 4194816, "bits_per_param": 4.0005, "activation_contract": "fp4_e2m1",
            "activation_quantized": True, "wire_bytes": 4195550, "seconds": 6.07,
@@ -44,13 +43,13 @@ def _anchor(**changes):
 
 
 def _scalar(anchor):
-    return {"output_mse": anchor["dloss"], "tessera_family": anchor["family"],
-            "tessera_body_rate_q256": anchor["body_rate_q256"],
+    return {"output_mse": anchor["dloss"], "rate_family": anchor["family"],
+            "body_rate_q256": anchor["body_rate_q256"],
             "activation_contract": anchor["activation_contract"],
             "activation_quantized": anchor["activation_quantized"],
             "input_global_scale": anchor["input_global_scale"], "wire_bytes": anchor["wire_bytes"],
-            "output_mse_measured": True, "cost_source": "tessera_campaign_measured",
-            "tessera_provenance": "measured", "currency": builder.MEASURED_CURRENCY}
+            "output_mse_measured": True, "cost_source": "campaign_measured",
+            "cost_provenance": "measured", "currency": builder.MEASURED_CURRENCY}
 
 
 def _journal(tmp_path, anchors, record):
@@ -74,16 +73,15 @@ def test_the_anchor_is_the_journal_row_and_loads_as_a_campaign_anchor(tmp_path):
                                           identity_sha256=journal["identity_sha256"], fmt=FMT)
     assert anchor == _anchor() and wire == record
     builder.require_anchor_matches_scalar(anchor, _scalar(anchor), qname=QNAME)
-    assert CampaignAnchor(**anchor).dloss == _anchor()["dloss"]
 
 
 def test_the_scalar_cost_row_is_not_an_anchor():
-    """The first catalog's anchor spelling does not construct."""
-    with pytest.raises(TypeError):
-        CampaignAnchor(**_scalar(_anchor()))
+    scalar = _scalar(_anchor())
+    with pytest.raises(AssertionError, match="output_mse"):
+        builder.require_anchor_matches_scalar(scalar, scalar, qname=QNAME)
 
 
-@pytest.mark.parametrize("field,value", [("dloss", 1.0), ("family", "TESSERA_E4M3_K1"),
+@pytest.mark.parametrize("field,value", [("dloss", 1.0), ("family", "PQ_FP8"),
                                           ("body_rate_q256", 832), ("input_global_scale", 0.5),
                                           ("wire_bytes", 1)])
 def test_a_journal_row_the_loader_would_refuse_refuses_the_build(field, value):
@@ -217,8 +215,7 @@ def test_a_rebuilt_prepared_that_does_not_match_its_binding_refuses(tmp_path, mo
 
 # ------------------------------------------------------------ script hygiene
 
-IMPORT_SAFE = ["audit_existing_t4.py", "audit_t4_render_paths.py", "pilot_existing_t4.py",
-               "inspect_prepared_cache.py", "inspect_t4_binding.py", "build_t4_overlay_catalog.py",
+IMPORT_SAFE = ["inspect_prepared_cache.py", "build_t4_overlay_catalog.py",
                "assemble_t4_overlay.py",
                "rebind_t4_qualified_results.py", "check_t4_overlay_prepare.py"]
 

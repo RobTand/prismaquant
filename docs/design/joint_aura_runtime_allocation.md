@@ -3,14 +3,7 @@
 Status: research, opt-in. Tracked by PrismaQuant #237. This extends the
 streamed AURA producer, production weight cache, allocator candidate builders,
 and existing serving-constraint controls. It does not change the default
-format menu, Tessera runtime pin, or serving admission.
-
-The [full-domain Tessera quality–prefill experiment specification](tessera_quality_prefill_experiment.md)
-defines the proposed multi-unit transfer validation, matched runtime producer,
-full-model coverage expansion and empirical confirmation program. It is a
-handoff for implementation; the contracts and measured readiness below remain
-unchanged. Its optional runtime-v2 dependency does not block direct measured
-comparisons of independently configured complete artifacts.
+format menu or serving admission.
 
 ## Measurement and objective
 
@@ -281,22 +274,21 @@ at the table's upper bound (fixed prefill plus every unit's slowest priced
 option), and the document checks that every point at or above it returned
 the same assignment. The whole curve is the answer; no knee is reported.
 
-**What the Tessera side must deliver for a real table.** The sweep consumes
+**Required evidence.** The sweep consumes
 a `prismaquant.measured_runtime_prices.v2` table and nothing else; today none
 exists, and the consumer's own gates say exactly what is owed:
 
 - Native rows: one `native_receipt_bindings` entry per priced `(unit,
   format)` -- `panel`, `receipt` and `memory_trace` artifacts -- admitted by
-  `native_row_admission.admit_native_rows`
-  through the same `consume_native_receipt` / `consume_moe_receipt`
-  consumers as #267. Each row needs **both** measured phases (`prefill` and
+  `native_row_admission.admit_native_rows`. Require a supported routed panel.
+  Each row needs both measured phases (`prefill` and
   `decode`; a null decode refuses as "lacks a complete measured phase"), a
   non-null per-phase `peak_scratch_bytes`, the panel's prefill `m` equal to
   the context's `prompt_tokens`, batch size one, and the panel's runtime,
   cost, source and calibration digests equal to the table's.
 - Fixed resources: `fixed_resources_receipt_path` must carry
   `full_model_resources: {path, sha256}` naming a
-  `tessera.full_engine_resource_report.v1` report that
+  `pqx.full_engine_resource_report.v1` report that
   `full_engine_resource_report.consume_full_engine_resource_report`
   recomputes from `observations` and `partition`
   (`runtime_provenance.admit_fixed_resources`, `:418-453`). At report v1 the
@@ -346,7 +338,7 @@ target runtime, matched-byte uniform controls, end-to-end prefill/decode and
 residency measurements, and the existing held-out/downstream gates. The
 fixed teacher remains the reference for bounded close swaps. Sparse-anchor
 interpolation requires separate joint-currency pilot and held-out evidence;
-the existing output-MSE replay and historical Gridbook coefficients do not
+the existing output-MSE replay and historical coefficients do not
 qualify this currency. Until those gates pass, this feature remains research.
 
 ## Explicit invocation
@@ -388,11 +380,9 @@ the int64 token hash used by joint AURA, with the original seed retained in
 provenance. A WT2 train 32 × 512 torch-randint draw and the retained diverse
 32 × 1024 Fisher draw are different calibrations even when both name seed zero.
 
-The research native bridge in `prismaquant.native_operator_panel` prepares
-reference inputs through the existing PWC, shared activation QDQ, and decoded
-producer wire. `experiments/pq267_native_panel.py` transports those immutable
-artifacts to Tessera's separate `bench_native_operator.py`; PQ imports no
-Tessera serving runtime. A preparation plan freezes the source checkpoint,
+Prepare independent reference inputs with the production weight cache,
+shared activation QDQ and the measured producer output.
+A preparation plan freezes the source checkpoint,
 calibration draw, probe seed/count, input row counts, and numerical tolerance
 before native output is observed. Actual joint cost rows must match those
 inputs before the independent panel is frozen. Native preparation facts never
@@ -467,9 +457,8 @@ batch's disposable fork and release it; only the final target window may use
 the original owner and commit outgoing cotangents. This helper does not itself
 schedule replay or change reverse-pass behavior.
 
-`compute_aura_cost_streamed(..., boundary_storage=policy)`, CLI
-`--boundary-storage-config policy.json`, or the Tessera joint plan's
-`execution.boundary_storage` accepts the closed policy:
+Set `boundary_storage` in `compute_aura_cost_streamed` or use
+`--boundary-storage-config policy.json`. The policy has the following fields.
 
 ```json
 {

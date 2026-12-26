@@ -119,41 +119,10 @@ def test_stable_fingerprint_excludes_phase_but_binds_runtime_stack_fields():
         assert mutated["serve_fingerprint"] != pre["serve_fingerprint"]
 
 
-def test_server_environment_allowlist_is_path_vars_plus_the_pinned_residency_knob():
-    """Two interpreter-path variables that must be ABSENT, one serving runtime
-    knob whose VALUE is recorded, and the collective fabric's three.
-
-    The first two prove the serving process resolved its imports from the
-    installed distribution rather than a working-directory shadow, which is
-    what the fingerprint is for. The third is the Tessera plugin's one
-    operator knob: a serve that omits it serves a different residency than the
-    pin's receipts covered, so its value rides the performance-stack
-    fingerprint. The name is the pin's
-    (`prismaquant/tessera_runtime/tessera_serving_runtime_pin.json`), not this
-    file's opinion -- a serving-lane env belongs to another runtime.
-
-    The last three are NCCL's fabric selectors. They joined the allowlist when
-    the gold runners learned multi-node topology: two arms of one A/B that
-    crossed different fabrics -- sockets on one, RoCE on the other -- otherwise
-    produced the SAME performance-stack fingerprint, so `tools/kl_ab.py`
-    compared them as matched and printed a delta. Because
-    `server_environment_snapshot` records only names that are actually SET, a
-    single-box run that sets none of them projects exactly as it did before,
-    and every receipt written before this change still replays its own stored
-    fingerprint.
-    """
-    import json
-    from pathlib import Path
-
-    pin = json.loads((
-        Path(__file__).resolve().parents[1] / "prismaquant" / "tessera_runtime"
-        / "tessera_serving_runtime_pin.json"
-    ).read_text(encoding="utf-8"))
-
+def test_server_environment_allowlist_tracks_python_and_nccl():
     assert serve_fingerprint.SERVER_ENV_ALLOWLIST == (
         "PYTHONPATH",
         "PYTHONSAFEPATH",
-        pin["serving_residency_env"],
         "NCCL_IB_DISABLE",
         "NCCL_SOCKET_IFNAME",
         "NCCL_IB_HCA",
@@ -167,7 +136,7 @@ def test_an_unset_fabric_projects_exactly_as_before_the_fabric_names_joined(
 
     The allowlist grew, but the projection records only names that are SET. A
     process with no NCCL variables must therefore produce the same `values`
-    mapping under the new allowlist as under the old three-name one --
+    mapping under the new allowlist as under the two-name one --
     otherwise every existing single-box receipt would stop comparing against a
     new one. Setting one of them must then move it, or the names would be
     recorded without being able to distinguish anything.
@@ -179,7 +148,7 @@ def test_an_unset_fabric_projects_exactly_as_before_the_fabric_names_joined(
     pids = [os.getpid()]
 
     before = serve_fingerprint.server_environment_snapshot(
-        pids, names=("PYTHONPATH", "PYTHONSAFEPATH", "TESSERA_SERVE_MODE"))
+        pids, names=("PYTHONPATH", "PYTHONSAFEPATH"))
     unset = serve_fingerprint.server_environment_snapshot(
         pids, names=serve_fingerprint.SERVER_ENV_ALLOWLIST)
     assert before["values"] == unset["values"]
@@ -254,7 +223,7 @@ def test_live_manifest_reads_verified_launch_and_environment(proc_mount_table, m
         directory = proc / str(pid)
         (directory / "comm").write_text(command[0] + "\n")
         (directory / "cmdline").write_bytes(os.fsencode("\0".join(command) + "\0"))
-        (directory / "environ").write_bytes(b"TESSERA_SERVE_MODE=resident\0UNLISTED=value\0")
+        (directory / "environ").write_bytes(b"NCCL_IB_DISABLE=1\0UNLISTED=value\0")
         (directory / "exe").symlink_to("/usr/bin/vllm")
         (directory / "ns").mkdir()
         (directory / "ns/pid").symlink_to("pid:[fixture]")
@@ -307,7 +276,7 @@ def test_live_manifest_reads_verified_launch_and_environment(proc_mount_table, m
             environment = manifest["server_process_environment"]
             assert environment["readable_pids"] == [27, 28]
             assert environment["consistent"] is True
-            assert manifest["pq_env"] == environment["values"] == {"TESSERA_SERVE_MODE": "resident"}
+            assert manifest["pq_env"] == environment["values"] == {"NCCL_IB_DISABLE": "1"}
         with pytest.raises(ValueError, match="complete auto-discovered vLLM process set"):
             serve_fingerprint.collect_manifest(pids=[os.getpid()], launch_argv=argv)
         with pytest.raises(ValueError, match="launch argv differs"):

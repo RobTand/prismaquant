@@ -33,7 +33,7 @@ PB266 already carries updated RDMA probe evidence and recommends waiting for rec
 | #199 | Automate recurring PrismaBuild issue triage and repair | fleet tools review | reviewed; see fleet tools report |
 | #200 | Find Rob’s installed GitHub CLI in the maintenance service | fleet tools review | reviewed; see fleet tools report |
 | #203 | Require issue-linked pull requests for main | fleet tools review | reviewed; see fleet tools report |
-| #204 | Dispatch full Tessera exports as verified layer campaigns | client/dispatch review | reviewed; no confirmed defect, see client report |
+| #204 | Dispatch full producer exports as verified layer campaigns | client/dispatch review | reviewed; no confirmed defect, see client report |
 | #207 | Give the supervisor a boot-time owner, not a five-minute poll | fleet tools review | reviewed; see fleet tools report |
 | #211 | Read a vanished worker offer as a box that left, not as a failure | core pool/admission | reviewed, no additional defect found |
 | #210 | Accept a sidebar-linked issue, and pin the check's action properly | fleet tools review | reviewed; see fleet tools report |
@@ -89,6 +89,6 @@ PB266 already carries updated RDMA probe evidence and recommends waiting for rec
 
 ## Surface reports and disposition
 
-- `prismabuild-client-dispatch-review.md`: client/Tessera source coverage, PR evidence limits, dismissed hypotheses.
+- `prismabuild-client-dispatch-review.md`: client and producer source coverage, PR evidence limits, dismissed hypotheses.
 - `prismabuild-fleet-tools-review.md`: fleet tooling coverage and PB303/PB304/PB306 evidence.
 - The main checkout remained dirty with its original owner’s edits; no production code was changed. Detached review snapshots and the two failing tests are retained as bounded, attributable evidence for triage. No merges.

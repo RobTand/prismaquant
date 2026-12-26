@@ -31,7 +31,7 @@ import pytest
 from prismaquant.streamed_boundary_artifacts import StreamedBoundaryArtifacts
 from prismaquant.joint_adjoint_checkpoints import adjoint_space, checkpoint_directory
 from prismaquant.stage_a_chain_resume import chain_state_path
-from prismaquant.tessera_joint_aura import HEAD_WALK_INPUT_KEYS
+from prismaquant.joint_head_walk_quanta import HEAD_WALK_INPUT_KEYS
 
 from test_stage_a_chain_resume import (  # noqa: F401  (autouse fixture)
     N_PROBES,

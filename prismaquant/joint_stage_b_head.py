@@ -25,15 +25,16 @@ staged whole-file reader. Nothing else under the campaign inputs is opened.
 """
 from __future__ import annotations
 
-from prismaquant import tessera_campaign_wire as campaign_wire
-
 import json
+import math
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
 from .cost_stage_checkpoint import canonical_json_bytes, canonical_json_sha256
 from .dev_mode import seal_check
 from .digests import bytes_sha256hex
+from .joint_head_walk_quanta import HEAD_WALK_INPUT_KEYS, PREPARED_SCHEMA
 from .joint_layer_quanta import HEAD_FILE_ROLES, HEAD_SLICE_SCHEMA, control_directory
 
 #: The calibration draw fields the quantum compares with the original full
@@ -67,6 +68,337 @@ def _seal(actual, expected, label, *, message=None):
 def _hex64(value) -> bool:
     return (type(value) is str and len(value) == 64
             and all(c in "0123456789abcdef" for c in value))
+
+
+def read_joint_stage_plan(path, digest, *, projection_runtime=True, defer_pool_reads=False):
+    """Check the bound Stage A/B inputs before a stage allocates a device."""
+    from .cost_stage_checkpoint import MAX_UNIT_IO_WORKERS
+    from .glm_source_derivative import normalize_source_derivative
+    from .joint_eval_panel import evaluation_execution, validate_panel_descriptor
+    from .joint_projection_backend import normalize_projection_backend, require_qualified_environment
+    from .joint_statistics_replay import operator_window_policy
+    from .exact_activation_contract import normalize_verified_activation_load
+    from .stage_inputs import bound, read_bound, source_prefetch
+    from .streamed_boundary_artifacts import check_boundary_storage
+
+    config = json.loads(read_bound({"path": str(path), "sha256": digest}, "joint stage plan"))
+    _same(config.get("schema"), "prismaquant.joint_aura.plan.v1", "joint stage plan schema")
+    _refuse(config.get("historical_encoder_reuse") is None, "historical encoder reuse is retired")
+    inputs = config.get("inputs")
+    _refuse(isinstance(inputs, dict), "joint stage plan requires an inputs block")
+    bindings = {key: inputs[key] for key in HEAD_WALK_INPUT_KEYS if key in inputs}
+    bindings["canonical_capture"] = config.get("canonical_capture")
+    for key in ("source_identity_cache", "source_digest_cache"):
+        if config.get(key) is not None:
+            bindings[key] = config[key]
+            if not defer_pool_reads:
+                bound(config[key], key)
+    for key, item in bindings.items():
+        _refuse(isinstance(item, dict) and set(item) == {"path", "sha256"}
+                and isinstance(item["path"], str) and isinstance(item["sha256"], str),
+                f"{key}: exactly a bound path/SHA256 pair is required")
+    source_prefetch(config)
+    execution = config["execution"]
+    normalize_source_derivative(execution.get("source_derivative"))
+    scope = config.get("source_scope")
+    _refuse(scope is None or isinstance(scope, str) and scope, "invalid source scope")
+    window = config.get("qualification_window")
+    if window is not None:
+        limits = {"max_capture_resident_bytes", "max_load_buffer_bytes", "workspace_reserve_bytes"}
+        _refuse(isinstance(window, dict) and set(window) == limits | {"schema"}
+                and window["schema"] == "prismaquant.joint_anchor_qualification.v1"
+                and all(type(window[k]) is int and window[k] > 0 for k in limits),
+                "invalid qualification window")
+    if normalize_verified_activation_load(config.get("capture_load_policy")) is not None:
+        _refuse(window is not None, "verified capture loading requires explicit qualification windows")
+    backend = normalize_projection_backend(execution.get("projection_backend"))
+    if projection_runtime and backend["name"] != "torch":
+        require_qualified_environment()
+    check_boundary_storage(execution.get("boundary_storage"))
+    policy = operator_window_policy(config)
+    if config.get("joint_eval") is not None:
+        validate_panel_descriptor(config["joint_eval"], n_samples=execution["n_calib_samples"],
+                                  seqlen=execution["calib_seqlen"],
+                                  artifact_sha256=config["calibration_input"]["sha256"])
+    if config.get("joint_eval_draw") is not None:
+        evaluation_execution(config)
+    if config.get("joint_eval") is not None or config.get("joint_eval_draw") is not None:
+        _refuse(policy is not None, "joint evaluation requires operator observation windows")
+        root = Path(config["output_root"]).resolve()
+        _refuse(Path(execution["boundary_storage"]["directory"]).resolve().is_relative_to(root),
+                "joint evaluation boundaries must belong to the output root")
+    workers = config.get("head_walk_workers")
+    _refuse(workers is None or type(workers) is int and 0 < workers <= MAX_UNIT_IO_WORKERS,
+            "invalid head walk worker count")
+    for key in ("file_hash_workers", "max_render_bytes", "max_gpu_bytes"):
+        value = config.get(key, 1 if key == "file_hash_workers" else None)
+        _refuse(type(value) is int and value > 0, f"positive {key} required")
+    for key in ("n_calib_samples", "calib_seqlen", "probe_microbatch", "n_probes"):
+        _refuse(type(execution.get(key)) is int and execution[key] >= (2 if key == "n_probes" else 1),
+                f"explicit positive {key} required")
+    _refuse(type(execution.get("seed_base")) is int, "explicit probe seed required")
+    _same(execution.get("token_scope"), "all", "full-draw joint token scope")
+    _same(execution.get("temperature"), 1.0, "joint probe temperature")
+    _same(execution.get("production_act_scales"), "0", "campaign optional activation clipping")
+    _refuse(config.get("profile_tool") in ("cprofile", "py-spy"), "explicit profiler required")
+    _refuse(type(config.get("min_free_gib")) in (int, float) and config["min_free_gib"] >= 0,
+            "nonnegative memory floor required")
+    return config
+
+
+def verify_stage_preparation(completion, *, plan_sha256, implementation_sha256,
+                             reader_identity, projection_backend):
+    """Check the exact reader and completion before using the sealed run inputs."""
+    _same(completion.get("schema"), PREPARED_SCHEMA, "prepared schema")
+    _same(completion.get("status"), "complete", "prepared completion")
+    _same(completion.get("reader_identity"), reader_identity, "prepared reader_identity")
+    _seal(completion.get("plan_sha256"), plan_sha256, "prepared plan_sha256")
+    _seal(completion.get("implementation_sha256"), implementation_sha256, "prepared implementation_sha256")
+    _seal(completion.get("projection_backend"), projection_backend, "prepared projection_backend")
+
+
+def _check_stage_encoder(digest):
+    raise ValueError("cannot verify a retired checkpoint encoder")
+
+
+def _stage_render_metadata(inputs, memo):
+    """Authenticate the census, row receipts, measured costs and checkpoint."""
+    import pickle
+    from .cost_stage_checkpoint import MANIFEST_SCHEMA, canonical_json_sha256_normalized
+    from .interned_json import load_json_file
+    from .render_cache_paths import require_injective_cache_filenames
+    from .stage_inputs import bound, bound_stat_fence
+
+    def fences():
+        return tuple((item["path"], item["sha256"], bound_stat_fence(Path(item["path"])))
+                     for item in (inputs[k] for k in HEAD_WALK_INPUT_KEYS))
+
+    before = fences()
+    if memo is not None and memo.get("fences") == before and memo["inputs"] == inputs:
+        return memo["catalog"]
+    paths = {k: bound(inputs[k], k) for k in HEAD_WALK_INPUT_KEYS}
+    census = json.loads(paths["census"].read_bytes())
+    plan = json.loads(paths["campaign_plan"].read_bytes())
+    _same(plan["schema"], "prismaquant.pact_campaign_plan.v1", "campaign plan schema")
+    _same(Path(plan["census"]).resolve(), paths["census"].resolve(), "campaign census")
+    _same(paths["campaign_receipts"].resolve(), paths["campaign_plan"].resolve().with_name("receipts.json"),
+          "campaign receipts")
+    receipts = json.loads(paths["campaign_receipts"].read_bytes())
+    rows = plan["rows"]
+    _refuse(len(rows) == len(receipts["rows"]) == len({r["row_id"] for r in rows})
+            and receipts["returncode"] in (0, "0")
+            and all(row["rc"] in (0, "0", "-", "") for row in receipts["rows"]),
+            "incomplete campaign row receipts")
+    owners, groups = {}, {}
+    for row in rows:
+        root = Path(row["dir"]).resolve() / "cache"
+        for name in row["members"]:
+            _refuse(name not in owners, f"duplicate source unit {name}")
+            owners[name] = root
+        for group in row["groups"]:
+            _refuse(group not in groups and set(census["anchor_groups"][group]) <= set(row["members"]),
+                    f"invalid group membership for {group}")
+            groups[group] = row["row_id"]
+    _same(owners.keys(), census["unit_shapes"].keys(), "complete census roster")
+    _same(groups.keys(), census["anchor_groups"].keys(), "complete census groups")
+    _same((len(owners), len(groups)), (inputs["required_source_units"], inputs["required_campaign_groups"]),
+          "declared campaign coverage")
+    payload = pickle.loads(paths["merged_cost"].read_bytes())
+    _same(payload["schema"], "prismaquant.pact_campaign_cost.v1", "measured cost schema")
+    _same(payload["currency"], "output_mse_under_route_activation_contract", "measured cost currency")
+    provenance = payload["provenance"]
+    _refuse(provenance.get("stopped_early") is False and plan["model"] == census["model"] == provenance["model"],
+            "incomplete or foreign campaign")
+    _same(provenance["campaign_fanout"]["rows"], {r["row_id"]: sorted(r["groups"]) for r in rows}, "fanout")
+    _same(payload["costs"].keys(), owners.keys(), "measured cost roster")
+    manifest = load_json_file(paths["merged_checkpoint"])
+    _same(fences(), before, "stage inputs changed during intake")
+    _same(manifest["schema"], MANIFEST_SCHEMA, "checkpoint schema")
+    _same(manifest["stage"], RENDER_JOURNAL_STAGE, "checkpoint stage")
+    identity = manifest["identity"]
+    _same(canonical_json_sha256_normalized(identity, where="render catalog"), manifest["identity_sha256"],
+          "checkpoint identity")
+    _same(identity["campaign_schema"], payload["schema"], "checkpoint cost schema")
+    _same(identity["currency"], payload["currency"], "checkpoint currency")
+    _same(identity["units"].keys(), owners.keys(), "checkpoint source roster")
+    _same(sorted(item["qname"] for item in manifest["units"]), sorted(owners), "checkpoint unit roster")
+    _refuse(_hex64(identity.get("prismaquant_source_sha256")), "missing checkpoint source identity")
+    _check_stage_encoder(identity["encoder_source_sha256"])
+    formats, coordinates = {}, {}
+    for name, root in owners.items():
+        measured = sorted(fmt for fmt, row in payload["costs"][name].items()
+                          if row.get("output_mse_measured") is True)
+        _refuse(measured and set(measured) <= set(identity["units"][name]["menu"]),
+                f"{name}: no measured candidates or candidate outside the menu")
+        formats[name] = (*measured, "BF16")
+        coordinates.setdefault(root, []).extend((name, fmt) for fmt in measured)
+    for root, pairs in coordinates.items():
+        require_injective_cache_filenames(pairs, where=str(root))
+    catalog = census, payload, manifest, owners, formats
+    if memo is not None:
+        memo.update(inputs=dict(inputs), catalog=catalog, fences=before, loads=memo.get("loads", 0) + 1)
+    return catalog
+
+
+RENDER_JOURNAL_STAGE = "PACT campaign"
+
+
+def read_render_metadata_file(path, before, label, *, check_path=None):
+    """Read regular metadata under one descriptor and path identity."""
+    import stat
+    from .file_identity import file_stat_signature
+
+    signature = file_stat_signature(before)
+    _refuse(stat.S_ISREG(before.st_mode) and before.st_nlink == 1, f"{label} must be a regular file with one link")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+        _same(file_stat_signature(os.fstat(source.fileno())), signature, label)
+        raw = source.read(before.st_size)
+        _same((len(raw), file_stat_signature(os.fstat(source.fileno()))), (before.st_size, signature), label)
+    _same(file_stat_signature((check_path or path).stat()), signature, label)
+    return raw
+
+
+def read_stage_renders(inputs, *, workers=1, scope=None, metadata_memo=None, defer_origins=None):
+    """Read the measured catalog. A scoped walk reads metadata only."""
+    from .cost_stage_checkpoint import MAX_UNIT_IO_WORKERS, _drive_ordered_units, _load_unit, unit_path
+    from .joint_catalog_extension import admitted_hessian_capture_seals, attach_candidate_overlay, hessian_references
+    from .joint_head_walk_quanta import merged_checkpoint_parts
+    from .render_cache_paths import cache_weight_filename
+    from .stage_inputs import bound_stat_fence
+
+    _refuse(type(workers) is int and 1 <= workers <= MAX_UNIT_IO_WORKERS, "invalid render reader count")
+    census, payload, manifest, owners, formats = _stage_render_metadata(inputs, metadata_memo)
+    names = sorted(owners)
+    if scope is not None:
+        _refuse("candidate_overlay" not in inputs, "scoped reads require a base catalog")
+        lo, hi = scope
+        _refuse(0 <= lo < hi <= len(names), "render scope is outside the roster")
+        names = names[lo:hi]
+    parts = merged_checkpoint_parts(inputs["merged_checkpoint"]["path"])
+    _refuse(all(parts / row["file"] == unit_path(parts, row["qname"]) for row in manifest["units"]),
+            "noncanonical checkpoint unit path")
+    costs = {name: {fmt: payload["costs"][name][fmt] for fmt in formats[name][:-1]} for name in names}
+    provenance = payload["provenance"]
+    hessian = provenance["hessian"]
+    seals = admitted_hessian_capture_seals(costs, references=lambda: hessian_references(payload))
+    cells = {}
+
+    def journal(name):
+        state = _load_unit(unit_path(parts, name), stage=RENDER_JOURNAL_STAGE, qname=name,
+                           identity_sha256=manifest["identity_sha256"])
+        _same(state.keys() - {"unservable"}, {"anchors", "wire_records"}, f"{name} journal fields")
+        return state
+
+    def load(name):
+        unit = manifest["identity"]["units"][name]
+        _same(unit["weight"]["shape"], census["unit_shapes"][name], f"{name} source shape")
+        state = journal(name)
+        records = state["wire_records"]
+        _same(sorted(a["format_name"] for a in state["anchors"]), sorted(costs[name]), f"{name} measured roster")
+        _same(records.keys(), costs[name].keys(), f"{name} receipt roster")
+        result = {}
+        for anchor in state["anchors"]:
+            fmt = anchor["format_name"]
+            row, record = costs[name][fmt], records[fmt]
+            label = f"{name}@{fmt}"
+            _refuse(row["cost_source"] == "campaign_measured" and row["cost_provenance"] == "measured"
+                    and row["currency"] == payload["currency"], f"{label} is not a measured row")
+            _refuse(type(anchor["dloss"]) in (float, int) and math.isfinite(anchor["dloss"])
+                    and anchor["dloss"] >= 0, f"{label} has an invalid measured loss")
+            _same(row["output_mse"], anchor["dloss"], f"{label} measured loss")
+            for key in ("activation_contract", "activation_quantized", "input_global_scale", "wire_bytes"):
+                _same(row.get(key), anchor.get(key), f"{label} {key}")
+            if anchor.get("input_global_scale") is not None:
+                _same(anchor["input_global_scale"], unit.get("input_global_scale"), f"{label} checkpoint scale")
+                _same(anchor["input_global_scale"], provenance["activation_static_scales"]["units"].get(name),
+                      f"{label} measured scale")
+            source = record["identity"]
+            _same(row["rate_family"], anchor["family"], f"{label} measured family")
+            _same(row["body_rate_q256"], anchor["body_rate_q256"], f"{label} measured rate")
+            _same(source["recipe"]["q256"], anchor["body_rate_q256"], f"{label} recorded rate")
+            _refuse(anchor["qname"] == name == source["unit"] and source["source"] == unit["weight"]
+                    and source["encoder_source_sha256"] == manifest["identity"]["encoder_source_sha256"],
+                    f"{name}@{fmt}: different recorded source")
+            evidence = row["hessian_identity"]
+            _same(evidence["applied"], anchor["hessian_applied"], f"{name} Hessian applicability")
+            for field in ("supplied", "capture_sha256", "text_sha256", "fit_ids_sha256", "fit_tokens"):
+                if field != "capture_sha256" or evidence.get(field) not in seals:
+                    _same(evidence.get(field), hessian.get(field), f"{name} measured Hessian {field}")
+            if anchor["hessian_applied"]:
+                _same(source["calibration"]["hessian"], unit["hessian"], f"{name} recorded Hessian")
+            else:
+                _same(source.get("calibration"), None, f"{name} unexpected Hessian")
+            render = owners[name] / cache_weight_filename(name, fmt)
+            _refuse(render.is_file(), f"{name}@{fmt}: prepared render is missing")
+            result[name, fmt] = {"render": str(render), "record": record, "anchor": anchor}
+        return result
+
+    _drive_ordered_units(names, load, lambda _, rows: cells.update(rows), workers=workers)
+
+    payload_ids = None
+
+    def payload_files(name):
+        paths = [owners[name] / cache_weight_filename(name, fmt) for fmt in formats[name][:-1]]
+        for record in journal(name)["wire_records"].values():
+            leaf = record["file"]
+            _refuse(Path(leaf).name == leaf and leaf not in ("", ".", ".."), f"{name} invalid payload path")
+            paths.append(Path(provenance["wire_dir"]) / leaf)
+        identities = set()
+        for path in paths:
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                continue
+            identities.add((info.st_dev, info.st_ino))
+        return identities
+
+    def exclude_payload(info, label):
+        nonlocal payload_ids
+        if payload_ids is None:
+            identities = set()
+            _drive_ordered_units(sorted(owners), payload_files, lambda _, ids: identities.update(ids), workers=workers)
+            payload_ids = identities
+        _refuse((info.st_dev, info.st_ino) not in payload_ids, f"{label} names a payload")
+
+    def origin(pair):
+        name, fmt = pair
+        cell = cells[pair]
+        marker = Path(cell["render"] + ".render_origin.json")
+        try:
+            info = marker.lstat()
+        except FileNotFoundError:
+            return "encoded"
+        if scope is not None:
+            exclude_payload(info, str(marker))
+        render = Path(cell["render"])
+        try:
+            before = bound_stat_fence(render)
+            stamp = json.loads(read_render_metadata_file(marker, info, str(marker)))
+            _same(bound_stat_fence(render), before, f"{name}@{fmt}: prepared render changed")
+        except FileNotFoundError as exc:
+            raise HeadSliceRefused(f"{name}@{fmt}: prepared render is missing or its marker disappeared") from exc
+        _refuse(stamp.get("schema") == "prismaquant.joint_aura.render_origin.v1"
+                and stamp["render_origin"] == "synthesized_from_wire" and stamp["unit"] == name
+                and stamp["format_name"] == fmt and stamp["wire_sha256"] == cell["record"]["blob_sha256"],
+                f"{marker} names a different render")
+        return stamp["render_origin"]
+
+    def origins():
+        _drive_ordered_units(list(cells), origin, lambda pair, value: cells[pair].update(render_origin=value),
+                             workers=workers if scope is None else 1)
+
+    if defer_origins is None:
+        origins()
+    else:
+        _refuse(scope is not None, "sample requires a scoped base catalog")
+        defer_origins(origins, exclude_payload)
+    data = SimpleNamespace(inputs=dict(inputs), census=census, payload=payload, manifest=manifest, cells=cells,
+                           formats_by_qname={name: formats[name] for name in names}, head_walk_workers=workers,
+                           unit_scope=scope)
+    if inputs.get("candidate_overlay") is not None:
+        _refuse(metadata_memo is None, "candidate overlays require an independent catalog read")
+        attach_candidate_overlay(data, inputs["candidate_overlay"])
+    return data
 
 
 def head_slice_bytes(head_slice) -> bytes:
@@ -110,26 +442,19 @@ def build_head_slices(*, config, plan_sha256, prepared, completion,
                       implementation_sha256):
     """Run the campaign-level head gates once and cut one slice per layer.
 
-    ``data`` is the completed ``load_measured_anchor_input`` over the plan's
-    inputs, read with the options a quantum used (existing renders required,
-    payloads unverified, the plan's historical encoder allowance).
+    The catalog carries the bound roster and existing renders.
     ``prepared`` is the prepared completion's path/sha256 binding,
     ``completion`` its parsed document and ``production_cache`` its loaded
     PWC. Every check the quantum ran against the whole campaign runs here,
     once; the per-layer facts it used go into the slice. Returns
     ``{layer: slice}``.
     """
-    from .tessera_joint_aura import (
-        PREPARED_SCHEMA, _prepare_file_read_bound, _prepared_digest_recorded)
+    from .production_weight_cache import render_read_bound
 
     where = "Stage B head slice producer"
     _same(completion.get("schema"), PREPARED_SCHEMA, f"{where}: prepared schema")
     _same(completion.get("status"), "complete", f"{where}: prepared completion")
-    # Dev mode records a plan drift exactly as the quantum's own prepared
-    # check does; certified mode refuses it.
-    if not _prepared_digest_recorded("plan_sha256", completion.get("plan_sha256"),
-                                     plan_sha256):
-        _same(completion.get("plan_sha256"), plan_sha256, f"{where}: prepared plan")
+    _seal(completion.get("plan_sha256"), plan_sha256, f"{where}: prepared plan")
     _same(config["model"], data.census["model"], f"{where}: requested source model")
     _same(data.census.get("attention_implementation"), "eager",
           f"{where}: qualified source attention")
@@ -146,10 +471,16 @@ def build_head_slices(*, config, plan_sha256, prepared, completion,
     cells = set(data.cells)
     _same(cells, set(production_cache.weights), f"{where}: PWC render roster")
     verified = production_cache.metadata["verified_cells"]
-    for pair in cells:
+    _same(set(verified), cells, f"{where}: verified render roster")
+    for pair, cell in data.cells.items():
+        _same(production_cache.weights[pair], cell["render"], f"{where}: {pair} render path")
+        _same(verified[pair]["render_origin"], cell["render_origin"], f"{where}: {pair} render origin")
+        _same(verified[pair]["wire_sha256"], cell["record"]["blob_sha256"], f"{where}: {pair} source receipt")
+        if "render_file_sha256" in cell:
+            _same(verified[pair]["render_file_sha256"], cell["render_file_sha256"], f"{where}: {pair} digest")
         _refuse(_hex64(verified[pair].get("render_file_sha256")),
                 f"{where}: {pair} has no prepared render digest")
-    max_render = _prepare_file_read_bound(
+    max_render = render_read_bound(
         data, max_render_bytes=config["max_render_bytes"])
     draw = data.payload["provenance"]["hessian"]["calibration_identity"]
     calibration_identity = {name: draw.get(name)
@@ -343,7 +674,7 @@ def load_quantum_head(config, *, record, head_slice, files, completion,
                       projection_backend, progress_phase=None):
     """The quantum's head intake from its sealed slice (PQ #1010).
 
-    Replaces ``load_measured_anchor_input`` and the per-quantum policy
+    Replaces the full catalog read and the per-quantum policy
     re-derivations in ``run_layer_quantum``. ``completion`` is the parsed
     prepared completion (:func:`read_prepared_head`). Reads, in order: the
     calibration draw, the production pickle and -- when the
@@ -356,10 +687,6 @@ def load_quantum_head(config, *, record, head_slice, files, completion,
     from .calibration_data import load_calibration_input
     from .production_weight_cache import ProductionWeightCache
     from .joint_run_progress import log_progress
-    from .tessera_joint_aura import (
-        _prepared_digest_recorded, check_prepared_completion,
-        normalize_historical_encoder_reuse, require_prepared_digests,
-        resolve_encoder_source_reuse)
 
     intake = head_slice["intake"]
     # The policy re-derivations ran under the producer's package, so the
@@ -367,10 +694,8 @@ def load_quantum_head(config, *, record, head_slice, files, completion,
     # completion does: certified mode refuses a different implementation,
     # dev mode records it.
     producer = head_slice["campaign"].get("producer_implementation_sha256")
-    if not _prepared_digest_recorded("implementation_sha256", producer,
-                                     implementation_sha256):
-        _same(producer, implementation_sha256, "head slice producer implementation")
-    completion = check_prepared_completion(
+    _seal(producer, implementation_sha256, "head slice producer implementation")
+    verify_stage_preparation(
         completion, plan_sha256=plan_sha256, implementation_sha256=implementation_sha256,
         reader_identity=reader_identity, projection_backend=projection_backend)
     _same(roster_sha256(completion["formats_by_qname"]),
@@ -381,13 +706,9 @@ def load_quantum_head(config, *, record, head_slice, files, completion,
            for name in intake["layer_formats"]},
           intake["layer_formats"], "head slice layer roster")
 
-    # The encoder seal is a fact about this executing package: compared
-    # here, under the plan's allowance, exactly as the walk compared it.
-    resolve_encoder_source_reuse(
-        intake["encoder_source_sha256"],
-        campaign_wire.require_checkpoint_identity_api().encoder_source_sha256(),
-        normalize_historical_encoder_reuse(config.get("historical_encoder_reuse")),
-        where="joint anchor checkpoint encoder source")
+    _refuse(config.get("historical_encoder_reuse") is None and not completion.get("encoder_source_reuse"),
+            "historical encoder reuse is retired")
+    _check_stage_encoder(intake["encoder_source_sha256"])
 
     execution = config["execution"]
     ids, calibration = load_calibration_input(
@@ -398,10 +719,6 @@ def load_quantum_head(config, *, record, head_slice, files, completion,
         _same(calibration["provenance"].get(name),
               intake["calibration_identity"].get(name), f"original full draw {name}")
 
-    _same(completion.get("schema"), "prismaquant.tessera_joint_aura.prepared.v3",
-          "prepared schema")
-    require_prepared_digests(completion, plan_sha256=plan_sha256,
-                             implementation_sha256=implementation_sha256)
     _same(completion.get("calibration_input"), calibration, "prepared calibration")
     _same(completion.get("production_cache", {}).get("sha256"),
           files["production_cache"]["sha256"], "prepared production pickle")

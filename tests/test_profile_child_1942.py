@@ -10,7 +10,7 @@ from tools.pq_profile_artifact import publish_profile
 
 
 def test_same_uid_launch_preserves_original_argv_and_has_no_attach_cutoff(tmp_path):
-    original = ['python3', '-u', '-m', 'prismaquant.tessera_campaign', '--out', 'original.pkl']
+    original = ['python3', '-u', '-m', 'prismaquant.calibration_capture', '--out', 'original.pkl']
     command = same_uid_profile_command('/pinned/py-spy', original, tmp_path/'profile', tmp_path/'status')
     assert command[0] == '/pinned/py-spy'
     assert '--pid' not in command and '--duration' not in command and 'sudo' not in command

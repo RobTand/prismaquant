@@ -261,7 +261,7 @@ def test_original_consumer_rejects_unrequested_compatibility_receipt():
 
 
 def test_incomplete_capture_refuses_before_any_producer_proof(tmp_path, monkeypatch):
-    from prismaquant import tessera_calibration_cache as cache
+    from prismaquant import calibration_capture_cache as cache
     capture = write_bound(tmp_path/'capture.json', {'schema': cache.SCHEMA, 'status': 'running'})
     value = dict(schema=compatibility.SCHEMA, version=derivative.VERSION, capture=capture,
                  derivative_identity_sha256=compatibility._digest({}), producer={}, forward_equivalence={})
@@ -315,22 +315,6 @@ def test_native_receipt_refuses_partial_or_changed_measured_evidence(mutation):
         result['primary_outputs'][0]['original_row'] = 511
     with pytest.raises(ValueError):
         compatibility._verify_native_schedule(result, diagnostic=False)
-
-
-def test_completed_capture_validation_is_not_replaced_with_runtime_overrides(tmp_path, monkeypatch):
-    from prismaquant import tessera_calibration_cache as cache
-    from prismaquant import tessera_joint_aura as bridge
-    model = torch.nn.Module()
-    capture = {'path': str(tmp_path/'capture.json'), 'sha256': 'a'*64}
-    data = SimpleNamespace(payload={'provenance': {'calibration_cache': capture}})
-    runner = SimpleNamespace(model=model, device='cpu')
-    monkeypatch.setattr(bridge, '_bound', lambda *_: tmp_path/'capture.json')
-    def original_validator(*args, **kwargs):
-        assert kwargs == {'expected_sha256': capture['sha256']}
-        raise RuntimeError('original producer/runtime gate retained')
-    monkeypatch.setattr(cache, 'require_capture_contract', original_validator)
-    with pytest.raises(RuntimeError, match='original producer/runtime gate retained'):
-        bridge.prepare_cache(runner, data, capture=capture, max_render_bytes=1024)
 
 
 def test_streamed_builder_checks_binding_and_shuts_down_on_refusal(monkeypatch):

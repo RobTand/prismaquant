@@ -20,11 +20,8 @@ class NoNumericalRuntime:
 sys.meta_path.insert(0, NoNumericalRuntime())
 import prismaquant
 from prismaquant import validate_pretrained_initialization_contract, validate_source_initialization_contract
-from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
-from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
-snapshot = installed_runtime_snapshot()
-assert snapshot.published_formats
-assert load_tessera_serving_runtime_pin().contract_sha256 == snapshot.sha256
+from prismaquant.pact_platform_tiers import allowed_formats_for_tier
+assert allowed_formats_for_tier("fp8", ["PQ_FP8_R1024"]) == ("PQ_FP8_R1024",)
 record = {'schema': 'prismaquant.pretrained_initialization.v1', 'scope': 'checkpoint_missing_state',
           'status': 'completed', 'transformers_version': 'owned'}
 assert validate_source_initialization_contract(record) == record
@@ -39,14 +36,14 @@ print('METADATA-OK')
     assert result.stdout.strip() == 'METADATA-OK'
 
 
-def test_wheel_and_sdist_ship_glm_ownership_declaration(tmp_path, monkeypatch):
+def test_wheel_and_sdist_ship_pqx_declaration(tmp_path, monkeypatch):
     from shutil import copyfile
     from zipfile import ZipFile
 
     from setuptools.build_meta import build_sdist, build_wheel
 
     root = Path(__file__).resolve().parents[1]
-    declaration = "prismaquant/lane_specs/glm_fused_ownership/prismaquant.tessera_lane.json"
+    declaration = "prismaquant/lane_specs/pqx.json"
     for source in (root / "pyproject.toml", root / "README.md", root / declaration):
         destination = tmp_path / source.relative_to(root)
         destination.parent.mkdir(parents=True, exist_ok=True)

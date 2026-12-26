@@ -10,7 +10,7 @@ from .stock_formats import canonical_stock_format_name as canonical_format_name
 
 # The rungs whose SERVED path is the FlashInfer/CUTLASS MXFP8 GEMM. An
 # explicit set rather than an ``MXFP8`` prefix test: MXFP8_UE8M0_G32 shares the
-# prefix but was built for the retired Gridbook collective, which read a
+# prefix but was built for the retired codebook collective, which read a
 # float8_e8m0fnu scale plane; it does not use this FlashInfer kernel.
 # The profile spec scopes the rule the
 # same way; this is the second guard, and the one a future spec edit would

@@ -2,14 +2,14 @@
   "argv": [
     "python3",
     "-m",
-    "tools.tessera_campaign_container",
+    "prismaquant.pact_campaign_container",
     "--spec",
     "{\"container\": {\"image\": \"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"env\": {\"LABEL\": \"\\u00e9\"}}",
     "--",
     "python3",
     "-u",
     "-m",
-    "prismaquant.tessera_campaign",
+    "prismaquant.pact_campaign",
     "--model",
     "\u00e9"
   ],

@@ -1,6 +1,6 @@
 """The source-projection check reads its tensor through the residency map (PQ #1529).
 
-``tessera_expert_projection.source_unit_weight`` is the read behind the Tessera
+``expert_projection.source_unit_weight`` is the read behind the PACT
 campaign's byte-for-byte source-projection check. It opened the declared shard
 with a raw ``safe_open``, so under a PrismaBuild residency map every other
 source read came off the stage while this one still read the pool.
@@ -19,7 +19,7 @@ from safetensors.torch import save_file
 from prismaquant.residency_map import (
     ENV_VAR, reset_residency_resolver_for_tests, residency_report,
 )
-from prismaquant.tessera_expert_projection import source_unit_weight
+from prismaquant.expert_projection import source_unit_weight
 from tests.staged_native_fixtures import bind, publish_inputs
 
 TENSOR = 'model.layers.0.mlp.experts.0.gate_proj.weight'

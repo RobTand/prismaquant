@@ -237,7 +237,7 @@
     }
   },
   "archive": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/derivative-image-build-03/corrected-image.tar",
+    "path": "corrected-image.tar",
     "sha256": "f68f0cced8285711895a43c9e7ab7d9f3bfa00d737b2d1e4f21d608ff0c2b0af"
   },
   "image": "prismaquant-glm-derivative:causal-exp-v1-20260908"

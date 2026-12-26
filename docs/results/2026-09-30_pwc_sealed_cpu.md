@@ -22,7 +22,7 @@ The same driver creates a BF16 `[2048, 65536]` tensor (268435456 bytes), stores
 one 268437033-byte Torch shard, then performs four real PWC get/drop iterations
 in a fresh measured process. The creator exits before measurement. Both runs
 use Python 3.12.3, Torch 2.11.0+cu130, one native and one interop thread, the
-current b40c93cb Tessera pin, and local ext2/ext3 action scratch. CUDA is hidden
+current b40c93cb producer pin, and local ext2/ext3 action scratch. CUDA is hidden
 and remains uninitialized.
 
 This is an artificial local-file fixture, not a model, NFS workload, cgroup
@@ -141,8 +141,8 @@ These historical recipes specify the task worktree and are evidence, not an
 instruction to repeat completed measurements. Each profiling action uses the
 same `pwc-sealed-profile.py` and `pwc-sealed-profile-orchestrate.py`, with
 `--tag gb10 --priority -10 --timeout-s 120 --cpus 1 --demand mem_gb=4`, bounded
-OMP/MKL/OpenBLAS threads, and the main-matching interpreter
-`/home/rob/venvs/pq-pb059953bc-tessera-b40c93cb/bin/python`.
+OMP/MKL/OpenBLAS threads, and
+the Python environment with build pins `059953bc` and `b40c93cb`.
 
 Raw profile logs, complete cProfile functions and status/I/O snapshots,
 verified result metadata and full Netdata series are retained as

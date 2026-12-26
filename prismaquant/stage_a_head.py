@@ -12,8 +12,7 @@ action wrote it after walking the same plan-bound inputs. Stage A binds the
 completion by digest (``--prepared-sha256``) and refuses one prepared under
 another plan.
 
-Before #1051, Stage A walked the whole anchor catalog again to re-derive them
-(``tessera_joint_aura.load_measured_anchor_input``). On GLM-5.3 (R12) the walk
+Before #1051, Stage A read the full anchor catalog again. On GLM-5.3 (R12) the walk
 took about 78 minutes, and its reads were 36,428 of the head phase's 36,441
 data-manifest entries (8.10 of 10.97 GB) that the render-free capture never
 uses: the five plan inputs it binds and the merged checkpoint's 36,423 unit
@@ -80,9 +79,8 @@ def _record(prepared, *, walked, units, measured_cells) -> dict:
 def prepared_head(completion, *, prepared, calibration) -> StageAHead:
     """The head from a prepared completion that already passed its preflight.
 
-    ``completion`` is the parsed completion that
-    ``tessera_joint_aura.check_prepared_completion`` returned for the bytes
-    ``prepared`` pins; the caller has also compared its ``plan_sha256``.
+    The caller checked the digest of the prepared bytes and compared the
+    parsed completion's ``plan_sha256``.
     ``calibration`` is the calibration record Stage A loaded, and must equal
     the completion's.
     """

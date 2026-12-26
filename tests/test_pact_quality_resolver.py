@@ -17,7 +17,7 @@ from prismaquant.pact_quality_resolver import (
 )
 
 UNIT = "model.layers.0.self_attn.q_proj"
-CONTEXT = dict(family="TESSERA_E2M1_K2", layout="tight", served_structure="dense",
+CONTEXT = dict(family="PQ_FP4", layout="tight", served_structure="dense",
                served_recipe={"body": "WINDOW", "span": 2}, activation_contract="w4a4-nvfp4-e2m1-group16-ue4m3")
 B2 = "square_per_sequence_then_sum"
 RATES = (384, 512, 640)
@@ -50,7 +50,7 @@ def signed_row(q, activation, residual, *, sequences=1, seed=42, arithmetic_scop
                 "source_weight": {**weights, "content_sha256": "a" * 64},
                 "rendered_weight": {**weights, "content_sha256": f"{q:064x}"},
                 "activation": {"schema": "prismaquant.joint_aura.activation.v1",
-                               "quantizes_input": family != "TESSERA_BF16_K1",
+                               "quantizes_input": family != "PQ_BF16",
                                "activation_max_abs": 2.0, "input_global_scale": 1.0},
                 "arithmetic": arithmetic, "probe_identity_sha256": joint_identity_sha256(probe)}
     components = [dict(activation=float(a), weight=float(w) - 0.5, mixed=0.5, total=float(a + w))
@@ -287,7 +287,7 @@ def test_identical_nonzero_draws_keep_the_measured_price_and_published_probe_err
 
 
 def test_route_owns_the_contract_and_unquantized_routes_refuse_positive_activation_energy():
-    family = "TESSERA_BF16_K1"
+    family = "PQ_BF16"
     context = {k: v for k, v in CONTEXT.items() if k != "activation_contract"} | {"family": family}
     for activation in (0, 1):
         rows = {q: signed_row(q, (activation, 0), (w, 0), family=family) for q, w in zip(RATES, (4, 2, 1))}

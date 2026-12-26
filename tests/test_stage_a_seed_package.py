@@ -21,7 +21,7 @@ from typing import NamedTuple
 import pytest
 
 from prismaquant.stage_a_chain_seed import load_seed_spec
-from prismaquant.tessera_joint_aura import HEAD_WALK_INPUT_KEYS
+from prismaquant.joint_head_walk_quanta import HEAD_WALK_INPUT_KEYS
 
 from test_layer_major_boundary_capture import draw
 from test_stage_a_chain_seed import N_PROBES, THREE, TWO, _manifest, _pin, _source

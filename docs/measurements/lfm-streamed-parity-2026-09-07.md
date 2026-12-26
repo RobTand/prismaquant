@@ -43,7 +43,7 @@ The original tolerance remains `atol=rtol=2^-6`; the observed error is zero.
   experts per MoE layer and top-k 4. Source `model.safetensors` SHA256:
   `c9b9e3c4b3be50b576e6da8c02de1b4223614ffe131d812abf92bb84421f6217`.
 - Input: the first row only of
-  `/mnt/shared/tessera-measurements/pq300-batch-20260907/capture/calibration_tokens.safetensors`.
+  `pq300-batch-20260907/capture/calibration_tokens.safetensors`.
   File SHA256: `6b8fe5e0de9f509059f71d151f3e20c45a4fb57e391c8b06a502cefbcc94c98a`.
   That file holds the retained WT2 train 32-by-512 draw, seed 0. This gate does
   not certify every calibration sequence or expert coverage.
@@ -56,7 +56,7 @@ The original tolerance remains `atol=rtol=2^-6`; the observed error is zero.
 ## Validation and retained evidence
 
 All tests and GPU runs used PrismaBuild. Evidence root:
-`/mnt/shared/tessera-measurements/lfm-streamed-parity-20260907/`.
+`lfm-streamed-parity-20260907/`.
 The JSON captures contain per-layer comparisons, head/buffer comparisons, actual
 model-load descriptor, actual backend, toolchain and CPU affinity. `receipts/`
 retains terminal status, logs, cleanup and checked CAS result receipts. `harness/`
@@ -104,7 +104,7 @@ this correction does not rewrite those historical files.
 A separate artifact-writing caller in compressed-tensors export still omits
 buffer precision metadata. It is recorded as
 [#311](https://github.com/RobTand/prismaquant/issues/311), with the missing
-artifact/stock-vLLM serving gate stated explicitly. It is outside this Tessera
+artifact/stock-vLLM serving gate stated explicitly. It is outside this producer
 source-parity delivery.
 
 Evidence manifest: 26 retained files, SHA256

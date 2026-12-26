@@ -100,7 +100,7 @@ generation output, observed speculation, supplied compilation JSON, resolved
 compilation and operator settings, and every rank's image and transport.
 An NCCL environment request is not an observed transport.
 
-`serve_scope` names image, model-config digest, Tessera-source digest,
+`serve_scope` names image, model-config digest, runtime source digest,
 compilation configuration, speculative-token count, maximum model length,
 maximum concurrency, tensor-parallel degree, and fabric. The verifier hashes
 the real artifact's `config.json`, then calls the lane's shared population,
@@ -108,10 +108,8 @@ numerical-equality, and capture/replay verifier. Only source provenance uses the
 development seal policy. Byte integrity and the other scope comparisons always
 refuse on disagreement.
 
-The currently pinned Tessera verifier lacks the required shared population API.
-It therefore cannot qualify a graph slot through this path. A compatible
-metadata fixture establishes consumer behavior only. The runtime pin and
-independent allocation, export, serving, and publication gates still apply.
+Require the shared population check before accepting graph evidence.
+A metadata fixture can only establish consumer behavior.
 Missing original producer records or real release evidence remain refusals.
 
 The compressed-tensors smoke accepts `--graph-receipt`, an explicit
@@ -125,21 +123,12 @@ observations cannot fill the original `graph_observation` producer linkage.
 Above one rank, the current native worker observer refuses because it cannot
 observe the actual NCCL transport. Changing `NCCL_IB_DISABLE` cannot supply it.
 
-To replay the synthetic numerical tests with separately reviewed metadata,
-seal a `git archive` containing that external Tessera commit's `src/tessera`
-and `pyproject.toml`. Run `tools/check_graph_receipt_metadata.py` as an
-admitted Flux job with `--archive`, `--sha256`, and `--commit`, declaring the
-archive as a job input. The tool verifies the archive bytes, Git commit,
-import origin, and shared population API before running the numerical tests.
-This test dependency does not adopt that commit as the production runtime pin.
-
 ## Uniform control
 
-The lane spec now names the existing external Tessera accountant and
-`shipcard_cli fill-control`. Declare the control family/rule and byte slack
-before measurement, build the byte-matched arm, serve both under the same
-teacher/calibration/runtime protocol, then preserve the accountant's block
-and the control's own gold record. This command can ingest the resulting
+Declare the control family, rule and byte slack in advance. Then use the same
+teacher, calibration and runtime for the byte-matched arm and the candidate.
+Keep both the byte accounting and the control's own gold record.
+Use `shipcard_cli fill-control` to ingest the resulting
 `uniform_control.json` record without rewriting it. A4/A8 arm labels or
 pairwise KL do not establish matched bytes; a missing measurement stays
 missing. Neither this adapter nor the lane declaration creates an override.

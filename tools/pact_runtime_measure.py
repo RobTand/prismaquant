@@ -8,100 +8,24 @@ from statistics import mean
 import os
 
 from prismaquant.pact_campaign_plan import (
-    deployed, dispatched_modules, is_output_head, local_geometry, merged_file_binding, require_export_damping,
-    require_export_window_source, require_launch_geometry, require_tessera_plan,
+    deployed, dispatched_modules, is_output_head, local_geometry, merged_file_binding,
+    require_export_window_source, require_launch_geometry, wire_damping_policy,
 )
-from prismaquant.campaign_container_spec import (
-    NATIVE_LIBRARY_RECORD_ENV,
-    TESSERA_BUILT_SHA256_ENV,
-    TESSERA_CONTRACT_TARGET,
-    TESSERA_IMAGE_COMMIT,
-    TESSERA_LOAD_BUILT_ENV,
-    TESSERA_LOAD_BUILT_TARGET,
-    verify_built_extensions_bank,
-)
-from prismaquant.pact_campaign_io import captured_trace, pinned_campaign_contract, readonly_files, require_export_image, require_plan_serving_image
-from prismaquant.pact_campaign_io import require_spark_host, runtime_result, serve_runtime_request, serving_cell_code
+from prismaquant.pact_campaign_io import captured_trace, plan_serving_image, readonly_files, require_export_image
+from prismaquant.pact_campaign_io import require_spark_host, runtime_result, serve_runtime_request
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
-from prismaquant.pact_campaign_io import measured_environment, campaign_label, pin, read_pin, require, source_model_config, write
+from prismaquant.pact_campaign_io import measured_environment, read_pin, require, source_model_config, write
 from prismaquant.pact_campaign_roles import validate_serving_targets
 from prismaquant.pact_campaign_ranks import campaign_rank_count, require_collective_bytes, require_expert_ranks
 from tools.pact_runtime_live import TraceIndex, live_probe_worker, worker_action
 
 
-def launch_agreement(contract, scope, op, phase, fmt, record, image, *, measured=False, m=None, cells=None):
-    from prismaquant.pact_campaign_io import evidence_admitted_cells
-    from tessera.serving import scheme
-    from tessera.export_serving import PAYLOAD_FAMILY_BY_ROUTE, cell_covers_rung
-    from tessera.serving.contract import cell_executes, cell_matches_runtime, cell_residency_modes
-
-    route = next(r for r, family in PAYLOAD_FAMILY_BY_ROUTE.items() if family == op.family)
-    regime = scheme.regime_of_m(scope.phases[phase].M if m is None else m)
-    pair = record["symbol"], record["decoder"]
-    require(op.launches[phase] == pair and record["state"] == "served" and record["reason"] is None,
-            f"unserved or different launch for {phase}/{fmt}")
-    allowed = scheme.launch_pairs(route, structure=op.structure, mode="resident", regime=regime, include_experimental=True)
-    require(pair in allowed or (op.structure == "routed_moe" and (scheme.moe_census_symbol_base(pair[0]), pair[1]) in allowed),
-            f"dispatcher differs at {phase}/{fmt}")
-    definition = next(f for f in contract["formats"] if f["family"] == op.family)
-    rung, = set(op.reference_rungs)
-    if cells is None:
-        cells = evidence_admitted_cells(contract)
-    graph_mode = getattr(scope, "graph_mode", "none")
-    matched = [c["id"] for c in cells
-               if c["platform"] == record["platform"] and (c["structure"], c["family"], c["regime"]) == (op.structure, op.family, regime)
-               and cell_matches_runtime(c, image=image, execution_mode=scope.execution_mode,
-                                        activation_contract=op.activation_contract, graph_mode=graph_mode)
-               and "resident" in cell_residency_modes(c) and not c.get("predicates")
-               and cell_covers_rung(c, rung, definition)
-               and ("@" not in fmt or c.get("activation_contract") == op.activation_contract)
-               and pair in cell_executes(c, q256=rung, entry=definition)]
-    result = dict(current_dispatcher_supported=True, strict_qualified_cell_match=bool(matched), cell_ids=matched)
-    if measured:
-        from tessera.serving.census import cell_launch_agreement
-
-        name, = op.modules
-        agreement, problems = cell_launch_agreement(
-            {phase: {name: record}}, cells=cells, formats=contract["formats"], phase_regimes={phase: regime},
-            platform=record["platform"], rungs_by_module={name: rung}, families_by_route=PAYLOAD_FAMILY_BY_ROUTE,
-            structure=op.structure, runtime_image=image, execution_mode=scope.execution_mode,
-            activation_contract=op.activation_contract, graph_mode=graph_mode,
-            symbol_alias=scheme.moe_census_symbol_base if op.structure == "routed_moe" else None)
-        result.update(agreement=agreement, problems=problems, platform=record["platform"], raw_launch=pair,
-                      match_mode="literal_image_and_routed_alias" if op.structure == "routed_moe" else "literal_image_and_launch")
-    return result
-
-
-def capture_price_checks(contract, census, modules, plan, image):
-    from dataclasses import replace
-    from types import SimpleNamespace
-    from prismaquant.commingling_receipt import OperatorScope
-    from prismaquant.pact_campaign_io import evidence_admitted_cells
-
-    scope = SimpleNamespace(execution_mode=census["runtime"]["execution_mode"],
-                            graph_mode=census["runtime"].get("graph_mode", "none"))
-    cells = evidence_admitted_cells(contract)
-    checks = {}
-    for key, raw in census["operators"].items():
-        op = OperatorScope.parse(raw)
-        name, = op.modules
-        for phase, records in census["launch_records"].items():
-            coords = census["measurement"]["phases"][phase]
-            batch = len(coords["windows"])
-            m = batch if is_output_head(modules[name], plan) else batch * coords["context_length"]
-            for q, fmt in set(zip(op.reference_rungs, op.formats)):
-                match = launch_agreement(contract, scope, replace(op, reference_rungs=(q,)), phase, fmt,
-                                         records[name], image, measured=True, m=m, cells=cells)
-                checks.setdefault(key, {}).setdefault(phase, {})[fmt] = match
-    return checks
-
-
 def replay_price_census(request):
-    """Recheck captures that predate stored launch verdicts inside their serving image."""
+    """Replay captured prices with the serving image’s measured activation scales."""
     from prismaquant.pact_campaign_prices import assemble_prices
     from tools.pact_runtime_scales import operative_scales
     assemble_prices(request["spec"], Path(request["base"]), Path(request["output"]),
-                    launch_agreement, operative_scales, replay_recipe=request.get("replay_recipe"))
+                    operative_scales=operative_scales, replay_recipe=request.get("replay_recipe"))
 
 
 def is_compiled_decode_phase(graph_mode, *, batch_size, context_length):
@@ -198,7 +122,7 @@ def _expert_inventory(probe, stacks):
     local, roster, named = {}, {}, None
     for name, runtime in stacks.items():
         module = probe.live.get(name)
-        if module is None:  # A resident teacher dispatches no Tessera operator: find the stack as LiveProbe does.
+        if module is None:  # Find the resident teacher stack as LiveProbe does.
             named = named or dict(probe.model.named_modules())
             module = next((named[k] for k in (runtime + ".routed_experts", runtime)
                            if getattr(named.get(k), "expert_map", None) is not None), None)
@@ -252,8 +176,6 @@ def _worker_replies(llm, plan, request, group=None, locations=None):
     if group is not None:
         import torch.distributed as dist
         require(type(group.world_size) is int and group.world_size == degree, "different live world size")
-        if plan.get("stacks"):
-            require_tessera_plan(plan, "runtime measurement")
         if expert:
             require(plan.get("stacks"), "EP requires a routed stack")
             worker = partial(_ep_worker, stacks={name: plan["runtime_modules"][name] for name in plan["stacks"]})
@@ -280,12 +202,14 @@ def _worker_replies(llm, plan, request, group=None, locations=None):
     return rows
 
 
+MEASUREMENT_MANIFEST = "serving_manifest.json"
+
+
 def measurement_manifest(checkpoint, digest, archive):
     from prismaquant.pact_campaign_io import campaign_json, pinned_bytes
-    name = "tessera_serving_manifest.json"
-    ref = dict(path=name, sha256=digest)
+    ref = dict(path=MEASUREMENT_MANIFEST, sha256=digest)
     raw = pinned_bytes(checkpoint, ref)
-    return campaign_json(raw), write(archive, name, raw) if archive is not None else ref
+    return campaign_json(raw), write(archive, MEASUREMENT_MANIFEST, raw) if archive is not None else ref
 
 
 def require_forward_geometry(rows, modules, prompts, plan):
@@ -299,32 +223,16 @@ def require_forward_geometry(rows, modules, prompts, plan):
 
 
 def serving_identity(plan, image):
-    from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_pinned_tessera_runtime
+    from prismaquant import pqx_runtime
+    from prismaquant.digests import DIRECT_ASCII_LAX
 
     digest = os.environ.get("PACT_IMAGE_DIGEST")
-    require(digest and image.endswith("@" + digest) and os.environ.get("TESSERA_SERVE_MODE") == "resident",
-            "different serving image or TESSERA_SERVE_MODE")
-    readonly_files([TESSERA_CONTRACT_TARGET])
-    raw = TESSERA_CONTRACT_TARGET.read_bytes()
-    contract = pinned_campaign_contract(raw)
-    commit, source = serving_cell_code(require_plan_serving_image(plan, image, contract=contract))
-    pin = load_tessera_serving_runtime_pin()
-    identity = dict(image_digest=digest, contract_sha256=pin.contract_sha256, tessera_commit=commit or pin.commit)
-    if source:
-        from tessera.serving.source_identity import serving_source_sha256
-
-        try:
-            live_commit = TESSERA_IMAGE_COMMIT.read_text().strip()
-        except OSError:
-            live_commit = None
-        require(live_commit == commit, "different Tessera serving commit")
-        live_source = serving_source_sha256()
-        require(live_source == source, "different Tessera serving source digest")
-        identity["serving_source_sha256"] = live_source
-    else:
-        require_pinned_tessera_runtime(pin)
-        require(os.environ.get("TESSERA_GIT") == pin.commit, "different Tessera serving commit")
-    return identity, contract, raw
+    require(plan.get("lane", "pqx") == "pqx" and digest and image.endswith("@" + digest)
+            and plan_serving_image(plan) in (None, image), "different serving image or runtime lane")
+    contract = pqx_runtime.contract().URTQ1_RUNTIME_CONTRACT
+    identity = dict(image_digest=digest, contract_sha256=pqx_runtime.PIN["contract_sha256"],
+                    pqx_commit=pqx_runtime.PIN["commit"])
+    return identity, contract, DIRECT_ASCII_LAX.encoded(contract)
 
 
 @contextmanager
@@ -353,109 +261,31 @@ def measure_arm(stage, spec, base, output):
         return _measure_arm(stage, spec, base, output)
 
 
-def _verify_built_extensions_in_container(stage, spec, plan, identity, contract, torch):
-    """Verify TESSERA_LOAD_BUILT bank inside the container before LLM startup (eliminates host TOCTOU, #5973)."""
-    import platform
-    from tessera.serving import backend as serving_backend
-    from tessera.serving.source_identity import serving_source_sha256
-
-    spec_built = spec.get("built_extensions")
-    env_built = (spec.get("environment") or {}).get("serving", {}).get("built_extensions")
-    plan_built = (plan.get("environment") or {}).get("serving", {}).get("built_extensions")
-    declared = spec_built or env_built or plan_built
-    for other in (spec_built, env_built, plan_built):
-        if other is not None and declared is not None:
-            require(other == declared, "built_extensions pin differs between plan, environment, and job spec")
-    load_env = os.environ.get(TESSERA_LOAD_BUILT_ENV)
-    sha_env = os.environ.get(TESSERA_BUILT_SHA256_ENV)
-    if declared is None and load_env is None and sha_env is None:
-        return None, None
-    require(load_env == str(TESSERA_LOAD_BUILT_TARGET),
-            f"{TESSERA_LOAD_BUILT_ENV} must equal {TESSERA_LOAD_BUILT_TARGET} for banked runs")
-    require(bool(sha_env) and (declared is None or sha_env == declared.get("build_json_sha256")),
-            f"{TESSERA_BUILT_SHA256_ENV} is missing or differs from the declared built_extensions pin")
-    rec_env = os.environ.get(NATIVE_LIBRARY_RECORD_ENV)
-    rec_dir = Path(rec_env).resolve(strict=True) if rec_env else None
-    bank_root = TESSERA_LOAD_BUILT_TARGET.resolve(strict=True)
-    require(rec_dir is not None and rec_dir.is_dir() and not rec_dir.is_relative_to(bank_root),
-            f"{NATIVE_LIBRARY_RECORD_ENV} must name an existing directory outside {TESSERA_LOAD_BUILT_TARGET}")
-    required_names = frozenset(
-        row["module_name_prefix"]
-        for row in contract["native_extensions"]
-        if not row["module_name_prefix"].endswith("_")
-    )
-    readonly_files([bank_root / "build.json", *(bank_root / name / f"{name}.so" for name in sorted(required_names))])
-    live_pkgs = {"python": platform.python_version(), "torch": torch.__version__, "cuda": torch.version.cuda or ""}
-    _root, _raw, doc, _so_bytes = verify_built_extensions_bank(
-        stage, str(bank_root), sha_env,
-        image_digest=identity["image_digest"],
-        contract_sha256=identity["contract_sha256"],
-        tessera_commit=identity["tessera_commit"],
-        serving_source_sha256=identity.get("serving_source_sha256") or serving_source_sha256(),
-        platform_token=serving_backend.probed_platform_token(torch=torch),
-        packages=live_pkgs,
-        required_names=required_names,
-    )
-    expected_so = {f"{row['name']}.so": row["library_so_sha256"] for row in doc["libraries"]}
-    return sha_env, expected_so
-
-
-def _verify_loaded_bank_records(bank_sha256, expected_so, extensions_by_rank):
-    """Confirm every mapped bank .so matches build.json and has a PASS audit record in NATIVE_LIBRARY_RECORD_DIR."""
-    import json
-
-    for by_file in extensions_by_rank:
-        for filename, digest in by_file.items():
-            require(filename in expected_so and expected_so[filename] == digest,
-                    f"mapped native extension {filename} differs from pinned built extension bank")
-    rec_dir = Path(os.environ[NATIVE_LIBRARY_RECORD_ENV])
-    passed = {}
-    for path in sorted(rec_dir.glob("pid-*.jsonl")):
-        for line in path.read_text().splitlines():
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            require(row.get("identity_check") == "PASS" and row.get("build_json_sha256") == bank_sha256,
-                    f"NATIVE_LIBRARY_RECORD_DIR check failed for {row.get('name')!r}")
-            passed[f"{row['name']}.so"] = row["sha256"]
-    for by_file in extensions_by_rank:
-        for filename, digest in by_file.items():
-            require(passed.get(filename) == digest,
-                    f"missing PASS load_built audit record for {filename}")
-
-
 def _measure_arm(stage, spec, base, output):
     require_spark_host()
     plan = read_pin(base, spec["plan_inputs"])
     identity, contract, contract_raw = serving_identity(plan, spec["image"])
-    measured_environment(plan, spec, "serving", upgrade=True, contract=contract)
+    measured_environment(plan, spec, "serving")
     from prismaquant.pact_campaign_probe import read_tensors
     import torch
-
-    bank_sha256, expected_bank_so = _verify_built_extensions_in_container(stage, spec, plan, identity, contract, torch)
 
     topo = read_pin(base, spec["topology"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different measurement topology")
     trace = captured_trace(plan, spec, base) if stage == "stage2" and plan["stacks"] else None
     execution_mode, graph_mode, forward_compiled, _, _ = serving_execution_scope(plan, spec)
     options = serving_options(plan, spec)
-    decode_once = os.environ.get("TESSERA_E4M3_DECODE_ONCE", "unset")
-    require(execution_mode != "compiled" or decode_once != "1",
-            "TESSERA_E4M3_DECODE_ONCE=1 is unsupported under compiled execution_mode")
-    flag_names = ("TESSERA_DENSE_FUSED", "TESSERA_FUSED_E4M3_MMA", "VLLM_ENABLE_V1_MULTIPROCESSING", "VLLM_PLUGINS")
+    flag_names = ("VLLM_ENABLE_V1_MULTIPROCESSING", "VLLM_PLUGINS")
     if execution_mode == "compiled":
         flag_names = (*flag_names, "VLLM_USE_BREAKABLE_CUDAGRAPH")
     flags = {k: os.environ.get(k, "unset") for k in flag_names}
     flags["engine_options"] = codec.encoded({k: v for k, v in options.items() if k != "model"}).decode()
     from importlib.metadata import version
     runtime = dict(**identity, packages={k:version(k) for k in ("vllm", "torch", "transformers")}, flags=flags, tp=plan["tensor_parallel"],
-        execution_mode=execution_mode, decode_once=decode_once)
+        execution_mode=execution_mode)
     degree = campaign_rank_count(plan, topo)
     ep = plan.get("expert_parallel", 1)
     if ep > 1:
         runtime.update(ep=ep, ep_size=ep, world_size=degree)
-    if bank_sha256 is not None:
-        runtime["built_extensions_sha256"] = bank_sha256
     if graph_mode != "none":
         runtime["graph_mode"] = graph_mode
     if forward_compiled:
@@ -463,8 +293,8 @@ def _measure_arm(stage, spec, base, output):
     kind = spec.get("kind")
     is_teacher = stage == "stage4" and kind == "teacher"
     checkpoint = Path(spec["checkpoint"])
-    from tessera.checkpoint_identity import SourceSnapshot
-    from tessera.source_digest_cache import SourceDigestCache
+    from prismaquant.checkpoint_identity import SourceSnapshot
+    from prismaquant.streamed_model_identity import SourceDigestCache
     snapshot = SourceSnapshot(checkpoint, SourceDigestCache.fingerprint)
     from prismaquant.pact_campaign_io import loader_inventory
     loader_files = loader_inventory(checkpoint, snapshot=snapshot, readonly=True)
@@ -479,7 +309,7 @@ def _measure_arm(stage, spec, base, output):
         scope = None if plan_bound_spec(spec) else stage4_scope(spec, base)
         serving_ranks(scope, plan)
     if is_teacher:
-        from tessera.checkpoint_identity import source_identity
+        from prismaquant.checkpoint_identity import source_identity
         from prismaquant.pact_campaign_io import bind_source
         from prismaquant.pact_campaign_offload import bind_teacher_view
         original = Path(plan["model"])
@@ -497,12 +327,12 @@ def _measure_arm(stage, spec, base, output):
         require(binding["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
                 and binding["source_files_sha256"] == spec["source_files"]["sha256"]
                 and binding["manifest_sha256"] == spec["manifest_sha256"], "different body export binding")
-        manifest_path = checkpoint / "tessera_serving_manifest.json"
+        manifest_path = checkpoint / MEASUREMENT_MANIFEST
         readonly_files([manifest_path])
         snapshot.watch(manifest_path)
         manifest, manifest_ref = measurement_manifest(checkpoint, spec["manifest_sha256"], output if stage == "stage4" else None)
         require_export_image(binding, plan, spec["image"], manifest)
-        require_export_damping(plan, manifest, spec)
+        require(not wire_damping_policy(plan, spec), "cannot verify legacy export damping on a PQX release")
         require_export_window_source(plan, manifest, spec)
         config = read_pin(checkpoint, dict(path="config.json", sha256=binding["config_sha256"]))
         quantization = config.pop("quantization_config")
@@ -529,22 +359,13 @@ def _measure_arm(stage, spec, base, output):
             require(len(formats | {info["format"] for info in dispatched.values()}) == 1
                     and ("formats" not in emb or assignment[emb["owner"]] == emb["reference_format"]),
                     "uniform control requires one exact format and the reference lookup")
-        rank_frames = bind_export(checkpoint, plan, binding, modules=modules, campaign=spec)
-        if stage == "stage4" and rank_frames:
-            prices = read_pin(base, spec["prices"])
-            for rank, modules_on_rank in enumerate(rank_frames):
-                for module, frames in modules_on_rank.items():
-                    label = f"{modules[module]['format']}/{module}"
-                    require(sum(row["bytes"] for row in frames.values()) == prices["rank_wire_bytes"][label][str(rank)],
-                            f"served rank frame size differs for rank {rank}/{module}")
+        bind_export(checkpoint, plan, binding, modules=modules, campaign=spec)
         from tools.pact_runtime_scales import checkpoint_scales
         scales = checkpoint_scales(checkpoint, loader_files, dispatched)
         require(assignment == read_pin(base, spec["assignment"]), "deployed assignment differs")
     for name, info in dispatched.items():
         info["fixed"] = name in topo["fixed_wire_manifest"]
         info["local_role_rows"], info["local_shape"] = local_geometry(info, plan)
-    if dispatched:
-        require_tessera_plan(plan, "runtime measurement")
     names = {name: plan["runtime_modules"][name] for name in dispatched}
     gather = None if is_teacher or emb.get("owner") not in modules else emb["runtime_module"]
     snapshot.require_unchanged()
@@ -567,7 +388,7 @@ def _measure_arm(stage, spec, base, output):
     labels = dispatch_labels({m:v["format"] for m,v in dispatched.items()}, degree)
     sequence = 0
     campaign = codec.sha256(dict(stage=stage, spec=spec, locations=locations or [(str(base), str(output))], runtime=runtime))
-    extension_patterns = [row["filename_glob"] for row in contract["native_extensions"]]
+    extension_patterns = [row["filename_glob"] for row in contract.get("native_extensions", ())]
     def call(action, **args):
         nonlocal sequence
         sequence += 1
@@ -600,8 +421,6 @@ def _measure_arm(stage, spec, base, output):
             from prismaquant.pact_campaign_gold import served_arm
             served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward,
                        labels, manifest_ref, scope, scales, contract_raw=contract_raw, publish=group is None or group.rank == 0)
-            if bank_sha256 is not None and not is_teacher:
-                _verify_loaded_bank_records(bank_sha256, expected_bank_so, call("extensions"))
             return
         split = "gate" if spec["placement"]["layout"] == "alternating" else "fit"
         ids_ref = spec[split+"_ids"]
@@ -688,8 +507,6 @@ def _measure_arm(stage, spec, base, output):
                 times[r][phase] = {m:dict(mean_ms=mean(values)) for m,values in draws[r].items()}
         inventories = call("inventory", labels=labels)
         extensions = call("extensions")
-        if bank_sha256 is not None:
-            _verify_loaded_bank_records(bank_sha256, expected_bank_so, extensions)
         if group is not None and group.rank:
             return
         from prismaquant.pact_checkpoint_files import wire_census
@@ -705,26 +522,20 @@ def _measure_arm(stage, spec, base, output):
                 roles = info["source_roles"]
                 formats, _ = manifest_role_formats(info)
                 groups = list(map(candidate_scale_group_k, formats))
+                family = formats[0].partition("_R")[0]
                 operators[labels[r][m]] = dict(rank=r, modules=[m], structure="routed_moe" if "source_layout" in info else "dense",
-                    family=formats[0].split("_R")[0], activation_contract=info["contract"], quantizer=info["contract"],
+                    family=family, activation_contract=info["contract"], quantizer=info["contract"],
                     role_order=info["member_order"], role_rows=info["local_role_rows"], columns=info["local_shape"][1],
                     reference_rungs=[p["q256"] for p in roles], alias=m,
                     **(dict(reference_scale_group_k=groups) if any(groups) else {}),
-                    **(dict(default_scale_group_k=fallback) if mixed_defaults and formats[0].startswith("TESSERA_E2M1_K2_") else {}),
+                    **(dict(default_scale_group_k=fallback) if mixed_defaults and family == "PQ_FP4" else {}),
                     launches={ph:[rr[m]["symbol"],rr[m]["decoder"]] for ph,rr in records[r].items()})
             census = dict(**inventories[r], native_extensions=extensions[r], measurement=measurement, operators=operators, arm=spec["arm"], checkpoint_manifest_sha256=manifest_ref["sha256"],
                 isolated_stream_prime_cycles=spec["isolated_stream_prime_cycles"], placement=spec["placement"],
                 operative_scales=scales, isolated=times[r], launch_records=records[r], runtime=runtime,
                 **wires)
-            if plan.get("mixed_specs") or spec.get("mixed_specs"):
-                census["price_checks"] = capture_price_checks(contract, census, modules, plan, spec["image"])
             if degree > 1 or "stored_blobs" in binding:
                 census["export_binding_sha256"] = spec["export_binding"]["sha256"]
-            if degree > 1:
-                frames = rank_frames[r]
-                census["rank_frames_sha256"] = codec.sha256(frames)
-                require(frames.keys() == wires["wire_container_bytes"].keys(), "incomplete producer rank frame roster")
-                census["rank_wire_bytes"] = {m:sum(f["bytes"] for f in table.values()) for m,table in frames.items()}
             if ep > 1:
                 census["graph_mode"] = graph_mode
             census_ref = write(output,f"census-rank-{r}.json",codec.encoded(census))

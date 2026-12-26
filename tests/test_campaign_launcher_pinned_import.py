@@ -1,7 +1,7 @@
 """The campaign container imports the pinned tree, not the sealed checkout.
 
-``tools/tessera_campaign_container.py`` launched the campaign as ``python3 -u
--m prismaquant.tessera_campaign`` with the working directory set to the PB
+``prismaquant/pact_campaign_container.py`` launched the campaign as ``python3 -u
+-m prismaquant.calibration_capture`` with the working directory set to the PB
 sealed checkout, which carries its own ``prismaquant`` package. ``python -m``
 puts the working directory at ``sys.path[0]``, ahead of every ``PYTHONPATH``
 entry, so the pinned mount named first in ``PYTHONPATH`` never won: 111
@@ -30,7 +30,7 @@ ORIGIN = ("import importlib.util;"
 
 
 def runner():
-    return importlib.import_module("tools.tessera_campaign_container")
+    return importlib.import_module("prismaquant.pact_campaign_container")
 
 
 def trees(tmp_path):
@@ -70,7 +70,7 @@ def resolved_origin(environment, cwd):
 def test_the_pinned_tree_is_what_the_launched_environment_imports(tmp_path):
     pinned, checkout = trees(tmp_path)
     argv = runner().podman_command(spec(pinned), ["python3", "-u", "-m",
-                                                  "prismaquant.tessera_campaign"],
+                                                  "prismaquant.calibration_capture"],
                                    cwd=str(checkout), admission=ADMISSION, cidfile=CIDFILE,
                                    image_id="sha256:" + "a" * 64)
     environment = launched_environment(argv)
@@ -82,7 +82,7 @@ def test_without_the_guard_the_sealed_checkout_wins(tmp_path):
 
     pinned, checkout = trees(tmp_path)
     argv = runner().podman_command(spec(pinned), ["python3", "-u", "-m",
-                                                  "prismaquant.tessera_campaign"],
+                                                  "prismaquant.calibration_capture"],
                                    cwd=str(checkout), admission=ADMISSION, cidfile=CIDFILE,
                                    image_id="sha256:" + "a" * 64)
     environment = launched_environment(argv)
@@ -214,22 +214,16 @@ def test_a_launch_that_imports_no_prismaquant_is_not_this_question(tmp_path):
 
 
 def test_the_recorded_census_shape_launches_and_records_a_defaulted_root(tmp_path):
-    """The shape every recorded campaign invocation uses.
-
-    ``/workspace`` first, then source trees that hold no ``prismaquant``
-    package -- the 2026-09-08 census invocations are Tessera checkouts. The
-    launch runs the sealed checkout, which is what it asked for, and the
-    receipt marks the root as defaulted.
-    """
+    """The launcher uses the sealed checkout when only /workspace supplies PrismaQuant."""
 
     module = runner()
     _, checkout = trees(tmp_path)
-    tessera = tmp_path / "tessera" / "src"
-    (tessera / "tessera").mkdir(parents=True)
-    (tessera / "tessera" / "__init__.py").write_text("")
+    pqx = tmp_path / "pqx" / "src"
+    (pqx / "pqx").mkdir(parents=True)
+    (pqx / "pqx" / "__init__.py").write_text("")
     data = {"container": {"image": "qualified:fixed", "mounts": [
-                {"source": str(tessera), "target": "/tessera/src", "readonly": True}]},
-            "env": {"PYTHONPATH": "/workspace" + os.pathsep + "/tessera/src"}}
+                {"source": str(pqx), "target": "/pqx/src", "readonly": True}]},
+            "env": {"PYTHONPATH": "/workspace" + os.pathsep + "/pqx/src"}}
     receipt = module.verify_pinned_import(data, cwd=str(checkout))
     assert receipt["pinned_by_default"] is True
     assert receipt["pinned_source_entry"] is None

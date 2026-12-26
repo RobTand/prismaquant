@@ -9,7 +9,7 @@ runs in two phases:
    sealed streamed runner, then the model's own mHC collapse and final norm.
    These are the steps of ``StreamedCausalLM._finish`` before its head.
 2. :class:`MtpCaptureFeed` runs the MTP layer on ``h`` for each calibration
-   sequence. The body campaign's collector (``tessera_calibration_forward.capture_activation_statistics``)
+   sequence. The body campaign's collector (``calibration_forward.capture_activation_statistics``)
    hooks the layer through :class:`~prismaquant.glm_mtp.MtpCheckpointModel`,
    unchanged, so the rows, Hessians, counts and maxima mean what the body's do.
 
@@ -19,7 +19,7 @@ calibration row, because a hidden state paired with the wrong tokens produces
 plausible tensors that nothing downstream can catch.
 
 The capture is published in the canonical format
-(``tessera_calibration_cache.v2``) over its own census, which
+(``calibration_cache.v2``) over its own census, which
 :func:`mtp_census` derives from the body census: the same model, draw and
 producer source roster, and the 867 MTP units. Its identity inherits the
 canonical capture's hash-bound source roster
@@ -330,7 +330,7 @@ def capture_mtp_layer(model, embed_tokens, calibration_ids, read_final_hidden, *
 
     Returns the collector's ``(rows, hessians, counts, max_abs)`` for ``units``.
     """
-    from .tessera_calibration_forward import capture_activation_statistics
+    from .calibration_forward import capture_activation_statistics
 
     feed = MtpCaptureFeed(model, embed_tokens, calibration_ids,
                           read_final_hidden=read_final_hidden)
@@ -343,58 +343,30 @@ def capture_mtp_layer(model, embed_tokens, calibration_ids, read_final_hidden, *
 
 
 def mtp_anchor_groups(model, units, profile):
-    """The body's anchor grouping (``resolve_anchor_groups``) over the MTP units."""
+    """The body's anchor grouping (``resolve_capture_groups``) over the MTP units."""
     from .routed_experts import profile_declared_packed_expert_projections
-    from .tessera_campaign import resolve_anchor_groups
+    from .calibration_census import resolve_capture_groups
 
     members = {member.qname: member
                for member in profile_declared_packed_expert_projections(model, profile)}
-    return resolve_anchor_groups(sorted(units), profile=profile, expert_members=members)
+    return resolve_capture_groups(sorted(units), profile=profile, expert_members=members)
 
 
-def mtp_projection_request(base_census, stacks):
-    """``{stack: (grid, q256)}``: the question the body census asked, per stack.
-
-    The producer's unit records do not depend on the nominal rung it is asked
-    at (``tessera_expert_projection.stack_plan_request``), so this is not a
-    choice made here: it is the one rung the body census's own request named
-    for every stack. A census that recorded none, or several, refuses.
-    """
-    asked = ((base_census.get("expert_projection") or {}).get("request") or {})
-    nominal = {(str(entry["grid"]), int(entry["q256"])) for entry in asked.values()}
-    if len(nominal) != 1:
-        raise RuntimeError(
-            f"the base census recorded {len(nominal)} nominal producer requests "
-            f"{sorted(nominal)}; the MTP projection asks the one the body asked")
-    grid, q256 = nominal.pop()
-    return {str(stack): (grid, q256) for stack in stacks}
+def require_mtp_projection_source(carried, base_census):
+    if carried["producer"]["source"] != base_census["expert_projection"]["producer"]["source"]:
+        raise RuntimeError("the MTP projection and body census name different source checkpoints")
 
 
-def mtp_expert_projection(model_path, model, profile, *, base_census, out_path):
-    """The producer's projection of the MTP layer's routed stack, as a census carries it.
+def mtp_expert_projection(model_path, model, profile, *, base_census):
+    """Bind the declared MTP stacks to the source headers before loading weights."""
+    from .calibration_census import require_capture_population
+    from .expert_projection import project_capture_experts
 
-    ``model`` is an :class:`~prismaquant.glm_mtp.MtpCheckpointModel`; its
-    tensors may be on the meta device, since only the declared population is
-    read. The producer is asked once (it hashes the whole checkpoint to seal
-    its source) and its answer is bound exactly to the profile-declared
-    units, the campaign's own binding. Returns the carried block
-    (``tessera_expert_projection.carried_projection``) with its one attempt.
-    """
-    from .tessera_campaign import _require_campaign_population
-    from .tessera_expert_projection import (bind_expert_projection, carried_projection,
-                                            producer_plan_tool, request_expert_projection,
-                                            stack_plan_request)
-
-    population = _require_campaign_population(model, profile, int(base_census["layer_stride"]))
+    population = require_capture_population(model, profile, int(base_census["layer_stride"]))
     if not population.declared:
         raise RuntimeError("the MTP layer declares no routed expert stack to project")
-    stacks = mtp_projection_request(base_census, population.declared)
-    tool = producer_plan_tool()
-    answer = request_expert_projection(model_path, stacks, out_path=out_path)
-    bound = bind_expert_projection(answer, declared=population.declared)
-    request = stack_plan_request(stacks)
-    carried = carried_projection(answer, bound, request=request, tool=str(tool))
-    carried["plan_attempts"] = [{"request": request, "refused": None}]
+    carried, _ = project_capture_experts(population, weights={}, model_path=model_path, measured=set())
+    require_mtp_projection_source(carried, base_census)
     return carried
 
 
@@ -402,21 +374,19 @@ def check_mtp_expert_projection(carried, model, profile, *, model_path,
                                 source_authentication=None, layer_stride=1):
     """Bind a carried projection to the loaded MTP layer and check its bytes.
 
-    The census path's check (``tessera_campaign._checked_projected_units``):
+    The census path's check (``expert_projection.checked_projected_units``):
     every routed unit's source tensor, read from the shard the producer
     hashed, must equal the loaded layer's view of it. Returns
     ``{qname: unit record}`` for every routed unit.
     """
-    from .tessera_campaign import _checked_projected_units, _require_campaign_population
-    from .tessera_expert_projection import bind_expert_projection
+    from .calibration_census import require_capture_population
+    from .expert_projection import project_capture_experts
 
-    population = _require_campaign_population(model, profile, int(layer_stride))
-    bound = bind_expert_projection(carried["producer"], declared=population.declared)
-    return _checked_projected_units(
-        bound, weights={member.qname: member.weight for member in population.members},
-        model_path=model_path, source=carried["producer"]["source"],
-        **({"source_authentication": source_authentication}
-           if source_authentication is not None else {}))
+    population = require_capture_population(model, profile, int(layer_stride))
+    _, checked = project_capture_experts(
+        population, weights={member.qname: member.weight for member in population.members},
+        model_path=model_path, projection=carried, source_authentication=source_authentication)
+    return checked
 
 
 def mtp_census(*, base_census, base_census_ref, canonical_capture_ref, final_hidden_ref,
@@ -433,7 +403,7 @@ def mtp_census(*, base_census, base_census_ref, canonical_capture_ref, final_hid
     """
     from types import SimpleNamespace
 
-    from .tessera_campaign import calibration_census
+    from .calibration_census import calibration_census
 
     if set(counts) != set(units) or set(max_abs) != set(units):
         raise RuntimeError("MTP census counts and maxima must cover exactly its units")
@@ -471,7 +441,7 @@ def publish_mtp_capture(root, *, census, census_path, source_authentication, cal
     census's, the contract the capture identity names.
     Returns ``(identity, census_sha256, capture receipt)``.
     """
-    from . import tessera_calibration_cache as cc
+    from . import calibration_capture_cache as cc
     from .cost_stage_checkpoint import atomic_write_bytes
 
     raw = indent2_json_file_bytes(census)
@@ -508,7 +478,7 @@ def attention_census(*, base_census, base_census_ref, units, counts, max_abs, gr
     """
     from types import SimpleNamespace
 
-    from .tessera_campaign import calibration_census
+    from .calibration_census import calibration_census
 
     if set(counts) != set(units) or set(max_abs) != set(units):
         raise RuntimeError("Attention census counts and maxima must cover exactly its units")
@@ -544,7 +514,7 @@ def publish_attention_capture(root, *, census, census_path, source_authenticatio
     identity names.
     Returns ``(identity, census_sha256, capture receipt)``.
     """
-    from . import tessera_calibration_cache as cc
+    from . import calibration_capture_cache as cc
     from .cost_stage_checkpoint import atomic_write_bytes
 
     raw = indent2_json_file_bytes(census)
@@ -579,12 +549,12 @@ __all__ = [
     "mtp_anchor_groups",
     "mtp_census",
     "mtp_expert_projection",
-    "mtp_projection_request",
     "ordered_boundary_records",
     "publish_attention_capture",
     "publish_final_hidden",
     "publish_mtp_capture",
     "read_bound_json",
     "require_final_hidden_source",
+    "require_mtp_projection_source",
     "write_final_hidden",
 ]

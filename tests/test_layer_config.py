@@ -152,7 +152,7 @@ def test_assignment_refuses_mxfp4_source_with_wrong_group_size(tmp_path):
         assert sorted(tmp_path.iterdir()) == names
 
 
-# Saved Tessera strings survive the shared reader in a fresh process.
+# Saved PQ strings survive the shared reader in a fresh process.
 _REPO = Path(__file__).resolve().parents[1]
 
 
@@ -165,37 +165,37 @@ from prismaquant.layer_config import canonicalize_format, load_assignment
 """
 
 
-class TesseraStringAssignmentTests(unittest.TestCase):
+class PactStringAssignmentTests(unittest.TestCase):
     def run_reader(self, code, *args):
         result = subprocess.run([sys.executable, '-c', _BOOTSTRAP + code,
                                  str(_REPO), *map(str, args)],
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_string_matches_existing_dictionary_entry(self):
-        self.run_reader("""name = 'TESSERA_E4M3_K1_R1024'
-expected = canonicalize_format({'data_type': 'tessera', 'tessera_format': name})
+    def test_pact_name_is_case_insensitive(self):
+        self.run_reader("""name = 'PQ_FP8_R1024'
+expected = 'PQ_FP8_R1024'
 assert canonicalize_format(name) == expected
 assert canonicalize_format(name.lower()) == expected
-assert 'torch' not in sys.modules and 'tessera' not in sys.modules
+assert 'torch' not in sys.modules
 """)
 
     def test_fresh_reader_loads_campaign_assignment(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'assignment.json'
             path.write_text(json.dumps({
-                'model.layers.13.feed_forward.experts.0.w1': 'TESSERA_E4M3_K1_R1024',
+                'model.layers.13.feed_forward.experts.0.w1': 'PQ_FP8_R1024',
                 'model.layers.0.feed_forward.w1': 'BF16'}))
             self.run_reader("""assignment = load_assignment(sys.argv[2])
-assert assignment['model.layers.13.feed_forward.experts.0.w1'] == 'TESSERA_E4M3_K1_R1024'
+assert assignment['model.layers.13.feed_forward.experts.0.w1'] == 'PQ_FP8_R1024'
 assert assignment['model.layers.0.feed_forward.w1'] == 'BF16'
-assert 'torch' not in sys.modules and 'tessera' not in sys.modules
+assert 'torch' not in sys.modules
 """, path)
 
-    def test_malformed_or_group_names_are_not_rungs(self):
-        names = ['TESSERA_E4M3_K1_G1024', 'TESSERA_E4M3_K1_R1024_extra',
-                 'prefix_TESSERA_E4M3_K1_R1024', 'TESSERA_E4M3_K1_R1024\n',
-                 'TESSERA_E4M3_Kx_R1024']
+    def test_malformed_names_are_not_rungs(self):
+        names = ['PQ_FP8_G00', 'PQ_FP8_R1024_extra',
+                 'prefix_PQ_FP8_R1024', 'PQ_FP8_R1024\n',
+                 'PQ_FP8_Kx_R1024']
         self.run_reader("""import json
 for name in json.loads(sys.argv[2]):
     try:
@@ -205,14 +205,6 @@ for name in json.loads(sys.argv[2]):
     raise AssertionError('malformed rung accepted: ' + repr(name))
 """, json.dumps(names))
 
-    def test_malformed_dictionary_names_are_rejected(self):
-        names = ['TESSERA_E4M3_K1_R1024\n', 'TESSERA_E4M3_K1_R1024_extra',
-                 'TESSERA_E4M3_K1_G1024', 'tessera_e4m3_k1_r1024']
-        self.run_reader("""import json
-for name in json.loads(sys.argv[2]):
-    try:
-        canonicalize_format({'data_type': 'tessera', 'tessera_format': name})
-    except ValueError:
-        continue
-    raise AssertionError('malformed dictionary rung accepted: ' + repr(name))
-""", json.dumps(names))
+    def test_pact_name_requires_a_string(self):
+        with self.assertRaisesRegex(ValueError, 'unsupported scheme'):
+            canonicalize_format({'data_type': 'pq', 'format': 'PQ_FP8_R1024'})

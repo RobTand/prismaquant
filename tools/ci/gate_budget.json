@@ -39,30 +39,7 @@
     "tests/test_stage_b_fp8_source_strict_reads_1219.py::test_stage_b_fp8_profile_survives_a_native_dsv4_import": 73,
     "tests/test_stageb_one_pass_spill.py::test_row_local_qdq_admission_admits_the_nvfp4_activation_paths[dynamic-rtn]": 48,
     "tests/test_streamed_cost_checkpoints.py::test_production_anchor_resolves_raw_named_expert_activation_cache": 47,
-    "tests/test_striped_render_row_identity.py::test_the_reservoir_is_actually_selecting": 24,
-    "tests/test_tessera_cell_measurement.py::test_direct_measurement_never_loads_the_serving_runtime_in_a_cold_process": 46,
-    "tests/test_tessera_footprint.py::test_every_family_prices_at_the_bounds_it_advertises": 49,
-    "tests/test_tessera_forest_bytes.py::test_every_realisable_rung_of_every_family_prices_what_tessera_prices": 83,
-    "tests/test_tessera_forest_bytes.py::test_no_tessera_rung_has_a_rate_without_a_shape": 51,
-    "tests/test_tessera_formats.py::test_a_second_pass_over_the_family_space_recomputes_nothing": 52,
-    "tests/test_tessera_formats.py::test_a_second_unit_asks_neither_rung_keyed_memo_again": 54,
-    "tests/test_tessera_formats.py::test_continuity_every_offered_rung_is_encodable": 41,
-    "tests/test_tessera_formats.py::test_the_rung_sets_the_size_and_the_completion_depth_is_the_other_axis": 68,
-    "tests/test_tessera_menu.py::test_bytes_are_exact_and_monotone_in_rate": 77,
-    "tests/test_tessera_menu.py::test_research_menu_is_dense_and_stamps_its_status": 63,
-    "tests/test_tessera_menu.py::test_tp_degree_is_a_per_unit_legality_input_and_knows_the_direction": 80,
-    "tests/test_tessera_menu_real_table.py::test_attested_is_contained_in_readable_is_contained_in_research": 43,
-    "tests/test_tessera_menu_real_table.py::test_the_readable_menu_is_exactly_the_published_reader_ranges": 43,
-    "tests/test_tessera_per_unit_rates.py::test_allocator_fills_188331767_headroom_with_718_priced_upgrades": 35,
-    "tests/test_tessera_routed_e2m1_admission.py::test_readable_menu_spans_a4_a8_a16_on_a_routed_unit_and_stamps_the_gap": 33,
-    "tests/test_tessera_tp_exact_pin.py::test_exact_pin_refused_axis_is_not_asked_without_a_cut[1-column]": 35,
-    "tests/test_tessera_tp_exact_pin.py::test_exact_pin_refused_axis_is_not_asked_without_a_cut[2-none]": 35,
-    "tests/test_tessera_tp_exact_pin.py::test_exact_pin_refused_axis_refuses_a_tp2_column_cut[False]": 59,
-    "tests/test_tessera_tp_exact_pin.py::test_exact_pin_refused_axis_refuses_a_tp2_column_cut[True]": 59,
-    "tests/test_tessera_tp_exact_pin.py::test_exact_pin_tp2_menu_drops_only_the_refused_cut": 45,
-    "tests/test_tessera_tp_exact_pin.py::test_menu_expansion_reads_tp_facts_from_its_one_capture": 35,
-    "tests/test_tessera_tp_exact_pin.py::test_tp2_menu_keeps_only_the_same_scoped_native_rungs": 59,
-    "tests/test_tessera_tp_loader_axes.py::test_a_refused_cut_axis_refuses_the_rung_at_tp2": 32
+    "tests/test_striped_render_row_identity.py::test_the_reservoir_is_actually_selecting": 24
   },
   "evidence": {
     "tests/test_bit_exact_cost_pricing.py::test_registry_act_bits_declaration_matches_activation_callable": {
@@ -337,167 +314,6 @@
       "attempt": 1,
       "runner": "bazel-amd64",
       "artifact": "BuildBuddy invocation 98330cd5-35ec-4ce6-84ce-b2fc5fac19a0: slowest shard, executor seconds"
-    },
-    "tests/test_tessera_cell_measurement.py::test_direct_measurement_never_loads_the_serving_runtime_in_a_cold_process": {
-      "seconds": 22.794,
-      "run": 41278869921,
-      "attempt": 2,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-2/effective/6/junit.xml"
-    },
-    "tests/test_tessera_footprint.py::test_every_family_prices_at_the_bounds_it_advertises": {
-      "seconds": 24.373,
-      "run": 41278311643,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/11/junit.xml"
-    },
-    "tests/test_tessera_forest_bytes.py::test_every_realisable_rung_of_every_family_prices_what_tessera_prices": {
-      "seconds": 41.216,
-      "run": 41275735452,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/11/junit.xml"
-    },
-    "tests/test_tessera_forest_bytes.py::test_no_tessera_rung_has_a_rate_without_a_shape": {
-      "seconds": 25.041,
-      "run": 41275735452,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/11/junit.xml"
-    },
-    "tests/test_tessera_formats.py::test_a_second_pass_over_the_family_space_recomputes_nothing": {
-      "seconds": 25.506,
-      "run": 41280260494,
-      "attempt": 2,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-2/effective/8/junit.xml"
-    },
-    "tests/test_tessera_formats.py::test_a_second_unit_asks_neither_rung_keyed_memo_again": {
-      "seconds": 26.732,
-      "run": 41280260494,
-      "attempt": 2,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-2/effective/8/junit.xml"
-    },
-    "tests/test_tessera_formats.py::test_continuity_every_offered_rung_is_encodable": {
-      "seconds": 20.36,
-      "run": 41278311643,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/11/junit.xml"
-    },
-    "tests/test_tessera_formats.py::test_the_rung_sets_the_size_and_the_completion_depth_is_the_other_axis": {
-      "seconds": 33.679,
-      "run": 41278311643,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/11/junit.xml"
-    },
-    "tests/test_tessera_menu.py::test_bytes_are_exact_and_monotone_in_rate": {
-      "seconds": 38.009,
-      "run": 41280260494,
-      "attempt": 2,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-2/effective/2/junit.xml"
-    },
-    "tests/test_tessera_menu.py::test_research_menu_is_dense_and_stamps_its_status": {
-      "seconds": 31.355,
-      "run": 41285636094,
-      "attempt": 2,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-2/effective/2/junit.xml"
-    },
-    "tests/test_tessera_menu.py::test_tp_degree_is_a_per_unit_legality_input_and_knows_the_direction": {
-      "seconds": 39.969,
-      "run": 41280260494,
-      "attempt": 2,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-2/effective/2/junit.xml"
-    },
-    "tests/test_tessera_menu_real_table.py::test_attested_is_contained_in_readable_is_contained_in_research": {
-      "seconds": 21.4,
-      "run": 48300484356,
-      "attempt": 1,
-      "runner": "bazel-amd64",
-      "artifact": "BuildBuddy invocation 550cf2ff-cecf-4aff-8d52-a23cae04f7e1: slowest shard, executor seconds"
-    },
-    "tests/test_tessera_menu_real_table.py::test_the_readable_menu_is_exactly_the_published_reader_ranges": {
-      "seconds": 21.4,
-      "run": 48300484356,
-      "attempt": 1,
-      "runner": "bazel-amd64",
-      "artifact": "BuildBuddy invocation 550cf2ff-cecf-4aff-8d52-a23cae04f7e1: slowest shard, executor seconds"
-    },
-    "tests/test_tessera_per_unit_rates.py::test_allocator_fills_188331767_headroom_with_718_priced_upgrades": {
-      "seconds": 224.636,
-      "run": 41281908452,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/7/junit.xml"
-    },
-    "tests/test_tessera_routed_e2m1_admission.py::test_readable_menu_spans_a4_a8_a16_on_a_routed_unit_and_stamps_the_gap": {
-      "seconds": 16.1,
-      "run": 48300484356,
-      "attempt": 1,
-      "runner": "bazel-amd64",
-      "artifact": "BuildBuddy invocation 7f74fc42-869a-4d1e-890d-581473032058: slowest shard, executor seconds"
-    },
-    "tests/test_tessera_tp_exact_pin.py::test_exact_pin_refused_axis_is_not_asked_without_a_cut[1-column]": {
-      "seconds": 113.991,
-      "run": 41281908452,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/1/junit.xml"
-    },
-    "tests/test_tessera_tp_exact_pin.py::test_exact_pin_refused_axis_is_not_asked_without_a_cut[2-none]": {
-      "seconds": 99.946,
-      "run": 41277228478,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/1/junit.xml"
-    },
-    "tests/test_tessera_tp_exact_pin.py::test_exact_pin_refused_axis_refuses_a_tp2_column_cut[False]": {
-      "seconds": 29.3,
-      "run": 49045055394,
-      "attempt": 1,
-      "runner": "bazel-amd64",
-      "artifact": "BuildBuddy invocation 7c9e81dc-bc28-44d0-9909-55d5b9e08adb: slowest shard, executor seconds"
-    },
-    "tests/test_tessera_tp_exact_pin.py::test_exact_pin_refused_axis_refuses_a_tp2_column_cut[True]": {
-      "seconds": 29.3,
-      "run": 49045055394,
-      "attempt": 1,
-      "runner": "bazel-amd64",
-      "artifact": "BuildBuddy invocation 7c9e81dc-bc28-44d0-9909-55d5b9e08adb: slowest shard, executor seconds"
-    },
-    "tests/test_tessera_tp_exact_pin.py::test_exact_pin_tp2_menu_drops_only_the_refused_cut": {
-      "seconds": 199.647,
-      "run": 41281908452,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/1/junit.xml"
-    },
-    "tests/test_tessera_tp_exact_pin.py::test_menu_expansion_reads_tp_facts_from_its_one_capture": {
-      "seconds": 91.023,
-      "run": 41281908452,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/1/junit.xml"
-    },
-    "tests/test_tessera_tp_exact_pin.py::test_tp2_menu_keeps_only_the_same_scoped_native_rungs": {
-      "seconds": 29.3,
-      "run": 49045055394,
-      "attempt": 1,
-      "runner": "bazel-amd64",
-      "artifact": "BuildBuddy invocation 7c9e81dc-bc28-44d0-9909-55d5b9e08adb: slowest shard, executor seconds"
-    },
-    "tests/test_tessera_tp_loader_axes.py::test_a_refused_cut_axis_refuses_the_rung_at_tp2": {
-      "seconds": 15.7,
-      "run": 48300484356,
-      "attempt": 1,
-      "runner": "bazel-amd64",
-      "artifact": "BuildBuddy invocation 7f74fc42-869a-4d1e-890d-581473032058: slowest shard, executor seconds"
     }
   },
   "hosted_runs": [
@@ -522,10 +338,7 @@
   "enforced": true,
   "cost_owner_issue": 3200,
   "file_seconds": {
-    "tests/test_duplication_baseline.py": 80,
-    "tests/test_tessera_legal_domain.py": 272,
-    "tests/test_quality_prefill_dry_run.py": 27,
-    "tests/test_tessera_campaign.py": 293
+    "tests/test_duplication_baseline.py": 80
   },
   "file_evidence": {
     "tests/test_duplication_baseline.py": {
@@ -534,30 +347,6 @@
       "attempt": 1,
       "runner": "bazel-amd64",
       "artifact": "BuildBuddy invocation 550cf2ff-cecf-4aff-8d52-a23cae04f7e1: executor seconds summed across shards"
-    },
-    "tests/test_tessera_legal_domain.py": {
-      "seconds": 136.0,
-      "run": 49045055394,
-      "attempt": 1,
-      "runner": "bazel-amd64",
-      "artifact": "BuildBuddy invocation 7c9e81dc-bc28-44d0-9909-55d5b9e08adb: executor seconds summed across shards",
-      "shared_setup": "Module fixture or cached legal-domain derivation can be charged to different first nodes on different xdist workers; sum the complete file across all shards."
-    },
-    "tests/test_quality_prefill_dry_run.py": {
-      "seconds": 13.2,
-      "run": 48300484356,
-      "attempt": 1,
-      "runner": "bazel-amd64",
-      "artifact": "BuildBuddy invocation 550cf2ff-cecf-4aff-8d52-a23cae04f7e1: executor seconds summed across shards",
-      "shared_setup": "Module fixture or cached legal-domain derivation can be charged to different first nodes on different xdist workers; sum the complete file across all shards."
-    },
-    "tests/test_tessera_campaign.py": {
-      "seconds": 146.43400000000003,
-      "run": 41293449843,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/11/junit.xml",
-      "shared_setup": "Module fixture or cached legal-domain derivation can be charged to different first nodes on different xdist workers; sum the complete file across all shards."
     }
   },
   "calibration_attempts": [

@@ -32,7 +32,7 @@ without launching a container. Its bytes hash exactly to the pinned image
 manifest digest and link to the other host's config ID. Original image and
 container inspections remain unchanged. The declared native and engine source,
 binary and build artifacts are retained beneath
-`/mnt/shared/tessera-native376-resource/runtime-provenance-323/`; the engine
+`runtime-provenance-323/`; the engine
 worker source was recovered from its exact PB checkout bundle `5ae7e9f0...`,
 commit `9b5e51ef...`, and matches observed source SHA-256 `dbbf2f88...`.
 
@@ -70,7 +70,7 @@ python3 /mnt/shared/prismabuild-fleet/repo/tools/pbrun.py \
 
 Terminal exit status, actual logs, CAS receipt and result byte digests were
 inspected; the retained index is
-`/mnt/shared/tessera-native376-resource/runtime-provenance-323/verified-cpu-actions.json`.
+`runtime-provenance-323/verified-cpu-actions.json`.
 
 The four touched Python modules/tests also passed an explicit PB `compileall`
 action `ec3a9ac8009c` (DL380 G10, one CPU, 1 GiB, exit 0). Terminal:

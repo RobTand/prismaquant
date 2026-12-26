@@ -50,15 +50,16 @@ ORIGINAL_EXECUTION_KEYS = frozenset({
 ORIGINAL_PLAN_BINDING_KEYS = frozenset({
     'authority', 'base_plan', 'prepared', 'read_manifest', 'execution',
 })
+ORIGINAL_RUNTIME_SCHEMA = 'prismaquant.original_source_runtime.v3'
 ORIGINAL_RUNTIME_KEYS = frozenset({
-    'schema', 'prismaquant_source_sha256', 'tessera_source_sha256', 'modeling_source',
+    'schema', 'prismaquant_source_sha256', 'modeling_source',
     'model_class', 'profile', 'config', 'versions', 'container_content_sha256',
     'arithmetic', 'material_pipeline', 'native_runtime',
 })
 # Explicit numerical/decoder closure. Other currently loaded implementations
 # are individually observed by native_results, not claimed as full trees.
 ORIGINAL_RUNTIME_DEPENDENCIES = (
-    'mpmath', 'numpy', 'safetensors', 'sympy', 'tessera-quant', 'torch', 'transformers',
+    'mpmath', 'numpy', 'safetensors', 'sympy', 'torch', 'transformers',
 )
 ORIGINAL_MATERIAL_DECODER = 'prismaquant.mapped_weights.DescriptorShardReader'
 _ACCEPTED_ORIGINAL_MATERIAL_DECODERS = frozenset({
@@ -86,9 +87,8 @@ def _validate_original_source_runtime(value, expected):
     if isinstance(expected, dict) and set(expected) == {'path', 'sha256'}:
         _, expected = _control(expected, 'original expected runtime')
     _exact(value, ORIGINAL_RUNTIME_KEYS, 'original runtime')
-    _same(value['schema'], 'prismaquant.original_source_runtime.v2', 'original runtime schema')
-    for key in ('prismaquant_source_sha256', 'tessera_source_sha256'):
-        _contract.sha256(value[key], where=f'original runtime {key}')
+    _same(value['schema'], ORIGINAL_RUNTIME_SCHEMA, 'original runtime schema')
+    _contract.sha256(value['prismaquant_source_sha256'], where='original runtime prismaquant_source_sha256')
     _binding(value['modeling_source'], 'original modeling source')
     for key in ('model_class', 'profile'):
         _contract.string(value[key], where=f'original runtime {key}')
@@ -154,7 +154,6 @@ def _bound_source_documents(authority, resource_check):
 def _environment_matches(runtime):
     """Re-read the executing package/interpreter/image axes without a profile read."""
     import torch
-    import tessera
     from .joint_projection_backend import executing_image
     from .production_weight_cache import _production_cache_source_sha256
     from .native_results import measure_runtime, execution_context
@@ -174,9 +173,6 @@ def _environment_matches(runtime):
     _same(runtime['container_content_sha256'], executing_image(), 'executing original image')
     _same(runtime['prismaquant_source_sha256'], _production_cache_source_sha256(),
           'executing PrismaQuant module tree')
-    _same(runtime['tessera_source_sha256'],
-          _production_cache_source_sha256(Path(tessera.__file__).resolve().parent),
-          'executing Tessera module tree')
     _same(runtime['native_runtime'], measure_runtime(dependencies=ORIGINAL_RUNTIME_DEPENDENCIES),
           'executing measured native runtime')
     modeling = runtime['modeling_source']
@@ -196,11 +192,10 @@ def _environment_matches(runtime):
 def original_source_runtime(runner, owner):
     """Observe the live model/context and installed source axes; no expected echo."""
     import torch
-    import tessera
     from .joint_projection_backend import executing_image
     from .production_weight_cache import _production_cache_source_sha256
     from .native_results import measure_runtime
-    from .tessera_calibration_cache import CaptureSourceAuthentication
+    from .calibration_capture_cache import CaptureSourceAuthentication
     from .digests import file_sha256hex
 
     _require(isinstance(owner, CaptureSourceAuthentication) and owner.is_qualified_original_material
@@ -209,9 +204,8 @@ def original_source_runtime(runner, owner):
     cls = type(runner.model)
     modeling = Path(inspect.getfile(cls)).resolve(strict=True)
     value = {
-        'schema': 'prismaquant.original_source_runtime.v2',
+        'schema': ORIGINAL_RUNTIME_SCHEMA,
         'prismaquant_source_sha256': _production_cache_source_sha256(),
-        'tessera_source_sha256': _production_cache_source_sha256(Path(tessera.__file__).resolve().parent),
         'modeling_source': {'path': str(modeling), 'sha256': file_sha256hex(modeling)},
         'model_class': f'{cls.__module__}.{cls.__qualname__}', 'profile': runner.profile.name,
         'config': runner.model.config.to_dict(),
@@ -303,7 +297,7 @@ def _normalize_original_source_authority(owner, authority_input, plan_input, adm
     check = admitted_execution['resource_check']
     _require(callable(check), 'original execution requires its owning resource check')
     if owner is not None:
-        from .tessera_calibration_cache import CaptureSourceAuthentication
+        from .calibration_capture_cache import CaptureSourceAuthentication
 
         _require(isinstance(owner, CaptureSourceAuthentication) and owner.is_qualified_original_material,
                  'original authority requires the existing original source owner')
@@ -389,7 +383,7 @@ def _normalize_original_source_authority(owner, authority_input, plan_input, adm
     _same(canonical_json_sha256(identity, where='original source session identity'),
           authority['session']['run_identity_sha256'], 'owning original session digest')
     if owner is not None:
-        from .tessera_calibration_cache import CaptureSourceAuthentication
+        from .calibration_capture_cache import CaptureSourceAuthentication
 
         _require(isinstance(owner, CaptureSourceAuthentication) and owner.is_qualified_original_material,
                  'original authority requires the existing original source owner')
@@ -713,7 +707,7 @@ def _require_original_source_proofs(authority, resource_check):
     reader_authority = _published_original_json(artifacts, 'authority', reader['authority'], reader['result'], resource_check)
     _require_original_reader_target(reader_authority, authority)
     _require_original_qualified_source(reader, reader_result.launch, accepted, target_runtime)
-    from .tessera_calibration_cache import validate_original_source_material_receipt
+    from .calibration_capture_cache import validate_original_source_material_receipt
 
     validate_original_source_material_receipt(receipt, reader_authority)
     _require_original_reader_producer(receipt, reader_authority, reader_result, reader['runtime'])

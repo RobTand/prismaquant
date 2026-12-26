@@ -120,21 +120,21 @@ def _write_config(model_dir, quant_method=None, nested=False):
     (model_dir / "config.json").write_text(json.dumps(cfg))
 
 
-def test_a_tessera_artifact_is_refused_before_vllm_loads(tmp_path):
+def test_a_pqx_artifact_is_refused_before_vllm_loads(tmp_path):
     """`validate_native_export` is the NATIVE lane's load gate: it builds
     `LLM(..., quantization="compressed-tensors")`, so pointing it at a
-    Tessera artifact must refuse with the lane named -- not die inside vLLM
+    PQX artifact must refuse with the lane named -- not die inside vLLM
     on bytes it was never going to dispatch."""
-    _write_config(tmp_path, "tessera")
-    with pytest.raises(SystemExit, match="tessera"):
+    _write_config(tmp_path, "pqx")
+    with pytest.raises(SystemExit, match="pqx"):
         require_native_lane_artifact(tmp_path)
 
 
-def test_a_nested_tessera_quant_config_is_refused_too(tmp_path):
+def test_a_nested_pqx_quant_config_is_refused_too(tmp_path):
     """Multimodal checkpoints nest `quantization_config` under `text_config`;
     the lane check must read where the loader reads."""
-    _write_config(tmp_path, "tessera", nested=True)
-    with pytest.raises(SystemExit, match="tessera"):
+    _write_config(tmp_path, "pqx", nested=True)
+    with pytest.raises(SystemExit, match="pqx"):
         require_native_lane_artifact(tmp_path)
 
 

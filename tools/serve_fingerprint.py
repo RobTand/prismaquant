@@ -7,27 +7,10 @@ extension into the serving process shifts allocator addresses, activations get
 different pointer alignments, and alignment-sensitive cuBLAS/CUTLASS heuristics
 pick different kernels. On the 27B this reads as two bit-reproducible states,
 conf-KL 0.01134 vs 0.01328 (+-17%), keyed purely on whether one lane's CUDA
-`.so` was resident during the dump. That measurement was taken on the
-Gridbook lane, retired 2026-09-02 (archive/gridbook_lane_2026-09-02/), but the
-mechanism is the loader's and not the lane's. The rule ("A/B arms must have
-identical extension residency; deltas under ~+-20% across differing stacks are
-not evidence") was prose with nothing enforcing it.
+`.so` was resident during the dump.
 
-This module makes the stack an object:
-
-* `collect_manifest()` reads the **server's** address space
-  (`/proc/<pid>/maps`) - it must be server-side, because the measuring client
-  cannot see the server's residency, which is exactly why the drift stayed
-  invisible for so long.
-* `fingerprint()` = sha256 of the canonical JSON of the manifest **minus argv
-  paths**, so two artifacts served the same way share a fingerprint (an A/B
-  needs that) while a changed image / extension set / eager flag does not.
-* `native_extension_status` records, per pinned native-extension row, whether
-  the scan found the library plus the row's `when_unavailable` block, so a
-  §7.4 refusal can name the substitute decoder a serve without the library
-  ran on (PrismaQuant #142). It is a deterministic projection of
-  `resident_extensions` and is excluded from both fingerprints, so manifests
-  written before it compare unchanged.
+Read library mappings from the server processes. Compare the loaded extensions,
+image, package versions, server environment and execution flags across runs.
 
 CLI (run inside the serving container, after READY):
 
@@ -49,7 +32,6 @@ import base64
 from contextlib import contextmanager, nullcontext
 import csv
 import fcntl
-import fnmatch
 from functools import cache, partial
 import hashlib
 import importlib
@@ -65,7 +47,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -85,18 +66,8 @@ MODELS_ENDPOINT_BINDING_SCHEMA = (
     "prismaquant.server_models_endpoint_binding/1"
 )
 
-# Six lane-owned members (the assignment/environment registries, the two
-# runtime pins, the serving-pin reader and the DSv4 contract) left this
-# closure when the Gridbook lane was retired 2026-09-02; the files now live
-# under archive/gridbook_lane_2026-09-02/ and no gold tool imports them.
-# The Tessera serving pin JSON joined it on 2026-09-03 instead: the serve
-# fingerprint reads its extension rows from that file at runtime (below), so
-# the transported snapshot is digest-covered for the very bytes the
-# container-side tool decides on. It is the one non-`.py` member;
-# `gold_producer_identity` hashes bytes, not language.
 _GOLD_PRODUCER_COMMON_FILES = (
     "prismaquant/loopback_http.py",
-    "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json",
     "tools/dsv4_wikitext_inputs.py",
     "tools/prepare_dsv4_wikitext_inputs.py",
     "tools/prismaquant_source_bootstrap.py",
@@ -133,708 +104,40 @@ _GOLD_PRODUCER_TOOL_FILES = {
     ),
 }
 
-# Performance-sensitive variables that the release attestation is permitted to
-# carry.  Values are read from the server processes' /proc entries, never from
-# the short-lived ``docker exec`` process that writes the manifest.
-# Three PQ_GRIDBOOK_RUNTIME_* pins and one environment registry were projected
-# here until the Gridbook lane retired 2026-09-02 -- see
-# archive/gridbook_lane_2026-09-02/.
-#
-# The list is defined below, after the Tessera pin read: its third member is
-# the serving runtime's own residency knob, whose NAME comes from the pin
-# rather than being typed here.  It holds two kinds of names, and the comment
-# on each member says which: names whose ABSENCE is the proof (the serving
-# process must resolve its imports from the installed distribution rather
-# than a working-directory shadow), and the one name whose VALUE is recorded
-# (two serves of one artifact in different residency modes must not share a
-# performance-stack fingerprint).
-
 #: Extensions whose residency moves the numbers (§7.4) and that are matched by
 #: a SUBSTRING of the mapped path.
-# The Gridbook `.so` was named here until that lane retired 2026-09-02
-# (archive/gridbook_lane_2026-09-02/). A lane whose kernels are not matched
-# here fingerprints as "nothing resident", so any new serving lane must be
-# matched -- but a lane whose runtime PUBLISHES how to match its libraries
-# belongs in `TESSERA_NATIVE_EXTENSIONS` below and not in this alternation:
-# a substring search is this file's own predicate, and only the runtime's is
-# the runtime's.
 # `fla` is matched by its installed package DIRECTORY (`/fla/`), never by the
 # bare three letters: a free `fla` alternative matches any path containing
 # those letters (`libflac.so`, `conflate`), which made `flashinfer` redundant
 # and could false-refuse a comparable A/B when the spurious library is
 # resident in exactly one arm.
 SUBSTRING_EXTENSION_PATTERN = re.compile(
-    r"prismaquant|pq_(?:cb|mxfp8|fp8_source)|flashinfer|"
+    r"prismaquant|pq_(?:cb|mxfp8|fp8_source)|vllm_pqx|pqx_ext|flashinfer|"
     r"causal_conv1d|/fla/")
 
-#: The collective-library environment a multi-node measurement's fabric is
-#: REQUESTED through. These are NCCL's own variable names.
-#
-# They live here, rather than in the gold tool that reads them, for the reason
-# stated in this module's docstring: `serve_fingerprint` runs inside the serving
-# container from a bootstrapped snapshot that ships the tool files plus the pin
-# JSON and no installed PrismaQuant, so a name it needs at import time cannot
-# come from a sibling module that snapshot may not carry.
-# `tools/gold_engine_options.py` imports the tuple from here and builds the
-# recorded `gold_fabric_request` block from it, so the allowlist and the block
-# cannot name different variables.
-#
-# Recording these is what stops two arms that crossed DIFFERENT fabrics from
-# sharing a `performance_stack_fingerprint`: until they were projected,
-# `tools/kl_ab.py` compared a sockets run against a RoCE run as matched and
-# printed a delta. The projection records only names that are SET, so a
-# single-box run that sets none of them hashes exactly as it did before.
+# The standalone snapshot and the gold tools share the same NCCL selectors.
 NCCL_FABRIC_ENV = ("NCCL_IB_DISABLE", "NCCL_SOCKET_IFNAME", "NCCL_IB_HCA")
 
-#: The rule name a published table uses to say "fnmatch the glob against the
-#: BASENAME of a mapped `.so`".  Tessera's contract publishes it as a value
-#: (`native_extensions[].match`) rather than as prose, precisely because a
-#: consumer cannot otherwise tell a stem from a prefix from a pattern.
-MATCH_BASENAME_FNMATCH = "basename_fnmatch"
-
-#: The CUDA extensions the pinned Tessera release's plugin loads into a
-#: serving process, and HOW to recognise them.
-#
-# These rows belong to the pinned Tessera RUNTIME CONTRACT, not to this file's
-# judgement and not to a hand-written pin: since Tessera contract v7 the
-# plugin publishes `native_extensions`, and each row's `module_name_prefix` is
-# the very constant its JIT load path passes to `cpp_extension.load`. There is
-# no exact basename to name -- the module name carries a build-identity hash,
-# so the library on disk is `<prefix>_<identity>.so` (at contract v29 the
-# example was `tessera_nvfp4_<identity>.so`; v31 retired that row and the
-# table carries only `tessera_window_gemv`) -- which is why the
-# table publishes a glob plus the `match` rule to apply it with.
-#
-# The chain is contract -> pin -> here, with a refusal at each link. This
-# module is stdlib-only by construction (it runs inside the serving container
-# from a bootstrapped snapshot that ships the tool files plus the pin JSON,
-# and no installed PrismaQuant package), so it cannot import the contract
-# reader or the pin reader module -- but it does not need to: the pin is a
-# JSON file, and `_load_tessera_native_extensions_from_pin` reads the
-# transported copy beside this tool and REFUSES a missing or malformed one.
-# There is no constant to fall back to, because a fallback would restore the
-# silent hole with a field to point at: a serving container running a snapshot
-# of this tool from an older commit, beside a newer Tessera whose extension
-# has been renamed, must refuse rather than fingerprint "no lane extension
-# resident". The pin JSON travels with the tool because it is a member of
-# `_GOLD_PRODUCER_COMMON_FILES`, so the transported snapshot is
-# digest-covered for the bytes this predicate decides on;
-# `tessera_runtime_contract.require_pin_native_extensions_match_contract`
-# refuses a pin that is not the contract's table, and
-# `tests/test_tessera_serve_fingerprint.py` refuses a tool that does not read
-# the pin -- and refuses this file's predicate if it stops agreeing with the
-# rule the contract names.
-#
-# Until 2026-09-03 no Tessera name was matched at all, so a serve running
-# Tessera's own native span-2 decode fingerprinted identically to a stock
-# serve and §7.4's "identical extension residency" rule could not see the one
-# lane whose whole point is a custom decoder. Then it was matched by
-# `re.escape("tessera_nvfp4")` anywhere in the mapped path -- a predicate that
-# is not the runtime's, and that answers yes for
-# `/root/.cache/torch_extensions/tessera_nvfp4_9f2c/unrelated.so`. Then the
-# rows were carried here as a constant, refused only by the test suite on the
-# tree the snapshot came from -- which is the hole this read closes.
-#
-# Since PrismaQuant #142 each row also carries the contract's
-# `when_unavailable` block -- per residency mode, the substitute decoder a
-# serve keeps running on when this library is absent, or that there is no
-# serve at all. The manifest's `native_extension_status` projects these rows
-# against what the scan found, so a §7.4 refusal names the substitute instead
-# of implying a drift band. The block arrives through the pin read above,
-# refused missing or malformed like the other three members, because a
-# constant here would be a transcription no container-side refusal keeps
-# honest; `tests/test_tessera_substitute_decoder.py` refuses a carried block
-# that is not the pin's.
-
-#: The pin file as seen from this tool, in a developer checkout and in the
-#: transported container snapshot alike: the snapshot root is this file's
-#: canonical parent, and the pin is tracked versioned data under it.
-TESSERA_SERVING_RUNTIME_PIN_RELATIVE = Path(
-    "prismaquant") / "tessera_runtime" / "tessera_serving_runtime_pin.json"
-
-
-def _reject_duplicate_pin_keys(
-    pairs: list[tuple[str, Any]],
-) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"serving pin repeats JSON key {key!r}")
-        result[key] = value
-    return result
-
-
-def _read_tessera_serving_pin_payload(
-    path: str | os.PathLike,
-) -> dict[str, Any]:
-    """The transported pin JSON as a dict, or a refusal.
-
-    Shared by the extension-rows loader and the residency-env loader: one
-    file, one refusal vocabulary. A missing or malformed pin refuses rather
-    than running unbound -- without it a Tessera serve fingerprints as a
-    stock serve, and an older snapshot's pin would fingerprint two residencies
-    identically.
-    """
-    where = str(path)
-    try:
-        raw = Path(path).read_text(encoding="utf-8")
-    except OSError as exc:
-        raise ValueError(
-            f"Tessera serving pin is unreadable: {where}: {exc}. Without it "
-            "a Tessera serve fingerprints as a stock serve, so the "
-            "fingerprint refuses rather than runs unbound."
-        ) from exc
-    if Path(path).is_symlink():
-        raise ValueError(
-            f"Tessera serving pin must be one real file, not a symlink: {where}"
-        )
-    try:
-        payload = json.loads(
-            raw,
-            object_pairs_hook=_reject_duplicate_pin_keys,
-        )
-    except ValueError as exc:
-        raise ValueError(
-            f"Tessera serving pin is not valid JSON: {where}: {exc}"
-        ) from exc
-    if not isinstance(payload, dict):
-        raise ValueError(
-            f"Tessera serving pin must be a JSON object: {where}"
-        )
-    return payload
-
-
-_FNMATCH_ATOM_RE = re.compile(r"\*+|\[(?:!|(?=[^!])).[^\]]*\]|.", re.DOTALL)
-_EXTENSION_PREFIX_RE = re.compile(r"[a-z][a-z0-9_]*")
-
-
-def fnmatch_globs_overlap(glob_a: str, glob_b: str) -> bool:
-    """Exact decidable check: True iff any basename matches both fnmatch globs."""
-    a_toks = ["*" if t.startswith("*") else t for t in _FNMATCH_ATOM_RE.findall(glob_a)]
-    b_toks = ["*" if t.startswith("*") else t for t in _FNMATCH_ATOM_RE.findall(glob_b)]
-    # Endpoint-closure basename alphabet U = [1..0x10FFFF] \ {'/'}; evaluated directly
-    # with Python's own fnmatch.fnmatchcase so bracket semantics never diverge.
-    pts = {1, 46, 48, 0x10FFFF}
-    for ch in glob_a + glob_b:
-        cp = ord(ch)
-        pts.update(v for v in (cp - 1, cp, cp + 1) if 1 <= v <= 0x10FFFF and v != 47)
-    chars = [chr(v) for v in sorted(pts)]
-    a_sets = [None if t == "*" else frozenset(c for c in chars if fnmatch.fnmatchcase(c, t)) for t in a_toks]
-    b_sets = [None if t == "*" else frozenset(c for c in chars if fnmatch.fnmatchcase(c, t)) for t in b_toks]
-    # 2D dynamic program: prev[j] holds whether a_toks[:i] and b_toks[:j] share a basename.
-    cols = len(b_sets)
-    prev = [False] * (cols + 1)
-    prev[0] = True
-    for j in range(1, cols + 1):
-        prev[j] = prev[j - 1] and b_sets[j - 1] is None
-    for a_set in a_sets:
-        curr = [False] * (cols + 1)
-        curr[0] = prev[0] and a_set is None
-        for j in range(1, cols + 1):
-            b_set = b_sets[j - 1]
-            if a_set is None and b_set is None:
-                curr[j] = prev[j] or curr[j - 1]
-            elif a_set is None:
-                curr[j] = prev[j] or (curr[j - 1] and bool(b_set))
-            elif b_set is None:
-                curr[j] = curr[j - 1] or (prev[j] and bool(a_set))
-            else:
-                curr[j] = prev[j - 1] and bool(a_set & b_set)
-        prev = curr
-    return prev[cols]
-
-
-def _library_matchers_overlap(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
-    """True iff any basename matches both library matcher globs."""
-    return fnmatch_globs_overlap(a["filename_glob"], b["filename_glob"])
-
-
-def _load_tessera_native_extensions_from_pin(
-    path: str | os.PathLike,
-) -> tuple[dict[str, Any], ...]:
-    """The pin's `serving_native_extensions` rows, or a refusal.
-
-    `path` is a parameter (rather than hard-wired to the tool-relative file)
-    so tests can prove a rename propagates and a missing file refuses; the
-    import-time call below passes the transported pin beside this tool. Every
-    failure raises `ValueError`: falling back to a constant would fingerprint
-    a renamed extension as "nothing resident" with nothing refusing it.
-
-    Since PrismaQuant #142 each row also carries the contract's
-    `when_unavailable` block -- per residency mode, the substitute decoder a
-    serve keeps running on when this library is absent, or that there is no
-    serve at all. It is refused missing or malformed like the other members:
-    the manifest's `native_extension_status` projects it, and a §7.4 refusal
-    names the substitute, so a mistranscribed block would name the wrong
-    fallback with nothing refusing it.
-    """
-    where = str(path)
-    payload = _read_tessera_serving_pin_payload(path)
-    rows = payload.get("serving_native_extensions")
-    if not isinstance(rows, list) or not rows:
-        raise ValueError(
-            f"Tessera serving pin {where} publishes no non-empty "
-            "'serving_native_extensions' table: an empty table is a "
-            "fingerprint that reports every serve identical"
-        )
-    parsed: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for index, row in enumerate(rows):
-        at = f"{where}.serving_native_extensions[{index}]"
-        if not isinstance(row, dict) or set(row) != {
-            "module_name_prefix", "filename_glob", "match",
-            "when_unavailable",
-        }:
-            observed = sorted(row) if isinstance(row, dict) else []
-            raise ValueError(
-                f"{at}: expected exactly "
-                "['filename_glob', 'match', 'module_name_prefix', "
-                "'when_unavailable'], got "
-                f"{observed}. The keys are the runtime contract's own spelling."
-            )
-        prefix, glob, rule = (
-            row["module_name_prefix"], row["filename_glob"], row["match"])
-        if not isinstance(prefix, str) or _EXTENSION_PREFIX_RE.fullmatch(prefix) is None:
-            raise ValueError(
-                f"{at}.module_name_prefix must be a lowercase module-name prefix, got {prefix!r}")
-        if prefix in seen:
-            raise ValueError(f"{at}.module_name_prefix {prefix!r} is declared twice")
-        seen.add(prefix)
-        if not isinstance(glob, str) or not glob:
-            raise ValueError(
-                f"{at}.filename_glob must be a non-empty string")
-        # By MEANING and not by spelling, the way the runtime's own validator
-        # checks it: a library name the load path can produce must match, or
-        # the pin transcribes a glob that matches nothing a serve maps.
-        if not fnmatch.fnmatch(f"{prefix}0123456789abcdef.so", glob):
-            raise ValueError(
-                f"{at}.filename_glob {glob!r} matches no library name the "
-                f"load path can produce ({prefix}<build identity>.so)"
-            )
-        if rule != MATCH_BASENAME_FNMATCH:
-            raise ValueError(
-                f"{at}.match is {rule!r}; expected {MATCH_BASENAME_FNMATCH!r}")
-        when = row["when_unavailable"]
-        if not isinstance(when, dict) or not when:
-            raise ValueError(
-                f"{at}.when_unavailable must be a non-empty object keyed by "
-                "residency mode: it says what a serve does when this library "
-                "is absent, which is what makes an absent .so readable"
-            )
-        behaviours: dict[str, dict[str, Any]] = {}
-        for mode, behaviour in when.items():
-            bat = f"{at}.when_unavailable[{mode!r}]"
-            if not isinstance(mode, str) or not mode:
-                raise ValueError(
-                    f"{at}.when_unavailable keys must be non-empty residency "
-                    f"mode names, got {mode!r}")
-            if not isinstance(behaviour, dict):
-                raise ValueError(
-                    f"{bat} must be an object with 'status' and 'decoder'")
-            if set(behaviour) != {"status", "decoder"}:
-                raise ValueError(
-                    f"{bat}: expected exactly ['decoder', 'status'], got "
-                    f"{sorted(behaviour)}")
-            status, decoder = behaviour["status"], behaviour["decoder"]
-            if not isinstance(status, str) or not status:
-                raise ValueError(
-                    f"{bat}.status must be a non-empty string, "
-                    f"got {status!r}")
-            if decoder is not None and (
-                    not isinstance(decoder, str) or not decoder):
-                raise ValueError(
-                    f"{bat}.decoder must be a decoder name or null, "
-                    f"got {decoder!r}")
-            behaviours[mode] = {"status": status, "decoder": decoder}
-        parsed.append({
-            "module_name_prefix": prefix,
-            "filename_glob": glob,
-            "match": rule,
-            "when_unavailable": {
-                mode: {"status": behaviour["status"],
-                       "decoder": behaviour["decoder"]}
-                for mode, behaviour in sorted(behaviours.items())
-            },
-        })
-    for i, row_a in enumerate(parsed):
-        for row_b in parsed[i + 1:]:
-            if _library_matchers_overlap(row_a, row_b):
-                raise ValueError(
-                    f"{where}: library matchers {row_a['module_name_prefix']!r} "
-                    f"({row_a['filename_glob']!r}) and {row_b['module_name_prefix']!r} "
-                    f"({row_b['filename_glob']!r}) overlap on loadable basenames"
-                )
-    return tuple(parsed)
-
-
-TESSERA_NATIVE_EXTENSIONS = (
-    _load_tessera_native_extensions_from_pin(
-        Path(__file__).resolve().parents[1]
-        / TESSERA_SERVING_RUNTIME_PIN_RELATIVE
-    )
-)
-
-
-def _load_tessera_override_libraries_from_pin(
-    path: str | os.PathLike,
-) -> tuple[dict[str, str], ...]:
-    """The pin's ``serving_stock_override_libraries`` rows, or a refusal."""
-    where = str(path)
-    payload = _read_tessera_serving_pin_payload(path)
-    rows = payload.get("serving_stock_override_libraries")
-    if not isinstance(rows, list) or not rows:
-        raise ValueError(
-            f"Tessera serving pin {where} publishes no non-empty "
-            "'serving_stock_override_libraries' table: omitting published stock "
-            "kernel/activation override libraries would fingerprint an override "
-            "serve identically to stock"
-        )
-    native_rows = _load_tessera_native_extensions_from_pin(path)
-    native_prefixes = {row["module_name_prefix"] for row in native_rows}
-    parsed: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for index, row in enumerate(rows):
-        at = f"{where}.serving_stock_override_libraries[{index}]"
-        if not isinstance(row, dict) or set(row) != {"module_name_prefix", "filename_glob", "match"}:
-            observed = sorted(row) if isinstance(row, dict) else []
-            raise ValueError(
-                f"{at}: expected exactly ['filename_glob', 'match', 'module_name_prefix'], got {observed}"
-            )
-        prefix, glob, rule = row["module_name_prefix"], row["filename_glob"], row["match"]
-        if not isinstance(prefix, str) or _EXTENSION_PREFIX_RE.fullmatch(prefix) is None:
-            raise ValueError(
-                f"{at}.module_name_prefix must be a lowercase module-name prefix, got {prefix!r}")
-        if prefix in seen or prefix in native_prefixes:
-            raise ValueError(f"{at}.module_name_prefix {prefix!r} is declared twice")
-        seen.add(prefix)
-        if not isinstance(glob, str) or not glob:
-            raise ValueError(f"{at}.filename_glob must be a non-empty string")
-        if (not fnmatch.fnmatch(f"{prefix}.so", glob)
-                or not fnmatch.fnmatch(f"{prefix}0123456789abcdef.so", glob)):
-            raise ValueError(
-                f"{at}.filename_glob {glob!r} must match both {prefix}.so and {prefix}<suffix>.so"
-            )
-        if rule != MATCH_BASENAME_FNMATCH:
-            raise ValueError(f"{at}.match is {rule!r}; expected {MATCH_BASENAME_FNMATCH!r}")
-        parsed.append({
-            "module_name_prefix": prefix,
-            "filename_glob": glob,
-            "match": rule,
-        })
-    combined = [*native_rows, *parsed]
-    for i, row_a in enumerate(combined):
-        for row_b in combined[i + 1:]:
-            if _library_matchers_overlap(row_a, row_b):
-                raise ValueError(
-                    f"{where}: library matchers {row_a['module_name_prefix']!r} "
-                    f"({row_a['filename_glob']!r}) and {row_b['module_name_prefix']!r} "
-                    f"({row_b['filename_glob']!r}) overlap on loadable basenames"
-                )
-    return tuple(parsed)
-
-
-TESSERA_STOCK_OVERRIDE_LIBRARIES = (
-    _load_tessera_override_libraries_from_pin(
-        Path(__file__).resolve().parents[1]
-        / TESSERA_SERVING_RUNTIME_PIN_RELATIVE
-    )
-)
-
-
-_NATIVE_LIBRARY_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]*")
-_NATIVE_LIBRARY_MEMBERS = {"name", "filename_glob", "match", "abi_version", "sha256", "when_unavailable"}
-
-
-def _load_tessera_native_libraries_from_pin(
-    path: str | os.PathLike,
-) -> tuple[dict[str, Any], ...]:
-    """The pin's ``serving_native_libraries`` rows (contract v84), or a refusal."""
-    where = str(path)
-    payload = _read_tessera_serving_pin_payload(path)
-    rows = payload.get("serving_native_libraries")
-    if not isinstance(rows, list) or not rows:
-        raise ValueError(
-            f"Tessera serving pin {where} publishes no non-empty "
-            "'serving_native_libraries' table: omitting published native "
-            "libraries would fingerprint a Rust-backed serve identically to fallback"
-        )
-    native_rows = _load_tessera_native_extensions_from_pin(path)
-    override_rows = _load_tessera_override_libraries_from_pin(path)
-    taken = {row["module_name_prefix"] for row in (*native_rows, *override_rows)}
-    parsed: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for index, row in enumerate(rows):
-        at = f"{where}.serving_native_libraries[{index}]"
-        if not isinstance(row, dict) or set(row) != _NATIVE_LIBRARY_MEMBERS:
-            observed = sorted(row) if isinstance(row, dict) else []
-            raise ValueError(f"{at}: expected exactly {sorted(_NATIVE_LIBRARY_MEMBERS)}, got {observed}")
-        name, glob, rule = row["name"], row["filename_glob"], row["match"]
-        if not isinstance(name, str) or _NATIVE_LIBRARY_NAME_RE.fullmatch(name) is None:
-            raise ValueError(f"{at}.name must be a lowercase library basename, got {name!r}")
-        if name in seen or name in taken:
-            raise ValueError(f"{at}.name {name!r} is declared twice")
-        seen.add(name)
-        if not isinstance(glob, str) or not glob:
-            raise ValueError(f"{at}.filename_glob must be a non-empty string")
-        if not (fnmatch.fnmatch(name, glob) or fnmatch.fnmatch(f"memfd:{name}", glob)):
-            raise ValueError(f"{at}.filename_glob {glob!r} must match {name!r} or 'memfd:{name}'")
-        if rule != MATCH_BASENAME_FNMATCH:
-            raise ValueError(f"{at}.match is {rule!r}; expected {MATCH_BASENAME_FNMATCH!r}")
-        when = row["when_unavailable"]
-        if not isinstance(when, dict) or set(when) != {"status", "decoder"}:
-            raise ValueError(f"{at}.when_unavailable must have exact keys ['decoder', 'status']")
-        status, decoder = when["status"], when["decoder"]
-        if not isinstance(status, str) or not status:
-            raise ValueError(f"{at}.when_unavailable.status must be a non-empty string")
-        if decoder is not None and (not isinstance(decoder, str) or not decoder):
-            raise ValueError(f"{at}.when_unavailable.decoder must be a non-empty string or null")
-        abi, digests = row["abi_version"], row["sha256"]
-        if type(abi) is not int or abi < 1:
-            raise ValueError(f"{at}.abi_version must be a positive integer, got {abi!r}")
-        if not (isinstance(digests, dict) and digests and all(
-                isinstance(arch, str) and re.fullmatch(r"[a-z0-9_]+", arch)
-                and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
-                for arch, digest in digests.items())):
-            raise ValueError(f"{at}.sha256 must map each architecture to a lowercase SHA-256, got {digests!r}")
-        parsed.append({
-            "name": name,
-            "filename_glob": glob,
-            "match": rule,
-            "abi_version": abi,
-            "sha256": dict(digests),
-            "when_unavailable": {"status": status, "decoder": decoder},
-        })
-    combined = [*native_rows, *override_rows, *parsed]
-    for i, row_a in enumerate(combined):
-        for row_b in combined[i + 1:]:
-            if _library_matchers_overlap(row_a, row_b):
-                id_a = row_a.get("module_name_prefix", row_a.get("name"))
-                id_b = row_b.get("module_name_prefix", row_b.get("name"))
-                raise ValueError(
-                    f"{where}: library matchers {id_a!r} ({row_a['filename_glob']!r}) "
-                    f"and {id_b!r} ({row_b['filename_glob']!r}) overlap on loadable basenames"
-                )
-    return tuple(parsed)
-
-
-TESSERA_NATIVE_LIBRARIES = (
-    _load_tessera_native_libraries_from_pin(
-        Path(__file__).resolve().parents[1]
-        / TESSERA_SERVING_RUNTIME_PIN_RELATIVE
-    )
-)
-
-
-def _load_tessera_residency_env_from_pin(
-    path: str | os.PathLike,
-) -> str:
-    """The pin's `serving_residency_env` name, or a refusal.
-
-    The serving-lane env belongs to another runtime, so the name the
-    environment projection records comes from the pin rather than being typed
-    here -- the same principle-14 shape as the extension rows, through the
-    same transported file. An older snapshot's pin has no such member, and
-    running with the two-name allowlist would fingerprint two residencies
-    identically, so that too refuses.
-    """
-    where = str(path)
-    payload = _read_tessera_serving_pin_payload(path)
-    name = payload.get("serving_residency_env")
-    if (not isinstance(name, str)
-            or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is None):
-        raise ValueError(
-            f"Tessera serving pin {where} publishes no "
-            "'serving_residency_env' environment-variable name: without it "
-            "the fingerprint cannot record which residency produced a receipt"
-        )
-    return name
-
-
-#: The serving runtime's one operator knob, READ from the transported pin
-#: rather than typed: a serve command that omits it serves a different
-#: residency than the pin's receipts covered. Spelled the same as the pin
-#: reader's constant because it is the same value, not a second opinion.
-TESSERA_SERVING_RESIDENCY_ENV = _load_tessera_residency_env_from_pin(
-    Path(__file__).resolve().parents[1]
-    / TESSERA_SERVING_RUNTIME_PIN_RELATIVE
-)
-
-SERVER_ENV_ALLOWLIST = (
-    # ABSENCE is the proof: the serving process must not carry an explicit
-    # Python module-search override.  ``server_environment_snapshot`` records
-    # only set values, so validators prove affirmative absence by requiring
-    # this allowlisted name to be missing from the exact process-environment
-    # projection.  The short-lived fingerprint writer is bootstrapped from the
-    # verified /repo snapshot with safe-path mode and no PYTHONPATH; it reads
-    # the independently running server PIDs from /proc and is not one of them.
-    "PYTHONPATH",
-    # ABSENCE is the proof: Python's safe-path mode prevents the
-    # empty-string/script-directory entry from taking precedence over the
-    # exact installed serving package.
-    "PYTHONSAFEPATH",
-    # VALUE is the record: the serving runtime's own residency knob, named by
-    # the pin above.  ``server_environment_snapshot`` projects it out of each
-    # server process's environment and ``performance_stack_payload`` folds the
-    # values into the performance-stack fingerprint, so two serves of one
-    # artifact in different residency modes do not hash identically.
-    TESSERA_SERVING_RESIDENCY_ENV,
-    # VALUE is the record: NCCL's fabric selectors, for the same reason as the
-    # knob above and discovered the same way.  A multi-node gold measurement
-    # crosses either sockets or RoCE, the two are not interchangeable on this
-    # Spark pair (RoCE `ibv_reg_mr` ENOMEM is unsolved), and until these names
-    # were projected, two arms that crossed DIFFERENT fabrics produced the same
-    # performance-stack fingerprint -- so ``tools/kl_ab.py`` called them matched
-    # and printed a delta.  The projection records only names that are SET, so a
-    # single-box run that sets none of them hashes exactly as it did before and
-    # every receipt written earlier still replays its own fingerprint.
-    #
-    # This records the REQUEST, not the transport NCCL chose; the observation is
-    # NCCL's own `NET/Socket`/`NET/IB` line (principle 14).  The names are
-    # NCCL's own, and this module is where they are spelled: it is the one that
-    # must stay importable from a transported container snapshot carrying no
-    # PrismaQuant package, so it cannot reach into a sibling tool for them.
-    # `tools/gold_engine_options.py` imports the tuple back from here.
-    *NCCL_FABRIC_ENV,
-)
-
-
-def _basename_fnmatch(path: str, entry: Mapping[str, str]) -> bool:
-    """`fnmatch` the row's glob against the basename of a mapped library.
-
-    `fnmatch.fnmatch` and not `fnmatchcase` because it is the call the
-    publishing runtime's own validator and reference test make, and "apply the
-    rule the table names" means the same predicate rather than a defensible
-    one.  (They differ only where `os.path.normcase` is not the identity, i.e.
-    not on the Linux serving container.)
-    """
-    return fnmatch.fnmatch(os.path.basename(path), entry["filename_glob"])
-
-
-#: Every `match` rule this module implements.  A row naming anything else is
-#: REFUSED at import rather than matched with a rule of this file's choosing:
-#: silently falling back to a substring search is how a fingerprint comes to
-#: report a predicate the runtime never published.
-_MATCH_RULES = {MATCH_BASENAME_FNMATCH: _basename_fnmatch}
-
-
-def extension_predicate(entry: Mapping[str, str]):
-    """The callable a published row's `match` rule names, or a refusal."""
-    rule = entry.get("match")
-    if rule not in _MATCH_RULES:
-        raise ValueError(
-            f"native extension row {entry!r} names match rule {rule!r}, which "
-            f"this fingerprint does not implement (it knows "
-            f"{sorted(_MATCH_RULES)}). A rule is published as a value because "
-            "the predicate is not guessable from the glob, so an unknown rule "
-            "is refused rather than approximated."
-        )
-    return _MATCH_RULES[rule]
-
-
-# Fail at import, not at scan time: an unmatched row makes a Tessera serve
-# fingerprint as a stock serve, and a scan that silently matched nothing is
-# exactly the invisible failure §7.4 exists to prevent. The empty table is
-# refused for the same reason the pin and the contract reader refuse it --
-# "publishes nothing loadable" makes every serve fingerprint identical on the
-# one axis §7.4 keys reproducibility on.
-if not TESSERA_NATIVE_EXTENSIONS:
-    raise ValueError(
-        "TESSERA_NATIVE_EXTENSIONS is empty: a serve that maps the pinned "
-        "runtime's decoder would fingerprint identically to a stock serve")
-for _entry in (*TESSERA_NATIVE_EXTENSIONS, *TESSERA_STOCK_OVERRIDE_LIBRARIES, *TESSERA_NATIVE_LIBRARIES):
-    extension_predicate(_entry)
-del _entry
+# Read these variables from the server processes.
+SERVER_ENV_ALLOWLIST = ("PYTHONPATH", "PYTHONSAFEPATH", *NCCL_FABRIC_ENV)
 
 
 def matches_tracked_extension(path: str) -> bool:
-    """Is this mapped library one whose residency moves the numbers?
-
-    Two arms, because the tracked lanes answer the question two ways: the
-    substring alternation for libraries this repository recognises by name,
-    and -- for a runtime that publishes its own loadable libraries -- the rule
-    that runtime names, applied to the glob it publishes.
-    """
-    if SUBSTRING_EXTENSION_PATTERN.search(path):
-        return True
-    return any(extension_predicate(entry)(path, entry)
-               for entry in (*TESSERA_NATIVE_EXTENSIONS,
-                             *TESSERA_STOCK_OVERRIDE_LIBRARIES,
-                             *TESSERA_NATIVE_LIBRARIES))
+    return SUBSTRING_EXTENSION_PATTERN.search(path) is not None
 
 
-def native_extension_status(
-    resident_basenames: Sequence[str] | None,
-) -> list[dict[str, Any]]:
-    """Expected-vs-found per pinned native-extension row (PrismaQuant #142).
-
-    One entry per row of ``TESSERA_NATIVE_EXTENSIONS``: the row's
-    ``module_name_prefix``/``filename_glob``/``match``, whether any found
-    basename satisfies the row's own rule, and the row's ``when_unavailable``
-    block saying what an absent library *means*.  This is a PROJECTION of
-    ``resident_extensions`` through the carried rows, not a second
-    observation, so it cannot disagree with the scan -- and it is why the
-    manifest can distinguish "the Tessera decoder was expected and is
-    missing" from "this stack simply has no Tessera in it".
-
-    ``resident_basenames`` is ``resident_extensions`` as the scan recorded it
-    (``None`` reads as nothing found, never as proof of anything).
-    """
-    found = [str(name) for name in (resident_basenames or ())]
-    status: list[dict[str, Any]] = []
-    for entry in TESSERA_NATIVE_EXTENSIONS:
-        predicate = extension_predicate(entry)
-        resident = any(predicate(name, entry) for name in found)
-        status.append(
-            {
-                "module_name_prefix": entry["module_name_prefix"],
-                "filename_glob": entry["filename_glob"],
-                "match": entry["match"],
-                "resident": bool(resident),
-                "when_unavailable": {
-                    mode: {"status": behaviour["status"],
-                           "decoder": behaviour["decoder"]}
-                    for mode, behaviour in sorted(
-                        entry["when_unavailable"].items())
-                },
-            }
-        )
-    return status
+def native_extension_status(resident_basenames):
+    """No extension rows have a current attestation."""
+    return []
 
 
-def native_library_status(
-    resident_basenames: Sequence[str] | None,
-) -> list[dict[str, Any]]:
-    """Expected-vs-found per pinned native library row (contract v84, #6050).
-
-    One entry per row of ``TESSERA_NATIVE_LIBRARIES``: the row's ``name``,
-    ``filename_glob`` and ``match``, whether any found basename satisfies the
-    row's rule, and its ``when_unavailable`` status and substitute decoder
-    (for example ``python_reference``) -- what an absent library *means*. Like
-    ``native_extension_status`` it is a projection of ``resident_extensions``,
-    kept under its own key so manifests written before it still replay.
-
-    ``abi_version`` and the per-architecture ``sha256`` are the values the
-    pinned runtime publishes for the library. They say which library the pin
-    expects; they are not a digest of the library this serve mapped.
-    """
-    found = [str(name) for name in (resident_basenames or ())]
-    return [
-        {
-            "name": entry["name"],
-            "filename_glob": entry["filename_glob"],
-            "match": entry["match"],
-            "resident": any(extension_predicate(entry)(name, entry) for name in found),
-            "abi_version": entry["abi_version"],
-            "sha256": dict(entry["sha256"]),
-            "when_unavailable": dict(entry["when_unavailable"]),
-        }
-        for entry in TESSERA_NATIVE_LIBRARIES
-    ]
+def native_library_status(resident_basenames):
+    raise ValueError("cannot verify a retired native library contract from resident names")
 
 
 #: Packages whose version pins the numeric stack.
 TRACKED_PACKAGES = (
-    "vllm", "torch", "flashinfer-python", "prismaquant",
+    "vllm", "vllm-pqx", "pqx-ext", "torch", "flashinfer-python", "prismaquant",
     "causal-conv1d", "flash-linear-attention", "transformers",
 )
 
@@ -849,20 +152,9 @@ _FINGERPRINT_EXCLUDED = frozenset({
     # Live PIDs define a session, not a numeric serving stack. Their stable
     # identities remain represented by ``processes``/``serve_session_id``.
     "measurement_parent_pid", "engine_descendant_pids",
+    "native_extension_status",
     # Where ``checkpoint_identity`` came from (#5826); the identity itself is fingerprinted.
     "checkpoint_identity_source",
-    # Expected-vs-found per pinned native-extension row (PrismaQuant #142).
-    # Excluded deliberately: it is a deterministic projection of
-    # ``resident_extensions`` -- which IS fingerprinted -- through the
-    # tool-carried rows, so it adds no identity beyond what the hash already
-    # covers, and including it would move every recorded fingerprint and make
-    # no manifest written before the change compare to one written after.
-    # ``tools/kl_ab.py`` replays it against ``resident_extensions`` and
-    # refuses a manifest whose projection is stale, so the exclusion hides
-    # nothing: a tampered block fails validation rather than passing quietly.
-    "native_extension_status",
-    # The same projection for the pinned native libraries (#6050), excluded for the same reason.
-    "native_library_status",
     # Session-scoped live `/v1/models` observation (`created` timestamp) and
     # local checkpoint digests identify the served artifact/session rather than
     # the numeric serving stack, matching `model` and `created` above.
@@ -1920,16 +1212,6 @@ def _distribution_file(
     return relative, path
 
 
-# An installed-distribution attestation lived here: PEP 610 direct_url (VCS or
-# pinned wheel), the RECORD-vs-bytes closure over the installed CUDA/Python
-# sources, the import-origin proof, and the PQ_GRIDBOOK_RUNTIME_* environment
-# pin that supplied the expected identity. Its subject was the Gridbook lane,
-# retired 2026-09-02, so the proof has nothing left to prove; the code went to
-# archive/gridbook_lane_2026-09-02/ along with the lane.
-# The equivalent vLLM attestation above is untouched -- it binds the
-# compressed-tensors lane's runtime and is still live.
-
-
 def git_provenance(repo: str | os.PathLike | None = None) -> dict[str, Any]:
     """Full producer commit plus an independently observed clean-tree bit."""
     root = Path(repo) if repo is not None else Path(__file__).resolve().parents[1]
@@ -2142,21 +1424,15 @@ def checkpoint_guard(
     root = Path(artifact_dir)
     if not root.is_dir():
         return {}, None
+    from prismaquant.checkpoint_identity import snapshot_content_digests
     from prismaquant.shipcard import snapshot_checkpoint_identity
 
     snap = snapshot_checkpoint_identity(
         root.resolve(), require_serving_manifest=False, allow_symlinks=True
     )
     out = {"model_sha": snap["model_sha"]}
-    weight_sha = snap.get("weight_content_sha256")
-    if isinstance(weight_sha, str) and len(weight_sha) == 64:
-        out["weight_content_sha256"] = weight_sha
-    manifest = snap.get("manifest_summary")
-    manifest_sha = snap.get("manifest_sha256") or (
-        manifest.get("manifest_sha256") if isinstance(manifest, Mapping) else None
-    )
-    if isinstance(manifest_sha, str) and len(manifest_sha) == 64:
-        out["tessera_serving_manifest_sha256"] = manifest_sha
+    out.update({key: value for key, value in snapshot_content_digests(snap).items()
+                if isinstance(value, str) and len(value) == 64})
     root_id = snap.get("root_identity")
     dev_ino = (
         (int(root_id["device"]), int(root_id["inode"]))
@@ -2167,7 +1443,7 @@ def checkpoint_guard(
 
 
 def checkpoint_identity(artifact_dir: str | os.PathLike) -> dict[str, str]:
-    """Bind ``model_sha``, ``weight_content_sha256``, and ``tessera_serving_manifest_sha256``."""
+    """Bind ``model_sha``, ``weight_content_sha256``, and ``serving_manifest_sha256``."""
     return checkpoint_guard(artifact_dir)[0]
 
 
@@ -2437,10 +1713,6 @@ def performance_stack_payload(manifest: Mapping[str, Any]) -> dict[str, Any]:
         "vllm_compilation_provenance": manifest.get(
             "vllm_compilation_provenance"
         ),
-        # Two keys left this payload when that lane retired 2026-09-02
-        # (Gridbook, archive/gridbook_lane_2026-09-02/); a
-        # manifest written before that date therefore no longer reproduces its
-        # recorded performance_stack_fingerprint.
         "resident_extensions": manifest.get("resident_extensions"),
         "residency_readable": manifest.get("residency_readable"),
         "normalized_serve_argv": manifest.get("normalized_performance_argv"),
@@ -3220,14 +2492,7 @@ def collect_manifest(
         "speculative_config": _flag_value(launch_argv, "--speculative-config"),
         "package_versions": installed_packages,
         "resident_extensions": extensions,
-        # Expected-vs-found per pinned native-extension row (PrismaQuant
-        # #142): which libraries the pinned runtime was expected to load, and
-        # which of them the scan found, plus what an absent one means.  Only
-        # the basenames the scan found move the fingerprint; this block is
-        # their deterministic projection and is excluded from it (see
-        # `_FINGERPRINT_EXCLUDED`), so old and new manifests stay comparable.
         "native_extension_status": native_extension_status(extensions),
-        "native_library_status": native_library_status(extensions),
         # False whenever any inspected process's address space could not be
         # read (the host-side-of-a-container case): an unverified scan must not
         # fingerprint the same as a verified "nothing resident".
@@ -3389,9 +2654,6 @@ def self_manifest(
     )
     manifest["measurement_parent_pid"] = parent_pid
     manifest["engine_descendant_pids"] = engine_descendants
-    # An in-process caller could also cross-check an expected serving-runtime
-    # distribution pin here; the only such pin was the Gridbook lane's, and
-    # that lane retired 2026-09-02 -- archive/gridbook_lane_2026-09-02/.
     # Keep the invariant explicit if the fingerprint projection evolves. Live
     # PIDs are excluded today; the full process identities bind the session.
     manifest["serve_fingerprint"] = fingerprint(manifest)
@@ -3468,12 +2730,6 @@ def _cmd_write(args: argparse.Namespace) -> int:
             raise ValueError(
                 "serve fingerprint shipcard import escapes the reviewed snapshot"
             )
-    # The RTX4090 FP8-CB environment profile, its strict artifact/content
-    # receipt replay, and the paired DSpark runtime-evidence closure all lived
-    # here; they belonged to the Gridbook lane, which retired 2026-09-02 (see
-    # archive/gridbook_lane_2026-09-02/). What survives is lane-independent: an
-    # optional exact vLLM runtime pin, which the profile used to gate but which
-    # binds the vanilla-vLLM install on its own.
     vllm_pin_attestation = None
     if args.vllm_runtime_pin is not None:
         pin_path = Path(args.vllm_runtime_pin)
@@ -3574,11 +2830,6 @@ def main(argv: list[str] | None = None) -> int:
         default="snapshot",
         help="chronology role for this immutable server snapshot",
     )
-    # The lane-specific options (--dspark-runtime-evidence,
-    # --server-environment-profile, --artifact-content-receipt,
-    # --rtx4090-runtime-contract) and the rtx4090-artifact-preflight
-    # subcommand went with the Gridbook lane, retired 2026-09-02; see
-    # archive/gridbook_lane_2026-09-02/.
     p_write.add_argument(
         "--vllm-runtime-pin",
         default=None,

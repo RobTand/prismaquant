@@ -37,77 +37,32 @@ and 24 GiB headroom terms. No H alias credit or smaller headroom was introduced.
 `resource-summary.json` binds the complete 4 MiB inspection output and records
 all group counts, request histograms and maximum-row phase terms.
 
-## Exact execution path
+## Historical execution plan
 
-Use the existing dispatcher with `--groups-per-row 1 --rows-per-box 1`, without
-`--stack-sample`, once the **original complete** capture and reviewed campaign
-specification exist. `cmd_plan` (`tools/dispatch_tessera_campaign.py:465-605`)
-creates one row per original anchor group and binds the same canonical capture.
-Its `_streamed_resource_plan` calls the existing `selected_anchor_resources`;
-`partition_rows_by_fit` only decides which rows are submitted. PrismaBuild owns
-placement, concurrency and retry. A fit multiplier of one does not manually
-pin a worker or bypass external load admission.
+The plan used one row per group and one row per box. All rows used the same capture.
+The scheduler checked the fit of each row before dispatch.
+The 132 groups contained 45 dense fused groups, 45 dense singletons and
+42 routed stacks of 864 units each. Together they covered 36,423 units.
 
-There are 132 original groups: 45 dense fused groups, 45 dense singletons, and
-42 routed stacks of 864 units each. Their disjoint union is all 36,423 original
-units. The group is the shared rate-placement decision: every member measures
-the same group grid, and the group's worst eligible leave-one-out error drives
-refinement (`tessera_campaign.py:2529,4595-4675`). Retain this contract.
+Each group used one rate grid. Its worst eligible leave-one-out error determined refinement.
+A batch size of one did not release the other members’ resident Hessians, inputs or weights.
+The merge required exactly one complete record per group, all units and all measured costs.
+A partial result with 90 rows could not pass this check.
 
-`--anchor-batch-size 1` controls compatible encoder work and its factor memo
-inside the row (`tessera_campaign.py:581-596,4231,4676`). It does **not** split a
-stack's decision or release all but one member's resident H/X/source weights.
-Larger batches require recomputing their own scratch/memo allowance; this audit
-does not choose a throughput batch size. The existing group partition and PB
-fanout already express the exact roster; no manually divided experts/files or
-second dispatcher is necessary.
+## Why the plan charged each sibling separately
 
-After all original rows complete, `merge_payloads` checks every whole group
-exactly once and refuses gaps or overlap (`dispatch_tessera_campaign.py:736-750`).
-`load_measured_anchor_input` (`tessera_joint_aura.py:105-177`) then requires the
-full census unit/group roster, full journal roster, exact measured per-unit
-cost/wire cells and `cost_source=tessera_campaign_measured`. The same resulting
-candidate union feeds the one joint probe and all six recipe solves. A partial
-90-row result never closes these completion gates.
+The collector shared forward accumulation for packed gate and up inputs.
+It produced separate CPU outputs and input files for each unit.
+Prefetch loaded and retained each selected unit’s Hessian and inputs separately.
+Equal values did not reduce the resident allocation.
 
-## Why H alias subtraction would be wrong
+## Sampling limits
 
-`declared_shared_capture_groups` (`routed_experts.py:306`) describes checked
-**forward accumulator** sharing for original packed gate/up inputs. The capture
-collector explicitly creates independent CPU sibling outputs
-(`tessera_campaign.py:2094-2130`), and canonical input files remain per unit.
-`prefetch_capture` (`tessera_calibration_cache.py:776-858`) validates, loads and
-transfers each selected unit's H/X independently, retaining all selected device
-tensors before encoding. Equal values or common input origins are not a shared
-resident allocation. The v2 sum of per-unit H/X bytes matches this owner.
-
-The separate export-H reference handoff under development changes exported
-mapping/merge ownership, not selected source/H/X prefetch. Its author confirmed
-that it neither introduces resident aliases nor lowers those retained owners.
-This audit does not edit that worktree or subtract its prospective savings.
-
-## Sampling is a different path
-
-`--stack-sample N` persists a probe-weighted expert draw, full-frame inclusion
-probabilities, roles and an independent audit subset (`dispatch_tessera_campaign.py:399-459`).
-The campaign replays those records from original packed probe statistics and
-seed before accepting them (`tessera_campaign.py:2618-2678`). This prevents
-different roles/rungs from silently using unrelated draws, but it does not make
-a subset an exact census.
-
-The stack price uses Horvitz–Thompson weighting; its reported standard error is
-an approximation rather than a generally exact design-unbiased variance
-(`tessera_campaign.py:865-912`). The current allocator explicitly does not
-consume that error (`:1037-1048`). The audit's extra rung measures interpolation
-error within the sampled set, not unsampled experts' exact quality. With a full
-census and probability one, sampling error is zero because every expert was
-measured; this gives no memory saving.
-
-A sampled run carries packed `tessera_campaign_measured_stack_sample` costs.
-It cannot substitute for this task's full per-unit measured candidate union or
-pass the joint intake merely by listing complete frame membership. Adopting an
-approximation would need explicit review of estimator/quality acceptance and
-materialization coverage. Nothing in this audit selects such a policy.
+The sampled estimate used a probe-weighted draw and Horvitz–Thompson weights.
+The standard error was approximate. The allocator did not use it.
+The audit measured interpolation error for sampled experts only.
+A full census has no sampling error and saves no memory.
+The sampled costs could not replace the required measurements for every unit.
 
 ## Provenance and limits
 
@@ -143,6 +98,6 @@ format menu, budget, production default or native qualification is changed.
 `pb-audit.json` records actual log hashes, source-bundle comparisons, terminal
 status and native CAS receipt/result verification. Both actions had no live
 processes in final telemetry. Full sanitized audits and the original inspection
-remain at `/mnt/shared/tessera-measurements/glm-canonical-census-20260908/full-stack-admission-inspection-01/`.
+remain at `glm-canonical-census-20260908/full-stack-admission-inspection-01/`.
 No production code changed, so no new behavioral regression was needed; the
 helper ran through the real current planner and its compile check passed.

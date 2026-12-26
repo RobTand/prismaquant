@@ -157,7 +157,7 @@ class RoutedInputFixture:
     def replay(self, model, targets, tokens, max_rows, device, *, shared, profile,
                after_batch, resource_check):
         from prismaquant import routed_experts, production_weight_cache
-        from prismaquant.tessera_calibration_forward import capture_activation_statistics
+        from prismaquant.calibration_forward import capture_activation_statistics
         original_collector = production_weight_cache._PackedExpertActivationCollector
         installed = []
         next_batch = 0
@@ -207,7 +207,7 @@ def qualify_collector(model, members, tokens, max_rows, device, *, profile,
                       actual_forward, out, check_guard, mark, max_fixture_bytes):
     """Capture once; interleave legacy/shared/shared/legacy in one admitted action."""
     import json
-    from prismaquant.tessera_calibration_forward import capture_activation_statistics
+    from prismaquant.calibration_forward import capture_activation_statistics
 
     targets = [member.qname for member in members]
     fixture = RoutedInputFixture(members, max_batches=len(tokens), max_bytes=max_fixture_bytes,

@@ -11,7 +11,7 @@ from prismaquant import full_engine_resource_report as consumer
 from prismaquant.measured_runtime_prices import RuntimePriceError
 
 
-FIXTURES = Path(__file__).parent / "fixtures/tessera_full_engine_tp2"
+FIXTURES = Path(__file__).parent / "fixtures/full_engine_tp2"
 _report_bytes = cache(Path.read_bytes)
 
 
@@ -32,7 +32,7 @@ def test_real_producer_v3_is_readable_but_does_not_certify_placement(tmp_path, r
     parsed = consumer.read_full_engine_resource_report(reference, root=tmp_path)
     assert parsed == document
     verdict = consumer.consume_full_engine_resource_report(reference, root=tmp_path)
-    assert verdict.schema == "tessera.full_engine_resource_report.v3"
+    assert verdict.schema == "pqx.full_engine_resource_report.v3"
     assert verdict.recomputed_placement_obligation_bytes is None
     assert verdict.refusals
     assert any("fixture provenance" in message for message in verdict.refusals)
@@ -72,7 +72,7 @@ def test_v3_malformed_identity_or_placement_claim_refuses(tmp_path, mutation):
     document = report()
     roster = document["observations"]["rank_world"]
     if mutation == "schema":
-        document["schema"] = "tessera.full_engine_resource_report.v999"
+        document["schema"] = "pqx.full_engine_resource_report.v999"
     elif mutation == "topology":
         document["execution"]["topology"] = "tp1"
     elif mutation == "world":
@@ -175,7 +175,7 @@ def whole_peak_observations(begin=5, end=11):
                                       "reason": None, "scope": "synthetic step"}
     observations["step_intervals"] = [{"step_id": "step", "begin_index": begin, "end_index": end}]
     observations["owner_views"] = {
-        "schema": "tessera.full_engine_ownership_observation.v1",
+        "schema": "pqx.full_engine_ownership_observation.v1",
         "views": {"views": [{"allocation_id": row["allocation_id"], "class": "fixed"}
                             for row in observations["torch_allocations"]]},
     }

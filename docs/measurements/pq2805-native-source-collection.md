@@ -42,8 +42,8 @@ had no lazy-only lines. Its 104 eager-only lines were:
 | File | Eager-only lines |
 | --- | ---: |
 | `prismaquant/__init__.py` | 1 |
-| `prismaquant/tessera_calibration_forward.py` | 14 |
-| `prismaquant/tessera_campaign_selection.py` | 11 |
+| `prismaquant/calibration_forward.py` | 14 |
+| `prismaquant/calibration_census.py` | 11 |
 | `tests/legacy_capture_fixtures.py` | 5 |
 | `tests/native_source_contract_fixtures.py` | 2 (112 and 113) |
 | `tests/test_glm5_next_streamed_forward_parity.py` | 40 |

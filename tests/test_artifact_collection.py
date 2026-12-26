@@ -58,7 +58,7 @@ def _candidate(
         serialization_contract=_reference(serialization_label),
         runtime_contract=_reference("runtime"),
         required_probe_features=["act_sq_sum", "h_trace_raw"],
-        required_runtime_features=["gridbook.cb.fp4.product"],
+        required_runtime_features=["fixture.cb.fp4.product"],
         applicability={"roles": ["linear"]},
         shared_resources=[_reference(basis_label, size=64)],
     )

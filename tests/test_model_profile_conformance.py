@@ -103,19 +103,7 @@ SPEC_EXEMPT_BY_DESIGN = {"DefaultProfile"}
 # before the Python bodies may be deleted.
 NO_SPEC_XFAIL: set[str] = set()
 ROLE_COMPOSITE_FUSED_SOURCE_EXEMPT = {
-    # Intentional, lane-aware exception -- whose lane retired on 2026-09-02.
-    #
-    # The justification was: DeepSeek-V4's Gridbook consumer can construct a
-    # merged Linear as independent role decoders, so its producer spec must
-    # not globally force those roles to one format; a native
-    # compressed-tensors constraint belongs to that lane's exporter, not this
-    # architecture-wide accessor. The consumer that could do that went to
-    # archive/gridbook_lane_2026-09-02/ with the lane.
-    #
-    # The entry is KEPT, not discharged, because discharging it means deciding
-    # what DeepSeek-V4 should declare on the native lane -- a producer-behaviour
-    # change, not a removal. It is now an exemption with no live backing, and
-    # is recorded as such in docs/ARCHITECTURE.md debt D34.
+    # DeepSeek-V4 keeps its independent role formats until the native export policy changes.
     "DeepseekV4Profile",
 }
 
@@ -262,7 +250,7 @@ def test_profile_has_a_fused_sibling_source(profile):
     """De-vacuums check 3 for lanes requiring uniform fused siblings.
 
     The retained historical role-composite exemption is named below;
-    its Gridbook consumer is retired.
+    its codebook consumer is retired.
     """
     name = type(profile).__name__
     has_vllm_cls = profile.vllm_architecture_class() is not None
@@ -764,13 +752,15 @@ def test_serving_field_reader_scope_excludes_unrelated_consumers():
     assert "serving_profiles.py" in runtime_pkg_readers
     assert "validate_native_export.py" in runtime_pkg_readers
     assert "pact_campaign_plan.py" not in runtime_pkg_readers
+    assert "allocator_candidates.py" not in runtime_pkg_readers
 
     tp_readers = {
         p.name for p in _serving_field_reader_modules("TensorParallelSpec")
     }
     assert "serving_profile_data.py" in tp_readers
     assert "serving_profiles.py" in tp_readers
-    assert "pact_campaign_plan.py" in tp_readers
+    assert "allocator_candidates.py" in tp_readers
+    assert "pact_campaign_plan.py" not in tp_readers
 
 
 def test_serving_field_reader_catches_dynamic_parent_getattr(tmp_path, monkeypatch):
@@ -941,7 +931,7 @@ def test_mla_profile_scope(tmp_path, model_type, dense, depth):
     assert profile.is_pinned_name(f"model.layers.{dense}.mlp.gate.e_score_correction_bias")
     assert V._check_serving_profile(profile).ok
     with pytest.raises(SystemExit, match="not a declared lane"):
-        SPROF.require_lane_supported(profile, "tessera")
+        SPROF.require_lane_supported(profile, "pqx")
     with pytest.raises(ValueError, match="first_k_dense_replace"):
         _registry.profile_from_config(dict(config, first_k_dense_replace=0))
     with pytest.raises(ValueError, match="num_nextn_predict_layers"):

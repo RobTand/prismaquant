@@ -49,10 +49,10 @@ compiled both touched modules and the new regression file. Its CAS result is
 Every action ran CPU-only on dl380g10 at priority -10, one CPU, native
 threads one and preserved affinity. Test actions reserved 4 GiB; targeted
 checks were bounded to 180 seconds and file shards to 300 seconds. Compilation
-reserved 1 GiB and hard 60 seconds. The named current interpreter was
-`/home/rob/venvs/pq-pb95a59051-tessera-b40c93cb/bin/python`: Python 3.14.4,
+reserved 1 GiB and hard 60 seconds. The run used
+the Python environment with build pins `95a59051` and `b40c93cb`: Python 3.14.4,
 Torch 2.11.0+cpu, Transformers 5.16.1 and pytest 9.1.1. Published pin preflight
-verified PB `95a59051d48cda82eea7927f31870c6c862d7174` and Tessera
+verified PB `95a59051d48cda82eea7927f31870c6c862d7174` and producer
 `b40c93cb73745097e57a1ba4cf5b9eee166c759a`, including RECORD/import ownership.
 
 | Executable/contract input | SHA-256 |
@@ -67,7 +67,7 @@ The compile source bundle is
 snapshot `85987e99c5d24985b5a4ba5a2ca676673b6a3447` over the refactor.
 Independent bundle readback reproduced all four digests above. Reconciled
 populations, raw logs, JUnit and compiled files remain under
-`/mnt/shared/tessera-measurements/pq-serving-instrumentation-20261002/`,
+`pq-serving-instrumentation-20261002/`,
 with the fanout report `mtp-storage-regressions.json`.
 
 An initial read-only receipt query timed out on two rows; a bounded follow-up

@@ -257,7 +257,7 @@
     1086,
     1087
   ],
-  "interior_curve_sha256": "f89c51341460da0b0e8ab2a099eaa7be2ffc1cda3da3d57e7b7e48107b7a3160",
+  "interior_curve_sha256": "f147b38fc4ecb12359d92963cbac2edb7d1a8085df4f7a1c6b55497e3f9d4487",
   "interior_rates": [
     833,
     834,
@@ -565,11 +565,11 @@
       }
     }
   },
-  "protocol_sha256": "e6b2abbccf253439c03090d10e90a47e2c8722c104b71c1fbedde57c566ad8a6",
+  "protocol_sha256": "b1be0dc72c118ab4f11273e846dcc0695274ecbf4d6869b378b3de37d917d6db",
   "qualification": "research audit only; no broad qualification or time-savings claim",
   "research_only": true,
   "schema": "prismaquant.prospective_paired_family_transfer_audit.v1",
-  "seal_sha256": "4a44179d9ae4b794f0b0bed6e9fbb90238009853b09e2dd9953680adf76c71d6",
+  "seal_sha256": "fdfc09c52bce4afc7a0e5de23fd1e27d738f6b225d68e70393ae943eadb47bdc",
   "terminal": null,
   "unseen_only": true
 }

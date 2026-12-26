@@ -38,8 +38,8 @@ from prismaquant.routed_experts import profile_declared_packed_expert_projection
 
 import test_joint_cost_quantum_runtime as rt
 from handoff_emitter_stub import StubHandoffEmitter
-from test_joint_operator_windows import policy as operator_policy
-from test_streamed_cost_checkpoints import _FakeStreamingContext, _model_identity
+from joint_operator_windows_fixtures import policy as operator_policy
+from streamed_cost_checkpoints_fixtures import _FakeStreamingContext, _model_identity
 
 VOCAB, WIDTH, INTER, EXPERTS, TOP_K = 23, 16, 32, 4, 2
 N_PROBES = 3
@@ -1649,7 +1649,7 @@ def _bf16_expert_fixture():
     model = tsc._ExpertTinyLM(state).eval().to(DTYPE)
     for layer in model.model.layers:
         layer._fixture_requires_stream_residency = True
-    context = tsc._FakeStreamingContext(model)
+    context = _FakeStreamingContext(model)
     runner = StreamedCausalLM(context, DeepseekV4Profile())
     install = context.install
     context.install = (lambda layer, *, require_prefetched=False, prefetch_following=True:
@@ -2281,7 +2281,7 @@ def test_row_local_qdq_admission_admits_the_nvfp4_activation_paths(monkeypatch, 
     By default that is the dynamic per-16-group RTN screen; with
     ``PRISMAQUANT_NVFP4_ACT_EMULATE_SERVED_SCALES=1`` and a calibrated
     maximum it is the contract's static-scale oracle, the same
-    ``quantize_dequantize`` a Tessera ``measured_as_served`` row calls. Both
+    ``quantize_dequantize`` a ``measured_as_served`` row calls. Both
     are row-local on this device, so the admission passes them.
     """
     import prismaquant.format_registry as fr
@@ -2535,7 +2535,7 @@ def test_spill_geometry_counts_shared_expert_rows_once_per_window():
 
 
 def test_container_forwards_the_spill_through_an_identity_bind():
-    from tools.tessera_campaign_container import (
+    from prismaquant.pact_campaign_container import (
         STAGE_B_SPILL_ENV, stage_b_spill_environment)
 
     assert STAGE_B_SPILL_ENV == spill_mod.SPILL_ENV

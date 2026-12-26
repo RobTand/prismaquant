@@ -110,7 +110,7 @@ without extra privilege.
 
 Action `7e767098e6daff62481b6c33ed776b8b9754a69178e11a0eb4392fc36e8c9c7b`
 (`--tag wsl-gpu --demand gpu=1,mem_gb=6`, done, rc 0) ran exactly the flags
-`tools/tessera_campaign_container.py` emits for `gpu_runtime: "rocm-wsl"`
+`prismaquant/pact_campaign_container.py` emits for `gpu_runtime: "rocm-wsl"`
 against the pinned gfx1201 image
 (`prismaquant/vllm-rocm:0.30.0.dev0-rocm714-gfx1201`, image id `0461258dfe25`):
 

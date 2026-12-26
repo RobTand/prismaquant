@@ -108,7 +108,7 @@ three-allocation regression, not an environment failure.
 ## Attributable artifacts
 
 All evidence is retained under
-`/mnt/shared/tessera-measurements/first-model-20260907/qdq-residency/`.
+`first-model-20260907/qdq-residency/`.
 `frozen-source/source-manifest.json` binds exact per-action source snapshots,
 including unsuccessful harnesses; `run-02/` and `actual-replay-02/` contain
 receipts, before/after source functions, CPU/CUDA tables, Chrome traces,
@@ -129,7 +129,7 @@ python3 /mnt/shared/prismabuild-fleet/repo/tools/pbrun.py \
   --cwd CHECKOUT --gpu --measurement --cpus 4 \
   --demand mem_gb=12 --gpu-memory-gb 8 --timeout-s 1500 -- \
   bash experiments/qdq_constant_residency_run.sh --output NEW_OUTPUT \
-  --source-receipt /mnt/shared/tessera-measurements/first-model-20260907/qdq-residency/source-capture-01/receipt.json \
+  --source-receipt first-model-20260907/qdq-residency/source-capture-01/receipt.json \
   --source-sha256 bf5337381562e2b4ae1fbdb672e85f198679e2848487b291590d7810990872d3
 ```
 

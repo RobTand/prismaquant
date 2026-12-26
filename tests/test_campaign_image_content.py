@@ -10,7 +10,7 @@ import pytest
 
 from container_inspection_fixture import inspection
 from prismaquant import container_runtime_identity as identity
-from tools import tessera_campaign_container as runner
+from prismaquant import pact_campaign_container as runner
 
 
 def test_content_identity_survives_backend_ids_and_local_tags():
@@ -98,7 +98,7 @@ def actual_derivative_build():
             / "glm-derivative-contract-20260908/image-build-result.json")
     raw = path.read_bytes()
     assert hashlib.sha256(raw).hexdigest() == (
-        "e8426d3554180219a0fff421149118a9e0a17ef7a2091c5a03e21834dd1744c5")
+        "b445882231f16a7773bc9041216dcaa2c1bbffcd92fa8f107b4f2dee50e6923a")
     return json.loads(raw)
 
 

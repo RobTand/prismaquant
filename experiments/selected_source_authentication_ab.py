@@ -32,12 +32,12 @@ ENVIRONMENT = dict(OMP_NUM_THREADS='1', MKL_NUM_THREADS='1', OPENBLAS_NUM_THREAD
 SOURCE_FILES = ('experiments/selected_source_authentication_ab.py',
     'experiments/selected_source_authentication_ab_plan.py',
     'experiments/glm_native_wire_screen_evidence.py',
-    'experiments/workspace_netdata.py', 'prismaquant/tessera_calibration_cache.py',
+    'experiments/workspace_netdata.py', 'prismaquant/calibration_capture_cache.py',
     'prismaquant/cost_streaming.py', 'prismaquant/layer_streaming.py',
-    'prismaquant/streaming_model.py', 'prismaquant/tessera_campaign.py',
-    'prismaquant/tessera_expert_projection.py', 'prismaquant/memory_management.py',
+    'prismaquant/streaming_model.py', 'prismaquant/calibration_capture.py',
+    'prismaquant/expert_projection.py', 'prismaquant/memory_management.py',
     'prismaquant/calibration_data.py', 'prismaquant/production_weight_cache.py',
-    "tools/tessera_campaign_container.py", "prismaquant/container_runtime_identity.py")
+    "prismaquant/pact_campaign_container.py", "prismaquant/container_runtime_identity.py")
 
 
 def write_json(path, value):
@@ -97,7 +97,7 @@ def preflight(plan, *, repository):
             or resources['selected_shapes'] != {n:census['unit_shapes'][n] for n in inputs['selected_units']}):
         raise ValueError('frozen selected source scope differs')
     import torch
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
     from prismaquant.calibration_data import load_calibration_input
     if torch.cuda.is_initialized():
         raise RuntimeError('complete capture preflight must precede CUDA initialization')
@@ -199,7 +199,7 @@ class SourceEvents:
         from contextlib import ExitStack
         import safetensors
         from prismaquant import mapped_weights
-        from prismaquant import tessera_calibration_cache as cc, layer_streaming as ls, streaming_model as sm
+        from prismaquant import calibration_capture_cache as cc, layer_streaming as ls, streaming_model as sm
         original = cc.sha256
         # One cProfile can be enabled per process at a time (sys.monitoring),
         # and capture identity hashes files together on the IO engine since
@@ -284,7 +284,7 @@ def prepare_arm(arm, *, inputs, census, capture_binding, capture, resources,
                 output, check, phase, build, profile, device):
     """Inject only the model constructor in CPU fixtures; actual owners stay live."""
     import torch
-    from prismaquant import tessera_calibration_cache as cc, tessera_campaign as tc
+    from prismaquant import calibration_capture_cache as cc, expert_projection
     owner = runner = None
     weights = None
     runner_ref = None
@@ -328,7 +328,7 @@ def prepare_arm(arm, *, inputs, census, capture_binding, capture, resources,
             torch.cuda.empty_cache()
         if runner_ref is not None and runner_ref() is not None:
             raise RuntimeError('source runner retained after teardown')
-        report['projection'] = phase('projection', lambda: tc._checked_projected_units(
+        report['projection'] = phase('projection', lambda: expert_projection.checked_projected_units(
             census['expert_projection']['stacks'], weights=weights, model_path=inputs['model'],
             source=census['expert_projection']['producer']['source'], measured=set(weights),
             resource_check=check,release_source_pages=True,source_authentication=owner))

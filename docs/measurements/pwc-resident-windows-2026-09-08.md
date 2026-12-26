@@ -94,7 +94,7 @@ The final test command, following `pbrun.py --tag x86 --cpus 4 --demand mem_gb=6
 ```
 
 Complete commands, raw logs, the read-only audit script and `pb-audit.json` are
-under `/mnt/shared/tessera-measurements/glm-canonical-census-20260908/pwc-resident-windows-01/`.
+under `glm-canonical-census-20260908/pwc-resident-windows-01/`.
 The audit checked all five terminal exit statuses and scope cleanup, four
 canonical CAS receipt hashes and their actual payload hashes, and all source
 snapshot bundle hashes. The final test and compilation source trees match the

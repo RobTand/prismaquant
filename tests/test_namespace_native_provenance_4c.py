@@ -1,17 +1,17 @@
-"""Namespace v2 binds native profile/runtime provenance and refuses the retired PB commit."""
+"""Namespace v1 binds native profile/runtime provenance and refuses the retired PB commit."""
 import json
 
 import pytest
 
 from container_admission import ADMISSION, with_admission
 from tools.pq_profile_artifact import canonical_json_sha256
-from tools import tessera_campaign_container as adapter
-from tools import tessera_campaign_namespace as namespace
+from prismaquant import pact_campaign_container as adapter
+from tools import pact_campaign_namespace as namespace
 
 
 @pytest.fixture
 def provenance():
-    return {"tessera_commit": "c" * 40, "native_profile": dict(ADMISSION["profile"]),
+    return {"runtime_commit": "c" * 40, "native_profile": dict(ADMISSION["profile"]),
             "native_runtime_sha256": "f" * 64, "container_content_sha256": "e" * 64}
 
 
@@ -20,17 +20,16 @@ def prepare(tmp_path_factory):
     base = tmp_path_factory.mktemp("namespace")
     mount = {"source": str(base), "target": str(base), "readonly": False}
     env = {"TMPDIR": "/old/tmp", "HF_HOME": "/old/hf", "PYTHONPATH": "/workspace"}
-    spec = {"container": {"image": "sha256:" + "f" * 64, "content_sha256": "e" * 64,
+    spec = {"pact_stage": "stage1", "container": {"image": "sha256:" + "f" * 64, "content_sha256": "e" * 64,
                           "mounts": [mount]}, "env": env}
-    row = {"argv": ["python3", "-m", "tools.tessera_campaign_container", "--spec", json.dumps(spec),
-                    "--", "python", "-m", "prismaquant.tessera_campaign", "--out", "/old/cost.pkl",
-                    "--cache-dir", "/old/cache", "--checkpoint", "/old/cost.anchors.json",
-                    "--model", "/readonly/model", "--units", "/readonly/selection.json"],
+    row = {"argv": ["python3", "-m", "prismaquant.pact_campaign_container", "--spec", json.dumps(spec),
+                    "--", "python3", "-m", "prismaquant.pact_campaign", "stage1",
+                    "/readonly/spec.json", "/old/output"],
            "env": env, "cwd": "/reviewed/checkout", "data_manifest": "/readonly/readset.json",
            "demand": {"cpu": 2, "mem_gb": 8, "gpu": 1}}
     key = canonical_json_sha256(row, where="fixture request")
     evidence = {"path": "/readonly/reconciliation.json", "sha256": "1" * 64}
-    reconciliation = {"schema": "prismaquant.tessera_namespace_reconciliation.v1",
+    reconciliation = {"schema": "prismaquant.pact_namespace_reconciliation.v1",
                       "requests_sha256": canonical_json_sha256([row], where="fixture roster"),
                       "evidence": evidence, "status": {key: "unfinished"}}
     inputs = json.dumps(dict(requests=[row], selected=[key], reconciliation=reconciliation,
@@ -44,11 +43,12 @@ def prepare(tmp_path_factory):
     return bind
 
 
-def test_the_schema_is_v2_and_the_provenance_keys_are_exact(prepare, provenance):
-    assert namespace.SCHEMA == "prismaquant.tessera_campaign_namespace.v2"
+def test_the_schema_is_v1_and_the_provenance_keys_are_exact(prepare, provenance):
+    assert namespace.SCHEMA == "prismaquant.pact_campaign_namespace.v1"
     row = prepare(provenance)[0]
+    assert row["argv"][2] == "tools.pact_campaign_container"
     binding = namespace.validate_namespace_request(row)
-    assert set(binding["provenance"]) == {"tessera_commit", "container_content_sha256",
+    assert set(binding["provenance"]) == {"runtime_commit", "container_content_sha256",
                                          "native_profile", "native_runtime_sha256"}
     assert set(binding["provenance"]["native_profile"]) == {"profile", "config_sha256", "r_sha256"}
 
@@ -72,10 +72,10 @@ def test_malformed_provenance_is_refused(prepare, provenance, scope, removed, re
         prepare(provenance)
 
 
-def test_a_v1_binding_is_refused(prepare, provenance):
+def test_an_unknown_binding_is_refused(prepare, provenance):
     row = prepare(provenance)[0]
     spec = json.loads(row["argv"][4])
-    spec["namespace_binding"]["schema"] = "prismaquant.tessera_campaign_namespace.v1"
+    spec["namespace_binding"]["schema"] = "prismaquant.pact_campaign_namespace.v2"
     row["argv"][4] = json.dumps(spec)
     with pytest.raises(RuntimeError, match="namespace binding is missing or malformed"):
         namespace.validate_namespace_request(row)

@@ -42,7 +42,7 @@ def _case(tmp_path, monkeypatch, *, missing=(), extra_config=None, evaluation=Fa
     paths = [prepared, calibration, root / 'config.json', root / 'model.safetensors.index.json']
     independent_draw = None
     if evaluation:
-        from test_tessera_joint_eval_panel import _fresh_draw
+        from joint_eval_panel_fixtures import _fresh_draw
         _, encoding = load_calibration_input(calibration,
             expected_sha256=hashlib.sha256(calibration.read_bytes()).hexdigest(),
             n_samples=5, seqlen=4)
@@ -83,7 +83,7 @@ def _case(tmp_path, monkeypatch, *, missing=(), extra_config=None, evaluation=Fa
     plan = {'model': str(root), 'calibration_input': draw,
             'execution': {'n_calib_samples': 5, 'calib_seqlen': 4}}
     if independent_draw is not None:
-        from test_tessera_joint_eval_panel import _plan_config
+        from joint_eval_panel_fixtures import _plan_config
         plan['execution'].update(_plan_config(tmp_path, encoding)['execution'])
         plan['execution'].update(n_calib_samples=5, calib_seqlen=4)
         plan['joint_eval_draw'] = independent_draw
@@ -91,7 +91,7 @@ def _case(tmp_path, monkeypatch, *, missing=(), extra_config=None, evaluation=Fa
         plan['execution'].update(n_probes=1, seed_base=17000, probe_microbatch=1)
     # Plan admission has independent tests; here the real CLI receives these
     # already-admitted startup values and reads the actual staged inputs.
-    monkeypatch.setattr('prismaquant.tessera_joint_aura.load_joint_anchor_plan',
+    monkeypatch.setattr('prismaquant.joint_stage_b_head.read_joint_stage_plan',
                         lambda *_args, **_kwargs: plan)
     output = tmp_path / 'must-not-create-capture'
     args = ['--plan', str(tmp_path / 'plan.json'), '--plan-sha256', '1' * 64,

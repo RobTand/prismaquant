@@ -12,11 +12,11 @@ from experiments.glm_layer_workspace import failed_collector_row_counts
 from prismaquant.cost_streaming import build_streamed_causal_lm
 from prismaquant.model_profiles.glm5_next import Glm5NextProfile
 from prismaquant.routed_experts import profile_declared_packed_expert_projections
-from prismaquant.tessera_calibration_forward import capture_activation_statistics
+from prismaquant.calibration_forward import capture_activation_statistics
 from test_glm_campaign_streaming import (  # noqa: F401
     _torch_only_causal_conv1d, glm_checkpoint,
 )
-from test_tessera_campaign_packed import _RoutedModel, _routed_tokens, EXPERT_PREFIX
+from calibration_capture_fixtures import _RoutedModel, _routed_tokens, EXPERT_PREFIX
 
 
 def test_current_packed_storage_dies_before_cpu_return_and_next_stays_resident(
@@ -174,7 +174,7 @@ def test_callback_failure_releases_cuda_cache_without_resource_callback(monkeypa
 ])
 def test_exact_group_progress_survives_guard_refusal(stop_at, groups_completed, qnames_completed):
     from experiments.glm_layer_workspace import record_materialization_checkpoint
-    from test_tessera_campaign_packed import _RoutedModel, _routed_tokens, EXPERT_PREFIX
+    from calibration_capture_fixtures import _RoutedModel, _routed_tokens, EXPERT_PREFIX
     result = {}
 
     def check(label):
@@ -198,7 +198,7 @@ def test_exact_group_progress_survives_guard_refusal(stop_at, groups_completed, 
 
 def test_complete_group_counts_describe_independent_outputs():
     from experiments.glm_layer_workspace import record_materialization_checkpoint
-    from test_tessera_campaign_packed import _RoutedModel, _routed_tokens
+    from calibration_capture_fixtures import _RoutedModel, _routed_tokens
     result = {}
     values = capture_activation_statistics(_RoutedModel(), packed_targets(), _routed_tokens(), 3, 'cpu',
         want_hessian=True, shared_packed_inputs=True,

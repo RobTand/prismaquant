@@ -19,7 +19,7 @@ paths refuse. No tensor regeneration, serialization, synthetic payload or
 replacement checkpoint is allowed.
 
 The genuine source is the boundary-040 checkpoint under
-`/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/ws-sa-997-a4/run/layer-quanta/adjoint/`.
+`glm-campaign-takeover-20260913/ws-sa-997-a4/run/layer-quanta/adjoint/`.
 Its `checkpoint.json` is 2,384,916 bytes, SHA-256
 `a0b60cd5cbb18c4d7600e6868479942e7bc0e55f1c7ca7abe3ecbc52abdc0c3e`.
 Selected BF16 cotangents have shape `[1,512,4,4096]` and original session
@@ -113,7 +113,7 @@ files only validate the lifecycle and cannot qualify PB #905's I/O gate.
 Current control validation: 21 collected, 21 ran, 21 passed, no skips, through
 PB actions `8ceebc5ffe59e8c5eec49896aba2e9f0233e3221b2ef08c48126d663e03aeb6e`
 and `fb555bcc07f6b0893af930b83647894e280ef1f64f581d198a2f5ea6de4594dc`
-on DL380, Python3.14.4/Torch2.11.0+cpu, reviewed PB/Tessera installs verified
+on DL380, Python3.14.4/Torch2.11.0+cpu, reviewed PB and producer installs verified
 by `pbtest`. No throughput improvement, KL/bpp, serving, GPU or default
 qualification is claimed.
 

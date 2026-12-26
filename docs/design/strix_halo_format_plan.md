@@ -2,7 +2,7 @@
 
 > **CANCELED / historical plan.** Access to the sole gfx1151 machine was lost
 > on 2026-07-31. No Strix runtime support is being built or shipped, and the
-> unqualified Gridbook HIP prototype was removed. The measurements below are
+> unqualified HIP prototype was removed. The measurements below are
 > retained as a dated research record, not an active plan or support promise.
 
 **Original status: plan, proposed 2026-07-30; canceled 2026-07-31.** Implements nothing. Every hardware claim
@@ -100,7 +100,7 @@ LUT-materialisation path differs, and retrofitting is worse than choosing now.
 **An int8-grid CB is DO-NOT-BUILD.** Measured on the GB10: int8 38.7 TOP/s vs
 fp8 48.0 TFLOP/s — int8 is *slower* than fp8 on Blackwell, so an int8-grid
 artifact would regress the primary platform to help the secondary one. Same
-argument as MXFP6-CB (`mxfp6_cb_feasibility.md`): in a codebook the grid is a
+argument as MXFP6-CB: in a codebook the grid is a
 kernel-side decode target, not a storage dial, so a platform-specific grid is
 never the right lever — a platform-specific *kernel* is.
 

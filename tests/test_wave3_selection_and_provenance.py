@@ -17,7 +17,6 @@ from pathlib import Path
 
 import pytest
 
-from frontier_receipt_fixtures import fixture_kl_receipt
 
 from prismaquant import select_validated_frontier as svf
 from prismaquant.footprint import assignment_serialization_sha256
@@ -157,11 +156,6 @@ def test_every_cost_producer_stamps_cost_mode(module):
 
 def test_pipeline_passes_cost_mode_to_every_producer():
     script = (ROOT / "prismaquant" / "run-pipeline.sh").read_text()
-    # Was >= 5 until 2026-09-02: one of the call sites was inside the
-    # `EXPORT_CONTAINER=nvfp4_cb` arm and went with the Gridbook lane
-    # (archive/gridbook_lane_2026-09-02/). The property -- every producer the
-    # shell invokes is handed the cost mode -- is unchanged; only the number of
-    # producers is smaller.
     assert script.count('--cost-mode "$COST_MODE"') >= 4
     assert "cost_table_reusable" in script
     # reuse of the ALLOCATOR cost table is conditional on the stamp
@@ -246,6 +240,30 @@ def test_export_prefers_env_then_the_layer_config_stamp():
     assert env_at < stamp_at, "the env override must win over the stamp"
 
 
+def fixture_kl_receipt(receipt):
+    from pathlib import Path
+    from prismaquant.digests import DIRECT_UTF8_STRICT
+    from prismaquant.layer_config import RESOLVED_ASSIGNMENT_SCHEMA
+
+    digest = DIRECT_UTF8_STRICT.sha256
+    checkpoint = dict(schema="prismaquant.source_checkpoint.identity.v1", metadata=[],
+                      shards=[dict(name="model.safetensors", size=32, sha256="b" * 64)])
+    inputs = dict(kl_scope="last_token", draw_digest="a" * 32, cache_sha256="c" * 64, render_files=[],
+                  source_binding=dict(schema="prismaquant.source_model_binding.v1",
+                                      checkpoint=dict(checkpoint, content_sha256=digest(checkpoint)),
+                                      effective_dtype="torch.bfloat16"))
+    rows = []
+    for raw in receipt["results"]:
+        row = dict(raw, kl_scope="last_token")
+        rows.append(row)
+        source = json.loads(Path(row["path"]).read_text())
+        resolved = dict(source, schema=RESOLVED_ASSIGNMENT_SCHEMA, assignment=source["assignment"],
+                        assignment_sha256=row["assignment_sha256"])
+        payload = dict(resolved, measurement_inputs=inputs)
+        row.update(resolved_assignment_payload=payload, resolved_assignment_payload_sha256=digest(payload))
+    return dict(receipt, calibration=dict(kl_scope="last_token", calib_hash="a" * 32), results=rows)
+
+
 def test_frontier_selection_carries_the_stamp_forward(tmp_path):
     rows = _rows(tmp_path, [("selected", 4.5, 0.04, 18.0)])
     validation = tmp_path / "validation.json"
@@ -285,10 +303,6 @@ def test_export_prefetch_require_is_wired_on_the_native_lane():
     "incremental_probe",
     "incremental_measure_quant_cost",
     "aura_cost",
-    # `export_nvfp4_cb` and `export_nvfp4_cb_streaming` left this list on
-    # 2026-09-02 with the Gridbook lane (archive/gridbook_lane_2026-09-02/).
-    # They were two of the entry points the ladder invoked directly, which is
-    # precisely why they were pinned here; both modules are gone.
     "export_gguf",
     # the pre-existing callers, pinned so a refactor cannot drop them
     "build_production_cache",

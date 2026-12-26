@@ -9,7 +9,6 @@ import math
 
 import pytest
 
-from frontier_receipt_fixtures import fixture_kl_receipt, payload_sha256 as _canonical_payload_sha256
 
 from prismaquant.footprint import assignment_serialization_sha256
 from prismaquant.layer_config import BODY_ASSIGNMENT_BPP_SCOPE as BODY_BPP, RESOLVED_ASSIGNMENT_SCHEMA
@@ -790,7 +789,7 @@ def measured_head_row(tmp_path):
              "by_unit": {}, "tp_degree": 2}
     resolved = {
         "schema": "prismaquant.validated_resolved_assignment.v1", "source_path": str(source),
-        "assignment": assignment, "export_container": "tessera", "tessera_serving_scope": scope,
+        "assignment": assignment, "export_container": "pqx", "serving_scope": scope,
         "assignment_sha256": assignment_serialization_sha256(assignment),
         "quantizable_population": {"body": {"params": 256}, "head": {"params": 256, "mode": "selectable"},
                                    "selectable": {"params": 512}},
@@ -803,17 +802,17 @@ def measured_head_row(tmp_path):
 
 @pytest.mark.parametrize("conflict", [None, "tp", "top_tp", "reserved_tp", "container"])
 def test_selector_publishes_hash_bound_serving_scope(tmp_path, measured_head_row, conflict):
-    row = measured_head_row | {"export_container": "compressed-tensors", "tessera_serving_scope": {}}
+    row = measured_head_row | {"export_container": "compressed-tensors", "serving_scope": {}}
     selected = row["resolved_assignment_payload"]
-    scope = selected["tessera_serving_scope"]
+    scope = selected["serving_scope"]
     recipe, assignment, summary = (tmp_path / f"{name}.json" for name in ("recipe", "assignment", "summary"))
     validation = tmp_path / "validation.json"
     validation.write_text(json.dumps(fixture_kl_receipt({"results": [row]})))
     args = _selector_args(validation, recipe, assignment, summary)
     if conflict:
         destination = selected["assignment"] | {"__prismaquant__": {
-            "tessera_serving_scope": scope | {"tp_degree": 1} if conflict == "tp" else scope,
-            "export_container": "compressed-tensors" if conflict == "container" else "tessera",
+            "serving_scope": scope | {"tp_degree": 1} if conflict == "tp" else scope,
+            "export_container": "compressed-tensors" if conflict == "container" else "pqx",
         }}
         if conflict == "top_tp":
             destination["tp_degree"] = 1
@@ -828,13 +827,13 @@ def test_selector_publishes_hash_bound_serving_scope(tmp_path, measured_head_row
     else:
         assert main(args) == 0
         meta = json.loads(recipe.read_text())["__prismaquant__"]
-        assert meta["export_container"] == "tessera"
-        assert meta["tessera_serving_scope"] == scope
+        assert meta["export_container"] == "pqx"
+        assert meta["serving_scope"] == scope
         assert meta["selected_achieved_bits"] == 10.0
         assert meta["selected_achieved_bits_scope"] == "body_assignment_tensor_payload"
         published = json.loads(assignment.read_text())
-        assert published["export_container"] == "tessera"
-        assert published["tessera_serving_scope"] == scope
+        assert published["export_container"] == "pqx"
+        assert published["serving_scope"] == scope
 
 
 @pytest.mark.parametrize("params", [None, 384])
@@ -894,7 +893,7 @@ def test_body_scope_cannot_claim_the_head_inclusive_count(measured_head_row, fie
 @pytest.mark.parametrize("location", ["row", "source", "degree"])
 def test_unbound_legacy_tp_cannot_set_the_kl_baseline(tmp_path, measured_head_row, location):
     body = {"old": "BF16"}
-    scope = measured_head_row["resolved_assignment_payload"]["tessera_serving_scope"]
+    scope = measured_head_row["resolved_assignment_payload"]["serving_scope"]
     source = tmp_path / "legacy.json"
     metrics = dict(bpp_scope=BODY_BPP, bpp_quantizable_params=256, decode_workload="B1")
     legacy = dict(path=str(source), label="unsigned-tp2", assignment_sha256=assignment_serialization_sha256(body),
@@ -905,9 +904,9 @@ def test_unbound_legacy_tp_cannot_set_the_kl_baseline(tmp_path, measured_head_ro
     with pytest.raises(ValueError, match="authenticate.*remeasure"):
         select_frontier_point([legacy, valid], mode="best-kl")
     if location == "row":
-        legacy["tessera_serving_scope"] = scope
+        legacy["serving_scope"] = scope
     else:
-        metadata = {"tessera_serving_scope": scope} if location == "source" else {"tp_degree": 2}
+        metadata = {"serving_scope": scope} if location == "source" else {"tp_degree": 2}
         source.write_text(json.dumps(body | {"__prismaquant__": metadata}))
     for rank in (measured_rows, measured_frontier, select_frontier_point):
         with pytest.raises(ValueError, match="authenticate.*remeasure"):
@@ -925,12 +924,12 @@ def test_unbound_legacy_tp_cannot_set_the_kl_baseline(tmp_path, measured_head_ro
 def test_resolved_source_tp_must_be_bound_before_kl_baseline(tmp_path, measured_head_row, binding):
     source = tmp_path / "historic-layer-config.json"
     assignment = {"old": "BF16"}
-    scope = measured_head_row["resolved_assignment_payload"]["tessera_serving_scope"]
+    scope = measured_head_row["resolved_assignment_payload"]["serving_scope"]
     population = {"body": {"params": 256}, "head": {"mode": "fixed"}}
     digest = assignment_serialization_sha256(assignment)
     scoped_recipe = assignment | {"__prismaquant__": {
         "quantizable_population": population, "assignment_sha256": digest,
-        "tessera_serving_scope": scope, "export_container": "tessera",
+        "serving_scope": scope, "export_container": "pqx",
     }}
     source.write_text(json.dumps(scoped_recipe))
     # The main validator signed this payload without the source scope or bpp scope.
@@ -940,7 +939,7 @@ def test_resolved_source_tp_must_be_bound_before_kl_baseline(tmp_path, measured_
         bound_scope = {k: v for k, v in scope.items() if k != "tp_degree"}
         if binding != "no-tp":
             bound_scope["tp_degree"] = 2 if binding == "tp2" else 1
-        resolved.update(tessera_serving_scope=bound_scope, export_container="tessera")
+        resolved.update(serving_scope=bound_scope, export_container="pqx")
     historic = dict(label="main-writer-unbound-tp2", path=str(source), assignment_sha256=digest,
                     resolved_assignment_payload=resolved,
                     resolved_assignment_payload_sha256=_canonical_payload_sha256(resolved),
@@ -993,10 +992,10 @@ def test_frontier_refuses_unbound_serving_metadata_before_any_write(tmp_path, me
         row = {k: v for k, v in row.items() if not k.startswith("resolved_assignment")}
         row["bpp_scope"] = BODY_BPP
         Path(row["path"]).write_text(json.dumps(resolved["assignment"] | {"__prismaquant__": {
-            "tessera_serving_scope": resolved["tessera_serving_scope"], "export_container": "tessera"}}))
+            "serving_scope": resolved["serving_scope"], "export_container": "pqx"}}))
     else:
         resolved["schema"] = RESOLVED_ASSIGNMENT_SCHEMA
-        resolved.pop("tessera_serving_scope")
+        resolved.pop("serving_scope")
         resolved["export_container"] = "compressed-tensors"
         row["resolved_assignment_payload_sha256"] = _canonical_payload_sha256(resolved)
         recipe.write_text(json.dumps(resolved["assignment"] | {"__prismaquant__": {"tp_degree": 4}}))
@@ -1116,7 +1115,7 @@ def test_selector_refuses_a_retired_codebook_rung(tmp_path):
         tmp_path / "selected_assignment.json", tmp_path / "selection.json"))
     assert result.returncode != 0
     assert "RetiredFormatError" in result.stderr
-    assert "gridbook_lane_2026-09-02" in result.stderr
+    assert "retired_codebook_lane_2026-09-02" in result.stderr
     assert not (tmp_path / "layer_config.json").exists()
 
 
@@ -1475,6 +1474,38 @@ def test_load_assignment_unwraps_assignment_key(tmp_path):
     assert _load_assignment(path) == {"model.layers.0.mlp.up_proj": "NVFP4"}
 
 
+from prismaquant.digests import DIRECT_UTF8_STRICT
+
+_canonical_payload_sha256 = DIRECT_UTF8_STRICT.sha256
+
+
+def fixture_kl_receipt(receipt):
+    digest = DIRECT_UTF8_STRICT.sha256
+    checkpoint = dict(schema="prismaquant.source_checkpoint.identity.v1", metadata=[],
+                      shards=[dict(name="model.safetensors", size=32, sha256="b" * 64)])
+    inputs = dict(kl_scope="last_token", draw_digest="a" * 32, cache_sha256="c" * 64, render_files=[],
+                  source_binding=dict(schema="prismaquant.source_model_binding.v1",
+                                      checkpoint=dict(checkpoint, content_sha256=digest(checkpoint)),
+                                      effective_dtype="torch.bfloat16"))
+    rows = []
+    for raw in receipt["results"]:
+        row = dict(raw, kl_scope="last_token")
+        rows.append(row)
+        resolved = row.get("resolved_assignment_payload")
+        if resolved is None and row.get("assignment_sha256"):
+            source = json.loads(Path(row["path"]).read_text())
+            if any(key in owner for owner in (row, source, source.get("__prismaquant__", {}))
+                   for key in ("serving_scope", "tp_degree")):
+                continue
+            resolved = dict(source, schema=RESOLVED_ASSIGNMENT_SCHEMA, assignment=source.get("assignment", source),
+                            assignment_sha256=row["assignment_sha256"])
+        elif not isinstance(resolved, dict) or row.get("resolved_assignment_payload_sha256") != digest(resolved):
+            continue
+        payload = dict(resolved, measurement_inputs=inputs)
+        row.update(resolved_assignment_payload=payload, resolved_assignment_payload_sha256=digest(payload))
+    return dict(receipt, calibration=dict(kl_scope="last_token", calib_hash="a" * 32), results=rows)
+
+
 # --------------------------------------------------------------------------
 # R9 / D1 tail veto
 # --------------------------------------------------------------------------
@@ -1727,12 +1758,12 @@ def test_tail_veto_inert_reason_only_fires_when_no_row_carries_the_column():
 
 
 # ---------------------------------------------------------------------------
-# Rate-axis gate (#117): a Tessera pick is a candidate until a byte-matched
+# Rate-axis gate (#117): a rate selection is a candidate until a byte-matched
 # uniform arm corroborates it
 # ---------------------------------------------------------------------------
 
 #: A real attested rung, so the fixture allocates over the axis, not a mock.
-_TESSERA_RUNG = "TESSERA_E2M1_K2_R896"
+_PQX_RUNG = "EXL3_K3P5"
 #: The 2026-09-02 receipt's own candidate bytes (1761722368 bits), so the
 #: refusal names a measurement rather than an invented number.
 _RECEIPT_CANDIDATE_BYTES = 1761722368 // 8
@@ -1792,10 +1823,10 @@ def _run_selector(*args):
     )
 
 
-def test_a_tessera_pick_refuses_without_a_byte_matched_uniform_arm(tmp_path):
+def test_a_pqx_pick_refuses_without_a_byte_matched_uniform_arm(tmp_path):
     """The shipping point must not certify what it cannot corroborate.
 
-    Measured 2026-09-02: a Tessera allocation served 2.00x worse KL than a
+    Measured 2026-09-02: a rate allocation served 2.00x worse KL than a
     byte-matched uniform arm while every check this stage owns passed, and an
     oracle over the same menu reaches only 0.941x of uniform -- so no ranking
     this stage can do closes the gap. The validated frontier re-ranks the
@@ -1809,7 +1840,7 @@ def test_a_tessera_pick_refuses_without_a_byte_matched_uniform_arm(tmp_path):
 
     validation_path, layer_config, assignment_out, summary = (
         _rate_axis_cli_fixture(
-            tmp_path, formats=(_TESSERA_RUNG, "NVFP4"))
+            tmp_path, formats=(_PQX_RUNG, "NVFP4"))
     )
     proc = _run_selector(*_selector_args(validation_path, layer_config, assignment_out, summary))
     assert proc.returncode == RATE_AXIS_UNCERTIFIED_EXIT, proc.stdout + proc.stderr
@@ -1826,7 +1857,7 @@ def test_a_tessera_pick_refuses_without_a_byte_matched_uniform_arm(tmp_path):
     assert stamped["status"] == "outstanding"
     assert stamped["selected_label"] == "alloc_5.0"
     assert stamped["selected_artifact_bytes"] == _RECEIPT_CANDIDATE_BYTES
-    assert stamped["rate_axis_formats"] == [_TESSERA_RUNG]
+    assert stamped["rate_axis_formats"] == [_PQX_RUNG]
     meta = json.loads(layer_config.read_text())["__prismaquant__"]
     assert meta["uniform_control"]["status"] == "outstanding"
     # bpp provenance is factual and stays: this IS the validated-frontier
@@ -1849,7 +1880,7 @@ def test_an_acknowledged_rate_axis_pick_builds_the_candidate(tmp_path, capsys):
     to export while stamping the control outstanding -- acknowledged, never
     served -- in both output files. The wall sits at publication (#121)."""
     validation_path, layer_config, assignment_out, summary = (
-        _rate_axis_cli_fixture(tmp_path, formats=(_TESSERA_RUNG, "NVFP4"))
+        _rate_axis_cli_fixture(tmp_path, formats=(_PQX_RUNG, "NVFP4"))
     )
     assert main(_selector_args(
         validation_path, layer_config, assignment_out, summary,
@@ -1874,7 +1905,7 @@ def test_the_env_spelling_acknowledges_and_the_flag_wins(tmp_path, monkeypatch):
     monkeypatch.setenv(
         "PRISMAQUANT_ACKNOWLEDGE_OUTSTANDING_UNIFORM_CONTROL", "run-env-1")
     validation_path, layer_config, assignment_out, summary = (
-        _rate_axis_cli_fixture(tmp_path, formats=(_TESSERA_RUNG, "NVFP4"))
+        _rate_axis_cli_fixture(tmp_path, formats=(_PQX_RUNG, "NVFP4"))
     )
     both = _run_selector(*_selector_args(
         validation_path, layer_config, assignment_out, summary,
@@ -1898,20 +1929,19 @@ def test_a_uniform_rate_axis_plan_is_its_own_control(tmp_path):
     nothing to corroborate."""
     validation_path, layer_config, assignment_out, summary = (
         _rate_axis_cli_fixture(
-            tmp_path, formats=(_TESSERA_RUNG, _TESSERA_RUNG))
+            tmp_path, formats=(_PQX_RUNG, _PQX_RUNG))
     )
     assert main(_selector_args(validation_path, layer_config, assignment_out, summary)) == 0
     stamped = json.loads(summary.read_text())["uniform_control"]
     assert stamped["status"] == "not_applicable"
     assert stamped["reason"] == "uniform_assignment"
-    assert stamped["rate_axis_formats"] == [_TESSERA_RUNG]
+    assert stamped["rate_axis_formats"] == [_PQX_RUNG]
     meta = json.loads(layer_config.read_text())["__prismaquant__"]
     assert meta["uniform_control"]["status"] == "not_applicable"
 
 
 @pytest.mark.parametrize("metadata_key", [
-    "tessera_expert_wires", "tessera_activation_static_scales",
-    "tessera_serving_scope", "serve_constraints",
+    "serve_constraints",
     "measured_runtime_search", "population",
 ])
 def test_selector_refuses_destination_claims_for_changed_assignment(tmp_path, metadata_key):

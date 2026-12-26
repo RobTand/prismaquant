@@ -2,8 +2,8 @@
   "schema": "prismaquant.boundary_validation/1",
   "image": "eugr/spark-vllm@sha256:0afec8d4f79f44685a1ddf758659d33aef3b0f3ec9068e5a7cd1108d30e5581c",
   "models": {
-    "control": "/mnt/shared/tessera-runs/ts113-fresh-sparklina-aa6-r1/inputs/bf16",
-    "candidate": "/mnt/shared/tessera-runs/bf16/refs/qwen3-0.6b-nvfp4"
+    "control": "ts113-fresh-sparklina-aa6-r1/inputs/bf16",
+    "candidate": "bf16/refs/qwen3-0.6b-nvfp4"
   },
   "contracts": {
     "screen": {
@@ -81,5 +81,6 @@
   "netdata_urls": [
     "http://sparky:19999",
     "http://sparklina:19999"
-  ]
+  ],
+  "extract": {"source_commit": "71aa1559124fafe11ba94c6034b97f45341c0f44", "source_sha256": "8098f282d1fb7d790636c2710064c043e4e89b258a786075d1ecf4e35f9d4ef6", "scope": "Historical extract. Execution identities and verdicts refer to the original evidence only."}
 }

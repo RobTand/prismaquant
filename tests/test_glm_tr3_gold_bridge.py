@@ -345,11 +345,18 @@ def test_actual_scorer_path_emits_a_record_only_after_its_owned_fences(monkeypat
 
 
 def test_unchanged_tr3_gold_records_flow_through_fill_control_and_verify(tmp_path, monkeypatch):
-    monkeypatch.setattr(shipcard_slots, "_check_uniform_control_dominance", lambda *a, **k: (None, None))
+    from dataclasses import replace
+    from prismaquant import lane_declarations as lanes
+
+    profile = replace(lanes.load_lane_spec("pqx"), wired_architectures=frozenset({"qwen3"}))
+    monkeypatch.setattr(lanes, "declared_lane_specs", lambda: (profile,))
     cand, ctrl = _artifact(tmp_path, name="tr3-cand", weight_bytes=b"cand-weights"), _artifact(tmp_path, name="tr3-ctrl", weight_bytes=b"ctrl-weights")
-    base_role = {"tensor": "l0.w.weight", "rows": 64, "cols": 64, "grid": "E4M3", "q256": 1024, "wire_bytes": 2048}
-    (cand / "tessera_serving_manifest.json").write_text(json.dumps({"modules": {"l0": {"roles": [dict(base_role, q256=1023)]}}, "totals": {"quantized_params": 4096}}))
-    (ctrl / "tessera_serving_manifest.json").write_text(json.dumps({"modules": {"l0": {"roles": [base_role]}}, "totals": {"quantized_params": 4096}}))
+    # Two 64 x 64 leaves. Each has 256 scale bytes and a four-byte marker.
+    for root, prices in ((cand, [(896, 2052), (1152, 2564)]), (ctrl, [(1024, 2308)] * 2)):
+        roles = [dict(tensor=f"l{i}.w.weight", rows=64, cols=64, grid="urtq1_cubic", q256=q, wire_bytes=size)
+                 for i, (q, size) in enumerate(prices)]
+        (root / "serving_manifest.json").write_text(json.dumps({
+            "modules": {"pair": {"roles": roles}}, "totals": {"quantized_params": 8192, "wire_bytes": 4616}}))
     card = _open_card(cand)
     cand_rec = served._tr3_gold_record(_completed_result(), model_sha=shipcard.compute_model_sha(cand), model=cand, spec_decode_detected=False)
     ctrl_res = _completed_result(); ctrl_res["summary"]["mean"] = 0.25
@@ -359,8 +366,9 @@ def test_unchanged_tr3_gold_records_flow_through_fill_control_and_verify(tmp_pat
     ctrl.rename(ctrl_moved)  # registered producer survives rename via full digests!
     block = tmp_path / "block.json"
     block.write_text(json.dumps({
-        "schema": "tessera.uniform_control.v1", "candidate_checkpoint": str(cand), "control_checkpoint": str(ctrl_moved),
-        "match": {"candidate_bits": 16384, "control_bits": 16384, "varying_params": 4096, "candidate_bpp": 4.0, "control_bpp": 4.0,
+        "schema": "pqx.uniform_control.v1", "candidate_checkpoint": str(cand), "control_checkpoint": str(ctrl_moved),
+        "match": {"candidate_bits": 36928, "control_bits": 36928, "varying_params": 8192,
+                  "candidate_bpp": 4.5078125, "control_bpp": 4.5078125,
                   "slack_bits": 0, "relative_slack_ppm": 0.0, "fatter_arm": "neither", "control_is_no_larger": True,
                   "max_relative_slack": [0, 1], "byte_matched": True},
         "verdict": {"metric": "kl_vs_bf16", "measured": True, "candidate": 0.125, "control": 0.25, "candidate_over_control": 0.5,

@@ -3,7 +3,7 @@
   "status": "complete",
   "source": "a833c18db12c734bf981c4d16880f449669879d4",
   "result": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-statistics-scale-01/native-01/result.json",
+    "path": "glm-canonical-census-20260908/joint-statistics-scale-01/native-01/result.json",
     "sha256": "58e237a0d2df0864981fa94efbb8050a755bdbd0a9f18f49a51af2344a59f389",
     "bytes": 12622055
   },
@@ -78,7 +78,7 @@
       },
       "profile": {
         "bytes": 126350409,
-        "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-statistics-scale-01/native-01/window_0.trace.json",
+        "path": "glm-canonical-census-20260908/joint-statistics-scale-01/native-01/window_0.trace.json",
         "profile_memory": false,
         "record_shapes": false,
         "sha256": "5f19ca006c9221e389274981bb9dc8005ccf6f813822ec3e0a925eac1b11b3cc"
@@ -173,7 +173,7 @@
       },
       "profile": {
         "bytes": 124669841,
-        "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-statistics-scale-01/native-01/window_1.trace.json",
+        "path": "glm-canonical-census-20260908/joint-statistics-scale-01/native-01/window_1.trace.json",
         "profile_memory": false,
         "record_shapes": false,
         "sha256": "b5ac02f8211f9728e39e2f56e7c251703660ce0916cc60b974109371da829220"
@@ -343,7 +343,7 @@
     }
   },
   "netdata": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-statistics-scale-01/native-01/netdata.jsonl",
+    "path": "glm-canonical-census-20260908/joint-statistics-scale-01/native-01/netdata.jsonl",
     "sha256": "f59c9134d64ebc26eb8ced6225b63304b3206acebf02ae7bf38a1e495f95a77d",
     "bytes": 299108
   }

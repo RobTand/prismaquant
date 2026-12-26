@@ -3,12 +3,17 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import partial
+from functools import partial, wraps
+from pathlib import Path
 import os
 
 import torch
 
 from . import io_engine
+from .cost_stage_checkpoint import atomic_write_bytes
+from .digests import file_sha256hex
+from .io_spans import read_proc_io
+from .stage_inputs import bound, require
 from .memory_management import release_streamed_anchor_allocator_cache
 from .joint_aura import JointOperatorStatisticsLease, statistics_arithmetic_identity  # noqa: F401 -- callers read it here
 from .joint_retained_window_plan import (
@@ -833,3 +838,146 @@ def observe_and_project_retained_windows(
         for probe_index in range(n_probes):
             backward(probe_index=probe_index, final=True, lease=None)
     return {'plan': plan_receipt, 'candidate_windows': candidate_receipts}
+
+
+def operator_window_policy(config):
+    policy = normalize_operator_windows(config['execution'].get('operator_windows'))
+    if policy is not None:
+        # The body replays Stage A's exact boundaries. The MTP scope has no
+        # chain: its inputs are M1's final-hidden entries (PQ #1353).
+        require(config['execution'].get('boundary_storage') is not None
+                 or config.get('source_scope') == 'mtp',
+                 'operator-window campaign requires explicit exact boundary storage')
+        require(policy['max_render_resident_bytes'] <= config['max_render_bytes'],
+                 'operator-window PWC cap exceeds campaign render admission')
+    from .joint_retained_window_plan import normalize_retained_execution
+    normalize_retained_execution(config['execution'].get('retained_operator_windows'),
+        operator_windows=policy, boundary_storage=config['execution'].get('boundary_storage'))
+    return policy
+
+
+def admit_candidate_phase(command, config, data, layer_bytes):
+    """Keep legacy whole-layer admission; explicit windows admit each donor."""
+    from .production_weight_cache import render_read_bound
+
+    policy = operator_window_policy(config)
+    if command == 'run' and policy is not None:
+        render_read_bound(data, max_render_bytes=min(
+            policy['max_render_resident_bytes'], policy['max_load_buffer_bytes']))
+    elif command != 'prepare' or config.get('qualification_window') is None:
+        require(max(layer_bytes.values()) <= config['max_render_bytes'],
+                 'largest measured candidate layer exceeds explicit PWC budget')
+    return policy
+
+
+ACTIVATION_SCALE_ENV = "PRISMAQUANT_PROD_ACT_SCALES"
+
+
+IDENTITY_QUANTUM_REFUSAL = (
+    "A GPU pass requires a complete source digest cache for {model}. "
+    "Run build_source_digest_cache on a CPU and bind the proof as source_digest_cache.")
+
+
+def source_identity_proof_kwargs(model, digest_binding=None, *, digest_cache_path=None):
+    """The identity-proof arguments every GPU pass gives its identity build.
+
+    ``build_streamed_model_identity`` seeds shards its identity cache misses
+    from the bound digest proof and, with ``refuse_uncovered`` set, raises
+    before hashing a byte when a shard is still uncovered (PQ #1374). Stage
+    A, Stage B and the sample-parallel worker source cache all pass this one
+    result, so no GPU row carries its own copy of the refusal (PQ #1392).
+    ``digest_binding`` is the plan's ``{path, sha256}`` (digest-checked here);
+    a caller that already holds the verified proof as a file passes
+    ``digest_cache_path`` instead.
+    """
+    if digest_binding is not None:
+        digest_cache_path = bound(digest_binding, "source digest cache")
+    return {"digest_cache_path": digest_cache_path,
+            "refuse_uncovered": IDENTITY_QUANTUM_REFUSAL.format(model=model)}
+
+
+def build_source_digest_cache(model, out):
+    """The CPU-only identity quantum: hash every source shard into ``out``.
+
+    Writes :func:`cost_streaming.build_source_checkpoint_identity`'s digest
+    cache, which a GPU pass binds as ``source_digest_cache`` and seeds its
+    streamed identity from without reading a payload byte. An existing
+    ``out`` is read first, so a rerun hashes only shards whose stat
+    fingerprint changed. No runner, lease or device is touched.
+    """
+    from .streamed_model_identity import build_source_checkpoint_identity
+
+    before = read_proc_io()
+    identity = build_source_checkpoint_identity(model, digest_cache_path=out)
+    after = read_proc_io()
+    require(Path(out).is_file(), f"source digest cache was not written to {out}")
+    return {"out": str(out), "sha256": file_sha256hex(Path(out)),
+            "shards": len(identity["shards"]),
+            "source_bytes": sum(int(row["size"]) for row in identity["shards"]),
+            "read_bytes": int(after.get("read_bytes", 0)) - int(before.get("read_bytes", 0)),
+            "content_sha256": identity["content_sha256"]}
+
+
+def seed_source_identity_cache(config, root):
+    """Carry an explicitly bound old digest record into this pass's cache slot.
+
+    A new output root otherwise makes ``build_streamed_model_identity`` hash
+    the whole source again before it can compare the live model. This copies
+    only its existing identity JSON, never a weight or a render, and refuses
+    any pre-existing different local cache rather than mixing two proofs.
+
+    With nothing bound, a pass after the prepare starts from the proof the
+    prepare wrote in the same output root -- the capture owner already adopts
+    that file (``_prepare_source_owner``), and without this the run's streamed
+    identity build rehashed the whole source under its GPU reservation
+    (PQ #1374). The copy is a starting point, not an admission: every
+    digest in it is still reused only where the live stat fingerprint admits it.
+    """
+    destination = Path(root) / "source-identity.json"
+    binding = config.get("source_identity_cache")
+    if binding is None:
+        prepared = (None if config.get("output_root") is None else
+                    Path(config["output_root"]) / "prepare" / "source-identity.json")
+        if (prepared is not None and prepared.is_file() and not destination.exists()
+                and prepared.resolve() != destination.resolve()):
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_bytes(destination, prepared.read_bytes())
+            print(f"joint replay: seeded {destination} from the prepare's "
+                  f"identity proof {prepared}", flush=True)
+        return destination
+    source = bound(binding, "source identity cache")
+    if source.resolve() == destination.resolve():
+        return destination
+    if destination.exists():
+        require(file_sha256hex(destination) == binding["sha256"],
+                 "existing output source identity cache: artifact checksum changed")
+    else:
+        atomic_write_bytes(destination, source.read_bytes())
+        require(file_sha256hex(destination) == binding["sha256"],
+                 "seeded source identity cache: artifact checksum changed")
+    return destination
+
+
+
+def restores_activation_scale_env(function):
+    """Restore the caller's activation-scale environment on every exit.
+
+    Joint execution, adjoint capture and layer quantum entry points set the
+    admitted plan's policy for their own render workload. No caller needs that
+    policy after return. The shared finally preserves an unset key, an empty
+    value or any prior value, including when setup or the workload raises.
+    """
+    absent = object()
+
+    @wraps(function)
+    def wrapper(*args, **kwargs):
+        prior = os.environ.get(ACTIVATION_SCALE_ENV, absent)
+        try:
+            return function(*args, **kwargs)
+        finally:
+            if prior is absent:
+                os.environ.pop(ACTIVATION_SCALE_ENV, None)
+            else:
+                os.environ[ACTIVATION_SCALE_ENV] = prior
+
+    return wrapper

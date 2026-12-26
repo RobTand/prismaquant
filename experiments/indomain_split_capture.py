@@ -42,13 +42,16 @@ checkout, so PrismaBuild carries the complete runnable research source.
 """
 from __future__ import annotations
 
-from prismaquant import tessera_calibration_forward as calibration_forward
-from prismaquant import tessera_campaign_selection as campaign_selection
+from prismaquant import calibration_forward
+from prismaquant.calibration_census import (
+    CAPTURE_UNITS_SCHEMA, load_calibration_census, load_capture_selection,
+    require_capture_population, selected_capture_unit_names,
+)
+from prismaquant.expert_projection import checked_projected_units, project_capture_experts
 
 import argparse
 import hashlib
 import json
-import os
 import sys
 import tempfile
 from contextlib import ExitStack
@@ -63,9 +66,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from prismaquant import capture_layer_chain as chain  # noqa: E402
-from prismaquant import tessera_campaign as campaign  # noqa: E402
-from prismaquant import tessera_calibration_cache as store  # noqa: E402
-from prismaquant import tessera_hessian as th  # noqa: E402
+from prismaquant import calibration_capture as campaign  # noqa: E402
+from prismaquant import calibration_capture_cache as store  # noqa: E402
+from prismaquant import calibration_data as th  # noqa: E402
 from prismaquant.cost_streaming import build_streamed_causal_lm
 from prismaquant.streamed_boundary_artifacts import check_boundary_storage
 from prismaquant.routed_experts import (  # noqa: E402
@@ -198,7 +201,7 @@ def load_census(args, capture_root):
     """Load and draw-check the census through the existing loader."""
     path = effective_census_path(args, capture_root)
     namespace = campaign_args(args, json.loads(path.read_text()))
-    census = campaign.load_calibration_census(path, request=namespace)
+    census = load_calibration_census(path, request=namespace)
     return path, census, namespace
 
 
@@ -246,8 +249,8 @@ def load_draw(args, census):
 
 def selected_units(args, census, namespace) -> list:
     """The parent's selected capture targets, through the existing authority."""
-    selection = campaign_selection.load_unit_selection(args.units)
-    names = campaign.selected_capture_unit_names(
+    selection = load_capture_selection(args.units)
+    names = selected_capture_unit_names(
         selection, request=namespace, resolved=census["anchor_groups"])
     missing = sorted(set(names) - set(census["counts"]))
     if missing:
@@ -717,7 +720,7 @@ def _run_prepared_quantum(args, guard, *, recompute=False) -> dict:
             raise ResearchRefused(
                 f"the source has {runner.num_layers} layers; the census names {num_layers}")
         runner.context.begin_source_initialization_audit()
-        population = campaign._require_campaign_population(
+        population = require_capture_population(
             runner.model, profile, namespace.layer_stride)
         modules = dict(runner.model.named_modules())
         weights = {name: modules[name].weight for name in unit_names if name in modules}
@@ -732,9 +735,8 @@ def _run_prepared_quantum(args, guard, *, recompute=False) -> dict:
             # The census already asked the producer for exactly this scope;
             # binding it here is the check. Per-layer live views are re-checked
             # inside the visitor, exactly as the campaign's capture does.
-            carried, _units = campaign._project_expert_population(
-                population, weights=weights, menus={}, model_path=namespace.model,
-                cache_dir=cache_dir, measured=set(),
+            carried, _units = project_capture_experts(
+                population, weights=weights, model_path=namespace.model, measured=set(),
                 projection=census["expert_projection"], resource_check=guard,
                 source_authentication=source)
         del weights, modules
@@ -752,7 +754,7 @@ def _run_prepared_quantum(args, guard, *, recompute=False) -> dict:
             members = [member for member in population.members if member.qname in names]
             live = refresh_packed_expert_projections(members, profile)
             if live:
-                campaign._checked_projected_units(
+                checked_projected_units(
                     carried["stacks"], weights={m.qname: m.weight for m in live},
                     model_path=namespace.model, source=carried["producer"]["source"],
                     measured={m.qname for m in live}, resource_check=guard,
@@ -1005,9 +1007,9 @@ def _real_metadata_preflight(args, guard) -> dict:
     path = Path(args.calibration_census)
     census = json.loads(path.read_text())
     namespace = campaign_args(args, census)
-    checked = campaign.load_calibration_census(path, request=namespace)
-    selection = campaign_selection.load_unit_selection(args.units)
-    names = campaign.selected_capture_unit_names(
+    checked = load_calibration_census(path, request=namespace)
+    selection = load_capture_selection(args.units)
+    names = selected_capture_unit_names(
         selection, request=namespace, resolved=checked["anchor_groups"])
     missing = sorted(set(names) - set(checked["counts"]))
     if missing:
@@ -1084,7 +1086,7 @@ def _toy_control_preflight(directory: Path, guard, *, layers=1, quantum_layers=1
         _torch_only_causal_conv1d.__wrapped__(kernels)
         census_path = directory / "census.json"
         common = ["--model", str(source), "--out", str(directory / "unused.pkl"),
-                  "--menu-mode", "research", "--nsamples", "4", "--seqlen", "8",
+                  "--nsamples", "4", "--seqlen", "8",
                   "--max-act-rows", "7", "--attention-implementation", "eager",
                   "--streaming", "--streaming-cache-headroom-gb", "0"]
         if campaign.main([*common, "--cache-dir", str(directory / "census-cache"),
@@ -1109,7 +1111,7 @@ def _toy_control_preflight(directory: Path, guard, *, layers=1, quantum_layers=1
                 "dtype": str(ids.dtype), "shape": [int(v) for v in ids.shape],
                 "provenance": provenance}
             _write_atomic_json(census_path, census)
-        selection = {"schema": "prismaquant.tessera_campaign_units.v1",
+        selection = {"schema": CAPTURE_UNITS_SCHEMA,
                      "model": str(source), "layer_stride": 1,
                      "groups": [{"key": key, "members": members}
                                 for key, members in sorted(census["anchor_groups"].items())]}
@@ -1175,11 +1177,6 @@ def mode_preflight(args, guard) -> dict:
     """Real metadata reads with no GPU, then the tiny control on ``--device``."""
     guard("research preflight startup")
     result = {"metadata": None, "toy": None}
-    from prismaquant.tessera_expert_projection import PRODUCER_PYTHON_ENV, producer_plan_tool
-    if os.environ.get(PRODUCER_PYTHON_ENV):
-        tool = producer_plan_tool()
-        print(json.dumps({"research_producer_preflight": {
-            "python": os.environ[PRODUCER_PYTHON_ENV], "module": tool}}), flush=True)
     if all((args.calibration_census, args.units, args.calibration_tokens,
             args.corpus_text)):
         result["metadata"] = _real_metadata_preflight(args, guard)

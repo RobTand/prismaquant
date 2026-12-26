@@ -15,7 +15,7 @@ from prismaquant import pact_campaign_wire as wire, streaming_model
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from prismaquant.pact_campaign_io import INDEX, write
 from prismaquant.pact_campaign_probe import native_teacher, streamed_teacher
-from prismaquant.tessera_calibration_cache import CaptureSourceAuthentication
+from prismaquant.calibration_capture_cache import CaptureSourceAuthentication
 from tests.native_source_contract_fixtures import producer_cpu_guard, producer_source
 
 

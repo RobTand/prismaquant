@@ -11,7 +11,7 @@ from __future__ import annotations
 import pytest
 
 from prismaquant.joint_retained_window_plan import (
-    EXECUTION_SCHEMA, RetainedWindowBudget, planned_source_window_bytes)
+    EXECUTION_SCHEMA, RetainedWindowBudget, planned_source_window, planned_source_window_bytes)
 from prismaquant.streaming_model import _prefetch_widening_note
 
 GiB = 1024 ** 3
@@ -92,19 +92,15 @@ def test_refuses_a_malformed_plan_window(bad):
 
 
 def test_stage_b_builds_thread_the_plan_window_and_stage_a_plans_do_not():
-    from prismaquant.tessera_joint_aura import _planned_source_window
-
     stage_b = {"execution": {"retained_operator_windows": RETAINED}}
-    assert _planned_source_window(stage_b) == {
+    assert planned_source_window(stage_b) == {
         "planned_source_window_bytes": SOURCE_RESERVE}
-    assert _planned_source_window({"execution": {}}) == {}
+    assert planned_source_window({"execution": {}}) == {}
 
 
 def test_an_unreadable_plan_window_drops_the_bound_not_the_run(capsys):
     """The bound only shapes a log note: a plan window the note cannot read
     falls back to the measured budget instead of raising into the row."""
-    from prismaquant.tessera_joint_aura import _planned_source_window
-
     broken = {"execution": {"retained_operator_windows": {"budget": {}}}}
-    assert _planned_source_window(broken) == {}
+    assert planned_source_window(broken) == {}
     assert "source window is unreadable" in capsys.readouterr().out

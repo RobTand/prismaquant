@@ -1,4 +1,4 @@
-"""Five engine-reply readers parse strict JSON through ``contract_checks.strict_json_loads`` (PQ #3061).
+"""Three engine-reply readers parse strict JSON through ``contract_checks.strict_json_loads`` (PQ #3061).
 
 Each reader refused a repeated key and a NaN or Infinity literal with its own
 ``object_pairs_hook``. The cases pin the text each reader's refusal carries, so
@@ -17,15 +17,13 @@ import pytest
 
 from prismaquant import (
     contract_checks,
-    frontier_trace_rs,
     measured_prices_rs,
     resource_report_rs,
     staged_manifest,
-    tessera_allocator,
-    tessera_rate_surface,
+    rate_surface,
 )
 
-READERS = (frontier_trace_rs, measured_prices_rs, resource_report_rs, tessera_allocator, tessera_rate_surface)
+READERS = (measured_prices_rs, resource_report_rs, rate_surface)
 
 
 @pytest.mark.parametrize("module", READERS, ids=lambda m: m.__name__)
@@ -47,22 +45,6 @@ def test_the_staged_manifest_still_reads_a_nan_literal_as_a_float():
 
 
 @pytest.mark.parametrize(("raw", "message"), [
-    (b'{"a": 1, "a": 2}', "duplicate JSON key"),
-    (b'{"a": NaN}', "non-finite JSON constant NaN"),
-    (b'{"a": -Infinity}', "non-finite JSON constant -Infinity"),
-])
-def test_the_allocator_engine_reply_refusal_text_is_kept(raw, message):
-    with pytest.raises(ValueError, match=rf"\A{message}\Z"):
-        tessera_allocator._engine_json(raw)
-
-
-@pytest.mark.parametrize("raw", [b'"\\ud800"', b'{"a": "\xed\xa0\x80"}'])
-def test_the_allocator_engine_reply_still_refuses_a_surrogate(raw):
-    with pytest.raises(ValueError):
-        tessera_allocator._engine_json(raw)
-
-
-@pytest.mark.parametrize(("raw", "message"), [
     (b'{"a": 1, "a": 2}', "duplicate key"),
     (b'{"a": Infinity}', "Infinity"),
 ])
@@ -81,21 +63,7 @@ def test_the_measured_prices_reply_refusal_text_is_kept(raw, message):
         measured_prices_rs._reply(done)
 
 
-@pytest.mark.parametrize(("raw", "message"), [
-    (b'{"a": 1, "a": 2}', "duplicate key"),
-    (b'{"a": Infinity}', "non-finite constant Infinity"),
-])
-def test_the_frontier_trace_reply_refusal_text_is_kept(raw, message):
-    with pytest.raises(frontier_trace_rs.FrontierTraceRsError, match=rf"\Amalformed trace reply: {message}\Z"):
-        frontier_trace_rs._checked_trace(raw)
-
-
-@pytest.mark.parametrize("read", [
-    tessera_allocator._engine_json,
-    lambda raw: resource_report_rs._rr_reply("read", raw),
-    frontier_trace_rs._checked_trace,
-], ids=["allocator", "resource_report", "frontier_trace"])
-def test_a_reply_is_decoded_as_utf8_text_so_a_byte_order_mark_is_refused(read):
+def test_a_reply_is_decoded_as_utf8_text_so_a_byte_order_mark_is_refused():
     # json.loads on bytes would detect the BOM and decode it away.
     with pytest.raises((ValueError, RuntimeError)):
-        read(b'\xef\xbb\xbf{"a": 1}')
+        resource_report_rs._rr_reply("read", b'\xef\xbb\xbf{"a": 1}')

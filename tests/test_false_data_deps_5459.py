@@ -26,19 +26,30 @@ def data_labels(rule):
     return {label.removesuffix(".py") for label in rule.get("data", [])}
 
 
-@pytest.mark.parametrize("target", [
-    "test_campaign_acquisition_intake",
-    "test_campaign_acquisition_control_inputs",
-    "test_campaign_acquisition_d32",
+@pytest.mark.parametrize("target,owner,dependencies", [
+    (
+        "test_quality_prefill_acquisition",
+        "prismaquant/quality_prefill_population",
+        {":prismaquant/digests", ":prismaquant/cost_stage_checkpoint"},
+    ),
+    (
+        "test_pact_tier2",
+        "prismaquant/pact_frontier_acquisition",
+        {
+            ":prismaquant/activation_operators",
+            ":prismaquant/pact_campaign_io",
+            ":prismaquant/pact_campaign_roles",
+            ":prismaquant/pact_continuous_surface",
+        },
+    ),
 ])
-def test_acquisition_data(targets, target):
+def test_acquisition_data(targets, target, owner, dependencies):
     rule = targets[target]
     unrelated = {"//:prismaquant/allocator", "//:prismaquant/export_native_compressed",
                  "//:files/prismaquant/serving_profile_specs"}
     assert not data_labels(rule) & unrelated
-    assert "//:prismaquant/tessera_acquisition_inputs" in targets[rule["library"][1:]]["deps"]
-    owner = rules(ROOT / "BUILD.bazel")["prismaquant/tessera_acquisition_inputs"]
-    assert {":prismaquant/digests", ":prismaquant/file_identity", ":prismaquant/contract_checks"} <= set(owner["deps"])
+    assert f"//:{owner}" in targets[rule["library"][1:]]["deps"]
+    assert dependencies <= set(rules(ROOT / "BUILD.bazel")[owner]["deps"])
 
 
 def test_glm_data(targets):

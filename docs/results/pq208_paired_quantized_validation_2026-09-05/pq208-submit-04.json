@@ -9,7 +9,7 @@
     "python3",
     "/mnt/shared/prismabuild-fleet/repo/tools/pbrun.py",
     "--cwd",
-    "/home/rob/tessera-runs/measurement-208-183-2026-09-05/pq208",
+    "measurement-208-183-2026-09-05/pq208",
     "--transport",
     "pool",
     "--measurement",
@@ -41,7 +41,7 @@
     "--manifest",
     "experiments/pq87_validation_manifest.json",
     "--out",
-    "/home/rob/tessera-runs/measurement-208-183-2026-09-05/run208-03"
+    "measurement-208-183-2026-09-05/run208-03"
   ],
   "started": 1788658696.1686935,
   "returncode": 0,
@@ -53,5 +53,6 @@
     "calibration/xdom-gate-v1.jsonl": "/home/rob/dq-runs/calibration/xdom-gate-v1.jsonl",
     "calibration/xdom-fit-v1.jsonl": "/home/rob/dq-runs/calibration/xdom-fit-v1.jsonl"
   },
-  "git_status_after": ""
+  "git_status_after": "",
+  "extract": {"source_commit": "71aa1559124fafe11ba94c6034b97f45341c0f44", "source_sha256": "0d34c9c7c10eb019b4ff223d3dfcb3407c54780d4daee13e4206465191282e26", "scope": "Historical extract. Execution identities and verdicts refer to the original evidence only."}
 }

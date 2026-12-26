@@ -8,10 +8,6 @@ pins is the part of it that is easy to get subtly wrong:
 * prefill and decode never blend;
 * an assignment the table cannot price is INFEASIBLE, not "passed" — "we could
   not price it" is not "it met the SLO";
-* a rung whose fused mid-M lane the pinned Gridbook version does NOT
-  instantiate is priced with its FALLBACK route's row (the audit's "the
-  allocator should see that trade" point, which P5b's metadata makes
-  answerable); and
 * the verdict is deterministic and self-describing — which constraint binds,
   which assignments were rejected, and under which named assumptions.
 """
@@ -28,16 +24,10 @@ from prismaquant.serve_constraints import (
     WorkloadMix,
     evaluate_assignment,
     fastest_feasible_summary,
-    lane_key_for,
     rejection_record,
 )
 from prismaquant.serve_dispatch_table import parse_dispatch_table, SCHEMA
 from prismaquant.serve_dispatch_table import DispatchTableError
-from prismaquant.serving_profiles import (
-    serving_runtime_version,
-    load_serving_profile,
-    serving_lane_route,
-)
 from types import SimpleNamespace
 from prismaquant.serve_constraints import evaluate_measured_assignment
 from prismaquant.transient_charge_boundary import BOUNDARIES, BOUNDARY_V1
@@ -323,38 +313,6 @@ def test_device_budget_sums_resident_plus_kv_plus_scratch():
     assert bad.binding_constraint == "device_memory_bytes"
 
 
-# ---------------------------------------------------------------------------
-# 5. Backed vs fallback lane pricing — the audit's "see that trade" point
-# ---------------------------------------------------------------------------
-_LANE_TABLE = _table(
-    [_arena("prefill", "mid_m", "ttft_ms", 1000.0, m=64)],
-    [
-        _row("FP8_CB", "prefill", "mid_m", "fused_mid_m", 0.5),
-        _row("FP8_CB", "prefill", "mid_m", "fallback", 2.0),
-    ],
-)
-
-
-def _lane_ctx(**slo_kw):
-    return ServeConstraintContext(
-        table=_LANE_TABLE,
-        mix=WorkloadMix.parse("prefill:mid_m=1.0"),
-        slos=ServeSLOs(**slo_kw),
-    )
-
-
-# The fused mid-M backed set is attested PER GRIDBOOK RELEASE. Resolve these
-# rule-level tests against the current attested release; the separate
-# ``test_unattested_runtime_pin_backs_nothing`` covers the fail-closed side.
-_ATTESTED_RUNTIME = "0.8.4"
-
-
-def _profile_lane(_name, fmt):
-    return serving_lane_route(
-        "nvfp4_cb", fmt, runtime_version=_ATTESTED_RUNTIME)
-
-
-# ---------------------------------------------------------------------------
 # 6. Determinism and self-description
 # ---------------------------------------------------------------------------
 def test_binding_constraint_when_infeasible_is_the_first_in_canonical_order():

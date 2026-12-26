@@ -42,8 +42,9 @@ from prismaquant.allocator import (
     validate_final_serving_promotion_noop,
 )
 from prismaquant.model_profiles import DefaultProfile
-from prismaquant.tessera_formats import is_tessera_group_option
-from prismaquant.tessera_formats import format_promotion_class
+from tests.pact_shared_fixtures import FusedModuleLicence, synthetic_rate_lane
+
+pytestmark = pytest.mark.usefixtures("synthetic_rate_lane")
 
 
 # ---------------------------------------------------------------------------
@@ -869,37 +870,9 @@ def test_fused_group_hedge_is_identity_at_z_zero(monkeypatch):
 # ---------------------------------------------------------------------------
 
 @pytest.fixture
-def tessera_dev_pin(monkeypatch):
-    """Turn the Tessera development pin on for one test.
-
-    Never autouse: without it ``fused_module_licence()`` is ``None`` and the
-    group knapsack declines to enumerate a rate per member, which is
-    production and is what
-    ``test_the_fold_declines_when_no_runtime_contract_is_pinned`` asserts. A
-    leaked pin would silently invert that.
-    """
-    from prismaquant import tessera_runtime_contract as trc
-
-    monkeypatch.setenv(trc.TESSERA_DEV_PIN_ENV, trc.TESSERA_DEV_PIN_COMMIT)
-    return trc.TESSERA_DEV_PIN_COMMIT
-
-
-def _installed_fused_licence():
-    """The fused-module licence the INSTALLED Tessera actually publishes.
-
-    Parsed from the packaged ``runtime_contract.json``'s own bytes, through
-    the same reader ``load_tessera_contract`` calls, so these tests fold under
-    the table on this box rather than under a licence a test author typed. A
-    hand-written licence would let the fold's tests pass while the contract
-    said something else, which is the failure this whole change is about.
-    """
-    import hashlib
-
-    from prismaquant import tessera_runtime_contract as trc
-
-    path = trc.contract_path()
-    sha = hashlib.sha256(path.read_bytes()).hexdigest()
-    return trc.read_tessera_contract(str(path), sha, "installed").fused_module
+def licensed_fold(monkeypatch):
+    from prismaquant import allocator_solver
+    monkeypatch.setattr(allocator_solver, "lane_fused_module_licence", FusedModuleLicence)
 
 
 def _licence_with(**overrides):
@@ -911,7 +884,7 @@ def _licence_with(**overrides):
     """
     from dataclasses import replace
 
-    base = _installed_fused_licence()
+    base = FusedModuleLicence()
     fields = dict(base.fields)
     for name, licence in overrides.items():
         if licence is None:
@@ -921,7 +894,7 @@ def _licence_with(**overrides):
     return replace(base, fields=fields)
 
 
-def _tessera_member_candidates(rows, family="TESSERA_E4M3_K1"):
+def _rate_candidates(rows, family="PQ_FP8"):
     """``[(bytes, cost), ...]`` -> candidates on one family."""
     return [
         Candidate(fmt=f"{family}_R{100 + i}", bits_per_param=0.0,
@@ -939,7 +912,7 @@ def test_group_knapsack_equals_brute_force_including_a_nonconvex_pocket():
     below are built with such a pocket, and the fold is checked against brute
     force over every one of the 36 member combinations.
     """
-    from prismaquant.allocator_candidates import tessera_group_composites
+    from prismaquant.allocator_candidates import rate_group_composites
 
     # Member A carries a pocket: (30, 5.0) is inside the hull of (20, 9.0)
     # and (40, 2.0) but is not dominated by either.
@@ -947,12 +920,12 @@ def test_group_knapsack_equals_brute_force_including_a_nonconvex_pocket():
     b = [(10, 18.0), (20, 8.0), (30, 4.5), (40, 2.2), (50, 1.4), (60, 0.9)]
     members = ["m.q_proj", "m.k_proj"]
     candidates = {
-        members[0]: _tessera_member_candidates(a),
-        members[1]: _tessera_member_candidates(b),
+        members[0]: _rate_candidates(a),
+        members[1]: _rate_candidates(b),
     }
-    options = tessera_group_composites(
+    options = rate_group_composites(
         members, candidates, n_params=1000,
-        licence=_installed_fused_licence())
+        licence=FusedModuleLicence())
 
     brute: dict[int, float] = {}
     for ab, ac in a:
@@ -975,26 +948,26 @@ def test_group_knapsack_equals_brute_force_including_a_nonconvex_pocket():
     for option in options:
         assert set(option.member_formats) == set(members)
         assert {f.rsplit("_R", 1)[0] for f in option.member_formats.values()} \
-            == {"TESSERA_E4M3_K1"}
+            == {"PQ_FP8"}
 
 
 def test_the_group_knapsack_beats_one_shared_rung_where_it_should():
     """The whole point: members with different sensitivities want different
     rates. With A steep and B flat, the best equal-byte split is asymmetric,
     and the one-rung menu cannot express it."""
-    from prismaquant.allocator_candidates import tessera_group_composites
+    from prismaquant.allocator_candidates import rate_group_composites
 
     a = [(10, 100.0), (20, 40.0), (30, 10.0)]     # steep: bytes buy a lot
     b = [(10, 6.0), (20, 5.0), (30, 4.0)]         # flat: bytes buy little
     members = ["m.q_proj", "m.k_proj"]
     candidates = {
-        members[0]: _tessera_member_candidates(a),
-        members[1]: _tessera_member_candidates(b),
+        members[0]: _rate_candidates(a),
+        members[1]: _rate_candidates(b),
     }
     options = {int(o.memory_bytes): o
-               for o in tessera_group_composites(
+               for o in rate_group_composites(
                    members, candidates, n_params=1000,
-                   licence=_installed_fused_licence())}
+                   licence=FusedModuleLicence())}
     # At 40 bytes the uniform split (20, 20) costs 45.0; the group knapsack
     # spends them where they buy the most: (30, 10) costs 16.0.
     assert options[40].predicted_dloss == 16.0
@@ -1004,19 +977,19 @@ def test_the_group_knapsack_beats_one_shared_rung_where_it_should():
 
 def test_group_options_require_explicit_paired_baseline_for_ucb():
     """An enabled mixed-rate hedge may not guess its starting assignment."""
-    from prismaquant.allocator_candidates import tessera_group_composites
+    from prismaquant.allocator_candidates import rate_group_composites
 
     members = ["m.q_proj", "m.k_proj"]
     candidates = {
-        m: _tessera_member_candidates([(10, 2.0), (20, 1.0)]) for m in members
+        m: _rate_candidates([(10, 2.0), (20, 1.0)]) for m in members
     }
     with pytest.raises(ValueError, match="baseline_assignment"):
-        tessera_group_composites(
+        rate_group_composites(
             members, candidates, n_params=1000,
-            licence=_installed_fused_licence(), ucb_z=1.0)
+            licence=FusedModuleLicence(), ucb_z=1.0)
 
 
-def test_expansion_gives_each_member_its_own_rung(tessera_dev_pin):
+def test_expansion_gives_each_member_its_own_rung(licensed_fold):
     """A whole-group option is not a format name and must never be broadcast.
     Expansion reads the per-member map the aggregation wrote beside it."""
     stats = {
@@ -1030,8 +1003,8 @@ def test_expansion_gives_each_member_its_own_rung(tessera_dev_pin):
     members = sorted(stats)
     costs = {n: {} for n in stats}
     candidates = {
-        members[0]: _tessera_member_candidates([(10, 4.0), (20, 1.0)]),
-        members[1]: _tessera_member_candidates([(10, 3.0), (20, 2.0)]),
+        members[0]: _rate_candidates([(10, 4.0), (20, 1.0)]),
+        members[1]: _rate_candidates([(10, 3.0), (20, 2.0)]),
     }
     stats_ext, _costs_ext, cands_ext = aggregate_fused_siblings(
         stats, costs, [], candidates, _FakeProfile())
@@ -1052,11 +1025,11 @@ def test_a_group_option_without_a_member_map_is_refused():
     }
     with pytest.raises(AssertionError, match="per-member rung map"):
         expand_fused_sibling_assignment(
-            {f"m{_FUSED_SIBLING_MARKER}g": "TESSERA_E4M3_K1_G3"}, stats_ext)
+            {f"m{_FUSED_SIBLING_MARKER}g": "PQ_FP8_G3"}, stats_ext)
 
 
 def test_a_stock_menu_gains_no_group_options_at_all():
-    """A run with no Tessera rung on the menu must be byte-identical to one
+    """A run with no rate rung on the menu must be byte-identical to one
     built before the group knapsack existed."""
     names, stats, costs = _mk_stats_and_costs()
     specs = _format_specs()
@@ -1073,73 +1046,44 @@ def test_a_stock_menu_gains_no_group_options_at_all():
             # carry an answer -- least of all on an unpinned run, where the
             # answer would be "no contract is pinned" written onto every fused
             # group of every production run (#132).
-            assert "_tessera_group_menu" not in stats_ext[name], (
-                name, stats_ext[name].get("_tessera_group_menu"))
+            assert "_rate_group_menu" not in stats_ext[name], (
+                name, stats_ext[name].get("_rate_group_menu"))
 
 
 def test_promotion_leaves_a_mixed_rung_group_alone():
     """The serving constraint is the shared decoder, not the shared rate: an
     expanded mixed-rung group is already coherent and promotion must not
     'repair' it into one rung -- while the pinned contract licenses it."""
-    from prismaquant.tessera_runtime_contract import (
-        FUSED_MODULE_SCHEMA,
-        FusedModuleLicence,
-    )
-
     assignment = {
-        "model.layers.0.self_attn.q_proj": "TESSERA_E4M3_K1_R694",
-        "model.layers.0.self_attn.k_proj": "TESSERA_E4M3_K1_R920",
-        "model.layers.0.self_attn.v_proj": "TESSERA_E4M3_K1_R1372",
+        "model.layers.0.self_attn.q_proj": "PQ_FP8_R694",
+        "model.layers.0.self_attn.k_proj": "PQ_FP8_R920",
+        "model.layers.0.self_attn.v_proj": "PQ_FP8_R1372",
     }
     format_rank = {
-        "TESSERA_E4M3_K1_R694": 0,
-        "TESSERA_E4M3_K1_R920": 1,
-        "TESSERA_E4M3_K1_R1372": 2,
+        "PQ_FP8_R694": 0,
+        "PQ_FP8_R920": 1,
+        "PQ_FP8_R1372": 2,
     }
     legal = {name: set(format_rank) for name in assignment}
     out = promote_serving_units(
         dict(assignment), format_rank, profile=_FakeProfile(),
         legal_formats=legal,
-        fused_licence=FusedModuleLicence(
-            schema=FUSED_MODULE_SCHEMA,
-            fields={"q256": "per_member"},
-            sidecar_q256="int_or_per_role_list",
-            mixed_rung_receipt=False))
+        fused_licence=FusedModuleLicence())
     assert out == assignment
 
 
-# ---------------------------------------------------------------------------
-# The per-member rung licence is the CONTRACT's, not a docstring (pq #132)
-#
-# ``tessera_group_composites`` gives each member of a fused group its own rung.
-# That is a claim about what the serving runtime's loader accepts, and it used
-# to be carried in prose. Tessera's ``runtime_contract.json`` publishes it
-# machine-readably (``fused_module.fields``, checked on the Tessera side
-# against ``scheme.FUSED_MODULE_FIELDS``, the dict the loader itself gates on,
-# RobTand/tessera#37 at contract v6). These tests are what fails if the
-# allocator keeps enumerating per-member composites after the contract stops
-# licensing them -- in either direction, because the same read narrows the fold
-# as well as opening it.
-# ---------------------------------------------------------------------------
-
 def test_the_fold_declines_when_no_runtime_contract_is_pinned():
-    """No table, no licence -- and the absence of a statement is not a yes.
-
-    Without a requested development answer pin,
-    ``tessera_menu.fused_module_licence()`` is ``None``. The fold must then
-    offer nothing and say why, rather than fall back on the reading its own
-    docstring used to assert (RobTand/prismaquant#132).
-    """
+    """Without a licence the allocator can offer only uniform names."""
     from prismaquant.allocator_candidates import (
-        FUSED_LICENCE_UNPINNED, tessera_group_composites,
+        FUSED_LICENCE_UNPINNED, rate_group_composites,
     )
 
     members = ["m.q_proj", "m.k_proj"]
     candidates = {
-        m: _tessera_member_candidates([(10, 2.0), (20, 1.0)]) for m in members
+        m: _rate_candidates([(10, 2.0), (20, 1.0)]) for m in members
     }
     report: dict = {}
-    options = tessera_group_composites(
+    options = rate_group_composites(
         members, candidates, n_params=1000, licence=None, report=report)
     assert options == []
     stamp = report["__licence__"]
@@ -1147,7 +1091,7 @@ def test_the_fold_declines_when_no_runtime_contract_is_pinned():
     assert stamp["q256"] == FUSED_LICENCE_UNPINNED
     assert stamp["contract_shared_fields"] == []
     assert stamp["partitioned_on"] == []
-    assert "no Tessera runtime contract is pinned" in stamp["note"]
+    assert "no serving runtime contract is pinned" in stamp["note"]
 
 
 def test_withdrawing_the_per_member_rate_licence_stops_the_fold():
@@ -1155,29 +1099,29 @@ def test_withdrawing_the_per_member_rate_licence_stops_the_fold():
 
     The licence for a rate per member is
     ``fused_module.fields.q256 == "per_member"``, published by the runtime
-    that loads the module (Tessera contract v6, RobTand/tessera#37). If a
+    that loads the module. If a
     later contract re-tightens it to ``shared``, an allocator that kept
     enumerating per-member composites would allocate rungs the exporter
     refuses, and nothing would raise until export. So: same members, same
     menus, one field moved in the licence, and the mixed-rung options must be
     gone.
     """
-    from prismaquant.allocator_candidates import tessera_group_composites
+    from prismaquant.allocator_candidates import rate_group_composites
 
     members = ["m.q_proj", "m.k_proj"]
     candidates = {
-        members[0]: _tessera_member_candidates([(10, 9.0), (20, 1.0)]),
-        members[1]: _tessera_member_candidates([(10, 5.0), (20, 4.5)]),
+        members[0]: _rate_candidates([(10, 9.0), (20, 1.0)]),
+        members[1]: _rate_candidates([(10, 5.0), (20, 4.5)]),
     }
-    licensed = tessera_group_composites(
+    licensed = rate_group_composites(
         members, candidates, n_params=1000,
-        licence=_installed_fused_licence())
+        licence=FusedModuleLicence())
     assert [o for o in licensed if len(set(o.member_formats.values())) > 1], (
         "the control arm must actually contain a mixed-rung option, or the "
         "withdrawal below proves nothing")
 
     report: dict = {}
-    withdrawn = tessera_group_composites(
+    withdrawn = rate_group_composites(
         members, candidates, n_params=1000,
         licence=_licence_with(q256="shared"), report=report)
     assert withdrawn == [], (
@@ -1190,67 +1134,15 @@ def test_withdrawing_the_per_member_rate_licence_stops_the_fold():
     assert "q256" in stamp["partitioned_on"]
 
 
-def test_one_family_is_not_one_decoder_so_two_bodies_never_share_a_module():
-    """``body`` is ``shared`` and the family does not fix it.
-
-    ``tessera.export.wire_recipe`` is a function of ``(grid, q256)``:
-    ``E2M1x2`` writes a WINDOW body at every rung below the coset cap and TCQ
-    at 896. So "one family per group" -- the constraint the fold's docstring
-    used to assert -- is strictly weaker than the contract's ``shared`` set,
-    and a family-only fold offers the DP a module with two bodies in it. The
-    numbers below are chosen so that the illegal pair sits ON the Pareto
-    frontier if the fold partitions by family alone; before this change it did,
-    at 30 bytes.
-    """
-    from prismaquant.allocator_candidates import tessera_group_composites
-    from prismaquant.tessera_formats import tessera_wire_recipe
-    from tessera.manifest import BodyKind
-
-    fam = "TESSERA_E2M1_K2"
-    assert BodyKind(tessera_wire_recipe(fam, 800).body) is BodyKind.WINDOW
-    assert BodyKind(tessera_wire_recipe(fam, 896).body) is BodyKind.TCQ
+def test_a_shared_body_partitions_the_rungs_even_within_one_family():
+    from prismaquant.allocator_candidates import rate_group_composites
 
     members = ["m.q_proj", "m.k_proj"]
-    candidates = {
-        members[0]: [
-            Candidate(fmt=f"{fam}_R800", bits_per_param=0.0,
-                      memory_bytes=10, predicted_dloss=9.0),
-            Candidate(fmt=f"{fam}_R896", bits_per_param=0.0,
-                      memory_bytes=20, predicted_dloss=1.0),
-        ],
-        members[1]: [
-            Candidate(fmt=f"{fam}_R850", bits_per_param=0.0,
-                      memory_bytes=10, predicted_dloss=8.0),
-            Candidate(fmt=f"{fam}_R896", bits_per_param=0.0,
-                      memory_bytes=25, predicted_dloss=7.0),
-        ],
-    }
-    report: dict = {}
-    options = tessera_group_composites(
-        members, candidates, n_params=1000,
-        licence=_installed_fused_licence(), report=report)
-
-    def bodies(option):
-        return {
-            BodyKind(tessera_wire_recipe(
-                fmt.rsplit("_R", 1)[0], int(fmt.rsplit("_R", 1)[1])).body).name
-            for fmt in option.member_formats.values()
-        }
-
-    assert options, "the two legal cells must each yield an option"
-    for option in options:
-        assert len(bodies(option)) == 1, (
-            f"{option.fmt} puts {sorted(bodies(option))} in one fused "
-            "module, and the contract marks fused_module.body shared")
-    # The specific pair a family-only fold offered: k at the TCQ cap (25
-    # bytes) is dominated, but q at the cap (20 bytes) with k on the WINDOW
-    # body (10) totals 30 at cost 9.0 and dominates nothing legal, so it
-    # survived pruning and reached the DP.
-    assert 30 not in {int(o.memory_bytes) for o in options}
-    # Two cells, reported separately, so provenance shows the partition.
-    cells = [k for k in report if not k.startswith("__")]
-    assert len(cells) == 2, cells
-    assert all("body=" in k for k in cells), cells
+    menus = {m: [Candidate(f"PQ_FP4_R{q}", 0., size, loss)
+                 for q, size, loss in [(850, 10, 8.), (896, 20, 1.)]] for m in members}
+    options = rate_group_composites(members, menus, n_params=1000, licence=FusedModuleLicence())
+    assert {tuple(o.member_formats.values()) for o in options} == {
+        ("PQ_FP4_R850", "PQ_FP4_R850"), ("PQ_FP4_R896", "PQ_FP4_R896")}
 
 
 def test_a_contract_that_freed_the_body_would_widen_the_same_fold():
@@ -1262,9 +1154,9 @@ def test_a_contract_that_freed_the_body_would_widen_the_same_fold():
     constraint really is coming from the table and not from a local rule with a
     contract-shaped comment on it.
     """
-    from prismaquant.allocator_candidates import tessera_group_composites
+    from prismaquant.allocator_candidates import rate_group_composites
 
-    fam = "TESSERA_E2M1_K2"
+    fam = "PQ_FP4"
     members = ["m.q_proj", "m.k_proj"]
     candidates = {
         m: [
@@ -1277,7 +1169,7 @@ def test_a_contract_that_freed_the_body_would_widen_the_same_fold():
     }
     freed = _licence_with(body="per_member", plane="per_member",
                           grid="per_member")
-    options = tessera_group_composites(
+    options = rate_group_composites(
         members, candidates, n_params=1000, licence=freed)
     mixed = [o for o in options
              if len({f.rsplit("_R", 1)[1]
@@ -1286,37 +1178,29 @@ def test_a_contract_that_freed_the_body_would_widen_the_same_fold():
 
 
 def test_an_unevaluable_shared_field_refuses_rather_than_ignoring_it():
-    """A ``shared`` field this allocator cannot compute is a refusal.
-
-    The fold holds every shared field fixed across a group. If a later
-    contract marks something shared that nothing here can evaluate, folding as
-    though the field were absent is precisely the silent assertion reading the
-    table exists to prevent -- and it is the reason the two field tuples in
-    ``tessera_formats`` are a closed vocabulary rather than a filter.
-    """
-    from prismaquant.allocator_candidates import tessera_group_composites
+    """Refuse a shared field if the allocator cannot compare it across group members."""
+    from prismaquant.allocator_candidates import rate_group_composites
 
     members = ["m.q_proj", "m.k_proj"]
     candidates = {
-        m: _tessera_member_candidates([(10, 2.0), (20, 1.0)]) for m in members
+        m: _rate_candidates([(10, 2.0), (20, 1.0)]) for m in members
     }
     with pytest.raises(NotImplementedError, match="cannot evaluate"):
-        tessera_group_composites(
+        rate_group_composites(
             members, candidates, n_params=1000,
             licence=_licence_with(interleave="shared"))
 
 
 def test_a_contract_silent_about_a_field_is_not_a_contract_permitting_it():
     """Drop ``body`` from the licence and the fold refuses, not relaxes."""
-    from prismaquant.allocator_candidates import tessera_group_composites
-    from prismaquant.tessera_runtime_contract import TesseraContractError
+    from prismaquant.allocator_candidates import rate_group_composites
 
     members = ["m.q_proj", "m.k_proj"]
     candidates = {
-        m: _tessera_member_candidates([(10, 2.0), (20, 1.0)]) for m in members
+        m: _rate_candidates([(10, 2.0), (20, 1.0)]) for m in members
     }
-    with pytest.raises(TesseraContractError, match="publishes no licence"):
-        tessera_group_composites(
+    with pytest.raises(ValueError, match="publishes no licence"):
+        rate_group_composites(
             members, candidates, n_params=1000,
             licence=_licence_with(body=None))
 
@@ -1343,50 +1227,28 @@ def test_a_group_of_unequal_input_widths_declines_the_fold_with_a_reason():
              for n in stats}
     specs = [fr.REGISTRY["BF16"]]
     candidates = {
-        m: _tessera_member_candidates([(10, 4.0), (20, 1.0)]) + [
+        m: _rate_candidates([(10, 4.0), (20, 1.0)]) + [
             Candidate(fmt="BF16", bits_per_param=16.0, memory_bytes=32,
                       predicted_dloss=0.5)]
         for m in members
     }
-    stats_ext, _c, cands_ext = _aggregate_under_installed_contract(
+    stats_ext, _c, cands_ext = _aggregate_under_licence(
         stats, costs, specs, candidates)
     super_name = next(n for n in stats_ext if _FUSED_SIBLING_MARKER in n)
-    stamp = stats_ext[super_name]["_tessera_group_menu"]["__licence__"]
+    stamp = stats_ext[super_name]["_rate_group_menu"]["__licence__"]
     assert stamp["folded"] is False
     assert "4, 8" in stamp["declined"] or "[4, 8]" in stamp["declined"], stamp
-    assert not any(is_tessera_group_option(c.fmt)
+    assert not any(fr.is_whole_group_option(c.fmt)
                    for c in cands_ext[super_name])
     assert "_fused_member_formats" not in stats_ext[super_name]
 
 
-def _aggregate_under_installed_contract(stats, costs, specs, candidates,
-                                        licence=None):
-    """``aggregate_fused_siblings`` with the module's ONE read substituted.
+def _aggregate_under_licence(stats, costs, specs, candidates, licence=None):
+    from unittest.mock import patch
+    from prismaquant import allocator_solver
 
-    Substituting ``tessera_menu.tessera_runtime_contract`` -- the one read the
-    licence and the route admission both go through -- is the same
-    construction ``test_tessera_menu_real_table`` uses, and it is what makes
-    "one read per run" testable: one patch moves both.
-    """
-    import hashlib
-    from dataclasses import replace
-    from unittest import mock
-
-    from prismaquant import tessera_menu as tm
-    from prismaquant import tessera_runtime_contract as trc
-
-    path = trc.contract_path()
-    sha = hashlib.sha256(path.read_bytes()).hexdigest()
-    contract = trc.read_tessera_contract(str(path), sha, "installed")
-    assert contract.fused_module.fields["q256"] == "per_member", (
-        "the installed contract must license the fold, or these tests prove "
-        "nothing")
-    if licence is not None:
-        contract = replace(contract, fused_module=licence)
-    with mock.patch.object(tm, "tessera_runtime_contract",
-                           lambda: contract):
-        return aggregate_fused_siblings(
-            stats, costs, specs, candidates, _FakeProfile())
+    with patch.object(allocator_solver, "lane_fused_module_licence", return_value=licence or FusedModuleLicence()):
+        return aggregate_fused_siblings(stats, costs, specs, candidates, _FakeProfile())
 
 
 def test_aggregation_stops_at_the_contract_end_to_end():
@@ -1406,102 +1268,63 @@ def test_aggregation_stops_at_the_contract_end_to_end():
             "out_features": 4},
     }
     members = sorted(stats)
-    # A stock rung on the menu beside the Tessera ones, so the per-NAME path
+    # A stock format on the menu beside the synthetic rates, so the per-NAME path
     # always has an option to build: the point of this test is what the group
     # knapsack adds, not the empty-menu refusal one member down.
     costs = {n: {"BF16": {"weight_mse": 0.0, "predicted_dloss": 0.5}}
              for n in stats}
     specs = [fr.REGISTRY["BF16"]]
     candidates = {
-        members[0]: _tessera_member_candidates([(10, 4.0), (20, 1.0)]) + [
+        members[0]: _rate_candidates([(10, 4.0), (20, 1.0)]) + [
             Candidate(fmt="BF16", bits_per_param=16.0, memory_bytes=32,
                       predicted_dloss=0.5)],
-        members[1]: _tessera_member_candidates([(10, 3.0), (20, 2.0)]) + [
+        members[1]: _rate_candidates([(10, 3.0), (20, 2.0)]) + [
             Candidate(fmt="BF16", bits_per_param=16.0, memory_bytes=32,
                       predicted_dloss=0.5)],
     }
 
     # With the installed contract the group carries a mixed-rung option.
-    stats_ext, _c, _cx = _aggregate_under_installed_contract(
+    stats_ext, _c, _cx = _aggregate_under_licence(
         stats, costs, specs, candidates)
     super_name = next(n for n in stats_ext if _FUSED_SIBLING_MARKER in n)
     by_option = stats_ext[super_name]["_fused_member_formats"]
     assert any(len(set(m.values())) > 1 for m in by_option.values())
 
     # Withdraw the licence in the parsed contract and nothing else.
-    stats_ext2, _c2, cands_ext2 = _aggregate_under_installed_contract(
+    stats_ext2, _c2, cands_ext2 = _aggregate_under_licence(
         stats, costs, specs, candidates, licence=_licence_with(q256="shared"))
     super_name2 = next(n for n in stats_ext2 if _FUSED_SIBLING_MARKER in n)
     assert "_fused_member_formats" not in stats_ext2[super_name2], (
         "the contract withdrew the per-member licence; the aggregation must "
         "carry no per-member rung map at all")
-    assert not any(is_tessera_group_option(c.fmt)
+    assert not any(fr.is_whole_group_option(c.fmt)
                    for c in cands_ext2[super_name2]), (
         "no whole-group option may survive the withdrawal")
-    stamp = stats_ext2[super_name2]["_tessera_group_menu"]["__licence__"]
+    stamp = stats_ext2[super_name2]["_rate_group_menu"]["__licence__"]
     assert stamp["q256"] == "shared"
     assert stamp["folded"] is False
 
 
 def test_every_parsed_licence_value_reaches_the_folds_receipt():
-    """The rule behind decision 1: a value a gate reads is a value it records.
-
-    ``contract_answer`` carries the ``fused_module`` keys the reader parses
-    (``tests/test_tessera_menu`` pins that half). This is the other half:
-    EVERY field the reader parses -- the schema id included, since it is the
-    reader's own refusal gate and the receipt has to say which schema was
-    refused against -- is named in the ``__licence__`` stamp the fold writes,
-    so "the answer's keys are the keys some gate reads" is checked rather than
-    asserted, and a field parsed for nobody shows up here as a missing stamp
-    key.
-    """
+    """Every field of the supplied licence reaches the receipt."""
     import dataclasses
 
-    from prismaquant.allocator_candidates import tessera_group_composites
-    from prismaquant.tessera_runtime_contract import FusedModuleLicence
+    from prismaquant.allocator_candidates import rate_group_composites
 
     members = ["m.q_proj", "m.k_proj"]
     candidates = {
-        m: _tessera_member_candidates([(10, 2.0), (20, 1.0)]) for m in members
+        m: _rate_candidates([(10, 2.0), (20, 1.0)]) for m in members
     }
     report: dict = {}
-    assert tessera_group_composites(
+    assert rate_group_composites(
         members, candidates, n_params=1000,
-        licence=_installed_fused_licence(), report=report)
+        licence=FusedModuleLicence(), report=report)
     parsed = {f.name for f in dataclasses.fields(FusedModuleLicence)}
     stamped = set(report["__licence__"])
     assert parsed <= stamped, sorted(parsed - stamped)
 
 
-# --- moved from test_allocator_family_licence.py --------------------------------------
-# The solver's per-member rung relaxation is licensed, and fused-only.
-#
-# Issue #140. ``allocator_solver._resolve_family_group`` moved a serving unit
-# onto one Tessera family while leaving each member's rate free -- on the
-# strength of its own docstring, which asserted the shared-decoder constraint
-# instead of reading it, and for EVERY serving-unit kind: ``promote_serving_units``
-# flattens fused groups and packed-expert groups into one list, and the family
-# branch fired for any component whose max-rank format had a coarser promotion
-# class. Tessera's contract scopes the relaxation to one vLLM-fused module
-# (``fused_module``) and publishes nothing about per-expert rungs
-# (``expert_parallel`` is a closed world with no unit in it).
-#
-# So, with the pinned contract licensing ``q256: per_member``:
-#
-# * a fused group of Tessera rungs keeps its per-member rates;
-# * a packed-expert group of the SAME rungs lands on one rung;
-#
-# and marking ``q256`` ``shared`` -- or licensing nothing at all -- collapses
-# both to one rung. A component that unions a fused group with a packed one is
-# ambiguous (neither licence scope covers it) and refuses rather than picking a
-# side.
-#
-# The licences below are constructed, not read off the installed contract: what
-# is pinned is the rule (the ``q256`` word decides), not today's eight-field
-# roster. The installed table's own word is pinned where it is read --
-# ``tests/test_tessera_menu.py`` -- not here.
-
-_LO, _HI = "TESSERA_E2M1_K2_R512", "TESSERA_E2M1_K2_R896"
+_LO, _HI = "PQ_FP4_R512", "PQ_FP4_R896"
 
 
 def _rank():
@@ -1509,24 +1332,7 @@ def _rank():
 
 
 def _licence(q256):
-    """The pinned contract's ``fused_module`` block, as the solver reads it.
-
-    Function-level import: the constructor lives in
-    ``tessera_runtime_contract`` beside the parser the pin reviews, and this
-    file pins what the solver DOES with the word, not where the word comes
-    from.
-    """
-    from prismaquant.tessera_runtime_contract import (
-        FUSED_MODULE_SCHEMA,
-        FusedModuleLicence,
-    )
-
-    return FusedModuleLicence(
-        schema=FUSED_MODULE_SCHEMA,
-        fields={"q256": q256},
-        sidecar_q256="int_or_per_role_list",
-        mixed_rung_receipt=False,
-    )
+    return _licence_with(q256=q256)
 
 
 class _FusedProfile:
@@ -1583,8 +1389,8 @@ def test_fused_group_keeps_per_member_rates_under_a_per_member_licence():
         dict(assignment), _rank(), profile=_FusedProfile(),
         legal_formats=legal, fused_licence=_licence("per_member"))
     assert out == assignment
-    assert {format_promotion_class(f) for f in out.values()} == {
-        "TESSERA_E2M1_K2"}
+    assert {fr.promotion_class_for(f) for f in out.values()} == {
+        "PQ_FP4"}
     assert len(set(out.values())) == 2, out
 
 
@@ -1626,19 +1432,7 @@ def test_no_licence_collapses_both_kinds():
         assert set(out.values()) == {_HI}, (members, out)
 
 
-def test_the_unset_licence_reads_no_pin_and_collapses(monkeypatch):
-    """The default is the fail-closed read, not a second permissive default.
-
-    With no ``fused_licence`` passed, promotion reads the pinned contract
-    through ``tessera_menu.fused_module_licence``; with no pin in the
-    environment that read is ``None`` -- the absence of a licence -- so even
-    a fused group lands on one rung. The pin is deleted rather than assumed
-    absent, so a leaked ``dev_pin`` fixture fails this loudly instead of
-    passing it for the wrong reason.
-    """
-    from prismaquant import tessera_runtime_contract as trc
-
-    monkeypatch.delenv(trc.TESSERA_DEV_PIN_ENV, raising=False)
+def test_the_unset_licence_collapses_rates():
     assignment = _mixed_assignment(_FUSED_MEMBERS)
     legal = {m: set(_rank()) for m in _FUSED_MEMBERS}
     out = promote_serving_units(

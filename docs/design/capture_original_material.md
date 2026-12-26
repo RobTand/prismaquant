@@ -253,7 +253,7 @@ The serialization DAG is deliberately acyclic:
    make its digest equal the static source submanifest digest.
 
 The bound runtime has exactly `schema`, `prismaquant_source_sha256`,
-`tessera_source_sha256`, `modeling_source`, `model_class`, `profile`, `config`,
+`modeling_source`, `model_class`, `profile`, `config`,
 `versions`, `container_content_sha256`, `arithmetic`, `material_pipeline`,
 and `prismabuild`. Versions retain Python/Torch/Torch-Git/CUDA/Transformers;
 arithmetic retains matmul precision, TF32 and BF16 reduced-precision policy.

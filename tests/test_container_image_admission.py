@@ -12,7 +12,7 @@ import sys
 import pytest
 
 from prismaquant import campaign_container_spec as container_spec
-from prismaquant import tessera_campaign_rows as campaign_rows
+from prismaquant import campaign_rows
 
 from stage_a_spool_spec import with_spool
 
@@ -96,7 +96,7 @@ def test_quantum_seals_the_image_in_the_spec(tmp_path, joint_spec):
 
 def _base_spec(**extra) -> dict:
     spec = {"model": "/models/example",
-            "campaign_argv": ["--families", "tessera16"],
+            "campaign_argv": ["--families", "PQ_BF16"],
             "cwd": "/home/rob/example", "python": GB10_PYTHON,
             "env": {"OMP_NUM_THREADS": "1"}}
     spec.update(extra)

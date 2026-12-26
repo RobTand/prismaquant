@@ -14,9 +14,11 @@ pq_target="/home/rob/.cache/prismaquant/pq322-cpu-$pq_tag"
 # Keep the fleet's CPU torch; the remaining runtime dependencies are above.
 "$pq_python" -m pip install --disable-pip-version-check --target "$pq_target" \
   --no-deps 'compressed-tensors==0.18.0'
-export PYTHONPATH="$PWD:$pq_target:/mnt/shared/tessera-measurements/first-model-20260907/inputs/tessera-382a1a97/src"
+export PYTHONPATH="$PWD:$pq_target"
 export PYTHONDONTWRITEBYTECODE=1
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 "$pq_python" -c 'import sys, torch, transformers, pytest; print({"python":sys.version, "torch":torch.__version__, "transformers":transformers.__version__, "pytest":pytest.__version__}, flush=True)'
-"$pq_python" -c 'import ast, pathlib; paths=["prismaquant/tessera_joint_aura.py", "prismaquant/production_weight_cache.py", "prismaquant/joint_aura.py", "experiments/pq322_anchor_file_io_ab.py", "experiments/file_read_audit.py", "tests/test_pwc_file_load_receipts.py", "tests/test_tessera_joint_aura.py", "tests/test_file_read_audit.py"]; [compile(pathlib.Path(p).read_text(),p,"exec") for p in paths]; print("Touched Python modules compile",flush=True)'
+"$pq_python" -X pycache_prefix="$pq_target/pycache" -m py_compile \
+  prismaquant/production_weight_cache.py prismaquant/joint_aura.py \
+  experiments/file_read_audit.py tests/test_pwc_file_load_receipts.py
 exec "$pq_python" -m pytest "$@"

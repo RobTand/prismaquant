@@ -17,7 +17,7 @@ Source evidence is retained at
 (SHA-256 `5d951086dcf5c7f170549f6100b47d0ae995dd2e73d872580fc456699bbad97d`).
 Its 19 files were read from immutable Git objects and checked byte-for-byte
 against the inspected worktrees. PrismaQuant source is
-`47aec941d382ba419666a653fa2436a9ae8d6d33`; Tessera producer source is
+`47aec941d382ba419666a653fa2436a9ae8d6d33`; historical producer source is
 `98aa317a06e55731c36c53f509adc04260668cc1`.
 
 The existing runtime-provenance, measured-table, architecture and staleness
@@ -58,7 +58,7 @@ The CAS result payload's size and SHA-256 were independently verified:
 CAS receipt SHA-256:
 `1aed0ad2dfe89388a0a50346847a5f179b86b1fb5e11e476fb4665a7702e6dcd`.
 
-PrismaQuant #420 and Tessera #399 remain open for implementation and qualified
+PrismaQuant #420 and producer issue #399 remain open for implementation and qualified
 measurements. Their incomplete fixed-resource model is not a new mandatory
 shipping stage for the direct six-variant comparison.
 

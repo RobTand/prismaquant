@@ -9,7 +9,7 @@ operation counts around it. Nothing is written under the record's output
 space: every path that the quantum would write there is redirected to
 ``--scratch``, a host-local directory the caller names.
 
-``--mode walk`` is the historical intake (``load_measured_anchor_input`` over
+``--mode walk`` is the historical intake (``read_stage_renders`` over
 the whole campaign). ``--mode slice`` reads the record's sealed head slice
 instead (``joint_stage_b_head.load_quantum_head``).
 
@@ -154,8 +154,7 @@ def scoped_walk_intake(config, *, scope, workers, metadata_memo=None):
 
 
 def _load_scoped_walk(config, scope, workers, metadata_memo=None, defer_render_origins=None):
-    from prismaquant.tessera_joint_aura import load_measured_anchor_input
-    from prismaquant.tessera_reader import load_declared_reader
+    from prismaquant.joint_stage_b_head import read_stage_renders
 
     low, high = scope
     if not 0 <= low < high:
@@ -164,17 +163,11 @@ def _load_scoped_walk(config, scope, workers, metadata_memo=None, defer_render_o
         raise SystemExit(
             f"unit scope {low}:{high} holds {high - low} units; the limit is "
             f"{SCOPED_WALK_MAX_UNITS} (the pool crashed on 2026-10-06)")
-    reader = load_declared_reader(config.get("reader"))
     started = time.monotonic()
     inputs = {key: value for key, value in config["inputs"].items()
               if key != "candidate_overlay"}
-    data = load_measured_anchor_input(
-        inputs, reader=reader, synthesis_device="cpu",
-        progress_phase=None, head_checkpoint=None, head_resume=False,
-        require_existing_renders=True, verify_payloads=False,
-        unit_scope=(low, high), head_walk_workers=workers,
-        historical_encoder_reuse=config.get("historical_encoder_reuse"),
-        metadata_memo=metadata_memo, defer_render_origins=defer_render_origins)
+    data = read_stage_renders(inputs, workers=workers, scope=scope, metadata_memo=metadata_memo,
+                              defer_origins=defer_render_origins)
     return data, started
 
 
@@ -206,7 +199,7 @@ def render_sample_intake(config, *, manifest, scope, workers, hash_workers, tria
     from prismaquant.cost_stage_checkpoint import MAX_UNIT_IO_WORKERS, _drive_ordered_units
     from prismaquant.file_identity import file_stat_signature
     from prismaquant.stage_inputs import require
-    from prismaquant.tessera_joint_aura import _read_fenced_metadata
+    from prismaquant.joint_stage_b_head import read_render_metadata_file
 
     for name, limit in (("max_trials", max_trials), ("max_files", max_files),
                         ("max_bytes", max_bytes)):
@@ -231,7 +224,7 @@ def render_sample_intake(config, *, manifest, scope, workers, hash_workers, tria
         label = f"{manifest}: render sample manifest"
         require(S_ISREG(info.st_mode), f"{label} is not a regular file")
         check_payload(info, label)
-        manifest = json.loads(_read_fenced_metadata(path, info, label, check_path=manifest))
+        manifest = json.loads(read_render_metadata_file(path, info, label, check_path=manifest))
     manifest = digests.canonical_json(manifest, where="render sample manifest")
     require(isinstance(manifest, dict)
             and manifest.keys() - {"expected_sha256"} == {"schema", "scope", "inputs", "cells"}
@@ -400,12 +393,10 @@ def walk_intake(config, *, prepared, plan_sha256, scratch):
 
     from prismaquant.aura_provenance import producer_package_sha256
     from prismaquant.calibration_data import load_calibration_input
-    from prismaquant.production_weight_cache import ProductionWeightCache
-    from prismaquant.stage_inputs import bound as _bound, same as _same
-    from prismaquant.tessera_joint_aura import (
-        _prepare_file_read_bound, seed_source_identity_cache,
-        load_measured_anchor_input)
-    from prismaquant.tessera_reader import load_declared_reader
+    from prismaquant.joint_stage_b_head import read_stage_renders
+    from prismaquant.joint_statistics_replay import seed_source_identity_cache
+    from prismaquant.production_weight_cache import ProductionWeightCache, render_read_bound, resolve_file_hash_workers
+    from prismaquant.stage_inputs import read_bound, same as _same
 
     marks = {}
     started = time.monotonic()
@@ -413,19 +404,13 @@ def walk_intake(config, *, prepared, plan_sha256, scratch):
         from prismaquant.joint_stageb_resources import verify_policy
         verify_policy(config["stage_b_resource_policy"])
     marks["device_policy_s"] = time.monotonic() - started
-    header = json.loads(_bound(prepared, "prepared anchors").read_text())
-    reader = load_declared_reader(config.get("reader"))
+    completion = json.loads(read_bound(prepared, "prepared completion"))
     implementation = producer_package_sha256()
-    _same(header.get("status"), "complete", "prepared completion")
+    _same(completion.get("status"), "complete", "prepared completion")
+    _same(completion.get("plan_sha256"), plan_sha256, "prepared plan")
     marks["prepared_s"] = time.monotonic() - started
     execution = config["execution"]
-    data = load_measured_anchor_input(
-        config["inputs"], reader=reader, synthesis_device="cpu",
-        progress_phase=None,
-        head_checkpoint=Path(scratch) / "checkpoints" / "head-walk",
-        head_resume=False, require_existing_renders=True,
-        verify_payloads=False,
-        historical_encoder_reuse=config.get("historical_encoder_reuse"))
+    data = read_stage_renders(config["inputs"], workers=resolve_file_hash_workers(config))
     marks["anchor_input_s"] = time.monotonic() - started
     _same(config["model"], data.census["model"], "requested source model")
     ids, calibration = load_calibration_input(
@@ -433,12 +418,11 @@ def walk_intake(config, *, prepared, plan_sha256, scratch):
         expected_sha256=config["calibration_input"]["sha256"],
         n_samples=execution["n_calib_samples"], seqlen=execution["calib_seqlen"])
     marks["calibration_s"] = time.monotonic() - started
-    completion = json.loads(_bound(prepared, "prepared anchors").read_text())
     _same(completion["formats_by_qname"],
           {n: list(v) for n, v in data.formats_by_qname.items()},
           "prepared exact candidate roster")
     cache = pickle.loads(
-        _bound(completion["production_cache"], "qualified PWC").read_bytes())
+        read_bound(completion["production_cache"], "qualified PWC"))
     if not isinstance(cache, ProductionWeightCache):
         raise RuntimeError("prepared cache is not ProductionWeightCache")
     _same(cache.metadata["inputs"], data.inputs, "prepared source bindings")
@@ -448,7 +432,7 @@ def walk_intake(config, *, prepared, plan_sha256, scratch):
         activate_policy(cache, config["served_activation_policy"])
     expected = {pair: cache.metadata["verified_cells"][pair]["render_file_sha256"]
                 for pair in data.cells}
-    bound = _prepare_file_read_bound(data, max_render_bytes=config["max_render_bytes"])
+    bound = render_read_bound(data, max_render_bytes=config["max_render_bytes"])
     cache.require_file_load_sha256(expected, max_file_bytes=bound)
     marks["render_bound_s"] = time.monotonic() - started
     seed_source_identity_cache(config, Path(scratch) / "run")
@@ -469,7 +453,6 @@ def slice_intake(config, *, record, prepared, plan_sha256, scratch):
     from prismaquant.aura_provenance import producer_package_sha256
     from prismaquant.joint_stage_b_head import (
         load_quantum_head, read_prepared_head, read_quantum_head_slice)
-    from prismaquant.tessera_reader import load_declared_reader
 
     marks = {}
     started = time.monotonic()
@@ -478,12 +461,13 @@ def slice_intake(config, *, record, prepared, plan_sha256, scratch):
     marks["slice_s"] = time.monotonic() - started
     completion = read_prepared_head(files)
     marks["prepared_s"] = time.monotonic() - started
-    reader = load_declared_reader(config.get("reader"))
+    if config.get("reader") is not None:
+        raise ValueError("the Stage B profile does not support a custom reader")
     head = load_quantum_head(
         config, record=record, head_slice=head_slice, files=files,
         completion=completion, plan_sha256=plan_sha256,
         implementation_sha256=producer_package_sha256(),
-        reader_identity=None if reader is None else reader.identity,
+        reader_identity=None,
         projection_backend=completion.get("projection_backend"))
     marks["head_s"] = time.monotonic() - started
     return {"marks": marks, "units": head.units,
@@ -495,7 +479,7 @@ def slice_intake(config, *, record, prepared, plan_sha256, scratch):
 def render_sample_profile(args, scope) -> int:
     from prismaquant.digests import DIRECT_ASCII_SPACED_LAX
     from prismaquant.io_spans import PeriodicSampler, counter_delta, read_proc_io, read_proc_status
-    from prismaquant.tessera_joint_aura import load_joint_anchor_plan
+    from prismaquant.joint_stage_b_head import read_joint_stage_plan
 
     mount = str(args.storage_mount)
     context = {"mode": args.mode, "scope": list(scope), "storage_mount": mount,
@@ -526,7 +510,7 @@ def render_sample_profile(args, scope) -> int:
             sample=lambda: read_rtt(mount),
             on_stop=lambda mean: stop("read-guard", limit_ms=args.stop_read_rtt_ms,
                                       mean_ms=round(mean, 3)))
-        config = load_joint_anchor_plan(args.plan, args.plan_sha256,
+        config = read_joint_stage_plan(args.plan, args.plan_sha256,
                                         projection_runtime=False, defer_pool_reads=True)
         result = render_sample_intake(
             config, manifest=args.sample_manifest, scope=scope,
@@ -632,8 +616,7 @@ def main(argv=None) -> int:
         if missing:
             parser.error("the following arguments are required: " + ", ".join(missing))
     if args.mode == "scoped-walk" or render_sample:
-        from prismaquant.tessera_joint_aura import (
-            HEAD_WALK_MAX_WORKERS, parse_unit_scope)
+        from prismaquant.cost_stage_checkpoint import MAX_UNIT_IO_WORKERS
         single = args.unit_scope is not None or args.head_walk_workers is not None
         swept = any(value is not None for value in sweep_args)
         if single == swept:
@@ -649,8 +632,8 @@ def main(argv=None) -> int:
                 order = [int(item) for item in args.sweep_workers.split(",")]
             except ValueError:
                 parser.error("--sweep-workers must be integers separated by commas")
-            if not order or any(not 1 <= item <= HEAD_WALK_MAX_WORKERS for item in order):
-                parser.error(f"--sweep-workers must be counts in 1:{HEAD_WALK_MAX_WORKERS}")
+            if not order or any(not 1 <= item <= MAX_UNIT_IO_WORKERS for item in order):
+                parser.error(f"--sweep-workers must be counts in 1:{MAX_UNIT_IO_WORKERS}")
             try:
                 sweep_plan(args.sweep_start, args.slice_units, order)
             except SystemExit as exc:
@@ -661,13 +644,16 @@ def main(argv=None) -> int:
             if args.unit_scope is None or args.unit_scope.endswith(":"):
                 parser.error(f"{args.mode} needs --unit-scope LO:HI with an explicit end")
             try:
-                scope = parse_unit_scope(args.unit_scope)
+                low, high = args.unit_scope.split(":")
+                scope = int(low or 0), int(high)
+                if not 0 <= scope[0] < scope[1]:
+                    raise ValueError("empty or reversed scope")
             except (ValueError, TypeError) as exc:
                 parser.error(f"--unit-scope: {exc}")
             if scope is None or scope[1] - scope[0] > SCOPED_WALK_MAX_UNITS:
                 parser.error(f"--unit-scope must hold at most {SCOPED_WALK_MAX_UNITS} units")
-            if args.head_walk_workers is None or not 1 <= args.head_walk_workers <= HEAD_WALK_MAX_WORKERS:
-                parser.error(f"{args.mode} needs --head-walk-workers in 1:{HEAD_WALK_MAX_WORKERS}")
+            if args.head_walk_workers is None or not 1 <= args.head_walk_workers <= MAX_UNIT_IO_WORKERS:
+                parser.error(f"{args.mode} needs --head-walk-workers in 1:{MAX_UNIT_IO_WORKERS}")
     elif (args.unit_scope is not None or args.head_walk_workers is not None
           or any(value is not None for value in sweep_args)):
         parser.error("the scope, worker and sweep options belong to --mode scoped-walk")
@@ -676,7 +662,7 @@ def main(argv=None) -> int:
     args.scratch.mkdir(parents=True, exist_ok=True)
 
     from prismaquant.io_spans import read_proc_io, read_proc_status
-    from prismaquant.tessera_joint_aura import load_joint_anchor_plan as _load_plan
+    from prismaquant.joint_stage_b_head import read_joint_stage_plan as _load_plan
 
     record = load_record(args.quantum, args.quantum_sha256)
     # The projection-runtime qualification gates GPU arithmetic, which

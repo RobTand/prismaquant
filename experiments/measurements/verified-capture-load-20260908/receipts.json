@@ -27,7 +27,7 @@
       "memory_peak_bytes": 4106964992
     },
     "terminal_sha256": "9faf2e91e916d1597251262517fbc5107b2e39fa3f67a814b0c5287173542a52",
-    "terminal_audit": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/verified-capture-load-design-01/native-complete-02-audit.json",
+    "terminal_audit": "glm-canonical-census-20260908/verified-capture-load-design-01/native-complete-02-audit.json",
     "canonical_receipt_sha256": "2724dea5d6cf969c5aab90d1ca8c40e4abead0314a584284d2eb3108b515e864",
     "result": {
       "bytes": 4205,
@@ -63,7 +63,7 @@
       "memory_peak_bytes": 4063555584
     },
     "terminal_sha256": "1f8b3ce097b521ca0c7e9d4f217d785233f4120d7cdc5e6a53b964a40a7d214d",
-    "terminal_audit": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/verified-capture-load-design-01/native-complete-03-audit.json",
+    "terminal_audit": "glm-canonical-census-20260908/verified-capture-load-design-01/native-complete-03-audit.json",
     "canonical_receipt_sha256": "1ec8fec911ad27f336e7c15adb025b29e2d3e7778a502f39c3d831e4d5eba8ce",
     "result": {
       "bytes": 4206,
@@ -99,7 +99,7 @@
       "memory_peak_bytes": 1690689536
     },
     "terminal_sha256": "43070e9ecec82a2f63a35602da2c092a4573e046b224c8fed4179e0cfbfa1dda",
-    "terminal_audit": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/verified-capture-load-design-01/finite-final-cpu-audit.json",
+    "terminal_audit": "glm-canonical-census-20260908/verified-capture-load-design-01/finite-final-cpu-audit.json",
     "canonical_receipt_sha256": "9d0f8e5c692ca87f1ac26811c026fc425f558d0d46524c234db2f96a10d6f031",
     "result": {
       "bytes": 1469,
@@ -135,7 +135,7 @@
       "memory_peak_bytes": 1276706816
     },
     "terminal_sha256": "59010e97cc71265c90e018a5523e3d13fcfef5df4b03d57bfb3ff20c7b622599",
-    "terminal_audit": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/verified-capture-load-design-01/finite-final-producer-cpu-audit.json",
+    "terminal_audit": "glm-canonical-census-20260908/verified-capture-load-design-01/finite-final-producer-cpu-audit.json",
     "canonical_receipt_sha256": "8b438172e7f8e1078cf89f17d371ead833d6f9de944c4c04e7c575a9c9d071ae",
     "result": {
       "bytes": 6650,
@@ -171,7 +171,7 @@
       "memory_peak_bytes": 803102720
     },
     "terminal_sha256": "2e9f72e0de41569f84d770fe81f4ba193e23082a35a8eafbe6dc519ac45feca6",
-    "terminal_audit": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/verified-capture-load-design-01/read-window-red-audit.json"
+    "terminal_audit": "glm-canonical-census-20260908/verified-capture-load-design-01/read-window-red-audit.json"
   },
   {
     "name": "read-window-green",
@@ -201,7 +201,7 @@
       "memory_peak_bytes": 1649586176
     },
     "terminal_sha256": "a25bf6e341414312d28821eccc0bb635fa7b4888c5fc9bf1496bcb3d269c6abf",
-    "terminal_audit": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/verified-capture-load-design-01/read-window-green-audit.json",
+    "terminal_audit": "glm-canonical-census-20260908/verified-capture-load-design-01/read-window-green-audit.json",
     "canonical_receipt_sha256": "ad2b973beb88c0b7cc641117cfc870c5f0e59376e2f5662bbe3121030517ba5a",
     "result": {
       "bytes": 1013,

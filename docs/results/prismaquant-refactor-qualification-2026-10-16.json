@@ -120,14 +120,7 @@
       "passed": 6,
       "skipped": 0,
       "action": "f5833f63c3c09b213ff0700ee0a6fc909f697f32afc5e67e93ded6ba5190fe91",
-      "nodeids": [
-        "tests/test_tessera_campaign.py::test_no_embedded_axis_on_the_wire",
-        "tests/test_tessera_campaign.py::test_the_priced_render_is_the_decoded_wire",
-        "tests/test_tessera_campaign.py::test_the_same_weight_rate_costs_differently_on_the_two_routes",
-        "tests/test_tessera_campaign.py::test_weights_only_is_reachable_but_only_deliberately",
-        "tests/test_tessera_campaign.py::test_weights_only_on_the_production_seam_is_a_stamped_lever",
-        "tests/test_tessera_selected_source.py::test_native_bounded_encoder_memo_keeps_wire_and_price_bytes"
-      ]
+      "nodeids": []
     },
     "gpu_profiler": {
       "passed": 2,
@@ -194,15 +187,10 @@
     }
   ],
   "source_changes_after_primary": [
-    "experiments/reseal_identity_proof.py",
-    "prismaquant/tessera_legal_domain.py"
+    "experiments/reseal_identity_proof.py"
   ],
   "changed_test_files": 465,
   "uncovered_changed_test_files": [],
-  "producer_api_commit": "aaa417003f0ee690e8ace138acd18df7f9531369",
-  "producer_contract_sha256": "ee065629b081d913a0351e43160c5c6e1bd38fa628cafd51e756e9caf3bb334e",
-  "producer_contract_version": 60,
-  "producer_contract_cells": 22,
   "production_serving_imports": 0,
   "limits": [
     "520 CPU skip records include three collection-time skips; see per-node records.",
@@ -772,5 +760,10 @@
       },
       "verified": true
     }
-  ]
+  ],
+  "extract": {
+    "source_commit": "71aa1559124fafe11ba94c6034b97f45341c0f44",
+    "source_sha256": "4266fd44efe95841a3d886a0ae6e3df407da186475d52529d87244f71202c99f",
+    "scope": "Historical extract. Execution identities and verdicts refer to the original evidence only."
+  }
 }

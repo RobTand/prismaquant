@@ -2,7 +2,7 @@
 
 A helper module, not a test module. Only the positive mechanism tests import
 ``legacy_capture_mechanism``, so only they depend on
-``prismaquant.tessera_calibration_cache`` through it.
+``prismaquant.calibration_capture_cache`` through it.
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ def legacy_capture_mechanism(monkeypatch):
     admission remains covered without it by the independent refusal matrix.
     This controlled fixture does not establish immutable original material.
     """
-    from prismaquant import tessera_calibration_cache as capture
+    from prismaquant import calibration_capture_cache as capture
 
     monkeypatch.setattr(capture, "require_automatic_capture_source_recording",
                         lambda: None)

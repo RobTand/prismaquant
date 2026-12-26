@@ -94,7 +94,7 @@ def small_inputs(root: Path) -> tuple[Path, Path, Path]:
     return model, teacher, tokens
 
 
-def job_config(root: Path) -> Path:
+def job_config(root: Path, *, graph=False) -> Path:
     model, teacher, tokens = small_inputs(root)
     quality = root / "quality.json"
     quality.write_text(json.dumps({"schema": "not-a-quality-configuration"}))
@@ -105,7 +105,13 @@ def job_config(root: Path) -> Path:
                                     hashlib.sha256(tokens.read_bytes()).hexdigest()],
          "output": str(root / "gold.ppl.json")},
     ]
-    for slot in shipcard.required_slots(shipcard.load_shipcard(model / "shipcard.json"), model_dir=model):
+    card = shipcard.load_shipcard(model / "shipcard.json")
+    if graph:
+        from tests.graph_receipt_fixtures import graph_fixture
+
+        card["slots"]["native_export.graph"], _ = graph_fixture(model, model_sha=card["model_sha"])
+        shipcard.write_shipcard(model / "shipcard.json", card)
+    for slot in shipcard.required_slots(card, model_dir=model):
         if slot.startswith("gold."):
             continue
         stages.append({"id": slot, "argv": [sys.executable, "-m", "prismaquant.shipcard_cli",
@@ -180,7 +186,7 @@ def test_runner_keeps_every_missing_evidence_failure(tmp_path):
 @pytest.mark.parametrize("damage", ["omit_graph", "omit_gold", "duplicate", "tp", "nested", "identity"])
 def test_runner_refuses_incomplete_or_inconsistent_configuration(tmp_path, damage):
     from prismaquant.ship_gates import run_ship_gates
-    path = job_config(tmp_path)
+    path = job_config(tmp_path, graph=damage == "omit_graph")
     config = json.loads(path.read_text())
     if damage in {"omit_graph", "omit_gold"}:
         omit = "native_export.graph" if damage == "omit_graph" else "gold.kl"
@@ -199,7 +205,7 @@ def test_runner_refuses_incomplete_or_inconsistent_configuration(tmp_path, damag
 
 def test_preflight_runs_real_gold_producers_but_refuses_absent_quality(tmp_path):
     from prismaquant.ship_gates import run_ship_gates
-    config = job_config(tmp_path)
+    config = job_config(tmp_path, graph=True)
     report = run_ship_gates(config, tmp_path / "preflight.json", preflight=True)
     assert report["status"] == "refused"
     assert report["runtime_qualification"] == "not_run"
@@ -417,13 +423,13 @@ def test_g3_replay_consumer_owned_arrays_and_summaries_refuse(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("dev", [False, True])
-def test_task_replay_consumer_refuses_declared_tessera_bytes(tmp_path, monkeypatch, dev):
+def test_task_replay_consumer_refuses_declared_pqx_bytes(tmp_path, monkeypatch, dev):
     from prismaquant.streamed_model_identity import build_source_checkpoint_identity
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "0")
     job, config, result, _, output = _task_replay_job(tmp_path)
     model = Path(config["backend"]["pretrained"])
     model_config = json.loads((model / "config.json").read_text())
-    model_config["quantization_config"] = {"quant_method": "tessera"}
+    model_config["quantization_config"] = {"quant_method": "pqx"}
     (model / "config.json").write_text(json.dumps(model_config))
     result["identity"]["model_artifact"] = build_source_checkpoint_identity(model)
     output.write_text(json.dumps(result))
@@ -440,11 +446,11 @@ def test_task_replay_consumer_refuses_declared_tessera_bytes(tmp_path, monkeypat
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1" if dev else "0")
     _, task = _verify_replay_stage(job, tmp_path, "task_suite")
     assert task["status"] == "failed"
-    assert "tessera" in task["error"]
+    assert "pqx" in task["error"]
     assert "cannot read declared quant_method" in task["error"]
 
 
-def _serving_task_replay_job(root: Path, *, tessera_quant: bool = True):
+def _serving_task_replay_job(root: Path, *, pqx_quant: bool = True):
     from served_task_fixtures import (
         make_serving_artifact_and_witness,
         make_serving_task_config,
@@ -454,9 +460,9 @@ def _serving_task_replay_job(root: Path, *, tessera_quant: bool = True):
     job_path = job_config(root / "job")
     job = json.loads(job_path.read_text())
     model = Path(job["artifact"])
-    if tessera_quant:
+    if pqx_quant:
         model_config = json.loads((model / "config.json").read_text())
-        model_config["quantization_config"] = {"quant_method": "tessera"}
+        model_config["quantization_config"] = {"quant_method": "pqx"}
         (model / "config.json").write_text(json.dumps(model_config))
         configured = {stage["id"] for stage in job["stages"]}
         required = shipcard.required_slots(shipcard.load_shipcard(model / "shipcard.json"), model_dir=model)
@@ -470,7 +476,7 @@ def _serving_task_replay_job(root: Path, *, tessera_quant: bool = True):
                     "output": str(root / (slot + ".json")),
                 })
     bundle = make_serving_artifact_and_witness(
-        root / "serving", model_dir=model, tokenizer_dir=model, tessera_quant=tessera_quant,
+        root / "serving", model_dir=model, tokenizer_dir=model, pqx_quant=pqx_quant,
     )
     config = make_serving_task_config(bundle)
     config_path = root / "serving-task.config.json"
@@ -491,11 +497,11 @@ def _serving_task_replay_job(root: Path, *, tessera_quant: bool = True):
     return job_path, config, result, raw, Path(stage["output"]), bundle
 
 
-def test_serving_task_consumer_accepts_witnessed_tessera_artifact_while_g3_still_refuses(tmp_path, monkeypatch):
+def test_serving_task_consumer_accepts_witnessed_pqx_artifact_while_g3_still_refuses(tmp_path, monkeypatch):
     from prismaquant import quality_replay
 
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "0")
-    job, _, _, _, _, _ = _serving_task_replay_job(tmp_path, tessera_quant=True)
+    job, _, _, _, _, _ = _serving_task_replay_job(tmp_path, pqx_quant=True)
     monkeypatch.setattr(
         quality_replay,
         "require_hf_reader",
@@ -515,12 +521,12 @@ def test_serving_task_consumer_refuses_alias_alone_for_different_artifact(tmp_pa
     from served_task_fixtures import make_serving_artifact_and_witness, make_serving_task_config, make_serving_task_result
 
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "0")
-    job, config, result, _, output, bundle = _serving_task_replay_job(tmp_path, tessera_quant=True)
+    job, config, result, _, output, bundle = _serving_task_replay_job(tmp_path, pqx_quant=True)
     other = make_serving_artifact_and_witness(
         tmp_path / "other",
         endpoint=bundle["expected"]["endpoint"],
         served_alias=bundle["expected"]["served_alias"],
-        tessera_quant=True,
+        pqx_quant=True,
         weight_bytes=b"DIFFERENT_BYTES",
     )
     other_config = make_serving_task_config(other)
@@ -563,7 +569,7 @@ def test_serving_task_consumer_refuses_corrupt_math_and_witness_in_both_modes(
     from served_task_fixtures import write_witness_files
 
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "0")
-    job, config, result, raw_path, output, bundle = _serving_task_replay_job(tmp_path, tessera_quant=True)
+    job, config, result, raw_path, output, bundle = _serving_task_replay_job(tmp_path, pqx_quant=True)
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1" if dev else "0")
     config_path = Path(result["configuration"]["path"])
 
@@ -612,7 +618,7 @@ def test_serving_task_consumer_certified_replacement_refuses_and_dev_stamps(tmp_
     from safetensors.torch import save_file
 
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "0")
-    job, config, result, _, _, _ = _serving_task_replay_job(tmp_path, tessera_quant=True)
+    job, config, result, _, _, _ = _serving_task_replay_job(tmp_path, pqx_quant=True)
     model = Path(config["backend"]["pretrained"])
     if kind == "config":
         doc = json.loads((model / "config.json").read_text())
@@ -646,7 +652,7 @@ def test_serving_task_preflight_binding_requires_accepted_witness(tmp_path, monk
     from prismaquant.ship_gates import _require_quality_artifact_binding
 
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "0")
-    _, config, result, _, _, _ = _serving_task_replay_job(tmp_path, tessera_quant=True)
+    _, config, result, _, _, _ = _serving_task_replay_job(tmp_path, pqx_quant=True)
     artifact_path = config["backend"]["pretrained"]
     _require_quality_artifact_binding("task_suite", config, artifact_path, preflight=True, result=result)
 

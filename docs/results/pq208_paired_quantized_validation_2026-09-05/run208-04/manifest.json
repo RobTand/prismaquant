@@ -21,8 +21,8 @@
     }
   },
   "models": {
-    "control": "/mnt/shared/tessera-runs/ts113-fresh-sparklina-aa6-r1/inputs/bf16",
-    "candidate": "/mnt/shared/tessera-runs/bf16/refs/qwen3-0.6b-nvfp4"
+    "control": "ts113-fresh-sparklina-aa6-r1/inputs/bf16",
+    "candidate": "bf16/refs/qwen3-0.6b-nvfp4"
   },
   "contracts": {
     "screen": {
@@ -100,5 +100,6 @@
   "netdata_urls": [
     "http://sparky:19999",
     "http://sparklina:19999"
-  ]
+  ],
+  "extract": {"source_commit": "71aa1559124fafe11ba94c6034b97f45341c0f44", "source_sha256": "5e17808c1e7fe25a0973adf26f889178e6a7e8940dcaa23a4d5bc6fd63255e47", "scope": "Historical extract. Execution identities and verdicts refer to the original evidence only."}
 }

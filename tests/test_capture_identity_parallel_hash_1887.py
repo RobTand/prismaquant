@@ -20,7 +20,7 @@ import pytest
 import torch
 
 from prismaquant import memory_management as mm
-from prismaquant import tessera_calibration_cache as cc
+from prismaquant import calibration_capture_cache as cc
 from prismaquant import io_engine
 
 SHARDS = ("model-00001.safetensors", "model-00002.safetensors",

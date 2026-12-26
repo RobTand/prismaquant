@@ -1,4 +1,4 @@
-"""The native PPS draw of ``tessera_campaign_table`` (PQ #5661).
+"""The native PPS draw of ``calibration_census`` (PQ #5661).
 
 The bridge tests check that a misconfigured engine fails closed, and that the whole
 configuration is read before any input. The differential tests run the engine that
@@ -24,7 +24,7 @@ from unittest import mock
 import pytest
 
 from prismaquant import joint_quanta_rs as bridge, rust_engines
-from prismaquant import tessera_campaign_table as tct
+from prismaquant.calibration_census import draw_stack_sample
 
 ENGINE = "PQ_JOINT_QUANTA_RS"
 PIN, MODE = f"{ENGINE}_SHA256", f"{ENGINE}_MODE"
@@ -144,11 +144,11 @@ def test_a_misconfigured_engine_raises_before_any_input(clean, tmp_path, make):
         clean.setenv(name, value)
     refused = (RuntimeError, rust_engines.RustEnvError)
     with pytest.raises(refused, match=ENGINE):
-        tct.draw_stack_sample({"a": 1.0, "b": math.nan}, 1, seed=1, stack="s")  # the reference: "must be finite"
+        draw_stack_sample({"a": 1.0, "b": math.nan}, 1, seed=1, stack="s")  # the reference: "must be finite"
     with pytest.raises(refused, match=ENGINE):
-        tct.draw_stack_sample({}, 1, seed=1, stack="s")  # the reference would raise "no unit"
+        draw_stack_sample({}, 1, seed=1, stack="s")  # the reference would raise "no unit"
     with pytest.raises(refused, match=ENGINE):
-        tct.draw_stack_sample({"a": 1.0}, 1, seed=1, stack="s")  # a census: no engine call is made
+        draw_stack_sample({"a": 1.0}, 1, seed=1, stack="s")  # a census: no engine call is made
 
 
 class _Lib:
@@ -171,7 +171,7 @@ def test_a_decline_raises_in_both_modes(real, mode):
     real.setenv(MODE, mode)
     real.setattr(bridge, "_libraries", {tuple(REAL_ENV.values()): _Lib(1)})
     with pytest.raises(RuntimeError, match="declined"):
-        tct.draw_stack_sample(dict.fromkeys("abcd", 1.0), 2, seed=7, stack="s")
+        draw_stack_sample(dict.fromkeys("abcd", 1.0), 2, seed=7, stack="s")
 
 
 class _Reply:
@@ -236,7 +236,7 @@ def test_draw_matches_the_reference_on_random_stacks(real, monkeypatch):
     for _ in range(CASES):
         weights, want = _weights(rng), rng.choice([1, 2, 3, 8, 32, rng.randint(1, 120), 400])
         seed, stack = rng.choice([0, 7, -3, 2 ** 70, 17, 3]), rng.choice(["s", "layer.12.experts", "é☃"])
-        call = lambda: tct.draw_stack_sample(weights, want, seed=seed, stack=stack)
+        call = lambda: draw_stack_sample(weights, want, seed=seed, stack=stack)
         expected = _outcome(lambda: _reference(weights, want, seed, stack))
         outcome, result = _outcome(call)
         _require(outcome == expected[0])
@@ -281,10 +281,10 @@ def _ineligible():
     """Calls the reference runs one way and an engine that read the values once would run another."""
     def draw(**changes):
         weights = {f"e{i}": 1.0 + i for i in range(9)}
-        return lambda: tct.draw_stack_sample(weights, 3, **{"seed": 7, "stack": "s", **changes})
+        return lambda: draw_stack_sample(weights, 3, **{"seed": 7, "stack": "s", **changes})
 
     def with_weights(weights, n=3):
-        return lambda: tct.draw_stack_sample(weights, n, seed=7, stack="s")
+        return lambda: draw_stack_sample(weights, n, seed=7, stack="s")
 
     base = {f"e{i}": 1.0 + i for i in range(9)}
     return {"a bool seed": draw(seed=True), "an int stack name": draw(stack=5),
@@ -303,7 +303,7 @@ def test_values_that_can_change_between_reads_never_reach_the_engine(real, name)
     for mode in ("auto", "rust"):
         real.setenv(MODE, mode)
         if name in ("an int weight", "a dict subclass"):
-            assert _ineligible()[name]() == tct.draw_stack_sample(
+            assert _ineligible()[name]() == draw_stack_sample(
                 {f"e{i}": i + 1.0 for i in range(9)}, 3, seed=7, stack="s")
         else:
             with pytest.raises(RuntimeError, match="declined"):
@@ -312,15 +312,15 @@ def test_values_that_can_change_between_reads_never_reach_the_engine(real, name)
 
 def test_unrepresentable_integer_weight_is_refused_before_a_census(real):
     with pytest.raises(RuntimeError, match="size weights must be finite"):
-        tct.draw_stack_sample({"a": 10**400}, 1, seed=7, stack="s")
+        draw_stack_sample({"a": 10**400}, 1, seed=7, stack="s")
 
 
 def test_rust_mode_raises_on_a_decline_and_answers_what_it_proves(real):
     real.setenv(MODE, "rust")
     with pytest.raises(RuntimeError, match="declined"):
-        tct.draw_stack_sample({"a": 1.0, "b": 2.0, "c": 3.0}, 2, seed=1, stack="s")  # one random draw left: the reference refuses
+        draw_stack_sample({"a": 1.0, "b": 2.0, "c": 3.0}, 2, seed=1, stack="s")  # one random draw left: the reference refuses
     weights = {f"e{i}": 1.0 + i for i in range(9)}
-    assert tct.draw_stack_sample(weights, 3, seed=1, stack="s")["units"] == _reference(weights, 3, 1, "s")[1]
+    assert draw_stack_sample(weights, 3, seed=1, stack="s")["units"] == _reference(weights, 3, 1, "s")[1]
 
 
 def test_the_library_faults_on_bad_buffers_instead_of_crashing_or_writing(real):

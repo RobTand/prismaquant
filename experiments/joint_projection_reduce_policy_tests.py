@@ -23,12 +23,12 @@ def main():
              'tests/test_joint_aura_streamed.py', 'tests/test_joint_aura_packed.py',
              'tests/test_joint_aura_microbatch.py',
              'tests/test_joint_aura_assignment_diagnostics.py',
-             'tests/test_joint_aura_allocator_currency.py', 'tests/test_tessera_joint_aura.py',
-             'tests/test_native_operator_panel.py', 'tests/test_native_moe_panel.py',
+             'tests/test_joint_aura_allocator_currency.py',
+             'tests/test_native_moe_panel.py',
              'tests/test_allocator_measured_runtime_cli.py', 'tests/test_architecture_doc.py',
              'tests/test_docs_staleness.py']
     for name in ['prismaquant/joint_projection_backend.py', 'prismaquant/joint_aura.py',
-                 'prismaquant/aura_cost.py', 'prismaquant/tessera_joint_aura.py',
+                 'prismaquant/aura_cost.py',
                  'experiments/joint_projection_reduce_production.py']:
         py_compile.compile(name, cfile=str(args.output / (Path(name).name + 'c')), doraise=True)
     code = pytest.main(['-q', '-n', '4', '-p', 'no:cacheprovider', *files,

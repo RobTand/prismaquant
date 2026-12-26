@@ -29,10 +29,10 @@ JSON_CASES = [
 ]
 
 
-def test_ledger_maps_all_73_calls():
+def test_ledger_maps_all_63_calls():
     groups = [*LEDGER["json"].values(), *LEDGER["sha256"].values()]
     ids = [call for group in groups for call in group["calls"]]
-    assert len(ids) == len(set(ids)) == 73
+    assert len(ids) == len(set(ids)) == 63
     for recipe, group in LEDGER["sha256"].items():
         assert callable(globals()[f"test_sha256_{recipe}"])
         for route in group["owners"]:
@@ -41,12 +41,11 @@ def test_ledger_maps_all_73_calls():
             assert callable(getattr(api, method) if method else api)
 
 
-def test_parent_ledgers_map_all_62_calls():
-    # PQ #3031 (15), #3033 (26) and #3036 (21): every call has a recipe.
+def test_parent_ledgers_map_all_35_calls():
     ids = [call for group in PARENTS["json"].values() for call in group["calls"]]
-    assert len(ids) == len(set(ids)) == 62
+    assert len(ids) == len(set(ids)) == 35
     assert {issue: sum(call.startswith(f"#{issue} ") for call in ids)
-            for issue in PARENTS["ledgers"]} == {"3031": 15, "3033": 26, "3036": 21}
+            for issue in PARENTS["ledgers"]} == {"3031": 15, "3033": 14, "3036": 6}
 
 
 @pytest.mark.parametrize("value", JSON_CASES)

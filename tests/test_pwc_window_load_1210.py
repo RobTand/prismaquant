@@ -18,7 +18,7 @@ from prismaquant import io_engine
 from prismaquant import perturbed_x_cache as pxc
 from prismaquant import production_weight_cache as pwc
 
-FMT = "TESSERA_E4M3_K1_R1024"
+FMT = "PQ_FP8_R1024"
 #: Six files at two loaders make three load quanta, so a per-quantum cost
 #: shows up as three of something and a per-window cost as one.
 COUNT = 6

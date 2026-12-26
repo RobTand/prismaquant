@@ -16,7 +16,7 @@ from prismaquant import grouped_experts, io_engine, memory_management, pact_camp
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from prismaquant.pact_campaign_fisher import FisherFold, FisherShard, OutputFisher, draw_sizes
 from prismaquant.pact_campaign_probe import capture_routes
-from prismaquant.tessera_calibration_forward import (
+from prismaquant.calibration_forward import (
     ReplicaStop, ReplicaStopped, capture_activation_statistics, capture_replicated_statistics, replica_devices, replica_windows,
     scratch_shares,
 )
@@ -652,7 +652,7 @@ def test_capture_mtp_hessians_with_peers_writes_the_same_artifact(tmp_path, monk
                 capture(spec, base, out, **options | dict(final_output=tmp_path / "final", peers=peers))
                 files[name] = {str(p.relative_to(out)): file_sha256hex(p) for p in sorted(out.rglob("*")) if p.is_file()}
     monkeypatch.setattr(stage, "capture_mtp_hessians", compared)
-    campaign.run_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monkeypatch, clone_files)
+    campaign.run_capture_mtp_hessians(tmp_path, monkeypatch, clone_files)
     assert files["serial"] == files["peered"] and "hout_diags.safetensors" in files["serial"]
 
 
@@ -712,13 +712,13 @@ def test_writer_waits_for_the_copy_event_and_unified_memory_never_stages(tmp_pat
     assert torch.equal(entry["hessian"], x.T @ x) and torch.equal(entry["inputs"], x[:2]) and entry["max_abs"] == float(x.abs().max())
 
 
-# --- the Tessera calibration forward
+# --- the calibration forward
 
 @pytest.mark.parametrize("shared", [False, True])
 @pytest.mark.parametrize("max_rows", [0, 3])
 def test_replicated_calibration_statistics_equal_the_serial_statistics(monkeypatch, shared, max_rows):
-    from prismaquant import tessera_calibration_forward
-    from tests.dag_fixtures.tessera_campaign_packed import EXPERT_PREFIX, _RoutedModel
+    from prismaquant import calibration_forward
+    from tests.dag_fixtures.calibration_campaign_packed import EXPERT_PREFIX, _RoutedModel
 
     targets = ["model.layers.0.attention", *(f"{EXPERT_PREFIX}.{e}.{p}" for e in range(2) for p in ("w1", "w3", "w2"))]
     gen = torch.Generator().manual_seed(15)
@@ -726,9 +726,9 @@ def test_replicated_calibration_statistics_equal_the_serial_statistics(monkeypat
     tokens[0][..., 0] = tokens[0][..., 0].abs() + 1  # The first batch never visits the second expert.
     options = dict(want_hessian=True, shared_packed_inputs=shared)
     serial = capture_activation_statistics(_RoutedModel(), targets, tokens, max_rows, "cpu", **options)
-    windows = tessera_calibration_forward.replica_windows
+    windows = calibration_forward.replica_windows
     for count in (1, 2, 3):
-        monkeypatch.setattr(tessera_calibration_forward, "replica_windows", windows)
+        monkeypatch.setattr(calibration_forward, "replica_windows", windows)
         got = capture_replicated_statistics([(_RoutedModel(), "cpu") for _ in range(count)], targets, tokens, max_rows, **options)
         assert got.token_counts == serial.token_counts and got.max_abs == serial.max_abs
         assert got.rows.keys() == serial.rows.keys() and got.hessians.keys() == serial.hessians.keys()
@@ -742,7 +742,7 @@ def test_replicated_calibration_statistics_equal_the_serial_statistics(monkeypat
 
 
 def test_replicated_calibration_refusals():
-    from tests.dag_fixtures.tessera_campaign_packed import EXPERT_PREFIX, _RoutedModel
+    from tests.dag_fixtures.calibration_campaign_packed import EXPERT_PREFIX, _RoutedModel
 
     model = _RoutedModel()
     with pytest.raises(ValueError, match="its own model"):
@@ -1359,7 +1359,7 @@ def test_eager_replay_of_a_batch_above_one_keeps_every_routed_row(tmp_path):
 
 @pytest.mark.parametrize("batch", [1, 2])
 def test_routed_blend_with_replicas_writes_the_serial_hessians(tmp_path, draw, order, batch):
-    """``moe_hessian_eps``: the gate/up inputs reach Tessera in batch order, and each expert gets the serial bytes."""
+    """``moe_hessian_eps``: the gate/up inputs reach calibration in batch order, and each expert gets the serial bytes."""
     model, fit = draw
     routes = routes_of(model, fit, batch)
 

@@ -107,8 +107,7 @@ def format_tensor_payload_breakdown(
 
     This is the per-unit primitive shared by allocator legality, candidate
     pricing, and whole-assignment footprint accounting. Every registered
-    format uses its producer's formula. Tessera prices the manifest ID from
-    ``qname`` and selects the wire recipe for ``structure``.
+    format uses its producer's formula.
     """
     spec = (
         format_spec_or_name
@@ -133,6 +132,57 @@ def _read_safetensors_header(path: str) -> dict:
     """Return the JSON header of a .safetensors file (no weight load)."""
     header, _base, _size = read_safetensors_header(path)
     return header
+
+
+def source_unit_shapes(model_path: str | Path, profile,
+                        shards: dict[str, str] | None = None, *,
+                        source_scope=None,
+                        source_dtypes: dict | None = None,
+                        selected_vision: frozenset[str] | set[str] = frozenset(),
+                        ) -> dict[str, list[tuple[str, tuple]]]:
+    """Read source headers and the shared name projection; never load weights.
+
+    Keep checkpoint names for the join. Collect optional shard names and
+    dtypes while the caller's reader context is active.
+    """
+    from contextvars import copy_context
+
+    from .io_engine import ENGINE, ordered_io_windows
+    from .source_prefetch import _unique_safetensor_shards
+
+    paths = _unique_safetensor_shards(model_path)
+    if not paths:
+        raise ValueError(
+            f"no indexed or model.safetensors source checkpoint under {model_path}")
+    projection = NameProjection(profile)
+    by_unit: dict[str, list[tuple[str, tuple]]] = {}
+    seen: set[str] = set()
+    # Each read takes the caller's context, which binds the checkpoint reader. This thread folds in shard order.
+    for path, header in ordered_io_windows(paths, lambda pool, path: pool.submit(
+            copy_context().run, _read_safetensors_header, str(path)).result, min(16, ENGINE.width)):
+        for name, metadata in header.items():
+            if name == "__metadata__":
+                continue
+            if name in seen:
+                raise ValueError(
+                    f"source checkpoint tensor {name!r} occurs in multiple shards")
+            seen.add(name)
+            if source_dtypes is not None:
+                source_dtypes[name] = metadata.get('dtype') if isinstance(metadata, Mapping) else None
+            unit = strip_weight_leaf(name)
+            projected = projection.checkpoint_to_live(name, multimodal=unit in selected_vision)
+            if (projected.outcome != MAPPED and
+                    (source_scope is None or source_scope.live_name(name) is None)):
+                continue
+            shape = metadata.get("shape") if isinstance(metadata, Mapping) else None
+            if not isinstance(shape, list) or any(
+                    isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0
+                    for dim in shape):
+                raise ValueError(f"{path}: invalid source shape for {name!r}: {shape!r}")
+            by_unit.setdefault(unit, []).append((name, tuple(shape)))
+            if shards is not None:
+                shards[name] = Path(path).name
+    return by_unit
 
 
 def source_checkpoint_bytes(model_path: str) -> tuple[int, dict[str, int]]:
@@ -868,13 +918,10 @@ def unit_wire_structure(entry, fmt, *, serving=None):
     """Read the recipe scope saved by allocation or supplied with a standalone row."""
     if serving is False:
         return None
-    if "_tessera_wire_structure" in entry:
-        structure = entry["_tessera_wire_structure"]
-    else:
-        lane = entry.get("_serving_lane_by_format", {}).get(fmt)
-        context = getattr(lane, "serving_context", None)
-        structure = getattr(context, "structure", None) or entry.get("unit_structure")
-        serving = serving or getattr(lane, "requires_serving_context", False)
+    lane = entry.get("_serving_lane_by_format", {}).get(fmt)
+    context = getattr(lane, "serving_context", None)
+    structure = getattr(context, "structure", None) or entry.get("unit_structure")
+    serving = serving or getattr(lane, "requires_serving_context", False)
     if serving and structure is None:
         raise ValueError(f"serving {fmt} requires a unit structure")
     return structure
@@ -884,7 +931,6 @@ class AssignmentByteAccount:
     """Count additive unit bytes and each emitted scale once per assignment."""
 
     def __init__(self):
-        self._scale_keys: set[str] = set()
         self._specs: dict[str, fr.FormatSpec] = {}
 
     def _spec(self, fmt):
@@ -897,15 +943,7 @@ class AssignmentByteAccount:
             return nvfp4_global_sidecar_bytes(
                 qname, shape,
                 weight_only=bool(entry.get(NVFP4_WEIGHT_ONLY_STATS_KEY, False)))
-        if spec is None and fr.format_family_of(fmt):
-            spec = self._spec(fmt)
-        if spec is None or spec.render_owner != "tessera" or not spec.static_activation_contract:
-            return 0
-        before = len(self._scale_keys)
-        self._scale_keys.update(spec.bits_for_shape_fn.input_scale_keys(
-            entry.get("_tessera_tensor_name", qname), shape,
-            unit_wire_structure(entry, fmt) or entry.get("unit_structure"), entry.get("_tessera_scale_module")))
-        return _ST_DTYPE_BYTES["F32"] * (len(self._scale_keys) - before)
+        return 0
 
     def unit_bytes(self, fmt, qname, entry, shape, *, spec=None, payload=None):
         if payload is None:
@@ -917,7 +955,7 @@ class AssignmentByteAccount:
         if payload is None:
             spec = spec or self._spec(fmt)
             payload = _unit_payload_bytes(
-                spec, shape, entry.get("_tessera_tensor_name", qname),
+                spec, shape, qname,
                 unit_wire_structure(entry, fmt) if spec.bits_for_shape_fn else None)
         return payload + self.sidecar_bytes(fmt, qname, entry, shape, spec=spec)
 
@@ -984,8 +1022,8 @@ def assignment_artifact_bytes(
     (``resolve_reencoded_source_bytes`` / ``check_floor_non_negative``) so a
     sweeping caller can name the rung it was pricing.
 
-    By default, each Tessera row supplies its recipe scope. Set serving=True
-    to require a structure on every Tessera row, or False to price research.
+    By default, each row supplies its recipe scope. Set serving=True
+    to require a structure on every row, or False to price research.
 
     Returns a dict: compatibility alias ``artifact_bytes``, explicit
     ``artifact_payload_bytes`` / ``artifact_byte_scope``, ``floor_bytes``,
@@ -1013,11 +1051,7 @@ def assignment_artifact_bytes(
     account = AssignmentByteAccount()
     canonical_memo: dict[str, str] = {}
     specs: dict[str, fr.FormatSpec] = {}
-    # Memoize per-(format, shape) and Tessera per-(format, shape, structure)
-    # base pricing across tens of thousands of MoE Linears (#1623); Tessera
-    # adds only the O(1) logical unit_id text-length delta per member.
     bytes_memo: dict[tuple[str, tuple[int, ...]], int] = {}
-    tessera_base_memo: dict[tuple[str, tuple[int, ...], str | None], tuple[int, int]] = {}
 
     def _canonical(fmt: str) -> str:
         if not canonicalize:
@@ -1046,23 +1080,13 @@ def assignment_artifact_bytes(
         if name not in specs:
             specs[name] = fr.get_format(name)
         spec = specs[name]
-        tensor = entry.get("_tessera_tensor_name", qname)
-        base_pricing = getattr(spec.bits_for_shape_fn, "base_unit_pricing", None)
-        if base_pricing is not None:
+        if getattr(spec.bits_for_shape_fn, "unit_bytes", None):
             structure = unit_wire_structure(entry, name, serving=serving)
-            tkey = (name, shape, structure)
-            if tkey not in tessera_base_memo:
-                tessera_base_memo[tkey] = base_pricing(shape, structure)
-            base_bytes, placeholder_len = tessera_base_memo[tkey]
-            payload = spec.bits_for_shape_fn.unit_bytes_from_base(
-                shape, tensor, base_bytes, placeholder_len)
-        elif getattr(spec.bits_for_shape_fn, "unit_bytes", None):
-            structure = unit_wire_structure(entry, name, serving=serving)
-            payload = _unit_payload_bytes(spec, shape, tensor, structure)
+            payload = _unit_payload_bytes(spec, shape, qname, structure)
         else:
             key = name, shape
             if key not in bytes_memo:
-                bytes_memo[key] = _unit_payload_bytes(spec, shape, tensor)
+                bytes_memo[key] = _unit_payload_bytes(spec, shape, qname)
             payload = bytes_memo[key]
         if name in SOURCE_PASSTHROUGH_FORMATS and qname in passthrough_spans:
             span = int(passthrough_spans[qname])
@@ -1081,7 +1105,7 @@ def assignment_artifact_bytes(
             body_quant += span
         else:
             name_bytes = getattr(spec.bits_for_shape_fn, "unit_name_bytes", None)
-            member_name_bytes = name_bytes(tensor, shape) if name_bytes else 0
+            member_name_bytes = name_bytes(qname, shape) if name_bytes else 0
             body_quant += payload + member_name_bytes
             unit_name_total += member_name_bytes
         body_quant += account.sidecar_bytes(name, qname, entry, shape, spec=spec)
