@@ -2137,11 +2137,11 @@ def prepare_cache(runner, data, *, capture, max_render_bytes, reader=None, file_
                                 anchors, source_weight=source_weight, calibration_source=calibration_source,
                                 projected_unit=projected.get(name), static_scales=scales,
                                 run_host_hash=run_host_hash))
+                            # Drain the read ahead before render window entry can fail.
+                            if pending is not None:
+                                wait((pending,))
                             for position, window in enumerate(windows):
                                 later = windows[position + 1] if position + 1 < len(windows) else ()
-                                # Drain the read ahead before render window entry can fail.
-                                if pending is not None:
-                                    wait((pending,))
                                 owner = (nullcontext() if policy is None else cache.resident_window(window,
                                     max_resident_bytes=max_render_bytes, max_workers=file_load_workers,
                                     max_load_buffer_bytes=policy['max_load_buffer_bytes'], release_file_pages=True))
@@ -2203,6 +2203,9 @@ def prepare_cache(runner, data, *, capture, max_render_bytes, reader=None, file_
                                         if render_hash is not None and not render_hash.cancel():
                                             wait((render_hash,))
                                         render_hash = resident = rendered = None
+                                    # The guard reads a quiet window, and its refusal unwinds one.
+                                    if pending is not None:
+                                        wait((pending,))
                                     if guard is not None:
                                         guard.check('after_joint_qualification_window:' + name)
                 finally:
