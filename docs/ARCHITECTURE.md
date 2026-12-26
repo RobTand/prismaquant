@@ -26549,7 +26549,8 @@ It reclaims drains by owner and attempt and keeps the drains for active or unkno
 See `eligible_hosts_for` in `prismaquant/dag_protocol.py`, `_shape` in `prismaquant/flux_jobs.py`
 and `FluxBackend.acquire_exclusive_lease` in `prismaquant/dag_flux_backend.py`.
 
-**Hosts.** `ResourceReq.per_host` states other cores or memory for one host, such as a small discrete card. The
+**Hosts.** `ResourceReq.per_host` states the cores and memory for each host. It can also name that host as the
+exclusive lease for a single-node job. The
 controller charges that amount, and the saved launch holds it. `HostCapacity.uma` states unified memory.
 `Node.colocate` names a parent whose host holds state on local storage. Such a node runs on that host, and before new
 work, so at most one chain keeps its state on a host.
@@ -26620,9 +26621,11 @@ operation. CPU stages run in the job. GPU stages start the pinned container. Eac
 part on the same host. The pilot admits the other shards. The final join also needs all state removal receipts.
 
 - The finished capture is a read-only input. Each digest of its manifest must be 64 lowercase hex digits.
-- Only the pilot units run before the depth gate. It needs live parity of layers 10, 20, 30, 39 and of the head on a
-  Spark and on celestia. Each layer needs a dense and a MoE measurement. The limits are `2^-8`, and `2^-7` for
-  `rel_teacher_pre_down`.
+- Only pilot units run before the depth gate. The default `depth_layers` are 2, 10, 20, 30 and 39.
+  A recipe can name distinct body layers. The gate always includes the head.
+  A Spark and celestia must use the same units from the same capture.
+  Each layer needs a dense and a MoE measurement. The limits are `2^-8` and `2^-7` for
+  `rel_teacher_pre_down`. All resident byte differences must be zero.
 - A unit has at most 16 experts, so each encode host can take it. An added host needs `host_evidence.v1` for its exact
   image and wheel. trixie encodes routed experts only.
 - The pool holds hard links to the accepted files. Its form is that of `pqx_b2_pool.read_pool`.
@@ -26630,6 +26633,48 @@ part on the same host. The pilot admits the other shards. The final join also ne
 - `prismaquant/pqx_dsv41_workers.py` runs in the pinned container. The sweep numerics and the encoder package of the
   capture are pinned files outside this checkout. The worker holds the expert Grams, the prices and the B2 sums. An edit
   of these needs a new bit comparison with the capture tree.
+
+**Routed prices (Option A).** The encoder verifies the Fisher markers, vectors, visits, counts and hashes before it selects a price.
+Only leaves with `.ffn.experts.` use `p_out=None` and `unit_price=true`. The label is `unit (routed policy)`.
+If all populations have zero contributions, the label keeps the verified visit count and the zero cotangent count.
+Shared experts, attention and other dense leaves keep the committed completion estimate. The head keeps the exact diagonal.
+Each of these leaves needs a positive signal and `unit_price=false`. The reader checks the exact label and Boolean.
+The node key includes the worker digest. Use a fresh plan, depth receipt and pool after a worker change.
+
+**Memory admission.** Supply qualified byte bounds in the pinned execution document under
+`memory_bounds[shape][host]` for each eligible GPU host. The shapes are `encode`, `head`, `parity`,
+`b2_forward` with retained state and `b2_reverse`. Each entry has two positive integer fields.
+`host_limit_bytes` (H) covers the whole job cgroup, including workers, staging, file cache and pinned RAM.
+`vram_limit_bytes` (U) bounds GPU memory outside the cgroup. Missing bounds stop planning.
+
+- A Spark books `ceil((H + U) / 2^30)` GiB. H must be below 91 GiB. The booking must be at most 108 GiB.
+  One physical GPU in the request reserves all four Flux shares (`gpu=4`). Live admission requires exclusive access.
+  Above 36 GiB the backend must own the fv1e drain and verify that no job runs there.
+  With live admission, `cpu_overflow.fv1e[host]` must also report all 9 cores and 72 GiB free.
+- A discrete host books `ceil(H / 2^30)` GiB and one GPU share. It checks VRAM separately against U.
+  CPU stages use `resources.memory_gib` (default 8 GiB). Local state removal uses `drop_memory_gib` (default 2 GiB).
+- The worker reads cgroup v2 `memory.peak` and the `file` field of `memory.stat`. The file pages already count in the peak.
+  It records both values, peak process RSS, peak GPU reservation, the combined charge and the booking in the hardware event.
+  The host checks the cgroup again after the container exits. Unit, parity and B2 part records carry the measurements.
+  The depth gate checks unit and parity records again. The B2 pilot checks both pinned parts and their sweep files.
+  Missing evidence, an inconsistent charge or an overrun stops expansion. A successful Flux exit alone cannot release work.
+
+**Paired L2 check (Astra condition 4).** When the plan includes L2, set `encode.paired_l2` to a file pin
+with `path` and `sha256`. The path starts at the recipe directory. The depth gate checks any supplied pin.
+The document has schema `dsv41.paired_l2.v1`, `draw_role` equal to `encode`, `plan_sha256`,
+`capture_manifest_sha256` and a `pairs` list. Include one pair per planned rate and row group for each leaf.
+
+| Evidence leaf | Pilot leaf | Rate menu |
+|---|---|---|
+| `model.layers.2.ffn.shared_experts.w1` | `layers.2.ffn.shared_experts.w1` | `shared` |
+| `model.layers.2.self_attn.wq_b` | `layers.2.attn.wq_b` | `attn` |
+
+Each pair has `leaf`, `rate`, `fisher` and `unit`. Both arms must have the same `grams_sha256`, `rows`
+and nonempty list of distinct `probe_seeds`. Score the half-open spans `[20, 28]` and `[28, 36]` separately.
+Each arm needs a Boolean `admitted` and a finite, nonnegative `token_loss`. Fisher admission must match the pilot.
+Hold the sweep if Fisher loses any rate that unit pricing admits. Sum losses only over rates that both arms admit.
+Hold if either leaf has a higher Fisher sum on both row groups. The depth receipt binds the evidence pin.
+The B2 pilot and the separate campaign and Fleet approvals still apply.
 
 **Parallel work in the unified DAG.** Each package keeps the serial order where it affects the result.
 

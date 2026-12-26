@@ -46266,6 +46266,7 @@ pq_py_library(
         "//:prismaquant/urtq_names",
         "//:prismaquant/urtq_spec",
         "@pq_pip//pytest",
+        "@pq_pip//torch",
     ],
 )
 
