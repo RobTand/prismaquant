@@ -12,7 +12,7 @@ from .dag_flux_backend import fleet_capacity
 from .dag_graph import CampaignGraph, Node, stage_of
 from .dag_protocol import ResourceReq, check, eligible_hosts_for
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
-from .pact_campaign_io import campaign_json, campaign_label, host_fleet, read_pin, require, write
+from .pact_campaign_io import campaign_json, campaign_label, host_fleet, pinned_bytes, read_pin, require, write
 
 SCHEMA = "prismaquant.g3_campaign.v1"
 TARGETS = ("g3_preflight", "g3_measure", "g3_compare")
@@ -31,6 +31,16 @@ def _read(ref):
     return read_pin(Path("/"), ref)
 
 
+class _Measurement:
+    """Supply the authenticated bytes to the G3 comparison reader."""
+
+    def __init__(self, ref):
+        self.ref = ref
+
+    def read_bytes(self):
+        return pinned_bytes(Path("/"), self.ref)
+
+
 def _binding(job, placement=None):
     binding = _read(job["staged_launch"])
     manifest = staged_launch.validate_binding(binding, placement=placement)
@@ -46,13 +56,17 @@ def _harness(base, job):
     require(isinstance(args, list) and all(isinstance(a, str) and a for a in args), "invalid launch_args")
     require(not any(a.split("=")[0] in {"--pilot", "--output-root", "--read-plan", "--read-plan-sha256", "--"}
                     for a in args), "G3 has no --pilot plan and owns its output and read plan")
-    modes = [a for a in args if a in ("--arm", "--arms", "--reader-smoke", "--real-arm-smoke")]
-    require(len(modes) == 1 and args.index(modes[0]) + 1 < len(args), "expected one phased G3 launch mode")
+    modes = ("--arm", "--arms", "--reader-smoke", "--real-arm-smoke")
+    require(sum(a in modes for a in args) == 1, "expected one phased G3 launch mode")
     for i, arg in enumerate(args):
-        if arg in ("--arm", "--arms", "--run-tag"):
-            require(i + 1 < len(args), f"missing value for {arg}")
-            for label in args[i + 1].split(","):
-                campaign_label(label)
+        option, sep, value = arg.partition("=")
+        if option in (*modes, "--run-tag"):
+            require(not sep or option == "--run-tag", f"pass {option} and its value separately")
+            require(sep or i + 1 < len(args), f"missing value for {option}")
+            value = value if sep else args[i + 1]
+            if option in ("--arm", "--arms", "--run-tag"):
+                for label in value.split(",") if option == "--arms" else [value]:
+                    campaign_label(label)
     plan = _pin(base, dict(path=job["read_plan"], sha256=job["read_plan_sha256"]))
     task = dict(job, staged_launch=_pin(base, job["staged_launch"]), read_plan=plan["path"])
     _binding(task, check.mapping(job["resources"], where="resources").get("placement", "portable"))
@@ -177,11 +191,10 @@ def graph(docs, out, until, capacities, *, fleet, documents, launcher, store):
     return CampaignGraph(nodes, root=Path(out) / "objects", prepare=prepare, accept=accept, store=store)
 
 
-def _measure(stage, spec, output, telemetry):
+def _measure(stage, spec, output, config, telemetry):
     from . import g3_v2 as runner, quality_stage as quality
 
     task = spec["task"]
-    config = _read(task["config"])
     preflight = stage == "g3_preflight"
     count = task["shards"]
     if count > 1:
@@ -192,20 +205,21 @@ def _measure(stage, spec, output, telemetry):
         facts = runner.preflight_g3(config)
         require(count <= facts["population"]["windows"], "more shards than G3 windows")
     elif stage == "g3_shard":
-        return runner.measure_g3(config, path, shard=(spec["index"], count))
+        shard = runner.measure_g3(config, path, shard=(spec["index"], count))
+        telemetry.work(units=len(shard["units"]))
+        return shard
     elif count > 1:
         facts = runner.join_g3(config, path, list(map(_read, spec["inputs"])))
     else:
         facts = runner.measure_g3(config, path)
+    if not preflight and count == 1:
+        telemetry.work(tokens=facts["population"]["positions"])
     metrics = facts.pop("metrics", {})
     result = dict(facts, schema=quality.SCHEMA, stage="g3_v2", artifacts=facts.get("artifacts", []),
                   configuration=dict(task["config"], schema=config["schema"]),
                   measurement=dict(status="preflight" if preflight else "succeeded", error=None,
                                    metric_kind=quality.STAGES["g3_v2"][1], metrics=metrics),
                   gate=quality.evaluate_criteria(metrics, None if preflight else config.get("criteria")))
-    with telemetry.span("verify"):
-        gate = quality.verify_result(result, config, config_sha256=task["config"]["sha256"])
-        require(gate["status"] != "failed", f"G3 criteria failed: {gate['failures']}")
     return result
 
 
@@ -240,15 +254,19 @@ def execute(stage, spec, output, telemetry):
             from .g3_v2 import _compare_g3
             arms = _read(inputs[0])["results"]
             refs = [arms[spec["pair"][k]] for k in ("pick", "baseline")]
-            for ref in refs:
-                _read(ref)
-            result = dict(pair=spec["pair"], measurements=refs, report=_compare_g3([Path(r["path"]) for r in refs]))
+            result = dict(pair=spec["pair"], measurements=refs, report=_compare_g3(map(_Measurement, refs)))
         elif stage == "g3_harness":
             result = _run_harness(task, output)
         elif "staged_launch" in task:
             result = dict(task=task, binding=_binding(task))
         else:
-            result = _measure(stage, spec, output, telemetry)
+            config = _read(task["config"])
+            result = _measure(stage, spec, output, config, telemetry)
+    if task and "config" in task and stage != "g3_shard":
+        from .quality_stage import verify_result
+        with telemetry.span("verify"):
+            gate = verify_result(result, config, config_sha256=task["config"]["sha256"])
+            require(gate["status"] != "failed", f"G3 criteria failed: {gate['failures']}")
     write(output, MANIFEST if "labels" in spec else RESULT, codec.encoded(result))
 
 

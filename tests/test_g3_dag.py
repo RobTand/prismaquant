@@ -1,6 +1,9 @@
 """G3 on the campaign controller. Four cores, 8 GiB, CPU arrays and a virtual Flux broker."""
 import json
 from pathlib import Path
+import runpy
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -113,7 +116,6 @@ def test_missing_runner(tmp_path, monkeypatch, broker, doc):
     assert read(tmp_path / "out" / tel.SUMMARY_FILE)["failed"]
 
 
-
 def test_shard_join(tmp_path, monkeypatch, broker, doc):
     doc["arms"]["one"]["shards"] = 2
     original = g3_v2.measure_g3
@@ -150,12 +152,31 @@ def test_harness_checks_ownership_before_dispatch(tmp_path, broker):
     job = doc["harness"]["smoke"]
     with pytest.raises(ValueError, match="pilot"):
         campaign(tmp_path, broker, dict(doc, harness=dict(smoke=dict(job, launch_args=["--pilot"]))))
+    for option in (["--run-tag=../../other"], ["--arm=../other"], ["--output-root=/tmp"]):
+        with pytest.raises(ValueError):
+            campaign(tmp_path, broker, dict(doc, harness=dict(smoke=dict(job, launch_args=job["launch_args"] + option))))
     with pytest.raises(ValueError, match="read plan"):
         campaign(tmp_path, broker, dict(doc, harness=dict(smoke=dict(job, read_plan_sha256="0" * 64))))
     job["staged_launch"] = put(tmp_path / "bad", dict(read(tmp_path / "binding"), allowed_tiers="ram"))
     with pytest.raises(ValueError, match="staged launch"):
         campaign(tmp_path, broker, doc)
     assert not broker.jobs
+
+
+def test_worker_resolves_both_harness_scripts_under_safe_path(tmp_path, monkeypatch, capfd):
+    """A v1 read contract is valid for staging. The G3 application needs a separate v2 plan."""
+    tool = runpy.run_path(str(Path(controller.__file__).resolve().parents[1] / "tools/pact_host_stage.py"))
+    monkeypatch.setitem(tool["_spec"], "pinned_tessera_mount", lambda *_: dict(source=str(tmp_path)))
+    (tmp_path / "tessera").mkdir()
+    (tmp_path / "tessera/__init__.py").touch()
+    _, env = tool["host_stage_command"]("run", ["--worker", "g3_harness", "request", "digest", "1"],
+                                       environ={}, executable=sys.executable)
+    assert env["PYTHONSAFEPATH"] == "1"
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    with pytest.raises(subprocess.CalledProcessError):
+        dag._run_harness(harness(tmp_path)["harness"]["smoke"], tmp_path / "output")
+    assert "the G3 read plan schema or phases are unsupported" in capfd.readouterr().out
 
 
 def test_harness_uses_the_staged_wrapper_and_resumes(tmp_path, monkeypatch, broker):
@@ -185,11 +206,12 @@ def test_gpu_shards_fill_both_admitted_hosts(tmp_path, broker, doc, monkeypatch)
     doc["arms"]["one"] = dict(put(tmp_path / "gpu", dict(read(ref["path"]), device="cuda")), shards=2)
     doc["execution"] = dict(python="/usr/bin/python3", eligible_hosts=["sparky", "sparklina"])
     original = g3_v2.measure_g3
-    monkeypatch.setattr(g3_v2, "measure_g3", lambda config, output, *, shard: dict(index=shard[0]))
+    monkeypatch.setattr(g3_v2, "measure_g3", lambda config, output, *, shard: dict(units=[[shard[0], {}]]))
     monkeypatch.setattr(g3_v2, "join_g3", lambda config, output, shards: original(dict(config, device="cpu"), output), raising=False)
     status = campaign(tmp_path, broker, doc)
     events = telemetry(tmp_path, status)
     scheduled = [job for job in broker.jobs.values() if "g3_shard" in job["args"]]
     assert {j["host"] for j in scheduled} == {"sparky", "sparklina"} and len({j["start"] for j in scheduled}) == 1
-    assert len([e for e in events if e["event"] == "hardware" and e["node"].startswith("g3_shard[")]) == 2
+    hardware = [e for e in events if e["event"] == "hardware" and e["node"].startswith("g3_shard[")]
+    assert [e["units"] for e in hardware] == [1, 1]
     assert status["nodes"]["g3_measure[one]"]["resources"]["gpus"] == 1
