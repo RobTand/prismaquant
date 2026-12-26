@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from copy import deepcopy
 from dataclasses import replace
+import functools
 import json
 import os
 from pathlib import Path
@@ -25,8 +26,8 @@ from prismaquant.dag_reconciler import ControllerLedger, Reconciler
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from prismaquant.pact_shard_planner import BUILTIN_FLEET, HOST_ROLES, HostEnvelope, LayerCostProfile
 from prismaquant.staged_manifest import publish_staged_json
-from tests.pact_campaign_checkout import put  # noqa: F401
-from tests.test_pact_campaign import stage1_bundle  # noqa: F401
+from tests.pact_campaign_checkout import campaign_checkout, put  # noqa: F401
+from tests.test_pact_campaign import GLM_IMAGE, QWEN4_ARCH, QWEN4_IMAGE, QWEN4_PLAN_IMAGE, stage1_bundle  # noqa: F401
 
 HANG = 60
 HELD_READS = jobs.held_reads
@@ -70,22 +71,34 @@ def kernel():
     return load_tessera_serving_runtime_pin().contract_sha256
 
 
-def held(root, *, numeric_class="sm_86", rate=1.05, image=IMAGE, kernel_sha=None, name="evidence.json"):
-    path = root / name
-    if not path.exists():
-        path.write_text("{}")
-    return dict(numeric_class=numeric_class, rate=rate, image=image, kernel=kernel_sha or kernel(),
-                evidence=dict(path=name, sha256=bytes_sha256hex(path.read_bytes())))
+def held(root, *, numeric_class="sm_86", rate=1.05, image=IMAGE, kernel_sha=None):
+    """One role claim. ``eligibility`` writes the evidence file that attests it."""
+    return dict(numeric_class=numeric_class, rate=rate, image=image, kernel=kernel_sha or kernel(), evidence=None)
+
+
+def evidence(host, role, **changes):
+    claim = host["qualifications"][role]
+    doc = dict(schema="prismaquant.host_evidence.v1", role=role, **{k: host.get(k) for k in (
+        "host", "platform", "device", "gpus", "shares_per_gpu", "uma", "device_bytes", "host_bytes")},
+        **{k: claim[k] for k in ("numeric_class", "rate", "image", "kernel")})
+    if claim["numeric_class"] != host["device"]:
+        doc["parity"] = dict(device=claim["numeric_class"], compared=4096, different=0)
+    return doc | changes
 
 
 def trixie(root, **changes):
     """The shape of an encode-only sm_86 card. The numbers are a fixture, not an admission."""
-    return dict(host="trixie", platform="x86_64-cuda", device="sm_86", gpus=1, cores=4, memory_gib=10,
+    return dict(host="trixie", platform="x86_64-cuda", device="sm_86", gpus=1, shares_per_gpu=1, cores=4, memory_gib=10,
                 device_bytes=9 << 30, host_bytes=9 << 30, uma=False, scratch=["/var/tmp", "ext4"],
                 qualifications=dict(encode=held(root))) | changes
 
 
 def eligibility(root, *hosts, name="eligibility.json", **changes):
+    hosts = [host | dict(qualifications={role: claim | dict(evidence=claim["evidence"] or {
+        k: v if k == "sha256" else Path(v).name for k, v in pinned(
+            root, f"{name}-{host['host']}-{role}-evidence.json", evidence(host, role)).items()})
+        if claim.keys() == {"numeric_class", "rate", "image", "kernel", "evidence"} else claim
+        for role, claim in host["qualifications"].items()}) for host in hosts]
     return pinned(root, name, dict(schema="prismaquant.host_eligibility.v1", generation=2, hosts=list(hosts)) | changes)
 
 
@@ -160,7 +173,7 @@ def test_eligibility_needs_complete_present_evidence(tmp_path):
     refused(good | dict(qualifications=dict(encode=encode, capture=encode)), "capture hosts have different numeric classes")
     ref = eligibility(tmp_path, good)
     assert "trixie" in pio.host_fleet(tmp_path, ref)
-    (tmp_path / "evidence.json").write_text('{"changed": 1}')
+    (tmp_path / "eligibility.json-trixie-encode-evidence.json").write_text('{"changed": 1}')
     with pytest.raises(ValueError, match="SHA-256"):
         pio.host_fleet(tmp_path, ref)
 
@@ -200,6 +213,12 @@ def test_stage_resources_admit_a_host_only_to_its_measured_role(tmp_path):
     for name in ("measure[a]", "stage4[a]", "capture", "stage1[x]"):
         with pytest.raises(ValueError, match="differs from eligible workers"):
             controller._stage_resources(pinned_profile, name, fleet=fleet, needs=needs)
+    # Astra P2: an explicit pin cannot send CPU work to a host that holds only GPU roles.
+    for name in ("solve", "price", "plan"):
+        with pytest.raises(ValueError, match="no CPU job"):
+            controller._stage_resources(pinned_profile, name, fleet=fleet)
+    encoder_join = dict(resources=dict(output_bytes=1), stages=dict(wire=dict(placement="host:trixie")))
+    assert controller._stage_resources(encoder_join, "wire", fleet=fleet).placement == "portable"  # The CPU join stays home.
     # A capture image that differs from the measured one withdraws the qualification.
     capture = pio.host_fleet(tmp_path, eligibility(tmp_path, spark3(tmp_path, capture=encoder), name="capture.json"))
     for image, admitted in ((IMAGE, {*SPARKS, "spark3"}), (OTHER, set(SPARKS))):
@@ -230,9 +249,10 @@ def test_wire_rows_bind_a_discrete_encoder_by_memory_and_pin_its_document(tmp_pa
 
     plan, row = plan_row()
     assert row["eligible"] == {"aarch64-cuda": SPARKS, "x86_64-cuda": ("trixie",)}
+    assert row["placement"] == dict(placement="gpu", allowed_hosts=list(SPARKS))  # The logical row holds generation 1 alone.
     assert plan_row(rows=8192, cols=32768)[1]["eligible"] == {"aarch64-cuda": SPARKS}  # 26 GB do not fit the card.
     bind = controller._bind_eligibility(dict(trixie=ref), jobs.wire_dispatch(
-        row.pop("eligible"), row.pop("moe_peak"), jobs.wire_hosts(fleet, ("aarch64-cuda", "x86_64-cuda"), plan)))
+        row.pop("eligible"), row.pop("moe_peak"), jobs.wire_hosts(fleet, ("aarch64-cuda", "x86_64-cuda"), plan, {})))
     request = dict(name="wire[x]", spec=dict(row=row))
     card, spark = (bind(deepcopy(request), (host,))["spec"] for host in ("trixie", "sparky"))
     assert card["host_eligibility"] == ref and card["row"]["platform"] == "x86_64-cuda"
@@ -254,6 +274,115 @@ def test_wire_rows_bind_a_discrete_encoder_by_memory_and_pin_its_document(tmp_pa
             controller._check_worker_inputs(stage, good | bad)
 
 
+def all_roles(root, **changes):
+    capture = held(root, numeric_class="sm_121", kernel_sha="eager")
+    return dict(capture=capture, probe=capture) | dict.fromkeys(("encode", "timing", "serving"), held(root, numeric_class="sm_121")) | changes
+
+
+@pytest.fixture
+def body(tmp_path, monkeypatch):
+    """A dense and a routed block, through the real ``controller._graph``."""
+    from prismaquant import pact_campaign_plan
+
+    units = {f"e{i}": dict(expert=i, rows=512, cols=2048) for i in range(4)}
+    topology = pinned(tmp_path, "body-topology.json", dict(blocks=[
+        dict(module="moe", members=list(units), layer_index=0, candidate_formats=[["f", "f"]])]))
+
+    def graph(producers, refs=None, until="stage1", **docs):
+        environment = dict(capture=dict(image=IMAGE), serving=dict(image=IMAGE))
+        if producers:
+            environment["producers"] = dict.fromkeys(producers, IMAGE)
+        plan = dict(topology_sha256=topology["sha256"], stacks={"moe": {}}, fixed_members={}, tensor_parallel=1,
+                    expert_units=units, environment=environment, embedding=dict(formats=["f"], owner="embed", entries=[]))
+        monkeypatch.setattr(pact_campaign_plan, "campaign_plan_documents", lambda *_: (deepcopy(plan), controller._doc(topology)))
+        execution = dict(resources=dict(output_bytes=1), python="/py") | docs.pop("execution", {})
+        if refs:
+            execution["host_eligibility"] = refs
+        draw = dict(wire=dict(experts_per_shard=4), stage1=dict(experts_per_shard=4)) | docs.pop("draw", {})
+        run = controller._graph(dict(plan={}, draw=draw, execution=execution) | docs, tmp_path / "out", until)
+        run.outputs = dict(plan=dict(plan_inputs=dict(path="/plan", sha256=codec.sha256(plan)), topology=topology),
+                           capture=dict(hessian_reference=dict(path="/fit", sha256="2" * 64)))
+        return run
+
+    return graph
+
+
+WIRE, STAGE1 = "wire[wire-moe-0-4]", "stage1[b2-moe-0-4]"
+
+
+def bind_rows(graph):
+    bound = {}
+    for name in ("plan", "capture", WIRE):
+        bound[name] = graph.bind(name, bound, graph.outputs)
+    accepted = graph.outputs | {WIRE: {"shard/moe-0-4": dict(path="/w", sha256="1" * 64)}}
+    return bound[WIRE], graph.bind(STAGE1, bound, accepted)
+
+
+@pytest.mark.parametrize("producers", [("aarch64-cuda", "x86_64-rocm"), ("aarch64-cuda",), ()])
+def test_an_appended_host_changes_no_node_key_and_no_saved_attempt(tmp_path, body, producers):
+    """Neon P0-1 and Astra P2, through the real graph: generation 1, then spark3, then spark4 and a second Radeon."""
+    encoder = spark3(tmp_path, **all_roles(tmp_path))
+    radeon = trixie(tmp_path, host="radeon", platform="x86_64-rocm", device="gfx1201", scratch=["/tmp", "tmpfs"],
+                    qualifications=dict(encode=held(tmp_path, numeric_class="gfx1201")))
+    second = eligibility(tmp_path, encoder, name="g2.json")
+    third = eligibility(tmp_path, encoder | dict(host="spark4"), radeon, name="g3.json", generation=3)
+    graphs = [body(producers, refs) for refs in (None, second, [second, third])]
+    rows_ = [bind_rows(g) for g in graphs]
+    for wire, stage1 in rows_[1:]:
+        assert (wire.spec.node_key, wire.request) == (rows_[0][0].spec.node_key, rows_[0][0].request)
+        assert (stage1.spec.node_key, stage1.request) == (rows_[0][1].spec.node_key, rows_[0][1].request)
+    # The generation 1 bytes are those of the release before host documents, so its accepted wires stay valid too.
+    row = rows_[0][0].request["spec"]["row"]
+    assert row == dict(name="wire-moe-0-4", inputs=dict(block="moe", start=0, end=4)) | (
+        dict(placement=dict(placement="gpu", allowed_hosts=[*SPARKS, "celestia"])) if len(producers) == 2 else
+        dict(platform="aarch64-cuda", placement=pio.SPARK_PLACEMENT))
+    # Only the scheduling data grows.
+    capacity = adapter.fleet_capacity(pio.host_fleet(tmp_path, [second, third]))
+    assert {"spark3", "spark4"} <= set(adapter.eligible_hosts_for(graphs[2].nodes[WIRE].resource_req, capacity))
+    # An attempt on a built-in host repeats its bytes in every generation. One on an added host binds only that host.
+    first, _, last = ((g.nodes[WIRE], w) for g, (w, _) in zip(graphs, rows_))
+    assert last[1].on_hosts(last[0], 1, ("sparky",)).request == first[1].on_hosts(first[0], 1, ("sparky",)).request
+    spec = last[1].on_hosts(last[0], 1, ("spark3",)).request["spec"]
+    assert (spec["host_eligibility"], spec["qualified_host"], spec["row"]["placement"]["allowed_hosts"]) == (second, "spark3", ["spark3"])
+    assert "spark4" not in codec.text(spec)
+
+
+def test_an_added_host_joins_every_stage_of_its_roles_and_explicit_pins_hold(tmp_path, body):
+    """Neon P1-2: the generation 1 list leaked into these stages, and an explicit pin was overwritten."""
+    ref = eligibility(tmp_path, spark3(tmp_path, **all_roles(tmp_path)))
+    capacity = adapter.fleet_capacity(pio.host_fleet(tmp_path, ref))
+    docs = dict(measurement=dict(canary="base", arms={"base": {}}, export=dict(device="cuda")),
+                draw={"wire-embedding": dict(measurement=dict(device="cuda"))})
+
+    def nodes(**stages):
+        return body((), ref, until="stage2", execution=dict(stages=stages), **deepcopy(docs)).nodes
+
+    names = ("capture", WIRE, STAGE1, "wire-embedding", "export-arm[base]", "measure[base]")
+    for name in names:
+        assert set(adapter.eligible_hosts_for(nodes()[name].resource_req, capacity)) == {*SPARKS, "spark3"}, name
+        for host in ("spark3", "sparky"):
+            req = nodes(**{name: dict(placement=f"host:{host}")})[name].resource_req
+            assert adapter.eligible_hosts_for(req, capacity) == (host,), name
+        with pytest.raises(ValueError, match="differs from eligible workers|no worker"):
+            nodes(**{name: dict(placement="host:celestia")})
+    # A stage-wide pin to a CPU host places the join. The rows keep their own hosts.
+    joined = nodes(wire=dict(placement="host:dl380g10"))
+    assert joined["wire"].resource_req.placement == "host:dl380g10"
+    assert set(adapter.eligible_hosts_for(joined[WIRE].resource_req, capacity)) == {*SPARKS, "spark3"}
+    # Generation 1 honors an explicit pin also, and it still knows no added host.
+    pin = dict(stages={STAGE1: dict(placement="host:sparky")})
+    assert body((), execution=pin).nodes[STAGE1].resource_req.placement == "host:sparky"
+    with pytest.raises(ValueError, match="no worker"):
+        body((), execution=dict(stages={STAGE1: dict(placement="host:spark3")}))
+    # A planned Stage 1 row keeps the host that its plan sized. A pool that holds the host agrees, another host refuses.
+    profile = dict(resources=dict(output_bytes=1), stages=dict(stage1=dict(placement="aarch64")))
+    planned = lambda: controller._stage_resources(profile, "stage1[x]", "host:sparky", ["sparky"])
+    assert planned().placement == "host:sparky"
+    profile["stages"]["stage1"]["placement"] = "host:sparklina"
+    with pytest.raises(ValueError, match="excludes its planned host sparky"):
+        planned()
+
+
 def test_a_host_that_adds_nothing_keeps_the_logical_attempt():
     """An accepted node stays valid when a later generation adds a host."""
     node = Node(("w",), resource_req=ResourceReq(gpus=1), bind_host=controller._bind_eligibility(dict(spark3=dict(path="/e", sha256="0" * 64)), None))
@@ -268,25 +397,259 @@ def test_a_host_that_adds_nothing_keeps_the_logical_attempt():
     assert replace(bound, request=request).on_hosts(typed, 1, ("sparky",)).request["revision"] is True
 
 
-def test_container_host_check_reads_only_the_admitted_role(tmp_path, monkeypatch):
-    host = tmp_path / "flux-hostname"
-    host.write_text("spark3\n")
-    monkeypatch.setattr(pio, "SPARK_HOST_FILE", host)
+@pytest.fixture
+def container(tmp_path, monkeypatch):
+    """A container on an added host. ``start`` sets its host, its launcher command and its one mounted document."""
+    root = tmp_path / "run"
+    root.mkdir()
+    monkeypatch.setattr(pio, "SPARK_HOST_FILE", root / "flux-hostname")
     monkeypatch.setattr(pio.socket, "gethostname", lambda: "container")
     checked = []
     monkeypatch.setattr(pio, "readonly_files", checked.extend)
-    with pytest.raises(ValueError, match="require a Spark"):
+
+    def start(host, operation=None, role=None, ref=None, *, digest=None):
+        for path in root.iterdir():
+            path.unlink()
+        pio.SPARK_HOST_FILE.write_text(host + "\n")
+        monkeypatch.setattr(pio.sys, "orig_argv", ["python3", "-m", "prismaquant.pact_campaign", operation, "spec", "out"]
+                            if operation else ["python3", "-m", "pytest"])
+        if ref:
+            pio.host_eligibility_file(role, digest or ref["sha256"]).write_bytes(Path(ref["path"]).read_bytes())
+
+    return SimpleNamespace(start=start, checked=checked, root=root)
+
+
+def test_container_admits_only_the_role_of_its_operation(tmp_path, container, monkeypatch):
+    """Astra P1-3: an encode-only host with its own document must fail every Stage 2 and Stage 4 check."""
+    refused = pytest.raises(ValueError, match="require a Spark")
+    encode = eligibility(tmp_path, spark3(tmp_path, encode=held(tmp_path, numeric_class="sm_121")))
+    container.start("spark3", "wire-mtp", "encode", encode)
+    pio.require_spark_host()
+    pio.require_worker_host(dict(pio.WIRE_PLACEMENT["aarch64-cuda"]))  # A copied placement decides like the original.
+    assert pio.host_eligibility_file("encode", encode["sha256"]) in container.checked
+    for operation in ("stage2", "stage4", "stage1", "capture-hessians", "capture-routes", "unknown", None):
+        container.start("spark3", operation, "encode", encode)
+        with refused:
+            pio.require_spark_host()
+    container.start("spark3", "stage4", "serving", encode)  # The document has no such role.
+    with refused:
         pio.require_spark_host()
-    ref = eligibility(tmp_path, spark3(tmp_path, encode=held(tmp_path, numeric_class="sm_121")))
-    serving = pio.host_eligibility_file("serving")
-    serving.write_bytes(Path(ref["path"]).read_bytes())
-    with pytest.raises(ValueError, match="require a Spark"):
-        pio.require_spark_host()  # The controller admitted a serving job, and the document has no such role.
-    serving.rename(pio.host_eligibility_file("encode"))
-    pio.require_worker_host(pio.WIRE_PLACEMENT["aarch64-cuda"])
-    assert pio.host_eligibility_file("encode") in checked
-    with pytest.raises(ValueError, match="gfx1201"):
-        pio.require_worker_host(pio.WIRE_PLACEMENT["x86_64-rocm"])
+    container.start("spark3", "wire-mtp", "encode", encode, digest="0" * 64)  # Another document than the launcher bound.
+    with refused:
+        pio.require_spark_host()
+    both = eligibility(tmp_path, spark3(tmp_path, encode=held(tmp_path, numeric_class="sm_121"),
+                                        serving=held(tmp_path, numeric_class="sm_121")), name="both.json")
+    container.start("spark3", "wire-mtp", "encode", both)
+    pio.host_eligibility_file("serving", both["sha256"]).write_bytes(Path(both["path"]).read_bytes())
+    with refused:  # Two mounted roles are ambiguous.
+        pio.require_spark_host()
+    container.start("spark3", "stage4", "serving", both)
+    pio.require_spark_host()
+    monkeypatch.setenv("PACT_IMAGE_DIGEST", IMAGE.partition("@")[2])
+    pio.require_spark_host()
+    monkeypatch.setenv("PACT_IMAGE_DIGEST", OTHER.partition("@")[2])
+    with refused:  # The container runs another image than the qualified one.
+        pio.require_spark_host()
+    container.start("spark3")
+    with refused:
+        pio.require_spark_host()
+    container.start("sparky")
+    pio.require_spark_host()  # A built-in Spark needs no document.
+
+
+def test_an_x86_encoder_passes_the_wire_check_of_its_own_platform(tmp_path, container):
+    """Neon P1-1: no AArch64 rule and no object identity decides for an added x86_64-cuda encoder."""
+    ref = eligibility(tmp_path, trixie(tmp_path))
+    container.start("trixie", "wire-shard", "encode", ref)
+    pio.require_wire_host("x86_64-cuda")
+    for platform, reason in (("aarch64-cuda", "require a Spark"), ("x86_64-rocm", "gfx1201")):
+        with pytest.raises(ValueError, match=reason):
+            pio.require_wire_host(platform)
+        with pytest.raises(ValueError, match=reason):
+            pio.require_worker_host(pio.WIRE_PLACEMENT[platform])
+    container.start("celestia")
+    pio.require_wire_host("x86_64-rocm")
+    with pytest.raises(ValueError, match="x86_64-cuda producer"):
+        pio.require_wire_host("x86_64-cuda")
+    capture = eligibility(tmp_path, trixie(tmp_path, qualifications=dict(capture=held(tmp_path, numeric_class="sm_121"))), name="c.json")
+    container.start("trixie", "capture-hessians", "capture", capture)
+    pio.require_spark_host()
+
+
+def test_a_document_must_state_its_shares_and_a_consistent_host(tmp_path):
+    """Astra P1-4, Fable P2-4 and Neon P2-3."""
+    good = spark3(tmp_path, encode=held(tmp_path, numeric_class="sm_121"))
+    names = iter(range(99))
+
+    def refused(change, error, drop=()):
+        host = {k: v for k, v in (good | change).items() if k not in drop}
+        with pytest.raises(ValueError, match=error):
+            pio.host_fleet(tmp_path, eligibility(tmp_path, host, name=f"bad-{next(names)}.json"))
+
+    refused({}, "incomplete or unknown", drop=("shares_per_gpu",))  # A silent default reserved one of four shares.
+    refused({}, "needs shared_memory_gib", drop=("shared_memory_gib",))
+    for key in ("gpus", "cores", "memory_gib", "shares_per_gpu", "shared_memory_gib"):
+        for bad in (0, -5, True, 1.5):
+            refused({key: bad}, key)
+    for bad in ("", "aarch64", "aarch64-metal"):
+        refused(dict(platform=bad), "platform")
+    refused(dict(device="gfx1201"), "device")
+    refused(dict(exclusive_pools="gb10"), "exclusive_pools must be a list")
+    for bad in ("ab", ["/tmp"], ["tmp", "ext4"], ["/tmp/..", "ext4"]):
+        refused(dict(scratch=bad), "scratch")
+
+
+def test_evidence_attests_every_claim(tmp_path):
+    """Astra P1-5 and Fable P2-4: ``{}`` and an unrelated file admitted any claim."""
+    host = spark3(tmp_path, timing=held(tmp_path, numeric_class="sm_121"))
+    names = iter(range(99))
+
+    def admit(doc, host=host, base=tmp_path):
+        ref = pinned(base, f"evidence-{next(names)}.json", doc)
+        claim = host["qualifications"]["timing"] | dict(evidence=dict(path=os.path.relpath(ref["path"], tmp_path), sha256=ref["sha256"]))
+        return pio.host_fleet(tmp_path, eligibility(tmp_path, host | dict(qualifications=dict(timing=claim)), name=f"doc-{next(names)}.json"))
+
+    whole = evidence(host, "timing")
+    assert "spark3" in admit(whole | dict(raw_rates=[1.0, 1.1]))
+    for bad in ({}, [], dict(schema="v0")):
+        with pytest.raises(ValueError, match="timing evidence"):
+            admit(bad)
+    for key in whole:
+        for doc in ({k: v for k, v in whole.items() if k != key}, whole | {key: "other"}):
+            with pytest.raises(ValueError, match=f"does not attest {key}"):
+                admit(doc)
+    with pytest.raises(ValueError, match="does not attest shares_per_gpu"):
+        admit(whole | dict(shares_per_gpu=4.0))
+    # Another device joins a numeric class only with an exact parity count.
+    other = host | dict(device="sm_86")
+    attested = evidence(other, "timing")
+    assert "spark3" in admit(attested, other)
+    for parity in (None, {}, dict(device="sm_120", compared=1, different=0), dict(device="sm_121", compared=1, different=1),
+                   dict(device="sm_121", compared=0, different=0), dict(device="sm_121", compared=1, different=False)):
+        with pytest.raises(ValueError, match="parity|different|compared"):
+            admit(attested | dict(parity=parity), other)
+    outside = tmp_path.parent / f"{tmp_path.name}-outside"
+    outside.mkdir()
+    with pytest.raises(ValueError, match="outside the directory"):
+        admit(whole, base=outside)
+
+
+def test_a_request_must_fit_the_measured_memory(tmp_path):
+    """Astra P1-5: one usable byte with 108 GiB of scheduler memory passed a 24 GiB request."""
+    needs, names = dict(image=IMAGE, kernel=kernel()), iter(range(99))
+
+    def hosts(host, **request):
+        fleet = pio.host_fleet(tmp_path, eligibility(tmp_path, host, name=f"memory-{next(names)}.json"))
+        req = controller._stage_resources(dict(resources=dict(output_bytes=1) | request), "stage4[a]", fleet=fleet, needs=needs)
+        return set(adapter.eligible_hosts_for(req, adapter.fleet_capacity(fleet)))
+
+    claim = dict(serving=held(tmp_path, numeric_class="sm_121"))
+    unified = spark3(tmp_path, **claim)
+    for size, admitted in ((24 << 30, True), ((24 << 30) - 1, False), (1, False)):
+        assert ("spark3" in hosts(unified | dict(device_bytes=size), memory_gib=24)) is admitted
+    assert "spark3" not in hosts(unified | dict(device_bytes=100 << 30), memory_gib=24, device_memory_gib=101)
+    with pytest.raises(ValueError, match="spark3 has too little measured memory"):
+        hosts(unified | dict(device_bytes=1), memory_gib=24, placement="host:spark3")
+    # Host memory and scheduler memory cannot stand for the memory of a discrete device.
+    card = trixie(tmp_path, qualifications=claim)
+    for request, admitted in ((dict(device_memory_gib=9), True), (dict(device_memory_gib=10), False), ({}, False),
+                              (dict(device_memory_gib=9, memory_gib=10), False)):
+        assert ("trixie" in hosts(card, **dict(memory_gib=9) | request)) is admitted, request
+
+
+@pytest.fixture
+def launch(tmp_path, campaign_checkout, put, monkeypatch):  # noqa: F811
+    """Emit the one real job row of an operation with ``jobs.jobs``. Return its image and its mounts by target."""
+    topology = put("jobs-topology", dict(blocks=[dict(module="q", members=["q"], layer_index=0, candidate_formats=[["f", "f"]])]))
+    config = put("model/config.json", dict(architectures=[QWEN4_ARCH]))
+    names = iter(range(99))
+
+    def run(stage, serving=QWEN4_PLAN_IMAGE, override=None, *, producers=None, row=None, **spec):
+        environment = dict(capture=dict(image=GLM_IMAGE), serving=dict(image=serving, packages={}))
+        if producers:
+            environment["producers"] = producers
+        plan = dict(model=str(tmp_path / "model"), config_sha256=config["sha256"], topology_sha256=topology["sha256"], tensor_parallel=1,
+                    stacks={}, fixed_members={}, shared_files={}, architectures=[QWEN4_ARCH], environment=environment,
+                    mtp_plan=dict(members={}, formats={}))
+        number = next(names)
+        spec = dict(stage=stage, work_dir=str(tmp_path / f"work-{number}"), measurement={}, topology=topology,
+                    plan_inputs=pinned(tmp_path, f"jobs-plan-{number}.json", plan)) | spec
+        if override:
+            spec["environment"] = pinned(tmp_path, f"jobs-env-{number}.json", environment | dict(serving=dict(image=override, packages={})))
+        if stage in ("stage2", "stage4"):
+            spec["arms"] = dict(a=dict(checkpoint=str(tmp_path / "model")))
+        monkeypatch.setattr(controller.socket, "gethostname", lambda: spec.get("qualified_host", "sparky"))
+        controller._check_worker_inputs({"wire-shard": "wire"}.get(stage, stage), dict(spec) | (dict(row=row) if row else {}))
+        out = tmp_path / f"jobs-{number}"
+        jobs.jobs(spec, tmp_path, out, out, shard_row=row)
+        job, = json.loads((out / "jobs.json").read_bytes())
+        container = json.loads(job["argv"][job["argv"].index("--spec") + 1])["container"]
+        return SimpleNamespace(image=container["image"], mounts={m["target"]: m for m in container["mounts"]}, plan=plan, spec=spec, job=job)
+
+    return run
+
+
+def test_a_host_qualifies_for_the_final_image_of_its_operation(tmp_path, launch):
+    """Astra P1-2: Stage 4 launched an upgraded image on a host that was measured with the plan image."""
+    @functools.cache
+    def document(image, role):
+        return dict(qualified_host="spark3", host_eligibility=eligibility(tmp_path, spark3(tmp_path, **{
+            role: held(tmp_path, image=image, numeric_class="sm_121")}), name=f"{image[-8:]}-{role}.json"))
+
+    old, new = (document(image, "serving") for image in (QWEN4_PLAN_IMAGE, QWEN4_IMAGE))
+    assert launch("stage4", QWEN4_IMAGE, **new).image == QWEN4_IMAGE
+    upgraded = launch("stage4", override=QWEN4_IMAGE, **new)
+    assert upgraded.image == QWEN4_IMAGE
+    target = str(pio.host_eligibility_file("serving", new["host_eligibility"]["sha256"]))
+    assert upgraded.mounts[target] == dict(source=new["host_eligibility"]["path"], target=target, readonly=True)
+    for spec in (dict(override=QWEN4_IMAGE, **old), new):
+        with pytest.raises(ValueError, match="spark3 is not qualified for serving.*another image"):
+            launch("stage4", **spec)
+    # wire-mtp runs the serving image, although its platform also has a producer image. Only wire-shard runs the latter.
+    producers = {"aarch64-cuda": GLM_IMAGE}
+    row = dict(name="wire-q-0-1", inputs=dict(block="q", start=0, end=1), platform="aarch64-cuda", placement=pio.SPARK_PLACEMENT)
+    assert launch("wire-mtp", QWEN4_IMAGE, producers=producers, **document(QWEN4_IMAGE, "encode")).image == QWEN4_IMAGE
+    assert launch("wire-shard", QWEN4_IMAGE, producers=producers, row=row, experts_per_shard=1, **document(GLM_IMAGE, "encode")).image == GLM_IMAGE
+    with pytest.raises(ValueError, match="another image"):
+        launch("wire-mtp", QWEN4_IMAGE, producers=producers, **document(GLM_IMAGE, "encode"))
+    with pytest.raises(ValueError, match="another image"):
+        launch("wire-shard", QWEN4_IMAGE, producers=producers, row=row, experts_per_shard=1, **document(QWEN4_IMAGE, "encode"))
+    # The controller resolves the same image from the recipe section of the stage.
+    env = pinned(tmp_path, "controller-env.json", dict(serving=dict(image=QWEN4_IMAGE)))
+    plan = upgraded.plan
+    docs = dict(selection=dict(stage4=dict(environment=env)), measurement=dict(export=dict(environment=env), measure={}), draw={})
+    for stage, image in (("stage4", QWEN4_IMAGE), ("export-arm", QWEN4_IMAGE), ("measure", QWEN4_PLAN_IMAGE),
+                         ("wire-mtp", QWEN4_PLAN_IMAGE), ("capture", GLM_IMAGE), ("stage1", GLM_IMAGE)):
+        assert pio.effective_image(plan, controller._launch_options(docs, stage), stage) == image, stage
+
+
+def test_an_added_x86_host_gets_x86_engines(tmp_path, launch, monkeypatch):
+    """Neon P1-1: an x86_64 container received the AArch64 engines, and a Stage 1 row the AArch64 platform."""
+    claim = held(tmp_path, numeric_class="sm_121", image=GLM_IMAGE, kernel_sha="eager")
+    ref = eligibility(tmp_path, trixie(tmp_path, qualifications=dict(capture=claim, probe=claim)))
+    def engines(run):
+        return {arch for arch in ("aarch64", "x86_64") if any(f"/rust-bins/{arch}/" in target for target in run.mounts)}
+
+    draw = dict(measurement=dict(fit_ids=token_file(tmp_path, "fit", 16)))
+    assert engines(launch("capture-hessians", **draw)) == {"aarch64"}
+    added = launch("capture-hessians", host_eligibility=ref, qualified_host="trixie", **draw)
+    assert engines(added) == {"x86_64"} and (added.job["placement"], added.job["allowed_hosts"]) == ("host:trixie", ["trixie"])
+    # The binding gives an unplanned Stage 1 row the platform of its chosen host. A planned row has it from the start.
+    row = dict(name="b2-q-0-1", inputs=dict(block="q", start=0, end=1), platform="aarch64-cuda", placement=pio.SPARK_PLACEMENT)
+    bind = controller._bind_eligibility(dict(trixie=ref), None, dict(trixie="x86_64-cuda"))
+    bound = bind(dict(spec=dict(row=deepcopy(row))), ("trixie",))["spec"]
+    assert (bound["row"]["platform"], bound["row"]["placement"]["placement"], bound["qualified_host"]) == ("x86_64-cuda", "host:trixie", "trixie")
+    assert bind(dict(spec=dict(row=deepcopy(row))), ("sparky",)) == dict(spec=dict(row=row))
+    profile = pinned(tmp_path, "x86-profile.json", dict(plan_inputs_sha256="0" * 64, boundary_slot_bytes=1, layers=[
+        dict(forward_s=1, reverse_s=1, score_s=1)], hosts=[dict(name="trixie", device_bytes=9 << 30, host_bytes=9 << 30, uma=False)]))
+    plan = dict(stacks={}, fixed_members={}, expert_units={}, topology_sha256="0" * 64, environment=dict(capture=dict(image=GLM_IMAGE)))
+    planned, = jobs.shard_rows(dict(stage="stage1", plan_inputs=dict(sha256="0" * 64), topology=dict(sha256="0" * 64), measurement={},
+                                    stage1_planning=profile, experts_per_shard=1), tmp_path, plan, dict(blocks=[dict(
+        module="layers.0.x", members=["u"], layer_index=0, candidate_formats=[["f", "f"]])]), scheduled=True, fleet=pio.host_fleet(tmp_path, ref))
+    assert (planned["platform"], planned["placement"]["placement"]) == ("x86_64-cuda", "host:trixie")
+    with pytest.raises(ValueError, match="not the qualified host"):
+        monkeypatch.setattr(controller.socket, "gethostname", lambda: "sparky")
+        controller._check_worker_inputs("capture", dict(host_eligibility=ref, qualified_host="trixie"))
 
 
 def test_stage1_profile_cannot_exceed_the_measured_memory(tmp_path):
@@ -329,6 +692,12 @@ def native(tmp_path, monkeypatch):
             return subprocess.CompletedProcess(args, 0, text, "")
         if args[0] == "job":
             raise subprocess.TimeoutExpired("job", 30)
+        if args == ["kvs", "get", "resource.R"]:
+            return subprocess.CompletedProcess(args, 0, json.dumps(dict(version=1, execution=dict(
+                nodelist=["dl380g10", "spark3", "trixie"], R_lite=[dict(rank="0", children=dict(core="0-39")), dict(
+                    rank="1", children=dict(core="0-9", gpu="0-3")), dict(rank="2", children=dict(core="4-7", gpu="0"))]))), "")
+        if args[0] == "hostlist":
+            return subprocess.CompletedProcess(args, 0, args[-1].replace(",", " "), "")
         assert args[0] == "submit"
         with state.lock:
             state.calls.append(args)
@@ -363,11 +732,49 @@ def test_named_host_launch_is_self_contained(native, tmp_path):
     assert flux.FluxResources(**saved).launch_fields() == saved and saved["scratch"] == ["/var/tmp", "ext4"]
     with pytest.raises(ValueError, match="no worker"):
         native.backend.submit(replace(task, node_key="b" * 64), after=())  # The default generation does not know it.
+    assert saved["gpu_lock"] is True and flux.scheduled_gpu_shares("trixie") == 1
+    for bad in (dict(gpu_lock=True), dict(gpu_lock=1, scratch=("/t", "xfs"))):
+        with pytest.raises(ValueError, match="gpu_lock"):
+            flux.FluxResources(1, 1, 1, 60, "host:x", **bad)
     for placement, nodes, scratch in (("portable", 1, ("/t", "xfs")), ("host:sparky", 1, ("/t", "xfs")), ("host:a,b", 2, ("/t", "xfs")),
                                       ("host:x", 1, ("t", "xfs")), ("host:x", 1, ("/t/..", "xfs")), ("host:x", 1, ("/t", "x f")),
                                       ("host:x;y", 1, ("/t", "xfs")), ("host:x", 1, None)):
         with pytest.raises(ValueError):
             flux.FluxResources(1, 1, 0, 60, placement, nodes, scratch)
+
+
+def test_concurrent_shares_of_an_added_host_hold_no_common_lock(native, tmp_path):
+    """Neon P1-5: only a host with one GPU share needs the host lock."""
+    for gpus, shares, locked in ((1, 1, True), (1, 4, False), (2, 1, False)):
+        host = spark3(tmp_path, encode=held(tmp_path, numeric_class="sm_121")) | dict(gpus=gpus, shares_per_gpu=shares)
+        fleet = pio.host_fleet(tmp_path, eligibility(tmp_path, host, name=f"lock-{gpus}-{shares}.json"))
+        backend = adapter.FluxBackend(tmp_path / "source", tmp_path / f"records-{gpus}-{shares}", fleet=fleet)
+        task = JobSpec("a" * 64, ("encode",), ResourceReq(cores=2, memory_gib=16, gpus=1, placement="host:spark3"), operation="wire")
+        record = backend.submit(task, after=())
+        args = native.calls[-1]
+        assert ("/tmp/spark3_gpu.lock" in args) is locked and f";gpu={shares}]" in next(a for a in args if "shape" in a)
+        backend.validate_record(task, record, ())
+
+
+def test_preflight_compares_the_declared_shares_with_the_scheduler(native, tmp_path, monkeypatch):
+    """Astra P1-4: an exclusive lease must reserve every share that Flux can give to another job."""
+    monkeypatch.setattr(flux, "collect_job", lambda saved, wait: (
+        (saved.record_dir / "stdout").write_text("spark3 /py"), flux.ExecutionResult("succeeded", saved.job_id, saved.record_dir, 0))[1])
+    for shares in (4, 1):
+        host = spark3(tmp_path, serving=held(tmp_path, numeric_class="sm_121")) | dict(shares_per_gpu=shares)
+        fleet = pio.host_fleet(tmp_path, eligibility(tmp_path, host, name=f"shares-{shares}.json"))
+        backend = adapter.FluxBackend(tmp_path / "source", tmp_path / "records", fleet=fleet)
+        if shares == 4:
+            assert backend.check_worker("spark3", ("x",)) == "spark3 /py"
+            req = controller._stage_resources(dict(resources=dict(output_bytes=1, exclusive="gb10", placement="host:spark3")),
+                                              "stage4[a]", fleet=fleet, needs=dict(image=IMAGE, kernel=kernel()))
+            assert backend._settings(JobSpec("c" * 64, ("x",), req), (), ("spark3",))["resources"].gpus == 4
+        else:
+            with pytest.raises(ValueError, match="spark3 has 4 GPU shares in the scheduler.*states 1 x 1"):
+                backend.check_worker("spark3", ("x",))
+    assert len(native.calls) == 1
+    with pytest.raises(ValueError, match="not in the live Flux R"):
+        flux.scheduled_gpu_shares("absent")
 
 
 # ---------------------------------------------------------------- ordered work
@@ -508,9 +915,9 @@ def watcher(native, tmp_path, monkeypatch):
     for name in ("event", "never"):
         os.mkfifo(tmp_path / name)
     tool.write_text(f'''#!/bin/bash
-[[ $1 == job && $2 == wait-event && $5 == clean && $FLUX_URI == local:///test ]] || exit 9
-echo "$4 $$" >> {tmp_path}/started
-case $4 in
+[[ $1 == job && $2 == wait-event && $3 == --format=json && $6 == clean && $FLUX_URI == local:///test ]] || exit 9
+echo "$5 $$" >> {tmp_path}/started
+case $5 in
   101) read -r line < {tmp_path}/event && echo "$line" ;;
   102) exit 1 ;;
   *) read -r line < {tmp_path}/never ;;
@@ -539,7 +946,7 @@ def reaped(watcher, count):
 
 
 def test_an_event_wakes_past_dead_watchers_and_leaves_no_process(native, watcher):
-    publisher = threading.Thread(target=lambda: watcher.event.write_text("clean\n"))  # Opens only when job 101 is watched.
+    publisher = threading.Thread(target=lambda: watcher.event.write_text('{"timestamp":1.5,"name":"clean"}\n'))  # Opens only when job 101 is watched.
     publisher.start()
     assert flux.wait_any(watcher.saved, HANG) is True
     publisher.join(HANG)
@@ -558,6 +965,46 @@ def test_a_quiet_or_dead_watch_returns_to_reconciliation(native, watcher):
     assert native.backend._quiet is False  # After a fault the next poll reads everything in full.
 
 
+def test_output_without_a_clean_event_is_no_wake(native, watcher):
+    """Fable probe F2: a notice on stdout woke the controller at once, with no job ended."""
+    def publish():
+        with watcher.event.open("w") as stream:
+            stream.write("flux: a notice\n")
+
+    publisher = threading.Thread(target=publish)
+    publisher.start()
+    assert flux.wait_any(watcher.saved[:2], HANG) is False  # Both watchers ended, and neither printed the event.
+    publisher.join(HANG)
+    assert reaped(watcher, 2)
+
+
+def test_a_stuck_watcher_is_killed_within_a_bound(monkeypatch):
+    """Astra P2 and Neon P2-4: the clock is a stand-in, so no test waits."""
+    clock, log = [0.0], []
+
+    class Watch:
+        def __init__(self, name, ends):
+            self.name, self.ends = name, ends
+
+        def terminate(self):
+            log.append((self.name, "TERM"))
+
+        def kill(self):
+            log.append((self.name, "KILL"))
+
+        def wait(self, timeout=None):
+            assert timeout is not None and timeout <= 5
+            if (self.name, self.ends) in log:
+                return 0
+            clock[0] += timeout
+            raise subprocess.TimeoutExpired("flux", timeout)
+
+    monkeypatch.setattr(flux, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    flux._reap([Watch("a", "TERM"), Watch("b", "KILL"), Watch("c", "KILL"), Watch("d", "never")])
+    assert log == [(n, "TERM") for n in "abcd"] + [(n, "KILL") for n in "bcd"]
+    assert clock[0] == 6  # Five seconds after TERM and one after KILL, for all of them together.
+
+
 def test_watchers_are_bounded(native, watcher):
     assert flux.wait_any(watcher.saved[1:2] * 40, HANG, watchers=3) is False
     assert len(watcher.started.read_text().splitlines()) == 3
@@ -574,6 +1021,13 @@ def test_controller_paces_itself_only_without_an_event(monkeypatch):
     controller._await_change(backend, ())
     controller._await_change(SimpleNamespace(), ("a",))
     assert slept == [1, 1, 1] and len(waits) == 2
+    # Fable P2-3: wakes that end no job. The first one costs no pause, and every later one does.
+    seen, backend = None, SimpleNamespace(wait=lambda *_: True)
+    slept.clear()
+    for _ in range(5):
+        seen = controller._await_change(backend, ("a",), seen)
+    assert slept == [1] * 4
+    assert controller._await_change(backend, ("b",), seen) == ("b",) and slept == [1] * 4
 
 
 # ---------------------------------------------------------------- preflight
@@ -639,30 +1093,99 @@ def stage(native, tmp_path, monkeypatch):
     return SimpleNamespace(rows=[row | dict(argv=["work", str(i)]) for i in range(6)], state=tmp_path / "state")
 
 
-def test_rows_submit_independently_and_only_once(native, stage, monkeypatch):
-    submit, lost, gate = flux.submit_job, {"2", "4"}, Reversed(6)
+def lose_receipts(monkeypatch, lost, started):
+    """The broker accepts these rows, and every receipt of their IDs then fails to publish. ``started`` lines rows up."""
+    run, publish, write, faulty = flux._flux_run, flux._publish_flux_json, Path.write_text, set()
 
-    def job(argv, **kwargs):
-        assert (stage.state / "manifest.json").exists()  # The stage intent is durable before any submission.
-        gate(int(argv[1]))
-        if argv[1] in lost:
-            native.calls.append(argv)
-            kwargs["record_dir"].mkdir(parents=True)
-            raise flux.SubmissionUnknown(f"row {argv[1]} is unknown")
-        return submit(argv, **kwargs)
+    def broker(args, **kwargs):
+        if args[0] == "submit":
+            started.wait()  # The whole window is in flight before any row knows its fate.
+            result = run(args, **kwargs)
+            if args[-1] in lost:
+                faulty.add(next(a for a in args if a.startswith("--output="))[9:].rpartition("/")[0])
+            return result
+        return run(args, **kwargs)
 
-    monkeypatch.setattr(flux, "submit_job", job)
-    with pytest.raises(flux.SubmissionUnknown, match="row 2"):
+    def full(path):
+        return str(path.parent) in faulty and path.name in ("submitted-job.json", "submit.stdout")
+
+    def published(path, value):
+        if full(path):
+            raise OSError("no space")
+        return publish(path, value)
+
+    def written(path, *args, **kwargs):
+        if full(path):
+            raise OSError("no space")
+        return write(path, *args, **kwargs)
+
+    monkeypatch.setattr(flux, "_flux_run", broker)
+    monkeypatch.setattr(flux, "_publish_flux_json", published)
+    monkeypatch.setattr(Path, "write_text", written)
+
+
+def test_a_lost_row_stops_later_rows_and_hides_no_native_id(native, stage, monkeypatch):
+    """Neon P1-4, Fable P2-2 and Astra P2. Rows 2 and 4 lose their receipts in the first window of eight."""
+    stage.rows = [stage.rows[0] | dict(argv=["work", str(i)]) for i in range(20)]
+    lose_receipts(monkeypatch, {"2", "4"}, threading.Barrier(8, timeout=HANG))
+    with pytest.raises(flux.SubmissionUnknown) as caught:
         rows.submit_rows(stage.rows, stage.state)
-    assert gate.order == [5, 4, 3, 2, 1, 0] and len(native.calls) == 6
+    assert len(native.calls) == 8 and not (stage.state / "rows/00008").exists()  # Twelve rows never started.
+    ids = {args[-1]: str(101 + i) for i, args in enumerate(native.calls)}
+    first, *notes = str(caught.value), *caught.value.__notes__
+    assert f"submitted as {ids['2']} in {stage.state}/rows/00002" in first  # The first fault in row order.
+    assert len(notes) == 7 and f"submitted as {ids['4']} in {stage.state}/rows/00004" in notes[0]
+    assert notes[1:] == [f"{stage.state}/rows/{int(i):05d}: submitted as {ids[i]}" for i in "013567"]
     results = rows.collect_rows(stage.state)
-    assert [r["job_id"] is None for r in results] == [False, False, True, False, True, False]
-    assert [r["status"] for r in results if r["job_id"] is None] == ["unknown"] * 2
-    # A restart attaches the saved rows. It never submits a known or an unknown row again.
-    monkeypatch.setattr(flux, "submit_job", lambda *a, **k: pytest.fail("submitted a row twice"))
-    with pytest.raises((OSError, flux.SubmissionUnknown)):
+    assert [i for i, r in enumerate(results) if r["job_id"] is None] == [2, 4, *range(8, 20)]
+    # A restart refuses at the saved unknown record. It submits nothing, not even a row that never started.
+    with pytest.raises(flux.SubmissionUnknown, match="reconcile, do not resubmit"):
         rows.submit_rows(stage.rows, stage.state)
-    assert len(native.calls) == 6
+    assert len(native.calls) == 8
+
+
+def test_a_damaged_record_refuses_before_any_new_row(native, stage):
+    """Neon probe 6a."""
+    record = stage.state / "rows/00000"
+    record.mkdir(parents=True)
+    (record / "submission.json").write_text("{corrupt")
+    with pytest.raises((OSError, ValueError)):
+        rows.submit_rows(stage.rows, stage.state)
+    assert not native.calls
+
+
+def test_producers_and_consumers_share_one_flux_instance(native, stage, monkeypatch):
+    """Astra P1-1: the broker restarts after the producer check. Its successor can hold another job 101."""
+    producers = rows.submit_rows(stage.rows[:2], stage.state.with_name("producers"))
+    consumers = rows.submit_rows(stage.rows, stage.state, afterok=iter(producers))
+    assert rows.submit_rows(stage.rows, stage.state, afterok=producers) == consumers
+    assert all(flux._saved_launch(c)["afterok"] == [p.job_id for p in producers] for c in consumers) and len(native.calls) == 8
+    observe(monkeypatch, {str(j): OK for j in range(101, 109)})
+    assert [r["status"] for r in rows.collect_rows(stage.state)] == ["succeeded"] * 6
+    profile, check = flux._profile_identity, rows.validate_row
+    for changed in (dict(broker_starttime="43"), dict(uri="local:///other")):
+        later = stage.state.with_name("later-" + "-".join(changed))
+        monkeypatch.setattr(flux, "_profile_identity", lambda resources: profile(resources) | changed)
+        with pytest.raises(RuntimeError, match=f"producer {producers[0].job_id} .* another instance"):
+            rows.submit_rows(stage.rows, later, afterok=producers)
+        assert len(native.calls) == 8 and not (later / "rows").exists()  # Refused before the handoff.
+        with pytest.raises(RuntimeError, match="another instance"):
+            flux.submit_job(["x"], checkout=stage.state.parent / "source", resources=flux.FluxResources(1, 1, 0, 60),
+                            record_dir=later / "x", afterok=producers)
+    # Collection repeats the check on the saved launches.
+    monkeypatch.setattr(flux, "_profile_identity", profile)
+    path = producers[0].record_dir / "launch.json"
+    launch = json.loads(path.read_bytes())
+    launch["profile"]["broker_starttime"] = "41"
+    path.write_bytes(flux._json_bytes(launch))
+    digest = bytes_sha256hex(path.read_bytes())
+    for name in ("submission.json", "submitted-job.json"):
+        receipt = json.loads((path.parent / name).read_bytes()) | dict(launch_sha256=digest, profile=launch["profile"])
+        (path.parent / name).write_bytes(flux._json_bytes(receipt))
+    manifest = stage.state / "manifest.json"
+    manifest.write_text(manifest.read_text().replace(producers[0].launch_sha256, digest))
+    table = rows.collect_rows(stage.state)
+    assert all(r["status"] == "unknown" and "another instance" in r["query_error"] for r in table)
 
 
 def test_rows_equal_the_serial_result_and_preflight_the_whole_stage(native, stage, monkeypatch):
@@ -676,6 +1199,83 @@ def test_rows_equal_the_serial_result_and_preflight_the_whole_stage(native, stag
     with pytest.raises(ValueError, match="intent differs"):
         rows.submit_rows(stage.rows[:5], stage.state)
     assert len(native.calls) == 6 and not stage.state.with_name("bad").exists()
+
+
+def waiting(native, stage, monkeypatch, count, verdict):
+    """Submit ``count`` rows of one verdict. Return their IDs, verdicts, full collections and pauses."""
+    import time
+    rows.submit_rows([stage.rows[0] | dict(argv=["work", str(i)]) for i in range(count)], stage.state)
+    ids = [flux.load_submission(stage.state / f"rows/{i:05d}").job_id for i in range(count)]
+    verdicts, slept = dict.fromkeys(ids, verdict), []
+    native.listed = {int(job): "RUN" for job in ids}
+    monkeypatch.setattr(time, "sleep", slept.append)
+    return SimpleNamespace(ids=ids, verdicts=verdicts, seen=observe(monkeypatch, verdicts), slept=slept)
+
+
+def test_a_waiting_collection_reads_each_row_twice_at_most(native, stage, monkeypatch):
+    """Fable P2-1: 24 rows that end one at a time cost 324 full collections."""
+    run = waiting(native, stage, monkeypatch, 24, RUN)
+    order = list(run.ids)
+
+    def wait(jobs, bound):
+        job = order.pop(0)
+        run.verdicts[job], native.listed[int(job)] = OK, "INACTIVE"
+        return True
+
+    monkeypatch.setattr(flux, "wait_any", wait)
+    assert {r["status"] for r in rows.collect_rows(stage.state, wait=True)} == {"succeeded"}
+    assert len(run.seen) == 48 and not run.slept
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_a_failed_query_of_a_live_row_does_not_end_its_wait(native, stage, monkeypatch, staged):
+    """Neon P1-3: a staged row with one failed query, and a plain row whose bulk read fails in the same pass."""
+    run = waiting(native, stage, monkeypatch, 1, LOST)
+    broker, launch, waits, blind = flux._flux_run, flux._saved_launch, [], [True]
+    if staged:
+        monkeypatch.setattr(flux, "_saved_launch", lambda s: launch(s) | dict(staged_input={}))
+        monkeypatch.setattr(flux, "validate_launch", lambda *a, **k: None)
+    else:
+        def broken(args, **kwargs):
+            if args[0] == "jobs" and blind[0]:
+                raise subprocess.TimeoutExpired("jobs", 30)
+            return broker(args, **kwargs)
+        monkeypatch.setattr(flux, "_flux_run", broken)
+
+    def wait(jobs, bound):
+        waits.append(len(jobs))
+        if len(waits) == 3:  # The broker answers again, and the job ends.
+            run.verdicts[run.ids[0]], native.listed[int(run.ids[0])], blind[0] = OK, "INACTIVE", False
+        return False
+
+    monkeypatch.setattr(flux, "wait_any", wait)
+    row, = rows.collect_rows(stage.state, wait=True)
+    assert row["status"] == "succeeded" and waits == [1] * 3
+    assert run.slept == ([1, 1, 1] if staged else [2, 4, 8])  # Without any evidence the pauses grow.
+
+
+def test_a_row_without_any_evidence_ends_as_unknown(native, stage, monkeypatch):
+    run = waiting(native, stage, monkeypatch, 1, LOST)
+    native.listed, waits = {}, []
+    monkeypatch.setattr(flux, "wait_any", lambda *_: bool(waits.append(1)))
+    assert rows.collect_rows(stage.state, wait=True)[0]["status"] == "unknown"
+    assert len(waits) == rows.COLLECT_MISSES and run.slept == [2, 4, 8, 15, 15, 15, 15]
+
+
+def test_false_wakes_of_a_running_row_are_paced(native, stage, monkeypatch):
+    run = waiting(native, stage, monkeypatch, 2, RUN)
+    waits = []
+
+    def wait(jobs, bound):
+        waits.append(1)
+        if len(waits) == 10:
+            run.verdicts.update(dict.fromkeys(run.ids, OK))
+            native.listed = dict.fromkeys(map(int, run.ids), "INACTIVE")
+        return True
+
+    monkeypatch.setattr(flux, "wait_any", wait)
+    assert {r["status"] for r in rows.collect_rows(stage.state, wait=True)} == {"succeeded"}
+    assert run.slept == [1] * 9 and len(run.seen) == 4
 
 
 def test_waiting_collection_follows_events_in_any_order(native, stage, monkeypatch):
@@ -730,8 +1330,11 @@ def token_file(root, name, count, length=4):
 def test_capture_groups_cover_each_split_once_in_complete_batches(tmp_path, batch):
     plan = dict(experts=dict(implementation="prismaquant_grouped", sequence_batch=batch))
     measurement = dict(fit_ids=token_file(tmp_path, "fit", 45), gate_ids=token_file(tmp_path, "gate", 9))
-    for count in (2, 3, 5):
-        for operation in ("capture-routes", "capture-hessians", "capture-mtp-hessians"):
+    for count, operation in ((c, o) for c in (2, 3, 5) for o in ("capture-routes", "capture-hessians", "capture-mtp-hessians")):
+        if operation == "capture-routes" and count > -(-9 // batch):  # Neon P2-2: a group without gate rows.
+            with pytest.raises(ValueError, match="complete batches"):
+                jobs.capture_groups(operation, count, plan, measurement, tmp_path)
+        else:
             groups = jobs.capture_groups(operation, count, plan, measurement, tmp_path)
             assert [g["index"] for g in groups] == list(range(count))
             assert groups[0]["rows"].keys() == ({"fit", "gate"} if operation == "capture-routes" else {"fit"})
@@ -739,10 +1342,14 @@ def test_capture_groups_cover_each_split_once_in_complete_batches(tmp_path, batc
                 spans = [g["rows"][split] for g in groups if split in g["rows"]]
                 assert [i for a, b in spans for i in range(a, b)] == (list(range(total)) if spans else [])
                 assert all(a % batch == 0 or a == total for a, _ in spans)
-            assert all(a < b for a, b in (g["rows"]["fit"] for g in groups))
+            assert all(a < b for g in groups for a, b in g["rows"].values())
     for bad in (1, 0, True, 2.0, "2", 46):
         with pytest.raises(ValueError, match="complete batches"):
             jobs.capture_groups("capture-hessians", bad, plan, measurement, tmp_path)
+    for raw in (b"", (1 << 60).to_bytes(8, "little") + b'{"input_ids":{"shape":[4,4]}}'):  # The header passes the end.
+        (tmp_path / "bad").write_bytes(raw)
+        with pytest.raises(ValueError, match="token file header"):
+            jobs.sequence_rows(tmp_path, dict(path="bad", sha256=bytes_sha256hex(raw)))
 
 
 def test_group_edges_change_only_the_declared_captures():
@@ -841,13 +1448,18 @@ def test_grouped_capture_joins_the_population_and_binds_each_shard(capture):
     shard = "wire[wire-layers.1.x-0-1]"
     assert graph.parents[shard] == ("plan", "capture")
     wire = graph.prepare(shard, dict(plan=capture.refs, capture=outputs))
-    assert wire["capture_ready"] == {"layers.1.x": outputs["ready/layers.1.x"]}
-    ready = controller._doc(wire["capture_ready"]["layers.1.x"])
+    assert wire["capture_ready"] == {"capture": {"layers.1.x": outputs["ready/layers.1.x"]}}
+    ready = controller._doc(wire["capture_ready"]["capture"]["layers.1.x"])
     assert ready["population"] == {"fit": 45} and ready["outputs"] == {"hessian_reference": outputs["hessian_reference"]}
     assert [Path(g["partial"]["path"]).name for g in ready["groups"]] == ["layers.1.x.bin"] * 3
     controller._check_worker_inputs("wire", deepcopy(wire))
+    record = controller._doc(outputs["ready/layers.1.x"])
+    forged = [dict(capture={"layers.1.x": pinned(capture.root, f"ready-{i}.json", record | bad)}) for i, bad in enumerate((
+        dict(schema="v0"), dict(operation="capture-routes"), dict(outputs={})))]
     for stale in (wire | dict(measurement=wire["measurement"] | dict(hessian_reference=dict(path="/x", sha256="0" * 64))),
-                  wire | dict(capture_ready={"layers.1.x": outputs["ready/layers.0.x"]})):
+                  wire | dict(capture_ready=dict(capture={"layers.1.x": outputs["ready/layers.0.x"]})),
+                  wire | dict(capture_ready=dict(capture={"layers.0.x": outputs["ready/layers.0.x"]})),
+                  *(wire | dict(capture_ready=bad) for bad in forged)):
         with pytest.raises(ValueError, match="capture readiness record"):
             controller._check_worker_inputs("wire", deepcopy(stale))
     with pytest.raises(ValueError, match="no capture readiness record"):
@@ -899,11 +1511,18 @@ def test_an_incomplete_population_refuses_before_the_merge(capture, fault, error
                             request | dict(groups=bad), capture.root / f"bad-{fault}")
 
 
+def test_a_group_draw_binds_the_effective_image(capture):
+    request = controller._graph(capture.docs, capture.root / "out", "capture").prepare(GROUPS[0], dict(plan=capture.refs))
+    draws = {jobs.capture_draw(request | dict(image=image), Path("/")) for image in (IMAGE, OTHER)}
+    assert len(draws | {jobs.capture_draw(request, Path("/"))}) == 3
+
+
 def test_group_acceptance_refuses_a_worker_that_ignored_its_group(capture):
     graph = controller._graph(capture.docs, capture.root / "out", "capture")
     request = graph.prepare(GROUPS[1], dict(plan=capture.refs))
     whole = request["measurement"]["sequence_group"] | dict(rows=dict(fit=[0, 45]))
-    for i, bad in enumerate((dict(sequence_group=whole), dict(owners={}))):
+    for i, bad in enumerate((dict(sequence_group=whole), dict(owners={}), dict(schema="v0"), dict(numeric_class=""),
+                             dict(owners={"layers.0.x": {}}))):
         output = capture.root / f"ignored-{i}"
         capture.worker(request, output, **bad)
         with pytest.raises(ValueError, match="another sequence group"):
@@ -913,6 +1532,33 @@ def test_group_acceptance_refuses_a_worker_that_ignored_its_group(capture):
     (output / "work/capture-hessians/layers.0.x.bin").write_bytes(b"short")
     with pytest.raises(ValueError, match="recorded size"):
         graph.accept("capture", request, output)
+
+
+def test_consumers_bind_the_route_and_mtp_readiness_records(tmp_path):
+    """Neon P2-2: these records had no reader."""
+    ref = pinned(tmp_path, "r.json", dict(x=1))
+    docs = dict(draw={"source_files": ref, "capture-routes": {}, "capture-mtp": {}, "wire-mtp": {}, "capture": {}, "wire": {}})
+    routes = dict(route_capture=ref, routing_traces=ref)
+    parents = {"plan": dict(plan_inputs=ref, topology=ref),
+               "capture-routes": routes | {"ready/moe": pinned(tmp_path, "routes-ready.json", dict(
+                   schema=jobs.CAPTURE_READY_SCHEMA, operation="capture-routes", owner="moe", outputs=routes))},
+               "capture-mtp": {"mtp_hessian_reference": ref, "ready/mtp.0": pinned(tmp_path, "mtp-ready.json", dict(
+                   schema=jobs.CAPTURE_READY_SCHEMA, operation="capture-mtp-hessians", owner="mtp.0", outputs=dict(mtp_hessian_reference=ref)))}}
+    routed = {"capture-routes": {"moe": parents["capture-routes"]["ready/moe"]}}
+    mtp = {"capture-mtp": {"mtp.0": parents["capture-mtp"]["ready/mtp.0"]}}
+    without = lambda name: {k: v for k, v in parents.items() if k != name}
+    for name, held_, expected in (("capture", without("capture-mtp"), routed), ("capture-mtp", without("capture-mtp"), routed), ("wire-mtp", parents, routed | mtp)):
+        request = controller._prepare(docs, name, held_)
+        assert request["capture_ready"] == expected
+        controller._check_worker_inputs(name, deepcopy(request))
+        request["measurement"]["route_capture"] = dict(path="/other", sha256="0" * 64)
+        with pytest.raises(ValueError, match="capture readiness record"):
+            controller._check_worker_inputs(name, request)
+    body_capture = dict(hessian_reference=ref)
+    for block, expected in (("moe", routed), ("dense", None)):  # A dense block has no route owner.
+        row = dict(inputs=dict(block=block, start=0, end=1))
+        request = controller._prepare(docs, "wire[x]", without("capture-mtp") | dict(capture=body_capture), row)
+        assert request.get("capture_ready") == expected
 
 
 def test_groups_need_a_worker_that_supports_them(capture, monkeypatch):
@@ -989,6 +1635,61 @@ def test_an_appended_host_keeps_attempts_and_a_replaced_document_refuses_them(tm
         assert refused.halted and "saved request differs" in refused.jobs["wire-mtp"].detail and len(backend.status) == 1
     with pytest.raises(ValueError, match="generation"):
         pio.host_fleet(tmp_path, [second, first])
+
+
+def test_recipes_share_one_ledger_and_one_lease_pool(native, tmp_path, monkeypatch):
+    """Neon P0-2 and Astra P2: a recipe without the added host counts its jobs and leases, and never schedules on it."""
+    drains, usage = {}, lambda _: DiskUsage(device_id="fs", total_bytes=1000, used_bytes=0)
+
+    def fxe(host, *args):
+        if args[:2] == ("resource", "undrain"):
+            drains.pop(host, None)
+        elif args[:3] == ("resource", "drain", "0"):
+            drains[host] = args[3]
+        return drains.get(host, "") if args[0] == "resource" else ""
+
+    monkeypatch.setattr(adapter, "_fv1e", fxe)
+    ref = eligibility(tmp_path, trixie(tmp_path), spark3(tmp_path, serving=held(tmp_path, numeric_class="sm_121")))
+    records = tmp_path / "records"
+    extended = adapter.FluxBackend(tmp_path / "source", records, fleet=pio.host_fleet(tmp_path, ref))
+    plain = adapter.FluxBackend(tmp_path / "source", records)
+
+    def reconciler(backend, db, out, **nodes):
+        contract = dict(root=tmp_path / out / "objects", prepare=lambda *_: dict(measurement=dict(recipe=out)), accept=lambda *_: {}, store=controller.CampaignStore)
+        graph = CampaignGraph({name: Node(("run", "--worker", name.partition("[")[0]), resource_req=ResourceReq(output_bytes=10, **req))
+                               for name, req in nodes.items()}, **contract)
+        return Reconciler(graph, backend, db, records / "pins", usage=usage)
+
+    with closing(ControllerLedger(tmp_path / "db")) as db:
+        first = reconciler(extended, db, "a", wire=dict(gpus=1, placement="host:trixie"),
+                           stage4=dict(gpus=1, placement="host:spark3", exclusive="spark3"))
+        first.reconcile()
+        assert plain.lease_owners().keys() == {"spark3"} == drains.keys() and db.reserved("fs") == 20
+        second = reconciler(plain, db, "b", solve=dict(placement="host:dl380g10"), stage4=dict(gpus=1, placement="aarch64", exclusive="gb10"))
+        status = second.reconcile()
+        assert {n: j.state for n, j in status.jobs.items()} == {"solve": JobState.PENDING, "stage4": JobState.PENDING}
+        assert db.reserved("fs") == 40 and len(native.calls) == 4  # Both recipes keep their claims.
+        assert status.records["stage4"].lease.leased_hosts[0] in SPARKS and "spark3" in drains
+        assert second.reconcile().jobs["solve"].state == JobState.UNKNOWN  # The fake broker answers no job query.
+        # A lease of this inventory's own host without a pool stays invalid, and so does a damaged one.
+        lease = plain.leases / "spark3.json"
+        original = lease.read_bytes()
+        for name, doc in (("dl380g10", dict(resource_id="dl380g10")), ("spark9", {}), ("spark3", dict(owner="someone"))):
+            path = plain.leases / f"{name}.json"
+            path.write_text(json.dumps(json.loads(original) | doc))
+            with pytest.raises(ValueError):
+                plain.lease_owners()
+            path.unlink()
+        lease.write_bytes(original)
+        # The operator can abandon the attempt on the added host. The recovery command knows no host document.
+        outcome = first.reconcile()
+        attempt = dict(state=outcome.jobs["stage4"].state, key=outcome.records["stage4"].node_key, attempt=1, id=outcome.records["stage4"].submission_id)
+        assert attempt["state"] == JobState.UNKNOWN
+    status = dict(schema="prismaquant.pact_status.v1", target="stage4", exit_code=4, attempts=dict(stage4=attempt), nodes={})
+    (tmp_path / "a/status.json").write_bytes(codec.encoded(status))
+    result = controller.resolve_campaign(tmp_path / "a", "stage4", ledger=tmp_path / "db", records=records)
+    assert result["reason"] == "ABANDONED" and "spark3" not in drains and not lease.exists()
+    assert plain.lease_owners().keys() == drains.keys() and len(drains) == 1  # The other recipe keeps its own lease.
 
 
 @pytest.mark.parametrize("limit", [1, 2, None])
@@ -1130,7 +1831,23 @@ def test_digest_batches_keep_the_serial_refusal_order(tmp_path, monkeypatch, bat
         for i in range(0, 8, 2):
             add(good[i:i + 2])
     assert [name for names in verified for name in names] == [f"blob-{i}" for i in range(8)]
-    assert max(map(len, verified)) <= batch + 1
+    assert max(map(len, verified)) <= batch
+
+
+def test_a_large_format_is_split_at_the_batch_ceiling(tmp_path, monkeypatch):
+    """Astra P3: 255 checks and then 4,096 checks reached the verifier as one list."""
+    sizes = []
+    monkeypatch.setattr(jobs.DigestVerifyPool, "verify", lambda self, checks, **kw: sizes.append(len(checks)))
+    with jobs.digest_batches("bad") as add:
+        add([None] * 255)
+        add([None] * 4096)
+    assert sum(sizes) == 4351 and max(sizes) == 256
+    monkeypatch.undo()
+    checks = digest_checks(tmp_path, 9, damaged={1, 8})  # One call holds two damaged files. The first one is reported.
+    with pytest.raises(ValueError, match="corrupt.*blob-1|blob-1.*corrupt|corrupt") as caught:
+        with jobs.digest_batches("corrupt", batch=2) as add:
+            add(checks)
+    assert "blob-8" not in str(caught.value)
 
 
 @pytest.fixture
