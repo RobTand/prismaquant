@@ -374,7 +374,7 @@ def test_measurement_intake_refuses_repinned_screens(tmp_path):
                                                     profile_sha256=ref.sha256), evidence={"fit_ids":ref})
     doc = dict(plan_inputs_sha256=ref.sha256, weights_sha256=ref.sha256, routing_traces_sha256=None,
                fit_ids_sha256=ref.sha256, total_seqs=256, seq_len=512, k_probes=16, seed_base=7000,
-               token_scope="all", probe_distribution="rademacher", temperature=1., components=["W","A","WA"])
+               token_scope="all", gate_estimator="swiglu_finite_delta_v1", probe_distribution="rademacher", temperature=1., components=["W","A","WA"])
     fmt = BF+"_R1024"
     def read(overrides, cell):
         data = doc | dict(per_unit={"lm_head":{fmt:dict(shape=[248320,2048],wire_sha256="b"*64,b2=.125) | cell}}) | overrides

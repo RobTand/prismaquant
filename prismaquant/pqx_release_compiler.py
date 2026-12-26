@@ -406,7 +406,7 @@ PROVENANCE_DENIED_KEYS = frozenset({
     "b2_seq", "b2_raw", "b2_fold", "b2_z", "theta_sha256", "fit_ids_sha256", "wire_sha256", "assignment_sha256",
     "solve_sha256", "receipt", "receipts", "calibration", "fit_ids", "encoder", "hostname", "host", "pool",
     "proxy_error", "recoverable", "health", "render", "raw_sha256", "encoder_capture_sha256", "encoder_ids_sha256",
-    "guard", "guards", "row_collapse_escapes"})
+    "guard", "guards", "wire_health", "wire_healths", "wire_health_escapes", "row_collapse_escapes"})
 _IPV4 = re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])")
 
 

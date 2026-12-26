@@ -585,7 +585,7 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
         catalog=put("catalog", {"catalog":catalog}), trial_evidence="trace", platform_tier="blackwell",
         sensitivity=[put("b2", dict(per_unit=b2, plan_inputs_sha256=inputs["sha256"], weights_sha256=shard["sha256"],
             routing_traces_sha256=route["sha256"], fit_ids_sha256=tokens["fit_ids"]["sha256"], total_seqs=2,
-            k_probes=1, seed_base=42, seq_len=seq_len, token_scope="fixture", probe_distribution="fixture",
+            k_probes=1, seed_base=42, seq_len=seq_len, token_scope="fixture", gate_estimator="swiglu_finite_delta_v1", probe_distribution="fixture",
             temperature=1, components=["W", "A", "WA"]))], image=QWEN4_IMAGE,
         runtime_contract=write(tmp_path, "contract", installed_runtime_snapshot().raw))
     prices_dir = tmp_path/"prices"
@@ -596,6 +596,22 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
         prices = codec_json(prices_dir/"prices.json")
         assert any("reference_operators" in frame for frame in prices["frames"].values())
         assert not {"alphabet_refs", "alphabet_tables"} & prices.keys()
+        # This receipt captures one mixed profile with R768 gates and R1024 down projections.
+        measured = dict(zip(projections, [fmt(768), fmt(768), fmt(1024)] * 2))
+        for failed, healthy in ((768, 1024), (1024, 768)):
+            doc = read_pin(tmp_path, request["sensitivity"][0])
+            excluded = {QKVZ_UNITS[0]: fmt(1088), projections[0]: fmt(failed), head: fmt(2560)}
+            for unit, f in excluded.items():
+                doc["per_unit"][unit][f]["wire_health"] = "lost"
+            target = tmp_path / f"escaped-{failed}"
+            assemble_prices(request | dict(sensitivity=[put(f"lost-{failed}", doc)]), tmp_path, target, capture_contract, lambda _: None)
+            schedule = codec_json(target / "schedule.json")
+            assert schedule["wire_health_escapes"] == {u: {f: "lost"} for u, f in excluded.items()}
+            assignments = [o["assignment"] for menu in schedule["blocks"] for o in menu]
+            assert all(excluded.items().isdisjoint(a.items()) for a in assignments)
+            assert dict(zip(QKVZ_UNITS, [fmt(1024), fmt(1088)])) in assignments
+            assert dict.fromkeys(projections, fmt(healthy)) in assignments
+            assert (measured in assignments) == (failed == 1024)
         return
     from copy import deepcopy
     changed = deepcopy(catalog)
@@ -1166,7 +1182,7 @@ def test_measured_only_tp_campaign_seals_synchronous_rank_time_and_producer_inpu
 
     sensitivity = put("b2",dict(per_unit=costs, plan_inputs_sha256=plan["sha256"], weights_sha256="1"*64,
         routing_traces_sha256=None, fit_ids_sha256=fit["sha256"], total_seqs=2, k_probes=1, seed_base=42,
-        seq_len=2, token_scope="fixture", probe_distribution="fixture", temperature=1, components=["W", "A", "WA"]))
+        seq_len=2, token_scope="fixture", gate_estimator="swiglu_finite_delta_v1", probe_distribution="fixture", temperature=1, components=["W", "A", "WA"]))
     inputs = common | dict(scope=put("scope",receipt["scope"]), receipt=ref | {"path":str(out/ref["path"])},
         runtime_contract=write(tmp_path,"contract",snapshot.raw), trial_evidence="trace", sensitivity=[sensitivity])
     assemble_prices(inputs,tmp_path,tmp_path/"prices",launch_agreement,operative_scales)
@@ -1535,6 +1551,15 @@ def test_adaptive_replay_intersects_captured_rates_with_the_requested_menu(tmp_p
         return _adaptive_topology(prices, tmp_path, plan, bound, costs)["blocks"][0]["candidate_formats"]
     assert menu() == [[f,f] for f in rates[:3]]
     assert _verified_variant_formats(prices, set(rates[:3])) == rates[:3]
+    costs["u"][rates[1]] = dict(b2=1, wire_health="lost")
+    with pytest.raises(ValueError, match="adaptive capture menu differs"):
+        menu()
+    healthy = rates[:3:2]
+    prices["adaptive_formats"] = {"m": healthy}
+    prices["continuous_proposals"] = put("healthy", doc | dict(realized_formats=prices["adaptive_formats"]))
+    assert menu() == [[f, f] for f in healthy]
+    costs["u"][rates[1]] = {"b2": 1}
+    prices["adaptive_formats"] = doc["realized_formats"]
     prices["continuous_proposals"] = put("bad", doc | dict(qualified_formats={"u":rates[::2]}))
     with pytest.raises(ValueError, match="unqualified refinement"):
         menu()

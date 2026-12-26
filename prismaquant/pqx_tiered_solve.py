@@ -19,7 +19,7 @@ from .pact_campaign_prices import assemble_pqx_prices
 from .pact_routed_tiered_dp import TieredDPConfig, solve_owner_tiers, tier_table
 from .pact_v2_binder import WorkloadCaps, decode_workload, replay_pareto_v2, solve_and_publish_v2
 from .pact_v2_cli import replay_proposal_bytes
-from .pqx_b2_pool import pool_prices
+from .pqx_b2_pool import POOL_GATE_ESTIMATOR, pool_prices
 from .pqx_schedule import PQX_RUNTIME, pqx_schedule_info
 from .pqx_spec import pqx_owner_ranks
 from .pqx_topology import TOPOLOGIES, check_roster
@@ -94,7 +94,8 @@ def price_campaign(spec, base, output, plan):
     check_roster(plan, campaign_json(menus))
     costs = pool_prices(base, spec["b2_pool"], plan, spec["plan_inputs"]["sha256"], spec.get("workers"))
     refs = dict(topology=write(output, "topology.json", menus), sensitivity=[write(output, "sensitivity.json", codec.encoded(costs))])
-    ref = assemble_pqx_prices(plan | refs | {k: spec[k] for k in ("runtime",) if k in spec}, output, output)
+    ref = assemble_pqx_prices(plan | refs | {k: spec[k] for k in ("runtime",) if k in spec}, output, output,
+                              gate_estimator=POOL_GATE_ESTIMATOR)
     return ref, read_pin(output, read_pin(output, ref)["schedule"])
 
 
