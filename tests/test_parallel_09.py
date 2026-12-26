@@ -1079,11 +1079,51 @@ def test_fisher_transfer_checks_the_actual_sums_before_copy():
     assert all(t.device.type == "meta" for t in fold.total.sums.values())
 
 
+@pytest.mark.parametrize("capacity, prefetch", [(15, False), (25, True)])
+def test_fisher_planes_share_the_live_teacher_window(draw, monkeypatch, capsys, capacity, prefetch):
+    from prismaquant import pact_campaign_probe as probe
+    from prismaquant.streaming_model import _LayerWindow
+
+    model, fit = draw
+    fit = fit[:1]
+    home = replica(model, fit, routes_of(model, fit, 1), open_guard())
+    expected = stage._fit_fisher(*home[:4], 1, home.guard)
+    capsys.readouterr()
+    gib, held, installs = 1 << 30, set(), []
+    window = _LayerWindow([8 * gib] * 2, gib, 2 * gib)
+    monkeypatch.setattr(stage, "_layer_bytes", lambda _: 8 * gib)
+    monkeypatch.setattr(probe, "_stage1_layer_bytes", lambda *a: 5 * gib)
+
+    def fits(label, reserve_bytes):
+        return reserve_bytes <= (capacity - 8 * len(held)) * gib
+
+    def install(i, ahead):
+        held.add(i)
+        installs.append(ahead)
+        if ahead is not None:
+            held.add(ahead)
+        assert fits("replay", 5 * gib)
+
+    guard = SimpleNamespace(device=fit.device, check=None, reservation_probe=lambda: fits)
+    monkeypatch.setattr(probe, "streamed_teacher", lambda *a, **k: (
+        model, None, None, install, held.remove, dict, window, lambda: (0, 0)))
+    with probe.capture_teacher({}, {}, None, None, guard, force_streamed=True) as (_, _, stream):
+        actual = stage._fit_fisher(*home[:4], 1, guard, stream)
+    assert not held and installs and any(i is not None for i in installs) == prefetch
+    log = capsys.readouterr().out
+    for name in ("boundary.pre_mix", "cotangent.pre_mix", "head boundary", "head cotangent"):
+        assert f"[scratch] {name} plane:" in log
+    assert actual.sums.keys() == expected.sums.keys() and actual.tokens == expected.tokens
+    assert all(torch.equal(actual.sums[n], v) for n, v in expected.sums.items())
+
+
 def test_fold_stays_charged_at_source_prefetch_and_both_head_casts(draw, monkeypatch):
     from contextlib import ExitStack, nullcontext
     from prismaquant import pact_campaign_probe as probe
+    from prismaquant.streaming_model import _LayerWindow
 
     budget, requests = 1 << 36, []
+    monkeypatch.setattr(stage, "capability", lambda _: memory_management.Capability("cuda", True, 2 * budget))
     monkeypatch.setattr(stage, "_fisher_fold_charge", lambda *a, **k: dict(cpu_bytes=budget, device_bytes=0))
     model, fit = draw
     routes = routes_of(model, fit, 1)
@@ -1101,7 +1141,8 @@ def test_fold_stays_charged_at_source_prefetch_and_both_head_casts(draw, monkeyp
         def streamed(r):
             guarded(r)
             monkeypatch.setattr(probe, "streamed_teacher", lambda *a, **k: (
-                r.model, None, None, lambda i, ahead: installs.append(ahead), lambda i: None, dict, (budget, 0), None))
+                r.model, None, None, lambda i, ahead: installs.append(ahead), lambda i: None, dict,
+                _LayerWindow([budget // 2] * 2, 0, 0), lambda: (0, 0)))
             _, _, stream = scope.enter_context(probe.capture_teacher({}, {}, None, None, r.guard, force_streamed=True))
             return r._replace(stream=stream)
         home, peer = map(streamed, fisher_replicas(model, fit, routes, 2, lambda: limited_guard(2 * budget - 1)))

@@ -145,3 +145,79 @@ def test_cli_emits_repeatable_json_and_markdown(tmp_path):
     assert "| 10 | 100 | 100 | 100 |" in table.read_text()
     main(args)
     assert first == receipt.read_bytes()
+
+
+def _check_replay_highs_engines():
+    from scipy.optimize._highspy import _core as core
+    engines, highs = [], core._Highs
+
+    def record():
+        engines.append(highs())
+        return engines[-1]
+
+    def reset(wait):
+        assert not engines, "reset between solves"
+        highs.resetGlobalScheduler(wait)
+
+    record.resetGlobalScheduler = reset
+    core._Highs = record
+    from tests.test_pact_masked_replay import HIGH, LOW, block, schedule
+    from tools.pact_masked_replay import masked_replay
+    result = masked_replay(schedule(block("a", (LOW, 1, 2), (HIGH, 2, 1))), [2, 3])
+    assert [r["formats"] for r in result["sharing"]["pinned"]["releases"]] == [{"a": LOW}, {"a": HIGH}]
+    assert {bool(len(m.getLp().integrality_)) for m in engines} == {True, False}
+    assert all(m.getOptionValue("threads") == (core.HighsStatus.kOk, 1) for m in engines)
+    assert all(m.getModelStatus() == core.HighsModelStatus.kOptimal for m in engines)
+
+
+def test_masked_replay_highs_single_thread_and_sparse(monkeypatch):
+    """Four CPUs, under 1 GiB. Verify masked_replay uses single-thread HiGHS and sparse constraints."""
+    from concurrent.futures import ThreadPoolExecutor
+    import inspect
+    import subprocess
+    import sys
+    from threading import Barrier, local
+    from scipy.optimize import LinearConstraint, linprog
+    from scipy.optimize._highspy import _core
+    from scipy.sparse import issparse
+
+    def _run_replay():
+        result = masked_replay(schedule(block("a", (LOW, 1, 2), (HIGH, 2, 1))), [2, 3])
+        assert [r["formats"] for r in result["sharing"]["pinned"]["releases"]] == [{"a": LOW}, {"a": HIGH}]
+
+    code = inspect.getsource(_check_replay_highs_engines) + "\n_check_replay_highs_engines()"
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=90)
+    assert done.returncode == 0, done.stderr
+
+    def after_two_thread(_):
+        assert linprog([1.], options={"threads": 2}).success
+        _run_replay()
+
+    with ThreadPoolExecutor(1) as pool:
+        list(pool.map(after_two_thread, [None]))
+
+    init = LinearConstraint.__init__
+
+    def sparse(self, A, *args, **kwargs):
+        assert issparse(A), "a dense constraint changes the process warning filter"
+        init(self, A, *args, **kwargs)
+
+    start, worker, highs = Barrier(4, timeout=60), local(), _core._Highs
+
+    def engine():
+        if worker.first:
+            worker.first = False
+            start.wait()
+        return highs()
+
+    def run(_):
+        worker.first = True
+        start.wait()
+        _run_replay()
+
+    monkeypatch.setattr(LinearConstraint, "__init__", sparse)
+    with ThreadPoolExecutor(4) as pool:
+        assert list(pool.map(run, range(4))) == [None] * 4
+        monkeypatch.setattr(_core, "_Highs", engine)
+        for _ in range(2):
+            assert list(pool.map(run, range(4))) == [None] * 4

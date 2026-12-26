@@ -298,6 +298,20 @@ def test_fit_admission_precedes_teacher(tmp_path, monkeypatch, mtp, case, reason
         capture(spec, tmp_path, tmp_path, final_output=tmp_path, device="cpu")
 
 
+@pytest.mark.parametrize("budget", [None, False, True, 0, -1, 1.5, "1024", 1])
+def test_invalid_fisher_budget_precedes_fit(tmp_path, monkeypatch, budget):
+    fit_fixture(tmp_path, monkeypatch, "", 2)
+    spec = campaign_json((tmp_path / "spec.json").read_bytes())
+    spec.update(capture_hout_diag=True, fisher_sweep_budget_bytes=budget)
+    if type(budget) is int and budget > 0:
+        from tests.deepseek_v41_fixtures import boundary_draw
+        model, *_ = boundary_draw()
+        monkeypatch.setattr(stage, "capture_teacher", lambda *a, **kw: nullcontext((model, None, None)))
+    monkeypatch.setattr(stage, "_fit_layers", lambda *a, **kw: pytest.fail("started the fit"))
+    with pytest.raises(ValueError, match="fisher_sweep_budget_bytes"):
+        stage.capture_hessians(spec, tmp_path, tmp_path, final_output=tmp_path)
+
+
 @pytest.mark.parametrize("slots", [1, 2])
 def test_fit_writer_limits_bytes_before_host_staging(tmp_path, monkeypatch, slots):
     fit_fixture(tmp_path, monkeypatch, "", 2)
@@ -2771,11 +2785,10 @@ def test_streamed_bundle_grams_and_output_fisher_match_native_model(tmp_path, mo
         return cast()
     monkeypatch.setattr(weight, "float", count_cast)
     results = {"batch": single}
-    for tag, budget, sweeps in (("all", None, 1), ("split", (60 << 10) * dtype.itemsize, 2)):
+    # The producer layout fits two full batches here. A third batch must start a new sweep.
+    for tag, budget, sweeps in (("all", None, 1), ("split", (20 << 10) * batch * dtype.itemsize, 2)):
         visited.clear()
         casts.clear()
-        if batch == 1 and tag == "split":
-            budget //= 2
         results[tag] = stage._fit_fisher(model, fit, roster, routes, batch, guard, stream, sweep_budget_bytes=budget)
         assert visited == (forward + reverse) * sweeps
         assert casts == ([6] if sweeps == 1 else [6, 18])
@@ -2800,6 +2813,298 @@ def test_streamed_bundle_grams_and_output_fisher_match_native_model(tmp_path, mo
         result = stage._publish_fisher(fisher, tmp_path / tag, keys, shapes, fit.numel())
         assert result == reference and file_sha256hex(tmp_path / tag / "hout_diags.safetensors") == reference["sha256"]
     print(f"A6 {dtype} batch={batch} exact_grams={len(actual)} exact_fisher_diags={len(shapes)} sha256={reference['sha256']}")
+
+
+@pytest.mark.parametrize("variant", ["shared", "bf16", "overwritten", "no_keys"])
+def test_fisher_layout_matches_allocated_slabs(variant):
+    """One CPU worker. Count actual slab storage on the seeded draw, under 64 MiB."""
+    from prismaquant.hardware_tiers import Tier, planes
+    from prismaquant.layer_major import reverse_fisher_sweep
+    from prismaquant.model_runtime import genuine_weight_initialization
+    from tests.deepseek_v41_fixtures import boundary_draw, tiny_model
+
+    model, fit, *_ = boundary_draw(torch.bfloat16 if variant == "bf16" else torch.float32)
+    if variant in ("overwritten", "no_keys"):
+        sources = list(range(5)) if variant == "overwritten" else []
+        with genuine_weight_initialization():
+            model = tiny_model(compress_ratios=[3, 2, 2, 1, 1] if sources else [0] * 5,
+                               kv_source_layer_ids=sources, index_source_layer_ids=sources, candidate_source_layer_id=-1)
+    c = model.config.text_config
+    layout = stage._fisher_plane_bytes(c, fit.shape[1], c.hc_mult, model.model.embed_tokens.weight.element_size())
+    actual = []
+    with stage.ExitStack() as scope:
+        allocate = planes([Tier("device", 1, lambda _: True)], scope, "cpu")
+
+        def place(*args):
+            slab = allocate(*args)
+            actual.append(next(iter(slab.slots.values())).untyped_storage().nbytes())
+            return slab
+
+        reverse_fisher_sweep(model, fit, model.model.layers, lambda *_: nullcontext(),
+                             stage._fisher_planes(place, sum(layout) * len(fit)),
+                             stage.OutputFisher().pull_head_chunks, batch=2)
+    assert sorted(actual) == sorted(n * len(fit) for n in layout)
+
+
+@pytest.mark.parametrize("tokens,rows", [(4096, 6), (8192, 3)])
+def test_fisher_producer_budget_admits_one_group_at_64_gib(tokens, rows):
+    from prismaquant.hardware_tiers import Tier
+
+    kv = [2, 8, 14, 20, 26, 30]
+    config = SimpleNamespace(num_hidden_layers=61, hidden_size=5120, hc_mult=4, head_dim=512,
+                             index_head_dim=128, index_topk=2048, compress_ratios=[0] * 2 + [2] * 28 + [1] * 31,
+                             kv_source_layer_ids=kv, index_source_layer_ids=[*kv, 34, 38, 42, 46, 50, 54, 58],
+                             candidate_source_layer_id=30)
+    layout = stage._fisher_plane_bytes(config, tokens, 4, 2)
+    diff, selection = stage.auxiliary_bytes(config, tokens, 4, 2)
+    old = 64 * (tokens * 5120 * 4 * 2 + diff) + 62 * selection
+    assert 0.23 < 1 - sum(layout) / old < 0.36
+    assert 63 << 30 < rows * sum(layout) <= 64 << 30 < rows * old
+    tier = Tier("device", 1, lambda _: True)
+    assert list(stage._fisher_slices([range(rows)], [tier], layout, 64 << 30)) == [(0, slice(0, rows))]
+    with pytest.raises(ValueError, match="one Fisher group"):
+        list(stage._fisher_slices([range(rows)], [tier], old, 64 << 30))
+
+
+def test_fisher_tensor_decoder_and_selective_key_producers():
+    c = SimpleNamespace(num_hidden_layers=4, hidden_size=16)
+    assert stage._fisher_plane_bytes(c, 8, 1, 2) == (1024, 256, 256, 256)
+    # Two compressed keys (four and eight rows), one reused cotangent and no index state.
+    c.hc_mult, c.head_dim, c.compress_ratios = 4, 32, [2, 2, 1, 1]
+    c.kv_source_layer_ids, c.index_source_layer_ids = [0, 2], []
+    base = sum(stage._fisher_plane_bytes(c, 8, 4, 2))
+    assert base == 5 * 1024 + 2 * 256 + 4 * 128 + 256 + 512 + 512
+    c.index_source_layer_ids, c.index_head_dim, c.index_topk = [0, 1, 3], 16, 3
+    # The second indexer reuses index_k. The final block emits no state.
+    assert sum(stage._fisher_plane_bytes(c, 8, 4, 2)) == base + 128 + 2 * 192
+    c.candidate_source_layer_id = 1
+    assert sum(stage._fisher_plane_bytes(c, 8, 4, 2)) == base + 128 + 2 * 192 + 32
+
+
+def test_fisher_slices_charge_pinned_allocations_only():
+    from prismaquant.hardware_tiers import Tier
+
+    batches = [range(i, i + 1) for i in range(3)]
+    for name in ("device", "directory", "pinned"):
+        tier = Tier(name, 1, lambda n: n <= 129)
+        slices = list(stage._fisher_slices(batches, [tier], 43, 129))
+        assert slices == ([(0, slice(0, 2)), (2, slice(2, 3))] if name == "pinned" else [(0, slice(0, 3))])
+    # Two rows need 16 + 8 pinned bytes for two slabs even though their data totals 16 bytes.
+    pinned = Tier("pinned", 1, lambda n: n <= 16)
+    assert list(stage._fisher_slices(batches[:2], [pinned], (5, 3), 16)) == [(0, slice(0, 1)), (1, slice(1, 2))]
+
+
+@pytest.mark.parametrize("unified", [False, True])
+def test_fisher_tiers_reserve_the_stream_window_and_bind_only_available_hcas(tmp_path, monkeypatch, unified):
+    from prismaquant import pact_campaign_probe as probe
+    from prismaquant.hardware_tiers import Capability
+    from tests.deepseek_v41_fixtures import boundary_draw
+
+    model, fit, *_ = boundary_draw()
+    tiers, bound = [], []
+    monkeypatch.setattr(stage, "capability", lambda _: Capability("cuda", unified, 1024))
+    monkeypatch.setattr(probe, "_stage1_layer_bytes", lambda *a: 128)
+    monkeypatch.setattr(stage, "_fisher_slices", lambda _, ts, *a: tiers.extend(ts) or ())
+
+    def fits(label, reserve_bytes, reserve_device_bytes):
+        return reserve_device_bytes <= 1024 and reserve_bytes <= 256
+
+    def binder(hca):
+        if hca == "missing":
+            raise LookupError(hca)
+        return lambda address, size: bound.append((hca, address, size))
+
+    setattr(fits, memory_management.SEPARATE_RESERVATIONS, True)
+    monkeypatch.setattr(stage, "hca_binder", binder)
+    scratch = [dict(path=str(tmp_path / hca), bytes_per_second=rate, rdma=True, max_bytes=1 << 20, hca=hca)
+               for hca, rate in (("missing", 3), ("mlx5_0", 2))]
+    scratch.append(dict(path=str(tmp_path), bytes_per_second=1))
+    guard = SimpleNamespace(reservation_probe=lambda: fits)
+    stream = partial(nullcontext)
+    stream.window = SimpleNamespace(sizes=[768, 512], cpu=192, device=64)
+    replica = stage.Replica(model, fit, {}, {}, guard, stream)
+    stage._sweep_fisher(replica, 1, stage.OutputFisher(), scratch=scratch)
+    device, *host, rdma, disk = tiers
+    assert device.admits(128) and not device.admits(129)
+    assert device.max_bytes == (256 << 20 if unified else float("inf"))
+    assert [t.name for t in host] == ([] if unified else ["pinned"])
+    assert disk.name == str(tmp_path) and disk.host_fits(64) and not disk.host_fits(65)
+    assert rdma.name == str(tmp_path / "mlx5_0") and disk.numa_bind is None
+    rdma.numa_bind(4096, 8192)
+    assert bound == [("mlx5_0", 4096, 8192)]
+
+
+def test_fisher_window_uses_the_admitted_teacher_decode_and_plain_layer_sizes(monkeypatch):
+    from prismaquant import pact_campaign_probe as probe
+
+    layers = [torch.nn.Linear(n, 1, bias=False, device="meta", dtype=torch.float32) for n in (2, 7, 3)]
+    layers[0].register_buffer("extra", torch.empty(24, dtype=torch.uint8, device="meta"))
+    model = SimpleNamespace(model=SimpleNamespace(layers=layers))
+    guard = SimpleNamespace(device=torch.device("cpu"), check=None, reservation_probe=None)
+    replica = stage.Replica(model, None, {}, {}, guard)
+    assert stage._fisher_window(replica) == (0, 0, 0)
+    assert stage._fisher_window(replica._replace(stream=nullcontext)) == (32, 0, 0)
+    layers.clear()
+    assert stage._fisher_window(replica._replace(stream=nullcontext)) == (0, 0, 0)
+    monkeypatch.setattr(probe, "streamed_teacher", lambda *a, **kw: (
+        model, None, None, None, None, dict, (200, 80), lambda: (0, 0)))
+    with probe.capture_teacher({}, {}, None, None, guard, force_streamed=True) as (_, _, stream):
+        assert stage._fisher_window(replica._replace(stream=stream)) == (200, 0, 80)
+
+
+def test_fisher_replicas_charge_only_pending_work_in_each_pool():
+    layer = torch.nn.Linear(2, 1, bias=False, dtype=torch.float32, device="meta")
+    first = SimpleNamespace(window=SimpleNamespace(sizes=[8, 8], device=6, cpu=3), inflight=lambda: (14, 3))
+    second = SimpleNamespace(window=(12, 4), inflight=None)
+    a, b = (stage.Replica(object(), None, {}, {}, None, source) for source in (first, second))
+    window = stage._FisherSources([a, b])
+    # Five bytes of replay per replica. Only the first decoder needs more space than replay.
+    assert window.charge(a.model, 5, cpu=True) == (0, 38)
+    with window.installed(a, layer), window.installed(b, layer):
+        # Both layers hold eight bytes. The second can still grow by four.
+        assert window.charge(a.model, 5, cpu=False) == (19, 7)
+        assert window.charge(b.model, 5, cpu=False) == (9, 7)
+        assert window.charge(b.model, 5, cpu=True) == (0, 35)
+    assert window.charge(a.model, 5, cpu=True) == (0, 38)
+
+
+@pytest.mark.parametrize("kind,share,owner", [("cuda", 1, 0), ("cuda", 2, 0), ("cpu", 2, 1), ("cuda", 2, 1)])
+def test_fisher_waits_for_a_partly_loaded_expert_stack(monkeypatch, capsys, kind, share, owner):
+    """Two CPU sweeps and one loader, under 128 MiB. The guard models GiB of FP8 source data."""
+    from concurrent.futures import ThreadPoolExecutor, wait
+    from contextlib import contextmanager
+    from copy import deepcopy
+    from threading import Event, Lock
+    from prismaquant import pact_campaign_probe as probe
+    from tests.deepseek_v41_fixtures import boundary_draw
+
+    model, fit, *_ = boundary_draw()
+    gib = 1 << 30
+    ahead_of, context = [1], SimpleNamespace(_inflight={}, _inflight_lock=Lock())
+    ready, waiting, released = Event(), Event(), Event()
+
+    def inflight():
+        with context._inflight_lock:
+            read = context._inflight.get(ahead_of[0])
+        return (10 * gib, gib) if read and not read.done() else (0, 0)
+
+    def fits(label, reserve_bytes, reserve_device_bytes):
+        # Chunk one holds almost all of the next 8 GiB layer. The last chunk releases host staging.
+        pending = any(inflight())
+        stack = 8 * gib - (gib // 8 if pending else 0)
+        if kind == "cpu":
+            held = 16 * gib + stack if context._inflight else 0
+            return held + reserve_bytes + reserve_device_bytes <= 39 * gib
+        held = 8 * gib + (0 if owner else stack) if context._inflight else 0
+        host = gib if owner and pending else 0
+        return host + reserve_bytes <= share * gib + gib // 2 and held + reserve_device_bytes <= 24 * gib
+
+    setattr(fits, memory_management.SEPARATE_RESERVATIONS, True)
+    guard = SimpleNamespace(check=lambda *a, **k: None, reservation_probe=lambda: fits)
+
+    def replica(m, index):
+        source = partial(nullcontext)
+        source.window = SimpleNamespace(sizes=[8 * gib] * 2, cpu=gib, device=2 * gib)
+        source.inflight = inflight if index == owner else None
+        roster = {0: [({"attn.wo_b": m.model.layers[0].attn.wo_b}, None)], None: [({"lm_head": m.lm_head}, None)]}
+        return stage.Replica(m, fit, roster, {}, guard, source)
+
+    home = replica(model, 0)
+    expected = stage._fit_fisher(*home[:4], 1, guard)
+    capsys.readouterr()
+    peers = [replica(deepcopy(model), 1)] if share == 2 else []
+    installed = stage._FisherSources.installed
+
+    @contextmanager
+    def first_layer(window, replica, layer):
+        with installed(window, replica, layer):
+            if layer is not replica.model.model.layers[0] or released.is_set():
+                yield
+            elif replica.model is not model:
+                ready.set()
+                assert released.wait(30)
+                yield
+            else:
+                assert not peers or ready.wait(30)
+                target = [home, *peers][owner].model.model.layers[1]
+
+                def finish():
+                    assert waiting.wait(30)
+                    with window.lock, context._inflight_lock:
+                        return target
+
+                context._inflight[1] = pool.submit(finish)
+                try:
+                    yield
+                    assert waiting.is_set() and context._inflight[1].done()
+                    assert context._inflight[1].result(timeout=30) is target
+                finally:
+                    waiting.set()
+                    context._inflight.clear()
+                    released.set()
+
+    def wait_for_read(futures):
+        assert futures == [context._inflight[1]] and not futures[0].done()
+        waiting.set()
+        assert not wait(futures, timeout=30).not_done
+
+    monkeypatch.setattr(stage, "wait", wait_for_read)
+    monkeypatch.setattr(stage._FisherSources, "installed", first_layer)
+    monkeypatch.setattr(stage, "capability", lambda _: memory_management.Capability(kind, kind == "cpu", 24 * gib))
+    monkeypatch.setattr(stage, "_layer_bytes", lambda _: 8 * gib)
+    monkeypatch.setattr(probe, "_stage1_layer_bytes", lambda *a: 5 * gib)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        actual = stage._fit_fisher(*home[:4], 1, guard, home.stream, peers=peers)
+    assert f"boundary.pre_mix plane: {512 // share} bytes on tier device" in capsys.readouterr().out
+    assert actual.tokens == fit.numel() and actual.sums.keys() == expected.sums.keys() == {"attn.wo_b", "lm_head"}
+    for name, value in expected.sums.items():
+        assert value.any() and torch.equal(actual.sums[name], value)
+
+
+def test_fisher_lazy_plane_leaves_room_for_pending_decode(monkeypatch):
+    """One CPU worker, under 64 MiB. Only the placement requests use GiB."""
+    from prismaquant import hardware_tiers, layer_major, pact_campaign_probe as probe
+    from tests.deepseek_v41_fixtures import boundary_draw
+
+    model, fit, *_ = boundary_draw()
+    gib = 1 << 30
+    monkeypatch.setattr(stage, "capability", lambda _: hardware_tiers.Capability("cuda", False, 24 * gib))
+    monkeypatch.setattr(stage, "_layer_bytes", lambda _: 8 * gib)
+    monkeypatch.setattr(probe, "_stage1_layer_bytes", lambda *a: 5 * gib)
+    monkeypatch.setattr(hardware_tiers, "_Slab", lambda *args: "pinned" if args[-1] else "device")
+    held, pending = 0, (0, 0)
+
+    def fits(label, reserve_bytes, reserve_device_bytes):
+        return reserve_bytes <= 3 * gib and held + reserve_device_bytes <= 24 * gib
+
+    setattr(fits, memory_management.SEPARATE_RESERVATIONS, True)
+    guard = SimpleNamespace(reservation_probe=lambda: fits)
+    source = partial(nullcontext)
+    source.window = SimpleNamespace(sizes=[8 * gib] * 2, cpu=gib, device=2 * gib)
+    source.inflight = lambda: pending
+    source.inflight.wait = lambda: pytest.fail("a pinned plane must not wait for the prefetch")
+
+    def sweep(model, ids, layers, taps, place, pull, *, stream, **kwargs):
+        nonlocal held, pending
+
+        def finish():
+            nonlocal held, pending
+            held, pending = 17 * gib, (0, 0)
+
+        with stream(0, 1):
+            held, pending = 8 * gib, (10 * gib, gib)
+            # 8 GiB installed, 8 + 2 GiB pending and 5 GiB for replay leave 1 GiB.
+            assert place("boundary.pre_mix", (2 * gib,), torch.uint8, [(0, 0)]) == "pinned"
+            assert place("boundary.key", (gib,), torch.uint8, [(0, 0)]) == "device"
+            del source.inflight.wait
+            held = 15 * gib
+            with pytest.raises(RuntimeError, match="no scratch tier admits the blocked plane"):
+                place("blocked", (512,), torch.uint8, [(0, 0)])
+            source.inflight.wait = finish
+            assert place("cotangent.pre_mix", (2 * gib,), torch.uint8, [(0, 0)]) == "device"
+
+    monkeypatch.setattr(layer_major, "reverse_fisher_sweep", sweep)
+    stage._fit_fisher(model, fit, {}, {}, 1, guard, source)
 
 
 def test_fisher_scratch_refuses_a_partial_group_and_incomplete_routes(tmp_path, monkeypatch):

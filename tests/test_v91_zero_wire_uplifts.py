@@ -3,11 +3,14 @@
 One CPU, under 512 MiB. Expected values are hand-derived in each test, not recomputed by the module under test.
 """
 from contextlib import contextmanager
+from dataclasses import asdict, replace
 from fractions import Fraction
 from functools import partial
 from itertools import product
 from types import SimpleNamespace
+from unittest.mock import Mock
 import math
+import pickle
 import zlib
 
 import numpy as np
@@ -18,11 +21,12 @@ from safetensors.torch import save, save_file
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from prismaquant.pact_campaign_io import DEFAULT_MOE_HESSIAN_EPS, campaign_json, routed_hessian_policy, write
 from prismaquant.pact_routed_tiered_dp import (
-    TieredDPConfig, default_target_rungs, solve_tiered_frontier, solve_tiered_per_expert_dp)
+    DEFAULT_MIN_RUNG_Q256, DEFAULT_PRIOR_BETA, TieredDPConfig, default_target_rungs, solve_tiered_frontier,
+    solve_tiered_per_expert_dp)
 from tests.pact_campaign_checkout import put  # noqa: F401
 from tests.pact_mixed_fixtures import backing, routed_case, routed_catalog_and_times, seal
 from tests.pact_timing_fixtures import pin_measured_tuples
-from tests.pact_v2_fixtures import BF, D
+from tests.pact_v2_fixtures import BF, D, FP4
 
 TIERS = (512, 640, 768)
 
@@ -157,7 +161,7 @@ def _tiered(**fields):
 
 
 def test_tiered_spec_json_is_fail_closed():
-    from prismaquant.pact_v2_mixed_domain import RoutedMixedSpec, mixed_spec_from_json
+    from prismaquant.pact_v2_mixed_domain import RoutedMixedSpec
 
     spec = _tiered(tier_rungs=[768, 1024], target_rungs=[896], tier_mode="routing_only")
     assert (spec.tier_rungs, spec.target_rungs, spec.tier_config().tier_mode) == ((768, 1024), (896,), "routing_only")
@@ -167,10 +171,35 @@ def test_tiered_spec_json_is_fail_closed():
         with pytest.raises(ValueError):
             _tiered(**bad)
     with pytest.raises(ValueError, match="granularity tiered_dp"):
-        mixed_spec_from_json(dict(kind="routed_mixed", granularity="per_expert", tier_mode="full"))
-    with pytest.raises(ValueError, match="granularity tiered_dp"):
         RoutedMixedSpec("expert_strata", tier_rungs=(512, 640))
-    assert RoutedMixedSpec("per_expert") == mixed_spec_from_json(dict(kind="routed_mixed", granularity="per_expert"))
+
+
+TIER_DEFAULTS = dict(tier_rungs=None, tier_mode="full", prior_beta=DEFAULT_PRIOR_BETA,
+                     min_rung_q256=DEFAULT_MIN_RUNG_Q256, max_cold_p95_mult=None, target_rungs=None)
+
+
+@pytest.mark.parametrize("key,value", TIER_DEFAULTS.items())
+def test_explicit_tier_defaults_require_tiered_dp(key, value):
+    from prismaquant.pact_v2_mixed_domain import RoutedMixedSpec, mixed_spec_from_json
+
+    fields = {key: value}
+    reason = "tiered_dp fields require granularity tiered_dp"
+    with pytest.raises(ValueError, match=reason):
+        RoutedMixedSpec("per_expert", **fields)
+    with pytest.raises(ValueError, match=reason):
+        mixed_spec_from_json(dict(kind="routed_mixed", granularity="per_expert", **fields))
+    assert RoutedMixedSpec("tiered_dp", **fields) == _tiered()
+
+
+@pytest.mark.parametrize("granularity", ["per_expert", "tiered_dp"])
+def test_routed_spec_public_defaults_survive_pickle(granularity):
+    from prismaquant.pact_v2_mixed_domain import RoutedMixedSpec, mixed_spec_from_json
+
+    spec = RoutedMixedSpec(granularity)
+    assert spec == mixed_spec_from_json(dict(kind="routed_mixed", granularity=granularity))
+    assert asdict(spec) == dict(granularity=granularity, max_strata=4, max_extensions=8_000_000,
+                                max_dominance_checks=8_000_000, **TIER_DEFAULTS)
+    assert pickle.loads(pickle.dumps(spec)) == spec
 
 
 def test_tiered_spec_prices_binds_and_frames(tmp_path):
@@ -238,45 +267,126 @@ def _bind_and_frame(tmp_path, receipt, losses, blobs, wire, times, spec, module,
     assert local == [bound.wire_bytes] and sum(frame["projections"].values()) == bound.wire_bytes
 
 
-def test_tiered_menu_admits_a_measured_tuple_only_through_the_dp(tmp_path):
-    from prismaquant.pact_v2_mixed_domain import compose_routed_moe_mixed_options
+DP_TUPLE = (768, 768, 768, 1024, 1024, 1024)
+SPLIT_TUPLE = (768, 768, 1024, 1024, 1024, 1024)
 
-    receipt, ref, (use,), losses, blobs, resident = routed_case(tmp_path, BF, 2, True)
-    module, members = use.module, use.members
-    op = receipt.scope.operators[use.operator]
-    low, high = op.candidate(768), op.candidate(1024)
-    wire, times = routed_catalog_and_times(receipt, [use], blobs)
+
+def _with_captures(root, ref, use, times, captures):
+    from tests.pact_mixed_fixtures import routed_size
+
     raw = ref.read_json()
     raw.pop("schema")
     raw["checkpoint_rows"] = []
-    # The DP's own tuple (its cold ratio is 2) and a tuple whose expert 0 splits gate/up R768 from down R1024.
-    # Each capture runs on the two-class lane, at the time its model predicts.
-    model, = receipt.timing_models[D, use.operator, "routed_class_additive_v1"]
-    captures = {"mixeddp/" + module: (768, 768, 768, 1024, 1024, 1024),
-                "mixedsplit/" + module: (768, 768, 1024, 1024, 1024, 1024)}
-    for key, rungs in captures.items():
-        pairs = [(rungs[0], rungs[2]), (rungs[3], rungs[5])]
-        raw["scope"]["operators"][key] = dict(raw["scope"]["operators"][use.operator], reference_rungs=list(rungs),
-                                              launches={D: list(model.lane)})
-        raw["resident_inventory"].append(backing(key, module, "stack", resident(pairs)))
-        times[D, key] = model.ticks_for(pairs, lane=model.lane)
-    pin_measured_tuples(tmp_path, raw, [(D, [key], times[D, key]) for key in captures])
-    receipt, _ = seal(tmp_path, raw)
-    compose = partial(compose_routed_moe_mixed_options, receipt, [use], losses, blobs, wire_bytes=wire,
-                      isolated_phase_ms=times)
-    split = dict(zip(members, (low, low, high, high, high, high)))
-    assert split in [o.assignment for o in compose(granularity="per_expert").options]
-    menu = compose(granularity="tiered_dp", tier_config=TieredDPConfig((768, 1024)))
-    option, = menu.options
-    assert option.assignment == dict.fromkeys(members[:3], low) | dict.fromkeys(members[3:], high)
-    assert option.time_source == "measured_whole_tuple" and option.phase_ms == {D: str(times[D, "mixeddp/" + module])}
-    assert menu.admitted_formats == dict.fromkeys(members, frozenset((low, high)))
-    # The cap drops the DP's only target, and the measured tuple with it.
-    capped = TieredDPConfig((768, 1024), max_cold_p95_mult=1.5)
-    assert compose(granularity="tiered_dp", tier_config=capped, max_extensions=1).options == ()
-    # The target is charged before it is solved, also when the cold guard then drops it.
+    operators = raw["scope"]["operators"]
+    model, = raw["fused_models"]
+    for key, (rungs, ticks, fields) in captures.items():
+        op = operators[key] = dict(operators[use.operator], reference_rungs=list(rungs), launches={D: model["lane"]}, **fields)
+        pairs = list(zip(rungs[::3], rungs[2::3], strict=True))
+        raw["resident_inventory"].append(backing(key, use.module, "stack", routed_size(op["family"], pairs)))
+        times[D, key] = ticks
+    pin_measured_tuples(root, raw, [(D, [key], times[D, key]) for key in captures])
+    return seal(root, raw)[0]
+
+
+@pytest.mark.parametrize("measured,cap", [(True, None), (True, 2.0), (True, 1.5), (False, None)])
+def test_tiered_menu_prices_only_admitted_captures(tmp_path, monkeypatch, measured, cap):
+    from prismaquant import pact_v2_mixed_domain as mixed
+
+    receipt, ref, (use,), losses, blobs, _ = routed_case(tmp_path, BF, 2, True)
+    wire, times = routed_catalog_and_times(receipt, [use], blobs)
+    config = TieredDPConfig((768, 1024), max_cold_p95_mult=cap)
+    compose = partial(mixed.compose_routed_moe_mixed_options, operators=[use], b2_losses=losses, blob_bytes=blobs,
+                      wire_bytes=wire, isolated_phase_ms=times, granularity="tiered_dp", tier_config=config)
+    expected = compose(receipt)
+    # The cold expert's ratio is 2. A cap of 1.5 drops the only target but still charges one extension.
+    assert expected.tuple_extensions == 1 and len(expected.options) == int(cap != 1.5)
+    captures = {"split": (SPLIT_TUPLE, 105, {}), "off": ((512,) * 3 + (768,) * 3, 99, {})}
+    if measured:
+        captures["dp"] = (DP_TUPLE, 106, {})
+    receipt = _with_captures(tmp_path, ref, use, times, captures)
+    # R512 has neither B2 losses nor blobs. Eager composition must still refuse it.
+    with pytest.raises(ValueError, match="missing role blob bytes"):
+        compose(receipt, granularity="per_expert", tier_config=None)
+    price = Mock(wraps=mixed._routed_capture)
+    ticks = Mock(wraps=mixed._measured_ticks)
+    ordered = Mock(wraps=map)
+    monkeypatch.setattr(mixed, "_routed_capture", price)
+    monkeypatch.setattr(mixed, "_measured_ticks", ticks)
+    use_capture = measured and cap != 1.5
+    if use_capture:
+        option, = expected.options
+        exact = replace(option, operators=(replace(use, operator="dp"),), time_source="measured_whole_tuple")
+        expected = replace(expected, options=(exact,))
+    assert compose(receipt, ordered_map=ordered) == expected
+    if use_capture:
+        ordered.assert_called_once()
+        assert [task.identity for task in ordered.call_args.args[1]] == [DP_TUPLE]
+        assert [call.args[-1] for call in price.call_args_list] == [DP_TUPLE]
+        assert [call.args[1] for call in ticks.call_args_list] == [[DP_TUPLE]]
+    else:
+        ordered.assert_not_called()
+        price.assert_not_called()
+        ticks.assert_not_called()
+
+
+@pytest.mark.parametrize("family", [BF, FP4])
+def test_tiered_menu_matches_eager_pricing_and_profile_order(tmp_path, family):
+    from prismaquant.pact_v2_mixed_domain import ComposedBlockMenu, compose_routed_moe_mixed_options
+
+    receipt, ref, (use,), losses, blobs, _ = routed_case(tmp_path, family, 2, True)
+    wire, times = routed_catalog_and_times(receipt, [use], blobs)
+    captures = {"dp": (DP_TUPLE, 106, {}), "split": (SPLIT_TUPLE, 105, {})}
+    if family == FP4:
+        # The implicit group maps to the same format as the integer and sorts after it.
+        captures["implicit"] = (DP_TUPLE, 106, dict(default_scale_group_k=16))
+    receipt = _with_captures(tmp_path, ref, use, times, captures)
+    compose = partial(compose_routed_moe_mixed_options, receipt=receipt, operators=[use], b2_losses=losses,
+                      blob_bytes=blobs, wire_bytes=wire, isolated_phase_ms=times, granularity="tiered_dp",
+                      tier_config=TieredDPConfig((768, 1024)))
+    eager = compose(granularity="per_expert", tier_config=None)
+    op = receipt.scope.operators[use.operator]
+    prices = {tuple(o.assignment.values()): o for o in eager.options if o.time_source == "measured_whole_tuple"}
+    assert tuple(map(op.candidate, SPLIT_TUPLE)) in prices
+    exact = prices[tuple(map(op.candidate, DP_TUPLE))]
+    assert exact.operators[0].operator == ("implicit" if family == FP4 else "dp")
+    assert exact.phase_ms == {D: "106"}
+    expected = ComposedBlockMenu((exact,), 1, dict.fromkeys(use.members, frozenset(map(op.candidate, DP_TUPLE))))
+    assert compose() == expected
+
+    def transport(fn, tasks):
+        received = pickle.loads(pickle.dumps(tasks))
+        return pickle.loads(pickle.dumps(list(map(fn, received))))
+
+    assert compose(ordered_map=transport) == expected
+    with pytest.raises(ValueError, match="ordered map lost"):
+        compose(ordered_map=lambda fn, tasks: [])
+    unused = Mock(side_effect=AssertionError("no DP assignment to price"))
+    assert compose(target_rungs=(768,), ordered_map=unused) == replace(expected, options=())
     with pytest.raises(ValueError, match="search_limit"):
-        compose(granularity="tiered_dp", tier_config=capped, max_extensions=0)
+        compose(max_extensions=0, ordered_map=unused, tier_config=TieredDPConfig((768, 1024), max_cold_p95_mult=1.5))
+    with pytest.raises(ValueError, match="covers every tier rung"):
+        compose(tier_config=TieredDPConfig((512, 1024)), ordered_map=unused)
+    with pytest.raises(ValueError, match="no common routed domain"):
+        compose(receipt=replace(receipt, fused_models=()), ordered_map=unused)
+
+
+def test_tiered_menu_keeps_modeled_and_measured_options_in_target_order(tmp_path):
+    from prismaquant.pact_v2_mixed_domain import compose_routed_moe_mixed_options
+
+    receipt, ref, (use,), losses, blobs, _ = routed_case(tmp_path, BF, 4, True)
+    wire, times = routed_catalog_and_times(receipt, [use], blobs)
+    compose = partial(compose_routed_moe_mixed_options, operators=[use], b2_losses=losses, blob_bytes=blobs,
+                      wire_bytes=wire, isolated_phase_ms=times, granularity="tiered_dp", tier_config=TieredDPConfig((768, 1024)))
+    modeled = compose(receipt)
+    first, middle, last = modeled.options
+    # Targets R832, R896 and R960 promote experts 1, 3 and 2 in that order.
+    low, high = (768,) * 3, (1024,) * 3
+    captures = {"last": (low + high * 3, 106, {}), "first": (low + high + low * 2, 105, {})}
+    receipt = _with_captures(tmp_path, ref, use, times, captures)
+    first = replace(first, operators=(replace(use, operator="first"),), time_source="measured_whole_tuple")
+    last = replace(last, operators=(replace(use, operator="last"),), time_source="measured_whole_tuple")
+    assert modeled.tuple_extensions == 3
+    assert compose(receipt) == replace(modeled, options=(first, middle, last))
 
 
 def _three_tier_case(root):
@@ -320,7 +430,7 @@ def _three_tier_case(root):
         for i in range(len(roles)):
             raw["evidence"][f"served_table.0.{module}.{BF}.bf16_unquantized.{i}.{q}"] = dict(
                 path="served-table", byte_count=len(table), sha256=bytes_sha256hex(table))
-    receipt, _ = seal(root, raw)
+    receipt, ref = seal(root, raw)
     fmts = {q: receipt.scope.operators[f"{q}/{module}"].formats[0] for q in qs}
     # Per-role B2 halves per rung; expert e's losses are 2**e times expert 0's.
     losses = {r: {fmts[q]: 2 ** (i // 3) * (1024 - q) // 256 for q in qs} for i, r in enumerate(roles)}
@@ -328,14 +438,14 @@ def _three_tier_case(root):
     wire = {(module, fmt): sum(len(pack_fused([(m.rsplit(".", 1)[-1], 256, bytes(blobs[m, fmt]))])) for m in roles)
             for fmt in fmts.values()}
     times = {(D, f"{q}/{module}"): 100 + w13[q] + w2[q] for q in qs}
-    return receipt, OperatorUse(f"768/{module}", module, roles), losses, blobs, wire, times, fmts, ticks(three)
+    return receipt, OperatorUse(f"768/{module}", module, roles), losses, blobs, wire, times, fmts, ref
 
 
 def test_three_class_tiered_spec_prices_binds_and_frames(tmp_path):
     from prismaquant.pact_v2_mixed_domain import compose_spec_menus
     from tests.pact_mixed_fixtures import routed_size
 
-    receipt, use, losses, blobs, wire, times, fmts, ticks = _three_tier_case(tmp_path)
+    receipt, use, losses, blobs, wire, times, fmts, ref = _three_tier_case(tmp_path)
     module, members = use.module, use.members
     spec = _tiered(tier_rungs=[512, 768, 1024])
     menu, = compose_spec_menus(spec, receipt, module, members, "input", losses, wire, blobs, times)
@@ -348,6 +458,12 @@ def test_three_class_tiered_spec_prices_binds_and_frames(tmp_path):
     assert option.resident_bytes == (routed_size(BF, [(512, 512), (768, 768), (1024, 1024)]),)
     assert menu.admitted_formats == dict.fromkeys(members, frozenset(fmts.values()))
     _bind_and_frame(tmp_path, receipt, losses, blobs, wire, times, spec, module, members, fmts, option)
+
+    rungs = (512,) * 3 + (768,) * 3 + (1024,) * 3
+    measured = _with_captures(tmp_path, ref, use, times, {"three": (rungs, 107, {})})
+    actual, = compose_spec_menus(spec, measured, module, members, "input", losses, wire, blobs, times)
+    exact = replace(option, operators=(replace(use, operator="three"),), time_source="measured_whole_tuple")
+    assert actual == replace(menu, options=(exact,))
 
 
 # Deliverable 2: fractional BF16_K1 routed rungs.

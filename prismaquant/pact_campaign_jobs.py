@@ -92,14 +92,16 @@ def _affine_patterns(n, anchors):
 def _affine_cover(costs, anchors, available):
     """Unequal block sizes can require a different permutation at each block."""
     from scipy.optimize import Bounds, LinearConstraint, milp
-    from scipy.sparse import eye, kron
+    from scipy.sparse import csr_matrix, eye, kron
+    from .pact_highs import one_solver_thread
 
     orders = tuple(permutations(anchors))
-    columns = [tuple(row[f] for f in order) for row in costs for order in orders]
+    columns = csr_matrix([[row[f] for f in order] for row in costs for order in orders])
     one = kron(eye(len(costs)), [[1] * len(orders)])
-    result = milp([int(order[0] != anchors[0]) for order in orders] * len(costs),
-                  integrality=1, bounds=Bounds(0, 1), options={"threads": 1}, constraints=[
-                      LinearConstraint(one, 1, 1), LinearConstraint(list(zip(*columns)), 0, available)])
+    with one_solver_thread():
+        result = milp([int(order[0] != anchors[0]) for order in orders] * len(costs),
+                      integrality=1, bounds=Bounds(0, 1), options={"threads": 1}, constraints=[
+                          LinearConstraint(one, 1, 1), LinearConstraint(columns.T, 0, available)])
     if result.status != 2:
         require(result.success, f"affine placement optimization failed: {result.message}")
         selected = result.x.reshape(len(costs), len(orders)).argmax(axis=1)
@@ -275,6 +277,7 @@ def _path_cover(edges, menus, required, size, minimum):
     """Select one path per arm through the legal menus. Arm zero has no repeats."""
     from scipy.optimize import Bounds, LinearConstraint, milp
     from scipy.sparse import coo_matrix
+    from .pact_highs import one_solver_thread
 
     costs, integer, entries, lower, upper = [], [], [], [], []
     def variable(cost=0, *, binary=False):
@@ -326,8 +329,9 @@ def _path_cover(edges, menus, required, size, minimum):
         constrain(seen, lo=minimum, hi=inf)
     rows, columns, data = zip(*entries)
     matrix = coo_matrix((data, (rows, columns)), shape=(len(lower), len(costs)))
-    result = milp(costs, integrality=integer, bounds=Bounds(0, 1), constraints=LinearConstraint(matrix, lower, upper),
-                  options={"threads": 1, "mip_rel_gap": 0.})
+    with one_solver_thread():
+        result = milp(costs, integrality=integer, bounds=Bounds(0, 1), constraints=LinearConstraint(matrix, lower, upper),
+                      options={"threads": 1, "mip_rel_gap": 0.})
     if result.status == 2:
         return
     require(result.success, f"Stage 2 placement optimization failed: {result.message}")
