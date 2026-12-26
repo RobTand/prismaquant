@@ -114,6 +114,73 @@ def test_live_tp_copies_have_the_same_round_robin_partition(tmp_path, monkeypatc
         runtime_result(codec.sha256(dict(request, rank=0)), _ep_worker(teacher, request, stacks))
 
 
+def test_tp2_ep2_worker_inventory_and_gather(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    import torch
+    import torch.distributed as dist
+    from tools import pact_runtime_measure as measure
+
+    plan = dict(_ep_plan(), tensor_parallel=2)
+    world = SimpleNamespace(world_size=4, cpu_group=object())
+    tp, ep = (SimpleNamespace(world_size=2) for _ in range(2))
+    monkeypatch.setitem(sys.modules, "vllm.distributed", SimpleNamespace(
+        get_world_group=lambda: world, get_tp_group=lambda: tp, get_dp_group=lambda: ep))
+    module = SimpleNamespace(global_num_experts=4)
+    cuda = SimpleNamespace(max_memory_allocated=lambda: 4096)
+    probe = SimpleNamespace(live={"router": module}, torch=SimpleNamespace(cuda=cuda))
+    model = SimpleNamespace(_prismaquant_pact_probe=probe)
+    monkeypatch.setattr(measure, "worker_action", lambda model, action, args: {})
+    request = dict(action="inventory", args={}, sequence=2, campaign_sha256="a"*64)
+    replies = []
+    for r, (t, e, traffic) in enumerate([(0, 0, None), (1, 0, 0), (0, 1, 64), (1, 1, 128)]):
+        world.rank, tp.rank_in_group, ep.rank_in_group = r, t, e
+        module.expert_map = torch.tensor([0, 1, -1, -1] if e == 0 else [-1, -1, 0, 1])
+        model.collective_bytes = traffic
+        replies.append(measure._ep_worker(model, request, plan["runtime_modules"]))
+
+    def gather(out, local, group):
+        out[:] = [local, *replies[1:]]
+
+    monkeypatch.setattr(dist, "all_gather_object", gather)
+    llm = SimpleNamespace(apply_model=lambda fn: replies[:1])
+    rows = measure._worker_replies(llm, plan, request, world)
+    assert [(r["tp_rank"], r["ep_rank"], r["world_rank"]) for r in rows] == [
+        (0, 0, 0), (1, 0, 1), (0, 1, 2), (1, 1, 3)]
+    assert [r["local_expert_ids"]["router"] for r in rows] == [[0, 1], [0, 1], [2, 3], [2, 3]]
+    assert "collective_bytes" not in rows[0] and [r["collective_bytes"] for r in rows[1:]] == [0, 64, 128]
+    measure.require_expert_ranks(plan, rows)
+    with pytest.raises(ValueError, match="incomplete"):
+        measure.require_expert_ranks(plan, rows[:-1])
+
+    def reject_reply(change, error):
+        replies[1]["result"] = rows[1] | change
+        with pytest.raises(ValueError, match=error):
+            measure.require_expert_ranks(plan, [reply["result"] for reply in replies])
+        with pytest.raises(ValueError, match=error):
+            measure._worker_replies(llm, plan, request, world)
+
+    for value in (-1, True, False, 1.5, "64"):
+        model.collective_bytes = value
+        with pytest.raises(ValueError, match="collective_bytes"):
+            measure._ep_worker(model, request, plan["runtime_modules"])
+        reject_reply(dict(collective_bytes=value), "collective_bytes")
+    for change in (dict(tp_rank=0, ep_rank=1), dict(tp_rank=0), dict(ep_rank=2), dict(world_rank=2),
+                   dict(tp_rank=True), dict(ep_rank=False), dict(world_rank=True), dict(world_size=4.0)):
+        reject_reply(change, "coordinates")
+
+    for w, t, e in [(1, 0, 1), (3, 1, 0), (2, 2, 0), (1, -1, 1), (4, 0, 2), (-1, 1, -1),
+                    (True, 1, 0), (1, True, 0), (1, 1, False), (1, 1.0, 0)]:
+        world.rank, tp.rank_in_group, ep.rank_in_group = w, t, e
+        with pytest.raises(ValueError, match="coordinates"):
+            measure._expert_inventory(probe, plan["runtime_modules"])
+    world.rank, tp.rank_in_group, ep.rank_in_group = 1, 1, 0
+    for w, t, e in [(3, 2, 2), (0, 0, 2), (0, 2, 0), (2, True, 2), (2, 2, True), (4.0, 2, 2)]:
+        world.world_size, tp.world_size, ep.world_size = w, t, e
+        with pytest.raises(ValueError, match="positive integers|world_size"):
+            measure._expert_inventory(probe, plan["runtime_modules"])
+
+
 def _ep_stage2(root, change=None, *, fit_change=None, runtime_ep=2):
     import torch
     from safetensors.torch import save
@@ -315,6 +382,7 @@ def test_routed_ep2_prices_keep_world_rank_vectors(tmp_path):
                   reference_rungs=[1024] * 6, alias="input", launches={"decode": ["kernel", "decoder"]})
         backings = [dict(rank=rank, backing=name, byte_count=size, owners=[dict(operator=owner, module=name, tensor="weight")])
                     for name, size, owner in [("norm", 5, prefix + "stock"), (moe, 10 + rank, key)]]
+        backings[0]["owners"].append(dict(operator=prefix + "stock", module="norm", tensor="view"))
         worker = dict(world_size=2, world_rank=rank, tp_size=1, tp_rank=0, ep_size=2, ep_rank=rank, host=f"worker-{rank}",
                       global_expert_order={moe: [0, 1]}, local_expert_ids=local[rank],
                       local_expert_map_sha256=codec.sha256(local[rank]))
@@ -358,7 +426,7 @@ def test_routed_ep2_prices_keep_world_rank_vectors(tmp_path):
     assert prices["rank_wire_bytes"][f"{fmt}/{moe}"] == {"0": wire_bytes[0], "1": wire_bytes[1]}
     assert schedule["fixed_resident"] == [5, 5] and prices["quantizable_params"] == 6 * 256 * 256
 
-    def refused(name, match, **pins):
+    def refused(name, match, *, transfer=False, **pins):
         """Re-pin forged evidence in a copy of the receipt. Pricing must refuse it before it writes a schedule."""
         forged = campaign_json(codec.encoded(receipt))
         evidence = forged["evidence"]
@@ -366,6 +434,12 @@ def test_routed_ep2_prices_keep_world_rank_vectors(tmp_path):
             evidence[key] = write(out, f"{name}-{key}.json", codec.encoded(value))
         forged["scope"]["protocol_sha256"] = evidence["protocol"]["sha256"]
         backings = read_pin(out, evidence["resident_tensors"])
+        if transfer:
+            for rows in (backings["backings"], forged["resident_inventory"]):
+                norm, router = [row for row in rows if row["rank"] == 1]
+                norm["byte_count"] += 1
+                router["byte_count"] -= 1
+                assert (norm["byte_count"], router["byte_count"]) == (6, 10)
         backings["scope_sha256"] = ComminglingScope.parse(forged["scope"]).digest()
         evidence["resident_tensors"] = write(out, f"{name}-backings.json", codec.encoded(backings))
         write(out, f"{name}-receipt.json", codec.encoded(forged))
@@ -386,6 +460,42 @@ def test_routed_ep2_prices_keep_world_rank_vectors(tmp_path):
     fit = parallel["arms"]["fit"]
     refused("resident", "price parallelism arms differ", protocol=protocol | {"parallelism": parallel | dict(
         arms={"fit": fit | dict(resident_by_rank=[15, 17])})})
+    refused("transfer", "resident inventory", transfer=True)
+
+
+def test_price_census_merges_only_connected_owners_and_replays_each_arm():
+    from types import SimpleNamespace
+    from prismaquant.commingling_receipt import ResidentInventoryRow, TensorOwner
+    from prismaquant.pact_campaign_prices import _census_backings, _check_resident_inventory
+
+    def backing(names, size=8):
+        return dict(rank=0, byte_count=size, owners=[dict(operator=k, module=k, tensor="w") for k in names])
+
+    stock = backing(["stock"], 1)
+    def capture(names, *rows, total=9):
+        return _census_backings(dict(operators=dict.fromkeys(names), resident_cuda_bytes=total,
+                                     backings=[stock, *rows]), 0)
+
+    def inventory(i, names, size):
+        return ResidentInventoryRow(0, f"census-{i:05d}", size, tuple(TensorOwner(k, k, "w") for k in names),
+                                    "resident_tensors")
+
+    receipt = SimpleNamespace(scope=SimpleNamespace(operators=dict.fromkeys(["stock", *"abcd"])),
+                              resident_inventory=[inventory(0, ["stock"], 1), inventory(1, "abcd", 8)])
+    arms = {pair: capture(pair, backing(pair)) for pair in ("ab", "cd", "bc")}
+    _check_resident_inventory(receipt, [arms])
+    with pytest.raises(ValueError, match="inventory"):
+        _check_resident_inventory(receipt, [dict(ab=arms["ab"], cd=arms["cd"])])
+    with pytest.raises(ValueError, match="projection"):
+        _check_resident_inventory(receipt, [dict(arms, split=capture("ad", backing("a"), backing("d"), total=17))])
+    with pytest.raises(ValueError, match="size differs"):
+        _check_resident_inventory(receipt, [dict(arms, resized=capture("a", backing("a", 9), total=10))])
+    for rows in ([backing("")], [backing("aa")], [backing("a"), backing("a")], [backing("b")],
+                 [backing("a", 8.0)], [backing("a", True)], [backing("a", 0)], [backing("a", 7)]):
+        with pytest.raises(ValueError, match="census"):
+            capture("a", *rows)
+    with pytest.raises(ValueError, match="missing Stage 2 census backings"):
+        _census_backings(dict(operators={}, resident_cuda_bytes=1), 0)
 
 
 def test_report_accepts_profile_topology_with_tp_header_estimates(tmp_path):
@@ -689,15 +799,15 @@ def test_table_view_never_changes_the_source_and_keeps_profile_directories(tmp_p
     if case != "writable":
         for path in files:
             path.chmod(0o444)
+    def refuse(*args, **kwargs):
+        raise OSError(errno.EXDEV, "cannot link or clone")
     if case == "sealed_exdev":
-        def refuse(*args, **kwargs):
-            raise OSError(errno.EXDEV, "cannot link")
         monkeypatch.setattr(offload.os, "link", refuse)
-    if case == "cross_filesystem":
-        def refuse_clone(*args):
-            raise OSError(errno.EXDEV, "cannot clone")
+    elif case == "cross_filesystem":
         monkeypatch.setattr(offload, "_same_filesystem", lambda *args: False)
-        monkeypatch.setattr(offload.os, "copy_file_range", refuse_clone)
+        monkeypatch.setattr(offload.os, "copy_file_range", refuse, raising=False)
+    else:
+        monkeypatch.delattr(offload.os, "copy_file_range", raising=False)
     before = {p: (p.stat().st_nlink, p.stat().st_ctime_ns, p.read_bytes()) for p in files}
     # A body shard or a profile file that changes after its copy and before the seal publishes nothing (#6449 R1 P1-6).
     layout = offload._ngram_layout

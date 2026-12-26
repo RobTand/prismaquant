@@ -776,6 +776,127 @@ def test_stage2_binds_each_rank_to_the_producer_and_measured_plan(tmp_path, ep):
         controller.accept("measure", request, tmp_path)
 
 
+@pytest.mark.parametrize("stage,change,error", [
+    ("canary", None, None), ("stage2", None, None),
+    ("canary", "order", "canary order differs"),
+    ("stage2", "embedding", "embedding resident bytes differ"),
+    ("stage2", "transfer", "different EP resident inventory"),
+    ("stage2", "wire", "wire or resident totals differ"),
+    ("stage2", "missing", "rank roster"),
+    ("stage2", "trial", "different EP census or trial"),
+    *(("stage2", field, "invalid EP worker coordinates") for field in ("tp_rank", "ep_rank", "world_rank")),
+])
+def test_join_binds_two_tp_shards_in_each_expert_group(tmp_path, stage, change, error):
+    """Four CPU cores, 2 GiB. Seal one BF16 arm with distinct TP shards and two EP copies."""
+    from prismaquant import pact_campaign_reconcile as controller
+    from tests.pact_v2_fixtures import BF, ComminglingScope, op_row, receipt_fixture
+
+    output = tmp_path / stage
+    output.mkdir()
+    receipt = receipt_fixture(output, ranks=4)
+    receipt["inventory_basis"] = "resident_tensors"
+    scope, evidence = receipt["scope"], receipt["evidence"]
+
+    def seal(key, value, filename=None):
+        ref = evidence[key] = write(output, filename or key + ".data", codec.encoded(value))
+        return dict(path=str(output / ref["path"]), sha256=ref["sha256"])
+
+    topo = absolute_pin(tmp_path, "topology", dict(blocks=[dict(module="router")]))
+    plan = dict(tensor_parallel=2, expert_parallel=2, topology_sha256=topo["sha256"],
+                stacks=dict(router=dict(experts=2, source="router")),
+                embedding=dict(owner="model.embed_tokens", runtime_module="embed", format="BF16",
+                               resident_bytes_by_rank=[96, 64]))
+    inputs = absolute_pin(tmp_path, "plan", plan)
+    scope.update(profile_sha256=inputs["sha256"], structure="routed_moe", routing_trace_sha256="a"*64,
+                 routing_histogram={"0/0": 1, "0/1": 1}, fixed_launches=dict(decode=[]),
+                 phases=dict(decode=dict(M=1, batch_size=1, context_length=1)))
+    measurement = dict(plan_inputs_sha256=inputs["sha256"], source_files_sha256="b"*64, split="fit",
+                       phases=dict(decode=dict(windows=[0], context_length=1)), reps=8)
+    roles = [dict(expert=e, wire=f"w{e}") for e in (0, 1)]
+    manifest = seal("manifest/base", dict(modules=dict(router=dict(roles=roles)), totals=dict(on_disk_bytes=32)))
+    runtime = dict(tp=2, ep=2, ep_size=2, world_size=4)
+    coords = [(0, 0), (1, 0), (0, 1), (1, 1)]
+    frames = [dict(router={f"w{ep}": dict(bytes=8)}) for tp, ep in coords]
+    ranks = [dict(rank=r, tp_rank=tp, ep_rank=ep, local_expert_ids=dict(router=[ep]),
+                  rank_frames_sha256=codec.sha256(frames[r])) for r, (tp, ep) in enumerate(coords)]
+    dimensions = dict(tp_size=2, ep_size=2, world_size=4)
+    export = seal("export/base", dict(manifest_sha256=manifest["sha256"], plan_inputs_sha256=inputs["sha256"],
+        source_files_sha256="b"*64, rank_frames=frames, parallelism=dict(dimensions, ranks=ranks)))
+    arm = dict(purpose=stage, manifest=manifest, export_binding=export, census=[], trials=[])
+    workers, proof = [], []
+    for r, rank in enumerate(ranks):
+        prefix = f"rank{r}/" if r else ""
+        label, stock = prefix + "router", prefix + "stock"
+        op = dict(op_row(BF, "router", ["gate"], [1024], rank=r), structure="routed_moe",
+                  launches=dict(decode=["kernel", "decoder"]))
+        scope["operators"][label] = op
+        scope["operators"][stock] = dict(rank=r, modules=["norm", "embed"], family="stock", structure="dense",
+            quantizer="stock", role_order=["storage"], role_rows=[1], columns=1, reference_rungs=[1], alias="stock",
+            launches=dict(decode=["stock.storage_inventory", "stock"]))
+        # Keep both the rank and stock totals unchanged when the last EP group misreports its lookup.
+        delta = int(r == 2 and change == "embedding")
+        sizes = dict(norm=8 + delta, router=16, embed=[96, 64, 96, 64][r] - delta)
+        backings = [dict(rank=r, backing=f"census-{i:05d}", byte_count=size,
+                         owners=[dict(operator=label if m == "router" else stock, module=m, tensor="weight")])
+                    for i, (m, size) in enumerate(sizes.items())]
+        receipt["resident_inventory"].extend(dict(b, evidence="resident_tensors") for b in backings)
+        worker = dict(world_rank=r, tp_rank=rank["tp_rank"], ep_rank=rank["ep_rank"], host=f"h{r}",
+                      local_expert_map_sha256=codec.sha256(rank["local_expert_ids"]),
+                      rank_wire_bytes=dict(router=8), graph_mode="none")
+        workers.append(dict(worker, resident_module_bytes=sizes))
+        census = dict(rank, **dimensions, world_rank=r, host=worker["host"], graph_mode="none", runtime=runtime,
+            local_expert_map_sha256=worker["local_expert_map_sha256"], global_expert_order=dict(router=[0, 1]),
+            arm="base", placement=dict(layout="uniform"), measurement=measurement, isolated_stream_prime_cycles=1000,
+            checkpoint_manifest_sha256=manifest["sha256"], export_binding_sha256=export["sha256"],
+            operators={label: op}, fixed_modules=["norm", "embed"], backings=backings, resident_cuda_bytes=sum(sizes.values()),
+            peak_memory_bytes=128, rank_wire_bytes=worker["rank_wire_bytes"],
+            wire_container_bytes=dict(router=31 if r == 2 and change == "wire" else 32))
+        if r == 2 and change in ("tp_rank", "ep_rank", "world_rank"):
+            census[change] ^= 1
+            with pytest.raises(ValueError, match=change):
+                controller._bind_rank_census(plan, census, export, {}, r)
+        c = seal(f"census/base/rank-{r}", census)
+        draw = dict(isolated=dict(router=r+1), whole=r+1, left={}, right={}, joined={})
+        rows = [dict(phase="decode", rep=i, order=["router"], A=draw, B=draw) for i in range(8)]
+        t = seal(f"trials/base/rank-{r}", dict(measurement=measurement, prime_cycles=1000, rows=rows,
+                  census_sha256="c"*64 if r == 2 and change == "trial" else c["sha256"]))
+        arm["census"].append(c)
+        arm["trials"].append(t)
+        proof.append(dict(census=c, trials=t))
+    if change == "missing":
+        arm["trials"].pop()
+    if change == "transfer":
+        norm, router = receipt["resident_inventory"][6:8]
+        norm["byte_count"] += 1
+        router["byte_count"] -= 1
+    summary = dict(workers=workers, resident_by_rank=[120, 88, 120, 88], fixed_resident=[104, 72, 104, 72],
+                   peak_memory_by_rank=[128]*4, max_resident_bytes=120, peak_memory_bytes=128,
+                   paired_ms=[dict(phase="decode", rep=i, A=4, B=4) for i in range(8)])
+    protocol = dict(arms=dict(base=arm), parallelism=dict(dimensions, arms=dict(base=summary)))
+    scope["protocol_sha256"] = seal("protocol", protocol, "protocol.json")["sha256"]
+    seal("synchronous_isolated", dict(base=dict(decode=dict(router=4))))
+    seal("resident_tensors", dict(scope_sha256=ComminglingScope.parse(scope).digest(),
+         modules={k: op["modules"] for k, op in scope["operators"].items()},
+         backings=[{k: v for k, v in b.items() if k != "evidence"} for b in receipt["resident_inventory"]]))
+    request = dict(arms=protocol["arms"], topology=topo, plan_inputs=inputs, catalog=seal("producer_catalog", {}),
+                   execution_order=absolute_pin(tmp_path, "order", dict(manifest_sha256=manifest["sha256"], ranks=proof)))
+    scope_ref = absolute_pin(output, "scope.json", scope)
+    ref = write(output, "commingling_penalties.json", codec.encoded(receipt))
+    write(output, "receipt.pin.json", codec.encoded(ref))
+    expected = dict(scope=scope_ref, receipt=dict(path=str(output / ref["path"]), sha256=ref["sha256"]))
+    if stage == "canary":
+        local = [dict(census=dict(path=f"census/base/rank-{r}.data", sha256=row["census"]["sha256"]),
+                      trials=dict(path=f"trials/base/rank-{r}.data", sha256=row["trials"]["sha256"]))
+                 for r, row in enumerate(proof)]
+        expected["execution_order"] = absolute_pin(output, "execution_order.json", dict(
+            manifest_sha256=manifest["sha256"], ranks=local[::-1] if change == "order" else local))
+    if error:
+        with pytest.raises(ValueError, match=error):
+            controller._check_join(stage, request, output)
+    else:
+        assert controller._check_join(stage, request, output) == expected
+
+
 def test_export_rejects_wrong_stored_blob_or_parallel_fit(tmp_path):
     """One CPU and 1 MiB of catalog metadata."""
     from prismaquant import pact_campaign_reconcile as controller

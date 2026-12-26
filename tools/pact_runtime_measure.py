@@ -25,7 +25,7 @@ from prismaquant.pact_campaign_io import require_spark_host, runtime_result, ser
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
 from prismaquant.pact_campaign_io import measured_environment, campaign_label, pin, read_pin, require, source_model_config, write
 from prismaquant.pact_campaign_roles import validate_serving_targets
-from prismaquant.pact_campaign_ranks import campaign_rank_count, require_expert_ranks
+from prismaquant.pact_campaign_ranks import campaign_rank_count, require_collective_bytes, require_expert_ranks
 from tools.pact_runtime_live import TraceIndex, live_probe_worker, worker_action
 
 
@@ -188,6 +188,10 @@ def _expert_inventory(probe, stacks):
     from vllm.distributed import get_dp_group, get_tp_group, get_world_group
 
     world, tp, ep = get_world_group(), get_tp_group(), get_dp_group()
+    campaign_rank_count(dict(tensor_parallel=tp.world_size, expert_parallel=ep.world_size, world_size=world.world_size))
+    require(all(type(g.rank_in_group) is int and 0 <= g.rank_in_group < g.world_size for g in (tp, ep))
+            and type(world.rank) is int and world.rank == ep.rank_in_group * tp.world_size + tp.rank_in_group,
+            "invalid EP worker coordinates")
     local, roster, named = {}, {}, None
     for name, runtime in stacks.items():
         module = probe.live.get(name)
@@ -231,7 +235,7 @@ def _ep_worker(model, request, stacks):
             probe = model._prismaquant_pact_probe
             result.update(_expert_inventory(probe, stacks), peak_memory_bytes=probe.torch.cuda.max_memory_allocated())
             if (traffic := getattr(model, "collective_bytes", None)) is not None:
-                result["collective_bytes"] = traffic
+                result["collective_bytes"] = require_collective_bytes(traffic)
         return result
 
     return runtime_reply(dict(request, rank=world.rank), execute)
@@ -243,7 +247,7 @@ def _worker_replies(llm, plan, request, group=None):
     worker = live_probe_worker
     if group is not None:
         import torch.distributed as dist
-        require(group.world_size == degree, "different live world size")
+        require(type(group.world_size) is int and group.world_size == degree, "different live world size")
         if plan.get("stacks"):
             require_tessera_plan(plan, "runtime measurement")
         worker = partial(_ep_worker, stacks={name: plan["runtime_modules"][name] for name in plan["stacks"]})
@@ -256,7 +260,7 @@ def _worker_replies(llm, plan, request, group=None):
         dist.all_gather_object(replies, local, group=group.cpu_group)
     require(len(replies) == degree, "incomplete live worker replies")
     rows = [runtime_result(codec.sha256(dict(request, rank=r)), reply) for r, reply in enumerate(replies)]
-    if group is not None and request["action"] in ("open", "inventory"):
+    if (group is not None or plan.get("expert_parallel", 1) > 1) and request["action"] in ("open", "inventory"):
         require_expert_ranks(plan, rows)
     return rows
 
