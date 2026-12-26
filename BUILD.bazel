@@ -2673,6 +2673,20 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/dag_federated_relay",
+    srcs = [
+        "prismaquant/dag_federated_relay.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/dag_federated_protocol",
+        ":prismaquant/digests",
+        ":prismaquant/file_identity",
+        ":prismaquant/staged_manifest",
+    ],
+)
+
+pq_py_library(
     name = "tools/vllm_prompt_smoke",
     srcs = [
         "tools/vllm_prompt_smoke.py",
@@ -8048,6 +8062,19 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/dag_federated_verify",
+    srcs = [
+        "prismaquant/dag_federated_verify.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/dag_federated_protocol",
+        ":prismaquant/digests",
+        ":prismaquant/staged_manifest",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/native_panel_kind",
     srcs = [
         "prismaquant/native_panel_kind.py",
@@ -11054,6 +11081,18 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/dag_federated_protocol",
+    srcs = [
+        "prismaquant/dag_federated_protocol.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/model_profiles/qwen4_exp",
     srcs = [
         "prismaquant/model_profiles/qwen4_exp.py",
@@ -13518,6 +13557,21 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pq_worker_daemon",
+    srcs = [
+        "prismaquant/pq_worker_daemon.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/dag_federated_protocol",
+        ":prismaquant/dag_federated_verify",
+        ":prismaquant/digests",
+        ":prismaquant/file_identity",
+        ":prismaquant/staged_manifest",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/row_embedding",
     srcs = [
         "prismaquant/row_embedding.py",
@@ -14959,6 +15013,25 @@ pq_py_library(
 filegroup(
     name = "files/archive/gridbook_lane_2026-09-02/prismaquant/gridbook_runtime",
     srcs = glob(["archive/gridbook_lane_2026-09-02/prismaquant/gridbook_runtime/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
+)
+
+pq_py_library(
+    name = "prismaquant/dag_federated_backend",
+    srcs = [
+        "prismaquant/dag_federated_backend.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/artifact_store",
+        ":prismaquant/campaign_container_spec",
+        ":prismaquant/dag_federated_protocol",
+        ":prismaquant/dag_federated_verify",
+        ":prismaquant/dag_graph",
+        ":prismaquant/dag_protocol",
+        ":prismaquant/digests",
+        ":prismaquant/mount_facts",
+        ":prismaquant/staged_manifest",
+    ],
 )
 
 pq_py_library(
@@ -18524,6 +18597,10 @@ pq_py_library(
         ":prismaquant/catalog_rs",
         ":prismaquant/commingling_receipt",
         ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/dag_federated_backend",
+        ":prismaquant/dag_federated_protocol",
+        ":prismaquant/dag_federated_relay",
+        ":prismaquant/dag_federated_verify",
         ":prismaquant/dag_flux_backend",
         ":prismaquant/dag_graph",
         ":prismaquant/dag_protocol",
@@ -18534,6 +18611,7 @@ pq_py_library(
         ":prismaquant/g3_dag",
         ":prismaquant/io_buffers",
         ":prismaquant/io_engine",
+        ":prismaquant/io_spans",
         ":prismaquant/ngram_source",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_jobs",
