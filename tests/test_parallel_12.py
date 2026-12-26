@@ -1208,3 +1208,37 @@ def test_interval_renders_union_to_the_whole_build(tmp_path, monkeypatch):
     assert joined.activation_max_abs == whole.activation_max_abs
     for name in names:
         assert torch.equal(joined.get(name, "FP8_E4M3"), whole.get(name, "FP8_E4M3"))
+
+
+# -- the anchor wire reader's lookahead -----------------------------------------------
+
+def test_the_wire_reader_reads_the_next_windows_blob_during_the_last_verification(tmp_path, monkeypatch):
+    from test_joint_qualification_windows import fixture, policy
+    from prismaquant import tessera_joint_aura as bridge
+    runner, data, capture, _events, _live, observed = fixture(tmp_path, monkeypatch)
+    config = policy()
+    config["max_load_buffer_bytes"] = max(Path(cell["render"]).stat().st_size for cell in data.cells.values())
+    read, verify = bridge._read_verified_wire_blob, bridge.verify_anchor_render
+    started = {key: threading.Event() for key in data.cells}
+    held = []
+
+    def reading(cell):
+        key = cell["anchor"]["qname"], cell["anchor"]["format_name"]
+        started[key].set()
+        held.append(key)
+        return read(cell)
+
+    def verifying(cell, *args, **kwargs):
+        name, fmt = cell["anchor"]["qname"], cell["anchor"]["format_name"]
+        formats = data.formats_by_qname[name]
+        if fmt == formats[0]:  # one render per window: the next blob belongs to the next window
+            assert started[name, formats[1]].wait(60), "the next window's blob waited for its window"
+        assert len(held) - len([row for row in observed if row[0] == "verify"]) <= 2
+        return verify(cell, *args, **kwargs)
+
+    monkeypatch.setattr(bridge, "_read_verified_wire_blob", reading)
+    monkeypatch.setattr(bridge, "verify_anchor_render", verifying)
+    cache = bridge.prepare_cache(runner, data, capture=capture, max_render_bytes=10000,
+                                 file_load_workers=1, qualification_window=config)
+    assert [len(window["keys"]) for window in cache.metadata["prefetch"][0]["windows"]] == [1, 1, 1, 1]
+    assert set(cache.metadata["verified_cells"]) == set(data.cells) and len(held) == len(data.cells)
