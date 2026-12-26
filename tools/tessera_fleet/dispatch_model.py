@@ -65,4 +65,7 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (RuntimeError, ValueError, OSError) as exc:
+        raise SystemExit(f'dispatch_model: {exc}')

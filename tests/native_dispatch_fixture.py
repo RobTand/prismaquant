@@ -31,7 +31,6 @@ class FakeNative:
             record.mkdir(parents=True)
             self.states[key] = flux_jobs.FluxSubmission(
                 job_id=job_id, record_dir=record, launch_sha256='a' * 64,
-                instance_uri='local:///fake', broker_starttime='1',
             )
             self.results[key] = {'job_id': job_id, 'record_dir': str(record),
                                  'status': 'running', 'payload_exit': None, 'query_error': None}
