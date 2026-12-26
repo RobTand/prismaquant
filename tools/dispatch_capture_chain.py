@@ -205,23 +205,30 @@ def _boundary_opened(round_dir, document, before) -> bool:
 
 
 def _retire_rows(round_dir, document, names) -> None:
-    """Retire the first of ``names`` for a retry, and the pipelined readers of its boundary behind it."""
+    """Retire the first of ``names`` for a retry, and the pipelined readers of its boundary behind it.
+
+    A reader of the failed producer goes with it even when its own job succeeded:
+    its boundary has no native success behind it, and the new producer can write
+    another. Every retired quantum then starts fresh. In a pipelined round its
+    units go too; a serial round's retry recomputes them and must match.
+    """
     from prismaquant import capture_layer_chain as chain
     if len(names) > 1 and not document.get("pipeline"):
         raise ChainDispatchRefused("cannot retry a producer with submitted downstream rows")
     for name in names:
-        require_retirable(round_dir, name)
-    for entry in document["rows"]:
+        require_retirable(round_dir, name, superseded=name != names[0])
+    for entry in reversed(document["rows"]):
         if entry["name"] in names and entry["kind"] == "quantum":
-            # The rows have ended, so no writer races this: a window sealed before the failure opens no reader.
-            chain.remove_boundary_ranges(
-                document["capture_root"], chain.read_prep(document["capture_root"]), entry["layers"])
+            # The rows have ended, so no writer races this.
+            chain.retire_range(document["capture_root"], chain.read_prep(document["capture_root"]),
+                               entry["layers"], units=bool(document.get("pipeline")))
     for name in reversed(names):
-        retire_attempt(round_dir, name)
+        retire_attempt(round_dir, name, superseded=name != names[0])
 
 
 def submit_capture_chain(round_dir, *, wait=False, retry=None) -> list[dict]:
     """Submit/resume in order, binding native IDs and independent output barriers."""
+    from prismaquant.capture_layer_chain import CaptureChainRefused
     from prismaquant.tessera_campaign_rows import validate_row
     round_dir = Path(round_dir)
     document = load_round(round_dir)
@@ -275,7 +282,7 @@ def submit_capture_chain(round_dir, *, wait=False, retry=None) -> list[dict]:
             _native_ending(round_dir, entry["name"])
             require_outputs(document, entry)
         return results
-    except (ValueError, KeyError, SplitDispatchRefused) as exc:
+    except (ValueError, KeyError, SplitDispatchRefused, CaptureChainRefused) as exc:
         raise ChainDispatchRefused(str(exc)) from exc
 
 

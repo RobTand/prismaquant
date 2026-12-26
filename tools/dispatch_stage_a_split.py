@@ -477,9 +477,12 @@ def load_round(round_dir) -> dict:
             pins["base_template"], *pins.get("band_references", ()),
             *(row[key] for row in document["rows"]
               for key in ("data_manifest", "template") if key in row)]
-    for pin, sha256 in zip(pins, map_in_order(lambda pin: _sha(pin["path"]), pins)):
-        if sha256 != pin["sha256"]:
+
+    def unchanged(pin):  # compared in the worker, so the first bad pin in order is the refusal
+        if _sha(pin["path"]) != pin["sha256"]:
             raise SplitDispatchRefused(f"{pin['path']} changed since the round was sealed")
+
+    map_in_order(unchanged, pins)
     return document
 
 
@@ -533,9 +536,13 @@ def native_result(round_dir, name, *, wait=False) -> dict:
         raise SplitDispatchRefused(f"row {name}: native state unavailable or unknown: {exc}") from exc
 
 
+def _succeeded(result) -> bool:
+    return result["status"] == "succeeded" and result["payload_exit"] == 0 and not result["query_error"]
+
+
 def native_ending(round_dir, name) -> dict:
     result = native_result(round_dir, name)
-    if result["status"] != "succeeded" or result["payload_exit"] != 0 or result["query_error"]:
+    if not _succeeded(result):
         raise SplitDispatchRefused(f"row {name} is {result['status']}; downstream reuse refused")
     return result
 
@@ -577,16 +584,18 @@ def submit_row(round_dir, entry, *, afterok=()) -> dict:
     return saved
 
 
-def require_retirable(round_dir, name) -> dict:
+def require_retirable(round_dir, name, *, superseded=False) -> dict:
+    """The row's ended attempt. Only a ``superseded`` one, whose producer runs again, can have succeeded."""
     result = native_result(round_dir, name)
-    if result["status"] not in {"failed", "canceled", "dependency-failed"} or result["query_error"]:
+    ended = {"failed", "canceled", "dependency-failed", *(["succeeded"] if superseded else [])}
+    if result["status"] not in ended or result["query_error"]:
         raise SplitDispatchRefused(f"row {name} is {result['status']}; cannot retry")
     return result
 
 
-def retire_attempt(round_dir, name) -> None:
-    """Only explicit terminal failures permit a new attempt; retain all evidence."""
-    result = require_retirable(round_dir, name)
+def retire_attempt(round_dir, name, *, superseded=False) -> None:
+    """Only explicit terminal endings permit a new attempt; retain all evidence."""
+    result = require_retirable(round_dir, name, superseded=superseded)
     path = submission_path(round_dir, name)
     saved = json.loads(path.read_text())
     saved["terminal_result"] = result
@@ -712,8 +721,7 @@ def ready_rows(round_dir, document) -> list[str]:
     share no output, so one ``submit ready`` starts all of them.
     """
     def succeeded(name):
-        return (submission_path(round_dir, name).exists()
-                and native_result(round_dir, name)["status"] == "succeeded")
+        return submission_path(round_dir, name).exists() and _succeeded(native_result(round_dir, name))
     return [row["name"] for row in document["rows"]
             if not submission_path(round_dir, row["name"]).exists()
             and all(succeeded(name) for name in row_predecessors(document, row))]
