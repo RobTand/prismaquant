@@ -2,6 +2,7 @@
 import json
 import weakref
 from collections import Counter
+from dataclasses import replace
 from fractions import Fraction
 from itertools import product
 
@@ -361,6 +362,7 @@ def test_pinned_round_trip(tmp_path, monkeypatch, multi):
     runner.run_rco_campaign(spec, tmp_path, tmp_path / "container", forward_factory=_factory)
     assert json.loads((tmp_path / "container" / "rco_receipt.json").read_bytes())["git_commit"] == "c" * 40
     assert not receipt["repricing_verified"] and receipt["repriced_totals"] is None
+    assert receipt["catalog_scope_digest"] is receipt["plan_scope_digest"] is receipt["plan_caps"] is None
     assert receipt["pins"] == {key: spec[key] for key in ("catalog", "warm_start")}
     assert receipt["hard_dp_cost"] == receipt["telemetry"][-1]["hard_dp_cost"] == result.hard_dp_cost.tolist()
     assert [row["tau"] for row in receipt["telemetry"]] == [1., .75, .5]
@@ -515,6 +517,9 @@ def test_pact_catalog_and_exact_repricing(tmp_path, monkeypatch):
         run("over", 125)
     run("fits", 127)
     receipt = json.loads((tmp_path / "fits" / "rco_receipt.json").read_bytes())
+    assert receipt["plan_scope_digest"] == receipt["catalog_scope_digest"] == "scope"
+    assert receipt["plan_caps"] == dict(wire=10**6, resident=None, placement=[127], latency=0)
+    assert receipt["pins"] == {"catalog": spec["catalog"]}
     assert receipt["repricing_verified"] and receipt["hard_dp_cost"] == 19 and receipt["repriced_totals"] == dict(
         loss=0, wire=26, resident_by_rank=[26], placement_by_rank=[126], workload_ticks=0)
     real = pact_campaign_io.write
@@ -549,38 +554,49 @@ def test_pact_catalog_and_exact_repricing(tmp_path, monkeypatch):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["catalog.json", "fits", "full"]
 
 
-def test_factory_mutation_cannot_alter_assignment_or_receipt(tmp_path):
-    catalog = dict(groups=["g0", "g1"], candidate_formats=["left", "right"], costs=[[1, 3], [1, 3]])
+@pytest.mark.parametrize("mutation", ["setup", "window", "clear"])
+def test_factory_mutation_cannot_alter_assignment_or_receipt(tmp_path, mutation):
+    # Both free choices fit. The warm start and the loss strictly prefer candidate 1.
+    catalog = dict(groups=["g0", "g1"], candidate_formats=["left", "right"], costs=[[2, 2], [1, 3]])
     raw = json.dumps(catalog).encode()
     (tmp_path / "cat.json").write_bytes(raw)
-    warm_raw = json.dumps({"g0": "left", "g1": "left"}).encode()
+    warm_raw = json.dumps({"g0": "right", "g1": "left"}).encode()
     (tmp_path / "warm.json").write_bytes(warm_raw)
     spec = dict(catalog=dict(path="cat.json", sha256=bytes_sha256hex(raw)),
                 warm_start=dict(path="warm.json", sha256=bytes_sha256hex(warm_raw)),
-                target=3, fixed_groups=["g1"], factory_pins={"teacher": "t0"}, config=dict(steps=1))
-    expected_sha = json.loads(json.dumps(spec))
+                target=3, fixed_groups=["g1"], factory_pins=dict(teacher=dict(path="t0", sha256="a"*64, byte_count=0)),
+                config=dict(steps=2, gumbel_noise=False))
+    original = json.loads(json.dumps(spec))
 
     def mutating_factory(sp, base, cat, valid):
         cat["candidate_formats"].reverse()
         cat["groups"].reverse()
-        valid.fill_(True)
+        assert valid.tolist() == [[True, True], [True, False]]
+        if mutation == "setup":
+            valid[0, 1] = False
         sp["target"] = 999
-        sp["factory_pins"]["teacher"] = "tampered"
+        sp["factory_pins"]["teacher"]["path"] = "tampered"
         sp["catalog"]["sha256"] = "0" * 64
 
         def forward(p, selected):
             cat["candidate_formats"].append("bogus")
             valid[1, 1] = True
-            return (p[0] * torch.tensor([0., 5.], dtype=p.dtype)).sum()
+            if mutation == "clear":
+                valid[0].fill_(False)
+            else:
+                valid[0, 1] = False
+            sp["factory_pins"]["teacher"]["sha256"] = "b"*64
+            return -p[0, 1]
         return forward
 
     result = runner.run_rco_campaign(spec, tmp_path, tmp_path / "out", forward_factory=mutating_factory)
-    assert result.assignment == {"g0": "left", "g1": "left"}
+    assert result.assignment == {"g0": "right", "g1": "left"}
+    assert result.final_probs[0, 1] > result.final_probs[0, 0]
     assert result.final_probs[1].tolist() == [1., 0.]
     receipt = json.loads((tmp_path / "out" / "rco_receipt.json").read_bytes())
-    assert receipt["target"] == 3 and receipt["factory_pins"] == {"teacher": "t0"}
+    assert receipt["target"] == 3 and receipt["factory_pins"] == original["factory_pins"]
     assert receipt["pins"]["catalog"]["sha256"] == bytes_sha256hex(raw)
-    assert spec == expected_sha
+    assert spec == original
 
 
 @pytest.mark.parametrize("order", [(0, 1), (1, 0)])
@@ -612,3 +628,203 @@ def test_greedy_fill_extreme_binary_fraction_no_overflow():
     r = rco.round_assignment_dp_detailed(scores, costs, None, 8., max_bins=1)
     assert r.chosen == [1, 1, 0] and r.cost == 8. and r.unused_budget == 0.
     assert r.dp_unused_budget == 4. and r.rounding_mode == "binned_single_dp_greedy_fill"
+
+
+def _priced_example():
+    family, shared = ("family", None, "base"), ("table", None, "shared")
+    fixed, local = ("table", 0, "fixed"), ("table", 1, "local")
+    first = {local: (3, (0, 7)), fixed: (2, (4, 0)), shared: (5, (0, 0)), family: (0, (0, 0))}
+    lanes = (("x", "in"), ("y", "in"))
+    menu = tuple(pact.PricedBlockOption((("a", name),), -9, wire, (3, 2), (5, 6), (3, 4), frozenset([local]),
+                                       (6, 10), lanes, (("x", "out"), ("y", "out")))
+                 for name, wire in (("left", 1), ("right", 3)))
+    edges = (pact.EdgeFactor(0, "load", "start", 0, {(("stock", "start"), lanes[0]): 3}, multiplicity=2),
+             pact.EdgeFactor(1, "finish", 0, "end", {}, equivalent_zero=True))
+    rule = pact.PlacementRule((1, 2), True, (0, 8), (4, 6), (1, 2), (1, 1))
+    return pact.PricedExecutionPlan((menu,), edges, frozenset([family, shared, fixed]), first,
+                                    {frozenset([family]): (-3, 5)}, 2, (2, 3), rule,
+                                    (Fraction(1, 3), Fraction(2, 5)), "two-rank", 17)
+
+
+def test_priced_plan_json_exact_round_trip():
+    plan = _priced_example()
+    doc = rco.priced_plan_to_json(plan)
+    assert doc["schema"] == "prismaquant.pact_priced_plan.v1"
+    assert doc["phase_weights"] == [[1, 3], [2, 5]]
+    assert rco.priced_plan_from_json(json.loads(json.dumps(doc))) == plan
+    reordered = replace(plan, first_use=dict(reversed(plan.first_use.items())))
+    assert json.dumps(rco.priced_plan_to_json(reordered)) == json.dumps(doc)
+    for caps in (pact.Caps(13, (9, 12), (20, 27), 9), pact.Caps(2**70, None, None, -3)):
+        raw = json.loads(json.dumps(rco.caps_to_json(caps)))
+        assert rco.caps_from_json(raw) == rco.caps_from_json(dict(raw, schema="prismaquant.pact_caps.v1")) == caps
+
+
+@pytest.mark.parametrize("change", [
+    lambda d: d.update(schema="unknown"), lambda d: d.pop("tuple_extensions"),
+    lambda d: d.update(fixed_resident=None), lambda d: d.update(fixed_wire=False),
+    lambda d: d.update(phase_weights=[[1, True], [2, 5]]), lambda d: d.update(phase_weights=[[1, 0]]),
+    lambda d: d.update(phase_weights=[0.1, 0.5]), lambda d: d.update(scope_digest=""),
+    lambda d: d["edges"][0].pop("multiplicity"), lambda d: d["edges"][0].update(phase=False),
+    lambda d: d["edges"][1].update(equivalent_zero=1), lambda d: d["edges"][0].update(ticks=[]),
+    lambda d: d["edges"][0]["ticks"].extend(d["edges"][0]["ticks"]),
+    lambda d: d["placement"].update(extra=0), lambda d: d["placement"].update(charge_activation=1),
+    lambda d: d["blocks"][0][0].update(needs=[["table", True, "local"]]),
+    lambda d: d["blocks"][0][0].update(wire=1.0), lambda d: d["blocks"][0][0].pop("entry"),
+    lambda d: d["blocks"][0][0].update(block_ticks=[1, 10]), lambda d: d.update(blocks=[]),
+    lambda d: d["first_use"].extend(d["first_use"]), lambda d: d["fixed_ids"].extend(d["fixed_ids"]),
+    lambda d: d["checkpoint_ticks"].extend(d["checkpoint_ticks"]), lambda d: d.update(checkpoint_ticks={}),
+])
+def test_priced_plan_refuses_invalid_json(change):
+    doc = rco.priced_plan_to_json(_priced_example())
+    change(doc)
+    with pytest.raises(ValueError, match="RCO refused"):
+        rco.priced_plan_from_json(doc)
+
+
+@pytest.mark.parametrize("change", [dict(schema=None), dict(extra=1), dict(wire=True), dict(latency=0.0),
+                                    dict(resident=[False]), dict(placement=[-1]), dict(resident=[]),
+                                    dict(placement=[1, 2]), dict(resident="1")])
+def test_caps_refuse_invalid_json(change):
+    caps = dict(wire=10, resident=[1], placement=[1], latency=0)
+    for doc in (caps | change, {"wire": 10, "latency": 0}):
+        with pytest.raises(ValueError, match="RCO refused"):
+            rco.caps_from_json(doc)
+
+
+def _prefer_left(spec, base, catalog, valid):
+    return lambda p, selected: p[0, 1]
+
+
+@pytest.fixture
+def pricing(tmp_path):
+    def pin(name, value):
+        return pact_campaign_io.write(tmp_path, name, json.dumps(value).encode())
+
+    plan = _priced_example()
+    limits = dict(wire=13, resident=[9, 12], placement=[20, 27], latency=9)
+    spec = dict(catalog=pin("catalog", rco.catalog_from_plan(plan)), target=5, config=dict(steps=1, gumbel_noise=False),
+                forward_factory=f"{__name__}:_prefer_left")
+    return spec, pin("plan", rco.priced_plan_to_json(plan)), pin("caps", limits), limits
+
+
+@pytest.mark.parametrize("mode", ["files", "flags", "spec", "inline", "mixed"])
+def test_runner_cli_repricing(tmp_path, pricing, mode):
+    spec, plan, caps, limits = pricing
+    pins = dict(catalog=spec["catalog"], plan=plan)
+    args = []
+    if mode in ("files", "flags", "mixed"):
+        args += ["--plan", "plan", "--plan-sha256", plan["sha256"]]
+        pins["plan"] = dict(path="plan", sha256=plan["sha256"])
+    else:
+        spec["plan"] = plan
+    if mode == "files":
+        args += ["--caps", "caps", "--caps-sha256", caps["sha256"]]
+        pins["caps"] = dict(path="caps", sha256=caps["sha256"])
+    elif mode == "flags":
+        args += ["--wire-cap-bytes", "13", "--resident-cap-bytes", "9,12", "--placement-cap-bytes", "20,27",
+                 "--latency-cap-ticks", "9"]
+    elif mode == "inline":
+        spec["caps"] = limits
+    else:
+        spec["caps"] = pins["caps"] = caps
+    path, out = tmp_path / "spec", tmp_path / "out"
+    path.write_text(json.dumps(spec))
+    runner.main([str(path), str(out), *args])
+    assert json.loads((out / "assignment.json").read_text()) == {"a": "left"}
+    receipt = json.loads((out / "rco_receipt.json").read_text())
+    assert receipt["repricing_verified"] is True
+    assert receipt["plan_scope_digest"] == receipt["catalog_scope_digest"] == "two-rank"
+    assert receipt["plan_caps"] == limits and receipt["pins"] == pins
+    assert receipt["repriced_totals"] == dict(loss=-9, wire=13, resident_by_rank=[9, 12],
+                                               placement_by_rank=[20, 27], workload_ticks=9)
+
+
+@pytest.mark.parametrize("case", [
+    "plan", "plan-sha256", "caps", "caps-sha256", "plan-only", "caps-only", "extra-plan", "extra-caps",
+    "bad-plan", "bad-caps", "double-caps", "partial-caps", "repeat-plan", "rank-width", "over-budget",
+])
+def test_runner_cli_refuses_ambiguous_or_invalid_pricing(tmp_path, pricing, case, capsys):
+    spec, plan, caps, limits = pricing
+    p = ["--plan", "plan", "--plan-sha256", plan["sha256"]]
+    c = ["--caps", "caps", "--caps-sha256", caps["sha256"]]
+    match = "RCO refused"
+    if case in ("plan", "plan-sha256", "caps", "caps-sha256"):
+        flags = p if case.startswith("plan") else c
+        i = flags.index("--" + case)
+        del flags[i:i+2]
+    elif case == "plan-only":
+        c = []
+    elif case == "caps-only":
+        p = []
+    elif case == "extra-plan":
+        spec["plan"] = plan
+    elif case == "extra-caps":
+        spec["caps"] = limits
+    elif case in ("bad-plan", "bad-caps"):
+        (p if case == "bad-plan" else c)[-1] = "0" * 64
+        match = "SHA-256 mismatch"
+    elif case == "double-caps":
+        c += ["--wire-cap-bytes", "13", "--latency-cap-ticks", "9"]
+    elif case == "partial-caps":
+        c = ["--latency-cap-ticks", "9"]
+    elif case == "repeat-plan":
+        p += ["--plan", "plan"]
+    else:
+        c = []
+        spec["caps"] = dict(limits, resident=[9], placement=None) if case == "rank-width" else dict(limits, latency=8)
+        match = "wrong vector width" if case == "rank-width" else "exceeds PACT caps"
+    path, out = tmp_path / "spec", tmp_path / "out"
+    path.write_text(json.dumps(spec))
+    with pytest.raises(SystemExit) as error:
+        runner.main([str(path), str(out), *p, *c])
+    assert error.value.code == 2 and match in capsys.readouterr().err
+    assert not out.exists()
+
+
+_TEACHER_PIN = dict(path="teacher/file", sha256="a"*64)
+
+
+@pytest.mark.parametrize("pins", [
+    None, [], "t0", 7, False, {"": _TEACHER_PIN}, {1: _TEACHER_PIN},
+    *(dict(teacher=v) for v in ("t0", 0, [], False, None, {}, {"path": "file"}, {"sha256": "a"*64})),
+    *(dict(teacher=dict(_TEACHER_PIN, **change)) for change in (
+        dict(extra=0), dict(sha256="A"*64), dict(sha256="a"*63), dict(sha256="g"*64), dict(sha256=0),
+        dict(byte_count=True), dict(byte_count=-1), dict(byte_count=1.0),
+        *(dict(path=p) for p in ("", "x\0y", "a/../b", "../x", "a/..", " x", "x ", False)))),
+])
+def test_factory_pins_are_strict(tmp_path, pricing, pins):
+    spec, *_ = pricing
+    with pytest.raises(ValueError, match="RCO refused: .*factory_pins"):
+        runner.run_rco_campaign(dict(spec, factory_pins=pins), tmp_path, tmp_path / "out")
+
+
+@pytest.mark.parametrize("key", ["catalog", "warm_start", "plan", "caps"])
+def test_receipt_rejects_extra_pin_fields(tmp_path, pricing, key):
+    spec, plan, caps, _ = pricing
+    spec.update(plan=plan, caps=caps)
+    spec[key] = dict(spec.get(key, spec["catalog"]), extra="untrusted")
+    with pytest.raises(ValueError, match=f"RCO refused: invalid {key} pin fields"):
+        runner.run_rco_campaign(spec, tmp_path, tmp_path / "out")
+
+
+def test_repricing_checks_scope_and_sources_before_factory(tmp_path, pricing):
+    spec, plan, caps, limits = pricing
+    spec.pop("forward_factory")
+    obj = _priced_example()
+    budget = rco.caps_from_json(limits)
+    out = tmp_path / "out"
+    for key, pin in (("plan", plan), ("caps", caps)):
+        with pytest.raises(ValueError, match=f"duplicate {key}"):
+            runner.run_rco_campaign(spec | {key: pin}, tmp_path, out, plan=obj, caps=budget)
+    for scope in (None, "", 1):
+        with pytest.raises(ValueError, match="RCO refused: .*scope"):
+            runner.run_rco_campaign(spec, tmp_path, out, plan=replace(obj, scope_digest=scope), caps=budget)
+    for i, change in enumerate(({}, dict(scope_digest="other"), dict(scope_digest=None), dict(scope_digest=""),
+                                dict(scope_digest=True))):
+        pin = pact_campaign_io.write(tmp_path, f"wrong-{i}", json.dumps(change).encode())
+        with pytest.raises(ValueError, match="RCO refused: .*scope_digest"):
+            runner.run_rco_campaign(dict(spec, catalog=pin, plan=plan, caps=caps), tmp_path, out)
+        if i >= 2:
+            with pytest.raises(ValueError, match="RCO refused: .*scope_digest"):
+                runner.run_rco_campaign(dict(spec, catalog=pin), tmp_path, out)
+    assert not out.exists()

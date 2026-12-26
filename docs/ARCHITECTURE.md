@@ -27357,11 +27357,14 @@ Set these fields in `v89-rco.json`.
   A fixed group has one valid candidate. `rco_linear` then materializes only that candidate and emits a zero candidate
   gradient without running candidate products, so fixed-only accumulation windows still compose with free windows.
   The run refuses a search in which every group is fixed.
-- Set optional `factory_pins` to a mapping of the teacher and window pins that the factory reads. The receipt records it.
   In soft mode the second argument is `None`. Return a scalar loss or `(student_logits, teacher, mask)` for each window.
   Use full logits or `RCOTopKTeacher`. For cached log probabilities, call `rco_kl_loss` with `teacher_is_log_probs=True`.
   The provider must use resident, prefetched inputs and refuse missing data.
   Each linear operation releases one materialized candidate before it requests the next one.
+- Set optional `factory_pins` to an object with nonempty teacher and window names. Each value must be a file pin.
+  Each pin has only `path`, `sha256` and an optional nonnegative integer `byte_count`. Use 64 lowercase hex digits for SHA-256.
+  Use a nonempty path without padding, control characters or `..` components. The factory verifies its own files.
+  The runner checks pin fields and records the factory pins. It verifies the digest and size, if supplied, of each file it reads.
 
 The allocator DP uses exact common units when they fit (`exact_single_dp`). Otherwise it rounds each extra charge up to a bin
 (`binned_single_dp` when no further upgrade fits or improves score). Each upgraded group can then lose up to one bin. A greedy
@@ -27373,13 +27376,25 @@ The catalog prices each group independently. PACT also charges fixed bytes, shar
 `catalog_from_plan` converts a PACT plan in which each block prices one member. Each option carries its wire bytes or
 resident bytes per rank, plus the first-use items that only its block needs. `offset` holds the fixed items: subtract it
 from the caps. It refuses blocks with more than one member and priced items that two blocks share.
-Pass `plan=` and `caps=` to `run_rco_campaign` to re-price the rounded assignment with `price_assignment` before any write.
-The run refuses a missing group or any exceeded cap. The command line cannot supply a plan, so its receipt records
-`repricing_verified: false`. Call `run_rco_campaign` from Python to re-price.
+
+To re-price the rounded assignment, pass `plan=` and `caps=` to `run_rco_campaign` or set `plan` and `caps` in the spec.
+Pin the JSON plan from `priced_plan_to_json` (schema `prismaquant.pact_priced_plan.v1`). It stores each phase weight as an integer numerator and denominator.
+Pin the JSON caps file or set `caps` to the object from `caps_to_json`. Supply `wire`, `resident`, `placement` and `latency`.
+Use bytes for wire and each rank, and integer ticks for latency. Set an unused rank vector to `null`.
+The caps object can include `schema` with value `prismaquant.pact_caps.v1`.
+Both commands accept `--plan PATH --plan-sha256 SHA256` and `--caps PATH --caps-sha256 SHA256`. Relative paths start at the spec directory.
+To supply caps without a file, use `--wire-cap-bytes N --latency-cap-ticks N`.
+Use `--resident-cap-bytes N[,N...]` and `--placement-cap-bytes N[,N...]` for optional limits in rank order.
+Supply each input once. Supply both the plan and caps or omit both.
+The catalog must have the same nonempty `scope_digest` as the plan.
+Before publication, `price_assignment` checks coverage and the runner refuses any exceeded cap.
+Without a plan the receipt records `repricing_verified: false`.
+
 `assignment.json` maps each group to its format. `rco_receipt.json` (schema `prismaquant.pact_rco.receipt.v2`) records the
 input pins, configuration, step data and final cost.
 It also records `rounding_mode`, `unused_budget` and the unused budget before the fill (`dp_unused_budget`), both from exact integers.
-It records the re-priced totals, the Git commit, the factory name, the device and the torch version.
+It records `catalog_scope_digest`, `plan_scope_digest`, `plan_caps` and `repriced_totals`. Absent values are `null`.
+`pins` includes the plan and caps only for pinned files. The receipt also records the Git commit, factory name, device and torch version.
 In a container the commit comes from `PRISMAQUANT_IDENTITY_GIT_COMMIT`.
 The run writes both files in a temporary directory next to `output` and then renames it. `output` must be absent or empty.
 The backward pass multiplies BF16 and FP16 terms of each candidate gradient in FP32 and sums them in FP64.

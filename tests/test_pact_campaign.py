@@ -11852,3 +11852,67 @@ def test_rco_campaign_stage(tmp_path):
     campaign_main(["rco", str(path), str(out)])
     assert campaign_json((out / "assignment.json").read_bytes()) == {"a": "left"}
     assert campaign_json((out / "rco_receipt.json").read_bytes())["hard_dp_cost"] == 1
+
+
+@pytest.mark.parametrize("source", ["files", "flags", "spec", "inline", "over", "hash", "partial", "conflict"])
+def test_rco_campaign_pricing(tmp_path, put, source, capsys):
+    # Hand-written JSON checks the external format independently of the plan writer.
+    lane = [["unit", "x"]]
+    menu = [dict(assignment=[["a", name]], loss=7, wire=wire, resident=[4], scratch_peak=[2],
+                 activation_peak=[1], needs=[], block_ticks=[6], entry=lane, exit=lane)
+            for name, wire in (("left", 1), ("right", 3))]
+    plan = put("plan", dict(schema="prismaquant.pact_priced_plan.v1", blocks=[menu], edges=[],
+                            fixed_ids=[], first_use=[], checkpoint_ticks=[[[], [2]]], fixed_wire=2,
+                            fixed_resident=[3], phase_weights=[[1, 2]], scope_digest="scope", tuple_extensions=0,
+                            placement=dict(fixed=[1], charge_activation=True, non_step_peak=None,
+                                           pool_gross=None, scratch_overlap=None, activation_overlap=None)))
+    limits = dict(wire=3, resident=[7], placement=[11], latency=4)
+    caps = put("caps", limits)
+    catalog = put("catalog", dict(groups=["a"], candidate_formats=["left", "right"], costs=[[1, 3]],
+                                  scope_digest="scope"))
+    spec = dict(catalog=catalog, target=2, config=dict(steps=1, gumbel_noise=False),
+                forward_factory=f"{__name__}:_rco_forward")
+    pins = dict(catalog=catalog)
+    flags = []
+    if source in ("spec", "inline", "conflict"):
+        spec["plan"] = pins["plan"] = plan
+        spec["caps"] = caps if source == "spec" else limits
+        if source == "spec":
+            pins["caps"] = caps
+    else:
+        flags = ["--plan", "plan", "--plan-sha256", plan["sha256"]]
+        pins["plan"] = dict(path="plan", sha256=plan["sha256"])
+    if source in ("files", "hash", "partial", "conflict"):
+        flags += ["--caps", "caps", "--caps-sha256", "0"*64 if source == "hash" else caps["sha256"]]
+        pins["caps"] = dict(path="caps", sha256=caps["sha256"])
+        if source == "partial":
+            flags = flags[:-2]
+    elif source in ("flags", "over"):
+        flags += ["--wire-cap-bytes", "3", "--resident-cap-bytes", "7", "--placement-cap-bytes",
+                  "10" if source == "over" else "11", "--latency-cap-ticks", "4"]
+    put("spec", spec)
+    out = tmp_path / "result"
+    argv = ["rco", str(tmp_path / "spec"), str(out), *flags]
+    errors = dict(over="exceeds PACT caps", hash="SHA-256 mismatch", partial="must occur together",
+                  conflict="duplicate caps")
+    if source in errors:
+        with pytest.raises(SystemExit) as error:
+            campaign_main(argv)
+        assert error.value.code == 2 and errors[source] in capsys.readouterr().err
+        assert not out.exists()
+        return
+    campaign_main(argv)
+    receipt = campaign_json((out / "rco_receipt.json").read_bytes())
+    assert receipt["repricing_verified"] is True
+    assert receipt["plan_scope_digest"] == receipt["catalog_scope_digest"] == "scope"
+    assert receipt["pins"] == pins and receipt["plan_caps"] == limits
+    assert receipt["repriced_totals"] == dict(wire=3, loss=7, resident_by_rank=[7],
+                                               placement_by_rank=[11], workload_ticks=4)
+
+
+@pytest.mark.parametrize("flag", ["--plan", "--plan-sha256", "--caps", "--caps-sha256", "--wire-cap-bytes",
+                                  "--resident-cap-bytes", "--placement-cap-bytes", "--latency-cap-ticks"])
+def test_rco_flags_are_stage_specific(tmp_path, capsys, flag):
+    with pytest.raises(SystemExit) as error:
+        campaign_main(["solve", str(tmp_path / "spec"), str(tmp_path / "out"), flag, "1"])
+    assert error.value.code == 2 and flag in capsys.readouterr().err

@@ -15,9 +15,10 @@ import torch
 from torch import Tensor
 
 from .contract_checks import Contract
-from .digests import DIRECT_ASCII_STRICT as codec
-from .pact_rco import (RCOOptimizer, RCOSearchStep, fixed_mask, init_logits_from_assignment, number,
-                       reprice_on_plan, require, retraction, round_assignment_dp_detailed)
+from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
+from .pact_rco import (RCOOptimizer, RCOSearchStep, caps_from_json, caps_to_json, fixed_mask,
+                       init_logits_from_assignment, number, priced_plan_from_json, reprice_on_plan,
+                       require, retraction, round_assignment_dp_detailed, validate_repricing)
 
 _check = Contract(ValueError, prefix="RCO refused: ")
 
@@ -167,24 +168,72 @@ def _head_commit():
     return out if proc.returncode == 0 and _COMMIT_RE.fullmatch(out) else None
 
 
+def _rco_pin(pin, where):
+    require(isinstance(pin, dict) and pin.keys() in ({"path", "sha256"}, {"path", "sha256", "byte_count"}),
+            f"invalid {where} pin fields")
+    path = _check.string(pin["path"], where=f"{where} path")
+    require(".." not in Path(path).parts, f"invalid {where} path")
+    require(is_sha256hex(pin["sha256"]), f"invalid {where} SHA-256")
+    size = pin.get("byte_count", 0)
+    require(type(size) is int and size >= 0, f"invalid {where} byte_count")
+    return dict(pin)
+
+
+def _rco_inputs(spec, base, plan, caps):
+    from .pact_campaign_io import campaign_json, pinned_bytes
+
+    pins = {}
+
+    def read(name, pin):
+        pins[name] = _rco_pin(pin, name)
+        raw = pinned_bytes(base, pin)
+        require(pin.get("byte_count", len(raw)) == len(raw), f"{name} byte_count differs")
+        return campaign_json(raw)
+
+    def source(name, supplied):
+        if name not in spec:
+            return supplied
+        require(supplied is None, f"duplicate {name} sources")
+        return _check.mapping(spec[name], where=name)
+
+    factory_pins = spec.get("factory_pins", {})
+    require(isinstance(factory_pins, dict), "factory_pins must be an object")
+    for name, pin in factory_pins.items():
+        require(isinstance(name, str) and name, "invalid factory_pins key")
+        _rco_pin(pin, f"factory_pins.{name}")
+    plan, caps = source("plan", plan), source("caps", caps)
+    require((plan is None) == (caps is None), "supply a PACT plan with its caps")
+    require("catalog" in spec, "missing catalog pin")
+    catalog = _check.mapping(read("catalog", spec["catalog"]), where="catalog")
+    scope = catalog.get("scope_digest")
+    require("scope_digest" not in catalog or isinstance(scope, str) and scope, "invalid catalog scope_digest")
+    warm = None
+    if "warm_start" in spec:
+        warm = _check.mapping(read("warm_start", spec["warm_start"]), where="warm_start")
+    if plan is not None:
+        if isinstance(plan, dict):
+            plan = priced_plan_from_json(read("plan", plan))
+        if isinstance(caps, dict):
+            caps = caps_from_json(read("caps", caps) if "path" in caps or "sha256" in caps else caps)
+        validate_repricing(plan, caps)
+        require(scope == plan.scope_digest, "catalog scope_digest is missing or differs from the PACT plan")
+    return catalog, warm, plan, caps, pins, factory_pins
+
+
 def run_rco_campaign(spec, base, output, *, forward_factory=None, plan=None, caps=None):
     """Only run trusted specs. Publish the output directory atomically; it must be absent or empty.
 
     The factory receives (spec, base, verified_catalog, valid). valid is the effective [N,K] mask after
     fixed groups: load only those candidates. A PACT plan with its caps re-prices the assignment first.
     """
-    from .pact_campaign_io import read_pin, write
+    from .pact_campaign_io import write
 
     _check.mapping(spec, where="spec")
     spec = deepcopy(spec)
-    spec_sha256 = codec.sha256(spec)
     output = Path(output).absolute()
     require(not output.exists() or output.is_dir() and not any(output.iterdir()), "output must be absent or empty")
-    require("catalog" in spec, "missing catalog pin")
-    pins = deepcopy({key: spec[key] for key in ("catalog", "warm_start") if key in spec})
-    catalog = read_pin(base, pins["catalog"])
-    warm = _check.mapping(read_pin(base, pins["warm_start"]), where="warm_start") if "warm_start" in pins else None
-    factory_pins = deepcopy(_check.mapping(spec.get("factory_pins", {}), where="factory_pins"))
+    catalog, warm, plan, caps, pins, factory_pins = _rco_inputs(spec, base, plan, caps)
+    spec_sha256 = codec.sha256(spec)
     config = RCOConfig(**spec.get("config", {}))
     device = torch.device(spec.get("device", "cpu"))
     costs = _numeric_tensor(catalog["costs"], device)
@@ -209,6 +258,9 @@ def run_rco_campaign(spec, base, output, *, forward_factory=None, plan=None, cap
             assignment=assignment, target=raw_target, hard_dp_cost=result.hard_dp_cost.tolist(),
             expected_cost=result.expected_cost.tolist(), rounding_mode=result.rounding_mode,
             unused_budget=result.unused_budget.tolist(), dp_unused_budget=result.dp_unused_budget.tolist(),
+            catalog_scope_digest=catalog.get("scope_digest"),
+            plan_scope_digest=None if plan is None else plan.scope_digest,
+            plan_caps=None if caps is None else caps_to_json(caps),
             repricing_verified=totals is not None, repriced_totals=None if totals is None else dict(
                 loss=totals.loss, wire=totals.wire, resident_by_rank=totals.resident_by_rank,
                 placement_by_rank=totals.placement_by_rank, workload_ticks=totals.workload_ticks),
@@ -220,14 +272,54 @@ def run_rco_campaign(spec, base, output, *, forward_factory=None, plan=None, cap
     return result
 
 
+def add_rco_arguments(parser):
+    group = parser.add_argument_group("RCO exact re-pricing")
+    for name in ("plan", "caps"):
+        group.add_argument(f"--{name}", action="append", metavar="PATH")
+        group.add_argument(f"--{name}-sha256", action="append", metavar="SHA256")
+    group.add_argument("--wire-cap-bytes", action="append", type=int)
+    group.add_argument("--latency-cap-ticks", action="append", type=int)
+    for name in ("resident", "placement"):
+        group.add_argument(f"--{name}-cap-bytes", action="append", metavar="N[,N...]",
+                           type=lambda value: list(map(int, value.split(","))))
+
+
+def rco_cli_inputs(args):
+    def single(name):
+        values = getattr(args, name)
+        if values is not None:
+            require(len(values) == 1, f"duplicate --{name.replace('_', '-')}")
+            return values[0]
+
+    inputs = {}
+    for name in ("plan", "caps"):
+        path, digest = single(name), single(name + "_sha256")
+        require((path is None) == (digest is None), f"--{name} and --{name}-sha256 must occur together")
+        if path is not None:
+            inputs[name] = dict(path=path, sha256=digest)
+    limits = dict(wire=single("wire_cap_bytes"), resident=single("resident_cap_bytes"),
+                  placement=single("placement_cap_bytes"), latency=single("latency_cap_ticks"))
+    if any(v is not None for v in limits.values()):
+        require("caps" not in inputs, "--caps conflicts with explicit caps")
+        require(limits["wire"] is not None and limits["latency"] is not None,
+                "explicit caps require --wire-cap-bytes and --latency-cap-ticks")
+        inputs["caps"] = limits
+    return inputs
+
+
 def main(argv=None):
     from .pact_campaign_io import campaign_json
 
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("spec", type=Path)
     parser.add_argument("output", type=Path)
+    add_rco_arguments(parser)
     args = parser.parse_args(argv)
-    run_rco_campaign(campaign_json(args.spec.read_bytes()), args.spec.resolve().parent, args.output)
+    try:
+        run_rco_campaign(campaign_json(args.spec.read_bytes()), args.spec.resolve().parent, args.output,
+                         **rco_cli_inputs(args))
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

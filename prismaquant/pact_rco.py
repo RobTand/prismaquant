@@ -6,8 +6,10 @@ Constrained Optimization, arXiv:2605.00649 (IST-DASLab/RCO, Apache-2.0).
 from __future__ import annotations
 
 import heapq
+import json
 import math
-from dataclasses import dataclass, replace
+from collections.abc import Mapping
+from dataclasses import dataclass, fields, is_dataclass, replace
 from fractions import Fraction
 from typing import Protocol, runtime_checkable
 
@@ -15,6 +17,7 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
+from . import pact_exact_v2 as pact
 from .contract_checks import Contract
 from .kl_fisher import forward_kl_per_token
 
@@ -366,8 +369,6 @@ def _greedy_fill(menus, chosen, rem):
 
 def _multi_dp(menus, caps):
     """One additive block per group. Wire and rank caps represent independent prices."""
-    from . import pact_exact_v2 as pact
-
     zero = (0,) * (len(caps) - 1)
     lane = (("rco", "option"),)
     losses, scale = pact.exact_column(-score for menu in menus for _, score, _ in menu)
@@ -385,6 +386,126 @@ def _multi_dp(menus, caps):
     return [int(assignment[str(i)]) for i in range(len(blocks))]
 
 
+_PLAN_SCHEMA = "prismaquant.pact_priced_plan.v1"
+_CAPS_SCHEMA = "prismaquant.pact_caps.v1"
+
+
+def _pricing_json(value):
+    """Keep tuple order. Sort sets and map keys, including identities with a null rank."""
+    if isinstance(value, Fraction):
+        return [value.numerator, value.denominator]
+    if is_dataclass(value):
+        return {f.name: _pricing_json(getattr(value, f.name)) for f in fields(value)}
+    if isinstance(value, Mapping):
+        rows = ([_pricing_json(k), _pricing_json(v)] for k, v in value.items())
+        return sorted(rows, key=lambda row: json.dumps(row[0]))
+    if isinstance(value, frozenset):
+        _check_identity_ranks(value)
+        return sorted(map(_pricing_json, value), key=json.dumps)
+    if isinstance(value, tuple):
+        return list(map(_pricing_json, value))
+    return value
+
+
+def _pricing_array(value):
+    require(type(value) is list, "expected a pricing array")
+    return value
+
+
+def _tuple_tree(value):
+    if type(value) is list:
+        return tuple(map(_tuple_tree, value))
+    require(value is None or type(value) in (int, bool, str), "invalid pricing value")
+    return value
+
+
+def _pricing_record(cls, row, **readers):
+    keys = frozenset(f.name for f in fields(cls))
+    _check.exact_mapping(row, keys=keys, where=cls.__name__)
+    return cls(**{k: readers.get(k, _tuple_tree)(v) for k, v in row.items()})
+
+
+def _price_map(rows, key=_tuple_tree):
+    prices = {}
+    for row in _pricing_array(rows):
+        require(len(_pricing_array(row)) == 2, "expected a pricing key and value")
+        k = key(row[0])
+        require(k not in prices, "duplicate pricing key")
+        prices[k] = _tuple_tree(row[1])
+    return prices
+
+
+def _check_identity_ranks(ids):
+    # Membership alone accepts a boolean rank in place of 0 or 1.
+    require(all(isinstance(i, tuple) and len(i) == 3 and (i[1] is None or type(i[1]) is int)
+                for i in ids), "invalid identity")
+
+
+def _identities(rows):
+    ids = frozenset(map(_tuple_tree, _pricing_array(rows)))
+    require(len(ids) == len(rows), "duplicate identity")
+    _check_identity_ranks(ids)
+    return ids
+
+
+def _phase_weight(pair):
+    require(len(_pricing_array(pair)) == 2 and all(type(n) is int and n > 0 for n in pair), "invalid phase weight")
+    return Fraction(*pair)
+
+
+def _checked_plan(plan):
+    require(isinstance(plan, pact.PricedExecutionPlan) and plan.blocks, "empty PACT plan")
+    require(isinstance(plan.fixed_resident, tuple), "invalid fixed resident bytes")
+    try:
+        plan._index
+    except pact.CoverageError as exc:
+        _check.fail(f"invalid PACT plan: {exc}")
+    return plan
+
+
+def priced_plan_to_json(plan):
+    """Return a JSON object with exact weights and full physical prices."""
+    return dict(schema=_PLAN_SCHEMA, **_pricing_json(_checked_plan(plan)))
+
+
+def priced_plan_from_json(doc):
+    require(isinstance(doc, dict) and doc.get("schema") == _PLAN_SCHEMA, "invalid PACT plan schema")
+
+    def blocks(rows):
+        return tuple(tuple(_pricing_record(pact.PricedBlockOption, o, needs=_identities)
+                           for o in _pricing_array(menu)) for menu in _pricing_array(rows))
+
+    return _checked_plan(_pricing_record(
+        pact.PricedExecutionPlan, {k: v for k, v in doc.items() if k != "schema"},
+        blocks=blocks, fixed_ids=_identities, first_use=_price_map,
+        checkpoint_ticks=lambda rows: _price_map(rows, _identities),
+        edges=lambda rows: tuple(_pricing_record(pact.EdgeFactor, e, ticks=_price_map) for e in _pricing_array(rows)),
+        placement=lambda row: _pricing_record(pact.PlacementRule, row),
+        phase_weights=lambda rows: tuple(map(_phase_weight, _pricing_array(rows)))))
+
+
+def _checked_caps(caps):
+    require(isinstance(caps, pact.Caps) and type(caps.wire) is int and caps.wire >= 0
+            and type(caps.latency) is int, "invalid wire or latency cap")
+    widths = set()
+    for vector in (caps.resident, caps.placement):
+        if vector is not None:
+            require(isinstance(vector, tuple) and vector and all(type(n) is int and n >= 0 for n in vector),
+                    "invalid rank cap")
+            widths.add(len(vector))
+    require(len(widths) <= 1, "rank cap widths differ")
+    return caps
+
+
+def caps_to_json(caps):
+    return _pricing_json(_checked_caps(caps))
+
+
+def caps_from_json(doc):
+    require(isinstance(doc, dict) and doc.get("schema", _CAPS_SCHEMA) == _CAPS_SCHEMA, "invalid PACT caps schema")
+    return _checked_caps(_pricing_record(pact.Caps, {k: v for k, v in doc.items() if k != "schema"}))
+
+
 def catalog_from_plan(plan, *, columns=("wire",)):
     """Build an RCO catalog from a PACT plan whose blocks each price one member.
 
@@ -393,15 +514,9 @@ def catalog_from_plan(plan, *, columns=("wire",)):
     A priced item that two blocks need couples them, so it is refused. Edges, peaks and placement stay
     outside the catalog. Check the rounded assignment with reprice_on_plan.
     """
-    from .pact_exact_v2 import CoverageError
-
     require(columns and set(columns) <= {"wire", "resident"}, "unknown catalog column")
     require(len(set(columns)) == len(columns), "duplicate catalog column")
-    try:
-        plan._index
-    except CoverageError as exc:
-        _check.fail(f"invalid PACT plan: {exc}")
-    require(plan.blocks, "empty PACT plan")
+    _checked_plan(plan)
     priced = {i for i, (wire, resident) in plan.first_use.items()
               if i not in plan.fixed_ids and (wire or any(resident))}
     owner = {}
@@ -427,14 +542,22 @@ def catalog_from_plan(plan, *, columns=("wire",)):
                 valid=[[f in m for f in formats] for m in menus], offset=offset, scope_digest=plan.scope_digest)
 
 
+def validate_repricing(plan, caps):
+    require(isinstance(plan, pact.PricedExecutionPlan) and isinstance(caps, pact.Caps),
+            "supply a PACT plan with its caps")
+    require(isinstance(plan.scope_digest, str) and plan.scope_digest, "invalid plan scope_digest")
+    try:
+        pact.validate_problem(pact.PactV2Problem(plan, caps, 1, 1))
+    except pact.CoverageError as exc:
+        _check.fail(f"PACT re-pricing: {exc}")
+
+
 def reprice_on_plan(plan, caps, assignment):
     """Price a group-to-format map on the original PACT plan. Refuse a missing group or any exceeded cap."""
-    from .pact_exact_v2 import CoverageError, PactV2Problem, price_assignment, validate_problem
-
+    validate_repricing(plan, caps)
     try:
-        validate_problem(PactV2Problem(plan, caps, 1, 1))
-        totals = price_assignment(plan, tuple(sorted(assignment.items())))
-    except CoverageError as exc:
+        totals = pact.price_assignment(plan, tuple(sorted(assignment.items())))
+    except pact.CoverageError as exc:
         _check.fail(f"PACT re-pricing: {exc}")
     gaps = caps.gaps(totals)
     require(max(gaps) <= 0, f"re-priced assignment exceeds PACT caps (wire, latency, ranks) by {gaps}")
@@ -464,8 +587,6 @@ def round_assignment_dp_detailed(scores, costs, valid, target, *, max_bins=16384
     One column uses exact common units when they fit. Otherwise it uses conservative ceiling bins,
     then a greedy fill spends the exact remainder. Several columns use the exact PACT solver.
     """
-    from .pact_exact_v2 import exact_column
-
     _check.integer(max_bins, where="max_bins", minimum=1)
     valid = _candidate_mask(scores, valid)
     require(scores[valid].isfinite().all(), "non-finite score")
@@ -477,7 +598,7 @@ def round_assignment_dp_detailed(scores, costs, valid, target, *, max_bins=16384
     caps, scales, bases, columns = [], [], [], []
     masks = valid.tolist()
     for col, cap in zip(c.movedim(-1, 0).tolist(), limits):
-        ticks, scale = exact_column([cap, *(v for row in col for v in row)])
+        ticks, scale = pact.exact_column([cap, *(v for row in col for v in row)])
         width = scores.size(1)
         rows = [ticks[i:i + width] for i in range(1, len(ticks), width)]
         low = [min(v for v, ok in zip(row, mask) if ok) for row, mask in zip(rows, masks)]
