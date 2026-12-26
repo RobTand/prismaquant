@@ -2968,6 +2968,99 @@ def test_fisher_replicas_charge_only_pending_work_in_each_pool():
     assert window.charge(a.model, 5, cpu=True) == (0, 38)
 
 
+@pytest.mark.parametrize("kind,share,owner", [("cuda", 1, 0), ("cuda", 2, 0), ("cpu", 2, 1), ("cuda", 2, 1)])
+def test_fisher_waits_for_a_partly_loaded_expert_stack(monkeypatch, capsys, kind, share, owner):
+    """Two CPU sweeps and one loader, under 128 MiB. The guard models GiB of FP8 source data."""
+    from concurrent.futures import ThreadPoolExecutor, wait
+    from contextlib import contextmanager
+    from copy import deepcopy
+    from threading import Event, Lock
+    from prismaquant import pact_campaign_probe as probe
+    from tests.deepseek_v41_fixtures import boundary_draw
+
+    model, fit, *_ = boundary_draw()
+    gib = 1 << 30
+    ahead_of, context = [1], SimpleNamespace(_inflight={}, _inflight_lock=Lock())
+    ready, waiting, released = Event(), Event(), Event()
+
+    def inflight():
+        with context._inflight_lock:
+            read = context._inflight.get(ahead_of[0])
+        return (10 * gib, gib) if read and not read.done() else (0, 0)
+
+    def fits(label, reserve_bytes, reserve_device_bytes):
+        # Chunk one holds almost all of the next 8 GiB layer. The last chunk releases host staging.
+        pending = any(inflight())
+        stack = 8 * gib - (gib // 8 if pending else 0)
+        if kind == "cpu":
+            held = 16 * gib + stack if context._inflight else 0
+            return held + reserve_bytes + reserve_device_bytes <= 39 * gib
+        held = 8 * gib + (0 if owner else stack) if context._inflight else 0
+        host = gib if owner and pending else 0
+        return host + reserve_bytes <= share * gib + gib // 2 and held + reserve_device_bytes <= 24 * gib
+
+    setattr(fits, memory_management.SEPARATE_RESERVATIONS, True)
+    guard = SimpleNamespace(check=lambda *a, **k: None, reservation_probe=lambda: fits)
+
+    def replica(m, index):
+        source = partial(nullcontext)
+        source.window = SimpleNamespace(sizes=[8 * gib] * 2, cpu=gib, device=2 * gib)
+        source.inflight = inflight if index == owner else None
+        roster = {0: [({"attn.wo_b": m.model.layers[0].attn.wo_b}, None)], None: [({"lm_head": m.lm_head}, None)]}
+        return stage.Replica(m, fit, roster, {}, guard, source)
+
+    home = replica(model, 0)
+    expected = stage._fit_fisher(*home[:4], 1, guard)
+    capsys.readouterr()
+    peers = [replica(deepcopy(model), 1)] if share == 2 else []
+    installed = stage._FisherSources.installed
+
+    @contextmanager
+    def first_layer(window, replica, layer):
+        with installed(window, replica, layer):
+            if layer is not replica.model.model.layers[0] or released.is_set():
+                yield
+            elif replica.model is not model:
+                ready.set()
+                assert released.wait(30)
+                yield
+            else:
+                assert not peers or ready.wait(30)
+                target = [home, *peers][owner].model.model.layers[1]
+
+                def finish():
+                    assert waiting.wait(30)
+                    with window.lock, context._inflight_lock:
+                        return target
+
+                context._inflight[1] = pool.submit(finish)
+                try:
+                    yield
+                    assert waiting.is_set() and context._inflight[1].done()
+                    assert context._inflight[1].result(timeout=30) is target
+                finally:
+                    waiting.set()
+                    context._inflight.clear()
+                    released.set()
+
+    def wait_for_read(futures):
+        assert futures == [context._inflight[1]] and not futures[0].done()
+        waiting.set()
+        assert not wait(futures, timeout=30).not_done
+
+    monkeypatch.setattr(stage, "wait", wait_for_read)
+    monkeypatch.setattr(stage._FisherSources, "installed", first_layer)
+    monkeypatch.setattr(stage, "capability", lambda _: memory_management.Capability(kind, kind == "cpu", 24 * gib))
+    monkeypatch.setattr(stage, "_layer_bytes", lambda _: 8 * gib)
+    monkeypatch.setattr(probe, "_stage1_layer_bytes", lambda *a: 5 * gib)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        actual = stage._fit_fisher(*home[:4], 1, guard, home.stream, peers=peers)
+    assert f"boundary.pre_mix plane: {512 // share} bytes on tier device" in capsys.readouterr().out
+    assert actual.tokens == fit.numel() and actual.sums.keys() == expected.sums.keys() == {"attn.wo_b", "lm_head"}
+    for name, value in expected.sums.items():
+        assert value.any() and torch.equal(actual.sums[name], value)
+
+
 def test_fisher_lazy_plane_leaves_room_for_pending_decode(monkeypatch):
     """One CPU worker, under 64 MiB. Only the placement requests use GiB."""
     from prismaquant import hardware_tiers, layer_major, pact_campaign_probe as probe
@@ -2989,15 +3082,25 @@ def test_fisher_lazy_plane_leaves_room_for_pending_decode(monkeypatch):
     source = partial(nullcontext)
     source.window = SimpleNamespace(sizes=[8 * gib] * 2, cpu=gib, device=2 * gib)
     source.inflight = lambda: pending
+    source.inflight.wait = lambda: pytest.fail("a pinned plane must not wait for the prefetch")
 
     def sweep(model, ids, layers, taps, place, pull, *, stream, **kwargs):
         nonlocal held, pending
+
+        def finish():
+            nonlocal held, pending
+            held, pending = 17 * gib, (0, 0)
+
         with stream(0, 1):
             held, pending = 8 * gib, (10 * gib, gib)
             # 8 GiB installed, 8 + 2 GiB pending and 5 GiB for replay leave 1 GiB.
             assert place("boundary.pre_mix", (2 * gib,), torch.uint8, [(0, 0)]) == "pinned"
             assert place("boundary.key", (gib,), torch.uint8, [(0, 0)]) == "device"
-            held, pending = 17 * gib, (0, 0)
+            del source.inflight.wait
+            held = 15 * gib
+            with pytest.raises(RuntimeError, match="no scratch tier admits the blocked plane"):
+                place("blocked", (512,), torch.uint8, [(0, 0)])
+            source.inflight.wait = finish
             assert place("cotangent.pre_mix", (2 * gib,), torch.uint8, [(0, 0)]) == "device"
 
     monkeypatch.setattr(layer_major, "reverse_fisher_sweep", sweep)

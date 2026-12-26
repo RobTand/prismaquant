@@ -1,6 +1,6 @@
 """Capture the fit Hessians consumed by the PACT wire and arm exporters."""
 from collections import defaultdict
-from concurrent.futures import wait
+from concurrent.futures import Future, wait
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import Context
 from dataclasses import asdict
@@ -8,6 +8,7 @@ import errno
 import fcntl
 from functools import partial
 from importlib.metadata import version
+from inspect import getclosurevars, unwrap
 from itertools import batched
 from math import inf, isfinite, prod
 import os
@@ -1342,8 +1343,6 @@ def _layer_bytes(layer):
 
 def _fisher_window(replica):
     """Return one required layer, device decode space and host staging. The stream can drop the second layer."""
-    from inspect import getclosurevars, unwrap
-
     stream = replica.stream
     if stream is None:
         return 0, 0, 0
@@ -1356,6 +1355,16 @@ def _fisher_window(replica):
     if hasattr(window, "sizes"):
         return max(window.sizes, default=0), window.device, window.cpu
     return window[0], 0, window[1]
+
+
+def _prefetch_future(inflight):
+    """Read the same slot as streamed_source_model.inflight. Only install consumes the result."""
+    if getattr(inflight, "__closure__", None):
+        source = getclosurevars(inflight).nonlocals
+        context, ahead = source.get("context"), source.get("ahead_of")
+        if context is not None and ahead:
+            with context._inflight_lock:
+                return context._inflight.get(ahead[0])
 
 
 class _FisherSources:
@@ -1377,18 +1386,38 @@ class _FisherSources:
             with self.lock:
                 del self.active[key]
 
-    def charge(self, model, work, cpu):
+    def charge(self, model, work, cpu, observed=None):
         device = host = 0
         for key, (layer, decode, staging) in self.windows.items():
-            if not cpu and key != id(model):
-                host += staging
-                continue
+            local = cpu or key == id(model)
             resident, inflight = self.active.get(key, (0, None))
             pending, transient = inflight() if callable(inflight) else (0, 0)
+            if observed is not None and (transient or (local and pending)):
+                observed[key] = self.active[key]
             # Only a prefetch decodes during replay. Its charge includes its own decode and host staging.
-            device += layer - resident + max(decode, work + pending)
+            if local:
+                device += layer - resident + max(decode, work + pending)
             host += max(staging, transient)
         return (0, host + device) if cpu else (device, host)
+
+    def settle_pending(self, observed):
+        """Wait only for reads seen during this placement. A peer can move on before the refusal."""
+        futures, callbacks = [], []
+        with self.lock:
+            for key, entry in observed.items():
+                inflight = entry[1]
+                if self.active.get(key) is not entry or not any(inflight()):
+                    continue
+                if callable(callback := getattr(inflight, "wait", None)):
+                    callbacks.append(callback)
+                elif isinstance(future := _prefetch_future(inflight), Future):
+                    futures.append(future)
+        if futures:
+            wait(futures)
+        for callback in callbacks:
+            callback()
+        with self.lock:
+            return any(self.active.get(key) is not entry or not any(entry[1]()) for key, entry in observed.items())
 
 
 def _fit_fisher(model, fit, roster, traces, batch, guard, stream=None, *, sweep_budget_bytes=None, logit_mask=None, peers=()):
@@ -1526,14 +1555,27 @@ def _sweep_fisher(replica, batch, fisher, *, sweep_budget_bytes=None, logit_mask
         with bound(i, ahead), window.installed(replica, layers[i]):
             yield
 
+    observed = {}
+
     def fits(cpu_bytes, device_bytes):
         # Keep each CPU peer installed until the guard has read its resident bytes.
         with window.lock:
-            peak, host = window.charge(model, work, cap.kind == "cpu")
+            peak, host = window.charge(model, work, cap.kind == "cpu", observed)
             check = guard.reservation_probe()
         return reserve_allocation(check, "Fisher boundary placement",
                                   cpu_bytes=host + share * (row_cpu + cpu_bytes) + beside["cpu_bytes"],
                                   device_bytes=device_bytes + peak + beside["device_bytes"])
+
+    def place(*args):
+        # A chunked read can hold its whole stack while the guard still charges the pending layer.
+        for attempt in range(share + 1):
+            observed.clear()
+            try:
+                return allocate(*args)
+            except RuntimeError as error:
+                if (attempt == share or not str(error).startswith("no scratch tier admits the ")
+                        or not window.settle_pending(observed)):
+                    raise
 
     tiers = scratch_tiers(cap, scratch or _scratch_directories(), fits=fits,
                           binder=lambda tier: hca_binder(tier.get("hca")), device_max_bytes=256 << 20 if cap.unified else inf)
@@ -1553,8 +1595,8 @@ def _sweep_fisher(replica, batch, fisher, *, sweep_budget_bytes=None, logit_mask
                 return fisher.pull_head_chunks(hidden, lm_head, logit_mask=mask[start:start + len(hidden)],
                                                allow_empty=True)
         with ExitStack() as scope:
-            place = _fisher_planes(planes(tiers, scope, fit.device, stages=batch + 2), sweep_budget_bytes)
-            reverse_fisher_sweep(model, fit[rows], layers, lambda i, j: taps(i, first + j), place,
+            allocate = planes(tiers, scope, fit.device, stages=batch + 2)
+            reverse_fisher_sweep(model, fit[rows], layers, lambda i, j: taps(i, first + j), _fisher_planes(place, sweep_budget_bytes),
                                  pull_head, batch=batch, stream=counted if stream else None,
                                  reserve=partial(_reserve_head, guard, **beside))
         require(logit_mask is None or sum(pulled) == rows.stop - rows.start, "Fisher head pulls differ from fit rows")
