@@ -395,6 +395,23 @@ def test_restart_preserves_pilots_but_enforces_new_bulk_limit(world, broker):
     assert "host memory evidence" in result["attempts"][result["first_unmet"]]["detail"]
 
 
+def test_numeric_b2_tiling_and_pilot_dependencies(world):
+    tuning = dict(world.tuning, active={"0:8": 1, "16:24": 1, "8:16": 1})
+    assert list(D.b2_shards(tuning, 3, 24)) == ["000_008", "008_016", "016_024"]
+    for active in ({"0:8": 1}, {"0:8": 1, "7:24": 1}, {"0:8": 1, "9:24": 1}, {"0:24": 1, "00:24": 1}):
+        with pytest.raises(ValueError, match="tile"):
+            D.b2_shards(dict(tuning, active=active), 3, 24)
+    graph, _ = build(world, "dsv41_b2", dict(world.tuning, decision=decision(world)))
+    for name in ("dsv41_b2[000_002-L00_02]", "dsv41_b2[002_004-forward]", "dsv41_b2[000_002-drop]", "dsv41_b2"):
+        assert "dsv41_b2_pilot" in graph.parents[name]
+
+
+def test_standalone_b2_facts_checks_every_span(world):
+    for active in ({"1:999": 7, "0:1": 2}, {"0:1": 2, "1:3": 4}, {"0:3": 6, "1:4": 7}):
+        with pytest.raises(ValueError, match="tile"):
+            D.b2_facts(dict(b2=dict(world.tuning, active=active), pins=world.pins, runtime=world.runtime), None, None, A, A)
+
+
 def test_a_b2_setting_changes_no_key_of_the_encode(world):
     ref = dict(path=str(world.tmp / "x"), sha256=A)
     accepted = dict(dsv41_capture=dict(capture=ref, plan=ref))
@@ -1251,6 +1268,29 @@ def test_the_whole_campaign_runs_on_the_one_controller_with_telemetry(world, bro
     assert set(doc) == {"schema", "evidence", "rows", "active_targets", "renders", "contributing", "b2"} and doc["schema"] == "prismaquant.pqx_b2_pool.v2" and doc["evidence"] == facts
     assert (doc["rows"], doc["active_targets"]) == ([2, 4], 4) and len(doc["b2"]) == len(doc["contributing"]) == 3 * (6 + 3 + 96) + 1
     assert all(type(facts["b2"][k]) is int for k in ("seed", "probes", "seq_len"))
+
+
+def released(world, broker, **changes):
+    end = campaign(world, broker, "dsv41_encode")
+    assert end["exit_code"] == 0
+    outputs = lambda name: D.read(end["attempts"][name]["pin"]["path"])["outputs"]
+    ref = outputs("dsv41_encode")["pool"]
+    plan = D.read(outputs("dsv41_capture")["plan"]["path"])
+    pool = D.Pool(Path(ref["path"]).parent, ref["sha256"], plan, GUARD, D.checkpoint(world.pins["source"]))
+    roster = D.roster_sha256([pool.layer(l)[0] for l in range(-1, LAYERS)], world.pins["source"])
+    tuning = dict(world.tuning, roster_sha256=roster, **changes)
+    facts = D.b2_facts(dict(b2=tuning, pins=world.pins, runtime=world.runtime), plan, pool, world.gen["identity_sha256"], roster)
+    return dict(tuning, decision=put(world.tmp / "release.json", dict(schema="prismaquant.pqx_release_decision.v1", plans=dict(tp1=A), evidence=facts)))
+
+
+def test_one_shard_one_cut_requires_pilot_before_drop_and_completion(world, broker):
+    tuning = released(world, broker, active={"0:4": 9}, cuts=["0:3"])
+    result = campaign(world, broker, "dsv41_b2", tuning)
+    assert result["exit_code"] == 0
+    events = tel.read_events(world.tmp / "out" / tel.EVENTS_FILE)[0]
+    order = [(e.get("node"), e["event"]) for e in events]
+    assert (order.index(("dsv41_b2[000_004-L00_03]", "completed")) < order.index(("dsv41_b2_pilot", "completed"))
+            < order.index(("dsv41_b2[000_004-drop]", "dispatched")) < order.index(("dsv41_b2", "dispatched")))
 
 
 def test_only_a_host_without_other_work_uses_up_a_retry(world, broker, monkeypatch):

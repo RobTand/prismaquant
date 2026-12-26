@@ -741,11 +741,17 @@ def decided(evidence, facts):
     need(a == b, f"the release decision is not for this run. It differs in {sorted(k for k in {*a, *b} if a.get(k) != b.get(k))}")
 
 
-def b2_shards(tuning, layers):
+def active_spans(active, rows):
+    spans = sorted(list(map(int, key.split(":"))) for key in active)
+    need(spans and all(0 <= a < b <= rows and f"{a}:{b}" in active for a, b in spans)
+         and [0, *(b for _, b in spans)] == [*(a for a, _ in spans), rows], f"the shards do not tile the draw: {spans}")
+    return spans
+
+
+def b2_shards(tuning, layers, rows):
     """``{shard: {rows, cuts}}``. The shards tile the draw, and the cuts tile the layers."""
     spans = lambda texts: [list(map(int, x.split(":"))) for x in texts]
-    shards, cuts = spans(tuning["active"]), spans(tuning["cuts"])
-    need(shards and shards[0][0] == 0 and all(a < b for a, b in shards) and all(x[1] == y[0] for x, y in zip(shards, shards[1:])), f"the shards do not tile the draw: {shards}")
+    shards, cuts = active_spans(tuning["active"], rows), spans(tuning["cuts"])
     tiles(cuts, layers, "the B2 cuts")
     return {f"{a:03d}_{b:03d}": dict(rows=[a, b], cuts=cuts) for a, b in shards}
 
@@ -769,10 +775,11 @@ def b2_facts(spec, plan, pool, capture_identity_sha256, roster):
     mask, shape, active = mask_facts(draw)
     pinned = pins["draws"][b2["draw"]]
     need((file_sha(draw), mask, shape) == (pinned["sha256"], pinned["mask_sha256"], [pinned["rows"], pins["method"]["seq_len"]]), "the draw or its mask is not the pinned one")
-    for span, count in b2["active"].items():
-        a, b = map(int, span.split(":"))
+    for a, b in active_spans(b2["active"], len(active)):
+        span = f"{a}:{b}"
+        count = b2["active"][span]
         need(type(count) is int and count == sum(active[a:b]) > 0, f"rows {span}: the mask has {sum(active[a:b])} active targets, not {count!r}")
-    need(b <= len(active) and sum(b2["active"].values()) == sum(active) == pinned["active_targets"], "the B2 shards do not cover the draw")
+    need(sum(b2["active"].values()) == sum(active) == pinned["active_targets"], "the B2 shards do not cover the draw")
     need(file_sha(runtime["source_tensors"]) == pins["source_tensors_sha256"], "the source tensor record is not the pinned one")
     method = {k: pins["method"][k] for k in ("seed", "probes", "seq_len")} | {k: b2[k] for k in ("draw_role", "probe_distribution", "temperature")}
     check_method(method)
@@ -1151,7 +1158,7 @@ def _b2_nodes(docs, plan, add, gpu, shared):
 
     The first part and the first cut of the first shard are the pilot. No other forward job starts before it passed."""
     b2, pins, capture = docs["b2"], docs["pins"], docs["capture"]
-    shards = b2_shards(b2, plan["layers"])
+    shards = b2_shards(b2, plan["layers"], pins["draws"][b2["draw"]]["rows"])
     tuning = {k: v for k, v in b2.items() if k != "decision"}
     common = lambda p: dict(shared, pins=pins, b2=tuning, decision=b2["decision"], plan=p["dsv41_capture"]["plan"], pool=p["dsv41_encode"]["pool"], generation_id=capture["generation_id"])
     add("dsv41_b2_decision", ("dsv41_capture", "dsv41_encode"), lambda p: dict(common(p), op="decision"))
@@ -1175,11 +1182,12 @@ def _b2_nodes(docs, plan, add, gpu, shared):
         inputs = ("dsv41_capture", "dsv41_encode", "dsv41_b2_decision")
         add(names[0], (*inputs, *gate), part(shard, v["rows"], None, None), *requests["b2_forward"])
         for above, name, cut in zip(names, names[1:], v["cuts"]):
-            add(name, (*inputs, above), part(shard, v["rows"], list(cut), above), *requests["b2_reverse"], colocate=above)
+            pilot = ("dsv41_b2_pilot",) if not parts_of and above == names[1] else ()
+            add(name, (*inputs, above, *pilot), part(shard, v["rows"], list(cut), above), *requests["b2_reverse"], colocate=above)
         if not parts_of:
             add("dsv41_b2_pilot", names[:2], lambda p, names=tuple(names[:2]): dict(op="pilot", parts=[p[n]["part"] for n in names]))
         parts_of[shard] = names
-        add(f"dsv41_b2[{shard}-drop]", (names[0], names[-1]), lambda p, name=names[0], shard=shard: dict(op="drop", shard=shard, state=load(p[name]["part"]["path"], p[name]["part"]["sha256"])[0]["state"]["dir"]), drop, colocate=names[0])
-    add("dsv41_b2", ("dsv41_b2_decision", *(n for names in parts_of.values() for n in names[1:]), *(f"dsv41_b2[{s}-drop]" for s in shards)), lambda p: dict(
+        add(f"dsv41_b2[{shard}-drop]", (names[0], names[-1], "dsv41_b2_pilot"), lambda p, name=names[0], shard=shard: dict(op="drop", shard=shard, state=load(p[name]["part"]["path"], p[name]["part"]["sha256"])[0]["state"]["dir"]), drop, colocate=names[0])
+    add("dsv41_b2", ("dsv41_b2_decision", "dsv41_b2_pilot", *(n for names in parts_of.values() for n in names[1:]), *(f"dsv41_b2[{s}-drop]" for s in shards)), lambda p: dict(
         op="receipts", b2=tuning, decision=b2["decision"], evidence_doc=load(p["dsv41_b2_decision"]["evidence"]["path"], p["dsv41_b2_decision"]["evidence"]["sha256"])[0],
         shards={s: [p[n]["part"] for n in names[1:]] for s, names in parts_of.items()}))
