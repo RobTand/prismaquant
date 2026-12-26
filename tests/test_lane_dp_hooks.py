@@ -75,6 +75,12 @@ def test_group_option_names_come_from_the_family():
         fr.whole_group_option_name("NVFP4", 0)
 
 
+def test_missing_group_option_namer_raises(monkeypatch):
+    monkeypatch.delattr(lane_spec.lane_plugin("tessera"), "group_option_namer")
+    with pytest.raises(LookupError, match="group_option_namer"):
+        fr.whole_group_option_namer("TESSERA_E2M1_K2")
+
+
 def test_the_licence_vocabulary_is_the_lanes():
     from prismaquant import tessera_formats as tf
 
@@ -94,7 +100,7 @@ def test_a_licence_without_a_vocabulary_refuses(monkeypatch):
 
 def test_every_dp_hook_core_calls_exists_on_the_tessera_plugin():
     family = lane_declarations.format_family_by_id("tessera")
-    for hook in ("promotion_class", "is_group_option", "group_option_name",
+    for hook in ("promotion_class", "is_group_option", "group_option_namer",
                  "fused_signature", "parse_format_name",
                  "rung_admission", "menu_mode_in_force",
                  "tensor_parallel_applicability"):

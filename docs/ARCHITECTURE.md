@@ -35528,10 +35528,12 @@ Both cache fills and the exporter use `native_render_codec.compute_nvfp4_joint_g
 - **What the DP receives (PQ #1552).** A family's name grammar is answered
   by its plugin through `format_registry`: `promotion_class_for` (what a
   serving unit's members must share; a registry format is its own class),
-  `is_whole_group_option`, `whole_group_option_name`, `fused_signature_for`
+  `is_whole_group_option`, `whole_group_option_namer`, `fused_signature_for`
   and `parse_family_rung` (raising on an illegal rung of a family-shaped
   name), from the family hooks `promotion_class`, `is_group_option`,
-  `group_option_name`, `fused_signature` and `parse_format_name`.
+  `group_option_namer`, `fused_signature` and `parse_format_name`.
+  The fold binds the naming function once per family and shared signature.
+  `whole_group_option_name` uses the same hook for a single index.
   Candidate admission uses the family hooks `rung_admission` and
   `menu_mode_in_force`, and the shard gate `tensor_parallel_applicability`.
   No hook or registry function reuses the name of the lane function it

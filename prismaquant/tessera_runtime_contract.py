@@ -111,7 +111,7 @@ from .lane_eligibility import (
     native_rung_cells,
     parse_lane_claim,
 )
-from . import record_fields
+from . import lane_eligibility, record_fields
 from .activation_operators import ACTIVATION_OPERATORS, FP8_T2, NVFP4_T2, TESSERA_QUANT_METHODS
 from .tessera_activation_attestation import ROW_TERM_OPS, RowTermVector, parse_row_terms, verify_row_terms
 from . import tessera_contract_resource
@@ -3177,15 +3177,12 @@ class RuntimeContractSnapshot(LaneContractSnapshot):
 
     def native_rung_verdict(
         self, name: str, *, serving_context=None,
-        _serving_source_cache: list[str | None] | None = None,
+        _walk=None,
     ):
         """Query the captured facts without exposing cached mutable collections."""
-        from .lane_eligibility import native_rung_verdict
-
-        verdict = native_rung_verdict(
+        verdict = lane_eligibility.native_rung_verdict(
             name, self._eligibility, self._format_rows,
-            serving_context=serving_context,
-            _serving_source_cache=_serving_source_cache)
+            serving_context=serving_context, _walk=_walk)
         return _copy_lane_view(verdict, verdict.cells)
 
     @property
