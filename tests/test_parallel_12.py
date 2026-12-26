@@ -718,3 +718,175 @@ def test_final_hidden_ranges_join_to_the_single_pass(mtp_source, tmp_path):
         capture.join_final_hidden([(foreign, parts[0][1]), *parts[1:]], N_SEQUENCES)
     with pytest.raises(RuntimeError, match="not a range"):
         write((N_SEQUENCES, N_SEQUENCES + 1), "outside")
+
+
+# -- the probe's sequence ranges ------------------------------------------------------
+
+def _probe_part(checkpoint, root, ids, samples, *, rows_limit):
+    import pickle
+    from prismaquant import incremental_probe as probe
+    from prismaquant.streaming_model import _build_streaming_context
+    tag = "whole" if samples is None else f"{samples[0]}-{samples[1]}"
+    act = root / f"act-{tag}"
+    context = _build_streaming_context(
+        str(checkpoint), device=torch.device("cpu"), dtype=torch.float32, offload_folder=str(root / f"off-{tag}"),
+        layers_per_shard=1, max_cache_slots=2, prefetch_workers=1, prefetch_min_available_gb=0,
+        cache_headroom_gb=0, attn_implementation="eager")
+    rows = probe._ActRowCache(str(act), rows_limit, None if samples is None else samples[0])
+    try:
+        stats, routing, _embeds, _final = probe._probe_forward(
+            context, calib=ids if samples is None else ids[slice(*samples)], scope=".*", exclude="(?!)",
+            act_rows=rows, prefetch_lookahead=1)
+        rows.drain()
+        heads = probe._resident_linear_fqns(context.model, context.layers_prefix, context.num_layers)
+    finally:
+        context.shutdown()
+    payload = {"stats": stats, **routing, "meta": {
+        "nsamples": len(ids), "calib_hash": calibration_data_hash(ids),
+        "activation_rows_limit": rows_limit, "activation_cache_dir": str(act)}}
+    if samples is not None:
+        payload["part"] = {"sequences": list(samples), "resident_names": heads}
+    path = root / f"probe-{tag}.pkl"
+    path.write_bytes(pickle.dumps(payload))
+    return path, payload, act
+
+
+def _rows(directory):
+    return {path.name: torch.load(path, weights_only=True) for path in sorted(Path(directory).glob("*.pt"))}
+
+
+def _same_rows(got, want, *, exact):
+    assert got.keys() == want.keys()
+    for name, row in want.items():
+        assert torch.equal(got[name]["row_indices"], row["row_indices"])
+        if exact:
+            assert torch.equal(got[name]["inputs"], row["inputs"])
+        else:
+            torch.testing.assert_close(got[name]["inputs"], row["inputs"])
+
+
+def test_probe_ranges_join_to_the_whole_draws_rows(tmp_path, monkeypatch, engine):
+    import pickle
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+    from prismaquant.incremental_probe import join_probe_parts
+    monkeypatch.setenv("PRISMAQUANT_ACT_CACHE_WORKERS", "1")
+    monkeypatch.setenv("PRISMAQUANT_LAYER_READ_THREADS", "1")
+    torch.manual_seed(12)
+    config = Qwen3Config(vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=2,
+                         num_attention_heads=2, num_key_value_heads=2, head_dim=8, tie_word_embeddings=False)
+    config._attn_implementation = "eager"
+    Qwen3ForCausalLM(config).eval().save_pretrained(tmp_path / "model")
+    ids = torch.randint(0, 32, (5, 6), generator=torch.Generator().manual_seed(12))
+    # 11 rows of 30: the keyed selection must cut across the ranges.
+    _path, whole, whole_act = _probe_part(tmp_path / "model", tmp_path, ids, None, rows_limit=11)
+    parts = [_probe_part(tmp_path / "model", tmp_path, ids, samples, rows_limit=11)[0]
+             for samples in ((0, 2), (2, 4), (4, 5))]
+    results = []
+    for width, order in ((1, parts), (2, parts[::-1]), (4, [parts[1], parts[2], parts[0]])):
+        engine(width)
+        joined = join_probe_parts(order, tmp_path / f"joined-{width}.pkl", tmp_path / f"act-joined-{width}")
+        assert pickle.loads((tmp_path / f"joined-{width}.pkl").read_bytes()) == joined
+        joined["meta"].pop("activation_cache_dir")
+        results.append((joined, _rows(tmp_path / f"act-joined-{width}")))
+    for joined, rows in results:
+        assert joined == results[0][0]
+        _same_rows(rows, results[0][1], exact=True)
+    joined, rows = results[0]
+    assert joined["stats"] == whole["stats"]
+    assert joined["meta"]["sequence_ranges"] == [[0, 2], [2, 4], [4, 5]]
+    assert joined["meta"]["calib_hash"] == calibration_data_hash(ids)
+    _same_rows(rows, _rows(whole_act), exact=False)  # a smaller batch may round a matmul differently
+    with pytest.raises(RuntimeError, match="do not tile"):
+        join_probe_parts(parts[:2], tmp_path / "gap.pkl", tmp_path / "act-gap")
+    with pytest.raises(RuntimeError, match="do not tile"):
+        join_probe_parts([*parts, parts[1]], tmp_path / "twice.pkl", tmp_path / "act-twice")
+
+    def tampered(change):
+        payload = pickle.loads(parts[1].read_bytes())
+        change(payload)
+        (tmp_path / "tampered.pkl").write_bytes(pickle.dumps(payload))
+        return [parts[0], tmp_path / "tampered.pkl", parts[2]]
+
+    name = "model.layers.0.mlp.up_proj"
+    for change in (lambda payload: payload["meta"].update(calib_hash="0" * 32),
+                   lambda payload: payload["stats"][name].update(w_max_abs=9.0)):
+        with pytest.raises(RuntimeError, match="not ranges of one draw over one model"):
+            join_probe_parts(tampered(change), tmp_path / "bad.pkl", tmp_path / "act-bad")
+    next((tmp_path / "act-2-4").glob("*up_proj.pt")).unlink()
+    with pytest.raises(RuntimeError, match="did not keep rows for the same units"):
+        join_probe_parts(parts, tmp_path / "bad.pkl", tmp_path / "act-bad")
+    assert not (tmp_path / "bad.pkl").exists()
+
+
+def test_the_probe_cli_runs_ranges_and_joins_them(tmp_path, monkeypatch):
+    """``main`` itself: a part keeps the whole draw's identity, and the join reads no model."""
+    import pickle
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+    from prismaquant import gpu_guard, incremental_probe as probe
+    monkeypatch.setattr(gpu_guard, "require_cuda_hot_path", lambda *args, **kwargs: torch.device("cpu"))
+    monkeypatch.setattr(calibration_data, "load_calibration_tokenizer", lambda *args: None)
+    torch.manual_seed(12)
+    config = Qwen3Config(vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=2,
+                         num_attention_heads=2, num_key_value_heads=2, head_dim=8, tie_word_embeddings=False)
+    Qwen3ForCausalLM(config).eval().save_pretrained(tmp_path / "model")
+    ids = torch.randint(0, 32, (3, 6), generator=torch.Generator().manual_seed(12))
+    monkeypatch.setattr(probe, "load_calibration", lambda *args, **kwargs: ids)
+
+    def run(tag, *extra):
+        monkeypatch.setattr(sys, "argv", [
+            "incremental_probe", "--model", str(tmp_path / "model"), "--dataset", "draw", "--nsamples", "3",
+            "--seqlen", "6", "--device", "cpu", "--dtype", "fp32", "--output", str(tmp_path / f"{tag}.pkl"),
+            "--activation-cache-dir", str(tmp_path / f"act-{tag}"), "--work-dir", str(tmp_path / f"work-{tag}"),
+            "--activation-rows-limit", "7", "--prefetch-lookahead", "1", *extra])
+        probe.main()
+        return pickle.loads((tmp_path / f"{tag}.pkl").read_bytes())
+
+    whole = run("whole")
+    assert "part" not in whole
+    parts = [run(f"part-{start}", "--sequence-range", f"{start}:{stop}") for start, stop in ((2, 3), (0, 2))]
+    assert [part["part"]["sequences"] for part in parts] == [[2, 3], [0, 2]]
+    with monkeypatch.context() as patch:
+        patch.setattr(probe, "_build_streaming_context", lambda *a, **k: pytest.fail("the join built a model"))
+        joined = run("joined", "--join-parts", str(tmp_path / "part-2.pkl"), str(tmp_path / "part-0.pkl"))
+    assert joined["stats"] == whole["stats"]
+    assert joined["meta"] == {**whole["meta"], "activation_cache_dir": str(tmp_path / "act-joined"),
+                              "sequence_ranges": [[0, 2], [2, 3]]}
+    _same_rows(_rows(tmp_path / "act-joined"), _rows(tmp_path / "act-whole"), exact=False)
+    with pytest.raises(SystemExit, match="not in the 3-sequence draw"):
+        run("outside", "--sequence-range", "2:4")
+
+
+def test_probe_ranges_sum_the_router_tables_exactly(tmp_path):
+    import pickle
+    from prismaquant.incremental_probe import _ActRowCache, join_probe_parts
+    masses = [{"0": 0.1, "10": 0.3}, {"2": 0.7, "0": 0.2}, {"0": 0.3, "10": 1e-17}]
+    paths = []
+    for index, mass in enumerate(masses):
+        act = tmp_path / f"act-{index}"
+        _ActRowCache(str(act), 4)
+        payload = {
+            "stats": {"e.0": {"n_tokens_seen": 4, "route_prob": 0.5, "router_path": "gate", "expert_id": "0"}},
+            "router_counts": {"gate": mass}, "router_totals": {"gate": 4},
+            "router_active_counts": {"gate": dict.fromkeys(mass, 1)}, "expert_info": {"e.0": ("gate", "0")},
+            "meta": {"nsamples": 3, "activation_rows_limit": 4, "activation_cache_dir": str(act)},
+            "part": {"sequences": [index, index + 1], "resident_names": []}}
+        paths.append(tmp_path / f"part-{index}.pkl")
+        paths[-1].write_bytes(pickle.dumps(payload))
+    joined = join_probe_parts(paths[::-1], tmp_path / "joined.pkl", tmp_path / "act")
+    assert joined["router_counts"] == {"gate": {"0": 0.6, "2": 0.7, "10": 0.3}}
+    assert list(joined["router_counts"]["gate"]) == ["0", "2", "10"]
+    assert joined["router_totals"] == {"gate": 12}
+    assert joined["router_active_counts"] == {"gate": {"0": 3, "2": 1, "10": 2}}
+    assert joined["stats"]["e.0"]["n_tokens_seen"] == 12
+    assert joined["stats"]["e.0"]["route_prob"] == 0.6 / 12
+    assert joined["expert_route_stats"]["gate"]["prob"]["2"] == 0.7 / 12
+
+
+def test_a_probe_range_refuses_a_unit_without_a_row_for_each_position(tmp_path):
+    from prismaquant.incremental_probe import _ActRowCache
+    stats = {"dense": {"n_tokens_seen": 12}, "expert": {"n_tokens_seen": 5}}
+    _ActRowCache(str(tmp_path / "whole"), 4).require_every_position(stats, 12)
+    ranged = _ActRowCache(str(tmp_path / "part"), 4, 2)
+    ranged.require_every_position({"dense": stats["dense"]}, 12)
+    with pytest.raises(RuntimeError, match=r"1 routed units .*\['expert'\]"):
+        ranged.require_every_position(stats, 12)
