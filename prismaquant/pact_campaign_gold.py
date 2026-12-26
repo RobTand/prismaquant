@@ -118,14 +118,15 @@ def _window_layout(shape, dtype):
 
 
 def _open_window(path, mode):
-    """Open a teacher window to write, or read it through ``open_regular`` after folding each ``..``.
+    """Open a new teacher window to write, or read it through ``open_regular`` after folding each ``..``.
 
+    A window is evidence for its students, so a write never replaces one and never follows a symlink.
     The kernel resolves ``x/..`` through ``x``, so a ``..`` folds only a real directory ``x``, never a symlink.
     """
     from .staged_manifest import open_regular
 
     if mode != "rb":
-        return open(path, mode)
+        return open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666), mode)
     parts = []
     for part in Path(path).absolute().parts:
         if part != "..":
@@ -251,7 +252,8 @@ def score_window(probe, tokens, destination, teacher, *, completion_mask=None):
             if teacher is None:
                 require(logits.dtype == storage, "teacher window dtype changed")
                 # Only legacy FP64 windows contain log probabilities.
-                raw = (logp if dtype == "float64" else logits).contiguous().cpu().view(torch.uint8).numpy().data
+                # The copy also covers a CPU engine that uses its output buffer again before the write ends.
+                raw = (logp if dtype == "float64" else logits).contiguous().to("cpu", copy=True).view(torch.uint8).numpy().data
                 writes.take("window")
                 writes.ahead("window", put, raw)
                 del raw
@@ -629,6 +631,8 @@ def _teacher_records(spec, base, ids):
     require(isinstance(pins, list) and pins, "a gate shard needs its teacher window records")
     records = [read_shard(pinned_bytes(base, ref)) for ref in pins]
     rows = join_shards(ids, records[0]["binding"], records)
+    require(records[0]["binding"]["state"].get("gate_ids_sha256") == spec["gate_ids"]["sha256"],
+            "the teacher window records belong to another gate")
     paths = {row[0]: pin(base, ref).path.parent for ref, record in zip(pins, records, strict=True) for row in record["units"]}
     gold = _teacher_document(records[0]["binding"]["state"], spec["gate_ids"]["sha256"], [row["window"] for row in rows])
     return gold, [paths[i] for i in ids]
@@ -641,11 +645,11 @@ def join_arm(spec, base, output, shards):
     window must occur exactly once. Each shard must come from a complete TP/EP replica, and all of them must
     record the same request, runtime, weights, dispatch and resident census. No shard publishes a verdict.
     """
-    import shutil
-    from .digests import file_sha256hex
+    from tempfile import TemporaryDirectory
     from .io_engine import ordered_io_windows
     from .pact_campaign_io import pinned_bytes
-    from .quality_stage import join_shards, read_shard
+    from .quality_stage import join_shards, ordered_shards, read_shard
+    from .staged_manifest import open_directory
 
     require("shard" not in spec and shards, "the join needs the request of the complete gate and its shards")
     plan = read_pin(base, spec["plan_inputs"])
@@ -660,35 +664,51 @@ def join_arm(spec, base, output, shards):
     require(all(r["replica"]["world_size"] == world for r in records), "a gate shard needs one complete TP/EP replica")
     require(state["mode"] == mode and state["binding"] == binding and state["bound"] == _teacher_binding(spec, scope, source),
             "gate shards belong to another campaign")
-    owners = [r["replica"] for r in sorted(records, key=lambda r: min(u[0] for u in r["units"]))]
-    replays = [o["graph_replay_ms"] for o in owners if o.get("graph_replay_ms") is not None]
-    replay = max(replays) if replays else None
+    owners = [r["replica"] for r in ordered_shards(range(len(gate_ids)), records)]
+    graph_mode = state["runtime"].get("graph_mode", "none") if scope is None else scope.graph_mode
+    full_replay = graph_mode == "full_replay" and not (teacher and mode == TEACHER_REFERENCE_STREAMED)
+    replays = [o.get("graph_replay_ms") for o in owners]
+    require(all(type(ms) in (int, float) and isfinite(ms) and ms > 0 if full_replay else ms is None for ms in replays),
+            "each replica of a full_replay arm needs its own CUDA graph replay, and no other replica has one")
+    replay = max(replays) if full_replay else None
     if not teacher:
         gold = read_pin(base, spec["teacher_logits"])
         teacher_index(gold, scope, spec["gate_ids"]["sha256"], gate_ids.tolist(), plan=plan, spec=spec)
         require("runtime" not in gold or gold["runtime"].get("built_extensions_sha256")
                 == protocol.get("built_extensions_sha256"), "teacher built extension bank differs from Stage 2")
         require([row["teacher_window"] for row in rows] == gold["windows"], "a gate shard used another teacher window")
-        return _finish_student(spec, base, output, scope, mask, state, rows, owners[0]["backings"], replay)
+        backings = owners[0].get("backings")
+        require(isinstance(backings, list) and backings and all(
+            codec.encoded(o.get("backings")) == codec.encoded(backings) for o in owners[1:]),
+                "the replicas have empty or different resident backings")
+        ref = state["artifact"]["manifest"]
+        require(Path(ref["path"]).name == ref["path"], "the serving manifest must be beside its gate shard")
+        manifest, = {pinned_bytes(pin(base, shard).path.parent, ref) for shard in shards}
+        return _finish_student(spec, base, output, scope, mask, state, rows, backings, replay, manifest=manifest)
+    require(state.get("gate_ids_sha256") == spec["gate_ids"]["sha256"], "the teacher windows belong to another gate")
     sources = {u[0]: pin(base, ref).path.parent for ref, r in zip(shards, records, strict=True) for u in r["units"]}
 
-    def adopt(i):
-        """Publish a window beside the index and hash its bytes there."""
-        name, target = f"window-{i}.npy", output / f"window-{i}.npy"
+    def adopt(stage, i):
+        """Copy a window to a new private file and hash the copied bytes. A later write to the shard cannot reach it."""
+        name, digest = f"window-{i}.npy", IncrementalSha256()
         require(rows[i]["window"]["path"] == name, "invalid teacher window path")
-        try:
-            os.link(sources[i] / name, target)
-        except FileExistsError:
-            raise
-        except OSError:  # The shard is on another file system.
-            with open(sources[i] / name, "rb") as src, target.open("xb") as dst:
-                shutil.copyfileobj(src, dst, 1 << 24)
-        _record_window(target, gate_ids[i].tolist(), dict(rows[i]["value"], window=rows[i]["window"]))
-        require(file_sha256hex(target) == rows[i]["window"]["sha256"], f"teacher window digest differs for window {i}")
+        with _open_window(sources[i] / name, "rb") as src, _open_window(stage / name, "wb") as dst:
+            while chunk := src.read(1 << 24):
+                dst.write(chunk)
+                digest.update(chunk)
+            dst.flush()
+            os.fsync(dst.fileno())
+        require(digest.hexdigest() == rows[i]["window"]["sha256"], f"teacher window digest differs for window {i}")
+        _record_window(stage / name, gate_ids[i].tolist(), dict(rows[i]["value"], window=rows[i]["window"]))
 
-    output.mkdir(parents=True, exist_ok=True)
-    for _ in ordered_io_windows(range(len(rows)), lambda pool, i: pool.submit(adopt, i).result, workers=4):
-        pass
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=f".{output.name}-", dir=output.parent) as stage:
+        for _ in ordered_io_windows(range(len(rows)), lambda pool, i: pool.submit(adopt, Path(stage), i).result, workers=4):
+            pass
+        # Every window is verified. Publish each one once, below a directory path without symlinks.
+        os.close(open_directory(os.path.abspath(output), create=True))
+        for i in range(len(rows)):
+            os.link(Path(stage, f"window-{i}.npy"), output / f"window-{i}.npy", follow_symlinks=False)
     return _finish_teacher(spec, output, gate_ids, mask, state, rows, replay)
 
 
@@ -727,8 +747,11 @@ def streamed_teacher_arm(spec, base, output, *, device="cuda"):
         readonly_files([root / name])
         pinned_bytes(root, dict(path=name, sha256=digest))
     bound = _teacher_binding(spec, scope, model)
+    from .quality_stage import runtime_identity
+
     state = dict(bound=bound, identity=identity | binding, binding=binding, mode=mode,
-                 runtime=dict(device=str(device), **identity))
+                 runtime=dict(device=str(device), **identity), gate_ids_sha256=spec["gate_ids"]["sha256"],
+                 **({"producer": runtime_identity(device)} if "shard" in spec else {}))
     # The decoder runs whole sequence batches, and each batch size rounds differently. A shard keeps the batches.
     ids, rows = _shard_windows(spec, len(gate_ids), identity["sequence_batch"]), []
     if "shard" in spec:
@@ -1052,7 +1075,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         if scope is None:  # The students check these against their Stage 2 scope.
             identity.update(binding, runtime=runtime)
         return dict(bound=_teacher_binding(spec, scope, source_sha), identity=identity, binding=binding, mode=mode,
-                    runtime=runtime)
+                    runtime=runtime, gate_ids_sha256=gate)
 
     graph_replay_ms = None
     if (runtime.get("graph_mode", "none") if scope is None else scope.graph_mode) == "full_replay":
@@ -1161,8 +1184,11 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     _finish_student(spec, base, output, scope, mask, state, rows, backings, graph_replay_ms)
 
 
-def _finish_student(spec, base, output, scope, mask, state, rows, backings, graph_replay_ms=None):
-    """Publish the arm and its promotion receipt from the live state and the rows of all gate windows."""
+def _finish_student(spec, base, output, scope, mask, state, rows, backings, graph_replay_ms=None, *, manifest=None):
+    """Publish the arm and its promotion receipt from the live state and the rows of all gate windows.
+
+    ``manifest`` has the serving manifest bytes of a joined arm. The selection reads them beside the arm.
+    """
     from .kl_measurement import summarize_per_sequence_kl
     from .layer_config import PACT_V2_SERVED_VALIDATION_SCHEMA
 
@@ -1176,9 +1202,13 @@ def _finish_student(spec, base, output, scope, mask, state, rows, backings, grap
     if mask is None:
         metrics.update(_flip_metrics(values), kl_per_sample=kl,kl_tail_domain="sequence",kl_mean=mean(kl),kl_stderr=stdev(kl)/sqrt(len(kl)),
                        **{k:v for k,v in summarize_per_sequence_kl(kl).items() if k in ("kl_p95","kl_p99","kl_max")})
+    require(all(type(r[k]) is int and r[k] >= 0 for r in rows for k in ("native", "fallback")), "invalid dispatch count")
     native = state["workload_dispatches"] + sum(r["native"] for r in rows)
     fallback = sum(r["fallback"] for r in rows)
     require(native > 0, "empty live measurement")
+    require(fallback == 0, "a passed arm cannot have fallback dispatches")
+    if manifest is not None:
+        write(output, artifact["manifest"]["path"], manifest)
     if rows[0]["head"]:
         dispatch["kl_head"] = [r["head"] for r in rows]
     artifact["workload_dispatch"] = dispatch
