@@ -746,6 +746,11 @@ def validate_row(row):
 def submit_rows(rows, state_dir, *, afterok=()):
     """Submit each row once, or reattach its saved ID under the identical intent.
 
+    Each row owns its durable record, so rows submit independently on at most eight threads. Every saved record is
+    checked before any new submission. After a refused or unknown row no further row starts: at most seven others were
+    already in flight. The first fault in row order is raised. Its notes name the record of every other row that faulted
+    or started, with its native ID, so no acknowledged job is lost.
+
     State is outside every committed payload source. No cache, retry loop,
     name adoption, stage scheduler or historical PB record is consulted.
     Dependencies are saved FluxSubmission objects, never discovered by name.
@@ -756,7 +761,7 @@ def submit_rows(rows, state_dir, *, afterok=()):
     rows = json.loads(json.dumps(list(rows)))
     if not rows:
         raise ValueError('a native stage must contain at least one row')
-    producers = []
+    producers, afterok = [], tuple(afterok)
     for submission in afterok:
         if flux_jobs.load_submission(submission.record_dir) != submission:
             raise ValueError('producer differs from saved native submission')
@@ -765,7 +770,7 @@ def submit_rows(rows, state_dir, *, afterok=()):
                           'record_dir': str(submission.record_dir),
                           'launch_sha256': submission.launch_sha256})
     # Preflight the whole stage before submitting any row.
-    prepared = [validate_row(row) for row in rows]
+    prepared = list(flux_jobs.ordered_map(validate_row, rows))
     if not state.is_relative_to('/mnt/shared') or any(state.is_relative_to(source) for source, _, _ in prepared):
         raise ValueError('native state must be shared and outside every payload source')
     intent = {'schema': NATIVE_ROWS_SCHEMA, 'rows': rows, 'producers': producers,
@@ -787,33 +792,67 @@ def submit_rows(rows, state_dir, *, afterok=()):
     except FileExistsError:
         if manifest.is_symlink() or manifest.read_bytes() != data:
             raise ValueError('native stage intent differs; use a fresh workspace')
-    submissions = []
-    for index, (row, (source, resources, identity)) in enumerate(zip(rows, prepared)):
-        record = state / 'rows' / f'{index:05d}'
-        if record.exists():
-            submission = flux_jobs.load_submission(record)
-        else:
-            submission = flux_jobs.submit_job(row['argv'], checkout=source, resources=resources,
-                record_dir=record, afterok=[p['job_id'] for p in producers], environment=row.get('env'),
-                staged_input=row.get('staged_input'))
+
+    faults, started = {}, {}
+    items = [(state / 'rows' / f'{index:05d}', row, plan) for index, (row, plan) in enumerate(zip(rows, prepared))]
+
+    def attach(item):
         # Cross-check saved execution facts against the app intent on resume.
+        record, row, (_, resources, identity) = item
+        submission = flux_jobs.load_submission(record)
         flux_jobs.validate_launch(submission, argv=row['argv'], source=identity, resources=resources,
-                                  afterok=[p['job_id'] for p in producers], environment=row.get('env'),
-                                  staged_input=row.get('staged_input'))
-        submissions.append(submission)
-    return submissions
+                                  afterok=afterok, environment=row.get('env'), staged_input=row.get('staged_input'))
+        return submission
+
+    def submit(item):
+        record, row, (source, resources, _) = item
+        if faults:
+            return
+        try:
+            started[record] = flux_jobs.submit_job(row['argv'], checkout=source, resources=resources, record_dir=record,
+                                                   afterok=afterok, environment=row.get('env'),
+                                                   staged_input=row.get('staged_input'))
+            attach(item)
+        except Exception as exc:
+            faults[record] = exc
+
+    saved = [item for item in items if item[0].exists()]
+    attached = dict(zip((item[0] for item in saved), flux_jobs.ordered_map(attach, saved), strict=True))
+    list(flux_jobs.ordered_map(submit, [item for item in items if item[0] not in attached]))
+    if faults:
+        first, *others = sorted(faults)
+        for record in others:
+            faults[first].add_note(f'{record}: {type(faults[record]).__name__}: {faults[record]}')
+        for record in sorted(started):
+            faults[first].add_note(f'{record}: submitted as {started[record].job_id}')
+        raise faults[first]
+    return [(attached | started)[record] for record, _, _ in items]
+
+
+#: A finished job wakes a waiting collection. This bound covers a lost event.
+COLLECT_FALLBACK_S = 15
+#: The consecutive passes without any evidence of a row before its wait ends. The pauses grow to the fallback: 1 minute.
+COLLECT_MISSES = 7
 
 
 def collect_rows(state_dir, *, wait=False):
-    """Collect every known row even if another row is failed or unknown."""
+    """Collect every known row even if another row is failed or unknown.
+
+    Each pass reads its rows independently and never blocks on one job. With ``wait``, one bulk read after each event or
+    fallback finds the rows that ended, and only those are collected again. A failed query is not an ending: such a row
+    stays open while its job is listed as live, and for ``COLLECT_MISSES`` passes without any evidence.
+    """
+    import time
+    from collections import Counter
     from dataclasses import asdict
     from prismaquant import flux_jobs
     state = Path(state_dir).resolve()
     intent = json.loads((state / 'manifest.json').read_bytes())
     if intent.get('schema') != NATIVE_ROWS_SCHEMA or not intent.get('rows'):
         raise ValueError('invalid native stage manifest')
-    results = []
-    for index, row in enumerate(intent['rows']):
+
+    def collect(index):
+        row = intent['rows'][index]
         record = state / 'rows' / f'{index:05d}'
         submission = None
         try:
@@ -823,15 +862,45 @@ def collect_rows(state_dir, *, wait=False):
                 raise ValueError('row source differs from saved source')
             flux_jobs.validate_launch(submission, argv=row['argv'], source=identity,
                                       resources=_row_resources(row),
-                                      afterok=[p['job_id'] for p in intent['producers']],
+                                      afterok=[flux_jobs.FluxSubmission(p['job_id'], Path(p['record_dir']), p['launch_sha256'])
+                                               for p in intent['producers']],
                                       environment=row.get('env'), staged_input=row.get('staged_input'))
-            result = asdict(flux_jobs.collect_job(submission, wait=wait))
-            result['record_dir'] = str(result['record_dir'])
+            result = asdict(flux_jobs.collect_job(submission, wait=False))
+            return result | {'record_dir': str(result['record_dir'])}, submission
         except (OSError, ValueError, RuntimeError, KeyError, IndexError, TypeError) as exc:
-            result = {'status': 'unknown', 'job_id': submission.job_id if submission else None, 'record_dir': str(record),
-                      'payload_exit': None, 'query_error': str(exc)}
-        results.append(result)
-    return results
+            # Waiting cannot repair a refused record, so this row has no job to watch.
+            return {'status': 'unknown', 'job_id': submission.job_id if submission else None, 'record_dir': str(record),
+                    'payload_exit': None, 'query_error': str(exc)}, None
+
+    results, open_rows, misses, woken, before = {}, {}, Counter(), False, 0
+    due = range(len(intent['rows']))
+    while True:
+        results.update(zip(due, flux_jobs.ordered_map(collect, due), strict=True))
+        lost = {i: job for i in due if wait and (job := results[i][1]) and results[i][0]['status'] == 'unknown'}
+        states = flux_jobs.job_states(lost.values()) if lost else {}
+        # A job that is known to have ended can only settle now. Read it once more after the failed query.
+        ended = [i for i, job in lost.items() if states.get(job) == 'INACTIVE']
+        results.update(zip(ended, flux_jobs.ordered_map(collect, ended), strict=True))
+        for i in due:
+            result, job = results[i]
+            running = result['status'] == 'running' or states.get(job) in flux_jobs._LIVE_STATES
+            misses[i] = 0 if running else misses[i] + 1
+            if wait and job and (running or i in lost and i not in ended and misses[i] <= COLLECT_MISSES):
+                open_rows[i] = job
+            else:
+                open_rows.pop(i, None)
+        idle, before = woken and len(open_rows) == before, len(open_rows)
+        if not open_rows:
+            return [results[i][0] for i in range(len(results))]
+        try:
+            woken = flux_jobs.wait_any(open_rows.values(), COLLECT_FALLBACK_S)
+        except (OSError, ValueError, RuntimeError):
+            woken = False
+        if not woken or idle:  # A wake after one that ended no row must not become a busy loop.
+            time.sleep(min(2 ** max(misses[i] for i in open_rows), COLLECT_FALLBACK_S))
+        states = flux_jobs.job_states(open_rows.values())
+        due = [i for i, job in open_rows.items() if states.get(job) not in flux_jobs._LIVE_STATES]
+        misses = Counter({i: misses[i] for i in due})
 
 
 def require_native_success(state_dir, expected, *, rows=None):
