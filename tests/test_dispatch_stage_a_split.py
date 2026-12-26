@@ -48,7 +48,6 @@ from dispatch_stage_a_split import (
     quantum_read_rate,
     readahead_depth,
     seal_round,
-    submit,
     window_groups,
 )
 
@@ -145,39 +144,6 @@ def _flag(argv, flag):
 
 def _envelope(row):
     return row["row"]
-
-
-def test_stage_a_split_rows_reach_native_flux(sealed, tmp_path, monkeypatch):
-    from subprocess import CompletedProcess
-    from unittest.mock import Mock
-
-    from prismaquant import flux_jobs, tessera_campaign_rows
-
-    shared_root = str(flux_jobs._SHARED_ROOT)
-    is_relative_to = Path.is_relative_to
-    monkeypatch.setattr(Path, "is_relative_to", lambda path, root: is_relative_to(
-        path, tmp_path if root == shared_root else root))
-    monkeypatch.setattr(flux_jobs, "_SHARED_ROOT", tmp_path)
-    monkeypatch.setattr(flux_jobs, "_source_identity", lambda path: {
-        "checkout": str(path), "commit": "c" * 40, "tree": "b" * 40})
-    monkeypatch.setattr(flux_jobs, "_profile_identity", lambda resources: {
-        "profile": flux_jobs._PROFILE, "uri": "local:///fixture"})
-    run = Mock(return_value=CompletedProcess([], 0, "123\n", ""))
-    monkeypatch.setattr(flux_jobs, "_flux_run", run)
-    rows = [_envelope(entry) for entry in sealed["document"]["rows"]
-            if entry["kind"] in {"prep", "quantum"}]
-
-    tessera_campaign_rows.submit_rows(rows, tmp_path / "state")
-
-    for row, call in zip(rows, run.call_args_list, strict=True):
-        command, = call.args
-        demand = row["demand"]
-        assert demand["gpu"] > 0
-        assert command[0] == "submit"
-        assert (f'--resources-shape=slot/[core={demand["cpu"]};memory={demand["mem_gb"]}'
-                f';gpu={demand["gpu"]}]') in command
-        assert row["timeout_s"] > 0
-        assert f'--time-limit={row["timeout_s"]}s' in command
 
 
 def test_native_stage_a_row_requires_walltime(sealed):
@@ -302,7 +268,7 @@ def test_each_row_waits_for_the_rows_it_follows(sealed, tmp_path, monkeypatch):
     fake = FakeNative(monkeypatch)
 
     def go(*names):
-        return submit(round_dir, list(names))
+        return fake.stage(round_dir, list(names))
 
     with pytest.raises(SplitDispatchRefused, match="native state unavailable"):
         go(labels[0])
@@ -350,17 +316,17 @@ def test_each_row_waits_for_the_rows_it_follows(sealed, tmp_path, monkeypatch):
 
 def test_a_failed_prep_holds_the_quanta(sealed, tmp_path, monkeypatch):
     fake = FakeNative(monkeypatch)
-    submit(sealed["round"], ["prep"])
+    fake.stage(sealed["round"], ["prep"])
     fake.finish(fake.submitted[-1], returncode=3)
     with pytest.raises(SplitDispatchRefused, match="failed"):
-        submit(sealed["round"], [sealed["document"]["labels"][0]])
+        fake.stage(sealed["round"], [sealed["document"]["labels"][0]])
 
 
 def test_a_changed_input_refuses_every_row(sealed, tmp_path, monkeypatch):
     manifest = Path(sealed["document"]["rows"][1]["data_manifest"]["path"])
     manifest.write_bytes(manifest.read_bytes() + b"\n")
     with pytest.raises(SplitDispatchRefused, match="changed since the round was sealed"):
-        submit(sealed["round"], ["prep"])
+        load_round(sealed["round"])
 
 
 def test_the_digest_tripwire(sealed, tmp_path):

@@ -436,7 +436,7 @@ def test_real_gateway_refuses_receipt_without_native_producer(tmp_path, campaign
     from prismaquant import tessera_campaign_rows
     receipt_path = tmp_path / 'adjoint-capture.json'
     _stamp_receipt(records_dir, receipt_path, proof=_receipt(campaign))
-    with patch.object(tessera_campaign_rows, 'submit_rows') as submit:
+    with patch.object(flux_jobs, 'submit_job') as submit:
         assert main(_argv(records_dir, tmp_path/'out', receipt_path), _gateway=Gateway()) == 3
         submit.assert_not_called()
     assert 'no saved native producer' in capsys.readouterr().err

@@ -10,12 +10,15 @@ class FakeNative:
         self.states = {}
         self.results = {}
         monkeypatch.setattr(tessera_campaign_rows, 'validate_row', lambda row: None)
-        monkeypatch.setattr(tessera_campaign_rows, 'submit_rows', self.submit)
         monkeypatch.setattr(tessera_campaign_rows, 'collect_rows', self.collect)
         monkeypatch.setattr(flux_jobs, 'load_submission', lambda record: self.states[str(Path(record).parents[1])])
 
-    def submit(self, rows, state_dir, *, afterok=()):
-        state = Path(state_dir)
+    def seed(self, root, entry):
+        from dataclasses import asdict
+        from dispatch_stage_a_split import NATIVE_SUBMISSION_SCHEMA, submission_path, _write_json
+        name = entry["name"]
+        state = root / "native" / name / "attempt-1"
+        rows = [entry["row"]]
         key = str(state)
         if key not in self.states:
             state.mkdir(parents=True)
@@ -28,7 +31,19 @@ class FakeNative:
                                  'status': 'running', 'payload_exit': None, 'query_error': None}
         else:
             assert json.loads((state / 'manifest.json').read_text())['rows'] == rows
-        return [self.states[key]]
+        sub = self.states[key]
+        saved = dict(schema=NATIVE_SUBMISSION_SCHEMA, name=name, attempt="attempt-1", state_dir=key,
+                     row=entry["row"], submissions=[dict(asdict(sub), record_dir=str(sub.record_dir))])
+        _write_json(submission_path(root, name), saved)
+        return saved
+
+    def stage(self, root, names):
+        from dispatch_stage_a_split import load_round, require_ready
+        doc = load_round(root)
+        entries = {entry["name"]: entry for entry in doc["rows"]}
+        for name in names:
+            require_ready(doc, root, entries[name])
+        return [self.seed(root, entries[name]) for name in names]
 
     def collect(self, state_dir, *, wait=False):
         return [self.results[str(state_dir)]]

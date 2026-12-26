@@ -23,10 +23,6 @@ CONTROLLER = "prismaquant/pact_campaign_reconcile.py"
 #: Every module that starts a Flux job, and why. Shrink only: a new campaign stage is a node of the DAG, not another launcher.
 LAUNCHERS = {
     "prismaquant/dag_flux_backend.py": "the backend of the fleet DAG",
-    # Finite jobs from before the DAG. Each one submits rows of one tool and waits for them. None schedules a campaign.
-    "prismaquant/quality_prefill_flux.py": "prefill documents of one quality receipt",
-    "prismaquant/tessera_campaign_rows.py": "the rows of the GLM Stage A and Stage B tools",
-    "tools/prepare_stageb_after_capture.py": "one metadata job",
 }
 #: The parts of a scheduler. Only the one controller may put them together.
 PARTS = {"Reconciler", "ControllerLedger", "FluxBackend"}

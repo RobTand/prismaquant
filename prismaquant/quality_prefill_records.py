@@ -1,4 +1,4 @@
-"""Finite prefill documents; native execution remains with the shared Flux owner."""
+"""Verify saved prefill records and their measured coverage."""
 from __future__ import annotations
 
 from dataclasses import asdict
@@ -350,7 +350,7 @@ def _expected_child(records: dict, index: int) -> dict:
         environment=None, staged_input=child['staged_input'])
 
 
-def _authenticate_graph(manifest_binding: dict, phase: str, root: Path, *, prepared=None) -> dict:
+def _authenticate_graph(manifest_binding: dict, phase: str, root: Path) -> dict:
     cached, active = {}, set()
     def visit(selected_phase, selected_root):
         selected_root = Path(selected_root)
@@ -360,8 +360,7 @@ def _authenticate_graph(manifest_binding: dict, phase: str, root: Path, *, prepa
                            'phase has conflicting record roots')
             return cached[selected_phase]
         active.add(selected_phase)
-        records = (prepared if selected_phase == phase and prepared is not None else
-                   _phase_records(manifest_binding, selected_phase, selected_root))
+        records = _phase_records(manifest_binding, selected_phase, selected_root)
         dependencies = records['manifest']['execution']['phases'][selected_phase]['dependencies']
         expected_cover, observed_cover, parents = [], [], []
         for dependency in dependencies:
@@ -393,78 +392,6 @@ def _authenticate_graph(manifest_binding: dict, phase: str, root: Path, *, prepa
         active.remove(selected_phase)
         return records
     return visit(phase, root)
-
-
-def submit_phase(manifest_binding: dict, *, phase: str, checkout: Path,
-                 record_dir: Path, afterok: tuple[flux_jobs.FluxSubmission, ...] = ()) -> dict:
-    """Submit one explicit finite roster once; partial/unknown launches never retry."""
-    manifest, roster_binding, roster = _read_phase(manifest_binding, phase)
-    _validate_admission(manifest, phase, roster)
-    source = _prefill_source(manifest)
-    _check.require(Path(checkout) == Path(source['checkout']), 'prefill checkout differs from frozen source')
-    root = Path(_path(os.fspath(record_dir)))
-    _check.require(root.is_relative_to('/mnt/shared') and not root.is_relative_to(checkout),
-                   'prefill records require a separate shared phase directory')
-    _check.require(isinstance(afterok, tuple) and len(afterok) <= 4096 and
-                   all(isinstance(parent, flux_jobs.FluxSubmission) for parent in afterok),
-                   'afterok requires a finite explicit FluxSubmission tuple')
-    parents, ids, coordinates = [], set(), set()
-    for saved in afterok:
-        envelope = _parent_from_native(saved, manifest_binding)
-        number = flux_jobs.job_id_number(saved.job_id)
-        key = (envelope['phase_id'], envelope['child_id'])
-        _check.require(number not in ids and key not in coordinates, 'duplicate parent submission')
-        ids.add(number); coordinates.add(key)
-        parents.append(dict(phase_id=key[0], child_id=key[1], job_id=saved.job_id,
-                            record_dir=str(saved.record_dir), launch_sha256=saved.launch_sha256))
-    envelopes, children = _phase_layout(root, manifest_binding, manifest, roster_binding, roster)
-    submission = dict(schema=SUBMISSION_SCHEMA, phase_id=phase,
-        plan_identity_sha256=manifest['identity_sha256'], roster_sha256=roster_binding['sha256'],
-        afterok=parents, children=children)
-    _check.require(len(scientific.canonical_json_bytes(submission)) + 1 <= 1 << 20,
-                   'phase submission exceeds1MiB')
-    prepared = dict(root=root, manifest_binding=manifest_binding, manifest=manifest,
-        roster_binding=roster_binding, roster=roster, envelopes=envelopes, submission=submission)
-    _authenticate_graph(manifest_binding, phase, root, prepared=prepared)
-    flux_jobs._profile_identity(FluxResources(**roster['children'][0]['resources']))
-    for child in roster['children']:
-        measured = flux_jobs.validate_job(checkout=checkout, resources=FluxResources(**child['resources']),
-                                          staged_input=child['staged_input'])
-        _check.require(measured == source, 'source changed during phase preflight')
-    parent_fd = open_directory(str(root.parent))
-    try:
-        os.mkdir(root.name, mode=0o700, dir_fd=parent_fd)
-        directory = open_directory(str(root))
-    finally:
-        os.close(parent_fd)
-    failure = None
-    try:
-        witness = os.fstat(directory)
-        identity = (witness.st_dev, witness.st_ino)
-        for envelope, child in zip(envelopes, children):
-            _check.require(_publish_document(envelope, Path(child['envelope']['path']),
-                MAX_ENVELOPE_BYTES, directory_identity=identity) == child['envelope'],
-                'published envelope differs from frozen bytes')
-        _publish_document(submission, root / 'submission.json', 1 << 20, directory_identity=identity)
-        for index, child in enumerate(children):
-            held = open_directory(str(root), identity=identity)
-            os.close(held)
-            try:
-                intent = _expected_child(prepared, index)
-                flux_jobs.submit_job(intent['argv'], checkout=checkout, resources=intent['resources'],
-                    record_dir=Path(child['record_dir']), afterok=intent['afterok'],
-                    staged_input=intent['staged_input'])
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-                failure = f"submit {child['child_id']}: {type(exc).__name__}: {str(exc)[:512]}"
-                break
-    finally:
-        os.close(directory)
-    result = collect_phase(manifest_binding, phase=phase, record_dir=root, wait=False)
-    if failure is not None:
-        result['errors'].append(failure)
-        if result['state'] != 'failed':
-            result['state'] = 'unknown'
-    return result
 
 
 def _selected_child(records: dict, index: int, saved: flux_jobs.FluxSubmission) -> tuple:

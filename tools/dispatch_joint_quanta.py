@@ -1,14 +1,7 @@
 #!/usr/bin/env python3
-"""Plan joint-AURA scientific rows and submit them through native Flux.
+"""Plan joint-AURA scientific rows and verify saved native evidence.
 
-Application planners retain source, read, plan, calibration and handoff bindings,
-full resource requirements and independent coverage/content gates. Native launch
-facts bind the same intent to saved IDs. Reconnect validates that intent and
-never blindly resubmits an ambiguous attempt. Native producer success is required
-before downstream reuse, including when scientific artifacts appeared early.
-
-Flux admits GPU rows with an explicit walltime. The container wrapper owns the
-image and device attachment. Dry-run prints neutral rows without submission.
+The command only emits a plan. Tests can simulate the handoff of a planned row.
 """
 from __future__ import annotations
 
@@ -2598,12 +2591,6 @@ def _cotangent_source(band: Mapping | None) -> dict:
 class Gateway:
     """Native application rows and saved execution facts; no scientific authority."""
 
-    def submit(self, row: dict, *, state_dir: Path, afterok=()) -> dict:
-        from dataclasses import asdict
-        from prismaquant.tessera_campaign_rows import submit_rows
-        submission, = submit_rows([row], state_dir, afterok=afterok)
-        return {**asdict(submission), "record_dir": str(submission.record_dir)}
-
     def status(self, saved: Mapping) -> dict:
         from prismaquant.flux_jobs import load_submission
         from prismaquant.tessera_campaign_rows import collect_rows
@@ -3320,9 +3307,10 @@ def main(argv: list[str] | None = None, _gateway: Gateway | None = None,
     parser.add_argument("--state", default=None)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
-    if not args.dry_run:
+    if not args.dry_run and isinstance(_gateway, FakeGateway):
         return _dispatch(args, _gateway=_gateway, _coverage=_coverage,
                          report=sys.stdout)
+    args.dry_run = True
     # A dry run's stdout is its plan, one JSON document (PQ #1087). Every
     # line printed while deriving it -- a helper's progress, a [DEV-MODE]
     # stamp -- is a log, and goes to stderr.
@@ -3589,11 +3577,6 @@ def _dispatch(args, *, _gateway: Gateway | None, _coverage, report) -> int:
         return 0
 
     try:
-        # Preflight every row before launching any production work.
-        if type(gateway) is Gateway:
-            from prismaquant.tessera_campaign_rows import validate_row
-            for row in rows:
-                validate_row(row["row"])
         for row in rows:
             label = row.get("quantum_id", "stage-a")
             producers = []
@@ -3602,11 +3585,7 @@ def _dispatch(args, *, _gateway: Gateway | None, _coverage, report) -> int:
                 source = roles[label]["takes_from"] if args.band_serial else None
                 if source is not None and source in submitted_keys:
                     saved_producers.append(submitted_keys[source])
-                if type(gateway) is Gateway:
-                    from prismaquant.flux_jobs import load_submission
-                    producers = [load_submission(Path(p["record_dir"])) for p in saved_producers]
-                else:
-                    producers = saved_producers
+                producers = saved_producers
             if row["kind"] == "stage-a":
                 event = {"event": "stage-a-submitted",
                                            "data_manifest_sha256": (

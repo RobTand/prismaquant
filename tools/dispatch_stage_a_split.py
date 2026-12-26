@@ -1,11 +1,4 @@
-"""Seal scientific Stage A rounds and dispatch native Flux rows.
-
-The prep, partition quanta, joins and bands keep their exact source/read pins,
-resident-input, durable-output, memory and progress requirements. Native IDs
-and launch records are separate from scientific receipts. Both native success
-and the existing content barriers must pass before reuse. Unsupported production
-contracts refuse before any row launches. Old PB round/submission schemas refuse.
-"""
+"""Seal Stage A rows and check saved results and dependencies."""
 from __future__ import annotations
 
 import argparse
@@ -547,67 +540,6 @@ def native_ending(round_dir, name) -> dict:
     return result
 
 
-def saved_submission(round_dir, name):
-    from prismaquant.flux_jobs import load_submission
-    native_ending(round_dir, name)
-    saved = json.loads(submission_path(round_dir, name).read_text())
-    return load_submission(Path(saved["state_dir"]) / "rows" / "00000")
-
-
-def submit_row(round_dir, entry, *, afterok=()) -> dict:
-    """Persist an attempt before launch; reattach only the same exact row."""
-    from dataclasses import asdict
-    from prismaquant.tessera_campaign_rows import submit_rows
-    path = submission_path(round_dir, entry["name"])
-    if path.exists():
-        saved = json.loads(path.read_text())
-        try:
-            _attempt_state(round_dir, entry["name"], saved)
-        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
-            raise SplitDispatchRefused(f"row {entry['name']}: native identity refused: {exc}") from exc
-        if saved.get("schema") != NATIVE_SUBMISSION_SCHEMA or saved.get("row") != entry["row"]:
-            raise SplitDispatchRefused("old or changed submission intent cannot resume as Flux")
-    else:
-        attempt = 1
-        while path.with_name(f"{entry['name']}.attempt-{attempt}.json").exists():
-            attempt += 1
-        saved = {"schema": NATIVE_SUBMISSION_SCHEMA, "name": entry["name"],
-                 "row": entry["row"], "attempt": f"attempt-{attempt}",
-                 "state_dir": str(Path(round_dir).resolve() / "native" / entry["name"] / f"attempt-{attempt}")}
-        _write_json(path, saved)
-    try:
-        submissions = submit_rows([entry["row"]], saved["state_dir"], afterok=afterok)
-    except (OSError, ValueError, RuntimeError) as exc:
-        raise SplitDispatchRefused(f"row {entry['name']}: native submission refused or unknown: {exc}") from exc
-    saved["submissions"] = [{**asdict(item), "record_dir": str(item.record_dir)} for item in submissions]
-    _write_json(path, saved)
-    return saved
-
-
-def require_retirable(round_dir, name, *, superseded=False) -> dict:
-    """The row's ended attempt. Only a ``superseded`` one, whose producer runs again, can have succeeded."""
-    result = native_result(round_dir, name)
-    ended = {"failed", "canceled", "dependency-failed", *(["succeeded"] if superseded else [])}
-    if result["status"] not in ended or result["query_error"]:
-        raise SplitDispatchRefused(f"row {name} is {result['status']}; cannot retry")
-    return result
-
-
-def retire_attempt(round_dir, name, *, superseded=False) -> None:
-    """Only explicit terminal endings permit a new attempt; retain all evidence."""
-    result = require_retirable(round_dir, name, superseded=superseded)
-    path = submission_path(round_dir, name)
-    saved = json.loads(path.read_text())
-    saved["terminal_result"] = result
-    _write_json(path, saved)
-    path.rename(path.with_name(f"{name}.{saved['attempt']}.json"))
-    descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-
-
 _PREP_RECEIPT = re.compile(r"resume-(\d{3,})\.json")
 
 
@@ -727,34 +659,6 @@ def ready_rows(round_dir, document) -> list[str]:
             and all(succeeded(name) for name in row_predecessors(document, row))]
 
 
-def submit(round_dir, names) -> list[dict]:
-    """Submit/resume exact native attempts after independent scientific barriers."""
-    from prismaquant.tessera_campaign_rows import validate_row
-    round_dir = Path(round_dir)
-    document = load_round(round_dir)
-    if checkout_commit(document["checkout"]) != document["commit"]:
-        raise SplitDispatchRefused(f"{document['checkout']} is not at {document['commit']}")
-    if implementation_sha256(document["checkout"]) != document["implementation_sha256"]:
-        raise SplitDispatchRefused("the checkout is not the sealed implementation")
-    rows = {row["name"]: row for row in document["rows"]}
-    try:
-        for entry in document["rows"]:
-            validate_row(entry["row"])
-    except (ValueError, KeyError) as exc:
-        raise SplitDispatchRefused(str(exc)) from exc
-    results = []
-    for name in names:
-        if name not in rows:
-            raise SplitDispatchRefused(f"the round has no row {name}")
-        row = rows[name]
-        # Existing saved attempts still pass the exact intent validation in submit_rows.
-        if not submission_path(round_dir, name).exists():
-            require_ready(document, round_dir, row)
-        producers = [saved_submission(round_dir, p) for p in row_predecessors(document, row)]
-        results.append(submit_row(round_dir, row, afterok=producers))
-    return results
-
-
 # -- the digest tripwire -------------------------------------------------------------
 
 def compare_digests(document, baseline_path) -> dict:
@@ -840,10 +744,6 @@ def main(argv=None) -> int:
     forward.add_argument("--priority", default=PRIORITY)
     for name in ("plan", "status"):
         sub.add_parser(name).add_argument("--round-dir", required=True)
-    go = sub.add_parser("submit")
-    go.add_argument("--round-dir", required=True)
-    go.add_argument("rows", nargs="+", help="row names; 'quanta' names every quantum, 'ready' every row "
-                                                "whose predecessors succeeded")
     compare = sub.add_parser("compare")
     compare.add_argument("--round-dir", required=True)
     compare.add_argument("--baseline", required=True)
@@ -882,14 +782,6 @@ def main(argv=None) -> int:
                 except SplitDispatchRefused as exc:
                     state = str(exc)
                 print(f"{row['name']}: {state}")
-        elif args.command == "submit":
-            document = load_round(args.round_dir)
-            names = [label for name in args.rows
-                     for label in (document["labels"] if name == "quanta" else
-                                   ready_rows(args.round_dir, document) if name == "ready" else [name])]
-            for result in submit(args.round_dir, names):
-                print(INSERTION_ASCII_SPACED_LAX.text({
-                    "name": result["name"], "submissions": result["submissions"]}))
         else:
             document = load_round(args.round_dir)
             report = compare_digests(document, args.baseline)

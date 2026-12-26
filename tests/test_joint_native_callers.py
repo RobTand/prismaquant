@@ -21,7 +21,7 @@ def test_gateway_preflights_real_neutral_rows_without_shelling_pb(tmp_path):
                                (row(priority=-10), 'queue priority mapping'),
                                (row(pilot={}), 'pilot: strict staging')):
             with pytest.raises(ValueError, match=reason):
-                joint.Gateway().submit(intent,state_dir=tmp_path/'never-created')
+                rows.validate_row(intent)
         submit.assert_not_called()
     assert not (tmp_path/'never-created').exists()
 
@@ -107,7 +107,3 @@ def test_native_ending_refuses_pointer_descriptor_with_foreign_id(tmp_path):
         with pytest.raises(stage.SplitDispatchRefused,match='descriptor differs'):
             stage.native_ending(tmp_path,'prep')
         collect.assert_not_called()
-        with patch.object(rows,'submit_rows') as submit:
-            with pytest.raises(stage.SplitDispatchRefused,match='descriptor differs'):
-                stage.submit_row(tmp_path,{'name':'prep','row':saved['row']})
-            submit.assert_not_called()

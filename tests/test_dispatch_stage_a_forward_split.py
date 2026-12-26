@@ -48,7 +48,6 @@ from dispatch_stage_a_split import (
     load_round,
     readahead_depth,
     seal_forward_round,
-    submit,
 )
 
 TIER = "prismabuild-stage:fixture"
@@ -268,7 +267,7 @@ def test_each_forward_row_waits_for_the_rows_it_follows(sealed, tmp_path, monkey
     fake = FakeNative(monkeypatch)
 
     def go(*names):
-        return submit(round_dir, list(names))
+        return fake.stage(round_dir, list(names))
 
     with pytest.raises(SplitDispatchRefused, match="native state unavailable"):
         go(labels[0])
@@ -296,10 +295,10 @@ def test_each_forward_row_waits_for_the_rows_it_follows(sealed, tmp_path, monkey
 
 def test_a_failed_forward_prep_holds_the_quanta(sealed, tmp_path, monkeypatch):
     fake = FakeNative(monkeypatch)
-    submit(sealed["round"], ["forward-prep"])
+    fake.stage(sealed["round"], ["forward-prep"])
     fake.finish(fake.submitted[-1], returncode=3)
     with pytest.raises(SplitDispatchRefused, match="failed"):
-        submit(sealed["round"], [sealed["document"]["labels"][0]])
+        fake.stage(sealed["round"], [sealed["document"]["labels"][0]])
 
 
 def test_the_forward_readahead_depth_looks_up_the_walk():

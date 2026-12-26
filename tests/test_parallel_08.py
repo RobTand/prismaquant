@@ -1182,87 +1182,32 @@ def stage(native, tmp_path, monkeypatch):
     return SimpleNamespace(rows=[row | dict(argv=["work", str(i)]) for i in range(6)], state=tmp_path / "state")
 
 
-def lose_receipts(monkeypatch, lost, started):
-    """The broker accepts these rows, and every receipt of their IDs then fails to publish. ``started`` lines rows up."""
-    run, publish, write, faulty = flux._flux_run, flux._publish_flux_json, Path.write_text, set()
-
-    def broker(args, **kwargs):
-        if args[0] == "submit":
-            started.wait()  # The whole window is in flight before any row knows its fate.
-            result = run(args, **kwargs)
-            if args[-1] in lost:
-                faulty.add(next(a for a in args if a.startswith("--output="))[9:].rpartition("/")[0])
-            return result
-        return run(args, **kwargs)
-
-    def full(path):
-        return str(path.parent) in faulty and path.name in ("submitted-job.json", "submit.stdout")
-
-    def published(path, value):
-        if full(path):
-            raise OSError("no space")
-        return publish(path, value)
-
-    def written(path, *args, **kwargs):
-        if full(path):
-            raise OSError("no space")
-        return write(path, *args, **kwargs)
-
-    monkeypatch.setattr(flux, "_flux_run", broker)
-    monkeypatch.setattr(flux, "_publish_flux_json", published)
-    monkeypatch.setattr(Path, "write_text", written)
+def saved_rows(native, stage, monkeypatch, count, after=()):
+    """Read historical row records using genuine job evidence from the fake DAG backend."""
+    work = [stage.rows[0] | dict(argv=["work", str(i)], env=adapter._RUNTIME) for i in range(count)]
+    source = flux._source_identity(None)
+    producers = [native.backend._saved(sid) for sid in after]
+    stage.state.mkdir()
+    publish_staged_json(stage.state / "manifest.json", dict(schema=rows.NATIVE_ROWS_SCHEMA, rows=work,
+                        sources=[source] * count, producers=[
+                            dict(job_id=p.job_id, record_dir=str(p.record_dir), launch_sha256=p.launch_sha256)
+                            for p in producers]))
+    saved = {}
+    for i, row in enumerate(work):
+        spec = JobSpec(codec.sha256(i), tuple(row["argv"]), ResourceReq(placement="x86_64", walltime_s=60),
+                       after_keys=tuple(sid.split("/")[0] for sid in after))
+        record = native.backend.submit(spec, after=after)
+        saved[stage.state / f"rows/{i:05d}"] = native.backend._saved(record.submission_id)
+    monkeypatch.setattr(flux, "load_submission", saved.__getitem__)
+    return producers
 
 
-def test_a_lost_row_stops_later_rows_and_hides_no_native_id(native, stage, monkeypatch):
-    """Neon P1-4, Fable P2-2 and Astra P2. Rows 2 and 4 lose their receipts in the first window of eight."""
-    stage.rows = [stage.rows[0] | dict(argv=["work", str(i)]) for i in range(20)]
-    lose_receipts(monkeypatch, {"2", "4"}, threading.Barrier(8, timeout=HANG))
-    with pytest.raises(flux.SubmissionUnknown) as caught:
-        rows.submit_rows(stage.rows, stage.state)
-    assert len(native.calls) == 8 and not (stage.state / "rows/00008").exists()  # Twelve rows never started.
-    ids = {args[-1]: str(101 + i) for i, args in enumerate(native.calls)}
-    first, *notes = str(caught.value), *caught.value.__notes__
-    assert f"submitted as {ids['2']} in {stage.state}/rows/00002" in first  # The first fault in row order.
-    assert len(notes) == 7 and f"submitted as {ids['4']} in {stage.state}/rows/00004" in notes[0]
-    assert notes[1:] == [f"{stage.state}/rows/{int(i):05d}: submitted as {ids[i]}" for i in "013567"]
-    results = rows.collect_rows(stage.state)
-    assert [i for i, r in enumerate(results) if r["job_id"] is None] == [2, 4, *range(8, 20)]
-    # A restart refuses at the saved unknown record. It submits nothing, not even a row that never started.
-    with pytest.raises(flux.SubmissionUnknown, match="reconcile, do not resubmit"):
-        rows.submit_rows(stage.rows, stage.state)
-    assert len(native.calls) == 8
-
-
-def test_a_damaged_record_refuses_before_any_new_row(native, stage):
-    """Neon probe 6a."""
-    record = stage.state / "rows/00000"
-    record.mkdir(parents=True)
-    (record / "submission.json").write_text("{corrupt")
-    with pytest.raises((OSError, ValueError)):
-        rows.submit_rows(stage.rows, stage.state)
-    assert not native.calls
-
-
-def test_producers_and_consumers_share_one_flux_instance(native, stage, monkeypatch):
-    """Astra P1-1: the broker restarts after the producer check. Its successor can hold another job 101."""
-    producers = rows.submit_rows(stage.rows[:2], stage.state.with_name("producers"))
-    consumers = rows.submit_rows(stage.rows, stage.state, afterok=iter(producers))
-    assert rows.submit_rows(stage.rows, stage.state, afterok=producers) == consumers
-    assert all(flux._saved_launch(c)["afterok"] == [p.job_id for p in producers] for c in consumers) and len(native.calls) == 8
-    observe(monkeypatch, {str(j): OK for j in range(101, 109)})
-    assert [r["status"] for r in rows.collect_rows(stage.state)] == ["succeeded"] * 6
-    profile, check = flux._profile_identity, rows.validate_row
-    for changed in (dict(broker_starttime="43"), dict(uri="local:///other")):
-        later = stage.state.with_name("later-" + "-".join(changed))
-        monkeypatch.setattr(flux, "_profile_identity", lambda resources: profile(resources) | changed)
-        with pytest.raises(RuntimeError, match=f"producer {producers[0].job_id} .* another instance"):
-            rows.submit_rows(stage.rows, later, afterok=producers)
-        assert len(native.calls) == 8 and not (later / "rows").exists()  # Refused before the handoff.
-        with pytest.raises(RuntimeError, match="another instance"):
-            flux.submit_job(["x"], checkout=stage.state.parent / "source", resources=flux.FluxResources(1, 1, 0, 60),
-                            record_dir=later / "x", afterok=producers)
+def test_saved_row_collection_requires_the_producer_instance(native, stage, monkeypatch):
+    producer = native.backend.submit(JobSpec("a" * 64, ("produce",)), after=())
+    producers = saved_rows(native, stage, monkeypatch, 2, (producer.submission_id,))
+    observe(monkeypatch, {"102": OK, "103": OK})
+    assert [r["status"] for r in rows.collect_rows(stage.state)] == ["succeeded"] * 2
     # Collection repeats the check on the saved launches.
-    monkeypatch.setattr(flux, "_profile_identity", profile)
     path = producers[0].record_dir / "launch.json"
     launch = json.loads(path.read_bytes())
     launch["profile"]["broker_starttime"] = "41"
@@ -1277,23 +1222,10 @@ def test_producers_and_consumers_share_one_flux_instance(native, stage, monkeypa
     assert all(r["status"] == "unknown" and "another instance" in r["query_error"] for r in table)
 
 
-def test_rows_equal_the_serial_result_and_preflight_the_whole_stage(native, stage, monkeypatch):
-    saved = rows.submit_rows(stage.rows, stage.state)
-    assert [s.record_dir.name for s in saved] == [f"{i:05d}" for i in range(6)]
-    assert [flux._saved_launch(s)["argv"] for s in saved] == [r["argv"] for r in stage.rows]
-    assert rows.submit_rows(stage.rows, stage.state) == saved and len(native.calls) == 6
-    bad = [*stage.rows[:3], stage.rows[3] | dict(priority=1), stage.rows[4] | dict(pilot=1), stage.rows[5]]
-    with pytest.raises(ValueError, match="queue priority"):
-        rows.submit_rows(bad, stage.state.with_name("bad"))
-    with pytest.raises(ValueError, match="intent differs"):
-        rows.submit_rows(stage.rows[:5], stage.state)
-    assert len(native.calls) == 6 and not stage.state.with_name("bad").exists()
-
-
 def waiting(native, stage, monkeypatch, count, verdict):
     """Submit ``count`` rows of one verdict. Return their IDs, verdicts, full collections and pauses."""
     import time
-    rows.submit_rows([stage.rows[0] | dict(argv=["work", str(i)]) for i in range(count)], stage.state)
+    saved_rows(native, stage, monkeypatch, count)
     ids = [flux.load_submission(stage.state / f"rows/{i:05d}").job_id for i in range(count)]
     verdicts, slept = dict.fromkeys(ids, verdict), []
     native.listed = {int(job): "RUN" for job in ids}
@@ -1368,7 +1300,7 @@ def test_false_wakes_of_a_running_row_are_paced(native, stage, monkeypatch):
 
 
 def test_waiting_collection_follows_events_in_any_order(native, stage, monkeypatch):
-    rows.submit_rows(stage.rows, stage.state)
+    saved_rows(native, stage, monkeypatch, 6)
     verdicts = {str(j): RUN for j in range(101, 107)}
     ids = {i: flux.load_submission(stage.state / "rows" / f"{i:05d}").job_id for i in range(6)}
     native.listed = dict.fromkeys(range(101, 107), "RUN")

@@ -175,6 +175,19 @@ The fleet metadata CLI and its dependencies remain in use.
 <!-- flux-current-start -->
 ## Current execution: stock Flux
 
+As of: 2026-12-26. Only `prismaquant/dag_flux_backend.py` starts Flux jobs.
+Source: `prismaquant/pact_campaign_reconcile.py`, `prismaquant/g3_dag.py`,
+`prismaquant/quality_prefill_records.py`, `tests/test_single_dag_path.py`.
+
+PACT, DeepSeek-V4.1 and G3 use one campaign controller. The controller schedules
+ready nodes on eligible hosts and records telemetry for each campaign. The G3
+graph includes the staged GLM harness. The separate Stage B preparation
+launcher is retired. The Stage A, capture, joint and fleet tools can prepare
+plans or check saved results. They cannot submit new jobs. Materialization
+and the planners still use `tessera_campaign_rows` for resource estimates,
+row validation and saved job records. The prefill driver checks saved scientific
+measurements. The dated submission descriptions below record prior behavior.
+
 As of: 2026-12-26. Placement requires one eligible online rank per requested node (`prismaquant/flux_jobs.py:258`).
 Source: `prismaquant/flux_jobs.py`, `prismaquant/staged_launch.py`,
 `prismaquant/tessera_campaign_rows.py`, `tools/tessera_campaign_container.py`.
@@ -237,7 +250,6 @@ As of: 2026-11-10, P-4 dependency separation, after D-fix `90ceda405`.
 Source: `prismaquant/contract_checks.py`, `prismaquant/io_buffers.py`,
 `prismaquant/joint_quantum_handoff.py`,
 `prismaquant/data_manifest_contract.py`, `prismaquant/exact_activation_contract.py`,
-`tools/tessera_fleet/common.py`,
 `tools/pq_profile_artifact.py`.
 As of: 2026-11-10, P-4 graph round 3. Sources: `prismaquant/file_identity.py`,
 `prismaquant/cost_stage_checkpoint.py`, `prismaquant/staged_tier_policy.py`.
@@ -253,9 +265,7 @@ staged metadata and readers use them without importing the engine's scheduler.
 Handoff publication binds its native owner directly, without importing the
 Stage A driver. Scientific budgets and publication authority remain checked.
 Scientific manifest validation lives below campaign planning, and recovery
-tooling imports that contract directly. Native status presentation shares the
-stage path definition with submission in the existing fleet common module,
-without importing the status CLI. Profile argv contracts live with profile
+tooling imports that contract directly. Profile argv contracts live with profile
 artifact policy, and the stdlib source loader owns its digest bindings directly.
 Adjoint boundary receipts read exact activation metadata and filenames from the
 activation contract, without importing the cache or the Stage A driver.
@@ -269,7 +279,7 @@ Its explicit container environment forwards `FLUX_JOB_ID` and `OUT` for pilot
 publication and Stage A produced-output binding. This fixes the argv contract;
 it does not qualify publication inside a real GPU container. GPU admission now
 permits device attachment. `native_results` owns authenticated result selection;
-`quality_prefill_flux` owns the declared phase DAG. There is no live client for
+`quality_prefill_records` checks the saved phase records. There is no live client for
 the retired execution service.
 
 `staged_launch` verifies the external cache helper against a source-pinned SHA256
@@ -346,9 +356,8 @@ remain unknown and are never retried. CPU limits remain four cores, 16 GiB and
 1800 seconds. No GPU, numerical, serving or performance qualification follows.
 
 As of: 2026-11-09, PB-zero closure of the remaining experiment, tool and test surfaces, slice6.
-Source: `tools/prepare_stageb_after_capture.py`, `tests/test_prismabuild_ban.py`, `archive/pq_experiments_2026-11-09/README.md`, based on `b78164ab5`. The shrink-only 4C-14 list and its loader are gone: the ban has no allowlist and its only live finding is the CI workflow line owned outside this repository.
-`tools/prepare_stageb_after_capture.py` replaces the shell wrapper: it writes the preparation submission, requires an explicit staged launch binding for that submission's read manifest, passes the submission's own produced-output declaration and strict read flags, and submits one native CPU job (`--dry-run` only validates);
-the progress-phase text elsewhere in this document describes the retired wrapper. The retired-queue diagnostics, recovery-request and class-evidence tools are deleted; the native-MoE launchers, pq87/pq183 A/B family, LFM mixed-serving drivers, docker launchers and their scenario tests moved to `archive/pq_experiments_2026-11-09/` (not executable). No numerical, GPU, serving or production qualification follows.
+Source: `tests/test_prismabuild_ban.py`, `archive/pq_experiments_2026-11-09/README.md`, based on `b78164ab5`. The shrink-only 4C-14 list and its loader are gone: the ban has no allowlist and its only live finding is the CI workflow line owned outside this repository.
+The Stage B preparation wrapper and its replacement are retired. The retired-queue diagnostics, recovery-request and class-evidence tools are deleted; the native-MoE launchers, pq87/pq183 A/B family, LFM mixed-serving drivers, docker launchers and their scenario tests moved to `archive/pq_experiments_2026-11-09/` (not executable). No numerical, GPU, serving or production qualification follows.
 
 As of: 2026-11-09, PB-zero closure in live PrismaQuant source, slice5.
 Source: `tests/test_prismabuild_ban.py`, `tests/test_prismabuild_boundary.py`, `prismaquant/shape_runtime_prices.py`, `prismaquant/recorded_cas_receipt.py`, `prismaquant/staged_lease.py`, based on `0bbf045a0`. The local-scratch charge wire is gone. Placement does not price scratch. The shape-time checker receipt is v2: it embeds one `native_results` selection, whose authenticated launch source and argv must equal exactly one reviewed pin and whose published artifact must equal the observation bytes; v1 receipts refuse and
@@ -465,9 +474,9 @@ bootstrap migration. Per-step proofs and caller/PB audits are recorded in
 the migration evidence, not inferred from this description.
 
 As of: 2026-11-08, native prefill scientific consumers, slice3c.
-Source: `prismaquant/{quality_prefill_contract,quality_prefill_flux}.py` and
+Source: `prismaquant/{quality_prefill_contract,quality_prefill_records}.py` and
 `experiments/tessera_quality_prefill.py`, based on `85ffade23`.
-The driver submits explicit frozen native phases and collects saved IDs.
+The driver collects saved IDs for frozen native phases.
 Expected tasks come from the manifest roster. Caller receipt files cannot
 authorize completion. Native selected measurements supply observation values
 and phase-result coverage; explicit scientific labels retain their declared
@@ -484,7 +493,7 @@ These bounded CPU results leave combined review and qualification separate.
 GPU prefill remains a separately approved Unit4E canary obligation.
 
 As of: 2026-11-08, native prefill sibling recovery boundary.
-Source: `prismaquant/quality_prefill_flux.py`, based on `6bc747549`.
+Source: `prismaquant/quality_prefill_records.py`, based on `6bc747549`.
 Common sealed manifests, structural rosters and phase submissions independently
 establish the finite population and expected child paths. Actual envelope and
 staged-input checks belong to each child. Collection visits every acknowledged
@@ -499,7 +508,7 @@ native proof. The CPU fixture freezes the same standard-library import roster
 for staged and unstaged children; measured runtime equality remains mandatory.
 
 As of: 2026-11-08, native prefill child documents and scientific value body.
-Source: `prismaquant/{quality_prefill_contract,quality_prefill_flux}.py`, based on
+Source: `prismaquant/{quality_prefill_contract,quality_prefill_records}.py`, based on
 `60c1158b0`. A bounded task envelope authenticates the final sealed manifest,
 acyclic plan context and complete declared child task population. The scientific
 envelope explicitly names its phase record directory for finite DAG routing;
@@ -531,7 +540,7 @@ and both old-profile refusals are retained in migration Job69. Native proof of
 the revised profile is separate from prefill or scientific qualification.
 
 As of: 2026-11-08, finite native prefill measured admission, slice3b.
-Source: `prismaquant/{quality_prefill_contract,quality_prefill_flux}.py`, based on
+Source: `prismaquant/{quality_prefill_contract,quality_prefill_records}.py`, based on
 `614dad302`. Manifest v2 binds immutable phase rosters and explicit native
 dispatch and local-log policy. Finite measured setup/task evidence is matched
 to the declared command, runtime, resources and ordered task cover. Work limits
@@ -542,7 +551,7 @@ grouping or fill missing estimates. Native prefill lifecycle and the scientific
 driver remain unfinished, with GPU and production qualification separately held.
 
 As of: 2026-11-08, finite native prefill documents, slice3a.
-Source: `prismaquant/{quality_prefill_contract,quality_prefill_flux}.py`, based on
+Source: `prismaquant/{quality_prefill_contract,quality_prefill_records}.py`, based on
 `f1d66889a`. Scientific task payloads have one application-owned validator.
 The explicit roster bounds tasks, children, resources and inputs and requires
 an exact ordered cover. Publication uses the existing nofollow writer and
@@ -1057,7 +1066,7 @@ under the shared migration directory.
 
 As of: 2026-11-14, Tessera fleet submission.
 Source: `prismaquant/flux_jobs.py`, `prismaquant/tessera_campaign_rows.py`, and `tools/tessera_fleet/`.
-Fleet stages use native submission, collection, and saved job IDs.
+Fleet stages previously used native submission, collection, and saved job IDs.
 Resume refuses changed intent, changed source identity, and unknown submission.
 Collection retains the terminal status and scientific validation results.
 
@@ -9603,12 +9612,7 @@ PQ #1098, part of #997).
   plan, which fits a Spark whose live offer is 102 GiB. A plan that states
   no bound keeps 104; a malformed bound refuses. Gate:
   `tests/test_dispatch_joint_quanta.py`.
-- **Stage B preparation progress phases (PQ #1098).**
-  `tools/prepare_stageb_after_capture.py` passes one `--progress-phase` per
-  read phase of the manifest it submits, in order, because pbrun refuses a
-  v2 read plan otherwise (`require_linear_read_plan_progress`). The
-  preparation commits no progress units, so each allowance is the run's
-  `--timeout-s`. Gate: `tests/test_prepare_stageb_after_capture_native.py`.
+- The retired Stage B preparation wrapper used one progress phase per read phase (PQ #1098).
 
 No format, pipeline default, stage or ship gate changes.
 
@@ -9743,8 +9747,8 @@ they are.
 `stage_b_preparation_submission` now declares a SHA-256 for every entry it
 adds. Bound digests are taken from their bindings, and the rest are hashed.
 PrismaBuild's copies are therefore pinned to declared bytes. The submission
-also emits `strict_read_flags`, which `prepare_stageb_after_capture.py`
-appends to the command. Without the flags, the reads are plain file reads,
+also emits `strict_read_flags`, which the retired preparation wrapper
+appended to the command. Without the flags, the reads are plain file reads,
 as before.
 
 **Named exemption.** The head walk that `--head-slices` runs
@@ -9892,7 +9896,7 @@ A proofs, the production pickle, and the config, index and header ranges
 `layer_streaming.streaming_source_plan` reads, PQ #1095) and a write-only
 produced-output template over the metadata root (PB #912: zero window, one
 `stage_b_metadata` payload slot, a ceiling of 64 MiB per file it can write).
-`tools/prepare_stageb_after_capture.py` submits the preparation with both,
+The retired preparation wrapper submitted the preparation with both,
 with `--residency stage`, and with the tools' new `--produced-output` flag.
 Under that flag `prismaquant.stage_b_prep_io.publish_files` files one
 prewrite per group of files it creates (extension, inputs, manifests,
@@ -10584,9 +10588,7 @@ spec whose `PRISMAQUANT_STAGED_RANGE_WAIT_S` is not below 900 s refuses before
 any metadata is published. It also refuses a plan whose retained budget is not
 its resource policy's (PQ #1022), and the generator settles every layer's
 retained admission before the head intake, naming `derive_policy` when an
-operator-declared budget does not fit the roster. `tools/prepare_stageb_after_capture.py` is the
-repository launcher for that step; it resolves the interpreter from the Tessera
-dev pin. Gates: `tests/test_joint_catalog_extension.py`,
+operator-declared budget does not fit the roster. Gates: `tests/test_joint_catalog_extension.py`,
 `tests/test_prepare_extended_joint_quanta.py`,
 `tests/test_joint_stageb_resources.py`, `tests/test_dispatch_joint_quanta.py`,
 `tests/test_stage_b_prepared_digest_dev_mode.py`,
@@ -31474,8 +31476,8 @@ fallback:
   current execution documentation. Frozen evidence
   schemas remain readable offline through `recorded_cas_receipt`.
   `staged_lease` uses the immutable manifest resolver. `stage_a_produced_output`
-  binds native launch declarations; `quality_prefill_flux` submits and collects
-  the declared native DAG. `tools/tessera_fleet/` uses the same native row path.
+  binds native launch declarations. `quality_prefill_records` checks saved
+  phase results. `tools/tessera_fleet/` retains planning and verification.
   There is no SDK doorway or boundary allowlist for the retired service.
 
 Activation-quantizer attestation requires all seven E2M1 midpoint magnitudes,
