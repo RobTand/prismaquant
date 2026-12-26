@@ -12,7 +12,7 @@ import time
 
 from prismaquant import native_results
 from prismaquant import quality_prefill_contract as scientific
-from prismaquant import quality_prefill_flux as prefill
+from prismaquant import quality_prefill_records as prefill
 
 
 def arithmetic(raw):
