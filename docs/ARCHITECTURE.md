@@ -26631,6 +26631,10 @@ operation. CPU stages run in the job. GPU stages start the pinned container. Eac
 part on the same host. Numeric row endpoints determine the first shard. Spans must tile the entire draw once.
 The pilot admits later cuts and shards, state removal and the final join, even with one shard and one cut.
 The final join also needs all state removal receipts.
+The forward node key and attempt define `/nvme/b2-<key>-<attempt>`. Each cut must use that directory,
+the preceding handoff digest and the pinned image and wheel. Every nonfinal part must record the sweep
+handoff digest. Cleanup uses the owned forward output path and covers only that attempt and its predecessors.
+If a host stops before cleanup, check its local `/var/tmp/pq-dsv41-state` against the attempt ledger at close-out.
 
 - The finished capture is a read-only input. Each digest of its manifest must be 64 lowercase hex digits.
 - Only pilot units run before the depth gate. The default `depth_layers` are 2, 10, 20, 30 and 39.

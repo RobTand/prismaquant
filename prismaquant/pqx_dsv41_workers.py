@@ -24,7 +24,6 @@ import mmap
 import os
 from pathlib import Path
 import resource
-import shutil
 import signal
 import subprocess
 import sys
@@ -139,11 +138,6 @@ def _container(spec, output, scratch, name, image, state):
             *(x for m in mounts for x in ("-v", m)), *(x for k, v in env.items() for x in ("-e", f"{k}={v}")), image, "python3", "-P", "-B", "-u", str(Path(__file__).resolve()), "/scratch/request.json", str(output)]
 
 
-def state_name(output):
-    """The local state directory of a forward job: its node key and its attempt."""
-    return f"b2-{output.parent.parent.name[:12]}-{output.parent.name}"
-
-
 def launch(spec, output, telemetry, run=subprocess.run, start=subprocess.Popen):
     """Run one GPU job in its pinned container. Work of the lab on the host gives :class:`HostYield`: nothing failed, so no retry is used."""
     host, scratch = spec["host"], Path(os.environ["TMPDIR"])
@@ -160,13 +154,16 @@ def launch(spec, output, telemetry, run=subprocess.run, start=subprocess.Popen):
         wheel.extractall(scratch / "site")
     output.mkdir(parents=True)
     forward = spec["op"] == "b2" and spec["part"]["layers"] is None
-    state = None if spec["op"] != "b2" else state_name(output) if forward else Path(spec["state"]["dir"]).name
+    state = None
+    if spec["op"] == "b2":
+        state = D.state_dir(output if forward else Path(spec["forward"]))
+        need(forward or state == spec["state"]["dir"], "foreign B2 input state")
     if forward:  # An earlier attempt that died without its cleanup left up to 87 GB here.
-        _drop(state.rpartition("-")[0])
-        (D.STATE / state).mkdir(parents=True)
+        D.drop_attempts(output)
+        (D.STATE / Path(state).name).mkdir(parents=True)
     if host["bank_cache"]:
         (D.STATE / "bank").mkdir(parents=True, exist_ok=True)
-    (scratch / "request.json").write_bytes(D.text(spec | dict(state_dir=state and f"/nvme/{state}")))
+    (scratch / "request.json").write_bytes(D.text(spec | dict(state_dir=state)))
     name, record = f"pq-{os.environ['FLUX_JOB_ID']}", Path(os.environ["OUT"], "container.json")
     held = dict(schema="prismaquant.dsv41_container.v1", job_id=os.environ["FLUX_JOB_ID"], name=name, image=image)
     D.write_json(record, held | dict(removed=False))  # The Flux wrapper keeps the scratch until this says True.
@@ -184,7 +181,7 @@ def launch(spec, output, telemetry, run=subprocess.run, start=subprocess.Popen):
         gone = run(["podman", "rm", "-f", "--ignore", name], capture_output=True, timeout=20).returncode == 0
         D.write_json(record, held | dict(removed=gone, exit=code))
         if forward and code != 0:
-            _drop(state)
+            D.drop_attempts(output)
     if code and host.get("lab") and (why := lab_work(spec["budget"]["booked_gib"], run)):
         raise HostYield(f"{host['name']}: the container ended with {code} beside other work: {why}")
     if code:
@@ -198,11 +195,6 @@ def launch(spec, output, telemetry, run=subprocess.run, start=subprocess.Popen):
     need(sample["cgroup_peak_bytes"] >= doc["cgroup_peak_bytes"], "cgroup peak decreased after the container")
     D.write_json(path, doc | sample)
     return sample
-
-
-def _drop(prefix):
-    for path in D.STATE.glob(prefix + "*"):
-        shutil.rmtree(path)
 
 
 # ---- the container side: what the pinned sweep imports -------------------------------------------------------------------
@@ -1060,7 +1052,7 @@ def b2(spec, output, telemetry, device="cuda:0", request=Path("/scratch/request.
     if spec["host"]["model"] == "shared":
         check_shared(spec["pins"]["shared_source"], model)  # No shard was written while the job read it.
     sample = gpu_memory(spec, common, doc["peaks"]["cuda_reserved"])
-    D.write_json(output / "part.json", dict(schema="dsv41.b2_part.v2", part=part, files=files, sweep=name, env=_environment(), state=None if last else dict(sha256=doc["handoff"]["sha256"], dir=spec["state_dir"]),
+    D.write_json(output / "part.json", dict(schema="dsv41.b2_part.v2", part=part, files=files, sweep=name, env=_environment(), state=dict(sha256=None if last else doc["handoff"]["sha256"], dir=spec["state_dir"]),
                                             timings=dict(setup_s=setup_s, compute_s=doc["loop_s"], tokens=doc["tokens"], peak_vram_bytes=sample["gpu_envelope_bytes"], units=1), **sample))
 
 

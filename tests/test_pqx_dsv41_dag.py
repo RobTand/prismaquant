@@ -633,7 +633,7 @@ def fake_parity(spec, output, env):
                                      resident_delta_bytes=[0] * (len(live["linear"]) + bool(live["moe"])), timings=dict(setup_s=20.0, compute_s=60.0, cells=len(listed), units=1)))
 
 
-def fake_b2(spec, output, env, state):
+def fake_b2(spec, output, env):
     part, e, files = spec["part"], spec["evidence_doc"], {}
     expected = D.read(spec["expected"]["path"])
     tokens = (part["rows"][1] - part["rows"][0]) * e["b2"]["seq_len"]
@@ -648,11 +648,14 @@ def fake_b2(spec, output, env, state):
         put(output / f"b2_{l:02d}.json", dict(rows=part["rows"], probes=1, contract=D.CONTRACT, b2=doc | dict(sha256=D.digest(doc))))
     if part["layers"] is None:
         put(output / "head.safetensors", b"x"), put(output / "head.meta.json", {})
-    put(output / "sweep_x.json", dict(identity=dict(generation_id=spec["generation_id"], identity_sha256=e["identity_sha256"], draw=dict(sha256=e["b2"]["draw_sha256"], rows=part["rows"], role="b2_fit")), rows=part["rows"], seed=17, probes=1, seq_len=4,
+    last = part["layers"] is not None and part["layers"][0] == 0
+    state = D.state_dir(Path(spec["forward"]) if spec["forward"] else output)
+    sha = None if last else hashlib.sha256(part["name"].encode()).hexdigest()
+    args = dict(state=state, handoff_sha256=spec["state"] and spec["state"]["sha256"])
+    put(output / "sweep_x.json", dict(env=env, args=args, handoff=dict(sha256=sha), identity=dict(generation_id=spec["generation_id"], identity_sha256=e["identity_sha256"], draw=dict(sha256=e["b2"]["draw_sha256"], rows=part["rows"], role="b2_fit")), rows=part["rows"], seed=17, probes=1, seq_len=4,
                                       digests=spec["pins"]["source"], active_targets=spec["b2"]["active"]["{}:{}".format(*part["rows"])], peaks=dict(conservative_uma=5 << 30, cuda_reserved=4 << 30, maxrss=GIB), wall_s=400.0))
     files = {p.name: D.file_sha(p) for p in output.iterdir()}
-    last = part["layers"] is not None and part["layers"][0] == 0
-    put(output / "part.json", dict(budget=spec["budget"], **sample(spec["budget"]["booked_gib"]), schema="dsv41.b2_part.v2", part=part, files=files, sweep="sweep_x.json", env=env, state=None if last else dict(sha256=hashlib.sha256(part["name"].encode()).hexdigest(), dir=f"/nvme/{state}"), timings=dict(setup_s=20.0, compute_s=300.0, tokens=tokens, units=1)))
+    put(output / "part.json", dict(budget=spec["budget"], **sample(spec["budget"]["booked_gib"]), schema="dsv41.b2_part.v2", part=part, files=files, sweep="sweep_x.json", env=env, state=dict(sha256=sha, dir=state), timings=dict(setup_s=20.0, compute_s=300.0, tokens=tokens, units=1)))
 
 
 # ---- the depth gate ---------------------------------------------------------------------------------------------------------
@@ -1020,7 +1023,7 @@ def job(world, tmp_path, monkeypatch):
     host = dict(D.KINDS["trixie"], memory_gib=10, name="trixie", kind="trixie", model="shared", image="reg/t", wheel=str(tmp_path / "t.whl"), pins=dict(wheel_sha256=D.file_sha(tmp_path / "t.whl"), image_id="trixie-image"))
     spec = dict(op="encode", unit=dict(kind="experts", experts=[0, 16]), policy=world.pins["fleet"], host=host, capture=dict(root=str(world.root)), runtime=dict(world.runtime, io_rs_root=str(tmp_path / "io"), io_rs=dict(trixie="lib.so", spark="lib.so")))
     spec["budget"] = D.booking(False, **bounds(10, 9))
-    state.launch = lambda spec=spec, n=1: K.launch(spec, tmp_path / f"{'k' * 64}/{n}/result", SimpleNamespace(work=lambda **k: state.__dict__.update(work=k)), run, start)
+    state.launch = lambda spec=spec, n=1: K.launch(spec, tmp_path / f"{'b' * 64}/{n}/result", SimpleNamespace(work=lambda **k: state.__dict__.update(work=k)), run, start)
     state.spec, state.native, state.tmp = spec, tmp_path / "native", tmp_path
     return state
 
@@ -1054,12 +1057,12 @@ def test_the_container_command_mounts_inputs_read_only(job, monkeypatch):
     monkeypatch.setattr(K, "cgroup_dir", lambda: job.tmp)
     (job.tmp / "memory.peak").write_text(str(6 * GIB))
     (job.tmp / "memory.stat").write_text(f"anon 100\nfile {3 * GIB}\n")
-    job.during = lambda: put(job.tmp / f"{'k' * 64}/1/result/unit.json", dict(sample(10, False), timings=dict(cells=3)))
+    job.during = lambda: put(job.tmp / f"{'b' * 64}/1/result/unit.json", dict(sample(10, False), timings=dict(cells=3)))
     job.launch()
     run, = [c for c in job.commands if c[:2] == ["podman", "run"]]
     mounts = [run[i + 1] for i, x in enumerate(run) if x == "-v"]
     writable = {m.split(":")[1] for m in mounts if not m.endswith(":ro")}
-    assert writable == {"/scratch", "/bank", str(job.native), str(job.tmp / f"{'k' * 64}/1/result")} and any(m.startswith(str(job.spec["capture"]["root"])) and m.endswith(":ro") for m in mounts)
+    assert writable == {"/scratch", "/bank", str(job.native), str(job.tmp / f"{'b' * 64}/1/result")} and any(m.startswith(str(job.spec["capture"]["root"])) and m.endswith(":ro") for m in mounts)
     env = dict(run[i + 1].split("=", 1) for i, x in enumerate(run) if x == "-e")
     assert env["PYTHONPATH"] == "/scratch/site:/s:/n" and env["WSC_MODEL_DIR"] == "/m" and env["WSC_HOST"] == "trixie" and "--pull=never" in run and "--network=none" in run
     assert job.work == dict(sample(10, False), cgroup_peak_bytes=6 * GIB, combined_bytes=6 * GIB, cells=3, host_budget_bytes=10 * GIB, vram_budget_bytes=9 * GIB)
@@ -1084,25 +1087,49 @@ def test_b2_container_mounts_engram_only_when_configured(job, engram):
     assert ("/e:/e:ro" in mounts) is engram
 
 
+def test_forward_owner_binds_state_handoff_and_runtime(world):
+    here = world.tmp / A / "1/result"
+    host = dict(name="sparky", pins=world.pins["hosts"]["spark"])
+    env = dict(WSC_HOST="sparky", WSC_WHEEL_SHA=host["pins"]["wheel_sha256"], WSC_IMAGE_ID=host["pins"]["image_id"])
+    spec = dict(op="b2", host=host, pins=world.pins, part=dict(name="forward", layers=None, rows=[0, 2]), layers=3,
+                b2=world.tuning, evidence_doc=D.read(decision(world)["path"])["evidence"], generation_id="gen",
+                budget=D.booking(True, **bounds(75, 17)), state=None, forward=None, expected=put(world.tmp / "expected", {}))
+    fake_b2(spec, here, env)
+    assert D.accept("dsv41_b2", spec, here)["part"]["sha256"] == D.file_sha(here / "part.json")
+    doc = D.read(here / "part.json")
+    assert doc["state"]["dir"] == f"/nvme/b2-{A}-1"
+    for field in ("WSC_IMAGE_ID", "WSC_WHEEL_SHA"):
+        with pytest.raises(ValueError, match="image or wheel"):
+            D.check_part(spec, here, dict(doc, env=env | {field: "other"}))
+    for change in (dict(dir=f"/nvme/b2-{A}-2"), dict(sha256=A)):
+        with pytest.raises(ValueError, match="state or handoff"):
+            D.check_part(spec, here, dict(doc, state=doc["state"] | change))
+    sweep = D.read(here / doc["sweep"])
+    del sweep["handoff"]
+    doc["files"][doc["sweep"]] = put(here / doc["sweep"], sweep)["sha256"]
+    with pytest.raises(ValueError, match="state or handoff"):
+        D.check_part(spec, here, doc)
+
+
 def test_the_state_of_a_failed_forward_job_is_removed(job):
     host = dict(job.spec["host"], **D.KINDS["spark"], name="sparky", kind="spark", lab=False)
     ref = dict(path="/p/x", sha256=A)
     spec = dict(job.spec, op="b2", host=host, part=dict(layers=None), pool=ref, plan=ref, decision=ref, expected=ref, evidence=ref)
-    old, other = job.state / f"b2-{'k' * 12}-1", job.state / "b2-aaaaaaaaaaaa-1"
+    old, other = job.state / f"b2-{'b' * 64}-1", job.state / f"b2-{A}-1"
     old.mkdir(parents=True), other.mkdir()
     seen, job.code = [], 137
     job.during = lambda: seen.extend(sorted(p.name for p in job.state.iterdir()))
     with pytest.raises(subprocess.CalledProcessError):
         job.launch(spec, 2)
-    assert seen == ["b2-aaaaaaaaaaaa-1", f"b2-{'k' * 12}-2"]  # The rest of attempt 1 left first. Another shard keeps its state.
-    assert [p.name for p in job.state.iterdir()] == ["b2-aaaaaaaaaaaa-1"]
-    (job.state / "b2-aaaaaaaaaaaa-2").mkdir()
+    assert seen == [f"b2-{A}-1", f"b2-{'b' * 64}-2"]  # The rest of attempt 1 left first. Another shard keeps its state.
+    assert [p.name for p in job.state.iterdir()] == [f"b2-{A}-1"]
+    (job.state / f"b2-{A}-2").mkdir()
     out = job.tmp / "drop"
     out.mkdir()
-    D.drop_state(dict(state="/nvme/b2-aaaaaaaaaaaa-2", shard="s"), out)
+    D.drop_state(dict(forward=str(job.tmp / A / "2/result"), shard="s"), out)
     assert not list(job.state.iterdir()) and D.read(out / "dropped.json")["shard"] == "s"
     with pytest.raises(ValueError, match="not the state of a B2 shard"):
-        D.drop_state(dict(state="/nvme/../../home", shard="s"), out)
+        D.drop_state(dict(forward="/nvme/../../home", shard="s"), out)
 
 
 # ---- one whole campaign on the one controller -------------------------------------------------------------------------------
@@ -1173,7 +1200,7 @@ class Broker:
         with telemetry.span("compute"):
             self.at += {"sparky": 100, "sparklina": 110, "celestia": 80, "trixie": 95}[host]
             if spec["op"] == "b2":
-                fake_b2(spec, output, env, K.state_name(output))
+                fake_b2(spec, output, env)
             else:
                 dict(encode=fake_encode, parity=fake_parity)[spec["op"]](spec, output, env)
         doc = D.read(output / dict(encode="unit.json", parity="parity.json", b2="part.json")[spec["op"]])

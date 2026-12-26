@@ -60,7 +60,7 @@ KINDS = {"spark": dict(cores=10, batch=8, max_tiles=2048, unified=True, bank_cac
 #: Measured seconds of one unit on a Spark: 16 experts at 23.6 s, a dense unit and the head, each with 30 s to start.
 ESTIMATE_S = dict(experts=410, dense=175, head=230, parity=200, b2=500)
 _HEX = re.compile(r"[0-9a-f]{64}")
-_STATE_DIR = re.compile(r"/nvme/b2-[0-9a-f]{12}-[0-9]+")
+NVME = Path("/nvme")
 
 
 # ---- JSON and digests ---------------------------------------------------------------------------------------------------
@@ -845,6 +845,9 @@ def check_part(spec, here, doc):
     """The output of one B2 job: its receipt, each file by digest, and each number."""
     part, name = spec["part"], spec["part"]["name"]
     need(doc["schema"] == "dsv41.b2_part.v2" and doc["part"] == part and doc["env"]["WSC_HOST"] == spec["host"]["name"] in spec["b2"]["hosts"], f"{name}: another part or host")
+    runtime = spec["host"]["pins"]
+    need([doc["env"].get(k) for k in ("WSC_IMAGE_ID", "WSC_WHEEL_SHA")] == [runtime["image_id"], runtime["wheel_sha256"]],
+         f"{name}: wrong B2 image or wheel")
     have = {p.name for p in here.iterdir()} - {"part.json"}
     want = {"head.safetensors", "head.meta.json"} if part["layers"] is None else {f"b2_{l:02d}.json" for l in range(*part["layers"])}
     need(have == set(doc["files"]) == want | {doc["sweep"]} and all(file_sha(here / k) == v for k, v in doc["files"].items()), f"{name}: a file is missing, foreign or changed")
@@ -857,7 +860,14 @@ def check_part(spec, here, doc):
     active = spec["b2"]["active"]["{}:{}".format(*part["rows"])]
     need({k: sweep["digests"][k] for k in ("config_sha256", "index_sha256")} == checkpoint(pins["source"]) and type(sweep["active_targets"]) is int and sweep["active_targets"] == active, f"{name}: another checkpoint, or not {active} active targets")
     last = part["layers"] is not None and part["layers"][0] == 0
-    need(last == (doc["state"] is None) and (last or is_digest(doc["state"]["sha256"]) and _STATE_DIR.fullmatch(doc["state"]["dir"])), f"{name}: no state for the next part")
+    directory = state_dir(here if part["layers"] is None else Path(spec["forward"]))
+    previous = spec["state"]
+    need(sweep["env"] == doc["env"] and sweep["args"]["state"] == directory
+         and (previous is None if part["layers"] is None else previous["dir"] == directory
+              and sweep["args"]["handoff_sha256"] == previous["sha256"]), f"{name}: foreign runtime or input state")
+    sha = sweep.get("handoff", {}).get("sha256")
+    need((sha is None if last else is_digest(sha)) and doc["state"] == dict(dir=directory, sha256=sha),
+         f"{name}: invalid state or handoff")
     expected, _ = load(spec["expected"]["path"], spec["expected"]["sha256"]) if part["layers"] else ({}, None)
     for l in range(*part["layers"] or (0, 0)):
         check_layer(name, l, read(here / f"b2_{l:02d}.json"), part, spec["evidence_doc"], expected, spec["layers"], spec["b2"]["experts_per_token"])
@@ -914,12 +924,24 @@ def verify_capture(spec, output):
 STATE = Path("/var/tmp/pq-dsv41-state")
 
 
+def state_dir(forward):
+    """The forward output path ends in the node key, attempt and result."""
+    key, number = forward.parent.parent.name, forward.parent.name
+    need(forward.name == "result" and is_digest(key) and re.fullmatch("[1-9][0-9]*", number), "not the state of a B2 shard")
+    return str(NVME / f"b2-{key}-{number}")
+
+
+def drop_attempts(forward):
+    prefix, _, attempt = Path(state_dir(forward)).name.rpartition("-")
+    for path in STATE.glob(prefix + "-*"):
+        suffix = path.name[len(prefix) + 1:]
+        if re.fullmatch("[1-9][0-9]*", suffix) and int(suffix) <= int(attempt):
+            shutil.rmtree(path)
+
+
 def drop_state(spec, output):
-    """Remove the state that the accepted forward job, and each failed attempt of it, left on this host."""
-    key = spec["state"].removeprefix("/nvme/").rpartition("-")[0]
-    need(re.fullmatch(r"b2-[0-9a-f]{12}", key), f"not the state of a B2 shard: {spec['state']}")
-    for path in STATE.glob(key + "-*"):
-        shutil.rmtree(path)
+    """Remove only this forward attempt and its predecessors on the selected host."""
+    drop_attempts(Path(spec["forward"]))
     write_json(output / "dropped.json", dict(schema="dsv41.b2_dropped.v1", shard=spec["shard"]))
 
 
@@ -1163,11 +1185,14 @@ def _b2_nodes(docs, plan, add, gpu, shared):
     drop = ResourceReq(cores=1, memory_gib=drop_gib, walltime_s=600, placement="aarch64", filesystem=requests["b2_forward"][0].filesystem,
                        output_bytes=1 << 20, exclusive="gb10" if drop_gib * GIB > BUDGET else None)
 
-    def part(shard, rows, layers, above):
+    def part(shard, rows, layers, above, forward=None):
         def make(p):
             held = p["dsv41_b2_decision"]
             state = above and load(p[above]["part"]["path"], p[above]["part"]["sha256"])[0]["state"]
-            return dict(common(p), op="b2", part=dict(name=f"{shard}-" + ("forward" if layers is None else "L{:02d}_{:02d}".format(*layers)), rows=rows, layers=layers), layers=plan["layers"], state=state, expected=held["expected"], evidence=held["evidence"],
+            owner = forward and Path(p[forward]["part"]["path"]).parent
+            if owner:
+                need(state["dir"] == state_dir(owner) and is_digest(state["sha256"]), "invalid predecessor state")
+            return dict(common(p), op="b2", forward=str(owner) if owner else None, part=dict(name=f"{shard}-" + ("forward" if layers is None else "L{:02d}_{:02d}".format(*layers)), rows=rows, layers=layers), layers=plan["layers"], state=state, expected=held["expected"], evidence=held["evidence"],
                         evidence_doc=load(held["evidence"]["path"], held["evidence"]["sha256"])[0])
         return make
 
@@ -1178,11 +1203,11 @@ def _b2_nodes(docs, plan, add, gpu, shared):
         add(names[0], (*inputs, *gate), part(shard, v["rows"], None, None), *requests["b2_forward"])
         for above, name, cut in zip(names, names[1:], v["cuts"]):
             pilot = ("dsv41_b2_pilot",) if not parts_of and above == names[1] else ()
-            add(name, (*inputs, above, *pilot), part(shard, v["rows"], list(cut), above), *requests["b2_reverse"], colocate=above)
+            add(name, (*inputs, names[0], above, *pilot), part(shard, v["rows"], list(cut), above, names[0]), *requests["b2_reverse"], colocate=above)
         if not parts_of:
             add("dsv41_b2_pilot", names[:2], lambda p, names=tuple(names[:2]): dict(op="pilot", parts=[p[n]["part"] for n in names]))
         parts_of[shard] = names
-        add(f"dsv41_b2[{shard}-drop]", (names[0], names[-1], "dsv41_b2_pilot"), lambda p, name=names[0], shard=shard: dict(op="drop", shard=shard, state=load(p[name]["part"]["path"], p[name]["part"]["sha256"])[0]["state"]["dir"]), drop, colocate=names[0])
+        add(f"dsv41_b2[{shard}-drop]", (names[0], names[-1], "dsv41_b2_pilot"), lambda p, name=names[0], shard=shard: dict(op="drop", shard=shard, forward=str(Path(p[name]["part"]["path"]).parent)), drop, colocate=names[0])
     add("dsv41_b2", ("dsv41_b2_decision", "dsv41_b2_pilot", *(n for names in parts_of.values() for n in names[1:]), *(f"dsv41_b2[{s}-drop]" for s in shards)), lambda p: dict(
         op="receipts", b2=tuning, decision=b2["decision"], evidence_doc=load(p["dsv41_b2_decision"]["evidence"]["path"], p["dsv41_b2_decision"]["evidence"]["sha256"])[0],
         shards={s: [p[n]["part"] for n in names[1:]] for s, names in parts_of.items()}))
