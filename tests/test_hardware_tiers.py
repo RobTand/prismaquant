@@ -161,6 +161,32 @@ def test_live_device_planes_are_charged_once():
             place("overflow", (2,), torch.uint8, [(0, 0)])
 
 
+def test_slab_limits_count_each_allocation_and_spill_only_the_excess(tmp_path, monkeypatch):
+    # One CPU worker. Meta slabs model 256 MiB without committing the bytes.
+    mount_table(monkeypatch, tmp_path, {})
+    fake_disk_usage(monkeypatch, {tmp_path: (1 << 20, 1 << 20)})
+    tiers = scratch_tiers(Capability("cuda", True, 0), [dict(path=str(tmp_path))],
+                          fits=lambda **_: True, device_max_bytes=256 << 20)
+    with ExitStack() as scope:
+        place = planes(tiers, scope, "meta")
+        assert isinstance(place("first", ((256 << 20) - 4096,), torch.uint8, [(0, 0)]), hardware_tiers._Slab)
+        assert isinstance(place("excess", (8192,), torch.uint8, [(0, 0)]), hardware_tiers._Disk)
+        assert isinstance(place("last", (4096,), torch.uint8, [(0, 0)]), hardware_tiers._Slab)
+        assert isinstance(place("full", (4096,), torch.uint8, [(0, 0)]), hardware_tiers._Disk)
+
+
+def test_pinned_ceiling_counts_the_rounded_size_of_each_slab(monkeypatch):
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *a, pin_memory, **kw: empty(*a, **kw))
+    tier = hardware_tiers.Tier("pinned", 1, lambda _: True, max_bytes=16)
+    with ExitStack() as scope:
+        place = planes([tier], scope, "cpu")
+        for size in (5, 7):  # Two 8-byte allocations, with 12 bytes of data.
+            assert place("fits", (size,), torch.uint8, [(0, 0)]).slots[0, 0].numel() == size
+        with pytest.raises(RuntimeError, match="no scratch tier"):
+            place("full", (1,), torch.uint8, [(0, 0)])
+
+
 def test_preallocated_disk_planes_charge_live_free_once_and_keep_max_bytes(tmp_path, monkeypatch):
     # #6488: ExactCotangentScratch runs posix_fallocate at open, so live disk_usage.free already reflects
     # earlier planes; open_on must not add placed[i] again to the live free-space check, while still
