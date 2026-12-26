@@ -799,15 +799,15 @@ def test_table_view_never_changes_the_source_and_keeps_profile_directories(tmp_p
     if case != "writable":
         for path in files:
             path.chmod(0o444)
+    def refuse(*args, **kwargs):
+        raise OSError(errno.EXDEV, "cannot link or clone")
     if case == "sealed_exdev":
-        def refuse(*args, **kwargs):
-            raise OSError(errno.EXDEV, "cannot link")
         monkeypatch.setattr(offload.os, "link", refuse)
-    if case == "cross_filesystem":
-        def refuse_clone(*args):
-            raise OSError(errno.EXDEV, "cannot clone")
+    elif case == "cross_filesystem":
         monkeypatch.setattr(offload, "_same_filesystem", lambda *args: False)
-        monkeypatch.setattr(offload.os, "copy_file_range", refuse_clone)
+        monkeypatch.setattr(offload.os, "copy_file_range", refuse, raising=False)
+    else:
+        monkeypatch.delattr(offload.os, "copy_file_range", raising=False)
     before = {p: (p.stat().st_nlink, p.stat().st_ctime_ns, p.read_bytes()) for p in files}
     # A body shard or a profile file that changes after its copy and before the seal publishes nothing (#6449 R1 P1-6).
     layout = offload._ngram_layout

@@ -114,15 +114,14 @@ def _same_filesystem(info, directory):
 
 def _kernel_copy(source, target, size):
     """``copy_file_range`` shares blocks where the file system can (ZFS block cloning). ``sendfile`` crosses file systems."""
-    done, clone = 0, True
+    done, clone = 0, getattr(os, "copy_file_range", None)
     while done < size:
         try:
-            count = (os.copy_file_range(source, target, size - done, done, done) if clone
-                     else os.sendfile(target, source, done, size - done))
+            count = clone(source, target, size - done, done, done) if clone else os.sendfile(target, source, done, size - done)
         except OSError as exc:
             if not clone or exc.errno not in (errno.EXDEV, errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
                 raise
-            clone = False
+            clone = None
             os.lseek(target, done, os.SEEK_SET)
             continue
         require(count > 0, "short checkpoint copy")
@@ -140,7 +139,7 @@ def _place_source(path, dest, *, stream=False):
     """Place a source file at ``dest`` and never write the source.
 
     Only a sealed source (no write bits) on the same file system is hard-linked; any other source keeps its link
-    count and ctime. A copy on one file system goes through ``copy_file_range``. Across file systems the kernel
+    count and ctime. A copy uses ``copy_file_range`` when available. Across file systems the kernel
     copies, or, with ``stream``, the caller writes each byte that it reads into the yielded target. Yield the open
     source, that target or None, and the source generation, and check that generation again on exit.
     """
