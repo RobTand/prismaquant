@@ -12,7 +12,10 @@ c) A float8 source tensor with no entry in the scale map must fail fast
    range bug), with PRISMAQUANT_ALLOW_UNSCALED_FP8=1 as the explicit
    escape.
 """
+import errno
 import json
+import os
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -25,6 +28,7 @@ from prismaquant.layer_streaming import (
     _build_fp8_scale_inv_map,
     _dequant_fp8_block_weight,
     _read_layer_to_device,
+    layer_read_threads,
     load_authenticated_source_weight,
 )
 
@@ -319,24 +323,24 @@ def test_chunked_in_place_block_decode_is_bit_exact_and_bounds_each_launch(tmp_p
     assert len(stacked) == 2 * 2 * chunks and max(stacked) == min(count, 3)  # a weight and a scale stack per chunk
 
 
-def test_layer_read_threads_follow_the_cpu_affinity_not_the_host_core_count(monkeypatch):
-    import os
-    from prismaquant import layer_streaming as LS
-
+@pytest.mark.parametrize("mask, expected", [(set(range(6)), 3), ({0}, 1), (set(), 1)])
+def test_layer_read_threads_follow_the_cpu_affinity_not_the_host_core_count(monkeypatch, mask, expected):
     monkeypatch.delenv("PRISMAQUANT_LAYER_READ_THREADS", raising=False)
     monkeypatch.setattr(os, "cpu_count", lambda: 128)
-    # #6312: macOS has no affinity call to replace, so each patch makes the name.
-    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(6)), raising=False)  # 6 of 128 cores
-    assert LS.layer_read_threads() == 3
-    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0}, raising=False)
-    assert LS.layer_read_threads() == 1
-    # #6312 item 5: a platform with no affinity call (macOS) takes the host core count, and 1 when that is unknown.
-    monkeypatch.delattr(os, "sched_getaffinity")
-    assert LS.layer_read_threads() == 8
-    monkeypatch.setattr(os, "cpu_count", lambda: 6)
-    assert LS.layer_read_threads() == 3
-    monkeypatch.setattr(os, "cpu_count", lambda: None)
-    assert LS.layer_read_threads() == 1
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: mask, raising=False)
+    assert layer_read_threads() == expected
+
+
+@pytest.mark.parametrize("failure", [None, OSError(errno.ENOSYS, "unavailable"), AttributeError])
+@pytest.mark.parametrize("cpus, expected", [(6, 3), (128, 8), (None, 1)])
+def test_layer_read_threads_when_affinity_is_unavailable(monkeypatch, failure, cpus, expected):
+    monkeypatch.delenv("PRISMAQUANT_LAYER_READ_THREADS", raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: cpus)
+    if failure is None:
+        monkeypatch.delattr(os, "sched_getaffinity", raising=False)
+    else:
+        monkeypatch.setattr(os, "sched_getaffinity", Mock(side_effect=failure), raising=False)
+    assert layer_read_threads() == expected
 
 
 def test_declared_layouts_and_file_backed_table(tmp_path):
