@@ -41,6 +41,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import threading
 
 from .cost_stage_checkpoint import atomic_write_bytes
 from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_SPACED_LAX, bytes_sha256hex, file_sha256hex
@@ -334,8 +335,11 @@ def apply_split_prep(prep: dict, *, index: int) -> dict:
 _file_sha256 = partial(file_sha256hex, block_size=1 << 22)
 
 
-def read_partial(directory, *, boundary: int) -> dict:
+def read_partial(directory, *, boundary: int, packs: list | None = None) -> dict:
     """One range's sealed partial checkpoint, its bytes checked.
+
+    The pack is read once and hashed from memory. ``packs`` receives those
+    bytes: a join publishes what was verified, never a second read of the path.
 
     The manifest must be the writer's own serialization of a record that
     seals its own fields; the pack must have the size and digest its row
@@ -366,9 +370,12 @@ def read_partial(directory, *, boundary: int) -> dict:
             or Path(rows[0]["path"]) != directory / "entries" / SHARED_STATE_PACK_FILENAME):
         raise ChainSplitRefused(f"{path} names no shared-state pack of its own")
     pack = Path(rows[0]["path"])
-    if pack.stat().st_size != rows[0]["file_bytes"] or _file_sha256(pack) != rows[0][
-            "sha256"]:
+    with pack.open("rb") as handle:  # one byte more than named, and never a whole larger file
+        payload = handle.read(rows[0]["file_bytes"] + 1)
+    if len(payload) != rows[0]["file_bytes"] or bytes_sha256hex(payload) != rows[0]["sha256"]:
         raise ChainSplitRefused(f"{pack} is not the pack its manifest names")
+    if packs is not None:
+        packs.append(payload)
     for row in record["activation_entries"]:
         if Path(row["path"]).stat().st_size != row["file_bytes"]:
             raise ChainSplitRefused(f"{row['path']} is not the size its partial names")
@@ -395,15 +402,25 @@ def _partial_plane(record, *, space) -> dict:
 # -- the join ------------------------------------------------------------------
 
 def map_in_order(function, items) -> list:
-    """``[function(item), ...]``, the items together on the I/O module's threads.
+    """``[function(item), ...]``, the items together on the process's one I/O pool.
 
     The results and the first refusal are the serial loop's: they are read in
-    item order, and a refusal cancels and joins the items behind it.
+    item order, and a refusal cancels and joins the items behind it. A call
+    from one of the pool's own threads is the serial loop: that pool cannot
+    wait for itself.
     """
-    from .io_engine import ENGINE, ordered_io_windows
+    from concurrent.futures import wait
+    from .io_engine import ENGINE
 
-    return [value for _item, value in ordered_io_windows(
-        items, lambda pool, item: pool.submit(function, item).result, ENGINE.width)]
+    if threading.current_thread().name.startswith("pq-io"):
+        return [function(item) for item in items]
+    futures = [ENGINE.submit(function, item) for item in items]
+    try:
+        return [future.result() for future in futures]
+    finally:
+        for future in futures:
+            future.cancel()
+        wait(futures)
 
 
 def join_split_checkpoint(space, boundary: int, *, n_probes: int, n_batches: int) -> dict:
@@ -442,10 +459,10 @@ def join_split_checkpoint(space, boundary: int, *, n_probes: int, n_batches: int
 
     def verified(directory):
         """One partial's record and ``(name, member, sha256)`` rows."""
-        record = read_partial(directory, boundary=boundary)
-        payload = Path(record["shared_state_entries"][0]["path"]).read_bytes()
+        packs = []
+        record = read_partial(directory, boundary=boundary, packs=packs)
         return record, [(name, member, bytes_sha256hex(member))
-                        for name, member in unpack_shared_states(payload)]
+                        for name, member in unpack_shared_states(packs[0])]
 
     parts = map_in_order(verified, [directory for _, _, directory in partials])
     records = [record for record, _ in parts]
