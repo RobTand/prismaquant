@@ -16998,7 +16998,17 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/pact_activation_modes",
+        "//:prismaquant/pqx_checkpoint",
+        "//:prismaquant/pqx_compile",
+        "//:prismaquant/pqx_qad",
+        "//:prismaquant/pqx_spec",
+        "//:prismaquant/pqx_svhqad_v2",
+        "//:prismaquant/urtq_spec",
+        ":pqx_release_fixtures",
+        ":test_pqx_svhqad_v2_lib",
         "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
     ],
 )
 
@@ -25113,7 +25123,7 @@ pq_py_test(
         "//:prismaquant/pqx_a8_fake_quant.py",
         "//:prismaquant/pqx_b2_pool.py",
         "//:prismaquant/pqx_cache.py",
-        "//:prismaquant/pqx_checkpoint_headers.py",
+        "//:prismaquant/pqx_checkpoint.py",
         "//:prismaquant/pqx_compile.py",
         "//:prismaquant/pqx_crossterm_damping.py",
         "//:prismaquant/pqx_export.py",
