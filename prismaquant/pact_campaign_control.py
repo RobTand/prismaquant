@@ -15,6 +15,7 @@ def served_weight_digest(checkpoint):
 
 def fill_control(spec, base, output, selected, arms):
     require_spark_host()
+    from .pact_stage2_affine import read_ahead
     from tessera.uniform_control import main as verify_bytes
 
     from .shipcard_cli import main as shipcard
@@ -28,22 +29,23 @@ def fill_control(spec, base, output, selected, arms):
     rule = planned["control"]
     # The verify CLI compares actual exported roles. Its report has no search bracket.
     # Retain the producer plan's rung, dominance and slack contract for the shipcard.
-    for arm, path in zip((candidate, control), paths, strict=True):
-        require(arm["artifact"]["weight_content_sha256"] == served_weight_digest(path),
-                "shipcard checkpoint differs from the served weight content")
-        ref = arm["artifact"]["manifest"]
-        manifest = read_pin(path, dict(ref, path="tessera_serving_manifest.json"))
-        if arm is control:
-            from tessera.serving_plan import family_for
-            from tessera.alphabet import grid_for_name
+    with read_ahead(served_weight_digest, [[path] for path in paths]) as digests:
+        for arm, path, digest in zip((candidate, control), paths, digests):
+            require(arm["artifact"]["weight_content_sha256"] == digest(0),
+                    "shipcard checkpoint differs from the served weight content")
+            ref = arm["artifact"]["manifest"]
+            manifest = read_pin(path, dict(ref, path="tessera_serving_manifest.json"))
+            if arm is control:
+                from tessera.serving_plan import family_for
+                from tessera.alphabet import grid_for_name
 
-            expected = family_for(grid_for_name(rule["grid"])), rule["q256"]
-            lut = rule["grid"] == "E2M1x2"
-            require(all((m["family"], r["q256"]) == expected
-                        and ((lut and "scale_group_k" not in rule) or
-                             r.get("scale_group_k", m.get("scale_group_k", 16 if lut else None)) == rule.get("scale_group_k"))
-                        for m in manifest["modules"].values()
-                        for r in m["roles"]), "served control differs from the producer's uniform rung")
+                expected = family_for(grid_for_name(rule["grid"])), rule["q256"]
+                lut = rule["grid"] == "E2M1x2"
+                require(all((m["family"], r["q256"]) == expected
+                            and ((lut and "scale_group_k" not in rule) or
+                                 r.get("scale_group_k", m.get("scale_group_k", 16 if lut else None)) == rule.get("scale_group_k"))
+                            for m in manifest["modules"].values()
+                            for r in m["roles"]), "served control differs from the producer's uniform rung")
     count = candidate["artifact"]["quantizable_params"]
     require(count > 0 and count == control["artifact"]["quantizable_params"], "different quantizable populations")
     measured_path = output / "control-measured.json"

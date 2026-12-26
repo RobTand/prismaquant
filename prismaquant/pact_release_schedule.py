@@ -44,7 +44,7 @@ def _fixed_payload(plan, frames, schedule):
                 plan_digest=codec.sha256(plan))
 
 
-def _release_problem(policy, schedule, catalog, plan, *, members, frames):
+def _release_problem(policy, schedule, catalog, plan, *, members, frames, **maps):
     fixed = _fixed_payload(plan, frames, schedule)
     basis = policy.get("payload", "frame")
     if basis not in ("frame", "role_payload", "packaged_layout"):
@@ -106,7 +106,7 @@ def _release_problem(policy, schedule, catalog, plan, *, members, frames):
     if any(set(b.get("formats", {})) - blocks.keys() for b in budgets) or set(rank_order) - blocks.keys():
         raise ValueError("unknown block in release policy")
     return ReleaseMaster(blocks, payload, caps, [schedule["fixed_resident"]]*len(caps),
-                         fixed_payload=fixed["bytes"], encoded=payload), inventory, fixed
+                         fixed_payload=fixed["bytes"], encoded=payload, **maps), inventory, fixed
 
 
 def _payload_replay(releases, inventory, fixed):
@@ -137,9 +137,9 @@ def _payload_replay(releases, inventory, fixed):
                 adjacent_new_frame_bytes=new_frames, unique_role_wire_bytes=wire_bytes, adjacent_new_wire_bytes=new_wires)
 
 
-def share_releases(policy, schedule, catalog, plan, *, members, frames):
-    """Pin the last release to its independent winner unless the policy explicitly opts out."""
-    master, inventory, fixed = _release_problem(policy, schedule, catalog, plan, members=members, frames=frames)
+def share_releases(policy, schedule, catalog, plan, *, members, frames, **maps):
+    """Pin the last release to its independent winner unless the policy explicitly opts out. ``maps`` go to ReleaseMaster."""
+    master, inventory, fixed = _release_problem(policy, schedule, catalog, plan, members=members, frames=frames, **maps)
     report = master.solve(pin_flagship=policy.get("pin_flagship", True),
                           **{k: policy[k] for k in ("gamma", "alpha", "incumbent", "indifference", "setup_tolerance") if k in policy})
     for result in (report, report["independent"]):
@@ -148,12 +148,12 @@ def share_releases(policy, schedule, catalog, plan, *, members, frames):
                          policy=policy, fixed_payload=fixed, payload_basis=policy.get("payload", "frame"))
 
 
-def verified_release_rows(policy, report, schedule, catalog, plan, *, members, frames):
+def verified_release_rows(policy, report, schedule, catalog, plan, *, members, frames, **maps):
     """Reprice selected rows against the pinned schedule. Refuse stale or edited quality references."""
     if (report["scope_digest"] != schedule["scope_digest"] or report["schedule_sha256"] != codec.sha256(schedule)
             or report["policy"] != policy or report["currency"] != "pact_v2_b2"):
         raise ValueError("release receipt differs from the priced schedule or policy")
-    master, inventory, fixed = _release_problem(policy, schedule, catalog, plan, members=members, frames=frames)
+    master, inventory, fixed = _release_problem(policy, schedule, catalog, plan, members=members, frames=frames, **maps)
     if report["fixed_payload"] != fixed:
         raise ValueError("release fixed payload differs from the priced plan or sidecar frames")
     refs, _ = master.independent()

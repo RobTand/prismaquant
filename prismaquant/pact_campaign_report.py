@@ -138,15 +138,20 @@ def _verify_ep_receipt(plan, receipt, root):
     """Replay the sealed worker evidence before using its resident or timing prices."""
     from statistics import mean
 
+    from .pact_stage2_affine import read_ahead
+
     scope, evidence = receipt["scope"], receipt["evidence"]
     degree = campaign_rank_count(plan)
     require(scope["tensor_parallel"] == degree and scope["rank_ownership"] == [f"rank{r}" for r in range(degree)]
             and evidence.get("protocol", {}).get("sha256") == scope["protocol_sha256"], "different EP scope")
 
-    def read(key, ref=None):
+    def load(key):
+        return read_pin(root, evidence[key])
+
+    def read(key, ref=None, load=load):
         pin = evidence.get(key)
         require(pin and (ref is None or ref["sha256"] == pin["sha256"]), f"missing or different EP evidence for {key}")
-        return read_pin(root, pin)
+        return load(key)
 
     protocol = read("protocol")
     arms = protocol["arms"]
@@ -154,36 +159,40 @@ def _verify_ep_receipt(plan, receipt, root):
             "different EP arm roster")
     compiled = compiled_decode_phase_names(scope.get("graph_mode", "none"), scope["phases"])
     censuses, summaries, isolated = defaultdict(list), {}, {}
-    for arm, refs in arms.items():
-        manifest = read("manifest/" + arm, refs["manifest"])
-        producer = read("export/" + arm, refs["export_binding"])
-        require(producer["manifest_sha256"] == refs["manifest"]["sha256"]
-                and producer["plan_inputs_sha256"] == scope["profile_sha256"]
-                and len(refs["census"]) == len(refs["trials"]) == degree, "different EP producer or rank roster")
-        trials, rows = [], []
-        for r in range(degree):
-            suffix = f"{arm}/rank-{r}"
-            census = read("census/" + suffix, refs["census"][r])
-            trial = read("trials/" + suffix, refs["trials"][r])
-            require(census["arm"] == arm and census["checkpoint_manifest_sha256"] == refs["manifest"]["sha256"]
-                    and census["export_binding_sha256"] == refs["export_binding"]["sha256"]
-                    and census["measurement"]["plan_inputs_sha256"] == scope["profile_sha256"]
-                    and census["measurement"]["source_files_sha256"] == producer["source_files_sha256"]
-                    and census["graph_mode"] == scope.get("graph_mode", "none")
-                    and _matches_prime(census["isolated_stream_prime_cycles"], trial)
-                    and trial["census_sha256"] == refs["census"][r]["sha256"]
-                    and codec.encoded(trial["measurement"]) == codec.encoded(census["measurement"]),
-                    "different EP census or trial")
-            rows.append(census)
-            censuses[r].append(census)
-            trials.append(trial["rows"])
-        draws = slowest_rank_trials(trials, compiled_decode_phases=compiled)
-        summaries[arm] = ep_arm_evidence(plan, rows, producer, manifest, draws)
-        isolated[arm] = {}
-        for phase in scope["phases"]:
-            samples = _phase_trials(draws, phase, rows[0]["measurement"]["reps"])
-            isolated[arm][phase] = {m: mean(d[side]["isolated"][m] for d in samples for side in ("A", "B"))
-                                    for m in samples[0]["order"]}
+    pin_keys = [[f"{kind}/{arm}" for kind in ("manifest", "export")]
+                + [f"{kind}/{arm}/rank-{r}" for r in range(degree) for kind in ("census", "trials")] for arm in arms]
+    with read_ahead(load, pin_keys) as takes:
+        for (arm, refs), keys, take in zip(arms.items(), pin_keys, takes):
+            ahead = lambda key: take(keys.index(key))
+            manifest = read("manifest/" + arm, refs["manifest"], ahead)
+            producer = read("export/" + arm, refs["export_binding"], ahead)
+            require(producer["manifest_sha256"] == refs["manifest"]["sha256"]
+                    and producer["plan_inputs_sha256"] == scope["profile_sha256"]
+                    and len(refs["census"]) == len(refs["trials"]) == degree, "different EP producer or rank roster")
+            trials, rows = [], []
+            for r in range(degree):
+                suffix = f"{arm}/rank-{r}"
+                census = read("census/" + suffix, refs["census"][r], ahead)
+                trial = read("trials/" + suffix, refs["trials"][r], ahead)
+                require(census["arm"] == arm and census["checkpoint_manifest_sha256"] == refs["manifest"]["sha256"]
+                        and census["export_binding_sha256"] == refs["export_binding"]["sha256"]
+                        and census["measurement"]["plan_inputs_sha256"] == scope["profile_sha256"]
+                        and census["measurement"]["source_files_sha256"] == producer["source_files_sha256"]
+                        and census["graph_mode"] == scope.get("graph_mode", "none")
+                        and _matches_prime(census["isolated_stream_prime_cycles"], trial)
+                        and trial["census_sha256"] == refs["census"][r]["sha256"]
+                        and codec.encoded(trial["measurement"]) == codec.encoded(census["measurement"]),
+                        "different EP census or trial")
+                rows.append(census)
+                censuses[r].append(census)
+                trials.append(trial["rows"])
+            draws = slowest_rank_trials(trials, compiled_decode_phases=compiled)
+            summaries[arm] = ep_arm_evidence(plan, rows, producer, manifest, draws)
+            isolated[arm] = {}
+            for phase in scope["phases"]:
+                samples = _phase_trials(draws, phase, rows[0]["measurement"]["reps"])
+                isolated[arm][phase] = {m: mean(d[side]["isolated"][m] for d in samples for side in ("A", "B"))
+                                        for m in samples[0]["order"]}
     parallel = dict(tp_size=plan["tensor_parallel"], ep_size=plan["expert_parallel"], world_size=degree, arms=summaries)
     require(codec.encoded(parallel) == codec.encoded(protocol.get("parallelism"))
             and codec.encoded(isolated) == codec.encoded(read("synchronous_isolated")), "different EP admission evidence")

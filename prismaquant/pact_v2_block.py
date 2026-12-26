@@ -1,10 +1,12 @@
 """Physical operator bindings and whole-block prices in the schedule wire format."""
 from __future__ import annotations
 
+import copyreg
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
 from fractions import Fraction
+from types import MappingProxyType
 
 from .commingling_receipt import SiteKey
 from .contract_checks import Contract
@@ -13,6 +15,14 @@ from .pact_exact_v2 import CoverageError, Number, RankBytes, exact_column
 from .pact_quality_resolver import QualityGap, QualityResolver, QualityScopeKey
 
 coverage = Contract(CoverageError, "coverage_error: ")
+
+
+def _read_only(table):
+    return MappingProxyType(table)
+
+
+# Receipts and priced plans hold read-only maps. This rule lets a worker process receive and return them.
+copyreg.pickle(MappingProxyType, lambda table: (_read_only, (dict(table),)))
 
 
 @dataclass(frozen=True)
@@ -83,6 +93,11 @@ class BlockOption:
             "sites": {p: tuple((site, tuple(readers), tuple(aliases)) for site, readers, aliases in keys)
                       for p, keys in row.get("sites", {}).items()},
         }))
+
+    @classmethod
+    def menu_from_json(cls, rows):
+        """One immutable block menu. Pure: a worker can build it."""
+        return tuple(map(cls.from_json, rows))
 
     @classmethod
     def from_quality(cls, resolver: QualityResolver, scope: QualityScopeKey, fmt: str, **physical):

@@ -387,17 +387,29 @@ def _fit_features(features, blocks, plan, inputs, base):
     return bound
 
 
+def _incumbent(task):
+    """The measured incumbent of one budget, ``None``, or the exception that the budget must raise at its turn."""
+    known, cap, latency = task
+    try:
+        if (all(known.values()) and sum(min(c.resident_bytes for c in row) for row in known.values()) <= cap
+                and (latency is None or sum(min(c.latency_ms for c in row) for row in known.values()) <= latency)):
+            return water_fill(known, cap, latency_budget_ms=latency)
+    except Exception as error:
+        return None if isinstance(error, ValueError) and "infeasible" in str(error).lower() else error
+
+
 def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, tol=.005, abs_tol=0.,
             scope=None, pilot=None, features=None, fit_capture=None, exclusions=(), layers_per_shard=1,
             load_seconds=None, encode_seconds=None, score_seconds=None, timings=None, release_sharing=None,
-            max_dp_work=250000, resident_replay=None):
+            max_dp_work=250000, resident_replay=None, ordered_map=map):
     """Price a complete legal block menu using verified, same-draw Stage 1 rows.
 
     Each choice binds its assignment to an optimistic byte charge and an optional
     verified resident census. A relaxation can challenge an incumbent but cannot win it.
     Timings use the masked replay's structure and format keys. Charge each layer load once
     and one teacher sweep per scoring shard. Explicit unit costs override the timing table.
-    A missing encode, score or load time retains the unit cost.
+    A missing encode, score or load time retains the unit cost. ``ordered_map`` runs the incumbent
+    solve of each budget and returns them in budget order. One serial pass then prunes and selects.
     """
     if (not legal_blocks or not budgets or type(fixed_bytes) is not int or fixed_bytes < 0 or
             not all(isfinite(v) and v >= 0 for v in (tol, abs_tol))
@@ -528,7 +540,11 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
     weights = [b.get("weight", 1.) for b in budgets]
     if not all(isfinite(w) and w > 0 for w in weights):
         raise ValueError("invalid release weights")
-    for m, budget in enumerate(budgets):
+    known_menus = [{n: [c for c in row if b.get("isolated_latency_ms") is None or c.latency_ms is not None]
+                    for n, row in measured.items()} for b in budgets]
+    incumbents = ordered_map(_incumbent, [(known, b["resident_bytes"] - fixed_bytes, b.get("isolated_latency_ms"))
+                                          for known, b in zip(known_menus, budgets)])
+    for m, (budget, known, incumbent) in enumerate(zip(budgets, known_menus, incumbents, strict=True)):
         fixed = budget.get("fixed_bytes", fixed_bytes)
         if type(fixed) is not int or fixed != fixed_bytes:
             raise ValueError("budget differs from captured fixed resident charge")
@@ -536,15 +552,8 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
         if type(cap) is not int or cap < 0:
             raise ValueError("invalid release cap")
         latency = budget.get("isolated_latency_ms")
-        known = {n: [c for c in row if latency is None or c.latency_ms is not None] for n, row in measured.items()}
-        incumbent = None
-        if all(known.values()) and sum(min(c.resident_bytes for c in row) for row in known.values()) <= cap:
-            if latency is None or sum(min(c.latency_ms for c in row) for row in known.values()) <= latency:
-                try:
-                    incumbent = water_fill(known, cap, latency_budget_ms=latency)
-                except ValueError as error:
-                    if "infeasible" not in str(error).lower():
-                        raise
+        if isinstance(incumbent, Exception):
+            raise incumbent
         resident = None
         if incumbent is not None:
             selected = {n: f for c in incumbent.values() for n, f in c.assignments.items()}
