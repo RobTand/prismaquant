@@ -21,13 +21,9 @@ this module clamps a domain to reach a number.
 ``reader_supported``, ``implemented_route``, ``native_qualification`` and
 ``export_and_served_validation`` are five separate fields on
 :class:`SupportFacts`, each with its own ``source`` string naming the table
-that answered.  Membership in one implies nothing about the next.  At the
-current pin that asymmetry is extreme and it is the ledger's main content:
-5,634 producer-legal candidates, and exactly three ``(family, rate,
-structure)`` cells with native qualification.  A ledger that let singleton
-attestation shrink the research domain would be wrong, so
-:func:`build_inventory` computes the domain without consulting the attestation
-at all and attaches it afterwards.
+that answered. Membership in one implies nothing about the next.
+:func:`build_inventory` derives the domain independently of the native cells
+and then attaches their qualifications.
 
 **A pin the code reads is not a pin the inventory was frozen under.**
 :func:`live_pins` re-reads every pin at call time; :data:`FROZEN_PINS` records
