@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from functools import cached_property
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -29,6 +30,7 @@ _PLATFORM = {h: c.platform for h, c in _CAPACITY.items()}
 _SPARKS = tuple(h for h, c in _CAPACITY.items() if "gb10" in c.exclusive_pools)
 WORKER_ARCH = {h: c.arch for h, c in _CAPACITY.items()}
 _RUNTIME = {"XDG_RUNTIME_DIR": "/run/user/1000"}
+_HOST_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
 
 
 def _placement(req, capacities):
@@ -119,6 +121,7 @@ class FluxBackend:
         self.leases = self.records / "leases"
         self._capacities = dict(fleet_capacity(fleet) if host_capacities is None else host_capacities)
         self._scratch = {h.host: h.scratch for h in fleet.hosts}
+        self._added = {h.host: h for h in fleet.hosts if h.host not in BUILTIN_FLEET}
         self._quiet = False  # True after a wait without an event. Only then can one bulk read stand for running jobs.
         check.require(all(isinstance(c, HostCapacity) and c.host == h for h, c in self._capacities.items()),
                       "invalid host capacity inventory")
@@ -137,6 +140,11 @@ class FluxBackend:
         return flux._source_identity(self.checkout)
 
     def check_worker(self, host, argv):
+        if added := self._added.get(host):
+            # An exclusive lease reserves every declared share. The scheduler must hold exactly these.
+            held = flux.scheduled_gpu_shares(host)
+            check.require(held == added.gpus * added.shares_per_gpu, f"{host} has {held} GPU shares in the scheduler, and its "
+                          f"eligibility document states {added.gpus} x {added.shares_per_gpu}")
         self.records.mkdir(parents=True, exist_ok=True)
         directory = Path(tempfile.mkdtemp(prefix="preflight-", dir=self.records)) / host
         saved = flux.submit_job(argv, checkout=self.checkout, record_dir=directory, environment=_RUNTIME,
@@ -147,7 +155,7 @@ class FluxBackend:
                       f"exit {result.payload_exit}, see {directory}/stderr")
         return read_document(directory / "stdout", 4096)[0].decode().strip()
 
-    #: Independent read-only work, such as one preflight job per host, can overlap on this backend.
+    #: Independent work with a private record directory, such as one preflight job per host, can overlap on this backend.
     map_checks = staticmethod(flux.ordered_map)
 
     def _saved(self, sid):
@@ -220,10 +228,13 @@ class FluxBackend:
                               for c in (self._capacities[h] for h in hosts)),
                           "large Spark jobs need an exclusive host or gb10 lease")
         shares, = {self._capacities[h].shares_per_gpu * req.gpus for h in hosts}
+        host = placement.removeprefix("host:")
+        # One schedulable share means one GPU owner, so the host lock also excludes work outside Flux. Concurrent shares
+        # or GPUs of an added host must not wait for each other.
+        lock = host in self._added and self._added[host].gpus * self._added[host].shares_per_gpu == 1
         resources = flux.FluxResources(req.cores, req.memory_gib, shares, req.walltime_s, placement, req.nodes,
-                                       self._scratch.get(placement.removeprefix("host:")))
-        return dict(argv=argv, resources=resources, afterok=tuple(dep.job_id for dep in dependencies),
-                    environment=_RUNTIME)
+                                       self._scratch.get(host), lock and req.gpus > 0)
+        return dict(argv=argv, resources=resources, afterok=tuple(dependencies), environment=_RUNTIME)
 
     def validate_record(self, spec, record, after):
         saved = self._saved(record.submission_id)
@@ -293,7 +304,7 @@ class FluxBackend:
         """Return early when a job ends. The answer is a hint: the controller reconciles after every wait."""
         try:
             woken = flux.wait_any([self._saved(sid) for sid in ids], timeout)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             return False  # The next reconciliation reads the same records and reports a lasting fault.
         self._quiet = not woken
         return woken
@@ -310,8 +321,11 @@ class FluxBackend:
             lease = _DrainLease(**decode_document(raw))
             check.integer(lease.prior_attempts, where="prior attempts", minimum=0)
             check.integer(lease.count, where="lease count", minimum=1)
-            check.require(lease.resource_id == path.stem and path.stem in _pool_hosts(self._capacities, path.stem),
-                          "invalid lease host")
+            # The lease directory serves every recipe. A host outside this inventory is another recipe's added host: keep
+            # its lease in the accounts. A host of this inventory must have an exclusive pool.
+            check.sha256(lease.owner, where="lease owner")
+            check.require(lease.resource_id == path.stem and _HOST_NAME.fullmatch(path.stem) and (
+                path.stem not in self._capacities or path.stem in _pool_hosts(self._capacities, path.stem)), "invalid lease host")
             yield path, lease, identity
 
     def _owned_entries(self, owner):

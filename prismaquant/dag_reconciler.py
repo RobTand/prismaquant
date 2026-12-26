@@ -202,6 +202,12 @@ class _Fleet:
         self.owners = dict(owners)
         self.reserved = set()
         self.free = {h: (c.gpus, c.cores, c.memory_gib) for h, c in capacities.items()}
+        # Another recipe on this ledger can hold a host that this inventory lacks. Its durable intent names the host, so
+        # account for the attempt. ``capacities`` does not change, so this recipe still cannot schedule work there.
+        for spec, record, job, intent in saved.values():
+            if capacities and job.active:
+                for h in _chosen_hosts(spec, record.lease, intent):
+                    self.free.setdefault(h, (0, 0, 0))
         self.count = Counter()
         self.active = Counter()
         unpinned = []
