@@ -122,11 +122,14 @@ pub fn check(
     if length == 0 || length > max_bytes.min(size.saturating_sub(8)) {
         return Ok(Err(HeaderFault::Length));
     }
-    let mut raw = vec![0u8; usize::try_from(length).map_err(|_| Fault::Args)?];
+    let len = usize::try_from(length).map_err(|_| Fault::Args)?;
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(len).map_err(|_| Fault::Args)?;
+    raw.resize(len, 0);
     if pread_full(fd, &mut raw, 8)? != raw.len() {
         return Ok(Err(HeaderFault::Short));
     }
-    let base = 8 + length;
+    let base = length.checked_add(8).ok_or(Fault::Args)?;
     Ok(match serde_json::from_slice::<Value>(&raw) {
         Err(_) => Err(HeaderFault::Json),
         Ok(Value::Object(body)) => {
@@ -159,8 +162,8 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         file.write_all(&(body.len() as u64).to_le_bytes()).unwrap();
         file.write_all(body.as_bytes()).unwrap();
-        file.write_all(&vec![0u8; payload]).unwrap();
         let size = (8 + body.len() + payload) as u64;
+        file.set_len(size).unwrap();
         check(file.as_fd(), size, 100_000_000).unwrap()
     }
 
@@ -222,6 +225,34 @@ mod tests {
         ];
         for (body, payload, fault) in cases {
             assert_eq!(run(body, payload), Err(fault), "{body}");
+        }
+    }
+
+    #[test]
+    fn sparse_shard_and_overflowing_shapes() {
+        let n = 46_681;
+        let unit = 5_000_000usize;
+        let entries: Vec<_> = (0..n)
+            .map(|i| {
+                format!(
+                    r#""m{i}":{{"dtype":"BF16","shape":[2500000],"data_offsets":[{},{}]}}"#,
+                    i * unit,
+                    (i + 1) * unit
+                )
+            })
+            .collect();
+        let body = format!("{{{}}}", entries.join(","));
+        assert_eq!(
+            run(&body, n * unit),
+            Ok(Checked {
+                base: 8 + body.len() as u64,
+                tensors: n
+            })
+        );
+        for shape in ["18446744073709551615,2", "9223372036854775808"] {
+            let body =
+                format!(r#"{{"m":{{"dtype":"F64","shape":[{shape}],"data_offsets":[0,0]}}}}"#);
+            assert_eq!(run(&body, 0), Err(HeaderFault::Shape));
         }
     }
 }
