@@ -410,7 +410,7 @@ class _Bundles:
                 leaves[key] = primary.new_empty((len(primary), *shape[1:]), dtype=dtype)
                 continue
             rows = [self.io.get(plane, (producer, s)) for s in group]
-            leaves[key] = rows[0] if len(rows) == 1 else torch.cat(rows)
+            leaves[key] = torch.cat(rows)  # Always a copy: slots of one plane share a version counter.
         return _restore(recipe, leaves)
 
     def put_grads(self, index, group, diff, below):

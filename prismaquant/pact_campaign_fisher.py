@@ -252,7 +252,7 @@ class FisherFold:
             self.done[owner] = done
             self.lock.notify_all()
 
-    def close(self, shards, device):
+    def close(self, shards, device, guard=None):
         """Refuse a missing batch, then give the total its integer counts and its sums on the device that divides."""
         short = [owner for owner, done in self.done.items() if done != self.batches]
         if short or not self.done or any(shard.pulled != len(shard.rows) for shard in shards):
@@ -261,6 +261,9 @@ class FisherFold:
             self.total.tokens += shard.tokens
             for name, count in shard.routed_counts.items():
                 self.total.routed_counts[name] = self.total.routed_counts.get(name, 0) + count
+        if guard is not None and torch.device(device).type != "cpu":
+            from .memory_management import reserve_allocation
+            reserve_allocation(guard.check, "Fisher final transfer", device_bytes=sum(t.nbytes for t in self.total.sums.values()))
         self.total.sums = {name: part.to(device) for name, part in self.total.sums.items()}
 
 

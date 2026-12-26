@@ -121,7 +121,7 @@ def replica_windows(run, items, replicas, devices, *, stop=None):
     reads ``stop`` ends at its next batch. Enter it through ``closing``: an error in the consumer must also end it."""
     from contextlib import closing
     import torch
-    from .io_engine import ordered_io_windows
+    from .io_engine import ordered_io_windows, submit_tracked
 
     count = len(replicas)
     if count == 1:
@@ -143,7 +143,11 @@ def replica_windows(run, items, replicas, devices, *, stop=None):
 
     def submit(pool, pair):
         j, item = pair
-        future = pool.submit(on_device, j % count, item)
+        try:
+            future = submit_tracked(pool, on_device, j % count, item)
+        except BaseException as error:  # A started peer may wait for this one.
+            stop.fail(error)
+            raise
         return future.result, future.cancel
 
     with closing(ordered_io_windows(enumerate(items), submit, workers=count)) as results:

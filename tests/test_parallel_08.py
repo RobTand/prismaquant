@@ -504,11 +504,18 @@ def test_each_real_command_of_a_gpu_stage_names_its_operation(tmp_path, containe
         assert pio.container_operation() is None
 
 
-def test_an_x86_encoder_passes_the_wire_check_of_its_own_platform(tmp_path, container):
+def test_an_x86_encoder_passes_the_wire_check_of_its_own_platform(tmp_path, container, monkeypatch):
     """Neon P1-1: no AArch64 rule and no object identity decides for an added x86_64-cuda encoder."""
     ref = eligibility(tmp_path, trixie(tmp_path))
     container.start("trixie", "wire-shard", "encode", ref)
     pio.require_wire_host("x86_64-cuda")
+    from prismaquant import pact_campaign_wire as wire
+    env = dict(producers={"x86_64-cuda": IMAGE}, serving=dict(image=IMAGE))
+    def reached_environment(*args):
+        raise RuntimeError("checking producer image")
+    monkeypatch.setattr(wire, "measured_environment", reached_environment)
+    with pytest.raises(RuntimeError, match="checking producer image"):
+        wire._wire_provenance(dict(environment=env), dict(environment=env, producer_platform="x86_64-cuda"))
     for platform, reason in (("aarch64-cuda", "require a Spark"), ("x86_64-rocm", "gfx1201")):
         with pytest.raises(ValueError, match=reason):
             pio.require_wire_host(platform)
@@ -516,6 +523,8 @@ def test_an_x86_encoder_passes_the_wire_check_of_its_own_platform(tmp_path, cont
             pio.require_worker_host(pio.WIRE_PLACEMENT[platform])
     container.start("celestia")
     pio.require_wire_host("x86_64-rocm")
+    with pytest.raises(ValueError, match="x86_64-cuda producer"):
+        wire._wire_provenance(dict(environment=env), dict(environment=env, producer_platform="x86_64-cuda"))
     with pytest.raises(ValueError, match="x86_64-cuda producer"):
         pio.require_wire_host("x86_64-cuda")
     capture = eligibility(tmp_path, trixie(tmp_path, qualifications=dict(capture=held(tmp_path, numeric_class="sm_121"))), name="c.json")

@@ -1131,6 +1131,23 @@ def _digest_verify_workers() -> int:
         return max(1, os.cpu_count() or 1)
 
 
+def submit_tracked(pool, fn, *args):
+    """Run only if submit returned a future. A thread start can fail after the pool queues the call."""
+    accepted = Future()
+
+    def run(*args):
+        if accepted.result():
+            return fn(*args)
+
+    try:
+        future = pool.submit(run, *args)
+    except BaseException:
+        accepted.set_result(False)
+        raise
+    accepted.set_result(True)
+    return future
+
+
 class IOEngine:
     """The process's one IO thread pool and its read streams."""
 

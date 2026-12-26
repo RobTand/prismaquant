@@ -426,9 +426,12 @@ def _check_b2_part(part, roster, units, act_bits, visits, raw, keep_rows):
     for table, cells in part.terms.items():
         for key, terms in cells.items():
             rows = rows_of[table, key] = [n for n, _ in terms]
-            require(key in roster and (table == "total" or key in act_bits) and all(a < b for a, b in zip(rows, rows[1:]))
+            require(key in roster and (key not in raw or not terms) and (table == "total" or key in act_bits)
+                    and all(a < b for a, b in zip(rows, rows[1:]))
                     and all(n in part.rows for n in rows)
                     and all(type(v) is float and isfinite(v) and v >= 0 for _, v in terms), f"{key}: invalid B2 shard terms")
+    if keep_rows:
+        require(part.sequence_rows._z.keys() <= roster - raw - act_bits.keys(), "foreign signed B2 rows")
     expected = {name: [n for n in rows if n in part.rows] for name, rows in visits.items()}
     nonzero = defaultdict(int)
     for key in sorted(roster - raw):
@@ -443,15 +446,14 @@ def _check_b2_part(part, roster, units, act_bits, visits, raw, keep_rows):
             continue
         signed = part.by_bits.get(key, {})
         if key not in act_bits:
-            signed = {None: part.sequence_rows._z.get(key, {})} if rows else {}
+            signed = {None: part.sequence_rows._z[key]} if key in part.sequence_rows._z else {}
         tables = {None: "total"} if key not in act_bits else {act_bits[key]: "total"} | {b: t for t, b in upgrades.items()}
         require(signed.keys() == (tables.keys() if rows else set()) and all(sorted(held) == rows for held in signed.values())
                 and all(z.shape == (part.probes,) for held in signed.values() for z in held.values()),
                 f"{key}: signed B2 rows differ from their terms")
-        if key in act_bits:
-            replay = _host_scalars({(b, n): z.square().sum() / (2 * part.probes) for b, held in signed.items() for n, z in held.items()})
-            require(all(replay[b, n] == v for b, t in tables.items() for n, v in part.terms[t].get(key, ())),
-                    f"{key}: signed B2 rows differ from their terms")
+        replay = _host_scalars({(b, n): z.square().sum() / (2 * part.probes) for b, held in signed.items() for n, z in held.items()})
+        require(all(replay[b, n] == v for b, t in tables.items() for n, v in part.terms[t].get(key, ())),
+                f"{key}: signed B2 rows differ from their terms")
     require(part.by_bits.keys() <= act_bits.keys(), "foreign signed B2 rows")
     for name in units | part.seen.keys():
         rows, count = expected.get(name, part.rows), part.seen.get(name)
@@ -463,7 +465,7 @@ def _join_b2(parts, sequences, probes, roster, *, units=None, act_bits=None, vis
              identity="", masks=()):
     """Check that the shards tile the draw once. Then left-fold each cell in global row order: no shard gives a sum."""
     parts = sorted(parts, key=lambda part: part.rows.start)
-    require(all(part.rows for part in parts) and [n for part in parts for n in part.rows] == list(range(sequences)),
+    require(all(part.rows and part.rows.step == 1 for part in parts) and [n for part in parts for n in part.rows] == list(range(sequences)),
             "missing, repeated or foreign B2 sequence shard")
     require(all(part.probes == probes and part.roster == roster for part in parts), "B2 shards differ in probes or priced cells")
     require(all(part.identity == identity and part.masks == masks[part.rows.start:part.rows.stop] for part in parts),

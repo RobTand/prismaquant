@@ -821,6 +821,34 @@ def test_a_failed_replica_stops_a_peer_at_its_next_batch():
         fold.put("layer", 0, [])
 
 
+@pytest.mark.timeout(120)
+def test_thread_start_failure_releases_fisher_agreement(monkeypatch):
+    import threading
+
+    stop, waiting, ended = ReplicaStop(), Event(), Event()
+    fold = FisherFold(OutputFisher(), 2, stop=stop)
+    start = threading.Thread.start
+
+    def fail_second(thread):
+        if thread.name.endswith("_1"):
+            assert waiting.wait(WAIT)
+            raise RuntimeError("no second thread")
+        return start(thread)
+
+    def run(*_):
+        with fold.lock:
+            waiting.set()
+            try:
+                fold.agree(1, 2)
+            finally:
+                ended.set()
+
+    monkeypatch.setattr(threading.Thread, "start", fail_second)
+    with pytest.raises(RuntimeError, match="no second thread") as error:
+        list(replica_windows(run, range(2), range(2), ["cpu"] * 2, stop=stop))
+    assert stop.error is error.value and ended.is_set() and fold.cuts == [1]
+
+
 def test_a_closed_walk_joins_its_window():
     begun, stop, ended = Event(), ReplicaStop(), []
 
@@ -1021,6 +1049,71 @@ def test_the_fold_charge_covers_every_head_chunk_of_a_waiting_batch():
     assert charge == dict(cpu_bytes=2 * waiting + 4 * 17, device_bytes=2 * device)
     # DeepSeek-V4.1: 129280 tokens, 2048 positions and two sequences give 64 head vectors for each batch.
     assert stage._head_pulls(SimpleNamespace(lm_head=SimpleNamespace(out_features=129280)), 2, 2048) == 64
+
+
+def test_whole_fisher_charges_both_copies_before_a_forward():
+    fit = torch.arange(12).reshape(4, 3)
+
+    def view():
+        layers = {f"p{i}": torch.nn.Linear(16, 16) for i in range(8)}
+        layers["lm_head"] = torch.nn.Linear(16, 16)
+        r = linear_replica(lambda *_: pytest.fail("undersized forward"), fit, limited_guard(2879), **layers)
+        return r._replace(roster={n: [({n: m}, None)] for n, m in layers.items()})
+
+    home, peer = view(), view()
+    # Nine vectors of 64 bytes in each of two commits, two joined copies and one set of sums.
+    with pytest.raises(memory_management.ResourceRefusal, match="contribution fold"):
+        stage._fit_fisher(*home[:4], 1, home.guard, peers=[peer])
+    assert home.guard.asked == [("Fisher contribution fold", 2880, 0)]
+    assert stage._fisher_fold_charge(home.roster, {}, 2, whole=True)["device_bytes"] == 1152
+    assert stage._fisher_fold_charge(home.roster, {}, 2)["device_bytes"] == 576
+
+
+def test_fisher_transfer_checks_the_actual_sums_before_copy():
+    fold = FisherFold(OutputFisher(), 1)
+    fold.put(0, 0, [("a", torch.ones(4)), ("b", torch.ones(7))])
+    with pytest.raises(memory_management.ResourceRefusal, match="final transfer"):
+        fold.close([], "meta", limited_guard(43))
+    assert all(t.device.type == "cpu" for t in fold.total.sums.values())
+    fold.close([], "meta", limited_guard(44))
+    assert all(t.device.type == "meta" for t in fold.total.sums.values())
+
+
+def test_fold_stays_charged_at_source_prefetch_and_both_head_casts(draw, monkeypatch):
+    from contextlib import ExitStack, nullcontext
+    from prismaquant import pact_campaign_probe as probe
+
+    budget, requests = 1 << 36, []
+    monkeypatch.setattr(stage, "_fisher_fold_charge", lambda *a, **k: dict(cpu_bytes=budget, device_bytes=0))
+    model, fit = draw
+    routes = routes_of(model, fit, 1)
+
+    def guarded(r):
+        r.guard.device = torch.device("cpu")
+        def cast(reserve):
+            requests.append(reserve(budget))
+            return nullcontext()
+        r.model.lm_head.fp32_weight_cache = cast
+        return r
+
+    installs = []
+    with ExitStack() as scope:
+        def streamed(r):
+            guarded(r)
+            monkeypatch.setattr(probe, "streamed_teacher", lambda *a, **k: (
+                r.model, None, None, lambda i, ahead: installs.append(ahead), lambda i: None, dict, (budget, 0), None))
+            _, _, stream = scope.enter_context(probe.capture_teacher({}, {}, None, None, r.guard, force_streamed=True))
+            return r._replace(stream=stream)
+        home, peer = map(streamed, fisher_replicas(model, fit, routes, 2, lambda: limited_guard(2 * budget - 1)))
+        stage._fit_fisher(*home[:4], 1, home.guard, home.stream, peers=[peer])
+    assert installs and not any(i is not None for i in installs)
+    assert requests == [False, False]
+    requests.clear()
+    monkeypatch.setattr(stage, "_collect_mtp_body_hidden", lambda model, profile, fit, traces, guard, batches: (
+        model.body, [model.table[(fit[b.start:b.stop] + 1) % 32] for b in batches], None))
+    home, peer = (guarded(mtp_replica()._replace(guard=limited_guard(2 * budget - 1))) for _ in range(2))
+    list(stage._fit_mtp_layer(*home[:-1], 2, home.guard, batch=2, fisher=OutputFisher(), peers=[peer]))
+    assert requests == [False] * 3
 
 
 def fisher_replicas(model, fit, routes, count, guard=open_guard):

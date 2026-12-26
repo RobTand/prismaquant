@@ -836,6 +836,34 @@ def test_b2_shards_bind_one_draw_and_one_wave():
         joined(fit, renders, other, identity="draw-17")
 
 
+def test_weight_only_rows_replay_their_own_scalar_before_merge():
+    parts, fold, _, _ = envelope_case()
+    rows = parts[0].sequence_rows._z["p", W]
+    assert not torch.equal(rows[0].square().sum(), rows[1].square().sum())
+    rows[0], rows[1] = rows[1], rows[0]
+    target = B2Rows(SEQUENCES, PROBES)
+    with pytest.raises(ValueError, match="signed B2 rows differ from their terms"):
+        fold(parts, target)
+    assert target.result() == {}
+
+
+def test_raw_embedding_has_no_terms_or_vectors_and_shards_have_unit_stride():
+    key = ("embed", "raw")
+    cells = frozenset([key])
+    rows = B2Rows(1, 1, shard=True)
+    part = B2Part(range(1), 1, cells, dict(total={key: []}, a16={}, a8={}), {"embed": 1}, {}, rows)
+    def join(p):
+        return probe._join_b2([p], 1, 1, cells, raw=cells, keep_rows=True)
+    assert join(part)[0] == {key: 0.0}
+    with pytest.raises(ValueError, match="sequence shard"):
+        join(part._replace(rows=range(0, 1, 2)))
+    with pytest.raises(ValueError, match="invalid B2 shard terms"):
+        join(part._replace(terms=part.terms | dict(total={key: [(0, 1.0)]})))
+    rows.add(key, 0, torch.ones(1))
+    with pytest.raises(ValueError, match="foreign signed B2 rows"):
+        join(part)
+
+
 def test_b2_rows_merge_checks_folds_reads_an_iterator_once_and_keeps_zero_keys():
     key = "u", W
 
@@ -1225,6 +1253,59 @@ def test_a_failed_pool_check_joins_the_checks_that_started(pqx_catalog, monkeypa
     assert len(ended) == count
 
 
+def test_partial_submission_drains_the_reader_and_rejects_the_queued_call(pqx_catalog, monkeypatch):
+    import threading
+    from prismaquant.io_engine import IOEngine
+
+    engine = IOEngine()
+    engine.width = 2
+    started, joining, reads = Event(), Event(), []
+    start, wait, get = threading.Thread.start, wire.wait, wire.PqxReader.get
+
+    def fail_second(thread):
+        if thread.name == "pq-io_1":
+            assert started.wait(WAIT)
+            raise RuntimeError("second read refused")
+        return start(thread)
+
+    def read(self, key, **options):
+        started.set()
+        assert joining.wait(WAIT)
+        result = get(self, key, **options)
+        reads.append(key.unit)
+        return result
+
+    monkeypatch.setattr(wire, "ENGINE", engine)
+    monkeypatch.setattr(wire, "wait", lambda checks: joining.set() or wait(checks))
+    monkeypatch.setattr(wire.PqxReader, "get", read)
+    monkeypatch.setattr(threading.Thread, "start", fail_second)
+    try:
+        with pytest.raises(RuntimeError, match="second read refused"):
+            pqx_catalog.read(pqx_catalog.records)
+        assert reads == ["a"]
+    finally:
+        joining.set()
+        engine._pool.shutdown()
+    assert reads == ["a"]
+
+
+def test_scratch_write_to_another_slot_does_not_mutate_a_decoder_boundary():
+    from prismaquant.layer_major import _Bundles, decoder_output
+
+    plane = torch.zeros(2, 1, 3)
+    io = SimpleNamespace(put=lambda *_: None, get=lambda p, key: p[key[1]])
+    bundle = _Bundles(lambda *_: plane, io, range(2))
+    primary = torch.ones(1, 3)
+    bundle.save(0, range(1), 1, primary, (primary, plane[0]))
+    boundary = bundle.load(0, range(1), primary)
+    def decoder(h):
+        plane[1].fill_(2)
+        return h
+    assert torch.equal(decoder_output(decoder, boundary, (), {}, 1)[1], torch.zeros_like(primary))
+    with pytest.raises(ValueError, match="mutated its input"):
+        decoder_output(lambda h: h[1].add_(1), boundary, (), {}, 1)
+
+
 def test_an_unpinned_entry_states_no_byte_digest(pqx_catalog):
     """A size check is not a byte check. The receipt of an entry without a trusted pin says so with a null digest."""
     records, root = pqx_catalog.records, pqx_catalog.root
@@ -1275,20 +1356,22 @@ def test_mtp_publishes_no_pin_for_an_incomplete_catalog(tmp_path, monkeypatch, f
 
 
 def test_an_added_producer_platform_is_refused_without_a_key_error(monkeypatch):
-    """The integrator adds ``x86_64-cuda`` to the platform table. Until host admission names its host, it is refused."""
-    from prismaquant.pact_campaign_io import WIRE_PLACEMENT
-    from prismaquant.wire_producer_contract import WIRE_GPU_ARCH
+    """A supported platform still needs a qualified producer."""
+    from prismaquant import pact_campaign_io
 
-    monkeypatch.setitem(WIRE_GPU_ARCH, "x86_64-cuda", "sm_86")
     image = "repo/wire@sha256:" + "a" * 64
     environment = dict(producers=dict.fromkeys(("aarch64-cuda", "x86_64-cuda"), image), serving=dict(image=image))
     asked = []
-    monkeypatch.setattr(wire, "require_worker_host", lambda placement: asked.append(placement) or (_ for _ in ()).throw(ValueError(placement["placement_reason"])))
+    def refuse(placement, *, operation, platform):
+        asked.append((operation, platform, placement))
+        raise ValueError(placement["placement_reason"])
+    monkeypatch.setattr(pact_campaign_io, "require_worker_host", refuse)
     plan, spec = dict(environment=environment), dict(environment=environment)
     with pytest.raises(ValueError, match="requires a qualified x86_64-cuda producer"):
         wire._wire_provenance(plan, spec | dict(producer_platform="x86_64-cuda"))
     with pytest.raises(ValueError):
         wire._wire_provenance(plan, spec | dict(producer_platform="aarch64-cuda"))
-    assert asked[0]["allowed_hosts"] == [] and asked[1] is WIRE_PLACEMENT["aarch64-cuda"]
+    assert asked[0][:2] == ("wire-shard", "x86_64-cuda") and asked[0][2]["allowed_hosts"] == []
+    assert asked[1][2] is pact_campaign_io.WIRE_PLACEMENT["aarch64-cuda"]
     with pytest.raises(ValueError, match="missing wire producer platform"):
         wire._wire_provenance(plan, spec | dict(producer_platform="riscv-cuda"))

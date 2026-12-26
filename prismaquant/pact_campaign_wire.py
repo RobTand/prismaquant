@@ -12,7 +12,7 @@ import os
 from .activation_operators import ACTIVATION_OPERATORS, grid_activation_contract, requires_input_global_scale, resolve_activation_contract, weight_format
 from .wire_producer_contract import PRODUCER_IMAGE_ENV, TESSERA_PRODUCER_TARGET, probed_wire_gpu_arch, wire_producer_images
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex, is_sha256hex
-from .io_engine import ENGINE, ordered_io_windows
+from .io_engine import ENGINE, ordered_io_windows, submit_tracked
 from .pqx_backend import validate_pqx_decoder
 from .urtq_lane import pqx_format, render_production as render_urtq, trellis_lane
 from .urtq_spec import QUANT_FORMAT as URTQ_FORMAT, urtq_linear_bytes, format_urtq_name, is_urtq_format_name
@@ -26,7 +26,7 @@ from .pact_campaign_plan import (
     wire_damping_policy, wire_scale_policy, wire_window_policy,
 )
 from .pact_wire_catalog import allowed_producers, check_origin, check_wire_origins, join_wire_catalogs, physical_identity, physical_wire_copies, producer_ref
-from .pact_campaign_io import WIRE_PLACEMENT, catalog_roles, expected_wire_producer, require_wire_producer_receipt, publish_wire, qualified_image, require_worker_host, role_digest, wire_roles
+from .pact_campaign_io import catalog_roles, expected_wire_producer, require_wire_producer_receipt, publish_wire, qualified_image, require_wire_host, role_digest, wire_roles
 from .fold_alias import base_format, is_fold
 
 
@@ -163,9 +163,7 @@ def _wire_provenance(plan, spec):
     if images:
         platform = spec.get("producer_platform")
         require(platform in images, "missing wire producer platform")
-        # An added platform has no built-in host: refuse it here until its host admission names one.
-        require_worker_host(WIRE_PLACEMENT.get(platform, dict(
-            allowed_hosts=[], placement_reason=f"wire-shard requires a qualified {platform} producer")))
+        require_wire_host(spec["producer_platform"])
     else:
         require("producer_platform" not in spec, "unbound wire producer platform")
         require_spark_host()
@@ -1193,8 +1191,10 @@ def stage1_wire_catalog(spec, base, plan, *, diags=None):
         cells = ((name, fmt, record) for fmt, group in shard["catalog"].items() for name, record in group.items())
         # The shared I/O pool reads a window of entries. Every key and pin check still precedes the ordered join.
         for window in batched(cells, ENGINE.width):
-            checks = [ENGINE.submit(find, cell) for cell in window]
+            checks = []
             try:
+                for cell in window:
+                    checks.append(submit_tracked(ENGINE, find, cell))
                 for (_, _, record), check in zip(window, checks, strict=True):
                     record["size"] = check.result()
             finally:  # After an error no check may still read the pool.
