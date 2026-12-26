@@ -2920,7 +2920,9 @@ def test_fisher_tiers_reserve_the_stream_window_and_bind_only_available_hcas(tmp
                for hca, rate in (("missing", 3), ("mlx5_0", 2))]
     scratch.append(dict(path=str(tmp_path), bytes_per_second=1))
     guard = SimpleNamespace(reservation_probe=lambda: fits)
-    replica = stage.Replica(model, fit, {}, {}, guard, SimpleNamespace(window=(768, 192)))
+    stream = partial(nullcontext)
+    stream.window = SimpleNamespace(sizes=[768, 512], cpu=192, device=64)
+    replica = stage.Replica(model, fit, {}, {}, guard, stream)
     stage._sweep_fisher(replica, 1, stage.OutputFisher(), scratch=scratch)
     device, *host, rdma, disk = tiers
     assert device.admits(128) and not device.admits(129)
@@ -2936,16 +2938,70 @@ def test_fisher_window_uses_the_admitted_teacher_decode_and_plain_layer_sizes(mo
     from prismaquant import pact_campaign_probe as probe
 
     layers = [torch.nn.Linear(n, 1, bias=False, device="meta", dtype=torch.float32) for n in (2, 7, 3)]
-    layers[0].register_buffer("extra", torch.empty(8, dtype=torch.uint8, device="meta"))
+    layers[0].register_buffer("extra", torch.empty(24, dtype=torch.uint8, device="meta"))
     model = SimpleNamespace(model=SimpleNamespace(layers=layers))
     guard = SimpleNamespace(device=torch.device("cpu"), check=None, reservation_probe=None)
     replica = stage.Replica(model, None, {}, {}, guard)
-    assert stage._fisher_window(replica) == (0, 0)
-    assert stage._fisher_window(replica._replace(stream=nullcontext)) == (44, 0)
+    assert stage._fisher_window(replica) == (0, 0, 0)
+    assert stage._fisher_window(replica._replace(stream=nullcontext)) == (32, 0, 0)
+    layers.clear()
+    assert stage._fisher_window(replica._replace(stream=nullcontext)) == (0, 0, 0)
     monkeypatch.setattr(probe, "streamed_teacher", lambda *a, **kw: (
         model, None, None, None, None, dict, (200, 80), lambda: (0, 0)))
     with probe.capture_teacher({}, {}, None, None, guard, force_streamed=True) as (_, _, stream):
-        assert stage._fisher_window(replica._replace(stream=stream)) == (200, 80)
+        assert stage._fisher_window(replica._replace(stream=stream)) == (200, 0, 80)
+
+
+def test_fisher_replicas_charge_only_pending_work_in_each_pool():
+    layer = torch.nn.Linear(2, 1, bias=False, dtype=torch.float32, device="meta")
+    first = SimpleNamespace(window=SimpleNamespace(sizes=[8, 8], device=6, cpu=3), inflight=lambda: (14, 3))
+    second = SimpleNamespace(window=(12, 4), inflight=None)
+    a, b = (stage.Replica(object(), None, {}, {}, None, source) for source in (first, second))
+    window = stage._FisherSources([a, b])
+    # Five bytes of replay per replica. Only the first decoder needs more space than replay.
+    assert window.charge(a.model, 5, cpu=True) == (0, 38)
+    with window.installed(a, layer), window.installed(b, layer):
+        # Both layers hold eight bytes. The second can still grow by four.
+        assert window.charge(a.model, 5, cpu=False) == (19, 7)
+        assert window.charge(b.model, 5, cpu=False) == (9, 7)
+        assert window.charge(b.model, 5, cpu=True) == (0, 35)
+    assert window.charge(a.model, 5, cpu=True) == (0, 38)
+
+
+def test_fisher_lazy_plane_leaves_room_for_pending_decode(monkeypatch):
+    """One CPU worker, under 64 MiB. Only the placement requests use GiB."""
+    from prismaquant import hardware_tiers, layer_major, pact_campaign_probe as probe
+    from tests.deepseek_v41_fixtures import boundary_draw
+
+    model, fit, *_ = boundary_draw()
+    gib = 1 << 30
+    monkeypatch.setattr(stage, "capability", lambda _: hardware_tiers.Capability("cuda", False, 24 * gib))
+    monkeypatch.setattr(stage, "_layer_bytes", lambda _: 8 * gib)
+    monkeypatch.setattr(probe, "_stage1_layer_bytes", lambda *a: 5 * gib)
+    monkeypatch.setattr(hardware_tiers, "_Slab", lambda *args: "pinned" if args[-1] else "device")
+    held, pending = 0, (0, 0)
+
+    def fits(label, reserve_bytes, reserve_device_bytes):
+        return reserve_bytes <= 3 * gib and held + reserve_device_bytes <= 24 * gib
+
+    setattr(fits, memory_management.SEPARATE_RESERVATIONS, True)
+    guard = SimpleNamespace(reservation_probe=lambda: fits)
+    source = partial(nullcontext)
+    source.window = SimpleNamespace(sizes=[8 * gib] * 2, cpu=gib, device=2 * gib)
+    source.inflight = lambda: pending
+
+    def sweep(model, ids, layers, taps, place, pull, *, stream, **kwargs):
+        nonlocal held, pending
+        with stream(0, 1):
+            held, pending = 8 * gib, (10 * gib, gib)
+            # 8 GiB installed, 8 + 2 GiB pending and 5 GiB for replay leave 1 GiB.
+            assert place("boundary.pre_mix", (2 * gib,), torch.uint8, [(0, 0)]) == "pinned"
+            assert place("boundary.key", (gib,), torch.uint8, [(0, 0)]) == "device"
+            held, pending = 17 * gib, (0, 0)
+            assert place("cotangent.pre_mix", (2 * gib,), torch.uint8, [(0, 0)]) == "device"
+
+    monkeypatch.setattr(layer_major, "reverse_fisher_sweep", sweep)
+    stage._fit_fisher(model, fit, {}, {}, 1, guard, source)
 
 
 def test_fisher_scratch_refuses_a_partial_group_and_incomplete_routes(tmp_path, monkeypatch):

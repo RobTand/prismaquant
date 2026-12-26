@@ -1336,23 +1336,59 @@ def _head_pulls(model, batch, length):
     return batch * -(-length // _token_chunks(model.lm_head.out_features))
 
 
+def _layer_bytes(layer):
+    return sum(t.nbytes for t in (*layer.parameters(), *layer.buffers()))
+
+
 def _fisher_window(replica):
-    """Return the installed and prefetched layers, including the source decoder's staging space."""
+    """Return one required layer, device decode space and host staging. The stream can drop the second layer."""
     from inspect import getclosurevars, unwrap
 
     stream = replica.stream
     if stream is None:
-        return 0, 0
+        return 0, 0, 0
     window = getattr(stream, "window", None)
-    if window is None and getattr(stream, "inflight", None) and hasattr(stream, "__wrapped__"):
+    if window is None and hasattr(stream, "inflight") and hasattr(stream, "__wrapped__"):
         # capture_teacher keeps the admitted source window in its context manager.
         window = getclosurevars(unwrap(stream)).nonlocals.get("window")
-    if window is not None:
-        return tuple(window)
-    # A plain layer stream can hold the current layer and one successor.
-    _, layers = _get_layer_list(replica.model)
-    sizes = [sum(t.nbytes for t in (*layer.parameters(), *layer.buffers())) for layer in layers]
-    return sum(sorted(sizes, reverse=True)[:2]), 0
+    if window is None:
+        return max(map(_layer_bytes, _get_layer_list(replica.model)[1]), default=0), 0, 0
+    if hasattr(window, "sizes"):
+        return max(window.sizes, default=0), window.device, window.cpu
+    return window[0], 0, window[1]
+
+
+class _FisherSources:
+    """CPU replicas share one pool. Each CUDA replica has its own device budget. All share host staging."""
+
+    def __init__(self, replicas):
+        self.windows = {id(r.model): _fisher_window(r) for r in replicas}
+        self.active, self.lock = {}, Lock()
+
+    @contextmanager
+    def installed(self, replica, layer):
+        key = id(replica.model)
+        resident = min(self.windows[key][0], _layer_bytes(layer))
+        with self.lock:
+            self.active[key] = resident, getattr(replica.stream, "inflight", None)
+        try:
+            yield
+        finally:
+            with self.lock:
+                del self.active[key]
+
+    def charge(self, model, work, cpu):
+        device = host = 0
+        for key, (layer, decode, staging) in self.windows.items():
+            if not cpu and key != id(model):
+                host += staging
+                continue
+            resident, inflight = self.active.get(key, (0, None))
+            pending, transient = inflight() if callable(inflight) else (0, 0)
+            # Only a prefetch decodes during replay. Its charge includes its own decode and host staging.
+            device += layer - resident + max(decode, work + pending)
+            host += max(staging, transient)
+        return (0, host + device) if cpu else (device, host)
 
 
 def _fit_fisher(model, fit, roster, traces, batch, guard, stream=None, *, sweep_budget_bytes=None, logit_mask=None, peers=()):
@@ -1381,8 +1417,7 @@ def _fit_fisher(model, fit, roster, traces, batch, guard, stream=None, *, sweep_
     states = fisher.draw_states((draw_sizes(fit.shape[1], vocab, mask, whole=whole) for mask in masks), vocab)
     stop = ReplicaStop()
     fold, scratch = FisherFold(fisher, len(batches), window=count, stop=stop), scratch_shares(_scratch_directories(), count)
-    device, host = zip(*map(_fisher_window, replicas), strict=True)
-    options["window"] = max(device), sum(host)
+    options["window"] = _FisherSources(replicas)
 
     def sweep(replica, r):
         own = range(r, len(batches), count)
@@ -1407,7 +1442,7 @@ def _sweep_fisher(replica, batch, fisher, *, sweep_budget_bytes=None, logit_mask
 
     ``beside`` is the charge of the fold that they share."""
     from .hardware_tiers import planes, scratch_tiers
-    from .layer_major import reverse_fisher_sweep
+    from .layer_major import _fisher_stream, reverse_fisher_sweep
     from .pact_campaign_probe import _stage1_layer_bytes
     from .sensitivity_probe import grouped_linear_groups
 
@@ -1480,21 +1515,27 @@ def _sweep_fisher(replica, batch, fisher, *, sweep_budget_bytes=None, logit_mask
         _stage1_layer_bytes(config, i, length, 0, projections[i], [(m, packed[m], m) for m in routes[i]],
                             {m: {"topk_ids": ids} for m, (ids, _) in routes[i].items()}, 1, primary, batch, streams)
         for i in range(len(layers)))
-    workspace = dict(cpu_bytes=row_cpu, device_bytes=row_device + graph)
+    work = row_device + graph
     cap = capability(fit.device)
     beside = beside or dict(cpu_bytes=0, device_bytes=0)
-    window_device, window_host = _fisher_window(replica) if window is None else window
-    peak = workspace["device_bytes"] + window_device
-    host = share * row_cpu + window_host + beside["cpu_bytes"]
-    if cap.kind == "cpu":
-        host, peak = host + share * peak, 0
-    peak += beside["device_bytes"]
+    window = window or _FisherSources([replica])
+    bound = _fisher_stream(stream, dict(cpu_bytes=row_cpu + beside["cpu_bytes"], device_bytes=work + beside["device_bytes"]))
+
+    @contextmanager
+    def counted(i, ahead):
+        with bound(i, ahead), window.installed(replica, layers[i]):
+            yield
 
     def fits(cpu_bytes, device_bytes):
-        return reserve_allocation(guard.reservation_probe(), "Fisher boundary placement",
-                                  cpu_bytes=host + share * (cpu_bytes - host), device_bytes=device_bytes)
+        # Keep each CPU peer installed until the guard has read its resident bytes.
+        with window.lock:
+            peak, host = window.charge(model, work, cap.kind == "cpu")
+            check = guard.reservation_probe()
+        return reserve_allocation(check, "Fisher boundary placement",
+                                  cpu_bytes=host + share * (row_cpu + cpu_bytes) + beside["cpu_bytes"],
+                                  device_bytes=device_bytes + peak + beside["device_bytes"])
 
-    tiers = scratch_tiers(cap, scratch or _scratch_directories(), fits=fits, beside=(peak, host),
+    tiers = scratch_tiers(cap, scratch or _scratch_directories(), fits=fits,
                           binder=lambda tier: hca_binder(tier.get("hca")), device_max_bytes=256 << 20 if cap.unified else inf)
     slices = _fisher_slices(batches, tiers, layout, sweep_budget_bytes)
     if share > 1:  # The bounded fold makes a replica wait. Unequal slices could make two replicas wait for each other.
@@ -1514,7 +1555,7 @@ def _sweep_fisher(replica, batch, fisher, *, sweep_budget_bytes=None, logit_mask
         with ExitStack() as scope:
             place = _fisher_planes(planes(tiers, scope, fit.device, stages=batch + 2), sweep_budget_bytes)
             reverse_fisher_sweep(model, fit[rows], layers, lambda i, j: taps(i, first + j), place,
-                                 pull_head, batch=batch, stream=stream, workspace={k: n + beside[k] for k, n in workspace.items()},
+                                 pull_head, batch=batch, stream=counted if stream else None,
                                  reserve=partial(_reserve_head, guard, **beside))
         require(logit_mask is None or sum(pulled) == rows.stop - rows.start, "Fisher head pulls differ from fit rows")
 
