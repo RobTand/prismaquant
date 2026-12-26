@@ -194,6 +194,63 @@ def test_the_fit_recovers_the_costs_and_removes_the_selection_bias():
     assert loss(true, on_fit) <= 1.01 * loss(true, best) < loss(true, on_probe)
 
 
+@pytest.mark.parametrize("joint_loss", [1e-8, 37.8, 324.0, 1e8])
+def test_bank_residuals_protect_sensitive_leaves_in_the_exact_allocation(joint_loss):
+    """At 37.8 the old fit gave all three outliers zero cost and chose NVFP4 for each one."""
+    probes = {str(i): {"nvfp4": v} for i, v in enumerate([20, 16, 12] + [1] * 60)}
+    small = dict.fromkeys(list(probes)[3:], "nvfp4")
+    rows = [(run, modes, loss, 0.5) for run in "ABC" for modes, loss in [(small, 60), (dict.fromkeys(probes, "nvfp4"), joint_loss)]]
+    costs, report = fit_leaf_costs(probes, rows)
+    a, b, c, *rest = [costs[k]["nvfp4"] for k in probes]
+    assert math.isfinite(a) and a > b > c > max(rest) and min(rest) > 0
+    assert (a / c, b / c) == pytest.approx((20 / 12, 16 / 12))
+    assert report["held_out_error"] <= report["held_out_error_of_scaled_probes"]
+    latency = {k: {(A16,): 2, ("nvfp4",): 1} for k in probes}
+    modes = allocate({k: [k] for k in probes}, costs, latency, (A16, "nvfp4"), max_prefill_ns=66)
+    assert modes == {**small, "0": A16, "1": A16, "2": A16}
+
+
+def test_fit_learns_individual_costs_only_when_they_predict_another_run():
+    probes = {k: {"int8": 1.0} for k in "ab"}
+    rows = [(run, {k: "int8"}, y, 0.01) for run, pair in [("A", (1, 3)), ("B", (1.2, 2.8))] for k, y in zip("ab", pair)]
+    costs, report = fit_leaf_costs(probes, rows)
+    assert [costs[k]["int8"] for k in "ab"] == pytest.approx([1.1, 2.9], abs=0.001)
+    assert set(report) == {"spread", "floor", "held_out_error", "held_out_error_of_scaled_probes"}
+    assert report["spread"] > 0 and 0 < report["floor"] < 1
+    assert report["held_out_error_of_scaled_probes"] == pytest.approx(8200)
+    assert report["held_out_error"] == pytest.approx(400, rel=0.01)
+    # Reverse the signal on run B. Each training fold now predicts the wrong direction.
+    _, report = fit_leaf_costs(probes, rows[:2] + [("B", {"b": "int8"}, 1.2, 0.01), ("B", {"a": "int8"}, 2.8, 0.01)])
+    assert report["spread"] == report["floor"] == 0
+    assert report["held_out_error"] == pytest.approx(8200)
+
+
+@pytest.mark.parametrize("loss", [0.0, -10.0, 6.0, 6.0 + 1e-12])
+def test_rank_deficient_bank_preserves_zero_and_positive_probes(loss):
+    probes = {k: {"nvfp4": v, "int8": 0.0} for k, v in zip("abc", (2, 1, 0))}
+    rows = [(run, {"a": "nvfp4", "b": "nvfp4", "c": f}, loss, 1e-10) for run in "AB" for f in ("int8", "nvfp4")]
+    costs, report = fit_leaf_costs(probes, rows)
+    assert all(row[A16] == row["int8"] == 0 for row in costs.values())
+    assert costs["a"]["nvfp4"] > costs["b"]["nvfp4"] > costs["c"]["nvfp4"] == 0
+    assert all(math.isfinite(v) for v in report.values())
+    if loss > 0:
+        assert [costs[k]["nvfp4"] for k in "ab"] == pytest.approx([4, 2])
+    assert fit_leaf_costs(probes, rows) == (costs, report)
+
+
+def test_all_zero_probes_give_no_support_for_measured_loss():
+    rows = [(run, {"a": "int8"}, 3, 0.5) for run in "AB"]
+    costs, report = fit_leaf_costs({"a": {"int8": 0}}, rows)
+    assert costs == {"a": {A16: 0, "int8": 0}}
+    assert report["held_out_error"] == report["held_out_error_of_scaled_probes"] == 36
+
+
+def test_positive_probe_survives_scale_underflow():
+    rows = [(run, {"a": "int8", "b": "int8"}, -1, 1) for run in "AB"]
+    costs, _ = fit_leaf_costs({"a": {"int8": 1.0}, "b": {"int8": 1e-310}}, rows)
+    assert costs["a"]["int8"] > costs["b"]["int8"] > 0
+
+
 def test_the_fit_refuses_what_it_cannot_validate():
     _, true, _ = model(0)
     rows = measured_rows(true, 0.05)
