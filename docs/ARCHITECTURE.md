@@ -26486,8 +26486,7 @@ The controller checks every world rank and the runtime TP and EP dimensions agai
 Gold and selection take the physical `tensor_parallel` and `expert_parallel` from the plan (`serving_ranks`). Their
 product must equal the scope's `tensor_parallel` and its rank ownership, because a scope alone cannot tell TP2/EP1
 from TP1/EP2. A served runtime names `tp` and `ep`, and `matches_serving_scope` refuses another split of the same world.
-See `prismaquant/pact_campaign_reconcile.py:535`, `prismaquant/pact_campaign_reconcile.py:1003`
-and `prismaquant/pact_campaign_reconcile.py:1013`.
+See `_serving_request`, `_check_runtime` and `_bind_rank_census` in `prismaquant/pact_campaign_reconcile.py`.
 For file-backed tables, prepare the body source and shared proof before export.
 `prepare_table_shards` writes the table view. It hard-links only a sealed source (no write bits) on the file system of
 the view. It copies every other file in the kernel: `copy_file_range` shares blocks where the file system can, and
@@ -26507,8 +26506,8 @@ with the accepted plan, topology, Stage 1 catalog, prices, solve, report and sel
 The catalog index records its SHA-256. Verification checks that file and the same sealed revision tree.
 Revision verification still counts only TP ranks in the resident census (`prismaquant/pact_checkpoint_catalog.py:903`).
 It cannot admit a TP=1, EP=2 resident vector until it checks the full world size.
-See `prismaquant/pact_campaign_reconcile.py:138`, `prismaquant/pact_campaign_reconcile.py:1120`
-and `prismaquant/pact_campaign_package.py:579`.
+See `_recipe` and `_bound_package` in `prismaquant/pact_campaign_reconcile.py`
+and `package_campaign` in `prismaquant/pact_campaign_package.py`.
 
 `dag_identity.py` and `dag_protocol.py` define node keys and job states.
 `dag_reconciler.py` locks one local SQLite ledger for all campaigns in the records directory.
