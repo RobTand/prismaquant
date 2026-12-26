@@ -1150,10 +1150,11 @@ def test_forward_owner_binds_state_handoff_and_runtime(world):
         D.check_part(dict(below, state=dict(doc["state"], sha256=A)), reverse)
     sweep = D.read(here / doc["sweep"])
     del sweep["handoff"]
-    doc["files"][doc["sweep"]] = put(here / doc["sweep"], sweep)["sha256"]
-    put(here / "part.json", doc)
-    with pytest.raises(ValueError, match="state or handoff"):
-        D.check_part(spec, here)
+    for bad in (sweep, dict(sweep, handoff=None), dict(sweep, handoff=dict(sha256=A))):
+        doc["files"][doc["sweep"]] = put(here / doc["sweep"], bad)["sha256"]
+        put(here / "part.json", doc)
+        with pytest.raises(ValueError, match="handoff"):
+            D.check_part(spec, here)
 
 
 def test_the_state_of_a_failed_forward_job_is_removed(job):

@@ -878,7 +878,7 @@ def check_part(spec, here):
     need(sweep["env"] == doc["env"] and sweep["args"]["state"] == directory
          and (previous is None if part["layers"] is None else previous["dir"] == directory
               and sweep["args"]["handoff_sha256"] == previous["sha256"]), f"{name}: foreign runtime or input state")
-    sha = sweep.get("handoff", {}).get("sha256")
+    sha = check.mapping(sweep.get("handoff", {}), where=f"{name}: handoff").get("sha256")
     need((sha is None if last else is_digest(sha)) and doc["state"] == dict(dir=directory, sha256=sha),
          f"{name}: invalid state or handoff")
     expected, _ = load(spec["expected"]["path"], spec["expected"]["sha256"]) if part["layers"] else ({}, None)
