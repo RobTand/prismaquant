@@ -33,7 +33,7 @@ from .contract_checks import Contract, strict_json_loads
 from .dag_graph import CampaignGraph, Node, stage_of
 from .dag_protocol import ResourceReq
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
-from .pqx_dsv41_contract import check_method
+from .pqx_dsv41_contract import check_method, rejections
 from .urtq_names import format_urtq_name
 from .urtq_spec import check_urtq_tensors
 
@@ -383,14 +383,6 @@ def reasons(guard, rate, base):
                                    ("max_row_rel_frob", worst > base["row_rel_frob"] and excess > base["row_min_rel_frob"])) if hit]
 
 
-def rejections(loss, guard, limit):
-    """Why a cell is not admitted. The row limit applies at every rate. A missing or nonfinite value is a rejection."""
-    row, rel = guard["max_row_rel_frob"], guard["rel_frob"]
-    return [*guard["reasons"], *(name for name, bad in (
-        ("loss", loss is None or not math.isfinite(loss) or loss < 0), ("nonfinite_error", row is None or rel is None or not math.isfinite(row) or not math.isfinite(rel)),
-        ("campaign_max_row_rel_frob", row is None or not row <= limit)) if bad)]
-
-
 def header(path):
     """The tensor records of a safetensors file. They tile it."""
     with open(path, "rb") as f:
@@ -425,7 +417,7 @@ def check_rows(name, rows, head, guard):
             r"unit \(verified: (?:0|[1-9][0-9]*) visits, 0 completion cotangents\)", price)) if routed else price == fisher_label(r["leaf"])
         need(r.get("unit_price") is routed and valid, f"{where}: wrong price policy")
         need(r["guard_version"] == guard["version"] and set(g) == {"rel_frob", "max_row_rel_frob", "reasons"} and type(r["admitted"]) is bool
-             and g["reasons"] == reasons(g, r["rate"], guard["base"]) and r["rejected"] == rejections(r["proxy_error"], g, guard["max_row_rel_frob"]) and r["admitted"] == (not r["rejected"]), f"{where}: guard")
+             and r["rejected"] == rejections(r["proxy_error"], g, guard["max_row_rel_frob"]) and g["reasons"] == reasons(g, r["rate"], guard["base"]) and r["admitted"] == (not r["rejected"]), f"{where}: guard")
     need(len(own) == len(set(own)) and set(own) == set(head), f"{name}: a tensor without a row, or two rows for one tensor")
 
 
@@ -1061,7 +1053,7 @@ def graph(docs, out, until, fleet, documents, launcher, store):
 
     nodes, prepare = {}, {}
     inventory = {h.host: h for h in fleet.hosts}
-    worker_sha = file_sha(Path(__file__).with_name("pqx_dsv41_workers.py"))
+    worker_sha = tree_sha(Path(__file__).parent, ("pqx_dsv41_workers.py", "pqx_dsv41_contract.py"))
 
     def add(name, after, make, req=base, bind=None, colocate=None):
         if not req.gpus:

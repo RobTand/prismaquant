@@ -9,7 +9,7 @@ It must agree with the shard digests of the tensor record that the decision appr
 from collections import defaultdict
 from fractions import Fraction
 from functools import partial
-from math import inf, isfinite
+from math import inf
 import os
 from pathlib import Path
 
@@ -17,7 +17,7 @@ from .contract_checks import Contract
 from .digests import bytes_sha256hex, is_sha256hex
 from .io_engine import ordered_process_map
 from .pact_campaign_io import pinned_bytes, read_pin
-from .pqx_dsv41_contract import check_method
+from .pqx_dsv41_contract import check_method, measured, rejections
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
 from .urtq_spec import (COLLAPSE_REL_FROB, COLLAPSE_ROW_MIN_REL_FROB, COLLAPSE_ROW_REL_FROB, check_urtq_tensors, collapse_reasons,
                         parse_urtq_format_name)
@@ -53,7 +53,7 @@ def read_decision(base, ref, plan, plan_sha256):
     check.require(all(is_sha256hex(d[k]) for d in (evidence, evidence["bound"], method) for k in d if k.endswith("_sha256")), "decision digests")
     check.require(method["contract"] == CONTRACT, "B2 method")
     check_method(method)
-    check.require(guard.keys() == {"version", "max_row_rel_frob", "base"} and _error(guard["max_row_rel_frob"]) and [guard["base"].get(k) for k in (
+    check.require(guard.keys() == {"version", "max_row_rel_frob", "base"} and measured(guard["max_row_rel_frob"]) and [guard["base"].get(k) for k in (
         "rel_frob", "row_rel_frob", "row_min_rel_frob")] == [COLLAPSE_REL_FROB, COLLAPSE_ROW_REL_FROB, COLLAPSE_ROW_MIN_REL_FROB], "guard policy")
     check.require(all(evidence[k] == plan[k] for k in ("config_sha256", "index_sha256", "roster_sha256")), "the decision is for another checkpoint or roster")
     return evidence
@@ -83,21 +83,6 @@ def check_sources(base, files, tensors, evidence):
     check.require(isinstance(sums, dict) and all(is_sha256hex(v) for v in sums.values()) and held and held.items() <= sums.items(), "source_sha256 differs from the approved source shards, or has a value that is no digest")
 
 
-def _error(x):
-    return type(x) in (int, float) and isfinite(x) and x >= 0
-
-
-def rejections(row, rate, limit):
-    """Why the campaign guard refuses a cell, from the errors in its record alone. A missing error is infinite."""
-    rel, worst, loss = row["guard"]["rel_frob"], row["guard"]["max_row_rel_frob"], row["proxy_error"]
-    check.require(all(x is None or _error(x) for x in (rel, worst)), "guard error")
-    reasons = collapse_reasons(inf if rel is None else rel, inf if worst is None else worst, rate, leak=worst is None)
-    if rel is None and row["guard"]["reasons"] == ["nonfinite_render"]:
-        reasons = ("nonfinite_render",)
-    return [*reasons, *(name for name, bad in (("loss", not _error(loss)), ("nonfinite_error", rel is None or worst is None),
-                                               ("campaign_max_row_rel_frob", worst is None or worst > limit)) if bad)], list(reasons)
-
-
 def pool_file_header(path):
     """``(tensor records, payload start)`` of one pool file. The records tile the file."""
     fd, blob = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC), []
@@ -118,7 +103,14 @@ def _check_row(row, header, guard, where):
     check.require((row["rate"], row["wire_bytes"], row["resident_bytes"]) == (rate, layout.disk_bytes, layout.resident_bytes),
                   f"{where}: rate or wire bytes differ from the tensors")
     check.require(row["guard_version"] == guard["version"] and row["guard"].keys() == {"rel_frob", "max_row_rel_frob", "reasons"}, f"{where}: guard record")
-    why, reasons = rejections(row, rate, guard["max_row_rel_frob"])
+    if ".ffn.experts." in row["leaf"]:
+        check.require(row.get("unit_price") is True, f"{where}: routed experts require unit prices")
+    g = row["guard"]
+    why = rejections(row["proxy_error"], g, guard["max_row_rel_frob"])
+    rel, worst = g["rel_frob"], g["max_row_rel_frob"]
+    reasons = list(collapse_reasons(inf if rel is None else rel, inf if worst is None else worst, rate, leak=worst is None))
+    if rel is None and g["reasons"] == ["nonfinite_render"]:
+        reasons = ["nonfinite_render"]
     check.require(row["rejected"] == why and row["guard"]["reasons"] == reasons and row["admitted"] is (not why), f"{where}: contradictory guard verdict")
     return names
 
@@ -197,7 +189,7 @@ def pool_cost_document(plan, plan_sha256, root, receipts, evidence, targets, wor
             for fmt, b2 in menu.items():
                 row, name, digest = pool.get((unit, fmt), ({}, None, None))
                 check.require(row.get("admitted") is True, f"{unit}|{fmt}: scored a cell that the pool does not admit")
-                check.require(_error(b2) and (count > 0 or b2 == 0), f"{unit}|{fmt}: invalid B2, or a loss without a contribution")
+                check.require(measured(b2) and (count > 0 or b2 == 0), f"{unit}|{fmt}: invalid B2, or a loss without a contribution")
                 renders[name] = digest
                 scores[unit, fmt][span] = b2
             check.require(menu and menu.keys() == admitted[unit], f"{unit}: the receipt does not score each admitted cell of the leaf")

@@ -110,7 +110,7 @@ def world(tmp_path):
     runtime = dict(numerics="/n", numerics_sha256=NUMERICS, src="/s", model="/m", staged_model="/sm", harness="/h", sizing="/z", source_tensors=sources["path"], io_rs_root="/r", io_rs={}, draws=str(data / "draws"), engram="/e/b2", images=image, wheels={k: v["path"] for k, v in wheel.items()})
     encode = dict(menus=MENUS, experts=32, experts_per_unit=16, o_groups=2, depth_layers=[0, 2])
     encode["paired_l2"] = put(data / "paired.json", dict(schema="dsv41.paired_l2.v1", draw_role="encode", capture_manifest_sha256=sha,
-        guard=GUARD, code_sha256=D.digest([D.file_sha(K.__file__), NUMERICS, pins["harness"]]),
+        guard=GUARD, code_sha256=D.digest([D.tree_sha(Path(K.__file__).parent, ("pqx_dsv41_workers.py", "pqx_dsv41_contract.py")), NUMERICS, pins["harness"]]),
         plan_sha256=hashlib.sha256(D.text(D.make_plan(plan, encode))).hexdigest(),
         pairs=list(paired_rows(MENUS, D.digest({"rows_000_002": A, "rows_002_004": A})))))
     memory = {shape: {h: bounds(host, gpu) for h in SPARKS} for shape, host, gpu in (
@@ -546,6 +546,16 @@ def test_row_reader_requires_exact_price_and_boolean(tmp_path, kind):
                    dict(price="unit (verified: bad)"), dict(price="exact completion diagonal" if routed else "unit (routed policy)")):
         with pytest.raises(ValueError, match="price policy"):
             D.check_rows("unit", [rows[0] | change, *rows[1:]], head, GUARD)
+
+
+@pytest.mark.parametrize("key", ["rel_frob", "max_row_rel_frob"])
+@pytest.mark.parametrize("value", [-.01, True, math.nan, math.inf, -math.inf])
+def test_dag_rejects_invalid_guard_measurements(tmp_path, key, value):
+    unit_files(tmp_path, dict(kind="head", layer=-1), dict(menus=MENUS), {}, dict(unit="head"))
+    rows = D.read(tmp_path / "part0.json")["rows"]
+    rows[0]["guard"][key] = value
+    with pytest.raises(ValueError, match="guard error"):
+        D.check_rows("head", rows, D.header(tmp_path / "part0.safetensors"), GUARD)
 
 
 def shape_of(leaf):

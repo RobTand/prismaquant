@@ -1,4 +1,19 @@
 """The numerical contract shared by the DSV4.1 workers and the pool reader."""
+from math import isfinite
+
+
+def measured(value):
+    return type(value) in (int, float) and isfinite(value) and value >= 0
+
+
+def rejections(loss, guard, limit):
+    """Missing measurements reject a cell. Invalid measurements invalidate its record."""
+    row, rel = guard["max_row_rel_frob"], guard["rel_frob"]
+    if not all(v is None or measured(v) for v in (row, rel)):
+        raise ValueError("guard error")
+    return [*guard["reasons"], *(name for name, bad in (
+        ("loss", not measured(loss)), ("nonfinite_error", row is None or rel is None),
+        ("campaign_max_row_rel_frob", row is None or row > limit)) if bad)]
 
 
 def check_method(m, where="B2 method"):

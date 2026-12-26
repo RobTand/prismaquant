@@ -26658,7 +26658,9 @@ Only leaves with `.ffn.experts.` use `p_out=None` and `unit_price=true`. The lab
 If all populations have zero contributions, the label keeps the verified visit count and the zero cotangent count.
 Shared experts, attention and other dense leaves keep the committed completion estimate. The head keeps the exact diagonal.
 Each of these leaves needs a positive signal and `unit_price=false`. The reader checks the exact label and Boolean.
-The node key includes the worker digest. Use a fresh plan, depth receipt and pool after a worker change.
+The solve reader requires `unit_price=true` on routed rows. Both readers reject Boolean, negative and nonfinite guard
+measurements. Missing errors keep the explicit rejection reasons. The worker digest includes the shared numerical
+contract. Use a fresh plan, depth receipt and pool after a worker change.
 
 **Memory admission.** Supply qualified byte bounds in the pinned execution document under
 `memory_bounds[shape][host]` for each eligible GPU host. The shapes are `encode`, `head`, `parity`,

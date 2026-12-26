@@ -8,7 +8,7 @@ import random
 import numpy as np
 import pytest
 
-from prismaquant import pact_campaign, pqx_runtime
+from prismaquant import pact_campaign, pqx_b2_pool, pqx_runtime
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from prismaquant.model_profiles import detect_profile
 from prismaquant.pact_campaign_io import read_pin, write
@@ -229,7 +229,23 @@ def _row(m):
     return next(r for r in m["rows"] if (r["leaf"], r["format"]) == (UNIT, MENU[0]))
 
 
+@pytest.mark.parametrize("key", ["rel_frob", "max_row_rel_frob"])
+@pytest.mark.parametrize("value", [-.01, True, float("nan"), float("inf"), -float("inf")])
+def test_pool_rejects_invalid_guard_measurements(tmp_path, key, value):
+    campaign(tmp_path)
+    path = tmp_path / "pool" / MARKER
+    marker = json.loads(path.read_bytes())
+    row = _row(marker)
+    row["guard"][key] = value
+    header, _ = pqx_b2_pool.pool_file_header(path.with_suffix(".safetensors"))
+    with pytest.raises(ValueError, match="guard error"):
+        pqx_b2_pool._check_row(row, header, marker["guard"], "expert")
+
+
 MARKER_FAULTS = [
+    (lambda m: _row(m).pop("unit_price"), "routed experts require unit prices"),
+    (lambda m: _row(m).update(unit_price=False), "routed experts require unit prices"),
+    (lambda m: _row(m).update(unit_price=1), "routed experts require unit prices"),
     (lambda m: m["rows"].append(m["rows"][0]), "duplicate cell"),
     (lambda m: m["rows"][0].update(leaf="layers.9.attn.wq_a"), "lacks a tensor of the cell"),
     (lambda m: m["rows"].pop(), "a tensor without a cell"),

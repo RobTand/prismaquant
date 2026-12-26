@@ -166,7 +166,7 @@ def write_pool(root, plan, topology, escaped=(), seed=11):
             n, k, rate, bad = plan["units"][unit]["out_features"], plan["units"][unit]["in_features"], parse_urtq_format_name(fmt), (unit, fmt) in escaped
             layout, reasons = urtq_linear_bytes(k, n, rate), ["max_row_rel_frob"] * (bad and rate >= 2)
             tensors |= {f"{names[unit]}|{fmt}.{s}": t for s, t in urtq1(g, k, n, rate).items()}
-            rows.append(dict(leaf=names[unit], format=fmt, rate=rate, shape=[n, k], scale_dtype="fp16", wire_bytes=layout.disk_bytes, resident_bytes=layout.resident_bytes,
+            rows.append(dict(leaf=names[unit], unit_price=".ffn.experts." in names[unit], format=fmt, rate=rate, shape=[n, k], scale_dtype="fp16", wire_bytes=layout.disk_bytes, resident_bytes=layout.resident_bytes,
                              guard=dict(rel_frob=0.4, max_row_rel_frob=2.5 if bad else 0.5, reasons=reasons), guard_version=GUARD["version"], proxy_error=4.0 ** -rate,
                              rejected=[*reasons, "campaign_max_row_rel_frob"] if bad else [], admitted=not bad))
         file, digest = f"{local}.safetensors", tensors_sha256(tensors)

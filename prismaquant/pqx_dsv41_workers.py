@@ -702,7 +702,7 @@ def encode(spec, output, telemetry, device="cuda:0"):
     timings = dict(setup_s=setup_s, io_read_s=reader_seconds(telemetry), io_wait_s=waited, compute_s=loop - waited, write_s=tail_s + stats["wait_s"], cells=cells, units=1,
                    peak_vram_bytes=sample["gpu_envelope_bytes"])
     D.write_json(output / "unit.json", dict(got, schema="dsv41.encode_unit.v1", unit=unit, bind=bind, host=os.environ["WSC_HOST"], job=dict(exit=0, job=os.environ["WSC_JOB"]), read_back=read_back, capture=spec["capture"], env=_environment(),
-                                            code_sha256=D.digest([D.file_sha(__file__), spec["numerics_sha256"], spec["harness"]]), peak_bytes=process, wall_s=time.perf_counter() - t_start,
+                                            code_sha256=D.digest([D.tree_sha(Path(__file__).parent, ("pqx_dsv41_workers.py", "pqx_dsv41_contract.py")), spec["numerics_sha256"], spec["harness"]]), peak_bytes=process, wall_s=time.perf_counter() - t_start,
                                             phases_s=ph.s, store=stats, timings=timings, **sample))
 
 
