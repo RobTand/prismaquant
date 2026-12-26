@@ -1876,6 +1876,173 @@ def test_live_frees_plan_before_source_and_streams_linear_without_changing_outpu
     assert row["rel_m1"] < 1e-2 and row["rel_m32"] < 1e-2
 
 
+def parity_cells(layer):
+    """One 16 by 16 tile per leaf. The two shared projections have opposite signs."""
+    import torch
+    from prismaquant import urtq_spec as U
+
+    prefix = f"layers.{layer}.ffn."
+    leaves = ["head"] if layer < 0 else [prefix + "shared_experts." + w for w in ("w1", "w3")] + [
+        f"{prefix}experts.{e}.{w}" for e in range(2) for w in ("w1", "w3", "w2")]
+    picks, sources = {}, {}
+    for leaf in leaves:
+        t = torch.zeros(1, 1, U.urtq_rate(3).words, dtype=torch.int16)
+        su = torch.full((16,), 0.125, dtype=torch.float16)
+        sv = -su if leaf.endswith("shared_experts.w3") else su.clone()
+        picks[leaf] = 3, {"ext.trellis": t, "su": su, "sv": sv, "urtq1": torch.tensor(U.URTQ1_MARKER, dtype=torch.int32)}, "fp16"
+        sources[leaf] = U.render_urtq1(t, su, sv, 3)
+    return picks, sources
+
+
+def cpu_plans(linear_delta=0, moe_delta=0):
+    """Run dense and top-1 expert projections on CPU. Add storage or omit one 32-byte scale vector."""
+    import torch
+    from torch.nn import functional as F
+    from prismaquant import urtq_spec as U
+
+    def resident(planes, delta):
+        return planes[:-1] if delta < 0 else planes + ([torch.empty(delta, dtype=torch.uint8)] if delta else [])
+
+    class FakeLinearPlan:
+        def __init__(self, ts, sus, svs, k2):
+            self.planes = ts + sus + svs
+            self.w = U.render_urtq1(ts[0], sus[0], svs[0], 3)
+
+        def resident_tensors(self):
+            return resident(self.planes, linear_delta)
+
+        def workspace_bytes(self, m, split):
+            return 0
+
+        def run_into(self, x, y, workspace):
+            y.copy_(F.linear(x.float(), self.w))
+
+    class FakeMoePlan:
+        def __init__(self, ts, sus, svs, _, k2, offsets, ids, h, i, topk, activation, limit):
+            assert len(ids) == 2 and len(ts) == 6 and topk == 1
+            self.tables = torch.empty(U.moe_plan_table_bytes(2, 3, 2), dtype=torch.uint8)
+            self.planes = ts + sus + svs
+            self.w, self.limit = U.render_urtq1(ts[0], sus[0], svs[0], 3), limit
+
+        def resident_tensors(self):
+            return [self.tables, *resident(self.planes, moe_delta)]
+
+        def workspace_bytes(self, m):
+            return 0
+
+        def run_into(self, x, ids, weights, y, workspace):
+            # Both experts have the same three projections. The top-1 weight scales the output.
+            h = F.linear(x.float(), self.w)
+            z = F.silu(h.clamp_max(self.limit)) * h.clamp(-self.limit, self.limit)
+            y.copy_(weights * F.linear(z, self.w))
+
+    def swiglu(g, u, limit):
+        c, d = g.clamp_max(limit), u.clamp(-limit, limit)
+        return c, d, F.silu(c) * d
+
+    return SimpleNamespace(swiglu=swiglu), SimpleNamespace(Urtq1LinearPlan=FakeLinearPlan, Urtq1MoePlan=FakeMoePlan)
+
+
+@pytest.mark.parametrize("kind,delta", [("linear", 0), ("linear", 1024), ("linear", -32), ("moe", 0), ("moe", 2048), ("moe", -32)])
+def test_live_measures_resident_delta_and_rejects_byte_mismatch(kind, delta):
+    head = kind == "linear"
+    picks, sources = parity_cells(-1 if head else 2)
+    sweep, ext = cpu_plans(**{kind + "_delta": delta})
+    live = K.live(sweep, picks, sources.__getitem__, "cpu", 7.0, 1, ext)
+    measured = [row["resident_delta"] for row in live["linear"].values()]
+    if not head:
+        measured.append(live["moe"]["resident_delta"])
+    assert measured == ([delta] if head else [0, 0, delta])
+    doc = dict(live=live, resident_delta_bytes=measured, native_fallback=[], rates=dict.fromkeys(picks, 3))
+    with pytest.raises(ValueError, match="resident delta") if delta else nullcontext():
+        D.check_live(kind, doc, [[leaf, 3, True] for leaf in picks], LIMITS, head=head)
+
+
+@pytest.fixture
+def run_parity(tmp_path, monkeypatch):
+    """Read a pinned marker. Run the real render guard, live checks, bundle and receipt reader on CPU."""
+    import torch
+    from prismaquant import urtq_encode_fast as Q
+
+    env = dict(WSC_HOST="sparky", WSC_IMAGE_ID="image", WSC_WHEEL_SHA=A)
+    budget = D.booking(True, **bounds(12, 16))
+    memory = dict(sample(28), budget=budget)
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr(K, "_environment", lambda: env)
+    monkeypatch.setattr(K, "gpu_memory", lambda *args: memory)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    guard, live = K._guard_render_chunked, K.live
+
+    def run(layer=-1, drift=None, swap=False, device="cpu"):
+        picks, sources = parity_cells(layer)
+        rows, tensors, reads = [], {}, []
+        for leaf, (rate, planes, scale) in picks.items():
+            fmt = format_urtq_name(rate)
+            record = dict(rel_frob=0., max_row_rel_frob=0., reasons=[]) | (drift or {})
+            rows.append(dict(leaf=leaf, rate=rate, format=fmt, scale_dtype=scale, admitted=True, proxy_error=0., guard=record))
+            tensors.update({f"{leaf}|{fmt}.{k}": v for k, v in planes.items()})
+        if swap:
+            sources[rows[1]["leaf"]] = sources[rows[0]["leaf"]]
+        marker = put(tmp_path / "part.json", dict(rows=rows))
+        unit = dict(memory, unit=dict(id="unit", layer=layer), peak_bytes=5 * GIB, wall_s=1., cells=[[leaf, 3, True] for leaf in picks],
+                    markers={"part.json": marker["sha256"]}, files={"part.safetensors": dict(tensors_sha256=A)})
+        spec = dict(layer=layer, units=dict(unit=put(tmp_path / "unit.json", unit)), guard=GUARD, family="spark", limits=LIMITS,
+                    policy=dict(sparky=dict(kind="spark", stages=["parity"])), hosts=dict(spark=dict(image_id="image", wheel_sha256=A)))
+        config = dict(hidden_size=16, vocab_size=16, num_experts_per_tok=1, swiglu_limit=7.)
+        common = SimpleNamespace(Q=Q, leaves=lambda *_: {x: (x, 0, (16, 16), x) for x in sources},
+                                 read_tensors=lambda *_: tensors, artifact_name=lambda x: "lm_head" if x == "head" else x)
+        sweep, ext = cpu_plans()
+        phase = "guard"
+
+        def fp32(leaf_spec, dev):
+            reads.append((phase, leaf_spec[0], dev))
+            return sources[leaf_spec[0]]
+
+        def cpu_guard(common, ref, t, su, sv, rate, dev):
+            assert dev == device
+            return guard(common, ref, t, su, sv, rate, "cpu")
+
+        def cpu_live(sweep, picks, source, dev, limit, topk, ext):
+            nonlocal phase
+            phase = "live"
+            assert dev == device
+            return live(sweep, picks, source, "cpu", limit, topk, ext)
+
+        monkeypatch.setattr(K, "_attach", lambda spec: (common, sweep))
+        monkeypatch.setattr(K, "_open_source", lambda *_: (config, SimpleNamespace(fp32=fp32)))
+        monkeypatch.setattr(K, "_guard_render_chunked", cpu_guard)
+        monkeypatch.setattr(K, "live", cpu_live)
+        K.parity(spec, tmp_path, SimpleNamespace(span=nullcontext), device=device, ext=ext)
+        return D.read(tmp_path / "parity.json"), reads
+    return run
+
+
+@pytest.mark.parametrize("field", ["rel_frob", "max_row_rel_frob"])
+def test_parity_record_tolerance(run_parity, field):
+    for delta in (0., 5e-4):
+        doc, _ = run_parity(drift={field: delta})
+        assert doc["stored_guard_checked"] == 1 and doc["live"]["linear"]["head"]["source_rel"] == 0.
+    with pytest.raises(ValueError, match=r"\[\] .*against the record"):
+        run_parity(drift={field: 0.005})
+
+
+def test_parity_binds_each_leaf_to_its_source(run_parity):
+    doc, _ = run_parity(layer=0)
+    assert {leaf: row["source_rel"] for leaf, row in doc["live"]["linear"].items()} == {
+        "layers.0.ffn.shared_experts.w1": 0., "layers.0.ffn.shared_experts.w3": 0.}
+    with pytest.raises(ValueError, match=r"stored render layers\.0\.ffn\.shared_experts\.w3 .*against the record"):
+        run_parity(layer=0, swap=True)
+
+
+@pytest.mark.parametrize("layer,expected", [(-1, "cpu"), (0, "cuda:0")])
+def test_parity_source_device_for_guard_and_live(run_parity, layer, expected):
+    doc, reads = run_parity(layer=layer, device="cuda:0")
+    dense = ["head"] if layer < 0 else ["layers.0.ffn.shared_experts.w1", "layers.0.ffn.shared_experts.w3"]
+    guarded = dense if layer < 0 else dense + [f"layers.0.ffn.experts.{e}.{w}" for e in (0, 1) for w in ("w1", "w3", "w2")]
+    assert sorted(reads) == sorted([("guard", x, expected) for x in guarded] + [("live", x, expected) for x in dense])
+    assert doc["stored_guard_checked"] == len(guarded)
+
+
 def test_optional_dense_memory_bounds_rebalance_keeps_routed_encode_unchanged(world):
     """Optional memory_bounds['dense'] rebalances Spark dense H=18/U=18 (36 GiB booked) without
     lowering routed expert encode VRAM (20 GiB) or breaking recipes without a 'dense' key."""
