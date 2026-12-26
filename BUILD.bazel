@@ -2467,18 +2467,12 @@ pq_py_library(
     srcs = [
         "tools/tessera_fleet/dispatch_model.py",
     ],
-    data = [
-        "prismaquant/export_partition.py",
-        "tools/tessera_fleet/dispatch_model.py",
-    ],
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
-        ":prismaquant/flux_jobs",
         ":prismaquant/tessera_export_lane",
         ":tools/__init__",
         ":tools/tessera_fleet/__init__",
-        ":tools/tessera_fleet/common",
         ":tools/tessera_fleet/model_worker",
     ],
 )
@@ -3138,21 +3132,6 @@ pq_py_library(
         ":prismaquant/__init__",
         ":tools/__init__",
         "@pq_pip//pytest",
-    ],
-)
-
-pq_py_library(
-    name = "tools/g3job/g3_submit",
-    srcs = [
-        "tools/g3job/g3_submit.py",
-    ],
-    data = [
-        "tools/g3job/g3_progress_launch.py",
-        "tools/g3job/g3_submit.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/flux_jobs",
     ],
 )
 
@@ -4060,9 +4039,8 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/flux_jobs",
         ":prismaquant/quality_prefill_contract",
-        ":prismaquant/quality_prefill_flux",
+        ":prismaquant/quality_prefill_records",
         ":prismaquant/staged_manifest",
     ],
 )
@@ -5203,20 +5181,6 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/format_registry",
         ":prismaquant/serving_profiles",
-    ],
-)
-
-pq_py_library(
-    name = "tools/tessera_fleet/common",
-    srcs = [
-        "tools/tessera_fleet/common.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/tessera_campaign_rows",
-        ":tools/__init__",
-        ":tools/tessera_fleet/__init__",
-        ":tools/tessera_fleet/model_worker",
     ],
 )
 
@@ -8077,7 +8041,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/native_results",
         ":prismaquant/quality_prefill_contract",
-        ":prismaquant/quality_prefill_flux",
+        ":prismaquant/quality_prefill_records",
     ],
 )
 
@@ -9407,6 +9371,28 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/quality_prefill_records",
+    srcs = [
+        "prismaquant/quality_prefill_records.py",
+    ],
+    data = [
+        "prismaquant/quality_prefill_records.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/digests",
+        ":prismaquant/file_identity",
+        ":prismaquant/flux_jobs",
+        ":prismaquant/native_results",
+        ":prismaquant/quality_prefill_contract",
+        ":prismaquant/schemas",
+        ":prismaquant/staged_launch",
+        ":prismaquant/staged_manifest",
+    ],
+)
+
+pq_py_library(
     name = "archive/pq_experiments_2026-11-09/experiments/pq183_lfm_bound",
     srcs = [
         "archive/pq_experiments_2026-11-09/experiments/pq183_lfm_bound.py",
@@ -10340,22 +10326,6 @@ pq_py_library(
         ":prismaquant/pact_v2_block",
         ":prismaquant/tessera_formats",
         "@pq_pip//tessera_quant",
-    ],
-)
-
-pq_py_library(
-    name = "tools/prepare_stageb_after_capture",
-    srcs = [
-        "tools/prepare_stageb_after_capture.py",
-    ],
-    data = [
-        "tools/prepare_stageb_after_capture.py",
-        "tools/resolve_tessera_dev_pin.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-        ":prismaquant/flux_jobs",
     ],
 )
 
@@ -13308,6 +13278,23 @@ pq_py_library(
     deps = [
         ":archive/gridbook_lane_2026-09-02/tools/dsv4_ldlq_burn",
         ":tools/__init__",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/g3_dag",
+    srcs = [
+        "prismaquant/g3_dag.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/dag_flux_backend",
+        ":prismaquant/dag_graph",
+        ":prismaquant/dag_protocol",
+        ":prismaquant/digests",
+        ":prismaquant/g3_v2",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/quality_stage",
     ],
 )
 
@@ -18518,6 +18505,7 @@ pq_py_library(
         ":prismaquant/dag_worker_telemetry",
         ":prismaquant/digests",
         ":prismaquant/fleet_defaults",
+        ":prismaquant/g3_dag",
         ":prismaquant/io_buffers",
         ":prismaquant/io_engine",
         ":prismaquant/ngram_source",
@@ -19822,28 +19810,6 @@ pq_py_library(
         ":archive/gridbook_lane_2026-09-02/prismaquant/nvfp4_cb_footprint",
         ":prismaquant/__init__",
         ":prismaquant/measure_quant_cost",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/quality_prefill_flux",
-    srcs = [
-        "prismaquant/quality_prefill_flux.py",
-    ],
-    data = [
-        "prismaquant/quality_prefill_flux.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/digests",
-        ":prismaquant/file_identity",
-        ":prismaquant/flux_jobs",
-        ":prismaquant/native_results",
-        ":prismaquant/quality_prefill_contract",
-        ":prismaquant/schemas",
-        ":prismaquant/staged_launch",
-        ":prismaquant/staged_manifest",
     ],
 )
 
