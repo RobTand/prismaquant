@@ -58,7 +58,7 @@ def _by_file(mapping):
     return shards
 
 
-def _layout(header, keys):
+def _shard_layout(header, keys):
     return {key: [row["dtype"], row["shape"], end - start] for key, row in header.items()
             if key in keys for start, end in [row["data_offsets"]]}
 
@@ -74,7 +74,7 @@ def _tensor_layout(root, mapping, keys, sizes=None):
     for name, names in _by_file(mapping).items():
         if selected := keys & names:
             header = _shard_header(root / name, names, sizes[name] if sizes is not None else None)
-            layout.update(_layout(header, selected))
+            layout.update(_shard_layout(header, selected))
     return layout
 
 
@@ -365,7 +365,7 @@ def _shared_layout(shared, sizes):
     layout = {}
     for name, keys in shards.items():
         path = Path(shared["files"][name]["source"])
-        layout.update(_layout(_shard_header(path, keys, sizes[name]), keys))
+        layout.update(_shard_layout(_shard_header(path, keys, sizes[name]), keys))
     if "payload_bytes" in shared:
         require(sum(row[2] for row in layout.values()) == shared["payload_bytes"], "shared table layout differs")
     return layout
