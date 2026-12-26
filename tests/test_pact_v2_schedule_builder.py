@@ -16,13 +16,13 @@ from prismaquant.digests import DIRECT_ASCII_STRICT, bytes_sha256hex
 from prismaquant.pact_exact_v2 import CoverageError, Limits, select_latency_aware_frontier_point, solve_pact_v2
 from prismaquant.pact_v2_binder import (
     OperatorUse, PhysicalSchedule, PinnedFile, WorkloadCaps, WorkloadSpec, decode_workload,
-    ReplayBindingCache, _published_point, canonical_json,
+    ReplayBindingCache, _published_point, canonical_json, solve_and_publish_v2,
 )
 from prismaquant.pact_v2_schedule_builder import (
     BlockTopology, EdgeTopology, ModelTopology, assemble_commingling_receipt, build_physical_schedule,
     build_sequential_topology, write_physical_schedule,
 )
-from tests.pact_v2_fixtures import BF, D, FP4, FP8, PHASES, op_row, pin, receipt_fixture, register
+from tests.pact_v2_fixtures import BF, D, FP4, FP8, PHASES, historical_frontier_inputs, op_row, pin, receipt_fixture, register
 
 A, B, C = BF + "_R1024", FP4 + "_R896", BF + "_R832"
 CANDIDATES = (("a", A), ("b", B))
@@ -32,6 +32,14 @@ FIXED_FRAME = ("adapter", A)
 def observation(mean, **changes):
     return dict(mean_ms=mean, ci95_ms=[mean, mean], matched_aa_q95_ms="0.01",
                 evidence="trials", aa_evidence="trials") | changes
+
+
+def pin_census(root, inputs, backings):
+    scope = inputs["scope"]
+    census = pin(root, "census", dict(scope_sha256=ComminglingScope.parse(scope).digest(),
+                 modules={k: op["modules"] for k, op in scope["operators"].items()}, backings=backings))
+    inputs["evidence"]["resident_tensors"] = dict(path=census.path.name, byte_count=census.path.stat().st_size, sha256=census.sha256)
+    inputs.update(inventory_basis="resident_tensors", resident_inventory=[r | {"evidence": "resident_tensors"} for r in backings])
 
 
 def case(root, *, hybrid=False, ranks=1, block_menus=None, candidate_formats=CANDIDATES):
@@ -84,9 +92,6 @@ def case(root, *, hybrid=False, ranks=1, block_menus=None, candidate_formats=CAN
                                          byte_count=(30 if fmt == A else 18) + rank))
                     shared[rank].append(owner | {"tensor": "table"})
         backings.append(dict(rank=rank, backing="common", byte_count=7, owners=shared[rank]))
-    census = pin(root, "census", dict(scope_sha256=ComminglingScope.parse(scope).digest(),
-                 modules={k: op["modules"] for k, op in scope["operators"].items()}, backings=backings))
-    evidence["resident_tensors"] = dict(path=census.path.name, byte_count=census.path.stat().st_size, sha256=census.sha256)
     boundaries, checkpoints, sites = [], [], []
     for p in PHASES:
         for edge_id in sorted({e.edge_id for e in topology.edges}):
@@ -103,9 +108,9 @@ def case(root, *, hybrid=False, ranks=1, block_menus=None, candidate_formats=CAN
                 prefix = f"{rank}/{tag}" if rank else tag
                 sites.append(dict(phase=p, site="branch", readers=[f"{prefix}/shared", f"{prefix}/routed"],
                                   aliases=["q", "q"], observation=observation("-0.04")))
-    receipt_args = dict(scope=scope, ticks_per_ms=100, evidence=evidence, inventory_basis="resident_tensors",
-                        resident_inventory=[r | {"evidence": "resident_tensors"} for r in backings],
+    receipt_args = dict(scope=scope, ticks_per_ms=100, evidence=evidence,
                         boundary_rows=boundaries, site_rows=sites, checkpoint_rows=checkpoints)
+    pin_census(root, receipt_args, backings)
     schedule_args = dict(topology=topology, b2_losses=losses, wire_bytes=wire, isolated_phase_ms=isolated,
                          candidate_formats=candidate_formats, byte_scope="pact_v2_served_window_frame_bytes")
     return receipt_args, schedule_args
@@ -141,7 +146,28 @@ def optimum(**inputs):
     return published, bound.problem.loss_scale
 
 
+DECODE_BATCH = WorkloadSpec("step", 4, ((1, 2), (4, 3), (8, 1)), decode_only=True)
+DECODE_TIMES = (("1.3", "2.6", "5.2"), (1, 2, 4))
+
+
 def decode_batch_solve_inputs(root):
+    """Give the differential solver a PQX menu with the same loss boundary as the offline case."""
+    inputs = historical_frontier_inputs(root, ("weight",))
+    schedule = inputs["schedule"].read_json()
+    for option, loss, times in zip(schedule["blocks"][0], (199, 200), DECODE_TIMES, strict=True):
+        option.update(loss=loss, phase_ms={str(m): ms for (m, _), ms in zip(DECODE_BATCH.active, times, strict=True)})
+    return dict(schedule=pin(root, "decode", schedule), workload=DECODE_BATCH,
+                caps=replace(inputs["caps"], latency_ms=6), objective="workload_ms")
+
+
+@pytest.mark.parametrize("tolerance, rate", [("1/199", 3), ("1/200", 4)])
+def test_pqx_decode_batch_loss_boundary(tmp_path, tolerance, rate):
+    doc = solve_and_publish_v2(**decode_batch_solve_inputs(tmp_path), goal="frontier", max_loss_rel=tolerance)
+    point, = (p for p in doc["points"] if p["point_id"] == doc["selected_point_id"])
+    assert point["assignment"] == {"weight": f"EXL3_K{rate}"}
+
+
+def offline_decode_inputs(root):
     raw = receipt_fixture(root)
     scope = raw["scope"]
     scope["phases"] = {f"B{batch}": dict(M=batch, batch_size=batch, context_length=2048) for batch in (1, 4, 8)}
@@ -149,7 +175,7 @@ def decode_batch_solve_inputs(root):
     fast = candidate_format(B, NVFP4_T2)
     options = (("bf16", A), ("native", fast))
     isolated = {}
-    for (tag, fmt), family, times in zip(options, (BF, FP4), (("1.3", "2.6", "5.2"), (1, 2, 4)), strict=True):
+    for (tag, fmt), family, times in zip(options, (BF, FP4), DECODE_TIMES, strict=True):
         key = f"{tag}/proj"
         op = op_row(family, "proj", ("proj",), (1024 if fmt == A else 896,))
         if fmt == fast:
@@ -162,11 +188,7 @@ def decode_batch_solve_inputs(root):
     backings = [dict(rank=0, backing=key, byte_count=size,
                      owners=[dict(operator=key, module="proj", tensor="weight")])
                 for key, size in (("bf16/proj", 40), ("native/proj", 24))]
-    census = pin(root, "decode", dict(scope_sha256=ComminglingScope.parse(scope).digest(),
-                 modules={key: ["proj"] for key in scope["operators"]}, backings=backings))
-    raw["evidence"]["resident_tensors"] = dict(path=census.path.name, byte_count=census.path.stat().st_size,
-                                                 sha256=census.sha256)
-    raw.update(inventory_basis="resident_tensors", resident_inventory=[b | {"evidence": "resident_tensors"} for b in backings])
+    pin_census(root, raw, backings)
     raw.pop("schema")
     raw.pop("fused_models")
     raw["ticks_per_ms"] = 100
@@ -178,12 +200,11 @@ def decode_batch_solve_inputs(root):
                                     candidate_formats=options, byte_scope="fixture frame bytes")
     return dict(receipt=source, expected_scope=scope,
                 schedule=write_physical_schedule(built, root / "schedule.json"),
-                workload=WorkloadSpec("step", 4, ((1, 2), (4, 3), (8, 1)), decode_only=True),
-                caps=WorkloadCaps(20, (40,), None, 6), objective="workload_ms")
+                workload=DECODE_BATCH, caps=WorkloadCaps(20, (40,), None, 6), objective="workload_ms")
 
 
 def test_decode_batch_weights_select_and_replay_the_native_lane(tmp_path):
-    inputs = decode_batch_solve_inputs(tmp_path)
+    inputs = offline_decode_inputs(tmp_path)
     result, bound, launches = offline_solve(**inputs, goal="frontier")
     pick, pure = select_latency_aware_frontier_point(result, max_loss_rel=Fraction(1, 199))
     fast, slow = (_published_point(result.points[i], bound, launches) for i in (pick, pure))
@@ -200,7 +221,7 @@ def test_decode_batch_weights_select_and_replay_the_native_lane(tmp_path):
 
 @pytest.mark.parametrize(("invalid_ms", "reason"), [(None, "missing isolated"), (0, "positive active phase")])
 def test_latency_selection_refuses_unpriced_decode_batch(tmp_path, invalid_ms, reason):
-    inputs = decode_batch_solve_inputs(tmp_path)
+    inputs = offline_decode_inputs(tmp_path)
     schedule = inputs["schedule"].read_json()
     timing = schedule["blocks"][0][1]["phase_ms"]
     if invalid_ms is None:
@@ -586,10 +607,6 @@ def test_tp_site_expansion_binds_repeated_rank0_reader_labels_by_occurrence(tmp_
         dict(rank=1, backing="1/m1", byte_count=10, owners=[dict(operator="1/a/m1", module="m1", tensor="weight")]),
         dict(rank=1, backing="1/m2", byte_count=10, owners=[dict(operator="1/a/m2", module="m2", tensor="weight")]),
     ]
-    census = pin(tmp_path, "census_tp_rep", dict(scope_sha256=ComminglingScope.parse(scope).digest(),
-                 modules={k: op["modules"] for k, op in scope["operators"].items()}, backings=backings))
-    evidence = wire["evidence"] | {"resident_tensors": dict(path=census.path.name, byte_count=census.path.stat().st_size,
-                                                            sha256=census.sha256)}
     site_rows = [
         dict(phase=p, site="dup", readers=["a/shared", "a/shared"], aliases=["q", "q"], observation=observation("-0.02"))
         for p in PHASES
@@ -598,10 +615,9 @@ def test_tp_site_expansion_binds_repeated_rank0_reader_labels_by_occurrence(tmp_
         for p in PHASES
     ]
     ckpt_rows = [dict(phase=p, active_set=[BF], observation=observation("0")) for p in PHASES]
-    _, receipt = open_receipt(tmp_path, dict(scope=scope, ticks_per_ms=100, evidence=evidence,
-                                             inventory_basis="resident_tensors",
-                                             resident_inventory=[r | {"evidence": "resident_tensors"} for r in backings],
-                                             site_rows=site_rows, checkpoint_rows=ckpt_rows))
+    inputs = dict(scope=scope, ticks_per_ms=100, evidence=wire["evidence"], site_rows=site_rows, checkpoint_rows=ckpt_rows)
+    pin_census(tmp_path, inputs, backings)
+    _, receipt = open_receipt(tmp_path, inputs)
     block = BlockTopology(0, "g", "m1", ("u1",), "q", "shared",
                           additional_readers=(OperatorUse("shared", "m2", ("u2",)),),
                           sites={p: (("dup", ("shared", "shared"), ("q", "q")),) for p in PHASES})
@@ -630,11 +646,7 @@ def test_large_stock_passthrough_and_fixed_frame_share_storage(tmp_path, ranks):
         # The fixed adapter and each selected block also own this same seven-byte backing.
         next(b for b in backings if b["rank"] == rank and b["backing"] == "common")["owners"].append(
             owner | {"tensor": "shared"})
-    census = pin(tmp_path, "large_census", dict(scope_sha256=ComminglingScope.parse(scope).digest(),
-        modules={k: op["modules"] for k, op in scope["operators"].items()}, backings=backings))
-    observations["evidence"]["resident_tensors"] = dict(path=census.path.name, sha256=census.sha256,
-                                                         byte_count=census.path.stat().st_size)
-    observations["resident_inventory"] = [row | {"evidence": "resident_tensors"} for row in backings]
+    pin_census(tmp_path, observations, backings)
     source, receipt = open_receipt(tmp_path, observations)
     topology = replace(tables.pop("topology"), fixed_resident=(13 + ngram_bytes // ranks,) * ranks,
                        fixed_wire_manifest={"adapter": A})
@@ -659,15 +671,7 @@ def test_fixed_manifest_multi_rung_full_census_solves_replays_and_refuses_tamper
     backings = [{k: v for k, v in row.items() if k != "evidence"} for row in observations["resident_inventory"]]
     backings.append(dict(rank=0, backing="extra/adapter", byte_count=99,
                          owners=[dict(operator="extra", module="adapter", tensor="weight")]))
-    census = pin(tmp_path, "census_multi_fixed", dict(
-        scope_sha256=ComminglingScope.parse(scope).digest(),
-        modules={k: op["modules"] for k, op in scope["operators"].items()},
-        backings=backings,
-    ))
-    observations["evidence"]["resident_tensors"] = dict(
-        path=census.path.name, byte_count=census.path.stat().st_size, sha256=census.sha256
-    )
-    observations["resident_inventory"] = [row | {"evidence": "resident_tensors"} for row in backings]
+    pin_census(tmp_path, observations, backings)
     source, receipt = open_receipt(tmp_path, observations)
 
     built = build_physical_schedule(receipt=receipt, **tables)
@@ -757,16 +761,8 @@ def test_binder_checks_decoded_fixed_bytes_and_tp_fixed_owner_rung_agreement(tmp
     backings2 = [{k: v for k, v in r.items() if k != "evidence"} for r in obs2["resident_inventory"]]
     backings2.append(dict(rank=1, backing="fixed1_r832/adapter", byte_count=5,
                           owners=[dict(operator="fixed1_r832", module="adapter", tensor="weight")]))
-    census2 = pin(tmp_path / "tp2", "census_tp2_fixed", dict(
-        scope_sha256=ComminglingScope.parse(scope2).digest(),
-        modules={k: op["modules"] for k, op in scope2["operators"].items()},
-        backings=backings2,
-    ))
-    obs2["evidence"]["resident_tensors"] = dict(
-        path=census2.path.name, byte_count=census2.path.stat().st_size, sha256=census2.sha256
-    )
-    obs2["resident_inventory"] = [r | {"evidence": "resident_tensors"} for r in backings2]
-    src2, rcpt2 = open_receipt(tmp_path / "tp2", obs2)
+    pin_census(tp2_root, obs2, backings2)
+    src2, rcpt2 = open_receipt(tp2_root, obs2)
     built2 = build_physical_schedule(receipt=rcpt2, **tables2)
     mismatched_owners = [["fixed0", "adapter"], ["fixed1_r832", "adapter"], ["output", "lm_head"]]
     bad_tp_pin = pin(tmp_path / "tp2", "bad_tp_fixed", dict(built2.schedule, fixed_owners=mismatched_owners))
