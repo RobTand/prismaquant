@@ -170,16 +170,16 @@ def b2_case(seed=17, idle=(4,)):
     return fit, weights, renders, windows
 
 
-def b2_shards(fit, renders, windows, weights, *, rows=False, mask=None, order=(2, 0, 1), menus=(W, A8, A4), **options):
+def b2_shards(fit, renders, windows, weights, *, rows=False, mask=None, order=(2, 0, 1), menus=(W, A8, A4), identity="draw", **options):
     ranges = batch_row_ranges(SEQUENCES, 2, weights)
     parts = [measure_b2(fit[r.start:r.stop], {}, renders, list(menus), {}, PROBES, windows=windows[r.start:r.stop], batch=2, shard=r,
-                        sequence_rows=B2Rows(SEQUENCES, PROBES, shard=True) if rows else None,
+                        identity=identity, sequence_rows=B2Rows(SEQUENCES, PROBES, shard=True) if rows else None,
                         completion_mask=None if mask is None else mask[r.start:r.stop], **options) for r in ranges]
     return [parts[i] for i in order if i < len(parts)]
 
 
-def join(fit, renders, parts, *, rows=None, menus=(W, A8, A4), **options):
-    return measure_b2(fit, {}, renders, list(menus), {}, PROBES, parts=parts, sequence_rows=rows, **options)
+def join(fit, renders, parts, *, rows=None, menus=(W, A8, A4), identity="draw", **options):
+    return measure_b2(fit, {}, renders, list(menus), {}, PROBES, parts=parts, sequence_rows=rows, identity=identity, **options)
 
 
 def test_b2_shards_fold_to_the_serial_sum_and_rows():
@@ -249,11 +249,11 @@ def test_b2_join_refuses_repeated_missing_foreign_and_corrupted_shards():
     with pytest.raises(ValueError, match="invalid gradient count"):
         join(fit, renders, [parts[0], parts[1]._replace(seen={"p": -1}), parts[2]])
     with pytest.raises(ValueError, match="take no windows"):
-        measure_b2(fit, {}, renders, [W, A8, A4], {}, PROBES, windows=windows, parts=parts)
+        measure_b2(fit, {}, renders, [W, A8, A4], {}, PROBES, windows=windows, parts=parts, identity="draw")
     with pytest.raises(ValueError, match="splits by unit, not by sequence"):
         measure_b2(fit[:2], {}, renders, [W, A8, A4], {}, PROBES, windows=windows[:2], shard=range(2), early_stop_bounds={("p", W): 1.0})
     with pytest.raises(ValueError, match="incomplete Stage 1 window schedule"):
-        measure_b2(fit[:2], {}, renders, [W, A8, A4], {}, PROBES, windows=windows[:1], shard=range(2))
+        measure_b2(fit[:2], {}, renders, [W, A8, A4], {}, PROBES, windows=windows[:1], shard=range(2), identity="draw")
 
 
 def test_b2_join_is_a_left_fold_and_not_a_compensated_sum():
@@ -284,9 +284,9 @@ def test_whole_draw_rules_wait_for_the_join():
     menus = {"p": [W], "idle": [W]}
     held = {("p", W): renders["p", W]}
     windows = [[row for row in window if row[0] == ("p",)] for window in b2_case()[3]]
-    calls = [measure_b2(fit[r.start:r.stop], {}, held, menus, {}, PROBES, {"idle"}, windows=windows[r.start:r.stop], shard=r)
+    calls = [measure_b2(fit[r.start:r.stop], {}, held, menus, {}, PROBES, {"idle"}, windows=windows[r.start:r.stop], shard=r, identity="draw")
              for r in batch_row_ranges(SEQUENCES, 1, (1, 1))]
-    assert measure_b2(fit, {}, held, menus, {}, PROBES, {"idle"}, parts=calls)[0]["idle", W] == 0.0
+    assert measure_b2(fit, {}, held, menus, {}, PROBES, {"idle"}, parts=calls, identity="draw")[0]["idle", W] == 0.0
 
 
 def test_b2_rows_merge_refuses_a_sequence_twice_and_another_draw():
@@ -350,9 +350,9 @@ def test_sharded_stage1b_rows_select_the_serial_render(tmp_path):
     for rows in batch_row_ranges(fold.S, 2, (1, 1)):
         held = B2Rows(fold.S, fold.P, shard=True)
         fit = torch.zeros(len(rows), fold.T, dtype=torch.long)
-        parts.append(measure_b2(fit, {}, renders, menus, {}, fold.P, windows=windows[rows.start:rows.stop], shard=rows, sequence_rows=held))
+        parts.append(measure_b2(fit, {}, renders, menus, {}, fold.P, windows=windows[rows.start:rows.stop], shard=rows, sequence_rows=held, identity="draw"))
     rows = B2Rows(fold.S, fold.P)
-    got, _ = measure_b2(torch.zeros(fold.S, fold.T, dtype=torch.long), {}, renders, menus, {}, fold.P, parts=parts[::-1], sequence_rows=rows)
+    got, _ = measure_b2(torch.zeros(fold.S, fold.T, dtype=torch.long), {}, renders, menus, {}, fold.P, parts=parts[::-1], sequence_rows=rows, identity="draw")
     assert got == scores
     guard = cells[fmt]["guards"]
     fresh = {fmt: dict(cache_path=key.path, cache_size=cells[fmt]["cache_size"], guard=guard["encoder"]),
@@ -718,8 +718,8 @@ def test_b2_join_refuses_a_repeated_dropped_or_moved_visit():
         joined(fit, renders, parts, visits={"q": range(1, SEQUENCES)})
 
 
-def joined(fit, renders, parts, *, dense=None, menus=(W, A8, A4), **options):
-    return measure_b2(fit, dense or {}, renders, list(menus), {}, PROBES, parts=parts, **options)
+def joined(fit, renders, parts, *, dense=None, menus=(W, A8, A4), identity="draw", **options):
+    return measure_b2(fit, dense or {}, renders, list(menus), {}, PROBES, parts=parts, identity=identity, **options)
 
 
 def test_b2_join_drops_no_dense_window_and_keeps_the_sparse_absence():
@@ -762,12 +762,12 @@ def envelope_case(rows=True):
         return measure_b2(fit[part], {}, renders, list(menus), maxima, PROBES, decode_always_a16=True,
                           completion_mask=mask[part], batch=2, **options)
     ranges = batch_row_ranges(SEQUENCES, 2, (1, 1, 1))
-    parts = [call(r, windows=windows[r.start:r.stop], shard=r, sequence_rows=B2Rows(SEQUENCES, PROBES, shard=True) if rows else None)
+    parts = [call(r, windows=windows[r.start:r.stop], shard=r, identity="draw", sequence_rows=B2Rows(SEQUENCES, PROBES, shard=True) if rows else None)
              for r in ranges]
 
     def fold(parts, held=None, mask_of=None):
         held = held or (B2Rows(SEQUENCES, PROBES) if rows else None)
-        return measure_b2(fit, {}, renders, list(menus), maxima, PROBES, decode_always_a16=True, parts=parts,
+        return measure_b2(fit, {}, renders, list(menus), maxima, PROBES, decode_always_a16=True, parts=parts, identity="draw",
                           completion_mask=mask if mask_of is None else mask_of, sequence_rows=held)
     return parts, fold, lambda held: call(range(SEQUENCES), windows=windows, sequence_rows=held), mask
 
@@ -825,9 +825,12 @@ def test_b2_shards_bind_one_draw_and_one_wave():
     mine = b2_shards(fit, renders, windows, (1, 1, 1), order=(0, 1, 2), identity="draw-17")
     theirs = b2_shards(fit, renders, stale, (1, 1, 1), order=(0, 1, 2), identity="draw-99")
     assert joined(fit, renders, mine, identity="draw-17") == measure_b2(fit, {}, renders, [W, A8, A4], {}, PROBES, windows=windows, batch=2)
-    for parts, identity in (([mine[0], theirs[1], mine[2]], "draw-17"), (mine, "draw-99"), (mine, None)):
+    for parts, identity in (([mine[0], theirs[1], mine[2]], "draw-17"), (mine, "draw-99")):
         with pytest.raises(ValueError, match="draw, renders or activation policy"):
             joined(fit, renders, parts, identity=identity)
+    for call in (lambda: joined(fit, renders, mine, identity=None), lambda: b2_shards(fit, renders, windows, (1, 1), identity="")):
+        with pytest.raises(ValueError, match="need the identity of their draw and wave"):  # No shard can leave it out.
+            call()
     other = b2_shards(fit, renders, windows, (1, 1, 1), order=(0, 1, 2), identity="draw-17", a16_only=frozenset({"p"}))
     with pytest.raises(ValueError, match="draw, renders or activation policy"):  # Another activation policy for p.
         joined(fit, renders, other, identity="draw-17")
@@ -955,6 +958,35 @@ def test_stage1b_rows_must_sum_to_their_price(folded_case, monkeypatch):
     monkeypatch.setattr(probe, "host_rows", changed)
     with pytest.raises(ValueError, match="per-sequence B2 rows differ from their prices"):
         folded_case.run("changed")
+
+
+def test_stage1_binds_its_shards_to_the_routes_and_the_draw(stage1_case, monkeypatch):
+    """A routed unit that loses one visit in every format looks consistent. Only the route trace can show it."""
+    measure, unit, lose, named = probe.measure_b2, "model.layers.5.ffn.experts.0.down", [], []
+
+    def edited(*args, shard=None, **options):
+        part = measure(*args, shard=shard, **options)
+        if options.get("identity"):
+            named.append(options["identity"])
+        if shard is None or not lose or not part.seen.get(unit):
+            return part
+        lose.clear()
+        total = part.terms["total"]
+        n = min(len(total[unit, f]) for f in (W, A8))
+        cut = {(unit, f): total[unit, f][1:] for f in (W, A8)}
+        return part._replace(terms=part.terms | dict(total=total | cut), seen=part.seen | {unit: n - 1})
+    monkeypatch.setattr(probe, "measure_b2", edited)
+    first = stage1_case.run("experts", "whole", 1)
+    draws = set(named)
+    named.clear()
+    assert stage1_case.run("experts", "again", 1) == first and set(named) == draws and all(draws)
+    named.clear()
+    stage1_case.run("experts", "reseeded", 1, seed_base=7)
+    assert named and draws.isdisjoint(named)  # The same renders under another seed are another draw.
+    lose.append(unit)
+    with pytest.raises(ValueError, match="B2 shard visits differ from the draw"):
+        stage1_case.run("experts", "lossy", 1)
+    assert not lose
 
 
 def test_only_the_first_device_is_charged_for_the_wire_decode(stage1_case, monkeypatch):

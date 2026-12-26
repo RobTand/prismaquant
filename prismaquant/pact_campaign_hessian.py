@@ -1116,8 +1116,6 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, width, ba
                         yield from capture([g[:mid] for g in groups], indices, False)
                         yield from capture([g[mid:] for g in groups], indices, final)
                         return
-                if count > 1:
-                    raise ResourceRefusal("the smallest replicated fit pass exceeds the memory budget")
         if count > 1:  # Each worker checks its own part only. No worker starts without the whole charge.
             for v, size in zip(views, devices, strict=True):
                 reserve_allocation(v.guard.check, "before replicated fit pass", cpu_bytes=host, device_bytes=size)

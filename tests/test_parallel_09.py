@@ -793,9 +793,10 @@ def test_a_fold_error_joins_the_running_peer_and_removes_its_hooks(monkeypatch):
         ended.append(index)
     fit = torch.ones(2, 2, dtype=torch.long)
     home, peer = (linear_replica(partial(run, i), fit, proj=torch.nn.Linear(2, 2)) for i in range(2))
-    with pytest.raises(ValueError, match="one visit per forward"):
+    with pytest.raises(ValueError, match="one visit per forward") as refused:
         list(stage._fit_layers(home.model, None, fit, home.roster, {}, 1, home.guard, 1, peers=[peer]))
-    assert ended == [0, 1] and not any(r.model.proj._forward_hooks for r in (home, peer))
+    # The caller still holds the traceback, and with it the walk. So no garbage collection can end it.
+    assert refused.tb and ended == [0, 1] and not any(r.model.proj._forward_hooks for r in (home, peer))
 
 
 def test_a_failed_replica_stops_a_peer_at_its_next_batch():
@@ -1054,15 +1055,17 @@ def test_waiting_fisher_batches_stay_within_the_window_and_the_charge(tmp_path, 
             depth.append(max(max(waiting, default=0) - self.done.get(at, 0) for at, waiting in self.waiting.items()))
             held.append(storage([v for w in self.waiting.values() for rows in w.values() for _, v in rows]) + storage(self.total.sums.values()))
     monkeypatch.setattr(FisherFold, "put", watched)
-    home, *peers = fisher_replicas(model, fit, routes, count, lambda: limited_guard(1 << 40))
+    marked, charge = 1 << 40, stage._fisher_fold_charge  # Far above any workspace here, so a placement that forgets it shows.
+    monkeypatch.setattr(stage, "_fisher_fold_charge", lambda *a, **k: {side: n + marked for side, n in charge(*a, **k).items()})
+    home, *peers = fisher_replicas(model, fit, routes, count, lambda: limited_guard(1 << 50))
     fisher = stage._fit_fisher(*home[:4], 1, home.guard, peers=peers)
     assert all(torch.equal(fisher.sums[n], v) for n, v in serial.sums.items()) and fisher.sums.keys() == serial.sums.keys()
     assert folds[0].window == count and max(depth) == count - 1
     charges = [[c for c in r.guard.asked if c[0] == "Fisher contribution fold"] for r in (home, *peers)]
-    assert all(len(c) == 1 and c == charges[0] for c in charges) and max(held) <= charges[0][0][1]
+    assert all(len(c) == 1 and c == charges[0] for c in charges) and max(held) <= charges[0][0][1] - marked
     # Each later placement still holds the fold's charge beside its own.
     placed = [c for r in (home, *peers) for c in r.guard.asked if c[0] == "Fisher boundary placement"]
-    assert placed and all(c[1] >= charges[0][0][1] and c[2] >= charges[0][0][2] for c in placed)
+    assert placed and all(host >= charges[0][0][1] and device >= charges[0][0][2] for _, host, device in placed)
 
 
 def test_unequal_fisher_slices_are_cut_alike(tmp_path, monkeypatch, draw):

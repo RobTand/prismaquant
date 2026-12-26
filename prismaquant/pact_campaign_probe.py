@@ -504,7 +504,7 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
 
     With ``shard``, ``fit_ids`` holds the global rows ``shard`` and the call returns a ``B2Part``. The call that takes
     every ``parts`` folds them and applies each whole-draw rule: the envelope, coverage and nonzero cotangents.
-    ``identity`` binds the shards to one draw and one wave of renders. ``visits`` maps each routed unit to the global
+    ``identity`` binds the shards to one draw and one wave of renders: the values alone cannot show another draw. ``visits`` maps each routed unit to the global
     rows that its route trace visits. A dense owner visits every row."""
     import torch
     from .format_registry import get_format
@@ -579,6 +579,7 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
         sequence_rows.bind(fit_ids.device)
     bound = masks = None
     if shard is not None or parts is not None:
+        require(type(identity) is str and identity, "B2 shards need the identity of their draw and wave")
         bound = codec.sha256([identity, policy, decode_always_a16, sorted(unrouted & menus.keys()), sorted(unscored & menus.keys()),
                               [[n, (structures or {}).get(n), (rank_k or {}).get(n)] for n in sorted(menus)]])
         masks = tuple(codec.sha256(row) for row in completion_mask.tolist()) if decode_always_a16 else ()
