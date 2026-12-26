@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from native_dispatch_fixture import PlanEvidence
+from plan_evidence_fixture import PlanEvidence
 
 from test_dispatch_joint_quanta import campaign, records_dir
 from test_joint_dispatch_pilot import _argv, _published_pilots, _ready, _pilot_spec

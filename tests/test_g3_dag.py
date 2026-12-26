@@ -4,11 +4,18 @@ from pathlib import Path
 
 import pytest
 
-from prismaquant import dag_flux_backend as adapter, dag_telemetry as tel, g3_dag as dag, g3_v2
+from prismaquant import dag_flux_backend as adapter, dag_telemetry as tel, g3_dag as dag, g3_dag_workers, g3_v2
 from prismaquant import pact_campaign_reconcile as controller
-from tests.test_g3_quality_replay import g3_comparison_case  # noqa: F401
-from tests.test_g3_v2 import bind, make_retained_configuration, put
-from tests.test_pqx_dsv41_dag import broker  # noqa: F401
+from tests.dag_fixtures.dag_kernel import eligibility, held, trixie
+from tests.dag_fixtures.g3_quality_replay import g3_comparison_case  # noqa: F401
+from tests.dag_fixtures.g3_v2 import bind, make_retained_configuration, put
+from tests.dag_fixtures.virtual_flux_broker import VirtualFluxBroker
+
+
+@pytest.fixture
+def broker(tmp_path, monkeypatch):
+    monkeypatch.setattr(controller, "require_share", lambda _p: None)
+    return VirtualFluxBroker(tmp_path, monkeypatch, run_stage=g3_dag_workers.execute_g3)
 
 
 RESOURCES = dict(cores=4, memory_gib=8, walltime_s=600)
@@ -164,8 +171,6 @@ def test_shards_match_serial(tmp_path, broker, g3_comparison_case, count):
 
 
 def test_gpu_shards_fill_both_admitted_hosts(tmp_path, broker, doc, monkeypatch):
-    from tests.test_parallel_08 import eligibility, held, trixie
-
     ref = doc["arms"]["one"]
     pin = put(tmp_path / "gpu", dict(read(ref["path"]), device="cuda"))
     doc["arms"] = dict(one=dict(pin, shards=2), serial=pin)

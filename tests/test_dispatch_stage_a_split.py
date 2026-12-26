@@ -268,7 +268,7 @@ def test_each_row_waits_for_the_rows_it_follows(sealed, tmp_path, monkeypatch):
     fake = FakeNative(monkeypatch)
 
     def go(*names):
-        return fake.stage(round_dir, list(names))
+        return fake.stage(round_dir, list(names), load_round=split_dispatch.load_round, require_ready=split_dispatch.require_ready)
 
     with pytest.raises(SplitDispatchRefused, match="native state unavailable"):
         go(labels[0])
@@ -316,10 +316,10 @@ def test_each_row_waits_for_the_rows_it_follows(sealed, tmp_path, monkeypatch):
 
 def test_a_failed_prep_holds_the_quanta(sealed, tmp_path, monkeypatch):
     fake = FakeNative(monkeypatch)
-    fake.stage(sealed["round"], ["prep"])
+    fake.stage(sealed["round"], ["prep"], load_round=split_dispatch.load_round, require_ready=split_dispatch.require_ready)
     fake.finish(fake.submitted[-1], returncode=3)
     with pytest.raises(SplitDispatchRefused, match="failed"):
-        fake.stage(sealed["round"], [sealed["document"]["labels"][0]])
+        fake.stage(sealed["round"], [sealed["document"]["labels"][0]], load_round=split_dispatch.load_round, require_ready=split_dispatch.require_ready)
 
 
 def test_a_changed_input_refuses_every_row(sealed, tmp_path, monkeypatch):

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from native_dispatch_fixture import PlanEvidence
+from plan_evidence_fixture import PlanEvidence
 
 from prismaquant.joint_adjoint_slices import (
     checkpoint_seal_sha256, stage_a_slice, write_adjoint_slice,

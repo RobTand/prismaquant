@@ -61,7 +61,7 @@ def test_the_replaced_controllers_have_no_copy_here():
     """The scheduler of ``ws-c-multi-gpu``: its fan-out, claims, runners and launch scripts."""
     names = {p.name for root in ("prismaquant", "tools") for p in (ROOT / root).rglob("*") if p.is_file()}
     assert not names & {"dsv41_fanout.py", "dsv41_gate.py", "dsv41_dag.py", "dsv41_b2_runner.py", "dsv41_parity_runner.py", "gpu_job.sh", "submit.sh"}
-    for module in ("pqx_dsv41_dag", "pqx_dsv41_workers", "g3_dag"):
+    for module in ("pqx_dsv41_dag", "pqx_dsv41_workers", "g3_dag", "g3_dag_workers"):
         text = (ROOT / f"prismaquant/{module}.py").read_text()
         assert not any(word in text for word in ("fcntl", "submit_job", "while True", "SIGNOFF"))
 

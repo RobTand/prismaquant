@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from native_dispatch_fixture import PlanEvidence
+from plan_evidence_fixture import PlanEvidence
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 

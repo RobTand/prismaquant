@@ -28,6 +28,7 @@ PACT_CONTAINER_STAGES = PACT_CAPTURE_STAGES | PACT_PRODUCER_STAGES | PACT_SERVIN
 _wire_producer = runpy.run_path(str(Path(__file__).with_name("wire_producer_contract.py")))
 PRODUCER_IMAGE_ENV = _wire_producer["PRODUCER_IMAGE_ENV"]
 PACT_MODULE = "prismaquant.pact_campaign"
+G3_WORKER_MODULE = "prismaquant.g3_dag_workers"
 TESSERA_PINS_ROOT = Path("/mnt/shared/tessera-pins")
 TESSERA_PRODUCER_TARGET = _wire_producer["TESSERA_PRODUCER_TARGET"]
 TESSERA_CACHED_PRODUCER_TARGET = Path("/tessera-cached-producer")

@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from native_dispatch_fixture import PlanEvidence
+from plan_evidence_fixture import PlanEvidence
 
 ROOT = Path(__file__).resolve().parents[1]
 for _entry in (ROOT, ROOT / "tests", ROOT / "tools"):

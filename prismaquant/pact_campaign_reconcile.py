@@ -825,7 +825,7 @@ def _graph(docs, out, until, capacities=None, *, family=None):
     fleet = _fleet(docs, documents)
     launcher = _worker_launcher(profile, fleet)
     if family is g3_dag:
-        return g3_dag.graph(docs, out, until, capacities, fleet=fleet, documents=documents, launcher=launcher, store=CampaignStore)
+        return g3_dag.g3_graph(docs, out, until, capacities, fleet=fleet, documents=documents, launcher=launcher, store=CampaignStore)
     if family is pqx_dsv41_dag:
         return pqx_dsv41_dag.graph(docs, out, until, fleet, documents, launcher, CampaignStore)
     revisions = check.mapping(profile.get("revisions", {}), where="execution.revisions")
@@ -1600,7 +1600,7 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
                 from .pqx_dsv41_workers import execute_dsv41
                 evidence["memory"] = execute_dsv41(pqx_dsv41_dag.attempt_spec(request), output, telemetry)
             elif stage in g3_dag.STAGES:
-                g3_dag.execute(stage, request["spec"], output, telemetry)
+                run_stage(stage, request["spec"], output, telemetry)
             else:
                 with telemetry.span("compute"):
                     _execute(run_stage, stage, request["spec"], output)
@@ -1733,7 +1733,7 @@ def _family(spec, until):
     targets = family.TARGETS if family else TARGETS
     until = until or ("g3_measure" if family is g3_dag and not doc.get("comparisons") else targets[-1])
     require(until in targets, f"{until} is not a target of {schema}")
-    raw, docs = (family.recipe if family else _recipe)(spec, until)
+    raw, docs = (g3_dag.g3_recipe if family is g3_dag else family.recipe if family else _recipe)(spec, until)
     return raw, docs, partial(_graph, family=family) if family else _graph, until, targets
 
 

@@ -1,14 +1,12 @@
 """Offline G3 validation nodes for the fleet campaign controller."""
-import inspect
 from pathlib import Path
 import re
-import socket
 
 from .dag_flux_backend import fleet_capacity
 from .dag_graph import CampaignGraph, Node, stage_of
 from .dag_protocol import ResourceReq, check, eligible_hosts_for
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
-from .pact_campaign_io import campaign_json, campaign_label, host_fleet, pinned_bytes, read_pin, require, write
+from .pact_campaign_io import campaign_json, campaign_label, read_pin, require
 
 SCHEMA = "prismaquant.g3_campaign.v1"
 TARGETS = ("g3_preflight", "g3_measure", "g3_compare")
@@ -17,27 +15,17 @@ MANIFEST = "G3_MANIFEST.json"
 RESULT = "result.json"
 
 
-def _pin(base, ref):
+def _g3_pin(base, ref):
     require(check.mapping(ref, where="G3 pin").keys() == {"path", "sha256"}, "expected a G3 file pin")
     return dict(path=str((base / check.string(ref["path"], where="path")).resolve(strict=True)),
                 sha256=check.sha256(ref["sha256"], where="G3 pin"))
 
 
-def _read(ref):
+def _g3_read(ref):
     return read_pin(Path("/"), ref)
 
 
-class _Measurement:
-    """Supply the authenticated bytes to the G3 comparison reader."""
-
-    def __init__(self, ref):
-        self.ref = ref
-
-    def read_bytes(self):
-        return pinned_bytes(Path("/"), self.ref)
-
-
-def recipe(path, until):
+def g3_recipe(path, until):
     raw = Path(path).read_bytes()
     doc, base = campaign_json(raw), Path(path).parent
     require(until in TARGETS and doc.get("schema") == SCHEMA, "unknown G3 schema or target")
@@ -46,21 +34,21 @@ def recipe(path, until):
     require(doc.keys() <= allowed, "unknown G3 recipe section")
     profile = check.mapping(doc.get("execution", {}), where="execution")
     if "path" in profile:
-        profile = _read(_pin(base, profile))
+        profile = _g3_read(_g3_pin(base, profile))
     require(profile.keys() <= {"python", "commit", "resources", "cpu_resources", "eligible_hosts", "host_eligibility",
                                "max_concurrent", "max_concurrent_per_placement", "max_retries",
                                "revisions"}, "unknown G3 execution setting")
     if "host_eligibility" in profile:
         refs = profile["host_eligibility"]
-        profile["host_eligibility"] = [_pin(base, r) for r in (refs if isinstance(refs, list) else [refs])]
+        profile["host_eligibility"] = [_g3_pin(base, r) for r in (refs if isinstance(refs, list) else [refs])]
     tasks = {}
     for name, item in check.mapping(doc.get("arms"), where="arms").items():
         campaign_label(name)
         fields = dict(check.mapping(item, where=name))
         count = check.integer(fields.pop("shards", 1), where="shards", minimum=1)
         resources = check.mapping(fields.pop("resources", {}), where=f"{name}.resources")
-        ref = _pin(base, fields)
-        config = _read(ref)
+        ref = _g3_pin(base, fields)
+        config = _g3_read(ref)
         require(config.get("schema") == "prismaquant.g3_v2/1" and
                 re.fullmatch(r"(cpu|cuda)(:[0-9]+)?", config.get("device", "")), "expected a G3 v2 config and device")
         tasks[name] = dict(config=ref, shards=count, device=config["device"], resources=resources)
@@ -74,7 +62,7 @@ def recipe(path, until):
     return raw, dict(execution=profile, tasks=tasks, comparisons=comparisons)
 
 
-def graph(docs, out, until, capacities, *, fleet, documents, launcher, store):
+def g3_graph(docs, out, until, capacities, *, fleet, documents, launcher, store):
     profile = docs["execution"]
     inventory = capacities or fleet_capacity(fleet)
     revisions = profile.get("revisions", {})
@@ -144,74 +132,10 @@ def graph(docs, out, until, capacities, *, fleet, documents, launcher, store):
         return dict(spec, inputs=refs)
 
     require(until in nodes and not revisions.keys() - nodes.keys(), "unknown G3 target or revision")
-    return CampaignGraph(nodes, root=Path(out) / "objects", prepare=prepare, accept=accept, store=store)
+    return CampaignGraph(nodes, root=Path(out) / "objects", prepare=prepare, accept=accept_g3, store=store)
 
 
-def _measure(stage, spec, output, config, telemetry):
-    from . import g3_v2 as runner, quality_stage as quality
-
-    task = spec["task"]
-    preflight = stage == "g3_preflight"
-    count = task["shards"]
-    if count > 1:
-        require(callable(getattr(runner, "join_g3", None)) and "shard" in inspect.signature(runner.measure_g3).parameters,
-                "sharded G3 requires Pkg 11 measure_g3(shard=...) and join_g3")
-    path = output / RESULT
-    if preflight:
-        facts = runner.preflight_g3(config)
-        require(count <= facts["population"]["windows"], "more shards than G3 windows")
-    elif stage == "g3_shard":
-        shard = runner.measure_g3(config, path, shard=(spec["index"], count))
-        telemetry.work(tokens=sum(len(row["kl"]) for _, row in shard["units"]))
-        return shard
-    elif count > 1:
-        facts = runner.join_g3(config, path, list(map(_read, spec["inputs"])))
-    else:
-        facts = runner.measure_g3(config, path)
-    if not preflight:
-        telemetry.work(tokens=facts["population"]["positions"])
-    metrics = facts.pop("metrics", {})
-    result = dict(facts, schema=quality.SCHEMA, stage="g3_v2", artifacts=facts.get("artifacts", []),
-                  configuration=dict(task["config"], schema=config["schema"]),
-                  measurement=dict(status="preflight" if preflight else "succeeded", error=None,
-                                   metric_kind=quality.STAGES["g3_v2"][1], metrics=metrics),
-                  gate=quality.evaluate_criteria(metrics, None if preflight else config.get("criteria")))
-    return result
-
-
-def execute(stage, spec, output, telemetry):
-    output.mkdir()
-    if "qualified_host" in spec:
-        host = socket.gethostname().split(".")[0]
-        require(host == spec["qualified_host"] and host in host_fleet(Path("/"), spec["host_eligibility"]),
-                "G3 worker host differs")
-    inputs, task = spec["inputs"], spec.get("task")
-    with telemetry.span("compute"):
-        if "labels" in spec:
-            for ref in inputs:
-                record = _read(ref)
-                for artifact in record.get("artifacts", []):
-                    require(file_sha256hex(artifact["path"]) == artifact["sha256"], "G3 array digest differs")
-            result = dict(schema="prismaquant.g3_manifest.v1", stage=stage,
-                          results=dict(zip(spec["labels"], inputs, strict=True)))
-        elif stage == "g3_compare":
-            from .g3_v2 import _compare_g3
-            arms = _read(inputs[0])["results"]
-            refs = [arms[spec["pair"][k]] for k in ("pick", "baseline")]
-            result = dict(pair=spec["pair"], measurements=refs, report=_compare_g3(map(_Measurement, refs)))
-        else:
-            config = _read(task["config"])
-            result = _measure(stage, spec, output, config, telemetry)
-    if task and stage != "g3_shard":
-        from .quality_stage import verify_result
-        with telemetry.span("verify"):
-            verify_result(result, config, config_sha256=task["config"]["sha256"])
-    write(output, MANIFEST if "labels" in spec else RESULT, codec.encoded(result))
-    if gate := result.get("gate"):
-        require(gate["status"] != "failed", f"G3 criteria failed: {gate['failures']}")
-
-
-def accept(stage, spec, output):
+def accept_g3(stage, spec, output):
     path = output / (MANIFEST if "labels" in spec else RESULT)
     result = campaign_json(path.read_bytes())
     refs = dict(result=dict(path=str(path), sha256=file_sha256hex(path)))

@@ -45,6 +45,8 @@ def host_stage_command(stage, operands, *, environ, executable):
         if not (Path(tree) / "tessera/__init__.py").is_file():
             raise ValueError("missing pinned Tessera package")
         env["PYTHONNOUSERSITE"] = "1"
+        if len(operands) == 5 and operands[0] == "--worker" and operands[1].startswith("g3_"):
+            return [executable, "-B", "-m", _spec["G3_WORKER_MODULE"], *operands[1:]], env
     return [executable, "-B", "-m", _spec["PACT_MODULE"], stage, *operands], env
 
 

@@ -9605,6 +9605,22 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/g3_dag_workers",
+    srcs = [
+        "prismaquant/g3_dag_workers.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/g3_dag",
+        ":prismaquant/g3_v2",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_campaign_reconcile",
+        ":prismaquant/quality_stage",
+    ],
+)
+
+pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/tools/dsv4_ldlq_burn",
     srcs = [
         "archive/gridbook_lane_2026-09-02/tools/dsv4_ldlq_burn.py",
@@ -13292,9 +13308,7 @@ pq_py_library(
         ":prismaquant/dag_graph",
         ":prismaquant/dag_protocol",
         ":prismaquant/digests",
-        ":prismaquant/g3_v2",
         ":prismaquant/pact_campaign_io",
-        ":prismaquant/quality_stage",
     ],
 )
 

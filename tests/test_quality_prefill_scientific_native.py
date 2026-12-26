@@ -5,7 +5,7 @@ import hashlib
 import pytest
 
 from prismaquant import quality_prefill_contract as sc, quality_prefill_records as pf
-from test_quality_prefill_records import phase_records_fixture, measurement
+from tests.dag_fixtures.quality_prefill_records import measurement, phase_records_fixture
 
 
 @pytest.fixture

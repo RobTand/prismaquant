@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from native_dispatch_fixture import PlanEvidence
+from plan_evidence_fixture import PlanEvidence
 
 from prismaquant.joint_campaign_ledger import seal_quantum_record
 import torch
