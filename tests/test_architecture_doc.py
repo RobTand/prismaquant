@@ -619,10 +619,11 @@ def test_tail_veto_default_on_with_kl_max_is_documented():
 
 def test_each_architecture_diagram_is_present():
     diagrams = [block.partition("```")[0] for block in _doc().split("```mermaid")[1:]]
-    topics = ("Bounded same-box spool", "incremental_probe", "dsv41_b2_decision", "Sampled campaign costs",
+    topics = ("Bounded same-box spool", "[1/4] incremental_probe", "dsv41_b2_decision", "Sampled campaign costs",
               "registry 1", "artifact containers")
     assert len(diagrams) == len(topics)
-    assert all(sum(topic in diagram for diagram in diagrams) == 1 for topic in topics)
+    for topic in topics:
+        assert sum(topic in diagram for diagram in diagrams) == 1, topic
     dag, = (diagram for diagram in diagrams if "dsv41_b2_decision" in diagram)
     assert all(name in dag for name in ("dsv41_capture", "dsv41_depth_gate", "dsv41_encode", "dsv41_b2_pilot", "dsv41_b2 joins"))
 
