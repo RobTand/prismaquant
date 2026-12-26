@@ -38510,9 +38510,11 @@ and sha256. A same-box read (below) checks the size and the sha256 of every
 byte it reads. A new attempt writes into a new spool namespace and never
 opens a previous attempt's files, and PrismaBuild discards an unacknowledged
 group when it retires the namespace. A crash that tears a local file
-therefore fails a check; it never lands. Every other writer of an exact
-entry, and a spool-less owner, still fsyncs file and directory. On Stage B
-row 029, the fsyncs were about 50 s of the writer's 105 s.
+therefore fails a check; it never lands. Every other exact writer syncs
+each file before linking it. Only unpublished working generations without
+produced output defer the directory sync. They verify and sync the entry
+directory once before a checkpoint names their entries. On Stage B row
+029, the fsyncs were about 50 s of the writer's 105 s.
 
 **Reads.** `StreamedBoundaryArtifacts.prefetch` splits a window's
 references into the ones this box holds and the rest. The held ones are read

@@ -74,7 +74,7 @@ class SerializedEntryDigest:
 
 
 def write_activation_cache_entry(cache_dir, name, inputs, *, source="perturbed_x",
-                                 durable=False, serialized_digest=None,
+                                 durable=False, sync_directory=True, serialized_digest=None,
                                  preallocate_bytes=None, directory_fd=None, writer_identities=None, **metadata):
     """Atomically store already-selected rows without changing their precision."""
     import os
@@ -112,7 +112,7 @@ def write_activation_cache_entry(cache_dir, name, inputs, *, source="perturbed_x
             os.link(temporary.name, path.name, src_dir_fd=directory_fd,
                     dst_dir_fd=directory_fd, follow_symlinks=False)
             os.unlink(temporary.name, dir_fd=directory_fd)
-            if durable:
+            if durable and sync_directory:
                 os.fsync(directory_fd)
             if serialized_digest is not None:
                 serialized_digest.writer_file_identity = file_stat_signature(os.fstat(handle.fileno()))
@@ -124,7 +124,7 @@ def write_activation_cache_entry(cache_dir, name, inputs, *, source="perturbed_x
         # destination created after the initial existence check.
         os.link(temporary, path, follow_symlinks=False)
         temporary.unlink()
-    if durable:
+    if durable and sync_directory:
         directory = os.open(path.parent, os.O_RDONLY)
         try:
             os.fsync(directory)

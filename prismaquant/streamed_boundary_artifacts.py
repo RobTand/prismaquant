@@ -312,6 +312,7 @@ class StreamedBoundaryArtifacts:
         self.directory = None
         self._readonly = False
         self._published = False
+        self._entry_directory_identity = None
         self._references = {}
         self._slots = {}
         self._forward_inputs = {}
@@ -850,13 +851,7 @@ class StreamedBoundaryArtifacts:
         self._cotangents = cotangents
 
     def watch_progress(self, reporter):
-        """Report each published entry to ``joint_run_progress``, or to nothing.
-
-        Publication is where a unit becomes durable, so progress advances only
-        after verified publication, never on write intent. The
-        reporter is optional so a legacy or standalone caller keeps today's
-        behaviour byte for byte.
-        """
+        """Report each entry to the optional reporter only after verified publication."""
         self._progress = reporter
 
     def _entry_identity(self, reference):
@@ -946,10 +941,19 @@ class StreamedBoundaryArtifacts:
                     boundary_index=boundary_index, probe_index=probe_index,
                     group_size=self._produced_plan["group_size"]))
         write_directory = self.directory / "entries"
-        write_identity = self._entry_directory_identity if self._produced is not None else None
         if self._local_output_spool is not None:
             with self.observe_wait("boundary-write"):
                 write_directory, write_identity = self._local_output_spool.writer_directory(produced_group["batch_id"])
+        else:
+            if self._entry_directory_identity is None:
+                from .staged_manifest import open_directory
+                descriptor = open_directory(str(write_directory.absolute()), create=True)
+                try:
+                    info = os.fstat(descriptor)
+                    self._entry_directory_identity = (info.st_dev, info.st_ino)
+                finally:
+                    os.close(descriptor)
+            write_identity = self._entry_directory_identity
         self._reserve(nbytes)
         torch = _this.torch
         try:
@@ -960,7 +964,8 @@ class StreamedBoundaryArtifacts:
                 reference = write_exact_activation_cache_entry(write_directory, name, tensor,
                     identity=identity, max_tensor_bytes=nbytes, max_file_bytes=file_limit,
                     preallocate=self._local_output_spool is not None,
-                    durable=self._local_output_spool is None, directory_identity=write_identity)
+                    durable=self._local_output_spool is None, directory_identity=write_identity,
+                    sync_directory=(self._published or self._produced is not None))
                 if self._local_output_spool is not None:
                     # ``read_back`` keeps the group's local copy after its
                     # export lands, for this box's own reads (PQ #1110).
@@ -1725,31 +1730,40 @@ class StreamedBoundaryArtifacts:
     def await_checkpoint_references(self, references):
         """Wait until every referenced own entry is durable at its origin.
 
-        A referenced checkpoint (PQ #1036) names the owner's canonical entry
-        paths. Through a local output spool those land after verified copy
-        publication; the checkpoint's manifest is
-        written only after that, so a checkpoint that exists names only
-        durable files. Without a spool the entries were written in place.
-        Returns the seconds waited; with a spool they also accumulate in
-        ``checkpoint_reference_wait_s``.
+        Sync working entry names once before the checkpoint names them.
+        Wait for verified copies from a spool. Only a spool records
+        ``checkpoint_reference_wait_s`` in the owner's telemetry.
         """
-        import time
-
         started = time.monotonic()
         batches = []
+        sync_entries = False
         for reference in references:
             self._entry_identity(reference)
-            if self._local_output_spool is None and self._produced is None:
-                continue
             _key, group = self._produced_group_for(reference)
             if group is None and self._local_output_spool is None:
-                continue  # Not produced here; its existing input authority owns the bytes.
+                # The source of a borrowed input owns its bytes.
+                sync_entries |= (
+                    not self._published
+                    and self._references.get(reference.name) == reference
+                    and reference not in self._forward_inputs
+                )
+                continue
             if group is None:
                 raise RuntimeError(
                     f"referenced checkpoint entry {reference.name} is in no "
                     "produced group")
             if group["batch_id"] not in batches:
                 batches.append(group["batch_id"])
+        if sync_entries:
+            from .staged_manifest import open_directory
+            if self._entry_directory_identity is None:
+                raise RuntimeError("missing working entry directory identity")
+            descriptor = open_directory(str((self.directory / "entries").absolute()),
+                                        identity=self._entry_directory_identity)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
         if self._local_output_spool is not None:
             for batch_id in batches:
                 # On the export's own state, never a clock (PQ #1110).

@@ -42,10 +42,24 @@ def test_every_overrun_warns_without_the_deleted_tolerance_api(tmp_path, monkeyp
         {'nodeid': 'tests/test_example.py::test_one', 'seconds': 1.2, 'budget_seconds': 1}]
 
 
+@pytest.mark.parametrize('value, expected', [
+    (None, 600), ('', 600), ('  ', 600), ('bad', 600), ('1.5', 600), ('0', 600), ('-1', 600),
+    ('1', 1), ('15', 1), ('60', 40), ('300', 280), ('900', 600),
+])
+def test_pytest_timeout_seconds(value, expected):
+    environ = {} if value is None else {'TEST_TIMEOUT': value}
+    assert runner.pytest_timeout_seconds(environ) == expected
+
+
+@pytest.mark.parametrize('timeout, expected', [(None, '--timeout=600'), ('300', '--timeout=280')])
 @pytest.mark.parametrize('record_mode', [None, 'record'])
 @pytest.mark.parametrize('exit_status', [0, 1, 124])
 def test_budget_policy_preserves_real_verdict_and_executes_once(tmp_path, monkeypatch, capsys,
-                                                              record_mode, exit_status):
+                                                              record_mode, exit_status, timeout, expected):
+    if timeout is None:
+        monkeypatch.delenv('TEST_TIMEOUT', raising=False)
+    else:
+        monkeypatch.setenv('TEST_TIMEOUT', timeout)
     junit = report(tmp_path, failed=exit_status == 1)
     outputs = tmp_path / 'outputs'
     scratch = tmp_path / 'scratch'
@@ -73,6 +87,7 @@ def test_budget_policy_preserves_real_verdict_and_executes_once(tmp_path, monkey
     monkeypatch.setattr(runner.subprocess, 'run', execute)
     assert runner.main() == exit_status
     assert len(calls) == 1
+    assert [arg for arg in calls[0] if arg.startswith('--timeout=')] == [expected]
     if exit_status == 0:
         inventory = json.loads((outputs / 'inventory.json').read_text())
         assert inventory['budget_warnings'] == [
