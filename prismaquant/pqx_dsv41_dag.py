@@ -780,8 +780,9 @@ def part_memory(doc, here):
     memory = check_memory(doc, doc["budget"])
     sweep, _ = load(here / file, doc["files"][file])
     peaks = sweep["peaks"]
-    need(0 < peaks["conservative_uma"] <= BUDGET and 0 < sweep["wall_s"] <= SOFT_S
-         and peaks["cuda_reserved"] <= memory["gpu_envelope_bytes"] and peaks["maxrss"] <= memory["rss_bytes"],
+    cuda, rss, total = (check.integer(peaks.get(k), where=k, minimum=1) for k in ("cuda_reserved", "maxrss", "conservative_uma"))
+    need(total == cuda + rss <= BUDGET and 0 < sweep["wall_s"] <= SOFT_S
+         and cuda <= memory["gpu_envelope_bytes"] and rss <= memory["rss_bytes"],
          f"{part['name']}: sweep limits or memory evidence")
     return sweep, dict(memory, host=host, peak_bytes=peaks["conservative_uma"], wall_s=sweep["wall_s"])
 

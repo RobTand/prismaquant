@@ -26669,6 +26669,8 @@ A change to the limits applies to new attempts. It does not invalidate accepted 
   The controller binds it to the job, host and attempt and saves it in the terminal pin. The larger of the worker
   and final peaks must fit H. On UMA the larger peak plus the full U must fit the booking.
   The depth gate checks unit and parity records again. The B2 pilot checks both pinned parts and their sweep files.
+  The sweep must give positive integer bytes for CUDA reservation and peak RSS. Their sum must equal
+  `conservative_uma` and must not exceed 36 GiB.
   Missing evidence, an inconsistent charge or an overrun stops expansion. A successful Flux exit alone cannot release work.
 
 **Paired L2 check (Astra condition 4).** When the plan includes L2, set `encode.paired_l2` to a file pin

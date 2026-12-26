@@ -757,6 +757,18 @@ def test_pilot_rechecks_both_pinned_sweeps_and_memory_before_expansion(tmp_path)
             D.b2_pilot(spec, tmp_path)
 
 
+@pytest.mark.parametrize("field", ["cuda_reserved", "maxrss", "conservative_uma"])
+@pytest.mark.parametrize("value", [-1, 0, True, 1.0, 3 * GIB, 6 * GIB])
+def test_pilot_rejects_invalid_sweep_peaks(tmp_path, field, value):
+    peaks = dict(cuda_reserved=4 * GIB, maxrss=GIB, conservative_uma=5 * GIB)
+    peaks[field] = value
+    sweep = put(tmp_path / "sweep", dict(peaks=peaks, wall_s=1))
+    doc = dict(sample(36), budget=D.booking(True, **bounds(16, 20)), env=dict(WSC_HOST="sparky"),
+               part=dict(name="first", layers=None), sweep="sweep", files=dict(sweep=sweep["sha256"]))
+    with pytest.raises(ValueError, match=f"{field}|sweep limits"):
+        D.part_memory(doc, tmp_path)
+
+
 def test_a_depth_receipt_without_a_routed_or_dense_measurement_is_refused(judged):
     """Astra WS-C R2 P1-2. A receipt that rejected its own experts had no MoE plan and passed."""
     lost = deepcopy(judged.doc)  # The attack of the audit: mark each w2 cell rejected, drop the MoE plan, keep the rest consistent.
