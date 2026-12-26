@@ -26658,6 +26658,7 @@ If a host stops before cleanup, check its local `/var/tmp/pq-dsv41-state` agains
 - The pool holds hard links to the accepted files. Its form is that of `pqx_b2_pool.read_pool`.
   Each unit requires a digest before the reader opens its record. It uses the rows from the verified marker read.
 - The release decision requires exactly a path and a SHA-256 pin before the first read.
+  The solve writer adds `byte_count` to its copy receipt. Export removes only that field before it checks the pin.
   A CPU stage verifies it before the first forward job of B2. The recipe, decision, workers and pool
   reader require the `b2_fit` draw, Rademacher probes and numeric temperature 1.
 - `prismaquant/pqx_dsv41_workers.py` runs in the pinned container. The sweep numerics and the encoder package of the

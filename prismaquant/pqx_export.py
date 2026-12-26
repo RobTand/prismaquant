@@ -184,7 +184,8 @@ def export_pqx_arm(spec, base, output):
     arm, assignment = verify_arm(summary, root, plan, spec["arm"])
     require(arm["use"] == "release" or spec.get(arm["use"]) is True, f"arm {spec['arm']} has the use {arm['use']}, so its export must say {arm['use']}: true")
     (point,), (costs,) = arm["points"].values(), (read_pin(root, ref) for ref in plan["sensitivity"])
-    require(summary["decision"]["sha256"] == inputs["b2_pool"]["decision"]["sha256"] and read_decision(root, summary["decision"], plan, inputs["plan_inputs"]["sha256"]) == costs["evidence"],
+    decision = {k: v for k, v in summary["decision"].items() if k != "byte_count"}
+    require(decision["sha256"] == inputs["b2_pool"]["decision"]["sha256"] and read_decision(root, decision, plan, inputs["plan_inputs"]["sha256"]) == costs["evidence"],
             "the decision record does not approve these prices")
     require(spec["source_sha256"]["sha256"] == inputs["b2_pool"]["source_sha256"]["sha256"], "the approved solve is for another source_sha256")
     source, pool = Path(spec.get("model", plan["model"])), base / spec["pool"]

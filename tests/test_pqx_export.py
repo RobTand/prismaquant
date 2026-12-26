@@ -457,6 +457,7 @@ def test_a_forged_summary_or_file_of_a_solve_is_refused(solved, capsys):
         (lambda d: d["runtime"].update(commit="0" * 40), tier, "priced with the pinned runtime"),
         (lambda d: d["inputs"].pop("runtime"), tier, "priced with the pinned runtime"),
         (lambda d: d["decision"].update(sha256=sha(b"other")), tier, "the decision record does not approve these prices"),
+        (lambda d: d["decision"].update(unknown=True), tier, "decision needs a SHA-256 pin"),
         (lambda d: d["inputs"]["b2_pool"]["source_sha256"].update(sha256=sha(b"other")), tier, "the approved solve is for another source_sha256"),
     ]
     for change, arm, pattern in cases:

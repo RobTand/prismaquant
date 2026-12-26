@@ -378,6 +378,9 @@ def test_a_solve_needs_the_pinned_decision_draw_and_capture(tmp_path, capsys):
     for field in ("decision", "draw", "capture_manifest", "source_tensors", "source_sha256", "receipts"):
         with pytest.raises(ValueError, match="b2_pool needs a decision"):
             costs(tmp_path, docs, **{field: []}) if field == "receipts" else pool_prices(tmp_path, {k: v for k, v in pool.items() if k != field}, None, None)
+    for ref in (dict(path="absent", sha256=None), dict(pool["decision"], byte_count=1)):
+        with pytest.raises(ValueError, match="decision needs a SHA-256 pin"):
+            costs(tmp_path, docs, decision=ref)
     with pytest.raises(ValueError, match="SHA-256 mismatch"):  # A changed record under the old pin.
         costs(tmp_path, docs, decision=dict(path="decision.json", sha256="0" * 64))
     doc = write(tmp_path, "raw_costs.json", codec.encoded(costs(tmp_path, docs)))
