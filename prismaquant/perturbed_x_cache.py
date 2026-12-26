@@ -310,8 +310,8 @@ def write_exact_activation_cache_entry(cache_dir, name, inputs, *, identity,
         if _activation_file_signature(path) != signature:
             raise RuntimeError("exact activation entry changed during publication")
         if release_file_pages:
-            release_activation_cache_file_pages(path, expected_stat=published_stat,
-                                                durable=durable)
+            # The writer already synced this inode or owns a provisional spool (activation_cache_io.py:360).
+            release_activation_cache_file_pages(path, expected_stat=published_stat, durable=False)
         return ExactActivationReference(str(path), name, encoded, tuple(inputs.shape),
             str(inputs.dtype), nbytes, signature[2], digest.hexdigest(), signature)
     except BaseException as error:

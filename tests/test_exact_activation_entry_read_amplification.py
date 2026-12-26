@@ -175,9 +175,14 @@ def test_unproved_exact_reader_keeps_default_fsync(tmp_path, monkeypatch, local)
     assert calls == ['file']
 
 
-def test_exact_reference_follows_writer_fsyncs(tmp_path, monkeypatch):
+@pytest.mark.parametrize('release_file_pages', [False, True])
+def test_exact_reference_follows_writer_fsyncs(tmp_path, monkeypatch, release_file_pages):
     events = []
-    fsync = os.fsync
+    fsync, advise = os.fsync, os.posix_fadvise
+
+    def advised(*args):
+        advise(*args)
+        events.append('posix_fadvise')
 
     def synced(descriptor):
         result = fsync(descriptor)
@@ -185,16 +190,17 @@ def test_exact_reference_follows_writer_fsyncs(tmp_path, monkeypatch):
         return result
 
     def reference(*args):
-        assert events == ['file', 'directory']
         value = ExactActivationReference(*args)
         events.append(value)
         return value
 
     monkeypatch.setattr(os, 'fsync', synced)
-    with monkeypatch.context() as patch:
-        patch.setattr('prismaquant.perturbed_x_cache.ExactActivationReference', reference)
-        ref = _write(tmp_path, 'published', torch.arange(8, dtype=torch.float32))
-    assert events == ['file', 'directory', ref]
+    monkeypatch.setattr(os, 'posix_fadvise', advised)
+    monkeypatch.setattr(perturbed_x_cache, 'ExactActivationReference', reference)
+    ref = _write(tmp_path, 'published', torch.arange(8, dtype=torch.float32),
+                 release_file_pages=release_file_pages)
+    expected = ['file', 'directory', 'posix_fadvise'] if release_file_pages else ['file', 'directory']
+    assert events == [*expected, ref]
     assert isinstance(ref, ExactActivationReference)
     assert hashlib.sha256(Path(ref.path).read_bytes()).hexdigest() == ref.sha256
 
