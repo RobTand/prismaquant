@@ -388,6 +388,8 @@ def test_restart_preserves_pilots_but_enforces_new_bulk_limit(world, broker):
     for limits in world.execution["memory_bounds"]["encode"].values():
         limits["host_limit_bytes"] = 5 * GIB - 1
     world.execution["resources"]["memory_gib"] = 9
+    preview = controller.run_campaign(world.recipe(), world.tmp / "out", until="dsv41_depth_gate", dry_run=True)
+    assert preview["missing"] == []
     result = campaign(world, broker, "dsv41_encode")
     for name, attempt in pilot["attempts"].items():
         assert result["attempts"][name]["pin"] == attempt["pin"]
