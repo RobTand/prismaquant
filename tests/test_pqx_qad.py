@@ -1,4 +1,5 @@
 """CPU only. One worker and one child use at most 1 GiB. Uses synthetic shards only."""
+import errno
 import json
 import math
 import os
@@ -877,6 +878,59 @@ def _check_release(dst, receipt):
         digest(b"fixed").upper() + "  tokenizer", *(f"{digest((dst.parent / n).read_bytes())}  {n}" for n in names)]
 
 
+@pytest.mark.parametrize("dtype", [HALF, torch.bfloat16, torch.float32, torch.int32])
+def test_tensor_bytes_keep_only_the_logical_values(dtype):
+    x = torch.arange(-8, 8).reshape(4, 4).to(dtype)
+    for view in (x[1, 2], x[1:3], x[1:, ::2].T):
+        expected = b"".join(bytes(v.clone().untyped_storage()) for v in view.flatten())
+        assert qad._qad_tensor_bytes(view) == expected
+
+
+def test_refresh_preserves_utf8_names(tmp_path):
+    src, dst = tmp_path / "sums", tmp_path / "new"
+    src.write_bytes((digest(b"old") + "  modèle\n").encode())
+    qad.refresh_checkpoint_sums(src, dst, {"modèle": digest(b"new")})
+    assert dst.read_bytes() == (digest(b"new") + "  modèle\n").encode()
+    assert qad.read_checkpoint_sums(dst) == {"modèle": digest(b"new")}
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_required_source_manifest_is_independent_of_destination(tmp_path, paired):
+    arms = _release_arms(tmp_path)
+    source = tmp_path / "unlisted"
+    source.write_bytes(arms["selected"][0].read_bytes())
+    arms["selected"] = (source, *arms["selected"][1:])
+    before = _tree(tmp_path)
+    with pytest.raises(ValueError, match="missing SHA256SUMS at"):
+        if paired:
+            qad.fit_selected_and_uniform_arms(arms, require_sha256sums=True)
+        else:
+            qad.fit_output_scales(*arms["selected"], require_sha256sums=True)
+    assert _tree(tmp_path) == before
+
+
+def test_arm_directory_aliases_share_one_stage_and_manifest(tmp_path):
+    arms = _release_arms(tmp_path, shared=True)
+    src, dst, *args = arms["control"]
+    alias = dst.parent / ".." / dst.parent.name
+    arms["control"] = (src, alias / dst.name, *args)
+
+    def check_stage(fn, tasks):
+        stage, = dst.parent.glob("*.stage")
+        assert all(task[1].parent.samefile(stage) for task in tasks)
+        return map(fn, tasks)
+
+    receipts = qad.fit_selected_and_uniform_arms(arms, ordered_map=check_stage)
+    for name, (_, path, *_) in arms.items():
+        _check_release(path, receipts[name])
+    link = tmp_path / "link"
+    link.symlink_to(dst.parent)
+    arms["control"] = (src, link / dst.name, *args)
+    with pytest.raises(OSError) as error:
+        qad.fit_selected_and_uniform_arms(arms)
+    assert error.value.errno == errno.ELOOP
+
+
 @pytest.mark.parametrize("destination", ["selected", "control", "scratch"])
 def test_fit_output_scales_checks_source_and_refreshes_only_the_destination(tmp_path, destination):
     arms = _release_arms(tmp_path)
@@ -886,6 +940,7 @@ def test_fit_output_scales_checks_source_and_refreshes_only_the_destination(tmp_
     scratch.mkdir()
     dst = scratch / "copy" if destination == "scratch" else arms[destination][1]
     receipt = qad.fit_output_scales(src, dst, ratios, shapes)
+    assert dst.stat().st_mode & 0o777 == 0o644
     assert receipt.before_sha256 == digest(before[Path(src.name)])
     if src != dst:
         assert _tree(src.parent) == before
@@ -921,17 +976,19 @@ def test_both_release_arms_publish_verified_checksums_before_the_pair(tmp_path, 
     assert json.loads(pair.read_bytes()).keys() == arms.keys()
 
 
-@pytest.mark.parametrize("failure", ["single", "control", "second_sums", "pair"])
+@pytest.mark.parametrize("failure", ["single", "control", "second_sums", "pair", "interrupt"])
 def test_release_rename_failure_restores_every_byte_and_removes_stages(tmp_path, monkeypatch, failure):
     arms = _release_arms(tmp_path)
     selected, control = (arm[1] for arm in arms.values())
     target = {"single": selected.parent / "SHA256SUMS", "control": control,
-              "second_sums": selected.parent / "SHA256SUMS",
+              "second_sums": selected.parent / "SHA256SUMS", "interrupt": control,
               "pair": selected.with_name(f".{selected.name}.pair.json")}[failure]
     before, replace = _tree(tmp_path), os.replace
 
     def fail(source, dst, **kwargs):
-        if dst == target:
+        if dst == target and (failure != "interrupt" or not str(source).endswith(".old")):
+            if failure == "interrupt":
+                replace(source, dst, **kwargs)
             raise OSError("rename failure")
         replace(source, dst, **kwargs)
 
@@ -979,11 +1036,13 @@ def test_release_rechecks_the_source_pin_after_the_workers_return(tmp_path):
     assert _tree(tmp_path) == before
 
 
-@pytest.mark.parametrize("scratch", [False, True])
+@pytest.mark.parametrize("scratch", [False, True, "no manifests"])
 def test_bad_reload_preserves_the_old_destination(tmp_path, monkeypatch, scratch):
     arms = _release_arms(tmp_path)
     src, _, ratios, shapes = arms["selected"]
     dst = tmp_path / "old" if scratch else arms["control"][1]
+    if scratch == "no manifests":
+        (src.parent / "SHA256SUMS").unlink()
     dst.write_bytes(b"old")
     before, rewrite = _tree(tmp_path), qad.rewrite_trellis_scales_safetensors
 
@@ -1035,3 +1094,26 @@ def test_scratch_fits_need_no_manifest_and_refuse_non_boolean_flags(tmp_path):
             fit(*args, require_sha256sums=0)
         fit(*args)
     assert not list(tmp_path.rglob("SHA256SUMS"))
+
+
+def test_committed_pair_does_not_report_cleanup_as_a_failed_fit(tmp_path, monkeypatch):
+    arms = _release_arms(tmp_path, shared=True)
+    unlink, flock = Path.unlink, qad.fcntl.flock
+
+    def cleanup(path, **kwargs):
+        if path.suffix == ".old":
+            raise OSError("obsolete link")
+        assert path.suffix != ".pending"
+        unlink(path, **kwargs)
+
+    def lock(fd, flags):
+        assert flags != qad.fcntl.LOCK_EX
+        flock(fd, flags)
+
+    monkeypatch.setattr(Path, "unlink", cleanup)
+    monkeypatch.setattr(qad.fcntl, "flock", lock)
+    receipts = qad.fit_selected_and_uniform_arms(arms)
+    pair, = tmp_path.rglob("*.pair.json")
+    for name, entry in json.loads(pair.read_bytes()).items():
+        _check_release(pair.parent / entry["path"], receipts[name])
+        assert entry["sha256"] == receipts[name].after_sha256

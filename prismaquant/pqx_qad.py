@@ -22,7 +22,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from .digests import DIRECT_ASCII_SPACED_LAX, IncrementalSha256, bytes_sha256hex, file_sha256hex
-from .pqx_checkpoint import read_checkpoint_sums, refresh_checkpoint_sums
+from .pqx_checkpoint import fsync_dir, read_checkpoint_sums, refresh_checkpoint_sums
 from .urtq_spec import URTQ1_MARKER, check_urtq_tensors
 from .pqx_header import check_pqx_header
 from .pqx_spec import FP16_MAX, FP16_NORMAL_MIN, LEGACY_EXT_TRELLIS_SUFFIX, MUL1_MULTIPLIER, PAD_TO, STRICT_RATES, TILE
@@ -495,10 +495,7 @@ class RewriteReceipt:
 
 def _qad_tensor_bytes(x: Tensor) -> bytes:
     _qad_require(sys.byteorder == "little", "PQX requires little-endian storage")
-    t = x.detach().contiguous().reshape(-1).view(torch.uint8)
-    if t.storage_offset() or t.numel() != t.untyped_storage().nbytes():
-        t = t.clone()
-    return bytes(t.untyped_storage())
+    return x.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
 
 
 @contextmanager
@@ -517,6 +514,7 @@ def _qad_atomic(path: Path) -> Iterator[BinaryIO]:
             scratch = Path(tmp.name)
             try:
                 yield tmp
+                os.fchmod(tmp.fileno(), 0o644)
                 tmp.flush()
                 os.fsync(tmp.fileno())
                 tmp.close()
@@ -692,17 +690,27 @@ def _regular_destination(dst):
 def _preflight_fits(stack, paths, require_sha256sums):
     """Lock each output directory once. Pin the source digests before any worker starts."""
     _qad_require(type(require_sha256sums) is bool, "invalid require_sha256sums")
-    directories, expected, refresh, manifests = [], {}, set(), {}
+    physical, parents, expected, refresh, manifests = {}, {}, {}, set(), {}
     paired = len(paths) > 1
     for parent in sorted({dst.parent for _, dst in paths}):
         sums = parent / "SHA256SUMS"
         if not paired and not require_sha256sums and not os.path.lexists(sums):
             continue
-        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except NotADirectoryError as exc:
+            if parent.is_symlink():
+                raise OSError(errno.ELOOP, "symlink destination directory", parent) from exc
+            raise
         stack.callback(os.close, fd)
+        info = os.fstat(fd)
+        parents[parent] = physical.setdefault((info.st_dev, info.st_ino), (parent, fd))[0]
+    directories = []
+    for key in sorted(physical):
+        parent, fd = physical[key]
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         directories.append(fd)
-        if not paired or require_sha256sums or os.path.lexists(sums):
+        if not paired or require_sha256sums or os.path.lexists(parent / "SHA256SUMS"):
             refresh.add(parent)
 
     def listed(path):
@@ -716,14 +724,15 @@ def _preflight_fits(stack, paths, require_sha256sums):
     for src, dst in paths:
         _qad_require(dst.name != "SHA256SUMS", "destination overlaps SHA256SUMS")
         _regular_destination(dst)
-        if os.path.lexists(src.parent / "SHA256SUMS"):
+        if require_sha256sums or os.path.lexists(src.parent / "SHA256SUMS"):
             expected[src] = listed(src)
-        if dst.parent in refresh:
-            listed(dst)
-    return directories, expected, refresh
+        if parents.get(dst.parent) in refresh:
+            listed(parents[dst.parent] / dst.name)
+    pinned = {parent: manifests[parent / "SHA256SUMS"] for parent in refresh}
+    return directories, expected, pinned, [parents.get(dst.parent, dst.parent) / dst.name for _, dst in paths]
 
 
-def _verify_source(src, receipt, expected):
+def _check_source_digest(src, receipt, expected):
     _qad_require(src not in expected or receipt.before_sha256 == expected[src], f"SHA256SUMS mismatch for {src}")
 
 
@@ -731,23 +740,24 @@ def fit_output_scales(src_path: PathLike, dst_path: PathLike, ratios: Mapping[st
                       logical_shapes: Mapping[str, tuple[int, int]], *, require_sha256sums: bool = False) -> RewriteReceipt:
     """Verify the source and the reloaded output before publishing a release shard and its checksum."""
     src, dst = Path(src_path), Path(dst_path)
-    with ExitStack() as stack:
-        directories, expected, refresh = _preflight_fits(stack, [(src, dst)], require_sha256sums)
-        if not expected and not refresh:
-            return _rewrite_output_scales(src, dst, ratios, logical_shapes)
+    with ExitStack() as stack, ExitStack() as cleanup:
+        directories, expected, refresh, _ = _preflight_fits(stack, [(src, dst)], require_sha256sums)
         staged = dst.with_name(f".{uuid4().hex}.staged")
-        stack.callback(staged.unlink, missing_ok=True)
+        cleanup.callback(staged.unlink, missing_ok=True)
         receipt = _rewrite_output_scales(src, staged, ratios, logical_shapes)
-        _verify_source(src, receipt, expected)
+        _check_source_digest(src, receipt, expected)
         _qad_require(file_sha256hex(staged) == receipt.after_sha256, "the receipt differs from the staged file")
         if refresh:
             sums = dst.parent / "SHA256SUMS"
             pending = staged.with_suffix(".sums")
-            stack.callback(pending.unlink, missing_ok=True)
-            refresh_checkpoint_sums(sums, pending, {dst.name: receipt.after_sha256})
+            cleanup.callback(pending.unlink, missing_ok=True)
+            refresh_checkpoint_sums(sums, pending, {dst.name: receipt.after_sha256}, expected=refresh[dst.parent])
             _publish_together({staged: dst, pending: sums}, directories)
         else:
+            _regular_destination(dst)
             os.replace(staged, dst)
+            fsync_dir(dst.parent)
+        cleanup.pop_all()
         return receipt
 
 
@@ -793,23 +803,27 @@ def _publish_together(files: Mapping[Path, Path], directories: list[int]) -> Non
             with suppress(FileNotFoundError):
                 os.link(dst, kept[staged])
         for staged, dst in files.items():
-            os.replace(staged, dst)
             done.append(staged)
+            os.replace(staged, dst)
         for fd in directories:
             os.fsync(fd)
         done.clear()
     except BaseException:
-        for staged in reversed(done):
-            if kept[staged].exists():
-                os.replace(kept[staged], files[staged])
-            else:
-                files[staged].unlink()
+        while done:
+            staged = done[-1]
+            if not staged.exists():
+                if kept[staged].exists():
+                    os.replace(kept[staged], files[staged])
+                else:
+                    files[staged].unlink(missing_ok=True)
+            done.pop()
         raise
     finally:
         # Never delete the last recovery link after a failed restore.
         for staged, old in kept.items():
             if staged not in done:
-                old.unlink(missing_ok=True)
+                with suppress(OSError):
+                    old.unlink(missing_ok=True)
 
 
 def fit_selected_and_uniform_arms(arms: Mapping[str, tuple], *, ordered_map=map,
@@ -829,12 +843,15 @@ def fit_selected_and_uniform_arms(arms: Mapping[str, tuple], *, ordered_map=map,
     _qad_require(receipt_path.resolve() not in selected | control, "pair receipt overlaps an arm")
     pending = receipt_path.with_name(f".{uuid4().hex}.pending")
     with ExitStack() as stack:
-        directories, expected, refresh = _preflight_fits(stack, paths, require_sha256sums)
-        stages = {parent: Path(stack.enter_context(TemporaryDirectory(dir=parent, prefix=".", suffix=".stage")))
-                  for parent in {dst.parent for _, dst in paths}}
-        files = {stages[dst.parent] / dst.name: dst for _, dst in paths}
+        directories, expected, refresh, destinations = _preflight_fits(stack, paths, require_sha256sums)
+        stages = {parent: Path(stack.enter_context(TemporaryDirectory(dir=parent, prefix=".", suffix=".stage",
+                                                                      ignore_cleanup_errors=True)))
+                  for parent in {dst.parent for dst in destinations}}
+        files = {stages[dst.parent] / dst.name: dst for dst in destinations}
+        _qad_require(len(files) == len(paths), "one arm writes a file of the other arm")
         tasks = tuple((name, staged, arm, pending) for (name, arm), staged in zip(arms.items(), files, strict=True))
         with pending.open("xb") as lease:
+            committed = False
             try:
                 results = list(ordered_map(_fit_arm, list(tasks)))
                 _qad_require([r[:2] for r in results] == [t[:2] for t in tasks], "the map lost, repeated or moved an arm")
@@ -844,7 +861,7 @@ def fit_selected_and_uniform_arms(arms: Mapping[str, tuple], *, ordered_map=map,
                         raise error
                 changed = {parent: {} for parent in refresh}
                 for name, staged, receipt in results:
-                    _verify_source(Path(arms[name][0]), receipt, expected)
+                    _check_source_digest(Path(arms[name][0]), receipt, expected)
                     _qad_require(file_sha256hex(staged) == receipt.after_sha256, f"the receipt of the {name} arm differs from its file")
                     dst = files[staged]
                     if dst.parent in changed:
@@ -852,7 +869,7 @@ def fit_selected_and_uniform_arms(arms: Mapping[str, tuple], *, ordered_map=map,
                 sums_files = {}
                 for parent in sorted(changed):
                     sums, target = parent / "SHA256SUMS", stages[parent] / "SHA256SUMS"
-                    refresh_checkpoint_sums(sums, target, changed[parent])
+                    refresh_checkpoint_sums(sums, target, changed[parent], expected=refresh[parent])
                     sums_files[target] = sums
                 pair = {name: dict(path=os.path.relpath(arm[1], receipt_path.parent), sha256=receipts[name].after_sha256)
                         for name, arm in arms.items()}
@@ -860,8 +877,10 @@ def fit_selected_and_uniform_arms(arms: Mapping[str, tuple], *, ordered_map=map,
                 lease.flush()
                 os.fsync(lease.fileno())
                 _publish_together({**files, **sums_files, pending: receipt_path}, directories)
+                committed = True
             finally:
                 # Stop queued work, then drain every writer accepted before a partial submission failed.
-                pending.unlink(missing_ok=True)
-                fcntl.flock(lease, fcntl.LOCK_EX)
+                if not committed:
+                    pending.unlink(missing_ok=True)
+                    fcntl.flock(lease, fcntl.LOCK_EX)
     return receipts

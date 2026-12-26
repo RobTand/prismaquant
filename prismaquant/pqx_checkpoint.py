@@ -110,10 +110,13 @@ def read_checkpoint_sums(src):
     return entries
 
 
-def refresh_checkpoint_sums(src, dst, changed):
+def refresh_checkpoint_sums(src, dst, changed, *, expected=None):
     """Keep the file order and the digests of all unchanged files, including nested files."""
-    entries = read_checkpoint_sums(src) | changed
-    dst.write_text("".join(f"{digest}  {name}\n" for name, digest in entries.items()))
+    entries = read_checkpoint_sums(src)
+    if expected is not None and (entries != expected or not changed.keys() <= entries.keys()):
+        raise ValueError(f"SHA256SUMS changed or missing entries at {src}")
+    entries.update(changed)
+    dst.write_text("".join(f"{digest}  {name}\n" for name, digest in entries.items()), encoding="utf-8")
     dst.chmod(0o644)
     fsync_file(dst)
 
