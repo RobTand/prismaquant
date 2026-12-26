@@ -73,10 +73,11 @@ def memory_sample(budget, rss, gpu, cgroup_root=None):
                 combined_bytes=peak + (gpu if budget["unified"] else 0), booked_gib=budget["booked_gib"])
 
 
-def gpu_memory(spec, common, reserved=0):
-    _, gpu, _, rss = common.C.live_memory()
+def gpu_memory(spec, common, reserved=0, sampled_rss=0):
+    _, gpu, rss, hwm = common.C.live_memory()
     budget = spec["budget"]
-    return dict(D.check_memory(memory_sample(budget, rss, max(gpu, reserved)), budget), budget=budget)
+    sample = memory_sample(budget, max(rss, hwm, sampled_rss), max(gpu, reserved))
+    return dict(D.check_memory(sample, budget), budget=budget)
 
 
 def execute(spec, output, telemetry):
@@ -1051,7 +1052,7 @@ def b2(spec, output, telemetry, device="cuda:0", request=Path("/scratch/request.
     need(last or doc.get("handoff"), "no state for the next part")
     if spec["host"]["model"] == "shared":
         check_shared(spec["pins"]["shared_source"], model)  # No shard was written while the job read it.
-    sample = gpu_memory(spec, common, doc["peaks"]["cuda_reserved"])
+    sample = gpu_memory(spec, common, doc["peaks"]["cuda_reserved"], doc["peaks"]["rss"])
     D.write_json(output / "part.json", dict(schema="dsv41.b2_part.v2", part=part, files=files, sweep=name, env=_environment(), state=dict(sha256=None if last else doc["handoff"]["sha256"], dir=spec["state_dir"]),
                                             timings=dict(setup_s=setup_s, compute_s=doc["loop_s"], tokens=doc["tokens"], peak_vram_bytes=sample["gpu_envelope_bytes"], units=1), **sample))
 

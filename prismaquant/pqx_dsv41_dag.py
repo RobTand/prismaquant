@@ -844,8 +844,10 @@ def part_memory(doc, here):
     memory = check_memory(doc, doc["budget"])
     sweep, _ = load(here / file, doc["files"][file])
     peaks = sweep["peaks"]
-    cuda, rss, total = (check.integer(peaks.get(k), where=k, minimum=1) for k in ("cuda_reserved", "maxrss", "conservative_uma"))
-    need(total == cuda + rss <= BUDGET and 0 < sweep["wall_s"] <= SOFT_S
+    cuda, hwm, total = (check.integer(peaks.get(k), where=k, minimum=1) for k in ("cuda_reserved", "maxrss", "conservative_uma"))
+    rss = max(hwm, check.integer(peaks.get("rss", 0), where="rss", minimum=0))
+    # CUDA and ru_maxrss are high-water marks. The largest VmRSS can occur before the last CUDA reservation.
+    need(max(cuda + hwm, rss) <= total <= min(cuda + rss, BUDGET) and 0 < sweep["wall_s"] <= SOFT_S
          and cuda <= memory["gpu_envelope_bytes"] and rss <= memory["rss_bytes"],
          f"{part['name']}: sweep limits or memory evidence")
     return sweep, dict(memory, host=host, peak_bytes=peaks["conservative_uma"], wall_s=sweep["wall_s"])
