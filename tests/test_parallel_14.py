@@ -1,6 +1,7 @@
 """Package 14: ordered maps, evidence read-ahead and the sorted rank inversion give the results and refusals of the serial code.
 
 The process maps live here: PQ #1294 lets only ``io_engine`` make pools in the package. No test reads a clock."""
+import ast
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import copy
@@ -798,19 +799,149 @@ def test_old_menu_and_price_answers_refuse_even_at_identical_caps():
         random_release(1, block_map=first_pass).solve(alpha=".3")
 
 
-def test_placement_and_latency_milps_request_one_thread(monkeypatch):
-    from scipy import optimize
+def test_all_highs_calls_request_one_thread():
+    """One CPU. Parse one module at a time. Include aliases and qualified calls."""
+    root = Path(__file__).resolve().parents[1]
+    targets = {"milp", "linprog", "LinearConstraint"}
+    seen = set()
+    for sources in ((root / "prismaquant").rglob("*.py"), (root / "tools").rglob("*.py")):
+        for path in sources:
+            source = path.read_text()
+            if not any(name in source for name in targets):
+                continue
+            tree = ast.parse(source, filename=str(path))
+            aliases = {a.asname: a.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+                       for a in node.names if a.asname and a.name in targets}
+            for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
+                f = call.func
+                name = f.attr if isinstance(f, ast.Attribute) else aliases.get(f.id, f.id) if isinstance(f, ast.Name) else None
+                if name not in targets:
+                    continue
+                seen.add(name)
+                where = f"{path}:{call.lineno}"
+                args = {k.arg: k.value for k in call.keywords}
+                if name == "LinearConstraint":
+                    matrix = call.args[0] if call.args else args["A"]
+                    assert isinstance(matrix, (ast.Name, ast.Attribute)) or (
+                        isinstance(matrix, ast.Call) and ast.unparse(matrix.func).split(".")[-1] in
+                        {"vstack", "csr_matrix", "csc_matrix", "coo_matrix", "tocsr", "tocsc"}), where
+                    continue
+                assert name != "milp" or "constraints" in args, where  # SciPy creates a dense default.
+                options = args.get("options")
+                assert isinstance(options, ast.Dict) and all(isinstance(k, ast.Constant) for k in options.keys), where
+                threads = dict(zip((k.value for k in options.keys), options.values)).get("threads")
+                assert isinstance(threads, ast.Constant) and type(threads.value) is int and threads.value == 1, where
+    assert seen == targets
+
+
+def _highs_cases():
     from prismaquant import pact_campaign_jobs as jobs
+    from tests.test_pact_masked_replay import HIGH, LOW, block, schedule
+    from tools.pact_masked_replay import masked_replay
 
-    solve, counts = optimize.milp, []
+    def affine_cover():
+        arms, = jobs._affine_cover([dict(a=1, b=2, c=3), dict(a=3, b=2, c=1)], "abc", 4)
+        assert arms[0] == ("a", "a") and sorted(arms[1:]) == [("b", "b"), ("c", "c")]
+        return arms
 
-    def record(*args, **kwargs):
-        counts.append(kwargs["options"]["threads"])
-        return solve(*args, **kwargs)
+    def path_cover():
+        assert jobs._path_cover(["edge"], [("a",), ("b",)], set(), 0, 1) == [("a", "b")]
 
-    monkeypatch.setattr(optimize, "milp", record)
-    choices = [Choice({"a": "lo"}, 2., 1, 1.), Choice({"a": "hi"}, 1., 2, 1.)]
-    assert water_fill({"a": choices}, 1, latency_budget_ms=1)["a"] == choices[0]
-    assert next(jobs._affine_cover([dict(a=1, b=2, c=3)], "abc", 3))[0] == ("a",)
-    assert jobs._path_cover(["edge"], [("a",), ("b",)], set(), 0, 1) == [("a", "b")]
-    assert counts == [1, 1, 1]
+    def latency():
+        choices = [Choice({"a": "lo"}, 2., 1, 1.), Choice({"a": "big"}, 1., 2, 1.), Choice({"a": "slow"}, 0., 1, 2.)]
+        assert water_fill({"a": choices}, 1, latency_budget_ms=1) == {"a": choices[0]}
+
+    def master():
+        menu = tuple(ReleaseOption(f, (("A", n),), (f,), (n,), 3 - n) for n, f in enumerate(("lo", "hi"), 1))
+        result = ReleaseMaster({"a": ReleaseBlock((menu,))}, {"lo": 1, "hi": 2}, [1], [0]).solve()
+        assert result["releases"][0]["formats"] == {"a": "lo"}
+
+    def replay():
+        result = masked_replay(schedule(block("a", (LOW, 1, 2), (HIGH, 2, 1))), [2, 3])
+        assert [r["formats"] for r in result["sharing"]["pinned"]["releases"]] == [{"a": LOW}, {"a": HIGH}]
+
+    return affine_cover, path_cover, latency, master, replay
+
+
+def _check_highs_engines():
+    from scipy.optimize._highspy import _core
+
+    engines, highs = [], _core._Highs
+
+    def record():
+        engines.append(highs())
+        return engines[-1]
+
+    def reset(wait):
+        assert not engines, "reset between solves"
+        highs.resetGlobalScheduler(wait)
+
+    # Observe the native constructor and reset before any PACT module binds them.
+    record.resetGlobalScheduler = reset
+    _core._Highs = record
+    from tests.test_parallel_14 import _highs_cases
+
+    cases = _highs_cases()
+    for solve in (*cases, *reversed(cases)):
+        start = len(engines)
+        solve()
+        models = engines[start:]
+        assert {bool(len(m.getLp().integrality_)) for m in models} == ({True} if solve in cases[:3] else {True, False})
+        assert all(m.getOptionValue("threads") == (_core.HighsStatus.kOk, 1) for m in models)
+        assert all(m.getModelStatus() == _core.HighsModelStatus.kOptimal for m in models)
+
+
+def test_highs_engines_share_one_width_in_a_fresh_process():
+    import inspect
+
+    code = inspect.getsource(_check_highs_engines) + "\n_check_highs_engines()"
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=90)
+    assert done.returncode == 0, done.stderr
+
+
+def test_highs_after_an_unrelated_two_thread_solve():
+    from scipy.optimize import linprog
+
+    def first_use(solve):
+        assert linprog([1.], options={"threads": 2}).success
+        solve()
+
+    for solve in _highs_cases():
+        thread_map(1, first_use, [solve])
+
+
+def test_concurrent_highs_solves_use_only_sparse_constraints(monkeypatch):
+    """Four CPUs, under 1 GiB. Check even the constraints that SciPy constructs inside milp."""
+    from threading import local
+    from scipy.optimize import LinearConstraint
+    from scipy.optimize._highspy import _core
+    from scipy.sparse import issparse
+
+    init = LinearConstraint.__init__
+
+    def sparse(self, A, *args, **kwargs):
+        assert issparse(A), "a dense constraint changes the process warning filter"
+        init(self, A, *args, **kwargs)
+
+    start, worker, highs = Barrier(4, timeout=60), local(), _core._Highs
+
+    def engine():
+        if worker.first:
+            worker.first = False
+            start.wait()  # All four workers must reach the real solver wrapper together.
+        return highs()
+
+    def run(solve):
+        worker.first = True
+        start.wait()
+        return solve()
+
+    monkeypatch.setattr(LinearConstraint, "__init__", sparse)
+    affine_cover, path_cover, latency, master, replay = _highs_cases()
+    expected = affine_cover()
+    with ThreadPoolExecutor(4) as pool:
+        # Each new worker must first reset its own scheduler while the other solvers are idle.
+        assert list(pool.map(run, (affine_cover, path_cover, latency, master))) == [expected, None, None, None]
+        monkeypatch.setattr(_core, "_Highs", engine)
+        for fourth in (master, replay) * 4:
+            assert list(pool.map(run, (affine_cover, path_cover, latency, fourth))) == [expected, None, None, None]
