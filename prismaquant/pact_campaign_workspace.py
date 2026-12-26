@@ -7,7 +7,7 @@ from .urtq_spec import QUANT_FORMAT as URTQ_FORMAT, urtq_linear_bytes
 from .pqx_spec import MAX_SAFETENSORS_HEADER_BYTES, ExtendedEncodeDescriptor, trellis_linear_bytes
 from .memory_management import reserve_allocation
 from .pact_campaign_io import wire_roles
-from .pact_campaign_wire import STAGE1_TILE_ELEMENTS, STAGE1_WIRE_READ_AHEAD
+from .pact_campaign_wire import STAGE1_TILE_ELEMENTS, STAGE1_WIRE_READ_AHEAD, health_tile_rows
 
 
 class Stage1Space(NamedTuple):
@@ -22,7 +22,7 @@ class Stage1Space(NamedTuple):
         if not (device or host):
             return self
         return self._replace(host=self.host + host, decode=self.decode + device,
-                             score=self.score + device if self.score else 0, score_host=host)
+                             score=self.score + device if self.score else 0, score_host=self.score_host + host)
 
     def check(self, callback):
         decode = reserve_allocation(callback, "Stage 1 wire decode", cpu_bytes=self.host,
@@ -46,15 +46,22 @@ def fold_workspace_bytes(out_features, in_features):
 
 
 def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack=True, lookup=False, sequence_rows=None,
-                 fold=False):
+                 fold=False, entry_bytes=None):
     """Charge source hashing and one producer role decode at a time.
 
     ``sequence_rows`` (a ``pact_b2_rows.B2Rows``) adds the rows each key retains for the whole draw to the render bytes
     and the tiled scale-row scratch (two FP32 tiles) to the scoring workspace. A weight without a producer record is a
     native PQX leaf: no file, its stock quantizer's FP32 work. ``fold`` adds the Stage 1b projection temporaries, which
     live after the encoder render is decoded and before its fold is rendered."""
-    host = decode = score = wires = 0
+    host = decode = score = wires = health = capture = 0
     for name, w in weights.items():
+        rows, cols = w.shape
+        size = (entry_bytes or {}).get(name, 0)
+        # Current entry, the next pinned read, its byte stream and deserialized tensors.
+        capture = max(capture, 4 * size)
+        # One device Gram, seven FP32 row tiles and the per-row reductions and masks.
+        tile = health_tile_rows(rows, cols, bool(size)) * cols
+        health = max(health, (4 * cols**2 if size else 0) + 28 * tile + 128 * rows)
         host = max(host, w.nbytes * (1 if w.is_contiguous() else 2) if cuda else 0)
         if fold:
             decode = max(decode, fold_workspace_bytes(*w.shape))
@@ -111,6 +118,8 @@ def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack
             tile = min(w.numel(), max(w.shape[1], STAGE1_TILE_ELEMENTS))
             score = max(score, graph_bytes if lookup else graph_bytes + 32 * tile)
     host += min(STAGE1_WIRE_READ_AHEAD, wires)  # Verified wires waiting for the decode.
+    # Health runs after all producer reads and decoder temporaries have drained.
+    host, decode = max(host, capture), max(decode, health)
     if cuda:
         host += sigma_bytes
     else:
@@ -121,7 +130,10 @@ def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack
     if sequence_rows is not None:
         renders += sum(sequence_rows.retained_bytes(w.shape[0]) for w in weights.values())
         score += 8 * STAGE1_TILE_ELEMENTS
-    return Stage1Space(renders, host, decode, score)
+    # A variable wave retains all its renders through the check and the score.
+    if graph_bytes:
+        score = max(score, health if cuda else health + capture)
+    return Stage1Space(renders, host, decode, score, capture if graph_bytes and cuda else 0)
 
 
 def stage1_waves(spaces, guard, *, single=False):

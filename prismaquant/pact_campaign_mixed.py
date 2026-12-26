@@ -326,7 +326,11 @@ def lookup_prices(emb, receipt, costs, catalog, unified_memory=None):
     lookup = {k: emb[k] for k in ("owner", "shape", "runtime_module", "reference_format")}
     if tp != degree:
         lookup["tensor_parallel"] = tp
-    formats = embedding_menu(emb, unified_memory)
+    require(costs[owner].keys() == set(emb["formats"]), "incomplete embedding B2 prices")
+    require("wire_health" not in lookup_cost(costs, emb, emb["reference_format"]),
+            f"{owner}: reference format failed wire_health")
+    formats = [f for f in embedding_menu(emb, unified_memory) if "wire_health" not in lookup_cost(costs, emb, f)]
+    require(formats, f"{owner}: every candidate format failed wire_health")
     if HOST_BF16_FORMAT in formats:  # The binder admits a host lookup only on this verified discrete topology.
         lookup.update(unified_memory=False,
                       host_resident_bytes_by_rank=list(lookup_world_host_bytes(lookup, HOST_BF16_FORMAT, degree)))
@@ -343,7 +347,6 @@ def lookup_prices(emb, receipt, costs, catalog, unified_memory=None):
     uses = tuple(OperatorUse(k, m, (owner,)) for k, m in owners)
     zero = [0] * degree
     frames, menu = {}, []
-    require(costs[owner].keys() == set(emb["formats"]), "incomplete embedding B2 prices")
     for fmt in formats:
         cost = lookup_cost(costs, emb, fmt)
         require(rank_bytes(emb, fmt) == lookup_bytes(fmt, emb["shape"], tp) and cost["shape"] == emb["shape"],

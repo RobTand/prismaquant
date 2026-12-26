@@ -129,7 +129,7 @@ def _minor9_prices(root, degree, *, swap=False, legacy=False):
         receipt["evidence"]["producer_catalog"] = write(stage, "authentic", (root / "catalog").read_bytes())
     b2 = put("b2", dict(plan_inputs_sha256=plan_ref["sha256"], weights_sha256="1"*64, routing_traces_sha256=None,
         fit_ids_sha256=fit["sha256"], total_seqs=2, k_probes=1, seed_base=42, seq_len=2, token_scope="fixture",
-        probe_distribution="fixture", temperature=1, components=["W", "A", "WA"],
+        gate_estimator="swiglu_finite_delta_v1", probe_distribution="fixture", temperature=1, components=["W", "A", "WA"],
         per_unit={"proj": {fmt: dict(b2=1, shape=[32, 256], wire_sha256=cached)}}))
     spec = dict(**common, scope=file_ref(stage / "scope.json"), receipt=put("stage2/receipt", receipt), sensitivity=[b2],
                 runtime_contract=write(root, "contract", snapshot.raw), trial_evidence="trace")

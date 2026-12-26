@@ -116,7 +116,7 @@ def stage_prices(root):
     path, catalog = stage1_wire_catalog(dict(wire_shard=ref), root, dict(lane="pqx", stacks={}))
     assert path == root.resolve()
     assert list(render_groups(catalog, [K2], k.unit, path)) == [[(K2, [record])]]
-    weight = torch.ones(257, 129, dtype=torch.bfloat16)
+    weight = expected() / 2
     weights = {k.unit: weight}
     space = stage1_space(weights, catalog[K2], cuda=True, sigma_bytes=0, graph_bytes=1)
     assert space.renders == 4 * weight.numel() and space.decode >= 256 * 384 * 2 and space.host >= size
@@ -176,7 +176,7 @@ def test_stage1_reads_second_pool(tmp_path, owner, pinned):
     else:
         assert pools == [drive0.resolve(), drive1.resolve()]
     assert list(render_groups(catalog, [K2], k.unit, pools)) == [[(K2, [record | dict(size=pin["size"])])]]
-    weights = {k.unit: torch.ones(257, 129, dtype=torch.bfloat16)}
+    weights = {k.unit: expected() / 2}
     renders, cells = scored_wires(weights, [K2], pools, catalog, {}, {}, exl3_backend=Decoder(2))
     assert torch.equal(renders[k.unit, K2], expected())
     assert cells[k.unit][K2]["cache_size"] == pin["size"]
@@ -204,8 +204,9 @@ def test_stage1_checks_pool_declarations_and_pinned_size(tmp_path):
                 stage1_wire_catalog(dict(wire_shard=ref), tmp_path, plan)
 
 
-def prices(root, units, costs, **options):
-    pin = write(root, "costs.json", codec.encoded(dict(per_unit=costs, token_scope="all")))
+def prices(root, units, costs=None, *, pin=None, **options):
+    if pin is None:
+        pin = write(root, "costs.json", codec.encoded(dict(per_unit=costs, token_scope="all")))
     spec = dict(lane="pqx", units=units, sensitivity=[pin], **options)
     ref = assemble_prices(spec, root, root)
     return read_pin(root, read_pin(root, ref)["schedule"])
@@ -465,14 +466,15 @@ def ext_wire_ref(root, fmt, record):
 def test_extended_cache_to_score(tmp_path, fmt, rate, decode, wide):
     k, record, plan = ext_pool_case(tmp_path, rate, wide=wide)
     root, catalog = stage1_wire_catalog(ext_wire_ref(tmp_path, fmt, record), tmp_path, plan)
-    weight = torch.zeros(2, 3)
+    expected = torch.tensor([[2., 6., 10.], [3., 7., 11.]] if wide else [[24., 48., 72.], [30., 54., 78.]])
+    weight = expected.clone()
+    weight[0, 0] = weight[1, 2] = 0  # Keep both probed deltas while giving each row a live source.
     space = stage1_space({"p": weight}, catalog[fmt], cuda=True, sigma_bytes=0, graph_bytes=0)
     assert (space.renders, space.host, space.decode) == (24, 4 * record["size"], decode)
     renders, cells = scored_wires({"p": weight}, [fmt], root, catalog, {}, {}, exl3_backend=ExtendedDecoder())
     assert cells == {"p": {fmt: dict(shape=[2, 3], cache_key=asdict(k), cache_path=k.path, cache_size=record["size"],
                                      wire_sha256=record["sha256"])}}
     assert pqx_wires({"p": weight}, [fmt], root, catalog, plan=plan, header_only=True) == ({}, cells)
-    expected = torch.tensor([[2., 6., 10.], [3., 7., 11.]] if wide else [[24., 48., 72.], [30., 54., 78.]])
     cached = cache.PqxCache(root).decode_linear(k, 3, 2, size=record["size"], backend=ExtendedDecoder())
     assert torch.equal(cached, expected) and torch.equal(renders["p", fmt], expected)
     assert renders["p", fmt].dtype == weight.dtype and renders["p", fmt].is_contiguous()
@@ -655,3 +657,20 @@ def test_pqx_output_head_and_routed_experts_score_fp8_at_a16_while_dense_body_ke
     assert scores_guard[head, "FP8_E4M3"] == pytest.approx(0.005, rel=1e-5, abs=1e-8)
     assert scores_guard[expert, "FP8_E4M3"] == pytest.approx(0.005, rel=1e-5, abs=1e-8)
     assert scores_guard[body, "FP8_E4M3"] == pytest.approx(0.005, rel=1e-5, abs=1e-8)
+
+
+def test_pqx_stage1_wire_health_escapes_only_flipped_row_in_prices(tmp_path):
+    k, record, plan = ext_pool_case(tmp_path, 4.5, wide=False)
+    root, catalog = stage1_wire_catalog(ext_wire_ref(tmp_path, EXT45, record), tmp_path, plan)
+    expected = torch.tensor([[24., 48., 72.], [30., 54., 78.]])
+    weight = expected.clone()
+    weight[1].mul_(-0.3)
+    _, cells = scored_wires({"p": weight}, [EXT45], root, catalog, {}, {}, exl3_backend=ExtendedDecoder())
+    verdict = cells["p"][EXT45]["wire_health"]
+    assert "row=1 sign-flip" in verdict
+    units = {"p": dict(structure="dense", in_features=129, out_features=130)}
+    costs = {"p": {EXT45: dict(b2=1.0, guard=dict(rel_frob=0.1, max_row_rel_frob=0.5, reasons=[]), wire_health=verdict),
+                   "FP8_E4M3": dict(b2=2.0)}}
+    schedule = prices(tmp_path, units, costs, compat_profile="extended", must_understand=[EXT_HALF])
+    assert schedule["row_collapse_escapes"] == {"p": {EXT45: dict(wire_health=verdict)}}
+    assert [option["assignment"] for block in schedule["blocks"] for option in block] == [{"p": "FP8_E4M3"}]

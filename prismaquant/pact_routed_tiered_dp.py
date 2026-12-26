@@ -121,7 +121,7 @@ def apply_zero_visit_prior(
     prior_beta: float = DEFAULT_PRIOR_BETA,
     eps_mass: float = DEFAULT_EPS_MASS,
     tier_mode: str = "full",
-    available_mask=None,
+    available_mask=None, skip_unavailable=False,
 ):
     """Apply the ``beta``-uniform mixture + layer-median conditional sensitivity prior to a routed cohort.
 
@@ -171,7 +171,7 @@ def apply_zero_visit_prior(
     check.require(active.any(), "no routed expert has fit mass above eps_mass")
     active_avail = active[:, None] & avail
     for j in range(b2.shape[1]):
-        check.require(bool(active_avail[:, j].any()),
+        check.require(bool(active_avail[:, j].any()) or skip_unavailable and not avail[:, j].any(),
                       f"no active routed expert offers column {j} above eps_mass")
     scale = float(b2[active_avail].max())
     sensitivity = np.zeros_like(b2)
@@ -182,7 +182,7 @@ def apply_zero_visit_prior(
     check.require(np.isfinite(sensitivity[active_avail]).all(), "B2 / pf overflows float64")
     median = np.empty(b2.shape[1], dtype=np.float64)
     for j in range(b2.shape[1]):
-        median[j] = float(np.median(sensitivity[active_avail[:, j], j]))
+        median[j] = float(np.median(sensitivity[active_avail[:, j], j])) if avail[:, j].any() else 0.
         # An expert without fit mass keeps the layer's median conditional sensitivity (zero if every active B2 is zero).
         sensitivity[(~active) & avail[:, j], j] = median[j]
     plan = (1.0 - prior_beta) * pf + prior_beta / experts
@@ -220,7 +220,7 @@ def tier_table(cells, experts, tier_rungs, roles):
     return losses, available
 
 
-def _planned_objective(routing_mass, b2_raw, config, available=None):
+def _planned_objective(routing_mass, b2_raw, config, available=None, *, skip_unavailable=False):
     """Return (pf, guard sensitivity, objective, scale). The objective is in units of ``scale``, the largest active B2,
     so a finite B2 cannot overflow ``B2 / pf``. Both "full" and "routing_only" guard with the sensitivity they plan by."""
     check.require(isinstance(config, TieredDPConfig), "config must be a TieredDPConfig")
@@ -230,7 +230,8 @@ def _planned_objective(routing_mass, b2_raw, config, available=None):
         raise ValueError("b2_raw must be a rectangular numeric array") from error
     check.require(b2.ndim == 2 and b2.shape[1] == len(config.tier_rungs), "b2_raw must be experts x tier rungs")
     return apply_zero_visit_prior(
-        routing_mass, b2_raw, prior_beta=config.prior_beta, eps_mass=config.eps_mass, tier_mode=config.tier_mode, available_mask=available,
+        routing_mass, b2_raw, prior_beta=config.prior_beta, eps_mass=config.eps_mass, tier_mode=config.tier_mode,
+        available_mask=available, skip_unavailable=skip_unavailable,
     )[:4]
 
 
@@ -250,7 +251,7 @@ def _objective_limbs(objective):
     return exact, np.array([[[v // unit >> _LIMB_BITS * i & mask for i in range(n)] for v in row] for row in whole], dtype=np.int64)
 
 
-def _exact_dp(objective, costs, totals, available=None):
+def _exact_dp(objective, costs, totals, available=None, *, skip_unreachable=False):
     """``[(choice, exact loss)]`` that spends exactly each slot count of ``totals``, from one forward table. On equal objective the
     lower tier index wins. The comparison is exact. A choice outside ``available`` does not exist."""
     exact, limbs = _objective_limbs(objective)
@@ -280,6 +281,9 @@ def _exact_dp(objective, costs, totals, available=None):
         dp, reach = current, live
     out = []
     for total in totals:
+        if skip_unreachable and not reach[total]:
+            out.append(None)
+            continue
         check.require(reach[total], "target is not reachable with these tier rungs")
         choice, u = [0] * experts, total
         for e in range(experts - 1, -1, -1):
@@ -325,13 +329,14 @@ def _linear_quantile(values, q):
     return float(values[lo] + fraction * (values[hi] - values[lo]))
 
 
-def _solve_targets(prepared, targets, config, available=None):
+def _solve_targets(prepared, targets, config, available=None, *, skip_unreachable=False):
     slots = [_target_slots(len(prepared[0]), t, config.tier_rungs) for t in targets]
-    return tuple(_tier_result(prepared, t, config, available, *found)
-                 for t, found in zip(targets, _exact_dp(prepared[2], slots[0][1], [n for n, _ in slots], available)))
+    results = _exact_dp(prepared[2], slots[0][1], [n for n, _ in slots], available, skip_unreachable=skip_unreachable)
+    return tuple(filter(None, (_tier_result(prepared, t, config, available, *found, skip_unreachable=skip_unreachable)
+                               for t, found in zip(targets, results, strict=True) if found is not None)))
 
 
-def _tier_result(prepared, target_q256, config, available, choice, loss):
+def _tier_result(prepared, target_q256, config, available, choice, loss, *, skip_unreachable=False):
     pf, sensitivity, _, scale = prepared
     experts, rungs = len(pf), config.tier_rungs
     loss = loss * Fraction(scale) if scale > 0 else loss
@@ -349,7 +354,10 @@ def _tier_result(prepared, target_q256, config, available, choice, loss):
     cold = sorted(range(experts), key=lambda e: (pf[e], e))[:math.ceil(experts / 2)]
     # An expert with an escaped reference cell has no reference, so a capped solve refuses it.
     known = [e for e in cold if available is None or available[e, list(around)].all()]
-    check.require(config.max_cold_p95_mult is None or len(known) == len(cold), "max_cold_p95_mult needs the reference cells of the cold half")
+    if config.max_cold_p95_mult is not None and len(known) != len(cold):
+        if skip_unreachable:
+            return None
+        raise ValueError("max_cold_p95_mult needs the reference cells of the cold half")
     ratios = []
     for e in known:
         chosen = sensitivity[e, choice[e]]
@@ -364,8 +372,17 @@ def solve_tiered_per_expert_dp(routing_mass, b2_raw, target_q256, config=TieredD
     return _solve_targets(_planned_objective(routing_mass, b2_raw, config, available), (target_q256,), config, available)[0]
 
 
-def solve_tiered_frontier(routing_mass, b2_raw, target_rungs=None, config=TieredDPConfig(), available=None) -> tuple[TieredAllocationResult, ...]:
-    prepared = _planned_objective(routing_mass, b2_raw, config, available)
+def solve_tiered_frontier(routing_mass, b2_raw, target_rungs=None, config=TieredDPConfig(), available=None,
+                          *, skip_unreachable=False) -> tuple[TieredAllocationResult, ...]:
+    masked = skip_unreachable and available is not None
+    if masked:
+        # A rung without an active expert cannot supply the zero-visit prior.
+        mass = np.asarray(routing_mass)
+        mask = np.asarray(available)
+        available = mask & mask[mass > config.eps_mass * mass.sum()].any(0)
+        if not available.any(1).all():
+            return ()
+    prepared = _planned_objective(routing_mass, b2_raw, config, available, skip_unavailable=masked)
     if target_rungs is None:
         check.require(available is None, "a menu with escaped cells needs explicit target_rungs")
         target_rungs = default_target_rungs(config.tier_rungs, len(prepared[0]))
@@ -374,4 +391,4 @@ def solve_tiered_frontier(routing_mass, b2_raw, target_rungs=None, config=Tiered
                  and all(type(t) is int for t in target_rungs)
                  and all(a < b for a, b in zip(target_rungs, target_rungs[1:])),
                  "target_rungs must be a strictly increasing nonempty integer array")
-    return _solve_targets(prepared, target_rungs, config, available) if target_rungs else ()
+    return _solve_targets(prepared, target_rungs, config, available, skip_unreachable=masked) if target_rungs else ()

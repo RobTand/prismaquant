@@ -51,7 +51,7 @@ def test_weight_delta_contract_is_versioned_per_format_and_mixed_versions_are_di
     assert weight_delta_fields(["BF16", "TESSERA_BF16_K1_R1024"]) == dict(weight_delta_contract=SOURCE_DTYPE_DELTA)
     fields = weight_delta_fields([A4, "EXL3_K3", "BF16"])
     assert fields == dict(weight_delta_contracts={A4: FP32_DELTA, "BF16": SOURCE_DTYPE_DELTA, "EXL3_K3": FP32_DELTA})
-    doc = dict(total_seqs=2, k_probes=4, seed_base=7, seq_len=8, token_scope="all", probe_distribution="rademacher",
+    doc = dict(total_seqs=2, k_probes=4, seed_base=7, seq_len=8, token_scope="all", gate_estimator="swiglu_finite_delta_v1", probe_distribution="rademacher",
                temperature=1.0, components=["W", "A", "WA"])
     old, new = (dict(doc, per_unit={"u": {"EXL3_K3": {}}}, **f) for f in (dict(weight_delta_contract=SOURCE_DTYPE_DELTA),
                                                                          fields))
@@ -186,7 +186,7 @@ def test_pqx_prices_refuse_shards_with_different_precision_contracts(tmp_path):
     from prismaquant.pact_campaign_prices import assemble_pqx_prices
     from prismaquant.pact_campaign_probe import FP32_DELTA, SOURCE_DTYPE_DELTA
 
-    protocol = dict(total_seqs=2, k_probes=4, seed_base=7, seq_len=8, token_scope="all", probe_distribution="rademacher",
+    protocol = dict(total_seqs=2, k_probes=4, seed_base=7, seq_len=8, token_scope="all", gate_estimator="swiglu_finite_delta_v1", probe_distribution="rademacher",
                     temperature=1.0, components=["W", "A", "WA"])
     units = {n: dict(structure="dense", in_features=128, out_features=128) for n in ("a", "b")}
 
@@ -210,7 +210,7 @@ def test_pqx_prices_accept_per_block_menus_that_share_each_contract(tmp_path):
     from prismaquant.pact_campaign_prices import assemble_pqx_prices
     from prismaquant.pact_campaign_probe import FP32_DELTA, SOURCE_DTYPE_DELTA
 
-    protocol = dict(total_seqs=2, k_probes=4, seed_base=7, seq_len=8, token_scope="all", probe_distribution="rademacher",
+    protocol = dict(total_seqs=2, k_probes=4, seed_base=7, seq_len=8, token_scope="all", gate_estimator="swiglu_finite_delta_v1", probe_distribution="rademacher",
                     temperature=1.0, components=["W", "A", "WA"])
     units = {n: dict(structure="dense", in_features=128, out_features=128) for n in ("body", "head")}
 
@@ -236,7 +236,7 @@ def test_pqx_prices_drop_a_collapsed_urtq1_cell_and_refuse_an_unjudged_one(tmp_p
     from prismaquant.pact_campaign_probe import FP32_DELTA, SOURCE_DTYPE_DELTA
 
     clean, flagged = (dict(rel_frob=0.6, max_row_rel_frob=3.0, reasons=r) for r in ([], ["rel_frob"]))
-    protocol = dict(total_seqs=2, k_probes=4, seed_base=7, seq_len=8, token_scope="all", probe_distribution="rademacher",
+    protocol = dict(total_seqs=2, k_probes=4, seed_base=7, seq_len=8, token_scope="all", gate_estimator="swiglu_finite_delta_v1", probe_distribution="rademacher",
                     temperature=1.0, components=["W", "A", "WA"])
     units = {"a": dict(structure="dense", in_features=128, out_features=128)}
 
@@ -252,6 +252,8 @@ def test_pqx_prices_drop_a_collapsed_urtq1_cell_and_refuse_an_unjudged_one(tmp_p
     menu = {A2: dict(b2=1.0, guard=flagged), A4: dict(b2=0.5, guard=clean), "BF16": dict(b2=0.0)}
     assert run("clean", menu | {A2: dict(b2=1.0, guard=clean)}) == ({A2, A4, "BF16"}, None)
     assert run("one", menu) == ({A4, "BF16"}, {"a": {A2: flagged}})
+    both = menu | {A2: dict(menu[A2], wire_health="damaged"), "BF16": dict(wire_health="leak")}
+    assert run("both", both) == ({A4}, {"a": {A2: dict(flagged, wire_health="damaged"), "BF16": dict(wire_health="leak")}})
     assert run("native", {A2: menu[A2], "BF16": menu["BF16"]}) == ({"BF16"}, {"a": {A2: flagged}})
     with pytest.raises(ValueError, match="without its row-collapse verdict"):
         run("unjudged", menu | {A2: dict(b2=1.0)})

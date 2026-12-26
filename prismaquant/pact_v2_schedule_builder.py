@@ -322,7 +322,7 @@ def build_physical_schedule(
     topology: ModelTopology, receipt: ComminglingReceipt, b2_losses: Mapping[str, Mapping[str, Number]],
     wire_bytes: Mapping[tuple[str, str], int], isolated_phase_ms: Mapping[tuple[str, str], Number],
     *, mixed_specs: Mapping[int, MixedSpec | Sequence[MixedSpec]] | None = None,
-    preserve_sharing_keys: bool | Callable = False,
+    preserve_sharing_keys: bool | Callable = False, excluded_cells=frozenset(),
     role_blob_bytes: Mapping[tuple[str, str], int] | None = None,
     resident_bytes: Mapping[tuple[str, str], tuple[int, ...]] | None = None,
     candidate_formats: Sequence[tuple[str, str]] | None = None, byte_scope: str, expected_scope_digest: str | None = None,
@@ -381,7 +381,8 @@ def build_physical_schedule(
             from .pact_v2_mixed_domain import RoleAlternative, compose_spec_menus
             with RoleAlternative.sharing_scope(preserve_sharing_keys):
                 composed = compose_spec_menus(spec, receipt, block.module, block.members, block.input_alias,
-                                              b2_losses, wire_bytes, role_blob_bytes, isolated_phase_ms)
+                                              b2_losses, wire_bytes, role_blob_bytes, isolated_phase_ms,
+                                              excluded_cells=excluded_cells)
             for menu in composed:
                 tuple_extensions += menu.tuple_extensions
                 for m, formats in menu.admitted_formats.items():
@@ -425,7 +426,8 @@ def build_physical_schedule(
     fixed_families = tuple(sorted(set(topology.fixed_families) | manifest_families | fixed_owner_families))
     fixed_capture = prices.census(fixed_owners) if fixed_owners else (0,) * len(fixed)
     check.require(all(n >= c for n, c in zip(fixed, fixed_capture)), "fixed resident bytes below census")
-    priced = [{fmt: prices.option(block, tag, fmt) for fmt, tag in menu.items()}
+    priced = [{fmt: prices.option(block, tag, fmt) for fmt, tag in menu.items()
+               if not excluded_cells or all((m, fmt) not in excluded_cells for r in block.readers for m in r.members)}
               for block, menu in zip(topology.blocks, menus)]
     uniform = {}
     for fmt in priced[0]:
