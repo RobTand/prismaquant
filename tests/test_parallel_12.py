@@ -8,11 +8,13 @@ runs on a fake clock whose ``sleep`` advances the predecessor.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import pickle
 import random
 import sys
 import threading
@@ -125,6 +127,15 @@ def test_the_ordered_map_reads_reversed_completions_in_order_and_raises_the_firs
     assert finished == [3, 2, 1, 0]
 
 
+def test_the_ordered_map_runs_on_the_one_pool_and_inside_it(engine, monkeypatch):
+    from prismaquant.stage_a_chain_split import map_in_order
+    value = engine(1)
+    monkeypatch.setattr(io_engine, "ordered_io_windows", lambda *args: pytest.fail("the map made its own pool"))
+    assert map_in_order(lambda outer: map_in_order(lambda inner: (outer, inner), range(2)), range(3)) == [
+        [(outer, 0), (outer, 1)] for outer in range(3)]  # width 1: a nested wait would never end
+    assert value._pool is not None
+
+
 # -- the split joins -------------------------------------------------------------------
 
 THREE_RANGES = [[0, 2], [2, 4], [4, 5]]
@@ -210,6 +221,46 @@ def test_a_chain_split_joins_to_one_checkpoint_at_any_width_and_order(tmp_path, 
     (hidden / "checkpoint.json").unlink()
     with pytest.raises(owner.ChainSplitRefused, match="is not sealed"):
         owner.join_split_checkpoint(space, 2, n_probes=split.N_PROBES, n_batches=split.N_BATCHES)
+
+
+def test_a_chain_split_publishes_the_pack_bytes_that_it_verified(tmp_path, monkeypatch, engine):
+    """The pack's path gets other, self-consistent bytes the moment its check returns."""
+    import test_stage_a_chain_split as split
+    from prismaquant import joint_adjoint_checkpoints as checkpoints, stage_a_chain_split as owner
+    root = tmp_path / "run"
+    engine(3)
+    split._split_round(root, monkeypatch, regime={}, ranges=THREE_RANGES)
+    space = checkpoints.adjoint_space(root)
+    want = split._members(root, 2)
+    checkpoints.checkpoint_directory(space, 2).rename(tmp_path / "joined")
+    verify = owner.read_partial
+
+    def swapped(directory, **options):
+        record = verify(directory, **options)
+        pack, body, index = Path(record["shared_state_entries"][0]["path"]), bytearray(), []
+        for name, member in checkpoints.unpack_shared_states(pack.read_bytes()):
+            other = bytes(member[:-1]) + bytes([member[-1] ^ 1])
+            index.append({"name": name, "offset": len(body), "bytes": len(other),
+                          "sha256": hashlib.sha256(other).hexdigest()})
+            body += other
+        encoded = checkpoints._shared_state_pack_index(index)
+        pack.write_bytes(bytes(body) + encoded + checkpoints._shared_state_pack_trailer(len(encoded)))
+        return record
+
+    monkeypatch.setattr(owner, "read_partial", swapped)
+    owner.join_split_checkpoint(space, 2, n_probes=split.N_PROBES, n_batches=split.N_BATCHES)
+    assert want and split._members(root, 2) == want
+
+
+def test_a_round_names_the_first_pin_that_changed(tmp_path):
+    changed = tmp_path / "spec"
+    changed.write_bytes(b"changed")
+    pins = {key: {"path": str(path), "sha256": "1" * 64} for key, path in (
+        ("spec", changed), ("prefetch_override", tmp_path / "missing"), ("base_template", changed))}
+    (tmp_path / split_dispatch.ROUND_NAME).write_text(json.dumps(
+        {"schema": split_dispatch.ROUND_SCHEMA, "pins": pins, "rows": []}))
+    with pytest.raises(split_dispatch.SplitDispatchRefused, match="spec changed since the round was sealed"):
+        split_dispatch.load_round(tmp_path)
 
 
 def test_a_forward_split_joins_to_one_chain_state_at_any_width_and_order(tmp_path, monkeypatch, engine):
@@ -328,11 +379,22 @@ def test_a_pipelined_quantum_reads_each_window_as_it_is_sealed(tmp_path, monkeyp
     assert not list(chain.chain_root(fixture.root).glob("*.boundary-*"))
 
 
-def test_a_serial_chain_keeps_its_fragment_and_its_manifest(tmp_path):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_a_serial_chain_binds_its_boundary_and_keeps_its_manifest(tmp_path, legacy):
+    """A serial reader records what it read too. Only a fragment of the old schema may lack that record."""
     fixture = _Chain(tmp_path, n_batches=3)
     fixture.quantum((0, 1))
     fixture.quantum((1, 2))
-    assert "input_boundary_sha256" not in chain.read_fragment(fixture.root, fixture.prep, 1, 2)
+    path = chain.fragment_path(fixture.root, 1, 2)
+    first = chain.read_fragment(fixture.root, fixture.prep, 0, 1)
+    assert "input_boundary_sha256" not in first
+    assert json.loads(path.read_text())["input_boundary_sha256"] == chain._boundary_sha256(first["boundary"])
+    fixture.reseal(path, "fragment_sha256", lambda fragment: fragment.pop("input_boundary_sha256"))
+    with pytest.raises(CaptureChainRefused, match="read another boundary"):
+        chain.join(fixture.root, census_path=fixture.census)
+    fixture.reseal(path, "fragment_sha256", lambda fragment: fragment.update(
+        {"schema": chain.LEGACY_FRAGMENT_SCHEMA} if legacy else
+        {"input_boundary_sha256": chain._boundary_sha256(first["boundary"])}))
     assert _manifest(chain.join(fixture.root, census_path=fixture.census)) == json.loads(
         Path(fixture.monolith()["path"]).read_text())
 
@@ -375,21 +437,22 @@ def test_a_failed_predecessor_status_refuses_at_once(tmp_path, monkeypatch):
     assert _manifest(chain.join(fixture.root, census_path=fixture.census))["status"] == "complete"
 
 
-def test_a_pipelined_quantum_refuses_a_boundary_its_predecessor_then_replaced(tmp_path, monkeypatch):
-    """A late retry that wrote other bytes: the reader compares what it read with the completed record."""
+@pytest.mark.parametrize("sealed, message", [(1, "checksum changed"), (2, "read another boundary 1")])
+def test_a_pipelined_quantum_refuses_a_boundary_its_predecessor_then_replaced(tmp_path, monkeypatch, sealed, message):
+    """A late retry that wrote other bytes, before the read or after it: the entry or the completed record differs."""
     fixture = _Chain(tmp_path, n_batches=2)
-    before = _Predecessor(fixture, monkeypatch, fail_after=1)
+    before = _Predecessor(fixture, monkeypatch)
 
     def retry(seconds):
         before.now += seconds
-        with pytest.raises(RuntimeError, match="predecessor failed"):
-            next(before.steps)
+        before.steps.close()
         fixture.hidden = [hidden + 1 for hidden in fixture.hidden]
         fixture.quantum((0, 1))
 
     chain.time.sleep = retry
-    next(before.steps)
-    with pytest.raises(CaptureChainRefused, match="read another boundary 1"):
+    for _ in range(sealed):
+        next(before.steps)
+    with pytest.raises(RuntimeError, match=message):
         fixture.quantum((1, 2))
     assert not chain.fragment_path(fixture.root, 1, 2).exists()
 
@@ -420,9 +483,11 @@ def test_boundary_range_seals_refuse_damage_and_a_second_writer(tmp_path, monkey
     entry.write_bytes(raw)
     with pytest.raises(Exception, match="(?i)digest|sha256|differs|changed"):
         fixture.quantum((1, 2))
-    raw[len(raw) // 2] ^= 1
-    entry.write_bytes(raw)
     # A second owner's seal of the same range is refused, not replaced.
+    (tmp_path / "second").mkdir()
+    fixture = _Chain(tmp_path / "second", n_batches=2)
+    before = _Predecessor(fixture, monkeypatch)
+    next(before.steps)
     other = chain.boundary_range_path(fixture.root, (0, 1), (1, 2))
     other.write_bytes(b"another writer")
     with pytest.raises(CaptureChainRefused, match="one owner seals a boundary range, once"):
@@ -447,6 +512,161 @@ def test_the_join_validates_every_boundary_before_it_retires_one(tmp_path, monke
         chain.join(fixture.root, census_path=fixture.census)
     assert all(path.is_file() for path in boundary)
     assert not (fixture.root / "capture_manifest.json").exists()
+
+
+def _owner_telemetry(fixture, *layers):
+    return json.loads(chain.owner_status_path(fixture.prep, *layers).read_text())["telemetry"]
+
+
+def test_a_pipelined_reader_reads_through_the_serial_readers_storage_path(tmp_path, monkeypatch):
+    """The same budget, readiness check, windows and telemetry (F-03)."""
+    from prismaquant import joint_forward_resume
+    awaited, await_inputs = [], joint_forward_resume.await_forward_inputs
+    monkeypatch.setattr(joint_forward_resume, "await_forward_inputs",
+                        lambda references: awaited.append(len(references)) or await_inputs(references))
+    seen = {}
+    for pipelined in (False, True):
+        (tmp_path / str(pipelined)).mkdir()
+        fixture = _Chain(tmp_path / str(pipelined), n_batches=3)
+        if pipelined:
+            before = _Predecessor(fixture, monkeypatch)
+            next(before.steps)
+        else:
+            fixture.quantum((0, 1))
+        fixture.quantum((1, 2))
+        telemetry = _owner_telemetry(fixture, 1, 2)
+        seen[pipelined] = {key: telemetry[key] for key in (
+            "prefetch_windows", "read_tensor_bytes", "live_artifact_bytes", "peak_resident_tensor_bytes")}
+    assert seen[True] == seen[False] and seen[True]["prefetch_windows"] == 3 and seen[True]["read_tensor_bytes"] > 0
+    assert awaited == [1] * 6
+
+
+def test_a_pipelined_reader_obeys_the_artifact_budget(tmp_path, monkeypatch):
+    from prismaquant.streamed_boundary_artifacts import StreamedBoundaryArtifacts
+    fixture = _Chain(tmp_path, n_batches=3)
+    before = _Predecessor(fixture, monkeypatch)
+    next(before.steps)
+    authorize = StreamedBoundaryArtifacts.authorize_forward_inputs
+
+    def squeezed(self, references):
+        self.config = {**self.config, "max_artifact_bytes": sum(entry.file_bytes for entry in references) - 1}
+        return authorize(self, references)
+
+    monkeypatch.setattr(StreamedBoundaryArtifacts, "authorize_forward_inputs", squeezed)
+    with pytest.raises(RuntimeError, match="exceed artifact budget"):
+        fixture.quantum((1, 2))
+
+
+@pytest.mark.parametrize("change", [
+    lambda entry: entry["metadata"]["identity"].update(kind="cotangent"),
+    lambda entry: entry["metadata"]["identity"]["coordinates"].update(probe=0),
+    lambda entry: entry["metadata"]["identity"]["coordinates"].update(batch=1),
+    lambda entry: entry["metadata"]["identity"].update(slot="boundary-1-1"),
+    lambda entry: entry.update(name="boundary-0-1"),
+    lambda entry: entry.update(path=entry["path"] + ".other"),
+])
+def test_a_window_seal_names_exact_boundary_entries(tmp_path, monkeypatch, change):
+    fixture = _Chain(tmp_path, n_batches=2)
+    before = _Predecessor(fixture, monkeypatch)
+    next(before.steps)
+    fixture.reseal(chain.boundary_range_path(fixture.root, (0, 1), (0, 1)), "range_sha256",
+                   lambda document: change(document["boundary"][0]))
+    with pytest.raises(CaptureChainRefused, match="is not this chain's|outside the chain's boundary generation"):
+        fixture.quantum((1, 2))
+
+
+def _next_float(tensor):
+    return torch.nextafter(tensor, torch.full_like(tensor, float("inf")))
+
+
+def _unit_files(fixture, name):
+    from prismaquant.cost_stage_checkpoint import unit_path
+    return [path.exists() for path in (unit_path(fixture.root / "journal", name), fixture.root / "inputs" / f"{name}.pt")]
+
+
+def test_a_failed_pipelined_reader_leaves_no_unit_to_block_its_retry(tmp_path, monkeypatch):
+    """A producer retry that moved by one unit in the last place must not brick the capture root (F-04)."""
+    fixture = _Chain(tmp_path, n_batches=2)
+    before = _Predecessor(fixture, monkeypatch)
+    next(before.steps), next(before.steps)
+    chain.time.sleep = lambda _seconds: before.steps.close()  # the producer dies after it sealed its boundary
+    with pytest.raises(CaptureChainRefused, match="owner status 'failed'"):
+        fixture.quantum((1, 2))
+    assert _unit_files(fixture, "b") == [False, False]
+    fixture.hidden = [_next_float(hidden.float()).to(hidden.dtype) for hidden in fixture.hidden]
+    fixture.acts["b"], fixture.hessians["b"] = _next_float(fixture.acts["b"]), _next_float(fixture.hessians["b"])
+    fixture.quantum((0, 1))
+    fixture.quantum((1, 2))
+    joined = chain.join(fixture.root, census_path=fixture.census)
+    entry = torch.load(fixture.root / _manifest(joined)["entries"]["b"]["path"], weights_only=True)
+    assert torch.equal(entry["inputs"], fixture.acts["b"])
+
+
+def test_a_failed_serial_quantum_keeps_its_units_for_the_replay_check(tmp_path):
+    fixture = _Chain(tmp_path, n_batches=2)
+    fixture.quantum((0, 1))
+    with pytest.raises(RuntimeError, match="fixture quantum failure"):
+        fixture.quantum((1, 2), fail=True)
+    assert _unit_files(fixture, "b") == [True, True]
+    fixture.acts["b"] = _next_float(fixture.acts["b"])
+    with pytest.raises(RuntimeError, match="replayed capture differs"):
+        fixture.quantum((1, 2))
+
+
+def test_a_second_writer_cannot_take_a_running_range(tmp_path, monkeypatch):
+    fixture = _Chain(tmp_path, n_batches=2)
+    # Built before the range runs, so its construction saw a free range.
+    with chain.authenticate_quantum_source(
+            fixture.root, census_path=fixture.census, model=fixture.source) as source:
+        late = chain.ChainQuantum(fixture.root, (0, 1), num_layers=2, source_authentication=source)
+        before = _Predecessor(fixture, monkeypatch)
+        next(before.steps)
+        seal = chain.boundary_range_path(fixture.root, (0, 1), (0, 1))
+        kept = seal.read_bytes(), Path(json.loads(seal.read_text())["boundary"][0]["path"]).read_bytes()
+        with pytest.raises(CaptureChainRefused, match="have a live attempt"):
+            fixture.quantum((0, 1))
+        with pytest.raises(CaptureChainRefused, match="have a live attempt"), late.owner():
+            pytest.fail("two attempts own one range")
+        assert (seal.read_bytes(), Path(json.loads(seal.read_text())["boundary"][0]["path"]).read_bytes()) == kept
+        assert json.loads(chain.owner_status_path(fixture.prep, 0, 1).read_text())["status"] == "running"
+        list(before.steps)
+        with pytest.raises(CaptureChainRefused, match="already complete"), late.owner():
+            pytest.fail("a completed range ran again")
+    assert not chain.range_claim_path(fixture.root, 0, 1).exists()
+    fixture.quantum((1, 2))
+    assert _manifest(chain.join(fixture.root, census_path=fixture.census))["status"] == "complete"
+
+
+def test_a_living_predecessor_is_waited_for_and_a_still_one_is_not(tmp_path, monkeypatch):
+    """The claim's beat, on the reader's clock, tells a slow writer from a dead one (F-17)."""
+    fixture = _Chain(tmp_path, n_batches=2)
+    before = _Predecessor(fixture, monkeypatch, stop_after=1)
+    next(before.steps)
+    claim = chain.range_claim_path(fixture.root, 0, 1)
+    beats = iter(range(1, 4))
+
+    def sleep(seconds):
+        before.now += chain.RANGE_STALL_S - 1
+        if (beat := next(beats, None)) is not None:
+            os.utime(claim, ns=(beat, beat))
+
+    chain.time.sleep = sleep
+    with pytest.raises(CaptureChainRefused, match="never finished"):
+        fixture.quantum((1, 2))
+    assert 3 * (chain.RANGE_STALL_S - 1) < before.now <= 6 * chain.RANGE_STALL_S
+    before.steps.close()
+
+
+def test_a_join_refuses_a_foreign_path_before_it_publishes_or_retires(tmp_path):
+    fixture = _Chain(tmp_path, n_batches=3)
+    fixture.quantum((0, 1))
+    fixture.quantum((1, 2))
+    boundary = fixture.boundary_files()
+    fixture.reseal(chain.fragment_path(fixture.root, 0, 1), "fragment_sha256",
+                   lambda fragment: fragment["boundary"][-1].update(path=str(tmp_path / "elsewhere.pt")))
+    with pytest.raises(CaptureChainRefused, match="outside the chain's boundary generation"):
+        chain.join(fixture.root, census_path=fixture.census)
+    assert all(path.is_file() for path in boundary) and not (fixture.root / "capture_manifest.json").exists()
 
 
 @pytest.mark.parametrize("n_batches, window", [(1, 1), (5, 2), (8, 4), (9, 4), (3, 8)])
@@ -525,6 +745,74 @@ def test_a_pipelined_retry_retires_the_failed_reader_and_the_old_seals(pipelined
         "capture-000-001.attempt-1.json", "capture-001-002.attempt-1.json"]
 
 
+def test_a_late_native_failure_restarts_the_producer_and_its_successful_reader(pipelined, monkeypatch):
+    fixture, round_dir, fleet = pipelined
+    _submitted(round_dir)
+    fixture.prepare()
+    fleet.end(round_dir, "prep")
+    _submitted(round_dir)
+    before = _Predecessor(fixture, monkeypatch)
+    next(before.steps)
+    _submitted(round_dir)
+    fixture.quantum((1, 2))
+    fleet.end(round_dir, "capture-001-002")
+    fleet.end(round_dir, "capture-000-001", returncode=1)  # after both wrote complete outputs
+    with pytest.raises(chain_dispatch.ChainDispatchRefused, match="capture-000-001 is failed"):
+        _submitted(round_dir)
+    with pytest.raises(chain_dispatch.ChainDispatchRefused, match="succeeded; cannot retry"):
+        _submitted(round_dir, retry="capture-001-002")  # nothing is wrong with the reader alone
+    assert _submitted(round_dir, retry="capture-000-001") == ["capture-000-001"]
+    assert _unit_files(fixture, "a") == _unit_files(fixture, "b") == [False, False]
+    retired = json.loads((round_dir / "submissions" / "capture-001-002.attempt-1.json").read_text())
+    assert retired["terminal_result"]["status"] == "succeeded"
+    # The fresh generation may differ from the first one.
+    fixture.hidden = [hidden + 1 for hidden in fixture.hidden]
+    fixture.acts["b"] = _next_float(fixture.acts["b"])
+    fixture.quantum((0, 1))
+    fleet.end(round_dir, "capture-000-001")
+    assert _submitted(round_dir) == ["capture-001-002"]
+    fixture.quantum((1, 2))
+    fleet.end(round_dir, "capture-001-002")
+    assert _submitted(round_dir) == ["join"]
+    assert _manifest(chain.join(fixture.root, census_path=fixture.census))["status"] == "complete"
+
+
+def test_a_killed_attempt_blocks_its_range_until_the_dispatcher_retires_it(pipelined, monkeypatch):
+    fixture, round_dir, fleet = pipelined
+    _submitted(round_dir)
+    fixture.prepare()
+    fleet.end(round_dir, "prep")
+    _submitted(round_dir)
+    before = _Predecessor(fixture, monkeypatch)
+    next(before.steps)
+    with monkeypatch.context() as killed:  # SIGKILL: no exit path runs, so the claim and ``running`` stay
+        killed.setattr(Path, "unlink", lambda *args, **kwargs: None)
+        killed.setattr("prismaquant.streamed_boundary_artifacts.StreamedBoundaryArtifacts._publish_status",
+                       lambda self: None)
+        before.steps.close()
+    assert json.loads(chain.owner_status_path(fixture.prep, 0, 1).read_text())["status"] == "running"
+    with pytest.raises(CaptureChainRefused, match="--retry retires it"):
+        fixture.quantum((0, 1))
+    fleet.end(round_dir, "capture-000-001", returncode=137)
+    assert _submitted(round_dir, retry="capture-000-001") == ["capture-000-001"]
+    fixture.quantum((0, 1))
+    chain.require_owner_complete(fixture.prep, 0, 1)
+
+
+def test_a_retry_without_a_readable_prep_is_a_refusal(pipelined, tmp_path, capsys):
+    fixture, round_dir, fleet = pipelined
+    _submitted(round_dir)
+    fixture.prepare()
+    fleet.end(round_dir, "prep")
+    _submitted(round_dir)
+    fleet.end(round_dir, "capture-000-001", returncode=1)
+    chain.prep_path(fixture.root).unlink()
+    with pytest.raises(chain_dispatch.ChainDispatchRefused, match="no readable capture chain prep"):
+        _submitted(round_dir, retry="capture-000-001")
+    assert chain_dispatch.main(["submit", "--workspace", str(tmp_path), "--retry", "capture-000-001"]) == 2
+    assert "refused: no readable capture chain prep" in capsys.readouterr().err
+
+
 def test_wait_polls_for_the_first_window_and_walks_the_pipelined_round(pipelined, monkeypatch):
     from prismaquant import tessera_campaign_rows
     fixture, round_dir, fleet = pipelined
@@ -580,26 +868,32 @@ def test_ready_rows_names_every_row_of_a_level_once(tmp_path, monkeypatch):
         ("join-004", "join", 4), ("band-004", "band", 4), ("join-002", "join", 2), ("band-002", "band", 2),
         ("band-set", "band-set", None))]
     document, states = {"rows": rows, "labels": ["q0", "q1"]}, {}
-    monkeypatch.setattr(split_dispatch, "native_result", lambda _round, name: {"status": states[name]})
+    monkeypatch.setattr(split_dispatch, "native_result", lambda _round, name: {
+        "status": "succeeded", "payload_exit": 0, "query_error": None, **states[name]})
     (tmp_path / "submissions").mkdir()
 
-    def end(name, status):
-        states[name] = status
+    def end(name, **fault):
+        states[name] = fault
         split_dispatch.submission_path(tmp_path, name).write_text("{}")
 
     def ready():
         return split_dispatch.ready_rows(tmp_path, document)
 
     assert ready() == ["prep"]
-    end("prep", "succeeded")
+    end("prep")
     assert ready() == ["q0", "q1"]
-    end("q0", "succeeded")
-    end("q1", "running")
-    assert ready() == []
-    states["q1"] = "succeeded"
+    end("q0")
+    # A row that did not end well holds its readers back, in each of the ways that ``native_ending`` refuses.
+    for fault in (dict(status="running", payload_exit=None), dict(payload_exit=3), dict(payload_exit=None),
+                  dict(query_error="the broker did not answer")):
+        end("q1", **fault)
+        assert ready() == []
+        with pytest.raises(split_dispatch.SplitDispatchRefused, match="downstream reuse refused"):
+            split_dispatch.native_ending(tmp_path, "q1")
+    end("q1")
     assert ready() == ["join-004", "join-002"]
-    end("join-004", "succeeded")
-    end("join-002", "failed")
+    end("join-004")
+    end("join-002", status="failed", payload_exit=1)
     assert ready() == ["band-004"]
 
 
@@ -671,6 +965,63 @@ def test_routed_sequences_refuse_a_shared_runner_a_lost_range_and_a_skipped_boun
         visit_routed_sequences([broken], tokens, _routes)
 
 
+def test_routed_sequences_refuse_repeated_ranges_and_final_states_and_take_any_iterable():
+    from prismaquant.glm_routing_capture import visit_routed_sequences
+    tokens = torch.zeros(2, 4, dtype=torch.int64)
+
+    def twice(function, items):
+        return map(function, [items[0], items[0], items[1]])
+
+    with pytest.raises(RuntimeError, match=r"visited \(0, 3\) twice"):
+        visit_routed_sequences([_routed_runner(), _routed_runner()], tokens, _routes, map_fn=twice)
+    runner = _routed_runner()
+    visit = runner.visit_layer_batches
+    runner.visit_layer_batches = lambda batches, visitor, *, boundary_consumer: visit(
+        batches, visitor, boundary_consumer=lambda index, hidden: [boundary_consumer(0, hidden) for _ in range(2)])
+    with pytest.raises(RuntimeError, match="visited 0 twice"):
+        visit_routed_sequences([runner], tokens, _routes)
+    visits, final = visit_routed_sequences((_routed_runner() for _ in range(2)), tokens, _routes)
+    assert len(visits) == 2 * 42 and len(final) == 2
+    with pytest.raises(ValueError, match="n >= 1"):
+        visit_routed_sequences([_routed_runner()], tokens[:0], _routes)
+
+
+def test_a_final_hidden_join_holds_each_record_to_one_layer_and_its_file(tmp_path):
+    from prismaquant import glm_mtp_capture as capture, perturbed_x_cache
+    from prismaquant.joint_adjoint_checkpoints import exact_entry_record
+    session = {"generation": "g", "run_identity_sha256": "a" * 64}
+
+    def part(index, *, layer=8, **change):
+        directory = tmp_path / f"{index}-{layer}-{len(list(tmp_path.iterdir()))}"
+        directory.mkdir()
+        identity = {"kind": "final_hidden", "session": session, "slot": f"final-hidden-{index}",
+                    "coordinates": {"batch": index, "layer": layer}, **change}
+        return [exact_entry_record(perturbed_x_cache.write_exact_activation_cache_entry(
+            directory, f"final-hidden-{index}", torch.full((1, 2, 4), float(layer)), identity=identity,
+            max_tensor_bytes=32, max_file_bytes=1 << 16))], []
+
+    good = [part(1), part(0)]
+    records, _check = capture.join_final_hidden(good, 2, layer=8, session=session)
+    assert [record["name"] for record in records] == ["final-hidden-0", "final-hidden-1"]
+    for bad in (part(0, layer=7), part(0, kind="boundary"), part(0, slot="final-hidden-1"),
+                part(0, session={**session, "generation": "other"})):
+        with pytest.raises(RuntimeError, match="is not layer .* in one session"):
+            capture.join_final_hidden([good[0], bad], 2)
+    for expected in (dict(layer=7), dict(session={**session, "generation": "other"})):
+        with pytest.raises(RuntimeError, match="is not layer .* in one session"):
+            capture.join_final_hidden(good, 2, **expected)
+    with pytest.raises(RuntimeError, match="at least one sequence"):
+        capture.join_final_hidden([], 0)
+    path = Path(records[1]["path"])
+    raw = path.read_bytes()
+    path.write_bytes(raw[:-1])
+    with pytest.raises(RuntimeError, match="not the size its record names"):
+        capture.join_final_hidden(good, 2)
+    path.unlink()
+    with pytest.raises(RuntimeError, match="is missing"):
+        capture.join_final_hidden(good, 2)
+
+
 def test_final_hidden_ranges_join_to_the_single_pass(mtp_source, tmp_path):
     from prismaquant import glm_mtp_capture as capture
     env = mtp_source
@@ -732,12 +1083,11 @@ def _probe_part(checkpoint, root, ids, samples, *, rows_limit):
         str(checkpoint), device=torch.device("cpu"), dtype=torch.float32, offload_folder=str(root / f"off-{tag}"),
         layers_per_shard=1, max_cache_slots=2, prefetch_workers=1, prefetch_min_available_gb=0,
         cache_headroom_gb=0, attn_implementation="eager")
-    rows = probe._ActRowCache(str(act), rows_limit, None if samples is None else samples[0])
     try:
-        stats, routing, _embeds, _final = probe._probe_forward(
-            context, calib=ids if samples is None else ids[slice(*samples)], scope=".*", exclude="(?!)",
-            act_rows=rows, prefetch_lookahead=1)
-        rows.drain()
+        with probe._ActRowCache(str(act), rows_limit, None if samples is None else samples[0]) as rows:
+            stats, routing, _embeds, _final = probe._probe_forward(
+                context, calib=ids if samples is None else ids[slice(*samples)], scope=".*", exclude="(?!)",
+                act_rows=rows, prefetch_lookahead=1)
         heads = probe._resident_linear_fqns(context.model, context.layers_prefix, context.num_layers)
     finally:
         context.shutdown()
@@ -745,7 +1095,7 @@ def _probe_part(checkpoint, root, ids, samples, *, rows_limit):
         "nsamples": len(ids), "calib_hash": calibration_data_hash(ids),
         "activation_rows_limit": rows_limit, "activation_cache_dir": str(act)}}
     if samples is not None:
-        payload["part"] = {"sequences": list(samples), "resident_names": heads}
+        payload = probe.probe_part(rows, payload, sequences=samples, tokens=ids.size(-1), resident_names=heads)
     path = root / f"probe-{tag}.pkl"
     path.write_bytes(pickle.dumps(payload))
     return path, payload, act
@@ -808,12 +1158,13 @@ def test_probe_ranges_join_to_the_whole_draws_rows(tmp_path, monkeypatch, engine
         return [parts[0], tmp_path / "tampered.pkl", parts[2]]
 
     name = "model.layers.0.mlp.up_proj"
-    for change in (lambda payload: payload["meta"].update(calib_hash="0" * 32),
-                   lambda payload: payload["stats"][name].update(w_max_abs=9.0)):
+    for change in (lambda part: part["probe"]["meta"].update(calib_hash="0" * 32),
+                   lambda part: part["probe"]["stats"][name].update(w_max_abs=9.0),
+                   lambda part: part.update(tokens=7)):
         with pytest.raises(RuntimeError, match="not ranges of one draw over one model"):
             join_probe_parts(tampered(change), tmp_path / "bad.pkl", tmp_path / "act-bad")
     next((tmp_path / "act-2-4").glob("*up_proj.pt")).unlink()
-    with pytest.raises(RuntimeError, match="did not keep rows for the same units"):
+    with pytest.raises(RuntimeError, match="does not hold one row file for each unit"):
         join_probe_parts(parts, tmp_path / "bad.pkl", tmp_path / "act-bad")
     assert not (tmp_path / "bad.pkl").exists()
 
@@ -822,7 +1173,7 @@ def test_the_probe_cli_runs_ranges_and_joins_them(tmp_path, monkeypatch):
     """``main`` itself: a part keeps the whole draw's identity, and the join reads no model."""
     import pickle
     from transformers import Qwen3Config, Qwen3ForCausalLM
-    from prismaquant import gpu_guard, incremental_probe as probe
+    from prismaquant import gpu_guard, incremental_probe as probe, measure_quant_cost, schemas
     monkeypatch.setattr(gpu_guard, "require_cuda_hot_path", lambda *args, **kwargs: torch.device("cpu"))
     monkeypatch.setattr(calibration_data, "load_calibration_tokenizer", lambda *args: None)
     torch.manual_seed(12)
@@ -842,9 +1193,15 @@ def test_the_probe_cli_runs_ranges_and_joins_them(tmp_path, monkeypatch):
         return pickle.loads((tmp_path / f"{tag}.pkl").read_bytes())
 
     whole = run("whole")
-    assert "part" not in whole
     parts = [run(f"part-{start}", "--sequence-range", f"{start}:{stop}") for start, stop in ((2, 3), (0, 2))]
-    assert [part["part"]["sequences"] for part in parts] == [[2, 3], [0, 2]]
+    assert [part["sequences"] for part in parts] == [[2, 3], [0, 2]]
+    # A part is not a probe: the readers of a probe refuse it as they are.
+    with pytest.raises(schemas.SchemaValidationError, match="stats"):
+        schemas.validate_probe_payload(parts[0])
+    with pytest.raises(KeyError, match="stats"):
+        measure_quant_cost.prepare_cost_context(
+            str(tmp_path / "part-2.pkl"), str(tmp_path / "act-part-2"), "FP8_E4M3", False)
+    schemas.validate_probe_payload(whole)
     with monkeypatch.context() as patch:
         patch.setattr(probe, "_build_streaming_context", lambda *a, **k: pytest.fail("the join built a model"))
         joined = run("joined", "--join-parts", str(tmp_path / "part-2.pkl"), str(tmp_path / "part-0.pkl"))
@@ -854,31 +1211,57 @@ def test_the_probe_cli_runs_ranges_and_joins_them(tmp_path, monkeypatch):
     _same_rows(_rows(tmp_path / "act-joined"), _rows(tmp_path / "act-whole"), exact=False)
     with pytest.raises(SystemExit, match="not in the 3-sequence draw"):
         run("outside", "--sequence-range", "2:4")
+    for text in ("0:1:2", "0", "2:1", "1:1", "a:b", "-1:2"):
+        with pytest.raises(SystemExit) as refused, redirect_stderr(io.StringIO()) as err:
+            run("malformed", f"--sequence-range={text}")
+        assert refused.value.code == 2 and "one range A:B" in err.getvalue()
+    # The join names no model and no work directory; a probe needs both.
+    monkeypatch.setattr(sys, "argv", [
+        "incremental_probe", "--output", str(tmp_path / "bare.pkl"), "--activation-cache-dir", str(tmp_path / "act-bare"),
+        "--join-parts", str(tmp_path / "part-2.pkl"), str(tmp_path / "part-0.pkl")])
+    probe.main()
+    assert pickle.loads((tmp_path / "bare.pkl").read_bytes())["stats"] == whole["stats"]
+    monkeypatch.setattr(sys, "argv", ["incremental_probe", "--output", "o", "--activation-cache-dir", "a"])
+    with pytest.raises(SystemExit) as refused, redirect_stderr(io.StringIO()) as err:
+        probe.main()
+    assert refused.value.code == 2 and "--model and --work-dir" in err.getvalue()
+
+
+def _made_part(root, start, stop, *, draw=3, tokens=4, limit=5, routers=None, units=("m.unit",), width=2):
+    """A range row's part without a model: each input row holds its own global row number."""
+    from prismaquant import incremental_probe as probe
+    act = root / f"act-{start}-{stop}"
+    with probe._ActRowCache(str(act), limit, start) as rows:
+        rows.start_rows(tokens)
+        for unit in units:
+            numbers = torch.arange(start * tokens, stop * tokens, dtype=torch.float32)
+            rows.keep(unit, numbers[:, None].expand(-1, width))
+        rows.flush()
+    seen = (stop - start) * tokens
+    stats = {unit: {"n_params": 1, "n_tokens_seen": seen, "route_prob": None, "router_path": None, "expert_id": None,
+                    "in_features": width} for unit in units}
+    routers = {} if routers is None else routers
+    payload = {"stats": stats, "router_counts": routers, "router_totals": dict.fromkeys(routers, seen),
+               "router_active_counts": {name: dict.fromkeys(mass, 1) for name, mass in routers.items()},
+               "expert_info": {}, "meta": {"nsamples": draw, "activation_rows_limit": limit,
+                                           "activation_cache_dir": str(act)}}
+    part = probe.probe_part(rows, payload, sequences=(start, stop), tokens=tokens, resident_names=[])
+    path = root / f"part-{start}-{stop}.pkl"
+    path.write_bytes(pickle.dumps(part))
+    return path
 
 
 def test_probe_ranges_sum_the_router_tables_exactly(tmp_path):
-    import pickle
-    from prismaquant.incremental_probe import _ActRowCache, join_probe_parts
+    from prismaquant.incremental_probe import join_probe_parts
     masses = [{"0": 0.1, "10": 0.3}, {"2": 0.7, "0": 0.2}, {"0": 0.3, "10": 1e-17}]
-    paths = []
-    for index, mass in enumerate(masses):
-        act = tmp_path / f"act-{index}"
-        _ActRowCache(str(act), 4)
-        payload = {
-            "stats": {"e.0": {"n_tokens_seen": 4, "route_prob": 0.5, "router_path": "gate", "expert_id": "0"}},
-            "router_counts": {"gate": mass}, "router_totals": {"gate": 4},
-            "router_active_counts": {"gate": dict.fromkeys(mass, 1)}, "expert_info": {"e.0": ("gate", "0")},
-            "meta": {"nsamples": 3, "activation_rows_limit": 4, "activation_cache_dir": str(act)},
-            "part": {"sequences": [index, index + 1], "resident_names": []}}
-        paths.append(tmp_path / f"part-{index}.pkl")
-        paths[-1].write_bytes(pickle.dumps(payload))
+    paths = [_made_part(tmp_path, index, index + 1, routers={"gate": mass, "idle": {}})
+             for index, mass in enumerate(masses)]
     joined = join_probe_parts(paths[::-1], tmp_path / "joined.pkl", tmp_path / "act")
-    assert joined["router_counts"] == {"gate": {"0": 0.6, "2": 0.7, "10": 0.3}}
+    assert joined["router_counts"] == {"gate": {"0": 0.6, "2": 0.7, "10": 0.3}, "idle": {}}
     assert list(joined["router_counts"]["gate"]) == ["0", "2", "10"]
-    assert joined["router_totals"] == {"gate": 12}
-    assert joined["router_active_counts"] == {"gate": {"0": 3, "2": 1, "10": 2}}
-    assert joined["stats"]["e.0"]["n_tokens_seen"] == 12
-    assert joined["stats"]["e.0"]["route_prob"] == 0.6 / 12
+    assert joined["router_totals"] == {"gate": 12, "idle": 12}
+    assert joined["router_active_counts"]["gate"] == {"0": 3, "2": 1, "10": 2}
+    assert joined["stats"]["m.unit"]["n_tokens_seen"] == 12
     assert joined["expert_route_stats"]["gate"]["prob"]["2"] == 0.7 / 12
 
 
@@ -890,6 +1273,165 @@ def test_a_probe_range_refuses_a_unit_without_a_row_for_each_position(tmp_path):
     ranged.require_every_position({"dense": stats["dense"]}, 12)
     with pytest.raises(RuntimeError, match=r"1 routed units .*\['expert'\]"):
         ranged.require_every_position(stats, 12)
+    # A routed expert that saw every token saw them by route: its count proves no order.
+    with pytest.raises(RuntimeError, match=r"1 routed units .*\['full'\]"):
+        ranged.require_every_position({"full": {"n_tokens_seen": 12, "router_path": "gate"}}, 12)
+
+
+def _edit_part(path, change):
+    part = pickle.loads(path.read_bytes())
+    change(part)
+    path.write_bytes(pickle.dumps(part))
+
+
+def _rewrite_rows(path, change, unit="m.unit"):
+    """Change one row file and record its new digest, as a writer with a fault would."""
+    part = pickle.loads(path.read_bytes())
+    name = f"{unit.replace('.', '__')}.pt"
+    target = Path(part["directory"]) / name
+    payload = torch.load(target, weights_only=True)
+    change(payload)
+    torch.save(payload, target)
+    part["rows"][name]["sha256"] = hashlib.sha256(target.read_bytes()).hexdigest()
+    path.write_bytes(pickle.dumps(part))
+
+
+@pytest.mark.parametrize("fault, message", [
+    # F-01: another unit's name, a sibling's rows, rows out of the range or out of order, and inputs of another shape.
+    (lambda path: _rewrite_rows(path, lambda rows: rows.update(name="evil")), "holds rows of 'evil'"),
+    (lambda path: _rewrite_rows(path, lambda rows: rows["row_indices"].sub_(4)), "does not hold the rows of sequences"),
+    (lambda path: _rewrite_rows(path, lambda rows: rows["row_indices"].fill_(5)), "does not hold the rows of sequences"),
+    (lambda path: _rewrite_rows(path, lambda rows: rows.pop("row_indices")), "does not hold the rows of sequences"),
+    (lambda path: _rewrite_rows(path, lambda rows: rows.update(inputs=rows["inputs"][:2], row_indices=rows["row_indices"][:2])),
+     "does not hold the rows of sequences"),
+    (lambda path: _rewrite_rows(path, lambda rows: rows.update(inputs=rows["inputs"][:, :1])), "not its unit's"),
+    (lambda path: _rewrite_rows(path, lambda rows: rows.update(inputs=rows["inputs"][:2])), "not its unit's"),
+    (lambda path: _rewrite_rows(path, lambda rows: rows.update(inputs=rows["inputs"].long())), "not its unit's"),
+    (lambda path: _rewrite_rows(path, lambda rows: rows.update(inputs=rows["inputs"].bfloat16())), "in 2 forms"),
+    (lambda path: _rewrite_rows(path, lambda rows: rows.update(row_selection="first rows")), "under 'first rows'"),
+    # The row files are the ones the part was written with, all of them and no others.
+    (lambda path: (path.parent / "act-1-2" / "m__unit.pt").write_bytes(b"torn"), "is not the row file its probe part names"),
+    (lambda path: (path.parent / "act-1-2" / "m__unit.pt").unlink(), "one row file for each unit"),
+    (lambda path: (path.parent / "act-1-2" / "stray.pt").write_bytes(b""), "one row file for each unit"),
+    (lambda path: _edit_part(path, lambda part: part["rows"].clear()), "one row file for each unit"),
+    (lambda path: _edit_part(path, lambda part: part.update(directory=part["directory"].replace("1-2", "0-1"))),
+     "two probe parts name one row directory"),
+    # Units that a range cannot number, and counts that its positions do not give.
+    (lambda path: [_edit_part(part, lambda part: part["probe"]["stats"]["m.unit"].update(router_path="gate"))
+                   for part in path.parent.glob("part-*.pkl")], "did not see every position"),
+    (lambda path: _edit_part(path, lambda part: part["probe"]["stats"]["m.unit"].update(n_tokens_seen=3)),
+     "did not see every position"),
+    # Router tables of another roster, or with a mass that the positions cannot give.
+    (lambda path: _edit_part(path, lambda part: part["probe"]["router_counts"].update(late={"0": 0.75})), "other routers"),
+    (lambda path: _edit_part(path, lambda part: part["probe"]["router_counts"].pop("gate")), "other routers"),
+    (lambda path: _edit_part(path, lambda part: part["probe"]["router_totals"].update(gate=5)), "other routers or totals"),
+    (lambda path: _edit_part(path, lambda part: part["probe"]["router_counts"]["gate"].update({"0": float("nan")})),
+     "impossible mass"),
+    (lambda path: _edit_part(path, lambda part: part["probe"]["router_counts"]["gate"].update({"3": 1.0})),
+     "impossible mass"),
+    (lambda path: path.write_bytes(pickle.dumps(pickle.loads(path.read_bytes())["probe"])), "is not a prismaquant"),
+])
+def test_a_refused_probe_join_leaves_its_outputs_alone(tmp_path, fault, message):
+    from prismaquant.incremental_probe import join_probe_parts
+    parts = [_made_part(tmp_path, *pair, routers={"gate": {"0": 0.5}}) for pair in ((0, 1), (1, 2), (2, 3))]
+    output, act = tmp_path / "joined.pkl", tmp_path / "act"
+    joined = join_probe_parts(parts, output, act)
+    rows = torch.load(act / "m__unit.pt", weights_only=True)
+    assert rows["inputs"][:, 0].tolist() == rows["row_indices"].tolist() and rows["row_indices"].unique().numel() == 5
+    kept = output.read_bytes(), _tree(act)
+    # A join takes a new directory: a later one cannot touch these rows, even when it succeeds elsewhere.
+    with pytest.raises(RuntimeError, match="already holds files"):
+        join_probe_parts(parts, output, act)
+    fault(parts[1])
+    with pytest.raises(RuntimeError, match=message):
+        join_probe_parts(parts, output, tmp_path / "act-again")
+    assert (output.read_bytes(), _tree(act)) == kept and pickle.loads(kept[0]) == joined
+    assert not [path for path in tmp_path.iterdir() if "again" in path.name]  # nor a private one left behind
+
+
+def test_a_probe_join_refuses_no_parts_and_its_own_inputs(tmp_path):
+    from prismaquant.incremental_probe import join_probe_parts
+    parts = [_made_part(tmp_path, *pair) for pair in ((0, 1), (1, 3))]
+    with pytest.raises(RuntimeError, match="at least one part"):
+        join_probe_parts([], tmp_path / "o.pkl", tmp_path / "act")
+    (tmp_path / "alias").symlink_to(tmp_path / "act-0-1")
+    for output, act in ((parts[0], tmp_path / "act"), (tmp_path / "o.pkl", tmp_path / "act-0-1"),
+                        (tmp_path / "o.pkl", tmp_path / "alias"), (tmp_path / "o.pkl", tmp_path / "act-1-3" / "in"),
+                        (tmp_path / "o.pkl", tmp_path)):
+        kept = _tree(tmp_path)
+        with pytest.raises(RuntimeError, match="writes over none of its inputs"):
+            join_probe_parts(parts, output, act)
+        assert _tree(tmp_path) == kept
+
+
+@pytest.mark.parametrize("where", ["save", "publish"])
+def test_a_probe_join_that_fails_late_drains_its_saves_and_publishes_nothing(tmp_path, monkeypatch, engine, where):
+    from prismaquant import cost_stage_checkpoint, incremental_probe as probe
+    engine(2)
+    units = ("m.a", "m.b", "m.c", "m.d")
+    parts = [_made_part(tmp_path, *pair, units=units) for pair in ((0, 1), (1, 3))]
+    before, active = threading.active_count(), []
+    save = probe._save_act_rows
+
+    def saving(target, name, *rest):
+        active.append(name)
+        try:
+            if name == "m.a" and where == "save":
+                raise OSError("the disk is full")
+            return save(target, name, *rest)
+        finally:
+            active.remove(name)
+
+    monkeypatch.setattr(probe, "_save_act_rows", saving)
+    if where == "publish":
+        monkeypatch.setattr(cost_stage_checkpoint, "atomic_write_bytes",
+                            lambda *args, **kwargs: (_ for _ in ()).throw(OSError("the disk is full")))
+    for _ in range(3):
+        with pytest.raises(OSError, match="the disk is full"):
+            probe.join_probe_parts(parts, tmp_path / "joined.pkl", tmp_path / "act")
+        assert not active and not (tmp_path / "joined.pkl").exists() and not (tmp_path / "act").exists()
+        assert not list(tmp_path.glob(".act.join-*"))
+    assert threading.active_count() <= before + 2  # the engine's own threads, whatever the number of joins
+
+
+def test_the_row_cache_ends_its_threads_and_refuses_a_used_range_directory(tmp_path):
+    from prismaquant.incremental_probe import _ActRowCache
+
+    def savers():
+        return [thread for thread in threading.enumerate() if thread.name.startswith("act-save")]
+
+    assert not savers()
+    with pytest.raises(RuntimeError, match="the forward failed"), _ActRowCache(str(tmp_path / "act"), 4, 0) as rows:
+        rows.start_rows(4)
+        rows.keep("unit", torch.ones(4, 2))
+        rows.flush()
+        raise RuntimeError("the forward failed")
+    assert not savers()
+    with _ActRowCache(str(tmp_path / "whole"), 4) as rows:
+        rows.keep("a.b", torch.ones(4, 2))
+        rows.keep("a/b", torch.ones(4, 2))
+        with pytest.raises(RuntimeError, match="share the act/ file a__b.pt"):
+            rows.flush()
+    (tmp_path / "act" / "unit.pt").touch()
+    with pytest.raises(RuntimeError, match="each sequence range needs its own directory"):
+        _ActRowCache(str(tmp_path / "act"), 4, 1)
+
+
+def test_probe_part_rows_follow_the_role_of_each_unit():
+    """A body unit has T rows a sequence, the head none for the last position, an MTP unit none for the last two."""
+    from prismaquant import incremental_probe as probe
+    entry = dict(router_path=None, in_features=2)
+    part = {"sequences": [1, 3], "tokens": 5, "resident_names": ["head"], "probe": {
+        "meta": {"activation_rows_limit": 100}, "stats": {
+            "body": dict(entry, n_tokens_seen=10), "head": dict(entry, n_tokens_seen=8),
+            "mtp.layers.0.proj": dict(entry, n_tokens_seen=6),
+            "experts.up": dict(entry, n_tokens_seen=10, _packed_experts_module="experts"),
+            "experts.down": dict(entry, n_tokens_seen=10, _packed_experts_module="experts", in_features=3)}}}
+    units = probe._part_units(part)
+    assert {name: unit["rows"].tolist() for name, unit in units.items()} == {
+        "body": list(range(5, 15)), "experts": list(range(5, 15)),
+        "head": [5, 6, 7, 8, 10, 11, 12, 13], "mtp.layers.0.proj": [3, 4, 5, 6, 7, 8]}
+    assert units["experts"]["widths"] == {2, 3} and units["head"]["limit"] == probe.LM_HEAD_ROWS
 
 
 # -- batched calibration tokenization -------------------------------------------------
@@ -1002,6 +1544,24 @@ def test_tokenization_stops_within_one_batch_of_the_last_window(monkeypatch):
     assert alone.calls == 10
 
 
+@pytest.mark.parametrize("form", [
+    lambda ids: SimpleNamespace(input_ids=ids), lambda ids: {"input_ids": ids}, lambda ids: {"input_ids": [ids]},
+    lambda ids: SimpleNamespace(input_ids=torch.tensor([ids], dtype=torch.long)),
+    lambda ids: {"input_ids": torch.tensor(ids, dtype=torch.long).numpy()}])
+def test_a_minimal_slow_tokenizer_keeps_its_old_call(form):
+    """No option that the window sampler never passed, and lists or tensors, by attribute or by item (F-19)."""
+    class Minimal:
+        eos_token_id = 0
+
+        def __call__(self, text, *, add_special_tokens=True, truncation=False):
+            return form([len(word) for word in text.split()])
+
+    assert list(calibration_data._document_token_ids(Minimal(), ["a bb", "", "ccc"], add_special_tokens=False)) == [
+        [1, 2], [], [3]]
+    windows = calibration_data._sample_token_windows_from_texts(["a bb ccc"], Minimal(), 1, 4, seed=7)
+    assert windows.tolist() == [[1, 2, 3, 0]]
+
+
 # -- the parallel recache -------------------------------------------------------------
 
 def _replica():
@@ -1043,9 +1603,101 @@ def test_the_reduction_unifies_aliases_seen_in_different_parts():
     assert reduce_activation_max_abs(parts) == {"l1": 3.0, "l2": 5.0, "other": 1.0}
 
 
+BAD_MAXIMA = pytest.mark.parametrize("value", [float("nan"), float("inf"), -1.0, -float("inf"), True, None, "5.0"])
+
+
+@BAD_MAXIMA
+def test_a_maximum_that_no_replay_gives_is_refused_before_any_scale_changes(tmp_path, value):
+    """Dropped, it would keep the unit's stale scale (F-06)."""
+    from prismaquant import production_recache as recache
+    with pytest.raises(ValueError, match="max_abs of l1"):
+        recache.reduce_activation_max_abs([{"l1": 2.0, "l2": 1.0}, {"l1": value}], profile=_Siblings())
+    _model, cache = _replica()
+    kept = dict(cache.activation_max_abs), dict(cache.metadata or {})
+    with pytest.raises(ValueError, match="max_abs of l1"):
+        recache.recache_production_weight_cache(None, [], {"l1": "NVFP4"}, cache, max_abs={"l2": 9.0, "l1": value})
+    assert (cache.activation_max_abs, dict(cache.metadata or {})) == kept
+    part = tmp_path / "part.json"
+    with pytest.raises(ValueError, match="max_abs of l1"):
+        recache.write_max_abs_part(part, identity={}, samples=[0, 1], max_abs={"l1": value}, runtime={})
+    assert not part.exists()
+    part.write_text(json.dumps({"schema": recache.MAX_ABS_PART_SCHEMA, "identity": {}, "runtime": {},
+                                "samples": [0, 1], "max_abs": {"l1": value}, "part_sha256": "0" * 64}))
+    with pytest.raises(ValueError, match="max_abs of l1"):
+        recache.join_max_abs_parts([part], identity={})
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_a_replay_that_overflows_is_refused_and_not_read_as_unobserved(value):
+    from prismaquant.production_recache import recache_production_weight_cache
+    model, cache = _replica()
+    with torch.no_grad():
+        model.l1.weight.fill_(value)
+    cache.weights = {("l1", "NVFP4"): torch.full((32, 32), value)}
+    with pytest.raises(ValueError, match=r"gave \['l2'\] an input whose max"):
+        recache_production_weight_cache(
+            model, torch.tensor([[0, 1]]), {"l1": "NVFP4", "l2": "BF16"}, cache,
+            include_activation_quant=False, progress=False)
+    assert cache.activation_max_abs == {"l1": 2.0, "l2": 2.0}
+
+
+@pytest.mark.parametrize("pick", [lambda items: items[:1], lambda items: [items[0], *items], lambda items: [items[1]] * 2])
+def test_a_recache_map_returns_each_part_once(pick):
+    from prismaquant.production_recache import measure_production_activation_max_abs as measure
+    model, cache = _replica()
+    with pytest.raises(ValueError, match="not each of them once"):
+        measure(model, torch.tensor([[0, 0], [2, 3]]), {"l1": "NVFP4"}, cache, include_activation_quant=False,
+                progress=False, replicas=[_replica()], map_fn=lambda function, items: map(function, pick(items)))
+
+
+@pytest.mark.parametrize("count", [1, 2, 3])
+def test_an_empty_calibration_measures_nothing_at_any_width(count):
+    from prismaquant.production_recache import measure_production_activation_max_abs as measure
+    model, cache = _replica()
+    assert measure(model, torch.zeros((0, 2), dtype=torch.long), {"l1": "NVFP4"}, cache, progress=False,
+                   include_activation_quant=False, replicas=[_replica() for _ in range(count - 1)]) == {}
+
+
+def test_a_max_abs_part_seals_its_range_its_values_and_its_runtime(tmp_path, monkeypatch, capsys):
+    from prismaquant.production_recache import join_max_abs_parts, write_max_abs_part
+    identity = {"samples": 4, "microbatch_size": 2}
+    paths = [tmp_path / "a.json", tmp_path / "b.json"]
+
+    def write(runtime="one"):
+        for path, samples, value in zip(paths, ([0, 2], [2, 4]), (3.0, 5.0)):
+            write_max_abs_part(path, identity=identity, samples=samples, max_abs={"l1": value},
+                               runtime={"torch": runtime if path == paths[1] else "one"})
+
+    write()
+    assert join_max_abs_parts(paths, identity=identity) == {"l1": 5.0}
+    for change in (lambda part: part["max_abs"].update(l1=0.5), lambda part: part.update(samples=[0, 2]),
+                   lambda part: part["runtime"].update(torch="two"), lambda part: part["identity"].update(samples=5)):
+        write()
+        part = json.loads(paths[1].read_text())
+        change(part)
+        paths[1].write_text(json.dumps(part))
+        with pytest.raises(ValueError, match="does not seal its own content"):
+            join_max_abs_parts(paths, identity=identity)
+    for change in (lambda part: part.pop("runtime"), lambda part: part.update(schema="v1")):
+        write()
+        part = json.loads(paths[1].read_text())
+        change(part)
+        paths[1].write_text(json.dumps(part))
+        with pytest.raises(ValueError, match="is not a prismaquant.production_recache.max_abs_part"):
+            join_max_abs_parts(paths, identity=identity)
+    # Two runtimes are a run seal: certified mode refuses, dev mode says so and goes on (PQ #1147).
+    write(runtime="two")
+    monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "0")
+    with pytest.raises(ValueError, match="ran on another runtime"):
+        join_max_abs_parts(paths, identity=identity)
+    monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
+    assert join_max_abs_parts(paths, identity=identity) == {"l1": 5.0}
+    assert "[DEV-MODE] seal recache part runtime" in capsys.readouterr().out
+
+
 def test_max_abs_parts_join_only_one_recache_that_they_tile(tmp_path):
     from prismaquant.production_recache import (
-        join_max_abs_parts, measure_production_activation_max_abs, recache_production_weight_cache)
+        join_max_abs_parts, measure_production_activation_max_abs, recache_production_weight_cache, write_max_abs_part)
     calibration = torch.tensor([[0, 0], [2, 3], [0, 1], [3, 0], [1, 1]])
     assignment = {"l1": "NVFP4", "l2": "BF16"}
     options = dict(include_activation_quant=False, microbatch_size=2, progress=False)
@@ -1055,7 +1707,7 @@ def test_max_abs_parts_join_only_one_recache_that_they_tile(tmp_path):
         path = tmp_path / f"part-{start}-{stop}-{len(change)}.json"
         maxima = measure_production_activation_max_abs(
             _replica()[0], calibration[start:stop], assignment, _replica()[1], **options)
-        path.write_text(json.dumps({"identity": {**identity, **change}, "samples": [start, stop], "max_abs": maxima}))
+        write_max_abs_part(path, identity={**identity, **change}, samples=[start, stop], max_abs=maxima, runtime={})
         return path
 
     paths = [part(4, 5), part(0, 2), part(2, 4)]
@@ -1117,41 +1769,90 @@ def test_the_recache_cli_measures_ranges_and_applies_them_without_a_model(
             recache("gap", "--max-abs-parts", str(parts[0]))
         with pytest.raises(ValueError, match="another recache"):
             recache("changed", "--no-activation-quant", "--max-abs-parts", *map(str, parts))
+        # An edited maximum would become an exported input scale.
+        edited = json.loads(parts[1].read_text())
+        edited["max_abs"][owner] = 987654.0
+        (owned_root / "edited.json").write_text(json.dumps(edited))
+        with pytest.raises(ValueError, match="does not seal its own content"):
+            recache("edited", "--max-abs-parts", str(parts[0]), str(owned_root / "edited.json"))
+        assert not (owned_root / "edited.out").exists()
+        for bad in (["--sample-range", "0:1:2"], ["--sample-range", "0"], ["--sample-range", "0:1,1:2"],
+                    ["--microbatch-size", "0"]):
+            with pytest.raises(SystemExit) as refused:
+                recache("malformed", *bad)
+            assert refused.value.code == 2
     assert joined.activation_max_abs == whole.activation_max_abs and joined.activation_max_abs[owner] > 0
     assert joined.metadata == whole.metadata and joined.weights == whole.weights
 
 
 # -- the layer-interval cache build ---------------------------------------------------
 
-@pytest.mark.parametrize("layers, workers, ranges", [
-    (61, 1, [[0, 61]]), (61, 2, [[0, 31], [31, 61]]), (3, 9, [[0, 1], [1, 2], [2, 3]])])
-def test_layer_interval_rows_tile_the_model_with_private_outputs(layers, workers, ranges):
+@pytest.mark.parametrize("layers, workers, rendered, ranges", [
+    (61, 2, None, [[0, 31], [31, 61]]), (3, 9, None, [[0, 1], [1, 2], [2, 3]]),
+    # An interval with nothing to render joins its neighbor, at either end and in the middle.
+    (6, 3, {2, 3, 4}, [[0, 4], [4, 6]]), (6, 3, {0, 5}, [[0, 4], [4, 6]]), (6, 3, {0, 2}, [[0, 2], [2, 6]])])
+def test_layer_interval_rows_tile_the_model_with_private_outputs(layers, workers, rendered, ranges):
     from prismaquant.build_production_cache import layer_interval_rows
-    argv = ["--model", "/m", "--streaming", "--output", "/w/cache.pkl", "--cache-dir=/w/cache",
+    argv = ["--model", "/m", "--streaming", "--outp", "/w/cache.intervals", "--cache-dir=/w/cache",
             "--layer-intervals", str(workers), "--activation-cache-dir", "/act", "--output-unknown", "kept"]
-    rows = layer_interval_rows(argv, num_layers=layers, workers=workers)
+    rows = layer_interval_rows(argv, num_layers=layers, workers=workers, rendered=rendered)
     assert [row["layers"] for row in rows] == ranges
     for row, (start, stop) in zip(rows, ranges):
-        bundle = f"/w/cache.intervals/layers-{start:03d}-{stop:03d}"
+        bundle = f"/w/cache.intervals.intervals/layers-{start:03d}-{stop:03d}"  # never under a file that --output names
         assert row["argv"] == [
             "--model", "/m", "--streaming", "--activation-cache-dir", "/act", "--output-unknown", "kept",
             "--layer-range", f"{start}:{stop}", "--output", f"{bundle}/cache.pkl", "--cache-dir", f"{bundle}/cache"]
         assert row["manifest"] == f"{bundle}/manifest.json"
 
 
+@pytest.mark.parametrize("layers, workers, rendered", [(61, 1, None), (1, 4, None), (6, 3, {3}), (6, 3, set())])
+def test_a_lone_layer_interval_is_the_whole_build(layers, workers, rendered):
+    """The union refuses one bundle, so one interval keeps --output and needs no union."""
+    from prismaquant.build_production_cache import layer_interval_rows
+    argv = ["--model", "/m", "--output", "/w/c.pkl", "--layer-intervals", str(workers)]
+    row, = layer_interval_rows([*argv, "--cache-dir", "/w/c"], num_layers=layers, workers=workers, rendered=rendered)
+    assert row == {"shard_id": "whole", "layers": [0, layers], "manifest": None,
+                   "argv": ["--model", "/m", "--output", "/w/c.pkl", "--cache-dir", "/w/c"]}
+    row, = layer_interval_rows(argv, num_layers=layers, workers=workers, rendered=rendered)
+    assert row["argv"][-2:] == ["--cache-dir", "/w/c.pkl.intervals/cache"]
+
+
 def test_the_layer_interval_plan_prints_rows_and_refuses_a_partial_build(tmp_path, capsys):
     from prismaquant.build_production_cache import main
-    (tmp_path / "config.json").write_text(json.dumps({"text_config": {"num_hidden_layers": 4}}))
+    (tmp_path / "config.json").write_text(json.dumps({"text_config": {"num_hidden_layers": 6}}))
+    recipe = tmp_path / "recipe.json"
+    recipe.write_text(json.dumps({"lm_head": "NVFP4", **{
+        f"model.layers.{index}.mlp.up_proj": "BF16" if index in (2, 3) else "NVFP4" for index in range(6)}}))
     build = ["--model", str(tmp_path), "--output", str(tmp_path / "c.pkl"), "--streaming",
-             "--render-scope", "assignment", "--activation-cache-dir", "/act"]
-    assert main([*build, "--layer-intervals", "2"]) == 0
+             "--render-scope", "assignment", "--render-layer-config", str(recipe), "--activation-cache-dir", "/act"]
+    assert main([*build, "--layer-intervals", "3"]) == 0
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
-    assert [row["layers"] for row in rows] == [[0, 2], [2, 4]]
-    assert not (tmp_path / "c.intervals").exists()
+    assert [row["layers"] for row in rows] == [[0, 4], [4, 6]]  # layers 2:4 are BF16 only
+    assert not list(tmp_path.glob("*.intervals"))
     for bad in ([*build, "--layer-intervals", "0"], [*build, "--layer-intervals", "2", "--layer-range", "0:1"],
-                [*build[:-2], "--layer-intervals", "2"]):
+                [*build[:-2], "--layer-intervals", "2"],
+                [*build[:-4], "--activation-cache-dir", "/act", "--layer-intervals", "2"]):
         with pytest.raises(SystemExit):
             main(bad)
+
+
+def test_a_layer_range_without_a_profile_is_a_refusal(tmp_path, monkeypatch, capsys):
+    from prismaquant import build_production_cache as producer
+    recipe = tmp_path / "recipe.json"
+    recipe.write_text(json.dumps({"model.layers.0.mlp.up_proj": "NVFP4"}))
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 4}))
+    monkeypatch.setattr(producer, "detect_profile_with_warning", lambda *args, **kwargs: None)
+    monkeypatch.setattr(producer, "require_cuda_hot_path", lambda *args: torch.device("cpu"))
+    monkeypatch.setattr(producer, "_load_cache_calibration", lambda *args: torch.zeros((1, 4), dtype=torch.long))
+    monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", lambda *args, **kwargs: None)
+    build = ["--model", str(tmp_path), "--output", str(tmp_path / "c.pkl"), "--streaming", "--render-scope",
+             "assignment", "--render-layer-config", str(recipe), "--activation-cache-dir", str(tmp_path),
+             "--cache-dir", str(tmp_path / "cache")]
+    assert producer.main([*build, "--layer-range", "0:1"]) == 2
+    assert "--layer-range needs a model profile" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        producer.main([*build, "--layer-intervals", "2"])
+    assert "--layer-intervals needs a model profile" in capsys.readouterr().err
 
 
 def test_interval_renders_union_to_the_whole_build(tmp_path, monkeypatch):
@@ -1244,6 +1945,56 @@ def test_the_wire_reader_reads_the_next_windows_blob_during_the_last_verificatio
     assert set(cache.metadata["verified_cells"]) == set(data.cells) and len(held) == len(data.cells)
 
 
+@pytest.mark.parametrize("refuse", [True, False])
+def test_the_window_guard_reads_no_wire_in_flight_and_its_refusal_unwinds_none(tmp_path, monkeypatch, refuse):
+    """The next window's blob is read ahead, and it lands before the guard looks or an owner exits (F-08)."""
+    from contextlib import contextmanager
+    from test_joint_qualification_windows import fixture, policy
+    from prismaquant import production_weight_cache, tessera_joint_aura as bridge
+    runner, data, capture, events, _live, _observed = fixture(tmp_path, monkeypatch)
+    config = policy()
+    config["max_load_buffer_bytes"] = max(Path(cell["render"]).stat().st_size for cell in data.cells.values())
+    read, active, quiet, submitted = bridge._read_verified_wire_blob, [], [], threading.Event()
+
+    def reading(cell):
+        active.append(cell)
+        submitted.set()
+        try:
+            threading.Event().wait(0.05)  # long enough that an undrained read is still here at the next check
+            return read(cell)
+        finally:
+            active.remove(cell)
+
+    window = production_weight_cache.ProductionWeightCache.resident_window
+
+    @contextmanager
+    def watched(self, *args, **kwargs):
+        with window(self, *args, **kwargs) as receipt:
+            try:
+                yield receipt
+            finally:
+                quiet.append(("window exit", len(active)))
+
+    def check(label, **_reserve):
+        if label.startswith("after_joint_qualification_window"):
+            quiet.append(("guard", len(active)))
+            if refuse:
+                raise RuntimeError("the guard refused")
+
+    monkeypatch.setattr(bridge, "_read_verified_wire_blob", reading)
+    monkeypatch.setattr(production_weight_cache.ProductionWeightCache, "resident_window", watched)
+    options = dict(capture=capture, max_render_bytes=10000, file_load_workers=1, qualification_window=config,
+                   qualification_guard=SimpleNamespace(check=check, snapshot=dict))
+    if refuse:
+        with pytest.raises(RuntimeError, match="the guard refused"):
+            bridge.prepare_cache(runner, data, **options)
+        assert events[-1] == ("unload", 0) and len(quiet) == 2
+    else:
+        bridge.prepare_cache(runner, data, **options)
+        assert len(quiet) == 2 * len(data.cells)
+    assert submitted.is_set() and not any(reads for _where, reads in quiet)
+
+
 # -- bandwidth-weighted scratch tiers -------------------------------------------------
 
 @pytest.fixture
@@ -1312,6 +2063,80 @@ def test_the_weighted_shares_have_the_shortest_longest_transfer():
     assert hardware_tiers._shares(list("abcde"), [3, 3]) == [["a", "c", "e"], ["b", "d"]]
 
 
+@pytest.mark.parametrize("rates, counts", [
+    ([0.5, 0.0], [10, 0]), ([10.0, -1.0], [10, 0]), ([float("nan"), 1.0], [0, 10]), ([1.0, float("nan")], [10, 0]),
+    ([float("inf"), 5.0], [0, 10]), ([True, 5.0], [0, 10]), ([5.0, None], [10, 0]),
+    ([0.0, 0.0], [5, 5]), ([float("inf"), float("inf")], [5, 5]), ([5.0, 5.0], [5, 5])])
+def test_a_rate_that_is_no_measurement_weighs_nothing(rates, counts):
+    assert [len(share) for share in hardware_tiers._shares(range(10), rates)] == counts
+
+
+@pytest.mark.parametrize("rate", [float("inf"), float("nan"), -1.0, True, False])
+@pytest.mark.parametrize("others", [0, 1])
+def test_a_declared_rate_is_a_finite_positive_number(rate, others):
+    declared = [dict(path="/a", bytes_per_second=rate), *[dict(path="/b", bytes_per_second=1)] * others]
+    with pytest.raises(ValueError, match="invalid scratch tier"):
+        hardware_tiers.scratch_tiers(hardware_tiers.Capability("cuda", True, 0), declared, fits=no_device)
+
+
+def test_the_weighted_shares_fill_a_small_member_and_give_the_rest_away():
+    def counts(slots, *members):
+        shares = hardware_tiers._shares(range(slots), *members)
+        return shares and [len(share) for share in shares]
+
+    assert counts(6, [4, 2], [3, 3]) == [3, 3] and counts(7, [4, 2], [3, 3]) is None
+    assert counts(11, [10, 1], [4, 99]) == [4, 7]  # a fast RAM disk of 4 slots holds 4 slots
+    # The second member shares the first one's link: it takes the link's slots once the first is full.
+    assert counts(12, [4, 4, 2], [3, 99, 99], ["a", "a", "b"]) == [3, 5, 4]
+    assert counts(6, [4, 4, 2], [99, 99, 99], ["a", "a", "b"]) == [4, 0, 2]
+    rng = random.Random(12)
+    for _ in range(200):
+        rates = [rng.choice((1, 1.5, 3, 7, 12.5)) for _ in range(rng.randint(2, 3))]
+        room, slots = [rng.randint(0, 6) for _ in rates], rng.randint(1, 9)
+        shares = hardware_tiers._shares(range(slots), rates, room)
+        splits = [split for split in ((a, b, slots - a - b) for a in range(slots + 1) for b in range(slots + 1 - a))
+                  if not any(split[len(rates):]) and all(count <= most for count, most in zip(split, room))]
+        assert (shares is None) == (not splits)
+        if splits:
+            assert max(len(share) / rate for share, rate in zip(shares, rates)) == min(
+                max(count / rate for count, rate in zip(split, rates)) for split in splits)
+
+
+def test_a_feasible_weighted_plane_is_placed_up_to_each_ceiling(drives):
+    ram, nvme = drives("ram", "nvme")
+    tiers = _tiers([(ram, 4), (nvme, 2)], **{ram: dict(max_bytes=3 * 4096), nvme: dict(max_bytes=3 * 4096)})
+    with ExitStack() as scope:
+        plane, keys = _place(tiers, scope, 6)
+        assert [len(store._slots) for store in dict.fromkeys(_homes(plane, keys))] == [3, 3]
+
+
+def test_a_full_directory_hands_its_links_share_to_the_next_one_on_that_link(drives, monkeypatch):
+    first, second, other = drives("first", "second", "other")
+    drives.links.update({first: "hca", second: "hca"})
+    homes = record_scratch_homes(monkeypatch)
+    fake_disk_usage(monkeypatch, {first: [0, 10**9], second: [10**9, 10**9], other: [10**9, 10**9]})
+    with ExitStack() as scope:
+        plane, keys = _place(_tiers([(first, 12), (second, 10), (other, 5)]), scope, 6)
+        assert homes == [second, other]
+        assert [len(store._slots) for store in dict.fromkeys(_homes(plane, keys))] == [4, 2]
+
+
+@pytest.mark.parametrize("rate", [4, 0])
+def test_directories_of_one_link_never_stripe_a_weighted_plane(drives, monkeypatch, rate):
+    a, b = drives("a", "b")
+    drives.links.update({a: "one", b: "one"})
+    homes = record_scratch_homes(monkeypatch)
+    # ``scratch_tiers`` refuses two unmeasured directories; a caller that builds tiers can still hold them.
+    tiers = [tier._replace(bytes_per_second=rate * GB) if tier.name in (a, b) else tier
+             for tier in _tiers([(a, 4), (b, 4)], **{a: dict(max_bytes=5 * 4096), b: dict(max_bytes=8 * 4096)})]
+    with ExitStack() as scope:
+        plane, _keys = _place(tiers, scope, 8)
+        assert isinstance(plane, hardware_tiers._Disk) and homes == [b]  # whole, on the one that holds it
+    with ExitStack() as scope:  # the unweighted grouping, by rate alone, is not changed
+        plane, _keys = _place(tiers, scope, 8, weighted=False)
+        assert isinstance(plane, hardware_tiers._Stripe)
+
+
 def test_a_slow_drive_that_would_lengthen_the_transfer_gets_no_slot(drives, monkeypatch):
     fast, slow = drives("fast", "slow")
     homes = record_scratch_homes(monkeypatch)
@@ -1344,8 +2169,8 @@ def test_a_full_or_absent_member_leaves_the_stripe_and_keeps_every_reservation(d
     with ExitStack() as scope:
         plane, keys = _place(tiers, scope, 10)
         stores = dict.fromkeys(_homes(plane, keys))
-        assert [len(store._slots) for store in stores] == [8, 2]
-        assert (state[fast][0], state[middle][0], state[slow][0]) == (10**9 - 8 * 4096, 104_096, 10**9 - 2 * 4096)
+        assert [len(store._slots) for store in stores] == [8, 1, 1]  # the middle drive gives what it has
+        assert (state[fast][0], state[middle][0], state[slow][0]) == (10**9 - 8 * 4096, 100_000, 10**9 - 4096)
         assert f"skips tier {absent}" in capsys.readouterr().out
     assert (state[fast][0], state[slow][0]) == (10**9, 10**9)
 
@@ -1360,7 +2185,7 @@ def test_a_weighted_plane_holds_the_cumulative_cap_and_falls_back_to_one_drive(d
         first = place("first", (1024,), torch.float32, keys)
         assert [len(store._slots) for store in dict.fromkeys(_homes(first, keys))] == [4, 2]
         second = place("second", (1024,), torch.float32, keys)  # the slow drive's cap is spent
-        assert isinstance(second, hardware_tiers._Disk) and homes == [fast, slow, fast, fast]
+        assert isinstance(second, hardware_tiers._Disk) and homes == [fast, slow, fast]
 
 
 @pytest.mark.parametrize("unified", [True, False])
@@ -1400,7 +2225,7 @@ def test_a_local_ram_disk_is_refused_and_an_rdma_ram_disk_leads(drives, tmp_path
         assert [len(store._slots) for store in dict.fromkeys(_homes(plane, keys))] == [6, 2]
 
 
-def test_links_name_the_device_or_the_hca(tmp_path):
+def test_links_name_the_drive_or_the_hca(tmp_path, monkeypatch, capsys):
     def link(path, **options):
         tier, = _tiers([(str(path), 1)], **{str(path): options})[1:]
         return hardware_tiers._link(tier)
@@ -1410,6 +2235,22 @@ def test_links_name_the_device_or_the_hca(tmp_path):
     first, second, other = (link(path, rdma=True, max_bytes=1, hca=hca) for path, hca in (
         ("/a", "mlx5_0"), ("/b", "mlx5_0"), ("/a", "mlx5_1")))
     assert first == second != other
+    # Two partitions are their drive. A device number without a block-device entry is itself.
+    device, drive = os.stat(tmp_path).st_dev, tmp_path / "sys" / "nvme0n1"
+    (drive / "nvme0n1p2").mkdir(parents=True)
+    (drive / "dev").write_text("259:7\n")
+    monkeypatch.setattr(hardware_tiers, "BLOCK_DEVICES", tmp_path / "sys")
+    assert link(tmp_path) == device
+    (tmp_path / "sys" / f"{os.major(device)}:{os.minor(device)}").symlink_to(drive / "nvme0n1p2")
+    assert link(tmp_path) == device
+    (drive / "nvme0n1p2" / "partition").write_text("2\n")
+    assert link(tmp_path) == os.makedev(259, 7)
+    # An rdma tier that names no HCA can share any other's: then they count as one link, and it is said.
+    tiers = _tiers([("/a", 3), ("/b", 2), ("/c", 1)], **{
+        "/a": dict(rdma=True, max_bytes=1, hca="mlx5_0"), "/b": dict(rdma=True, max_bytes=1)})[1:]
+    assert hardware_tiers._links(tiers) == [("rdma", None), ("rdma", None), "/c"]
+    assert "declares no hca" in capsys.readouterr().out
+    assert hardware_tiers._links([tiers[1], tiers[2]]) == [("rdma", None), "/c"] and not capsys.readouterr().out
 
 
 @WORKERS
@@ -1431,4 +2272,76 @@ def test_measured_tiers_take_the_slower_direction_and_drop_an_absent_drive(drive
     measured = hardware_tiers.measure_scratch_tiers(declared, slot_bytes=4096, slots=3, clock=clock)
     assert measured == [dict(path=a, bytes_per_second=3 * 4096 / 4.0, max_bytes=10**6),
                         dict(path=b, bytes_per_second=3 * 4096 / 4.0)]
-    assert "leaves out tier" in capsys.readouterr().out and not list(Path(a).iterdir())
+    out = capsys.readouterr().out
+    assert "leaves out tier" in out and not list(Path(a).iterdir())
+    # The report names the directories that ran together: at width 1, each ran alone.
+    assert [line.split(": ", 1)[1] for line in out.splitlines() if "measures together" in line] == (
+        [f"['{a}']", f"['{b}']"] if workers == 1 else [f"['{a}', '{b}']"])
+
+
+@pytest.mark.parametrize("marks", [(0, 0, 0), (0, 0, 1), (0, 1, 1), (0, -1, -2), (0, float("nan"), 4),
+                                   (0, float("inf"), float("inf"))])
+def test_a_clock_that_gives_no_interval_leaves_the_tier_out(drives, engine, capsys, marks):
+    engine(1)
+    a, = drives("a")
+    assert hardware_tiers.measure_scratch_tiers([dict(path=a)], slot_bytes=4096, slots=1, clock=iter(marks).__next__) == []
+    assert "no finite positive intervals" in capsys.readouterr().out
+
+
+def test_a_measurement_stays_inside_the_ceiling_and_the_free_space_reserve(drives, engine, monkeypatch, capsys):
+    from prismaquant import perturbed_x_cache
+    engine(4)
+    capped, tight, tiny, full = drives("capped", "tight", "tiny", "full")
+    opened, store = {}, perturbed_x_cache.ExactCotangentScratch
+
+    def record(records, *, directory, max_bytes, **options):
+        opened[directory] = max_bytes
+        return store(records, directory=directory, max_bytes=max_bytes, **options)
+
+    monkeypatch.setattr(perturbed_x_cache, "ExactCotangentScratch", record)
+    usage = {capped: (10**9, 10**9), tight: (100_000 + 3 * 4096, 10**6), tiny: (10**9, 10**9), full: (0, 10**9)}
+    monkeypatch.setattr(hardware_tiers.shutil, "disk_usage",
+                        lambda path: SimpleNamespace(free=usage[str(path)][0], total=usage[str(path)][1]))
+    measured = hardware_tiers.measure_scratch_tiers(
+        [dict(path=capped, max_bytes=2 * 4096 + 1), dict(path=tight), dict(path=tiny, max_bytes=1), dict(path=full)],
+        slot_bytes=4096, slots=8)
+    assert opened == {capped: 2 * 4096, tight: 3 * 4096}
+    assert [tier["path"] for tier in measured] == [capped, tight]
+    assert capsys.readouterr().out.count("no room for one 4096-byte slot") == 2
+
+
+@pytest.mark.parametrize("fault", [RuntimeError("Stage B spill short direct write"), OSError("I/O error")])
+@pytest.mark.parametrize("where", ["open", "write"])
+def test_one_failed_measurement_costs_no_other_tier_and_leaves_no_work(drives, engine, monkeypatch, capsys, fault, where):
+    from prismaquant import perturbed_x_cache
+    value = engine(3)
+    good, bad, fine = drives("good", "bad", "fine")
+    closed, together, store = [], [], perturbed_x_cache.ExactCotangentScratch
+    barrier = threading.Barrier
+
+    class Failing(store):
+        def __init__(self, records, *, directory, **options):
+            self.home = directory
+            if directory == bad and where == "open":
+                raise fault
+            super().__init__(records, directory=directory, **options)
+
+        def __setitem__(self, key, tensor):
+            if self.home == bad:
+                raise fault
+            super().__setitem__(key, tensor)
+
+        def close(self):
+            closed.append(getattr(self, "home", None))
+            super().close()
+
+    monkeypatch.setattr(perturbed_x_cache, "ExactCotangentScratch", Failing)
+    monkeypatch.setattr(hardware_tiers.threading, "Barrier",
+                        lambda parties, **options: together.append(parties) or barrier(parties, **options))
+    measured = hardware_tiers.measure_scratch_tiers(
+        [dict(path=path) for path in (good, bad, fine)], slot_bytes=4096, slots=2)
+    assert [tier["path"] for tier in measured] == [good, fine]
+    assert all(hardware_tiers._usable_rate(tier["bytes_per_second"]) for tier in measured)
+    assert f"leaves out tier {bad}: {fault}" in capsys.readouterr().out
+    assert together == [3 if where == "write" else 2] and {good, fine} <= set(closed)
+    assert value.submit(lambda: "free").result(60) == "free"
