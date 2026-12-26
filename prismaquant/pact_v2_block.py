@@ -10,6 +10,7 @@ from fractions import Fraction
 from io import BytesIO
 import pickle
 from types import MappingProxyType
+from uuid import uuid4
 
 from .commingling_receipt import SiteKey
 from .contract_checks import Contract
@@ -33,6 +34,7 @@ class MapTask:
     index: int
     identity: object
     payload: tuple
+    invocation: bytes = b''
 
     def __getstate__(self):
         out = BytesIO()
@@ -53,9 +55,15 @@ def _answer(task):
 def checked_map(ordered_map, fn, tasks) -> list:
     """``[fn(item) for identity, item in tasks]`` on ``ordered_map``. Each answer names the position and the identity of its
     task. A map that loses, adds, repeats or moves an answer refuses here, before any result is used."""
-    tasks = [MapTask(i, identity, (fn, item)) for i, (identity, item) in enumerate(tasks)]
-    answers = list(ordered_map(_answer, tasks))
-    if [(a.index, a.identity) if type(a) is MapTask else a for a in answers] != [(t.index, t.identity) for t in tasks]:
+    # One transport token binds all inputs of this call (including receipts, modes, menus and prices).
+    # It survives a process map and never enters a solver result or a receipt.
+    invocation = uuid4().bytes
+    roster = tuple(MapTask(i, identity, (fn, item), invocation) for i, (identity, item) in enumerate(tasks))
+    answers = list(ordered_map(_answer, list(roster)))
+    if len(answers) != len(roster) or any(
+        type(a) is not MapTask or a.invocation != invocation or a.index != t.index or a.identity != t.identity
+        for a, t in zip(answers, roster)
+    ):
         raise ValueError("the ordered map lost, added, repeated or moved a result")
     return [result for result, in (a.payload for a in answers)]
 

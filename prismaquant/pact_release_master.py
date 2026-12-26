@@ -39,7 +39,7 @@ class _RecoveryFailure(ValueError):
 
 def _one_solver_thread():
     """HiGHS keeps one scheduler for each calling thread, at the size of its first solve. After a solve with the default
-    size (``water_fill``), it refuses ``threads=1``. The reset lets the next solve set the size."""
+    size, it refuses ``threads=1``. The reset lets the next solve set the size."""
     if not hasattr(_Highs, "resetGlobalScheduler"):
         raise RuntimeError("this SciPy has no scipy.optimize._highspy._core._Highs.resetGlobalScheduler (SciPy 1.18.1 has it): "
                            "the release master cannot set HiGHS to one thread")

@@ -98,7 +98,7 @@ def _affine_cover(costs, anchors, available):
     columns = [tuple(row[f] for f in order) for row in costs for order in orders]
     one = kron(eye(len(costs)), [[1] * len(orders)])
     result = milp([int(order[0] != anchors[0]) for order in orders] * len(costs),
-                  integrality=1, bounds=Bounds(0, 1), constraints=[
+                  integrality=1, bounds=Bounds(0, 1), options={"threads": 1}, constraints=[
                       LinearConstraint(one, 1, 1), LinearConstraint(list(zip(*columns)), 0, available)])
     if result.status != 2:
         require(result.success, f"affine placement optimization failed: {result.message}")
@@ -327,7 +327,7 @@ def _path_cover(edges, menus, required, size, minimum):
     rows, columns, data = zip(*entries)
     matrix = coo_matrix((data, (rows, columns)), shape=(len(lower), len(costs)))
     result = milp(costs, integrality=integer, bounds=Bounds(0, 1), constraints=LinearConstraint(matrix, lower, upper),
-                  options={"mip_rel_gap": 0.})
+                  options={"threads": 1, "mip_rel_gap": 0.})
     if result.status == 2:
         return
     require(result.success, f"Stage 2 placement optimization failed: {result.message}")

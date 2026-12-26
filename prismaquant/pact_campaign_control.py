@@ -30,8 +30,10 @@ def _weight_digests(paths):
     if not share:
         yield [partial(served_weight_digest, path) for path in paths]
         return
-    hashes = [ENGINE.submit(served_weight_digest, path, share + (i < extra)) for i, path in enumerate(paths)]
+    hashes = []
     try:
+        for i, path in enumerate(paths):
+            hashes.append(ENGINE.submit(served_weight_digest, path, share + (i < extra)))
         yield [h.result for h in hashes]
     finally:
         for h in hashes:

@@ -242,8 +242,8 @@ def test_a_block_task_keeps_the_preference_for_encoded_wires():
     assert set(paths) == {("b",)}
 
 
-def test_a_solve_with_default_threads_does_not_break_the_release_master():
-    """HiGHS keeps the scheduler of a thread. The latency solve sizes that of a new thread with default threads; at 71aa1559
+def test_a_latency_solve_does_not_break_the_release_master():
+    """HiGHS keeps the scheduler of a thread. The latency solve used to select the default thread count; at 71aa1559
     the next ``threads=1`` solve on the thread ended with 'HiGHS Status 0: Not Set'."""
     choices = [Choice({"a": "lo"}, 2., 1, 1.), Choice({"a": "hi"}, 1., 2, 1.)]
 
@@ -490,8 +490,8 @@ def test_both_checkpoints_of_a_control_hash_together_within_one_thread_budget(fi
     meet, seen = Barrier(2), {}
 
     def digest(path, threads=None):
-        meet.wait(60)
         seen[path.name] = threads
+        meet.wait(60)
         return "observed"
 
     assert fill(digest) == ["candidate"] and [seen["one"], seen["two"]] == shares
@@ -558,7 +558,12 @@ def _late(fn, items):
     raise OSError("late")
 
 
-FAULTS = dict(duplicate=lambda fn, items: (lambda r: r[:1] * len(r))(list(map(fn, items))), short=lambda fn, items: list(map(fn, items))[:-1],
+def _cut(fn, items):
+    items.pop()
+    return list(map(fn, items))
+
+
+FAULTS = dict(cut=_cut, duplicate=lambda fn, items: (lambda r: r[:1] * len(r))(list(map(fn, items))), short=lambda fn, items: list(map(fn, items))[:-1],
               empty=lambda fn, items: [], swapped=lambda fn, items: list(map(fn, items))[::-1],
               extra=lambda fn, items: (lambda r: r + r[-1:])(list(map(fn, items))), none=lambda fn, items: [None for _ in items],
               unrun=lambda fn, items: list(items))
@@ -727,3 +732,85 @@ def test_a_scipy_without_the_private_reset_refuses_the_solve_and_not_the_import(
         monkeypatch.setattr(release, "_Highs", highs)
         with pytest.raises(RuntimeError, match="no scipy.optimize._highspy._core._Highs.resetGlobalScheduler"):
             random_release(0).solve()
+
+
+def test_partial_control_submission_cancels_the_accepted_hash(monkeypatch):
+    from concurrent.futures import Future
+    from prismaquant.io_engine import ENGINE
+
+    first = Future()
+
+    def submit(fn, path, threads):
+        if path == "one":
+            return first
+        raise OSError("second submission")
+
+    monkeypatch.setenv("PQ_SHIPCARD_RS_THREADS", "2")
+    monkeypatch.setattr(ENGINE, "submit", submit)
+    with pytest.raises(OSError, match="second submission"), control._weight_digests(["one", "two"]):
+        pytest.fail("submission succeeded")
+    assert first.cancelled()
+
+
+def _replay():
+    answers = []
+
+    def run(fn, tasks):
+        if not answers:
+            answers.extend(map(fn, tasks))
+        return answers
+
+    return run
+
+
+def test_previous_bind_cannot_attest_a_new_mode_or_receipt(tmp_path):
+    inputs = build_menu_case(tmp_path).inputs()
+    for override in (dict(mode="invalid-mode"), dict(receipt=None)):
+        run = _replay()
+        binder.solve_and_publish_batch_v2([inputs], ordered_map=run)
+        with pytest.raises(ValueError, match="the ordered map lost"):
+            binder.solve_and_publish_batch_v2([inputs | override], ordered_map=run)
+
+
+def test_old_menu_and_price_answers_refuse_even_at_identical_caps():
+    caps, blocks, budgets = _replay(), _replay(), _replay()
+    random_release(0, cap_map=caps).independent()
+    with pytest.raises(ValueError, match="the ordered map lost"):
+        random_release(1, cap_map=caps).independent()
+    for seed in (0, 1):
+        observations, legal, wires = _campaign(seed)
+        if not seed:
+            propose(observations, legal, [dict(resident_bytes=60)], wires, ordered_map=budgets)
+        else:
+            with pytest.raises(ValueError, match="the ordered map lost"):
+                propose(observations, legal, [dict(resident_bytes=60)], wires, ordered_map=budgets)
+
+    def first_pass(fn, tasks):
+        if not saved:
+            saved.extend(blocks(fn, tasks))
+            raise OSError("saved prices")
+        return saved
+
+    saved = []
+    with pytest.raises(OSError, match="saved prices"):
+        random_release(0, block_map=first_pass).solve(alpha=".3")
+    with pytest.raises(ValueError, match="the ordered map lost"):
+        random_release(1, block_map=first_pass).solve(alpha=".3")
+
+
+def test_placement_and_latency_milps_request_one_thread(monkeypatch):
+    from scipy import optimize
+    from prismaquant import pact_campaign_jobs as jobs
+
+    solve, counts = optimize.milp, []
+
+    def record(*args, **kwargs):
+        counts.append(kwargs["options"]["threads"])
+        return solve(*args, **kwargs)
+
+    monkeypatch.setattr(optimize, "milp", record)
+    choices = [Choice({"a": "lo"}, 2., 1, 1.), Choice({"a": "hi"}, 1., 2, 1.)]
+    assert water_fill({"a": choices}, 1, latency_budget_ms=1)["a"] == choices[0]
+    assert next(jobs._affine_cover([dict(a=1, b=2, c=3)], "abc", 3))[0] == ("a",)
+    assert jobs._path_cover(["edge"], [("a",), ("b",)], set(), 0, 1) == [("a", "b")]
+    assert counts == [1, 1, 1]
