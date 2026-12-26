@@ -4,7 +4,8 @@ from __future__ import annotations
 from functools import lru_cache
 
 from tessera.scale_codec import GROUP_WEIGHTS, HALF_WEIGHTS
-from tessera.manifest import RotationState
+from tessera.grammar import rate_set
+from tessera.manifest import BodyKind, RotationState, ScalePlaneKind
 
 from .tessera_formats import (
     _HARDWARE_BASES, _MAX_ARITY_SEARCH, _STRUCTURES, TesseraFamily, TesseraFormatError,
@@ -204,9 +205,6 @@ def planned_wire_facts(family, rung: int, *, recipe=None, structure=None) -> dic
     so the decision core refuses such a requirement by name: absent evidence
     is not a pass.
     """
-    from tessera.grammar import rate_set
-    from tessera.manifest import BodyKind, ScalePlaneKind
-
     spec, k = pricing_family(family, rung, None)
     wire = _render_wire_recipe(spec, rung, recipe=recipe, structure=structure, scale_group_k=k)
     root = spec.root_rate(int(rung), recipe=wire)
