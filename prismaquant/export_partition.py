@@ -30,11 +30,12 @@ def dispatch_partitions(tensors, producer, run, *, map_fn=map) -> list:
     """Take one tensor census, then call ``run(partition, count)`` for each whole-layer partition.
 
     ``map_fn(function, partitions)`` selects the executor. It must give the results in partition order, as ``map``,
-    ``Executor.map`` and ``pact_campaign_offload.each_on_io_pool`` do. A failed partition raises: there is no
-    partial result.
+    ``Executor.map`` and ``pact_campaign_offload.each_on_io_pool`` do. With ``each_on_io_pool``, ``run`` must not
+    wait for the IO pool. Each result carries the index of its partition. A lost, repeated or misplaced result
+    raises, and so does a failed partition: there is no partial result.
     """
     partitions = whole_layer_partitions(dict(tensors), producer)
-    results = list(map_fn(lambda partition: run(partition, len(partitions)), partitions))
-    if len(results) != len(partitions):
-        raise ValueError("partition dispatch lost a result")
-    return results
+    results = list(map_fn(lambda partition: (partition["index"], run(partition, len(partitions))), partitions))
+    if (indices := [index for index, _ in results]) != list(range(len(partitions))):
+        raise ValueError(f"partition dispatch lost a result or its order: {len(partitions)} partitions gave {indices}")
+    return [result for _, result in results]
