@@ -1895,6 +1895,11 @@ def test_the_selection_reads_a_joined_arm(tmp_path, monkeypatch):
     def split(spec, base, output, *args, **kwargs):
         if spec["kind"] == "teacher":
             return serve(spec, base, output, *args, **kwargs)
+        # The fixture calls the arm directly. A campaign request also pins the plan and the Stage 2 scope.
+        prices = read_pin(base, spec["prices"])
+        plan, receipt = prices["inputs"]["plan_inputs"], read_pin(base, spec["receipt"])
+        (base / "joined-scope").write_bytes(codec.encoded(receipt["scope"]))
+        spec = spec | dict(plan_inputs=dict(plan, path=str(Path(prices["input_directory"], plan["path"]))), scope=_pins(base / "joined-scope")[0])
         parts = []
         for k in (1, 0):
             part = Path(mkdtemp(dir=base))
