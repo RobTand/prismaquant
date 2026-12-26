@@ -23,10 +23,9 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache
-from threading import Condition, Lock, local
+from threading import Condition, local
 
 import torch
 
@@ -55,31 +54,6 @@ BF16_NORMAL_MIN = 2.0 ** -126
 def _check_encode(ok, where):
     if not ok:
         raise ValueError(f"invalid URTQ1 encode: {where}")
-
-
-_IEEE_LOCK, _ieee_users, _ieee_held = Lock(), 0, None
-
-
-@contextmanager
-def _ieee_scope():
-    """``ieee_matmul_ctx`` for threads that overlap. The precision is process state: the first scope saves the prior value
-    and the last one restores it. A scope refuses if code outside this module changed the precision before its end."""
-    global _ieee_users, _ieee_held
-    with _IEEE_LOCK:
-        if not _ieee_users:
-            held = ieee_matmul_ctx()
-            held.__enter__()
-            _ieee_held = held
-        _ieee_users += 1
-    try:
-        yield
-        if any(b.matmul.fp32_precision != "ieee" for b in (torch.backends.cuda, torch.backends.mkldnn)):
-            raise RuntimeError("the FP32 matmul precision changed during a URTQ1 encode")
-    finally:
-        with _IEEE_LOCK:
-            _ieee_users -= 1
-            if not _ieee_users:
-                _ieee_held.__exit__(None, None, None)
 
 
 # ------------------------------------------------------------------------------------------------------ guard
@@ -260,7 +234,7 @@ def factor_gram(hess, n_samples, *, is_moe_expert=False, prior=None, max_beta=1.
         _check_encode(is_moe_expert, "a near-miss prior belongs to a routed expert")
         hess, sigma = shrink_cold_expert_gram(hess, prior, n_samples), SIGMA_REG
     beta, hess = min(beta, float(max_beta)), hess.detach().float()
-    with _ieee_scope():
+    with ieee_matmul_ctx():
         d = hess.diagonal()
         if bool((d > 0).any()):
             h = damped_gram(hess, sigma)
@@ -554,7 +528,7 @@ def encode_urtq_batch(ctx, weights: Sequence[torch.Tensor], factors: Sequence[Gr
             kept[c0] = w
         return w
 
-    with _ieee_scope():
+    with ieee_matmul_ctx():
         prices, floored = zip(*(output_price(p, n, dev, p_floor_ratio) for p in p_outs))
         p = torch.stack(prices)
         ref, live_in = torch.empty((e, n), dtype=torch.float64, device=dev), torch.zeros((e, m, 1), dtype=torch.bool, device=dev)
@@ -681,10 +655,12 @@ def _pool_batches(ctx, weights, rates, batch_bytes):
             gram, chunk, tiles = k * k, k * min(n, COL_CHUNK), min(GAIN_TILES, n * k // 256)
             # Each unit: its factor, one source chunk, the planes of all rates, and the largest of three phases: the axis
             # scales, the gain trials, the feedback loop.
-            unit = 8 * gram + 4 * chunk + n * k * sum(words) // 16 + max(
+            # Full-length prices and stacks, FP64 reference, mask, axis and search scales, and each rate's scale pair.
+            vectors = 32 * n + 4 * (n + k) * len(words)
+            unit = 8 * gram + 4 * chunk + vectors + n * k * sum(words) // 16 + max(
                 16 * chunk, 256 * 24 * len(GAINS) * tiles + n * k // 16, 4 * gram + 12 * chunk + 640 * min(n, COL_CHUNK))
             # Once for each batch: the search workspace, and the factorization or the decode and refit of one unit.
-            size = max(1, (batch_bytes - work - max(32 * gram, 16 * gram + 48 * chunk)) // unit)
+            size = max(1, (batch_bytes - work - max(32 * gram, 16 * gram + 48 * chunk + 32 * n)) // unit)
         yield from (units[i:i + size] for i in range(0, len(units), size))
 
 
@@ -743,7 +719,7 @@ def encode_pool(ctx, weights, grams, rates, *, sample_counts, encode_rows, fit_r
                 return {}  # The pool ended, or an earlier unit refuses it.
             running += 1
         try:
-            with _ieee_scope():
+            with ieee_matmul_ctx():
                 try:
                     return encode(units)
                 except Exception as error:
@@ -757,7 +733,7 @@ def encode_pool(ctx, weights, grams, rates, *, sample_counts, encode_rows, fit_r
                 turn.notify_all()
 
     pool = {}
-    with _ieee_scope():
+    with ieee_matmul_ctx():
         try:
             for rows in ordered_map(work, _pool_batches(ctx, weights, rates, batch_bytes)):
                 pool |= rows

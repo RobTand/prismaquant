@@ -363,7 +363,15 @@ def test_a_refused_batch_does_not_change_the_precision_of_a_running_one(low_prec
 
 def test_a_pool_waits_for_its_workers_if_the_map_fails(low_precision, monkeypatch):
     """The map gives up while a batch runs. Only the wait of the pool lets that batch go on, so a pool without it fails here."""
-    backend, futures = Held(), []
+    backend, futures, finished = Held(), [], Event()
+    encode = urtq.encode_urtq_batch
+
+    def track(*args, **kwargs):
+        rows = encode(*args, **kwargs)
+        finished.set()
+        return rows
+
+    monkeypatch.setattr(urtq, "encode_urtq_batch", track)
 
     class Turn(Condition):
         def wait_for(self, *args):
@@ -380,10 +388,11 @@ def test_a_pool_waits_for_its_workers_if_the_map_fails(low_precision, monkeypatc
         try:
             with pytest.raises(KeyError, match="the map"):
                 urtq.encode_pool(_context(backend), **_pool((32, 48), (16, 64)), ordered_map=abandon)
-            assert futures[0].done() and low_precision() == ("bf16", "tf32")
+            assert finished.is_set() and low_precision() == ("bf16", "tf32")
         finally:
             backend.release.set()
     assert set(backend.seen) == {("ieee", "ieee")} and low_precision() == ("bf16", "tf32")
+    assert futures[0].result()
     assert futures[1].result() == {}  # The batch that waited in the queue did not encode.
 
 
@@ -403,17 +412,33 @@ def test_the_last_of_two_overlapping_pools_restores_the_precision(low_precision)
     assert between == ("ieee", "ieee") and set(a.seen + b.seen) == {between} and low_precision() == ("bf16", "tf32")
 
 
-def test_a_pool_refuses_if_other_code_changes_the_precision(low_precision):
-    """A plain ``ieee_matmul_ctx`` opens before the pool and closes during it: the pool must not return those encodings."""
+def test_an_overlapping_plain_scope_cannot_change_a_running_pool(low_precision):
+    """A plain ``ieee_matmul_ctx`` opens before the pool and closes during it: a second scope spans the last search."""
     backend, other = Held(), ieee_matmul_ctx()
     other.__enter__()
     with ThreadPoolExecutor(1) as pool:
         result = pool.submit(urtq.encode_pool, _context(backend), **_pool((32, 48)))
         assert backend.entered.wait(60)
         other.__exit__(None, None, None)
+        between = low_precision()
+        with ieee_matmul_ctx():
+            backend.release.set()
+            assert result.result(60)
+            assert low_precision() == ("ieee", "ieee")
+    assert set(backend.seen) == {between} == {("ieee", "ieee")}
+    assert low_precision() == ("bf16", "tf32")
+
+
+def test_a_pool_refuses_if_other_code_changes_the_precision(low_precision):
+    backend = Held()
+    with ThreadPoolExecutor(1) as pool:
+        result = pool.submit(urtq.encode_pool, _context(backend), **_pool((32, 48)))
+        assert backend.entered.wait(60)
+        MATMUL[0].fp32_precision = "bf16"
         backend.release.set()
-        with pytest.raises(RuntimeError, match="precision changed during a URTQ1 encode"):
+        with pytest.raises(RuntimeError, match="precision changed"):
             result.result(60)
+    assert low_precision() == ("bf16", "tf32")
 
 
 # ------------------------------------------------------------------------------------------------------ batch memory
@@ -445,7 +470,7 @@ class Quiet(TileBackend):
 
 
 @pytest.mark.parametrize("units", [2, 6])
-@pytest.mark.parametrize("shape", [(128, 64), (64, 64), (256, 256), (64, 512), (1024, 128), (2048, 256)])
+@pytest.mark.parametrize("shape", [(128, 64), (64, 64), (256, 256), (64, 512), (1024, 128), (2048, 256), (65536, 16)])
 def test_the_estimate_covers_the_live_peak_of_a_batch(shape, units):
     """The gain trials hold most bytes of a small unit. The former estimate had a fifth of them or less."""
     inputs, ctx = _pool(*[shape] * units) | dict(rates=RATES), _context(Quiet(), max_tiles=512)
