@@ -2,10 +2,14 @@
 
 The campaign test runs the real recipe reader, graph, controller, ledger, Flux backend, worker entry and acceptance. Only the broker and
 the GPU containers are fakes, on virtual time. One CPU and under 512 MiB. The tests of real fleet files have the ``fleet_data`` mark."""
+import builtins
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 import hashlib
+import io
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -1111,18 +1115,214 @@ def test_the_container_command_mounts_inputs_read_only(job, monkeypatch):
         job.launch(dict(job.spec, host=dict(job.spec["host"], pins=dict(job.spec["host"]["pins"], wheel_sha256=A))))
 
 
-@pytest.mark.parametrize("engram", [False, True])
-def test_b2_container_mounts_engram_only_when_configured(job, engram):
+def b2_job(job):
     host = dict(job.spec["host"], **D.KINDS["spark"], name="sparky", kind="spark", lab=False)
     ref = dict(path="/p/x", sha256=A)
-    spec = dict(job.spec, op="b2", host=host, pool=ref, plan=ref, decision=ref, expected=ref, evidence=ref)
+    return dict(job.spec, op="b2", host=host, part=dict(layers=None, rows=[0, 2]), pool=ref, plan=ref, decision=ref, expected=ref, evidence=ref,
+                b2=dict(draw="b2.safetensors", draw_role="b2_fit"))
+
+
+def b2_mounts(job, spec):
+    run = K._container(spec, job.tmp / "result", job.tmp / "scratch", "b2", "image", "state")
+    return {run[i + 1] for i, arg in enumerate(run) if arg == "-v"}
+
+
+@pytest.mark.parametrize("engram", [False, True])
+def test_b2_container_mounts_engram_only_when_configured(job, engram):
+    spec = b2_job(job)
     if not engram:
         del spec["runtime"]["engram"]
-    run = K._container(spec, job.tmp / "result", job.tmp / "scratch", "b2", "image", "state")
-    mounts = {run[i + 1] for i, arg in enumerate(run) if arg == "-v"}
-    draws = spec["runtime"]["draws"]
-    assert {f"{draws}:{draws}:ro", "/p:/p:ro", "/p/x:/p/x:ro"} <= mounts
+    mounts = b2_mounts(job, spec)
+    draw = Path(spec["runtime"]["draws"]) / "b2.safetensors"
+    assert {f"{draw}:{draw}:ro", "/p:/p:ro", "/p/x:/p/x:ro"} <= mounts
+    assert f"{draw.parent}:{draw.parent}:ro" not in mounts
     assert ("/e:/e:ro" in mounts) is engram
+
+
+FIT = "b2_fit_128x2048.safetensors"
+SEALED = "heldout_eval_64x2048.safetensors"
+ENCODE = "encode_512x2048.safetensors"
+
+
+@contextmanager
+def sealed_draws(monkeypatch, draws, sibling=True):
+    """Refuse both directory scans and reads of any non-fit draw, even as root."""
+    def protect(fn):
+        def checked(path, *args, **kwargs):
+            if isinstance(path, (str, bytes, os.PathLike)):
+                p = Path(os.fsdecode(path))
+                if "heldout" in p.name.lower() or p.name == ENCODE or (fn in scans and p == draws):
+                    pytest.fail(f"{fn.__name__} touched {p}")
+            return fn(path, *args, **kwargs)
+        return checked
+
+    scans = (os.scandir, os.listdir)
+    held = draws / SEALED
+    if sibling:
+        held.write_bytes(b"private")
+        mode = held.stat().st_mode
+        held.chmod(0)
+    try:
+        with monkeypatch.context() as patch:
+            for mod, name in ((builtins, "open"), (io, "open"), (os, "stat"), (os, "lstat"), (os, "scandir"), (os, "listdir"), (D, "file_sha")):
+                patch.setattr(mod, name, protect(getattr(mod, name)))
+            yield
+    finally:
+        if sibling:
+            held.chmod(mode)
+
+
+@pytest.fixture
+def fit(job, world):
+    draws, model, numerics = Path(world.runtime["draws"]), job.tmp / "model", job.tmp / "numerics"
+    (draws / "b2.safetensors").rename(draws / FIT)
+    pins = world.pins
+    pins["draws"][FIT] = pins["draws"].pop("b2.safetensors")
+    pins["draws"].update({SEALED: dict(sha256=A), ENCODE: dict(sha256=A)})
+    pins["source"].update(holes=[], retained_spans={})
+    for name, key in (("staged.json", "staged_manifest"), ("config.json", "config"), ("model.safetensors.index.json", "index"), ("tokenizer.json", "tokenizer")):
+        pins["source"][key + "_sha256"] = put(model / name, {})["sha256"]
+    for name in D.NUMERICS:
+        put(numerics / name, b"test")
+    pins["numerics_sha256"] = D.tree_sha(numerics)
+    spec = b2_job(job)
+    spec["host"]["model"] = "staged"
+    spec["runtime"].update(staged_model=str(model), numerics=str(numerics), engram=str(job.tmp / "engram/b2_fit"))
+    spec.update(pins=pins, b2=dict(world.tuning, draw=FIT, roster_sha256=A), state_dir="/nvme/test", layers=LAYERS)
+    return SimpleNamespace(spec=spec, draws=draws, draw=draws / FIT, model=model, identity=D.capture_identity(pins, pins["numerics_sha256"]))
+
+
+def test_b2_mounts_only_pinned_fit_files(job, fit, monkeypatch):
+    root = job.tmp / "engram"
+    wanted = {fit.draw, root / "b2_fit_L01.safetensors", root / "b2_fit_L14.safetensors"}
+    for prefix in ("b2_fit", "encode", "heldout_eval"):
+        for layer in ("01", "14"):
+            path = root / f"{prefix}_L{layer}.safetensors"
+            fit.spec["pins"]["engram"][path.name] = put(path, b"rows")["sha256"]
+    put(root / "b2_fit_L99.safetensors", b"unpinned")
+    with sealed_draws(monkeypatch, fit.draws):
+        mounts = b2_mounts(job, fit.spec)
+        assert {m for m in mounts if m.startswith((str(fit.draws), str(root)))} == {f"{p}:{p}:ro" for p in wanted}
+        for path in (root / "b2_fit_L01.safetensors", fit.draw):
+            original = path.rename(path.with_suffix(".orig"))
+            path.symlink_to(original)
+            with pytest.raises(ValueError, match="regular file"):
+                b2_mounts(job, fit.spec)
+            original.replace(path)
+
+
+def test_b2_unpinned_engram_never_mounts_an_existing_directory(job, fit):
+    root = job.tmp / "engram"
+    active = root / "b2_fit_L01.safetensors"
+    put(root / "encode_L01.safetensors", b"other")
+    with pytest.raises(ValueError, match="B2 Engram"):
+        b2_mounts(job, fit.spec)
+    put(active, b"fit")
+    assert {m for m in b2_mounts(job, fit.spec) if m.startswith(str(root))} == {f"{active}:{active}:ro"}
+    put(root / "heldout_eval_L01.safetensors", b"private")
+    with pytest.raises(ValueError, match="needs pins"):
+        b2_mounts(job, fit.spec)
+
+
+def test_b2_rejects_invalid_draw_and_engram_inputs(world):
+    for bad in (None, {}, [], *(dict(draw=x) for x in (None, "", 5, ".", "..", "b2", "sub/b2.safetensors", r"sub\b2.safetensors", "EVAL.safetensors", "eval_1.safetensors", "EnCode.safetensors", "xHELDOUT.safetensors"))):
+        with pytest.raises(ValueError, match="B2"):
+            D.check_b2_draw(bad)
+    for pins in ({}, {FIT: None}, {FIT: dict(role=None)}):
+        with pytest.raises(ValueError, match="fit pin"):
+            D.check_b2_draw(dict(draw=FIT), pins)
+    for prefix in (None, "", "/e/HELDOUT_eval", "/e/encode", "/e/eval"):
+        with pytest.raises(ValueError, match="B2 Engram"):
+            D.recipe(world.recipe(dict(world.tuning, decision=decision(world)), runtime=dict(world.runtime, engram=prefix)), "dsv41_b2")
+    with pytest.raises(ValueError, match="B2 Engram"):
+        D.check_b2_engram("/e/b2_fit", {"encode_L01.safetensors": A})
+
+
+@pytest.mark.parametrize("name,role", [(SEALED, None), ("heldout_eval.safetensors", None), (ENCODE, None), ("../" + SEALED, None), (FIT, "heldout"), (FIT, "encode")])
+def test_b2_refuses_foreign_draw_before_io(world, job, monkeypatch, name, role):
+    tuning = dict(world.tuning, decision=decision(world))
+    _, docs, graph, *_ = controller._family(Path(world.recipe(tuning)), "dsv41_b2")
+    tuning["draw"] = name
+    pins = {name: dict(sha256=A, rows=4) | (dict(role=role) if role else {})}
+    docs["b2"], docs["pins"]["draws"] = tuning, pins
+    spec = dict(b2_job(job), b2=tuning, pins=docs["pins"])
+    draws = Path(world.runtime["draws"])
+    recipe = world.recipe(tuning, pins=docs["pins"])
+    with sealed_draws(monkeypatch, draws):
+        for check in (lambda: D.recipe(recipe, "dsv41_b2"), lambda: D.b2_facts(spec, None, None, A, A),
+                      lambda: graph(docs, world.tmp / "out", "dsv41_b2"), lambda: D.b2_decision(spec, None),
+                      lambda: b2_mounts(job, spec), lambda: K.SweepGate(spec).verify_staged(dict(draws=pins), None, draws),
+                      lambda: K.b2(spec, None, None)):
+            with pytest.raises(ValueError, match="B2 draw"):
+                check()
+
+
+def test_b2_staged_checks_only_the_active_draw(fit, monkeypatch):
+    def verify(spec):
+        K.SweepGate(spec).verify_staged(fit.identity, fit.model, fit.draws)
+
+    with sealed_draws(monkeypatch, fit.draws):
+        verify(fit.spec)
+        with pytest.raises(ValueError, match="B2"):
+            verify({})
+        for role in ("encode", "heldout"):
+            identity = dict(fit.identity, draws={FIT: dict(fit.identity["draws"][FIT], role=role)})
+            with pytest.raises(ValueError, match="fit pin"):
+                K.SweepGate(fit.spec).verify_staged(identity, fit.model, fit.draws)
+        data = fit.draw.read_bytes()
+        fit.draw.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        with pytest.raises(ValueError, match="draw .* changed"):
+            verify(fit.spec)
+        fit.draw.unlink()
+        fit.draw.symlink_to(SEALED)
+        with pytest.raises(ValueError, match="symlink"):
+            verify(fit.spec)
+        with pytest.raises(ValueError, match="symlink"):
+            D.b2_facts(fit.spec, None, None, A, A)
+
+
+@pytest.mark.parametrize("sibling", [False, True])
+def test_b2_sweep_uses_the_pinned_fit_identity(world, fit, monkeypatch, sibling):
+    spec, out = fit.spec, world.tmp / "part"
+    out.mkdir()
+    sha = hashlib.sha256(fit.draw.read_bytes()).hexdigest()
+    expected = dict(role="b2_fit", sha256=sha, rows=[0, 2], disjoint=None)
+    identity_sha = D.digest(fit.identity)
+    put(world.root / "GENERATION.json", dict(world.gen, identity=fit.identity, identity_sha256=identity_sha))
+    pool = SimpleNamespace(sha256=A, bound=dict.fromkeys(D.EVIDENCE["bound"], A), guard=GUARD)
+    facts = D.b2_facts(spec, None, pool, identity_sha, A)
+    spec["decision"] = put(world.tmp / "release.json", dict(schema="prismaquant.pqx_release_decision.v1", plans=dict(tp1=A), evidence=facts))
+
+    def main(argv):
+        path = Path(argv[argv.index("--draw") + 1])
+        assert path == fit.draw
+        assert common.draw_identity(path, (0, 2)) == sweep.draw_identity(path, (0, 2)) == expected
+        put(out / "sweep_x.json", dict(peaks=dict(cuda_reserved=0, rss=1), handoff=dict(sha256=A), loop_s=1, tokens=8))
+
+    common, sweep = SimpleNamespace(draw_identity=object()), SimpleNamespace(draw_identity=object(), main=main)
+    original = common.draw_identity, sweep.draw_identity
+    monkeypatch.setattr(K, "_attach", lambda spec: (common, sweep))
+    monkeypatch.setattr(K, "gpu_memory", lambda *args: sample(10))
+    monkeypatch.setattr(K.RenderB2, "made", {})
+    monkeypatch.setattr(D, "open_pool", lambda spec: (None, pool))
+    with sealed_draws(monkeypatch, fit.draws, sibling):
+        K.b2(spec, out, SimpleNamespace(span=nullcontext), device="cpu")
+        assert (common.draw_identity, sweep.draw_identity) == original
+        sweep.main = lambda argv: common.draw_identity(fit.draws / SEALED, (0, 2))
+        with pytest.raises(ValueError, match="unexpected B2 draw"):
+            K.b2(spec, out, SimpleNamespace(span=nullcontext), device="cpu")
+        assert (common.draw_identity, sweep.draw_identity) == original
+        identity = K._b2_draw_identity(spec)
+        with pytest.raises(ValueError, match="unexpected B2 draw"):
+            identity(world.tmp / FIT, (0, 2))
+        raw = fit.draw.read_bytes()
+        fit.draw.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+        with pytest.raises(ValueError, match="draw .* changed"):
+            identity(fit.draw, (0, 2))
+        fit.draw.unlink()
+        fit.draw.symlink_to(SEALED)
+        with pytest.raises(ValueError, match="unexpected B2 draw"):
+            identity(fit.draw, (0, 2))
 
 
 def test_forward_owner_binds_state_handoff_and_runtime(world):
@@ -1171,15 +1371,16 @@ def test_forward_owner_binds_state_handoff_and_runtime(world):
 
 
 def test_the_state_of_a_failed_forward_job_is_removed(job):
-    host = dict(job.spec["host"], **D.KINDS["spark"], name="sparky", kind="spark", lab=False)
-    ref = dict(path="/p/x", sha256=A)
-    spec = dict(job.spec, op="b2", host=host, part=dict(layers=None), pool=ref, plan=ref, decision=ref, expected=ref, evidence=ref)
+    spec = b2_job(job)
     old, other = job.state / f"b2-{'b' * 64}-1", job.state / f"b2-{A}-1"
     old.mkdir(parents=True), other.mkdir()
     seen, job.code = [], 137
     job.during = lambda: seen.extend(sorted(p.name for p in job.state.iterdir()))
     with pytest.raises(subprocess.CalledProcessError):
         job.launch(spec, 2)
+    run, = [c for c in job.commands if c[:2] == ["podman", "run"]]
+    draw = Path(spec["runtime"]["draws"]) / "b2.safetensors"
+    assert f"{draw}:{draw}:ro" in run and f"{draw.parent}:{draw.parent}:ro" not in run
     assert seen == [f"b2-{A}-1", f"b2-{'b' * 64}-2"]  # The rest of attempt 1 left first. Another shard keeps its state.
     assert [p.name for p in job.state.iterdir()] == [f"b2-{A}-1"]
     (job.state / f"b2-{A}-2").mkdir()

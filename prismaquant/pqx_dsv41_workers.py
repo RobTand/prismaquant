@@ -111,20 +111,36 @@ def _model(spec):
     return Path(spec["runtime"]["staged_model" if where == "staged" else "model"])
 
 
+def _b2_mounts(spec):
+    name, files = D.check_b2_inputs(spec)
+    runtime = spec["runtime"]
+    draw = Path(runtime["draws"]) / name
+    need(not draw.is_symlink() and draw.is_file(), f"B2 draw {draw} must be a regular file")
+    if "engram" in runtime and not files:
+        prefix = Path(runtime["engram"])
+        if not prefix.parent.exists():  # Synthetic command with no host inputs.
+            return {draw, prefix.parent}
+        names = {p.name: None for p in prefix.parent.iterdir()}
+        need(names and not any("heldout" in n.lower() for n in names), f"B2 Engram needs pins for {prefix}")
+        files = D.check_b2_engram(prefix, names)
+    for path in files:
+        need(not path.is_symlink() and path.is_file(), f"B2 Engram {path} must be a regular file")
+    return {draw, *files}
+
+
 def _container(spec, output, scratch, name, image, state):
     """The ``podman run`` command of a job. Every input is read-only, except the output, the scratch and the local NVMe directories."""
+    read_only = _b2_mounts(spec) if spec["op"] == "b2" else set()
     host, runtime = spec["host"], spec["runtime"]
     checkout, native, model = Path(__file__).resolve().parents[1], Path(os.environ["OUT"]), _model(spec)
     cpus = next(line.split()[1] for line in Path("/proc/self/status").read_text().splitlines() if line.startswith("Cpus_allowed_list"))
     gpu = dict(spark=["--device", "nvidia.com/gpu=all", "--userns=keep-id", "--user=1000:1000"], trixie=["--device", "nvidia.com/gpu=all"],
                celestia=["--device=/dev/kfd", "--device=/dev/dri", "--group-add=keep-groups", "--security-opt=seccomp=unconfined"])[host["kind"]]
-    read_only = {checkout, *(Path(runtime[k]) for k in ("model", "numerics", "src", "harness", "sizing", "source_tensors", "io_rs_root")), model, Path(spec["capture"]["root"])}
+    read_only |= {checkout, *(Path(runtime[k]) for k in ("model", "numerics", "src", "harness", "sizing", "source_tensors", "io_rs_root")), model, Path(spec["capture"]["root"])}
     if spec["op"] == "parity":
         read_only |= {Path(ref["path"]).parent for ref in spec["units"].values()}
     if spec["op"] == "b2":
-        read_only |= {Path(runtime["draws"]), Path(spec["pool"]["path"]).parent, *(Path(spec[k]["path"]) for k in ("plan", "decision", "expected", "evidence"))}
-        if "engram" in runtime:
-            read_only.add(Path(runtime["engram"]).parent)
+        read_only |= {Path(spec["pool"]["path"]).parent, *(Path(spec[k]["path"]) for k in ("plan", "decision", "expected", "evidence"))}
     mounts = [f"{p}:{p}:ro" for p in sorted(read_only)] + [f"{output}:{output}", f"{native}:{native}", f"{scratch}:/scratch"]
     if state is not None:
         mounts.append(f"{D.STATE}:/nvme")
@@ -141,6 +157,8 @@ def _container(spec, output, scratch, name, image, state):
 
 def launch_dsv41(spec, output, telemetry, run=subprocess.run, start=subprocess.Popen):
     """Run one GPU job in its pinned container. Work of the lab on the host gives :class:`HostYield`: nothing failed, so no retry is used."""
+    if spec["op"] == "b2":
+        D.check_b2_inputs(spec)
     host, scratch = spec["host"], Path(os.environ["TMPDIR"])
     if spec["op"] == "encode":
         D.admits(spec["policy"], host["name"], "encode", spec["unit"]["kind"], spec["unit"]["experts"])
@@ -221,7 +239,10 @@ class SweepGate:
             need(env.get(k) == host[v], f"{k} is {env.get(k)}, not {host[v]}")
 
     def verify_staged(self, identity, model, draws):
-        """The sweep code, the source and the draws against the identity of the generation."""
+        """Check the sweep code, source and active fit draw against the generation."""
+        D.check_b2_inputs(self.spec)
+        active = D.check_b2_draw(self.spec["b2"], identity["draws"])
+        _verify_draw(Path(draws) / active, identity["draws"][active])
         src, model, where = identity["source"], Path(model), self.spec["host"]["model"]
         need(D.tree_sha(self.spec["runtime"]["numerics"], D.NUMERICS) == identity["numerics_sha256"], "the sweep code is not that of the generation")
         for name, want in ((("staged.json", "staged_manifest_sha256"),) if where == "staged" else ()) + (("config.json", "config_sha256"), ("model.safetensors.index.json", "index_sha256"), ("tokenizer.json", "tokenizer_sha256")):
@@ -235,8 +256,28 @@ class SweepGate:
             with open(model / name, "rb") as f:
                 f.seek(want["offset"])
                 need(bytes_sha256hex(f.read(want["bytes"])) == want["sha256"], f"{name}: the retained projections changed")
-        for name, want in identity["draws"].items():
-            need(D.file_sha(Path(draws) / name) == want["sha256"], f"draw {name} changed")
+
+
+def _verify_draw(path, pin):
+    need(not path.is_symlink(), f"B2 draw {path} is a symlink")
+    sha = D.file_sha(path)
+    need(sha == pin["sha256"], f"draw {path.name} changed")
+    return sha
+
+
+def _b2_draw_identity(spec):
+    """The pinned helper scans sibling draws. B2 can identify only its mounted file."""
+    name, _ = D.check_b2_inputs(spec)
+    target = Path(spec["runtime"]["draws"]) / name
+    expected = target.parent.resolve() / name
+
+    def identity(path, rows):
+        path = Path(path)
+        need(path == target and not path.is_symlink() and path.resolve() == expected, f"unexpected B2 draw {path}")
+        sha = _verify_draw(target, spec["pins"]["draws"][name])
+        return dict(role=spec["b2"]["draw_role"], sha256=sha, rows=list(rows), disjoint=None)
+
+    return identity
 
 
 def check_shared(shared, model):
@@ -1129,6 +1170,7 @@ class RenderB2:
 def b2(spec, output, telemetry, device="cuda:0", request=Path("/scratch/request.json"), extra=()):
     """One part of a B2 shard: the pinned sweep, forward or one reverse cut, with the scores of this file."""
     start = time.perf_counter()
+    D.check_b2_inputs(spec)
     D.sweep_method(spec["pins"], spec["b2"])
     common, sweep = _attach(spec)
     part, runtime, method, model = spec["part"], spec["runtime"], spec["pins"]["method"], _model(spec)
@@ -1148,8 +1190,13 @@ def b2(spec, output, telemetry, device="cuda:0", request=Path("/scratch/request.
         PoolDeltas.span = [*([-1] if hi == spec["layers"] else []), *range(hi - 1, lo - 1, -1)]
     RenderB2.made.clear()
     setup_s = time.perf_counter() - start
-    with telemetry.span("compute"):
-        sweep.main(list(map(str, argv)))
+    original = common.draw_identity, sweep.draw_identity
+    common.draw_identity = sweep.draw_identity = _b2_draw_identity(spec)
+    try:
+        with telemetry.span("compute"):
+            sweep.main(list(map(str, argv)))
+    finally:
+        common.draw_identity, sweep.draw_identity = original
     files = {}
     with telemetry.span("verify"):
         for path in sorted(output.iterdir()):

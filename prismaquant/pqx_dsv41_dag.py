@@ -754,6 +754,41 @@ def b2_shards(tuning, layers, rows):
     return {f"{a:03d}_{b:03d}": dict(rows=[a, b], cuts=cuts) for a, b in shards}
 
 
+def check_b2_draw(b2, draws=None):
+    """Select one fit draw by name and role without inspecting its siblings."""
+    name = check.string(check.mapping(b2, where="B2").get("draw"), where="B2 draw")
+    path = Path(name)
+    need(path.name == name and "\\" not in name and ":" not in name and path.suffix == ".safetensors", "B2 draw needs a plain .safetensors filename")
+    stem = path.stem.lower()
+    need("heldout" not in stem and stem.rsplit("_", 1)[0] not in ("eval", "encode"), f"B2 draw cannot use {name}")
+    need(b2.get("draw_role", "b2_fit") == "b2_fit", "B2 method requires the b2_fit draw")
+    if draws is not None:
+        pin = check.mapping(draws, where="B2 draws").get(name)
+        need(isinstance(pin, dict) and pin.get("role", "b2_fit") == "b2_fit", f"B2 draw {name} needs a fit pin")
+    return name
+
+
+def check_b2_engram(engram, pinned_engram=None):
+    """Return the exact pinned files for this fit prefix. An empty list means there are no pins."""
+    need(isinstance(engram, (str, Path)) and engram, "B2 Engram needs a prefix")
+    prefix = Path(engram)
+    name = prefix.name.lower()
+    need(name not in ("", "..", "encode", "eval") and "heldout" not in name, f"invalid B2 Engram prefix {prefix}")
+    if pinned_engram is None or not check.mapping(pinned_engram, where="B2 Engram pins"):
+        return []
+    files = [prefix.parent / f for f in sorted(pinned_engram)
+             if f.startswith(f"{prefix.name}_L") and f.endswith(".safetensors") and "heldout" not in f.lower()]
+    need(files and all(p.parent == prefix.parent and ":" not in p.name for p in files), f"missing or invalid B2 Engram files for {prefix}")
+    return files
+
+
+def check_b2_inputs(spec):
+    pins, runtime = spec.get("pins", {}), spec.get("runtime", {})
+    draws = check.mapping(pins["draws"], where="B2 draws") if "draws" in pins else None
+    name = check_b2_draw(spec.get("b2"), draws)
+    return name, check_b2_engram(runtime["engram"], pins.get("engram")) if "engram" in runtime else []
+
+
 def mask_facts(path):
     """The SHA-256 of the raw completion mask of a draw, its shape, and its scored targets for each row, after the shift to the next token."""
     with open(path, "rb") as f:
@@ -774,10 +809,12 @@ def sweep_method(pins, b2):
 
 def b2_facts(spec, plan, pool, capture_identity_sha256, roster):
     """The evidence of this run, from the bytes that are here now."""
+    name, _ = check_b2_inputs(spec)
     b2, pins, runtime = spec["b2"], spec["pins"], spec["runtime"]
-    draw = Path(runtime["draws"]) / b2["draw"]
+    pinned = pins["draws"][name]
+    draw = Path(runtime["draws"]) / name
+    need(not draw.is_symlink(), f"B2 draw {draw} is a symlink")
     mask, shape, active = mask_facts(draw)
-    pinned = pins["draws"][b2["draw"]]
     need((file_sha(draw), mask, shape) == (pinned["sha256"], pinned["mask_sha256"], [pinned["rows"], pins["method"]["seq_len"]]), "the draw or its mask is not the pinned one")
     for a, b in active_spans(b2["active"], len(active)):
         span = f"{a}:{b}"
@@ -801,6 +838,7 @@ def checkpoint(source):
 
 def b2_decision(spec, output):
     """Prove the whole decision before the first forward job. Then list what each layer must score."""
+    check_b2_inputs(spec)
     from .io_engine import ordered_thread_map
 
     decision = read_dsv41_decision(spec["decision"]["path"], spec["decision"]["sha256"])
@@ -1049,6 +1087,8 @@ def recipe(path, until):
             ref = check.mapping(doc[name], where=name)
             need(ref.keys() == {"path", "sha256"} and is_digest(ref["sha256"]), f"{name} must be a file pin")
             docs[name], _ = load_dsv41_json(Path(path).parent / ref["path"], ref["sha256"])
+    if "b2" in docs:
+        check_b2_inputs(docs)
     capture = check.mapping(doc["capture"], where="capture")
     need(capture.keys() == {"root", "sha256", "generation_id"} and is_digest(capture["sha256"]), "capture needs a root, the SHA-256 of its manifest and a generation_id")
     docs["capture"] = dict(capture, root=str((Path(path).parent / capture["root"]).resolve()))
@@ -1094,6 +1134,8 @@ def _bind_dsv41(docs, documents):
 
 def graph(docs, out, until, fleet, documents, launcher, store):
     """Build the DSV4.1 nodes with the fleet and storage policy of the campaign controller."""
+    if "b2" in docs:
+        check_b2_inputs(docs)
     execution = docs["execution"]
     revisions = execution.get("revisions", {})
     pins, runtime, capture = docs["pins"], docs["runtime"], docs["capture"]
@@ -1209,7 +1251,8 @@ def _b2_nodes(docs, plan, add, gpu, shared):
 
     The first part and the first cut of the first shard are the pilot. No other forward job starts before it passed."""
     b2, pins, capture = docs["b2"], docs["pins"], docs["capture"]
-    shards = b2_shards(b2, plan["layers"], pins["draws"][b2["draw"]]["rows"])
+    name, _ = check_b2_inputs(docs)
+    shards = b2_shards(b2, plan["layers"], pins["draws"][name]["rows"])
     tuning = {k: v for k, v in b2.items() if k != "decision"}
     common = lambda p: dict(shared, pins=pins, b2=tuning, decision=b2["decision"], plan=p["dsv41_capture"]["plan"], pool=p["dsv41_encode"]["pool"], generation_id=capture["generation_id"])
     add("dsv41_b2_decision", ("dsv41_capture", "dsv41_encode"), lambda p: dict(common(p), op="decision"))
