@@ -331,6 +331,7 @@ class Reconciler:
         self.verified = {}
         self.terminal = {}
         self.owner = None
+        self.federated_cursor = None
 
     def _pin(self, record):
         return self.pins / f"{record.node_key}.{record.attempt}.json"
@@ -591,6 +592,11 @@ class Reconciler:
             else:
                 result.waiting[name] = "not submitted"
         self._release(saved)
+        if hasattr(self.backend, "federated_events"):
+            events = self.backend.federated_events(after=self.federated_cursor)
+            if events:
+                self.telemetry.record_federated_events(events, {b.spec.node_key: n for n, b in result.bound.items()})
+                self.federated_cursor = events[-1]["event_id"]
         if result.halted or result.coverage:
             return result
         capacities = getattr(self.backend, "host_capacity", dict)()

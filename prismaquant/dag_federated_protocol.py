@@ -145,15 +145,22 @@ def _ed25519_sign(message, seed):
     return encoded + s.to_bytes(32, "little")
 
 
+def check_ed25519_public_key(raw: bytes):
+    point = _point(raw)
+    check.require(point != _IDENTITY and _compress(_multiply(_L, point)) == _compress(_IDENTITY),
+                  "invalid Ed25519 public key")
+    return point
+
+
 def _ed25519_verify(message, signature, public):
     if len(signature) != 64:
         return False
     try:
-        a, r = _point(public), _point(signature[:32])
+        a, r = check_ed25519_public_key(public), _point(signature[:32])
     except ValueError:
         return False
     s = int.from_bytes(signature[32:], "little")
-    if s >= _L or a == _IDENTITY or _compress(_multiply(_L, a)) != _compress(_IDENTITY):
+    if s >= _L:
         return False
     k = _challenge(signature[:32] + public + message)
     return _compress(_multiply(s)) == _compress(_add(r, _multiply(k, a)))

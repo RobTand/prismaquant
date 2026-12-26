@@ -8,12 +8,13 @@ options. Execution supplies common resources and per-stage overrides.
 """
 
 import argparse
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, closing, nullcontext
 from dataclasses import asdict, replace
 from functools import lru_cache, partial
 from math import ceil
 import os
 from pathlib import Path
+import re
 import socket
 import sqlite3
 import subprocess
@@ -766,7 +767,10 @@ def _worker_launcher(profile, fleet=BUILTIN_FLEET):
         return check.absolute_posix_path(paths, where="execution.python"), *launcher
     paths = check.mapping(paths, where="execution.python")
     arch = {h: c.arch for h, c in dag_flux_backend.fleet_capacity(fleet).items()}
-    require(paths and paths.keys() <= {*arch, *arch.values(), "default"},
+    allowed = {*arch, *arch.values(), "default"}
+    if "federated" in profile:
+        allowed.update({"federated", "federated-pull", *(h for h in paths if h.startswith("fed-"))})
+    require(paths and paths.keys() <= allowed,
             "execution.python needs a nonempty map of hosts, architectures or default")
     for name, path in paths.items():
         check.absolute_posix_path(path, where=f"execution.python.{name}")
@@ -792,9 +796,17 @@ def _preflight(graph, docs, backend, verified, *, map_fn=None):
         hosts = dag_flux_backend.worker_hosts(node.resource_req, capacities, inventory)
         for host in hosts:
             compute[host] = compute.get(host, False) or not container
-    launcher = next(iter(graph.nodes.values())).argv[:-2]
-    checks = [(host, worker_python(paths, host, inventory[host].arch), "host" if host_compute else "container")
-              for host, host_compute in compute.items()]
+    launcher = next((node.argv[:-2] for node in graph.nodes.values() if len(node.argv) > 2), None)
+    if not launcher:
+        launcher = _worker_launcher(docs["execution"], _fleet(docs))
+    checks = []
+    for host, host_compute in compute.items():
+        if inventory[host].platform == "federated-pull":
+            from .dag_federated_backend import pull_python
+            python = pull_python(paths, host)
+        else:
+            python = worker_python(paths, host, inventory[host].arch)
+        checks.append((host, python, "host" if host_compute else "container"))
 
     def probe(check):
         host, python, scope = check
@@ -1741,9 +1753,114 @@ def _family(spec, until):
     return raw, docs, partial(_graph, family=family) if family else _graph, until, targets
 
 
-def run_campaign(spec, out, *, until=None, dry_run=False, backend=None, ledger=LEDGER, records=RECORDS):
+def _relay_settings(value):
+    from .dag_federated_protocol import check_transport
+
+    relay = dict(check.mapping(value, where="execution.federated.relay"))
+    limits = {"window_s", "max_nonces", "handshake_timeout_s", "max_connections"}
+    files = {"certfile", "keyfile", "operator_token_file"}
+    require(relay.keys() <= limits | files | {"host", "port", "allow_insecure_tunnel", "operator_token_env"},
+            "unknown federated relay setting")
+    host = check.string(relay.pop("host", None), where="relay.host")
+    port = check.integer(relay.pop("port", None), where="relay.port", minimum=0, maximum=65535)
+    tunnel = relay.get("allow_insecure_tunnel", False)
+    require(type(tunnel) is bool, "allow_insecure_tunnel must be a boolean")
+    require(("certfile" in relay) == ("keyfile" in relay), "supply both certfile and keyfile")
+    require(not {"operator_token_file", "operator_token_env"} <= relay.keys(), "supply one operator token source")
+    for name in limits & relay.keys():
+        check.integer(relay[name], where=name, minimum=1)
+    for name in files & relay.keys():
+        require(Path(check.absolute_posix_path(relay[name], where=name)).is_file(), f"missing relay {name}")
+    check_transport(host, bool(relay.get("certfile")), tunnel)
+    if "operator_token_file" in relay:
+        token = Path(relay.pop("operator_token_file")).read_text().strip()
+    elif "operator_token_env" in relay:
+        name = check.string(relay.pop("operator_token_env"), where="operator_token_env", pattern=re.compile("[a-zA-Z_][a-zA-Z0-9_]*"))
+        token = os.environ.get(name, "").strip()
+    else:
+        token = None
+    if token is not None:
+        relay["operator_token"] = check.string(token, where="operator token")
+    return (host, port), relay
+
+
+def _start_relay(stack, backend, address, **options):
+    from threading import Event
+    from .dag_federated_relay import make_server
+    from .io_spans import PeriodicSampler
+
+    server = make_server(address, backend, **options)
+    stack.callback(server.server_close)
+    server.daemon_threads = False  # Finish all requests before closing the database.
+    started = Event()
+
+    def serve():
+        started.set()
+        server.serve_forever(poll_interval=0.1)
+        return False
+
+    sampler = PeriodicSampler(serve, interval_s=1, name="federated-relay").start()
+    started.wait()  # A stop before the first tick would leave shutdown waiting for serve_forever.
+    stack.callback(sampler.join, timeout=5)
+    stack.callback(server.shutdown)
+    stack.callback(sampler.request_stop)
+
+
+def _fleet_backend(stack, local, profile, state_dir, *, dry_run=False):
+    if state_dir is None and "federated" not in profile:
+        return local
+    from .dag_federated_backend import CompositeFleetBackend, FederatedPullBackend, local_state_dir
+    from .dag_federated_protocol import number
+    from .dag_federated_verify import AsymmetricVerifier
+
+    options = dict(check.mapping(profile.get("federated", {}), where="execution.federated"))
+    times = {"lease_s", "yield_pause_s", "affinity_hold_s"}
+    require(options.keys() <= times | {"state_dir", "blob_root", "max_body_bytes", "max_unit_failures",
+                                      "fail_pinned_on_yield", "relay"}, "unknown execution.federated setting")
+    for name in times & options.keys():
+        number(options[name], positive=name == "lease_s")
+    require(type(options.get("fail_pinned_on_yield", False)) is bool, "fail_pinned_on_yield must be a boolean")
+    check.integer(options.get("max_unit_failures", 3), where="max_unit_failures", minimum=1)
+    cap = check.integer(options.setdefault("max_body_bytes", 16 << 20), where="max_body_bytes", minimum=1)
+    relay = _relay_settings(options.pop("relay")) if "relay" in options else None
+    blob_root = None
+    if "blob_root" in options:
+        blob_root = Path(check.absolute_posix_path(options.pop("blob_root"), where="blob_root"))
+        require(blob_root.is_dir() and not blob_root.is_symlink(), "missing or invalid blob_root")
+    if "state_dir" in options:
+        configured = check.absolute_posix_path(options.pop("state_dir"), where="state_dir")
+        if state_dir is None:
+            state_dir = configured
+    if state_dir is None:
+        return local
+    root = local_state_dir(check.absolute_posix_path(str(state_dir), where="federated state directory"))
+    blobs = blob_root or root / "blobs"
+    if blob_root is None:
+        require(not blobs.is_symlink() and (not blobs.exists() or blobs.is_dir()), "invalid default blob_root")
+    if dry_run:
+        return local
+    if blob_root is None:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        blobs.mkdir(mode=0o700, exist_ok=True)
+    fed = stack.enter_context(closing(FederatedPullBackend(
+        root, verifier=AsymmetricVerifier(blob_root=blobs), blob_root=blobs, **options)))
+    if relay:
+        address, settings = relay
+        _start_relay(stack, fed, address, blob_root=blobs, max_body_bytes=cap, **settings)
+    return CompositeFleetBackend(local, fed)
+
+
+def run_campaign(spec, out, *, until=None, dry_run=False, backend=None, ledger=LEDGER, records=RECORDS,
+                 federated_state_dir=None):
+    with ExitStack() as stack:
+        return _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, federated_state_dir)
+
+
+def _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, federated_state_dir):
     spec, out = Path(spec).resolve(), Path(out).resolve()
     raw, docs, build, until, targets = _family(spec, until)
+    if federated_state_dir is not None and "federated" not in docs["execution"]:
+        docs = docs | dict(execution=docs["execution"] | dict(federated={}))
     profile = docs["execution"]
     saved = campaign_status(out) if dry_run and (out / "status.json").exists() else {}
     checkout = Path(__file__).resolve().parents[1]
@@ -1760,6 +1877,7 @@ def run_campaign(spec, out, *, until=None, dry_run=False, backend=None, ledger=L
             from copy import copy
             backend = copy(backend)  # An injected backend can serve another recipe later.
         backend.admission = admission
+    backend = _fleet_backend(stack, backend, profile, federated_state_dir, dry_run=dry_run)
     capacities = getattr(backend, "host_capacity", dict)() or None
     limits = _limits(profile, capacities is not None)
     if "host_yield_threshold" in profile:
@@ -1835,11 +1953,12 @@ def _await_change(backend, watched, seen=None, retry_after_s=None):
     return watched if woken else None
 
 
-def resolve_campaign(out, node, *, backend=None, ledger=LEDGER, records=RECORDS):
+def resolve_campaign(out, node, *, backend=None, ledger=LEDGER, records=RECORDS, federated_state_dir=None):
     out = Path(out).resolve()
     if backend is None:
         backend = dag_flux_backend.FluxBackend(Path(__file__).resolve().parents[1], records, ordered_map=ordered_map)
-    with closing(ControllerLedger(ledger)) as db:
+    with ExitStack() as stack, closing(ControllerLedger(ledger)) as db:
+        backend = _fleet_backend(stack, backend, {}, federated_state_dir)
         saved = campaign_status(out)
         attempt = saved["attempts"][node]
         job = Reconciler(None, backend, db, records / "pins", out=out).abandon(node, attempt, out / "objects")
@@ -1873,6 +1992,8 @@ def main(argv):
     resolve = commands.add_parser("resolve", help="Confirm that an unknown job and all its processes have stopped")
     resolve.add_argument("out", type=Path)
     resolve.add_argument("node")
+    for command in (start, resolve):
+        command.add_argument("--federated-state-dir", type=Path, help="Local state directory for pull workers")
     resolve.add_argument("--abandon", action="store_true", required=True, help="Release the lease and byte claim")
     args = vars(parser.parse_args(argv))
     args.pop("abandon", None)

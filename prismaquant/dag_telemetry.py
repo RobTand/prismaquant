@@ -38,8 +38,10 @@ TIERS = ("rdma", "nvme", "shared_fs", "ram")
 PHASES = ("io_read", "io_write", "compute", "verify")
 #: The events that a worker may report. The controller makes all others.
 WORKER_EVENTS = {"container_ready", "hardware", *(f"{p}_{edge}" for p in PHASES for edge in ("start", "end"))}
+FEDERATED_EVENTS = {"federated_unit_completed": "units_completed", "federated_yield": "yields",
+                    "federated_lease_expired": "lease_expirations"}
 CONTROLLER_EVENTS = {"run_meta", "node_ready", "dispatched", "flux_queued", "worker_started", "verify_start", "verify_end", "completed",
-                     "failed", "host_lab_yield", "reconcile", "telemetry_invalid"}
+                     "failed", "host_lab_yield", "reconcile", "telemetry_invalid", *FEDERATED_EVENTS}
 #: An alert fires above the limit, except for the power fraction, which fires below it.
 HOST_YIELD_THRESHOLD = 3
 THRESHOLDS = dict(gpu_idle_gap_pct=5.0, io_wait_pct=15.0, power_envelope_fraction=0.60, straggler_imbalance_ratio=1.15,
@@ -160,6 +162,12 @@ class DagTelemetryCollector:
         self.emit("dispatched", once=True, node=name, key=record.node_key, attempt=record.attempt, hosts=list(hosts), gpus=req.gpus,
                   id=record.submission_id, estimated_duration_s=req.estimated_duration_s)
 
+    def record_federated_events(self, events, node_by_key):
+        for row in events:
+            if row["key"] in node_by_key:
+                facts = dict(row, node=node_by_key[row["key"]])
+                self.emit(facts.pop("event"), at=facts.pop("utc"), once=True, **facts)
+
     def ended(self, name, record, job, hosts, evidence):
         """A terminal attempt: first its native times and worker phases, then its outcome. ``evidence(record)`` reads both once."""
         facts = dict(node=name, key=record.node_key, attempt=record.attempt)
@@ -174,13 +182,15 @@ class DagTelemetryCollector:
             self.emit("telemetry_invalid", detail=str(exc), **facts)
         times = evidence.get("native", {})
         host = evidence.get("host") or next(iter(hosts), None)
+        self.record_federated_events(evidence.get("federated_events", ()), {record.node_key: name})
         for event, native in (("flux_queued", "submit"), ("worker_started", "start")):
             if native in times:
                 self.emit(event, at=times[native], host=host, **facts)
         for doc in evidence.get("worker", ()):
             given = {k: v for k, v in doc.items() if k not in ("self", "event", "utc", "at", "once", "host", "worker_mono_s", "where", *facts)}
             if doc["event"] in WORKER_EVENTS:
-                self.emit(doc["event"], at=doc["utc"], host=host, worker_mono_s=given.pop("mono_s", None), **given, **facts)
+                event_host = doc.get("host", host)
+                self.emit(doc["event"], at=doc["utc"], host=event_host, worker_mono_s=given.pop("mono_s", None), **given, **facts)
         if evidence.get("bad_lines"):
             self.emit("telemetry_invalid", file=WORKER_FILE, lines=evidence["bad_lines"], **facts)
         self.emit(outcome, at=times.get("finish"), host=host, hosts=list(hosts), state=job.state, failure=job.failure,
@@ -248,7 +258,8 @@ def _run_meta(events):
 
 def _identity(event):
     """An attempt has each of these events once. A phase can repeat."""
-    return event["event"], event.get("key"), event.get("attempt")
+    key = event["event"], event.get("key"), event.get("attempt")
+    return (*key, event.get("event_id")) if event["event"] in FEDERATED_EVENTS else key
 
 
 def attempt_evidence(directory, timeline):
@@ -290,6 +301,11 @@ class _Attempt:
     def __init__(self, key, number):
         self.key, self.number, self.node, self.hosts, self.gpus, self.outcome, self.pause = key, number, None, [], 0, None, 0
         self.at, self.spans, self.open, self.io, self.hardware = {}, defaultdict(list), {}, [], {}
+        self.hardware_events = []
+
+    def hardware_by_host(self):
+        for event in self.hardware_events:
+            yield event.get("host") or (self.hosts[0] if self.hosts else "?"), event
 
     @property
     def start(self):
@@ -310,7 +326,7 @@ def _attempts(events):
         name, key = e["event"], (e.get("key"), e.get("attempt"))
         if name == "node_ready":
             ready[key[0]] = e
-        if key[0] is None or key[1] is None or name in ("telemetry_invalid", "node_ready"):
+        if key[0] is None or key[1] is None or name in ("telemetry_invalid", "node_ready") or name in FEDERATED_EVENTS:
             continue
         a = out.setdefault(key, _Attempt(*key))
         a.node = e.get("node", a.node)
@@ -326,6 +342,7 @@ def _attempts(events):
                 a.io.append((phase, e.get("tier", "shared_fs"), e["bytes"], e.get("seconds") or e["utc"] - begun))
         elif name == "hardware":
             a.hardware = e
+            a.hardware_events.append(e)
         else:
             a.at.setdefault(name, e["utc"])
         if name == "dispatched":
@@ -461,22 +478,20 @@ def _energy(attempts):
             key = f"{tier}/{'read' if phase == 'io_read' else 'write'}"
             tiers[key][0] += size
             tiers[key][1] += seconds
-        h = a.hardware
-        if not h:
-            continue
-        row = hosts.setdefault(a.hosts[0] if a.hosts else "?", dict(seconds=0.0, joules=0.0, peak_power_w=0.0, power_envelope_w=None))
-        if _is_finite_number(h.get("joules")):
-            row["seconds"] += h["seconds"]
-            row["joules"] += h["joules"]
-            row["peak_power_w"] = max(row["peak_power_w"], h.get("peak_power_w", 0.0))
-            row["power_envelope_w"] = h.get("power_envelope_w") or row["power_envelope_w"]
-            for k in WORK:
-                if _is_finite_number(h.get(k)):
-                    row[k] = row.get(k, 0) + h[k]
-        for k in ("peak_vram_bytes", "vram_budget_bytes", "peak_rss_bytes", "host_budget_bytes", "cgroup_peak_bytes", "cgroup_file_bytes"):
-            value = h.get("rss_bytes" if k == "peak_rss_bytes" else k)
-            if _is_finite_number(value):
-                row[k] = max(row.get(k, 0), value)
+        for host, h in a.hardware_by_host():
+            row = hosts.setdefault(host, dict(seconds=0.0, joules=0.0, peak_power_w=0.0, power_envelope_w=None))
+            if _is_finite_number(h.get("joules")):
+                row["seconds"] += h["seconds"]
+                row["joules"] += h["joules"]
+                row["peak_power_w"] = max(row["peak_power_w"], h.get("peak_power_w", 0.0))
+                row["power_envelope_w"] = h.get("power_envelope_w") or row["power_envelope_w"]
+                for k in WORK:
+                    if _is_finite_number(h.get(k)):
+                        row[k] = row.get(k, 0) + h[k]
+            for k in ("peak_vram_bytes", "vram_budget_bytes", "peak_rss_bytes", "host_budget_bytes", "cgroup_peak_bytes", "cgroup_file_bytes"):
+                value = h.get("rss_bytes" if k == "peak_rss_bytes" else k)
+                if _is_finite_number(value):
+                    row[k] = max(row.get(k, 0), value)
     for row in hosts.values():
         for k in ("peak_rss_bytes", "cgroup_peak_bytes", "cgroup_file_bytes"):
             row.setdefault(k, None)
@@ -523,17 +538,38 @@ def _alerts(hosts, stages, energy, attempts, ticks, thresholds, yields):
     for host, row in energy.items():
         fraction = row.get("power_envelope_fraction")
         if fraction is not None and fraction < THRESHOLDS["power_envelope_fraction"]:
-            low = min((a for a in attempts if host in a.hosts and _is_finite_number(a.hardware.get("power_envelope_fraction"))),
-                      key=lambda a: a.hardware["power_envelope_fraction"])
+            low = min(((h["power_envelope_fraction"], a.node) for a in attempts for worker, h in a.hardware_by_host()
+                       if worker == host and _is_finite_number(h.get("power_envelope_fraction"))), default=(fraction, None))[1]
             alert("power_envelope_fraction", fraction, row["seconds"] * (1 - fraction),
                   f"{host}: mean GPU power is {row['mean_power_w']:.0f} W of {row['power_envelope_w']:.0f} W ({100 * fraction:.0f}%); the lowest "
-                  f"node is {low.node}", _stage(low.node), host, low.node)
+                  f"node is {low}", _stage(low) if low else None, host, low)
     waits = [t["reconcile_lock_wait_s"] for t in ticks]
     if max(waits, default=0) > THRESHOLDS["reconcile_lock_wait_s"]:
         alert("reconcile_lock_wait_s", max(waits), sum(waits), f"controller: one tick waited {max(waits):.1f} s for the ledger lock "
               f"({sum(waits):.0f} s in total)", host=ticks[0].get("clock"))
     found.sort(key=lambda a: (-a["lost_s"], a["metric"], str(a["host"])))
     return [dict(a, rank=i) for i, a in enumerate(found, 1)]
+
+
+def _federated_summary(events):
+    totals = ("energy_joules", "compute_s", "fetch_s", "upload_s")
+    rows = defaultdict(lambda: dict.fromkeys(FEDERATED_EVENTS.values(), 0) | dict.fromkeys(totals, 0.0))
+    seen = set()
+    for event in events:
+        field = FEDERATED_EVENTS.get(event["event"])
+        if not field or _identity(event) in seen:
+            continue
+        seen.add(_identity(event))
+        for row in (rows[None], rows[event["host"]]):
+            row[field] += 1
+            if field == "units_completed":
+                for metric in totals:
+                    row[metric] += event[metric]
+    if not rows:
+        return {}
+    for row in rows.values():
+        row["work_per_joule"] = row["units_completed"] / row["energy_joules"] if row["energy_joules"] else None
+    return dict(federated=rows.pop(None) | dict(workers=dict(rows)))
 
 
 def efficiency(events, parents=None, *, host_yield_threshold=None):
@@ -563,7 +599,7 @@ def efficiency(events, parents=None, *, host_yield_threshold=None):
                 reconcile=dict(ticks=len(ticks), lock_wait_total_s=sum(t["reconcile_lock_wait_s"] for t in ticks),
                                lock_wait_max_s=max((t["reconcile_lock_wait_s"] for t in ticks), default=0.0),
                                tick_max_s=max((t["tick_s"] for t in ticks), default=0.0)),
-                alerts=_alerts(hosts, stages, energy, attempts, ticks, thresholds, yields))
+                alerts=_alerts(hosts, stages, energy, attempts, ticks, thresholds, yields), **_federated_summary(events))
 
 
 def main(argv):

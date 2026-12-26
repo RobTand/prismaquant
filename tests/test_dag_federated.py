@@ -891,7 +891,7 @@ def test_state_change_before_submit(tmp_path, change, mode):
         b.submit = submit_job
         assert state.jobs["pull"].state == state.jobs["local"].state == JobState.PENDING
         assert state.records["local"].node_key in fleet.local.records
-        if mode != "movable" and change in ("quarantine", "revoke"):
+        if mode != "movable" and change in ("quarantine", "revoke", "offline"):
             b.register(profile("fed-b"), KEY)
             return peer_recovers(tmp_path, graph, fleet, state.records["pull"].submission_id, "fed-b")
         if change in ("quarantine", "regrade", "revoke"):

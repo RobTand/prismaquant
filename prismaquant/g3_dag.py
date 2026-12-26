@@ -37,7 +37,7 @@ def g3_recipe(path, until):
         profile = _g3_read(_g3_pin(base, profile))
     require(profile.keys() <= {"python", "commit", "resources", "cpu_resources", "eligible_hosts", "host_eligibility",
                                "max_concurrent", "max_concurrent_per_placement", "max_retries",
-                               "revisions"}, "unknown G3 execution setting")
+                               "revisions", "federated"}, "unknown G3 execution setting")
     if "host_eligibility" in profile:
         refs = profile["host_eligibility"]
         profile["host_eligibility"] = [_g3_pin(base, r) for r in (refs if isinstance(refs, list) else [refs])]

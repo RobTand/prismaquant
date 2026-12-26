@@ -26589,6 +26589,30 @@ dispatch through the end of the pause count once toward lost time. The threshold
 Power comes from `nvidia-smi` or the amdgpu sensor on the host, never from `gpu_utilization` (`AGENTS.md` principle 13).
 A container of a PACT stage reports one compute phase, because its worker does not report smaller phases yet.
 
+**Federated pull workers (opt-in).** Pull workers are off by default. Set `execution.federated.state_dir`
+to an absolute directory on local storage, or use `--federated-state-dir` on `run` or `resolve`. The command
+line takes precedence. One `Reconciler` uses `CompositeFleetBackend(FluxBackend, FederatedPullBackend)`.
+Only `prismaquant/dag_flux_backend.py` starts Flux jobs. GPU admission applies to the local backend.
+Pull batches use the same graph, dependency pins and acceptance checks. If a worker goes offline between
+host selection and submission (F-14), a fixed or exclusive attempt fails with `TRANSIENT_INFRA`.
+The controller can retry on a qualified peer. Movable batches keep all committed units after a yield.
+
+`AsymmetricVerifier` refuses a leaf that fails the signature, digest or independent quality checks.
+`blob_root` defaults to `blobs` under the state directory. An explicit directory must exist.
+`max_body_bytes` limits both admission and relay requests (default 16 MiB). With `execution.federated.relay`,
+the controller starts the relay on a `PeriodicSampler` and stops it before it closes the database.
+Use TLS off loopback unless an explicit private tunnel protects the connection. A dry run checks the settings
+without opening the database or a socket. The relay authenticates HTTP requests with the session HMAC-SHA256.
+Set `receipt_algorithm` to `ed25519` on the worker before enrollment to require Ed25519 signatures on canaries
+and receipts. The daemon saves a generated seed in its private session file (mode 0600).
+The operator token comes from a file or environment variable. The protected `/v1/status` response keeps the
+host and fleet counters that the `prismaquant-infra` sanitizer reads.
+
+`dag_telemetry.jsonl` records unit completions, yields and lease expirations during each batch.
+`dag_efficiency_summary.json` reports work per joule (`work/J`) and board power against the envelope for
+each winning worker. For pull workers, peak power is the largest unit mean. These reports exclude GPU
+activity counters.
+
 **Offline G3 validation.** Use `python -m prismaquant.pact_campaign run SPEC OUT` with
 `prismaquant.g3_campaign.v1`. The same controller owns placement, recovery, and telemetry.
 Use `--until g3_preflight` to check inputs. The default target is `g3_measure`, or `g3_compare`

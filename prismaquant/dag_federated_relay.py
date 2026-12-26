@@ -170,10 +170,13 @@ def make_server(address, backend, *, operator_token=None, blob_root, ssl_context
             upload_s = time.monotonic() - started
             check.require(len(raw) == int(sizes[0]), "short request")
             if self.path == "/v1/enroll":
-                doc = loads(raw)
-                check.require(set(doc) == {"invite_token", "profile"}, "invalid enrollment")
+                doc = check.mapping(loads(raw), where="enrollment")
+                check.require(doc.keys() - {"ed25519_public_key"} == {"invite_token", "profile"}, "invalid enrollment")
+                if "ed25519_public_key" in doc:
+                    check.string(doc["ed25519_public_key"], where="ed25519_public_key")
                 return self.respond(200, backend.enroll(WorkerProfile.parse(doc["profile"]),
-                                                        invite_token=doc["invite_token"]))
+                                                        invite_token=doc["invite_token"],
+                                                        ed25519_public_key=doc.get("ed25519_public_key")))
             host = self.authenticate(raw, credentials)
             doc = check.mapping(loads(raw), where="request")
             if self.path == "/v1/canary/refresh":

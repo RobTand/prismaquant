@@ -16,7 +16,7 @@ import time
 
 from .dag_federated_protocol import (
     HMAC, CanaryChallenge, CapabilityTier as Tier, LeaseGrant, WorkerProfile, WorkUnitSpec, check, codec, loads,
-    WorkerRefused, number, worker_name,
+    WorkerRefused, check_ed25519_public_key, number, worker_name,
 )
 from .dag_federated_verify import AsymmetricVerifier, CanaryQualifier, VerificationVerdict, minimum_completion_bytes
 from .dag_protocol import (
@@ -33,6 +33,8 @@ from .staged_manifest import read_document
 SCHEMA = "prismaquant.federated_batch.v1"
 POOL = "fed-pool"
 POOLS = ("federated", "federated-routed", "federated-full")
+LIFECYCLE = {"completed": "federated_unit_completed", "yield_count": "federated_yield",
+             "lease_expired": "federated_lease_expired"}
 
 
 def batch_resource_req(units, *, placement=None, walltime_s=600, ttl_s=600, exclusive=None,
@@ -101,16 +103,63 @@ def transaction(fn):
     return call
 
 
+def _receipt_credentials(row):
+    if row["receipt_pubkey"] is not None:
+        return row["receipt_pubkey"], "ed25519"
+    return row["secret"], row["algorithm"]
+
+
+def pull_python(paths, host):
+    from .campaign_container_spec import worker_python
+
+    if isinstance(paths, dict):
+        paths = {"default": sys.executable, **paths}
+        paths.setdefault("federated", paths.get("federated-pull", paths["default"]))
+    return worker_python(paths, host, "federated")
+
+
+def local_state_dir(state_dir):
+    root = Path(state_dir).resolve()
+    mount = find_mount(root, read_mount_id=descriptor_mount_id)
+    check.require(not root.is_relative_to("/mnt/shared") and mount is not None and
+                  mount.filesystem in {"ext4", "xfs", "btrfs", "zfs", "overlay", "tmpfs"},
+                  "pull state requires a known local filesystem, never NFS")
+    check.require(not root.exists() or root.is_dir(), "pull state must be a directory")
+    return root
+
+
+def _worker_events(winners):
+    """Anchor each unit's measured durations to the controller's commit time."""
+    workers = defaultdict(list)
+    for row in winners:
+        host = row["host"]
+        workers[host].append(row)
+        tier = "rdma" if row["locality"] == "lan" else "shared_fs"
+        read = dict(tier="ram" if row["cache_hit"] else tier, cache_hit=row["cache_hit"], locality=row["locality"])
+        write = dict(tier=tier, bytes=row["output_bytes"])
+        at = row["utc"] - row["upload_s"] - row["compute_s"] - row["fetch_s"]
+        for phase, seconds, facts in (("io_read", row["fetch_s"], read), ("compute", row["compute_s"], {}),
+                                      ("io_write", row["upload_s"], write)):
+            facts.update(host=host, clock=host, unit_id=row["unit_id"])
+            yield dict(facts, event=phase + "_start", utc=at)
+            at += seconds
+            yield dict(facts, event=phase + "_end", utc=at, seconds=seconds)
+    for host, rows in workers.items():
+        seconds = sum(r["compute_s"] for r in rows)
+        energy = sum(r["energy_joules"] for r in rows)
+        mean = energy / seconds if seconds else 0.0
+        envelope = rows[-1]["power_envelope_w"]
+        yield dict(event="hardware", host=host, clock=host, utc=rows[-1]["utc"], seconds=seconds, joules=energy,
+                   mean_power_w=mean, peak_power_w=max(r["mean_power_w"] for r in rows), power_envelope_w=envelope,
+                   power_envelope_fraction=mean / envelope, units=len(rows), units_per_joule=len(rows) / energy if energy else None)
+
+
 class FederatedPullBackend:
     def __init__(self, state_dir, *, clock=time.time, verifier=None, lease_s=120, yield_pause_s=60,
                  hedge_completion_ratio=.90, hedge_min_elapsed_s=30, hedge_slow_factor=2,
                  blob_root=None, qualifier=None, affinity_hold_s=30., max_unit_failures=3, fail_pinned_on_yield=False,
                  max_body_bytes=16 << 20):
-        self.root = Path(state_dir).resolve()
-        mount = find_mount(self.root, read_mount_id=descriptor_mount_id)
-        check.require(not self.root.is_relative_to("/mnt/shared") and mount is not None and
-                      mount.filesystem in {"ext4", "xfs", "btrfs", "zfs", "overlay", "tmpfs"},
-                      "pull state requires a known local filesystem, never NFS")
+        self.root = local_state_dir(state_dir)
         self.max_failures = check.integer(max_unit_failures, where="failure limit", minimum=1)
         self.max_body_bytes = check.integer(max_body_bytes, where="body cap", minimum=1)
         self.hold = number(affinity_hold_s)
@@ -137,12 +186,13 @@ class FederatedPullBackend:
             CREATE TABLE IF NOT EXISTS workers(
                 host TEXT PRIMARY KEY, profile BLOB, secret BLOB, algorithm TEXT, challenge BLOB,
                 seen REAL, paused REAL, free REAL, affinity TEXT,
-                busy INTEGER NOT NULL DEFAULT 0, yielded INTEGER NOT NULL DEFAULT 0);
+                busy INTEGER NOT NULL DEFAULT 0, yielded INTEGER NOT NULL DEFAULT 0, receipt_pubkey BLOB);
             CREATE TABLE IF NOT EXISTS unit_failures(sid TEXT, uid TEXT, host TEXT, PRIMARY KEY(sid,uid,host));
             CREATE TABLE IF NOT EXISTS jobs(
                 seq INTEGER PRIMARY KEY, sid TEXT UNIQUE, node TEXT, attempt INTEGER, host TEXT,
                 request BLOB, resources BLOB, movable INTEGER, failure TEXT, detail TEXT,
-                request_path TEXT, request_digest TEXT, receipt_path TEXT, walltime_s INTEGER, operation TEXT, published INTEGER DEFAULT 0, UNIQUE(node,attempt));
+                request_path TEXT, request_digest TEXT, receipt_path TEXT, walltime_s INTEGER, operation TEXT,
+                published INTEGER DEFAULT 0, submitted_at REAL, finished_at REAL, UNIQUE(node,attempt));
             CREATE TABLE IF NOT EXISTS units(
                 sid TEXT, uid TEXT, spec BLOB, grp TEXT, layer TEXT, op TEXT, tier TEXT, peak REAL, sidecar TEXT,
                 sidecar_bytes INTEGER, winner TEXT,
@@ -157,14 +207,17 @@ class FederatedPullBackend:
             CREATE INDEX IF NOT EXISTS by_layer ON units(layer,op,winner);
             CREATE TABLE IF NOT EXISTS reservations(host TEXT PRIMARY KEY, owner TEXT, attempt INTEGER, expiry REAL);
             CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, doc BLOB);
+            CREATE INDEX IF NOT EXISTS by_submission ON events(json_extract(CAST(doc AS TEXT),'$.sid'));
             CREATE TABLE IF NOT EXISTS nonces(host TEXT, nonce TEXT, expiry REAL, PRIMARY KEY(host,nonce));
         """)
         with self.db:
             self.sql("BEGIN IMMEDIATE")
-            columns = {row["name"] for row in self.sql("PRAGMA table_info(workers)")}
-            for name in ("busy", "yielded"):
-                if name not in columns:
-                    self.sql(f"ALTER TABLE workers ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
+            flag = "INTEGER NOT NULL DEFAULT 0"
+            for table, fields in (("workers", dict(busy=flag, yielded=flag, receipt_pubkey="BLOB")),
+                                  ("jobs", dict(submitted_at="REAL", finished_at="REAL"))):
+                columns = {row["name"] for row in self.sql(f"PRAGMA table_info({table})")}
+                for name in fields.keys() - columns:
+                    self.sql(f"ALTER TABLE {table} ADD COLUMN {name} {fields[name]}")
         self.published = 0
         self.stats = defaultdict(self._counters)
         self.dirty = True
@@ -186,6 +239,9 @@ class FederatedPullBackend:
 
     def _event(self, host, event, **data):
         doc = dict(worker_id=host, event=event, time=self.clock(), **data)
+        if "sid" in doc:
+            key, attempt, _ = doc["sid"].split("/")
+            doc.update(node_key=key, attempt=int(attempt))
         self.sql("INSERT INTO events(doc) VALUES(?)", (codec.encoded(doc),))
         self.dirty = True
 
@@ -204,10 +260,12 @@ class FederatedPullBackend:
 
     @staticmethod
     def _counters():
-        return dict.fromkeys(("fetch_s", "compute_s", "upload_s", "energy_joules", "completed", "cache_hits",
-                              "hedges", "hedge_wins", "superseded", "yield_count", "quarantine_count", "failure_count"), 0)
+        return dict.fromkeys(("fetch_s", "compute_s", "upload_s", "energy_joules"), 0.0) | dict.fromkeys(
+            ("completed", "cache_hits", "hedges", "hedge_wins", "superseded", "yield_count", "quarantine_count", "failure_count"), 0)
 
     def _count(self, doc):
+        if doc["event"] == "lease_expired":
+            return  # The public relay counters have a fixed schema.
         for stats in (self.stats[None], self.stats[doc["worker_id"]]):
             if doc["event"] == "completed":
                 stats["completed"] += 1
@@ -228,6 +286,54 @@ class FederatedPullBackend:
             stats["ranked_bottlenecks"] = sorted(("fetch_s", "compute_s", "upload_s"), key=stats.get, reverse=True)
         return dict(fleet=fleet, workers=dict(workers), telemetry_write_errors=self.telemetry_write_errors)
 
+    def federated_events(self, *, after=None, sid=None):
+        """Read committed events in journal order. A controller can resume at a row ID."""
+        query = "SELECT id,doc FROM events WHERE id>?"
+        args = [int(after.removeprefix("fed-ev-")) if after else 0]
+        if sid is not None:
+            query += " AND json_extract(CAST(doc AS TEXT),'$.sid')=?"
+            args.append(sid)
+        events = []
+        with self.lock:
+            for index, raw in self.sql(query + " ORDER BY id", args):
+                doc = loads(raw)
+                kind = LIFECYCLE.get(doc["event"])
+                if not kind or "sid" not in doc:
+                    continue
+                key, attempt, _ = doc["sid"].split("/")
+                row = dict(event=kind, event_id=f"fed-ev-{index}", utc=doc["time"], host=doc["worker_id"],
+                           key=key, attempt=int(attempt), sid=doc["sid"], lease_id=doc["lease_id"], unit_id=doc["unit_id"])
+                if kind == "federated_unit_completed":
+                    if "power_envelope_w" not in doc:  # Receipts from before the controller saved the profile snapshot.
+                        _, profile = self._worker(row["host"], pending=True)
+                        doc.update(power_envelope_w=profile.power_envelope_w, locality=profile.locality)
+                    row.update(mean_power_w=doc["power_watts_avg"],
+                               work_per_joule=1 / doc["energy_joules"] if doc["energy_joules"] else None)
+                for field in ("energy_joules", "power_envelope_w", "compute_s", "fetch_s", "upload_s", "output_bytes",
+                              "cache_hit", "locality", "hedge", "reason", "vram_released"):
+                    if field in doc:
+                        row[field] = doc[field]
+                events.append(row)
+        return events
+
+    def attempt_evidence(self, record):
+        sid = record.submission_id
+        with self.lock:
+            job = self._one("""SELECT host,coalesce(submitted_at,(SELECT min(queued_at) FROM units WHERE sid=jobs.sid))
+                               AS submitted_at,finished_at,published FROM jobs WHERE sid=?""", sid)
+            start = self._one("SELECT min(start) FROM pulls WHERE sid=?", sid)[0]
+            if not job or start is None and job["finished_at"] is None:
+                return {}  # No attempt evidence before the first pull or a terminal failure.
+            events = self.federated_events(sid=sid)
+        winners = [e for e in events if e["event"] == "federated_unit_completed"]
+        hosts = {e["host"] for e in winners}
+        times = dict(submit=job["submitted_at"], start=start, finish=job["finished_at"])
+        if times["finish"] is None and job["published"] and winners:
+            times["finish"] = winners[-1]["utc"]
+        return dict(native={k: v for k, v in times.items() if v is not None},
+                    host=hosts.pop() if len(hosts) == 1 else job["host"],
+                    worker=list(_worker_events(winners)), federated_events=events)
+
     def _worker(self, host, *, pending=False):
         row = self._one("SELECT * FROM workers WHERE host=?", host)
         if not row:
@@ -238,12 +344,14 @@ class FederatedPullBackend:
         return row, profile
 
     @transaction
-    def register(self, profile, key, algorithm=HMAC, *, challenge=None):
+    def register(self, profile, key, algorithm=HMAC, *, challenge=None, receipt_public_key: bytes | None = None):
         """Trusted local registration. Only enroll() accepts ungraded network profiles."""
         worker_name(profile.worker_id)
         check.require(algorithm in (HMAC, "ed25519") and type(key) is bytes and key, "invalid key")
-        self.sql("INSERT INTO workers(host,secret,algorithm,paused,free) VALUES(?,?,?,0,?)",
-                 (profile.worker_id, key, algorithm, profile.vram_gib))
+        if receipt_public_key is not None:
+            check_ed25519_public_key(receipt_public_key)
+        self.sql("INSERT INTO workers(host,secret,algorithm,paused,free,receipt_pubkey) VALUES(?,?,?,0,?,?)",
+                 (profile.worker_id, key, algorithm, profile.vram_gib, receipt_public_key))
         self._set_profile(profile, challenge)
 
     @transaction
@@ -268,7 +376,7 @@ class FederatedPullBackend:
         if self._one("SELECT 1 FROM workers WHERE host=?", worker_id):
             _, p = self._worker(worker_id, pending=True)
             self._set_profile(replace(p, capability_tier=Tier.QUARANTINED))
-            self.sql("UPDATE workers SET secret=NULL WHERE host=?", (worker_id,))
+            self.sql("UPDATE workers SET secret=NULL,receipt_pubkey=NULL WHERE host=?", (worker_id,))
 
     @transaction
     def allow_reenroll(self, worker_id, *, ttl_s=3600):
@@ -276,7 +384,7 @@ class FederatedPullBackend:
         return self._invite(worker_id, ttl_s)
 
     @transaction
-    def enroll(self, profile, *, invite_token):
+    def enroll(self, profile, *, invite_token, ed25519_public_key: str | bytes | None = None):
         host = worker_name(profile.worker_id)
         if type(invite_token) is not str or not self.sql(
                 "UPDATE invites SET used=1 WHERE token_sha256=? AND worker_id=? AND expires_at>? AND used=0",
@@ -286,7 +394,10 @@ class FederatedPullBackend:
         key = secrets.token_bytes(32)
         profile = replace(profile, capability_tier=Tier.QUARANTINED)
         challenge = self.qualifier.issue(profile, secrets.token_hex(16))
-        self.register(profile, key, challenge=challenge)
+        if isinstance(ed25519_public_key, str):
+            check.require(len(ed25519_public_key) == 64, "expected a hex Ed25519 public key")
+            ed25519_public_key = bytes.fromhex(ed25519_public_key)
+        self.register(profile, key, challenge=challenge, receipt_public_key=ed25519_public_key)
         return dict(challenge=asdict(challenge), session_key=key.hex())
 
     @transaction
@@ -316,11 +427,12 @@ class FederatedPullBackend:
         row, profile = self._worker(result.worker_id, pending=True)
         check.require(row["challenge"], "no pending challenge")
         challenge = CanaryChallenge.parse(loads(row["challenge"]))
-        if result.challenge_id != challenge.challenge_id or not result.authentic(row["secret"], row["algorithm"]):
+        key, algorithm = _receipt_credentials(row)
+        if result.challenge_id != challenge.challenge_id or not result.authentic(key, algorithm):
             raise WorkerRefused("invalid canary")
         if self.clock() >= challenge.expires_at:
             return dict(tier=Tier.QUARANTINED, status="challenge_expired", **self.refresh_canary(profile.worker_id))
-        tier = self.qualifier.grade(challenge, result, row["secret"], row["algorithm"])
+        tier = self.qualifier.grade(challenge, result, key, algorithm)
         self._set_profile(replace(profile, capability_tier=tier))
         if tier == Tier.QUARANTINED:
             self._event(profile.worker_id, "quarantine_count")
@@ -380,10 +492,9 @@ class FederatedPullBackend:
     @transaction
     def check_worker(self, host, argv):
         if "--check-worker" in argv:
-            from .campaign_container_spec import worker_python
             paths = loads(argv[argv.index("--python-map") + 1]) if "--python-map" in argv else (
                 argv[0] if argv and argv[0].startswith("/") else sys.executable)
-            return f"{host} {worker_python(paths, host, 'federated')}"
+            return f"{host} {pull_python(paths, host)}"
         return "federated" if host == POOL else self._worker(host, pending=True)[1].arch
 
     @transaction
@@ -461,13 +572,13 @@ class FederatedPullBackend:
                 host = held[0]
             elif host == POOL:
                 raise BlockingIOError("no exclusive worker")
-            elif not self._one("SELECT 1 FROM workers WHERE host=? AND secret IS NULL", host):
-                # Revocation cancels the reservation. Record that attempt for the controller to retry.
+            elif not self._one("SELECT 1 FROM workers WHERE host=? AND (secret IS NULL OR seen IS NULL)", host):
+                # Record an offline assignment so the controller can retry it on a peer.
                 self.acquire_exclusive_lease(LeasePool(str(req.exclusive), 1, (host,)), key, req.ttl_s)
         seq = self.sql("""INSERT INTO jobs(node,attempt,host,request,resources,movable,request_path,
-                       request_digest,receipt_path,walltime_s,operation) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                       request_digest,receipt_path,walltime_s,operation,submitted_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                        (key, spec.attempt, host, codec.encoded([asdict(spec), after]), codec.encoded(resources),
-                        movable, path, digest, receipt, req.walltime_s, spec.operation)).lastrowid
+                        movable, path, digest, receipt, req.walltime_s, spec.operation, self.clock())).lastrowid
         sid = SubmissionId(f"{key}/{spec.attempt}/fed-{seq}")
         self.sql("UPDATE jobs SET sid=? WHERE seq=?", (sid, seq))
         self.db.executemany("""INSERT INTO units(sid,uid,spec,grp,layer,op,tier,peak,sidecar,sidecar_bytes,queued_at)
@@ -492,8 +603,7 @@ class FederatedPullBackend:
                     self._publish_result(sid)
                     status = JobStatus(JobState.SUCCEEDED)
                 except ValueError as exc:
-                    self.sql("UPDATE jobs SET failure=?,detail=? WHERE sid=?",
-                             (FailureClass.CONTRACT_FAILURE, str(exc), sid))
+                    self._fail_job(sid, FailureClass.CONTRACT_FAILURE, str(exc))
                     status = JobStatus(JobState.FAILED, FailureClass.CONTRACT_FAILURE, str(exc))
                 except OSError:
                     status = JobStatus(JobState.RUNNING)
@@ -554,12 +664,26 @@ class FederatedPullBackend:
     def _fits(p, tier, peak, free):
         return free >= peak and p.capability_tier in (Tier.TIER_A_FULL, tier)
 
+    def _fail_job(self, sid, failure, detail):
+        self.sql("UPDATE jobs SET failure=?,detail=?,finished_at=? WHERE sid=? AND failure IS NULL",
+                 (failure, detail, self.clock(), sid))
+        self.sql("UPDATE pulls SET state='released' WHERE sid=? AND state='live'", (sid,))
+
     def _release(self, host, failure=FailureClass.TRANSIENT_INFRA):
-        self.sql("UPDATE pulls SET state='released' WHERE host=? AND state='live'", (host,))
+        released = self.sql("""UPDATE pulls SET state='released' WHERE host=? AND state='live'
+                               RETURNING sid,lease,uid""", (host,)).fetchall()
         if failure:
-            self.sql("""UPDATE jobs SET failure=?,detail=? WHERE host=? AND movable=0 AND failure IS NULL
-                        AND EXISTS(SELECT 1 FROM units WHERE units.sid=jobs.sid AND winner IS NULL)""",
-                     (failure, "polite yield" if failure == self.yield_failure else "worker unavailable", host))
+            fixed = self.sql("""UPDATE jobs SET failure=?,detail=?,finished_at=? WHERE host=? AND movable=0
+                                AND failure IS NULL AND published=0 AND EXISTS(
+                                    SELECT 1 FROM units WHERE units.sid=jobs.sid AND winner IS NULL)
+                                RETURNING sid""",
+                             (failure, "polite yield" if failure == self.yield_failure else "worker unavailable",
+                              self.clock(), host)).fetchall()
+            if failure == FailureClass.TRANSIENT_INFRA:
+                for sid, lease, uid in released:
+                    self._event(host, "lease_expired", sid=sid, lease_id=lease, unit_id=uid, reason="lease_expired")
+                for sid in {row[0] for row in fixed} - {row[0] for row in released}:
+                    self._event(host, "lease_expired", sid=sid, lease_id=None, unit_id=None, reason="worker_unavailable")
 
     def _failure(self, pull, reason, retryable, exit_code=None):
         sid, uid = pull["sid"], pull["uid"]
@@ -570,8 +694,7 @@ class FederatedPullBackend:
         self.sql("UPDATE pulls SET state='released' WHERE lease=? AND state='live'", (pull["lease"],))
         if not retryable or count >= self.max_failures:
             failure = FailureClass.TRANSIENT_INFRA if retryable else FailureClass.CONTRACT_FAILURE
-            self.sql("UPDATE jobs SET failure=?,detail=? WHERE sid=? AND failure IS NULL", (failure, reason, sid))
-            self.sql("UPDATE pulls SET state='released' WHERE sid=? AND state='live'", (sid,))
+            self._fail_job(sid, failure, reason)
 
     @transaction
     def _failed_pull(self, notice):
@@ -598,16 +721,18 @@ class FederatedPullBackend:
                              WHERE state='live' AND ?-start>=walltime_s""", (now,)).fetchall():
             if self.sql("UPDATE pulls SET state='timed_out' WHERE lease=? AND uid=? AND state='live'",
                         (row["lease"], row["uid"])).rowcount:
+                self._event(row["host"], "lease_expired", sid=row["sid"], lease_id=row["lease"],
+                            unit_id=row["uid"], reason="walltime_exceeded")
                 self._failure(row, "walltime_exceeded", True)
         for host, in self.sql("""SELECT host FROM workers WHERE seen<=? AND paused<=?
                                UNION SELECT host FROM pulls WHERE state='live' AND expiry<=?
-                               UNION SELECT host FROM workers w WHERE (secret IS NULL OR
+                               UNION SELECT host FROM workers w WHERE (secret IS NULL OR seen IS NULL OR
                                    (challenge IS NULL AND json_extract(CAST(profile AS TEXT),'$.capability_tier')=?))
                                    AND EXISTS(SELECT 1 FROM jobs WHERE host=w.host AND movable=0
                                               AND failure IS NULL AND published=0)""",
                               (now - self.lease_s, now, now, Tier.QUARANTINED)).fetchall():
             self._release(host)
-            # Consume this outage once. A later submission waits for the next heartbeat.
+            # A fixed submission can arrive after this tick cleared the last heartbeat.
             self.sql("UPDATE workers SET seen=NULL WHERE host=? AND seen<=?", (host, now - self.lease_s))
 
     def _speed(self, profile):
@@ -708,12 +833,15 @@ class FederatedPullBackend:
     def yield_lease(self, notice):
         host = notice.worker_id
         self._worker(host)
-        check.require(self._one("SELECT 1 FROM pulls WHERE lease=? AND host=? AND state='live'",
-                                notice.lease_id, host), "stale yield")
+        pull = self._one("""SELECT p.sid,p.uid FROM pulls p JOIN jobs USING(sid)
+                          WHERE lease=? AND p.host=? AND state='live' ORDER BY p.rowid""",
+                         notice.lease_id, host)
+        check.require(pull, "stale yield")
         self._release(host, self.yield_failure)
         self.sql("UPDATE workers SET paused=?,seen=?,busy=1,yielded=1 WHERE host=?",
                  (self.clock() + self.pause, self.clock(), host))
-        self._event(host, "yield_count", vram_released=notice.vram_released, reason=notice.reason, lease_id=notice.lease_id)
+        self._event(host, "yield_count", sid=pull["sid"], unit_id=pull["uid"], vram_released=notice.vram_released,
+                    reason=notice.reason, lease_id=notice.lease_id)
 
     def _pull(self, receipt):
         pull = self._one("""SELECT p.*,u.spec,u.winner,u.tentative,u.tentative_score FROM pulls p
@@ -739,7 +867,8 @@ class FederatedPullBackend:
         row, pull, unit, peers = self._snapshot(receipt)
         verdict = None
         if not pull["winner"]:
-            verdict = self.verifier.verify(unit, receipt, raw, row["secret"], algorithm=row["algorithm"], peers=peers)
+            key, algorithm = _receipt_credentials(row)
+            verdict = self.verifier.verify(unit, receipt, raw, key, algorithm=algorithm, peers=peers)
         result = self._commit(receipt, raw, verdict, upload_s)
         if result.accepted:
             try:
@@ -770,9 +899,7 @@ class FederatedPullBackend:
             self._quarantine(host, verdict.reason)
             return verdict
         if not verdict.accepted and not verdict.cross_check_required:
-            self.sql("UPDATE jobs SET failure=?,detail=? WHERE sid=?",
-                     (FailureClass.CONTRACT_FAILURE, verdict.reason, pull["sid"]))
-            self.sql("UPDATE pulls SET state='released' WHERE sid=? AND state='live'", (pull["sid"],))
+            self._fail_job(pull["sid"], FailureClass.CONTRACT_FAILURE, verdict.reason)
             return verdict
         if verdict.cross_check_required and not pull["tentative"]:
             self.sql("UPDATE units SET tentative=?,tentative_score=?,candidate=? WHERE sid=? AND uid=?",
@@ -794,8 +921,8 @@ class FederatedPullBackend:
         del data["worker_id"]
         if upload_s is not None:
             data["upload_s"] = number(upload_s)
-        self._event(host, "completed", hedge=bool(pull["hedge"]), sid=pull["sid"],
-                    encoder_backend=profile.encoder_backend, **data)
+        self._event(host, "completed", hedge=bool(pull["hedge"]), sid=pull["sid"], locality=profile.locality,
+                    power_envelope_w=profile.power_envelope_w, encoder_backend=profile.encoder_backend, **data)
         return replace(verdict, accepted=True, reason="verified", cross_check_required=False)
 
     @transaction
@@ -836,7 +963,7 @@ class FederatedPullBackend:
             if job["receipt_path"]:
                 path = Path(job["receipt_path"])
                 publish_atomic(path.parent, manifest, name=path.name)
-        self.sql("UPDATE jobs SET published=1 WHERE sid=?", (sid,))
+        self.sql("UPDATE jobs SET published=1,finished_at=? WHERE sid=?", (self.clock(), sid))
 
     @transaction
     def output(self, sid, unit_id):
@@ -877,9 +1004,14 @@ class CompositeFleetBackend:
         return getattr(self.local, "map_checks", map)(fn, items)
 
     def attempt_evidence(self, record):
-        if not _fed(record.submission_id) and hasattr(self.local, "attempt_evidence"):
+        if _fed(record.submission_id):
+            return self.federated.attempt_evidence(record)
+        if hasattr(self.local, "attempt_evidence"):
             return self.local.attempt_evidence(record)
         return {}
+
+    def federated_events(self, *, after=None):
+        return self.federated.federated_events(after=after)
 
     def wait(self, ids, timeout):
         local = [s for s in ids if not _fed(s)]

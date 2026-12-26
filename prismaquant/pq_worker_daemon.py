@@ -5,11 +5,12 @@ import base64
 from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 import ctypes
+from functools import partial
 import http.client
-import importlib
 from threading import Event
 import os
 from pathlib import Path
+from pkgutil import resolve_name
 import re
 import secrets
 import signal
@@ -24,7 +25,7 @@ import xml.etree.ElementTree as ET
 from .dag_federated_protocol import (
     ALLOWED_OPERATIONS, CanaryChallenge, CanaryResult, CapabilityTier, CompletionReceipt, LeaseGrant,
     LeaseFailure, LeaseYield, WorkerProfile, WorkUnitSpec, check, check_transport, codec, envelope, loads, number,
-    sign_payload,
+    HMAC, ed25519_public_key, sign_payload,
 )
 from .dag_federated_verify import (
     canary_case, cost_report, evaluate, output_leaf, parity_report, reference_encode, resolve,
@@ -90,8 +91,7 @@ class NvmlProbe:
                          os.fsdecode(api.nvmlSystemGetDriverVersion()))
 
 
-def _smi(*args):
-    return subprocess.check_output(args, timeout=4, text=True)
+_smi = partial(subprocess.check_output, timeout=4, text=True)
 
 
 class NvidiaSmiProbe:
@@ -99,7 +99,7 @@ class NvidiaSmiProbe:
         self.index, self.run, self.meminfo_reader = index, run, meminfo_reader
 
     def sample(self):
-        root = ET.fromstring(self.run("nvidia-smi", "-i", str(self.index), "-q", "-x"))
+        root = ET.fromstring(self.run(["nvidia-smi", "-i", str(self.index), "-q", "-x"]))
         gpu = root.find("gpu")
         processes = gpu.find("processes")
         check.require(processes is not None and (processes.text or "").strip() in ("", "None"), "no process data")
@@ -124,8 +124,8 @@ class RocmSmiProbe:
         self.index, self.run, self.graphics = index, run, graphics_probe
 
     def sample(self):
-        data = loads(self.run("rocm-smi", "-d", str(self.index), "--showmeminfo", "vram", "--showtemp",
-                              "--showpower", "--showdriverversion", "--showpids", "--json"))
+        data = loads(self.run(["rocm-smi", "-d", str(self.index), "--showmeminfo", "vram", "--showtemp",
+                               "--showpower", "--showdriverversion", "--showpids", "--json"]))
         card, system = data[f"card{self.index}"], data.get("system", {})
         def metric(*names):
             return float(next(card[k] for k in names if k in card))
@@ -381,8 +381,8 @@ def _owner(parent):
 
 
 def _encoder(path):
-    module, name = path.split(":")
-    return getattr(importlib.import_module(module), name)
+    check.require(":" in path, "expected module:encoder")
+    return resolve_name(path)
 
 
 class EncoderFailure(ValueError):
@@ -454,7 +454,11 @@ class Regrade(Exception):
 
 class WorkerDaemon:
     def __init__(self, client, profile, guard, cache, *, allowed_local_roots=(), clock=time.monotonic,
-                 sleep_fn=time.sleep, child=run_child, encoder_fn=reference_encode, stop_event=None, beat_interval_s=15):
+                 sleep_fn=time.sleep, child=run_child, encoder_fn=reference_encode, stop_event=None, beat_interval_s=15,
+                 signing_key: bytes | None = None):
+        if signing_key is not None:
+            check.require(type(signing_key) is bytes and len(signing_key) == 32, "invalid Ed25519 seed")
+        self.signing_key = signing_key
         self.client, self.guard, self.cache = client, guard, cache
         self.profile = replace(profile, encoder_backend="reference_cpu" if encoder_fn is reference_encode
                                else "gpu_production")
@@ -471,6 +475,11 @@ class WorkerDaemon:
         return self.child(unit, self.guard, sleep_fn=self.sleep, clock=self.clock, stop_event=self.stop,
                           encoder_fn=self.encoder, **options)
 
+    def _sign(self, record):
+        if self.signing_key is None:
+            return record.signed(self.client.key)
+        return replace(record, signature_alg="ed25519").signed(self.signing_key)
+
     def qualify(self, challenge):
         if self.client.clock() >= challenge.expires_at:
             challenge = CanaryChallenge.parse(self.client.post("canary/refresh")["challenge"])
@@ -481,7 +490,7 @@ class WorkerDaemon:
             if result is None:
                 return False
             cases[unit.unit_id] = canary_case(unit, result[0])
-        verdict = CanaryResult(challenge.challenge_id, self.profile.worker_id, cases).signed(self.client.key)
+        verdict = self._sign(CanaryResult(challenge.challenge_id, self.profile.worker_id, cases))
         grade = self.client.post("canary", **asdict(verdict))
         if "challenge" in grade:
             self.pending = CanaryChallenge.parse(grade["challenge"])
@@ -561,9 +570,9 @@ class WorkerDaemon:
                 receipt = CompletionReceipt(grant.lease_id, grant.worker_id, unit.unit_id, bytes_sha256hex(raw),
                                             len(raw), distortion, header["bpp"], header, fetch, elapsed,
                                             0, energy, energy / elapsed if elapsed else 0,
-                                            "cache" if hit else self.profile.locality, hit, self.client.clock()).signed(self.client.key)
+                                            "cache" if hit else self.profile.locality, hit, self.client.clock())
                 heartbeat()
-                verdict = self.client.post("complete", receipt=asdict(receipt), output_b64=encoded)
+                verdict = self.client.post("complete", receipt=asdict(self._sign(receipt)), output_b64=encoded)
                 if verdict["quarantine_worker"]:
                     raise RelayAuthError("verification refused")
             except (Regrade, RelayAuthError):
@@ -584,6 +593,30 @@ class WorkerDaemon:
         return verdict
 
 
+def _receipt_key(config, session):
+    algorithm = config.get("receipt_algorithm", HMAC)
+    sources = config.keys() & {"ed25519_seed_hex", "ed25519_seed_file"}
+    check.require(algorithm in (HMAC, "ed25519") and len(sources) <= 1 and (not sources or algorithm == "ed25519"),
+                  "invalid receipt signing settings")
+    if algorithm == HMAC:
+        check.require("ed25519_public_key" not in session, "receipt algorithm changed")
+        return None, {}
+    saved = {}
+    if "ed25519_seed_file" in sources:
+        raw = Path(check.string(config["ed25519_seed_file"], where="seed file")).read_bytes()
+        seed = raw if len(raw) == 32 else bytes.fromhex(raw.decode("ascii").strip())
+    elif "ed25519_seed_hex" in sources:
+        seed = bytes.fromhex(check.string(config["ed25519_seed_hex"], where="seed"))
+    else:
+        check.require(not session or "ed25519_seed_hex" in session, "missing session signing key")
+        seed = bytes.fromhex(session["ed25519_seed_hex"]) if session else secrets.token_bytes(32)
+        saved["ed25519_seed_hex"] = seed.hex()
+    saved["ed25519_public_key"] = ed25519_public_key(seed).hex()
+    check.require(not session or session.get("ed25519_public_key") == saved["ed25519_public_key"],
+                  "receipt key changed")
+    return seed, saved
+
+
 def _serve(config, stop):
     profile = WorkerProfile.parse(config["profile"])
     client = RelayClient(config["relay"], profile.worker_id, allow_insecure_tunnel=config.get("allow_insecure_tunnel", False))
@@ -592,16 +625,17 @@ def _serve(config, stop):
     guard = IdleGuard(probe, **config.get("idle", {}))
     cache = SidecarLruCache(config.get("cache_dir", "/cache"), config["max_cache_gib"])
     encoder = _encoder(config["encoder"]) if "encoder" in config else reference_encode
-    worker = WorkerDaemon(client, profile, guard, cache, allowed_local_roots=config.get("allowed_local_roots", ()),
-                          encoder_fn=encoder, stop_event=stop, sleep_fn=stop.wait)
     session = cache.root / ".session"
     data = {}
     if session.exists():
         with os.fdopen(open_regular(session), "rb") as stream:
             data = loads(stream.read())
         client.key = bytes.fromhex(data["session_key"])
-        if "challenge" in data:
-            worker.pending = CanaryChallenge.parse(data["challenge"])
+    signing_key, saved = _receipt_key(config, data)
+    worker = WorkerDaemon(client, profile, guard, cache, allowed_local_roots=config.get("allowed_local_roots", ()),
+                          encoder_fn=encoder, stop_event=stop, sleep_fn=stop.wait, signing_key=signing_key)
+    if "challenge" in data:
+        worker.pending = CanaryChallenge.parse(data["challenge"])
     delay = 1
     while not stop.is_set():
         try:
@@ -611,16 +645,20 @@ def _serve(config, stop):
                     stop.wait(5)
                     continue
                 worker.profile = detect_runtime_identity(probe, worker.profile, sample)
-                enrolled = client.post("enroll", profile=asdict(worker.profile), invite_token=config["invite_token"])
+                enrollment = dict(profile=asdict(worker.profile), invite_token=config["invite_token"])
+                if signing_key is not None:
+                    enrollment["ed25519_public_key"] = saved["ed25519_public_key"]
+                enrolled = client.post("enroll", **enrollment)
                 client.key = bytes.fromhex(enrolled["session_key"])
                 worker.pending = CanaryChallenge.parse(enrolled["challenge"])
             else:
                 worker.step()
-            updated = dict(session_key=client.key.hex())
+            updated = dict(saved, session_key=client.key.hex())
             if worker.pending:
                 updated["challenge"] = asdict(worker.pending)
             if updated != data:
                 with tempfile.NamedTemporaryFile(dir=cache.root, delete=False) as tmp:
+                    os.fchmod(tmp.fileno(), 0o600)
                     tmp.write(codec.encoded(updated))
                     tmp.flush()
                     os.fsync(tmp.fileno())
