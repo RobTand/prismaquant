@@ -16101,6 +16101,30 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "dag_fixtures/pqx_dsv41_dag",
+    srcs = [
+        "dag_fixtures/pqx_dsv41_dag.py",
+    ],
+    data = [
+        ":files/dag_fixtures",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/dag_flux_backend",
+        "//:prismaquant/dag_protocol",
+        "//:prismaquant/dag_reconciler",
+        "//:prismaquant/dag_telemetry",
+        "//:prismaquant/dag_worker_telemetry",
+        "//:prismaquant/flux_jobs",
+        "//:prismaquant/pact_campaign_reconcile",
+        "//:prismaquant/pqx_dsv41_dag",
+        "//:prismaquant/pqx_dsv41_workers",
+        "//:prismaquant/urtq_names",
+        "//:prismaquant/urtq_spec",
+    ],
+)
+
 pq_py_test(
     name = "test_completion_eval_mask",
     path = "tests/test_completion_eval_mask.py",
@@ -19413,6 +19437,30 @@ pq_py_library(
         "//:tools/materialize_wikitext_corpus",
         "//:tools/stagea_produced_live_cycle",
         "@pq_pip//pytest",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "test_pqx_dsv41_b2_bridge_lib",
+    srcs = [
+        "test_pqx_dsv41_b2_bridge.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/pact_campaign",
+        "//:prismaquant/pqx_b2_pool",
+        "//:prismaquant/pqx_compile",
+        "//:prismaquant/pqx_dsv41_dag",
+        "//:prismaquant/pqx_export",
+        "//:prismaquant/pqx_spec",
+        "//:prismaquant/urtq_names",
+        "//:prismaquant/urtq_spec",
+        ":dag_fixtures/__init__",
+        ":dag_fixtures/pqx_dsv41_dag",
+        ":pqx_dsv41_fixtures",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
         "@pq_pip//torch",
     ],
 )
@@ -24991,7 +25039,6 @@ pq_py_test(
         "//:prismaquant/gpu_guard.py",
         "//:prismaquant/grouped_experts.py",
         "//:prismaquant/hardware_tiers.py",
-        "//:prismaquant/ieee_matmul.py",
         "//:prismaquant/incremental_measure_quant_cost.py",
         "//:prismaquant/incremental_probe.py",
         "//:prismaquant/index_entropy.py",
@@ -25204,7 +25251,6 @@ pq_py_test(
         "//:prismaquant/union_production_cache.py",
         "//:prismaquant/unit_topology_restamp.py",
         "//:prismaquant/urtq_dual_gn.py",
-        "//:prismaquant/urtq_encode_fast.py",
         "//:prismaquant/validate_assignments_kl.py",
         "//:prismaquant/validate_native_export.py",
         "//:prismaquant/validate_quantized_model.py",
@@ -44566,6 +44612,29 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_test(
+    name = "test_pqx_dsv41_b2_bridge",
+    path = "tests/test_pqx_dsv41_b2_bridge.py",
+    library = ":test_pqx_dsv41_b2_bridge_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_host_stage",
+        "//:tools/pact_runtime_measure",
+        "//:tools/pact_runtime_prices",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/pq_profile_child",
+        "//:tools/tessera_campaign_container",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_shipcard_uniform_control_lib",
     srcs = [
@@ -46698,8 +46767,11 @@ pq_py_library(
         "//:prismaquant/pact_campaign_reconcile",
         "//:prismaquant/pqx_dsv41_dag",
         "//:prismaquant/pqx_dsv41_workers",
+        "//:prismaquant/urtq_encode_fast",
         "//:prismaquant/urtq_names",
         "//:prismaquant/urtq_spec",
+        ":dag_fixtures/__init__",
+        ":dag_fixtures/pqx_dsv41_dag",
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],

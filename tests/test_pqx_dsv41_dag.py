@@ -1,11 +1,16 @@
 """DeepSeek-V4.1 on the fleet DAG: the capture input, the depth gate, the hosts, the pool, B2 and one whole campaign.
 
 The campaign test runs the real recipe reader, graph, controller, ledger, Flux backend, worker entry and acceptance. Only the broker and
-the GPU containers are fakes, on virtual time. One CPU and under 512 MiB. The tests of real fleet files have the ``fleet_data`` mark."""
+the GPU containers are fakes, on virtual time. Budget four cores and 8 GiB for one test process, including helpers.
+The tests of real fleet files have the ``fleet_data`` mark."""
+import builtins
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 import hashlib
+import io
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -19,117 +24,47 @@ from prismaquant import pact_campaign_reconcile as controller, pqx_dsv41_dag as 
 from prismaquant.dag_protocol import HOST_YIELD_PAUSE_S, AdmissionHold, HostYield
 from prismaquant.urtq_names import format_urtq_name
 from prismaquant.urtq_spec import urtq_linear_bytes
+from tests.dag_fixtures.pqx_dsv41_dag import (
+    A,
+    ATTENTION,
+    Broker,
+    FIT,
+    GIB,
+    GUARD,
+    LAYERS,
+    LIMITS,
+    MENUS,
+    NUMERICS,
+    SHARED,
+    SPARKS,
+    bounds,
+    campaign,
+    fake_b2,
+    fake_encode,
+    fake_parity,
+    live_result,
+    make_broker,
+    make_world,
+    paired_rows,
+    pin,
+    put,
+    sample,
+    seal_earlier_pool,
+    shape_of,
+    tensor_file,
+    unit_files,
+    write_capture,
+)
 
 CAMPAIGN = Path("/mnt/shared/flux-jobs/dsv41-urtq1-campaign-20261225")
 LIVE = CAMPAIGN / "ws-c-pact-encode/data/capture_v2"
 LIVE_SHA = "088493e86e48cc1e162e9d006f8029a59acae716d6cc3be30f8b7561c9cfdaed"
 LIVE_PINS = CAMPAIGN / "integration/ws-c-multi-gpu/scripts/dsv41_pins.json"
-NUMERICS = "688e008ef1c18b60ea0b4d35d0e2bb4e0e0956eea316e3305e952d3a49e4bcda"
-A, SPARKS = "a" * 64, ("sparky", "sparklina")
-MENUS = dict(routed=[1, 1.5], shared=[3], attn=[3], head=[5, 6])
-GUARD = dict(version="dsv41-campaign-2", max_row_rel_frob=2.0, base=dict(rel_frob=0.5, row_rel_frob=2.0, row_min_rel_frob=0.35))
-LIMITS = dict(rel_m1=2 ** -8, rel_m32=2 ** -8, rel_post_down=2 ** -8, rel_teacher_pre_down=2 ** -7)
-GIB = 1 << 30
-
-
-def bounds(h, u):
-    return dict(host_limit_bytes=h * GIB, vram_limit_bytes=u * GIB)
-
-
-def sample(booked, unified=True, gpu=4):
-    return dict(cgroup_peak_bytes=5 * GIB, cgroup_file_bytes=3 * GIB, rss_bytes=GIB, gpu_envelope_bytes=gpu * GIB,
-                combined_bytes=(5 + gpu * unified) * GIB, booked_gib=booked)
-
-
-def put(path, doc):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(doc if isinstance(doc, bytes) else D.encode_dsv41_json(doc))
-    return dict(path=str(path), sha256=D.file_sha(path))
-
-
-def tensor_file(path, tensors):
-    """A safetensors file of zeros from ``{name: (dtype, shape, bytes)}``. Returns its payload size."""
-    head, at = {}, 0
-    for k, (dtype, shape, size) in sorted(tensors.items()):
-        head[k], at = dict(dtype=dtype, shape=list(shape), data_offsets=[at, at + size]), at + size
-    raw = json.dumps(head).encode()
-    put(path, len(raw).to_bytes(8, "little") + raw + bytes(at))
-    return at
-
-
-# ---- a small capture with the form of the live one -------------------------------------------------------------------------
-
-LAYERS = 3
-SHARED = "model.layers.2.ffn.shared_experts.w1"
-ATTENTION = "model.layers.2.self_attn.wq_b"
-
-
-def paired_rows(menus, grams=A):
-    for leaf, key in ((SHARED, "shared"), (ATTENTION, "attn")):
-        for a, b in ((20, 28), (28, 36)):
-            for rate in menus[key]:
-                arm = dict(rows=[a, b], tensors_sha256="b" * 64, grams_sha256=grams, probe_seeds=[20270101, 20270102], admitted=True, token_loss=2.)
-                file = 1 if leaf == SHARED else 0
-                sha = hashlib.sha256(json.dumps(["L02-dense", file]).encode()).hexdigest()
-                yield dict(leaf=leaf, rate=rate, fisher=dict(deepcopy(arm), tensors_sha256=sha), unit=arm)
 
 
 @pytest.fixture
 def world(tmp_path):
-    """Pins, a finished capture of 3 layers and a recipe with trixie as an added host."""
-    data = tmp_path / "data"
-    mask = [[0, 0, 1, 1], [0, 1, 1, 1], [0, 0, 0, 1], [1, 1, 1, 1]]
-    raw = json.dumps(dict(completion_mask=dict(dtype="BOOL", shape=[4, 4], data_offsets=[0, 16]))).encode()
-    draw = put(data / "draws/b2.safetensors", len(raw).to_bytes(8, "little") + raw + bytes(sum(mask, [])))
-    sources, wheel = put(data / "sources.json", dict(tensors={})), {k: put(data / f"{k}.whl", k.encode()) for k in D.KINDS}
-    plan = dict(layers=LAYERS, blocks=[[0, 2], [2, 4]], fishers=[dict(rows=[0, 2], parts=[[1, 3], [0, 1]])], active={"0:2": 5, "2:4": 4})
-    fleet = {h: dict(kind="spark", model=m, stages=["capture", "encode", "parity"]) for h, m in zip(SPARKS, ("staged", "shared"))}
-    fleet |= dict(celestia=dict(kind="celestia", model="shared", stages=["encode", "parity"]), trixie=dict(kind="trixie", model="shared", stages=["encode"], kinds=["experts"], max_experts=16, nap_s=120))
-    pins = dict(source=dict(config_sha256="1" * 64, index_sha256="2" * 64), draws={"b2.safetensors": dict(sha256=draw["sha256"], mask_sha256=hashlib.sha256(bytes(sum(mask, []))).hexdigest(), rows=4, active_targets=9)},
-                engram={}, harness=dict(src_tree_sha256="3" * 64), method=dict(seed=17, probes=1, seq_len=4), hosts={k: dict(image_id=k * 3, wheel_sha256=wheel[k]["sha256"], pq_io_rs_sha256="4" * 64) for k in D.KINDS}, capture=plan, guard=GUARD,
-                continuation=dict(parts={}), source_tensors_sha256=sources["sha256"], shared_source=dict(path="/m", shards={}), fleet=fleet, parity=dict(LIMITS, families=["celestia", "spark"], source="text"))
-    pins["numerics_sha256"] = NUMERICS
-    root = data / "capture"
-    identity = D.dsv41_capture_identity(pins, NUMERICS)
-    gen = dict(schema="dsv41.generation.v1", generation_id="b" * 32, identity=identity, identity_sha256=D.digest(identity), plan=plan)
-    manifest = dict(schema="dsv41.capture_manifest.v1", generation_id="b" * 32, identity_sha256=gen["identity_sha256"], generation_sha256=put(root / "GENERATION.json", gen)["sha256"], parts={})
-    for name, part in D.parts(plan).items():
-        files, markers = D.expected_files(part, LAYERS)
-        doc = dict(schema="dsv41.complete.v2", part=name, **part, generation_id="b" * 32, identity_sha256=gen["identity_sha256"], jobs=dict(sweep=dict(exit=0, free="status=FREE x", host="sparky"), verify=dict(exit=0)),
-                   files={f: dict(bytes=tensor_file(root / name / f, {"v": ("F32", [2], 8)}), tensors_sha256=A) for f in files}, markers={m: put(root / name / m, dict(m=m))["sha256"] for m in markers},
-                   active_targets=plan["active"]["{}:{}".format(*part["rows"])], observed_active_targets=plan["active"]["{}:{}".format(*part["rows"])], peak_bytes=1, wall_s=1.0)
-        put(root / name / "sweep_x.json", {})
-        manifest["parts"][name] = put(root / name / "COMPLETE.json", doc)["sha256"]
-    sha = put(root / "CAPTURE_MANIFEST.json", manifest)["sha256"]
-
-    image = {k: f"reg/{k}@sha256:" + "a" * 64 for k in D.KINDS}
-    card = dict(host="trixie", platform="x86_64-cuda", device="sm_86", gpus=1, shares_per_gpu=1, uma=False, device_bytes=9 << 30, host_bytes=10 << 30)
-    claim = dict(numeric_class="sm_86", rate=1.05, image=image["trixie"], kernel=wheel["trixie"]["sha256"])
-    proof = put(data / "trixie-evidence.json", dict(card, schema="prismaquant.host_evidence.v1", role="encode", **claim))
-    admitted = put(data / "eligibility.json", dict(schema="prismaquant.host_eligibility.v1", generation=2, hosts=[dict(card, cores=4, memory_gib=10, scratch=["/var/tmp", "ext4"], qualifications=dict(encode=dict(claim, evidence=dict(proof, path="trixie-evidence.json"))))]))
-    runtime = dict(numerics="/n", numerics_sha256=NUMERICS, src="/s", model="/m", staged_model="/sm", harness="/h", sizing="/z", source_tensors=sources["path"], io_rs_root="/r", io_rs={}, draws=str(data / "draws"), engram="/e/b2", images=image, wheels={k: v["path"] for k, v in wheel.items()})
-    encode = dict(menus=MENUS, experts=32, experts_per_unit=16, o_groups=2, depth_layers=[0, 2])
-    encode["paired_l2"] = put(data / "paired.json", dict(schema="dsv41.paired_l2.v1", draw_role="encode", capture_manifest_sha256=sha,
-        guard=GUARD, code_sha256=D.digest([D.tree_sha(Path(K.__file__).parent, ("pqx_dsv41_workers.py", "pqx_dsv41_contract.py")), NUMERICS, pins["harness"]]),
-        plan_sha256=hashlib.sha256(D.encode_dsv41_json(D.make_plan(plan, encode))).hexdigest(),
-        pairs=list(paired_rows(MENUS, D.digest({"rows_000_002": A, "rows_002_004": A})))))
-    memory = {shape: {h: bounds(host, gpu) for h in SPARKS} for shape, host, gpu in (
-        ("encode", 16, 20), ("head", 20, 15), ("parity", 12, 16), ("b2_forward", 75, 17), ("b2_reverse", 30, 20))}
-    memory["encode"].update(celestia=bounds(24, 12), trixie=bounds(10, 9))
-    memory["parity"]["celestia"] = bounds(18, 12)
-    execution = dict(python="/usr/bin/python3", resources=dict(output_bytes=1 << 20, filesystem=str(tmp_path)), host_eligibility=admitted, max_retries=0, memory_bounds=memory)
-    execution.update(io_gate_path="gate", admission_path="admit", gate_max_age_s=7200)
-    (tmp_path / "gate").write_text("GO 1000000")
-    row = dict(ok=True, admit_exclusive=True, admit_shared=False, gate_state="BACKOFF", external_gpu_count=0, throttled=False)
-    put(tmp_path / "admit", dict(epoch=1000000, io_gate=dict(ok=True, fresh=True, verdict="GO"), per_spark=dict.fromkeys(SPARKS, row)))
-
-    def recipe(b2=None, **changes):
-        docs = dict(pins={k: v for k, v in pins.items() if k != "numerics_sha256"}, runtime=runtime, encode=encode, execution=execution) | changes | ({"b2": b2} if b2 else {})
-        doc = dict(schema=D.SCHEMA, capture=dict(root=str(root), sha256=sha, generation_id="b" * 32))
-        return put(tmp_path / "recipe.json", doc | {k: put(tmp_path / f"{k}.json", v) for k, v in docs.items()})["path"]
-
-    tuning = dict(hosts=dict(sparky="staged", sparklina="shared"), draw="b2.safetensors", draw_role="b2_fit", probe_distribution="rademacher", temperature=1.0, roster_sha256=None, active={"0:2": 5, "2:4": 4}, cuts=["2:3", "0:2"], experts_per_token=2)
-    return SimpleNamespace(root=root, sha=sha, pins=pins, gen=gen, recipe=recipe, tuning=tuning, runtime=runtime, encode=encode, execution=execution, tmp=tmp_path)
+    return make_world(tmp_path)
 
 
 # ---- the capture ------------------------------------------------------------------------------------------------------------
@@ -590,85 +525,6 @@ def test_dag_rejects_invalid_guard_measurements(tmp_path, key, value):
         D.check_rows("head", rows, D.dsv41_header(tmp_path / "part0.safetensors"), GUARD)
 
 
-def shape_of(leaf):
-    return [16, 32] if leaf.endswith("w2") else [32, 16]
-
-
-def unit_files(output, unit, plan, digests, bind, refuse=()):
-    """The files that the encoder writes for ``unit``: zeros with true shapes, rows and digests."""
-    groups = {}
-    for x in D.leaves_of(unit, plan):
-        groups.setdefault((x.endswith("w2"), ".shared_experts." in x), []).append(x)
-    for i, leaves in enumerate(groups.values()):
-        rows, tensors = [], {}
-        for x in leaves:
-            for rate in D.menu_of(x, plan["menus"]):
-                n, k = shape_of(x)
-                lay, name = urtq_linear_bytes(k, n, rate), format_urtq_name(rate)
-                tensors |= {f"{x}|{name}.ext.trellis": ("I16", lay.trellis_shape, 2 * math.prod(lay.trellis_shape)), f"{x}|{name}.urtq1": ("I32", [], 4), f"{x}|{name}.su": ("F16", [k], 2 * k), f"{x}|{name}.sv": ("F16", [n], 2 * n)}
-                bad = (x, rate) in refuse
-                guard = dict(rel_frob=0.3, max_row_rel_frob=2.4 if bad else 1.0, reasons=[])
-                why = D.rejections(0.5, guard, 2.0)
-                routed = ".ffn.experts." in x
-                price = "unit (routed policy)" if routed else "exact completion diagonal" if x == "head" else "completion-masked Rademacher estimate"
-                rows.append(dict(leaf=x, format=name, rate=rate, shape=[n, k], scale_dtype="fp16", guard=guard, guard_version=GUARD["version"], admitted=not why, rejected=why, proxy_error=0.5, unit_price=routed, price=price, wire_bytes=lay.disk_bytes, resident_bytes=lay.resident_bytes))
-        size = tensor_file(output / f"part{i}.safetensors", tensors)
-        put(output / f"part{i}.json", dict(rows=rows, digests=digests, inputs=[], guard=GUARD, bind=bind, files={f"part{i}.safetensors": dict(bytes=size, tensors_sha256=hashlib.sha256(json.dumps([bind["unit"], i]).encode()).hexdigest())}))
-
-
-def fake_encode(spec, output, env, refuse=()):
-    unit, plan = spec["unit"], spec["plan_doc"]
-    bind = dict(unit=unit["id"], claim=f"{output.parent.parent.name}.{output.parent.name}")
-    unit_files(output, unit, plan, spec["digests"], bind, refuse)
-    got = D.check_unit_files(output, unit, plan, GUARD, spec["digests"], bind)
-    host = env["WSC_HOST"]
-    budget = spec.get("budget", D.booking(True, **bounds(16, 20)))
-    put(output / "unit.json", dict(got, budget=budget, **sample(budget["booked_gib"], host in SPARKS), schema="dsv41.encode_unit.v1", unit=unit, bind=bind, host=host, job=dict(exit=0, job=env["WSC_JOB"]), read_back=len(got["files"]), capture=spec["capture"], env=env, code_sha256=spec.get("code_sha256", A), peak_bytes=(5 if host in SPARKS else 1) << 30, wall_s=100.0,
-                                   timings=dict(setup_s=20.0, io_read_s=15.0, io_wait_s=2.0, compute_s=70.0, write_s=5.0, cells=len(got["cells"]), units=1, peak_vram_bytes=4 << 30)))
-
-
-def live_result(cell_list):
-    rates, _ = D.picked(cell_list)
-    routed = [x for x in rates if ".experts." in x]
-    moe = dict(experts=len({x.rpartition(".")[0] for x in routed}), rates=sorted({rates[x] for x in routed}), resident_delta=0, **{m: dict(rel_post_down=0.002, rel_teacher_pre_down=0.003) for m in ("m6", "m64")}) if routed else None
-    return rates, dict(linear={x: dict(rate=r, resident_delta=0, rel_m1=0.001, rel_m32=0.0015) for x, r in rates.items() if ".experts." not in x}, moe=moe)
-
-
-def fake_parity(spec, output, env):
-    units = D._units(spec["units"])
-    listed = sorted(c for u in units.values() for c in u["cells"])
-    rates, live = live_result(listed)
-    spark = env["WSC_HOST"] in SPARKS
-    budget = spec.get("budget", D.booking(spark, **(bounds(12, 16) if spark else bounds(18, 12))))
-    put(output / "parity.json", dict(budget=budget, **sample(budget["booked_gib"], spark), schema="dsv41.parity.v6", layer=spec["layer"], guard=spec["guard"], units={n: D.digest(u) for n, u in units.items()}, cell_list=listed, stored_guard_checked=sum(ok for *_, ok in listed), native_fallback=[], rates=rates, live=live, env=env,
-                                     resident_delta_bytes=[0] * (len(live["linear"]) + bool(live["moe"])), timings=dict(setup_s=20.0, compute_s=60.0, cells=len(listed), units=1)))
-
-
-def fake_b2(spec, output, env):
-    part, e, files = spec["part"], spec["evidence_doc"], {}
-    expected = D.read(spec["expected"]["path"])
-    tokens = (part["rows"][1] - part["rows"][0]) * e["b2"]["seq_len"]
-    for l in range(*part["layers"] or (0, 0)):
-        layers = ([-1] if l == spec["layers"] - 1 else []) + [l]
-        menu, renders = {}, {}
-        for x in layers:
-            menu, renders = menu | expected[str(x)]["menu"], renders | expected[str(x)]["renders"]
-        # Each token goes to two experts of the 32: the first two.
-        visits = {x: tokens if ".experts." not in x or int(x.split(".")[4]) < 2 else 0 for x in menu}
-        doc = dict(layers=layers, b2={x: {f: 0.25 if visits[x] else 0.0 for f in fs} for x, fs in menu.items()}, contributing=visits, visits=visits, renders=renders)
-        put(output / f"b2_{l:02d}.json", dict(rows=part["rows"], probes=1, contract=D.CONTRACT, b2=doc | dict(sha256=D.digest(doc))))
-    if part["layers"] is None:
-        put(output / "head.safetensors", b"x"), put(output / "head.meta.json", {})
-    last = part["layers"] is not None and part["layers"][0] == 0
-    state = D.state_dir(Path(spec["forward"]) if spec["forward"] else output)
-    sha = None if last else hashlib.sha256(part["name"].encode()).hexdigest()
-    args = dict(state=state, handoff_sha256=spec["state"] and spec["state"]["sha256"])
-    put(output / "sweep_x.json", dict(env=env, args=args, handoff=dict(sha256=sha), identity=dict(generation_id=spec["generation_id"], identity_sha256=e["identity_sha256"], draw=dict(sha256=e["b2"]["draw_sha256"], rows=part["rows"], role="b2_fit")), rows=part["rows"], seed=17, probes=1, seq_len=4,
-                                      digests=spec["pins"]["source"], active_targets=spec["b2"]["active"]["{}:{}".format(*part["rows"])], peaks=dict(conservative_uma=5 << 30, cuda_reserved=4 << 30, maxrss=GIB), wall_s=400.0))
-    files = {p.name: D.file_sha(p) for p in output.iterdir()}
-    put(output / "part.json", dict(budget=spec["budget"], **sample(spec["budget"]["booked_gib"]), schema="dsv41.b2_part.v2", part=part, files=files, sweep="sweep_x.json", env=env, state=dict(sha256=sha, dir=state), timings=dict(setup_s=20.0, compute_s=300.0, tokens=tokens, units=1)))
-
-
 # ---- the depth gate ---------------------------------------------------------------------------------------------------------
 
 
@@ -1111,18 +967,293 @@ def test_the_container_command_mounts_inputs_read_only(job, monkeypatch):
         job.launch(dict(job.spec, host=dict(job.spec["host"], pins=dict(job.spec["host"]["pins"], wheel_sha256=A))))
 
 
-@pytest.mark.parametrize("engram", [False, True])
-def test_b2_container_mounts_engram_only_when_configured(job, engram):
+def b2_job(job):
     host = dict(job.spec["host"], **D.KINDS["spark"], name="sparky", kind="spark", lab=False)
     ref = dict(path="/p/x", sha256=A)
-    spec = dict(job.spec, op="b2", host=host, pool=ref, plan=ref, decision=ref, expected=ref, evidence=ref)
+    return dict(job.spec, op="b2", host=host, part=dict(layers=None, rows=[0, 2]), pool=ref, plan=ref, decision=ref, expected=ref, evidence=ref,
+                b2=dict(draw="b2_fit.safetensors", draw_role="b2_fit"))
+
+
+def b2_mounts(job, spec):
+    run = K._container(spec, job.tmp / "result", job.tmp / "scratch", "b2", "image", "state")
+    return {run[i + 1] for i, arg in enumerate(run) if arg == "-v"}
+
+
+@pytest.mark.parametrize("engram", [False, True])
+def test_b2_container_mounts_engram_only_when_configured(job, engram):
+    spec = b2_job(job)
     if not engram:
         del spec["runtime"]["engram"]
-    run = K._container(spec, job.tmp / "result", job.tmp / "scratch", "b2", "image", "state")
-    mounts = {run[i + 1] for i, arg in enumerate(run) if arg == "-v"}
-    draws = spec["runtime"]["draws"]
-    assert {f"{draws}:{draws}:ro", "/p:/p:ro", "/p/x:/p/x:ro"} <= mounts
-    assert ("/e:/e:ro" in mounts) is engram
+    mounts = b2_mounts(job, spec)
+    draw = Path(spec["runtime"]["draws"]) / "b2_fit.safetensors"
+    assert {f"{draw}:{draw}:ro", "/p:/p:ro", "/p/x:/p/x:ro"} <= mounts
+    assert f"{draw.parent}:{draw.parent}:ro" not in mounts
+    root = job.tmp / "data/engram"
+    file = root / "b2_fit_L01.safetensors"
+    assert (f"{file}:{file}:ro" in mounts) is engram and f"{root}:{root}:ro" not in mounts
+
+
+FIT = "b2_fit_128x2048.safetensors"
+SEALED = "heldout_eval_64x2048.safetensors"
+ENCODE = "encode_512x2048.safetensors"
+
+
+@contextmanager
+def sealed_draws(monkeypatch, draws, sibling=True):
+    """Refuse both directory scans and reads of any non-fit draw, even as root."""
+    def protect(fn):
+        def checked(path, *args, **kwargs):
+            if isinstance(path, (str, bytes, os.PathLike)):
+                p = Path(os.fsdecode(path))
+                if "heldout" in p.name.lower() or p.name == ENCODE or (fn in scans and p == draws):
+                    pytest.fail(f"{fn.__name__} touched {p}")
+            return fn(path, *args, **kwargs)
+        return checked
+
+    scans = (os.scandir, os.listdir)
+    held = draws / SEALED
+    if sibling:
+        held.write_bytes(b"private")
+        mode = held.stat().st_mode
+        held.chmod(0)
+    try:
+        with monkeypatch.context() as patch:
+            for mod, name in ((builtins, "open"), (io, "open"), (os, "stat"), (os, "lstat"), (os, "scandir"), (os, "listdir"), (D, "file_sha")):
+                patch.setattr(mod, name, protect(getattr(mod, name)))
+            yield
+    finally:
+        if sibling:
+            held.chmod(mode)
+
+
+@pytest.fixture
+def fit(job, world):
+    draws, model, numerics = Path(world.runtime["draws"]), job.tmp / "model", job.tmp / "numerics"
+    (draws / "b2_fit.safetensors").rename(draws / FIT)
+    pins = world.pins
+    pins["draws"][FIT] = pins["draws"].pop("b2_fit.safetensors")
+    pins["draws"].update({SEALED: dict(sha256=A), ENCODE: dict(sha256=A)})
+    pins["source"].update(holes=[], retained_spans={})
+    for name, key in (("staged.json", "staged_manifest"), ("config.json", "config"), ("model.safetensors.index.json", "index"), ("tokenizer.json", "tokenizer")):
+        pins["source"][key + "_sha256"] = put(model / name, {})["sha256"]
+    for name in D.NUMERICS:
+        put(numerics / name, b"test")
+    pins["numerics_sha256"] = D.tree_sha(numerics)
+    spec = b2_job(job)
+    spec["host"]["model"] = "staged"
+    spec["runtime"].update(staged_model=str(model), numerics=str(numerics), engram=str(job.tmp / "engram/b2_fit"))
+    spec.update(capture=dict(root=str(world.root), sha256=world.sha), generation_id=world.gen["generation_id"],
+                pins=pins, b2=dict(world.tuning, draw=FIT, roster_sha256=A), state_dir="/nvme/test", layers=LAYERS)
+    return SimpleNamespace(spec=spec, draws=draws, draw=draws / FIT, model=model, identity=D.dsv41_capture_identity(pins, pins["numerics_sha256"]))
+
+
+def test_b2_mounts_only_pinned_fit_files(job, fit, monkeypatch):
+    root = job.tmp / "engram"
+    wanted = {fit.draw, root / "b2_fit_L01.safetensors", root / "b2_fit_L14.safetensors"}
+    for prefix in ("b2_fit", "encode", "heldout_eval"):
+        for layer in ("01", "14"):
+            path = root / f"{prefix}_L{layer}.safetensors"
+            fit.spec["pins"]["engram"][path.name] = put(path, b"rows")["sha256"]
+    put(root / "b2_fit_L99.safetensors", b"unpinned")
+    with sealed_draws(monkeypatch, fit.draws):
+        mounts = b2_mounts(job, fit.spec)
+        assert {m for m in mounts if m.startswith((str(fit.draws), str(root)))} == {f"{p}:{p}:ro" for p in wanted}
+        for path in (root / "b2_fit_L01.safetensors", fit.draw):
+            original = path.rename(path.with_suffix(".orig"))
+            path.symlink_to(original)
+            with pytest.raises(ValueError, match="regular file"):
+                b2_mounts(job, fit.spec)
+            original.replace(path)
+
+
+def test_b2_unpinned_engram_never_mounts_an_existing_directory(job, fit):
+    root = job.tmp / "engram"
+    active = root / "b2_fit_L01.safetensors"
+    with pytest.raises(ValueError, match="Engram directory missing"):
+        b2_mounts(job, fit.spec)
+    put(root / "encode_L01.safetensors", b"other")
+    with pytest.raises(ValueError, match="B2 Engram"):
+        b2_mounts(job, fit.spec)
+    put(active, b"fit")
+    assert {m for m in b2_mounts(job, fit.spec) if m.startswith(str(root))} == {f"{active}:{active}:ro"}
+    put(root / "heldout_eval_L01.safetensors", b"private")
+    with pytest.raises(ValueError, match="needs pins"):
+        b2_mounts(job, fit.spec)
+
+
+def test_b2_only_accepts_fit_names_and_roles():
+    for name in ("b2_fit.safetensors", FIT):
+        assert D.check_b2_draw(dict(draw=name, draw_role="b2_fit"), {name: dict(role="b2_fit")}) == name
+    with pytest.raises(ValueError, match="B2 method"):
+        D.check_b2_draw(dict(draw=FIT))
+    for stem in ("b2", "held_out_64x2048", "held-out_1", "eval_a_b", "encode_512x2048_v2", "validation_1",
+                 "B2_FIT", "b2_fitX", "b2_fit_heldout", "b2_fit_\x01", "b2_fit_a:b", r"b2_fit_a\b"):
+        name = f"{stem}.safetensors"
+        with pytest.raises(ValueError, match="B2 draw"):
+            D.check_b2_draw(dict(draw=name, draw_role="b2_fit"), {name: dict(role="b2_fit")})
+        with pytest.raises(ValueError, match="B2 Engram"):
+            D.check_b2_engram(f"/e/{stem}")
+    for bad in ("heldout", "x:y", r"a\b", "../x", "\n", "x/../y"):
+        with pytest.raises(ValueError, match="B2 Engram"):
+            D.check_b2_engram("/e/b2_fit", {f"b2_fit_L{bad}.safetensors": A})
+
+
+@pytest.mark.parametrize("directory", ["draws", "engram"])
+def test_b2_refuses_parent_mounts_and_aliases(job, fit, monkeypatch, directory):
+    spec, runtime = fit.spec, fit.spec["runtime"]
+    root = Path(runtime["draws"]) if directory == "draws" else Path(runtime["engram"]).parent
+    pin = put(Path(runtime["engram"]).parent / "b2_fit_L01.safetensors", b"active")
+    spec["pins"]["engram"]["b2_fit_L01.safetensors"] = pin["sha256"]
+    alias = job.tmp / "alias"
+    alias.symlink_to(root.parent, target_is_directory=True)
+    nested_link = job.tmp / "nested_link"
+    nested_link.symlink_to(root / SEALED)
+    output, scratch = job.tmp / "result", job.tmp / "scratch"
+
+    def mounts(s=spec, out=output, tmp=scratch):
+        return K._container(s, out, tmp, "b2", "image", "state")
+
+    assert mounts()
+    linked = job.tmp / "public/link"
+    linked.parent.mkdir()
+    linked.symlink_to(root, target_is_directory=True)
+    via_link = runtime | {directory: str(linked if directory == "draws" else linked / "b2_fit")}
+    with pytest.raises(ValueError, match="B2 mount"):
+        D.check_b2_inputs(dict(spec, runtime=dict(via_link, src=str(linked.parent))))
+    with pytest.raises(ValueError, match="B2 mount"):
+        mounts(out=f"{root.parent}:/extra")
+    for path in (root, root.parent, alias, root / "..", root / SEALED, nested_link):
+        for changed in [dict(spec, capture=dict(root=path)), *(dict(spec, runtime=dict(runtime, **{k: path}))
+                        for k in ("src", "model", "staged_model", "numerics", "harness", "sizing", "source_tensors", "io_rs_root"))]:
+            with pytest.raises(ValueError, match="B2 mount"):
+                D.check_b2_inputs(changed)
+            with pytest.raises(ValueError, match="B2 mount"):
+                mounts(changed)
+        for key in ("plan", "pool", "expected", "evidence", "decision"):
+            with pytest.raises(ValueError, match="B2 mount"):
+                mounts(dict(spec, **{key: dict(path=path / "POOL_MANIFEST.json" if key == "pool" else path)}))
+        with pytest.raises(ValueError, match="B2 mount"):
+            mounts(out=path)
+        with pytest.raises(ValueError, match="B2 mount"):
+            mounts(tmp=path)
+        with monkeypatch.context() as patch:
+            patch.setenv("OUT", str(path))
+            with pytest.raises(ValueError, match="B2 mount"):
+                mounts()
+        with monkeypatch.context() as patch:
+            patch.setattr(D, "STATE", path)
+            with pytest.raises(ValueError, match="B2 mount"):
+                mounts()
+        with monkeypatch.context() as patch:
+            patch.setattr(K, "__file__", str(path / "package/module.py"))
+            with pytest.raises(ValueError, match="B2 mount"):
+                mounts()
+
+
+def test_b2_rejects_invalid_draw_and_engram_inputs(world):
+    for bad in (None, {}, [], *(dict(draw=x) for x in (None, "", 5, ".", "..", "b2", "sub/b2_fit.safetensors", r"sub\b2_fit.safetensors", "EVAL.safetensors", "eval_1.safetensors", "EnCode.safetensors", "xHELDOUT.safetensors"))):
+        with pytest.raises(ValueError, match="B2"):
+            D.check_b2_draw(bad)
+    for pins in ({}, {FIT: None}, {FIT: dict(role=None)}):
+        with pytest.raises(ValueError, match="fit pin"):
+            D.check_b2_draw(dict(draw=FIT, draw_role="b2_fit"), pins)
+    for prefix in (None, "", "/e/HELDOUT_eval", "/e/encode", "/e/eval"):
+        with pytest.raises(ValueError, match="B2 Engram"):
+            D.recipe(world.recipe(dict(world.tuning, decision=decision(world)), runtime=dict(world.runtime, engram=prefix)), "dsv41_b2")
+    with pytest.raises(ValueError, match="B2 Engram"):
+        D.check_b2_engram("/e/b2_fit", {"encode_L01.safetensors": A})
+
+
+@pytest.mark.parametrize("name,role", [(SEALED, None), ("heldout_eval.safetensors", None), (ENCODE, None), ("../" + SEALED, None), (FIT, "heldout"), (FIT, "encode")])
+def test_b2_refuses_foreign_draw_before_io(world, job, monkeypatch, name, role):
+    tuning = dict(world.tuning, decision=decision(world))
+    _, docs, graph, *_ = controller._family(Path(world.recipe(tuning)), "dsv41_b2")
+    tuning["draw"] = name
+    pins = {name: dict(sha256=A, rows=4) | (dict(role=role) if role else {})}
+    docs["b2"], docs["pins"]["draws"] = tuning, pins
+    spec = dict(b2_job(job), b2=tuning, pins=docs["pins"])
+    draws = Path(world.runtime["draws"])
+    recipe = world.recipe(tuning, pins=docs["pins"])
+    with sealed_draws(monkeypatch, draws):
+        for check in (lambda: D.recipe(recipe, "dsv41_b2"), lambda: D.b2_facts(spec, None, None, A, A),
+                      lambda: graph(docs, world.tmp / "out", "dsv41_b2"), lambda: D.b2_decision(spec, None),
+                      lambda: b2_mounts(job, spec), lambda: K.SweepGate(spec).verify_staged(dict(draws=pins), None, draws),
+                      lambda: K.b2(spec, None, None)):
+            with pytest.raises(ValueError, match="B2 draw"):
+                check()
+
+
+def test_b2_staged_checks_only_the_active_draw(fit, monkeypatch):
+    def verify(spec):
+        K.SweepGate(spec).verify_staged(fit.identity, fit.model, fit.draws)
+
+    with sealed_draws(monkeypatch, fit.draws):
+        verify(fit.spec)
+        with pytest.raises(ValueError, match="B2"):
+            verify({})
+        for role in ("encode", "heldout"):
+            identity = dict(fit.identity, draws={FIT: dict(fit.identity["draws"][FIT], role=role)})
+            with pytest.raises(ValueError, match="fit pin"):
+                K.SweepGate(fit.spec).verify_staged(identity, fit.model, fit.draws)
+        data = fit.draw.read_bytes()
+        fit.draw.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        with pytest.raises(ValueError, match="draw .* changed"):
+            verify(fit.spec)
+        fit.draw.unlink()
+        fit.draw.symlink_to(SEALED)
+        with pytest.raises(ValueError, match="symlink"):
+            verify(fit.spec)
+        with pytest.raises(ValueError, match="symlink"):
+            D.b2_facts(fit.spec, None, None, A, A)
+
+
+@pytest.mark.parametrize("sibling", [False, True])
+def test_b2_sweep_uses_the_pinned_fit_identity(world, fit, monkeypatch, sibling):
+    spec, out = fit.spec, world.tmp / "part"
+    out.mkdir()
+    sha = hashlib.sha256(fit.draw.read_bytes()).hexdigest()
+    provenance = dict(source="pinned_capture_markers", capture_manifest_sha256=world.sha, generation_id="b" * 32,
+                      encode_verified_distinct_draws=3,
+                      note="B2 is isolated from sealed draws; draw disjointness is proven by the pinned capture markers verified during encode")
+    expected = dict(role="b2_fit", sha256=sha, rows=[0, 2], disjoint=None, disjoint_provenance=provenance)
+    identity_sha = D.digest(fit.identity)
+    put(world.root / "GENERATION.json", dict(world.gen, identity=fit.identity, identity_sha256=identity_sha))
+    pool = SimpleNamespace(sha256=A, bound=dict.fromkeys(D.EVIDENCE["bound"], A), guard=GUARD)
+    facts = D.b2_facts(spec, None, pool, identity_sha, A)
+    spec["decision"] = put(world.tmp / "release.json", dict(schema="prismaquant.pqx_release_decision.v1", plans=dict(tp1=A), evidence=facts))
+
+    def main(argv):
+        path = Path(argv[argv.index("--draw") + 1])
+        assert path == fit.draw
+        assert common.draw_identity(path, (0, 2)) == sweep.draw_identity(path, (0, 2)) == expected
+        put(out / "sweep_x.json", dict(identity=dict(draw=sweep.draw_identity(path, (0, 2))), peaks=dict(cuda_reserved=0, rss=1), handoff=dict(sha256=A), loop_s=1, tokens=8))
+
+    common, sweep = SimpleNamespace(draw_identity=object()), SimpleNamespace(draw_identity=object(), main=main)
+    original = common.draw_identity, sweep.draw_identity
+    monkeypatch.setattr(K, "_attach", lambda spec: (common, sweep))
+    monkeypatch.setattr(K, "gpu_memory", lambda *args: sample(10))
+    monkeypatch.setattr(K.RenderB2, "made", {})
+    monkeypatch.setattr(D, "open_pool", lambda spec: (None, pool))
+    with sealed_draws(monkeypatch, fit.draws, sibling):
+        K.b2(spec, out, SimpleNamespace(span=nullcontext), device="cpu")
+        assert (common.draw_identity, sweep.draw_identity) == original
+        assert D.read(out / "sweep_x.json")["identity"]["draw"] == expected
+        assert D.read(out / "part.json")["draw_disjoint_provenance"] == provenance
+        sweep.main = lambda argv: common.draw_identity(fit.draws / SEALED, (0, 2))
+        with pytest.raises(ValueError, match="unexpected B2 draw"):
+            K.b2(spec, out, SimpleNamespace(span=nullcontext), device="cpu")
+        assert (common.draw_identity, sweep.draw_identity) == original
+        identity = K._b2_draw_identity(spec)
+        with pytest.raises(ValueError, match="unexpected B2 draw"):
+            identity(world.tmp / FIT, (0, 2))
+        raw = fit.draw.read_bytes()
+        fit.draw.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+        with pytest.raises(ValueError, match="draw .* changed"):
+            identity(fit.draw, (0, 2))
+        fit.draw.unlink()
+        fit.draw.symlink_to(SEALED)
+        with pytest.raises(ValueError, match="unexpected B2 draw"):
+            identity(fit.draw, (0, 2))
 
 
 def test_forward_owner_binds_state_handoff_and_runtime(world):
@@ -1130,12 +1261,24 @@ def test_forward_owner_binds_state_handoff_and_runtime(world):
     host = dict(name="sparky", pins=world.pins["hosts"]["spark"])
     env = dict(WSC_HOST="sparky", WSC_WHEEL_SHA=host["pins"]["wheel_sha256"], WSC_IMAGE_ID=host["pins"]["image_id"])
     spec = dict(op="b2", host=host, pins=world.pins, part=dict(name="forward", layers=None, rows=[0, 2]), layers=3,
-                b2=world.tuning, evidence_doc=D.read(decision(world)["path"])["evidence"], generation_id="gen",
+                capture=dict(sha256=world.sha), b2=world.tuning, evidence_doc=D.read(decision(world)["path"])["evidence"], generation_id="gen",
                 budget=D.booking(True, **bounds(75, 17)), state=None, forward=None, expected=put(world.tmp / "expected", {}))
     fake_b2(spec, here, env)
     assert D.accept_dsv41("dsv41_b2", spec, here)["part"]["sha256"] == D.file_sha(here / "part.json")
     doc = D.read(here / "part.json")
     assert doc["state"]["dir"] == f"/nvme/b2-{A}-1"
+    put(here / "part.json", dict(doc, draw_disjoint_provenance={}))
+    with pytest.raises(ValueError, match="provenance"):
+        D.check_part(spec, here)
+    sweep = D.read(here / doc["sweep"])
+    for bad in (dict(disjoint=True), dict(disjoint_provenance={})):
+        changed = deepcopy(sweep)
+        changed["identity"]["draw"].update(bad)
+        ref = put(here / doc["sweep"], changed)
+        put(here / "part.json", dict(doc, files=doc["files"] | {doc["sweep"]: ref["sha256"]}))
+        with pytest.raises(ValueError, match="provenance"):
+            D.check_part(spec, here)
+    put(here / doc["sweep"], sweep)
     for field in ("WSC_IMAGE_ID", "WSC_WHEEL_SHA"):
         put(here / "part.json", dict(doc, env=env | {field: "other"}))
         with pytest.raises(ValueError, match="image or wheel"):
@@ -1171,15 +1314,16 @@ def test_forward_owner_binds_state_handoff_and_runtime(world):
 
 
 def test_the_state_of_a_failed_forward_job_is_removed(job):
-    host = dict(job.spec["host"], **D.KINDS["spark"], name="sparky", kind="spark", lab=False)
-    ref = dict(path="/p/x", sha256=A)
-    spec = dict(job.spec, op="b2", host=host, part=dict(layers=None), pool=ref, plan=ref, decision=ref, expected=ref, evidence=ref)
+    spec = b2_job(job)
     old, other = job.state / f"b2-{'b' * 64}-1", job.state / f"b2-{A}-1"
     old.mkdir(parents=True), other.mkdir()
     seen, job.code = [], 137
     job.during = lambda: seen.extend(sorted(p.name for p in job.state.iterdir()))
     with pytest.raises(subprocess.CalledProcessError):
         job.launch(spec, 2)
+    run, = [c for c in job.commands if c[:2] == ["podman", "run"]]
+    draw = Path(spec["runtime"]["draws"]) / "b2_fit.safetensors"
+    assert f"{draw}:{draw}:ro" in run and f"{draw.parent}:{draw.parent}:ro" not in run
     assert seen == [f"b2-{A}-1", f"b2-{'b' * 64}-2"]  # The rest of attempt 1 left first. Another shard keeps its state.
     assert [p.name for p in job.state.iterdir()] == [f"b2-{A}-1"]
     (job.state / f"b2-{A}-2").mkdir()
@@ -1194,151 +1338,9 @@ def test_the_state_of_a_failed_forward_job_is_removed(job):
 # ---- one whole campaign on the one controller -------------------------------------------------------------------------------
 
 
-class Broker:
-    """Flux on virtual time. A job computes its output at its submission and ends ``seconds`` later. Its host can yield."""
-
-    def __init__(self, tmp, monkeypatch):
-        self.now, self.jobs, self.yields, self.tmp = 1_000_000.0, {}, {"trixie": 1}, tmp
-        self.lock = threading.RLock()
-        self.source = dict(checkout=str(Path(controller.__file__).resolve().parents[1]), commit="c" * 40, tree="d" * 40)
-        self.patch = monkeypatch
-        clock = lambda: self.now
-        for module in (dag_reconciler, controller):
-            monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=clock, time=clock, sleep=self.sleep))
-        real = tel.DagTelemetryCollector.__init__
-        monkeypatch.setattr(tel.DagTelemetryCollector, "__init__", lambda s, *a, **k: real(s, *a, **k | dict(clock=clock, mono=clock)))
-        monkeypatch.setattr(controller, "WorkerTelemetry", lambda directory: self.worker(directory))
-        monkeypatch.setattr(flux, "_SHARED_ROOT", tmp)
-        monkeypatch.setattr(flux, "_source_identity", lambda _root: self.source)
-        monkeypatch.setattr(flux, "_source_git", lambda *_: self.source["commit"])
-        monkeypatch.setattr(flux, "_profile_identity", lambda _resources=None: dict(profile=flux._PROFILE, uri="local:///t", broker_starttime="42"))
-        monkeypatch.setattr(flux, "_instance_uri", lambda: "local:///t")
-        monkeypatch.setattr(flux, "_flux_run", self.run)
-        monkeypatch.setattr(flux, "wait_any", self.wait)
-        monkeypatch.setattr(K, "launch_dsv41", self.launch)
-        monkeypatch.setattr(K, "cgroup_dir", lambda: tmp)
-        (tmp / "memory.peak").write_text(str(2 * GIB))
-        (tmp / "memory.stat").write_text("file 1\n")
-        self.drains = {}
-        monkeypatch.setattr(adapter, "_fv1e", self.fv1e)
-        monkeypatch.setattr(dag_reconciler, "available", lambda *_: 1 << 50)
-
-    peak = gpu_peak = 1 << 30
-
-    def fv1e(self, host, *args):
-        if args[0] == "jobs":
-            return ""
-        if args[1] == "undrain":
-            self.drains.pop(host)
-        elif args[2] == "0":
-            self.drains[host] = args[-1]
-        return self.drains.get(host, "")
-
-    def sleep(self, seconds):
-        self.now += seconds
-
-    def worker(self, directory):
-        t = wtel.WorkerTelemetry(directory, clock=lambda: self.at, mono=lambda: self.at)
-        sampler = SimpleNamespace(samples=[330.0 if self.host == "trixie" else 65.0], envelope_w=370.0 if self.host == "trixie" else 140.0, error=None, start=lambda: None, stop=lambda: None)
-        real = t.hardware
-        t.hardware = lambda **k: real(sampler=sampler, **k)
-        return t
-
-    def launch(self, spec, output, telemetry):
-        host = self.host
-        if self.yields.get(host):
-            self.yields[host] -= 1
-            self.at += 2
-            raise HostYield(f"{host} has other work")
-        output.mkdir(parents=True)
-        env = dict(WSC_HOST=host, WSC_JOB=self.id, WSC_IMAGE_ID=spec["host"]["pins"]["image_id"], WSC_WHEEL_SHA=spec["host"]["pins"]["wheel_sha256"])
-        assert spec["host"]["name"] == host
-        telemetry.event("container_ready")
-        with telemetry.span("io_read", tier="shared_fs", bytes=6 << 30):
-            self.at += 20
-        with telemetry.span("compute"):
-            self.at += {"sparky": 100, "sparklina": 110, "celestia": 80, "trixie": 95}[host]
-            if spec["op"] == "b2":
-                fake_b2(spec, output, env)
-            else:
-                dict(encode=fake_encode, parity=fake_parity)[spec["op"]](spec, output, env)
-        doc = D.read(output / dict(encode="unit.json", parity="parity.json", b2="part.json")[spec["op"]])
-        telemetry.work(**doc["timings"], **{k: doc[k] for k in D.MEMORY_FIELDS}, host_budget_bytes=spec["budget"]["host_limit_bytes"])
-        return {k: doc[k] for k in D.MEMORY_FIELDS}
-
-    def run(self, args, **_kwargs):
-        with self.lock:  # The preflight of several hosts overlaps.
-            return self.reply(args)
-
-    def reply(self, args):
-        done = lambda text="", rc=0: subprocess.CompletedProcess(args, rc, text, "")
-        if args[0] == "submit":
-            return done(self.submit(args))
-        if args[:2] == ["getattr", "broker.starttime"]:
-            return done("42")
-        if args[0] == "jobs":
-            return done("".join(f"{i} {'RUN' if self.jobs[int(i)]['end'] > self.now else 'INACTIVE'}\n" for i in args[3:]))
-        if args[:2] == ["kvs", "get"]:
-            hosts = ["dl380g10", *SPARKS, "celestia", "trixie"]
-            return done(json.dumps(dict(version=1, execution=dict(nodelist=[",".join(hosts)], R_lite=[dict(rank=str(i), children=dict(core="0-9", **({"gpu": "0-3" if h in SPARKS else "0"} if i else {}))) for i, h in enumerate(hosts)]))))
-        if args[0] == "hostlist":
-            return done(args[-1].replace(",", " "))
-        job = self.jobs[int(args[2] if args[1] in ("info", "wait-event") else args[-1])]
-        if args[1] == "wait-event":
-            self.now = max(self.now, job["end"])
-            return done()
-        events = [e for e in job["events"] if e["timestamp"] <= self.now]
-        if args[1] == "eventlog":
-            return done("\n".join(map(json.dumps, events)))
-        if args[1] == "info":
-            return done(json.dumps(dict(version=1, execution=dict(R_lite=[dict(rank="1")]))))
-        if args[1] == "status":
-            code = job["code"]
-            return done(json.dumps(dict(id=job["id"], exception_occurred=False, result=2 if code else 1, waitstatus=code << 8)), code)
-        raise AssertionError(args)
-
-    def submit(self, args):
-        env = dict(a[6:].split("=", 1) for a in args if a.startswith("--env=") and "=" in a[6:])
-        need = next(a for a in args if a.startswith("--requires="))
-        self.host = need.partition("host:")[2].split(",")[0].split(" ")[0]
-        number = 100 + len(self.jobs)
-        self.id, gpu = str(number), "gpu=" in next(a for a in args if "shape" in a)
-        start = self.now + 1
-        self.at = start
-        record = Path(env["OUT"])
-        if "--check-worker" in args:
-            (record / "stdout").write_text(f"{self.host} /usr/bin/python3")
-            code = 0
-        else:
-            at = args.index("--worker")
-            with self.patch.context() as m:
-                for k, v in dict(env, FLUX_JOB_ID=self.id, CUDA_VISIBLE_DEVICES="0" if gpu else "-1").items():
-                    m.setenv(k, v)
-                m.setattr(D, "STATE", self.tmp / "state" / self.host)
-                code = controller.run_worker(None, *args[at + 1:])
-            self.at += 3
-        for name, doc in (("scratch", dict(host=self.host, job_id=self.id, path="/s", memory_peak_bytes=self.gpu_peak if gpu else self.peak)), ("cleanup", dict(job_id=self.id, path="/s", removed=True, process_group_empty=True))):
-            (record / f"{name}.json").write_text(json.dumps(doc))
-        ends = dict(submit=self.now, alloc=start, start=start, finish=self.at, clean=self.at)
-        self.jobs[number] = dict(id=number, end=self.at, code=code, host=self.host, gpu=gpu, start=start, args=args, events=[dict(name=n, timestamp=t, **({"context": dict(status=code << 8)} if n == "finish" else {})) for n, t in ends.items()])
-        return self.id
-
-    def wait(self, submissions, timeout):
-        ends = [self.jobs[int(s.job_id)]["end"] for s in submissions]
-        self.now = min((e for e in ends if e > self.now), default=self.now)
-        return True
-
-
 @pytest.fixture
 def broker(tmp_path, monkeypatch):
-    monkeypatch.setattr(controller, "require_share", lambda _p: None)
-    return Broker(tmp_path, monkeypatch)
-
-
-def campaign(world, broker, until, b2=None):
-    fleet = controller._fleet(D.recipe(world.recipe(b2), until)[1])
-    backend = adapter.FluxBackend(Path(broker.source["checkout"]), world.tmp / "records", fleet=fleet, clock=lambda: broker.now)
-    return controller.run_campaign(world.recipe(b2), world.tmp / "out", until=until, backend=backend, ledger=world.tmp / "ledger.db", records=world.tmp / "records")
+    return make_broker(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("peak", [None, True, 1.0, 200 * GIB])
@@ -1460,18 +1462,186 @@ def released(world, broker, **changes):
     return dict(tuning, decision=put(world.tmp / "release.json", dict(schema="prismaquant.pqx_release_decision.v1", plans=dict(tp1=A), evidence=facts)))
 
 
-def test_join_recomputes_receipts_and_manifest_from_accepted_layers(tmp_path):
+@pytest.fixture
+def bridge(world):
+    del world.encode["paired_l2"]
+    return seal_earlier_pool(world)
+
+
+@pytest.mark.parametrize("encode", [False, True])
+def test_pinned_pool_starts_at_decision_and_reuses_the_pilot(world, broker, bridge, encode):
+    recipe = D.read(bridge)
+    if not encode:
+        del recipe["encode"]
+        put(bridge, recipe)
+    refs = D.read(recipe["pool"]["path"])
+    old = D.read(refs["pool"]["path"])["bound"]
+    worker = D.tree_sha(Path(K.__file__).parent, ("pqx_dsv41_workers.py", "pqx_dsv41_contract.py"))
+    assert old["manifest_sha256"] != D.digest([worker, NUMERICS, world.pins["harness"]])
+    before = snapshot(world.tmp / "pool")
+    pilot = None
+    for target, count in (("dsv41_b2_pilot", 4), ("dsv41_b2", 11)):
+        _, docs, build_graph, *_ = controller._family(bridge, target)
+        graph = build_graph(docs, world.tmp / "out_b2", target)
+        assert len(graph.nodes) == count and all(n.startswith("dsv41_b2") for n in graph.nodes)
+        assert graph.parents["dsv41_b2_decision"] == ()
+        assert graph.parents["dsv41_b2[000_002-forward]"] == ("dsv41_b2_decision",)
+        spec = graph.prepare("dsv41_b2_decision", {})
+        assert all(spec[k] == refs[k] for k in ("pool", "plan"))
+        result = campaign(world, broker, target, recipe=bridge, out="out_b2")
+        assert result["exit_code"] == 0, result["attempts"]
+        outputs = lambda name: D.read(result["attempts"][name]["pin"]["path"])["outputs"]
+        if pilot is None:
+            pilot = outputs("dsv41_b2_pilot")
+        else:
+            assert outputs("dsv41_b2_pilot") == pilot
+        evidence = D.read(outputs("dsv41_b2_decision")["evidence"]["path"])
+        assert evidence["bound"] == old and evidence["b2"]["writer_sha256"] == D.writer_sha256()
+    assert snapshot(world.tmp / "pool") == before
+    manifest = D.read(outputs("dsv41_b2")["manifest"]["path"])
+    assert manifest["draw_disjoint_provenance"] == D.b2_draw_disjoint_provenance(world.sha, "b" * 32)
+    assert D.read(outputs("dsv41_b2")["receipt/000_002"]["path"])["evidence"] == evidence
+
+
+@pytest.mark.parametrize("section,key", [("bound", "manifest_sha256"), ("b2", "writer_sha256")])
+def test_pinned_pool_refuses_wrong_code_before_forward(world, broker, bridge, section, key, capsys):
+    decision_path, tuning = world.tmp / "decision.json", D.read(world.tmp / "b2.json")
+    decision_doc = D.read(decision_path)
+    decision_doc["evidence"][section][key] = A
+    tuning["decision"] = put(decision_path, decision_doc)
+    put(bridge, dict(D.read(bridge), b2=put(world.tmp / "b2.json", tuning)))
+    end = campaign(world, broker, "dsv41_b2", recipe=bridge, out="out_b2")
+    assert end["exit_code"] == 2 and end["first_unmet"] == "dsv41_b2_decision"
+    assert f"differs in ['{section}.{key}']" in capsys.readouterr().err
+    assert not any(j["gpu"] for j in broker.jobs.values())
+
+
+def test_pool_section_requires_b2_and_rejects_unknown_fields(world, bridge):
+    target = "dsv41_b2"
+    _, docs, builder, *_ = controller._family(bridge, target)
+    for until in ("dsv41_capture", "dsv41_depth_gate", "dsv41_encode"):
+        with pytest.raises(ValueError, match="B2 target"):
+            D.recipe(bridge, until)
+        with pytest.raises(ValueError, match="B2 target"):
+            builder(docs, world.tmp, until)
+    recipe = D.read(bridge)
+    for key in ("pool", "b2"):
+        missing = {key, "encode"}
+        put(bridge, {k: v for k, v in recipe.items() if k not in missing})
+        with pytest.raises(ValueError):
+            D.recipe(bridge, target)
+        with pytest.raises(ValueError):
+            builder({k: v for k, v in docs.items() if k not in missing}, world.tmp, target)
+    refs = docs["pool"]
+    for bad in (dict(refs, extra=1), dict(refs, schema="v2"), dict(plan=refs["plan"]), dict(refs, pool=dict(refs["pool"], sha256=None)),
+                dict(refs, plan=dict(refs["plan"], sha256="A" * 64)), dict(refs, plan=dict(refs["plan"], size=1)), dict(refs, pool=refs["plan"])):
+        put(bridge, dict(recipe, pool=put(world.tmp / "pool.json", bad)))
+        with pytest.raises(ValueError):
+            D.recipe(bridge, target)
+        with pytest.raises(ValueError):
+            builder(dict(docs, pool=bad), world.tmp, target)
+    other = dict(world.encode, experts=16)
+    put(bridge, dict(recipe, pool=put(world.tmp / "pool.json", refs), encode=put(world.tmp / "encode.json", other)))
+    with pytest.raises(ValueError, match="differs from encode"):
+        D.recipe(bridge, target)
+    with pytest.raises(ValueError, match="differs from encode"):
+        builder(dict(docs, encode=other), world.tmp, target)
+
+
+def test_pinned_pool_rechecks_paths_before_each_read(world, bridge):
+    target, root = "dsv41_b2", world.tmp
+    refs = dict(plan=dict(pin(root / "encoded/plan.json"), path="encoded/plan.json"),
+                pool=dict(pin(root / "pool/POOL_MANIFEST.json"), path="pool/POOL_MANIFEST.json"))
+    put(bridge, dict(D.read(bridge), pool=dict(put(root / "pool.json", refs), path="pool.json")))
+    _, docs, builder, *_ = controller._family(bridge, target)
+    spec = builder(docs, root, target).prepare("dsv41_b2_decision", {})
+    for path in (root / "pool.json", root / "encoded/plan.json", root / "pool/POOL_MANIFEST.json", root / "pool", root / "encoded"):
+        moved = path.rename(path.with_name(path.name + ".original"))
+        for linked in (False, True):
+            if linked:
+                path.symlink_to(moved)
+            with pytest.raises(ValueError, match="pool input"):
+                D.recipe(bridge, target)
+            if path != root / "pool.json":
+                with pytest.raises(ValueError, match="pool input"):
+                    builder(docs, root, target)
+                with pytest.raises(ValueError, match="pool input"):
+                    D.open_pool(spec)
+        path.unlink()
+        moved.rename(path)
+        if path.is_file():
+            raw = path.read_bytes()
+            path.write_bytes(raw + b" ")
+            with pytest.raises(ValueError, match="SHA-256"):
+                D.recipe(bridge, target)
+            path.write_bytes(raw)
+
+
+def test_pinned_pool_binding_must_match_the_capture_and_plan(world, bridge):
+    target, root = "dsv41_b2", world.tmp
+    _, docs, builder, *_ = controller._family(bridge, target)
+    spec = builder(docs, root, target).prepare("dsv41_b2_decision", {})
+    manifest = D.read(spec["pool"]["path"])
+    for change in (dict(generation_id="a" * 32), dict(plan_sha256=A), dict(capture_manifest_sha256=A), dict(extra=A),
+                   dict(manifest_sha256=None), dict(depth_receipt_sha256="BAD")):
+        ref = put(Path(spec["pool"]["path"]), dict(manifest, bound=manifest["bound"] | change))
+        section = dict(docs["pool"], pool=ref)
+        put(bridge, dict(D.read(bridge), pool=put(root / "pool.json", section)))
+        with pytest.raises(ValueError, match="pool binding"):
+            D.recipe(bridge, target)
+        with pytest.raises(ValueError, match="pool binding"):
+            builder(dict(docs, pool=section), root, target)
+        with pytest.raises(ValueError, match="pool binding"):
+            D.b2_decision(dict(spec, pool=ref), root)
+    put(Path(spec["pool"]["path"]), manifest)
+    with pytest.raises(ValueError, match="pool binding"):
+        D.b2_decision(dict(spec, generation_id="a" * 32), root)
+    ref = put(Path(spec["pool"]["path"]), dict(manifest, bound=dict(manifest["bound"], generation_id="a" * 32)))
+    changed = dict(docs, capture=dict(docs["capture"], generation_id="a" * 32), pool=dict(docs["pool"], pool=ref))
+    with pytest.raises(ValueError, match="pool binding"):
+        builder(changed, root, target)
+    with pytest.raises(ValueError, match="pool binding"):
+        D.b2_decision(dict(spec, generation_id="a" * 32, pool=ref), root)
+
+
+def test_pinned_pool_rejects_invalid_plans_without_encode(world, bridge):
+    recipe = D.read(bridge)
+    del recipe["encode"]
+    refs = D.read(recipe["pool"]["path"])
+    plan = D.read(refs["plan"]["path"])
+    manifest = D.read(refs["pool"]["path"])
+    units = plan["units"]
+    for change in (dict(schema="other"), dict(native_fallback=["head"]), dict(extra=1), dict(units=[]), dict(units=units * 2),
+                   dict(units=units[1:]), dict(units=[dict(units[0], layer=True), *units[1:]]),
+                   dict(units=[*units[:-1], dict(units[-1], experts=[16, 33])]), dict(menus=[]), dict(menus=dict(MENUS, extra=[3])),
+                   dict(layers=2), dict(menus=dict(MENUS, head=[])), dict(groups=False), dict(experts=32.0), dict(depth_layers=[0, 0]), dict(depth_layers=[3])):
+        refs["plan"] = put(Path(refs["plan"]["path"]), plan | change)
+        manifest["bound"]["plan_sha256"] = refs["plan"]["sha256"]
+        refs["pool"] = put(Path(refs["pool"]["path"]), manifest)
+        put(bridge, dict(recipe, pool=put(world.tmp / "pool.json", refs)))
+        with pytest.raises(ValueError, match="pool|groups|experts|depth_layers"):
+            D.recipe(bridge, "dsv41_b2")
+
+
+@pytest.mark.parametrize("bound", [None, dict(capture_manifest_sha256=A, generation_id="b" * 32)])
+def test_join_recomputes_receipts_and_manifest_from_accepted_layers(tmp_path, bound):
     scores = dict(b2={"head": {"urtq1": 0.25}}, contributing={"head": 2}, renders={"head": A})
     layer = put(tmp_path / "b2_00.json", dict(b2=scores))
     part = put(tmp_path / "part.json", dict(part=dict(rows=[0, 2], layers=[0, 1]), files={"b2_00.json": layer["sha256"]}))
     spec = dict(op="receipts", shards={"000_002": [part]}, decision=dict(sha256=A), evidence_doc={"version": 2},
                 b2=dict(active={"0:2": 3}))
+    if bound:
+        spec["evidence_doc"]["bound"] = bound
     D.b2_receipts(spec, tmp_path)
     outputs = D.accept_dsv41("dsv41_b2", spec, tmp_path)
     path, manifest = (Path(outputs[k]["path"]) for k in ("receipt/000_002", "manifest"))
     good, original = D.read(path), D.read(manifest)
-    assert good == dict(scores, schema="prismaquant.pqx_b2_pool.v2", evidence={"version": 2}, rows=[0, 2], active_targets=3)
-    for change in (dict(schema="wrong"), dict(decision_sha256="b" * 64), dict(receipts={}), dict(active_targets=4)):
+    assert good == dict(scores, schema="prismaquant.pqx_b2_pool.v2", evidence=spec["evidence_doc"], rows=[0, 2], active_targets=3)
+    if bound:
+        assert original["draw_disjoint_provenance"] == D.b2_draw_disjoint_provenance(A, "b" * 32)
+    else:
+        assert "draw_disjoint_provenance" not in original
+    for change in (dict(schema="wrong"), dict(decision_sha256="b" * 64), dict(receipts={}), dict(active_targets=4), dict(draw_disjoint_provenance={})):
         put(manifest, original | change)
         with pytest.raises(ValueError, match="B2 manifest"):
             D.accept_dsv41("dsv41_b2", spec, tmp_path)
@@ -1540,3 +1710,325 @@ def test_recipe_checks_live_gates_before_gpu_work_and_recovers(world, broker, mo
     summary = D.read(world.tmp / "out" / tel.SUMMARY_FILE)
     assert summary["thresholds"]["host_yield_count"] == 1
     assert any(a["metric"] == "host_yield_count" and a["host"] == "trixie" for a in summary["alerts"])
+
+
+def test_celestia_encode_uses_batch_4_within_12gib_vram_budget(world):
+    """Live Opus R-4 receipt fAcAe7G1GBq hit 13.473 GiB GPU (> 12.0 GiB vram_limit_bytes) on celestia at batch=8,
+    while trixie at batch=4 (fAcAf1XowV1) completed 288/288 cells at 7.297 GiB GPU in 428.66 s."""
+    assert D.KINDS["celestia"] == dict(cores=6, batch=4, max_tiles=1024, unified=False, bank_cache=True)
+    _, docs = D.recipe(world.recipe(), "dsv41_depth_gate")
+    bound = D._bind_dsv41(docs, {})({"name": "dsv41_encode[L00-e000-016]", "spec": {"op": "encode"}}, ("celestia",))
+    host = bound["spec"]["host"]
+    assert (host["name"], host["kind"], host["batch"], host["cores"], host["max_tiles"], host["unified"], host["bank_cache"]) == (
+        "celestia", "celestia", 4, 6, 1024, False, True
+    )
+
+
+def test_chunked_parity_helpers_match_unchunked_bit_exact():
+    """Chunked N-tile decode, row-collapse guard, and streamed live linear/source_rel match unchunked
+    implementations across non-multiple tile remainders, multiple rates, and dead-row/zero-norm edge cases."""
+    import torch
+    from torch.nn import functional as F
+    from prismaquant import pqx_dsv41_workers as W, urtq_encode_fast as Q, urtq_spec as U
+
+    gen = torch.Generator().manual_seed(20261226)
+    common = SimpleNamespace(Q=Q)
+    # 7 N-tiles with tile_chunk=3 exercises full chunks + non-multiple remainder (3 + 3 + 1 = 7, N = 112).
+    k_tiles, n_tiles = 4, 7
+    k, n = k_tiles * U.TILE, n_tiles * U.TILE
+    for rate in (3, 3.5, 5, 6):
+        words = U.urtq_rate(rate).words
+        trellis = torch.randint(-32768, 32768, (k_tiles, n_tiles, words), dtype=torch.int16, generator=gen)
+        su = (torch.rand(k, generator=gen) * 0.5 + 0.25).to(torch.float16)
+        sv = (torch.rand(n, generator=gen) * 0.5 + 0.25).to(torch.float16)
+
+        ref_render = U.render_urtq1(trellis, su, sv, rate)
+        chunked_render = W._render_urtq1_chunked(trellis, su, sv, rate, "cpu", tile_chunk=3)
+        assert chunked_render.dtype == ref_render.dtype == torch.float32
+        assert chunked_render.shape == ref_render.shape == (n, k)
+        assert torch.equal(chunked_render, ref_render)
+        # Also verify single-chunk fast path (tile_chunk >= n_tiles) and chunk_size=1.
+        assert torch.equal(W._render_urtq1_chunked(trellis, su, sv, rate, "cpu", tile_chunk=n_tiles), ref_render)
+        assert torch.equal(W._render_urtq1_chunked(trellis, su, sv, rate, "cpu", tile_chunk=1), ref_render)
+
+        source = ref_render + 0.05 * torch.randn((n, k), generator=gen, dtype=torch.float32)
+        g_ref = Q.guard_render(source, ref_render, rate)
+        g_chunk = W._guard_render_chunked(common, source, trellis, su, sv, rate, "cpu", tile_chunk=3)
+        assert g_chunk == g_ref and g_chunk.record() == g_ref.record()
+
+        # Dead-row leak edge case in the remainder chunk (row index n-1).
+        source_dead = source.clone()
+        source_dead[-1].zero_()
+        assert W._guard_render_chunked(common, source_dead, trellis, su, sv, rate, "cpu", tile_chunk=3) == Q.guard_render(source_dead, ref_render, rate)
+
+        # Streamed live linear (rel_m1, rel_m32, source_rel) matches unchunked F.linear + _rel.
+        xs_ys = []
+        for m in (1, 32):
+            x = torch.randn(m, k, generator=gen).bfloat16()
+            y = F.linear(x.float(), ref_render).bfloat16()
+            xs_ys.append((m, x, y))
+        live_ref = W._live_linear_chunked(trellis, su, sv, rate, source, xs_ys, "cpu", tile_chunk=n_tiles)
+        live_chunk = W._live_linear_chunked(trellis, su, sv, rate, source, xs_ys, "cpu", tile_chunk=3)
+        for m in (1, 32):
+            expected_rel = W._rel(xs_ys[0 if m == 1 else 1][2], F.linear(xs_ys[0 if m == 1 else 1][1].float(), ref_render))
+            assert abs(live_ref[f"rel_m{m}"] - expected_rel) <= 1e-15
+            assert abs(live_chunk[f"rel_m{m}"] - expected_rel) <= 1e-6 * max(1.0, expected_rel)
+        expected_src = W._rel(ref_render, source)
+        assert abs(live_ref["source_rel"] - expected_src) <= 1e-15 * max(1.0, expected_src)
+        assert abs(live_chunk["source_rel"] - expected_src) <= 1e-15 * max(1.0, expected_src)
+
+    # Zero-reference clamp_min edge case and fail-closed shape validation.
+    z = torch.zeros((n, k), dtype=torch.float32)
+    zero_row = W._live_linear_chunked(trellis, su, sv, 6, z, xs_ys, "cpu", tile_chunk=3)
+    assert abs(zero_row["source_rel"] - W._rel(ref_render, z)) <= 1e-15 * max(1.0, W._rel(ref_render, z))
+    with pytest.raises(ValueError, match="scale tensors"):
+        W._render_urtq1_chunked(trellis, su[:-1], sv, 6, "cpu", tile_chunk=3)
+    with pytest.raises(ValueError, match="live_linear_chunked shape mismatch"):
+        W._live_linear_chunked(trellis, su, sv, 6, z[:-1], xs_ys, "cpu", tile_chunk=3)
+
+
+def test_live_frees_plan_before_source_and_streams_linear_without_changing_outputs(monkeypatch):
+    """live() runs Urtq1LinearPlan and drops plan ownership BEFORE calling source(leaf), then invokes
+    _live_linear_chunked with exact numerical results."""
+    import gc
+    import weakref
+    import torch
+    from torch.nn import functional as F
+    from prismaquant import pqx_dsv41_workers as W, urtq_spec as U
+
+    gen = torch.Generator().manual_seed(99)
+    k_tiles, n_tiles, rate = 2, 5, 5
+    k, n, words = k_tiles * U.TILE, n_tiles * U.TILE, U.urtq_rate(rate).words
+    trellis = torch.randint(-32768, 32768, (k_tiles, n_tiles, words), dtype=torch.int16, generator=gen)
+    su = (torch.rand(k, generator=gen) * 0.5 + 0.25).to(torch.float16)
+    sv = (torch.rand(n, generator=gen) * 0.5 + 0.25).to(torch.float16)
+    w_exact = U.render_urtq1(trellis, su, sv, rate)
+    src = w_exact + 0.02 * torch.randn((n, k), generator=gen, dtype=torch.float32)
+
+    events, plan_ref = [], [None]
+    orig_live_linear = W._live_linear_chunked
+
+    def spy_live_linear(*args, **kwargs):
+        events.append("live_linear_chunked")
+        return orig_live_linear(*args, tile_chunk=2, **kwargs)
+
+    monkeypatch.setattr(W, "_live_linear_chunked", spy_live_linear)
+
+    class FakeLinearPlan:
+        def __init__(self, ts, sus, svs, k2s):
+            self._tensors = [*ts, *sus, *svs]
+            plan_ref[0] = weakref.ref(self)
+
+        def resident_tensors(self):
+            return self._tensors
+
+        def workspace_bytes(self, m, split):
+            return 256
+
+        def run_into(self, x, y, ws):
+            events.append(f"run_into:{x.shape[0]}")
+            y.copy_(F.linear(x.float(), w_exact).bfloat16())
+
+    def spy_source(leaf):
+        gc.collect()
+        assert plan_ref[0]() is None, "Urtq1LinearPlan must be released before loading source(leaf)"
+        events.append(f"source:{leaf}")
+        return src
+
+    fake_ext = SimpleNamespace(Urtq1LinearPlan=FakeLinearPlan)
+    picks = {"head": (rate, {"ext.trellis": trellis, "su": su, "sv": sv}, "fp16")}
+    res = W.live(None, picks, spy_source, "cpu", 7.0, 1, ext=fake_ext)
+    assert events == ["run_into:1", "run_into:32", "source:head", "live_linear_chunked"]
+    row = res["linear"]["head"]
+    assert row["rate"] == rate and row["resident_delta"] == 0
+    assert abs(row["source_rel"] - W._rel(w_exact, src)) <= 1e-15
+    assert row["rel_m1"] < 1e-2 and row["rel_m32"] < 1e-2
+
+
+def parity_cells(layer):
+    """One 16 by 16 tile per leaf. The two shared projections have opposite signs."""
+    import torch
+    from prismaquant import urtq_spec as U
+
+    prefix = f"layers.{layer}.ffn."
+    leaves = ["head"] if layer < 0 else [prefix + "shared_experts." + w for w in ("w1", "w3")] + [
+        f"{prefix}experts.{e}.{w}" for e in range(2) for w in ("w1", "w3", "w2")]
+    picks, sources = {}, {}
+    for leaf in leaves:
+        t = torch.zeros(1, 1, U.urtq_rate(3).words, dtype=torch.int16)
+        su = torch.full((16,), 0.125, dtype=torch.float16)
+        sv = -su if leaf.endswith("shared_experts.w3") else su.clone()
+        picks[leaf] = 3, {"ext.trellis": t, "su": su, "sv": sv, "urtq1": torch.tensor(U.URTQ1_MARKER, dtype=torch.int32)}, "fp16"
+        sources[leaf] = U.render_urtq1(t, su, sv, 3)
+    return picks, sources
+
+
+def cpu_plans(linear_delta=0, moe_delta=0):
+    """Run dense and top-1 expert projections on CPU. Add storage or omit one 32-byte scale vector."""
+    import torch
+    from torch.nn import functional as F
+    from prismaquant import urtq_spec as U
+
+    def resident(planes, delta):
+        return planes[:-1] if delta < 0 else planes + ([torch.empty(delta, dtype=torch.uint8)] if delta else [])
+
+    class FakeLinearPlan:
+        def __init__(self, ts, sus, svs, k2):
+            self.planes = ts + sus + svs
+            self.w = U.render_urtq1(ts[0], sus[0], svs[0], 3)
+
+        def resident_tensors(self):
+            return resident(self.planes, linear_delta)
+
+        def workspace_bytes(self, m, split):
+            return 0
+
+        def run_into(self, x, y, workspace):
+            y.copy_(F.linear(x.float(), self.w))
+
+    class FakeMoePlan:
+        def __init__(self, ts, sus, svs, _, k2, offsets, ids, h, i, topk, activation, limit):
+            assert len(ids) == 2 and len(ts) == 6 and topk == 1
+            self.tables = torch.empty(U.moe_plan_table_bytes(2, 3, 2), dtype=torch.uint8)
+            self.planes = ts + sus + svs
+            self.w, self.limit = U.render_urtq1(ts[0], sus[0], svs[0], 3), limit
+
+        def resident_tensors(self):
+            return [self.tables, *resident(self.planes, moe_delta)]
+
+        def workspace_bytes(self, m):
+            return 0
+
+        def run_into(self, x, ids, weights, y, workspace):
+            # Both experts have the same three projections. The top-1 weight scales the output.
+            h = F.linear(x.float(), self.w)
+            z = F.silu(h.clamp_max(self.limit)) * h.clamp(-self.limit, self.limit)
+            y.copy_(weights * F.linear(z, self.w))
+
+    def swiglu(g, u, limit):
+        c, d = g.clamp_max(limit), u.clamp(-limit, limit)
+        return c, d, F.silu(c) * d
+
+    return SimpleNamespace(swiglu=swiglu), SimpleNamespace(Urtq1LinearPlan=FakeLinearPlan, Urtq1MoePlan=FakeMoePlan)
+
+
+@pytest.mark.parametrize("kind,delta", [("linear", 0), ("linear", 1024), ("linear", -32), ("moe", 0), ("moe", 2048), ("moe", -32)])
+def test_live_measures_resident_delta_and_rejects_byte_mismatch(kind, delta):
+    head = kind == "linear"
+    picks, sources = parity_cells(-1 if head else 2)
+    sweep, ext = cpu_plans(**{kind + "_delta": delta})
+    live = K.live(sweep, picks, sources.__getitem__, "cpu", 7.0, 1, ext)
+    measured = [row["resident_delta"] for row in live["linear"].values()]
+    if not head:
+        measured.append(live["moe"]["resident_delta"])
+    assert measured == ([delta] if head else [0, 0, delta])
+    doc = dict(live=live, resident_delta_bytes=measured, native_fallback=[], rates=dict.fromkeys(picks, 3))
+    with pytest.raises(ValueError, match="resident delta") if delta else nullcontext():
+        D.check_live(kind, doc, [[leaf, 3, True] for leaf in picks], LIMITS, head=head)
+
+
+@pytest.fixture
+def run_parity(tmp_path, monkeypatch):
+    """Read a pinned marker. Run the real render guard, live checks, bundle and receipt reader on CPU."""
+    import torch
+    from prismaquant import urtq_encode_fast as Q
+
+    env = dict(WSC_HOST="sparky", WSC_IMAGE_ID="image", WSC_WHEEL_SHA=A)
+    budget = D.booking(True, **bounds(12, 16))
+    memory = dict(sample(28), budget=budget)
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr(K, "_dsv41_environment", lambda: env)
+    monkeypatch.setattr(K, "gpu_memory", lambda *args: memory)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    guard, live = K._guard_render_chunked, K.live
+
+    def run(layer=-1, drift=None, swap=False, device="cpu"):
+        picks, sources = parity_cells(layer)
+        rows, tensors, reads = [], {}, []
+        for leaf, (rate, planes, scale) in picks.items():
+            fmt = format_urtq_name(rate)
+            record = dict(rel_frob=0., max_row_rel_frob=0., reasons=[]) | (drift or {})
+            rows.append(dict(leaf=leaf, rate=rate, format=fmt, scale_dtype=scale, admitted=True, proxy_error=0., guard=record))
+            tensors.update({f"{leaf}|{fmt}.{k}": v for k, v in planes.items()})
+        if swap:
+            sources[rows[1]["leaf"]] = sources[rows[0]["leaf"]]
+        marker = put(tmp_path / "part.json", dict(rows=rows))
+        unit = dict(memory, unit=dict(id="unit", layer=layer), peak_bytes=5 * GIB, wall_s=1., cells=[[leaf, 3, True] for leaf in picks],
+                    markers={"part.json": marker["sha256"]}, files={"part.safetensors": dict(tensors_sha256=A)})
+        spec = dict(layer=layer, units=dict(unit=put(tmp_path / "unit.json", unit)), guard=GUARD, family="spark", limits=LIMITS,
+                    policy=dict(sparky=dict(kind="spark", stages=["parity"])), hosts=dict(spark=dict(image_id="image", wheel_sha256=A)))
+        config = dict(hidden_size=16, vocab_size=16, num_experts_per_tok=1, swiglu_limit=7.)
+        common = SimpleNamespace(Q=Q, leaves=lambda *_: {x: (x, 0, (16, 16), x) for x in sources},
+                                 read_tensors=lambda *_: tensors, artifact_name=lambda x: "lm_head" if x == "head" else x)
+        sweep, ext = cpu_plans()
+        phase = "guard"
+
+        def fp32(leaf_spec, dev):
+            reads.append((phase, leaf_spec[0], dev))
+            return sources[leaf_spec[0]]
+
+        def cpu_guard(common, ref, t, su, sv, rate, dev):
+            assert dev == device
+            return guard(common, ref, t, su, sv, rate, "cpu")
+
+        def cpu_live(sweep, picks, source, dev, limit, topk, ext):
+            nonlocal phase
+            phase = "live"
+            assert dev == device
+            return live(sweep, picks, source, "cpu", limit, topk, ext)
+
+        monkeypatch.setattr(K, "_attach", lambda spec: (common, sweep))
+        monkeypatch.setattr(K, "_open_source", lambda *_: (config, SimpleNamespace(fp32=fp32)))
+        monkeypatch.setattr(K, "_guard_render_chunked", cpu_guard)
+        monkeypatch.setattr(K, "live", cpu_live)
+        K.parity(spec, tmp_path, SimpleNamespace(span=nullcontext), device=device, ext=ext)
+        return D.read(tmp_path / "parity.json"), reads
+    return run
+
+
+@pytest.mark.parametrize("field", ["rel_frob", "max_row_rel_frob"])
+def test_parity_record_tolerance(run_parity, field):
+    for delta in (0., 5e-4):
+        doc, _ = run_parity(drift={field: delta})
+        assert doc["stored_guard_checked"] == 1 and doc["live"]["linear"]["head"]["source_rel"] == 0.
+    with pytest.raises(ValueError, match=r"\[\] .*against the record"):
+        run_parity(drift={field: 0.005})
+
+
+def test_parity_binds_each_leaf_to_its_source(run_parity):
+    doc, _ = run_parity(layer=0)
+    assert {leaf: row["source_rel"] for leaf, row in doc["live"]["linear"].items()} == {
+        "layers.0.ffn.shared_experts.w1": 0., "layers.0.ffn.shared_experts.w3": 0.}
+    with pytest.raises(ValueError, match=r"stored render layers\.0\.ffn\.shared_experts\.w3 .*against the record"):
+        run_parity(layer=0, swap=True)
+
+
+@pytest.mark.parametrize("layer,expected", [(-1, "cpu"), (0, "cuda:0")])
+def test_parity_source_device_for_guard_and_live(run_parity, layer, expected):
+    doc, reads = run_parity(layer=layer, device="cuda:0")
+    dense = ["head"] if layer < 0 else ["layers.0.ffn.shared_experts.w1", "layers.0.ffn.shared_experts.w3"]
+    guarded = dense if layer < 0 else dense + [f"layers.0.ffn.experts.{e}.{w}" for e in (0, 1) for w in ("w1", "w3", "w2")]
+    assert sorted(reads) == sorted([("guard", x, expected) for x in guarded] + [("live", x, expected) for x in dense])
+    assert doc["stored_guard_checked"] == len(guarded)
+
+
+def test_optional_dense_memory_bounds_rebalance_keeps_routed_encode_unchanged(world):
+    """Optional memory_bounds['dense'] rebalances Spark dense H=18/U=18 (36 GiB booked) without
+    lowering routed expert encode VRAM (20 GiB) or breaking recipes without a 'dense' key."""
+    # Without 'dense' key: dense units inherit 'encode' bounds (backward compatible).
+    world.execution["memory_bounds"]["encode"]["sparky"] = bounds(16, 20)
+    world.execution["memory_bounds"]["encode"]["sparklina"] = bounds(16, 20)
+    world.execution["memory_bounds"]["head"] = {h: bounds(20, 16) for h in SPARKS}
+    g_default, _ = build(world)
+    dense_default = g_default.nodes["dsv41_encode[L00-dense]"].resource_req
+    assert (dense_default.host_limit_bytes, dense_default.vram_limit_bytes, dense_default.memory_gib) == (16 << 30, 20 << 30, 36)
+
+    # With 'dense' key set to H=18/U=18 on Sparks: dense rebalances while experts keep H=16/U=20.
+    world.execution["memory_bounds"]["dense"] = {h: bounds(18, 18) for h in SPARKS}
+    g_dense, _ = build(world)
+    dense_req = g_dense.nodes["dsv41_encode[L00-dense]"].resource_req
+    expert_req = g_dense.nodes["dsv41_encode[L00-e000-016]"].resource_req
+    head_req = g_dense.nodes["dsv41_encode[head]"].resource_req
+    assert (dense_req.host_limit_bytes, dense_req.vram_limit_bytes, dense_req.memory_gib) == (18 << 30, 18 << 30, 36)
+    assert (expert_req.on("sparky").host_limit_bytes, expert_req.on("sparky").vram_limit_bytes, expert_req.on("sparky").memory_gib) == (16 << 30, 20 << 30, 36)
+    assert (head_req.host_limit_bytes, head_req.vram_limit_bytes, head_req.memory_gib) == (20 << 30, 16 << 30, 36)
