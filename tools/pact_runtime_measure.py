@@ -589,6 +589,7 @@ def _measure_arm(stage, spec, base, output):
         if mode != "graph_whole":
             require_forward_geometry(rows, modules, prompts, plan)
         return rows, generations
+    failed = False
     try:
         opened = call("open", names=names, manifests=dispatched, expected_rank_count=plan["tensor_parallel"],
                       scratch=str(output), position_channels=channels, embedding=gather)
@@ -730,8 +731,13 @@ def _measure_arm(stage, spec, base, output):
             rank_files.append(dict(census=census_ref, trials=trial_ref))
         if spec["placement"]["layout"] == "uniform":
             write(output, "execution_order.json", codec.encoded(dict(manifest_sha256=manifest_ref["sha256"], ranks=rank_files)))
+    except BaseException:
+        failed = True
+        raise
     finally:
-        call("close")
+        # After a rank fails, its peers may be waiting in a different collective.
+        if group is None or not failed:
+            call("close")
         snapshot.require_unchanged()
 
 
