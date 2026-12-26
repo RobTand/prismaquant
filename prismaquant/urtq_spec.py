@@ -7,6 +7,7 @@ trellis state. The leaf is ``L.ext.trellis`` I16 ``[K/16, N/16, T]``, ``L.urtq1`
 """
 from functools import cache
 import math
+import re
 
 from .digests import bytes_sha256hex
 from .urtq_names import FAMILY, RATES, urtq_rate, format_urtq_name, is_urtq_format_name, k2_of, parse_urtq_format_name
@@ -192,16 +193,18 @@ PQX_TOKENS = MOE_BOUNDARY_TOKENS | frozenset({"urtq1", "custom_rotation", "bf16_
 _LEGACY_SUFFIX = {"mul1": "trellis", "rtq1": "ext.trellis"}
 _PLAIN_FORMATS = ("bf16", "fp16")
 _FLOAT_DTYPES = ("F16", "BF16", "F32")
+_GROUPED_LEAF_RE = re.compile(r"\.g(?:0|[1-9][0-9]*)$")
 #: Plain tensors that an owner holds next to its Linears: the state-space parameters of a gated delta net, and the hyper-connections, the
 #: attention sink and the n-gram gates of DeepSeek-V4.1.
 _AUXILIARY = ({"A_log", "dt_bias"}, {f"hc_{part}_{name}" for part in ("attn", "ffn") for name in ("fn", "base", "scale")}, {"attn_sink"}, {"q_weight", "k_weight"})
 
 
 def is_urtq1_a16_only_leaf(leaf: str) -> bool:
-    """True when ``vllm-pqx`` restricts ``leaf`` to A16 activations (output heads and routed MoE experts)."""
+    """Output heads, routed MoE experts and grouped projections (.g0, .g1, ...) require A16 activations."""
     from .pqx_spec import resolve_moe_expert_role
 
-    return leaf.rsplit(".", 1)[-1] == "lm_head" or resolve_moe_expert_role(leaf) is not None
+    return (leaf.rsplit(".", 1)[-1] == "lm_head" or _GROUPED_LEAF_RE.search(leaf) is not None
+            or resolve_moe_expert_role(leaf) is not None)
 
 
 def tensor_owner(key):
@@ -287,8 +290,7 @@ def derive_pqx_tokens(qcfg, shard_headers, markers):
                                    f"{leaf} activation_bits={wire_bits} conflicts with activation_format={act_fmt!r}")
                 eff_bits = wire_bits if wire_bits is not None else URTQ1_ACTIVATION_FORMAT_BITS[act_fmt]
                 if eff_bits < 16:
-                    _check_urtq(not is_urtq1_a16_only_leaf(leaf),
-                               f"{leaf} requires A16 activations (output heads and routed experts disallow low-bit activations)")
+                    _check_urtq(not is_urtq1_a16_only_leaf(leaf), f"{leaf} requires A16 activations")
                     required.add(URTQ1_ACTIVATION_TOKEN)
         elif fmt in _LEGACY_SUFFIX:
             trellis = "ext.trellis" if "ext.trellis" in own else "trellis"

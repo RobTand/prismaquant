@@ -1,9 +1,8 @@
-"""Header and marker inspection for PQX checkpoint directories without release-writer dependencies."""
-from __future__ import annotations
-
+"""Read and verify PQX checkpoint trees without loading the encoder, allocator, or staging I/O."""
 import os
+import stat
 
-from .digests import bytes_sha256hex
+from .digests import bytes_sha256hex, is_sha256hex
 from .pqx_spec import MUL1_MARKER_BYTES, is_ring_sidecar
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
 
@@ -50,3 +49,68 @@ def read_checkpoint_headers(directory):
     finally:
         os.close(dir_fd)
     return shards, markers, starts, sizes
+
+
+def _fsync(path, flags):
+    fd = os.open(path, os.O_RDONLY | flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def fsync_file(path):
+    _fsync(path, os.O_NOFOLLOW)
+
+
+def fsync_dir(path):
+    _fsync(path, os.O_DIRECTORY)
+
+
+def checkpoint_entries(root):
+    """List each directory before its children. Refuse symlinks and special files before reading metadata."""
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError(f"missing directory or symlink in {root}")
+    entries, pending = {}, [root]
+    while pending:
+        for path in pending.pop().iterdir():
+            info = path.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                pending.append(path)
+            elif not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"symlink or special file at {path}")
+            entries[path.relative_to(root).as_posix()] = info
+    return entries
+
+
+def read_checkpoint_sums(src):
+    try:
+        fd = os.open(src, OPEN_FLAGS)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(f"invalid SHA256SUMS at {src}")
+            with os.fdopen(fd, encoding="utf-8", closefd=False) as stream:
+                lines = stream.read().splitlines()
+        finally:
+            os.close(fd)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"invalid SHA256SUMS at {src}") from exc
+    entries = {}
+    for line in lines:
+        if line.strip():
+            digest, sep, name = line.partition("  ")
+            if not sep or not is_sha256hex(digest.lower()) or not name or name in entries:
+                raise ValueError("invalid SHA256SUMS")
+            entries[name] = digest
+    return entries
+
+
+def refresh_checkpoint_sums(src, dst, changed, *, expected=None):
+    """Keep the file order and the digests of all unchanged files, including nested files."""
+    entries = read_checkpoint_sums(src)
+    if expected is not None and (entries != expected or not changed.keys() <= entries.keys()):
+        raise ValueError(f"SHA256SUMS changed or missing entries at {src}")
+    entries.update(changed)
+    dst.write_text("".join(f"{digest}  {name}\n" for name, digest in entries.items()), encoding="utf-8")
+    dst.chmod(0o644)
+    fsync_file(dst)

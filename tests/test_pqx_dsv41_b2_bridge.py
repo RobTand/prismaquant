@@ -25,6 +25,14 @@ from tests.dag_fixtures.pqx_dsv41_dag import (
 )
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _host_pqx_b2_bridge_runner():
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("prismaquant.pact_campaign_io.CONTAINER_MARKERS", ())
+        mp.delenv("PACT_IMAGE_DIGEST", raising=False)
+        yield
+
+
 @pytest.fixture
 def world(tmp_path):
     return make_world(tmp_path)

@@ -144,29 +144,41 @@ def test_declare_sets_each_leaf_to_the_assignment_and_removes_old_declarations()
     assert storage["q"] == storage["k"] == leaf
 
 
-def test_output_heads_and_routed_experts_refuse_low_bit_activation_modes():
-    """Astra P1 #2: declare() and group_options() fail closed on low-bit modes for lm_head and routed experts."""
+def test_a16_only_leaves_refuse_low_bit_activation_modes():
     leaf = {"quant_format": "urtq1", "bits_per_weight": 4.0, "stored_tensors": {"w.su": {"n_bytes": 32}}}
     dense = "model.layers.0.mlp.shared_expert.gate_proj"
-    for a16_leaf in ("lm_head", "model.lm_head", "model.layers.0.mlp.experts.0.gate_proj", "experts.0.w2"):
+    for a16_leaf in ("lm_head", "model.lm_head", "model.layers.0.mlp.experts.0.gate_proj", "experts.0.w2",
+                     *(f"layers.0.attn.wo_a.g{i}" for i in range(8))):
         storage = {dense: dict(leaf), a16_leaf: dict(leaf)}
         for bad_fmt in ("int8", "fp8_e4m3", "nvfp4", "iu4"):
             with pytest.raises(ValueError, match="A16 activations"):
                 declare(storage, ["urtq1"], {dense: "int8", a16_leaf: bad_fmt})
             # Failure must not partially mutate storage.
             assert storage[dense] == leaf and storage[a16_leaf] == leaf
+            groups, costs = {"g": (a16_leaf,)}, {a16_leaf: {bad_fmt: 0.1}}
+            prices, formats = {"g": {(A16,): 100, (bad_fmt,): 50}}, (A16, bad_fmt)
             with pytest.raises(ValueError, match="A16 activations"):
-                group_options(
-                    {"g": (a16_leaf,)},
-                    {a16_leaf: {bad_fmt: 0.1}},
-                    {"g": {(A16,): 100, (bad_fmt,): 50}},
-                    (A16, bad_fmt),
-                )
+                group_options(groups, costs, prices, formats)
+            with pytest.raises(ValueError, match="A16 activations"):
+                allocate(groups, costs, prices, formats, max_prefill_ns=50)
+            with pytest.raises(ValueError, match="A16 activations"):
+                allocate_joint(groups, {"g": {"k2": (0., 1)}}, {"k2": costs}, {"k2": prices}, formats,
+                               max_memory_bytes=1, max_prefill_ns=50)
         # A16 on the restricted leaf with low-bit on dense shared_expert succeeds cleanly.
         assert declare(storage, ["urtq1"], {dense: "int8", a16_leaf: A16}) == ["per_leaf_activation_precision_v2", "urtq1"]
         assert storage[dense]["activation_format"] == "int8" and "activation_format" not in storage[a16_leaf]
         opts = group_options({"g": (a16_leaf,)}, {a16_leaf: {}}, {"g": {(A16,): 100}}, (A16,))
         assert opts == {"g": {(A16,): (0.0, 100)}}
+
+
+@pytest.mark.parametrize("leaf", ["wo_a", "wo_a.g01", "wo_a.gate_proj"])
+def test_similar_dense_names_can_use_int8(leaf):
+    prices = {"g": {(A16,): 100, ("int8",): 50}}
+    modes = allocate({"g": [leaf]}, {leaf: {"int8": .1}}, prices, FORMATS, max_prefill_ns=50)
+    assert modes == {leaf: "int8"}
+    storage = {leaf: dict(quant_format="urtq1")}
+    declare(storage, [], modes)
+    assert storage[leaf]["activation_format"] == "int8"
 
 
 def measured_rows(costs, noise, runs=3, each=60, seed=5):
@@ -263,6 +275,19 @@ def test_the_fit_refuses_what_it_cannot_validate():
             fit_leaf_costs(true, [("a", modes, 1.0, 1.0), ("b", modes, 1.0, 1.0)])
     only_int8 = [(run, {k: "int8" for k, f in modes.items() if f == "int8"}, y, e) for run, modes, y, e in rows]
     assert {f for row in fit_leaf_costs(true, only_int8)[0].values() for f in row} == {A16, "int8"}
+
+
+def test_fit_without_scipy_requires_unique_nonnegative_scales(monkeypatch):
+    monkeypatch.setattr("prismaquant.pact_activation_modes.nnls", None)
+
+    def fit(probe, loss):
+        rows = [(run, {"q": "int8"}, loss, 1.) for run in ("a", "b")]
+        return fit_leaf_costs({"q": {"int8": probe}}, rows)[0]["q"]["int8"]
+
+    assert fit(2., 6.) == pytest.approx(6.)
+    for probe, loss in ((2., -1.), (0., 1.)):
+        with pytest.raises(ImportError, match="SciPy"):
+            fit(probe, loss)
 
 
 def test_the_command_writes_a_checkpoint_with_the_optimal_formats_and_the_same_weights(tmp_path):

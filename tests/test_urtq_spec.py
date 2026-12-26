@@ -188,8 +188,7 @@ def test_a_plain_owner_can_hold_the_gdn_auxiliary_pair_and_no_other_set():
         derive("A_log", "dt_bias", dtype="I64")
 
 
-def test_output_heads_and_routed_experts_reject_low_bit_activations():
-    """Astra P1 #2: producer spec refuses low-bit activations on lm_head and routed experts (matching vllm-pqx)."""
+def test_a16_only_leaves_reject_low_bit_activations():
     marker = urtq_spec.URTQ1_MARKER.to_bytes(4, "little")
 
     def _derive(leaf, extra_meta):
@@ -212,6 +211,8 @@ def test_output_heads_and_routed_experts_reject_low_bit_activations():
         "mtp.lm_head",
         "model.layers.0.mlp.experts.0.gate_proj",
         "experts.0.w2",
+        *(f"layers.0.attn.wo_a.g{i}" for i in range(8)),
+        "other.g127",
     )
     for leaf in a16_only:
         for bad_meta in (
@@ -230,6 +231,7 @@ def test_output_heads_and_routed_experts_reject_low_bit_activations():
             assert req == ["custom_rotation", "urtq1"] and codecs == {"urtq1"}
 
     # Dense leaves (including shared_expert and dense MLP gate_proj) remain allowed to declare low-bit activations.
-    for dense in ("model.layers.0.self_attn.q_proj", "model.layers.0.mlp.gate_proj", "model.layers.0.mlp.shared_expert.gate_proj"):
+    for dense in ("model.layers.0.self_attn.q_proj", "model.layers.0.mlp.gate_proj", "model.layers.0.mlp.shared_expert.gate_proj",
+                  "wo_a", "wo_a.g01", "wo_a.gate_proj", "wo_a.g1.weight"):
         req, _ = _derive(dense, dict(activation_format="int8"))
         assert urtq_spec.URTQ1_ACTIVATION_TOKEN in req
