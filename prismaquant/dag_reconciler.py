@@ -483,13 +483,18 @@ class Reconciler:
                 return job
             raw = read_document(pin, 16 << 20)[0] if pin.exists() else None
             digest = bytes_sha256hex(raw) if raw is not None else None
-            outputs = {}
+            outputs, evidence = {}, {}
             if job.state == JobState.SUCCEEDED:
+                if spec.resource_req.host_limit_bytes is not None:
+                    peak = (decode_document(raw)["final_cgroup_peak"] if raw is not None
+                            else self.backend.final_cgroup_peak(record, *chosen))
+                    dispatch = replace(dispatch, final_cgroup_peak=peak)
+                    evidence["final_cgroup_peak"] = peak
                 outputs = self.verified.get(digest)
                 if outputs is None:
                     with self.telemetry.verifying(name, record):
                         outputs = dispatch.verify(node, record, self.graph.accept, install=raw is None)
-            data = _terminal(record, job, intent) | dict(request=bound.digest, inputs=bound.inputs, outputs=outputs)
+            data = _terminal(record, job, intent) | dict(request=bound.digest, inputs=bound.inputs, outputs=outputs, **evidence)
             if raw is not None:
                 saved = decode_document(raw)
                 if job.failure == FailureClass.HOST_YIELD and "yield_until_utc" in saved:

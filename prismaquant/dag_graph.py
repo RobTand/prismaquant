@@ -131,6 +131,7 @@ class BoundJob:
     store: object
     request_name: str = "request.json"
     logical: "BoundJob | None" = None
+    final_cgroup_peak: int | None = None
 
     def accepted(self, outputs):
         # Preserve provenance even when two requests produce the same bytes.

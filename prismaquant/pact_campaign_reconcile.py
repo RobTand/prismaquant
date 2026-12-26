@@ -97,7 +97,10 @@ class CampaignStore:
         else:
             check.require(tree(output, seal=install) == expected, "output tree changed")
             check.require(bound.spec.operation not in RELEASE or _release_tree_sealed(output), "release tree is writable")
-        spec = pqx_dsv41_dag.attempt_spec(bound.request) if bound.spec.operation in pqx_dsv41_dag.STAGES else bound.request["spec"]
+        spec = bound.request["spec"]
+        if bound.spec.operation in pqx_dsv41_dag.STAGES:
+            spec = pqx_dsv41_dag.attempt_spec(bound.request)
+            pqx_dsv41_dag.check_final_memory(receipt["memory"], spec["budget"], bound.final_cgroup_peak)
         outputs = dict(accept(bound.spec.operation, spec, output))
         check.require(outputs, "empty stage acceptance")
         check.require(outputs.keys().isdisjoint({"tree", "@result"}), "reserved output role")
@@ -1580,11 +1583,12 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
             directory = directory.with_name(f"{attempt}-rank-{rank}")
         directory.mkdir()
         output = directory / ("result" if stage in PRIVATE else "stage")
+        evidence = {}
         telemetry = WorkerTelemetry(native if not rank else directory)
         with telemetry.hardware() if os.environ.get("CUDA_VISIBLE_DEVICES", "-1") not in ("", "-1") else nullcontext():
             if stage in pqx_dsv41_dag.STAGES:  # These workers time their own reads, encoding and writes.
                 from .pqx_dsv41_workers import execute
-                execute(pqx_dsv41_dag.attempt_spec(request), output, telemetry)
+                evidence["memory"] = execute(pqx_dsv41_dag.attempt_spec(request), output, telemetry)
             else:
                 with telemetry.span("compute"):
                     _execute(run_stage, stage, request["spec"], output)
@@ -1592,7 +1596,7 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
             with telemetry.span("verify"):
                 tree = _campaign_tree(output, stage, sync=True)
             publish_staged_json(directory / "completion.json", dict(key=path.parent.name, request=digest,
-                                attempt=int(attempt), tree=tree))
+                                attempt=int(attempt), tree=tree, **evidence))
         return 0
     except (SystemExit, ImportError, OSError, RuntimeError, ValueError, KeyError, TypeError, MemoryError,
             subprocess.CalledProcessError) as exc:
@@ -1672,6 +1676,7 @@ def _preview_campaign(graph, plan, saved, gate):
                     chosen = tuple(intent["chosen_hosts"])
                     saved_req = ResourceReq.from_dict(intent["spec"]["resource_req"])
                     dispatch = job.on_hosts(replace(node, resource_req=saved_req), record.attempt, chosen)
+                    dispatch = replace(dispatch, final_cgroup_peak=receipt.get("final_cgroup_peak"))
                     spec = dispatch.attempt(record.attempt)
                     require(intent["spec"]["argv"][-3:] == list(spec.argv[-3:]), "saved host request differs")
                     _request_file(spec)

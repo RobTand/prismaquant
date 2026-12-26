@@ -401,6 +401,15 @@ class FluxBackend:
         settled = dict(zip(ended, flux.ordered_map(self._job_status, [saved[sid] for sid in ended]), strict=True))
         return {sid: settled.get(sid, JobStatus(JobState.RUNNING)) for sid in saved}
 
+    def final_cgroup_peak(self, record, host):
+        """Only the wrapper writes this field, after it reaps the payload and removes scratch."""
+        saved = self._saved(record.submission_id)
+        check.require(saved.record_dir == self.records / record.node_key / str(record.attempt), "foreign memory attempt")
+        scratch = decode_document(read_document(saved.record_dir / "scratch.json", 1 << 20)[0])
+        check.require(scratch["host"] == host and flux.job_id_number(scratch["job_id"]) == flux.job_id_number(saved.job_id),
+                      "foreign memory observation")
+        return check.integer(scratch.get("memory_peak_bytes"), where="final cgroup peak", minimum=1)
+
     def attempt_evidence(self, record):
         """The native times and the worker phases of an ended attempt, for the efficiency telemetry."""
         saved = self._saved(record.submission_id)

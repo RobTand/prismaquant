@@ -26665,6 +26665,9 @@ A change to the limits applies to new attempts. It does not invalidate accepted 
 - The worker reads cgroup v2 `memory.peak` and the `file` field of `memory.stat`. The file pages already count in the peak.
   It records both values, peak process RSS, peak GPU reservation, the combined charge and the booking in the hardware event.
   The host checks the cgroup again after the container exits. Unit, parity and B2 part records carry the measurements.
+  After output sync and scratch cleanup the native wrapper records a final positive integer cgroup peak.
+  The controller binds it to the job, host and attempt and saves it in the terminal pin. The larger of the worker
+  and final peaks must fit H. On UMA the larger peak plus the full U must fit the booking.
   The depth gate checks unit and parity records again. The B2 pilot checks both pinned parts and their sweep files.
   Missing evidence, an inconsistent charge or an overrun stops expansion. A successful Flux exit alone cannot release work.
 

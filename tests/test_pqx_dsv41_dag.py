@@ -961,6 +961,8 @@ class Broker:
         monkeypatch.setattr(adapter, "_fv1e", self.fv1e)
         monkeypatch.setattr(dag_reconciler, "available", lambda *_: 1 << 50)
 
+    peak = 1 << 30
+
     def fv1e(self, host, *args):
         if args[0] == "jobs":
             return ""
@@ -1000,6 +1002,7 @@ class Broker:
                 dict(encode=fake_encode, parity=fake_parity)[spec["op"]](spec, output, env)
         doc = D.read(output / dict(encode="unit.json", parity="parity.json", b2="part.json")[spec["op"]])
         telemetry.work(**doc["timings"], **{k: doc[k] for k in D.MEMORY_FIELDS}, host_budget_bytes=spec["budget"]["host_limit_bytes"])
+        return {k: doc[k] for k in D.MEMORY_FIELDS}
 
     def run(self, args, **_kwargs):
         with self.lock:  # The preflight of several hosts overlaps.
@@ -1052,7 +1055,7 @@ class Broker:
                 m.setattr(D, "STATE", self.tmp / "state" / self.host)
                 code = controller.run_worker(None, *args[at + 1:])
             self.at += 3
-        for name, doc in (("scratch", dict(host=self.host, job_id=self.id, path="/s", memory_peak_bytes=1 << 30)), ("cleanup", dict(job_id=self.id, path="/s", removed=True, process_group_empty=True))):
+        for name, doc in (("scratch", dict(host=self.host, job_id=self.id, path="/s", memory_peak_bytes=self.peak)), ("cleanup", dict(job_id=self.id, path="/s", removed=True, process_group_empty=True))):
             (record / f"{name}.json").write_text(json.dumps(doc))
         ends = dict(submit=self.now, alloc=start, start=start, finish=self.at, clean=self.at)
         self.jobs[number] = dict(id=number, end=self.at, code=code, host=self.host, gpu=gpu, start=start, args=args, events=[dict(name=n, timestamp=t, **({"context": dict(status=code << 8)} if n == "finish" else {})) for n, t in ends.items()])
@@ -1074,6 +1077,25 @@ def campaign(world, broker, until, b2=None):
     fleet = controller._fleet(D.recipe(world.recipe(b2), until)[1])
     backend = adapter.FluxBackend(Path(broker.source["checkout"]), world.tmp / "records", fleet=fleet, clock=lambda: broker.now)
     return controller.run_campaign(world.recipe(b2), world.tmp / "out", until=until, backend=backend, ledger=world.tmp / "ledger.db", records=world.tmp / "records")
+
+
+@pytest.mark.parametrize("peak", [None, True, 1.0, 200 * GIB])
+def test_campaign_refuses_missing_or_excessive_final_peak(world, broker, peak):
+    broker.peak = peak
+    result = campaign(world, broker, "dsv41_encode")
+    assert result["exit_code"] == 2 and result["first_unmet"] == "dsv41_capture"
+    attempt = result["attempts"]["dsv41_capture"]
+    assert "final cgroup peak" in attempt["detail"] and not attempt.get("pin")
+    assert all(not job["gpu"] for job in broker.jobs.values())
+
+
+def test_final_peak_keeps_the_worker_peak_and_full_uma_envelope():
+    budget = D.booking(True, **bounds(90, 18))
+    D.check_final_memory(sample(108), budget, 90 * GIB)
+    with pytest.raises(ValueError, match="final cgroup peak"):
+        D.check_final_memory(sample(108), budget, 90 * GIB + 1)
+    with pytest.raises(ValueError, match="host memory evidence"):
+        D.check_final_memory(dict(sample(108), cgroup_peak_bytes=91 * GIB), budget, GIB)
 
 
 def test_the_whole_campaign_runs_on_the_one_controller_with_telemetry(world, broker):

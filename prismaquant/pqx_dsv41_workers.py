@@ -89,9 +89,8 @@ def execute(spec, output, telemetry):
         budget = spec["budget"]
         sample = memory_sample(budget, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024, 0)
         telemetry.event("hardware", **sample, peak_rss_bytes=sample["rss_bytes"])
-        D.check_memory(sample, budget)
-    else:
-        launch(spec, output, telemetry)
+        return D.check_memory(sample, budget)
+    return launch(spec, output, telemetry)
 
 
 def lab_work(memory_gib, run=subprocess.run, meminfo=Path("/proc/meminfo")):
@@ -198,6 +197,7 @@ def launch(spec, output, telemetry, run=subprocess.run, start=subprocess.Popen):
     D.check_memory(sample, budget)
     need(sample["cgroup_peak_bytes"] >= doc["cgroup_peak_bytes"], "cgroup peak decreased after the container")
     D.write_json(path, doc | sample)
+    return sample
 
 
 def _drop(prefix):

@@ -250,6 +250,14 @@ def check_memory(doc, budget):
     return {k: doc[k] for k in MEMORY_FIELDS}
 
 
+def check_final_memory(sample, budget, final_peak):
+    check_memory(sample, budget)
+    peak = max(sample["cgroup_peak_bytes"], check.integer(final_peak, where="final cgroup peak", minimum=1))
+    charge = peak + (budget["vram_limit_bytes"] if budget["unified"] else 0)
+    need(peak <= budget["host_limit_bytes"] and charge <= budget["booked_gib"] * GIB,
+         f"final cgroup peak {peak} B exceeds the attempt limits")
+
+
 def encode_shape(unit):
     return "head" if unit["kind"] == "head" else "encode"
 
