@@ -9,7 +9,8 @@ import pytest
 
 from prismaquant.g3_v2 import main, measure_g3
 from prismaquant.quality_stage import artifact, evaluate_criteria, verify_result, write_result
-from test_g3_v2 import make_retained_configuration
+from tests.dag_fixtures.g3_quality_replay import g3_comparison_case  # noqa: F401
+from tests.dag_fixtures.g3_v2 import make_retained_configuration
 
 
 def make_g3_replay_fixture(root):
@@ -82,46 +83,6 @@ def test_g3_owned_agreement_array_is_not_an_unchecked_gate_metric(g3_replay_case
     agreement.write_bytes(b"corrupt agreement array")
     with pytest.raises(ValueError):
         verify_result(result, config, config_sha256="a" * 64)
-
-
-@pytest.fixture(scope="module")
-def g3_comparison_case(tmp_path_factory):
-    root = tmp_path_factory.mktemp("g3-comparison")
-    config = make_retained_configuration(root)
-    protocol, panel, teacher, candidate = (
-        json.loads(Path(link["path"]).read_text()) for link in
-        (config["protocol"], config["panel"], config["teacher"], config["candidate"]["receipt"])
-    )
-    names = [f"w{i}" for i in range(25)]
-
-    def bind_record(name, record):
-        path = root / f"{name}.json"
-        write_result(path, record)
-        return artifact(path)
-
-    def expand(rows):
-        return [dict(rows[i % 2], window_id=name) for i, name in enumerate(names)]
-
-    protocol["window_count"] = len(names)
-    panel["windows"] = expand(panel["windows"])
-    config["protocol"] = bind_record("paired-protocol", protocol)
-    config["panel"] = bind_record("paired-panel", panel)
-    teacher.update(windows=names, arrays=expand(teacher["arrays"]), panel=config["panel"])
-    teacher_link = bind_record("paired-teacher", teacher)
-    perturbed = expand(candidate["arrays"])
-    paths, links = [], []
-    for parity, label in enumerate(("pick", "baseline")):
-        teacher_path = root / f"{label}-teacher.json"
-        teacher_path.write_bytes(Path(teacher_link["path"]).read_bytes())
-        config["teacher"] = artifact(teacher_path)
-        rows = [row if i % 2 == parity else dict(row, **teacher["arrays"][i]) for i, row in enumerate(perturbed)]
-        config["candidate"]["receipt"] = bind_record(f"{label}-candidate", dict(candidate, windows=names, panel=config["panel"], arrays=rows))
-        config_path = bind_record(f"{label}-config", config)["path"]
-        path = root / f"{label}-result.json"
-        assert main(["--config", config_path, "--output", str(path)]) == 0
-        paths.append(path)
-        links.append(config["teacher"])
-    return paths, names, links
 
 
 def test_g3_comparison_reports_signed_deltas(g3_comparison_case):

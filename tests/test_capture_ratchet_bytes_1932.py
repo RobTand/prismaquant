@@ -117,39 +117,6 @@ def test_capture_seal_hashes_an_existing_selected_field():
         "schema": "golden", "seal": hashlib.sha256(encoded).hexdigest()}
 
 
-@pytest.mark.parametrize("failure", [ValueError("admission refused"), RuntimeError("submission unknown")])
-def test_capture_submission_intent_precedes_native_refusal(tmp_path, monkeypatch, failure):
-    from prismaquant import tessera_campaign_rows as rows
-    entry = {"name": "prep", "row": {"argv": ["/bin/echo", "雪"], "env": {}}}
-    def submit(application_rows, state_dir, *, afterok):
-        saved = json.loads(dispatch.submission_path(tmp_path, "prep").read_text())
-        assert saved["row"] == entry["row"]
-        assert saved["schema"] == split_dispatch.NATIVE_SUBMISSION_SCHEMA
-        assert "submissions" not in saved
-        raise failure
-    monkeypatch.setattr(rows, "submit_rows", submit)
-    with pytest.raises(split_dispatch.SplitDispatchRefused, match=str(failure)):
-        dispatch.submit_row(tmp_path, entry)
-    saved = json.loads(dispatch.submission_path(tmp_path, "prep").read_text())
-    assert saved["attempt"] == "attempt-1"
-    assert saved["row"]["argv"] == ["/bin/echo", "雪"]
-    assert "submissions" not in saved
-
-
-def test_capture_submission_persists_native_identity(tmp_path, monkeypatch):
-    from prismaquant import flux_jobs, tessera_campaign_rows as rows
-    state = tmp_path / "native/prep/attempt-1"
-    def submit(application_rows, state_dir, *, afterok):
-        assert Path(state_dir) == state
-        assert afterok == ()
-        return [flux_jobs.FluxSubmission("native-fixture-id", state / "rows/00000", "a" * 64)]
-    monkeypatch.setattr(rows, "submit_rows", submit)
-    result = dispatch.submit_row(tmp_path, {"name": "prep", "row": {"argv": ["/bin/true"]}})
-    assert result["submissions"] == [{"job_id": "native-fixture-id",
-        "record_dir": str(state / "rows/00000"), "launch_sha256": "a" * 64}]
-    assert json.loads(dispatch.submission_path(tmp_path, "prep").read_text()) == result
-
-
 def test_legacy_capture_aliases_retain_function_identity():
     for old, primary in [
         ("fragment_path", "capture_fragment_path"),
@@ -163,7 +130,6 @@ def test_legacy_capture_aliases_retain_function_identity():
     for old, primary in [
         ("load_round", "load_capture_round"),
         ("require_ready", "require_capture_ready"),
-        ("submit", "submit_capture_chain"),
     ]:
         assert getattr(dispatch, old) is getattr(dispatch, primary)
 

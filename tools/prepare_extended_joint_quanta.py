@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Publish a new Stage B metadata generation only after real capture/qualification gates.
 
-Run this CPU metadata producer through PB. It never submits children. The emitted
-launch argv is executed by the coordinator using the published PB dispatcher.
+The saved command prints the planned rows for review.
 
 Band granularity (PQ #993): the Stage A proof is the completed receipt or any
 set of sealed checkpoint bands. Records are emitted only for the layers whose
@@ -362,7 +361,7 @@ def prepare(args):
     generator += strict
     if regenerate(generator, finalize_publication=False) != 0:
         raise ValueError('generator refused; no launch package published')
-    launch = ['python3', 'tools/dispatch_joint_quanta.py', '--records', str(root/'records'),
+    launch = ['python3', 'tools/dispatch_joint_quanta.py', '--dry-run', '--records', str(root/'records'),
         '--output-root', plan['output_root'], *proof_argv,
         '--plan', inputs['extended_plan']['path'], '--spec', str(spec_path), '--priority', '-10',
         '--state', str(root/'dispatch-state.json')]
@@ -374,7 +373,7 @@ def prepare(args):
         'schema': 'prismaquant.extended_stage_b_launch.v1',
         'catalog_extension': extension, 'resource_policy': plan['stage_b_resource_policy'],
         'generator_argv': generator, 'coordinator_argv': launch,
-        'requires': 'reviewed source checkout; all GPU work through native Flux admission'}),
+        'requires': 'reviewed source checkout for planning only'}),
         'launch recipe')])
     if publication is not None:
         publication.finalize(Path(publication.publication.producer['record_dir']) / 'produced-result.json')

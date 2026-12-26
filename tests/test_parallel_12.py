@@ -719,174 +719,71 @@ def pipelined(tmp_path, monkeypatch):
     return fixture, chain_dispatch.round_directory(tmp_path), FakeNative(monkeypatch)
 
 
-def _submitted(round_dir, **options):
-    return [result["name"] for result in chain_dispatch.submit(round_dir, **options)]
-
-
-def test_a_pipelined_round_starts_a_quantum_beside_its_running_predecessor(pipelined, monkeypatch):
-    fixture, round_dir, fleet = pipelined
-    assert _submitted(round_dir) == ["prep"]
+def test_pipelined_round_checks_native_and_scientific_endings(pipelined, monkeypatch):
+    fixture, root, fleet = pipelined
+    document = chain_dispatch.load_round(root)
+    prep, first, second, join = document["rows"]
     fixture.prepare()
-    fleet.end(round_dir, "prep")
-    assert _submitted(round_dir) == ["capture-000-001"]
-    assert _submitted(round_dir) == ["capture-000-001"]  # no window is sealed yet
+    fleet.seed(root, prep)
+    fleet.end(root, "prep")
+    chain_dispatch.require_ready(root, document, 1)
+    fleet.seed(root, first)
     before = _Predecessor(fixture, monkeypatch)
     next(before.steps)
-    assert _submitted(round_dir) == ["capture-000-001", "capture-001-002"]
-    # Its launch names no native producer: that one still runs.
-    saved = json.loads((round_dir / "submissions" / "capture-001-002.json").read_text())
-    assert len(fleet.submitted) == 3 and saved["row"]["demand"]["gpu"] == 1
+    assert chain.sealed_range(fixture.root, fixture.prep, (0, 1), (0, 1))
+    assert fleet.seed(root, second)["row"]["demand"]["gpu"] == 1
     fixture.quantum((1, 2))
-    fleet.end(round_dir, "capture-001-002")
-    assert _submitted(round_dir) == ["capture-000-001"]  # the join waits for both quanta
-    fleet.end(round_dir, "capture-000-001")
-    assert _submitted(round_dir) == ["join"]
+    fleet.end(root, second["name"])
+    with pytest.raises(chain_dispatch.ChainDispatchRefused, match="running"):
+        chain_dispatch.require_ready(root, document, 2)
+    fleet.end(root, first["name"])
+    for index in (2, 3):
+        chain_dispatch.require_ready(root, document, index)
     chain.join(fixture.root, census_path=fixture.census)
-    fleet.end(round_dir, "join")
-    assert _submitted(round_dir) == [] and len(fleet.submitted) == 4
+    chain_dispatch.require_outputs(document, join)
 
 
-def test_a_pipelined_retry_retires_the_failed_reader_and_the_old_seals(pipelined, monkeypatch):
-    fixture, round_dir, fleet = pipelined
-    _submitted(round_dir)
+def test_pipelined_round_refuses_a_late_native_failure(pipelined, monkeypatch):
+    fixture, root, fleet = pipelined
+    document = chain_dispatch.load_round(root)
+    _, first, second, _ = document["rows"]
     fixture.prepare()
-    fleet.end(round_dir, "prep")
-    _submitted(round_dir)
-    before = _Predecessor(fixture, monkeypatch, fail_after=1)
-    next(before.steps)
-    _submitted(round_dir)
-    fleet.end(round_dir, "capture-000-001", returncode=1)
-    with pytest.raises(chain_dispatch.ChainDispatchRefused, match="capture-000-001 is failed"):
-        _submitted(round_dir)
-    # The reader still runs: nothing is retired.
-    with pytest.raises(chain_dispatch.ChainDispatchRefused, match="capture-001-002 is running; cannot retry"):
-        _submitted(round_dir, retry="capture-000-001")
-    seal = chain.boundary_range_path(fixture.root, (0, 1), (0, 1))
-    assert seal.exists() and not list((round_dir / "submissions").glob("*.attempt-*"))
-    with pytest.raises(RuntimeError, match="predecessor failed"):
-        next(before.steps)
-    fleet.end(round_dir, "capture-001-002", returncode=1)
-    assert _submitted(round_dir, retry="capture-000-001") == ["capture-000-001"]
-    assert not seal.exists()
-    assert sorted(path.name for path in (round_dir / "submissions").glob("*.attempt-1.json")) == [
-        "capture-000-001.attempt-1.json", "capture-001-002.attempt-1.json"]
-
-
-def test_a_late_native_failure_restarts_the_producer_and_its_successful_reader(pipelined, monkeypatch):
-    fixture, round_dir, fleet = pipelined
-    _submitted(round_dir)
-    fixture.prepare()
-    fleet.end(round_dir, "prep")
-    _submitted(round_dir)
     before = _Predecessor(fixture, monkeypatch)
     next(before.steps)
-    _submitted(round_dir)
     fixture.quantum((1, 2))
-    fleet.end(round_dir, "capture-001-002")
-    fleet.end(round_dir, "capture-000-001", returncode=1)  # after both wrote complete outputs
+    for entry in (first, second):
+        fleet.seed(root, entry)
+        chain_dispatch.require_outputs(document, entry)
+    fleet.end(root, second["name"])
+    fleet.end(root, first["name"], returncode=1)
     with pytest.raises(chain_dispatch.ChainDispatchRefused, match="capture-000-001 is failed"):
-        _submitted(round_dir)
-    with pytest.raises(chain_dispatch.ChainDispatchRefused, match="succeeded; cannot retry"):
-        _submitted(round_dir, retry="capture-001-002")  # nothing is wrong with the reader alone
-    assert _submitted(round_dir, retry="capture-000-001") == ["capture-000-001"]
+        chain_dispatch.require_ready(root, document, 2)
+    for entry in (second, first):
+        chain.retire_range(fixture.root, fixture.prep, entry["layers"], units=True)
+    assert not chain.boundary_range_path(fixture.root, (0, 1), (0, 1)).exists()
     assert _unit_files(fixture, "a") == _unit_files(fixture, "b") == [False, False]
-    retired = json.loads((round_dir / "submissions" / "capture-001-002.attempt-1.json").read_text())
-    assert retired["terminal_result"]["status"] == "succeeded"
-    # The fresh generation may differ from the first one.
     fixture.hidden = [hidden + 1 for hidden in fixture.hidden]
     fixture.acts["b"] = _next_float(fixture.acts["b"])
     fixture.quantum((0, 1))
-    fleet.end(round_dir, "capture-000-001")
-    assert _submitted(round_dir) == ["capture-001-002"]
     fixture.quantum((1, 2))
-    fleet.end(round_dir, "capture-001-002")
-    assert _submitted(round_dir) == ["join"]
     assert _manifest(chain.join(fixture.root, census_path=fixture.census))["status"] == "complete"
 
 
-def test_a_killed_attempt_blocks_its_range_until_the_dispatcher_retires_it(pipelined, monkeypatch):
-    fixture, round_dir, fleet = pipelined
-    _submitted(round_dir)
-    fixture.prepare()
-    fleet.end(round_dir, "prep")
-    _submitted(round_dir)
+def test_a_killed_attempt_blocks_its_range_until_retirement(tmp_path, monkeypatch):
+    fixture = _Chain(tmp_path)
     before = _Predecessor(fixture, monkeypatch)
     next(before.steps)
-    with monkeypatch.context() as killed:  # SIGKILL: no exit path runs, so the claim and ``running`` stay
+    with monkeypatch.context() as killed:
         killed.setattr(Path, "unlink", lambda *args, **kwargs: None)
         killed.setattr("prismaquant.streamed_boundary_artifacts.StreamedBoundaryArtifacts._publish_status",
                        lambda self: None)
         before.steps.close()
     assert json.loads(chain.owner_status_path(fixture.prep, 0, 1).read_text())["status"] == "running"
-    with pytest.raises(CaptureChainRefused, match="--retry retires it"):
+    with pytest.raises(CaptureChainRefused, match="have a live attempt"):
         fixture.quantum((0, 1))
-    fleet.end(round_dir, "capture-000-001", returncode=137)
-    assert _submitted(round_dir, retry="capture-000-001") == ["capture-000-001"]
+    chain.retire_range(fixture.root, fixture.prep, (0, 1), units=True)
     fixture.quantum((0, 1))
     chain.require_owner_complete(fixture.prep, 0, 1)
-
-
-def test_a_retry_without_a_readable_prep_is_a_refusal(pipelined, tmp_path, capsys):
-    fixture, round_dir, fleet = pipelined
-    _submitted(round_dir)
-    fixture.prepare()
-    fleet.end(round_dir, "prep")
-    _submitted(round_dir)
-    fleet.end(round_dir, "capture-000-001", returncode=1)
-    chain.prep_path(fixture.root).unlink()
-    with pytest.raises(chain_dispatch.ChainDispatchRefused, match="no readable capture chain prep"):
-        _submitted(round_dir, retry="capture-000-001")
-    assert chain_dispatch.main(["submit", "--workspace", str(tmp_path), "--retry", "capture-000-001"]) == 2
-    assert "refused: no readable capture chain prep" in capsys.readouterr().err
-
-
-def test_wait_polls_for_the_first_window_and_walks_the_pipelined_round(pipelined, monkeypatch):
-    from prismaquant import tessera_campaign_rows
-    fixture, round_dir, fleet = pipelined
-    collect, before, naps = fleet.collect, [], []
-
-    def waiting(state_dir, *, wait=False):
-        name = Path(state_dir).parent.name
-        if wait and fleet.results[str(state_dir)]["status"] == "running":
-            if name == "prep":
-                fixture.prepare()
-            elif name == "join":
-                chain.join(fixture.root, census_path=fixture.census)
-            elif name == "capture-001-002":
-                fixture.quantum((1, 2))
-            fleet.finish(fleet.states[str(state_dir)].job_id)
-        return collect(state_dir, wait=wait)
-
-    def nap(seconds):
-        naps.append(seconds)
-        before.append(_Predecessor(fixture, monkeypatch))
-        next(before[0].steps)
-
-    monkeypatch.setattr(tessera_campaign_rows, "collect_rows", waiting)
-    monkeypatch.setattr(chain_dispatch, "time", SimpleNamespace(sleep=nap))
-    settle = chain_dispatch._native_ending
-
-    def ending(directory, name):
-        if name == "capture-000-001" and not chain.fragment_path(fixture.root, 0, 1).exists():
-            fixture.quantum((1, 2))  # the reader's poll runs its predecessor to its end
-        return settle(directory, name)
-
-    monkeypatch.setattr(chain_dispatch, "_native_ending", ending)
-    monkeypatch.setattr(fixture, "quantum", _once(fixture.quantum))
-    assert _submitted(round_dir, wait=True) == ["prep", "capture-000-001", "capture-001-002", "join"]
-    assert naps == [chain_dispatch.POLL_S]
-    chain_dispatch.require_outputs(chain_dispatch.load_round(round_dir),
-                                   chain_dispatch.load_round(round_dir)["rows"][-1])
-
-
-def _once(function):
-    results = {}
-
-    def call(*args):
-        if args not in results:
-            results[args] = function(*args)
-        return results[args]
-    return call
 
 
 def test_ready_rows_names_every_row_of_a_level_once(tmp_path, monkeypatch):

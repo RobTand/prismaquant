@@ -14,7 +14,7 @@ package's one hasher (``cost_stage_checkpoint.canonical_json_sha256``) and its
 one strict reader and field checks (``schemas.strict_json_loads`` and
 ``schemas.Contract``) rather than introducing second copies.
 Scientific task payload validation also lives here. The finite native roster
-in :mod:`prismaquant.quality_prefill_flux` uses that same scientific meaning.
+in :mod:`prismaquant.quality_prefill_records` uses that same scientific meaning.
 Native observation and phase-result provenance is authenticated by that I/O
 owner. Pure envelope validation alone does not establish execution or coverage.
 

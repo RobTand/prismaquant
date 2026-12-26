@@ -20,7 +20,7 @@ import subprocess
 import sys
 import time
 
-from . import dag_flux_backend, pact_checkpoint_catalog, pqx_dsv41_dag
+from . import dag_flux_backend, g3_dag, pact_checkpoint_catalog, pqx_dsv41_dag
 from .artifact_store import ArtifactStore, SourceFence, artifact_tree_fingerprint, artifact_tree_sha256, publish_atomic
 from .catalog_rs import rs_hash_files_parallel
 from .io_buffers import rename_new_at
@@ -66,14 +66,18 @@ CONTROLLER_KEYS = {"roster_kind", "tiers", "tier_sources", "default_tier", "arm_
 
 
 # These stages write absolute references. Keep their private version paths stable.
-PRIVATE = (GPU - {"measure"}) | EXPORT | pqx_dsv41_dag.STAGES
+FAMILIES = {family.SCHEMA: family for family in (pqx_dsv41_dag, g3_dag)}
+ALL_TARGETS = (*TARGETS, *(target for family in FAMILIES.values() for target in family.TARGETS))
+PRIVATE = (GPU - {"measure"}) | EXPORT | pqx_dsv41_dag.STAGES | g3_dag.STAGES
 
 
-# Release trees carry a content digest and are sealed. Every other stage tree is a path and size fingerprint.
+# G3 and release trees use content digests. Only releases are sealed. Other stages use paths and sizes.
 RELEASE = {"package", "verify"}
 
 
 def _campaign_tree(root, stage, *, sync=False, seal=False):
+    if stage in g3_dag.STAGES:
+        return artifact_tree_sha256(root, sync=sync)
     if stage in RELEASE:
         return artifact_tree_sha256(root, sync=sync, seal=seal, hash_files=rs_hash_files_parallel)
     return artifact_tree_fingerprint(root, sync=sync)
@@ -784,7 +788,7 @@ def _preflight(graph, docs, backend, verified, *, map_fn=None):
     inventory = capacities or dag_flux_backend.fleet_capacity(_fleet(docs))
     compute = {}
     for name, node in graph.nodes.items():
-        container = name not in JOINS and node.resource_req.gpus
+        container = name not in JOINS and stage_of(name) not in g3_dag.STAGES and node.resource_req.gpus
         hosts = dag_flux_backend.worker_hosts(node.resource_req, capacities, inventory)
         for host in hosts:
             compute[host] = compute.get(host, False) or not container
@@ -813,12 +817,14 @@ def _fleet(docs, documents=None):
     return host_fleet(Path("/"), docs["execution"].get("host_eligibility"), documents=documents)
 
 
-def _graph(docs, out, until, capacities=None, *, dsv41=False):
+def _graph(docs, out, until, capacities=None, *, family=None):
     profile = docs["execution"]
     documents = {}
     fleet = _fleet(docs, documents)
     launcher = _worker_launcher(profile, fleet)
-    if dsv41:
+    if family is g3_dag:
+        return g3_dag.g3_graph(docs, out, until, capacities, fleet=fleet, documents=documents, launcher=launcher, store=CampaignStore)
+    if family is pqx_dsv41_dag:
         return pqx_dsv41_dag.graph(docs, out, until, fleet, documents, launcher, CampaignStore)
     if "distributed" in profile:
         distributed_options(profile["distributed"], docs["plan"].get("expert_parallel", 1), degree=world_size(docs["plan"]))
@@ -1597,6 +1603,8 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
             if stage in pqx_dsv41_dag.STAGES:  # These workers time their own reads, encoding and writes.
                 from .pqx_dsv41_workers import execute_dsv41
                 evidence["memory"] = execute_dsv41(pqx_dsv41_dag.attempt_spec(request), output, telemetry)
+            elif stage in g3_dag.STAGES:
+                run_stage(stage, request["spec"], output, telemetry)
             else:
                 with telemetry.span("compute"):
                     _execute(run_stage, stage, request["spec"], output)
@@ -1631,7 +1639,7 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
 def campaign_status(out):
     """Read the last observation without opening SQLite or querying the scheduler."""
     saved = campaign_json(read_document(Path(out).resolve() / "status.json", 16 << 20)[0])
-    require(saved["schema"] == "prismaquant.pact_status.v1" and saved["target"] in (*TARGETS, *pqx_dsv41_dag.TARGETS)
+    require(saved["schema"] == "prismaquant.pact_status.v1" and saved["target"] in ALL_TARGETS
             and saved["exit_code"] in (0, 2, 3, 4, 5), "unknown status")
     if saved["exit_code"] == 0:
         require(saved["target"] in saved["nodes"] and saved["nodes"].keys() == saved["attempts"].keys()
@@ -1723,13 +1731,14 @@ def _limits(profile, live):
 
 def _family(spec, until):
     """``(raw recipe, documents, graph builder, target, all targets)`` of a recipe. Each family runs on the one controller below."""
-    schema = campaign_json(spec.read_bytes()).get("schema")
-    dsv41 = schema == pqx_dsv41_dag.SCHEMA
-    targets = pqx_dsv41_dag.TARGETS if dsv41 else TARGETS
-    until = until or targets[-1]
+    doc = check.mapping(campaign_json(spec.read_bytes()), where="campaign recipe")
+    schema = doc.get("schema")
+    family = FAMILIES.get(schema)
+    targets = family.TARGETS if family else TARGETS
+    until = until or ("g3_measure" if family is g3_dag and not doc.get("comparisons") else targets[-1])
     require(until in targets, f"{until} is not a target of {schema}")
-    raw, docs = (pqx_dsv41_dag.recipe if dsv41 else _recipe)(spec, until)
-    return raw, docs, partial(_graph, dsv41=True) if dsv41 else _graph, until, targets
+    raw, docs = (g3_dag.g3_recipe if family is g3_dag else family.recipe if family else _recipe)(spec, until)
+    return raw, docs, partial(_graph, family=family) if family else _graph, until, targets
 
 
 def run_campaign(spec, out, *, until=None, dry_run=False, backend=None, ledger=LEDGER, records=RECORDS):
@@ -1858,7 +1867,7 @@ def main(argv):
     start = commands.add_parser("run", help="Start or resume a pinned campaign")
     start.add_argument("spec", type=Path)
     start.add_argument("out", type=Path)
-    start.add_argument("--until", choices=(*TARGETS, *pqx_dsv41_dag.TARGETS), help="Default: the last target of the recipe")
+    start.add_argument("--until", choices=ALL_TARGETS, help="Default: the last target of the recipe")
     start.add_argument("--dry-run", action="store_true")
     commands.add_parser("status", help="Read the last saved observation").add_argument("out", type=Path)
     resolve = commands.add_parser("resolve", help="Confirm that an unknown job and all its processes have stopped")

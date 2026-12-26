@@ -9,13 +9,12 @@ Commands
 ``plan``     Count the phase DAG and report what is still unresolved.
 ``freeze``   Seal an immutable plan.  Refuses while any required value is open,
              naming every one of them.
-``submit``   Submit a frozen finite phase through native Flux records.
 ``status``   Print each phase's state and which phases are ready.
 ``collect``  Authenticate saved native children and exact scientific coverage.
 ``solve``    Validate the joint price table and refuse a mixed currency.
 ``report``   Emit the frontier report skeleton and the run's coverage.
 
-``plan``, ``status`` and ``report`` accept an unfrozen draft; ``submit``,
+``plan``, ``status`` and ``report`` accept an unfrozen draft.
 ``collect`` and ``solve`` require a frozen manifest, because a numerical
 execution phase may not silently supply a value nobody chose.
 
@@ -40,7 +39,7 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 from prismaquant.cost_stage_checkpoint import publish_new_bytes  # noqa: E402
-from prismaquant import flux_jobs, quality_prefill_flux  # noqa: E402
+from prismaquant import quality_prefill_records  # noqa: E402
 from prismaquant.staged_manifest import read_document  # noqa: E402
 from prismaquant.quality_prefill_contract import (  # noqa: E402
     JOINT_CURRENCY,
@@ -62,7 +61,7 @@ from prismaquant.quality_prefill_contract import (  # noqa: E402
 )
 
 
-COMMANDS = ("plan", "freeze", "submit", "status", "collect", "solve", "report")
+COMMANDS = ("plan", "freeze", "status", "collect", "solve", "report")
 
 
 # ---------------------------------------------------------------------------
@@ -193,22 +192,6 @@ def command_freeze(args: argparse.Namespace) -> int:
     return 0
 
 
-def command_submit(args: argparse.Namespace) -> int:
-    manifest = _load_manifest(args.manifest, mode="frozen")
-    states = _load_states(args.state)
-    parents = tuple(flux_jobs.load_submission(path.absolute()) for path in args.afterok_record)
-    collection = quality_prefill_flux.submit_phase(_manifest_binding(args.manifest),
-        phase=args.phase, checkout=Path(_ROOT),
-        record_dir=args.record_dir.absolute(), afterok=parents)
-    _project_native_state(states, args.phase, collection)
-    if args.state_out is not None:
-        _publish(args.state_out, _dump_states(states))
-    _emit({"command": "submit", "phase": args.phase, "collection": collection,
-           "states": _dump_states(states)})
-    acknowledged = all(row['execution'] is not None for row in collection['children'])
-    return 0 if acknowledged and collection['state'] in {'running', 'complete'} else 1
-
-
 def command_status(args: argparse.Namespace) -> int:
     manifest = _load_manifest(args.manifest, mode=args.mode)
     states = _load_states(args.state)
@@ -228,7 +211,7 @@ def command_status(args: argparse.Namespace) -> int:
 def command_collect(args: argparse.Namespace) -> int:
     _load_manifest(args.manifest, mode="frozen")
     states = _load_states(args.state)
-    collection, phase_result = quality_prefill_flux.collect_phase_result(
+    collection, phase_result = quality_prefill_records.collect_phase_result(
         _manifest_binding(args.manifest), phase=args.phase,
         record_dir=args.record_dir.absolute(), wait=args.wait)
     _project_native_state(states, args.phase, collection, phase_result)
@@ -339,19 +322,6 @@ def build_parser() -> argparse.ArgumentParser:
     frozen.add_argument("--manifest", required=True, type=Path)
     frozen.add_argument("--out", required=True, type=Path)
 
-    submitted = sub.add_parser("submit", help="submit one frozen finite native phase")
-    submitted.add_argument("--manifest", required=True, type=Path)
-    submitted.add_argument("--phase", required=True)
-    submitted.add_argument("--record-dir", required=True, type=Path)
-    submitted.add_argument("--afterok-record", action='append', default=[], type=Path)
-    submitted.add_argument("--state", type=Path)
-    submitted.add_argument(
-        "--state-out",
-        default=None,
-        type=Path,
-        help="write the advanced phase state here (refuses to overwrite)",
-    )
-
     status = sub.add_parser("status", help="print phase states and ready phases")
     status.add_argument("--manifest", required=True, type=Path)
     status.add_argument("--state", type=Path)
@@ -390,7 +360,6 @@ def build_parser() -> argparse.ArgumentParser:
 _DISPATCH = {
     "plan": command_plan,
     "freeze": command_freeze,
-    "submit": command_submit,
     "status": command_status,
     "collect": command_collect,
     "solve": command_solve,
