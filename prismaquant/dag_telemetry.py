@@ -189,7 +189,7 @@ class DagTelemetryCollector:
         for doc in evidence.get("worker", ()):
             given = {k: v for k, v in doc.items() if k not in ("self", "event", "utc", "at", "once", "host", "worker_mono_s", "where", *facts)}
             if doc["event"] in WORKER_EVENTS:
-                event_host = doc.get("host", host)
+                event_host = doc["host"] if evidence.get("federated_events") and isinstance(doc.get("host"), str) else host
                 self.emit(doc["event"], at=doc["utc"], host=event_host, worker_mono_s=given.pop("mono_s", None), **given, **facts)
         if evidence.get("bad_lines"):
             self.emit("telemetry_invalid", file=WORKER_FILE, lines=evidence["bad_lines"], **facts)
