@@ -26538,8 +26538,8 @@ It refuses unknown producers and requests that cannot fit on an idle fleet.
 Flux keeps host-only producers outside its portable pool and all multi-host jobs.
 Each multi-host GPU job uses hosts with the same share count per GPU. Only hosts in exclusive pools can take exclusive leases.
 The controller pins the selected hosts in the launch and saves `chosen_hosts` and the logical placement in the attempt intent.
-The controller saves the logical request in `request.json`. A node with `bind_host` also writes its
-producer settings to an immutable `request-<attempt>.json`. Recovery and abandonment check the exact request SHA-256.
+The controller saves the logical request in `request.json`. A node with a host binding or memory bounds also
+writes its selected settings to an immutable `request-<attempt>.json`. Recovery and abandonment check its SHA-256.
 Retries can select another eligible host. The logical node key and dependency pins stay the same.
 The controller checks every intent on each tick. It skips a terminal write only when the pin digest and ledger row
 still match and no claim remains. A new controller or owner pin triggers a full rebuild.
@@ -26561,7 +26561,8 @@ work, so at most one chain keeps its state on a host.
 DSV4.1 requires both paths at plan time for all targets after capture. Relative paths start at the recipe directory.
 CPU jobs and recovery of existing attempts do not read these files. Before the controller writes a GPU attempt,
 `GpuAdmission.verify` checks the selected hosts. Missing, unreadable, malformed or future data stops the run.
-On a temporary hold, the backend releases the drains. The controller continues other work and checks again.
+On a temporary hold, the backend releases the drains. The controller records no intent, request or ledger entry.
+It continues other work and checks again within five seconds when no job is active.
 
 - `IO-GATE` starts with `GO`, `WAIT` or `HOLD` and a Unix timestamp. Only optional `key=value` fields may follow.
   A stale sample or a verdict other than `GO` holds the job.
@@ -26579,10 +26580,12 @@ The terminal pin stores `yield_until_utc`. After a restart the controller waits 
 
 **Efficiency telemetry.** Each `Reconciler` has a `DagTelemetryCollector` (`prismaquant/dag_telemetry.py`), and no
 setting turns it off. `OUT/dag_telemetry.jsonl` has one line for each lifecycle event of each attempt.
-The `run_meta` event records dependencies and the yield threshold for CLI replay. Older logs give `run_meta_present: false`.
+CLI replay uses the latest `run_meta` for dependencies and the yield threshold. Older logs give `run_meta_present: false`.
 Each phase has a `span_id` to match its start and end when operations overlap. The queue, start
 and end times come from the native event log. A worker writes its phases and its hardware record to
-`dag_worker_telemetry.jsonl` in its own record directory, and the controller copies them when the attempt ends.
+`dag_worker_telemetry.jsonl` in its own record directory. At completion the controller discards worker fields
+that could replace its event identity. It records separate maxima for process RSS, cgroup peak and file bytes.
+Only `rss_bytes` supplies process RSS. An absent measurement stays unknown.
 `OUT/dag_efficiency_summary.json` is written when a stage or the campaign ends, also after a failure. It has:
 
 - the idle gaps of each GPU host, with the seconds of `queue_wait`, `dispatch_lock_wait`, `dependency_barrier_wait` and
@@ -26627,7 +26630,8 @@ flowchart TD
 ```
 
 The controller passes its fleet, worker launcher and store to the graph builder. The worker dispatches each
-operation. CPU stages run in the job. GPU stages start the pinned container. Each reverse cut needs the previous
+operation. CPU stages run in the job. GPU stages start the pinned container. B2 mounts Engram inputs
+read-only when the runtime gives an Engram path. Each reverse cut needs the previous
 part on the same host. Numeric row endpoints determine the first shard. Spans must tile the entire draw once.
 The pilot admits later cuts and shards, state removal and the final join, even with one shard and one cut.
 The final join also needs all state removal receipts. The controller repeats the deterministic join from
@@ -26644,13 +26648,13 @@ If a host stops before cleanup, check its local `/var/tmp/pq-dsv41-state` agains
   A Spark and celestia must use the same units from the same capture.
   The head must have a null MoE result. Each body layer needs dense results and a nonempty MoE record
   with the pilot expert count and rates, both errors at m6 and m64 and a zero resident delta.
-  The limits are `2^-8` and `2^-7` for
-  `rel_teacher_pre_down`. All resident byte differences must be zero.
+  The error limit is `2^-7` for `rel_teacher_pre_down` and `2^-8` for the other three errors.
+  All resident byte differences must be zero.
 - Each eligible encoder must complete an attempt on that host for each applicable kind of work.
   The controller selects the largest eligible expert span and reuses depth pilots where possible.
   Additional copies do not enter the pool. The depth gate needs all producer pins before bulk work.
-  A unit has at most 16 experts, so each encode host can take it. An added host needs `host_evidence.v1` for its exact
-  image and wheel. trixie encodes routed experts only.
+  An added host needs `host_evidence.v1` for its exact image and wheel. trixie encodes only routed
+  spans of up to 16 experts. Larger spans use other eligible hosts.
 - The pool holds hard links to the accepted files. Its form is that of `pqx_b2_pool.read_pool`.
   Each unit requires a digest before the reader opens its record. It uses the rows from the verified marker read.
 - The release decision requires exactly a path and a SHA-256 pin before the first read.
@@ -26730,11 +26734,11 @@ The B2 pilot and the separate campaign and Fleet approvals still apply.
 | 10, probes and wire | Each signed B2 vector must reproduce its own scalar before the ordered fold. Wire prefetch drains accepted reads on failure. |
 | 11, validation | KL, harness, EXL3 and native joins keep the runtime identity and each shard record with its verified pin. |
 | 12, cache | Split capture binds predecessor state. Layer interval caches and scratch tiers bind staged rows to the published index and check recache inputs. |
-| 13, native export | The export thread owns the production cache. Read-ahead skips declared files under the active staged tier policy. Only `torch.linalg.LinAlgError` permits Cholesky recovery. |
+| 13, native export | The export thread owns the production cache. Read-ahead skips declared files under the active staged tier policy. Only `torch.linalg.LinAlgError` permits Cholesky recovery, including during the FP8 JSO damping sweep. |
 | 14, solves | The controller keeps an immutable roster. Each mapped answer must match the task and its invocation token. The token stays out of published results. Each parallel HiGHS call uses one thread. |
 | 15, QAD | Expert tasks keep a fixed order. The live model checks winning custom scales. All DIAG_SV hashes must finish before the manifest changes. |
 
-One QAD writer locks both output directories and stages the selected and uniform arms. The atomic rename of
+One QAD writer locks the distinct parent directories in sorted order and stages the selected and uniform arms. The atomic rename of
 `.<selected>.pair.json` commits their paths and hashes. Readers must verify both files against one receipt.
 Opening the two paths alone can see an incomplete update. On failure the writer closes admission, drains accepted
 writes and keeps the previous file if rollback fails.
