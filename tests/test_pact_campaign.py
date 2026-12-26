@@ -697,7 +697,8 @@ def test_on_policy_gold_mounts_source_checkpoint_and_manifests(tmp_path, campaig
         jobs(request, tmp_path, out, out)
 
 
-def test_ep_job_matches_container_network_contract(tmp_path, campaign_checkout, put, monkeypatch):
+@pytest.mark.parametrize("tp,ep", [(1, 2), (2, 1)])
+def test_distributed_job_matches_container_network_contract(tmp_path, campaign_checkout, put, monkeypatch, tp, ep):
     """One CPU, 8 MiB. Feed the generated serving job to the container adapter."""
     from tests.container_admission import ADMISSION
     from tools.tessera_campaign_container import podman_command
@@ -705,11 +706,11 @@ def test_ep_job_matches_container_network_contract(tmp_path, campaign_checkout, 
     model = tmp_path / "model"
     put("model/config.json", {})
     topo = put("topo", dict(blocks=[]))
-    plan = dict(model=str(model), topology_sha256=topo["sha256"], tensor_parallel=1, expert_parallel=2,
-                stacks={}, shared_files={}, architectures=[QWEN4_ARCH])
+    plan = dict(model=str(model), topology_sha256=topo["sha256"], tensor_parallel=tp, expert_parallel=ep,
+                stacks={"router": {}} if ep > 1 else {}, shared_files={}, architectures=[QWEN4_ARCH])
     spec = dict(stage="stage4", image=QWEN4_IMAGE, plan_inputs=put("ep", plan), topology=topo, measurement={},
                 work_dir=str(tmp_path / "work"), arms=dict(gold=dict(kind="teacher", checkpoint=str(model))))
-    config = dict(ep_size=2, nodes=2, hosts=["worker-b", "worker-a"], master_addr="worker-b", master_port=31234,
+    config = dict(ep_size=ep, nodes=2, hosts=["worker-b", "worker-a"], master_addr="worker-b", master_port=31234,
                   rank=1, world_size=2, local_rank=0, env=dict(NCCL_IB_DISABLE="0"))
     monkeypatch.setattr("socket.gethostname", lambda: "worker-a.cluster")
     cwd, commit = campaign_checkout
@@ -725,9 +726,17 @@ def test_ep_job_matches_container_network_contract(tmp_path, campaign_checkout, 
     assert {"--network=host", "RANK=1", "WORLD_SIZE=2", "LOCAL_RANK=0", "MASTER_ADDR=worker-b",
             "MASTER_PORT=31234", "NCCL_IB_DISABLE=0"} <= set(command)
     assert all("NCCL_SOCKET_IFNAME" not in arg for arg in command)
-    single = put("single", plan | dict(expert_parallel=1))
+    if ep > 1:
+        with pytest.raises(ValueError, match="routed stack"):
+            jobs(dict(spec, plan_inputs=put("dense", dict(plan, stacks={}))), tmp_path, out, out, distributed=config)
+    else:
+        local = tmp_path / "local"
+        jobs(spec, tmp_path, local, local)
+        row, = campaign_json((local / "jobs.json").read_bytes())
+        assert (row["hosts"], row["tensor_parallel"]) == (1, 2) and "distributed" not in json.loads(row["argv"][4])
+    single = put("single", plan | dict(tensor_parallel=1, expert_parallel=1))
     for change, invalid in ((dict(stage="capture-routes"), config), (dict(plan_inputs=single), config),
-                            ({}, config | dict(nodes=1)), ({}, config | dict(ep_size=1)), ({}, config | dict(world_size=4))):
+                            ({}, config | dict(nodes=1)), ({}, config | dict(ep_size=3-ep)), ({}, config | dict(world_size=4))):
         with pytest.raises(ValueError, match="distributed"):
             jobs(spec | change, tmp_path, out, out, distributed=invalid)
 
@@ -1209,6 +1218,7 @@ def test_standalone_head_binds_construction_image(tmp_path, put, model_type, arc
 
 @pytest.mark.parametrize(("stage", "change", "refusal"), [
     ("stage2", "", None), ("stage2", "sidecars", None), ("stage4", "", None), ("stage4", "commit fallback", "serving commit"),
+    ("stage4", "tp2", None),
     ("stage2", "source", "serving source digest"), ("stage4", "commit", "serving commit"),
     ("stage2", "missing commit", "serving commit"), ("stage4", "contract", "not the pinned Tessera"),
     ("stage2", "mode", "TESSERA_SERVE_MODE"), ("stage4", "missing image", "different serving image"),
@@ -1277,6 +1287,9 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
                 model=str(original_model), config_sha256=config["sha256"], index_sha256=None)
     if change == "sidecars":
         plan.update(sidecar_plan(monkeypatch))
+    if change == "tp2":
+        plan["tensor_parallel"] = 2
+        monkeypatch.setenv("WORLD_SIZE", "2")
     if upgrade:
         plan["environment"] = {"capture": {"image": GLM_IMAGE}, "serving": {"image": QWEN4_PLAN_IMAGE}}
     plan_pin = put("plan", plan)
@@ -1293,15 +1306,22 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
 
     opened, begins = {}, []
     logits = torch.arange(6, dtype=torch.float32)
+    group = SimpleNamespace(rank=0, world_size=2, cpu_group=object())
 
     class Engine:
         def __init__(self, **options):
             assert options["model"] == str(checkpoint)
+            if change == "tp2":
+                assert (options["distributed_executor_backend"], options["tensor_parallel_size"]) == ("external_launcher", 2)
             assert os.environ.get("VLLM_ALLOW_INSECURE_SERIALIZATION") == "1"
 
         def apply_model(self, worker):
             assert os.environ.get("VLLM_ALLOW_INSECURE_SERIALIZATION") == "1"
             request = worker.keywords["request"]
+            if change == "tp2":
+                current.update(request)
+                if group.rank:
+                    return [peer_reply(request)]
             if request["action"] == "open":
                 opened.update(request["args"])
             if request["action"] == "begin":  # Stage 2 sends the routes of a phase with its capture forward only.
@@ -1328,7 +1348,34 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
     out = tmp_path / "out"
     out.mkdir()
     identity = code | {"contract_sha256": file_sha256hex(mounted)}
-    if stage == "stage4":
+    if change == "tp2":
+        # Run both drivers in order. Replay rank zero's real replies against rank one's private paths.
+        import torch.distributed as dist
+        spec["kind"] = "teacher"
+        name = "arm.json"
+        other = tmp_path / "peer"
+        other.mkdir()
+        current, recorded = {}, []
+        def peer_reply(request):
+            args = dict(request["args"])
+            if request["action"] == "open":
+                args["scratch"] = str(other)
+            if request["action"] == "logits":
+                args["destination"] = str(other / Path(args["destination"]).name)
+            return runtime_reply(dict(request, rank=1, args=args), lambda: 1 if request["action"] == "open" else dict(rank=1, records={}))
+        def gather(rows, local, **kwargs):
+            assert kwargs["group"] is group.cpu_group
+            if isinstance(local, tuple):
+                rows[:] = [(str(tmp_path), str(root)) for root in (out, other)]
+            elif group.rank:
+                rows[:] = [recorded.pop(0), local]
+            else:
+                recorded.append(local)
+                rows[:] = [local, peer_reply(current)]
+        monkeypatch.setattr(dist, "all_gather_object", gather)
+        monkeypatch.setattr(dist, "barrier", lambda group: None)
+        monkeypatch.setitem(sys.modules, "vllm.distributed", SimpleNamespace(get_world_group=lambda: group))
+    elif stage == "stage4":
         scope = receipt_fixture(tmp_path)["scope"]
         scope["operators"] = {BF + "_R1024/q": op_row(BF, "q", ["q"], [1024])}
         spec["kind"] = "teacher"
@@ -1367,6 +1414,12 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
     assert "VLLM_ALLOW_INSECURE_SERIALIZATION" not in os.environ
     census = campaign_json((out/name).read_bytes())
     runtime = census["runtime"]
+    if change == "tp2":
+        assert runtime["tp"] == 2 and "ep_size" not in runtime
+        assert len(read_pin(out, census["teacher_logits"])["windows"]) == 2
+        group.rank = 1
+        measure.measure_arm(stage, spec, tmp_path, other)
+        assert not recorded and not list(other.iterdir())
     assert {key: runtime[key] for key in identity} == identity and runtime["image_digest"] == digest
     # The embedding and MTP sidecars have no block operator. The probe gets the censused embedding owner (#6077).
     assert opened["names"] == dict.fromkeys(assignment, "q") and opened["manifests"].keys() == assignment.keys()
@@ -11444,7 +11497,7 @@ def test_stage4_launcher_splits_the_stage2_world_as_its_plan_does(tmp_path, monk
     topology = put("topology", {})
     plan = dict(tensor_parallel=tp, topology_sha256=topology["sha256"], shared_files={}, stacks={})
     if ep > 1:
-        plan.update(expert_parallel=ep, engine_options=dict(enable_expert_parallel=True))
+        plan.update(expert_parallel=ep, stacks={"router": {"experts": 4}}, engine_options=dict(enable_expert_parallel=True))
     for name, value in (("require_spark_host", lambda: None), ("measured_environment", lambda *a, **k: None),
                         ("serving_identity", lambda *a: ({}, {"native_extensions": []}, b"{}")),
                         ("_verify_built_extensions_in_container", lambda *a: (None, None))):

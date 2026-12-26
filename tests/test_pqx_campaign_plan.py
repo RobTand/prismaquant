@@ -367,8 +367,10 @@ def test_tessera_only_stages_refuse_pqx_plan(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match=r"wire_shard requires a tessera plan, got lane='pqx'"):
         pact_campaign_wire._encode_module(plan, {}, tmp_path, tmp_path, "cpu", DENSE, [DENSE], [K2], None, None)
     request = dict(action="open", args={})
-    with pytest.raises(ValueError, match=r"runtime measurement requires a tessera plan, got lane='pqx'"):
-        pact_runtime_measure._worker_replies(None, plan, request, group=SimpleNamespace(world_size=1))
+    for tp, world in ((1, 1), (2, 2)):
+        with pytest.raises(ValueError, match=r"runtime measurement requires a tessera plan, got lane='pqx'"):
+            pact_runtime_measure._worker_replies(
+                None, dict(plan, tensor_parallel=tp, expert_parallel=1), request, group=SimpleNamespace(world_size=world))
     reply = runtime_reply(dict(request, rank=0), lambda: 0)
     llm = SimpleNamespace(apply_model=lambda worker: [reply])
     assert pact_runtime_measure._worker_replies(llm, plan, request) == [0]

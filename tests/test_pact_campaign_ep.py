@@ -35,6 +35,127 @@ def test_external_ep_executor_preserves_tensor_geometry():
         assert legacy["distributed_executor_backend"] == backend and "data_parallel_size" not in legacy
 
 
+@pytest.mark.parametrize("stacks", [{}, {"router": {}}])
+def test_external_tp_workers_use_tensor_ranks_without_expert_maps(monkeypatch, stacks):
+    import sys
+    from types import SimpleNamespace
+    import torch.distributed as dist
+    from tools import pact_runtime_measure as measure
+
+    plan = dict(tensor_parallel=2, stacks=stacks, shared_files={})
+    spec = dict(checkpoint="/weights")
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    options = measure.serving_options(plan, spec)
+    assert (options["distributed_executor_backend"], options["tensor_parallel_size"]) == ("external_launcher", 2)
+    assert not options.keys() & {"enable_expert_parallel", "data_parallel_size"}
+    for backend in ("mp", "uni"):
+        with pytest.raises(ValueError, match="external_launcher"):
+            measure.serving_options(plan, dict(spec, engine_options=dict(distributed_executor_backend=backend)))
+    monkeypatch.setenv("WORLD_SIZE", "3")
+    with pytest.raises(ValueError, match="world size"):
+        measure.serving_options(plan, spec)
+    monkeypatch.delenv("WORLD_SIZE")
+    assert measure.serving_options(plan, spec)["distributed_executor_backend"] == "mp"
+    external = dict(spec, engine_options=dict(distributed_executor_backend="external_launcher"))
+    assert measure.serving_options(plan, external)["distributed_executor_backend"] == "external_launcher"
+
+    group = SimpleNamespace(world_size=2, cpu_group=object())
+    monkeypatch.setitem(sys.modules, "vllm.distributed", SimpleNamespace(get_tensor_model_parallel_rank=lambda: rank))
+    def probe():
+        return SimpleNamespace(_prismaquant_pact_probe=SimpleNamespace(rank=rank, inventory=lambda label: (rank, label)))
+    def apply(worker):
+        nonlocal rank, peer
+        rank = 1
+        peer = worker(probe())
+        rank = 0
+        return [worker(probe())]
+    def gather(out, local, group):
+        out[:] = [peer, local] if swapped else [local, peer]
+    monkeypatch.setattr(dist, "all_gather_object", gather)
+    rank, peer = 0, None
+    request = dict(action="inventory", sequence=2, args=dict(labels=["q", "rank1/q"]), campaign_sha256="a" * 64)
+    llm = SimpleNamespace(apply_model=apply)
+    swapped = False
+    assert measure._worker_replies(llm, plan, request, group) == [(0, "q"), (1, "rank1/q")]
+    swapped = True
+    with pytest.raises(ValueError, match="different runtime request"):
+        measure._worker_replies(llm, plan, request, group)
+
+
+@pytest.mark.parametrize("rank, fault, expected", [
+    (0, ValueError, ["open", "serve"]), (1, SystemExit, ["open", "serve"]),
+    (1, None, ["open", "serve", "close"]), (None, ValueError, ["open", "serve", "close"]),
+])
+def test_measure_arm_closes_only_when_workers_can_join(tmp_path, monkeypatch, rank, fault, expected):
+    import sys
+    from importlib import metadata
+    from types import SimpleNamespace
+    import torch
+    from prismaquant.digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
+    from prismaquant.pact_campaign_io import INDEX, runtime_reply, write
+    from tools import pact_runtime_measure as measure
+
+    model = tmp_path / "model"
+    shard = _table_checkpoint(model, False)
+    topology = write(tmp_path, "topology", b"{}")
+    plan = dict(tensor_parallel=2, expert_parallel=1, shared_files={}, model=str(model),
+                topology_sha256=topology["sha256"], config_sha256=file_sha256hex(model / "config.json"),
+                index_sha256=file_sha256hex(model / INDEX))
+    spec = dict(kind="teacher", image="test", checkpoint=str(model), topology=topology,
+                plan_inputs=write(tmp_path, "plan", codec.encoded(plan)),
+                source_files=write(tmp_path, "source", codec.encoded({shard.name: file_sha256hex(shard)})))
+    monkeypatch.setattr(measure, "require_spark_host", lambda: None)
+    monkeypatch.setattr(measure, "serving_identity", lambda *a: ({}, {"native_extensions": []}, b"{}"))
+    monkeypatch.setattr(measure, "measured_environment", lambda *a, **kw: None)
+    monkeypatch.setattr(measure, "_verify_built_extensions_in_container", lambda *a: (None, None))
+    monkeypatch.setattr("prismaquant.pact_campaign_io.readonly_files", lambda paths: None)
+    version = metadata.version
+    monkeypatch.setattr(metadata, "version", lambda name: "test" if name == "vllm" else version(name))
+    actions, replies = [], []
+
+    def apply(worker):
+        request = worker.keywords["request"]
+        actions.append(request["action"])
+        replies[:] = [runtime_reply(dict(request, rank=r), lambda: r) for r in range(2)]
+        return replies if rank is None else [replies[rank]]
+
+    def gather(rows, local, group):
+        rows[:] = [local, local] if isinstance(local, tuple) else replies
+
+    def engine(**options):
+        assert options["distributed_executor_backend"] == ("mp" if rank is None else "external_launcher")
+        return SimpleNamespace(apply_model=apply)
+
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(LLM=engine, SamplingParams=dict))
+    if rank is None:
+        monkeypatch.delenv("WORLD_SIZE", raising=False)
+        monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    else:
+        group = SimpleNamespace(rank=rank, world_size=2, cpu_group=object())
+        monkeypatch.setenv("WORLD_SIZE", "2")
+        monkeypatch.setitem(sys.modules, "vllm.distributed", SimpleNamespace(get_world_group=lambda: group))
+        monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+
+    error = fault("teacher failed") if fault else None
+
+    def serve(*args, **kwargs):
+        actions.append("serve")
+        if error:
+            raise error
+
+    monkeypatch.setattr("prismaquant.pact_campaign_gold.served_arm", serve)
+    if fault:
+        with pytest.raises(fault) as caught:
+            measure._measure_arm("stage4", spec, tmp_path, tmp_path)
+        assert caught.value is error
+    else:
+        try:
+            raise LookupError
+        except LookupError:  # A caller's exception must not suppress a successful close.
+            measure._measure_arm("stage4", spec, tmp_path, tmp_path)
+    assert actions == expected
+
+
 def test_collect_external_workers_and_reject_unattested_experts(monkeypatch):
     import torch.distributed as dist
     from types import SimpleNamespace
