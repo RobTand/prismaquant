@@ -394,12 +394,25 @@ def _partial_plane(record, *, space) -> dict:
 
 # -- the join ------------------------------------------------------------------
 
+def map_in_order(function, items) -> list:
+    """``[function(item), ...]``, the items together on the I/O module's threads.
+
+    The results and the first refusal are the serial loop's: they are read in
+    item order, and a refusal cancels and joins the items behind it.
+    """
+    from .io_engine import ENGINE, ordered_io_windows
+
+    return [value for _item, value in ordered_io_windows(
+        items, lambda pool, item: pool.submit(function, item).result, ENGINE.width)]
+
+
 def join_split_checkpoint(space, boundary: int, *, n_probes: int, n_batches: int) -> dict:
     """Publish checkpoint ``boundary`` from every range's partial; returns its record.
 
     The partials must tile ``0 .. n_batches`` with no gap and no overlap,
     carry one session, and together hold every ``(probe, batch)`` of the
-    ``n_probes x n_batches`` plane. The record is the one a single owner
+    ``n_probes x n_batches`` plane. Distinct partials are read and verified
+    together once their ranges tile. The record is the one a single owner
     seals: the rows of every partial in name order, one pack whose members
     are every partial's members in name order, byte for byte, and the
     manifest serialization the writer uses.
@@ -414,7 +427,6 @@ def join_split_checkpoint(space, boundary: int, *, n_probes: int, n_batches: int
     boundary = int(boundary)
     partials = _partial_ranges(space, boundary)
     expected = 0
-    records = []
     for start, stop, directory in partials:
         if start != expected:
             raise ChainSplitRefused(
@@ -422,12 +434,21 @@ def join_split_checkpoint(space, boundary: int, *, n_probes: int, n_batches: int
                 f"{'gap' if start > expected else 'overlap'} at {min(start, expected)}")
         if not (directory / "checkpoint.json").is_file():
             raise ChainSplitRefused(f"partial {directory} is not sealed")
-        records.append(read_partial(directory, boundary=boundary))
         expected = stop
     if expected != int(n_batches):
         raise ChainSplitRefused(
             f"the partials at boundary {boundary} cover samples 0:{expected}, "
             f"not 0:{n_batches}")
+
+    def verified(directory):
+        """One partial's record and ``(name, member, sha256)`` rows."""
+        record = read_partial(directory, boundary=boundary)
+        payload = Path(record["shared_state_entries"][0]["path"]).read_bytes()
+        return record, [(name, member, bytes_sha256hex(member))
+                        for name, member in unpack_shared_states(payload)]
+
+    parts = map_in_order(verified, [directory for _, _, directory in partials])
+    records = [record for record, _ in parts]
     sessions = {DIRECT_ASCII_SPACED_LAX.text(record["session"]) for record in records}
     if len(sessions) != 1:
         # Not an identity gate: a checkpoint record carries one session and
@@ -456,26 +477,23 @@ def join_split_checkpoint(space, boundary: int, *, n_probes: int, n_batches: int
         raise ChainSplitRefused(
             f"the partials at boundary {boundary} miss {len(missing)} of the "
             f"{n_probes} x {n_batches} cotangents, first {missing[:4]}")
-    payloads = [Path(record["shared_state_entries"][0]["path"]).read_bytes()
-                for record in records]
-    members = sorted((member for payload in payloads
-                      for member in unpack_shared_states(payload)),
+    members = sorted((member for _, rows in parts for member in rows),
                      key=lambda member: member[0])
-    names = [name for name, _ in members]
+    names = [name for name, _, _ in members]
     if len(set(names)) != len(names):
         raise ChainSplitRefused(
             f"the partials at boundary {boundary} repeat a shared state")
 
     index, offset = [], 0
-    for name, member in members:
+    for name, member, sha256 in members:
         index.append({"name": name, "offset": offset, "bytes": member.nbytes,
-                      "sha256": bytes_sha256hex(member)})
+                      "sha256": sha256})
         offset += member.nbytes
     encoded = _shared_state_pack_index(index)
     trailer = _shared_state_pack_trailer(len(encoded))
 
     def body(sink):
-        for _name, member in members:
+        for _name, member, _sha256 in members:
             sink.write(member)
         sink.write(encoded)
         sink.write(trailer)

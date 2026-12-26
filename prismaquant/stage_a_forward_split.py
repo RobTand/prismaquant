@@ -205,6 +205,41 @@ def write_fragment(space, samples, *, session: dict, boundary_entries: dict) -> 
 
 # -- the join ------------------------------------------------------------------
 
+def _checked_fragment(space, samples, *, session, boundaries) -> dict:
+    """One range's boundary entry records, each held to its global batch and its file."""
+    start, stop = samples
+    path = fragment_path(space, start, stop)
+    try:
+        document = json.loads(path.read_bytes())
+    except (OSError, ValueError) as exc:
+        raise ForwardSplitRefused(f"range {start}:{stop} wrote no entry records") from exc
+    if (document.get("schema") != FRAGMENT_SCHEMA
+            or document.get("samples") != [start, stop]
+            or document.get("session") != session):
+        raise ForwardSplitRefused(f"{path} is not range {start}:{stop}'s record of this run")
+    fragment = document.get("boundary_entries")
+    if not isinstance(fragment, dict) or set(fragment) != boundaries:
+        raise ForwardSplitRefused(f"{path} does not name every forward boundary")
+    for boundary, rows in fragment.items():
+        if len(rows) != stop - start:
+            raise ForwardSplitRefused(
+                f"{path} names {len(rows)} entries at boundary {boundary}, not {stop - start}")
+        for batch, row in zip(range(start, stop), rows):
+            identity = row["metadata"]["identity"]
+            if (identity["session"] != session or identity["kind"] != "boundary"
+                    or identity["coordinates"] != {"batch": batch, "boundary": int(boundary),
+                                                   "probe": None}):
+                raise ForwardSplitRefused(
+                    f"{path} names {row['name']} for batch {batch} at boundary {boundary}")
+            try:
+                size = Path(row["path"]).stat().st_size
+            except OSError as exc:
+                raise ForwardSplitRefused(f"{row['path']} is missing") from exc
+            if size != int(row["file_bytes"]):
+                raise ForwardSplitRefused(f"{row['path']} is not the size its record names")
+    return fragment
+
+
 def join_forward_split(space) -> dict:
     """Publish the tail checkpoint and the chain state; returns the join receipt.
 
@@ -217,7 +252,7 @@ def join_forward_split(space) -> dict:
     """
     from .joint_adjoint_checkpoints import checkpoint_directory
     from .stage_a_chain_resume import build_chain_state, chain_state_path, write_chain_state
-    from .stage_a_chain_split import join_split_checkpoint
+    from .stage_a_chain_split import join_split_checkpoint, map_in_order
 
     space = Path(space)
     prep = read_prep_record(space)
@@ -245,36 +280,9 @@ def join_forward_split(space) -> dict:
                 f"range {start}:{stop}'s owner is {status.get('status')!r}, not a "
                 "complete owner of this run's generation")
     entries = {str(boundary): [] for boundary in range(num_layers)}
-    for start, stop in ranges:
-        path = fragment_path(space, start, stop)
-        try:
-            document = json.loads(path.read_bytes())
-        except (OSError, ValueError) as exc:
-            raise ForwardSplitRefused(f"range {start}:{stop} wrote no entry records") from exc
-        if (document.get("schema") != FRAGMENT_SCHEMA
-                or document.get("samples") != [start, stop]
-                or document.get("session") != session):
-            raise ForwardSplitRefused(f"{path} is not range {start}:{stop}'s record of this run")
-        fragment = document.get("boundary_entries")
-        if not isinstance(fragment, dict) or set(fragment) != set(entries):
-            raise ForwardSplitRefused(f"{path} does not name every forward boundary")
-        for boundary, rows in fragment.items():
-            if len(rows) != stop - start:
-                raise ForwardSplitRefused(
-                    f"{path} names {len(rows)} entries at boundary {boundary}, not {stop - start}")
-            for batch, row in zip(range(start, stop), rows):
-                identity = row["metadata"]["identity"]
-                if (identity["session"] != session or identity["kind"] != "boundary"
-                        or identity["coordinates"] != {"batch": batch, "boundary": int(boundary),
-                                                       "probe": None}):
-                    raise ForwardSplitRefused(
-                        f"{path} names {row['name']} for batch {batch} at boundary {boundary}")
-                try:
-                    size = Path(row["path"]).stat().st_size
-                except OSError as exc:
-                    raise ForwardSplitRefused(f"{row['path']} is missing") from exc
-                if size != int(row["file_bytes"]):
-                    raise ForwardSplitRefused(f"{row['path']} is not the size its record names")
+    for fragment in map_in_order(
+            lambda samples: _checked_fragment(space, samples, session=session,
+                                              boundaries=set(entries)), ranges):
         for boundary, rows in fragment.items():
             entries[boundary].extend(rows)
     tail = join_split_checkpoint(space, num_layers, n_probes=int(prep["n_probes"]),
