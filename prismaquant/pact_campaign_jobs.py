@@ -891,7 +891,7 @@ def teacher_mode(arm, measurement, plan):
     return mode
 
 
-def streamed_teacher(arm, measurement, plan):
+def is_streamed_teacher(arm, measurement, plan):
     return arm.get("kind") == "teacher" and teacher_mode(arm, measurement, plan) == TEACHER_REFERENCE_MODES[1]
 
 
@@ -1323,7 +1323,7 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
                     "Use fewer layers per shard or move the wires to a safe shared directory.")
         job = write(output, f"{name}.json", codec.encoded(payload))
         row = job_row(name, job, results, placement=placement, image=row_image, tensor_parallel=ranks)
-        if stage == "stage4" and streamed_teacher(inputs, common, plan):
+        if stage == "stage4" and is_streamed_teacher(inputs, common, plan):
             require(distributed is None, "a streamed teacher cannot use distributed serving")
             row.update(hosts=1, tensor_parallel=1)
         elif serving and "expert_parallel" in plan:

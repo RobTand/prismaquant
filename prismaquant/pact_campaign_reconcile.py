@@ -35,7 +35,7 @@ from .pact_campaign_io import (
     INTERNAL_PIN_KEYS, TEACHER_REFERENCE_MODES as TEACHER_MODES, owns_lookup, resource_refusal, shard_suffix, verify_pin, write,
 )
 from .pact_campaign_jobs import capture_draw, capture_groups, capture_ready_records, distributed_options, held_reads
-from .pact_campaign_jobs import streamed_teacher, teacher_mode as _teacher_mode
+from .pact_campaign_jobs import is_streamed_teacher, teacher_mode as _teacher_mode
 from .pact_campaign_jobs import CAPTURE_GROUP_SCHEMA, CAPTURE_READY_SCHEMA, _place_shard, capture_owners, join_wire_catalog, wire_catalog_records, world_size
 from .fleet_defaults import BUILTIN_FLEET
 from .io_engine import ordered_map
@@ -538,7 +538,7 @@ def _serving_request(docs, request):
     if "distributed" in docs.get("execution", {}):
         plan = docs["plan"]
         arm, = request["arms"].values()
-        if streamed_teacher(arm, request["measurement"], plan):
+        if is_streamed_teacher(arm, request["measurement"], plan):
             return request
         request["distributed"] = distributed_options(docs["execution"]["distributed"],
                                                      plan.get("expert_parallel", 1), degree=world_size(plan))
@@ -1507,7 +1507,7 @@ def _measure(run_stage, stage, spec, output):
     if stage in ("measure", "stage4"):
         plan = _doc(request["plan_inputs"])
         arm, = spec["arms"].values()
-        if stage != "stage4" or not streamed_teacher(arm, spec["measurement"], plan):
+        if stage != "stage4" or not is_streamed_teacher(arm, spec["measurement"], plan):
             degree = world_size(plan, spec["measurement"], arm)
     require(degree == nodes, "wrong multi-device plan")
     if nodes > 1:
