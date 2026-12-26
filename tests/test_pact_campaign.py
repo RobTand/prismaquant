@@ -11852,3 +11852,145 @@ def test_rco_campaign_stage(tmp_path):
     campaign_main(["rco", str(path), str(out)])
     assert campaign_json((out / "assignment.json").read_bytes()) == {"a": "left"}
     assert campaign_json((out / "rco_receipt.json").read_bytes())["hard_dp_cost"] == 1
+
+
+@pytest.mark.parametrize("source", ["files", "flags", "spec", "inline", "over", "hash", "partial", "conflict"])
+def test_rco_campaign_pricing(tmp_path, put, source, capsys):
+    # Hand-written JSON checks the external format independently of the plan writer.
+    lane = [["unit", "x"]]
+    menu = [dict(assignment=[["a", name]], loss=7, wire=wire, resident=[4], scratch_peak=[2],
+                 activation_peak=[1], needs=[], block_ticks=[6], entry=lane, exit=lane)
+            for name, wire in (("left", 1), ("right", 3))]
+    plan = put("plan", dict(schema="prismaquant.pact_priced_plan.v1", blocks=[menu], edges=[], ticks_per_ms=8, loss_scale=3,
+                            fixed_ids=[], first_use=[], checkpoint_ticks=[[[], [2]]], fixed_wire=2,
+                            fixed_resident=[3], phase_weights=[[1, 2]], scope_digest="scope", tuple_extensions=0,
+                            placement=dict(fixed=[1], charge_activation=True, non_step_peak=None,
+                                           pool_gross=None, scratch_overlap=None, activation_overlap=None)))
+    limits = dict(wire=3, resident=[7], placement=[11], latency=4, ticks_per_ms=8)
+    caps = put("caps", limits)
+    catalog = put("catalog", dict(groups=["a"], candidate_formats=["left", "right"], costs=[[1, 3]],
+                                  scope_digest="scope"))
+    spec = dict(catalog=catalog, target=2, config=dict(steps=1, gumbel_noise=False),
+                forward_factory=f"{__name__}:_rco_forward")
+    pins = dict(catalog=catalog)
+    flags = []
+    if source in ("spec", "inline", "conflict"):
+        spec["plan"] = pins["plan"] = plan
+        spec["caps"] = caps if source == "spec" else limits
+        if source == "spec":
+            pins["caps"] = caps
+    else:
+        flags = ["--plan", "plan", "--plan-sha256", plan["sha256"]]
+        pins["plan"] = dict(path="plan", sha256=plan["sha256"])
+    if source in ("files", "hash", "partial", "conflict"):
+        flags += ["--caps", "caps", "--caps-sha256", "0"*64 if source == "hash" else caps["sha256"]]
+        pins["caps"] = dict(path="caps", sha256=caps["sha256"])
+        if source == "partial":
+            flags = flags[:-2]
+    elif source in ("flags", "over"):
+        flags += ["--wire-cap-bytes", "3", "--resident-cap-bytes", "7", "--placement-cap-bytes",
+                  "10" if source == "over" else "11", "--latency-cap-ticks", "4", "--ticks-per-ms", "8"]
+    put("spec", spec)
+    out = tmp_path / "result"
+    argv = ["rco", str(tmp_path / "spec"), str(out), *flags]
+    errors = dict(over="exceeds PACT caps", hash="SHA-256 mismatch", partial="must occur together",
+                  conflict="duplicate caps")
+    if source in errors:
+        with pytest.raises(SystemExit) as error:
+            campaign_main(argv)
+        assert error.value.code == 2 and errors[source] in capsys.readouterr().err
+        assert not out.exists()
+        return
+    campaign_main(argv)
+    receipt = campaign_json((out / "rco_receipt.json").read_bytes())
+    assert receipt["repricing_verified"] is True
+    assert receipt["plan_scope_digest"] == receipt["catalog_scope_digest"] == "scope"
+    assert (receipt["plan_ticks_per_ms"], receipt["plan_loss_scale"], receipt["plan_sha256"]) == (8, 3, plan["sha256"])
+    assert receipt["pins"] == pins and receipt["plan_caps"] == limits
+    assert receipt["repriced_totals"] == dict(wire=3, loss=7, resident_by_rank=[7],
+                                               placement_by_rank=[11], workload_ticks=4)
+
+
+@pytest.mark.parametrize("flag", ["--plan", "--plan-sha256", "--caps", "--caps-sha256", "--wire-cap-bytes",
+                                  "--resident-cap-bytes", "--placement-cap-bytes", "--latency-cap-ticks", "--ticks-per-ms"])
+def test_rco_flags_are_stage_specific(tmp_path, capsys, flag):
+    with pytest.raises(SystemExit) as error:
+        campaign_main(["solve", str(tmp_path / "spec"), str(tmp_path / "out"), flag, "1"])
+    assert error.value.code == 2 and flag in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flag", ["--pl", "--wire-cap"])
+def test_rco_refuses_abbreviations(tmp_path, capsys, flag):
+    with pytest.raises(SystemExit) as error:
+        campaign_main(["rco", str(tmp_path / "spec"), str(tmp_path / "out"), flag, "1"])
+    assert error.value.code == 2 and f"unrecognized arguments: {flag}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("state", ["empty", "full", "dangling"])
+def test_rco_refuses_existing_output_before_factory(tmp_path, put, monkeypatch, capsys, state):
+    factory = Mock(side_effect=_rco_forward)
+    monkeypatch.setattr(sys.modules[__name__], "_rco_forward", factory)
+    catalog = put("catalog", dict(groups=["a"], candidate_formats=["left", "right"], costs=[[1, 3]]))
+    put("spec", dict(catalog=catalog, target=2, config=dict(steps=1), forward_factory=f"{__name__}:_rco_forward"))
+    out = tmp_path / "out"
+    if state == "dangling":
+        out.symlink_to(tmp_path / "missing")
+    else:
+        out.mkdir()
+        if state == "full":
+            (out / "keep").write_text("keep")
+    with pytest.raises(SystemExit) as error:
+        campaign_main(["rco", str(tmp_path / "spec"), str(out)])
+    assert error.value.code == 2 and f"output exists at {out}" in capsys.readouterr().err
+    factory.assert_not_called()
+
+
+def test_rco_caps_must_use_the_plan_tick_scale(tmp_path, put, monkeypatch, capsys):
+    from dataclasses import asdict
+    from prismaquant.pact_v2_binder import _bind_case, WorkloadCaps
+    from tests.pact_v2_fixtures import D, historical_frontier_inputs, pin
+
+    inputs = historical_frontier_inputs(tmp_path)
+    schedule = json.loads(inputs["schedule"].path.read_bytes())
+    for option, ms in zip(schedule["blocks"][0], ("0.09", "0.07")):
+        option["phase_ms"][D] = ms
+    inputs["schedule"] = pin(tmp_path, "timed", schedule)
+
+    def bind(ms):
+        return _bind_case(**dict(inputs, caps=WorkloadCaps(100, None, None, ms))).binding.problem
+
+    a, b = bind("0.05"), bind("0.0500000000001")
+    assert a.plan.scope_digest == b.plan.scope_digest
+    assert (a.ticks_per_ms, b.ticks_per_ms) == (1_000_000, 10_000_000_000_000)
+    plan = a.plan
+    options = plan.blocks[0]
+    priced = put("plan", dict(schema="prismaquant.pact_priced_plan.v1", ticks_per_ms=a.ticks_per_ms,
+        loss_scale=a.loss_scale, scope_digest=plan.scope_digest, phase_weights=[[1, 1]], tuple_extensions=0,
+        blocks=[[dict(asdict(o), needs=list(o.needs)) for o in options]], edges=[], placement=asdict(plan.placement),
+        fixed_ids=[], first_use=list(plan.first_use.items()), fixed_wire=0, fixed_resident=[0],
+        checkpoint_ticks=[[list(k), v] for k, v in plan.checkpoint_ticks.items()]))
+    catalog = put("catalog", dict(scope_digest=plan.scope_digest, groups=["x"], costs=[[1, 0]],
+                                  candidate_formats=[o.assignment[0][1] for o in options]))
+    spec = dict(plan=priced, catalog=catalog, target=0.5, config=dict(steps=1), forward_factory=f"{__name__}:_rco_forward")
+    factory = Mock(side_effect=_rco_forward)
+    monkeypatch.setattr(sys.modules[__name__], "_rco_forward", factory)
+    out = tmp_path / "out"
+
+    def run(name, **changes):
+        put(name, spec | changes)
+        return ["rco", str(tmp_path / name), str(out)]
+
+    wrong = dict(asdict(b.caps), ticks_per_ms=b.ticks_per_ms)
+    flags = ["--wire-cap-bytes", "100", "--latency-cap-ticks", str(b.caps.latency), "--ticks-per-ms", str(b.ticks_per_ms)]
+    for args in (run("pinned", caps=put("caps", wrong)), run("inline", caps=wrong), run("flags") + flags):
+        with pytest.raises(SystemExit) as error:
+            campaign_main(args)
+        assert error.value.code == 2 and "caps ticks_per_ms" in capsys.readouterr().err
+        assert not out.exists()
+    factory.assert_not_called()
+    right = dict(asdict(a.caps), ticks_per_ms=a.ticks_per_ms)
+    with pytest.raises(SystemExit) as error:
+        campaign_main(run("over", caps=right))
+    assert error.value.code == 2 and "20000" in capsys.readouterr().err and not out.exists()
+    campaign_main(run("exact", caps=dict(right, latency=70_000)))
+    assert campaign_json((out / "rco_receipt.json").read_bytes())["repriced_totals"]["workload_ticks"] == 70_000
