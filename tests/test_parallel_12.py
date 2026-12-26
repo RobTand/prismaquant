@@ -1000,3 +1000,122 @@ def test_tokenization_stops_within_one_batch_of_the_last_window(monkeypatch):
     alone = _OneByOne(tokenizer)
     calibration_data._sample_token_windows_from_texts(texts, alone, 10, 5, seed=1)
     assert alone.calls == 10
+
+
+# -- the parallel recache -------------------------------------------------------------
+
+def _replica():
+    from prismaquant.production_weight_cache import ProductionWeightCache
+    return _TinyChain(), ProductionWeightCache(
+        weights={("l1", "NVFP4"): 3.0 * torch.eye(32)}, levers={"gptq": True, "scale_sweep": True},
+        activation_max_abs={"l1": 2.0, "l2": 2.0})
+
+
+class _Siblings:
+    """A profile that serves ``l1`` and ``l2`` as one fused unit."""
+
+    def fused_sibling_group(self, name):
+        return "unit" if name in ("l1", "l2") else None
+
+
+@pytest.mark.parametrize("microbatch", [1, 2])
+def test_recache_replicas_reduce_to_the_serial_maxima(microbatch):
+    from prismaquant.production_recache import measure_production_activation_max_abs as measure
+    calibration = torch.tensor([[0, 0], [2, 3], [0, 1], [3, 0], [1, 1]])
+    assignment = {"l1": "NVFP4", "l2": "BF16"}
+    options = dict(include_activation_quant=False, microbatch_size=microbatch, progress=False)
+    model, cache = _replica()
+    want = measure(model, calibration, assignment, cache, **options)
+    assert want == {"l1": 2.0, "l2": 6.0}
+    for count, map_fn in ((2, threaded_map(2)), (3, reversed_map), (9, reversed_map)):
+        model, cache = _replica()
+        assert measure(model, calibration, assignment, cache, **options, map_fn=map_fn,
+                       replicas=[_replica() for _ in range(count - 1)]) == want
+    with pytest.raises(ValueError, match="its own model and its own cache"):
+        measure(model, calibration, assignment, cache, **options, replicas=[(_TinyChain(), cache)])
+
+
+def test_the_reduction_unifies_aliases_seen_in_different_parts():
+    from prismaquant.production_recache import reduce_activation_max_abs
+    parts = [{"l1": 3.0, "other": 1.0}, {"l2": 5.0, "other": 0.5}, {"dead": 0.0}]
+    for order in (parts, parts[::-1]):
+        assert reduce_activation_max_abs(order, profile=_Siblings()) == {"l1": 5.0, "l2": 5.0, "other": 1.0}
+    assert reduce_activation_max_abs(parts) == {"l1": 3.0, "l2": 5.0, "other": 1.0}
+
+
+def test_max_abs_parts_join_only_one_recache_that_they_tile(tmp_path):
+    from prismaquant.production_recache import (
+        join_max_abs_parts, measure_production_activation_max_abs, recache_production_weight_cache)
+    calibration = torch.tensor([[0, 0], [2, 3], [0, 1], [3, 0], [1, 1]])
+    assignment = {"l1": "NVFP4", "l2": "BF16"}
+    options = dict(include_activation_quant=False, microbatch_size=2, progress=False)
+    identity = {"samples": 5, "microbatch_size": 2, "calibration": calibration_data_hash(calibration)}
+
+    def part(start, stop, **change):
+        path = tmp_path / f"part-{start}-{stop}-{len(change)}.json"
+        maxima = measure_production_activation_max_abs(
+            _replica()[0], calibration[start:stop], assignment, _replica()[1], **options)
+        path.write_text(json.dumps({"identity": {**identity, **change}, "samples": [start, stop], "max_abs": maxima}))
+        return path
+
+    paths = [part(4, 5), part(0, 2), part(2, 4)]
+    model, whole = _replica()
+    want = recache_production_weight_cache(model, calibration, assignment, whole, **options)
+    joined = join_max_abs_parts(paths, identity=identity)
+    assert joined == want
+    _model, cache = _replica()
+    assert recache_production_weight_cache(None, calibration, assignment, cache, max_abs=joined, **options) == want
+    assert cache.activation_max_abs == whole.activation_max_abs and cache.metadata == whole.metadata
+    for bad, message in (([*paths, paths[0]], "overlap"), (paths[:2], "do not tile"),
+                         ([part(0, 3), part(3, 5)], "not whole read windows"),
+                         ([*paths[:2], part(2, 4, calibration="0" * 32)], "another recache")):
+        with pytest.raises((ValueError, RuntimeError), match=message):
+            join_max_abs_parts(bad, identity=identity)
+
+
+def test_the_recache_cli_measures_ranges_and_applies_them_without_a_model(
+        owned_root, monkeypatch, source_checkpoints):
+    import pickle
+    from prismaquant import build_production_cache as producer, gpu_guard, perturbed_x_cache, production_recache
+    from prismaquant import streaming_model
+    root, weights = source_checkpoints[False]
+    intake_setup(owned_root, monkeypatch)
+    tokens = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8], [4, 3, 2, 1]])
+    monkeypatch.setattr(calibration_data, "load_calibration", lambda *args, **kwargs: tokens)
+    monkeypatch.setattr(producer, "require_cuda_hot_path", gpu_guard.require_cuda_hot_path)
+    monkeypatch.setattr(producer, "_load_cache_calibration", lambda *_: tokens)
+    monkeypatch.setattr(streaming_model, "mem_available_bytes", lambda: 4 << 30)
+    monkeypatch.setenv("PREFETCH_WORKERS", "1")
+    key = next(name for name in weights if name.endswith(".self_attn.o_proj.weight"))
+    owner = key.removesuffix(".weight")
+    assignment, acts, raw = owned_root / "assignment.json", owned_root / "act", owned_root / "raw.pkl"
+    assignment.write_text(json.dumps({owner: "FP8_E4M3"}))
+    acts.mkdir()
+    torch.save({"inputs": torch.ones(4, weights[key].shape[1]), "name": owner},
+               acts / (owner.replace(".", "__") + ".pt"))
+    assert producer.main([
+        "--model", str(root), "--streaming", "--formats", "FP8_E4M3", "--enable", "none", "--render-scope",
+        "assignment", "--render-layer-config", str(assignment), "--output", str(raw),
+        "--activation-cache-dir", str(acts), "--cache-dir", str(owned_root / "weights")]) == 0
+
+    def recache(tag, *extra):
+        output = owned_root / f"{tag}.out"
+        assert production_recache.main([
+            "--model", str(root), "--layer-config", str(assignment), "--device", "cpu", "--no-write-sidecar",
+            "--production-weight-cache", str(raw), "--output", str(output),
+            "--work-root", str(owned_root / f"work-{tag}"), *extra]) == 0
+        return output
+
+    whole = pickle.loads(recache("whole").read_bytes())
+    parts = [recache(f"part-{start}", "--sample-range", f"{start}:{stop}") for start, stop in ((2, 3), (0, 2))]
+    assert [json.loads(part.read_text())["samples"] for part in parts] == [[2, 3], [0, 2]]
+    with monkeypatch.context() as patch:
+        patch.setattr(perturbed_x_cache, "load_text_model_under_work_root",
+                      lambda *args, **kwargs: pytest.fail("the join loaded a model"))
+        joined = pickle.loads(recache("joined", "--max-abs-parts", *map(str, parts)).read_bytes())
+        with pytest.raises(RuntimeError, match="do not tile"):
+            recache("gap", "--max-abs-parts", str(parts[0]))
+        with pytest.raises(ValueError, match="another recache"):
+            recache("changed", "--no-activation-quant", "--max-abs-parts", *map(str, parts))
+    assert joined.activation_max_abs == whole.activation_max_abs and joined.activation_max_abs[owner] > 0
+    assert joined.metadata == whole.metadata and joined.weights == whole.weights

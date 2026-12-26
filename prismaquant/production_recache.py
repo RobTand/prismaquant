@@ -8,6 +8,7 @@ perturbed-X measurement.
 """
 from __future__ import annotations
 
+import json
 import math
 import pickle
 import tempfile
@@ -169,6 +170,30 @@ def preload_production_cache_for_assignment(
     return stats
 
 
+def reduce_activation_max_abs(parts, *, profile=None) -> dict[str, float]:
+    """The elementwise maxima of disjoint calibration parts, aliases unified last.
+
+    A maximum is exact under any split and order. The unification runs again
+    here: two siblings can be observed in different parts.
+    """
+    reduced: dict[str, float] = {}
+    for part in parts:
+        for qname, value in part.items():
+            reduced[qname] = max(reduced.get(qname, 0.0), float(value))
+    return _unify_fused_max_abs(reduced, profile=profile)
+
+
+def _microbatch_slices(calibration_data, microbatch_size, workers) -> list:
+    """The calibration in at most ``workers`` contiguous parts of whole microbatches."""
+    if workers < 2 or isinstance(calibration_data, Mapping):
+        return [calibration_data]  # a mapping is one forward
+    from prismaquant.stage_a_chain_split import even_ranges
+    size = max(1, int(microbatch_size)) if isinstance(calibration_data, torch.Tensor) else 1
+    rows = len(calibration_data)
+    return [calibration_data[start:stop] for start, stop in
+            even_ranges(rows, size, max(1, min(workers, -(-rows // size))))]
+
+
 @torch.no_grad()
 def measure_production_activation_max_abs(
     model: nn.Module,
@@ -185,8 +210,15 @@ def measure_production_activation_max_abs(
     require_preload: bool = False,
     progress: bool = True,
     temp_parent: str | Path | None = None,
+    replicas=(),
+    map_fn=map,
 ) -> dict[str, float]:
     """Measure activation max-abs under quantized upstream weights.
+
+    ``replicas`` are further ``(model, production_weight_cache)`` pairs, each
+    on its own device: a cache's LRU has no lock, so no two share one. The
+    microbatches split between the pairs, ``map_fn`` (an executor's ``map``)
+    runs them together, and the maxima are reduced.
 
     ``assignment`` must be the concrete production assignment that will be
     exported.  Candidate caches with multiple possible formats per Linear are
@@ -199,51 +231,58 @@ def measure_production_activation_max_abs(
         return {}
 
     started = time.monotonic()
-    device = _model_device(model)
     cal_hash = calibration_data_hash(calibration_data)
-    if preload_production_cache:
-        preload_production_cache_for_assignment(
-            production_weight_cache,
-            assignment,
-            max_resident_bytes=preload_max_bytes,
-            max_workers=preload_max_workers,
-            require=require_preload,
-            progress=progress,
-        )
+    pairs = [(model, production_weight_cache), *replicas]
+    if len({id(part) for pair in pairs for part in pair}) != 2 * len(pairs):
+        raise ValueError("each recache replica needs its own model and its own cache")
     tmp_parent = Path(temp_parent) if temp_parent is not None else _prismaquant_temp_parent()
     tmp_parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(
-        prefix="prismaquant_recache_",
-        dir=str(tmp_parent),
-    ) as tmp:
-        builder = PerturbedActivationCache(
-            model,
-            assignment,
-            tmp,
-            input_rows=0,
-            cal_hash=cal_hash,
-            profile=profile,
-            production_weight_cache=production_weight_cache,
-            include_activation_quant=include_activation_quant,
-        )
-        builder.install()
-        try:
-            for args, kwargs in iter_calibration_forwards(
-                calibration_data,
-                device,
-                microbatch_size=microbatch_size,
-            ):
-                call_kwargs = dict(kwargs)
-                call_kwargs.setdefault("use_cache", False)
-                try:
-                    model(*args, **call_kwargs)
-                except TypeError:
-                    model(*args, **kwargs)
-        finally:
-            builder.remove()
-        measured = dict(builder.max_abs)
 
-    unified = _unify_fused_max_abs(measured, profile=profile)
+    @torch.no_grad()  # the grad mode is per thread
+    def replay(model, cache, part):
+        if preload_production_cache:
+            preload_production_cache_for_assignment(
+                cache,
+                assignment,
+                max_resident_bytes=preload_max_bytes,
+                max_workers=preload_max_workers,
+                require=require_preload,
+                progress=progress,
+            )
+        with tempfile.TemporaryDirectory(
+            prefix="prismaquant_recache_",
+            dir=str(tmp_parent),
+        ) as tmp:
+            builder = PerturbedActivationCache(
+                model,
+                assignment,
+                tmp,
+                input_rows=0,
+                cal_hash=cal_hash,
+                profile=profile,
+                production_weight_cache=cache,
+                include_activation_quant=include_activation_quant,
+            )
+            builder.install()
+            try:
+                for args, kwargs in iter_calibration_forwards(
+                    part,
+                    _model_device(model),
+                    microbatch_size=microbatch_size,
+                ):
+                    call_kwargs = dict(kwargs)
+                    call_kwargs.setdefault("use_cache", False)
+                    try:
+                        model(*args, **call_kwargs)
+                    except TypeError:
+                        model(*args, **kwargs)
+            finally:
+                builder.remove()
+            return dict(builder.max_abs)
+
+    parts = _microbatch_slices(calibration_data, microbatch_size, len(pairs))
+    unified = reduce_activation_max_abs(
+        map_fn(lambda item: replay(*item[0], item[1]), list(zip(pairs, parts))), profile=profile)
     if progress:
         print(
             "[prod-recache] measured activation max_abs for "
@@ -418,9 +457,13 @@ def recache_production_weight_cache(
     progress: bool = True,
     write_sidecar: bool = True,
     temp_parent: str | Path | None = None,
+    max_abs: Mapping[str, float] | None = None,
 ) -> dict[str, float]:
-    """Measure and apply production-faithful activation max-abs values."""
-    max_abs = measure_production_activation_max_abs(
+    """Measure and apply production-faithful activation max-abs values.
+
+    ``max_abs`` are maxima that range rows measured (:func:`join_max_abs_parts`); nothing is replayed then.
+    """
+    max_abs = dict(max_abs) if max_abs is not None else measure_production_activation_max_abs(
         model,
         calibration_data,
         assignment,
@@ -479,6 +522,23 @@ def recache_production_weight_cache(
     return max_abs
 
 
+MAX_ABS_PART_SCHEMA = "prismaquant.production_recache.max_abs_part.v1"
+
+
+def join_max_abs_parts(paths, *, identity, profile=None) -> dict[str, float]:
+    """Reduce the range rows' maxima; each part names this recache and the ranges tile its calibration."""
+    from prismaquant.stage_a_chain_split import check_ranges, require_whole_plane
+
+    documents = [json.loads(Path(path).read_bytes()) for path in paths]
+    for path, document in zip(paths, documents):
+        if document.get("identity") != identity:
+            raise ValueError(f"{path} is a part of another recache")
+    ranges = [document["samples"] for document in documents]
+    check_ranges(ranges, n_batches=identity["samples"], group_size=identity["microbatch_size"], where="the recache's")
+    require_whole_plane(ranges, n_batches=identity["samples"])
+    return reduce_activation_max_abs((document["max_abs"] for document in documents), profile=profile)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Re-fit ProductionWeightCache activation scales under "
@@ -526,6 +586,12 @@ def main(argv: list[str] | None = None) -> int:
              "cache directory. Use when reusing a shared source cache for "
              "an ablation or smoke run.",
     )
+    parts = parser.add_mutually_exclusive_group()
+    parts.add_argument("--sample-range", type=lambda text: [int(value) for value in text.split(":")],
+                       help="Replay only calibration samples [a, b), whole microbatches, and write "
+                            "their maxima to --output as a part. The cache does not change.")
+    parts.add_argument("--max-abs-parts", nargs="+",
+                       help="Apply the maxima of range rows that tile the calibration; no replay and no GPU.")
     args = parser.parse_args(argv)
 
     from transformers import AutoTokenizer
@@ -566,21 +632,23 @@ def main(argv: list[str] | None = None) -> int:
         cache.relocate(args.cache_dir_override)
     if args.production_cache_lru_gb > 0 and hasattr(cache, "enable_lru"):
         cache.enable_lru(int(float(args.production_cache_lru_gb) * 1024**3))
-    from prismaquant.gpu_guard import require_cuda_hot_path
+    model = None
+    if not args.max_abs_parts:
+        from prismaquant.gpu_guard import require_cuda_hot_path
 
-    require_cuda_hot_path("production_recache", args.device)
-    if args.device_map not in (None, "cuda"):
-        raise RuntimeError(
-            "production_recache requires a CUDA-resident model. CPU/offload "
-            f"device_map={args.device_map!r} is not allowed."
+        require_cuda_hot_path("production_recache", args.device)
+        if args.device_map not in (None, "cuda"):
+            raise RuntimeError(
+                "production_recache requires a CUDA-resident model. CPU/offload "
+                f"device_map={args.device_map!r} is not allowed."
+            )
+        model = load_text_model_under_work_root(
+            args.model,
+            device=args.device,
+            dtype=dtype,
+            work_root=work_root,
+            device_map=args.device_map,
         )
-    model = load_text_model_under_work_root(
-        args.model,
-        device=args.device,
-        dtype=dtype,
-        work_root=work_root,
-        device_map=args.device_map,
-    )
     tokenizer = AutoTokenizer.from_pretrained(
         args.model,
         trust_remote_code=True,
@@ -609,12 +677,18 @@ def main(argv: list[str] | None = None) -> int:
     # from source so the activation max-abs recapture (incl. the down_proj input
     # scale) reflects the real routed-expert output. No-op if already loaded.
     from .layer_streaming import fill_packed_experts_from_source
-    fill_packed_experts_from_source(model, args.model, profile, progress=True)
-    max_abs = recache_production_weight_cache(
-        model,
-        calib_ids,
-        assignment,
-        cache,
+    if model is not None:
+        fill_packed_experts_from_source(model, args.model, profile, progress=True)
+    identity = {
+        "schema": MAX_ABS_PART_SCHEMA, "raw_index_sha256": raw_digest,
+        "render_levers_sha256": render_digest, "render_files": renders,
+        "assignment_sha256": assignment_digest(assignment),
+        "calibration": calibration_data_hash(calib_ids), "samples": len(calib_ids),
+        "microbatch_size": args.microbatch_size, "dtype": args.dtype,
+        "include_activation_quant": not args.no_activation_quant,
+    }
+    identity = json.loads(DIRECT_ASCII_LAX.text(identity))
+    replay = dict(
         profile=profile,
         include_activation_quant=not args.no_activation_quant,
         microbatch_size=args.microbatch_size,
@@ -625,8 +699,28 @@ def main(argv: list[str] | None = None) -> int:
         preload_max_workers=args.production_cache_prefetch_workers,
         require_preload=args.production_cache_prefetch == "require",
         progress=True,
-        write_sidecar=not args.no_write_sidecar,
         temp_parent=work_root,
+    )
+    if args.sample_range:
+        from prismaquant.stage_a_chain_split import check_ranges
+        check_ranges([args.sample_range], n_batches=len(calib_ids),
+                     group_size=args.microbatch_size, where="the recache part's")
+        start, stop = args.sample_range
+        part = measure_production_activation_max_abs(model, calib_ids[start:stop], assignment, cache, **replay)
+        require_render_files_unchanged(observed)
+        atomic_write_bytes(output, INSERTION_ASCII_INDENT2_LAX.text(
+            {"identity": identity, "samples": [start, stop], "max_abs": part}).encode())
+        print(f"[prod-recache] wrote part {start}:{stop} of {len(calib_ids)} samples to {output}", flush=True)
+        return 0
+    max_abs = recache_production_weight_cache(
+        model,
+        calib_ids,
+        assignment,
+        cache,
+        **replay,
+        write_sidecar=not args.no_write_sidecar,
+        max_abs=(join_max_abs_parts(args.max_abs_parts, identity=identity, profile=profile)
+                 if args.max_abs_parts else None),
     )
     compacted = (
         cache.compact_for_pickle()
