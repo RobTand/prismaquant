@@ -1119,3 +1119,92 @@ def test_the_recache_cli_measures_ranges_and_applies_them_without_a_model(
             recache("changed", "--no-activation-quant", "--max-abs-parts", *map(str, parts))
     assert joined.activation_max_abs == whole.activation_max_abs and joined.activation_max_abs[owner] > 0
     assert joined.metadata == whole.metadata and joined.weights == whole.weights
+
+
+# -- the layer-interval cache build ---------------------------------------------------
+
+@pytest.mark.parametrize("layers, workers, ranges", [
+    (61, 1, [[0, 61]]), (61, 2, [[0, 31], [31, 61]]), (3, 9, [[0, 1], [1, 2], [2, 3]])])
+def test_layer_interval_rows_tile_the_model_with_private_outputs(layers, workers, ranges):
+    from prismaquant.build_production_cache import layer_interval_rows
+    argv = ["--model", "/m", "--streaming", "--output", "/w/cache.pkl", "--cache-dir=/w/cache",
+            "--layer-intervals", str(workers), "--activation-cache-dir", "/act", "--output-unknown", "kept"]
+    rows = layer_interval_rows(argv, num_layers=layers, workers=workers)
+    assert [row["layers"] for row in rows] == ranges
+    for row, (start, stop) in zip(rows, ranges):
+        bundle = f"/w/cache.intervals/layers-{start:03d}-{stop:03d}"
+        assert row["argv"] == [
+            "--model", "/m", "--streaming", "--activation-cache-dir", "/act", "--output-unknown", "kept",
+            "--layer-range", f"{start}:{stop}", "--output", f"{bundle}/cache.pkl", "--cache-dir", f"{bundle}/cache"]
+        assert row["manifest"] == f"{bundle}/manifest.json"
+
+
+def test_the_layer_interval_plan_prints_rows_and_refuses_a_partial_build(tmp_path, capsys):
+    from prismaquant.build_production_cache import main
+    (tmp_path / "config.json").write_text(json.dumps({"text_config": {"num_hidden_layers": 4}}))
+    build = ["--model", str(tmp_path), "--output", str(tmp_path / "c.pkl"), "--streaming",
+             "--render-scope", "assignment", "--activation-cache-dir", "/act"]
+    assert main([*build, "--layer-intervals", "2"]) == 0
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    assert [row["layers"] for row in rows] == [[0, 2], [2, 4]]
+    assert not (tmp_path / "c.intervals").exists()
+    for bad in ([*build, "--layer-intervals", "0"], [*build, "--layer-intervals", "2", "--layer-range", "0:1"],
+                [*build[:-2], "--layer-intervals", "2"]):
+        with pytest.raises(SystemExit):
+            main(bad)
+
+
+def test_interval_renders_union_to_the_whole_build(tmp_path, monkeypatch):
+    """Three interval rows over one activation cache: the root tensor has one owner, the index is complete."""
+    import pickle
+    from prismaquant import union_production_cache as union
+    from prismaquant.measure_quant_cost import ActivationIndex
+    from prismaquant.streaming_production_cache import run_streaming_render
+    from test_union_production_cache import CODE_IDENTITY, _source_identity
+    monkeypatch.setattr(union, "_current_code_identity", lambda: dict(CODE_IDENTITY))
+    torch.manual_seed(12)
+    model = torch.nn.Module()
+    model.root = torch.nn.Linear(32, 32, bias=False)
+    model.model = torch.nn.Module()
+    model.model.layers = torch.nn.ModuleList()
+    for _ in range(3):
+        block = torch.nn.Module()
+        block.proj = torch.nn.Linear(32, 32, bias=False)
+        model.model.layers.append(block)
+    names = ["root", *(f"model.layers.{index}.proj" for index in range(3))]
+    act = tmp_path / "act"
+    act.mkdir()
+    for name in names:
+        torch.save({"inputs": torch.randn(16, 32), "name": name}, act / (name.replace(".", "__") + ".pt"))
+    assignment = dict.fromkeys(names, "FP8_E4M3")
+
+    def render(directory, layer_range):
+        return run_streaming_render(
+            model, layers_prefix="model.layers.", num_layers=3, render_assignment=assignment,
+            act_index=ActivationIndex(act, []), formats=["FP8_E4M3"], levers={"gptq": True},
+            cache_dir_path=directory, profile=None, skip_tokens=[], device=torch.device("cpu"),
+            calibration_hash="4" * 32, layer_range=layer_range, progress=False)
+
+    whole = render(tmp_path / "whole", None)
+    manifests, owners = [], {}
+    for start, stop in ((2, 3), (0, 1), (1, 2)):
+        bundle = tmp_path / f"layers-{start}"
+        bundle.mkdir()
+        cache = render(bundle / "cache", (start, stop))
+        owners[start] = {name for name, _fmt in cache.weights}
+        cache.cache_dir = "cache"
+        (bundle / "cache.pkl").write_bytes(pickle.dumps(cache))
+        manifests.append(bundle / "manifest.json")
+        union.create_shard_manifest(
+            cache_path=bundle / "cache.pkl", cache_dir=bundle / "cache", manifest_path=manifests[-1],
+            shard_id=f"layers-{start}", source_model_identity=_source_identity(),
+            settings={"schema": "test"}, code_identity=CODE_IDENTITY, assignment=assignment)
+    assert owners == {0: {names[0], names[1]}, 1: {names[2]}, 2: {names[3]}}
+    with pytest.raises((ValueError, RuntimeError)):
+        union.union_shard_manifests(manifests[:2], assignment=assignment, output_bundle=tmp_path / "gap")
+    union.union_shard_manifests(manifests, assignment=assignment, output_bundle=tmp_path / "union")
+    _payload, joined = union.verify_union_manifest(tmp_path / "union" / "union_manifest.json", assignment=assignment)
+    assert set(joined.weights) == set(whole.weights) == {(name, "FP8_E4M3") for name in names}
+    assert joined.activation_max_abs == whole.activation_max_abs
+    for name in names:
+        assert torch.equal(joined.get(name, "FP8_E4M3"), whole.get(name, "FP8_E4M3"))

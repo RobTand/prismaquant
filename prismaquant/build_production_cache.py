@@ -33,6 +33,7 @@ import json
 import os
 import pickle
 import shutil
+import sys
 import tempfile
 import time
 from collections.abc import Sequence
@@ -376,6 +377,29 @@ def _run_streaming(args, formats, levers, dtype) -> int:
     return _publish_cache(cache, args, time.monotonic() - t0, render_assignment, include_qnames)
 
 
+def layer_interval_rows(argv, *, num_layers, workers) -> list[dict]:
+    """The streaming build ``argv`` as rows over contiguous layer intervals that tile the model.
+
+    Each row reads the same activation cache and writes a private bundle beside
+    the build's ``--output``. Only the row that starts at layer 0 owns the root
+    and auxiliary entries. ``union_production_cache`` then verifies the bundles
+    and publishes the one complete index; it refuses a missing or repeated entry.
+    """
+    from prismaquant.stage_a_chain_split import even_ranges
+
+    owned = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    for flag in ("--output", "--cache-dir", "--layer-range", "--layer-intervals"):
+        owned.add_argument(flag)
+    paths, shared = owned.parse_known_args(argv)
+    rows = []
+    for start, stop in even_ranges(num_layers, 1, min(workers, num_layers)):
+        bundle = Path(paths.output).with_suffix(".intervals") / f"layers-{start:03d}-{stop:03d}"
+        rows.append({"shard_id": bundle.name, "layers": [start, stop], "manifest": str(bundle / "manifest.json"),
+                     "argv": [*shared, "--layer-range", f"{start}:{stop}", "--output", str(bundle / "cache.pkl"),
+                              "--cache-dir", str(bundle / "cache")]})
+    return rows
+
+
 def _publish_cache(cache, args, elapsed, assignment, include_qnames, *, qnames=None, formats=None):
     cache.metadata["max_act_rows"] = args.max_act_rows
     try:
@@ -568,6 +592,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     p.add_argument("--layer-range", type=lambda value: tuple(map(int, value.split(":"))),
                    help="Render streamed layers [a, b). The first range also owns auxiliary entries.")
+    p.add_argument("--layer-intervals", type=int, metavar="N",
+                   help="Render nothing: print N rows of this streaming build, one per disjoint layer interval, "
+                        "each with its own --output and --cache-dir. Union them with union_production_cache.")
     p.add_argument(
         "--streaming",
         action="store_true",
@@ -602,6 +629,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         or not 0 <= args.layer_range[0] < args.layer_range[1]
     ):
         p.error("--layer-range requires --streaming and 0 <= a < b, written as a:b")
+    if args.layer_intervals is not None:
+        if (args.layer_intervals < 1 or args.layer_range is not None or not args.streaming
+                or args.render_scope != "assignment" or not args.activation_cache_dir):
+            p.error("--layer-intervals splits one whole --streaming --render-scope assignment build "
+                    "with an --activation-cache-dir into N >= 1 rows")
+        config = json.loads((Path(resolve_source_checkpoint_path(args.model)) / "config.json").read_bytes())
+        for row in layer_interval_rows(
+                sys.argv[1:] if argv is None else list(argv), workers=args.layer_intervals,
+                num_layers=config.get("text_config", config)["num_hidden_layers"]):
+            print(json.dumps(row), flush=True)
+        return 0
 
     layer_config = args.render_layer_config
     if not args.streaming:
