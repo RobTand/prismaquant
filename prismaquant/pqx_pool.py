@@ -239,26 +239,30 @@ def _hash_span(fd, begin, end, file_hasher, where, tensor=None):
         begin += len(block)
 
 
-def hash_safetensors_fd(fd, size, start, header, *, expected_sha256=None, tensor_keys=None, where=""):
+def hash_safetensors_fd(fd, size, start, header, *, header_sha256=None, expected_sha256=None, tensor_keys=None, where=""):
     """Return the file SHA-256 and selected tensor digests in one bounded pass."""
+    from .safetensors_header import _strict_json_object, read_descriptor_header, validate_header_spans
+
     _check_sha256_pin(expected_sha256)
-    if not 0 <= start <= size:
-        raise ValueError(f"{where}: invalid data start")
     file_hasher, digests = IncrementalSha256(), {}
 
-    _hash_span(fd, 0, start, file_hasher, where)
-    cursor = 0
-    for key, record in sorted(header.items(), key=lambda item: item[1]["data_offsets"]):
-        begin, end = record["data_offsets"]
-        if type(begin) is not int or type(end) is not int or begin != cursor or not begin <= end <= size - start:
-            raise ValueError(f"{where}: invalid offsets for {key}")
+    def consume(prefix, raw):
+        file_hasher.update(prefix)
+        file_hasher.update(raw)
+        if header_sha256 is not None and bytes_sha256hex(raw) != header_sha256:
+            raise ValueError(f"{where}: shard header changed since planning")
+
+    actual, offset, length = read_descriptor_header(fd, consume=consume, loads=lambda raw: _strict_json_object(raw, where=where))
+    actual.pop("__metadata__", None)
+    if length != size:
+        raise ValueError(f"{where}: file " + ("grew" if length > size else "truncated"))
+    if offset != start or actual != header:
+        raise ValueError(f"{where}: shard header or offsets changed since planning")
+    for begin, end, key in validate_header_spans(actual, data_bytes=size - offset, where=where):
         tensor = IncrementalSha256() if tensor_keys is None or key in tensor_keys else None
         _hash_span(fd, start + begin, start + end, file_hasher, where, tensor)
         if tensor is not None:
             digests[key] = tensor.hexdigest()
-        cursor = end
-    if start + cursor != size:
-        raise ValueError(f"{where}: invalid tensor data size")
     return _verify_digest(fd, size, file_hasher.hexdigest(), expected_sha256, where), digests
 
 
@@ -407,9 +411,9 @@ class PqxReader:
         """Return the file and tensor SHA-256 digests, or None on a miss."""
         return self._first(key, size, False, sha256=sha256, digests=True)
 
-    def locate_header(self, key, *, size=None, sha256=None):
+    def locate_header(self, key, *, size=None, shape=None, sha256=None):
         """Return the directory, pin and tensor header for the first hit."""
-        found = self._first_with_pool(key, size, False, sha256=sha256)
+        found = self._first_with_pool(key, size, False, shape, sha256=sha256)
         if found:
             where, (pin, _, header, _) = found
             return where, pin, header

@@ -73,9 +73,11 @@ import re
 import shutil
 import time
 from collections import Counter, defaultdict
+from concurrent.futures import FIRST_COMPLETED, Future, wait
 from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
@@ -85,6 +87,7 @@ from .digests import DIRECT_ASCII_SPACED_LAX, INSERTION_ASCII_INDENT2_LAX
 from .cost_stage_checkpoint import atomic_write_bytes, unique_temp_suffix
 from safetensors.torch import save_file
 
+from . import io_engine
 from . import io_spans
 from . import name_projection
 from .recipe_names import recipe_owner_name
@@ -111,6 +114,7 @@ from .layer_streaming import _build_source_dtype_map
 from .streamed_identity_cache import indexed_checkpoint_tensors
 from .bound_checkpoint import open_bound_checkpoint
 from .checkpoint_read_scope import bound_checkpoint_for, open_checkpoint_shard
+from .source_prefetch import DEFAULT_HEADROOM_GB, prefetch_files_to_page_cache
 from .staged_whole_file import read_source_metadata_text
 from .layer_config import (
     VALIDATED_FRONTIER_ASSIGNMENT_SCHEMA,
@@ -1114,6 +1118,50 @@ def _bf16_upgrade_audit(
     }
 
 
+def _production_cache_layer_keys(
+    assignment: dict[str, str], prefix: str | None,
+) -> tuple[list[tuple[str, str]], int]:
+    """The cache keys of the quantized entries under ``prefix``, and the count of those entries."""
+    keys: list[tuple[str, str]] = []
+    quantized = 0
+    for qname, fmt in assignment.items():
+        if prefix is not None and not (qname == prefix or qname.startswith(prefix + ".")):
+            continue
+        cache_fmt = str(fmt).upper()
+        if _native_render_codec.canonical_export_format(cache_fmt) == "BF16":
+            continue
+        quantized += 1
+        key = _production_cache_lookup_key(qname, cache_fmt)
+        if key is not None:
+            keys.append(key)
+    return keys, quantized
+
+
+def _production_cache_read_ahead(assignment: dict[str, str], *, prefix: str) -> Future | None:
+    """Start to read a later layer's render files into the page cache.
+
+    The cache's entries and its LRU belong to the export thread. That thread finds the files here, and it alone
+    loads the layer when the layer starts (``_production_cache_prefetch_assignment``). One pool thread reads the
+    files in turn. ``auto`` skips the read when the files do not fit in the free host memory above the headroom.
+    An entry that the cache refuses gives no read-ahead: the load refuses it when its own layer starts.
+
+    Under the active allowed-tier policy the cache reads only staged copies, so a read of these declared paths is
+    refused there. It would be a forbidden pool read here, so no read-ahead starts.
+    """
+    from .staged_tier_policy import policy_is_active
+
+    if policy_is_active():
+        return None
+    try:
+        keys, _ = _production_cache_layer_keys(assignment, prefix)
+        paths, _, _ = _PRODUCTION_WEIGHT_CACHE.assignment_file_paths(dict(keys))
+    except Exception as exc:
+        print(f"[export-stream] WARN no production-cache read-ahead for {prefix}: {exc!r}", flush=True)
+        return None
+    return io_engine.ENGINE.submit(partial(
+        prefetch_files_to_page_cache, paths, mode="auto", workers=1, progress=False)) if paths else None
+
+
 def _production_cache_prefetch_assignment(
     assignment: dict[str, str],
     *,
@@ -1143,18 +1191,7 @@ def _production_cache_prefetch_assignment(
     if cache is None or not hasattr(cache, "prefetch"):
         _refuse("no production weight cache is installed")
         return 0
-    keys: list[tuple[str, str]] = []
-    quantized = 0
-    for qname, fmt in assignment.items():
-        if prefix is not None and not (qname == prefix or qname.startswith(prefix + ".")):
-            continue
-        cache_fmt = str(fmt).upper()
-        if _native_render_codec.canonical_export_format(cache_fmt) == "BF16":
-            continue
-        quantized += 1
-        key = _production_cache_lookup_key(qname, cache_fmt)
-        if key is not None:
-            keys.append(key)
+    keys, quantized = _production_cache_layer_keys(assignment, prefix)
     if not keys:
         # No quantized entries under this prefix is legitimate (an all-BF16
         # layer); quantized entries with no cache keys is a total miss.
@@ -2157,8 +2194,17 @@ def _native_export_skeleton(model_path: str, *, multimodal: bool) -> nn.Module:
 
 
 def materialize_tensors_streaming(
+    model_path: str, assignment: dict[str, str], **options,
+) -> tuple[dict[str, torch.Tensor], dict]:
+    """Run ``_materialize_layers``. Each file read that it started ends before this returns or raises."""
+    with ExitStack() as reads:
+        return _materialize_layers(model_path, assignment, reads, **options)
+
+
+def _materialize_layers(
     model_path: str,
     assignment: dict[str, str],
+    reads: ExitStack,
     *,
     profile,
     bf16_passthrough: set[str],
@@ -2486,6 +2532,7 @@ def materialize_tensors_streaming(
     collected = out
     t_layers = time.time()
     cache_hits = 0
+    read_ahead: Future | None = None
     for L in range(start, stop):
         out = {}
         hist_before = hist.copy()
@@ -2512,6 +2559,8 @@ def materialize_tensors_streaming(
             continue
 
         if _PRODUCTION_WEIGHT_CACHE is not None:
+            if read_ahead is not None:
+                wait([read_ahead])  # The load below reports a file that the read-ahead could not read.
             layer_recipe_prefix = profile.live_to_recipe_name(layer_qname)
             prefetched = _production_cache_prefetch_assignment(
                 assignment,
@@ -2523,6 +2572,11 @@ def materialize_tensors_streaming(
                     f"prefetch={prefetched}",
                     flush=True,
                 )
+            replays = cache_path is not None and resume and (cache_path / f"layer_{L + 1:03d}.pt").exists()
+            read_ahead = None if L + 1 == stop or replays else _production_cache_read_ahead(
+                assignment, prefix=profile.live_to_recipe_name(f"{layers_prefix}{L + 1}"))
+            if read_ahead is not None:
+                reads.callback(wait, [read_ahead])
 
         # 3a. Load layer from safetensors (direct to device). When
         # `fp8_scale_inv_map` is non-empty, the loader applies the
@@ -2655,8 +2709,8 @@ def materialize_tensors_streaming(
         export_dev = torch.device(device)
         for (fmt, shape), items in grouped_linears.items():
             chunk_len = _export_vector_chunk_len(shape, len(items), export_dev)
-            for start in range(0, len(items), chunk_len):
-                chunk = items[start:start + chunk_len]
+            for first in range(0, len(items), chunk_len):
+                chunk = items[first:first + chunk_len]
                 stacked = torch.stack(
                     [mod.weight.detach().to(torch.float32) for _, _, _, mod in chunk],
                     dim=0,
@@ -2686,8 +2740,8 @@ def materialize_tensors_streaming(
                 # so memory peaks stay bounded.
                 chunk_len = _export_vector_chunk_len(
                     shape, len(items), export_dev)
-                for start in range(0, len(items), chunk_len):
-                    chunk = items[start:start + chunk_len]
+                for first in range(0, len(items), chunk_len):
+                    chunk = items[first:first + chunk_len]
                     compressed_per_linear = quantize_2d_nvfp4_group_batched(
                         chunk, joint_globals, export_dev,
                         expert_chunk=chunk_len,
@@ -5000,6 +5054,8 @@ def _export(argv, resources):
 
     writer = (IncrementalSafetensorsWriter(out_dir, args.shard_bytes)
               if args.layer_range is None else None)
+    if writer is not None:
+        resources.callback(writer.join)  # On every exit: no writer outlives the export.
     sample_recipe_key = "model.layers.0.self_attn.q_proj.weight"
     sample_source_key = profile.export_tensor_name(sample_recipe_key)
     if sample_source_key != sample_recipe_key:
@@ -5174,41 +5230,32 @@ def _export(argv, resources):
 # Sharded safetensors writer (mirrors HF transformers' shard layout so
 # the index file is the same one transformers + vLLM expect).
 # ---------------------------------------------------------------------------
-def _clone_shared_storage_for_safetensors(
-    tensors: dict[str, torch.Tensor],
-) -> dict[str, torch.Tensor]:
-    """Return a save-ready dict without same-file shared storage ties."""
-    out = dict(tensors)
-    seen_storage: dict[int, str] = {}
-    for k, t in list(out.items()):
-        try:
-            sid = t.untyped_storage().data_ptr()
-        except Exception:
-            continue
-        if sid in seen_storage:
-            # This tensor shares storage with an earlier one. Deep-copy
-            # so safetensors treats them independently.
-            out[k] = t.detach().clone().contiguous()
-        else:
-            seen_storage[sid] = k
-    return out
-
-
 class IncrementalSafetensorsWriter:
     """Write HF-style safetensor shards while batches are produced.
 
     The legacy writer receives the entire tensor dict and therefore needs
     enough host RAM for the full compressed checkpoint. Large MoE exports
-    can exceed that before the final write phase. This writer keeps only
-    one output shard resident, writes temporary shard files as soon as
-    they reach the byte budget, then renames them to the final
-    `model-00001-of-000NN.safetensors` layout and writes the index once
-    the final shard count is known.
+    can exceed that before the final write phase. This writer fills one
+    shard at a time on the caller's thread, from its own copy of each tensor:
+    the caller can reuse a buffer when ``add_tensors`` returns. That thread
+    selects the shard boundary and creates the temporary file, which must be
+    new, so another writer in the directory cannot have its name. At most
+    ``writers`` sealed shards are then in flight on the IO engine. When host
+    memory is short, a shard starts only after the earlier ones end, and the
+    caller waits for it. ``finalize`` waits for every writer, renames the
+    files in reservation order to the final
+    `model-00001-of-000NN.safetensors` layout and writes the index. A failed
+    writer stops the export before the first rename. When a method raises, no
+    writer is in flight.
     """
 
-    def __init__(self, out_dir: Path, shard_bytes: int):
+    def __init__(self, out_dir: Path, shard_bytes: int, *, writers: int = 2):
         self.out_dir = out_dir
         self.shard_bytes = int(shard_bytes)
+        if writers < 1:
+            raise ValueError("native export needs at least one shard writer")
+        self.writers = writers
+        self.in_flight: dict[Future, int] = {}  # Bytes by writer, in reservation order.
         self.current: dict[str, torch.Tensor] = {}
         self.current_size = 0
         self.total_size = 0
@@ -5242,14 +5289,19 @@ class IncrementalSafetensorsWriter:
         return int(t.numel() * t.element_size())
 
     def add_tensors(self, tensors: dict[str, torch.Tensor]) -> None:
-        if not tensors:
-            return
+        try:
+            self._add(tensors)
+        except BaseException:
+            self.join()
+            raise
+
+    def _add(self, tensors: dict[str, torch.Tensor]) -> None:
         for key in sorted(tensors):
             if key in self.seen_keys:
                 raise RuntimeError(
                     f"duplicate tensor key emitted during export: {key}"
                 )
-            tensor = tensors[key].detach().cpu()
+            tensor = tensors[key].detach().to("cpu", copy=True, memory_format=torch.contiguous_format)
             size = self._tensor_size(tensor)
             if (self.current
                     and self.current_size + size > self.shard_bytes):
@@ -5268,26 +5320,61 @@ class IncrementalSafetensorsWriter:
             return
         idx = len(self.tmp_shards) + 1
         tmp_path = self.out_dir / f".model-{idx:05d}.safetensors.tmp"
-        if os.path.lexists(tmp_path):
+        self._settle(self.writers - 1)
+        self._settle_when_memory_is_short()  # Before this shard joins the ones in flight.
+        try:
+            tmp_path.open("xb").close()  # The name belongs to this writer from here.
+        except FileExistsError as exc:
             raise RuntimeError(
                 f"{tmp_path}: native temporary shard appeared during "
                 "export; refusing to overwrite a concurrent/stale writer"
-            )
-        save_file(
-            {k: v.contiguous() for k, v in
-             _clone_shared_storage_for_safetensors(self.current).items()},
-            str(tmp_path),
-            metadata={"format": "pt"},
-        )
-        self.tmp_shards.append((tmp_path, list(self.current.keys())))
-        print(
-            f"[export-stream] wrote temp shard {idx:05d} "
-            f"keys={len(self.current)} bytes={self.current_size}",
-            flush=True,
-        )
+            ) from exc
+        self.in_flight[io_engine.ENGINE.submit(
+            self._write_shard, idx, tmp_path, self.current, self.current_size)] = self.current_size
+        self.tmp_shards.append((tmp_path, list(self.current)))
         self.current = {}
         self.current_size = 0
+        self._settle_when_memory_is_short()  # Before the caller fills the next shard.
         gc.collect()
+
+    def _settle_when_memory_is_short(self) -> None:
+        """Leave no shard in flight unless the page cache of each one and the caller's next shard also fit."""
+        if _host_mem_available_bytes() < (int(DEFAULT_HEADROOM_GB * 1024**3) + self.shard_bytes
+                                          + sum(self.in_flight.values()) + self.current_size):
+            self._settle(0)
+
+    @staticmethod
+    def _write_shard(idx: int, tmp_path: Path, tensors: dict[str, torch.Tensor], size: int) -> None:
+        save_file(tensors, str(tmp_path), metadata={"format": "pt"})
+        print(
+            f"[export-stream] wrote temp shard {idx:05d} "
+            f"keys={len(tensors)} bytes={size}",
+            flush=True,
+        )
+
+    def _settle(self, most: int) -> None:
+        """Wait until at most ``most`` writers are in flight.
+
+        A failed writer stays in ``in_flight``, so each later call raises again. When several fail, raise the
+        failure of the first shard.
+        """
+        while True:
+            done = [future for future in self.in_flight if future.done()]
+            # Compare with None: ``Future.result`` and a truth test both pass an exception that is false.
+            if any(future.cancelled() or future.exception() is not None for future in done):
+                self.join()
+                for future in self.in_flight:
+                    if (error := future.exception()) is not None:  # A cancelled writer raises here.
+                        raise error
+            for future in done:
+                del self.in_flight[future]
+            if len(self.in_flight) <= most:
+                return
+            wait(self.in_flight, return_when=FIRST_COMPLETED)
+
+    def join(self) -> None:
+        """Wait for every writer. ``finalize`` reports a failure."""
+        wait(self.in_flight)
 
     @staticmethod
     def _is_model_artifact_name(name: str) -> bool:
@@ -5328,7 +5415,12 @@ class IncrementalSafetensorsWriter:
             )
 
     def finalize(self) -> None:
-        self._flush_current()
+        try:
+            self._flush_current()
+            self._settle(0)
+        except BaseException:
+            self.join()
+            raise
         if not self.tmp_shards:
             raise RuntimeError("no tensors were written")
 

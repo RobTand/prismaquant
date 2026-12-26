@@ -587,6 +587,26 @@ def task(seconds=None, **resources):
     return replace(ONE, resource_req=ResourceReq(estimated_duration_s=seconds, **resources))
 
 
+def test_restarts_restore_only_the_remaining_host_yield_pause(tmp_path, ledger, fleet, monkeypatch):
+    graph = CampaignGraph(dict(work=task(gpus=1, placement="host:host_a")))
+    now = 1000
+    def restart():
+        origin = now  # Each new controller has a different monotonic clock.
+        monkeypatch.setattr(dag, "time", SimpleNamespace(time=lambda: now, monotonic=lambda: now - origin))
+        return dag.Reconciler(graph, fleet, ledger, tmp_path, max_retries=0)
+
+    run = restart()
+    first = run.reconcile().records["work"]
+    fleet.jobs[first.submission_id] = JobStatus(JobState.FAILED, FailureClass.HOST_YIELD)
+    assert run.reconcile().retry_after_s == 120
+    for now, left in ((1030, 90), (1119, 1)):
+        status = restart().reconcile()
+        assert status.retry_after_s == left and "yielded" in status.waiting["work"]
+        assert len(fleet.specs) == 1
+    now = 1120
+    assert restart().reconcile().records["work"].previous == (first.submission_id,)
+
+
 def test_critical_path_then_duration_scarcity_and_graph_order(tmp_path, ledger, fleet):
     graph = CampaignGraph(dict(
         short=task(60), heavy=task(600), narrow=task(600, placement="host:cpu"),
@@ -667,6 +687,21 @@ def test_bin_limits_and_late_bound_placement_cap(tmp_path, ledger, fleet, cores,
     status = dag.Reconciler(graph, fleet, ledger, tmp_path).reconcile()
     assert status.waiting == {"c": "host capacity busy"}
     assert [s.resource_req.placement for s in fleet.specs] == ["host:host_a", "host:host_b"]
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+def test_large_spark_job_reserves_a_host_until_smaller_jobs_finish(tmp_path, ledger, fleet, pooled):
+    hosts = ("host_a", "host_b")
+    small = task(10, placement="cuda", memory_gib=30)
+    for_host = {} if pooled else {h: dict(exclusive=h) for h in hosts}
+    large = task(100, placement="cuda", gpus=1, memory_gib=60, exclusive="gb10" if pooled else None, per_host=for_host)
+    graph = CampaignGraph(dict(a=task(300, placement="host:host_a", memory_gib=30),
+                               b=task(300, placement="host:host_b", memory_gib=30), large=large, small=small))
+    run = dag.Reconciler(graph, fleet, ledger, tmp_path)
+    first = run.reconcile()
+    assert set(first.waiting) == {"large"} and fleet.specs[-1].resource_req.placement == "host:host_b"
+    fleet.jobs[first.records["a"].submission_id] = DONE
+    assert run.reconcile().records["large"].lease.leased_hosts == ("host_a",)
 
 
 def test_reserve_draining_pair_but_backfill_unrelated_hosts(tmp_path, ledger, fleet):

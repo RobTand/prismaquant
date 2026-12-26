@@ -13,6 +13,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from collections import OrderedDict
@@ -349,6 +350,12 @@ class _CUDAGraphEntry:
     keepalive: tuple[object, ...] = field(default_factory=tuple)
 
 
+#: One lock for all registries: a capture can evict from every registered registry to meet the memory budget. It
+#: covers lookup, capture, replay launch and eviction. The caller waits for the GPU after it, so replicas overlap.
+_CUDA_GRAPH_LOCK = threading.RLock()
+_NO_GRAPH = object()
+
+
 class CUDAGraphRegistry:
     """Bounded LRU CUDA graph cache for fixed-shape tensor forwards.
 
@@ -387,9 +394,10 @@ class CUDAGraphRegistry:
         return get_prismaquant_graph_pool_id()
 
     def clear(self) -> None:
-        had_entries = bool(self.entries)
-        self.entries.clear()
-        self.disabled_keys.clear()
+        with _CUDA_GRAPH_LOCK:
+            had_entries = bool(self.entries)
+            self.entries.clear()
+            self.disabled_keys.clear()
         if had_entries and torch.cuda.is_available():
             gc.collect()
             try:
@@ -493,7 +501,10 @@ class CUDAGraphRegistry:
     def _evict_oldest_graph_entry(self, *, max_entries: int | None = None) -> bool:
         if not self.entries:
             return False
-        self.entries.popitem(last=False)
+        _, entry = self.entries.popitem(last=False)
+        # Another thread can still wait for the last replay of this graph.
+        if torch.cuda.is_available() and (tensor := _first_cuda_tensor(entry.static_args)) is not None:
+            torch.cuda.synchronize(tensor.device)
         self.eviction_count += 1
         self._log_graph_eviction(
             1,
@@ -502,7 +513,8 @@ class CUDAGraphRegistry:
         return True
 
     def evict_oldest_for_memory_budget(self) -> bool:
-        return self._evict_oldest_graph_entry()
+        with _CUDA_GRAPH_LOCK:
+            return self._evict_oldest_graph_entry()
 
     def _cleanup_failed_capture(
         self,
@@ -549,7 +561,12 @@ class CUDAGraphRegistry:
             or self._max_entries() <= 0
         ):
             return fn(*args, **kwargs)
+        with _CUDA_GRAPH_LOCK:
+            output = self._graph_output(label, key, fn, args, kwargs, graph_device, keepalive)
+        return fn(*args, **kwargs) if output is _NO_GRAPH else output
 
+    def _graph_output(self, label, key, fn, args, kwargs, graph_device, keepalive):
+        """Replay or capture one graph. Return ``_NO_GRAPH`` when the caller must run ``fn`` directly."""
         full_key = (
             self.label,
             str(label),
@@ -564,7 +581,7 @@ class CUDAGraphRegistry:
                 _copy_static_tree(tuple(args), entry.static_args)
                 and _copy_static_tree(dict(kwargs), entry.static_kwargs)
             ):
-                return fn(*args, **kwargs)
+                return _NO_GRAPH
             try:
                 entry.graph.replay()
                 return _clone_cuda_graph_output(entry.static_output)
@@ -573,9 +590,9 @@ class CUDAGraphRegistry:
                 self.disabled_keys.add(full_key)
                 self._verbose_exception(str(label), "replay failed", exc)
                 _warn_cuda_graph_fallback_once(str(label), exc)
-                return fn(*args, **kwargs)
+                return _NO_GRAPH
         if full_key in self.disabled_keys:
-            return fn(*args, **kwargs)
+            return _NO_GRAPH
 
         try:
             enforce_gpu_memory_budget(
@@ -597,7 +614,7 @@ class CUDAGraphRegistry:
             self.disabled_keys.add(full_key)
             self._verbose_exception(str(label), "capture failed", exc)
             _warn_cuda_graph_fallback_once(str(label), exc)
-            return fn(*args, **kwargs)
+            return _NO_GRAPH
         self.entries[full_key] = entry
         self._evict_if_needed()
         enforce_gpu_memory_budget(
@@ -1005,6 +1022,7 @@ def measure_assignment_kl(
     stream_ref_log_probs: bool = False,
     use_cuda_graphs: bool | None = None,
     return_per_sequence: bool = False,
+    graph_registry: CUDAGraphRegistry | None = None,
 ) -> float | tuple[float, list[float], dict[str, object]]:
     """Measure assignment KL on the production perturbed-weight path.
 
@@ -1014,7 +1032,11 @@ def measure_assignment_kl(
     carries ``nll_per_sample`` (``None`` under the last-token scope, which has
     no next-token label).  Default ``False`` keeps the historical scalar return
     and does no extra work, so every existing caller is byte-identical.
+
+    Replicas that share one process must each give a private ``graph_registry``:
+    the default registry of the module has one owner.
     """
+    registry = _KL_CUDA_GRAPH_REGISTRY if graph_registry is None else graph_registry
     device = next(model.parameters()).device
     calib_ids = _prepare_kl_tensor_inputs(calib_ids, device)
     if not stream_ref_log_probs:
@@ -1165,7 +1187,7 @@ def measure_assignment_kl(
                             def _forward(batch_ids):
                                 return model(batch_ids).logits[:, -1:, :].clone()
 
-                        logits = _KL_CUDA_GRAPH_REGISTRY.run(
+                        logits = registry.run(
                             "assignment-kl-forward",
                             graph_key,
                             _forward,

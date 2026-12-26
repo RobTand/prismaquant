@@ -85,6 +85,7 @@ import math
 import os
 import sys
 import time
+from urllib.parse import urlsplit
 import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass, field, asdict
@@ -217,6 +218,7 @@ class ValidationReport:
     thresholds: dict
     checks: list[CheckResult] = field(default_factory=list)
     checkpoint_identity: dict[str, str] | None = None
+    replica_urls: list[str] = field(default_factory=list)
 
     @property
     def passed(self) -> bool:
@@ -328,30 +330,58 @@ def check_serve_ready(base_url: str) -> CheckResult:
     )
 
 
+def _endpoint_rows(base_url, count, request, replicas=(), map_fn=map, *, group=1):
+    """Return ``(value, error)`` for each request, in request order.
+
+    ``request(url, i)`` sends request ``i``. ``replicas`` names more servers of the same checkpoint. Each server
+    gets a disjoint part and answers one request at a time, in order. A server stops at its first error, and the
+    later requests of its part repeat that error. Thus the first error in the list is the error of the serial run.
+    """
+    def score(url, ids):
+        rows, failed = [], None
+        for i in ids:
+            value = None
+            if failed is None:
+                try:
+                    value = request(url, i)
+                except Exception as e:
+                    failed = f"{type(e).__name__}: {e}"
+            rows.append([value, failed])
+        return rows
+
+    if not replicas:
+        return score(base_url, range(count))
+    from .replica_shards import map_replicas
+
+    return map_replicas(range(count), "endpoint check", [
+        ({"id": url, "world_size": 1, "ranks": [0]}, url) for url in (base_url, *replicas)], score, group=group, map_fn=map_fn)
+
+
 def check_generation_sanity(base_url: str, model_name: str,
-                            min_gen_len: int) -> CheckResult:
+                            min_gen_len: int, *, replicas=(), map_fn=map) -> CheckResult:
     """Sample a few short completions — fail if any are empty or
     clearly-not-English. Catches crashes that return empty responses,
     and gross breakage that returns pure noise."""
+    def request(url, i):
+        r = _post_json(
+            f"{url}/v1/completions",
+            {
+                "model": model_name,
+                "prompt": GEN_PROMPTS[i],
+                "max_tokens": 40,
+                "temperature": 0.3,
+                "top_p": 0.95,
+            },
+        )
+        return (r["choices"][0].get("text") or "").strip()
+
     short_outputs = []
-    for i, prompt in enumerate(GEN_PROMPTS, 1):
-        try:
-            r = _post_json(
-                f"{base_url}/v1/completions",
-                {
-                    "model": model_name,
-                    "prompt": prompt,
-                    "max_tokens": 40,
-                    "temperature": 0.3,
-                    "top_p": 0.95,
-                },
-            )
-            text = (r["choices"][0].get("text") or "").strip()
-        except Exception as e:
+    for i, (text, error) in enumerate(_endpoint_rows(base_url, len(GEN_PROMPTS), request, replicas, map_fn), 1):
+        if error is not None:
             return CheckResult(
                 name="generation_sanity",
                 passed=False,
-                detail=f"request {i} failed: {type(e).__name__}: {e}",
+                detail=f"request {i} failed: {error}",
             )
         if len(text) < min_gen_len:
             short_outputs.append((i, len(text), text))
@@ -456,6 +486,8 @@ def check_boundary_behavior(
     max_tokens: int = DEFAULT_BOUNDARY_MAX_TOKENS,
     reps: int = DEFAULT_BOUNDARY_REPS,
     prompts: tuple[str, ...] | list[str] = BOUNDARY_PROMPTS,
+    replicas=(),
+    map_fn=map,
 ) -> CheckResult:
     """Sample chat-templated prompts and score `</think>` behavior.
 
@@ -495,51 +527,55 @@ def check_boundary_behavior(
     response_modes: dict[str, int] = {}
     failing_examples: list[dict] = []
     n_generations = 0
-    for prompt in prompts:
-        for _rep in range(reps):
-            try:
-                r = _post_json(
-                    f"{_server_root(base_url)}{BOUNDARY_ENDPOINT}",
-                    {
-                        "model": model_name,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "max_tokens": max_tokens,
-                        "temperature": temperature,
-                        "include_reasoning": True,
-                        "skip_special_tokens": False,
-                        "chat_template_kwargs": dict(
-                            BOUNDARY_CHAT_TEMPLATE_KWARGS),
-                    },
-                )
-                choice = r["choices"][0]
-                text, response_mode = _boundary_text_from_chat_choice(choice)
-                response_modes[response_mode] = (
-                    response_modes.get(response_mode, 0) + 1)
-                finish = choice.get("finish_reason")
-                if finish is not None and not isinstance(finish, str):
-                    raise TypeError(
-                        "chat choice.finish_reason is not a string or null")
-            except Exception as e:
-                return CheckResult(
-                    name="boundary_behavior",
-                    passed=False,
-                    detail=f"request failed on {prompt!r}: "
-                           f"{type(e).__name__}: {e}",
-                )
-            scored = score_boundary_text(text, finish)
-            n_generations += 1
-            for kind in scored["defects"]:
-                by_kind[kind] = by_kind.get(kind, 0) + 1
-            if scored["defects"]:
-                n_defects += 1
-                if len(failing_examples) < 5:
-                    failing_examples.append({
-                        "prompt": prompt,
-                        "defects": list(scored["defects"]),
-                        "think_tag_count": scored["think_tag_count"],
-                        "finish_reason": finish,
-                        "excerpt": text[:200],
-                    })
+
+    def request(url, i):
+        r = _post_json(
+            f"{_server_root(url)}{BOUNDARY_ENDPOINT}",
+            {
+                "model": model_name,
+                "messages": [{"role": "user", "content": prompts[i // reps]}],
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+                "include_reasoning": True,
+                "skip_special_tokens": False,
+                "chat_template_kwargs": dict(
+                    BOUNDARY_CHAT_TEMPLATE_KWARGS),
+            },
+        )
+        choice = r["choices"][0]
+        text, response_mode = _boundary_text_from_chat_choice(choice)
+        finish = choice.get("finish_reason")
+        if finish is not None and not isinstance(finish, str):
+            raise TypeError(
+                "chat choice.finish_reason is not a string or null")
+        return text, response_mode, finish
+
+    # All repetitions of a prompt run in order on one server.
+    rows = _endpoint_rows(base_url, len(prompts) * reps, request, replicas, map_fn, group=reps)
+    for i, (value, error) in enumerate(rows):
+        prompt = prompts[i // reps]
+        if error is not None:
+            return CheckResult(
+                name="boundary_behavior",
+                passed=False,
+                detail=f"request failed on {prompt!r}: {error}",
+            )
+        text, response_mode, finish = value
+        response_modes[response_mode] = response_modes.get(response_mode, 0) + 1
+        scored = score_boundary_text(text, finish)
+        n_generations += 1
+        for kind in scored["defects"]:
+            by_kind[kind] = by_kind.get(kind, 0) + 1
+        if scored["defects"]:
+            n_defects += 1
+            if len(failing_examples) < 5:
+                failing_examples.append({
+                    "prompt": prompt,
+                    "defects": list(scored["defects"]),
+                    "think_tag_count": scored["think_tag_count"],
+                    "finish_reason": finish,
+                    "excerpt": text[:200],
+                })
     metrics = {
         "endpoint": BOUNDARY_ENDPOINT,
         "request_schema": BOUNDARY_REQUEST_SCHEMA,
@@ -590,7 +626,8 @@ def check_perplexity(base_url: str, model_name: str,
                      max_ppl: float, max_p99_nll: float,
                      max_mean_nll: float,
                      bos_token: str | None = None,
-                     add_special_tokens: bool = True) -> CheckResult:
+                     add_special_tokens: bool = True,
+                     *, replicas=(), map_fn=map) -> CheckResult:
     """Compute per-token NLL across the eval prompt suite.
 
     **BOS sensitivity (Gemma et al.):** models that key on a leading BOS
@@ -628,7 +665,7 @@ def check_perplexity(base_url: str, model_name: str,
     if invalid:
         return CheckResult(name="perplexity", passed=False, detail="; ".join(invalid))
     try:
-        spec_on = _spec_decode_on(base_url)
+        spec_on = any([_spec_decode_on(url) for url in (base_url, *replicas)])
     except SpecDecodeUndetermined as exc:
         return CheckResult(
             name="perplexity",
@@ -651,36 +688,38 @@ def check_perplexity(base_url: str, model_name: str,
     per_prompt_avg_nll: list[float] = []
     total_tokens = 0
     total_nll = 0.0
-    for i, prompt in enumerate(EVAL_PROMPTS, 1):
-        req_prompt = (bos_token + prompt) if bos_token else prompt
-        try:
-            r = _post_json(
-                f"{base_url}/v1/completions",
-                {
-                    "model": model_name,
-                    "prompt": req_prompt,
-                    "max_tokens": 1,
-                    "temperature": 0.0,
-                    "logprobs": 1,
-                    "echo": True,
-                    # manual BOS already prepended -> don't let the server add another
-                    "add_special_tokens": False if bos_token else add_special_tokens,
-                },
-            )
-            valid = scored_echo_logprobs(
-                r["choices"][0]["logprobs"].get("token_logprobs"),
-                where="perplexity response",
-            )
-        except Exception as e:
+
+    def request(url, i):
+        r = _post_json(
+            f"{url}/v1/completions",
+            {
+                "model": model_name,
+                "prompt": (bos_token + EVAL_PROMPTS[i]) if bos_token else EVAL_PROMPTS[i],
+                "max_tokens": 1,
+                "temperature": 0.0,
+                "logprobs": 1,
+                "echo": True,
+                # manual BOS already prepended -> don't let the server add another
+                "add_special_tokens": False if bos_token else add_special_tokens,
+            },
+        )
+        valid = scored_echo_logprobs(
+            r["choices"][0]["logprobs"].get("token_logprobs"),
+            where="perplexity response",
+        )
+        return -sum(valid), len(valid)
+
+    for i, (value, error) in enumerate(_endpoint_rows(base_url, len(EVAL_PROMPTS), request, replicas, map_fn), 1):
+        if error is not None:
             return CheckResult(
                 name="perplexity",
                 passed=False,
-                detail=f"prompt {i}: {type(e).__name__}: {e}",
+                detail=f"prompt {i}: {error}",
             )
-        nll = -sum(valid)
+        nll, scored = value
         total_nll += nll
-        total_tokens += len(valid)
-        per_prompt_avg_nll.append(nll / len(valid))
+        total_tokens += scored
+        per_prompt_avg_nll.append(nll / scored)
 
     mean_nll = total_nll / max(total_tokens, 1)
     ppl = math.exp(mean_nll)
@@ -724,28 +763,36 @@ def check_perplexity(base_url: str, model_name: str,
     )
 
 
-def check_mtp_acceptance(base_url: str, min_p0: float) -> CheckResult:
+def check_mtp_acceptance(base_url: str, min_p0: float, *, replicas=()) -> CheckResult:
     """Scrape /metrics for spec-decode acceptance rates. Passes if
     position-0 acceptance fraction exceeds `min_p0`. If no spec-decode
-    metrics are exposed (spec-decode not enabled), passes with 'skipped'."""
+    metrics are exposed (spec-decode not enabled), passes with 'skipped'.
+
+    The fraction pools the drafts of all servers, as one server would count them. A server that got no
+    prompt adds no draft. ``metrics["servers"]`` keeps the counts of each one."""
     if (type(min_p0) not in (int, float) or not math.isfinite(min_p0)
             or not 0 <= min_p0 <= 1):
         return CheckResult(name="mtp_acceptance", passed=False,
                            detail="min_p0 must be finite and between 0 and 1")
-    try:
-        text = _get_text(f"{_server_root(base_url)}/metrics")
-    except Exception as e:
-        return CheckResult(
-            name="mtp_acceptance",
-            passed=False,
-            detail=f"/metrics unreachable: {type(e).__name__}: {e}",
-        )
-    drafts = accepted_p0 = None
-    for line in text.splitlines():
-        if line.startswith("vllm:spec_decode_num_drafts_total"):
-            drafts = float(line.split()[-1])
-        elif 'spec_decode_num_accepted_tokens_per_pos_total' in line and 'position="0"' in line:
-            accepted_p0 = float(line.split()[-1])
+    servers = []
+    for url in (base_url, *replicas):
+        try:
+            text = _get_text(f"{_server_root(url)}/metrics")
+        except Exception as e:
+            return CheckResult(
+                name="mtp_acceptance",
+                passed=False,
+                detail=f"/metrics unreachable: {type(e).__name__}: {e}",
+            )
+        drafts = accepted_p0 = None
+        for line in text.splitlines():
+            if line.startswith("vllm:spec_decode_num_drafts_total"):
+                drafts = float(line.split()[-1])
+            elif 'spec_decode_num_accepted_tokens_per_pos_total' in line and 'position="0"' in line:
+                accepted_p0 = float(line.split()[-1])
+        servers.append({"url": url, "drafts": drafts, "accepted_p0": accepted_p0})
+    if replicas:
+        drafts, accepted_p0 = (sum(row[key] or 0 for row in servers) for key in ("drafts", "accepted_p0"))
     if drafts is None or drafts <= 0:
         return CheckResult(
             name="mtp_acceptance",
@@ -754,7 +801,8 @@ def check_mtp_acceptance(base_url: str, min_p0: float) -> CheckResult:
             metrics={"drafts": drafts or 0},
         )
     frac = (accepted_p0 or 0) / drafts
-    metrics = {"drafts": drafts, "accepted_p0": accepted_p0, "accept_rate_p0": frac}
+    metrics = {"drafts": drafts, "accepted_p0": accepted_p0, "accept_rate_p0": frac,
+               **({"servers": servers} if replicas else {})}
     return CheckResult(
         name="mtp_acceptance",
         passed=(frac >= min_p0),
@@ -767,6 +815,12 @@ def check_mtp_acceptance(base_url: str, min_p0: float) -> CheckResult:
 # -----------------------------------------------------------------
 # Top-level runner
 # -----------------------------------------------------------------
+def _worst(results) -> CheckResult:
+    """The first failure of the servers, else the result of the primary server."""
+    results = list(results)
+    return next((result for result in results if not result.passed), results[0])
+
+
 def run_validation(
     base_url: str,
     model_name: str,
@@ -784,7 +838,14 @@ def run_validation(
     bos_token: str | None = None,
     add_special_tokens: bool = True,
     verify_checkpoint=None,
+    replicas=(),
+    map_fn=map,
 ) -> ValidationReport:
+    """Run all checks. ``replicas`` has ``(base_url, verify_checkpoint)`` for each additional complete server.
+
+    Every server must verify the same loaded checkpoint before and after the checks. The checks divide their
+    fixed prompts between the servers and compute each metric from all prompts.
+    """
     # `base_url` is the SERVER root, not the OpenAI API root: this module
     # appends `/v1/completions` itself and reads `/health` and `/metrics` off
     # the root. Callers naturally pass the OpenAI root instead (the lane spec
@@ -793,6 +854,13 @@ def run_validation(
     # full 900 s timeout having sent no prompt. Normalizing here rather than at
     # each call site keeps the two spellings from diverging again.
     base_url = _server_root(base_url)
+    urls = [_server_root(url) for url, _ in replicas]
+    if len({base_url, *urls}) != 1 + len(urls):
+        raise ValueError("each validation replica needs its own server")
+    servers = [(base_url, verify_checkpoint), *zip(urls, (verify for _, verify in replicas))]
+    if urls and any(verify is None for _, verify in servers):
+        raise ValueError("validation replicas need the live checkpoint verifier")
+    fan_out = dict(replicas=urls, map_fn=map_fn) if urls else {}
     rep = ValidationReport(
         artifact=model_name,
         base_url=base_url,
@@ -810,10 +878,11 @@ def run_validation(
             "bos_token": bos_token,
             "add_special_tokens": add_special_tokens,
         },
+        replica_urls=urls,
     )
 
     # Wait for server first (don't race probes).
-    ok = wait_for_ready(base_url, max_seconds=wait_seconds)
+    ok = all(wait_for_ready(url, max_seconds=wait_seconds) for url, _ in servers)
     if not ok:
         rep.checks.append(CheckResult(
             name="serve_ready",
@@ -823,25 +892,29 @@ def run_validation(
         return rep
 
     if verify_checkpoint is not None:
-        identity = verify_checkpoint(base_url=base_url, model_name=model_name)
-    rep.checks.append(check_serve_ready(base_url))
-    rep.checks.append(check_generation_sanity(base_url, model_name, min_gen_len))
+        identity, *others = [verify(base_url=url, model_name=model_name) for url, verify in servers]
+        if any(other != identity for other in others):
+            raise ValueError("validation replicas serve different checkpoints")
+    rep.checks.append(_worst(check_serve_ready(url) for url, _ in servers))
+    rep.checks.append(check_generation_sanity(base_url, model_name, min_gen_len, **fan_out))
     rep.checks.append(check_boundary_behavior(
         base_url, model_name,
         max_boundary_defects,
         temperature=boundary_temperature,
         max_tokens=boundary_max_tokens,
         reps=boundary_reps,
+        **fan_out,
     ))
     rep.checks.append(check_perplexity(
         base_url, model_name,
         max_ppl=max_ppl, max_p99_nll=max_p99_nll, max_mean_nll=max_mean_nll,
         bos_token=bos_token,
         add_special_tokens=add_special_tokens,
+        **fan_out,
     ))
-    rep.checks.append(check_mtp_acceptance(base_url, min_mtp_accept_p0))
+    rep.checks.append(check_mtp_acceptance(base_url, min_mtp_accept_p0, **({"replicas": urls} if urls else {})))
     if verify_checkpoint is not None:
-        if verify_checkpoint(base_url=base_url, model_name=model_name) != identity:
+        if any(verify(base_url=url, model_name=model_name) != identity for url, verify in servers):
             raise ValueError("live engine changed during ship validation")
         rep.checkpoint_identity = identity
     return rep
@@ -943,6 +1016,7 @@ def _fill_shipcard(args, rep: ValidationReport) -> bool:
         extra={
             **identity,
             "base_url": rep.base_url,
+            **({"replica_urls": rep.replica_urls} if rep.replica_urls else {}),
             "served_model_name": rep.model_name,
             "thresholds": rep.thresholds,
             "model_sha_source": model_dir,
@@ -954,6 +1028,42 @@ def _fill_shipcard(args, rep: ValidationReport) -> bool:
         print(f"[shipcard] REFUSED ship_gate: {exc}", file=sys.stderr)
         return False
     return True
+
+
+# -----------------------------------------------------------------
+# Independent replicas
+# -----------------------------------------------------------------
+#: What two servers of one checkpoint must share, so that they compute and sample the same way.
+_SERVING_FIELDS = ("image", "gpu_name", "compute_capability", "package_versions", "enforce_eager", "quantization",
+                   "kv_cache_dtype", "speculative_config", "pq_env")
+
+
+def _serving_contract(manifest):
+    """The arithmetic and sampling settings of one server manifest, without its address, name and local paths."""
+    flags, tokens = [], iter(manifest.get("launch_flags") or ())
+    for token in tokens:
+        if token.partition("=")[0] not in ("--host", "--port", "--served-model-name"):
+            flags.append(token)
+        elif "=" not in token:
+            next(tokens, None)
+    return {"launch_flags": flags, **{name: manifest.get(name) for name in _SERVING_FIELDS}}
+
+
+def _require_independent_servers(servers):
+    """Refuse two ``(url, manifest)`` that name one server process or two serving contracts.
+
+    A PID is unique in one PID namespace of one host. Each container can have its own PID 1.
+    """
+    seen = []
+    for url, manifest in servers:
+        host = manifest.get("host_identity") or {}
+        home = host.get("boot_id") or manifest.get("hostname") or urlsplit(url).hostname
+        seen += [(home, row.get("pid_namespace") or host.get("pid_namespace"), row["pid"]) for row in manifest["processes"]]
+    if len(set(seen)) != len(seen) or not all(manifest["processes"] for _, manifest in servers):
+        raise ValueError("two endpoints of one server are not independent replicas")
+    contracts = [digests.DIRECT_ASCII_STRICT.encoded(_serving_contract(manifest)) for _, manifest in servers]
+    if len(set(contracts)) != 1:
+        raise ValueError("the replicas have different serving contracts (image, GPU type, packages, flags or environment)")
 
 
 # -----------------------------------------------------------------
@@ -1012,7 +1122,14 @@ def main(argv=None, *, verify_checkpoint=None) -> int:
                          "the shipcard's own model_dir.")
     ap.add_argument("--serve-manifest", type=Path,
                     help="Live server fingerprint outside the checkpoint directory. Required with --shipcard.")
+    ap.add_argument("--replica", action="append", default=[], metavar="URL=MANIFEST",
+                    help="One more complete server of the same checkpoint, with its own live server fingerprint. "
+                         "The checks divide their prompts between the servers. Needs --shipcard. Repeatable.")
     args = ap.parse_args(argv)
+    if any(not all(item.partition("=")) for item in args.replica):
+        ap.error("--replica needs URL=MANIFEST")
+    if args.replica and not args.shipcard:
+        ap.error("--replica needs --shipcard, because only the live verifier proves that the servers hold one checkpoint")
 
     options = dict(
         max_ppl=args.max_ppl,
@@ -1039,8 +1156,16 @@ def main(argv=None, *, verify_checkpoint=None) -> int:
             if not model_dir or args.serve_manifest is None:
                 raise ValueError("--shipcard requires a local checkpoint and --serve-manifest")
             manifest = json.loads(args.serve_manifest.read_bytes())
+            others = [(url, json.loads(Path(path).read_bytes())) for url, _, path in (
+                item.partition("=") for item in args.replica)]
+            if others:
+                _require_independent_servers([(args.base_url, manifest), *others])
             with open_checkpoint_snapshot(model_dir, verify_weight_content=True) as snapshot:
-                check = partial(verify_checkpoint, manifest, model_dir=model_dir, checkpoint_snapshot=snapshot)
+                check, *checks = [partial(verify_checkpoint, doc, model_dir=model_dir, checkpoint_snapshot=snapshot)
+                                  for doc in (manifest, *(doc for _, doc in others))]
+                if others:
+                    from .replica_shards import concurrent_map
+                    options.update(replicas=[(url, one) for (url, _), one in zip(others, checks)], map_fn=concurrent_map)
                 rep = run_validation(args.base_url, args.model_name, **options, verify_checkpoint=check)
         else:
             rep = run_validation(args.base_url, args.model_name, **options)

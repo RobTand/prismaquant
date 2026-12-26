@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import errno
+import fcntl
 import json
 import math
 import os
@@ -9,17 +10,18 @@ import stat
 import struct
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import BinaryIO
+from uuid import uuid4
 
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from .digests import IncrementalSha256, bytes_sha256hex
+from .digests import DIRECT_ASCII_SPACED_LAX, IncrementalSha256, bytes_sha256hex, file_sha256hex
 from .urtq_spec import URTQ1_MARKER, check_urtq_tensors
 from .pqx_header import check_pqx_header
 from .pqx_spec import FP16_MAX, FP16_NORMAL_MIN, LEGACY_EXT_TRELLIS_SUFFIX, MUL1_MULTIPLIER, PAD_TO, STRICT_RATES, TILE
@@ -707,7 +709,90 @@ def fit_output_scales(src_path: PathLike, dst_path: PathLike, ratios: Mapping[st
     return receipt
 
 
-def fit_selected_and_uniform_arms(arms: Mapping[str, tuple]) -> dict[str, RewriteReceipt]:
-    """Fit the selected arm and its matched-byte uniform control the same way; standing needs both receipts."""
+def _fit_arm(task: tuple) -> tuple[str, Path, RewriteReceipt | Exception]:
+    """``(name, staged file, receipt)``. A refusal comes back as the last item, so it never ends a map while the other arm writes."""
+    name, staged, (source, _, ratios, shapes), pending = task
+    try:
+        with pending.open("rb") as lease:
+            fcntl.flock(lease, fcntl.LOCK_SH)
+            _qad_require(os.path.samestat(os.fstat(lease.fileno()), pending.stat()), "arm submission closed")
+            return name, staged, fit_output_scales(source, staged, ratios, shapes)
+    except Exception as error:
+        return name, staged, error
+
+
+def _publish_together(files: Mapping[Path, Path], directories: list[int]) -> None:
+    """Rename each staged file to its destination. If one rename fails, put back the files that the others replaced."""
+    for dst in files.values():
+        _qad_require(not os.path.lexists(dst) or stat.S_ISREG(os.lstat(dst).st_mode), "destination must be a regular file")
+    kept, done = {staged: dst.with_name(f".{dst.name}.{staged.name}.old") for staged, dst in files.items()}, []
+    try:
+        for staged, dst in files.items():
+            with suppress(FileNotFoundError):
+                os.link(dst, kept[staged])
+        for staged, dst in files.items():
+            os.replace(staged, dst)
+            done.append(staged)
+        for fd in directories:
+            os.fsync(fd)
+        done.clear()
+    except BaseException:
+        for staged in reversed(done):
+            if kept[staged].exists():
+                os.replace(kept[staged], files[staged])
+            else:
+                files[staged].unlink()
+        raise
+    finally:
+        # Never delete the last recovery link after a failed restore.
+        for staged, old in kept.items():
+            if staged not in done:
+                old.unlink(missing_ok=True)
+
+
+def fit_selected_and_uniform_arms(arms: Mapping[str, tuple], *, ordered_map=map) -> dict[str, RewriteReceipt]:
+    """Fit the selected arm and its matched-byte uniform control the same way; standing needs both receipts.
+
+    Each arm stages a regular file. One writer holds both directories and commits the two verified hashes with
+    one rename of .<selected>.pair.json. Readers must check both files against the same receipt."""
     _qad_require(arms.keys() == {"selected", "control"}, "fit both the selected arm and the uniform control")
-    return {name: fit_output_scales(*arm) for name, arm in arms.items()}
+    _qad_require(all(len(arm) == 4 for arm in arms.values()), "an arm is (source, destination, ratios, logical shapes)")
+    selected, control = ({Path(p).resolve() for p in arms[name][:2]} for name in ("selected", "control"))
+    written = {Path(arm[1]).resolve() for arm in arms.values()}
+    _qad_require(not written & selected & control, "one arm writes a file of the other arm")
+    files = {Path(arm[1]).with_name(f".{uuid4().hex}.staged"): Path(arm[1]) for arm in arms.values()}
+    selected_path = Path(arms["selected"][1])
+    receipt_path = selected_path.with_name(f".{selected_path.name}.pair.json")
+    _qad_require(receipt_path.resolve() not in selected | control, "pair receipt overlaps an arm")
+    pending = receipt_path.with_name(f".{uuid4().hex}.pending")
+    tasks = tuple((name, staged, arm, pending) for (name, arm), staged in zip(arms.items(), files, strict=True))
+    with ExitStack() as stack:
+        directories = []
+        for parent in sorted({dst.parent for dst in files.values()}):
+            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            directories.append(fd)
+        with pending.open("xb") as lease:
+            try:
+                results = list(ordered_map(_fit_arm, list(tasks)))
+                _qad_require([r[:2] for r in results] == [t[:2] for t in tasks], "the map lost, repeated or moved an arm")
+                receipts = {name: receipt for name, _, receipt in results}
+                for error in receipts.values():
+                    if isinstance(error, Exception):
+                        raise error
+                for name, staged, receipt in results:
+                    _qad_require(file_sha256hex(staged) == receipt.after_sha256, f"the receipt of the {name} arm differs from its file")
+                pair = {name: dict(path=os.path.relpath(arm[1], receipt_path.parent), sha256=receipts[name].after_sha256)
+                        for name, arm in arms.items()}
+                lease.write(DIRECT_ASCII_SPACED_LAX.encoded(pair))
+                lease.flush()
+                os.fsync(lease.fileno())
+                _publish_together({**files, pending: receipt_path}, directories)
+            finally:
+                # Stop queued work, then drain every writer accepted before a partial submission failed.
+                pending.unlink(missing_ok=True)
+                fcntl.flock(lease, fcntl.LOCK_EX)
+                for staged in files:
+                    staged.unlink(missing_ok=True)
+    return receipts

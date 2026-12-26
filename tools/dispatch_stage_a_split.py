@@ -469,14 +469,20 @@ def load_round(round_dir) -> dict:
     document = json.loads((Path(round_dir) / ROUND_NAME).read_text())
     if document.get("schema") not in (ROUND_SCHEMA, FORWARD_ROUND_SCHEMA):
         raise SplitDispatchRefused(f"{round_dir} holds no sealed split round")
+    from prismaquant.stage_a_chain_split import map_in_order
+
     pins = document["pins"]
-    for pin in [*(pins[key] for key in ("split_package", "forward_package") if key in pins),
-                pins["spec"], pins["prefetch_override"],
-                pins["base_template"], *pins.get("band_references", ()),
-                *(row[key] for row in document["rows"]
-                  for key in ("data_manifest", "template") if key in row)]:
+    pins = [*(pins[key] for key in ("split_package", "forward_package") if key in pins),
+            pins["spec"], pins["prefetch_override"],
+            pins["base_template"], *pins.get("band_references", ()),
+            *(row[key] for row in document["rows"]
+              for key in ("data_manifest", "template") if key in row)]
+
+    def unchanged(pin):  # compared in the worker, so the first bad pin in order is the refusal
         if _sha(pin["path"]) != pin["sha256"]:
             raise SplitDispatchRefused(f"{pin['path']} changed since the round was sealed")
+
+    map_in_order(unchanged, pins)
     return document
 
 
@@ -530,9 +536,13 @@ def native_result(round_dir, name, *, wait=False) -> dict:
         raise SplitDispatchRefused(f"row {name}: native state unavailable or unknown: {exc}") from exc
 
 
+def _succeeded(result) -> bool:
+    return result["status"] == "succeeded" and result["payload_exit"] == 0 and not result["query_error"]
+
+
 def native_ending(round_dir, name) -> dict:
     result = native_result(round_dir, name)
-    if result["status"] != "succeeded" or result["payload_exit"] != 0 or result["query_error"]:
+    if not _succeeded(result):
         raise SplitDispatchRefused(f"row {name} is {result['status']}; downstream reuse refused")
     return result
 
@@ -574,11 +584,18 @@ def submit_row(round_dir, entry, *, afterok=()) -> dict:
     return saved
 
 
-def retire_attempt(round_dir, name) -> None:
-    """Only explicit terminal failures permit a new attempt; retain all evidence."""
+def require_retirable(round_dir, name, *, superseded=False) -> dict:
+    """The row's ended attempt. Only a ``superseded`` one, whose producer runs again, can have succeeded."""
     result = native_result(round_dir, name)
-    if result["status"] not in {"failed", "canceled", "dependency-failed"} or result["query_error"]:
+    ended = {"failed", "canceled", "dependency-failed", *(["succeeded"] if superseded else [])}
+    if result["status"] not in ended or result["query_error"]:
         raise SplitDispatchRefused(f"row {name} is {result['status']}; cannot retry")
+    return result
+
+
+def retire_attempt(round_dir, name, *, superseded=False) -> None:
+    """Only explicit terminal endings permit a new attempt; retain all evidence."""
+    result = require_retirable(round_dir, name, superseded=superseded)
     path = submission_path(round_dir, name)
     saved = json.loads(path.read_text())
     saved["terminal_result"] = result
@@ -697,6 +714,19 @@ def row_predecessors(document, row):
     raise SplitDispatchRefused(f"unknown row kind {kind}")
 
 
+def ready_rows(round_dir, document) -> list[str]:
+    """The rows not submitted yet whose every predecessor succeeded, in round order.
+
+    Rows of one level (the quanta, then each boundary's join, then each band)
+    share no output, so one ``submit ready`` starts all of them.
+    """
+    def succeeded(name):
+        return submission_path(round_dir, name).exists() and _succeeded(native_result(round_dir, name))
+    return [row["name"] for row in document["rows"]
+            if not submission_path(round_dir, row["name"]).exists()
+            and all(succeeded(name) for name in row_predecessors(document, row))]
+
+
 def submit(round_dir, names) -> list[dict]:
     """Submit/resume exact native attempts after independent scientific barriers."""
     from prismaquant.tessera_campaign_rows import validate_row
@@ -812,7 +842,8 @@ def main(argv=None) -> int:
         sub.add_parser(name).add_argument("--round-dir", required=True)
     go = sub.add_parser("submit")
     go.add_argument("--round-dir", required=True)
-    go.add_argument("rows", nargs="+", help="row names; 'quanta' names every quantum")
+    go.add_argument("rows", nargs="+", help="row names; 'quanta' names every quantum, 'ready' every row "
+                                                "whose predecessors succeeded")
     compare = sub.add_parser("compare")
     compare.add_argument("--round-dir", required=True)
     compare.add_argument("--baseline", required=True)
@@ -854,7 +885,8 @@ def main(argv=None) -> int:
         elif args.command == "submit":
             document = load_round(args.round_dir)
             names = [label for name in args.rows
-                     for label in (document["labels"] if name == "quanta" else [name])]
+                     for label in (document["labels"] if name == "quanta" else
+                                   ready_rows(args.round_dir, document) if name == "ready" else [name])]
             for result in submit(args.round_dir, names):
                 print(INSERTION_ASCII_SPACED_LAX.text({
                     "name": result["name"], "submissions": result["submissions"]}))

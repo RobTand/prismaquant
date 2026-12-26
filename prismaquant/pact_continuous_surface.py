@@ -445,7 +445,7 @@ def _integer_allocation(names, rows, byte_cap, latency_cap, *, fallback=(), time
     if not isfinite(time_limit) or time_limit < 0:
         raise ValueError("MILP time limit must be finite and nonnegative")
     result = milp(loss / (max(loss) or 1), integrality=np.ones(width), bounds=Bounds(0, 1),
-                  constraints=constraints, options={"mip_rel_gap": 0., "mip_abs_gap": 0., "time_limit": time_limit})
+                  constraints=constraints, options={"threads": 1, "mip_rel_gap": 0., "mip_abs_gap": 0., "time_limit": time_limit})
     if not result.success and result.status != 1:
         raise ValueError(f"no verified allocation: {result.message}")
     picked = ([c for c, x in zip(options, result.x[:count], strict=True) if x > .5]

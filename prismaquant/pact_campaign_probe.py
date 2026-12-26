@@ -5,14 +5,17 @@ from functools import cache, partial
 from itertools import batched
 from math import inf, isfinite, nextafter
 from pathlib import Path
+from types import SimpleNamespace
+from typing import NamedTuple
 from unittest.mock import patch
 
 from .digests import DIRECT_ASCII_STRICT as codec
 from .layer_major import LayerMajor, auxiliary_bytes, call_batch, decoder_output
 from .pact_campaign_wire import STAGE1_TILE_ELEMENTS, pqx_wires, native_cell, pqx_format, rank_local_activation, trellis_lane
-from .pact_b2_rows import ordered_sum, scale_rows
+from .pact_b2_rows import B2Rows, host_rows, ordered_sum, scale_row_batch
 from .fold_alias import base_format, fold_alias, is_fold
 from .pact_embedding import is_raw_embedding_format
+from .calibration_replicas import ReplicaStop, check_replicas, replica_devices, replica_windows, scratch_shares
 from .pact_campaign_io import shard_suffix, captured_trace, read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, require_trace_pair, trace_digests, write
 
 
@@ -391,10 +394,107 @@ def stage1_a16_only_members(plan, rosters):
     )
 
 
+class B2Part(NamedTuple):
+    """One sequence shard's B2 terms on the host. ``terms`` maps a table and a cell to its ``(global row, value)`` pairs.
+
+    ``identity`` binds the caller's draw and wave with the activation policy, ``masks`` each row's decode mask."""
+    rows: range
+    probes: int
+    roster: frozenset
+    terms: dict
+    seen: dict
+    by_bits: dict
+    sequence_rows: B2Rows | None
+    identity: str = ""
+    masks: tuple = ()
+
+
+def _host_scalars(table):
+    """Read a table of device scalars in one transfer."""
+    import torch
+    return dict(zip(table, torch.stack([v.double() for v in table.values()]).tolist(), strict=True)) if table else {}
+
+
+def _check_b2_part(part, roster, units, act_bits, visits, raw, keep_rows):
+    """Require every expected visit once in each table of one shard, and the same visits in its counts and signed rows.
+
+    ``visits`` gives the global rows that the draw or the route trace assigns to a unit. All cells of a unit share
+    them. A ``raw`` lookup cell has no term. ``act_bits`` names the cells that need their A16, and from A4 their A8, rows."""
+    from .pact_act_contract_guard import A16_BITS
+
+    rows_of = {}
+    for table, cells in part.terms.items():
+        for key, terms in cells.items():
+            rows = rows_of[table, key] = [n for n, _ in terms]
+            require(key in roster and (key not in raw or not terms) and (table == "total" or key in act_bits)
+                    and all(a < b for a, b in zip(rows, rows[1:]))
+                    and all(n in part.rows for n in rows)
+                    and all(type(v) is float and isfinite(v) and v >= 0 for _, v in terms), f"{key}: invalid B2 shard terms")
+    if keep_rows:
+        require(part.sequence_rows._z.keys() <= roster - raw - act_bits.keys(), "foreign signed B2 rows")
+    expected = {name: [n for n in rows if n in part.rows] for name, rows in visits.items()}
+    nonzero = defaultdict(int)
+    for key in sorted(roster - raw):
+        rows = rows_of.get(("total", key), [])
+        require(rows == expected.setdefault(key[0], rows), f"{key}: B2 shard visits differ from the draw")
+        nonzero[key[0]] = max(nonzero[key[0]], sum(v > 0 for _, v in part.terms["total"].get(key, ())))
+        upgrades = {"a16": A16_BITS} | ({"a8": 8} if act_bits[key] == 4 else {}) if key in act_bits else {}
+        for table in ("a16", "a8"):
+            require(rows_of.get((table, key), []) == (rows if table in upgrades else []),
+                    f"{key}: B2 shard misses paired activation terms")
+        if not keep_rows:
+            continue
+        signed = part.by_bits.get(key, {})
+        if key not in act_bits:
+            signed = {None: part.sequence_rows._z[key]} if key in part.sequence_rows._z else {}
+        tables = {None: "total"} if key not in act_bits else {act_bits[key]: "total"} | {b: t for t, b in upgrades.items()}
+        require(signed.keys() == (tables.keys() if rows else set()) and all(sorted(held) == rows for held in signed.values())
+                and all(z.shape == (part.probes,) for held in signed.values() for z in held.values()),
+                f"{key}: signed B2 rows differ from their terms")
+        replay = _host_scalars({(b, n): z.square().sum() / (2 * part.probes) for b, held in signed.items() for n, z in held.items()})
+        require(all(replay[b, n] == v for b, t in tables.items() for n, v in part.terms[t].get(key, ())),
+                f"{key}: signed B2 rows differ from their terms")
+    require(part.by_bits.keys() <= act_bits.keys(), "foreign signed B2 rows")
+    for name in units | part.seen.keys():
+        rows, count = expected.get(name, part.rows), part.seen.get(name)
+        require(name in units and (count is None and not (rows and name in expected)
+                                   or type(count) is int and nonzero[name] <= count <= len(rows)), f"{name}: invalid gradient count")
+
+
+def _join_b2(parts, sequences, probes, roster, *, units=None, act_bits=None, visits=None, raw=frozenset(), keep_rows=False,
+             identity="", masks=()):
+    """Check that the shards tile the draw once. Then left-fold each cell in global row order: no shard gives a sum."""
+    parts = sorted(parts, key=lambda part: part.rows.start)
+    require(all(part.rows and part.rows.step == 1 for part in parts) and [n for part in parts for n in part.rows] == list(range(sequences)),
+            "missing, repeated or foreign B2 sequence shard")
+    require(all(part.probes == probes and part.roster == roster for part in parts), "B2 shards differ in probes or priced cells")
+    require(all(part.identity == identity and part.masks == masks[part.rows.start:part.rows.stop] for part in parts),
+            "B2 shards differ in their draw, renders or activation policy")
+    require(not keep_rows or all(part.sequence_rows is not None for part in parts), "a B2 shard has no per-sequence rows")
+    for part in parts:
+        _check_b2_part(part, roster, {n for n, _ in roster} if units is None else set(units), act_bits or {}, visits or {},
+                       raw, keep_rows)
+    folded = []
+    for table in ("total", "a16", "a8"):
+        values = defaultdict(list)
+        for part in parts:
+            for key, terms in part.terms[table].items():
+                values[key].extend(v for _, v in terms)
+        folded.append({key: ordered_sum(terms) for key, terms in values.items()})
+    seen, by_bits = defaultdict(int), {}
+    for part in parts:
+        for name, count in part.seen.items():
+            seen[name] += count
+        for key, bits in part.by_bits.items():
+            for bit, rows in bits.items():  # The checked shards hold disjoint rows.
+                by_bits.setdefault(key, {}).setdefault(bit, {}).update(rows)
+    return *folded, dict(seen), by_bits
+
+
 def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozenset(), *,
-               structures=None, windows, early_stop_bounds=None, rank_k=None, profile=None, batch=1,
+               structures=None, windows=(), early_stop_bounds=None, rank_k=None, profile=None, batch=1,
                unscored=frozenset(), sequence_rows=None, decode_always_a16=False, completion_mask=None,
-               a16_only=frozenset()):
+               a16_only=frozenset(), shard=None, parts=None, identity=None, visits=None):
     """Accumulate half the squared joint W+A+WA projection per sequence and probe over tap ``windows``.
 
     Each window is one fit sequence, in ``fit_ids`` order. ``sequence_rows`` (a ``pact_b2_rows.B2Rows``) also keeps the
@@ -402,7 +502,12 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
 
     ``unscored`` (``_causally_unscored``) names the routed experts that a position-masked draw routes only where no
     priced logit reads them. Each must receive an exact zero cotangent, its measured zero B2 with no sequence with
-    gradient. Every other routed, dense or embedding owner needs a nonzero cotangent."""
+    gradient. Every other routed, dense or embedding owner needs a nonzero cotangent.
+
+    With ``shard``, ``fit_ids`` holds the global rows ``shard`` and the call returns a ``B2Part``. The call that takes
+    every ``parts`` folds them and applies each whole-draw rule: the envelope, coverage and nonzero cotangents.
+    ``identity`` binds the shards to one draw and one wave of renders: the values alone cannot show another draw. ``visits`` maps each routed unit to the global
+    rows that its route trace visits. A dense owner visits every row."""
     import torch
     from .format_registry import get_format
     from .joint_served_activation import format_activation_maxima
@@ -418,7 +523,7 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
     require(type(decode_always_a16) is bool, "decode_always_a16 must be a bool")
     contracts = {}
     upgrade_contracts = {}
-    act_bits_by_key = {}
+    act_bits_by_key, policy = {}, []
     for name, menu in menus.items():
         if name in unrouted or structures and structures[name] == "embedding":
             continue
@@ -432,6 +537,9 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
             key = (spec.activation_contract or spec.activation_quantize_dequantize, spec.act_bits,
                    spec.act_group_size, spec.static_activation_contract, maximum) if act_changes else None
             groups.setdefault(key, (spec, []))[1].append(fmt)
+            if act_changes:
+                policy.append([name, fmt, str(spec.activation_contract), str(spec.act_bits), str(spec.act_group_size),
+                               None if maximum is None else float(maximum)])
             if decode_always_a16 and act_changes:
                 ab = int(spec.act_bits)
                 require(ab in (4, 8),
@@ -463,12 +571,34 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
             and all(type(v) in (int, float) and isfinite(v) and v >= 0 for v in thresholds.values()),
             "invalid Stage 1 early-stop threshold")
     stopped = {}
-    require(sequence_rows is None or not thresholds and sequence_rows.sequences == len(fit_ids)
+    require(not thresholds or shard is None and parts is None, "a bounded Stage 1 run splits by unit, not by sequence")
+    rows_of = range(len(fit_ids)) if shard is None else shard
+    require(len(rows_of) == len(fit_ids), "a B2 shard names one global row per sequence")
+    require(sequence_rows is None or not thresholds and (shard is not None or sequence_rows.sequences == len(fit_ids))
             and sequence_rows.probes == probes,
             "per-sequence B2 rows need every window of the draw")
     if sequence_rows is not None:
         sequence_rows.bind(fit_ids.device)
-    seq_z_by_bits = {}
+    bound = masks = None
+    if shard is not None or parts is not None:
+        require(type(identity) is str and identity, "B2 shards need the identity of their draw and wave")
+        bound = codec.sha256([identity, policy, decode_always_a16, sorted(unrouted & menus.keys()), sorted(unscored & menus.keys()),
+                              [[n, (structures or {}).get(n), (rank_k or {}).get(n)] for n in sorted(menus)]])
+        masks = tuple(codec.sha256(row) for row in completion_mask.tolist()) if decode_always_a16 else ()
+    seq_z_by_bits, fresh = {}, []
+
+    def tally(table, key, n, term):
+        if shard is None:
+            table[key] = table.get(key, 0) + term
+        else:
+            fresh.append((table, key, rows_of[n], term))
+
+    def flush():
+        """Read a window group's terms in one transfer."""
+        if fresh:
+            for (table, key, n, _), value in zip(fresh, torch.stack([term for *_, term in fresh]).tolist(), strict=True):
+                table.setdefault(key, []).append((n, value))
+            fresh.clear()
 
     def accumulate(windows, start):
         deltas, uses, visits = {}, defaultdict(int), defaultdict(list)
@@ -484,13 +614,13 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
                     for fmt in menus[name]:
                         key = name, fmt
                         if is_raw_embedding_format(fmt):
-                            totals[key] = grad.new_zeros(())
+                            totals[key] = grad.new_zeros(()) if shard is None else []
                         else:
                             delta = renders[key].index_select(0, ids).float() - source
                             z = grad @ delta.flatten()
-                            totals[key] = totals.get(key, 0) + z.double().square().sum() / (2 * probes)
+                            tally(totals, key, n, z.double().square().sum() / (2 * probes))
                             if sequence_rows is not None:
-                                sequence_rows.add(key, n, z)
+                                sequence_rows.add(key, rows_of[n], z)
                     continue
                 parts = (gradient,) if grouped.get(names[0]) else gradient.split([w.shape[0] for w in weights], -1)
                 for name, w, g in zip(names, weights, parts, strict=True):
@@ -523,27 +653,29 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
                                            return_parts=mask_active, upgrade_contracts=up)
             for (g, x, n), entry in zip(active, scores, strict=True):
                 values, w_values, up_values = entry if mask_active else (entry, None, None)
+                scales = dict(zip(values, scale_row_batch(g, x, [renders[name, fmt] for fmt in values], probes,
+                                                          STAGE1_TILE_ELEMENTS))) if scaled and sequence_rows is not None else {}
                 for fmt, z in values.items():
                     key = name, fmt
-                    totals[key] = totals.get(key, 0) + z.double().square().sum() / (2 * probes)
+                    tally(totals, key, n, z.double().square().sum() / (2 * probes))
                     if mask_active and key in act_bits_by_key:
                         w_z = w_values[fmt]
-                        a16_totals[key] = a16_totals.get(key, 0) + w_z.double().square().sum() / (2 * probes)
+                        tally(a16_totals, key, n, w_z.double().square().sum() / (2 * probes))
                         up_z = up_values[fmt] if (up_values is not None and fmt in up_values) else None
                         if up_z is not None:
-                            a8_totals[key] = a8_totals.get(key, 0) + up_z.double().square().sum() / (2 * probes)
+                            tally(a8_totals, key, n, up_z.double().square().sum() / (2 * probes))
                         if sequence_rows is not None:
                             ab = act_bits_by_key[key]
                             by_bits = seq_z_by_bits.setdefault(key, {})
                             raw_slot = by_bits.setdefault(ab, {})
-                            require(n not in raw_slot, f"{key}: sequence {n} visits twice")
-                            raw_slot[n] = z.double().reshape(probes)
-                            by_bits.setdefault(A16_BITS, {})[n] = w_z.double().reshape(probes)
+                            row = rows_of[n]
+                            require(row not in raw_slot, f"{key}: sequence {row} visits twice")
+                            raw_slot[row] = z.double().reshape(probes)
+                            by_bits.setdefault(A16_BITS, {})[row] = w_z.double().reshape(probes)
                             if up_z is not None:
-                                by_bits.setdefault(8, {})[n] = up_z.double().reshape(probes)
+                                by_bits.setdefault(8, {})[row] = up_z.double().reshape(probes)
                     elif sequence_rows is not None:
-                        sequence_rows.add(key, n, z, scale_rows(g, x, renders[key], probes, STAGE1_TILE_ELEMENTS)
-                                          if scaled else None)
+                        sequence_rows.add(key, rows_of[n], z, scales.get(fmt))
                 uses[x] -= 1
                 if not uses[x]:
                     del deltas[x]
@@ -551,12 +683,13 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
 
     def _envelope_choice(key, raw_val):
         ab = act_bits_by_key.get(key)
-        if ab is None or key not in a16_totals:
+        if ab is None:
             return raw_val, None
-        losses = {ab: raw_val, A16_BITS: float(a16_totals[key].item())}
+        require(key in a16_totals, f"{key}: missing paired A16 loss for decode_always_a16 envelope")
+        losses = {ab: raw_val, A16_BITS: float(a16_totals[key])}
         if ab == 4:
             require(key in a8_totals, f"{key}: missing paired A8 upgrade loss for decode_always_a16 envelope")
-            losses[8] = float(a8_totals[key].item())
+            losses[8] = float(a8_totals[key])
         env_val = monotonic_activation_losses(
             losses, a16_bits=A16_BITS, require_a16=True, executable_bits=CONTRACT_EXECUTABLE_ACT_BITS,
         )[ab]
@@ -568,6 +701,7 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
     # Do not score past a possible stopping boundary or read into the next reverse call.
     for group in batched(windows, 1 if thresholds else batch):
         accumulate(group, completed)
+        flush()
         completed += len(group)
         del group
         if thresholds and completed < len(fit_ids):
@@ -594,12 +728,26 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
                                 if not up_active:
                                     del upgrade_contracts[name][up_key]
                                 break
-    if early_stop_bounds or sequence_rows is not None:
+    if parts is None and (early_stop_bounds or sequence_rows is not None or shard is not None):
         require(completed == len(fit_ids), "incomplete Stage 1 window schedule")
-    seen = {name:count.item() for name,count in seen.items()}
+    roster = frozenset((name, fmt) for name, menu in menus.items() for fmt in menu)
+    if parts is None:
+        seen = {name: int(count) for name, count in _host_scalars(seen).items()}
+    else:
+        require(not completed and shard is None, "joined B2 shards take no windows")
+        raw = frozenset((n, f) for n, f in roster if (structures or {}).get(n) == "embedding" and is_raw_embedding_format(f))
+        totals, a16_totals, a8_totals, seen, seq_z_by_bits = _join_b2(
+            parts, len(fit_ids), probes, roster, units=menus, act_bits=act_bits_by_key, raw=raw, identity=bound, masks=masks,
+            keep_rows=sequence_rows is not None, visits=dict.fromkeys(dense.keys() & menus.keys(), rows_of) | {
+                n: rows for n, rows in (visits or {}).items() if n in menus})
+        if sequence_rows is not None:
+            sequence_rows.merge([part.sequence_rows for part in parts])
     require(unrouted.isdisjoint(seen) and not any(n in unrouted for n, _ in totals),
             "trace-unrouted owner received a gradient")
-    result = {key: value.item() for key, value in totals.items()}
+    if shard is not None:
+        return B2Part(shard, probes, roster, dict(total=totals, a16=a16_totals, a8=a8_totals), seen, seq_z_by_bits, sequence_rows,
+                      bound, masks)
+    result = _host_scalars(totals) if parts is None else totals
     if decode_always_a16:
         for key in list(result):
             if key in act_bits_by_key and key not in stopped:
@@ -609,6 +757,7 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
                     winning_rows = seq_z_by_bits.get(key, {}).get(winner_bits)
                     require(winning_rows is not None,
                             f"{key}: missing sequence rows for winning envelope precision A{winner_bits}")
+                    winning_rows = {n: row.to(fit_ids.device) for n, row in winning_rows.items()}
                     for seq_idx in sorted(winning_rows):
                         sequence_rows.add(key, seq_idx, winning_rows[seq_idx])
                     replayed = ordered_sum(
@@ -796,7 +945,8 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
         return model, profile, source_files
 
 
-def streamed_teacher(plan, spec, base, output, scope, *, device, resource_check, resource_probe, source_authentication=None):
+def streamed_teacher(plan, spec, base, output, scope, *, device, resource_check, resource_probe, source_authentication=None,
+                     reload=False):
     """Stage 1's teacher: the head resident and one decoder layer installed at a time (no R1 limit).
 
     Returns ``(model, profile, source_files, install, release, attest, window, inflight)``; ``scope`` owns the stream.
@@ -809,7 +959,7 @@ def streamed_teacher(plan, spec, base, output, scope, *, device, resource_check,
         hooks.extend(rest)
         return model
     return (*native_teacher(plan, spec, base, output, device=device, resource_check=resource_check,
-                            load=load, scope=scope, source_authentication=source_authentication), *hooks)
+                            load=load, scope=scope, source_authentication=source_authentication, reload=reload), *hooks)
 
 
 @contextmanager
@@ -849,7 +999,7 @@ def capture_teacher(plan, spec, base, output, guard, *, source_authentication=No
 
 
 def _stream_decoder(model, groups, stream, observe=None):
-    """Run the native decoder once per group. Keep one layer installed across the gate."""
+    """Run the native decoder once per group. ``observe(j, layer)`` follows group ``j``. One layer stays installed."""
     from .layer_major import layer_calls, verify_boundary
     from .layer_streaming import _get_layer_list
 
@@ -864,7 +1014,7 @@ def _stream_decoder(model, groups, stream, observe=None):
                 hidden[j] = decoder_output(layer, hidden[j], args, kwargs, len(tokens))
                 calls[j][i] = None
                 if observe:
-                    observe(tokens, i)
+                    observe(j, i)
     return hidden
 
 
@@ -936,13 +1086,42 @@ def streamed_gate(plan, spec, base, output, gate_ids, *, device):
                     yield x, project, last
 
 
-def capture_routes(model, stacks, splits, *, batch=1, stream=None):
+def capture_routes(model, stacks, splits, *, batch=1, stream=None, peers=()):
     """Capture the indices and weights received by the native experts, ``batch`` sequences per forward.
 
     The batch is a campaign property, as the expert backend is: a router GEMM over more rows may round differently.
+    ``peers`` holds more ``(model, stacks, stream, device)`` replicas. Each runs whole batches of the same draw.
     """
     import torch
+
     packed = {}
+    for split, windows in splits.items():
+        groups, everyone = windows.split(batch), [(model, stacks, stream, windows.device), *peers]
+        devices = check_replicas([m for m, *_ in everyone], [device for *_, device in everyone])
+        require(not peers or all(held.keys() == stacks.keys() and set(held.values()) <= set(m.modules())
+                                 for m, held, *_ in everyone), "route replicas differ in their expert stacks")
+        replicas = [(*r[:-1], device) for r, device in zip(everyone, devices, strict=True)][:len(groups)]
+        count, stop = len(replicas), ReplicaStop()
+        shards = list(replica_windows(partial(_route_groups, stop), [groups[r::count] for r in range(count)], replicas,
+                                      devices[:count], stop=stop))
+        draws = defaultdict(list)
+        for j, tokens in enumerate(groups):
+            taken = shards[j % count][j // count]
+            require(taken.keys() == stacks.keys(), "native forward missed a routed stack")
+            for layer, (ids, weights) in taken.items():
+                require(ids.ndim == 2 and ids.shape[0] == tokens.numel(), "invalid native route shape")
+                for key, value in (("topk_ids", ids), ("topk_weights", weights)):
+                    draws[f"{split}.layers.{layer}.{key}"].extend(value.view(len(tokens), -1, value.shape[-1]))
+        packed.update({key: torch.stack(rows) for key, rows in draws.items()})
+    return packed
+
+
+def _route_groups(stop, replica, groups):
+    """The ``{layer: (ids, weights)}`` of each group on one replica, on the host."""
+    import torch
+
+    model, stacks, stream, device = replica
+    groups, taken, received = [tokens.to(device) for tokens in groups], [{} for _ in groups], {}
     with ExitStack() as handles, torch.no_grad():
         # All routes precede the head. Keep the native tail without the unused vocabulary projection.
         if (head := getattr(model, "lm_head", None)) is not None:
@@ -950,32 +1129,27 @@ def capture_routes(model, stacks, splits, *, batch=1, stream=None):
                 x, = args or tuple(kwargs.values())
                 return x[..., :1]
             handles.enter_context(patch.object(head, "forward", skip_head))
-        received = {}
+
         def tap(layer, _module, args):
             _, ids, weights = args
             require(layer not in received and ids.shape == weights.shape, "duplicate or incomplete expert draw")
             received[layer] = (ids.detach().cpu(), weights.detach().cpu())
+
+        def collect(j, expected):
+            stop.check()
+            require(received.keys() == expected, "native forward missed a routed stack")
+            taken[j].update(received)
+            received.clear()
+
         for layer, module in stacks.items():
             handles.enter_context(module.register_forward_pre_hook(partial(tap, layer)))
-        for split, windows in splits.items():
-            draws = defaultdict(list)
-            groups = windows.split(batch)
-            def collect(tokens, expected):
-                require(received.keys() == expected, "native forward missed a routed stack")
-                for layer, (ids, weights) in received.items():
-                    require(ids.ndim == 2 and ids.shape[0] == tokens.numel(), "invalid native route shape")
-                    for key, value in (("topk_ids", ids), ("topk_weights", weights)):
-                        draws[f"{split}.layers.{layer}.{key}"].extend(value.view(len(tokens), -1, value.shape[-1]))
-                received.clear()
-
-            if stream is None:
-                for tokens in groups:
-                    model(input_ids=tokens, use_cache=False)
-                    collect(tokens, stacks.keys())
-            else:
-                _stream_decoder(model, groups, stream, lambda tokens, i: collect(tokens, {i} if i in stacks else set()))
-            packed.update({key: torch.stack(rows) for key, rows in draws.items()})
-    return packed
+        if stream is None:
+            for j, tokens in enumerate(groups):
+                model(input_ids=tokens, use_cache=False)
+                collect(j, stacks.keys())
+        else:
+            _stream_decoder(model, groups, stream, lambda j, i: collect(j, {i} if i in stacks else set()))
+    return taken
 
 
 def source_activation_scales(plan, block, scales, device, *, campaign):
@@ -1231,9 +1405,10 @@ def _stage1_observation(plan, spec, model, modules, device):
         require(expected is None, "missing launcher image for Stage 1 numeric_class")
         return {}
     arch = device.type
-    if arch == "cuda":
-        require(device.index == 0, "Stage 1 requires the single visible capture device")
-        arch = probed_wire_gpu_arch(torch)
+    if arch == "cuda":  # The probe reads device zero. This teacher can run on another one.
+        arch = probed_wire_gpu_arch(SimpleNamespace(version=torch.version, cuda=SimpleNamespace(
+            get_device_capability=lambda _: torch.cuda.get_device_capability(device),
+            get_device_properties=lambda _: torch.cuda.get_device_properties(device))))
     backends = {getattr(getattr(modules[name], "config", None), "_experts_implementation", None) or "eager"
                 for name in plan["stacks"]}
     require(not backends or backends == {campaign_experts(plan)[0]}, "different Stage 1 expert backend")
@@ -1283,14 +1458,48 @@ def stage1_wires(rosters, base, plan, diags=None):
     return wires
 
 
-def stage1(spec, base, output, *, device="cuda", exl3_backend=None, folds=None):
+def _stage1_visits(stacks, traces):
+    """The global fit rows whose routes visit each routed unit."""
+    import torch
+
+    visits = {}
+    for _, groups, layer in stacks.values():
+        ids = traces[layer]["topk_ids"].cpu().long().flatten(1)
+        held = torch.zeros(len(ids), int(ids.max()) + 1, dtype=torch.bool).scatter_(1, ids, True)
+        rows = [column.nonzero().flatten().tolist() for column in held.T]
+        for experts in groups.values():
+            visits.update((name, rows[expert] if expert < len(rows) else []) for expert, names in experts.items() for name in names)
+    return visits
+
+
+class _ReplicaGuards:
+    """Admit one device charge on every replica at once. The host charge is already the one process's total."""
+
+    def __init__(self, guards):
+        self.guards = guards
+        self.check = self._fan([guard.check for guard in guards], lambda readings: readings[0])
+
+    def _fan(self, checks, result):
+        from .memory_management import SEPARATE_RESERVATIONS
+
+        def check(label, *, reserve_bytes=0, **device):
+            return result([one(label, reserve_bytes=reserve_bytes, **device) for one in checks])
+        setattr(check, SEPARATE_RESERVATIONS, getattr(checks[0], SEPARATE_RESERVATIONS, False))
+        return check
+
+    def reservation_probe(self):
+        return self._fan([guard.reservation_probe() for guard in self.guards], all)
+
+
+def stage1(spec, base, output, *, device="cuda", exl3_backend=None, folds=None, peers=()):
     """``folds(plan, fit, wires, token_scope) -> {shard: folder}`` is the Stage 1b hook
-    (``pact_stage1b_run.stage1b``)."""
+    (``pact_stage1b_run.stage1b``). ``peers`` names more devices of the same class: each sweeps whole sequence
+    batches of the one draw. They change the time of Stage 1, never its bytes."""
     with ExitStack() as lifetime:
-        return _stage1(spec, base, output, device, lifetime, exl3_backend=exl3_backend, folds=folds)
+        return _stage1(spec, base, output, device, lifetime, exl3_backend=exl3_backend, folds=folds, peers=peers)
 
 
-def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=None):
+def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=None, peers=()):
     import os
     import tempfile
     from time import monotonic
@@ -1304,7 +1513,10 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
     from .pact_campaign_wire import campaign_rosters, render_groups, scored_wires
     from .pact_campaign_workspace import stage1_space, stage1_waves, reserve_stage1_wave
     from .pact_planning_contracts import completion_logit_mask, stage1_decode_always_a16, stage1_token_scope
+    from .sequence_group_plan import batch_row_ranges, mask_targets, plan_sequence_groups
 
+    device, *peers = replica_devices([device, *peers])
+    stop = ReplicaStop()
     if exl3_backend is not None:
         scored_wires = partial(scored_wires, exl3_backend=exl3_backend)
     plan = read_pin(base, spec["plan_inputs"])
@@ -1345,8 +1557,6 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
     require(("encoder_capture" in spec) == (folds is not None),
             "an encoder_capture spec runs through pact_stage1b_run.stage1b")
     if folds is not None:  # Stage 1b: fold every stored trellis render on the encoder draw.
-        from .pact_b2_rows import B2Rows
-
         require(plan.get("lane") == "pqx" and "early_stop_bounds" not in spec and not emb,
                 "Stage 1b folds need a PQX trellis lane, every B2 window and no embedding menu")
         folders = folds(plan, fit, wires, token_scope)
@@ -1372,69 +1582,116 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
     def progress(message):
         print(f"[stage1] {monotonic() - start:.3f}s {message}", flush=True)
 
-    guard = campaign_capture_guard(device)
-    progress(f"device {capability(device)}, load teacher")
-    model, profile, source_files, install, release, attest, window, inflight = streamed_teacher(
-        plan, spec, base, output, lifetime, device=device, resource_check=guard.check,
-        resource_probe=guard.reservation_probe)
-    progress("teacher head ready")
+    batch = min(configured_batch, len(fit))
+    shards = [range(len(fit))]
+    if peers:  # Each replica needs one whole batch.
+        shards = batch_row_ranges(len(fit), batch, (1,) * min(1 + len(peers), -(-len(fit) // batch)))
+        peers = peers[:len(shards) - 1]
+    require(not peers or not spec.get("early_stop_bounds"), "a bounded Stage 1 run splits by unit, not by sequence")
 
-    def install(layer, ahead=None, load=install):
-        progress(f"install layer {layer}")
-        load(layer, ahead)
+    def load_replica(rows, at):
+        """One streamed teacher over the global fit ``rows``. Only the first writes the source receipt."""
+        guard = campaign_capture_guard(at)
+        progress(f"device {capability(at)}, load teacher")
+        model, profile, source_files, install, release, attest, window, inflight = streamed_teacher(
+            plan, spec, base, output, lifetime, device=at, resource_check=guard.check,
+            resource_probe=guard.reservation_probe, **({"reload": True} if rows.start else {}))
+        progress("teacher head ready")
+        where = f" on {at}" if peers else ""
 
-    def settle(what):
-        if torch.device(device).type == "cuda":
-            # On unified memory the guard counts the allocator's spare blocks: log the step's peak, then return them.
-            progress(f"{what}: cuda peak allocated {torch.cuda.max_memory_allocated(device)} "
-                     f"reserved {torch.cuda.max_memory_reserved(device)}")
-            release_streamed_anchor_allocator_cache(device)
-            torch.cuda.reset_peak_memory_stats(device)
+        def settle(what):
+            if torch.device(at).type == "cuda":
+                # On unified memory the guard counts the allocator's spare blocks: log the step's peak, then return them.
+                progress(f"{what}{where}: cuda peak allocated {torch.cuda.max_memory_allocated(at)} "
+                         f"reserved {torch.cuda.max_memory_reserved(at)}")
+                release_streamed_anchor_allocator_cache(at)
+                torch.cuda.reset_peak_memory_stats(at)
 
-    def release(layer, unload=release):
-        unload(layer)
-        settle(f"release layer {layer}")
+        def install_layer(layer, ahead=None):
+            stop.check()  # A sweep of a whole shard ends at its next layer when a peer fails.
+            progress(f"install layer {layer}{where}")
+            install(layer, ahead)
+
+        def release_layer(layer):
+            release(layer)
+            settle(f"release layer {layer}")
+        return SimpleNamespace(rows=rows, device=at, guard=guard, model=model, profile=profile, source_files=source_files,
+                               install=install_layer, release=release_layer, settle=settle, attest=attest, window=window,
+                               inflight=inflight, fit=fit[rows.start:rows.stop].to(at))
+
+    replicas = [load_replica(rows, at) for rows, at in zip(shards, [device, *peers], strict=True)]
+    home, devices = replicas[0], [r.fit.device for r in replicas]
+    model, profile, source_files, install, release = home.model, home.profile, home.source_files, home.install, home.release
+    require(all(r.source_files == source_files for r in replicas), "Stage 1 replicas read different sources")
+    guard = home.guard if not peers else _ReplicaGuards([r.guard for r in replicas])
+
+    def total(pairs):
+        """The largest device charge, and the host charge of the whole process."""
+        device, host = zip(*map(tuple, pairs), strict=True)
+        return max(device), sum(host)
+
+    def inflight():
+        return total(r.inflight() for r in replicas)
     from .layer_streaming import _get_layer_list
     config = getattr(model.config, "text_config", model.config)
-    modules = {profile.live_to_recipe_name(k): v for k, v in model.named_modules()}
-    observation = _stage1_observation(plan, spec, model, modules, fit.device)
-    # Each projection belongs to the decoder layer that owns its module; the rest are the head's.
-    owner = {id(m): i for i, layer in enumerate(_get_layer_list(model)[1]) for m in layer.modules()}
-    weights_by_shard, layer_of, dense, stacks = [], [], {}, {}
-    for sub, block, members, _ in rosters:
-        weights, block_dense, packed = block_projections(plan, block, members, modules, profile, sparse="unit_formats" in sub)
-        weights_by_shard.append(weights)
-        layer_of.append(min(owner.get(id(m), config.num_hidden_layers) for m in [*block_dense.values(), *(packed or ())[:1]]))
-        name = block["module"]
-        if name in fixed:
-            continue
-        dense.update(block_dense)
-        if packed:
-            module, groups = packed
-            _, merged, _ = stacks.setdefault(name, (module, defaultdict(dict), layer_of[-1]))
-            for parent, experts in groups.items():
-                merged[parent].update(experts)
+    for r in replicas:
+        r.modules = {r.profile.live_to_recipe_name(k): v for k, v in r.model.named_modules()}
+        # Each projection belongs to the decoder layer that owns its module; the rest are the head's.
+        owner = {id(m): i for i, layer in enumerate(_get_layer_list(r.model)[1]) for m in layer.modules()}
+        r.weights, r.layer_of, r.dense, r.stacks = [], [], {}, {}
+        for sub, block, members, _ in rosters:
+            weights, block_dense, packed = block_projections(plan, block, members, r.modules, r.profile, sparse="unit_formats" in sub)
+            r.weights.append(weights)
+            r.layer_of.append(min(owner.get(id(m), config.num_hidden_layers) for m in [*block_dense.values(), *(packed or ())[:1]]))
+            name = block["module"]
+            if name in fixed:
+                continue
+            r.dense.update(block_dense)
+            if packed:
+                module, groups = packed
+                _, merged, _ = r.stacks.setdefault(name, (module, defaultdict(dict), r.layer_of[-1]))
+                for parent, experts in groups.items():
+                    merged[parent].update(experts)
+    modules, weights_by_shard, layer_of, stacks = home.modules, home.weights, home.layer_of, home.stacks
+    observation, *others = [_stage1_observation(plan, spec, r.model, r.modules, r.fit.device) for r in replicas]
+    require(all(other == observation for other in others), "Stage 1 replicas differ in their numeric class")
 
     _require_tappable_experts(stacks)
     traces = _stage1_routes(plan, spec, base, output, fit, dict.fromkeys(layer for _, _, layer in stacks.values())) if stacks else {}
     unrouted = _trace_unrouted(stacks, traces)
     unscored = frozenset() if logit_mask is None else _causally_unscored(stacks, traces, logit_mask, config.num_hidden_layers)
+    binding, visits, draw_tokens = None, None, {}
+    if peers:
+        from .pact_campaign_io import campaign_experts
+        draw = plan_sequence_groups(
+            len(fit), len(shards), seq_len=fit.shape[1], vocab_size=config.vocab_size, k_probes=spec["k_probes"],
+            probe_seed=spec["seed_base"], batch_size=batch, targets=None if logit_mask is None else mask_targets(logit_mask),
+            trace_digest=codec.sha256([spec["fit_ids"]["sha256"], spec.get("routing_traces"), spec["plan_inputs"]["sha256"]]),
+            numeric_class=observation.get("numeric_class") or dict(  # A plan without a launcher image states no class.
+                device_arch=fit.device.type, dtype_contract="unstated", grouped_backend=campaign_experts(plan)[0],
+                image_digest="0" * 64))
+        require([tuple(rows) for rows in shards] == [s.seq_indices for s in draw.shards], "Stage 1 shards differ from the draw")
+        binding, visits, draw_tokens = draw.shards[0].draw_seed_binding, _stage1_visits(stacks, traces), dict(tokens=draw.token_count)
     logit_mask = None if logit_mask is None else logit_mask.to(fit.device)
     # Only a grouped forward binds every tapped row to the verified expert IDs.
     from .grouped_experts import active
-    absent = unrouted if all(active(module) for module, _, _ in stacks.values()) else frozenset()
-    taps_at = defaultdict(lambda: ({}, []))
-    for (_, block, members, _), layer in zip(rosters, layer_of, strict=True):
-        if block["module"] not in fixed:
-            taps_at[layer][0].update((m, dense[m]) for m in members if m in dense)
-    for stack in stacks.values():
-        taps_at[stack[2]][1].append(stack)
+    grouped = all(active(module) for r in replicas for module, _, _ in r.stacks.values())
+    require(not peers or grouped, "an eager expert tap patches the process: use one Stage 1 replica")
+    absent = unrouted if grouped else frozenset()
+    for r in replicas:
+        r.taps_at = defaultdict(lambda: ({}, []))
+        for (_, block, members, _), layer in zip(rosters, layer_of, strict=True):
+            if block["module"] not in fixed:
+                r.taps_at[layer][0].update((m, r.dense[m]) for m in members if m in r.dense)
+        for stack in r.stacks.values():
+            r.taps_at[stack[2]][1].append(stack)
+        r.traces = {layer: {k: v[r.rows.start:r.rows.stop] for k, v in trace.items()} for layer, trace in traces.items()}
+    taps_at = home.taps_at
     width = max((w.shape[1] for (_, b, _, _), weights in zip(rosters, weights_by_shard, strict=True)
                  if b["module"] not in fixed for w in weights.values()), default=0)
     # One sequence's boundary row of the BF16 teacher.
     streams = profile.hidden_streams(config)
     boundary = fit.shape[1] * config.hidden_size * streams * torch.bfloat16.itemsize
-    batch = min(configured_batch, len(fit))
     def layer_bytes(layer):
         return _stage1_layer_bytes(config, layer, fit.shape[1], width, *taps_at.get(layer, ({}, [])), traces,
                                    spec["k_probes"], boundary, batch, streams)
@@ -1448,20 +1705,32 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
         fixed_block = rosters[i][1]["module"] in fixed
         weights = {n: weights_by_shard[i][n] for n in names}
         rows = B2Rows(len(fit), spec["k_probes"]) if folders else None
+        # A shard keeps one gradient vector per visit. The first device holds its own beside the merged rows.
+        held = B2Rows(max(map(len, shards)), spec["k_probes"], shard=True) if folders and peers else None
         charge = stage1_space(weights, wires[i][1].get(aliases[0], {}), cuda=fit.device.type != "cpu", sigma_bytes=sigma,
                               gpu_unpack=gpu_unpack, graph_bytes=0 if fixed_block else layer_bytes(layer_of[i]),
                               sequence_rows=rows, fold=any(map(is_fold, aliases)))
         # Each fold alias holds a second FP32 render; every alias keeps its own sequence rows.
-        extra = sum(map(is_fold, aliases)) * sum(4 * w.numel() for w in weights.values()) + (len(aliases) - 1) * sum(
-            rows.retained_bytes(w.shape[0]) for w in weights.values()) if rows else 0
+        extra = sum(map(is_fold, aliases)) * sum(4 * w.numel() for w in weights.values()) + sum(
+            (len(aliases) - 1) * rows.retained_bytes(n) + len(aliases) * (
+                rows.transfer_bytes(n) + (held.retained_bytes(n) + 8 * n if held else 0)
+                + 16 * rows.sequences * rows.probes * decode_always_a16)
+            for n in (w.shape[0] for w in weights.values())) if rows else 0
         return charge._replace(renders=charge.renders + extra - sum(weights[n].nbytes for n in absent.intersection(weights)))
+
+    def share(r, item):
+        """The first device decodes. A peer holds the copied renders and scores them."""
+        return item if r is home else item._replace(decode=0, host=item.score_host)
+
+    def admits(item, checks):
+        return all([share(r, item).check(check) for r, check in zip(replicas, checks, strict=True)])
 
     def partition(work, device_bytes, cpu_bytes):
         """Split only a refused routed group. Keep each expert's projections and all wire aliases together."""
-        fits = guard.reservation_probe()
+        fits = [r.guard.reservation_probe() for r in replicas]
         def chunks(key, request):
             i, aliases, names = key
-            if rosters[i][1]["module"] in plan["stacks"] and not request.beside(device_bytes, cpu_bytes).check(fits):
+            if rosters[i][1]["module"] in plan["stacks"] and not admits(request.beside(device_bytes, cpu_bytes), fits):
                 experts = defaultdict(list)
                 for name in names:
                     experts[plan["expert_units"][name]["expert"]].append(name)
@@ -1495,14 +1764,19 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
         lookup = model.get_input_embeddings()
         require(list(lookup.weight.shape) == emb["shape"], "teacher embedding differs from plan")
         emb_weights = {emb_name: lookup.weight}
+        for r in replicas:
+            r.lookup = r.model.get_input_embeddings()
         emb_spaces = {fmt: stage1_space(emb_weights, records, cuda=fit.device.type != "cpu", sigma_bytes=sigma,
                                      graph_bytes=layer_bytes(-1), gpu_unpack=gpu_unpack, lookup=True)
                       for fmt, records in emb_catalog.items()}
     recompute = {layer: layer_bytes(layer) for layer in range(first, config.num_hidden_layers + 1)}
     largest = _stage1_sweep_bytes(config, fit.shape[1], boundary, batch, recompute, streams)
     if fixed_work:
-        fixed_work = partition(fixed_work, *window)
-    window_device, window_host = _admit_stage1_window(guard, window, largest if spaces else 0, fixed_work.values())
+        fixed_work = partition(fixed_work, *total(r.window for r in replicas))
+    window_device, window_host = total(_admit_stage1_window(
+        r.guard, r.window, largest if spaces else 0, fixed_work.values()) for r in replicas)
+    if peers:
+        reserve_allocation(guard.check, "Stage 1 source windows", cpu_bytes=window_host, device_bytes=window_device)
 
     cells_by_shard = [defaultdict(dict) for _ in rosters]
     identities = [{} for _ in rosters]
@@ -1538,7 +1812,7 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
             if layer < count:
                 release(layer)
     if not spaces:
-        progress(f"source initialization {attest()['status']}")
+        progress(f"source initialization {home.attest()['status']}")
     if fixed_work and spaces:
         release_streamed_anchor_allocator_cache(fit.device)
     result, seen = {}, {}
@@ -1551,47 +1825,81 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
             placement = partition(spaces, window_device, window_host)
             if emb:
                 placement.update(emb_spaces)
-            peak = max(*(s.renders + max(s.decode, s.score) for s in placement.values()), largest) + window_device
+            peaks = [max(*(s.renders + max(s.decode, s.score) for s in (share(r, item) for item in placement.values())), largest)
+                     + window_device for r in replicas]
             host = max(s.host for s in placement.values()) + window_host
             reading = guard.check("Stage 1 scratch placement")
-            progress(f"scratch placement beside device {peak} host {host} bytes: available "
+            progress(f"scratch placement beside device {peaks[0]} host {host} bytes: available "
                      f"{reading.get('host_mem_available_bytes')} reserved {reading.get('cuda_reserved_bytes')} "
                      f"host floor {reading.get('host_floor_bytes')}")
             # Placement never changes the bytes Stage 1 writes. The tiers are a host fact, not campaign input.
             declared = campaign_json(os.environ.get("PRISMAQUANT_SCRATCH_TIERS", "[]").encode())
-            tiers = scratch_tiers(capability(fit.device), declared or [dict(path=tempfile.gettempdir())],
-                                  fits=lambda **charge: reserve_allocation(guard.reservation_probe(),
-                                                                           "Stage 1 scratch tier", **charge),
-                                  beside=(peak, host), binder=lambda tier: hca_binder(tier.get("hca")))
-            # Entered after its planes, so its exit joins all plane I/O before they close. A plane keeps a staging
-            # buffer for each call that the sweep has in flight (a group of reads ahead, a direct read, a write): 3 or more.
-            storage = scope.enter_context(ExitStack())  # Lazy planes must also outlive the sweep's I/O.
-            sweep = scope.enter_context(LayerMajor(model, fit, first, spec["k_probes"], spec["seed_base"],
-                                                   planes(tiers, storage, fit.device, stages=max(3, batch + 2)),
-                                                   install=install, release=release, batch=batch,
-                                                   position_mask=logit_mask))
-            progress(f"forward sweep: {sweep.count} layers, {len(fit)} sequences, first scored layer {first}")
-            sweep.forward()
-            for layer in sweep.reverse():
-                dense_at, stacks_at = taps_at.get(layer, ({}, []))
-                taps = _stage1_taps(dense_at, stacks_at, traces, sweep.groups(layer), fit.device)
+            declared = scratch_shares(declared or [dict(path=tempfile.gettempdir())], len(replicas))
+            for r, peak in zip(replicas, peaks, strict=True):
+                def fits(cpu_bytes, device_bytes, guard=r.guard):
+                    return reserve_allocation(guard.reservation_probe(), "Stage 1 scratch tier",
+                                              cpu_bytes=host + len(replicas) * (cpu_bytes - host), device_bytes=device_bytes)
+                tiers = scratch_tiers(capability(r.device), declared, fits=fits,
+                                      beside=(peak, host), binder=lambda tier: hca_binder(tier.get("hca")))
+                # Entered after its planes, so its exit joins all plane I/O before they close. A plane keeps a staging
+                # buffer for each call that the sweep has in flight (a group of reads ahead, a direct read, a write): 3 or more.
+                storage = scope.enter_context(ExitStack())  # Lazy planes must also outlive the sweep's I/O.
+                mask = None if logit_mask is None else logit_mask[r.rows.start:r.rows.stop].to(r.device)
+                r.sweep = scope.enter_context(LayerMajor(
+                    r.model, r.fit, first, spec["k_probes"], spec["seed_base"],
+                    planes(tiers, storage, r.fit.device, stages=max(3, batch + 2)), install=r.install, release=r.release,
+                    batch=batch, position_mask=mask, **(dict(draw_tokens, first_row=r.rows.start) if peers else {})))
+            count = home.sweep.count
+
+            def score(windows, renders, menus, maxima, dense_of, cells, *, sequence_rows=None, completion_mask=None, **options):
+                """Score one wave. With peers each shard returns its terms, and one join makes the serial sums."""
+                options |= dict(completion_mask=completion_mask, sequence_rows=sequence_rows)
+                if peers:
+                    options |= dict(visits=visits, identity=codec.sha256([binding, cells]))
+                else:
+                    return measure_b2(fit, dense_of(home), renders, menus, maxima, spec["k_probes"], windows=windows[0], **options)
+
+                def shard(r, windows):
+                    copies = {id(t): t for t in renders.values()}  # Aliases share one render on every device.
+                    copies = {at: t.to(r.device) for at, t in copies.items()}
+                    rows = None if sequence_rows is None else B2Rows(len(fit), spec["k_probes"], shard=True)
+                    if rows is not None:
+                        rows.bind(r.fit.device)
+                    mask = None if completion_mask is None else completion_mask[r.rows.start:r.rows.stop]
+                    return measure_b2(r.fit, dense_of(r), {key: copies[id(t)] for key, t in renders.items()}, menus, maxima,
+                                      spec["k_probes"], windows=windows, shard=r.rows,
+                                      **options | dict(completion_mask=mask, sequence_rows=rows))
+                parts = list(replica_windows(shard, windows, replicas, devices, stop=stop))
+                return measure_b2(fit, dense_of(home), renders, menus, maxima, spec["k_probes"], parts=parts, **options)
+
+            def drain(_, windows):
+                for _ in windows:
+                    pass
+
+            progress(f"forward sweep: {count} layers, {len(fit)} sequences, first scored layer {first}")
+            list(replica_windows(lambda r, _: r.sweep.forward(), replicas, replicas, devices, stop=stop))
+            for layer, *_ in zip(*(r.sweep.reverse() for r in replicas), strict=True):
+                dense_at = taps_at.get(layer, ({}, []))[0]
+                for r in replicas:
+                    r.taps = _stage1_taps(*r.taps_at.get(layer, ({}, [])), r.traces, r.sweep.groups(layer), r.fit.device)
                 # The next layer's prefetch is not in the guard's reading until it lands: charge it to every wave.
                 pending, host = inflight()
                 reserve_allocation(guard.check, "Stage 1 layer recompute", cpu_bytes=host, device_bytes=recompute[layer] + pending)
                 if layer == -1:
                     emb_cells, sources = {}, {}
-                    def lookup_tap(sequences, observe):
-                        return projection_taps({emb_name: lookup}, [], observe)
+                    def lookup_tap(r, _sequences, observe):
+                        return projection_taps({emb_name: r.lookup}, [], observe)
                     for fmt in emb["formats"]:
                         if is_raw_embedding_format(fmt):  # The raw source bytes: zero B2 and no wire
                             emb_cells[fmt] = dict(shape=emb["shape"], wire_sha256=None, b2=0.0)
                             continue
-                        emb_spaces[fmt].beside(pending, host).check(guard.check)
+                        admits(emb_spaces[fmt].beside(pending, host), [r.guard.check for r in replicas])
                         renders, cells = scored_wires(emb_weights, [fmt], emb_root, emb_catalog,
                                                       {emb_name: emb["tensor"]}, sources)
-                        windows = sweep.windows(-1, lookup_tap, expected={emb_name}, propagate=False)
-                        scores, counts = measure_b2(fit, emb_weights, renders, [fmt], {}, spec["k_probes"],
-                                                    structures={emb_name: "embedding"}, windows=windows)
+                        windows = [r.sweep.windows(-1, partial(lookup_tap, r), expected={emb_name}, propagate=False)
+                                   for r in replicas]
+                        scores, counts = score(windows, renders, [fmt], {}, lambda r: {emb_name: r.lookup.weight}, cells,
+                                               structures={emb_name: "embedding"})
                         emb_cells[fmt] = cells[emb_name][fmt] | dict(b2=scores[emb_name, fmt])
                         seen.update(counts)
                         del renders
@@ -1600,21 +1908,29 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
                     ahead = inflight()
                     chunks = partition(remaining, *ahead)
                     charged = {key: item.beside(*ahead) for key, item in chunks.items()}
-                    return chunks, charged, stage1_waves(charged, guard) if charged else [[]]
+                    waves = stage1_waves(charged, home.guard) if charged else [[]]
+                    for r in replicas[1:] if charged else ():  # A peer can only cut a wave of the first device again.
+                        waves = [part for wave in waves
+                                 for part in stage1_waves({key: share(r, charged[key]) for key in wave}, r.guard)]
+                    return chunks, charged, waves
+
+                def reserve_wave(wave, check):
+                    return all([reserve_stage1_wave(check(r.guard), wave, {key: share(r, layer_spaces[key]) for key in wave})
+                                for r in replicas])
 
                 chunks, layer_spaces, waves = plan_waves({k: s for k, s in spaces.items() if layer_of[k[0]] == layer})
                 counts_at = None
                 while waves:
-                    if layer_spaces and not reserve_stage1_wave(guard.reservation_probe(), waves[0], layer_spaces):
+                    if layer_spaces and not reserve_wave(waves[0], lambda guard: guard.reservation_probe()):
                         chunks, layer_spaces, waves = plan_waves({key: chunks[key] for wave in waves for key in wave})
                     wave = waves.pop(0)
                     # The input cotangents replace the output cotangents that each wave reads; no layer reads the first's.
-                    windows = sweep.windows(layer, taps, expected=dense_at.keys(), propagate=not waves and layer > first)
+                    windows = [r.sweep.windows(layer, r.taps, expected=dense_at.keys(), propagate=not waves and layer > first)
+                               for r in replicas]
                     if not wave:
-                        for _ in windows:
-                            pass
+                        list(replica_windows(drain, windows, replicas, devices, stop=stop))
                         continue
-                    reserve_stage1_wave(guard.check, wave, layer_spaces)
+                    reserve_wave(wave, lambda guard: guard.check)
                     renders, role_views = {}, {}
                     menus = {member: [] for i, (_, block, members, _) in enumerate(rosters)
                              if layer_of[i] == layer and block["module"] not in fixed for member in members}
@@ -1627,29 +1943,36 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
                     del role_views, rendered  # No reference may outlive the wave's renders.
                     progress(f"layer {layer}: decoded {len(renders)} renders")
                     rows_at = B2Rows(len(fit), spec["k_probes"]) if folders else None
-                    scores, counts = measure_b2(fit, dense_at, renders, menus, maxima, spec["k_probes"], unrouted,
-                                                sequence_rows=rows_at,
-                                                structures=member_structures, windows=windows, rank_k=rank_k, profile=profile,
-                                                batch=call_batch(layer, sweep.count, batch), unscored=unscored,
-                                                decode_always_a16=decode_always_a16,
-                                                completion_mask=fit_mask if decode_always_a16 else None,
-                                                a16_only=a16_only_members,
-                                                early_stop_bounds={k: v for k, v in thresholds.items()
-                                                                   if k[1] in menus.get(k[0], ())} if thresholds else None)
+                    scores, counts = score(windows, renders, menus, maxima, lambda r: r.taps_at.get(layer, ({}, []))[0],
+                                           [layer, {n: cells_by_shard[i][n] for i, _, names in wave for n in names}] if peers else None,
+                                           unrouted=unrouted, sequence_rows=rows_at,
+                                           structures=member_structures, rank_k=rank_k, profile=profile,
+                                           batch=call_batch(layer, count, batch), unscored=unscored,
+                                           decode_always_a16=decode_always_a16,
+                                           completion_mask=fit_mask if decode_always_a16 else None,
+                                           a16_only=a16_only_members,
+                                           early_stop_bounds={k: v for k, v in thresholds.items()
+                                                              if k[1] in menus.get(k[0], ())} if thresholds else None)
                     progress(f"layer {layer}: scored wave, {len(waves)} waves left")
                     require(counts.keys() == menus.keys(), "incomplete Stage 1 gradient counts")
                     require(counts_at is None or counts_at == counts, "gradient counts differ across Stage 1 waves")
                     counts_at = counts
                     result.update(scores)
                     if rows_at is not None:  # Both renders of each fold keep their rows for the price row.
-                        seq_rows.update({key: {f: t.cpu() for f, t in row.items() if f in ("b2_seq", "z", "b2_grad_out")}
-                                         for key, row in rows_at.result().items()})
-                    del renders
-                    release_streamed_anchor_allocator_cache(fit.device)
+                        kept = host_rows(rows_at.result(), ("b2_seq", "z", "b2_grad_out"))
+                        require(all(ordered_sum(row["b2_seq"].tolist()) == scores[key] for key, row in kept.items()),
+                                "per-sequence B2 rows differ from their prices")
+                        seq_rows.update(kept)
+                    del renders, windows
+                    for r in replicas:
+                        release_streamed_anchor_allocator_cache(r.fit.device)
                 seen.update(counts_at or {})
-                if layer == sweep.count:
-                    settle("head reverse")  # the head stays resident, so no release() returns its spare blocks
-            progress(f"reverse sweep complete, source initialization {attest()['status']}")
+                if layer == count:
+                    for r in replicas:
+                        r.settle("head reverse")  # the head stays resident, so no release() returns its spare blocks
+            contracts = [r.attest() for r in replicas]
+            require(all(contract == contracts[0] for contract in contracts), "Stage 1 replicas loaded different source state")
+            progress(f"reverse sweep complete, source initialization {contracts[0]['status']}")
     bundled = "shards" in spec
     refs = []
     trace_ref = spec.get("routing_traces")

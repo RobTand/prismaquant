@@ -72,8 +72,8 @@ def unique_temp_suffix() -> str:
 
 
 def atomic_write_bytes(path: Path, payload: bytes, *, writer_identities=None,
-                       writer_directories=None) -> None:
-    """Publish bytes durably; a crash leaves either the old or new file."""
+                       writer_directories=None, on_publish=None) -> None:
+    """Call on_publish when the new file becomes visible, before the directory sync."""
     temporary = path.with_name(path.name + unique_temp_suffix())
     if writer_directories is None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -94,6 +94,9 @@ def atomic_write_bytes(path: Path, payload: bytes, *, writer_identities=None,
             else:
                 os.link(temporary.name, path.name, src_dir_fd=directory_fd,
                         dst_dir_fd=directory_fd, follow_symlinks=False)
+            if on_publish is not None:
+                on_publish()
+            if writer_directories is not None:
                 os.unlink(temporary.name, dir_fd=directory_fd)
             os.fsync(directory_fd)
             if writer_identities is not None:

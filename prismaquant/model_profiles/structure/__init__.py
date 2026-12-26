@@ -248,6 +248,40 @@ class PromptEncoderSpec:
 
 
 @dataclass(frozen=True)
+class ReleaseSpec:
+    """What a served PQX release changes against the source checkpoint, and how its ranks split it (``pqx_topology``).
+
+    ``leaf_names`` renames linears, and ``grouped_linears`` names the config field with the group count of a grouped linear: each
+    group is one leaf ``<linear>.g<i>``. ``tp_axes`` gives the shard axis of a leaf at tensor parallel 2 (row: input, column: output);
+    other leaves are on every rank. ``fixed_split`` lists the fixed tensors that split on their first dimension, and
+    ``table_files`` gives the file of each table that the runtime reads outside the model shards, by tensor name pattern. ``memory`` has the free
+    floor of a host, the engine settings of the measurement and, for each measured topology, the bytes outside the weights, the dense rates and the routed rates that
+    the release may use. ``measured_q256`` of a context lists the routed means that ran there."""
+
+    architecture: str
+    leaf_names: Mapping[str, str]
+    grouped_linears: Mapping[str, str]
+    tp_axes: Mapping[str, str]
+    fixed_names: tuple[tuple[str, str], ...]
+    table_files: tuple[tuple[str, str], ...]
+    fixed_split: tuple[str, ...]
+    kv_source_layers: str
+    kv_record_bytes: tuple[int, int]
+    moe_boundaries: Mapping[str, str]
+    memory: Mapping[str, Any]
+
+    @classmethod
+    def from_dict(cls, payload):
+        check = Contract(prefix="release.")
+        check.require(payload.keys() == {f.name for f in fields(cls)}, "keys differ from the ReleaseSpec fields")
+        maps = {k: check.mapping(payload[k], where=k) for k in ("leaf_names", "grouped_linears", "tp_axes", "fixed_names", "table_files", "moe_boundaries", "memory")}
+        check.require(set(maps["tp_axes"].values()) <= {"row", "column"}, "tp_axes takes row or column")
+        latent, key = payload["kv_record_bytes"]
+        return cls(**payload | maps | dict(fixed_names=tuple(maps["fixed_names"].items()), table_files=tuple(maps["table_files"].items()), fixed_split=tuple(payload["fixed_split"]),
+                   kv_record_bytes=(check.integer(latent, where="kv_record_bytes", minimum=1), check.integer(key, where="kv_record_bytes", minimum=1))))
+
+
+@dataclass(frozen=True)
 class PactScopeSpec:
     """Declared PACT measurement scope for one architecture family.
 
@@ -431,6 +465,7 @@ class ModelStructureSpec(CheckpointCapabilities):
     visual_root_prefixes: tuple[str, ...] = ()
     pact: PactScopeSpec = field(default_factory=PactScopeSpec)
     prompt_encoder: PromptEncoderSpec | None = None
+    release: ReleaseSpec | None = None
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> "ModelStructureSpec":
@@ -556,6 +591,7 @@ class ModelStructureSpec(CheckpointCapabilities):
             **vars(CheckpointCapabilities.from_dict(payload)),
             pact=PactScopeSpec.from_dict(payload.get("pact")),
             prompt_encoder=PromptEncoderSpec.from_dict(payload["prompt_encoder"]) if "prompt_encoder" in payload else None,
+            release=ReleaseSpec.from_dict(payload["release"]) if "release" in payload else None,
         )
 
     def for_config(

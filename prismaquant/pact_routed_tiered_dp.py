@@ -1,7 +1,8 @@
-"""Exact tiered per-expert rate allocation for one routed MoE stack.
+"""Exact tiered per-expert rate allocation for one routed MoE stack, or for all stacks that share a rank budget.
 
 Inputs are fit-only: the fit routing mass of each expert and its Stage 1 B2 loss at each tier rung.
-The integer-slot DP spends exactly ``experts * target_q256``, so the stack's mean rate is the target.
+The integer-slot DP spends exactly ``experts * target_q256``, so the mean rate is the target. One rung covers the
+gate, up and down projections of an expert. A cell that the row-collapse guard refused is never a choice.
 """
 from __future__ import annotations
 
@@ -9,6 +10,7 @@ from bisect import bisect_left
 from dataclasses import dataclass
 from fractions import Fraction
 import math
+import sys
 
 import numpy as np
 
@@ -192,7 +194,33 @@ def apply_zero_visit_prior(
     return pf, conditional, objective, scale, planned_b2
 
 
-def _planned_objective(routing_mass, b2_raw, config):
+def tier_table(cells, experts, tier_rungs, roles):
+    """``(losses, available)``, both experts x rungs, from ``(expert, projections, rung, loss)`` cells. A loss of ``None`` is a
+    guard escape. Each expert states each of ``roles`` once at every rung. A missing, repeated or nonfinite cell is refused. The losses
+    are exact fractions."""
+    seen, column = {}, {q: k for k, q in enumerate(tier_rungs)}
+    losses, available = np.full((experts, len(column)), Fraction(0), dtype=object), np.ones((experts, len(column)), dtype=bool)
+    for expert, projections, rung, loss in cells:
+        where = f"expert {expert} {'/'.join(projections)} R{rung}"
+        check.require(type(expert) is int and 0 <= expert < experts and rung in column and set(projections) <= set(roles),
+                      f"{where}: unknown tier cell")
+        check.require(loss is None or not isinstance(loss, bool) and math.isfinite(loss) and loss >= 0, f"{where}: nonfinite or negative loss")
+        for p in projections:
+            check.require((expert, p, rung) not in seen, f"{where}: duplicate tier cell")
+            seen[expert, p, rung] = True
+        if loss is None:
+            available[expert, column[rung]] = False
+        else:
+            losses[expert, column[rung]] += Fraction(loss)
+    missing = next(((e, p, q) for e in range(experts) for p in roles for q in column if (e, p, q) not in seen), None)
+    check.require(roles and experts and missing is None, f"missing tier cell {missing}")
+    stuck = np.flatnonzero(~available.any(1))
+    check.require(not stuck.size, f"experts {stuck[:5].tolist()} have no admitted tier rung")
+    losses[~available] = Fraction(0)
+    return losses, available
+
+
+def _planned_objective(routing_mass, b2_raw, config, available=None):
     """Return (pf, guard sensitivity, objective, scale). The objective is in units of ``scale``, the largest active B2,
     so a finite B2 cannot overflow ``B2 / pf``. Both "full" and "routing_only" guard with the sensitivity they plan by."""
     check.require(isinstance(config, TieredDPConfig), "config must be a TieredDPConfig")
@@ -202,39 +230,87 @@ def _planned_objective(routing_mass, b2_raw, config):
         raise ValueError("b2_raw must be a rectangular numeric array") from error
     check.require(b2.ndim == 2 and b2.shape[1] == len(config.tier_rungs), "b2_raw must be experts x tier rungs")
     return apply_zero_visit_prior(
-        routing_mass, b2_raw, prior_beta=config.prior_beta, eps_mass=config.eps_mass, tier_mode=config.tier_mode,
+        routing_mass, b2_raw, prior_beta=config.prior_beta, eps_mass=config.eps_mass, tier_mode=config.tier_mode, available_mask=available,
     )[:4]
 
 
-def _exact_dp(objective, costs, slots):
-    """Spend exactly ``slots``; on equal objective the lower tier index wins. Unreachable is not overflow."""
-    experts = len(objective)
-    dp = np.full(slots + 1, np.inf)
-    dp[0] = 0.0
+#: Bits of one int64 limb of an exact objective. The sum of two limbs and a carry stays below 2**63.
+_LIMB_BITS = 62
+
+
+def _objective_limbs(objective):
+    """``(exact fractions, int64 limbs [experts, rungs, n])``, low limb first. All cells share one integer scale, and ``n`` limbs hold the
+    largest possible sum over the experts, so no addition or comparison rounds or overflows."""
+    exact = [[Fraction(v) for v in row] for row in objective]
+    scale = math.lcm(*{v.denominator for row in exact for v in row})
+    whole = [[v.numerator * (scale // v.denominator) for v in row] for row in exact]
+    unit = math.gcd(*(v for row in whole for v in row)) or 1
+    n = (len(whole) * max(map(max, whole)) // unit).bit_length() // _LIMB_BITS + 1
+    mask = (1 << _LIMB_BITS) - 1
+    return exact, np.array([[[v // unit >> _LIMB_BITS * i & mask for i in range(n)] for v in row] for row in whole], dtype=np.int64)
+
+
+def _exact_dp(objective, costs, totals, available=None):
+    """``[(choice, exact loss)]`` that spends exactly each slot count of ``totals``, from one forward table. On equal objective the
+    lower tier index wins. The comparison is exact. A choice outside ``available`` does not exist."""
+    exact, limbs = _objective_limbs(objective)
+    experts, slots, n = len(limbs), max(totals), limbs.shape[2]
+    dp = np.zeros((n, slots + 1), dtype=np.int64)
     reach = np.zeros(slots + 1, dtype=bool)
     reach[0] = True
-    back = np.zeros((experts, slots + 1), dtype=np.int16)
+    back = np.zeros((experts, slots + 1), dtype=np.min_scalar_type(len(costs) - 1))
     for e in range(experts):
-        current, live = np.full(slots + 1, np.inf), np.zeros(slots + 1, dtype=bool)
+        current, live = np.zeros_like(dp), np.zeros(slots + 1, dtype=bool)
+        top = min(slots, (e + 1) * max(costs))  # No earlier expert reaches a higher slot.
         for k, c in enumerate(costs):
-            if c > slots:
+            if c > top or available is not None and not available[e, k]:
                 continue
-            source = reach[:slots + 1 - c]
-            with np.errstate(over="ignore"):
-                candidate = dp[:slots + 1 - c] + objective[e, k]
-            check.require(np.isfinite(candidate[source]).all(), "tiered DP objective sum overflows float64")
-            better = source & (~live[c:] | (candidate < current[c:]))
-            current[c:][better] = candidate[better]
-            back[e, c:][better] = k
-            live[c:] |= source
+            here, source = slice(c, top + 1), reach[:top + 1 - c]
+            candidate, held = dp[:, :top + 1 - c] + limbs[e, k][:, None], current[:, here]
+            for i in range(n - 1):
+                candidate[i + 1] += candidate[i] >> _LIMB_BITS
+                candidate[i] &= (1 << _LIMB_BITS) - 1
+            less = candidate[0] < held[0]
+            for i in range(1, n):
+                less = (candidate[i] < held[i]) | (candidate[i] == held[i]) & less
+            better = source & (~live[here] | less)
+            np.copyto(held, candidate, where=better)
+            back[e, here][better] = k
+            live[here] |= source
         dp, reach = current, live
-    check.require(reach[slots], "target is not reachable with these tier rungs")
-    choice, u = [0] * experts, slots
-    for e in range(experts - 1, -1, -1):
-        choice[e] = int(back[e, u])
-        u -= costs[choice[e]]
-    check.require(u == 0, "tiered DP backtrack lost slots")
-    return choice, float(dp[slots])
+    out = []
+    for total in totals:
+        check.require(reach[total], "target is not reachable with these tier rungs")
+        choice, u = [0] * experts, total
+        for e in range(experts - 1, -1, -1):
+            choice[e] = int(back[e, u])
+            u -= costs[choice[e]]
+        check.require(u == 0, "tiered DP backtrack lost slots")
+        out.append((choice, sum(exact[e][k] for e, k in enumerate(choice))))
+    return out
+
+
+def _target_slots(experts, target_q256, rungs):
+    step, costs = _tier_slots(rungs)
+    check.require(type(target_q256) is int and rungs[0] <= target_q256 <= rungs[-1]
+             and (experts * (target_q256 - rungs[0])) % step == 0,
+             f"target R{target_q256} is not an exact slot total of {rungs} over {experts} experts")
+    return experts * (target_q256 - rungs[0]) // step, costs
+
+
+def solve_owner_tiers(losses, available, owners, target_rungs, config):
+    """``[(rung of each expert, loss)]`` for each target, over experts of many stacks. The experts of one owner share one budget and
+    have the target as their mean rate, so each rank holds the same planned share. ``losses`` are final planned prices. Each loss is exact."""
+    check.require(len(losses) == len(available) == len(owners) and target_rungs, "owner tiers need one owner for each expert and a target")
+    rungs, picks, totals = config.tier_rungs, [[0] * len(owners) for _ in target_rungs], [Fraction(0)] * len(target_rungs)
+    for owner in sorted(set(owners)):
+        rows = [e for e, o in enumerate(owners) if o == owner]
+        slots = [_target_slots(len(rows), t, rungs) for t in target_rungs]
+        for i, (choice, loss) in enumerate(_exact_dp(losses[rows], slots[0][1], [n for n, _ in slots], available[rows])):
+            totals[i] += loss
+            for e, k in zip(rows, choice):
+                picks[i][e] = rungs[k]
+    return [(tuple(p), loss) for p, loss in zip(picks, totals)]
 
 
 def _linear_quantile(values, q):
@@ -249,48 +325,53 @@ def _linear_quantile(values, q):
     return float(values[lo] + fraction * (values[hi] - values[lo]))
 
 
-def _solve_target(prepared, target_q256, config):
-    pf, sensitivity, objective, scale = prepared
-    experts = len(pf)
-    rungs = config.tier_rungs
-    step, costs = _tier_slots(rungs)
-    check.require(type(target_q256) is int and rungs[0] <= target_q256 <= rungs[-1]
-             and (experts * (target_q256 - rungs[0])) % step == 0,
-             f"target R{target_q256} is not an exact slot total of {rungs} over {experts} experts")
-    choice, loss = _exact_dp(objective, costs, experts * (target_q256 - rungs[0]) // step)
-    loss = loss * scale if scale > 0 else loss
-    check.require(math.isfinite(loss), "tiered DP expected loss overflows float64")
+def _solve_targets(prepared, targets, config, available=None):
+    slots = [_target_slots(len(prepared[0]), t, config.tier_rungs) for t in targets]
+    return tuple(_tier_result(prepared, t, config, available, *found)
+                 for t, found in zip(targets, _exact_dp(prepared[2], slots[0][1], [n for n, _ in slots], available)))
+
+
+def _tier_result(prepared, target_q256, config, available, choice, loss):
+    pf, sensitivity, _, scale = prepared
+    experts, rungs = len(pf), config.tier_rungs
+    loss = loss * Fraction(scale) if scale > 0 else loss
+    check.require(loss <= sys.float_info.max, "tiered DP expected loss overflows float64")
     expert_rungs = tuple(rungs[k] for k in choice)
     check.require(sum(expert_rungs) == experts * target_q256, "tiered DP did not conserve the bit budget")
     i = bisect_left(rungs, target_q256)
-    if rungs[i] == target_q256:
+    around = (i,) if rungs[i] == target_q256 else (i - 1, i)
+    if len(around) == 1:
         reference = sensitivity[:, i]
     else:
         weight = (target_q256 - rungs[i - 1]) / (rungs[i] - rungs[i - 1])
         reference = (1 - weight) * sensitivity[:, i - 1] + weight * sensitivity[:, i]
     # The cold half: the ceil(E / 2) experts first in (fit mass, index) order. An expert tied at the cut is out.
     cold = sorted(range(experts), key=lambda e: (pf[e], e))[:math.ceil(experts / 2)]
+    # An expert with an escaped reference cell has no reference, so a capped solve refuses it.
+    known = [e for e in cold if available is None or available[e, list(around)].all()]
+    check.require(config.max_cold_p95_mult is None or len(known) == len(cold), "max_cold_p95_mult needs the reference cells of the cold half")
     ratios = []
-    for e in cold:
+    for e in known:
         chosen = sensitivity[e, choice[e]]
         ratios.append(chosen / reference[e] if reference[e] > 0 else 1.0 if chosen == 0 else math.inf)
-    p95 = _linear_quantile(ratios, 95)
+    p95 = _linear_quantile(ratios, 95) if ratios else None
     return TieredAllocationResult(
-        target_q256, expert_rungs, {q: n for q in rungs if (n := expert_rungs.count(q))}, loss, p95,
+        target_q256, expert_rungs, {q: n for q in rungs if (n := expert_rungs.count(q))}, float(loss), p95,
         config.max_cold_p95_mult is None or p95 <= config.max_cold_p95_mult, Fraction(sum(expert_rungs), experts))
 
 
-def solve_tiered_per_expert_dp(routing_mass, b2_raw, target_q256, config=TieredDPConfig()) -> TieredAllocationResult:
-    return _solve_target(_planned_objective(routing_mass, b2_raw, config), target_q256, config)
+def solve_tiered_per_expert_dp(routing_mass, b2_raw, target_q256, config=TieredDPConfig(), available=None) -> TieredAllocationResult:
+    return _solve_targets(_planned_objective(routing_mass, b2_raw, config, available), (target_q256,), config, available)[0]
 
 
-def solve_tiered_frontier(routing_mass, b2_raw, target_rungs=None, config=TieredDPConfig()) -> tuple[TieredAllocationResult, ...]:
-    prepared = _planned_objective(routing_mass, b2_raw, config)
+def solve_tiered_frontier(routing_mass, b2_raw, target_rungs=None, config=TieredDPConfig(), available=None) -> tuple[TieredAllocationResult, ...]:
+    prepared = _planned_objective(routing_mass, b2_raw, config, available)
     if target_rungs is None:
+        check.require(available is None, "a menu with escaped cells needs explicit target_rungs")
         target_rungs = default_target_rungs(config.tier_rungs, len(prepared[0]))
     else:
         check.require(isinstance(target_rungs, (tuple, list)) and target_rungs
                  and all(type(t) is int for t in target_rungs)
                  and all(a < b for a, b in zip(target_rungs, target_rungs[1:])),
                  "target_rungs must be a strictly increasing nonempty integer array")
-    return tuple(_solve_target(prepared, t, config) for t in target_rungs)
+    return _solve_targets(prepared, target_rungs, config, available) if target_rungs else ()

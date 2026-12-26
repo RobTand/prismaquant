@@ -131,9 +131,11 @@ def run_rco_search(group_names, candidate_formats, costs, valid, target, make_fo
         f = i / max(1, config.steps - 1)
         tau = (1 - f) * config.tau_start + f * config.tau_end
         stats = step.step(tau)
-        telemetry.append(dict(step=i + 1, tau=tau, kl=stats.kl, expected_cost=stats.expected_cost.tolist(),
+        telemetry.append(dict(step=i + 1, tau=tau, kl=stats.kl, expected_cost=stats.expected_cost,
                               retraction_iters=stats.retraction_iters, grad_raw_norm=stats.grad_raw_norm,
                               grad_proj_norm=stats.grad_proj_norm))
+    for row, cost in zip(telemetry, torch.stack([row["expected_cost"] for row in telemetry]).tolist(), strict=True):
+        row["expected_cost"] = cost  # One device read for all steps.
     alpha = alpha.detach()
     probs = alpha.softmax(1)
     scores = probs if config.rounding_score == "probs" else alpha.log_softmax(1)

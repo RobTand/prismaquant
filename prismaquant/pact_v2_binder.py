@@ -23,7 +23,7 @@ from .commingling_receipt import (
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, canonical_json
 
-from .pact_v2_block import BlockOption, OperatorUse, _check_fused_timing, coverage
+from .pact_v2_block import BlockOption, OperatorUse, _check_fused_timing, checked_map, coverage
 from .pact_exact_v2 import (
     Assignment, BalancedSelectionPolicy, Caps, CoverageError, EdgeFactor, Limits, Number, PactV2Problem, PlacementRule, PricedBlockOption,
     FrontierPoint, PricedExecutionPlan, RankBytes, SolveResult, check_counters, exact_column, price_assignment,
@@ -131,7 +131,7 @@ class PhysicalSchedule:
     decode_always_a16: bool = False
 
     @classmethod
-    def read(cls, source: PinnedFile, *, raw=None):
+    def read(cls, source: PinnedFile, *, raw=None, ordered_map=map):
         data = source.read_json(raw)
         if not isinstance(data, Mapping):
             raise ValueError("physical schedule must be a JSON object")
@@ -148,7 +148,7 @@ class PhysicalSchedule:
             )
             extra["fixed_owners"] = tuple((k, m) for k, m in raw_owners)
         return cls(**(data | extra | {
-            "blocks": tuple(tuple(map(BlockOption.from_json, menu)) for menu in data["blocks"]),
+            "blocks": tuple(checked_map(ordered_map, BlockOption.menu_from_json, ((source, rows) for rows in data["blocks"]))),
             "edges": {p: tuple(TraceEdge(**edge) for edge in edges) for p, edges in data["edges"].items()},
             "placement": PlacementRule(**{k: tuple(v) if isinstance(v, list) else v for k, v in data["placement"].items()}),
         }))
@@ -990,9 +990,17 @@ def _solve_document(**inputs) -> tuple[dict, _Binding | None, SolveResult]:
     return _frontier_document(case)
 
 
-def _solve_documents(cases) -> list[tuple[dict, _Binding | None, SolveResult]]:
-    """_solve_document for each case. Cases that bind one plan share one engine run."""
-    bound = [_bind_case(**inputs) for inputs in cases]
+def _bind_inputs(inputs):
+    return _bind_case(**inputs)
+
+
+def _solve_documents(cases, *, ordered_map=map) -> list[tuple[dict, _Binding | None, SolveResult]]:
+    """_solve_document for each case. Cases that bind one plan share one engine run.
+
+    ``ordered_map`` binds the cases and returns them in case order. A replay cache holds a lock and shares its plans by
+    identity, so it goes to threads only: a process map cannot send it."""
+    bound = checked_map(ordered_map, _bind_inputs, (
+        (tuple(inputs.get(k) for k in ("schedule", "workload", "caps", "objective", "goal")), inputs) for inputs in cases))
     todo = [case for case in bound if case.result is None]
     for case, result in zip(todo, solve_pact_v2_batch(
             [(case.binding.problem, case.goal, case.limits, None) for case in todo], backend="rust"), strict=True):
@@ -1052,9 +1060,9 @@ def solve_and_publish_v2(*, backend=None, **inputs) -> dict:
     return _published(*_solve_document(backend=backend, **inputs))
 
 
-def solve_and_publish_batch_v2(cases) -> list[dict]:
+def solve_and_publish_batch_v2(cases, *, ordered_map=map) -> list[dict]:
     """solve_and_publish_v2 for each case input. Cases that bind one plan share one engine run."""
-    return [_published(*solved) for solved in _solve_documents(cases)]
+    return [_published(*solved) for solved in _solve_documents(cases, ordered_map=ordered_map)]
 
 
 def _published(document, binding, result):

@@ -73,7 +73,7 @@ def test_fp8_damping_sweep_uses_activation_error_and_default_fallback(monkeypatc
     def rounded(*args, damp, **kwargs):
         calls.append(damp)
         if damp == 0.001:
-            raise RuntimeError("candidate failed")
+            raise torch.linalg.LinAlgError("candidate failed")
         return candidates[damp]
     monkeypatch.setattr(enc, "gptq_obs_rounding_fp8_like", rounded)
     options = {"fmt": "FP8_DYNAMIC", "levers": NativeRenderLevers()}
