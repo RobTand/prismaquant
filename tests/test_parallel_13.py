@@ -1461,18 +1461,7 @@ def test_owners_order_their_cuda_work_against_the_callers_streams(engine, monkey
         def wait_event(self, event):
             note("wait", self.name, event)
 
-    class Device:
-        def __init__(self, device):
-            self.device = str(device)
-
-        def __enter__(self):
-            note("enter", self.device)
-
-        def __exit__(self, *_):
-            note("exit", self.device)
-
     monkeypatch.setattr(torch.cuda, "current_stream", Stream)
-    monkeypatch.setattr(torch.cuda, "device", Device)
     together = threading.Barrier(2, timeout=WAIT)
 
     def chunk(part, *args, **kwargs):
@@ -1497,8 +1486,8 @@ def test_owners_order_their_cuda_work_against_the_callers_streams(engine, monkey
     assert len(workers) == 2
     for worker in workers:  # Each owner marks its end on both devices, also when it fails.
         assert [entry[1:] for entry in log if entry[0] == worker] == [
-            ("enter", "cpu"), *(("wait", (worker, name), (caller, event)) for name in names for event in names),
-            ("render",), *(("record", (worker, name)) for name in names), ("exit", "cpu")]
+            *(("wait", (worker, name), (caller, event)) for name in names for event in names),
+            ("render",), *(("record", (worker, name)) for name in names)]
     mine = [entry[1:] for entry in log if entry[0] == caller]
     assert mine[:2] == [("record", (caller, name)) for name in names]
     assert sorted(mine[2:]) == [("wait", (caller, name), (worker, event)) for name in names for worker in workers for event in names]
@@ -1509,7 +1498,8 @@ def test_owners_order_their_cuda_work_against_the_callers_streams(engine, monkey
 @pytest.mark.parametrize("error, propagates", [
     (torch.OutOfMemoryError("no text"), True), (RuntimeError("CUDA out of memory. Tried to allocate 2 GiB"), True),
     (RuntimeError("DefaultCPUAllocator: can't allocate memory"), True), (MemoryError(), True),
-    (RuntimeError("the input is not positive-definite"), False)])
+    (RuntimeError("CUSOLVER_STATUS_ALLOC_FAILED"), True), (RuntimeError("HIPSOLVER_STATUS_ALLOC_FAILED"), True),
+    (torch.linalg.LinAlgError("the input is not positive-definite"), False)])
 def test_a_cholesky_that_runs_out_of_memory_is_not_a_fallback(engine, monkeypatch, owners, recipe, error, propagates):
     weights, activations = _experts(4)
     levers = NativeRenderLevers.resolve()
@@ -1525,3 +1515,50 @@ def test_a_cholesky_that_runs_out_of_memory_is_not_a_fallback(engine, monkeypatc
             render()
     else:
         assert torch.equal(render(), torch.stack([codec.rtn_dequant_nvfp4(w, group_size=16, levers=levers) for w in weights]))
+
+
+@pytest.mark.parametrize("fmt", ["NVFP4", "MXFP4", "FP8_E4M3", "FP8_E5M2", "MXFP8_E4M3", "MXFP8_E5M2"])
+@pytest.mark.parametrize("suffix", ["", "_swept"])
+def test_only_numerical_cholesky_errors_allow_rounding_fallback(monkeypatch, fmt, suffix):
+    weights, acts = _experts(2)
+    w, x = weights[0], acts[0]
+    levers = NativeRenderLevers.resolve()
+    fp8 = "FP8" in fmt
+    method = "fp8_like" if fp8 else fmt.lower()
+    render = getattr(codec, "gptq_obs_rounding_" + method + suffix)
+    kwargs = dict(fmt=fmt) if fp8 else {}
+
+    def fail(*args, **kw):
+        raise error
+
+    monkeypatch.setattr(torch.linalg, "cholesky", fail)
+    for message in ("CUDA out of memory", "CUSOLVER_STATUS_ALLOC_FAILED", "HIPSOLVER_STATUS_ALLOC_FAILED", "unknown"):
+        error = RuntimeError(message)
+        with pytest.raises(RuntimeError, match=message):
+            render(w, x, levers=levers, **kwargs)
+    error = torch.linalg.LinAlgError("singular")
+    result = render(w, x, levers=levers, **kwargs)
+    if fmt == "NVFP4":
+        assert torch.equal(result, codec.rtn_dequant_nvfp4(w, group_size=16, levers=levers))
+        return
+    if fp8:
+        dtype, maximum = codec.fp8_element_dtype_and_max(fmt)
+        quantize = codec.quantize_dequantize_mxfp8 if fmt.startswith("MX") else codec.quantize_dequantize_fp8_dynamic
+        expected = quantize(w, element_dtype=dtype, element_max=maximum)
+    else:
+        expected = codec.quantize_dequantize_mxfp4(w)
+    for got, want in zip(result[:2], expected, strict=True):
+        assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+
+
+def test_per_expert_retry_propagates_allocator_failure(monkeypatch):
+    weights, acts = _experts(2)
+
+    def fail(h, **kw):
+        if h.ndim == 3:
+            raise torch.linalg.LinAlgError("singular batch")
+        raise RuntimeError("CUSOLVER_STATUS_ALLOC_FAILED")
+
+    monkeypatch.setattr(torch.linalg, "cholesky", fail)
+    with pytest.raises(RuntimeError, match="CUSOLVER_STATUS_ALLOC_FAILED"):
+        codec.gptq_obs_rounding_nvfp4_batched(weights, acts, expert_chunk=2, levers=NativeRenderLevers.resolve())

@@ -9,7 +9,7 @@ import logging
 import math
 import os
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from sys import modules as _modules
@@ -1073,17 +1073,6 @@ def resolve_gptq_damp_for_role(qname: str,
     return dict(levers.gptq_damp_roles).get(_gptq_role_of(qname), levers.gptq_fixed_damp)
 
 
-def _raise_out_of_memory(error: Exception) -> None:
-    """Raise a memory failure of a Cholesky. Only a numerical failure may fall back to RTN.
-
-    The free memory of a device must not select the render. The CPU allocator, and a solver that allocates for
-    itself, raise a plain ``RuntimeError``.
-    """
-    text = str(error).lower()
-    if isinstance(error, (torch.OutOfMemoryError, MemoryError)) or "out of memory" in text or "allocate memory" in text:
-        raise error
-
-
 def gptq_obs_rounding_nvfp4(
     weight: torch.Tensor, activations: torch.Tensor,
     group_size: int = 16, damp: float | None = None,
@@ -1239,8 +1228,7 @@ def gptq_obs_rounding_nvfp4(
         # Upper-triangular factor U such that U^T U = Hinv (GPTQ uses U
         # directly for the column updates).
         U = torch.linalg.cholesky(Hinv, upper=True)
-    except Exception as error:
-        _raise_out_of_memory(error)
+    except torch.linalg.LinAlgError:
         # Fall back to RTN if the Cholesky numerically fails (rare:
         # extreme activation degeneracy).  Returning the original weight
         # here is not a valid NVFP4 render in compute_only/cache paths and
@@ -1332,7 +1320,7 @@ def gptq_obs_rounding_nvfp4_swept(
             positive = eigvals[eigvals > 1e-30]
             lambda_min = float(positive.min().item()) if positive.numel() > 0 else 0.0
             mean_diag = float(torch.diagonal(H_full).mean().item())
-        except Exception:
+        except torch.linalg.LinAlgError:
             lambda_max = float("nan")
             lambda_min = float("nan")
             mean_diag = float("nan")
@@ -1391,7 +1379,7 @@ def gptq_obs_rounding_nvfp4_swept(
                         except Exception:
                             pass
                     return w_q
-        except Exception:
+        except torch.linalg.LinAlgError:
             pass  # fall through to the 5-candidate sweep
 
     best_w = None
@@ -1409,7 +1397,7 @@ def gptq_obs_rounding_nvfp4_swept(
                 joint_scale_opt=joint_scale_opt,
                 levers=levers,
             )
-        except Exception:
+        except torch.linalg.LinAlgError:
             per_damp_err[damp] = float("inf")
             continue
         # Hessian-weighted reconstruction error (no damp injected here —
@@ -2414,7 +2402,7 @@ def gptq_obs_rounding_mxfp4(
         L = torch.linalg.cholesky(H)
         Hinv = torch.cholesky_inverse(L)
         U = torch.linalg.cholesky(Hinv, upper=True)
-    except Exception:
+    except torch.linalg.LinAlgError:
         q, scale = quantize_dequantize_mxfp4(
             weight.to(torch.float32),
             group_size=group_size,
@@ -2484,7 +2472,7 @@ def gptq_obs_rounding_mxfp4_swept(
                 static_act_order=static_act_order,
                 levers=levers,
             )
-        except Exception:
+        except torch.linalg.LinAlgError:
             continue
         diff = W_orig - candidate[2].to(torch.float32)
         err = float(torch.einsum("oi,ij,oj->", diff, H_full, diff))
@@ -2615,7 +2603,7 @@ def gptq_obs_rounding_fp8_like(
         L = torch.linalg.cholesky(H)
         Hinv = torch.cholesky_inverse(L)
         U = torch.linalg.cholesky(Hinv, upper=True)
-    except Exception:
+    except torch.linalg.LinAlgError:
         if is_mx:
             q, scale = quantize_dequantize_mxfp8(
                 weight.to(torch.float32),
@@ -2702,7 +2690,7 @@ def gptq_obs_rounding_fp8_like_swept(
                 static_act_order=static_act_order,
                 levers=levers,
             )
-        except Exception:
+        except torch.linalg.LinAlgError:
             continue
         diff = W_orig - candidate[2].to(torch.float32)
         err = float(torch.einsum("oi,ij,oj->", diff, H_full, diff))
@@ -3481,7 +3469,7 @@ def _cuda_lane(lane: torch.device, devices: Sequence[torch.device], before: Sequ
     if not devices:
         yield
         return
-    with torch.cuda.device(lane):
+    with torch.cuda.device(lane) if lane.type == "cuda" else nullcontext():
         _cuda_wait(devices, before)
         try:
             yield
@@ -3557,8 +3545,7 @@ def _gptq_nvfp4_expert_chunk(
         L = torch.linalg.cholesky(H_stack)            # [Ec, in, in]
         Hinv = torch.cholesky_inverse(L)              # [Ec, in, in]
         U = torch.linalg.cholesky(Hinv, upper=True)   # [Ec, in, in]
-    except Exception as error:
-        _raise_out_of_memory(error)
+    except torch.linalg.LinAlgError:
         # Per-Linear retry. Build U one-Linear-at-a-time and mark
         # any failures; the column-update loop below will preserve
         # the input weight for failed Linears.
@@ -3569,8 +3556,7 @@ def _gptq_nvfp4_expert_chunk(
                 Lj = torch.linalg.cholesky(H_stack[j])
                 Hinv[j] = torch.cholesky_inverse(Lj)
                 U[j] = torch.linalg.cholesky(Hinv[j], upper=True)
-            except Exception as error:
-                _raise_out_of_memory(error)
+            except torch.linalg.LinAlgError:
                 failed.append(j)
         if failed:
             # Identity-ish U for failed Linears so the bmm in the
@@ -3796,7 +3782,7 @@ def gptq_obs_rounding_nvfp4_batched(
     for i, (start, stop) in enumerate(ranges):
         if failed := fallbacks[i]:
             # Surface the silent GPTQ->RTN degradation: these experts'
-            # Cholesky was singular/NaN/OOM, so they ship as un-error-
+            # Cholesky was singular or nonfinite, so they ship as un-error-
             # propagated NVFP4 RTN (lower calibration fidelity than GPTQ).
             _batch_logger.warning(
                 "batched GPTQ: %d/%d experts in this chunk fell back to "
