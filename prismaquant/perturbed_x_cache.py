@@ -248,7 +248,8 @@ def _is_compact_host_tensor(tensor, nbytes):
 def write_exact_activation_cache_entry(cache_dir, name, inputs, *, identity,
                                        max_tensor_bytes, max_file_bytes,
                                        release_file_pages=True, preallocate=False,
-                                       durable=True, directory_identity=None, writer_identities=None):
+                                       durable=True, sync_directory=True,
+                                       directory_identity=None, writer_identities=None):
     """Extend the ordinary atomic writer with an exact tensor/identity receipt.
 
     The caller reserves the one compact CPU copy before entering. No dtype,
@@ -258,12 +259,13 @@ def write_exact_activation_cache_entry(cache_dir, name, inputs, *, identity,
     is serialized as it is: the copy would be the same bytes
     (RobTand/prismaquant#1162).
 
-    ``durable`` fsyncs the file and its directory before the entry is
-    returned. Only a writer whose file is never the only copy of committed
-    work may pass False: the produced-output spool (PQ #1225), whose every
-    reader checks the size and the sha256 of every byte against the
-    reference this returns, and whose work counts as committed only once
-    the IO owner has verified and published the durable destination copy.
+    With ``durable=True``, sync the file before linking it. This protects
+    the data across crashes and lets page advice release clean pages.
+    Only a working generation may set ``sync_directory=False``. It must
+    sync the directory before a checkpoint names any entry.
+    Only the provisional output spool may set ``durable=False`` (PQ #1225).
+    Its readers verify size and SHA256. The IO owner verifies and publishes
+    the durable copy before commit.
     """
     if not isinstance(inputs, torch.Tensor) or inputs.layout != torch.strided or inputs.is_meta:
         raise TypeError("exact activation entry requires a materialized strided Tensor")
@@ -294,7 +296,7 @@ def write_exact_activation_cache_entry(cache_dir, name, inputs, *, identity,
         digest = SerializedEntryDigest(max_bytes=max_file_bytes if preallocate else None)
         path = write_activation_cache_entry(cache_dir, name, compact,
             source="exact_activation", durable=durable, exact=metadata,
-            serialized_digest=digest,
+            sync_directory=sync_directory, serialized_digest=digest,
             preallocate_bytes=max_file_bytes if preallocate else None, directory_fd=directory,
             writer_identities=writer_identities)
         del compact

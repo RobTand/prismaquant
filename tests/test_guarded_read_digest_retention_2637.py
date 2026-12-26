@@ -81,11 +81,11 @@ MANIFEST_SOURCE_BLOBS = {
 # #6312: the check of a scratch root returns that mount ID, and the file takes it as a value. The guarded functions
 # match the base.
 # #6514: _require_scratch_root, _mount, and _nfs_over_rdma delegate to mount_facts. The guarded functions match the base.
-# #6433 Only write_exact_activation_cache_entry changed. It passes durable=False after the writer syncs the file. All guarded digest functions match the base.
-CURRENT_SOURCE_BLOBS = {'prismaquant/activation_cache_io.py': ('6a3372f27ad5113d0aa03891bea609ccdf964a72',
-                                        '3eedab034bd837bc1c8ef66393f3a741c0ffc1cb7be73f6b83027adfdc4ed536'),
- 'prismaquant/perturbed_x_cache.py': ('a4015920bbfac68bef51fed32850ec4cb6cd21ad',
-                                      '3e8c6cd9cba31d98cdc91aa0f36dc8e56f5fa3e64fad265a9c47bf0615facf5d'),
+# #6433 Page advice uses durable=False after the file sync. Working entries defer the directory sync until checkpoint publication. All guarded digest functions match the base.
+CURRENT_SOURCE_BLOBS = {'prismaquant/activation_cache_io.py': ('a953acf0c27eaf4a125e9a2d37b82162d1ebd9b5',
+                                        '389f18ee607471274330f06f7a56fe2be1419c2782999aa26c504352ca8e992d'),
+ 'prismaquant/perturbed_x_cache.py': ('f897f90ac55f8b9777800855020b0e5ea1201313',
+                                      'fcbf505623caaf3394c8d33bf7355fe77a4751e7cfe67d3314f049d3b11e069e'),
  'prismaquant/digests.py': ('1cc678ff95323c09bc967235aa707dab6a2c12dc',
                             'c67d2c763a83fe0062b694f532c3325ee2b2961f5edc968ab773b02c71c7ba7e'),
  'prismaquant/tensor_digests.py': ('9f9d37ddda938868f2a71ea33b4ea1b8f1596f09',

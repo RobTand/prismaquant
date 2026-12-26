@@ -6,8 +6,10 @@ from dataclasses import replace
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 import weakref
 
 import pytest
@@ -582,6 +584,32 @@ def test_failed_reverse_releases_windows_shared_state_and_hooks(tmp_path, monkey
     record = json.loads(next(tmp_path.rglob("generation.json")).read_text())
     assert record["status"] == "failed"
     assert record["telemetry"]["resident_tensor_bytes"] == 0
+
+
+@pytest.mark.parametrize("mode", ["working", "published", "produced"])
+def test_entry_syncs_before_publication(tmp_path, monkeypatch, mode):
+    owner = StreamedBoundaryArtifacts(_policy(tmp_path))
+    owner.bind({"fixture": "sync"}, n_probes=1, published=mode == "published")
+    if mode == "produced":
+        # Keep the group open so the manifest cannot add unrelated syncs.
+        geometry = dict(group_size=3, max_entry_tensor_bytes=64)
+        publication = Mock(write_only=False, declaration=dict(**geometry, window_groups=2, spool=None))
+        owner.bind_produced_output(publication, n_batches=3, **geometry)
+    synced = []
+    fsync = os.fsync
+
+    def record(fd):
+        fsync(fd)
+        synced.append(os.fstat(fd))
+
+    monkeypatch.setattr(os, "fsync", record)
+    for batch in range(2):
+        synced.clear()
+        ref = owner.write(torch.ones(4), batch_index=batch, boundary_index=0)
+        path = Path(ref.path)
+        expected = [path] if mode == "working" else [path, path.parent]
+        assert all(os.path.samestat(info, target.stat())
+                   for info, target in zip(synced, expected, strict=True))
 
 
 def test_produced_files_share_the_artifact_budget(tmp_path):
