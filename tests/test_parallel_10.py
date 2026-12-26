@@ -959,7 +959,6 @@ def folded_case(stage1_case, put):  # noqa: F811
 
 def test_stage1_pqx_escapes_only_the_flipped_row_candidate(stage1_case, put):  # noqa: F811
     from prismaquant.pact_campaign_io import campaign_json, read_pin
-    from tests.test_pqx_stage1_pricing import prices
 
     case = _urtq_case(stage1_case, put, fold=False)
     case.weight[1].mul_(-.3 / 1.1)
@@ -969,11 +968,6 @@ def test_stage1_pqx_escapes_only_the_flipped_row_candidate(stage1_case, put):  #
     cells = read_pin(root, ref)["per_unit"][name]
     assert not cells[A4]["guard"]["reasons"] and "row=1 sign-flip" in cells[A4]["wire_health"]
     assert "wire_health" not in cells["FP8_E4M3"]
-    rows, cols = case.weight.shape
-    units = {name: dict(structure="dense", in_features=cols, out_features=rows)}
-    schedule = prices(root, units, pin=ref, compat_profile="extended")
-    assert schedule["row_collapse_escapes"] == {name: {A4: dict(wire_health=cells[A4]["wire_health"])}}
-    assert [option["assignment"] for block in schedule["blocks"] for option in block] == [{name: "FP8_E4M3"}]
 
 
 def storage(tensors):

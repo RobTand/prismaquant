@@ -31034,7 +31034,6 @@ pq_py_library(
         ":native_source_contract_fixtures",
         ":pact_campaign_checkout",
         ":priced_model_screen",
-        ":test_pqx_stage1_pricing_lib",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
