@@ -1,0 +1,657 @@
+"""CPU oracles for Stage 4. One worker and one child share four cores and 8 GiB."""
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+import torch
+from safetensors.torch import load_file, save_file
+from torch import nn
+
+from prismaquant import pqx_a8_fake_quant as a8, pqx_qad, pqx_spec, pqx_svhqad_v2 as stage, urtq_spec
+
+
+def _e4m3(x):
+    # A three-bit fraction and a minimum normal exponent of -6.
+    step = 2. ** max(-9, math.frexp(abs(x))[1] - 4) if abs(x) >= 2. ** -6 else 2. ** -9
+    return math.copysign(min(448., round(abs(x) / step) * step), x)
+
+
+def _reference(row, fp8):
+    hi = max(abs(x) for x in row)
+    if not hi:
+        return row.tolist()
+    e = math.ceil(math.log2(float(hi)))
+    if fp8:
+        return [math.ldexp(_e4m3(math.ldexp(float(x), 8 - e)), e - 8) for x in row]
+    peak = np.float32(math.ldexp(float(hi), -e))
+    inv, scale = np.float32(127) / peak, peak / np.float32(127)
+    codes = [np.rint(np.float32(math.ldexp(float(x), -e)) * inv) for x in row]
+    return [math.ldexp(float(value * scale), e) for value in codes]
+
+
+@pytest.mark.parametrize("fp8", [True, False])
+def test_extreme_rows_match_scalar_rounding_bit_for_bit(fp8):
+    tiny = 2. ** -149
+    rows = [[tiny, -tiny, 0., 0.], [tiny, 5 * tiny, 99 * tiny, 0.], [0.] * 4,
+            [2. ** -126, -tiny, 2. ** -127, 0.], [1., 1.5 / 127, .11, -.09],
+            [1e38, -1e37, 0., 1e-37], [2. ** 127, .23, 0., -2. ** 125],
+            [.5, .25, 0., -.75], [1.0000001192092896, 1., -.5, 2. ** -17]]
+    x = torch.tensor(rows, requires_grad=True)
+    quantize = a8.quantize_activation_fp8 if fp8 else a8.quantize_activation_int8
+    result = quantize(x)
+    expected = torch.tensor([_reference(row, fp8) for row in x.detach().numpy()], dtype=torch.float32)
+    assert torch.isfinite(result).all()
+    assert torch.equal(result.view(torch.int32), expected.view(torch.int32))
+    result.sum().backward()
+    assert torch.equal(x.grad, torch.ones_like(x))
+
+
+def test_padding_bad_rows_and_group_isolation():
+    q = torch.ones(2, 3, 131)
+    q[..., 128:] = torch.tensor([2. ** -149, 0., 2. ** -148])
+    q[0, 1, 0], q[1, 0, 0] = torch.inf, torch.nan
+    fp8, i8 = a8.quantize_activation_fp8(q), a8.quantize_activation_int8(q)
+    for i, j in [(0, 1), (1, 0)]:
+        assert fp8[i, j].isnan().all() and i8[i, j, :128].isnan().all()
+    assert torch.equal(i8[..., 128:], q[..., 128:])
+    assert torch.equal(fp8[0, 0, :128], q[0, 0, :128])
+
+
+def test_codeword_rounding_saturates_and_ties_to_even():
+    c = torch.tensor([-8., -1.0625, .015625, 1.1875, 10.], requires_grad=True)
+    fp = a8.quantize_codeword_fp8(c)
+    assert torch.equal(fp, torch.tensor([-7., -1., .015625, 1.25, 7.]))
+    d = 1.5068359375 / 127
+    x = torch.tensor([-.5, 1.5, 2.5, 999., -999.]) * d
+    assert torch.equal(a8.quantize_codeword_int8(x), torch.tensor([0., 2., 2., 127., -127.]) * d)
+    fp.sum().backward()
+    assert torch.equal(c.grad, torch.ones_like(c))
+
+
+def test_joint_ste_matches_writeback_and_analytical_derivatives():
+    generator = torch.Generator().manual_seed(413)
+    for u, v in (([0., -.125, 1.], [.5, 1.]), ([2. ** -14, 32., 0.], [-.25, .5]), ([0.] * 3, [0., 1.])):
+        su, sv = torch.tensor(u).half(), torch.tensor(v).half()
+        layer = a8.A8UrtqLinear(torch.ones(3, 2), su, sv)
+        with torch.no_grad():
+            for p in layer.parameters():
+                p.uniform_(-.15, .15, generator=generator)
+        expected = pqx_qad.materialize_scales(su, sv, layer.log_u.exp(), layer.log_v.exp())
+        for actual, ref in zip(layer.effective_scales(), expected[:2]):
+            assert actual.dtype == torch.float16 and torch.equal(actual.view(torch.int16), ref.view(torch.int16))
+            assert not actual[actual == 0].signbit().any()
+    u = torch.tensor([.5, .25], requires_grad=True)
+    v = torch.tensor([2., 1.], requires_grad=True)
+    x = torch.tensor([[1., 2.]])
+    c = torch.tensor([[1., 3.], [2., -1.]])
+    a8.a8_urtq_linear(x, c, u, v, "a16").sum().backward()
+    assert torch.equal(u.grad, torch.tensor([5., 6.]))
+    assert torch.equal(v.grad, torch.tensor([1.5, 1.]))
+    out = a8.A8UrtqLinear(c, None, v.half())
+    out.log_v.data.copy_(torch.tensor([.123, -.154]))
+    assert out.effective_scales()[0] is None
+    assert torch.equal(out.effective_scales()[1], pqx_qad.materialize_output_scales(v.half(), out.log_v.exp()))
+    with pytest.raises(ValueError, match="FP16"):
+        a8.balance_and_fp16_ste(torch.tensor([1e-20, 1e20]), v)
+    with pytest.raises(ValueError, match="FP16"):
+        a8.fp16_ste(torch.tensor([1e-20]))
+    with pytest.raises(ValueError, match="unknown"):
+        a8.a8_urtq_linear(x, c, u, v, "typo")
+
+
+@pytest.mark.parametrize("mode", ["fp8_e4m3", "int8"])
+def test_module_uses_both_quantized_operands(mode):
+    x = torch.tensor([[.137, -.51]])
+    c = torch.tensor([[.3, -.45], [.732, 1.1]])
+    layer = a8.A8UrtqLinear(c, torch.ones(2), torch.ones(2), mode, torch.ones(2))
+    fp = mode == "fp8_e4m3"
+    q = torch.tensor(_reference(x[0].numpy(), fp), dtype=torch.float32)
+    if fp:
+        w = torch.tensor([[_e4m3(64 * y) / 64 for y in row] for row in c.tolist()])
+    else:
+        w = torch.tensor([[25., -38.], [62., 93.]]) * (1.5068359375 / 127)
+    torch.testing.assert_close(layer(x), (q @ w + 1).unsqueeze(0), rtol=0, atol=0)
+
+
+def _student(name="linear"):
+    return a8.A8UrtqLinear(torch.eye(2), torch.ones(2).half(), torch.ones(2).half(), leaf_name=name)
+
+
+@pytest.mark.parametrize("mode", ["slow", "freeze"])
+def test_norm_policy_and_calibrated_step(mode):
+    config = stage.SvhQadV2Config(steps=1, warmup_steps=0, norm_mode=mode, fp16_ste=False)
+    assert config.lr == config.weight_decay == 1e-3 and config.lr_norms == 2e-4
+    assert config.a8_aware and config.a8_mode == "fp8_e4m3" and config.grad_clip == 1.
+    model = nn.Sequential(nn.RMSNorm(2), _student("lm_head"))
+    x = torch.tensor([[1., -1.]])
+    report = stage.optimize_svhqad_v2(model, x, x * 2, eval_inputs=-x, eval_teacher_logits=-x * 2, config=config)
+    assert model[1].act_mode == "a16" and report["best_fit_loss"] < report["initial_loss"]
+    assert report["loss_mode"] == "kl" and report["best_eval_loss"] < report["initial_eval_loss"]
+    norm = model[0].weight
+    assert norm.requires_grad == (mode == "slow")
+    expected = 1.0002 if mode == "slow" else 1.
+    torch.testing.assert_close(norm, torch.full_like(norm, expected), atol=1e-7, rtol=0)
+
+
+@pytest.mark.parametrize("kwargs", [dict(lr=float("nan")), dict(a8_aware=1), dict(a8_mode="fp8"),
+                                    dict(norm_mode="fast"), dict(steps=-1), dict(divergence_patience=0),
+                                    dict(min_fit_rows=0), dict(min_eval_rows=True), dict(min_eval_rel_improvement=1),
+                                    dict(loss_mode="mse"), dict(preserve_existing_modes=1)])
+def test_config_fails_closed(kwargs):
+    with pytest.raises(ValueError):
+        stage.SvhQadV2Config(**kwargs)
+
+
+@pytest.mark.parametrize("split", ["", "eval_"])
+def test_prompt_mask_stops_an_update_that_improves_completion_kl(split):
+    model = _student()
+    x = torch.tensor([[1., -1.], [1., -1.]])
+    cfg = stage.SvhQadV2Config(steps=1, lr=.1, max_prompt_kl_drift=.001, warmup_steps=0)
+    guard = {split + "prompt_logits": -x if split else x, split + "prompt_mask": torch.tensor([True, False])}
+    r = stage.optimize_svhqad_v2(model, x, x * 3, config=cfg, eval_inputs=-x, eval_teacher_logits=-3 * x, **guard)
+    assert r["guardrail_status"] == "prompt_kl_drift" and r["rolled_back"] and r["best_step"] == 0
+    assert r["loss_mode"] == "kl" and r["kept_source"]
+    assert r["last_" + split + "prompt_kl"] > .001 and torch.equal(model(x), x)
+    with pytest.raises(ValueError, match="require KL"):
+        stage.optimize_svhqad_v2(model, x, x, eval_inputs=-x, eval_teacher_logits=-x,
+                                 config=stage.SvhQadV2Config(loss_mode="rel_mse"), **guard)
+
+
+@pytest.mark.parametrize("failure", ["nonfinite_loss", "nonfinite_gradient", "loss_explosion"])
+def test_rollback_restores_best_verified_weights(failure):
+    model = _student()
+    x = torch.tensor([[1., -1.]])
+    cfg = stage.SvhQadV2Config(steps=5, warmup_steps=0, lr=.05, divergence_patience=2)
+    if failure == "nonfinite_gradient":
+        model.log_v.register_hook(lambda g: g * torch.inf)
+    else:
+        def inject(layer, inputs, y):
+            if (layer.log_v > .075).any():
+                return y * (float("nan") if failure == "nonfinite_loss" else -10.)
+            return y
+
+        model.register_forward_hook(inject)
+    r = stage.optimize_svhqad_v2(model, x, 3 * x, eval_inputs=-x, eval_teacher_logits=-3 * x, config=cfg)
+    assert r["guardrail_status"] == failure and r["rolled_back"]
+    if failure == "nonfinite_gradient":
+        assert r["best_step"] == 0 and torch.equal(model(x), x)
+    else:
+        assert r["best_step"] == 1
+        assert r["steps"] == (2 if failure == "nonfinite_loss" else 3)
+        torch.testing.assert_close(model.log_v, torch.full_like(model.log_v, .05))
+
+
+def test_hidden_output_keeps_the_constant_shift_that_kl_discards():
+    x = torch.tensor([[1., -1.]])
+    assert stage._kl(x, x + 2) == 0
+    report = stage.optimize_svhqad_v2(_student(), x, x + 2, eval_inputs=-x, eval_teacher_logits=-x + 2,
+                                      config=stage.SvhQadV2Config(steps=1))
+    assert report["loss_mode"] == "rel_mse" and report["initial_loss"] == pytest.approx(.8)
+    assert report["initial_eval_loss"] == pytest.approx(.8)
+    model = nn.Sequential(_student("first"), _student("second"))
+    multi = stage.optimize_svhqad_v2(model, x, x + 2, eval_inputs=-x, eval_teacher_logits=-x + 2,
+                                     config=stage.SvhQadV2Config(steps=1))
+    assert multi["loss_mode"] == "kl" and multi["initial_loss"] == 0
+
+
+def test_selects_earlier_heldout_minimum_even_as_training_loss_decreases():
+    x = torch.eye(2)
+    model = _student()
+    observations = []
+    model.register_forward_hook(lambda m, args, y: observations.append((torch.is_grad_enabled(), y.detach())))
+    cfg = stage.SvhQadV2Config(steps=4, warmup_steps=1, lr=.05, a8_aware=False, fp16_ste=False)
+    fit = stage.optimize_svhqad_v2(model, x, x * 3, eval_inputs=-x, eval_teacher_logits=-1.1 * x, config=cfg)
+    assert [grad for grad, _ in observations] == [True, False] * 5
+    assert fit["guardrail_status"] == "ok" and fit["best_step"] == 1 and fit["rolled_back"]
+    assert observations[-2][1][0, 0] > observations[2][1][0, 0]
+    assert fit["best_eval_loss"] < fit["initial_eval_loss"] and fit["rows_per_param"] == .5
+    torch.testing.assert_close(model(-x), observations[3][1], atol=0, rtol=0)
+
+
+def test_cosine_after_warmup_and_small_improvement_rejected():
+    cfg = stage.SvhQadV2Config(steps=6, warmup_steps=2, min_eval_rel_improvement=.9, a8_aware=False)
+    factors = [stage._lr_factor(i, cfg) for i in range(1, 7)]
+    assert factors == pytest.approx([.5, 1., .860875721, .525, .189124279, .05])
+    x = torch.eye(2)
+    model = _student()
+    fit = stage.optimize_svhqad_v2(model, x, 2 * x, eval_inputs=-x, eval_teacher_logits=-2 * x, config=cfg)
+    assert fit["best_fit_loss"] < fit["initial_loss"]
+    assert fit["guardrail_status"] == "no_heldout_improvement" and fit["kept_source"]
+    assert fit["best_eval_loss"] == fit["initial_eval_loss"] and torch.equal(model(x), x)
+
+
+def test_both_splits_require_distinct_finite_inputs_valid_shapes_and_enough_scored_rows():
+    x = torch.eye(2)
+    batch = dict(inputs=x, teacher_logits=x, eval_inputs=-x, eval_teacher_logits=-x)
+    for key in batch:
+        for bad in (None, x * torch.nan, torch.ones(2, 3), torch.ones(3, 2)):
+            with pytest.raises(ValueError):
+                stage.optimize_svhqad_v2(_student(), **(batch | {key: bad}))
+    with pytest.raises(ValueError, match="distinct"):
+        stage.optimize_svhqad_v2(_student(), **(batch | dict(eval_inputs=x.clone())))
+    for split in ("fit", "eval"):
+        config = stage.SvhQadV2Config(**{f"min_{split}_rows": 2})
+        key = "prompt_mask" if split == "fit" else "eval_prompt_mask"
+        with pytest.raises(ValueError, match=f"too few {split}"):
+            stage.optimize_svhqad_v2(_student(), config=config, **batch, **{key: torch.tensor([True, False])})
+
+
+def _checkpoint(root, *, form="tensor_storage", stem="quantization_config", suffix="", extra=(), bf16=()):
+    root.mkdir()
+    leaves = ("q_proj", "lm_head", *extra)
+    storage = {key: urtq_spec.leaf_descriptor(2, "bf16" if key in bf16 else "fp16") for key in leaves}
+    storage["input_norm"] = dict(quant_format="fp16")
+    storage["q_proj"].update(activation_bits=8, activation_format="int8")
+    summary = dict(urtq_spec.PQX_SUMMARY, codebook=urtq_spec.CODEBOOK,
+                   must_understand=["urtq1", "custom_rotation", "per_leaf_activation_precision"])
+    if bf16:
+        summary["must_understand"].append("bf16_scales")
+    side = summary | (pqx_spec.compact_leaf_storage(storage) if form == "compact" else {form: storage})
+    raw = json.dumps(side).encode()
+    name = stem + ".json" + suffix
+    (root / name).write_bytes(pqx_spec.compress_pqx_sidecar(raw, {"": "none", ".gz": "gzip", ".zst": "zstd"}[suffix]))
+    (root / "config.json").write_text(json.dumps(dict(quantization_config=summary)))
+    gen = torch.Generator().manual_seed(15)
+    tensors = {"input_norm.weight": torch.ones(16).half()}
+    for leaf in leaves:
+        tensors[leaf + ".ext.trellis"] = torch.randint(-32768, 32768, (1, 1, 32), generator=gen, dtype=torch.int16)
+        tensors[leaf + ".urtq1"] = torch.tensor(urtq_spec.URTQ1_MARKER, dtype=torch.int32)
+        dtype = torch.bfloat16 if leaf in bf16 else torch.float16
+        tensors[leaf + ".su"] = torch.linspace(.125, .5, 16).to(dtype)
+        tensors[leaf + ".sv"] = torch.linspace(.25, 1., 16).to(dtype)
+    save_file(tensors, root / "model.safetensors")
+    (root / "tokenizer.json").write_text("{}")
+    (root / "SHA256SUMS").write_text("".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n"
+                                            for p in sorted(root.iterdir())))
+    return name
+
+
+def _check_hashes(root):
+    for line in (root / "SHA256SUMS").read_text().splitlines():
+        digest, name = line.split("  ")
+        assert hashlib.sha256((root / name).read_bytes()).hexdigest() == digest
+
+
+@pytest.mark.parametrize("form,stem", [("compact", "quantization_config"), ("leaves", "quantization_manifest"),
+                                      ("tensor_storage", "quantization_config")])
+@pytest.mark.parametrize("suffix", ["", ".gz", ".zst"])
+def test_overlay_keeps_sidecar_layout_and_shares_only_shards(tmp_path, form, stem, suffix):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    name = _checkpoint(src, form=form, stem=stem, suffix=suffix)
+    r = stage.emit_a8_overlay_checkpoint(src, dst)
+    assert r["resident_delta_bytes"] == r["symlink_count"] == 0 and r["tensor_count"] == 9
+    assert r["activation_format_counts"] == {"fp8_e4m3": 1, "a16": 1}
+    side = pqx_spec.read_pqx_metadata(dst / name)
+    assert side["must_understand"] == ["custom_rotation", "per_leaf_activation_precision_v2", "urtq1"]
+    assert json.loads((dst / "config.json").read_bytes())["quantization_config"]["must_understand"] == side["must_understand"]
+    storage = (pqx_spec.expand_leaf_storage(side["leaf_defaults"], side["leaf_overrides"], ["q_proj", "lm_head", "input_norm"])
+               if form == "compact" else side[form])
+    assert storage["lm_head"] == urtq_spec.leaf_descriptor(2)
+    assert storage["q_proj"] == dict(urtq_spec.leaf_descriptor(2), activation_format="fp8_e4m3")
+    assert storage["input_norm"] == dict(quant_format="fp16")
+    for file in src.iterdir():
+        assert (dst / file.name).samefile(file) == (file.suffix == ".safetensors")
+    _check_hashes(src)
+    _check_hashes(dst)
+
+
+def test_reject_invalid_overrides_before_mutation():
+    expert = "model.layers.0.mlp.experts.3.down_proj"
+    storage = {name: urtq_spec.leaf_descriptor(2) for name in ("dense", "lm_head", expert)}
+    modes = dict.fromkeys(storage, "a16")
+    for name, mode in (("lm_head", "int8"), (expert, "fp8_e4m3"), ("dense", "bf16"), ("ghost", "a16")):
+        with pytest.raises(ValueError):
+            stage.declare_a8_activation_modes(storage, [], modes | {"dense": "int8", name: mode})
+        assert all(d == urtq_spec.leaf_descriptor(2) for d in storage.values())
+    assert stage.declare_a8_activation_modes(storage, ["per_leaf_activation_precision_v2"], modes) == []
+
+
+def test_all_grouped_projections_stay_a16_on_disk_and_in_training(tmp_path):
+    groups = [f"model.layers.0.attn.wo_a.g{i}" for i in range(8)]
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    name = _checkpoint(src, extra=groups)
+    r = stage.emit_a8_overlay_checkpoint(src, dst)
+    assert r["activation_format_counts"] == {"a16": 9, "fp8_e4m3": 1}
+    storage = json.loads((dst / name).read_bytes())["tensor_storage"]
+    for leaf in groups:
+        assert _student(leaf).act_mode == "a16" and storage[leaf] == urtq_spec.leaf_descriptor(2)
+        for mode in ("fp8_e4m3", "int8", "nvfp4", "iu4"):
+            with pytest.raises(ValueError, match="requires A16"):
+                stage.declare_a8_activation_modes({leaf: storage[leaf]}, [], {leaf: mode})
+    assert not a8.is_a16_only_leaf(groups[0] + "1")
+    x = torch.eye(2)
+    held = dict(eval_inputs=-x, eval_teacher_logits=-x)
+    with pytest.raises(ValueError, match="requires A16"):
+        stage.optimize_svhqad_v2(_student(groups[0]), x, x, modes={groups[0]: "int8"}, **held)
+    model = nn.Sequential(nn.Sequential())
+    model[0].add_module("g1", _student())
+    with pytest.raises(ValueError, match="misnamed"):
+        stage.optimize_svhqad_v2(model, x, x, **held)
+    with pytest.raises(ValueError, match="requires A16"):
+        stage.emit_a8_overlay_checkpoint(src, tmp_path / "bad", {groups[7]: "nvfp4"}, preserve_existing_modes=True)
+
+
+def test_preserve_wire_formats_and_only_train_supported_modes(tmp_path):
+    src, out = tmp_path / "src", tmp_path / "out"
+    name = _checkpoint(src, extra=("k_proj", "v_proj", "o_proj"))
+    side = json.loads((src / name).read_bytes())
+    for leaf, fmt in (("k_proj", "nvfp4"), ("v_proj", "bf16"), ("o_proj", "fp16")):
+        side["tensor_storage"][leaf]["activation_format"] = fmt
+    (src / name).write_text(json.dumps(side))
+    spec = dict(schema=stage.SCHEMA, src_dir=str(src), config=dict(preserve_existing_modes=True))
+    receipt = stage.run_svhqad_v2_stage(spec, out)
+    assert receipt["activation_format_counts"] == {"int8": 1, "nvfp4": 1, "a16": 3}
+    dst = tmp_path / "override"
+    stage.emit_a8_overlay_checkpoint(src, dst, {"q_proj": "iu4"}, preserve_existing_modes=True)
+    storage = json.loads((dst / name).read_bytes())["tensor_storage"]
+    assert storage["q_proj"]["activation_format"] == "iu4" and "activation_bits" not in storage["q_proj"]
+    assert storage["k_proj"]["activation_format"] == "nvfp4"
+    assert "activation_format" not in storage["v_proj"] and "activation_format" not in storage["o_proj"]
+    with pytest.raises(ValueError, match="training activation"):
+        stage.run_svhqad_v2_stage(spec | dict(calibration={"k_proj": dict(path="unused")}), tmp_path / "bad")
+    for fmt in ("nvfp4", "iu4"):
+        with pytest.raises(ValueError, match="unknown"):
+            a8.A8UrtqLinear(torch.eye(2), None, torch.ones(2), fmt)
+
+
+def test_nested_checkpoint_links_shards_and_copies_metadata_with_readable_modes(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    _checkpoint(src, form="compact", suffix=".zst")
+    (src / "engram").mkdir()
+    (src / "encoding").mkdir()
+    (src / "encoding/encoding.py").write_text("version = 1")
+    (src / "encoding/encoding.py").chmod(0o600)
+    (src / "model.safetensors.index.json").write_text("{}")
+    for i in (1, 14):
+        save_file({"block": torch.tensor([i])}, src / f"engram/L{i}.safetensors")
+    with (src / "SHA256SUMS").open("a") as sums:
+        for rel in ("encoding/encoding.py", "model.safetensors.index.json", "engram/L1.safetensors", "engram/L14.safetensors"):
+            sums.write(f"{hashlib.sha256((src / rel).read_bytes()).hexdigest()}  {rel}\n")
+    receipt = stage.write_svhqad_checkpoint_atomic(src, dst, {"q_proj": (None, torch.full((16,), 1.125))})
+    assert receipt["resident_delta_bytes"] == receipt["symlink_count"] == 0 and receipt["tensor_count"] == 9
+    assert dst.stat().st_mode & 0o777 == 0o755
+    for path in src.rglob("*"):
+        published = dst / path.relative_to(src)
+        assert not published.is_symlink()
+        if path.is_dir():
+            assert published.stat().st_mode & 0o777 == 0o755
+        elif path.parent == src / "engram":
+            assert path.samefile(published)
+        else:
+            assert not path.samefile(published) and published.stat().st_mode & 0o777 == 0o644
+    _check_hashes(src)
+    _check_hashes(dst)
+    assert "  engram/L14.safetensors\n" in (dst / "SHA256SUMS").read_text()
+    nested = dst / "engram/L1.safetensors"
+    nested.unlink()
+    with pytest.raises(ValueError, match="nested"):
+        stage.verify_zero_resident_delta(src, dst)
+    nested.write_bytes(b"x")
+    with pytest.raises(ValueError, match="nested"):
+        stage.verify_zero_resident_delta(src, dst)
+    (dst / "encoding/link").symlink_to(src)
+    with pytest.raises(ValueError, match="symlink"):
+        stage.verify_zero_resident_delta(src, dst)
+
+
+@pytest.mark.parametrize("fault", ["destination", "symlink", "special", "filesystem", "BF16"])
+def test_publication_refuses_invalid_tree_or_late_leaf_before_first_fit(tmp_path, monkeypatch, fault):
+    src, out = tmp_path / "src", tmp_path / "out"
+    _checkpoint(src, bf16=("q_proj",) if fault == "BF16" else ())
+    (src / "engram").mkdir()
+    path = src / "engram/L1.safetensors"
+    if fault == "destination":
+        (out / "checkpoint").mkdir(parents=True)
+    elif fault == "symlink":
+        path.symlink_to(src / "model.safetensors")
+    elif fault == "special":
+        os.mkfifo(path)
+    elif fault == "filesystem":
+        original = Path.stat
+
+        def different_device(p, **kwargs):
+            info = original(p, **kwargs)
+            return os.stat_result((*info[:2], info.st_dev + 1, *info[3:])) if p == tmp_path else info
+
+        monkeypatch.setattr(Path, "stat", different_device)
+    else:
+        tensors = load_file(src / "model.safetensors")
+        with pytest.raises(ValueError, match="F16"):
+            stage.write_svhqad_checkpoint_atomic(src, out, {"q_proj": (torch.ones(16), torch.ones(16))})
+        dst = tmp_path / "sv_only"
+        stage.write_svhqad_checkpoint_atomic(src, dst, {"q_proj": (None, torch.full((16,), 1.125))})
+        result = load_file(dst / "model.safetensors")
+        assert torch.equal(result["q_proj.su"], tensors["q_proj.su"])
+        assert torch.equal(result["q_proj.sv"], tensors["q_proj.sv"] * 1.125)
+    monkeypatch.setattr(stage, "_fit_leaf", lambda *args: pytest.fail("fit started before preflight"))
+    data = {name: dict(path="unused") for name in ("lm_head", "q_proj")}
+    with pytest.raises(ValueError, match=fault):
+        stage.run_svhqad_v2_stage(dict(schema=stage.SCHEMA, src_dir=str(src), calibration=data), out)
+    if fault == "filesystem":
+        # The writer must link a nested shard even when it rewrites every model shard.
+        save_file({"block": torch.ones(1)}, path)
+        with pytest.raises(ValueError, match="same filesystem"):
+            stage.write_svhqad_checkpoint_atomic(src, out, {"q_proj": (None, torch.ones(16))})
+
+
+@pytest.mark.parametrize("mutation", ["dtype", "shape", "keys", "symlink"])
+def test_header_delta_rejects_equal_size_changes(tmp_path, mutation):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    save_file({"v": torch.ones(4)}, src / "model.safetensors")
+    data = {"dtype": dict(v=torch.ones(4, dtype=torch.int32)), "shape": dict(v=torch.ones(2, 2)),
+            "keys": dict(w=torch.ones(4)), "symlink": dict(v=torch.ones(4))}
+    save_file(data[mutation], dst / "model.safetensors")
+    if mutation == "symlink":
+        (dst / "linked").symlink_to(src / "model.safetensors")
+    with pytest.raises(ValueError, match=mutation):
+        stage.verify_zero_resident_delta(src, dst)
+
+
+def test_atomic_writeback_and_reload_reject_wrong_forward(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    _checkpoint(src)
+    base = load_file(src / "model.safetensors")
+    ru, rv = torch.linspace(.97, 1.02, 16), torch.linspace(1.01, 1.03, 16)
+    updated = {"q_proj": (ru, rv), "lm_head": (None, rv)}
+    norm = {"input_norm.weight": torch.full((16,), .625)}
+    probe = torch.eye(16)
+    wrong = dict(inputs=probe, expected=torch.zeros_like(probe))
+    with pytest.raises(ValueError, match="fresh reload mismatch"):
+        stage.write_svhqad_checkpoint_atomic(src, dst, updated, norm_updates=norm, probes={"q_proj": wrong})
+    assert list(tmp_path.iterdir()) == [src]
+    r = stage.write_svhqad_checkpoint_atomic(src, dst, updated, norm_updates=norm)
+    assert r["resident_delta_bytes"] == 0
+    stored = load_file(dst / "model.safetensors")
+    expected = dict(base)
+    expected["q_proj.su"], expected["q_proj.sv"], _ = pqx_qad.materialize_scales(base["q_proj.su"], base["q_proj.sv"], ru, rv)
+    expected["lm_head.sv"] = pqx_qad.materialize_output_scales(base["lm_head.sv"], rv)
+    expected["input_norm.weight"] = norm["input_norm.weight"].half()
+    assert all(torch.equal(stored[key], value) for key, value in expected.items())
+    _check_hashes(src)
+    _check_hashes(dst)
+    with pytest.raises(ValueError, match="destination"):
+        stage.emit_a8_overlay_checkpoint(src, dst)
+    with pytest.raises(ValueError, match="destination"):
+        stage.emit_a8_overlay_checkpoint(src, src / "child")
+
+
+def test_overlay_refuses_symlink_and_failed_link(tmp_path, monkeypatch):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    _checkpoint(src)
+    with monkeypatch.context() as m:
+        m.setattr(os, "link", os.symlink)
+        with pytest.raises(ValueError, match="hardlink"):
+            stage.emit_a8_overlay_checkpoint(src, dst)
+    assert not dst.exists()
+    (src / "link").symlink_to(src / "tokenizer.json")
+    with pytest.raises(ValueError, match="symlink"):
+        stage.emit_a8_overlay_checkpoint(src, dst)
+
+
+def test_stage_fits_scales_and_norm_and_reloads_from_disk(tmp_path):
+    src, out = tmp_path / "src", tmp_path / "out"
+    _checkpoint(src, form="compact", suffix=".zst")
+    calibration = tmp_path / "fit.safetensors"
+    x = torch.eye(16)
+    save_file(dict(inputs=x, teacher_logits=x * 4, eval_inputs=-x, eval_teacher_logits=-x * 4), calibration)
+    spec = dict(schema=stage.SCHEMA, src_dir=str(src), modes={"q_proj": "int8"},
+                config=dict(steps=8, warmup_steps=1, norm_mode="slow"),
+                calibration={"q_proj": dict(path=str(calibration), norm_key="input_norm.weight", eps=1e-6)})
+    receipt = stage.run_svhqad_v2_stage(spec, out)
+    assert receipt == json.loads((out / "svhqad_v2_receipt.json").read_bytes())
+    assert receipt["schema"] == "prismaquant.pqx_svhqad_v2_receipt.v1" and receipt["guardrail_status"] == "ok"
+    fit = receipt["fits"]["q_proj"]
+    assert fit["best_fit_loss"] < fit["initial_loss"] and fit["best_step"] > 0
+    assert fit["best_eval_loss"] < fit["initial_eval_loss"] and fit["loss_mode"] == "rel_mse"
+    assert not fit["kept_source"] and fit["norm_parameters"] == 16
+    assert receipt["fresh_reload"]["q_proj"] == dict(max_abs_diff=0., mse=0., kl=0.)
+    data = load_file(out / "checkpoint/model.safetensors")
+    assert not torch.equal(data["input_norm.weight"], torch.ones(16).half())
+    assert receipt["activation_format_counts"] == {"int8": 1, "a16": 1}
+    assert receipt["resident_delta_bytes"] == 0
+    _check_hashes(out / "checkpoint")
+    _check_hashes(src)
+
+
+@pytest.mark.parametrize("guard", [False, True])
+def test_low_row_overfit_keeps_source_shard_and_norm_even_on_prompt_rollback(tmp_path, guard):
+    src, out = tmp_path / "src", tmp_path / "out"
+    _checkpoint(src)
+    shard = src / "model.safetensors"
+    original = shard.read_bytes()
+    base = load_file(shard)
+    x = torch.eye(16)[:1]
+    held = torch.cat((-x, -2 * x))
+    c = urtq_spec.urtq_decode(base["q_proj.ext.trellis"], 2).float()
+
+    def teacher(inputs):
+        z = nn.functional.rms_norm(inputs, (16,), eps=1e-6)
+        return ((z * base["q_proj.su"]) @ c) * base["q_proj.sv"]
+
+    batch = dict(inputs=x, teacher_logits=teacher(x) * 2, eval_inputs=held, eval_teacher_logits=teacher(held) * .5)
+    if guard:
+        batch.update(eval_prompt_mask=torch.tensor([True, False]), eval_prompt_logits=teacher(held))
+    calibration = tmp_path / "fit.safetensors"
+    save_file(batch, calibration)
+    config = dict(steps=4, warmup_steps=1, lr=.05, norm_mode="slow", max_prompt_kl_drift=0.)
+    spec = dict(schema=stage.SCHEMA, src_dir=str(src), modes={"q_proj": "a16"}, config=config,
+                calibration={"q_proj": dict(path=str(calibration), norm_key="input_norm.weight", eps=1e-6)})
+    receipt = stage.run_svhqad_v2_stage(spec, out)
+    fit = receipt["fits"]["q_proj"]
+    assert fit["kept_source"] and fit["rolled_back"] and fit["best_step"] == 0
+    assert fit["best_eval_loss"] == fit["initial_eval_loss"] and fit["fit_rows"] == 1
+    if guard:
+        assert fit["guardrail_status"] == "prompt_kl_drift" and receipt["guardrail_status"] == "rollback"
+        assert fit["last_eval_prompt_kl"] > fit["initial_eval_prompt_kl"]
+    else:
+        assert fit["guardrail_status"] == receipt["guardrail_status"] == "no_heldout_improvement"
+        assert fit["eval_rows"] == 2 and fit["rows_per_param"] == 1 / 48
+        assert fit["best_fit_loss"] < fit["initial_loss"] and fit["initial_eval_loss"] == pytest.approx(1.)
+    dst = out / "checkpoint/model.safetensors"
+    assert not receipt["fresh_reload"] and shard.name not in receipt["changed_sha256"]
+    assert dst.samefile(shard) and dst.read_bytes() == original
+    _check_hashes(out / "checkpoint")
+
+
+@pytest.mark.parametrize("missing", ["eval_inputs", "eval_teacher_logits", "duplicate"])
+def test_calibration_file_needs_heldout_rows(tmp_path, missing):
+    src, out = tmp_path / "src", tmp_path / "out"
+    _checkpoint(src)
+    x = torch.eye(16)
+    calibration = tmp_path / "fit.safetensors"
+    batch = dict(inputs=x, teacher_logits=x * 2, eval_inputs=x.clone(), eval_teacher_logits=-x)
+    batch.pop(missing, None)
+    save_file(batch, calibration)
+    spec = dict(schema=stage.SCHEMA, src_dir=str(src), calibration={"q_proj": dict(path=str(calibration))})
+    with pytest.raises(ValueError, match="held-out"):
+        stage.run_svhqad_v2_stage(spec, out)
+    assert not out.exists()
+
+
+def test_clean_interpreter_runs_cli_and_overlay_without_optional_dependency(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "out"
+    _checkpoint(src)
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps(dict(schema=stage.SCHEMA, src_dir=str(src))))
+    code = """
+import sys
+sys.modules["scipy"] = None
+from prismaquant import pqx_a8_fake_quant, pqx_crossterm_damping, pqx_svhqad_v2
+assert not any(n.startswith("scipy.") for n in sys.modules)
+raise SystemExit(pqx_svhqad_v2.main())
+"""
+    subprocess.run([sys.executable, "-c", code, "--spec", str(spec), "--output-dir", str(dst),
+                    "--a8-aware", "--fp16-ste", "--a8-mode", "int8"], check=True)
+    record = json.loads((dst / "svhqad_v2_receipt.json").read_bytes())
+    assert record["fits"] == {} and record["activation_format_counts"] == {"a16": 1, "int8": 1}
+
+
+def test_stage_rejects_ambiguous_or_unknown_input(tmp_path):
+    src = tmp_path / "src"
+    _checkpoint(src)
+    spec = dict(schema=stage.SCHEMA, src_dir=str(src))
+    for patch in [dict(schema="v0"), dict(config={"extra": 1}), dict(modes={"lm_head": "int8"}),
+                  dict(device="auto"), dict(modes={"q_proj": "wrong"}), dict(calibration={"unknown": {}})]:
+        with pytest.raises(ValueError):
+            stage.run_svhqad_v2_stage(spec | patch, tmp_path / "out")
+    (src / "quantization_manifest.json").write_text("{}")
+    with pytest.raises(ValueError, match="ambiguous"):
+        stage.run_svhqad_v2_stage(spec, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_fresh_reload_detects_a_same_size_change(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    _checkpoint(src)
+    stage.write_svhqad_checkpoint_atomic(src, dst, {"q_proj": (None, torch.ones(16))}, default_mode="a16")
+    path = dst / "model.safetensors"
+    data = load_file(path)
+    c = urtq_spec.urtq_decode(data["q_proj.ext.trellis"], 2)
+    x = torch.eye(16)
+    expected = (data["q_proj.su"].float()[:, None] * c.float()) * data["q_proj.sv"].float()
+    assert stage.verify_fresh_reload_parity(dst, "q_proj", x, expected, atol=0, rtol=0)["max_abs_diff"] == 0
+    changed = {k: v.clone() for k, v in data.items()}
+    changed["q_proj.sv"].neg_()
+    save_file(changed, path)
+    assert stage.verify_zero_resident_delta(src, dst)["resident_delta_bytes"] == 0
+    with pytest.raises(ValueError, match="fresh reload mismatch"):
+        stage.verify_fresh_reload_parity(dst, "q_proj", x, expected)
+
+
+def test_disabled_a8_and_duplicate_or_misnamed_leaves_fail_closed():
+    x = torch.eye(2)
+    held = dict(eval_inputs=-x, eval_teacher_logits=-2 * x)
+    cfg = stage.SvhQadV2Config(a8_aware=False, steps=1)
+    model = _student()
+    stage.optimize_svhqad_v2(model, x, 2 * x, config=cfg, **held)
+    assert model.act_mode == "a16"
+    with pytest.raises(ValueError, match="disabled"):
+        stage.optimize_svhqad_v2(model, x, 2 * x, config=cfg, modes={"linear": "int8"}, **held)
+    with pytest.raises(ValueError, match="duplicate"):
+        stage.optimize_svhqad_v2(nn.Sequential(_student(), _student()), x, x, **held)
+    alias = nn.Sequential()
+    alias.add_module("lm_head", _student())
+    with pytest.raises(ValueError, match="misnamed"):
+        stage.optimize_svhqad_v2(alias, x, x, **held)
+
+
+def test_malformed_prompt_and_calibration_pin_refuse_publication(tmp_path):
+    x = torch.eye(2)
+    for mask in (None, torch.ones(2).bool(), torch.zeros(2).bool(), torch.tensor([1, 0])):
+        with pytest.raises(ValueError, match="mask"):
+            stage.optimize_svhqad_v2(_student(), x, x, eval_inputs=-x, eval_teacher_logits=-x,
+                                     prompt_logits=x, prompt_mask=mask)
+    src = tmp_path / "src"
+    _checkpoint(src)
+    pin = dict(path=str(src / "model.safetensors"), sha256="0" * 64)
+    with pytest.raises(ValueError, match="digest"):
+        stage.run_svhqad_v2_stage(dict(schema=stage.SCHEMA, src_dir=str(src), calibration={"q_proj": pin}), tmp_path / "out")
+    assert not (tmp_path / "out").exists()
