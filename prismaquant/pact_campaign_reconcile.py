@@ -807,11 +807,13 @@ def _fleet(docs, documents=None):
     return host_fleet(Path("/"), docs["execution"].get("host_eligibility"), documents=documents)
 
 
-def _graph(docs, out, until, capacities=None):
+def _graph(docs, out, until, capacities=None, *, dsv41=False):
     profile = docs["execution"]
     documents = {}
     fleet = _fleet(docs, documents)
     launcher = _worker_launcher(profile, fleet)
+    if dsv41:
+        return pqx_dsv41_dag.graph(docs, out, until, fleet, documents, launcher, CampaignStore)
     revisions = check.mapping(profile.get("revisions", {}), where="execution.revisions")
     policy = docs.get("measurement", {})
     draw = docs.get("draw", {})
@@ -1580,7 +1582,8 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
         telemetry = WorkerTelemetry(native if not rank else directory)
         with telemetry.hardware() if os.environ.get("CUDA_VISIBLE_DEVICES", "-1") not in ("", "-1") else nullcontext():
             if stage in pqx_dsv41_dag.STAGES:  # These workers time their own reads, encoding and writes.
-                pqx_dsv41_dag.execute(stage, request["spec"], output, telemetry)
+                from .pqx_dsv41_workers import execute
+                execute(request["spec"], output, telemetry)
             else:
                 with telemetry.span("compute"):
                     _execute(run_stage, stage, request["spec"], output)
@@ -1711,7 +1714,7 @@ def _family(spec, until):
     until = until or targets[-1]
     require(until in targets, f"{until} is not a target of {schema}")
     raw, docs = (pqx_dsv41_dag.recipe if dsv41 else _recipe)(spec, until)
-    return raw, docs, pqx_dsv41_dag.graph if dsv41 else _graph, until, targets
+    return raw, docs, partial(_graph, dsv41=dsv41), until, targets
 
 
 def run_campaign(spec, out, *, until=None, dry_run=False, backend=None, ledger=LEDGER, records=RECORDS):

@@ -716,17 +716,6 @@ def drop_state(spec, output):
 CPU = {"capture": verify_capture, "depth": depth_gate, "seal": seal_pool, "decision": b2_decision, "pilot": b2_pilot, "receipts": b2_receipts, "drop": drop_state}
 
 
-def execute(stage, spec, output, telemetry):
-    """Run one stage in its admitted Flux job. A GPU stage starts its container (``pqx_dsv41_workers.launch``)."""
-    if spec["op"] in CPU:
-        output.mkdir(parents=True)
-        with telemetry.span("compute"):
-            CPU[spec["op"]](spec, output)
-        return
-    from .pqx_dsv41_workers import launch
-    launch(spec, output, telemetry)
-
-
 # ---- acceptance ----------------------------------------------------------------------------------------------------------
 
 
@@ -823,13 +812,10 @@ def _bind(docs, documents):
     return bind
 
 
-def graph(docs, out, until, capacities=None):
-    """The campaign graph up to ``until``. ``pact_campaign_reconcile`` runs it."""
-    from . import pact_campaign_reconcile as controller
-
-    execution, documents = docs["execution"], {}
-    fleet = controller._fleet(docs, documents)
-    launcher, revisions = controller._worker_launcher(execution, fleet), execution.get("revisions", {})
+def graph(docs, out, until, fleet, documents, launcher, store):
+    """Build the DSV4.1 nodes with the fleet and storage policy of the campaign controller."""
+    execution = docs["execution"]
+    revisions = execution.get("revisions", {})
     pins, runtime, capture = docs["pins"], docs["runtime"], docs["capture"]
     g = generation(Path(capture["root"]) / "GENERATION.json", pins)
     plan = make_plan(g["plan"], docs["encode"])
@@ -899,7 +885,7 @@ def graph(docs, out, until, capacities=None):
             required.update(nodes[name].after)
     unknown = revisions.keys() - nodes.keys()
     need(not unknown, f"unknown execution.revisions nodes: {sorted(unknown)}")
-    return CampaignGraph({n: v for n, v in nodes.items() if n in required}, root=Path(out) / "objects", prepare=lambda name, parents: prepare[name](parents), accept=accept, store=controller.CampaignStore)
+    return CampaignGraph({n: v for n, v in nodes.items() if n in required}, root=Path(out) / "objects", prepare=lambda name, parents: prepare[name](parents), accept=accept, store=store)
 
 
 def _b2_nodes(docs, plan, add, gpu, bind, shared):

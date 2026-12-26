@@ -61,6 +61,16 @@ need = D.need
 # ---- the host side -------------------------------------------------------------------------------------------------------
 
 
+def execute(spec, output, telemetry):
+    """Run a CPU stage here or start the admitted GPU container."""
+    if spec["op"] in D.CPU:
+        output.mkdir(parents=True)
+        with telemetry.span("compute"):
+            D.CPU[spec["op"]](spec, output)
+    else:
+        launch(spec, output, telemetry)
+
+
 def lab_work(memory_gib, run=subprocess.run, meminfo=Path("/proc/meminfo")):
     """What outside the fleet holds this host, or ``None``: a GPU process, a container or too little free memory."""
     for what, command in (("a GPU process", ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"]), ("a container", ["podman", "ps", "-q"])):

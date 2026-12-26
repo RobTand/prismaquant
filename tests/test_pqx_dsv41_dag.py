@@ -180,8 +180,8 @@ def test_the_live_capture_opens_as_the_input_of_the_dag():
 
 
 def build(world, until="dsv41_encode", b2=None, **changes):
-    raw, docs = D.recipe(world.recipe(b2, **changes), until)
-    return D.graph(docs, world.tmp / "out", until), docs
+    _, docs, graph, _, _ = controller._family(world.recipe(b2, **changes), until)
+    return graph(docs, world.tmp / "out", until), docs
 
 
 def test_trixie_gets_only_routed_units_that_it_is_qualified_for(world):
