@@ -114,6 +114,73 @@ def test_live_tp_copies_have_the_same_round_robin_partition(tmp_path, monkeypatc
         runtime_result(codec.sha256(dict(request, rank=0)), _ep_worker(teacher, request, stacks))
 
 
+def test_tp2_ep2_worker_inventory_and_gather(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    import torch
+    import torch.distributed as dist
+    from tools import pact_runtime_measure as measure
+
+    plan = dict(_ep_plan(), tensor_parallel=2)
+    world = SimpleNamespace(world_size=4, cpu_group=object())
+    tp, ep = (SimpleNamespace(world_size=2) for _ in range(2))
+    monkeypatch.setitem(sys.modules, "vllm.distributed", SimpleNamespace(
+        get_world_group=lambda: world, get_tp_group=lambda: tp, get_dp_group=lambda: ep))
+    module = SimpleNamespace(global_num_experts=4)
+    cuda = SimpleNamespace(max_memory_allocated=lambda: 4096)
+    probe = SimpleNamespace(live={"router": module}, torch=SimpleNamespace(cuda=cuda))
+    model = SimpleNamespace(_prismaquant_pact_probe=probe)
+    monkeypatch.setattr(measure, "worker_action", lambda model, action, args: {})
+    request = dict(action="inventory", args={}, sequence=2, campaign_sha256="a"*64)
+    replies = []
+    for r, (t, e, traffic) in enumerate([(0, 0, None), (1, 0, 0), (0, 1, 64), (1, 1, 128)]):
+        world.rank, tp.rank_in_group, ep.rank_in_group = r, t, e
+        module.expert_map = torch.tensor([0, 1, -1, -1] if e == 0 else [-1, -1, 0, 1])
+        model.collective_bytes = traffic
+        replies.append(measure._ep_worker(model, request, plan["runtime_modules"]))
+
+    def gather(out, local, group):
+        out[:] = [local, *replies[1:]]
+
+    monkeypatch.setattr(dist, "all_gather_object", gather)
+    llm = SimpleNamespace(apply_model=lambda fn: replies[:1])
+    rows = measure._worker_replies(llm, plan, request, world)
+    assert [(r["tp_rank"], r["ep_rank"], r["world_rank"]) for r in rows] == [
+        (0, 0, 0), (1, 0, 1), (0, 1, 2), (1, 1, 3)]
+    assert [r["local_expert_ids"]["router"] for r in rows] == [[0, 1], [0, 1], [2, 3], [2, 3]]
+    assert "collective_bytes" not in rows[0] and [r["collective_bytes"] for r in rows[1:]] == [0, 64, 128]
+    measure.require_expert_ranks(plan, rows)
+    with pytest.raises(ValueError, match="incomplete"):
+        measure.require_expert_ranks(plan, rows[:-1])
+
+    def reject_reply(change, error):
+        replies[1]["result"] = rows[1] | change
+        with pytest.raises(ValueError, match=error):
+            measure.require_expert_ranks(plan, [reply["result"] for reply in replies])
+        with pytest.raises(ValueError, match=error):
+            measure._worker_replies(llm, plan, request, world)
+
+    for value in (-1, True, False, 1.5, "64"):
+        model.collective_bytes = value
+        with pytest.raises(ValueError, match="collective_bytes"):
+            measure._ep_worker(model, request, plan["runtime_modules"])
+        reject_reply(dict(collective_bytes=value), "collective_bytes")
+    for change in (dict(tp_rank=0, ep_rank=1), dict(tp_rank=0), dict(ep_rank=2), dict(world_rank=2),
+                   dict(tp_rank=True), dict(ep_rank=False), dict(world_rank=True), dict(world_size=4.0)):
+        reject_reply(change, "coordinates")
+
+    for w, t, e in [(1, 0, 1), (3, 1, 0), (2, 2, 0), (1, -1, 1), (4, 0, 2), (-1, 1, -1),
+                    (True, 1, 0), (1, True, 0), (1, 1, False), (1, 1.0, 0)]:
+        world.rank, tp.rank_in_group, ep.rank_in_group = w, t, e
+        with pytest.raises(ValueError, match="coordinates"):
+            measure._expert_inventory(probe, plan["runtime_modules"])
+    world.rank, tp.rank_in_group, ep.rank_in_group = 1, 1, 0
+    for w, t, e in [(3, 2, 2), (0, 0, 2), (0, 2, 0), (2, True, 2), (2, 2, True), (4.0, 2, 2)]:
+        world.world_size, tp.world_size, ep.world_size = w, t, e
+        with pytest.raises(ValueError, match="positive integers|world_size"):
+            measure._expert_inventory(probe, plan["runtime_modules"])
+
+
 def _ep_stage2(root, change=None, *, fit_change=None, runtime_ep=2):
     import torch
     from safetensors.torch import save
