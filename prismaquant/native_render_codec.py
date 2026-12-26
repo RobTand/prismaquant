@@ -9,9 +9,11 @@ import logging
 import math
 import os
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from sys import modules as _modules
+from threading import Lock
 from typing import Callable, Mapping, Sequence
 
 import torch
@@ -1071,6 +1073,17 @@ def resolve_gptq_damp_for_role(qname: str,
     return dict(levers.gptq_damp_roles).get(_gptq_role_of(qname), levers.gptq_fixed_damp)
 
 
+def _raise_out_of_memory(error: Exception) -> None:
+    """Raise a memory failure of a Cholesky. Only a numerical failure may fall back to RTN.
+
+    The free memory of a device must not select the render. The CPU allocator, and a solver that allocates for
+    itself, raise a plain ``RuntimeError``.
+    """
+    text = str(error).lower()
+    if isinstance(error, (torch.OutOfMemoryError, MemoryError)) or "out of memory" in text or "allocate memory" in text:
+        raise error
+
+
 def gptq_obs_rounding_nvfp4(
     weight: torch.Tensor, activations: torch.Tensor,
     group_size: int = 16, damp: float | None = None,
@@ -1226,7 +1239,8 @@ def gptq_obs_rounding_nvfp4(
         # Upper-triangular factor U such that U^T U = Hinv (GPTQ uses U
         # directly for the column updates).
         U = torch.linalg.cholesky(Hinv, upper=True)
-    except Exception:
+    except Exception as error:
+        _raise_out_of_memory(error)
         # Fall back to RTN if the Cholesky numerically fails (rare:
         # extreme activation degeneracy).  Returning the original weight
         # here is not a valid NVFP4 render in compute_only/cache paths and
@@ -3438,6 +3452,43 @@ def build_gptq_hessian_stack(
     return H_stack, dead_mask
 
 
+def _expert_ranges(experts: int, chunk: int) -> list[tuple[int, int]]:
+    """The expert chunks in order. A chunk below one would leave the caller's output unwritten."""
+    if chunk < 1:
+        raise ValueError(f"expert_chunk must be at least 1; got {chunk}")
+    return [(start, min(start + chunk, experts)) for start in range(0, experts, chunk)]
+
+
+def _cuda_events(devices: Sequence[torch.device]) -> list:
+    """Mark the work that this thread has submitted on its current stream of each device."""
+    return [torch.cuda.current_stream(device).record_event() for device in devices]
+
+
+def _cuda_wait(devices: Sequence[torch.device], events: Sequence) -> None:
+    """Order this thread's later work on each device after ``events``."""
+    for device in devices:
+        for event in events:
+            torch.cuda.current_stream(device).wait_event(event)
+
+
+@contextmanager
+def _cuda_lane(lane: torch.device, devices: Sequence[torch.device], before: Sequence, after: list):
+    """Give an owner thread the CUDA device ``lane``, and order its work after the caller's events ``before``.
+
+    The current device and the current streams are thread-local. ``after`` receives the events of the owner's
+    work, also when it fails: that work can still read the caller's tensors.
+    """
+    if not devices:
+        yield
+        return
+    with torch.cuda.device(lane):
+        _cuda_wait(devices, before)
+        try:
+            yield
+        finally:
+            after.extend(_cuda_events(devices))
+
+
 def _gptq_nvfp4_expert_chunk(
     weights: torch.Tensor,
     activations_list: list[torch.Tensor],
@@ -3506,7 +3557,8 @@ def _gptq_nvfp4_expert_chunk(
         L = torch.linalg.cholesky(H_stack)            # [Ec, in, in]
         Hinv = torch.cholesky_inverse(L)              # [Ec, in, in]
         U = torch.linalg.cholesky(Hinv, upper=True)   # [Ec, in, in]
-    except Exception:
+    except Exception as error:
+        _raise_out_of_memory(error)
         # Per-Linear retry. Build U one-Linear-at-a-time and mark
         # any failures; the column-update loop below will preserve
         # the input weight for failed Linears.
@@ -3517,7 +3569,8 @@ def _gptq_nvfp4_expert_chunk(
                 Lj = torch.linalg.cholesky(H_stack[j])
                 Hinv[j] = torch.cholesky_inverse(Lj)
                 U[j] = torch.linalg.cholesky(Hinv[j], upper=True)
-            except Exception:
+            except Exception as error:
+                _raise_out_of_memory(error)
                 failed.append(j)
         if failed:
             # Identity-ish U for failed Linears so the bmm in the
@@ -3641,8 +3694,11 @@ def gptq_obs_rounding_nvfp4_batched(
         device of ``weights``. Chunk ``i`` goes to owner ``i % len(owners)``
         and each owner renders its chunks in order. The chunk bounds do not
         depend on the owners, so the codes, the fallback experts and the
-        scales do not either. Each owner needs the memory of one chunk. Do
-        not pass owners from the IO pool: the call waits for the pool.
+        scales do not either. Each owner takes the caller's inference, grad
+        and autocast modes. Every owner ends before the call returns or
+        raises, and the failure of the first chunk is the one raised. Each
+        owner needs the memory of one chunk. Do not pass owners from the IO
+        pool: the call waits for the pool.
 
     Returns:
       ``[E, out, in]`` float32 stack of dequantized error-propagated
@@ -3665,13 +3721,16 @@ def gptq_obs_rounding_nvfp4_batched(
             f"global_real_overrides must have shape [E={E}]; "
             f"got {global_real_overrides.shape}")
 
-    ranges = [(start, min(start + expert_chunk, E)) for start in range(0, E, expert_chunk)]
-    lanes = [torch.device(owner) for owner in owners or (weights.device,)]
-    if owners:
-        # Another device kind can round differently. A second lane on one GPU can exhaust its memory, and a
-        # Cholesky that fails for memory falls back to RTN.
-        if len({torch.cuda.get_device_name(lane) if lane.type == "cuda" else lane.type
-                for lane in (weights.device, *lanes)}) != 1:
+    ranges = _expert_ranges(E, expert_chunk)
+    lanes = [weights.device] if owners is None else [torch.device(owner) for owner in owners]
+    if not lanes:
+        raise ValueError("GPTQ owners must name at least one device")
+    if owners is not None:
+        # Another device kind can round differently, and a second lane on one GPU can exhaust its memory.
+        kinds = {lane.type for lane in (weights.device, *lanes)}
+        if kinds == {"cuda"}:
+            kinds = {torch.cuda.get_device_name(lane) for lane in (weights.device, *lanes)}
+        if len(kinds) != 1:
             raise ValueError("GPTQ owners must be the same kind of device as the weights")
         if lanes[0].type != "cpu" and (None in {lane.index for lane in lanes} or len(set(lanes)) != len(lanes)):
             raise ValueError("GPTQ owners must be distinct, indexed devices")
@@ -3683,38 +3742,59 @@ def gptq_obs_rounding_nvfp4_batched(
         static_act_order=static_act_order, joint_scale_opt=joint_scale_opt,
         levers=levers,
     )
+    fallbacks: list[list[int]] = [[] for _ in ranges]
+    at = list(range(len(lanes)))  # The chunk that each lane renders now.
+    writing = Lock()
 
-    def run_lane(lane: int) -> list[list[int]]:
-        failed = []
-        for start, stop in ranges[lane::len(lanes)]:
-            out_buf[start:stop], failures = render(
+    def run_lane(lane: int) -> None:
+        for i in range(lane, len(ranges), len(lanes)):
+            at[lane] = i
+            start, stop = ranges[i]
+            rendered, fallbacks[i] = render(
                 weights[start:stop], activations_list[start:stop],
                 None if global_real_overrides is None else global_real_overrides[start:stop],
                 device=lanes[lane],
             )
-            failed.append(failures)
-        return failed
+            with writing:  # The lanes write disjoint experts, but autograd records each write on one tensor.
+                out_buf[start:stop] = rendered
 
     if len(lanes) == 1:
-        failed_by_lane = [run_lane(0)]
+        run_lane(0)
     else:
         from concurrent.futures import wait
 
         from .io_engine import ENGINE
 
-        inference = torch.is_inference_mode_enabled()
+        inference, grad = torch.is_inference_mode_enabled(), torch.is_grad_enabled()
+        cpu, cuda = (dict(enabled=torch.is_autocast_enabled(kind), dtype=torch.get_autocast_dtype(kind),
+                          cache_enabled=torch.is_autocast_cache_enabled()) for kind in ("cpu", "cuda"))
+        inputs = [weights, *activations_list, global_real_overrides]
+        devices = [device for device in dict.fromkeys([*lanes, *(x.device for x in inputs if x is not None)])
+                   if device.type == "cuda"]
+        before, after = _cuda_events(devices), []
 
-        def run_owner(lane: int) -> list[list[int]]:
-            # The autograd modes are thread-local. The lanes write disjoint experts of out_buf.
-            with torch.inference_mode(inference), torch.no_grad():
-                return run_lane(lane)
+        def run_owner(lane: int) -> None:
+            # These modes are thread-local, and each one can change the render or its dtype.
+            with (torch.inference_mode(inference), torch.set_grad_enabled(grad), torch.autocast("cpu", **cpu),
+                  torch.autocast("cuda", **cuda), _cuda_lane(lanes[lane], devices, before, after)):
+                run_lane(lane)
 
-        futures = [ENGINE.submit(run_owner, lane) for lane in range(len(lanes))]
-        wait(futures)
-        failed_by_lane = [future.result() for future in futures]
+        futures = []
+        try:
+            for lane in range(len(lanes)):
+                futures.append(ENGINE.submit(run_owner, lane))
+            wait(futures)
+        finally:
+            wait(futures)  # Also after a refused submission or an interrupt: an owner writes out_buf.
+            _cuda_wait(devices, after)
+        # A lane stops at its first failure, so the lowest chunk is the one that a serial render reports.
+        failures = {at[lane]: error for lane, future in enumerate(futures)
+                    if (error := future.exception()) is not None}
+        if failures:
+            raise failures[min(failures)]
 
     for i, (start, stop) in enumerate(ranges):
-        if failed := failed_by_lane[i % len(lanes)][i // len(lanes)]:
+        if failed := fallbacks[i]:
             # Surface the silent GPTQ->RTN degradation: these experts'
             # Cholesky was singular/NaN/OOM, so they ship as un-error-
             # propagated NVFP4 RTN (lower calibration fidelity than GPTQ).
@@ -3770,10 +3850,10 @@ def scale_sweep_nvfp4_batched(
 
     device = weights.device
     n_g = in_features // group_size
+    ranges = _expert_ranges(E, expert_chunk)
     out_buf = torch.empty_like(weights)
 
-    for e_start in range(0, E, expert_chunk):
-        e_end = min(e_start + expert_chunk, E)
+    for e_start, e_end in ranges:
         Ec = e_end - e_start
         W_in = weights[e_start:e_end].to(torch.float32).contiguous()
         W_ref = reference_weights[e_start:e_end].to(
@@ -3909,6 +3989,7 @@ def quantize_2d_nvfp4_group_batched(
     n = len(items)
     if n == 0:
         return []
+    owners = owners if owners is None else list(owners)  # A damp sweep and a split group read them again.
 
     # Stack weights into [E, out, in]. All shapes must match.
     weights = torch.stack(
