@@ -35,16 +35,14 @@ Two separate things follow from a tie, and this module owns both:
    merely expensive. It is also unrepresentable downstream: the source
    manifest has no `lm_head.weight` bytes to move out of the floor
    (`footprint.resolve_reencoded_source_bytes` raises on the unresolved
-   name), and the exporter's shared-storage handling
-   (`_clone_shared_storage_for_safetensors`) would *add* a head tensor the
-   source never had. So a tied head is structurally passthrough-only, in
-   the same sense as `BF16`/`FP8_SOURCE` (design principle #11): the only
-   thing that exists to ship is the source tensor itself.
+   name). The native writer copies the embedding once. A separate head
+   would add a tensor that the source never had. Only passthrough can
+   preserve the tie (design principle #11).
 
 Detection is from the *config declaration* (`tie_word_embeddings`, at the
 top level or in `text_config`), and the alias is only asserted when the
 declaration is combined with the absence of a head tensor in the index —
-a declared-tied checkpoint that nonetheless ships `lm_head.weight` has an
+a declared-tied checkpoint that nonetheless ships `lm_head.weight` has a
 separate source tensor. Selection still excludes it if the config declares a tie.
 """
 from __future__ import annotations
