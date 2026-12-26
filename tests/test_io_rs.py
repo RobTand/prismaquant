@@ -162,6 +162,39 @@ def test_pread_batch_disjoint_ranges_and_empty_destinations(tmp_path, workers):
         buffers[0].extend(b"!")  # the export ended
 
 
+@pytest.mark.parametrize("flag", [True, False])
+def test_pread_rejects_boolean_fields(flag):
+    with pytest.raises(TypeError, match="bool"):
+        io_rs.pread_batch([], [], workers=flag)
+    for i in range(5):
+        span = [0, 0, 0, 0, 0]
+        span[i] = flag
+        with pytest.raises(TypeError, match="bool"):
+            io_rs.pread_batch([bytearray(1)], [span])
+    for args in [((flag, 0), range(1), 0), ((0, flag), range(1), 0),
+                 ((0, 0), range(1), flag), ((0, 0), flag, 0)]:
+        with pytest.raises(TypeError):
+            io_rs.pread_span(*args)
+
+
+def test_pread_accepts_index_protocol(tmp_path):
+    class Index:
+        def __init__(self, value):
+            self.value = value
+
+        def __index__(self):
+            return self.value
+
+    path = tmp_path / "source"
+    path.write_bytes(b"abcd")
+    buf = bytearray(b"....")
+    with path.open("rb") as f:
+        span = (f.fileno(), 2, 0, 1, 2)
+        assert io_rs.pread_span((Index(f.fileno()), Index(0)), range(1, 3), Index(2)) == span
+        io_rs.pread_batch([buf], [map(Index, span)], workers=Index(1))
+    assert buf == b".cd."
+
+
 def test_pread_batch_large_permutation(tmp_path):
     # Four readers and less than 32 MiB of batch data, including native arrays.
     n = 200_000
