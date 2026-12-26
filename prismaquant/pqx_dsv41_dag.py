@@ -19,6 +19,7 @@ GPU workers are in ``pqx_dsv41_workers.py``.
 * ``b2`` settings enter only the B2 requests, so a new cut or host changes no node key of the encode.
 """
 from dataclasses import replace
+from fractions import Fraction
 from functools import partial
 import hashlib
 import json
@@ -43,7 +44,10 @@ check = Contract(ValueError, "DSV4.1: ")
 need = check.require
 
 BUDGET, WALL_S, SOFT_S = 36 << 30, 600, 555
-DEPTH_LAYERS = (10, 20, 30, 39)
+DEPTH_LAYERS = (2, 10, 20, 30, 39)
+L2_LEAVES = {"model.layers.2.ffn.shared_experts.w1": "layers.2.ffn.shared_experts.w1",
+             "model.layers.2.self_attn.wq_b": "layers.2.attn.wq_b"}
+L2_GROUPS = ((20, 28), (28, 36))
 FAMILIES = ("spark", "celestia")
 NUMERICS = ("dsv41_common.py", "dsv41_engram.py", "dsv41_sweep.py")
 CONTRACT = "fp32_render_and_delta"
@@ -290,7 +294,10 @@ def make_plan(capture_plan, encode):
     for l in range(layers - 1, -1, -1):
         units.append(dict(id=f"L{l:02d}-dense", kind="dense", layer=l, experts=None))
         units += [dict(id=f"L{l:02d}-e{lo:03d}-{min(lo + size, experts):03d}", kind="experts", layer=l, experts=[lo, min(lo + size, experts)]) for lo in range(0, experts, size)]
-    return dict(schema="dsv41.dag.v4", units=units, menus=encode["menus"], native_fallback=[], layers=layers, experts=experts, groups=check.integer(encode["o_groups"], where="o_groups", minimum=1), depth_layers=list(encode.get("depth_layers", DEPTH_LAYERS)))
+    depths = encode.get("depth_layers", DEPTH_LAYERS)
+    need(isinstance(depths, (list, tuple)) and depths and all(type(l) is int and 0 <= l < layers for l in depths)
+         and len(set(depths)) == len(depths), "depth_layers must name distinct body layers")
+    return dict(schema="dsv41.dag.v4", units=units, menus=encode["menus"], native_fallback=[], layers=layers, experts=experts, groups=check.integer(encode["o_groups"], where="o_groups", minimum=1), depth_layers=list(depths))
 
 
 def leaves_of(unit, plan):
@@ -463,20 +470,75 @@ def _units(refs):
     return {n: load(ref["path"], ref["sha256"])[0] for n, ref in refs.items()}
 
 
+def check_paired_l2(pairs, menus, cells):
+    """Compare token losses on common rates. A Fisher refusal of a usable unit rate holds either group immediately."""
+    admitted = {(leaf, rate): ok for leaf, rate, ok in cells}
+    expected, losses = set(), {}
+    for leaf, internal in L2_LEAVES.items():
+        rates = menu_of(internal, menus)
+        need(rates and len(set(rates)) == len(rates), f"{leaf}: missing or repeated planned rates")
+        for rows in L2_GROUPS:
+            expected.update((leaf, rows, rate) for rate in rates)
+            losses[leaf, rows] = Fraction()
+    need(isinstance(pairs, list), "missing paired L2 results")
+    for pair in pairs:
+        check.mapping(pair, where="L2 pair")
+        leaf, rate = pair.get("leaf"), pair.get("rate")
+        f, u = (check.mapping(pair.get(k), where=f"L2 {k}") for k in ("fisher", "unit"))
+        for arm in (f, u):
+            rows, seeds, loss = arm.get("rows"), arm.get("probe_seeds"), arm.get("token_loss")
+            need(isinstance(rows, list) and all(type(i) is int for i in rows) and tuple(rows) in L2_GROUPS
+                 and isinstance(seeds, list) and seeds and all(type(s) is int and s >= 0 for s in seeds) and len(set(seeds)) == len(seeds)
+                 and is_digest(arm.get("grams_sha256")), f"{leaf}: invalid L2 provenance")
+            need(type(arm.get("admitted")) is bool and type(loss) in (int, float) and 0 <= loss < math.inf, f"{leaf}: invalid L2 admission or loss")
+        need(all(f[k] == u[k] for k in ("grams_sha256", "rows", "probe_seeds")), f"{leaf}: mismatched L2 pair")
+        span = tuple(f["rows"])
+        need(type(leaf) is str and type(rate) in (int, float) and (leaf, span, rate) in expected, f"{leaf}: repeated or unplanned L2 cell")
+        expected.remove((leaf, span, rate))
+        need(f["admitted"] or not u["admitted"], f"{leaf}: Fisher lost unit rate {rate} on {span}")
+        need(f["admitted"] is admitted.get((L2_LEAVES[leaf], rate)), f"{leaf}: Fisher admission differs from the pilot")
+        if u["admitted"]:
+            losses[leaf, span] += Fraction(f["token_loss"]) - Fraction(u["token_loss"])
+    need(not expected, f"missing L2 pairs: {sorted(expected)[:4]}")
+    for leaf in L2_LEAVES:
+        need(not all(losses[leaf, rows] > 0 for rows in L2_GROUPS), f"{leaf}: higher Fisher token loss on both row groups")
+
+
 def check_depth(spec):
     """E-C: judge each parity receipt again, on each family, before the fan-out."""
     layers = {str(l) for l in (*spec["depth_layers"], -1)}
     need(set(spec["parity"]) == layers and all(set(v) == set(FAMILIES) for v in spec["parity"].values()), f"the depth gate needs a parity receipt of the layers {sorted(layers)} on each of {FAMILIES}")
-    worst = {}
+    need(is_digest(spec["plan"].get("sha256")) and is_digest(spec["capture"].get("sha256")), "missing depth plan or capture digest")
+    plan, plan_sha = load(spec["plan"]["path"], spec["plan"]["sha256"])
+    need(plan["depth_layers"] == spec["depth_layers"], "another depth plan")
+    worst, l2_cells = {}, []
     for layer, by in spec["parity"].items():
+        refs = by["spark"]["spec"]["units"]
+        need(refs == by["celestia"]["spec"]["units"], f"{layer}: families used different units")
+        units = _units(refs)
+        need(all(u["capture"]["sha256"] == spec["capture"]["sha256"] and u["unit"]["layer"] == int(layer) for u in units.values()),
+             f"{layer}: another capture or layer")
+        if layer == "2":
+            l2_cells = [c for u in units.values() for c in u["cells"]]
         for family, item in by.items():
             doc, _ = load(item["parity"]["path"], item["parity"]["sha256"])
             need(item["spec"]["layer"] == int(layer) and item["spec"]["family"] == family, "a parity receipt under another layer or family")
-            check_parity(f"depth parity of layer {layer} on {family}", doc, item["spec"], _units(item["spec"]["units"]))
+            check_parity(f"depth parity of layer {layer} on {family}", doc, item["spec"], units)
             for row in (*doc["live"]["linear"].values(), *(doc["live"]["moe"] or {}).values()):
                 for k in spec["limits"].keys() & (row.keys() if isinstance(row, dict) else ()):
                     worst[k] = max(worst.get(k, 0.0), row[k])
-    return dict(schema="dsv41.depth.v3", verdict="PASS", limits=spec["limits"], largest=worst, plan_sha256=spec["plan"]["sha256"], capture_manifest_sha256=spec["capture"]["sha256"],
+    paired = spec.get("paired_l2")
+    if "2" in layers or spec.get("require_paired_l2") or paired is not None:
+        need(l2_cells and isinstance(paired, dict) and is_digest(paired.get("sha256")) and paired.get("path"), "need L2 pilots and pinned paired L2 evidence")
+        try:
+            evidence, _ = load(paired["path"], paired["sha256"])
+        except OSError as exc:
+            raise ValueError("cannot read paired L2 evidence") from exc
+        need(isinstance(evidence, dict) and evidence.get("schema") == "dsv41.paired_l2.v1" and evidence.get("draw_role") == "encode"
+             and evidence.get("plan_sha256") == plan_sha and evidence.get("capture_manifest_sha256") == spec["capture"]["sha256"],
+             "paired L2 evidence needs this encode draw, plan and capture")
+        check_paired_l2(evidence.get("pairs"), plan["menus"], l2_cells)
+    return dict(schema="dsv41.depth.v4", verdict="PASS", limits=spec["limits"], largest=worst, plan_sha256=plan_sha, capture_manifest_sha256=spec["capture"]["sha256"], paired_l2=paired,
                 parity={l: {f: i["parity"] for f, i in v.items()} for l, v in spec["parity"].items()})
 
 
@@ -867,7 +929,11 @@ def recipe(path, until):
     pins["numerics_sha256"] = check.sha256(docs["runtime"]["numerics_sha256"], where="numerics_sha256")
     limits = {k: pins["parity"][k] for k in ("rel_m1", "rel_m32", "rel_post_down", "rel_teacher_pre_down")}
     need(limits == dict(rel_m1=2 ** -8, rel_m32=2 ** -8, rel_post_down=2 ** -8, rel_teacher_pre_down=2 ** -7), f"the parity limits are not the approved BF16 limits: {limits}")
-    need(docs["encode"].keys() <= {"menus", "experts", "experts_per_unit", "o_groups", "depth_layers"}, "unknown encode setting")
+    need(docs["encode"].keys() <= {"menus", "experts", "experts_per_unit", "o_groups", "depth_layers", "paired_l2"}, "unknown encode setting")
+    if "paired_l2" in docs["encode"]:
+        ref = check.mapping(docs["encode"]["paired_l2"], where="paired_l2")
+        need(ref.keys() == {"path", "sha256"} and is_digest(ref["sha256"]), "paired_l2 must be a file pin")
+        docs["encode"]["paired_l2"] = dict(ref, path=str((Path(path).parent / check.string(ref["path"], where="paired_l2 path")).resolve()))
     if "b2" in docs:
         b2 = docs["b2"]
         need({"hosts", "draw", "draw_role", "probe_distribution", "temperature", "roster_sha256", "active", "cuts", "experts_per_token", "decision"} <= b2.keys(), "b2 needs its tuning and a release decision")
@@ -974,7 +1040,8 @@ def graph(docs, out, until, fleet, documents, launcher, store):
         # The judge gets the same request that the parity node had, so it repeats the same comparison.
         at = {str(l): {f: dict(parity=p[name]["parity"], spec=make(p)) for (m, f), (name, make) in judged.items() if m == l} for l in (*plan["depth_layers"], -1)}
         keep = ("layer", "family", "limits", "units", "guard", "policy", "hosts", "budgets")
-        return dict(op="depth", depth_layers=plan["depth_layers"], limits=limits, plan=plan_ref(p), capture=capture, parity={l: {f: dict(i, spec={k: i["spec"][k] for k in keep}) for f, i in v.items()} for l, v in at.items()})
+        return dict(op="depth", depth_layers=plan["depth_layers"], require_paired_l2=2 in plan["depth_layers"], paired_l2=docs["encode"].get("paired_l2"),
+                    limits=limits, plan=plan_ref(p), capture=capture, parity={l: {f: dict(i, spec={k: i["spec"][k] for k in keep}) for f, i in v.items()} for l, v in at.items()})
 
     add("dsv41_depth_gate", ("dsv41_capture", *(n for n, _ in judged.values()), *map(unit_name, first.values())), depth)
     add("dsv41_encode", ("dsv41_capture", "dsv41_depth_gate", *map(unit_name, by_id)), lambda p: dict(

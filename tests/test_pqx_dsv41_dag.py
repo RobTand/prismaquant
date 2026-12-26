@@ -60,6 +60,16 @@ def tensor_file(path, tensors):
 # ---- a small capture with the form of the live one -------------------------------------------------------------------------
 
 LAYERS = 3
+SHARED = "model.layers.2.ffn.shared_experts.w1"
+ATTENTION = "model.layers.2.self_attn.wq_b"
+
+
+def paired_rows(menus):
+    for leaf, key in ((SHARED, "shared"), (ATTENTION, "attn")):
+        for a, b in ((20, 28), (28, 36)):
+            for rate in menus[key]:
+                arm = dict(rows=[a, b], grams_sha256=A, probe_seeds=[20270101, 20270102], admitted=True, token_loss=2.)
+                yield dict(leaf=leaf, rate=rate, fisher=deepcopy(arm), unit=arm)
 
 
 @pytest.fixture
@@ -97,6 +107,8 @@ def world(tmp_path):
     admitted = put(data / "eligibility.json", dict(schema="prismaquant.host_eligibility.v1", generation=2, hosts=[dict(card, cores=4, memory_gib=10, scratch=["/var/tmp", "ext4"], qualifications=dict(encode=dict(claim, evidence=dict(proof, path="trixie-evidence.json"))))]))
     runtime = dict(numerics="/n", numerics_sha256=NUMERICS, src="/s", model="/m", staged_model="/sm", harness="/h", sizing="/z", source_tensors=sources["path"], io_rs_root="/r", io_rs={}, draws=str(data / "draws"), engram="/e/b2", images=image, wheels={k: v["path"] for k, v in wheel.items()})
     encode = dict(menus=MENUS, experts=32, experts_per_unit=16, o_groups=2, depth_layers=[0, 2])
+    encode["paired_l2"] = put(data / "paired.json", dict(schema="dsv41.paired_l2.v1", draw_role="encode", capture_manifest_sha256=sha,
+        plan_sha256=hashlib.sha256(D.text(D.make_plan(plan, encode))).hexdigest(), pairs=list(paired_rows(MENUS))))
     memory = {shape: {h: bounds(host, gpu) for h in SPARKS} for shape, host, gpu in (
         ("encode", 16, 20), ("head", 20, 15), ("parity", 12, 16), ("b2_forward", 75, 17), ("b2_reverse", 30, 20))}
     memory["encode"].update(celestia=bounds(24, 12), trixie=bounds(10, 9))
@@ -185,6 +197,7 @@ def test_the_live_capture_opens_as_the_input_of_the_dag():
     blocks = [d for n, d in done.items() if n.startswith("rows_")]
     assert sum(d["rows"][1] - d["rows"][0] for d in blocks) == 256 and sum(d["active_targets"] for d in blocks) == 478_750
     plan = D.make_plan(g["plan"], dict(menus=dict(MENUS, routed=[1, 1.5, 2, 2.5, 3, 3.5]), experts=384, experts_per_unit=16, o_groups=8))
+    assert plan["depth_layers"] == [2, 10, 20, 30, 39] and len(D.pilots(plan)) == 11
     leaves = [x for u in plan["units"] for x in D.leaves_of(u, plan)]
     assert len(leaves) == len(set(leaves)) == 46_681 and len(plan["units"]) == 40 * 24 + 40 + 1
     assert {p: p.stat().st_mtime_ns for p in LIVE.iterdir()} == before
@@ -507,6 +520,127 @@ def fake_b2(spec, output, env, state):
 
 
 # ---- the depth gate ---------------------------------------------------------------------------------------------------------
+
+
+def test_l2_default_and_explicit_depths_select_dense_experts_and_head(world):
+    settings = {k: v for k, v in world.encode.items() if k != "depth_layers"}
+    plan = D.make_plan(dict(layers=40), settings)
+    assert plan["depth_layers"] == [2, 10, 20, 30, 39]
+    assert set(D.pilots(plan).values()) == {"head", *(f"L{l:02d}-{kind}" for l in (2, 10, 20, 30, 39) for kind in ("dense", "e000-016"))}
+    graph, _ = build(world, "dsv41_depth_gate", encode=dict(world.encode, depth_layers=[2]))
+    assert {n for n in graph.nodes if n.startswith("dsv41_parity")} == {f"dsv41_parity[{l}-{f}]" for l in ("head", "L02") for f in ("spark", "celestia")}
+    for invalid in ([True], [2, 2], [], [2.0], [-1], [3]):
+        with pytest.raises(ValueError, match="depth_layers"):
+            D.make_plan(dict(layers=3), dict(settings, depth_layers=invalid))
+
+
+@pytest.fixture
+def comparison():
+    menus = dict(shared=[3, 4], attn=[3, 5])
+    cells = [(leaf, r, True) for leaf, rates in (("layers.2.ffn.shared_experts.w1", [3, 4]), ("layers.2.attn.wq_b", [3, 5])) for r in rates]
+    pairs = list(paired_rows(menus))
+    return pairs, lambda: D.check_paired_l2(pairs, menus, cells)
+
+
+@pytest.mark.parametrize("leaf", [SHARED, ATTENTION])
+def test_paired_l2_holds_only_if_summed_loss_is_higher_in_both_groups(comparison, leaf):
+    pairs, verify = comparison
+    first, second, third, fourth = [p for p in pairs if p["leaf"] == leaf]
+    verify()  # Ties pass.
+    first["fisher"]["token_loss"] = 3.
+    verify()  # Only the first group is worse.
+    third["fisher"]["token_loss"], fourth["fisher"]["token_loss"] = 3., 1.
+    verify()  # One loss rose, but the sum did not.
+    fourth["fisher"]["token_loss"] = math.nextafter(1., 2.)
+    with pytest.raises(ValueError, match="higher Fisher token loss"):
+        verify()
+    second["fisher"]["token_loss"] = 0.
+    verify()  # Only the second group is worse.
+    second["unit"]["admitted"] = False
+    with pytest.raises(ValueError, match="higher Fisher token loss"):
+        verify()  # A Fisher-only rate cannot offset the loss on common rates.
+
+
+@pytest.mark.parametrize("index", range(8))
+def test_paired_l2_holds_each_lost_rate_and_missing_pair(comparison, index):
+    pairs, verify = comparison
+    pairs[index]["fisher"]["admitted"] = False
+    with pytest.raises(ValueError, match="Fisher lost unit rate"):
+        verify()
+    pairs.pop(index)
+    with pytest.raises(ValueError, match="missing L2 pairs"):
+        verify()
+
+
+@pytest.mark.parametrize("arm", ["fisher", "unit"])
+@pytest.mark.parametrize("key,bad", [
+    ("rows", [20, 27]), ("rows", [28, 36]), ("rows", [20., 28]), ("grams_sha256", "b" * 64), ("grams_sha256", "bad"),
+    ("probe_seeds", []), ("probe_seeds", [20270102, 20270101]), ("probe_seeds", [1, True]), ("admitted", 1),
+    ("token_loss", math.inf), ("token_loss", math.nan), ("token_loss", -0.1), ("token_loss", True), ("token_loss", None),
+])
+def test_paired_l2_requires_provenance_and_valid_scores(comparison, arm, key, bad):
+    pairs, verify = comparison
+    row = pairs[0][arm]
+    row[key] = bad
+    with pytest.raises(ValueError):
+        verify()
+    del row[key]
+    with pytest.raises(ValueError):
+        verify()
+
+
+def test_paired_l2_rejects_duplicate_or_unplanned_cells_and_other_pilot(comparison):
+    pairs, verify = comparison
+    original = pairs[0]
+    for bad in (pairs[1], dict(original, rate=6), dict(original, leaf="head"), dict(original, unit=None)):
+        pairs[0] = bad
+        with pytest.raises(ValueError):
+            verify()
+    pairs[0] = original
+    original["fisher"]["admitted"] = original["unit"]["admitted"] = False
+    with pytest.raises(ValueError, match="differs from the pilot"):
+        verify()
+
+
+def test_depth_gate_binds_l2_to_the_pinned_plan_capture_and_encode_draw(world):
+    graph, docs = build(world, "dsv41_depth_gate")
+    data = world.tmp / "pilots"
+    capture = graph.prepare("dsv41_capture", {})
+    accepted = dict(dsv41_capture=dict(plan=put(data / "plan.json", capture["plan"])))
+    for name in graph.nodes:
+        if name == "dsv41_capture":
+            continue
+        spec = graph.prepare(name, accepted)
+        if name == "dsv41_depth_gate":
+            break
+        family = spec.get("family", "spark")
+        env = dict(WSC_HOST="sparky" if family == "spark" else "celestia", WSC_JOB="f1",
+                   WSC_IMAGE_ID=world.pins["hosts"][family]["image_id"], WSC_WHEEL_SHA=world.pins["hosts"][family]["wheel_sha256"])
+        output = data / name
+        if spec["op"] == "parity":
+            fake_parity(spec, output, env)
+            key = "parity"
+        else:
+            fake_encode(spec, output, env)
+            key = "unit"
+        path = output / f"{key}.json"
+        accepted[name] = {key: dict(path=str(path), sha256=D.file_sha(path))}
+    assert spec["require_paired_l2"] is True and spec["depth_layers"] == [0, 2]
+    D.depth_gate(spec, data)
+    assert D.read(D.accept("depth", spec, data)["depth"]["path"])["paired_l2"] == docs["encode"]["paired_l2"]
+    for ref in (None, dict(spec["paired_l2"], sha256=A), dict(spec["paired_l2"], path=str(data / "absent"))):
+        with pytest.raises(ValueError, match="paired L2|SHA-256"):
+            D.check_depth(dict(spec, paired_l2=ref))
+    good = D.read(spec["paired_l2"]["path"])
+    for change in (dict(plan_sha256=A), dict(capture_manifest_sha256=A), dict(draw_role="b2_fit"), dict(pairs=[])):
+        with pytest.raises(ValueError, match="paired L2|missing L2"):
+            D.check_depth(dict(spec, paired_l2=put(data / "bad.json", good | change)))
+    ref = spec["parity"]["2"]["spark"]["parity"]
+    bad = D.read(ref["path"])
+    del bad["cgroup_peak_bytes"]
+    spec["parity"]["2"]["spark"]["parity"] = put(data / "changed.json", bad)
+    with pytest.raises(ValueError, match="cgroup_peak_bytes"):
+        D.check_depth(spec)
 
 
 @pytest.fixture
