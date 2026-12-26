@@ -1,4 +1,5 @@
 """CPU oracles for Stage 4. One worker and one child share four cores and 8 GiB."""
+import errno
 import hashlib
 import json
 import math
