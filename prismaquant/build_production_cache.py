@@ -395,7 +395,7 @@ def layer_interval_rows(argv, *, num_layers, workers, rendered=None) -> list[dic
     also needs two bundles, so a lone interval is the build itself: it keeps
     ``--output`` and has no manifest to union.
     """
-    from prismaquant.stage_a_chain_split import even_ranges
+    from prismaquant.chain_range_split import even_ranges
 
     owned = argparse.ArgumentParser(add_help=False)  # abbreviations too, as the caller's parser took them
     for flag in ("--output", "--cache-dir", "--layer-range", "--layer-intervals"):

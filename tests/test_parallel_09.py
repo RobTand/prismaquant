@@ -20,7 +20,7 @@ from prismaquant.tessera_calibration_forward import (
     ReplicaStop, ReplicaStopped, capture_activation_statistics, capture_replicated_statistics, replica_devices, replica_windows,
     scratch_shares,
 )
-from tests.test_pact_campaign_hessian import clone_files  # noqa: F401  (the MTP fixture's clone double)
+from tests.dag_fixtures.pact_campaign_hessian import clone_files  # noqa: F401  (the MTP fixture's clone double)
 
 WAIT = 60  # A failure bound for a worker that never signals. No assertion reads a clock.
 
@@ -196,7 +196,7 @@ def sharded(head, hidden, mask, count, batch=1, states=None, commits=None):
         shard = FisherShard(fold, own, rows, states or planned)
         gradient = []
         for k, j in enumerate(own):
-            part = list(batches[j])
+            part = slice(batches[j].start, batches[j].stop)
             gradient.append(pull(shard, head_copies[r], hidden[part], rows_of(mask, part)))
             shard.commit(None, k)
         return shard, rows, gradient
@@ -383,7 +383,7 @@ def eager_replica(model, fit, routes, limit=1 << 40):
 
 
 def test_eager_slot_replay_and_memory_splits_keep_the_serial_files(tmp_path):
-    from tests.test_layer_major_stage1 import tiny
+    from tests.dag_fixtures.layer_major_stage1 import tiny
 
     model, _ = tiny("qwen3_moe")
     fit = torch.randint(0, 64, (5, 9), generator=torch.Generator().manual_seed(21))
@@ -523,7 +523,7 @@ def test_fisher_refuses_an_eager_stack_and_a_replica_that_loses_a_batch(monkeypa
 # --- MTP, the campaign entry points and the writer
 
 def mtp_replica(seed=12, d=6):
-    from tests.test_pact_campaign_hessian import _TinyMtpExperts
+    from tests.dag_fixtures.pact_campaign_hessian import _TinyMtpExperts
 
     gen = torch.Generator().manual_seed(seed)
     rand = lambda *shape: torch.nn.Parameter(torch.randn(*shape, generator=gen), requires_grad=False)
@@ -584,7 +584,7 @@ def test_replicated_mtp_passes_keep_the_serial_grams_and_draft_draw(monkeypatch,
 def test_capture_hessians_with_peers_writes_the_same_artifact(tmp_path, monkeypatch):
     from prismaquant import streaming_model
     from prismaquant.pact_campaign_io import campaign_json, read_pin, write
-    from tests.test_pact_campaign_hessian import fit_fixture, grad_forward
+    from tests.dag_fixtures.pact_campaign_hessian import fit_fixture, grad_forward
 
     model, *_ = fit_fixture(tmp_path, monkeypatch, "", 1)
     spec = campaign_json((tmp_path / "spec.json").read_bytes())
@@ -632,7 +632,7 @@ def test_capture_hessians_with_peers_writes_the_same_artifact(tmp_path, monkeypa
 def test_capture_mtp_hessians_with_peers_writes_the_same_artifact(tmp_path, monkeypatch, clone_files):
     """Run the campaign's own MTP test. Repeat its Fisher capture at batch one, serially and with a second teacher."""
     from prismaquant import streaming_model
-    from tests import test_pact_campaign_hessian as campaign
+    from tests.dag_fixtures import pact_campaign_hessian as campaign
 
     capture, files = stage.capture_mtp_hessians, {}
 
@@ -652,7 +652,7 @@ def test_capture_mtp_hessians_with_peers_writes_the_same_artifact(tmp_path, monk
                 capture(spec, base, out, **options | dict(final_output=tmp_path / "final", peers=peers))
                 files[name] = {str(p.relative_to(out)): file_sha256hex(p) for p in sorted(out.rglob("*")) if p.is_file()}
     monkeypatch.setattr(stage, "capture_mtp_hessians", compared)
-    campaign.test_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monkeypatch, clone_files)
+    campaign.run_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monkeypatch, clone_files)
     assert files["serial"] == files["peered"] and "hout_diags.safetensors" in files["serial"]
 
 
@@ -718,7 +718,7 @@ def test_writer_waits_for_the_copy_event_and_unified_memory_never_stages(tmp_pat
 @pytest.mark.parametrize("max_rows", [0, 3])
 def test_replicated_calibration_statistics_equal_the_serial_statistics(monkeypatch, shared, max_rows):
     from prismaquant import tessera_calibration_forward
-    from tests.test_tessera_campaign_packed import EXPERT_PREFIX, _RoutedModel
+    from tests.dag_fixtures.tessera_campaign_packed import EXPERT_PREFIX, _RoutedModel
 
     targets = ["model.layers.0.attention", *(f"{EXPERT_PREFIX}.{e}.{p}" for e in range(2) for p in ("w1", "w3", "w2"))]
     gen = torch.Generator().manual_seed(15)
@@ -742,7 +742,7 @@ def test_replicated_calibration_statistics_equal_the_serial_statistics(monkeypat
 
 
 def test_replicated_calibration_refusals():
-    from tests.test_tessera_campaign_packed import EXPERT_PREFIX, _RoutedModel
+    from tests.dag_fixtures.tessera_campaign_packed import EXPERT_PREFIX, _RoutedModel
 
     model = _RoutedModel()
     with pytest.raises(ValueError, match="its own model"):
@@ -1302,7 +1302,7 @@ def test_packed_rows_replay_each_batch_whole():
 
 def test_eager_replay_of_a_batch_above_one_keeps_every_routed_row(tmp_path):
     """The replay takes the dispatch of the whole forward. A table of one sequence would give half of the rows."""
-    from tests.test_layer_major_stage1 import tiny
+    from tests.dag_fixtures.layer_major_stage1 import tiny
 
     model, _ = tiny("qwen3_moe")
     fit = torch.randint(0, 64, (5, 9), generator=torch.Generator().manual_seed(22))

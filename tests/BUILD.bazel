@@ -386,18 +386,19 @@ pq_py_library(
         "//:prismaquant/union_production_cache",
         "//:tools/dispatch_capture_chain",
         "//:tools/dispatch_stage_a_split",
+        ":dag_fixtures/__init__",
+        ":dag_fixtures/capture_layer_chain",
+        ":dag_fixtures/glm_mtp_capture",
+        ":dag_fixtures/glm_routing_capture",
+        ":dag_fixtures/hardware_tiers",
+        ":dag_fixtures/joint_qualification_windows",
+        ":dag_fixtures/native_source_resident_intake_audit",
+        ":dag_fixtures/production_weight_cache",
+        ":dag_fixtures/stage_a_chain_resume",
+        ":dag_fixtures/stage_a_chain_split",
+        ":dag_fixtures/stage_a_forward_split",
+        ":dag_fixtures/union_production_cache",
         ":native_dispatch_fixture",
-        ":test_capture_layer_chain_lib",
-        ":test_glm_mtp_capture_lib",
-        ":test_glm_routing_capture_lib",
-        ":test_hardware_tiers_lib",
-        ":test_joint_qualification_windows_lib",
-        ":test_native_source_resident_intake_audit_lib",
-        ":test_production_weight_cache_lib",
-        ":test_stage_a_chain_resume_lib",
-        ":test_stage_a_chain_split_lib",
-        ":test_stage_a_forward_split_lib",
-        ":test_union_production_cache_lib",
         "@pq_pip//pytest",
         "@pq_pip//tokenizers",
         "@pq_pip//torch",
@@ -818,14 +819,9 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -1074,6 +1070,18 @@ pq_py_library(
         "//:tools/__init__",
         "//:tools/build_stagea_forward_recovery_package",
         "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "dag_fixtures/g3_v2",
+    srcs = [
+        "dag_fixtures/g3_v2.py",
+    ],
+    deps = [
+        "@pq_pip//numpy",
+        "@pq_pip//pytest",
+        "@pq_pip//tokenizers",
     ],
 )
 
@@ -1331,6 +1339,21 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "dag_fixtures/stage_a_chain_split",
+    srcs = [
+        "dag_fixtures/stage_a_chain_split.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/joint_adjoint_checkpoints",
+        "//:prismaquant/stage_a_chain_split",
+        ":dag_fixtures/__init__",
+        ":dag_fixtures/joint_cost_quantum_runtime",
+        ":dag_fixtures/stage_a_chain_resume",
+    ],
+)
+
 pq_py_test(
     name = "test_json_profile_route_2651_derive_retained_window_budget",
     path = "tests/test_json_profile_route_2651_derive_retained_window_budget.py",
@@ -1542,6 +1565,7 @@ pq_py_library(
     ],
     data = [
         ":files/boundary_allowlists",
+        ":files/dag_fixtures",
         ":files/fixture-data",
         ":files/fixtures",
         ":files/g3job",
@@ -1606,8 +1630,9 @@ pq_py_library(
         "//:prismaquant/pqx_export",
         "//:prismaquant/pqx_runtime",
         "//:prismaquant/urtq_spec",
+        ":dag_fixtures/__init__",
+        ":dag_fixtures/pqx_export",
         ":pqx_dsv41_fixtures",
-        ":test_pqx_export_lib",
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
@@ -1909,6 +1934,11 @@ pq_py_test(
     timeout = "moderate",
 )
 
+filegroup(
+    name = "files/dag_fixtures",
+    srcs = glob(["dag_fixtures/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
+)
+
 pq_py_library(
     name = "canonical_quality_fixtures",
     srcs = [
@@ -2042,6 +2072,23 @@ pq_py_library(
         "//:prismaquant/footprint",
         "//:prismaquant/select_validated_frontier",
         "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "dag_fixtures/streamed_cost_checkpoints",
+    srcs = [
+        "dag_fixtures/streamed_cost_checkpoints.py",
+    ],
+    data = [
+        ":files/dag_fixtures",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/cost_stage_checkpoint",
+        "//:prismaquant/streamed_model_identity",
+        "//:prismaquant/streaming_model",
+        "@pq_pip//torch",
     ],
 )
 
@@ -2328,6 +2375,13 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "dag_fixtures/__init__",
+    srcs = [
+        "dag_fixtures/__init__.py",
+    ],
 )
 
 pq_py_test(
@@ -2725,6 +2779,31 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "dag_fixtures/pact_stage1b",
+    srcs = [
+        "dag_fixtures/pact_stage1b.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/activation_cache_io",
+        "//:prismaquant/digests",
+        "//:prismaquant/fold_alias",
+        "//:prismaquant/pact_b2_rows",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_campaign_probe",
+        "//:prismaquant/pact_campaign_wire",
+        "//:prismaquant/pact_stage1b",
+        "//:prismaquant/pqx_cache",
+        "//:prismaquant/pqx_pool",
+        "//:prismaquant/tensor_digests",
+        "//:prismaquant/urtq_lane",
+        "//:prismaquant/urtq_spec",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+    ],
 )
 
 pq_py_library(
@@ -3522,10 +3601,11 @@ pq_py_library(
         "//:prismaquant/pact_campaign_probe",
         "//:prismaquant/streaming_model",
         "//:prismaquant/tessera_calibration_forward",
+        ":dag_fixtures/__init__",
+        ":dag_fixtures/layer_major_stage1",
+        ":dag_fixtures/pact_campaign_hessian",
+        ":dag_fixtures/tessera_campaign_packed",
         ":deepseek_v41_fixtures",
-        ":test_layer_major_stage1_lib",
-        ":test_pact_campaign_hessian_lib",
-        ":test_tessera_campaign_packed_lib",
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
@@ -3588,16 +3668,11 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pact_runtime_scales",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -3823,6 +3898,17 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "dag_fixtures/streamed_boundary_artifacts",
+    srcs = [
+        "dag_fixtures/streamed_boundary_artifacts.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/streamed_boundary_artifacts",
+    ],
 )
 
 pq_py_test(
@@ -4336,6 +4422,44 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "dag_fixtures/pact_campaign_mixed",
+    srcs = [
+        "dag_fixtures/pact_campaign_mixed.py",
+    ],
+    data = [
+        ":files/dag_fixtures",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/commingling_receipt",
+        "//:prismaquant/digests",
+        "//:prismaquant/pact_campaign",
+        "//:prismaquant/pact_campaign_gold",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_campaign_mixed",
+        "//:prismaquant/pact_campaign_plan",
+        "//:prismaquant/pact_campaign_prices",
+        "//:prismaquant/pact_campaign_receipt",
+        "//:prismaquant/pact_campaign_report",
+        "//:prismaquant/pact_campaign_select",
+        "//:prismaquant/pact_checkpoint_files",
+        "//:prismaquant/pact_v2_binder",
+        "//:prismaquant/tessera_runtime_contract",
+        "//:tools/__init__",
+        "//:tools/pact_runtime_measure",
+        ":pact_export_fixtures",
+        ":pact_mixed_fixtures",
+        ":pact_shared_fixtures",
+        ":pact_timing_fixtures",
+        ":pact_v2_fixtures",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
+    ],
+)
+
 pq_py_test(
     name = "test_streaming_packed_stripe_scope_audit",
     path = "tests/test_streaming_packed_stripe_scope_audit.py",
@@ -4824,7 +4948,8 @@ pq_py_library(
         "//:prismaquant/source_prefetch",
         "//:prismaquant/staged_tier_policy",
         "//:prismaquant/tessera_export_lane",
-        ":test_export_buffer_resume_lib",
+        ":dag_fixtures/__init__",
+        ":dag_fixtures/export_buffer_resume",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
@@ -4850,15 +4975,10 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -5411,14 +5531,9 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -5627,6 +5742,38 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "dag_fixtures/pact_campaign_hessian",
+    srcs = [
+        "dag_fixtures/pact_campaign_hessian.py",
+    ],
+    data = [
+        ":files/dag_fixtures",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/grouped_experts",
+        "//:prismaquant/memory_management",
+        "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/qwen4_exp",
+        "//:prismaquant/pact_campaign",
+        "//:prismaquant/pact_campaign_hessian",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_campaign_offload",
+        "//:prismaquant/pact_campaign_wire",
+        "//:prismaquant/tensor_digests",
+        "//:prismaquant/tessera_calibration_cache",
+        "//:prismaquant/tessera_reuse_authority",
+        ":native_source_contract_fixtures",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
+    ],
 )
 
 pq_py_library(
@@ -5944,15 +6091,10 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -6124,15 +6266,10 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pact_runtime_scales",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -6155,6 +6292,7 @@ pq_py_test(
     ],
     data = [
         ":files/boundary_allowlists",
+        ":files/dag_fixtures",
         ":files/fixture-data",
         ":files/fixtures",
         ":files/g3job",
@@ -6238,16 +6376,11 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pact_runtime_scales",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -6292,6 +6425,16 @@ pq_py_library(
         ":test_native_moe_glm_geometry_lib",
         "@pq_pip//pytest",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "dag_fixtures/glm_mtp_layer",
+    srcs = [
+        "dag_fixtures/glm_mtp_layer.py",
+    ],
+    deps = [
+        "@pq_pip//pytest",
     ],
 )
 
@@ -6671,15 +6814,10 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -7051,6 +7189,7 @@ pq_py_test(
     ],
     data = [
         ":files/boundary_allowlists",
+        ":files/dag_fixtures",
         ":files/fixture-data",
         ":files/fixtures",
         ":files/g3job",
@@ -7571,6 +7710,18 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "dag_fixtures/pqx_stage1_pricing",
+    srcs = [
+        "dag_fixtures/pqx_stage1_pricing.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/pqx_cache",
+        "@pq_pip//torch",
+    ],
+)
+
 pq_py_test(
     name = "test_io_engine_sealed_memory",
     path = "tests/test_io_engine_sealed_memory.py",
@@ -7786,10 +7937,8 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pq_profile_child",
         "//:tools/tessera_campaign_container",
@@ -8684,6 +8833,7 @@ pq_py_test(
     ],
     data = [
         ":files/boundary_allowlists",
+        ":files/dag_fixtures",
         ":files/fixture-data",
         ":files/fixtures",
         ":files/g3job",
@@ -9068,16 +9218,11 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pact_runtime_scales",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -9255,16 +9400,11 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pact_runtime_scales",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -9368,15 +9508,10 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -9738,6 +9873,7 @@ pq_py_test(
     ],
     data = [
         ":files/boundary_allowlists",
+        ":files/dag_fixtures",
         ":files/fixture-data",
         ":files/fixtures",
         ":files/g3job",
@@ -10104,6 +10240,7 @@ pq_py_test(
         "//:tools/ci/static_checks.sh",
         "//:tools/ci/test_growth.py",
         ":files/boundary_allowlists",
+        ":files/dag_fixtures",
         ":files/fixture-data",
         ":files/fixtures",
         ":files/g3job",
@@ -11181,6 +11318,19 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "dag_fixtures/dag_kernel",
+    srcs = [
+        "dag_fixtures/dag_kernel.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/tessera_serving_runtime_pin",
+    ],
+)
+
+pq_py_library(
     name = "tessera_serving_identity_snapshot",
     srcs = [
         "tessera_serving_identity_snapshot.py",
@@ -11611,11 +11761,8 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pq_profile_child",
         "//:tools/tessera_fleet/__init__",
@@ -11968,16 +12115,11 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pact_runtime_scales",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -12029,7 +12171,9 @@ pq_py_test(
         "//:pqtel/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_host_stage",
         "//:tools/pact_runtime_prices",
+        "//:tools/pact_runtime_rank_frames",
         "//:tools/pq_profile_child",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -12169,16 +12313,11 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pact_runtime_scales",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -12311,16 +12450,11 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pact_runtime_scales",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -12406,15 +12540,10 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -12577,16 +12706,11 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pact_runtime_scales",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -12971,19 +13095,33 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "dag_fixtures/pact_campaign_gold_streamed",
+    srcs = [
+        "dag_fixtures/pact_campaign_gold_streamed.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/model_runtime",
+        "//:prismaquant/ngram_source",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_campaign_probe",
+        ":native_source_contract_fixtures",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
+    ],
 )
 
 pq_py_test(
@@ -14580,6 +14718,16 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "dag_fixtures/tessera_campaign_packed",
+    srcs = [
+        "dag_fixtures/tessera_campaign_packed.py",
+    ],
+    deps = [
+        "@pq_pip//pytest",
+    ],
+)
+
 pq_py_test(
     name = "test_telemetry_tools_1299",
     path = "tests/test_telemetry_tools_1299.py",
@@ -14848,16 +14996,11 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pact_runtime_scales",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -14993,12 +15136,9 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pact_runtime_scales",
         "//:tools/pq_profile_child",
@@ -15084,15 +15224,10 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -15371,6 +15506,7 @@ pq_py_test(
         "//:pqtel/__init__",
         "//:prismaquant/allocator",
         "//:prismaquant/aura_additivity_gate",
+        "//:prismaquant/aura_cost",
         "//:prismaquant/expert_empirical_cost",
         "//:prismaquant/export_gguf",
         "//:prismaquant/export_native_compressed",
@@ -15939,16 +16075,11 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pact_runtime_scales",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -16316,15 +16447,10 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -16783,6 +16909,7 @@ pq_py_library(
         "//:prismaquant/dag_protocol",
         "//:prismaquant/dag_reconciler",
         "//:prismaquant/dag_telemetry",
+        "//:prismaquant/dag_worker_telemetry",
         "//:prismaquant/pact_campaign_io",
         "//:prismaquant/pact_campaign_reconcile",
         "//:prismaquant/pqx_dsv41_dag",
@@ -16790,8 +16917,9 @@ pq_py_library(
         "//:prismaquant/tessera_campaign_rows",
         "//:tools/g3job/g3_submit",
         "//:tools/prepare_stageb_after_capture",
-        ":test_dag_reconciler_lib",
-        ":test_parallel_08_lib",
+        ":dag_fixtures/__init__",
+        ":dag_fixtures/dag_kernel",
+        ":dag_fixtures/dag_reconciler",
         "@pq_pip//pytest",
     ],
 )
@@ -16961,15 +17089,10 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -17893,6 +18016,7 @@ pq_py_library(
         "//:prismaquant/pact_campaign_roles",
         "//:prismaquant/production_weight_cache",
         "//:prismaquant/quality_stage",
+        "//:prismaquant/replica_shards",
         "//:prismaquant/select_validated_frontier",
         "//:prismaquant/shipcard",
         "//:prismaquant/shipcard_slots",
@@ -17900,14 +18024,15 @@ pq_py_library(
         "//:prismaquant/validate_assignments_kl",
         "//:prismaquant/validate_quantized_model",
         "//:prismaquant/validation_harness",
+        ":dag_fixtures/__init__",
+        ":dag_fixtures/exl3_eval",
+        ":dag_fixtures/g3_v2",
+        ":dag_fixtures/pact_campaign_gold_streamed",
+        ":dag_fixtures/pact_campaign_mixed",
+        ":dag_fixtures/pact_checkpoint_catalog",
+        ":dag_fixtures/validate_native_graph",
+        ":dag_fixtures/validation_production_cache_identity_audit",
         ":pact_v2_fixtures",
-        ":test_exl3_eval_lib",
-        ":test_g3_v2_lib",
-        ":test_pact_campaign_gold_streamed_lib",
-        ":test_pact_campaign_mixed_lib",
-        ":test_pact_checkpoint_catalog_lib",
-        ":test_validate_native_graph_lib",
-        ":test_validation_production_cache_identity_audit_lib",
         "@pq_pip//numpy",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
@@ -17923,6 +18048,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/joint_adjoint_band",
         "//:prismaquant/joint_adjoint_capture",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -18144,15 +18270,10 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         "//:tools/vllm_prompt_smoke",
         ":conftest",
@@ -18709,15 +18830,9 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
-        "//:tools/pact_runtime_rank_frames",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -19072,6 +19187,34 @@ pq_py_library(
     name = "readset_oracles",
     srcs = [
         "readset_oracles.py",
+    ],
+)
+
+pq_py_library(
+    name = "dag_fixtures/pact_checkpoint_catalog",
+    srcs = [
+        "dag_fixtures/pact_checkpoint_catalog.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/commingling_receipt",
+        "//:prismaquant/digests",
+        "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/registry",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_campaign_plan",
+        "//:prismaquant/pact_campaign_prices",
+        "//:prismaquant/pact_campaign_receipt",
+        "//:prismaquant/pact_campaign_report",
+        "//:prismaquant/pact_checkpoint_files",
+        "//:prismaquant/tessera_runtime_contract",
+        ":pact_shared_fixtures",
+        ":pact_v2_fixtures",
+        "@pq_pip//numpy",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
     ],
 )
 
@@ -19501,15 +19644,10 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -19712,6 +19850,18 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "dag_fixtures/union_production_cache",
+    srcs = [
+        "dag_fixtures/union_production_cache.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/cost_stage_checkpoint",
+        "//:prismaquant/streamed_model_identity",
+    ],
+)
+
 pq_py_test(
     name = "test_stage_a_bench_root_ownership_audit",
     path = "tests/test_stage_a_bench_root_ownership_audit.py",
@@ -19891,6 +20041,7 @@ pq_py_test(
         "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
+        ":dag_fixtures/pact_campaign",
     ],
     data = [
         "//:files/prismaquant/serving_profile_specs",
@@ -19907,16 +20058,11 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pact_runtime_scales",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -20096,14 +20242,15 @@ pq_py_library(
         "//:prismaquant/pact_shard_planner",
         "//:prismaquant/staged_manifest",
         "//:prismaquant/tessera_campaign_rows",
-        "//:prismaquant/tessera_serving_runtime_pin",
         "//:tools/__init__",
         "//:tools/pact_runtime_measure",
         "//:tools/tessera_campaign_container",
         ":container_admission",
+        ":dag_fixtures/__init__",
+        ":dag_fixtures/dag_kernel",
+        ":dag_fixtures/pact_campaign",
+        ":dag_fixtures/pact_campaign_run_cli",
         ":pact_campaign_checkout",
-        ":test_pact_campaign_lib",
-        ":test_pact_campaign_run_cli_lib",
         "@pq_pip//pytest",
     ],
 )
@@ -21193,6 +21340,27 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_library(
+    name = "dag_fixtures/joint_qualification_windows",
+    srcs = [
+        "dag_fixtures/joint_qualification_windows.py",
+    ],
+    data = [
+        ":files/dag_fixtures",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/joint_aura",
+        "//:prismaquant/perturbed_x_cache",
+        "//:prismaquant/tessera_calibration_cache",
+        "//:prismaquant/tessera_campaign_identity",
+        "//:prismaquant/tessera_campaign_table",
+        "//:prismaquant/tessera_hessian",
+        "//:prismaquant/tessera_joint_aura",
+        "@pq_pip//torch",
+    ],
+)
+
 pq_py_test(
     name = "test_allocator_expert_projection",
     path = "tests/test_allocator_expert_projection.py",
@@ -21506,6 +21674,21 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "dag_fixtures/capture_layer_chain",
+    srcs = [
+        "dag_fixtures/capture_layer_chain.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/capture_layer_chain",
+        "//:prismaquant/streamed_boundary_artifacts",
+        "//:prismaquant/streaming_model",
+        "//:prismaquant/tessera_calibration_cache",
+        "@pq_pip//torch",
+    ],
 )
 
 pq_py_test(
@@ -22393,6 +22576,19 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "dag_fixtures/layer_major_stage1",
+    srcs = [
+        "dag_fixtures/layer_major_stage1.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/model_runtime",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
+    ],
+)
+
+pq_py_library(
     name = "test_parallel_capture_prefetch_lib",
     srcs = [
         "test_parallel_capture_prefetch.py",
@@ -22571,6 +22767,7 @@ pq_py_test(
     ],
     data = [
         ":files/boundary_allowlists",
+        ":files/dag_fixtures",
         ":files/fixture-data",
         ":files/fixtures",
         ":files/g3job",
@@ -22669,15 +22866,10 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -22895,16 +23087,11 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pact_runtime_scales",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -23336,6 +23523,7 @@ pq_py_test(
     ],
     data = [
         ":files/boundary_allowlists",
+        ":files/dag_fixtures",
         ":files/fixture-data",
         ":files/fixtures",
         ":files/g3job",
@@ -23489,16 +23677,11 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pact_runtime_scales",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -23929,6 +24112,22 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "dag_fixtures/stage_a_forward_split",
+    srcs = [
+        "dag_fixtures/stage_a_forward_split.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/joint_adjoint_checkpoints",
+        "//:prismaquant/stage_a_chain_resume",
+        "//:prismaquant/stage_a_forward_split",
+        ":dag_fixtures/__init__",
+        ":dag_fixtures/stage_a_chain_resume",
+        ":dag_fixtures/stage_a_chain_split",
+    ],
 )
 
 pq_py_library(
@@ -24386,6 +24585,13 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "dag_fixtures/pact_campaign_run_cli",
+    srcs = [
+        "dag_fixtures/pact_campaign_run_cli.py",
+    ],
+)
+
+pq_py_library(
     name = "test_pact_tier2_lib",
     srcs = [
         "test_pact_tier2.py",
@@ -24633,6 +24839,33 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "dag_fixtures/stage_a_chain_resume",
+    srcs = [
+        "dag_fixtures/stage_a_chain_resume.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/cost_stage_checkpoint",
+        "//:prismaquant/cost_streaming",
+        "//:prismaquant/joint_adjoint_checkpoints",
+        "//:prismaquant/joint_cost_stage_a",
+        "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/default",
+        "//:prismaquant/model_profiles/gemma4",
+        "//:prismaquant/stage_a_chain_resume",
+        "//:prismaquant/staged_tier_policy",
+        "//:prismaquant/streamed_boundary_artifacts",
+        ":dag_fixtures/__init__",
+        ":dag_fixtures/joint_cost_quantum_runtime",
+        ":dag_fixtures/kv_cotangent_path",
+        ":dag_fixtures/layer_major_boundary_capture",
+        ":dag_fixtures/streamed_cost_checkpoints",
+        "@pq_pip//pytest",
+        "@pq_pip//torch",
+    ],
+)
+
 pq_py_test(
     name = "test_pqx_dsv41_dag",
     path = "tests/test_pqx_dsv41_dag.py",
@@ -24640,13 +24873,10 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/pact_host_stage",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pq_profile_child",
         "//:tools/tessera_campaign_container",
@@ -24664,6 +24894,7 @@ pq_py_test(
         "//:files/prismaquant/vendored/transformers_deepseek_v41",
         "//:prismaquant/README.md",
         "//:prismaquant/activation_fair_pricing.py",
+        "//:prismaquant/activation_sampling.py",
         "//:prismaquant/adaptive_anchored_shape.py",
         "//:prismaquant/alloc_candidates_rs.py",
         "//:prismaquant/allocator.py",
@@ -24678,14 +24909,17 @@ pq_py_test(
         "//:prismaquant/artifact_envelope.py",
         "//:prismaquant/artifact_registry.py",
         "//:prismaquant/assignment_space.py",
+        "//:prismaquant/async_prefetcher.py",
         "//:prismaquant/aura_additivity_gate.py",
         "//:prismaquant/aura_checkpoint_journal.py",
         "//:prismaquant/aura_cost.py",
+        "//:prismaquant/aura_provenance.py",
         "//:prismaquant/bound_checkpoint.py",
         "//:prismaquant/boundary_control.py",
         "//:prismaquant/build_production_cache.py",
         "//:prismaquant/campaign_tier_store.py",
         "//:prismaquant/capture_layer_chain.py",
+        "//:prismaquant/chain_range_split.py",
         "//:prismaquant/checkpoint_read_traffic.py",
         "//:prismaquant/cluster_campaign.py",
         "//:prismaquant/compressed_route_sweep.py",
@@ -24699,6 +24933,7 @@ pq_py_test(
         "//:prismaquant/exl3_encode.py",
         "//:prismaquant/exl3_eval.py",
         "//:prismaquant/expert_empirical_cost.py",
+        "//:prismaquant/export_batched_gptq.py",
         "//:prismaquant/export_gguf.py",
         "//:prismaquant/export_gguf_direct.py",
         "//:prismaquant/export_native_compressed.py",
@@ -24840,6 +25075,7 @@ pq_py_test(
         "//:prismaquant/pqx_compile.py",
         "//:prismaquant/pqx_export.py",
         "//:prismaquant/pqx_qad.py",
+        "//:prismaquant/pqx_release_compiler.py",
         "//:prismaquant/pqx_tiered_solve.py",
         "//:prismaquant/prefill_frontier.py",
         "//:prismaquant/prepriced_cost.py",
@@ -24848,9 +25084,11 @@ pq_py_test(
         "//:prismaquant/produced_output_spool.py",
         "//:prismaquant/produced_render_publication.py",
         "//:prismaquant/produced_stager.py",
+        "//:prismaquant/producer_identity.py",
         "//:prismaquant/production_cache_stripes.py",
         "//:prismaquant/production_recache.py",
         "//:prismaquant/production_scalar_solve.py",
+        "//:prismaquant/production_weight_cache.py",
         "//:prismaquant/qname_layers.py",
         "//:prismaquant/qnames.py",
         "//:prismaquant/quality_prefill_coverage.py",
@@ -24862,6 +25100,9 @@ pq_py_test(
         "//:prismaquant/readset_coverage.py",
         "//:prismaquant/recorded_cas_receipt.py",
         "//:prismaquant/release_receipts.py",
+        "//:prismaquant/render_cache_paths.py",
+        "//:prismaquant/render_score.py",
+        "//:prismaquant/replica_shards.py",
         "//:prismaquant/research_cost_acceptance.py",
         "//:prismaquant/row_dispersion.py",
         "//:prismaquant/run-pipeline.sh",
@@ -24869,6 +25110,7 @@ pq_py_test(
         "//:prismaquant/rust_env.py",
         "//:prismaquant/saturation_select.py",
         "//:prismaquant/select_validated_frontier.py",
+        "//:prismaquant/sequence_group_plan.py",
         "//:prismaquant/sequence_group_sharding.py",
         "//:prismaquant/serve_checkpoint.py",
         "//:prismaquant/serve_constraints.py",
@@ -24900,6 +25142,7 @@ pq_py_test(
         "//:prismaquant/streaming_production_cache.py",
         "//:prismaquant/task_suite.py",
         "//:prismaquant/tessera_acquisition_inputs.py",
+        "//:prismaquant/tessera_calibration_forward.py",
         "//:prismaquant/tessera_campaign.py",
         "//:prismaquant/tessera_campaign_cli.py",
         "//:prismaquant/tessera_campaign_identity.py",
@@ -25477,6 +25720,7 @@ pq_py_test(
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
+        ":dag_fixtures/joint_operator_windows",
     ],
     timeout = "moderate",
 )
@@ -26029,6 +26273,25 @@ pq_py_library(
         "//:prismaquant/model_profiles/registry",
         "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/select_validated_frontier",
+    ],
+)
+
+pq_py_library(
+    name = "dag_fixtures/exl3_eval",
+    srcs = [
+        "dag_fixtures/exl3_eval.py",
+    ],
+    data = [
+        ":files/dag_fixtures",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/pact_campaign_gold",
+        "//:prismaquant/pqx_spec",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
     ],
 )
 
@@ -27422,16 +27685,11 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pact_runtime_scales",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -27909,6 +28167,7 @@ pq_py_test(
     ],
     data = [
         ":files/boundary_allowlists",
+        ":files/dag_fixtures",
         ":files/fixture-data",
         ":files/fixtures",
         ":files/g3job",
@@ -28056,6 +28315,16 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_library(
+    name = "dag_fixtures/kv_cotangent_path",
+    srcs = [
+        "dag_fixtures/kv_cotangent_path.py",
+    ],
+    deps = [
+        "@pq_pip//torch",
+    ],
+)
+
 pq_py_test(
     name = "test_prepriced_cost",
     path = "tests/test_prepriced_cost.py",
@@ -28147,6 +28416,7 @@ pq_py_library(
     ],
     data = [
         ":files/boundary_allowlists",
+        ":files/dag_fixtures",
         ":files/fixture-data",
         ":files/fixtures",
         ":files/g3job",
@@ -28862,6 +29132,7 @@ pq_py_test(
     ],
     data = [
         ":files/boundary_allowlists",
+        ":files/dag_fixtures",
         ":files/fixture-data",
         ":files/fixtures",
         ":files/g3job",
@@ -29490,15 +29761,10 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -29852,8 +30118,10 @@ pq_py_library(
         "//:prismaquant/dag_protocol",
         "//:prismaquant/dag_reconciler",
         "//:prismaquant/dag_telemetry",
+        "//:prismaquant/dag_worker_telemetry",
         "//:prismaquant/flux_jobs",
-        ":test_dag_reconciler_lib",
+        ":dag_fixtures/__init__",
+        ":dag_fixtures/dag_reconciler",
         "@pq_pip//pytest",
     ],
 )
@@ -29985,6 +30253,7 @@ pq_py_test(
     ],
     data = [
         ":files/boundary_allowlists",
+        ":files/dag_fixtures",
         ":files/fixture-data",
         ":files/fixtures",
         ":files/g3job",
@@ -30087,6 +30356,7 @@ pq_py_test(
         "//:experiments/diagnose_exl3_grouped_down_replay",
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
+        "//:prismaquant/producer_identity",
         "//:prismaquant/serve_checkpoint",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/build_streamed_full_kl_teacher",
@@ -30130,12 +30400,9 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pact_runtime_scales",
         "//:tools/pq_profile_child",
@@ -30715,13 +30982,14 @@ pq_py_library(
         "//:prismaquant/tessera_serving_runtime_pin",
         "//:prismaquant/urtq_spec",
         "//:prismaquant/wire_producer_contract",
+        ":dag_fixtures/__init__",
+        ":dag_fixtures/pact_campaign_wire_fp8",
+        ":dag_fixtures/pact_stage1b",
+        ":dag_fixtures/pqx_stage1_pricing",
         ":deepseek_v41_fixtures",
         ":native_source_contract_fixtures",
         ":pact_campaign_checkout",
         ":priced_model_screen",
-        ":test_pact_campaign_wire_fp8_lib",
-        ":test_pact_stage1b_lib",
-        ":test_pqx_stage1_pricing_lib",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
@@ -30919,6 +31187,20 @@ pq_py_library(
         "//:prismaquant/tessera_expert_projection",
         ":projection_producer_fixture",
         "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "dag_fixtures/glm_campaign_streaming",
+    srcs = [
+        "dag_fixtures/glm_campaign_streaming.py",
+    ],
+    deps = [
+        ":dag_fixtures/__init__",
+        ":dag_fixtures/glm5_next_streamed_forward_parity",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
     ],
 )
 
@@ -31414,6 +31696,17 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "dag_fixtures/joint_operator_windows",
+    srcs = [
+        "dag_fixtures/joint_operator_windows.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/joint_statistics_replay",
+    ],
+)
+
+pq_py_library(
     name = "test_profile_identity_rewrites_lib",
     srcs = [
         "test_profile_identity_rewrites.py",
@@ -31671,6 +31964,7 @@ pq_py_test(
     data = [
         "//:files/prismaquant/serving_profile_specs",
         ":files/boundary_allowlists",
+        ":files/dag_fixtures",
         ":files/fixture-data",
         ":files/fixtures",
         ":files/g3job",
@@ -31766,6 +32060,7 @@ pq_py_test(
     data = [
         "//:files/prismaquant/lane_specs",
         ":files/boundary_allowlists",
+        ":files/dag_fixtures",
         ":files/fixture-data",
         ":files/fixtures",
         ":files/g3job",
@@ -32349,6 +32644,8 @@ pq_py_test(
         "//:pqtel/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_prices",
+        "//:tools/pact_runtime_rank_frames",
         "//:tools/pq_profile_child",
         "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
@@ -32491,12 +32788,9 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pq_profile_child",
         "//:tools/tessera_campaign_container",
@@ -32827,15 +33121,10 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -33213,6 +33502,17 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "dag_fixtures/dag_reconciler",
+    srcs = [
+        "dag_fixtures/dag_reconciler.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/dag_protocol",
+    ],
+)
+
+pq_py_library(
     name = "test_band_serial_handoff_disposal_real_pb_lib",
     srcs = [
         "test_band_serial_handoff_disposal_real_pb.py",
@@ -33422,6 +33722,7 @@ pq_py_library(
     ],
     data = [
         ":files/boundary_allowlists",
+        ":files/dag_fixtures",
         ":files/fixture-data",
         ":files/fixtures",
         ":files/g3job",
@@ -33460,6 +33761,7 @@ pq_py_test(
     ],
     data = [
         ":files/boundary_allowlists",
+        ":files/dag_fixtures",
         ":files/fixture-data",
         ":files/fixtures",
         ":files/g3job",
@@ -33812,15 +34114,10 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -34638,6 +34935,7 @@ pq_py_test(
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
         "//:prismaquant/measurement_fidelity",
+        "//:prismaquant/producer_identity",
         "//:prismaquant/serve_checkpoint",
         "//:prismaquant/tokenizer_identity",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
@@ -35354,6 +35652,18 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "dag_fixtures/validation_production_cache_identity_audit",
+    srcs = [
+        "dag_fixtures/validation_production_cache_identity_audit.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/model_runtime",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "test_held_producer_release_gate_2826_lib",
     srcs = [
         "test_held_producer_release_gate_2826.py",
@@ -35384,6 +35694,23 @@ pq_py_library(
         "//:prismaquant/pact_quality_resolver",
         "//:prismaquant/pact_v2_binder",
         ":pact_timing_fixtures",
+    ],
+)
+
+pq_py_library(
+    name = "dag_fixtures/native_source_resident_intake_audit",
+    srcs = [
+        "dag_fixtures/native_source_resident_intake_audit.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/calibration_data",
+        "//:prismaquant/gpu_guard",
+        "//:prismaquant/memory_management",
+        ":native_source_contract_fixtures",
+        "@pq_pip//pytest",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
     ],
 )
 
@@ -35979,15 +36306,9 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
-        "//:tools/pact_runtime_rank_frames",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -36986,6 +37307,7 @@ pq_py_test(
     ],
     data = [
         ":files/boundary_allowlists",
+        ":files/dag_fixtures",
         ":files/fixture-data",
         ":files/fixtures",
         ":files/g3job",
@@ -37539,10 +37861,8 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pq_profile_child",
         "//:tools/tessera_campaign_container",
@@ -37652,6 +37972,7 @@ pq_py_test(
     ],
     data = [
         ":files/boundary_allowlists",
+        ":files/dag_fixtures",
         ":files/fixture-data",
         ":files/fixtures",
         ":files/g3job",
@@ -37846,15 +38167,10 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -38327,6 +38643,36 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "dag_fixtures/pact_campaign",
+    srcs = [
+        "dag_fixtures/pact_campaign.py",
+    ],
+    data = [
+        ":files/dag_fixtures",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/memory_management",
+        "//:prismaquant/on_policy_prompts",
+        "//:prismaquant/on_policy_verify",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_campaign_plan",
+        "//:prismaquant/pact_campaign_probe",
+        "//:prismaquant/pact_campaign_wire",
+        "//:prismaquant/tensor_digests",
+        "//:prismaquant/tessera_formats",
+        "//:prismaquant/tokenizer_files",
+        ":pact_campaign_checkout",
+        ":pact_v2_fixtures",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "test_mtp_option_b_protocol_2771_lib",
     srcs = [
         "test_mtp_option_b_protocol_2771.py",
@@ -38453,15 +38799,10 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -38514,16 +38855,11 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pact_runtime_scales",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -38711,12 +39047,15 @@ pq_py_test(
         "//:pqtel/__init__",
         "//:prismaquant/joint_adjoint_capture",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_prices",
+        "//:tools/pact_host_stage",
+        "//:tools/pact_runtime_rank_frames",
         "//:tools/pq_profile_child",
         "//:tools/prepare_extended_joint_quanta",
         "//:tools/resolve_tessera_dev_pin",
         "//:tools/stage_b_preparation_submission",
+        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -38869,6 +39208,7 @@ pq_py_test(
     ],
     data = [
         ":files/boundary_allowlists",
+        ":files/dag_fixtures",
         ":files/fixture-data",
         ":files/fixtures",
         ":files/g3job",
@@ -39007,6 +39347,7 @@ pq_py_test(
         "//:pqtel/__init__",
         "//:prismaquant/allocator",
         "//:prismaquant/aura_additivity_gate",
+        "//:prismaquant/aura_cost",
         "//:prismaquant/build_production_cache",
         "//:prismaquant/expert_empirical_cost",
         "//:prismaquant/export_gguf",
@@ -39903,16 +40244,11 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pact_runtime_scales",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -40024,15 +40360,10 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -40173,6 +40504,18 @@ pq_py_library(
         ":test_stage_a_chain_resume_lib",
         "@pq_pip//pytest",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "dag_fixtures/pqx_export",
+    srcs = [
+        "dag_fixtures/pqx_export.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/pact_campaign",
+        ":pqx_dsv41_fixtures",
     ],
 )
 
@@ -40449,15 +40792,10 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pact_runtime_scales",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -40690,16 +41028,11 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pact_runtime_scales",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -41254,6 +41587,23 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "dag_fixtures/pact_campaign_wire_fp8",
+    srcs = [
+        "dag_fixtures/pact_campaign_wire_fp8.py",
+    ],
+    data = [
+        ":files/dag_fixtures",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/pact_campaign_wire",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
+    ],
 )
 
 pq_py_test(
@@ -42361,15 +42711,10 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -42767,8 +43112,8 @@ pq_py_library(
         "//:prismaquant/io_engine",
         "//:prismaquant/pact_campaign",
         "//:prismaquant/pact_v2_cli",
-        "//:prismaquant/pqx_compile",
         "//:prismaquant/pqx_export",
+        "//:prismaquant/pqx_release_compiler",
         "//:prismaquant/pqx_runtime",
         "//:prismaquant/pqx_schedule",
         "//:prismaquant/pqx_spec",
@@ -43032,6 +43377,24 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "dag_fixtures/glm_routing_capture",
+    srcs = [
+        "dag_fixtures/glm_routing_capture.py",
+    ],
+    data = [
+        ":files/dag_fixtures",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/default",
+        "//:prismaquant/streaming_model",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "test_native_operator_panel_lib",
     srcs = [
         "test_native_operator_panel.py",
@@ -43267,16 +43630,11 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pact_runtime_scales",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -43443,6 +43801,18 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "dag_fixtures/hardware_tiers",
+    srcs = [
+        "dag_fixtures/hardware_tiers.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/hardware_tiers",
+        "//:prismaquant/perturbed_x_cache",
+    ],
 )
 
 pq_py_library(
@@ -44226,6 +44596,7 @@ pq_py_test(
     ],
     data = [
         ":files/boundary_allowlists",
+        ":files/dag_fixtures",
         ":files/fixture-data",
         ":files/fixtures",
         ":files/g3job",
@@ -44632,10 +45003,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pact_runtime_scales",
         "//:tools/pq_profile_child",
@@ -44775,15 +45143,10 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -46259,6 +46622,7 @@ pq_py_library(
         "//:prismaquant/dag_protocol",
         "//:prismaquant/dag_reconciler",
         "//:prismaquant/dag_telemetry",
+        "//:prismaquant/dag_worker_telemetry",
         "//:prismaquant/flux_jobs",
         "//:prismaquant/pact_campaign_reconcile",
         "//:prismaquant/pqx_dsv41_dag",
@@ -46384,6 +46748,7 @@ pq_py_test(
     ],
     data = [
         ":files/boundary_allowlists",
+        ":files/dag_fixtures",
         ":files/fixture-data",
         ":files/fixtures",
         ":files/own_process_samples",
@@ -46767,6 +47132,19 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "dag_fixtures/glm5_next_streamed_forward_parity",
+    srcs = [
+        "dag_fixtures/glm5_next_streamed_forward_parity.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/model_runtime",
+        "@pq_pip//pytest",
+        "@pq_pip//transformers",
+    ],
+)
+
 pq_py_test(
     name = "test_residency_shard_reader",
     path = "tests/test_residency_shard_reader.py",
@@ -46848,6 +47226,16 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/tessera_joint_aura",
         "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "dag_fixtures/layer_major_boundary_capture",
+    srcs = [
+        "dag_fixtures/layer_major_boundary_capture.py",
+    ],
+    deps = [
+        "@pq_pip//torch",
     ],
 )
 
@@ -48363,6 +48751,16 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "dag_fixtures/production_weight_cache",
+    srcs = [
+        "dag_fixtures/production_weight_cache.py",
+    ],
+    deps = [
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "test_grouped_experts_lib",
     srcs = [
         "test_grouped_experts.py",
@@ -48592,6 +48990,24 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "dag_fixtures/export_buffer_resume",
+    srcs = [
+        "dag_fixtures/export_buffer_resume.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/export_native_compressed",
+        "//:prismaquant/sensitivity_probe",
+        "//:prismaquant/streaming_model",
+        "//:prismaquant/streaming_skeleton",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
+    ],
+)
+
 pq_py_test(
     name = "test_stage_a_resume_local_readback",
     path = "tests/test_stage_a_resume_local_readback.py",
@@ -48717,6 +49133,37 @@ pq_py_library(
         "@pq_pip//pytest",
         "@pq_pip//pyyaml",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "dag_fixtures/glm_mtp_capture",
+    srcs = [
+        "dag_fixtures/glm_mtp_capture.py",
+    ],
+    data = [
+        ":files/dag_fixtures",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/cost_streaming",
+        "//:prismaquant/glm_mtp",
+        "//:prismaquant/joint_adjoint_checkpoints",
+        "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/glm5_next",
+        "//:prismaquant/model_runtime",
+        "//:prismaquant/perturbed_x_cache",
+        "//:prismaquant/tessera_calibration_cache",
+        "//:prismaquant/tessera_campaign",
+        "//:prismaquant/tessera_hessian",
+        ":dag_fixtures/__init__",
+        ":dag_fixtures/glm5_next_streamed_forward_parity",
+        ":dag_fixtures/glm_campaign_streaming",
+        ":dag_fixtures/glm_mtp_layer",
+        ":projection_producer_fixture",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//transformers",
     ],
 )
 
@@ -49049,16 +49496,11 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pact_runtime_scales",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -49125,15 +49567,10 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -49207,10 +49644,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_measure",
-        "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pact_runtime_scales",
         "//:tools/pq_profile_child",
@@ -49298,6 +49732,20 @@ pq_py_test(
         ":fixtures/pq3017/run2/run_suite",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "dag_fixtures/joint_cost_quantum_runtime",
+    srcs = [
+        "dag_fixtures/joint_cost_quantum_runtime.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/joint_retained_window_plan",
+        ":dag_fixtures/__init__",
+        ":dag_fixtures/joint_operator_windows",
+        ":dag_fixtures/streamed_boundary_artifacts",
+    ],
 )
 
 pq_py_test(
@@ -49498,6 +49946,20 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "dag_fixtures/validate_native_graph",
+    srcs = [
+        "dag_fixtures/validate_native_graph.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/shipcard",
+        "//:prismaquant/validate_native_export",
+        ":graph_receipt_fixtures",
+        "@pq_pip//pytest",
+    ],
 )
 
 pq_py_test(

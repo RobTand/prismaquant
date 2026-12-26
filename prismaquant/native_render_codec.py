@@ -3653,6 +3653,7 @@ def gptq_obs_rounding_nvfp4_batched(
     static_act_order: bool = False,
     joint_scale_opt: bool = False,
     owners: Sequence[torch.device | str] | None = None,
+    submit: Callable[..., object] | None = None,
     levers: NativeRenderLevers,
 ) -> torch.Tensor:
     """Batched NVFP4 GPTQ across E same-shape Linears.
@@ -3749,7 +3750,8 @@ def gptq_obs_rounding_nvfp4_batched(
     else:
         from concurrent.futures import wait
 
-        from .io_engine import ENGINE
+        if submit is None:
+            raise ValueError("multi-owner GPTQ requires a submit callable")
 
         inference, grad = torch.is_inference_mode_enabled(), torch.is_grad_enabled()
         cpu, cuda = (dict(enabled=torch.is_autocast_enabled(kind), dtype=torch.get_autocast_dtype(kind),
@@ -3768,7 +3770,7 @@ def gptq_obs_rounding_nvfp4_batched(
         futures = []
         try:
             for lane in range(len(lanes)):
-                futures.append(ENGINE.submit(run_owner, lane))
+                futures.append(submit(run_owner, lane))
             wait(futures)
         finally:
             wait(futures)  # Also after a refused submission or an interrupt: an owner writes out_buf.
@@ -3952,6 +3954,7 @@ def quantize_2d_nvfp4_group_batched(
     activations: object | None = None,
     input_global_scales: Mapping[str, float] | None = None,
     owners: Sequence[torch.device | str] | None = None,
+    submit: Callable[..., object] | None = None,
 ) -> list[dict]:
     """Batched NVFP4 quantization for a same-shape group of Linears
     when activation-aware passes (GPTQ / scale_sweep) are enabled.
@@ -4010,7 +4013,7 @@ def quantize_2d_nvfp4_group_batched(
             sub_results = quantize_2d_nvfp4_group_batched(
                 [items[i] for i in indices], joint_globals, device, expert_chunk=expert_chunk,
                 activations=activations, input_global_scales=input_global_scales,
-                owners=owners, levers=levers,
+                owners=owners, submit=submit, levers=levers,
             )
             results.update(zip(indices, sub_results))
         return [results[i] for i in range(n)]
@@ -4043,6 +4046,7 @@ def quantize_2d_nvfp4_group_batched(
                         levers.joint_scale_opt
                     ),
                     owners=owners,
+                    submit=submit,
                     levers=levers,
                 )
                 # Per-Linear activation-weighted MSE vs reference.
@@ -4070,6 +4074,7 @@ def quantize_2d_nvfp4_group_batched(
                     levers.joint_scale_opt
                 ),
                 owners=owners,
+                submit=submit,
                 levers=levers,
             )
     if levers.scale_sweep:

@@ -955,7 +955,7 @@ def join_probe_parts(paths, output, activation_cache_dir) -> dict:
     follows. Once the index is visible, its rows stay in place even if the directory sync fails.
     """
     from prismaquant.cost_stage_checkpoint import atomic_write_bytes
-    from prismaquant.stage_a_chain_split import map_in_order, require_whole_plane
+    from prismaquant.chain_range_split import map_in_order, require_whole_plane
 
     paths, output, act = [Path(path).resolve() for path in paths], Path(output), Path(activation_cache_dir).resolve()
     parts = [pickle.loads(path.read_bytes()) for path in paths]
@@ -1040,7 +1040,7 @@ def join_probe_parts(paths, output, activation_cache_dir) -> dict:
 
 
 def _sequence_range(text) -> tuple[int, int]:
-    from prismaquant.stage_a_chain_split import ChainSplitRefused, parse_ranges
+    from prismaquant.chain_range_split import ChainSplitRefused, parse_ranges
     try:
         (start, stop), = parse_ranges(text)
     except (ChainSplitRefused, ValueError):

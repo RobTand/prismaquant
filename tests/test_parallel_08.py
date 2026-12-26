@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from prismaquant import dag_flux_backend as adapter, flux_jobs as flux, pact_campaign_io as pio
+from prismaquant import dag_flux_backend as adapter, flux_jobs as flux, io_engine, pact_campaign_io as pio
 from prismaquant import pact_campaign_jobs as jobs, pact_campaign_reconcile as controller, tessera_campaign_rows as rows
 from prismaquant.dag_graph import CampaignGraph, Node, _pact_edges
 from prismaquant.dag_protocol import AdmissionHold, DiskUsage, FailureClass, JobSpec, JobState, JobStatus, ResourceReq, SubmissionRecord
@@ -27,18 +27,13 @@ from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from prismaquant.pact_shard_planner import BUILTIN_FLEET, HOST_ROLES, HostEnvelope, LayerCostProfile
 from prismaquant.staged_manifest import publish_staged_json
 from tests.pact_campaign_checkout import campaign_checkout, put  # noqa: F401
-from tests.test_pact_campaign import GLM_IMAGE, QWEN4_ARCH, QWEN4_IMAGE, QWEN4_PLAN_IMAGE, stage1_bundle  # noqa: F401
+from tests.dag_fixtures.dag_kernel import IMAGE, eligibility, evidence, held, kernel, pinned, trixie
+from tests.dag_fixtures.pact_campaign import GLM_IMAGE, QWEN4_ARCH, QWEN4_IMAGE, QWEN4_PLAN_IMAGE, stage1_bundle  # noqa: F401
 
 HANG = 60
 HELD_READS = jobs.held_reads
-IMAGE = "registry/producer@sha256:" + "a" * 64
 OTHER = "registry/producer@sha256:" + "b" * 64
 SPARKS = ("sparky", "sparklina")
-
-
-def pinned(root, name, doc):
-    ref = pio.write(root, name, codec.encoded(doc))
-    return dict(path=str(root / name), sha256=ref["sha256"])
 
 
 def executor_map(workers):
@@ -64,42 +59,6 @@ class Reversed:
 
 
 # ---------------------------------------------------------------- host roles
-
-
-def kernel():
-    from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
-    return load_tessera_serving_runtime_pin().contract_sha256
-
-
-def held(root, *, numeric_class="sm_86", rate=1.05, image=IMAGE, kernel_sha=None):
-    """One role claim. ``eligibility`` writes the evidence file that attests it."""
-    return dict(numeric_class=numeric_class, rate=rate, image=image, kernel=kernel_sha or kernel(), evidence=None)
-
-
-def evidence(host, role, **changes):
-    claim = host["qualifications"][role]
-    doc = dict(schema="prismaquant.host_evidence.v1", role=role, **{k: host.get(k) for k in (
-        "host", "platform", "device", "gpus", "shares_per_gpu", "uma", "device_bytes", "host_bytes")},
-        **{k: claim[k] for k in ("numeric_class", "rate", "image", "kernel")})
-    if claim["numeric_class"] != host["device"]:
-        doc["parity"] = dict(device=claim["numeric_class"], compared=4096, different=0)
-    return doc | changes
-
-
-def trixie(root, **changes):
-    """The shape of an encode-only sm_86 card. The numbers are a fixture, not an admission."""
-    return dict(host="trixie", platform="x86_64-cuda", device="sm_86", gpus=1, shares_per_gpu=1, cores=4, memory_gib=10,
-                device_bytes=9 << 30, host_bytes=9 << 30, uma=False, scratch=["/var/tmp", "ext4"],
-                qualifications=dict(encode=held(root))) | changes
-
-
-def eligibility(root, *hosts, name="eligibility.json", **changes):
-    hosts = [host | dict(qualifications={role: claim | dict(evidence=claim["evidence"] or {
-        k: v if k == "sha256" else Path(v).name for k, v in pinned(
-            root, f"{name}-{host['host']}-{role}-evidence.json", evidence(host, role)).items()})
-        if claim.keys() == {"numeric_class", "rate", "image", "kernel", "evidence"} else claim
-        for role, claim in host["qualifications"].items()}) for host in hosts]
-    return pinned(root, name, dict(schema="prismaquant.host_eligibility.v1", generation=2, hosts=list(hosts)) | changes)
 
 
 def test_builtin_generation_keeps_every_existing_default():
@@ -771,7 +730,7 @@ def native(tmp_path, monkeypatch):
         profile=flux._PROFILE, uri="local:///test", broker_starttime="42"))
     monkeypatch.setattr(flux, "_instance_uri", lambda: "local:///test")
     monkeypatch.setattr(flux, "_flux_run", broker)
-    state.backend = adapter.FluxBackend(tmp_path / "source", tmp_path / "records")
+    state.backend = adapter.FluxBackend(tmp_path / "source", tmp_path / "records", ordered_map=io_engine.ordered_map)
     return state
 
 
@@ -913,13 +872,13 @@ def test_unified_memory_is_a_property_of_the_host():
 @pytest.mark.parametrize("workers", [1, 2, 3, 8])
 def test_ordered_map_equals_the_serial_map(workers):
     items = list(range(23))
-    assert list(flux.ordered_map(lambda x: x * x, items, workers=workers)) == [x * x for x in items]
-    assert list(flux.ordered_map(str, [], workers=workers)) == []
+    assert list(io_engine.ordered_map(lambda x: x * x, items, workers=workers)) == [x * x for x in items]
+    assert list(io_engine.ordered_map(str, [], workers=workers)) == []
 
 
 def test_ordered_map_overlaps_reverses_and_stays_bounded():
     gate = Reversed(4)
-    assert list(flux.ordered_map(lambda i: gate(i) or i, range(4), workers=4)) == [0, 1, 2, 3]
+    assert list(io_engine.ordered_map(lambda i: gate(i) or i, range(4), workers=4)) == [0, 1, 2, 3]
     assert gate.order == [3, 2, 1, 0]
     lock, running, peak = threading.Lock(), 0, 0
     barrier = threading.Barrier(3, timeout=HANG)
@@ -935,7 +894,7 @@ def test_ordered_map_overlaps_reverses_and_stays_bounded():
         barrier.wait()
         return i
 
-    assert list(flux.ordered_map(task, range(12), workers=3)) == list(range(12)) and peak == 3
+    assert list(io_engine.ordered_map(task, range(12), workers=3)) == list(range(12)) and peak == 3
 
 
 def test_ordered_map_raises_the_first_fault_in_input_order():
@@ -946,7 +905,7 @@ def test_ordered_map_raises_the_first_fault_in_input_order():
         if i:
             raise ValueError(f"task {i}")
 
-    results = flux.ordered_map(task, range(3), workers=3)
+    results = io_engine.ordered_map(task, range(3), workers=3)
     assert next(results) is None
     with pytest.raises(ValueError, match="task 1"):
         next(results)
@@ -1855,7 +1814,7 @@ def test_grouped_capture_accepts_the_same_nodes_for_any_queue_width(tmp_path, li
 
 def test_a_campaign_follows_events_without_a_pause(tmp_path, monkeypatch):
     """The controller loop itself: each wake leads to a reconciliation, and the last one ends the run."""
-    from tests.test_pact_campaign_run_cli import recipe
+    from tests.dag_fixtures.pact_campaign_run_cli import recipe
 
     monkeypatch.setattr(flux, "_source_git", lambda *_: "1" * 40)
     spec, out = recipe(tmp_path)
@@ -2306,7 +2265,7 @@ def test_four_share_wire_waits_before_intent_and_direct_submit(gpu_gate, tmp_pat
 
 
 def test_native_gpu_graph_requires_both_gate_paths(tmp_path, monkeypatch, native):
-    from tests.test_pact_campaign_run_cli import recipe
+    from tests.dag_fixtures.pact_campaign_run_cli import recipe
 
     spec, out = recipe(tmp_path)
     graph = CampaignGraph(dict(wire=Node(("wire",), resource_req=ResourceReq(gpus=1))))

@@ -127,7 +127,7 @@ fragment_path = capture_fragment_path
 
 
 def boundary_range_path(capture_root, layers, samples) -> Path:
-    from .stage_a_chain_split import range_name
+    from .chain_range_split import range_name
     return chain_root(capture_root) / f"{range_label(*layers)}.boundary-{range_name(*samples)}.json"
 
 
@@ -374,7 +374,7 @@ def read_fragment(capture_root, prep, start, stop) -> dict:
 
 def boundary_ranges(prep) -> list[list[int]]:
     """The batch ranges a boundary is sealed in: the generation's read windows."""
-    from .stage_a_chain_split import even_ranges
+    from .chain_range_split import even_ranges
     size = prep["boundary_storage"]["prefetch_batches"]
     return even_ranges(prep["n_batches"], size, -(-prep["n_batches"] // size))
 

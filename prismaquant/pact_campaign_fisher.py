@@ -3,7 +3,7 @@ from contextlib import contextmanager, nullcontext
 
 import torch
 
-from .tessera_calibration_forward import ReplicaStop
+from .calibration_replicas import ReplicaStop
 
 
 HEAD_CHUNK = 256

@@ -17,7 +17,6 @@ A job checks each digest before it computes. So the container imports ``prismaqu
 :class:`SweepGate`, and :class:`PoolDeltas` with :class:`RenderB2`.
 """
 from contextlib import closing
-import hashlib
 import json
 import math
 import mmap
@@ -32,7 +31,7 @@ import time
 from types import SimpleNamespace
 import zipfile
 
-CHECKOUT_MODULES = ("dag_graph", "dag_identity", "dag_protocol", "dag_telemetry", "io_engine", "pqx_dsv41_contract", "pqx_dsv41_dag", "pqx_dsv41_workers")
+CHECKOUT_MODULES = ("dag_graph", "dag_identity", "dag_protocol", "dag_telemetry", "dag_worker_telemetry", "io_engine", "pqx_dsv41_contract", "pqx_dsv41_dag", "pqx_dsv41_workers")
 
 
 class _Checkout:
@@ -53,7 +52,8 @@ if __name__ == "__main__":  # In the container. The name of this module is then 
 
 from . import pqx_dsv41_dag as D  # noqa: E402
 from .dag_protocol import HostYield  # noqa: E402
-from .dag_telemetry import WorkerTelemetry, cgroup_dir  # noqa: E402
+from .dag_worker_telemetry import WorkerTelemetry, cgroup_dir  # noqa: E402
+from .digests import IncrementalSha256, bytes_sha256hex  # noqa: E402
 
 need = D.need
 
@@ -80,7 +80,7 @@ def gpu_memory(spec, common, reserved=0, sampled_rss=0):
     return dict(D.check_memory(sample, budget), budget=budget)
 
 
-def execute(spec, output, telemetry):
+def execute_dsv41(spec, output, telemetry):
     """Run a CPU stage here or start the admitted GPU container."""
     if spec["op"] in D.CPU:
         output.mkdir(parents=True)
@@ -90,7 +90,7 @@ def execute(spec, output, telemetry):
         sample = memory_sample(budget, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024, 0)
         telemetry.event("hardware", **sample, peak_rss_bytes=sample["rss_bytes"])
         return D.check_memory(sample, budget)
-    return launch(spec, output, telemetry)
+    return launch_dsv41(spec, output, telemetry)
 
 
 def lab_work(memory_gib, run=subprocess.run, meminfo=Path("/proc/meminfo")):
@@ -139,7 +139,7 @@ def _container(spec, output, scratch, name, image, state):
             *(x for m in mounts for x in ("-v", m)), *(x for k, v in env.items() for x in ("-e", f"{k}={v}")), image, "python3", "-P", "-B", "-u", str(Path(__file__).resolve()), "/scratch/request.json", str(output)]
 
 
-def launch(spec, output, telemetry, run=subprocess.run, start=subprocess.Popen):
+def launch_dsv41(spec, output, telemetry, run=subprocess.run, start=subprocess.Popen):
     """Run one GPU job in its pinned container. Work of the lab on the host gives :class:`HostYield`: nothing failed, so no retry is used."""
     host, scratch = spec["host"], Path(os.environ["TMPDIR"])
     if spec["op"] == "encode":
@@ -164,10 +164,10 @@ def launch(spec, output, telemetry, run=subprocess.run, start=subprocess.Popen):
         (D.STATE / Path(state).name).mkdir(parents=True)
     if host["bank_cache"]:
         (D.STATE / "bank").mkdir(parents=True, exist_ok=True)
-    (scratch / "request.json").write_bytes(D.text(spec | dict(state_dir=state)))
+    (scratch / "request.json").write_bytes(D.encode_dsv41_json(spec | dict(state_dir=state)))
     name, record = f"pq-{os.environ['FLUX_JOB_ID']}", Path(os.environ["OUT"], "container.json")
     held = dict(schema="prismaquant.dsv41_container.v1", job_id=os.environ["FLUX_JOB_ID"], name=name, image=image)
-    D.write_json(record, held | dict(removed=False))  # The Flux wrapper keeps the scratch until this says True.
+    D.write_dsv41_json(record, held | dict(removed=False))  # The Flux wrapper keeps the scratch until this says True.
     handlers = {s: signal.signal(s, lambda number, _frame: sys.exit(128 + number)) for s in (signal.SIGTERM, signal.SIGINT)}
     code = None
     try:
@@ -180,7 +180,7 @@ def launch(spec, output, telemetry, run=subprocess.run, start=subprocess.Popen):
         if code is None:
             run(["podman", "kill", "-s", "KILL", name], capture_output=True, timeout=5)  # "rm" alone waits 10 s for TERM.
         gone = run(["podman", "rm", "-f", "--ignore", name], capture_output=True, timeout=20).returncode == 0
-        D.write_json(record, held | dict(removed=gone, exit=code))
+        D.write_dsv41_json(record, held | dict(removed=gone, exit=code))
         if forward and code != 0:
             D.drop_attempts(output)
     if code and host.get("lab") and (why := lab_work(spec["budget"]["booked_gib"], run)):
@@ -194,7 +194,7 @@ def launch(spec, output, telemetry, run=subprocess.run, start=subprocess.Popen):
     telemetry.work(**doc["timings"], **sample, host_budget_bytes=budget["host_limit_bytes"], vram_budget_bytes=budget["vram_limit_bytes"])
     D.check_memory(sample, budget)
     need(sample["cgroup_peak_bytes"] >= doc["cgroup_peak_bytes"], "cgroup peak decreased after the container")
-    D.write_json(path, doc | sample)
+    D.write_dsv41_json(path, doc | sample)
     return sample
 
 
@@ -204,7 +204,7 @@ def launch(spec, output, telemetry, run=subprocess.run, start=subprocess.Popen):
 class SweepGate:
     """The part of ``dsv41_gate`` that the pinned numerics call, on the pins of this request and not on a file beside the code."""
 
-    BUDGET, write_json, read, digest, file_sha, parts = D.BUDGET, staticmethod(D.write_json), staticmethod(D.read), staticmethod(D.digest), staticmethod(D.file_sha), staticmethod(D.parts)
+    BUDGET, write_json, read, digest, file_sha, parts = D.BUDGET, staticmethod(D.write_dsv41_json), staticmethod(D.read), staticmethod(D.digest), staticmethod(D.file_sha), staticmethod(D.parts)
 
     def __init__(self, spec):
         self.spec, self.pins = spec, spec.get("pins")
@@ -234,7 +234,7 @@ class SweepGate:
         for name, want in src["retained_spans"].items():
             with open(model / name, "rb") as f:
                 f.seek(want["offset"])
-                need(hashlib.sha256(f.read(want["bytes"])).hexdigest() == want["sha256"], f"{name}: the retained projections changed")
+                need(bytes_sha256hex(f.read(want["bytes"])) == want["sha256"], f"{name}: the retained projections changed")
         for name, want in identity["draws"].items():
             need(D.file_sha(Path(draws) / name) == want["sha256"], f"draw {name} changed")
 
@@ -260,7 +260,7 @@ def _attach(spec):
     return dsv41_common, dsv41_sweep
 
 
-def _environment():
+def _dsv41_environment():
     return {k: os.environ.get(k) for k in ("WSC_HOST", "WSC_JOB", "WSC_IMAGE_ID", "WSC_WHEEL_SHA")}
 
 
@@ -268,11 +268,11 @@ def _source_reader(common, model, rows, spec):
     """The pinned ``Reader`` with the bytes of each source tensor compared in memory with the digest list of the authenticated shards.
     Only a synthetic checkpoint works without that list."""
     want = spec["pins"]["source_tensors_sha256"] if "pins" in spec else spec["source_tensors_sha256"]
-    digests = D.load(spec["runtime"]["source_tensors"], want)[0]["tensors"] if model == common.MODEL else None
+    digests = D.load_dsv41_json(spec["runtime"]["source_tensors"], want)[0]["tensors"] if model == common.MODEL else None
 
     class SourceReader(common.Reader):
         def check(self, key, buf):
-            need(digests is None or hashlib.sha256(memoryview(buf.numpy())).hexdigest() == digests.get(key), f"{key}: not the bytes of the pinned source")
+            need(digests is None or bytes_sha256hex(memoryview(buf.numpy())) == digests.get(key), f"{key}: not the bytes of the pinned source")
             return super().check(key, buf)
     return SourceReader(model, rows)
 
@@ -433,7 +433,7 @@ class StreamBank(ExpertBank):
         where = torch.where(keep, keep.cumsum(0) - 1, -1)
         kept = torch.empty((int(keep.sum()), width), dtype=kind)
         for (path, sha), (small, x, base), lo in zip(files, heads, starts):
-            h, rows, row = hashlib.sha256(), x["shape"][0], kept.element_size() * width
+            h, rows, row = IncrementalSha256(), x["shape"][0], kept.element_size() * width
             for k in sorted(small):
                 h.update(f"{k}|{small[k].dtype}|{tuple(small[k].shape)}|".encode()), h.update(small[k].contiguous().reshape(-1).view(torch.uint8).numpy())
             h.update(f"x|{kind}|{tuple(x['shape'])}|".encode())
@@ -478,7 +478,7 @@ class Inputs:
 
     def marker(self, root, name, done):
         """One capture marker. Its bytes are those of the committed part, and it names this checkpoint, generation, layer and draw."""
-        m, _ = D.load(root / name, done["markers"][name])
+        m, _ = D.load_dsv41_json(root / name, done["markers"][name])
         g, d = self.gen, m["draw"]
         need(m["digests"] == self.digests and m["layer"] == self.layer, f"{name}: another checkpoint or layer")
         need(m["generation_id"] == g["generation_id"] and m["identity_sha256"] == g["identity_sha256"] and m["part"] == root.name and d["rows"] == done["rows"], f"{name}: another generation")
@@ -703,7 +703,7 @@ def encode(spec, output, telemetry, device="cuda:0"):
     stats = store.stats()
     timings = dict(setup_s=setup_s, io_read_s=reader_seconds(telemetry), io_wait_s=waited, compute_s=loop - waited, write_s=tail_s + stats["wait_s"], cells=cells, units=1,
                    peak_vram_bytes=sample["gpu_envelope_bytes"])
-    D.write_json(output / "unit.json", dict(got, schema="dsv41.encode_unit.v1", unit=unit, bind=bind, host=os.environ["WSC_HOST"], job=dict(exit=0, job=os.environ["WSC_JOB"]), read_back=read_back, capture=spec["capture"], env=_environment(),
+    D.write_dsv41_json(output / "unit.json", dict(got, schema="dsv41.encode_unit.v1", unit=unit, bind=bind, host=os.environ["WSC_HOST"], job=dict(exit=0, job=os.environ["WSC_JOB"]), read_back=read_back, capture=spec["capture"], env=_dsv41_environment(),
                                             code_sha256=D.digest([D.tree_sha(Path(__file__).parent, ("pqx_dsv41_workers.py", "pqx_dsv41_contract.py")), spec["numerics_sha256"], spec["harness"]]), peak_bytes=process, wall_s=time.perf_counter() - t_start,
                                             phases_s=ph.s, store=stats, timings=timings, **sample))
 
@@ -733,13 +733,13 @@ def bundle(common, picks, out):
         want += U.urtq_linear_bytes(k, n, rate).disk_bytes
     need(sum(x.numel() * x.element_size() for x in tensors.values()) == want, "bundle bytes differ from the wire formula")
     save_file(tensors, out / "model.safetensors")
-    head = D.header(out / "model.safetensors")
+    head = D.dsv41_header(out / "model.safetensors")
     with safe_open(out / "model.safetensors", "pt") as f:
         markers = {k: f.get_tensor(k).view(1).view(torch.uint8).numpy().tobytes() for k in head if k.endswith(".urtq1")}
     shards = {"model.safetensors": dict(tensors=head)}
     tokens, codecs = U.derive_pqx_tokens(dict(tensor_storage=override), shards, markers)
     summary = U.PQX_SUMMARY | dict(codebook=U.summary_codebook(codecs), must_understand=tokens)
-    D.write_json(out / "config.json", dict(quantization_config=summary)), D.write_json(out / "quantization_config.json", summary | dict(tensor_storage=override))
+    D.write_dsv41_json(out / "config.json", dict(quantization_config=summary)), D.write_dsv41_json(out / "quantization_config.json", summary | dict(tensor_storage=override))
     return dict(must_understand=U.validate_pqx_1_0(D.read(out / "config.json"), D.read(out / "quantization_config.json"), shards, markers), leaves=len(override), wire_bytes=want)
 
 
@@ -820,7 +820,7 @@ def parity(spec, output, telemetry, device="cuda:0", ext=None):
         for name, unit in units.items():
             here = Path(spec["units"][name]["path"]).parent
             for marker, sha in unit["markers"].items():
-                (m, _), file = D.load(here / marker, sha), marker.removesuffix(".json") + ".safetensors"
+                (m, _), file = D.load_dsv41_json(here / marker, sha), marker.removesuffix(".json") + ".safetensors"
                 tensors = common.read_tensors(here / file, unit["files"][file]["tensors_sha256"])
                 for r in m["rows"]:
                     if r["admitted"]:  # Every admitted cell, not only the one of the bundle.
@@ -834,11 +834,11 @@ def parity(spec, output, telemetry, device="cuda:0", ext=None):
         experts = {x.split(".")[4] for x in picks if ".experts." in x}
         result = live(sweep, picks, source, device, t["swiglu_limit"], min(t["num_experts_per_tok"], len(experts) or 1), ext)
     doc = dict(schema="dsv41.parity.v6", layer=spec["layer"], guard=spec["guard"], units={n: D.digest(u) for n, u in units.items()}, cell_list=listed, stored_guard_checked=judged, native_fallback=[], rates={k: v[0] for k, v in picks.items()},
-               bundle=bundle(common, picks, Path(os.environ["TMPDIR"]) / "bundle"), live=result, env=_environment(), timings=dict(setup_s=setup_s, compute_s=time.perf_counter() - start - setup_s, cells=judged, units=1))
+               bundle=bundle(common, picks, Path(os.environ["TMPDIR"]) / "bundle"), live=result, env=_dsv41_environment(), timings=dict(setup_s=setup_s, compute_s=time.perf_counter() - start - setup_s, cells=judged, units=1))
     doc["resident_delta_bytes"] = [v["resident_delta"] for v in (*result["linear"].values(), *filter(None, [result["moe"]]))]
     doc.update(gpu_memory(spec, common))
     doc["timings"]["peak_vram_bytes"] = doc["gpu_envelope_bytes"]
-    D.write_json(output / "parity.json", doc)
+    D.write_dsv41_json(output / "parity.json", doc)
     D.check_parity(f"layer {spec['layer']}", D.read(output / "parity.json"), spec, units)
 
 
@@ -1022,7 +1022,7 @@ def b2(spec, output, telemetry, device="cuda:0", request=Path("/scratch/request.
     common, sweep = _attach(spec)
     part, runtime, method, model = spec["part"], spec["runtime"], spec["pins"]["method"], _model(spec)
     # The facts of the release decision, from the bytes that this job opens, before any forward work.
-    decision = D.read_decision(spec["decision"]["path"], spec["decision"]["sha256"])
+    decision = D.read_dsv41_decision(spec["decision"]["path"], spec["decision"]["sha256"])
     _, pool = D.open_pool(spec)
     facts = D.b2_facts(spec, None, pool, D.generation(Path(spec["capture"]["root"]) / "GENERATION.json")["identity_sha256"], spec["b2"]["roster_sha256"])
     D.decided(decision["evidence"], facts)
@@ -1043,9 +1043,9 @@ def b2(spec, output, telemetry, device="cuda:0", request=Path("/scratch/request.
     with telemetry.span("verify"):
         for path in sorted(output.iterdir()):
             raw = path.read_bytes()
-            files[path.name] = hashlib.sha256(raw).hexdigest()
+            files[path.name] = bytes_sha256hex(raw)
             if path.name.startswith("b2_"):
-                doc = D.parse(raw, path.name)
+                doc = D.parse_dsv41_json(raw, path.name)
                 need((doc["rows"], doc["probes"], doc["contract"]) == (part["rows"], method["probes"], D.CONTRACT) and doc["b2"].pop("sha256") == D.digest(doc["b2"]) == RenderB2.made.get(int(path.stem[3:])), f"{path.name}: not the record that this job computed")
     name, = [f for f in files if f.startswith("sweep_")]
     doc, last = D.read(output / name), part["layers"] is not None and part["layers"][0] == 0
@@ -1053,7 +1053,7 @@ def b2(spec, output, telemetry, device="cuda:0", request=Path("/scratch/request.
     if spec["host"]["model"] == "shared":
         check_shared(spec["pins"]["shared_source"], model)  # No shard was written while the job read it.
     sample = gpu_memory(spec, common, doc["peaks"]["cuda_reserved"], doc["peaks"]["rss"])
-    D.write_json(output / "part.json", dict(schema="dsv41.b2_part.v2", part=part, files=files, sweep=name, env=_environment(), state=dict(sha256=None if last else doc["handoff"]["sha256"], dir=spec["state_dir"]),
+    D.write_dsv41_json(output / "part.json", dict(schema="dsv41.b2_part.v2", part=part, files=files, sweep=name, env=_dsv41_environment(), state=dict(sha256=None if last else doc["handoff"]["sha256"], dir=spec["state_dir"]),
                                             timings=dict(setup_s=setup_s, compute_s=doc["loop_s"], tokens=doc["tokens"], peak_vram_bytes=sample["gpu_envelope_bytes"], units=1), **sample))
 
 

@@ -239,7 +239,7 @@ def test_pool_rejects_invalid_guard_measurements(tmp_path, key, value):
     row["guard"][key] = value
     header, _ = pqx_b2_pool.pool_file_header(path.with_suffix(".safetensors"))
     with pytest.raises(ValueError, match="guard error"):
-        pqx_b2_pool._check_row(row, header, marker["guard"], "expert")
+        pqx_b2_pool._check_b2_row(row, header, marker["guard"], "expert")
 
 
 MARKER_FAULTS = [

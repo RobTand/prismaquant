@@ -12,24 +12,24 @@ no monotonic reading of a native event. It derives one from its own clock pair a
 ``nvidia_smi.gpu_utilization`` is absent on purpose (``AGENTS.md`` principle 13): rank by power and by work per joule.
 """
 from collections import defaultdict
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from graphlib import TopologicalSorter
-import json
 import math
 import os
 from pathlib import Path
-import re
-import socket
 from statistics import median
-import subprocess
 import sys
+import tempfile
 import time
 from uuid import uuid4
 
 from .contract_checks import strict_json_loads
 from .dag_protocol import HOST_YIELD_PAUSE_S, FailureClass, JobState
-from .digests import DIRECT_ASCII_STRICT as codec
-from .io_spans import GB10_POWER_ENVELOPE_W, GpuPowerSampler, PeriodicSampler
+from .digests import (
+    DIRECT_ASCII_INDENT1_LAX,
+    DIRECT_ASCII_INDENT1_STRICT,
+    DIRECT_ASCII_STRICT as codec,
+)
 from .staged_manifest import read_document
 
 SCHEMA, SUMMARY_SCHEMA = "prismaquant.dag_telemetry.v1", "prismaquant.dag_efficiency.v1"
@@ -76,7 +76,7 @@ def read_events(path, limit=1 << 30):
     for line in raw.splitlines():
         try:
             doc = strict_json_loads(line, duplicate=ValueError, constant=ValueError)
-            if not isinstance(doc, dict) or not isinstance(doc.get("event"), str) or not _number(doc.get("utc")):
+            if not isinstance(doc, dict) or not isinstance(doc.get("event"), str) or not _is_finite_number(doc.get("utc")):
                 raise ValueError("not an event")
             good.append(doc)
         except ValueError:
@@ -84,126 +84,27 @@ def read_events(path, limit=1 << 30):
     return good, bad
 
 
-def _number(value):
+def _is_finite_number(value):
     return type(value) in (int, float) and math.isfinite(value)
 
 
-# ---- the worker --------------------------------------------------------------------------------------------------------
-
-
-class WorkerTelemetry:
-    """The phases of one attempt, on its own host. ``span`` times one phase, and ``hardware`` watches the whole payload."""
-
-    def __init__(self, directory=None, *, clock=time.time, mono=time.monotonic):
-        self.path = Path(directory or os.environ["OUT"]) / WORKER_FILE
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.clock, self.mono, self.host = clock, mono, socket.gethostname().split(".")[0]
-        self.facts = {}
-
-    def event(self, name, **facts):
-        if name not in WORKER_EVENTS:
-            raise ValueError(f"unknown worker event {name}")
-        _append(self.path, [_line(dict(facts, event=name, utc=self.clock(), mono_s=self.mono(), clock=self.host))])
-
-    def work(self, **facts):
-        """Add facts of the finished work to the hardware event: ``cells``, ``units`` or ``tokens``, and measured peaks or times."""
-        self.facts |= facts
-
-    @contextmanager
-    def span(self, phase, **facts):
-        """Time one phase. The body can add facts, such as ``bytes``, to the mapping that it gets. ``tier`` names a storage tier."""
-        if facts.get("tier", "ram") not in TIERS:
-            raise ValueError(f"unknown storage tier {facts['tier']}")
-        span_id = uuid4().hex
-        self.event(phase + "_start", **facts, span_id=span_id)
-        start = self.mono()
+def _write_summary_atomic(path, payload):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
         try:
-            yield facts
-        finally:
-            self.event(phase + "_end", **facts, span_id=span_id, seconds=self.mono() - start)
-
-    @contextmanager
-    def hardware(self, *, host_budget_bytes=None, sampler=None):
-        """Sample the GPU power of the body and record it with the peaks and the work that the body reported.
-
-        A failed sensor is a recorded fault, never a zero and never a failure of the work.
-        """
-        sampler = sampler or power_sampler()
-        sampler.start()
-        start = self.mono()
-        try:
-            yield self
-        finally:
-            seconds = self.mono() - start
-            sampler.stop()
-            watts, doc = list(sampler.samples), dict(self.facts, seconds=seconds)
-            self.facts.clear()
-            if watts:
-                mean, envelope = sum(watts) / len(watts), sampler.envelope_w
-                doc |= dict(power_samples=len(watts), mean_power_w=mean, peak_power_w=max(watts), joules=mean * seconds,
-                            power_envelope_w=envelope, power_envelope_fraction=envelope and mean / envelope)
-                doc |= {f"{k}_per_joule": doc[k] / (mean * seconds) for k in WORK if doc.get(k) and mean * seconds > 0}
-            if sampler.error:
-                doc["power_error"] = str(sampler.error)
-            doc["peak_rss_bytes"] = doc.get("rss_bytes")
-            if "cgroup_peak_bytes" not in doc:
-                doc["cgroup_peak_bytes"] = cgroup_peak_bytes()
-            if host_budget_bytes:
-                doc["host_budget_bytes"] = host_budget_bytes
-            self.event("hardware", **{k: v for k, v in doc.items() if v is not None})
-
-
-def cgroup_dir(root=Path("/sys/fs/cgroup"), proc=Path("/proc/self/cgroup")):
-    unit = next((line[3:] for line in proc.read_text().splitlines() if line.startswith("0::/")), None)
-    if not unit or ".." in Path(unit).parts:
-        raise ValueError("missing cgroup v2 path")
-    return root / unit.lstrip("/")
-
-
-def cgroup_peak_bytes(root=Path("/sys/fs/cgroup"), proc=Path("/proc/self/cgroup")):
-    """The memory peak of the job's cgroup, or ``None``. It has all child processes, but no GPU memory of a GB10."""
-    with suppress(OSError, ValueError):
-        return int((cgroup_dir(root, proc) / "memory.peak").read_text())
-
-
-class _Hwmon:
-    """The board power of an AMD GPU from its hwmon sensor, in the form of ``GpuPowerSampler``."""
-
-    interval_s = 1.0
-
-    def __init__(self, sensor):
-        self.samples, self.error, self._sensor = [], None, sensor
-        cap = sensor.with_name("power1_cap")
-        self.envelope_w = int(cap.read_text()) / 1e6 if cap.exists() else None
-        self._sampler = PeriodicSampler(self._tick, interval_s=self.interval_s, name="gpu-power")
-
-    def _tick(self):
-        try:
-            self.samples.append(int(self._sensor.read_text()) / 1e6)
-        except (OSError, ValueError) as exc:
-            self.error = f"{self._sensor}: {exc}"
-            return False
-
-    def start(self):
-        self._sampler.start()
-
-    def stop(self):
-        self._sampler.stop(timeout=5)
-
-
-def power_sampler(drm=Path("/sys/class/drm"), query=subprocess.run):
-    """The power sampler of this host's GPU, with ``envelope_w``: the limit that the board states, or the GB10 envelope."""
-    for name in ("power1_average", "power1_input"):
-        if found := sorted(drm.glob(f"card*/device/hwmon/hwmon*/{name}")):
-            return _Hwmon(found[-1])  # A CPU with graphics comes first.
-    sampler, sampler_limit = GpuPowerSampler(), None
-    with suppress(OSError, ValueError, IndexError, subprocess.SubprocessError):
-        reply = query(["nvidia-smi", "--query-gpu=power.limit", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10)
-        text = reply.stdout.strip().splitlines()[0].strip()
-        # A GB10 has no limit register: ``nvidia-smi`` says [N/A], and the fleet measured its envelope.
-        sampler_limit = GB10_POWER_ENVELOPE_W if "N/A" in text else float(text)
-    sampler.envelope_w = sampler_limit
-    return sampler
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 # ---- the controller ----------------------------------------------------------------------------------------------------
@@ -314,19 +215,17 @@ class DagTelemetryCollector:
 
     def summarize(self, why="campaign ended"):
         """Write the summary file and log it in a few lines. A fault of the summary is a finding, and never the end of a campaign."""
-        from .cost_stage_checkpoint import atomic_write_bytes
-
         self.flush()
         if not self.events:
             self.emit("reconcile", reconcile_lock_wait_s=0.0, tick_s=0.0)
             self.flush()
         try:
             doc = efficiency(self.events, self.parents, host_yield_threshold=self.host_yield_threshold) | dict(reason=why)
-            raw = json.dumps(doc, indent=1, sort_keys=True, allow_nan=False).encode()
+            raw = DIRECT_ASCII_INDENT1_STRICT.encoded(doc)
         except Exception as exc:  # noqa: BLE001 -- the events are on disk, and ``main`` can read them again
             doc = dict(schema=SUMMARY_SCHEMA, reason=why, error=f"{type(exc).__name__}: {exc}")
-            raw = json.dumps(doc, indent=1).encode()
-        atomic_write_bytes(self.directory / SUMMARY_FILE, raw + b"\n")
+            raw = DIRECT_ASCII_INDENT1_LAX.encoded(doc)
+        _write_summary_atomic(self.directory / SUMMARY_FILE, raw + b"\n")
         if "error" in doc:
             self.log(f"[dag-efficiency] {why}: NO SUMMARY, {doc['error']}")
             return doc
@@ -383,7 +282,7 @@ def _overlap(left, right):
     return _length(left) + _length(right) - _length([*left, *right])
 
 
-def _clip(spans, a, b):
+def _clip_spans(spans, a, b):
     return [(max(a, x), min(b, y)) for x, y in spans if min(b, y) > max(a, x)]
 
 
@@ -464,10 +363,10 @@ def _host_gaps(attempts, ready, yields):
         for a in mine[1:]:
             if a.start > busy_to:
                 sent = min(a.start, max(busy_to, a.at.get("dispatched", a.start)))
-                held = _union(_clip(lab, busy_to, a.start))
-                free = _union([*held, *_clip(waiting, busy_to, sent)])
+                held = _union(_clip_spans(lab, busy_to, a.start))
+                free = _union([*held, *_clip_spans(waiting, busy_to, sent)])
                 cause = dict(host_lab_yield=_length(held), dispatch_lock_wait=_length(free) - _length(held),
-                             queue_wait=a.start - sent - _length(_clip(held, sent, a.start)))
+                             queue_wait=a.start - sent - _length(_clip_spans(held, sent, a.start)))
                 cause["dependency_barrier_wait"] = max(0.0, a.start - busy_to - sum(cause.values()))
                 gaps.append(dict(seconds=a.start - busy_to, start_utc=busy_to, next_node=a.node, causes=cause))
             busy_to = max(busy_to, a.end)
@@ -488,7 +387,7 @@ def _phases(attempts):
         total["verify"] += _length(a.spans["accept"])
         if not a.wall:
             continue
-        spans = {p: _clip(a.spans[p], a.start, a.end) for p in PHASES}
+        spans = {p: _clip_spans(a.spans[p], a.start, a.end) for p in PHASES}
         first = min((s for p in PHASES for s, _ in spans[p]), default=a.end if a.outcome == "host_lab_yield" else a.start)
         io = [*spans["io_read"], *spans["io_write"]]
         compute = _length(spans["compute"])
@@ -566,17 +465,17 @@ def _energy(attempts):
         if not h:
             continue
         row = hosts.setdefault(a.hosts[0] if a.hosts else "?", dict(seconds=0.0, joules=0.0, peak_power_w=0.0, power_envelope_w=None))
-        if _number(h.get("joules")):
+        if _is_finite_number(h.get("joules")):
             row["seconds"] += h["seconds"]
             row["joules"] += h["joules"]
             row["peak_power_w"] = max(row["peak_power_w"], h.get("peak_power_w", 0.0))
             row["power_envelope_w"] = h.get("power_envelope_w") or row["power_envelope_w"]
             for k in WORK:
-                if _number(h.get(k)):
+                if _is_finite_number(h.get(k)):
                     row[k] = row.get(k, 0) + h[k]
         for k in ("peak_vram_bytes", "vram_budget_bytes", "peak_rss_bytes", "host_budget_bytes", "cgroup_peak_bytes", "cgroup_file_bytes"):
             value = h.get("rss_bytes" if k == "peak_rss_bytes" else k)
-            if _number(value):
+            if _is_finite_number(value):
                 row[k] = max(row.get(k, 0), value)
     for row in hosts.values():
         for k in ("peak_rss_bytes", "cgroup_peak_bytes", "cgroup_file_bytes"):
@@ -624,7 +523,7 @@ def _alerts(hosts, stages, energy, attempts, ticks, thresholds, yields):
     for host, row in energy.items():
         fraction = row.get("power_envelope_fraction")
         if fraction is not None and fraction < THRESHOLDS["power_envelope_fraction"]:
-            low = min((a for a in attempts if host in a.hosts and _number(a.hardware.get("power_envelope_fraction"))),
+            low = min((a for a in attempts if host in a.hosts and _is_finite_number(a.hardware.get("power_envelope_fraction"))),
                       key=lambda a: a.hardware["power_envelope_fraction"])
             alert("power_envelope_fraction", fraction, row["seconds"] * (1 - fraction),
                   f"{host}: mean GPU power is {row['mean_power_w']:.0f} W of {row['power_envelope_w']:.0f} W ({100 * fraction:.0f}%); the lowest "
@@ -670,7 +569,7 @@ def efficiency(events, parents=None, *, host_yield_threshold=None):
 def main(argv):
     """Print the summary of an event file again: ``python -m prismaquant.dag_telemetry CAMPAIGN_DIRECTORY``."""
     path, = argv
-    print(json.dumps(efficiency(read_events(Path(path) / EVENTS_FILE)[0]), indent=1, sort_keys=True))
+    print(DIRECT_ASCII_INDENT1_LAX.text(efficiency(read_events(Path(path) / EVENTS_FILE)[0])))
     return 0
 
 

@@ -757,6 +757,7 @@ def submit_rows(rows, state_dir, *, afterok=()):
     """
     import os
     from prismaquant import flux_jobs
+    from .io_engine import ordered_map
     state = Path(state_dir).resolve()
     rows = json.loads(json.dumps(list(rows)))
     if not rows:
@@ -770,7 +771,8 @@ def submit_rows(rows, state_dir, *, afterok=()):
                           'record_dir': str(submission.record_dir),
                           'launch_sha256': submission.launch_sha256})
     # Preflight the whole stage before submitting any row.
-    prepared = list(flux_jobs.ordered_map(validate_row, rows))
+    from .io_engine import ordered_map
+    prepared = list(ordered_map(validate_row, rows))
     if not state.is_relative_to('/mnt/shared') or any(state.is_relative_to(source) for source, _, _ in prepared):
         raise ValueError('native state must be shared and outside every payload source')
     intent = {'schema': NATIVE_ROWS_SCHEMA, 'rows': rows, 'producers': producers,
@@ -817,8 +819,8 @@ def submit_rows(rows, state_dir, *, afterok=()):
             faults[record] = exc
 
     saved = [item for item in items if item[0].exists()]
-    attached = dict(zip((item[0] for item in saved), flux_jobs.ordered_map(attach, saved), strict=True))
-    list(flux_jobs.ordered_map(submit, [item for item in items if item[0] not in attached]))
+    attached = dict(zip((item[0] for item in saved), ordered_map(attach, saved), strict=True))
+    list(ordered_map(submit, [item for item in items if item[0] not in attached]))
     if faults:
         first, *others = sorted(faults)
         for record in others:
@@ -846,6 +848,7 @@ def collect_rows(state_dir, *, wait=False):
     from collections import Counter
     from dataclasses import asdict
     from prismaquant import flux_jobs
+    from .io_engine import ordered_map
     state = Path(state_dir).resolve()
     intent = json.loads((state / 'manifest.json').read_bytes())
     if intent.get('schema') != NATIVE_ROWS_SCHEMA or not intent.get('rows'):
@@ -875,12 +878,12 @@ def collect_rows(state_dir, *, wait=False):
     results, open_rows, misses, woken, before = {}, {}, Counter(), False, 0
     due = range(len(intent['rows']))
     while True:
-        results.update(zip(due, flux_jobs.ordered_map(collect, due), strict=True))
+        results.update(zip(due, ordered_map(collect, due), strict=True))
         lost = {i: job for i in due if wait and (job := results[i][1]) and results[i][0]['status'] == 'unknown'}
         states = flux_jobs.job_states(lost.values()) if lost else {}
         # A job that is known to have ended can only settle now. Read it once more after the failed query.
         ended = [i for i, job in lost.items() if states.get(job) == 'INACTIVE']
-        results.update(zip(ended, flux_jobs.ordered_map(collect, ended), strict=True))
+        results.update(zip(ended, ordered_map(collect, ended), strict=True))
         for i in due:
             result, job = results[i]
             running = result['status'] == 'running' or states.get(job) in flux_jobs._LIVE_STATES

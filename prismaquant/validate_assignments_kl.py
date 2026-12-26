@@ -95,9 +95,9 @@ from prismaquant.source_prefetch import (
     _available_memory_bytes,
     prefetch_safetensors_checkpoint,
 )
-from .campaign_tier_store import AsyncDoubleBufferedPrefetcher
+from .async_prefetcher import AsyncDoubleBufferedPrefetcher
 from .digests import DIRECT_UTF8_STRICT, bytes_sha256hex, file_digest_sha256hex, file_sha256hex, is_sha256hex
-from .quality_stage import (
+from .replica_shards import (
     io_pool, join_shards, load_shard, parse_shard, publish_new, replica, runtime_identity, shard_provenance, shard_record, take_shard, write_shard,
 )
 
@@ -1335,7 +1335,7 @@ def join_kl_shards(records) -> dict:
     return out
 
 
-def _join_main(argv) -> int:
+def _join_assignments_main(argv) -> int:
     parser = argparse.ArgumentParser(prog="python -m prismaquant.validate_assignments_kl join")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("shards", nargs="+", metavar="PATH[@SHA256]")
@@ -1348,7 +1348,7 @@ def _join_main(argv) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["join"]:
-        return _join_main(argv[1:])
+        return _join_assignments_main(argv[1:])
     with ExitStack() as resources:
         return _run_kl_validation(argv, resources)
 

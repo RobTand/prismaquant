@@ -822,7 +822,7 @@ def write_arm_verdict(path, args, spec, verdict) -> dict:
     has the complete slot record with this process's commit and time, and the installed serving packages.
     """
     from .checkpoint_identity import parse_checkpoint_identity
-    from .quality_stage import installed_version, replica, runtime_identity, shard_record, write_shard
+    from .replica_shards import installed_version, replica, runtime_identity, shard_record, write_shard
 
     import torch
     slot = _slot_record(spec, verdict)
@@ -841,7 +841,7 @@ def _checked_arm_verdicts(records, given) -> dict:
     """
     from .checkpoint_identity import parse_checkpoint_identity
     from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, is_sha256hex
-    from .quality_stage import join_shards, shard_provenance
+    from .replica_shards import join_shards, shard_provenance
     from .shipcard_slots import _engine_override_problems
 
     if any(len(record["units"]) != 1 for record in records) or len({record["replica"]["id"] for record in records}) != len(_ARMS):
@@ -929,7 +929,7 @@ def join_arm_verdicts(paths, model_dir: Path, shipcard, given=()) -> list[dict]:
     A refused pair clears both slots of this artifact's card together. A card or a verdict of another artifact
     changes nothing.
     """
-    from .quality_stage import load_shard
+    from .replica_shards import load_shard
     from .shipcard import open_checkpoint_snapshot
 
     refusal, records = None, []

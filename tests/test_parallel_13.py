@@ -32,7 +32,7 @@ from prismaquant.model_profiles import DefaultProfile
 from prismaquant.native_render_levers import NativeRenderLevers
 from prismaquant.pact_checkpoint_files import checked_tensor_header, pinned_shard_identities
 from prismaquant.production_weight_cache import ProductionWeightCache
-from tests.test_export_buffer_resume import _export_fixture, export_sources  # noqa: F401 -- a fixture
+from tests.dag_fixtures.export_buffer_resume import _export_fixture, export_sources  # noqa: F401 -- a fixture
 
 GIB, MIB = 1024**3, 1024**2
 WAIT = 60
@@ -1167,6 +1167,7 @@ def test_gptq_owners_render_the_same_experts(engine, caplog, recipe, override):
         caplog.clear()
         with caplog.at_level(logging.WARNING):
             out = codec.gptq_obs_rounding_nvfp4_batched(weights, activations, expert_chunk=chunk, owners=owners,
+                                                        submit=io_engine.ENGINE.submit,
                                                         global_real_overrides=overrides, levers=levers, **recipe)
         return out, [record.getMessage() for record in caplog.records]
 
@@ -1200,7 +1201,8 @@ def test_gptq_owners_run_together_and_report_the_first_failure(engine, monkeypat
         return chunk(*args, **kwargs)
 
     monkeypatch.setattr(codec, "_gptq_nvfp4_expert_chunk", meet)
-    codec.gptq_obs_rounding_nvfp4_batched(weights, activations, expert_chunk=1, owners=["cpu"] * 2, levers=levers)
+    codec.gptq_obs_rounding_nvfp4_batched(weights, activations, expert_chunk=1, owners=["cpu"] * 2,
+                                          submit=io_engine.ENGINE.submit, levers=levers)
     later = threading.Event()
 
     def fail(part, *args, **kwargs):
@@ -1212,9 +1214,11 @@ def test_gptq_owners_run_together_and_report_the_first_failure(engine, monkeypat
 
     monkeypatch.setattr(codec, "_gptq_nvfp4_expert_chunk", fail)
     with pytest.raises(RuntimeError, match="owner 0"):
-        codec.gptq_obs_rounding_nvfp4_batched(weights, activations, expert_chunk=1, owners=["cpu"] * 2, levers=levers)
+        codec.gptq_obs_rounding_nvfp4_batched(weights, activations, expert_chunk=1, owners=["cpu"] * 2,
+                                              submit=io_engine.ENGINE.submit, levers=levers)
     with pytest.raises(ValueError, match="same kind of device"):
-        codec.gptq_obs_rounding_nvfp4_batched(weights, activations, owners=["cpu", "meta"], levers=levers)
+        codec.gptq_obs_rounding_nvfp4_batched(weights, activations, owners=["cpu", "meta"],
+                                              submit=io_engine.ENGINE.submit, levers=levers)
 
 
 @pytest.mark.parametrize("recipe", [{}, dict(static_act_order=True, joint_scale_opt=True)])
@@ -1237,7 +1241,7 @@ def test_group_render_with_owners_keeps_codes_scales_and_revert_counts(engine, m
     def render(owners=None):
         monkeypatch.setattr(codec, "_DO_NO_HARM_STATS", Counter())
         rows = codec.quantize_2d_nvfp4_group_batched(
-            items, {}, torch.device("cpu"), expert_chunk=2, owners=owners, levers=levers,
+            items, {}, torch.device("cpu"), expert_chunk=2, owners=owners, submit=io_engine.ENGINE.submit, levers=levers,
             activations=dict(zip((item[2] for item in items), activations)),
             input_global_scales={item[2]: 1.0 for item in items})
         return rows, codec.do_no_harm_stats()
@@ -1274,6 +1278,7 @@ def test_owners_keep_the_callers_autocast_in_the_render(engine, recipe):
     def render(owners, enabled=True):
         with torch.autocast("cpu", dtype=torch.bfloat16, enabled=enabled):
             return codec.gptq_obs_rounding_nvfp4_batched(weights, activations, expert_chunk=2, damp=0.01, owners=owners,
+                                                         submit=io_engine.ENGINE.submit,
                                                          levers=NativeRenderLevers.resolve(), **recipe)
 
     serial = render(None)
@@ -1293,7 +1298,8 @@ def test_owners_keep_the_callers_autocast_in_the_packed_weights(engine):
         codec.reset_do_no_harm_stats()
         with torch.autocast("cpu", dtype=torch.bfloat16, enabled=enabled):
             rows = codec.quantize_2d_nvfp4_group_batched(
-                items, {}, torch.device("cpu"), expert_chunk=2, owners=owners, levers=levers, activations=activations,
+                items, {}, torch.device("cpu"), expert_chunk=2, owners=owners, submit=io_engine.ENGINE.submit,
+                levers=levers, activations=activations,
                 input_global_scales=dict.fromkeys(activations, 1.0))
         return [{key: value.reshape(-1).view(torch.uint8).numpy().tobytes() for key, value in row.items()}
                 for row in rows], codec.do_no_harm_stats()
@@ -1330,6 +1336,7 @@ def test_owners_take_every_thread_local_mode_of_the_caller(engine, monkeypatch):
             seen.clear()
             with context:
                 codec.gptq_obs_rounding_nvfp4_batched(weights, activations, expert_chunk=1, owners=["cpu"] * 2,
+                                                      submit=io_engine.ENGINE.submit,
                                                       levers=NativeRenderLevers.resolve())
                 assert seen == [modes()] * 2 and modes()[3:] == ((True, torch.float16),) * 2 and not modes()[2]
     assert pool_modes() == clean
@@ -1343,8 +1350,8 @@ def test_owners_keep_the_autograd_result_of_one_owner(engine):
         for owners in (None, ["cpu"] * 3):
             with context():
                 results.append(codec.gptq_obs_rounding_nvfp4_batched(
-                    weights, activations, expert_chunk=2, owners=owners, static_act_order=True,
-                    levers=NativeRenderLevers.resolve()))
+                    weights, activations, expert_chunk=2, owners=owners, submit=io_engine.ENGINE.submit,
+                    static_act_order=True, levers=NativeRenderLevers.resolve()))
         assert results[0].requires_grad == results[1].requires_grad == (context is torch.enable_grad)
         assert torch.equal(*results)
 
@@ -1369,7 +1376,7 @@ def test_owner_rosters_are_checked_before_a_device_is_asked_for_its_name(engine)
     weights, activations = _experts(4)
     levers = NativeRenderLevers.resolve()
     render = lambda owners: codec.gptq_obs_rounding_nvfp4_batched(  # noqa: E731
-        weights, activations, expert_chunk=1, owners=owners, levers=levers)
+        weights, activations, expert_chunk=1, owners=owners, submit=io_engine.ENGINE.submit, levers=levers)
     for owners in ([], iter(())):
         with pytest.raises(ValueError, match="at least one device"):
             render(owners)
@@ -1391,6 +1398,7 @@ def test_a_damp_sweep_gives_every_candidate_the_same_owners(engine, monkeypatch)
     monkeypatch.setattr(codec, "gptq_obs_rounding_nvfp4_batched", record)
     codec.quantize_2d_nvfp4_group_batched(
         items, {"0": torch.tensor(1e-3)}, torch.device("cpu"), owners=iter(["cpu"] * 2),  # One joint scale splits the group.
+        submit=io_engine.ENGINE.submit,
         levers=NativeRenderLevers.resolve(dict(gptq=True, gptq_damp_sweep=True)), input_global_scales={item[2]: 1.0 for item in items})
     assert rosters == [["cpu"] * 2] * 10
 
@@ -1411,6 +1419,7 @@ def test_owners_raise_the_failure_of_the_first_chunk(engine, monkeypatch):
     monkeypatch.setattr(codec, "_gptq_nvfp4_expert_chunk", chunk)
     with pytest.raises(ValueError, match="chunk 1"):
         codec.gptq_obs_rounding_nvfp4_batched(weights, activations, expert_chunk=1, owners=["cpu"] * 2,
+                                              submit=io_engine.ENGINE.submit,
                                               levers=NativeRenderLevers.resolve())
 
 
@@ -1422,6 +1431,7 @@ def test_owners_raise_a_false_exception(engine, monkeypatch):
     weights, activations = _experts(2)
     with pytest.raises(Quiet, match="a failed render"):
         codec.gptq_obs_rounding_nvfp4_batched(weights, activations, expert_chunk=1, owners=["cpu"] * 2,
+                                              submit=io_engine.ENGINE.submit,
                                               levers=NativeRenderLevers.resolve())
 
 
@@ -1438,6 +1448,7 @@ def test_owners_join_when_a_submission_is_refused(engine, monkeypatch):
     weights, activations = _experts(2)
     with pytest.raises(RuntimeError, match="submission refused"):
         codec.gptq_obs_rounding_nvfp4_batched(weights, activations, expert_chunk=1, owners=["cpu"] * 2,
+                                              submit=io_engine.ENGINE.submit,
                                               levers=NativeRenderLevers.resolve())
     assert len(futures) == 1 and futures[0].done()
 
@@ -1476,7 +1487,8 @@ def test_owners_order_their_cuda_work_against_the_callers_streams(engine, monkey
     # The activations name the devices, because this build cannot hold a CUDA tensor.
     activations = [SimpleNamespace(device=torch.device("cuda", i)) for i in range(2)]
     call = lambda: codec.gptq_obs_rounding_nvfp4_batched(  # noqa: E731
-        weights, activations, expert_chunk=1, owners=["cpu"] * 2, levers=NativeRenderLevers.resolve())
+        weights, activations, expert_chunk=1, owners=["cpu"] * 2, submit=io_engine.ENGINE.submit,
+        levers=NativeRenderLevers.resolve())
     if fails:
         with pytest.raises(ValueError, match="a failed render"):
             call()
@@ -1509,7 +1521,7 @@ def test_a_cholesky_that_runs_out_of_memory_is_not_a_fallback(engine, monkeypatc
 
     monkeypatch.setattr(torch.linalg, "cholesky", fail)
     render = lambda: codec.gptq_obs_rounding_nvfp4_batched(  # noqa: E731
-        weights, activations, expert_chunk=2, owners=owners, levers=levers, **recipe)
+        weights, activations, expert_chunk=2, owners=owners, submit=io_engine.ENGINE.submit, levers=levers, **recipe)
     if propagates:
         with pytest.raises(type(error)):
             render()

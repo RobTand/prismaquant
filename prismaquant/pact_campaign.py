@@ -17,6 +17,7 @@ from .pact_campaign_io import (
 )
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 
+MEASURE_COMMAND = ["-m", "tools.pact_runtime_measure"]
 _LAZY_STAGE_EXPORTS = frozenset((
     "select", "export_plan", "build_campaign_plan", "arm_view", "body_source",
     "compare_variant_frontiers", "report_campaign",
@@ -425,7 +426,7 @@ def main(argv=None, *, stage1=None):
                 from .pact_campaign_receipt import assemble_stage2
                 assemble_stage2(spec, base, staged)
             elif args.stage in ("capture-routes", "stage2", "stage4"):
-                runtime_command(["-m", "tools.pact_runtime_measure", args.stage],
+                runtime_command([*MEASURE_COMMAND, args.stage],
                                 dict(spec=spec, base=str(base), output=str(staged)))
             elif args.stage == "wire-shard":
                 from .pact_campaign_wire import wire_shard

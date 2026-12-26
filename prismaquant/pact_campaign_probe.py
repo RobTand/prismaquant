@@ -15,7 +15,7 @@ from .pact_campaign_wire import STAGE1_TILE_ELEMENTS, pqx_wires, native_cell, pq
 from .pact_b2_rows import B2Rows, host_rows, ordered_sum, scale_row_batch
 from .fold_alias import base_format, fold_alias, is_fold
 from .pact_embedding import is_raw_embedding_format
-from .tessera_calibration_forward import ReplicaStop, check_replicas, replica_devices, replica_windows, scratch_shares
+from .calibration_replicas import ReplicaStop, check_replicas, replica_devices, replica_windows, scratch_shares
 from .pact_campaign_io import shard_suffix, captured_trace, read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, require_trace_pair, trace_digests, write
 
 
@@ -1513,7 +1513,7 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
     from .pact_campaign_wire import campaign_rosters, render_groups, scored_wires
     from .pact_campaign_workspace import stage1_space, stage1_waves, reserve_stage1_wave
     from .pact_planning_contracts import completion_logit_mask, stage1_decode_always_a16, stage1_token_scope
-    from .sequence_group_sharding import batch_row_ranges, mask_targets, plan_sequence_groups
+    from .sequence_group_plan import batch_row_ranges, mask_targets, plan_sequence_groups
 
     device, *peers = replica_devices([device, *peers])
     stop = ReplicaStop()

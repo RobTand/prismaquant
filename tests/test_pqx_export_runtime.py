@@ -19,7 +19,7 @@ from prismaquant import pqx_export, pqx_runtime
 from prismaquant.fp8_block_decode import dequant_fp8_block_weight
 from prismaquant.urtq_spec import parse_urtq_format_name
 from tests.pqx_dsv41_fixtures import assignment_of, campaign, solve, text_config
-from tests.test_pqx_export import export, tensors_of
+from tests.dag_fixtures.pqx_export import export, tensors_of
 
 KINDS = dict(tp1="tp1", tp2="tp", ep2="ep", pp2="pp")
 

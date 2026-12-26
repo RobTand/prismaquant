@@ -351,7 +351,7 @@ def _endpoint_rows(base_url, count, request, replicas=(), map_fn=map, *, group=1
 
     if not replicas:
         return score(base_url, range(count))
-    from .quality_stage import map_replicas
+    from .replica_shards import map_replicas
 
     return map_replicas(range(count), "endpoint check", [
         ({"id": url, "world_size": 1, "ranks": [0]}, url) for url in (base_url, *replicas)], score, group=group, map_fn=map_fn)
@@ -1164,7 +1164,7 @@ def main(argv=None, *, verify_checkpoint=None) -> int:
                 check, *checks = [partial(verify_checkpoint, doc, model_dir=model_dir, checkpoint_snapshot=snapshot)
                                   for doc in (manifest, *(doc for _, doc in others))]
                 if others:
-                    from .quality_stage import concurrent_map
+                    from .replica_shards import concurrent_map
                     options.update(replicas=[(url, one) for (url, _), one in zip(others, checks)], map_fn=concurrent_map)
                 rep = run_validation(args.base_url, args.model_name, **options, verify_checkpoint=check)
         else:

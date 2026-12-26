@@ -342,7 +342,7 @@ def measure_emulated_kl(
     from prismaquant.model_runtime import initialize_model_runtime
     initialize_model_runtime()
     from transformers import AutoModelForCausalLM, AutoTokenizer
-    from .quality_stage import replica, runtime_identity, shard_record, take_shard
+    from .replica_shards import replica, runtime_identity, shard_record, take_shard
 
     torch.manual_seed(0)
     dev = torch.device(device)
@@ -462,7 +462,7 @@ def _check_row(row, positions):
 
 def join_emulated_kl(records) -> dict:
     """Build the result of ``measure_emulated_kl`` from the shard records of all chunks."""
-    from .quality_stage import join_shards, ordered_shards, shard_provenance
+    from .replica_shards import join_shards, ordered_shards, shard_provenance
 
     if not records:
         raise ValueError("emu_forward_kl: no shards")
@@ -492,8 +492,8 @@ def _expand_uniform(model, fmt: str, col_weights: dict) -> dict:
     return fmap
 
 
-def _join_main(argv) -> int:
-    from .quality_stage import load_shard, publish_new
+def _join_emu_main(argv) -> int:
+    from .replica_shards import load_shard, publish_new
 
     ap = argparse.ArgumentParser(prog="python -m prismaquant.emu_forward_kl join")
     ap.add_argument("--output", type=Path, required=True)
@@ -508,7 +508,7 @@ def _join_main(argv) -> int:
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["join"]:
-        return _join_main(argv[1:])
+        return _join_emu_main(argv[1:])
     from prismaquant.model_runtime import initialize_model_runtime
     initialize_model_runtime()
     ap = argparse.ArgumentParser(
@@ -558,7 +558,7 @@ def main(argv: list[str] | None = None) -> int:
             for q, fmt in assignment.items()
         }
 
-    from .quality_stage import parse_shard, write_shard
+    from .replica_shards import parse_shard, write_shard
 
     result = measure_emulated_kl(
         args.model, format_map, args.dataset,

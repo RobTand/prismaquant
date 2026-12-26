@@ -7,10 +7,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from prismaquant import dag_reconciler as dag, dag_telemetry as tel
+from prismaquant import dag_reconciler as dag, dag_telemetry as tel, dag_worker_telemetry as wtel
 from prismaquant.dag_graph import CampaignGraph, Node
 from prismaquant.dag_protocol import HostCapacity, FailureClass, JobState, JobStatus, ResourceReq, SubmissionRecord
-from tests.test_dag_reconciler import DONE, FakeJobBackend
+from tests.dag_fixtures.dag_reconciler import DONE, FakeJobBackend
 
 KEY = "{:064x}".format
 
@@ -186,7 +186,7 @@ class Sampler:
 
 def test_a_worker_times_its_phases_and_its_energy(tmp_path):
     clock = Clock()
-    worker = tel.WorkerTelemetry(tmp_path, clock=clock, mono=lambda: clock.now - 900)
+    worker = wtel.WorkerTelemetry(tmp_path, clock=clock, mono=lambda: clock.now - 900)
     with worker.hardware(sampler=Sampler(60.0, 80.0), host_budget_bytes=7):
         with worker.span("io_read", tier="rdma", bytes=10):
             clock.now += 4
@@ -207,7 +207,7 @@ def test_a_worker_times_its_phases_and_its_energy(tmp_path):
 def test_a_failed_payload_and_a_failed_sensor_are_recorded(tmp_path):
     clock, broken = Clock(), Sampler()
     broken.error = "no sensor"
-    worker = tel.WorkerTelemetry(tmp_path, clock=clock, mono=clock)
+    worker = wtel.WorkerTelemetry(tmp_path, clock=clock, mono=clock)
     with pytest.raises(RuntimeError, match="lost"), worker.hardware(sampler=broken), worker.span("compute"):
         clock.now += 5
         raise RuntimeError("lost")
@@ -217,13 +217,13 @@ def test_a_failed_payload_and_a_failed_sensor_are_recorded(tmp_path):
 
 def test_the_envelope_is_the_limit_that_the_board_states(tmp_path):
     reply = lambda text: lambda *_a, **_k: SimpleNamespace(stdout=text)
-    assert tel.power_sampler(tmp_path, reply("[N/A]\n")).envelope_w == 140.0  # A GB10 has no such register.
-    assert tel.power_sampler(tmp_path, reply("370.00\n")).envelope_w == 370.0
-    assert tel.power_sampler(tmp_path, reply("")).envelope_w is None
+    assert wtel.power_sampler(tmp_path, reply("[N/A]\n")).envelope_w == 140.0  # A GB10 has no such register.
+    assert wtel.power_sampler(tmp_path, reply("370.00\n")).envelope_w == 370.0
+    assert wtel.power_sampler(tmp_path, reply("")).envelope_w is None
     sensor = tmp_path / "card1/device/hwmon/hwmon3"
     sensor.mkdir(parents=True)
     (sensor / "power1_average").write_text("286000000\n"), (sensor / "power1_cap").write_text("304000000\n")
-    amd = tel.power_sampler(tmp_path, None)
+    amd = wtel.power_sampler(tmp_path, None)
     amd._tick()
     assert (amd.envelope_w, amd.samples) == (304.0, [286.0])
     (sensor / "power1_average").unlink()
@@ -393,7 +393,7 @@ def test_repeated_yields_rank_by_host_including_hosts_with_no_completed_job(tmp_
 @pytest.mark.parametrize("nested", [False, True])
 def test_overlapping_read_spans_keep_their_endpoints(tmp_path, nested):
     clock = Clock(2)
-    worker = tel.WorkerTelemetry(tmp_path, clock=clock, mono=clock)
+    worker = wtel.WorkerTelemetry(tmp_path, clock=clock, mono=clock)
     first, second = worker.span("io_read", bytes=10), worker.span("io_read", bytes=20)
     first.__enter__()
     clock.now = 4
@@ -415,9 +415,9 @@ def test_overlapping_read_spans_keep_their_endpoints(tmp_path, nested):
 
 
 def test_process_rss_and_cgroup_evidence_are_independent(tmp_path, monkeypatch):
-    monkeypatch.setattr(tel, "cgroup_peak_bytes", lambda: 500)
+    monkeypatch.setattr(wtel, "cgroup_peak_bytes", lambda: 500)
     clock = Clock()
-    worker = tel.WorkerTelemetry(tmp_path, clock=clock, mono=clock)
+    worker = wtel.WorkerTelemetry(tmp_path, clock=clock, mono=clock)
     with worker.hardware(sampler=Sampler()):
         worker.work(rss_bytes=11, cgroup_peak_bytes=90, cgroup_file_bytes=60)
     with worker.hardware(sampler=Sampler()):

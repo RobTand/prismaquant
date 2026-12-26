@@ -147,7 +147,7 @@ def validate_artifact(
             )
         )
         if part is not None:
-            from .quality_stage import replica, runtime_identity, shard_record
+            from .replica_shards import replica, runtime_identity, shard_record
             return shard_record(
                 {"request": request, "metrics": part.metrics, "execution": part.execution, "runtime": runtime_identity(device),
                  "parts": part.shard[1]},
@@ -189,7 +189,7 @@ def validate_artifact(
         "wikitext_split": "test",
     }
     if shards is not None:  # This process measured nothing. Report the facts of the replicas.
-        from .quality_stage import shard_provenance
+        from .replica_shards import shard_provenance
         binding = shards[0]["binding"]
         eval_meta.update(device=binding["runtime"]["device"], shard_runtime=binding["runtime"], shard_execution=binding["execution"],
                          shards=shard_provenance(shards))
@@ -236,7 +236,7 @@ _REDUCERS = {"ppl_wikitext": _reduce_ppl, "ppl_mmlu_acc": lambda rows: float(sum
 
 def replica_run(replicas, map_fn=map):
     """Score the units of each metric on ``(record, model)`` replicas in this process."""
-    from .quality_stage import map_replicas
+    from .replica_shards import map_replicas
 
     return lambda name, corpus, count, score: map_replicas(
         range(count), {"metric": name, "corpus": corpus}, replicas, score, map_fn=map_fn)
@@ -249,12 +249,12 @@ class _MetricShard:
     """
 
     def __init__(self, shard):
-        from .quality_stage import checked_shard
+        from .replica_shards import checked_shard
 
         self.shard, self.metrics, self.units, self.execution = checked_shard(shard), {}, [], {}
 
     def __call__(self, name, corpus, count, score):
-        from .quality_stage import shard_ids
+        from .replica_shards import shard_ids
 
         ids = shard_ids(range(count), self.shard[1])[self.shard[0]]
         self.metrics[name] = {"corpus": corpus, "count": count}
@@ -263,7 +263,7 @@ class _MetricShard:
 
 def _join_metrics(request, shards) -> dict:
     """Reduce the rows of all shards. An omitted metric keeps the value that the serial run gives it."""
-    from .quality_stage import join_shards
+    from .replica_shards import join_shards
 
     if not shards or DIRECT_ASCII_STRICT.encoded(shards[0]["binding"].get("request")) != DIRECT_ASCII_STRICT.encoded(request):
         raise ValueError("validation shards do not match this request")
@@ -1131,8 +1131,8 @@ def _read_chunk(file, start: int, size: int) -> bytes:
 
 def _hash_chunks(chunks) -> str:
     """Read at most ``_HASH_READS_AHEAD`` chunks ahead on the IO engine. One digest consumes them in order."""
-    from .campaign_tier_store import AsyncDoubleBufferedPrefetcher
-    from .quality_stage import io_pool
+    from .async_prefetcher import AsyncDoubleBufferedPrefetcher
+    from .replica_shards import io_pool
 
     h, chunks, files = IncrementalSha256(), enumerate(chunks), set()
     with ExitStack() as scope:
@@ -1213,7 +1213,7 @@ def _main_validate(argv: list[str]) -> int:
     args = ap.parse_args(argv)
     if (args.shard is None) != (args.shard_out is None):
         ap.error("--shard and --shard-out go together")
-    from .quality_stage import load_shard, parse_shard, write_shard
+    from .replica_shards import load_shard, parse_shard, write_shard
 
     metrics = validate_artifact(
         args.model,

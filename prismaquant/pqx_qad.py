@@ -21,7 +21,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from .digests import IncrementalSha256, bytes_sha256hex, file_sha256hex
+from .digests import DIRECT_ASCII_SPACED_LAX, IncrementalSha256, bytes_sha256hex, file_sha256hex
 from .urtq_spec import URTQ1_MARKER, check_urtq_tensors
 from .pqx_header import check_pqx_header
 from .pqx_spec import FP16_MAX, FP16_NORMAL_MIN, LEGACY_EXT_TRELLIS_SUFFIX, MUL1_MULTIPLIER, PAD_TO, STRICT_RATES, TILE
@@ -785,7 +785,7 @@ def fit_selected_and_uniform_arms(arms: Mapping[str, tuple], *, ordered_map=map)
                     _qad_require(file_sha256hex(staged) == receipt.after_sha256, f"the receipt of the {name} arm differs from its file")
                 pair = {name: dict(path=os.path.relpath(arm[1], receipt_path.parent), sha256=receipts[name].after_sha256)
                         for name, arm in arms.items()}
-                lease.write(json.dumps(pair, sort_keys=True).encode())
+                lease.write(DIRECT_ASCII_SPACED_LAX.encoded(pair))
                 lease.flush()
                 os.fsync(lease.fileno())
                 _publish_together({**files, pending: receipt_path}, directories)

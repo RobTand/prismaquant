@@ -48,7 +48,7 @@ from .pact_campaign_probe import block_projections, campaign_capture_guard, capt
 from .source_read_plan import read_artifact_header, source_descriptor
 from .streaming_initialization import _prefix_layer_index
 from .staged_tier_policy import policy_is_active
-from .tessera_calibration_forward import ReplicaStop, check_replicas, fp32_gram, replica_devices, replica_windows, scratch_shares
+from .calibration_replicas import ReplicaStop, check_replicas, fp32_gram, replica_devices, replica_windows, scratch_shares
 from .vendored import registered_vendored_roots
 
 FINITE_SCRATCH_BYTES = 1 << 20

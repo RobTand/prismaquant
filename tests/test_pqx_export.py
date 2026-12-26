@@ -11,10 +11,10 @@ import threading
 import pytest
 import torch
 
-from prismaquant import io_engine, pact_campaign, pqx_compile, pqx_export, pqx_runtime
+from prismaquant import io_engine, pact_campaign, pqx_export, pqx_release_compiler as pqx_compile, pqx_runtime
 from prismaquant.fp8_block_decode import dequant_fp8_block_weight
 from prismaquant.pact_v2_cli import replay_proposal_bytes
-from prismaquant.pqx_compile import build_physical_owner_map, read_checkpoint_headers
+from prismaquant.pqx_release_compiler import build_physical_owner_map, read_checkpoint_headers
 from prismaquant.pqx_spec import read_pqx_sidecar
 from prismaquant.urtq_spec import validate_pqx_1_0
 from tests.pqx_dsv41_fixtures import KV, MENU, RESERVE, assignment_of, campaign, pool_unit, sha, solve, solve_spec, text_config

@@ -21,7 +21,7 @@ from .tokenizer_files import build_tokenizer_identity
 from .pact_embedding import embedding_entries, recipe_states_format
 from .pact_wire_catalog import Wave2CRecords, catalog_record, catalog_roles, role_digest, wire_roles
 from .pact_exact_v2 import Limits
-from .pact_shard_planner import BUILTIN_FLEET
+from .fleet_defaults import BUILTIN_FLEET
 from .pact_v2_binder import BalancedSelectionPolicy, PinnedFile, WorkloadCaps, WorkloadSpec
 from .tessera_runtime_contract import evidence_admitted_cells, qualified_image
 
@@ -132,10 +132,13 @@ def container_operation():
     """
     argv = sys.orig_argv[1:]
     argv = argv[1:] if argv[:1] == ["-B"] else argv
-    if len(argv) == 5 and argv[:2] == ["-m", "prismaquant.pact_campaign"]:
+    if len(argv) == 5 and argv[0] == "-m" and argv[1] == "prismaquant.pact_campaign":
         return argv[2]
-    runtime = len(argv) == 3 and argv[:2] == ["-m", "tools.pact_runtime_measure"]
-    return argv[2] if runtime and argv[2] in ("capture-routes", "stage2", "stage4") else None
+    if len(argv) == 3 and argv[2] in ("capture-routes", "stage2", "stage4"):
+        from importlib import import_module
+        if argv[:2] == import_module(".pact_campaign", __package__).MEASURE_COMMAND:
+            return argv[2]
+    return None
 
 
 CONTAINER_MARKERS = (Path("/run/.containerenv"), Path("/.dockerenv"))

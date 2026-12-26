@@ -27,7 +27,7 @@ from .io_buffers import rename_new_at
 from .cost_stage_checkpoint import atomic_write_bytes
 from .dag_graph import CAPTURES, CampaignGraph, Node, TARGETS, stage3_joins, stage_of, tier_node
 from .dag_protocol import RETRYABLE, FailureClass, HostYield, JobState, ResourceReq, SubmissionRecord, check, placement_limits
-from .dag_telemetry import WorkerTelemetry
+from .dag_worker_telemetry import WorkerTelemetry
 from .dag_reconciler import ControllerLedger, Reconciler, _request_file, require_share, storage_claims
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .pact_campaign_io import (
@@ -36,7 +36,8 @@ from .pact_campaign_io import (
 )
 from .pact_campaign_jobs import capture_draw, capture_groups, capture_ready_records, distributed_options, held_reads
 from .pact_campaign_jobs import CAPTURE_GROUP_SCHEMA, CAPTURE_READY_SCHEMA, _place_shard, capture_owners, join_wire_catalog, wire_catalog_records, world_size
-from .pact_shard_planner import BUILTIN_FLEET
+from .fleet_defaults import BUILTIN_FLEET
+from .io_engine import ordered_map
 from .staged_manifest import decode_document, publish_staged_json, read_document
 
 SCHEMA = "prismaquant.pact_campaign.v1"
@@ -1587,8 +1588,8 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
         telemetry = WorkerTelemetry(native if not rank else directory)
         with telemetry.hardware() if os.environ.get("CUDA_VISIBLE_DEVICES", "-1") not in ("", "-1") else nullcontext():
             if stage in pqx_dsv41_dag.STAGES:  # These workers time their own reads, encoding and writes.
-                from .pqx_dsv41_workers import execute
-                evidence["memory"] = execute(pqx_dsv41_dag.attempt_spec(request), output, telemetry)
+                from .pqx_dsv41_workers import execute_dsv41
+                evidence["memory"] = execute_dsv41(pqx_dsv41_dag.attempt_spec(request), output, telemetry)
             else:
                 with telemetry.span("compute"):
                     _execute(run_stage, stage, request["spec"], output)
@@ -1732,7 +1733,7 @@ def run_campaign(spec, out, *, until=None, dry_run=False, backend=None, ledger=L
     checkout = Path(__file__).resolve().parents[1]
     native = not dry_run and backend is None
     if native:
-        backend = dag_flux_backend.FluxBackend(checkout, records, fleet=_fleet(docs))
+        backend = dag_flux_backend.FluxBackend(checkout, records, fleet=_fleet(docs), ordered_map=ordered_map)
         source = backend._source["commit"]
     else:
         source = dag_flux_backend.flux._source_git(checkout, "rev-parse", "--verify", "HEAD^{commit}")
@@ -1821,7 +1822,7 @@ def _await_change(backend, watched, seen=None, retry_after_s=None):
 def resolve_campaign(out, node, *, backend=None, ledger=LEDGER, records=RECORDS):
     out = Path(out).resolve()
     if backend is None:
-        backend = dag_flux_backend.FluxBackend(Path(__file__).resolve().parents[1], records)
+        backend = dag_flux_backend.FluxBackend(Path(__file__).resolve().parents[1], records, ordered_map=ordered_map)
     with closing(ControllerLedger(ledger)) as db:
         saved = campaign_status(out)
         attempt = saved["attempts"][node]

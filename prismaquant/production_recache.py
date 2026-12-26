@@ -201,7 +201,7 @@ def _microbatch_slices(calibration_data, microbatch_size, workers) -> list:
     """The calibration in at most ``workers`` contiguous parts of whole microbatches."""
     if workers < 2 or isinstance(calibration_data, Mapping) or not len(calibration_data):
         return [calibration_data]  # a mapping is one forward; an empty draw is none, at any width
-    from prismaquant.stage_a_chain_split import even_ranges
+    from prismaquant.chain_range_split import even_ranges
     size = max(1, int(microbatch_size)) if isinstance(calibration_data, torch.Tensor) else 1
     rows = len(calibration_data)
     return [calibration_data[start:stop] for start, stop in
@@ -608,7 +608,7 @@ def _read_max_abs_part(path) -> dict:
 def join_max_abs_parts(paths, *, identity, profile=None) -> dict[str, float]:
     """Reduce the range rows' maxima; each part names this recache and the ranges tile its calibration."""
     from prismaquant.dev_mode import seal_check
-    from prismaquant.stage_a_chain_split import check_ranges, require_whole_plane
+    from prismaquant.chain_range_split import check_ranges, require_whole_plane
 
     paths = tuple(paths)
     documents = [_read_max_abs_part(path) for path in paths]
@@ -680,7 +680,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.microbatch_size < 1:
         parser.error("--microbatch-size needs at least 1")
     if args.sample_range is not None:
-        from prismaquant.stage_a_chain_split import ChainSplitRefused, parse_ranges
+        from prismaquant.chain_range_split import ChainSplitRefused, parse_ranges
         try:
             args.sample_range, = parse_ranges(args.sample_range)
         except (ChainSplitRefused, ValueError):
@@ -794,7 +794,7 @@ def main(argv: list[str] | None = None) -> int:
         temp_parent=work_root,
     )
     if args.sample_range:
-        from prismaquant.stage_a_chain_split import check_ranges
+        from prismaquant.chain_range_split import check_ranges
         check_ranges([args.sample_range], n_batches=len(calib_ids),
                      group_size=args.microbatch_size, where="the recache part's")
         start, stop = args.sample_range

@@ -14,8 +14,8 @@ from prismaquant import dag_flux_backend, dag_reconciler as dag, dag_telemetry a
 from prismaquant import pact_campaign_reconcile as controller, pqx_dsv41_dag
 from prismaquant.dag_graph import CampaignGraph, Node
 from prismaquant.dag_protocol import ResourceReq
-from tests.test_dag_reconciler import DONE, FakeJobBackend
-from tests.test_parallel_08 import IMAGE, eligibility, kernel, trixie
+from tests.dag_fixtures.dag_reconciler import DONE, FakeJobBackend
+from tests.dag_fixtures.dag_kernel import IMAGE, eligibility, kernel, trixie
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTROLLER = "prismaquant/pact_campaign_reconcile.py"
@@ -74,9 +74,9 @@ def test_the_replaced_controllers_have_no_copy_here():
 def test_no_setting_turns_the_telemetry_off():
     """There is no argument, no environment variable and no recipe key for it."""
     assert not any("telemetry" in name for f in (dag.Reconciler.__init__, controller.run_campaign, controller.run_worker) for name in inspect.signature(f).parameters)
-    tree = ast.parse((ROOT / "prismaquant/dag_telemetry.py").read_text())
-    read = {n.slice.value for n in ast.walk(tree) if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Attribute) and n.value.attr == "environ"}
-    assert read == {"OUT"} and "getenv" not in ast.dump(tree)  # The record directory of the job, and no switch.
+    trees = [ast.parse((ROOT / rel).read_text()) for rel in ("prismaquant/dag_telemetry.py", "prismaquant/dag_worker_telemetry.py")]
+    read = {n.slice.value for tree in trees for n in ast.walk(tree) if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Attribute) and n.value.attr == "environ"}
+    assert read == {"OUT"} and all("getenv" not in ast.dump(tree) for tree in trees)  # The record directory of the job, and no switch.
     source = (ROOT / CONTROLLER).read_text()
     assert source.count("telemetry.summarize()") == 1 and "WorkerTelemetry(" in source
 

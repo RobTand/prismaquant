@@ -84,7 +84,7 @@ def visit_routed_sequences(runners, tokens, consume, *, first_layer=3, map_fn=ma
     Refuses a boundary or a final state that arrives twice, from one range or two.
     """
     from .stage_a_chain_seed import tensor_payload_sha256
-    from .stage_a_chain_split import even_ranges
+    from .chain_range_split import even_ranges
 
     runners = list(runners)
     if (tokens.ndim != 2 or not len(tokens) or not runners

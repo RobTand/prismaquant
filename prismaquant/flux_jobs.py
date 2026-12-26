@@ -7,7 +7,6 @@ versioned binding. Native publication and pilot authority remain unqualified.
 
 from __future__ import annotations
 
-from contextlib import closing
 from dataclasses import InitVar, asdict, dataclass, replace
 import json
 import math
@@ -911,18 +910,6 @@ def _query(submission, name, args, errors, *, required=True, timeout=30, preserv
         errors.append(f'{name}: query exit {result.returncode}')
         return None
     return result
-
-
-def ordered_map(fn, items, *, workers=8):
-    """Apply ``fn`` on at most ``workers`` threads. Yield the results, or raise the first error, in input order."""
-    items = list(items)
-    if min(workers, len(items)) <= 1:
-        yield from map(fn, items)
-        return
-    from .io_engine import ordered_io_windows
-    windows = ordered_io_windows(items, lambda pool, item: pool.submit(fn, item).result, min(workers, len(items)))
-    with closing(windows):
-        yield from (value for _, value in windows)
 
 
 _LIVE_STATES = frozenset(('DEPEND', 'PRIORITY', 'SCHED', 'RUN', 'CLEANUP'))

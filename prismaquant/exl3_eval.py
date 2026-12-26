@@ -231,7 +231,7 @@ def _score(model, base, spec, scope, plan, shard=None):
     require(index.get("schema") == gold.LOGIT_SCHEMA, "expected teacher logits v2")
     gold.teacher_index(index, scope, spec["gate_ids"]["sha256"], ids.tolist(), plan=plan, spec=spec)
     require(0 <= int(ids.min()) and int(ids.max()) < index["vocab_size"], "gate ID outside vocabulary")
-    from prismaquant.quality_stage import take_shard
+    from prismaquant.replica_shards import take_shard
 
     windows = []
     with torch.inference_mode():
@@ -311,7 +311,7 @@ def exl3_eval(directory, *, base, spec, scope, plan, git_commit, pool=None, back
                         assignment=dict(plan["assignment"]), body_shapes=shapes, body_bytes=body,
                         model_sha=snapshot.get("model_sha"), weight_content_sha256=snapshot.get("weight_content_sha256"))
         if shard is not None:
-            from prismaquant.quality_stage import replica, runtime_identity, shard_record
+            from prismaquant.replica_shards import replica, runtime_identity, shard_record
             import torch
             runtime = runtime_identity("cuda" if torch.cuda.is_available() else "cpu")
             return shard_record(dict(evidence=evidence, windows=count, runtime=runtime), replica(resident_reconciliation=rec), windows)
@@ -331,7 +331,7 @@ def join_exl3(shards):
     ``resident_reconciliation`` is the census of the replica that scored window 0.
     """
     from prismaquant.pact_campaign_io import require
-    from prismaquant.quality_stage import join_shards, ordered_shards, shard_provenance
+    from prismaquant.replica_shards import join_shards, ordered_shards, shard_provenance
 
     require(shards, "no EXL3 shards")
     binding = shards[0]["binding"]

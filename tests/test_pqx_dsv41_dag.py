@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from prismaquant import dag_flux_backend as adapter, dag_reconciler, dag_telemetry as tel, flux_jobs as flux
+from prismaquant import dag_flux_backend as adapter, dag_reconciler, dag_telemetry as tel, dag_worker_telemetry as wtel, flux_jobs as flux
 from prismaquant import pact_campaign_reconcile as controller, pqx_dsv41_dag as D, pqx_dsv41_workers as K
 from prismaquant.dag_protocol import HOST_YIELD_PAUSE_S, AdmissionHold, HostYield
 from prismaquant.urtq_names import format_urtq_name
@@ -43,7 +43,7 @@ def sample(booked, unified=True, gpu=4):
 
 def put(path, doc):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(doc if isinstance(doc, bytes) else D.text(doc))
+    path.write_bytes(doc if isinstance(doc, bytes) else D.encode_dsv41_json(doc))
     return dict(path=str(path), sha256=D.file_sha(path))
 
 
@@ -90,7 +90,7 @@ def world(tmp_path):
                 continuation=dict(parts={}), source_tensors_sha256=sources["sha256"], shared_source=dict(path="/m", shards={}), fleet=fleet, parity=dict(LIMITS, families=["celestia", "spark"], source="text"))
     pins["numerics_sha256"] = NUMERICS
     root = data / "capture"
-    identity = D.capture_identity(pins, NUMERICS)
+    identity = D.dsv41_capture_identity(pins, NUMERICS)
     gen = dict(schema="dsv41.generation.v1", generation_id="b" * 32, identity=identity, identity_sha256=D.digest(identity), plan=plan)
     manifest = dict(schema="dsv41.capture_manifest.v1", generation_id="b" * 32, identity_sha256=gen["identity_sha256"], generation_sha256=put(root / "GENERATION.json", gen)["sha256"], parts={})
     for name, part in D.parts(plan).items():
@@ -111,7 +111,7 @@ def world(tmp_path):
     encode = dict(menus=MENUS, experts=32, experts_per_unit=16, o_groups=2, depth_layers=[0, 2])
     encode["paired_l2"] = put(data / "paired.json", dict(schema="dsv41.paired_l2.v1", draw_role="encode", capture_manifest_sha256=sha,
         guard=GUARD, code_sha256=D.digest([D.tree_sha(Path(K.__file__).parent, ("pqx_dsv41_workers.py", "pqx_dsv41_contract.py")), NUMERICS, pins["harness"]]),
-        plan_sha256=hashlib.sha256(D.text(D.make_plan(plan, encode))).hexdigest(),
+        plan_sha256=hashlib.sha256(D.encode_dsv41_json(D.make_plan(plan, encode))).hexdigest(),
         pairs=list(paired_rows(MENUS, D.digest({"rows_000_002": A, "rows_002_004": A})))))
     memory = {shape: {h: bounds(host, gpu) for h in SPARKS} for shape, host, gpu in (
         ("encode", 16, 20), ("head", 20, 15), ("parity", 12, 16), ("b2_forward", 75, 17), ("b2_reverse", 30, 20))}
@@ -189,7 +189,7 @@ def test_changed_missing_or_foreign_capture_bytes_are_refused(world):
 def test_the_manifest_of_the_live_capture_has_the_approved_form():
     """The bytes of the live manifest are in the fixture data, so this runs on each machine."""
     raw = (Path(__file__).parent / "fixture-data/dsv41/capture_manifest.json").read_bytes()
-    m = D.parse(raw)
+    m = D.parse_dsv41_json(raw)
     assert hashlib.sha256(raw).hexdigest() == LIVE_SHA and m["generation_id"] == "b53b34388fd04f83908ac093e543ecd6"
     assert len(m["parts"]) == 16 and all(map(D.is_digest, [*m["parts"].values(), m["generation_sha256"], m["identity_sha256"]]))
 
@@ -251,14 +251,14 @@ def test_all_encode_hosts_need_a_clean_pilot_before_bulk(world, broker, monkeypa
         *((h, k) for h in SPARKS for k in ("experts", "dense", "head")), ("trixie", "experts"), ("celestia", "experts")}
     assert all(len(hosts) == 1 and graph.prepare(n, {})["pilot_host"] == hosts[0] for n, hosts in pilots.items())
     assert "dsv41_depth_gate" in graph.parents["dsv41_encode[L01-e000-016]"]
-    original = K.launch
+    original = K.launch_dsv41
 
     def fail(spec, output, telemetry):
         if spec.get("pilot_host") == "trixie":
             raise ValueError("failed producer pilot")
         return original(spec, output, telemetry)
 
-    monkeypatch.setattr(K, "launch", fail)
+    monkeypatch.setattr(K, "launch_dsv41", fail)
     result = campaign(world, broker, "dsv41_encode")
     assert result["exit_code"] == 2 and pilots[result["first_unmet"]] == ("trixie",)
     assert "dsv41_depth_gate" not in result["attempts"]
@@ -455,13 +455,13 @@ def test_b2_method_is_fixed_before_loading_worker_inputs(world, change):
     with pytest.raises(ValueError, match="B2 method"):
         K.b2(dict(b2=tuning, pins=world.pins), None, None)
     with pytest.raises(ValueError, match="B2 method"):
-        D.read_decision(**decision(world, **change))
+        D.read_dsv41_decision(**decision(world, **change))
 
 
 def test_nested_decision_must_be_pinned_before_read(world):
     bad = dict(path="/never/read", sha256=None)
     with pytest.raises(ValueError, match="SHA-256"):
-        D.read_decision(**bad)
+        D.read_dsv41_decision(**bad)
     for pin in (bad, dict(bad, sha256=A, extra=1), dict(path=bad["path"])):
         with pytest.raises(ValueError, match="SHA-256"):
             build(world, "dsv41_b2", dict(world.tuning, decision=pin))
@@ -568,7 +568,7 @@ def test_row_reader_requires_exact_price_and_boolean(tmp_path, kind):
     unit = dict(kind=kind, layer=2, experts=[0, 1])
     unit_files(tmp_path, unit, dict(groups=1, menus=MENUS), {}, dict(unit="x"))
     rows = D.read(tmp_path / "part0.json")["rows"]
-    head = D.header(tmp_path / "part0.safetensors")
+    head = D.dsv41_header(tmp_path / "part0.safetensors")
     routed = kind == "experts"
     assert all(r["unit_price"] is routed for r in rows)
     if routed:
@@ -587,7 +587,7 @@ def test_dag_rejects_invalid_guard_measurements(tmp_path, key, value):
     rows = D.read(tmp_path / "part0.json")["rows"]
     rows[0]["guard"][key] = value
     with pytest.raises(ValueError, match="guard error"):
-        D.check_rows("head", rows, D.header(tmp_path / "part0.safetensors"), GUARD)
+        D.check_rows("head", rows, D.dsv41_header(tmp_path / "part0.safetensors"), GUARD)
 
 
 def shape_of(leaf):
@@ -794,7 +794,7 @@ def test_depth_gate_binds_l2_to_the_pinned_plan_capture_and_encode_draw(world):
         accepted[name] = {key: dict(path=str(path), sha256=D.file_sha(path))}
     assert spec["require_paired_l2"] is True and spec["depth_layers"] == [0, 2]
     D.depth_gate(spec, data)
-    assert D.read(D.accept("depth", spec, data)["depth"]["path"])["paired_l2"] == docs["encode"]["paired_l2"]
+    assert D.read(D.accept_dsv41("depth", spec, data)["depth"]["path"])["paired_l2"] == docs["encode"]["paired_l2"]
     for ref in (None, dict(spec["paired_l2"], sha256=A), dict(spec["paired_l2"], path=str(data / "absent"))):
         with pytest.raises(ValueError, match="paired L2|SHA-256"):
             D.check_depth(dict(spec, paired_l2=ref))
@@ -881,12 +881,12 @@ def test_pilot_rechecks_both_pinned_sweeps_and_memory_before_expansion(tmp_path)
         doc = dict(sample(size), budget=budget, part=dict(name=shape, layers=layers, rows=[0, 2]), env=dict(WSC_HOST="sparky"), sweep="sweep", files=dict(sweep=sweep["sha256"]))
         spec["parts"].append(put(tmp_path / shape / "part.json", doc))
     D.b2_pilot(spec, tmp_path)
-    record = D.read(D.accept("pilot", spec, tmp_path)["pilot"]["path"])
+    record = D.read(D.accept_dsv41("pilot", spec, tmp_path)["pilot"]["path"])
     assert [r["booked_gib"] for r in record["parts"].values()] == [92, 47]
     record["parts"]["b2_reverse"].pop("cgroup_file_bytes")
     put(tmp_path / "pilot.json", record)
     with pytest.raises(ValueError, match="another B2 pilot"):
-        D.accept("pilot", spec, tmp_path)
+        D.accept_dsv41("pilot", spec, tmp_path)
     for field in (*D.MEMORY_FIELDS, "overrun"):
         bad = dict(doc)
         if field == "overrun":
@@ -1004,7 +1004,7 @@ def test_pool_returns_only_verified_marker_rows(tmp_path, monkeypatch):
     ref = put(here / "COMPLETE.json", dict(got, bind=bind, job=dict(exit=0)))
     pin = put(root / "POOL_MANIFEST.json", dict(schema="dsv41.pool_manifest.v1", native_fallback=[], bound=bound, units=dict(head=ref["sha256"])))
     pool = D.Pool(root, pin["sha256"], plan, GUARD, {})
-    load = D.load
+    load = D.load_dsv41_json
     marker = here / "part0.json"
 
     def replace_marker(path, sha256=None):
@@ -1013,7 +1013,7 @@ def test_pool_returns_only_verified_marker_rows(tmp_path, monkeypatch):
             put(marker, dict(doc, rows=[dict(row, admitted=False) for row in doc["rows"]]))
         return doc, sha
 
-    monkeypatch.setattr(D, "load", replace_marker)
+    monkeypatch.setattr(D, "load_dsv41_json", replace_marker)
     assert [r["admitted"] for r, *_ in pool.unit(unit)] == [True, True]
     assert not load(marker)[0]["rows"][0]["admitted"]
     pool.records["head"] = None
@@ -1061,7 +1061,7 @@ def job(world, tmp_path, monkeypatch):
     host = dict(D.KINDS["trixie"], memory_gib=10, name="trixie", kind="trixie", model="shared", image="reg/t", wheel=str(tmp_path / "t.whl"), pins=dict(wheel_sha256=D.file_sha(tmp_path / "t.whl"), image_id="trixie-image"))
     spec = dict(op="encode", unit=dict(kind="experts", experts=[0, 16]), policy=world.pins["fleet"], host=host, capture=dict(root=str(world.root)), runtime=dict(world.runtime, io_rs_root=str(tmp_path / "io"), io_rs=dict(trixie="lib.so", spark="lib.so")))
     spec["budget"] = D.booking(False, **bounds(10, 9))
-    state.launch = lambda spec=spec, n=1: K.launch(spec, tmp_path / f"{'b' * 64}/{n}/result", SimpleNamespace(work=lambda **k: state.__dict__.update(work=k)), run, start)
+    state.launch = lambda spec=spec, n=1: K.launch_dsv41(spec, tmp_path / f"{'b' * 64}/{n}/result", SimpleNamespace(work=lambda **k: state.__dict__.update(work=k)), run, start)
     state.spec, state.native, state.tmp = spec, tmp_path / "native", tmp_path
     return state
 
@@ -1133,7 +1133,7 @@ def test_forward_owner_binds_state_handoff_and_runtime(world):
                 b2=world.tuning, evidence_doc=D.read(decision(world)["path"])["evidence"], generation_id="gen",
                 budget=D.booking(True, **bounds(75, 17)), state=None, forward=None, expected=put(world.tmp / "expected", {}))
     fake_b2(spec, here, env)
-    assert D.accept("dsv41_b2", spec, here)["part"]["sha256"] == D.file_sha(here / "part.json")
+    assert D.accept_dsv41("dsv41_b2", spec, here)["part"]["sha256"] == D.file_sha(here / "part.json")
     doc = D.read(here / "part.json")
     assert doc["state"]["dir"] == f"/nvme/b2-{A}-1"
     for field in ("WSC_IMAGE_ID", "WSC_WHEEL_SHA"):
@@ -1215,7 +1215,7 @@ class Broker:
         monkeypatch.setattr(flux, "_instance_uri", lambda: "local:///t")
         monkeypatch.setattr(flux, "_flux_run", self.run)
         monkeypatch.setattr(flux, "wait_any", self.wait)
-        monkeypatch.setattr(K, "launch", self.launch)
+        monkeypatch.setattr(K, "launch_dsv41", self.launch)
         monkeypatch.setattr(K, "cgroup_dir", lambda: tmp)
         (tmp / "memory.peak").write_text(str(2 * GIB))
         (tmp / "memory.stat").write_text("file 1\n")
@@ -1238,7 +1238,7 @@ class Broker:
         self.now += seconds
 
     def worker(self, directory):
-        t = tel.WorkerTelemetry(directory, clock=lambda: self.at, mono=lambda: self.at)
+        t = wtel.WorkerTelemetry(directory, clock=lambda: self.at, mono=lambda: self.at)
         sampler = SimpleNamespace(samples=[330.0 if self.host == "trixie" else 65.0], envelope_w=370.0 if self.host == "trixie" else 140.0, error=None, start=lambda: None, stop=lambda: None)
         real = t.hardware
         t.hardware = lambda **k: real(sampler=sampler, **k)
@@ -1423,7 +1423,7 @@ def test_the_whole_campaign_runs_on_the_one_controller_with_telemetry(world, bro
     # B2 on the same controller, records and event file. The decision comes from a person, after the encode.
     plan = D.read(D.read(end["attempts"]["dsv41_capture"]["pin"]["path"])["outputs"]["plan"]["path"])
     held = D.Pool(pool, ref["sha256"], plan, GUARD, D.checkpoint(world.pins["source"]))
-    tuning = dict(world.tuning, roster_sha256=D.roster_sha256([held.layer(l)[0] for l in range(-1, LAYERS)], world.pins["source"]))
+    tuning = dict(world.tuning, roster_sha256=D.dsv41_roster_sha256([held.layer(l)[0] for l in range(-1, LAYERS)], world.pins["source"]))
     facts = D.b2_facts(dict(b2=tuning, pins=world.pins, runtime=world.runtime), plan, held, world.gen["identity_sha256"], tuning["roster_sha256"])
     record = lambda e: put(world.tmp / "decision.json", dict(schema="prismaquant.pqx_release_decision.v1", plans=dict(tp1=A), evidence=e))
     jobs = len(broker.jobs)
@@ -1454,7 +1454,7 @@ def released(world, broker, **changes):
     ref = outputs("dsv41_encode")["pool"]
     plan = D.read(outputs("dsv41_capture")["plan"]["path"])
     pool = D.Pool(Path(ref["path"]).parent, ref["sha256"], plan, GUARD, D.checkpoint(world.pins["source"]))
-    roster = D.roster_sha256([pool.layer(l)[0] for l in range(-1, LAYERS)], world.pins["source"])
+    roster = D.dsv41_roster_sha256([pool.layer(l)[0] for l in range(-1, LAYERS)], world.pins["source"])
     tuning = dict(world.tuning, roster_sha256=roster, **changes)
     facts = D.b2_facts(dict(b2=tuning, pins=world.pins, runtime=world.runtime), plan, pool, world.gen["identity_sha256"], roster)
     return dict(tuning, decision=put(world.tmp / "release.json", dict(schema="prismaquant.pqx_release_decision.v1", plans=dict(tp1=A), evidence=facts)))
@@ -1467,20 +1467,20 @@ def test_join_recomputes_receipts_and_manifest_from_accepted_layers(tmp_path):
     spec = dict(op="receipts", shards={"000_002": [part]}, decision=dict(sha256=A), evidence_doc={"version": 2},
                 b2=dict(active={"0:2": 3}))
     D.b2_receipts(spec, tmp_path)
-    outputs = D.accept("dsv41_b2", spec, tmp_path)
+    outputs = D.accept_dsv41("dsv41_b2", spec, tmp_path)
     path, manifest = (Path(outputs[k]["path"]) for k in ("receipt/000_002", "manifest"))
     good, original = D.read(path), D.read(manifest)
     assert good == dict(scores, schema="prismaquant.pqx_b2_pool.v2", evidence={"version": 2}, rows=[0, 2], active_targets=3)
     for change in (dict(schema="wrong"), dict(decision_sha256="b" * 64), dict(receipts={}), dict(active_targets=4)):
         put(manifest, original | change)
         with pytest.raises(ValueError, match="B2 manifest"):
-            D.accept("dsv41_b2", spec, tmp_path)
+            D.accept_dsv41("dsv41_b2", spec, tmp_path)
     for bad in ({}, dict(good, evidence={}), dict(good, b2={"head": {"urtq1": 0.5}}), dict(good, contributing={}),
                 dict(good, rows=[1, 2]), dict(good, renders={}), dict(good, active_targets=1)):
         replacement = put(path, bad)
         put(manifest, dict(original, receipts={"b2_000_002": replacement["sha256"]}))
         with pytest.raises(ValueError, match="B2 receipt"):
-            D.accept("dsv41_b2", spec, tmp_path)
+            D.accept_dsv41("dsv41_b2", spec, tmp_path)
 
 
 def test_one_shard_one_cut_requires_pilot_before_drop_and_completion(world, broker):
@@ -1498,7 +1498,7 @@ def test_only_a_host_without_other_work_uses_up_a_retry(world, broker, monkeypat
     broker.yields = dict(trixie=5, celestia=2)
     assert campaign(world, broker, "dsv41_depth_gate")["exit_code"] == 0
     assert max(a["attempt"] for a in D.read(world.tmp / "out/status.json")["attempts"].values()) > 1
-    monkeypatch.setattr(K, "launch", lambda *_: (_ for _ in ()).throw(ConnectionError("lost")))
+    monkeypatch.setattr(K, "launch_dsv41", lambda *_: (_ for _ in ()).throw(ConnectionError("lost")))
     end = campaign(world, broker, "dsv41_encode")
     assert end["exit_code"] == 4 and end["reason"] == "RETRIES_EXHAUSTED"
 

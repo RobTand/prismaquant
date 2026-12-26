@@ -95,7 +95,7 @@ def pool_file_header(path):
     return header, start
 
 
-def _check_row(row, header, guard, where):
+def _check_b2_row(row, header, guard, where):
     """One marker row against the tensor records of its file and the campaign guard."""
     rate, names = parse_urtq_format_name(row["format"]), [f"{row['leaf']}|{row['format']}.{p}" for p in PLANES]
     check.require(all(n in header for n in names), f"{where}: the file lacks a tensor of the cell")
@@ -134,7 +134,7 @@ def read_unit(root, evidence, part, digest):
         check.require(marker["digests"] == {k: evidence[k] for k in ("config_sha256", "index_sha256")}, f"{where}: another checkpoint")
         header, _ = pool_file_header(here / file)
         check.require(sum(h["data_offsets"][1] - h["data_offsets"][0] for h in header.values()) == files[file]["bytes"], f"{where}: payload bytes")
-        own = [n for row in marker["rows"] for n in _check_row(row, header, evidence["guard"], f"{where}: {row['leaf']}|{row['format']}")]
+        own = [n for row in marker["rows"] for n in _check_b2_row(row, header, evidence["guard"], f"{where}: {row['leaf']}|{row['format']}")]
         check.require(len(own) == len(header) and set(own) == header.keys(), f"{where}: a tensor without a cell, or a duplicate cell")
         cells += [({k: row[k] for k in ("leaf", "format", "shape", "scale_dtype", "admitted", "guard", "rejected")}, data, files[file]["tensors_sha256"]) for row in marker["rows"]]
         seen += [[row["leaf"], row["rate"], row["admitted"]] for row in marker["rows"]]

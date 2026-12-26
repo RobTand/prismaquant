@@ -33,22 +33,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import dispatch_capture_chain as chain_dispatch  # noqa: E402
 import dispatch_stage_a_split as split_dispatch  # noqa: E402
 from native_dispatch_fixture import FakeNative  # noqa: E402
-from test_capture_layer_chain import _Chain, _boundary_policy  # noqa: E402
-from test_glm_mtp_capture import (  # noqa: E402, F401
+from tests.dag_fixtures.capture_layer_chain import _Chain, _boundary_policy  # noqa: E402
+from tests.dag_fixtures.glm_mtp_capture import (  # noqa: E402, F401
     LAST, N_SEQUENCES, _runner as mtp_runner, _torch_only_causal_conv1d,
     _write_boundaries as write_boundaries, layer, mtp_source,
 )
-from test_glm_routing_capture import (  # noqa: E402
+from tests.dag_fixtures.glm_routing_capture import (  # noqa: E402
     Context, Glm5NextForConditionalGeneration, TinyGlmProfile,
 )
-from test_hardware_tiers import (  # noqa: E402
+from tests.dag_fixtures.hardware_tiers import (  # noqa: E402
     fake_disk_usage, mount_table, no_device, record_scratch_homes,
 )
-from test_native_source_resident_intake_audit import (  # noqa: E402, F401
+from tests.dag_fixtures.native_source_resident_intake_audit import (  # noqa: E402, F401
     _setup as intake_setup, owned_root, source_checkpoints,
 )
-from test_production_weight_cache import _TinyChain  # noqa: E402
-from test_stage_a_chain_resume import _offline_tier_policy  # noqa: E402, F401  (autouse fixture)
+from tests.dag_fixtures.production_weight_cache import _TinyChain  # noqa: E402
+from tests.dag_fixtures.stage_a_chain_resume import _offline_tier_policy  # noqa: E402, F401  (autouse fixture)
 
 GB = 10**9
 WORKERS = pytest.mark.parametrize("workers", [1, 2, 7])
@@ -194,7 +194,7 @@ def _reverse_starts(monkeypatch, module, name, count):
 
 
 def test_a_chain_split_joins_to_one_checkpoint_at_any_width_and_order(tmp_path, monkeypatch, engine):
-    import test_stage_a_chain_split as split
+    from tests.dag_fixtures import stage_a_chain_split as split
     from prismaquant import stage_a_chain_split as owner
     from prismaquant.joint_adjoint_checkpoints import adjoint_space, checkpoint_directory
 
@@ -252,7 +252,7 @@ def test_a_chain_split_joins_to_one_checkpoint_at_any_width_and_order(tmp_path, 
 
 def test_a_chain_split_publishes_the_pack_bytes_that_it_verified(tmp_path, monkeypatch, engine):
     """The pack's path gets other, self-consistent bytes the moment its check returns."""
-    import test_stage_a_chain_split as split
+    from tests.dag_fixtures import stage_a_chain_split as split
     from prismaquant import joint_adjoint_checkpoints as checkpoints, stage_a_chain_split as owner
     root = tmp_path / "run"
     engine(3)
@@ -291,7 +291,7 @@ def test_a_round_names_the_first_pin_that_changed(tmp_path):
 
 
 def test_a_forward_split_joins_to_one_chain_state_at_any_width_and_order(tmp_path, monkeypatch, engine):
-    import test_stage_a_forward_split as split
+    from tests.dag_fixtures import stage_a_forward_split as split
     from prismaquant import stage_a_forward_split as owner
     from prismaquant.joint_adjoint_checkpoints import adjoint_space, checkpoint_directory
     from prismaquant.stage_a_chain_resume import chain_state_path
@@ -1969,7 +1969,7 @@ def test_interval_renders_union_to_the_whole_build(tmp_path, monkeypatch):
     from prismaquant import union_production_cache as union
     from prismaquant.measure_quant_cost import ActivationIndex
     from prismaquant.streaming_production_cache import run_streaming_render
-    from test_union_production_cache import CODE_IDENTITY, _source_identity
+    from tests.dag_fixtures.union_production_cache import CODE_IDENTITY, _source_identity
     monkeypatch.setattr(union, "_current_code_identity", lambda: dict(CODE_IDENTITY))
     torch.manual_seed(12)
     model = torch.nn.Module()
@@ -2022,7 +2022,7 @@ def test_interval_renders_union_to_the_whole_build(tmp_path, monkeypatch):
 # -- the anchor wire reader's lookahead -----------------------------------------------
 
 def test_the_wire_reader_reads_the_next_windows_blob_during_the_last_verification(tmp_path, monkeypatch):
-    from test_joint_qualification_windows import fixture, policy
+    from tests.dag_fixtures.joint_qualification_windows import fixture, policy
     from prismaquant import tessera_joint_aura as bridge
     runner, data, capture, _events, _live, observed = fixture(tmp_path, monkeypatch)
     config = policy()
@@ -2057,7 +2057,7 @@ def test_the_wire_reader_reads_the_next_windows_blob_during_the_last_verificatio
 def test_the_window_guard_reads_no_wire_in_flight_and_its_refusal_unwinds_none(tmp_path, monkeypatch, refuse):
     """The next window's blob is read ahead, and it lands before the guard looks or an owner exits (F-08)."""
     from contextlib import contextmanager
-    from test_joint_qualification_windows import fixture, policy
+    from tests.dag_fixtures.joint_qualification_windows import fixture, policy
     from prismaquant import production_weight_cache, tessera_joint_aura as bridge
     runner, data, capture, events, _live, _observed = fixture(tmp_path, monkeypatch)
     config = policy()

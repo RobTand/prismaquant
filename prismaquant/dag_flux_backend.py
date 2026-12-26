@@ -17,7 +17,7 @@ from .dag_protocol import (
 )
 from .dag_telemetry import attempt_evidence
 from .digests import DIRECT_ASCII_STRICT
-from .pact_shard_planner import BUILTIN_FLEET, SPARK_SHARED_GIB as _SPARK_SHARED_GIB
+from .fleet_defaults import BUILTIN_FLEET, SPARK_SHARED_GIB as _SPARK_SHARED_GIB
 from .staged_manifest import decode_document, publish_staged_json, read_document, unlink_owned
 
 
@@ -189,9 +189,11 @@ class GpuAdmission:
 
 
 class FluxBackend:
-    def __init__(self, checkout: Path, records: Path, *, clock=time.time, host_capacities=None, fleet=BUILTIN_FLEET, admission=None):
+    def __init__(self, checkout: Path, records: Path, *, clock=time.time, host_capacities=None, fleet=BUILTIN_FLEET,
+                 admission=None, ordered_map=map):
         self.checkout, self.records = Path(checkout).resolve(), Path(records).resolve()
         self.clock, self.admission = clock, admission
+        self.map_checks = ordered_map
         self.leases = self.records / "leases"
         self._capacities = dict(fleet_capacity(fleet) if host_capacities is None else host_capacities)
         self._scratch = {h.host: h.scratch for h in fleet.hosts}
@@ -231,9 +233,6 @@ class FluxBackend:
                       f"worker import failed on {host}: {result.query_error or result.status}, "
                       f"exit {result.payload_exit}, see {directory}/stderr")
         return read_document(directory / "stdout", 4096)[0].decode().strip()
-
-    #: Independent work with a private record directory, such as one preflight job per host, can overlap on this backend.
-    map_checks = staticmethod(flux.ordered_map)
 
     def _saved(self, sid):
         key, attempt, native = sid.split("/")
@@ -398,7 +397,7 @@ class FluxBackend:
         live = flux.live_jobs(saved.values()) if self._quiet and len(saved) > 1 else ()
         self._quiet = False
         ended = [sid for sid, job in saved.items() if job not in live]
-        settled = dict(zip(ended, flux.ordered_map(self._job_status, [saved[sid] for sid in ended]), strict=True))
+        settled = dict(zip(ended, self.map_checks(self._job_status, [saved[sid] for sid in ended]), strict=True))
         return {sid: settled.get(sid, JobStatus(JobState.RUNNING)) for sid in saved}
 
     def final_cgroup_peak(self, record, host):

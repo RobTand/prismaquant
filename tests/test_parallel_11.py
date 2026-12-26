@@ -19,10 +19,10 @@ import torch
 
 from prismaquant import quality_stage as qs
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
-from tests.test_exl3_eval import Fake, SNAP, arm as exl3_arm  # noqa: F401
-from tests.test_g3_v2 import configuration as g3_configuration  # noqa: F401
-from tests.test_validate_native_graph import native_graph, protected_tmp  # noqa: F401
-from tests.test_validation_production_cache_identity_audit import _Model, _Tokenizer, _install_local_inputs
+from tests.dag_fixtures.exl3_eval import Fake, SNAP, arm as exl3_arm  # noqa: F401
+from tests.dag_fixtures.g3_v2 import configuration as g3_configuration  # noqa: F401
+from tests.dag_fixtures.validate_native_graph import native_graph, protected_tmp  # noqa: F401
+from tests.dag_fixtures.validation_production_cache_identity_audit import _Model, _Tokenizer, _install_local_inputs
 
 
 def owner(name="r0", world=1, ranks=None, **evidence):
@@ -1459,9 +1459,11 @@ def test_draft_acceptance_pools_all_servers(servers):
 
 @pytest.fixture
 def native_arms(native_graph, monkeypatch, tmp_path):  # noqa: F811
+    from prismaquant import replica_shards
+
     native, args, model, *_ = native_graph
     names = iter(f"group-{k}" for k in range(99))
-    monkeypatch.setattr(qs, "replica", lambda **kw: owner(next(names), **kw))
+    monkeypatch.setattr(replica_shards, "replica", lambda **kw: owner(next(names), **kw))
 
     def run(*extra):
         monkeypatch.setattr(sys, "argv", ["validate", "--model", str(model), "--shipcard", args.shipcard, "--no-flashinfer-upgrade",
@@ -1661,7 +1663,9 @@ def test_native_join_refuses_or_records_a_bad_arm(native_arms, monkeypatch, caps
 
     native, model, card, run, arm, root = native_arms
     if case == "process":
-        monkeypatch.setattr(qs, "replica", lambda **kw: owner("same", **kw))
+        from prismaquant import replica_shards
+
+        monkeypatch.setattr(replica_shards, "replica", lambda **kw: owner("same", **kw))
     assert arm("eager", "eager") == 0
     if case == "overwrite":
         raw = (root / "eager").read_bytes()
@@ -1705,7 +1709,7 @@ def test_streamed_teacher_windows_from_replicas_equal_the_serial_teacher(tmp_pat
     from prismaquant import pact_campaign_gold as gold
     from prismaquant.pact_campaign_io import read_pin, write
     from tests.pact_v2_fixtures import BF, op_row, receipt_fixture
-    from tests.test_pact_campaign_gold_streamed import _teacher_checkpoint
+    from tests.dag_fixtures.pact_campaign_gold_streamed import _teacher_checkpoint
 
     root = tmp_path
     source, plan, inputs = _teacher_checkpoint(root, monkeypatch)
@@ -1783,7 +1787,7 @@ def test_served_arm_shards_pass_one_whole_population_gate(tmp_path, monkeypatch)
     from prismaquant.pact_campaign_report import file_ref
     from prismaquant.pact_campaign_roles import modeled_roles_digest
     from tests.pact_v2_fixtures import P
-    from tests.test_pact_checkpoint_catalog import FORMATS, _json, _minor9_prices
+    from tests.dag_fixtures.pact_checkpoint_catalog import FORMATS, _json, _minor9_prices
 
     def put(name, doc):
         return write(tmp_path, name, codec.encoded(doc))
@@ -1919,7 +1923,7 @@ def test_full_replay_needs_a_graph_replay_of_every_replica(tmp_path, monkeypatch
 
     def join(*replays):
         gold.join_arm(spec, tmp_path, tmp_path / "out", [dict(path=f"s{i}/x", sha256="", raw=codec.encoded(qs.shard_record(
-            gold._shard_binding(spec, state), owner(f"r{i}", backings=["b"], graph_replay_ms=ms), [(i, dict(teacher_window="w"))])))
+            gold._gold_shard_binding(spec, state), owner(f"r{i}", backings=["b"], graph_replay_ms=ms), [(i, dict(teacher_window="w"))])))
             for i, ms in enumerate(replays)])
 
     join(2., 3)
@@ -1933,7 +1937,7 @@ def test_the_selection_reads_a_joined_arm(tmp_path, monkeypatch):
     """The mixed campaign fixture runs the real selector. Here each student arm comes from two gate shards."""
     from prismaquant import pact_campaign_gold as gold
     from prismaquant.pact_campaign_io import read_pin
-    from tests import test_pact_campaign_mixed as mixed
+    from tests.dag_fixtures import pact_campaign_mixed as mixed
 
     serve, joined = gold.served_arm, []
 
@@ -1959,7 +1963,7 @@ def test_the_selection_reads_a_joined_arm(tmp_path, monkeypatch):
         joined.append(output)
 
     monkeypatch.setattr(gold, "served_arm", split)
-    mixed.test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch, True)
+    mixed.run_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch, True)
     assert [path.name for path in joined] == ["gold-uniform", "gold-pact"]
 
 

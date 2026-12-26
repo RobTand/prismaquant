@@ -87,7 +87,7 @@ writes to its counters (Stage B: ``counters.json``'s ``io_engine`` block).
 from __future__ import annotations
 
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait as wait_futures
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from itertools import islice
@@ -1186,6 +1186,17 @@ class IOEngine:
 ENGINE = IOEngine()
 
 
+def ordered_map(fn, items, *, workers=8):
+    """Apply ``fn`` on at most ``workers`` threads. Yield the results, or raise the first error, in input order."""
+    items = list(items)
+    if min(workers, len(items)) <= 1:
+        yield from map(fn, items)
+        return
+    windows = ordered_io_windows(items, lambda pool, item: pool.submit(fn, item).result, min(workers, len(items)))
+    with closing(windows):
+        yield from (value for _, value in windows)
+
+
 def ordered_io_windows(items, submit, workers):
     """Submit one window at a time. Resolve each item on the caller's thread in input order.
 
@@ -1402,7 +1413,7 @@ _NEVER = 2**63 - 1
 _child_stop = None  # In a pool child: the shared stop indices of its map.
 
 
-def _positive(name: str, value) -> int:
+def _positive_io_int(name: str, value) -> int:
     if type(value) is not int or value <= 0:
         raise ValueError(f"{name} must be a positive integer, not {value!r}")
     return value
@@ -1417,7 +1428,7 @@ def _byte_size(size) -> int:
     return size
 
 
-def _chunks(items, chunksize):
+def _io_chunks(items, chunksize):
     """Lists of ``chunksize`` items. An error of ``items`` is raised after the items before it."""
     chunk, error = [], None
     try:
@@ -1638,7 +1649,7 @@ def _ordered_map(items, start, *, window, chunksize=1, max_bytes=math.inf, size_
             if error is not None:
                 halt(at + len(results))
 
-    chunks, chunk = _chunks(items, chunksize), None
+    chunks, chunk = _io_chunks(items, chunksize), None
     results = future = failure = error = None
     first = held = size = 0
     try:
@@ -1726,9 +1737,9 @@ def ordered_process_map(fn, items, *, max_workers=None, mp_context="spawn",
     from concurrent.futures import ProcessPoolExecutor
 
     affinity = _digest_verify_workers()
-    workers = affinity if max_workers is None else min(_positive("max_workers", max_workers), affinity)
-    chunksize = _positive("chunksize", chunksize)
-    window = 2 * workers * chunksize if max_in_flight is None else _positive("max_in_flight", max_in_flight)
+    workers = affinity if max_workers is None else min(_positive_io_int("max_workers", max_workers), affinity)
+    chunksize = _positive_io_int("chunksize", chunksize)
+    window = 2 * workers * chunksize if max_in_flight is None else _positive_io_int("max_in_flight", max_in_flight)
     workers = min(workers, window)
     chunksize = min(chunksize, window // workers)
     context = mp_context or "spawn"
@@ -1773,13 +1784,13 @@ def ordered_thread_map(fn, items, *, max_workers=None, max_in_flight=None,
     ``items`` is read one item past the window, because its size is not known
     before: yield descriptors, and let ``fn`` make the buffers.
     """
-    workers = _digest_verify_workers() if max_workers is None else _positive("max_workers", max_workers)
-    window = 2 * workers if max_in_flight is None else _positive("max_in_flight", max_in_flight)
+    workers = _digest_verify_workers() if max_workers is None else _positive_io_int("max_workers", max_workers)
+    window = 2 * workers if max_in_flight is None else _positive_io_int("max_in_flight", max_in_flight)
     limits = {}
     if (max_in_flight_bytes is None) != (size_fn is None):
         raise ValueError("max_in_flight_bytes and size_fn need each other")
     if size_fn is not None:
-        limits = {"max_bytes": _positive("max_in_flight_bytes", max_in_flight_bytes), "size_fn": size_fn}
+        limits = {"max_bytes": _positive_io_int("max_in_flight_bytes", max_in_flight_bytes), "size_fn": size_fn}
     make_pool = partial(ThreadPoolExecutor, min(workers, window), thread_name_prefix="pq-map")
     if max_workers == 1:
         make_pool, window = _InlineExecutor, 1
@@ -1847,9 +1858,9 @@ class BoundedAsyncWriter:
     """
 
     def __init__(self, *, max_pending: int, max_pending_bytes: int, max_workers: int = 1, name: str = "pq-writer"):
-        self._max_pending = _positive("max_pending", max_pending)
-        self._max_bytes = _positive("max_pending_bytes", max_pending_bytes)
-        self._pool = ThreadPoolExecutor(_positive("max_workers", max_workers), thread_name_prefix=name)
+        self._max_pending = _positive_io_int("max_pending", max_pending)
+        self._max_bytes = _positive_io_int("max_pending_bytes", max_pending_bytes)
+        self._pool = ThreadPoolExecutor(_positive_io_int("max_workers", max_workers), thread_name_prefix=name)
         self._cond = threading.Condition()
         self._queue: deque[tuple[list, int]] = deque()
         self._running = self._admitted = self._admitted_bytes = 0

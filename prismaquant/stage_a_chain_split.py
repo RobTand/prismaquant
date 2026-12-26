@@ -41,8 +41,18 @@ import os
 from pathlib import Path
 import re
 import sys
-import threading
 
+from .chain_range_split import (  # noqa: F401 -- shared range-split leaf
+    ChainSplitRefused,
+    _RANGE,
+    check_ranges,
+    even_ranges,
+    map_in_order,
+    parse_ranges,
+    partition_ranges,
+    range_name,
+    require_whole_plane,
+)
 from .cost_stage_checkpoint import atomic_write_bytes
 from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_SPACED_LAX, bytes_sha256hex, file_sha256hex
 
@@ -52,23 +62,14 @@ QUANTUM_RECEIPT_SCHEMA = "prismaquant.stage_a.chain_split_quantum.v1"
 JOIN_RECEIPT_SCHEMA = "prismaquant.stage_a.chain_split_join.v1"
 SPLIT_DIGESTS_SCHEMA = "prismaquant.stage_a.chain_split_digests.v1"
 PREP, QUANTUM = "prep", "quantum"
-_RANGE = re.compile(r"samples-(\d{6,})-(\d{6,})")
 _ROLLING = re.compile(r"cotangent-(\d+)-(\d+)-at-(\d+)\.pt(\.tmp)?")
 _OWNER = re.compile(r"from-(\d{3,})-through-(\d{3,})-samples-(\d{6,})-(\d{6,})\.json")
-
-
-class ChainSplitRefused(RuntimeError):
-    """The split cannot run or join without losing or corrupting bytes."""
 
 
 # -- layout --------------------------------------------------------------------
 
 def split_root(space) -> Path:
     return Path(space) / "split"
-
-
-def range_name(start: int, stop: int) -> str:
-    return f"samples-{int(start):06d}-{int(stop):06d}"
 
 
 def partial_directory(space, boundary: int, start: int, stop: int) -> Path:
@@ -135,89 +136,6 @@ def normalize_chain_split(spec) -> dict:
     return {"role": QUANTUM, "through": through,
             "samples": list(_range(spec.get("samples"), "a quantum's samples")),
             "digest_layer": digest_layer}
-
-
-def parse_ranges(text) -> list[list[int]]:
-    """``S:E,S:E,...`` from the command line."""
-    ranges = []
-    for part in str(text).split(","):
-        pieces = part.split(":")
-        if len(pieces) != 2 or not all(piece.isdigit() for piece in pieces):
-            raise ChainSplitRefused(f"a sample range is START:STOP, not {part!r}")
-        ranges.append([int(pieces[0]), int(pieces[1])])
-    return ranges
-
-
-def even_ranges(n_batches: int, group_size: int, quanta: int) -> list[list[int]]:
-    """``quanta`` contiguous ranges of whole read windows, as even as they go.
-
-    The partition planner (``cost_streaming.plan_boundary_partition_ranges``)
-    cuts the run's read windows; each window range is then its samples, the
-    last one stopping at the last sample. The chain split and the forward
-    split (``stage_a_forward_split``) both cut their quanta here.
-    """
-    from .streamed_boundary_artifacts import plan_boundary_partition_ranges
-
-    groups = -(-int(n_batches) // int(group_size))
-    if not 1 <= int(quanta) <= groups:
-        raise ChainSplitRefused(
-            f"{quanta} quanta cannot each hold whole windows of {group_size} among "
-            f"{n_batches} samples ({groups} windows)")
-    return [[entry["partition_start"] * int(group_size),
-             min(entry["partition_end"] * int(group_size), int(n_batches))]
-            for entry in plan_boundary_partition_ranges(n_partitions=groups,
-                                                        n_ranges=int(quanta))]
-
-
-def partition_ranges(ranges, *, n_batches: int) -> list[dict]:
-    """Sample ranges as the partition planner's range records, in sample order.
-
-    A calibration partition is one batch of the run's plane, so a sample
-    range is a partition range; the records are what
-    ``cost_streaming.verify_boundary_partition_coverage`` checks.
-    """
-    from .streamed_boundary_artifacts import BOUNDARY_PARTITION_RANGE_SCHEMA
-
-    ordered = sorted(tuple(int(value) for value in pair) for pair in ranges)
-    return [{"schema": BOUNDARY_PARTITION_RANGE_SCHEMA, "range_index": index,
-             "n_ranges": len(ordered), "n_partitions": int(n_batches),
-             "partition_start": start, "partition_end": stop, "partitions": stop - start}
-            for index, (start, stop) in enumerate(ordered)]
-
-
-def require_whole_plane(ranges, *, n_batches: int) -> None:
-    """The ranges tile ``0 .. n_batches``: no gap, no overlap, no sample outside."""
-    from .streamed_boundary_artifacts import verify_boundary_partition_coverage
-
-    try:
-        verify_boundary_partition_coverage(partition_ranges(ranges, n_batches=n_batches),
-                                           n_partitions=int(n_batches))
-    except ValueError as exc:
-        raise ChainSplitRefused(
-            f"the ranges {[list(pair) for pair in ranges]} do not tile the run's "
-            f"{n_batches} samples: {exc}") from exc
-
-
-def check_ranges(ranges, *, n_batches: int, group_size: int, where: str) -> None:
-    """Ranges are disjoint and whole read windows of the run.
-
-    A range starts on a window boundary and ends on one, or at the last
-    sample: a quantum then groups batches (``chain_batch_size``) and fused
-    windows exactly as the single owner does, and every produced-output
-    group it writes is its own.
-    """
-    previous = 0
-    for start, stop in sorted(tuple(pair) for pair in ranges):
-        if not 0 <= start < stop <= n_batches:
-            raise ChainSplitRefused(
-                f"{where} range {start}:{stop} is not inside the run's {n_batches} samples")
-        if start % group_size or (stop % group_size and stop != n_batches):
-            raise ChainSplitRefused(
-                f"{where} range {start}:{stop} is not whole read windows of {group_size} "
-                "samples")
-        if start < previous:
-            raise ChainSplitRefused(f"{where} ranges overlap at {start}")
-        previous = stop
 
 
 def split_boundaries(stride_boundaries, from_boundary: int, through: int) -> list[int]:
@@ -400,28 +318,6 @@ def _partial_plane(record, *, space) -> dict:
 
 
 # -- the join ------------------------------------------------------------------
-
-def map_in_order(function, items) -> list:
-    """``[function(item), ...]``, the items together on the process's one I/O pool.
-
-    The results and the first refusal are the serial loop's: they are read in
-    item order, and a refusal cancels and joins the items behind it. A call
-    from one of the pool's own threads is the serial loop: that pool cannot
-    wait for itself.
-    """
-    from concurrent.futures import wait
-    from .io_engine import ENGINE, submit_tracked
-
-    if threading.current_thread().name.startswith("pq-io"):
-        return [function(item) for item in items]
-    futures = []
-    try:
-        for item in items:
-            futures.append(submit_tracked(ENGINE, function, item))
-        return [future.result() for future in futures]
-    finally:
-        wait([future for future in futures if not future.cancel()])
-
 
 def join_split_checkpoint(space, boundary: int, *, n_probes: int, n_batches: int) -> dict:
     """Publish checkpoint ``boundary`` from every range's partial; returns its record.

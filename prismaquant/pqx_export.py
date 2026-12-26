@@ -22,7 +22,7 @@ from .io_engine import ordered_process_map, ordered_thread_map
 from .model_profiles import detect_profile
 from .pact_campaign_io import pin, read_pin, require, write
 from .pqx_b2_pool import PLANES, pool_file_header, read_decision, read_pool
-from .pqx_compile import (PqxLeaf, Plane, _read_regular, _regular_handle, _shard_digests, build_physical_owner_map, compile_pqx_release, read_checkpoint_headers,
+from .pqx_release_compiler import (PqxLeaf, Plane, _read_regular, _regular_handle, _shard_digests, build_physical_owner_map, compile_pqx_release, read_checkpoint_headers,
                           source_assets, source_planes)
 from .pqx_pool import _hash_span
 from .pqx_schedule import PQX_RUNTIME

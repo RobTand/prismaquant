@@ -186,7 +186,7 @@ def score_window(probe, tokens, destination, teacher, *, completion_mask=None):
     ``kl`` are means over the completion targets (None without one) and the result also carries the exact completion
     and prompt sums and counts. Without it the result is the all-target score."""
     import torch
-    from .campaign_tier_store import AsyncDoubleBufferedPrefetcher
+    from .async_prefetcher import AsyncDoubleBufferedPrefetcher
     from .io_engine import ordered_io_windows
     from .kl_fisher import forward_kl_per_token
 
@@ -603,7 +603,7 @@ def _shard_windows(spec, count, group=1):
     """The gate windows that this replica scores: all of them without a ``shard``."""
     if "shard" not in spec:
         return list(range(count))
-    from .quality_stage import take_shard
+    from .replica_shards import take_shard
 
     shard = spec["shard"]
     require(isinstance(shard, dict) and shard.keys() == {"index", "count", "replica"}
@@ -612,20 +612,20 @@ def _shard_windows(spec, count, group=1):
     return take_shard(range(count), (shard["index"], shard["count"]), group=group)
 
 
-def _shard_binding(spec, state):
+def _gold_shard_binding(spec, state):
     return dict(request_sha256=codec.sha256({k: v for k, v in spec.items() if k not in SHARD_KEYS}), state=state)
 
 
 def _publish_shard(output, name, spec, state, owner, units):
-    from .quality_stage import shard_record, write_shard
+    from .replica_shards import shard_record, write_shard
 
-    return write_shard(output / name, shard_record(_shard_binding(spec, state), owner, units))
+    return write_shard(output / name, shard_record(_gold_shard_binding(spec, state), owner, units))
 
 
 def _teacher_records(spec, base, ids):
     """Join the checked per-window teacher records of one gate shard. Return its index and its window files."""
     from .pact_campaign_io import pinned_bytes
-    from .quality_stage import join_shards, read_shard
+    from .replica_shards import join_shards, read_shard
 
     pins = spec["teacher_windows"]
     require(isinstance(pins, list) and pins, "a gate shard needs its teacher window records")
@@ -648,7 +648,7 @@ def join_arm(spec, base, output, shards):
     from tempfile import TemporaryDirectory
     from .io_engine import ordered_io_windows
     from .pact_campaign_io import pinned_bytes
-    from .quality_stage import join_shards, ordered_shards, read_shard
+    from .replica_shards import join_shards, ordered_shards, read_shard
     from .staged_manifest import open_directory
 
     require("shard" not in spec and shards, "the join needs the request of the complete gate and its shards")
@@ -658,7 +658,7 @@ def join_arm(spec, base, output, shards):
     (gate_ids, mask), binding, _, protocol, _, scope, source = _stage4_gate(spec, base, plan, scope)
     records = [read_shard(pinned_bytes(base, ref)) for ref in shards]
     state = records[0]["binding"]["state"]
-    rows = join_shards(range(len(gate_ids)), _shard_binding(spec, state), records)
+    rows = join_shards(range(len(gate_ids)), _gold_shard_binding(spec, state), records)
     tp, ep = serving_ranks(scope, plan)
     world = 1 if teacher and mode == TEACHER_REFERENCE_STREAMED else tp * ep
     require(all(r["replica"]["world_size"] == world for r in records), "a gate shard needs one complete TP/EP replica")
@@ -747,7 +747,7 @@ def streamed_teacher_arm(spec, base, output, *, device="cuda"):
         readonly_files([root / name])
         pinned_bytes(root, dict(path=name, sha256=digest))
     bound = _teacher_binding(spec, scope, model)
-    from .quality_stage import runtime_identity
+    from .replica_shards import runtime_identity
 
     state = dict(bound=bound, identity=identity | binding, binding=binding, mode=mode,
                  runtime=dict(device=str(device), **identity), gate_ids_sha256=spec["gate_ids"]["sha256"],
@@ -755,7 +755,7 @@ def streamed_teacher_arm(spec, base, output, *, device="cuda"):
     # The decoder runs whole sequence batches, and each batch size rounds differently. A shard keeps the batches.
     ids, rows = _shard_windows(spec, len(gate_ids), identity["sequence_batch"]), []
     if "shard" in spec:
-        from .quality_stage import replica
+        from .replica_shards import replica
         owner = replica(spec["shard"]["replica"])
     with closing(streamed_gate(plan, spec, base, output, gate_ids[ids], device=device)) as draws:
         for i, (hidden, project, last) in zip(ids, draws, strict=True):
@@ -1123,7 +1123,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         rows.append(dict(value=_score_row(value), **(dict(window=_record_window(path, tokens, value)) if teacher else dict(
             native=native, fallback=fallback, head=ranks if head else None, teacher_window=gold["windows"][slot]))))
         if "shard" in spec:
-            from .quality_stage import replica
+            from .replica_shards import replica
             owner = replica(spec["shard"]["replica"], world_size=tp * ep, ranks=[v["rank"] for v in scores],
                             graph_replay_ms=graph_replay_ms)
             if teacher:  # A student can score this window now.

@@ -341,7 +341,7 @@ def test_host_rows_use_one_transfer_and_own_their_bytes(monkeypatch):
 
 
 def test_sharded_stage1b_rows_select_the_serial_render(tmp_path):
-    from tests import test_pact_stage1b as fold
+    from tests.dag_fixtures import pact_stage1b as fold
 
     fmt, alias = fold.FMT, fold.ALIAS
     key, tensors, weight, w_hat, folder, renders, scores, cells, serial = fold._chain(tmp_path)
@@ -642,7 +642,7 @@ def test_discrete_copies_use_their_own_stream_and_event(monkeypatch, unified):
 @pytest.mark.parametrize("packed", [False, True])
 def test_cap_one_and_batched_experts_publish_the_same_files(tmp_path, monkeypatch, packed):
     """The cap-one path now prefetches. Its bytes equal an inline encode without any worker."""
-    from tests.test_pact_campaign_wire_fp8 import expert_source
+    from tests.dag_fixtures.pact_campaign_wire_fp8 import expert_source
 
     run, units, _ = expert_source(tmp_path, packed)
     threads, prepare = set(), wire._prepare_chunk
@@ -1074,7 +1074,7 @@ def test_one_weighted_input_stays_within_its_charge(tmp_path, monkeypatch):
     """Three output-weighted slices of one tensor share its metric. Real prepared tensors, distinct live storage."""
     from safetensors.torch import save_file
     from tessera.export import ActivationSource
-    from tests.test_pact_campaign_wire_fp8 import FMT, partition_members
+    from tests.dag_fixtures.pact_campaign_wire_fp8 import FMT, partition_members
     from torch.utils._pytree import tree_iter
 
     rows, cols, gen = 96, 256, torch.Generator().manual_seed(73)
@@ -1137,7 +1137,7 @@ def test_wire_room_counts_the_spare_blocks_and_keeps_an_eighth_free(monkeypatch)
 
 
 def test_every_producer_path_asks_for_the_second_input(tmp_path, monkeypatch):
-    from tests.test_pact_campaign_wire_fp8 import expert_source
+    from tests.dag_fixtures.pact_campaign_wire_fp8 import expert_source
 
     run, *_ = expert_source(tmp_path, False)
     asked = []
@@ -1217,7 +1217,7 @@ def test_the_last_leaf_of_an_input_dies_before_the_next_load(monkeypatch):
 @pytest.fixture
 def pqx_catalog(tmp_path):
     from prismaquant.digests import file_sha256hex
-    from tests import test_pqx_stage1_pricing as pq
+    from tests.dag_fixtures import pqx_stage1_pricing as pq
 
     pool, records = pq.cache.PqxCache(tmp_path), {}
     for name in "abcd":
