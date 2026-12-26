@@ -204,8 +204,9 @@ def test_stage1_checks_pool_declarations_and_pinned_size(tmp_path):
                 stage1_wire_catalog(dict(wire_shard=ref), tmp_path, plan)
 
 
-def prices(root, units, costs, **options):
-    pin = write(root, "costs.json", codec.encoded(dict(per_unit=costs, token_scope="all")))
+def prices(root, units, costs=None, *, pin=None, **options):
+    if pin is None:
+        pin = write(root, "costs.json", codec.encoded(dict(per_unit=costs, token_scope="all")))
     spec = dict(lane="pqx", units=units, sensitivity=[pin], **options)
     ref = assemble_prices(spec, root, root)
     return read_pin(root, read_pin(root, ref)["schedule"])

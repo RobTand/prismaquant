@@ -36033,10 +36033,26 @@ Sparse shards still price only their requested members. Each probe projects the 
 The up branch stays fixed. The calculation includes the block's clamps and any pre-down route weight.
 Weight-only and joint activation prices each use their own change inside SiLU. Other projections keep the linear score.
 
-Stage 1 checks decoded rows before publishing prices. It uses the pinned Stage 0 input Gram when available.
-It uses Euclidean norms for missing metrics and joint null rows. It rejects nonfinite values, dead-row leaks, collapse, negative cosine and relative error above 2.
-The negligible norm threshold is `1e-8` times the source RMS row norm.
-Passing cells keep the same fields, including the independent URTQ1 escape verdict for Stage 3.
+Stage 1 records `gate_estimator=swiglu_finite_delta_v1`. Shard joins and prices check this field.
+The separate PQX receipt pool identifies its linear score as `linear_pool_v1`.
+
+Stage 1 checks all decoded formats together. Each wave loads one pinned Stage 0 input Gram per digest.
+The check rejects nonfinite values and leaks from dead rows. The dead-row threshold is `1e-8` times the RMS source row norm.
+With a Gram, the check flags a row when its squared error exceeds ten times the mean source row energy in that metric.
+B2 prices smaller errors, including low-rate rows with a near-zero render.
+For joint null rows and unweighted head or embedding rows, the Euclidean check flags a lost row, negative cosine or relative error above 2.
+For PQX without a Gram, it flags a lost row, squared error above 20 times the mean source row energy,
+or negative cosine with squared error above that mean.
+
+CPU calibration on 2026-12-26 used the 2,331 v89 wires from layers 5, 20, 30, 37 and 39.
+Their maximum H-error ratio was 4.51. The four damaged v88 gate wires had ratios from 62.30 to 716.98.
+The 146 stored DSV4.1 cells had a maximum Euclidean ratio of 17.61. Two encoder-admitted cells exceeded 10.
+The commands and results are in `r2-wires/{command,stdout}` and `r2-replay/{command,stdout,urtq}` under
+`/mnt/shared/flux-jobs/dsv41-urtq1-campaign-20261225/integration/pq-issue-6363-logs/`.
+
+On the PQX lane, only a failed check adds `wire_health` to a cell. The encoder's `guard` stays independent.
+Stage 1b prefers a clean render. Stage 3 records either failure in `row_collapse_escapes` and removes that candidate.
+On lanes without a cell escape, a failed check stops Stage 1.
 
 **Stage 1 B2 precision and per-sequence rows (URTQ step 3).** `_weight_delta`
 subtracts in FP32 only for an FP32 render (both trellis families) and keeps the
@@ -36163,7 +36179,7 @@ least-squares passes refit the scales. `encode_urtq_gated_ffn` encodes a dense
 gated FFN after the zero-byte `ffn_anticluster_permutation` of its hidden units.
 Open: no campaign stage applies that permutation or captures near-miss Grams.
 
-`row_collapse_guard` is the one owner of the collapse limits. The encoder applies
+`row_collapse_guard` alone sets the URTQ1 rate-dependent collapse limits. The encoder applies
 it to its stored render, and Stage 1 (`pqx_wires`) to each URTQ1 encoder and fold
 render. A verdict with reasons keeps the cell out of the allocation:
 `assemble_pqx_prices` drops it and records it in `row_collapse_escapes`, so the

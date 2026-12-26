@@ -22,7 +22,7 @@ class Stage1Space(NamedTuple):
         if not (device or host):
             return self
         return self._replace(host=self.host + host, decode=self.decode + device,
-                             score=self.score + device if self.score else 0, score_host=host)
+                             score=self.score + device if self.score else 0, score_host=self.score_host + host)
 
     def check(self, callback):
         decode = reserve_allocation(callback, "Stage 1 wire decode", cpu_bytes=self.host,
@@ -130,7 +130,10 @@ def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack
     if sequence_rows is not None:
         renders += sum(sequence_rows.retained_bytes(w.shape[0]) for w in weights.values())
         score += 8 * STAGE1_TILE_ELEMENTS
-    return Stage1Space(renders, host, decode, score)
+    # A variable wave retains all its renders through the check and the score.
+    if graph_bytes:
+        score = max(score, health if cuda else health + capture)
+    return Stage1Space(renders, host, decode, score, capture if graph_bytes and cuda else 0)
 
 
 def stage1_waves(spaces, guard, *, single=False):

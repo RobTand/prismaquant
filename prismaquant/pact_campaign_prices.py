@@ -7,6 +7,7 @@ from math import isclose, isfinite, prod
 from .commingling_receipt import load_commingling_penalties
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, is_sha256hex
 from .pact_campaign_io import (
+    GATE_ESTIMATOR,
     Wave2CRecords, campaign_experts, catalog_roles, cell_attests_launch, pin, pinned_bytes, read_pin, recorded_wave2c, recorded_wave2c_runtime,
     require, require_campaign_runtime, require_plan_serving_image, role_digest, sensitivity_shards_digest, source_model_accounting, write,
 )
@@ -104,7 +105,8 @@ def _cost_table_with_policy(spec, base, receipt, *, replay_recipe=None, plan=Non
                     "B2 decode_always_a16 differs from spec")
         current = (measurement_protocol(doc), current_batch, current_decode_a16)
         require(protocol in (None, current), "B2 components used different probes")
-        require_one_weight_delta(contracts, doc, "B2 components used different probes")
+        require_one_weight_delta(contracts, doc, "B2 components used different probes",
+                                 gate_estimator=None if historical else GATE_ESTIMATOR)
         protocol = current
         if not historical:
             formats = {fmt for name, choices in doc["per_unit"].items() if name not in EMBEDDING_OWNERS for fmt in choices}
@@ -479,7 +481,7 @@ def _apply_pqx_zero_visit_prior(units, costs, visits, routing_mass, unrouted, sp
     return dict(beta=prior_beta, source=_ZERO_VISIT_PRIOR_SOURCE, units=provenance_units)
 
 
-def assemble_pqx_prices(spec, base, output):
+def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
     """The PQX lane: URTQ1, native FP8, BF16 and legacy EXL3 (mul1/RTQ1) rows, all priced by measured B2."""
     from .urtq_spec import is_urtq_format_name, parse_urtq_format_name
     from .pqx_spec import NATIVE_LEAF_FORMATS, pqx_check_partition, parse_exl3_format_name
@@ -510,7 +512,8 @@ def assemble_pqx_prices(spec, base, output):
                                                               "sequence_batch")))
         if "k_probes" in doc:
             draw += measurement_protocol(doc)
-            require_one_weight_delta(contracts, doc, "different PQX B2 draw or token_scope")
+            require_one_weight_delta(contracts, doc, "different PQX B2 draw or token_scope",
+                                     gate_estimator=gate_estimator)
         require(protocol in (None, draw), "different PQX B2 draw or token_scope")
         protocol = draw
         doc_visits = doc.get("sequences_with_gradient")
@@ -542,11 +545,14 @@ def assemble_pqx_prices(spec, base, output):
                         else extended_assignment_rate(fmt, compat_profile, tokens).k if fmt.startswith("EXL3_EXT_")
                         else parse_exl3_format_name(fmt))
                 native = is_urtq_format_name(fmt)
-                if native:  # B2 is second order and does not see a collapsed output row.
+                if native:
                     require("guard" in row, f"{name}/{fmt}: an URTQ1 price row without its row-collapse verdict")
-                    if row["guard"]["reasons"]:
-                        escapes.setdefault(name, {})[fmt] = row["guard"]
-                        continue
+                guard = row["guard"] if native and row["guard"]["reasons"] else {}
+                if msg := row.get("wire_health"):
+                    guard = dict(guard, wire_health=msg)
+                if guard:
+                    escapes.setdefault(name, {})[fmt] = guard
+                    continue
                 require_b2_measurement(row)
                 b2 = row["b2"]
                 require(type(b2) in (int, float) and isfinite(b2) and b2 >= 0 and row.get("shape", shape) == shape,

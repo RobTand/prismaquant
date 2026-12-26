@@ -56,9 +56,12 @@ def _swiglu_taps(dense, stacks, modules, priced):
 
     def silu(owner):
         fn = getattr(owner, "act_fn", None)
-        return silu_activation(fn) or fn is torch.nn.functional.silu or (
-            fn is None and type(owner).__name__ == "SharedExpert"
-            and type(owner).__module__.endswith(".modeling_deepseek_v41"))
+        if fn is not None:
+            return silu_activation(fn) or fn is torch.nn.functional.silu
+        cls = type(owner)
+        return (cls.__module__.split(".")[-1], cls.__name__) in {
+            ("modeling_deepseek_v41", "SharedExpert"), ("modeling_lfm2_moe", "Lfm2MoeMLP"),
+            ("modeling_lfm2", "Lfm2MLP"), ("modeling_glm5_next", "Glm5NextTextExperts")}
 
     def limit(owner):
         return getattr(owner, "swiglu_limit", getattr(owner, "limit", None))
@@ -1605,7 +1608,8 @@ def _stage1_hessians(plan, spec, base, token_scope, names):
             data = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
             return data["hessian"].float().div_(max(int(data["count"]), 1))
 
-    return load, {n: bound or pin(root, ref).path.stat().st_size for n, ref in refs.items()}
+    sizes = {n: bound or pin(root, ref).path.stat().st_size for n, ref in refs.items()}
+    return load, sizes, {n: ref["sha256"] for n, ref in refs.items()}
 
 
 def stage1_wires(rosters, base, plan, diags=None):
@@ -1683,10 +1687,10 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
     from .campaign_tier_store import hca_binder
     from .hardware_tiers import capability, planes, scratch_tiers
     from .pact_campaign_io import campaign_json
-    from .pact_campaign_io import stage1_sequence_batch
+    from .pact_campaign_io import GATE_ESTIMATOR, stage1_sequence_batch
     from importlib.util import find_spec
     from .memory_management import release_streamed_anchor_allocator_cache, reserve_allocation
-    from .pact_campaign_wire import campaign_rosters, render_groups, scored_wires
+    from .pact_campaign_wire import _check_renders, campaign_rosters, render_groups, scored_wires
     from .pact_campaign_workspace import stage1_space, stage1_waves, reserve_stage1_wave
     from .pact_planning_contracts import completion_logit_mask, stage1_decode_always_a16, stage1_token_scope
     from .sequence_group_plan import batch_row_ranges, mask_targets, plan_sequence_groups
@@ -1726,8 +1730,8 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
     fit, fit_mask = stage1_fit_draw(spec, base, device, plan)
     seq_rows = {}
     token_scope = stage1_token_scope(spec, fit_mask is not None)
-    hessian, entry_bytes = _stage1_hessians(plan, spec, base, token_scope,
-                                           (m for _, _, members, _ in rosters for m in members))
+    hessian, entry_bytes, gram_keys = _stage1_hessians(
+        plan, spec, base, token_scope, (m for _, _, members, _ in rosters for m in members))
     decode_always_a16 = stage1_decode_always_a16(spec, fit_mask is not None)
     logit_mask = completion_logit_mask(fit_mask, fit.shape) if token_scope == "completion" else None
     folders, sigma_fold = {}, spec.get("fold_sigma", "full")
@@ -1958,7 +1962,7 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
 
     cells_by_shard = [defaultdict(dict) for _ in rosters]
     identities = [{} for _ in rosters]
-    def decode(i, aliases, names, role_views=None):
+    def decode(i, aliases, names, sources, role_views=None):
         # The views of an installed layer: a streamed layer has new storage at each install.
         _, block, _, _ = rosters[i]
         root, catalog = wires[i]
@@ -1970,12 +1974,17 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
                 cells_by_shard[i][member].update(candidates)
             if not selected:
                 return {}
+        sources.update(selected)
         rendered, cells = scored_wires(selected, aliases, root, catalog, plan["source_keys"], identities[i], role_views,
-                                       **({"hessians": hessian} if entry_bytes.keys() & selected.keys() else {}),
+                                       check_health=False,
                                        **({"fold": folders[i]} if folders else {}))
         for member, candidates in cells.items():
             cells_by_shard[i][member].update(candidates)
         return rendered
+
+    def check_wave(sources, renders, cells):
+        _check_renders(sources, renders, hessian if gram_keys.keys() & sources.keys() else None,
+                       gram_keys=gram_keys, pqx_cells=cells if plan.get("lane") == "pqx" else None)
 
     # A fixed-only job walks every layer, so the initialization audit covers the whole source.
     count = config.num_hidden_layers
@@ -1986,7 +1995,10 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
         try:
             for i, aliases, names in fixed_work:
                 if layer_of[i] == layer:
-                    decode(i, aliases, names)
+                    # A fixed frame has one format. Release its renders before the next reservation.
+                    sources = {}
+                    check_wave(sources, decode(i, aliases, names, sources), cells_by_shard[i])
+                    del sources
         finally:
             if layer < count:
                 release(layer)
@@ -2112,20 +2124,23 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
                         list(replica_windows(drain, windows, replicas, devices, stop=stop))
                         continue
                     reserve_wave(wave, lambda guard: guard.check)
-                    renders, role_views = {}, {}
+                    renders, role_views, sources = {}, {}, {}
                     menus = {member: [] for i, (_, block, members, _) in enumerate(rosters)
                              if layer_of[i] == layer and block["module"] not in fixed for member in members}
                     progress(f"layer {layer}: decode {len(wave)} groups of physical wires")
                     for i, aliases, names in wave:
-                        rendered = decode(i, aliases, names, role_views)
+                        rendered = decode(i, aliases, names, sources, role_views)
                         renders.update(rendered)
                         for member in names:  # A fold alias is scored only where its fold exists.
                             menus[member].extend(a for a in aliases if not is_fold(a) or (member, a) in rendered)
                     del role_views, rendered  # No reference may outlive the wave's renders.
+                    wave_cells = {n: cells_by_shard[i][n] for i, _, names in wave for n in names}
+                    check_wave(sources, renders, wave_cells)
+                    del sources
                     progress(f"layer {layer}: decoded {len(renders)} renders")
                     rows_at = B2Rows(len(fit), spec["k_probes"]) if folders else None
                     scores, counts = score(windows, renders, menus, maxima, lambda r: r.taps_at.get(layer, ({}, []))[0],
-                                           [layer, {n: cells_by_shard[i][n] for i, _, names in wave for n in names}] if peers else None,
+                                           [layer, wave_cells] if peers else None,
                                            unrouted=unrouted, sequence_rows=rows_at,
                                            structures=member_structures, rank_k=rank_k, profile=profile,
                                            batch=call_batch(layer, count, batch), unscored=unscored,
@@ -2214,7 +2229,7 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
                 **({} if logit_mask is None else {"completion_tokens": int(logit_mask.sum())}),
                 **({} if configured_batch == default_batch else {"sequence_batch": configured_batch}),
                 **({"decode_always_a16": True} if decode_always_a16 else {}),
-                probe_distribution="rademacher", components=["W", "A", "WA"],
+                probe_distribution="rademacher", components=["W", "A", "WA"], gate_estimator=GATE_ESTIMATOR,
                 **weight_delta_fields(fmt for menu in cells.values() for fmt in menu), **cost_ref)
             cost_ref["sensitivity"] = write(directory, "sensitivity.json", codec.encoded(cost))
         manifest = dict(block=name, start=start, end=end, inputs=sub_spec, **observation,

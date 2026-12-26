@@ -1399,6 +1399,8 @@ def native_renders(weights, formats):
 
 
 HEALTH_TILE_ELEMENTS = 1 << 20
+MAX_ROW_H_ENERGY_RATIO = 10.0
+MAX_ROW_PQX_ENERGY_RATIO = 20.0
 
 
 def health_tile_rows(rows, cols, weighted):
@@ -1406,14 +1408,16 @@ def health_tile_rows(rows, cols, weighted):
     return max(1, min(rows if weighted else rows // 4, HEALTH_TILE_ELEMENTS // cols))
 
 
-def _wire_health(name, fmt, weight, render, hessian=None, max_row_rel_l2=2.0):
-    """Check rows in FP32. A joint null row still has to pass in Euclidean space."""
+def _wire_health(name, fmt, weight, render, hessian=None, *, pqx=False):
+    """Return a diagnostic for a damaged render. Check joint null rows in Euclidean space."""
     import torch
 
     rows, cols = weight.shape
     if hessian is not None:
         require(hessian.shape == (cols, cols), f"{name}: wrong Stage 0 Hessian shape")
         hessian = hessian.to(device=weight.device, dtype=torch.float32)
+        # Reduce first so validation needs no Gram-sized temporary.
+        require(torch.stack(torch.aminmax(hessian)).isfinite().all(), f"{name}: non-finite Stage 0 Hessian")
 
     def metrics(w, r, hw, hr):
         dot = lambda a, b: (a * b).sum(1)
@@ -1432,10 +1436,12 @@ def _wire_health(name, fmt, weight, render, hessian=None, max_row_rel_l2=2.0):
     finite = values.isfinite().all(0)
     values.nan_to_num_(0, 0, 0)
     # Compare squared norms against (1e-8 * RMS source row norm)^2 in each metric.
-    tol = values[0].mean() * 1e-16
+    mean = values[0].mean()
+    tol = mean * 1e-16
     weighted = torch.zeros_like(finite)
     if hessian is not None:
-        htol = values[4].clamp_min(0).mean() * 1e-16
+        mean = values[4].clamp_min(0).mean()
+        htol = mean * 1e-16
         weighted = ~finite | (values[4] > htol) | (values[5] > htol)
         tol = torch.where(weighted, htol, tol)
         values = torch.where(weighted, values[4:], values[:4])
@@ -1444,41 +1450,57 @@ def _wire_health(name, fmt, weight, render, hessian=None, max_row_rel_l2=2.0):
     live = ~dead & ~collapsed
     cos = cross / torch.where(live, ref.clamp_min(0).sqrt() * actual.clamp_min(0).sqrt(), 1)
     rel = (err.clamp_min(0) / torch.where(dead, 1, ref)).sqrt()
-    bad = ~finite | (dead ^ collapsed) | (live & ((cos < 0) | (rel > max_row_rel_l2)))
+    # B2 prices small H errors, including sign changes on near-zero low-rate rows.
+    if pqx and hessian is None:
+        distortion = ((cos < 0) & (err > mean)) | (err > MAX_ROW_PQX_ENERGY_RATIO * mean)
+    else:
+        distortion = (cos < 0) | (rel > 2)
+    bad = ~finite | (dead & ~collapsed) | torch.where(
+        weighted, err > MAX_ROW_H_ENERGY_RATIO * mean, ~dead & (collapsed | distortion))
     if count := int(bad.sum()):
         severity = rel.masked_fill(dead, torch.finfo(rel.dtype).max).masked_fill(~finite, torch.inf)
         worst = severity.masked_fill(~bad, -1).argmax().item()
         mode = "H-weighted" if weighted[worst] else "unweighted"
         reason = ("non-finite" if not finite[worst] else "dead-row leak" if dead[worst] else
-                  "row collapse" if collapsed[worst] else "sign-flip" if cos[worst] < 0 else "rel_l2 blowup")
+                  "row collapse" if collapsed[worst] else "sign-flip" if cos[worst] < 0 else
+                  "rel_l2 blowup" if rel[worst] > 2 else "row energy blowup")
         cosine = f"{float(cos[worst]):.7g}" if live[worst] and finite[worst] else "undefined"
         relative = f"{float(rel[worst]):.7g}" if not dead[worst] and finite[worst] else "undefined"
-        raise ValueError(f"{name}/{fmt} {mode} wire health: row={worst} {reason}, cos={cosine}, "
-                         f"rel_l2={relative}, unhealthy={count}/{rows}")
+        return (f"{name}/{fmt} {mode} wire health: row={worst} {reason}, cos={cosine}, "
+                f"rel_l2={relative}, unhealthy={count}/{rows}")
 
 
-def _check_renders(weights, renders, hessians):
-    """Check each physical render once, including candidates for a Stage 3 escape."""
-    by_unit = defaultdict(dict)
+def _check_renders(weights, renders, hessians, *, gram_keys=None, pqx_cells=None):
+    """Check all physical renders of a wave with one device Gram at a time."""
+    groups, owners = defaultdict(dict), {}
     for (name, fmt), render in renders.items():
-        by_unit[name].setdefault(id(render), (fmt, render))
+        key = owners.setdefault(gram_keys.get(name), name) if gram_keys is not None else name
+        groups[key].setdefault((name, id(render)), []).append(fmt)
 
-    def check(name, hessian):
-        for fmt, render in by_unit[name].values():
-            _wire_health(name, fmt, weights[name], render, hessian)
+    def check(owner, hessian):
+        if hessian is not None:
+            hessian = hessian.to(weights[owner].device)
+        for (name, _), aliases in groups[owner].items():
+            fmt = aliases[0]
+            msg = _wire_health(name, fmt, weights[name], renders[name, fmt], hessian, pqx=pqx_cells is not None)
+            if msg:
+                if pqx_cells is None:
+                    raise ValueError(msg)
+                for alias in aliases:
+                    pqx_cells[name][alias]["wire_health"] = msg
 
     if callable(hessians):
-        with closing(_prefetch_chunks(by_unit, hessians, "cpu")) as entries:
-            for name, hessian in zip(by_unit, entries, strict=True):
+        with closing(_prefetch_chunks(groups, hessians, "cpu")) as entries:
+            for name, hessian in zip(groups, entries, strict=True):
                 check(name, hessian)
                 del hessian
     else:
-        for name in by_unit:
+        for name in groups:
             check(name, (hessians or {}).get(name))
 
 
 def scored_wires(weights, formats, root, catalog, source_keys, identities, role_views=None, *, exl3_backend=None,
-                 fold=None, hessians=None):
+                 fold=None, hessians=None, check_health=True):
     """Read and decode each verified role once in the current wave, in first-use order.
 
     A PQX menu (trellis names, their Stage 1b fold aliases and native names) never reaches the Tessera reader."""
@@ -1492,7 +1514,8 @@ def scored_wires(weights, formats, root, catalog, source_keys, identities, role_
             for name, row in source.items():
                 merged[name] |= row
         renders.update(native)
-        _check_renders(weights, renders, hessians)
+        if check_health:
+            _check_renders(weights, renders, hessians, pqx_cells=merged)
         return renders, merged
     import torch
     from tessera.tensor_digest import tensor_identity
@@ -1562,5 +1585,6 @@ def scored_wires(weights, formats, root, catalog, source_keys, identities, role_
             for fmt in aliases:
                 renders[name, fmt] = render
                 cells[name][fmt] = dict(shape=list(weights[name].shape), wire_sha256=wire_sha)
-    _check_renders(weights, renders, hessians)
+    if check_health:
+        _check_renders(weights, renders, hessians)
     return renders, cells

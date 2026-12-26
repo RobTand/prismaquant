@@ -1555,7 +1555,7 @@ def join_stage1(spec, base, output, *, final_output=None):
              for b in blocks for unit in b["members"]}
     from .pact_campaign_plan import requested_formats
     from .pact_continuous_surface import observation_lower, require_b2_measurement, measurement_protocol, require_one_weight_delta
-    from .pact_campaign_io import role_digest
+    from .pact_campaign_io import GATE_ESTIMATOR, role_digest
 
     emb = plan.get("embedding", {})
     lookup = emb.get("owner") if "formats" in emb else None
@@ -1646,7 +1646,7 @@ def join_stage1(spec, base, output, *, final_output=None):
     docs, owners, contracts = [], {}, {}
     has_expected_batch = batch != default_batch
     def add_cost(ref, doc):
-        require_one_weight_delta(contracts, doc, "B2 shards mix weight-delta precision contracts")
+        require_one_weight_delta(contracts, doc, "B2 shards mix weight-delta precision contracts", gate_estimator=GATE_ESTIMATOR)
         recorded_batch = doc.get("sequence_batch")
         valid_batch = ((type(recorded_batch) is int and recorded_batch == batch)
                        if has_expected_batch else "sequence_batch" not in doc)

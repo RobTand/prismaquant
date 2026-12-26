@@ -123,9 +123,11 @@ def weight_delta_contracts(doc):
     return {fmt: contracts[fmt] for fmt in formats}
 
 
-def require_one_weight_delta(seen, doc, message):
+def require_one_weight_delta(seen, doc, message, *, gate_estimator):
     """Shards of one decision may price different formats (a head menu, a body menu); a format they share has one
-    precision contract. ``seen`` accumulates ``{format: contract}`` over the shards."""
+    precision contract. All formats share the gate estimator for the draw."""
+    if doc.get("gate_estimator") != gate_estimator:
+        raise ValueError(f"{message}: missing or different gate_estimator")
     for fmt, contract in weight_delta_contracts(doc).items():
         if seen.setdefault(fmt, contract) != contract:
             raise ValueError(message)

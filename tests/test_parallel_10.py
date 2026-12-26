@@ -908,9 +908,8 @@ def test_b2_rows_merge_checks_folds_reads_an_iterator_once_and_keeps_zero_keys()
 
 # --- R2: Stage 1b with peers, and what each device is charged for
 
-@pytest.fixture
-def folded_case(stage1_case, put):  # noqa: F811
-    """One dense URTQ1 shard with its Stage 1b fold, over the same teacher and draw."""
+def _urtq_case(stage1_case, put, *, fold):
+    """One dense URTQ1 shard with a fold or a native alternative."""
     from prismaquant import pact_stage1b, urtq_spec
     from prismaquant.pqx_cache import PqxCache
     from prismaquant.pqx_pool import CacheKey
@@ -936,9 +935,12 @@ def folded_case(stage1_case, put):  # noqa: F811
 
         def __call__(self, name):
             return x.T @ x / len(x), torch.ones(rows).double()
-    topology = put("fold-topology", dict(blocks=[dict(module=case.dense, members=[case.dense], candidate_formats=[[A4, A4]])]))
+    menu = [A4] if fold else [A4, "FP8_E4M3"]
+    topology = put("fold-topology", dict(blocks=[dict(module=case.dense, members=[case.dense], candidate_formats=[[f, f] for f in menu])]))
     plan = put("fold-plan", case.plan | dict(lane="pqx", topology_sha256=topology["sha256"]))
-    spec = case.request("dense", None) | dict(topology=topology, plan_inputs=plan, encoder_capture={})
+    spec = case.request("dense", None) | dict(topology=topology, plan_inputs=plan)
+    if fold:
+        spec["encoder_capture"] = {}
     spec.pop("wire_shard")
     record = dict(cache_key=asdict(key), file=key.path, size=cache.get(key)["size"], sha256=cache.entry_digests(key)[0])
     shard = dict(inputs=spec, pools=[str(case.root / "pool")], catalog={A4: {case.dense: record}})
@@ -946,8 +948,32 @@ def folded_case(stage1_case, put):  # noqa: F811
 
     def run(name, peers=0, **more):
         folds = lambda plan, fit, wires, scope: {0: pact_stage1b.Folder(cache, Metric(), "full")}
-        return case.run("dense", name, peers, folds=folds, **changes | more)
+        return case.run("dense", name, peers, folds=folds if fold else None, **changes | more)
     return SimpleNamespace(run=run, rows=rows, weight=weight, case=case)
+
+
+@pytest.fixture
+def folded_case(stage1_case, put):  # noqa: F811
+    return _urtq_case(stage1_case, put, fold=True)
+
+
+def test_stage1_pqx_escapes_only_the_flipped_row_candidate(stage1_case, put):  # noqa: F811
+    from prismaquant.pact_campaign_io import campaign_json, read_pin
+    from tests.test_pqx_stage1_pricing import prices
+
+    case = _urtq_case(stage1_case, put, fold=False)
+    case.weight[1].mul_(-.3 / 1.1)
+    result = case.run("damaged")
+    root, name = stage1_case.root / "damaged", stage1_case.dense
+    ref = campaign_json(result["shard.json"])["sensitivity"]
+    cells = read_pin(root, ref)["per_unit"][name]
+    assert not cells[A4]["guard"]["reasons"] and "row=1 sign-flip" in cells[A4]["wire_health"]
+    assert "wire_health" not in cells["FP8_E4M3"]
+    rows, cols = case.weight.shape
+    units = {name: dict(structure="dense", in_features=cols, out_features=rows)}
+    schedule = prices(root, units, pin=ref, compat_profile="extended")
+    assert schedule["row_collapse_escapes"] == {name: {A4: dict(wire_health=cells[A4]["wire_health"])}}
+    assert [option["assignment"] for block in schedule["blocks"] for option in block] == [{name: "FP8_E4M3"}]
 
 
 def storage(tensors):

@@ -330,7 +330,7 @@ def test_stage1_reads_renders_and_judges_an_urtq1_pool_entry(tmp_path):
     fmt = urtq_spec.format_urtq_name(4)
     catalog = {fmt: {"a": dict(cache_key=asdict(key), file=key.path, size=pin["size"])}}
     space = stage1_space({"a": weights["a"].bfloat16()}, catalog[fmt], cuda=True, sigma_bytes=0, graph_bytes=0)
-    renders, cells = pqx_wires(weights, [fmt], tmp_path, catalog)
+    renders, cells = scored_wires({"a": weights["a"]}, [fmt], tmp_path, catalog, {}, {})
     assert space.renders == renders["a", fmt].nbytes == 4 * 32 * 48
     assert space.decode >= 44 * 32 * 48 + urtq_spec.urtq_linear_bytes(48, 32, 4, has_bias=True).resident_bytes
     assert renders["a", fmt].dtype == torch.float32 and torch.equal(renders["a", fmt], _render(encoded))
@@ -338,16 +338,16 @@ def test_stage1_reads_renders_and_judges_an_urtq1_pool_entry(tmp_path):
     # The verdict of the encoder and of Stage 1 is one: the stand-in codes are random, so this cell escapes. The render of an
     # absent expert is discarded, not its verdict.
     guard = cells["a"][fmt]["guard"]
-    assert encoded.guard.escape and guard["reasons"] == list(encoded.guard.reasons)
-    assert guard["rel_frob"] == pytest.approx(encoded.guard.rel_frob, rel=1e-12)
+    assert encoded.guard.escape and guard == encoded.guard.record()
+    assert "wire health" in cells["a"][fmt].pop("wire_health")
     assert pqx_wires({"a": weights["a"]}, [fmt], tmp_path, catalog, header_only=True) == ({}, cells)
-    with pytest.raises(ValueError, match="wire health"):
-        scored_wires(weights, [fmt], tmp_path, catalog, {}, {})
     # A 100% relative error with positive cosine still gets the independent Stage 3 escape verdict.
     escaped, records = scored_wires({"a": renders["a", fmt] / 2}, [fmt], tmp_path, catalog, {}, {})
     assert torch.equal(escaped["a", fmt], _render(encoded))
     assert records["a"][fmt] == cells["a"][fmt] | dict(guard=dict(rel_frob=1., max_row_rel_frob=1., reasons=["rel_frob"]))
-    clean = scored_wires({"a": renders["a", fmt] * 1.01}, [fmt], tmp_path, catalog, {}, {})[1]["a"][fmt]["guard"]
+    clean_cell = scored_wires({"a": renders["a", fmt] * 1.01}, [fmt], tmp_path, catalog, {}, {})[1]["a"][fmt]
+    assert "wire_health" not in clean_cell
+    clean = clean_cell["guard"]
     assert clean["reasons"] == [] and clean["rel_frob"] == pytest.approx(0.01 / 1.01, rel=1e-3)
     wrong = {fmt: {"a": dict(catalog[fmt]["a"], cache_key=asdict(replace(key, rate=4.5)))}}
     with pytest.raises(ValueError):
