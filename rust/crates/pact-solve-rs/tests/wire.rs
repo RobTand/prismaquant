@@ -3,10 +3,6 @@ use serde_json::{Value, json};
 use std::io::{self, Read};
 use std::process::{Command, Output, Stdio};
 
-fn run(input: impl Read) -> Output {
-    run_env(input, None)
-}
-
 fn run_env(mut input: impl Read, threads: Option<&str>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pact-solve-rs"));
     command
@@ -45,13 +41,25 @@ fn request() -> Value {
 }
 
 fn response(req: &Value) -> Value {
-    let out = run(serde_json::to_vec(req).unwrap().as_slice());
+    reply(req, None).0
+}
+
+fn reply(req: &Value, threads: Option<&str>) -> (Value, Vec<u8>) {
+    let out = run_env(serde_json::to_vec(req).unwrap().as_slice(), threads);
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    serde_json::from_slice(&out.stdout).unwrap()
+    (serde_json::from_slice(&out.stdout).unwrap(), out.stdout)
+}
+
+fn invalid(req: &Value, name: &str) {
+    let out = run_env(serde_json::to_vec(req).unwrap().as_slice(), None);
+    assert_eq!(out.status.code(), Some(2), "accepted {name}");
+    assert!(out.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(error["code"], "invalid_request", "{name}");
 }
 
 #[test]
@@ -67,7 +75,7 @@ fn indexed_assignments_preserve_the_lexical_witness_and_reject_ambiguous_tables(
     let expected = response(&legacy);
     assert_eq!(expected["points"][0]["choices"], json!([1]));
     assert_eq!(response(&req), expected);
-    for (key, invalid) in [
+    for (key, value) in [
         ("/schema", legacy["schema"].clone()),
         ("/assignment_table", Value::Null),
         ("/assignment_table", json!([[["layer"]], ["B", "Z"]])),
@@ -81,12 +89,8 @@ fn indexed_assignments_preserve_the_lexical_witness_and_reject_ambiguous_tables(
         ("/blocks/0/0/assignment", json!([["layer", "Z"]])),
     ] {
         let mut bad = req.clone();
-        *bad.pointer_mut(key).unwrap() = invalid;
-        let out = run(serde_json::to_vec(&bad).unwrap().as_slice());
-        assert_eq!(out.status.code(), Some(2), "accepted {key}");
-        assert!(out.stdout.is_empty());
-        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
-        assert_eq!(error["code"], "invalid_request");
+        *bad.pointer_mut(key).unwrap() = value;
+        invalid(&bad, key);
     }
 }
 
@@ -168,16 +172,12 @@ fn folding_caps_the_total_cells_before_allocating_the_next_table() {
 fn goal_must_be_a_string() {
     let mut req = request();
     req["goal"] = json!({"frontier": null});
-    let out = run(serde_json::to_vec(&req).unwrap().as_slice());
-    assert_eq!(out.status.code(), Some(2));
-    assert!(out.stdout.is_empty());
-    let error: Value = serde_json::from_slice(&out.stderr).unwrap();
-    assert_eq!(error["code"], "invalid_request");
+    invalid(&req, "object goal");
 }
 
 #[test]
 fn oversized_frame_returns_a_structured_error() {
-    let out = run(io::repeat(b' ').take(256 * 1024 * 1024 + 1));
+    let out = run_env(io::repeat(b' ').take(256 * 1024 * 1024 + 1), None);
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
     let error: Value = serde_json::from_slice(&out.stderr).unwrap();
@@ -213,13 +213,7 @@ fn named_objects_reject_positional_arrays() {
                 .map(|key| slot[key].clone())
                 .collect(),
         );
-        let out = run(serde_json::to_vec(&req).unwrap().as_slice());
-        assert_eq!(
-            out.status.code(),
-            Some(2),
-            "accepted positional object at {pointer:?}"
-        );
-        assert!(out.stdout.is_empty());
+        invalid(&req, pointer);
     }
 }
 
@@ -240,25 +234,19 @@ fn batch(single: &Value, cases: &[Value]) -> Value {
     req
 }
 
-fn inline(single: &Value, case: &Value) -> Value {
+// Solve each case alone. Add only the index that the batch protocol requires.
+fn indexed(single: &Value, cases: &[Value]) -> Vec<Value> {
     let mut req = single.clone();
-    for key in CASE_KEYS {
-        req[key] = case[key].clone();
+    let mut expected = Vec::new();
+    for (i, case) in cases.iter().enumerate() {
+        for key in CASE_KEYS {
+            req[key] = case[key].clone();
+        }
+        let mut result = response(&req);
+        result["case_index"] = json!(i);
+        expected.push(result);
     }
-    req
-}
-
-// A batch reply is the single reply plus the index of the case that it solves.
-fn indexed(replies: &[Value]) -> Value {
-    replies
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let mut r = r.clone();
-            r["case_index"] = json!(i);
-            r
-        })
-        .collect()
+    expected
 }
 
 fn heterogeneous_cases(single: &Value) -> Vec<Value> {
@@ -292,16 +280,9 @@ fn batch_replies_equal_single_replies_for_any_thread_count() {
     }));
     single["limits"]["max_dominance_checks"] = json!(100);
     let cases = heterogeneous_cases(&single);
-    let expected: Vec<Value> = cases
-        .iter()
-        .map(|c| response(&inline(&single, c)))
-        .collect();
-    let statuses: Vec<_> = expected
-        .iter()
-        .map(|r| r["status"].as_str().unwrap())
-        .collect();
+    let expected = indexed(&single, &cases);
     for status in ["complete", "infeasible", "search_limit"] {
-        assert!(statuses.contains(&status), "{statuses:?}");
+        assert!(expected.iter().any(|r| r["status"] == status));
     }
     let mut outputs = Vec::new();
     for (threads, env) in [
@@ -318,16 +299,10 @@ fn batch_replies_equal_single_replies_for_any_thread_count() {
         if let Some(n) = threads {
             req["threads"] = json!(n);
         }
-        let out = run_env(serde_json::to_vec(&req).unwrap().as_slice(), env);
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let (doc, bytes) = reply(&req, env);
         assert_eq!(doc["schema"], "prismaquant.pact_solve.batch_result.v1");
-        assert_eq!(doc["results"], indexed(&expected));
-        outputs.push(out.stdout);
+        assert_eq!(doc["results"].as_array().unwrap(), &expected);
+        outputs.push(bytes);
     }
     assert!(outputs.windows(2).all(|w| w[0] == w[1]));
 }
@@ -339,13 +314,10 @@ fn batch_coverage_errors_equal_single_replies() {
     single["prices"] = json!([[0, 0]]);
     single["blocks"][0][1]["needs"] = json!([0]);
     let cases = heterogeneous_cases(&single);
-    let expected: Vec<Value> = cases
-        .iter()
-        .map(|c| response(&inline(&single, c)))
-        .collect();
+    let expected = indexed(&single, &cases);
     assert!(expected.iter().any(|r| r["status"] == "coverage_error"));
     let doc = response(&batch(&single, &cases));
-    assert_eq!(doc["results"], indexed(&expected));
+    assert_eq!(doc["results"].as_array().unwrap(), &expected);
 }
 
 #[test]
@@ -353,7 +325,6 @@ fn batch_requests_refuse_invalid_shapes() {
     let single = request();
     let cases = heterogeneous_cases(&single);
     let good = batch(&single, &cases[..2]);
-    let mut invalid = Vec::new();
     for (pointer, value) in [
         ("/cases", json!([])),
         (
@@ -367,7 +338,7 @@ fn batch_requests_refuse_invalid_shapes() {
     ] {
         let mut req = good.clone();
         *req.pointer_mut(pointer).unwrap() = value;
-        invalid.push((pointer.to_string(), req));
+        invalid(&req, pointer);
     }
     for (key, value) in [
         ("threads", json!(0)),
@@ -377,30 +348,19 @@ fn batch_requests_refuse_invalid_shapes() {
     ] {
         let mut req = good.clone();
         req[key] = value;
-        invalid.push((key.to_string(), req));
+        invalid(&req, key);
     }
     let mut extra = good.clone();
     extra["cases"][0]["threads"] = json!(1);
-    invalid.push(("case field".into(), extra));
-    for key in ["threads", "cases"] {
+    invalid(&extra, "case field");
+    for (key, value) in [("threads", json!(1)), ("cases", json!([cases[0]]))] {
         let mut req = single.clone();
-        req[key] = json!(if key == "threads" {
-            json!(1)
-        } else {
-            json!([cases[0]])
-        });
-        invalid.push((format!("v1 {key}"), req));
+        req[key] = value;
+        invalid(&req, key);
     }
     let mut missing = single.clone();
     missing.as_object_mut().unwrap().remove("baseline");
-    invalid.push(("v1 without baseline".into(), missing));
-    for (name, req) in invalid {
-        let out = run(serde_json::to_vec(&req).unwrap().as_slice());
-        assert_eq!(out.status.code(), Some(2), "accepted {name}");
-        assert!(out.stdout.is_empty());
-        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
-        assert_eq!(error["code"], "invalid_request", "{name}");
-    }
+    invalid(&missing, "v1 without baseline");
     let out = run_env(serde_json::to_vec(&good).unwrap().as_slice(), Some("0"));
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());

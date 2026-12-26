@@ -6,59 +6,44 @@ use crate::{
 use anyhow::Result;
 use std::{cmp::Ordering, rc::Rc};
 
-// One leaf per varying run in logical name order. All rows at a given depth
-// have the same occupied leaves. Updates copy only the path to a changed digit.
-#[derive(Clone, Debug)]
+// Each run owns disjoint bits in a word, from most to least significant.
+// Rows at one depth have the same tree shape, even for zero digits.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Code {
     Digit(usize),
     Split(Rc<[Code; 2]>),
 }
-impl Default for Code {
-    fn default() -> Self {
-        Self::Digit(0)
-    }
-}
-impl Ord for Code {
-    fn cmp(&self, other: &Self) -> Ordering {
-        match (self, other) {
-            (Self::Digit(a), Self::Digit(b)) => a.cmp(b),
-            (Self::Split(a), Self::Split(b)) if Rc::ptr_eq(a, b) => Ordering::Equal,
-            (Self::Split(a), Self::Split(b)) => a.cmp(b),
-            (Self::Digit(_), _) => Ordering::Less,
-            (_, Self::Digit(_)) => Ordering::Greater,
-        }
-    }
-}
-impl PartialOrd for Code {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl PartialEq for Code {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-impl Eq for Code {}
-
+type Words = [(usize, usize)];
 impl Code {
-    pub fn set(&mut self, width: usize, i: usize, value: usize) {
-        if width == 1 {
-            *self = Self::Digit(value);
-            return;
+    pub fn set_many(&self, lo: usize, hi: usize, words: &Words) -> Self {
+        if words.is_empty() {
+            return self.clone();
         }
-        if matches!(self, Self::Digit(_)) {
-            *self = Self::Split(Rc::default());
-        }
-        let Self::Split(pair) = self else {
-            unreachable!()
+        let [left, right] = match self {
+            Self::Digit(v) if hi == lo + 1 => return Self::Digit(v | words[0].1),
+            Self::Digit(_) => &[Self::Digit(0), Self::Digit(0)],
+            Self::Split(pair) => pair.as_ref(),
         };
-        let mid = width / 2;
-        let [left, right] = Rc::make_mut(pair);
-        if i < mid {
-            left.set(mid, i, value)
-        } else {
-            right.set(width - mid, i - mid, value)
+        let mid = (lo + hi) / 2;
+        let (a, b) = words.split_at(words.partition_point(|w| w.0 < mid));
+        Self::Split(Rc::new([
+            left.set_many(lo, mid, a),
+            right.set_many(mid, hi, b),
+        ]))
+    }
+    pub fn compare(&self, other: &Self, lo: usize, hi: usize, a: &Words, b: &Words) -> Ordering {
+        if a.is_empty() {
+            return self.cmp(other);
+        }
+        match (self, other) {
+            (Self::Digit(x), Self::Digit(y)) if hi == lo + 1 => (x | a[0].1).cmp(&(y | b[0].1)),
+            (Self::Split(x), Self::Split(y)) if !Rc::ptr_eq(x, y) => {
+                let mid = (lo + hi) / 2;
+                let n = a.partition_point(|w| w.0 < mid);
+                x[0].compare(&y[0], lo, mid, &a[..n], &b[..n])
+                    .then_with(|| x[1].compare(&y[1], mid, hi, &a[n..], &b[n..]))
+            }
+            _ => a.cmp(b),
         }
     }
     pub fn digits(&self, out: &mut [usize]) {
@@ -77,25 +62,18 @@ impl Code {
 pub struct Row {
     pub sums: Values,
     pub code: Code,
-    pub peaks: Values,
+    pub peaks: Rc<Values>,
+    pub choice: usize,
 }
 impl Row {
     fn coord(&self, j: usize) -> &Z {
-        if j < self.sums.len() {
-            &self.sums[j]
-        } else {
-            &self.peaks[j - self.sums.len()]
-        }
+        self.sums
+            .get(j)
+            .unwrap_or_else(|| &self.peaks[j - self.sums.len()])
     }
 }
 fn lowbit(i: usize) -> usize {
     i & i.wrapping_neg()
-}
-fn compress(rows: &[Row], j: usize) -> Vec<&Z> {
-    let mut v: Vec<_> = rows.iter().map(|r| r.coord(j)).collect();
-    v.sort_unstable();
-    v.dedup();
-    v
 }
 // One inclusive (y, z) prefix minimum. Only touched cells need to be reset between CDQ cuts.
 struct Sweep {
@@ -108,9 +86,12 @@ impl Sweep {
     fn new(rows: &[Row], axes: &[usize]) -> Self {
         let mut coordinates = vec![[0; 3]; rows.len()];
         for (column, &j) in (3 - axes.len()..3).zip(axes) {
-            let sorted = compress(rows, j);
-            for (r, c) in rows.iter().zip(&mut coordinates) {
-                c[column] = sorted.binary_search(&r.coord(j)).unwrap() + 1;
+            let mut sorted: Vec<_> = rows.iter().map(|r| r.coord(j)).zip(0usize..).collect();
+            sorted.sort_unstable_by_key(|x| x.0);
+            for (rank, ties) in sorted.chunk_by(|a, b| a.0 == b.0).enumerate() {
+                for &(_, i) in ties {
+                    coordinates[i][column] = rank + 1;
+                }
             }
         }
         let height = coordinates.iter().map(|c| c[1]).max().unwrap();
@@ -144,15 +125,15 @@ impl Sweep {
     // Split the same canonical survivors as the reference. Each right row queries a nonempty left half.
     fn cdq(
         &mut self,
-        mut group: Vec<usize>,
+        mut ids: Vec<usize>,
         budget: &mut Budget,
         depth: usize,
     ) -> Result<Vec<usize>> {
-        if group.len() < 2 {
-            return Ok(group);
+        if ids.len() < 2 {
+            return Ok(ids);
         }
-        let mut right = group.split_off(group.len() / 2);
-        let mut left = self.cdq(group, budget, depth)?;
+        let mut right = ids.split_off(ids.len() / 2);
+        let mut left = self.cdq(ids, budget, depth)?;
         let mut by_x = left.clone();
         by_x.sort_unstable_by_key(|&r| self.coordinates[r][0]);
         let mut queries = right.clone();
@@ -246,13 +227,16 @@ pub fn skyline(
     budget: &mut Budget,
     depth: usize,
     prior: Option<usize>,
+    compare: impl Fn(&Row, &Row) -> Ordering,
 ) -> Result<Vec<Row>> {
-    rows.sort_unstable();
+    rows.sort_unstable_by(compare);
     let Some(first) = rows.first() else {
         return Ok(rows);
     };
     let common_peaks = rows.iter().all(|r| r.peaks == first.peaks);
-    axes.extend(first.sums.len()..first.sums.len() + first.peaks.len());
+    if !common_peaks {
+        axes.extend(first.sums.len()..first.sums.len() + first.peaks.len());
+    }
     axes.retain(|&j| rows.iter().any(|r| r.coord(j) != first.coord(j)));
     let mut sweep =
         (common_peaks && (2..=3).contains(&axes.len())).then(|| Sweep::new(&rows, &axes));
@@ -322,12 +306,13 @@ mod tests {
             .rev()
             .map(|(p, code)| Row {
                 sums: p[..3].iter().copied().map(Z::Small).collect(),
-                peaks: p[3..].iter().copied().map(Z::Small).collect(),
+                peaks: Rc::new(p[3..].iter().copied().map(Z::Small).collect()),
+                choice: 0,
                 code: Code::Digit(code),
             })
             .collect();
         let mut budget = Budget::new(&limits, Z::Small(0));
-        let kept = skyline(rows, vec![1, 2], &mut budget, 0, Some(0)).unwrap();
+        let kept = skyline(rows, vec![1, 2], &mut budget, 0, Some(0), Row::cmp).unwrap();
         assert_eq!(
             kept.into_iter().map(|r| r.code).collect::<Vec<_>>(),
             expected
@@ -355,10 +340,11 @@ mod tests {
         .map(|(i, v)| Row {
             sums: v.into_iter().map(Z::Small).collect(),
             code: Code::Digit(i),
-            peaks: Values::new(),
+            peaks: Rc::default(),
+            choice: 0,
         })
         .collect();
-        let codes: Vec<_> = skyline(rows, vec![1, 2, 3], &mut budget, 0, Some(0))
+        let codes: Vec<_> = skyline(rows, vec![1, 2, 3], &mut budget, 0, Some(0), Row::cmp)
             .unwrap()
             .into_iter()
             .map(|r| r.code)

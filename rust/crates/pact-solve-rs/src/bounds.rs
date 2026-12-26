@@ -331,125 +331,170 @@ impl Relaxation<'_> {
     }
 }
 
-// Moves with the same resource delta remove exactly the same excess for
-// every gap. Only the first move by (loss, block, code, option) can win.
-type Move<'a> = (Z, usize, &'a Digits, usize);
+// A tournament over menus. Each subtree bounds the size of any move on
+// each axis. Outside those bounds the cut is constant, even as gaps move.
 type Rank<'a> = (Fraction, Reverse<Z>, usize, &'a Digits, usize);
-fn rank<'a>(gaps: &[Z], factors: &[Z], delta: &[Z], key: &Move<'a>) -> Option<Rank<'a>> {
-    let (loss, i, code, a) = key;
-    let cut = if gaps.iter().all(|g| g <= &ZERO) {
-        if loss >= &ZERO || gaps.iter().zip(delta).any(|(g, d)| g + d > ZERO) {
-            return None;
-        }
-        Z::Small(1)
-    } else {
-        gaps.iter()
-            .zip(delta)
-            .zip(factors)
-            .fold(ZERO, |v, ((g, d), k)| {
-                &v + &(&(g.max(&ZERO) - &(g + d).max(ZERO)) * k)
-            })
-    };
-    // A larger cut leaves less excess. The common initial excess cancels.
-    (cut > ZERO).then(|| {
-        (
-            Fraction(loss.clone(), cut.clone()),
-            Reverse(cut),
-            *i,
-            *code,
-            *a,
-        )
-    })
-}
+// Equal resource menus share the cut for each (old, new) pair.
+type Moves = BTreeMap<(usize, usize), BTreeSet<(Z, usize)>>;
 struct Repair<'a> {
+    chosen: Vec<usize>,
+    group: Vec<usize>,
+    leaves: Vec<(usize, Option<Moves>)>,
     fold: &'a Fold<'a>,
     axes: &'a [usize],
     factors: Values,
-    groups: BTreeMap<Values, BTreeSet<Move<'a>>>,
-    spread: Values,
+    spread: Vec<Values>,
+    winner: Vec<Option<Rank<'a>>>,
     gaps: Values,
-    ranked: BTreeSet<Rank<'a>>,
 }
 impl<'a> Repair<'a> {
-    fn new(fold: &'a Fold<'a>, axes: &'a [usize], room: &[Z], chosen: &[usize]) -> Self {
-        let factors = units(room.iter().map(Z::big))
-            .into_iter()
-            .map(Z::from)
-            .collect();
-        let mut spread: Values = smallvec::smallvec![Z::Small(1);axes.len()];
-        for o in fold.menus.iter().flatten() {
-            for (limit, &j) in spread.iter_mut().zip(axes) {
-                if *limit < o.sums[j] {
-                    *limit = o.sums[j].clone();
-                }
+    fn new(fold: &'a Fold<'a>, axes: &'a [usize], room: &[Z]) -> Self {
+        let mut classes = BTreeMap::new();
+        let mut group = Vec::new();
+        let mut leaves = Vec::new();
+        for (i, m) in fold.menus.iter().enumerate() {
+            let key: Vec<_> = m.iter().map(|o| &o.sums[1..]).collect();
+            let id = *classes.entry(key).or_insert(leaves.len());
+            if id == leaves.len() {
+                leaves.push((i, None));
+            } else {
+                leaves[id].1 = Some(Moves::new());
             }
+            group.push(id);
         }
-        let mut r = Self {
+        let n = leaves.len().next_power_of_two();
+        let mut spread = vec![zeros(axes.len()); 2 * n];
+        // Folded prices are nonnegative. A minimum bound of one also
+        // detects a change of feasibility when an axis has zero spread.
+        for (s, &(i, _)) in spread[n..].iter_mut().zip(&leaves) {
+            let high = maxima(fold.menus[i].iter().map(|o| &o.sums));
+            *s = axes
+                .iter()
+                .map(|&j| high[j].clone().max(Z::Small(1)))
+                .collect();
+        }
+        for i in (1..n).rev() {
+            spread[i] = maxima(spread[2 * i..2 * i + 2].iter());
+        }
+        Self {
             fold,
+            group,
+            leaves,
+            chosen: vec![],
+            axes,
             spread,
             gaps: Values::new(),
-            ranked: BTreeSet::new(),
-            axes,
-            factors,
-            groups: BTreeMap::new(),
-        };
-        for (i, &a) in chosen.iter().enumerate() {
-            r.update(i, a, true);
+            winner: vec![None; 2 * n],
+            factors: units(room.iter().map(Z::big))
+                .into_iter()
+                .map(Z::from)
+                .collect(),
         }
-        r
     }
 
     fn update(&mut self, i: usize, old: usize, add: bool) {
+        let Some(moves) = &mut self.leaves[self.group[i]].1 else {
+            return;
+        };
         let menu = &self.fold.menus[i];
-        let base = &menu[old].sums;
         for (a, o) in menu.iter().enumerate().filter(|(a, _)| *a != old) {
-            let delta = self
-                .axes
-                .iter()
-                .map(|&j| &o.sums[j] - &base[j])
-                .collect::<Values>();
-            let key = (&o.sums[0] - &base[0], i, &o.code, a);
-            if add && self.gaps.is_empty() {
-                self.groups.entry(delta).or_default().insert(key);
-                continue;
-            }
-            let group = self.groups.entry(delta.clone()).or_default();
-            let before = group.first().cloned();
+            let key = (&o.sums[0] - &menu[old].sums[0], i);
+            let set = moves.entry((old, a)).or_default();
             if add {
-                group.insert(key);
+                set.insert(key);
             } else {
-                group.remove(&key);
-            }
-            if !self.gaps.is_empty() && before.as_ref() != group.first() {
-                let score = |key: &Move<'a>| rank(&self.gaps, &self.factors, &delta, key);
-                if let Some(old) = before.as_ref().and_then(score) {
-                    self.ranked.remove(&old);
+                set.remove(&key);
+                if set.is_empty() {
+                    moves.remove(&(old, a));
                 }
-                self.ranked.extend(group.first().and_then(score));
-            }
-            if group.is_empty() {
-                self.groups.remove(&delta);
             }
         }
     }
 
-    fn fast(&mut self, gaps: &[Z]) -> Option<(usize, usize)> {
-        // Folded sums are nonnegative. Beyond one maximum move in either
-        // direction, the cut is constant. Only changed menus need new ranks.
-        let clipped: Values = gaps
-            .iter()
-            .zip(&self.spread)
-            .map(|(g, s)| g.min(s).clone().max(&ZERO - s))
-            .collect();
-        if clipped != self.gaps {
-            self.gaps = clipped;
-            self.ranked = self
-                .groups
+    fn best(&self, id: usize, gaps: &[Z]) -> Option<Rank<'a>> {
+        let feasible = gaps.iter().all(|g| g <= &ZERO);
+        let rank = |i: usize, a: usize| {
+            let menu = &self.fold.menus[i];
+            if a == self.chosen[i] {
+                return None;
+            }
+            let base = &menu[self.chosen[i]].sums;
+            let o = &menu[a];
+            let loss = &o.sums[0] - &base[0];
+            let after = |g: &Z, j: usize| g + &(&o.sums[j] - &base[j]);
+            let cut = if feasible {
+                if loss >= ZERO || gaps.iter().zip(self.axes).any(|(g, &j)| after(g, j) > ZERO) {
+                    return None;
+                }
+                Z::Small(1)
+            } else {
+                gaps.iter()
+                    .zip(self.axes)
+                    .zip(&self.factors)
+                    .fold(ZERO, |v, ((g, &j), k)| {
+                        let d = g.max(&ZERO) - &after(g, j).max(ZERO);
+                        if d == ZERO { v } else { &v + &(&d * k) }
+                    })
+            };
+            (cut > ZERO).then(|| (Fraction(loss, cut.clone()), Reverse(cut), i, &o.code, a))
+        };
+        let (i, moves) = &self.leaves[id];
+        if let Some(moves) = moves {
+            moves
                 .iter()
-                .filter_map(|(d, m)| rank(&self.gaps, &self.factors, d, m.first()?))
-                .collect();
+                .filter_map(|(&(_, a), set)| rank(set.first()?.1, a))
+                .min()
+        } else {
+            (0..self.fold.menus[*i].len())
+                .filter_map(|a| rank(*i, a))
+                .min()
         }
-        self.ranked.first().map(|&(_, _, i, _, a)| (i, a))
+    }
+
+    fn refresh(&mut self, node: usize, lo: usize, hi: usize, dirty: usize, gaps: &[Z]) {
+        if lo >= self.leaves.len() {
+            return;
+        }
+        if !(lo..hi).contains(&dirty)
+            && !self.gaps.is_empty()
+            && self
+                .gaps
+                .iter()
+                .zip(gaps)
+                .zip(&self.spread[node])
+                .all(|((a, b), s)| a == b || a.min(b) >= s || a.max(b) <= &(&ZERO - s))
+        {
+            return;
+        }
+        self.winner[node] = if hi == lo + 1 {
+            self.best(lo, gaps)
+        } else {
+            let mid = (lo + hi) / 2;
+            self.refresh(node * 2, lo, mid, dirty, gaps);
+            self.refresh(node * 2 + 1, mid, hi, dirty, gaps);
+            let children = &self.winner[2 * node..2 * node + 2];
+            children.iter().flatten().min().cloned()
+        };
+    }
+
+    fn fast(&mut self, gaps: &[Z], chosen: &[usize], dirty: usize) -> Option<(usize, usize)> {
+        if self.gaps.is_empty() {
+            self.leaves
+                .iter_mut()
+                .filter_map(|l| l.1.as_mut())
+                .for_each(Moves::clear);
+            for (i, &a) in chosen.iter().enumerate() {
+                self.update(i, a, true);
+            }
+            self.chosen = chosen.to_vec();
+        } else if self.chosen[dirty] != chosen[dirty] {
+            self.update(dirty, self.chosen[dirty], false);
+            self.update(dirty, chosen[dirty], true);
+            self.chosen[dirty] = chosen[dirty];
+        }
+        self.refresh(1, 0, self.winner.len() / 2, self.group[dirty], gaps);
+        self.gaps = Values::from_iter(gaps.iter().cloned());
+        self.winner[1].as_ref().map(|&(_, _, i, _, a)| (i, a))
     }
 
     #[cfg(test)]
@@ -592,7 +637,7 @@ impl<'a> Bounds<'a> {
                 .iter()
                 .fold(unpaid[i + 1].clone(), |s, o| s | &o.needs);
         }
-        let peaks = maxima(f.menus.iter().flatten().map(|o| &o.peaks));
+        let peaks = maxima(f.req.blocks.iter().flatten().map(|o| &o.peaks));
         let mut s = Self {
             fold: f,
             axes,
@@ -649,6 +694,7 @@ impl<'a> Bounds<'a> {
             clock = std::time::Instant::now();
         };
         let weights = lp.prices(&low, &self.high[0][0]);
+        drop(lp.records);
         lap(&mut self.phases[0]);
         self.duals = weights
             .iter()
@@ -674,6 +720,7 @@ impl<'a> Bounds<'a> {
             v
         };
         let mut best_seed = None;
+        let mut repair = Repair::new(f, &self.axes, &self.room);
         for (s, seed) in lp.seeds.iter().enumerate() {
             let mut price = Pricing::new(f, seed);
             if inactive && f.gaps(&price.vector).iter().all(|g| g <= &ZERO) {
@@ -686,7 +733,8 @@ impl<'a> Bounds<'a> {
                 .iter()
                 .enumerate()
                 .fold(0, |h, (i, &a)| h ^ fingerprint(i, a));
-            let mut repair = Repair::new(f, &self.axes, &self.room, seed);
+            repair.gaps.clear();
+            let mut dirty = 0;
             for step in 0..=2 * f.menus.len() {
                 let candidates = seen.entry(hash).or_default();
                 if candidates
@@ -706,12 +754,11 @@ impl<'a> Bounds<'a> {
                 if step == 2 * f.menus.len() {
                     break;
                 }
-                let Some((i, a)) = repair.fast(&gaps) else {
+                let Some((i, a)) = repair.fast(&gaps, &price.chosen, dirty) else {
                     break;
                 };
                 let old = price.chosen[i];
-                repair.update(i, old, false);
-                repair.update(i, a, true);
+                dirty = i;
                 price.change(f, i, a);
                 hash ^= fingerprint(i, old) ^ fingerprint(i, a);
                 edits[s].push((i, a));
@@ -876,8 +923,8 @@ mod tests {
         }
     }
 
-    fn request(rng: &mut Lcg, ranks: usize, scale: i128) -> String {
-        let blocks: Vec<_> = (0..2 + rng.next(4))
+    fn request(rng: &mut Lcg, ranks: usize, scale: i128, count: u64) -> String {
+        let blocks: Vec<_> = (0..count)
             .map(|i| {
                 (0..2 + rng.next(4))
                     .map(|k| {
@@ -905,24 +952,55 @@ mod tests {
     }
 
     #[test]
+    fn unequal_menus_cross_clipping_and_feasibility_boundaries() {
+        let mut req: Request = serde_json::from_str(&request(&mut Lcg(7), 1, 1, 5)).unwrap();
+        let cases = req.cases().unwrap();
+        let case = &cases[0];
+        let mut f = Fold::new(&req, case, &mut Budget::new(&case.limits, ZERO)).unwrap();
+        for (i, menu) in f.menus.iter_mut().enumerate() {
+            menu.truncate(2);
+            let size = if i == 0 { 1000 } else { 1 };
+            for (k, o) in menu.iter_mut().enumerate() {
+                let k = k as i128;
+                o.sums = [k * (i as i128 + 1), size * k, size * (1 - k), 0]
+                    .map(Z::Small)
+                    .into();
+            }
+        }
+        let mut chosen = vec![1; f.menus.len()];
+        let mut repair = Repair::new(&f, &[1, 2], &zeros(2));
+        assert_eq!(repair.leaves.len(), 2);
+        let limits = [
+            1100, 1000, 999, 40, 2, 1, 0, -1, -2, -40, -999, -1000, -1100,
+        ];
+        for wire in limits {
+            for time in limits {
+                let g = [wire, time].map(Z::Small);
+                assert_eq!(repair.fast(&g, &chosen, 1), repair.exact(&g, &chosen));
+                chosen[1] ^= 1;
+            }
+        }
+    }
+
+    #[test]
     fn fast_repair_picks_the_exact_move() {
         for seed in 0..400u64 {
             let mut rng = Lcg(seed);
             let ranks = 1 + rng.next(3) as usize;
             let scale = [1, 1, 3, 1 << 40, 1 << 100][rng.next(5) as usize];
-            let mut req: Request = serde_json::from_str(&request(&mut rng, ranks, scale)).unwrap();
+            let count = 2 + rng.next(4);
+            let mut req: Request =
+                serde_json::from_str(&request(&mut rng, ranks, scale, count)).unwrap();
             let cases = req.cases().unwrap();
             req.validate().unwrap();
             let mut budget = Budget::new(&cases[0].limits, ZERO);
             let f = Fold::new(&req, &cases[0], &mut budget).unwrap();
             let bounds = Bounds::new(&f, false);
             let mut chosen = vec![0; f.menus.len()];
-            let mut repair = Repair::new(&f, &bounds.axes, &bounds.room, &chosen);
+            let mut repair = Repair::new(&f, &bounds.axes, &bounds.room);
             for _ in 0..40 {
                 let i = rng.next(chosen.len() as u64) as usize;
-                repair.update(i, chosen[i], false);
                 chosen[i] = rng.next(f.menus[i].len() as u64) as usize;
-                repair.update(i, chosen[i], true);
                 let mut gaps = f.gaps(&f.price(&chosen).vector);
                 for g in &mut gaps {
                     // Mix true gaps with ties at zero, small offsets and values beyond i128.
@@ -933,19 +1011,11 @@ mod tests {
                         _ => g.clone(),
                     };
                 }
-                if !repair.gaps.is_empty() {
-                    let current = repair.gaps.clone();
-                    assert_eq!(
-                        repair.fast(&current),
-                        repair.exact(&current, &chosen),
-                        "cached seed {seed}"
-                    );
+                let previous = repair.gaps.clone();
+                for g in [&previous, &gaps].into_iter().filter(|v| !v.is_empty()) {
+                    let expected = repair.exact(g, &chosen);
+                    assert_eq!(repair.fast(g, &chosen, i), expected, "seed {seed}");
                 }
-                assert_eq!(
-                    repair.fast(&gaps),
-                    repair.exact(&gaps, &chosen),
-                    "seed {seed}"
-                );
             }
         }
     }

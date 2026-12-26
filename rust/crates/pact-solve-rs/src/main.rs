@@ -7,7 +7,7 @@ mod skyline;
 use anyhow::{Result, ensure};
 use bounds::Bounds;
 use indexmap::IndexMap;
-use integer::{Values, ZERO, plus, zeros};
+use integer::{ZERO, plus, zeros};
 use model::{BATCH, Budget, Case, Counters, Fold, Goal, Mask, Point, Refusal, Request, maxima};
 use serde::Serialize;
 use skyline::{Code, Row, skyline};
@@ -15,6 +15,7 @@ use std::{
     fmt,
     io::{self, Read},
     num::NonZero,
+    rc::Rc,
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
@@ -58,8 +59,9 @@ fn search(req: &Request, case: &Case, b: &mut Budget) -> Result<Vec<Point>> {
     let n = f.menus.len();
     let seed = Row {
         sums: f.seed.clone(),
-        code: Code::default(),
-        peaks: zeros(2 * req.placement.fixed.len()),
+        code: Code::Digit(0),
+        peaks: Rc::new(zeros(2 * req.placement.fixed.len())),
+        choice: 0,
     };
     let mut front = IndexMap::from([((f.fixed.clone(), 0usize), vec![seed])]);
     for (i, menu) in f.menus.iter().enumerate() {
@@ -75,12 +77,12 @@ fn search(req: &Request, case: &Case, b: &mut Budget) -> Result<Vec<Point>> {
                 for (k, (o, (key, sums))) in menu.iter().zip(&moves).enumerate() {
                     b.extend(i, false)?;
                     let sums = plus(&old.sums, sums);
-                    let peaks: Values = old
-                        .peaks
-                        .iter()
-                        .zip(&o.peaks)
-                        .map(|(x, y)| x.max(y).clone())
-                        .collect();
+                    let mut peaks = old.peaks.clone();
+                    for (j, v) in req.blocks[i][k].peaks.iter().enumerate() {
+                        if v > &peaks[j] {
+                            Rc::make_mut(&mut peaks)[j] = v.clone();
+                        }
+                    }
                     if !bounds.fits(&sums, &peaks, i + 1) {
                         continue;
                     }
@@ -109,7 +111,8 @@ fn search(req: &Request, case: &Case, b: &mut Budget) -> Result<Vec<Point>> {
                     candidates[slot].push(Row {
                         sums,
                         peaks,
-                        code: f.extend(&old.code, i, k),
+                        code: old.code.clone(),
+                        choice: k,
                     });
                 }
             }
@@ -123,7 +126,26 @@ fn search(req: &Request, case: &Case, b: &mut Budget) -> Result<Vec<Point>> {
             } else {
                 (1..f.offset.len()).collect()
             };
-            let rows = skyline(rows, axes, b, i, Some(kept))?;
+            let compare = |x: &Row, y: &Row| {
+                x.sums
+                    .cmp(&y.sums)
+                    .then_with(|| {
+                        if x.choice == y.choice {
+                            return x.code.cmp(&y.code);
+                        }
+                        let (a, b) = (&menu[x.choice].code, &menu[y.choice].code);
+                        if f.ordered {
+                            x.code.cmp(&y.code).then_with(|| a.cmp(b))
+                        } else {
+                            x.code.compare(&y.code, 0, f.words(), a, b)
+                        }
+                    })
+                    .then_with(|| x.peaks.cmp(&y.peaks))
+            };
+            let mut rows = skyline(rows, axes, b, i, Some(kept), compare)?;
+            for r in &mut rows {
+                r.code = f.extend(&r.code, i, r.choice);
+            }
             kept += rows.len();
             front.insert(key, rows);
         }
@@ -140,7 +162,8 @@ fn search(req: &Request, case: &Case, b: &mut Budget) -> Result<Vec<Point>> {
                 terminal.push(Row {
                     sums: v,
                     code: r.code,
-                    peaks: Values::new(),
+                    peaks: Rc::default(),
+                    choice: 0,
                 });
             }
         }
@@ -160,7 +183,7 @@ fn search(req: &Request, case: &Case, b: &mut Budget) -> Result<Vec<Point>> {
                 axes.push(j + ranks);
             }
         }
-        skyline(terminal, axes, b, n, None)?
+        skyline(terminal, axes, b, n, None, Row::cmp)?
     };
     let mut points = Vec::new();
     for r in winners {
