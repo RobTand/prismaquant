@@ -24,6 +24,14 @@ from tests.dag_fixtures.pqx_export import export, tensors_of
 KINDS = dict(tp1="tp1", tp2="tp", ep2="ep", pp2="pp")
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _host_pqx_export_runtime_runner():
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("prismaquant.pact_campaign_io.CONTAINER_MARKERS", ())
+        mp.delenv("PACT_IMAGE_DIGEST", raising=False)
+        yield
+
+
 @pytest.fixture(scope="module", params=KINDS)
 def exported(request, tmp_path_factory):
     """``(topology, root, solved arm, release, record)``, priced with the pinned runtime contract."""

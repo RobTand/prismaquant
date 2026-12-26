@@ -24,6 +24,14 @@ CONFIG = TieredDPConfig(RUNGS, min_rung_q256=256, prior_beta=0)
 ROLES, ALL = (("gate", "up"), ("down",)), ("gate", "up", "down")
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _host_tiered_solve_runner():
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("prismaquant.pact_campaign_io.CONTAINER_MARKERS", ())
+        mp.delenv("PACT_IMAGE_DIGEST", raising=False)
+        yield
+
+
 def _losses(seed, experts, rungs=RUNGS):
     rng = random.Random(seed)
     weight = [10 ** rng.uniform(-2, 2) for _ in range(experts)]

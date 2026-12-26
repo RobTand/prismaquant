@@ -22,6 +22,14 @@ from tests.pqx_dsv41_fixtures import KV, MENU, RESERVE, assignment_of, campaign,
 SUFFIXES, STRIP = ("ext.trellis", "urtq1", "su", "sv"), dict(strip_suffixes=(".ffn.gate.bias_vl",))
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _host_pqx_export_runner():
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("prismaquant.pact_campaign_io.CONTAINER_MARKERS", ())
+        mp.delenv("PACT_IMAGE_DIGEST", raising=False)
+        yield
+
+
 def export(root, arm="tier-384", name="out", **change):
     pinned = lambda name: dict(path=name, sha256=sha((root / name).read_bytes()))
     solve_ref = pinned("solved/tiered_frontier.json")
