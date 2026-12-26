@@ -11,13 +11,13 @@ import re
 import sys
 import time
 from collections import OrderedDict
-from contextlib import closing
+from contextlib import ExitStack, closing
 from functools import partial
 from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from .digests import DIRECT_ASCII_INDENT2_LAX, IncrementalSha256, blake2b_16_hex, bytes_sha256hex
+from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_STRICT, IncrementalSha256, blake2b_16_hex, bytes_sha256hex
 
 from .layer_config import is_layer_config_meta_key
 from .artifact_registry import (
@@ -35,20 +35,20 @@ DEFAULT_CACHE_DIR = Path("/home/rob/dq-runs/prismaquant-validation-cache")
 MMLU_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 _VALIDATION_GRAPH_CONTEXT_ATTR = "_prismaquant_validation_graph_context"
 _VALIDATION_GRAPH_CONTEXT_MISSING = object()
-_VALIDATION_CUDA_GRAPH_REGISTRY = None
+_VALIDATION_CUDA_GRAPH_REGISTRY = {}  # device -> registry, so a replica never evicts the graphs of another device
 
 
-def _validation_cuda_graph_registry():
-    global _VALIDATION_CUDA_GRAPH_REGISTRY
-    if _VALIDATION_CUDA_GRAPH_REGISTRY is None:
-        from .kl_measurement import CUDAGraphRegistry
+def _validation_cuda_graph_registry(device=None):
+    from .kl_measurement import _CUDA_GRAPH_LOCK, CUDAGraphRegistry
 
-        _VALIDATION_CUDA_GRAPH_REGISTRY = CUDAGraphRegistry(
-            label="validation",
-            max_entries=4,
-            max_entries_env="PRISMAQUANT_VALIDATION_CUDA_GRAPH_CACHE_SIZE",
-        )
-    return _VALIDATION_CUDA_GRAPH_REGISTRY
+    with _CUDA_GRAPH_LOCK:
+        if (registry := _VALIDATION_CUDA_GRAPH_REGISTRY.get(str(device))) is None:
+            registry = _VALIDATION_CUDA_GRAPH_REGISTRY[str(device)] = CUDAGraphRegistry(
+                label="validation",
+                max_entries=4,
+                max_entries_env="PRISMAQUANT_VALIDATION_CUDA_GRAPH_CACHE_SIZE",
+            )
+    return registry
 
 
 def _validation_cuda_graph_enabled() -> bool:
@@ -67,7 +67,7 @@ def _validation_cuda_graph_run(label: str, model, fn, *args, **kwargs):
         device = next(model.parameters()).device
     except Exception:
         pass
-    return _validation_cuda_graph_registry().run(
+    return _validation_cuda_graph_registry(device).run(
         label,
         (id(model), _validation_graph_context(model)),
         fn,
@@ -122,9 +122,14 @@ def validate_artifact(
         "wikitext_max_window_tokens": _wikitext_window_limit(),
     }
     request = None
+    if shard is not None and shards is not None:
+        raise ValueError("a run measures one shard or joins all shards, not both")
     if shard is not None or shards is not None:
         model_sha, model_identity_scope = _sha256_model_reference(model_path)
+        active = bool(_active_assignment(_layer_config_to_assignment(config_payload)))
         request = {"layer_config_sha": config_sha, "model_sha": model_sha, "skip_end_kl": _skip_end_kl(),
+                   "metrics": ["ppl_wikitext"] + ["ppl_mmlu_acc"] * (int(n_mmlu_questions) > 0)
+                   + ["end_kl"] * (active and not _skip_end_kl()),
                    **{key: value for key, value in metric_options.items() if key != "device"}}
     if shards is not None:
         raw_metrics = _join_metrics(request, shards)
@@ -142,8 +147,11 @@ def validate_artifact(
             )
         )
         if part is not None:
-            from .quality_stage import replica, shard_record
-            return shard_record({"request": request, "metrics": part.metrics}, replica(device=device), part.units)
+            from .quality_stage import replica, runtime_identity, shard_record
+            return shard_record(
+                {"request": request, "metrics": part.metrics, "execution": part.execution, "runtime": runtime_identity(device),
+                 "parts": part.shard[1]},
+                replica(device=device), [*part.units, (f"eval_seconds:{part.shard[0]}", time.monotonic() - started)])
 
     metrics = {
         "ppl_wikitext": _finite_metric(raw_metrics, "ppl_wikitext"),
@@ -180,6 +188,10 @@ def validate_artifact(
         "metric_era": "2026-06-12-test-split",
         "wikitext_split": "test",
     }
+    if shards is not None:  # This process measured nothing. Report the facts of the replicas.
+        binding = shards[0]["binding"]
+        eval_meta.update(device=binding["runtime"]["device"], shard_runtime=binding["runtime"], shard_execution=binding["execution"])
+        metrics["eval_seconds"] = raw_metrics["eval_seconds"]
     for key in ("model_sha", "eval_split", "metric_era"):
         metrics[key] = eval_meta[key]
     metrics["eval_meta"] = eval_meta
@@ -229,10 +241,15 @@ def replica_run(replicas, map_fn=map):
 
 
 class _MetricShard:
-    """Score part ``(index, count)`` of each metric. A small population can leave this part without units."""
+    """Score part ``(index, count)`` of each metric. A small population can leave this part without units.
+
+    ``execution`` holds the facts that the backend resolved: the actual dtype and the render identity.
+    """
 
     def __init__(self, shard):
-        self.shard, self.metrics, self.units = shard, {}, []
+        from .quality_stage import checked_shard
+
+        self.shard, self.metrics, self.units, self.execution = checked_shard(shard), {}, [], {}
 
     def __call__(self, name, corpus, count, score):
         from .quality_stage import shard_ids
@@ -246,16 +263,38 @@ def _join_metrics(request, shards) -> dict:
     """Reduce the rows of all shards. An omitted metric keeps the value that the serial run gives it."""
     from .quality_stage import join_shards
 
-    if not shards or shards[0]["binding"].get("request") != request:
+    if not shards or DIRECT_ASCII_STRICT.encoded(shards[0]["binding"].get("request")) != DIRECT_ASCII_STRICT.encoded(request):
         raise ValueError("validation shards do not match this request")
-    counts = shards[0]["binding"]["metrics"]
-    if "ppl_wikitext" not in counts or ("ppl_mmlu_acc" in counts) != (request["n_mmlu_questions"] > 0):
-        raise ValueError("validation shards omit a requested metric")
-    rows = iter(join_shards([f"{name}:{i}" for name, row in counts.items() for i in range(row["count"])],
-                            shards[0]["binding"], shards))
+    binding = shards[0]["binding"]
+    counts, execution, runtime = (binding.get(key) or {} for key in ("metrics", "execution", "runtime"))
+    if counts.keys() != set(request["metrics"]):
+        raise ValueError(f"validation shards measured {sorted(counts)}, not the requested {sorted(request['metrics'])}")
+    if not isinstance(execution.get("dtype"), str) or "production_cache" not in execution or not runtime.get("device"):
+        raise ValueError("validation shards name no actual dtype, render or runtime")
+    _, seq_len, window_len = counts["ppl_wikitext"]["corpus"]
+    if not (type(seq_len) is type(window_len) is int and 2 <= seq_len <= max(request["n_wikitext_tokens"], 2)
+            and 2 <= window_len <= request["wikitext_max_window_tokens"]):
+        raise ValueError("validation shards have an invalid WikiText geometry")
+    windows = _wikitext_windows(seq_len, window_len)
+    expected = {"ppl_wikitext": len(windows), "ppl_mmlu_acc": request["n_mmlu_questions"], "end_kl": request["calib_n_samples"]}
+    for name, row in counts.items():
+        if type(row["count"]) is not int or row["count"] != expected[name]:
+            raise ValueError(f"validation shards hold {row['count']!r} units of {name}, not {expected[name]}")
+    if type(binding.get("parts")) is not int:
+        raise ValueError("validation shards name no part count")
+    sizes = {name: row["count"] for name, row in counts.items()} | {"eval_seconds": binding["parts"]}
+    rows = iter(join_shards([f"{name}:{i}" for name, size in sizes.items() for i in range(size)], binding, shards))
+    rows = {name: list(islice(rows, size)) for name, size in sizes.items()}
+    finite = lambda value: type(value) is float and math.isfinite(value)  # noqa: E731
+    if (any(len(row) != 2 or not finite(row[0]) or type(row[1]) is not int or row[1] != end - begin - 1
+            for row, (begin, end) in zip(rows["ppl_wikitext"], windows, strict=True))
+            or any(type(row) is not int or row not in (0, 1) for row in rows.get("ppl_mmlu_acc", ()))
+            or not all(map(finite, [*rows.get("end_kl", ()), *rows["eval_seconds"]]))):
+        raise ValueError("a validation shard has an invalid row")
     # Without an active assignment the end KL is zero by definition and no unit runs.
-    metrics = {"ppl_mmlu_acc": float("nan"), "end_kl": float("nan") if request["skip_end_kl"] else 0.0}
-    return metrics | {name: _REDUCERS[name](list(islice(rows, row["count"]))) for name, row in counts.items()}
+    metrics = {"ppl_mmlu_acc": float("nan"), "end_kl": float("nan") if request["skip_end_kl"] else 0.0,
+               "eval_seconds": math.fsum(rows.pop("eval_seconds"))}
+    return metrics | {name: _REDUCERS[name](values) for name, values in rows.items()}
 
 
 def _finite_metric(metrics: Mapping[str, Any], key: str) -> float:
@@ -329,9 +368,17 @@ def _compute_metrics(
         expected_source_binding = build_source_model_binding(
             source_root, dtype=torch_dtype,
         )
-        production_cache = _load_validation_production_cache(
+        production_cache, cache_sha256 = _load_validation_production_cache(
             expected_source_binding=expected_source_binding,
         )
+    if isinstance(run, _MetricShard):
+        renders = {}
+        run.execution = {"dtype": str(torch_dtype), "production_cache": None if production_cache is None else {
+            "index_sha256": cache_sha256,
+            "renders_sha256": DIRECT_ASCII_STRICT.sha256(
+                production_cache.assignment_file_digests(_active_assignment(assignment), renders))}}
+        if renders:
+            production_cache.bind_render_file_reads(renders)
     tokenizer = AutoTokenizer.from_pretrained(
         loading_path,
         cache_dir=str(cache_dir / "hf"),
@@ -425,13 +472,13 @@ def _torch_dtype(torch, dtype: str, device) -> Any:
 
 
 def _load_validation_production_cache(*, expected_source_binding: Mapping[str, Any]):
-    """Resolve one configured render for all metrics in a validation run."""
-    prod_cache_obj = None
+    """Resolve one configured render for all metrics in a validation run. Return it with the digest of its index."""
+    prod_cache_obj = digest = None
     prod_cache_path = os.environ.get("PRISMAQUANT_VALIDATION_PROD_CACHE")
     if prod_cache_path:
-        import pickle as _pickle
-        with open(prod_cache_path, "rb") as _fh:
-            prod_cache_obj = _pickle.load(_fh)
+        from .streamed_model_identity import read_production_cache_index
+
+        prod_cache_obj, digest = read_production_cache_index(prod_cache_path)
         prod_cache_obj.require_source_binding(
             expected_source_binding, where="validation production cache",
         )
@@ -441,7 +488,7 @@ def _load_validation_production_cache(*, expected_source_binding: Mapping[str, A
         lru_gb = float(os.environ.get("PRISMAQUANT_VALIDATION_PROD_CACHE_LRU_GB", "16"))
         if lru_gb > 0 and hasattr(prod_cache_obj, "enable_lru"):
             prod_cache_obj.enable_lru(int(lru_gb * 1024**3))
-    return prod_cache_obj
+    return prod_cache_obj, digest
 
 
 @contextlib.contextmanager
@@ -540,8 +587,7 @@ def _wikitext_ppl(
     max_window = _wikitext_window_limit() if max_window_tokens is None else max_window_tokens
     window_len = min(_model_context_length(model, tokenizer), max_window, seq_len)
     window_len = max(int(window_len), 2)
-    # A 1-token remainder window has no prediction targets.
-    windows = [(begin, min(begin + window_len, seq_len)) for begin in range(0, seq_len, window_len) if seq_len - begin > 1]
+    windows = _wikitext_windows(seq_len, window_len)
 
     def _loss_forward(model, input_ids, target_labels):
         return model(input_ids, labels=target_labels).loss
@@ -567,15 +613,22 @@ def _wikitext_ppl(
             # window is not overweighted by L / (L - 1).
             rows.append((float(loss.detach().float().item()), end - begin - 1))
             del loss, labels, window
-            if getattr(device, "type", None) == "cuda":
+            home = device if run is None else next(model.parameters()).device
+            if getattr(home, "type", None) == "cuda":
                 import gc
                 import torch
 
                 gc.collect()
-                torch.cuda.empty_cache()
+                with torch.cuda.device(home):
+                    torch.cuda.empty_cache()
         return rows
 
-    return _measure_units(run, "ppl_wikitext", [_ids_sha256(input_ids), window_len], len(windows), score, model)
+    return _measure_units(run, "ppl_wikitext", [_ids_sha256(input_ids), seq_len, window_len], len(windows), score, model)
+
+
+def _wikitext_windows(seq_len, window_len):
+    """The disjoint windows. A 1-token remainder window has no prediction targets."""
+    return [(begin, min(begin + window_len, seq_len)) for begin in range(0, seq_len, window_len) if seq_len - begin > 1]
 
 
 def _ids_sha256(ids) -> str:
@@ -1038,39 +1091,70 @@ def _sha256_model_reference(model_path: str) -> tuple[str, str]:
 _HASH_CHUNK_BYTES, _HASH_READS_AHEAD = 16 * 1024 * 1024, 8
 
 
+class _HashedFile:
+    """One descriptor for every read of a file, so that no digest mixes two files.
+
+    A hub snapshot names its files by symlinks. The link resolves once here, and the open follows no link.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.stream = open(os.open(os.path.realpath(path, strict=True), os.O_RDONLY | os.O_NOFOLLOW), "rb", buffering=0)
+        self.identity = self._signature(os.fstat(self.stream.fileno()))
+        self.size = self.identity[2]
+
+    @staticmethod
+    def _signature(stat):
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+    def require_unchanged(self):
+        if not self.identity == self._signature(os.fstat(self.stream.fileno())) == self._signature(os.stat(self.path)):
+            raise ValueError(f"model file changed while hashing: {self.path}")
+
+
 def _file_chunks(path: Path):
-    """The ``(path, offset, size, file size)`` reads of one file, in order."""
-    total = path.stat().st_size
-    return [(path, start, min(_HASH_CHUNK_BYTES, total - start), total) for start in range(0, total, _HASH_CHUNK_BYTES)]
+    """The ``(file, offset, size)`` reads of one open file, in order. The file itself ends them: check it, then close it."""
+    file = _HashedFile(path)
+    return [*((file, start, min(_HASH_CHUNK_BYTES, file.size - start)) for start in range(0, file.size, _HASH_CHUNK_BYTES)), file]
 
 
-def _read_chunk(path: Path, start: int, size: int, total: int) -> bytes:
-    with open(path, "rb") as f:
-        f.seek(start)
-        raw = f.read(size)
-        if len(raw) != size or os.fstat(f.fileno()).st_size != total:
-            raise ValueError(f"model file changed while hashing: {path}")
+def _read_chunk(file, start: int, size: int) -> bytes:
+    raw = os.pread(file.stream.fileno(), size, start)
+    while len(raw) < size and (more := os.pread(file.stream.fileno(), size - len(raw), start + len(raw))):
+        raw += more
+    if len(raw) != size:
+        raise ValueError(f"model file changed while hashing: {file.path}")
     return raw
 
 
 def _hash_chunks(chunks) -> str:
     """Read at most ``_HASH_READS_AHEAD`` chunks ahead on the IO engine. One digest consumes them in order."""
     from .campaign_tier_store import AsyncDoubleBufferedPrefetcher
-    from .io_engine import ENGINE
+    from .quality_stage import io_pool
 
-    h, chunks = IncrementalSha256(), enumerate(chunks)
-    with closing(AsyncDoubleBufferedPrefetcher(ENGINE.submit, slots=_HASH_READS_AHEAD)) as reads:
-        waiting = {}  # position -> literal bytes, or None for a read
+    h, chunks, files = IncrementalSha256(), enumerate(chunks), set()
+    with ExitStack() as scope:
+        scope.callback(lambda: [file.stream.close() for file in files])  # This runs after every read has ended.
+        submit = scope.enter_context(io_pool(_HASH_READS_AHEAD))
+        reads = scope.enter_context(closing(AsyncDoubleBufferedPrefetcher(submit, slots=_HASH_READS_AHEAD)))
+        waiting = {}  # position -> literal bytes, the end of a file, or None for a read
         def fill():
             for position, chunk in islice(chunks, _HASH_READS_AHEAD - len(waiting)):
-                waiting[position] = chunk if isinstance(chunk, bytes) else None
+                waiting[position] = None if isinstance(chunk, tuple) else chunk
+                if not isinstance(chunk, bytes):
+                    files.add(chunk[0] if isinstance(chunk, tuple) else chunk)
                 if waiting[position] is None:
                     reads.ahead(position, _read_chunk, *chunk)
         fill()
         while waiting:
             position = next(iter(waiting))
-            raw = waiting.pop(position)
-            h.update(reads.take(position) if raw is None else raw)
+            chunk = waiting.pop(position)
+            if isinstance(chunk, _HashedFile):
+                chunk.require_unchanged()
+                chunk.stream.close()
+                files.remove(chunk)
+            else:
+                h.update(reads.take(position) if chunk is None else chunk)
             fill()
     return h.hexdigest()
 
@@ -1122,12 +1206,12 @@ def _main_validate(argv: list[str]) -> int:
     ap.add_argument("--notes", default="")
     parts = ap.add_mutually_exclusive_group()
     parts.add_argument("--shard", help="Score part INDEX/COUNT of all windows, questions and samples. Needs --shard-out.")
-    parts.add_argument("--join", type=Path, nargs="+", help="Compute the metrics from all shard files. No model runs.")
+    parts.add_argument("--join", nargs="+", metavar="PATH[@SHA256]", help="Compute the metrics from all shard files. No model runs.")
     ap.add_argument("--shard-out", type=Path)
     args = ap.parse_args(argv)
     if (args.shard is None) != (args.shard_out is None):
         ap.error("--shard and --shard-out go together")
-    from .quality_stage import parse_shard, read_shard, write_shard
+    from .quality_stage import load_shard, parse_shard, write_shard
 
     metrics = validate_artifact(
         args.model,
@@ -1143,7 +1227,7 @@ def _main_validate(argv: list[str]) -> int:
         calib_seed=args.calib_seed,
         progress=args.progress,
         shard=None if args.shard is None else parse_shard(args.shard),
-        shards=None if args.join is None else [read_shard(path.read_bytes()) for path in args.join],
+        shards=None if args.join is None else [load_shard(path) for path in args.join],
     )
     if args.shard is not None:
         print(write_shard(args.shard_out, metrics))
