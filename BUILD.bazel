@@ -986,6 +986,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/digests",
         ":prismaquant/glm_source_derivative",
         ":prismaquant/joint_aura",
         ":prismaquant/model_profiles/__init__",
