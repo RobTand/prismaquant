@@ -1734,7 +1734,7 @@ def _family(spec, until):
     until = until or ("g3_measure" if family is g3_dag and not doc.get("comparisons") else targets[-1])
     require(until in targets, f"{until} is not a target of {schema}")
     raw, docs = (family.recipe if family else _recipe)(spec, until)
-    return raw, docs, partial(_graph, family=family), until, targets
+    return raw, docs, partial(_graph, family=family) if family else _graph, until, targets
 
 
 def run_campaign(spec, out, *, until=None, dry_run=False, backend=None, ledger=LEDGER, records=RECORDS):
