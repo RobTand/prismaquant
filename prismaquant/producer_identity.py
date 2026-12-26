@@ -10,7 +10,7 @@ from prismaquant.digests import LengthFramedSourceSha256, bytes_sha256hex
 from prismaquant.file_identity import _production_cache_files
 
 
-def producer_git_commit() -> str | None:
+def read_producer_git_commit(*, package_file: str | os.PathLike[str] = __file__) -> str | None:
     """Best-effort commit of the prismaquant tree this cost was computed by."""
     override = str(os.environ.get(
         "PRISMAQUANT_IDENTITY_GIT_COMMIT", ""
@@ -22,10 +22,10 @@ def producer_git_commit() -> str | None:
                 "64-character hexadecimal commit id"
             )
         return override
-    return producer_git_head_commit()
+    return read_producer_git_head_commit(package_file=package_file)
 
 
-def producer_git_head_commit() -> str | None:
+def read_producer_git_head_commit(*, package_file: str | os.PathLike[str] = __file__) -> str | None:
     """Best-effort ``git rev-parse HEAD`` of the package's checkout.
 
     The one owner of this recipe (PQ #1302): 5 s timeout, run from the package
@@ -34,28 +34,40 @@ def producer_git_head_commit() -> str | None:
     try:
         return subprocess.run(
             ["git", "rev-parse", "HEAD"],
-            cwd=Path(__file__).resolve().parent,
+            cwd=Path(package_file).resolve().parent,
             capture_output=True, text=True, timeout=5,
         ).stdout.strip() or None
     except Exception:
         return None
 
 
-def producer_package_sha256(package_root: Path | None = None) -> str:
+def read_producer_package_sha256(
+    package_root: Path | None = None,
+    *,
+    package_file: str | os.PathLike[str] = __file__,
+    hasher_cls=LengthFramedSourceSha256,
+) -> str:
     """Hash all producer files, including package data and model profiles.
 
     Hashing the whole package tree (rather than a hand-kept import list) keeps
     source identity fail-closed across every sibling module and data file.
     """
-    return _production_cache_source_profile(package_root)[0]
+    return read_producer_source_profile(
+        package_root, package_file=package_file, hasher_cls=hasher_cls
+    )[0]
 
 
-def _production_cache_source_profile(package_root: Path | None = None) -> tuple[str, dict[str, str]]:
+def read_producer_source_profile(
+    package_root: Path | None = None,
+    *,
+    package_file: str | os.PathLike[str] = __file__,
+    hasher_cls=LengthFramedSourceSha256,
+) -> tuple[str, dict[str, str]]:
     """Read each file once for the aggregate digest and the #2218 per-file checkpoint map."""
-    root = Path(package_root) if package_root is not None else Path(__file__).resolve().parent
+    root = Path(package_root) if package_root is not None else Path(package_file).resolve().parent
     if not root.is_dir():
         raise RuntimeError(f"production source identity cannot read package root {root}")
-    digest = LengthFramedSourceSha256()
+    digest = hasher_cls()
     digests: dict[str, str] = {}
     try:
         entries = _production_cache_files(root)

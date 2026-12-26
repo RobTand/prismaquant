@@ -5,12 +5,34 @@ import os
 import subprocess
 from pathlib import Path
 
-from .producer_identity import (  # noqa: F401 -- shared producer identity leaf
-    _production_cache_source_profile,
-    producer_git_commit,
-    producer_git_head_commit,
-    producer_package_sha256,
+from prismaquant.digests import LengthFramedSourceSha256
+
+from .producer_identity import (
+    read_producer_git_commit,
+    read_producer_git_head_commit,
+    read_producer_package_sha256,
+    read_producer_source_profile,
 )
+
+
+def producer_git_commit() -> str | None:
+    return read_producer_git_commit(package_file=__file__)
+
+
+def producer_git_head_commit() -> str | None:
+    return read_producer_git_head_commit(package_file=__file__)
+
+
+def producer_package_sha256(package_root: Path | None = None) -> str:
+    return read_producer_package_sha256(
+        package_root, package_file=__file__, hasher_cls=LengthFramedSourceSha256
+    )
+
+
+def _production_cache_source_profile(package_root: Path | None = None) -> tuple[str, dict[str, str]]:
+    return read_producer_source_profile(
+        package_root, package_file=__file__, hasher_cls=LengthFramedSourceSha256
+    )
 
 
 #: The sources whose bytes an AURA checkpoint's commit certifies: the cost

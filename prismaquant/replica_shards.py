@@ -48,8 +48,8 @@ def parse_shard(value):
 
 @cache
 def _package_sha256():
-    from .producer_identity import producer_package_sha256
-    return producer_package_sha256()
+    from .producer_identity import read_producer_package_sha256
+    return read_producer_package_sha256()
 
 
 def installed_version(name):
@@ -68,11 +68,11 @@ def runtime_identity(device="cpu", *, commit=None):
     The package digest also separates two uncommitted trees, and a tree without Git metadata.
     """
     import torch
-    from .producer_identity import producer_git_commit
+    from .producer_identity import read_producer_git_commit
 
     device = torch.device(device)
     cuda = device.type == "cuda" and torch.cuda.is_available()
-    return {"git_commit": commit or producer_git_commit(), "package_sha256": _package_sha256(),
+    return {"git_commit": commit or read_producer_git_commit(), "package_sha256": _package_sha256(),
             "torch": torch.__version__, "cuda": torch.version.cuda, "device": device.type,
             "cpu_arch": platform.machine(), "transformers": installed_version("transformers"),
             "tessera": installed_version("tessera-quant"), "compressed_tensors": installed_version("compressed-tensors"),
