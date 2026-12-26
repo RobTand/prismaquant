@@ -4,13 +4,17 @@ The facts come from the device, never from a host name. On unified memory the
 device and the host share one physical pool: a host copy frees nothing, so host
 RAM is never a spill tier there. Below a discrete device, pinned host RAM is the
 first tier. Storage tiers follow in their declared bandwidth order, and tiers of
-equal bandwidth share a plane slot by slot. The scratch store refuses network and
+equal bandwidth share a plane slot by slot. ``planes(weighted=True)`` also shares a
+plane between storage tiers of unequal bandwidth on separate links, in proportion to
+their rates. Memory never joins such a stripe. The scratch store refuses network and
 RAM file systems, except a tier declared ``rdma``: an NFS mount over RDMA, such as
 a RAM disk on another host. Never declare a ZFS export as a spill tier.
 """
 import math
 import mmap
+import os
 import shutil
+import time
 from collections import deque
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -30,6 +34,7 @@ class Tier(NamedTuple):
     numa_bind: Callable[[int, int], object] | None = None  # places the host buffers an rdma tier's reads fill
     host_fits: Callable[[int], bool] | None = None  # whether the host holds this many bytes of a directory's staging buffers
     max_bytes: float = math.inf  # cumulative byte ceiling across planes placed on this tier
+    hca: str | None = None  # the HCA that an rdma tier's bytes cross, when it is declared
 
 
 def scratch_tiers(cap, declared, *, fits, beside=(0, 0), headroom=0.10, binder=None):
@@ -68,8 +73,54 @@ def scratch_tiers(cap, declared, *, fits, beside=(0, 0), headroom=0.10, binder=N
     def disk_tier(d, hook):
         limit = d.get("max_bytes", math.inf)
         return Tier(d["path"], d.get("bytes_per_second", 0), admits_disk(d["path"], limit),
-                    d.get("rdma", False), hook, host_fits, limit)
+                    d.get("rdma", False), hook, host_fits, limit, d.get("hca"))
     return memory + [disk_tier(d, hook) for d, available, hook in placed if available]
+
+
+def _link(tier):
+    """The link that a directory's bytes cross. Directories on one link do not add their rates."""
+    if tier.rdma:
+        return "rdma", tier.hca
+    try:
+        return os.stat(tier.name).st_dev
+    except OSError:  # an absent mount: ``planes`` prints its refusal and skips it
+        return tier.name
+
+
+def measure_scratch_tiers(declared, *, slot_bytes=1 << 26, slots=8, clock=time.perf_counter):
+    """The declared directories with measured rates: all of them write and read ``slots`` slots together.
+
+    The rate is the slower of the two directions, so a shared link gives each of its directories only its share. A
+    directory that the scratch store refuses, such as one that is not mounted on this host, is left out.
+    """
+    import torch
+    from .io_engine import ENGINE
+    from .perturbed_x_cache import ExactCotangentScratch
+
+    def rate(tier):
+        records = [dict(name=f"cotangent-0-{slot}", dtype="uint8", shape=[slot_bytes], tensor_bytes=slot_bytes)
+                   for slot in range(slots)]
+        store = ExactCotangentScratch(records, directory=tier["path"], max_bytes=slots * slot_bytes,
+                                      rdma=tier.get("rdma", False))
+        try:
+            stage = store.aligned_buffer((0, 0), False)
+            stage.random_(generator=torch.Generator().manual_seed(0))  # a file system cannot compress it
+            marks = [clock()]
+            for move in (store.__setitem__, store.read_into):
+                for key in list(store):
+                    move(key, stage)
+                marks.append(clock())
+        finally:
+            store.close()
+        return slots * slot_bytes / max(marks[1] - marks[0], marks[2] - marks[1])
+
+    measured = []
+    for tier, future in [(tier, ENGINE.submit(rate, tier)) for tier in declared]:
+        try:
+            measured.append({**tier, "bytes_per_second": future.result()})
+        except (OSError, ValueError) as error:
+            print(f"[scratch] leaves out tier {tier['path']}: {error}", flush=True)
+    return measured
 
 
 class _Slab:
@@ -156,10 +207,22 @@ class _Disk:
         return self.store.read_into(key, stage, bounce=False)
 
 
+def _shares(keys, rates):
+    """Each member's keys: slot by slot to the member that would finish it first, the first member on a tie.
+
+    For slots of one size this gives the shortest longest transfer. Members of equal rate take turns, and a member
+    whose one slot would end last gets none.
+    """
+    shares = [[] for _ in rates]
+    for key in keys:
+        shares[min(range(len(rates)), key=lambda i: (len(shares[i]) + 1) / (rates[i] or 1))].append(key)
+    return shares
+
+
 class _Stripe:
-    """Slot ``j`` of a plane on member ``j % k``: directories of equal bandwidth add their rates."""
-    def __init__(self, members, keys):
-        self.home = {key: members[j % len(members)] for j, key in enumerate(keys)}
+    """A plane whose slots live on several directories, which add their rates."""
+    def __init__(self, members, shares):
+        self.home = {key: member for member, share in zip(members, shares) for key in share}
 
     def __setitem__(self, key, tensor):
         self.home[key][key] = tensor
@@ -168,12 +231,16 @@ class _Stripe:
         return self.home[key][key]
 
 
-def planes(tiers, scope, device, stages=3):
+def planes(tiers, scope, device, stages=3, *, weighted=False):
     """Put each requested plane on the fastest tier that admits it and opens, in request order.
 
     A directory that its file system or the store refuses falls through to the next tier. Directories of
     equal bandwidth stripe the plane; one that refuses leaves the stripe to the others. A directory plane keeps
     at most ``stages`` staging buffers: the default serves one read ahead, one direct read and one write.
+
+    ``weighted`` first stripes a plane over the fastest directory of each link, in proportion to their rates
+    (:func:`measure_scratch_tiers`). A member that refuses its share leaves the stripe to the others, and with
+    fewer than two the plane goes where it goes without ``weighted``.
     """
     placed = [0] * len(tiers)
     pin = any(tier.name == "pinned" for tier in tiers)  # scratch_tiers lists it only below a discrete device
@@ -202,26 +269,34 @@ def planes(tiers, scope, device, stages=3):
             except (OSError, ValueError) as error:  # an unreadable directory, such as a missing mount, or a refused one
                 print(f"[scratch] {name} plane skips tier {tier.name}: {error}", flush=True)
 
-        for _, group in groupby(range(len(tiers)), lambda i: tiers[i].name if tiers[i].name in MEMORY else tiers[i].bytes_per_second):
-            members = list(group)
-            while members:
-                k = min(len(members), len(keys)) or 1
+        groups = [(1, list(group)) for _, group in groupby(range(len(tiers)), lambda i: (
+            tiers[i].name if tiers[i].name in MEMORY else tiers[i].bytes_per_second))]
+        links = {}
+        for i, tier in enumerate(tiers):  # fastest first
+            if weighted and tier.name not in MEMORY:
+                links.setdefault(_link(tier), i)
+        if len(links) > 1:
+            groups.insert(sum(tier.name in MEMORY for tier in tiers), (2, list(links.values())))
+        for least, members in groups:
+            while len(members) >= least:
+                shares = _shares(keys, [tiers[i].bytes_per_second for i in members])
+                homes = [(i, share) for i, share in zip(members, shares) if share] or [(members[0], [])]
                 with ExitStack() as attempt:  # a member that refuses closes the stores opened beside it
                     opened = []
-                    for i in members[:k]:
-                        plane = open_on(i, keys[len(opened)::k], attempt)
+                    for i, share in homes:
+                        plane = open_on(i, share, attempt)
                         if plane is None:
                             break
                         opened.append(plane)
                     else:
                         scope.push(attempt.pop_all())
-                        for n, (i, plane) in enumerate(zip(members, opened)):
-                            nbytes, mode = slot * len(keys[n::k]), ""
+                        for (i, share), plane in zip(homes, opened):
+                            nbytes, mode = slot * len(share), ""
                             if isinstance(plane, _Disk):  # Live readings already include prior slabs and fallocated files; placed tracks max_bytes.
                                 placed[i] += nbytes
                                 mode = f" ({plane.store.io_mode} I/O)"
                             print(f"[scratch] {name} plane: {nbytes} bytes on tier {tiers[i].name}{mode}", flush=True)
-                        return opened[0] if k == 1 else _Stripe(opened, keys)
-                del members[len(opened)]
+                        return opened[0] if len(opened) == 1 else _Stripe(opened, [share for _, share in homes])
+                members.remove(homes[len(opened)][0])
         raise RuntimeError(f"no scratch tier admits the {name} plane ({slot * len(keys)} bytes)")
     return place

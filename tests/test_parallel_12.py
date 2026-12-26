@@ -1242,3 +1242,193 @@ def test_the_wire_reader_reads_the_next_windows_blob_during_the_last_verificatio
                                  file_load_workers=1, qualification_window=config)
     assert [len(window["keys"]) for window in cache.metadata["prefetch"][0]["windows"]] == [1, 1, 1, 1]
     assert set(cache.metadata["verified_cells"]) == set(data.cells) and len(held) == len(data.cells)
+
+
+# -- bandwidth-weighted scratch tiers -------------------------------------------------
+
+@pytest.fixture
+def drives(tmp_path, monkeypatch):
+    """Named directories, each on its own device number, on a 512-byte direct-I/O grid."""
+    from prismaquant import perturbed_x_cache
+    monkeypatch.setattr(perturbed_x_cache, "_direct_io_alignment", lambda fd: (512, 512))
+    links = {}
+    monkeypatch.setattr(hardware_tiers, "_link", lambda tier: links.get(tier.name, tier.name))
+
+    def make(*names):
+        for name in names:
+            (tmp_path / name).mkdir()
+        return [str(tmp_path / name) for name in names]
+    make.links = links
+    return make
+
+
+def _tiers(paths_and_rates, *, unified=True, fits=no_device, **extra):
+    return hardware_tiers.scratch_tiers(
+        hardware_tiers.Capability("cuda", unified, 0),
+        [dict(path=path, bytes_per_second=rate * GB, **extra.get(path, {})) for path, rate in paths_and_rates],
+        fits=fits)
+
+
+def _place(tiers, scope, slots, *, weighted=True, name="plane"):
+    keys = [(0, slot) for slot in range(slots)]
+    return hardware_tiers.planes(tiers, scope, "cpu", weighted=weighted)(name, (1024,), torch.float32, keys), keys
+
+
+def _homes(plane, keys):
+    members = getattr(plane, "home", None)
+    return [members[key].store if members else plane.store for key in keys]
+
+
+def test_a_weighted_plane_gives_each_drive_slots_in_proportion_to_its_rate(drives, monkeypatch):
+    fast, middle, slow = drives("fast", "middle", "slow")
+    homes = record_scratch_homes(monkeypatch)
+    with ExitStack() as scope:
+        plane, keys = _place(_tiers([(slow, 1), (fast, 4), (middle, 2)]), scope, 14)
+        assert homes == [fast, middle, slow]
+        shares = [len(store._slots) for store in dict.fromkeys(_homes(plane, keys))]
+        assert shares == [8, 4, 2]  # each drive ends its share at the same time
+        values = {key: torch.full((1024,), float(key[1])) for key in keys}
+        for key in reversed(keys):
+            plane[key] = values[key]
+        assert all(torch.equal(plane[key], values[key]) for key in keys)
+    # The slot owners are a function of the rates and the slot order alone.
+    with ExitStack() as scope:
+        again, _keys = _place(_tiers([(middle, 2), (slow, 1), (fast, 4)]), scope, 14)
+        assert [list(store._slots) for store in dict.fromkeys(_homes(again, keys))] == [
+            list(share) for share in hardware_tiers._shares(keys, [4 * GB, 2 * GB, 1 * GB])]
+
+
+def test_the_weighted_shares_have_the_shortest_longest_transfer():
+    rng = random.Random(12)
+    for _ in range(200):
+        rates = [rng.choice((1, 1.5, 3, 7, 12.5)) for _ in range(rng.randint(1, 3))]
+        slots = rng.randint(1, 9)
+        shares = hardware_tiers._shares(list(range(slots)), rates)
+        assert sorted(slot for share in shares for slot in share) == list(range(slots))
+        longest = max(len(share) / rate for share, rate in zip(shares, rates))
+        splits = [(a, b, slots - a - b) for a in range(slots + 1) for b in range(slots + 1 - a)]
+        assert longest == min(max(count / rate for count, rate in zip(split, rates)) for split in splits
+                              if not any(split[len(rates):]))
+    assert hardware_tiers._shares(list("abcde"), [3, 3]) == [["a", "c", "e"], ["b", "d"]]
+
+
+def test_a_slow_drive_that_would_lengthen_the_transfer_gets_no_slot(drives, monkeypatch):
+    fast, slow = drives("fast", "slow")
+    homes = record_scratch_homes(monkeypatch)
+    with ExitStack() as scope:
+        plane, _keys = _place(_tiers([(fast, 12.5), (slow, 1.5)]), scope, 8)
+        assert isinstance(plane, hardware_tiers._Disk) and homes == [fast]
+
+
+def test_unweighted_placement_and_one_link_keep_the_fastest_drive(drives, monkeypatch):
+    fast, slow = drives("fast", "slow")
+    homes = record_scratch_homes(monkeypatch)
+    tiers = _tiers([(fast, 4), (slow, 2)])
+    with ExitStack() as scope:
+        _place(tiers, scope, 12, weighted=False)
+        assert homes == [fast]
+        # Two directories on one device do not add their rates.
+        drives.links.update({fast: "one", slow: "one"})
+        _place(_tiers([(fast, 4), (slow, 2)]), scope, 12)
+        assert homes == [fast, fast]
+
+
+def test_a_full_or_absent_member_leaves_the_stripe_and_keeps_every_reservation(drives, tmp_path, monkeypatch, capsys):
+    fast, middle, slow = drives("fast", "middle", "slow")
+    # Each file system keeps 10 % free. The middle drive holds one slot; its share is four.
+    state = fake_disk_usage(monkeypatch, {
+        fast: [10**9, 10**9], middle: [100_000 + 4096, 10**6], slow: [10**9, 10**9]})
+    absent = str(tmp_path / "absent")
+    tiers = _tiers([(fast, 4), (middle, 2), (slow, 1), (absent, 3)])
+    monkeypatch.setitem(state, absent, [10**9, 10**9])
+    with ExitStack() as scope:
+        plane, keys = _place(tiers, scope, 10)
+        stores = dict.fromkeys(_homes(plane, keys))
+        assert [len(store._slots) for store in stores] == [8, 2]
+        assert (state[fast][0], state[middle][0], state[slow][0]) == (10**9 - 8 * 4096, 104_096, 10**9 - 2 * 4096)
+        assert f"skips tier {absent}" in capsys.readouterr().out
+    assert (state[fast][0], state[slow][0]) == (10**9, 10**9)
+
+
+def test_a_weighted_plane_holds_the_cumulative_cap_and_falls_back_to_one_drive(drives, monkeypatch):
+    fast, slow = drives("fast", "slow")
+    homes = record_scratch_homes(monkeypatch)
+    tiers = _tiers([(fast, 2), (slow, 1)], **{slow: dict(max_bytes=2 * 4096)})
+    with ExitStack() as scope:
+        place = hardware_tiers.planes(tiers, scope, "cpu", weighted=True)
+        keys = [(0, slot) for slot in range(6)]
+        first = place("first", (1024,), torch.float32, keys)
+        assert [len(store._slots) for store in dict.fromkeys(_homes(first, keys))] == [4, 2]
+        second = place("second", (1024,), torch.float32, keys)  # the slow drive's cap is spent
+        assert isinstance(second, hardware_tiers._Disk) and homes == [fast, slow, fast, fast]
+
+
+@pytest.mark.parametrize("unified", [True, False])
+def test_memory_never_joins_a_weighted_stripe_and_unified_memory_never_spills_to_the_host(
+        drives, monkeypatch, unified):
+    fast, slow = drives("fast", "slow")
+    made, empty = [], torch.empty
+
+    def record(*size, pin_memory=False, **options):
+        made.append((size, pin_memory))
+        return empty(*size, **options)
+
+    monkeypatch.setattr(torch, "empty", record)
+    homes = record_scratch_homes(monkeypatch)
+    # The host has room for the plane; the device has none.
+    tiers = _tiers([(fast, 2), (slow, 1)], unified=unified)
+    assert [tier.name for tier in tiers] == ["device", *([] if unified else ["pinned"]), fast, slow]
+    with ExitStack() as scope:
+        plane, _keys = _place(tiers, scope, 6)
+        if unified:
+            assert isinstance(plane, hardware_tiers._Stripe) and homes == [fast, slow]
+            assert not any(pinned for _size, pinned in made)
+        else:
+            assert isinstance(plane, hardware_tiers._Slab) and not homes
+            assert ((6, 1024), True) in [(size[0] if isinstance(size[0], tuple) else size, pin) for size, pin in made]
+
+
+def test_a_local_ram_disk_is_refused_and_an_rdma_ram_disk_leads(drives, tmp_path, monkeypatch, capsys):
+    ram, tmpfs, nvme = drives("ram", "tmpfs", "nvme")
+    mount_table(monkeypatch, tmp_path, {
+        Path(ram): ("nfs4", "rw,vers=4.2,proto=rdma,nconnect=16"), Path(tmpfs): ("tmpfs", "rw")})
+    homes = record_scratch_homes(monkeypatch)
+    tiers = _tiers([(tmpfs, 50), (nvme, 4), (ram, 12)], **{ram: dict(rdma=True, max_bytes=10**6)})
+    with ExitStack() as scope:
+        plane, keys = _place(tiers, scope, 8)
+        assert homes == [tmpfs, ram, nvme] and f"skips tier {tmpfs}" in capsys.readouterr().out
+        assert [len(store._slots) for store in dict.fromkeys(_homes(plane, keys))] == [6, 2]
+
+
+def test_links_name_the_device_or_the_hca(tmp_path):
+    def link(path, **options):
+        tier, = _tiers([(str(path), 1)], **{str(path): options})[1:]
+        return hardware_tiers._link(tier)
+
+    assert link(tmp_path) == os.stat(tmp_path).st_dev
+    assert link(tmp_path / "absent") == str(tmp_path / "absent")
+    first, second, other = (link(path, rdma=True, max_bytes=1, hca=hca) for path, hca in (
+        ("/a", "mlx5_0"), ("/b", "mlx5_0"), ("/a", "mlx5_1")))
+    assert first == second != other
+
+
+@WORKERS
+def test_measured_tiers_take_the_slower_direction_and_drop_an_absent_drive(drives, tmp_path, capsys, engine, workers):
+    engine(workers)
+    a, b = drives("a", "b")
+    local = threading.local()
+
+    def clock():
+        """Each worker's own fake clock: a write takes 2 s, a read 4 s."""
+        marks = getattr(local, "marks", None) or iter(())
+        value = next(marks, None)
+        if value is None:
+            local.marks = iter((2.0, 6.0))
+            return 0.0
+        return value
+
+    declared = [dict(path=a, bytes_per_second=1, max_bytes=10**6), dict(path=str(tmp_path / "absent")), dict(path=b)]
+    measured = hardware_tiers.measure_scratch_tiers(declared, slot_bytes=4096, slots=3, clock=clock)
+    assert measured == [dict(path=a, bytes_per_second=3 * 4096 / 4.0, max_bytes=10**6),
+                        dict(path=b, bytes_per_second=3 * 4096 / 4.0)]
+    assert "leaves out tier" in capsys.readouterr().out and not list(Path(a).iterdir())
