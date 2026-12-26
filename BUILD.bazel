@@ -6771,6 +6771,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_cache_io",
         ":prismaquant/calibration_replicas",
+        ":prismaquant/campaign_tier_store",
         ":prismaquant/commingling_receipt",
         ":prismaquant/dev_mode",
         ":prismaquant/digests",
