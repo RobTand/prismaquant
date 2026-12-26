@@ -203,7 +203,8 @@ def _prepare_lane(name, reference, op, info, members, costs, catalog, request, b
     if (tuple(members) != op.role_order or tuple(info["member_order"]) != op.role_order
             or info["format"] != reference or info["contract"] != op.activation_contract):
         raise ValueError(f"{name}: source roles or reference lane differ")
-    curves = [B2Curve.fit(u,op.family,op.structure,op.activation_contract,costs[u]) for u in op.role_order]
+    curves = [B2Curve.fit(u, op.family, op.structure, op.activation_contract,
+                          {f: row for f, row in costs[u].items() if "wire_health" not in row}) for u in op.role_order]
     from .digests import is_sha256hex
     from .pact_campaign_io import catalog_roles, role_digest
     static = requires_input_global_scale(op.activation_contract)
@@ -249,7 +250,8 @@ def _prepare_lane(name, reference, op, info, members, costs, catalog, request, b
         else:
             permitted = {q for q in c.rates if all(tessera_shape_legal(op.family,q,(n,op.columns),
                             structure="dense")[0] for n in physical[i])}
-        legal = tuple(q for q in c.rates if q in serving_rates and q in permitted)
+        legal = tuple(q for q in c.rates if q in serving_rates and q in permitted
+                      and "wire_health" not in costs[c.unit].get(c.format_at(q), {}))
         if not legal:
             raise ValueError(f"{c.unit}: no qualified deployment rates at the measured shape")
         curves[i] = replace(c, rates=legal)
@@ -542,6 +544,7 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
             for reason, qs in excluded.items():
                 exclusions.append(dict(version=1, scope=scope, unit=unit, family=family, activation_contract=operator,
                                        rates=qs, reason=reason))
+            group = [f for f in group if "wire_health" not in costs.get(unit, {}).get(f, {})]
             domain[unit] = group
             qualified[unit].update(group)
         if not all(domain.values()):
@@ -571,8 +574,9 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
             for domain in block["relaxed_formats"]:
                 lane = format_lane(domain[gate][0])[:2]
                 storage = storage_lanes[name, *lane]
-                base, w13, w2, table, opening = _routed_floors(
-                    storage, tuple(domain[gate]), tuple(domain[down]), block["class_limits"][lane] > 1)
+                gates, downs = (tuple(dict.fromkeys(f for (u, *_) in role_groups for f in domain[u]))
+                                for role_groups in (groups[::2], groups[1::2]))
+                base, w13, w2, table, opening = _routed_floors(storage, gates, downs, block["class_limits"][lane] > 1)
                 openings[lane] = min(opening, openings.get(lane, opening))
                 if table:
                     base += (_table_floor(domain, inventory) - 1) * table

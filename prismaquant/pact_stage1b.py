@@ -119,7 +119,7 @@ class Folder:
         """Merge each scale-bearing cell of ``name`` into one price row and return its row tensors.
 
         ``b2`` is the B2 of the render with the lower measured value; a tie keeps the encoder render. A render that the
-        row-collapse guard flags loses to a clean one. If both are flagged, the row keeps its flag and is not priced."""
+        guard or the wire check flags loses to a clean one. If both fail, the row keeps the winner's flags."""
         tensors = {}
         for fmt, cell in list(cells.items()):
             record = self.records.get((name, fmt))
@@ -130,7 +130,8 @@ class Folder:
             b2_raw = scores[name, fmt]
             b2_fold = scores[name, alias] if fold_cell else None
             guards = dict(encoder=cell.get("guard"), fold=(fold_cell or {}).get("guard"))
-            flagged = [_escaped(guards[r]) for r in ("encoder", "fold")]
+            healths = dict(encoder=cell.get("wire_health"), fold=(fold_cell or {}).get("wire_health"))
+            flagged = [_escaped(guards[r]) or bool(healths[r]) for r in guards]
             won = b2_fold is not None and (b2_fold < b2_raw if flagged[0] == flagged[1] else flagged[0])
             renders = {"encoder": fmt} | ({f"kl_fold_{self.sigma}": alias} if fold_cell else {})
             for render, key in renders.items():  # b2_seq stays FP64 (its sum is the price); z is stored in FP32.
@@ -143,6 +144,12 @@ class Folder:
             diagnostics = record["diagnostics"]
             if guards["encoder"]:
                 cell.update(guard=guards["fold" if won else "encoder"], guards=guards)
+            if any(healths.values()):
+                cell["wire_healths"] = healths
+                if won:
+                    cell.pop("wire_health", None)
+                    if healths["fold"]:
+                        cell["wire_health"] = healths["fold"]
             cell.update(
                 b2=b2_fold if won else b2_raw, b2_raw=b2_raw, b2_fold=b2_fold, render=render, codec=record["codec"],
                 cache_key=winner["cache_key"], cache_path=chosen["cache_path"], cache_size=chosen["cache_size"],
@@ -180,15 +187,18 @@ def allocation_from_prices(assignment, costs):
     allocation = {}
     for unit, fmt in assignment.items():
         row = costs[unit][fmt]
+        require(not row.get("wire_health"), f"{unit}/{fmt}: failed wire health")
         allocation[unit] = dict(format=fmt)
         require(not trellis_lane(fmt) or "cache_key" in row, f"{unit}/{fmt}: a trellis price row names no pool entry")
         require(not is_urtq_format_name(fmt) or "guard" in row and not _escaped(row["guard"]),
                 f"{unit}/{fmt}: an URTQ1 leaf needs a clean row-collapse verdict to ship")
         if "cache_key" in row:
             if "render" in row:  # A Stage 1b row prices the lower of its two measured renders that can ship.
-                measured = [v for r, v in (("encoder", row["b2_raw"]), ("fold", row["b2_fold"]))
-                            if v is not None and not _escaped(row.get("guards", {}).get(r))]
-                require(row["b2"] == (row["b2_raw"] if row["render"] == "encoder" else row["b2_fold"]) == min(measured),
+                measured = {r: v for r, v in (("encoder", row["b2_raw"]), ("fold", row["b2_fold"]))
+                            if v is not None and not _escaped(row.get("guards", {}).get(r))
+                            and not row.get("wire_healths", {}).get(r)}
+                winner = "encoder" if row["render"] == "encoder" else "fold"
+                require(winner in measured and row["b2"] == measured[winner] == min(measured.values()),
                         f"{unit}/{fmt}: the price row does not price its measured minimum")
             allocation[unit].update(cache_key=row["cache_key"], size=row["cache_size"])
             if row.get("wire_sha256") is not None:

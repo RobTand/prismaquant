@@ -11,7 +11,7 @@ from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_sha25
 from .io_engine import _digest_verify_workers, ordered_io_windows
 from .pact_campaign_io import (
     Wave2CRecords, campaign_case_inputs, campaign_json, campaign_label, campaign_solve_json, catalog_roles, pin, pinned_bytes, read_pin, recorded_wave2c,
-    recorded_trace_digests, require, role_digest, source_model_accounting, trace_digests, write,
+    recorded_trace_digests, require, role_digest, source_model_accounting, trace_digests, wire_health, write,
 )
 from .pact_campaign_mixed import require_producer_catalog, frame_key, modeled_frame, wire_cells
 from .pact_campaign_plan import block_owners, deployed, manifest_format, require_merged_partition, require_tessera_plan, sidecar_formats
@@ -301,7 +301,7 @@ def _realized_wire_formats(prices, schedule, receipt, plan, receipt_dir):
     return set(fixed.values()).union(fmt for menu in schedule.blocks for option in menu for fmt in option.assignment.values())
 
 
-def _verified_variant_formats(prices, realized):
+def _verified_variant_formats(prices, realized, escapes=None):
     allowed = prices.get("allowed_formats")
     requested = prices["inputs"].get("allowed_formats")
     if requested is not None and "adaptive" in (prices["inputs"].get("continuous") or {}):
@@ -312,8 +312,9 @@ def _verified_variant_formats(prices, realized):
         requested = list(allowed_formats_for_tier(tier, sorted(realized) if requested is None else requested))
     require(allowed == requested, "allowed_formats differ from price inputs")
     if allowed is not None:
+        escaped = {fmt for row in (escapes or {}).values() for fmt in row}
         require(isinstance(allowed, list) and all(isinstance(fmt, str) for fmt in allowed)
-                and len(allowed) == len(realized) and set(allowed) == realized,
+                and len(allowed) == len(set(allowed)) and realized <= set(allowed) <= realized | escaped,
                 "allowed_formats differ from realized wire formats")
     return allowed
 
@@ -342,7 +343,8 @@ def _adaptive_topology(priced, price_dir, plan, bound, combined):
     blocks = []
     for block in topology["blocks"]:
         name, units = block["module"], block["members"]
-        formats = {fmt for fmt in captured[name] if all("b2" in combined[u].get(fmt, {}) for u in units)}
+        formats = {fmt for fmt in captured[name] if all("b2" in combined[u].get(fmt, {})
+                   and "wire_health" not in combined[u][fmt] for u in units)}
         if inputs.get("allowed_formats") is not None:
             formats.intersection_update(inputs["allowed_formats"])
         if tier := priced.get("platform_tier"):
@@ -365,6 +367,9 @@ def _stage3_inputs(priced, price_dir, sources, combined, solve, catalog_doc=None
             "solve and price inputs differ")
     cache = sources["replay_cache"]
     bound, schedule = cache.prices, cache.physical
+    escaped = {u: {f: wire_health(row) for f, row in rows.items() if "wire_health" in row}
+               for u, rows in combined.items() if any("wire_health" in row for row in rows.values())}
+    require(schedule.wire_health_escapes == escaped, "schedule wire_health differs from Stage 1")
     require(cache.scope_digest == schedule.scope_digest == priced["scope_digest"], "price schedule scope differs")
     plan = read_pin(root, inputs["plan_inputs"]) if "plan_inputs" in inputs else {}
     if "plan_inputs" in inputs:
@@ -398,6 +403,8 @@ def _stage3_inputs(priced, price_dir, sources, combined, solve, catalog_doc=None
     modeled_blocks = {}
     for menu in schedule.blocks:
         for option in menu:
+            require(not escaped or all(f not in escaped.get(u, ()) for u, f in option.assignment.items()),
+                    "schedule uses a cell that failed wire_health")
             gather = option.time_source == "embedding_lookup_v1"
             loss = sum(Fraction((lookup_cost(combined, emb, fmt) if gather else combined[unit][fmt])["b2"])
                        for unit, fmt in option.assignment.items())
@@ -607,7 +614,7 @@ def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
     assignments = {}
     if not history:
         accounting, physical, realized, plan = _stage3_inputs(priced, price_dir, sources, combined, solve, catalog_doc)
-        allowed = _verified_variant_formats(priced, realized)
+        allowed = _verified_variant_formats(priced, realized, physical.wire_health_escapes)
         require(solve["cases"].keys() == solved["cases"].keys(), "solved case roster differs")
     receipt_dir = pin(inputs_dir, inputs["receipt"]).path.parent
     catalogue = Wave2CRecords(catalog_doc) if history else catalog_doc["catalog"]
@@ -818,7 +825,7 @@ def compare_variant_frontiers(variant_reports, base, *, tier_by_variant=None):
         owner_index = _replay_owner_index(receipt, physical)
         track, = report["tracks"].values()
         require(track["cases"].keys() == solve["cases"].keys(), f"{name}: reported case roster differs")
-        allowed = _verified_variant_formats(prices, realized)
+        allowed = _verified_variant_formats(prices, realized, physical.wire_health_escapes)
         require(track["allowed_formats"] == allowed, f"{name}: allowed_formats differ")
         require(track["schedule"]["sha256"] == prices["schedule"]["sha256"], f"{name}: report schedule differs")
         pinned_bytes(summary_dir, track["schedule"])
@@ -923,7 +930,7 @@ def catalog_frontier(base, refs):
     solve = campaign_solve_json(pinned_bytes(root, report["solved"]), stage="solved")["inputs"]
     _, physical, realized, plan = _stage3_inputs(priced, price_dir, sources, combined, solve, catalog_doc)
     require(len(schedule["fixed_resident"]) == receipt["scope"]["tensor_parallel"], "catalog schedule rank count differs")
-    allowed = _verified_variant_formats(priced, realized)
+    allowed = _verified_variant_formats(priced, realized, physical.wire_health_escapes)
     require(track["allowed_formats"] == allowed, "catalog edition formats differ")
     owner_index = _replay_owner_index(receipt, physical)
 
@@ -1050,8 +1057,11 @@ def _campaign_prices(spec, base):
     if "formats" in (emb := plan.get("embedding", {})):
         roster[emb["owner"]] = set(embedding_menu(emb, resolve_unified_memory((plan, black["inputs"]), black.get("platform_tier"))))
     require(roster.keys() == menus["blackwell"].keys(), "Blackwell block roster differs from topology")
+    escapes = variants["blackwell"][1].get("wire_health_escapes", {})
     for module, full in menus["blackwell"].items():
-        require({fmt for _, _, _, roles in full.values() for fmt in roles.values()} == roster[module],
+        actual = {fmt for _, _, _, roles in full.values() for fmt in roles.values()}
+        failed = {f for u in black["members"][module] for f in escapes.get(u, ())}
+        require(roster[module] - failed <= actual <= roster[module],
                 f"Blackwell format menu differs from topology at {module}")
     fixed = topology["fixed_wire_manifest"]
     for edition, (prices, _, _, _) in variants.items():

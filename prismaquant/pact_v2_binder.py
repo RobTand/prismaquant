@@ -129,6 +129,7 @@ class PhysicalSchedule:
     fixed_owners: tuple[tuple[str, str], ...] | None = None
     embedding: Mapping | None = None
     decode_always_a16: bool = False
+    wire_health_escapes: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
 
     @classmethod
     def read(cls, source: PinnedFile, *, raw=None, ordered_map=map):
@@ -678,6 +679,9 @@ def _bind_problem(receipt, schedule, workload, caps, *, objective="workload_ms",
             rank_owners[module].add((op.rank, module))
     options = tuple(chain.from_iterable(schedule.blocks))
     coverage.require(all(schedule.blocks), "empty block menu")
+    if escapes := schedule.wire_health_escapes:
+        coverage.require(all(f not in escapes.get(u, ()) for o in options for u, f in o.assignment.items()),
+                         "schedule uses a cell that failed wire_health")
     coverage.require(all(p in o.phase_ms for o in options for p in labels), "missing isolated phase price")
     losses, loss_scale = exact_column(o.loss for o in options)
     times, scale = exact_column(chain((0 if caps.latency_ms is None else caps.latency_ms, Fraction(1, receipt.ticks_per_ms)),

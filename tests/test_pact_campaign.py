@@ -1898,7 +1898,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
         catalog_doc = {"catalog": {fmt: catalog_units}}
         b2_doc = dict(plan_inputs_sha256=plan["sha256"], weights_sha256="1"*64, routing_traces_sha256=None,
             fit_ids_sha256=fit["sha256"], total_seqs=2, k_probes=1, seed_base=42, seq_len=width,
-            token_scope="fixture", probe_distribution="fixture", temperature=1, components=["W", "A", "WA"], per_unit=b2_units)
+            token_scope="fixture", gate_estimator="swiglu_finite_delta_v1", probe_distribution="fixture", temperature=1, components=["W", "A", "WA"], per_unit=b2_units)
         if static:
             scale_ref = catalog_doc["input_scales"] = put("input_scales", {n: 2. for n in order})
             b2_doc["served_quantizer"] = registered_quantizer()
@@ -3783,7 +3783,7 @@ def test_qwen_text_positions_check_each_channel_and_request():
 def test_cost_table_refuses_unbound_or_different_teacher_plan(tmp_path, other_plan):
     doc = dict(weights_sha256="c"*64, routing_traces_sha256=None, fit_ids_sha256="d"*64,
         total_seqs=2, k_probes=1, seed_base=42, seq_len=2, token_scope="all",
-        probe_distribution="rademacher", temperature=1., components=["W","A","WA"],
+        gate_estimator="swiglu_finite_delta_v1", probe_distribution="rademacher", temperature=1., components=["W","A","WA"],
         per_unit={"q":{"bf16":{"b2":2.}}})
     if other_plan:
         doc["plan_inputs_sha256"] = other_plan
@@ -4562,7 +4562,7 @@ def test_static_cost_shards_require_one_registered_build(tmp_path):
     def shard(label, fmt, record):
         doc = dict(plan_inputs_sha256="a"*64, weights_sha256="b"*64, routing_traces_sha256=None,
                    fit_ids_sha256="d"*64, total_seqs=2, k_probes=1, seed_base=42, seq_len=2,
-                   token_scope="all", probe_distribution="rademacher", temperature=1.,
+                   token_scope="all", gate_estimator="swiglu_finite_delta_v1", probe_distribution="rademacher", temperature=1.,
                    components=["W","A","WA"], per_unit={label:{fmt:{"b2":2.}}}, served_quantizer=record)
         return write(tmp_path, label, codec.encoded(doc))
 
@@ -5838,7 +5838,7 @@ def test_campaign_capture_guard_splits_cuda_device_from_cgroup_cap(tmp_path, mon
 @pytest.mark.parametrize("layers", [0, 1, 2, 3])
 def test_qwen4_v83_wave_admission(tmp_path, monkeypatch, layers):
     from prismaquant import memory_management as memory
-    from prismaquant.pact_campaign_probe import _stage1_layer_bytes
+    from prismaquant.pact_campaign_probe import _stage1_layer_bytes, _SwiGLU
     from prismaquant.pact_campaign_workspace import stage1_space, stage1_waves, reserve_stage1_wave
 
     gib = 1 << 30
@@ -5875,15 +5875,16 @@ def test_qwen4_v83_wave_admission(tmp_path, monkeypatch, layers):
             rosters.append((layer, weights, dense_rates))
         shapes = [(512,2048),(512,2048),(2048,512)]
         rosters.append((layer, {(e,i): weight(shape) for e in range(256) for i,shape in enumerate(shapes)}, routed_rates))
-        module = SimpleNamespace(gate_up=weight((256,1024,2048)), down=weight((256,2048,512)))
-        stacks[layer] = module, ("gate_up","down"), layer
+        module = SimpleNamespace(gate_up_proj=weight((256,1024,2048)), down_proj=weight((256,2048,512)))
+        stacks[layer] = module, ("gate_up_proj","down_proj"), layer
         traces[layer] = {"topk_ids": torch.empty((256,512,8), device="meta")}
     boundary = 512 * 2048 * 4 * 2
     plans = []
     for at in sorted({layer for layer, _, _ in rosters}, reverse=True):
         graph = _stage1_layer_bytes(config, at, 512, 4096 if layers else 2048,
                                     {n: m for n, m in dense.items() if (40 if n == "head" else n[0]) == at},
-                                    [stack for stack in stacks.values() if stack[2] == at], traces, 16, boundary)
+                                    [stack for stack in stacks.values() if stack[2] == at], traces, 16, boundary,
+                                    swiglu={(e, 0): _SwiGLU((e, 1), (e, 2), None) for e in range(256)} if layers else None)
         spaces = {}
         for i, (layer, weights, rates) in enumerate(rosters):
             for grid, rungs in rates.items():
@@ -5892,7 +5893,8 @@ def test_qwen4_v83_wave_admission(tmp_path, monkeypatch, layers):
                     # Body bytes plus an upper bound for row scales, tables and metadata.
                     records = {n: dict(blob_bytes=w.numel()*rate//2048 + 2*w.shape[0] + (1<<20),
                                        identity=dict(recipe=recipe)) for n,w in weights.items()}
-                    spaces[i,grid,rate] = stage1_space(weights, records, cuda=True, sigma_bytes=1<<20, graph_bytes=graph)
+                    spaces[i,grid,rate] = stage1_space(weights, records, cuda=True, sigma_bytes=1<<20, graph_bytes=graph,
+                                                       entry_bytes=dict.fromkeys(weights, 4 * 4096**2 + 4096) if layers else None)
         waves = stage1_waves(spaces, guard)
         assert Counter(key for wave in waves for key in wave) == Counter(spaces.keys())
         requests = []
@@ -6570,7 +6572,7 @@ def test_join_stage1_pins_sequence_batch_and_allows_wire_repair(
     # Direct cost_table pricing rejects mixed, null/bool/non-positive, and >= default sequence_batch records.
     base_cost = dict(plan_inputs_sha256="a"*64, weights_sha256="b"*64, routing_traces_sha256=None,
                      fit_ids_sha256="d"*64, total_seqs=2, k_probes=1, seed_base=42, seq_len=2,
-                     token_scope="all", probe_distribution="rademacher", temperature=1., components=["W", "A", "WA"])
+                     token_scope="all", gate_estimator="swiglu_finite_delta_v1", probe_distribution="rademacher", temperature=1., components=["W", "A", "WA"])
     receipt = SimpleNamespace(scope=SimpleNamespace(profile_sha256="a"*64, checkpoint_sha256="b"*64,
                               routing_trace_sha256=None), evidence={"fit_ids": SimpleNamespace(sha256="d"*64)})
     def cpin(tag, u, extra):
@@ -6719,8 +6721,14 @@ def test_join_stage1_binds_every_b2_candidate_to_its_wire(stage1_bundle, tmp_pat
     shard = read_pin(root, refs[0])
     fmt = FP8 + "_R2048@e4m3_per_row_unfloored_t2"
     for fault, reason in (("missing", "incomplete B2 format menu"), ("wrong", "B2 wire differs"),
+                          ("legacy", "gate_estimator"), ("linear", "gate_estimator"),
                           ("scale", "scale_group_k differs from plan_inputs")):
         cost = read_pin(root, shard["sensitivity"])
+        assert cost["gate_estimator"] == "swiglu_finite_delta_v1"
+        if fault == "legacy":
+            del cost["gate_estimator"]
+        elif fault == "linear":
+            cost["gate_estimator"] = "linear"
         rows = cost["per_unit"][run.parts[0]["block"]]
         if fault == "missing":
             del rows[fmt]
@@ -6889,8 +6897,8 @@ def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, capsys, s
         waves.append([len(wave) for wave in result])
         return result
 
-    def observe(*args):
-        result = decode(*args)
+    def observe(*args, **kwargs):
+        result = decode(*args, **kwargs)
         decoded.update(result[0].keys())
         renders.extend(weakref(t) for t in result[0].values())
         return result
@@ -6986,8 +6994,8 @@ def test_stage1_splits_one_physical_group_by_expert(tmp_path, monkeypatch, stage
                 singles.append(space(group, records, **kwargs))
         return item
 
-    def observe(*args):
-        renders, cells = decode(*args)
+    def observe(*args, **kwargs):
+        renders, cells = decode(*args, **kwargs)
         for key, value in renders.items():
             assert key not in decoded
             decoded[key] = value.clone()
@@ -8552,6 +8560,175 @@ def test_campaign_source_reload_binds_again_without_a_second_receipt(tmp_path, m
         campaign_source(plan, spec, tmp_path, out, receipt=False)
 
 
+def _score_row_fixture(root, monkeypatch, source, render, hessians):
+    from prismaquant import pact_campaign_wire as wire
+
+    raw = render.contiguous().numpy().tobytes()
+    (root / "unit").write_bytes(raw)
+    digest = file_sha256hex(root / "unit")
+    role = dict(file="unit", blob_bytes=len(raw), blob_sha256=digest, source_wire_sha256=digest,
+                identity=dict(source="pinned"))
+    monkeypatch.setattr(wire, "_decode_role", lambda blob, w, _:
+                        torch.frombuffer(bytearray(blob), dtype=w.dtype).view_as(w))
+    _, cells = wire.scored_wires({"p": source}, ["R256"], root, {"R256": {"p": role}}, {}, {"p": "pinned"},
+                                 hessians=hessians)
+    return cells["p"]["R256"]
+
+
+@pytest.mark.parametrize("bad,reason", [
+    ([float("nan"), 1.], "non-finite"), ([float("inf"), 1.], "non-finite"),
+    ([0., 0.], "row collapse"), ([1e-12, 0.], "row collapse"),
+    ([-1., 0.], "sign-flip"), ([3.01, 0.], "rel_l2 blowup")])
+def test_scored_wire_row_health(tmp_path, monkeypatch, bad, reason):
+    from prismaquant import pact_campaign_wire as wire
+
+    source = torch.eye(2).flip(0)
+    rendered = source.clone()
+    rendered[1] = torch.tensor(bad)
+    monkeypatch.setattr(wire, "HEALTH_TILE_ELEMENTS", 2)
+    cell = _score_row_fixture(tmp_path, monkeypatch, source, rendered, None)
+    assert re.search(rf"p/R256 unweighted .*row=1 {reason}.*cos=.*rel_l2=.*unhealthy=1/2", cell["wire_health"])
+
+
+def test_row_energy_separates_v88_damage_from_v89_low_rate_loss(tmp_path, monkeypatch):
+    # L37/E102 ch131 has positive cosine and relative H error below one.
+    source = torch.ones(512, 2)
+    source[131] = torch.tensor([100., 0.])
+    render = source.clone()
+    render[0] *= -.005
+    h = torch.eye(2)
+    assert "wire_health" not in _score_row_fixture(tmp_path, monkeypatch, source, render, {"p": h})
+    render[131] = torch.tensor([21., 41.])
+    cell = _score_row_fixture(tmp_path, monkeypatch, source, render, {"p": h})
+    assert re.search(r"H-weighted .*row=131 row energy.*cos=0\.4.*rel_l2=0\.8", cell["wire_health"])
+    h[0, 0] = torch.nan
+    with pytest.raises(ValueError, match="non-finite Stage 0 Hessian"):
+        _score_row_fixture(tmp_path, monkeypatch, source, render, {"p": h})
+
+
+def test_pqx_unweighted_energy_and_sign_checks():
+    from prismaquant.pact_campaign_wire import _wire_health
+
+    source = torch.ones(512, 1)
+    source[0], source[1] = .2, 5.
+    render = source.clone()
+    render[0], render[1] = .67, .7  # A small row with high relative error and a large row with error near 18 means.
+    assert _wire_health("p", "low", source, render, pqx=True) is None
+    render[1] = .1
+    assert "row=1 row energy" in _wire_health("p", "low", source, render, pqx=True)
+    render[1], render[2] = 5., -1.
+    assert "row=2 sign-flip" in _wire_health("p", "low", source, render, pqx=True)
+
+
+def test_scored_wire_psd_null_rows_and_low_rate_noise(tmp_path, monkeypatch):
+    source = torch.tensor([[1., 50.], [0., 1.], [0., 0.], [0., 1e-10]])
+    rendered = source.clone()
+    h = torch.diag(torch.tensor([1., 0.]))
+    def check(metric=h):
+        return _score_row_fixture(tmp_path, monkeypatch, source, rendered, lambda _: metric)
+    rendered[3, 1] = -1e-10
+    assert "wire_health" not in check()
+    rendered[1, 0] = .1
+    assert "wire_health" not in check()
+    for row, col, value, mode, reason in (
+            (0, 0, -1., "H-weighted", "sign-flip"), (0, 0, 4., "H-weighted", "rel_l2"),
+            (1, 0, 4., "H-weighted", "row energy"), (1, 1, -1., "unweighted", "sign-flip"),
+            (2, 0, .5, "unweighted", "dead-row leak"), (2, 1, .5, "unweighted", "dead-row leak")):
+        rendered.copy_(source)
+        rendered[row, col] = value
+        if row == 0:
+            assert "wire_health" not in check(None)
+        assert re.search(rf"{mode} .*row={row} {reason}", check()["wire_health"])
+    source = torch.randn(32, 256, generator=torch.Generator().manual_seed(6363))
+    for rendered in (source.sign() * .8, source.round().clamp(-1, 1)):
+        assert "wire_health" not in check(None)
+        assert "wire_health" not in check(torch.eye(256))
+
+
+def test_live_row_with_negative_fp32_energy(tmp_path, monkeypatch):
+    # FP32 rounds the off-diagonal product up and both diagonal products down.
+    v = 1 + torch.tensor([3., 2.]) / 8192
+    h = torch.outer(v, v)
+    w = torch.tensor([[1., -1.], [1., 1.], [0., 0.]])
+    r = w.clone()
+    r[0, 0] += .01
+    assert (w * (w @ h)).sum(1)[0] < 0 < (r * (r @ h)).sum(1)[0]
+    assert "wire_health" not in _score_row_fixture(tmp_path, monkeypatch, w, r, {"p": h})
+    r[0, 0] += 100
+    msg = _score_row_fixture(tmp_path, monkeypatch, w, r, {"p": h})["wire_health"]
+    assert "H-weighted" in msg and "cos=undefined, rel_l2=undefined" in msg
+
+
+def test_stage1_checks_all_routed_formats_once_per_gram_and_skips_head(tmp_path, put):
+    from prismaquant.pact_campaign_probe import _stage1_hessians
+    from prismaquant.pact_campaign_wire import _check_renders
+
+    torch.save(dict(hessian=torch.diag(torch.tensor([1., 0.])), count=1), tmp_path / "gram")
+    pin = file_pin(tmp_path / "gram", base=tmp_path)
+    entries = dict(gate=pin, up=pin, lm_head=pin)
+    ref = put("ref", dict(canonical_capture=put("capture", dict(entries=entries))))
+    plan = dict(expert_units={f"{role}.0": dict(tensor=f"{role}.weight") for role in ("gate", "up")},
+                source_keys={"lm_head": "lm_head.weight"})
+    weights = dict.fromkeys(["gate.0", "up.0", "lm_head"], torch.tensor([[1., 10.]]))
+    load, sizes, keys = _stage1_hessians(plan, dict(hessian_reference=ref), tmp_path, "all", weights)
+    assert sizes.keys() == {"gate.0", "up.0"} and load("lm_head") is None
+    renders = {(n, fmt): w.clone() for n, w in weights.items() for fmt in ("low", "high")}
+    renders["lm_head", "low"][0, 0] = -4
+    renders["up.0", "high"][0, 0] = -4
+    calls = Mock(wraps=load)
+    with pytest.raises(ValueError, match=r"up.0/high H-weighted .*sign-flip"):
+        _check_renders(weights, renders, calls, gram_keys=keys)
+    assert sum(call.args[0] in sizes for call in calls.call_args_list) == 1
+    renders["up.0", "alias"] = renders["up.0", "high"]
+    cells = {n: {f: {} for u, f in renders if u == n} for n in weights}
+    _check_renders(weights, renders, load, gram_keys=keys, cells=cells)
+    assert "sign-flip" in cells["up.0"]["high"]["wire_health"]
+    assert cells["up.0"]["alias"] == cells["up.0"]["high"]
+    assert "wire_health" not in cells["up.0"]["low"]
+
+
+def test_stage1_checks_pinned_hessian_before_publication(stage1_bundle, tmp_path, monkeypatch, put):
+    from prismaquant import pact_campaign_wire as wire
+
+    run, dest = stage1_bundle, tmp_path / "bad"
+    part = run.parts[0]
+    name = part["block"]
+    w = run.model.model.layers[0].dense.weight
+    column = int(w[0].abs().float().argmax())
+    h = torch.zeros(w.shape[1], w.shape[1])
+    h[column, column] = 1
+    torch.save(dict(hessian=h, count=1), tmp_path / "gram")
+    manifest = put("capture", dict(entries={name: file_pin(tmp_path / "gram", base=tmp_path)}))
+    reference = put("ref", dict(canonical_capture=manifest))
+    shard = read_pin(tmp_path, part["wire_shard"])
+    shard["inputs"]["hessian_reference"] = reference
+    spec = run.spec | part | dict(hessian_reference=reference, wire_shard=put("wire-0/with-gram", shard))
+    def flip(raw, weight, recipe):
+        render = weight.clone()
+        render[0, column].mul_(-4)
+        assert torch.dot(render[0].float(), weight[0].float()) > 0
+        return render
+    monkeypatch.setattr(wire, "_decode_role", flip)
+    dest.mkdir()
+    run.stage(spec, tmp_path, dest, device="cpu")
+    menu = campaign_json((dest / "sensitivity.json").read_bytes())["per_unit"][name]
+    assert menu.keys() == shard["catalog"].keys()
+    assert all(re.search("H-weighted .*row=0 sign-flip", row["wire_health"]) for row in menu.values())
+    from prismaquant.pact_campaign_jobs import join_stage1
+    join_stage1(spec | dict(shards=[file_pin(dest / "shard.json")], unit_formats={name: list(menu)}), tmp_path, tmp_path / "joined")
+    ref, = campaign_json((tmp_path / "joined/sensitivity.json").read_bytes())
+    assert read_pin(tmp_path, ref)["per_unit"][name] == menu
+    failed = tmp_path / "failed"
+    failed.mkdir()
+    (tmp_path / "gram").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        run.stage(spec, tmp_path, failed, device="cpu")
+    monkeypatch.setattr(wire, "_decode_role", lambda raw, weight, recipe: -weight)
+    with pytest.raises(ValueError, match="head/.*unweighted .*sign-flip"):
+        run.stage(run.spec | run.parts[-1], tmp_path, failed, device="cpu")
+    assert not list(failed.glob("*.json"))
+
+
 @pytest.mark.parametrize("read_ahead", [256 << 20, 1])
 def test_scored_wires_reads_ahead_and_refuses_tampered_or_foreign_wires(tmp_path, monkeypatch, read_ahead):
     import tessera.tensor_digest
@@ -9207,7 +9384,7 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
     b2 = put("b2.json", dict(
         plan_inputs_sha256=plan["sha256"], weights_sha256="1" * 64, routing_traces_sha256=None,
         fit_ids_sha256=fit["sha256"], total_seqs=2, k_probes=1, seed_base=42, seq_len=512,
-        token_scope="fixture", probe_distribution="fixture", temperature=1, components=["W", "A", "WA"],
+        token_scope="fixture", gate_estimator="swiglu_finite_delta_v1", probe_distribution="fixture", temperature=1, components=["W", "A", "WA"],
         per_unit={m: {fmt_lo: dict(b2=2.0, shape=[1024, 1024], wire_sha256=digest),
                       fmt_hi: dict(b2=1.0, shape=[1024, 1024], wire_sha256=digest)} for m in order},
     ))
@@ -9233,6 +9410,30 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
 
     # lo uniform point: 4*2.0ms + 2*0.60ms + 0.30ms + 0.25ms = 9.75ms = 9_750_000 ticks.
     assert lo_uniform(out, prices_dir)["workload_ticks"] == 9_750_000
+
+    assert "wire_health_escapes" not in campaign_json((prices_dir / "schedule.json").read_bytes())
+    damaged = read_pin(tmp_path, b2)
+    def reprice(label, allowed=fmts):
+        spec = price_spec | dict(sensitivity=[put(label + "-cost", damaged)], allowed_formats=allowed)
+        assemble_prices(spec, tmp_path, tmp_path / label, agree, lambda _: None)
+        return campaign_json((tmp_path / label / "schedule.json").read_bytes())
+
+    def agree(*a, **k):
+        return {"agreement": {"agrees": True}, "problems": [], "platform": "sm_121"}
+    for m in order:
+        damaged["per_unit"][m][fmt_hi]["wire_health"] = "damaged"
+    filtered = reprice("filtered")
+    assert filtered["wire_health_escapes"] == {m: {fmt_hi: "damaged"} for m in order}
+    assert [[o["assignment"] for o in menu] for menu in filtered["blocks"]] == [[{m: fmt_lo}] for m in order]
+    assert lo_uniform(out, tmp_path / "filtered")["workload_ticks"] == 9_750_000
+    with pytest.raises(ValueError, match="unknown allowed_formats"):
+        reprice("unknown", [fmt_lo, "unknown"])
+    damaged["per_unit"][order[0]][fmt_lo]["wire_health"] = ""
+    with pytest.raises(ValueError, match="invalid wire_health"):
+        reprice("invalid")
+    damaged["per_unit"][order[0]][fmt_lo]["wire_health"] = "lost"
+    with pytest.raises(ValueError, match="every candidate format failed wire_health"):
+        reprice("lost")
 
     # #6077: prices bind the embedding and MTP sidecar frames as identities, outside the wire basis.
     s_topo, s_plan, s_spec = build_inputs("sidecars", sidecars=True)
@@ -9292,9 +9493,19 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
                                     receipt=file_pin(stage / "commingling_penalties.json"),
                                     scope=file_pin(stage / "scope.json"), continuous=continuous,
                                     allowed_formats=[*fmts, STATIC_NVFP4, "BF16"])
-    def agree(*a, **k):
-        return {"agreement": {"agrees": True}, "problems": [], "platform": "sm_121"}
     assemble_prices(lookup_spec, tmp_path, dest, agree, lambda _info: None)
+    costs["per_unit"][EMB][fmt_hi]["wire_health"] = "lookup"
+    costs["per_unit"][order[0]][fmt_hi]["wire_health"] = "decoder"
+    escaped = tmp_path / "lookup-escaped"
+    assemble_prices(lookup_spec | dict(sensitivity=[put("escaped-cost", costs)]), tmp_path, escaped, agree, lambda _: None)
+    result = campaign_json((escaped / "schedule.json").read_bytes())
+    assert [row["assignment"][EMB] for row in result["blocks"][-1]] == [STATIC_NVFP4, "BF16"]
+    report = campaign_json((escaped / "continuous_proposals.json").read_bytes())
+    assert fmt_hi not in report["qualified_formats"][order[0]] and fmt_hi in report["qualified_formats"][order[1]]
+    assert all(p["assignment"][order[0]] == fmt_lo for p in report["proposals"])
+    costs["per_unit"][EMB][STATIC_NVFP4]["wire_health"] = "reference"
+    with pytest.raises(ValueError, match="reference format failed wire_health"):
+        assemble_prices(lookup_spec | dict(sensitivity=[put("bad-ref", costs)]), tmp_path, tmp_path / "lost-ref", agree, lambda _: None)
     schedule = campaign_json((dest / "schedule.json").read_bytes())
     dynamic = campaign_json((dest / "prices.json").read_bytes())
     assert f"{fmt_hi}/{EMB}" in dynamic["frames"]
@@ -9964,8 +10175,17 @@ def test_sparse_stage1_prefix_and_incremental_join(tmp_path, stage1_bundle, monk
         measure("illegal", ["invalid"])
     bad = read_pin(tmp_path, retry)
     doc = read_pin(Path(retry["path"]).parent, bad["sensitivity"])
-    doc["per_unit"][unit][f]["b2"] = 0.
     root = Path(retry["path"]).parent
+    cell = doc["per_unit"][unit][f]
+    for label, value, reason in (("invalid", None, "invalid wire_health"), ("conflict", "leak", "conflicting Stage 1 scores")):
+        cell["wire_health"] = value
+        changed = bad | dict(sensitivity=write(root, label + "-cost", codec.encoded(doc)))
+        write(root, label, codec.encoded(changed))
+        with pytest.raises(ValueError, match=reason):
+            join_stage1(run.spec | dict(previous=prior, unit_formats={unit: [f]}, shards=[file_pin(root / label)]),
+                        tmp_path, tmp_path / label)
+    del cell["wire_health"]
+    cell["b2"] = 0.
     bad["sensitivity"] = write(root, "bad-cost.json", codec.encoded(doc))
     bad_ref = write(root, "bad-shard.json", codec.encoded(bad))
     with pytest.raises(ValueError, match="conflicting Stage 1 scores"):
@@ -10411,10 +10631,10 @@ def test_stage1_reuses_only_shared_legacy_slices_in_each_wave(wire_campaign, tmp
         result = decode(blob, weight, recipe)
         live.append(weakref(result))
         return result
-    def check(*args):
+    def check(*args, **kwargs):
         if not args[-1]:
             assert all(r() is None for r in live)
-        renders, cells = score(*args)
+        renders, cells = score(*args, **kwargs)
         live.extend(weakref(view) for view in args[-1].values())
         for (name, fmt), render in renders.items():
             assert name == unit and torch.equal(render, expected)
@@ -11740,7 +11960,7 @@ def _mock_c11(monkeypatch, shape, encoded, bump=None):
     from prismaquant.activation_operators import mcw1_entry_format, mcw1_fields_format
     from prismaquant.digests import bytes_sha256hex
 
-    calls, decoded = [], []
+    calls, decoded, sources = [], [], {}
 
     def encode_mcw1(weight, *, k=None, kind=1, split_row=0, k_hot=None, k_cold=None, alpha=None, target_bpw=None,
                     scales=None):
@@ -11749,11 +11969,13 @@ def _mock_c11(monkeypatch, shape, encoded, bump=None):
         calls.append(dict(k=k, kind=kind, split_row=split_row, k_hot=k_hot, k_cold=k_cold, alpha=alpha, target_bpw=target_bpw))
         fmt = mcw1_fields_format(kind=kind, k_hot=k_hot or k, k_cold=k_cold or k, split_row=split_row,
                                  target_bpw=target_bpw, alpha=alpha)
-        return _mcw1_blob(fmt, shape, encoded[fmt])
+        blob = _mcw1_blob(fmt, shape, encoded[fmt])
+        sources[bytes(blob)] = weight.detach().clone()
+        return blob
 
     def decode_mcw1(blob):
         decoded.append(bytes(blob))
-        return torch.zeros(*shape, dtype=torch.bfloat16)
+        return sources[bytes(blob)]
 
     def mcw1_input_identity(weight, unit_name, spec, *, source_identity=None, verify_digests=True):
         fmt = mcw1_entry_format(spec)
@@ -12550,3 +12772,32 @@ def test_release_fixed_and_mtp_sources_refuse_one_changed_byte(tmp_path):
         offload.authenticated_fixed_source(plan, sizes)
     with pytest.raises(ValueError, match="shard digests"):
         require_merged_partition(dict(export_identity={}, merged_from=[part]), {name: file_sha256hex(path)}, require_digests=True)
+
+
+def test_swiglu_gate_bias_source_clamp_and_a8_upgrade(monkeypatch):
+    from prismaquant import pact_campaign_probe as probe
+    from prismaquant.format_registry import get_format
+
+    monkeypatch.setattr(probe, "STAGE1_TILE_ELEMENTS", 2)
+    # Only the first input is quantized. Its first gate hits the upper limit.
+    x = torch.nn.functional.pad(torch.tensor([[1., .19, .6234], [.25, 1., .4321]]), (0, 13))
+    w = torch.nn.functional.pad(torch.tensor([[1., -4., .75], [.5, .25, -.5]]), (0, 13))
+    rendered = w - .125
+    gate, up, down = "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"
+    window = [((n,), x, (matrix,), torch.ones(1, 2, 2)) for n, matrix in
+              ((gate, w), (up, torch.eye(2, 16)), (down, torch.eye(2)))]
+    fmt = FP4 + "_R512@e2m1_group16_ue4m3_dynamic_t2"
+    key = gate, fmt
+    dense = {gate: SimpleNamespace(bias=torch.tensor([.2, -.1])), up: SimpleNamespace(bias=torch.tensor([-.3, .4]))}
+    part = probe.measure_b2(torch.zeros(1, 2), dense, {key: rendered}, {gate: [fmt]}, {}, 1, windows=[window],
+                            swiglu={gate: probe._SwiGLU(up, down, .8)}, decode_always_a16=True,
+                            completion_mask=torch.tensor([[False, True]]), shard=range(1), identity="joint")
+    def product(rows, weight):
+        g = (rows @ weight.T + dense[gate].bias).clamp(max=.8)
+        return torch.nn.functional.silu(g) * (x[:, :2] + dense[up].bias).clamp(-.8, .8)
+    for table, activation in (("total", fmt), ("a16", None), ("a8", "FP8_E4M3")):
+        rows = x.clone()
+        if activation:
+            rows[:1] = get_format(activation).activation_quantize_dequantize(x[:1])
+        change = product(rows, rendered) - product(x, w)
+        assert part.terms[table][key][0][1] == pytest.approx(float(change.sum().double().square() / 2), rel=2e-6)

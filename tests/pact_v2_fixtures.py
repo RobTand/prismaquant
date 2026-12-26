@@ -103,6 +103,8 @@ class Case:
         for key in ("fixed_owners", "embedding"):
             if schedule_doc.get(key) is None:
                 schedule_doc.pop(key, None)
+        if not schedule_doc.get("wire_health_escapes"):
+            schedule_doc.pop("wire_health_escapes", None)
         if schedule_doc.get("decode_always_a16") is False:
             schedule_doc.pop("decode_always_a16", None)
         return dict(receipt=pin(self.root, "receipt", wire), expected_scope=wire["scope"],

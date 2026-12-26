@@ -299,6 +299,9 @@ def test_heterogeneous_block_menus_solve_and_replay(tmp_path, disjoint):
     replay = replay_pareto_v2(doc, raw, digest, point_id=point["point_id"], **args)
     assert (replay.point_id, replay.assignment_sha256, replay.frontier_sha256) == (
         point["point_id"], DIRECT_ASCII_STRICT.sha256(assignment), digest)
+    conflict = pin(tmp_path, "conflict", built.schedule | {"wire_health_escapes": {"c": {C: "lost"}}})
+    refused = solve_and_publish_v2(**(args | dict(schedule=conflict)))
+    assert refused["status"] == "coverage_error" and "failed wire_health" in refused["first_refusal"]
 
 
 def test_heterogeneous_block_menus_refuse_invalid_candidates_and_prices(tmp_path):

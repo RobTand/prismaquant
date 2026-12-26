@@ -25,6 +25,7 @@ from .urtq_spec import (COLLAPSE_REL_FROB, COLLAPSE_ROW_MIN_REL_FROB, COLLAPSE_R
 DECISION_SCHEMA, SCHEMA = "prismaquant.pqx_release_decision.v1", "prismaquant.pqx_b2_pool.v2"
 #: The render, the difference to the FP32 source and the product are FP32. The loss sums the products of a window before it squares.
 CONTRACT = "fp32_render_and_delta"
+POOL_GATE_ESTIMATOR = "linear_pool_v1"
 MANIFEST, RECORD = "POOL_MANIFEST.json", "COMPLETE.json"
 PLANES = ("ext.trellis", "urtq1", "su", "sv")
 check = Contract(ValueError, "PQX B2 pool: ")
@@ -216,7 +217,7 @@ def pool_cost_document(plan, plan_sha256, root, receipts, evidence, targets, wor
                 completion_mask_sha256=method["mask_sha256"], guard_version=evidence["guard"]["version"], total_seqs=len(targets),
                 k_probes=method["probes"], seed_base=method["seed"], seq_len=method["seq_len"], probe_distribution=method["probe_distribution"],
                 temperature=method["temperature"], components=["W", "A", "WA"], weight_delta_contract=CONTRACT, evidence=evidence,
-                sequences_with_gradient=visits, per_unit=per_unit)
+                gate_estimator=POOL_GATE_ESTIMATOR, sequences_with_gradient=visits, per_unit=per_unit)
 
 
 def pool_prices(base, spec, plan, plan_sha256, workers=None):

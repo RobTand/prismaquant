@@ -42,6 +42,57 @@ def block_projections(plan, block, members, modules, profile, *, sparse=False):
     return weights, dense, packed
 
 
+class _SwiGLU(NamedTuple):
+    up: str
+    down: str
+    limit: float | None
+    pre_down_expert: int | None = None
+
+
+def _swiglu_taps(dense, stacks, modules, priced):
+    """Complete only the tapped roster. Keep the priced weights and menus unchanged."""
+    import torch
+    from .grouped_experts import silu_activation
+
+    def silu(owner):
+        fn = getattr(owner, "act_fn", None)
+        if fn is not None:
+            return silu_activation(fn) or fn is torch.nn.functional.silu
+        cls = type(owner)
+        return (cls.__module__.split(".")[-1], cls.__name__) in {
+            ("modeling_deepseek_v41", "SharedExpert"), ("modeling_lfm2_moe", "Lfm2MoeMLP"),
+            ("modeling_lfm2", "Lfm2MLP"), ("modeling_glm5_next", "Glm5NextTextExperts")}
+
+    def limit(owner):
+        return getattr(owner, "swiglu_limit", getattr(owner, "limit", None))
+
+    gates = {}
+    siblings = {"gate_proj": ("up_proj", "down_proj"), "w1": ("w3", "w2")}
+    for name in tuple(dense):
+        parent, dot, role = name.rpartition(".")
+        owner = modules.get(parent)
+        if role in siblings and silu(owner):
+            up, down = (parent + dot + r for r in siblings[role])
+            if up in modules and down in modules:
+                dense.update({up: modules[up], down: modules[down]})
+                gates[name] = _SwiGLU(up, down, limit(owner))
+    siblings["gate"] = "up", "down"
+    for owner, groups, _ in stacks:
+        if not silu(owner):
+            continue
+        for expert, names in groups.get("gate_up_proj", {}).items():
+            if len(names) != 2 or names[0] not in priced:
+                continue
+            gate, up = names
+            prefix, dot, role = gate.rpartition(".")
+            if role not in siblings or up != prefix + dot + siblings[role][0]:
+                continue
+            down, = groups.setdefault("down_proj", {}).setdefault(expert, (prefix + dot + siblings[role][1],))
+            pre = expert if getattr(owner, "pre_down_routing_weight", False) else None
+            gates[gate] = _SwiGLU(up, down, limit(owner), pre)
+    return gates
+
+
 def require_fit_routes(top_k_index, top_k_weights, routes):
     import torch
     expected_ids, expected_weights = routes()
@@ -183,7 +234,7 @@ def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, 
 
 
 def _projection_batch(name, weight, samples, renders, contracts, maxima, rank_k, groups, *,
-                      return_parts=False, upgrade_contracts=None):
+                      return_parts=False, upgrade_contracts=None, gates=None):
     import torch
     from .perturbed_x_cache import _activation_qdq
 
@@ -239,6 +290,9 @@ def _projection_batch(name, weight, samples, renders, contracts, maxima, rank_k,
             width = g.shape[-1]
             require(x.shape[-2] == groups and groups * width == weight.shape[0], f"grouped projection differs for {name}")
         visits.append((g, rows, slot))
+    if gates:
+        return [_gate_scores(name, weight, rows, dx, gate, renders, contracts, return_parts, upgrade_contracts)
+                for (_, rows, dx), gate in zip(visits, gates, strict=True)]
     if groups is None:
         return _tiled_scores(name, weight, visits, renders, contracts,
                              return_parts=return_parts, upgrade_contracts=upgrade_contracts)
@@ -264,6 +318,61 @@ def _projection_batch(name, weight, samples, renders, contracts, maxima, rank_k,
                 for fmt, score in values.items():
                     total[fmt] = total.get(fmt, 0) + score
     return totals
+
+
+def _weight_delta(name, source, rendered):
+    import torch
+
+    require(rendered.dtype in (source.dtype, torch.float32), f"render dtype differs from source for {name}")
+    work = torch.empty_like(rendered, dtype=torch.float32)
+    # The input dtypes select the subtraction precision before the FP32 accumulation.
+    return torch.sub(rendered, source, out=work)
+
+
+def _gate_scores(name, weight, rows, dx, gate, renders, contracts, return_parts, upgrades):
+    """Recompute the finite change at the product, holding the up branch fixed."""
+    from torch.nn import functional as F
+
+    up, down, grad, route, limit, biases, active = gate
+    probes = len(grad)
+    grad = grad.flatten(0, 1).float()
+    budget = min(weight.numel(), max(weight.shape[1], STAGE1_TILE_ELEMENTS))
+    step = max(1, budget // max(weight.shape[1], len(grad)))
+    joint, only, upgraded = {}, {}, {}
+    for start in range(0, len(weight), step):
+        tile = slice(start, start + step)
+        gh = (grad @ down[:, tile].detach().float()).view(probes, len(rows), -1)
+        if route is not None:
+            gh.mul_(route)
+        active.logical_or_(gh.any())
+        if not contracts:
+            continue
+        source = weight[tile].detach()
+        g, u = (F.linear(rows, w.float(), b[tile].detach().float() if b is not None else None)
+                for w, b in zip((source, up[tile].detach()), biases, strict=True))
+        if limit:
+            u.clamp_(-limit, limit)
+        base = F.silu(g.clamp(max=limit) if limit else g)
+
+        def add(table, fmt, delta):
+            changed = g + delta
+            if limit:
+                changed.clamp_(max=limit)
+            dh = F.silu(changed, inplace=True).sub_(base).mul_(u)
+            z = gh.flatten(1) @ dh.flatten()
+            table[fmt] = table.get(fmt, 0) + z
+
+        for key, (_, formats) in contracts.items():
+            for fmt in formats:
+                rendered = renders[name, fmt][tile].detach()
+                dg = rows @ _weight_delta(name, source, rendered).T
+                if return_parts:
+                    add(only, fmt, dg)
+                add(joint, fmt, dg if key is None else dg + dx[key] @ rendered.float().T)
+                for upgrade, (_, menu) in (upgrades or {}).items():
+                    if fmt in menu:
+                        add(upgraded, fmt, dg + dx[upgrade] @ rendered.float().T)
+    return (joint, only, upgraded) if return_parts else joint
 
 
 def _tiled_scores(name, weight, visits, renders, contracts, *, return_parts=False, upgrade_contracts=None):
@@ -302,13 +411,7 @@ def _tiled_scores(name, weight, visits, renders, contracts, *, return_parts=Fals
                 ga = [grad.T @ dx[key] for grad, (_, _, dx, *_) in zip(grads, batch)]
             for fmt in formats:
                 rendered = renders[name, fmt][tile].detach()
-                require(rendered.dtype in (source.dtype, torch.float32), f"render dtype differs from source for {name}")
-                work = torch.empty_like(rendered, dtype=torch.float32)
-                if rendered.dtype == torch.float32:  # FP32_DELTA: a trellis render subtracts in FP32.
-                    work.copy_(rendered)
-                    torch.sub(work, source, out=work)
-                else:  # SOURCE_DTYPE_DELTA: the source-dtype subtraction rounds dW before the FP32 cast.
-                    torch.sub(rendered, source, out=work)
+                work = _weight_delta(name, source, rendered)
                 for i, (g, rows, _, w_sum, _, _) in enumerate(batch):
                     w = (gw[i] * work).sum() if single else project(i, g, rows)
                     w_sum[fmt] = w_sum[fmt] + w if fmt in w_sum else w
@@ -494,7 +597,7 @@ def _join_b2(parts, sequences, probes, roster, *, units=None, act_bits=None, vis
 def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozenset(), *,
                structures=None, windows=(), early_stop_bounds=None, rank_k=None, profile=None, batch=1,
                unscored=frozenset(), sequence_rows=None, decode_always_a16=False, completion_mask=None,
-               a16_only=frozenset(), shard=None, parts=None, identity=None, visits=None):
+               a16_only=frozenset(), shard=None, parts=None, identity=None, visits=None, swiglu=None, route_trace=None):
     """Accumulate half the squared joint W+A+WA projection per sequence and probe over tap ``windows``.
 
     Each window is one fit sequence, in ``fit_ids`` order. ``sequence_rows`` (a ``pact_b2_rows.B2Rows``) also keeps the
@@ -600,9 +703,35 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
                 table.setdefault(key, []).append((n, value))
             fresh.clear()
 
+    pre = [s.pre_down_expert for s in (swiglu or {}).values() if s.pre_down_expert is not None]
+
+    def gate_inputs(window, n):
+        from .grouped_experts import expert_rows
+
+        taps = {name: (w, grad) for names, _, weights, grad in window for name, w in zip(names, weights)}
+        if pre:
+            # The verified CPU trace uses the same stable (slot, token) order as both expert forwards.
+            ids, routing = _stage1_route_at(route_trace, n)
+            require(routing is not None, "pre-down SwiGLU needs routing weights")
+            _, pairs, ends, _ = expert_rows(ids, max(pre) + 1)
+            offsets = [0, *ends.tolist()]
+            routed = routing.flatten()[pairs].to(fit_ids.device).view(-1, 1)
+        inputs = {}
+        for name, (up, down, limit, expert) in swiglu.items():
+            if name not in taps:
+                continue
+            require(up in taps and down in taps, f"incomplete SwiGLU taps for {name}")
+            route = None if expert is None else routed[offsets[expert]:offsets[expert + 1]]
+            require(route is None or len(route) == taps[down][1].shape[1], f"wrong SwiGLU route count for {name}")
+            biases = tuple(getattr(dense.get(k), "bias", None) for k in (name, up))
+            inputs[name] = taps[up][0], *taps[down], route, limit, biases
+        return inputs
+
     def accumulate(windows, start):
         deltas, uses, visits = {}, defaultdict(int), defaultdict(list)
+        gates = defaultdict(list)
         for n, window in enumerate(windows, start):
+            pairs = gate_inputs(window, n) if swiglu else {}
             for names, x, weights, gradient in window:
                 if len(names) == 1 and structures and structures.get(names[0]) == "embedding":
                     name, = names
@@ -627,8 +756,11 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
                     if name not in menus:  # Unrequested sibling of a packed projection.
                         continue
                     require(name not in unrouted, "trace-unrouted owner received a gradient")
-                    seen[name] = seen.get(name, 0) + g.any()
-                    if contracts[name]:
+                    if name in pairs:
+                        gates[name, w].append((*pairs[name], g.any()))
+                    else:
+                        seen[name] = seen.get(name, 0) + g.any()
+                    if contracts[name] or name in pairs:
                         visits[name, w].append((g.squeeze(0), x, n))
                         uses[x] += 1
 
@@ -642,7 +774,8 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
             ]
             k = rank_k[name] if rank_k is not None else None
             up = upgrade_contracts.get(name) if mask_active else None
-            if len(samples) == 1:
+            paired = gates.get((name, weight))
+            if len(samples) == 1 and not paired:
                 g, x, rows, dx, dmask = samples[0]
                 scores = [_projection_scores(name, weight, g, x, rows, renders, contracts[name], maxima,
                                              deltas=dx, groups=grouped.get(name), rank_k=k, decode_mask=dmask,
@@ -650,7 +783,9 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
                 del rows, dx
             else:
                 scores = _projection_batch(name, weight, samples, renders, contracts[name], maxima, k, grouped.get(name),
-                                           return_parts=mask_active, upgrade_contracts=up)
+                                           return_parts=mask_active, upgrade_contracts=up, gates=paired)
+            for *_, active_gate in paired or ():
+                seen[name] = seen.get(name, 0) + active_gate
             for (g, x, n), entry in zip(active, scores, strict=True):
                 values, w_values, up_values = entry if mask_active else (entry, None, None)
                 scales = dict(zip(values, scale_row_batch(g, x, [renders[name, fmt] for fmt in values], probes,
@@ -1265,7 +1400,8 @@ def _stage1_saved_activations(config, first_layer, tokens, streams):
     return 4 * (block + attention + hyper) + depth * sum(auxiliary_bytes(config, tokens, streams))
 
 
-def _stage1_layer_bytes(config, layer, tokens, width, dense, stacks, traces, probes, boundary, batch=1, streams=None):
+def _stage1_layer_bytes(config, layer, tokens, width, dense, stacks, traces, probes, boundary, batch=1, streams=None,
+                        swiglu=None):
     """Charge one call of a layer recompute with its taps and the probe cotangents on both sides."""
     if layer == -1:
         # Prelude, incoming probes and their read ahead, tapped gradients and FP32 lookup rows.
@@ -1282,7 +1418,16 @@ def _stage1_layer_bytes(config, layer, tokens, width, dense, stacks, traces, pro
     # Logits and Fisher buffers at the head, input QDQ and deltas, tapped outputs and their cotangents.
     # Rows: the input, its gradient, the cotangents above and below, and one read ahead and one write behind.
     # A call over a batch holds every term once per sequence: attention is quadratic only within a sequence.
-    return call_batch(layer, config.num_hidden_layers, batch) * (
+    extra = 0
+    if swiglu:
+        slots = traces[layer]["topk_ids"].shape[-1] if stacks else 1
+        # One FP32 down cotangent, the route factors, and one gate tile at a time, even in a sibling's wave.
+        rows = tokens * slots
+        channels = max([dense[n].out_features for n in swiglu if n in dense] +
+                       [m.gate_up_proj.shape[1] // 2 for m, groups, _ in stacks if "gate_up_proj" in groups])
+        tile = max(probes * rows, width, min(channels * width, STAGE1_TILE_ELEMENTS))
+        extra = 4 * rows * (probes * config.hidden_size + batch) + 32 * tile
+    return extra + call_batch(layer, config.num_hidden_layers, batch) * (
         4 * tokens * (head + 12 * width + (1 + probes) * tapped + 4) + saved
         + (4 * probes + 3) * (boundary + diff) + 3 * selection)
 
@@ -1423,13 +1568,48 @@ def _stage1_observation(plan, spec, model, modules, device):
 
 
 def _check_hout_token_scope(spec, base, token_scope):
-    if "hout_diags" not in spec or "hessian_reference" not in spec:
-        return
+    if "hessian_reference" not in spec:
+        return base, {}, 0
     ref_path = pin(base, spec["hessian_reference"]).path.resolve().parent
-    capture_id = read_pin(ref_path, read_pin(base, spec["hessian_reference"])["canonical_capture"])["identity"]
-    hout_scope = (capture_id.get("hout_diag_provenance") or {}).get("token_scope", "all")
-    require(capture_id.get("hout_diag_sha256") == spec["hout_diags"]["sha256"] and hout_scope == token_scope,
-            f"hout_diags token_scope {hout_scope!r} differs from Stage 1 token_scope {token_scope!r}")
+    reference = read_pin(base, spec["hessian_reference"])
+    if "canonical_capture" not in reference and "hout_diags" not in spec:
+        return base, {}, 0
+    capture = reference["canonical_capture"]
+    manifest = read_pin(ref_path, capture)
+    if "hout_diags" in spec:
+        capture_id = manifest["identity"]
+        hout_scope = (capture_id.get("hout_diag_provenance") or {}).get("token_scope", "all")
+        require(capture_id.get("hout_diag_sha256") == spec["hout_diags"]["sha256"] and hout_scope == token_scope,
+                f"hout_diags token_scope {hout_scope!r} differs from Stage 1 token_scope {token_scope!r}")
+    return (pin(ref_path, capture).path.resolve().parent, manifest.get("entries", {}),
+            reference.get("load_policy", {}).get("max_file_bytes", 0))
+
+
+def _stage1_hessians(plan, spec, base, token_scope, names):
+    import io
+    import torch
+    from .pact_campaign_io import pinned_bytes
+    from .pact_campaign_wire import _hout_unit, output_head_tensor
+
+    root, entries, bound = _check_hout_token_scope(spec, base, token_scope)
+    refs = {}
+    if entries:
+        head = output_head_tensor(plan)
+        for name in names:
+            if name == "lm_head" or (head and plan["source_keys"].get(name) == head):
+                continue
+            unit = _hout_unit(plan, name)
+            if unit in entries:
+                refs[name] = entries[unit]
+
+    def load(name):
+        if name in refs:
+            raw = pinned_bytes(root, refs[name])
+            data = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
+            return data["hessian"].float().div_(max(int(data["count"]), 1))
+
+    sizes = {n: bound or pin(root, ref).path.stat().st_size for n, ref in refs.items()}
+    return load, sizes, {n: ref["sha256"] for n, ref in refs.items()}
 
 
 def stage1_wires(rosters, base, plan, diags=None):
@@ -1507,10 +1687,10 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
     from .campaign_tier_store import hca_binder
     from .hardware_tiers import capability, planes, scratch_tiers
     from .pact_campaign_io import campaign_json
-    from .pact_campaign_io import stage1_sequence_batch
+    from .pact_campaign_io import GATE_ESTIMATOR, stage1_sequence_batch
     from importlib.util import find_spec
     from .memory_management import release_streamed_anchor_allocator_cache, reserve_allocation
-    from .pact_campaign_wire import campaign_rosters, render_groups, scored_wires
+    from .pact_campaign_wire import _check_renders, campaign_rosters, render_groups, scored_wires
     from .pact_campaign_workspace import stage1_space, stage1_waves, reserve_stage1_wave
     from .pact_planning_contracts import completion_logit_mask, stage1_decode_always_a16, stage1_token_scope
     from .sequence_group_plan import batch_row_ranges, mask_targets, plan_sequence_groups
@@ -1550,7 +1730,8 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
     fit, fit_mask = stage1_fit_draw(spec, base, device, plan)
     seq_rows = {}
     token_scope = stage1_token_scope(spec, fit_mask is not None)
-    _check_hout_token_scope(spec, base, token_scope)
+    hessian, entry_bytes, gram_keys = _stage1_hessians(
+        plan, spec, base, token_scope, (m for _, _, members, _ in rosters for m in members))
     decode_always_a16 = stage1_decode_always_a16(spec, fit_mask is not None)
     logit_mask = completion_logit_mask(fit_mask, fit.shape) if token_scope == "completion" else None
     folders, sigma_fold = {}, spec.get("fold_sigma", "full")
@@ -1685,6 +1866,7 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
                 r.taps_at[layer][0].update((m, r.dense[m]) for m in members if m in r.dense)
         for stack in r.stacks.values():
             r.taps_at[stack[2]][1].append(stack)
+        r.swiglu = {at: _swiglu_taps(*taps, r.modules, member_structures) for at, taps in r.taps_at.items()}
         r.traces = {layer: {k: v[r.rows.start:r.rows.stop] for k, v in trace.items()} for layer, trace in traces.items()}
     taps_at = home.taps_at
     width = max((w.shape[1] for (_, b, _, _), weights in zip(rosters, weights_by_shard, strict=True)
@@ -1694,7 +1876,7 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
     boundary = fit.shape[1] * config.hidden_size * streams * torch.bfloat16.itemsize
     def layer_bytes(layer):
         return _stage1_layer_bytes(config, layer, fit.shape[1], width, *taps_at.get(layer, ({}, [])), traces,
-                                   spec["k_probes"], boundary, batch, streams)
+                                   spec["k_probes"], boundary, batch, streams, home.swiglu.get(layer))
     sigma = 0
     if any(not pqx_format(f) for *_, menu in rosters for f in menu) or (emb and emb_catalog):
         from tessera.alphabet import BF16_GRID
@@ -1709,7 +1891,7 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
         held = B2Rows(max(map(len, shards)), spec["k_probes"], shard=True) if folders and peers else None
         charge = stage1_space(weights, wires[i][1].get(aliases[0], {}), cuda=fit.device.type != "cpu", sigma_bytes=sigma,
                               gpu_unpack=gpu_unpack, graph_bytes=0 if fixed_block else layer_bytes(layer_of[i]),
-                              sequence_rows=rows, fold=any(map(is_fold, aliases)))
+                              sequence_rows=rows, fold=any(map(is_fold, aliases)), entry_bytes=entry_bytes)
         # Each fold alias holds a second FP32 render; every alias keeps its own sequence rows.
         extra = sum(map(is_fold, aliases)) * sum(4 * w.numel() for w in weights.values()) + sum(
             (len(aliases) - 1) * rows.retained_bytes(n) + len(aliases) * (
@@ -1780,7 +1962,7 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
 
     cells_by_shard = [defaultdict(dict) for _ in rosters]
     identities = [{} for _ in rosters]
-    def decode(i, aliases, names, role_views=None):
+    def decode(i, aliases, names, sources, role_views=None):
         # The views of an installed layer: a streamed layer has new storage at each install.
         _, block, _, _ = rosters[i]
         root, catalog = wires[i]
@@ -1792,11 +1974,17 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
                 cells_by_shard[i][member].update(candidates)
             if not selected:
                 return {}
+        sources.update(selected)
         rendered, cells = scored_wires(selected, aliases, root, catalog, plan["source_keys"], identities[i], role_views,
+                                       check_health=False,
                                        **({"fold": folders[i]} if folders else {}))
         for member, candidates in cells.items():
             cells_by_shard[i][member].update(candidates)
         return rendered
+
+    def check_wave(sources, renders, cells):
+        _check_renders(sources, renders, hessian if gram_keys.keys() & sources.keys() else None,
+                       gram_keys=gram_keys, cells=cells, pqx=plan.get("lane") == "pqx")
 
     # A fixed-only job walks every layer, so the initialization audit covers the whole source.
     count = config.num_hidden_layers
@@ -1807,7 +1995,10 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
         try:
             for i, aliases, names in fixed_work:
                 if layer_of[i] == layer:
-                    decode(i, aliases, names)
+                    # A fixed frame has one format. Release its renders before the next reservation.
+                    sources = {}
+                    check_wave(sources, decode(i, aliases, names, sources), None)
+                    del sources
         finally:
             if layer < count:
                 release(layer)
@@ -1857,7 +2048,8 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
                 if peers:
                     options |= dict(visits=visits, identity=codec.sha256([binding, cells]))
                 else:
-                    return measure_b2(fit, dense_of(home), renders, menus, maxima, spec["k_probes"], windows=windows[0], **options)
+                    return measure_b2(fit, dense_of(home), renders, menus, maxima, spec["k_probes"], windows=windows[0],
+                                      swiglu=home.swiglu.get(layer), route_trace=home.traces.get(layer), **options)
 
                 def shard(r, windows):
                     copies = {id(t): t for t in renders.values()}  # Aliases share one render on every device.
@@ -1867,7 +2059,8 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
                         rows.bind(r.fit.device)
                     mask = None if completion_mask is None else completion_mask[r.rows.start:r.rows.stop]
                     return measure_b2(r.fit, dense_of(r), {key: copies[id(t)] for key, t in renders.items()}, menus, maxima,
-                                      spec["k_probes"], windows=windows, shard=r.rows,
+                                      spec["k_probes"], windows=windows, shard=r.rows, swiglu=r.swiglu.get(layer),
+                                      route_trace=r.traces.get(layer),
                                       **options | dict(completion_mask=mask, sequence_rows=rows))
                 parts = list(replica_windows(shard, windows, replicas, devices, stop=stop))
                 return measure_b2(fit, dense_of(home), renders, menus, maxima, spec["k_probes"], parts=parts, **options)
@@ -1931,20 +2124,23 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
                         list(replica_windows(drain, windows, replicas, devices, stop=stop))
                         continue
                     reserve_wave(wave, lambda guard: guard.check)
-                    renders, role_views = {}, {}
+                    renders, role_views, sources = {}, {}, {}
                     menus = {member: [] for i, (_, block, members, _) in enumerate(rosters)
                              if layer_of[i] == layer and block["module"] not in fixed for member in members}
                     progress(f"layer {layer}: decode {len(wave)} groups of physical wires")
                     for i, aliases, names in wave:
-                        rendered = decode(i, aliases, names, role_views)
+                        rendered = decode(i, aliases, names, sources, role_views)
                         renders.update(rendered)
                         for member in names:  # A fold alias is scored only where its fold exists.
                             menus[member].extend(a for a in aliases if not is_fold(a) or (member, a) in rendered)
                     del role_views, rendered  # No reference may outlive the wave's renders.
+                    wave_cells = {n: cells_by_shard[i][n] for i, _, names in wave for n in names}
+                    check_wave(sources, renders, wave_cells)
+                    del sources
                     progress(f"layer {layer}: decoded {len(renders)} renders")
                     rows_at = B2Rows(len(fit), spec["k_probes"]) if folders else None
                     scores, counts = score(windows, renders, menus, maxima, lambda r: r.taps_at.get(layer, ({}, []))[0],
-                                           [layer, {n: cells_by_shard[i][n] for i, _, names in wave for n in names}] if peers else None,
+                                           [layer, wave_cells] if peers else None,
                                            unrouted=unrouted, sequence_rows=rows_at,
                                            structures=member_structures, rank_k=rank_k, profile=profile,
                                            batch=call_batch(layer, count, batch), unscored=unscored,
@@ -2033,7 +2229,7 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
                 **({} if logit_mask is None else {"completion_tokens": int(logit_mask.sum())}),
                 **({} if configured_batch == default_batch else {"sequence_batch": configured_batch}),
                 **({"decode_always_a16": True} if decode_always_a16 else {}),
-                probe_distribution="rademacher", components=["W", "A", "WA"],
+                probe_distribution="rademacher", components=["W", "A", "WA"], gate_estimator=GATE_ESTIMATOR,
                 **weight_delta_fields(fmt for menu in cells.values() for fmt in menu), **cost_ref)
             cost_ref["sensitivity"] = write(directory, "sensitivity.json", codec.encoded(cost))
         manifest = dict(block=name, start=start, end=end, inputs=sub_spec, **observation,
