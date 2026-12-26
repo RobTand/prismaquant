@@ -278,26 +278,36 @@ class _Fleet:
     def assign(self, spec, eligible, backend, prior):
         key, req = spec.node_key, spec.resource_req
         fitting, hosts = self.candidates(req, eligible, key)
+        reserve = req.exclusive or req.nodes > 1 or any(req.on(h).exclusive for h in hosts)
         if self.capacities and len(fitting) < req.nodes:
-            if req.exclusive or req.nodes > 1:
+            if reserve:
                 self.reserve(req.nodes, hosts, fitting)
             return None
         if not prior:
             check.require(backend.reconcile(key) is None, "submission without durable intent")
-        if fitting:
-            req = req.on(fitting[0])
-        if not req.exclusive:
-            return fitting[:req.nodes], None
-        pool = LeasePool(str(req.exclusive), req.nodes, fitting)
-        try:
-            lease = backend.acquire_exclusive_lease(pool, key, req.ttl_s)
-        except BlockingIOError:
+        # Keep a multi-host lease atomic. A single GPU job can try each host with its own budget and gate.
+        single = fitting and req.nodes == 1 and (req.gpus or req.per_host)
+        candidates = ((h,) for h in fitting) if single else (fitting,)
+        held = None
+        for group in candidates:
+            need = req.on(group[0]) if group else req
+            chosen, lease = group[:req.nodes], None
+            try:
+                if need.exclusive:
+                    pool = LeasePool(str(need.exclusive), req.nodes, group)
+                    lease = backend.acquire_exclusive_lease(pool, key, need.ttl_s)
+                    chosen = lease.leased_hosts
+                    check.require(len(chosen) == req.nodes and (not self.capacities or set(chosen) <= set(group)),
+                                  "lease outside eligible hosts")
+                submit = backend.admit(spec, chosen, lease) if chosen and hasattr(backend, "admit") else None
+                return chosen, lease, submit or backend.submit
+            except AdmissionHold as exc:
+                held = exc
+            except BlockingIOError as exc:
+                held = held or exc
+        if reserve:
             self.reserve(req.nodes, hosts, fitting)
-            raise
-        chosen = lease.leased_hosts
-        check.require(len(chosen) == req.nodes and (not self.capacities or set(chosen) <= set(fitting)),
-                      "lease outside eligible hosts")
-        return chosen, lease
+        raise held
 
 
 class Reconciler:
@@ -592,6 +602,10 @@ class Reconciler:
             prior = result.records.get(name)
             try:
                 assignment = fleet.assign(bound.spec, eligible, self.backend, prior)
+            except AdmissionHold as held:
+                result.waiting[name], result.waiting_for_lease = str(held), True
+                result.retry_after_s = min(5, result.retry_after_s or 5)
+                continue
             except BlockingIOError:
                 result.waiting[name] = "exclusive resource busy"
                 result.waiting_for_lease = True
@@ -600,15 +614,7 @@ class Reconciler:
                 result.waiting[name] = "exclusive resource busy" if req.exclusive else "host capacity busy"
                 result.waiting_for_lease |= external_wait
                 continue
-            chosen, lease = assignment
-            submit = self.backend.submit
-            if chosen and hasattr(self.backend, "admit"):
-                try:
-                    submit = self.backend.admit(bound.spec, chosen, lease) or submit
-                except AdmissionHold as held:
-                    result.waiting[name], result.waiting_for_lease = str(held), True
-                    result.retry_after_s = min(5, result.retry_after_s or 5)
-                    continue
+            chosen, lease, submit = assignment
             if capacities:
                 fleet.charge(req, chosen, key)
             self._submit(result, name, prior, claims, lease, chosen, bool(capacities), submit)

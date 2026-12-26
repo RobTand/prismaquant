@@ -986,7 +986,7 @@ def graph(docs, out, until, fleet, documents, launcher, store):
         prepare[name] = make if req.gpus else lambda p: dict(make(p), cpu_budget=booking(False, req.memory_gib * GIB, 0))
 
     def gpu(hosts, shape, estimate, output_bytes):
-        amounts = {}
+        amounts, drains = {}, set()
         for h in hosts:
             cap, kind = inventory[h], KINDS[pins["fleet"][h]["kind"]]
             need(cap.uma == kind["unified"] and cap.shares_per_gpu == (4 if cap.uma else 1), f"{h}: incompatible memory or GPU shares")
@@ -997,10 +997,14 @@ def graph(docs, out, until, fleet, documents, launcher, store):
             need(0 < budget["vram_limit_bytes"] <= cap.device_bytes and size <= cap.memory_gib, f"{h}: {shape} exceeds host or device capacity")
             amounts[h] = dict(cores=kind["cores"], memory_gib=size)
             if cap.uma and size > SPARK_SHARED_GIB:
+                drains.add(h)
+        pool = "gb10" if drains == amounts.keys() else None
+        if not pool:
+            for h in drains:
                 amounts[h]["exclusive"] = h
         most = max(amounts.values(), key=lambda a: a["memory_gib"])
         default = dict(cores=most["cores"], memory_gib=most["memory_gib"])
-        req = ResourceReq(**default, gpus=1, walltime_s=WALL_S, ttl_s=WALL_S, placement="gpu", filesystem=base.filesystem,
+        req = ResourceReq(**default, gpus=1, exclusive=pool, walltime_s=WALL_S, ttl_s=WALL_S, placement="gpu", filesystem=base.filesystem,
                           output_bytes=output_bytes, eligible_hosts=tuple(hosts), estimated_duration_s=estimate, per_host={h: a for h, a in amounts.items() if a != default})
         return req, _bind(docs, documents, budgets, shape)
 

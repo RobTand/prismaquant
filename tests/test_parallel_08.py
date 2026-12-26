@@ -2353,6 +2353,55 @@ def test_refused_exclusive_gate_releases_both_spark_leases(gpu_gate, drains):
     assert set(record.lease.leased_hosts) == set(drains) == {"sparky", "sparklina"}
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("block", ["fv1e", "throttled", "external"])
+def test_spark_job_tries_the_other_host_before_waiting(gpu_gate, drains, tmp_path, monkeypatch, mixed, block):
+    g, nodes = gpu_gate, {}
+    if mixed:
+        nodes["occupied"] = Node(("busy",), resource_req=ResourceReq(gpus=1, placement="host:celestia", walltime_s=900))
+        req = ResourceReq(gpus=1, placement="gpu", memory_gib=24, per_host={h: dict(memory_gib=60, exclusive=h) for h in SPARKS})
+    else:
+        req = ResourceReq(gpus=1, placement="gpu", memory_gib=60, exclusive="gb10")
+    nodes["large"] = Node(("large",), resource_req=req)
+    tried, fxe = [], adapter._fv1e
+
+    def overflow(host, *args):
+        if args[0] == "jobs":
+            tried.append(host)
+            if host == "sparklina" and block == "fv1e":
+                return "running"
+        return fxe(host, *args)
+
+    monkeypatch.setattr(adapter, "_fv1e", overflow)
+    g.doc["per_spark"]["sparklina"].update(throttled=block == "throttled", external_gpu_count=int(block == "external"))
+    g.gate.admission.write_text(json.dumps(g.doc))
+    with closing(ControllerLedger(tmp_path / "db")) as ledger:
+        status = Reconciler(CampaignGraph(nodes), g.backend, ledger, g.backend.records / "pins").reconcile()
+        assert not status.waiting and tried[0] == "sparklina"
+        assert status.records["large"].lease.leased_hosts == ("sparky",)
+        assert set(drains) == set(g.backend.lease_owners()) == {"sparky"}
+        assert "--requires=host:sparky" in g.calls[-1] and "--resources-shape=slot/[core=1;memory=60;gpu=4]" in g.calls[-1]
+        assert ledger.db.execute("SELECT state FROM attempts").fetchall() == [("PENDING",)] * len(nodes)
+
+
+def test_single_spark_hold_backfills_and_releases_all_drains(gpu_gate, drains, tmp_path):
+    g = gpu_gate
+    req = ResourceReq(gpus=1, memory_gib=37, exclusive="gb10")
+    graph = CampaignGraph(dict(large=Node(("large",), resource_req=req), cpu=Node(("cpu",), resource_req=ResourceReq(
+        placement="host:dl380g10", walltime_s=30))))
+    for row in g.doc["per_spark"].values():
+        row["throttled"] = True
+    g.gate.admission.write_text(json.dumps(g.doc))
+    with closing(ControllerLedger(tmp_path / "db")) as ledger:
+        run = Reconciler(graph, g.backend, ledger, g.backend.records / "pins")
+        status = run.reconcile()
+        assert set(status.records) == {"cpu"} and "refused" in status.waiting["large"] and status.waiting_for_lease
+        assert not drains and not g.backend.lease_owners()
+        g.row["throttled"] = False
+        g.gate.admission.write_text(json.dumps(g.doc))
+        assert run.reconcile().records["large"].lease.leased_hosts == ("sparky",)
+
+
 def test_gate_is_read_again_only_for_new_submissions(gpu_gate):
     g = gpu_gate
     saved = g.backend.submit(g.task, after=())

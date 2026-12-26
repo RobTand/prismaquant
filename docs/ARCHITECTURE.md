@@ -26526,7 +26526,9 @@ The scheduler computes the critical path from each node to its most distant leaf
 It adds the node's `estimated_duration_s` or `walltime_s` to the longest remaining child path.
 It orders ready jobs by longest path, longest processing time, fewest eligible hosts and graph order.
 When capacity or a lease blocks a job, it checks the remaining jobs for backfill.
-For an exclusive or multi-host job, it reserves up to the requested host count for that tick, with hosts that fit first.
+For a single GPU job, the scheduler tries each host that fits until it gets the required lease and admission.
+If none can run the job, it reserves up to the requested host count for that tick for exclusive or multi-host work.
+This includes jobs that need a drain only on some hosts. Hosts that fit come first.
 A byte limit does not reserve hosts. CPU jobs prefer CPU-only hosts. GPU jobs prefer hosts outside exclusive pools and smaller memory budgets.
 Live attempts from other campaigns and external leases can keep a blocked campaign polling.
 An unknown attempt keeps its charges and leases until resolution.

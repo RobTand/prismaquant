@@ -293,7 +293,14 @@ def test_work_shapes_bind_their_own_booking_and_lease(world):
     assert (mixed.on("sparky").memory_gib, mixed.on("sparky").exclusive) == (37, "sparky")
     assert req("dsv41_encode[head]").memory_gib == 35 and req("dsv41_parity[L02-spark]").memory_gib == 28
     assert [req(f"dsv41_b2[000_002-{part}]").on("sparky").memory_gib for part in ("forward", "L02_03", "drop")] == [92, 50, 2]
+    assert [req(f"dsv41_b2[000_002-{part}]").exclusive for part in ("forward", "L02_03", "drop")] == ["gb10", "gb10", None]
     assert req("dsv41_b2_pilot").memory_gib == 8
+    world.execution["memory_bounds"]["encode"]["sparklina"] = bounds(18, 20)
+    world.execution["memory_bounds"]["head"] = {h: bounds(25, 15) for h in SPARKS}
+    graph, _ = build(world)
+    assert req("dsv41_encode[head]").exclusive == req("dsv41_encode[L00-dense]").exclusive == "gb10"
+    assert req("dsv41_encode[L00-dense]").on("sparklina").memory_gib == 38
+    assert req("dsv41_encode[L01-e000-016]").exclusive is None
     del world.execution["memory_bounds"]["encode"]["sparky"]
     with pytest.raises(ValueError, match="missing memory bounds for encode"):
         build(world)
