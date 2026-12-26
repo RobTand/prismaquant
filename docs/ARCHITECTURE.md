@@ -26657,7 +26657,9 @@ The final join also needs all state removal receipts.
 **Routed prices (Option A).** The encoder verifies the Fisher markers, vectors, visits, counts and hashes before it selects a price.
 Only leaves with `.ffn.experts.` use `p_out=None` and `unit_price=true`. The label is `unit (routed policy)`.
 If all populations have zero contributions, the label keeps the verified visit count and the zero cotangent count.
-Shared experts, attention and other dense leaves keep the committed completion estimate. The head keeps the exact diagonal.
+A Fisher marker must match the active target count of its committed part. Dense visits equal rows times sequence length.
+Head visits and contributions both equal the active target count. Shared experts, attention and other dense leaves keep
+the committed completion estimate. The head keeps the exact diagonal.
 Each of these leaves needs a positive signal and `unit_price=false`. The reader checks the exact label and Boolean.
 The solve reader requires `unit_price=true` on routed rows. Both readers reject Boolean, negative and nonfinite guard
 measurements. Missing errors keep the explicit rejection reasons. The worker digest includes the shared numerical

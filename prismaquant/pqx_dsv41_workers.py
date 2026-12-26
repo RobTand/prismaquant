@@ -489,6 +489,9 @@ class Inputs:
         g, d = self.gen, m["draw"]
         need(m["digests"] == self.digests and m["layer"] == self.layer, f"{name}: another checkpoint or layer")
         need(m["generation_id"] == g["generation_id"] and m["identity_sha256"] == g["identity_sha256"] and m["part"] == root.name and d["rows"] == done["rows"], f"{name}: another generation")
+        if done["kind"] == "fisher":
+            need(type(m.get("active_targets")) is int and m["active_targets"] == done["active_targets"],
+                 f"{name}: Fisher population differs from the committed part")
         need(not self.production or (d["role"] == "encode" and d["disjoint"] and len(set(d["disjoint"].values())) == 3), f"{name}: the draw is not a disjoint encode draw")
         return m
 
@@ -509,7 +512,8 @@ class Inputs:
         t = self.t
         spec = {"head": ("head", 0, (t["vocab_size"], t["hidden_size"]), "head")} if self.kind == "head" else self.common.leaves(t, self.layer)
         need(self.fishers, "no Fisher population")
-        for tensors, facts, active in self.fishers:
+        spans = sorted(f["rows"] for f in self.gen["plan"]["fishers"])
+        for (tensors, facts, active), (lo, hi) in zip(self.fishers, spans, strict=True):
             need(type(active) is int and active > 0, "invalid Fisher population")
             need(set(facts) == set(spec), f"the Fisher counts do not cover the leaves: {sorted(set(facts) ^ set(spec))[:4]}")
             for k, f in facts.items():
@@ -521,8 +525,12 @@ class Inputs:
                 need(f["contributing"] == f["positive"] == 0 if v is None else list(v.shape) == [spec[k][2][0]] and bool((v.isfinite() & (v >= 0)).all()) and int((v > 0).sum()) == f["positive"]
                      and (f["positive"] > 0) == (f["contributing"] > 0), f"{k}: the Fisher vector does not agree with its counts {f}")
                 need(".ffn.experts." in k or f["positive"] > 0, f"{k}: a dense leaf or the head without a price")
+                if k == "head":
+                    need(f["visits"] == f["contributing"] == active, "head Fisher counts differ from active targets")
+                elif ".ffn.experts." not in k:
+                    need(f["visits"] == (hi - lo) * self.gen["identity"]["method"]["seq_len"], f"{k}: invalid dense visits")
         if self.kind == "bank":  # The reverse sweep must see the routes that the forward sweep stored for the same rows.
-            hits, spans = [0] * t["n_routed_experts"], [f["rows"] for f in self.gen["plan"]["fishers"]]
+            hits = [0] * t["n_routed_experts"]
             for m in self.meta:
                 if any(a <= m["draw"]["rows"][0] < b for a, b in spans):
                     hits = [x + y for x, y in zip(hits, m["hits"])]

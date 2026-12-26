@@ -484,7 +484,7 @@ def fisher(leaf, visits=2, value=4):
     inputs.dev, inputs.layer = "cpu", 2
     inputs.t = dict(n_routed_experts=1, vocab_size=2, hidden_size=1)
     inputs.common = SimpleNamespace(leaves=lambda *_: {leaf: (leaf, 0, (2, 1))})
-    inputs.gen = dict(identity=dict(method=dict(probes=2)), plan=dict(fishers=[dict(rows=[0, 2])]))
+    inputs.gen = dict(identity=dict(method=dict(probes=2, seq_len=2)), plan=dict(fishers=[dict(rows=[0, 1])]))
     inputs.meta = [dict(draw=dict(rows=[0, 2]), hits=[visits])]
     inputs.fishers = [({leaf + ".p_out": torch.tensor([value, 0.])} if visits else {},
                        {leaf: dict(visits=visits, contributing=visits if value else 0, positive=int(bool(value)))}, 2)]
@@ -502,7 +502,8 @@ def test_routed_unit_price_after_fisher_checks(visits, value, label):
 @pytest.mark.parametrize("leaf", NON_ROUTED)
 def test_non_routed_keeps_committed_fisher_and_refuses_zero(leaf):
     inputs = fisher(leaf)
-    inputs.fishers.append((*fisher(leaf, value=8).fishers[0][:2], 6))
+    inputs.gen["plan"]["fishers"].append(dict(rows=[1, 4]))
+    inputs.fishers.append((*fisher(leaf, visits=6, value=8).fishers[0][:2], 6))
     inputs.check_fishers()
     p_out, price = inputs.price(leaf)
     assert p_out.tolist() == [7., 0.]
@@ -518,6 +519,26 @@ def test_bad_fisher_counts(change):
     inputs.fishers[0][1][ROUTED].update(change)
     with pytest.raises(ValueError, match="counts|routed"):
         inputs.check_fishers()
+
+
+@pytest.mark.parametrize("leaf,change", [("head", dict(visits=77, contributing=77)), ("head", dict(contributing=1)),
+                                        (ATTENTION, dict(visits=3)), (SHARED, dict(visits=1))])
+def test_fisher_visits_match_the_scored_population(leaf, change):
+    inputs = fisher(leaf)
+    inputs.fishers[0][1][leaf].update(change)
+    with pytest.raises(ValueError, match="head Fisher counts|dense visits"):
+        inputs.check_fishers()
+
+
+def test_fisher_marker_must_match_the_committed_population(tmp_path):
+    inputs = fisher("head")
+    inputs.digests, inputs.layer, inputs.production = {}, -1, False
+    inputs.gen.update(identity_sha256=A, generation_id="generation")
+    marker = dict(layer=-1, digests={}, draw=dict(rows=[0, 1]), part=tmp_path.name, identity_sha256=A,
+                  generation_id="generation", active_targets=3)
+    pin = put(tmp_path / "head.json", marker)
+    with pytest.raises(ValueError, match="population differs"):
+        inputs.marker(tmp_path, "head.json", dict(kind="fisher", rows=[0, 1], active_targets=2, markers={"head.json": pin["sha256"]}))
 
 
 def test_missing_or_extra_fisher_vector_and_mismatched_marker(tmp_path):
