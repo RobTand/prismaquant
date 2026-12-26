@@ -15,6 +15,7 @@ import tempfile
 import time
 import argparse
 from collections.abc import Mapping
+from numbers import Real
 from pathlib import Path
 
 import torch
@@ -31,7 +32,8 @@ from prismaquant.perturbed_x_cache import (
     iter_calibration_forwards,
 )
 from prismaquant.sensitivity_probe import _prismaquant_temp_parent
-from prismaquant.digests import DIRECT_ASCII_LAX, DIRECT_UTF8_STRICT, INSERTION_ASCII_INDENT2_LAX
+from prismaquant.digests import (
+    DIRECT_ASCII_LAX, DIRECT_ASCII_STRICT, DIRECT_UTF8_STRICT, INSERTION_ASCII_INDENT2_LAX)
 
 
 def _unify_fused_max_abs(
@@ -170,6 +172,17 @@ def preload_production_cache_for_assignment(
     return stats
 
 
+def _require_maxima(max_abs) -> Mapping[str, float]:
+    """Refuse a value that no replay can measure. Dropping it would keep the unit's stale scale.
+
+    Zero is a unit whose inputs were all zero, which keeps its render-time scale by design.
+    """
+    for qname, value in max_abs.items():
+        if not isinstance(value, Real) or isinstance(value, bool) or not 0 <= value < math.inf:
+            raise ValueError(f"activation max_abs of {qname} is {value!r}, not a finite nonnegative number")
+    return max_abs
+
+
 def reduce_activation_max_abs(parts, *, profile=None) -> dict[str, float]:
     """The elementwise maxima of disjoint calibration parts, aliases unified last.
 
@@ -178,15 +191,15 @@ def reduce_activation_max_abs(parts, *, profile=None) -> dict[str, float]:
     """
     reduced: dict[str, float] = {}
     for part in parts:
-        for qname, value in part.items():
+        for qname, value in _require_maxima(part).items():
             reduced[qname] = max(reduced.get(qname, 0.0), float(value))
     return _unify_fused_max_abs(reduced, profile=profile)
 
 
 def _microbatch_slices(calibration_data, microbatch_size, workers) -> list:
     """The calibration in at most ``workers`` contiguous parts of whole microbatches."""
-    if workers < 2 or isinstance(calibration_data, Mapping):
-        return [calibration_data]  # a mapping is one forward
+    if workers < 2 or isinstance(calibration_data, Mapping) or not len(calibration_data):
+        return [calibration_data]  # a mapping is one forward; an empty draw is none, at any width
     from prismaquant.stage_a_chain_split import even_ranges
     size = max(1, int(microbatch_size)) if isinstance(calibration_data, torch.Tensor) else 1
     rows = len(calibration_data)
@@ -218,7 +231,7 @@ def measure_production_activation_max_abs(
     ``replicas`` are further ``(model, production_weight_cache)`` pairs, each
     on its own device: a cache's LRU has no lock, so no two share one. The
     microbatches split between the pairs, ``map_fn`` (an executor's ``map``)
-    runs them together, and the maxima are reduced.
+    runs them together, and the maxima are reduced once each part is in, once.
 
     ``assignment`` must be the concrete production assignment that will be
     exported.  Candidate caches with multiple possible formats per Linear are
@@ -238,6 +251,17 @@ def measure_production_activation_max_abs(
     tmp_parent = Path(temp_parent) if temp_parent is not None else _prismaquant_temp_parent()
     tmp_parent.mkdir(parents=True, exist_ok=True)
 
+    class FiniteCapture(PerturbedActivationCache):
+        """The maxima alone. A ``max`` drops a NaN, which would then pass for a unit that was never observed."""
+
+        def _capture(self, plan, x):
+            peak = float(x.detach().abs().max())
+            if not math.isfinite(peak):
+                raise ValueError(f"the recache replay gave {plan.cache_names} an input whose max |x| is {peak}")
+            for name in plan.cache_names:
+                if peak > self.max_abs.get(name, 0.0):
+                    self.max_abs[name] = peak
+
     @torch.no_grad()  # the grad mode is per thread
     def replay(model, cache, part):
         if preload_production_cache:
@@ -253,7 +277,7 @@ def measure_production_activation_max_abs(
             prefix="prismaquant_recache_",
             dir=str(tmp_parent),
         ) as tmp:
-            builder = PerturbedActivationCache(
+            builder = FiniteCapture(
                 model,
                 assignment,
                 tmp,
@@ -281,8 +305,12 @@ def measure_production_activation_max_abs(
             return dict(builder.max_abs)
 
     parts = _microbatch_slices(calibration_data, microbatch_size, len(pairs))
-    unified = reduce_activation_max_abs(
-        map_fn(lambda item: replay(*item[0], item[1]), list(zip(pairs, parts))), profile=profile)
+    results = list(map_fn(lambda item: (item[0], replay(*item[1], item[2])),
+                          list(zip(range(len(parts)), pairs, parts))))
+    if sorted(index for index, _ in results) != list(range(len(parts))):
+        raise ValueError(f"the recache map returned parts {sorted(index for index, _ in results)} "
+                         f"of {len(parts)}, not each of them once")
+    unified = reduce_activation_max_abs((maxima for _, maxima in results), profile=profile)
     if progress:
         print(
             "[prod-recache] measured activation max_abs for "
@@ -463,7 +491,7 @@ def recache_production_weight_cache(
 
     ``max_abs`` are maxima that range rows measured (:func:`join_max_abs_parts`); nothing is replayed then.
     """
-    max_abs = dict(max_abs) if max_abs is not None else measure_production_activation_max_abs(
+    max_abs = dict(_require_maxima(max_abs)) if max_abs is not None else measure_production_activation_max_abs(
         model,
         calibration_data,
         assignment,
@@ -522,17 +550,51 @@ def recache_production_weight_cache(
     return max_abs
 
 
-MAX_ABS_PART_SCHEMA = "prismaquant.production_recache.max_abs_part.v1"
+#: v2 seals its own content: the recache's identity, the sample range, the maxima and the runtime.
+MAX_ABS_PART_SCHEMA = "prismaquant.production_recache.max_abs_part.v2"
+
+
+def recache_runtime(device) -> dict:
+    """What ran a part's forward. The parts of one recache run on one runtime."""
+    import transformers
+
+    device = torch.device(device)
+    return {"torch": str(torch.__version__), "cuda": torch.version.cuda, "transformers": transformers.__version__,
+            "device": torch.cuda.get_device_name(device) if device.type == "cuda" else str(device)}
+
+
+def write_max_abs_part(path, *, identity, samples, max_abs, runtime) -> None:
+    """Publish one range row's maxima, bound to its range and its recache by a digest of the whole part."""
+    body = {"schema": MAX_ABS_PART_SCHEMA, "identity": identity, "runtime": runtime,
+            "samples": list(samples), "max_abs": dict(_require_maxima(max_abs))}
+    atomic_write_bytes(Path(path), INSERTION_ASCII_INDENT2_LAX.text(
+        {**body, "part_sha256": DIRECT_ASCII_STRICT.sha256(body)}).encode())
+
+
+def _read_max_abs_part(path) -> dict:
+    """One part from one read of its file, which must reproduce its own digest."""
+    document = json.loads(Path(path).read_bytes())
+    if (not isinstance(document, dict) or document.get("schema") != MAX_ABS_PART_SCHEMA
+            or document.keys() != {"schema", "identity", "runtime", "samples", "max_abs", "part_sha256"}):
+        raise ValueError(f"{path} is not a {MAX_ABS_PART_SCHEMA} document")
+    _require_maxima(document["max_abs"])
+    if DIRECT_ASCII_STRICT.sha256(
+            {key: value for key, value in document.items() if key != "part_sha256"}) != document["part_sha256"]:
+        raise ValueError(f"{path} does not seal its own content")
+    return document
 
 
 def join_max_abs_parts(paths, *, identity, profile=None) -> dict[str, float]:
     """Reduce the range rows' maxima; each part names this recache and the ranges tile its calibration."""
+    from prismaquant.dev_mode import seal_check
     from prismaquant.stage_a_chain_split import check_ranges, require_whole_plane
 
-    documents = [json.loads(Path(path).read_bytes()) for path in paths]
+    documents = [_read_max_abs_part(path) for path in paths]
     for path, document in zip(paths, documents):
-        if document.get("identity") != identity:
+        if document["identity"] != identity:
             raise ValueError(f"{path} is a part of another recache")
+        seal_check("recache part runtime", documents[0]["runtime"], document["runtime"], where=str(path),
+                   refusal=lambda: ValueError(f"{path} ran on another runtime than {paths[0]}"))
     ranges = [document["samples"] for document in documents]
     check_ranges(ranges, n_batches=identity["samples"], group_size=identity["microbatch_size"], where="the recache's")
     require_whole_plane(ranges, n_batches=identity["samples"])
@@ -587,12 +649,20 @@ def main(argv: list[str] | None = None) -> int:
              "an ablation or smoke run.",
     )
     parts = parser.add_mutually_exclusive_group()
-    parts.add_argument("--sample-range", type=lambda text: [int(value) for value in text.split(":")],
+    parts.add_argument("--sample-range", metavar="A:B",
                        help="Replay only calibration samples [a, b), whole microbatches, and write "
                             "their maxima to --output as a part. The cache does not change.")
     parts.add_argument("--max-abs-parts", nargs="+",
                        help="Apply the maxima of range rows that tile the calibration; no replay and no GPU.")
     args = parser.parse_args(argv)
+    if args.microbatch_size < 1:
+        parser.error("--microbatch-size needs at least 1")
+    if args.sample_range is not None:
+        from prismaquant.stage_a_chain_split import ChainSplitRefused, parse_ranges
+        try:
+            args.sample_range, = parse_ranges(args.sample_range)
+        except (ChainSplitRefused, ValueError):
+            parser.error("--sample-range is one A:B")
 
     from transformers import AutoTokenizer
 
@@ -680,7 +750,7 @@ def main(argv: list[str] | None = None) -> int:
     if model is not None:
         fill_packed_experts_from_source(model, args.model, profile, progress=True)
     identity = {
-        "schema": MAX_ABS_PART_SCHEMA, "raw_index_sha256": raw_digest,
+        "raw_index_sha256": raw_digest,
         "render_levers_sha256": render_digest, "render_files": renders,
         "assignment_sha256": assignment_digest(assignment),
         "calibration": calibration_data_hash(calib_ids), "samples": len(calib_ids),
@@ -708,8 +778,8 @@ def main(argv: list[str] | None = None) -> int:
         start, stop = args.sample_range
         part = measure_production_activation_max_abs(model, calib_ids[start:stop], assignment, cache, **replay)
         require_render_files_unchanged(observed)
-        atomic_write_bytes(output, INSERTION_ASCII_INDENT2_LAX.text(
-            {"identity": identity, "samples": [start, stop], "max_abs": part}).encode())
+        write_max_abs_part(output, identity=identity, samples=args.sample_range, max_abs=part,
+                           runtime=recache_runtime(args.device))
         print(f"[prod-recache] wrote part {start}:{stop} of {len(calib_ids)} samples to {output}", flush=True)
         return 0
     max_abs = recache_production_weight_cache(
