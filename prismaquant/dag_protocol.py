@@ -50,6 +50,7 @@ class HostCapacity:
     exclusive_pools: tuple[str, ...] = ()
     host_only: bool = False
     shared_memory_gib: int | None = None
+    uma: bool = False
 
     def __post_init__(self):
         for name in ("platform", "arch"):
@@ -59,7 +60,7 @@ class HostCapacity:
         check.integer(self.gpus, where="gpus", minimum=0)
         for name in ("cores", "memory_gib", "shares_per_gpu"):
             check.integer(getattr(self, name), where=name, minimum=1)
-        check.require(type(self.host_only) is bool, "invalid host_only")
+        check.require(type(self.host_only) is bool and type(self.uma) is bool, "invalid host_only or uma")
         if self.shared_memory_gib is not None:
             check.integer(self.shared_memory_gib, where="shared_memory_gib", minimum=1, maximum=self.memory_gib)
         pools = self.exclusive_pools
@@ -147,8 +148,8 @@ def placement_hosts_for(req: ResourceReq, capacities: Mapping[str, HostCapacity]
             return not cap.host_only
         if placement == cap.arch:
             return not cap.host_only or req.gpus > 0
-        if placement == "unified-memory" and "gb10" in cap.exclusive_pools:
-            return True
+        if placement == "unified-memory":
+            return cap.uma or "gb10" in cap.exclusive_pools
         return placement in (cap.platform, cap.platform.partition("-")[2], *cap.exclusive_pools)
 
     hosts = tuple(h for h, c in capacities.items() if (not allowed or h in allowed) and matches(c)

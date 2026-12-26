@@ -872,7 +872,8 @@ def shard_rows(spec, base, plan, topology, *, scheduled=False, fleet=BUILTIN_FLE
                 row = _place_shard(row, single, None, moe_peak)
             else:
                 row["placement"] = dict(placement="gpu", allowed_hosts=first)
-            if [h for names in eligible.values() for h in names] != first or "platform" not in row:
+            # An extended fleet always states the hosts that fit: the role alone also names an added host that is too small.
+            if fleet is not BUILTIN_FLEET or [h for names in eligible.values() for h in names] != first or "platform" not in row:
                 row.update(eligible=eligible, moe_peak=moe_peak)
             yield row
             continue

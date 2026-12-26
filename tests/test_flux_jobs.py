@@ -724,17 +724,18 @@ esac
             profile = jobs._profile_identity(self.resources)
         self.assertEqual(profile['config_sha256'], hashlib.sha256(b'{}\n').hexdigest())
 
-    def test_host_mapping_preserves_unsorted_R_lite_order(self):
+    def test_host_mapping_follows_ranks_not_R_lite_order(self):
+        # ``flux R decode --include=RANK --nodelist`` of Flux 0.91 gives hosts in rank order for unsorted rows too.
         self.live_instance()
         model = json.loads(self.live_r)
         model['execution']['R_lite'].reverse()
         self.live_r = json.dumps(model)
-        self.online = '4'
-        self.overlay = '0 worker0: offline\n1 worker1: offline\n4 coordinator: full\n5 worker5: offline\n'
+        self.online = '0'
+        self.overlay = '0 worker0: full\n1 worker1: offline\n4 coordinator: offline\n5 worker5: offline\n'
         with self.mock_instance():
             profile = jobs._profile_identity(jobs.FluxResources(1, 1, 0, 30, 'host:dl380g10'))
-            self.assertEqual([row['rank'] for row in profile['rank_health'] if row['eligible']], [4])
-            self.online = '0'
+            self.assertEqual([row['rank'] for row in profile['rank_health'] if row['eligible']], [0])
+            self.online = '4'
             with self.assertRaisesRegex(ValueError, 'eligible rank.*online'):
                 jobs._profile_identity(jobs.FluxResources(1, 1, 0, 30, 'host:dl380g10'))
 

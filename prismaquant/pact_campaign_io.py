@@ -126,9 +126,16 @@ def host_eligibility_file(role, sha256):
 
 
 def container_operation():
-    """The operation of this container, from the command that ``pact_container_stage`` checked. Other processes have none."""
-    argv = sys.orig_argv
-    return argv[3] if len(argv) == 6 and argv[1:3] == ["-m", "prismaquant.pact_campaign"] else None
+    """The operation of this container, from the command that ``pact_container_stage`` checked. Other processes have none.
+
+    The launcher adds ``-B`` to some stages. Three stages start one more process for the serving runtime.
+    """
+    argv = sys.orig_argv[1:]
+    argv = argv[1:] if argv[:1] == ["-B"] else argv
+    if len(argv) == 5 and argv[:2] == ["-m", "prismaquant.pact_campaign"]:
+        return argv[2]
+    runtime = len(argv) == 3 and argv[:2] == ["-m", "tools.pact_runtime_measure"]
+    return argv[2] if runtime and argv[2] in ("capture-routes", "stage2", "stage4") else None
 
 
 CONTAINER_MARKERS = (Path("/run/.containerenv"), Path("/.dockerenv"))

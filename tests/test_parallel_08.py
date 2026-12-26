@@ -233,9 +233,6 @@ def wire_plan(rows=512, cols=2048):
 
 
 def test_wire_rows_bind_a_discrete_encoder_by_memory_and_pin_its_document(tmp_path, monkeypatch):
-    from prismaquant.wire_producer_contract import WIRE_GPU_ARCH
-
-    monkeypatch.setitem(WIRE_GPU_ARCH, "x86_64-cuda", "sm_86")  # The integrator admits this platform in its own change.
     ref = eligibility(tmp_path, trixie(tmp_path))
     fleet = pio.host_fleet(tmp_path, ref)
 
@@ -284,11 +281,11 @@ def body(tmp_path, monkeypatch):
     """A dense and a routed block, through the real ``controller._graph``."""
     from prismaquant import pact_campaign_plan
 
-    units = {f"e{i}": dict(expert=i, rows=512, cols=2048) for i in range(4)}
     topology = pinned(tmp_path, "body-topology.json", dict(blocks=[
-        dict(module="moe", members=list(units), layer_index=0, candidate_formats=[["f", "f"]])]))
+        dict(module="moe", members=[f"e{i}" for i in range(4)], layer_index=0, candidate_formats=[["f", "f"]])]))
 
-    def graph(producers, refs=None, until="stage1", **docs):
+    def graph(producers, refs=None, until="stage1", rows=512, cols=2048, **docs):
+        units = {f"e{i}": dict(expert=i, rows=rows, cols=cols) for i in range(4)}
         environment = dict(capture=dict(image=IMAGE), serving=dict(image=IMAGE))
         if producers:
             environment["producers"] = dict.fromkeys(producers, IMAGE)
@@ -308,6 +305,23 @@ def body(tmp_path, monkeypatch):
 
 
 WIRE, STAGE1 = "wire[wire-moe-0-4]", "stage1[b2-moe-0-4]"
+
+
+def test_a_wire_row_never_reaches_an_added_host_that_is_too_small(tmp_path, body):
+    """Astra R2 P1-1: with one producer platform the planner's memory check was lost, and the role alone chose the host."""
+    small = eligibility(tmp_path, spark3(tmp_path, **all_roles(tmp_path)) | dict(device_bytes=16 << 30), name="small.json")
+    large = eligibility(tmp_path, spark3(tmp_path, **all_roles(tmp_path)), name="large.json")
+    memory = {WIRE: dict(memory_gib=16)}
+    for producers in (("aarch64-cuda",), ("aarch64-cuda", "x86_64-rocm")):
+        hosts, keys = {}, set()
+        for name, refs in (("none", None), ("small", small), ("large", large)):
+            graph = body(producers, refs, execution=dict(stages=deepcopy(memory)), rows=8192, cols=32768)  # 25 GiB
+            capacity = adapter.fleet_capacity(pio.host_fleet(tmp_path, refs))
+            hosts[name] = set(adapter.eligible_hosts_for(graph.nodes[WIRE].resource_req, capacity))
+            keys.add(bind_rows(graph)[0].spec.node_key)
+        assert hosts == dict(none={*SPARKS}, small={*SPARKS}, large={*SPARKS, "spark3"}) and len(keys) == 1
+        with pytest.raises(ValueError, match="no worker"):
+            body(producers, small, execution=dict(stages={WIRE: memory[WIRE] | dict(placement="host:spark3")}), rows=8192, cols=32768)
 
 
 def bind_rows(graph):
@@ -455,6 +469,39 @@ def test_container_admits_only_the_role_of_its_operation(tmp_path, container, mo
         pio.require_spark_host()
     container.start("sparky")
     pio.require_spark_host()  # A built-in Spark needs no document.
+
+
+@pytest.mark.parametrize("stage", ["capture-hessians", "stage1", "capture-routes", "stage2", "stage4"])
+def test_each_real_command_of_a_gpu_stage_names_its_operation(tmp_path, container, monkeypatch, stage):
+    """Neon R2-P1-1: the launcher's ``-B`` and the runtime child of three stages lost the operation, so no added host ran."""
+    from tests.container_admission import ADMISSION
+    from tools import pact_runtime_measure, tessera_campaign_container as runner
+
+    ref = eligibility(tmp_path, spark3(tmp_path, **all_roles(tmp_path)))
+    monkeypatch.setitem(runner._spec_contract, "validate_pact_mounts", lambda *_args, **_kwargs: None)
+    launch = dict(container=dict(image=IMAGE, mounts=[]), env={}, pact_stage=stage, checkout_mount=dict(
+        source=ADMISSION["source"]["checkout"], target="/workspace", readonly=True, commit=ADMISSION["source"]["commit"]))
+    argv = runner.podman_command(launch, ["python3", "-m", "prismaquant.pact_campaign", stage, "spec", "out"], cwd=ADMISSION["source"]["checkout"],
+                                 image_id="sha256:" + "a" * 64, admission=ADMISSION, cidfile=tmp_path / "cid", pact_kernel_cache_dir=tmp_path)
+    commands = [argv[argv.index("sha256:" + "a" * 64) + 1:]]
+    assert ("-B" in commands[0]) is (stage in ("stage1", "capture-hessians"))
+    if stage in ("capture-routes", "stage2", "stage4"):
+        def child(argv, **_kwargs):
+            commands.append(argv)
+            return subprocess.CompletedProcess(argv, 1)
+        monkeypatch.setattr(subprocess, "run", child)
+        with pytest.raises(ValueError, match="exited 1"):
+            pio.runtime_command(["-m", pact_runtime_measure.__name__, stage], {})
+    assert len(commands) == (2 if stage in ("capture-routes", "stage2", "stage4") else 1)
+    for command in commands:
+        container.start("spark3", None, pio.HOST_ROLE[stage], ref)
+        monkeypatch.setattr(pio.sys, "orig_argv", command)
+        assert pio.container_operation() == stage
+        pio.require_spark_host()
+    for other in (["python3", "-m", "tools.pact_runtime_measure", "wire-mtp"], ["python3", "-m", "tools.other", stage],
+                  ["python3", "-B", "-B", "-m", "prismaquant.pact_campaign", stage, "s", "o"], ["python3", "-c", "x", stage]):
+        monkeypatch.setattr(pio.sys, "orig_argv", other)
+        assert pio.container_operation() is None
 
 
 def test_an_x86_encoder_passes_the_wire_check_of_its_own_platform(tmp_path, container):
@@ -775,6 +822,71 @@ def test_preflight_compares_the_declared_shares_with_the_scheduler(native, tmp_p
     assert len(native.calls) == 1
     with pytest.raises(ValueError, match="not in the live Flux R"):
         flux.scheduled_gpu_shares("absent")
+
+
+def test_a_cached_import_does_not_hide_the_shares_of_the_next_campaign(native, tmp_path, monkeypatch):
+    """Astra R2 P1-2: two campaigns of one process, and only the first one declares the shares of the scheduler."""
+    monkeypatch.setattr(flux, "collect_job", lambda saved, wait: (
+        (saved.record_dir / "stdout").write_text("spark3 /py"), flux.ExecutionResult("succeeded", saved.job_id, saved.record_dir, 0))[1])
+    verified, graph = {}, preflight_graph(["spark3"])
+    for shares in (4, 1):
+        host = spark3(tmp_path, serving=held(tmp_path, numeric_class="sm_121")) | dict(shares_per_gpu=shares)
+        fleet = pio.host_fleet(tmp_path, eligibility(tmp_path, host, name=f"next-{shares}.json"))
+        backend = adapter.FluxBackend(tmp_path / "source", tmp_path / "records", fleet=fleet)
+        run = lambda: controller._preflight(graph, dict(execution=dict(python="/py")), backend, verified)
+        if shares == 4:
+            run(), run()
+        else:
+            with pytest.raises(ValueError, match="spark3 has 4 GPU shares in the scheduler.*states 1 x 1"):
+                run()
+    assert len(native.calls) == 1  # The import itself stays cached.
+
+
+def test_shares_and_ranks_follow_the_joined_rows_of_the_scheduler(native, monkeypatch):
+    """Neon R2-P1-2: ``flux R append`` joins equal ranks, so the rows are not in the order of the nodelist."""
+    execution = dict(nodelist=["dl380g10,sparky,sparklina,celestia,trixie,spark3"], R_lite=[
+        dict(rank="0", children=dict(core="0-39")), dict(rank="1-2,5", children=dict(core="0-9", gpu="0-3")),
+        dict(rank="3-4", children=dict(core="0-5", gpu="0"))])
+    model = dict(version=1, execution=execution)
+    monkeypatch.setattr(flux, "_flux_run", lambda args, **_: subprocess.CompletedProcess(
+        args, 0, args[-1].replace(",", " ") if args[0] == "hostlist" else json.dumps(model), ""))
+    names = execution["nodelist"][0].split(",")
+    assert [flux.scheduled_gpu_shares(h) for h in names] == [0, 4, 4, 1, 1, 4]
+    for rank, host in enumerate(names):
+        scratch = None if host in (*flux._HOSTS, *flux._NAMED_HOSTS) else ("/tmp", "ext4")
+        assert flux._eligible_ranks(model, flux.FluxResources(1, 1, 0, 60, f"host:{host}", scratch=scratch), "local:///x") == {rank}
+
+
+@pytest.mark.parametrize("make", [list, tuple, iter])
+def test_a_dependency_survives_any_iterable(native, tmp_path, make):
+    """Astra R2 P1-3: the first reader of an iterator took the only dependency."""
+    resources = flux.FluxResources(1, 1, 0, 60)
+    submit = lambda name, afterok: flux.submit_job(["x"], checkout=tmp_path / "source", record_dir=tmp_path / name, resources=resources, afterok=afterok)
+    saved = submit("consumer", make(["101"]))
+    assert "--dependency=afterok:101" in native.calls[-1]
+    assert json.loads((saved.record_dir / "launch.json").read_bytes())["afterok"] == ["101"]
+    flux.validate_launch(saved, argv=["x"], source=flux._source_identity(None), resources=resources, afterok=make(["101"]))
+    producer = submit("producer", ())
+    path = producer.record_dir / "launch.json"
+    held_profile = flux._saved_launch
+    try:
+        flux._saved_launch = lambda s: held_profile(s) | dict(profile=held_profile(s)["profile"] | dict(broker_starttime="41"))
+        with pytest.raises(RuntimeError, match="another instance than its consumer"):
+            submit("foreign", make([producer]))
+    finally:
+        flux._saved_launch = held_profile
+    assert path.exists() and len(native.calls) == 2
+
+
+def test_unified_memory_is_a_property_of_the_host():
+    """Integrator note 4: the ``gb10`` pool stood for unified memory."""
+    from prismaquant.dag_protocol import HostCapacity, placement_hosts_for
+
+    hosts = dict(new=HostCapacity("new", "aarch64-cuda", "aarch64", 1, 8, 64, uma=True), card=HostCapacity("card", "x86_64-cuda", "x86_64", 1, 8, 64))
+    assert placement_hosts_for(ResourceReq(gpus=1, placement="unified-memory"), hosts) == ("new",)
+    assert [h for h, c in adapter.fleet_capacity(BUILTIN_FLEET).items() if c.uma] == list(SPARKS)
+    with pytest.raises(ValueError, match="uma"):
+        HostCapacity("x", "x86_64", "x86_64", 0, 1, 1, uma=1)
 
 
 # ---------------------------------------------------------------- ordered work

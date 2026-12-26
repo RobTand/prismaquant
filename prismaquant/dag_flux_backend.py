@@ -22,7 +22,8 @@ from .staged_manifest import decode_document, publish_staged_json, read_document
 def fleet_capacity(fleet):
     """The schedulable resources of a host generation. A role qualification is not a scheduler resource."""
     return {h.host: HostCapacity(h.host, h.platform, h.platform.partition("-")[0], h.gpus, h.cores, h.memory_gib,
-                                 h.shares_per_gpu, h.exclusive_pools, h.host_only, h.shared_memory_gib) for h in fleet.hosts}
+                                 h.shares_per_gpu, h.exclusive_pools, h.host_only, h.shared_memory_gib, h.uma and h.gpus > 0)
+            for h in fleet.hosts}
 
 
 _CAPACITY = fleet_capacity(BUILTIN_FLEET)
@@ -139,12 +140,15 @@ class FluxBackend:
     def _source(self):
         return flux._source_identity(self.checkout)
 
-    def check_worker(self, host, argv):
+    def check_shares(self, host):
+        """An exclusive lease reserves every declared share of an added host. The live scheduler must hold exactly these."""
         if added := self._added.get(host):
-            # An exclusive lease reserves every declared share. The scheduler must hold exactly these.
             held = flux.scheduled_gpu_shares(host)
             check.require(held == added.gpus * added.shares_per_gpu, f"{host} has {held} GPU shares in the scheduler, and its "
                           f"eligibility document states {added.gpus} x {added.shares_per_gpu}")
+
+    def check_worker(self, host, argv):
+        self.check_shares(host)
         self.records.mkdir(parents=True, exist_ok=True)
         directory = Path(tempfile.mkdtemp(prefix="preflight-", dir=self.records)) / host
         saved = flux.submit_job(argv, checkout=self.checkout, record_dir=directory, environment=_RUNTIME,

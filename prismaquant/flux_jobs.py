@@ -208,8 +208,7 @@ def allocation_hosts(execution, *, uri=None):
 
 def _eligible_ranks(model, resources, uri):
     _instance_ranks(model)
-    ranks = [rank for row in model['execution']['R_lite']
-             for rank in sorted(_allocation_ids(row['rank']))]
+    ranks = sorted(_rank_rows(model['execution']))  # The nodelist has rank order. R_lite can join equal ranks.
     hosts = allocation_hosts(model['execution'], uri=uri)
     if len(hosts) != len(ranks) or len(set(hosts)) != len(hosts):
         raise ValueError('live Flux R host/rank mapping is ambiguous')
@@ -223,12 +222,17 @@ def _eligible_ranks(model, resources, uri):
     return set() if members is None else _allocation_ids(members) & supported
 
 
+def _rank_rows(execution):
+    """``{rank: its R_lite row}``. RFC 20 joins equal ranks into one row, such as ``1-2,5``."""
+    return {rank: row for row in execution['R_lite'] for rank in _allocation_ids(row['rank'])}
+
+
 def scheduled_gpu_shares(host):
     """The GPU shares that the live scheduler holds for one host."""
     uri = _instance_uri()
     execution = _native_document(_checked(['kvs', 'get', 'resource.R'], uri=uri))['execution']
-    rows = [row for row in execution['R_lite'] for _ in _allocation_ids(row['rank'])]
-    shares = dict(zip(allocation_hosts(execution, uri=uri), rows, strict=True))
+    by_rank = _rank_rows(execution)
+    shares = dict(zip(allocation_hosts(execution, uri=uri), (by_rank[r] for r in sorted(by_rank)), strict=True))
     if host not in shares:
         raise ValueError(f'{host} is not in the live Flux R')
     gpus = shares[host]['children'].get('gpu')
@@ -589,6 +593,7 @@ def submit_job(argv, *, checkout: Path, resources: FluxResources, record_dir: Pa
         raise ValueError('argv must be a nonempty sequence of strings without NUL')
     if not isinstance(resources, FluxResources):
         raise TypeError('resources must be FluxResources')
+    afterok = tuple(afterok)  # The validation and the launch both read it.
     checkout, record_dir = Path(checkout).resolve(), Path(record_dir).resolve()
     if not record_dir.is_relative_to(_SHARED_ROOT) or record_dir.is_relative_to(checkout):
         raise ValueError('records require a separate shared directory outside the source checkout')
@@ -744,7 +749,7 @@ def validate_launch(submission: FluxSubmission, *, argv, source, resources,
         from .staged_launch import validate_binding
         validate_binding(staged_input, placement=resources.placement)
     env = _environment(submission.record_dir, environment)
-    dependencies = _producer_ids(afterok, launch['profile'])
+    dependencies = _producer_ids(tuple(afterok), launch['profile'])
     if [job_id_number(value) for value in launch['afterok']] != [job_id_number(value) for value in dependencies]:
         raise ValueError('saved dependencies differ from application intent')
     expected = _native_arguments(argv, source,

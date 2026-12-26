@@ -795,7 +795,10 @@ def _preflight(graph, docs, backend, verified, *, map_fn=None):
         require(observed == f"{host} {python}", f"worker import failed on {host} for {python}: {observed!r}")
         return check
 
-    checks = [c for c in checks if verified.get(c[:2]) not in ("host", c[2])]
+    done = [c for c in checks if verified.get(c[:2]) in ("host", c[2])]
+    for host, _, _ in done if hasattr(backend, "check_shares") else ():
+        backend.check_shares(host)  # A cached import proves nothing about the shares that this campaign declares.
+    checks = [c for c in checks if c not in done]
     for host, python, scope in (map_fn or getattr(backend, "map_checks", map))(probe, checks):
         verified[host, python] = scope
 
