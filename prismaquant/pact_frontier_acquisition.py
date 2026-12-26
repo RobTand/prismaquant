@@ -10,6 +10,7 @@ from typing import Callable
 from .activation_operators import weight_format
 from .pact_campaign_roles import format_lane
 from .pact_continuous_surface import Choice, WireCatalog, campaign_estimates, observation_lower, water_fill
+from .pact_v2_block import checked_map
 
 
 def snap_anchors(rates, proposed):
@@ -387,6 +388,16 @@ def _fit_features(features, blocks, plan, inputs, base):
     return bound
 
 
+def _require_budgets(budgets, fixed_bytes):
+    """Refuse the first malformed budget."""
+    for budget in budgets:
+        fixed, resident = budget.get("fixed_bytes", fixed_bytes), budget.get("resident_bytes")
+        if type(fixed) is not int or fixed != fixed_bytes:
+            raise ValueError("budget differs from captured fixed resident charge")
+        if type(resident) is not int or resident < fixed:
+            raise ValueError("invalid release cap")
+
+
 def _incumbent(task):
     """The measured incumbent of one budget, ``None``, or the exception that the budget must raise at its turn."""
     known, cap, latency = task
@@ -410,16 +421,20 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
     and one teacher sweep per scoring shard. Explicit unit costs override the timing table.
     A missing encode, score or load time retains the unit cost. ``ordered_map`` runs the incumbent
     solve of each budget and returns them in budget order. One serial pass then prunes and selects.
+    Every budget is checked before the first solve. ``water_fill`` can use one HiGHS thread for each
+    CPU, so a parallel map must own that CPU budget.
     """
     if (not legal_blocks or not budgets or type(fixed_bytes) is not int or fixed_bytes < 0 or
             not all(isfinite(v) and v >= 0 for v in (tol, abs_tol))
             or type(layers_per_shard) is not int or layers_per_shard < 1):
         raise ValueError("invalid acquisition policy")
+    _require_budgets(budgets, fixed_bytes)
     features = features or {}
     sharing = _sharing_allowances(release_sharing, budgets, legal_blocks)
     requested = len(budgets)
     covered = {b["resident_bytes"] for b in budgets if b.get("isolated_latency_ms") is None}
     budgets = [*budgets, *(dict(resident_bytes=c) for c in sorted(sharing.keys() - covered))]
+    _require_budgets(budgets[requested:], fixed_bytes)
     if pilot and not scope:
         raise ValueError("a pilot requires a fit identity")
     if features and (not scope or not fit_capture):
@@ -542,22 +557,15 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
         raise ValueError("invalid release weights")
     known_menus = [{n: [c for c in row if b.get("isolated_latency_ms") is None or c.latency_ms is not None]
                     for n, row in measured.items()} for b in budgets]
-    incumbents = ordered_map(_incumbent, [(known, b["resident_bytes"] - fixed_bytes, b.get("isolated_latency_ms"))
-                                          for known, b in zip(known_menus, budgets)])
-    for m, (budget, known, incumbent) in enumerate(zip(budgets, known_menus, incumbents, strict=True)):
-        fixed = budget.get("fixed_bytes", fixed_bytes)
-        if type(fixed) is not int or fixed != fixed_bytes:
-            raise ValueError("budget differs from captured fixed resident charge")
-        cap = budget["resident_bytes"] - fixed
-        if type(cap) is not int or cap < 0:
-            raise ValueError("invalid release cap")
-        latency = budget.get("isolated_latency_ms")
+    limits = [(b["resident_bytes"] - fixed_bytes, b.get("isolated_latency_ms")) for b in budgets]
+    incumbents = checked_map(ordered_map, _incumbent, ((limit, (known, *limit)) for known, limit in zip(known_menus, limits)))
+    for m, (budget, known, (cap, latency), incumbent) in enumerate(zip(budgets, known_menus, limits, incumbents, strict=True)):
         if isinstance(incumbent, Exception):
             raise incumbent
         resident = None
         if incumbent is not None:
             selected = {n: f for c in incumbent.values() for n, f in c.assignments.items()}
-            resident = (resident_replay(selected) if resident_replay else fixed + sum(c.resident_bytes for c in incumbent.values())
+            resident = (resident_replay(selected) if resident_replay else fixed_bytes + sum(c.resident_bytes for c in incumbent.values())
                         + sum(dict(pair for c in incumbent.values() for pair in c.shared_backings).values()))
             if resident > budget["resident_bytes"]:
                 raise ValueError("replayed resident census exceeds cap")

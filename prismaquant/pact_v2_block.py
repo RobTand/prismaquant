@@ -1,11 +1,14 @@
 """Physical operator bindings and whole-block prices in the schedule wire format."""
 from __future__ import annotations
 
-import copyreg
+from collections import ChainMap
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+import copyreg
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from fractions import Fraction
+from io import BytesIO
+import pickle
 from types import MappingProxyType
 
 from .commingling_receipt import SiteKey
@@ -21,8 +24,40 @@ def _read_only(table):
     return MappingProxyType(table)
 
 
-# Receipts and priced plans hold read-only maps. This rule lets a worker process receive and return them.
-copyreg.pickle(MappingProxyType, lambda table: (_read_only, (dict(table),)))
+@dataclass(frozen=True)
+class MapTask:
+    """One task of an ordered map, and its answer. ``payload`` is ``(fn, item)`` on the way out and ``(result,)`` back.
+
+    Receipts and priced plans hold read-only maps, which Python does not pickle. The state of a task carries them as dicts
+    and restores them read-only. The rule belongs to this pickler alone: nothing changes for other objects."""
+    index: int
+    identity: object
+    payload: tuple
+
+    def __getstate__(self):
+        out = BytesIO()
+        pickler = pickle.Pickler(out, pickle.HIGHEST_PROTOCOL)
+        pickler.dispatch_table = ChainMap({MappingProxyType: lambda table: (_read_only, (dict(table),))}, copyreg.dispatch_table)
+        pickler.dump(self.__dict__)
+        return out.getvalue()
+
+    def __setstate__(self, state):
+        self.__dict__.update(pickle.loads(state))
+
+
+def _answer(task):
+    fn, item = task.payload
+    return replace(task, payload=(fn(item),))
+
+
+def checked_map(ordered_map, fn, tasks) -> list:
+    """``[fn(item) for identity, item in tasks]`` on ``ordered_map``. Each answer names the position and the identity of its
+    task. A map that loses, adds, repeats or moves an answer refuses here, before any result is used."""
+    tasks = [MapTask(i, identity, (fn, item)) for i, (identity, item) in enumerate(tasks)]
+    answers = list(ordered_map(_answer, tasks))
+    if [(a.index, a.identity) if type(a) is MapTask else a for a in answers] != [(t.index, t.identity) for t in tasks]:
+        raise ValueError("the ordered map lost, added, repeated or moved a result")
+    return [result for result, in (a.payload for a in answers)]
 
 
 @dataclass(frozen=True)

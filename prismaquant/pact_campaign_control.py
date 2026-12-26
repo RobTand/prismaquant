@@ -1,21 +1,45 @@
 """Close the selected checkpoint's optional byte-matched uniform control."""
+from contextlib import contextmanager
 from fractions import Fraction
+from functools import partial
 
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_campaign_io import read_pin, require, write, require_spark_host
 
 
-def served_weight_digest(checkpoint):
+def served_weight_digest(checkpoint, threads=None):
+    """The digest of the served weights. ``threads`` limits the hash engine, which takes its whole budget by default."""
     require_spark_host()
+    from . import shipcard, shipcard_rs
     from .digests import canonical_json_sha256
-    from .shipcard import build_weight_content_manifest
 
-    return canonical_json_sha256(build_weight_content_manifest(checkpoint), where="served weight content")
+    manifest = shipcard.build_weight_content_manifest(checkpoint) if threads is None else shipcard_rs.run_shipcard(
+        shipcard_rs.shipcard_engine(), "weight_manifest", root=checkpoint, threads=threads,
+        exact=dict(schema=shipcard.WEIGHT_CONTENT_MANIFEST_SCHEMA, algorithm="sha256"))
+    return canonical_json_sha256(manifest, where="served weight content")
+
+
+@contextmanager
+def _weight_digests(paths):
+    """One function for each checkpoint that gives its digest. The hashes share the thread budget of one engine and overlap
+    if it has a thread for each. A refusal cancels a hash that waits and does not wait for one that runs."""
+    from .io_engine import ENGINE
+    from .shipcard_rs import _sc_threads
+
+    share, extra = divmod(_sc_threads(), len(paths))
+    if not share:
+        yield [partial(served_weight_digest, path) for path in paths]
+        return
+    hashes = [ENGINE.submit(served_weight_digest, path, share + (i < extra)) for i, path in enumerate(paths)]
+    try:
+        yield [h.result for h in hashes]
+    finally:
+        for h in hashes:
+            h.cancel()
 
 
 def fill_control(spec, base, output, selected, arms):
     require_spark_host()
-    from .pact_stage2_affine import read_ahead
     from tessera.uniform_control import main as verify_bytes
 
     from .shipcard_cli import main as shipcard
@@ -29,9 +53,9 @@ def fill_control(spec, base, output, selected, arms):
     rule = planned["control"]
     # The verify CLI compares actual exported roles. Its report has no search bracket.
     # Retain the producer plan's rung, dominance and slack contract for the shipcard.
-    with read_ahead(served_weight_digest, [[path] for path in paths]) as digests:
-        for arm, path, digest in zip((candidate, control), paths, digests):
-            require(arm["artifact"]["weight_content_sha256"] == digest(0),
+    with _weight_digests(paths) as digests:
+        for arm, path, digest in zip((candidate, control), paths, digests, strict=True):
+            require(arm["artifact"]["weight_content_sha256"] == digest(),
                     "shipcard checkpoint differs from the served weight content")
             ref = arm["artifact"]["manifest"]
             manifest = read_pin(path, dict(ref, path="tessera_serving_manifest.json"))

@@ -22,7 +22,7 @@ from .fused_tuple_pruner import MeasuredTuplePrice, RoleAlternative, _sharing_mo
 from .pact_exact_v2 import Number, exact_column
 from .pact_routed_tiered_dp import (DEFAULT_MIN_RUNG_Q256, DEFAULT_PRIOR_BETA, DEFAULT_TIER_RUNGS, TieredDPConfig,
                                     default_target_rungs, solve_tiered_frontier)
-from .pact_v2_block import BlockOption, OperatorUse, SlicedOperatorUse, coverage
+from .pact_v2_block import BlockOption, OperatorUse, SlicedOperatorUse, checked_map, coverage
 from .tessera_formats import FUSED_MODULE_RUNG_FIELDS, fused_shared_signature, get_tessera_family, lut_scale_bytes, mx_scale_bytes, tessera_served_wire_recipe
 
 _ROLE = re.compile(r"(?:tessera_native\.roles|tessera_a4_roles)\.(0|[1-9][0-9]*)\..+")
@@ -940,7 +940,7 @@ def compose_dense_mixed_options(
     for t in _complete(result):
         assignment = dict(t.assignment)
         tuples.append((tuple(lookup[assignment[m]] for m in menu.members), t.wire_bytes + header))
-    options = tuple(ordered_map(partial(_tuple_option, menu), tuples))
+    options = tuple(checked_map(ordered_map, partial(_tuple_option, menu), ((t, t) for t in tuples)))
     return ComposedBlockMenu(options, result.attempted_extensions, admitted)
 
 
@@ -1019,7 +1019,7 @@ def compose_routed_moe_mixed_options(
     exact = {}
     admitted = defaultdict(set)
     price = partial(_routed_capture, menu, limit, blob_bytes, isolated_phase_ms)
-    for cells, option in filter(None, ordered_map(price, sorted(captured, key=_profile_key))):
+    for cells, option in filter(None, checked_map(ordered_map, price, ((qs, qs) for qs in sorted(captured, key=_profile_key)))):
         if not tiered:  # a tiered menu admits only the tuples its DP selects
             for m,f in cells:
                 admitted[m].add(f)
@@ -1298,4 +1298,4 @@ def compose_spec_menus(spec: MixedSpec, receipt: ComminglingReceipt, module: str
         uses.sort(key=lambda u: receipt.scope.operators[u.operator].rank)
     outer, inner = (map, ordered_map) if len(groups) == 1 else (ordered_map, map)
     compose = partial(_compose_group, spec, receipt, losses, wire, blobs, times, measured, _sharing_mode(False), inner)
-    return tuple(outer(compose, groups.values()))
+    return tuple(checked_map(outer, compose, groups.items()))

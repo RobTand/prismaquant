@@ -7,8 +7,14 @@ from time import monotonic
 
 import numpy as np
 from scipy.optimize import Bounds, LinearConstraint, linprog, milp
-from scipy.optimize._highspy._core import _Highs
 from scipy.sparse import coo_matrix, csr_matrix, eye, hstack, vstack
+
+from .pact_v2_block import checked_map
+
+try:
+    from scipy.optimize._highspy._core import _Highs
+except ImportError:  # The name is private to SciPy. Only a solve needs it.
+    _Highs = None
 
 
 def _fractions(value, n):
@@ -34,6 +40,9 @@ class _RecoveryFailure(ValueError):
 def _one_solver_thread():
     """HiGHS keeps one scheduler for each calling thread, at the size of its first solve. After a solve with the default
     size (``water_fill``), it refuses ``threads=1``. The reset lets the next solve set the size."""
+    if not hasattr(_Highs, "resetGlobalScheduler"):
+        raise RuntimeError("this SciPy has no scipy.optimize._highspy._core._Highs.resetGlobalScheduler (SciPy 1.18.1 has it): "
+                           "the release master cannot set HiGHS to one thread")
     _Highs.resetGlobalScheduler(True)
 
 
@@ -182,8 +191,8 @@ class ReleaseMaster:
 
     def independent(self):
         refs = {name: [] for name in self.blocks}
-        tasks = [([block.menus[m] for block in self.blocks.values()], cap, self.scale) for m, cap in enumerate(self.remaining)]
-        for picks in self.cap_map(_independent_picks, tasks):
+        tasks = [(cap, ([block.menus[m] for block in self.blocks.values()], cap, self.scale)) for m, cap in enumerate(self.remaining)]
+        for picks in checked_map(self.cap_map, _independent_picks, tasks):
             for path, row in zip(refs.values(), picks, strict=True):
                 path.append(row.fmt)
         return refs, [0.] * self.count
@@ -373,13 +382,12 @@ class ReleaseMaster:
                 lower += min(0, w * self.payload[key] - sum(d[by_owner[n][key]] for n in self.shared[key]))
             resident_prices = [d[m*self.degree:(m+1)*self.degree] for m in range(self.count)]
 
-            def task(item):
-                name, block = item
+            def task(name, block):
                 fees = {k: d[by_owner[name][k]] if k in self.shared else w * self.payload[k]
                         for keys in block.layouts for k in keys}
-                return block, weights, resident_prices, fees, self.encoded & fees.keys(), scale, exact
+                return (name, iterations, exact), (block, weights, resident_prices, fees, self.encoded & fees.keys(), scale, exact)
 
-            values, paths = zip(*self.block_map(_block_column, map(task, self.blocks.items())))
+            values, paths = zip(*checked_map(self.block_map, _block_column, (task(*item) for item in self.blocks.items())))
             return lower + sum(values), values, paths
 
         iterations = 0

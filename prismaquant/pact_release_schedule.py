@@ -148,12 +148,14 @@ def share_releases(policy, schedule, catalog, plan, *, members, frames, **maps):
                          policy=policy, fixed_payload=fixed, payload_basis=policy.get("payload", "frame"))
 
 
-def verified_release_rows(policy, report, schedule, catalog, plan, *, members, frames, **maps):
-    """Reprice selected rows against the pinned schedule. Refuse stale or edited quality references."""
+def verified_release_rows(policy, report, schedule, catalog, plan, *, members, frames):
+    """Reprice selected rows against the pinned schedule. Refuse stale or edited quality references.
+
+    The references are solved again in this thread. No map of the solve can reach this check."""
     if (report["scope_digest"] != schedule["scope_digest"] or report["schedule_sha256"] != codec.sha256(schedule)
             or report["policy"] != policy or report["currency"] != "pact_v2_b2"):
         raise ValueError("release receipt differs from the priced schedule or policy")
-    master, inventory, fixed = _release_problem(policy, schedule, catalog, plan, members=members, frames=frames, **maps)
+    master, inventory, fixed = _release_problem(policy, schedule, catalog, plan, members=members, frames=frames)
     if report["fixed_payload"] != fixed:
         raise ValueError("release fixed payload differs from the priced plan or sidecar frames")
     refs, _ = master.independent()
