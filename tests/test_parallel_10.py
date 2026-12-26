@@ -504,6 +504,18 @@ def test_stage1_with_peers_writes_the_serial_shard(stage1_case, monkeypatch, kin
         assert all(prices[f"model.layers.5.ffn.experts.3.{r}"] == [0.0, 0.0] for r in ("gate", "up", "down"))
 
 
+def test_sparse_swiglu_shard_prices_only_the_gate(stage1_case):
+    from prismaquant.pact_campaign_io import campaign_json
+
+    full = campaign_json(stage1_case.run("experts", "full")["sensitivity.json"])
+    gate = "model.layers.5.ffn.experts.0.gate"
+    sparse = stage1_case.run("experts", "sparse", peers=1, unit_formats={gate: [W]})
+    cost = campaign_json(sparse["sensitivity.json"])
+    assert cost["per_unit"] == {gate: {W: full["per_unit"][gate][W]}}
+    assert cost["sequences_with_gradient"] == {gate: full["sequences_with_gradient"][gate]}
+    assert cost["sequences_with_gradient"][gate] > 0 and "unrouted_units" not in cost
+
+
 def test_stage1_peers_refuse_a_bounded_run_and_an_eager_stack(stage1_case):
     bounds = {"model.layers.4.attn.wo_b": {W: 1.0}}
     with pytest.raises(ValueError, match="splits by unit, not by sequence"):
@@ -910,10 +922,13 @@ def folded_case(stage1_case, put):  # noqa: F811
     layout = urtq_spec.urtq_linear_bytes(cols, rows, 4)
     key = CacheKey(case.dense, 4, "urtq1_cubic", "src", "cal", "enc", 0.025, 19021, "refit_p2", "ieee_fp32", quant_format="urtq1")
     cache = PqxCache(case.root / "pool")
-    cache.put_tensors(key, {"ext.trellis": torch.randint(-2**15, 2**15, tuple(layout.trellis_shape), dtype=torch.int16, generator=gen),
-                            "urtq1": torch.tensor(urtq_spec.URTQ1_MARKER, dtype=torch.int32),
-                            "su": (0.1 * (1 + torch.rand(layout.in_pad, generator=gen))).half(),
-                            "sv": (1 + torch.rand(layout.out_pad, generator=gen)).half()})
+    data = {"ext.trellis": torch.randint(-2**15, 2**15, tuple(layout.trellis_shape), dtype=torch.int16, generator=gen),
+            "urtq1": torch.tensor(urtq_spec.URTQ1_MARKER, dtype=torch.int32),
+            "su": (0.1 * (1 + torch.rand(layout.in_pad, generator=gen))).half(),
+            "sv": (1 + torch.rand(layout.out_pad, generator=gen)).half()}
+    cache.put_tensors(key, data)
+    # Give the random trellis a related source with a nonzero scale correction.
+    weight.copy_(urtq_spec.render_urtq1(data["ext.trellis"], data["su"], data["sv"], 4)[:rows, :cols] * 1.1)
     x = torch.randn(4 * cols, cols, generator=gen).double()
 
     class Metric:

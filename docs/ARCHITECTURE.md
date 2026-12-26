@@ -36028,10 +36028,20 @@ reference, so Stage 0 needs Tessera. The product direction is URTQ1 plus native
 leaves. Legacy `EXL3_*` (mul1, and `rtq1` in a `pqx-1.0` release) is a temporary
 comparison control for explicit qualification runs only.
 
-**Stage 1 B2 precision and per-sequence rows (URTQ step 3).** `_tiled_scores`
+**Stage 1 gate pricing and wire checks (#6363).** For a SiLU-gated MLP, Stage 1 taps the gate, up and down projections together.
+Sparse shards still price only their requested members. Each probe projects the finite change in the gated product onto the down-input gradient.
+The up branch stays fixed. The calculation includes the block's clamps and any pre-down route weight.
+Weight-only and joint activation prices each use their own change inside SiLU. Other projections keep the linear score.
+
+Stage 1 checks decoded rows before publishing prices. It uses the pinned Stage 0 input Gram when available.
+It uses Euclidean norms for missing metrics and joint null rows. It rejects nonfinite values, dead-row leaks, collapse, negative cosine and relative error above 2.
+The negligible norm threshold is `1e-8` times the source RMS row norm.
+Passing cells keep the same fields, including the independent URTQ1 escape verdict for Stage 3.
+
+**Stage 1 B2 precision and per-sequence rows (URTQ step 3).** `_weight_delta`
 subtracts in FP32 only for an FP32 render (both trellis families) and keeps the
 source-dtype subtraction for every other render
-(`prismaquant/pact_campaign_probe.py:266`). The sensitivity document names its
+(`prismaquant/pact_campaign_probe.py`). The sensitivity document names its
 weight-delta contract (`SOURCE_DTYPE_DELTA` or `FP32_DELTA`, per format), and
 prices and the job join check it per format: shards may price different
 formats (a head menu and a body menu), and a format they share has one

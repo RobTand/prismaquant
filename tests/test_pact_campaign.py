@@ -5785,7 +5785,7 @@ def test_campaign_capture_guard_splits_cuda_device_from_cgroup_cap(tmp_path, mon
 @pytest.mark.parametrize("layers", [0, 1, 2, 3])
 def test_qwen4_v83_wave_admission(tmp_path, monkeypatch, layers):
     from prismaquant import memory_management as memory
-    from prismaquant.pact_campaign_probe import _stage1_layer_bytes
+    from prismaquant.pact_campaign_probe import _stage1_layer_bytes, _SwiGLU
     from prismaquant.pact_campaign_workspace import stage1_space, stage1_waves, reserve_stage1_wave
 
     gib = 1 << 30
@@ -5822,15 +5822,16 @@ def test_qwen4_v83_wave_admission(tmp_path, monkeypatch, layers):
             rosters.append((layer, weights, dense_rates))
         shapes = [(512,2048),(512,2048),(2048,512)]
         rosters.append((layer, {(e,i): weight(shape) for e in range(256) for i,shape in enumerate(shapes)}, routed_rates))
-        module = SimpleNamespace(gate_up=weight((256,1024,2048)), down=weight((256,2048,512)))
-        stacks[layer] = module, ("gate_up","down"), layer
+        module = SimpleNamespace(gate_up_proj=weight((256,1024,2048)), down_proj=weight((256,2048,512)))
+        stacks[layer] = module, ("gate_up_proj","down_proj"), layer
         traces[layer] = {"topk_ids": torch.empty((256,512,8), device="meta")}
     boundary = 512 * 2048 * 4 * 2
     plans = []
     for at in sorted({layer for layer, _, _ in rosters}, reverse=True):
         graph = _stage1_layer_bytes(config, at, 512, 4096 if layers else 2048,
                                     {n: m for n, m in dense.items() if (40 if n == "head" else n[0]) == at},
-                                    [stack for stack in stacks.values() if stack[2] == at], traces, 16, boundary)
+                                    [stack for stack in stacks.values() if stack[2] == at], traces, 16, boundary,
+                                    swiglu={(e, 0): _SwiGLU((e, 1), (e, 2), None) for e in range(256)} if layers else None)
         spaces = {}
         for i, (layer, weights, rates) in enumerate(rosters):
             for grid, rungs in rates.items():
@@ -5839,7 +5840,8 @@ def test_qwen4_v83_wave_admission(tmp_path, monkeypatch, layers):
                     # Body bytes plus an upper bound for row scales, tables and metadata.
                     records = {n: dict(blob_bytes=w.numel()*rate//2048 + 2*w.shape[0] + (1<<20),
                                        identity=dict(recipe=recipe)) for n,w in weights.items()}
-                    spaces[i,grid,rate] = stage1_space(weights, records, cuda=True, sigma_bytes=1<<20, graph_bytes=graph)
+                    spaces[i,grid,rate] = stage1_space(weights, records, cuda=True, sigma_bytes=1<<20, graph_bytes=graph,
+                                                       entry_bytes=dict.fromkeys(weights, 4 * 4096**2 + 4096) if layers else None)
         waves = stage1_waves(spaces, guard)
         assert Counter(key for wave in waves for key in wave) == Counter(spaces.keys())
         requests = []
@@ -8497,6 +8499,93 @@ def test_campaign_source_reload_binds_again_without_a_second_receipt(tmp_path, m
         campaign_source(plan, spec, tmp_path, out, receipt=False)
 
 
+def _score_row_fixture(root, monkeypatch, source, render, hessians):
+    from prismaquant import pact_campaign_wire as wire
+
+    raw = render.contiguous().numpy().tobytes()
+    (root / "unit").write_bytes(raw)
+    digest = file_sha256hex(root / "unit")
+    role = dict(file="unit", blob_bytes=len(raw), blob_sha256=digest, source_wire_sha256=digest,
+                identity=dict(source="pinned"))
+    monkeypatch.setattr(wire, "_decode_role", lambda blob, w, _:
+                        torch.frombuffer(bytearray(blob), dtype=w.dtype).view_as(w))
+    return wire.scored_wires({"p": source}, ["R256"], root, {"R256": {"p": role}}, {}, {"p": "pinned"},
+                             hessians=hessians)
+
+
+@pytest.mark.parametrize("bad,reason", [
+    ([float("nan"), 1.], "non-finite"), ([float("inf"), 1.], "non-finite"),
+    ([0., 0.], "row collapse"), ([1e-12, 0.], "row collapse"),
+    ([-1., 0.], "sign-flip"), ([3.01, 0.], "rel_l2 blowup")])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_scored_wire_row_health(tmp_path, monkeypatch, bad, reason, weighted):
+    from prismaquant import pact_campaign_wire as wire
+
+    source = torch.eye(2).flip(0)
+    rendered = source.clone()
+    rendered[1] = torch.tensor(bad)
+    monkeypatch.setattr(wire, "HEALTH_TILE_ELEMENTS", 2)
+    h = {"p": torch.diag(torch.tensor([2., 1.]))} if weighted else None
+    mode = "H-weighted" if weighted else "unweighted"
+    with pytest.raises(ValueError, match=rf"p/R256 {mode} .*row=1 {reason}.*cos=.*rel_l2=.*unhealthy=1/2"):
+        _score_row_fixture(tmp_path, monkeypatch, source, rendered, h)
+
+
+def test_scored_wire_psd_null_rows_and_low_rate_noise(tmp_path, monkeypatch):
+    source = torch.tensor([[1., 50.], [0., 1.], [0., 0.], [0., 1e-10]])
+    rendered = source.clone()
+    h = torch.diag(torch.tensor([1., 0.]))
+    def check(metric=h):
+        return _score_row_fixture(tmp_path, monkeypatch, source, rendered, lambda _: metric)
+    rendered[3, 1] = -1e-10
+    check()
+    for row, col, value, mode, reason in (
+            (0, 0, -1., "H-weighted", "sign-flip"), (0, 0, 4., "H-weighted", "rel_l2"),
+            (1, 0, .1, "H-weighted", "dead-row leak"), (1, 1, -1., "unweighted", "sign-flip"),
+            (2, 1, .5, "unweighted", "dead-row leak")):
+        rendered.copy_(source)
+        rendered[row, col] = value
+        if mode == "H-weighted":
+            check(None)
+        with pytest.raises(ValueError, match=rf"{mode} .*row={row} {reason}"):
+            check()
+    source = torch.randn(32, 256, generator=torch.Generator().manual_seed(6363))
+    for rendered in (source.sign() * .8, source.round().clamp(-1, 1)):
+        check(None)
+        check(torch.eye(256))
+
+
+def test_stage1_checks_pinned_hessian_before_publication(stage1_bundle, tmp_path, monkeypatch, put):
+    from prismaquant import pact_campaign_wire as wire
+
+    run, dest = stage1_bundle, tmp_path / "bad"
+    part = run.parts[0]
+    name = part["block"]
+    w = run.model.model.layers[0].dense.weight
+    column = int(w[0].abs().float().argmax())
+    h = torch.zeros(w.shape[1], w.shape[1])
+    h[column, column] = 1
+    torch.save(dict(hessian=h, count=1), tmp_path / "gram")
+    manifest = put("capture", dict(entries={name: file_pin(tmp_path / "gram", base=tmp_path)}))
+    reference = put("ref", dict(canonical_capture=manifest))
+    shard = read_pin(tmp_path, part["wire_shard"])
+    shard["inputs"]["hessian_reference"] = reference
+    spec = run.spec | part | dict(hessian_reference=reference, wire_shard=put("wire-0/with-gram", shard))
+    def flip(raw, weight, recipe):
+        render = weight.clone()
+        render[0, column].neg_()
+        assert torch.dot(render[0].float(), weight[0].float()) > 0
+        return render
+    monkeypatch.setattr(wire, "_decode_role", flip)
+    dest.mkdir()
+    with pytest.raises(ValueError, match="H-weighted .*row=0 sign-flip"):
+        run.stage(spec, tmp_path, dest, device="cpu")
+    assert not list(dest.glob("*.json"))
+    (tmp_path / "gram").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        run.stage(spec, tmp_path, dest, device="cpu")
+
+
 @pytest.mark.parametrize("read_ahead", [256 << 20, 1])
 def test_scored_wires_reads_ahead_and_refuses_tampered_or_foreign_wires(tmp_path, monkeypatch, read_ahead):
     import tessera.tensor_digest
@@ -10356,10 +10445,10 @@ def test_stage1_reuses_only_shared_legacy_slices_in_each_wave(wire_campaign, tmp
         result = decode(blob, weight, recipe)
         live.append(weakref(result))
         return result
-    def check(*args):
+    def check(*args, **kwargs):
         if not args[-1]:
             assert all(r() is None for r in live)
-        renders, cells = score(*args)
+        renders, cells = score(*args, **kwargs)
         live.extend(weakref(view) for view in args[-1].values())
         for (name, fmt), render in renders.items():
             assert name == unit and torch.equal(render, expected)
@@ -11685,7 +11774,7 @@ def _mock_c11(monkeypatch, shape, encoded, bump=None):
     from prismaquant.activation_operators import mcw1_entry_format, mcw1_fields_format
     from prismaquant.digests import bytes_sha256hex
 
-    calls, decoded = [], []
+    calls, decoded, sources = [], [], {}
 
     def encode_mcw1(weight, *, k=None, kind=1, split_row=0, k_hot=None, k_cold=None, alpha=None, target_bpw=None,
                     scales=None):
@@ -11694,11 +11783,13 @@ def _mock_c11(monkeypatch, shape, encoded, bump=None):
         calls.append(dict(k=k, kind=kind, split_row=split_row, k_hot=k_hot, k_cold=k_cold, alpha=alpha, target_bpw=target_bpw))
         fmt = mcw1_fields_format(kind=kind, k_hot=k_hot or k, k_cold=k_cold or k, split_row=split_row,
                                  target_bpw=target_bpw, alpha=alpha)
-        return _mcw1_blob(fmt, shape, encoded[fmt])
+        blob = _mcw1_blob(fmt, shape, encoded[fmt])
+        sources[bytes(blob)] = weight.detach().clone()
+        return blob
 
     def decode_mcw1(blob):
         decoded.append(bytes(blob))
-        return torch.zeros(*shape, dtype=torch.bfloat16)
+        return sources[bytes(blob)]
 
     def mcw1_input_identity(weight, unit_name, spec, *, source_identity=None, verify_digests=True):
         fmt = mcw1_entry_format(spec)

@@ -116,7 +116,7 @@ def stage_prices(root):
     path, catalog = stage1_wire_catalog(dict(wire_shard=ref), root, dict(lane="pqx", stacks={}))
     assert path == root.resolve()
     assert list(render_groups(catalog, [K2], k.unit, path)) == [[(K2, [record])]]
-    weight = torch.ones(257, 129, dtype=torch.bfloat16)
+    weight = expected() / 2
     weights = {k.unit: weight}
     space = stage1_space(weights, catalog[K2], cuda=True, sigma_bytes=0, graph_bytes=1)
     assert space.renders == 4 * weight.numel() and space.decode >= 256 * 384 * 2 and space.host >= size
@@ -176,7 +176,7 @@ def test_stage1_reads_second_pool(tmp_path, owner, pinned):
     else:
         assert pools == [drive0.resolve(), drive1.resolve()]
     assert list(render_groups(catalog, [K2], k.unit, pools)) == [[(K2, [record | dict(size=pin["size"])])]]
-    weights = {k.unit: torch.ones(257, 129, dtype=torch.bfloat16)}
+    weights = {k.unit: expected() / 2}
     renders, cells = scored_wires(weights, [K2], pools, catalog, {}, {}, exl3_backend=Decoder(2))
     assert torch.equal(renders[k.unit, K2], expected())
     assert cells[k.unit][K2]["cache_size"] == pin["size"]
@@ -465,14 +465,15 @@ def ext_wire_ref(root, fmt, record):
 def test_extended_cache_to_score(tmp_path, fmt, rate, decode, wide):
     k, record, plan = ext_pool_case(tmp_path, rate, wide=wide)
     root, catalog = stage1_wire_catalog(ext_wire_ref(tmp_path, fmt, record), tmp_path, plan)
-    weight = torch.zeros(2, 3)
+    expected = torch.tensor([[2., 6., 10.], [3., 7., 11.]] if wide else [[24., 48., 72.], [30., 54., 78.]])
+    weight = expected.clone()
+    weight[0, 0] = weight[1, 2] = 0  # Keep both probed deltas while giving each row a live source.
     space = stage1_space({"p": weight}, catalog[fmt], cuda=True, sigma_bytes=0, graph_bytes=0)
     assert (space.renders, space.host, space.decode) == (24, 4 * record["size"], decode)
     renders, cells = scored_wires({"p": weight}, [fmt], root, catalog, {}, {}, exl3_backend=ExtendedDecoder())
     assert cells == {"p": {fmt: dict(shape=[2, 3], cache_key=asdict(k), cache_path=k.path, cache_size=record["size"],
                                      wire_sha256=record["sha256"])}}
     assert pqx_wires({"p": weight}, [fmt], root, catalog, plan=plan, header_only=True) == ({}, cells)
-    expected = torch.tensor([[2., 6., 10.], [3., 7., 11.]] if wide else [[24., 48., 72.], [30., 54., 78.]])
     cached = cache.PqxCache(root).decode_linear(k, 3, 2, size=record["size"], backend=ExtendedDecoder())
     assert torch.equal(cached, expected) and torch.equal(renders["p", fmt], expected)
     assert renders["p", fmt].dtype == weight.dtype and renders["p", fmt].is_contiguous()

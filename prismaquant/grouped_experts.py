@@ -135,16 +135,21 @@ def experts(module, hidden, ids, weights, record=None):
                              getattr(module, "swiglu_limit", None), bool(getattr(module, "pre_down_routing_weight", False)), *taps)
 
 
-def supports(module):
-    """A frozen SiLU-gated concatenated expert stack without bias or transposed weights."""
+def silu_activation(fn):
     import torch
     from transformers.activations import SiLUActivation
+
+    return isinstance(fn, (SiLUActivation, torch.nn.SiLU))
+
+
+def supports(module):
+    """A frozen SiLU-gated concatenated expert stack without bias or transposed weights."""
     from transformers.integrations import moe
     limit = getattr(module, "swiglu_limit", None)
     return (getattr(module, "has_gate", None) is True and getattr(module, "has_bias", None) is False
             and getattr(module, "is_transposed", None) is False and getattr(module, "is_concatenated", None) is True
             and getattr(type(module), "_apply_gate", None) is moe._default_apply_gate
-            and isinstance(getattr(module, "act_fn", None), (SiLUActivation, torch.nn.SiLU))
+            and silu_activation(getattr(module, "act_fn", None))
             and (limit is None or type(limit) in (int, float) and 0 <= limit < math.inf)
             and type(getattr(module, "pre_down_routing_weight", False)) is bool
             and all(getattr(getattr(module, name, None), "ndim", None) == 3 for name in ("gate_up_proj", "down_proj")))
