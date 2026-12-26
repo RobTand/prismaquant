@@ -24,8 +24,15 @@ from prismaquant.dag_graph import CampaignGraph, Node
 from prismaquant.dag_protocol import FailureClass, JobSpec, JobState, ResourceReq
 from prismaquant.dag_reconciler import ControllerLedger, Reconciler
 from prismaquant.digests import bytes_sha256hex
-from tests.test_dag_federated import A, B, KEY, Clock, Local, backend, finish, guard, peer_recovers, profile, relay, submit, tick, unit
-from tests.test_pqx_dsv41_dag import broker
+from tests.dag_fixtures.dag_federated import (
+    A, B, KEY, Clock, Local, backend, finish, guard, peer_recovers, profile, relay, submit, tick, unit,
+)
+from tests.dag_fixtures.pqx_dsv41_dag import make_broker
+
+
+@pytest.fixture
+def broker(tmp_path, monkeypatch):
+    return make_broker(tmp_path, monkeypatch)
 
 HOST = "fed-a"
 PEER = "fed-b"

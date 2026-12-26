@@ -36,79 +36,9 @@ from prismaquant.dag_protocol import (
     FailureClass, HostCapacity, JobSpec, JobState, JobStatus, ResourceReq, SubmissionRecord, eligible_hosts_for,
 )
 from prismaquant.dag_reconciler import ControllerLedger, Reconciler
-
-A, B, Q = Tier
-KEY = b"fixture"
-NODE = "a" * 64
-ROUTED = "routed_moe_encode"
-DENSE = "dense_linear_encode"
-
-
-class Clock:
-    now = 3600
-    def __call__(self):
-        return self.now
-
-
-def profile(host, tier=A, vram=16, speed=2):
-    arch = "aarch64" if host == "fed-sparky" else "x86_64"
-    return WorkerProfile(host, arch, arch + "-cuda", 1, vram, host == "fed-sparky", 4, 128 if host == "fed-sparky" else 24,
-                         speed, 16, tier, (), "1", NODE, "remote" if host == "fed-friend-laptop" else "lan", 140)
-
-
-def unit(i=0, op=ROUTED, **changes):
-    weights = base64.b64encode(struct.pack("<4f", .25, 1.25, 2.25, 3.25)).decode()
-    params = {}
-    if op == "parity_verify":
-        params["candidate_leaf_b64"] = base64.b64encode(encode_reference_leaf([0, 1, 2, 3], (2, 2))).decode()
-    return replace(WorkUnitSpec(str(i), NODE, 1, "group", "layer", op, B if op == ROUTED else A, 4,
-                                (), None, params, 8, 8, (2, 2), weights, (1, 2)), **changes)
-
-
-def submit(backend, units, host="fed-sparky", *, pinned=False, key=NODE):
-    spec = JobSpec(key, batch_argv(units, transferable=not pinned), batch_resource_req(units, placement="host:" + host))
-    return backend.submit(spec, after=()).submission_id
-
-
-def finish(backend, grant, i=0, *, damage=False, distortion=.0625, key=KEY):
-    u = grant.units[i]
-    raw = reference_encode(u)
-    header = decode_reference_leaf(raw)[0]
-    receipt = CompletionReceipt(grant.lease_id, grant.worker_id, u.unit_id, bytes_sha256hex(raw), len(raw),
-                                distortion, 8, header, 1, 4, 2, 20, 5, "nvme", True, backend.clock()).signed(key)
-    return backend.complete(receipt, raw + b"x" if damage else raw)
-
-
-@pytest.fixture
-def backend(tmp_path):
-    with closing(FederatedPullBackend(tmp_path, clock=Clock(), hedge_min_elapsed_s=5)) as b:
-        for p in (profile("fed-sparky", vram=128, speed=8), profile("fed-celestia"), profile("fed-trixie", B, 10)):
-            b.register(p, KEY)
-        yield b
-
-
-class Local:
-    def __init__(self):
-        self.records = {}
-
-    def host_capacity(self):
-        return {"cpu": HostCapacity("cpu", "x86_64", "x86_64", 0, 4, 8)}
-
-    def submit(self, spec, *, after):
-        assert spec.resource_req.placement == "host:cpu"
-        assert not spec.after_keys and not after
-        self.records[spec.node_key] = SubmissionRecord(spec.node_key, f"{spec.node_key}/1/local")
-        return self.records[spec.node_key]
-
-    def reconcile(self, key):
-        return self.records.get(key)
-
-    def poll(self, ids):
-        assert all(s.endswith("/local") for s in ids)
-        return {s: JobStatus(JobState.SUCCEEDED) for s in ids}
-
-    def reclaim_expired_leases(self, **kwargs):
-        self.released = kwargs
+from tests.dag_fixtures.dag_federated import (
+    A, B, DENSE, IDLE, KEY, NODE, Q, ROUTED, Clock, Local, backend, finish, guard, peer_recovers, profile, relay, submit, tick, unit,
+)
 
 
 def test_one_graph_restart_and_both_dependency_directions(backend, tmp_path):
@@ -430,13 +360,6 @@ def test_closed_contract():
     assert WorkUnitSpec.parse(loads(codec.encoded(asdict(unit())))) == unit()
 
 
-IDLE = daemon.GpuSample(12, 50, 40, ((42, "desktop"),))
-
-
-def guard(sample=IDLE, **kwargs):
-    return daemon.IdleGuard(SimpleNamespace(sample=lambda: sample), clock=Clock(), compositors=["desktop"], **kwargs)
-
-
 def test_idle_signals():
     assert guard().idle(11)
     assert not guard().idle(12)
@@ -466,20 +389,6 @@ def test_probes():
         <temperature><gpu_temp>50 C</gpu_temp></temperature><power_readings><power_draw>40 W</power_draw></power_readings>
         <processes><process_info><pid>42</pid><process_name>desktop</process_name></process_info></processes></gpu></smi>"""
     assert daemon.NvidiaSmiProbe(run=lambda *args: xml).sample() == IDLE
-
-
-@pytest.fixture
-def relay(backend, tmp_path):
-    with make_server(("127.0.0.1", 0), backend, operator_token="operator",
-                     blob_root=tmp_path, max_body_bytes=8192) as server:
-        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": .01})
-        thread.start()
-        try:
-            url = f"http://127.0.0.1:{server.server_port}"
-            yield daemon.RelayClient(url, "fed-sparky", KEY, clock=backend.clock)
-        finally:
-            server.shutdown()
-            thread.join()
 
 
 def request(client, path, raw=b"", headers=None, method="POST"):
@@ -694,11 +603,6 @@ def test_controller_io_fault_backs_off(tmp_path, backend, relay, monkeypatch, er
     assert actions == ["complete"]
 
 
-def tick(tmp, graph, fleet):
-    with closing(ControllerLedger(tmp / "ledger")) as ledger:
-        return Reconciler(graph, fleet, ledger, tmp / "pins").reconcile()
-
-
 def test_receipt_conflict_is_local_to_revised_job(tmp_path, backend):
     fleet = CompositeFleetBackend(Local(), backend)
     receipt = tmp_path / "r.json"
@@ -813,15 +717,6 @@ def test_busy_heartbeat_across_six_sessions(backend, relay, tmp_path, lease_s, b
     assert "pull" in tick(tmp_path, graph, backend).accepted
     assert backend.attempts() == {(sid.split("/")[0], 1)}
     assert tuple(backend._one("SELECT busy,yielded FROM workers WHERE host=?", host)) == (0, 0)
-
-
-def peer_recovers(tmp_path, graph, fleet, sid, peer):
-    backend = fleet.federated
-    assert backend.poll([sid])[sid].failure == FailureClass.TRANSIENT_INFRA
-    retry = tick(tmp_path, graph, fleet)
-    assert retry.records["pull"].previous == (sid,)
-    assert finish(backend, backend.lease(peer)).accepted
-    assert set(tick(tmp_path, graph, fleet).accepted) == set(graph.nodes)
 
 
 @pytest.mark.parametrize("event", ["sigterm", "user_then_power_off", "none", "error", "invalid"])
