@@ -4,8 +4,8 @@ import hashlib
 
 import pytest
 
-from prismaquant import quality_prefill_contract as sc, quality_prefill_flux as pf
-from test_quality_prefill_flux import phase_records_fixture, measurement
+from prismaquant import quality_prefill_contract as sc, quality_prefill_records as pf
+from tests.dag_fixtures.quality_prefill_records import measurement, phase_records_fixture
 
 
 @pytest.fixture

@@ -585,7 +585,7 @@ class ChainQuantum:
         if claimed:
             raise CaptureChainRefused(
                 f"capture layers {self.start}:{self.stop} have a live attempt ({self.claim}); after a kill, "
-                "the dispatcher's --retry retires it on the job's native ending")
+                "verify the native job ended before retiring its range")
 
     def _require_incomplete(self):
         status = _owner_status(self.prep, self.start, self.stop)

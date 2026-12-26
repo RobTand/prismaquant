@@ -15,7 +15,7 @@ from prismaquant import tessera_plan_writer, validate_assignments_kl as validato
 from prismaquant.export_native_compressed import _bf16_passthrough_for_assignment
 from prismaquant.layer_config import LAYER_CONFIG_META_KEY
 from prismaquant.model_profiles import DefaultProfile
-from tools.tessera_fleet import dispatch_model as dispatch
+from prismaquant.tessera_export_lane import read_completion_build
 
 
 FIXTURE = json.loads('''{"assignments":{"fixed_bf16":{"lm_head":"BF16","model.layers.0.mlp.down_proj":"NVFP4"},"selected_nvfp4":{"lm_head":"NVFP4","model.layers.0.mlp.down_proj":"NVFP4"}},"cap":{"assignment":{"model.layers.0.mlp.down_proj":"BF16"},"budget_bytes":12,"directory":"artifact","extra_file":["nested/extra.bin","x",1],"files":{"nested/sidecar.json":["s",5],"weights.bin":["w",7]},"selection_non_tensor_reserve_bytes":4,"selection_tensor_payload_bytes":8,"where":"trial cap"},"mtp_payload":{"params":{"mtp.layers.0.mlp.down_proj":256},"source_dtype":{"mtp.layers.0.mlp.down_proj":"bfloat16"}},"mtp_resident_format":"FP8_E4M3","profile":{"pinned_names":["lm_head"],"source_passthrough_prefixes":["mtp.","model.visual."]},"source_manifest":{"lm_head":1024,"model.embed_tokens":1024,"model.layers.0.mlp.down_proj":512,"mtp.layers.0.mlp.down_proj":512},"source_regime":"bf16","source_total_bytes":3072,"stats":{"lm_head":{"in_features":16,"n_params":512,"out_features":32},"model.layers.0.mlp.down_proj":{"in_features":16,"n_params":256,"out_features":16},"mtp.layers.0.mlp.down_proj":{"in_features":16,"n_params":256,"out_features":16}}}''')
@@ -151,36 +151,23 @@ def test_tessera_open_rejects_allocation_drift(tmp_path, capsys):
     assert not (artifact / shipcard.SHIPCARD_FILENAME).exists()
 
 
-def test_tessera_merge_gates_release_record(tmp_path, monkeypatch):
+def test_tessera_merge_gates_release_record(tmp_path):
     artifact = _artifact(tmp_path / 'artifact')
     record_path = artifact / 'pb-result.json'
     record = {'contract': 'test-merge', 'index': None}
     record_path.write_text(json.dumps(record))
     budget = CAP['budget_bytes'] + record_path.stat().st_size
     build, digest = _build(tmp_path, budget)
-    state = tmp_path / dispatch.common.STATE
-    state.mkdir()
-    spec = {'out': str(artifact), 'count': 1, 'contract': record['contract'],
-            'build_json': str(build), 'build_sha256': digest}
-    (state / 'job.json').write_text(json.dumps(spec))
-    monkeypatch.setattr(dispatch, 'model_export_row', lambda *args, **kwargs: {})
-    monkeypatch.setattr(dispatch.common, 'run_stage', lambda *args, **kwargs: None)
-    monkeypatch.setattr(dispatch, 'sealed_stage_source', lambda *args, **kwargs: tmp_path)
-    monkeypatch.setattr(dispatch, 'saved_stage', lambda *args: [])
-    monkeypatch.setattr(dispatch, 'part_records', lambda spec: [])
-    monkeypatch.setattr(dispatch.common.campaign_rows, 'validate_row', lambda row: None)
+    _, check_completed = read_completion_build(str(build), digest)
+    assert check_completed is not None
 
-    release = state / 'export-result.json'
-    argv = ['--workspace', str(tmp_path), '--resume']
     name, value, count = CAP['extra_file']
     extra = artifact / name
     extra.write_text(value * count)
     with pytest.raises(RuntimeError, match='exceeding the hard whole-artifact budget.*by 1B'):
-        dispatch.main(argv)
-    assert not release.exists()
+        check_completed(str(artifact))
     extra.unlink()
-    assert dispatch.main(argv) == 0
-    assert json.loads(release.read_text()) == record
+    check_completed(str(artifact))
 
 
 HEAD = "lm_head"

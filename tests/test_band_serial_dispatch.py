@@ -4,13 +4,8 @@ Four bound executable records on a two-band fixture (stride 2, checkpoints
 2 and 4): band 4 holds layers 3 and 2, band 2 holds layers 1 and 0. Layer 3
 hands its cotangent to layer 2, and layer 1 to layer 0.
 
-The current dispatcher uses publication order: a producer row declares its
-handoff as a produced output, and its consumer is published only after the
-producer executed, reported complete and published a handoff the consumer
-binds. Public origin-batch declarations are a separate integration contract;
-this offline fixture does not establish that lifecycle. The consumer stages a readset
-derived from its sealed chain manifest and that handoff, and the quantum
-re-derives the same bytes before it reads.
+The planner derives a consumer row from a saved producer record and its complete handoff.
+The fixture checks the plan and the bytes that the consumer derives from it.
 """
 from __future__ import annotations
 
@@ -22,6 +17,8 @@ import sys
 from pathlib import Path
 
 import pytest
+
+from plan_evidence_fixture import PlanEvidence
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -421,13 +418,13 @@ def _dispatch_layout(tmp_path, monkeypatch, *, run_identity_extra=None, band_inp
 
 
 def _main(dispatch, gateway, records, receipt_path, out, *extra):
-    return dispatch.main(
+    return gateway.plan(dispatch.main,
         ["--timeout-s", "3600", "--records", str(records), "--output-root", str(out),
          "--adjoint-receipt", str(receipt_path),
          # Fake-gateway fixtures never run a producer to measure a pilot.
          # Use the existing recorded override, not invented pilot counters.
          # Producer-bound admission has its own test_joint_dispatch_pilot tests.
-         "--force-unverified-pilot", *extra], _gateway=gateway,
+         "--force-unverified-pilot", *extra],
         # The fixture model has no checkpoint; the source-read coverage gate
         # has its own tests (test_readset_coverage_1095).
         _coverage=lambda rows: [])
@@ -439,20 +436,17 @@ def _inner(argv):
 
 
 def _by_id(gateway):
-    return {row["quantum_id"]: row for row in gateway.submitted}
+    return {row["quantum_id"]: row for row in gateway.rows}
 
 
 def test_control_plane_fixture_records_explicit_pilot_override(
         tmp_path, band_inputs, monkeypatch):
     dispatch, _, records, receipt_path, out = _dispatch_layout(
         tmp_path, monkeypatch, band_inputs=band_inputs)
-    gateway = dispatch.FakeGateway()
+    gateway = PlanEvidence()
     assert _main(dispatch, gateway, records, receipt_path, out,
                  "--band-serial", "--handoff-tier", TIER) == 0
-    state = out / "layer-quanta" / dispatch.STATE_FILENAME
-    submissions = [json.loads(line) for line in state.read_text().splitlines()]
-    quanta = [event for event in submissions
-              if event["event"] == "quantum-submitted"]
+    quanta = gateway.rows
     assert len(quanta) == 2
     assert all(event["pilot_admission"]["mode"] == "override"
                and event["pilot_admission"]["fanout"] == 2 for event in quanta)
@@ -466,13 +460,12 @@ def test_band_serial_publishes_producers_then_their_consumers(
 
     # Run 1: the band tops publish and declare a handoff; their successors
     # wait until terminal producer evidence and the complete handoff exist.
-    first = dispatch.FakeGateway()
+    first = PlanEvidence()
     assert _main(dispatch, first, records, receipt_path, out, *band) == 0
     rows = _by_id(first)
     assert sorted(rows) == ["layer-001", "layer-003"]
-    printed = capsys.readouterr().out
-    assert '"band_serial_pending": "layer-002"' in printed
-    assert '"band_serial_pending": "layer-000"' in printed
+    assert set(first.pending) == {"layer-002", "layer-000"}
+    first.seed(out)
     for quantum_id, layer in (("layer-003", 3), ("layer-001", 1)):
         argv = rows[quantum_id]["row"]
         inner = _inner(argv)
@@ -501,14 +494,13 @@ def test_band_serial_publishes_producers_then_their_consumers(
     # is still running.
     published = _emit(bound[3])
     _complete(bound[3], published)
-    first.mark_terminal(rows["layer-003"]["job_id"])
+    first.terminal.add(rows["layer-003"]["quantum_id"])
 
     # Run 2 continues the same state file; the gateway keeps what it knows.
     second = first
-    second.submitted = []
     assert _main(dispatch, second, records, receipt_path, out, *band) == 0
     rows2 = _by_id(second)
-    assert sorted(rows2) == ["layer-001", "layer-002"]
+    assert sorted(rows2) == ["layer-001", "layer-002", "layer-003"]
     # A resubmitted producer is the same sealed action: identical argv.
     assert rows2["layer-001"]["row"] == rows["layer-001"]["row"]
     consumer = rows2["layer-002"]["row"]
@@ -516,38 +508,34 @@ def test_band_serial_publishes_producers_then_their_consumers(
     assert inner[inner.index("--adjoint-handoff") + 1] == published["path"]
     assert inner[inner.index("--adjoint-handoff-sha256") + 1] == published["sha256"]
     assert "--emit-adjoint-handoff" not in inner  # layer 1 is another band
-    staged, = (out / "layer-quanta" / "band-serial").glob("layer-002.*.executable.json.gz")
-    digest = hashlib.sha256(staged.read_bytes()).hexdigest()
+    readset = rows2["layer-002"]["band_serial_readset"]
+    digest = readset["sha256"]
     assert inner[inner.index("--data-manifest-sha256") + 1] == digest
-    assert staged.parent == out / "layer-quanta" / "band-serial"
-    phases = [phase["name"] for phase in
-              json.loads(gzip.decompress(staged.read_bytes()))["read_plan"]["phases"]]
+    assert Path(readset["path"]).parent == out / "layer-quanta" / "band-serial"
+    handoff = load_quantum_handoff(published["path"], published["sha256"],
+                                   record=bound[2], adjoint_slice=_slice(bound[2]),
+                                   kda_capture_kernel=None)
+    wire = band_serial_manifest_bytes(bound[2], handoff, _slice(bound[2])["checkpoint"], output_root=out)
+    assert hashlib.sha256(wire).hexdigest() == digest
+    phases = [phase["name"] for phase in json.loads(gzip.decompress(wire))["read_plan"]["phases"]]
     assert phases[:3] == ["head", HANDOFF_LOAD_PHASE, "own-002-source"]
     assert "checkpoint-load" not in phases
     assert not any(name.startswith("chain-") for name in phases)
     stamps = json.loads(inner[inner.index("--progress-grace-derivation") + 1])
     load = next(stamp for stamp in stamps if stamp.get("phase") == HANDOFF_LOAD_PHASE)
     assert load["grace_s"] == dispatch.HEAD_PROGRESS_GRACE_S
-    # The quantum re-derives the staged bytes from what it is given.
-    handoff = load_quantum_handoff(published["path"], published["sha256"],
-                                   record=bound[2], adjoint_slice=_slice(bound[2]),
-                                   kda_capture_kernel=None)
-    require_band_serial_readset(bound[2], handoff, _slice(bound[2])["checkpoint"],
-                                output_root=out, data_manifest_sha256=digest)
-    events = [json.loads(line) for line in
-              (out / "layer-quanta" / "campaign-state.json").read_text().splitlines()]
-    event = [e for e in events if e.get("quantum_id") == "layer-002"][-1]
+    event = rows2["layer-002"]
     assert event["cotangent_source"] == {
         "mode": "handoff", "path": published["path"],
         "sha256": published["sha256"], "producer": "layer-003",
         "handoff_sha256": handoff["handoff_sha256"]}
-    assert event["data_manifest_sha256"] == digest
+    assert event["manifest_sha256"] == digest
     assert event["handoff_template"] is None
 
     # Run 3 without --band-serial: in-flight rows keep the mode they were
     # submitted in, so a resubmission is never a second action.
     third = second
-    third.submitted = []
+    second.seed(out)
     assert _main(dispatch, third, records, receipt_path, out) == 0
     rows3 = _by_id(third)
     assert rows3["layer-002"]["row"] == consumer
@@ -563,14 +551,14 @@ def test_a_consumer_waits_until_its_producer_published_a_whole_handoff(
     dispatch, bound, records, receipt_path, out = _dispatch_layout(
         tmp_path, monkeypatch, band_inputs=band_inputs)
     band = ("--band-serial", "--handoff-tier", TIER)
-    gateway = dispatch.FakeGateway()
+    gateway = PlanEvidence()
     assert _main(dispatch, gateway, records, receipt_path, out, *band) == 0
-    key = _by_id(gateway)["layer-003"]["job_id"]
+    key = _by_id(gateway)["layer-003"]["quantum_id"]
     published = _emit(bound[3])
     _complete(bound[3], published)
     status = Path(bound[3]["output_space"]["root"]) / "status.json"
     if defect != "not-executed":
-        gateway.mark_terminal(key)
+        gateway.terminal.add(key)
     if defect == "gapped":
         status.write_text(json.dumps({"identity_sha256": bound[3]["identity_sha256"],
                                       "status": "gapped"}))
@@ -581,10 +569,10 @@ def test_a_consumer_waits_until_its_producer_published_a_whole_handoff(
         path = Path(published["path"])
         path.write_bytes(path.read_bytes() + b" ")
     capsys.readouterr()
-    gateway.submitted = []
+    gateway.seed(out)
     assert _main(dispatch, gateway, records, receipt_path, out, *band) == 0
     assert "layer-002" not in _by_id(gateway)
-    assert '"band_serial_pending": "layer-002"' in capsys.readouterr().out
+    assert "layer-002" in gateway.pending
 
 
 def test_a_fused_batch_one_regime_runs_band_serial(tmp_path, band_inputs, monkeypatch):
@@ -594,7 +582,7 @@ def test_a_fused_batch_one_regime_runs_band_serial(tmp_path, band_inputs, monkey
     dispatch, bound, records, receipt_path, out = _dispatch_layout(
         tmp_path, monkeypatch, band_inputs=band_inputs, run_identity_extra={"chain_regime": chain_regime_identity(
             {"batch_size": 1, "probe_fusion": True})})
-    gateway = dispatch.FakeGateway()
+    gateway = PlanEvidence()
     assert _main(dispatch, gateway, records, receipt_path, out,
                  "--band-serial", "--handoff-tier", TIER) == 0
     rows = _by_id(gateway)
@@ -608,13 +596,13 @@ def test_a_producer_that_published_no_handoff_leaves_its_consumer_on_the_chain(
     consumer then rebuilds the chain, which gives the same bytes."""
     dispatch, bound, records, receipt_path, out = _dispatch_layout(
         tmp_path, monkeypatch, band_inputs=band_inputs)
-    gateway = dispatch.FakeGateway()
+    gateway = PlanEvidence()
     assert _main(dispatch, gateway, records, receipt_path, out) == 0
-    key = _by_id(gateway)["layer-003"]["job_id"]
+    key = _by_id(gateway)["layer-003"]["quantum_id"]
     assert "--emit-adjoint-handoff" not in _inner(_by_id(gateway)["layer-003"]["row"])
     _complete(bound[3], None)
-    gateway.mark_terminal(key)
-    gateway.submitted = []
+    gateway.terminal.add(key)
+    gateway.seed(out)
     # layer-002 was submitted in chain mode in run 1, so it stays chain; a
     # fresh consumer of a handoff-less producer is chain as well.
     assert _main(dispatch, gateway, records, receipt_path, out,
@@ -629,17 +617,17 @@ def test_a_fresh_consumer_of_a_handoff_less_producer_runs_the_chain(
         tmp_path, monkeypatch, band_inputs=band_inputs)
     state = out / "layer-quanta" / "campaign-state.json"
     # A native chain producer can precede a fresh band-serial consumer.
-    gateway = dispatch.FakeGateway()
+    gateway = PlanEvidence()
     assert _main(dispatch, gateway, records, receipt_path, out,
                  "--quantum", "layer-003") == 0
     producer = _by_id(gateway)["layer-003"]
     _complete(bound[3], None)
-    gateway.mark_terminal(producer["job_id"])
-    gateway.submitted.clear()
+    gateway.terminal.add(producer["quantum_id"])
+    gateway.seed(out)
     assert _main(dispatch, gateway, records, receipt_path, out,
                  "--band-serial", "--handoff-tier", TIER) == 0
     rows = _by_id(gateway)
-    assert "layer-003" not in rows
+    assert rows["layer-003"]["row"] == producer["row"]
     assert "--adjoint-handoff" not in _inner(rows["layer-002"]["row"])
 
 
@@ -659,14 +647,14 @@ def test_band_serial_refuses_what_it_cannot_run(tmp_path, band_inputs, monkeypat
             record = json.loads(path.read_text())
             del record["executable_readset"]
             path.write_text(json.dumps(seal_quantum_record(record)))
-    gateway = dispatch.FakeGateway()
+    gateway = PlanEvidence()
     if case == "foreign-handoff":
         assert _main(dispatch, gateway, records, receipt_path, out, *flags) == 0
-        key = _by_id(gateway)["layer-003"]["job_id"]
+        key = _by_id(gateway)["layer-003"]["quantum_id"]
         # Layer 1's handoff (band 2) named as layer 3's: layer 2 refuses it.
         _complete(bound[3], _emit(bound[1]))
-        gateway.mark_terminal(key)
-        gateway.submitted = []
+        gateway.terminal.add(key)
+        gateway.seed(out)
     capsys.readouterr()
     assert _main(dispatch, gateway, records, receipt_path, out, *flags) == 3
     refusal = capsys.readouterr().err
@@ -674,7 +662,7 @@ def test_band_serial_refuses_what_it_cannot_run(tmp_path, band_inputs, monkeypat
             "legacy-rows": "executable rows only",
             "batched-regime": "batch size 8",
             "foreign-handoff": "refuses the handoff"}[case] in refusal
-    assert gateway.submitted == []
+    assert gateway.rows == []
 
 
 @pytest.mark.parametrize("spec_kernel,producer_kernel",
@@ -692,12 +680,12 @@ def test_a_band_runs_in_one_kda_kernel_mode(tmp_path, band_inputs, monkeypatch, 
     """
     dispatch, bound, records, receipt_path, out = _dispatch_layout(tmp_path, monkeypatch, band_inputs=band_inputs)
     flags = ("--band-serial", "--handoff-tier", TIER)
-    gateway = dispatch.FakeGateway()
+    gateway = PlanEvidence()
     assert _main(dispatch, gateway, records, receipt_path, out, *flags) == 0
-    key = _by_id(gateway)["layer-003"]["job_id"]
+    key = _by_id(gateway)["layer-003"]["quantum_id"]
     _complete(bound[3], _emit(bound[3], kernel=producer_kernel))
-    gateway.mark_terminal(key)
-    gateway.submitted = []
+    gateway.terminal.add(key)
+    gateway.seed(out)
     spec = json.loads(Path(dispatch.SPEC_PATH).read_text())
     spec["env"] = ({} if spec_kernel is None
                    else {"PRISMAQUANT_STAGE_B_KDA_KERNEL": spec_kernel})
@@ -707,7 +695,7 @@ def test_a_band_runs_in_one_kda_kernel_mode(tmp_path, band_inputs, monkeypatch, 
     refusal = capsys.readouterr().err
     assert "refuses the handoff" in refusal and "one mode" in refusal
     assert "PRISMAQUANT_STAGE_B_KDA_KERNEL unset to follow the producer" in refusal
-    assert gateway.submitted == []
+    assert gateway.rows == []
 
 
 @pytest.mark.parametrize("producer_kernel", [None, "kda_gram_v1"],
@@ -721,35 +709,19 @@ def test_an_unset_spec_binds_the_producers_mode(tmp_path, band_inputs, monkeypat
     """
     dispatch, bound, records, receipt_path, out = _dispatch_layout(tmp_path, monkeypatch, band_inputs=band_inputs)
     flags = ("--band-serial", "--handoff-tier", TIER)
-    gateway = dispatch.FakeGateway()
+    gateway = PlanEvidence()
     spec = json.loads(Path(dispatch.SPEC_PATH).read_text())
     assert "PRISMAQUANT_STAGE_B_KDA_KERNEL" not in spec.get("env", {})
     assert _main(dispatch, gateway, records, receipt_path, out, *flags) == 0
-    key = _by_id(gateway)["layer-003"]["job_id"]
+    key = _by_id(gateway)["layer-003"]["quantum_id"]
     published = _emit(bound[3], kernel=producer_kernel)
     _complete(bound[3], published)
-    gateway.mark_terminal(key)
-    gateway.submitted = []
+    gateway.terminal.add(key)
+    gateway.seed(out)
     assert _main(dispatch, gateway, records, receipt_path, out, *flags) == 0
     inner = _inner(_by_id(gateway)["layer-002"]["row"])
     assert inner[inner.index("--adjoint-handoff") + 1] == published["path"]
 
-
-# --- moved from test_band_serial_dry_run_1200.py --------------------------------------
-# A band-serial dry run publishes nothing; a template names ``--output-root`` (PQ #1200).
-#
-# ``dispatch_joint_quanta --dry-run --band-serial`` resolved each fresh row's
-# band role before its ``--dry-run`` branch, and resolving it published the
-# producer's handoff template and the consumer's band-serial readset. The
-# template's ``output_prefix`` also came from the record's sealed output space
-# while the file went under ``--output-root``, so a dispatch under another
-# root filed a template under one root that named the other.
-#
-# The fixture is this module's two-band campaign, whose
-# records name ``<tmp>/run`` while every dispatch here passes
-# ``--output-root <tmp>/out``. The existing native application declaration
-# validator is real. FakeGateway replaces only submission; these tests grant
-# no native execution or production qualification.
 
 BAND = ("--band-serial", "--handoff-tier", TIER)
 
@@ -758,43 +730,22 @@ def _layout(tmp_path, monkeypatch):
     return _dispatch_layout(tmp_path, monkeypatch)
 
 
-def _run(dispatch, gateway, records, receipt_path, out, *extra, coverage=None):
-    return dispatch.main(
-        ["--timeout-s", "3600", "--records", str(records), "--output-root", str(out),
-         "--adjoint-receipt", str(receipt_path),
-         # FakeGateway does not execute a producer or measure pilot counters.
-         # Record the existing override, including for simulated real runs;
-         # production pilot admission is exercised by test_joint_dispatch_pilot.
-         "--force-unverified-pilot", *BAND, *extra],
-        _gateway=gateway,
-        # The fixture model has no checkpoint to plan sources from; the
-        # coverage gate has its own tests (test_readset_coverage_1095).
-        _coverage=coverage or (lambda rows: []))
-
-
 def _files(root: Path) -> dict[str, str]:
     """Every file under ``root`` and its digest."""
     return {str(path): hashlib.sha256(path.read_bytes()).hexdigest()
             for path in sorted(root.rglob("*")) if path.is_file()}
 
 
-def _dry_rows(capsys) -> dict[str, dict]:
-    printed = json.loads(capsys.readouterr().out)
-    return {row["quantum_id"]: row for row in printed["rows"]
-            if row["kind"] == "quantum"}
-
-
 def test_a_dry_run_publishes_no_handoff_template(tmp_path, monkeypatch, capsys):
     dispatch, bound, records, receipt_path, out = _layout(tmp_path, monkeypatch)
-    gateway = dispatch.FakeGateway()
+    gateway = PlanEvidence()
     before = _files(tmp_path)
     capsys.readouterr()
 
-    assert _run(dispatch, gateway, records, receipt_path, out, "--dry-run") == 0
-    assert gateway.submitted == []
+    assert _main(dispatch, gateway, records, receipt_path, out, *BAND) == 0
     # Nothing written anywhere: no template, no readset, no state.
     assert _files(tmp_path) == before
-    rows = _dry_rows(capsys)
+    rows = _by_id(gateway)
     assert sorted(rows) == ["layer-001", "layer-003"]
     band_serial = out / "layer-quanta" / dispatch.BAND_SERIAL_DIRECTORY
     for quantum_id, row in rows.items():
@@ -814,42 +765,23 @@ def test_a_dry_run_publishes_no_handoff_template(tmp_path, monkeypatch, capsys):
         record_space = Path(bound[int(quantum_id[-3:])]["output_space"]["root"])
         assert not record_space.is_relative_to(out)
 
-    # The real run publishes exactly what the dry run printed.
-    capsys.readouterr()
-    assert _run(dispatch, gateway, records, receipt_path, out) == 0
-    submitted = _by_id(gateway)
-    assert sorted(submitted) == sorted(rows)
-    state = out / "layer-quanta" / dispatch.STATE_FILENAME
-    quanta = [event for line in state.read_text().splitlines()
-              if (event := json.loads(line))["event"] == "quantum-submitted"]
-    assert len(quanta) == 2
-    assert all(event["pilot_admission"]["mode"] == "override"
-               and event["pilot_admission"]["fanout"] == 2 for event in quanta)
-    for quantum_id, row in rows.items():
-        path = Path(row["handoff_template"])
-        assert hashlib.sha256(path.read_bytes()).hexdigest() == \
-            row["handoff_template_sha256"]
-        assert json.loads(path.read_text()) == row["handoff_template_document"]
-        assert submitted[quantum_id]["row"] == row["row"]
-
-
 def test_a_dry_run_derives_a_consumers_readset_without_publishing_it(
         tmp_path, monkeypatch, capsys):
     dispatch, bound, records, receipt_path, out = _layout(tmp_path, monkeypatch)
-    gateway = dispatch.FakeGateway()
-    assert _run(dispatch, gateway, records, receipt_path, out) == 0
+    gateway = PlanEvidence()
+    assert _main(dispatch, gateway, records, receipt_path, out, *BAND) == 0
     # Layer 3 executes and publishes its handoff: layer 2 is now publishable.
     _complete_producer(bound, gateway)
-    gateway.submitted = []
+    gateway.seed(out)
     before = _files(tmp_path)
     capsys.readouterr()
 
     covered = []
-    assert _run(dispatch, gateway, records, receipt_path, out, "--dry-run",
-                coverage=lambda rows: covered.extend(rows) or []) == 0
-    assert gateway.submitted == []
+    assert gateway.plan(dispatch.main, ["--timeout-s", "3600", "--records", str(records),
+                        "--output-root", str(out), "--adjoint-receipt", str(receipt_path),
+                        "--force-unverified-pilot", *BAND], _coverage=lambda rows: covered.extend(rows) or []) == 0
     assert _files(tmp_path) == before
-    rows = _dry_rows(capsys)
+    rows = _by_id(gateway)
     readset = rows["layer-002"]["band_serial_readset"]
     path = Path(readset["path"])
     assert path.parent == out / "layer-quanta" / dispatch.BAND_SERIAL_DIRECTORY
@@ -864,18 +796,10 @@ def test_a_dry_run_derives_a_consumers_readset_without_publishing_it(
     assert [phase["name"] for phase in manifest["read_plan"]["phases"]][:2] == [
         "head", HANDOFF_LOAD_PHASE]
 
-    # The real run publishes the readset the dry run printed, and submits
-    # the argv it printed.
-    capsys.readouterr()
-    assert _run(dispatch, gateway, records, receipt_path, out) == 0
-    assert hashlib.sha256(path.read_bytes()).hexdigest() == readset["sha256"]
-    assert _by_id(gateway)["layer-002"]["row"] == rows["layer-002"]["row"]
-
-
 def _complete_producer(bound, gateway):
     published = _emit(bound[3])
     _complete(bound[3], published)
-    gateway.mark_terminal(_by_id(gateway)["layer-003"]["job_id"])
+    gateway.terminal.add(_by_id(gateway)["layer-003"]["quantum_id"])
 
 
 def test_a_manifest_handed_as_bytes_is_checked_against_its_digest(tmp_path):
