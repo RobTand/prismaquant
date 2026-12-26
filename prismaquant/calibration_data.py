@@ -1,7 +1,7 @@
 """Shared calibration-data helpers for production measurement paths."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import islice
 import json
@@ -207,7 +207,9 @@ def _document_token_ids(tokenizer, texts, **options):
 
     A fast tokenizer encodes a batch on its own Rust threads and returns the
     rows in input order, without padding, so each row is the single call's. The
-    next batch waits for the consumer. Another tokenizer gets one text at a time.
+    next batch waits for the consumer. Another tokenizer gets one text at a time and
+    only the options that every caller always passed; it may return lists or tensors,
+    as an attribute or as a mapping's item.
     """
     fast = getattr(tokenizer, "is_fast", False) is True
     texts = iter(texts)
@@ -215,9 +217,10 @@ def _document_token_ids(tokenizer, texts, **options):
         if fast:
             yield from tokenizer(batch, truncation=False, **options).input_ids
             continue
-        ids = tokenizer(batch[0], return_tensors="pt", truncation=False, **options).input_ids
-        yield (ids[0].tolist() if isinstance(ids, torch.Tensor)
-               else ids[0] if ids and isinstance(ids[0], list) else ids)
+        encoded = tokenizer(batch[0], truncation=False, **options)
+        ids = encoded["input_ids"] if isinstance(encoded, Mapping) else encoded.input_ids
+        ids = ids.tolist() if hasattr(ids, "tolist") else ids
+        yield ids[0] if ids and isinstance(ids[0], list) else ids
 
 
 def _sample_token_windows_from_texts(
