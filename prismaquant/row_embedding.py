@@ -16,6 +16,13 @@ from .io_rs import pread_span as _pread_into
 from .mapped_weights import DescriptorShardReader
 
 _DRAW_BYTES = 2 << 30
+_INACTIVE = "embedding prefetch requires an active draw cache"
+
+
+def _row_ids(ids):
+    if ids.dtype == torch.bool or ids.is_floating_point() or ids.is_complex():
+        raise TypeError("embedding row IDs must be integers")
+    return ids.detach().to(device="cpu", dtype=torch.int64)
 
 
 def _close_fd_quietly(fd: int) -> None:
@@ -206,15 +213,12 @@ class RowEmbedding(nn.Module):
             self._require_watched_metadata_unchanged(phase="during lookup")
         return buffers
 
-    def _raw_rows(self, unique, *, prefetch=False):
-        if unique.is_floating_point() or unique.is_complex() or unique.dtype == torch.bool:
-            raise TypeError("embedding row IDs must be integers")
+    def _raw_rows(self, unique, cache, *, prefetch=False):
         if len(unique):
             for row in (unique[0].item(), unique[-1].item()):
                 if not 0 <= row < self.num_embeddings:
                     raise IndexError(f"embedding row {row} outside [0, {self.num_embeddings})")
-        cache = self._draw_cache
-        if cache is None or not len(unique):
+        if cache is None:
             return self._read_rows(unique)
         return cache.lookup(self, unique, prefetch)
 
@@ -223,19 +227,23 @@ class RowEmbedding(nn.Module):
 
     def prefetch(self, ids):
         """Gather a tensor or iterable of ID tensors. Return False if the draw cannot fit."""
-        if self._draw_cache is None:
-            raise RuntimeError("embedding prefetch requires an active draw cache")
+        cache = self._draw_cache
+        if cache is None:
+            raise RuntimeError(_INACTIVE)
         self._require_watched_metadata_unchanged(phase="after binding")
-        if not torch.is_tensor(ids):
-            parts = [part.detach().cpu().reshape(-1) for part in ids]
+        if torch.is_tensor(ids):
+            ids = _row_ids(ids)
+        else:
+            parts = [_row_ids(part).reshape(-1) for part in ids]
             ids = torch.cat(parts) if parts else torch.empty(0, dtype=torch.long, device="cpu")
-        return self._raw_rows(torch.unique(ids.detach().cpu(), sorted=True), prefetch=True) is not None
+        return self._raw_rows(torch.unique(ids, sorted=True), cache, prefetch=True) is not None
 
     def forward(self, ids, *, submit_read=None):
         """Accept the teacher's submit_read binding. Rust schedules every read."""
+        cache = self._draw_cache
         self._require_watched_metadata_unchanged(phase="after binding")
-        unique, inverse = torch.unique(ids.detach().cpu(), sorted=True, return_inverse=True)
-        buffers = self._raw_rows(unique)
+        unique, inverse = torch.unique(_row_ids(ids), sorted=True, return_inverse=True)
+        buffers = self._raw_rows(unique, cache)
         rows = buffers[0]
         if self.scale_cols:
             blocks = rows.to(ids.device).float().view(len(unique), self.scale_cols, self.block_size)
@@ -256,48 +264,82 @@ class _DrawCache:
         self._entries = {table: (table._table_identity(), {}) for table in tables}
         self._lock = Lock()
 
-    def lookup(self, table, unique, prefetch):
-        with self._lock:
-            identity, batches = self._entries[table]
-            draw = batches.get(None)
-            remaining = self.max_bytes - self.bytes_cached
-        if identity != table._table_identity():
-            raise RuntimeError("embedding table identity changed during draw")
-        if draw is not None:
-            ids, buffers = draw
+    def _registered(self, table, prefetch):
+        entry = self._entries.get(table)
+        if entry is None and prefetch:
+            raise RuntimeError(_INACTIVE)
+        return entry
+
+    @staticmethod
+    def _from_draw(draw, unique, prefetch):
+        ids, buffers = draw
+        if torch.equal(ids, unique):
+            return buffers
+        if prefetch:
+            raise ValueError("a different draw is already prefetched for this table")
+        if len(unique) < len(ids):
             positions = torch.searchsorted(ids, unique)
             if positions[-1] < len(ids) and torch.equal(ids[positions], unique):
-                table.require_unchanged(phase="during lookup")
-                with self._lock:
-                    self.hits += 1
-                if len(ids) == len(unique):
-                    return buffers
                 return [buf.view(torch.uint8).index_select(0, positions).view(buf.dtype) for buf in buffers]
-            if prefetch:
-                raise ValueError("a different draw is already prefetched for this table")
-        key = None if prefetch else (unique.dtype, unique.numpy().tobytes())
+        return None
+
+    def lookup(self, table, unique, prefetch):
         with self._lock:
-            cached = None if prefetch else batches.get(key)
+            entry = self._registered(table, prefetch)
+            if entry is not None:
+                identity, batches = entry
+                draw = batches.get(None)
+        if entry is None or not len(unique):
+            return table._read_rows(unique)
+        if identity != table._table_identity():
+            raise RuntimeError("embedding table identity changed during draw")
+
+        cached = self._from_draw(draw, unique, prefetch) if draw else None
+        if cached is None:
+            key = unique.numpy().tobytes()
+            size = unique.nbytes + len(unique) * sum(cols * dtype.itemsize for cols, dtype in table._row_layout())
+            with self._lock:
+                cached = batches.get(key)
+                if cached is None and self._registered(table, prefetch) is not None:
+                    self.misses += 1
+                fits = self.bytes_cached + size <= self.max_bytes
         if cached is not None:
             table.require_unchanged(phase="during lookup")
             with self._lock:
-                self.hits += 1
+                if self._registered(table, prefetch) is not None:
+                    if prefetch and draw is None:
+                        cached = self._promote(batches, key, unique)
+                    self.hits += 1
             return cached
-        size = unique.nbytes + len(unique) * sum(cols * dtype.itemsize for cols, dtype in table._row_layout())
-        with self._lock:
-            self.misses += 1
-        if prefetch and size > remaining:
+
+        if prefetch and not fits:
             table.require_unchanged()
-            return None
-        buffers = table._read_rows(unique)
+            buffers = None
+        else:
+            buffers = table._read_rows(unique)
         with self._lock:
-            if table._draw_cache is self and key not in batches and self.bytes_cached + size <= self.max_bytes:
-                batches[key] = (unique.clone(), buffers) if prefetch else buffers
-                self.bytes_cached += size
-            elif prefetch:
-                draw = batches.get(key)
-                return draw[1] if table._draw_cache is self and draw and torch.equal(draw[0], unique) else None
+            if self._registered(table, prefetch) is None:
+                return buffers
+            if draw is None and None in batches:
+                cached = self._from_draw(batches[None], unique, prefetch)
+                if cached is not None:
+                    return cached
+            if key in batches:
+                return self._promote(batches, key, unique) if prefetch else batches[key]
+            if self.bytes_cached + size > self.max_bytes:
+                return None if prefetch else buffers
+            if prefetch:
+                batches[None] = unique.clone(), buffers
+            else:
+                batches[key] = buffers
+            self.bytes_cached += size
         return buffers
+
+    def _promote(self, batches, key, unique):
+        if None in batches:
+            return self._from_draw(batches[None], unique, True)
+        batches[None] = unique.clone(), batches.pop(key)
+        return batches[None][1]
 
 
 @contextmanager

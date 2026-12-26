@@ -13,7 +13,6 @@ pub const CHUNK: usize = 8 << 20;
 /// A SHA-256 digest.
 pub type Sha = [u8; 32];
 
-/// The digest of everything `hasher` took.
 fn finish(hasher: Context) -> Sha {
     let mut sha = Sha::default();
     sha.copy_from_slice(hasher.finish().as_ref());
@@ -22,6 +21,7 @@ fn finish(hasher: Context) -> Sha {
 
 /// Fill `buf` from `offset` until it is full or the file ends; the bytes read.
 pub fn pread_full(fd: BorrowedFd<'_>, buf: &mut [u8], offset: u64) -> Result<usize, Fault> {
+    offset.checked_add(buf.len() as u64).ok_or(Fault::Args)?;
     let mut done = 0;
     while let Some(rest) = buf.get_mut(done..).filter(|rest| !rest.is_empty()) {
         let at = offset.checked_add(done as u64).ok_or(Fault::Args)?;
@@ -102,13 +102,14 @@ pub fn read_hash_into(
     eof: bool,
 ) -> Result<Sha, Fault> {
     let mut hasher = Context::new(&SHA256);
+    offset.checked_add(dst.len() as u64).ok_or(Fault::Args)?;
     let mut at = offset;
     for part in dst.chunks_mut(CHUNK) {
         if pread_full(fd, part, at)? != part.len() {
             return Err(Fault::Truncated);
         }
         hasher.update(part);
-        at += part.len() as u64;
+        at = at.checked_add(part.len() as u64).ok_or(Fault::Args)?;
     }
     if eof {
         require_eof(fd, at)?;
@@ -119,8 +120,7 @@ pub fn read_hash_into(
 /// Hash `len` bytes from `offset` through a scratch buffer of at most [`CHUNK`].
 pub fn hash_range(fd: BorrowedFd<'_>, offset: u64, len: u64, eof: bool) -> Result<Sha, Fault> {
     let mut hasher = Context::new(&SHA256);
-    copy_into(fd, None, offset, len, &mut hasher)?;
-    let end = offset.checked_add(len).ok_or(Fault::Args)?;
+    let end = copy_into(fd, None, offset, len, &mut hasher, &mut Vec::new())?;
     if eof {
         require_eof(fd, end)?;
     }
@@ -134,8 +134,13 @@ fn copy_into(
     offset: u64,
     len: u64,
     hasher: &mut Context,
-) -> Result<(), Fault> {
-    let mut buf = vec![0u8; usize::try_from(len).map_or(CHUNK, |len| len.min(CHUNK))];
+    buf: &mut Vec<u8>,
+) -> Result<u64, Fault> {
+    let end = offset.checked_add(len).ok_or(Fault::Args)?;
+    let chunk = len.min(CHUNK as u64) as usize;
+    if chunk > buf.len() {
+        buf.resize(chunk, 0);
+    }
     let mut done = 0u64;
     while done < len {
         let want = usize::try_from(len - done).map_or(buf.len(), |rest| rest.min(buf.len()));
@@ -150,7 +155,7 @@ fn copy_into(
         hasher.update(part);
         done += want as u64;
     }
-    Ok(())
+    Ok(end)
 }
 
 /// Copy `len` bytes of `src` from `offset` to `dst`'s position; the SHA-256 of the bytes written.
@@ -161,7 +166,7 @@ pub fn copy_hash(
     len: u64,
 ) -> Result<Sha, Fault> {
     let mut hasher = Context::new(&SHA256);
-    copy_into(src, Some(dst), offset, len, &mut hasher)?;
+    copy_into(src, Some(dst), offset, len, &mut hasher, &mut Vec::new())?;
     Ok(finish(hasher))
 }
 
@@ -182,14 +187,26 @@ pub fn write_concat(
     head: &[u8],
     spans: &[Span<'_>],
 ) -> Result<(Sha, u64), Fault> {
+    let (total, longest) = spans
+        .iter()
+        .try_fold((head.len() as u64, 0u64), |(sum, longest), span| {
+            let len = span.end.checked_sub(span.begin)?;
+            Some((sum.checked_add(len)?, longest.max(len)))
+        })
+        .ok_or(Fault::Args)?;
+    let mut buf = Vec::with_capacity(longest.min(CHUNK as u64) as usize);
     let mut hasher = Context::new(&SHA256);
     write_all(dst, head)?;
     hasher.update(head);
-    let mut total = head.len() as u64;
     for span in spans {
-        let len = span.end.checked_sub(span.begin).ok_or(Fault::Args)?;
-        copy_into(span.fd, Some(dst), span.begin, len, &mut hasher)?;
-        total = total.checked_add(len).ok_or(Fault::Args)?;
+        copy_into(
+            span.fd,
+            Some(dst),
+            span.begin,
+            span.end - span.begin,
+            &mut hasher,
+            &mut buf,
+        )?;
     }
     Ok((finish(hasher), total))
 }
@@ -405,5 +422,52 @@ mod tests {
                 assert_eq!(*result, Ok(sha(bytes)));
             }
         }
+    }
+
+    #[test]
+    fn concat_preserves_order_and_rejects_wrap_before_writing() {
+        let src = scratch("many-spans", b"abcdefg");
+        let dst = scratch("joined", b"");
+        let fd = src.as_fd();
+        let out = dst.as_fd();
+        assert_eq!(copy_hash(fd, out, u64::MAX, 2), Err(Fault::Args));
+        assert_eq!(
+            read_hash_into(fd, u64::MAX, &mut [0; 1], false),
+            Err(Fault::Args)
+        );
+        assert_eq!(hash_range(fd, 1, u64::MAX, false), Err(Fault::Args));
+        let huge = Span {
+            fd,
+            begin: 0,
+            end: u64::MAX,
+        };
+        assert_eq!(write_concat(out, b"!", &[huge]), Err(Fault::Args));
+        assert_eq!(dst.metadata().unwrap().len(), 0);
+        let spans = [
+            Span {
+                fd,
+                begin: 4,
+                end: 6,
+            },
+            Span {
+                fd,
+                begin: 3,
+                end: 3,
+            },
+            Span {
+                fd,
+                begin: 0,
+                end: 3,
+            },
+        ]
+        .repeat(2000);
+        let expected = [b"head".as_slice(), &b"efabc".repeat(2000)].concat();
+        assert_eq!(
+            write_concat(out, b"head", &spans),
+            Ok((sha(&expected), 10004))
+        );
+        let mut bytes = vec![0; 10004];
+        assert_eq!(pread_full(out, &mut bytes, 0), Ok(10004));
+        assert_eq!(bytes, expected);
     }
 }

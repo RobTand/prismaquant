@@ -21,13 +21,9 @@ this module clamps a domain to reach a number.
 ``reader_supported``, ``implemented_route``, ``native_qualification`` and
 ``export_and_served_validation`` are five separate fields on
 :class:`SupportFacts`, each with its own ``source`` string naming the table
-that answered.  Membership in one implies nothing about the next.  At the
-current pin that asymmetry is extreme and it is the ledger's main content:
-5,634 producer-legal candidates, and exactly three ``(family, rate,
-structure)`` cells with native qualification.  A ledger that let singleton
-attestation shrink the research domain would be wrong, so
-:func:`build_inventory` computes the domain without consulting the attestation
-at all and attaches it afterwards.
+that answered. Membership in one implies nothing about the next.
+:func:`build_inventory` derives the domain independently of the native cells
+and then attaches their qualifications.
 
 **A pin the code reads is not a pin the inventory was frozen under.**
 :func:`live_pins` re-reads every pin at call time; :data:`FROZEN_PINS` records
@@ -1019,6 +1015,7 @@ def native_qualification_set(payload: "Mapping[str, object] | None" = None
 
 def _native_qualification_set(cells: Sequence[AttestedCell]) -> frozenset[tuple[str, int, str]]:
     from .activation_operators import candidate_format
+    from .lane_eligibility import NativeRungWalk
     from .tessera_menu import _admission_runtime, _route_admission
 
     if not cells:
@@ -1031,8 +1028,7 @@ def _native_qualification_set(cells: Sequence[AttestedCell]) -> frozenset[tuple[
     triples: set[tuple[str, int, str]] = set()
     seen: set[tuple[str, object]] = set()
     contexts: dict[tuple[str, str, str, str, str], object] = {}
-    source_cache: list[str | None] = []
-    pin_ok: list[bool] = []
+    walk = NativeRungWalk(runtime)
     for cell in cells:
         key = (cell.family, cell.rate_q256, cell.structure)
         if key in triples:
@@ -1051,9 +1047,7 @@ def _native_qualification_set(cells: Sequence[AttestedCell]) -> frozenset[tuple[
             if query in seen:
                 continue
             seen.add(query)
-            admission = _route_admission(
-                name, runtime, serving_context=context,
-                _serving_source_cache=source_cache, _pin_ok=pin_ok)
+            admission = _route_admission(name, runtime, serving_context=context, _walk=walk)
         except Exception:
             continue
         if admission.attested:
@@ -1328,12 +1322,12 @@ def schedule_signature(
     rate = int(rate_q256)
     recipe = tessera_wire_recipe(spec, rate)
     per_shape = []
+    schedules = {}
     for shape in shapes:
         columns = int(shape[1])
-        per_shape.append((
-            columns,
-            spec.column_schedule_rates(rate, columns, recipe=recipe),
-        ))
+        if columns not in schedules:
+            schedules[columns] = spec.column_schedule_rates(rate, columns, recipe=recipe)
+        per_shape.append((columns, schedules[columns]))
     return (
         _body_kind_name(recipe), int(recipe.span),
         scale_plane_name(recipe.scale_plane),
@@ -1501,7 +1495,7 @@ def support_facts(
 
 
 def _support_facts(spec, rate, structure, *, pins, bounds, refusals, span,
-                   qualified, matching, artifact_scope) -> SupportFacts:
+                   qualified, matching, artifact_scope, route=None) -> SupportFacts:
     from .tessera_formats import tessera_serving_route
 
     lo, hi = bounds
@@ -1535,7 +1529,8 @@ def _support_facts(spec, rate, structure, *, pins, bounds, refusals, span,
     )
 
     try:
-        route = tessera_serving_route(spec, rung=rate)
+        if route is None:
+            route = tessera_serving_route(spec, rung=rate)
         has_route = route is not None and route.materialises
         route_detail = (
             f"{route.contract} -> {route.terminal_format}"
@@ -1616,14 +1611,17 @@ def _support_facts(spec, rate, structure, *, pins, bounds, refusals, span,
     )
 
 
-def _candidate(
-    spec: TesseraFamily, rate: int, structure: str, facts: SupportFacts,
-) -> RateCandidate:
+def _candidate_layout(spec, rate, hi):
     from .tessera_formats import tessera_serving_route
 
     recipe = tessera_wire_recipe(spec, rate)
-    route = tessera_serving_route(spec, rung=rate)
-    lo, hi = family_q256_bounds(spec)
+    return recipe, tessera_serving_route(spec, recipe, rate), hi
+
+
+def _candidate(
+    spec: TesseraFamily, rate: int, structure: str, facts: SupportFacts, *, layout=None,
+) -> RateCandidate:
+    recipe, route, hi = layout or _candidate_layout(spec, rate, family_q256_bounds(spec)[1])
     width = int(recipe.window_bits)
     body = _body_kind_name(recipe)
     plane = scale_plane_name(recipe.scale_plane)
@@ -1738,28 +1736,27 @@ def build_inventory(
         wanted = sorted(set(witnesses) | {
             rate for (fam, rate, _s) in native_set if fam == spec.name
         } | set(ledger_rates or ()))
-        by_structure: dict[str, tuple[RateCandidate, ...]] = {}
-        for structure in structures:
-            rows = []
-            for rate in wanted:
-                if rate not in legal:
-                    continue
+        lo, hi = bounds
+        by_structure = {structure: [] for structure in structures}
+        for rate in wanted:
+            if rate not in legal:
+                continue
+            layout = _candidate_layout(spec, rate, hi)
+            for structure, rows in by_structure.items():
                 key = (spec.name, rate, structure)
                 facts = _support_facts(
                     spec, rate, structure, pins=pins, bounds=bounds, refusals=(),
                     span=reader_span, qualified=key in native_set,
                     matching=cells_by_rate.get(key, ()),
-                    artifact_scope=artifact_scope,
+                    artifact_scope=artifact_scope, route=layout[1],
                 )
-                rows.append(_candidate(spec, rate, structure, facts))
-            by_structure[structure] = tuple(rows)
-        lo, hi = bounds
+                rows.append(_candidate(spec, rate, structure, facts, layout=layout))
         inventories[spec.name] = FamilyInventory(
             family=spec.name, rate_lo=lo, rate_hi=hi,
             rate_count=len(rates), rates=rates, holes=holes,
             table_width_transitions=transitions,
             resolver_transitions=steps,
-            candidates_by_structure=by_structure,
+            candidates_by_structure={k: tuple(v) for k, v in by_structure.items()},
         )
 
     return {

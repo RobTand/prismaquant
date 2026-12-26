@@ -93,10 +93,15 @@ from dataclasses import dataclass
 from fractions import Fraction
 from typing import TYPE_CHECKING, NamedTuple
 
+from tessera.manifest import BodyKind, ScalePlaneKind
+
 if TYPE_CHECKING:
     from .lane_eligibility import ServingContext
 
+from .activation_operators import FP8_T2, NVFP4_T2, candidate_activation
 from .lane_eligibility import (
+    LaneEligibilityError, NativeRungVerdict, NativeRungWalk,
+    candidate_serving_context, native_context_cells,
     SCOPED_LANE_SCHEMAS,
     NATIVE_ROUTE_STATUSES,
     legacy_runtime_scope_refusal,
@@ -113,14 +118,16 @@ from .tessera_formats import (
     serving_rate_bounds,
     TesseraRouteRefused,
     get_tessera_family,
-    parse_tessera_format_name,
+    parse_rung_wire, parse_tessera_format_name,
     scale_plane_name,
     tessera_serving_route,
     tessera_served_wire_recipe,
     Q256_UNIT,
 )
+from .tessera_serving_runtime_pin import TesseraServingRuntimePinError
+from . import tessera_runtime_contract as runtime_contract, tessera_wire_plan
 from .tessera_wire_plan import (
-    GEOMETRY_CACHE_SHAPES, TesseraMenuError, menu_families, menu_scaled_cache,
+    GEOMETRY_CACHE_SHAPES, TESSERA_GROUP, TESSERA_HALF, TesseraMenuError, menu_families, menu_scaled_cache,
 )
 from .tessera_menu_modes import (
     MENU_ATTESTED,
@@ -369,7 +376,6 @@ def _tensor_parallel_facts(runtime=None) -> _TensorParallelFacts:
     ceiling and a loader axis can never come from two different reads.
     """
     from .tessera_runtime_contract import RuntimeContractSnapshot
-    from .tessera_serving_runtime_pin import TesseraServingRuntimePinError
 
     try:
         if runtime is None:
@@ -511,10 +517,6 @@ def check_tessera_activation_agreement(name, route, cell_contracts) -> None:
     rung is unattested for its own reason, and there is nothing to disagree
     with.
     """
-    from .tessera_runtime_contract import (
-        TesseraContractError, cell_activation_projection,
-    )
-
     distinct = tuple(dict.fromkeys(str(value) for value in cell_contracts))
     if len(distinct) > 1:
         raise TesseraMenuError(
@@ -524,14 +526,12 @@ def check_tessera_activation_agreement(name, route, cell_contracts) -> None:
         )
     if not distinct:
         return
-    from .activation_operators import FP8_T2, NVFP4_T2, candidate_activation
-
     operator = candidate_activation(name)
     if (operator is not None or distinct[0] in (FP8_T2, NVFP4_T2)) and operator != distinct[0]:
         raise TesseraMenuError(f"{name}: priced activation_contract disagrees with {distinct[0]!r}")
     try:
-        bits, group = cell_activation_projection(distinct[0])
-    except TesseraContractError as exc:
+        bits, group = runtime_contract.cell_activation_projection(distinct[0])
+    except runtime_contract.TesseraContractError as exc:
         raise TesseraMenuError(f"{name}: {exc}") from exc
     if (route.act_bits, route.act_group_size) != (bits, group):
         raise TesseraMenuError(
@@ -584,39 +584,20 @@ def _rate_is_readable(rung: int, span: "tuple[int, int] | None") -> bool:
 
 
 def snapshot_rung_admission(
-    name: str, snapshot, *, serving_context=None, tp_degree=1,
-    _serving_source_cache: "list[str | None] | None" = None,
-    _pin_ok: "list[bool] | None" = None,
+    name: str, snapshot, *, serving_context=None, tp_degree=1, _walk=None,
 ):
-    """One native-rung verdict over ``snapshot``, a captured runtime contract.
-
-    Cells are selected first and the exact serving pin is then required of
-    THESE captured bytes, so a caller that already holds a snapshot (the menu)
-    and :func:`tessera_lane_admission` decide on one read.
-    """
-    from .lane_eligibility import NativeRungVerdict
-    from .tessera_serving_runtime_pin import TesseraServingRuntimePinError
-
-    verdict = snapshot.native_rung_verdict(
-        name, serving_context=serving_context,
-        _serving_source_cache=_serving_source_cache)
+    """Require the exact pin on the same snapshot that selected the cells."""
+    walk = _walk if _walk is not None and _walk.snapshot is snapshot else NativeRungWalk(snapshot)
+    verdict = snapshot.native_rung_verdict(name, serving_context=serving_context, _walk=walk)
     if not verdict.admitted:
         return verdict
-    if _pin_ok is not None:
-        if not _pin_ok:
-            try:
-                snapshot.require_exact_pin()
-                _pin_ok.append(True)
-            except TesseraServingRuntimePinError:
-                _pin_ok.append(False)
-        pin_valid = _pin_ok[0]
-    else:
+    if walk.pin_ok is None:
         try:
             snapshot.require_exact_pin()
-            pin_valid = True
+            walk.pin_ok = True
         except TesseraServingRuntimePinError:
-            pin_valid = False
-    if not pin_valid:
+            walk.pin_ok = False
+    if not walk.pin_ok:
         cell = verdict.cells[0]
         return NativeRungVerdict(
             "pin", f"the packaged Tessera contract attests {len(verdict.cells)} native "
@@ -653,7 +634,6 @@ def tessera_output_head_formats(model_path, profile, context, *,
     from .activation_operators import FAMILY_ACTIVATIONS, candidate_format
     from .output_head import independent_output_head
     from .tessera_runtime_contract import installed_runtime_snapshot, qualified_image
-    from .tessera_serving_runtime_pin import TesseraServingRuntimePinError
 
     if context is None or context.structure != "dense":
         return frozenset()
@@ -722,8 +702,7 @@ def _route_admission(
     name: str, runtime, *, serving_context: "ServingContext | None" = None,
     allowability=None, require_allowability: bool = False,
     allowability_scope: "Mapping | None" = None, tp_degree=1,
-    _serving_source_cache: "list[str | None] | None" = None,
-    _pin_ok: "list[bool] | None" = None,
+    _walk: NativeRungWalk | None = None,
 ) -> RouteAdmission:
     """One route decision from a runtime captured at the public query boundary.
 
@@ -733,15 +712,11 @@ def _route_admission(
     when the exact pin refuses matched cells. Shape and shard accounting stay
     with their geometry owners.
     """
-    from .activation_operators import candidate_activation
-    from .lane_eligibility import LaneEligibilityError, candidate_serving_context
-    from .tessera_wire_plan import tessera_rung_is_serialisable
-
     structure = serving_context.structure if serving_context else None
-    parsed = parse_tessera_format_name(name, structure=structure)
+    parsed = parse_rung_wire(name, structure)
     if parsed is None:
         raise TesseraMenuError(f"{name!r} is not a Tessera format name")
-    family, rung = parsed
+    family, rung, recipe = parsed
     operator = candidate_activation(name)
     if serving_context is not None:
         try:
@@ -755,8 +730,6 @@ def _route_admission(
     if allowability is not None:
         if allowability.format != family.name:
             raise TesseraMenuError(f"{name}: allowability table belongs to another format")
-        from .activation_operators import FP8_T2, NVFP4_T2
-
         measured = getattr(allowability, "measured_activation", None)
         if measured is None:
             measured = getattr(allowability, "kernel_build", {}).get("activation_contract")
@@ -766,18 +739,20 @@ def _route_admission(
         else:
             measured_reason = allowability.refusal(rung, scope=allowability_scope)
         if not measured_reason and serving_context is not None and (allowability_scope or {}).get("recipe"):
-            served = tessera_served_wire_recipe(family, rung, structure=serving_context.structure,
-                                                refuse_unattested=False)
-            if allowability_scope["recipe"] != served.to_config():
+            if allowability_scope["recipe"] != recipe.to_config():
                 measured_reason = "allowability recipe differs from the served wire"
         measured_allowable = not measured_reason
-    recipe = tessera_served_wire_recipe(family, rung, structure=structure, refuse_unattested=False)
-    route = tessera_serving_route(family, recipe, rung)
-    serialisable = tessera_rung_is_serialisable(name, structure)
+    if _walk is None or recipe is None:
+        route = tessera_serving_route(family, recipe, rung)
+    else:
+        # An explicit recipe fixes the layout. Admission still depends on the rung.
+        key = family, recipe
+        if key not in _walk.routes:
+            _walk.routes[key] = tessera_serving_route(family, recipe, rung)
+        route = _walk.routes[key]
+    serialisable = tessera_wire_plan.tessera_rung_is_serialisable(name, structure)
 
-    from .tessera_runtime_contract import TesseraContract
-
-    contract = runtime if isinstance(runtime, TesseraContract) else None
+    contract = runtime if isinstance(runtime, runtime_contract.TesseraContract) else None
     flags: tuple[str, ...] = ()
     world: "int | None" = None
     requires_context = False
@@ -800,7 +775,7 @@ def _route_admission(
         cells = (
             (contract.native_cells(
                 family.name, rung, serving_context=serving_context,
-                _serving_source_cache=_serving_source_cache)
+                _serving_source_cache=_walk.source if _walk else None)
              if serving_context is not None else contract.native_cells(family.name, rung))
             if not legacy_scope_reason and contract.governs(family.name) else ()
         )
@@ -839,7 +814,7 @@ def _route_admission(
         requires_context = runtime.requires_serving_context
         verdict = snapshot_rung_admission(
             name, runtime, serving_context=serving_context,
-            _serving_source_cache=_serving_source_cache, _pin_ok=_pin_ok)
+            _walk=_walk)
         cells = verdict.cells
         if verdict.admitted:
             status, flags = _attested_cell_conditions(name, cells)
@@ -996,10 +971,6 @@ def _shard_geometry(
     the key space against :func:`menu_cache_bound` and halve the hit rate
     without changing a single number the function returns.  Callers normalise.
     """
-    from tessera.manifest import BodyKind, ScalePlaneKind
-
-    from .tessera_wire_plan import TESSERA_GROUP, TESSERA_HALF
-
     if not isinstance(family_name, str):
         raise TesseraMenuError(
             f"_shard_geometry is keyed by family name; got {type(family_name).__name__}"
@@ -1270,8 +1241,6 @@ def tessera_shape_legal(
     except TesseraFormatError as exc:
         return False, f"wire: {exc}"
 
-    from tessera.manifest import BodyKind
-
     if rows % spec.arity:
         return False, (
             f"arity: {rows} rows is not a whole number of arity-{spec.arity} "
@@ -1289,8 +1258,6 @@ def tessera_shape_legal(
         spec.column_schedule_rates(body_rate_q256, cols, recipe=recipe)
     except Exception as exc:  # tessera.grammar's GrammarError, by any name
         return False, f"schedule: {exc}"
-
-    from .tessera_wire_plan import TESSERA_GROUP, TESSERA_HALF
 
     plane = scale_plane_name(recipe.scale_plane)
     positions = rows * cols
@@ -1377,12 +1344,6 @@ def _candidate_attested_rungs(
     source_cache: "list[str | None]",
 ):
     """Rungs in ``range(lo, hi + 1, step)`` covered by at least one context-matching native cell."""
-    from .lane_eligibility import (
-        LaneEligibilityError, candidate_serving_context,
-        cell_matches_activation_scope, cell_matches_serving_context,
-    )
-    from .tessera_runtime_contract import TesseraContract
-
     if lo > hi:
         return ()
     if serving_context is not None:
@@ -1391,42 +1352,12 @@ def _candidate_attested_rungs(
                 _menu_format(spec, lo, serving_context), spec.name, serving_context)
         except LaneEligibilityError as exc:
             raise TesseraMenuError(str(exc)) from exc
-    if isinstance(runtime, TesseraContract):
-        if not runtime.governs(spec.name):
-            return ()
-        scoped = bool(getattr(runtime, "requires_serving_context", False))
-        if scoped != (serving_context is not None):
-            return ()
-        candidates = tuple(
-            cell for cell in runtime.cells
-            if cell.is_trellis and cell.family == spec.name and cell.native
-        )
-    else:
-        table = getattr(runtime, "_eligibility", None)
-        if table is None:
-            return range(lo, hi + 1, step)
-        if not table.present or not table.governs(spec.name):
-            return ()
-        scoped = table.requires_serving_context
-        if scoped != (serving_context is not None):
-            return ()
-        candidates = table._trellis_native_cells_by_family.get(spec.name, ())
-    if not candidates:
+    table = runtime if isinstance(runtime, runtime_contract.TesseraContract) else getattr(runtime, "_eligibility", None)
+    if table is None:
+        return range(lo, hi + 1, step)
+    if not getattr(table, "present", True) or not table.governs(spec.name):
         return ()
-    if scoped:
-        matching = tuple(
-            cell for cell in candidates
-            if cell_matches_serving_context(
-                cell, serving_context, _serving_source_cache=source_cache)
-        )
-    else:
-        matching = tuple(
-            cell for cell in candidates
-            if not cell.runtime_exact_image_only
-            and cell_matches_activation_scope(cell)
-        )
-    if not matching:
-        return ()
+    matching = native_context_cells(table, spec.name, serving_context, source_cache)
     covered: set[int] = set()
     for cell in matching:
         covered.update(cell._covered_rates_set)
@@ -1481,8 +1412,7 @@ def expand_tessera_menu(
     runtime = _admission_runtime()
     tp_facts = _tensor_parallel_facts(runtime) if int(tp_degree) > 1 else None
     step = max(1, int(step_q256))
-    source_cache: list[str | None] = []
-    pin_ok: list[bool] = []
+    walk = NativeRungWalk(runtime)
     out: list[MenuRung] = []
     from .activation_operators import FAMILY_ACTIVATIONS
     activation = getattr(serving_context, "activation_contract", None)
@@ -1491,7 +1421,7 @@ def expand_tessera_menu(
     for spec in specs:
         lo, hi = serving_rate_bounds(spec, structure)
         rungs = (
-            _candidate_attested_rungs(spec, lo, hi, step, runtime, serving_context, source_cache)
+            _candidate_attested_rungs(spec, lo, hi, step, runtime, serving_context, walk.source)
             if mode == MENU_ATTESTED
             else range(lo, hi + 1, step)
         )
@@ -1503,7 +1433,7 @@ def expand_tessera_menu(
                 continue
             admission = _route_admission(
                 name, runtime, serving_context=serving_context, tp_degree=tp_degree,
-                _serving_source_cache=source_cache, _pin_ok=pin_ok)
+                _walk=walk)
             if not admission.admits(mode):
                 continue
             if require_unquantized_activations and act_bits_quantize_input(admission.act_bits):

@@ -14,7 +14,7 @@ import sys
 from .wire_producer_contract import WIRE_GPU_ARCH, require_wire_serving_image, wire_producer_images
 from .commingling_receipt import exact_receipt_json
 from .contract_checks import exact_json_equals, strict_json_loads
-from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex, is_sha256hex
+from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_digest_sha256hex, is_sha256hex, IncrementalSha256
 from .on_policy_prompts import SPLITS
 from .on_policy_verify import SPEC_KEYS, UNREAD, TraceDisjointnessError, verify_disjoint
 from .tokenizer_files import build_tokenizer_identity
@@ -263,8 +263,9 @@ TEACHER_REFERENCE_MODES = ("resident_vllm", "streamed_native")
 INTERNAL_PIN_KEYS = ({"path"}, {"path", "size"})
 
 
-def _internal_pin(root, record):
-    """Open an internal pin and return its path, descriptor and size. Its bytes are not hashed.
+@contextmanager
+def _internal_pin(root, record, *, link_source=None):
+    """Hold one regular file generation through the caller's read.
 
     A relative path stays below ``root``; a controller writes absolute paths. No component below ``root``, and no
     component of an absolute path, is ``..`` or a symlink. The file must be regular and of the recorded size.
@@ -292,14 +293,20 @@ def _internal_pin(root, record):
     if not stat.S_ISREG(info.st_mode) or record.get("size", info.st_size) != info.st_size:
         os.close(fd)
         raise ValueError(f"internal pin must be a regular file of its recorded size: {path}")
-    return path, fd, info.st_size
+    with os.fdopen(fd, "rb") as stream:
+        yield path, stream, info.st_size
+        # Two publishers can link the same digest-checked wire. Creating an alias changes only ctime.
+        for current in (os.fstat(fd), path.lstat()):
+            require(os.path.samestat(info, current) and current.st_size == info.st_size
+                    and current.st_mtime_ns == info.st_mtime_ns and (current.st_ctime_ns == info.st_ctime_ns
+                    or link_source is not None and os.path.samestat(info, link_source.lstat())),
+                    f"file changed during read at {path}")
 
 
 def verify_pin(root, record):
     """Return the path of an internal pin after its path, type and size checks."""
-    path, fd, _ = _internal_pin(root, record)
-    os.close(fd)
-    return path
+    with _internal_pin(root, record) as (path, _, _):
+        return path
 
 
 def pinned_bytes(root, record, *, allow_size_only=False):
@@ -309,11 +316,10 @@ def pinned_bytes(root, record, *, allow_size_only=False):
     """
     if not isinstance(record, Mapping) or "sha256" not in record:
         require(allow_size_only, f"pin names no SHA-256 digest: {record!r}")
-        path, fd, size = _internal_pin(root, record)
-        with os.fdopen(fd, "rb") as stream:
-            raw = stream.read()
-        require(len(raw) == size, f"file changed during read at {path}")
-        return raw
+        with _internal_pin(root, record) as (path, stream, size):
+            raw = stream.read(size + 1)
+            require(len(raw) == size, f"file changed during read at {path}")
+            return raw
     source = pin(root, record)
     raw = source.path.read_bytes()
     if bytes_sha256hex(raw) != source.sha256:
@@ -321,10 +327,10 @@ def pinned_bytes(root, record, *, allow_size_only=False):
     return raw
 
 
-def read_tensors(base, ref):
+def read_tensors(base, ref, *, allow_size_only=False):
     from safetensors.torch import load
 
-    return load(pinned_bytes(base, ref))
+    return load(pinned_bytes(base, ref, allow_size_only=allow_size_only))
 
 
 def stage2_split(layout):
@@ -1193,12 +1199,17 @@ def require_plan_serving_image(plan, image, *, contract=None):
     return qualified_image(plan, image, contract=contract, pinned=plan_serving_image(plan))
 
 
-def publish_wire(target, size, digest, populate, *, source=None):
-    """Verify a private file before atomic publication. A retry can replace a partial file."""
-    def matches(path):
-        return path.stat().st_size == size and file_sha256hex(path) == digest
+def publish_wire(target, size, digest, populate, *, source=None, verify_digests=True):
+    """Check a private wire before publication. Reuse an existing wire only after a digest check."""
+    def matches(path, *, sync=False):
+        link = source if sync and verify_digests else None
+        with _internal_pin("/", dict(path=str(path.absolute())), link_source=link) as (_, stream, actual):
+            if sync:
+                os.fsync(stream.fileno())
+            return actual == size and (not verify_digests or file_digest_sha256hex(stream) == digest)
 
-    if target.exists() and matches(target):
+    require(type(size) is int and size > 0 and type(verify_digests) is bool, "invalid wire size or digest mode")
+    if os.path.lexists(target) and matches(target) and verify_digests:
         if source is not None and not source.samefile(target):
             require(matches(source), f"{source}: physical wire size or digest differs from catalog")
         return
@@ -1206,26 +1217,35 @@ def publish_wire(target, size, digest, populate, *, source=None):
     with TemporaryDirectory(dir=target.parent) as tmp:
         pending = Path(tmp) / target.name
         populate(pending)
-        require(matches(pending), f"{target}: physical wire size or digest differs from catalog")
+        require(matches(pending, sync=True), f"{target}: physical wire size or digest differs from catalog")
         pending.replace(target)
+        directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
 
 @contextmanager
 def pinned_snapshot(source, sha256, label, directory):
-    """Copy into private scratch so a pathname reader consumes exactly the verified bytes."""
-    from shutil import copyfileobj
-    from tempfile import TemporaryDirectory
-    from .digests import file_sha256hex
-
+    """Hash the pinned stream as it enters private scratch."""
     with TemporaryDirectory(prefix="pact-read-", dir=directory) as private:
         path = Path(private) / "snapshot"
-        with open(source, "rb") as src, path.open("xb") as dst:
-            copyfileobj(src, dst, length=1 << 20)
-        require(file_sha256hex(path) == sha256, f"{label} digest differs for {source}")
+        digest = IncrementalSha256()
+        with _internal_pin("/", dict(path=str(Path(source).absolute()))) as (_, src, size), path.open("xb") as dst:
+            while chunk := src.read(1 << 20):
+                digest.update(chunk)
+                require(dst.write(chunk) == len(chunk), f"short {label} snapshot write")
+            require(dst.tell() == size and digest.hexdigest() == sha256, f"{label} digest differs for {source}")
         yield path
 
 
 INDEX = "model.safetensors.index.json"
+
+
+def regular_shards(checkpoint):
+    """Reject links and nonregular shards before a pathname reader opens a header."""
+    return {verify_pin("/", dict(path=str(p.absolute()))).name for p in checkpoint.glob("*.safetensors")}
 
 
 def readonly_files(paths):
@@ -1237,7 +1257,7 @@ def readonly_files(paths):
 def loader_inventory(checkpoint, *, snapshot=None, readonly=False):
     from tessera.checkpoint_identity import source_inventory
     from tessera.shared_alphabet import SIDECAR_NAME
-    shards = {p.name for p in checkpoint.glob("*.safetensors")}
+    shards = regular_shards(checkpoint)
     if SIDECAR_NAME in shards:
         shards.remove(SIDECAR_NAME)
         if snapshot is not None:
@@ -1271,20 +1291,34 @@ def export_environment(plan, spec, *, upgrade=False):
     return container
 
 
-def bind_body(spec, base, plan, source_id):
-    """Return the body-source proof once ``source_id`` is exactly that body."""
-    proof = read_pin(base, spec["shared_proof"])
+def require_shard_digests(files):
+    require(isinstance(files, dict) and files and all(map(is_sha256hex, files.values())),
+            "source identity requires SHA-256 shard digests")
+
+
+def carry_shard_digests(identity, files, sizes=None):
+    """Keep the producer's digests for Tessera. Never put unchecked values into its digest cache."""
+    require_shard_digests(files)
+    actual = identity["files"]
+    require(actual.keys() == files.keys() and (sizes is None or actual == sizes),
+            "checkpoint shard inventory or size differs")
+    del identity["file_digest"]
+    identity["files"] = files
+    return actual
+
+
+def bind_body(spec, plan, source_id, proof):
+    """Check the mounted checkpoint against the pinned body proof."""
     require(proof["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
             and proof["source_files"] == spec["source_files"]["sha256"]
             and source_id["config_sha256"] == plan["config_sha256"]
             and source_id["auxiliary_sha256"][INDEX] == proof["body_index_sha256"]
             and (source_id["tensors"], source_id["files"]) == (proof["tensors"], proof["files"]),
             "export body differs from authenticated source")
-    return proof
 
 
-def export_source(plan, spec, base, *, body, container):
-    """Keep the authenticated checkpoint under one snapshot until the last weight read."""
+def export_source(plan, spec, base, *, body, container, verify_digests=True):
+    """Stage 1 verifies the source. The export carries its pins under a snapshot until Tessera verifies them."""
     from tessera.checkpoint_identity import SourceSnapshot, source_identity
     from tessera.source_digest_cache import SourceDigestCache
 
@@ -1300,12 +1334,17 @@ def export_source(plan, spec, base, *, body, container):
         cache = SourceDigestCache(path, source=source)
     snapshot = SourceSnapshot(source, SourceDigestCache.fingerprint)
     loader_inventory(source, snapshot=snapshot, readonly=container)
-    identity = source_identity(source, digest_cache=cache, snapshot=snapshot)
+    proof = read_pin(base, spec["shared_proof"]) if view else None
+    expected = proof["files"] if view else read_pin(base, spec["source_files"])
+    identity = source_identity(source, digest_cache=cache, snapshot=snapshot, verify_digests=verify_digests)
+    if not verify_digests:
+        carry_shard_digests(identity, expected, proof["file_sizes"] if view else None)
     if view and not container:
         require_body_view(spec, base)  # Check the inodes that the snapshot now watches.
-    proof = bind_body(spec, base, plan, identity) if view else None
-    if not view:
-        bind_source(plan, identity, read_pin(base, spec["source_files"]))
+    if view:
+        bind_body(spec, plan, identity, proof)
+    else:
+        bind_source(plan, identity, expected)
     return source, config, identity, snapshot, cache, proof
 
 

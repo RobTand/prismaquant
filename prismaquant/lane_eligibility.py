@@ -144,7 +144,7 @@ from __future__ import annotations
 import json
 import re
 from copy import deepcopy
-from functools import cached_property, lru_cache
+from functools import cache, cached_property, lru_cache
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Mapping, Protocol, Sequence
@@ -1971,22 +1971,45 @@ def lane_claims_for_cell(cell: Any, lanes: Sequence[LaneClaim]
     this answers through WHICH lanes, because since Tessera contract v42 a
     cell can launch through a lane and beside it (PQ #1274).
     """
-    decoders = {_launch_lane(*pair)[1] for pair in getattr(cell, "executes", ())}
+    return _claims_for_launches(getattr(cell, "executes", ()), lanes)
+
+
+def _claims_for_launches(executes, lanes):
+    decoders = {_launch_lane(*pair)[1] for pair in executes}
     return tuple(claim for claim in lanes
                  if claim.requires is not None and claim.decoder in decoders)
 
 
-class _ExecutesView:
-    """A cell narrowed to the launches one rung keeps, for lane claims."""
+class NativeRungWalk:
+    """Share work only within one query of one captured table and its lane claims."""
 
-    __slots__ = ("_cell", "executes")
+    def __init__(self, snapshot=None):
+        self.snapshot = snapshot
+        self.source = []
+        self.pin_ok = None
+        self.contexts = {}
+        self.routes = {}
+        self.evidence = {}
+        self.claims = {}
+        self.decisions = {}
+        self.prefixes = None
 
-    def __init__(self, cell: Any, executes: tuple[tuple[str, str], ...]) -> None:
-        self._cell = cell
-        self.executes = executes
+    @cached_property
+    def plugin(self):
+        from .tessera_serving_runtime_pin import TESSERA_SERVING_PLUGIN_NAME
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._cell, name)
+        return TESSERA_SERVING_PLUGIN_NAME
+
+    @cached_property
+    def wire_plan(self):
+        from .tessera_wire_plan import planned_wire_facts
+        from .tessera_formats import TesseraFormatError
+
+        return cache(planned_wire_facts), TesseraFormatError
+
+    @cached_property
+    def decide_lane_requirements(self):
+        return _producer_metadata("cell rung launches").decide_lane_requirements
 
 
 def _launch_covers(cell: Any, index: int, rate_q256: int) -> bool:
@@ -2002,61 +2025,16 @@ def _launch_covers(cell: Any, index: int, rate_q256: int) -> bool:
     return rate_q256 in scope
 
 
-def cell_rung_launches(cell: Any, rate_q256: int | None, lanes: Sequence[LaneClaim]
+def cell_rung_launches(cell: Any, rate_q256: int | None, lanes: Sequence[LaneClaim], *,
+                       _walk: NativeRungWalk | None = None,
                        ) -> tuple[bool, str, tuple[tuple[str, str], ...]]:
-    """The launches a cell makes for THIS producer's plan at one rung.
+    """Return admission, reason and the launches that can read this rung.
 
-    Returns ``(admits, reason, launches)``.  A cell's ``executes`` is the
-    UNION of the launches its runtime makes over every rung it lists: Tessera
-    derives it that way (``contract._validate_cell_executes`` narrows
-    ``scheme.route_launches`` by the lanes each rung reaches), and a launch
-    through a lane happens only at a rung that lane's published predicate
-    admits. Under lane schema v12 a launch with its own ``rungs_q256`` scope
-    joins only at a rung that scope covers; a launch without one keeps the
-    scope of its cell. So at one rung the cell launches through every
-    in-scope lane-free decoder it names and through each in-scope lane whose
-    predicate this producer's planned wire satisfies; a launch through a lane
-    that refuses the plan is not made there. The cell admits the unit when
-    at least one launch is left, and ``launches`` is that set -- what the
-    serve runs for these bytes, which a route record stamps instead of the
-    union.
-
-    Until contract v41 every lane-gated cell launched ONLY through its lane,
-    so a refusing lane left nothing and the cell refused; that case still
-    refuses, with the same reason.  Contract v42 is the first to name a lane
-    launch beside a lane-free one in one cell: the four window routed cells
-    carry the fused routed pair beside the compact adapter, whose dispatch
-    keeps the compact pair for every stack the fused lane refuses (through
-    v44, the mixed-rate q256=896 rung).  Refusing those cells whole shrank
-    routed E4M3 admission to q256 1024 (PQ #1274).  Since v45 the fused lane
-    reads every rung those cells list; the compact-only case on the pinned
-    table is a routed plan outside ``column_rates_routed_moe``, which no
-    listed rung makes.
-
-    The rule is not here. Tessera publishes the predicate
-    (``native_extensions[].lane.requires``) and owns the decision
-    (``tessera.metadata.decide_lane_requirements``, the one home its
-    loader, its byte-side report and its plan-time gate all call); this
-    function supplies the FACTS -- ``tessera_wire_plan.planned_wire_facts``, the
-    wire this producer will encode for the cell's family at this rung, read
-    off the same recipe and decoration the render encodes with -- and turns
-    the refusals into a reason that names the cell, the lane and the launch.
-    Numerical wire facts are computed lazily at admission. The producer's
-    public metadata module owns the requirement vocabulary and decisions,
-    without loading the serving runtime.
-
-    The unit's STRUCTURE (``dense`` | ``routed_moe``) is one of those facts,
-    read off the cell (a serving-profile / decision-unit fact, never inferred
-    from bytes) and stated to ``planned_wire_facts``. The structure-scoped
-    ``column_rates_routed_moe`` requirement is decided by Tessera's core over
-    it: a ``routed_moe`` unit outside the set is refused, naming the compact
-    adapter the unit keeps; a dense unit ignores the field; a unit with no
-    structure fact is refused by name, since absent evidence is not a pass.
-
-    Fail-closed at every edge: a requirement the decision core has not
-    learned RAISES (its own rule, re-raised with the lane named) rather than
-    being skipped; a family this producer cannot plan, or a cell asked
-    without a rung, is refused with the reason, never passed.
+    ``executes`` is the union over rungs, and Tessera decides each lane predicate.
+    Apply each launch's census scope before its lane predicate. A lane-free
+    launch can keep a cell eligible when a sibling lane refuses the wire.
+    Give the producer its own planned facts, including the cell structure.
+    A missing plan refuses the rung. An unknown requirement raises.
     """
     executes = tuple(getattr(cell, "executes", ()))
     scopes = tuple(getattr(cell, "launch_rungs_q256", ()) or ())
@@ -2065,7 +2043,9 @@ def cell_rung_launches(cell: Any, rate_q256: int | None, lanes: Sequence[LaneCla
             f"cell {getattr(cell, 'id', getattr(cell, 'cell_id', '?'))!r} names "
             f"{len(executes)} launches and {len(scopes)} launch scopes; the "
             "two move together or the scope is unreadable")
-    if rate_q256 is not None and scopes:
+    if rate_q256 is not None and scopes and not (
+            type(cell) is EligibilityCell and cell._launches_cover_cell
+            and cell.covers_rate(int(rate_q256))):
         executes = tuple(
             pair for index, pair in enumerate(executes)
             if _launch_covers(cell, index, int(rate_q256)))
@@ -2075,7 +2055,12 @@ def cell_rung_launches(cell: Any, rate_q256: int | None, lanes: Sequence[LaneCla
                 f"cell {scoped_id!r} names no launch covering rung {rate_q256}; "
                 "its launches each cover only the census rungs their "
                 "rungs_q256 scope names"), ()
-    claims = lane_claims_for_cell(_ExecutesView(cell, executes), lanes)
+    if _walk is None:
+        claims = _claims_for_launches(executes, lanes)
+    else:
+        if executes not in _walk.claims:
+            _walk.claims[executes] = _claims_for_launches(executes, lanes)
+        claims = _walk.claims[executes]
     if not claims:
         return True, "", executes
     cell_id = getattr(cell, "id", getattr(cell, "cell_id", "?"))
@@ -2093,9 +2078,8 @@ def cell_rung_launches(cell: Any, rate_q256: int | None, lanes: Sequence[LaneCla
         return False, (
             f"{head(claims[0])} cannot be decided against: the unit's rung was "
             "not read, and the lane reads a rate set that depends on it"), ()
-    from .tessera_wire_plan import planned_wire_facts
-    from .tessera_formats import TesseraFormatError
-
+    walk = _walk or NativeRungWalk()
+    planned_wire_facts, TesseraFormatError = walk.wire_plan
     try:
         facts = planned_wire_facts(
             family, int(rate_q256), structure=getattr(cell, "structure", None))
@@ -2104,23 +2088,27 @@ def cell_rung_launches(cell: Any, rate_q256: int | None, lanes: Sequence[LaneCla
             f"{head(claims[0])} cannot be decided against: this producer "
             f"cannot plan family {family!r} at rung {rate_q256} ({exc}), and a "
             "plan that does not exist is not a plan the lane reads"), ()
-    decide_lane_requirements = _producer_metadata("cell rung launches").decide_lane_requirements
-
+    decide = walk.decide_lane_requirements
     refused: list[str] = []
     refused_decoders: set[str] = set()
     for claim in claims:
-        try:
-            refusals = decide_lane_requirements(
-                claim.extension, dict(claim.requires), facts)
-        except ValueError as exc:
-            raise LaneEligibilityError(
-                f"{head(claim)} cannot be decided against: the lane publishes a "
-                f"requirement Tessera's own decision core does not decide -- {exc}"
-            ) from exc
+        # The parser keeps lists as tuples. Include every published field.
+        key = claim.extension, tuple(claim.requires.items()), tuple(facts.items())
+        if key not in walk.decisions:
+            try:
+                walk.decisions[key] = decide(claim.extension, dict(claim.requires), facts)
+            except ValueError as exc:
+                raise LaneEligibilityError(
+                    f"{head(claim)} cannot be decided against: the lane publishes a "
+                    f"requirement Tessera's own decision core does not decide -- {exc}"
+                ) from exc
+        refusals = walk.decisions[key]
         if refusals:
             refused_decoders.add(claim.decoder)
             refused.append(f"{head(claim)} for {family} R{rate_q256} fails: "
                            + "; ".join(refusals))
+    if not refused:
+        return True, "", executes
     launches = tuple(pair for pair in executes if _launch_lane(*pair)[1] not in refused_decoders)
     if launches:
         return True, "", launches
@@ -2133,8 +2121,8 @@ def cell_rung_launches(cell: Any, rate_q256: int | None, lanes: Sequence[LaneCla
     ), ()
 
 
-def cell_lane_admits(cell: Any, rate_q256: int | None, lanes: Sequence[LaneClaim]
-                     ) -> tuple[bool, str]:
+def cell_lane_admits(cell: Any, rate_q256: int | None, lanes: Sequence[LaneClaim], *,
+                     _walk: NativeRungWalk | None = None) -> tuple[bool, str]:
     """Whether a lane a cell launches through leaves it a launch for this plan.
 
     ONE predicate for every admission leg (the menu's
@@ -2145,7 +2133,7 @@ def cell_lane_admits(cell: Any, rate_q256: int | None, lanes: Sequence[LaneClaim
     split-brain principle 8 exists to stop.  :func:`cell_rung_launches` holds
     the rule and the reason; this is its verdict.
     """
-    admits, why, _launches = cell_rung_launches(cell, rate_q256, lanes)
+    admits, why, _launches = cell_rung_launches(cell, rate_q256, lanes, _walk=_walk)
     return admits, why
 
 
@@ -2617,6 +2605,12 @@ class EligibilityCell:
                 out.append(frozenset(scope))
         return tuple(out)
 
+    @cached_property
+    def _launches_cover_cell(self) -> bool:
+        """Can every launch read every rate the cell covers?"""
+        return all(scope is None or self._covered_rates_set <= scope
+                   for scope in self._launch_covered_sets)
+
     def launch_covers_rate(self, index: int, rate_q256: int) -> bool:
         """Whether the launch at ``executes[index]`` covers ``rate_q256``.
 
@@ -2958,6 +2952,15 @@ class EligibilityTable:
             if cell.is_trellis and cell.native:
                 grouped.setdefault(cell.family, []).append(cell)
         return {fam: tuple(items) for fam, items in grouped.items()}
+
+    @cached_property
+    def _native_by_target(self):
+        grouped = {}
+        for family, cells in self._trellis_native_cells_by_family.items():
+            for cell in cells:
+                key = family, cell.structure, cell.platform, cell.runtime_image
+                grouped.setdefault(key, []).append(cell)
+        return {key: tuple(cells) for key, cells in grouped.items()}
 
     @property
     def requires_serving_context(self) -> bool:
@@ -3500,16 +3503,33 @@ class NativeCellPopulation(Protocol):
     @property
     def lanes(self) -> tuple[LaneClaim, ...]: ...
 
-    @cached_property
-    def _trellis_native_cells_by_family(self) -> dict[str, tuple[EligibilityCell, ...]]:
-        grouped: dict[str, list[EligibilityCell]] = {}
-        for cell in self.cells:
-            if cell.is_trellis and cell.native:
-                grouped.setdefault(cell.family, []).append(cell)
-        return {fam: tuple(items) for fam, items in grouped.items()}
-
     @property
     def requires_serving_context(self) -> bool: ...
+
+
+def native_context_cells(population: NativeCellPopulation, family: str,
+                         context: ServingContext | None, source_cache, *, rate=None):
+    """Select the target before intersecting its cells with individual rates."""
+    if population.requires_serving_context != (context is not None):
+        return ()
+    # A portable kernel build can match a different image. Keep the full matcher.
+    targets = getattr(population, "_native_by_target", None)
+    families = getattr(population, "_trellis_native_cells_by_family", None)
+    if context is not None and context.kernel_build is None and targets is not None:
+        key = family, context.structure, context.platform, context.runtime_image
+        candidates = targets.get(key, ())
+    elif families is not None:
+        candidates = families.get(family, ())
+    else:
+        candidates = (cell for cell in population.cells
+                      if cell.is_trellis and cell.family == family and cell.native)
+    if rate is not None:
+        candidates = (cell for cell in candidates if cell.covers_rate(rate))
+    if context is None:
+        return tuple(cell for cell in candidates
+                     if not cell.runtime_exact_image_only and cell_matches_activation_scope(cell))
+    return tuple(cell for cell in candidates if cell_matches_serving_context(
+        cell, context, _serving_source_cache=source_cache))
 
 
 def native_rung_cells(
@@ -3517,42 +3537,19 @@ def native_rung_cells(
     serving_context: ServingContext | None = None,
     ignore_evidence: bool = False,
     _serving_source_cache: list[str | None] | None = None,
+    _walk: NativeRungWalk | None = None,
 ) -> tuple[EligibilityCell, ...]:
-    """Select native cells only when every required regime shares one target.
-
-    This is cell selection, not exact-pin or export admission. Diagnostic
-    callers can retain evidence- or lane-refused cells to name the refusal.
-    """
+    """Select native cells only when every required regime shares one target."""
     scoped = population.requires_serving_context
-    if scoped != (serving_context is not None):
-        return ()
-    fam = str(family)
-    rate = int(rate_q256)
-    source_cache = [] if _serving_source_cache is None else _serving_source_cache
-    by_family = getattr(population, "_trellis_native_cells_by_family", None)
-    if by_family is not None:
-        candidates = by_family.get(fam, ())
+    fam, rate = str(family), int(rate_q256)
+    if _walk is None:
+        source = [] if _serving_source_cache is None else _serving_source_cache
+        context_matched = native_context_cells(population, fam, serving_context, source, rate=rate)
     else:
-        candidates = tuple(
-            cell for cell in population.cells
-            if cell.is_trellis and cell.family == fam and cell.native
-        )
-    if not candidates:
-        return ()
-    if scoped:
-        context_matched = tuple(
-            cell for cell in candidates
-            if cell.covers_rate(rate)
-            and cell_matches_serving_context(
-                cell, serving_context, _serving_source_cache=source_cache)
-        )
-    else:
-        context_matched = tuple(
-            cell for cell in candidates
-            if cell.covers_rate(rate)
-            and not cell.runtime_exact_image_only
-            and cell_matches_activation_scope(cell)
-        )
+        key = fam, serving_context
+        if key not in _walk.contexts:
+            _walk.contexts[key] = native_context_cells(population, fam, serving_context, _walk.source)
+        context_matched = tuple(cell for cell in _walk.contexts[key] if cell.covers_rate(rate))
     if not context_matched:
         return ()
     if ignore_evidence:
@@ -3621,29 +3618,31 @@ class NativeRungVerdict:
 
 def candidate_serving_context(name: str, family: str, context: ServingContext) -> ServingContext:
     """Bind a format's selected operator to an optional recorded operator."""
-    from dataclasses import replace
-
     explicit = candidate_activation(name)
     selected = explicit or _FAMILY_ACTIVATIONS.get(family, (None,))[0]
-    if getattr(context, "activation_contract", None) not in (None, selected):
+    recorded = getattr(context, "activation_contract", None)
+    if recorded not in (None, selected):
         raise LaneEligibilityError(f"{name}: conflicts with the serving context activation_contract")
-    return replace(context, activation_contract=explicit) if explicit is not None else context
+    if explicit is None or recorded == explicit:
+        return context
+    return replace(context, activation_contract=explicit)
 
 
 def native_rung_verdict(
     name: str, table: EligibilityTable,
     formats: Mapping[str, Mapping[str, Any]], *,
     serving_context: ServingContext | None = None,
-    _serving_source_cache: list[str | None] | None = None,
+    _walk: NativeRungWalk | None = None,
 ) -> NativeRungVerdict:
     """Decide the shape-free native rung policy before its independent pin."""
-    from .tessera_serving_runtime_pin import TESSERA_SERVING_PLUGIN_NAME
-
     if serving_context is None and candidate_activation(name) is not None:
         return NativeRungVerdict('context_missing', f"{name}: an explicit activation_contract requires serving context")
     if not table.present:
         return NativeRungVerdict('table_absent', 'no packaged Tessera serving contract is readable' + (f' ({table.absent_reason})' if table.absent_reason else ''))
-    family, _k, rate = resolve_payload_rung(name, published_formats=formats)
+    walk = _walk or NativeRungWalk()
+    if walk.prefixes is None:
+        walk.prefixes = _format_prefixes(formats)
+    family, _k, rate = _resolve_payload_rung(name, walk.prefixes)
     if rate is None:
         return NativeRungVerdict('rung_unpublished', f"{name} resolves to no rung the packaged Tessera contract's formats table publishes")
     if not table.governs(family):
@@ -3660,7 +3659,7 @@ def native_rung_verdict(
         return NativeRungVerdict('context_missing', f'{name}: the packaged Tessera {table.schema} contract requires an explicit serving context (platform, structure, residency, runtime image and execution mode)')
     context_matched = native_rung_cells(
         table, family, rate, serving_context=serving_context,
-        ignore_evidence=True, _serving_source_cache=_serving_source_cache,
+        ignore_evidence=True, _walk=walk,
     )
     evidence_refused: list[str] = []
     lane_refused: list[str] = []
@@ -3668,11 +3667,13 @@ def native_rung_verdict(
     if context_matched:
         lanes = table.lanes
         for cell in context_matched:
-            admits, why = cell_evidence_admits(cell)
+            if id(cell) not in walk.evidence:
+                walk.evidence[id(cell)] = cell_evidence_admits(cell)
+            admits, why = walk.evidence[id(cell)]
             if not admits:
                 evidence_refused.append(why)
                 continue
-            admits, why = cell_lane_admits(cell, rate, lanes)
+            admits, why = cell_lane_admits(cell, rate, lanes, _walk=walk)
             if not admits:
                 lane_refused.append(why)
                 continue
@@ -3687,6 +3688,7 @@ def native_rung_verdict(
             return NativeRungVerdict('regime_population', f'the packaged Tessera contract has no complete native regime population with qualification=device_qualified for {family} R{rate} in serving context {serving_context.as_dict()}')
         published = sorted(int(r) for r in formats.get(family, {}).get("candidate_rungs_q256", ()))
         return NativeRungVerdict('cell_missing', f'the packaged Tessera contract publishes {family} at rungs {published} and no native cell with qualification=device_qualified names R{rate}')
+    TESSERA_SERVING_PLUGIN_NAME = walk.plugin
     unstated = [cell.id for cell in matched if cell.requires_plugin != TESSERA_SERVING_PLUGIN_NAME]
     if unstated:
         raise LaneEligibilityError(f"{name}: cell(s) {unstated} claim a native Tessera route without declaring requires_plugin={TESSERA_SERVING_PLUGIN_NAME!r}. Stock vLLM has no reader for Tessera bytes, so every such route is plugin-gated; a cell that omits the requirement would let an artifact be admitted whose serve command need not install the runtime that reads it. This is a contract defect -- fix the packaged table, never this gate.")
@@ -3891,12 +3893,19 @@ def resolve_payload_rung(
     if published_formats is None:
         published_formats = load_published_formats()
 
-    upper = weight_format(str(format_name)).upper()
-    candidates = sorted(
+    return _resolve_payload_rung(format_name, _format_prefixes(published_formats))
+
+
+def _format_prefixes(published_formats):
+    return sorted(
         ((_name_prefix(entry), str(fam), entry)
          for fam, entry in published_formats.items()),
         key=lambda item: -len(item[0]),
     )
+
+
+def _resolve_payload_rung(format_name, candidates):
+    upper = weight_format(str(format_name)).upper()
     for prefix, fam, entry in candidates:
         if not prefix or not upper.startswith(prefix):
             continue

@@ -13,7 +13,7 @@ from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_digest_
 from .file_identity import file_stat_signature
 from .digests import DIRECT_ASCII_SPACED_STRICT, FILE_BLOCK_BYTES, IncrementalSha256
 from .ngram_source import _ngram_layout, table_patterns, table_tensors, validate_table_headers
-from .safetensors_header import read_descriptor_header
+from .safetensors_header import read_descriptor_header, validate_header_spans
 from .staged_manifest import open_directory, open_regular
 from .pact_campaign_ranks import campaign_rank_count, expert_ranks, producer_parallelism
 from .pact_campaign_io import bind_source, campaign_json, checkpoint_reference_paths, pin, read_pin, require, source_model_config, write
@@ -26,6 +26,7 @@ from .source_read_plan import read_safetensors_header, read_tensor_header, tenso
 from .streamed_model_identity import sha256_files
 
 from .pact_campaign_io import INDEX, bind_body, export_environment, export_source, loader_inventory, readonly_files
+from .pact_campaign_io import carry_shard_digests, regular_shards, require_shard_digests, verify_pin
 
 
 def _generation(path, source, before):
@@ -33,13 +34,58 @@ def _generation(path, source, before):
             f"shard changed during read at {path}")
 
 
-def _shared_digest(path, expected, lease=None):
-    """Only the pinned proof can authorize reuse of a read-only file generation."""
+def _header(fd, path, *, consume=None):
+    header, base, size = read_descriptor_header(fd, loads=campaign_json, consume=consume)
+    spans = validate_header_spans(header, data_bytes=size - base, where=str(path))
+    header.pop("__metadata__", None)
+    return header, base, size, spans
+
+
+def _shard_header(path, names, size=None):
+    with os.fdopen(open_regular(path.absolute()), "rb") as source:
+        before = file_stat_signature(os.fstat(source.fileno()))
+        require(size is None or type(size) is int and size == before[2], f"shard size differs at {path}")
+        header, _, _, _ = _header(source.fileno(), path)
+        require(header.keys() == names, f"tensor roster differs at {path}")
+        _generation(path, source, before)
+        return header
+
+
+def _by_file(mapping):
+    shards = defaultdict(set)
+    for key, name in mapping.items():
+        require(Path(name).name == name, "source shard name must be flat")
+        shards[name].add(key)
+    return shards
+
+
+def _shard_layout(header, keys):
+    return {key: [row["dtype"], row["shape"], end - start] for key, row in header.items()
+            if key in keys for start, end in [row["data_offsets"]]}
+
+
+def _tensor_layout(root, mapping, keys, sizes=None):
+    """Check the entire layout of each selected shard without reading tensor bytes."""
+    keys = set(keys)
+    if sizes is not None:
+        require(isinstance(sizes, dict) and sizes.keys() == set(mapping.values())
+                and all(type(n) is int and n > 0 for n in sizes.values()), "invalid shard sizes")
+    require(keys <= mapping.keys(), f"missing passthrough tensors: {sorted(keys - mapping.keys())}")
+    layout = {}
+    for name, names in _by_file(mapping).items():
+        if selected := keys & names:
+            header = _shard_header(root / name, names, sizes[name] if sizes is not None else None)
+            layout.update(_shard_layout(header, selected))
+    return layout
+
+
+def _shared_digest(path, expected, lease=None, *, authenticated=None):
+    """Reuse the current source snapshot or the proof for a sealed generation."""
     with os.fdopen(open_regular(path.absolute()), "rb") as source:
         info = os.fstat(source.fileno())
         signature = file_stat_signature(info)
         sealed = None if info.st_mode & 0o222 else dict(generation=list(signature), sha256=expected)
-        if not sealed or sealed != lease:
+        if signature != authenticated and (not sealed or sealed != lease):
             require(file_digest_sha256hex(source) == expected, f"shared shard digest differs at {path}")
         _generation(path, source, signature)
         return sealed
@@ -54,12 +100,10 @@ def _split_planes(path, directory, names, tables):
         fd = source.fileno()
         before = file_stat_signature(os.fstat(fd))
         whole = IncrementalSha256()
-        header, base, size = read_descriptor_header(fd, loads=campaign_json,
-            consume=lambda prefix, blob: whole.update(prefix + blob))
-        header.pop("__metadata__", None)
+        header, base, _, spans = _header(fd, path, consume=lambda prefix, blob: whole.update(prefix + blob))
         require(header.keys() == names, f"source roster differs at {path}")
         outputs, planes, files = {}, {}, {}
-        ordered = sorted((tensor_span(header, base, size, path, k)[1:], k) for k in names)
+        ordered = [((base + start, base + end), key) for start, end, key in spans]
         for selected, filename in ((tables, "tables-" + path.name), (names - tables, "body-" + path.name)):
             layout, offset = {}, 0
             for (start, end), key in ordered:
@@ -77,10 +121,7 @@ def _split_planes(path, directory, names, tables):
             for key, row in layout.items():
                 planes[key] = dict(file=filename, dtype=row["dtype"], shape=row["shape"],
                                    split_range=[len(head) + n for n in row["data_offsets"]])
-        cursor = base
         for (start, end), key in ordered:
-            require(cursor == start, "noncontiguous source tensor ranges")
-            cursor = end
             plane = planes[key]
             target, digest = outputs[plane["file"]]
             span = IncrementalSha256()
@@ -95,7 +136,6 @@ def _split_planes(path, directory, names, tables):
             # The exact write and the source read share this byte span.
             plane.update(source_range=[start, end], bytes=end-start, source_sha256=span.hexdigest(),
                          split_sha256=span.hexdigest())
-        require(cursor == size, "source payload size differs")
         for name, (target, digest) in outputs.items():
             target.flush()
             os.fsync(target.fileno())
@@ -115,15 +155,14 @@ def _same_filesystem(info, directory):
 
 def _kernel_copy(source, target, size):
     """``copy_file_range`` shares blocks where the file system can (ZFS block cloning). ``sendfile`` crosses file systems."""
-    done, clone = 0, True
+    done, clone = 0, getattr(os, "copy_file_range", None)
     while done < size:
         try:
-            count = (os.copy_file_range(source, target, size - done, done, done) if clone
-                     else os.sendfile(target, source, done, size - done))
+            count = clone(source, target, size - done, done, done) if clone else os.sendfile(target, source, done, size - done)
         except OSError as exc:
             if not clone or exc.errno not in (errno.EXDEV, errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
                 raise
-            clone = False
+            clone = None
             os.lseek(target, done, os.SEEK_SET)
             continue
         require(count > 0, "short checkpoint copy")
@@ -141,7 +180,7 @@ def _place_source(path, dest, *, stream=False):
     """Place a source file at ``dest`` and never write the source.
 
     Only a sealed source (no write bits) on the same file system is hard-linked; any other source keeps its link
-    count and ctime. A copy on one file system goes through ``copy_file_range``. Across file systems the kernel
+    count and ctime. A copy uses ``copy_file_range`` when available. Across file systems the kernel
     copies, or, with ``stream``, the caller writes each byte that it reads into the yielded target. Yield the open
     source, that target or None, and the source generation, and check that generation again on exit.
     """
@@ -178,9 +217,7 @@ def _dedicated_table(path, dest):
         def consume(chunk):
             digest.update(chunk)
             require(target is None or target.write(chunk) == len(chunk), f"short table copy at {dest}")
-        header, base, size = read_descriptor_header(source.fileno(), loads=campaign_json,
-                                                    consume=lambda prefix, blob: consume(prefix + blob))
-        header.pop("__metadata__", None)
+        header, base, size, _ = _header(source.fileno(), path, consume=lambda prefix, blob: consume(prefix + blob))
         source.seek(base)
         for offset in range(base, size, FILE_BLOCK_BYTES):
             count = min(FILE_BLOCK_BYTES, size - offset)
@@ -207,10 +244,7 @@ def prepare_table_shards(model, output, *, file_backed_tables=None):
     require(patterns, "missing file_backed_tables")
     mapping = loader_inventory(model)
     tables = table_tensors(mapping, patterns)
-    by_file = defaultdict(set)
-    for key, name in mapping.items():
-        require(Path(name).name == name, "source shard name must be flat")
-        by_file[name].add(key)
+    by_file = _by_file(mapping)
     origin = dict(model=str(model), config_sha256=bytes_sha256hex(config), index_sha256=codec.sha256(mapping),
                   file_backed_tables=list(patterns))
     kept = _kept_directories(model, campaign_json(config))
@@ -320,32 +354,46 @@ def prepare_table_shards(model, output, *, file_backed_tables=None):
     return request
 
 
-def verify_shared_source(model, src, shared):
-    """Prove whole-file identity or compare the tensor byte ranges of split shards."""
-    leases = {}
-    for filename, ref in shared["files"].items():
-        path = Path(ref["source"])
-        if lease := _shared_digest(path, ref["sha256"]):
-            leases[filename] = lease
-        keys = [k for k, f in shared["weight_map"].items() if f == filename]
-        original = {model / src[k] for k in keys}
-        if len(original) == 1 and next(iter(original)).name == filename:
-            source, = original
-            require(path.samefile(source) or file_sha256hex(source) == ref["sha256"], f"source shard differs at {filename}")
-            continue
-        headers = {p: read_safetensors_header(str(p)) for p in {*original, path}}
-        for key in keys:
-            spans = [tensor_span(*headers[p], str(p), key) for p in (model / src[key], path)]
-            digests = [file_range_sha256hex(p, start, end - start) for p, start, end in spans]
-            require(digests[0] == digests[1], f"shared table values differ for {key}")
-    return leases
+def _shared_sizes(shared):
+    return {name: ref.get("bytes", Path(ref["source"]).lstat().st_size) for name, ref in shared["files"].items()}
 
 
-def bind_shared_view(shared, checkpoint, active):
+def _shared_layout(shared, sizes):
+    """Check each shared shard against the pinned size and the source tensor roster."""
+    shards = _by_file(shared["weight_map"])
+    require(isinstance(sizes, dict) and shards.keys() == sizes.keys() == shared["files"].keys()
+            and all(type(n) is int and n > 0 for n in sizes.values()), "shared shard inventory differs")
+    layout = {}
+    for name, keys in shards.items():
+        path = Path(shared["files"][name]["source"])
+        layout.update(_shard_layout(_shard_header(path, keys, sizes[name]), keys))
+    if "payload_bytes" in shared:
+        require(sum(row[2] for row in layout.values()) == shared["payload_bytes"], "shared table layout differs")
+    return layout
+
+
+def _check_shared_layout(shared, proof):
+    require(codec.sha256(_shared_layout(shared, proof.get("shared_sizes"))) == proof.get("shared_layout_sha256"),
+            "shared table layout differs")
+
+
+def bind_shared_view(shared, checkpoint, active, *, proof=None, source=None, file_hashes=None, replica_binding=None):
     paths = [checkpoint/filename for filename in shared["files"]]
     readonly_files(paths)
-    for (filename, ref), digest in zip(shared["files"].items(), sha256_files(paths)):
-        require(digest == ref["sha256"], f"changed served BF16 rows in {filename}")
+    if proof is not None:
+        _check_shared_layout(shared, proof)
+    else:
+        _shared_layout(shared, _shared_sizes(shared))
+    # open_replica already checked the file generations against the pinned receipt.
+    if replica_binding is not None and "shard_sha256" in replica_binding:
+        require(replica_binding["shard_sha256"] == {k: v["sha256"] for k, v in shared["files"].items()},
+                "replica shard pins differ from the campaign")
+    if source is not None:
+        known = {p: file_hashes[p.name] for p in paths if p.name in file_hashes and p.samefile(source / p.name)}
+        pending = [p for p in paths if p not in known]
+        known.update(zip(pending, sha256_files(pending)))
+        for path, digest in known.items():
+            require(digest == shared["files"][path.name]["sha256"], f"changed served BF16 rows in {path.name}")
     for key, filename in shared["weight_map"].items():
         require(active[key] == filename and (checkpoint / filename).samefile(shared["files"][filename]["source"]),
                 f"checkpoint did not mount the shared rows for {key}")
@@ -361,14 +409,16 @@ def bind_teacher_view(plan, checkpoint, file_hashes):
     original = campaign_json((source / index).read_bytes())["weight_map"]
     active = campaign_json((checkpoint / index).read_bytes())["weight_map"]
     require(original.keys() == active.keys(), "BF16 teacher population differs")
-    bind_shared_view(shared, checkpoint, active)
+    bind_shared_view(shared, checkpoint, active, source=source, file_hashes=file_hashes)
     # Unchanged body files bind by their whole-file digest. The split shard binds by tensor.
+    split = {original[key] for key in shared["weight_map"]}
     verified = {}
     headers = {}
     for key in original.keys() - shared["weight_map"].keys():
         pair = source / original[key], checkpoint / active[key]
         if pair not in verified:
-            verified[pair] = pair[0].samefile(pair[1]) or file_sha256hex(pair[1]) == file_hashes[original[key]]
+            verified[pair] = pair[0].samefile(pair[1]) or (original[key] not in split
+                             and file_sha256hex(pair[1]) == file_hashes[original[key]])
         if verified[pair]:
             continue
         spans = []
@@ -469,9 +519,8 @@ def mtp_source_identities(plan, base, override, source_files, identities):
     return stamp, identities | {key: new[key] for key in mtp}
 
 
-def composed_index(body, mapping, shared):
-    payload = sum(end-start for name in set(mapping.values())
-                  for row in read_tensor_header(body/name).values() for start,end in [row["data_offsets"]])
+def composed_index(layout, mapping, shared):
+    payload = sum(row[2] for row in layout.values())
     return dict(metadata=dict(total_size=payload+shared["payload_bytes"]), weight_map=mapping | shared["weight_map"])
 
 
@@ -505,22 +554,36 @@ def read_rank_frame_receipt(plan, modules, checkpoint, campaign):
 
 def bind_export(checkpoint, plan, binding, *, composed=True, modules=None, campaign=None):
     """Check the files that the loader will open against the completed export."""
-    authenticated_tables(checkpoint, binding=binding)
+    for name in ("config.json", INDEX, "tessera_serving_manifest.json"):
+        if os.path.lexists(checkpoint / name):
+            verify_pin(checkpoint, dict(path=name))
+    manifest = (read_pin(checkpoint, dict(path="tessera_serving_manifest.json", sha256=binding["manifest_sha256"]))
+                if "manifest_sha256" in binding else None)
+    authenticated_tables(checkpoint, manifest, binding=binding)
     mapping = loader_inventory(checkpoint)
     index = checkpoint/INDEX
     shared = plan["shared_files"] if composed else {}
     expected_index = binding["index_sha256" if composed else "body_index_sha256"]
-    require(binding["files"].keys() == set(binding["tensors"].values())
+    require("file_digest" not in binding and binding["files"].keys() == set(binding["tensors"].values())
             and binding["files"].keys().isdisjoint(shared.get("files", {}))
             and binding["tensors"].keys().isdisjoint(shared.get("weight_map", {}))
             and mapping == binding["tensors"] | shared.get("weight_map", {})
             and (file_sha256hex(index) if index.exists() else None) == expected_index
-            and file_sha256hex(checkpoint/"config.json") == binding["config_sha256"]
-            and sha256_files([checkpoint/name for name in binding["files"]]) == list(binding["files"].values()),
+            and file_sha256hex(checkpoint/"config.json") == binding["config_sha256"],
             "served body or configuration differs from export")
+    files, tensors = binding["files"], binding["tensors"]
+    require_shard_digests(files)
+    sizes = binding.get("file_sizes")
+    layout = _tensor_layout(checkpoint, tensors, tensors, sizes)
+    if "file_sizes" in binding or "tensor_layout_sha256" in binding:
+        require(sizes is not None and codec.sha256(layout) == binding.get("tensor_layout_sha256"),
+                "served body layout differs from export")
+    if not composed:
+        return layout
     if shared:
-        bind_shared_view(shared, checkpoint, mapping)
-    if composed and campaign_rank_count(plan) > 1:
+        legacy = sizes is None and "shared_sizes" not in binding and "shared_layout_sha256" not in binding
+        bind_shared_view(shared, checkpoint, mapping, proof=None if legacy else binding)
+    if campaign_rank_count(plan) > 1:
         require(campaign is not None, "missing rank-frame campaign inputs")
         observed = read_rank_frame_receipt(plan, modules, checkpoint, campaign)
         require(observed == binding["rank_frames"], "served rank frames or roles differ from producer")
@@ -542,46 +605,56 @@ def body_source(spec, base, output):
     from tessera.checkpoint_identity import SourceSnapshot, source_identity
     from tessera.source_digest_cache import SourceDigestCache
     snapshot = SourceSnapshot(model, SourceDigestCache.fingerprint)
-    original = source_identity(model, snapshot=snapshot)
-    bind_source(plan, original, read_pin(base, spec["source_files"]))
+    expected = read_pin(base, spec["source_files"])
+    require(regular_shards(model) == expected.keys(), "original body source identity differs")
+    original = source_identity(model, snapshot=snapshot, verify_digests=False)
+    sizes = carry_shard_digests(original, expected)
+    bind_source(plan, original, expected)
     src = original["tensors"]
     require(skip and skip <= src.keys(), "offloaded tensors differ from source")
-    leases = verify_shared_source(model, src, shared)
-    by_file = defaultdict(set)
-    for tensor, name in src.items():
-        require(Path(name).name == name, "source shard name must be flat")
-        by_file[name].add(tensor)
-    mapping, mounts = {}, {}
-    total = 0
-    for name, tensors in by_file.items():
+    layout = _tensor_layout(model, src, src, sizes)
+    shared_sizes = _shared_sizes(shared)
+    rows = _shared_layout(shared, shared_sizes)
+    require(rows == {key: layout.pop(key) for key in skip}, "shared table layout differs")
+    mapping, mounts, files, file_sizes = {}, {}, {}, {}
+    for name, tensors in _by_file(src).items():
         keep = tensors - skip
         if not keep:
+            if all(shared["weight_map"][k] == name for k in tensors):
+                require(expected[name] == shared["files"][name]["sha256"], f"source shard differs at {name}")
             continue
         path = model / name
-        header = read_tensor_header(path)
-        require(header.keys() == tensors, f"source roster differs at {name}")
-        total += sum(header[k]["data_offsets"][1] - header[k]["data_offsets"][0] for k in keep)
         if keep != tensors:
             mounts[name] = name
             with safe_open(path, framework="pt", device="cpu") as handle:
                 save_file({k: handle.get_tensor(k) for k in sorted(keep)}, output / name)
+            # Tessera compares the manifest with the actual body, including a new split shard.
+            files[name] = file_sha256hex(output / name)
+            file_sizes[name] = (output / name).stat().st_size
         else:
             mounts[name] = str(path)
+            files[name], file_sizes[name] = expected[name], sizes[name]
         mapping.update(dict.fromkeys(keep, name))
+    total = sum(row[2] for row in layout.values())
     index = write(output, INDEX, codec.encoded(dict(metadata=dict(total_size=total), weight_map=mapping)))
     for path in model.iterdir():
         if path.suffix in (".json", ".txt", ".jinja", ".model") and path.name != "model.safetensors.index.json":
             mounts[path.name] = str(path)
     mounts[INDEX] = INDEX
     write(output, "mounts.json", codec.encoded({k:dict(source=v, read_only=True) for k,v in mounts.items()}))
+    fixed = plan["fixed_source_bytes"].keys() - skip
     write(output, "shared_proof.json", codec.encoded(dict(plan_inputs_sha256=spec["plan_inputs"]["sha256"],
           source_files=spec["source_files"]["sha256"], body_index_sha256=index["sha256"], tensors=mapping,
-          files={n: file_sha256hex(output/n) if mounts[n] == n else original["files"][n] for n in set(mapping.values())},
-          passthrough=passthrough_identity(model, src, plan["fixed_source_bytes"].keys() - skip),
-          authenticated_shared_files={k:r["sha256"] for k,r in shared["files"].items()},
-          **({"shared_digest_leases": leases} if leases else {}))))
-
+          files=files, file_sizes=file_sizes, body_layout_sha256=codec.sha256(layout),
+          shared_sizes=shared_sizes, shared_layout_sha256=codec.sha256(rows),
+          passthrough={key: layout[key] for key in fixed})))
     snapshot.require_unchanged()
+
+
+def _check_body_layout(root, proof):
+    layout = _tensor_layout(root, proof["tensors"], proof["tensors"], proof["file_sizes"])
+    require(codec.sha256(layout) == proof["body_layout_sha256"], "body tensor layout differs")
+    return layout
 
 
 def body_view(spec, base, output):
@@ -600,9 +673,14 @@ def body_view(spec, base, output):
     mounts = pin(base, spec["checkpoint_mounts"])
     for name, entry in read_pin(base, spec["checkpoint_mounts"]).items():
         require(Path(name).name == name and entry["read_only"] is True, "invalid checkpoint mount")
-        os.link((mounts.path.parent / entry["source"]).resolve(strict=True), output / name)
+        os.link(verify_pin(mounts.path.parent, {"path": entry["source"]}), output / name, follow_symlinks=False)
     snapshot = SourceSnapshot(output, SourceDigestCache.fingerprint)
-    bind_body(spec, base, plan, source_identity(output, snapshot=snapshot))
+    proof = read_pin(base, spec["shared_proof"])
+    require(regular_shards(output) == proof["files"].keys(), "body shard inventory differs")
+    identity = source_identity(output, snapshot=snapshot, verify_digests=False)
+    carry_shard_digests(identity, proof["files"], proof["file_sizes"])
+    bind_body(spec, plan, identity, proof)
+    _check_body_layout(output, proof)
     snapshot.require_unchanged()
 
 
@@ -611,36 +689,34 @@ def arm_view(spec, base, output):
     plan = read_pin(base, spec["plan_inputs"])
     shared = plan["shared_files"]
     proof = read_pin(base,spec["shared_proof"])
-    require(proof["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
-            and proof["authenticated_shared_files"] == {k:r["sha256"] for k,r in shared["files"].items()},
-            "shared shards do not match the authenticated body-source preparation")
-    body = (base / spec["body"]).resolve()
+    require(proof["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"],
+            "shared shards do not match the body-source preparation")
+    body = (base / spec["body"]).absolute()
     if "export_binding" in spec:
         binding = read_pin(base, spec["export_binding"])
         require(binding["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
                 and binding["source_files_sha256"] == proof["source_files"], "different body export")
-        bind_export(body, plan, binding, composed=False)
+        layout = bind_export(body, plan, binding, composed=False)
         mapping = binding["tensors"]
     else:
         require(spec["body_index"]["sha256"] == proof["body_index_sha256"], "teacher body index differs")
         mapping = read_pin(body, spec["body_index"])["weight_map"]
-    require(passthrough_identity(body, mapping, proof["passthrough"]) == proof["passthrough"], "body passthrough differs")
+        require(mapping == proof["tensors"] and regular_shards(body) == proof["files"].keys(), "teacher body roster differs")
+        layout = _check_body_layout(body, proof)
+    require(all(layout.get(key) == row for key, row in proof["passthrough"].items()), "body passthrough differs")
     require(mapping.keys().isdisjoint(shared["weight_map"]), "body export contains offloaded tensors")
     mounts = {p.name: str(p) for p in body.iterdir() if p.name not in (INDEX,"mounts.json","shared_proof.json") and p.is_file()}
     require(all(Path(n).name == n and n in mounts for n in mapping.values()), "incomplete body export")
     require(set(mounts).isdisjoint(shared["files"]), "shared shard collides with a body file")
-    leases = proof.get("shared_digest_leases", {})
-    for name, ref in shared["files"].items():
-        _shared_digest(Path(ref["source"]), ref["sha256"], leases.get(name))
-        mounts[name] = ref["source"]
-    write(output, INDEX, codec.encoded(composed_index(body, mapping, shared)))
+    _check_shared_layout(shared, proof)
+    mounts.update({name: ref["source"] for name, ref in shared["files"].items()})
+    write(output, INDEX, codec.encoded(composed_index(layout, mapping, shared)))
     mounts[INDEX] = INDEX
     write(output, "mounts.json", codec.encoded({k:dict(source=v, read_only=True) for k,v in mounts.items()}))
 
 
-def _stage_unit(pair, *, copy=False):
+def _stage_unit(pair, *, copy=False, verify_digests=True):
     """Hard-link one cached wire. Copy it when the wire is on another file system, or when ``copy`` is set."""
-    from shutil import copyfile
     from .pact_campaign_io import publish_wire
 
     path, target, size, digest = pair
@@ -651,35 +727,41 @@ def _stage_unit(pair, *, copy=False):
             except OSError as exc:
                 if exc.errno != errno.EXDEV:
                     raise
-        copyfile(path, pending)
-    publish_wire(target, size, digest, populate, source=path)
+        with os.fdopen(open_regular(path.absolute()), "rb") as src, pending.open("xb") as dst:
+            before = file_stat_signature(os.fstat(src.fileno()))
+            require(before[2] == size, f"wire size or digest differs at {path}")
+            _kernel_copy(src.fileno(), dst.fileno(), size)
+            require(all(file_stat_signature(info)[:4] == before[:4] for info in
+                        (os.fstat(src.fileno()), path.lstat())), f"wire changed at {path}")
+    publish_wire(target, size, digest, populate, source=path, verify_digests=verify_digests)
 
 
-def _link_unit(pair):
+def _link_unit(pair, *, verify_digests=True):
     """Hard-link one wire into the fresh cache directory. Return the target when it still needs a digest check.
 
     A wire that the file system cannot link (another device, an existing target, no permission, too many links or
     no hard links) takes the verified ``_stage_unit`` copy.
     """
 
-    path, target, _, _ = pair
-    try:
-        os.link(path, target)
-    except OSError as exc:
-        if exc.errno not in (errno.EXDEV, errno.EEXIST, errno.EPERM, errno.EACCES, errno.EMLINK, errno.ENOTSUP,
-                             errno.EOPNOTSUPP):
-            raise
-        _stage_unit(pair, copy=True)
-        return None
+    path, target, size, _ = pair
+    with os.fdopen(open_regular(path.absolute()), "rb") as source:
+        before = file_stat_signature(os.fstat(source.fileno()))
+        require(before[2] == size, f"selected wire size or digest differs at {path}")
+        try:
+            os.link(path, target)
+        except OSError as exc:
+            if exc.errno not in (*_LINK_REFUSALS, errno.EEXIST):
+                raise
+            _stage_unit(pair, copy=True, verify_digests=verify_digests)
+            return None
+        # Each alias changes ctime. Compare the other fields on the descriptor and both names.
+        require(all(file_stat_signature(info)[:4] == before[:4] for info in
+                    (os.fstat(source.fileno()), path.lstat(), target.lstat())), f"wire changed at {path}")
     return pair
 
 
-def _stage_cached_units(directory, catalogs, *, stored_blobs=None):
-    """Stage each selected wire once, check every staged byte once, then link one name per unit.
-
-    Each unique wire is a hard link, so its digest check also checks the source inode. A unit that shares
-    bytes with an earlier unit links to that verified target and needs no second digest.
-    """
+def _stage_cached_units(directory, catalogs, *, stored_blobs=None, verify_digests=True):
+    """Keep the catalog digest for the consumer. Internal staging checks each size without rehashing the wire."""
     from .io_engine import DigestVerifyPool
     from .pact_campaign_io import catalog_roles
 
@@ -690,8 +772,8 @@ def _stage_cached_units(directory, catalogs, *, stored_blobs=None):
                 path = Path(row["rel_path"])
                 if root is not None:
                     require(not path.is_absolute(), f"MTP wire path must be relative: {path}")
-                    path = (root / path).resolve()
-                    require(path.is_relative_to(root), f"MTP wire path escapes shard root: {path}")
+                    require(".." not in path.parts, f"MTP wire path escapes shard root: {path}")
+                    path = root / path
                 elif stored_blobs is not None:
                     bind_stored_blob(stored_blobs, row)
                 digest, size = row["blob_sha256"], row["blob_bytes"]
@@ -710,11 +792,19 @@ def _stage_cached_units(directory, catalogs, *, stored_blobs=None):
                 require(identity["unit"] not in units, "repeated producer unit")
                 units[identity["unit"]] = dict(file=target.name, blob_sha256=digest, blob_bytes=size, identity=identity)
     directory.mkdir(parents=True, exist_ok=True)
-    linked = [(target, digest, digest, size) for _, target, size, digest in filter(None, each_on_io_pool(
-        _link_unit, staged.values()))]
-    with DigestVerifyPool() as verifier:
-        verifier.verify([*linked, *other_sources], error_message="selected wire size or digest differs from catalog")
-    each_on_io_pool(_link_unit, bindings)  # Each fresh link shares the inode that the check above read.
+
+    def link(pair):
+        return _link_unit(pair, verify_digests=verify_digests)
+
+    linked = filter(None, each_on_io_pool(link, staged.values()))
+    if verify_digests:
+        checks = [(target, digest, digest, size) for _, target, size, digest in linked]
+        with DigestVerifyPool() as verifier:
+            verifier.verify([*checks, *other_sources], error_message="selected wire size or digest differs from catalog")
+    else:
+        for path, _, _, size in other_sources:
+            verify_pin("/", dict(path=str(path.absolute()), size=size))
+    each_on_io_pool(link, bindings)
     return units, [*staged, *(target for _, target, _, _ in bindings)]
 
 
@@ -896,7 +986,7 @@ def export_arm(spec, base, output, *, cached_producer=None):
 
     In a container the body is a read-only mount. On a host it is the
     ``body_view`` directory: its files must be the pinned mounts' inodes, and
-    the source snapshot fences them from hashing to the end of the export.
+    the source snapshot watches them through the end of the export.
     The exporter checks the cache manifest before it loads any producer.
     """
     import subprocess
@@ -913,6 +1003,7 @@ def export_arm(spec, base, output, *, cached_producer=None):
     from .pact_embedding import is_mcw1_format
     from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_pinned_tessera_runtime
 
+    require(output.absolute() == output.resolve(), "export output must not contain a symlink or '..'")
     device = spec.get("device", "cpu")
     require(device in ("cpu", "cuda"), "device must be cpu or cuda")
     require((cached_producer is None) == (spec.get("cached_producer_commit") is None), "export-arm needs the checked tree of its cached producer")
@@ -988,10 +1079,19 @@ def export_arm(spec, base, output, *, cached_producer=None):
     checkpoint = output / "checkpoint"
     cache_path = Path(spec["source_digest_cache"])
     source, source_config, source_id, snapshot, source_cache, proof = export_source(
-        plan, spec, base, body=bool(plan["shared_files"]), container=container)
-    passthrough = proof["passthrough"] if proof else passthrough_identity(source, source_id["tensors"], plan["fixed_source_bytes"])
+        plan, spec, base, body=bool(plan["shared_files"]), container=container, verify_digests=False)
+    fixed = plan["fixed_source_bytes"]
+    keys = fixed.keys() - plan["shared_files"].get("weight_map", {}).keys()
     if is_raw_embedding_format(fmt):
-        passthrough = passthrough | passthrough_identity(source, source_id["tensors"], [emb["tensor"]])
+        keys.add(emb["tensor"])
+    tensors = source_id["tensors"]
+    layout = _check_body_layout(source, proof) if proof else _tensor_layout(source, tensors, tensors)
+    require(keys <= layout.keys(), "missing passthrough tensor")
+    passthrough = {k: layout[k] for k in keys}
+    require(all(row[2] == fixed[key] for key, row in passthrough.items() if key in fixed),
+            "passthrough byte count differs from plan")
+    if is_raw_embedding_format(fmt):
+        require(passthrough[emb["tensor"]][:2] == ["BF16", emb["shape"]], "raw embedding layout differs from plan")
     exporter = [sys.executable, "-B", "-m", "tessera.export_serving"]
     imports = os.pathsep.join(str(Path(m.__file__).resolve().parents[1]) for m in (sys.modules[__package__], tessera))
     env = os.environ | {"TESSERA_GIT": runtime_pin.producer_commit, "PYTHONPATH": imports, "PYTHONDONTWRITEBYTECODE": "1"}
@@ -1021,7 +1121,7 @@ def export_arm(spec, base, output, *, cached_producer=None):
         if embedding:
             catalogs.append(embedding)
         stored_blobs = {}
-        units, staged = _stage_cached_units(directory, catalogs, stored_blobs=stored_blobs)
+        units, staged = _stage_cached_units(directory, catalogs, stored_blobs=stored_blobs, verify_digests=False)
         hessian_arg = (_write_hessian_collection(directory, [(hessian.path, hessian.sha256),
                                                              (mtp_hessian.path, mtp_hessian.sha256)])
                        if mtp_hessian is not None else hessian.path)
@@ -1072,18 +1172,25 @@ def export_arm(spec, base, output, *, cached_producer=None):
                 emb["tensor"], emb["shape"], plan["tensor_parallel"]) if fmt == HOST_BF16_FORMAT else {}),
             "exported embedding placement differs from the assignment")
     snapshot.require_unchanged()
+    shards = regular_shards(checkpoint)
     exported = source_identity(checkpoint)
     if tables:
         name = manifest["shared_alphabets"]["file"]
+        shards.discard(name)
         if name in exported["files"]:
             require(INDEX not in exported["auxiliary_sha256"] and
                     exported["files"].pop(name) == manifest["shared_alphabets"]["sha256"],
                     "shared alphabets must be outside the loader index")
             exported["tensors"] = {k: v for k, v in exported["tensors"].items() if v != name}
-    index_sha = (codec.sha256(composed_index(checkpoint, exported["tensors"], plan["shared_files"]))
+    require(shards == exported["files"].keys(), "export shard inventory differs from the checkpoint index")
+    sizes = {name: (checkpoint / name).lstat().st_size for name in shards}
+    layout = _tensor_layout(checkpoint, exported["tensors"], exported["tensors"], sizes)
+    index_sha = (codec.sha256(composed_index(layout, exported["tensors"], plan["shared_files"]))
                  if plan["shared_files"] else exported["auxiliary_sha256"].get(INDEX))
-    require(passthrough_identity(checkpoint, exported["tensors"], passthrough) == passthrough,
-            "export changed a passthrough tensor")
+    require(all(layout.get(k) == v for k, v in passthrough.items()), "export changed a passthrough tensor")
+    if "merged_from" in manifest:
+        from .pact_campaign_plan import require_merged_partition
+        require_merged_partition(manifest, exported["files"], require_digests=True)
     rank_frames = []
     if campaign_rank_count(plan, spec) > 1:
         from .pact_campaign_plan import deployed, merged_file_binding
@@ -1091,7 +1198,9 @@ def export_arm(spec, base, output, *, cached_producer=None):
                               files=merged_file_binding(manifest, exported["files"], checkpoint))
         rank_frames = read_rank_frame_receipt(plan, modules, checkpoint, spec)
         require(len(rank_frames) == campaign_rank_count(plan), "incomplete producer rank frames")
-    placement = {}
+    placement = dict(file_sizes=sizes, tensor_layout_sha256=codec.sha256(layout))
+    if proof:
+        placement.update(shared_sizes=proof["shared_sizes"], shared_layout_sha256=proof["shared_layout_sha256"])
     if plan.get("expert_parallel", 1) > 1:
         placement["parallelism"] = producer_parallelism(plan, rank_frames)
     write(output, "export_binding.json", codec.encoded(dict(plan_inputs_sha256=spec["plan_inputs"]["sha256"],

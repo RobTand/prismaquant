@@ -17,6 +17,7 @@ import dataclasses
 import functools
 import json
 import os
+from collections.abc import Mapping
 from copy import deepcopy
 from fractions import Fraction
 from pathlib import Path
@@ -64,7 +65,7 @@ def rate_walks(domain_walks):
 
 @pytest.fixture
 def rates(rate_walks):
-    return deepcopy(rate_walks)
+    return {name: (legal, holes.copy()) for name, (legal, holes) in rate_walks.items()}
 
 
 @pytest.mark.parametrize(
@@ -579,36 +580,37 @@ def test_main_prints_the_counts_and_the_audit_verdict(capsys, monkeypatch, inven
 
 
 @pytest.fixture(scope="module")
-def build_inventory(domain_walks):
-    return functools.cache(lambda: domain_walks(domain.build_inventory))
-
-
-def _clone_inventory(source: dict[str, object]) -> dict[str, object]:
-    """Return an owned copy of mutable inventory containers without rewalking frozen rows."""
-    cloned: dict[str, object] = {}
-    for key, value in source.items():
-        if key == "families":
-            cloned[key] = {
-                name: dataclasses.replace(
-                    entry,
-                    holes=dict(entry.holes),
-                    candidates_by_structure=dict(entry.candidates_by_structure),
-                )
-                for name, entry in value.items()
-            }
-        elif key == "attested_cells":
-            cloned[key] = [
-                {**row, "requires_serve_flags": list(row["requires_serve_flags"])}
-                for row in value
-            ]
-        else:
-            cloned[key] = deepcopy(value)
-    return cloned
+def inventory_source(domain_walks):
+    return domain_walks(domain.build_inventory)
 
 
 @pytest.fixture
-def inventory(build_inventory):
-    return _clone_inventory(build_inventory())
+def inventory(inventory_source):
+    """Copy mutable fields on first use. Only the isolation check reads all cells."""
+    @functools.cache
+    def field(key):
+        value = inventory_source[key]
+        if key == "families":
+            return {name: dataclasses.replace(
+                entry, holes=entry.holes.copy(), candidates_by_structure=entry.candidates_by_structure.copy()
+            ) for name, entry in value.items()}
+        if key == "attested_cells":
+            return [dict(row, requires_serve_flags=row["requires_serve_flags"].copy()) for row in value]
+        if key == "native_qualification_set":
+            return value.copy()
+        return deepcopy(value)
+
+    class Inventory(Mapping):
+        def __getitem__(self, key):
+            return field(key)
+
+        def __iter__(self):
+            return iter(inventory_source)
+
+        def __len__(self):
+            return len(inventory_source)
+
+    return Inventory()
 
 
 def _candidate(inventory, family, rate, structure):
@@ -640,16 +642,14 @@ def test_the_provider_type_is_package_c_s_own_class():
 @pytest.fixture(scope="module")
 def public_domains(domain_walks):
     """Derive each public result once; consumers own mutable payload dicts."""
-    results = {}
+    @functools.cache
+    def derive(family):
+        return (domain_walks(domain.legal_rate_domain, family),
+                domain_walks(domain.rate_domain_payload, family))
 
     def get(family):
-        if family not in results:
-            # Both public entry points run independently, not from each other's
-            # stored answer. RateDomain and its tuple members are immutable.
-            results[family] = (domain_walks(domain.legal_rate_domain, family),
-                               domain_walks(domain.rate_domain_payload, family))
-        provided, payload = results[family]
-        return provided, dict(payload)
+        provided, payload = derive(family)
+        return provided, payload.copy()
 
     return get
 
@@ -952,9 +952,8 @@ def test_native_walk_keeps_capture_failure_closed(monkeypatch):
     assert domain.native_qualification_set() == frozenset()
 
 
-def test_clone_inventory_matches_source_and_isolates_mutable_containers(build_inventory):
-    source = build_inventory()
-    cloned = _clone_inventory(source)
+def test_clone_inventory_matches_source_and_isolates_mutable_containers(inventory_source, inventory):
+    source, cloned = inventory_source, inventory
     assert cloned == source
     assert cloned is not source
     assert cloned["attested_cells"] is not source["attested_cells"]

@@ -56,6 +56,11 @@ def producer_fit(fit, plan, binding=None):
     return {k: v for k, v in fit.items() if k != "ranks"} | {k: bound[k] for k in ("ep_size", "world_size", "ranks")}
 
 
+def require_collective_bytes(traffic):
+    require(type(traffic) is int and traffic >= 0, "invalid EP traffic in collective_bytes")
+    return traffic
+
+
 def require_expert_ranks(plan, rows):
     """Compare the observed global-to-local maps with every TP copy of the EP partition."""
     tp, ep = plan["tensor_parallel"], plan["expert_parallel"]
@@ -63,10 +68,13 @@ def require_expert_ranks(plan, rows):
     require(plan["stacks"] and len(rows) == len(owners), "incomplete live worker replies or missing EP stacks")
     roster = {m: list(range(s["experts"])) for m, s in plan["stacks"].items()}
     for rank, (row, expected) in enumerate(zip(rows, owners, strict=True)):
+        # Gather order fixes the world rank. Each position permits exactly one TP and EP pair.
         coordinates = dict(world_rank=rank, world_size=len(rows), tp_size=tp, ep_size=ep,
                            tp_rank=rank % tp, ep_rank=rank // tp)
-        require(all(exact_json_equals(row.get(k), v) for k, v in coordinates.items())
+        require(isinstance(row, dict) and all(exact_json_equals(row.get(k), v) for k, v in coordinates.items())
                 and isinstance(row.get("host"), str) and row["host"].strip(), "invalid EP worker coordinates")
+        if "collective_bytes" in row:
+            require_collective_bytes(row["collective_bytes"])
         require(exact_json_equals(row.get("global_expert_order"), roster), "different global expert roster")
         local = row.get("local_expert_ids")
         require(exact_json_equals(local, expected) and row.get("local_expert_map_sha256") == codec.sha256(local),

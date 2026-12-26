@@ -34,7 +34,7 @@ from functools import lru_cache
 import torch
 from tessera import export as _tessera_export
 
-from .tessera_menu import snapshot_rung_admission
+from . import tessera_menu
 from .tessera_wire_plan import (
     TESSERA_GROUP, TESSERA_HALF, TESSERA_PLANNED_DIAGONALS,
     TESSERA_PLANNED_RELEASE_OVERRIDES, TESSERA_PLANNED_ROTATION,
@@ -165,7 +165,7 @@ def tessera_lane_admission(
     """
     from .tessera_runtime_contract import installed_runtime_snapshot
 
-    return snapshot_rung_admission(
+    return tessera_menu.snapshot_rung_admission(
         name, installed_runtime_snapshot(), serving_context=serving_context)
 
 
@@ -192,10 +192,8 @@ def _producer_eligible(
     Conflating the two is how a rung reaches the DP that cannot be written, so
     they stay separate here even though both currently answer the same way.
     """
-    from .tessera_menu import menu_mode, route_admission
-
     scope = {"serving_context": serving_context} if serving_context is not None else {}
-    return route_admission(name, **scope).admits(menu_mode())
+    return tessera_menu.route_admission(name, **scope).admits(tessera_menu.menu_mode())
 
 
 def _plan(family: TesseraFamily, body_rate_q256: int, n_columns: int, recipe):

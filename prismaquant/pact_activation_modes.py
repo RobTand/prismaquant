@@ -18,7 +18,6 @@ import math
 import os
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
-from itertools import product
 from pathlib import Path
 
 import numpy as np
@@ -52,12 +51,15 @@ Latencies = Mapping[str, Mapping[tuple[str, ...], int]]
 def fit_leaf_costs(probes: LeafCosts, measured: Sequence[tuple[str, Mapping[str, str], float, float]]) -> tuple[dict[str, dict[str, float]], dict]:
     """Leaf costs from measured allocations: ({leaf: {format: cost}}, report).
 
-    One row of ``measured`` is (run, {leaf: format}, loss above A16, standard error): one linear equation in the leaf costs. The estimate is
-    the mean of a Gaussian posterior, and a negative mean becomes 0. The prior is empirical. Its mean is the probe value times one scale per
-    format (nonnegative least squares on the same rows); its deviation is ``spread`` x that mean + ``floor`` x the median of all prior means.
-    A standard error counts as at least half the median of the fitted rows. ``spread`` and ``floor`` minimize the error on held-out runs:
-    each run is left out once, and scale, prior and error floor come from the other runs. Runs can share documents, so this is no test on
-    new text. Formats that no row measures get no cost.
+    Each row gives (run, {leaf: format}, loss above A16, standard error). Fit one scale per format by weighted least squares
+    with machine epsilon as the lower bound. For scaled probes m, use ridge regression with prior variance spread² × mean(m) × m.
+    Leaves with identical measurement columns get the same relative correction. Zero probes stay zero. Omit unmeasured formats.
+
+    Let q be the effective degrees of freedom of the ridge fit per positive probe. Project the costs onto [m × floor^q, m / floor^q].
+    A bank that resolves few directions can change the probe ratios only slightly. Duplicate rows cannot add independent directions.
+
+    Choose spread and floor by the mean squared standardized error on held-out runs. The pair (0, 0) uses only scaled probes.
+    Each fold fits scales and sets the minimum standard error to half the median on the other runs. Runs can share documents.
     """
     formats = sorted({f for _, modes, _, _ in measured for f in modes.values()} - {A16})
     leaves, runs = sorted(probes), np.array([row[0] for row in measured])
@@ -74,21 +76,38 @@ def fit_leaf_costs(probes: LeafCosts, measured: Sequence[tuple[str, Mapping[str,
     for i, (_, modes, _, _) in enumerate(measured):
         x[i, [column[item] for item in modes.items() if item[1] != A16]] = 1.0
 
-    def fit(rows, spread, floor):
-        per_format = np.stack([x[:, k::len(formats)] @ probe[:, k] for k in range(len(formats))], 1)
-        se = np.maximum(err[rows], np.median(err[rows]) / 2)
-        mean = (probe * nnls(per_format[rows] / se[:, None], y[rows] / se)[0]).ravel()
-        var = (spread * mean + floor * np.median(mean)) ** 2
-        a = x[rows] * var
-        return np.maximum(mean + a.T @ np.linalg.solve(a @ x[rows].T + np.diag(se ** 2), y[rows] - x[rows] @ mean), 0.0)
+    per_format = np.stack([x[:, k::len(formats)] @ probe[:, k] for k in range(len(formats))], 1)
+    support = np.nextafter(0.0, probe.ravel())  # Smallest representable cost on each positive probe.
 
-    def held_out(spread, floor):
-        return np.concatenate([(x[runs == r] @ fit(runs != r, spread, floor) - y[runs == r]) / np.maximum(err[runs == r], np.median(err[runs != r]) / 2)
-                               for r in sorted(set(runs))])
+    def fit(rows):
+        se = np.maximum(err, np.median(err[rows]) / 2)
+        design, target = per_format[rows] / se[rows, None], y[rows] / se[rows]
+        minimum = np.finfo(float).eps
+        scale = minimum + nnls(design, target - minimum * design.sum(axis=1))[0]
+        mean = np.maximum((probe * scale).ravel(), support)
+        width = np.sqrt(mean) * np.sqrt(mean.mean())
+        a = x[rows] / se[rows, None]
+        # Use one SVD for all ridge penalties. The trace of the smoother counts independent directions.
+        u, s, vt = np.linalg.svd(a * width, full_matrices=False)
+        residual = u.T @ (target - a @ mean)
+        estimates = {(0.0, 0.0): mean}
+        for spread in (0.25, 0.5, 1.0, 2.0, 4.0):
+            gain = s / (s**2 + spread**-2)
+            estimate = mean + width * (vt.T @ (gain * residual))
+            share = (s @ gain) / max(1, np.count_nonzero(mean))
+            for floor in (0.5, 0.25, 0.125):
+                limit = floor**-share
+                estimates[spread, floor] = np.clip(estimate, np.maximum(mean / limit, support), mean * limit)
+        return estimates, se
 
-    error = {h: float(np.mean(held_out(*h) ** 2)) for h in product((0.0, 0.25, 0.5, 1.0, 2.0), (0.0, 0.3, 1.0, 3.0))}
+    error = {}
+    for run in sorted(set(runs)):
+        test = runs == run
+        estimates, se = fit(~test)
+        for h, cost in estimates.items():
+            error[h] = error.get(h, 0.0) + float(np.sum(((x[test] @ cost - y[test]) / se[test]) ** 2)) / len(y)
     best = min(error, key=error.get)
-    cost = fit(np.ones(len(y), bool), *best).reshape(probe.shape)
+    cost = fit(np.ones(len(y), bool))[0][best].reshape(probe.shape)
     report = {"spread": best[0], "floor": best[1], "held_out_error": error[best], "held_out_error_of_scaled_probes": error[0.0, 0.0]}
     return {leaf: {A16: 0.0, **dict(zip(formats, map(float, row)))} for leaf, row in zip(leaves, cost)}, report
 

@@ -616,6 +616,47 @@ def test_the_untouched_table_admits_the_same_rung_at_every_leg(payload, monkeypa
     assert parsed.native_cells(CLAIMING_FAMILY, CLAIMING_RATE, serving_context=context)
 
 
+def test_menu_walk_keeps_lane_decisions_per_rung(payload, monkeypatch):
+    menu = render.tessera_menu
+    cell = _cell(payload, GATED_CARRIER)
+    cell["executes"] = [WINDOW_LAUNCH]
+    _row(payload, WINDOW_LANE)["lane"]["requires"]["column_rates"] = [4]
+    install_metadata(monkeypatch, payload)
+    context = _context(payload, GATED_CARRIER, "resident")
+    routes = [menu.route_admission(f"{E4M3}_R{r}", serving_context=context)
+              for r in cell["rungs_q256"]]
+    # R896 needs rates 3 and 4, R1024 needs only 4, and R1088 needs 4 and 5.
+    assert {896, 1024, 1088} <= set(cell["rungs_q256"])
+    admitted = [r for r in routes if r.admits()]
+    assert [r.format_name for r in admitted] == [E4M3_NAME]
+    assert all("column_rates" in r.detail for r in routes if not r.admits())
+    offered = menu.expand_tessera_menu(
+        (2048, 4096), families=(menu.get_tessera_family(E4M3),), serving_context=context)
+    assert [r.admission for r in offered] == admitted
+
+
+def test_portable_kernel_build_matches_across_images(payload, table):
+    other = dataclasses.replace(_context(payload, CLAIMING, "resident"),
+                                runtime_image="example/other@sha256:" + "a" * 64)
+    assert lane.native_rung_cells(table, CLAIMING_FAMILY, CLAIMING_RATE, serving_context=other) == ()
+    build = _parsed_cell(table, CLAIMING).runtime_kernel_build
+    cells = lane.native_rung_cells(table, CLAIMING_FAMILY, CLAIMING_RATE,
+                                   serving_context=dataclasses.replace(other, kernel_build=build))
+    assert {cell.id for cell in cells} == {CLAIMING, CLAIMING_BATCH}
+
+
+def test_menu_walk_cannot_transfer_a_pin_to_another_snapshot(payload, monkeypatch):
+    snapshot = install_metadata(monkeypatch, payload)
+    walk = lane.NativeRungWalk(snapshot)
+    context = _context(payload, CLAIMING, "resident")
+    admit = render.tessera_menu.snapshot_rung_admission
+    assert admit(CLAIMING_NAME, snapshot, serving_context=context, _walk=walk).admitted
+    assert walk.pin_ok
+    # The cells are identical, but the extra newline changes the pinned digest.
+    other = dataclasses.replace(snapshot, raw=snapshot.raw + b"\n")
+    assert admit(CLAIMING_NAME, other, serving_context=context, _walk=walk).kind == "pin"
+
+
 def test_a_decorated_plan_is_refused_at_every_requirement_it_breaks(payload, monkeypatch):
     """The predicate is the whole predicate: the loader reads all nine, so
     the gate cannot decide fewer."""

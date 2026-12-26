@@ -225,6 +225,54 @@ def price_tp_degree(plan, scope, protocol):
     return tp
 
 
+def _census_backings(census, rank):
+    """Keep only the tensor identities and sizes after pricing each census."""
+    labels = census["operators"].keys() | {f"rank{rank}/stock" if rank else "stock"}
+    total, backings = census["resident_cuda_bytes"], census.get("backings")
+    require(isinstance(backings, list) and backings, "missing Stage 2 census backings")
+    seen, rows = set(), []
+    for row in backings:
+        require(isinstance(row, dict) and type(row.get("rank")) is int and row["rank"] == rank
+                and type(row.get("byte_count")) is int and row["byte_count"] > 0
+                and isinstance(row.get("owners"), list) and row["owners"], "invalid census backing")
+        owners = []
+        for owner in row["owners"]:
+            require(isinstance(owner, dict), "invalid census owner")
+            key = tuple(owner.get(k) for k in ("operator", "module", "tensor"))
+            require(all(isinstance(k, str) and k for k in key) and key not in seen, "invalid or duplicate census owner")
+            seen.add(key)
+            owners.append(key)
+        rows.append((row["byte_count"], tuple(sorted(owners))))
+    require({key[0] for key in seen} == labels, "resident operators differ from census")
+    require(type(total) is int and sum(size for size, _ in rows) == total, "census backing total differs")
+    return labels, sorted(rows)
+
+
+def _check_resident_inventory(receipt, censuses):
+    """Rebuild shared storage by owner. Local backing IDs do not persist across arms."""
+    expected = []
+    for rank, arms in enumerate(censuses):
+        groups = {}
+        for _, rows in arms.values():
+            for size, owners in rows:
+                merged = set(owners)
+                for key in owners:
+                    if key in groups:
+                        previous, aliases = groups[key]
+                        require(previous == size, f"resident backing size differs across arms for {key}")
+                        merged.update(aliases)
+                groups.update(dict.fromkeys(merged, (size, frozenset(merged))))
+        combined = sorted((size, tuple(sorted(group))) for size, group in set(groups.values()))
+        for arm, (labels, rows) in arms.items():
+            projected = ((size, tuple(key for key in group if key[0] in labels)) for size, group in combined)
+            require(sorted(row for row in projected if row[1]) == rows, f"resident backing projection differs for {arm}")
+        expected.extend((rank, f"census-{i:05d}", size, group) for i, (size, group) in enumerate(combined))
+    actual = [(row.rank, row.backing, row.byte_count, tuple((o.operator, o.module, o.tensor) for o in row.owners))
+              for row in receipt.resident_inventory]
+    require(actual == expected and {o.operator for row in receipt.resident_inventory for o in row.owners}
+            == receipt.scope.operators.keys(), "resident inventory differs from Stage 2 rank censuses")
+
+
 def slowest_rank_isolated(rank_trials, phases):
     """As Stage 2: the mean over reps and sides of the slowest rank's isolated draw for each module."""
     from statistics import mean
@@ -682,11 +730,13 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             affine_cells[key] = record
     affine_grids = {}
     times, rank_trials, rank_resident = defaultdict(list), defaultdict(list), defaultdict(list)
+    rank_backings = [{} for _ in range(degree)]
     head_plan = {"output_head_tensor": "lm_head.weight"} if historical else inputs
     has_shared = False
     stored_blobs = None
     for (arm, rank), census_key in sorted(wanted.items()):
         census = evidence(census_key)
+        rank_backings[rank][arm] = _census_backings(census, rank)
         checks = census.get("price_checks")
         if checks is None and launch_agreement is None:
             raise UnrecordedPriceChecks(census_key)
@@ -748,7 +798,9 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             mixed_capture = len(set(formats)) > 1
             require(not mixed_capture or module in mixed_modules, "mixed capture requires a block pricing spec")
             label = f"{fmt}/{module}"
-            require(op.rank == rank and key == (f"rank{rank}/{label}" if rank else label) and operator["role_order"] == list(op.role_order), f"wrong operator {key}")
+            require(op.rank == rank and key == (f"rank{rank}/{label}" if rank else label)
+                    and op == op.parse(dict(operator, launches={p: operator["launches"][p] for p in phases})),
+                    f"wrong operator {key}")
             info = modules[module]
             roles = info["roles"] if historical else info["source_roles"]
             units = (tuple(r["tensor"].removesuffix(".weight") for r in roles) if historical
@@ -849,7 +901,9 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             arm_formats[module] = fmt
         require(set(arm_formats) == set(order), f"incomplete arm {arm}")
         owners = [(k, m) for k, op in census["operators"].items() for m in op["modules"]]
-        owners += [(("stock" if not rank else f"rank{rank}/stock"), m) for m in census["fixed_modules"]]
+        stock_op = "stock" if not rank else f"rank{rank}/stock"
+        require(tuple(census["fixed_modules"]) == receipt.scope.operators[stock_op].modules, "wrong stock modules")
+        owners.extend((stock_op, m) for m in census["fixed_modules"])
         live = receipt.resident_bytes_by_rank(phase=phases[0], selected=owners)
         extra_wire = 0
         for module in sidecars:
@@ -881,7 +935,6 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                         and emb_info.get("resident_bytes_by_rank") == (expected_ranks if fitted == tp else [whole]),
                         f"embedding resident bytes differ from plan for {arm}")
             emb_modules = {emb["runtime_module"], emb["runtime_module"] + ".gather"}
-            stock_op = "stock" if not rank else f"rank{rank}/stock"
             measured_emb = receipt.resident_bytes_by_rank(
                 phase=phases[0],
                 selected=[(stock_op, m) for m in census["fixed_modules"] if m in emb_modules],
@@ -901,6 +954,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             require(endpoint["format_by_block"] == arm_formats, "rank assignments differ")
             endpoint["resident_by_rank"][rank] = live[rank]
 
+    _check_resident_inventory(receipt, rank_backings)
     # Replay the sealed rank trials, so a resigned synchronous_isolated price cannot reach the solver.
     require(synchronous is None or historical or codec.encoded(synchronous) == codec.encoded(
             {arm: slowest_rank_isolated(rows, phases) for arm, rows in rank_trials.items()}),

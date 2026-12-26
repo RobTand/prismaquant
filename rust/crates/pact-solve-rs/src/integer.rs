@@ -3,7 +3,7 @@ use num::{BigInt, ToPrimitive};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::{
     cmp::Ordering,
-    ops::{Add, Mul, Sub},
+    ops::{Add, Div, Mul, Sub},
     str::FromStr,
 };
 
@@ -27,6 +27,12 @@ pub fn positive_size<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error>
     Ok(n.big().to_usize().unwrap_or(usize::MAX))
 }
 impl Z {
+    pub fn multiple_of(&self, divisor: &Z) -> bool {
+        match (self, divisor) {
+            (Self::Small(x), Self::Small(d)) => *d == -1 || x.checked_rem(*d) == Some(0),
+            _ => self.big() % divisor.big() == BigInt::from(0),
+        }
+    }
     pub fn big(&self) -> BigInt {
         match self {
             Self::Small(n) => (*n).into(),
@@ -74,10 +80,14 @@ macro_rules! arithmetic {
 arithmetic!(Add, add, checked_add);
 arithmetic!(Sub, sub, checked_sub);
 arithmetic!(Mul, mul, checked_mul);
+arithmetic!(Div, div, checked_div);
 
 impl<'de> Deserialize<'de> for Z {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let token = Box::<serde_json::value::RawValue>::deserialize(d)?;
+        if let Ok(n) = token.get().parse::<i128>() {
+            return Ok(Self::Small(n));
+        }
         BigInt::from_str(token.get())
             .map(Z::from)
             .map_err(de::Error::custom)

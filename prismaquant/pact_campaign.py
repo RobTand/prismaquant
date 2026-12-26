@@ -364,7 +364,7 @@ def main(argv=None, *, stage1=None):
         if argv[:2] == ["run", "--worker"]:
             return controller.run_worker(main, *argv[2:])
         return controller.main(argv)
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("stage", choices=("wire-shard", "wire-mtp", "wire-embedding", "capture-routes", "capture-hessians",
                                           "capture-mtp-hessians", "placements", "jobs",
                                           "join-stage1", "join-stage2", "stage1", "stage2", "stage4", "plan",
@@ -372,6 +372,9 @@ def main(argv=None, *, stage1=None):
                                           "solve", "rco", "join-solve", "select", "replay", "compare-variants", "package"))
     parser.add_argument("spec", type=Path)
     parser.add_argument("output", type=Path)
+    if next((arg for arg in argv if arg != "--"), None) == "rco":
+        from .pact_rco_runner import add_rco_arguments, rco_cli_inputs, run_rco_campaign
+        add_rco_arguments(parser)
     args = parser.parse_args(argv)
     try:
         if args.stage in SPARK_STAGES:
@@ -380,6 +383,8 @@ def main(argv=None, *, stage1=None):
         spec = campaign_solve_json(raw, stage=args.stage) if args.stage in ("solve", "replay", "jobs") else campaign_json(raw)
         base = args.spec.resolve().parent
         output = args.output.absolute()
+        if args.stage == "rco" and (output.exists() or output.is_symlink()):
+            raise ValueError(f"output exists at {output}")
         if args.stage == "wire-shard" and "shards" in spec:
             require(not output.parent.is_symlink() and not output.is_symlink(), "bundle output directory must not be a symlink")
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -446,8 +451,7 @@ def main(argv=None, *, stage1=None):
             elif args.stage == "solve":
                 solve_campaign(spec, base, staged)
             elif args.stage == "rco":
-                from .pact_rco_runner import run_rco_campaign
-                run_rco_campaign(spec, base, staged)
+                run_rco_campaign(spec, base, staged, **rco_cli_inputs(args))
             elif args.stage == "join-solve":
                 join_solve(spec, base, staged)
             elif args.stage == "report":

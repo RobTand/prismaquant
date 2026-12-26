@@ -909,7 +909,7 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
             mapping, binding = open_replica(source, replica, source_authentication=owner, file_backed_tables=patterns)
             require(binding == shared["row_binding"] and mapping == shared["weight_map"],
                     "native replica differs from authenticated index or binding")
-            bind_shared_view(shared, replica, mapping)
+            bind_shared_view(shared, replica, mapping, replica_binding=binding)
 
         check = resource_check or campaign_capture_guard(target).check
         if source_authentication is None and owner.resource_check is None:

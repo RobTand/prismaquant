@@ -174,12 +174,20 @@ def write_concat(dst: int, head: bytes, spans) -> tuple[str, int] | None:
     return None if code else (bytes(out).hex(), total.value)
 
 
+def _pread_index(value):
+    if isinstance(value, bool):
+        raise TypeError("pread_batch needs integers, got bool")
+    return index(value)
+
+
 def pread_span(target, destination: range, offset: int):
     """Plan a batch read for an (fd, buffer index) pair and a byte range."""
+    if not isinstance(destination, range):
+        raise TypeError("pread_batch needs a destination range")
     if destination.step != 1:
         raise ValueError("pread_batch needs a contiguous destination")
     fd, plane = target
-    return fd, offset, plane, destination.start, len(destination)
+    return _pread_index(fd), _pread_index(offset), _pread_index(plane), destination.start, len(destination)
 
 
 def pread_batch(buffers, spans, *, workers: int | None = None) -> None:
@@ -188,7 +196,7 @@ def pread_batch(buffers, spans, *, workers: int | None = None) -> None:
     Keep descriptors open and buffers exclusive until return. On any error,
     discard the outputs. Other reads can finish before a failure is reported.
     """
-    workers = min(16, len(os.sched_getaffinity(0))) if workers is None else index(workers)
+    workers = min(16, len(os.sched_getaffinity(0))) if workers is None else _pread_index(workers)
     if not 0 <= workers < 2**32:
         raise ValueError("invalid pread_batch worker count")
     fds, offsets, lengths = array("i"), array("Q"), array("Q")
@@ -196,7 +204,7 @@ def pread_batch(buffers, spans, *, workers: int | None = None) -> None:
     owners = [_io_rs_view(buf, True) for buf in buffers]
     try:
         for span in spans:
-            fd, offset, plane, start, length = map(index, span)
+            fd, offset, plane, start, length = map(_pread_index, span)
             if not (0 <= fd < 2**31 and 0 <= offset < 2**64 and 0 <= plane < len(owners)
                     and start >= 0 and 0 <= length <= owners[plane][2] - start):
                 raise ValueError(f"invalid pread_batch span {len(fds)}")

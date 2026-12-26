@@ -1415,11 +1415,7 @@ def compute_aura_cost_streamed(
             "temperature": temperature, "execution_partition": execution_partition,
             "joint_probe_identity": joint_probe_identity,
         }, n_probes=n_probes, check_memory=check_boundary_memory)
-        # Every published entry file is a durable unit and the only thing the
-        # window can advance on. The reporter owns the clock; the writer only
-        # tells it a file landed. With no channel in the environment this is a
-        # log line and nothing else, which is what every run submitted without
-        # the transport keeps getting.
+        # Each published file advances progress by one unit. The reporter owns the clock.
         from prismaquant.joint_run_progress import JointRunProgress
         run_progress = JointRunProgress(layers=runner.num_layers,
                                         partitions=len(row_offsets),

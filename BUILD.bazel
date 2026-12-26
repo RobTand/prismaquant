@@ -1029,6 +1029,19 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pqx_a8_fake_quant",
+    srcs = [
+        "prismaquant/pqx_a8_fake_quant.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/pqx_spec",
+        ":prismaquant/urtq_spec",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "pqtel/cli",
     srcs = [
         "pqtel/cli.py",
@@ -1076,6 +1089,28 @@ pq_py_library(
     ],
     data = [
         "experiments/profile_command.py",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pqx_svhqad_v2",
+    srcs = [
+        "prismaquant/pqx_svhqad_v2.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/digests",
+        ":prismaquant/io_buffers",
+        ":prismaquant/pact_scale_projection",
+        ":prismaquant/pqx_a8_fake_quant",
+        ":prismaquant/pqx_compile",
+        ":prismaquant/pqx_qad",
+        ":prismaquant/pqx_spec",
+        ":prismaquant/urtq_spec",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
     ],
 )
 
@@ -12013,6 +12048,21 @@ pq_py_library(
         ":prismaquant/native_panel_kind",
         ":prismaquant/native_runtime_cohort",
         ":prismaquant/runtime_provenance",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pqx_crossterm_damping",
+    srcs = [
+        "prismaquant/pqx_crossterm_damping.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/pact_scale_projection",
+        ":prismaquant/pqx_a8_fake_quant",
+        ":prismaquant/urtq_encode_fast",
+        "@pq_pip//torch",
     ],
 )
 

@@ -27533,17 +27533,20 @@ The optional `rco` stage takes a pinned catalog and an optional pinned assignmen
 It minimizes teacher-to-student KL with projected Adam. Each step restores the expected budgets in FP64.
 Only the final discrete assignment must satisfy the hard caps. This stage does not grant promotion or change export gates.
 
-For the one-Spark v89 comparison, run this command inside the allocated Flux job with the reviewed image.
-Supply the trusted job spec and factory in that job's working directory.
+Run either command directly inside the reviewed container in the allocated Flux job.
+The container launcher does not include `rco` in `PACT_CONTAINER_STAGES`.
+Supply a trusted spec and factory.
 
 ```sh
+python3 -B -m prismaquant.pact_rco_runner v89-rco.json v89-rco
 python3 -B -m prismaquant.pact_campaign rco v89-rco.json v89-rco
 ```
 
-Use `python3 -B -m prismaquant.pact_rco_runner v89-rco.json v89-rco` for the standalone stage.
-Set these fields in `v89-rco.json`.
+The standalone runner accepts an absent or empty output directory.
+The campaign command requires an absent output path. Both commands check the destination before search.
+Use only the fields below in `v89-rco.json`. Put factory settings in the optional `factory_config` field.
 
-- Set `catalog` and optional `warm_start` to objects with `path` and `sha256`. Paths start at the spec directory.
+- Set `catalog` and optional `warm_start` to file pins.
   The catalog lists `groups`, shared or per-group `candidate_formats`, `costs[N,K]` or `costs[N,K,M]`, and optional boolean `valid[N,K]`.
   Use a group-to-format map for the warm start. Use `fixed_groups` to lock names or row indices to those choices.
 - Set `target` to a number or a vector of caps. For the v89 a16 comparison, use the same 18 GB accounting scope.
@@ -27557,11 +27560,18 @@ Set these fields in `v89-rco.json`.
   A fixed group has one valid candidate. `rco_linear` then materializes only that candidate and emits a zero candidate
   gradient without running candidate products, so fixed-only accumulation windows still compose with free windows.
   The run refuses a search in which every group is fixed.
-- Set optional `factory_pins` to a mapping of the teacher and window pins that the factory reads. The receipt records it.
   In soft mode the second argument is `None`. Return a scalar loss or `(student_logits, teacher, mask)` for each window.
   Use full logits or `RCOTopKTeacher`. For cached log probabilities, call `rco_kl_loss` with `teacher_is_log_probs=True`.
   The provider must use resident, prefetched inputs and refuse missing data.
   Each linear operation releases one materialized candidate before it requests the next one.
+- Set optional `factory_pins` to an object with nonempty teacher and window names. Each value must be a file pin.
+
+The same pin rules apply to `catalog`, `warm_start`, `plan`, `caps` and each entry in `factory_pins`.
+Each pin has only `path`, `sha256` and an optional nonnegative integer `byte_count`. Use 64 lowercase hex digits for SHA-256.
+Use a nonempty path without padding, control characters, Unicode format characters, line or paragraph separators, or `..` components.
+Relative paths, including `--plan` and `--caps`, start in the directory of the resolved spec file.
+For a spec symlink, use its target directory.
+The runner verifies the digest and optional size of each file it reads. The factory verifies its own files.
 
 The allocator DP uses exact common units when they fit (`exact_single_dp`). Otherwise it rounds each extra charge up to a bin
 (`binned_single_dp` when no further upgrade fits or improves score). Each upgraded group can then lose up to one bin. A greedy
@@ -27573,15 +27583,37 @@ The catalog prices each group independently. PACT also charges fixed bytes, shar
 `catalog_from_plan` converts a PACT plan in which each block prices one member. Each option carries its wire bytes or
 resident bytes per rank, plus the first-use items that only its block needs. `offset` holds the fixed items: subtract it
 from the caps. It refuses blocks with more than one member and priced items that two blocks share.
-Pass `plan=` and `caps=` to `run_rco_campaign` to re-price the rounded assignment with `price_assignment` before any write.
-The run refuses a missing group or any exceeded cap. The command line cannot supply a plan, so its receipt records
-`repricing_verified: false`. Call `run_rco_campaign` from Python to re-price.
+
+To re-price the rounded assignment, pass `plan=` and `caps=` to `run_rco_campaign` or set `plan` and `caps` in the spec.
+Pin the JSON plan from `priced_plan_to_json` (schema `prismaquant.pact_priced_plan.v1`). Supply positive integers for `ticks_per_ms` and `loss_scale` from the same bound problem.
+The plan stores each phase weight as an integer numerator and denominator.
+Pin the JSON caps file or set `caps` to the object from `caps_to_json`. Supply `wire`, `resident`, `placement`, `latency` and the plan's `ticks_per_ms`.
+Use bytes for wire and each rank, and integer ticks for latency. Set an unused rank vector to `null`.
+The caps object can include `schema` with value `prismaquant.pact_caps.v1`.
+Both commands accept `--plan PATH --plan-sha256 SHA256` and `--caps PATH --caps-sha256 SHA256`.
+To supply caps without a file, use `--wire-cap-bytes N --latency-cap-ticks N --ticks-per-ms N`.
+Use `--resident-cap-bytes N[,N...]` and `--placement-cap-bytes N[,N...]` for optional limits in rank order.
+Use ASCII digits. Only the latency cap accepts a leading minus sign.
+Supply each input once. Supply both the plan and caps or omit both.
+With Python objects for both, the two scales default to 1. With a Python plan and JSON caps, supply `ticks_per_ms` explicitly.
+Each supplied scale must match the pinned plan. A change to the latency cap can change the tick scale without changing the scope.
+The catalog must have the same nonempty `scope_digest` as the plan.
+Before the factory runs, the runner checks the groups, valid formats and tick scale.
+For independent blocks, all valid prices and any supplied `offset` must match one projection of the plan.
+Use wire bytes, resident bytes in rank order, or wire bytes followed by resident bytes.
+Each block must have a joint option after fixed groups restrict the mask.
+The runner refuses a wire cap below the fixed charges plus the smallest allowed wire price of each block.
+Before publication, `price_assignment` checks coverage and the runner refuses any exceeded cap.
+Without a plan the receipt records `repricing_verified: false`.
+
 `assignment.json` maps each group to its format. `rco_receipt.json` (schema `prismaquant.pact_rco.receipt.v2`) records the
 input pins, configuration, step data and final cost.
 It also records `rounding_mode`, `unused_budget` and the unused budget before the fill (`dp_unused_budget`), both from exact integers.
-It records the re-priced totals, the Git commit, the factory name, the device and the torch version.
+It records `catalog_scope_digest`, `plan_scope_digest`, `plan_ticks_per_ms`, `plan_loss_scale`, `plan_caps` (including `ticks_per_ms`) and `repriced_totals`.
+`plan_sha256` identifies the canonical JSON plan with both scales, including for Python plans. Absent values are `null`.
+`pins` includes the plan and caps only for pinned files. The receipt also records the Git commit, factory name, device and torch version.
 In a container the commit comes from `PRISMAQUANT_IDENTITY_GIT_COMMIT`.
-The run writes both files in a temporary directory next to `output` and then renames it. `output` must be absent or empty.
+The run writes both files in a temporary directory next to `output` and then renames it.
 The backward pass multiplies BF16 and FP16 terms of each candidate gradient in FP32 and sums them in FP64.
 Measure paired completion KL on the same 64 held-out windows for this assignment, v89 a16 at 18 GB and `pilot_assignment.json`.
 Keep the calibration, sequence length, teacher, cache policy and parameter population fixed.
@@ -27887,10 +27919,10 @@ mount gives. Tessera's digest cache records a shard only after its ctime is olde
 than the cache's quiescence window (300 s). Start one arm when that window has
 passed after `body-view`; it records the digests. Arms that start after it has
 hashed the body reuse them; arms that start together each hash it. `arm-view`
-composes the body export index with the shared BF16 shard index. Its OCI file
-mounts present flat, read-only regular files to the native loader. Pin the view's
-`mounts.json` as `checkpoint_mounts` in the export or serve job. Each OCI
-descriptor binds the index, configuration and every shard at its checkpoint name.
+combines the body export index with the shared BF16 shard index. Pin the view's
+`mounts.json` as `checkpoint_mounts`. For exports with shared files, Stage 2 and
+Stage 4 mount each file read-only at its name under `/pact-view/checkpoint`
+inside the container. Other exports mount the host checkpoint directory read-only at its own path.
 For a quantized body, `arm-view` reads the exporter's pinned `export_binding`.
 This also covers a single exported shard without an index.
 
@@ -35696,10 +35728,12 @@ Both cache fills and the exporter use `native_render_codec.compute_nvfp4_joint_g
 - **What the DP receives (PQ #1552).** A family's name grammar is answered
   by its plugin through `format_registry`: `promotion_class_for` (what a
   serving unit's members must share; a registry format is its own class),
-  `is_whole_group_option`, `whole_group_option_name`, `fused_signature_for`
+  `is_whole_group_option`, `whole_group_option_namer`, `fused_signature_for`
   and `parse_family_rung` (raising on an illegal rung of a family-shaped
   name), from the family hooks `promotion_class`, `is_group_option`,
-  `group_option_name`, `fused_signature` and `parse_format_name`.
+  `group_option_namer`, `fused_signature` and `parse_format_name`.
+  The fold binds the naming function once per family and shared signature.
+  `whole_group_option_name` uses the same hook for a single index.
   Candidate admission uses the family hooks `rung_admission` and
   `menu_mode_in_force`, and the shard gate `tensor_parallel_applicability`.
   No hook or registry function reuses the name of the lane function it
@@ -38831,9 +38865,11 @@ and sha256. A same-box read (below) checks the size and the sha256 of every
 byte it reads. A new attempt writes into a new spool namespace and never
 opens a previous attempt's files, and PrismaBuild discards an unacknowledged
 group when it retires the namespace. A crash that tears a local file
-therefore fails a check; it never lands. Every other writer of an exact
-entry, and a spool-less owner, still fsyncs file and directory. On Stage B
-row 029, the fsyncs were about 50 s of the writer's 105 s.
+therefore fails a check; it never lands. Every other exact writer syncs
+each file before linking it. Only unpublished working generations without
+produced output defer the directory sync. They verify and sync the entry
+directory once before a checkpoint names their entries. On Stage B row
+029, the fsyncs were about 50 s of the writer's 105 s.
 
 **Reads.** `StreamedBoundaryArtifacts.prefetch` splits a window's
 references into the ones this box holds and the rest. The held ones are read

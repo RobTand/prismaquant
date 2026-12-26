@@ -1,11 +1,15 @@
 //! Exact prices for the continuous menu relaxation and conditional suffix bounds.
 use crate::{
     integer::{Values, Z, ZERO, plus, zeros},
-    model::{Fold, Mask, maxima, minima},
+    model::{Digits, Fold, Mask, Pricing, maxima, minima},
 };
 use indexmap::{IndexMap, IndexSet};
-use num::{BigInt as I, BigRational as Q, Integer, One, Signed, ToPrimitive, Zero};
-use std::collections::HashSet;
+use num::{BigInt as I, BigRational as Q, Integer, One, Signed, Zero};
+use std::{
+    cmp::{Ordering, Reverse},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
+};
 
 type Weights = Vec<Q>;
 fn dot(a: &[Q], b: &[Q]) -> Q {
@@ -51,11 +55,36 @@ fn limited(value: Q) -> Q {
     }
 }
 
+// Hull slopes strictly decrease. Repair considers only positive cuts.
+// Keep these positive-denominator ratios unreduced until a price is selected.
+#[derive(Clone, Debug)]
+struct Fraction(Z, Z);
+impl Fraction {
+    fn zero() -> Self {
+        Self(ZERO, Z::Small(1))
+    }
+}
+impl Ord for Fraction {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (&self.0 * &other.1).cmp(&(&other.0 * &self.1))
+    }
+}
+impl PartialOrd for Fraction {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for Fraction {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for Fraction {}
+
 struct Relaxation<'a> {
-    // Integer columns are [loss, capped resources in axis order].
-    menus: Vec<Vec<Vec<I>>>,
+    axes: &'a [usize],
     fold: &'a Fold<'a>,
-    capacities: Vec<I>,
+    capacities: Values,
     active: Vec<usize>,
     records: IndexMap<Weights, (Q, Vec<usize>)>,
     seeds: IndexSet<Vec<usize>>,
@@ -65,87 +94,75 @@ impl Relaxation<'_> {
         if let Some((_, c)) = self.records.get(w) {
             return c.clone();
         }
-        let (den, k) = coefficients(w);
-        let mut value = I::zero();
-        let mut chosen = Vec::new();
-        for (i, menu) in self.menus.iter().enumerate() {
+        let linear = Dual::linear(self.axes, &self.capacities, w);
+        let mut value = &ZERO - &linear.cap;
+        let mut chosen = Vec::with_capacity(self.fold.menus.len());
+        for menu in &self.fold.menus {
             let (v, _, a) = menu
                 .iter()
                 .enumerate()
-                .map(|(a, o)| {
-                    (
-                        &den * &o[0] + k.iter().zip(&o[1..]).map(|(k, z)| k * z).sum::<I>(),
-                        &self.fold.menus[i][a].code,
-                        a,
-                    )
-                })
+                .map(|(a, o)| (linear.value(&o.sums), &o.code, a))
                 .min()
                 .unwrap();
-            value += v;
+            value = &value + &v;
             chosen.push(a);
         }
-        value -= k
-            .iter()
-            .zip(&self.capacities)
-            .map(|(w, c)| w * c)
-            .sum::<I>();
         self.seeds.insert(chosen.clone());
-        self.records
-            .insert(w.clone(), (Q::new(value, den), chosen.clone()));
+        self.records.insert(
+            w.clone(),
+            (Q::new(value.big(), linear.den.big()), chosen.clone()),
+        );
         chosen
     }
     fn axis_price(&mut self, weights: &Weights, j: usize) -> Weights {
         let mut w = weights.clone();
         w[j] = Q::zero();
-        let (den, k) = coefficients(&w);
+        let linear = Dual::linear(self.axes, &self.capacities, &w);
         let mut changes = Vec::new();
-        let mut used = I::zero();
-        for m in &self.menus {
-            let mut lines: Vec<_> = m
-                .iter()
-                .map(|o| {
-                    (
-                        -&o[j + 1],
-                        &den * &o[0] + k.iter().zip(&o[1..]).map(|(k, v)| k * v).sum::<I>(),
-                    )
-                })
-                .collect();
-            lines.sort();
-            let mut hull: Vec<(I, I, Q)> = Vec::new();
-            for (neg, base) in lines {
-                let slope = -neg;
+        let mut used = ZERO;
+        let mut lines = Vec::new();
+        let mut hull: Vec<(&Z, Z, Fraction)> = Vec::new();
+        for m in &self.fold.menus {
+            lines.extend(
+                m.iter()
+                    .map(|o| (Reverse(&o.sums[self.axes[j]]), linear.value(&o.sums))),
+            );
+            lines.sort_unstable();
+            hull.clear();
+            for (Reverse(slope), base) in lines.drain(..) {
                 if hull.last().is_some_and(|l| l.0 == slope) {
                     continue;
                 }
-                let mut start = Q::zero();
+                let mut start = Fraction::zero();
                 while let Some((old, prev, at)) = hull.last() {
-                    start = Q::new(&base - prev, &den * (old - &slope));
+                    start = Fraction(&base - prev, &linear.den * &(*old - slope));
                     if &start > at {
                         break;
                     }
                     hull.pop();
                 }
                 if hull.is_empty() {
-                    start = Q::zero();
+                    start = Fraction::zero();
                 }
                 hull.push((slope, base, start));
             }
-            used += &hull[0].0;
-            changes.extend(hull.windows(2).map(|p| (p[1].2.clone(), &p[1].0 - &p[0].0)));
+            used = &used + hull[0].0;
+            changes.extend(hull.windows(2).map(|p| (p[1].2.clone(), p[1].0 - p[0].0)));
         }
-        changes.sort();
-        let mut price = Q::zero();
+        changes.sort_unstable();
+        let mut price = Fraction::zero();
         for (at, delta) in changes {
             if used <= self.capacities[j] {
                 break;
             }
             price = at;
-            used += delta;
+            used = &used + &delta;
         }
-        w[j] = if k.iter().any(|z| !z.is_zero()) {
-            limited(price)
-        } else {
+        let price = Q::new(price.0.big(), price.1.big());
+        w[j] = if linear.terms.is_empty() {
             price
+        } else {
+            limited(price)
         };
         self.evaluate(&w);
         w
@@ -177,17 +194,18 @@ impl Relaxation<'_> {
                 }
                 let selected = self.evaluate(&w);
                 let sum = |j: usize| {
-                    self.menus
+                    self.fold
+                        .menus
                         .iter()
                         .zip(&selected)
-                        .map(|(m, k)| &m[*k][j])
-                        .sum::<I>()
+                        .fold(ZERO, |total, (m, k)| &total + &m[*k].sums[j])
+                        .big()
                 };
                 let mut col = vec![Q::one()];
                 col.extend(
                     self.active
                         .iter()
-                        .map(|&a| Q::from_integer(sum(a + 1) - &self.capacities[a])),
+                        .map(|&a| Q::from_integer(sum(self.axes[a]) - self.capacities[a].big())),
                 );
                 let cost = Q::from_integer(sum(0));
                 if cost >= dot(&col, &shadow) {
@@ -222,25 +240,35 @@ impl Relaxation<'_> {
         let zero = vec![Q::zero(); self.capacities.len()];
         let active = self.active.clone();
         if !active.is_empty() {
-            let factors = units(active.iter().map(|&j| &self.capacities[j] - low[j].big()));
-            let terms: Vec<_> = active.iter().copied().zip(factors).collect();
+            let factors = units(
+                active
+                    .iter()
+                    .map(|&j| (&self.capacities[j] - &low[j]).big()),
+            );
+            let terms: Vec<_> = active
+                .iter()
+                .map(|&j| self.axes[j])
+                .zip(factors.into_iter().map(Z::from))
+                .collect();
             for selected in terms
                 .iter()
                 .map(std::slice::from_ref)
                 .chain(std::iter::once(terms.as_slice()))
             {
                 let seed = self
+                    .fold
                     .menus
                     .iter()
-                    .enumerate()
-                    .map(|(i, m)| {
+                    .map(|m| {
                         m.iter()
                             .enumerate()
                             .map(|(a, o)| {
                                 (
-                                    selected.iter().map(|(j, k)| k * &o[j + 1]).sum::<I>(),
-                                    &o[0],
-                                    &self.fold.menus[i][a].code,
+                                    selected
+                                        .iter()
+                                        .fold(ZERO, |v, (j, k)| &v + &(k * &o.sums[*j])),
+                                    &o.sums[0],
+                                    &o.code,
                                     a,
                                 )
                             })
@@ -303,109 +331,179 @@ impl Relaxation<'_> {
     }
 }
 
-// One greedy step cuts the capped excess at the least loss per unit, ties to (after, block, code,
-// option). `exact` states that rule in rationals. `fast` ranks the same candidates in i128 and f64,
-// then decides in rationals every candidate the floats cannot separate, so both pick the same move.
+// A tournament over menus. Each subtree bounds the size of any move on
+// each axis. Outside those bounds the cut is constant, even as gaps move.
+type Rank<'a> = (Fraction, Reverse<Z>, usize, &'a Digits, usize);
+// Equal resource menus share the cut for each (old, new) pair.
+type Moves = BTreeMap<(usize, usize), BTreeSet<(Z, usize)>>;
 struct Repair<'a> {
+    chosen: Vec<usize>,
+    group: Vec<usize>,
+    leaves: Vec<(usize, Option<Moves>)>,
     fold: &'a Fold<'a>,
-    axes: Vec<usize>,
-    factors: Vec<I>,
-    table: Option<Table>,
-    scale: Option<Vec<f64>>,
+    axes: &'a [usize],
+    factors: Values,
+    spread: Vec<Values>,
+    winner: Vec<Option<Rank<'a>>>,
+    gaps: Values,
 }
-
-// Option losses and capped axis sums in option order, all within BOUND. Block i owns
-// options start[i]..start[i + 1]. A sum of three such values cannot leave i128.
-struct Table {
-    start: Vec<usize>,
-    loss: Vec<i128>,
-    sums: Vec<i128>,
-    width: usize,
-    // Per axis: the largest sum minus the smallest, the most any move can add.
-    spread: Vec<i128>,
-}
-const BOUND: u128 = 1 << 124;
-
-// A float sum of k <= 1000 rounded products of `float` values is within (k + 8) * 2^-53 < 1e-12
-// of its terms' size.
-const SLACK: f64 = 1e-12;
-
-// Within 6 * 2^-53 of x. A plain i128 cast calls a slow software routine.
-fn float(x: i128) -> f64 {
-    match i64::try_from(x) {
-        Ok(v) => v as f64,
-        Err(_) => (x >> 64) as i64 as f64 * 18_446_744_073_709_551_616.0 + x as u64 as f64,
-    }
-}
-
-fn small(z: &Z) -> Option<i128> {
-    match z {
-        Z::Small(n) if n.unsigned_abs() <= BOUND => Some(*n),
-        _ => None,
-    }
-}
-
-impl Table {
-    fn new(fold: &Fold, axes: &[usize]) -> Option<Self> {
-        let mut t = Table {
-            start: vec![0],
-            loss: vec![],
-            sums: vec![],
-            width: axes.len(),
-            spread: vec![],
-        };
-        for menu in &fold.menus {
-            for o in menu {
-                t.loss.push(small(&o.sums[0])?);
-                for &j in axes {
-                    t.sums.push(small(&o.sums[j])?);
-                }
-            }
-            t.start.push(t.loss.len());
-        }
-        t.spread = (0..t.width)
-            .map(|j| {
-                let column = || t.sums.iter().skip(j).step_by(t.width);
-                column().max().unwrap_or(&0) - column().min().unwrap_or(&0)
-            })
-            .collect();
-        (axes.len() <= 1000).then_some(t)
-    }
-    fn row(&self, o: usize) -> &[i128] {
-        &self.sums[o * self.width..(o + 1) * self.width]
-    }
-}
-
 impl<'a> Repair<'a> {
-    fn new(fold: &'a Fold<'a>, axes: &[usize], room: &[Z]) -> Self {
-        let factors = units(room.iter().map(Z::big));
-        let scale = factors
-            .iter()
-            .map(|k| k.to_f64().filter(|x| x.is_finite() && *x > 0.0))
-            .collect();
+    fn new(fold: &'a Fold<'a>, axes: &'a [usize], room: &[Z]) -> Self {
+        let mut classes = BTreeMap::new();
+        let mut group = Vec::new();
+        let mut leaves = Vec::new();
+        for (i, m) in fold.menus.iter().enumerate() {
+            let key: Vec<_> = m.iter().map(|o| &o.sums[1..]).collect();
+            let id = *classes.entry(key).or_insert(leaves.len());
+            if id == leaves.len() {
+                leaves.push((i, None));
+            } else {
+                leaves[id].1 = Some(Moves::new());
+            }
+            group.push(id);
+        }
+        let n = leaves.len().next_power_of_two();
+        let mut spread = vec![zeros(axes.len()); 2 * n];
+        // Folded prices are nonnegative. A minimum bound of one also
+        // detects a change of feasibility when an axis has zero spread.
+        for (s, &(i, _)) in spread[n..].iter_mut().zip(&leaves) {
+            let high = maxima(fold.menus[i].iter().map(|o| &o.sums));
+            *s = axes
+                .iter()
+                .map(|&j| high[j].clone().max(Z::Small(1)))
+                .collect();
+        }
+        for i in (1..n).rev() {
+            spread[i] = maxima(spread[2 * i..2 * i + 2].iter());
+        }
         Self {
             fold,
-            axes: axes.to_vec(),
-            factors,
-            table: Table::new(fold, axes),
-            scale,
+            group,
+            leaves,
+            chosen: vec![],
+            axes,
+            spread,
+            gaps: Values::new(),
+            winner: vec![None; 2 * n],
+            factors: units(room.iter().map(Z::big))
+                .into_iter()
+                .map(Z::from)
+                .collect(),
         }
     }
 
-    // The excess the move from `base` to `sums` removes: sum of factor * (max(g, 0) - max(g + sums - base, 0)).
-    fn cut(&self, gaps: &[i128], sums: &[i128], base: &[i128]) -> I {
-        let pos = |v: I| v.max(I::zero());
-        (gaps.iter().zip(sums).zip(base).zip(&self.factors))
-            .map(|(((&g, &s), &b), k)| (pos(I::from(g)) - pos(I::from(g) + s - b)) * k)
-            .sum()
+    fn update(&mut self, i: usize, old: usize, add: bool) {
+        let Some(moves) = &mut self.leaves[self.group[i]].1 else {
+            return;
+        };
+        let menu = &self.fold.menus[i];
+        for (a, o) in menu.iter().enumerate().filter(|(a, _)| *a != old) {
+            let key = (&o.sums[0] - &menu[old].sums[0], i);
+            let set = moves.entry((old, a)).or_default();
+            if add {
+                set.insert(key);
+            } else {
+                set.remove(&key);
+                if set.is_empty() {
+                    moves.remove(&(old, a));
+                }
+            }
+        }
     }
 
+    fn best(&self, id: usize, gaps: &[Z]) -> Option<Rank<'a>> {
+        let feasible = gaps.iter().all(|g| g <= &ZERO);
+        let rank = |i: usize, a: usize| {
+            let menu = &self.fold.menus[i];
+            if a == self.chosen[i] {
+                return None;
+            }
+            let base = &menu[self.chosen[i]].sums;
+            let o = &menu[a];
+            let loss = &o.sums[0] - &base[0];
+            let after = |g: &Z, j: usize| g + &(&o.sums[j] - &base[j]);
+            let cut = if feasible {
+                if loss >= ZERO || gaps.iter().zip(self.axes).any(|(g, &j)| after(g, j) > ZERO) {
+                    return None;
+                }
+                Z::Small(1)
+            } else {
+                gaps.iter()
+                    .zip(self.axes)
+                    .zip(&self.factors)
+                    .fold(ZERO, |v, ((g, &j), k)| {
+                        let d = g.max(&ZERO) - &after(g, j).max(ZERO);
+                        if d == ZERO { v } else { &v + &(&d * k) }
+                    })
+            };
+            (cut > ZERO).then(|| (Fraction(loss, cut.clone()), Reverse(cut), i, &o.code, a))
+        };
+        let (i, moves) = &self.leaves[id];
+        if let Some(moves) = moves {
+            moves
+                .iter()
+                .filter_map(|(&(_, a), set)| rank(set.first()?.1, a))
+                .min()
+        } else {
+            (0..self.fold.menus[*i].len())
+                .filter_map(|a| rank(*i, a))
+                .min()
+        }
+    }
+
+    fn refresh(&mut self, node: usize, lo: usize, hi: usize, dirty: usize, gaps: &[Z]) {
+        if lo >= self.leaves.len() {
+            return;
+        }
+        if !(lo..hi).contains(&dirty)
+            && !self.gaps.is_empty()
+            && self
+                .gaps
+                .iter()
+                .zip(gaps)
+                .zip(&self.spread[node])
+                .all(|((a, b), s)| a == b || a.min(b) >= s || a.max(b) <= &(&ZERO - s))
+        {
+            return;
+        }
+        self.winner[node] = if hi == lo + 1 {
+            self.best(lo, gaps)
+        } else {
+            let mid = (lo + hi) / 2;
+            self.refresh(node * 2, lo, mid, dirty, gaps);
+            self.refresh(node * 2 + 1, mid, hi, dirty, gaps);
+            let children = &self.winner[2 * node..2 * node + 2];
+            children.iter().flatten().min().cloned()
+        };
+    }
+
+    fn fast(&mut self, gaps: &[Z], chosen: &[usize], dirty: usize) -> Option<(usize, usize)> {
+        if self.gaps.is_empty() {
+            self.leaves
+                .iter_mut()
+                .filter_map(|l| l.1.as_mut())
+                .for_each(Moves::clear);
+            for (i, &a) in chosen.iter().enumerate() {
+                self.update(i, a, true);
+            }
+            self.chosen = chosen.to_vec();
+        } else if self.chosen[dirty] != chosen[dirty] {
+            self.update(dirty, self.chosen[dirty], false);
+            self.update(dirty, chosen[dirty], true);
+            self.chosen[dirty] = chosen[dirty];
+        }
+        self.refresh(1, 0, self.winner.len() / 2, self.group[dirty], gaps);
+        self.gaps = Values::from_iter(gaps.iter().cloned());
+        self.winner[1].as_ref().map(|&(_, _, i, _, a)| (i, a))
+    }
+
+    #[cfg(test)]
     fn exact(&self, gaps: &[Z], chosen: &[usize]) -> Option<(usize, usize)> {
         let f = self.fold;
         let excess: I = gaps
             .iter()
             .zip(&self.factors)
-            .map(|(g, k)| g.max(&ZERO).big() * k)
+            .map(|(g, k)| g.max(&ZERO).big() * k.big())
             .sum();
         let mut best = None;
         for (i, (menu, &old)) in f.menus.iter().zip(chosen).enumerate() {
@@ -413,9 +511,9 @@ impl<'a> Repair<'a> {
             for (a, o) in menu.iter().enumerate() {
                 let after: I = gaps
                     .iter()
-                    .zip(&self.axes)
+                    .zip(self.axes)
                     .zip(&self.factors)
-                    .map(|((g, &j), k)| (&(g + &o.sums[j]) - &base[j]).max(ZERO).big() * k)
+                    .map(|((g, &j), k)| (&(g + &o.sums[j]) - &base[j]).max(ZERO).big() * k.big())
                     .sum();
                 let loss = (&o.sums[0] - &base[0]).big();
                 let merit = if after < excess {
@@ -433,108 +531,6 @@ impl<'a> Repair<'a> {
         }
         best.map(|(_, _, i, _, a)| (i, a))
     }
-
-    // None asks for the exact rule: a price outside BOUND or a factor outside f64.
-    fn fast(&self, gaps: &[Z], chosen: &[usize]) -> Option<Option<(usize, usize)>> {
-        let t = self.table.as_ref()?;
-        let g: Vec<i128> = gaps.iter().map(small).collect::<Option<_>>()?;
-        let code = |i: usize, a: usize| &self.fold.menus[i][a].code;
-        // An axis that no move can take over its cap has no excess and cuts none.
-        let live: Vec<usize> = (0..t.width).filter(|&j| g[j] + t.spread[j] > 0).collect();
-        let blocks =
-            || (0..chosen.len()).map(|i| (i, t.start[i], t.start[i + 1], t.start[i] + chosen[i]));
-        if g.iter().all(|&x| x <= 0) {
-            // Feasible: only a move that stays within every cap and lowers the loss qualifies.
-            let mut best: Option<(i128, usize, usize)> = None;
-            for (i, first, end, old) in blocks() {
-                let base = t.row(old);
-                for o in first..end {
-                    let (loss, a) = (t.loss[o] - t.loss[old], o - first);
-                    let fits = || live.iter().all(|&j| g[j] + t.row(o)[j] - base[j] <= 0);
-                    let wins = |(l, bi, ba): (i128, usize, usize)| {
-                        (loss, i)
-                            .cmp(&(l, bi))
-                            .then_with(|| code(i, a).cmp(code(bi, ba)))
-                            .then(a.cmp(&ba))
-                            .is_lt()
-                    };
-                    if loss < 0 && fits() && best.is_none_or(wins) {
-                        best = Some((loss, i, a));
-                    }
-                }
-            }
-            return Some(best.map(|(_, i, a)| (i, a)));
-        }
-        let scale = self.scale.as_ref()?;
-        let over: Vec<i128> = g.iter().map(|&x| x.max(0)).collect();
-        let mut band = Vec::new();
-        let mut ceiling = f64::INFINITY;
-        for (i, first, end, old) in blocks() {
-            let base = t.row(old);
-            for o in first..end {
-                let (mut cut, mut size) = (0f64, 0f64);
-                let row = t.row(o);
-                for &j in &live {
-                    let r = over[j] - (g[j] + row[j] - base[j]).max(0);
-                    if r != 0 {
-                        let term = scale[j] * float(r);
-                        cut += term;
-                        size += term.abs();
-                    }
-                }
-                // No axis moves, so after == excess.
-                if size == 0.0 {
-                    continue;
-                }
-                let err = size * SLACK;
-                if !err.is_finite() {
-                    return None;
-                }
-                let (exact, cut, rel) = if cut.abs() > err * 1e6 {
-                    if cut < 0.0 {
-                        continue;
-                    }
-                    (None, cut, err / cut)
-                } else {
-                    let x = self.cut(&g, t.row(o), base);
-                    if !x.is_positive() {
-                        continue;
-                    }
-                    let v = x.to_f64().filter(|v| v.is_finite())?;
-                    (Some(x), v, SLACK)
-                };
-                let loss = t.loss[o] - t.loss[old];
-                let merit = float(loss) / cut;
-                let width = merit.abs() * (2.0 * rel + SLACK);
-                if !(merit + width).is_finite() {
-                    return None;
-                }
-                // The ceiling only falls, so a candidate above it now stays above it.
-                if merit - width <= ceiling {
-                    ceiling = ceiling.min(merit + width);
-                    band.push((merit - width, i, o, loss, exact));
-                }
-            }
-        }
-        let excess: I = g
-            .iter()
-            .zip(&self.factors)
-            .map(|(&g, k)| I::from(g.max(0)) * k)
-            .sum();
-        Some(
-            band.into_iter()
-                .filter(|c| c.0 <= ceiling)
-                .map(|(_, i, o, loss, exact)| {
-                    let cut = exact
-                        .unwrap_or_else(|| self.cut(&g, t.row(o), t.row(t.start[i] + chosen[i])));
-                    let after = &excess - &cut;
-                    let a = o - t.start[i];
-                    (Q::new(I::from(loss), cut), after, i, code(i, a), a)
-                })
-                .min()
-                .map(|(.., i, _, a)| (i, a)),
-        )
-    }
 }
 
 struct Dual {
@@ -549,7 +545,7 @@ impl Dual {
             .iter()
             .fold(&self.den * &s[0], |v, (j, k)| &v + &(k * &s[*j]))
     }
-    fn new(f: &Fold, axes: &[usize], room: &[Z], w: &Weights) -> Self {
+    fn linear(axes: &[usize], room: &[Z], w: &Weights) -> Self {
         let (den, k) = coefficients(w);
         let cap: Z = k
             .iter()
@@ -563,13 +559,21 @@ impl Dual {
             .filter(|(_, k)| !k.is_zero())
             .map(|(&j, k)| (j, Z::from(k.clone())))
             .collect();
-        let mut d = Self {
+        Self {
             den: den.into(),
             terms,
             cap,
-            suffix: vec![vec![]; f.menus.len() + 1],
-        };
-        let time: Z = k[1].clone().into();
+            suffix: vec![],
+        }
+    }
+    fn new(f: &Fold, axes: &[usize], room: &[Z], w: &Weights) -> Self {
+        let mut d = Self::linear(axes, room, w);
+        d.suffix = vec![vec![]; f.menus.len() + 1];
+        let time = d
+            .terms
+            .iter()
+            .find(|t| t.0 == 2)
+            .map_or(ZERO, |t| t.1.clone());
         let n = f.menus.len();
         d.suffix[n] = f.edge_work[n].iter().map(|r| &time * &r[0]).collect();
         for i in (0..n).rev() {
@@ -633,7 +637,7 @@ impl<'a> Bounds<'a> {
                 .iter()
                 .fold(unpaid[i + 1].clone(), |s, o| s | &o.needs);
         }
-        let peaks = maxima(f.menus.iter().flatten().map(|o| &o.peaks));
+        let peaks = maxima(f.req.blocks.iter().flatten().map(|o| &o.peaks));
         let mut s = Self {
             fold: f,
             axes,
@@ -663,33 +667,20 @@ impl<'a> Bounds<'a> {
     }
     fn refine(&mut self) {
         let f = self.fold;
-        let caps: Vec<_> = self
+        let caps: Values = self
             .axes
             .iter()
             .zip(&self.room)
-            .map(|(&j, r)| (r - &f.seed[j]).big())
+            .map(|(&j, r)| r - &f.seed[j])
             .collect();
         let active = self
             .axes
             .iter()
             .enumerate()
-            .filter_map(|(i, &j)| (self.high[0][j].big() > caps[i]).then_some(i))
-            .collect();
-        let menus = f
-            .menus
-            .iter()
-            .map(|m| {
-                m.iter()
-                    .map(|o| {
-                        std::iter::once(o.sums[0].big())
-                            .chain(self.axes.iter().map(|&j| o.sums[j].big()))
-                            .collect()
-                    })
-                    .collect()
-            })
+            .filter_map(|(i, &j)| (self.high[0][j] > caps[i]).then_some(i))
             .collect();
         let mut lp = Relaxation {
-            menus,
+            axes: &self.axes,
             fold: f,
             capacities: caps,
             active,
@@ -703,80 +694,123 @@ impl<'a> Bounds<'a> {
             clock = std::time::Instant::now();
         };
         let weights = lp.prices(&low, &self.high[0][0]);
+        drop(lp.records);
         lap(&mut self.phases[0]);
         self.duals = weights
             .iter()
             .map(|w| Dual::new(f, &self.axes, &self.room, w))
             .collect();
         lap(&mut self.phases[1]);
-        let repair = Repair::new(f, &self.axes, &self.room);
-        let mut seen = HashSet::new();
-        let mut best_seed = f.case.baseline.clone();
-        for mut chosen in lp.seeds {
+        let inactive = lp.active.is_empty();
+        let pairs = f.menus.len() > 1 && lp.active.len() >= 2;
+        // A fingerprint only selects candidates. Replay the recorded moves
+        // before declaring a cycle, including matches between different seeds.
+        let fingerprint = |i: usize, a: usize| {
+            let mut h = DefaultHasher::new();
+            (i, a).hash(&mut h);
+            h.finish()
+        };
+        let mut seen = HashMap::<u64, smallvec::SmallVec<[(usize, usize); 1]>>::new();
+        let mut edits = vec![Vec::<(usize, usize)>::new(); lp.seeds.len()];
+        let replay = |s: usize, steps: usize, edits: &[Vec<(usize, usize)>]| {
+            let mut v = lp.seeds[s].clone();
+            for &(i, a) in &edits[s][..steps] {
+                v[i] = a;
+            }
+            v
+        };
+        let mut best_seed = None;
+        let mut repair = Repair::new(f, &self.axes, &self.room);
+        for (s, seed) in lp.seeds.iter().enumerate() {
+            let mut price = Pricing::new(f, seed);
+            if inactive && f.gaps(&price.vector).iter().all(|g| g <= &ZERO) {
+                // The only seed already attains the unconstrained minimum.
+                self.admit(&price.vector);
+                lap(&mut self.phases[2]);
+                return;
+            }
+            let mut hash = seed
+                .iter()
+                .enumerate()
+                .fold(0, |h, (i, &a)| h ^ fingerprint(i, a));
+            repair.gaps.clear();
+            let mut dirty = 0;
             for step in 0..=2 * f.menus.len() {
-                if !seen.insert(chosen.clone()) {
+                let candidates = seen.entry(hash).or_default();
+                if candidates
+                    .iter()
+                    .any(|&(t, n)| replay(t, n, &edits) == price.chosen)
+                {
                     break;
                 }
-                let vector = f.price(&chosen).vector;
-                let previous = self.incumbent.clone();
-                self.admit(&vector);
-                if self.incumbent != previous {
-                    best_seed = Some(chosen.clone());
+                candidates.push((s, step));
+                let gaps = f.gaps(&price.vector);
+                if gaps.iter().all(|g| g <= &ZERO)
+                    && self.incumbent.as_ref().is_none_or(|v| &price.vector[0] < v)
+                {
+                    self.incumbent = Some(price.vector[0].clone());
+                    best_seed = Some((s, step));
                 }
                 if step == 2 * f.menus.len() {
                     break;
                 }
-                let gaps = f.gaps(&vector);
-                let next = repair.fast(&gaps, &chosen);
-                match next.unwrap_or_else(|| repair.exact(&gaps, &chosen)) {
-                    Some((i, a)) => chosen[i] = a,
-                    None => break,
-                }
+                let Some((i, a)) = repair.fast(&gaps, &price.chosen, dirty) else {
+                    break;
+                };
+                let old = price.chosen[i];
+                dirty = i;
+                price.change(f, i, a);
+                hash ^= fingerprint(i, old) ^ fingerprint(i, a);
+                edits[s].push((i, a));
             }
         }
+        let chosen = best_seed
+            .map(|(s, n)| replay(s, n, &edits))
+            .or_else(|| f.case.baseline.clone());
         lap(&mut self.phases[2]);
-        if f.menus.len() > 1
-            && lp.active.len() >= 2
-            && let Some(chosen) = best_seed
-        {
-            self.repair_pairs(chosen);
+        if let Some(mut seed) = chosen {
+            if pairs {
+                seed = self.repair_pairs(seed);
+            }
+            self.incumbent = None;
+            self.admit(&f.price(&seed).vector);
         }
         lap(&mut self.phases[3]);
     }
 
-    // A pair can exchange scarce resources even when neither single change fits.
-    // Only a feasible signed reprice can lower the incumbent used by the proof.
-    fn repair_pairs(&mut self, mut chosen: Vec<usize>) {
+    // Updating only the two changed menus preserves the loss, block, option
+    // order and the exact sequence of charges to the pair probe budget.
+    fn repair_pairs(&mut self, chosen: Vec<usize>) -> Vec<usize> {
         let f = self.fold;
+        let mut price = Pricing::new(f, &chosen);
+        let mut moves = BTreeSet::new();
+        let keys = |i: usize, a: usize| {
+            let m = &f.menus[i];
+            m.iter()
+                .enumerate()
+                .filter(move |(k, _)| *k != a)
+                .map(move |(k, o)| (&o.sums[0] - &m[a].sums[0], i, k))
+        };
+        for (i, &a) in chosen.iter().enumerate() {
+            moves.extend(keys(i, a));
+        }
         let mut probes_left = 1_000_000usize;
         for _ in 0..f.menus.len() {
-            let vector = f.price(&chosen).vector;
-            if self.incumbent.as_ref() != Some(&vector[0]) {
+            if self.incumbent.as_ref() != Some(&price.vector[0]) {
                 break;
             }
-            let gaps = f.gaps(&vector);
-            let mut moves = Vec::new();
-            for (i, (m, &a)) in f.menus.iter().zip(&chosen).enumerate() {
-                for (k, o) in m.iter().enumerate().filter(|(k, _)| *k != a) {
-                    moves.push((
-                        &o.sums[0] - &m[a].sums[0],
-                        i,
-                        k,
-                        self.axes
-                            .iter()
-                            .map(|&j| &o.sums[j] - &m[a].sums[j])
-                            .collect::<Values>(),
-                    ));
-                }
-            }
-            moves.sort_unstable();
+            let gaps = f.gaps(&price.vector);
+            let delta = |i: usize, k: usize, j: usize| {
+                &f.menus[i][k].sums[j] - &f.menus[i][price.chosen[i]].sums[j]
+            };
             let mut best = ZERO;
             let mut pair = None;
-            'pairs: for (j, (loss, i, k, delta)) in moves.iter().enumerate() {
+            let mut rows = moves.iter();
+            'pairs: while let Some((loss, i, k)) = rows.next() {
                 if loss >= &ZERO {
                     break;
                 }
-                for (other, block, option, change) in &moves[j + 1..] {
+                for (other, block, option) in rows.clone() {
                     if probes_left == 0 {
                         break 'pairs;
                     }
@@ -786,29 +820,36 @@ impl<'a> Bounds<'a> {
                         break;
                     }
                     if i != block
-                        && gaps
-                            .iter()
-                            .zip(delta)
-                            .zip(change)
-                            .all(|((g, d), c)| &(g + d) + c <= ZERO)
+                        && gaps.iter().zip(&self.axes).all(|(g, &j)| {
+                            &(g + &delta(*i, *k, j)) + &delta(*block, *option, j) <= ZERO
+                        })
                     {
                         best = cost;
-                        pair = Some((*i, *k, *block, *option));
+                        pair = Some([(*i, *k), (*block, *option)]);
                     }
                 }
             }
-            let Some((i, k, j, a)) = pair else {
+            let Some(changes) = pair else {
                 break;
             };
-            chosen[i] = k;
-            chosen[j] = a;
-            let verified = f.price(&chosen).vector;
+            let prior = changes.map(|(i, _)| (i, price.chosen[i]));
+            for (i, a) in changes {
+                for key in keys(i, price.chosen[i]) {
+                    moves.remove(&key);
+                }
+                moves.extend(keys(i, a));
+                price.change(f, i, a);
+            }
             let previous = self.incumbent.clone();
-            self.admit(&verified);
+            self.admit(&price.vector);
             if self.incumbent == previous {
+                for (i, a) in prior {
+                    price.chosen[i] = a;
+                }
                 break;
             }
         }
+        price.chosen
     }
     pub fn active(&self, mut upper: Values, ids: &Mask, i: usize) -> Vec<usize> {
         let f = self.fold;
@@ -882,8 +923,8 @@ mod tests {
         }
     }
 
-    fn request(rng: &mut Lcg, ranks: usize, scale: i128) -> String {
-        let blocks: Vec<_> = (0..2 + rng.next(4))
+    fn request(rng: &mut Lcg, ranks: usize, scale: i128, count: u64) -> String {
+        let blocks: Vec<_> = (0..count)
             .map(|i| {
                 (0..2 + rng.next(4))
                     .map(|k| {
@@ -911,25 +952,55 @@ mod tests {
     }
 
     #[test]
+    fn unequal_menus_cross_clipping_and_feasibility_boundaries() {
+        let mut req: Request = serde_json::from_str(&request(&mut Lcg(7), 1, 1, 5)).unwrap();
+        let cases = req.cases().unwrap();
+        let case = &cases[0];
+        let mut f = Fold::new(&req, case, &mut Budget::new(&case.limits, ZERO)).unwrap();
+        for (i, menu) in f.menus.iter_mut().enumerate() {
+            menu.truncate(2);
+            let size = if i == 0 { 1000 } else { 1 };
+            for (k, o) in menu.iter_mut().enumerate() {
+                let k = k as i128;
+                o.sums = [k * (i as i128 + 1), size * k, size * (1 - k), 0]
+                    .map(Z::Small)
+                    .into();
+            }
+        }
+        let mut chosen = vec![1; f.menus.len()];
+        let mut repair = Repair::new(&f, &[1, 2], &zeros(2));
+        assert_eq!(repair.leaves.len(), 2);
+        let limits = [
+            1100, 1000, 999, 40, 2, 1, 0, -1, -2, -40, -999, -1000, -1100,
+        ];
+        for wire in limits {
+            for time in limits {
+                let g = [wire, time].map(Z::Small);
+                assert_eq!(repair.fast(&g, &chosen, 1), repair.exact(&g, &chosen));
+                chosen[1] ^= 1;
+            }
+        }
+    }
+
+    #[test]
     fn fast_repair_picks_the_exact_move() {
-        let (mut compared, mut fallback) = (0, 0);
         for seed in 0..400u64 {
             let mut rng = Lcg(seed);
             let ranks = 1 + rng.next(3) as usize;
             let scale = [1, 1, 3, 1 << 40, 1 << 100][rng.next(5) as usize];
-            let mut req: Request = serde_json::from_str(&request(&mut rng, ranks, scale)).unwrap();
+            let count = 2 + rng.next(4);
+            let mut req: Request =
+                serde_json::from_str(&request(&mut rng, ranks, scale, count)).unwrap();
             let cases = req.cases().unwrap();
             req.validate().unwrap();
             let mut budget = Budget::new(&cases[0].limits, ZERO);
             let f = Fold::new(&req, &cases[0], &mut budget).unwrap();
             let bounds = Bounds::new(&f, false);
-            let repair = Repair::new(&f, &bounds.axes, &bounds.room);
+            let mut chosen = vec![0; f.menus.len()];
+            let mut repair = Repair::new(&f, &bounds.axes, &bounds.room);
             for _ in 0..40 {
-                let chosen: Vec<_> = f
-                    .menus
-                    .iter()
-                    .map(|m| rng.next(m.len() as u64) as usize)
-                    .collect();
+                let i = rng.next(chosen.len() as u64) as usize;
+                chosen[i] = rng.next(f.menus[i].len() as u64) as usize;
                 let mut gaps = f.gaps(&f.price(&chosen).vector);
                 for g in &mut gaps {
                     // Mix true gaps with ties at zero, small offsets and values beyond i128.
@@ -940,15 +1011,12 @@ mod tests {
                         _ => g.clone(),
                     };
                 }
-                match repair.fast(&gaps, &chosen) {
-                    Some(fast) => {
-                        assert_eq!(fast, repair.exact(&gaps, &chosen), "seed {seed}");
-                        compared += 1;
-                    }
-                    None => fallback += 1,
+                let previous = repair.gaps.clone();
+                for g in [&previous, &gaps].into_iter().filter(|v| !v.is_empty()) {
+                    let expected = repair.exact(g, &chosen);
+                    assert_eq!(repair.fast(g, &chosen, i), expected, "seed {seed}");
                 }
             }
         }
-        assert!(compared > 10_000 && fallback > 0, "{compared} {fallback}");
     }
 }

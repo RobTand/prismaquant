@@ -615,8 +615,6 @@ def ep_arm_evidence(plan, rows, producer, manifest, combined):
                         for table in local.values()), "different EP frame bytes")
         size, peak = row["resident_cuda_bytes"], row.get("peak_memory_bytes")
         require(type(peak) is int and type(size) is int and peak >= size > 0, "invalid EP peak memory")
-        if "collective_bytes" in row:
-            require(type(row["collective_bytes"]) is int and row["collective_bytes"] >= 0, "invalid EP traffic")
         workers.append(dict(resident_module_bytes=dict(module_bytes), **{k: row[k] for k in (
             "world_rank", "tp_rank", "ep_rank", "host", "local_expert_map_sha256", "rank_wire_bytes",
             "graph_mode", "collective_bytes") if k in row}))
