@@ -809,64 +809,159 @@ def _slot_record(spec: dict | None, verdict: dict) -> dict:
 #: The arguments that both arms of one smoke must share.
 _ARM_REQUEST = ("prompt", "max_new_tokens", "gpu_memory_utilization", "max_model_len", "max_num_seqs",
                 "max_num_batched_tokens", "tensor_parallel_size", "engram_config", "moe_backend", "language_model_only",
-                "no_trust_remote_code", "tokenizer", "target_profile", "speculative_config")
+                "no_trust_remote_code", "tokenizer", "target_profile", "speculative_config", "flashinfer_version",
+                "no_flashinfer_upgrade")
+_ARMS = ("eager", "graph")
+_SERVING_PACKAGES = ("vllm", "torch", "transformers", "compressed-tensors", "tessera-quant", *_DEFAULT_FLASHINFER_PACKAGES)
 
 
 def write_arm_verdict(path, args, spec, verdict) -> dict:
-    """Publish the verdict of one arm for ``join_arm_verdicts``. Do not write the shipcard.
+    """Publish the verdict of one arm for ``join_arm_verdicts``. Fill no shipcard slot.
 
-    This process owns one complete engine: ``_verify_loaded_engine_binding`` checked its world size.
+    This process owns one complete engine: ``_verify_loaded_engine_binding`` checked its world size. The record
+    has the complete slot record with this process's commit and time, and the installed serving packages.
+    """
+    from importlib.metadata import PackageNotFoundError, version
+
+    from .checkpoint_identity import parse_checkpoint_identity
+    from .quality_stage import replica, runtime_identity, shard_record, write_shard
+
+    def installed(name):
+        try:
+            return version(name)
+        except PackageNotFoundError:
+            return None
+
+    import torch
+    slot = _slot_record(spec, verdict)
+    runtime = runtime_identity("cuda" if torch.cuda.is_available() else "cpu", commit=slot["git_commit"])
+    binding = {"request": {name: getattr(args, name, None) for name in _ARM_REQUEST}, "spec": spec,
+               "runtime": runtime, "packages": {name: installed(name) for name in _SERVING_PACKAGES},
+               "checkpoint_identity": parse_checkpoint_identity(verdict.get("checkpoint_identity"))}
+    return write_shard(path, shard_record(binding, replica(), [(verdict["metrics"]["arm"], {**verdict, "slot_record": slot})]))
+
+
+def _checked_arm_verdicts(records, given) -> dict:
+    """Return the slot records of one eager and one graph process, or refuse.
+
+    Each record must show the arm that it names. A relabelled eager smoke has no graph receipt and ran eagerly.
+    The separate shipcard verifier still requires the original equality-producer linkage of the graph receipt.
     """
     from .checkpoint_identity import parse_checkpoint_identity
-    from .quality_stage import replica, shard_record, write_shard
+    from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, is_sha256hex
+    from .quality_stage import join_shards
+    from .shipcard_slots import _engine_override_problems
 
-    binding = {"request": {name: getattr(args, name, None) for name in _ARM_REQUEST}, "spec": spec,
-               "checkpoint_identity": parse_checkpoint_identity(verdict.get("checkpoint_identity"))}
-    return write_shard(path, shard_record(binding, replica(), [(verdict["metrics"]["arm"], verdict)]))
+    if any(len(record["units"]) != 1 for record in records) or len({record["replica"]["id"] for record in records}) != len(_ARMS):
+        raise ValueError("the eager and graph verdicts must come from two processes with one verdict each")
+    binding = records[0]["binding"]
+    verdicts = dict(zip(_ARMS, join_shards(_ARMS, binding, records), strict=True))
+    request, identity = binding["request"], parse_checkpoint_identity(binding["checkpoint_identity"])
+    if differs := sorted(name for name, value in given.items() if codec.encoded(value) != codec.encoded(request.get(name))):
+        raise ValueError(f"the join options {differs} differ from the request of the arms")
+    if request.keys() != set(_ARM_REQUEST) or not {"runtime", "packages"} <= binding.keys():
+        raise ValueError("the arm verdicts name no complete request and runtime")
+    for arm, verdict in verdicts.items():
+        metrics, slot, passed = verdict["metrics"], verdict["slot_record"], verdict["passed"]
+        chars = metrics.get("generated_chars")
+        if type(passed) is not bool or metrics["arm"] != arm or metrics.get("enforce_eager") is not (arm == "eager"):
+            raise ValueError(f"the {arm} verdict ran another arm or has no Boolean result")
+        if (slot["slot"] != f"native_export.{arm}" or slot["passed"] is not passed or slot["detail"] != verdict["detail"]
+                or codec.encoded(slot["metrics"]) != codec.encoded(metrics) or slot["git_commit"] != binding["runtime"]["git_commit"]
+                or not isinstance(slot.get("filled_at"), str) or any(
+                    owner.get(name) != value for owner in (slot, verdict["checkpoint_identity"]) for name, value in identity.items())):
+            raise ValueError(f"the {arm} slot record differs from its verdict")
+        if not passed:
+            if type(chars) is int and chars > 0:
+                raise ValueError(f"the failed {arm} verdict claims generated text")
+            continue
+        if type(chars) is not int or chars < 1 or metrics.get("max_new_tokens") != request["max_new_tokens"]:
+            raise ValueError(f"the passed {arm} verdict generated no text for this request")
+        overrides = metrics.get("engine_overrides")
+        if problems := _engine_override_problems(arm, overrides):
+            raise ValueError(problems[0])
+        if (request["tokenizer"] is not None) != ("tokenizer" in overrides):
+            raise ValueError(f"the {arm} verdict does not name the requested tokenizer tree")
+        if arm == "graph":
+            path, digest = metrics.get("graph_receipt_path"), metrics.get("graph_receipt_sha256")
+            if not isinstance(path, str) or not is_sha256hex(digest) or bytes_sha256hex(Path(path).read_bytes()) != digest:
+                raise ValueError("the graph receipt differs from the bytes that the graph arm read")
+            scope, generation = metrics["serve_scope"], metrics["graph_smoke_observation"]["generation"]
+            if (scope["tensor_parallel_size"] != request["tensor_parallel_size"] or generation["prompt"] != request["prompt"]
+                    or sum(map(len, generation["outputs"])) != chars):
+                raise ValueError("the graph observation differs from the request of the arms")
+    if all(verdict["passed"] for verdict in verdicts.values()) and len({
+            codec.sha256(verdict["metrics"]["engine_overrides"]) for verdict in verdicts.values()}) != 1:
+        raise ValueError("the arms ran with different engine overrides or tokenizer trees")
+    return {f"native_export.{arm}": verdict["slot_record"] for arm, verdict in verdicts.items()}
 
 
-def join_arm_verdicts(paths, model_dir: Path, shipcard) -> list[dict]:
-    """Write both ``native_export`` slots in one shipcard update, after both verdicts arrive.
+def _update_own_card(model_dir: Path, shipcard, snapshot, slots) -> None:
+    """Replace both native slots in one write, if ``shipcard`` belongs to the artifact in ``model_dir``.
 
-    The arms ran in separate process groups. Both must name one request and one checkpoint identity, and the
-    artifact on disk must still have that identity. A refusal leaves both slots empty.
+    ``snapshot`` is the open checkpoint snapshot. ``slots(identity)`` gives the records. The snapshot is checked
+    again under the card lock, so neither the artifact nor the card can change between the check and the write.
     """
     from .checkpoint_identity import checkpoint_identity_from_snapshot
-    from .quality_stage import join_shards, read_shard
-    from .shipcard import (
-        _check_slot_target, _now, _slot_artifact_dir, fill_slot, load_shipcard, open_checkpoint_snapshot, update_shipcard,
-    )
+    from .shipcard import _check_slot_target, _now, _slot_artifact_dir, load_shipcard, update_shipcard
 
-    arms = ("eager", "graph")
-    for arm in arms:
-        fill_slot(shipcard, f"native_export.{arm}", None)
-    records = [read_shard(Path(path).read_bytes()) for path in paths]
-    if len({record["replica"]["id"] for record in records}) != len(arms):
-        raise ValueError("the eager and graph verdicts must come from two processes")
-    binding = records[0]["binding"]
-    verdicts = join_shards(arms, binding, records)
-    for arm, verdict in zip(arms, verdicts, strict=True):
-        if verdict["metrics"]["arm"] != arm or verdict["checkpoint_identity"] != binding["checkpoint_identity"]:
-            raise ValueError(f"the {arm} verdict names another arm or checkpoint")
-    with open_checkpoint_snapshot(model_dir, require_weight_manifest=True, verify_weight_content=True) as snapshot:
-        if checkpoint_identity_from_snapshot(snapshot) != binding["checkpoint_identity"]:
-            raise ValueError("the artifact changed after the arms ran")
-        slots = {f"native_export.{arm}": _slot_record(binding["spec"], verdict)
-                 for arm, verdict in zip(arms, verdicts, strict=True)}
-        if problems := snapshot["check_unchanged"]():
-            raise ValueError(problems[0])
     target = Path(shipcard)
     root = _slot_artifact_dir(target, load_shipcard(target))
+    if Path(model_dir).resolve(strict=True) != root:
+        raise ValueError(f"the shipcard belongs to the artifact in {root}, not to {model_dir}")
+    identity = checkpoint_identity_from_snapshot(snapshot)
 
     def fill(card):
         _check_slot_target(target, root, card)
-        if card.get("model_sha") != binding["checkpoint_identity"]["model_sha"]:
-            raise ValueError("the arm verdicts belong to a different shipcard")
-        card["slots"].update(slots)
+        if card.get("model_sha") != identity["model_sha"]:
+            raise ValueError("the shipcard describes other artifact bytes")
+        new = slots(identity)
+        if problems := snapshot["check_unchanged"]():
+            raise ValueError(problems[0])
+        if new.items() <= card["slots"].items():
+            return False
+        card["slots"].update(new)
         card["updated"] = _now()
 
     update_shipcard(target, fill, artifact_dir=root)
-    return verdicts
+
+
+def join_arm_verdicts(paths, model_dir: Path, shipcard, given=()) -> list[dict]:
+    """Write both ``native_export`` slots in one shipcard update, after both verdicts arrive.
+
+    The arms ran in separate process groups. Both must name one request, runtime and checkpoint identity, and the
+    artifact on disk must still have that identity. Each slot keeps the commit and the time of its own arm.
+    ``paths`` can pin each file as ``PATH@SHA256``. ``given`` has the request options of the join command.
+
+    A refused pair clears both slots of this artifact's card together. A card or a verdict of another artifact
+    changes nothing.
+    """
+    from .quality_stage import load_shard
+    from .shipcard import open_checkpoint_snapshot
+
+    refusal, records = None, []
+
+    def slots(identity):
+        nonlocal refusal
+        try:
+            records.extend(load_shard(path) for path in paths)
+            foreign = any(record["binding"]["checkpoint_identity"] != identity for record in records)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            foreign, refusal = False, exc
+        if foreign:
+            raise ValueError("an arm verdict belongs to other artifact bytes")
+        try:
+            if refusal is None:
+                return _checked_arm_verdicts(records, dict(given))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            refusal = exc
+        return {f"native_export.{arm}": None for arm in _ARMS}
+
+    with open_checkpoint_snapshot(model_dir, require_weight_manifest=True, verify_weight_content=True) as snapshot:
+        _update_own_card(model_dir, shipcard, snapshot, slots)
+    if refusal is not None:
+        raise ValueError(f"the arm verdicts are not usable: {refusal}") from refusal
+    return [verdict for arm in _ARMS for record in records for name, verdict in record["units"] if name == arm]
 
 
 def _record_arm(args, model_dir: Path, spec: dict | None, verdict: dict) -> bool:
@@ -958,16 +1053,23 @@ def main():
                          "(see python -m prismaquant.shipcard_cli).")
     split = ap.add_mutually_exclusive_group()
     split.add_argument("--verdict-out", type=Path,
-                       help="Run one arm in this process group and write its verdict here. Leave the shipcard unchanged. "
+                       help="Run one arm in this process group, write its verdict here and print its pin. With --shipcard, "
+                            "first clear both native slots, because only the join fills them again. "
                             "The other arm can run at the same time on another device.")
-    split.add_argument("--join-verdicts", type=Path, nargs=2, metavar=("EAGER", "GRAPH"),
-                       help="Load no engine. Check both verdict files, then fill both slots of --shipcard in one write.")
+    split.add_argument("--join-verdicts", nargs=2, metavar=("EAGER[@SHA256]", "GRAPH[@SHA256]"),
+                       help="Load no engine. Check both verdict files, then fill both slots of --shipcard in one write. "
+                            "A pin authenticates a file against the output of its arm. A given request option must agree with the arms.")
     args = ap.parse_args()
     if args.join_verdicts:
-        if not args.shipcard:
-            ap.error("--join-verdicts needs --shipcard")
+        # A second parse over marked values shows which options the command line gives.
+        unset = object()
+        marked = ap.parse_args(namespace=argparse.Namespace(**{name: unset for name in vars(args)}))
+        given = {name: value for name, value in vars(marked).items()
+                 if value is not unset and name not in ("model", "shipcard", "join_verdicts")}
+        if not args.shipcard or not given.keys() <= set(_ARM_REQUEST):
+            ap.error("--join-verdicts needs --shipcard, and takes only the request options of the arms")
         try:
-            verdicts = join_arm_verdicts(args.join_verdicts, Path(args.model), args.shipcard)
+            verdicts = join_arm_verdicts(args.join_verdicts, Path(args.model), args.shipcard, given)
         except (OSError, ValueError, KeyError) as exc:
             print(f"[validate] REFUSED: {exc}", file=sys.stderr)
             return 1
@@ -1000,9 +1102,11 @@ def main():
             for enforce_eager in arms:
                 fill_slot(args.shipcard, "native_export.eager" if enforce_eager else "native_export.graph", None)
         with open_verified_load_view(model_dir, require_weight_manifest=not all(arms)) as view:
+            if args.shipcard and args.verdict_out:
+                _update_own_card(model_dir, args.shipcard, view.snapshot, lambda identity: {f"native_export.{arm}": None for arm in _ARMS})
             spec, verdicts = _validate_view(args, model_dir, arms, view)
         if args.verdict_out:
-            write_arm_verdict(args.verdict_out, args, spec, verdicts[0])
+            print(f"[validate] verdict {write_arm_verdict(args.verdict_out, args, spec, verdicts[0])}", flush=True)
     except (OSError, ValueError, KeyError) as exc:
         print(f"[validate] REFUSED: {exc}", file=sys.stderr)
         return 1
