@@ -17,6 +17,7 @@ from .contract_checks import Contract
 from .digests import bytes_sha256hex, is_sha256hex
 from .io_engine import ordered_process_map
 from .pact_campaign_io import pinned_bytes, read_pin
+from .pqx_dsv41_contract import check_method
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
 from .urtq_spec import (COLLAPSE_REL_FROB, COLLAPSE_ROW_MIN_REL_FROB, COLLAPSE_ROW_REL_FROB, check_urtq_tensors, collapse_reasons,
                         parse_urtq_format_name)
@@ -41,6 +42,7 @@ def pool_leaves(plan):
 
 def read_decision(base, ref, plan, plan_sha256):
     """The evidence of the pinned decision record, after it approves this plan document for its topology."""
+    check.require(ref.keys() == {"path", "sha256"} and is_sha256hex(ref["sha256"]), "decision needs a SHA-256 pin")
     doc = read_pin(base, ref)
     check.require(doc.keys() == {"schema", "plans", "evidence"} and doc["schema"] == DECISION_SCHEMA, "decision record fields or schema")
     check.require(doc["plans"].get(plan.get("release_topology")) == plan_sha256, "the decision does not approve this plan for its topology")
@@ -49,9 +51,8 @@ def read_decision(base, ref, plan, plan_sha256):
                   "decision evidence fields")
     method, guard = evidence["b2"], evidence["guard"]
     check.require(all(is_sha256hex(d[k]) for d in (evidence, evidence["bound"], method) for k in d if k.endswith("_sha256")), "decision digests")
-    check.require(method["contract"] == CONTRACT and method["draw_role"] == "b2_fit" and type(method["seed"]) is int
-                  and all(type(method[k]) is int and method[k] > 0 for k in ("probes", "seq_len")) and _error(method["temperature"]) and method["temperature"] > 0,
-                  "B2 method")
+    check.require(method["contract"] == CONTRACT, "B2 method")
+    check_method(method)
     check.require(guard.keys() == {"version", "max_row_rel_frob", "base"} and _error(guard["max_row_rel_frob"]) and [guard["base"].get(k) for k in (
         "rel_frob", "row_rel_frob", "row_min_rel_frob")] == [COLLAPSE_REL_FROB, COLLAPSE_ROW_REL_FROB, COLLAPSE_ROW_MIN_REL_FROB], "guard policy")
     check.require(all(evidence[k] == plan[k] for k in ("config_sha256", "index_sha256", "roster_sha256")), "the decision is for another checkpoint or roster")
@@ -175,12 +176,14 @@ def pool_cost_document(plan, plan_sha256, root, receipts, evidence, targets, wor
     """The Stage 1 cost document of a pool. ``targets`` counts the scored targets of each draw row. Receipts can split the leaves, and whole rows of
     the draw. A leaf in a receipt has a value for each admitted cell and for no other. ``b2`` of a receipt is normalized by its own ``active_targets``,
     so rows combine as the exact mean over all targets."""
+    check_method(evidence["b2"])
     method, leaves, pool = evidence["b2"], pool_leaves(plan), read_pool(root, plan, evidence, workers)
     scores, seen, weights, admitted = defaultdict(dict), defaultdict(dict), {}, defaultdict(set)
     for (unit, fmt), (row, _, _) in pool.items():
         admitted[unit] |= {fmt} if row["admitted"] else set()
     for doc in receipts:
         check.require(doc.keys() == _FIELDS and doc["schema"] == SCHEMA and doc["evidence"] == evidence, "a receipt of another decision, schema or method")
+        check_method(doc["evidence"]["b2"])
         span, renders = tuple(doc["rows"]), {}
         check.require(len(span) == 2 and all(type(n) is int for n in span) and 0 <= span[0] < span[1] <= len(targets), f"rows {span} are not rows of the draw")
         active = weights[span] = sum(targets[slice(*span)])

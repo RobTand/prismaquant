@@ -26646,7 +26646,9 @@ The final join also needs all state removal receipts.
   A unit has at most 16 experts, so each encode host can take it. An added host needs `host_evidence.v1` for its exact
   image and wheel. trixie encodes routed experts only.
 - The pool holds hard links to the accepted files. Its form is that of `pqx_b2_pool.read_pool`.
-- The release decision is an explicit input. A CPU stage proves it before the first forward job of B2.
+- The release decision requires exactly a path and a SHA-256 pin before the first read.
+  A CPU stage verifies it before the first forward job of B2. The recipe, decision, workers and pool
+  reader require the `b2_fit` draw, Rademacher probes and numeric temperature 1.
 - `prismaquant/pqx_dsv41_workers.py` runs in the pinned container. The sweep numerics and the encoder package of the
   capture are pinned files outside this checkout. The worker holds the expert Grams, the prices and the B2 sums. An edit
   of these needs a new bit comparison with the capture tree.

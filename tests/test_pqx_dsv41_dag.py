@@ -436,6 +436,26 @@ def test_a_decision_of_another_number_type_stops_before_any_job(world, field, va
     D.decided(good, deepcopy(good))
 
 
+@pytest.mark.parametrize("change", [dict(draw_role="encode"), dict(probe_distribution="gaussian"), dict(temperature=2.), dict(temperature=True)])
+def test_b2_method_is_fixed_before_loading_worker_inputs(world, change):
+    tuning = world.tuning | change
+    with pytest.raises(ValueError, match="B2 method"):
+        build(world, "dsv41_b2", dict(tuning, decision=decision(world)))
+    with pytest.raises(ValueError, match="B2 method"):
+        K.b2(dict(b2=tuning, pins=world.pins), None, None)
+    with pytest.raises(ValueError, match="B2 method"):
+        D.read_decision(**decision(world, **change))
+
+
+def test_nested_decision_must_be_pinned_before_read(world):
+    bad = dict(path="/never/read", sha256=None)
+    with pytest.raises(ValueError, match="SHA-256"):
+        D.read_decision(**bad)
+    for pin in (bad, dict(bad, sha256=A, extra=1), dict(path=bad["path"])):
+        with pytest.raises(ValueError, match="SHA-256"):
+            build(world, "dsv41_b2", dict(world.tuning, decision=pin))
+
+
 def test_wrong_limits_sections_and_targets_are_refused(world):
     pins = {k: v for k, v in world.pins.items() if k != "numerics_sha256"}
     with pytest.raises(ValueError, match="approved BF16 limits"):

@@ -189,6 +189,7 @@ RECEIPT_FAULTS = {
     "loss_without_contribution": (lambda d: d[0]["contributing"].update({UNIT: 0}), "a loss without a contribution"),
     "contribution_count": (lambda d: d[0]["contributing"].update({UNIT: 129}), "invalid contribution count"),
     "dead_dense": (lambda d: [(x["contributing"].update(head=0), x["b2"].update(head={HEAD: 0.0})) for x in d], "dense unit without a contribution"),
+    "bool_temperature": (_evidence("b2.temperature", True), "B2 method"),
     "old_schema": (lambda d: d[1].update(schema="prismaquant.pqx_b2_pool.v1"), "another decision, schema"),
     "extra_field": (lambda d: d[1].update(extra=1), "another decision, schema"),
     **{f"evidence.{k}": (_evidence(k, v), "another decision, schema") for k, v in {
@@ -337,6 +338,8 @@ def test_missing_and_extra_units_and_files_are_refused(tmp_path):
 
 
 @pytest.mark.parametrize("change,pattern", [
+    (lambda e: e["b2"].update(temperature=True), "B2 method"), (lambda e: e["b2"].update(temperature=2.), "B2 method"),
+    (lambda e: e["b2"].update(probe_distribution="gaussian"), "B2 method"),
     (lambda e: e["b2"].update(temperature=-8), "B2 method"), (lambda e: e["b2"].update(seq_len=0), "B2 method"), (lambda e: e["b2"].update(probes=0), "B2 method"),
     (lambda e: e["b2"].update(draw_role="encode"), "B2 method"), (lambda e: e["b2"].update(contract="bf16"), "B2 method"), (lambda e: e["b2"].pop("seed"), "evidence fields"),
     (lambda e: e.update(extra=1), "evidence fields"), (lambda e: e["bound"].pop("generation_id"), "evidence fields"), (lambda e: e["guard"]["base"].update(rel_frob=9), "guard policy"),

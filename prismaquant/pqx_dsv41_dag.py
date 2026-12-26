@@ -33,6 +33,7 @@ from .contract_checks import Contract, strict_json_loads
 from .dag_graph import CampaignGraph, Node, stage_of
 from .dag_protocol import ResourceReq
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
+from .pqx_dsv41_contract import check_method
 from .urtq_names import format_urtq_name
 from .urtq_spec import check_urtq_tensors
 
@@ -712,18 +713,12 @@ EVIDENCE = dict(top={"config_sha256", "index_sha256", "source_tensors_sha256", "
 
 def writer_sha256():
     """The digest of the code that makes and writes the scores. The release decision names it."""
-    return tree_sha(Path(__file__).parent, ("pqx_dsv41_dag.py", "pqx_dsv41_workers.py"))
-
-
-def check_method(m, where="B2 method"):
-    """The types that ``pqx_b2_pool.read_decision`` accepts. Python says ``17.0 == 17`` and ``True == 1``, so equality alone let a decision
-    pass that the reader refuses after all GPU work (Astra WS-C R2 P1-3)."""
-    need(type(m["seed"]) is int and all(type(m[k]) is int and m[k] > 0 for k in ("probes", "seq_len")) and type(m["temperature"]) in (int, float) and math.isfinite(m["temperature"]) and m["temperature"] > 0,
-         f"{where}: seed, probes and seq_len must be exact integers, and the temperature a positive number")
+    return tree_sha(Path(__file__).parent, ("pqx_dsv41_dag.py", "pqx_dsv41_workers.py", "pqx_dsv41_contract.py"))
 
 
 def read_decision(path, sha256):
     """The pinned ``prismaquant.pqx_release_decision.v1`` with the exact fields and types of its reader."""
+    need(is_digest(sha256), "decision needs a SHA-256")
     doc, _ = load(path, sha256)
     need(isinstance(doc, dict) and set(doc) == {"schema", "plans", "evidence"} and doc["schema"] == "prismaquant.pqx_release_decision.v1", f"{path}: not a release decision")
     e = doc["evidence"]
@@ -859,6 +854,8 @@ def check_part(spec, here, doc):
     need(have == set(doc["files"]) == want | {doc["sweep"]} and all(file_sha(here / k) == v for k, v in doc["files"].items()), f"{name}: a file is missing, foreign or changed")
     sweep, _ = part_memory(doc, here)
     pins, method, d = spec["pins"], spec["evidence_doc"]["b2"], sweep["identity"]["draw"]
+    check_method(method)
+    check_method(pins["method"] | {k: spec["b2"][k] for k in ("draw_role", "probe_distribution", "temperature")})
     need((sweep["identity"]["generation_id"], sweep["identity"]["identity_sha256"], sweep["rows"]) == (spec["generation_id"], spec["evidence_doc"]["identity_sha256"], part["rows"]), f"{name}: the sweep is of another generation or shard")
     need([d["sha256"], d["rows"], d["role"], sweep["seed"], sweep["probes"], sweep["seq_len"]] == [method["draw_sha256"], part["rows"], method["draw_role"], method["seed"], method["probes"], method["seq_len"]], f"{name}: another draw or method")
     active = spec["b2"]["active"]["{}:{}".format(*part["rows"])]
@@ -1020,8 +1017,10 @@ def recipe(path, until):
     if "b2" in docs:
         b2 = docs["b2"]
         need({"hosts", "draw", "draw_role", "probe_distribution", "temperature", "roster_sha256", "active", "cuts", "experts_per_token", "decision"} <= b2.keys(), "b2 needs its tuning and a release decision")
-        ref = b2["decision"] = dict(b2["decision"], path=str((Path(path).parent / b2["decision"]["path"]).resolve()))
-        check_method(dict({k: pins["method"][k] for k in ("seed", "probes", "seq_len")}, temperature=b2["temperature"]), "the pinned method")
+        ref = check.mapping(b2["decision"], where="decision")
+        need(ref.keys() == {"path", "sha256"} and is_digest(ref["sha256"]), "decision must be a file pin with a SHA-256")
+        ref = b2["decision"] = dict(ref, path=str((Path(path).parent / check.string(ref["path"], where="decision path")).resolve()))
+        check_method(pins["method"] | {k: b2[k] for k in ("draw_role", "probe_distribution", "temperature")}, "the pinned method")
         read_decision(ref["path"], ref["sha256"])  # Its form, before anything runs. The decision node proves its content.
         need(set(b2["hosts"]) <= {h for h, v in pins["fleet"].items() if v["kind"] == "spark"}, "only the Sparks score")
     return raw, docs
