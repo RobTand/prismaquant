@@ -41,10 +41,6 @@ def host_stage_command(stage, operands, *, environ, executable):
         threads = str(os.cpu_count() or 1)
     env = {"PACT_SOLVE_THREADS": threads, "RAYON_NUM_THREADS": threads} | dict(
         environ, PYTHONPATH=f"{CHECKOUT}{os.pathsep}{tree}", PYTHONDONTWRITEBYTECODE="1", **{_spec["SAFE_PATH_ENV"]: "1"})
-    if operands[:2] == ["--worker", "g3_harness"]:
-        harness = CHECKOUT / "tools/g3job"
-        env["G3_PROGRESS_LAUNCH"] = str(harness / "g3_progress_launch.py")
-        env["PYTHONPATH"] += os.pathsep + str(harness)  # PYTHONSAFEPATH excludes the script directory.
     if worker:
         if not (Path(tree) / "tessera/__init__.py").is_file():
             raise ValueError("missing pinned Tessera package")

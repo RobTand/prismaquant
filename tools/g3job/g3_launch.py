@@ -35,7 +35,7 @@ EXL3 = "/mnt/shared/models/GLM-5.3-Flash-EXL3-TR3-4bpw"
 IMAGE = "prismaquant-glm-producer:content-qualified-20260908"
 IMAGE_CONTENT = "eb8592abd71390231b49aba119e36f02ad91ea867b06df1c67af3833004d07bd"
 
-p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+p = argparse.ArgumentParser(description=__doc__)
 g = p.add_mutually_exclusive_group(required=True)
 g.add_argument("--arm")
 g.add_argument("--pilot", action="store_true")

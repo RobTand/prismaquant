@@ -1,19 +1,17 @@
 """G3 on the campaign controller. Four cores, 8 GiB, CPU arrays and a virtual Flux broker."""
 import json
 from pathlib import Path
-import runpy
-import subprocess
-import sys
 
-import numpy as np
 import pytest
 
 from prismaquant import dag_flux_backend as adapter, dag_telemetry as tel, g3_dag as dag, g3_v2
 from prismaquant import pact_campaign_reconcile as controller
-from tests.staged_native_fixtures import fixture
 from tests.test_g3_quality_replay import g3_comparison_case  # noqa: F401
 from tests.test_g3_v2 import bind, make_retained_configuration, put
 from tests.test_pqx_dsv41_dag import broker  # noqa: F401
+
+
+RESOURCES = dict(cores=4, memory_gib=8, walltime_s=600)
 
 
 def read(path):
@@ -22,7 +20,7 @@ def read(path):
 
 def campaign(root, broker, doc, **options):
     spec = root / "campaign.json"
-    put(spec, dict(schema=dag.SCHEMA, execution=dict(python="/usr/bin/python3")) | doc)
+    put(spec, dict(schema=dag.SCHEMA, execution=dict(python="/usr/bin/python3", resources=RESOURCES)) | doc)
     records = root / "records"
     backend = adapter.FluxBackend(Path(broker.source["checkout"]), records)
     return controller.run_campaign(spec, root / "out", backend=backend, ledger=root / "ledger",
@@ -53,6 +51,7 @@ def doc(tmp_path):
 @pytest.mark.parametrize("change,reason", [
     (dict(schema="other"), "unknown campaign"), (dict(other=1), "section"),
     (dict(execution=dict(telemetry=False)), "setting"), (dict(mode="other"), "mode"),
+    (dict(execution=dict(image="unused")), "setting"), (dict(execution=dict(kernel="unused")), "setting"),
     (dict(comparisons=dict(delta=dict(pick="one", baseline="absent"))), "comparison"),
 ])
 def test_wrong_recipe(tmp_path, broker, doc, change, reason):
@@ -110,108 +109,77 @@ def test_paired_measurements_and_target_previews(tmp_path, broker, g3_comparison
 
 def test_missing_runner(tmp_path, monkeypatch, broker, doc):
     doc["arms"]["one"]["shards"] = 2
-    monkeypatch.delattr(g3_v2, "join_g3", raising=False)
+    monkeypatch.delattr(g3_v2, "join_g3")
     refused = campaign(tmp_path, broker, doc)
     assert refused["exit_code"] == 2 and refused["first_unmet"] == "g3_preflight[one]"
     assert read(tmp_path / "out" / tel.SUMMARY_FILE)["failed"]
 
 
-def test_shard_join(tmp_path, monkeypatch, broker, doc):
-    doc["arms"]["one"]["shards"] = 2
-    original = g3_v2.measure_g3
+@pytest.mark.parametrize("missing", RESOURCES)
+def test_measurements_need_explicit_resources(tmp_path, broker, doc, missing):
+    resources = RESOURCES.copy()
+    del resources[missing]
+    doc["execution"] = dict(python="/usr/bin/python3", resources=resources)
+    with pytest.raises(ValueError, match=missing):
+        campaign(tmp_path, broker, doc, dry_run=True)
+    doc["arms"]["one"].update(resources={missing: RESOURCES[missing]}, shards=2)
+    nodes = campaign(tmp_path, broker, doc, dry_run=True)["nodes"]
+    for name in ("g3_shard[one.0]", "g3_shard[one.1]", "g3_measure[one]"):
+        assert RESOURCES.items() <= nodes[name]["resources"].items()
 
-    def measure(config, output, *, shard):
-        index, count = shard
-        assert count == 2
-        return dict(binding=dict(config=config), units=[[f"w{index}", index]])
 
-    def join(config, output, shards):
-        assert [s["units"] for s in shards] == [[["w0", 0]], [["w1", 1]]]
-        assert all(s["binding"]["config"] == config for s in shards)
-        return original(config, output)
+def test_failed_criteria_preserve_the_measurement(tmp_path, broker, doc):
+    from prismaquant.quality_stage import verify_result
 
-    monkeypatch.setattr(g3_v2, "measure_g3", measure)
-    monkeypatch.setattr(g3_v2, "join_g3", join, raising=False)
+    config = read(doc["arms"]["one"]["path"])
+    config["criteria"] = [dict(metric="mean_kl", op="le", threshold=0)]
+    pin = doc["arms"]["one"] = put(tmp_path / "strict", config)
     status = campaign(tmp_path, broker, doc)
+    assert status["exit_code"] == 2 and status["first_unmet"] == "g3_measure[one]"
+    attempt = status["attempts"]["g3_measure[one]"]
+    directory = tmp_path / "out/objects" / attempt["key"] / str(attempt["attempt"])
+    row = read(directory / "result/result.json")
+    assert row["gate"]["status"] == "failed" and row["measurement"]["metrics"]["mean_kl"] > 0
+    assert verify_result(row, config, config_sha256=pin["sha256"]) == row["gate"]
+    assert len(row["artifacts"]) == 2 and all(a == bind(Path(a["path"])) for a in row["artifacts"])
+    assert not (directory / "completion.json").exists()
+
+
+@pytest.mark.parametrize("count", [2, 12, 25])
+def test_shards_match_serial(tmp_path, broker, g3_comparison_case, count):
+    paths, names, _ = g3_comparison_case
+    pin = bind(paths[0].parent / "pick-config.json")
+    arms = dict(serial=dict(pin, shards=1), split=dict(pin, shards=count))
+    status = campaign(tmp_path, broker, dict(arms=arms))
     telemetry(tmp_path, status)
-    assert status["nodes"]["g3_measure[one]"]["after"] == ("g3_shard[one.0]", "g3_shard[one.1]")
-    row = read(result(tmp_path, status, "g3_measure[one]"))
-    assert np.load(row["artifacts"][0]["path"]).shape == (2, 4)
-
-
-def harness(root):
-    _, _, binding, plan = fixture(root)
-    job = dict(staged_launch=put(root / "binding", binding), read_plan=str(plan),
-               read_plan_sha256=bind(plan)["sha256"], launch_args=["--reader-smoke", "{}"],
-               resources=dict(cores=2, memory_gib=4, walltime_s=600, placement="host:dl380g10"))
-    return dict(mode="staged_harness", harness=dict(smoke=job))
-
-
-def test_harness_checks_ownership_before_dispatch(tmp_path, broker):
-    doc = harness(tmp_path)
-    job = doc["harness"]["smoke"]
-    with pytest.raises(ValueError, match="pilot"):
-        campaign(tmp_path, broker, dict(doc, harness=dict(smoke=dict(job, launch_args=["--pilot"]))))
-    for option in (["--run-tag=../../other"], ["--arm=../other"], ["--output-root=/tmp"]):
-        with pytest.raises(ValueError):
-            campaign(tmp_path, broker, dict(doc, harness=dict(smoke=dict(job, launch_args=job["launch_args"] + option))))
-    with pytest.raises(ValueError, match="read plan"):
-        campaign(tmp_path, broker, dict(doc, harness=dict(smoke=dict(job, read_plan_sha256="0" * 64))))
-    job["staged_launch"] = put(tmp_path / "bad", dict(read(tmp_path / "binding"), allowed_tiers="ram"))
-    with pytest.raises(ValueError, match="staged launch"):
-        campaign(tmp_path, broker, doc)
-    assert not broker.jobs
-
-
-def test_worker_resolves_both_harness_scripts_under_safe_path(tmp_path, monkeypatch, capfd):
-    """A v1 read contract is valid for staging. The G3 application needs a separate v2 plan."""
-    tool = runpy.run_path(str(Path(controller.__file__).resolve().parents[1] / "tools/pact_host_stage.py"))
-    monkeypatch.setitem(tool["_spec"], "pinned_tessera_mount", lambda *_: dict(source=str(tmp_path)))
-    (tmp_path / "tessera").mkdir()
-    (tmp_path / "tessera/__init__.py").touch()
-    _, env = tool["host_stage_command"]("run", ["--worker", "g3_harness", "request", "digest", "1"],
-                                       environ={}, executable=sys.executable)
-    assert env["PYTHONSAFEPATH"] == "1"
-    for key, value in env.items():
-        monkeypatch.setenv(key, value)
-    with pytest.raises(subprocess.CalledProcessError):
-        dag._run_harness(harness(tmp_path)["harness"]["smoke"], tmp_path / "output")
-    assert "the G3 read plan schema or phases are unsupported" in capfd.readouterr().out
-
-
-def test_harness_uses_the_staged_wrapper_and_resumes(tmp_path, monkeypatch, broker):
-    doc = harness(tmp_path)
-    calls = []
-    script = "/checkout/tools/g3job/g3_progress_launch.py"
-    monkeypatch.setenv("G3_PROGRESS_LAUNCH", script)
-
-    def run(args, *, check):
-        calls.append(args)
-        assert check and args[2:4] == ["-m", "prismaquant.staged_launch"]
-        assert json.loads(args[4]) == read(tmp_path / "binding")
-        assert args[6:11] == ["-s", script, "--reader-smoke", "{}", "--output-root"]
-        job = doc["harness"]["smoke"]
-        assert args[12:] == ["--read-plan", job["read_plan"], "--read-plan-sha256", job["read_plan_sha256"]]
-        (Path(args[11]) / "semantic-progress.jsonl").write_text('{"phase":"smoke","units_completed":1}\n')
-
-    monkeypatch.setattr(dag, "subprocess", type("Process", (), dict(run=staticmethod(run))))
-    status = campaign(tmp_path, broker, doc)
-    telemetry(tmp_path, status)
-    assert read(result(tmp_path, status, "g3_measure"))["results"]["smoke"] == bind(result(tmp_path, status, "g3_harness[smoke]"))
-    assert campaign(tmp_path, broker, doc)["exit_code"] == 0 and len(calls) == 1
+    assert status["nodes"]["g3_measure[split]"]["after"] == tuple(f"g3_shard[split.{i}]" for i in range(count))
+    serial, split = [read(result(tmp_path, status, f"g3_measure[{arm}]")) for arm in arms]
+    assert split["population"]["window_ids"] == names
+    assert split["population"]["per_window"] == serial["population"]["per_window"]
+    assert split["measurement"]["metrics"] == serial["measurement"]["metrics"]
+    assert split["identity"] == serial["identity"]
+    assert len(split["artifacts"]) == 2
+    for a, b in zip(split["artifacts"], serial["artifacts"], strict=True):
+        assert bind(Path(a["path"]))["sha256"] == a["sha256"] == b["sha256"] == bind(Path(b["path"]))["sha256"]
 
 
 def test_gpu_shards_fill_both_admitted_hosts(tmp_path, broker, doc, monkeypatch):
+    from tests.test_parallel_08 import eligibility, held, trixie
+
     ref = doc["arms"]["one"]
-    doc["arms"]["one"] = dict(put(tmp_path / "gpu", dict(read(ref["path"]), device="cuda")), shards=2)
-    doc["execution"] = dict(python="/usr/bin/python3", eligible_hosts=["sparky", "sparklina"])
-    original = g3_v2.measure_g3
-    monkeypatch.setattr(g3_v2, "measure_g3", lambda config, output, *, shard: dict(units=[[shard[0], {}]]))
-    monkeypatch.setattr(g3_v2, "join_g3", lambda config, output, shards: original(dict(config, device="cpu"), output), raising=False)
+    pin = put(tmp_path / "gpu", dict(read(ref["path"]), device="cuda"))
+    doc["arms"] = dict(one=dict(pin, shards=2), serial=pin)
+    extra = trixie(tmp_path, qualifications=dict(probe=held(tmp_path, numeric_class="sm_121")))
+    doc["execution"] = dict(python="/usr/bin/python3", resources=RESOURCES, host_eligibility=eligibility(tmp_path, extra))
+    preview = campaign(tmp_path, broker, doc, dry_run=True)
+    assert set(preview["nodes"]["g3_measure[one]"]["resources"]["eligible_hosts"]) == {"sparky", "sparklina"}
+    # The virtual broker schedules CUDA jobs. Only the tensor device changes for the CPU fixture.
+    prepare = g3_v2.prepare_g3
+    monkeypatch.setattr(g3_v2, "prepare_g3", lambda config, **kw: prepare(dict(config, device="cpu"), **kw))
     status = campaign(tmp_path, broker, doc)
     events = telemetry(tmp_path, status)
     scheduled = [job for job in broker.jobs.values() if "g3_shard" in job["args"]]
     assert {j["host"] for j in scheduled} == {"sparky", "sparklina"} and len({j["start"] for j in scheduled}) == 1
-    hardware = [e for e in events if e["event"] == "hardware" and e["node"].startswith("g3_shard[")]
-    assert [e["units"] for e in hardware] == [1, 1]
+    work = {e["node"]: e["tokens"] for e in events if e["event"] == "hardware"}
+    assert work == {"g3_shard[one.0]": 4, "g3_shard[one.1]": 4, "g3_measure[one]": 8, "g3_measure[serial]": 8}
     assert status["nodes"]["g3_measure[one]"]["resources"]["gpus"] == 1

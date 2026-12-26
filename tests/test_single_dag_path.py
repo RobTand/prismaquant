@@ -31,7 +31,7 @@ PARTS = {"Reconciler", "ControllerLedger", "FluxBackend"}
 def scan():
     """``{path: names}`` of the job starts and scheduler parts that each module calls, by any import spelling."""
     found = {}
-    for root in ("prismaquant", "tools"):
+    for root in ("prismaquant", "tools", "experiments", "scripts"):
         for path in sorted((ROOT / root).rglob("*.py")):
             tree = ast.parse(path.read_text())
             aliases = {a.asname or a.name: a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}

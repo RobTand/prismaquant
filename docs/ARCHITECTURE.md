@@ -180,8 +180,7 @@ Source: `prismaquant/pact_campaign_reconcile.py`, `prismaquant/g3_dag.py`,
 `prismaquant/quality_prefill_records.py`, `tests/test_single_dag_path.py`.
 
 PACT, DeepSeek-V4.1 and G3 use one campaign controller. The controller schedules
-ready nodes on eligible hosts and records telemetry for each campaign. The G3
-graph includes the staged GLM harness. The separate Stage B preparation
+ready nodes on eligible hosts and records telemetry for each campaign. The separate Stage B preparation
 launcher is retired. The Stage A, capture, joint and fleet tools can prepare
 plans or check saved results. They cannot submit new jobs. Materialization
 and the planners still use `tessera_campaign_rows` for resource estimates,
@@ -412,8 +411,8 @@ an implicit fallback. G3's `StagedReader` reads through the existing resolver an
 `LeaseWindow`: an undeclared range reads its declared origin, a declared range that fails an
 integrity check raises and never reads another copy, and a phase's descriptors are held until it
 finishes. `g3_launch` takes an explicit digest-checked read plan equal to the bound manifest's
-extents. The G3 harness now runs in a fleet DAG worker. Progress goes to the
-local log. `tools/stage_fed_demonstration.py` is deleted. No numerical, GPU, serving or
+extents. The legacy GLM-5.3-Flash GPU harness run remains held for unit 4E.
+The fleet DAG has no worker for that harness. `tools/stage_fed_demonstration.py` is deleted. No numerical, GPU, serving or
 production qualification follows; proofs are in the migration evidence.
 
 As of: 2026-11-09, native container admission and namespace provenance v2, slice4c.
@@ -3202,7 +3201,7 @@ This step reads headers and metadata, not omitted BF16 tensor bodies.
 The manifest orders setup, `layer-00` through `layer-44`, and teachers.
 The profile owns each layer prefix, including the GLM language-model wrapper.
 
-Use the staged harness recipe below. Flux admits the resources of each job.
+The legacy launcher has retired. The GPU run remains held for unit 4E.
 The container mounts the shared phase read-only. The reader holds the descriptors for each phase.
 Completed layer and window events advance matching progress phases.
 The phased launcher refuses `--pilot` because that mode has no arm completion plan.
@@ -26593,16 +26592,15 @@ Use `--until g3_preflight` to check inputs. The default target is `g3_measure`, 
 when the recipe specifies comparisons.
 
 ```text
-g3_preflight[arm] --> g3_preflight ---------------------------+
-        |                                                     |
+g3_preflight[arm] --> g3_preflight --------------------------------+
+        |                                                          |
         +--> (optional parallel g3_shard[arm.i]) --> g3_measure[arm] --> g3_measure
-        |                                                               |
-        +--> g3_harness[job] (staged mode) -----------------------------+
                                                                         |
                                                 g3_compare <-- g3_compare[label]
 ```
 
-- The default mode is `g3_v2`. Each entry in `arms` names a configuration by `path` and
+- `prismaquant/g3_dag.py` runs `g3_v2` in host Python on the fleet DAG.
+  Each entry in `arms` names a configuration by `path` and
   `sha256`. Optional `shards` defaults to one. A larger value requires the Pkg 11
   `measure_g3(shard=(index, count))` and `join_g3` interfaces. The join uses the same
   device type as the shards. The worker verifies the quality receipt and both position
@@ -26612,18 +26610,16 @@ g3_preflight[arm] --> g3_preflight ---------------------------+
   for PACT, URTQ1 and PQX candidates with a supported G3 input binding. The DeepSeek
   graph ends at B2. It does not start G3 or establish a binding to exported PQX bytes.
   Offline measurements do not qualify served KL or bypass the aggregate artifact gate.
-- Mode `staged_harness` uses `harness` in place of `arms`. Each named job supplies a
-  `staged_launch` file pin, `read_plan`, `read_plan_sha256`, `launch_args` and
-  `resources`. The worker owns `--output-root` and the read plan arguments. It validates
-  the shared phase and runs `g3_progress_launch.py` through `prismaquant.staged_launch`.
-  The progress driver calls `g3_launch.py`. That driver runs the original
-  `g3_offline_decoded_kl.py` in the pinned GLM-5.3-Flash container or runs a smoke check.
-  It has its own fixed panel and teachers. It produces no G3 v2 receipt.
-- `execution` can be an object or a file pin. Use `cpu_resources` for the CPU checks and
-  manifest joins. Use `resources` for measurements, including `cores`, `memory_gib`,
-  `walltime_s`, `placement` and `eligible_hosts`. GPU jobs require probe admission.
-  An added host needs pinned `host_eligibility` and the matching `image` and `kernel`.
-  G3 workers hash the full output tree before they publish completion.
+- `execution` accepts an object or a file pin. Use `cpu_resources` for CPU checks and manifest joins.
+  Set `cores`, `memory_gib` and `walltime_s` in `execution.resources` or in each arm's `resources`.
+  Arm values override shared values for measurements, shards and their reductions.
+  GPU jobs require probe admission. The built-in Sparks qualify.
+  A pinned `host_eligibility` record for a specific image and kernel cannot qualify host Python.
+- `flux_jobs._environment` leaves `PRISMAQUANT_DEV_MODE` unset. The worker defaults to dev mode and stamps
+  the receipt `dev_uncertified` (#1147). Certified mode requires `PRISMAQUANT_DEV_MODE=0` in the worker environment.
+  The recipe cannot pass this setting through Flux.
+- Workers hash the full output tree before they publish completion. If a criterion fails, the worker saves
+  `result.json` with the metrics, array hashes and failed verdict. The campaign stops without accepting the arm.
 
 **DeepSeek-V4.1.** A recipe with the schema `prismaquant.dsv41_campaign.v1` builds the graph of
 `prismaquant/pqx_dsv41_dag.py` on the same controller. Its targets are `dsv41_capture`, `dsv41_depth_gate`,
