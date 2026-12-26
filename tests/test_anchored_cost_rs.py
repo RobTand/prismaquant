@@ -8,7 +8,7 @@ import os
 import random
 import struct
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, mock_open
 
 import pytest
 
@@ -161,26 +161,42 @@ def test_dex_kernel_matches_the_reference_diagnostic(lib):
     assert rs.calls["dex"] - before == accepted > CASES // 10
 
 
-def _stub_cdll(monkeypatch) -> list[str]:
-    seen: list[str] = []
+@pytest.fixture
+def load_library(monkeypatch):
+    real = rs.ctypes.CDLL
+    load = MagicMock(wraps=real)
+
+    def cdll(path, **kwargs):
+        # Python builds without os.memfd_create need the real CDLL(None) to call libc.
+        return (real if path is None else load)(path, **kwargs)
+
+    monkeypatch.setattr(rust_engines, "_SEALED", {})
+    monkeypatch.setattr(rs.ctypes, "CDLL", cdll)
+    yield load
+    for fd in rust_engines.sealed_cdylib_fds():
+        os.close(fd)  # Only the stub reserved these descriptors. It mapped no library.
+
+
+@pytest.fixture
+def stub_cdll(load_library):
+    seen, lib = [], MagicMock()
+    lib.pqac_abi_version.return_value = rs.ABI_VERSION
 
     def cdll(path):
-        seen.append(path)
-        lib = MagicMock()
-        lib.pqac_abi_version.return_value = rs.ABI_VERSION
+        seen.append(Path(path))
         return lib
 
-    monkeypatch.setattr(rs.ctypes, "CDLL", cdll)
-    return seen
+    load_library.side_effect = cdll
+    return seen, lib
 
 
-def test_library_loads_from_a_sealed_memory_copy_of_the_verified_bytes(tmp_path, monkeypatch):
-    seen = _stub_cdll(monkeypatch)
+def test_library_loads_from_a_sealed_memory_copy_of_the_verified_bytes(tmp_path, stub_cdll):
+    seen, _ = stub_cdll
     source = tmp_path / "lib.so"
     source.write_bytes(b"one")
     first = bytes_sha256hex(b"one")
     rs._open_library(str(source), first)
-    loaded = Path(seen[0])
+    loaded = seen[0]
     # R1: no file in a temporary directory, which a noexec mount refuses and the same user can change before dlopen.
     assert loaded.parent == Path("/proc/self/fd") and loaded.read_bytes() == b"one"
     with pytest.raises(OSError), open(loaded, "r+b", buffering=0) as sealed:
@@ -190,12 +206,12 @@ def test_library_loads_from_a_sealed_memory_copy_of_the_verified_bytes(tmp_path,
     with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
         rs._open_library(str(source), first)
     rs._open_library(str(source), bytes_sha256hex(b"two"))
-    assert seen[1] != seen[0] and Path(seen[1]).read_bytes() == b"two"
+    assert seen[1] != seen[0] and seen[1].read_bytes() == b"two"
 
 
 @pytest.mark.parametrize("kind", ["bare", "symlink", "fifo"])
-def test_library_path_must_be_an_explicit_regular_file(tmp_path, monkeypatch, kind):
-    seen = _stub_cdll(monkeypatch)
+def test_library_path_must_be_an_explicit_regular_file(tmp_path, monkeypatch, kind, stub_cdll):
+    seen, _ = stub_cdll
     (tmp_path / "real.so").write_bytes(b"x")
     os.symlink(tmp_path / "real.so", tmp_path / "link.so")
     os.mkfifo(tmp_path / "pipe.so")
@@ -206,22 +222,68 @@ def test_library_path_must_be_an_explicit_regular_file(tmp_path, monkeypatch, ki
     assert seen == []
 
 
-def test_a_library_that_does_not_load_gives_its_memfd_back(tmp_path, monkeypatch):
-    # #6312 item 3: the loader refused these bytes, and their sealed memfd stayed open for the life of the process.
-    source, made, memfd = tmp_path / "lib.so", [], rust_engines._memfd
-    source.write_bytes(b"not a library")
-    monkeypatch.setattr(rust_engines, "_memfd", lambda *flags: made.append(memfd(*flags)) or made[-1])
-    with pytest.raises(RuntimeError, match="cannot load pq-anchored-cost-rs"):
-        rs._open_library(str(source), bytes_sha256hex(b"not a library"))
-    (sealed,) = (fd for fd in made if fd >= 0)  # a kernel that refuses MFD_EXEC gives a negative number first
+def _assert_released(sealed):
     with pytest.raises(OSError) as closed:
         os.fstat(sealed)
     assert closed.value.errno == errno.EBADF and sealed not in rust_engines.sealed_cdylib_fds()
+    assert not rust_engines._SEALED  # A released slot is invisible to sealed_cdylib_fds().
 
 
-def test_a_load_keeps_the_slot_of_a_load_in_flight_in_another_bridge(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", ["invalid ELF", "write", "seal", "dlopen"])
+def test_a_library_that_does_not_load_gives_its_memfd_back(tmp_path, monkeypatch, failure, load_library):
+    source, made, memfd = tmp_path / "lib.so", [], rust_engines._memfd
+    source.write_bytes(b"not a library")
+    monkeypatch.setattr(rust_engines, "_memfd", lambda *flags: made.append(memfd(*flags)) or made[-1])
+    fault = OSError(errno.EIO, failure)
+    if failure == "write":
+        writer = mock_open()
+        writer.return_value.write.side_effect = fault
+        monkeypatch.setattr(os, "fdopen", writer)
+    elif failure == "seal":
+        monkeypatch.setattr(rust_engines, "_add_seals", MagicMock(side_effect=fault))
+    elif failure == "dlopen":
+        load_library.side_effect = fault
+    with pytest.raises(RuntimeError, match="cannot load pq-anchored-cost-rs") as refused:
+        rs._open_library(str(source), bytes_sha256hex(b"not a library"))
+    if failure == "invalid ELF":
+        assert isinstance(refused.value.__cause__, OSError)
+    else:
+        assert refused.value.__cause__ is fault
+    (sealed,) = (fd for fd in made if fd >= 0)  # a kernel that refuses MFD_EXEC gives a negative number first
+    if failure in ("invalid ELF", "dlopen"):
+        load_library.assert_called_once_with(f"/proc/self/fd/{sealed}")
+    else:
+        load_library.assert_not_called()
+    _assert_released(sealed)
+
+
+@pytest.mark.parametrize("refusal", ["ABI version differs", "lacks a symbol"])
+@pytest.mark.parametrize("status", [0, 1])
+def test_bind_refusal_releases_the_memfd_only_after_dlclose(tmp_path, monkeypatch, stub_cdll, refusal, status):
+    seen, lib = stub_cdll
+    if refusal == "ABI version differs":
+        lib.pqac_abi_version.return_value = rs.ABI_VERSION + 1
+    else:
+        del lib.pqac_dex
+    close = MagicMock(return_value=status)
+    monkeypatch.setattr(rust_engines, "_dlclose", close)
+    source = tmp_path / "lib.so"
+    source.write_bytes(b"pinned")
+    with pytest.raises(RuntimeError, match=refusal):
+        rs._open_library(str(source), bytes_sha256hex(b"pinned"))
+    close.assert_called_once_with(lib)
+    (loaded,) = seen
+    sealed = int(loaded.name)
+    if status == 0:
+        _assert_released(sealed)
+    else:
+        assert sealed in rust_engines.sealed_cdylib_fds() and os.pread(sealed, 6, 0) == b"pinned"
+
+
+def test_a_load_keeps_the_slot_of_a_load_in_flight_in_another_bridge(tmp_path, monkeypatch, stub_cdll):
     # #6312: each load pruned the slots that were not reserved. Before its flip, the slot of a load in flight is one.
-    seen, memfd = _stub_cdll(monkeypatch), rust_engines._memfd
+    seen, _ = stub_cdll
+    memfd = rust_engines._memfd
     for name in (b"one", b"two"):
         (tmp_path / name.decode()).write_bytes(name)
 
@@ -232,8 +294,8 @@ def test_a_load_keeps_the_slot_of_a_load_in_flight_in_another_bridge(tmp_path, m
 
     monkeypatch.setattr(rust_engines, "_memfd", during_the_first_load)
     rs._open_library(str(tmp_path / "one"), bytes_sha256hex(b"one"))
-    assert [Path(path).read_bytes() for path in seen] == [b"two", b"one"]
-    assert {int(Path(path).name) for path in seen} <= set(rust_engines.sealed_cdylib_fds())
+    assert [path.read_bytes() for path in seen] == [b"two", b"one"]
+    assert {int(path.name) for path in seen} == set(rust_engines.sealed_cdylib_fds())
 
 
 def test_mismatched_buffer_lengths_refuse_before_any_pointer_exists():
