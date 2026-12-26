@@ -252,9 +252,10 @@ def _worker_replies(llm, plan, request, group=None, locations=None):
     if group is not None:
         import torch.distributed as dist
         require(type(group.world_size) is int and group.world_size == degree, "different live world size")
+        if plan.get("stacks"):
+            require_tessera_plan(plan, "runtime measurement")
         if expert:
             require(plan.get("stacks"), "EP requires a routed stack")
-            require_tessera_plan(plan, "runtime measurement")
             worker = partial(_ep_worker, stacks={name: plan["runtime_modules"][name] for name in plan["stacks"]})
         if request["action"] in ("begin", "isolate"):
             dist.barrier(group=group.cpu_group)
