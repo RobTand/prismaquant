@@ -1,13 +1,14 @@
 """Package 15: parallel fits, one worker for each file, and batched reads keep the bits of the serial code.
 
 No test reads a clock. The reference values come from the serial calls or from the code before the change (71aa1559)."""
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from copy import deepcopy
 from functools import partial
 import math
 import multiprocessing
 import os
-from threading import Barrier, get_ident
+from threading import Barrier, Event, get_ident
+import weakref
 
 import pytest
 from safetensors.torch import load_file, save_file
@@ -16,13 +17,64 @@ from tessera.manifest import ScalePlaneKind as Plane
 import torch
 from torch import nn
 
-from prismaquant import pact_qad as qad, pact_qad_diag_sv as diag, pact_rco_runner as rco, pqx_qad, urtq_dual_gn as gn
+from prismaquant import pact_qad as qad, pact_qad_diag_sv as diag, pact_rco_runner as rco, pqx_qad, urtq_dual_gn as gn, urtq_spec
 from prismaquant.digests import bytes_sha256hex, file_sha256hex
 from prismaquant.pact_shared_expert_fit import SharedExpertFitConfig, fit_shared_expert, fit_shared_experts
 from tests.pact_qad_fixtures import DIAG_SV_CODEC, diag_sv_unit, fused_frame, rewrite_diag_sv
-from tests.parallel_fixtures import TinyLM, reversed_map, thread_map, urtq1_leaf
+
+def thread_map(workers, fn, items):
+    with ThreadPoolExecutor(workers) as pool:
+        return list(pool.map(fn, items))
+
+
+def reversed_map(fn, items):
+    """Start all items together and make each one end after the item that follows it. Return the results in order."""
+    items = list(items)
+    if not items:
+        return []
+    start, ended = Barrier(len(items)), [Event() for _ in items]
+
+    def run(i):
+        start.wait(60)
+        try:
+            return fn(items[i])
+        finally:
+            assert i + 1 == len(items) or ended[i + 1].wait(60)
+            ended[i].set()
+
+    with ThreadPoolExecutor(len(items)) as pool:
+        futures = [pool.submit(run, i) for i in range(len(items))]
+        return [f.result() for f in futures]
+
+
+class TinyLM(nn.Module):
+    """One gated residual step between an embedding and a head."""
+    def __init__(self, seed, vocab=24, dim=16):
+        super().__init__()
+        gen = torch.Generator().manual_seed(seed)
+        self.embed = nn.Embedding(vocab, dim)
+        self.q_proj, self.o_proj = (nn.Linear(dim, dim, bias=False) for _ in range(2))
+        self.lm_head = nn.Linear(dim, vocab, bias=False)
+        for p in self.parameters():
+            p.data.copy_(0.3 * torch.randn(p.shape, generator=gen))
+        self.eval().requires_grad_(False)
+
+    def hidden(self, ids):
+        x = self.embed(ids)[0, :-1]
+        return x + self.o_proj(nn.functional.silu(self.q_proj(x)))
+
+
+def urtq1_leaf(k, n):
+    """The planes of one 4-bit URTQ1 leaf ``p`` with F16 scales."""
+    gen = torch.Generator().manual_seed(29)
+    return {"p.ext.trellis": torch.randint(-2**15, 2**15, (k // 16, n // 16, 64), generator=gen, dtype=torch.int16),
+            "p.urtq1": torch.tensor(urtq_spec.URTQ1_MARKER, dtype=torch.int32),
+            "p.su": (torch.rand(k, generator=gen) + .5).half(), "p.sv": (torch.rand(n, generator=gen) + .5).half()}
+
 
 THREADS = {"one": partial(thread_map, 1), "two": partial(thread_map, 2), "all": partial(thread_map, 8), "reversed": reversed_map}
+FAULTS = dict(duplicate=lambda fn, items: (lambda r: r[:1] * len(r))(list(map(fn, items))), short=lambda fn, items: list(map(fn, items))[:-1],
+              swapped=lambda fn, items: list(map(fn, items))[::-1], extra=lambda fn, items: (lambda r: r + r[-1:])(list(map(fn, items))))
 
 
 @pytest.fixture(autouse=True)
@@ -81,6 +133,12 @@ def test_the_first_invalid_expert_refuses(name):
         fit_shared_experts(fits, ordered_map=THREADS[name])
 
 
+@pytest.mark.parametrize("fault", FAULTS)
+def test_a_faulty_map_cannot_give_an_expert_the_fit_of_another(fault):
+    with pytest.raises(ValueError, match="lost, repeated or moved an expert fit"):
+        fit_shared_experts(_fits(), ordered_map=FAULTS[fault])
+
+
 # ----------------------------------------------------------------------------------------------- PQX Stage 4 arms
 K, N = 32, 16
 
@@ -131,6 +189,97 @@ def test_a_refused_arm_leaves_no_file_and_the_first_arm_reports(tmp_path, run):
     with pytest.raises(ValueError, match="full repack and rescore"):
         pqx_qad.fit_selected_and_uniform_arms(bad, ordered_map=run)
     assert [p.name for p in tmp_path.iterdir()] == ["in.safetensors"]
+
+
+def _files(root):
+    return {p.name: p.read_bytes() for p in root.iterdir()}
+
+
+def _refuse_arms(root, arms, run, message, error=ValueError):
+    """The refusal leaves every file of the directory as it was and adds none."""
+    before = _files(root)
+    with pytest.raises(error, match=message):
+        pqx_qad.fit_selected_and_uniform_arms(arms, ordered_map=run)
+    assert _files(root) == before
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("bad", ["selected", "control"])
+@pytest.mark.parametrize("run", [map, *THREADS.values()])
+def test_one_refused_arm_keeps_the_files_of_both(tmp_path, run, bad, existing):
+    """Astra P1 and Neon F-15-02: the valid arm used to replace its file, or to leave a new one."""
+    arms = _arms(tmp_path)
+    if existing:
+        for arm in arms.values():
+            arm[1].write_bytes(b"the former generation")
+    arms[bad] = (*arms[bad][:2], {"p": torch.full((N,), 1e9)}, arms[bad][3])
+    _refuse_arms(tmp_path, arms, run, "full repack and rescore")
+
+
+def test_an_executor_that_outlives_the_call_leaves_no_file(tmp_path, monkeypatch):
+    """The selected arm refuses while the control still writes, and nothing but the call itself could wait for the control."""
+    arms, fit, refused, writing = _arms(tmp_path), pqx_qad.fit_output_scales, Event(), Event()
+
+    def ordered(*arm):
+        if arm[2]["p"][0] > 1:
+            assert writing.wait(60)
+            refused.set()
+            raise ValueError("selected")
+        writing.set()
+        assert refused.wait(60)
+        return fit(*arm)
+
+    monkeypatch.setattr(pqx_qad, "fit_output_scales", ordered)
+    with ThreadPoolExecutor(2) as pool:
+        with pytest.raises(ValueError, match="selected"):
+            pqx_qad.fit_selected_and_uniform_arms(arms, ordered_map=pool.map)
+    assert list(_files(tmp_path)) == ["in.safetensors"]
+
+
+@pytest.mark.parametrize("fault", FAULTS)
+def test_a_faulty_map_cannot_label_or_publish_an_arm(tmp_path, fault):
+    arms = _arms(tmp_path)
+    arms["control"][1].write_bytes(b"the former generation")
+    _refuse_arms(tmp_path, arms, FAULTS[fault], "lost, repeated or moved an arm")
+
+
+def test_a_receipt_must_match_its_staged_file(tmp_path):
+    def damage(fn, tasks):
+        results = list(map(fn, tasks))
+        results[1][1].write_bytes(b"other")
+        return results
+    _refuse_arms(tmp_path, _arms(tmp_path), damage, "receipt of the control arm differs")
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_a_failed_rename_puts_both_files_back(tmp_path, monkeypatch, existing):
+    arms, replace = _arms(tmp_path), os.replace
+    if existing:
+        for arm in arms.values():
+            arm[1].write_bytes(b"the former generation")
+
+    def fail(source, target, **options):
+        if str(target) == str(arms["control"][1]):
+            raise OSError("rename")
+        return replace(source, target, **options)
+
+    monkeypatch.setattr(os, "replace", fail)
+    _refuse_arms(tmp_path, arms, map, "rename", OSError)
+
+
+def test_arm_edge_cases(tmp_path):
+    arms = _arms(tmp_path)
+    _refuse_arms(tmp_path, dict(arms, control=arms["control"][:1]), map, "an arm is")
+    arms["control"][1].symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(ValueError, match="regular file"):
+        pqx_qad.fit_selected_and_uniform_arms(arms)
+    assert sorted(os.listdir(tmp_path)) == ["c.safetensors", "in.safetensors"]
+    arms["control"][1].unlink()
+    os.link(arms["selected"][0], arms["selected"][1])  # The selected output is a second name of the source of both arms.
+    source = arms["selected"][0].read_bytes()
+    receipts = pqx_qad.fit_selected_and_uniform_arms(arms)
+    assert arms["selected"][0].read_bytes() == source
+    assert {n: file_sha256hex(arm[1]) for n, arm in arms.items()} == {n: r.after_sha256 for n, r in receipts.items()}
 
 
 # ------------------------------------------------------------------------------------------- DIAG_SV shard rewrite
@@ -241,6 +390,67 @@ def test_the_failure_of_the_least_key_is_raised_and_the_manifest_stays(tmp_path,
     assert manifest == before
 
 
+@pytest.mark.parametrize("workers", [1, 2, 4])
+@pytest.mark.parametrize("failure", ["pin", "codec"])
+def test_a_refusal_stops_the_remaining_files(tmp_path, unit, monkeypatch, workers, failure):
+    """Neon F-15-01 and Fable 15-P2-1: a failure at the least key used to rewrite all other shards. Now only the files of
+    its own window can have started."""
+    monkeypatch.setattr(diag, "FILE_WORKERS", workers)
+    root = tmp_path / "c"
+    manifest, mapping, digests, slots, news, _ = _checkpoint(root, unit, files=8)
+    before, state = deepcopy(manifest), _files(root)
+    read, rewrite = DIAG_SV_CODEC
+    bad = news[next(i for i, s in enumerate(slots) if s.wire_key == "m0.wire_bytes")]
+
+    def refuse(blob, sv):
+        if sv is bad:
+            raise ValueError("codec at m0.wire_bytes")
+        return rewrite(blob, sv)
+
+    if failure == "pin":
+        digests["m0.wire_bytes"] = "0" * 64
+    with pytest.raises(ValueError, match="at m0.wire_bytes"):
+        diag.rewrite_diag_sv_wires(root, manifest, mapping, digests, {}, slots, news, codec_fns=(read, refuse if failure == "codec" else rewrite))
+    changed = {name for name, data in _files(root).items() if data != state[name]}
+    assert changed <= {f"{f}.safetensors" for f in range(1, workers)} and manifest == before
+
+
+def test_a_refused_rewrite_leaves_nothing_at_the_publication_boundary(tmp_path, unit, monkeypatch):
+    """``publish_qad`` stages in its own directory: a refusal after some rewrites must not reach the source or the output."""
+    source, out = tmp_path / "source", tmp_path / "out"
+    manifest, mapping, digests, slots, news, _ = _checkpoint(source, unit, files=6)
+    before, staged = _files(source), []
+
+    def stage(src, root):
+        for path in src.iterdir():
+            (root / path.name).write_bytes(path.read_bytes())
+        (root / qad.CONFIG).write_text("{}")
+        (root / qad.MANIFEST).write_bytes(qad.codec.encoded(manifest))
+        return mapping, digests | {"m5.wire_bytes": "0" * 64}, {}, {}
+
+    def rewrite(root, *args, **options):
+        try:
+            return diag.rewrite_diag_sv_wires(root, *args, **options)
+        finally:
+            staged.append((root, {n for n, data in _files(root).items() if data != before.get(n, data)}))
+
+    monkeypatch.setattr(qad, "_stage_checkpoint", stage)
+    monkeypatch.setattr(qad, "_checkpoint_digest", lambda *a: "d")
+    monkeypatch.setattr(qad, "_wire_parts", lambda *a: dict.fromkeys(mapping))
+    monkeypatch.setattr(qad, "_student_model", lambda *a: None)
+    monkeypatch.setattr(qad, "_write_updates", lambda *a: {})
+    monkeypatch.setattr(qad, "collect_diag_sv_slots", lambda *a, **k: (slots, 0))
+    monkeypatch.setattr(qad, "DiagSvController", lambda *a: type("C", (), dict(new_sv=lambda self, slot: news[slots.index(slot)]))())
+    monkeypatch.setattr(qad, "rewrite_diag_sv_wires", rewrite)
+    monkeypatch.setattr(diag.DiagSvSlot, "__eq__", object.__eq__)
+    fit = lambda *a: (type("R", (), dict(trainable_tensor_names=(), diag_sv_changed=0))(), None)
+    with pytest.raises(ValueError, match="changed before rewrite at m5.wire_bytes"):
+        qad.publish_qad(source, out, qad.QadConfig(), fit, schema="s", codec_fns=DIAG_SV_CODEC)
+    (root, changed), = staged
+    assert changed and not root.exists()  # Some shards were rewritten, and the staging directory took them away.
+    assert os.listdir(tmp_path) == ["source"] and _files(source) == before
+
+
 # ------------------------------------------------------------------------------------ ordered optimizers and probes
 def test_the_measured_kl_adds_in_sample_order(monkeypatch):
     """These four losses give three different FP64 sums: in order, reversed and compensated (``sum`` of Python 3.12)."""
@@ -320,10 +530,11 @@ def test_frozen_snapshots_choose_the_candidate_of_the_live_model(fit, name):
 
     def evaluate(candidates):
         student = args[0]
-        def one(scales):
+        def one(candidate):
+            index, *scales = candidate
             snapshot = deepcopy(student)
             render(snapshot, *scales)
-            return score(snapshot)
+            return index, score(snapshot)
         return THREADS[name](one, candidates)
 
     su2, sv2, report2 = fit(*args, **options, evaluate=evaluate)
@@ -349,21 +560,89 @@ def test_probe_residuals_have_the_values_of_the_single_reads():
     assert z.dtype == torch.float64 and z.tolist() == expected
 
 
-def test_candidate_choice_keeps_the_first_of_equal_kl_and_each_label(monkeypatch):
-    """Steps: hold, an invalid update, then KLs 2, 1, 1, NaN and a second hold. The first KL of 1 wins."""
+def _pick(monkeypatch, steps, best, evaluate):
+    """``_best_candidate`` on scales that carry their own KL: ``theta`` is the KL, and ``None`` is a refused update."""
     def update(keys, su, sv, slices, theta, *, alpha, trust_clip):
         if theta is None:
             raise ValueError("no stored form")
         return {"k": theta}, {"k": -theta}, {}
 
     monkeypatch.setattr(gn, "apply_log_scale_update", update)
-    steps = [("0.0", 9, 0.0), ("bad", None, 1.), ("a", 2, 1.), ("b", 1, 2.), ("c", 1, 3.), ("d", math.nan, 4.), ("0.0", 9, 0.0)]
-    pick = lambda best, evaluate: gn._best_candidate("k", "su", "sv", {}, steps, best, 1., evaluate)
-    kls = lambda candidates: [su["k"] for su, _ in candidates]
-    chosen, su, sv, best, by_label = pick(3., kls)
+    return gn._best_candidate("k", "su", "sv", {}, steps, best, 1., gn._evaluator(evaluate, None, None))
+
+
+STEPS = [("0.0", 9, 0.0), ("bad", None, 1.), ("a", 2, 1.), ("b", 1, 2.), ("c", 1, 3.), ("d", 5, 4.), ("0.0", 9, 0.0)]
+KLS = lambda candidates: [(i, su["k"]) for i, su, _ in candidates]
+
+
+def test_candidate_choice_keeps_the_first_of_equal_kl_and_each_label(monkeypatch):
+    """Steps: hold, an invalid update, then KLs 2, 1, 1, 5 and a second hold. The first KL of 1 wins."""
+    chosen, su, sv, best, by_label = _pick(monkeypatch, STEPS, 3., KLS)
     assert (chosen, su, sv, best) == (3, {"k": 1}, {"k": -1}, 1.0)
-    assert list(by_label) == ["0.0", "bad", "a", "b", "c", "d"] and by_label["bad"] is None and by_label["0.0"] == 1.0
-    assert pick(1., kls)[:4] == (None, "su", "sv", 1.)
-    for wrong in (lambda c: kls(c)[1:], lambda c: kls(c) + [0.]):
-        with pytest.raises(ValueError, match="one held-out KL"):
-            pick(3., wrong)
+    assert by_label == {"0.0": 1.0, "bad": None, "a": 2.0, "b": 1.0, "c": 1.0, "d": 5.0} and list(by_label) == ["0.0", "bad", "a", "b", "c", "d"]
+    assert _pick(monkeypatch, STEPS, 1., KLS)[:4] == (None, "su", "sv", 1.)
+
+
+@pytest.mark.parametrize("wrong", [
+    lambda c: KLS(c)[1:], lambda c: KLS(c)[:-1], lambda c: KLS(c) + [(9, 0.)], lambda c: KLS(c)[::-1], lambda c: KLS(c)[:1] * len(c),
+    lambda c: [kl for _, kl in KLS(c)], lambda c: [], lambda c: KLS(c) + KLS(c)[-1:], lambda c: [(i + 1, kl) for i, kl in KLS(c)],
+])
+def test_each_score_names_its_candidate(monkeypatch, wrong):
+    with pytest.raises(ValueError, match="one .index, held-out KL. for each candidate"):
+        _pick(monkeypatch, STEPS, 3., wrong)
+
+
+BAD_KLS = [math.nan, math.inf, -math.inf, True, False, None, "0.5", 1j, torch.tensor(math.nan), torch.tensor(True), torch.zeros(2)]
+
+
+@pytest.mark.parametrize("position", [0, -1])
+@pytest.mark.parametrize("bad", BAD_KLS, ids=str)
+def test_a_score_that_is_no_finite_real_number_refuses(monkeypatch, bad, position):
+    def evaluate(candidates):
+        scores = KLS(candidates)
+        scores[position] = scores[position][0], bad
+        return scores
+
+    with pytest.raises(ValueError, match="a held-out KL must be a finite real number"):
+        _pick(monkeypatch, STEPS, 3., evaluate)
+
+
+@pytest.mark.parametrize("good", [0, .5, torch.tensor(.5), torch.tensor([.5], dtype=torch.float64)], ids=str)
+def test_a_score_can_be_a_number_or_a_tensor_of_one_number(good):
+    assert gn._held_out_kl(good) == float(good) and type(gn._held_out_kl(good)) is float
+
+
+@pytest.mark.parametrize("fit", [gn.fit_urtq_dual_gn, gn.fit_urtq_woodbury_gn])
+@pytest.mark.parametrize("bad", [-math.inf, math.nan, math.inf])
+def test_a_fit_refuses_an_invalid_score(fit, bad):
+    """Astra P1: ``-inf`` won the line search and became the reported KL."""
+    args, options, *_ = _dual_case()
+    with pytest.raises(ValueError, match="one .index, held-out KL. for each candidate"):
+        fit(*args, **options, evaluate=lambda candidates: [bad] * len(candidates))
+    with pytest.raises(ValueError, match="finite real number"):
+        fit(*args, **options, evaluate=lambda candidates: [(i, bad) for i, *_ in candidates])
+    args, options, *_ = _dual_case()
+    with pytest.raises(ValueError, match="finite real number"):
+        fit(*args, **options | dict(eval_select_kl=lambda: bad))
+
+
+@pytest.mark.parametrize("fit", [gn.fit_urtq_dual_gn, gn.fit_urtq_woodbury_gn])
+def test_the_live_model_scores_one_candidate_at_a_time(fit, monkeypatch):
+    """Neon F-15-03: all candidates were in memory before the first score. Now at most three: the best, the last and the new."""
+    args, options, *_ = _dual_case()
+    update, scales, order, live = gn.apply_log_scale_update, [], [], []
+
+    def tracked(*a, **k):
+        result = update(*a, **k)
+        scales.append(weakref.ref(result[0][KEYS[0]]))
+        order.append("make")
+        live.append(sum(r() is not None for r in scales))
+        return result
+
+    def score(evaluate=options["eval_select_kl"]):
+        order.append("score")
+        return evaluate()
+
+    monkeypatch.setattr(gn, "apply_log_scale_update", tracked)
+    fit(*args, **options | dict(eval_select_kl=score, n_steps=1))
+    assert len(live) >= 5 and max(live) <= 3 and order == ["score", *["make", "score"] * len(live)]

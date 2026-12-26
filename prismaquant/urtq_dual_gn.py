@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from numbers import Real
 from typing import Callable, Iterable, Mapping, Sequence
 
 import torch
@@ -30,7 +31,7 @@ from .urtq_encode_fast import store_scales
 DEFAULT_TRUST_CLIP = math.log(TRUST_REGION[1])
 DEFAULT_DUAL_REL_GRID = tuple(10.0 ** (-2.0 + 0.25 * i) for i in range(29))
 DEFAULT_WOODBURY_REL_GRID = (1e-3, 3e-3, 1e-2, 3e-2, 1e-1, 3e-1, 1.0, 3.0, 10.0)
-Evaluator = Callable[[Sequence[tuple[dict[str, Tensor], dict[str, Tensor]]]], Iterable[float]]
+Evaluator = Callable[[Sequence[tuple[int, dict[str, Tensor], dict[str, Tensor]]]], Iterable[tuple[int, float]]]
 DEFAULT_ALPHAS = (0.0, 0.25, 0.5, 0.75, 1.0, 1.25)
 
 
@@ -448,43 +449,59 @@ def _collect_woodbury_grad_and_probes(
     return b_acc.cpu(), v_cpu
 
 
+def _held_out_kl(value) -> float:
+    """A finite real KL. A value that is not one refuses the fit: it must never win or lose a line search."""
+    if isinstance(value, Tensor) and value.numel() == 1:
+        value = value.item()
+    _check_dual(isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value),
+                f"a held-out KL must be a finite real number, not {value!r}")
+    return float(value)
+
+
 def _best_candidate(keys, su, sv, slices, steps, best_kl, trust_clip, evaluate):
     """Score each ``(label, theta, alpha)`` of ``steps`` and keep the first of least KL that beats ``best_kl``.
 
-    ``evaluate`` gets the stored ``(su, sv)`` of all candidates before any choice, so it can score them on frozen copies
-    of the model at the same time. It must return the KLs in order. A step of ``alpha`` 0 changes nothing: it takes the KL
-    of the best scales so far. Returns ``(index or None, su, sv, KL, KLs by label)``."""
-    candidates = []
-    for _, theta, alpha in steps:
-        if alpha == 0.0:
-            candidates.append(None)
-            continue
-        try:
-            candidates.append(apply_log_scale_update(keys, su, sv, slices, theta, alpha=alpha, trust_clip=trust_clip)[:2])
-        except ValueError:
-            candidates.append(None)
-    scored = [c for c in candidates if c is not None]
-    scores = [float(kl) for kl in evaluate(scored)]
-    _check_dual(len(scores) == len(scored), "one held-out KL for each candidate")
-    scores = iter(scores)
-    chosen, kls = None, {}
-    for i, ((label, _, alpha), candidate) in enumerate(zip(steps, candidates)):
-        if candidate is None:
-            kls[label] = best_kl if alpha == 0.0 else None
-            continue
-        kls[label] = kl = next(scores)
-        if kl < best_kl:
-            chosen, best_kl, (su, sv) = i, kl, candidate
-    return chosen, su, sv, best_kl, kls
+    ``evaluate`` gets an iterator of candidates ``(index, su, sv)`` with the stored scales and gives one ``(index, KL)`` for
+    each, in order. The iterator makes a candidate when it is asked for, so an evaluator that scores in turn holds one.
+    A step of ``alpha`` 0 changes nothing: it takes the KL of the best scales so far. Returns
+    ``(index or None, su, sv, KL, KLs by label)``."""
+    waiting, scores, chosen, least = {}, {}, None, best_kl
+
+    def candidates():
+        for i, (_, theta, alpha) in enumerate(steps):
+            if alpha != 0.0:
+                try:
+                    waiting[i] = apply_log_scale_update(keys, su, sv, slices, theta, alpha=alpha, trust_clip=trust_clip)[:2]
+                except ValueError:
+                    continue
+                yield i, *waiting[i]
+
+    best, offered = (su, sv), candidates()
+    for score in evaluate(offered):
+        _check_dual(waiting and isinstance(score, tuple) and len(score) == 2 and score[0] == next(iter(waiting)),
+                    "one (index, held-out KL) for each candidate, in order")
+        i, kl = score[0], _held_out_kl(score[1])
+        scales, scores[i] = waiting.pop(i), kl
+        if kl < least:
+            chosen, least, best = i, kl, scales
+    _check_dual(not waiting and next(offered, None) is None, "one (index, held-out KL) for each candidate, in order")
+    kls = {}
+    for i, (label, _, alpha) in enumerate(steps):
+        kls[label] = best_kl if alpha == 0.0 else scores.get(i)
+        best_kl = min(best_kl, scores.get(i, best_kl))
+    return chosen, *best, least, kls
 
 
-def _serial_evaluator(render_fn, eval_select_kl):
-    """Score candidates in turn on the one live model."""
-    def evaluate(candidates):
-        for su, sv in candidates:
+def _evaluator(evaluate, render_fn, eval_select_kl):
+    """Give a caller's evaluator all candidates of a step in a list, or score them in turn on the one live model."""
+    if evaluate is not None:
+        return lambda candidates: evaluate(list(candidates))
+
+    def in_turn(candidates):
+        for i, su, sv in candidates:
             render_fn(su, sv)
-            yield eval_select_kl()
-    return evaluate
+            yield i, eval_select_kl()
+    return in_turn
 
 
 def fit_urtq_dual_gn(
@@ -510,7 +527,7 @@ def fit_urtq_dual_gn(
     evaluate: Evaluator | None = None,
 ) -> tuple[dict[str, Tensor], dict[str, Tensor], dict]:
     """Run whole-model closed-form Dual Gauss-Newton scale fit with held-out line search. See ``_best_candidate`` for ``evaluate``."""
-    evaluate = evaluate or _serial_evaluator(render_fn, eval_select_kl)
+    evaluate = _evaluator(evaluate, render_fn, eval_select_kl)
     _check_dual(n_probes >= 1 and n_folds >= 2 and n_steps >= 1, "n_probes/n_folds/n_steps")
     s_count = int(train_ids.shape[0])
     _check_dual(s_count >= n_folds, "need at least n_folds training sequences")
@@ -520,7 +537,7 @@ def fit_urtq_dual_gn(
     cur_su = {k: su0s[k].detach().cpu().clone() for k in keys}
     cur_sv = {k: sv0s[k].detach().cpu().clone() for k in keys}
     render_fn(cur_su, cur_sv)
-    best_kl = float(eval_select_kl())
+    best_kl = _held_out_kl(eval_select_kl())
     row_folds = torch.repeat_interleave(torch.arange(s_count) * n_folds // s_count, n_probes)
 
     step_reports = []
@@ -584,7 +601,7 @@ def fit_urtq_woodbury_gn(
     evaluate: Evaluator | None = None,
 ) -> tuple[dict[str, Tensor], dict[str, Tensor], dict]:
     """Run whole-model Exact-Gradient Woodbury Dual Gauss-Newton scale fit. See ``_best_candidate`` for ``evaluate``."""
-    evaluate = evaluate or _serial_evaluator(render_fn, eval_select_kl)
+    evaluate = _evaluator(evaluate, render_fn, eval_select_kl)
     _check_dual(n_probes >= 1 and n_steps >= 1, "n_probes/n_steps")
     device = head_weight.device
     slices, total_d = build_scale_slices(model, keys, freeze_qk_sv=freeze_qk_sv)
@@ -592,7 +609,7 @@ def fit_urtq_woodbury_gn(
     cur_su = {k: su0s[k].detach().cpu().clone() for k in keys}
     cur_sv = {k: sv0s[k].detach().cpu().clone() for k in keys}
     render_fn(cur_su, cur_sv)
-    best_kl = float(eval_select_kl())
+    best_kl = _held_out_kl(eval_select_kl())
 
     step_reports = []
     for step_idx in range(n_steps):

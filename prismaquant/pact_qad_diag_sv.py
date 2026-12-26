@@ -206,10 +206,12 @@ def write_tensor_span(span, data, key):
 FILE_WORKERS = 4  # Each worker owns one file and holds one frame of it.
 
 
-def _rewrite_file(wires, changes, modules, digests, tables, codec_fns):
-    """Rewrite the changed wires of one file in key order. Return ``[(key, digest, pins)]`` and the ``(key, error)`` that stops it.
+def _rewrite_file(wires, failures, changes, modules, digests, tables, codec_fns):
+    """Rewrite the changed wires of one file in key order. Return ``[(key, digest, pins)]``.
 
-    The caller applies the pins to the roles in ``modules``, so a worker writes nothing but its file."""
+    ``failures`` holds the errors of all files by key. A worker stops at its own error and before each wire that follows an
+    error in key order, so the least failing key is always found and no later wire starts. The caller applies the pins to the
+    roles in ``modules``: a worker writes nothing but its file."""
     from tessera.fused_frame import pack_fused, parse_fused
     from tessera.shared_alphabet import hydrate_shared_alphabet
     from tessera.unit_codec import window_table_bytes
@@ -217,6 +219,8 @@ def _rewrite_file(wires, changes, modules, digests, tables, codec_fns):
     read, rewrite = codec_fns
     done = []
     for key, span in wires:
+        if any(failed < key for failed in tuple(failures)):
+            break
         try:
             path, start, end = span
             with open(path, "rb") as handle:
@@ -237,31 +241,33 @@ def _rewrite_file(wires, changes, modules, digests, tables, codec_fns):
             require(len(frame) == len(raw), f"wire length changed at {key}")
             write_tensor_span(span, frame, key)
         except Exception as error:
-            return done, (key, error)
+            failures[key] = error
+            break
         done.append((key, bytes_sha256hex(frame), pins))
-    return done, None
+    return done
 
 
 def rewrite_diag_sv_wires(root, manifest_doc, mapping, digests, tables, slots, new_svs, *,
                           codec_fns=None, retained_updates=()):
     """Replace changed members in staged shards and refresh only existing pins.
 
-    One worker owns each file, by its inode. Several failures raise the one of the least key, as a serial walk does."""
+    One worker owns each file, by its inode. Several failures raise the one of the least key, as a serial walk does. A refusal
+    leaves the manifest as it was, but wires can be rewritten already: discard the staged files."""
     codec_fns = codec_fns or load_diag_sv_codec()
     changes = defaultdict(list)
     for slot, sv in zip(slots, new_svs, strict=True):
         if not torch.equal(slot.old_sv, sv):
             changes[slot.wire_key].append((slot, sv))
     require(not changes or "vocab_swap" not in manifest_doc, "cannot change a vocab_swap checkpoint")
-    files, updates, changed, dirty = defaultdict(list), {}, 0, False
+    files, failures, updates, changed, dirty = defaultdict(list), {}, {}, 0, False
     for key, (_, span) in tensor_parts(root, mapping, changes, {}).items():
         stat = Path(span[0]).stat()
         files[stat.st_dev, stat.st_ino].append((key, span))
     results = [result for _, result in ordered_io_windows(files.values(), lambda pool, wires: pool.submit(
-        _rewrite_file, wires, changes, manifest_doc["modules"], digests, tables, codec_fns).result, FILE_WORKERS)]
-    if errors := [error for _, error in results if error]:
-        raise min(errors, key=itemgetter(0))[1]
-    for key, digest, pins in sorted(chain.from_iterable(done for done, _ in results), key=itemgetter(0)):
+        _rewrite_file, wires, failures, changes, manifest_doc["modules"], digests, tables, codec_fns).result, FILE_WORKERS)]
+    if failures:
+        raise failures[min(failures)]
+    for key, digest, pins in sorted(chain.from_iterable(results), key=itemgetter(0)):
         updates[key] = digest
         for role, pin in pins:
             if pin is not None:

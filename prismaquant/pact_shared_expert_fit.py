@@ -237,15 +237,20 @@ def fit_shared_expert(d_old, x=None, residual=None, *, teacher_out=None, student
     return replace(result, d_quant=quant, diagnostics=diagnostics)
 
 
-def _fit_one(inputs):
-    return fit_shared_expert(**inputs)
+def _fit_one(task):
+    index, expert, inputs = task
+    return index, expert, fit_shared_expert(**inputs)
 
 
 def fit_shared_experts(fits, *, ordered_map=map) -> dict[str, SharedExpertFitResult]:
     """One ``fit_shared_expert`` for each expert, from ``{expert: keyword inputs}``, in the order of ``fits``.
 
-    Each expert keeps its own closed-form solve, ridge and diagnostics. ``ordered_map`` runs the fits."""
-    return dict(zip(fits, ordered_map(_fit_one, fits.values()), strict=True))
+    Each expert keeps its own closed-form solve, ridge and diagnostics. ``ordered_map`` runs the fits. Each fit names its
+    expert, so a map that loses, repeats or moves one refuses."""
+    tasks = [(i, expert, inputs) for i, (expert, inputs) in enumerate(fits.items())]
+    results = list(ordered_map(_fit_one, tasks))
+    require([r[:2] for r in results] == [t[:2] for t in tasks], "the map lost, repeated or moved an expert fit")
+    return {expert: result for _, expert, result in results}
 
 
 @contextmanager
