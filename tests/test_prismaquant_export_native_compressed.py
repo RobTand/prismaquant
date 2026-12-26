@@ -4810,7 +4810,7 @@ class TestActivationAwarePasses(unittest.TestCase):
         W = torch.randn(16, 32) * 0.3
         X = torch.randn(24, 32)
         W_rtn = rtn_dequant_nvfp4(W, group_size=16, levers=(_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve()))
-        with mock.patch("torch.linalg.cholesky", side_effect=RuntimeError("boom")):
+        with mock.patch("torch.linalg.cholesky", side_effect=torch.linalg.LinAlgError("boom")):
             W_failed = gptq_obs_rounding_nvfp4(W, X, group_size=16, levers=(_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve()))
             W_swept = gptq_obs_rounding_nvfp4_swept(W, X, group_size=16, levers=(_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve()))
 
@@ -5312,7 +5312,7 @@ class TestCholeskyFallbackKeepsJointGlobal(unittest.TestCase):
             W, group_size=16, global_real_override=opt, levers=(_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve()))
 
         with mock.patch(
-                "torch.linalg.cholesky", side_effect=RuntimeError("boom")):
+                "torch.linalg.cholesky", side_effect=torch.linalg.LinAlgError("boom")):
             got = _native_render_codec.gptq_obs_rounding_nvfp4(
                 W, X, group_size=16, joint_scale_opt=True, levers=(_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve()))
 

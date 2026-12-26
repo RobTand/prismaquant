@@ -410,7 +410,7 @@ class _Bundles:
                 leaves[key] = primary.new_empty((len(primary), *shape[1:]), dtype=dtype)
                 continue
             rows = [self.io.get(plane, (producer, s)) for s in group]
-            leaves[key] = rows[0] if len(rows) == 1 else torch.cat(rows)
+            leaves[key] = torch.cat(rows)  # Always a copy: slots of one plane share a version counter.
         return _restore(recipe, leaves)
 
     def put_grads(self, index, group, diff, below):
@@ -465,17 +465,27 @@ class LayerMajor:
     decoder layer; ``ahead`` is the layer the walk installs next, or None.
     Use it as a context manager: its exit joins all plane I/O before the planes close.
     ``position_mask`` (bool, shaped like ``fit``) keeps only its ``True`` logit positions in the head probes.
+    ``fit`` can be one contiguous shard: ``first_row`` is the global row of its first sequence, and ``tokens`` the
+    scored positions of the whole draw. Both keep the serial probes.
     """
 
     def __init__(self, model, fit, first, probes, seed, place, *, install=None, release=None, batch=1, keep_prelude=False,
-                 position_mask=None):
+                 position_mask=None, first_row=0, tokens=None):
         import torch
-        if position_mask is not None and (position_mask.dtype != torch.bool or position_mask.shape != fit.shape
-                                          or not int(position_mask.sum())):
+        active = fit.numel()
+        if position_mask is not None:
+            if position_mask.dtype != torch.bool or position_mask.shape != fit.shape:
+                raise ValueError("position_mask must be a bool tensor shaped like the fit ids with a True position")
+            active = int(position_mask.sum())
+        if type(first_row) is not int or first_row < 0 or (tokens is None and first_row):
+            raise ValueError("a shard needs its global first row and the token count of the whole draw")
+        if tokens is None and not active:
             raise ValueError("position_mask must be a bool tensor shaped like the fit ids with a True position")
+        if tokens is not None and (type(tokens) is not int or tokens < max(active, 1)):
+            raise ValueError("the whole draw cannot hold fewer scored positions than its shard")
         self.model, self.fit, self.first, self.probes, self.seed = model, fit, first, probes, seed
         self.position_mask = position_mask
-        self.tokens = fit.numel() if position_mask is None else int(position_mask.sum())
+        self.first_row, self.tokens = first_row, active if tokens is None else tokens
         self.layers = _layers(model)
         self.count, self.batch = len(self.layers), batch
         self.install, self.release = install or (lambda layer, ahead: None), release or (lambda _: None)
@@ -712,7 +722,7 @@ class LayerMajor:
             # The head draws one logit cotangent at a time, never all probes at once.
             # Only the head's output is logits: a decoder layer can return a bundled state with no device.
             mask = self.position_mask
-            draws = probe_draws(out, self.probes, self.seed, group.start, self.tokens, position_mask=mask if mask is None
+            draws = probe_draws(out, self.probes, self.seed, self.first_row + group.start, self.tokens, position_mask=mask if mask is None
                                 else mask[group.start:group.stop].to(out.device)) if head else None
             outputs = list(dict.fromkeys(o for o, *_ in captured))
             inputs = outputs if h is None else [*outputs, h]

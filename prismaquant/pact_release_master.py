@@ -9,6 +9,13 @@ import numpy as np
 from scipy.optimize import Bounds, LinearConstraint, linprog, milp
 from scipy.sparse import coo_matrix, csr_matrix, eye, hstack, vstack
 
+from .pact_v2_block import checked_map
+
+try:
+    from scipy.optimize._highspy._core import _Highs
+except ImportError:  # The name is private to SciPy. Only a solve needs it.
+    _Highs = None
+
 
 def _fractions(value, n):
     seq = value if isinstance(value, (tuple, list)) else [value] * n
@@ -28,6 +35,15 @@ def _resident_limits(values):
 
 class _RecoveryFailure(ValueError):
     pass
+
+
+def _one_solver_thread():
+    """HiGHS keeps one scheduler for each calling thread, at the size of its first solve. After a solve with the default
+    size, it refuses ``threads=1``. The reset lets the next solve set the size."""
+    if not hasattr(_Highs, "resetGlobalScheduler"):
+        raise RuntimeError("this SciPy has no scipy.optimize._highspy._core._Highs.resetGlobalScheduler (SciPy 1.18.1 has it): "
+                           "the release master cannot set HiGHS to one thread")
+    _Highs.resetGlobalScheduler(True)
 
 
 def _mip(eq, resources, limits, objective, owners, verify):
@@ -103,8 +119,48 @@ def _exact_reference(menus, cap, picks, prices):
     return picks
 
 
+def _independent_picks(task):
+    """The exact B2 optimum of one release cap. Pure, with one solver thread: any worker gives the same rows."""
+    _one_solver_thread()
+    menus, cap, scale = task
+    picks = [min(menu, key=lambda r: (r.loss, r.resident, r.fmt)) for menu in menus]
+    if all(sum(row.resident[k] for row in picks) <= limit for k, limit in enumerate(cap)):
+        return picks
+    options = [row for menu in menus for row in menu]
+    owners = np.repeat(np.arange(len(menus)), list(map(len, menus)))
+    resource = np.array([row.resident for row in options]).T
+    def misses(p):
+        return any(sum(options[j].resident[k] for j in p) > limit for k, limit in enumerate(cap))
+    eq = _one_per_block(owners, len(menus))
+    limits, matrix = np.array(cap) / scale, csr_matrix(resource / scale)
+    objective = [1e5 * float(r.loss) for r in options]
+    p, result = _mip(eq, matrix, limits, objective, owners, misses)
+    if result.status != 0:
+        raise ValueError("independent B2 optimum is unproven on the original resident domain")
+    lp = linprog(objective, matrix, limits, eq, np.ones(len(menus)), options={"threads": 1})
+    if not lp.success:
+        raise ValueError("independent B2 optimum is unproven without resource prices")
+    prices = [Fraction(max(0., -float(v))) / (100000*scale) for v in lp.ineqlin.marginals]
+    return _exact_reference(menus, cap, [options[j] for j in p], prices)
+
+
+def _block_column(task):
+    """The least column of one block at fixed prices, as ``(value, path)``. Pure: any worker gives the same column."""
+    block, weights, resident_prices, fees, encoded, scale, exact = task
+    prices = [{r.fmt: weight * (r.loss if exact else float(r.loss)) + sum(v*b for v, b in zip(lam, r.resident)) / scale
+               for r in menu} for menu, weight, lam in zip(block.menus, weights, resident_prices, strict=True)]
+    return block.price(prices, fees, encoded)
+
+
 class ReleaseMaster:
-    def __init__(self, blocks, payload, caps, fixed_resident, *, fixed_payload=0, encoded=(), encode_cost=None):
+    """``cap_map`` runs the independent caps, ``block_map`` the block prices of one dual. Both keep the input order.
+
+    The exact proof of a cap is pure Python and takes most of its time, so only a process map makes the caps faster. The
+    master iterations stay serial: each dual depends on the columns before it."""
+
+    def __init__(self, blocks, payload, caps, fixed_resident, *, fixed_payload=0, encoded=(), encode_cost=None,
+                 cap_map=map, block_map=map):
+        self.cap_map, self.block_map = cap_map, block_map
         self.blocks = dict(blocks)
         self.caps = _resident_limits(caps)
         self.fixed = _resident_limits(fixed_resident)
@@ -135,31 +191,11 @@ class ReleaseMaster:
 
     def independent(self):
         refs = {name: [] for name in self.blocks}
-        gaps = []
-        for m, cap in enumerate(self.remaining):
-            menus = [block.menus[m] for block in self.blocks.values()]
-            picks = [min(menu, key=lambda r: (r.loss, r.resident, r.fmt)) for menu in menus]
-            if any(sum(row.resident[k] for row in picks) > limit for k, limit in enumerate(cap)):
-                options = [row for menu in menus for row in menu]
-                owners = np.repeat(np.arange(len(menus)), list(map(len, menus)))
-                resource = np.array([row.resident for row in options]).T
-                def misses(p):
-                    return any(sum(options[j].resident[k] for j in p) > limit for k, limit in enumerate(cap))
-                eq = _one_per_block(owners, len(menus))
-                limits, matrix = np.array(cap) / self.scale, csr_matrix(resource / self.scale)
-                objective = [1e5 * float(r.loss) for r in options]
-                p, result = _mip(eq, matrix, limits, objective, owners, misses)
-                if result.status != 0:
-                    raise ValueError("independent B2 optimum is unproven on the original resident domain")
-                lp = linprog(objective, matrix, limits, eq, np.ones(len(menus)), options={"threads": 1})
-                if not lp.success:
-                    raise ValueError("independent B2 optimum is unproven without resource prices")
-                prices = [Fraction(max(0., -float(v))) / (100000*self.scale) for v in lp.ineqlin.marginals]
-                picks = _exact_reference(menus, cap, [options[j] for j in p], prices)
+        tasks = [(cap, ([block.menus[m] for block in self.blocks.values()], cap, self.scale)) for m, cap in enumerate(self.remaining)]
+        for picks in checked_map(self.cap_map, _independent_picks, tasks):
             for path, row in zip(refs.values(), picks, strict=True):
                 path.append(row.fmt)
-            gaps.append(0.)
-        return refs, gaps
+        return refs, [0.] * self.count
 
     def _totals(self, paths, *, independent=False):
         if paths.keys() != self.blocks.keys():
@@ -262,6 +298,7 @@ class ReleaseMaster:
         return report | dict(pin_flagship=pin_flagship)
 
     def _solve(self, refs, ref_gaps, alpha, gamma, incumbent, indifference, setup_tolerance):
+        _one_solver_thread()
         ref = self._totals(refs, independent=True)[1]
         independent = self.replay(refs, ref, independent=True)
         capped = gamma is None
@@ -343,20 +380,15 @@ class ReleaseMaster:
             lower -= sum(d[self.count*self.degree + m] * q / normal[m] for m, q in enumerate(quality))
             for key in shared:
                 lower += min(0, w * self.payload[key] - sum(d[by_owner[n][key]] for n in self.shared[key]))
-            paths, values = [], []
-            for name, block in self.blocks.items():
-                prices = []
-                for m, menu in enumerate(block.menus):
-                    lam = d[m*self.degree:(m+1)*self.degree]
-                    prices.append({r.fmt: weights[m] * (r.loss if exact else float(r.loss)) +
-                                   sum(v*b for v, b in zip(lam, r.resident)) / scale for r in menu})
+            resident_prices = [d[m*self.degree:(m+1)*self.degree] for m in range(self.count)]
+
+            def task(name, block):
                 fees = {k: d[by_owner[name][k]] if k in self.shared else w * self.payload[k]
                         for keys in block.layouts for k in keys}
-                value, path = block.price(prices, fees, self.encoded)
-                lower += value
-                paths.append(path)
-                values.append(value)
-            return lower, values, paths
+                return (name, iterations, exact), (block, weights, resident_prices, fees, self.encoded & fees.keys(), scale, exact)
+
+            values, paths = zip(*checked_map(self.block_map, _block_column, (task(*item) for item in self.blocks.items())))
+            return lower + sum(values), values, paths
 
         iterations = 0
         while True:

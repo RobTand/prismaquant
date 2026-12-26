@@ -1,0 +1,1074 @@
+"""The GPU workers of the DeepSeek-V4.1 stages: URTQ1 encode, live parity and B2 scores.
+
+``launch`` runs on the host, in the admitted Flux job. It starts one container and runs this file in it. ``main`` runs there.
+
+**No numerical drift.** Three pinned sets of bytes from outside this checkout make most of the numbers:
+
+* ``runtime.numerics``: ``dsv41_common.py``, ``dsv41_engram.py`` and ``dsv41_sweep.py``. Their digest is a part of the identity of the
+  finished capture. They also hold their own thread pools, which PQ #1294 does not admit into this package.
+* ``runtime.src``: the ``prismaquant`` package of the capture, with the encoder and the wire format (``harness.src_tree_sha256``).
+* ``runtime.harness``: the sealed capture harness.
+
+This file adds the Grams and priors of the experts, the prices, the batches and the B2 sums. They equal the WS-C code bit for bit on its
+synthetic model. Repeat that comparison after an edit of ``ExpertBank``, ``Inputs``, ``encode``, ``PoolDeltas`` or ``RenderB2``.
+
+A job checks each digest before it computes. So the container imports ``prismaquant`` from ``runtime.src``, and only the modules in
+``CHECKOUT_MODULES`` from this checkout. The sweep imports two modules by name, ``dsv41_gate`` and ``dsv41_b2``. ``_attach`` gives it
+:class:`SweepGate`, and :class:`PoolDeltas` with :class:`RenderB2`.
+"""
+from contextlib import closing
+import json
+import math
+import mmap
+import os
+from pathlib import Path
+import resource
+import signal
+import subprocess
+import sys
+import threading
+import time
+from types import SimpleNamespace
+import zipfile
+
+CHECKOUT_MODULES = ("dag_graph", "dag_identity", "dag_protocol", "dag_telemetry", "dag_worker_telemetry", "io_engine", "pqx_dsv41_contract", "pqx_dsv41_dag", "pqx_dsv41_workers")
+
+
+class _Checkout:
+    """Import ``CHECKOUT_MODULES`` from the directory of this file, and leave every other module to the pinned package."""
+
+    @staticmethod
+    def find_spec(name, _path=None, _target=None):
+        from importlib.util import spec_from_file_location
+        package, _, module = name.rpartition(".")
+        if package == "prismaquant" and module in CHECKOUT_MODULES:
+            return spec_from_file_location(name, Path(__file__).with_name(module + ".py"))
+
+
+if __name__ == "__main__":  # In the container. The name of this module is then not in a package yet.
+    sys.meta_path.insert(0, _Checkout)
+    from prismaquant.pqx_dsv41_workers import main as _main
+    sys.exit(_main(sys.argv[1:]))
+
+from . import pqx_dsv41_dag as D  # noqa: E402
+from .dag_protocol import HostYield  # noqa: E402
+from .dag_worker_telemetry import WorkerTelemetry, cgroup_dir  # noqa: E402
+from .digests import IncrementalSha256, bytes_sha256hex  # noqa: E402
+
+need = D.need
+
+
+# ---- the host side -------------------------------------------------------------------------------------------------------
+
+
+def memory_sample(budget, rss, gpu, cgroup_root=None):
+    """Read the job cgroup. Its peak already includes the file cache, even after the writer exits."""
+    root = cgroup_dir() if cgroup_root is None else Path(cgroup_root)
+    try:
+        file, = [int(line.split()[1]) for line in (root / "memory.stat").read_text().splitlines() if line.startswith("file ")]
+        peak = int((root / "memory.peak").read_text())
+    except (OSError, ValueError, IndexError) as exc:
+        raise ValueError(f"missing or invalid cgroup memory evidence at {root}") from exc
+    return dict(cgroup_peak_bytes=peak, cgroup_file_bytes=file, rss_bytes=rss, gpu_envelope_bytes=gpu,
+                combined_bytes=peak + (gpu if budget["unified"] else 0), booked_gib=budget["booked_gib"])
+
+
+def gpu_memory(spec, common, reserved=0, sampled_rss=0):
+    _, gpu, rss, hwm = common.C.live_memory()
+    budget = spec["budget"]
+    sample = memory_sample(budget, max(rss, hwm, sampled_rss), max(gpu, reserved))
+    return dict(D.check_memory(sample, budget), budget=budget)
+
+
+def execute_dsv41(spec, output, telemetry):
+    """Run a CPU stage here or start the admitted GPU container."""
+    if spec["op"] in D.CPU:
+        output.mkdir(parents=True)
+        with telemetry.span("compute"):
+            D.CPU[spec["op"]](spec, output)
+        budget = spec["budget"]
+        sample = memory_sample(budget, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024, 0)
+        telemetry.event("hardware", **sample, peak_rss_bytes=sample["rss_bytes"])
+        return D.check_memory(sample, budget)
+    return launch_dsv41(spec, output, telemetry)
+
+
+def lab_work(memory_gib, run=subprocess.run, meminfo=Path("/proc/meminfo")):
+    """What outside the fleet holds this host, or ``None``: a GPU process, a container or too little free memory."""
+    for what, command in (("a GPU process", ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"]), ("a container", ["podman", "ps", "-q"])):
+        found = run(command, capture_output=True, text=True, timeout=20)
+        if found.returncode or found.stdout.strip():
+            return f"{what}: {found.stdout.strip() or found.stderr.strip()}"
+    free = next(int(line.split()[1]) for line in meminfo.read_text().splitlines() if line.startswith("MemAvailable"))
+    if free < memory_gib << 20:
+        return f"only {free >> 20} GiB of memory are available"
+
+
+def _model(spec):
+    """The model directory that the policy gives to this host. A job never takes the other one."""
+    where = spec["host"]["model"]
+    need(where in ("staged", "shared"), f"{spec['host']['name']} has no model source for this stage")
+    return Path(spec["runtime"]["staged_model" if where == "staged" else "model"])
+
+
+def _container(spec, output, scratch, name, image, state):
+    """The ``podman run`` command of a job. Every input is read-only, except the output, the scratch and the local NVMe directories."""
+    host, runtime = spec["host"], spec["runtime"]
+    checkout, native, model = Path(__file__).resolve().parents[1], Path(os.environ["OUT"]), _model(spec)
+    cpus = next(line.split()[1] for line in Path("/proc/self/status").read_text().splitlines() if line.startswith("Cpus_allowed_list"))
+    gpu = dict(spark=["--device", "nvidia.com/gpu=all", "--userns=keep-id", "--user=1000:1000"], trixie=["--device", "nvidia.com/gpu=all"],
+               celestia=["--device=/dev/kfd", "--device=/dev/dri", "--group-add=keep-groups", "--security-opt=seccomp=unconfined"])[host["kind"]]
+    read_only = {checkout, *(Path(runtime[k]) for k in ("model", "numerics", "src", "harness", "sizing", "source_tensors", "io_rs_root")), model, Path(spec["capture"]["root"])}
+    if spec["op"] == "parity":
+        read_only |= {Path(ref["path"]).parent for ref in spec["units"].values()}
+    if spec["op"] == "b2":
+        read_only |= {Path(runtime["draws"]), Path(spec["pool"]["path"]).parent, *(Path(spec[k]["path"]) for k in ("plan", "decision", "expected", "evidence"))}
+        if "engram" in runtime:
+            read_only.add(Path(runtime["engram"]).parent)
+    mounts = [f"{p}:{p}:ro" for p in sorted(read_only)] + [f"{output}:{output}", f"{native}:{native}", f"{scratch}:/scratch"]
+    if state is not None:
+        mounts.append(f"{D.STATE}:/nvme")
+    if host["bank_cache"]:
+        mounts.append(f"{D.STATE}/bank:/bank")
+    env = dict(HOME="/scratch/home", TMPDIR="/scratch/tmp", OUT="/scratch/out", PYTHONPATH=f"/scratch/site:{runtime['src']}:{runtime['numerics']}", PYTHONDONTWRITEBYTECODE=1, HF_HUB_OFFLINE=1, TRANSFORMERS_OFFLINE=1,
+               OMP_NUM_THREADS=1, MKL_NUM_THREADS=1, OPENBLAS_NUM_THREADS=1, PYTORCH_ALLOC_CONF=f"expandable_segments:{host['kind'] != 'celestia'}", WSC_BASE=runtime["harness"], WSC_MODEL_DIR=model,
+               WSC_KIND=host["kind"], WSC_HOST=host["name"], WSC_JOB=os.environ["FLUX_JOB_ID"], WSC_IMAGE_ID=image, WSC_WHEEL_SHA=D.file_sha(host["wheel"]), PQ_TELEMETRY_DIR=native)
+    library = Path(runtime["io_rs_root"]) / runtime["io_rs"][host["kind"]]
+    env |= dict(PQ_IO_RS=library, PQ_IO_RS_SHA256=D.file_sha(library))
+    return ["podman", "run", "--rm", "--name", name, "--pull=never", "--network=none", "--cgroups=disabled", f"--cpuset-cpus={cpus}", *gpu, "--shm-size=2g", "--entrypoint=", "--workdir=/scratch",
+            *(x for m in mounts for x in ("-v", m)), *(x for k, v in env.items() for x in ("-e", f"{k}={v}")), image, "python3", "-P", "-B", "-u", str(Path(__file__).resolve()), "/scratch/request.json", str(output)]
+
+
+def launch_dsv41(spec, output, telemetry, run=subprocess.run, start=subprocess.Popen):
+    """Run one GPU job in its pinned container. Work of the lab on the host gives :class:`HostYield`: nothing failed, so no retry is used."""
+    host, scratch = spec["host"], Path(os.environ["TMPDIR"])
+    if spec["op"] == "encode":
+        D.admits(spec["policy"], host["name"], "encode", spec["unit"]["kind"], spec["unit"]["experts"])
+    if host.get("lab") and (why := lab_work(spec["budget"]["booked_gib"], run)):
+        raise HostYield(f"{host['name']} has other work: {why}")
+    need(D.file_sha(host["wheel"]) == host["pins"]["wheel_sha256"], f"{host['wheel']}: not the pinned wheel")
+    image = run(["podman", "image", "inspect", "--format", "{{.Id}}", host["image"]], capture_output=True, text=True, check=True).stdout.strip()
+    need(image == host["pins"]["image_id"], f"{host['image']} is {image}, not the pinned image")
+    for d in ("site", "home", "tmp", "out/results"):
+        (scratch / d).mkdir(parents=True)
+    with zipfile.ZipFile(host["wheel"]) as wheel:
+        wheel.extractall(scratch / "site")
+    output.mkdir(parents=True)
+    forward = spec["op"] == "b2" and spec["part"]["layers"] is None
+    state = None
+    if spec["op"] == "b2":
+        state = D.state_dir(output if forward else Path(spec["forward"]))
+        need(forward or state == spec["state"]["dir"], "foreign B2 input state")
+    if forward:  # An earlier attempt that died without its cleanup left up to 87 GB here.
+        D.drop_attempts(output)
+        (D.STATE / Path(state).name).mkdir(parents=True)
+    if host["bank_cache"]:
+        (D.STATE / "bank").mkdir(parents=True, exist_ok=True)
+    (scratch / "request.json").write_bytes(D.encode_dsv41_json(spec | dict(state_dir=state)))
+    name, record = f"pq-{os.environ['FLUX_JOB_ID']}", Path(os.environ["OUT"], "container.json")
+    held = dict(schema="prismaquant.dsv41_container.v1", job_id=os.environ["FLUX_JOB_ID"], name=name, image=image)
+    D.write_dsv41_json(record, held | dict(removed=False))  # The Flux wrapper keeps the scratch until this says True.
+    handlers = {s: signal.signal(s, lambda number, _frame: sys.exit(128 + number)) for s in (signal.SIGTERM, signal.SIGINT)}
+    code = None
+    try:
+        code = start(_container(spec, output, scratch, name, image, state)).wait(timeout=D.SOFT_S)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"{name} ran longer than {D.SOFT_S} s") from None
+    finally:
+        for s, handler in handlers.items():
+            signal.signal(s, handler)
+        if code is None:
+            run(["podman", "kill", "-s", "KILL", name], capture_output=True, timeout=5)  # "rm" alone waits 10 s for TERM.
+        gone = run(["podman", "rm", "-f", "--ignore", name], capture_output=True, timeout=20).returncode == 0
+        D.write_dsv41_json(record, held | dict(removed=gone, exit=code))
+        if forward and code != 0:
+            D.drop_attempts(output)
+    if code and host.get("lab") and (why := lab_work(spec["budget"]["booked_gib"], run)):
+        raise HostYield(f"{host['name']}: the container ended with {code} beside other work: {why}")
+    if code:
+        raise subprocess.CalledProcessError(code, name)
+    path = output / dict(encode="unit.json", parity="parity.json", b2="part.json")[spec["op"]]
+    doc, budget = D.read(path), spec["budget"]
+    D.check_memory(doc, budget)
+    sample = memory_sample(budget, doc["rss_bytes"], doc["gpu_envelope_bytes"])
+    telemetry.work(**doc["timings"], **sample, host_budget_bytes=budget["host_limit_bytes"], vram_budget_bytes=budget["vram_limit_bytes"])
+    D.check_memory(sample, budget)
+    need(sample["cgroup_peak_bytes"] >= doc["cgroup_peak_bytes"], "cgroup peak decreased after the container")
+    D.write_dsv41_json(path, doc | sample)
+    return sample
+
+
+# ---- the container side: what the pinned sweep imports -------------------------------------------------------------------
+
+
+class SweepGate:
+    """The part of ``dsv41_gate`` that the pinned numerics call, on the pins of this request and not on a file beside the code."""
+
+    BUDGET, write_json, read, digest, file_sha, parts = D.BUDGET, staticmethod(D.write_dsv41_json), staticmethod(D.read), staticmethod(D.digest), staticmethod(D.file_sha), staticmethod(D.parts)
+
+    def __init__(self, spec):
+        self.spec, self.pins = spec, spec.get("pins")
+
+    def generation(self, path, production=False, sha256=None):
+        return D.generation(path, self.pins if production else None, sha256)
+
+    @staticmethod
+    def verify_libraries(pinned, host, package, harness, sizing, env=os.environ):
+        """The mounted trees, the image and the wheels of this job against the pins."""
+        need(D.tree_sha(package) == pinned["src_tree_sha256"], "the prismaquant tree of the capture changed")
+        need(D.file_sha(harness) == pinned["capture_harness_sha256"] and D.file_sha(sizing) == pinned["sizing_sha256"], "the sealed harness changed")
+        for k, v in dict(WSC_IMAGE_ID="image_id", WSC_WHEEL_SHA="wheel_sha256", PQ_IO_RS_SHA256="pq_io_rs_sha256").items():
+            need(env.get(k) == host[v], f"{k} is {env.get(k)}, not {host[v]}")
+
+    def verify_staged(self, identity, model, draws):
+        """The sweep code, the source and the draws against the identity of the generation."""
+        src, model, where = identity["source"], Path(model), self.spec["host"]["model"]
+        need(D.tree_sha(self.spec["runtime"]["numerics"], D.NUMERICS) == identity["numerics_sha256"], "the sweep code is not that of the generation")
+        for name, want in ((("staged.json", "staged_manifest_sha256"),) if where == "staged" else ()) + (("config.json", "config_sha256"), ("model.safetensors.index.json", "index_sha256"), ("tokenizer.json", "tokenizer_sha256")):
+            need((model / name).exists() and D.file_sha(model / name) == src[want], f"{where} {name} changed")
+        if where == "staged":
+            staged = D.read(model / "staged.json")
+            need(sorted(h for v in staged.values() for h in v["holes"]) == src["holes"] and all((model / n).stat().st_size == v["bytes"] and not (model / n).stat().st_mode & 0o222 for n, v in staged.items()), "a staged shard has another size or is not read-only")
+        else:
+            check_shared(self.pins["shared_source"], model)
+        for name, want in src["retained_spans"].items():
+            with open(model / name, "rb") as f:
+                f.seek(want["offset"])
+                need(bytes_sha256hex(f.read(want["bytes"])) == want["sha256"], f"{name}: the retained projections changed")
+        for name, want in identity["draws"].items():
+            need(D.file_sha(Path(draws) / name) == want["sha256"], f"draw {name} changed")
+
+
+def check_shared(shared, model):
+    """No shard of the shared model was written since a job proved its SHA-256. The file server sets the change time at each write."""
+    need(Path(model) == Path(shared["path"]), f"{model}: this host reads the shared model {shared['path']}")
+    for name, want in shared["shards"].items():
+        s = (Path(model) / name).stat()
+        need(f"{s.st_size} {s.st_mtime_ns} {s.st_ctime_ns}" == want, f"{name}: changed after its SHA-256 was proved. Hash it again and pin it")
+
+
+def _attach(spec):
+    """Load the pinned numerics: ``(dsv41_common, dsv41_sweep)``. They must be the exact bytes of the capture."""
+    root = Path(spec["runtime"]["numerics"])
+    want = spec["pins"]["numerics_sha256"] if "pins" in spec else spec["numerics_sha256"]
+    need(D.tree_sha(root, D.NUMERICS) == want, f"{root}: not the pinned sweep numerics")
+    sys.modules["dsv41_gate"], sys.modules["dsv41_b2"] = SweepGate(spec), SimpleNamespace(PoolDeltas=PoolDeltas, RenderB2=RenderB2)
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    import dsv41_common
+    import dsv41_sweep
+    return dsv41_common, dsv41_sweep
+
+
+def _dsv41_environment():
+    return {k: os.environ.get(k) for k in ("WSC_HOST", "WSC_JOB", "WSC_IMAGE_ID", "WSC_WHEEL_SHA")}
+
+
+def _source_reader(common, model, rows, spec):
+    """The pinned ``Reader`` with the bytes of each source tensor compared in memory with the digest list of the authenticated shards.
+    Only a synthetic checkpoint works without that list."""
+    want = spec["pins"]["source_tensors_sha256"] if "pins" in spec else spec["source_tensors_sha256"]
+    digests = D.load_dsv41_json(spec["runtime"]["source_tensors"], want)[0]["tensors"] if model == common.MODEL else None
+
+    class SourceReader(common.Reader):
+        def check(self, key, buf):
+            need(digests is None or bytes_sha256hex(memoryview(buf.numpy())) == digests.get(key), f"{key}: not the bytes of the pinned source")
+            return super().check(key, buf)
+    return SourceReader(model, rows)
+
+
+def _open_source(spec, common, layer):
+    """``(text config, checked reader, checkpoint digests, production)`` after the runtime of this job agrees with its pins. ``launch`` always
+    makes the pinned model the campaign model, so only a test can open another one."""
+    model = _model(spec)
+    production = model == common.MODEL
+    cfg, rows, digests = common.open_checkpoint(model, lambda t: [max(layer, 0)])
+    need(digests == spec["digests"], "another checkpoint")
+    if production:
+        SweepGate.verify_libraries(spec["harness"], spec["host"]["pins"], Path(common.Q.__file__).parent, common.C.__file__, common.C.SIZING_PIN)
+        if spec["host"]["model"] == "shared":
+            check_shared(spec["shared_source"], model)
+    return cfg["text_config"], _source_reader(common, model, rows, spec), digests, production
+
+
+# ---- encode --------------------------------------------------------------------------------------------------------------
+
+
+class ExpertBank:
+    """The FFN rows of one layer. ``stats(e, w1, w3)`` gives the Grams of expert ``e`` and, if it is cold, of its near-miss rows.
+
+    The rows stay on the device with unified memory and in host memory otherwise. Products and sums are FP64."""
+
+    def __init__(self, common, sweep, banks, limit, experts, device, on_device=True):
+        import torch
+        self.common, self.sweep, self.dev, self.limit, place = common, sweep, device, limit, device if on_device else "cpu"
+        starts = [0, *torch.tensor([len(b["x"]) for b in banks]).cumsum(0).tolist()]
+        self.x = torch.empty((starts[-1], banks[0]["x"].shape[1]), dtype=banks[0]["x"].dtype, device=place)
+        for lo, b in zip(starts, banks):
+            x = b.pop("x")  # Free each block after its copy.
+            self.x[lo:lo + len(x)] = x
+        self._index(torch, banks, starts, experts)
+
+    def _index(self, torch, banks, starts, experts):
+        self.w = torch.cat([b["w"].to(self.dev) for b in banks])
+        self.token, self.slot, self.off = self.sweep.route_index(torch.cat([b["ids"].to(self.dev) for b in banks]), experts)
+        self.near = [(lo, b["prior_off"].tolist(), *(b[k].to(self.dev) for k in ("prior_rows", "prior_w", "prior_rank"))) for lo, b in zip(starts, banks)]
+
+    def near_miss(self, e):
+        """Rows and weights of the best near-miss tokens over all blocks, in stable rank order."""
+        import torch
+        parts = [(rows[off[e]:off[e + 1]].long() + lo, w[off[e]:off[e + 1]], rank[off[e]:off[e + 1]]) for lo, off, rows, w, rank in self.near]
+        rows, w, rank = (torch.cat(v) for v in zip(*parts))
+        best = torch.argsort(-rank, stable=True)[:self.common.Q.NEARMISS_TOP_M]
+        return rows[best], w[best]
+
+    def stats(self, e, w1, w3):
+        """``({"w1": (H, prior), "w2": (H, prior)}, facts)`` with the teacher BF16 weights ``w1`` and ``w3``."""
+        import torch
+        from torch.nn import functional as F
+        H, I, gu, tile = w1.shape[1], w1.shape[0], torch.cat((w1, w3)).bfloat16(), self.sweep.TILE
+
+        def grams(tok, w, want):
+            h13, h2 = (torch.zeros((k, k), dtype=torch.float64, device=self.dev) if k else None for k in want)
+            for lo in range(0, len(tok), tile):
+                x, a = self.x[tok[lo:lo + tile].to(self.x.device)].to(self.dev), w[lo:lo + tile, None]
+                self.sweep.gram64(h13, a.double() * x.double())
+                if h2 is not None:
+                    self.sweep.gram64(h2, (a * self.sweep.swiglu(*F.linear(x, gu.to(x.dtype)).chunk(2, -1), self.limit)[2]).to(x.dtype).double())
+            return [None if h is None else self.common.mirror(h.float()) for h in (h13, h2)]
+        at = slice(self.off[e], self.off[e + 1])
+        tok, w = self.token[at], self.w[self.token[at], self.slot[at]]
+        n, seen, prior = len(tok), grams(tok, w, (H, I)), (None, None)
+        facts = dict(n=n, prior_rows=0, w_sum=float(w.sum()), w2_sum=float(w.double().square().sum()), energy=float(seen[1].diagonal().sum()))
+        if n < H:  # A Gram of fewer rows than its width is singular: add the near-miss prior.
+            rows, near_w = self.near_miss(e)
+            prior = grams(rows, near_w, (H, I if n < I else 0))
+            trace = [None if h is None else float(h.diagonal().sum(dtype=torch.float64)) for h in prior]
+            need(len(rows) and all(v is None or 0 < v < math.inf for v in trace), f"expert {e}: unusable near-miss prior {trace}")
+            facts |= dict(prior_rows=len(rows), prior_trace=trace)
+        return {"w1": (seen[0], prior[0]), "w2": (seen[1], prior[1])}, facts
+
+
+PAGE, STEP = 4096, 64 << 20
+
+
+def direct(path, spans):
+    """Yield ``(buffer, skip, bytes)`` for each ``(lo, hi)`` of ``spans`` through O_DIRECT, read ahead by one. A buffer is valid until the next step."""
+    from .io_engine import ordered_thread_map
+
+    fd, bufs = os.open(path, os.O_RDONLY | os.O_DIRECT), [mmap.mmap(-1, STEP + 4 * PAGE) for _ in range(3)]
+
+    def read(i):
+        lo, hi = spans[i]
+        at, got, buf = lo // PAGE * PAGE, 0, bufs[i % 3]
+        while at + got < hi:
+            n = os.preadv(fd, [memoryview(buf)[got:-(-(hi - at) // PAGE) * PAGE]], at + got)
+            need(n > 0 and (n % PAGE == 0 or at + got + n >= hi), f"short direct read {path}")
+            got += n
+        return buf, lo - at, hi - lo
+    try:
+        with closing(ordered_thread_map(read, range(len(spans)), max_workers=2, max_in_flight=2)) as reads:
+            yield from reads
+    finally:
+        os.close(fd)
+
+
+def stage(src, cache, sha):
+    """The local copy of ``src``, named by its tensor digest. ``(path, bytes)``; 0 bytes if it was there."""
+    dst, size = Path(cache) / f"{sha}.safetensors", os.path.getsize(src)
+    if dst.exists() and dst.stat().st_size == size:
+        return dst, 0
+    tmp = dst.with_suffix(f".{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_DIRECT, 0o644)
+    try:
+        for buf, _, n in direct(src, [(a, min(size, a + STEP)) for a in range(0, size, STEP)]):
+            view, done, full = memoryview(buf), 0, -(-n // PAGE) * PAGE
+            while done < full:
+                done += os.write(fd, view[done:full])
+        os.ftruncate(fd, size), os.replace(tmp, dst)
+    finally:
+        os.close(fd), tmp.unlink(missing_ok=True)
+    return dst, size
+
+
+class _Rows:
+    """``x[rows]`` with row numbers of the whole bank, from the kept rows on the host."""
+
+    def __init__(self, kept, where):
+        self.kept, self.where, self.device, self.dtype = kept, where, kept.device, kept.dtype
+
+    def __getitem__(self, rows):
+        at = self.where[rows]
+        need(bool((at >= 0).all()), "a row that this job did not keep")
+        return self.kept[at]
+
+
+class StreamBank(ExpertBank):
+    """The bank of a host with little memory. One pass hashes every byte and keeps only the rows of this job."""
+
+    def __init__(self, common, sweep, files, limit, total, device, experts):
+        """``files`` = ``[(path, tensor digest)]`` in row order; ``experts`` are those of this job, ``total`` those of the layer."""
+        import torch
+        kinds = {v: k for k, v in common._NAMES.items()}
+        self.common, self.sweep, self.dev, self.limit, heads = common, sweep, device, limit, []
+        for path, _ in files:
+            with open(path, "rb", buffering=0) as f:
+                n = int.from_bytes(f.read(8), "little")
+                spec = {k: v for k, v in json.loads(f.read(n)).items() if k != "__metadata__"}
+                raw, got = bytearray(spec["x"]["data_offsets"][0]), 0
+                while got < len(raw):
+                    step = f.readinto(memoryview(raw)[got:])
+                    need(step, f"short read {path}")
+                    got += step
+            need(max(spec) == "x", "x is not the last tensor of the bank")
+            small = {k: torch.frombuffer(raw, dtype=torch.uint8, count=v["data_offsets"][1] - v["data_offsets"][0], offset=v["data_offsets"][0]).clone().view(kinds[v["dtype"]]).reshape(v["shape"]) for k, v in spec.items() if k != "x"}
+            heads.append((small, spec["x"], 8 + n))
+        starts = [0, *torch.tensor([h[1]["shape"][0] for h in heads]).cumsum(0).tolist()]
+        self._index(torch, [s for s, *_ in heads], starts, total)
+        width, kind, keep = heads[0][1]["shape"][1], kinds[heads[0][1]["dtype"]], torch.zeros(starts[-1], dtype=torch.bool)
+        for e in experts:
+            keep[self.token[self.off[e]:self.off[e + 1]].cpu()] = True
+            if self.off[e + 1] - self.off[e] < width:
+                keep[self.near_miss(e)[0].cpu()] = True
+        where = torch.where(keep, keep.cumsum(0) - 1, -1)
+        kept = torch.empty((int(keep.sum()), width), dtype=kind)
+        for (path, sha), (small, x, base), lo in zip(files, heads, starts):
+            h, rows, row = IncrementalSha256(), x["shape"][0], kept.element_size() * width
+            for k in sorted(small):
+                h.update(f"{k}|{small[k].dtype}|{tuple(small[k].shape)}|".encode()), h.update(small[k].contiguous().reshape(-1).view(torch.uint8).numpy())
+            h.update(f"x|{kind}|{tuple(x['shape'])}|".encode())
+            at, step = base + x["data_offsets"][0], STEP // row
+            spans = [(at + a * row, at + min(rows, a + step) * row) for a in range(0, rows, step)]
+            for i, (buf, skip, n) in enumerate(direct(path, spans)):
+                h.update(memoryview(buf)[skip:skip + n])
+                a = lo + i * step
+                pick = keep[a:a + n // row].nonzero().flatten()
+                if len(pick):
+                    part = torch.frombuffer(buf, dtype=torch.uint8, count=n, offset=skip).view(-1, row)
+                    to = where[a + pick]
+                    kept.view(torch.uint8)[int(to[0]):int(to[-1]) + 1] = part[pick]
+            need(h.hexdigest() == sha, f"{path}: the bytes differ from their recorded digest")
+        self.x = _Rows(kept, where)
+
+
+class Inputs:
+    """Weights, Grams, sample counts and output Fishers of one layer, from the approved capture only."""
+
+    def __init__(self, spec, common, sweep, t, reader, digests, production, device, telemetry):
+        self.spec, self.common, self.sweep, self.t, self.reader, self.dev, self.telemetry, self.checked = spec, common, sweep, t, reader, device, telemetry, []
+        unit = spec["unit"]
+        self.unit, self.layer, self.digests, self.production = unit, unit["layer"], digests, production
+        stem, self.kind = ("head", "head") if unit["kind"] == "head" else (f"layer_{self.layer:02d}", "bank" if unit["kind"] == "experts" else "dense")
+        root = Path(spec["capture"]["root"])
+        self.gen, done = D.open_capture(root, spec["capture"]["sha256"], kept=spec["capture"]["kept"])
+        need(self.gen["generation_id"] == spec["generation_id"], "a capture of another generation")
+        self.name = "head.safetensors" if self.kind == "head" else common.tagged(self.layer, self.kind)
+        part, at = D.parts(self.gen["plan"]), self.layer if self.layer >= 0 else self.gen["plan"]["layers"] - 1
+        pick = lambda kind: sorted((n for n, p in part.items() if p["kind"] == kind and p["layers"][0] <= at < p["layers"][1]), key=lambda n: part[n]["rows"])
+        self.blocks = [(root / n, done[n]) for n in pick("block")]
+        self.meta = [self.marker(p, f"{stem}.meta.json", d) for p, d in self.blocks]
+        if self.kind != "bank":
+            self.tensors = [self.verified(p, self.name, m, d) for (p, d), m in zip(self.blocks, self.meta)]
+        self.fishers, name, method = [], "fisher_head" if self.kind == "head" else f"fisher_{self.layer:02d}", self.gen["identity"]["method"]
+        for n in pick("fisher"):
+            m = self.marker(root / n, f"{name}.json", done[n])
+            need((m["probes"], m["seed"]) == (method["probes"], method["seed"]) if "probes" in m else self.kind == "head", f"{name}: another probe")
+            self.fishers.append((self.verified(root / n, f"{name}.safetensors", m, done[n]), m["leaves"], m["active_targets"]))
+        self.check_fishers()
+
+    def marker(self, root, name, done):
+        """One capture marker. Its bytes are those of the committed part, and it names this checkpoint, generation, layer and draw."""
+        m, _ = D.load_dsv41_json(root / name, done["markers"][name])
+        g, d = self.gen, m["draw"]
+        need(m["digests"] == self.digests and m["layer"] == self.layer, f"{name}: another checkpoint or layer")
+        need(m["generation_id"] == g["generation_id"] and m["identity_sha256"] == g["identity_sha256"] and m["part"] == root.name and d["rows"] == done["rows"], f"{name}: another generation")
+        if done["kind"] == "fisher":
+            need(type(m.get("active_targets")) is int and m["active_targets"] == done["active_targets"],
+                 f"{name}: Fisher population differs from the committed part")
+        need(not self.production or (d["role"] == "encode" and d["disjoint"] and len(set(d["disjoint"].values())) == 3), f"{name}: the draw is not a disjoint encode draw")
+        return m
+
+    def verified(self, root, name, marker, done):
+        """The tensors of one capture file. The bytes in memory have the digest of the marker and of the committed part."""
+        want = self.committed(root, name, marker, done)
+        with self.telemetry.span("io_read", tier="shared_fs", bytes=done["files"][name]["bytes"], file=f"{root.name}/{name}"):
+            return self.common.read_tensors(root / name, want)
+
+    def committed(self, root, name, marker, done):
+        want = done["files"][name]["tensors_sha256"]
+        need(marker["files"][name]["tensors_sha256"] == want, f"{name}: the marker and the committed part differ")
+        self.checked.append(dict(part=root.name, file=name, tensors_sha256=want, rows=done["rows"]))
+        return want
+
+    def check_fishers(self):
+        """Each leaf has counts. A visited leaf has a finite, nonnegative vector of its shape. An unvisited leaf has none."""
+        t = self.t
+        spec = {"head": ("head", 0, (t["vocab_size"], t["hidden_size"]), "head")} if self.kind == "head" else self.common.leaves(t, self.layer)
+        need(self.fishers, "no Fisher population")
+        spans = sorted(f["rows"] for f in self.gen["plan"]["fishers"])
+        for (tensors, facts, active), (lo, hi) in zip(self.fishers, spans, strict=True):
+            need(type(active) is int and active > 0, "invalid Fisher population")
+            need(set(facts) == set(spec), f"the Fisher counts do not cover the leaves: {sorted(set(facts) ^ set(spec))[:4]}")
+            for k, f in facts.items():
+                need(all(type(f.get(field)) is int and f[field] >= 0 for field in ("visits", "positive", "contributing"))
+                     and f["contributing"] <= f["visits"] * self.gen["identity"]["method"]["probes"], f"{k}: invalid Fisher counts {f}")
+            need(set(tensors) == {f"{k}.p_out" for k, f in facts.items() if f["visits"]}, "a Fisher vector is missing, or a leaf without a visit has one")
+            for k, f in facts.items():
+                v = tensors.get(f"{k}.p_out")
+                need(f["contributing"] == f["positive"] == 0 if v is None else list(v.shape) == [spec[k][2][0]] and bool((v.isfinite() & (v >= 0)).all()) and int((v > 0).sum()) == f["positive"]
+                     and (f["positive"] > 0) == (f["contributing"] > 0), f"{k}: the Fisher vector does not agree with its counts {f}")
+                need(".ffn.experts." in k or f["positive"] > 0, f"{k}: a dense leaf or the head without a price")
+                if k == "head":
+                    need(f["visits"] == f["contributing"] == active, "head Fisher counts differ from active targets")
+                elif ".ffn.experts." not in k:
+                    need(f["visits"] == (hi - lo) * self.gen["identity"]["method"]["seq_len"], f"{k}: invalid dense visits")
+        if self.kind == "bank":  # The reverse sweep must see the routes that the forward sweep stored for the same rows.
+            hits = [0] * t["n_routed_experts"]
+            for m in self.meta:
+                if any(a <= m["draw"]["rows"][0] < b for a, b in spans):
+                    hits = [x + y for x, y in zip(hits, m["hits"])]
+            for k in spec:
+                if ".experts." in k:
+                    n = sum(f[k]["visits"] for _, f, _ in self.fishers)
+                    need(n == hits[int(k.split(".")[4])], f"{k}: {n} Fisher visits, but the forward sweep routed {hits[int(k.split('.')[4])]} tokens")
+
+    def gram(self, owner):
+        """``(H, samples)`` of one dense owner: the sum of its blocks."""
+        h = sum(t[owner + ".H"].to(self.dev).double() for t in self.tensors)
+        return self.common.unpack_gram(h.float()), sum(m["samples"] if self.kind == "head" else m["dense"][owner] for m in self.meta)
+
+    def price(self, leaf):
+        """Keep the verified-zero reason first. Use unit prices for other routed experts and committed Fisher prices elsewhere."""
+        facts = [f[leaf] for _, f, _ in self.fishers]
+        if not any(f["contributing"] for f in facts):
+            return None, f"unit (verified: {sum(f['visits'] for f in facts)} visits, 0 completion cotangents)"
+        if ".ffn.experts." in leaf:
+            return None, "unit (routed policy)"
+        # A population is a mean over its own active targets. A leaf that a population did not visit has a verified zero there.
+        total = sum(n for *_, n in self.fishers)
+        p = sum(t[f"{leaf}.p_out"].to(self.dev).double() * n for t, _, n in self.fishers if f"{leaf}.p_out" in t) / total
+        return p.float(), D.fisher_label(leaf)
+
+    def bank(self, host):
+        """The bank in memory, or from the local NVMe copy with every byte hashed in this job."""
+        for (p, _), m in zip(self.blocks, self.meta):
+            need(m["nearmiss_rule"] == self.sweep.NEARMISS_RULE, f"{p.name}: another near-miss rule")
+        limit, total = self.t["swiglu_limit"], self.t["n_routed_experts"]
+        if not host["bank_cache"]:
+            banks = [self.verified(p, self.name, m, d) for (p, d), m in zip(self.blocks, self.meta)]
+            return ExpertBank(self.common, self.sweep, banks, limit, total, self.dev, host["unified"])
+        cache = Path(os.environ.get("PQ_BANK_CACHE", "/bank"))
+        want = {self.committed(p, self.name, m, d): p / self.name for (p, d), m in zip(self.blocks, self.meta)}
+        # This job has the whole GPU, so no other job writes here. Files of other layers and the rest of a killed copy leave first.
+        [f.unlink() for f in cache.iterdir() if f.name not in {f"{sha}.safetensors" for sha in want}]
+        with self.telemetry.span("io_read", tier="shared_fs", file=self.name) as facts:
+            files = [(*stage(p, cache, sha), sha) for sha, p in want.items()]
+            facts["bytes"] = sum(n for _, n, _ in files)
+        try:
+            with self.telemetry.span("io_read", tier="nvme", file=self.name, bytes=sum(f.stat().st_size for f, *_ in files)):
+                return StreamBank(self.common, self.sweep, [(f, sha) for f, _, sha in files], limit, total, self.dev, range(*self.unit["experts"]))
+        except ValueError:  # A bad copy must leave too, or the next attempt would find it.
+            [f.unlink() for f, *_ in files]
+            raise
+
+    def batch(self, group):
+        """``group`` = ``{leaf: spec}``. Returns the FP32 weights, the output prices and ``{owner: (H, samples, prior)}``."""
+        import torch
+        t0, out = time.perf_counter(), dict(w={k: self.reader.fp32(v, self.dev) for k, v in group.items()}, price={k: self.price(k) for k in group}, gram={}, facts={})
+        for leaf, (_, _, _, owner) in group.items():
+            if owner in out["gram"]:
+                continue
+            if ".experts." in leaf:
+                stem, e = leaf.rsplit(".", 1)[0], int(leaf.split(".")[4])
+                grams, facts = self.experts.stats(e, out["w"][stem + ".w1"], out["w"][stem + ".w3"])
+                out["facts"][e] = facts
+                out["gram"] |= {f"{stem}.{k}": (h, facts["n"], prior) for k, (h, prior) in grams.items()}
+            else:
+                out["gram"][owner] = *self.gram(owner), None
+        for owner, (h, n, prior) in out["gram"].items():  # ``factor_gram`` takes the identity for a Gram without energy.
+            energy = [float(x.diagonal().sum(dtype=torch.float64)) for x in (h, prior) if x is not None]
+            need(all(math.isfinite(x) and x >= 0 for x in energy) and max(energy) > 0 and (n > 0 or prior is not None), f"{owner}: no Gram signal, {n} rows, energy {energy}")
+        out["load_s"] = time.perf_counter() - t0
+        return out
+
+
+def shapes(group):
+    """Split the leaves of one step into lockstep batches of one shape."""
+    out = {}
+    for leaf, spec in group.items():
+        out.setdefault((".shared_experts." in leaf, spec[2]), {})[leaf] = spec
+    return list(out.values())
+
+
+def _steps(common, unit, t, batch):
+    """``[{leaf: spec}]``: the leaves that one read-ahead step loads."""
+    if unit["kind"] == "head":
+        return [{"head": ("head", 0, (t["vocab_size"], t["hidden_size"]), "head")}]
+    if unit["kind"] == "dense":
+        return shapes(common.leaves(t, unit["layer"], []))
+    first, last = unit["experts"]
+    return [{k: v for k, v in common.leaves(t, unit["layer"], range(lo, min(lo + batch, last))).items() if ".experts." in k} for lo in range(first, last, batch)]
+
+
+def encode(spec, output, telemetry, device="cuda:0"):
+    """Encode each leaf of one unit at each rate of its menu. One factor serves all rates, and ``w1`` and ``w3`` of an expert share it.
+
+    A cell is admitted only with a finite, nonnegative priced loss and a clean row-collapse guard of the stored bytes. One thread reads the
+    next step and builds its Grams while the GPU encodes."""
+    import torch
+    from .io_engine import ordered_thread_map
+    from .urtq_names import format_urtq_name
+    from .urtq_spec import urtq_linear_bytes
+
+    t_start = time.perf_counter()
+    common, sweep = _attach(spec)
+    C, Q, unit, host, guard, plan = common.C, common.Q, spec["unit"], spec["host"], spec["guard"], spec["plan_doc"]
+    need([guard["base"][k] for k in ("rel_frob", "row_rel_frob", "row_min_rel_frob")] == [Q.COLLAPSE_REL_FROB, Q.COLLAPSE_ROW_REL_FROB, Q.COLLAPSE_ROW_MIN_REL_FROB], "the encoder has another base guard")
+    D.admits(spec["policy"], os.environ["WSC_HOST"], "encode", unit["kind"], unit["experts"])
+    budget, peak = spec["budget"], 0
+
+    def memory(label):
+        """Keep the process limits across CUDA peak resets. The final sample also checks the cgroup."""
+        nonlocal peak
+        _, reserved, _, rss = C.live_memory()
+        peak = max(peak, reserved)
+        need(rss <= budget["host_limit_bytes"] and peak <= budget["vram_limit_bytes"], f"memory budget exceeded ({label}): RSS {rss}, GPU {peak}")
+
+    with C.strict_ieee_fp32_matmul():  # The read-ahead thread builds Grams, so the precision is fixed for the whole process.
+        t, reader, digests, production = _open_source(spec, common, unit["layer"])
+        ph, store = common.Phases(device), common.Store(output, workers=2, limit=2 << 30)
+        ctx, inputs = Q.DeviceEncoderContext(device, max_tiles=host["max_tiles"]), Inputs(spec, common, sweep, t, reader, digests, production, device, telemetry)
+        work, bind = _steps(common, unit, t, host["batch"]), dict(unit=unit["id"], claim=f"{output.parent.parent.name}.{output.parent.name}")
+        records, files, cells, waited, col_chunk, turn = [], [], 0, 0.0, 8192 if unit["kind"] == "experts" else 32768, threading.Lock()
+        if unit["kind"] == "experts":
+            inputs.experts = inputs.bank(host)
+        setup_s = time.perf_counter() - t_start
+
+        def ahead(step):
+            with turn:  # One batch at a time, as one reader thread.
+                return inputs.batch(step)
+
+        with telemetry.span("compute"), closing(ordered_thread_map(ahead, work, max_workers=2, max_in_flight=2)) as batches:
+            loop = time.perf_counter()
+            for step in work:
+                t0 = time.perf_counter()
+                b = next(batches)
+                waited += time.perf_counter() - t0
+                for group in shapes(step):
+                    memory("before a batch")  # The next line clears the CUDA peak, which includes the load of the bank.
+                    torch.cuda.reset_peak_memory_stats()
+                    names, shape, tensors = list(group), list(group.values())[0][2], {}
+                    with ph("factor"):
+                        factor = {o: Q.factor_gram(b["gram"][o][0], b["gram"][o][1], is_moe_expert=unit["kind"] == "experts", prior=b["gram"][o][2],
+                                                   max_beta=Q.HEAD_MAX_BETA if unit["kind"] == "head" else 1.0) for o in {s[3]: 0 for s in group.values()}}
+                    rates = D.menu_of(names[0], plan["menus"])
+                    for rate in rates:
+                        name = format_urtq_name(rate)
+                        with ph("encode"):
+                            enc = Q.encode_urtq_batch(ctx, [b["w"][k] for k in names], [factor[group[k][3]] for k in names], rate, p_outs=[b["price"][k][0] for k in names],
+                                                      col_chunk=col_chunk, out_device="cpu" if unit["kind"] == "head" else None)
+                        cells += len(enc)
+                        for leaf, r in zip(names, enc):
+                            layout, (_, n, prior), g = urtq_linear_bytes(shape[1], shape[0], rate), b["gram"][group[leaf][3]], r.guard.record()
+                            held = sum(v.numel() * v.element_size() for v in r.tensors.values())
+                            need(held == layout.disk_bytes, f"wire bytes {leaf} {name}: {held} != {layout.disk_bytes}")
+                            why = D.rejections(r.proxy_error, g, guard["max_row_rel_frob"])
+                            records.append(dict(leaf=leaf, format=name, rate=rate, shape=shape, scale_dtype=r.scale_dtype, guard=g, guard_version=guard["version"], admitted=not why, rejected=why,
+                                                proxy_error=r.proxy_error if math.isfinite(r.proxy_error) else None, beta=r.beta, sigma_reg=r.sigma_reg, floored_rows=r.floored_rows,
+                                                price=b["price"][leaf][1], unit_price=b["price"][leaf][0] is None, samples=n, near_miss_prior=prior is not None, wire_bytes=layout.disk_bytes, resident_bytes=layout.resident_bytes))
+                            tensors |= {f"{leaf}|{name}.{k}": v for k, v in r.tensors.items()}
+                        del enc
+                    file = "head.safetensors" if unit["kind"] == "head" else common.tagged(unit["layer"], names[0].split(".", 2)[2].replace(".", "_") + f"_x{len(names)}")
+                    store.put(file, tensors)
+                    store.mark(file.replace(".safetensors", ".json"), dict(rows=records[-len(names) * len(rates):], digests=digests, inputs=inputs.checked, guard=guard, bind=bind), [file])
+                    files.append(file)
+                    memory(file)
+                    del factor, tensors
+                del b
+            loop = time.perf_counter() - loop
+        with telemetry.span("io_write", tier="shared_fs") as facts:
+            t0 = time.perf_counter()
+            store.close()
+            facts["bytes"] = sum(v["bytes"] for v in store.files.values())
+            tail_s = time.perf_counter() - t0
+    with telemetry.span("verify"):
+        read_back = store.read_back()
+        groups = {}
+        got = D.check_unit_files(output, unit, plan, guard, digests, bind, rows=groups)
+    rows = [r for group in groups.values() for r in group]
+    key = lambda r: (r["leaf"], r["rate"])
+    need(sorted(rows, key=key) == json.loads(json.dumps(sorted(records, key=key))), "the markers on disk are not the records of this job")
+    sample = gpu_memory(spec, common, peak)
+    process = sample["rss_bytes"] + (sample["gpu_envelope_bytes"] if budget["unified"] else 0)
+    stats = store.stats()
+    timings = dict(setup_s=setup_s, io_read_s=reader_seconds(telemetry), io_wait_s=waited, compute_s=loop - waited, write_s=tail_s + stats["wait_s"], cells=cells, units=1,
+                   peak_vram_bytes=sample["gpu_envelope_bytes"])
+    D.write_dsv41_json(output / "unit.json", dict(got, schema="dsv41.encode_unit.v1", unit=unit, bind=bind, host=os.environ["WSC_HOST"], job=dict(exit=0, job=os.environ["WSC_JOB"]), read_back=read_back, capture=spec["capture"], env=_dsv41_environment(),
+                                            code_sha256=D.digest([D.tree_sha(Path(__file__).parent, ("pqx_dsv41_workers.py", "pqx_dsv41_contract.py")), spec["numerics_sha256"], spec["harness"]]), peak_bytes=process, wall_s=time.perf_counter() - t_start,
+                                            phases_s=ph.s, store=stats, timings=timings, **sample))
+
+
+def reader_seconds(telemetry):
+    """The seconds of all read phases that this container reported."""
+    from .dag_telemetry import read_events
+    return sum(e.get("seconds", 0.0) for e in read_events(telemetry.path)[0] if e["event"] == "io_read_end")
+
+
+# ---- live parity ---------------------------------------------------------------------------------------------------------
+
+
+def bundle(common, picks, out):
+    """``picks`` = ``{leaf: (rate, tensors, scale_dtype)}``. Write them as a strict ``pqx-1.0`` release, and read it again."""
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    from . import urtq_spec as U
+
+    out.mkdir(parents=True, exist_ok=True)
+    tensors, override, want = {}, {}, 0
+    for leaf, (rate, v, scale) in picks.items():
+        leaf, k, n = common.artifact_name(leaf), len(v["su"]), len(v["sv"])
+        tensors |= {f"{leaf}.{key}": x.contiguous().cpu() for key, x in v.items()}
+        override[leaf] = U.leaf_descriptor(rate, scale) | dict(logical_shape=[k, n], tile_words=v["ext.trellis"].shape[2])
+        want += U.urtq_linear_bytes(k, n, rate).disk_bytes
+    need(sum(x.numel() * x.element_size() for x in tensors.values()) == want, "bundle bytes differ from the wire formula")
+    save_file(tensors, out / "model.safetensors")
+    head = D.dsv41_header(out / "model.safetensors")
+    with safe_open(out / "model.safetensors", "pt") as f:
+        markers = {k: f.get_tensor(k).view(1).view(torch.uint8).numpy().tobytes() for k in head if k.endswith(".urtq1")}
+    shards = {"model.safetensors": dict(tensors=head)}
+    tokens, codecs = U.derive_pqx_tokens(dict(tensor_storage=override), shards, markers)
+    summary = U.PQX_SUMMARY | dict(codebook=U.summary_codebook(codecs), must_understand=tokens)
+    D.write_dsv41_json(out / "config.json", dict(quantization_config=summary)), D.write_dsv41_json(out / "quantization_config.json", summary | dict(tensor_storage=override))
+    return dict(must_understand=U.validate_pqx_1_0(D.read(out / "config.json"), D.read(out / "quantization_config.json"), shards, markers), leaves=len(override), wire_bytes=want)
+
+
+def _rel(a, b):
+    return float((a.double() - b.double()).norm() / b.double().norm().clamp_min(1e-300))
+
+
+def _unique_bytes(tensors):
+    return sum({t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in tensors}.values())
+
+
+def live(sweep, picks, source, dev, limit, topk, ext=None):
+    """Each dense leaf through ``Urtq1LinearPlan`` and the experts through ``Urtq1MoePlan``: the error against the FP32 render, and the
+    resident delta. ``pqx_dsv41_dag.check_live`` judges the result."""
+    import torch
+    from torch.nn import functional as F
+    from . import urtq_spec as U
+    if ext is None:
+        import pqx_ext as ext
+
+    gen, out = torch.Generator(dev).manual_seed(20261225), dict(linear={}, moe=None)
+    render = lambda leaf: U.render_urtq1(*(picks[leaf][1][k].to(dev) for k in ("ext.trellis", "su", "sv")), picks[leaf][0])
+    workspace = lambda size: torch.empty(max(256, size), dtype=torch.uint8, device=dev)
+    experts = sorted({int(x.split(".")[4]) for x in picks if ".experts." in x})
+    for leaf in [x for x in picks if ".experts." not in x]:
+        rate, v, _ = picks[leaf]
+        planes = [v[k].to(dev).contiguous() for k in ("ext.trellis", "su", "sv")]
+        plan, k, n, w = ext.Urtq1LinearPlan(*([p] for p in planes), [U.k2_of(rate)]), len(planes[1]), len(planes[2]), render(leaf)
+        row = dict(rate=rate, resident_delta=_unique_bytes(plan.resident_tensors()) - U.urtq_linear_bytes(k, n, rate).resident_bytes, source_rel=_rel(w, source(leaf)))
+        for m in (1, 32):
+            x, y = torch.randn(m, k, device=dev, generator=gen).bfloat16(), torch.empty(m, n, dtype=torch.bfloat16, device=dev)
+            plan.run_into(x, y, workspace(plan.workspace_bytes(m, -1)))
+            row[f"rel_m{m}"] = _rel(y, F.linear(x.float(), w))
+        out["linear"][leaf] = row
+    if experts:
+        p = next(x for x in picks if ".experts." in x).split(".experts.")[0] + ".experts."
+        names = [f"{p}{e}.{r}" for e in experts for r in ("w1", "w3", "w2")]
+        planes = [[picks[n][1][k].to(dev).contiguous() for n in names] for k in ("ext.trellis", "su", "sv")]
+        k2, H, I, E = [U.k2_of(picks[n][0]) for n in names], len(planes[1][0]), len(planes[2][0]), len(experts)
+        plan = ext.Urtq1MoePlan(*planes, [1] * len(names), k2, [0] * len(names), torch.arange(E, device=dev), H, I, topk, "silu", limit)
+        leaf_bytes = sum(U.urtq_linear_bytes(len(s), len(v), picks[n][0]).resident_bytes for n, s, v in zip(names, *planes[1:]))
+        w = {n: render(n) for n in names}
+        out["moe"] = dict(experts=E, rates=sorted({picks[n][0] for n in names}), limit=limit, resident_delta=_unique_bytes(plan.resident_tensors()) - leaf_bytes - U.moe_plan_table_bytes(E, 3, E))
+        for m in (6, 64):  # Both sides of the staged-decode and matrix-unit boundary of a 16-expert plan.
+            x = (torch.randn(m, H, device=dev, generator=gen) * 3).bfloat16()
+            ids = torch.rand(m, E, device=dev, generator=gen).topk(topk).indices
+            wr = torch.rand(m, topk, device=dev, generator=gen)
+            wr = 1.5 * wr / wr.sum(1, keepdim=True)
+            y = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
+            plan.run_into(x, ids.int().contiguous(), wr.contiguous(), y, workspace(plan.workspace_bytes(m)))
+            post, pre, hit = torch.zeros(m, H, device=dev), torch.zeros(m, H, device=dev), 0
+            for e in range(E):
+                tok, sl = (ids == e).nonzero(as_tuple=True)
+                g, u = (F.linear(x[tok].float(), w[f"{p}{experts[e]}.{r}"]) for r in ("w1", "w3"))
+                s, a = sweep.swiglu(g, u, limit)[2], wr[tok, sl, None]
+                hit += int((g > limit).sum() + (u.abs() > limit).sum())
+                post.index_add_(0, tok, a * F.linear(s, w[f"{p}{experts[e]}.w2"]))
+                pre.index_add_(0, tok, F.linear((a * s).bfloat16().float(), w[f"{p}{experts[e]}.w2"]))  # The teacher weights come before the w2 cast.
+            out["moe"][f"m{m}"] = dict(rel_post_down=_rel(y, post), rel_teacher_pre_down=_rel(y, pre), pre_vs_post=_rel(pre, post), clamped=hit)
+    return out
+
+
+def parity(spec, output, telemetry, device="cuda:0", ext=None):
+    """Judge the stored bytes of the units of one layer: guard each admitted cell again, bundle one rate for each leaf, and run the live plans."""
+    from . import urtq_spec as U
+
+    start = time.perf_counter()
+    common, sweep = _attach(spec)
+    t, reader, *_ = _open_source(spec, common, spec["layer"])
+    leaves = {"head": ("head", 0, (t["vocab_size"], t["hidden_size"]), "head")} if spec["layer"] < 0 else common.leaves(t, spec["layer"])
+    source = lambda leaf: reader.fp32(leaves[leaf], device)
+    units = D._units(spec["units"])
+    listed = sorted(c for u in units.values() for c in u["cells"])
+    (rates, lost), picks, judged = D.picked(listed), {}, 0
+    need(not lost, f"leaves without an admitted rate: {lost[:4]}")
+    setup_s = time.perf_counter() - start
+    with telemetry.span("compute"):
+        for name, unit in units.items():
+            here = Path(spec["units"][name]["path"]).parent
+            for marker, sha in unit["markers"].items():
+                (m, _), file = D.load_dsv41_json(here / marker, sha), marker.removesuffix(".json") + ".safetensors"
+                tensors = common.read_tensors(here / file, unit["files"][file]["tensors_sha256"])
+                for r in m["rows"]:
+                    if r["admitted"]:  # Every admitted cell, not only the one of the bundle.
+                        planes = {k: tensors[f"{r['leaf']}|{r['format']}.{k}"] for k in D.PLANES}
+                        g = common.Q.guard_render(source(r["leaf"]), U.render_urtq1(*(planes[k].to(device) for k in ("ext.trellis", "su", "sv")), r["rate"]), r["rate"]).record()
+                        why, where = D.rejections(r["proxy_error"], g, spec["guard"]["max_row_rel_frob"]), f"stored render {r['leaf']} {r['rate']}"
+                        need(not why and all(abs(g[k] - r["guard"][k]) <= 1e-3 * max(1.0, r["guard"][k]) for k in ("rel_frob", "max_row_rel_frob")), f"{where}: {why} {g} against the record {r['guard']}")
+                        judged += 1
+                        if r["rate"] == rates[r["leaf"]]:
+                            picks[r["leaf"]] = r["rate"], {k: v.clone() for k, v in planes.items()}, r["scale_dtype"]
+        experts = {x.split(".")[4] for x in picks if ".experts." in x}
+        result = live(sweep, picks, source, device, t["swiglu_limit"], min(t["num_experts_per_tok"], len(experts) or 1), ext)
+    doc = dict(schema="dsv41.parity.v6", layer=spec["layer"], guard=spec["guard"], units={n: D.digest(u) for n, u in units.items()}, cell_list=listed, stored_guard_checked=judged, native_fallback=[], rates={k: v[0] for k, v in picks.items()},
+               bundle=bundle(common, picks, Path(os.environ["TMPDIR"]) / "bundle"), live=result, env=_dsv41_environment(), timings=dict(setup_s=setup_s, compute_s=time.perf_counter() - start - setup_s, cells=judged, units=1))
+    doc["resident_delta_bytes"] = [v["resident_delta"] for v in (*result["linear"].values(), *filter(None, [result["moe"]]))]
+    doc.update(gpu_memory(spec, common))
+    doc["timings"]["peak_vram_bytes"] = doc["gpu_envelope_bytes"]
+    D.write_dsv41_json(output / "parity.json", doc)
+    D.check_parity(f"layer {spec['layer']}", D.read(output / "parity.json"), spec, units)
+
+
+# ---- B2 ------------------------------------------------------------------------------------------------------------------
+
+AHEAD = 3  # Files read before their use. A file of 8 experts is 0.32 GB (w1 and w3) or 0.16 GB (w2) for six rates.
+BLOCK = 16384  # Outputs of one product. Only the head has more, and its product over all 131,072 outputs would take 2.1 GB.
+
+
+class _LayerFiles:
+    """The files of one layer. Nothing changes the index of a layer later, so a late read cannot meet the names of another layer.
+
+    Expert files are read ahead in the order of the experts, and each one stays until a later expert comes. The dense files are read at the
+    first dense leaf, and each one stays until its last leaf took it. So no file is read two times, in any order of the dense leaves."""
+
+    def __init__(self, index, read):
+        from .io_engine import ordered_thread_map
+
+        self.rows, self.file, self.sha = index
+        self.waiting, self.held, self.verified = {}, {}, {}
+        for (leaf, _), f in self.file.items():
+            self.waiting.setdefault(f, set()).add(leaf)
+        expert = lambda x: int(x.split(".")[4]) if ".experts." in x else None
+        self.last = {f: max((expert(x) for x in names), default=None) if all(expert(x) is not None for x in names) else None for f, names in self.waiting.items()}
+        routed = sorted((f for f, e in self.last.items() if e is not None), key=lambda f: (min(expert(x) for x in self.waiting[f]), any(x.endswith("w2") for x in self.waiting[f]), f))
+        dense = sorted(set(self.sha) - set(routed))
+        load = lambda f: (f, read(f, self.sha[f], sorted(self.waiting[f])))
+        self.reads = [ordered_thread_map(load, routed, max_workers=AHEAD + 1, max_in_flight=AHEAD + 1), ordered_thread_map(load, dense, max_workers=AHEAD + 1, max_in_flight=AHEAD + 1)]
+
+    def take(self, file, leaf):
+        """The tensors of ``file`` for ``leaf``."""
+        routed = self.last[file] is not None
+        past = lambda f: routed and self.last[f] is not None and self.last[f] < int(leaf.split(".")[4])
+        for f in filter(past, tuple(self.held)):
+            del self.held[f]
+        while file not in self.held:
+            need(file not in self.verified, f"{file}: asked for after its last use")
+            name, got = next(self.reads[0 if routed else 1])
+            self.verified[name] = self.sha[name]
+            if not past(name):
+                self.held[name] = got
+            del got
+        return self.held[file]
+
+    def finished(self, file, leaf):
+        """``leaf`` has its deltas on the device. The last leaf of a dense file frees it."""
+        if self.last[file] is None:
+            self.waiting[file].discard(leaf)
+            if not self.waiting[file]:
+                self.held.pop(file, None)
+
+    def drain(self):
+        """Read and hash each file that no token needed, and end the readers. Raise the failure of any read."""
+        self.held.clear()
+        for reads in self.reads:
+            for name, _ in reads:
+                self.verified[name] = self.sha[name]
+
+
+class PoolDeltas:
+    """``{format: render_FP32 - source_FP32}`` of the admitted cells of one leaf. The dense deltas of a layer stay on the device, because each
+    microbatch asks for them again. The sweep makes one from the path of the request."""
+
+    span = None  # The layers that the job scores, from the last one down. ``b2`` sets it.
+
+    def __init__(self, request, reader, t, device):
+        from .io_engine import ordered_thread_map
+
+        spec = D.read(request)
+        self.common, self.t, self.device = sys.modules["dsv41_common"], t, device
+        self.plan, self.pool = D.open_pool(spec)
+        self.source = _source_reader(self.common, reader.model, reader.rows, spec)
+        self.indexes, self.known = ordered_thread_map(lambda l: (l, self.pool.layer(l)), self.span, max_workers=2, max_in_flight=2), {}
+        self.layers, self.kept, self.now, self.files = {}, {}, None, None
+
+    def index(self, layer):
+        """The checked cells of one layer. The next layer is read ahead."""
+        while layer not in self.known:
+            name, got = next(self.indexes)
+            self.known[name] = got
+        return self.known[layer]
+
+    def leaf_spec(self, leaf):
+        t = self.t
+        return ("head", 0, (t["vocab_size"], t["hidden_size"]), "head") if leaf == "head" else self.common.leaves(t, int(leaf.split(".")[1]), [int(leaf.split(".")[4])] if ".experts." in leaf else [])[leaf]
+
+    def read(self, file, sha, names):
+        """``(pool tensors, source tensors)`` of one file. Both have their committed digests."""
+        got = self.common.read_tensors(self.pool.root / file, sha)
+        return got, {k: self.source.raw(k) for k in {f"{self.leaf_spec(x)[0]}{s}" for x in names for s in (".weight", ".scale")} if k in self.source.rows}
+
+    def enter(self, layer):
+        if self.now != layer:
+            if self.files is not None:
+                self.files.drain()
+            self.kept.clear()
+            self.files = self.layers[layer] = _LayerFiles(self.index(layer), self.read)
+            self.now = layer
+
+    def __call__(self, leaf):
+        self.enter(-1 if leaf == "head" else int(leaf.split(".")[1]))
+        if leaf in self.kept:
+            return self.kept[leaf]
+        from .urtq_spec import render_urtq1
+        out, used = {}, set()
+        for name, row in self.files.rows[leaf].items():
+            if row["admitted"]:
+                file = self.files.file[leaf, name]
+                got, raw = self.files.take(file, leaf)
+                used.add(file)
+                if not out:
+                    source = self.common.Reader.fp32(SimpleNamespace(raw=raw.__getitem__), self.leaf_spec(leaf), self.device)
+                out[name] = render_urtq1(*(got[f"{leaf}|{name}.{k}"].to(self.device) for k in ("ext.trellis", "su", "sv")), row["rate"]) - source
+        if ".experts." not in leaf:
+            self.kept[leaf] = out
+            [self.files.finished(f, leaf) for f in used]
+        return out
+
+    def cells(self, layer):
+        """``({leaf: its admitted formats}, {file with such a cell: digest})``. Each file was read and hashed in this job, also one that no token
+        needed."""
+        rows, at, files = self.index(layer)
+        menu = {x: [f for f, r in v.items() if r["admitted"]] for x, v in rows.items()}
+        if layer not in self.layers:  # No token of this shard needed the layer.
+            self.enter(layer)
+        self.layers[layer].drain()
+        return menu, {f: self.layers[layer].verified[f] for f in {at[x, f] for x, v in menu.items() for f in v}}
+
+
+class RenderB2:
+    """B2 of each stored render: ``z = sum_t <dy_t, dW x_t>`` of one row and probe in FP32 products, then ``sum z^2 / (2 P)``.
+
+    ``visits`` counts the rows that reached a leaf. ``contributing`` counts the pairs of row and probe with a nonzero cotangent.
+    ``made`` keeps the digest of each record, so ``b2`` can prove that the file on disk is the record of this process."""
+
+    made = {}
+
+    def __init__(self, deltas, rows, probes):
+        self.deltas, self.rows, self.probes, self.z, self.visits, self.hits = deltas, rows, probes, {}, {}, {}
+
+    def __call__(self, leaf, probe, x, dy, seq):
+        import torch
+        self.visits[leaf] = self.visits.get(leaf, 0) + (len(dy) if probe == 0 else 0)
+        self.hits[leaf] = self.hits.get(leaf, 0) + (dy.float().square().sum(1) > 0).sum()
+        x = x.float()
+        for name, dw in self.deltas(leaf).items():
+            per_row = sum((dy[:, c:c + BLOCK].float() * (x @ dw[c:c + BLOCK].T)).sum(-1, dtype=torch.float64) for c in range(0, len(dw), BLOCK))
+            z = self.z.setdefault((leaf, name), torch.zeros((self.probes, self.rows), dtype=torch.float64, device=dy.device))
+            z[probe].index_add_(0, seq, per_row)
+
+    def take(self):
+        """The record of the layer that the sweep finished. The scores of the head come with the last layer, because the sweep starts there."""
+        import torch
+        layers = {int(x.split(".")[1]) for x in self.visits if x != "head"}
+        need(len(layers) == 1, f"one layer at a time: {layers}")
+        layers = ([-1] if "head" in self.visits else []) + sorted(layers)
+        got = dict(zip(self.z, torch.stack([z.square().sum() for z in self.z.values()]).tolist())) if self.z else {}
+        hits = dict(zip(self.hits, torch.stack(list(self.hits.values())).tolist()))
+        doc = dict(layers=layers, b2={}, contributing={}, visits={}, renders={})
+        for menu, files in map(self.deltas.cells, layers):
+            doc["renders"] |= files
+            for leaf, formats in menu.items():
+                n, c = self.visits.pop(leaf, 0), hits.get(leaf, 0)
+                doc["visits"][leaf] = n
+                need(n > 0 or ".experts." in leaf, f"{leaf}: a dense leaf or the head without a visit")
+                mine = {f: got.pop((leaf, f)) for f in formats if (leaf, f) in got}
+                # Only an expert that no token visited has a zero that nobody computed. A visited leaf has a sum for each cell, also if it is zero.
+                need(set(mine) == set(formats) if n or c else not mine, f"{leaf}: {n} visits and {c} contributions, but sums of only {sorted(mine)}")
+                doc["contributing"][leaf], doc["b2"][leaf] = c, {f: mine.get(f, 0.0) / (2 * self.probes) for f in formats}
+                need(c > 0 or not any(mine.values()), f"{leaf}: a score without a contribution")
+        need(not self.visits and not got, f"scores of leaves that the pool does not have: {[*self.visits, *got][:4]}")
+        self.z, self.hits = {}, {}
+        self.made[layers[-1]] = D.digest(doc)
+        return doc | dict(sha256=self.made[layers[-1]])
+
+
+def b2(spec, output, telemetry, device="cuda:0", request=Path("/scratch/request.json"), extra=()):
+    """One part of a B2 shard: the pinned sweep, forward or one reverse cut, with the scores of this file."""
+    start = time.perf_counter()
+    D.sweep_method(spec["pins"], spec["b2"])
+    common, sweep = _attach(spec)
+    part, runtime, method, model = spec["part"], spec["runtime"], spec["pins"]["method"], _model(spec)
+    # The facts of the release decision, from the bytes that this job opens, before any forward work.
+    decision = D.read_dsv41_decision(spec["decision"]["path"], spec["decision"]["sha256"])
+    _, pool = D.open_pool(spec)
+    facts = D.b2_facts(spec, None, pool, D.generation(Path(spec["capture"]["root"]) / "GENERATION.json")["identity_sha256"], spec["b2"]["roster_sha256"])
+    D.decided(decision["evidence"], facts)
+    need([D.file_sha(model / n) for n in ("config.json", "model.safetensors.index.json")] == [facts[k] for k in ("config_sha256", "index_sha256")], "the model is not that of the decision")
+    argv = ["--model-dir", model, "--generation", Path(spec["capture"]["root"]) / "GENERATION.json", "--draw", Path(runtime["draws"]) / spec["b2"]["draw"], "--rows", "{}:{}".format(*part["rows"]), "--pool", request, "--out", output,
+            "--device", device, "--seed", method["seed"], "--probes", method["probes"], "--ram-gib", 4, "--ahead-gib", 1, "--pending-gib", 2, "--state", spec["state_dir"], *(("--engram", runtime["engram"]) if "engram" in runtime else ()), *extra]
+    if part["layers"] is None:
+        argv += ["--forward", f"0:{spec['layers']}", "--reverse-rows", part["rows"][1] - part["rows"][0]]
+    else:
+        lo, hi = part["layers"]
+        argv += ["--handoff-sha256", spec["state"]["sha256"], "--reverse-layers", f"{lo}:{hi}"]
+        PoolDeltas.span = [*([-1] if hi == spec["layers"] else []), *range(hi - 1, lo - 1, -1)]
+    RenderB2.made.clear()
+    setup_s = time.perf_counter() - start
+    with telemetry.span("compute"):
+        sweep.main(list(map(str, argv)))
+    files = {}
+    with telemetry.span("verify"):
+        for path in sorted(output.iterdir()):
+            raw = path.read_bytes()
+            files[path.name] = bytes_sha256hex(raw)
+            if path.name.startswith("b2_"):
+                doc = D.parse_dsv41_json(raw, path.name)
+                need((doc["rows"], doc["probes"], doc["contract"]) == (part["rows"], method["probes"], D.CONTRACT) and doc["b2"].pop("sha256") == D.digest(doc["b2"]) == RenderB2.made.get(int(path.stem[3:])), f"{path.name}: not the record that this job computed")
+    name, = [f for f in files if f.startswith("sweep_")]
+    doc, last = D.read(output / name), part["layers"] is not None and part["layers"][0] == 0
+    need(last or doc.get("handoff"), "no state for the next part")
+    if spec["host"]["model"] == "shared":
+        check_shared(spec["pins"]["shared_source"], model)  # No shard was written while the job read it.
+    sample = gpu_memory(spec, common, doc["peaks"]["cuda_reserved"], doc["peaks"]["rss"])
+    D.write_dsv41_json(output / "part.json", dict(schema="dsv41.b2_part.v2", part=part, files=files, sweep=name, env=_dsv41_environment(), state=dict(sha256=None if last else doc["handoff"]["sha256"], dir=spec["state_dir"]),
+                                            timings=dict(setup_s=setup_s, compute_s=doc["loop_s"], tokens=doc["tokens"], peak_vram_bytes=sample["gpu_envelope_bytes"], units=1), **sample))
+
+
+def main(argv):
+    """In the container: run the operation of one request."""
+    request, output = map(Path, argv)
+    spec = D.read(request)
+    telemetry = WorkerTelemetry(os.environ["PQ_TELEMETRY_DIR"])
+    telemetry.host = os.environ["WSC_HOST"]
+    telemetry.event("container_ready")
+    try:
+        dict(encode=encode, parity=parity, b2=b2)[spec["op"]](spec, output, telemetry)
+    except BaseException:  # A failure ends the process at once: background readers and writers must not hold the GPU.
+        import traceback
+        traceback.print_exc()
+        sys.stderr.flush()
+        os._exit(1)
+    return 0

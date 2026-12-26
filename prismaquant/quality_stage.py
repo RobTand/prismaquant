@@ -2,15 +2,94 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing, contextmanager
+from functools import cache
+import os
+import platform
 from pathlib import Path
+import sys
 from .quality_replay import finite_number, verify_g3_result, verify_task_result
 from .schemas import strict_json_loads
-from .digests import DIRECT_UTF8_INDENT2_STRICT, bytes_sha256hex
+from .digests import DIRECT_ASCII_STRICT, DIRECT_UTF8_INDENT2_STRICT, bytes_sha256hex, is_sha256hex
 
 
 SCHEMA = "prismaquant.quality_stage/1"
 STAGES = {"g3_v2": ("prismaquant.g3_v2/1", "offline_decoded_kl"),
           "task_suite": ("prismaquant.task_suite/1", "task_metrics")}
+
+
+from .replica_shards import (  # noqa: F401 -- shared leaf module
+    SHARD_SCHEMA,
+    _PinnedShard,
+    _authentic,
+    _complete_replica,
+    _package_sha256,
+    checked_shard,
+    concurrent_map,
+    installed_version,
+    io_pool,
+    join_shards,
+    load_shard,
+    map_replicas,
+    ordered_shards,
+    parse_shard,
+    publish_new,
+    read_shard,
+    replica,
+    runtime_identity,
+    shard_ids,
+    shard_provenance,
+    shard_record,
+    split_pin,
+    take_shard,
+    write_shard,
+)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 def evaluate_criteria(metrics, criteria):
@@ -112,12 +191,19 @@ def write_result(path, result):
         raise ValueError(f"quality output already exists: {path}")
 
 
-def cli(stage, measure, preflight, argv=None):
+def cli(stage, measure, preflight, argv=None, *, join=None):
+    """Run one stage. With ``join``, ``--shard`` measures one part and ``--join`` applies the gate to all parts."""
     parser = argparse.ArgumentParser(description=f"Run the {stage} quality stage.")
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--preflight", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--preflight", action="store_true")
+    if join is not None:
+        mode.add_argument("--shard", type=parse_shard, help="Measure windows of part INDEX/COUNT. Write no verdict.")
+        mode.add_argument("--join", nargs="+", metavar="PATH[@SHA256]",
+                          help="Join all shard files, then apply the gate. A pin authenticates a file against its producer's output.")
     args = parser.parse_args(argv)
+    shard, parts = getattr(args, "shard", None), getattr(args, "join", None)
     schema, kind = STAGES[stage]
     result = {"schema": SCHEMA, "stage": stage,
         "configuration": {"schema": schema, "path": str(args.config.resolve()), "sha256": None},
@@ -131,8 +217,15 @@ def cli(stage, measure, preflight, argv=None):
                                   constant=lambda value: ValueError("nonfinite configuration value: "+value))
         if not isinstance(config, dict) or config.get("schema") != schema:
             raise ValueError(f"configuration requires schema {schema}")
-        facts = preflight(config) if args.preflight else measure(config, args.output)
+        if shard is not None:
+            print(write_shard(args.output, measure(config, args.output, shard=shard)))
+            return 0
+        records = [load_shard(path) for path in parts or ()]
+        facts = (preflight(config) if args.preflight else measure(config, args.output) if parts is None
+                 else join(config, args.output, records))
         result.update(facts)
+        if parts is not None:
+            result["identity"]["shards"] = shard_provenance(records)
         result["measurement"] = {"status": "preflight" if args.preflight else "succeeded",
                                  "metric_kind": kind, "metrics": facts.get("metrics", {}), "error": None}
         result.pop("metrics", None)
@@ -140,6 +233,9 @@ def cli(stage, measure, preflight, argv=None):
             result["gate"] = evaluate_criteria(result["measurement"]["metrics"], config.get("criteria"))
         verify_result(result, config, config_sha256=result["configuration"]["sha256"])
     except Exception as error:
+        if shard is not None:  # A verdict at the shard path would block the retry.
+            print(f"[{stage}] shard failed: {type(error).__name__}: {error}", file=sys.stderr)
+            return 1
         result["measurement"] = {"status": "failed", "metric_kind": kind, "metrics": {},
                                  "error": f"{type(error).__name__}: {error}"}
         result["gate"] = {"status": "not_evaluated", "criteria": [], "failures": []}

@@ -24,6 +24,8 @@ class Node:
     receipt: str | None = None
     revision: str | int | None = None
     bind_host: Callable[[dict, tuple[str, ...]], dict] | None = None
+    #: A parent whose host holds state on local storage. The node runs there, before new work.
+    colocate: str | None = None
 
 
 def stage_of(name):
@@ -62,7 +64,23 @@ def _stage3_edges(edges, stage3, default):
     return tier_node("price", default), tier_node("solve", default)
 
 
-def _pact_edges(arms, canary, routed, wire_embedding=False, mtp=False, stage3=None, default=None):
+CAPTURES = ("capture-routes", "capture", "capture-mtp")
+
+
+def _capture_group_edges(edges, groups):
+    """Run each capture once per complete sequence group. The stage itself then joins and checks its groups.
+
+    Every consumer keeps its edge to the join, so no job reads a part of the calibration population.
+    """
+    check.require(groups.keys() <= edges.keys() & set(CAPTURES), "sequence groups need a planned capture stage")
+    for stage, names in groups.items():
+        check.require(len(names) > 1 and len(set(names)) == len(names) and all(stage_of(n) == stage != n for n in names),
+                      f"{stage} needs at least two distinct sequence groups")
+        edges.update(dict.fromkeys(names, edges[stage]))
+        edges[stage] = (*edges[stage], *names)
+
+
+def _pact_edges(arms, canary, routed, wire_embedding=False, mtp=False, stage3=None, default=None, capture_groups=None):
     edges = {"plan": ()}
     if routed:
         edges["capture-routes"] = ("plan",)
@@ -74,6 +92,8 @@ def _pact_edges(arms, canary, routed, wire_embedding=False, mtp=False, stage3=No
     if mtp:
         edges["capture-mtp"] = draw
         edges["wire-mtp"] = (*draw, "capture-mtp")
+    if capture_groups:
+        _capture_group_edges(edges, capture_groups)
     body = (*draw, "capture", "wire")
     edges["stage1"] = body
     common = (*body, "capture-mtp", "wire-mtp") if mtp else body
@@ -111,21 +131,30 @@ class BoundJob:
     store: object
     request_name: str = "request.json"
     logical: "BoundJob | None" = None
+    final_cgroup_peak: int | None = None
 
     def accepted(self, outputs):
         # Preserve provenance even when two requests produce the same bytes.
         return outputs | {"@result": dict(sha256=self.spec.node_key)}
 
     def on_hosts(self, node, number, chosen):
-        if node.bind_host is None:
+        if node.bind_host is None and node.resource_req.host_limit_bytes is None:
             return self
         check.require(self.request is not None and len(chosen) == node.resource_req.nodes,
                       "host binding requires a request and selected hosts")
         check.require(not node.resource_req.eligible_hosts or set(chosen) <= set(node.resource_req.eligible_hosts),
                       "host binding outside eligible_hosts")
-        request = node.bind_host(deepcopy(self.request), chosen)
+        request = deepcopy(self.request)
+        if node.bind_host:
+            request = node.bind_host(request, chosen)
+        req = node.resource_req.on(chosen[0])
+        if req.host_limit_bytes is not None:
+            request["limits"] = dict(host_limit_bytes=req.host_limit_bytes, vram_limit_bytes=req.vram_limit_bytes,
+                                     memory_gib=req.memory_gib)
         check.require(isinstance(request, dict) and request.get("name") == self.request["name"],
                       "host binding changed the node name")
+        if codec.encoded(request) == codec.encoded(self.request):
+            return self  # The host adds nothing, so the attempt uses the logical request.
         digest = bytes_sha256hex(codec.encoded(request) + b"\n")
         return replace(self, request=request, digest=digest, request_name=f"request-{number}.json", logical=self)
 
@@ -159,13 +188,14 @@ class CampaignGraph:
     @classmethod
     def pact(cls, arms, canary, build, *, until="verify", routed=False, rows=None, teacher=None,
              row_parents=None, stage4_arms=None, wire_embedding=False, mtp=False, stage3=None, default_tier=None,
-             **kwargs):
+             capture_groups=None, **kwargs):
         """``stage3`` maps each tier (``None`` when untiered) to its cases. ``stage4_arms`` maps a Stage 4 row to
         its ``kind``, optional ``price`` and ``solve`` nodes, and optional ``export`` tuple: the parents, beyond the
-        wire inputs, of the CPU ``export-stage4`` row that exports its checkpoint.
+        wire inputs, of the CPU ``export-stage4`` row that exports its checkpoint. ``capture_groups`` maps a capture
+        stage to its sequence group rows.
         """
         check.require(until in TARGETS, "unknown target")
-        edges, draw, common = _pact_edges(arms, canary, routed, wire_embedding, mtp, stage3, default_tier)
+        edges, draw, common = _pact_edges(arms, canary, routed, wire_embedding, mtp, stage3, default_tier, capture_groups)
         price, solve = edges["stage4"][-2:]
         for stage, names in (rows or {}).items():
             parents = edges[stage]
@@ -209,6 +239,7 @@ class CampaignGraph:
             check.string(name, where="node", pattern=re.compile(r"[\w.-]+(?:\[[\w.-]+\])?"))
             check.require(len(set(parents)) == len(parents) and set(parents) <= nodes.keys(),
                           f"{name} has duplicate or missing dependencies")
+            check.require(nodes[name].colocate in (None, *parents), f"{name} must run on the host of one of its parents")
         self.nodes = {n: nodes[n] for n in TopologicalSorter(self.parents).static_order()}
 
     def bind(self, name, bound, accepted):

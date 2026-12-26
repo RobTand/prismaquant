@@ -9,12 +9,14 @@ import os
 from pathlib import Path
 import socket
 import sqlite3
+import time
 
 from .dag_graph import CampaignGraph
 from .dag_protocol import (
-    DiskUsage, ExclusiveLease, FailureClass, JobBackend, JobSpec, JobState, JobStatus, LeasePool, ResourceReq,
-    SubmissionRecord, check, eligible_hosts_for, host_cohorts, placement_limits,
+    HOST_YIELD_PAUSE_S, RETRYABLE, AdmissionHold, DiskUsage, ExclusiveLease, FailureClass, JobBackend, JobSpec, JobState, JobStatus, LeasePool,
+    ResourceReq, SubmissionRecord, check, eligible_hosts_for, host_cohorts, placement_limits,
 )
+from .dag_telemetry import HOST_YIELD_THRESHOLD, DagTelemetryCollector
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .mount_facts import descriptor_mount_id, find_mount
 from .staged_manifest import decode_document, publish_staged_json, read_document, unlink_owned
@@ -91,9 +93,11 @@ class ControllerLedger:
 
     @contextmanager
     def controller(self):
+        """Hold the one controller lock of this ledger. The body gets the seconds that it waited."""
+        start = time.monotonic()
         with self.path.with_suffix(self.path.suffix + ".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            yield
+            yield time.monotonic() - start
 
     @staticmethod
     def row(record, status):
@@ -131,6 +135,9 @@ class CampaignStatus:
     pins: dict = field(default_factory=dict)
     waiting_for_lease: bool = False
     coverage: dict = field(default_factory=dict)
+    watched: tuple = ()  # Every live submission of this controller. Its end can change what may run next.
+    hosts: dict = field(default_factory=dict)
+    retry_after_s: float | None = None
 
     @property
     def replan_needed(self):
@@ -138,7 +145,7 @@ class CampaignStatus:
 
     @property
     def halted(self):
-        return any(job.state == JobState.DEPENDENCY_FAILED or job.failure not in (None, FailureClass.TRANSIENT_INFRA)
+        return any(job.state == JobState.DEPENDENCY_FAILED or job.failure not in (None, *RETRYABLE)
                    for job in self.jobs.values())
 
 
@@ -201,6 +208,12 @@ class _Fleet:
         self.owners = dict(owners)
         self.reserved = set()
         self.free = {h: (c.gpus, c.cores, c.memory_gib) for h, c in capacities.items()}
+        # Another recipe on this ledger can hold a host that this inventory lacks. Its durable intent names the host, so
+        # account for the attempt. ``capacities`` does not change, so this recipe still cannot schedule work there.
+        for spec, record, job, intent in saved.values():
+            if capacities and job.active:
+                for h in _chosen_hosts(spec, record.lease, intent):
+                    self.free.setdefault(h, (0, 0, 0))
         self.count = Counter()
         self.active = Counter()
         unpinned = []
@@ -227,18 +240,20 @@ class _Fleet:
         for h in hosts:
             check.require(h in self.free, f"unknown active host {h}")
             gpus, cores, memory = self.free[h]
-            self.free[h] = gpus - req.gpus, cores - req.cores, memory - req.memory_gib
+            need = req.on(h)
+            self.free[h] = gpus - req.gpus, cores - need.cores, memory - need.memory_gib
             self.count[h] += 1
-            if req.exclusive:
+            if need.exclusive:
                 self.owners[h] = key
 
     def fitting(self, req, eligible, key):
         def fits(h):
-            if h in self.reserved or h in self.owners and (not req.exclusive or self.owners[h] != key):
+            need = req.on(h)
+            if h in self.reserved or h in self.owners and (not need.exclusive or self.owners[h] != key):
                 return False
             gpus, cores, memory = self.free[h]
-            return (not req.exclusive or not self.count[h]) and (
-                req.gpus <= gpus and req.cores <= cores and req.memory_gib <= memory)
+            return (not need.exclusive or not self.count[h]) and (
+                req.gpus <= gpus and need.cores <= cores and need.memory_gib <= memory)
 
         def score(h):
             cap = self.capacities[h]
@@ -263,30 +278,47 @@ class _Fleet:
     def assign(self, spec, eligible, backend, prior):
         key, req = spec.node_key, spec.resource_req
         fitting, hosts = self.candidates(req, eligible, key)
+        reserve = req.exclusive or req.nodes > 1 or any(req.on(h).exclusive for h in hosts)
         if self.capacities and len(fitting) < req.nodes:
-            if req.exclusive or req.nodes > 1:
+            if reserve:
                 self.reserve(req.nodes, hosts, fitting)
             return None
         if not prior:
             check.require(backend.reconcile(key) is None, "submission without durable intent")
-        if not req.exclusive:
-            return fitting[:req.nodes], None
-        pool = LeasePool(str(req.exclusive), req.nodes, fitting)
-        try:
-            lease = backend.acquire_exclusive_lease(pool, key, req.ttl_s)
-        except BlockingIOError:
+        # Keep a multi-host lease atomic. A single GPU job can try each host with its own budget and gate.
+        single = fitting and req.nodes == 1 and (req.gpus or req.per_host)
+        candidates = ((h,) for h in fitting) if single else (fitting,)
+        held = None
+        for group in candidates:
+            need = req.on(group[0]) if group else req
+            chosen, lease = group[:req.nodes], None
+            try:
+                if need.exclusive:
+                    pool = LeasePool(str(need.exclusive), req.nodes, group)
+                    lease = backend.acquire_exclusive_lease(pool, key, need.ttl_s)
+                    chosen = lease.leased_hosts
+                    check.require(len(chosen) == req.nodes and (not self.capacities or set(chosen) <= set(group)),
+                                  "lease outside eligible hosts")
+                submit = backend.admit(spec, chosen, lease) if chosen and hasattr(backend, "admit") else None
+                return chosen, lease, submit or backend.submit
+            except AdmissionHold as exc:
+                held = exc
+            except BlockingIOError as exc:
+                held = held or exc
+        if reserve:
             self.reserve(req.nodes, hosts, fitting)
-            raise
-        chosen = lease.leased_hosts
-        check.require(len(chosen) == req.nodes and (not self.capacities or set(chosen) <= set(fitting)),
-                      "lease outside eligible hosts")
-        return chosen, lease
+        raise held
 
 
 class Reconciler:
     def __init__(self, graph: CampaignGraph, backend: JobBackend, ledger: ControllerLedger, pins: Path, *,
-                 max_concurrent=None, max_concurrent_per_placement=None, max_retries=2, ceiling=0.88, usage=filesystem_usage, gate=None):
+                 max_concurrent=None, max_concurrent_per_placement=None, max_retries=2, ceiling=0.88, usage=filesystem_usage, gate=None, out=None, host_yield_threshold=HOST_YIELD_THRESHOLD):
+        """``out`` is the campaign directory, which gets the efficiency telemetry of every run. A graph with a root knows it."""
         self.gate = gate
+        root = getattr(graph, "root", None)
+        self.telemetry = DagTelemetryCollector(out or (root.parent if root else pins), graph=graph, host_yield_threshold=host_yield_threshold)
+        self.paused = {}  # {host: the monotonic time when it may get work again}
+        self.yields = Counter()  # Attempts that no failure ended, for each node key.
         self.graph, self.backend, self.ledger = graph, backend, ledger
         self.pins = Path(pins).resolve()
         self.intents = self.pins / "intents"
@@ -302,6 +334,14 @@ class Reconciler:
 
     def _pin(self, record):
         return self.pins / f"{record.node_key}.{record.attempt}.json"
+
+    def _pause(self, hosts, deadline):
+        check.require(type(deadline) in (int, float) and 0 <= deadline < float("inf"), "invalid host yield deadline")
+        remaining = min(HOST_YIELD_PAUSE_S, deadline - time.time())
+        if remaining > 0:
+            until = time.monotonic() + remaining
+            for host in hosts:
+                self.paused[host] = max(until, self.paused.get(host, until))
 
     def _ack(self, record):
         path = (self.intents / self._pin(record).name).with_suffix(".ack")
@@ -322,7 +362,7 @@ class Reconciler:
             spec = _spec(intent["spec"])
             key = spec.node_key
             lease = ExclusiveLease(**intent["lease"]) if intent["lease"] else None
-            _chosen_hosts(spec, lease, intent)
+            chosen = _chosen_hosts(spec, lease, intent)
             previous = tuple(intent["previous"])
             record = SubmissionRecord(key, None, previous, lease)
             pin = self._pin(record)
@@ -344,6 +384,8 @@ class Reconciler:
                 check.require(submitted == record.submission_id, "terminal pin differs from acknowledgement")
                 attempt_key = key, spec.attempt
                 digest = terminal[attempt_key] = bytes_sha256hex(raw)
+                if job.failure == FailureClass.HOST_YIELD and "yield_until_utc" in saved and self.terminal.get(attempt_key) != digest:
+                    self._pause(chosen, saved["yield_until_utc"])
                 if self.terminal.get(attempt_key) != digest or self.ledger.row(record, job) not in persisted:
                     self.ledger.record(record, job, {})
             else:
@@ -395,11 +437,12 @@ class Reconciler:
         check.require(len(ids) == len(set(ids)), "duplicate submission ID")
         polled = self.backend.poll(ids) if ids else {}
         latest = {}
+        self.yields.clear()
         for (key, attempt), (spec, record, job, intent) in sorted(history.items()):
             prior = latest.get(key)
             if prior:
                 _, old, status, _ = prior
-                check.require(status.failure == FailureClass.TRANSIENT_INFRA
+                check.require(status.failure in RETRYABLE
                               and record.previous == (*old.previous, old.submission_id), "invalid retry history")
             else:
                 check.require(attempt == 1, "incomplete retry history")
@@ -407,6 +450,7 @@ class Reconciler:
                 job = polled.get(record.submission_id, _UNKNOWN)
                 self.ledger.record(record, job, intent["claims"])
             latest[key] = (spec, record, job, intent)
+            self.yields[key] += job.failure == FailureClass.HOST_YIELD
         self.terminal = terminal
         return latest
 
@@ -416,7 +460,10 @@ class Reconciler:
         result.records[name] = record
         try:
             node = self.graph.nodes[name]
-            chosen = _chosen_hosts(spec, record.lease, intent)
+            chosen = result.hosts[name] = _chosen_hosts(spec, record.lease, intent)
+            # A pinned attempt ran with the saved limits. New limits apply to new work.
+            if (record.node_key, record.attempt) in self.terminal:
+                node = replace(node, resource_req=spec.resource_req)
             check.require(not node.resource_req.eligible_hosts or chosen and set(chosen) <= set(node.resource_req.eligible_hosts),
                           "saved host outside eligible_hosts")
             dispatch = bound.on_hosts(node, record.attempt, chosen)
@@ -436,17 +483,30 @@ class Reconciler:
                 return job
             raw = read_document(pin, 16 << 20)[0] if pin.exists() else None
             digest = bytes_sha256hex(raw) if raw is not None else None
-            outputs = {}
+            outputs, evidence = {}, {}
             if job.state == JobState.SUCCEEDED:
+                if spec.resource_req.host_limit_bytes is not None:
+                    peak = (decode_document(raw)["final_cgroup_peak"] if raw is not None
+                            else self.backend.final_cgroup_peak(record, *chosen))
+                    dispatch = replace(dispatch, final_cgroup_peak=peak)
+                    evidence["final_cgroup_peak"] = peak
                 outputs = self.verified.get(digest)
                 if outputs is None:
-                    outputs = dispatch.verify(node, record, self.graph.accept, install=raw is None)
-            data = _terminal(record, job, intent) | dict(request=bound.digest, inputs=bound.inputs, outputs=outputs)
+                    with self.telemetry.verifying(name, record):
+                        outputs = dispatch.verify(node, record, self.graph.accept, install=raw is None)
+            data = _terminal(record, job, intent) | dict(request=bound.digest, inputs=bound.inputs, outputs=outputs, **evidence)
             if raw is not None:
-                check.require(codec.encoded(decode_document(raw)) == codec.encoded(data), f"conflicting pin for {name}")
+                saved = decode_document(raw)
+                if job.failure == FailureClass.HOST_YIELD and "yield_until_utc" in saved:
+                    data["yield_until_utc"] = saved["yield_until_utc"]
+                check.require(codec.encoded(saved) == codec.encoded(data), f"conflicting pin for {name}")
             else:
+                if job.failure == FailureClass.HOST_YIELD:
+                    data["yield_until_utc"] = time.time() + HOST_YIELD_PAUSE_S
                 digest = _publish_attempt(pin, data)
                 self.terminal[record.node_key, record.attempt] = digest
+                if job.failure == FailureClass.HOST_YIELD:
+                    self._pause(chosen, data["yield_until_utc"])
             if job.state == JobState.SUCCEEDED:
                 self.verified[digest] = outputs
                 result.accepted[name] = bound.accepted(outputs)
@@ -456,7 +516,6 @@ class Reconciler:
             return _failed(exc)
 
     def _owned_attempts(self):
-        require_share(self.pins)
         self.pins.mkdir(parents=True, exist_ok=True)
         path = self.pins / "controller.json"
         owner = dict(host=socket.gethostname(), ledger=str(self.ledger.path))
@@ -478,7 +537,8 @@ class Reconciler:
 
     def abandon(self, name, attempt, root):
         """The operator confirms that this exact unknown attempt has stopped."""
-        with self.ledger.controller():
+        require_share(self.pins)
+        with self.ledger.controller() as waited:
             saved = self._owned_attempts()
             key = check.sha256(attempt["key"], where="node key")
             spec, record, job, intent = saved[key]
@@ -490,73 +550,98 @@ class Reconciler:
             self.ledger.record(record, _ABANDONED, {})
             saved[key] = spec, record, _ABANDONED, intent
             self._release(saved)
-            return _ABANDONED
+            self.telemetry.ended(name, record, _ABANDONED, _chosen_hosts(spec, record.lease, intent), self._evidence)
+        self.telemetry.reconciled(waited, 0.0)
+        return _ABANDONED
+
+    def _evidence(self, record):
+        """The native times and the worker phases of an ended attempt. A backend without them gives none."""
+        read = getattr(self.backend, "attempt_evidence", None)
+        return read(record) if read and record.submission_id else {}
 
     def reconcile(self):
-        with self.ledger.controller():
-            saved = self._owned_attempts()
-            result = CampaignStatus()
-            for name, node in self.graph.nodes.items():
-                missing = next((p for p in node.after if p not in result.accepted), None)
-                if missing:
-                    result.waiting[name] = f"waiting for {missing}"
-                    continue
-                bound = self.graph.bind(name, result.bound, result.accepted)
-                result.bound[name] = bound
-                item = saved.get(bound.spec.node_key)
-                if item:
-                    result.jobs[name] = self._outcome(name, bound, item, result)
-                    if self.gate and name in result.accepted:
-                        result.coverage = self.gate(name, result.accepted)
-                        if result.coverage:
-                            break
-                else:
-                    result.waiting[name] = "not submitted"
-            self._release(saved)
-            if result.halted or result.coverage:
-                return result
-            capacities = getattr(self.backend, "host_capacity", dict)()
-            owners = getattr(self.backend, "lease_owners", dict)()
-            own_keys = {record.node_key for record in result.records.values()}
-            external_active = any(job.state in (JobState.PENDING, JobState.RUNNING)
-                                  for key, (_, _, job, _) in saved.items() if key not in own_keys)
-            unknown_owners = {key for key, (_, _, job, _) in saved.items() if job.state == JobState.UNKNOWN}
-            external_wait = external_active or any(owner not in unknown_owners for owner in owners.values())
-            fleet = _Fleet(capacities, owners, saved)
-            limit = self.max_concurrent or (None if capacities else 8)
-            slots = limit - fleet.active.total() if limit else len(result.bound)
-            for name, eligible in self._ready(result, capacities):
-                bound = result.bound[name]
-                key, req = bound.spec.node_key, bound.spec.resource_req
-                if slots <= 0:
-                    result.waiting[name] = "concurrency limit"
-                    result.waiting_for_lease |= external_wait
-                    continue
-                if req.placement in self.caps and fleet.active[req.placement] >= self.caps[req.placement]:
-                    result.waiting[name] = f"concurrency limit on {req.placement}"
-                    result.waiting_for_lease |= external_wait
-                    continue
-                claims = self._claims(req, result, name)
-                if claims is None:
-                    continue
-                prior = result.records.get(name)
-                try:
-                    assignment = fleet.assign(bound.spec, eligible, self.backend, prior)
-                except BlockingIOError:
-                    result.waiting[name] = "exclusive resource busy"
-                    result.waiting_for_lease = True
-                    continue
-                if assignment is None:
-                    result.waiting[name] = "exclusive resource busy" if req.exclusive else "host capacity busy"
-                    result.waiting_for_lease |= external_wait
-                    continue
-                chosen, lease = assignment
-                if capacities:
-                    fleet.charge(req, chosen, key)
-                self._submit(result, name, prior, claims, lease, chosen, bool(capacities))
-                fleet.active[req.placement] += 1
-                slots -= 1
+        require_share(self.pins)
+        start, waited, result = time.monotonic(), 0.0, None
+        try:
+            with self.ledger.controller() as waited:
+                result = self._reconcile()
             return result
+        finally:  # Without the lock: another controller of this ledger must not wait for our telemetry file.
+            self.telemetry.reconciled(waited, time.monotonic() - start - waited, result.accepted if result else {})
+
+    def _reconcile(self):
+        saved = self._owned_attempts()
+        result = CampaignStatus()
+        for name, node in self.graph.nodes.items():
+            missing = next((p for p in node.after if p not in result.accepted), None)
+            if missing:
+                result.waiting[name] = f"waiting for {missing}"
+                continue
+            bound = self.graph.bind(name, result.bound, result.accepted)
+            result.bound[name] = bound
+            item = saved.get(bound.spec.node_key)
+            if item:
+                job = result.jobs[name] = self._outcome(name, bound, item, result)
+                if not job.active:
+                    self.telemetry.ended(name, item[1], job, result.hosts.get(name, ()), self._evidence)
+                if self.gate and name in result.accepted:
+                    result.coverage = self.gate(name, result.accepted)
+                    if result.coverage:
+                        break
+            else:
+                result.waiting[name] = "not submitted"
+        self._release(saved)
+        if result.halted or result.coverage:
+            return result
+        capacities = getattr(self.backend, "host_capacity", dict)()
+        owners = getattr(self.backend, "lease_owners", dict)()
+        result.watched = tuple(r.submission_id for _, r, job, _ in saved.values()
+                               if job.state in (JobState.PENDING, JobState.RUNNING))
+        own_keys = {record.node_key for record in result.records.values()}
+        external_active = any(job.state in (JobState.PENDING, JobState.RUNNING)
+                              for key, (_, _, job, _) in saved.items() if key not in own_keys)
+        unknown_owners = {key for key, (_, _, job, _) in saved.items() if job.state == JobState.UNKNOWN}
+        external_wait = external_active or any(owner not in unknown_owners for owner in owners.values())
+        fleet = _Fleet(capacities, owners, saved)
+        limit = self.max_concurrent or (None if capacities else 8)
+        slots = limit - fleet.active.total() if limit else len(result.bound)
+        for name, eligible in self._ready(result, capacities):
+            bound = result.bound[name]
+            key, req = bound.spec.node_key, bound.spec.resource_req
+            self.telemetry.ready(name, bound, self.graph.parents[name], req, eligible)
+            if slots <= 0:
+                result.waiting[name] = "concurrency limit"
+                result.waiting_for_lease |= external_wait
+                continue
+            if req.placement in self.caps and fleet.active[req.placement] >= self.caps[req.placement]:
+                result.waiting[name] = f"concurrency limit on {req.placement}"
+                result.waiting_for_lease |= external_wait
+                continue
+            claims = self._claims(req, result, name)
+            if claims is None:
+                continue
+            prior = result.records.get(name)
+            try:
+                assignment = fleet.assign(bound.spec, eligible, self.backend, prior)
+            except AdmissionHold as held:
+                result.waiting[name], result.waiting_for_lease = str(held), True
+                result.retry_after_s = min(5, result.retry_after_s or 5)
+                continue
+            except BlockingIOError:
+                result.waiting[name] = "exclusive resource busy"
+                result.waiting_for_lease = True
+                continue
+            if assignment is None:
+                result.waiting[name] = "exclusive resource busy" if req.exclusive else "host capacity busy"
+                result.waiting_for_lease |= external_wait
+                continue
+            chosen, lease, submit = assignment
+            if capacities:
+                fleet.charge(req, chosen, key)
+            self._submit(result, name, prior, claims, lease, chosen, bool(capacities), submit)
+            fleet.active[req.placement] += 1
+            slots -= 1
+        return result
 
     def _claims(self, req, result, name):
         claims, capacity = storage_claims(req, self.usage, self.ceiling)
@@ -571,18 +656,30 @@ class Reconciler:
         durations = {name: node.resource_req.estimated_duration_s or node.resource_req.walltime_s
                      for name, node in self.graph.nodes.items()}
         weights = _critical_path_weights(self.graph, durations)
-        ready = []
+        ready, now = [], time.monotonic()
         for index, (name, bound) in enumerate(result.bound.items()):
             prior = result.records.get(name)
-            if prior and (result.jobs[name].failure != FailureClass.TRANSIENT_INFRA or prior.attempt > self.max_retries):
+            if prior and (result.jobs[name].failure not in RETRYABLE
+                          or prior.attempt - self.yields[prior.node_key] > self.max_retries):
                 continue
-            req = bound.spec.resource_req
-            check.require(capacities or not req.eligible_hosts, "eligible_hosts requires host capacity")
+            req, home = bound.spec.resource_req, self.graph.nodes[name].colocate
+            check.require(capacities or not (req.eligible_hosts or home), "eligible_hosts requires host capacity")
             hosts = eligible_hosts_for(req, capacities) if capacities else ()
-            ready.append(((-weights[name], -durations[name], len(hosts), index), name, hosts))
+            if home:
+                hosts = tuple(h for h in hosts if h in result.hosts[home])
+                check.require(hosts, f"{name}: the host of {home} is not eligible")
+            if held := [h for h in hosts if self.paused.get(h, now) > now]:
+                hosts = tuple(h for h in hosts if h not in held)
+                rest = min(self.paused[h] for h in held) - now
+                result.retry_after_s = min(rest, result.retry_after_s or rest)
+                if not hosts:
+                    result.waiting[name] = f"{', '.join(held)} yielded to other work"
+                    continue
+            # State on local storage holds its host, so the work that ends it comes first.
+            ready.append(((home is None, -weights[name], -durations[name], len(hosts), index), name, hosts))
         return ((name, hosts) for _, name, hosts in sorted(ready))
 
-    def _submit(self, result, name, prior, claims, lease, chosen, pin_hosts):
+    def _submit(self, result, name, prior, claims, lease, chosen, pin_hosts, submit):
         bound = result.bound[name]
         key, req = bound.spec.node_key, bound.spec.resource_req
         history = (*prior.previous, prior.submission_id) if prior else ()
@@ -590,7 +687,7 @@ class Reconciler:
         dispatch = bound.on_hosts(self.graph.nodes[name], intent.attempt, chosen)
         spec = dispatch.attempt(intent.attempt)
         if pin_hosts:
-            spec = replace(spec, resource_req=replace(req, placement="host:" + ",".join(chosen)))
+            spec = replace(spec, resource_req=replace(req.on(chosen[0]), placement="host:" + ",".join(chosen)))
         after = tuple(result.records[p].submission_id for p in self.graph.parents[name])
         _publish_attempt(self.intents / self._pin(intent).name, dict(
             spec=asdict(spec), previous=history, lease=asdict(lease) if lease else None,
@@ -598,7 +695,7 @@ class Reconciler:
         dispatch.publish_request()
         self.ledger.record(intent, _UNKNOWN, claims)
         try:
-            record = self.backend.submit(spec, after=after)
+            record = submit(spec, after=after)
         except (TimeoutError, ConnectionError):
             record = intent
         check.require((record.node_key, record.previous) == (key, history), "wrong submission")
@@ -609,4 +706,7 @@ class Reconciler:
         self._ack(record)
         self.ledger.record(record, job, claims)
         result.records[name], result.jobs[name] = record, job
+        self.telemetry.dispatched(name, record, chosen, req)
+        if record.submission_id:
+            result.watched += (record.submission_id,)
         result.waiting.pop(name, None)

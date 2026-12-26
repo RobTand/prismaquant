@@ -12,7 +12,7 @@ import os
 from .activation_operators import ACTIVATION_OPERATORS, grid_activation_contract, requires_input_global_scale, resolve_activation_contract, weight_format
 from .wire_producer_contract import PRODUCER_IMAGE_ENV, TESSERA_PRODUCER_TARGET, probed_wire_gpu_arch, wire_producer_images
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex, is_sha256hex
-from .io_engine import ENGINE, ordered_io_windows
+from .io_engine import ENGINE, ordered_io_windows, submit_tracked
 from .pqx_backend import validate_pqx_decoder
 from .urtq_lane import pqx_format, render_production as render_urtq, trellis_lane
 from .urtq_spec import QUANT_FORMAT as URTQ_FORMAT, urtq_linear_bytes, format_urtq_name, is_urtq_format_name
@@ -25,8 +25,8 @@ from .pact_campaign_plan import (
     require_tessera_plan, require_window_fields, require_wire_damping, require_wire_window_source,
     wire_damping_policy, wire_scale_policy, wire_window_policy,
 )
-from .pact_wire_catalog import allowed_producers, check_origin, check_wire_origins, physical_identity, physical_wire_copies, producer_ref
-from .pact_campaign_io import WIRE_PLACEMENT, catalog_roles, expected_wire_producer, require_wire_producer_receipt, publish_wire, qualified_image, require_worker_host, role_digest, wire_roles
+from .pact_wire_catalog import allowed_producers, check_origin, check_wire_origins, join_wire_catalogs, physical_identity, physical_wire_copies, producer_ref
+from .pact_campaign_io import catalog_roles, expected_wire_producer, require_wire_producer_receipt, publish_wire, qualified_image, require_wire_host, role_digest, wire_roles
 from .fold_alias import base_format, is_fold
 
 
@@ -161,8 +161,9 @@ def _wire_provenance(plan, spec):
 
     images = wire_producer_images(plan.get("environment"), spec.get("environment"))
     if images:
-        require(spec.get("producer_platform") in images, "missing wire producer platform")
-        require_worker_host(WIRE_PLACEMENT[spec["producer_platform"]])
+        platform = spec.get("producer_platform")
+        require(platform in images, "missing wire producer platform")
+        require_wire_host(spec["producer_platform"])
     else:
         require("producer_platform" not in spec, "unbound wire producer platform")
         require_spark_host()
@@ -340,6 +341,20 @@ def _wire_chunk_budget(device):
     return _CPU_CHUNK_BYTES
 
 
+def _wire_room(device, nbytes):
+    """Whether a second wire input fits now beside the caller's. The chunk budget itself is read only once.
+
+    The allocator returns its spare blocks before it fails, so they count as free. An eighth of the pool stays free."""
+    import torch
+    from .memory_management import cuda_memory_info
+
+    info = cuda_memory_info(torch.device(device)) if torch.device(device).type == "cuda" else None
+    if info is None:
+        return True
+    free, total = info
+    return nbytes + total // 8 <= free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+
+
 def _wire_chunks(units, shapes, plane_count, *, batch_cap=None, budget_bytes=_CPU_CHUNK_BYTES, hessian_key=None):
     # Budget both weights and one Hessian and LDL factor per distinct metric and plane.
     limit = 16
@@ -374,35 +389,75 @@ def _wire_chunks(units, shapes, plane_count, *, batch_cap=None, budget_bytes=_CP
         yield chunk
 
 
-def _prefetch_chunks(chunks, prepare, device):
-    """Queue one input on the I/O worker. Join it before closing the source."""
+def _copy_stream(device):
+    """A discrete device gets its own stream for input copies. Unified memory copies nothing, so it keeps the caller's."""
     import torch
+    from .memory_management import capability
 
-    # Use the caller's stream for transfers and LDL. The worker alone reads
-    # the checkpoint and activation state. Native decode and hashing run on CPU.
-    stream = torch.cuda.current_stream(device) if torch.device(device).type == "cuda" else None
+    if torch.device(device).type != "cuda":
+        return None, None
+    current = torch.cuda.current_stream(device)
+    return current, current if capability(device).unified else torch.cuda.Stream(device=device)
+
+
+def _prefetch_chunks(chunks, prepare, device, *, charge=lambda chunk: 0, limit=0, admit=lambda chunk: True):
+    """Keep two inputs: the caller's and the next one on the I/O worker. Join it before closing the source.
+
+    ``charge(chunk)`` bounds both by ``limit`` bytes, and ``admit(chunk)`` reads the memory of the moment. An input
+    that does not fit waits until the caller drops its own. No copy is in flight after the walk ends."""
+    import torch
+    from torch.utils._pytree import tree_iter
+
+    # The worker alone reads the checkpoint and activation state. Native decode and hashing run on CPU.
+    current, copies = _copy_stream(device)
+    side = copies is not None and copies is not current
 
     def load(chunk):
         from traceback import clear_frames
 
         try:
-            with torch.cuda.stream(stream):
-                return prepare(chunk)
+            with torch.cuda.stream(copies):
+                return [prepare(chunk), copies.record_event() if side else None]
         except BaseException as error:
             # A future retains its exception, including any partial input tensors.
             clear_frames(error.__traceback__)
             raise
 
-    def submit(pool, chunk):
-        return lambda: pool.submit(load, chunk)
+    chunks, admitted = iter(chunks), []
 
-    with closing(ordered_io_windows(chunks, submit, workers=1)) as tasks:
-        _, pending = next(tasks, (None, None))
-        while pending is not None:
-            inputs = pending.result()
-            _, pending = next(tasks, (None, None))
-            yield inputs
-            del inputs
+    def feed():
+        while admitted:
+            yield admitted.pop()
+
+    try:
+        with closing(ordered_io_windows(feed(), lambda pool, chunk: lambda: pool.submit(load, chunk), workers=1)) as tasks:
+            def start(chunk):
+                admitted.append(chunk)
+                return next(tasks)[1]
+
+            following = next(chunks, None)
+            held, pending = (0, None) if following is None else (charge(following), start(following))
+            while pending is not None:
+                result = pending.result()
+                inputs, done = result
+                result.clear()  # The finished future must not hold the input.
+                if done is not None:  # The caller's kernels run after the copies, and the copies' memory outlives them.
+                    current.wait_event(done)
+                    for tensor in tree_iter(inputs):
+                        if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
+                            tensor.record_stream(current)
+                    tensor = None  # The next load must not start beside the last leaf.
+                following = next(chunks, None)
+                ahead = 0 if following is None else charge(following)
+                pending = start(following) if following is not None and held + ahead <= limit and admit(following) else None
+                yield inputs
+                del inputs
+                if following is not None and pending is None:
+                    pending = start(following)
+                held = ahead
+    finally:
+        if side:  # The joined worker only queued its copies. They still read the sources that the caller closes next.
+            copies.synchronize()
 
 
 def _expert_metrics(units, activation):
@@ -573,14 +628,14 @@ def _prepare_chunk(chunk, read, device, recipes, planes, activation, partitions,
         for j, part in enumerate(partitions.get(tensor, (None,))):
             sliced = part is not None and (part.row_offset != 0 or part.source_rows != rows)
             settings = _weighted_slice(activation, tensor, part, rows, encoding_input_identity) if sliced else {}
-            if settings or whole_settings is None:
-                extras = {plane: activation.for_unit(tensor, cols, device, scale_plane=plane, **settings) for plane in planes}
-                if not settings:
-                    whole_settings = extras
-                    if metrics is not None:
-                        shared[metrics[i]] = extras
-            else:
-                extras = whole_settings
+            if whole_settings is None:
+                whole_settings = {plane: activation.for_unit(tensor, cols, device, scale_plane=plane) for plane in planes}
+                if metrics is not None:
+                    shared[metrics[i]] = whole_settings
+            extras = whole_settings
+            if settings:  # One metric serves every slice of its tensor. Only the attested output weight is the slice's own.
+                row_weight = activation.hout_diags[activation.unit_name(tensor)].narrow(0, *settings["row_slice"]).clone()
+                extras = {plane: dict(extra, row_weight=row_weight) for plane, extra in extras.items()}
             role = weight.narrow(0, part.row_offset, part.source_rows) if sliced else weight
             name = dense_role_name(part, rows) if sliced else tensor
             rank_role = dict(role=routed["projection"] if routed else part.role, tensor=tensor,
@@ -838,7 +893,7 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
                         physical[key]["copied_by"] = producer
                     return True
             return False
-    budget = _wire_chunk_budget(device)
+    budget, parts = _wire_chunk_budget(device), {}
 
     def encode(units, read, *, shapes=None, parts=None, scales=None, metrics=None, derive=None):
         def prepare(chunk):
@@ -848,11 +903,21 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
         cap = spec.get("moe_batch_cap") if kind == "routed_moe" else None
         chunks = _wire_chunks(units, shapes, len(planes), batch_cap=cap, budget_bytes=budget,
                               hessian_key=(lambda unit: metrics[unit[0]]) if metrics is not None else None)
-        if kind == "dense" or cap == 1:
-            for chunk in chunks:
-                _encode_chunk(prepare(chunk), recipes, slots, submit, reuse, **policy)
-            return
-        with closing(_prefetch_chunks(chunks, prepare, device)) as ready:
+
+        def geometry(chunk):
+            return [((u["rows"], u["cols"]) if u else shapes[tensor], metrics[i] if metrics else i) for i, tensor, u in chunk]
+
+        def charge(chunk):
+            """The bytes that ``_wire_chunks`` budgets: both weights, and a Hessian and LDL factor per metric and plane."""
+            sizes = geometry(chunk)
+            return (sum(8 * rows * cols for (rows, cols), _ in sizes)
+                    + 8 * len(planes) * sum(cols**2 for cols in {key: cols for (_, cols), key in sizes}.values()))
+
+        def admit(chunk):
+            """The second input also needs the four FP32 planes of one factorization at a time."""
+            return _wire_room(device, charge(chunk) + 16 * max(cols for (_, cols), _ in geometry(chunk))**2)
+
+        with closing(_prefetch_chunks(chunks, prepare, device, charge=charge, limit=2 * budget, admit=admit)) as ready:
             for inputs in ready:
                 try:
                     _encode_chunk(inputs, recipes, slots, submit, reuse, **policy)
@@ -892,6 +957,10 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
                         unpacked.sort(key=lambda u: (u[2]["rows"], u[2]["cols"], u[2]["group"], u[2]["expert"], metrics[u[0]]))
                         encode(unpacked, read_expert, metrics=metrics, derive=_expert_identity(activation))
 
+    require({slot for aliases in slots.values() for slot, *_ in aliases} == {
+        (i, f, j) for units in by_source.values() for i, tensor, _ in units for f, fmt in enumerate(formats)
+        if requested is None or fmt in requested[i] for j in range(len(parts.get(tensor, (None,))))},
+        f"incomplete wire roles for {module}")
     if not mtp and plan["tensor_parallel"] > 1:
         pending = []
         for wire_key, aliases in sorted(slots.items(), key=lambda item: item[1][0][0]):
@@ -907,8 +976,8 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
                 role.update(producer=producer, producer_receipt_sha256=producer_ref(role, producer))
     catalog = defaultdict(dict)
     for (i, f), keys in groupby(sorted(records), key=lambda key: key[:2]):
-        parts = [records[key] for key in keys]
-        catalog[formats[f]][members[i]] = parts[0] if len(parts) == 1 else parts
+        roles = [records[key] for key in keys]
+        catalog[formats[f]][members[i]] = roles[0] if len(roles) == 1 else roles
     return catalog
 
 
@@ -1051,14 +1120,16 @@ def wire_mtp(spec, base, output, *, device="cuda"):
     require_pinned_tessera_runtime()
     if plan.get("environment"):
         qualified_image(plan, spec["image"])
-    units = {module: mtp_plan["members"][module] for module in mtp_plan["formats"]}
+    units, roster = {module: mtp_plan["members"][module] for module in mtp_plan["formats"]}, defaultdict(set)
+    for module, fmt in mtp_plan["formats"].items():
+        roster[fmt].update(units[module])
     with _wire_activations(plan, spec, base, mtp_plan, units, mtp=True) as activation:
         checkpoint = _wire_checkpoint(plan, spec, base, output)
-        catalog = defaultdict(dict)
-        for module, fmt in sorted(mtp_plan["formats"].items()):
-            records = _encode_module(plan, spec, base, output, device, module, mtp_plan["members"][module],
-                                     [fmt], activation(module), checkpoint, mtp=True)
-            catalog[fmt].update(records[fmt])
+        catalog = join_wire_catalogs((
+            {fmt: _encode_module(plan, spec, base, output, device, module, mtp_plan["members"][module], [fmt],
+                                 activation(module), checkpoint, mtp=True)[fmt]}
+            for module, fmt in sorted(mtp_plan["formats"].items())), roster=roster, verify=lambda path, size, sha256: (
+                (output / path).stat().st_size == size and file_sha256hex(output / path) == sha256))
     result = write(output, "wire-shard.json", codec.encoded(dict(inputs=spec, catalog=catalog)))
     write(output, "wire-shard.pin.json", codec.encoded(result))
     return result
@@ -1109,13 +1180,25 @@ def stage1_wire_catalog(spec, base, plan, *, diags=None):
         pools = _pqx_wire_pools(spec, base, shard, root)
         pool = PqxReader(pools)
         require(not shard["catalog"].keys() & NATIVE_LEAF_FORMATS.keys(), "a native PQX leaf has no producer record")
-        for fmt, group in shard["catalog"].items():
-            for name, record in group.items():
-                key = _pqx_wire_key(name, fmt, record, **policy)
-                pin_record = pool.get(key, size=record.get("size"), sha256=record.get("sha256"))
-                if pin_record is None:
-                    raise FileNotFoundError(key.path)
-                record["size"] = pin_record["size"]
+
+        def find(cell):
+            name, fmt, record = cell
+            key = _pqx_wire_key(name, fmt, record, **policy)
+            pin_record = pool.get(key, size=record.get("size"), sha256=record.get("sha256"))
+            if pin_record is None:
+                raise FileNotFoundError(key.path)
+            return pin_record["size"]
+        cells = ((name, fmt, record) for fmt, group in shard["catalog"].items() for name, record in group.items())
+        # The shared I/O pool reads a window of entries. Every key and pin check still precedes the ordered join.
+        for window in batched(cells, ENGINE.width):
+            checks = []
+            try:
+                for cell in window:
+                    checks.append(submit_tracked(ENGINE, find, cell))
+                for (_, _, record), check in zip(window, checks, strict=True):
+                    record["size"] = check.result()
+            finally:  # After an error no check may still read the pool.
+                wait([check for check in checks if not check.cancel()])
         return pools, shard["catalog"]
     wire_scale_policy(plan, spec, shard["inputs"])
     wire_damping_policy(plan, spec, shard["inputs"])

@@ -90,7 +90,7 @@ def library() -> ctypes.CDLL:
     return lib
 
 
-def _raise(code: int, what: str):
+def _raise_io_error(code: int, what: str):
     raise OSError(code, f"{os.strerror(code)}: {what}")
 
 
@@ -100,7 +100,7 @@ def _check(code: int, what: str, allowed=()) -> int:
         calls[what] += 1
         return code
     if code < 0:
-        _raise(-code, f"pq-io-rs {what}")
+        _raise_io_error(-code, f"pq-io-rs {what}")
     raise IoRsError(f"pq-io-rs {what} failed with status {code}")
 
 

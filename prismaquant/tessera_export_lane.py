@@ -752,7 +752,10 @@ def _source_unit_shapes(model_path: str | Path, profile,
     the shard each source tensor actually lives in. ``source_dtypes`` receives
     all exact header names and dtypes, including passthrough tensors.
     """
+    from contextvars import copy_context
+
     from .footprint import _read_safetensors_header
+    from .io_engine import ENGINE, ordered_io_windows
     from .name_projection import MAPPED, NameProjection, strip_weight_leaf
     from .source_prefetch import _unique_safetensor_shards
 
@@ -763,8 +766,10 @@ def _source_unit_shapes(model_path: str | Path, profile,
     projection = NameProjection(profile)
     by_unit: dict[str, list[tuple[str, tuple]]] = {}
     seen: set[str] = set()
-    for path in paths:
-        for name, metadata in _read_safetensors_header(str(path)).items():
+    # Each read takes the caller's context, which binds the checkpoint reader. This thread folds in shard order.
+    for path, header in ordered_io_windows(paths, lambda pool, path: pool.submit(
+            copy_context().run, _read_safetensors_header, str(path)).result, min(16, ENGINE.width)):
+        for name, metadata in header.items():
             if name == "__metadata__":
                 continue
             if name in seen:

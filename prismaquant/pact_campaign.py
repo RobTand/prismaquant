@@ -17,6 +17,7 @@ from .pact_campaign_io import (
 )
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 
+MEASURE_COMMAND = ["-m", "tools.pact_runtime_measure"]
 _LAZY_STAGE_EXPORTS = frozenset((
     "select", "export_plan", "build_campaign_plan", "arm_view", "body_source",
     "compare_variant_frontiers", "report_campaign",
@@ -95,6 +96,10 @@ def _publish_case(name, doc, *, root, inputs):
 
 def solve_campaign(spec, base, output, *, schedule_base=None):
     """Solve every case on one verified snapshot of the receipt and schedule, in one engine run per plan."""
+    if spec.get("lane") == "pqx":
+        from .pqx_tiered_solve import solve_tiers
+
+        return solve_tiers(spec, base, output, _publish_case)
     from .pact_v2_binder import ReplayBindingCache
 
     receipt = pin(base, spec["receipt"])
@@ -398,7 +403,7 @@ def main(argv=None, *, stage1=None):
                 plan_lane = plan.get("lane", "tessera")
                 require(type(plan_lane) is str and plan_lane in PACT_LANES, f"invalid plan lane {plan_lane!r}")
                 require(plan_lane == lane, f"container pact_lane {lane!r} differs from plan lane {plan_lane!r}")
-        if args.stage in PACT_HOST_STAGES and not container_stage():
+        if args.stage in PACT_HOST_STAGES and spec.get("lane") != "pqx" and not container_stage():
             _require_pinned_producer(args.stage)
         with _staging_dir(output.parent, f".{output.name}-") as tmp, _stage_scratch(
             tmp,
@@ -426,7 +431,7 @@ def main(argv=None, *, stage1=None):
                 from .pact_campaign_receipt import assemble_stage2
                 assemble_stage2(spec, base, staged)
             elif args.stage in ("capture-routes", "stage2", "stage4"):
-                runtime_command(["-m", "tools.pact_runtime_measure", args.stage],
+                runtime_command([*MEASURE_COMMAND, args.stage],
                                 dict(spec=spec, base=str(base), output=str(staged)))
             elif args.stage == "wire-shard":
                 from .pact_campaign_wire import wire_shard
@@ -460,6 +465,9 @@ def main(argv=None, *, stage1=None):
                 package_campaign(spec, base, staged, shipcard=shipcard)
             elif args.stage == "price":
                 price(spec, base, staged)
+            elif args.stage == "export-arm" and spec.get("lane") == "pqx":
+                from .pqx_export import export_pqx_arm
+                export_pqx_arm(spec, base, staged)
             elif args.stage == "export-arm":
                 from .pact_campaign_offload import export_arm
                 _stage_attr("export_plan")(spec, base, staged)

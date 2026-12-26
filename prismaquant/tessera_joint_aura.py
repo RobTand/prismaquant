@@ -2137,10 +2137,11 @@ def prepare_cache(runner, data, *, capture, max_render_bytes, reader=None, file_
                                 anchors, source_weight=source_weight, calibration_source=calibration_source,
                                 projected_unit=projected.get(name), static_scales=scales,
                                 run_host_hash=run_host_hash))
-                            # Drain the first read before render window entry can fail.
+                            # Drain the read ahead before render window entry can fail.
                             if pending is not None:
                                 wait((pending,))
-                            for window in windows:
+                            for position, window in enumerate(windows):
+                                later = windows[position + 1] if position + 1 < len(windows) else ()
                                 owner = (nullcontext() if policy is None else cache.resident_window(window,
                                     max_resident_bytes=max_render_bytes, max_workers=file_load_workers,
                                     max_load_buffer_bytes=policy['max_load_buffer_bytes'], release_file_pages=True))
@@ -2149,7 +2150,7 @@ def prepare_cache(runner, data, *, capture, max_render_bytes, reader=None, file_
                                         layer_stats.append(dict(unit=name, **window_receipt))
                                     render_hash = None
                                     try:
-                                        for index, (_, fmt) in enumerate(window):
+                                        for (_, fmt), following in zip(window, (*window[1:], *later[:1], None)):
                                             cell = data.cells[name, fmt]
                                             if pending is None:
                                                 pending = wire_reader.submit(_read_verified_wire_blob, cell)
@@ -2157,9 +2158,11 @@ def prepare_cache(runner, data, *, capture, max_render_bytes, reader=None, file_
                                             # failed wire never leaves a background read after
                                             # this window's PWC entries have been released.
                                             blob, wire_sha256 = pending.result()
-                                            pending = (None if index + 1 == len(window) else
+                                            # The next window's first blob too, so it is read while this
+                                            # window's last render is verified: still one blob ahead.
+                                            pending = (None if following is None else
                                                        wire_reader.submit(_read_verified_wire_blob,
-                                                                          data.cells[name, window[index + 1][1]]))
+                                                                          data.cells[following]))
                                             resident = (cache.get(name, fmt) if policy is None else cache.get_resident(name, fmt))
                                             receipt = cache.file_load_receipt((name, fmt), resident)
                                             if "render_file_sha256" in cell:
@@ -2192,11 +2195,17 @@ def prepare_cache(runner, data, *, capture, max_render_bytes, reader=None, file_
                                             record["activation"] = activation
                                             verified[name, fmt] = record
                                             resident = rendered = blob = None
+                                    except BaseException:
+                                        if pending is not None and not pending.cancel():
+                                            wait((pending,))
+                                        raise
                                     finally:
-                                        for future in (render_hash, pending):
-                                            if future is not None and not future.cancel():
-                                                wait((future,))
-                                        future = render_hash = resident = rendered = None
+                                        if render_hash is not None and not render_hash.cancel():
+                                            wait((render_hash,))
+                                        render_hash = resident = rendered = None
+                                    # The guard reads a quiet window, and its refusal unwinds one.
+                                    if pending is not None:
+                                        wait((pending,))
                                     if guard is not None:
                                         guard.check('after_joint_qualification_window:' + name)
                 finally:

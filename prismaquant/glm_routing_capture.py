@@ -27,42 +27,101 @@ def visit_routed_boundaries(runner, tokens, consume, *, first_layer=3):
     ``visit_layer_batches`` installs prefetched layers and unloads them after
     the consumer. A consumer failure removes the hook and unwinds residency.
     """
+    if tokens.ndim != 2 or tokens.shape[0] != 1:
+        raise ValueError("routed capture executes exactly the original first sequence")
+    return _visit_routed_batches(runner, [tokens], lambda _sequence, *visited: consume(*visited),
+                                 first_layer=first_layer)
+
+
+def _visit_routed_batches(runner, batches, consume, *, first_layer, **traversal):
+    """``consume(index, layer, module, args, kwargs)`` once per one-sequence batch and routed layer."""
     if not runner.require_prefetched_residency:
         raise ValueError("routed capture requires prefetched source residency")
     if any(module.training for module in runner.model.modules()):
         raise ValueError("routed capture requires evaluation mode")
-    if tokens.ndim != 2 or tokens.shape[0] != 1:
-        raise ValueError("routed capture executes exactly the original first sequence")
     observed = []
 
     def visit(layer, forward):
         if layer < first_layer:
-            forward(tokens)
+            for batch in batches:
+                forward(batch)
             return
         module = runner.model.get_submodule(
             f"model.language_model.layers.{layer}.mlp.experts")
-        calls = 0
+        index = calls = 0
 
         def capture(actual, args, kwargs):
             nonlocal calls
-            if actual is not module or calls:
+            if actual is not module or calls != index:
                 raise RuntimeError("routed source repeated its expert boundary")
             calls += 1
-            consume(layer, actual, args, kwargs)
+            consume(index, layer, actual, args, kwargs)
 
         handle = module.register_forward_pre_hook(capture, with_kwargs=True)
         try:
-            forward(tokens)
-            if calls != 1:
-                raise RuntimeError("routed source omitted its expert boundary")
+            for index, batch in enumerate(batches):
+                forward(batch)
+                if calls != index + 1:
+                    raise RuntimeError("routed source omitted its expert boundary")
             observed.append(layer)
         finally:
             handle.remove()
 
-    runner.visit_layer_batches([tokens], visit)
+    runner.visit_layer_batches(batches, visit, **traversal)
     if observed != list(range(first_layer, runner.num_layers)):
         raise RuntimeError("routed capture omitted a source layer")
     return observed
+
+
+def visit_routed_sequences(runners, tokens, consume, *, first_layer=3, map_fn=map):
+    """Visit every sequence's expert arguments, one contiguous sequence range per prefetched runner.
+
+    ``consume(sequence, layer, module, args, kwargs)`` runs on its range's
+    runner; ``map_fn`` (an executor's ``map``) runs the ranges together. A
+    sequence is its own batch, so its arithmetic does not depend on the split.
+    Returns ``(visits, final)``: ``(sequence, layer, value)`` rows by sequence
+    then layer, and the sha256 of each sequence's hidden state after the last layer.
+    Refuses a boundary or a final state that arrives twice, from one range or two.
+    """
+    from .stage_a_chain_seed import tensor_payload_sha256
+    from .chain_range_split import even_ranges
+
+    runners = list(runners)
+    if (tokens.ndim != 2 or not len(tokens) or not runners
+            or len({id(runner) for runner in runners}) != len(runners)
+            or len({runner.num_layers for runner in runners}) != 1):
+        raise ValueError("routed sequences need [n, T] tokens, n >= 1, and distinct runners of one depth")
+    total = len(tokens)
+
+    def once(rows, key, value):
+        if key in rows:
+            raise RuntimeError(f"routed sequence ranges visited {key} twice")
+        rows[key] = value
+
+    def run(owned):
+        runner, (start, stop) = owned
+        visits, final = {}, {}
+
+        def record(index, layer, *arguments):
+            once(visits, (start + index, layer), consume(start + index, layer, *arguments))
+
+        _visit_routed_batches(
+            runner, [tokens[index:index + 1] for index in range(start, stop)], record,
+            first_layer=first_layer, boundary_consumer=lambda index, hidden: once(
+                final, start + index, tensor_payload_sha256(hidden)))
+        return visits, final
+
+    visits, final = {}, {}
+    for part_visits, part_final in map_fn(
+            run, list(zip(runners, even_ranges(total, 1, min(len(runners), total))))):
+        for rows, part in ((visits, part_visits), (final, part_final)):
+            for key, value in part.items():
+                once(rows, key, value)
+    expected = [(sequence, layer) for sequence in range(total)
+                for layer in range(first_layer, runners[0].num_layers)]
+    if sorted(visits) != expected or sorted(final) != list(range(total)):
+        raise RuntimeError("routed sequence ranges did not visit each boundary once")
+    return [(*key, visits[key]) for key in expected], [final[sequence] for sequence in range(total)]
 
 
 def glm_capture_geometry(runner, module, router):

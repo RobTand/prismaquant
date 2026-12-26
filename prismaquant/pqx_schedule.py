@@ -14,6 +14,7 @@ from functools import partial
 from . import exl3_lane, pqx_spec, urtq_spec
 from .contract_checks import Contract
 from .digests import DIRECT_ASCII_STRICT
+from .pqx_topology import check_expert_owners
 from .urtq_lane import trellis_lane
 
 PQX_BYTE_SCOPE = "pqx_safetensors_v1_payload_bytes"
@@ -69,8 +70,8 @@ def _make_pqx_require(check: Contract):
     return _req
 
 
-def _unit_allows_half_bits(unit, name, *, check: Contract = _default_check):
-    return pqx_spec.unit_allows_half_bits(unit, name, require=check.require)
+def _unit_allows_half_bits(unit, name, *, native=False, check: Contract = _default_check):
+    return pqx_spec.unit_allows_half_bits(unit, name, native=native, require=check.require)
 
 
 def extended_assignment_rate(fmt, compat_profile, tokens, *, check: Contract = _default_check):
@@ -148,7 +149,7 @@ def _leaf_price(fmt, unit, name, compat_profile, tokens, *, check: Contract = _d
         check.require(compat_profile == pqx_spec.COMPAT_EXTENDED, f"{fmt} requires the extended profile")
         return None, partial(pqx_spec.native_linear_bytes, fmt, has_bias=bias)
     family, q256 = _trellis_format_rate(fmt, check=check)
-    half = _unit_allows_half_bits(unit, name, check=check)
+    half = _unit_allows_half_bits(unit, name, native=family == urtq_spec.FAMILY, check=check)
     if family == urtq_spec.FAMILY:
         check.require(compat_profile == pqx_spec.COMPAT_EXTENDED, f"{fmt} requires the extended profile")
         rate = urtq_spec.parse_urtq_format_name(fmt)
@@ -320,7 +321,7 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
                 urtq[roles[name]] = rate
             else:
                 projections[roles[name]] = rate
-            check.require(stacks.setdefault(roles[name][0], owners) == owners, f"{name}: split PQX stage cohort")
+            check.require(stacks.setdefault(roles[name][:2], owners) == owners, f"{name}: split PQX stage cohort")
         i, o = unit["in_features"], unit["out_features"]
         axis = unit.get("tp_axis", "replicated")
         check.require(axis in ("row", "column", "replicated"), f"{name}: invalid PQX geometry")
@@ -450,6 +451,8 @@ def pqx_schedule_info(schedule, *, verify_options: bool = False, check: Contract
     degree = len(resident)
     if "partition" in schedule:
         pqx_spec.pqx_check_partition(schedule["partition"], units, degree)
+    if "release_topology" in schedule:
+        check_expert_owners(units, roles, schedule["release_topology"])
     menus = tuple(tuple(map(option_from_json, menu)) for menu in schedule["blocks"])
     check.require(menus and all(menus), "empty PQX menu")
     owners: dict[str, int] = {}
@@ -468,10 +471,14 @@ def pqx_schedule_info(schedule, *, verify_options: bool = False, check: Contract
                           "max_buckets_per_layer requires whole-layer MoE blocks")
     check.require(all(len({(owners[n], pqx_spec.pqx_owner_ranks(units[n], degree, n)) for n in group}) == 1
                       for group in cohorts), "split PQX cohort")
-    stack_owners = {}
-    for name, (stack, _, _) in roles.items():
+    stack_owners = defaultdict(dict)
+    for name, (stack, expert, _) in roles.items():
         ranks = pqx_spec.pqx_owner_ranks(units[name], degree, name, require=req)
-        check.require(stack_owners.setdefault(stack, ranks) == ranks, f"{name}: split PQX stage cohort")
+        check.require(stack_owners[stack].setdefault(expert, ranks) == ranks, f"{name}: split PQX stage cohort")
+    for stack, by_expert in stack_owners.items():  # One owner for the stack, or equal expert ranges in rank order (EP).
+        ids = sorted(by_expert)
+        check.require(len(set(by_expert.values())) == 1 or len(ids) % degree == 0 and all(
+            by_expert[e] == (i * degree // len(ids),) for i, e in enumerate(ids)), f"{stack}: split PQX stage cohort")
     runtime = schedule.get("runtime")
     check.require(runtime in (None, PQX_RUNTIME), f"unknown PQX runtime {runtime!r}")
     # A placed, partitioned or multi-rank schedule binds its whole fixed declaration into the scope.
@@ -485,7 +492,7 @@ def pqx_schedule_info(schedule, *, verify_options: bool = False, check: Contract
             from .pqx_runtime import PIN
             scope |= {"runtime": runtime, "runtime_contract_sha256": PIN["contract_sha256"]}
     if placed:
-        scope |= {k: schedule[k] for k in ("fixed", "partition") if k in schedule}
+        scope |= {k: schedule[k] for k in ("fixed", "partition", "release_topology") if k in schedule}
     scope_digest = DIRECT_ASCII_STRICT.sha256(scope)
     by_unit: dict[str, set[str]] = {n: set() for n in units}
     mixed_layers = _mixed_native_layers(menus, roles)

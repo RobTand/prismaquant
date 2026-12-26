@@ -142,7 +142,7 @@ def test_gptq_batched_cholesky_failure_falls_back_to_rtn(seeded, levers):
     E, out_features, in_features = 3, 16, 32
     weights, activations_list = _make_inputs(E, out_features, in_features, T=64)
 
-    with mock.patch("torch.linalg.cholesky", side_effect=RuntimeError("boom")):
+    with mock.patch("torch.linalg.cholesky", side_effect=torch.linalg.LinAlgError("boom")):
         out = gptq_obs_rounding_nvfp4_batched(
             weights,
             activations_list,

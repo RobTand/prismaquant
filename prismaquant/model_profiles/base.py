@@ -1001,6 +1001,11 @@ class ModelProfile(ABC):
         spec = self.structure_spec()
         return tuple(getattr(spec, "linear_leaves", ()))
 
+    def release(self):
+        """What a served PQX release changes against this checkpoint (``ReleaseSpec``), or None when undeclared."""
+        spec = self.structure_spec()
+        return getattr(spec, "release", None)
+
     def _fallback_packed_expert_format_groups(self) -> tuple[tuple[str, ...], ...]:
         """Common legacy packed-MoE coupling groups for profiles without specs.
 
