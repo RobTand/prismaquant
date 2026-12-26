@@ -75,12 +75,13 @@ def _in_domain(menus) -> bool:
         for menu in menus for row in menu)
 
 
-def fold(native, menus, pareto, max_pairs, label):
+def fold(native, menus, pareto, max_pairs, label, *, stream=False):
     """``(frontier, sizes, refused)``.
 
     ``native`` is :func:`program`'s pair. The binary is read and verified
     before the input is checked, so a bad pin refuses every input. ``refused``
-    is the pair guard's two row counts or None.
+    is the pair guard's two row counts or None. With stream=True, yield rows
+    from the validated columns without building an intermediate list.
     """
     binary = _sealed(*native)
     try:
@@ -100,7 +101,8 @@ def fold(native, menus, pareto, max_pairs, label):
     if child.returncode:
         raise ValueError(f"{label}: {native[0]} exited {child.returncode}: "
                          f"{child.stderr.decode(errors='replace')[:2000]}")
-    return _decode_reply(child.stdout, menus, pareto, max_pairs, f"{label}: {native[0]}")
+    rows, sizes, refused = _decode_reply(child.stdout, menus, pareto, max_pairs, f"{label}: {native[0]}")
+    return (rows if stream else list(rows)), sizes, refused
 
 
 def _reduced(menu, pareto) -> int:
@@ -169,4 +171,4 @@ def _decode_reply(stdout: bytes, menus, pareto, max_pairs, where):
         if column and max(column) >= len(menu):
             raise bad("a pick outside its menu")
         names.append([menu[i][2] for i in column])
-    return list(zip(view[:8 * rows].cast("q").tolist(), costs, zip(*names))), sizes, None
+    return zip(view[:8 * rows].cast("q"), costs, zip(*names)), sizes, None
