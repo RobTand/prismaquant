@@ -26740,6 +26740,16 @@ The B2 pilot and the separate campaign and Fleet approvals still apply.
 | 14, solves | The controller keeps an immutable roster. Each mapped answer must match the task and its invocation token. The token stays out of published results. Each parallel HiGHS call uses one thread. |
 | 15, QAD | Expert tasks keep a fixed order. The live model checks winning custom scales. All DIAG_SV hashes must finish before the manifest changes. |
 
+SciPy 1.18.1 uses HiGHS 1.12. Each calling thread keeps the solver width from its first solve.
+Before the first PACT solve on a thread, `one_solver_thread` waits for all active PACT solves to finish.
+It resets that thread's scheduler once. This permits an earlier solve with a different width.
+Placement, allocation, release sharing and masked replay can then run together with `threads=1`.
+Other code must keep this width and must not reset the scheduler or run HiGHS during a PACT reset.
+
+PACT passes sparse constraints to SciPy. A dense constraint changes the process warning filter and can turn
+another worker's solver option warning into an exception. SciPy also tries a dense conversion for a list of
+three constraints. The allocator stacks all resource rows in one sparse matrix to avoid that conversion.
+
 One QAD writer locks the distinct parent directories in sorted order and stages the selected and uniform arms. The atomic rename of
 `.<selected>.pair.json` commits their paths and hashes. Readers must verify both files against one receipt.
 Opening the two paths alone can see an incomplete update. On failure the writer closes admission, drains accepted

@@ -85,7 +85,7 @@ def test_native_stream_matches_full_causal_lm_and_binds_the_receipt(tmp_path, mo
     root = tmp_path
     source, plan, inputs = _teacher_checkpoint(root, monkeypatch)
     ids = torch.randint(3, 32, (2, 18), generator=torch.Generator().manual_seed(6404))
-    gate = write(root, "ids", save(dict(input_ids=ids)))
+    gate = write(root, "ids", save(dict(input_ids=ids.int())))
     files = {f"reference-{i}.py": write(source, f"reference-{i}.py", str(i).encode())["sha256"] for i in range(5)}
     plan["reference_impl_files"] = files
     plan_pin = write(root, "plan", codec.encoded(plan))
@@ -113,7 +113,7 @@ def test_native_stream_matches_full_causal_lm_and_binds_the_receipt(tmp_path, mo
         for module in model.modules():
             if isinstance(module, RowEmbedding):
                 module.close()
-    expected = [dict(token=int(x[-1].argmax()), logp=float(x[-1].float().log_softmax(-1).max())) for x in full]
+    expected = [dict(token=int(p.argmax()), logp=float(p.max())) for p in (x[-1].float().log_softmax(-1) for x in full)]
     samples, logits = iter(expected), iter(full)
 
     def forward(*args, **kwargs):
@@ -152,7 +152,7 @@ def test_native_stream_matches_full_causal_lm_and_binds_the_receipt(tmp_path, mo
         assert kl(src, row) == kl(dest, row) == 0.
         assert kl(src, -row) == kl(dest, -row) > 0.
 
-    def verify(doc, request=native):
+    def verify(doc, request=native, plan=plan):
         gold.teacher_index(doc, scope, gate["sha256"], ids.tolist(), plan=plan, spec=request)
 
     verify(index)
@@ -219,6 +219,27 @@ def test_native_stream_matches_full_causal_lm_and_binds_the_receipt(tmp_path, mo
     streamed_doc, resident_doc = bound["early-streamed"], bound["early-resident"]
     assert resident_doc["runtime"] == _runtime(scope) and "runtime" not in streamed_doc
     verify(streamed_doc)
+    verify(streamed_doc, dict(early, teacher_reference_mode=STREAMED))
+    with pytest.raises(ValueError, match="identity"):
+        verify(index, dict(early, teacher_reference_mode=STREAMED))
+    for bad in (None, [], "abc", 123, False):
+        for doc in (index, streamed_doc):
+            with pytest.raises(ValueError, match="receipt"):
+                verify(doc, dict(native, receipt=bad))
+            with pytest.raises(ValueError, match="shared_files"):
+                verify(doc, plan=dict(plan, shared_files=bad))
+        for key in ("shared_files", "experts", "text_config"):
+            with pytest.raises(ValueError, match=key):
+                gold._streamed_identity(plan | {key: bad}, None)
+        with pytest.raises(ValueError, match="plan"):
+            gold._streamed_identity(bad, None)
+        with pytest.raises(ValueError, match="runtime"):
+            verify(dict(index, runtime=bad))
+        if bad is not None:
+            with pytest.raises(ValueError, match="plan"):
+                verify(index, plan=bad)
+            with pytest.raises(ValueError, match="spec"):
+                verify(index, bad)
     verify(resident_doc, spec)
     for doc, request in ((streamed_doc, native), (resident_doc, spec)):
         for changed in (doc | {"plan_inputs_sha256": "0"*64}, doc | {"model_sha256": "0"*64},
@@ -257,6 +278,67 @@ def test_native_stream_matches_full_causal_lm_and_binds_the_receipt(tmp_path, mo
     for name, other in (("resident", "early-resident"), ("early-resident", "resident"), ("early-streamed", "streamed")):
         with pytest.raises(ValueError, match="teacher or Stage 2 scope differs"):
             check(name, index=read_pin(tmp_path / other, teachers[other]["teacher_logits"]))
+
+
+@pytest.mark.parametrize("admit", [True, False, None], ids=["cached", "refused", "plain"])
+def test_int32_gate_rounds_greedy_ties_and_reuses_head(tmp_path, monkeypatch, admit):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+    from transformers import AutoConfig, AutoModelForCausalLM
+    from prismaquant.model_runtime import initialize_model_runtime
+
+    initialize_model_runtime()
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(6411)
+        if admit is None:
+            head = torch.nn.Linear(2, 2, bias=False)
+        else:
+            config = AutoConfig.for_model("deepseek_v41_text", vocab_size=2, hidden_size=2, num_hidden_layers=0)
+            head = AutoModelForCausalLM.from_config(config).lm_head.bfloat16()
+            monkeypatch.setattr(head, "fp32_weight_cache", Mock(wraps=head.fp32_weight_cache))
+            monkeypatch.setattr(head.weight, "float", Mock(wraps=head.weight.float))
+    last = torch.tensor([0., 2.**-30], dtype=torch.float32)
+    with torch.no_grad():
+        head.weight.copy_(last[:, None])
+    sample = last.log_softmax(-1)
+    assert last.argmax() == 1 and sample[0] == sample[1] and sample.argmax() == 0
+    ids = torch.arange(36, dtype=torch.int32).reshape(2, 18) % 2
+    scored = gold.score_window(_probe(last.expand(18, -1)), ids[0].tolist(), tmp_path / "ref.npy", None)
+    assert (scored["token"], scored["logp"]) == (0, float(sample[0]))
+
+    class Decoder(torch.nn.Module):
+        config = SimpleNamespace(vocab_size=2)
+        model = SimpleNamespace(layers=[torch.nn.Identity()])
+
+        def forward(self, input_ids, use_cache):
+            # one_hot requires long indices, including on the separate last-token pass.
+            x = torch.nn.functional.one_hot(input_ids, 2).float()
+            return SimpleNamespace(logits=self.head(self.model.layers[0](x)))
+
+    model = Decoder()
+    model.head = head
+    profile = SimpleNamespace(live_to_recipe_name=str, live_output_head_name=lambda: "head")
+    fits = Mock(return_value=admit, separates_cpu_and_device_reservations=True)
+    monkeypatch.setattr(probe, "campaign_capture_guard", lambda device: SimpleNamespace(reservation_probe=lambda: fits))
+    monkeypatch.setattr(probe, "capture_teacher", lambda *a, **kw: nullcontext((model, profile, lambda *a: nullcontext())))
+    cfg = write(tmp_path, "config.json", b'{"vocab_size":2}')
+    plan = dict(model=str(tmp_path), config_sha256=cfg["sha256"], index_sha256=None, tensor_parallel=1)
+    spec = dict(kind="teacher", arm="teacher", teacher_reference_mode=STREAMED,
+                plan_inputs=write(tmp_path, "plan", codec.encoded(plan)),
+                source_files=write(tmp_path, "files", codec.encoded({"config.json": cfg["sha256"]})),
+                gate_ids=write(tmp_path, "gate", save(dict(input_ids=ids))))
+    gold.streamed_teacher_arm(spec, tmp_path, tmp_path, device="cpu")
+    metrics = campaign_json((tmp_path / "arm.json").read_bytes())["metrics"]
+    assert metrics["greedy"] == [dict(token=0, logp=float(sample[0]))] * 2
+    for i in range(2):
+        assert (tmp_path / f"window-{i}.npy").read_bytes() == (tmp_path / "ref.npy").read_bytes()
+    if admit is None:
+        fits.assert_not_called()
+    else:
+        head.fp32_weight_cache.assert_called_once()
+        fits.assert_called_once_with("streamed teacher head cast", reserve_bytes=0, reserve_device_bytes=16)
+        assert head._cached_fp32_weight is None
+        assert head.weight.float.call_count == (1 if admit else 8)  # Two draws and two sets of 16, 1, 1 rows.
 
 
 def test_resident_and_streamed_teachers_score_the_same_completion_targets(tmp_path, monkeypatch):
@@ -414,6 +496,49 @@ def test_ordered_one_chunk_lookahead_joins_before_close(tmp_path, monkeypatch, c
     if case != "truncated":
         worker, = workers
         assert worker is not current_thread() and not worker.is_alive()
+
+
+@pytest.mark.parametrize("tp", [1, 2])
+def test_gold_requires_independent_lookup_storage_on_each_ep_replica(tp):
+    world, owner = 2 * tp, "model.embed_tokens"
+    size = 128 * 64 * 2 // tp
+    embedding = dict(owner=owner, runtime_module=owner, shape=[128, 64], formats=["BF16"],
+                     resident_bytes_by_rank={"BF16": [size] * tp})
+    plan = dict(tensor_parallel=tp, expert_parallel=2, embedding=embedding)
+    scope = SimpleNamespace(tensor_parallel=world, rank_ownership=range(world),
+                            operators={r: SimpleNamespace(rank=r) for r in range(world)})
+    labels = [{} for _ in range(world)]
+
+    def inventory(rows, plan=plan, modules=None):
+        return gold._gold_inventory(rows, scope, labels, plan, {owner: "BF16"}, modules=modules)
+
+    rows = []
+    for rank in range(world):
+        stock = f"rank{rank}/stock" if rank else "stock"
+        body = dict(rank=rank, backing="body", byte_count=8, owners=[dict(operator=stock, module="norm")])
+        lookup = dict(rank=rank, backing="lookup", byte_count=size, owners=[dict(operator=stock, module=owner)])
+        rows.append(dict(rank=rank, tp_rank=rank % tp, ep_rank=rank // tp, resident_cuda_bytes=size + 8,
+                         backings=[body, lookup]))
+    assert inventory(rows) == ([size + 8] * world, [b for row in rows for b in row["backings"]])
+    for rank, row in enumerate(rows):
+        body, lookup = row["backings"]
+        for backings, error in (
+            ([body], "embedding resident bytes"),
+            ([body, dict(lookup, byte_count=size - 2)], "embedding resident bytes"),
+            ([body, dict(lookup, owners=lookup["owners"] + body["owners"])], "shared embedding"),
+            ([body, lookup, lookup], "invalid resident backing"),
+            ([body, rows[(rank + tp) % world]["backings"][1]], "wrong rank"),
+        ):
+            changed = dict(row, backings=backings, resident_cuda_bytes=sum(b["byte_count"] for b in backings))
+            with pytest.raises(ValueError, match=error):
+                inventory([*rows[:rank], changed, *rows[rank + 1:]])
+    for bad in (None, [], "abc", 123, False):
+        with pytest.raises(ValueError, match="embedding"):
+            inventory(rows, dict(plan, embedding=bad))
+        with pytest.raises(ValueError, match="module"):
+            inventory(rows, modules={owner: bad})
+        with pytest.raises(ValueError, match="owner"):
+            inventory([*rows[:-1], dict(rows[-1], backings=[body, dict(lookup, owners=[bad])])])
 
 
 @pytest.mark.parametrize(("tp", "ep"), [(1, 1), (2, 1), (1, 2), (2, 2)])

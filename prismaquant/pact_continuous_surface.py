@@ -412,7 +412,8 @@ def water_fill(menus, byte_budget, *, latency_budget_ms=None, time_limit: float 
 def _integer_allocation(names, rows, byte_cap, latency_cap, *, fallback=(), time_limit: float = MILP_TIME_LIMIT_SECONDS):
     """Finish the discrete choice under all supplied caps."""
     from scipy.optimize import Bounds, LinearConstraint, milp
-    from scipy.sparse import coo_matrix
+    from scipy.sparse import coo_matrix, csr_matrix, vstack
+    from .pact_highs import one_solver_thread
 
     options = [c for row in rows for c in row]
     count = len(options)
@@ -424,18 +425,23 @@ def _integer_allocation(names, rows, byte_cap, latency_cap, *, fallback=(), time
     columns = {k: count+i for i, k in enumerate(shared)}
     width = count + len(shared)
     groups = np.repeat(np.arange(len(rows)), [len(row) for row in rows])
-    matrix = coo_matrix((np.ones(count), (groups, np.arange(count))), shape=(len(rows), width))
+    one = coo_matrix((np.ones(count), (groups, np.arange(count))), shape=(len(rows), width))
     loss = np.array([c.b2 for c in options] + [0.] * len(shared))
-    constraints = [LinearConstraint(matrix.tocsr(), 1, 1),
-                   LinearConstraint([c.resident_bytes for c in options] + list(shared.values()), -np.inf, byte_cap)]
+    resources = [csr_matrix([c.resident_bytes for c in options] + list(shared.values()))]
+    limits = [byte_cap]
     pairs = [(j, columns[k]) for j, c in enumerate(options) for k, _ in c.shared_backings]
     if pairs:
         # A selected option requires every backing it reads. Each backing has one budget column.
         matrix = coo_matrix((np.tile([1, -1], len(pairs)),
                              (np.repeat(np.arange(len(pairs)), 2), np.ravel(pairs))), shape=(len(pairs), width))
-        constraints.append(LinearConstraint(matrix.tocsr(), -np.inf, 0))
+        resources.append(matrix)
+        limits.extend([0] * len(pairs))
     if latency_cap is not None:
-        constraints.append(LinearConstraint([c.latency_ms for c in options] + [0.] * len(shared), -np.inf, latency_cap))
+        resources.append(csr_matrix([c.latency_ms for c in options] + [0.] * len(shared)))
+        limits.append(latency_cap)
+    # SciPy tries to read three constraints as one dense (A, lb, ub) triple.
+    constraints = [LinearConstraint(one, 1, 1), LinearConstraint(vstack(resources), -np.inf, limits)]
+
     def feasible(picked):
         if len(picked) != len(rows) or any(not any(c is option for option in row)
                                          for c, row in zip(picked, rows, strict=True)):
@@ -446,8 +452,9 @@ def _integer_allocation(names, rows, byte_cap, latency_cap, *, fallback=(), time
 
     if not isfinite(time_limit) or time_limit < 0:
         raise ValueError("MILP time limit must be finite and nonnegative")
-    result = milp(loss / (max(loss) or 1), integrality=np.ones(width), bounds=Bounds(0, 1),
-                  constraints=constraints, options={"threads": 1, "mip_rel_gap": 0., "mip_abs_gap": 0., "time_limit": time_limit})
+    with one_solver_thread():
+        result = milp(loss / (max(loss) or 1), integrality=np.ones(width), bounds=Bounds(0, 1),
+                      constraints=constraints, options={"threads": 1, "mip_rel_gap": 0., "mip_abs_gap": 0., "time_limit": time_limit})
     if not result.success and result.status != 1:
         raise ValueError(f"no verified allocation: {result.message}")
     picked = ([c for c, x in zip(options, result.x[:count], strict=True) if x > .5]

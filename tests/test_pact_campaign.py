@@ -7694,14 +7694,15 @@ def test_export_refuses_conflicting_mtp_inputs_and_wire_policy(tmp_path, put, po
             export_arm(arm | dict(mtp_wires=ref), tmp_path, tmp_path)
 
 
-def test_package_and_runtime_validate_request_echoes_before_loading_weights(tmp_path, put, monkeypatch, policy_inputs):
-    from prismaquant.pact_campaign_package import _arm_variants
+@pytest.mark.parametrize("damping", [dict(ldlq_sigma={"dense": 0.05}), {}])
+def test_package_and_runtime_validate_request_echoes_before_loading_weights(tmp_path, put, monkeypatch, policy_inputs, damping):
+    from prismaquant.pact_campaign_package import MANIFEST, _arm_variants
     from tools import pact_runtime_measure as measure
 
     plan, spec = policy_inputs
-    plan = plan | WINDOW | dict(ldlq_sigma={"dense": 0.05})
+    plan = plan | WINDOW | damping
     spec["plan_inputs"] = put("plan", plan)
-    doc = put("model/tessera_serving_manifest.json", WINDOW | dict(activation_aware=dict(ldlq_sigma=0.05)))
+    doc = put(f"model/{MANIFEST}", WINDOW | dict(activation_aware=dict(ldlq_sigma=0.05 if damping else 1.0)))
     binding = put("binding", dict(plan_inputs_sha256=spec["plan_inputs"]["sha256"],
                                   source_files_sha256=spec["source_files"]["sha256"], manifest_sha256=doc["sha256"]))
     spec.update(exports=[dict(checkpoint="model", binding=binding)], checkpoint=plan["model"],
@@ -7712,7 +7713,8 @@ def test_package_and_runtime_validate_request_echoes_before_loading_weights(tmp_
     monkeypatch.setattr(measure, "readonly_files", lambda files: None)
     monkeypatch.setattr("prismaquant.pact_campaign_io.readonly_files", lambda files: None)
     monkeypatch.setattr("importlib.metadata.version", lambda name: "test")
-    for change, reason in ((dict(ldlq_sigma={"dense": 1.0}), "ldlq_sigma differs"), ({THRESHOLD: 1}, "window_source")):
+    for change, reason in ((dict(ldlq_sigma={"dense": 1.0}), "ldlq_sigma differs from plan_inputs"),
+                           ({THRESHOLD: 1}, "window_source")):
         with pytest.raises(ValueError, match=reason):
             _arm_variants(spec | change, tmp_path, tmp_path, {}, priced, plan, {}, expected={}, pruned={},
                           fixed={}, extra_fixed=[], fixed_floor=0, residency={}, fixed_source={}, config={},
