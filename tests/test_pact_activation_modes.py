@@ -13,7 +13,9 @@ from safetensors.torch import load_file, save_file
 
 from prismaquant import pqx_checkpoint, pqx_spec, pqx_svhqad_v2 as stage, urtq_spec
 from prismaquant.pact_activation_modes import A16, allocate, allocate_joint, declare, fit_leaf_costs, group_options, main, write_checkpoint
-from tests.test_pqx_svhqad_v2 import _calibration, _check_hashes, _checkpoint, _nested_assets
+from tests.test_pqx_svhqad_v2 import (
+    A16_LEAVES, SMALL, _calibration, _check_hashes, _checkpoint, _nested_assets, check_production_stage_and_cli,
+)
 
 FORMATS = (A16, "fp8_e4m3", "int8", "nvfp4")
 SPEED = {A16: 100, "int8": 75, "fp8_e4m3": 60, "nvfp4": 40}
@@ -188,6 +190,26 @@ def test_similar_dense_names_can_use_int8(leaf):
     assert storage[leaf]["activation_format"] == "int8"
 
 
+def test_compiled_release_through_production_stage_and_cli(tmp_path, monkeypatch):
+    from prismaquant.pqx_compile import Plane, compile_pqx_release
+    from tests import pqx_release_fixtures as release
+
+    src = tmp_path / "source"
+    dense = (release.Q, release.K, release.V)
+    norm = "model.layers.0.input_layernorm.weight"
+    monkeypatch.setattr(release, "GEN", torch.Generator().manual_seed(6531))
+    leaves = {name: release.urtq(2) for name in (*dense, *A16_LEAVES)}
+    asset, data = tmp_path / "encoding.py", tmp_path / "blocks"
+    asset.write_text("version = 1\n")
+    data.write_bytes(bytes(range(32)))
+    files = {f"engram/L{i}.safetensors": {f"block{i}": Plane("U8", (16,), str(data), start, start + 16)}
+             for i, start in ((1, 0), (14, 16))}
+    compile_pqx_release(src, leaves, config=release.CONFIG, private=release.PRIVATE, sidecar_compression="zstd",
+                        files=files, assets={"encoding/encoding.py": asset}, workers=2,
+                        passthrough={norm: torch.ones(32, dtype=torch.bfloat16)})
+    check_production_stage_and_cli(src, dense, norm)
+
+
 @pytest.mark.parametrize("copy", [False, True])
 def test_nested_deepseek_checkpoint_feeds_stage_four(tmp_path, monkeypatch, copy):
     base, pact, out = tmp_path / "base", tmp_path / "pact", tmp_path / "out"
@@ -234,8 +256,8 @@ def test_nested_deepseek_checkpoint_feeds_stage_four(tmp_path, monkeypatch, copy
         save_file(dict(inputs=x, teacher_logits=y, eval_inputs=-x, eval_teacher_logits=-y), path)
         calibration[leaf] = dict(path=str(path))
     spec = dict(schema=stage.SCHEMA, src_dir=str(pact), calibration=calibration,
-                config=dict(preserve_existing_modes=True, steps=3, warmup_steps=1))
-    receipt = stage.run_svhqad_v2_stage(spec, out)
+                config=dict(**SMALL, preserve_existing_modes=True, steps=3, warmup_steps=1))
+    receipt = stage.run_svhqad_v2_stage(spec, out, production=False)
     assert receipt["activation_format_counts"] == {"a16": 12, "int8": 1}
     assert receipt["resident_delta_bytes"] == receipt["symlink_count"] == 0
     assert receipt["fresh_reload"] == dict.fromkeys(calibration, dict(max_abs_diff=0., mse=0., kl=0.))
@@ -297,7 +319,8 @@ def test_bad_sums_stop_pact_before_staging_and_stage_four_before_fitting(tmp_pat
     with pytest.raises(ValueError, match="SHA256SUMS"):
         write_checkpoint(src, out, {"q_proj": A16, "lm_head": A16})
     with pytest.raises(ValueError, match="SHA256SUMS"):
-        stage.run_svhqad_v2_stage(dict(schema=stage.SCHEMA, src_dir=str(src), calibration=data), out)
+        stage.run_svhqad_v2_stage(dict(schema=stage.SCHEMA, src_dir=str(src), calibration=data, config=SMALL),
+                                   out, production=False)
     assert set(tmp_path.iterdir()) == {src, tmp_path / "fit"}
 
 

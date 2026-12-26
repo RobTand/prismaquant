@@ -35948,7 +35948,9 @@ channels in FP64 before the F16 cast. `resolve_norm_consumers` and
 `inspect_trellis_header` checks leaf layouts, and `rewrite_trellis_scales_safetensors`
 stages paired scales and explicit RMSNorm updates while preserving header,
 padding tail, `.trellis`, `.ext.trellis` and `.mul1` bytes. The writer keeps
-BF16 scales read-only and rejects `bf16_escalation` and diagnostic clamps.
+the scale dtype on output-only updates. For joint updates, `materialize_scales`
+requires F16 inputs and rejects `bf16_escalation` and diagnostic clamps
+(`prismaquant/pqx_qad.py:173`, `prismaquant/pqx_qad.py:194`).
 
 PR 7 lets extended schedules declare `per_expert_mixed_k` and
 `split_gate_up_k` independently. `prismaquant/pact_v2_binder.py:236` keeps
@@ -36294,18 +36296,63 @@ shard divisibility for native 8-bit leaves, and `include_moe_tables=True` /
 share this byte check). A shard
 never splits a leaf, so Stage 4 reads each leaf from one file.
 
-**Stage 4 SVH-QAD and promotion (URTQ step 8).** Before the first fit,
-the opt-in v2 stage requires PQX 1.0 metadata and checks the receipt path,
-supplied digests and norm weights. It checks tensor shapes, dtypes, row counts
-and prompt fields for both splits in each calibration header (`prismaquant/pqx_svhqad_v2.py:560`).
-It parses `SHA256SUMS` if present and tests each eligible shard for hardlink
-support at the nearest existing destination parent (`prismaquant/pqx_svhqad_v2.py:464`).
-The QAD leaf inventory
-(`prismaquant/pqx_qad.py:1`) dispatches on the `.urtq1` marker before any mul1
-rule. Fitting is SV-only by default; joint input and output scale fitting needs
-explicit balances. Scale rewrites keep the dtype of each leaf.
-`fit_selected_and_uniform_arms` fits the selected arm and its matched-byte
-uniform control, and verifies the reloaded bytes of both. Promotion of a PQX row
+**Stage 4 SVH-QAD and promotion (URTQ step 8).** Run the v2 driver with
+`python -m prismaquant.pqx_svhqad_v2 --spec SPEC --output-dir DIR` or call
+`run_svhqad_v2_stage` (`prismaquant/pqx_svhqad_v2.py:649`). Both paths run
+without SciPy (`tests/test_pqx_svhqad_v2.py:885`, `tests/test_pact_activation_modes.py:193`).
+Before the first fit, the driver
+checks PQX 1.0 metadata, the receipt path, calibration digests if supplied,
+norm weights and both splits of each calibration file. It tests hardlinks for
+each eligible shard at the nearest existing destination parent
+(`prismaquant/pqx_svhqad_v2.py:494`, `prismaquant/pqx_svhqad_v2.py:590`).
+
+The driver and `optimize_svhqad_v2` default to `production=True`.
+`PRODUCTION_MIN_FIT_ROWS = 1024` and `PRODUCTION_MIN_EVAL_ROWS = 1024`
+apply to each leaf after prompt masking (`prismaquant/pqx_svhqad_v2.py:44`,
+`prismaquant/pqx_svhqad_v2.py:617`). JSON cannot disable these limits.
+For small tests, set lower row counts and pass `production=False` in Python
+or `--allow-small-calibration` on the CLI. The receipt records the production
+flag (`prismaquant/pqx_svhqad_v2.py:698`, `prismaquant/pqx_svhqad_v2.py:724`).
+The optimizer rejects any shared input row between fit and held-out data.
+It hashes the raw bytes of each feature vector or token sequence with SHA-256.
+It normalizes signed zero and promotes only mixed dtypes
+(`prismaquant/pqx_svhqad_v2.py:159`).
+
+The default A8-aware fit uses a straight-through estimator for FP16 scale rounding.
+Each fit requires held-out selection. Automatic selection uses `rel_mse` for
+hidden leaves and `kl` for output heads and prompt-masked fits
+(`prismaquant/pqx_svhqad_v2.py:58`, `prismaquant/pqx_svhqad_v2.py:198`).
+Step zero keeps the original scale bytes. The writer hardlinks each unchanged
+shard and checks the payload size and fresh reload before publication
+(`prismaquant/pqx_svhqad_v2.py:559`, `prismaquant/pqx_svhqad_v2.py:692`).
+An empty calibration map changes only the activation declarations.
+
+Keep the default `norm_mode="freeze"` for per-leaf fits. The experimental
+`norm_mode="slow"` refuses two independent fits of one norm. Joint calibration
+of all consumers and the Qwen4 `1 + weight` RMSNorm variant remain unsupported
+(`prismaquant/pqx_svhqad_v2.py:62`, `prismaquant/pqx_svhqad_v2.py:679`).
+After PACT, set `preserve_existing_modes=True` to keep its assignments
+(`prismaquant/pqx_svhqad_v2.py:388`). The shared
+`urtq_spec.is_urtq1_a16_only_leaf` rule keeps grouped projections (`.gN`),
+output heads and routed experts at A16 (`prismaquant/urtq_spec.py:202`).
+
+The QAD inventory checks the `.urtq1` marker before the legacy mul1 rules
+(`prismaquant/pqx_qad.py:433`). The v2 driver, PACT activation writer and QAD
+share the `SHA256SUMS` reader and refresh code (`prismaquant/pqx_checkpoint.py:91`,
+`prismaquant/pqx_checkpoint.py:113`). The reader uses `O_NOFOLLOW` and requires
+a regular UTF-8 file. The directory writers stage the refreshed manifest with
+the checkpoint (`prismaquant/pqx_svhqad_v2.py:566`, `prismaquant/pact_activation_modes.py:271`).
+
+`fit_output_scales` and `fit_selected_and_uniform_arms` verify each listed
+source shard against its digest and reload the output before commit
+(`prismaquant/pqx_qad.py:730`, `prismaquant/pqx_qad.py:815`). A manifest must
+list the relevant shard. Scratch outputs need no manifest unless
+`require_sha256sums=True`. The writer locks each release directory and refreshes
+one manifest per directory. It publishes the selected and matched-byte control
+shards and manifests before the pair receipt. A failed rename triggers rollback
+(`prismaquant/pqx_qad.py:692`, `prismaquant/pqx_qad.py:845`).
+
+Promotion of a PQX row
 (`prismaquant/pact_v2_promotion.py:1`) needs a `pqx` receipt block AND an
 independently pinned PQX schedule (`schedule` + `schedule_sha256`, bound
 by `frontier.schedule_sha256`, proposal `schedule_sha256`, and `scope_digest`,

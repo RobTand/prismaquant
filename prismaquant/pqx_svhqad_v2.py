@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from dataclasses import asdict, dataclass
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -40,6 +41,8 @@ SCHEMA = "prismaquant.pqx_svhqad_v2.v1"
 RECEIPT = "prismaquant.pqx_svhqad_v2_receipt.v1"
 WIRE_ACT_MODES = (*ACT_MODES, "nvfp4", "iu4")
 LOSS_MODES = ("auto", "kl", "rel_mse")
+PRODUCTION_MIN_FIT_ROWS = 1024
+PRODUCTION_MIN_EVAL_ROWS = 1024
 _FLOAT_DTYPES = {"F16", "BF16", "F32", "F64"}
 _check = Contract(prefix="SVH-QAD: ")
 _need = _check.require
@@ -60,8 +63,8 @@ class SvhQadV2Config:
     lr_norms: float = 2e-4
     loss_mode: str = "auto"
     min_eval_rel_improvement: float = 1e-4
-    min_fit_rows: int = 1
-    min_eval_rows: int = 1
+    min_fit_rows: int = PRODUCTION_MIN_FIT_ROWS
+    min_eval_rows: int = PRODUCTION_MIN_EVAL_ROWS
     max_prompt_kl_drift: float = .01
     max_loss_ratio: float = 2.
     divergence_patience: int = 3
@@ -79,6 +82,12 @@ class SvhQadV2Config:
         _need(type(self.preserve_existing_modes) is bool, "invalid preserve_existing_modes")
         _need(self.loss_mode in LOSS_MODES and self.min_eval_rel_improvement < 1, "invalid loss settings")
         _need(self.norm_mode in ("freeze", "slow"), "invalid norm_mode")
+
+    def check_row_floors(self, production):
+        _need(type(production) is bool, "invalid production flag")
+        if production:
+            _need(self.min_fit_rows >= PRODUCTION_MIN_FIT_ROWS and self.min_eval_rows >= PRODUCTION_MIN_EVAL_ROWS,
+                  f"production requires at least {PRODUCTION_MIN_FIT_ROWS} fit and {PRODUCTION_MIN_EVAL_ROWS} eval rows")
 
     @property
     def default_mode(self):
@@ -147,10 +156,31 @@ def _lr_factor(step, config):
     return .05 + .475 * (1 + math.cos(math.pi * progress))
 
 
+def _row_hashes(rows):
+    """Hash feature vectors or whole token sequences. Ignore the sign of floating-point zero."""
+    rows = rows.reshape(-1, rows.shape[-1]) if rows.ndim >= 2 else rows.reshape(1, -1)
+    if rows.is_floating_point():
+        rows = rows.masked_fill(rows == 0, 0)
+    raw = rows.contiguous().cpu().view(torch.uint8).numpy()
+    return {hashlib.sha256(memoryview(row)).digest() for row in raw}
+
+
+@torch.no_grad()
+def _require_disjoint_inputs(inputs, eval_inputs):
+    _need(inputs.device == eval_inputs.device and inputs.is_floating_point() == eval_inputs.is_floating_point(),
+          "expected distinct held-out inputs of the same kind on the same device")
+    if inputs.dtype != eval_inputs.dtype:
+        dtype = torch.result_type(inputs, eval_inputs)
+        inputs, eval_inputs = inputs.to(dtype), eval_inputs.to(dtype)
+    _need(_row_hashes(inputs).isdisjoint(_row_hashes(eval_inputs)),
+          "expected distinct held-out inputs with no overlapping rows")
+
+
 def optimize_svhqad_v2(model, inputs, teacher_logits, *, eval_inputs, eval_teacher_logits,
                         config=SvhQadV2Config(), modes=None, prompt_logits=None, prompt_mask=None,
-                        eval_prompt_logits=None, eval_prompt_mask=None):
+                        eval_prompt_logits=None, eval_prompt_mask=None, production: bool = True):
     """Fit a resident student. Select the step on separate rows, including the source at step zero."""
+    config.check_row_floors(production)
     layers = {}
     for path, module in model.named_modules():
         if isinstance(module, A8UrtqLinear):
@@ -176,8 +206,7 @@ def optimize_svhqad_v2(model, inputs, teacher_logits, *, eval_inputs, eval_teach
                            config.min_fit_rows, "fit")
     eval_rows, evaluate = _batch(model, objective, eval_inputs, eval_teacher_logits, eval_prompt_logits,
                                  eval_prompt_mask, config.min_eval_rows, "eval")
-    _need(inputs.device == eval_inputs.device and (inputs.shape != eval_inputs.shape or not torch.equal(inputs, eval_inputs)),
-          "expected distinct held-out inputs on the same device")
+    _require_disjoint_inputs(inputs, eval_inputs)
     model.eval().requires_grad_(False)
     scales, norms = [], []
     for name, layer in layers.items():
@@ -256,7 +285,8 @@ def optimize_svhqad_v2(model, inputs, teacher_logits, *, eval_inputs, eval_teach
     def finite(x):
         return x if x is not None and math.isfinite(x) else None
 
-    return dict(guardrail_status=status, kept_source=best_step == 0, rolled_back=status != "ok" or best_step != step,
+    return dict(production=production, guardrail_status=status, kept_source=best_step == 0,
+                rolled_back=status != "ok" or best_step != step,
                 loss_mode=loss_mode, steps=step, best_step=best_step, initial_loss=initial, best_fit_loss=best_fit,
                 initial_eval_loss=initial_eval, best_eval_loss=best_eval, fit_rows=fit_rows, eval_rows=eval_rows,
                 rows_per_param=fit_rows / sum(p.numel() for p in params),
@@ -566,10 +596,12 @@ def _preflight_calibration(source, name, entry, config):
         with safe_open(path, framework="pt") as header:
             keys = header.keys()
             _check_calibration_keys(set(keys))
-            meta = {}
+            meta, prompts = {}, {}
             for key in keys:
                 tensor = header.get_slice(key)
                 meta[key] = tensor.get_shape(), tensor.get_dtype()
+                if key.endswith("prompt_mask") and tensor.get_dtype() == "BOOL":
+                    prompts[key] = int(header.get_tensor(key).count_nonzero())
     except SafetensorError as exc:
         raise ValueError(f"invalid calibration header at {name}: {exc}") from exc
     tensors = source.shards[source.paths[name + ".su"].name]["tensors"]
@@ -582,14 +614,15 @@ def _preflight_calibration(source, name, entry, config):
               f"invalid {split}calibration shape, dtype or row count at {name}")
         mask, prompt = meta.get(split + "prompt_mask"), meta.get(split + "prompt_logits")
         if mask is not None or prompt is not None:
-            _need(mask == (x[:-1], "BOOL") and config.loss_mode != "rel_mse" and rows > minimum
+            _need(mask == (x[:-1], "BOOL") and config.loss_mode != "rel_mse"
+                  and 0 < prompts[split + "prompt_mask"] <= rows - minimum
                   and (prompt is None or prompt[0] == y and prompt[1] in _FLOAT_DTYPES),
                   f"invalid {split}prompt mask or logits at {name}")
     if "norm_key" in entry:
         source.check_norm(name, entry["norm_key"], entry["eps"])
 
 
-def _fit_leaf(source, name, entry, device, config, mode):
+def _fit_leaf(source, name, entry, device, config, mode, production):
     raw = Path(entry["path"]).read_bytes()
     digest = bytes_sha256hex(raw)
     _need(entry.get("sha256", digest) == digest, f"calibration digest mismatch at {name}")
@@ -597,7 +630,7 @@ def _fit_leaf(source, name, entry, device, config, mode):
     _check_calibration_keys(batch.keys())
     norm_key, eps = entry.get("norm_key"), entry.get("eps")
     model = source.layer(name, norm_key, eps, device=device, mode=mode)
-    fit = optimize_svhqad_v2(model, **batch, modes={name: mode}, config=config)
+    fit = optimize_svhqad_v2(model, **batch, modes={name: mode}, config=config, production=production)
     fit["calibration_sha256"] = digest
     if fit["kept_source"]:
         return None, {}, None, fit
@@ -613,7 +646,7 @@ def _fit_leaf(source, name, entry, device, config, mode):
     return ratios, norms, probe, fit
 
 
-def run_svhqad_v2_stage(spec, output_dir):
+def run_svhqad_v2_stage(spec, output_dir, *, production: bool = True):
     """Fit each leaf separately. Auto selects held-out relative MSE for hidden outputs and KL for lm_head.
 
     Prompt masks select KL. A leaf score does not measure the KL of the full model.
@@ -626,6 +659,7 @@ def run_svhqad_v2_stage(spec, output_dir):
     settings = _check.mapping(spec.get("config", {}), where="config")
     _need(settings.keys() <= SvhQadV2Config.__dataclass_fields__.keys(), "unknown configuration field")
     config = SvhQadV2Config(**settings)
+    config.check_row_floors(production)
     data = _check.mapping(spec.get("calibration", {}), where="calibration")
     device = spec.get("device", "cpu")
     _need(device in ("cpu", "cuda"), "invalid device")
@@ -654,7 +688,7 @@ def run_svhqad_v2_stage(spec, output_dir):
     with torch.random.fork_rng(devices=[torch.cuda.current_device()] if device == "cuda" else []):
         torch.manual_seed(config.seed)
         for name in sorted(data):
-            ratio, updates, probe, fits[name] = _fit_leaf(source, name, data[name], device, config, modes[name])
+            ratio, updates, probe, fits[name] = _fit_leaf(source, name, data[name], device, config, modes[name], production)
             if not fits[name]["kept_source"]:
                 ratios[name], probes[name] = ratio, probe
                 norms.update(updates)
@@ -662,7 +696,7 @@ def run_svhqad_v2_stage(spec, output_dir):
     statuses = {f["guardrail_status"] for f in fits.values()} - {"ok"}
     status = "rollback" if statuses - {"no_heldout_improvement"} else "no_heldout_improvement" if statuses else "ok"
     receipt = dict(record, schema=RECEIPT, config=asdict(config), fits=fits, spec_sha256=DIRECT_ASCII_STRICT.sha256(spec),
-                   guardrail_status=status)
+                   guardrail_status=status, production=production)
     atomic_write_json(receipt_path, receipt)
     return receipt
 
@@ -671,6 +705,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--spec", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--allow-small-calibration", action="store_true",
+                        help="Allow explicit row limits below the production minimum for test data.")
     parser.add_argument("--a8-aware", action=argparse.BooleanOptionalAction)
     parser.add_argument("--preserve-existing-modes", action=argparse.BooleanOptionalAction)
     parser.add_argument("--fp16-ste", action=argparse.BooleanOptionalAction)
@@ -685,8 +721,9 @@ def main(argv=None):
     args = vars(parser.parse_args(argv))
     spec = pqx_spec.read_pqx_metadata(args.pop("spec"))
     output = args.pop("output_dir")
+    production = not args.pop("allow_small_calibration")
     spec.setdefault("config", {}).update({k: v for k, v in args.items() if v is not None})
-    run_svhqad_v2_stage(spec, output)
+    run_svhqad_v2_stage(spec, output, production=production)
     return 0
 
 
