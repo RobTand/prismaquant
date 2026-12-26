@@ -1391,6 +1391,29 @@ def released(world, broker, **changes):
     return dict(tuning, decision=put(world.tmp / "release.json", dict(schema="prismaquant.pqx_release_decision.v1", plans=dict(tp1=A), evidence=facts)))
 
 
+def test_join_recomputes_receipts_and_manifest_from_accepted_layers(tmp_path):
+    scores = dict(b2={"head": {"urtq1": 0.25}}, contributing={"head": 2}, renders={"head": A})
+    layer = put(tmp_path / "b2_00.json", dict(b2=scores))
+    part = put(tmp_path / "part.json", dict(part=dict(rows=[0, 2], layers=[0, 1]), files={"b2_00.json": layer["sha256"]}))
+    spec = dict(op="receipts", shards={"000_002": [part]}, decision=dict(sha256=A), evidence_doc={"version": 2},
+                b2=dict(active={"0:2": 3}))
+    D.b2_receipts(spec, tmp_path)
+    outputs = D.accept("dsv41_b2", spec, tmp_path)
+    path, manifest = (Path(outputs[k]["path"]) for k in ("receipt/000_002", "manifest"))
+    good, original = D.read(path), D.read(manifest)
+    assert good == dict(scores, schema="prismaquant.pqx_b2_pool.v2", evidence={"version": 2}, rows=[0, 2], active_targets=3)
+    for change in (dict(schema="wrong"), dict(decision_sha256="b" * 64), dict(receipts={}), dict(active_targets=4)):
+        put(manifest, original | change)
+        with pytest.raises(ValueError, match="B2 manifest"):
+            D.accept("dsv41_b2", spec, tmp_path)
+    for bad in ({}, dict(good, evidence={}), dict(good, b2={"head": {"urtq1": 0.5}}), dict(good, contributing={}),
+                dict(good, rows=[1, 2]), dict(good, renders={}), dict(good, active_targets=1)):
+        replacement = put(path, bad)
+        put(manifest, dict(original, receipts={"b2_000_002": replacement["sha256"]}))
+        with pytest.raises(ValueError, match="B2 receipt"):
+            D.accept("dsv41_b2", spec, tmp_path)
+
+
 def test_one_shard_one_cut_requires_pilot_before_drop_and_completion(world, broker):
     tuning = released(world, broker, active={"0:4": 9}, cuts=["0:3"])
     result = campaign(world, broker, "dsv41_b2", tuning)

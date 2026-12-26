@@ -889,25 +889,38 @@ def b2_pilot(spec, output):
     write_json(output / "pilot.json", check_pilot(spec))
 
 
-def b2_receipts(spec, output):
-    """One ``prismaquant.pqx_b2_pool.v2`` receipt for each shard, only from the bytes that its accepted parts committed to."""
-    (output / "receipts").mkdir(parents=True)
+def joined_receipts(spec):
+    """Rebuild the exact receipt bytes and manifest from the accepted part pins."""
+    need(set(spec["shards"]) == {"{:03d}_{:03d}".format(*map(int, key.split(":"))) for key in spec["b2"]["active"]},
+         "B2 receipt shards differ from the draw")
     receipts, total = {}, 0
     for shard, refs in spec["shards"].items():
         got, rows = dict(renders={}, contributing={}, b2={}), None
         for ref in refs:
+            need(is_digest(ref["sha256"]), "missing B2 part digest")
             doc, _ = load(ref["path"], ref["sha256"])
             rows = doc["part"]["rows"]
+            need("{:03d}_{:03d}".format(*rows) == shard, "B2 part belongs to another shard")
             for l in range(*doc["part"]["layers"]):
-                r, _ = load(Path(ref["path"]).parent / f"b2_{l:02d}.json", doc["files"][f"b2_{l:02d}.json"])
+                file = f"b2_{l:02d}.json"
+                need(is_digest(doc["files"][file]), "missing layer digest")
+                r, _ = load(Path(ref["path"]).parent / file, doc["files"][file])
                 for k, v in got.items():
                     need(not set(v) & set(r["b2"][k]), f"{shard}: layer {l} repeats {k}")
                     v |= r["b2"][k]
         active = spec["b2"]["active"]["{}:{}".format(*rows)]
         total += active
-        write_json(output / f"receipts/b2_{shard}.json", dict(got, schema="prismaquant.pqx_b2_pool.v2", evidence=spec["evidence_doc"], rows=rows, active_targets=active))
-        receipts[f"b2_{shard}"] = file_sha(output / f"receipts/b2_{shard}.json")
-    write_json(output / "B2_MANIFEST.json", dict(schema="dsv41.b2_manifest.v2", decision_sha256=spec["decision"]["sha256"], active_targets=total, receipts=receipts))
+        receipt = dict(got, schema="prismaquant.pqx_b2_pool.v2", evidence=spec["evidence_doc"], rows=rows, active_targets=active)
+        receipts[f"b2_{shard}"] = bytes_sha256hex(text(receipt))
+        yield f"receipt/{shard}", f"receipts/b2_{shard}.json", receipt
+    yield "manifest", "B2_MANIFEST.json", dict(schema="dsv41.b2_manifest.v2", decision_sha256=spec["decision"]["sha256"],
+                                                active_targets=total, receipts=receipts)
+
+
+def b2_receipts(spec, output):
+    (output / "receipts").mkdir(parents=True)
+    for _, name, doc in joined_receipts(spec):
+        write_json(output / name, doc)
 
 
 # ---- the workers of the CPU stages ---------------------------------------------------------------------------------------
@@ -997,9 +1010,14 @@ def accept(stage, spec, output):
     if op == "drop":
         need(read(output / "dropped.json")["shard"] == spec["shard"], "another shard")
         return dict(dropped=ref("dropped.json"))
-    m = read(output / "B2_MANIFEST.json")
-    need(op == "receipts" and m["receipts"] == {f"b2_{s}": file_sha(output / f"receipts/b2_{s}.json") for s in spec["shards"]} and m["active_targets"] == sum(spec["b2"]["active"].values()), "another set of receipts")
-    return dict(manifest=ref("B2_MANIFEST.json")) | {f"receipt/{s}": ref(f"receipts/b2_{s}.json") for s in spec["shards"]}
+    need(op == "receipts", "unknown B2 operation")
+    outputs = {}
+    for role, name, doc in joined_receipts(spec):
+        sha = bytes_sha256hex(text(doc))
+        need(file_sha(output / name) == sha, f"another B2 {role}")
+        outputs[role] = dict(path=str(output / name), sha256=sha)
+    need({p.name for p in (output / "receipts").iterdir()} == {f"b2_{s}.json" for s in spec["shards"]}, "foreign B2 receipt")
+    return outputs
 
 
 # ---- the recipe and the graph --------------------------------------------------------------------------------------------

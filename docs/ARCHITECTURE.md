@@ -26630,7 +26630,9 @@ The controller passes its fleet, worker launcher and store to the graph builder.
 operation. CPU stages run in the job. GPU stages start the pinned container. Each reverse cut needs the previous
 part on the same host. Numeric row endpoints determine the first shard. Spans must tile the entire draw once.
 The pilot admits later cuts and shards, state removal and the final join, even with one shard and one cut.
-The final join also needs all state removal receipts.
+The final join also needs all state removal receipts. The controller repeats the deterministic join from
+the pinned reverse parts. It compares every receipt and the entire manifest with the expected bytes.
+This covers the decision digest, method evidence, row spans, active counts, renders, contributions and scores.
 The forward node key and attempt define `/nvme/b2-<key>-<attempt>`. Each cut must use that directory,
 the preceding handoff digest and the pinned image and wheel. Every nonfinal part must record the sweep
 handoff digest. Cleanup uses the owned forward output path and covers only that attempt and its predecessors.
