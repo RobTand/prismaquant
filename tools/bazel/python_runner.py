@@ -1,8 +1,9 @@
 """Run one gate test file as tools/ci/gate_run.py runs a hosted shard.
 
 pytest runs from the repository root with pytest.ini and the conftest chain,
-the gate's environment, pytest-timeout's 600 s and the gate's own_cgroup
-exclusion, and its node-level deselects. A file whose every node is deselected
+the gate's environment, its own_cgroup exclusion and its node-level deselects.
+Each test has up to 600 s. Reserve 20 s of Bazel's TEST_TIMEOUT for diagnostics
+when possible. A file whose every node is deselected
 passes, as the gate accepts pytest's exit 5 for a complete collection. The
 per-test budgets in tools/ci/gate_budget.json produce warnings without changing
 the test verdict. A file Bazel shards
@@ -35,6 +36,8 @@ def pytest_collection_modifyitems(items):
     for item in items:
         item.user_properties.append(('gate_nodeid', item.nodeid))
 '''
+DEFAULT_PYTEST_TIMEOUT_S = 600
+PYTEST_TIMEOUT_GRACE_S = 20
 NO_TESTS_COLLECTED = 5
 GATE_BUDGET_PATH = Path('tools/ci/gate_budget.json')
 
@@ -249,6 +252,17 @@ def file_verdict(status, nodes):
     return 0 if status in (0, NO_TESTS_COLLECTED) else status
 
 
+def pytest_timeout_seconds(environ=None):
+    environ = os.environ if environ is None else environ
+    try:
+        seconds = int(environ.get('TEST_TIMEOUT', ''))
+    except ValueError:
+        return DEFAULT_PYTEST_TIMEOUT_S
+    if seconds <= 0:
+        return DEFAULT_PYTEST_TIMEOUT_S
+    return min(DEFAULT_PYTEST_TIMEOUT_S, max(1, seconds - PYTEST_TIMEOUT_GRACE_S))
+
+
 def main():
     # Import the sibling only in the runner. The pytest plugin keeps its import path.
     runner_path = Path(__file__).resolve()
@@ -283,7 +297,8 @@ def pytest_configure(config):
         environment['PQ_BAZEL_SHARD_INDEX'] = os.environ['TEST_SHARD_INDEX']
         environment['PQ_BAZEL_TOTAL_SHARDS'] = os.environ['TEST_TOTAL_SHARDS']
         plugins += ['-p', 'bazel_shard']
-    command = [sys.executable, '-m', 'pytest', path, '-q', '-ra', '--timeout=600', '-m', 'not own_cgroup',
+    command = [sys.executable, '-m', 'pytest', path, '-q', '-ra',
+               f'--timeout={pytest_timeout_seconds(os.environ)}', '-m', 'not own_cgroup',
                '--rootdir=' + str(root), '--junitxml=' + str(junit), '-o', 'junit_family=xunit1',
                '-o', 'cache_dir=' + str(private / 'pytest-cache'), *plugins, *extra]
     try:
