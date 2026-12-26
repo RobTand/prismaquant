@@ -12,8 +12,9 @@ import time
 from . import flux_jobs as flux
 from .dag_protocol import (
     ExclusiveLease, FailureClass, HostCapacity, JobSpec, JobState, JobStatus, LeasePool, SubmissionId, SubmissionRecord,
-    check, eligible_hosts_for, placement_hosts_for,
+    RETRYABLE, check, eligible_hosts_for, placement_hosts_for,
 )
+from .dag_telemetry import attempt_evidence
 from .digests import DIRECT_ASCII_STRICT
 from .pact_shard_planner import BUILTIN_FLEET, SPARK_SHARED_GIB as _SPARK_SHARED_GIB
 from .staged_manifest import decode_document, publish_staged_json, read_document, unlink_owned
@@ -261,7 +262,7 @@ class FluxBackend:
         history = ()
         if prior:
             sid = prior.submission_id
-            check.require(sid and self.poll([sid])[sid].failure == FailureClass.TRANSIENT_INFRA,
+            check.require(sid and self.poll([sid])[sid].failure in RETRYABLE,
                           "only a confirmed infrastructure fault permits retry")
             history = (*prior.previous, sid)
         check.require(spec.attempt == len(history) + 1, "attempt sequence mismatch")
@@ -303,6 +304,11 @@ class FluxBackend:
         ended = [sid for sid, job in saved.items() if job not in live]
         settled = dict(zip(ended, flux.ordered_map(self._job_status, [saved[sid] for sid in ended]), strict=True))
         return {sid: settled.get(sid, JobStatus(JobState.RUNNING)) for sid in saved}
+
+    def attempt_evidence(self, record):
+        """The native times and the worker phases of an ended attempt, for the efficiency telemetry."""
+        saved = self._saved(record.submission_id)
+        return attempt_evidence(saved.record_dir, flux.job_timeline(saved))
 
     def wait(self, ids: Sequence[SubmissionId], timeout):
         """Return early when a job ends. The answer is a hint: the controller reconciles after every wait."""

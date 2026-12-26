@@ -24,6 +24,8 @@ class Node:
     receipt: str | None = None
     revision: str | int | None = None
     bind_host: Callable[[dict, tuple[str, ...]], dict] | None = None
+    #: A parent whose host holds state on local storage. The node runs there, before new work.
+    colocate: str | None = None
 
 
 def stage_of(name):
@@ -230,6 +232,7 @@ class CampaignGraph:
             check.string(name, where="node", pattern=re.compile(r"[\w.-]+(?:\[[\w.-]+\])?"))
             check.require(len(set(parents)) == len(parents) and set(parents) <= nodes.keys(),
                           f"{name} has duplicate or missing dependencies")
+            check.require(nodes[name].colocate in (None, *parents), f"{name} must run on the host of one of its parents")
         self.nodes = {n: nodes[n] for n in TopologicalSorter(self.parents).static_order()}
 
     def bind(self, name, bound, accepted):

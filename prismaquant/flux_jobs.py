@@ -1189,6 +1189,27 @@ def collect_job(submission: FluxSubmission, *, wait: bool = True) -> ExecutionRe
     return _persist_execution(submission, _execution_errors(result, [*errors, *cleanup_errors]))
 
 
+def job_timeline(submission: FluxSubmission):
+    """The first UTC time of each native event, the host and the memory peak, from the evidence that collect_job retained.
+
+    This is telemetry: absent or damaged evidence gives fewer facts, never a verdict.
+    """
+    times, facts = {}, {}
+    try:
+        for line in (submission.record_dir / 'eventlog.json').read_text().splitlines():
+            event = _native_document(line)
+            if type(event.get('timestamp')) in (int, float):
+                times.setdefault(event['name'], event['timestamp'])
+    except (OSError, ValueError, KeyError, AttributeError):
+        pass
+    try:
+        scratch = _native_document((submission.record_dir / 'scratch.json').read_text())
+        facts = {'host': scratch['host'], 'memory_peak_bytes': scratch.get('memory_peak_bytes')}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return {'native': times, **facts}
+
+
 def require_stopped_job(submission: FluxSubmission, *, expected_launch):
     """Authenticate a known launch and fresh terminal facts before mutation."""
     verify_native_launch(submission, max_evidence_bytes=64 << 20,

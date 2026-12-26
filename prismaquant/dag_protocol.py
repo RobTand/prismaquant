@@ -1,7 +1,7 @@
 """Campaign jobs. Only the backend can interpret a submission ID."""
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import NewType, Protocol
 
@@ -26,6 +26,18 @@ class FailureClass(StrEnum):
     CONTRACT_FAILURE = "CONTRACT_FAILURE"
     RESOURCE_REFUSAL = "RESOURCE_REFUSAL"
     TRANSIENT_INFRA = "TRANSIENT_INFRA"
+    #: Work outside the fleet, such as a lab container, held the host. Nothing failed, so this uses up no retry.
+    HOST_YIELD = "HOST_YIELD"
+
+
+#: Another attempt can follow only these.
+RETRYABLE = frozenset((FailureClass.TRANSIENT_INFRA, FailureClass.HOST_YIELD))
+#: A host that yielded gets no job for this time.
+HOST_YIELD_PAUSE_S = 120
+
+
+class HostYield(RuntimeError):
+    """A worker found work outside the fleet on its host, and ran nothing or lost its GPU to it."""
 
 
 def placement_limits(limits):
@@ -100,6 +112,12 @@ class ResourceReq:
     nodes: int = 1
     eligible_hosts: tuple[str, ...] = ()
     estimated_duration_s: int | None = None
+    #: ``{host: {"cores", "memory_gib"}}`` where one host needs another amount, such as a small discrete card.
+    per_host: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
+
+    def on(self, host):
+        """The request as it runs on ``host``."""
+        return replace(self, per_host={}, **self.per_host.get(host, {})) if self.per_host else self
 
     @classmethod
     def from_dict(cls, fields):
@@ -123,6 +141,11 @@ class ResourceReq:
                       "expected a tuple of unique eligible_hosts")
         if self.estimated_duration_s is not None:
             check.integer(self.estimated_duration_s, where="estimated_duration_s", minimum=1)
+        for host, amounts in check.mapping(self.per_host, where="per_host").items():
+            _check_host(host)
+            check.require(self.nodes == 1 and check.mapping(amounts, where=host).keys() <= {"cores", "memory_gib"}, "per_host sets the cores and memory of one host")
+            for name, value in amounts.items():
+                check.integer(value, where=f"{host} {name}", minimum=1)
         if self.exclusive is not None:
             pool = str(self.exclusive) if isinstance(self.exclusive, LeasePool) else self.exclusive
             check.string(pool, where="exclusive")
@@ -172,8 +195,9 @@ def host_cohorts(req, capacities, hosts):
 def eligible_hosts_for(req: ResourceReq, capacities: Mapping[str, HostCapacity]) -> tuple[str, ...]:
     """Reject a request that cannot fit even on an idle fleet."""
     def fits(cap):
-        return (req.cores <= cap.cores and req.memory_gib <= cap.memory_gib
-                and (req.exclusive or cap.shared_memory_gib is None or req.memory_gib <= cap.shared_memory_gib))
+        need = req.on(cap.host)
+        return (need.cores <= cap.cores and need.memory_gib <= cap.memory_gib
+                and (req.exclusive or cap.shared_memory_gib is None or need.memory_gib <= cap.shared_memory_gib))
 
     candidates = tuple(h for h in placement_hosts_for(req, capacities) if fits(capacities[h]))
     hosts = tuple(sorted(h for group in host_cohorts(req, capacities, candidates) if len(group) >= req.nodes for h in group))
@@ -222,7 +246,7 @@ class ExclusiveLease:
 
 @dataclass(frozen=True)
 class SubmissionRecord:
-    """Only a confirmed infrastructure failure can precede another attempt."""
+    """Only a confirmed infrastructure failure or a host that yielded can precede another attempt."""
 
     node_key: str
     submission_id: SubmissionId | None
