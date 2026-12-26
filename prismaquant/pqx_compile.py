@@ -8,6 +8,7 @@ no dropped-tensor guard, so each emitted tensor is checked here against the sour
 No writer of a ``pqx-1.0`` release loads a tensor that a file already holds: it copies byte ranges (``Plane``).
 """
 from collections import Counter
+from contextlib import contextmanager
 import copy
 from dataclasses import dataclass
 import json
@@ -248,7 +249,8 @@ def _mul1_ring_source_keys(leaf, records):
 def build_physical_owner_map(plan, src_headers, *, excluded_keys=None, replaced_keys=frozenset(), strip_suffixes=()) -> dict:
     """Bind Stage 0 recipes to physical leaves and account for every source tensor.
 
-    Each packed expert slice has one owner, and the ``source_rows`` of a grouped linear give each row range of its source one owner.
+    Each packed expert slice has one owner, and the ``source_rows`` of a grouped linear give each row range of its source one owner: group
+    ``<linear>.g<K>`` of G has the K-th of G equal ranges.
     A ``source_scales`` plane belongs to its direct linear and leaves with it. ``excluded_source_bytes`` fixes the excluded set, which
     never splits a module, except for the ``strip_suffixes`` of a text release. Any other tensor under a linear leaf, except a declared bias, is refused. A plan with an ``artifact`` block
     names its units as the release does, and ``fixed_tensors`` maps each other tensor of the release to its source and, if it is widened, its scale.
@@ -273,6 +275,10 @@ def build_physical_owner_map(plan, src_headers, *, excluded_keys=None, replaced_
         spans.sort()
         if [0, *(b for _, b in spans)] != [*(a for a, _ in spans), spans[-1][1]] or any(a >= b for a, b in spans) or users[source] != len(spans):
             raise ValueError(f"the units of grouped source {source} do not have each row once")
+    for recipe, (a, b) in rows.items():
+        source, size = sources[recipe], grouped[sources[recipe]][0][1]  # The first group starts at row 0.
+        if (recipe, a, b) != (f"{source.removesuffix('weight')}g{a // size}", a // size * size, (a // size + 1) * size):
+            raise ValueError(f"{recipe} does not have the rows of its group number: {[a, b]}")
     records = _model_records(src_headers)
     if not set(scales.values()) <= records.keys() or declared is not None and (not isinstance(declared, dict) or any(
             k not in records or type(n) is not int or n <= 0 or n != _source_bytes(records, (k,))
@@ -439,10 +445,17 @@ def _strip_provenance(node):
     return node
 
 
-def _read_regular(path):
+@contextmanager
+def _regular_handle(path):
+    """A binary handle of a regular file. A link as the last part of the path is refused."""
     with os.fdopen(os.open(path, _OPEN), "rb") as handle:
         if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
             raise ValueError(f"{path} is not a regular file")
+        yield handle
+
+
+def _read_regular(path):
+    with _regular_handle(path) as handle:
         return handle.read()
 
 
@@ -457,15 +470,12 @@ def _publish_bytes(path, data):
 
 def _publish_copy(source, destination):
     io_rs.library()  # Resolve before creating the destination.
-    with os.fdopen(os.open(source, _OPEN), "rb") as src:
-        info = os.fstat(src.fileno())
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError(f"{source} is not a regular file")
-        with open(destination, "xb") as dst:
-            digest = io_rs.copy_hash(src.fileno(), dst.fileno(), 0, info.st_size)
-            os.fsync(dst.fileno())
+    with _regular_handle(source) as src, open(destination, "xb") as dst:
+        size = os.fstat(src.fileno()).st_size
+        digest = io_rs.copy_hash(src.fileno(), dst.fileno(), 0, size)
+        os.fsync(dst.fileno())
     os.chmod(destination, 0o444)
-    return dict(sha256=digest, bytes=info.st_size)
+    return dict(sha256=digest, bytes=size)
 
 
 def _fsync_dir(path):
@@ -1187,7 +1197,7 @@ def _private_values(private):
 def scan_provenance(release, private):
     """Refuse encoder provenance in every metadata surface of a release.
 
-    The scan reads ``config.json``, the decoded sidecar, the index, each shard ``__metadata__`` and every tensor name.
+    The scan reads ``config.json``, the decoded sidecar, the index, and the ``__metadata__`` and every tensor name of each tensor file, also in a folder.
     It refuses a denied or private field name, an absolute or ``file:`` path, an IPv4 address and every value of
     ``private``, the run's own identifiers. Receipts stay in the run directory."""
     from .pqx_spec import read_pqx_sidecar
@@ -1196,10 +1206,11 @@ def scan_provenance(release, private):
     docs = {"config.json": json.loads(_read_regular(release / "config.json")), "sidecar": read_pqx_sidecar(release)}
     if (release / INDEX).exists():
         docs[INDEX] = json.loads(_read_regular(release / INDEX))
-    shards, _, _, _ = read_checkpoint_headers(release)
-    for name, shard in shards.items():
-        docs[f"{name} __metadata__"] = shard.get("__metadata__", {})
-        docs[f"{name} tensor names"] = sorted(shard["tensors"])
+    for path in sorted(release.rglob("*.safetensors")):
+        with _regular_handle(path) as handle:
+            header, _, _ = read_descriptor_header(handle.fileno())
+        name = path.relative_to(release)
+        docs[f"{name} __metadata__"], docs[f"{name} tensor names"] = header.pop("__metadata__", {}), sorted(header)
     refuse_provenance(docs, private)
 
 
@@ -1309,12 +1320,12 @@ def _write_planes(destination, planes, pins):
 
 
 def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None, sidecar_compression="zstd",
-                        shard_size_mb=4096, assets=None, tokens=(), sections=None, files=None, authenticate=None, late=(),
+                        shard_size_mb=4096, assets=None, asset_sha256=None, tokens=(), sections=None, files=None, authenticate=None, late=(),
                         workers=None):
     """Publish a native ``pqx-1.0`` release: ``quant_method: "pqx"``, ``compat_profile: "pqx-1.0"``.
 
     ``leaves`` maps each selected leaf to a ``PqxLeaf``; ``passthrough`` maps plain tensor names to tensors or planes;
-    ``assets`` maps file names to source paths; ``files`` maps other tensor files to their planes, outside the index. Fail-closed rules: a
+    ``assets`` maps file names to source paths, and ``asset_sha256`` pins the copy of each one; ``files`` maps other tensor files to their planes, outside the index. Fail-closed rules: a
     physical name may come from one place only; every selected plane must match its pin in the written shard before the atomic rename; every
     descriptor uses its public field allowlist; every physical owner gets a descriptor (plain owners an explicit
     ``bf16``/``fp16`` override); ``must_understand``, the codebook and ``bits`` (payload bytes over logical quantizable
@@ -1387,7 +1398,7 @@ def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None
             return _write_planes(release / name, table, want)
 
         jobs = files | {name: {k: planes[k] for k in group} for name, group in zip(names, groups, strict=True)}
-        files = dict(zip(jobs, ordered_thread_map(write, jobs.items(), workers), strict=True))
+        files = dict(zip(jobs, ordered_thread_map(write, jobs.items(), max_workers=workers), strict=True))
         weight_map = {k: name for name, group in zip(names, groups) for k in group}
         shards, markers, _, _ = read_checkpoint_headers(release)
         storage = compact_leaf_storage(storage)
@@ -1410,6 +1421,8 @@ def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None
                 raise ValueError(f"asset {name} collides with a release file or is not a path below it")
             (release / name).parent.mkdir(exist_ok=True)
             files[name] = _publish_copy(source, release / name)
+            if asset_sha256 is not None and files[name]["sha256"] != asset_sha256.get(name):
+                raise ValueError(f"asset {name} differs from its pin")
         scan_provenance(release, private)
         sums = "".join(f"{files[name]['sha256']}  {name}\n" for name in sorted(files)).encode()
         manifest = _publish_bytes(release / SUMS, sums)

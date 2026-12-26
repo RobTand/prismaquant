@@ -86,8 +86,10 @@ writes to its counters (Stage B: ``counters.json``'s ``io_engine`` block).
 """
 from __future__ import annotations
 
+from collections import deque
 from concurrent.futures import CancelledError, Future, ProcessPoolExecutor, ThreadPoolExecutor, wait as wait_futures
 from contextlib import contextmanager
+from contextvars import copy_context
 from dataclasses import dataclass
 from functools import partial
 from itertools import islice
@@ -96,6 +98,7 @@ from multiprocessing import get_context
 import os
 from pathlib import Path
 import stat
+import sys
 import threading
 import time
 from typing import Any, Callable, Hashable, Iterable, Protocol
@@ -1211,28 +1214,6 @@ def ordered_io_windows(items, submit, workers):
         pool.shutdown(wait=True, cancel_futures=True)
 
 
-def _ordered_map(pool, fn, items, workers):
-    workers = _digest_verify_workers() if workers is None else workers
-    if workers == 1:
-        yield from map(fn, items)
-        return
-    with pool(workers) as executor:
-        yield from executor.map(fn, items)
-
-
-def ordered_thread_map(fn, items, workers=None):
-    """``fn`` of each item in input order, on ``workers`` threads: by default one for each CPU of this process.
-
-    The items are consumed while the first ones run. The error of the first failed item in input order is raised, and the
-    items that have not started are cancelled. One worker runs in the calling thread."""
-    return _ordered_map(ThreadPoolExecutor, fn, items, workers)
-
-
-def ordered_process_map(fn, items, workers=None):
-    """:func:`ordered_thread_map` on spawned processes, for work that holds the interpreter lock. ``fn``, the items and the results are pickled."""
-    return _ordered_map(partial(ProcessPoolExecutor, mp_context=get_context("spawn")), fn, items, workers)
-
-
 def read_stream(entries: Iterable[ReadEntry], *, budget: ReadBudget, ready=None,
                 lease_counters=None) -> ReadStream:
     """:meth:`IOEngine.read_stream` on the process's one engine."""
@@ -1388,3 +1369,67 @@ class DigestVerifyPool:
             if submitted:
                 wait_futures(submitted.values())
             raise
+
+
+# Bounded ordered maps. Package 00 (parallel IO engine) adds functions with these names and this signature at the same place. Keep one definition of each.
+def _one_native_thread():
+    """Give a new worker process one native thread: in each library that it loads later, and in a Torch that is already there."""
+    os.environ.update(dict.fromkeys(("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS",
+                                     "RAYON_NUM_THREADS", "TORCH_NUM_THREADS"), "1"))
+    if "torch" in sys.modules:
+        sys.modules["torch"].set_num_threads(1)
+
+
+def _ordered_map(make_pool, submit, fn, items, workers):
+    """At most two items for each worker are submitted and not yet yielded. The first error in input order is raised after the results before
+    it, and an error of ``items`` comes after the items before it. A failure cancels each later item that has not started. The pool is joined on every path."""
+    if workers == 1:
+        yield from map(fn, items)
+        return
+    pending, items, end, failed = deque(), iter(items), None, threading.Event()
+
+    def settled(future):
+        if not future.cancelled() and future.exception() is not None:
+            failed.set()
+            held = list(pending)
+            for later in held[held.index(future) + 1:]:
+                later.cancel()
+
+    pool = make_pool(workers)
+    try:
+        while True:
+            while end is None and len(pending) < 2 * workers and not failed.is_set():
+                try:
+                    pending.append(submit(pool, fn, next(items)))
+                except Exception as error:  # StopIteration too: the end of the items.
+                    end = error
+                else:
+                    pending[-1].add_done_callback(settled)
+            if not pending:
+                break
+            result = pending[0].result()  # The item stays in the window until its result is here, so ``settled`` always finds it.
+            pending.popleft()
+            yield result
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+    if not isinstance(end, StopIteration):
+        raise end
+
+
+def _map_workers(max_workers):
+    if max_workers is not None and (type(max_workers) is not int or max_workers <= 0):
+        raise ValueError(f"max_workers must be a positive integer, not {max_workers!r}")
+    return max_workers or _digest_verify_workers()
+
+
+def ordered_thread_map(fn, items, *, max_workers=None):
+    """``fn`` of each item in input order, on ``max_workers`` threads: by default one for each CPU of this process. The iterator is lazy,
+    reads a bounded number of items ahead, and gives each call the context variables of the caller. One worker runs in the calling thread."""
+    return _ordered_map(ThreadPoolExecutor, lambda pool, *call: pool.submit(copy_context().run, *call), fn, items, _map_workers(max_workers))
+
+
+def ordered_process_map(fn, items, *, max_workers=None):
+    """:func:`ordered_thread_map` on spawned processes, for work that holds the interpreter lock. The CPUs of this process cap their number, and each
+    has one native thread. ``fn``, the items and the results are pickled. Context variables do not cross."""
+    pool = partial(ProcessPoolExecutor, mp_context=get_context("spawn"), initializer=_one_native_thread)
+    return _ordered_map(pool, ProcessPoolExecutor.submit, fn, items, min(_map_workers(max_workers), _digest_verify_workers()))

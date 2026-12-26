@@ -255,7 +255,8 @@ class ReleaseSpec:
     group is one leaf ``<linear>.g<i>``. ``tp_axes`` gives the shard axis of a leaf at tensor parallel 2 (row: input, column: output);
     other leaves are on every rank. ``fixed_split`` lists the fixed tensors that split on their first dimension, and
     ``table_files`` gives the file of each table that the runtime reads outside the model shards, by tensor name pattern. ``memory`` has the free
-    floor of a host and, for each measured topology, the bytes outside the weights and the routed rates that the release may use."""
+    floor of a host, the engine settings of the measurement and, for each measured topology, the bytes outside the weights, the dense rates and the routed rates that
+    the release may use. ``measured_q256`` of a context lists the routed means that ran there."""
 
     architecture: str
     leaf_names: Mapping[str, str]

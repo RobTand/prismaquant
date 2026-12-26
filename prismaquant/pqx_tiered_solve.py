@@ -4,27 +4,31 @@ Each arm fixes one rung for every routed expert. A tier arm takes the rungs from
 target on each rank. A uniform arm is a control, and a repaired one is a separate arm that the spec asks for. The arm keeps the full menus of the dense units, so ``solve_pact_v2`` spends the rest of
 the rank caps on them and reconciles every byte. An arm that selects an escaped cell, or that does not fit, is recorded and has no result.
 Prices come only from a pool that a pinned decision record approves (``pqx_b2_pool``). A topology with a measured memory envelope in the model
-profile takes its reserve and its routed rates from there."""
+profile takes its reserve, its routed rates and its dense rates from there. ``planned_arms`` derives all of this from the pinned inputs, so the exporter can derive it again
+and trust no claim of the summary."""
 from collections import Counter, defaultdict
 from fractions import Fraction
 from functools import partial
 
+from . import pqx_runtime
 from .digests import DIRECT_ASCII_STRICT as codec
 from .io_engine import ordered_process_map
 from .model_profiles import detect_profile
 from .pact_campaign_io import campaign_json, pin, pinned_bytes, read_pin, require, write
 from .pact_campaign_prices import assemble_pqx_prices
 from .pact_routed_tiered_dp import TieredDPConfig, solve_owner_tiers, tier_table
-from .pact_v2_binder import WorkloadCaps, decode_workload, solve_and_publish_v2
+from .pact_v2_binder import WorkloadCaps, decode_workload, replay_pareto_v2, solve_and_publish_v2
+from .pact_v2_cli import replay_proposal_bytes
 from .pqx_b2_pool import pool_prices
-from .pqx_schedule import pqx_schedule_info
+from .pqx_schedule import PQX_RUNTIME, pqx_schedule_info
 from .pqx_spec import pqx_owner_ranks
-from .pqx_topology import check_roster
+from .pqx_topology import TOPOLOGIES, check_roster
 from .urtq_names import format_urtq_name, parse_urtq_format_name
 
-SUMMARY_SCHEMA = "prismaquant.pqx_tiered_frontier.v1"
-_FIELDS = {"lane", "plan_inputs", "topology", "b2_pool", "tier_rungs", "min_rung_q256", "target_rungs", "uniform_rungs", "uniform_repair_next_rung",
-           "mem_available_bytes", "admission_limit_bytes", "reserve_bytes", "context_tokens", "sequences", "runtime", "workers"}
+SUMMARY_SCHEMA = "prismaquant.pqx_tiered_frontier.v2"
+_MEMORY = {"mem_available_bytes", "context_tokens", "sequences", "kv_cache_bytes"}
+_FIELDS = {"lane", "plan_inputs", "topology", "b2_pool", "tier_rungs", "min_rung_q256", "target_rungs", "uniform_rungs", "uniform_repair_next_rung", "experimental_dense_mix",
+           "admission_limit_bytes", "reserve_bytes", "runtime", "workers", *_MEMORY}
 
 
 def _format(rung):
@@ -34,26 +38,37 @@ def _format(rung):
 def rank_budget(spec, plan, memory):
     """``(weight cap of each rank, bytes outside the weights of each rank, envelope row)``.
 
-    A host gives the memory that it has available before the start, less the free floor and within a tighter admission limit. The KV and the reserve
-    come off once. A topology with a measured envelope takes both from its row, the first one that holds the context: the reserve there
-    is the measured one, which includes the MoE workspace, and the runtime buffers of vLLM are weights that no plan holds. Any other
-    topology states its reserve."""
-    topology, given = plan["release_topology"], {k: spec[k] for k in ("mem_available_bytes", "admission_limit_bytes", "reserve_bytes", "context_tokens", "sequences") if k in spec}
-    require({"mem_available_bytes", "context_tokens", "sequences"} <= given.keys() and all(type(n) is int and n > 0 for n in given.values()),
-            f"a PQX budget needs positive integers for the available memory, the context and the sequences: {given}")
+    A host gives the memory that it has available before the start, less the free floor and within a tighter admission limit. The KV cache and the reserve
+    come off once. ``kv_cache_bytes`` is the cache that the engine is told to allocate on each rank, and holds at least the requests of the spec. A topology with a measured
+    envelope takes the reserve from its row, the first one that holds the context: it is the measured one, which leaves the KV cache out and includes the
+    MoE workspace, and the runtime buffers of vLLM are weights that no plan holds. Any other topology states its reserve."""
+    topology, given = plan["release_topology"], {k: spec[k] for k in (*_MEMORY, "admission_limit_bytes", "reserve_bytes") if k in spec}
+    require(_MEMORY <= given.keys() and all(type(n) is int and n > 0 for n in given.values()),
+            f"a PQX budget needs positive integers for the available memory, the context, the sequences and the KV cache: {given}")
     limit, envelope = min(given["mem_available_bytes"] - memory["free_floor_bytes"], given.get("admission_limit_bytes", given["mem_available_bytes"])), memory["envelopes"].get(topology)
-    context, sequences, row = given["context_tokens"], given["sequences"], None
+    context, sequences, kv, row = given["context_tokens"], given["sequences"], given["kv_cache_bytes"], None
     require(("reserve_bytes" in given) != bool(envelope), f"{topology}: a measured envelope sets the reserve, and any other topology must state it")
     if envelope:
         row = next((r for r in envelope["contexts"] if r["tokens"] >= context), None)
         require(row is not None and sequences == envelope["sequences"], f"{topology}: {sequences} sequences of {context} tokens are outside the measured envelope")
-        outside = [row["kv_bytes"] + row["reserve_bytes"] + envelope["runtime_buffer_bytes"]]
+        need, reserve = row["kv_bytes"], row["reserve_bytes"] + envelope["runtime_buffer_bytes"]
     else:
-        outside = [given["reserve_bytes"] + context * token + sequences * window
-                   for token, window in zip(plan["kv"]["bytes_per_context_token"], plan["kv"]["window_bytes_per_sequence"], strict=True)]
+        need, reserve = max(context * token + sequences * window for token, window in zip(plan["kv"]["bytes_per_context_token"], plan["kv"]["window_bytes_per_sequence"], strict=True)), given["reserve_bytes"]
+    require(kv >= need, f"{topology}: a KV cache of {kv} B does not hold {sequences} sequences of {context} tokens, which need {need} B")
+    outside = [kv + reserve] * TOPOLOGIES[topology][0]
     caps = tuple(limit - n for n in outside)
     require(min(caps) > 0, f"no weight bytes remain on a rank: {caps}")
     return caps, outside, row
+
+
+def deployment(spec, topology, memory):
+    """``{env, args}`` of ``vllm serve`` for the memory settings that the budget charges, and for the ranks of the topology."""
+    (ranks, degree), engine = TOPOLOGIES[topology], memory["engine"]
+    args = {"--max-model-len": spec["context_tokens"], "--max-num-seqs": spec["sequences"], "--max-num-batched-tokens": engine["max_num_batched_tokens"],
+            "--kv-cache-memory-bytes": spec["kv_cache_bytes"], "--gpu-memory-utilization": engine["gpu_memory_utilization"]}
+    args |= ({"--tensor-parallel-size": degree} if degree > 1 else {}) | ({"--pipeline-parallel-size": ranks // degree} if ranks > degree else {})
+    return dict(env=dict(PYTORCH_CUDA_ALLOC_CONF=engine["allocator"]),
+                args=["--enforce-eager", *(str(x) for pair in args.items() for x in pair), *(["--enable-expert-parallel"] if topology == "ep2" else [])])
 
 
 def check_rungs(rungs, row, topology):
@@ -61,6 +76,16 @@ def check_rungs(rungs, row, topology):
     if row is not None:
         bad = sorted(q for q in rungs if q > row["max_routed_q256"] and q != row.get("control_q256"))
         require(not bad, f"{topology}: routed means {bad} are outside the envelope at {row['tokens']} tokens")
+
+
+def arm_use(name, mean_q256, row, *, experimental, runtime):
+    """What an arm is for, from its kind and the policy alone. Only a ``release`` exports without a word. Without the bytes of the pinned runtime an arm is an
+    ``estimate``, which never exports, and with dense rates outside a measured envelope it is an ``experiment``."""
+    if not runtime:
+        return "estimate"
+    if experimental:
+        return "experiment"
+    return "release" if name.startswith("tier-") and (row is None or mean_q256 <= row["max_routed_q256"]) else "control"
 
 
 def price_campaign(spec, base, output, plan):
@@ -94,6 +119,23 @@ def routed_menus(schedule, info, rungs):
     return experts, owners, menus, cells
 
 
+def _has_rates(assignment, bits):
+    """Each unit has the rate of the first entry of ``bits`` whose key is in its name."""
+    return all(parse_urtq_format_name(fmt) == next((b for part, b in bits.items() if part in name), None) for name, fmt in assignment.items())
+
+
+def lock_dense(schedule, bits):
+    """The schedule with the dense units at the rates of the measured envelope. The plan and its pool keep their full menus."""
+    blocks = []
+    for menu in schedule["blocks"]:
+        unit = next(iter(menu[0]["assignment"]))
+        if schedule["units"][unit]["structure"] == "dense":
+            menu = [o for o in menu if _has_rates(o["assignment"], bits)]
+            require(menu, f"{unit}: no admitted cell has the locked dense rate of {bits}. Another mix needs experimental_dense_mix, and is no release")
+        blocks.append(menu)
+    return schedule | dict(blocks=blocks)
+
+
 def pin_routed_rungs(schedule, experts, menus, rungs):
     """The schedule with one option for each expert stack: every expert at its rung. Dense menus stay."""
     stacks, names = {}, {q: _format(q) for q in set(rungs)}
@@ -117,58 +159,90 @@ def repair_uniform(available, column, rungs):
     return picks, [e for e, q in enumerate(picks) if q is None]
 
 
-def solve_tiers(spec, base, output, publish):
-    """Price the campaign, solve each arm and write ``tiered_frontier.json``. ``publish(name, document, root=, inputs=)`` writes the files of a
-    solved arm. Pool units and arms run on ``workers`` processes, by default one for each CPU. No output byte depends on their number."""
+def check_inputs(spec, plan, memory):
+    """``(DP config, budget of each rank)`` of a solve spec, before anything is priced."""
     require(spec.keys() <= _FIELDS, f"unsupported PQX solve fields {sorted(spec.keys() - _FIELDS)}")
-    workers = spec.get("workers")
-    require(workers is None or type(workers) is int and workers > 0, "PQX solve workers")
+    require(all(type(spec.get(k, False)) is bool for k in ("uniform_repair_next_rung", "experimental_dense_mix")), "uniform_repair_next_rung and experimental_dense_mix are true or false")
+    require(spec.get("runtime") in (None, PQX_RUNTIME), f"unknown PQX runtime {spec.get('runtime')!r}")
     config = TieredDPConfig(tuple(spec["tier_rungs"]), min_rung_q256=spec["min_rung_q256"], prior_beta=0)
-    targets, uniform = spec["target_rungs"], spec.get("uniform_rungs", [])
+    targets, uniform, topology = spec["target_rungs"], spec.get("uniform_rungs", []), plan["release_topology"]
     require(len(set(targets)) == len(targets) and len(set(uniform)) == len(uniform) and set(uniform) <= set(config.tier_rungs),
             "duplicate targets, or a uniform rung outside tier_rungs")
-    plan = read_pin(base, spec["plan_inputs"])
-    memory = detect_profile(plan["model"], config={k: plan[k] for k in ("model_type", "architectures")}).release().memory
-    caps, outside, row = rank_budget(spec, plan, memory)
-    check_rungs({*targets, *uniform}, row, plan["release_topology"])
-    prices, schedule = price_campaign(spec, base, output, plan)
-    info = pqx_schedule_info(schedule)
+    budget = rank_budget(spec, plan, memory)
+    check_rungs({*targets, *uniform}, budget[2], topology)
+    require(topology in memory["envelopes"] or not spec.get("experimental_dense_mix"), f"{topology}: no envelope locks a dense mix, so no other mix is an experiment")
+    return config, budget
+
+
+def planned_arms(spec, plan, memory, schedule):
+    """``(summary, rows, schedule of an arm by name)`` from the pinned inputs alone: the summary with the refused arms, and what each arm to solve is."""
+    config, (caps, outside, row) = check_inputs(spec, plan, memory)
+    targets, uniform, topology, experimental = spec["target_rungs"], spec.get("uniform_rungs", []), plan["release_topology"], spec.get("experimental_dense_mix", False)
+    info, envelope, runtime = pqx_schedule_info(schedule), memory["envelopes"].get(topology), pqx_runtime.identity() if spec.get("runtime") else None
     experts, owners, menus, cells = routed_menus(schedule, info, config.tier_rungs)
     losses, available = tier_table(cells, len(experts), config.tier_rungs, ("gate", "up", "down") if info.gated else ("up", "down"))
     arms = {f"tier-{t}": picks for t, (picks, _) in zip(targets, solve_owner_tiers(losses, available, owners, targets, config))}
-    floor, envelope = memory["free_floor_bytes"], memory["envelopes"].get(plan["release_topology"])
-    summary = dict(schema=SUMMARY_SCHEMA, inputs={k: v for k, v in spec.items() if k != "workers"}, prices=prices, resident_caps=list(caps), experts=len(experts), common_rung="gate, up and down of an expert",
-                   bytes_outside_weights=[n + floor for n in outside], envelope=row and envelope | dict(contexts=[row]),
+    summary = dict(schema=SUMMARY_SCHEMA, inputs={k: v for k, v in spec.items() if k != "workers"}, runtime=runtime, resident_caps=list(caps), experts=len(experts),
+                   common_rung="gate, up and down of an expert", bytes_outside_weights=[n + memory["free_floor_bytes"] for n in outside],
+                   envelope=row and envelope | dict(contexts=[row]), deployment=deployment(spec, topology, memory),
                    escaped_expert_rungs={str(q): int(n) for q, n in zip(config.tier_rungs, (~available).sum(0))}, arms={})
-    repair, facts, escapes = spec.get("uniform_repair_next_rung", False), {}, schedule.get("row_collapse_escapes", {})
-    require(type(repair) is bool, "uniform_repair_next_rung is true or false")
+    facts, refused, escapes = {}, summary["arms"], schedule.get("row_collapse_escapes", {})
     for q in uniform:
-        column = config.tier_rungs.index(q)
+        column, name = config.tier_rungs.index(q), f"uniform-{q}"
         escaped = (~available[:, column]).nonzero()[0].tolist()
-        if not escaped:
-            arms[f"uniform-{q}"] = (q,) * len(experts)
+        if escaped:
+            refused[name] = dict(status="refused_escaped_cells", experts=[list(experts[e]) for e in escaped])
         else:
-            summary["arms"][f"uniform-{q}"] = dict(status="refused_escaped_cells", experts=[list(experts[e]) for e in escaped])
-        if repair:
+            arms[name] = (q,) * len(experts)
+        if spec.get("uniform_repair_next_rung"):
             picks, stuck = repair_uniform(available, column, config.tier_rungs)
             if stuck:
-                summary["arms"][f"uniform-{q}-repaired"] = dict(status="refused_no_higher_rung", experts=[list(experts[e]) for e in stuck])
+                refused[f"{name}-repaired"] = dict(status="refused_no_higher_rung", experts=[list(experts[e]) for e in stuck])
                 continue
-            arms[f"uniform-{q}-repaired"] = picks
-            facts[f"uniform-{q}-repaired"] = dict(repaired_expert_count=len(escaped), repaired_experts=[dict(expert=list(experts[e]), rung=picks[e]) for e in escaped],
-                                                  repaired_cells=[[m, _format(q)] for e in escaped for members, _ in menus[experts[e]] for m in members if _format(q) in escapes.get(m, ())])
+            arms[f"{name}-repaired"] = picks
+            facts[f"{name}-repaired"] = dict(repaired_expert_count=len(escaped), repaired_experts=[dict(expert=list(experts[e]), rung=picks[e]) for e in escaped],
+                                             repaired_cells=[[m, _format(q)] for e in escaped for members, _ in menus[experts[e]] for m in members if _format(q) in escapes.get(m, ())])
+    rows, limit = {}, row and row.get("control_q256", row["max_routed_q256"])
+    for name, picks in arms.items():
+        mean = Fraction(sum(picks), len(picks))
+        rows[name] = dict(use=arm_use(name, mean, row, experimental=experimental, runtime=runtime), routed_mean_bpw=str(mean / 256),
+                          tier_counts={str(q): n for q, n in sorted(Counter(picks).items())}, **facts.get(name, {}))
+        if row is not None:
+            rows[name]["memory_basis"] = "MEASURED" if row["basis"] == "MEASURED" and mean <= max(row["measured_q256"]) else "PROJECTED"
+            if mean > limit:  # A repair lifts the mean above the uniform rate that ``check_rungs`` admitted.
+                refused[name] = rows.pop(name) | dict(status="refused_control_rate", highest_control_bpw=str(Fraction(limit, 256)))
+    if envelope and not experimental:
+        schedule = lock_dense(schedule, envelope["dense_bits"])
+    return summary, rows, lambda name: pin_routed_rungs(schedule, experts, menus, arms[name])
 
-    def case(item):
-        name, rungs = item
-        ref = write(output, f"{name}/schedule.json", codec.encoded(pin_routed_rungs(schedule, experts, menus, rungs)))
-        mean = Fraction(sum(rungs), len(rungs))
-        summary["arms"][name] = dict(use="release" if name.startswith("tier-") and (row is None or mean <= row["max_routed_q256"]) else "control",
-                                     routed_mean_bpw=str(mean / 256), schedule=ref, **facts.get(name, {}),
-                                     tier_counts={str(q): n for q, n in sorted(Counter(rungs).items())})
-        return name, dict(receipt=None, expected_scope=None, lane="pqx", schedule=pin(output, ref), workload=decode_workload(),
-                          caps=WorkloadCaps(None, caps, None, None), objective="workload_ms", goal="optimum")
 
-    for name, document, files in ordered_process_map(partial(_solve_arm, output, publish), map(case, arms.items()), workers):
+def release_memory(plan):
+    return detect_profile(plan["model"], config={k: plan[k] for k in ("model_type", "architectures")}).release().memory
+
+
+def _case(root, ref, summary):
+    """The inputs of the exact solver for one arm."""
+    return dict(receipt=None, expected_scope=None, lane="pqx", schedule=pin(root, ref), workload=decode_workload(),
+                caps=WorkloadCaps(None, tuple(summary["resident_caps"]), None, None), objective="workload_ms", goal="optimum")
+
+
+def solve_tiers(spec, base, output, publish):
+    """Price the campaign, solve each arm and write ``tiered_frontier.json``. ``publish(name, document, root=, inputs=)`` writes the files of a
+    solved arm. Pool units and arms run on ``workers`` processes, by default one for each CPU. No output byte depends on their number."""
+    plan, workers = read_pin(base, spec["plan_inputs"]), spec.get("workers")
+    require(workers is None or type(workers) is int and workers > 0, "PQX solve workers")
+    memory = release_memory(plan)
+    check_inputs(spec, plan, memory)
+    prices, schedule = price_campaign(spec, base, output, plan)
+    summary, rows, arm_schedule = planned_arms(spec, plan, memory, schedule)
+    summary |= dict(prices=prices, decision=write(output, "decision.json", pinned_bytes(base, spec["b2_pool"]["decision"])))
+
+    def case(name):
+        ref = write(output, f"{name}/schedule.json", codec.encoded(arm_schedule(name)))
+        summary["arms"][name] = rows[name] | dict(schedule=ref)
+        return name, _case(output, ref, summary)
+
+    for name, document, files in ordered_process_map(partial(_solve_arm, output, publish), map(case, rows), max_workers=workers):
         summary["arms"][name] |= arm_result(document, plan, summary) | files
     write(output, "tiered_frontier.json", codec.encoded(summary))
 
@@ -186,10 +260,30 @@ def arm_result(document, plan, summary):
     if not document["points"]:
         return dict(status=document["status"], refusal=document["first_refusal"])
     point, = document["points"]
-    bpp = Fraction(8 * (point["wire_bytes"] - point["breakdown"]["fixed_wire"]), plan["quantizable_params"])
-    bits = summary["envelope"] and summary["envelope"]["dense_bits"]
-    locked = bits and all(parse_urtq_format_name(fmt) == next(b for part, b in bits.items() if part in name)
-                          for name, fmt in point["assignment"].items() if plan["units"][name]["structure"] == "dense")
+    bpp, envelope = Fraction(8 * (point["wire_bytes"] - point["breakdown"]["fixed_wire"]), plan["quantizable_params"]), summary["envelope"]
+    dense = {name: fmt for name, fmt in point["assignment"].items() if plan["units"][name]["structure"] == "dense"}
     return dict(status=document["status"], loss=point["loss"], loss_scale=document["loss_scale"], wire_bytes=point["wire_bytes"],
-                resident_by_rank=point["resident_by_rank"], bpp=str(bpp), payload_bpp=float(bpp), dense_mix="envelope" if locked else "other",
+                resident_by_rank=point["resident_by_rank"], bpp=str(bpp), payload_bpp=float(bpp), dense_mix="envelope" if envelope and _has_rates(dense, envelope["dense_bits"]) else "other",
                 required_mem_available_bytes=[a + b for a, b in zip(point["resident_by_rank"], summary["bytes_outside_weights"], strict=True)])
+
+
+def verify_arm(summary, root, plan, name):
+    """``(summary row, assignment)`` of a solved arm, after everything that the summary says about it is derived again from the pinned prices.
+
+    The arms are planned again, the schedule of the arm must be the planned one, a fresh solve must give the frontier document, and the assignment and the replay
+    proposal must be those of its one point. So a summary, an assignment or a use that differs from the solve is refused, also under a new pin."""
+    want, rows, arm_schedule = planned_arms(summary["inputs"], plan, release_memory(plan), read_pin(root, read_pin(root, summary["prices"])["schedule"]))
+    plain = lambda doc: campaign_json(codec.encoded(doc))
+    require(all(summary.get(k) == v for k, v in plain(want).items() if k != "arms"), "the summary differs from the arms that its inputs plan")
+    arm = summary["arms"][name]
+    require(name in rows and codec.sha256(arm_schedule(name)) == arm["schedule"]["sha256"], f"arm {name}: another schedule than the planned one")
+    raw, digest = pinned_bytes(root, arm["frontier"]), arm["frontier"]["sha256"]
+    document = campaign_json(raw)
+    replay_pareto_v2(document, raw, digest, point_id=None, **_case(root, arm["schedule"], want))
+    point, = document["points"]
+    require(arm["points"].keys() == {point["point_id"]}, f"arm {name}: another point than that of its frontier")
+    files = arm["points"][point["point_id"]]
+    require(read_pin(root, files["assignment"]) == point["assignment"], f"arm {name}: the assignment is not that of the solved point")
+    require(pinned_bytes(root, files["proposal"]) == replay_proposal_bytes(document, point, digest), f"arm {name}: the replay proposal is not that of the solved point")
+    require(arm == plain(rows[name] | {k: arm[k] for k in ("schedule", "frontier", "points")} | arm_result(document, plan, want)), f"arm {name}: the summary row differs from its solve")
+    return arm, point["assignment"]

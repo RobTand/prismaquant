@@ -1,11 +1,12 @@
 """Export one solved PQX arm as a release: ``pact_campaign export-arm`` with ``lane: "pqx"``.
 
-The spec pins ``tiered_frontier.json``. From there each input has a digest: the plan and the B2 costs in ``prices.json``, the assignment, and the
-evidence of the pool. The exporter reads the pool records again and takes only the files that the solver priced. It never loads a pool tensor:
+The spec pins ``tiered_frontier.json`` and repeats the digest that a person approved (``approved_solve_sha256``). The exporter then derives the arm again from the
+priced schedule (``pqx_tiered_solve.verify_arm``), so the summary cannot say another assignment or another use. From there each input has a digest: the plan and the B2 costs in ``prices.json``, the
+evidence of the pool, the decision record, and the map ``source_sha256`` with the digest of each source shard and of each copied file. The exporter reads the pool records again and takes only the files that the solver priced. It never loads a pool tensor:
 ``compile_pqx_release`` hashes a pool file against its marker and then copies the selected byte ranges into the shard. Fixed tensors are
-copied, renamed or widened as the ``artifact`` block of the plan says, and each file-backed table goes to its own file. ``source_sha256`` pins
-the digest of each source shard. Each shard is hashed, and then pins the tensors that come from it. The last step computes the stored and
-resident bytes from the tensor records of the written files. Both must equal the solved arm."""
+copied, renamed or widened as the ``artifact`` block of the plan says, and each file-backed table goes to its own file. Each source shard is hashed, and then pins the tensors that
+come from it. A widened tensor is pinned by the digest of the BF16 bytes that were made from the checked source bytes. The last step computes the stored and
+resident bytes from the tensor records of the written files. Both must equal the solved arm, priced with the pinned runtime."""
 from collections import Counter, defaultdict
 from functools import partial
 from math import inf
@@ -15,22 +16,29 @@ import re
 from tempfile import TemporaryDirectory
 from threading import Lock
 
-from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256
+from . import pqx_runtime
+from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, bytes_sha256hex, is_sha256hex
 from .io_engine import ordered_process_map, ordered_thread_map
 from .model_profiles import detect_profile
 from .pact_campaign_io import pin, read_pin, require, write
-from .pqx_b2_pool import PLANES, pool_file_header, read_pool
-from .pqx_compile import (PqxLeaf, Plane, _shard_digests, build_physical_owner_map, compile_pqx_release, read_checkpoint_headers, source_assets,
-                          source_planes)
+from .pqx_b2_pool import PLANES, pool_file_header, read_decision, read_pool
+from .pqx_compile import (PqxLeaf, Plane, _read_regular, _regular_handle, _shard_digests, build_physical_owner_map, compile_pqx_release, read_checkpoint_headers,
+                          source_assets, source_planes)
 from .pqx_pool import _hash_span
-from .pqx_spec import TORCH_TO_WIRE_DTYPE, resolve_moe_expert_role, unit_allows_half_bits
+from .pqx_schedule import PQX_RUNTIME
+from .pqx_spec import TORCH_TO_WIRE_DTYPE, pqx_owner_ranks, resolve_moe_expert_role, unit_allows_half_bits
+from .pqx_tiered_solve import verify_arm
 from .pqx_topology import TOPOLOGIES
 from .safetensors_header import _read_shard_header
 from .source_read_plan import weight_block_size
 from .urtq_spec import check_urtq_tensors, leaf_descriptor, moe_plan_table_bytes, parse_urtq_format_name
 
-SCHEMA = "prismaquant.pqx_export.v1"
-_FIELDS = {"lane", "solved", "arm", "pool", "control", "model", "source_sha256", "shard_size_mb", "workers"}
+SCHEMA = "prismaquant.pqx_export.v2"
+_NEEDED = {"solved", "approved_solve_sha256", "arm", "pool", "source_sha256"}
+_FIELDS = {"lane", "control", "experiment", "model", "shard_size_mb", "workers", *_NEEDED}
+#: The values of ``PQX_EMBED_MODE`` and ``PQX_ENGRAM_MODE`` in the runtime, by the tier of a table in the plan. The runtime reads Engram rows from files only.
+EMBED_MODES = {"resident": "resident", "host_pinned": "host_ram", "local_nvme": "nvme", "remote_rdma": "rdma"}
+ENGRAM_MODES = {"local_nvme": "nvme", "remote_rdma": "rdma"}
 _TORCH_NAME = {wire: name for name, wire in TORCH_TO_WIRE_DTYPE.items()}
 _LAYER = re.compile(r"layers\.(\d+)\.")
 
@@ -63,24 +71,31 @@ def pool_tensor_digests(path, tensors_sha256, names):
     return out
 
 
-def widen_plane(weight, scale, block, path, *, rows=4096):
-    """Decode a scaled E4M3 matrix to BF16 in ``path``, a bounded number of rows at a time. The result is exact, or it is refused.
+def widen_plane(weight, scale, block, path, pins, *, rows=4096):
+    """``(Plane, SHA-256)`` of a scaled E4M3 matrix, decoded to BF16 in ``path`` a bounded number of rows at a time. The result is exact, or it is refused.
 
+    ``pins`` has the digests of the two source planes. They cover the bytes that this decoder used, so a file that changed after its shard was checked is refused.
     A finite E4M3 value has 4 significant bits and a size from 2^-9 to 448. With a scale from 2^-117 to 2^118 the product is a normal BF16 number."""
     import torch
     from .fp8_block_decode import dequant_fp8_block_weight
 
     (n, k), (down, across) = weight.shape, block
     require((weight.dtype, scale.dtype) == ("F8_E4M3", "F8_E8M0") and tuple(scale.shape) == (-(-n // down), -(-k // across)), f"{path}: unsupported scaled source")
-    grid, rows = scale.shape[1], rows // down * down
-    with open(weight.path, "rb") as values, open(scale.path, "rb") as scales, open(path, "xb") as output:
+    grid, rows, used, made = scale.shape[1], rows // down * down, (IncrementalSha256(), IncrementalSha256()), IncrementalSha256()
+    with _regular_handle(weight.path) as values, _regular_handle(scale.path) as scales, open(path, "xb") as output:
         values.seek(weight.begin), scales.seek(scale.begin)
         for lo in range(0, n, rows):
             m = min(rows, n - lo)
-            w, s = (torch.frombuffer(bytearray(f.read(a * b)), dtype=torch.uint8).view(a, b) for f, a, b in ((values, m, k), (scales, -(-m // down), grid)))
+            blocks = [bytearray(f.read(a * b)) for f, a, b in ((values, m, k), (scales, -(-m // down), grid))]
+            for digest, raw in zip(used, blocks):
+                digest.update(raw)
+            w, s = (torch.frombuffer(raw, dtype=torch.uint8).view(-1, width) for raw, width in zip(blocks, (k, grid)))
             require(bool(((w & 127) != 127).all() and (s >= 10).all() and (s <= 245).all()), f"{path}: a value cannot be widened exactly")
-            output.write(dequant_fp8_block_weight(w.view(torch.float8_e4m3fn), s, block).view(torch.uint8).numpy())
-    return Plane("BF16", weight.shape, str(path), 0, 2 * n * k)
+            wide = dequant_fp8_block_weight(w.view(torch.float8_e4m3fn), s, block).contiguous().view(torch.uint8).numpy()
+            made.update(wide)
+            output.write(wide)
+    require(tuple(digest.hexdigest() for digest in used) == tuple(pins), f"{weight.path}: the bytes that were widened differ from the checked source")
+    return Plane("BF16", weight.shape, str(path), 0, 2 * n * k), made.hexdigest()
 
 
 def _file_bytes(release):
@@ -98,37 +113,40 @@ def release_bytes(release, plan, memory_split, runtime=None):
     """``(stored payload bytes, resident bytes of each rank)`` of a written release for the topology of its plan.
 
     Every number comes from the tensor records of the files. The plan gives only the placement. ``memory_split`` ends the names of the
-    fixed tensors that split over the tensor ranks. The pinned runtime holds each plane of a routed expert in a slab slot."""
+    fixed tensors that split over the tensor ranks. The pinned runtime holds each plane of a routed expert in a slab slot. A table is on its
+    owner ranks when its tier is ``resident``, and on no rank in any other tier."""
     ranks, degree = TOPOLOGIES[plan["release_topology"]]
     spans, resident, experts = _file_bytes(release), [0] * ranks, defaultdict(Counter)
     slot, table = (lambda n: n), moe_plan_table_bytes
     if runtime:
-        from . import pqx_runtime
-
         slot, table = pqx_runtime.contract().aligned_slab_slot, pqx_runtime.moe_table_bytes
     stored, stacks = sum(spans.values()), defaultdict(set)
     for name, unit in plan["units"].items():
         trellis, su, sv = (spans.pop(f"{name}.{p}") for p in ("ext.trellis", "su", "sv"))
         del spans[f"{name}.urtq1"]
-        axis, role = unit.get("tp_axis"), resolve_moe_expert_role(name) if unit["structure"] == "routed_moe" else None
-        parts = [trellis // (degree if axis else 1), su // (degree if axis == "row" else 1), sv // (degree if axis == "column" else 1)]
+        axis, role = unit.get("tp_axis", "replicated"), resolve_moe_expert_role(name) if unit["structure"] == "routed_moe" else None
+        parts = [trellis // (1 if axis == "replicated" else degree), su // (degree if axis == "row" else 1), sv // (degree if axis == "column" else 1)]
         held = sum(map(slot, parts)) if role else sum(parts)
-        for r in [unit["rank"]] if "rank" in unit else range(ranks):
+        for r in pqx_owner_ranks(unit, ranks, name) or range(ranks):
             resident[r] += held
             if role:
                 stacks[role[0]].add(role[1])
                 experts[role[0]][r] += role[2] == "down"
     for stack, counts in experts.items():
         for r, n in counts.items():
-            resident[r] += table(n, 3, len(stacks[stack]))
-    tables = {k for t in plan["tables"] for k in (t["tensor"], t["tensor"].removesuffix("weight") + "scale")}
+            resident[r] += table(n, 3 if plan.get("gated", True) else 2, len(stacks[stack]))
+    tables = {k: t for t in plan["tables"] for k in (t["tensor"], t["tensor"].removesuffix("weight") + "scale")}
     stages = plan.get("partition", {}).get("stages")
     for name, size in spans.items():
-        if name not in tables:
-            layer = _LAYER.match(name)
-            owner = range(ranks) if stages is None else [next(i for i, s in enumerate(stages) if (int(layer[1]) in s["layers"] if layer else name in s["fixed"]))]
-            for r in owner:
-                resident[r] += size // (degree if name.endswith(memory_split) else 1)
+        layer, split = _LAYER.match(name), degree if name.endswith(memory_split) else 1
+        if name in tables:
+            owner, split = pqx_owner_ranks(tables[name], ranks, name) if tables[name]["tier"] == "resident" else (), 1
+        elif stages is None:
+            owner = range(ranks)
+        else:
+            owner = [next(i for i, s in enumerate(stages) if (int(layer[1]) in s["layers"] if layer else name in s["fixed"]))]
+        for r in owner:
+            resident[r] += size // split
     return stored, resident
 
 
@@ -136,26 +154,51 @@ def _deep(base, change):
     return base | {k: _deep(base.get(k, {}), v) if isinstance(v, dict) else v for k, v in change.items()}
 
 
+def serve_modes(tables, embedding):
+    """The table settings of the runtime for the tiers of a plan. One setting serves all Engram tables, so they need one tier."""
+    embed = {t["tier"] for t in tables if t["tensor"].startswith(embedding)} or {"resident"}
+    engram = {t["tier"] for t in tables if not t["tensor"].startswith(embedding)}
+    require(len(embed) == 1 and embed <= EMBED_MODES.keys() and len(engram) <= 1 and engram <= ENGRAM_MODES.keys(), f"the runtime has no table settings for embed {sorted(embed)}, Engram {sorted(engram)}")
+    return dict(PQX_EMBED_MODE=EMBED_MODES[embed.pop()], **{"PQX_ENGRAM_MODE": ENGRAM_MODES[t] for t in engram})
+
+
+def check_source_files(source, sums, shards, needed):
+    """``{name: path}`` of the files that a release copies beside the tensors. The approved map has a digest for these files and the shards, and for nothing else."""
+    assets = source_assets(source) | {name: source / name for name in needed}
+    require(sums.keys() == {*shards, *assets} and all(is_sha256hex(v) for v in sums.values()),
+            f"source_sha256 needs the SHA-256 of each source shard and each copied file, and of nothing else: {sorted(sums.keys() ^ {*shards, *assets})[:3]}")
+    for name, path in sorted(assets.items()):
+        require(path.resolve() == source.resolve() / name and path.is_file(), f"{name}: a release needs this file of the source, not behind a link")
+        require(bytes_sha256hex(_read_regular(path)) == sums[name], f"{name}: the source file differs from its approved digest")
+    return assets
+
+
 def export_pqx_arm(spec, base, output):
     """Write ``output/release`` and the record ``output/export.json``."""
-    require(spec.keys() <= _FIELDS and {"solved", "arm", "pool", "source_sha256"} <= spec.keys(), f"PQX export fields {sorted(spec)}")
+    require(spec.keys() <= _FIELDS and _NEEDED <= spec.keys(), f"PQX export fields {sorted(spec.keys() ^ _NEEDED)}")
+    require(spec["solved"]["sha256"] == spec["approved_solve_sha256"], "the solve is not the approved one")
     summary, root, workers = read_pin(base, spec["solved"]), pin(base, spec["solved"]).path.parent, spec.get("workers")
-    arm = summary["arms"].get(spec["arm"], {})
-    require("points" in arm, f"arm {spec['arm']} has no solution: {arm.get('status', 'unknown arm')}")
-    require(arm["use"] == "release" or spec.get("control") is True, f"arm {spec['arm']} is a control; an export of it must say control: true")
-    (point,) = arm["points"].values()
-    assignment, plan = read_pin(root, point["assignment"]), read_pin(root, summary["prices"])["inputs"]
-    (costs,) = (read_pin(root, ref) for ref in plan["sensitivity"])
+    require("points" in summary["arms"].get(spec["arm"], {}), f"arm {spec['arm']} has no solution: {summary['arms'].get(spec['arm'], {}).get('status', 'unknown arm')}")
+    require(summary["inputs"].get("runtime") == PQX_RUNTIME and summary["runtime"] == pqx_runtime.identity(), "a release needs a solve that is priced with the pinned runtime")
+    plan, inputs = read_pin(root, summary["prices"])["inputs"], summary["inputs"]
+    arm, assignment = verify_arm(summary, root, plan, spec["arm"])
+    require(arm["use"] == "release" or spec.get(arm["use"]) is True, f"arm {spec['arm']} has the use {arm['use']}, so its export must say {arm['use']}: true")
+    (point,), (costs,) = arm["points"].values(), (read_pin(root, ref) for ref in plan["sensitivity"])
+    require(summary["decision"]["sha256"] == inputs["b2_pool"]["decision"]["sha256"] and read_decision(root, summary["decision"], plan, inputs["plan_inputs"]["sha256"]) == costs["evidence"],
+            "the decision record does not approve these prices")
+    require(spec["source_sha256"]["sha256"] == inputs["b2_pool"]["source_sha256"]["sha256"], "the approved solve is for another source_sha256")
     source, pool = Path(spec.get("model", plan["model"])), base / spec["pool"]
     config = read_pin(source, dict(path="config.json", sha256=plan["config_sha256"]))
     read_pin(source, dict(path="model.safetensors.index.json", sha256=plan["index_sha256"]))
     profile = detect_profile(str(source), config=config)
     release = profile.release()
     headers, _, starts, sizes = read_checkpoint_headers(source)
-    held = source_planes(source, headers, starts)
+    held, sums, encoder = source_planes(source, headers, starts), read_pin(base, spec["source_sha256"]), profile.structure_spec().prompt_encoder
+    assets = check_source_files(source, sums, headers, {"tokenizer.json", *getattr(encoder, "identity_paths", ())})
+    embedding = profile.embedding_name() + "."
+    modes = serve_modes(plan["tables"], embedding)
     owners = build_physical_owner_map(plan, headers, strip_suffixes=profile.structure_spec().text_only_strip_suffixes)
     cells = read_pool(pool, plan, costs["evidence"], workers)
-    require(assignment.keys() == plan["units"].keys(), "the assignment and the plan have different units")
 
     # The selected cell of each unit, by pool file: the file that the solver priced, with the shapes and the bytes of the format.
     wanted, chosen, digests = defaultdict(set), {}, {}
@@ -166,7 +209,7 @@ def export_pqx_arm(spec, base, output):
         path = str(pool / name)
         digests[path], chosen[unit] = digest, (row, path, {p: f"{row['leaf']}|{fmt}.{p}" for p in PLANES})
         wanted[path].update(chosen[unit][2].values())
-    planes = dict(zip(wanted, ordered_process_map(pool_file_planes, wanted.items(), workers), strict=True))
+    planes = dict(zip(wanted, ordered_process_map(pool_file_planes, wanted.items(), max_workers=workers), strict=True))
     leaves, atoms, key_of, file_of = {}, defaultdict(list), {}, {}
     for unit, (row, path, names) in chosen.items():
         rate, leaf = parse_urtq_format_name(assignment[unit]), owners["recipe_to_leaf"][unit]
@@ -179,20 +222,19 @@ def export_pqx_arm(spec, base, output):
             atoms[leaf, path].append(f"{leaf}.{p}")
 
     fixed_of = {name: entry["source"] for name, entry in owners["fixed_tensors"].items()}
-    shard_of, sums = {k: name for name, shard in headers.items() for k in shard["tensors"]}, read_pin(base, spec["source_sha256"])
-    require(sums.keys() == headers.keys(), "source_sha256 needs the digest of each source shard")
-    locks, checked = {name: Lock() for name in headers}, {}
+    shard_of, used = {k: name for name, shard in headers.items() for k in shard["tensors"]}, {k for entry in owners["fixed_tensors"].values() for k in entry.values()}
+    locks, checked, widened = {name: Lock() for name in headers}, {}, {}
 
     def source_digests(name):
-        """The digests of the plain tensors of one source shard, after its bytes match its pin. The shard is hashed once."""
+        """The digests of the tensors that a release takes from one source shard, scales too, after its bytes match its pin. The shard is hashed once."""
         with locks[name]:
             if name not in checked:
-                keys = {k for k in fixed_of.values() if shard_of[k] == name}
+                keys = {k for k in used if shard_of[k] == name}
                 checked[name] = _shard_digests(source / name, sizes[name], starts[name], headers[name], sums[name], keys)
             return checked[name]
 
     def authenticate(keys):
-        plain = {k: source_digests(shard_of[fixed_of[k]])[fixed_of[k]] for k in keys if k in fixed_of}
+        plain = {k: widened[k] if k in widened else source_digests(shard_of[fixed_of[k]])[fixed_of[k]] for k in keys if k in fixed_of}
         for path in dict.fromkeys(file_of[k] for k in keys if k in file_of):
             plain |= {key_of[path, n]: sha for n, sha in pool_tensor_digests(path, digests[path], wanted[path]).items()}
         return plain
@@ -208,7 +250,7 @@ def export_pqx_arm(spec, base, output):
     block = weight_block_size(config, str(source)) if wide else None
 
     # One section for each layer, so a stage reads few shards. The input embedding has a shard of its own, which can be on local storage.
-    embedding, sections = profile.embedding_name() + ".", defaultdict(lambda: defaultdict(list))
+    sections = defaultdict(lambda: defaultdict(list))
 
     def section(key):
         layer = _LAYER.match(key)
@@ -221,28 +263,28 @@ def export_pqx_arm(spec, base, output):
     with TemporaryDirectory(dir=output, prefix=".widened-") as tmp:
         def widen(item):
             i, (name, pair) = item
-            for key in owners["fixed_tensors"][name].values():
-                source_digests(shard_of[key])
-            return name, widen_plane(*pair, block, Path(tmp, str(i)))
+            pins = [source_digests(shard_of[key])[key] for key in (owners["fixed_tensors"][name][k] for k in ("source", "scale"))]
+            return name, widen_plane(*pair, block, Path(tmp, str(i)), pins)
 
-        late = [*fixed, *(k for table in files.values() for k in table)]
-        fixed |= ordered_thread_map(widen, enumerate(sorted(wide.items())), workers)
-        artifact, encoder = plan["artifact"], profile.structure_spec().prompt_encoder
+        for name, (plane, digest) in ordered_thread_map(widen, enumerate(sorted(wide.items())), max_workers=workers):
+            fixed[name], widened[name] = plane, digest
+        artifact = plan["artifact"]
         result = compile_pqx_release(
             output / "release", leaves, config=_deep(config, artifact["config"]), private=dict(
-                assignment_sha256=point["assignment"]["sha256"], roster_sha256=plan["roster_sha256"], solved_sha256=spec["solved"]["sha256"],
+                assignment_sha256=point["assignment"]["sha256"], roster_sha256=plan["roster_sha256"], solved_sha256=spec["solved"]["sha256"], decision_sha256=summary["decision"]["sha256"],
                 pool_manifest_sha256=costs["evidence"]["pool_manifest_sha256"], capture=list(costs["evidence"]["bound"].values()), paths=[str(source), str(pool)]),
-            passthrough=fixed, files=files, tokens=[artifact["moe_boundary"]], authenticate=authenticate, late=late,
-            assets=source_assets(source) | {name: source / name for name in getattr(encoder, "identity_paths", ()) if (source / name).exists()},
+            passthrough=fixed, files=files, tokens=[artifact["moe_boundary"]], authenticate=authenticate,
+            late=[*fixed, *(k for table in files.values() for k in table)], assets=assets, asset_sha256=sums,
             sections=[[keys for _, keys in sorted(parts.items())] for _, parts in sorted(sections.items())], shard_size_mb=spec.get("shard_size_mb", 4096), workers=workers)
-    runtime = summary["inputs"].get("runtime")
-    stored, resident = release_bytes(output / "release", plan, tuple(release.fixed_split), runtime)
+    stored, resident = release_bytes(output / "release", plan, tuple(release.fixed_split), PQX_RUNTIME)
     delta = [stored - arm["wire_bytes"], *(a - b for a, b in zip(resident, arm["resident_by_rank"], strict=True))]
     require(not any(delta), f"the release differs from the solved arm by {delta} stored and resident bytes")
-    tiers = {t["tensor"]: t["tier"].removeprefix("local_") for t in plan["tables"]}
+    start = summary["deployment"]
     return write(output, "export.json", codec.encoded(dict(
-        schema=SCHEMA, arm=spec["arm"], use=arm["use"], topology=plan["release_topology"], runtime=runtime, inputs={k: v for k, v in spec.items() if k != "workers"},
-        source_sha256=spec["source_sha256"]["sha256"], assignment_sha256=point["assignment"]["sha256"], bpp=arm["bpp"], routed_mean_bpw=arm["routed_mean_bpw"], must_understand=result["summary"]["must_understand"],
-        stored_bytes=stored, resident_by_rank=resident, delta_bytes=delta, required_mem_available_bytes=arm["required_mem_available_bytes"], files=result["files"], tables=tiers,
-        serve=dict(env=dict(PQX_RELEASE_SHA256=result["sha256sums_sha256"], PQX_EMBED_MODE=tiers.get(embedding + "weight", "resident"),
-                            PQX_ENGRAM_MODE=next((t for k, t in tiers.items() if not k.startswith(embedding)), "nvme")), args=["--load-format", "pqx", "--language-model-only"]))))
+        schema=SCHEMA, arm=spec["arm"], use=arm["use"], topology=plan["release_topology"], runtime=summary["runtime"], inputs={k: v for k, v in spec.items() if k != "workers"},
+        source_sha256=spec["source_sha256"]["sha256"], decision_sha256=summary["decision"]["sha256"], assignment_sha256=point["assignment"]["sha256"], bpp=arm["bpp"], routed_mean_bpw=arm["routed_mean_bpw"],
+        dense_mix=arm["dense_mix"], must_understand=result["summary"]["must_understand"], stored_bytes=stored, resident_by_rank=resident, delta_bytes=delta,
+        conditions={k: inputs[k] for k in ("context_tokens", "sequences", "kv_cache_bytes")} | dict(
+            required_mem_available_bytes=arm["required_mem_available_bytes"], envelope=summary["envelope"], memory_basis=arm.get("memory_basis")),
+        files=result["files"], tables={t["tensor"]: t["tier"] for t in plan["tables"]},
+        serve=dict(env=start["env"] | modes | dict(PQX_RELEASE_SHA256=result["sha256sums_sha256"]), args=["--load-format", "pqx", "--language-model-only", *start["args"]]))))

@@ -18,10 +18,10 @@ from prismaquant.urtq_names import format_urtq_name
 from prismaquant.urtq_spec import URTQ1_MARKER, parse_urtq_format_name, urtq_linear_bytes
 
 RUNGS = (256, 384, 512, 640, 768, 896)
-MENU, HEAD = [format_urtq_name(q / 256 if q % 256 else q // 256) for q in RUNGS], format_urtq_name(6)
+MENU, FOUR, HEAD = [format_urtq_name(q / 256 if q % 256 else q // 256) for q in RUNGS], format_urtq_name(4), format_urtq_name(6)
 GUARD = dict(version="campaign-2", max_row_rel_frob=2.0, base=dict(rel_frob=0.5, row_rel_frob=2.0, row_min_rel_frob=0.35, low_rate="subtract 4^-rate below 2 bits"))
 IDLE = 122_452_537_344  # The lowest idle MemAvailable of the measured one-Spark envelope.
-FLOOR = 6 << 30
+FLOOR, KV = 6 << 30, 1 << 28
 WIRE = {torch.float32: "F32", torch.bfloat16: "BF16", torch.float16: "F16", torch.int16: "I16", torch.int32: "I32", torch.uint8: "U8", torch.int8: "I8", torch.bool: "BOOL",
         torch.int64: "I64"}
 sha = lambda raw: hashlib.sha256(raw).hexdigest()
@@ -121,7 +121,7 @@ def make_plan(root, topology, text, **change):
     tables = [f"layers.{i}.engram.embed.weight" for i in text["engram_layer_ids"]] + ["embed.weight"] * (topology == "tp1")
     spec = dict(model="source", lane="pqx", tensor_parallel=2 if topology in ("tp2", "ep2") else 1, release_topology=topology, unified_memory=True, excluded_components=["vision", "mtp"],
                 table_placements=[dict(tensor=t, kind="raw", tier="local_nvme") for t in tables], compat_profile="extended", must_understand=["per_expert_mixed_k"],
-                candidate_formats=dict(dense=MENU[-3:], routed_moe=MENU, lm_head=[HEAD])) | change
+                candidate_formats=dict(dense=[*MENU[-2:], FOUR], routed_moe=MENU, lm_head=[HEAD])) | change
     planner.build_campaign_plan(spec, root, root / "plan")
     return json.loads((root / "plan/plan_inputs.json").read_bytes()), json.loads((root / "plan/topology.json").read_bytes())
 
@@ -215,8 +215,12 @@ def campaign(root, topology="tp1", escaped=(), spans=SPANS, text=None, weights=N
         mask[row, 1:1 + n] = True
     mask[0, 0] = True  # The first position is never a target.
     write_shard(root / "draw.safetensors", dict(input_ids=raw(torch.arange(mask.numel()).view(mask.shape)), completion_mask=raw(mask)))
+    files = [*sorted((root / "source").glob("*.safetensors")), root / "source/tokenizer.json", root / "source/encoding/encoding.py"]
+    sums = {p.relative_to(root / "source").as_posix(): sha(p.read_bytes()) for p in files}
+    (root / "source_sha256.json").write_text(json.dumps(sums))
+    (root / "source_tensors.json").write_text(json.dumps(dict(schema="dsv41.source_tensors.v1", shards=dict(list(sums.items())[1:3]), tensors={})))  # As in the campaign, one shard is not in it.
     bound, manifest, cells = write_pool(root, plan, topo, escaped)
-    evidence = dict({k: plan[k] for k in ("config_sha256", "index_sha256", "roster_sha256")}, source_tensors_sha256=sha(b"source tensors"), pool_manifest_sha256=manifest,
+    evidence = dict({k: plan[k] for k in ("config_sha256", "index_sha256", "roster_sha256")}, source_tensors_sha256=sha((root / "source_tensors.json").read_bytes()), pool_manifest_sha256=manifest,
                     identity_sha256=sha(b"identity"), bound=bound, guard=GUARD, b2=dict(
                         contract="fp32_render_and_delta", writer_sha256=sha(b"writer"), draw_sha256=sha((root / "draw.safetensors").read_bytes()), mask_sha256=sha(raw(mask)[2]),
                         draw_role="b2_fit", seed=7, probes=2, seq_len=16, probe_distribution="rademacher", temperature=1.0))
@@ -241,12 +245,13 @@ def solve_spec(root, docs, **change):
     one = json.loads((root / "plan/plan_inputs.json").read_bytes())["release_topology"] == "tp1"
     targets = [336, 368] if one else [384, 640]
     return dict(lane="pqx", plan_inputs=pins("plan/plan_inputs.json"), topology=pins("plan/topology.json"), tier_rungs=list(RUNGS), min_rung_q256=256, target_rungs=targets,
-                b2_pool=dict(root="pool", receipts=receipts, decision=pins("decision.json"), draw=pins("draw.safetensors"), capture_manifest=pins("CAPTURE_MANIFEST.json")),
-                uniform_rungs=[384] if one else [384, 640], mem_available_bytes=IDLE, context_tokens=8192, sequences=1, workers=1, **({} if one else dict(reserve_bytes=1000))) | change
+                b2_pool=dict(root="pool", receipts=receipts, decision=pins("decision.json"), draw=pins("draw.safetensors"), capture_manifest=pins("CAPTURE_MANIFEST.json"),
+                             source_tensors=pins("source_tensors.json"), source_sha256=pins("source_sha256.json")),
+                uniform_rungs=[384] if one else [384, 640], mem_available_bytes=IDLE, context_tokens=8192, sequences=1, kv_cache_bytes=KV, runtime="vllm-pqx", workers=1, **({} if one else dict(reserve_bytes=1000))) | change
 
 
 def solve(root, docs, **change):
-    """Run the solve stage from a spec file that names each input by its digest."""
+    """Run the solve stage from a spec file that names each input by its digest. It is priced with the pinned vllm-pqx, which must be importable."""
     (root / "solve.json").write_text(json.dumps(solve_spec(root, docs, **change)))
     pact_campaign.main(["solve", str(root / "solve.json"), str(root / "solved")])
     return json.loads((root / "solved/tiered_frontier.json").read_bytes())

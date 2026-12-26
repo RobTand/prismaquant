@@ -113,9 +113,25 @@ def test_the_pinned_contract_is_verified_before_use(monkeypatch):
         pqx_runtime.contract()
 
 
+def test_another_source_with_the_pinned_contract_is_refused(tmp_path, monkeypatch):
+    """Two commits of 0.3.1 publish one contract. The digest covers each Python file of the imported package, and nothing that a run adds."""
+    import shutil
+
+    folder = tmp_path / "vllm_pqx"
+    shutil.copytree(Path(rc.__file__).parent, folder, ignore=shutil.ignore_patterns("__pycache__"))
+    monkeypatch.setattr(rc, "__file__", str(folder / "runtime_contract.py"))
+    assert pqx_runtime.identity() == pqx_runtime.PIN
+    changed = tmp_path / "changed"
+    shutil.copytree(folder, changed)
+    (changed / "config.py").write_bytes((changed / "config.py").read_bytes() + b"\n")
+    monkeypatch.setattr(rc, "__file__", str(changed / "runtime_contract.py"))
+    with pytest.raises(ValueError, match="the installed package is not the source of commit"):
+        pqx_runtime.contract()
+
+
 def test_the_architecture_document_names_the_pin():
     text = (Path(__file__).resolve().parents[1] / "docs/ARCHITECTURE.md").read_text(encoding="utf-8")
-    assert pqx_runtime.PIN["commit"] in text and pqx_runtime.PIN["contract_sha256"] in text
+    assert all(pqx_runtime.PIN[k] in text for k in ("commit", "contract_sha256", "source_sha256"))
 
 
 def test_native_fp8_prices_match_the_activation_bits_that_the_runtime_publishes():

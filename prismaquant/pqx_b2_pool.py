@@ -4,7 +4,8 @@ The chain of proof starts at a decision record, which the solve spec pins. It na
 checkpoint, the roster, the capture, the encode jobs and their pool manifest, the guard, the draw and the B2 method. ``POOL_MANIFEST.json`` has the digest of
 each unit record, the record has the digest of each marker, and the marker has the tensor digest of its file. A receipt repeats the evidence
 that its job found, and names the tensor digest of each file that it scored. This reader hashes every record and reads every tensor header, but
-no payload. The exporter hashes the payload that it copies."""
+no payload. The exporter hashes the payload that it copies. The spec also pins the map ``source_sha256`` of every source file that a release copies.
+It must agree with the shard digests of the tensor record that the decision approves, and the approval of the solve covers the other files."""
 from collections import defaultdict
 from fractions import Fraction
 from functools import partial
@@ -74,6 +75,13 @@ def check_capture(base, ref, evidence):
                   and doc["identity_sha256"] == evidence["identity_sha256"], "the capture manifest is of another generation or identity")
 
 
+def check_sources(base, files, tensors, evidence):
+    """The map ``{file: SHA-256}`` of the source files of a release has each shard digest of the tensor record that the decision approves."""
+    sums, held = read_pin(base, files), read_pin(base, tensors)["shards"]
+    check.require(tensors["sha256"] == evidence["source_tensors_sha256"], "the source tensor record is not that of the decision")
+    check.require(isinstance(sums, dict) and all(is_sha256hex(v) for v in sums.values()) and held and held.items() <= sums.items(), "source_sha256 differs from the approved source shards, or has a value that is no digest")
+
+
 def _error(x):
     return type(x) in (int, float) and isfinite(x) and x >= 0
 
@@ -117,10 +125,13 @@ def _check_row(row, header, guard, where):
 def read_unit(root, evidence, part, digest):
     """``[(marker row, file, tensor digest)]`` of one work unit. ``file`` is relative to the pool."""
     here, cells, seen = Path(root) / part, [], []
+    held = sorted(here.rglob("*"))
+    check.require(not any(p.is_symlink() for p in (here, *held)), f"{part}: a symbolic link in the pool")
     record = read_pin(here, dict(path=RECORD, sha256=digest))
     bind, files = record["bind"], record["files"]
-    check.require(record["schema"] == "dsv41.pool_unit.v2" and bind == evidence["bound"] | dict(unit=part, claim=bind.get("claim")), f"{part}: another decision")
-    check.require({p.relative_to(here).as_posix() for p in here.rglob("*") if p.is_symlink() or not p.is_dir()} == {RECORD, *files, *record["markers"]}
+    check.require(record["schema"] == "dsv41.pool_unit.v2" and type(bind.get("claim")) is str and bind["claim"].strip()
+                  and bind == evidence["bound"] | dict(unit=part, claim=bind["claim"]), f"{part}: another decision, or no claim")
+    check.require({p.relative_to(here).as_posix() for p in held if not p.is_dir()} == {RECORD, *files, *record["markers"]}
                   and {str(Path(m).with_suffix(".safetensors")) for m in record["markers"]} == files.keys(), f"{part}: missing or extra files")
     for name, sha in sorted(record["markers"].items()):
         marker, file = read_pin(here, dict(path=name, sha256=sha)), str(Path(name).with_suffix(".safetensors"))
@@ -150,7 +161,7 @@ def read_pool(root, plan, evidence, workers=None):
     check.require(manifest["schema"] == "dsv41.pool_manifest.v1" and manifest["bound"] == evidence["bound"] and manifest["native_fallback"] == [],
                   "the pool manifest is of another decision, or has a native fallback without a B2")
     check.require({p.name for p in root.iterdir()} == manifest["units"].keys() | {MANIFEST}, "missing or extra pool units")
-    for part in ordered_process_map(partial(_read_item, str(root), evidence), sorted(manifest["units"].items()), workers):
+    for part in ordered_process_map(partial(_read_item, str(root), evidence), sorted(manifest["units"].items()), max_workers=workers):
         for row, data, digest in part:
             unit, fmt = leaves.get(row["leaf"]), row["format"]
             check.require(unit is not None and (unit, fmt) not in cells, f"{data}: unknown or duplicate cell {row['leaf']}|{fmt}")
@@ -162,9 +173,12 @@ def read_pool(root, plan, evidence, workers=None):
 
 def pool_cost_document(plan, plan_sha256, root, receipts, evidence, targets, workers=None):
     """The Stage 1 cost document of a pool. ``targets`` counts the scored targets of each draw row. Receipts can split the leaves, and whole rows of
-    the draw. ``b2`` of a receipt is normalized by its own ``active_targets``, so rows combine as the exact mean over all targets."""
+    the draw. A leaf in a receipt has a value for each admitted cell and for no other. ``b2`` of a receipt is normalized by its own ``active_targets``,
+    so rows combine as the exact mean over all targets."""
     method, leaves, pool = evidence["b2"], pool_leaves(plan), read_pool(root, plan, evidence, workers)
-    scores, seen, weights = defaultdict(dict), defaultdict(dict), {}
+    scores, seen, weights, admitted = defaultdict(dict), defaultdict(dict), {}, defaultdict(set)
+    for (unit, fmt), (row, _, _) in pool.items():
+        admitted[unit] |= {fmt} if row["admitted"] else set()
     for doc in receipts:
         check.require(doc.keys() == _FIELDS and doc["schema"] == SCHEMA and doc["evidence"] == evidence, "a receipt of another decision, schema or method")
         span, renders = tuple(doc["rows"]), {}
@@ -183,17 +197,19 @@ def pool_cost_document(plan, plan_sha256, root, receipts, evidence, targets, wor
                 check.require(_error(b2) and (count > 0 or b2 == 0), f"{unit}|{fmt}: invalid B2, or a loss without a contribution")
                 renders[name] = digest
                 scores[unit, fmt][span] = b2
+            check.require(menu and menu.keys() == admitted[unit], f"{unit}: the receipt does not score each admitted cell of the leaf")
         check.require(doc["renders"] == renders, "scored other bytes than those of the markers, or names another file set")
 
     def whole(spans):
         spans = sorted(spans)
         return [0, *(b for _, b in spans)] == [*(a for a, _ in spans), len(targets)]
 
+    for unit, menu in admitted.items():  # Of each leaf, before any count or loss is used.
+        check.require(not menu or whole(seen[unit]), f"{unit}: the receipts do not cover each row of the draw once")
     total, per_unit = sum(targets), defaultdict(dict)
     for (unit, fmt), (row, name, digest) in sorted(pool.items()):
         cell = dict(guard=row["guard"] | dict(reasons=row["rejected"]), shape=row["shape"], render=dict(file=name, tensors_sha256=digest))
         if row["admitted"]:
-            check.require(whole(scores[unit, fmt]), f"{unit}|{fmt}: the receipts do not cover each row of the draw once")
             cell["b2"] = float(sum(Fraction(b2) * weights[s] for s, b2 in scores[unit, fmt].items()) / total)
         per_unit[unit][fmt] = cell
     check.require(per_unit.keys() == plan["units"].keys(), f"the pool lacks {len(plan['units'].keys() - per_unit.keys())} planned units")
@@ -210,8 +226,10 @@ def pool_cost_document(plan, plan_sha256, root, receipts, evidence, targets, wor
 
 def pool_prices(base, spec, plan, plan_sha256, workers=None):
     """The cost document of the ``b2_pool`` field of a solve spec: the pinned decision, draw, capture manifest and receipts, and the pool."""
-    check.require(spec.keys() == {"root", "decision", "draw", "capture_manifest", "receipts"} and spec["receipts"], "b2_pool needs a decision, a draw, a capture manifest and receipts")
+    check.require(spec.keys() == {"root", "decision", "draw", "capture_manifest", "source_tensors", "source_sha256", "receipts"} and spec["receipts"],
+                  "b2_pool needs a decision, a draw, a capture manifest, the two source records and receipts")
     evidence = read_decision(base, spec["decision"], plan, plan_sha256)
     check_capture(base, spec["capture_manifest"], evidence)
+    check_sources(base, spec["source_sha256"], spec["source_tensors"], evidence)
     return pool_cost_document(plan, plan_sha256, base / spec["root"], [read_pin(base, ref) for ref in spec["receipts"]], evidence,
                               draw_targets(base, spec["draw"], evidence), workers)
