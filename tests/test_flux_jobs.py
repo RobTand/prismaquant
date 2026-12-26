@@ -1140,9 +1140,6 @@ esac
         # Container cache entries pair an environment name with its subdirectory.
         names = {name[0] if isinstance(name, tuple) else name for name in names}
         self.assertFalse([name for name in names if re.search('KEY|TOKEN|SECRET|PASS|AUTH', name.upper())])
-        # Prefill delegates its entire native allow-list to this shared owner.
-        from prismaquant import quality_prefill_flux
-        self.assertIs(quality_prefill_flux.flux_jobs, jobs)
 
     def test_client_never_inherits_ambient_environment(self):
         self.instance.write_text('/opt/flux-client fleet-run\n')

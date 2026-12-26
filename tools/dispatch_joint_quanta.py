@@ -1,14 +1,7 @@
 #!/usr/bin/env python3
-"""Plan joint-AURA scientific rows and submit them through native Flux.
+"""Plan joint-AURA scientific rows and verify saved native evidence.
 
-Application planners retain source, read, plan, calibration and handoff bindings,
-full resource requirements and independent coverage/content gates. Native launch
-facts bind the same intent to saved IDs. Reconnect validates that intent and
-never blindly resubmits an ambiguous attempt. Native producer success is required
-before downstream reuse, including when scientific artifacts appeared early.
-
-Flux admits GPU rows with an explicit walltime. The container wrapper owns the
-image and device attachment. Dry-run prints neutral rows without submission.
+Use --dry-run to print the plan. The fleet DAG owns execution.
 """
 from __future__ import annotations
 
@@ -269,10 +262,7 @@ SPEC_PATH = DEFAULT_SPEC_PATH
 _CONFIG_DTYPE_BYTES = {"bfloat16": 2, "float16": 2, "float32": 4}
 STATE_FILENAME = "campaign-state.json"
 
-#: Refusal exits: 3 = the stage-A precondition (or the campaign binding)
-#: failed closed; 1 = a submission itself failed.
 EXIT_PRECONDITION_REFUSED = 3
-EXIT_SUBMIT_FAILED = 1
 
 
 class DispatchRefused(Exception):
@@ -2598,12 +2588,6 @@ def _cotangent_source(band: Mapping | None) -> dict:
 class Gateway:
     """Native application rows and saved execution facts; no scientific authority."""
 
-    def submit(self, row: dict, *, state_dir: Path, afterok=()) -> dict:
-        from dataclasses import asdict
-        from prismaquant.tessera_campaign_rows import submit_rows
-        submission, = submit_rows([row], state_dir, afterok=afterok)
-        return {**asdict(submission), "record_dir": str(submission.record_dir)}
-
     def status(self, saved: Mapping) -> dict:
         from prismaquant.flux_jobs import load_submission
         from prismaquant.tessera_campaign_rows import collect_rows
@@ -2640,66 +2624,6 @@ class Gateway:
                               "payload_exit": selected.execution.payload_exit},
                 "payload": selected.artifact_payloads["completion"],
                 "counters_bytes": selected.artifact_payloads["counters"]}
-
-
-class FakeGateway(Gateway):
-    """Fixture gateway: records submissions, never touches the fleet."""
-
-    def __init__(self, *, terminal: bool = False):
-        self.submitted: list[dict] = []
-        self._terminal: set[str] = set()
-        self._auto_terminal = terminal
-        self._counter = 0
-        self._saved: dict[str, dict] = {}
-        self.results: dict[tuple, dict] = {}
-        self.result_reads: list = []
-
-    def publish_result(self, selector, result: dict) -> None:
-        """Make ``selector`` answerable with a canned verified result."""
-        self.results[selector.job_number] = result
-
-    def read_verified_result(self, selector) -> dict:
-        from prismaquant.joint_dispatch_pilot import PilotRefused
-
-        self.result_reads.append(selector)
-        if selector.job_number not in self.results:
-            raise PilotRefused(
-                f"no verified result published for {selector!r}")
-        return self.results[selector.job_number]
-
-    def mark_terminal(self, job_id: str) -> None:
-        self._terminal.add(job_id)
-
-    def submit(self, row: dict, *, state_dir: Path, afterok=()) -> dict:
-        # A fixture still models once-only identical-intent resume.
-        if str(state_dir) in self._saved:
-            entry = self._saved[str(state_dir)]
-            if entry["row"] != row:
-                raise ValueError("fake saved intent differs")
-            if entry["job_id"] not in self._terminal:
-                self.submitted.append(entry)
-            return entry["submission"]
-        self._counter += 1
-        job_id = f"fake-flux-job-{self._counter:04d}"
-        argv = row["argv"]
-        kind = "stage-a" if "prismaquant.joint_adjoint_capture" in argv else "quantum"
-        from prismaquant.digests import DIRECT_ASCII_SPACED_LAX
-        saved = {"job_id": job_id, "record_dir": str(state_dir / "rows" / "00000"),
-                 "launch_sha256": _sha_bytes(DIRECT_ASCII_SPACED_LAX.encoded(row))}
-        entry = {"kind": kind, "row": row, "job_id": job_id, "submission": saved,
-                 "state_dir": str(state_dir), "afterok": list(afterok)}
-        if kind == "quantum":
-            entry["quantum_id"] = Path(argv[argv.index("--quantum") + 1]).stem
-        self.submitted.append(entry)
-        self._saved[str(state_dir)] = entry
-        if self._auto_terminal:
-            self._terminal.add(job_id)
-        return saved
-
-    def status(self, saved: Mapping) -> dict:
-        done = saved["job_id"] in self._terminal
-        return {"status": "succeeded" if done else "running", "query_error": None,
-                "payload_exit": 0 if done else None}
 
 
 def recover_events(events, state_path: Path) -> list[dict]:
@@ -2903,7 +2827,7 @@ def parse_pilot_selector(raw: Sequence[str]) -> PilotSelector:
 
 
 def _admit_dispatch_pilots(args, rows, records, gateway) -> None:
-    """Stamp every row before the first submission; a refusal publishes none."""
+    """Check pilot evidence for every planned row."""
     from prismaquant.digests import bytes_sha256hex, is_sha256hex
     from prismaquant.joint_dispatch_pilot import (
         PILOT_SCHEMA, PilotRefused, pilot_binding, validate_pilot,
@@ -3207,7 +3131,7 @@ def _owned_record_from_completion(completion, evidence) -> dict:
 def main(argv: list[str] | None = None, _gateway: Gateway | None = None,
          _coverage=None) -> int:
     parser = argparse.ArgumentParser(
-        description="Publish distributed joint-AURA campaign rows (§5).")
+        description="Plan joint-AURA campaign rows.")
     parser.add_argument("--records", required=True,
                         help="directory of sealed layer-quantum records")
     parser.add_argument("--output-root", required=True,
@@ -3316,13 +3240,12 @@ def main(argv: list[str] | None = None, _gateway: Gateway | None = None,
                              "one unique reference per sealed original digest")
     parser.add_argument("--force-unverified-pilot", action="store_true",
                         help="explicitly bypass pilot admission; stamp the "
-                             "override in dry-run output and dispatch state")
+                             "override in the plan")
     parser.add_argument("--state", default=None)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     if not args.dry_run:
-        return _dispatch(args, _gateway=_gateway, _coverage=_coverage,
-                         report=sys.stdout)
+        parser.error("planning requires --dry-run. Use the fleet DAG to run a campaign.")
     # A dry run's stdout is its plan, one JSON document (PQ #1087). Every
     # line printed while deriving it -- a helper's progress, a [DEV-MODE]
     # stamp -- is a log, and goes to stderr.
@@ -3334,7 +3257,7 @@ def main(argv: list[str] | None = None, _gateway: Gateway | None = None,
 
 def _dispatch(args, *, _gateway: Gateway | None, _coverage, report) -> int:
     """Run ``main`` on parsed ``args``; ``report`` receives the dry-run plan."""
-    from prismaquant.digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_SPACED_LAX
+    from prismaquant.digests import DIRECT_ASCII_INDENT2_LAX
     gateway = _gateway if _gateway is not None else Gateway()
     if args.spec:
         global SPEC_PATH
@@ -3453,15 +3376,13 @@ def _dispatch(args, *, _gateway: Gateway | None, _coverage, report) -> int:
     coverage_rows: list[dict] = []
     # Rebuild a saved Stage A row to validate its exact launch intent on resume.
     # Failed and unknown executions retain their evidence and refuse reuse.
-    stage_a_done = bool(stage_a_keys) and gateway.is_terminal_executed(stage_a_keys[-1])
-    stage_a_binding: dict | None = None
     try:
         if stage_a_keys or not receipt_ok:
             manifest = (Path(args.adjoint_manifest) if args.adjoint_manifest
                         else records_dir / "adjoint.data-manifest.json.gz")
             stage_a_binding = _stage_manifest_binding(
                 manifest, records[0][1]["campaign"])
-            rows.append({"kind": "stage-a",
+            rows.append({"kind": "stage-a", "quantum_id": None, "identity_sha256": None, "manifest_sha256": None,
                          "row": stage_a_argv(manifest, records[0][1]["campaign"],
                                               timeout_s=args.timeout_s,
                                               tag=adjoint_tag,
@@ -3486,14 +3407,13 @@ def _dispatch(args, *, _gateway: Gateway | None, _coverage, report) -> int:
                     raise DispatchRefused(
                         f"quantum {quantum_id}: recorded request identity differs; "
                         "use a new --state/output-root for a changed request")
-                key = submitted_keys.get(quantum_id)
                 band = None
                 # A dry run derives the band's control files and publishes
                 # none of them (PQ #1200).
                 if quantum_id in last_submission:
                     band = recorded_band_role(
                         record, last_submission[quantum_id],
-                        output_root=output_root, publish=not args.dry_run)
+                        output_root=output_root, publish=False)
                 elif args.band_serial:
                     band, waiting = fresh_band_role(
                         record, roles=roles, by_id=by_id,
@@ -3501,7 +3421,7 @@ def _dispatch(args, *, _gateway: Gateway | None, _coverage, report) -> int:
                         submitted_keys=submitted_keys, gateway=gateway,
                         tier=args.handoff_tier, output_root=output_root,
                         capture_batch=band_capture_batch,
-                        publish=not args.dry_run)
+                        publish=False)
                     if waiting is not None:
                         band_pending.append({"quantum_id": quantum_id,
                                              "reason": waiting})
@@ -3529,6 +3449,8 @@ def _dispatch(args, *, _gateway: Gateway | None, _coverage, report) -> int:
                     consumer_tags=tags, band=band, link=link,
                     ceilings=ceilings)
                 rows.append({"kind": "quantum", "quantum_id": quantum_id,
+                             "slice_sha256": publishable[quantum_id],
+                             **{key: record["adjoint"][key] for key in ("checkpoint_boundary", "chain_layers")},
                              "identity_sha256": record["identity_sha256"],
                              "manifest_sha256": (
                                  handoff["manifest_sha256"] if handoff
@@ -3555,103 +3477,11 @@ def _dispatch(args, *, _gateway: Gateway | None, _coverage, report) -> int:
         print(f"dispatch_joint_quanta: refused: {exc}", file=sys.stderr)
         return EXIT_PRECONDITION_REFUSED
 
-    if args.dry_run:
-        by_id = {record["quantum_id"]: record for _, record in records}
-        print(DIRECT_ASCII_INDENT2_LAX.text({"consumer_tags": list(tags), "priority": priority,
-                          "execution_plan": execution_stamp,
-                          "stage_a_terminal": bool(stage_a_keys) and bool(
-                              receipt_ok),
-                          "stage_a_pending": [record["quantum_id"] for _, record in records
-                                              if record["quantum_id"] not in publishable],
-                          "band_serial_pending": band_pending,
-                          "rows": [{"kind": row["kind"],
-                                    "quantum_id": row.get("quantum_id"),
-                                    "identity_sha256": row.get("identity_sha256"),
-                                    "manifest_sha256": row.get("manifest_sha256"),
-                                    **({"cotangent_source": row["cotangent_source"],
-                                        "handoff_template": row["handoff_template"],
-                                        "handoff_template_sha256": row[
-                                            "handoff_template_sha256"],
-                                        "handoff_template_document": row[
-                                            "handoff_template_document"],
-                                        "band_serial_readset": row[
-                                            "band_serial_readset"],
-                                        "link": row["link"],
-                                        "progress_grace": row["progress_grace"],
-                                        "pilot_admission": row["pilot_admission"]}
-                                       if row["kind"] == "quantum" else {}),
-                                    **({"slice_sha256": publishable[row["quantum_id"]],
-                                        **{key: by_id[row["quantum_id"]]["adjoint"][key]
-                                           for key in ("checkpoint_boundary", "chain_layers")}}
-                                       if row["kind"] == "quantum" else {}),
-                                    "row": row["row"]}
-                                   for row in rows]}), file=report)
-        return 0
-
-    try:
-        # Preflight every row before launching any production work.
-        if type(gateway) is Gateway:
-            from prismaquant.tessera_campaign_rows import validate_row
-            for row in rows:
-                validate_row(row["row"])
-        for row in rows:
-            label = row.get("quantum_id", "stage-a")
-            producers = []
-            if row["kind"] == "quantum":
-                saved_producers = list(stage_a_keys[-1:])
-                source = roles[label]["takes_from"] if args.band_serial else None
-                if source is not None and source in submitted_keys:
-                    saved_producers.append(submitted_keys[source])
-                if type(gateway) is Gateway:
-                    from prismaquant.flux_jobs import load_submission
-                    producers = [load_submission(Path(p["record_dir"])) for p in saved_producers]
-                else:
-                    producers = saved_producers
-            if row["kind"] == "stage-a":
-                event = {"event": "stage-a-submitted",
-                                           "data_manifest_sha256": (
-                                               stage_a_binding or {}
-                                           ).get("data_manifest_sha256"),
-                                           "read_manifest_sha256": (
-                                               stage_a_binding or {}
-                                           ).get("read_manifest_sha256"),
-                                           "prefetch_override": (
-                                               str(args.stage_a_prefetch_override)
-                                               if args.stage_a_prefetch_override
-                                               else None),
-                                           "artifact_budget_bytes": (
-                                               str(args.stage_a_artifact_budget_bytes)
-                                               if args.stage_a_artifact_budget_bytes
-                                               is not None
-                                               else None),
-                                           "execution_plan": execution_stamp}
-            else:
-                event = {"event": "quantum-submitted",
-                               "quantum_id": row["quantum_id"],
-                               "identity_sha256": row["identity_sha256"],
-                               "data_manifest_sha256": row.get("manifest_sha256"),
-                               "cotangent_source": row["cotangent_source"],
-                               "handoff_template": row["handoff_template"],
-                               "link": row["link"],
-                               "progress_grace": row["progress_grace"],
-                               "pilot_admission": row["pilot_admission"],
-                               "execution_plan": execution_stamp}
-            native_state = state_path.parent / (state_path.name + ".flux") / label
-            _append_state(state_path, {"event": "native-intent", "state_dir": str(native_state),
-                                       "row": row["row"], "metadata": event})
-            answer = gateway.submit(row["row"], state_dir=native_state, afterok=producers)
-            _append_state(state_path, {**event, "submission": answer})
-            print(DIRECT_ASCII_SPACED_LAX.text({"published": row.get("quantum_id", "stage-a"),
-                                                "submission": answer,
-                                                "status": answer.get("status", "")}))
-    except (RuntimeError, OSError, ValueError) as exc:
-        print(f"dispatch_joint_quanta: submission failed: {exc}", file=sys.stderr)
-        return EXIT_SUBMIT_FAILED
-    for waiting in band_pending:
-        print(DIRECT_ASCII_SPACED_LAX.text({"band_serial_pending": waiting["quantum_id"],
-                                            "reason": waiting["reason"]}))
-    if not rows:
-        print(DIRECT_ASCII_SPACED_LAX.text({"published": [], "note": "nothing publishable"}))
+    print(DIRECT_ASCII_INDENT2_LAX.text({
+        "consumer_tags": list(tags), "priority": priority, "execution_plan": execution_stamp,
+        "stage_a_terminal": bool(stage_a_keys) and receipt_ok,
+        "stage_a_pending": [r["quantum_id"] for _, r in records if r["quantum_id"] not in publishable],
+        "band_serial_pending": band_pending, "rows": rows}), file=report)
     return 0
 
 

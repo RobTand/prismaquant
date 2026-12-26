@@ -1,10 +1,4 @@
-"""The Tessera whole-model dispatcher and native status checks.
-
-They live in ``tools/tessera_fleet`` and reach the execution system only through its published
-submit and wait commands. These tests cover partitioning, input verification, the assembly barrier,
-the shard domain, named preparation hosts, results read from the worker's own records and one
-sealed workspace per dispatch.
-"""
+"""Offline Tessera partition plans and worker evidence."""
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
@@ -21,7 +15,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from prismaquant.export_partition import whole_layer_partitions
-from tools.tessera_fleet import common, dispatch_model
+from tools.tessera_fleet import dispatch_model
 from tools.tessera_fleet import model_worker as model
 
 PRODUCER = SimpleNamespace(
@@ -408,54 +402,6 @@ def test_inside_memoizes_reexported_checkpoint_identity_sha256_file(tmp_path, mo
             sys.modules.pop(key, None)
 
 
-# --- the whole-model dispatcher, rewired onto the campaign submitter ----------------------
-
-def _campaign(monkeypatch, *, statuses, returncode=0):
-    calls = []
-    def submit(rows, state, *, afterok=()):
-        calls.append((Path(state).name, list(rows), False))
-        return []
-    def collect(state, *, wait=False):
-        return [{'job_id': str(index + 1), 'status': status,
-                 'payload_exit': 0 if status == 'succeeded' else 7,
-                 'query_error': None} for index, status in enumerate(statuses)]
-    monkeypatch.setattr(common.campaign_rows, 'submit_rows', submit)
-    monkeypatch.setattr(common.campaign_rows, 'collect_rows', collect)
-    return calls
-
-
-def test_a_failed_partition_cannot_pass_the_assembly_barrier(tmp_path, monkeypatch):
-    _campaign(monkeypatch, statuses=['failed'], returncode=1)
-    with pytest.raises(ValueError, match='0 of 1 action'):
-        common.run_stage([{}], tmp_path, 'encode', wait_s=1)
-    endings = json.loads((tmp_path / common.STATE / 'encode' / 'endings.json').read_text())
-    assert endings['rows'][0]['status'] == 'failed'
-    assert not (tmp_path / 'barrier.json').exists()
-
-
-def test_a_stage_that_ran_fewer_rows_than_it_submitted_is_refused(tmp_path, monkeypatch):
-    _campaign(monkeypatch, statuses=['succeeded'])
-    with pytest.raises(ValueError, match='1 of 2 action'):
-        common.run_stage([{}, {}], tmp_path, 'encode', wait_s=1)
-    _campaign(monkeypatch, statuses=['succeeded', 'succeeded'])
-    assert len(common.run_stage([{}, {}], tmp_path, 'encode', wait_s=1)) == 2
-
-
-def test_preparation_runs_on_every_named_host_and_they_must_agree(tmp_path, monkeypatch):
-    calls = _campaign(monkeypatch, statuses=['succeeded', 'succeeded'])
-    spec = {'out': str(tmp_path / 'out'), 'prepare_hosts': ['sparklina', 'sparky'],
-            'tags': ['gb10'], 'cpus': 1, 'mem_gb': 16, 'assembly_mem_gb': 4}
-    for host, count in (('sparklina', 3), ('sparky', 3)):
-        model.atomic_json(model.prepared_path(spec, host), {'count': count})
-    assert dispatch_model.prepare_source_identity(spec, tmp_path, 1) == {'count': 3}
-    rows = calls[0][1]
-    assert [row['tags'] for row in rows] == [['gb10', 'sparklina'], ['gb10', 'sparky']]
-    assert [row['argv'][-2:] for row in rows] == [['--host', 'sparklina'], ['--host', 'sparky']]
-    model.atomic_json(model.prepared_path(spec, 'sparky'), {'count': 4})
-    with pytest.raises(ValueError, match='disagree'):
-        dispatch_model.prepare_source_identity(spec, tmp_path, 1)
-
-
 def test_a_part_record_of_another_export_is_refused(tmp_path):
     spec = {'parts': str(tmp_path), 'count': 1, 'contract': 'a'}
     model.atomic_json(tmp_path / 'part-00000' / 'pb-result.json', {'index': 0, 'contract': 'b'})
@@ -463,33 +409,6 @@ def test_a_part_record_of_another_export_is_refused(tmp_path):
         dispatch_model.part_records(spec)
     model.atomic_json(tmp_path / 'part-00000' / 'pb-result.json', {'index': 0, 'contract': 'a'})
     assert dispatch_model.part_records(spec) == [{'index': 0, 'contract': 'a'}]
-
-
-def test_resume_refuses_an_input_override(tmp_path):
-    for override in (['--plan', 'changed.json'], ['--prepare-host', 'sparky']):
-        with pytest.raises(SystemExit) as exc:
-            dispatch_model.main(['--workspace', str(tmp_path), '--resume', *override])
-        assert exc.value.code == 2
-
-
-def test_a_new_dispatch_names_its_preparation_hosts(tmp_path, capsys):
-    argv = ['--workspace', str(tmp_path / 'w'), '--source', '/mnt/shared/s', '--plan', 'p',
-            '--encoder-checkout', '.', '--encoder-revision', '0' * 40,
-            '--image', 'x@sha256:' + '0' * 64, '--out', '/mnt/shared/o']
-    with pytest.raises(SystemExit) as exc:
-        dispatch_model.main(argv)
-    assert exc.value.code == 2
-    assert '--prepare-host is required' in capsys.readouterr().err
-
-
-@pytest.mark.parametrize('statuses,expected', [
-    (['succeeded', 'succeeded'], common.EXIT_DONE),
-    (['succeeded', 'running'], common.EXIT_RUNNING),
-    (['failed', 'running'], common.EXIT_FAILED),
-    (['succeeded'], common.EXIT_FAILED),
-])
-def test_the_exit_status_is_the_worst_ending(statuses, expected):
-    assert common.exit_status([{'status': s} for s in statuses], 2) == expected
 
 
 # --- nothing here reaches PrismaBuild internals -------------------------------
@@ -503,18 +422,3 @@ def test_help_runs_without_the_fleet(module):
                                cwd=root, capture_output=True, text=True, timeout=120)
     assert completed.returncode == 0, completed.stderr
     assert 'usage:' in completed.stdout
-
-
-def test_the_unused_show_status_stays_deleted():
-    assert not {"show_status", "EXIT_NOTHING"} & set(vars(common))
-
-
-def test_dispatch_workspace_commit_includes_ignored_payload_and_detaches(tmp_path):
-    subprocess.run(["git", "-C", str(tmp_path), "init", "-q"], check=True)
-    (tmp_path / ".git" / "info" / "exclude").write_text("*.bin\n")
-    (tmp_path / "weights.bin").write_bytes(b"staged-weights")
-    common.initialize_git(tmp_path, message="test staged workspace")
-    git = ["git", "-C", str(tmp_path)]
-    assert subprocess.check_output([*git, "show", "HEAD:weights.bin"]) == b"staged-weights"
-    assert subprocess.check_output([*git, "status", "--porcelain"]) == b""
-    assert subprocess.run([*git, "symbolic-ref", "-q", "HEAD"], capture_output=True).returncode == 1

@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+from plan_evidence_fixture import PlanEvidence
+
 from prismaquant.joint_campaign_ledger import seal_quantum_record
 import torch
 
@@ -329,10 +331,10 @@ def test_dispatch_main_accepts_complete_prepared_input_contract(
         tmp_path, monkeypatch, capsys, bound_inputs):
     (dispatch, bound, _receipt, _manifest, records, receipt_path,
      out) = _dispatch_prepared(tmp_path, monkeypatch, inputs=bound_inputs)
-    gateway = dispatch.FakeGateway()
-    code = dispatch.main(
+    gateway = PlanEvidence()
+    code = gateway.plan(dispatch.main,
         ["--timeout-s", "3600", "--records", str(records), "--output-root", str(out),
-         "--adjoint-receipt", str(receipt_path)], _gateway=gateway,
+         "--adjoint-receipt", str(receipt_path)],
         # No checkpoint behind the fixture; coverage is tested on its own
         # (test_readset_coverage_1095).
         _coverage=lambda rows: [])
@@ -341,8 +343,8 @@ def test_dispatch_main_accepts_complete_prepared_input_contract(
         f"production main refuses the complete prepared-input contract "
         f"(exit {code}: {refused.strip()}); every executable row still "
         "refuses before submission")
-    assert len(gateway.submitted) == 1
-    application_row = gateway.submitted[0]["row"]
+    assert len(gateway.rows) == 1
+    application_row = gateway.rows[0]["row"]
     argv = application_row["argv"]
     wire = Path(bound["executable_readset"]["manifest_path"]).read_bytes()
     digest = hashlib.sha256(wire).hexdigest()
@@ -372,14 +374,14 @@ def test_dispatch_main_still_refuses_legacy_sequencing_row(
         kwargs, manifest=manifest, manifest_path=str(manifest_path), output_root=root,
         manifest_sha256=hashlib.sha256(wire).hexdigest()))
     records, receipt_path, out = _dispatch_layout(tmp_path, bound, receipt)
-    gateway = dispatch.FakeGateway()
-    code = dispatch.main(
+    gateway = PlanEvidence()
+    code = gateway.plan(dispatch.main,
         ["--timeout-s", "3600", "--records", str(records), "--output-root", str(out),
-         "--adjoint-receipt", str(receipt_path)], _gateway=gateway)
+         "--adjoint-receipt", str(receipt_path)])
     refused = capsys.readouterr().err
     assert code == dispatch.EXIT_PRECONDITION_REFUSED
     assert "no accepted PB produced-output binding" in refused
-    assert gateway.submitted == []
+    assert gateway.rows == []
 
 
 def test_dispatch_refuses_foreign_prepared_roster(
@@ -395,14 +397,14 @@ def test_dispatch_refuses_foreign_prepared_roster(
     bound["executable_readset"]["manifest_sha256"] = hashlib.sha256(
         wire).hexdigest()
     (records / "layer-002.json").write_text(json.dumps(seal_quantum_record(bound)))
-    gateway = dispatch.FakeGateway()
-    code = dispatch.main(
+    gateway = PlanEvidence()
+    code = gateway.plan(dispatch.main,
         ["--timeout-s", "3600", "--records", str(records), "--output-root", str(out),
-         "--adjoint-receipt", str(receipt_path)], _gateway=gateway)
+         "--adjoint-receipt", str(receipt_path)])
     refused = capsys.readouterr().err
     assert code == dispatch.EXIT_PRECONDITION_REFUSED
     assert "foreign" in refused
-    assert gateway.submitted == []
+    assert gateway.rows == []
 
 
 def test_dispatch_refuses_mover_reference_shaped_contract(
@@ -424,14 +426,14 @@ def test_dispatch_refuses_mover_reference_shaped_contract(
     bound["executable_readset"]["prepared_input"] = copy.deepcopy(
         impostor["annotations"]["prepared_input"])
     (records / "layer-002.json").write_text(json.dumps(seal_quantum_record(bound)))
-    gateway = dispatch.FakeGateway()
-    code = dispatch.main(
+    gateway = PlanEvidence()
+    code = gateway.plan(dispatch.main,
         ["--timeout-s", "3600", "--records", str(records), "--output-root", str(out),
-         "--adjoint-receipt", str(receipt_path)], _gateway=gateway)
+         "--adjoint-receipt", str(receipt_path)])
     refused = capsys.readouterr().err
     assert code == dispatch.EXIT_PRECONDITION_REFUSED
     assert "sequencing-only" in refused
-    assert gateway.submitted == []
+    assert gateway.rows == []
 
 
 # -- strict PWC acceptance (real leased stack, two retained windows) --------

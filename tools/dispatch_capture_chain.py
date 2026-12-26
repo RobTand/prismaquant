@@ -1,23 +1,10 @@
-"""Seal and dispatch a streamed calibration capture as native Flux rows.
-
-Prep, layer quanta and join retain the campaign class, source/read bindings,
-resource demands and storage intent. Every predecessor
-must have native success and independently verified scientific outputs.
-Resume validates the same saved launch; only an explicit terminal failure
-permits a requested retry, with the earlier attempt retained. Unsupported
-production requirements refuse before the prep launches.
-
-A round sealed with ``--pipeline`` starts a layer quantum when its running
-predecessor has sealed the first window of their shared boundary. Each quantum
-still owns its layers and its boundary, and the join still waits for all of them.
-"""
+"""Seal calibration capture rows and verify their scientific outputs."""
 from __future__ import annotations
 
 import argparse
 import json
 from pathlib import Path
 import sys
-import time
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -30,12 +17,6 @@ from dispatch_stage_a_split import (  # noqa: E402
     SplitDispatchRefused,
     _write_json,
     native_ending,
-    native_result,
-    saved_submission,
-    submit_row,
-    require_retirable,
-    retire_attempt,
-    submission_path,
 )
 from prismaquant.tessera_campaign_rows import (  # noqa: E402
     load_spec, campaign_row, row_memory_gb,
@@ -47,8 +28,6 @@ ROUND_NAME = "round.json"
 PRIORITY = 0
 #: The phase a capture chain quantum reports its journalled layers in.
 QUANTUM_PROGRESS_PHASE = "capture"
-#: How often ``submit --wait`` looks for a pipelined predecessor's first window.
-POLL_S = 15.0
 
 
 class ChainDispatchRefused(SplitDispatchRefused):
@@ -189,106 +168,6 @@ def require_capture_ready(round_dir, document, index) -> None:
 require_ready = require_capture_ready
 
 
-def _boundary_opened(round_dir, document, before) -> bool:
-    """Whether the quantum ``before`` finished, or runs with its boundary's first window sealed."""
-    from prismaquant import capture_layer_chain as chain
-    if native_result(round_dir, before["name"])["status"] != "running":
-        _native_ending(round_dir, before["name"])
-        require_outputs(document, before)
-        return True
-    try:
-        prep = chain.read_prep(document["capture_root"])
-        return chain.sealed_range(document["capture_root"], prep, before["layers"],
-                                  chain.boundary_ranges(prep)[0]) is not None
-    except chain.CaptureChainRefused as exc:
-        raise ChainDispatchRefused(str(exc)) from exc
-
-
-def _retire_rows(round_dir, document, names) -> None:
-    """Retire the first of ``names`` for a retry, and the pipelined readers of its boundary behind it.
-
-    A reader of the failed producer goes with it even when its own job succeeded:
-    its boundary has no native success behind it, and the new producer can write
-    another. Every retired quantum then starts fresh. In a pipelined round its
-    units go too; a serial round's retry recomputes them and must match.
-    """
-    from prismaquant import capture_layer_chain as chain
-    if len(names) > 1 and not document.get("pipeline"):
-        raise ChainDispatchRefused("cannot retry a producer with submitted downstream rows")
-    for name in names:
-        require_retirable(round_dir, name, superseded=name != names[0])
-    for entry in reversed(document["rows"]):
-        if entry["name"] in names and entry["kind"] == "quantum":
-            # The rows have ended, so no writer races this.
-            chain.retire_range(document["capture_root"], chain.read_prep(document["capture_root"]),
-                               entry["layers"], units=bool(document.get("pipeline")))
-    for name in reversed(names):
-        retire_attempt(round_dir, name, superseded=name != names[0])
-
-
-def submit_capture_chain(round_dir, *, wait=False, retry=None) -> list[dict]:
-    """Submit/resume in order, binding native IDs and independent output barriers."""
-    from prismaquant.capture_layer_chain import CaptureChainRefused
-    from prismaquant.tessera_campaign_rows import validate_row
-    round_dir = Path(round_dir)
-    document = load_round(round_dir)
-    names = [entry["name"] for entry in document["rows"]]
-    # Refuse unsupported downstream requirements before even the prep launches.
-    try:
-        for entry in document["rows"]:
-            validate_row(entry["row"])
-        if retry is not None:
-            if retry not in names:
-                raise ChainDispatchRefused(f"the chain has no row {retry}")
-            _retire_rows(round_dir, document, [retry, *(
-                name for name in names[names.index(retry) + 1:] if submission_path(round_dir, name).exists())])
-        results, overlapping = [], []
-
-        def settled(entry) -> bool:
-            """Whether ``entry`` ended with its outputs on disk; ``False`` while it runs."""
-            if native_result(round_dir, entry["name"], wait=wait)["status"] == "running" and not wait:
-                return False
-            _native_ending(round_dir, entry["name"])
-            require_outputs(document, entry)
-            return True
-
-        for index, entry in enumerate(document["rows"]):
-            overlaps = document.get("pipeline", False) and entry["kind"] == "quantum"
-            pipelined = overlaps and document["rows"][index - 1]["kind"] == "quantum"
-            if not overlaps and not all([settled(earlier) for earlier in overlapping]):
-                break
-            existed = submission_path(round_dir, entry["name"]).exists()
-            if not existed and pipelined:
-                while not _boundary_opened(round_dir, document, document["rows"][index - 1]):
-                    if not wait:
-                        return results
-                    time.sleep(POLL_S)
-            elif not existed:
-                require_ready(round_dir, document, index)
-            # A pipelined row starts beside its producer, so no native dependency names it.
-            producers = [] if index == 0 or pipelined else [saved_submission(round_dir, names[index - 1])]
-            saved = submit_row(round_dir, entry, afterok=producers)
-            if overlaps:
-                overlapping.append(entry)
-                if not existed or native_result(round_dir, entry["name"])["status"] == "running":
-                    results.append(saved)
-                    continue
-            else:
-                result = native_result(round_dir, entry["name"], wait=wait)
-                if not existed or result["status"] == "running":
-                    results.append(saved)
-                if not wait and result["status"] == "running":
-                    break
-            _native_ending(round_dir, entry["name"])
-            require_outputs(document, entry)
-        return results
-    except (ValueError, KeyError, SplitDispatchRefused, CaptureChainRefused) as exc:
-        raise ChainDispatchRefused(str(exc)) from exc
-
-
-submit = submit_capture_chain
-
-
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     sub = ap.add_subparsers(dest="command", required=True)
@@ -307,14 +186,9 @@ def main(argv=None) -> int:
     sealing.add_argument("--priority", type=int, default=PRIORITY,
                          help="native default 0; other queue priorities are unqualified")
     sealing.add_argument("--pipeline", action="store_true",
-                         help="start each quantum when its running predecessor seals their boundary's first window")
+                         help="record a pipelined capture in the plan")
     planning = sub.add_parser("plan", help="print the sealed rows")
     planning.add_argument("--workspace", required=True)
-    submitting = sub.add_parser("submit", help="submit the next row once its predecessor finished")
-    submitting.add_argument("--workspace", required=True)
-    submitting.add_argument("--wait", action="store_true",
-                            help="wait for native completion and walk the whole chain")
-    submitting.add_argument("--retry", default=None, help="re-submit this row after a failure")
     args = ap.parse_args(argv)
     from prismaquant.digests import DIRECT_ASCII_SPACED_LAX
 
@@ -333,11 +207,6 @@ def main(argv=None) -> int:
             document = load_round(round_directory(args.workspace))
             for entry in document["rows"]:
                 print(DIRECT_ASCII_SPACED_LAX.text({"name": entry["name"], "row": entry["row"]}))
-        else:
-            for result in submit(round_directory(args.workspace), wait=args.wait,
-                                 retry=args.retry):
-                print(DIRECT_ASCII_SPACED_LAX.text(
-                    {"name": result["name"], "submissions": result["submissions"]}))
     except SplitDispatchRefused as exc:
         print(f"[capture-chain] refused: {exc}", file=sys.stderr)
         return 2

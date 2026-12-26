@@ -21,7 +21,7 @@ def test_gateway_preflights_real_neutral_rows_without_shelling_pb(tmp_path):
                                (row(priority=-10), 'queue priority mapping'),
                                (row(pilot={}), 'pilot: strict staging')):
             with pytest.raises(ValueError, match=reason):
-                joint.Gateway().submit(intent,state_dir=tmp_path/'never-created')
+                rows.validate_row(intent)
         submit.assert_not_called()
     assert not (tmp_path/'never-created').exists()
 
@@ -44,26 +44,15 @@ def _saved_attempt(tmp_path):
     return entry,saved
 
 
-@pytest.mark.parametrize('status',['running','unknown','succeeded'])
-def test_retry_refuses_nonfailure_without_retiring_evidence(tmp_path,status):
-    _,saved=_saved_attempt(tmp_path)
-    before=stage.submission_path(tmp_path,'prep').read_bytes()
-    with patch.object(rows,'collect_rows',return_value=[{'status':status,'payload_exit':0,'query_error':None}]):
-        with pytest.raises(stage.SplitDispatchRefused,match='cannot retry'):
-            stage.retire_attempt(tmp_path,'prep')
-    assert stage.submission_path(tmp_path,'prep').read_bytes()==before
-    assert not (tmp_path/'submissions/prep.attempt-1.json').exists()
-
-
-def test_explicit_failed_attempt_preserves_old_evidence(tmp_path):
-    _,saved=_saved_attempt(tmp_path)
-    failure={'status':'failed','payload_exit':7,'query_error':None,'job_id':'failed-native-id'}
-    with patch.object(rows,'collect_rows',return_value=[failure]):
-        stage.retire_attempt(tmp_path,'prep')
-    archive=json.loads((tmp_path/'submissions/prep.attempt-1.json').read_bytes())
-    assert archive['terminal_result']==failure and archive['row']==saved['row']
-    assert (Path(saved['state_dir'])/'manifest.json').is_file()
-    assert not stage.submission_path(tmp_path,'prep').exists()
+@pytest.mark.parametrize("status", ["running", "unknown", "failed", "canceled", "dependency-failed"])
+def test_unsuccessful_rows_keep_their_evidence(tmp_path, status):
+    _saved_attempt(tmp_path)
+    path = stage.submission_path(tmp_path, "prep")
+    before = path.read_bytes()
+    with patch.object(rows, "collect_rows", return_value=[dict(status=status, payload_exit=7, query_error=None)]):
+        with pytest.raises(stage.SplitDispatchRefused, match="downstream reuse refused"):
+            stage.native_ending(tmp_path, "prep")
+    assert path.read_bytes() == before
 
 
 def test_old_pb_submission_record_does_not_pass_ending(tmp_path):
@@ -107,7 +96,3 @@ def test_native_ending_refuses_pointer_descriptor_with_foreign_id(tmp_path):
         with pytest.raises(stage.SplitDispatchRefused,match='descriptor differs'):
             stage.native_ending(tmp_path,'prep')
         collect.assert_not_called()
-        with patch.object(rows,'submit_rows') as submit:
-            with pytest.raises(stage.SplitDispatchRefused,match='descriptor differs'):
-                stage.submit_row(tmp_path,{'name':'prep','row':saved['row']})
-            submit.assert_not_called()
