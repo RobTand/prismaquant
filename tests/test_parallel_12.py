@@ -890,3 +890,113 @@ def test_a_probe_range_refuses_a_unit_without_a_row_for_each_position(tmp_path):
     ranged.require_every_position({"dense": stats["dense"]}, 12)
     with pytest.raises(RuntimeError, match=r"1 routed units .*\['expert'\]"):
         ranged.require_every_position(stats, 12)
+
+
+# -- batched calibration tokenization -------------------------------------------------
+
+def _tokenizer():
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+    from transformers import PreTrainedTokenizerFast
+    vocabulary = {"<s>": 0, "</s>": 1, "<unk>": 2, **{f"w{index}": index + 3 for index in range(50)}}
+    backend = Tokenizer(models.WordLevel(vocabulary, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    backend.post_processor = processors.TemplateProcessing(single="<s> $A", special_tokens=[("<s>", 0)])
+    return PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="</s>", unk_token="<unk>")
+
+
+class _OneByOne:
+    """The same tokenizer without its batch call: the loader's one-document path."""
+
+    def __init__(self, tokenizer):
+        self.tokenizer, self.eos_token_id, self.calls = tokenizer, tokenizer.eos_token_id, 0
+
+    def __call__(self, text, **options):
+        assert isinstance(text, str)
+        self.calls += 1
+        return self.tokenizer(text, **options)
+
+
+def _documents(count=90, seed=12):
+    rng = random.Random(seed)
+    return [" ".join(f"w{rng.randrange(55)}" for _ in range(rng.choice((0, 1, 3, 9, 40)))) for _ in range(count)]
+
+
+def _serial_draw(tokenizer, texts, n_samples, seqlen, seed):
+    """``load_calibration``'s selection, one document at a time: the reference."""
+    order = list(range(len(texts)))
+    if seed != 42:
+        random.Random(seed).shuffle(order)
+    rng, samples, used = random.Random(seed), [], set()
+    for document in order:
+        ids = tokenizer(texts[document], return_tensors="pt", truncation=False).input_ids
+        if ids.size(1) >= seqlen:
+            start = rng.randint(0, ids.size(1) - seqlen)
+            samples.append(ids[0, start:start + seqlen])
+            used.add(document)
+            if len(samples) >= n_samples:
+                break
+    buffer = []
+    for document in order:
+        if len(samples) >= n_samples:
+            break
+        if document in used:
+            continue
+        buffer += tokenizer(texts[document], return_tensors="pt", truncation=False).input_ids[0].tolist()
+        buffer.append(tokenizer.eos_token_id)
+        while len(buffer) >= seqlen and len(samples) < n_samples:
+            samples.append(torch.tensor(buffer[:seqlen]))
+            buffer = buffer[seqlen:]
+    return torch.stack(samples[:n_samples])
+
+
+def _token_and_mask_hashes(ids, eos):
+    """The int64 draw hash, the campaign's int32 hash, and the hash of a mask that EOS closes."""
+    return (calibration_data_hash(ids), hashlib.sha256(ids.to(torch.int32).numpy().tobytes()).hexdigest(),
+            hashlib.sha256((ids != eos).numpy().tobytes()).hexdigest())
+
+
+@pytest.mark.parametrize("parallel", ["false", "true"])
+@pytest.mark.parametrize("batch", [1, 2, 64])
+@pytest.mark.parametrize("seed", [42, 7])
+def test_batched_tokenization_keeps_the_token_and_mask_hashes(tmp_path, monkeypatch, parallel, batch, seed):
+    monkeypatch.setenv("TOKENIZERS_PARALLELISM", parallel)
+    monkeypatch.setattr(calibration_data, "TOKENIZER_BATCH", batch)
+    tokenizer, texts = _tokenizer(), _documents()
+    assert tokenizer.is_fast
+    corpus = tmp_path / "draw.jsonl"
+    corpus.write_text("".join(json.dumps({"text": text}) + "\n" for text in texts))
+    for n_samples, seqlen in ((3, 16), (25, 16), (12, 41)):
+        want = _serial_draw(tokenizer, texts, n_samples, seqlen, seed)
+        batched, alone = [], []
+        got = calibration_data.load_calibration(
+            tokenizer, str(corpus), n_samples, seqlen, calib_seed=seed, source_documents=batched)
+        one = calibration_data.load_calibration(
+            _OneByOne(tokenizer), str(corpus), n_samples, seqlen, calib_seed=seed, source_documents=alone)
+        assert got.dtype == torch.int64 and torch.equal(got, want) and torch.equal(one, want)
+        assert batched == alone and len(batched) == n_samples
+        assert _token_and_mask_hashes(got, 1) == _token_and_mask_hashes(want, 1)
+        windows = calibration_data._sample_token_windows_from_texts(texts, tokenizer, n_samples, seqlen, seed=seed)
+        assert _token_and_mask_hashes(windows, 1) == _token_and_mask_hashes(
+            calibration_data._sample_token_windows_from_texts(
+                texts, _OneByOne(tokenizer), n_samples, seqlen, seed=seed), 1)
+    rows = tokenizer(texts, truncation=False)
+    assert all(mask == [1] * len(ids) for ids, mask in zip(rows.input_ids, rows.attention_mask))
+
+
+def test_tokenization_stops_within_one_batch_of_the_last_window(monkeypatch):
+    tokenizer, seen = _tokenizer(), []
+
+    class Counting:
+        is_fast, eos_token_id = True, 1
+
+        def __call__(self, batch, **options):
+            seen.append(len(batch))
+            return tokenizer(batch, **options)
+
+    monkeypatch.setattr(calibration_data, "TOKENIZER_BATCH", 8)
+    texts = ["w1 w2 w3 w4"] * 1000
+    calibration_data._sample_token_windows_from_texts(texts, Counting(), 10, 5, seed=1)
+    assert seen == [8, 8]
+    alone = _OneByOne(tokenizer)
+    calibration_data._sample_token_windows_from_texts(texts, alone, 10, 5, seed=1)
+    assert alone.calls == 10

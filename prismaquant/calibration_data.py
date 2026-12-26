@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import islice
 import json
 from math import prod
 import os
@@ -197,6 +198,28 @@ def load_calibration_corpus(path, *, expected_sha256: str) -> str:
     return text
 
 
+#: Documents one tokenizer call encodes: the most an early exit encodes in vain.
+TOKENIZER_BATCH = 64
+
+
+def _document_token_ids(tokenizer, texts, **options):
+    """Yield each text's token ids, in the order of ``texts``.
+
+    A fast tokenizer encodes a batch on its own Rust threads and returns the
+    rows in input order, without padding, so each row is the single call's. The
+    next batch waits for the consumer. Another tokenizer gets one text at a time.
+    """
+    fast = getattr(tokenizer, "is_fast", False) is True
+    texts = iter(texts)
+    while batch := list(islice(texts, TOKENIZER_BATCH if fast else 1)):
+        if fast:
+            yield from tokenizer(batch, truncation=False, **options).input_ids
+            continue
+        ids = tokenizer(batch[0], return_tensors="pt", truncation=False, **options).input_ids
+        yield (ids[0].tolist() if isinstance(ids, torch.Tensor)
+               else ids[0] if ids and isinstance(ids[0], list) else ids)
+
+
 def _sample_token_windows_from_texts(
     texts: Sequence[str],
     tokenizer,
@@ -213,17 +236,8 @@ def _sample_token_windows_from_texts(
     windows: list[torch.Tensor] = []
     buffer: list[int] = []
     eos = tokenizer.eos_token_id
-    for idx in order:
-        text = str(texts[idx]).strip()
-        if not text:
-            continue
-        ids = tokenizer(
-            text,
-            add_special_tokens=False,
-            truncation=False,
-        ).input_ids
-        if ids and isinstance(ids[0], list):
-            ids = ids[0]
+    documents = (text for idx in order if (text := str(texts[idx]).strip()))
+    for ids in _document_token_ids(tokenizer, documents, add_special_tokens=False):
         if not ids:
             continue
         buffer.extend(int(v) for v in ids)
@@ -523,13 +537,12 @@ def load_calibration(tokenizer, source: str, n_samples: int,
     samples = []
     window_documents = []
     used_documents = set()
-    for document in document_order:
-        t = texts[document]
-        ids = tokenizer(t, return_tensors="pt", truncation=False).input_ids
-        if ids.size(1) < seqlen:
+    for document, ids in zip(document_order, _document_token_ids(
+            tokenizer, (texts[document] for document in document_order))):
+        if len(ids) < seqlen:
             continue
-        start = rng.randint(0, ids.size(1) - seqlen)
-        samples.append(ids[0, start:start + seqlen])
+        start = rng.randint(0, len(ids) - seqlen)
+        samples.append(torch.tensor(ids[start:start + seqlen], dtype=torch.long))
         if source_documents is not None:
             window_documents.append(frozenset({text_positions[document]}))
         used_documents.add(document)
@@ -541,11 +554,9 @@ def load_calibration(tokenizer, source: str, n_samples: int,
         # Pack short samples by concatenating with EOS separator
         buf: list[int] = []
         buf_documents: list[int] = []
-        for document in document_order:
-            t = texts[document]
-            if document in used_documents:
-                continue
-            ids = tokenizer(t, return_tensors="pt", truncation=False).input_ids[0].tolist()
+        short = [document for document in document_order if document not in used_documents]
+        for document, ids in zip(short, _document_token_ids(
+                tokenizer, (texts[document] for document in short))):
             buf.extend(ids)
             buf.append(eos)
             if source_documents is not None:
