@@ -166,7 +166,7 @@ def compare_receipts(python_full, python_synthetic, native, independent):
                     "workload_sha256", "loss_scale", "ticks_per_ms"):
             assert docs[0][key] == docs[1][key], (name, key)
         assert docs[1]["status"] == "complete"
-        assert stats[1]["solve_backends"] == ["rust", "rust"] and len(stats[1]["solve_calls"]) == 2
+        assert stats[1]["solve_backends"] == ["rust"] and len(stats[1]["solve_calls"]) == 1
         oracle = docs[0]
         if oracle["status"] == "search_limit":
             assert name == "prefill_m512_tight_ram_fast_slo" and not oracle["points"]
