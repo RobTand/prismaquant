@@ -70,7 +70,7 @@ ALL_TARGETS = (*TARGETS, *(target for family in FAMILIES.values() for target in 
 PRIVATE = (GPU - {"measure"}) | EXPORT | pqx_dsv41_dag.STAGES | g3_dag.STAGES
 
 
-# Release trees carry a content digest and are sealed. Every other stage tree is a path and size fingerprint.
+# G3 and release trees use content digests. Only releases are sealed. Other stages use paths and sizes.
 RELEASE = {"package", "verify"}
 
 
