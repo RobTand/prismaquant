@@ -149,9 +149,9 @@ py_library(
     visibility = ["//visibility:public"],
 )
 """,
-    # PLACEHOLDER: GitHub has no archive of this commit before vllm-pqx PR #26 is merged. Bazel refuses the zeros. After the
-    # merge, set the digest of the archive, and set the commit here, in pqx_runtime.PIN and in docs/ARCHITECTURE.md if it is another one.
-    sha256 = "0000000000000000000000000000000000000000000000000000000000000000",
+    # If vllm-pqx#26 changes before v0.3.1, refresh both the commit and archive digest,
+    # pqx_runtime.PIN and the architecture record.
+    sha256 = "85e1f017e1224342269b3ed1b9b6b88087da5c85bb9f747783602aba2e0508f8",
     strip_prefix = "vllm-pqx-fbbbdd073ee7f5353df4c720392d535047fa1e13",
     urls = ["https://github.com/RobTand/vllm-pqx/archive/fbbbdd073ee7f5353df4c720392d535047fa1e13.tar.gz"],
 )

@@ -18,7 +18,7 @@ from prismaquant.pqx_schedule import pqx_cohorts, pqx_schedule_info, validate_pq
 from prismaquant.pqx_spec import unit_allows_half_bits
 from prismaquant.pqx_tiered_solve import arm_use, check_rungs, deployment, rank_budget
 from prismaquant.urtq_spec import parse_urtq_format_name
-from tests.pqx_dsv41_fixtures import FLOOR, FOUR, HEAD, IDLE, KV, MENU, RUNGS, assignment_of, campaign, recommit, solve, solve_spec
+from tests.pqx_dsv41_fixtures import FLOOR, FOUR, HEAD, IDLE, KV, MENU, RESERVE, RUNGS, assignment_of, campaign, recommit, solve, solve_spec
 
 CONFIG = TieredDPConfig(RUNGS, min_rung_q256=256, prior_beta=0)
 ROLES, ALL = (("gate", "up"), ("down",)), ("gate", "up", "down")
@@ -518,7 +518,7 @@ def test_an_arm_above_the_cap_is_infeasible(tmp_path):
     kv = 8192 * plan["kv"]["bytes_per_context_token"][0] + plan["kv"]["window_bytes_per_sequence"][0]
     low = solve(tmp_path, docs)["arms"]["tier-384"]["resident_by_rank"][0]
     (tmp_path / "solved").rename(tmp_path / "first")
-    tight = solve(tmp_path, docs, kv_cache_bytes=kv, mem_available_bytes=FLOOR + low + kv + 1000, target_rungs=[384, 896])
+    tight = solve(tmp_path, docs, kv_cache_bytes=kv, mem_available_bytes=FLOOR + low + kv + RESERVE, target_rungs=[384, 896])
     assert tight["resident_caps"] == [low] * 2 and tight["arms"]["tier-384"]["resident_by_rank"] == [low] * 2
     assert tight["arms"]["tier-896"]["status"] == "infeasible" and "points" not in tight["arms"]["tier-896"]
 
@@ -726,3 +726,13 @@ def test_the_source_map_agrees_with_the_approved_tensor_record(tmp_path):
     _edit(tmp_path / "decision.json", lambda d: d.update(source_sha256="0" * 64))
     with pytest.raises(ValueError, match="decision record fields"):
         costs(tmp_path, docs)
+
+
+@pytest.mark.parametrize("topology", ["tp2", "ep2", "pp2"])
+@pytest.mark.parametrize("reserve", [1, RESERVE - 1])
+def test_two_spark_release_refuses_insufficient_reserve(tmp_path, capsys, topology, reserve):
+    _, docs = campaign(tmp_path, topology)
+    with pytest.raises(SystemExit):
+        solve(tmp_path, docs, reserve_bytes=reserve)
+    assert f"reserve_bytes must be at least {RESERVE} per rank" in capsys.readouterr().err
+    assert not (tmp_path / "solved").exists()

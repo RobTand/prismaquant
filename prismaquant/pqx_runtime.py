@@ -15,7 +15,7 @@ from pathlib import Path
 
 from .digests import DIRECT_ASCII_LAX, provisioning_tree_sha256
 
-# Pinned released vllm-pqx v0.3.1 commit (depends on pqx-ext>=0.4.1); contract() checks the digest.
+# Pinned vllm-pqx v0.3.1 candidate (depends on pqx-ext>=0.4.1); contract() checks the digest.
 PIN = dict(package="vllm_pqx", commit="fbbbdd073ee7f5353df4c720392d535047fa1e13",
            schema="vllm_pqx.urtq1_runtime_contract.v1",
            contract_sha256="7bae4c67a6b8c90acc6b129126f4dad70ac337b71c9913b058af6fbf3db639f5",

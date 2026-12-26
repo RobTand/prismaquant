@@ -18,7 +18,7 @@ from prismaquant.pact_v2_cli import replay_proposal_bytes
 from prismaquant.pqx_compile import build_physical_owner_map, read_checkpoint_headers
 from prismaquant.pqx_spec import read_pqx_sidecar
 from prismaquant.urtq_spec import validate_pqx_1_0
-from tests.pqx_dsv41_fixtures import KV, MENU, assignment_of, campaign, pool_unit, sha, solve, solve_spec, text_config
+from tests.pqx_dsv41_fixtures import KV, MENU, RESERVE, assignment_of, campaign, pool_unit, sha, solve, solve_spec, text_config
 
 SUFFIXES, STRIP = ("ext.trellis", "urtq1", "su", "sv"), dict(strip_suffixes=(".ffn.gate.bias_vl",))
 
@@ -105,7 +105,11 @@ def test_an_export_holds_the_selected_pool_bytes_and_the_release_contract(tmp_pa
     told = record["conditions"]
     assert (told["context_tokens"], told["sequences"], told["kv_cache_bytes"]) == (8192, 1, KV) and told["required_mem_available_bytes"] == solved["required_mem_available_bytes"]
     assert (record["dense_mix"], told["memory_basis"], told["envelope"] and told["envelope"]["dense_bits"]) == (
-        ("envelope", "MEASURED", {".shared_experts.": 3.5, ".attn.": 4, "lm_head": 6}) if topology == "tp1" else ("other", None, None))
+        ("envelope", "MEASURED", {".shared_experts.": 3.5, ".attn.": 4, "lm_head": 6}) if topology == "tp1" else ("other", "UNMEASURED", None))
+    if topology != "tp1":
+        assert told["reserve_bytes"] == told["reserve_floor_bytes"] == RESERVE
+        assert told["reserve_basis"] == "tp1_reserve_plus_runtime_buffers"
+        assert told["mem_available_basis"] == "minimum_across_hosts"
     assert "engram/L0.safetensors" in sums and "tokenizer.json" in sums and (release / "encoding/encoding.py").read_bytes() == (tmp_path / "source/encoding/encoding.py").read_bytes()
 
 
@@ -712,3 +716,38 @@ def test_a_dead_worker_process_is_an_error():
 def test_text_config_has_the_published_geometry():
     text = text_config()
     assert sum(text["engram_num_embeddings"]) == sum((101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157))
+
+
+@pytest.mark.parametrize("suffix", ["attn_norm.weight", "engram.wkv.weight", "engram.wkv.scale"])
+def test_approved_shard_cannot_reuse_offsets_from_another_layout(tmp_path, monkeypatch, capsys, suffix):
+    from tests import pqx_dsv41_fixtures as fx
+
+    a, b = (f"layers.{i}.{suffix}" for i in (0, 1))
+    original = fx.source_tensors
+
+    def same_shard(text):
+        tensors = original(text)
+        others = [k for k in tensors if k not in (a, b)]
+        return {k: tensors[k] for k in [others[0], a, *others[1:3], b, *others[3:]]}
+
+    monkeypatch.setattr(fx, "source_tensors", same_shard)
+    _, docs = campaign(tmp_path, "tp2")
+    solve(tmp_path, docs)
+    src = tmp_path / "source"
+    path = src / "model-00002-of-00003.safetensors"
+    original_bytes = path.read_bytes()
+    keys = list(json.loads(original_bytes[8:8 + int.from_bytes(original_bytes[:8], "little")]))
+    assert keys[:2] == [a, b]
+    tensors = tensors_of(src)
+    approved = path.rename(tmp_path / "approved")
+    fx.write_shard(path, tensors, [b, a, *keys[2:]])
+    assert path.stat().st_size == len(original_bytes) and tensors_of(src) == tensors
+
+    def restore_after_planning(directory):
+        planned = read_checkpoint_headers(directory)
+        approved.replace(path)
+        return planned
+
+    monkeypatch.setattr(pqx_export, "read_checkpoint_headers", restore_after_planning)
+    _refused(capsys, tmp_path, "shard header changed since planning", workers=1)
+    assert path.read_bytes() == original_bytes

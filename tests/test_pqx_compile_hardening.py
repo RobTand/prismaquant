@@ -423,9 +423,12 @@ def flip_last_byte(path):
 def test_bounded_file_and_tensor_digests(tmp_path, monkeypatch):
     path = tmp_path / "spans"
     block = bytes(1 << 22) + b"1"
-    raw = b"head" + block + b"last"
+    header = {"tail": dict(dtype="U8", shape=[4], data_offsets=[len(block), len(block) + 4]),
+              "body": dict(dtype="U8", shape=[len(block)], data_offsets=[0, len(block)])}
+    blob = json.dumps(header).encode()
+    raw = len(blob).to_bytes(8, "little") + blob + block + b"last"
+    start = 8 + len(blob)
     path.write_bytes(raw)
-    header = {"tail": dict(data_offsets=[len(block), len(block) + 4]), "body": dict(data_offsets=[0, len(block)])}
     pread, reads = os.pread, []
 
     def record(fd, n, pos):
@@ -435,11 +438,11 @@ def test_bounded_file_and_tensor_digests(tmp_path, monkeypatch):
     with path.open("rb") as file:
         monkeypatch.setattr(os, "pread", record)
         fd = file.fileno()
-        assert pool.hash_safetensors_fd(fd, len(raw), 4, header, tensor_keys={"body"}) == (
+        assert pool.hash_safetensors_fd(fd, len(raw), start, header, tensor_keys={"body"}) == (
             bytes_sha256hex(raw), {"body": bytes_sha256hex(block)})
-        assert reads == [(4, 0), (1 << 22, 4), (1, 4 + (1 << 22)), (4, 4 + len(block)), (1, len(raw))]
+        assert reads == [(8, 0), (len(blob), 8), (1 << 22, start), (1, start + (1 << 22)), (4, start + len(block)), (1, len(raw))]
         with pytest.raises(ValueError, match="offsets"):
-            pool.hash_safetensors_fd(fd, len(raw), 4, {"tail": header["tail"]})
+            pool.hash_safetensors_fd(fd, len(raw), start, {"tail": header["tail"]})
         with pytest.raises(ValueError, match="grew"):
             pool.hash_safetensors_fd(fd, 4, 4, {})
         with pytest.raises(ValueError, match="truncated"):

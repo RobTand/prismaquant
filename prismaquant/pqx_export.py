@@ -285,6 +285,7 @@ def export_pqx_arm(spec, base, output):
         source_sha256=spec["source_sha256"]["sha256"], decision_sha256=summary["decision"]["sha256"], assignment_sha256=point["assignment"]["sha256"], bpp=arm["bpp"], routed_mean_bpw=arm["routed_mean_bpw"],
         dense_mix=arm["dense_mix"], must_understand=result["summary"]["must_understand"], stored_bytes=stored, resident_by_rank=resident, delta_bytes=delta,
         conditions={k: inputs[k] for k in ("context_tokens", "sequences", "kv_cache_bytes")} | dict(
-            required_mem_available_bytes=arm["required_mem_available_bytes"], envelope=summary["envelope"], memory_basis=arm.get("memory_basis")),
+            required_mem_available_bytes=arm["required_mem_available_bytes"], envelope=summary["envelope"],
+            memory_basis=arm["memory_basis"]) | {k: arm[k] for k in ("reserve_bytes", "reserve_floor_bytes", "reserve_basis", "mem_available_basis") if k in arm},
         files=result["files"], tables={t["tensor"]: t["tier"] for t in plan["tables"]},
         serve=dict(env=start["env"] | modes | dict(PQX_RELEASE_SHA256=result["sha256sums_sha256"]), args=["--load-format", "pqx", "--language-model-only", *start["args"]]))))

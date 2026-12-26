@@ -150,7 +150,7 @@ def read_checkpoint_headers(directory):
                         markers[key] = os.pread(fd, min(end - begin, MUL1_MARKER_BYTES), start + begin)
             finally:
                 os.close(fd)
-            shards[name] = dict(header_len=start - 8, data_size=size - start, tensors=header)
+            shards[name] = dict(header_len=start - 8, data_size=size - start, tensors=header, header_sha256=bytes_sha256hex(blob[0]))
             if meta is not None:
                 shards[name]["__metadata__"] = meta
             starts[name], sizes[name] = start, size
@@ -691,7 +691,7 @@ def _shard_digests(path, size, start, shard, want, keys=None):
         if not stat.S_ISREG(info.st_mode) or info.st_size != size:
             raise ValueError(f"{path.name} is not a regular file of the expected size")
         return hash_safetensors_fd(fd, size, start, shard["tensors"], expected_sha256=want,
-                                   tensor_keys=keys, where=path.name)[1]
+                                   header_sha256=shard.get("header_sha256"), tensor_keys=keys, where=path.name)[1]
 
 
 def _source_config(source_dir, headers, pins):
@@ -1470,18 +1470,25 @@ def compile_pqx_checkpoint(source_dir, pool, allocation, output_dir, *, private,
     encodes deterministically from the source weight and pins every emitted plane. Every other source tensor
     passes through as a plain owner, and non-weight source files are copied as assets."""
     from safetensors import safe_open
-    from .digests import file_range_sha256hex
     from .pqx_spec import NATIVE_LEAF_FORMATS
     from .pqx_native_encode import encode_native_pqx_leaf
 
     source_dir, output_dir = Path(source_dir), Path(output_dir)
     config = json.loads(_read_regular(source_dir / "config.json"))
-    headers, _, starts, _ = read_checkpoint_headers(source_dir)
+    headers, _, starts, sizes = read_checkpoint_headers(source_dir)
     source = source_planes(source_dir, headers, starts)
+
+    def pin_source(name):
+        return _shard_digests(source_dir / name, sizes[name], starts[name], headers[name], None)
+
+    source_pins = {k: v for pins in ordered_thread_map(pin_source, headers) for k, v in pins.items()}
 
     def load(key):
         with safe_open(source[key].path, framework="pt") as handle:
-            return handle.get_tensor(key)
+            tensor = handle.get_tensor(key).clone()
+        if plane_sha256(tensor) != source_pins[key]:
+            raise ValueError(f"{key}: native input differs from its source pin")
+        return tensor
 
     reader, leaves, consumed = PqxReader(pool), {}, set()
     with TemporaryDirectory(dir=output_dir.parent, prefix=f".{output_dir.name}-native-") as tmp:
@@ -1515,7 +1522,9 @@ def compile_pqx_checkpoint(source_dir, pool, allocation, output_dir, *, private,
             planes = {k: Plane(h["dtype"], tuple(h["shape"]), os.path.join(where, key.path), *(start + n for n in h["data_offsets"])) for k, h in header.items()}
             pins = dict(found[1])
             if bias:
-                planes["bias"], pins["bias"] = bias, file_range_sha256hex(bias.path, bias.begin, bias.end - bias.begin)
+                planes["bias"], pins["bias"] = bias, source_pins[bias_key]
             leaves[leaf] = pqx_leaf(key, planes, pins, params)
-        return compile_pqx_release(output_dir, leaves, config=config, private=private, passthrough={k: p for k, p in source.items() if k not in consumed},
+        plain = {k: p for k, p in source.items() if k not in consumed}
+        return compile_pqx_release(output_dir, leaves, config=config, private=private, passthrough=plain,
+                                   late=plain, authenticate=lambda keys: {k: source_pins[k] for k in keys},
                                    sidecar_compression=sidecar_compression, shard_size_mb=shard_size_mb, assets=source_assets(source_dir))

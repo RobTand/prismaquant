@@ -22,6 +22,7 @@ MENU, FOUR, HEAD = [format_urtq_name(q / 256 if q % 256 else q // 256) for q in 
 GUARD = dict(version="campaign-2", max_row_rel_frob=2.0, base=dict(rel_frob=0.5, row_rel_frob=2.0, row_min_rel_frob=0.35, low_rate="subtract 4^-rate below 2 bits"))
 IDLE = 122_452_537_344  # The lowest idle MemAvailable of the measured one-Spark envelope.
 FLOOR, KV = 6 << 30, 1 << 28
+RESERVE = 7_953_770_432 + 537_716_544
 WIRE = {torch.float32: "F32", torch.bfloat16: "BF16", torch.float16: "F16", torch.int16: "I16", torch.int32: "I32", torch.uint8: "U8", torch.int8: "I8", torch.bool: "BOOL",
         torch.int64: "I64"}
 sha = lambda raw: hashlib.sha256(raw).hexdigest()
@@ -247,7 +248,7 @@ def solve_spec(root, docs, **change):
     return dict(lane="pqx", plan_inputs=pins("plan/plan_inputs.json"), topology=pins("plan/topology.json"), tier_rungs=list(RUNGS), min_rung_q256=256, target_rungs=targets,
                 b2_pool=dict(root="pool", receipts=receipts, decision=pins("decision.json"), draw=pins("draw.safetensors"), capture_manifest=pins("CAPTURE_MANIFEST.json"),
                              source_tensors=pins("source_tensors.json"), source_sha256=pins("source_sha256.json")),
-                uniform_rungs=[384] if one else [384, 640], mem_available_bytes=IDLE, context_tokens=8192, sequences=1, kv_cache_bytes=KV, runtime="vllm-pqx", workers=1, **({} if one else dict(reserve_bytes=1000))) | change
+                uniform_rungs=[384] if one else [384, 640], mem_available_bytes=IDLE, context_tokens=8192, sequences=1, kv_cache_bytes=KV, runtime="vllm-pqx", workers=1, **({} if one else dict(reserve_bytes=RESERVE))) | change
 
 
 def solve(root, docs, **change):

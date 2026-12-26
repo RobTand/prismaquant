@@ -179,6 +179,13 @@ def planned_arms(spec, plan, memory, schedule):
     config, (caps, outside, row) = check_inputs(spec, plan, memory)
     targets, uniform, topology, experimental = spec["target_rungs"], spec.get("uniform_rungs", []), plan["release_topology"], spec.get("experimental_dense_mix", False)
     info, envelope, runtime = pqx_schedule_info(schedule), memory["envelopes"].get(topology), pqx_runtime.identity() if spec.get("runtime") else None
+    if row is None:
+        # No two-Spark measurement exists. Charge at least the corresponding TP1 reserve and runtime buffers per rank.
+        tp1 = memory["envelopes"]["tp1"]
+        reference = next((r for r in tp1["contexts"] if r["tokens"] >= spec["context_tokens"]), None)
+        require(reference is not None, f"{topology}: no reserve floor for this context")
+        floor = reference["reserve_bytes"] + tp1["runtime_buffer_bytes"]
+        require(not runtime or spec["reserve_bytes"] >= floor, f"{topology}: reserve_bytes must be at least {floor} per rank")
     experts, owners, menus, cells = routed_menus(schedule, info, config.tier_rungs)
     losses, available = tier_table(cells, len(experts), config.tier_rungs, ("gate", "up", "down") if info.gated else ("up", "down"))
     arms = {f"tier-{t}": picks for t, (picks, _) in zip(targets, solve_owner_tiers(losses, available, owners, targets, config))}
@@ -207,7 +214,10 @@ def planned_arms(spec, plan, memory, schedule):
         mean = Fraction(sum(picks), len(picks))
         rows[name] = dict(use=arm_use(name, mean, row, experimental=experimental, runtime=runtime), routed_mean_bpw=str(mean / 256),
                           tier_counts={str(q): n for q, n in sorted(Counter(picks).items())}, **facts.get(name, {}))
-        if row is not None:
+        if row is None:
+            rows[name].update(memory_basis="UNMEASURED", reserve_bytes=spec["reserve_bytes"], reserve_floor_bytes=floor,
+                              reserve_basis="tp1_reserve_plus_runtime_buffers", mem_available_basis="minimum_across_hosts")
+        else:
             rows[name]["memory_basis"] = "MEASURED" if row["basis"] == "MEASURED" and mean <= max(row["measured_q256"]) else "PROJECTED"
             if mean > limit:  # A repair lifts the mean above the uniform rate that ``check_rungs`` admitted.
                 refused[name] = rows.pop(name) | dict(status="refused_control_rate", highest_control_bpw=str(Fraction(limit, 256)))
