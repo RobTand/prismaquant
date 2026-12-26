@@ -601,3 +601,120 @@ def test_ready_rows_names_every_row_of_a_level_once(tmp_path, monkeypatch):
     end("join-004", "succeeded")
     end("join-002", "failed")
     assert ready() == ["band-004"]
+
+
+# -- the GLM sequence ranges ----------------------------------------------------------
+
+class _Source:
+    """The routing fixture's context over constant layer scales, without its shard owner."""
+
+    install, unload = Context.install, Context.unload
+
+    def __init__(self):
+        self.model = Glm5NextForConditionalGeneration()
+        with torch.no_grad():
+            self.model.model.language_model.embed_tokens.weight.copy_(torch.linspace(-1, 1, 2 * 4096).reshape(2, -1))
+        self.base_model = self.model.model.language_model
+        self.layers = self.base_model.layers
+        self.layers_prefix, self.num_layers = "model.language_model.layers.", len(self.layers)
+        self.device, self.dtype = torch.device("cpu"), torch.bfloat16
+        self.install_resolvers = [None] * self.num_layers
+        self.audit = SimpleNamespace(observe_layer=lambda *args: None)
+        self.ready, self.events = {}, []
+
+    def schedule_prefetch(self, layer):
+        if layer < self.num_layers:
+            self.ready.setdefault(layer, torch.ones((), dtype=torch.bfloat16))
+
+
+def _routed_runner():
+    from prismaquant.cost_streaming import StreamedCausalLM
+    return StreamedCausalLM(_Source(), TinyGlmProfile(), prefetch_lookahead=1, require_prefetched_residency=True)
+
+
+def _routes(sequence, layer, module, args, kwargs):
+    from prismaquant.stage_a_chain_seed import tensor_payload_sha256
+    return [tensor_payload_sha256(value) for value in (*args, *kwargs.values())]
+
+
+def test_routed_sequences_join_by_sequence_and_layer_at_any_runner_count():
+    from prismaquant.glm_routing_capture import visit_routed_boundaries, visit_routed_sequences
+    generator = torch.Generator().manual_seed(12)
+    tokens = torch.randint(0, 2, (3, 8), generator=generator)
+    alone = []
+    for index in range(3):
+        rows = []
+        visit_routed_boundaries(_routed_runner(), tokens[index:index + 1],
+                                lambda *visited: rows.append(_routes(index, *visited)))
+        alone.append(rows)
+    want = [(sequence, layer, alone[sequence][layer - 3]) for sequence in range(3) for layer in range(3, 45)]
+    visits, final = visit_routed_sequences([_routed_runner()], tokens, _routes)
+    assert visits == want and len(set(final)) == 3
+    for runners, map_fn in ((2, threaded_map(2)), (3, reversed_map), (5, reversed_map)):
+        assert visit_routed_sequences(
+            [_routed_runner() for _ in range(runners)], tokens, _routes, map_fn=map_fn) == (visits, final)
+
+
+def test_routed_sequences_refuse_a_shared_runner_a_lost_range_and_a_skipped_boundary():
+    from prismaquant.glm_routing_capture import visit_routed_sequences
+    tokens = torch.zeros(2, 4, dtype=torch.int64)
+    runner = _routed_runner()
+    with pytest.raises(ValueError, match="distinct runners"):
+        visit_routed_sequences([runner, runner], tokens, _routes)
+    with pytest.raises(RuntimeError, match="did not visit each boundary once"):
+        visit_routed_sequences([runner, _routed_runner()], tokens, _routes,
+                               map_fn=lambda function, items: map(function, list(items)[:1]))
+    broken = _routed_runner()
+    broken.model.model.language_model.layers[7].mlp.forward = lambda hidden: hidden
+    with pytest.raises((RuntimeError, AttributeError), match="omitted its expert boundary|experts"):
+        broken.model.model.language_model.layers[7].forward = lambda hidden_states, **kwargs: hidden_states
+        visit_routed_sequences([broken], tokens, _routes)
+
+
+def test_final_hidden_ranges_join_to_the_single_pass(mtp_source, tmp_path):
+    from prismaquant import glm_mtp_capture as capture
+    env = mtp_source
+    reference = mtp_runner(env, name="offload-reference")
+    try:
+        with torch.inference_mode():
+            boundaries = reference.capture_boundaries(env.ids)
+    finally:
+        reference.shutdown()
+    manifest = write_boundaries(env, boundaries.activations_cpu[LAST])
+    session = {"generation": "g", "run_identity_sha256": "0" * 64}
+    ordered = capture.ordered_boundary_records(manifest, N_SEQUENCES, layer=LAST)
+    largest = max(record["tensor_bytes"] for record in ordered)
+
+    def write(samples, tag):
+        runner = mtp_runner(env, name=f"offload-{tag}")
+        try:
+            runner.context.schedule_prefetch(LAST)
+            runner.context.install(LAST, require_prefetched=True, prefetch_following=False)
+            return capture.write_final_hidden(
+                runner, env.ids, ordered, boundary_session=manifest["session"], layer=LAST,
+                out_dir=tmp_path / tag, session=session, read_ahead_bytes=2 * largest,
+                head=runner._head(), samples=samples)
+        finally:
+            runner.shutdown()
+
+    def content(records):
+        return [{key: value for key, value in record.items() if key != "path"} for record in records]
+
+    records, head_check = write(None, "whole")
+    for width in range(2, N_SEQUENCES + 1):
+        cuts = [round(index * N_SEQUENCES / width) for index in range(width + 1)]
+        parts = [write(pair, f"part-{width}-{pair[0]}") for pair in zip(cuts, cuts[1:])]
+        joined, joined_check = capture.join_final_hidden(reversed(parts), N_SEQUENCES)
+        assert content(joined) == content(records) and joined_check == head_check
+    with pytest.raises(RuntimeError, match="each of"):
+        capture.join_final_hidden(parts[1:], N_SEQUENCES)
+    with pytest.raises(RuntimeError, match="each of"):
+        capture.join_final_hidden([*parts, parts[0]], N_SEQUENCES)
+    with pytest.raises(RuntimeError, match="check the head on every sequence"):
+        capture.join_final_hidden([(parts[0][0], []), *parts[1:]], N_SEQUENCES)
+    foreign = json.loads(json.dumps(parts[0][0]))
+    foreign[0]["metadata"]["identity"]["session"]["generation"] = "other"
+    with pytest.raises(RuntimeError, match="one session"):
+        capture.join_final_hidden([(foreign, parts[0][1]), *parts[1:]], N_SEQUENCES)
+    with pytest.raises(RuntimeError, match="not a range"):
+        write((N_SEQUENCES, N_SEQUENCES + 1), "outside")
