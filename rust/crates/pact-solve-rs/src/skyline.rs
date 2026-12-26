@@ -4,31 +4,76 @@ use crate::{
     model::Budget,
 };
 use anyhow::Result;
-use num::BigUint;
+use std::{cmp::Ordering, rc::Rc};
+
+// Each run owns disjoint bits in a word, from most to least significant.
+// Rows at one depth have the same tree shape, even for zero digits.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Code {
+    Digit(usize),
+    Split(Rc<[Code; 2]>),
+}
+type Words = [(usize, usize)];
+impl Code {
+    pub fn set_many(&self, lo: usize, hi: usize, words: &Words) -> Self {
+        if words.is_empty() {
+            return self.clone();
+        }
+        let [left, right] = match self {
+            Self::Digit(v) if hi == lo + 1 => return Self::Digit(v | words[0].1),
+            Self::Digit(_) => &[Self::Digit(0), Self::Digit(0)],
+            Self::Split(pair) => pair.as_ref(),
+        };
+        let mid = (lo + hi) / 2;
+        let (a, b) = words.split_at(words.partition_point(|w| w.0 < mid));
+        Self::Split(Rc::new([
+            left.set_many(lo, mid, a),
+            right.set_many(mid, hi, b),
+        ]))
+    }
+    pub fn compare(&self, other: &Self, lo: usize, hi: usize, a: &Words, b: &Words) -> Ordering {
+        if a.is_empty() {
+            return self.cmp(other);
+        }
+        match (self, other) {
+            (Self::Digit(x), Self::Digit(y)) if hi == lo + 1 => (x | a[0].1).cmp(&(y | b[0].1)),
+            (Self::Split(x), Self::Split(y)) if !Rc::ptr_eq(x, y) => {
+                let mid = (lo + hi) / 2;
+                let n = a.partition_point(|w| w.0 < mid);
+                x[0].compare(&y[0], lo, mid, &a[..n], &b[..n])
+                    .then_with(|| x[1].compare(&y[1], mid, hi, &a[n..], &b[n..]))
+            }
+            _ => a.cmp(b),
+        }
+    }
+    pub fn digits(&self, out: &mut [usize]) {
+        match self {
+            Self::Digit(v) => out.fill(*v),
+            Self::Split(pair) => {
+                let (left, right) = out.split_at_mut(out.len() / 2);
+                pair[0].digits(left);
+                pair[1].digits(right);
+            }
+        }
+    }
+}
 
 #[derive(Eq, PartialEq, Ord, PartialOrd)]
 pub struct Row {
     pub sums: Values,
-    pub code: BigUint,
-    pub peaks: Values,
+    pub code: Code,
+    pub peaks: Rc<Values>,
+    pub choice: usize,
 }
 impl Row {
     fn coord(&self, j: usize) -> &Z {
-        if j < self.sums.len() {
-            &self.sums[j]
-        } else {
-            &self.peaks[j - self.sums.len()]
-        }
+        self.sums
+            .get(j)
+            .unwrap_or_else(|| &self.peaks[j - self.sums.len()])
     }
 }
 fn lowbit(i: usize) -> usize {
     i & i.wrapping_neg()
-}
-fn compress(rows: &[Row], j: usize) -> Vec<&Z> {
-    let mut v: Vec<_> = rows.iter().map(|r| r.coord(j)).collect();
-    v.sort_unstable();
-    v.dedup();
-    v
 }
 // One inclusive (y, z) prefix minimum. Only touched cells need to be reset between CDQ cuts.
 struct Sweep {
@@ -41,9 +86,12 @@ impl Sweep {
     fn new(rows: &[Row], axes: &[usize]) -> Self {
         let mut coordinates = vec![[0; 3]; rows.len()];
         for (column, &j) in (3 - axes.len()..3).zip(axes) {
-            let sorted = compress(rows, j);
-            for (r, c) in rows.iter().zip(&mut coordinates) {
-                c[column] = sorted.binary_search(&r.coord(j)).unwrap() + 1;
+            let mut sorted: Vec<_> = rows.iter().map(|r| r.coord(j)).zip(0usize..).collect();
+            sorted.sort_unstable_by_key(|x| x.0);
+            for (rank, ties) in sorted.chunk_by(|a, b| a.0 == b.0).enumerate() {
+                for &(_, i) in ties {
+                    coordinates[i][column] = rank + 1;
+                }
             }
         }
         let height = coordinates.iter().map(|c| c[1]).max().unwrap();
@@ -77,15 +125,15 @@ impl Sweep {
     // Split the same canonical survivors as the reference. Each right row queries a nonempty left half.
     fn cdq(
         &mut self,
-        mut group: Vec<usize>,
+        mut ids: Vec<usize>,
         budget: &mut Budget,
         depth: usize,
     ) -> Result<Vec<usize>> {
-        if group.len() < 2 {
-            return Ok(group);
+        if ids.len() < 2 {
+            return Ok(ids);
         }
-        let mut right = group.split_off(group.len() / 2);
-        let mut left = self.cdq(group, budget, depth)?;
+        let mut right = ids.split_off(ids.len() / 2);
+        let mut left = self.cdq(ids, budget, depth)?;
         let mut by_x = left.clone();
         by_x.sort_unstable_by_key(|&r| self.coordinates[r][0]);
         let mut queries = right.clone();
@@ -154,8 +202,8 @@ fn dominated(
     depth: usize,
 ) -> Result<bool> {
     // Charge each indexed query and each unindexed pair to the same global budget.
-    let mut chunks = kept.chunks_exact(WIDTH);
-    for (i, rows) in chunks.by_ref().enumerate() {
+    let (chunks, tail) = kept.as_chunks::<WIDTH>();
+    for (i, rows) in chunks.iter().enumerate() {
         budget.compare(depth)?;
         if i == batches.len() {
             batches.push(Batch::new(rows, axes));
@@ -164,7 +212,7 @@ fn dominated(
             return Ok(true);
         }
     }
-    for old in chunks.remainder() {
+    for old in tail {
         budget.compare(depth)?;
         if axes.iter().all(|&j| old.coord(j) <= row.coord(j)) {
             return Ok(true);
@@ -179,13 +227,16 @@ pub fn skyline(
     budget: &mut Budget,
     depth: usize,
     prior: Option<usize>,
+    compare: impl Fn(&Row, &Row) -> Ordering,
 ) -> Result<Vec<Row>> {
-    rows.sort_unstable();
+    rows.sort_unstable_by(compare);
     let Some(first) = rows.first() else {
         return Ok(rows);
     };
     let common_peaks = rows.iter().all(|r| r.peaks == first.peaks);
-    axes.extend(first.sums.len()..first.sums.len() + first.peaks.len());
+    if !common_peaks {
+        axes.extend(first.sums.len()..first.sums.len() + first.peaks.len());
+    }
     axes.retain(|&j| rows.iter().any(|r| r.coord(j) != first.coord(j)));
     let mut sweep =
         (common_peaks && (2..=3).contains(&axes.len())).then(|| Sweep::new(&rows, &axes));
@@ -242,12 +293,12 @@ mod tests {
         let expected: Vec<_> = points
             .iter()
             .enumerate()
-            .filter_map(|(i, (p, code))| {
-                (!points[..i]
+            .filter(|&(i, (p, _))| {
+                !points[..i]
                     .iter()
-                    .any(|(q, _)| (1..5).all(|j| q[j] <= p[j])))
-                .then(|| BigUint::from(*code))
+                    .any(|(q, _)| (1..5).all(|j| q[j] <= p[j]))
             })
+            .map(|(_, (_, code))| Code::Digit(*code))
             .collect();
         assert_eq!(expected.len(), 4001);
         let rows = points
@@ -255,12 +306,13 @@ mod tests {
             .rev()
             .map(|(p, code)| Row {
                 sums: p[..3].iter().copied().map(Z::Small).collect(),
-                peaks: p[3..].iter().copied().map(Z::Small).collect(),
-                code: code.into(),
+                peaks: Rc::new(p[3..].iter().copied().map(Z::Small).collect()),
+                choice: 0,
+                code: Code::Digit(code),
             })
             .collect();
         let mut budget = Budget::new(&limits, Z::Small(0));
-        let kept = skyline(rows, vec![1, 2], &mut budget, 0, Some(0)).unwrap();
+        let kept = skyline(rows, vec![1, 2], &mut budget, 0, Some(0), Row::cmp).unwrap();
         assert_eq!(
             kept.into_iter().map(|r| r.code).collect::<Vec<_>>(),
             expected
@@ -287,16 +339,17 @@ mod tests {
         .enumerate()
         .map(|(i, v)| Row {
             sums: v.into_iter().map(Z::Small).collect(),
-            code: i.into(),
-            peaks: Values::new(),
+            code: Code::Digit(i),
+            peaks: Rc::default(),
+            choice: 0,
         })
         .collect();
-        let codes: Vec<_> = skyline(rows, vec![1, 2, 3], &mut budget, 0, Some(0))
+        let codes: Vec<_> = skyline(rows, vec![1, 2, 3], &mut budget, 0, Some(0), Row::cmp)
             .unwrap()
             .into_iter()
             .map(|r| r.code)
             .collect();
-        assert_eq!(codes, vec![1u32.into(), 0u32.into(), 3u32.into()]);
+        assert_eq!(codes, [1, 0, 3].map(Code::Digit));
         assert_eq!(budget.stats.dominance_checks, 5);
     }
 }

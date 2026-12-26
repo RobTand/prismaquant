@@ -59,17 +59,37 @@ fn span<T>(ptr: *const T, len: usize) -> Result<(usize, usize), Fault> {
 /// before any slice exists: a `&mut [T]` aliasing another reference is undefined
 /// behavior even unused. Empty ranges overlap nothing.
 fn disjoint(outputs: &[(usize, usize)], inputs: &[(usize, usize)]) -> Result<(), Fault> {
-    let meet =
-        |a: &(usize, usize), b: &(usize, usize)| a.0 < a.1 && b.0 < b.1 && a.0 < b.1 && b.0 < a.1;
-    for (i, out) in outputs.iter().enumerate() {
-        if outputs
-            .iter()
-            .skip(i + 1)
-            .chain(inputs)
-            .any(|other| meet(out, other))
-        {
-            return Err(Fault::Args);
+    if outputs.len() <= 2 {
+        for (i, &(start, end)) in outputs.iter().enumerate() {
+            if start < end
+                && outputs
+                    .iter()
+                    .skip(i + 1)
+                    .chain(inputs)
+                    .any(|&(a, b)| a < b && start < b && a < end)
+            {
+                return Err(Fault::Args);
+            }
         }
+        return Ok(());
+    }
+    let mut ranges: Vec<_> = outputs.iter().copied().filter(|(a, b)| a < b).collect();
+    check_ranges(&mut ranges, inputs)
+}
+
+// Nonempty outputs sorted by start also have increasing ends once disjoint.
+// Inputs may overlap one another.
+fn check_ranges(outputs: &mut [(usize, usize)], inputs: &[(usize, usize)]) -> Result<(), Fault> {
+    outputs.sort_unstable();
+    if outputs.windows(2).any(|p| matches!(p, [a, b] if a.1 > b.0))
+        || inputs.iter().any(|&(a, b)| {
+            a < b
+                && outputs
+                    .get(outputs.partition_point(|&(_, end)| end <= a))
+                    .is_some_and(|&(start, _)| start < b)
+        })
+    {
+        return Err(Fault::Args);
     }
     Ok(())
 }
@@ -245,18 +265,10 @@ pub extern "C" fn pqio_pread_batch(
         for ((&offset, &len), &dst) in offsets.iter().zip(lens).zip(dsts) {
             offset.checked_add(len).ok_or(Fault::Args)?;
             if len != 0 {
-                let range = span(dst, size(len)?)?;
-                disjoint(&[range], &metadata)?;
-                ranges.push(range);
+                ranges.push(span(dst, size(len)?)?);
             }
         }
-        ranges.sort_unstable();
-        if ranges
-            .windows(2)
-            .any(|pair| matches!(pair, [a, b] if a.1 > b.0))
-        {
-            return Err(Fault::Args);
-        }
+        check_ranges(&mut ranges, &metadata)?;
         drop(ranges);
         let mut reads = Vec::with_capacity(n);
         for (((&raw, &offset), &len), &dst) in fds.iter().zip(offsets).zip(lens).zip(dsts) {
@@ -600,5 +612,35 @@ mod tests {
         assert_eq!(pqio_ring_counters(ring, counters.as_mut_ptr()), 0);
         assert_eq!(counters, [0; 5], "no op ran");
         assert_eq!(pqio_ring_close(ring), 0);
+    }
+
+    #[test]
+    fn sorted_ranges_match_all_pairs() {
+        let mut seed = 17u32;
+        for n in 0..100 {
+            let mut range = || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let a = seed as usize % 4096;
+                (a, a + (seed >> 27) as usize % 5)
+            };
+            let out: Vec<_> = (0..n).map(|_| range()).collect();
+            let inputs: Vec<_> = (0..n).map(|_| range()).collect();
+            let clash = out.iter().enumerate().any(|(i, &(a, b))| {
+                out[i + 1..]
+                    .iter()
+                    .chain(&inputs)
+                    .any(|&(c, d)| a.max(c) < b.min(d))
+            });
+            assert_eq!(
+                disjoint(&out, &inputs),
+                if clash { Err(Fault::Args) } else { Ok(()) }
+            );
+        }
+        let mut out: Vec<_> = (0..50_000).rev().map(|i| (i * 4, i * 4 + 2)).collect();
+        out.push((5, 5));
+        assert_eq!(disjoint(&out, &[(2, 4), (2, 3), (1, 1)]), Ok(()));
+        assert_eq!(disjoint(&out, &[(199997, usize::MAX)]), Err(Fault::Args));
+        out.push((3, 5));
+        assert_eq!(disjoint(&out, &[]), Err(Fault::Args));
     }
 }

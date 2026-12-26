@@ -100,7 +100,8 @@ impl Shared {
             Op::Write(buf) => {
                 let mut done = 0;
                 while let Some(rest) = buf.get(done..).filter(|rest| !rest.is_empty()) {
-                    match pwrite(self.fd, rest, offset + done as u64) {
+                    let at = offset.checked_add(done as u64).ok_or(Fault::Args)?;
+                    match pwrite(self.fd, rest, at) {
                         Ok(0) => return Err(Fault::ShortWrite),
                         Ok(moved) => done += moved,
                         Err(Errno::INTR) => {}
@@ -336,10 +337,7 @@ mod tests {
         // The descriptor may still hold O_DIRECT, which needs an aligned buffer.
         let check = aligned(len, 4096, 0);
         for i in 0..8u8 {
-            assert_eq!(
-                pread_full(fd, check, u64::from(i) * 16384).unwrap(),
-                len
-            );
+            assert_eq!(pread_full(fd, check, u64::from(i) * 16384).unwrap(), len);
             assert!(check.iter().all(|&b| b == i));
         }
         assert_eq!(
@@ -365,9 +363,7 @@ mod tests {
 
     #[test]
     fn close_drains_every_op_before_the_first_error() {
-        let fd = leak_file(&std::env::temp_dir(), "ro");
-        let path = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&fd));
-        let read_only: &'static File = Box::leak(Box::new(File::open(path).unwrap()));
+        let read_only: &'static File = Box::leak(Box::new(File::open("/dev/null").unwrap()));
         let read_only = read_only.as_fd();
         let ring = Ring::new(read_only, 2, 1, false, 4096).unwrap();
         for i in 0..6u64 {
@@ -387,6 +383,24 @@ mod tests {
         let ring = Ring::new(fd, 1, 0, false, 4096).unwrap();
         let ticket = ring.submit(Op::Read(aligned(10, 1, 0)), 0).unwrap();
         assert_eq!(ring.wait(ticket), Err(Fault::Truncated));
+        ring.close().unwrap();
+    }
+
+    #[test]
+    fn large_offsets_preserve_bytes_and_reject_overflow() {
+        let fd = leak_file(&std::env::temp_dir(), "offset");
+        let ring = Ring::new(fd, 1, 1, false, 4096).unwrap();
+        let offset = 233_405_000_000;
+        ring.wait(ring.submit(Op::Write(b"data"), offset).unwrap())
+            .unwrap();
+        let mut bytes = [0; 4];
+        assert_eq!(pread_full(fd, &mut bytes, offset), Ok(4));
+        assert_eq!(&bytes, b"data");
+        for op in [Op::Write(b"data"), Op::Read(aligned(4, 1, 0))] {
+            let ticket = ring.submit(op, u64::MAX - 2).unwrap();
+            assert_eq!(ring.wait(ticket), Err(Fault::Args));
+        }
+        assert_eq!(ring.counters(), [0, 1, 0, 4, 0]);
         ring.close().unwrap();
     }
 }
