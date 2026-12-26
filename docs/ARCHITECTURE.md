@@ -1020,13 +1020,9 @@ The joint builders return neutral application rows preserving source/read/plan,
 calibration and handoff bindings, demands, priorities, container pins, progress
 requirements and durable-output declarations. One profile in `flux_jobs.py`
 continues to render resources and the finite clean environment.
-`Gateway` and the split/capture submitters reuse native row submit/collect and
-saved-ID launch validation. Native records bind exact source, argv, full resources,
-effective environment and dependency IDs. Joint dispatch records scientific intent
-before submission and can reconnect a saved ID after the event-log publication gap.
-Old PB state and ambiguous submission refuse. Split/capture attempts have explicit
-native schemas; only a known terminal failure permits an explicit retry, retaining
-all earlier IDs, records and terminal evidence. Both native success and independent
+The joint, split and capture tools check saved native records. Those records
+bind the source, argv, resources, environment and dependency IDs. The tools
+refuse ambiguous state. Both native success and independent
 scientific content/coverage barriers remain required. An early success artifact
 cannot qualify a late-failing or incomplete producer. Native afterok edges use saved
 producer IDs. The shared planner is `campaign_row`; all live callers use that name.
@@ -1070,12 +1066,9 @@ Fleet stages previously used native submission, collection, and saved job IDs.
 Resume refuses changed intent, changed source identity, and unknown submission.
 Collection retains the terminal status and scientific validation results.
 
-Fleet workspaces keep actual committed detached bytes in `source/`, external
-workflow state in `.flux-state/`, and immutable per-stage spec/barrier sources.
-`initialize_git` stages the real copied files; an empty commit is insufficient.
-Payload source must be shared on every eligible host. Source remains immutable;
-job scratch comes from the existing native executor wrapper. The shared scientific planner is now named `campaign_row`. Existing pb-result.json scientific
-record names/schemas are retained, independently of native execution facts.
+The retired fleet launcher kept a detached checkout in `source/` and state in
+`.flux-state/`. The partition planner still reads the scientific records
+named `pb-result.json`. These records cannot prove native job success.
 
 The current CPU-only baseline and its resource/environment gates are unchanged.
 Strict data manifests/residency, produced-output authentication, pilots,

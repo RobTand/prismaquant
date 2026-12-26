@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Publish a new Stage B metadata generation only after real capture/qualification gates.
 
-This CPU metadata producer writes a plan. The emitted
-launch argv is executed by the coordinator using the published PB dispatcher.
+The saved command prints the planned rows for review.
 
 Band granularity (PQ #993): the Stage A proof is the completed receipt or any
 set of sealed checkpoint bands. Records are emitted only for the layers whose
