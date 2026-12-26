@@ -11,7 +11,7 @@ import struct
 import time
 
 from .dag_federated_protocol import (
-    HMAC, CanaryChallenge, CapabilityTier as Tier, CompletionReceipt, WorkUnitSpec, check, codec, loads, number,
+    HMAC, CanaryChallenge, CapabilityTier as Tier, CompletionReceipt, WorkUnitSpec, check, codec, loads, federated_number,
 )
 from .digests import bytes_sha256hex
 from .staged_manifest import open_regular
@@ -19,7 +19,7 @@ from .staged_manifest import open_regular
 SCHEMA = "prismaquant.federated_leaf.v1"
 
 
-def _header(shape, scale):
+def _verify_header(shape, scale):
     return dict(schema=SCHEMA, shape=list(shape), bpp=8, scale=scale)
 
 
@@ -28,7 +28,7 @@ def minimum_completion_bytes(unit):
     def b64(n):
         return 4 * ((n + 2) // 3)
 
-    header = _header(unit.wire_shape, unit.params.get("scale", 1.0))
+    header = _verify_header(unit.wire_shape, unit.params.get("scale", 1.0))
     digest = "0" * 64
     if unit.operation == "parity_verify":
         size = len(codec.encoded(_parity(unit, 0, 0.0)))
@@ -37,16 +37,16 @@ def minimum_completion_bytes(unit):
         size = (math.prod(unit.wire_shape) * bits + 8 * divisor - 1) // (8 * divisor)
         size += len(codec.encoded(header)) + 1
         if unit.operation == "routed_expert_cost_eval":
-            size = b64(size) + len(codec.encoded(_cost(header, digest, 0, "")))
+            size = b64(size) + len(codec.encoded(_verify_cost(header, digest, 0, "")))
     receipt = CompletionReceipt("0" * 32, "fed-a", unit.unit_id, digest, size, 0, 8, header,
                                 0, 0, 0, 0, 0, "lan", True, 0, signature=digest)
     return b64(size) + len(codec.encoded(dict(receipt=asdict(receipt), output_b64="")))
 
 
 def encode_reference_leaf(weights, shape, scale=1.0):
-    number(scale, positive=True)
+    federated_number(scale, positive=True)
     check.require(math.prod(shape) == len(weights), "leaf size differs")
-    header = _header(shape, scale)
+    header = _verify_header(shape, scale)
     return codec.encoded(header) + b"\n" + bytes(min(127, max(-128, round(w / scale))) & 255 for w in weights)
 
 
@@ -58,7 +58,7 @@ def decode_reference_leaf(raw):
                   and all(type(n) is int and n > 0 for n in header["shape"])
                   and header["bpp"] == 8 and len(data) == math.prod(header["shape"])
                   and line == codec.encoded(header), "invalid leaf")
-    scale = number(header["scale"], positive=True)
+    scale = federated_number(header["scale"], positive=True)
     return header, tuple(q * scale for q in memoryview(data).cast("b"))
 
 
@@ -86,7 +86,7 @@ def blob_bytes(root, ref):
     return data
 
 
-def resolve(unit, load=None):
+def resolve_leaf(unit, load=None):
     if isinstance(unit, EncoderInput):
         return unit
 
@@ -123,7 +123,7 @@ def resolve(unit, load=None):
 
 
 def reference_weights(unit):
-    raw = resolve(unit).weights
+    raw = resolve_leaf(unit).weights
     return struct.unpack(f"<{len(raw) // 4}f", raw)
 
 
@@ -134,19 +134,19 @@ def score_weighted_mse(weights, decoded, diagonal, shape=None):
     rows = shape and len(diagonal) == shape[0] and len(diagonal) != shape[-1]
     width = n // len(diagonal)
     for value in diagonal:
-        number(value)
+        federated_number(value)
     mass = math.fsum(diagonal) * width
     check.require(mass > 0, "zero weight")
-    return number(math.fsum(diagonal[i // width if rows else i % len(diagonal)] * (a - b) ** 2
-                            for i, (a, b) in enumerate(zip(weights, decoded))) / mass)
+    return federated_number(math.fsum(diagonal[i // width if rows else i % len(diagonal)] * (a - b) ** 2
+                                   for i, (a, b) in enumerate(zip(weights, decoded))) / mass)
 
 
 def evaluate(unit, raw, decoder=decode_reference_leaf, scorer=score_weighted_mse):
-    unit = resolve(unit)
+    unit = resolve_leaf(unit)
     header, samples = decoder(raw)
     check.require(codec.encoded(header["shape"]) == codec.encoded(unit.wire_shape) and
                   len(samples) == math.prod(unit.wire_shape) and
-                  unit.expected_bpp_min <= number(header["bpp"]) <= unit.expected_bpp_max, "shape or bpp differs")
+                  unit.expected_bpp_min <= federated_number(header["bpp"]) <= unit.expected_bpp_max, "shape or bpp differs")
     return header, scorer(reference_weights(unit), samples, unit.diagonal, unit.wire_shape)
 
 
@@ -159,14 +159,14 @@ def kernel_diffs(actual, golden):
     return sum(x != y for x, y in zip(a, b, strict=True))
 
 
-def _cost(header, digest, score, encoded):
+def _verify_cost(header, digest, score, encoded):
     return dict(schema="prismaquant.federated_cost_eval.v1", leaf_sha256=digest,
                 distortion=score, bpp=header["bpp"], shape=header["shape"], leaf_b64=encoded)
 
 
 def cost_report(unit, leaf):
     header, score = evaluate(unit, leaf)
-    return codec.encoded(_cost(header, bytes_sha256hex(leaf), score, base64.b64encode(leaf).decode()))
+    return codec.encoded(_verify_cost(header, bytes_sha256hex(leaf), score, base64.b64encode(leaf).decode()))
 
 
 def _parity(unit, diffs, delta):
@@ -175,7 +175,7 @@ def _parity(unit, diffs, delta):
 
 
 def parity_report(unit):
-    unit = resolve(unit)
+    unit = resolve_leaf(unit)
     golden = reference_encode(unit)
     _, baseline = evaluate(unit, golden)
     _, score = evaluate(unit, unit.candidate)
@@ -234,7 +234,7 @@ class CanaryQualifier:
                 raw = base64.b64decode(row["output_b64"], validate=True)
                 actual = canary_case(unit, raw)
                 check.require(codec.encoded(row) == codec.encoded(actual), "canary mismatch")
-                expected = self.golden_encoder(resolve(unit))
+                expected = self.golden_encoder(resolve_leaf(unit))
                 golden = canary_case(unit, expected)
                 check.require(kernel_diffs(raw, expected) == 0, "kernel differences")
                 if actual != golden:
@@ -260,12 +260,12 @@ class AsymmetricVerifier:
     def __init__(self, decoder=decode_reference_leaf, scorer=score_weighted_mse, *, blob_root=None,
                  max_baseline_ratio_delta=.006, strict_delta=1e-6, abs_tol=1e-6):
         self.blob_root = blob_root
-        self.delta = {Tier.TIER_A_FULL: number(strict_delta), Tier.TIER_B_ROUTED_ONLY: number(max_baseline_ratio_delta)}
-        self.abs_tol, self.baselines = number(abs_tol), {}
+        self.delta = {Tier.TIER_A_FULL: federated_number(strict_delta), Tier.TIER_B_ROUTED_ONLY: federated_number(max_baseline_ratio_delta)}
+        self.abs_tol, self.baselines = federated_number(abs_tol), {}
         self.decoder, self.scorer = decoder, scorer
 
     def resolve(self, unit):
-        return resolve(unit, lambda ref: blob_bytes(self.blob_root, ref))
+        return resolve_leaf(unit, lambda ref: blob_bytes(self.blob_root, ref))
 
     def parity_mismatch(self, spec):
         try:

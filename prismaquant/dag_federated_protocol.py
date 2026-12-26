@@ -3,7 +3,6 @@
 import base64
 from dataclasses import asdict, dataclass, fields, replace
 from enum import StrEnum
-from hashlib import sha512
 import hmac
 import math
 import re
@@ -11,7 +10,7 @@ import struct
 from urllib.parse import urlsplit
 
 from .contract_checks import Contract, strict_json_loads
-from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
+from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, bytes_sha512digest
 
 check = Contract()
 ROUTED_ONLY_OPERATIONS = frozenset(("routed_moe_encode", "routed_expert_quantize", "routed_expert_cost_eval"))
@@ -49,7 +48,7 @@ def loads(raw):
     return doc
 
 
-def number(x, *, positive=False):
+def federated_number(x, *, positive=False):
     check.require(type(x) in (float, int) and math.isfinite(x) and (x > 0 if positive else x >= 0),
                   "invalid measurement")
     return x
@@ -91,7 +90,7 @@ def _compress(point):
     return (y * inverse % _P | (x * inverse % _P & 1) << 255).to_bytes(32, "little")
 
 
-def _add(left, right):
+def _ed_add(left, right):
     x, y, z, t = left
     u, v, w, s = right
     a, b = (y-x)*(v-u), (y+x)*(v+u)
@@ -104,14 +103,14 @@ def _multiply(scalar, point=_BASE):
     result = _IDENTITY
     while scalar:
         if scalar & 1:
-            result = _add(result, point)
-        point = _add(point, point)
+            result = _ed_add(result, point)
+        point = _ed_add(point, point)
         scalar >>= 1
     return result
 
 
 def _challenge(data):
-    return int.from_bytes(sha512(data).digest(), "little") % _L
+    return int.from_bytes(bytes_sha512digest(data), "little") % _L
 
 
 def _private_key(seed):
@@ -125,7 +124,7 @@ def _private_key(seed):
 
 def _expand(seed):
     # Python integer operations do not give constant-time signing.
-    digest = sha512(seed).digest()
+    digest = bytes_sha512digest(seed)
     scalar = int.from_bytes(digest[:32], "little") & (2**254 - 8) | 2**254
     return scalar, digest[32:]
 
@@ -168,7 +167,7 @@ def _ed25519_verify(message, signature, public):
     if s >= _L:
         return False
     k = _challenge(signature[:32] + public + message)
-    return _compress(_multiply(s)) == _compress(_add(r, _multiply(k, a)))
+    return _compress(_multiply(s)) == _compress(_ed_add(r, _multiply(k, a)))
 
 
 def sign_payload(payload, key, algorithm=HMAC):
@@ -212,7 +211,7 @@ class Record:
             elif field.type is bool:
                 check.require(type(value) is bool, name)
             elif field.type is float:
-                number(value)
+                federated_number(value)
             elif name == "exit_code":
                 check.integer(value, where=name, minimum=-255, maximum=255)
             elif field.type is int:
@@ -286,11 +285,11 @@ class MemoryTierPolicy:
 def effective_tier_policy(profile, bandwidths=None):
     rates = dict(bandwidths or {"storage": profile.storage_tier_gbps})
     for rate in rates.values():
-        number(rate, positive=True)
+        federated_number(rate, positive=True)
     return MemoryTierPolicy(0 if profile.uma else profile.memory_gib, tuple(sorted(rates, key=rates.get, reverse=True)))
 
 
-def _sources(path, url):
+def _protocol_sources(path, url):
     check.require(path is not None or url is not None, "missing source")
     if path is not None:
         check.absolute_posix_path(path, where="local path")
@@ -310,7 +309,7 @@ class TensorSliceRef(Record):
 
     def __post_init__(self):
         super().__post_init__()
-        _sources(self.local_path, self.url)
+        _protocol_sources(self.local_path, self.url)
         if self.url is None:
             check.require(self.byte_start is self.byte_end is None, "ambiguous local range")
         else:
@@ -330,7 +329,7 @@ class SidecarRef(Record):
 
     def __post_init__(self):
         super().__post_init__()
-        _sources(self.local_path, self.url)
+        _protocol_sources(self.local_path, self.url)
 
 
 @dataclass(frozen=True)
@@ -370,7 +369,7 @@ class WorkUnitSpec(Record):
             check.string(k, where="parameter", pattern=_ID)
             check.require(type(v) in (str, bool, int, float, type(None)), "non-scalar parameter")
         if "scale" in self.params:
-            number(self.params["scale"], positive=True)
+            federated_number(self.params["scale"], positive=True)
         check.require(self.vram_estimate_gib and 0 < self.expected_bpp_min <= self.expected_bpp_max, "invalid budget")
         check.require(1 <= len(self.wire_shape) <= 8, "invalid rank")
         for n in self.wire_shape:
@@ -392,7 +391,7 @@ class WorkUnitSpec(Record):
             if ref is not None and not isinstance(ref, TensorSliceRef):
                 object.__setattr__(self, field, TensorSliceRef.parse(ref))
         if self.max_distortion is not None:
-            number(self.max_distortion)
+            federated_number(self.max_distortion)
         diag = self.reference_hessian_diag
         check.require(bool(diag) != bool(self.hessian_ref or self.sidecar and self.sidecar.kind == "hessian_diag"),
                       "supply one Hessian")
@@ -400,9 +399,9 @@ class WorkUnitSpec(Record):
             check.require(len(diag) <= 8192 and len(diag) in (size, self.wire_shape[-1], self.wire_shape[0])
                           and any(diag), "invalid Hessian")
             for x in diag:
-                number(x)
+                federated_number(x)
         if self.operation == "parity_verify":
-            number(self.params.get("max_rel_delta", .006))
+            federated_number(self.params.get("max_rel_delta", .006))
             check.require(sum((self.candidate_leaf is not None, "candidate_leaf_b64" in self.params,
                                bool(self.sidecar and self.sidecar.kind == "candidate_leaf"))) == 1,
                           "supply one parity candidate")

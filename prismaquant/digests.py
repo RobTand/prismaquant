@@ -60,6 +60,7 @@ Byte profiles:
 - ``bytes_sha256hex``: the bytes as given (``bytes``, ``bytearray`` or
   ``memoryview``).
 - ``bytes_sha256digest``: the same input and a 32-byte SHA-256 result.
+- ``bytes_sha512digest``: the same input and a 64-byte SHA-512 result.
 - ``blake2b_16_hex``: the same input and a 16-byte BLAKE2b result as hex.
 - ``chunks_sha256hex``: caller-ordered byte chunks as one unframed stream,
   without collecting the chunks in memory.
@@ -602,6 +603,10 @@ def bytes_sha256hex(data: bytes | bytearray | memoryview) -> str:
 
 def bytes_sha256digest(data: bytes | bytearray | memoryview) -> bytes:
     return hashlib.sha256(data).digest()
+
+
+def bytes_sha512digest(data: bytes | bytearray | memoryview) -> bytes:
+    return hashlib.sha512(data).digest()
 
 
 def blake2b_16_hex(data: bytes | bytearray | memoryview) -> str:

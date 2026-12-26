@@ -29,7 +29,7 @@ from prismaquant.dag_federated_protocol import (
 from prismaquant.dag_federated_relay import make_server
 from prismaquant.dag_federated_verify import (
     AsymmetricVerifier, CanaryQualifier, canary_case, decode_reference_leaf, encode_reference_leaf,
-    reference_encode, score_weighted_mse, evaluate, resolve, output_leaf, minimum_completion_bytes,
+    reference_encode, score_weighted_mse, evaluate, resolve_leaf, output_leaf, minimum_completion_bytes,
 )
 from prismaquant.dag_graph import CampaignGraph, Node
 from prismaquant.dag_protocol import (
@@ -479,7 +479,7 @@ def test_real_child_yield_over_http(backend, relay, tmp_path, wake):
         else:
             child.wait(timeout=10)
         return child
-    worker.child = lambda u, g, **kw: daemon.run_child(u, g, popen=spawn, **kw)
+    worker.child = lambda u, g, **kw: daemon.run_worker_child(u, g, popen=spawn, **kw)
     post = relay.post
     def observed(action, **params):
         if action == "yield":
@@ -1001,7 +1001,7 @@ def test_large_references_and_compact_intent(tmp_path, backend):
 def commit_raw(backend, grant, raw, score=None):
     u = grant.units[0]
     if score is None:
-        header, score = evaluate(u, output_leaf(resolve(u), raw))
+        header, score = evaluate(u, output_leaf(resolve_leaf(u), raw))
     else:
         header = loads(raw.split(b"\n")[0])
     receipt = CompletionReceipt(grant.lease_id, grant.worker_id, u.unit_id, bytes_sha256hex(raw), len(raw),
@@ -1086,7 +1086,7 @@ def test_verified_operation_reports(backend):
                               leaf_sha256=bytes_sha256hex(reference_encode(cost)))
     assert commit_raw(backend, backend.lease("fed-trixie"), raw).accepted
     with pytest.raises(ValueError, match="cost"):
-        output_leaf(resolve(cost), codec.encoded(loads(raw) | {"distortion": 0}))
+        output_leaf(resolve_leaf(cost), codec.encoded(loads(raw) | {"distortion": 0}))
 
 
 def test_runtime_regrade_and_kernel_difference(backend, relay, tmp_path, monkeypatch):
@@ -1185,7 +1185,7 @@ def test_controller_decides_parity_failure(tmp_path, backend, relay, fault):
         return post(action, **data)
     relay.post = observed
     worker = daemon.WorkerDaemon(relay, profile(relay.worker_id), guard(), daemon.SidecarLruCache(tmp_path / "cache", 1),
-                                 child=fail if fault else daemon.run_child)
+                                 child=fail if fault else daemon.run_worker_child)
     assert worker.step() == {"failed": True}
     assert reports == [fault is not None]
     if fault is None:
@@ -1221,7 +1221,7 @@ def test_network_retry_and_refusal(tmp_path, monkeypatch):
     def step(self):
         raise next(errors)
     monkeypatch.setattr(daemon.WorkerDaemon, "step", step)
-    result = daemon._serve(dict(profile=asdict(profile("fed-a")), probe="nvidia-smi", cache_dir=str(cache),
+    result = daemon._daemon_serve(dict(profile=asdict(profile("fed-a")), probe="nvidia-smi", cache_dir=str(cache),
                                 max_cache_gib=1, relay="http://localhost"), stop)
     assert result == 1 and waits == [1, 2, 4, 8, 16, 32]
 
@@ -1279,7 +1279,7 @@ def test_child_walltime():
     def advance(_):
         clock.now += 2
     with pytest.raises(daemon.EncoderFailure, match="walltime_exceeded"):
-        daemon.run_child(unit(), guard(), clock=clock, sleep_fn=advance, popen=spawn, walltime_s=2)
+        daemon.run_worker_child(unit(), guard(), clock=clock, sleep_fn=advance, popen=spawn, walltime_s=2)
     assert procs[0].returncode == -signal.SIGTERM
 
 

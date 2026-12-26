@@ -24,11 +24,11 @@ import xml.etree.ElementTree as ET
 
 from .dag_federated_protocol import (
     ALLOWED_OPERATIONS, CanaryChallenge, CanaryResult, CapabilityTier, CompletionReceipt, LeaseGrant,
-    LeaseFailure, LeaseYield, WorkerProfile, WorkUnitSpec, check, check_transport, codec, envelope, loads, number,
+    LeaseFailure, LeaseYield, WorkerProfile, WorkUnitSpec, check, check_transport, codec, envelope, loads, federated_number,
     HMAC, ed25519_public_key, sign_payload,
 )
 from .dag_federated_verify import (
-    canary_case, cost_report, evaluate, output_leaf, parity_report, reference_encode, resolve,
+    canary_case, cost_report, evaluate, output_leaf, parity_report, reference_encode, resolve_leaf,
 )
 from .digests import bytes_sha256hex, file_digest_sha256hex
 from .file_identity import file_stat_signature
@@ -156,11 +156,11 @@ class IdleGuard:
                  quiet_hours=(0, 0), compositors=(), clock=time.time):
         self.probe, self.clock = probe, clock
         self.last_probe_ok = False
-        self.reserve = number(user_reserve_gib)
-        self.temp, self.power = number(max_temp_c, positive=True), number(max_power_watts, positive=True)
-        self.run_temp = self.temp if run_max_temp_c is None else number(run_max_temp_c, positive=True)
-        self.envelope = number(power_envelope_w)
-        self.run_power = None if run_max_power_watts is None else number(run_max_power_watts, positive=True)
+        self.reserve = federated_number(user_reserve_gib)
+        self.temp, self.power = federated_number(max_temp_c, positive=True), federated_number(max_power_watts, positive=True)
+        self.run_temp = self.temp if run_max_temp_c is None else federated_number(run_max_temp_c, positive=True)
+        self.envelope = federated_number(power_envelope_w)
+        self.run_power = None if run_max_power_watts is None else federated_number(run_max_power_watts, positive=True)
         self.start, self.end = quiet_hours
         for hour in quiet_hours:
             check.integer(hour, where="hour", minimum=0, maximum=23)
@@ -172,13 +172,13 @@ class IdleGuard:
             sample = self.probe.sample()
             if sample is None:
                 return None
-            free, temp_c, watts = number(sample.free_vram_gib), number(sample.temp_c), number(sample.power_watts)
+            free, temp_c, watts = federated_number(sample.free_vram_gib), federated_number(sample.temp_c), federated_number(sample.power_watts)
             self.last_probe_ok = True
             hour = time.gmtime(self.clock()).tm_hour
             quiet = self.start == self.end or (hour - self.start) % 24 < (self.end - self.start) % 24
             temp = self.run_temp if own_pids else self.temp
             power = (self.run_power or max(self.power, self.envelope)) if own_pids else self.power
-            if (quiet and free >= number(unit_peak_vram_gib) + self.reserve and temp_c <= temp and watts <= power
+            if (quiet and free >= federated_number(unit_peak_vram_gib) + self.reserve and temp_c <= temp and watts <= power
                     and all(pid in own_pids or Path(name).name in self.compositors for pid, name in sample.processes)):
                 return sample
         except Exception:
@@ -284,7 +284,7 @@ class SidecarLruCache:
     def __init__(self, cache_dir, max_cache_gib):
         self.root = Path(cache_dir).absolute()
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.limit = int(number(max_cache_gib) * 2**30)
+        self.limit = int(federated_number(max_cache_gib) * 2**30)
         self.verified = {}
         self._evict(0)
 
@@ -350,7 +350,7 @@ class ParityMismatch(ValueError):
 
 def dispatch(unit, encoder_fn=reference_encode):
     check.require(unit.operation in ALLOWED_OPERATIONS, "unknown operation")
-    unit = resolve(unit)
+    unit = resolve_leaf(unit)
     if unit.operation == "parity_verify":
         report = parity_report(unit)
         if not report["passed"]:
@@ -391,15 +391,15 @@ class EncoderFailure(ValueError):
         self.code = code
 
 
-def _sources(unit):
+def _daemon_sources(unit):
     return (r for r in (*unit.tensor_slices, unit.sidecar, unit.hessian_ref, unit.candidate_leaf) if r)
 
 
-def _digest(ref):
+def _daemon_digest(ref):
     return getattr(ref, "expected_sha256", None) or ref.sidecar_sha256
 
 
-def run_child(unit, guard, *, heartbeat=lambda: None, clock=time.monotonic, sleep_fn=time.sleep,
+def run_worker_child(unit, guard, *, heartbeat=lambda: None, clock=time.monotonic, sleep_fn=time.sleep,
               poll_s=.25, popen=subprocess.Popen, walltime_s=600, stop_event=None, encoder_fn=reference_encode,
               sources=None, on_pid=lambda pid: None):
     """Only the operator selects the encoder. Stage authenticated inputs in the private child directory."""
@@ -437,7 +437,7 @@ def run_child(unit, guard, *, heartbeat=lambda: None, clock=time.monotonic, slee
                 return None
             if unit.operation == "parity_verify" and proc.returncode == ParityMismatch.code:
                 # A child exit code alone cannot establish a comparison failure.
-                dispatch(resolve(unit, lambda ref: sources[_digest(ref)]))
+                dispatch(resolve_leaf(unit, lambda ref: sources[_daemon_digest(ref)]))
             if proc.returncode:
                 raise EncoderFailure("encoder failed", proc.returncode)
             now = clock()
@@ -454,7 +454,7 @@ class Regrade(Exception):
 
 class WorkerDaemon:
     def __init__(self, client, profile, guard, cache, *, allowed_local_roots=(), clock=time.monotonic,
-                 sleep_fn=time.sleep, child=run_child, encoder_fn=reference_encode, stop_event=None, beat_interval_s=15,
+                 sleep_fn=time.sleep, child=run_worker_child, encoder_fn=reference_encode, stop_event=None, beat_interval_s=15,
                  signing_key: bytes | None = None):
         if signing_key is not None:
             check.require(type(signing_key) is bytes and len(signing_key) == 32, "invalid Ed25519 seed")
@@ -467,7 +467,7 @@ class WorkerDaemon:
         self.transport = dict(client=client, allowed_local_roots=allowed_local_roots)
         self.clock, self.sleep, self.child = clock, sleep_fn, child
         self.stop, self.encoder = stop_event or Event(), encoder_fn
-        self._busy_beat = self.beat_interval = number(beat_interval_s, positive=True)
+        self._busy_beat = self.beat_interval = federated_number(beat_interval_s, positive=True)
         self._last_beat = float("-inf")
         self._busy = False
 
@@ -546,14 +546,14 @@ class WorkerDaemon:
             start, hit, sources = self.clock(), False, {}
             try:
                 heartbeat()
-                for ref in _sources(unit):
+                for ref in _daemon_sources(unit):
                     if ref == unit.sidecar:
                         data, hit = self.cache.get(ref, **self.transport)
                     else:
                         data = read_source(ref, **self.transport)
-                    sources[_digest(ref)] = data
+                    sources[_daemon_digest(ref)] = data
                     heartbeat()
-                inputs = resolve(unit, lambda ref: sources[_digest(ref)])
+                inputs = resolve_leaf(unit, lambda ref: sources[_daemon_digest(ref)])
                 fetch = self.clock() - start
                 result = self._run(unit, heartbeat=heartbeat, sources=sources, walltime_s=grant.unit_walltime_s,
                                    on_pid=pids.append)
@@ -617,7 +617,7 @@ def _receipt_key(config, session):
     return seed, saved
 
 
-def _serve(config, stop):
+def _daemon_serve(config, stop):
     profile = WorkerProfile.parse(config["profile"])
     client = RelayClient(config["relay"], profile.worker_id, allow_insecure_tunnel=config.get("allow_insecure_tunnel", False))
     probe = {"nvml": NvmlProbe, "nvidia-smi": NvidiaSmiProbe,
@@ -685,7 +685,7 @@ def main():
         _owner(args.parent_pid)
         path = args.run_child_spec
         unit = WorkUnitSpec.parse(loads(path.read_bytes()))
-        inputs = resolve(unit, lambda ref: (path.parent / _digest(ref)).read_bytes())
+        inputs = resolve_leaf(unit, lambda ref: (path.parent / _daemon_digest(ref)).read_bytes())
         try:
             raw = dispatch(inputs, _encoder(args.encoder))
         except ParityMismatch:
@@ -701,7 +701,7 @@ def main():
     stop = Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
-    return _serve(loads(args.config.read_bytes()), stop)
+    return _daemon_serve(loads(args.config.read_bytes()), stop)
 
 
 if __name__ == "__main__":

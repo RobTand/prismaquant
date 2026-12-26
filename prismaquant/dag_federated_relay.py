@@ -24,7 +24,7 @@ from .file_identity import file_stat_signature
 from .staged_manifest import open_regular
 
 
-def _token(value, expected):
+def _relay_token(value, expected):
     if not isinstance(value, str) or not hmac.compare_digest(value.encode(), expected.encode()):
         raise WorkerRefused("token refused")
 
@@ -201,7 +201,7 @@ def make_server(address, backend, *, operator_token=None, blob_root, ssl_context
                 if self.path == "/v1/status":
                     if operator_token is None:
                         raise WorkerRefused("operator disabled")
-                    _token(self.header("Authorization"), "Bearer " + operator_token)
+                    _relay_token(self.header("Authorization"), "Bearer " + operator_token)
                     return self.respond(200, dict(hosts={h: asdict(c) for h, c in backend.host_capacity().items()},
                                                   efficiency=backend.summary()))
                 if self.path.startswith("/v1/blob/"):

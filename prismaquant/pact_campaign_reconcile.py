@@ -1810,7 +1810,7 @@ def _fleet_backend(stack, local, profile, state_dir, *, dry_run=False):
     if state_dir is None and "federated" not in profile:
         return local
     from .dag_federated_backend import CompositeFleetBackend, FederatedPullBackend, local_state_dir
-    from .dag_federated_protocol import number
+    from .dag_federated_protocol import federated_number
     from .dag_federated_verify import AsymmetricVerifier
 
     options = dict(check.mapping(profile.get("federated", {}), where="execution.federated"))
@@ -1818,7 +1818,7 @@ def _fleet_backend(stack, local, profile, state_dir, *, dry_run=False):
     require(options.keys() <= times | {"state_dir", "blob_root", "max_body_bytes", "max_unit_failures",
                                       "fail_pinned_on_yield", "relay"}, "unknown execution.federated setting")
     for name in times & options.keys():
-        number(options[name], positive=name == "lease_s")
+        federated_number(options[name], positive=name == "lease_s")
     require(type(options.get("fail_pinned_on_yield", False)) is bool, "fail_pinned_on_yield must be a boolean")
     check.integer(options.get("max_unit_failures", 3), where="max_unit_failures", minimum=1)
     cap = check.integer(options.setdefault("max_body_bytes", 16 << 20), where="max_body_bytes", minimum=1)

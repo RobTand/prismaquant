@@ -16,7 +16,7 @@ import time
 
 from .dag_federated_protocol import (
     HMAC, CanaryChallenge, CapabilityTier as Tier, LeaseGrant, WorkerProfile, WorkUnitSpec, check, codec, loads,
-    WorkerRefused, check_ed25519_public_key, number, worker_name,
+    WorkerRefused, check_ed25519_public_key, federated_number, worker_name,
 )
 from .dag_federated_verify import AsymmetricVerifier, CanaryQualifier, VerificationVerdict, minimum_completion_bytes
 from .dag_protocol import (
@@ -76,7 +76,7 @@ def batch_argv(units, *, transferable=True, receipt_path=None):
     return _bounded((SCHEMA, codec.encoded(doc).decode()))
 
 
-def _request(spec):
+def _batch_request(spec):
     argv = _bounded(spec.argv)
     check.require(len(argv) in (2, 5) and argv[0] == SCHEMA, "expected pull batch")
     if len(argv) == 2:
@@ -161,7 +161,7 @@ class FederatedPullBackend:
         self.root = local_state_dir(state_dir)
         self.max_failures = check.integer(max_unit_failures, where="failure limit", minimum=1)
         self.max_body_bytes = check.integer(max_body_bytes, where="body cap", minimum=1)
-        self.hold = number(affinity_hold_s)
+        self.hold = federated_number(affinity_hold_s)
         self.yield_failure = getattr(FailureClass, "HOST_YIELD", None) if fail_pinned_on_yield else None
         self.retryable = {FailureClass.TRANSIENT_INFRA}
         if self.yield_failure:
@@ -171,10 +171,10 @@ class FederatedPullBackend:
         self.clock, self.lock = clock, RLock()
         self.verifier = verifier or AsymmetricVerifier(blob_root=blob_root or self.root / "blobs")
         self.qualifier = qualifier or CanaryQualifier(clock=clock)
-        self.lease_s, self.pause = number(lease_s, positive=True), number(yield_pause_s)
-        self.ratio = number(hedge_completion_ratio, positive=True)
+        self.lease_s, self.pause = federated_number(lease_s, positive=True), federated_number(yield_pause_s)
+        self.ratio = federated_number(hedge_completion_ratio, positive=True)
         check.require(self.ratio <= 1, "invalid hedge ratio")
-        self.minimum, self.factor = number(hedge_min_elapsed_s), number(hedge_slow_factor, positive=True)
+        self.minimum, self.factor = federated_number(hedge_min_elapsed_s), federated_number(hedge_slow_factor, positive=True)
         self.db = sqlite3.connect(self.root / "federated.db", check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.sql = self.db.execute
@@ -363,7 +363,7 @@ class FederatedPullBackend:
         token = secrets.token_urlsafe(32)
         self.sql("UPDATE invites SET used=1 WHERE worker_id=?", (host,))
         self.sql("INSERT INTO invites VALUES(?,?,?,0)",
-                 (bytes_sha256hex(token.encode()), host, self.clock() + number(ttl, positive=True)))
+                 (bytes_sha256hex(token.encode()), host, self.clock() + federated_number(ttl, positive=True)))
         return token
 
     @transaction
@@ -460,7 +460,7 @@ class FederatedPullBackend:
         self._set_profile(old)
         self.sql("UPDATE workers SET busy=?,yielded=yielded AND ? WHERE host=?", (user_active, user_active, host))
         if free_vram_gib is not None:
-            self.sql("UPDATE workers SET free=? WHERE host=?", (min(number(free_vram_gib), old.vram_gib), host))
+            self.sql("UPDATE workers SET free=? WHERE host=?", (min(federated_number(free_vram_gib), old.vram_gib), host))
         check.require(type(lease_ids) in (list, tuple), "invalid leases")
         for lease in lease_ids:
             check.string(lease, where="lease")
@@ -512,7 +512,7 @@ class FederatedPullBackend:
 
     @transaction
     def validate_record(self, spec, record, after):
-        _request(spec)
+        _batch_request(spec)
         row = self._one("SELECT request FROM jobs WHERE sid=?", record.submission_id)
         check.require(row and row[0] == codec.encoded([asdict(spec), after]), "changed federated request")
 
@@ -530,7 +530,7 @@ class FederatedPullBackend:
         pinned = req.placement.startswith("host:")
         check.require(req.nodes == 1 and req.gpus == 0 and (req.placement in POOLS or
                       pinned and "," not in req.placement and req.placement != "host:" + POOL), "invalid pull host")
-        path, digest = _request(spec)
+        path, digest = _batch_request(spec)
         doc = loads(spec.argv[1])
         check.require(set(doc) - {"receipt_path"} == {"units", "transferable"} and type(doc["transferable"]) is bool
                       and type(doc["units"]) is list and doc["units"], "invalid pull batch")
@@ -919,7 +919,7 @@ class FederatedPullBackend:
         data = receipt.payload()
         del data["worker_id"]
         if upload_s is not None:
-            data["upload_s"] = number(upload_s)
+            data["upload_s"] = federated_number(upload_s)
         self._event(host, "completed", hedge=bool(pull["hedge"]), sid=pull["sid"], locality=profile.locality,
                     power_envelope_w=profile.power_envelope_w, encoder_backend=profile.encoder_backend, **data)
         return replace(verdict, accepted=True, reason="verified", cross_check_required=False)
