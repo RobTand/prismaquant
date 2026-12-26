@@ -19,12 +19,87 @@ class CalibrationStatistics(NamedTuple):
     max_abs: dict[str, float]
 
 
+from .calibration_replicas import (  # noqa: F401 -- shared leaf module
+    ReplicaStop,
+    ReplicaStopped,
+    _caller_modes,
+    check_replicas,
+    fp32_gram,
+    replica_devices,
+    replica_windows,
+    scratch_shares,
+)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def capture_replicated_statistics(replicas, targets, tokens, max_rows: int, *, want_hessian: bool = False,
+                                  profile=None, shared_packed_inputs: bool = False) -> CalibrationStatistics:
+    """``capture_activation_statistics`` over N ``(model, device)`` replicas, bit for bit.
+
+    Each replica runs whole original batches. The batch Grams add in batch order: the serial FP32 left fold. A second
+    visit in one forward would add inside the batch first, so it is refused."""
+    from contextlib import closing
+    import torch
+
+    devices = check_replicas([model for model, _ in replicas], [device for _, device in replicas])
+
+    def capture(replica, batch):
+        visits = {}
+
+        def once(names, _rows):
+            visits[names] = visits.get(names, 0) + 1
+            if visits[names] > 1:
+                raise RuntimeError(f"replicated calibration needs one visit per forward, not another of {names[0]}")
+        model, device = replica
+        return capture_activation_statistics(model, targets, [batch], max_rows, device, want_hessian=want_hessian,
+                                             profile=profile, shared_packed_inputs=shared_packed_inputs,
+                                             row_consumer=once, allow_unobserved=True)
+
+    chunks, hessians = {name: [] for name in targets}, dict.fromkeys(targets)
+    counts, maxima = dict.fromkeys(targets, 0), dict.fromkeys(targets, 0.0)
+    with closing(replica_windows(capture, tokens, replicas, devices)) as parts:
+        for part in parts:
+            for name in targets:
+                room = max_rows - sum(map(len, chunks[name]))
+                if room > 0 and part.rows[name] is not None:
+                    chunks[name].append(part.rows[name][:room])
+                if want_hessian and (gram := part.hessians[name]) is not None:
+                    hessians[name] = gram if hessians[name] is None else hessians[name].add_(gram)
+                counts[name] += part.token_counts[name]
+                maxima[name] = max(maxima[name], part.max_abs[name])
+            part = gram = None  # The next window must not start beside this result.
+    _require_observed([name for name in targets if not counts[name]], replicas[0][0])
+    return CalibrationStatistics({name: torch.cat(rows) if rows else None for name, rows in chunks.items()},
+                                 hessians if want_hessian else {}, counts, maxima)
+
+
+def _require_observed(names, model):
+    packed = set(names) - dict(model.named_modules()).keys() if names else ()
+    if packed:
+        raise RuntimeError(
+            "packed campaign units have no routed calibration rows: "
+            f"{sorted(packed)}; refusing a shared-Hessian or weight-only fallback")
+
+
 def capture_activation_statistics(model, targets, tokens, max_rows: int, device,
                          *, want_hessian: bool = False, profile=None,
                          boundary_consumer=None, forward_batch=None, resource_check=None,
                          shared_packed_inputs: bool = False, on_forwards_complete=None,
                          expected_shared_input_groups=None, row_consumer=None,
-                         direct_input=False) -> CalibrationStatistics:
+                         direct_input=False, allow_unobserved=False) -> CalibrationStatistics:
     """One model forward per batch, for dense and declared packed projections.
 
     Returns ``(rows, hessians, token_counts, max_abs)``. Counts describe every
@@ -35,6 +110,7 @@ def capture_activation_statistics(model, targets, tokens, max_rows: int, device,
     owned output tensors before propagating; integer row observations remain
     available for diagnostics. The default performs no additional checks.
     With ``direct_input``, the forward returns the input of the single target.
+    ``allow_unobserved`` is for one batch of a draw: the whole draw checks its routed units.
     ``on_forwards_complete()`` is an optional source-lifecycle boundary after
     every original forward, hook removal and release of local packed weight
     views. It runs before CPU output materialization, within failure cleanup.
@@ -141,7 +217,7 @@ def capture_activation_statistics(model, targets, tokens, max_rows: int, device,
         if want_hessian:
             # Every row, before any cap: see the docstring.
             f32 = flat.to(dtype=torch.float32)
-            gram = f32.t() @ f32
+            gram = fp32_gram(f32)
             if hess[name] is None:
                 hess[name] = gram
             else:
@@ -290,15 +366,13 @@ def capture_activation_statistics(model, targets, tokens, max_rows: int, device,
             packed_collector = None
             inventory = by_name = selected_by_module = parents = None
             member = selected = unique = consume_packed = None
-    unobserved = [name for name, count in routed_seen.items() if not count]
+    unobserved = [] if allow_unobserved else [name for name, count in routed_seen.items() if not count]
     if unobserved:
         if shared_packed_inputs or on_forwards_complete is not None:
             store.clear()
             hess.clear()
             amax.clear()
-        raise RuntimeError(
-            "packed campaign units have no routed calibration rows: "
-            f"{sorted(unobserved)}; refusing a shared-Hessian or weight-only fallback")
+        _require_observed(unobserved, model)
     # All forwards are complete. Keep integer `seen` available to failure
     # diagnostics, but never pin a partial capture through this traceback.
     rows, hessians = {}, {}

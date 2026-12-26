@@ -92,7 +92,21 @@ def held_out_metrics(metrics, weights, scope, name, *, student=True):
                 f"{name}: inconsistent completion and prompt KL diagnostics")
 
 
+def _read_arm(record):
+    """One frozen arm and its resident census, or the exception that the census must raise at its own check."""
+    from .pact_campaign_io import pin, read_pin
+
+    base, ref = record
+    arm = read_pin(base, ref)
+    try:
+        census = read_pin(pin(base, ref).path.parent, arm["resident"])
+    except Exception as error:
+        return arm, error
+    return arm, census
+
+
 def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
+    from .pact_stage2_affine import read_ahead
     from .pact_campaign_gold import campaign_export_metadata, matches_serving_scope, payload_accounting, serving_ranks, verify_teacher
     from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_bytes, read_pin, read_tensors, require, receipt_trace_digests, recorded_trace_digests, write
 
@@ -112,12 +126,14 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     require(sources[default]["prices"] == spec["prices"] and sources[default]["frontier_summary"] == spec["frontier_summary"],
             "selection prices differ from the default tier")
     tiers = {}
-    for tier, source in sources.items():
-        tier_solved = read_pin(frontier_base or base, source["frontier_summary"])
-        tier_priced = read_pin(frontier_base or base, source["prices"])
-        require(tier_priced["scope_digest"] == scope.digest()
-                and tier_priced["schedule"]["sha256"] == tier_solved["inputs"]["schedule"]["sha256"], "different price schedule")
-        tiers[tier] = tier_priced, tier_solved, pin(frontier_base or base, source["frontier_summary"]).path.parent
+    tier_base = frontier_base or base
+    pairs = ([source["frontier_summary"], source["prices"]] for source in sources.values())
+    with read_ahead(lambda ref: read_pin(tier_base, ref), pairs) as takes:
+        for (tier, source), take in zip(sources.items(), takes):
+            tier_solved, tier_priced = take(0), take(1)
+            require(tier_priced["scope_digest"] == scope.digest()
+                    and tier_priced["schedule"]["sha256"] == tier_solved["inputs"]["schedule"]["sha256"], "different price schedule")
+            tiers[tier] = tier_priced, tier_solved, pin(tier_base, source["frontier_summary"]).path.parent
     priced, solved, stage3 = tiers[default]
     bound_inputs = ("receipt", "plan_inputs", "topology", "image", "runtime_contract")
     require(all(p["members"] == priced["members"] and all(p["inputs"].get(k) == priced["inputs"].get(k) for k in bound_inputs)
@@ -165,161 +181,163 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     rows, arms = {}, {}
     controls = []
     promoted = 0
-    for ref in spec["arms"]:
-        arm = read_pin(base, ref)
-        arm_dir = pin(base, ref).path.parent
-        name = campaign_label(arm["arm_name"])
-        require(name not in rows and arm["verdict"] == "pass" and (name in arm_tiers) == (default is not None)
-                and arm_tiers.get(name) in tiers, f"duplicate, failed or untiered arm {name}")
-        priced, solved, stage3 = tiers[arm_tiers.get(name)]
-        arms[name] = arm
-        metrics = arm["metrics"]
-        weights = window_weights(metrics, gate_scope, name)
-        require(arm["stage2_scope_digest"] == scope.digest()
-                and matches_serving_scope(arm["runtime"], scope, plan or None)
-                and recorded_trace_digests(metrics) == binding
-                and metrics["gate_ids_sha256"] == gate and metrics["teacher_logits_sha256"] == teacher_sha
-                and metrics["kl_tail_domain"] == "sequence" and metrics["kl_max"] == max(metrics["kl_per_sample"])
-                and len(metrics["kl_per_sample"]) == len(weights)
-                and metrics["eval_window_count"] == teacher["metrics"]["eval_window_count"]
-                and arm["native_dispatches"] > 0 and arm["fallback_dispatches"] == 0,
-                f"{name}: runtime, dispatch or held-out sequence KL differs")
-        held_out_metrics(metrics, weights, gate_scope, name)
-        census = read_pin(arm_dir, arm["resident"])
-        unique = set()
-        totals = Counter()
-        for backing in census["backings"]:
-            key = backing["rank"], backing["backing"]
-            require(key not in unique and 0 <= key[0] < scope.tensor_parallel and backing["byte_count"] > 0,
-                    f"{name}: invalid resident backing {key}")
-            unique.add(key)
-            totals[key[0]] += backing["byte_count"]
-        resident = [totals[rank] for rank in range(scope.tensor_parallel)]
-        artifact = arm["artifact"]
-        wire, bpp = payload_accounting(plan, priced, artifact["container_bytes"])
-        require(arm["resident_bytes"] == census["resident_bytes"] == sum(resident) and all(resident)
-                and arm["resident_delta_bytes"] == census["resident_delta_bytes"] == 0
-                and arm["unmatched_or_missing_native_dispatches"] == 0
-                and artifact["exported_wire_sha256"] == codec.sha256(artifact["wire_digests"])
-                and artifact["wire_bytes"] == wire,
-                f"{name}: resident or wire evidence differs")
-        fixed = priced["fixed_frames"]
-        require(artifact["quantizable_params"] == priced["quantizable_params"]
-                and all(artifact["container_bytes"].get(m) == size for m, size in fixed.items())
-                and artifact["payload_bpp"] == bpp,
-                f"{name}: quantizable bits-per-parameter basis differs")
-        row = {"label": name, "bpp": artifact["payload_bpp"], "kl": metrics["kl_mean"],
-               **{key: metrics[key] for key in ("kl_stderr", "kl_max", "kl_p95", "kl_p99", "ppl")}}
-        if not historical:
-            row["quantizable_params"] = artifact["quantizable_params"]
-        if "plan_inputs" in priced["inputs"]:
-            measured = read_pin(arm_dir, arm["assignment"])
-            require(measured.keys() == roles.keys() and artifact["assignment_sha256"] == codec.sha256(measured),
-                    f"{name}: served assignment differs")
-            from .pact_campaign_plan import assignment_tag
-            candidates = {m: assignment_tag([measured[u] for u in units]) for m, units in priced["members"].items()}
-            if historical:
-                for key, op in scope.operators.items():
-                    if op.family == "stock":
-                        continue
-                    module, = op.modules
-                    if module in fixed or candidates[module] == op.candidate(op.reference_rungs[0]):
-                        checks = priced["cell_launch_agreement"][key]
-                        require(all(checks[p]["agreement"]["agrees"] is True and not checks[p]["problems"] for p in scope.phases),
-                                f"{name}: missing qualified cell for {key}")
+    with read_ahead(_read_arm, ([(base, ref)] for ref in spec["arms"])) as arm_takes:
+        for ref, take in zip(spec["arms"], arm_takes):
+            arm, census = take(0)
+            arm_dir = pin(base, ref).path.parent
+            name = campaign_label(arm["arm_name"])
+            require(name not in rows and arm["verdict"] == "pass" and (name in arm_tiers) == (default is not None)
+                    and arm_tiers.get(name) in tiers, f"duplicate, failed or untiered arm {name}")
+            priced, solved, stage3 = tiers[arm_tiers.get(name)]
+            arms[name] = arm
+            metrics = arm["metrics"]
+            weights = window_weights(metrics, gate_scope, name)
+            require(arm["stage2_scope_digest"] == scope.digest()
+                    and matches_serving_scope(arm["runtime"], scope, plan or None)
+                    and recorded_trace_digests(metrics) == binding
+                    and metrics["gate_ids_sha256"] == gate and metrics["teacher_logits_sha256"] == teacher_sha
+                    and metrics["kl_tail_domain"] == "sequence" and metrics["kl_max"] == max(metrics["kl_per_sample"])
+                    and len(metrics["kl_per_sample"]) == len(weights)
+                    and metrics["eval_window_count"] == teacher["metrics"]["eval_window_count"]
+                    and arm["native_dispatches"] > 0 and arm["fallback_dispatches"] == 0,
+                    f"{name}: runtime, dispatch or held-out sequence KL differs")
+            held_out_metrics(metrics, weights, gate_scope, name)
+            if isinstance(census, Exception):
+                raise census
+            unique = set()
+            totals = Counter()
+            for backing in census["backings"]:
+                key = backing["rank"], backing["backing"]
+                require(key not in unique and 0 <= key[0] < scope.tensor_parallel and backing["byte_count"] > 0,
+                        f"{name}: invalid resident backing {key}")
+                unique.add(key)
+                totals[key[0]] += backing["byte_count"]
+            resident = [totals[rank] for rank in range(scope.tensor_parallel)]
+            artifact = arm["artifact"]
+            wire, bpp = payload_accounting(plan, priced, artifact["container_bytes"])
+            require(arm["resident_bytes"] == census["resident_bytes"] == sum(resident) and all(resident)
+                    and arm["resident_delta_bytes"] == census["resident_delta_bytes"] == 0
+                    and arm["unmatched_or_missing_native_dispatches"] == 0
+                    and artifact["exported_wire_sha256"] == codec.sha256(artifact["wire_digests"])
+                    and artifact["wire_bytes"] == wire,
+                    f"{name}: resident or wire evidence differs")
+            fixed = priced["fixed_frames"]
+            require(artifact["quantizable_params"] == priced["quantizable_params"]
+                    and all(artifact["container_bytes"].get(m) == size for m, size in fixed.items())
+                    and artifact["payload_bpp"] == bpp,
+                    f"{name}: quantizable bits-per-parameter basis differs")
+            row = {"label": name, "bpp": artifact["payload_bpp"], "kl": metrics["kl_mean"],
+                   **{key: metrics[key] for key in ("kl_stderr", "kl_max", "kl_p95", "kl_p99", "ppl")}}
+            if not historical:
+                row["quantizable_params"] = artifact["quantizable_params"]
+            if "plan_inputs" in priced["inputs"]:
+                measured = read_pin(arm_dir, arm["assignment"])
+                require(measured.keys() == roles.keys() and artifact["assignment_sha256"] == codec.sha256(measured),
+                        f"{name}: served assignment differs")
+                from .pact_campaign_plan import assignment_tag
+                candidates = {m: assignment_tag([measured[u] for u in units]) for m, units in priced["members"].items()}
+                if historical:
+                    for key, op in scope.operators.items():
+                        if op.family == "stock":
+                            continue
+                        module, = op.modules
+                        if module in fixed or candidates[module] == op.candidate(op.reference_rungs[0]):
+                            checks = priced["cell_launch_agreement"][key]
+                            require(all(checks[p]["agreement"]["agrees"] is True and not checks[p]["problems"] for p in scope.phases),
+                                    f"{name}: missing qualified cell for {key}")
+                if arm["kind"] == "uniform":
+                    require(any(e["format_by_block"] == candidates and e["wire_bytes"] == artifact["wire_bytes"]
+                                and e["resident_by_rank"] == resident for e in priced["uniform_endpoints"].values()),
+                            f"{name}: control differs from measured uniform endpoint")
+                elif historical:
+                    require(arm.get("tessera_serving_scope"), f"{name}: missing serving scope")
+            require(arm["kind"] in ("pact", "uniform"), f"{name}: unknown arm kind")
+            served = arm
+            if arm["kind"] == "pact":
+                replay = arm["replay"]
+                require(replay["case"] in solved["cases"], f"{name}: case not in its tier's frontier")
+                case = solved["cases"][replay["case"]]
+                proposal = case["points"][replay["point_id"]]["proposal"]
+                receipt = arm["promotion_receipt"]
+                served = read_pin(arm_dir, receipt)
+                require(served["live_resident_bytes"] == resident and served["native_dispatches"] == arm["native_dispatches"]
+                        and served["scope_digest"] == scope.digest() and served["assignment_sha256"] == artifact["assignment_sha256"],
+                        f"{name}: receipt differs from the served arm")
+            if not historical:
+                from .pact_campaign_gold import dispatch_labels, kl_head_module, workload_evidence, priced_workload, workload_phases
+                from .pact_campaign_plan import deployed, dispatched_modules, sidecar_formats
+                from .pact_campaign_prices import priced_frame_identities
+                from .pact_checkpoint_files import require_priced_alphabets, require_sidecar_frames
+                require(served.get("workload_dispatch_sha256"), f"{name}: missing served workload coverage")
+                manifest_path = artifact["manifest"]["path"]
+                require(Path(manifest_path).name == manifest_path, f"{name}: manifest must be beside the served arm")
+                manifest = read_pin(arm_dir, artifact["manifest"])
+                modules, measured = deployed(plan, read_pin(price_root, inputs["topology"]), manifest,
+                                             unified_memory=priced.get("unified_memory"))
+                require(all(info.get("container_bytes") == artifact["container_bytes"].get(m) for m, info in modules.items()
+                            if "container_bytes" in info) and codec.sha256(measured) == artifact["assignment_sha256"], f"{name}: workload manifest differs")
+                shared = require_priced_alphabets(priced, modules, manifest, digests=artifact["wire_digests"])
+                require({k: artifact[k] for k in ("shared_alphabets", "shared_alphabet_bytes") if k in artifact} == shared,
+                        f"{name}: served shared alphabets differ")
+                from .pact_embedding import module_carry_bytes, verify_lookup_storage
+                verify_lookup_storage(plan, measured, census["backings"], priced.get("unified_memory"),
+                                      carry_blob_bytes_by_rank=module_carry_bytes(modules.get(emb.get("owner"), {})))
+                require_sidecar_frames(priced, {m: modules[m] for m in sidecar_formats(plan, modules)}, artifact["wire_digests"])
+                dispatched = dispatched_modules(plan, modules)
+                labels = dispatch_labels({m: info["format"] for m, info in dispatched.items()}, scope.tensor_parallel)
+                phases = tuple(scope.phases)
+                if arm["kind"] == "pact":
+                    frontier = read_pin(stage3, case["frontier"])
+                    require(frontier["receipt_sha256"] == receipt_ref["sha256"], f"{name}: different workload receipt")
+                    phases = workload_phases(frontier, scope)
+                head = kl_head_module(modules, plan)
+                head_name = head[0] if head else None
+                dispatch_scope, launches = priced_workload(scope, priced, modules, labels, table, image, head_name)
+                expected = workload_evidence(phases, protocol["gate_phases"], dispatch_scope, dispatched, labels, launches, head=head_name)
+                token_count = gate_ids.shape[1] if head else None
+                verify_workload_dispatch(served, artifact, gate, expected, labels, metrics["eval_window_count"], head=head,
+                                         frames_sha256=codec.sha256(priced_frame_identities(priced, modules)),
+                                         token_count=token_count, scope=dispatch_scope, launches=launches, image=image, table=table,
+                                         plan=plan)
+                if arm["kind"] == "pact":
+                    platforms = {record[-1] for phase in expected.values() for rank in phase["ranks"] for record in rank.values()}
+                    require(len(platforms) == 1, f"{name}: expected one workload platform")
+                    export = campaign_export_metadata(scope, plan=plan, image=image, platform=platforms.pop(),
+                                                      modules=modules, assignment=measured, manifest=manifest)
+                    require(arm.get("tessera_serving_scope") == export["tessera_serving_scope"],
+                            f"{name}: serving scope differs from the verified workload")
+                    require(arm.get("hessian") == export.get("tessera_hessian"),
+                            f"{name}: Hessian differs from the deployed manifest")
             if arm["kind"] == "uniform":
-                require(any(e["format_by_block"] == candidates and e["wire_bytes"] == artifact["wire_bytes"]
-                            and e["resident_by_rank"] == resident for e in priced["uniform_endpoints"].values()),
-                        f"{name}: control differs from measured uniform endpoint")
-            elif historical:
-                require(arm.get("tessera_serving_scope"), f"{name}: missing serving scope")
-        require(arm["kind"] in ("pact", "uniform"), f"{name}: unknown arm kind")
-        served = arm
-        if arm["kind"] == "pact":
-            replay = arm["replay"]
-            require(replay["case"] in solved["cases"], f"{name}: case not in its tier's frontier")
-            case = solved["cases"][replay["case"]]
-            proposal = case["points"][replay["point_id"]]["proposal"]
-            receipt = arm["promotion_receipt"]
-            served = read_pin(arm_dir, receipt)
-            require(served["live_resident_bytes"] == resident and served["native_dispatches"] == arm["native_dispatches"]
-                    and served["scope_digest"] == scope.digest() and served["assignment_sha256"] == artifact["assignment_sha256"],
-                    f"{name}: receipt differs from the served arm")
-        if not historical:
-            from .pact_campaign_gold import dispatch_labels, kl_head_module, workload_evidence, priced_workload, workload_phases
-            from .pact_campaign_plan import deployed, dispatched_modules, sidecar_formats
-            from .pact_campaign_prices import priced_frame_identities
-            from .pact_checkpoint_files import require_priced_alphabets, require_sidecar_frames
-            require(served.get("workload_dispatch_sha256"), f"{name}: missing served workload coverage")
-            manifest_path = artifact["manifest"]["path"]
-            require(Path(manifest_path).name == manifest_path, f"{name}: manifest must be beside the served arm")
-            manifest = read_pin(arm_dir, artifact["manifest"])
-            modules, measured = deployed(plan, read_pin(price_root, inputs["topology"]), manifest,
-                                         unified_memory=priced.get("unified_memory"))
-            require(all(info.get("container_bytes") == artifact["container_bytes"].get(m) for m, info in modules.items()
-                        if "container_bytes" in info) and codec.sha256(measured) == artifact["assignment_sha256"], f"{name}: workload manifest differs")
-            shared = require_priced_alphabets(priced, modules, manifest, digests=artifact["wire_digests"])
-            require({k: artifact[k] for k in ("shared_alphabets", "shared_alphabet_bytes") if k in artifact} == shared,
-                    f"{name}: served shared alphabets differ")
-            from .pact_embedding import module_carry_bytes, verify_lookup_storage
-            verify_lookup_storage(plan, measured, census["backings"], priced.get("unified_memory"),
-                                  carry_blob_bytes_by_rank=module_carry_bytes(modules.get(emb.get("owner"), {})))
-            require_sidecar_frames(priced, {m: modules[m] for m in sidecar_formats(plan, modules)}, artifact["wire_digests"])
-            dispatched = dispatched_modules(plan, modules)
-            labels = dispatch_labels({m: info["format"] for m, info in dispatched.items()}, scope.tensor_parallel)
-            phases = tuple(scope.phases)
-            if arm["kind"] == "pact":
-                frontier = read_pin(stage3, case["frontier"])
-                require(frontier["receipt_sha256"] == receipt_ref["sha256"], f"{name}: different workload receipt")
-                phases = workload_phases(frontier, scope)
-            head = kl_head_module(modules, plan)
-            head_name = head[0] if head else None
-            dispatch_scope, launches = priced_workload(scope, priced, modules, labels, table, image, head_name)
-            expected = workload_evidence(phases, protocol["gate_phases"], dispatch_scope, dispatched, labels, launches, head=head_name)
-            token_count = gate_ids.shape[1] if head else None
-            verify_workload_dispatch(served, artifact, gate, expected, labels, metrics["eval_window_count"], head=head,
-                                     frames_sha256=codec.sha256(priced_frame_identities(priced, modules)),
-                                     token_count=token_count, scope=dispatch_scope, launches=launches, image=image, table=table,
-                                     plan=plan)
-            if arm["kind"] == "pact":
-                platforms = {record[-1] for phase in expected.values() for rank in phase["ranks"] for record in rank.values()}
-                require(len(platforms) == 1, f"{name}: expected one workload platform")
-                export = campaign_export_metadata(scope, plan=plan, image=image, platform=platforms.pop(),
-                                                  modules=modules, assignment=measured, manifest=manifest)
-                require(arm.get("tessera_serving_scope") == export["tessera_serving_scope"],
-                        f"{name}: serving scope differs from the verified workload")
-                require(arm.get("hessian") == export.get("tessera_hessian"),
-                        f"{name}: Hessian differs from the deployed manifest")
-        if arm["kind"] == "uniform":
-            assignment = read_pin(arm_dir, arm["assignment"])
-            require(assignment.keys() == roles.keys(), f"{name}: control population differs")
-            from .pact_campaign_plan import manifest_format
-            if historical:
-                ref = artifact["manifest"]
-                evidence_ref = next((v for k,v in evidence.items() if k.startswith("manifest/") and v["sha256"] == ref["sha256"]), None)
-                manifest = read_pin(receipt_root, evidence_ref) if evidence_ref else read_pin(arm_dir, ref)
-            uniform = {manifest_format(info)[0] for info in (manifest["modules"] if historical else dispatched).values()}
-            require({f for n, f in assignment.items() if n != emb.get("owner")} <= uniform, f"{name}: control differs from served formats")
-            row.update(uniform_control_standing(uniform, priced.get("allowed_formats"), historical=historical, name=name))
-            digest = assignment_serialization_sha256(assignment)
-            require(artifact["assignment_sha256"] == codec.sha256(assignment),
-                    f"{name}: control export differs")
-            rows[name] = row | {"path": str(pin(arm_dir, arm["assignment"]).path), "assignment_sha256": digest,
-                                "bpp_scope": PACT_V2_PAYLOAD_BPP_SCOPE}
-            controls.append(rows[name])
-            continue
-        path = output / name / "admitted.json"
-        path.parent.mkdir(parents=True)
-        admit_served_pact_v2_proposal(pin(stage3, proposal).path, pin(arm_dir, receipt).path, path,
-            proposal_config_sha256=proposal["sha256"], served_validation_receipt_sha256=receipt["sha256"],
-            frontier=pin(stage3, case["frontier"]).path, frontier_sha256=case["frontier"]["sha256"],
-            expected_teacher_sha256=teacher_sha, expected_runtime_contract_sha256=scope.contract_sha256,
-            expected_exported_wire_sha256=artifact["exported_wire_sha256"], max_resident_delta_bytes=0,
-            tessera_hessian=arm.get("hessian"), tessera_serving_scope=arm.get("tessera_serving_scope"))
-        admitted = build_validated_frontier_row(path, label=name, expected_receipt_sha256=receipt["sha256"])
-        require(all(admitted.get(key) == value for key, value in row.items()), f"{name}: served metrics differ")
-        rows[name] = admitted | {"path": str(path.relative_to(output))}
-        promoted += 1
+                assignment = read_pin(arm_dir, arm["assignment"])
+                require(assignment.keys() == roles.keys(), f"{name}: control population differs")
+                from .pact_campaign_plan import manifest_format
+                if historical:
+                    ref = artifact["manifest"]
+                    evidence_ref = next((v for k,v in evidence.items() if k.startswith("manifest/") and v["sha256"] == ref["sha256"]), None)
+                    manifest = read_pin(receipt_root, evidence_ref) if evidence_ref else read_pin(arm_dir, ref)
+                uniform = {manifest_format(info)[0] for info in (manifest["modules"] if historical else dispatched).values()}
+                require({f for n, f in assignment.items() if n != emb.get("owner")} <= uniform, f"{name}: control differs from served formats")
+                row.update(uniform_control_standing(uniform, priced.get("allowed_formats"), historical=historical, name=name))
+                digest = assignment_serialization_sha256(assignment)
+                require(artifact["assignment_sha256"] == codec.sha256(assignment),
+                        f"{name}: control export differs")
+                rows[name] = row | {"path": str(pin(arm_dir, arm["assignment"]).path), "assignment_sha256": digest,
+                                    "bpp_scope": PACT_V2_PAYLOAD_BPP_SCOPE}
+                controls.append(rows[name])
+                continue
+            path = output / name / "admitted.json"
+            path.parent.mkdir(parents=True)
+            admit_served_pact_v2_proposal(pin(stage3, proposal).path, pin(arm_dir, receipt).path, path,
+                proposal_config_sha256=proposal["sha256"], served_validation_receipt_sha256=receipt["sha256"],
+                frontier=pin(stage3, case["frontier"]).path, frontier_sha256=case["frontier"]["sha256"],
+                expected_teacher_sha256=teacher_sha, expected_runtime_contract_sha256=scope.contract_sha256,
+                expected_exported_wire_sha256=artifact["exported_wire_sha256"], max_resident_delta_bytes=0,
+                tessera_hessian=arm.get("hessian"), tessera_serving_scope=arm.get("tessera_serving_scope"))
+            admitted = build_validated_frontier_row(path, label=name, expected_receipt_sha256=receipt["sha256"])
+            require(all(admitted.get(key) == value for key, value in row.items()), f"{name}: served metrics differ")
+            rows[name] = admitted | {"path": str(path.relative_to(output))}
+            promoted += 1
     require(0 < promoted < len(rows), "supply a served PACT point and a measured control")
     write(output, "validation.json", codec.encoded({"results": list(rows.values())}))
     flags = ["--validation-json", "validation.json", "--mode", spec["mode"], "--tail-veto", "kl_max",

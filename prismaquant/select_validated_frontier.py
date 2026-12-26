@@ -10,6 +10,7 @@ import math
 import os
 import statistics
 from collections.abc import Mapping, Sequence
+from itertools import groupby
 from pathlib import Path
 
 from prismaquant import format_registry as fr
@@ -1043,25 +1044,18 @@ def worst_rank_inversion(rows: Sequence[Mapping]) -> dict | None:
     sur_ranks = _rank([p["surrogate_loss"] for p in paired])
     kl_ranks = _rank([p["kl"] for p in paired])
 
-    worst = None
-    worst_gap = 0.0
-    for i in range(len(paired)):
-        for j in range(i + 1, len(paired)):
-            # Discordant: surrogate orders i,j one way, KL the other way.
-            sur_order = sur_ranks[i] - sur_ranks[j]
-            kl_order = kl_ranks[i] - kl_ranks[j]
-            if sur_order == 0.0 or kl_order == 0.0:
-                continue
-            if (sur_order > 0) == (kl_order > 0):
-                continue  # concordant, no inversion
-            gap = abs(kl_ranks[i] - kl_ranks[j])
-            if gap > worst_gap:
-                worst_gap = gap
-                worst = (i, j)
-    if worst is None:
+    # For each point, the worst partner has the highest KL rank among all points of a strictly lower surrogate rank.
+    # Of equal KL ranks keep the first point: it gives the earliest pair (i, j), the tie rule of the full scan.
+    worst, top = (0.0, 0, 0), None
+    for _, group in groupby(sorted(range(len(paired)), key=sur_ranks.__getitem__), key=sur_ranks.__getitem__):
+        group = list(group)
+        if top is not None:
+            worst = min(worst, *((kl_ranks[k] + top[0], *sorted((k, top[1]))) for k in group))
+        top = min(filter(None, (top, *((-kl_ranks[k], k) for k in group))))
+    if worst[0] == 0.0:
         return None
 
-    i, j = worst
+    worst_gap, (i, j) = -worst[0], worst[1:]
     # Order the reported pair so "better" = lower surrogate_loss (predicted best).
     a, b = (paired[i], paired[j]) if paired[i]["surrogate_loss"] <= paired[j]["surrogate_loss"] else (paired[j], paired[i])
     direction = "worse" if a["kl"] > b["kl"] else "better"

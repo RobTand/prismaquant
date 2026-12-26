@@ -2,31 +2,38 @@
 
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
 
 from . import flux_jobs as flux
+from .contract_checks import strict_json_loads
 from .dag_protocol import (
-    ExclusiveLease, FailureClass, HostCapacity, JobSpec, JobState, JobStatus, LeasePool, SubmissionId, SubmissionRecord,
-    check, eligible_hosts_for, placement_hosts_for,
+    AdmissionHold, ExclusiveLease, FailureClass, HostCapacity, JobSpec, JobState, JobStatus, LeasePool, SubmissionId, SubmissionRecord,
+    RETRYABLE, check, eligible_hosts_for, placement_hosts_for,
 )
+from .dag_telemetry import attempt_evidence
 from .digests import DIRECT_ASCII_STRICT
+from .fleet_defaults import BUILTIN_FLEET, SPARK_SHARED_GIB as _SPARK_SHARED_GIB
 from .staged_manifest import decode_document, publish_staged_json, read_document, unlink_owned
 
-_SPARK_SHARED_GIB = 36
-_CAPACITY = {c.host: c for c in (
-    HostCapacity("dl380g10", "x86_64", "x86_64", 0, 40, 128),
-    HostCapacity("celestia", "x86_64-rocm", "x86_64", 1, 6, 24, host_only=True),
-    *(HostCapacity(h, "aarch64-cuda", "aarch64", 1, 10, 108, 4, ("gb10",), shared_memory_gib=_SPARK_SHARED_GIB)
-      for h in ("sparky", "sparklina")),
-)}
+
+def fleet_capacity(fleet):
+    """The schedulable resources of a host generation. A role qualification is not a scheduler resource."""
+    return {h.host: HostCapacity(h.host, h.platform, h.platform.partition("-")[0], h.gpus, h.cores, h.memory_gib,
+                                 h.shares_per_gpu, h.exclusive_pools, h.host_only, h.shared_memory_gib, h.uma and h.gpus > 0)
+            for h in fleet.hosts}
+
+
+_CAPACITY = fleet_capacity(BUILTIN_FLEET)
 _PLATFORM = {h: c.platform for h, c in _CAPACITY.items()}
 _SPARKS = tuple(h for h, c in _CAPACITY.items() if "gb10" in c.exclusive_pools)
 WORKER_ARCH = {h: c.arch for h, c in _CAPACITY.items()}
 _RUNTIME = {"XDG_RUNTIME_DIR": "/run/user/1000"}
+_HOST_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
 
 
 def _placement(req, capacities):
@@ -43,20 +50,20 @@ def _pool_hosts(capacities, pool):
     return tuple(h for h, c in capacities.items() if c.exclusive_pools and (pool == h or pool in c.exclusive_pools))
 
 
-def worker_hosts(req, capacities=None):
+def worker_hosts(req, capacities=None, inventory=None):
     if capacities is None:
         check.require(req.nodes == 1 or req.exclusive or req.placement.startswith("host:"),
                       "multiple nodes require an exclusive pool or pinned hosts")
         # Standalone native launch translation has no controller admission budget.
-        return placement_hosts_for(req, _CAPACITY)
+        return placement_hosts_for(req, inventory or _CAPACITY)
     eligible = eligible_hosts_for(req, capacities)
     return tuple(h for h in capacities if h in eligible)
 
 
-def largest_worker_cores(req, capacities=None):
+def largest_worker_cores(req, capacities=None, inventory=None):
     """The most cores of one host that can run ``req``: live capacity when given, else the static inventory."""
-    table = _CAPACITY if capacities is None else capacities
-    return max((table[h].cores for h in worker_hosts(req, capacities)), default=1)
+    table = (inventory or _CAPACITY) if capacities is None else capacities
+    return max((table[h].cores for h in worker_hosts(req, capacities, inventory)), default=1)
 
 
 @dataclass(frozen=True)
@@ -110,12 +117,88 @@ def _campaign_verdict(result, saved, argv):
     return JobStatus(JobState.FAILED, FailureClass.UNCLASSIFIED, f"exit {code}")
 
 
+@dataclass(frozen=True)
+class GpuAdmission:
+    io_gate: Path
+    admission: Path
+    max_age_s: int
+    sparks: frozenset[str]
+
+    @classmethod
+    def from_execution(cls, execution, base, sparks=()):
+        fields = {"io_gate_path", "admission_path", "gate_max_age_s", "gated_spark_hosts"}
+        if not fields.intersection(execution):
+            return None
+        paths = [Path(base) / check.string(execution.get(k), where=k) for k in ("io_gate_path", "admission_path")]
+        extra = execution.get("gated_spark_hosts", [])
+        check.require(isinstance(extra, list), "gated_spark_hosts must be a list")
+        hosts = {check.string(h, where="gated Spark", pattern=_HOST_NAME) for h in extra}
+        age = check.integer(execution.get("gate_max_age_s", 60), where="gate_max_age_s", minimum=1)
+        return cls(*paths, age, frozenset((*sparks, *hosts, *_SPARKS)))
+
+    def verify(self, hosts, exclusive, clock, fleet_sparks=(), *, booked_gib=0, drained=()):
+        """Check both files before reporting a temporary hold. A corrupt sample stops the controller."""
+        holds = []
+        try:
+            line = read_document(self.io_gate, 4096)[0].decode()
+            verdict = re.fullmatch(r"(GO|WAIT|HOLD)[ \t]+([0-9]+(?:\.[0-9]+)?)(?:[ \t]+[^\s=]+=[^\s]+)*[ \t]*\n?", line)
+            check.require(verdict, "IO-GATE needs a verdict and an epoch")
+            keys = [field.partition("=")[0] for field in line.split()[2:]]
+            check.require(len(keys) == len(set(keys)), "duplicate IO-GATE field")
+            if verdict[1] != "GO":
+                holds.append(f"IO-GATE is {verdict[1]}")
+            raw = read_document(self.admission, 1 << 20)[0]
+            doc = check.mapping(strict_json_loads(raw, duplicate=lambda k: ValueError(f"duplicate field {k}"),
+                                                  constant=lambda k: ValueError(f"invalid number {k}")), where="ADMISSION")
+            now = clock()
+            for name, epoch in (("IO-GATE", float(verdict[2])), ("ADMISSION", doc.get("epoch"))):
+                check.require(type(epoch) in (int, float) and 0 <= epoch <= now + 1, f"{name} timestamp missing, invalid or in the future")
+                if epoch < now - self.max_age_s:
+                    holds.append(f"{name} is stale")
+            gate = check.mapping(doc.get("io_gate"), where="ADMISSION.io_gate")
+            check.require(type(gate.get("ok")) is bool and type(gate.get("fresh")) is bool
+                          and gate.get("verdict") in ("GO", "WAIT", "HOLD", "MISSING"), "invalid ADMISSION.io_gate")
+            if not (gate["ok"] and gate["fresh"] and gate["verdict"] == "GO"):
+                holds.append("ADMISSION.io_gate must be fresh and GO")
+            rows = check.mapping(doc.get("per_spark"), where="ADMISSION.per_spark")
+            overflow = check.mapping(doc.get("cpu_overflow", {}), where="cpu_overflow")
+            for host, sample in check.mapping(overflow.get("fv1e", {}), where="fv1e").items():
+                check.mapping(sample, where=f"fv1e.{host}")
+                for field in ("ecores_free", "ecores_gib_free"):
+                    check.integer(sample.get(field), where=f"fv1e.{host}.{field}", minimum=0)
+            for host in hosts:
+                if host not in self.sparks and host not in fleet_sparks and host not in rows:
+                    continue
+                row = check.mapping(rows.get(host), where=f"ADMISSION.per_spark.{host}")
+                flag = "admit_exclusive" if exclusive else "admit_shared"
+                check.require(type(row.get("ok")) is bool, f"invalid telemetry status on {host}")
+                if row["ok"]:  # The watcher emits null counts and throttling when telemetry is unavailable.
+                    check.integer(row.get("external_gpu_count"), where=f"{host}.external_gpu_count", minimum=0)
+                    check.require(type(row.get("throttled")) is bool and type(row.get(flag)) is bool
+                                  and (exclusive or isinstance(row.get("gate_state"), str)), f"invalid GPU admission on {host}")
+                if not (row["ok"] and row[flag] and (exclusive or row["gate_state"] == "OPEN")
+                        and row["external_gpu_count"] == 0 and not row["throttled"]):
+                    holds.append(f"GPU admission refused on {host}")
+                # sched-now=free can report zero after a drain. The lease owner checked the drain and running jobs.
+                if booked_gib > _SPARK_SHARED_GIB and host not in drained:
+                    holds.append(f"fv1e on {host} must be drained and empty above {_SPARK_SHARED_GIB} GiB")
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"GPU preflight failed: {exc}") from exc
+        if holds:
+            raise AdmissionHold("GPU preflight holds: " + ", ".join(holds))
+
+
 class FluxBackend:
-    def __init__(self, checkout: Path, records: Path, *, clock=time.time, host_capacities=None):
+    def __init__(self, checkout: Path, records: Path, *, clock=time.time, host_capacities=None, fleet=BUILTIN_FLEET,
+                 admission=None, ordered_map=map):
         self.checkout, self.records = Path(checkout).resolve(), Path(records).resolve()
-        self.clock = clock
+        self.clock, self.admission = clock, admission
+        self.map_checks = ordered_map
         self.leases = self.records / "leases"
-        self._capacities = dict(_CAPACITY if host_capacities is None else host_capacities)
+        self._capacities = dict(fleet_capacity(fleet) if host_capacities is None else host_capacities)
+        self._scratch = {h.host: h.scratch for h in fleet.hosts}
+        self._added = {h.host: h for h in fleet.hosts if h.host not in BUILTIN_FLEET}
+        self._quiet = False  # True after a wait without an event. Only then can one bulk read stand for running jobs.
         check.require(all(isinstance(c, HostCapacity) and c.host == h for h, c in self._capacities.items()),
                       "invalid host capacity inventory")
         for h, cap in self._capacities.items():
@@ -132,11 +215,19 @@ class FluxBackend:
     def _source(self):
         return flux._source_identity(self.checkout)
 
+    def check_shares(self, host):
+        """An exclusive lease reserves every declared share of an added host. The live scheduler must hold exactly these."""
+        if added := self._added.get(host):
+            held = flux.scheduled_gpu_shares(host)
+            check.require(held == added.gpus * added.shares_per_gpu, f"{host} has {held} GPU shares in the scheduler, and its "
+                          f"eligibility document states {added.gpus} x {added.shares_per_gpu}")
+
     def check_worker(self, host, argv):
+        self.check_shares(host)
         self.records.mkdir(parents=True, exist_ok=True)
         directory = Path(tempfile.mkdtemp(prefix="preflight-", dir=self.records)) / host
         saved = flux.submit_job(argv, checkout=self.checkout, record_dir=directory, environment=_RUNTIME,
-                                resources=flux.FluxResources(1, 2, 0, 120, f"host:{host}"))
+                                resources=flux.FluxResources(1, 2, 0, 120, f"host:{host}", scratch=self._scratch.get(host)))
         result = flux.collect_job(saved, wait=True)
         check.require(_campaign_verdict(result, saved, argv).state == JobState.SUCCEEDED,
                       f"worker import failed on {host}: {result.query_error or result.status}, "
@@ -213,9 +304,13 @@ class FluxBackend:
                               for c in (self._capacities[h] for h in hosts)),
                           "large Spark jobs need an exclusive host or gb10 lease")
         shares, = {self._capacities[h].shares_per_gpu * req.gpus for h in hosts}
-        resources = flux.FluxResources(req.cores, req.memory_gib, shares, req.walltime_s, placement, req.nodes)
-        return dict(argv=argv, resources=resources, afterok=tuple(dep.job_id for dep in dependencies),
-                    environment=_RUNTIME)
+        host = placement.removeprefix("host:")
+        # One schedulable share means one GPU owner, so the host lock also excludes work outside Flux. Concurrent shares
+        # or GPUs of an added host must not wait for each other.
+        lock = host in self._added and self._added[host].gpus * self._added[host].shares_per_gpu == 1
+        resources = flux.FluxResources(req.cores, req.memory_gib, shares, req.walltime_s, placement, req.nodes,
+                                       self._scratch.get(host), lock and req.gpus > 0)
+        return dict(argv=argv, resources=resources, afterok=tuple(dependencies), environment=_RUNTIME)
 
     def validate_record(self, spec, record, after):
         saved = self._saved(record.submission_id)
@@ -225,7 +320,26 @@ class FluxBackend:
         dependencies = [] if spec.operation else [self._saved(sid) for sid in after]
         flux.validate_launch(saved, source=self._source, **self._settings(spec, dependencies, hosts))
 
+    def admit(self, spec, hosts, lease):
+        """Check the selected hosts before intent publication. Bind the check to this launch."""
+        req = spec.resource_req.on(hosts[0])
+        if not req.gpus or not self.admission:
+            return self.submit
+        sparks = _pool_hosts(self._capacities, "gb10")
+        exclusive = bool(req.exclusive) or any(self._capacities[h].shares_per_gpu * req.gpus >= 4 for h in hosts)
+        try:
+            self.admission.verify(hosts, exclusive, self.clock, sparks, booked_gib=req.memory_gib,
+                                  drained=lease.leased_hosts if lease else ())
+        except ValueError:
+            if lease:
+                self._release_drains(self._owned_entries(spec.node_key))
+            raise
+        return partial(self._submit, admitted=(spec.node_key, tuple(hosts), req.gpus, req.memory_gib, req.exclusive))
+
     def submit(self, spec: JobSpec, *, after: Sequence[SubmissionId]) -> SubmissionRecord:
+        return self._submit(spec, after=after, admitted=None)
+
+    def _submit(self, spec, *, after, admitted):
         key, req = spec.node_key, spec.resource_req
         check.require(tuple(sid.split("/")[0] for sid in after) == spec.after_keys, "wrong dependencies")
         # The controller has already accepted these artifacts. Only standalone jobs need native edges.
@@ -238,7 +352,7 @@ class FluxBackend:
         history = ()
         if prior:
             sid = prior.submission_id
-            check.require(sid and self.poll([sid])[sid].failure == FailureClass.TRANSIENT_INFRA,
+            check.require(sid and self.poll([sid])[sid].failure in RETRYABLE,
                           "only a confirmed infrastructure fault permits retry")
             history = (*prior.previous, sid)
         check.require(spec.attempt == len(history) + 1, "attempt sequence mismatch")
@@ -249,6 +363,11 @@ class FluxBackend:
             hosts = worker_hosts(req, self._capacities)
             lease = self.acquire_exclusive_lease(LeasePool(str(req.exclusive), req.nodes, hosts), key, req.ttl_s)
         settings = self._settings(spec, dependencies, lease and lease.leased_hosts)
+        if req.gpus and self.admission:
+            placement = settings["resources"].placement
+            targets = placement[5:].split(",") if placement.startswith("host:") else placement_hosts_for(req, self._capacities)
+            if admitted != (key, tuple(targets), req.gpus, req.memory_gib, req.exclusive):
+                self.admit(spec, targets, lease)
         directory = self.records / key / str(spec.attempt)
         if directory.exists() and self._unsubmitted(directory):
             # The owner holds the controller lock. Keep the interrupted launch for diagnosis.
@@ -264,13 +383,45 @@ class FluxBackend:
             return winner
         return SubmissionRecord(key, SubmissionId(f"{key}/{spec.attempt}/{saved.job_id}"), history, lease)
 
-    def _job_status(self, sid):
-        saved = self._saved(sid)
+    @staticmethod
+    def _job_status(saved):
         result = flux.collect_job(saved, wait=False)
         return _campaign_verdict(result, saved, flux._saved_launch(saved)["argv"])
 
     def poll(self, ids: Sequence[SubmissionId]) -> dict[SubmissionId, JobStatus]:
-        return {sid: self._job_status(sid) for sid in ids}
+        """Settle each job on its full native evidence. After a quiet wait, one bulk read finds the jobs that still run.
+
+        After an event every job is read in full, because the bulk list can lag behind the event.
+        """
+        saved = {sid: self._saved(sid) for sid in ids}
+        live = flux.live_jobs(saved.values()) if self._quiet and len(saved) > 1 else ()
+        self._quiet = False
+        ended = [sid for sid, job in saved.items() if job not in live]
+        settled = dict(zip(ended, self.map_checks(self._job_status, [saved[sid] for sid in ended]), strict=True))
+        return {sid: settled.get(sid, JobStatus(JobState.RUNNING)) for sid in saved}
+
+    def final_cgroup_peak(self, record, host):
+        """Only the wrapper writes this field, after it reaps the payload and removes scratch."""
+        saved = self._saved(record.submission_id)
+        check.require(saved.record_dir == self.records / record.node_key / str(record.attempt), "foreign memory attempt")
+        scratch = decode_document(read_document(saved.record_dir / "scratch.json", 1 << 20)[0])
+        check.require(scratch["host"] == host and flux.job_id_number(scratch["job_id"]) == flux.job_id_number(saved.job_id),
+                      "foreign memory observation")
+        return check.integer(scratch.get("memory_peak_bytes"), where="final cgroup peak", minimum=1)
+
+    def attempt_evidence(self, record):
+        """The native times and the worker phases of an ended attempt, for the efficiency telemetry."""
+        saved = self._saved(record.submission_id)
+        return attempt_evidence(saved.record_dir, flux.job_timeline(saved))
+
+    def wait(self, ids: Sequence[SubmissionId], timeout):
+        """Return early when a job ends. The answer is a hint: the controller reconciles after every wait."""
+        try:
+            woken = flux.wait_any([self._saved(sid) for sid in ids], timeout)
+        except (OSError, ValueError, RuntimeError):
+            return False  # The next reconciliation reads the same records and reports a lasting fault.
+        self._quiet = not woken
+        return woken
 
     def _reason(self, lease):
         return "pq-" + DIRECT_ASCII_STRICT.sha256([str(self.records), lease.resource_id, lease.owner, lease.prior_attempts])
@@ -284,8 +435,11 @@ class FluxBackend:
             lease = _DrainLease(**decode_document(raw))
             check.integer(lease.prior_attempts, where="prior attempts", minimum=0)
             check.integer(lease.count, where="lease count", minimum=1)
-            check.require(lease.resource_id == path.stem and path.stem in _pool_hosts(self._capacities, path.stem),
-                          "invalid lease host")
+            # The lease directory serves every recipe. A host outside this inventory is another recipe's added host: keep
+            # its lease in the accounts. A host of this inventory must have an exclusive pool.
+            check.sha256(lease.owner, where="lease owner")
+            check.require(lease.resource_id == path.stem and _HOST_NAME.fullmatch(path.stem) and (
+                path.stem not in self._capacities or path.stem in _pool_hosts(self._capacities, path.stem)), "invalid lease host")
             yield path, lease, identity
 
     def _owned_entries(self, owner):

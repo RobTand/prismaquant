@@ -77,6 +77,21 @@ def test_idempotent_native_submission_afterok_and_recovery_file(native):
         restarted.submit(replace(child, node_key="c" * 64), after=())
 
 
+def test_final_cgroup_peak_belongs_to_this_job_host_and_attempt(native):
+    backend, _ = native
+    record = backend.submit(TASK, after=())
+    path = backend.records / TASK.node_key / "1/scratch.json"
+    sample = dict(job_id="101", host="dl380g10", memory_peak_bytes=123)
+    path.write_text(json.dumps(sample))
+    assert backend.final_cgroup_peak(record, "dl380g10") == 123
+    with pytest.raises(ValueError, match="foreign memory attempt"):
+        backend.final_cgroup_peak(replace(record, previous=("earlier",)), "dl380g10")
+    for change in (dict(host="sparky"), dict(job_id="102")):
+        path.write_text(json.dumps(sample | change))
+        with pytest.raises(ValueError, match="foreign memory observation"):
+            backend.final_cgroup_peak(record, "dl380g10")
+
+
 def test_unknown_never_resubmits_even_on_restart(native, monkeypatch):
     backend, calls = native
 

@@ -9,8 +9,11 @@ import logging
 import math
 import os
 from collections import Counter
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+from functools import partial
 from sys import modules as _modules
+from threading import Lock
 from typing import Callable, Mapping, Sequence
 
 import torch
@@ -1225,7 +1228,7 @@ def gptq_obs_rounding_nvfp4(
         # Upper-triangular factor U such that U^T U = Hinv (GPTQ uses U
         # directly for the column updates).
         U = torch.linalg.cholesky(Hinv, upper=True)
-    except Exception:
+    except torch.linalg.LinAlgError:
         # Fall back to RTN if the Cholesky numerically fails (rare:
         # extreme activation degeneracy).  Returning the original weight
         # here is not a valid NVFP4 render in compute_only/cache paths and
@@ -1317,7 +1320,7 @@ def gptq_obs_rounding_nvfp4_swept(
             positive = eigvals[eigvals > 1e-30]
             lambda_min = float(positive.min().item()) if positive.numel() > 0 else 0.0
             mean_diag = float(torch.diagonal(H_full).mean().item())
-        except Exception:
+        except torch.linalg.LinAlgError:
             lambda_max = float("nan")
             lambda_min = float("nan")
             mean_diag = float("nan")
@@ -1376,7 +1379,7 @@ def gptq_obs_rounding_nvfp4_swept(
                         except Exception:
                             pass
                     return w_q
-        except Exception:
+        except torch.linalg.LinAlgError:
             pass  # fall through to the 5-candidate sweep
 
     best_w = None
@@ -1394,7 +1397,7 @@ def gptq_obs_rounding_nvfp4_swept(
                 joint_scale_opt=joint_scale_opt,
                 levers=levers,
             )
-        except Exception:
+        except torch.linalg.LinAlgError:
             per_damp_err[damp] = float("inf")
             continue
         # Hessian-weighted reconstruction error (no damp injected here —
@@ -2399,7 +2402,7 @@ def gptq_obs_rounding_mxfp4(
         L = torch.linalg.cholesky(H)
         Hinv = torch.cholesky_inverse(L)
         U = torch.linalg.cholesky(Hinv, upper=True)
-    except Exception:
+    except torch.linalg.LinAlgError:
         q, scale = quantize_dequantize_mxfp4(
             weight.to(torch.float32),
             group_size=group_size,
@@ -2469,7 +2472,7 @@ def gptq_obs_rounding_mxfp4_swept(
                 static_act_order=static_act_order,
                 levers=levers,
             )
-        except Exception:
+        except torch.linalg.LinAlgError:
             continue
         diff = W_orig - candidate[2].to(torch.float32)
         err = float(torch.einsum("oi,ij,oj->", diff, H_full, diff))
@@ -2600,7 +2603,7 @@ def gptq_obs_rounding_fp8_like(
         L = torch.linalg.cholesky(H)
         Hinv = torch.cholesky_inverse(L)
         U = torch.linalg.cholesky(Hinv, upper=True)
-    except Exception:
+    except torch.linalg.LinAlgError:
         if is_mx:
             q, scale = quantize_dequantize_mxfp8(
                 weight.to(torch.float32),
@@ -2687,7 +2690,7 @@ def gptq_obs_rounding_fp8_like_swept(
                 static_act_order=static_act_order,
                 levers=levers,
             )
-        except Exception:
+        except torch.linalg.LinAlgError:
             continue
         diff = W_orig - candidate[2].to(torch.float32)
         err = float(torch.einsum("oi,ij,oj->", diff, H_full, diff))
@@ -3437,6 +3440,206 @@ def build_gptq_hessian_stack(
     return H_stack, dead_mask
 
 
+def _expert_ranges(experts: int, chunk: int) -> list[tuple[int, int]]:
+    """The expert chunks in order. A chunk below one would leave the caller's output unwritten."""
+    if chunk < 1:
+        raise ValueError(f"expert_chunk must be at least 1; got {chunk}")
+    return [(start, min(start + chunk, experts)) for start in range(0, experts, chunk)]
+
+
+def _cuda_events(devices: Sequence[torch.device]) -> list:
+    """Mark the work that this thread has submitted on its current stream of each device."""
+    return [torch.cuda.current_stream(device).record_event() for device in devices]
+
+
+def _cuda_wait(devices: Sequence[torch.device], events: Sequence) -> None:
+    """Order this thread's later work on each device after ``events``."""
+    for device in devices:
+        for event in events:
+            torch.cuda.current_stream(device).wait_event(event)
+
+
+@contextmanager
+def _cuda_lane(lane: torch.device, devices: Sequence[torch.device], before: Sequence, after: list):
+    """Give an owner thread the CUDA device ``lane``, and order its work after the caller's events ``before``.
+
+    The current device and the current streams are thread-local. ``after`` receives the events of the owner's
+    work, also when it fails: that work can still read the caller's tensors.
+    """
+    if not devices:
+        yield
+        return
+    with torch.cuda.device(lane) if lane.type == "cuda" else nullcontext():
+        _cuda_wait(devices, before)
+        try:
+            yield
+        finally:
+            after.extend(_cuda_events(devices))
+
+
+def _gptq_nvfp4_expert_chunk(
+    weights: torch.Tensor,
+    activations_list: list[torch.Tensor],
+    global_real_overrides: torch.Tensor | None,
+    *,
+    device: torch.device,
+    group_size: int,
+    damp: float,
+    clip_threshold: float | None,
+    clip_rescale: str | None,
+    static_act_order: bool,
+    joint_scale_opt: bool,
+    levers: NativeRenderLevers,
+) -> tuple[torch.Tensor, list[int]]:
+    """Render one expert chunk on ``device``.
+
+    Return the weights and the experts whose Cholesky failed. The failures
+    are host values that the exception path already has, so a chunk without a
+    failure adds no status transfer from the device.
+    """
+    Ec, out_features, in_features = weights.shape
+    if static_act_order or joint_scale_opt:
+        return torch.stack([
+            gptq_obs_rounding_nvfp4(
+                weights[e].to(device),
+                activations_list[e],
+                group_size=group_size,
+                damp=damp,
+                global_real_override=None if global_real_overrides is None else global_real_overrides[e],
+                clip_threshold=clip_threshold,
+                clip_rescale=clip_rescale,
+                static_act_order=static_act_order,
+                joint_scale_opt=joint_scale_opt,
+                levers=levers,
+            ) for e in range(Ec)
+        ], dim=0), []
+    W = weights.to(device, copy=True)  # [Ec, out, in]
+    # 1. Build H_stack + dead_mask for this E-chunk.
+    H_stack, dead_mask = build_gptq_hessian_stack(
+        activations_list,
+        in_features,
+        device,
+        damp=damp,
+        clip_threshold=clip_threshold,
+        clip_rescale=clip_rescale,
+        levers=levers,
+    )
+    # We do NOT zero the weights of dead columns (deliberate
+    # serving-safe deviation from reference GPTQ — a column
+    # unexercised by calibration must not be destroyed for serving
+    # traffic; matches the per-Linear path). Dead columns carry an
+    # identity-like H row/col, so their OBS error propagation is a
+    # no-op and they quantize as plain RTN. dead_mask stays
+    # diagnostic-only.
+    del dead_mask
+
+    failed: list[int] = []
+    # 2. Batched Cholesky + cholesky_inverse + upper Cholesky.
+    # Failure handling: any single Linear with a degenerate H aborts
+    # the batched call. v26 retries per-Linear so only the actually-
+    # bad ones lose GPTQ — the rest still get the activation-aware
+    # update. The previous behavior reverted the ENTIRE chunk to
+    # unchanged weights, which on a 32-expert chunk is a 32× quality
+    # loss for a single bad Linear.
+    try:
+        L = torch.linalg.cholesky(H_stack)            # [Ec, in, in]
+        Hinv = torch.cholesky_inverse(L)              # [Ec, in, in]
+        U = torch.linalg.cholesky(Hinv, upper=True)   # [Ec, in, in]
+    except torch.linalg.LinAlgError:
+        # Per-Linear retry. Build U one-Linear-at-a-time and mark
+        # any failures; the column-update loop below will preserve
+        # the input weight for failed Linears.
+        U = torch.zeros_like(H_stack)
+        Hinv = torch.zeros_like(H_stack)
+        for j in range(Ec):
+            try:
+                Lj = torch.linalg.cholesky(H_stack[j])
+                Hinv[j] = torch.cholesky_inverse(Lj)
+                U[j] = torch.linalg.cholesky(Hinv[j], upper=True)
+            except torch.linalg.LinAlgError:
+                failed.append(j)
+        if failed:
+            # Identity-ish U for failed Linears so the bmm in the
+            # propagation step doesn't NaN; combined with the
+            # per-Linear preserve-input we apply at the end of each
+            # block, the failed Linear's weight passes through as
+            # the un-error-propagated original (NVFP4 RTN at pack
+            # time).
+            eye = torch.eye(in_features, device=device, dtype=torch.float32)
+            for j in failed:
+                U[j] = eye
+
+    # 3. Per-Linear global_real (or override).
+    if global_real_overrides is not None:
+        global_real = global_real_overrides.to(
+            device, dtype=torch.float32).clamp_min(1e-12)  # [Ec]
+    else:
+        grouped_full = W.reshape(
+            Ec, out_features, in_features // group_size, group_size,
+        )
+        s_g_real_full = select_nvfp4_group_scales(grouped_full, levers=levers)
+        global_real = (
+            s_g_real_full.reshape(Ec, -1).amax(dim=-1) / FP8_E4M3_MAX
+        ).clamp_min(1e-12)  # [Ec]
+    grouped = W.reshape(Ec, out_features, in_features // group_size, group_size)
+    s_g_real = select_nvfp4_group_scales(grouped, levers=levers)
+    scale_by_col = nvfp4_effective_scale_from_real(
+        s_g_real,
+        global_real.view(Ec, 1, 1),
+        quantize_fp8=True,
+    ).repeat_interleave(group_size, dim=2)
+
+    # 4. FP-Quant/GPTQ column update. Quantizer parameters are fixed
+    # before the solve, then each column's OBS error is propagated
+    # through later columns inside the GPTQ block and later blocks.
+    block_size = gptq_column_block_size(in_features, levers=levers)
+    for block_start in range(0, in_features, block_size):
+        block_end = min(block_start + block_size, in_features)
+        ncols = block_end - block_start
+        block = W[:, :, block_start:block_end].clone()  # [Ec, out, bs]
+        errs = torch.zeros_like(block)
+        U_block = U[:, block_start:block_end, block_start:block_end]
+        for i in range(ncols):
+            col_idx = block_start + i
+            col = block[:, :, i]  # [Ec, out]
+            eff_scale = scale_by_col[:, :, col_idx].unsqueeze(-1)
+            _idx, col_dq = nvfp4_quantize_dequantize_with_eff_scale(
+                col.unsqueeze(-1),
+                eff_scale,
+            )
+            col_dq = col_dq.squeeze(-1)
+            W[:, :, col_idx] = col_dq
+            denom = U_block[:, i, i].clamp_min(1e-12)
+            err = (col - col_dq) / denom.view(Ec, 1)
+            block[:, :, i:] = (
+                block[:, :, i:]
+                - err.unsqueeze(-1) * U_block[:, i, i:].unsqueeze(1)
+            )
+            errs[:, :, i] = err
+        if block_end < in_features:
+            prop = torch.bmm(
+                errs,
+                U[:, block_start:block_end, block_end:],
+            )
+            W[:, :, block_end:] = W[:, :, block_end:] - prop
+
+    # v26 per-Linear failure handling: any Linear whose Cholesky
+    # failed takes the RTN render of its input weight, as if no GPTQ ran.
+    for j in failed:
+        override = (
+            global_real[j]
+            if global_real_overrides is not None
+            else None
+        )
+        W[j] = rtn_dequant_nvfp4(
+            weights[j].to(device),
+            group_size=group_size,
+            global_real_override=override,
+            levers=levers,
+        )
+    return W, failed
+
+
 def gptq_obs_rounding_nvfp4_batched(
     weights: torch.Tensor,
     activations_list: list[torch.Tensor],
@@ -3449,6 +3652,8 @@ def gptq_obs_rounding_nvfp4_batched(
     expert_chunk: int = 32,
     static_act_order: bool = False,
     joint_scale_opt: bool = False,
+    owners: Sequence[torch.device | str] | None = None,
+    submit: Callable[..., object] | None = None,
     levers: NativeRenderLevers,
 ) -> torch.Tensor:
     """Batched NVFP4 GPTQ across E same-shape Linears.
@@ -3472,6 +3677,15 @@ def gptq_obs_rounding_nvfp4_batched(
         memory at roughly ``E_chunk × in² × 4 B`` (covariance) +
         ``E_chunk × out × in × 4 B`` (weight stack). Default 32 keeps
         peak under ~5 GB for in=6144 / out=3072.
+      owners: devices that share the expert chunks, by default only the
+        device of ``weights``. Chunk ``i`` goes to owner ``i % len(owners)``
+        and each owner renders its chunks in order. The chunk bounds do not
+        depend on the owners, so the codes, the fallback experts and the
+        scales do not either. Each owner takes the caller's inference, grad
+        and autocast modes. Every owner ends before the call returns or
+        raises, and the failure of the first chunk is the one raised. Each
+        owner needs the memory of one chunk. Do not pass owners from the IO
+        pool: the call waits for the pool.
 
     Returns:
       ``[E, out, in]`` float32 stack of dequantized error-propagated
@@ -3494,181 +3708,90 @@ def gptq_obs_rounding_nvfp4_batched(
             f"global_real_overrides must have shape [E={E}]; "
             f"got {global_real_overrides.shape}")
 
-    if static_act_order or joint_scale_opt:
-        outputs = []
-        for e in range(E):
-            override = (
-                global_real_overrides[e]
-                if global_real_overrides is not None
-                else None
+    ranges = _expert_ranges(E, expert_chunk)
+    lanes = [weights.device] if owners is None else [torch.device(owner) for owner in owners]
+    if not lanes:
+        raise ValueError("GPTQ owners must name at least one device")
+    if owners is not None:
+        # Another device kind can round differently, and a second lane on one GPU can exhaust its memory.
+        kinds = {lane.type for lane in (weights.device, *lanes)}
+        if kinds == {"cuda"}:
+            kinds = {torch.cuda.get_device_name(lane) for lane in (weights.device, *lanes)}
+        if len(kinds) != 1:
+            raise ValueError("GPTQ owners must be the same kind of device as the weights")
+        if lanes[0].type != "cpu" and (None in {lane.index for lane in lanes} or len(set(lanes)) != len(lanes)):
+            raise ValueError("GPTQ owners must be distinct, indexed devices")
+    per_expert = static_act_order or joint_scale_opt
+    out_buf = torch.empty_like(weights, dtype=torch.float32 if per_expert else None)
+    render = partial(
+        _gptq_nvfp4_expert_chunk, group_size=group_size, damp=damp,
+        clip_threshold=clip_threshold, clip_rescale=clip_rescale,
+        static_act_order=static_act_order, joint_scale_opt=joint_scale_opt,
+        levers=levers,
+    )
+    fallbacks: list[list[int]] = [[] for _ in ranges]
+    at = list(range(len(lanes)))  # The chunk that each lane renders now.
+    writing = Lock()
+
+    def run_lane(lane: int) -> None:
+        for i in range(lane, len(ranges), len(lanes)):
+            at[lane] = i
+            start, stop = ranges[i]
+            rendered, fallbacks[i] = render(
+                weights[start:stop], activations_list[start:stop],
+                None if global_real_overrides is None else global_real_overrides[start:stop],
+                device=lanes[lane],
             )
-            outputs.append(gptq_obs_rounding_nvfp4(
-                weights[e],
-                activations_list[e],
-                group_size=group_size,
-                damp=damp,
-                global_real_override=override,
-                clip_threshold=clip_threshold,
-                clip_rescale=clip_rescale,
-                static_act_order=static_act_order,
-                joint_scale_opt=joint_scale_opt,
-                levers=levers,
-            ))
-        return torch.stack(outputs, dim=0)
+            with writing:  # The lanes write disjoint experts, but autograd records each write on one tensor.
+                out_buf[start:stop] = rendered
 
-    device = weights.device
-    out_buf = torch.empty_like(weights)
+    if len(lanes) == 1:
+        run_lane(0)
+    else:
+        from concurrent.futures import wait
 
-    for e_start in range(0, E, expert_chunk):
-        e_end = min(e_start + expert_chunk, E)
-        Ec = e_end - e_start
-        W = weights[e_start:e_end].clone()  # [Ec, out, in]
-        # 1. Build H_stack + dead_mask for this E-chunk.
-        H_stack, dead_mask = build_gptq_hessian_stack(
-            activations_list[e_start:e_end],
-            in_features,
-            device,
-            damp=damp,
-            clip_threshold=clip_threshold,
-            clip_rescale=clip_rescale,
-            levers=levers,
-        )
-        # We do NOT zero the weights of dead columns (deliberate
-        # serving-safe deviation from reference GPTQ — a column
-        # unexercised by calibration must not be destroyed for serving
-        # traffic; matches the per-Linear path). Dead columns carry an
-        # identity-like H row/col, so their OBS error propagation is a
-        # no-op and they quantize as plain RTN. dead_mask stays
-        # diagnostic-only.
-        del dead_mask
+        if submit is None:
+            raise ValueError("multi-owner GPTQ requires a submit callable")
 
-        # 2. Batched Cholesky + cholesky_inverse + upper Cholesky.
-        # Failure handling: any single Linear with a degenerate H aborts
-        # the batched call. v26 retries per-Linear so only the actually-
-        # bad ones lose GPTQ — the rest still get the activation-aware
-        # update. The previous behavior reverted the ENTIRE chunk to
-        # unchanged weights, which on a 32-expert chunk is a 32× quality
-        # loss for a single bad Linear.
+        inference, grad = torch.is_inference_mode_enabled(), torch.is_grad_enabled()
+        cpu, cuda = (dict(enabled=torch.is_autocast_enabled(kind), dtype=torch.get_autocast_dtype(kind),
+                          cache_enabled=torch.is_autocast_cache_enabled()) for kind in ("cpu", "cuda"))
+        inputs = [weights, *activations_list, global_real_overrides]
+        devices = [device for device in dict.fromkeys([*lanes, *(x.device for x in inputs if x is not None)])
+                   if device.type == "cuda"]
+        before, after = _cuda_events(devices), []
+
+        def run_owner(lane: int) -> None:
+            # These modes are thread-local, and each one can change the render or its dtype.
+            with (torch.inference_mode(inference), torch.set_grad_enabled(grad), torch.autocast("cpu", **cpu),
+                  torch.autocast("cuda", **cuda), _cuda_lane(lanes[lane], devices, before, after)):
+                run_lane(lane)
+
+        futures = []
         try:
-            L = torch.linalg.cholesky(H_stack)            # [Ec, in, in]
-            Hinv = torch.cholesky_inverse(L)              # [Ec, in, in]
-            U = torch.linalg.cholesky(Hinv, upper=True)   # [Ec, in, in]
-            failed_mask = torch.zeros(Ec, dtype=torch.bool, device=device)
-        except Exception:
-            # Per-Linear retry. Build U one-Linear-at-a-time and mark
-            # any failures; the column-update loop below will preserve
-            # the input weight for failed Linears.
-            U = torch.zeros_like(H_stack)
-            Hinv = torch.zeros_like(H_stack)
-            failed_mask = torch.zeros(Ec, dtype=torch.bool, device=device)
-            for j in range(Ec):
-                try:
-                    Lj = torch.linalg.cholesky(H_stack[j])
-                    Hinv[j] = torch.cholesky_inverse(Lj)
-                    U[j] = torch.linalg.cholesky(Hinv[j], upper=True)
-                except Exception:
-                    failed_mask[j] = True
-            n_failed = int(failed_mask.sum().item())
-            if n_failed:
-                # Identity-ish U for failed Linears so the bmm in the
-                # propagation step doesn't NaN; combined with the
-                # per-Linear preserve-input we apply at the end of each
-                # block, the failed Linear's weight passes through as
-                # the un-error-propagated original (NVFP4 RTN at pack
-                # time).
-                eye = torch.eye(in_features, device=device, dtype=torch.float32)
-                for j in range(Ec):
-                    if failed_mask[j]:
-                        U[j] = eye
+            for lane in range(len(lanes)):
+                futures.append(submit(run_owner, lane))
+            wait(futures)
+        finally:
+            wait(futures)  # Also after a refused submission or an interrupt: an owner writes out_buf.
+            _cuda_wait(devices, after)
+        # A lane stops at its first failure, so the lowest chunk is the one that a serial render reports.
+        failures = {at[lane]: error for lane, future in enumerate(futures)
+                    if (error := future.exception()) is not None}
+        if failures:
+            raise failures[min(failures)]
 
-        # 3. Per-Linear global_real (or override).
-        if global_real_overrides is not None:
-            global_real = global_real_overrides[e_start:e_end].to(
-                device, dtype=torch.float32).clamp_min(1e-12)  # [Ec]
-        else:
-            grouped_full = W.reshape(
-                Ec, out_features, in_features // group_size, group_size,
-            )
-            s_g_real_full = select_nvfp4_group_scales(grouped_full, levers=levers)
-            global_real = (
-                s_g_real_full.reshape(Ec, -1).amax(dim=-1) / FP8_E4M3_MAX
-            ).clamp_min(1e-12)  # [Ec]
-        grouped = W.reshape(Ec, out_features, in_features // group_size, group_size)
-        s_g_real = select_nvfp4_group_scales(grouped, levers=levers)
-        scale_by_col = nvfp4_effective_scale_from_real(
-            s_g_real,
-            global_real.view(Ec, 1, 1),
-            quantize_fp8=True,
-        ).repeat_interleave(group_size, dim=2)
-
-        # 4. FP-Quant/GPTQ column update. Quantizer parameters are fixed
-        # before the solve, then each column's OBS error is propagated
-        # through later columns inside the GPTQ block and later blocks.
-        block_size = gptq_column_block_size(in_features, levers=levers)
-        for block_start in range(0, in_features, block_size):
-            block_end = min(block_start + block_size, in_features)
-            ncols = block_end - block_start
-            block = W[:, :, block_start:block_end].clone()  # [Ec, out, bs]
-            errs = torch.zeros_like(block)
-            U_block = U[:, block_start:block_end, block_start:block_end]
-            for i in range(ncols):
-                col_idx = block_start + i
-                col = block[:, :, i]  # [Ec, out]
-                eff_scale = scale_by_col[:, :, col_idx].unsqueeze(-1)
-                _idx, col_dq = nvfp4_quantize_dequantize_with_eff_scale(
-                    col.unsqueeze(-1),
-                    eff_scale,
-                )
-                col_dq = col_dq.squeeze(-1)
-                W[:, :, col_idx] = col_dq
-                denom = U_block[:, i, i].clamp_min(1e-12)
-                err = (col - col_dq) / denom.view(Ec, 1)
-                block[:, :, i:] = (
-                    block[:, :, i:]
-                    - err.unsqueeze(-1) * U_block[:, i, i:].unsqueeze(1)
-                )
-                errs[:, :, i] = err
-            if block_end < in_features:
-                prop = torch.bmm(
-                    errs,
-                    U[:, block_start:block_end, block_end:],
-                )
-                W[:, :, block_end:] = W[:, :, block_end:] - prop
-
-        # v26 per-Linear failure handling: any Linear whose Cholesky
-        # failed gets the un-error-propagated input weight back. The
-        # column-update loop above touched W[failed_idx] with identity-
-        # like U, so the propagation was a no-op there — but block_dq
-        # still ran. To avoid even that pass for failed Linears, restore
-        # them to weights[e_start:e_end][failed_idx]. Downstream NVFP4
-        # pack will RTN-quantize as if no GPTQ ran.
-        if failed_mask.any():
-            failed_idx = failed_mask.nonzero(as_tuple=True)[0]
+    for i, (start, stop) in enumerate(ranges):
+        if failed := fallbacks[i]:
             # Surface the silent GPTQ->RTN degradation: these experts'
-            # Cholesky was singular/NaN/OOM, so they ship as un-error-
+            # Cholesky was singular or nonfinite, so they ship as un-error-
             # propagated NVFP4 RTN (lower calibration fidelity than GPTQ).
             _batch_logger.warning(
                 "batched GPTQ: %d/%d experts in this chunk fell back to "
                 "RTN (Cholesky failed); they export as un-error-propagated "
                 "NVFP4. Expert indices in chunk: %s",
-                int(failed_mask.sum().item()), int(failed_mask.numel()),
-                failed_idx.tolist(),
+                len(failed), stop - start, failed,
             )
-            for j in failed_idx.tolist():
-                override = (
-                    global_real[j]
-                    if global_real_overrides is not None
-                    else None
-                )
-                W[j] = rtn_dequant_nvfp4(
-                    weights[e_start + j],
-                    group_size=group_size,
-                    global_real_override=override,
-                    levers=levers,
-                )
-
-        out_buf[e_start:e_end] = W
-
     return out_buf
 
 
@@ -3715,10 +3838,10 @@ def scale_sweep_nvfp4_batched(
 
     device = weights.device
     n_g = in_features // group_size
+    ranges = _expert_ranges(E, expert_chunk)
     out_buf = torch.empty_like(weights)
 
-    for e_start in range(0, E, expert_chunk):
-        e_end = min(e_start + expert_chunk, E)
+    for e_start, e_end in ranges:
         Ec = e_end - e_start
         W_in = weights[e_start:e_end].to(torch.float32).contiguous()
         W_ref = reference_weights[e_start:e_end].to(
@@ -3830,6 +3953,8 @@ def quantize_2d_nvfp4_group_batched(
     levers: NativeRenderLevers,
     activations: object | None = None,
     input_global_scales: Mapping[str, float] | None = None,
+    owners: Sequence[torch.device | str] | None = None,
+    submit: Callable[..., object] | None = None,
 ) -> list[dict]:
     """Batched NVFP4 quantization for a same-shape group of Linears
     when activation-aware passes (GPTQ / scale_sweep) are enabled.
@@ -3846,10 +3971,14 @@ def quantize_2d_nvfp4_group_batched(
 
     The reference weight passed to scale_sweep is the same original weight
     used by the per-Linear path's `weight.to(float32)` argument.
+
+    `owners` shares the GPTQ expert chunks between devices. See
+    `gptq_obs_rounding_nvfp4_batched`.
     """
     n = len(items)
     if n == 0:
         return []
+    owners = owners if owners is None else list(owners)  # A damp sweep and a split group read them again.
 
     # Stack weights into [E, out, in]. All shapes must match.
     weights = torch.stack(
@@ -3884,7 +4013,7 @@ def quantize_2d_nvfp4_group_batched(
             sub_results = quantize_2d_nvfp4_group_batched(
                 [items[i] for i in indices], joint_globals, device, expert_chunk=expert_chunk,
                 activations=activations, input_global_scales=input_global_scales,
-                levers=levers,
+                owners=owners, submit=submit, levers=levers,
             )
             results.update(zip(indices, sub_results))
         return [results[i] for i in range(n)]
@@ -3916,6 +4045,8 @@ def quantize_2d_nvfp4_group_batched(
                     joint_scale_opt=bool(
                         levers.joint_scale_opt
                     ),
+                    owners=owners,
+                    submit=submit,
                     levers=levers,
                 )
                 # Per-Linear activation-weighted MSE vs reference.
@@ -3942,6 +4073,8 @@ def quantize_2d_nvfp4_group_batched(
                 joint_scale_opt=bool(
                     levers.joint_scale_opt
                 ),
+                owners=owners,
+                submit=submit,
                 levers=levers,
             )
     if levers.scale_sweep:
@@ -3972,7 +4105,7 @@ def quantize_2d_nvfp4_group_batched(
                     col_imp[j] = _activation_col_importance_for_gptq(
                         a, weights.shape[2], device=device, levers=levers)
                     n_acts_avail += 1
-            n_reverted = 0
+            reverted = []
             for i in range(n):
                 if acts_list[i] is None or acts_list[i].numel() == 0:
                     continue  # no activations → can't gate; trust the pass
@@ -3984,13 +4117,13 @@ def quantize_2d_nvfp4_group_batched(
                 )
                 ref_i = reference_weights[i]
                 imp = col_imp[i]
-                mse_pass = float(
-                    (imp * (ref_i - weights[i]).pow(2).sum(dim=0)).sum())
-                mse_rtn = float(
-                    (imp * (ref_i - w_rtn).pow(2).sum(dim=0)).sum())
-                if mse_rtn < mse_pass:
-                    weights[i] = w_rtn
-                    n_reverted += 1
+                mse_pass = (imp * (ref_i - weights[i]).pow(2).sum(dim=0)).sum()
+                mse_rtn = (imp * (ref_i - w_rtn).pow(2).sum(dim=0)).sum()
+                revert = mse_rtn < mse_pass
+                weights[i] = torch.where(revert, w_rtn, weights[i])
+                reverted.append(revert)
+            # One status transfer for the batch, after every Linear is decided.
+            n_reverted = int(torch.stack(reverted).sum()) if reverted else 0
             if n_reverted:
                 _DO_NO_HARM_STATS["NVFP4_batched_reverts"] += int(n_reverted)
             if n_reverted and os.environ.get(

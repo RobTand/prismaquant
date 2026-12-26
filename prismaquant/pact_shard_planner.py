@@ -1,34 +1,39 @@
-"""Partition an ordered Stage 1 roster over a full decoder traversal."""
-from collections.abc import Sequence
-from dataclasses import dataclass
+"""Partition an ordered Stage 1 roster over a full decoder traversal. State which measured hosts can run each role."""
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, fields
 from functools import cache
 from math import isfinite
+import re
 
+from .contract_checks import Contract
 from .pact_planning_contracts import layer_major_slot_count as layer_major_slot_count
 
+_check = Contract()
 
-@dataclass(frozen=True)
-class HostEnvelope:
-    """Usable bytes after host floors. Speed is relative to the layer profiles."""
 
-    name: str
-    device_bytes: int
-    host_bytes: int = 0
-    uma: bool = True
-    speed: float = 1.0
-    startup_s: float = 0.0
+from .fleet_defaults import (  # noqa: F401 -- shared leaf module
+    BUILTIN_FLEET,
+    HOST_ELIGIBILITY_SCHEMA,
+    HOST_EVIDENCE_SCHEMA,
+    HOST_ROLES,
+    HostCapability,
+    HostEnvelope,
+    HostFleet,
+    Qualification,
+    SPARK_SHARED_GIB,
+    _DEVICES,
+    _SPARK_ROLES,
+)
 
-    def relative_speed(self, overrides=None):
-        speed = self.speed if overrides is None else overrides.get(self.name, self.speed)
-        if type(speed) not in (float, int) or not isfinite(speed) or speed <= 0:
-            raise ValueError(f"invalid speed for {self.name}")
-        return speed
 
-    def admits(self, device: int, boundary: int) -> bool:
-        # hardware_tiers.planes places a whole plane on one tier.
-        if self.uma:
-            return device + boundary <= min(self.device_bytes, self.host_bytes or self.device_bytes)
-        return device <= self.device_bytes and boundary <= max(self.device_bytes - device, self.host_bytes)
+
+
+
+
+
+
+
+
 
 
 @dataclass(frozen=True)

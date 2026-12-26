@@ -1,10 +1,16 @@
 """Physical operator bindings and whole-block prices in the schedule wire format."""
 from __future__ import annotations
 
+from collections import ChainMap
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+import copyreg
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from fractions import Fraction
+from io import BytesIO
+import pickle
+from types import MappingProxyType
+from uuid import uuid4
 
 from .commingling_receipt import SiteKey
 from .contract_checks import Contract
@@ -13,6 +19,53 @@ from .pact_exact_v2 import CoverageError, Number, RankBytes, exact_column
 from .pact_quality_resolver import QualityGap, QualityResolver, QualityScopeKey
 
 coverage = Contract(CoverageError, "coverage_error: ")
+
+
+def _read_only(table):
+    return MappingProxyType(table)
+
+
+@dataclass(frozen=True)
+class MapTask:
+    """One task of an ordered map, and its answer. ``payload`` is ``(fn, item)`` on the way out and ``(result,)`` back.
+
+    Receipts and priced plans hold read-only maps, which Python does not pickle. The state of a task carries them as dicts
+    and restores them read-only. The rule belongs to this pickler alone: nothing changes for other objects."""
+    index: int
+    identity: object
+    payload: tuple
+    invocation: bytes = b''
+
+    def __getstate__(self):
+        out = BytesIO()
+        pickler = pickle.Pickler(out, pickle.HIGHEST_PROTOCOL)
+        pickler.dispatch_table = ChainMap({MappingProxyType: lambda table: (_read_only, (dict(table),))}, copyreg.dispatch_table)
+        pickler.dump(self.__dict__)
+        return out.getvalue()
+
+    def __setstate__(self, state):
+        self.__dict__.update(pickle.loads(state))
+
+
+def _answer(task):
+    fn, item = task.payload
+    return replace(task, payload=(fn(item),))
+
+
+def checked_map(ordered_map, fn, tasks) -> list:
+    """``[fn(item) for identity, item in tasks]`` on ``ordered_map``. Each answer names the position and the identity of its
+    task. A map that loses, adds, repeats or moves an answer refuses here, before any result is used."""
+    # One transport token binds all inputs of this call (including receipts, modes, menus and prices).
+    # It survives a process map and never enters a solver result or a receipt.
+    invocation = uuid4().bytes
+    roster = tuple(MapTask(i, identity, (fn, item), invocation) for i, (identity, item) in enumerate(tasks))
+    answers = list(ordered_map(_answer, list(roster)))
+    if len(answers) != len(roster) or any(
+        type(a) is not MapTask or a.invocation != invocation or a.index != t.index or a.identity != t.identity
+        for a, t in zip(answers, roster)
+    ):
+        raise ValueError("the ordered map lost, added, repeated or moved a result")
+    return [result for result, in (a.payload for a in answers)]
 
 
 @dataclass(frozen=True)
@@ -83,6 +136,11 @@ class BlockOption:
             "sites": {p: tuple((site, tuple(readers), tuple(aliases)) for site, readers, aliases in keys)
                       for p, keys in row.get("sites", {}).items()},
         }))
+
+    @classmethod
+    def menu_from_json(cls, rows):
+        """One immutable block menu. Pure: a worker can build it."""
+        return tuple(map(cls.from_json, rows))
 
     @classmethod
     def from_quality(cls, resolver: QualityResolver, scope: QualityScopeKey, fmt: str, **physical):

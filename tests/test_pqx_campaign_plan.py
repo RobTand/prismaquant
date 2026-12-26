@@ -11,12 +11,14 @@ from safetensors.torch import save_file
 
 from prismaquant import exl3_lane, pqx_spec, pact_campaign_plan as planner, source_read_plan
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
+from prismaquant.model_profiles.structure import ReleaseSpec
 from prismaquant.pact_campaign_io import runtime_reply, write
 from prismaquant.pact_campaign_prices import assemble_pqx_prices
 from prismaquant.pact_v2_binder import (
     CoverageError, WorkloadCaps, bind_pqx_problem, pqx_cohorts, solve_pqx_schedule, validate_pqx_assignment,
 )
 from prismaquant.pact_v2_schedule_builder import ModelTopology
+from prismaquant.urtq_names import format_urtq_name
 
 DENSE = "model.layers.0.self_attn.o_proj"
 STACK = "model.layers.0.mlp.experts"
@@ -176,7 +178,59 @@ def test_dsv4_integer_attention(tmp_path):
         planner.campaign_plan_documents(spec, tmp_path)
 
 
+U1, U15, U3, U35, U4 = map(format_urtq_name, (1, 1.5, 3, 3.5, 4))
+
+
+def test_deepseek_v41_attention_takes_native_half_rates_to_the_solver(tmp_path):
+    """The integer-only attention rule covers packed mul1 half rates. URTQ1 half rates plan, price, bind and win."""
+    (tmp_path / "config.json").write_text(json.dumps(dict(model_type="deepseek_v41", num_hidden_layers=1, num_nextn_predict_layers=1,
+                                                          architectures=["DeepseekV41ForCausalLM"], hidden_size=128)))
+    name, menu = "layers.0.attn.wq_b", [U1, U15, U3, U35, U4, HALF, K3]
+    save_file({name + ".weight": torch.zeros(128, 128, dtype=torch.bfloat16)}, tmp_path / "model.safetensors")
+    spec = dict(model=".", lane="pqx", tensor_parallel=1, candidate_formats=dict(dense=menu), **EXT)
+    plan, topology = planner.campaign_plan_documents(spec, tmp_path)
+    assert topology["blocks"][0]["candidate_formats"] == tuple((f, f) for f in menu if f != HALF)
+    clean = dict(guard=dict(reasons=[]))
+    rows = {f: dict(b2=float(i != menu.index(U35)), **clean) for i, f in enumerate(menu)}
+    pins = dict(sensitivity=[write(tmp_path, "costs.json", codec.encoded(dict(per_unit={name: rows})))],
+                topology=write(tmp_path, "topology.json", codec.encoded(topology)))
+    assemble_pqx_prices(plan | pins, tmp_path, tmp_path)
+    schedule = json.loads((tmp_path / "schedule.json").read_bytes())
+    assert {o["assignment"][name] for o in schedule["blocks"][0]} == set(menu) - {HALF}
+    assert dict(solve_pqx_schedule(schedule, WorkloadCaps(None, None, None, None)).points[0].assignment) == {name: U35}
+    with pytest.raises(ValueError, match=r"invalid PQX rate 2\.5"):
+        validate_pqx_assignment({name: HALF}, plan["units"], {}, True, 1, **EXT)
+    whole, topology = planner.campaign_plan_documents(spec | dict(q_half_bits=False), tmp_path)
+    assert topology["blocks"][0]["candidate_formats"] == tuple((f, f) for f in (U1, U3, U4, K3))
+    with pytest.raises(CoverageError, match="fractional URTQ1 rate disabled"):
+        validate_pqx_assignment({name: U35}, whole["units"], {}, True, 1, **EXT)
+
+
+def test_a_price_set_covers_the_planned_menu(tmp_path):
+    spec = checkpoint(tmp_path) | EXT | dict(candidate_formats=dict(dense=[U1, U15, K3]))
+    plan, topology = planner.campaign_plan_documents(spec, tmp_path)
+    ok, escaped = dict(b2=1.0, guard=dict(reasons=[])), dict(guard=dict(reasons=["row"]))
+    topo = write(tmp_path, "topology.json", codec.encoded(topology))
+    for i, (menu, error) in enumerate(((  # An escaped cell needs no B2. A cell without a price or an escape is refused.
+            {U1: escaped, U15: ok, K3: dict(b2=1.0)}, None), ({U1: escaped, U15: ok}, "differ from the planned menu"),
+            ({U1: ok, U15: ok, K3: dict(b2=1.0), K2: dict(b2=1.0)}, "differ from the planned menu"))):
+        pins = dict(sensitivity=[write(tmp_path, f"costs{i}.json", codec.encoded(dict(per_unit={DENSE: menu})))], topology=topo)
+        (tmp_path / str(i)).mkdir()
+        if error:
+            with pytest.raises(ValueError, match=error):
+                assemble_pqx_prices(plan | pins, tmp_path, tmp_path / str(i))
+        else:
+            assemble_pqx_prices(plan | pins, tmp_path, tmp_path / str(i))
+            assert json.loads((tmp_path / "0/schedule.json").read_bytes())["row_collapse_escapes"] == {DENSE: {U1: escaped["guard"]}}
+    with pytest.raises(ValueError, match="not that of the plan"):
+        assemble_pqx_prices(plan | pins | dict(topology_sha256="0" * 64), tmp_path, tmp_path)
+
+
 @pytest.mark.parametrize("options,pattern", [
+    (dict(release_topology="tp2", tensor_parallel=2), "needs a profile release"),
+    (dict(release_topology="tp2"), "PQX requires tensor_parallel=2"),
+    (dict(release_topology="tp3"), "unknown topology 'tp3'"),
+    (dict(candidate_formats=dict(dense=[K2], shared_experts=[K3])), "unmatched PQX shared expert menu"),
     (dict(compat_profile="extended-1.0"), "unsupported PQX compat_profile"),
     (dict(compat_profile="invalid"), "unsupported PQX compat_profile"),
     *((dict(must_understand=value), "strict PQX requires empty must_understand")
@@ -347,7 +401,8 @@ def fp8(name, rows, cols, dtype="F8_E4M3"):
 def dsv41(root, *, edit=lambda rows: None, config_edit=lambda config: None, **text):
     """A header-only DeepSeek-V4.1 layout: MXFP4 routed pairs, 32x32 FP8 pairs, a 1x32 FP8 table and side modules."""
     text = dict(model_type="deepseek_v41_text", num_hidden_layers=1, num_nextn_predict_layers=1, hidden_size=128,
-                moe_intermediate_size=64, n_routed_experts=2, vocab_size=64, tie_word_embeddings=False) | text
+                moe_intermediate_size=64, n_routed_experts=2, vocab_size=64, tie_word_embeddings=False, o_groups=2,
+                kv_source_layer_ids=[0, 1], compress_ratios=[2, 1], sliding_window=4) | text
     config = dict(model_type="deepseek_v41", architectures=["DeepseekV41ForCausalLM"], text_config=text,
                   quantization_config=dict(weight_block_size=[32, 32], scale_fmt="ue8m0", expert_dtype="fp4"))
     rows = {"embed.weight": ("BF16", (64, 128)), "head.weight": ("BF16", (64, 128)), "norm.weight": ("BF16", (128,)),
@@ -387,16 +442,19 @@ def test_dsv41_text_plan_binds_paired_sources(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "tessera", None)
     spec, header = dsv41(tmp_path)
     plan, topo = planner.campaign_plan_documents(spec, tmp_path)
-    attention = [f"layers.0.attn.{leaf}" for leaf in ATTN]
+    attention = [f"layers.0.attn.{leaf}" for leaf in ("wq_a", "wq_b", "wkv", "wo_a.g0", "wo_a.g1", "wo_b")]
     members = [f"{ROUTED}.{e}.{leaf}" for e in (0, 1) for leaf in ("w1", "w3", "w2")]
-    assert sorted(plan["units"]) == sorted([*attention, *(f"{SHARED}.{w}" for w in ("w1", "w2", "w3")), *members, "head"])
-    assert plan["output_head_tensor"] == "head.weight" and plan["source_keys"]["head"] == "head.weight"
+    assert sorted(plan["units"]) == sorted([*attention, *(f"{SHARED}.{w}" for w in ("w1", "w2", "w3")), *members, "lm_head"])
+    assert plan["output_head_tensor"] == "head.weight" and plan["source_keys"]["lm_head"] == "head.weight"
+    assert plan["source_rows"] == {"layers.0.attn.wo_a.g0": [0, 32], "layers.0.attn.wo_a.g1": [32, 64]}
+    assert {plan["source_keys"][u] for u in plan["source_rows"]} == {"layers.0.attn.wo_a.weight"}
+    assert plan["rank_shapes"]["layers.0.attn.wo_a.g1"] == [32, 128]
     assert plan["rank_shapes"][f"{ROUTED}.1.w1"] == [64, 128] and plan["rank_shapes"][f"{ROUTED}.1.w2"] == [128, 64]
     assert plan["rank_shapes"]["layers.0.attn.wkv"] == [40, 128] and plan["quantizable_params"] == 119808
     assert plan["expert_units"][f"{ROUTED}.0.w2"] == dict(tensor=f"{ROUTED}.0.w2.weight", rows=128, cols=64, expert=0,
                                                           projection="w2", group="w2", source_layout="unpacked")
     assert plan["source_scales"] == {u: (plan["source_keys"].get(u) or plan["expert_units"][u]["tensor"]).removesuffix(
-        "weight") + "scale" for u in plan["units"] if u != "head"}
+        "weight") + "scale" for u in plan["units"] if u != "lm_head"}
     blocks = {b["module"]: b for b in topo["blocks"]}
     assert blocks[ROUTED]["members"] == tuple(members)
     assert all(blocks[m]["candidate_formats"] == ((K2, K2), (K3, K3)) for m in attention)
@@ -411,7 +469,7 @@ def test_dsv41_text_plan_binds_paired_sources(tmp_path, monkeypatch):
         b - a for k, row in header.items() if k in plan["fixed_source_bytes"] for a, b in (row["data_offsets"],))
     assert plan["total_unique_params"] == 146711 and plan["unquantizable_unique_params"] == 26903
     groups, roles = pqx_cohorts(plan["units"], plan["gated"])
-    assert sorted(map(len, groups)) == [1] * 9 + [2, 4]
+    assert sorted(map(len, groups)) == [1] * 10 + [2, 4]
     assignment = {n: K3 if n.endswith("w2") else K2 for n in plan["expert_units"]}
     validate_pqx_assignment(assignment, plan["units"], roles, True, 1)
     with pytest.raises(ValueError, match="split_gate_up_k"):
@@ -534,7 +592,7 @@ def test_stage_partition_prices_each_rank(tmp_path, monkeypatch):
     plan, topo = planner.campaign_plan_documents(dict(spec, partition=STAGES, table_placements=TABLES,
                                                       unified_memory=True), tmp_path)
     assert {u: plan["units"][u]["rank"] for u in plan["units"]} == {
-        u: int(u.startswith("layers.1.") or u == "head") for u in plan["units"]}
+        u: int(u.startswith("layers.1.") or u == "lm_head") for u in plan["units"]}
     fixed = plan["fixed_source_bytes"]
     spans = {k: b - a for k, row in header.items() for a, b in (row["data_offsets"],)}
     tabled = {"embed.weight", "layers.0.engram.embed.weight", "layers.0.engram.embed.scale"}
@@ -547,7 +605,7 @@ def test_stage_partition_prices_each_rank(tmp_path, monkeypatch):
     assert plan["tables"] == [TABLES[0] | dict(disk_bytes=16384), TABLES[1] | dict(rows=10, dim=64)]
     assert plan["partition"] == STAGES and plan["tensor_parallel"] == 1
     assert topo["fixed_wire"] == sum(base) + 16384 + 340 and topo["fixed_resident"] == (base[0] + 16384, base[1])
-    costs = {u: {f: dict(b2=10 - int(f[-1])) for f in ((HEAD,) if u == "head" else (K2, K3))} for u in plan["units"]}
+    costs = {u: {f: dict(b2=10 - int(f[-1])) for f in ((HEAD,) if u == "lm_head" else (K2, K3))} for u in plan["units"]}
     pin = write(tmp_path, "costs.json", codec.encoded(dict(per_unit=costs)))
     assemble_pqx_prices(dict(plan, sensitivity=[pin]), tmp_path, tmp_path)
     schedule = json.loads((tmp_path / "schedule.json").read_bytes())
@@ -670,3 +728,173 @@ def test_a_mixed_urtq1_and_native_menu_plans_on_the_pqx_lane(tmp_path):
     assert set(menu) <= entries.keys() and entries["URTQ1_KA4_M0000"]["q256"] == 1024
     assert {f: (entries[f]["grid"], entries[f]["q256"]) for f in menu[1:]} == {
         "BF16": ("native", 4096), "FP8_E4M3": ("native", 2048), "FP8_E4M3_BLOCK": ("native", 2048)}
+
+
+def dsv41_1214(root):
+    """The headers of the text model of DeepSeek-V4.1-Flash-1214 at full size, in one sparse file. The config states the tie flag only
+    in ``text_config``, as the source does."""
+    H, I, E, layers, kv = 5120, 2304, 384, 40, [2, 8, 14, 20]
+    index = [*kv, 24, 28, 32, 36]
+    text = dict(model_type="deepseek_v41_text", num_hidden_layers=layers, num_nextn_predict_layers=3, hidden_size=H, moe_intermediate_size=I,
+                n_routed_experts=E, vocab_size=129280, tie_word_embeddings=False, o_groups=8, sliding_window=128, kv_source_layer_ids=kv,
+                compress_ratios=[0] * 2 + [2] * 18 + [1] * 20 + [0] * 3)
+    config = dict(model_type="deepseek_v41", architectures=["DeepseekV41ForCausalLM"], text_config=text,
+                  quantization_config=dict(weight_block_size=[32, 32], scale_fmt="ue8m0", expert_dtype="fp4"))
+    rows = {"embed.weight": ("BF16", (129280, H)), "head.weight": ("BF16", (129280, H)), "norm.weight": ("BF16", (H,)),
+            "aligner.w1.bias": ("BF16", (16,)), "mtp.0.attn_norm.weight": ("BF16", (H,))}
+    ffn = dict(w1=(I, H), w2=(H, I), w3=(I, H))
+    for i in range(layers):
+        p = f"layers.{i}."
+        for leaf, shape in dict(wq_a=(1280, H), wkv=(512, H), wq_b=(32768, 1280), wo_a=(8192, 4096), wo_b=(H, 8192)).items():
+            rows |= fp8(f"{p}attn.{leaf}", *shape)
+        for leaf, (n, k) in ffn.items():
+            rows |= fp8(f"{p}ffn.shared_experts.{leaf}", n, k)
+            for e in range(E):
+                rows[f"{p}ffn.experts.{e}.{leaf}.weight"], rows[f"{p}ffn.experts.{e}.{leaf}.scale"] = ("I8", (n, k // 2)), ("F8_E8M0", (n, k // 32))
+        rows |= {p + k: v for k, v in {
+            "attn_norm.weight": ("BF16", (H,)), "ffn_norm.weight": ("BF16", (H,)), "attn.q_norm.weight": ("BF16", (1280,)),
+            "attn.kv_norm.weight": ("BF16", (512,)), "attn.attn_sink": ("F32", (64,)), "ffn.gate.weight": ("BF16", (E, H)),
+            "ffn.gate.bias": ("F32", (E,)), "ffn.gate.bias_vl": ("F32", (E,))}.items()}
+        for part in ("attn", "ffn"):
+            rows |= {f"{p}hc_{part}_fn": ("F32", (24, 4 * H)), f"{p}hc_{part}_base": ("F32", (24,)), f"{p}hc_{part}_scale": ("F32", (3,))}
+        if i in kv:
+            rows |= {f"{p}attn.compressor.wkv.weight": ("BF16", (512, H)), f"{p}attn.compressor.norm.weight": ("BF16", (512,)),
+                     f"{p}attn.indexer.wk.weight": ("BF16", (128, 512)), f"{p}attn.indexer.k_norm.weight": ("BF16", (128,))}
+            if text["compress_ratios"][i] == 2:
+                rows[f"{p}attn.compressor.wgate.weight"] = "BF16", (512, H)
+        if i in index:
+            rows |= fp8(f"{p}attn.indexer.wq_b", 4096, 1280) | {f"{p}attn.indexer.weights_proj.weight": ("BF16", (32, H))}
+    for i, n in ((1, 384006168), (14, 384016682)):
+        p = f"layers.{i}.engram."
+        rows |= fp8(p + "embed", n, 256) | {p + "embed.scale": ("F8_E8M0", (n, 8))} | fp8(p + "wkv", 25600, 6144)
+        rows |= {p + k: ("BF16", (4, H)) for k in ("q_weight", "k_weight")}
+    header, end = {}, 0
+    for name, (dtype, shape) in rows.items():
+        header[name] = dict(dtype=dtype, shape=list(shape), data_offsets=[end, end := end + WIDTH[dtype] * prod(shape)])
+    raw = json.dumps(header).encode()
+    raw += b" " * (-len(raw) % 8)
+    with (root / "model.safetensors").open("wb") as shard:
+        shard.write(len(raw).to_bytes(8, "little") + raw)
+        shard.truncate(8 + len(raw) + end)
+    (root / "model.safetensors.index.json").write_text(json.dumps(dict(weight_map=dict.fromkeys(rows, "model.safetensors"))))
+    (root / "config.json").write_text(json.dumps(config))
+
+
+# Totals of integration/artifacts/rank_budget.json (vllm-pqx 0.3.1, checked there against the ledgers of the registered vLLM class) for
+# (routed, attention, shared) bits and head 6. The workspace of one MoE pass is not a weight, so the plan does not hold it.
+WORKSPACE = dict(tp1=421676800, tp2=336742144, ep2=421676032, pp2=421676800)
+FIXED = dict(tp1=[1068672448], tp2=[754094528] * 2, ep2=[754094528] * 2, pp2=[851411936, 217260512])
+RANK_BUDGET = {
+    "tp1": {(1, 4, 4): [75195107008], (1.5, 4, 4): [109168969408], (2.5, 2.5, 2.5): [175901656768]},
+    "tp2": {(1, 4, 4): [38273450432] * 2, (2.5, 4, 4): [89234244032] * 2, (2.5, 2.5, 2.5): [88592318912] * 2},
+    "ep2": {(1, 4, 4): [38121318080] * 2, (2.5, 4, 4): [89082111680] * 2, (2.5, 2.5, 2.5): [88440186560] * 2},
+    "pp2": {(1, 4, 4): [38539029216, 37077754592], (2.5, 4, 4): [89499822816, 88038548192], (2.5, 2.5, 2.5): [88892304096, 87431029472]},
+}
+
+
+@pytest.mark.parametrize("topology", RANK_BUDGET)
+def test_dsv41_release_matches_the_audited_rank_budget(tmp_path, monkeypatch, topology):
+    """46,681 leaves and 550,723,911,680 parameters. Each rank holds the bytes of the audited budget, byte for byte."""
+    monkeypatch.setitem(sys.modules, "tessera", None)
+    dsv41_1214(tmp_path)
+    tables = [dict(tensor=f"layers.{i}.engram.embed.weight", kind="raw", tier="local_nvme") for i in (1, 14)]
+    routed, shared = ([format_urtq_name(k) for k in rates] for rates in ((1, 1.5, 2, 2.5, 3, 3.5), (3, 3.5, 4, 4.5, 5)))
+    attention, head = [*shared, format_urtq_name(6)], [format_urtq_name(k) for k in (5, 6)]
+    spec = dict(model=".", lane="pqx", tensor_parallel=2 if topology in ("tp2", "ep2") else 1, release_topology=topology, unified_memory=True,
+                excluded_components=["vision", "mtp"], table_placements=tables, compat_profile="extended", must_understand=["per_expert_mixed_k"],
+                candidate_formats=dict(dense=attention, shared_experts=shared, routed_moe=routed, lm_head=head))
+    plan, topo = planner.campaign_plan_documents(spec, tmp_path)
+    units, blocks = plan["units"], {b["module"]: b["candidate_formats"] for b in topo["blocks"]}
+    assert len(units) == 46681 and plan["quantizable_params"] == 550723911680 == sum(u["in_features"] * u["out_features"] for u in units.values())
+    groups = [f"layers.7.attn.wo_a.g{g}" for g in range(8)]
+    assert [plan["rank_shapes"][g] for g in groups] == [[1024, 4096]] * 8 and "layers.7.attn.wo_a" not in units
+    assert [plan["source_rows"][g] for g in groups] == [[1024 * g, 1024 * g + 1024] for g in range(8)]
+    # Attention and each group keep the half rates. The cell count is that of the WS-C audit for six routed rates.
+    for module, menu in {"layers.7.attn.wq_b": attention, groups[5]: attention, "layers.7.ffn.shared_experts.w2": shared,
+                         "layers.7.ffn.experts": routed, "lm_head": head}.items():
+        assert blocks[module] == tuple((f, f) for f in menu)
+    assert sum(len(b["candidate_formats"]) * len(b["members"]) for b in topo["blocks"]) == 279962
+    ranks = 1 if topology == "tp1" else 2
+    embed = [1323827200] if topology == "tp1" else [1323827200, 0] if topology == "pp2" else [661913600] * 2
+    assert plan["fixed_resident"] == list(topo["fixed_resident"]) == [a + b for a, b in zip(FIXED[topology], embed)]
+    # Widening to BF16 sets the stored bytes. They do not depend on the ranks. The two tables add their source planes.
+    assert plan["fixed_wire"] == 1068672448 + 1323827200 and topo["fixed_wire"] == plan["fixed_wire"] + (384006168 + 384016682) * 264
+    _, roles = pqx_cohorts(units, True, compat_profile="extended", must_understand=["per_expert_mixed_k"])
+    for (experts, attn, both), want in RANK_BUDGET[topology].items():
+        rate = lambda n: 6 if n == "lm_head" else attn if ".attn." in n else both if ".shared_experts." in n else experts
+        _, held = validate_pqx_assignment({n: format_urtq_name(rate(n)) for n in units}, units, roles, True, ranks, compat_profile="extended",
+                                          must_understand=["per_expert_mixed_k"], include_moe_tables=True)
+        assert [a + b + WORKSPACE[topology] for a, b in zip(held, plan["fixed_resident"])] == want
+    kv = dict(tp1=([1790], [2990080]), tp2=([1790] * 2, [2990080] * 2), ep2=([1790] * 2, [2990080] * 2), pp2=([1074, 716], [1495040] * 2))[topology]
+    assert plan["kv"] == dict(zip(("bytes_per_context_token", "window_bytes_per_sequence"), kv))
+    artifact = plan["artifact"]
+    assert artifact["config"] == dict(architectures=["DeepseekV41ForCausalLM"], tie_word_embeddings=False, text_config=dict(tie_word_embeddings=False))
+    assert artifact["moe_boundary"] == ("moe_tp_fp32_partial" if topology == "tp2" else "moe_reference_boundaries")
+    assert artifact["fixed_tensors"]["layers.3.ffn.gate.bias"] == dict(name="layers.3.ffn.gate.e_score_correction_bias")
+    assert {k for k, v in artifact["fixed_tensors"].items() if "dtype" in v} == {
+        *(f"layers.{i}.engram.wkv.weight" for i in (1, 14)), *(f"layers.{i}.attn.indexer.wq_b.weight" for i in (2, 8, 14, 20, 24, 28, 32, 36))}
+    assert "layers.0.ffn.gate.bias_vl" in plan["excluded_source_bytes"] and not any("bias_vl" in k for k in plan["fixed_source_bytes"])
+    if topology == "pp2":
+        first, last = plan["partition"]["stages"]
+        assert (first["layers"], last["layers"]) == (list(range(20)), list(range(20, 40)))
+        assert (first["fixed"], last["fixed"], last["lm_head"]) == (["embed.weight"], ["norm.weight"], True)
+
+
+def served(root, topology, **change):
+    spec, _ = dsv41(root, num_hidden_layers=2, **change.pop("text", {}))
+    tables = [dict(tensor="layers.0.engram.embed.weight", kind="raw", tier="local_nvme")]
+    return spec | dict(release_topology=topology, tensor_parallel=2 if topology in ("tp2", "ep2") else 1, table_placements=tables) | change
+
+
+def test_release_topologies_place_units(tmp_path):
+    units, rosters = {}, set()
+    for topology in ("tp1", "tp2", "ep2", "pp2"):
+        spec = served(tmp_path, topology)
+        plan, _ = planner.campaign_plan_documents(spec, tmp_path)
+        rosters.add(plan["roster_sha256"])
+        units[topology] = {n: {k: v for k, v in u.items() if k in ("rank", "tp_axis")} for n, u in plan["units"].items()}
+    assert len(rosters) == 1  # One render pool serves each topology. Another menu is another pool.
+    spec["candidate_formats"]["routed_moe"] = [K3]
+    assert planner.campaign_plan_documents(spec, tmp_path)[0]["roster_sha256"] not in rosters
+    for topology in ("tp2", "ep2"):
+        got = units[topology]
+        assert got["layers.1.attn.wq_a"] == got["layers.1.attn.wkv"] == {} and got["layers.1.attn.wq_b"] == got["lm_head"] == dict(tp_axis="column")
+        assert got["layers.1.attn.wo_b"] == got["layers.1.ffn.shared_experts.w2"] == dict(tp_axis="row")
+        assert [got[f"layers.1.attn.wo_a.g{g}"] for g in (0, 1)] == [dict(rank=0), dict(rank=1)]
+    assert [units["tp2"][f"layers.1.ffn.experts.1.{w}"]["tp_axis"] for w in ("w1", "w2", "w3")] == ["column", "row", "column"]
+    assert [units["ep2"][f"layers.1.ffn.experts.{e}.w2"] for e in (0, 1)] == [dict(rank=0), dict(rank=1)]
+    assert all(u == dict(rank=int(n.startswith("layers.1.") or n == "lm_head")) for n, u in units["pp2"].items())
+
+
+@pytest.mark.parametrize("topology,change,pattern", [
+    ("tp2", dict(table_placements=[]), "places each file-backed table"),
+    ("tp1", dict(partition=STAGES), "no partition"),
+    ("tp1", dict(table_placements=[dict(tensor="layers.0.engram.embed.weight", kind="raw", tier="host_pinned")], unified_memory=True), "placement host_pinned"),
+    ("pp2", dict(text=dict(kv_source_layer_ids=[0])), "no KV source layer starts a stage at layer 1"),
+    ("ep2", dict(text=dict(n_routed_experts=3)), "3 parts do not split over 2 ranks"),
+    ("tp2", dict(text=dict(o_groups=1)), "1 parts do not split over 2 ranks"),
+    ("tp2", dict(text=dict(o_groups=3)), "uneven PQX groups"),
+])
+def test_release_topology_refusals(tmp_path, topology, change, pattern):
+    spec = served(tmp_path, topology, **change)
+    with pytest.raises(ValueError, match=pattern):
+        planner.campaign_plan_documents(spec, tmp_path)
+
+
+def test_expert_parallel_stacks_have_equal_ranges_in_rank_order(tmp_path):
+    plan, _ = planner.campaign_plan_documents(served(tmp_path, "ep2"), tmp_path)
+    costs = {u: {f: dict(b2=10 - int(f[-1])) for f in ((HEAD,) if u == "lm_head" else (K2, K3))} for u in plan["units"]}
+    assemble_pqx_prices(plan | dict(sensitivity=[write(tmp_path, "costs.json", codec.encoded(dict(per_unit=costs)))]), tmp_path, tmp_path)
+    schedule, caps = json.loads((tmp_path / "schedule.json").read_bytes()), WorkloadCaps(None, None, None, None)
+    # Strict PQX has one rate for a whole stack, so an expert-parallel plan needs a cohort for each expert.
+    with pytest.raises(CoverageError, match="split PQX cohort"):
+        bind_pqx_problem(schedule, caps)
+
+
+def test_release_declaration_is_closed():
+    spec = json.loads((Path(planner.__file__).parent / "model_profiles/specs/deepseek_v41.json").read_text())["release"]
+    assert ReleaseSpec.from_dict(spec).kv_record_bytes == (584, 132)
+    for bad in (spec | dict(extra=1), {k: v for k, v in spec.items() if k != "tp_axes"}, spec | dict(tp_axes=dict(w1="diagonal")),
+                spec | dict(kv_record_bytes=[584, 0])):
+        with pytest.raises(ValueError, match="release"):
+            ReleaseSpec.from_dict(bad)

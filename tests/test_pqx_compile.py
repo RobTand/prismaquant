@@ -344,3 +344,43 @@ def test_expert_leaf_name_grammar_matches_reader_for_bare_projections_and_root_e
         with pytest.raises(ValueError, match="duplicate MoE projection"):
             compile_pqx_release(dup_out, dup_leaves, config=CONFIG, private=PRIVATE, sidecar_compression="gzip")
         assert not dup_out.exists()
+
+
+def test_checkpoint_pins_plain_offsets_and_copied_bytes(tmp_path, monkeypatch):
+    from prismaquant import pqx_compile as compiler
+
+    src, out = tmp_path / "src", tmp_path / "out"
+    src.mkdir()
+    path = src / "model.safetensors"
+    a, b = "model.a.weight", "model.b.weight"
+    save_file({a: torch.ones(16), b: torch.full((16,), 2.), Q + ".weight": torch.ones(16, 32)}, path)
+    (src / "config.json").write_text(json.dumps(CONFIG))
+    raw = path.read_bytes()
+    start = 8 + int.from_bytes(raw[:8], "little")
+    alternate = raw[:start].replace(a.encode(), b"model.x.weight").replace(b.encode(), a.encode()).replace(b"model.x.weight", b.encode())
+    assert alternate != raw[:start]
+    path.write_bytes(alternate + raw[start:])
+
+    def restore(directory):
+        headers = read_checkpoint_headers(directory)
+        if directory == src:
+            path.write_bytes(raw)
+        return headers
+
+    monkeypatch.setattr(compiler, "read_checkpoint_headers", restore)
+    args = src, tmp_path / "pool", {Q: dict(format="BF16")}, out
+    with pytest.raises(ValueError, match="shard header changed since planning"):
+        compile_pqx_checkpoint(*args, private=PRIVATE)
+    assert not out.exists()
+    write = compiler._write_planes
+
+    def corrupt(destination, planes, pins):
+        data = bytearray(raw)
+        data[planes[a].begin] ^= 1
+        path.write_bytes(data)
+        return write(destination, planes, pins)
+
+    monkeypatch.setattr(compiler, "_write_planes", corrupt)
+    with pytest.raises(ValueError, match="written span differs from its selected pin"):
+        compile_pqx_checkpoint(*args, private=PRIVATE)
+    assert not out.exists()

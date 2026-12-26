@@ -88,10 +88,19 @@ def pqx_block_options(units, costs, *, gated, degree, phase_ms, compat_profile=P
     policy = dict(compat_profile=compat_profile, must_understand=must_understand)
     groups, roles = pqx_cohorts(units, gated, fused=tuple(fused), **policy)
     policy |= dict(runtime=runtime, fused=tuple(fused))
-    zero = (0,) * degree
+    zero, priced = (0,) * degree, {}
+
+    def price(assignment):
+        """The bytes of an option. Two experts, or two dense units, of equal content have equal bytes, so each content is priced once."""
+        if len({roles[n][:2] if n in roles else n for n in assignment}) > 1:
+            return validate_pqx_assignment(assignment, units, roles, gated, degree, **policy)
+        key = tuple((repr(sorted(units[n].items())), n in roles and roles[n][2], fmt) for n, fmt in assignment.items())
+        if key not in priced:
+            priced[key] = validate_pqx_assignment(assignment, units, roles, gated, degree, **policy)
+        return priced[key]
 
     def member_price(member, fmt):
-        wire, resident = validate_pqx_assignment({member: fmt}, units, roles, gated, degree, **policy)
+        wire, resident = price({member: fmt})
         times = costs[member][fmt].get("phase_ms", phase_ms)
         return (Fraction(costs[member][fmt]["b2"]), wire, *resident, *(Fraction(times[p]) for p in sorted(times)))
 
@@ -101,7 +110,7 @@ def pqx_block_options(units, costs, *, gated, degree, phase_ms, compat_profile=P
                   [dict.fromkeys(members, fmt) for fmt in sorted(set.intersection(*(set(costs[n]) for n in members)))])
         menu = []
         for assignment in tuples:
-            wire, resident = validate_pqx_assignment(assignment, units, roles, gated, degree, **policy)
+            wire, resident = price(assignment)
             rows = [costs[n][assignment[n]] for n in members]
             times = [row.get("phase_ms", phase_ms) for row in rows]
             require(times[0] and all(t.keys() == times[0].keys() for t in times), "different PQX workload phases")

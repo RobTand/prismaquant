@@ -195,7 +195,8 @@ def ordered_boundary_records(manifest, n_sequences, *, layer):
 
 
 def write_final_hidden(runner, calibration_ids, boundary_records, *, boundary_session,
-                       layer, out_dir, session, read_ahead_bytes, head=None, progress=None):
+                       layer, out_dir, session, read_ahead_bytes, head=None, progress=None,
+                       samples=None):
     """Phase 1: every sequence's post-final-norm hidden state, as exact entries.
 
     ``boundary_records`` come from :func:`ordered_boundary_records`. They are
@@ -207,6 +208,10 @@ def write_final_hidden(runner, calibration_ids, boundary_records, *, boundary_se
     ``progress``, when given, is called with the count of sequences written
     after each one.
 
+    ``samples`` is the ``[start, stop)`` range of the draw this runner owns; its
+    entries keep their global sequence numbers. Each range writes to its own
+    ``out_dir``, and :func:`join_final_hidden` orders the ranges' results.
+
     Returns ``(records, head_check)``. Refuses an output directory that
     already holds entries: a retry writes to a new one.
     """
@@ -217,16 +222,19 @@ def write_final_hidden(runner, calibration_ids, boundary_records, *, boundary_se
     if len(boundary_records) != n_sequences:
         raise RuntimeError(
             f"{len(boundary_records)} boundary entries for {n_sequences} calibration sequences")
+    first, stop = (0, n_sequences) if samples is None else samples
+    if not 0 <= first < stop <= n_sequences:
+        raise RuntimeError(f"sequences {first}:{stop} are not a range of the {n_sequences}-sequence draw")
     entries = Path(out_dir) / "entries"
     if entries.exists() and any(entries.iterdir()):
         raise RuntimeError(f"{entries} already holds entries; write to a new directory")
     entries.mkdir(parents=True, exist_ok=True)
     records, head_check = [], []
     stream = stream_exact_entry_tensors(
-        boundary_records, expected_session=boundary_session,
+        boundary_records[first:stop], expected_session=boundary_session,
         max_resident_bytes=read_ahead_bytes)
     with closing(stream):
-        for index, (record, boundary) in enumerate(stream):
+        for index, (record, boundary) in enumerate(stream, first):
             if record["name"] != boundary_records[index]["name"]:
                 raise RuntimeError(f"boundary stream yielded {record['name']} at sequence {index}")
             ids = calibration_ids[index:index + 1]
@@ -252,7 +260,42 @@ def write_final_hidden(runner, calibration_ids, boundary_records, *, boundary_se
                 max_file_bytes=value.numel() * value.element_size() + (1 << 16))
             records.append(exact_entry_record(reference))
             if progress is not None:
-                progress(index + 1)
+                progress(index + 1 - first)
+    return records, head_check
+
+
+def join_final_hidden(parts, n_sequences, *, layer=None, session=None):
+    """One ``(records, head_check)`` in sequence order, from the ranges' in any order.
+
+    Refuses a missing or repeated sequence, a second layer or session (or one
+    other than ``layer`` and ``session``), and an entry file that is absent or not
+    its recorded size. The exact reader verifies each entry's bytes.
+    """
+    parts = list(parts)
+    if int(n_sequences) < 1:
+        raise RuntimeError("a final-hidden join needs at least one sequence")
+    records = sorted((record for part, _ in parts for record in part),
+                     key=lambda record: record["metadata"]["identity"]["coordinates"]["batch"])
+    head_check = sorted((row for _, part in parts for row in part), key=lambda row: row["sequence"])
+    every = list(range(int(n_sequences)))
+    identities = [record["metadata"]["identity"] for record in records]
+    if [identity["coordinates"]["batch"] for identity in identities] != every:
+        raise RuntimeError(f"the final-hidden ranges do not hold each of {n_sequences} sequences once")
+    layer = identities[0]["coordinates"]["layer"] if layer is None else int(layer)
+    session = identities[0]["session"] if session is None else session
+    for index, (record, identity) in enumerate(zip(records, identities)):
+        name = f"final-hidden-{index}"
+        if record["name"] != name or identity != {"kind": "final_hidden", "session": session, "slot": name,
+                                                  "coordinates": {"batch": index, "layer": layer}}:
+            raise RuntimeError(f"final-hidden entry {index} is not layer {layer}'s in one session")
+        try:
+            size = Path(record["path"]).stat().st_size
+        except OSError as exc:
+            raise RuntimeError(f"{record['path']} is missing") from exc
+        if size != record["file_bytes"]:
+            raise RuntimeError(f"{record['path']} is not the size its record names")
+    if head_check and [row["sequence"] for row in head_check] != every:
+        raise RuntimeError("the final-hidden ranges did not check the head on every sequence")
     return records, head_check
 
 
@@ -532,6 +575,7 @@ __all__ = [
     "final_hidden",
     "final_hidden_session",
     "final_hidden_stream",
+    "join_final_hidden",
     "mtp_anchor_groups",
     "mtp_census",
     "mtp_expert_projection",

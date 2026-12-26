@@ -33,6 +33,7 @@ import json
 import os
 import pickle
 import shutil
+import sys
 import tempfile
 import time
 from collections.abc import Sequence
@@ -235,6 +236,13 @@ def _load_cache_calibration(tokenizer, args) -> torch.Tensor:
     )
 
 
+def _read_include_qnames(path) -> list[str] | None:
+    if not path:
+        return None
+    return [line.strip() for line in Path(path).read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith("#")]
+
+
 def _run_streaming(args, formats, levers, dtype) -> int:
     """Streaming per-layer render path for models too large to load whole.
 
@@ -309,24 +317,21 @@ def _run_streaming(args, formats, levers, dtype) -> int:
     calib_ids = _load_cache_calibration(tokenizer, args)
     calib_hash = calibration_data_hash(calib_ids)
 
-    include_qnames = None
-    if args.include_qnames_file:
-        include_path = Path(args.include_qnames_file)
-        include_qnames = [
-            line.strip()
-            for line in include_path.read_text().splitlines()
-            if line.strip() and not line.lstrip().startswith("#")
-        ]
-        if not include_qnames:
-            print(
-                "[build-prod-cache] FAIL: --include-qnames-file contains no "
-                "qnames",
-                flush=True,
-            )
-            return 2
+    include_qnames = _read_include_qnames(args.include_qnames_file)
+    if include_qnames is not None and not include_qnames:
+        print(
+            "[build-prod-cache] FAIL: --include-qnames-file contains no "
+            "qnames",
+            flush=True,
+        )
+        return 2
 
     profile = detect_profile_with_warning(args.model, entrypoint="build-prod-cache/mtp")
     if args.layer_range is not None:
+        if profile is None:
+            print("[build-prod-cache] FAIL: --layer-range needs a model profile: it names the body layers",
+                  flush=True)
+            return 2
         start, stop = args.layer_range
         prefix = profile.live_to_recipe_name(profile.body_layer_prefix() + ".")
         include_qnames = [
@@ -374,6 +379,66 @@ def _run_streaming(args, formats, levers, dtype) -> int:
         col_weights=col_weights,
     )
     return _publish_cache(cache, args, time.monotonic() - t0, render_assignment, include_qnames)
+
+
+def layer_interval_rows(argv, *, num_layers, workers, rendered=None) -> list[dict]:
+    """The streaming build ``argv`` as rows over contiguous layer intervals that tile the model.
+
+    Each row reads the same activation cache and writes a private bundle beside
+    the build's ``--output``. Only the row that starts at layer 0 owns the root
+    and auxiliary entries. ``union_production_cache`` then verifies the bundles
+    and publishes the one complete index; it refuses a missing or repeated entry.
+
+    ``rendered`` names the layers with an entry to render, layer 0 standing for
+    the root and auxiliary entries too; ``None`` is every layer. The union
+    accepts no empty bundle, so an interval without one joins its neighbor. It
+    also needs two bundles, so a lone interval is the build itself: it keeps
+    ``--output`` and has no manifest to union.
+    """
+    from prismaquant.chain_range_split import even_ranges
+
+    owned = argparse.ArgumentParser(add_help=False)  # abbreviations too, as the caller's parser took them
+    for flag in ("--output", "--cache-dir", "--layer-range", "--layer-intervals"):
+        owned.add_argument(flag)
+    paths, shared = owned.parse_known_args(argv)
+
+    def empty(start, stop):
+        return rendered is not None and not any(start <= layer < stop for layer in rendered)
+
+    intervals = []
+    for start, stop in even_ranges(num_layers, 1, min(workers, num_layers)):
+        if intervals and (empty(start, stop) or empty(*intervals[-1])):
+            intervals[-1][1] = stop
+        else:
+            intervals.append([start, stop])
+    root = Path(paths.output + ".intervals")
+    if len(intervals) == 1:
+        return [{"shard_id": "whole", "layers": intervals[0], "manifest": None,
+                 "argv": [*shared, "--output", paths.output, "--cache-dir", paths.cache_dir or str(root / "cache")]}]
+    rows = []
+    for start, stop in intervals:
+        bundle = root / f"layers-{start:03d}-{stop:03d}"
+        rows.append({"shard_id": bundle.name, "layers": [start, stop], "manifest": str(bundle / "manifest.json"),
+                     "argv": [*shared, "--layer-range", f"{start}:{stop}", "--output", str(bundle / "cache.pkl"),
+                              "--cache-dir", str(bundle / "cache")]})
+    return rows
+
+
+def _layer_interval_plan(args, argv) -> list[dict]:
+    """:func:`layer_interval_rows` for the parsed build, over the layers its recipe renders."""
+    from prismaquant.streaming_production_cache import _layer_index_of, _nonbf16_assignment
+
+    source = resolve_source_checkpoint_path(args.model)
+    config = json.loads((Path(source) / "config.json").read_bytes())
+    profile = detect_profile_with_warning(str(source), entrypoint="build-prod-cache/intervals")
+    if profile is None:
+        raise ValueError("--layer-intervals needs a model profile: it names the body layers")
+    prefix = profile.live_to_recipe_name(profile.body_layer_prefix() + ".")
+    assignment, _meta = _cache_recipe_intake(args.render_layer_config, args.render_scope)
+    selected = _filter_assignment_to_include_qnames(assignment, _read_include_qnames(args.include_qnames_file))
+    return layer_interval_rows(
+        argv, workers=args.layer_intervals, num_layers=config.get("text_config", config)["num_hidden_layers"],
+        rendered={_layer_index_of(name, prefix) or 0 for name in _nonbf16_assignment(selected)})
 
 
 def _publish_cache(cache, args, elapsed, assignment, include_qnames, *, qnames=None, formats=None):
@@ -568,6 +633,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     p.add_argument("--layer-range", type=lambda value: tuple(map(int, value.split(":"))),
                    help="Render streamed layers [a, b). The first range also owns auxiliary entries.")
+    p.add_argument("--layer-intervals", type=int, metavar="N",
+                   help="Render nothing: print at most N rows of this streaming build, one per disjoint layer "
+                        "interval, each with its own --output and --cache-dir. Union them with "
+                        "union_production_cache. A single row is the whole build and needs no union.")
     p.add_argument(
         "--streaming",
         action="store_true",
@@ -602,6 +671,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         or not 0 <= args.layer_range[0] < args.layer_range[1]
     ):
         p.error("--layer-range requires --streaming and 0 <= a < b, written as a:b")
+    if args.layer_intervals is not None:
+        if (args.layer_intervals < 1 or args.layer_range is not None or not args.streaming
+                or args.render_scope != "assignment" or not args.activation_cache_dir
+                or not args.render_layer_config):
+            p.error("--layer-intervals splits one whole --streaming --render-scope assignment build with a "
+                    "--render-layer-config and an --activation-cache-dir into at most N >= 1 rows")
+        try:
+            rows = _layer_interval_plan(args, sys.argv[1:] if argv is None else list(argv))
+        except (OSError, KeyError, ValueError) as error:
+            p.error(f"--layer-intervals cannot plan this build: {error!r}")
+        for row in rows:
+            print(json.dumps(row), flush=True)
+        return 0
 
     layer_config = args.render_layer_config
     if not args.streaming:

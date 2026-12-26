@@ -2,15 +2,24 @@
 
 PrismaQuant derives every resident byte and dispatch rule of the PQX lane from ``vllm_pqx.runtime_contract``; it
 restates none of them. ``contract()`` imports the pinned module lazily (only the PQX lane needs it) and refuses a
-contract whose canonical digest, schema or dispatch scope differs from the pin.
+contract whose canonical digest, schema or dispatch scope differs from the pin. Two commits can publish one contract, so
+it also hashes the Python files of the package that was imported, from a checkout or from a wheel.
+
+``MODULE.bazel`` pins the same commit as an archive for Bazel. When the pin moves to a commit that GitHub does not serve yet,
+its ``sha256`` stays a placeholder of zeros, which Bazel refuses. After the merge of that commit in vllm-pqx, one change sets the archive ``sha256``,
+and, if the merged commit is another one, the commit in ``MODULE.bazel``, in ``PIN`` and in ``docs/ARCHITECTURE.md``. ``source_sha256`` changes only if a file does.
 """
 
-from .digests import DIRECT_ASCII_LAX
+from functools import cache
+from pathlib import Path
 
-# Pinned released vllm-pqx v0.3.0 commit (depends on pqx-ext>=0.4.0); contract() checks the digest.
-PIN = dict(package="vllm_pqx", commit="d9d462cef847609bf3b0ad957e8aa79244ebe29a",
+from .digests import DIRECT_ASCII_LAX, provisioning_tree_sha256
+
+# Pinned vllm-pqx v0.3.1 candidate (depends on pqx-ext>=0.4.1); contract() checks the digest.
+PIN = dict(package="vllm_pqx", commit="fbbbdd073ee7f5353df4c720392d535047fa1e13",
            schema="vllm_pqx.urtq1_runtime_contract.v1",
-           contract_sha256="0ecb379ee19f5325d53413efac10307560f5ed9283762cd81b83ab26f8769de0")
+           contract_sha256="7bae4c67a6b8c90acc6b129126f4dad70ac337b71c9913b058af6fbf3db639f5",
+           source_sha256="3f0b959ba884505a172c6cfb3750b0149bbdbadc24d227a9b3b9bc84312feb0e")
 GATE_SCOPE, ROUTE_CENSUS_API = "bind_time_static_route_census", "vllm_pqx.ops.urtq1_route_census"
 ACTIVATION_CONTRACT = "per_leaf_prefill_activation_v2"
 ACTIVATION_CAPABILITY_TOKEN = "per_leaf_activation_precision_v2"
@@ -27,8 +36,20 @@ def contract_digest(table):
     return DIRECT_ASCII_LAX.sha256(table)  # sorted keys, compact separators: the pinned recipe
 
 
+@cache
+def package_source_sha256(folder):
+    """One digest for the names and the bytes of all Python files of a package folder."""
+    return provisioning_tree_sha256(sorted((p.relative_to(folder).as_posix(), p.read_bytes()) for p in Path(folder).rglob("*.py")))
+
+
+def identity():
+    """What a priced solve and its release record about the runtime, after the checks of :func:`contract`."""
+    contract()
+    return dict(PIN)
+
+
 def contract():
-    """The pinned ``vllm_pqx.runtime_contract`` module, after the digest, schema and dispatch-scope checks."""
+    """The pinned ``vllm_pqx.runtime_contract`` module, after the digest, schema, dispatch-scope and package source checks."""
     from vllm_pqx import runtime_contract as rc
 
     table = rc.URTQ1_RUNTIME_CONTRACT
@@ -44,6 +65,8 @@ def contract():
         and ap.get("census_api") == ACTIVATION_CENSUS_API,
         "the installed contract lacks the pinned per-leaf prefill activation capability",
     )
+    found = package_source_sha256(str(Path(rc.__file__).parent))
+    _check_contract(found == PIN["source_sha256"], f"the installed package is not the source of commit {PIN['commit']}: {found}")
     return rc
 
 

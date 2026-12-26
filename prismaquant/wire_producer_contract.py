@@ -3,7 +3,7 @@ from pathlib import Path
 import re
 
 
-WIRE_GPU_ARCH = {"aarch64-cuda": "sm_121", "x86_64-rocm": "gfx1201"}
+WIRE_GPU_ARCH = {"aarch64-cuda": "sm_121", "x86_64-rocm": "gfx1201", "x86_64-cuda": "sm_86"}
 PRODUCER_IMAGE_ENV = "PACT_WIRE_PRODUCER_IMAGE"
 TESSERA_PRODUCER_TARGET = Path("/tessera-producer")
 

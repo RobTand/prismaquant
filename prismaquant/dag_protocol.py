@@ -1,7 +1,7 @@
 """Campaign jobs. Only the backend can interpret a submission ID."""
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import NewType, Protocol
 
@@ -26,6 +26,18 @@ class FailureClass(StrEnum):
     CONTRACT_FAILURE = "CONTRACT_FAILURE"
     RESOURCE_REFUSAL = "RESOURCE_REFUSAL"
     TRANSIENT_INFRA = "TRANSIENT_INFRA"
+    #: Work outside the fleet, such as a lab container, held the host. Nothing failed, so this uses up no retry.
+    HOST_YIELD = "HOST_YIELD"
+
+
+#: Another attempt can follow only these.
+RETRYABLE = frozenset((FailureClass.TRANSIENT_INFRA, FailureClass.HOST_YIELD))
+#: A host that yielded gets no job for this time.
+HOST_YIELD_PAUSE_S = 120
+
+
+class HostYield(RuntimeError):
+    """A worker found work outside the fleet on its host, and ran nothing or lost its GPU to it."""
 
 
 def placement_limits(limits):
@@ -50,6 +62,7 @@ class HostCapacity:
     exclusive_pools: tuple[str, ...] = ()
     host_only: bool = False
     shared_memory_gib: int | None = None
+    uma: bool = False
 
     def __post_init__(self):
         for name in ("platform", "arch"):
@@ -59,13 +72,17 @@ class HostCapacity:
         check.integer(self.gpus, where="gpus", minimum=0)
         for name in ("cores", "memory_gib", "shares_per_gpu"):
             check.integer(getattr(self, name), where=name, minimum=1)
-        check.require(type(self.host_only) is bool, "invalid host_only")
+        check.require(type(self.host_only) is bool and type(self.uma) is bool, "invalid host_only or uma")
         if self.shared_memory_gib is not None:
             check.integer(self.shared_memory_gib, where="shared_memory_gib", minimum=1, maximum=self.memory_gib)
         pools = self.exclusive_pools
         check.require(isinstance(pools, tuple) and
                       len({check.string(p, where="exclusive pool") for p in pools}) == len(pools),
                       "expected unique exclusive pools")
+
+
+class AdmissionHold(BlockingIOError, ValueError):
+    """Fleet data is valid, but the job must wait for a new sample."""
 
 
 class LeasePool(str):
@@ -99,6 +116,15 @@ class ResourceReq:
     nodes: int = 1
     eligible_hosts: tuple[str, ...] = ()
     estimated_duration_s: int | None = None
+    #: A mixed fleet can need different amounts and a drain on only the large UMA placements.
+    per_host: Mapping[str, Mapping[str, int | str]] = field(default_factory=dict)
+
+    host_limit_bytes: int | None = None
+    vram_limit_bytes: int = 0
+
+    def on(self, host):
+        """The request as it runs on ``host``."""
+        return replace(self, per_host={}, **self.per_host.get(host, {})) if self.per_host else self
 
     @classmethod
     def from_dict(cls, fields):
@@ -122,6 +148,17 @@ class ResourceReq:
                       "expected a tuple of unique eligible_hosts")
         if self.estimated_duration_s is not None:
             check.integer(self.estimated_duration_s, where="estimated_duration_s", minimum=1)
+        if self.host_limit_bytes is not None:
+            check.integer(self.host_limit_bytes, where="host_limit_bytes", minimum=1)
+        check.integer(self.vram_limit_bytes, where="vram_limit_bytes", minimum=0)
+        for host, amounts in check.mapping(self.per_host, where="per_host").items():
+            _check_host(host)
+            check.require(self.nodes == 1 and check.mapping(amounts, where=host).keys() <= {"cores", "memory_gib", "exclusive", "host_limit_bytes", "vram_limit_bytes"}, "invalid per_host request")
+            for name, value in amounts.items():
+                if name == "exclusive":
+                    check.require(self.exclusive is None and value == host, "per_host lease must name that host")
+                else:
+                    check.integer(value, where=f"{host} {name}", minimum=1)
         if self.exclusive is not None:
             pool = str(self.exclusive) if isinstance(self.exclusive, LeasePool) else self.exclusive
             check.string(pool, where="exclusive")
@@ -147,8 +184,8 @@ def placement_hosts_for(req: ResourceReq, capacities: Mapping[str, HostCapacity]
             return not cap.host_only
         if placement == cap.arch:
             return not cap.host_only or req.gpus > 0
-        if placement == "unified-memory" and "gb10" in cap.exclusive_pools:
-            return True
+        if placement == "unified-memory":
+            return cap.uma or "gb10" in cap.exclusive_pools
         return placement in (cap.platform, cap.platform.partition("-")[2], *cap.exclusive_pools)
 
     hosts = tuple(h for h, c in capacities.items() if (not allowed or h in allowed) and matches(c)
@@ -171,8 +208,9 @@ def host_cohorts(req, capacities, hosts):
 def eligible_hosts_for(req: ResourceReq, capacities: Mapping[str, HostCapacity]) -> tuple[str, ...]:
     """Reject a request that cannot fit even on an idle fleet."""
     def fits(cap):
-        return (req.cores <= cap.cores and req.memory_gib <= cap.memory_gib
-                and (req.exclusive or cap.shared_memory_gib is None or req.memory_gib <= cap.shared_memory_gib))
+        need = req.on(cap.host)
+        return (need.cores <= cap.cores and need.memory_gib <= cap.memory_gib
+                and (bool(cap.exclusive_pools) if need.exclusive else cap.shared_memory_gib is None or need.memory_gib <= cap.shared_memory_gib))
 
     candidates = tuple(h for h in placement_hosts_for(req, capacities) if fits(capacities[h]))
     hosts = tuple(sorted(h for group in host_cohorts(req, capacities, candidates) if len(group) >= req.nodes for h in group))
@@ -221,7 +259,7 @@ class ExclusiveLease:
 
 @dataclass(frozen=True)
 class SubmissionRecord:
-    """Only a confirmed infrastructure failure can precede another attempt."""
+    """Only a confirmed infrastructure failure or a host that yielded can precede another attempt."""
 
     node_key: str
     submission_id: SubmissionId | None
