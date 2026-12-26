@@ -264,21 +264,36 @@ def write_final_hidden(runner, calibration_ids, boundary_records, *, boundary_se
     return records, head_check
 
 
-def join_final_hidden(parts, n_sequences):
+def join_final_hidden(parts, n_sequences, *, layer=None, session=None):
     """One ``(records, head_check)`` in sequence order, from the ranges' in any order.
 
-    Refuses a missing or repeated sequence and a second session.
+    Refuses a missing or repeated sequence, a second layer or session (or one
+    other than ``layer`` and ``session``), and an entry file that is absent or not
+    its recorded size. The exact reader verifies each entry's bytes.
     """
     parts = list(parts)
+    if int(n_sequences) < 1:
+        raise RuntimeError("a final-hidden join needs at least one sequence")
     records = sorted((record for part, _ in parts for record in part),
                      key=lambda record: record["metadata"]["identity"]["coordinates"]["batch"])
     head_check = sorted((row for _, part in parts for row in part), key=lambda row: row["sequence"])
     every = list(range(int(n_sequences)))
     identities = [record["metadata"]["identity"] for record in records]
-    if ([identity["coordinates"]["batch"] for identity in identities] != every
-            or [record["name"] for record in records] != [f"final-hidden-{index}" for index in every]
-            or any(identity["session"] != identities[0]["session"] for identity in identities)):
-        raise RuntimeError(f"the final-hidden ranges do not hold each of {n_sequences} sequences once in one session")
+    if [identity["coordinates"]["batch"] for identity in identities] != every:
+        raise RuntimeError(f"the final-hidden ranges do not hold each of {n_sequences} sequences once")
+    layer = identities[0]["coordinates"]["layer"] if layer is None else int(layer)
+    session = identities[0]["session"] if session is None else session
+    for index, (record, identity) in enumerate(zip(records, identities)):
+        name = f"final-hidden-{index}"
+        if record["name"] != name or identity != {"kind": "final_hidden", "session": session, "slot": name,
+                                                  "coordinates": {"batch": index, "layer": layer}}:
+            raise RuntimeError(f"final-hidden entry {index} is not layer {layer}'s in one session")
+        try:
+            size = Path(record["path"]).stat().st_size
+        except OSError as exc:
+            raise RuntimeError(f"{record['path']} is missing") from exc
+        if size != record["file_bytes"]:
+            raise RuntimeError(f"{record['path']} is not the size its record names")
     if head_check and [row["sequence"] for row in head_check] != every:
         raise RuntimeError("the final-hidden ranges did not check the head on every sequence")
     return records, head_check

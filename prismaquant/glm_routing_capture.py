@@ -81,32 +81,42 @@ def visit_routed_sequences(runners, tokens, consume, *, first_layer=3, map_fn=ma
     sequence is its own batch, so its arithmetic does not depend on the split.
     Returns ``(visits, final)``: ``(sequence, layer, value)`` rows by sequence
     then layer, and the sha256 of each sequence's hidden state after the last layer.
+    Refuses a boundary or a final state that arrives twice, from one range or two.
     """
     from .stage_a_chain_seed import tensor_payload_sha256
     from .stage_a_chain_split import even_ranges
 
-    if tokens.ndim != 2 or not runners or len({id(runner) for runner in runners}) != len(runners):
-        raise ValueError("routed sequences need [n, T] tokens and distinct runners")
+    runners = list(runners)
+    if (tokens.ndim != 2 or not len(tokens) or not runners
+            or len({id(runner) for runner in runners}) != len(runners)
+            or len({runner.num_layers for runner in runners}) != 1):
+        raise ValueError("routed sequences need [n, T] tokens, n >= 1, and distinct runners of one depth")
     total = len(tokens)
+
+    def once(rows, key, value):
+        if key in rows:
+            raise RuntimeError(f"routed sequence ranges visited {key} twice")
+        rows[key] = value
 
     def run(owned):
         runner, (start, stop) = owned
         visits, final = {}, {}
 
         def record(index, layer, *arguments):
-            visits[start + index, layer] = consume(start + index, layer, *arguments)
+            once(visits, (start + index, layer), consume(start + index, layer, *arguments))
 
         _visit_routed_batches(
             runner, [tokens[index:index + 1] for index in range(start, stop)], record,
-            first_layer=first_layer, boundary_consumer=lambda index, hidden: final.update(
-                {start + index: tensor_payload_sha256(hidden)}))
+            first_layer=first_layer, boundary_consumer=lambda index, hidden: once(
+                final, start + index, tensor_payload_sha256(hidden)))
         return visits, final
 
     visits, final = {}, {}
     for part_visits, part_final in map_fn(
             run, list(zip(runners, even_ranges(total, 1, min(len(runners), total))))):
-        visits.update(part_visits)
-        final.update(part_final)
+        for rows, part in ((visits, part_visits), (final, part_final)):
+            for key, value in part.items():
+                once(rows, key, value)
     expected = [(sequence, layer) for sequence in range(total)
                 for layer in range(first_layer, runners[0].num_layers)]
     if sorted(visits) != expected or sorted(final) != list(range(total)):
