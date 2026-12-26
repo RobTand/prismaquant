@@ -11,8 +11,8 @@ GPU workers are in ``pqx_dsv41_workers.py``.
     dsv41_b2[SHARD-*] ◄─ dsv41_b2_pilot ◄─ dsv41_b2[first shard] ◄─ dsv41_b2_decision ◄─ dsv41_encode (the sealed pool)
 
 * The capture is an input. Its manifest, generation and parts are read, never written.
-* The pilots are units of the pool: one dense unit and one expert unit of each depth layer, and the head. Nothing else is encoded
-  before their live plans pass on a Spark and on celestia.
+* The depth pilots include one dense unit and one expert unit per depth layer and the head. Each eligible producer
+  must also encode a representative unit of each kind before bulk work. Extra copies stay outside the pool.
 * A unit may run on each host that ``admits`` accepts, so the controller gives it to the next free GPU.
 * The sweep numerics are three files outside this repository. Their digest is part of the identity of the capture, so a job
   refuses any other bytes. See ``pqx_dsv41_workers.py``.
@@ -352,6 +352,26 @@ def pilots(plan):
 # ---- the bytes of one unit -----------------------------------------------------------------------------------------------
 
 
+def producer_pilots(plan, eligible, first):
+    """Use the largest eligible span. Prefer distinct depth pilots and reuse the unit as a probe if needed."""
+    candidates, selected = {}, {}
+    for unit in plan["units"]:
+        name = unit["id"]
+        for host in eligible[name]:
+            candidates.setdefault((host, unit["kind"]), []).append(unit)
+    for (host, kind), choices in sorted(candidates.items()):
+        def priority(u):
+            lo, hi = u["experts"] or (0, 0)
+            return hi - lo, u["id"] in first, u["id"] not in selected
+
+        unit = max(choices, key=priority)
+        name = unit["id"]
+        if name in selected:
+            name = f"pilot-{host}-{name}"
+        selected[name] = host, unit
+    return selected
+
+
 def reasons(guard, rate, base):
     """The reasons of the base guard, made again from the errors of the record. ``None`` is an infinite error."""
     rel, worst = (math.inf if guard[k] is None else guard[k] for k in ("rel_frob", "max_row_rel_frob"))
@@ -572,6 +592,13 @@ def check_depth(spec):
             for row in (*doc["live"]["linear"].values(), *(doc["live"]["moe"] or {}).values()):
                 for k in spec["limits"].keys() & (row.keys() if isinstance(row, dict) else ()):
                     worst[k] = max(worst.get(k, 0.0), row[k])
+    proofs = {}
+    for name, item in spec["producers"].items():
+        unit, = _units({name: item["unit"]}).values()
+        need(unit["host"] == item["host"] and unit["unit"] == item["work"] and unit["code_sha256"] == spec["code_sha256"]
+             and unit["capture"] == spec["capture"] and unit["job"]["exit"] == 0, f"{name}: invalid producer pilot")
+        check_unit(unit)
+        proofs[name] = item["unit"]
     paired = spec.get("paired_l2")
     if "2" in layers or spec.get("require_paired_l2") or paired is not None:
         need(l2 and isinstance(paired, dict) and is_digest(paired.get("sha256")) and paired.get("path"), "need L2 pilots and pinned paired L2 evidence")
@@ -583,7 +610,7 @@ def check_depth(spec):
              and evidence.get("plan_sha256") == plan_sha and evidence.get("capture_manifest_sha256") == spec["capture"]["sha256"],
              "paired L2 evidence needs this encode draw, plan and capture")
         check_paired_l2(evidence.get("pairs"), plan["menus"], *l2_inputs(evidence, spec["capture"], *l2))
-    return dict(schema="dsv41.depth.v4", verdict="PASS", limits=spec["limits"], largest=worst, plan_sha256=plan_sha, capture_manifest_sha256=spec["capture"]["sha256"], paired_l2=paired,
+    return dict(schema="dsv41.depth.v4", verdict="PASS", producers=proofs, limits=spec["limits"], largest=worst, plan_sha256=plan_sha, capture_manifest_sha256=spec["capture"]["sha256"], paired_l2=paired,
                 parity={l: {f: i["parity"] for f, i in v.items()} for l, v in spec["parity"].items()})
 
 
@@ -922,7 +949,7 @@ def accept(stage, spec, output):
         got = check_unit_files(output, unit, spec["plan_doc"], spec["guard"], spec["digests"], doc["bind"])
         need(doc["schema"] == "dsv41.encode_unit.v1" and doc["unit"] == unit and doc["bind"]["unit"] == unit["id"] and all(doc[k] == v for k, v in got.items()) and doc["read_back"] == len(got["files"]), f"{unit['id']}: the record is not that of its files")
         need(doc["capture"] == spec["capture"] and doc["job"]["exit"] == 0 and [doc["env"]["WSC_IMAGE_ID"], doc["env"]["WSC_WHEEL_SHA"]] == [spec["host_pins"][host["kind"]][k] for k in ("image_id", "wheel_sha256")], f"{unit['id']}: another capture, image or wheel")
-        need(doc["host"] == doc["env"]["WSC_HOST"] == spec["host"]["name"] and doc["code_sha256"] == spec["code_sha256"], "another encode host or worker")
+        need(doc["host"] == doc["env"]["WSC_HOST"] == spec["host"]["name"] == spec.get("pilot_host", doc["host"]) and doc["code_sha256"] == spec["code_sha256"], "another encode host or worker")
         return dict(unit=ref("unit.json"))
     if op == "parity":
         need(doc["env"]["WSC_HOST"] == spec["host"]["name"], "another parity host")
@@ -1065,16 +1092,21 @@ def graph(docs, out, until, fleet, documents, launcher, store):
         return CampaignGraph(nodes, root=Path(out) / "objects", prepare=lambda name, parents: prepare[name](parents), accept=accept, store=store)
     plan_ref = lambda p: p["dsv41_capture"]["plan"]
 
-    def encode(unit):
+    code = digest([worker_sha, pins["numerics_sha256"], pins["harness"]])
+
+    def encode(unit, **pilot):
         return lambda p: dict(shared, op="encode", unit=unit, plan_doc={k: plan[k] for k in ("menus", "groups")}, generation_id=capture["generation_id"], source=pins["source"], harness=pins["harness"], source_tensors_sha256=pins["source_tensors_sha256"],
                               shared_source=pins["shared_source"], numerics_sha256=pins["numerics_sha256"], policy=pins["fleet"], host_pins=host_pins,
-                              code_sha256=digest([worker_sha, pins["numerics_sha256"], pins["harness"]]))
+                              code_sha256=code, **pilot)
 
-    for u in plan["units"]:
-        hosts = encode_hosts(docs, fleet, u)
-        need(hosts, f"no host may encode {u['id']}")
-        gate = () if u["id"] in first.values() else ("dsv41_depth_gate",)
-        add(unit_name(u["id"]), ("dsv41_capture", *gate), encode(u), *gpu(hosts, encode_shape(u), ESTIMATE_S[u["kind"]], 2 << 30 if u["kind"] == "experts" else 4 << 30))
+    eligible = {name: encode_hosts(docs, fleet, u) for name, u in by_id.items()}
+    producers = producer_pilots(plan, eligible, set(first.values()))
+    for name, u in (by_id | {k: u for k, (_, u) in producers.items()}).items():
+        hosts = (producers[name][0],) if name in producers else eligible[name]
+        need(hosts, f"no host may encode {name}")
+        gate = () if name in first.values() or name in producers else ("dsv41_depth_gate",)
+        make = encode(u, pilot_host=hosts[0]) if name in producers else encode(u)
+        add(unit_name(name), ("dsv41_capture", *gate), make, *gpu(hosts, encode_shape(u), ESTIMATE_S[u["kind"]], 2 << 30 if u["kind"] == "experts" else 4 << 30))
 
     def parity(layer, family, ids):
         def make(p):
@@ -1096,10 +1128,11 @@ def graph(docs, out, until, fleet, documents, launcher, store):
         # The judge gets the same request that the parity node had, so it repeats the same comparison.
         at = {str(l): {f: dict(parity=p[name]["parity"], spec=make(p)) for (m, f), (name, make) in judged.items() if m == l} for l in (*plan["depth_layers"], -1)}
         keep = ("layer", "family", "limits", "units", "guard", "policy", "hosts")
-        return dict(op="depth", depth_layers=plan["depth_layers"], require_paired_l2=2 in plan["depth_layers"], paired_l2=docs["encode"].get("paired_l2"),
+        proofs = {k: dict(host=h, work=u, unit=p[unit_name(k)]["unit"]) for k, (h, u) in producers.items()}
+        return dict(op="depth", producers=proofs, code_sha256=code, depth_layers=plan["depth_layers"], require_paired_l2=2 in plan["depth_layers"], paired_l2=docs["encode"].get("paired_l2"),
                     limits=limits, plan=plan_ref(p), capture=shared["capture"], parity={l: {f: dict(i, spec={k: i["spec"][k] for k in keep}) for f, i in v.items()} for l, v in at.items()})
 
-    add("dsv41_depth_gate", ("dsv41_capture", *(n for n, _ in judged.values()), *map(unit_name, first.values())), depth)
+    add("dsv41_depth_gate", ("dsv41_capture", *(n for n, _ in judged.values()), *map(unit_name, first.values()), *map(unit_name, producers)), depth)
     add("dsv41_encode", ("dsv41_capture", "dsv41_depth_gate", *map(unit_name, by_id)), lambda p: dict(
         op="seal", plan=plan_ref(p), capture=capture, generation_id=capture["generation_id"], depth=p["dsv41_depth_gate"]["depth"], units={i: p[unit_name(i)]["unit"] for i in by_id}))
     if "b2" in docs:

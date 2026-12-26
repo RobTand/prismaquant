@@ -222,10 +222,11 @@ def build(world, until="dsv41_encode", b2=None, **changes):
 def test_trixie_gets_only_routed_units_that_it_is_qualified_for(world):
     graph, docs = build(world)
     hosts = {n: set(v.resource_req.eligible_hosts) for n, v in graph.nodes.items() if v.resource_req.gpus}
-    routed = {n for n in hosts if n.startswith("dsv41_encode[L") and "-e" in n}
-    assert len(routed) == 6 and all(hosts[n] == {*SPARKS, "celestia", "trixie"} for n in routed)
+    routed = {n for n in hosts if n.startswith("dsv41_encode[") and "-e" in n}
+    bulk = {n for n in routed if "dsv41_depth_gate" in graph.parents[n]}
+    assert len(bulk) == 4 and all(hosts[n] == {*SPARKS, "celestia", "trixie"} for n in bulk)
     assert all("trixie" not in v for n, v in hosts.items() if n not in routed)
-    assert hosts["dsv41_encode[head]"] == hosts["dsv41_encode[L00-dense]"] == set(SPARKS)  # Only the Sparks have a measured rate.
+    assert all(len(hosts[n]) == 1 and hosts[n] <= set(SPARKS) for n in ("dsv41_encode[head]", "dsv41_encode[L00-dense]"))  # Only the Sparks have a measured rate.
     assert hosts["dsv41_parity[L00-spark]"] == set(SPARKS) and hosts["dsv41_parity[head-celestia]"] == {"celestia"}
     policy = docs["pins"]["fleet"]
     D.admits(policy, "trixie", "encode", "experts", [0, 16])
@@ -240,6 +241,28 @@ def test_trixie_gets_only_routed_units_that_it_is_qualified_for(world):
     none = {k: v for k, v in world.execution.items() if k != "host_eligibility"}
     for change in (dict(pins=pins), dict(execution=none)):
         assert set(build(world, **change)[0].nodes["dsv41_encode[L01-e000-016]"].resource_req.eligible_hosts) == {*SPARKS, "celestia"}
+
+
+def test_all_encode_hosts_need_a_clean_pilot_before_bulk(world, broker, monkeypatch):
+    graph, _ = build(world)
+    pilots = {n: node.resource_req.eligible_hosts for n, node in graph.nodes.items()
+              if n.startswith("dsv41_encode[") and n in graph.parents["dsv41_depth_gate"]}
+    assert {(hosts[0], graph.prepare(n, {})["unit"]["kind"]) for n, hosts in pilots.items()} == {
+        *((h, k) for h in SPARKS for k in ("experts", "dense", "head")), ("trixie", "experts"), ("celestia", "experts")}
+    assert all(len(hosts) == 1 and graph.prepare(n, {})["pilot_host"] == hosts[0] for n, hosts in pilots.items())
+    assert "dsv41_depth_gate" in graph.parents["dsv41_encode[L01-e000-016]"]
+    original = K.launch
+
+    def fail(spec, output, telemetry):
+        if spec.get("pilot_host") == "trixie":
+            raise ValueError("failed producer pilot")
+        return original(spec, output, telemetry)
+
+    monkeypatch.setattr(K, "launch", fail)
+    result = campaign(world, broker, "dsv41_encode")
+    assert result["exit_code"] == 2 and pilots[result["first_unmet"]] == ("trixie",)
+    assert "dsv41_depth_gate" not in result["attempts"]
+    assert all(n in pilots for n in result["attempts"] if n.startswith("dsv41_encode["))
 
 
 def test_each_host_gets_its_own_amounts_and_settings(world):
@@ -303,7 +326,7 @@ def test_work_shapes_bind_their_own_booking_and_lease(world):
     world.execution["memory_bounds"]["head"] = {h: bounds(25, 15) for h in SPARKS}
     graph, _ = build(world)
     assert req("dsv41_encode[head]").exclusive == req("dsv41_encode[L00-dense]").exclusive == "gb10"
-    assert req("dsv41_encode[L00-dense]").on("sparklina").memory_gib == 38
+    assert req("dsv41_encode[L01-dense]").on("sparklina").memory_gib == 38
     assert req("dsv41_encode[L01-e000-016]").exclusive is None
     del world.execution["memory_bounds"]["encode"]["sparky"]
     with pytest.raises(ValueError, match="missing memory bounds for encode"):
@@ -672,8 +695,11 @@ def test_depth_gate_binds_l2_to_the_pinned_plan_capture_and_encode_draw(world):
         spec = graph.prepare(name, accepted)
         if name == "dsv41_depth_gate":
             break
-        family = spec.get("family", "spark")
-        env = dict(WSC_HOST="sparky" if family == "spark" else "celestia", WSC_JOB="f1",
+        host = spec.get("pilot_host", "sparky" if spec.get("family", "spark") == "spark" else "celestia")
+        family = world.pins["fleet"][host]["kind"]
+        shape = "parity" if spec["op"] == "parity" else D.encode_shape(spec["unit"])
+        spec["budget"] = D.booking(host in SPARKS, **world.execution["memory_bounds"][shape][host])
+        env = dict(WSC_HOST=host, WSC_JOB="f1",
                    WSC_IMAGE_ID=world.pins["hosts"][family]["image_id"], WSC_WHEEL_SHA=world.pins["hosts"][family]["wheel_sha256"])
         output = data / name
         if spec["op"] == "parity":
@@ -1162,14 +1188,16 @@ def test_the_whole_campaign_runs_on_the_one_controller_with_telemetry(world, bro
     gate, = at("dsv41_depth_gate", "completed")
     before = {e["node"] for e in events if e["event"] == "dispatched" and e["utc"] < gate}
     pilots = {"dsv41_encode[head]", *(f"dsv41_encode[L{l:02d}-{k}]" for l in (0, 2) for k in ("dense", "e000-016"))}
-    assert before == {"dsv41_capture", "dsv41_depth_gate", *pilots, *(f"dsv41_parity[{l}-{f}]" for l in ("L00", "L02", "head") for f in D.FAMILIES)}
+    extra = {n for n in before if n.startswith("dsv41_encode[pilot-")}
+    assert len(extra) == 3
+    assert before == {*extra, "dsv41_capture", "dsv41_depth_gate", *pilots, *(f"dsv41_parity[{l}-{f}]" for l in ("L00", "L02", "head") for f in D.FAMILIES)}
 
     # Each GPU host took work by itself, and trixie only routed units.
     ran = {}
     for e in events:
         if e["event"] == "completed" and e["node"].startswith("dsv41_encode["):
             ran.setdefault(e["host"], set()).add(e["node"])
-    assert set(ran) == {*SPARKS, "celestia", "trixie"} and all("-e" in n for n in ran["trixie"]) and sum(map(len, ran.values())) == 10
+    assert set(ran) == {*SPARKS, "celestia", "trixie"} and all("-e" in n for n in ran["trixie"]) and sum(map(len, ran.values())) == 10 + len(extra)
     for job in broker.jobs.values():
         if job["gpu"]:
             shares = 4 if job["host"] in SPARKS else 1
@@ -1188,7 +1216,7 @@ def test_the_whole_campaign_runs_on_the_one_controller_with_telemetry(world, bro
         assert {k: hw[k] for k in D.MEMORY_FIELDS} == sample(10, False)
         assert {"setup_s", "io_read_s", "compute_s", "write_s", "mean_power_w", "cells_per_joule", "peak_vram_bytes", "io_wait_s"} <= hw.keys() and hw["mean_power_w"] == 330 and hw["power_envelope_w"] == 370
     assert summary["hosts"].keys() == {*SPARKS, "celestia", "trixie"} and summary["hosts"]["trixie"]["idle_by_cause"]["host_lab_yield"] >= 0
-    assert summary["stages"]["dsv41_encode"]["completed"] == 11 and {a["metric"] for a in summary["alerts"]} >= {"power_envelope_fraction"}
+    assert summary["stages"]["dsv41_encode"]["completed"] == 11 + len(extra) and {a["metric"] for a in summary["alerts"]} >= {"power_envelope_fraction"}
     assert summary["storage_tiers"]["shared_fs/read"]["gb_per_s"] == pytest.approx((6 << 30) / 20 / 1e9)
 
     # The pool has the form of its reader, and it holds links to the accepted bytes.
@@ -1260,7 +1288,8 @@ def test_recipe_checks_live_gates_before_gpu_work_and_recovers(world, broker, mo
             assert broker.jobs and not any(j["gpu"] for j in broker.jobs.values()) and not broker.drains
             assert set(status["attempts"]) == {"dsv41_capture"}
             assert len(list((world.tmp / "records/pins/intents").glob("*.json"))) == 1
-            assert not list((world.tmp / "out/objects").glob("*/request-1.json"))
+            requests = list((world.tmp / "out/objects").glob("*/request-1.json"))
+            assert [D.read(p)["name"] for p in requests] == ["dsv41_capture"]
             waits.append(seconds)
             gate.write_text(f"GO {broker.now}")
         broker.sleep(seconds)

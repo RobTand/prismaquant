@@ -26605,7 +26605,9 @@ A container of a PACT stage reports one compute phase, because its worker does n
 
 ```mermaid
 flowchart TD
-    C[dsv41_capture] --> P[Pilot encode units]
+    C[dsv41_capture] --> P[Depth pilots]
+    C --> H[Encode pilot per producer and kind]
+    H --> D
     P --> J[Parity by layer and host family]
     J --> D[dsv41_depth_gate]
     D --> E[Remaining encode units]
@@ -26634,7 +26636,10 @@ part on the same host. The pilot admits the other shards. The final join also ne
   with the pilot expert count and rates, both errors at m6 and m64 and a zero resident delta.
   The limits are `2^-8` and `2^-7` for
   `rel_teacher_pre_down`. All resident byte differences must be zero.
-- A unit has at most 16 experts, so each encode host can take it. An added host needs `host_evidence.v1` for its exact
+- Each eligible encoder must complete an attempt on that host for each applicable kind of work.
+  The controller selects the largest eligible expert span and reuses depth pilots where possible.
+  Additional copies do not enter the pool. The depth gate needs all producer pins before bulk work.
+  A unit has at most 16 experts, so each encode host can take it. An added host needs `host_evidence.v1` for its exact
   image and wheel. trixie encodes routed experts only.
 - The pool holds hard links to the accepted files. Its form is that of `pqx_b2_pool.read_pool`.
 - The release decision is an explicit input. A CPU stage proves it before the first forward job of B2.
