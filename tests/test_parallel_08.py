@@ -157,15 +157,15 @@ def test_stage_resources_admit_a_host_only_to_its_measured_role(tmp_path):
     assert hosts("wire-mtp") == {*SPARKS, "spark3"}
     # The encode-only GB10 is in the exclusive pool, but it cannot hold a serving or timing rank.
     for name in ("measure[a]", "stage4[a]"):
-        req = controller._stage_resources(profile, name, ep=2, fleet=fleet, needs=needs)
+        req = controller._stage_resources(profile, name, nodes=2, fleet=fleet, needs=needs)
         assert (req.exclusive, req.nodes, set(req.eligible_hosts)) == ("gb10", 2, set(SPARKS))
         with pytest.raises(ValueError, match="needs 3 eligible Spark hosts"):
-            controller._stage_resources(profile, name, ep=3, fleet=fleet, needs=needs)
+            controller._stage_resources(profile, name, nodes=3, fleet=fleet, needs=needs)
     # A host that is qualified for timing still takes no CPU job and no rank of a multi-node launch.
     timed = pio.host_fleet(tmp_path, eligibility(tmp_path, spark3(tmp_path, timing=encoder), name="timing.json"))
     options = dict(fleet=timed, needs=needs)
     assert "spark3" in controller._stage_resources(profile, "measure[a]", **options).eligible_hosts
-    assert "spark3" not in controller._stage_resources(profile, "measure[a]", ep=2, **options).eligible_hosts
+    assert "spark3" not in controller._stage_resources(profile, "measure[a]", nodes=2, **options).eligible_hosts
     for placement in ("portable", "aarch64"):
         assert "spark3" not in adapter.worker_hosts(ResourceReq(placement=placement), adapter.fleet_capacity(timed))
     pinned_profile = dict(resources=dict(output_bytes=1, placement="host:trixie"))

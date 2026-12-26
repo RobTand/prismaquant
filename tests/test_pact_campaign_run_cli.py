@@ -699,8 +699,10 @@ def test_worker_refuses_two_jobs_before_launch(tmp_path, monkeypatch):
 
     monkeypatch.setattr(pact_campaign_jobs, "jobs", jobs)
     monkeypatch.setattr(controller.subprocess, "run", lambda *_a, **_k: pytest.fail("started a container"))
+    plan = controller.write(tmp_path, "plan.json", b'{"tensor_parallel":1}')
+    request = dict(plan_inputs=dict(plan, path=str(tmp_path / "plan.json")), arms=dict(gold=dict(kind="teacher")), measurement={})
     with pytest.raises(ValueError, match="exactly one"):
-        controller._measure(None, "stage4", {}, tmp_path)
+        controller._measure(None, "stage4", request, tmp_path)
 
 
 def test_guard_exit_reaches_worker_and_status(tmp_path, monkeypatch):
@@ -797,16 +799,17 @@ def test_stage4_binds_teacher_logits_and_joins_only_accepted_arms(tmp_path):
     assert [controller._doc(ref)["arm_name"] for ref in selection["arms"]] == ["control", "candidate"]
 
 
-def test_ep_preview_reserves_the_spark_pair_for_every_serving_row(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("tp,ep,routed", [(1, 2, True), (2, 1, True), (2, 1, False)])
+def test_preview_reserves_the_spark_pair_for_every_serving_row(tmp_path, monkeypatch, capsys, tp, ep, routed):
     from prismaquant import pact_campaign_plan
 
     spec, out = recipe(tmp_path)
-    configure(spec, section="plan", expert_parallel=2)
+    configure(spec, section="plan", tensor_parallel=tp, expert_parallel=ep)
     configure(spec, section="package", variant="blackwell", variants={"blackwell": {"case": "mixed"}})
     topology = dict(blocks=[dict(module="router", members=["left", "right"])])
     monkeypatch.setattr(pact_campaign_plan, "campaign_plan_documents", lambda plan, _: (
-        dict(plan, stacks={"router": {"experts": 2}}, fixed_members={}, topology_sha256="a" * 64,
-             expert_units=dict(left=dict(expert=0), right=dict(expert=1))), topology))
+        dict(plan, stacks={"router": {"experts": 2}} if routed else {}, fixed_members={}, topology_sha256="a" * 64,
+             expert_units=dict(left=dict(expert=0), right=dict(expert=1)) if routed else {}), topology))
     argv = ["run", spec, out, "--dry-run"]
     assert pact_campaign.main(argv) == 0
     nodes = json.loads(capsys.readouterr().out)["nodes"]
@@ -814,15 +817,26 @@ def test_ep_preview_reserves_the_spark_pair_for_every_serving_row(tmp_path, monk
     for name in ("measure[uniform]", "stage4[teacher]", "stage4[uniform]", "stage4[pact]"):
         req = nodes[name]["resources"]
         assert (req["nodes"], req["exclusive"], req["gpus"]) == (2, "gb10", 1)
-    assert nodes["stage4"]["resources"]["gpus"] == 0
+    for name in ("stage2", "stage4"):
+        assert (nodes[name]["resources"]["gpus"], nodes[name]["resources"]["nodes"]) == (0, 1)
     for name in ("measure", "stage4[teacher]"):
         configure(spec, stages={name: {"placement": "host:sparky"}})
         assert pact_campaign.main(argv) == 2
         assert "2 eligible Spark hosts" in capsys.readouterr().out
-    configure(spec, stages={})
-    configure(spec, section="plan", expert_parallel=3)
-    assert pact_campaign.main(argv) == 2
-    assert "3 eligible Spark hosts" in capsys.readouterr().out and not Path(out).exists()
+    configure(spec, stages={}, distributed=dict(master_port=31337))
+    configure(spec, section="plan", teacher_reference_mode="streamed_native")
+    assert pact_campaign.main(argv) == 0
+    nodes = json.loads(capsys.readouterr().out)["nodes"]
+    assert nodes["stage4[teacher]"]["resources"]["nodes"] == 1
+    assert nodes["stage4[uniform]"]["resources"]["nodes"] == nodes["stage4[pact]"]["resources"]["nodes"] == 2
+    for t, e, world in ([(1, 3, 3), (2, 2, 4)] if routed else [(3, 1, 3)]):
+        configure(spec, section="plan", tensor_parallel=t, expert_parallel=e)
+        assert pact_campaign.main(argv) == 2
+        assert f"{world} eligible Spark hosts" in capsys.readouterr().out
+    configure(spec, section="plan", tensor_parallel=1, expert_parallel=1)
+    for args in (argv, [*argv, "--until", "plan"]):
+        assert pact_campaign.main(args) == 2
+        assert "distributed" in capsys.readouterr().out and not Path(out).exists()
 
 
 def test_ep_workers_isolate_rank_outputs_and_publish_once(tmp_path, monkeypatch):

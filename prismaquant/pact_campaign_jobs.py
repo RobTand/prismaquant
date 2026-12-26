@@ -24,7 +24,7 @@ from .pact_campaign_plan import (
 from .pact_campaign_io import INDEX, INTERNAL_PIN_KEYS, SPARK_HOST_FILE, SPARK_PLACEMENT, WIRE_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
 from .pact_campaign_io import expected_wire_producer, require_wire_producer_receipt, routed_hessian_policy, sensitivity_shards_digest, stage1_sequence_batch
-from .pact_campaign_io import Stage2TokenWindows, stage2_split, owns_lookup, route_capture_input_dirs
+from .pact_campaign_io import Stage2TokenWindows, TEACHER_REFERENCE_MODES, stage2_split, owns_lookup, route_capture_input_dirs
 from .pact_campaign_io import HOST_ROLE, admitted_host, campaign_experts, effective_image, host_eligibility_file, host_needs, pinned_bytes
 from .pact_shard_planner import BUILTIN_FLEET, HostEnvelope, LayerCostProfile, ShardPlan, plan_shards
 from .pact_planning_contracts import (
@@ -882,16 +882,31 @@ def shard_rows(spec, base, plan, topology, *, scheduled=False, fleet=BUILTIN_FLE
         yield _place_shard(row, platform, span.host if span else None, moe_peak, hosts)
 
 
-def distributed_options(config, ep, *, degree=None):
+def teacher_mode(arm, measurement, plan):
+    """Resolve the mode in worker order. A plan mode is fixed."""
+    mode = next((d["teacher_reference_mode"] for d in (arm, measurement, plan) if "teacher_reference_mode" in d),
+                TEACHER_REFERENCE_MODES[0])
+    require(mode in TEACHER_REFERENCE_MODES and plan.get("teacher_reference_mode", mode) == mode,
+            "invalid or conflicting teacher reference mode")
+    return mode
+
+
+def streamed_teacher(arm, measurement, plan):
+    return arm.get("kind") == "teacher" and teacher_mode(arm, measurement, plan) == TEACHER_REFERENCE_MODES[1]
+
+
+def distributed_options(config, ep, *, degree=None, launch=False):
     """The recipe owns fabric settings. Only the admitted worker supplies rank geometry."""
     def clean(value):
         return isinstance(value, str) and value.isprintable() and re.fullmatch(r"\S+", value)
 
     options = {"master_addr", "master_port", "env", "rdma_devices"}
-    derived = {"nodes", "world_size", "ep_size", "rank", "local_rank", "hosts"} if degree else set()
-    require(type(ep) is int and ep > 1 and isinstance(config, dict) and derived <= config.keys() <= options | derived,
-            "invalid distributed EP serving declaration")
-    if degree:
+    degree = ep if degree is None else degree
+    derived = {"nodes", "world_size", "ep_size", "rank", "local_rank", "hosts"} if launch else set()
+    require(type(degree) is int and degree > 1 and type(ep) is int and ep > 0 and degree % ep == 0
+            and isinstance(config, dict) and derived <= config.keys() <= options | derived,
+            "invalid distributed serving declaration")
+    if launch:
         hosts = config["hosts"]
         require(all(type(config[k]) is int for k in derived - {"hosts"})
                 and config["nodes"] == config["world_size"] == degree and config["ep_size"] == ep
@@ -970,10 +985,11 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
     checkout = dict(source=source["checkout"], target="/workspace", readonly=True, commit=source["commit"])
     plan = read_pin(base, spec["plan_inputs"])
     ep = plan.get("expert_parallel", 1)
-    if serving and ep > 1:
+    if serving and (ep > 1 or distributed is not None):
         hosts = world_size(plan)
+        require(ep == 1 or plan.get("stacks"), "distributed EP requires a routed stack")
     if distributed is not None:
-        distributed = distributed_options(distributed, ep, degree=hosts)
+        distributed = distributed_options(distributed, ep, degree=hosts, launch=True)
     topology = read_pin(base, spec["topology"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "job topology differs")
     contract = None
@@ -1307,7 +1323,10 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
                     "Use fewer layers per shard or move the wires to a safe shared directory.")
         job = write(output, f"{name}.json", codec.encoded(payload))
         row = job_row(name, job, results, placement=placement, image=row_image, tensor_parallel=ranks)
-        if serving and "expert_parallel" in plan:
+        if stage == "stage4" and streamed_teacher(inputs, common, plan):
+            require(distributed is None, "a streamed teacher cannot use distributed serving")
+            row.update(hosts=1, tensor_parallel=1)
+        elif serving and "expert_parallel" in plan:
             row["expert_parallel"] = plan["expert_parallel"]
         if producer_platforms:
             row["gpus"] = 1

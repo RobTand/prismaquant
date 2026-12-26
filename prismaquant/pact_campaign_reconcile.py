@@ -35,6 +35,7 @@ from .pact_campaign_io import (
     INTERNAL_PIN_KEYS, TEACHER_REFERENCE_MODES as TEACHER_MODES, owns_lookup, resource_refusal, shard_suffix, verify_pin, write,
 )
 from .pact_campaign_jobs import capture_draw, capture_groups, capture_ready_records, distributed_options, held_reads
+from .pact_campaign_jobs import streamed_teacher, teacher_mode as _teacher_mode
 from .pact_campaign_jobs import CAPTURE_GROUP_SCHEMA, CAPTURE_READY_SCHEMA, _place_shard, capture_owners, join_wire_catalog, wire_catalog_records, world_size
 from .fleet_defaults import BUILTIN_FLEET
 from .io_engine import ordered_map
@@ -228,15 +229,6 @@ def _selected_tier(selection, declared):
     return tier
 
 
-def _teacher_mode(arm, measurement, plan):
-    """Resolve the mode as the Stage 4 worker does: the arm, then the measurement, then the plan. A plan mode is fixed."""
-    mode = next((d["teacher_reference_mode"] for d in (arm, measurement, plan) if "teacher_reference_mode" in d),
-                TEACHER_MODES[0])
-    require(mode in TEACHER_MODES and plan.get("teacher_reference_mode", mode) == mode,
-            "invalid or conflicting teacher reference mode")
-    return mode
-
-
 def _roster_join(stage, request):
     """True only for a join that records the accepted outputs of its parents: a tier join or the Stage 4 roster."""
     if stage in ("price", "solve", "report"):
@@ -296,7 +288,7 @@ def _row_placement(overrides, name, inventory):
     return placement
 
 
-def _stage_resources(profile, name, placement=None, allowed_hosts=None, *, ep=1, duration=None, join=None, capacities=None,
+def _stage_resources(profile, name, placement=None, allowed_hosts=None, *, nodes=1, duration=None, join=None, capacities=None,
                      fleet=BUILTIN_FLEET, needs=None):
     """``fleet`` states which hosts are qualified for the role of this stage. ``needs`` are the stage's image and kernel.
 
@@ -356,13 +348,15 @@ def _stage_resources(profile, name, placement=None, allowed_hosts=None, *, ep=1,
                 require(placement[5:] in pool, f"{name}: placement {values['placement']} excludes its planned host {placement[5:]}")
                 values["placement"] = placement
     host = values.get("placement")
-    if stage in ("measure", "stage4") and not join and ep > 1:
+    if stage in ("measure", "stage4") and not join and nodes > 1:
         # Every rank needs the role itself, a place in the exclusive pool and a multi-node launcher.
         role_hosts = [h.host for h in fleet.hosts if h.host in role_hosts and h.host in spark_hosts and not h.host_only]
-        require(ep <= len(role_hosts) and not str(host).startswith("host:"),
-                f"{name} needs {ep} eligible Spark hosts")
-        require(values.setdefault("exclusive", "gb10") == "gb10" and values.setdefault("nodes", ep) == ep,
-                f"{name} needs an exclusive gb10 pool with {ep} nodes")
+        require(nodes <= len(role_hosts) and not str(host).startswith("host:"),
+                f"{name} needs {nodes} eligible Spark hosts")
+        require(values.setdefault("exclusive", "gb10") == "gb10" and values.setdefault("nodes", nodes) == nodes,
+                f"{name} needs an exclusive gb10 pool with {nodes} nodes")
+    else:
+        require(values.get("nodes", 1) == 1, f"{name} needs one node")
     if values.get("exclusive") == "gb10" and isinstance(host, str) and host.startswith("host:"):
         if host[5:] in spark_hosts:
             values["exclusive"] = host[5:]
@@ -542,8 +536,12 @@ def _shard_pins(parents):
 
 def _serving_request(docs, request):
     if "distributed" in docs.get("execution", {}):
+        plan = docs["plan"]
+        arm, = request["arms"].values()
+        if streamed_teacher(arm, request["measurement"], plan):
+            return request
         request["distributed"] = distributed_options(docs["execution"]["distributed"],
-                                                     docs["plan"].get("expert_parallel", 1))
+                                                     plan.get("expert_parallel", 1), degree=world_size(plan))
     return request
 
 
@@ -822,13 +820,15 @@ def _graph(docs, out, until, capacities=None, *, dsv41=False):
     launcher = _worker_launcher(profile, fleet)
     if dsv41:
         return pqx_dsv41_dag.graph(docs, out, until, fleet, documents, launcher, CampaignStore)
+    if "distributed" in profile:
+        distributed_options(profile["distributed"], docs["plan"].get("expert_parallel", 1), degree=world_size(docs["plan"]))
     revisions = check.mapping(profile.get("revisions", {}), where="execution.revisions")
     policy = docs.get("measurement", {})
     draw = docs.get("draw", {})
     routed = "capture-routes" in draw
     rows, row_parents, durations, dispatch, stage4_arms = {}, {}, {}, {}, {}
     candidates = {}  # The scheduling data of each wire row. It never enters a request, so it cannot change a node key.
-    plan_digest, ep, embedding, mtp = None, 1, False, False
+    plan_digest, serving_nodes, streamed, embedding, mtp = None, 1, None, False, False
     stage3, default, joins = None, None, set(JOINS)
     if TARGETS.index(until) >= TARGETS.index("price"):
         stage3 = {tier: tuple(doc["cases"]) for tier, doc in _tiers(docs["cases"]).items()}
@@ -852,14 +852,13 @@ def _graph(docs, out, until, capacities=None, *, dsv41=False):
         joins.add(stage)
     if TARGETS.index(until) >= TARGETS.index("wire"):
         from .pact_campaign_jobs import shard_rows, wire_dispatch, wire_hosts
-        if plan.get("stacks") and plan.get("expert_parallel", 1) > 1:
-            ep = world_size(plan)
+        # Without a routed stack there is no EP allocation. The canary reports the rank shortfall.
+        if plan.get("expert_parallel", 1) == 1 or plan.get("stacks"):
+            serving_nodes = world_size(plan)
         embedding = "wire-embedding" in draw
         mtp = "capture-mtp" in draw
         require(not embedding or "formats" in plan.get("embedding", {}), "wire-embedding needs a dynamic embedding")
         require(mtp == ("wire-mtp" in draw) and (not mtp or plan.get("mtp_plan")), "incomplete MTP draw or plan")
-        if "distributed" in profile:
-            distributed_options(profile["distributed"], plan.get("expert_parallel", 1))
         wire_rows = {}
         for stage in ("wire", "stage1"):
             options = _draw_options(draw, stage)
@@ -906,8 +905,10 @@ def _graph(docs, out, until, capacities=None, *, dsv41=False):
                 "need teacher, control and candidate")
         # Each student scores against the teacher's reference, so every arm resolves to the same mode.
         fields = docs["selection"]["stage4"].get("measurement", {}) | _draw_inputs(draw)
-        require(len({_teacher_mode(item, fields, plan) for item in arms.values()}) == 1,
-                "Stage 4 arms resolve different teacher reference modes")
+        modes = {_teacher_mode(item, fields, plan) for item in arms.values()}
+        require(len(modes) == 1, "Stage 4 arms resolve different teacher reference modes")
+        if TEACHER_MODES[1] in modes:
+            streamed = f"stage4[{teachers[0]}]"
         for n, item in arms.items():
             # An arm reads the prices and frontier of its own tier, and of its own case when the tier fans out.
             tier = item.get("tier", default)
@@ -932,7 +933,8 @@ def _graph(docs, out, until, capacities=None, *, dsv41=False):
         if extended and location == SPARK_PLACEMENT:
             location = dict(placement=location["placement"])  # Generation 1 wrote this list. The role decides here.
         req = _stage_resources(profile, name, location.get("placement"), location.get("allowed_hosts"),
-                               ep=ep, duration=durations.get(name), join=name in joins, capacities=capacities,
+                               nodes=1 if name == streamed else serving_nodes, duration=durations.get(name),
+                               join=name in joins, capacities=capacities,
                                fleet=fleet, needs=host_needs(plan, _launch_options(docs, stage), stage) if extended else None)
         bind = dispatch.get(name)
         if extended and req.gpus:
@@ -1013,7 +1015,8 @@ def _check_runtime(plan, runtime):
 
     ep = runtime.get("ep", runtime.get("ep_size", runtime.get("expert_parallel", 1)))
     degree = campaign_rank_count(plan, runtime, dict(tp_size=runtime["tp"], ep_size=ep))
-    if ep > 1 and plan.get("stacks"):
+    if ep > 1:
+        require(plan.get("stacks"), "distributed EP requires a routed stack")
         require("ep" in runtime and "world_size" in runtime, "missing EP runtime dimensions")
     return degree
 
@@ -1024,9 +1027,9 @@ def _bind_rank_census(plan, census, export, binding, rank):
     degree = _check_runtime(plan, census["runtime"])
     campaign_rank_count(plan, census, census["measurement"])
     check.integer(census["rank"], where="rank", minimum=rank, maximum=rank)
-    if plan.get("expert_parallel", 1) > 1 and plan.get("stacks"):
-        ep_rank, tp_rank = divmod(rank, plan["tensor_parallel"])
-        for name, expected in (("world_rank", rank), ("tp_rank", tp_rank), ("ep_rank", ep_rank)):
+    ep_rank, tp_rank = divmod(rank, plan["tensor_parallel"])
+    for name, expected in (("world_rank", rank), ("tp_rank", tp_rank), ("ep_rank", ep_rank)):
+        if name in census or plan.get("expert_parallel", 1) > 1:
             check.integer(census.get(name), where=name, minimum=expected, maximum=expected)
     if degree > 1 or "stored_blobs" in binding or "export_binding_sha256" in census:
         require(census.get("export_binding_sha256") == export["sha256"], "census differs from export binding")
@@ -1460,6 +1463,9 @@ def _direct(run_stage, stage, spec, output):
 
 
 def _distributed_launch(plan, degree, options):
+    ep = plan.get("expert_parallel", 1)
+    require(degree == world_size(plan) and (ep == 1 or plan.get("stacks")), "wrong multi-device plan")
+    config = distributed_options(options, ep, degree=degree)
     flux = dag_flux_backend.flux
     native = Path(os.environ["OUT"])
     allocation = native / "active-allocation.json"
@@ -1473,8 +1479,6 @@ def _distributed_launch(plan, degree, options):
     require(len(hosts) == degree == int(os.environ["FLUX_JOB_NNODES"]) and 0 <= rank < degree
             and hosts[rank] == socket.gethostname().split(".")[0] and local == 0
             and os.environ.get("FLUX_JOB_SIZE", str(degree)) == str(degree), "wrong Flux serving allocation")
-    ep = plan.get("expert_parallel", 1)
-    config = distributed_options(options, ep)
     record = native / hosts[rank]
     require(not record.is_symlink() and record.resolve() == record, "invalid container record directory")
     record.mkdir(exist_ok=True)
@@ -1499,11 +1503,14 @@ def _measure(run_stage, stage, spec, output):
         request["measurement"] = dict(source_digest_cache=str(output.parent / "cache")) | spec["measurement"]
     nodes = int(os.environ.get("FLUX_JOB_NNODES", 1))
     distributed, run_options = None, {}
-    if nodes > 1:
-        require(stage in ("measure", "stage4"), "multi-device serving stage required")
+    degree = 1
+    if stage in ("measure", "stage4"):
         plan = _doc(request["plan_inputs"])
-        degree = world_size(plan, spec["measurement"])
-        require(plan.get("expert_parallel", 1) > 1 and degree == nodes, "wrong multi-device plan")
+        arm, = spec["arms"].values()
+        if stage != "stage4" or not streamed_teacher(arm, spec["measurement"], plan):
+            degree = world_size(plan, spec["measurement"], arm)
+    require(degree == nodes, "wrong multi-device plan")
+    if nodes > 1:
         distributed, run_options["env"] = _distributed_launch(plan, degree, request.pop("distributed", {}))
     require("distributed" not in request, "distributed launch requires multi-device serving")
     jobs(request, output, rows, rows, shard_row=selected, stage2_arm=stage2_arm, host_python=sys.executable,
@@ -1511,9 +1518,6 @@ def _measure(run_stage, stage, spec, output):
     planned = campaign_json((rows / "jobs.json").read_bytes())
     require(len(planned) == 1, "worker requires exactly one job row")
     row, = planned
-    degree = 1
-    if stage in ("measure", "stage4"):
-        degree = world_size(_doc(spec["plan_inputs"]), spec["measurement"])
     require(row["hosts"] == degree == world_size(row) == nodes,
             "requires a multi-device plan with one worker per serving rank")
     if selected:

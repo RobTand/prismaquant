@@ -35,6 +35,53 @@ def test_external_ep_executor_preserves_tensor_geometry():
         assert legacy["distributed_executor_backend"] == backend and "data_parallel_size" not in legacy
 
 
+@pytest.mark.parametrize("stacks", [{}, {"router": {}}])
+def test_external_tp_workers_use_tensor_ranks_without_expert_maps(monkeypatch, stacks):
+    import sys
+    from types import SimpleNamespace
+    import torch.distributed as dist
+    from tools import pact_runtime_measure as measure
+
+    plan = dict(tensor_parallel=2, stacks=stacks, shared_files={})
+    spec = dict(checkpoint="/weights")
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    options = measure.serving_options(plan, spec)
+    assert (options["distributed_executor_backend"], options["tensor_parallel_size"]) == ("external_launcher", 2)
+    assert not options.keys() & {"enable_expert_parallel", "data_parallel_size"}
+    for backend in ("mp", "uni"):
+        with pytest.raises(ValueError, match="external_launcher"):
+            measure.serving_options(plan, dict(spec, engine_options=dict(distributed_executor_backend=backend)))
+    monkeypatch.setenv("WORLD_SIZE", "3")
+    with pytest.raises(ValueError, match="world size"):
+        measure.serving_options(plan, spec)
+    monkeypatch.delenv("WORLD_SIZE")
+    assert measure.serving_options(plan, spec)["distributed_executor_backend"] == "mp"
+    external = dict(spec, engine_options=dict(distributed_executor_backend="external_launcher"))
+    assert measure.serving_options(plan, external)["distributed_executor_backend"] == "external_launcher"
+
+    group = SimpleNamespace(world_size=2, cpu_group=object())
+    monkeypatch.setitem(sys.modules, "vllm.distributed", SimpleNamespace(get_tensor_model_parallel_rank=lambda: rank))
+    def probe():
+        return SimpleNamespace(_prismaquant_pact_probe=SimpleNamespace(rank=rank, inventory=lambda label: (rank, label)))
+    def apply(worker):
+        nonlocal rank, peer
+        rank = 1
+        peer = worker(probe())
+        rank = 0
+        return [worker(probe())]
+    def gather(out, local, group):
+        out[:] = [peer, local] if swapped else [local, peer]
+    monkeypatch.setattr(dist, "all_gather_object", gather)
+    rank, peer = 0, None
+    request = dict(action="inventory", sequence=2, args=dict(labels=["q", "rank1/q"]), campaign_sha256="a" * 64)
+    llm = SimpleNamespace(apply_model=apply)
+    swapped = False
+    assert measure._worker_replies(llm, plan, request, group) == [(0, "q"), (1, "rank1/q")]
+    swapped = True
+    with pytest.raises(ValueError, match="different runtime request"):
+        measure._worker_replies(llm, plan, request, group)
+
+
 def test_collect_external_workers_and_reject_unattested_experts(monkeypatch):
     import torch.distributed as dist
     from types import SimpleNamespace

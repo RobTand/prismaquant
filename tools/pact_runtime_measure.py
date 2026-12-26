@@ -161,14 +161,17 @@ def serving_options(plan, spec):
     require(options.setdefault("load_format", "safetensors") == "safetensors", "campaign requires the safetensors loader")
     degree = campaign_rank_count(plan, spec)
     ep = plan.get("expert_parallel", 1)
+    world = os.environ.get("WORLD_SIZE")
+    require(world is None or world == str(degree), "launcher world size differs from plan")
     executor = "mp" if degree > 1 else "uni"
     parallel = set()
-    if ep > 1:
+    if degree > 1 and (ep > 1 or world is not None or options.get("distributed_executor_backend") == "external_launcher"):
         executor = "external_launcher"
-        parallel = {"enable_expert_parallel", "distributed_executor_backend", "data_parallel_size",
-                    "expert_placement_strategy"}
-        require(options.get("enable_expert_parallel") is True
-                and options.get("distributed_executor_backend", executor) == executor
+        parallel.add("distributed_executor_backend")
+        require(options.get("distributed_executor_backend", executor) == executor, "expected external_launcher")
+    if ep > 1:
+        parallel.update(("enable_expert_parallel", "data_parallel_size", "expert_placement_strategy"))
+        require(plan.get("stacks") and options.get("enable_expert_parallel") is True
                 and type(options.setdefault("data_parallel_size", ep)) is int and options["data_parallel_size"] == ep
                 and options.get("expert_placement_strategy", "linear") ==
                     pinned.get("expert_placement_strategy", "linear") in ("linear", "round_robin"),
@@ -241,16 +244,18 @@ def _ep_worker(model, request, stacks):
     return runtime_reply(dict(request, rank=world.rank), execute)
 
 
-def _worker_replies(llm, plan, request, group=None):
+def _worker_replies(llm, plan, request, group=None, locations=None):
     """External launchers return one local result each. Bind the gather to this exact call."""
     degree = campaign_rank_count(plan)
     worker = live_probe_worker
+    expert = plan.get("expert_parallel", 1) > 1
     if group is not None:
         import torch.distributed as dist
         require(type(group.world_size) is int and group.world_size == degree, "different live world size")
-        if plan.get("stacks"):
+        if expert:
+            require(plan.get("stacks"), "EP requires a routed stack")
             require_tessera_plan(plan, "runtime measurement")
-        worker = partial(_ep_worker, stacks={name: plan["runtime_modules"][name] for name in plan["stacks"]})
+            worker = partial(_ep_worker, stacks={name: plan["runtime_modules"][name] for name in plan["stacks"]})
         if request["action"] in ("begin", "isolate"):
             dist.barrier(group=group.cpu_group)
     replies = llm.apply_model(partial(worker, request=request))
@@ -259,8 +264,17 @@ def _worker_replies(llm, plan, request, group=None):
         local, replies = replies[0], [None] * degree
         dist.all_gather_object(replies, local, group=group.cpu_group)
     require(len(replies) == degree, "incomplete live worker replies")
-    rows = [runtime_result(codec.sha256(dict(request, rank=r)), reply) for r, reply in enumerate(replies)]
-    if (group is not None or plan.get("expert_parallel", 1) > 1) and request["action"] in ("open", "inventory"):
+    def expected(rank):
+        bound = dict(request, rank=rank)
+        if locations is not None and request["action"] in ("open", "logits"):
+            # Each worker receives its own staging path. Bind the same window on every rank.
+            args, root = request["args"], locations[rank][1]
+            bound["args"] = (dict(args, scratch=root) if request["action"] == "open" else
+                             dict(args, destination=str(Path(root) / Path(args["destination"]).name)))
+        return codec.sha256(bound)
+
+    rows = [runtime_result(expected(r), reply) for r, reply in enumerate(replies)]
+    if expert and request["action"] in ("open", "inventory"):
         require_expert_ranks(plan, rows)
     return rows
 
@@ -538,15 +552,20 @@ def _measure_arm(stage, spec, base, output):
     llm = LLM(**options)
     snapshot.require_unchanged()
     group = None
-    if ep > 1:
+    locations = None
+    if options["distributed_executor_backend"] == "external_launcher":
+        import torch.distributed as dist
         from vllm.distributed import get_world_group
         group = get_world_group()
+        require(group.world_size == degree, "different live world size")
+        locations = [None] * degree
+        dist.all_gather_object(locations, (str(base), str(output)), group=group.cpu_group)
     else:
         require(torch.cuda.device_count() >= degree, "all TP ranks must be on the same host")
     from prismaquant.pact_campaign_gold import dispatch_labels
     labels = dispatch_labels({m:v["format"] for m,v in dispatched.items()}, degree)
     sequence = 0
-    campaign = codec.sha256(dict(stage=stage, spec=spec, base=str(base), output=str(output), runtime=runtime))
+    campaign = codec.sha256(dict(stage=stage, spec=spec, locations=locations or [(str(base), str(output))], runtime=runtime))
     extension_patterns = [row["filename_glob"] for row in contract["native_extensions"]]
     def call(action, **args):
         nonlocal sequence
@@ -554,7 +573,7 @@ def _measure_arm(stage, spec, base, output):
         if action == "extensions":
             args["patterns"] = extension_patterns
         request = dict(campaign_sha256=campaign, sequence=sequence, action=action, args=args)
-        return _worker_replies(llm, plan, request, group)
+        return _worker_replies(llm, plan, request, group, locations)
     from prismaquant.pact_campaign_io import campaign_json
     config = campaign_json((checkpoint/"config.json").read_bytes())
     text_config = config.get("text_config", config)
@@ -574,11 +593,11 @@ def _measure_arm(stage, spec, base, output):
         opened = call("open", names=names, manifests=dispatched, expected_rank_count=plan["tensor_parallel"],
                       scratch=str(output), position_channels=channels, embedding=gather)
         if ep == 1:
-            require(opened == list(ranks), "incomplete or unordered local vLLM ranks")
+            require(opened == list(ranks), "incomplete or unordered vLLM ranks")
         if stage == "stage4":
             from prismaquant.pact_campaign_gold import served_arm
             served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward,
-                       labels, manifest_ref, scope, scales, contract_raw=contract_raw)
+                       labels, manifest_ref, scope, scales, contract_raw=contract_raw, publish=group is None or group.rank == 0)
             if bank_sha256 is not None and not is_teacher:
                 _verify_loaded_bank_records(bank_sha256, expected_bank_so, call("extensions"))
             return
