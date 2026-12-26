@@ -112,8 +112,8 @@ class ResourceReq:
     nodes: int = 1
     eligible_hosts: tuple[str, ...] = ()
     estimated_duration_s: int | None = None
-    #: ``{host: {"cores", "memory_gib"}}`` where one host needs another amount, such as a small discrete card.
-    per_host: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
+    #: A mixed fleet can need different amounts and a drain on only the large UMA placements.
+    per_host: Mapping[str, Mapping[str, int | str]] = field(default_factory=dict)
 
     def on(self, host):
         """The request as it runs on ``host``."""
@@ -143,9 +143,12 @@ class ResourceReq:
             check.integer(self.estimated_duration_s, where="estimated_duration_s", minimum=1)
         for host, amounts in check.mapping(self.per_host, where="per_host").items():
             _check_host(host)
-            check.require(self.nodes == 1 and check.mapping(amounts, where=host).keys() <= {"cores", "memory_gib"}, "per_host sets the cores and memory of one host")
+            check.require(self.nodes == 1 and check.mapping(amounts, where=host).keys() <= {"cores", "memory_gib", "exclusive"}, "invalid per_host request")
             for name, value in amounts.items():
-                check.integer(value, where=f"{host} {name}", minimum=1)
+                if name == "exclusive":
+                    check.require(self.exclusive is None and value == host, "per_host lease must name that host")
+                else:
+                    check.integer(value, where=f"{host} {name}", minimum=1)
         if self.exclusive is not None:
             pool = str(self.exclusive) if isinstance(self.exclusive, LeasePool) else self.exclusive
             check.string(pool, where="exclusive")
@@ -197,7 +200,7 @@ def eligible_hosts_for(req: ResourceReq, capacities: Mapping[str, HostCapacity])
     def fits(cap):
         need = req.on(cap.host)
         return (need.cores <= cap.cores and need.memory_gib <= cap.memory_gib
-                and (req.exclusive or cap.shared_memory_gib is None or need.memory_gib <= cap.shared_memory_gib))
+                and (bool(cap.exclusive_pools) if need.exclusive else cap.shared_memory_gib is None or need.memory_gib <= cap.shared_memory_gib))
 
     candidates = tuple(h for h in placement_hosts_for(req, capacities) if fits(capacities[h]))
     hosts = tuple(sorted(h for group in host_cohorts(req, capacities, candidates) if len(group) >= req.nodes for h in group))

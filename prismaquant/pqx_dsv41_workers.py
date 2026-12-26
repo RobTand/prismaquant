@@ -23,6 +23,7 @@ import math
 import mmap
 import os
 from pathlib import Path
+import resource
 import shutil
 import signal
 import subprocess
@@ -53,12 +54,36 @@ if __name__ == "__main__":  # In the container. The name of this module is then 
 
 from . import pqx_dsv41_dag as D  # noqa: E402
 from .dag_protocol import HostYield  # noqa: E402
-from .dag_telemetry import WorkerTelemetry  # noqa: E402
+from .dag_telemetry import WorkerTelemetry, cgroup_dir  # noqa: E402
 
 need = D.need
 
 
 # ---- the host side -------------------------------------------------------------------------------------------------------
+
+
+def memory_sample(budget, rss, gpu, cgroup_root=None):
+    """Read the job cgroup. Its peak already includes the file cache, even after the writer exits."""
+    root = cgroup_dir() if cgroup_root is None else Path(cgroup_root)
+    try:
+        file, = [int(line.split()[1]) for line in (root / "memory.stat").read_text().splitlines() if line.startswith("file ")]
+        peak = int((root / "memory.peak").read_text())
+    except (OSError, ValueError, IndexError) as exc:
+        raise ValueError(f"missing or invalid cgroup memory evidence at {root}") from exc
+    return dict(cgroup_peak_bytes=peak, cgroup_file_bytes=file, rss_bytes=rss, gpu_envelope_bytes=gpu,
+                combined_bytes=peak + (gpu if budget["unified"] else 0), booked_gib=budget["booked_gib"])
+
+
+def gpu_budget(spec):
+    op = spec["op"]
+    shape = D.encode_shape(spec["unit"]) if op == "encode" else D.b2_shape(spec["part"]) if op == "b2" else "parity"
+    return spec["budgets"][shape][spec["host"]["name"]]
+
+
+def gpu_memory(spec, common, reserved=0):
+    _, gpu, _, rss = common.C.live_memory()
+    budget = gpu_budget(spec)
+    return D.check_memory(memory_sample(budget, rss, max(gpu, reserved)), budget)
 
 
 def execute(spec, output, telemetry):
@@ -67,6 +92,10 @@ def execute(spec, output, telemetry):
         output.mkdir(parents=True)
         with telemetry.span("compute"):
             D.CPU[spec["op"]](spec, output)
+        budget = spec["cpu_budget"]
+        sample = memory_sample(budget, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024, 0)
+        telemetry.event("hardware", **sample)
+        D.check_memory(sample, budget)
     else:
         launch(spec, output, telemetry)
 
@@ -165,7 +194,14 @@ def launch(spec, output, telemetry, run=subprocess.run, start=subprocess.Popen):
         raise HostYield(f"{host['name']}: the container ended with {code} beside other work: {why}")
     if code:
         raise subprocess.CalledProcessError(code, name)
-    telemetry.work(**D.read(output / dict(encode="unit.json", parity="parity.json", b2="part.json")[spec["op"]])["timings"], host_budget_bytes=host["memory_gib"] << 30)
+    path = output / dict(encode="unit.json", parity="parity.json", b2="part.json")[spec["op"]]
+    doc, budget = D.read(path), gpu_budget(spec)
+    D.check_memory(doc, budget)
+    sample = memory_sample(budget, doc["rss_bytes"], doc["gpu_envelope_bytes"])
+    telemetry.work(**doc["timings"], **sample, host_budget_bytes=budget["host_limit_bytes"], vram_budget_bytes=budget["vram_limit_bytes"])
+    D.check_memory(sample, budget)
+    need(sample["cgroup_peak_bytes"] >= doc["cgroup_peak_bytes"], "cgroup peak decreased after the container")
+    D.write_json(path, doc | sample)
 
 
 def _drop(prefix):
@@ -592,14 +628,14 @@ def encode(spec, output, telemetry, device="cuda:0"):
     C, Q, unit, host, guard, plan = common.C, common.Q, spec["unit"], spec["host"], spec["guard"], spec["plan_doc"]
     need([guard["base"][k] for k in ("rel_frob", "row_rel_frob", "row_min_rel_frob")] == [Q.COLLAPSE_REL_FROB, Q.COLLAPSE_ROW_REL_FROB, Q.COLLAPSE_ROW_MIN_REL_FROB], "the encoder has another base guard")
     D.admits(spec["policy"], os.environ["WSC_HOST"], "encode", unit["kind"], unit["experts"])
-    peak = dict(cuda_reserved=0, bytes=0)
+    budget, peak = gpu_budget(spec), 0
 
     def memory(label):
-        """The whole process: reserved CUDA memory and peak RSS on a unified host. Each batch resets the CUDA peak."""
+        """Keep the process limits across CUDA peak resets. The final sample also checks the cgroup."""
+        nonlocal peak
         _, reserved, _, rss = C.live_memory()
-        peak["cuda_reserved"] = max(peak["cuda_reserved"], reserved)
-        peak["bytes"] = rss + (peak["cuda_reserved"] if host["unified"] else 0)
-        need(peak["bytes"] <= host["memory_gib"] * 2**30, f"memory budget exceeded ({label}): {peak}")
+        peak = max(peak, reserved)
+        need(rss <= budget["host_limit_bytes"] and peak <= budget["vram_limit_bytes"], f"memory budget exceeded ({label}): RSS {rss}, GPU {peak}")
 
     with C.strict_ieee_fp32_matmul():  # The read-ahead thread builds Grams, so the precision is fixed for the whole process.
         t, reader, digests, production = _open_source(spec, common, unit["layer"])
@@ -660,17 +696,18 @@ def encode(spec, output, telemetry, device="cuda:0"):
             tail_s = time.perf_counter() - t0
     with telemetry.span("verify"):
         read_back = store.read_back()
-        got = D.check_unit(output, unit, plan, guard, digests, bind)
+        got = D.check_unit_files(output, unit, plan, guard, digests, bind)
     rows = [r for name in got["markers"] for r in D.read(output / name)["rows"]]
     key = lambda r: (r["leaf"], r["rate"])
     need(sorted(rows, key=key) == json.loads(json.dumps(sorted(records, key=key))), "the markers on disk are not the records of this job")
-    memory("end of the job")
+    sample = gpu_memory(spec, common, peak)
+    process = sample["rss_bytes"] + (sample["gpu_envelope_bytes"] if budget["unified"] else 0)
     stats = store.stats()
     timings = dict(setup_s=setup_s, io_read_s=reader_seconds(telemetry), io_wait_s=waited, compute_s=loop - waited, write_s=tail_s + stats["wait_s"], cells=cells, units=1,
-                   peak_vram_bytes=peak["cuda_reserved"], vram_budget_bytes=host["memory_gib"] << 30 if host["unified"] else None)
+                   peak_vram_bytes=sample["gpu_envelope_bytes"])
     D.write_json(output / "unit.json", dict(got, schema="dsv41.encode_unit.v1", unit=unit, bind=bind, host=os.environ["WSC_HOST"], job=dict(exit=0, job=os.environ["WSC_JOB"]), read_back=read_back, capture=spec["capture"], env=_environment(),
-                                            code_sha256=D.digest([D.file_sha(__file__), spec["numerics_sha256"], spec["harness"]]), peak_bytes=peak["bytes"], wall_s=time.perf_counter() - t_start,
-                                            unit_price_leaves=sorted({r["leaf"] for r in records if r["unit_price"]}), phases_s=ph.s, store=stats, timings={k: v for k, v in timings.items() if v is not None}))
+                                            code_sha256=D.digest([D.file_sha(__file__), spec["numerics_sha256"], spec["harness"]]), peak_bytes=process, wall_s=time.perf_counter() - t_start,
+                                            phases_s=ph.s, store=stats, timings=timings, **sample))
 
 
 def reader_seconds(telemetry):
@@ -801,6 +838,8 @@ def parity(spec, output, telemetry, device="cuda:0", ext=None):
     doc = dict(schema="dsv41.parity.v6", layer=spec["layer"], guard=spec["guard"], units={n: D.digest(u) for n, u in units.items()}, cell_list=listed, stored_guard_checked=judged, native_fallback=[], rates={k: v[0] for k, v in picks.items()},
                bundle=bundle(common, picks, Path(os.environ["TMPDIR"]) / "bundle"), live=result, env=_environment(), timings=dict(setup_s=setup_s, compute_s=time.perf_counter() - start - setup_s, cells=judged, units=1))
     doc["resident_delta_bytes"] = [v["resident_delta"] for v in (*result["linear"].values(), *filter(None, [result["moe"]]))]
+    doc.update(gpu_memory(spec, common))
+    doc["timings"]["peak_vram_bytes"] = doc["gpu_envelope_bytes"]
     D.write_json(output / "parity.json", doc)
     D.check_parity(f"layer {spec['layer']}", D.read(output / "parity.json"), spec, units)
 
@@ -1014,8 +1053,9 @@ def b2(spec, output, telemetry, device="cuda:0", request=Path("/scratch/request.
     need(last or doc.get("handoff"), "no state for the next part")
     if spec["host"]["model"] == "shared":
         check_shared(spec["pins"]["shared_source"], model)  # No shard was written while the job read it.
+    sample = gpu_memory(spec, common, doc["peaks"]["cuda_reserved"])
     D.write_json(output / "part.json", dict(schema="dsv41.b2_part.v2", part=part, files=files, sweep=name, env=_environment(), state=None if last else dict(sha256=doc["handoff"]["sha256"], dir=spec["state_dir"]),
-                                            timings=dict(setup_s=setup_s, compute_s=doc["loop_s"], tokens=doc["tokens"], peak_vram_bytes=doc["peaks"]["cuda_reserved"], units=1)))
+                                            timings=dict(setup_s=setup_s, compute_s=doc["loop_s"], tokens=doc["tokens"], peak_vram_bytes=sample["gpu_envelope_bytes"], units=1), **sample))
 
 
 def main(argv):

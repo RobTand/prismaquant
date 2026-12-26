@@ -136,7 +136,7 @@ class GpuAdmission:
         age = check.integer(execution.get("gate_max_age_s", 60), where="gate_max_age_s", minimum=1)
         return cls(*paths, age, frozenset((*sparks, *hosts, *_SPARKS)))
 
-    def verify(self, hosts, exclusive, clock, fleet_sparks=()):
+    def verify(self, hosts, exclusive, clock, fleet_sparks=(), *, booked_gib=0, drained=()):
         """Read both live files for each GPU submission. A timestamp can lead this clock by one second."""
         try:
             line = read_document(self.io_gate, 4096)[0].decode()
@@ -162,6 +162,12 @@ class GpuAdmission:
                             if exclusive else row.get("admit_shared") is True)
                 check.require(type(external) is int and external == 0 and row.get("throttled") is False and admitted,
                               f"GPU admission refused on {host}")
+                if booked_gib > _SPARK_SHARED_GIB:
+                    overflow = check.mapping(doc.get("cpu_overflow"), where="fv1e CPU overflow")
+                    e = check.mapping(check.mapping(overflow.get("fv1e"), where="fv1e").get(host), where=f"fv1e.{host}")
+                    # The lease owner checked the drain reason and running jobs. Free cores alone cannot prove a drain.
+                    check.require(host in drained and e.get("ecores_free") == 9 and e.get("ecores_gib_free") == 72,
+                                  f"fv1e on {host} must be drained and empty above {_SPARK_SHARED_GIB} GiB")
         except (OSError, ValueError) as exc:
             raise ValueError(f"GPU preflight failed: {exc}") from exc
 
@@ -327,7 +333,9 @@ class FluxBackend:
             placement = settings["resources"].placement
             targets = placement[5:].split(",") if placement.startswith("host:") else placement_hosts_for(req, self._capacities)
             try:
-                self.admission.verify(targets, req.exclusive, self.clock, _pool_hosts(self._capacities, "gb10"))
+                exclusive = req.exclusive or (spec.operation or "").startswith("dsv41_") and settings["resources"].gpus == 4
+                self.admission.verify(targets, exclusive, self.clock, _pool_hosts(self._capacities, "gb10"),
+                                      booked_gib=req.memory_gib, drained=lease.leased_hosts if lease else ())
             except ValueError:
                 if lease:
                     self._release_drains(self._owned_entries(key))

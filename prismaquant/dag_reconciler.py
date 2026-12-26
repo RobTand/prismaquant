@@ -243,16 +243,16 @@ class _Fleet:
             need = req.on(h)
             self.free[h] = gpus - req.gpus, cores - need.cores, memory - need.memory_gib
             self.count[h] += 1
-            if req.exclusive:
+            if need.exclusive:
                 self.owners[h] = key
 
     def fitting(self, req, eligible, key):
         def fits(h):
-            if h in self.reserved or h in self.owners and (not req.exclusive or self.owners[h] != key):
+            need = req.on(h)
+            if h in self.reserved or h in self.owners and (not need.exclusive or self.owners[h] != key):
                 return False
             gpus, cores, memory = self.free[h]
-            need = req.on(h)
-            return (not req.exclusive or not self.count[h]) and (
+            return (not need.exclusive or not self.count[h]) and (
                 req.gpus <= gpus and need.cores <= cores and need.memory_gib <= memory)
 
         def score(h):
@@ -284,6 +284,8 @@ class _Fleet:
             return None
         if not prior:
             check.require(backend.reconcile(key) is None, "submission without durable intent")
+        if fitting:
+            req = req.on(fitting[0])
         if not req.exclusive:
             return fitting[:req.nodes], None
         pool = LeasePool(str(req.exclusive), req.nodes, fitting)

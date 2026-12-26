@@ -148,11 +148,17 @@ class WorkerTelemetry:
             self.event("hardware", **{k: v for k, v in doc.items() if v is not None})
 
 
+def cgroup_dir(root=Path("/sys/fs/cgroup"), proc=Path("/proc/self/cgroup")):
+    unit = next((line[3:] for line in proc.read_text().splitlines() if line.startswith("0::/")), None)
+    if not unit or ".." in Path(unit).parts:
+        raise ValueError("missing cgroup v2 path")
+    return root / unit.lstrip("/")
+
+
 def cgroup_peak_bytes(root=Path("/sys/fs/cgroup"), proc=Path("/proc/self/cgroup")):
     """The memory peak of the job's cgroup, or ``None``. It has all child processes, but no GPU memory of a GB10."""
-    with suppress(OSError, ValueError, StopIteration):
-        unit = next(line[3:] for line in proc.read_text().splitlines() if line.startswith("0::"))
-        return int((root / unit.lstrip("/") / "memory.peak").read_text())
+    with suppress(OSError, ValueError):
+        return int((cgroup_dir(root, proc) / "memory.peak").read_text())
 
 
 class _Hwmon:
