@@ -91,7 +91,8 @@ def test_each_reconciler_writes_its_events(tmp_path, ledger):
     graph = CampaignGraph({"a": Node(("t",))})
     dag.Reconciler(graph, FakeJobBackend(), ledger, tmp_path / "pins").reconcile()
     events, bad = tel.read_events(tmp_path / "pins" / tel.EVENTS_FILE)  # A graph without a campaign directory uses its pins.
-    assert bad == 0 and [e["event"] for e in events] == ["node_ready", "dispatched", "reconcile"]
+    assert bad == 0 and [e["event"] for e in events] == ["run_meta", "node_ready", "dispatched", "reconcile"]
+    assert events[0]["parents"] == {"a": []} and events[0]["host_yield_threshold"] == tel.HOST_YIELD_THRESHOLD
 
 
 class Backend(FakeJobBackend):

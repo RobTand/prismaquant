@@ -24,6 +24,7 @@ from statistics import median
 import subprocess
 import sys
 import time
+from uuid import uuid4
 
 from .contract_checks import strict_json_loads
 from .dag_protocol import HOST_YIELD_PAUSE_S, FailureClass, JobState
@@ -37,7 +38,7 @@ TIERS = ("rdma", "nvme", "shared_fs", "ram")
 PHASES = ("io_read", "io_write", "compute", "verify")
 #: The events that a worker may report. The controller makes all others.
 WORKER_EVENTS = {"container_ready", "hardware", *(f"{p}_{edge}" for p in PHASES for edge in ("start", "end"))}
-CONTROLLER_EVENTS = {"node_ready", "dispatched", "flux_queued", "worker_started", "verify_start", "verify_end", "completed",
+CONTROLLER_EVENTS = {"run_meta", "node_ready", "dispatched", "flux_queued", "worker_started", "verify_start", "verify_end", "completed",
                      "failed", "host_lab_yield", "reconcile", "telemetry_invalid"}
 #: An alert fires above the limit, except for the power fraction, which fires below it.
 HOST_YIELD_THRESHOLD = 3
@@ -113,12 +114,13 @@ class WorkerTelemetry:
         """Time one phase. The body can add facts, such as ``bytes``, to the mapping that it gets. ``tier`` names a storage tier."""
         if facts.get("tier", "ram") not in TIERS:
             raise ValueError(f"unknown storage tier {facts['tier']}")
-        self.event(phase + "_start", **facts)
+        span_id = uuid4().hex
+        self.event(phase + "_start", **facts, span_id=span_id)
         start = self.mono()
         try:
             yield facts
         finally:
-            self.event(phase + "_end", **facts, seconds=self.mono() - start)
+            self.event(phase + "_end", **facts, span_id=span_id, seconds=self.mono() - start)
 
     @contextmanager
     def hardware(self, *, host_budget_bytes=None, sampler=None):
@@ -135,6 +137,7 @@ class WorkerTelemetry:
             seconds = self.mono() - start
             sampler.stop()
             watts, doc = list(sampler.samples), dict(self.facts, seconds=seconds)
+            self.facts.clear()
             if watts:
                 mean, envelope = sum(watts) / len(watts), sampler.envelope_w
                 doc |= dict(power_samples=len(watts), mean_power_w=mean, peak_power_w=max(watts), joules=mean * seconds,
@@ -142,7 +145,9 @@ class WorkerTelemetry:
                 doc |= {f"{k}_per_joule": doc[k] / (mean * seconds) for k in WORK if doc.get(k) and mean * seconds > 0}
             if sampler.error:
                 doc["power_error"] = str(sampler.error)
-            doc.setdefault("peak_rss_bytes", cgroup_peak_bytes())
+            doc["peak_rss_bytes"] = doc.get("rss_bytes")
+            if "cgroup_peak_bytes" not in doc:
+                doc["cgroup_peak_bytes"] = cgroup_peak_bytes()
             if host_budget_bytes:
                 doc["host_budget_bytes"] = host_budget_bytes
             self.event("hardware", **{k: v for k, v in doc.items() if v is not None})
@@ -215,14 +220,17 @@ class DagTelemetryCollector:
         self.directory = Path(directory)
         self.clock, self.mono = clock, mono
         self.log = log or (lambda line: print(line, file=sys.stderr, flush=True))
-        self.host_yield_threshold = host_yield_threshold
-        self.parents = {} if graph is None else graph.parents
-        self.roster = defaultdict(set)
-        for name in self.parents:
-            self.roster[_stage(name)].add(name)
         self.pending = []
         self.events, bad = read_events(self.directory / EVENTS_FILE)
         self.seen = {_identity(e) for e in self.events}
+        meta = _run_meta(self.events)
+        self.parents = {n: list(graph.parents[n]) for n in sorted(graph.parents)} if graph is not None else meta.get("parents", {})
+        self.host_yield_threshold = host_yield_threshold
+        if self.parents != meta.get("parents") or host_yield_threshold != meta.get("host_yield_threshold"):
+            self.emit("run_meta", parents=self.parents, host_yield_threshold=host_yield_threshold)
+        self.roster = defaultdict(set)
+        for name in self.parents:
+            self.roster[_stage(name)].add(name)
         self.done = {e.get("node"): e["utc"] for e in self.events if e["event"] == "completed"}
         self.finished = {s for s, names in self.roster.items() if names <= self.done.keys()}  # An earlier controller logged these.
         if bad:
@@ -269,7 +277,7 @@ class DagTelemetryCollector:
             if native in times:
                 self.emit(event, at=times[native], host=host, **facts)
         for doc in evidence.get("worker", ()):
-            given = {k: v for k, v in doc.items() if k not in ("event", "utc", *facts)}
+            given = {k: v for k, v in doc.items() if k not in ("self", "event", "utc", "at", "once", "host", "worker_mono_s", "where", *facts)}
             if doc["event"] in WORKER_EVENTS:
                 self.emit(doc["event"], at=doc["utc"], host=host, worker_mono_s=given.pop("mono_s", None), **given, **facts)
         if evidence.get("bad_lines"):
@@ -280,7 +288,7 @@ class DagTelemetryCollector:
 
     @contextmanager
     def verifying(self, name, record):
-        facts = dict(node=name, key=record.node_key, attempt=record.attempt, where="controller")
+        facts = dict(node=name, key=record.node_key, attempt=record.attempt, where="controller", span_id=uuid4().hex)
         self.emit("verify_start", **facts)
         try:
             yield
@@ -333,6 +341,10 @@ class DagTelemetryCollector:
 
 def _stage(name):
     return name.partition("[")[0]
+
+
+def _run_meta(events):
+    return next((e for e in reversed(events) if e["event"] == "run_meta"), {})
 
 
 def _identity(event):
@@ -405,10 +417,11 @@ def _attempts(events):
         a.node = e.get("node", a.node)
         phase, _, edge = name.rpartition("_")
         where = e.get("where", "worker")
+        span = phase, where, e.get("span_id")
         if phase in PHASES and edge == "start":
-            a.open[phase, where] = e["utc"]
+            a.open[span] = e["utc"]
         elif phase in PHASES and edge == "end":
-            begun = a.open.pop((phase, where), e["utc"])
+            begun = a.open.pop(span, e["utc"])
             a.spans[phase if where == "worker" else "accept"].append((begun, e["utc"]))
             if phase.startswith("io_") and e.get("bytes"):
                 a.io.append((phase, e.get("tier", "shared_fs"), e["bytes"], e.get("seconds") or e["utc"] - begun))
@@ -423,7 +436,7 @@ def _attempts(events):
             a.pause = e.get("retry_after_s", 0)
     for a in out.values():
         if a.end is not None:
-            for (phase, where), begun in a.open.items():  # A killed worker never ended its phase.
+            for (phase, where, _), begun in a.open.items():  # A killed worker never ended its phase.
                 a.spans[phase if where == "worker" else "accept"].append((begun, max(begun, a.end)))
     return list(out.values()), ready
 
@@ -561,10 +574,13 @@ def _energy(attempts):
             for k in WORK:
                 if _number(h.get(k)):
                     row[k] = row.get(k, 0) + h[k]
-        for k in ("peak_vram_bytes", "vram_budget_bytes", "peak_rss_bytes", "host_budget_bytes"):
-            if _number(h.get(k)):
-                row[k] = max(row.get(k, 0), h[k])
+        for k in ("peak_vram_bytes", "vram_budget_bytes", "peak_rss_bytes", "host_budget_bytes", "cgroup_peak_bytes", "cgroup_file_bytes"):
+            value = h.get("rss_bytes" if k == "peak_rss_bytes" else k)
+            if _number(value):
+                row[k] = max(row.get(k, 0), value)
     for row in hosts.values():
+        for k in ("peak_rss_bytes", "cgroup_peak_bytes", "cgroup_file_bytes"):
+            row.setdefault(k, None)
         row["mean_power_w"] = row["joules"] / row["seconds"] if row["seconds"] else None
         if row["mean_power_w"] and row["power_envelope_w"]:
             row["power_envelope_fraction"] = row["mean_power_w"] / row["power_envelope_w"]
@@ -572,7 +588,7 @@ def _energy(attempts):
     return dict(sorted(hosts.items())), {k: dict(bytes=b, seconds=s, gb_per_s=b / s / 1e9 if s else None) for k, (b, s) in sorted(tiers.items())}
 
 
-def _alerts(hosts, stages, energy, attempts, ticks, thresholds):
+def _alerts(hosts, stages, energy, attempts, ticks, thresholds, yields):
     """The findings above their limits, with the most lost seconds first. Each one names its stage, host, node and metric."""
     found = []
 
@@ -580,10 +596,8 @@ def _alerts(hosts, stages, energy, attempts, ticks, thresholds):
         found.append(dict(metric=metric, value=value, threshold=thresholds[metric], lost_s=lost, stage=stage, host=host, node=node, message=message))
 
     yielded = defaultdict(list)
-    for a in attempts:
-        if a.outcome == "host_lab_yield":
-            for host in set(a.hosts):
-                yielded[host].append((a.at.get("dispatched", a.end), a.end))
+    for host, span in yields:
+        yielded[host].append(span)
     for host, spans in yielded.items():
         if len(spans) >= thresholds["host_yield_count"]:
             alert("host_yield_count", len(spans), _length(spans), f"{host} reported HOST_YIELD {len(spans)} times", host=host)
@@ -623,21 +637,26 @@ def _alerts(hosts, stages, energy, attempts, ticks, thresholds):
     return [dict(a, rank=i) for i, a in enumerate(found, 1)]
 
 
-def efficiency(events, parents=None, *, host_yield_threshold=HOST_YIELD_THRESHOLD):
+def efficiency(events, parents=None, *, host_yield_threshold=None):
     """The efficiency summary of a list of events. It reads nothing else, so an old event file gives the same answer again."""
+    meta = _run_meta(events)
+    if parents is None:
+        parents = meta.get("parents", {})
+    if host_yield_threshold is None:
+        host_yield_threshold = meta.get("host_yield_threshold", HOST_YIELD_THRESHOLD)
     if type(host_yield_threshold) is not int or host_yield_threshold < 1:
         raise ValueError("host_yield_threshold must be a positive integer")
     thresholds = THRESHOLDS | dict(host_yield_count=host_yield_threshold)
     attempts, ready = _attempts(events)
     ticks = [e for e in events if e["event"] == "reconcile"]
-    yields = [(h, (a.at.get("dispatched", a.end), a.end + a.pause)) for a in attempts if a.outcome == "host_lab_yield" for h in a.hosts]
+    yields = [(h, (a.at.get("dispatched", a.end), a.end + a.pause)) for a in attempts if a.outcome == "host_lab_yield" for h in set(a.hosts)]
     stages = {stage: _stage_summary([a for a in attempts if _stage(a.node) == stage]) for stage in dict.fromkeys(_stage(a.node) for a in attempts)}
     hosts = _host_gaps(attempts, ready, yields)
     energy, tiers = _energy(attempts)
     slow = [dict(node=a.node, host=(a.hosts or [None])[0], seconds=a.wall, stage_median_s=m, ratio=a.wall / m, excess_s=a.wall - m)
             for a in attempts if a.outcome == "completed" and (m := stages[_stage(a.node)]["median_s"]) and a.wall > m]
     busy = [h["busy_s"] for h in hosts.values()]
-    return dict(schema=SUMMARY_SCHEMA, thresholds=thresholds, attempts=len(attempts), events=len(events),
+    return dict(schema=SUMMARY_SCHEMA, run_meta_present=bool(meta), thresholds=thresholds, attempts=len(attempts), events=len(events),
                 failed=sum(a.outcome == "failed" for a in attempts), host_lab_yields=len({(a.key, a.number) for a in attempts if a.outcome == "host_lab_yield"}),
                 hosts=hosts, load_balance_ratio=max(busy) / (sum(busy) / len(busy)) if busy and sum(busy) else 1.0, stages=stages,
                 critical_path=_critical_path(attempts, parents or {}), stragglers=sorted(slow, key=lambda s: -s["excess_s"])[:5],
@@ -645,7 +664,7 @@ def efficiency(events, parents=None, *, host_yield_threshold=HOST_YIELD_THRESHOL
                 reconcile=dict(ticks=len(ticks), lock_wait_total_s=sum(t["reconcile_lock_wait_s"] for t in ticks),
                                lock_wait_max_s=max((t["reconcile_lock_wait_s"] for t in ticks), default=0.0),
                                tick_max_s=max((t["tick_s"] for t in ticks), default=0.0)),
-                alerts=_alerts(hosts, stages, energy, attempts, ticks, thresholds))
+                alerts=_alerts(hosts, stages, energy, attempts, ticks, thresholds, yields))
 
 
 def main(argv):

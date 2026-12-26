@@ -26575,9 +26575,12 @@ On a temporary hold, the backend releases the drains. The controller continues o
 **Work outside the fleet.** A worker that finds a lab container or a foreign GPU process raises `HostYield`. The attempt
 ends as `HOST_YIELD` with exit 75. This uses up no retry (`max_retries` counts only `TRANSIENT_INFRA`). The host gets
 no job for `HOST_YIELD_PAUSE_S` (120 s), and another eligible host can take the node at once.
+The terminal pin stores `yield_until_utc`. After a restart the controller waits only for the remaining pause.
 
 **Efficiency telemetry.** Each `Reconciler` has a `DagTelemetryCollector` (`prismaquant/dag_telemetry.py`), and no
-setting turns it off. `OUT/dag_telemetry.jsonl` has one line for each lifecycle event of each attempt. The queue, start
+setting turns it off. `OUT/dag_telemetry.jsonl` has one line for each lifecycle event of each attempt.
+The `run_meta` event records dependencies and the yield threshold for CLI replay. Older logs give `run_meta_present: false`.
+Each phase has a `span_id` to match its start and end when operations overlap. The queue, start
 and end times come from the native event log. A worker writes its phases and its hardware record to
 `dag_worker_telemetry.jsonl` in its own record directory, and the controller copies them when the attempt ends.
 `OUT/dag_efficiency_summary.json` is written when a stage or the campaign ends, also after a failure. It has:
@@ -26586,12 +26589,12 @@ and end times come from the native event log. A worker writes its phases and its
   `host_lab_yield`
 - the share of queue, setup, I/O wait, compute, verification and straggler tail in each stage
 - the critical path, the load balance and the five worst stragglers
-- GPU power against its envelope, work per joule, memory peaks and the rate of each storage tier
+- GPU power against its envelope, work per joule, process RSS, cgroup peak and file bytes, and the rate of each storage tier
 - alerts above the limits in `THRESHOLDS`, with the most lost seconds first
 
 At `execution.host_yield_threshold` attempts with `HOST_YIELD` on one host (default 3), the summary adds
 a ranked `host_yield_count` alert. It gives the host, count, threshold and lost seconds. Overlapping intervals from
-dispatch to yield count once toward lost time. The threshold must be a positive integer. It does not change retries.
+dispatch through the end of the pause count once toward lost time. The threshold must be a positive integer. It does not change retries.
 
 Power comes from `nvidia-smi` or the amdgpu sensor on the host, never from `gpu_utilization` (`AGENTS.md` principle 13).
 A container of a PACT stage reports one compute phase, because its worker does not report smaller phases yet.

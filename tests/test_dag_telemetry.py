@@ -379,7 +379,8 @@ def test_repeated_yields_rank_by_host_including_hosts_with_no_completed_job(tmp_
     collector.summarize()
     summary = json.loads((tmp_path / tel.SUMMARY_FILE).read_bytes())
     row, = alerts(summary, "host_yield_count")
-    assert (row["rank"], row["value"], row["threshold"], row["host"], row["lost_s"]) == (1, 3, 3, "trixie", 12)
+    # [0,124], [20,144] and [40,164] cover 164 seconds including the overlapping pauses.
+    assert (row["rank"], row["value"], row["threshold"], row["host"], row["lost_s"]) == (1, 3, 3, "trixie", 164)
     assert "HOST_YIELD" in row["message"] and summary["host_lab_yields"] == 5
     assert not alerts(tel.efficiency(events.list, host_yield_threshold=4), "host_yield_count")
     low = tel.efficiency(events.list, host_yield_threshold=2)
@@ -387,3 +388,78 @@ def test_repeated_yields_rank_by_host_including_hosts_with_no_completed_job(tmp_
     for bad in (0, True, 2.5):
         with pytest.raises(ValueError, match="host_yield_threshold"):
             tel.efficiency([], host_yield_threshold=bad)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_overlapping_read_spans_keep_their_endpoints(tmp_path, nested):
+    clock = Clock(2)
+    worker = tel.WorkerTelemetry(tmp_path, clock=clock, mono=clock)
+    first, second = worker.span("io_read", bytes=10), worker.span("io_read", bytes=20)
+    first.__enter__()
+    clock.now = 4
+    second.__enter__()
+    clock.now = 6
+    (second if nested else first).__exit__(None, None, None)
+    clock.now = 8
+    (first if nested else second).__exit__(None, None, None)
+    events, bad = tel.read_events(worker.path)
+    ids = [e["span_id"] for e in events]
+    assert not bad and ids[0] != ids[1] and ids[2:] == (ids[1::-1] if nested else ids[:2])
+    run = tel.DagTelemetryCollector(tmp_path, clock=clock, mono=clock)
+    record = SubmissionRecord(KEY(1), "job")
+    run.dispatched("encode", record, ("spark",), ResourceReq(gpus=1))
+    run.ended("encode", record, DONE, ("spark",), lambda _: dict(native=dict(start=1, finish=10), worker=events))
+    summary = run.summarize()
+    assert summary["stages"]["encode"]["phases"]["seconds"]["io_wait"] == 6
+    assert summary["storage_tiers"]["shared_fs/read"]["bytes"] == 30
+
+
+def test_process_rss_and_cgroup_evidence_are_independent(tmp_path, monkeypatch):
+    monkeypatch.setattr(tel, "cgroup_peak_bytes", lambda: 500)
+    clock = Clock()
+    worker = tel.WorkerTelemetry(tmp_path, clock=clock, mono=clock)
+    with worker.hardware(sampler=Sampler()):
+        worker.work(rss_bytes=11, cgroup_peak_bytes=90, cgroup_file_bytes=60)
+    with worker.hardware(sampler=Sampler()):
+        pass
+    (measured, missing), bad = tel.read_events(worker.path)
+    assert not bad and measured["peak_rss_bytes"] == 11 and measured["cgroup_peak_bytes"] == 90
+    assert "peak_rss_bytes" not in missing and missing["cgroup_peak_bytes"] == 500
+    e = Events()
+    for name, host, h in (("a", "spark", measured), ("b", "spark", dict(rss_bytes=12, cgroup_peak_bytes=80, cgroup_file_bytes=70)),
+                          ("c", "other", missing | dict(peak_rss_bytes=500))):
+        e.job(name, host, ready=0, sent=0, start=1, end=3, hardware={k: v for k, v in h.items() if k.endswith("_bytes")})
+    hw = tel.efficiency(e.list)["hardware"]
+    assert (hw["spark"]["peak_rss_bytes"], hw["spark"]["cgroup_peak_bytes"], hw["spark"]["cgroup_file_bytes"]) == (12, 90, 70)
+    assert hw["other"]["peak_rss_bytes"] is hw["other"]["cgroup_file_bytes"] is None
+    assert hw["other"]["cgroup_peak_bytes"] == 500
+
+
+def test_worker_cannot_override_controller_event_fields(tmp_path):
+    run = tel.DagTelemetryCollector(tmp_path)
+    worker = dict(event="compute_start", utc=7, at=100, host="foreign", once=True, worker_mono_s=99, mono_s=5,
+                  self=None, node="forged", key="forged", attempt=8, where="controller")
+    run.ended("wire", SubmissionRecord(KEY(1), "job"), DONE, ("sparky",), lambda _: dict(worker=[worker]))
+    run.flush()
+    event, = [e for e in log(tmp_path) if e["event"] == "compute_start"]
+    assert (event["host"], event["utc"], event["worker_mono_s"], event["node"], event["key"], event["attempt"]) == ("sparky", 7, 5, "wire", KEY(1), 1)
+    assert not {"self", "at", "once", "where"}.intersection(event)
+
+
+def test_cli_replays_dependencies_and_yield_threshold_and_marks_legacy_logs(tmp_path, capsys):
+    graph = CampaignGraph(dict(first=Node(("x",)), last=Node(("x",), after=("first",)), yielded=Node(("x",))))
+    run = tel.DagTelemetryCollector(tmp_path, graph=graph, host_yield_threshold=1)
+    e = Events()
+    e.job("first", "a", ready=0, sent=0, start=0, end=4)
+    e.job("last", "b", ready=4, sent=4, start=4, end=8)
+    e.job("yielded", "c", ready=0, sent=0, start=0, end=1, outcome="host_lab_yield", retry_after_s=120)
+    run.pending.extend(e.list)
+    made = run.summarize()
+    assert tel.main([str(tmp_path)]) == 0
+    again = json.loads(capsys.readouterr().out)
+    assert again["run_meta_present"] and again["critical_path"]["critical_path_s"] == 8
+    assert again["alerts"][0]["threshold"] == 1 and again["alerts"][0]["lost_s"] == 121
+    assert again == {k: v for k, v in made.items() if k != "reason"}
+    (tmp_path / tel.EVENTS_FILE).write_text("".join(json.dumps(row) + "\n" for row in e.list))
+    assert tel.main([str(tmp_path)]) == 0
+    assert json.loads(capsys.readouterr().out)["run_meta_present"] is False

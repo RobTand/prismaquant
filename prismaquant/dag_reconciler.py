@@ -335,6 +335,14 @@ class Reconciler:
     def _pin(self, record):
         return self.pins / f"{record.node_key}.{record.attempt}.json"
 
+    def _pause(self, hosts, deadline):
+        check.require(type(deadline) in (int, float) and 0 <= deadline < float("inf"), "invalid host yield deadline")
+        remaining = min(HOST_YIELD_PAUSE_S, deadline - time.time())
+        if remaining > 0:
+            until = time.monotonic() + remaining
+            for host in hosts:
+                self.paused[host] = max(until, self.paused.get(host, until))
+
     def _ack(self, record):
         path = (self.intents / self._pin(record).name).with_suffix(".ack")
         if record.submission_id:
@@ -354,7 +362,7 @@ class Reconciler:
             spec = _spec(intent["spec"])
             key = spec.node_key
             lease = ExclusiveLease(**intent["lease"]) if intent["lease"] else None
-            _chosen_hosts(spec, lease, intent)
+            chosen = _chosen_hosts(spec, lease, intent)
             previous = tuple(intent["previous"])
             record = SubmissionRecord(key, None, previous, lease)
             pin = self._pin(record)
@@ -376,6 +384,8 @@ class Reconciler:
                 check.require(submitted == record.submission_id, "terminal pin differs from acknowledgement")
                 attempt_key = key, spec.attempt
                 digest = terminal[attempt_key] = bytes_sha256hex(raw)
+                if job.failure == FailureClass.HOST_YIELD and "yield_until_utc" in saved and self.terminal.get(attempt_key) != digest:
+                    self._pause(chosen, saved["yield_until_utc"])
                 if self.terminal.get(attempt_key) != digest or self.ledger.row(record, job) not in persisted:
                     self.ledger.record(record, job, {})
             else:
@@ -481,12 +491,17 @@ class Reconciler:
                         outputs = dispatch.verify(node, record, self.graph.accept, install=raw is None)
             data = _terminal(record, job, intent) | dict(request=bound.digest, inputs=bound.inputs, outputs=outputs)
             if raw is not None:
-                check.require(codec.encoded(decode_document(raw)) == codec.encoded(data), f"conflicting pin for {name}")
+                saved = decode_document(raw)
+                if job.failure == FailureClass.HOST_YIELD and "yield_until_utc" in saved:
+                    data["yield_until_utc"] = saved["yield_until_utc"]
+                check.require(codec.encoded(saved) == codec.encoded(data), f"conflicting pin for {name}")
             else:
+                if job.failure == FailureClass.HOST_YIELD:
+                    data["yield_until_utc"] = time.time() + HOST_YIELD_PAUSE_S
                 digest = _publish_attempt(pin, data)
                 self.terminal[record.node_key, record.attempt] = digest
                 if job.failure == FailureClass.HOST_YIELD:
-                    self.paused.update(dict.fromkeys(chosen, time.monotonic() + HOST_YIELD_PAUSE_S))
+                    self._pause(chosen, data["yield_until_utc"])
             if job.state == JobState.SUCCEEDED:
                 self.verified[digest] = outputs
                 result.accepted[name] = bound.accepted(outputs)
@@ -496,7 +511,6 @@ class Reconciler:
             return _failed(exc)
 
     def _owned_attempts(self):
-        require_share(self.pins)
         self.pins.mkdir(parents=True, exist_ok=True)
         path = self.pins / "controller.json"
         owner = dict(host=socket.gethostname(), ledger=str(self.ledger.path))
@@ -518,6 +532,7 @@ class Reconciler:
 
     def abandon(self, name, attempt, root):
         """The operator confirms that this exact unknown attempt has stopped."""
+        require_share(self.pins)
         with self.ledger.controller() as waited:
             saved = self._owned_attempts()
             key = check.sha256(attempt["key"], where="node key")
@@ -540,6 +555,7 @@ class Reconciler:
         return read(record) if read and record.submission_id else {}
 
     def reconcile(self):
+        require_share(self.pins)
         start, waited, result = time.monotonic(), 0.0, None
         try:
             with self.ledger.controller() as waited:

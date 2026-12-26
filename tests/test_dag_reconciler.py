@@ -587,6 +587,26 @@ def task(seconds=None, **resources):
     return replace(ONE, resource_req=ResourceReq(estimated_duration_s=seconds, **resources))
 
 
+def test_restarts_restore_only_the_remaining_host_yield_pause(tmp_path, ledger, fleet, monkeypatch):
+    graph = CampaignGraph(dict(work=task(gpus=1, placement="host:host_a")))
+    now = 1000
+    def restart():
+        origin = now  # Each new controller has a different monotonic clock.
+        monkeypatch.setattr(dag, "time", SimpleNamespace(time=lambda: now, monotonic=lambda: now - origin))
+        return dag.Reconciler(graph, fleet, ledger, tmp_path, max_retries=0)
+
+    run = restart()
+    first = run.reconcile().records["work"]
+    fleet.jobs[first.submission_id] = JobStatus(JobState.FAILED, FailureClass.HOST_YIELD)
+    assert run.reconcile().retry_after_s == 120
+    for now, left in ((1030, 90), (1119, 1)):
+        status = restart().reconcile()
+        assert status.retry_after_s == left and "yielded" in status.waiting["work"]
+        assert len(fleet.specs) == 1
+    now = 1120
+    assert restart().reconcile().records["work"].previous == (first.submission_id,)
+
+
 def test_critical_path_then_duration_scarcity_and_graph_order(tmp_path, ledger, fleet):
     graph = CampaignGraph(dict(
         short=task(60), heavy=task(600), narrow=task(600, placement="host:cpu"),

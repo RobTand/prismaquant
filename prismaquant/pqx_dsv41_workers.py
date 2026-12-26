@@ -94,7 +94,7 @@ def execute(spec, output, telemetry):
             D.CPU[spec["op"]](spec, output)
         budget = spec["cpu_budget"]
         sample = memory_sample(budget, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024, 0)
-        telemetry.event("hardware", **sample)
+        telemetry.event("hardware", **sample, peak_rss_bytes=sample["rss_bytes"])
         D.check_memory(sample, budget)
     else:
         launch(spec, output, telemetry)
