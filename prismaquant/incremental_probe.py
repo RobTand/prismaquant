@@ -17,11 +17,16 @@ from .fla_config_pin import fla_config_identity
 
 import argparse
 import dataclasses
+import io
 import json
+import math
 import os
 import pickle
 import re
+import shutil
+import threading
 import time
+import uuid
 from collections import defaultdict
 from pathlib import Path
 
@@ -43,7 +48,8 @@ from .layer_streaming import (
     _compute_position_embeddings,
     _get_final_norm,
 )
-from .perturbed_x_cache import calibration_data_hash
+from .digests import bytes_sha256hex
+from .perturbed_x_cache import activation_cache_filename, calibration_data_hash
 from prismaquant.sensitivity_probe import (
     RouterTracker,
     discover_moe_structure,
@@ -491,17 +497,52 @@ def _resident_linear_fqns(model: nn.Module, layers_prefix: str,
     return resident
 
 
-class _ActRowCache:
-    """The act/ rows of one capture: keyed row selection and the files."""
+#: The lm_head keeps this many of its input rows, whatever the per-Linear limit.
+LM_HEAD_ROWS = 256
 
-    def __init__(self, cache_dir: str, rows_limit: int):
+
+def _save_act_rows(target: Path, name: str, inputs: torch.Tensor, rows: torch.Tensor | None) -> str:
+    """Publish one unit's row file whole; returns the SHA-256 of the bytes it wrote."""
+    from .cost_stage_checkpoint import unique_temp_suffix
+    payload = {"inputs": inputs, "name": name, "row_selection": probe_statistics.ACT_ROW_SELECTION}
+    if rows is not None:
+        payload["row_indices"] = rows
+    buffer = io.BytesIO()
+    torch.save(payload, buffer)
+    staging = target.with_name(target.name + unique_temp_suffix())
+    try:
+        staging.write_bytes(buffer.getbuffer())
+        os.replace(staging, target)
+    finally:
+        staging.unlink(missing_ok=True)
+    return bytes_sha256hex(buffer.getbuffer())
+
+
+class _ActRowCache:
+    """The act/ rows of one capture: keyed row selection and the files.
+
+    ``first_sequence`` is the first sequence of a range row (``None``: the whole
+    draw). Rows keep their global numbers, so the ranges' kept rows merge into
+    the whole draw's (``join_probe_parts``). A range row owns its directory.
+
+    Use it as a context: every exit waits for the saves and ends their threads.
+    After ``drain``, ``files`` is ``{file name: {"name", "sha256"}}``.
+    """
+
+    def __init__(self, cache_dir: str, rows_limit: int, first_sequence: int | None = None):
+        self.first_sequence = first_sequence
+        self.first_row = 0
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
+        if first_sequence is not None and any(self.cache_dir.glob("*.pt")):
+            raise RuntimeError(f"{self.cache_dir} already holds act/ rows: each sequence range needs its own directory")
         self.rows_limit = max(1, int(rows_limit))
         self.snaps: dict[str, list[torch.Tensor]] = defaultdict(list)
         self.indices: dict[str, list[torch.Tensor]] = defaultdict(list)
         self.offsets: dict[str, int] = defaultdict(int)
-        self._pending: list = []
+        self.files: dict[str, dict[str, str]] = {}
+        self._lock = threading.Lock()
+        self._pending: dict[str, object] = {}
         self._pool = None
         # PRISMAQUANT_ACT_CACHE_ASYNC=0 keeps per-Linear writes synchronous.
         if _env_flag("PRISMAQUANT_ACT_CACHE_ASYNC", default=True):
@@ -514,46 +555,76 @@ class _ActRowCache:
     def keep(self, name: str, x: torch.Tensor) -> None:
         """Number each row of the call globally, then keep the keyed top-K."""
         flat = x.detach().reshape(-1, x.size(-1))
-        base = self.offsets[name]
+        base = self.first_row + self.offsets[name]
         self.offsets[name] += int(flat.size(0))
         rows = torch.arange(base, base + flat.size(0), device=flat.device)
         probe_statistics.keep_act_rows(
             self.snaps, self.indices, name, flat, rows, self.rows_limit)
 
-    def flush(self, snaps_by_name=None, indices_by_name=None) -> None:
+    def start_rows(self, per_sequence: int) -> None:
+        """Number the next rows as sequences of ``per_sequence`` positions."""
+        self.first_row = (self.first_sequence or 0) * per_sequence
+
+    def count_rows(self, stats) -> None:
+        """Set the rows that each unit saw; a packed parameter's are its experts module's."""
+        for name, entry in stats.items():
+            entry["n_tokens_seen"] = int(self.offsets.get(entry.get("_packed_experts_module", name), 0))
+
+    def require_every_position(self, stats, rows: int) -> None:
+        """A range row numbers a unit's rows by position, so the unit must see every position, in order.
+
+        A routed expert's module sees its own tokens, by route: not even a full
+        count puts them in position order.
+        """
+        routed = [name for name, entry in stats.items()
+                  if entry.get("router_path") or entry["n_tokens_seen"] != rows]
+        if self.first_sequence is not None and routed:
+            raise RuntimeError(
+                f"{len(routed)} routed units see only their own tokens, so their rows have no global "
+                f"number within a sequence range; probe this model whole: {routed[:4]}")
+
+    def flush(self) -> None:
         """Write and drop each kept name: one host copy per Linear."""
-        snaps_by_name = self.snaps if snaps_by_name is None else snaps_by_name
-        indices_by_name = self.indices if indices_by_name is None else indices_by_name
         # #43: PRISMAQUANT_ACT_CACHE_FP32 keeps activations at FP32
         # for better Hessian numerical stability in the cost step.
         cache_dtype = (torch.float32
                        if os.environ.get("PRISMAQUANT_ACT_CACHE_FP32", "1") != "0"
                        else torch.bfloat16)
-        for name in list(snaps_by_name.keys()):
-            snaps = snaps_by_name.pop(name)
-            if not snaps:
-                continue
-            X = torch.cat(snaps, dim=0).to("cpu", dtype=cache_dtype).contiguous()
-            payload = {"inputs": X, "name": name,
-                       "row_selection": probe_statistics.ACT_ROW_SELECTION}
-            index_parts = indices_by_name.pop(name, [])
-            if index_parts:
-                row_indices = torch.cat(index_parts, dim=0).to(
-                    "cpu", dtype=torch.long).contiguous()
-                if row_indices.numel() == X.shape[0]:
-                    payload["row_indices"] = row_indices
-            target = self.cache_dir / (re.sub(r"[^A-Za-z0-9_-]", "__", name) + ".pt")
-            if self._pool is not None:
-                self._pending.append(self._pool.submit(torch.save, payload, target))
-            else:
-                torch.save(payload, target)
+        with self._lock:
+            for name in list(self.snaps):
+                snaps, index_parts = self.snaps.pop(name), self.indices.pop(name, [])
+                if not snaps:
+                    continue
+                X = torch.cat(snaps, dim=0).to("cpu", dtype=cache_dtype).contiguous()
+                rows = torch.cat(index_parts, dim=0).to("cpu", dtype=torch.long).contiguous() if index_parts else None
+                if rows is not None and rows.numel() != X.shape[0]:
+                    rows = None
+                target = self.cache_dir / activation_cache_filename(name)
+                if self.files.setdefault(target.name, {"name": name})["name"] != name:
+                    raise RuntimeError(f"{name} and {self.files[target.name]['name']} share the act/ file {target.name}")
+                if self._pool is not None:
+                    self._pending[target.name] = self._pool.submit(_save_act_rows, target, name, X, rows)
+                else:
+                    self.files[target.name]["sha256"] = _save_act_rows(target, name, X, rows)
 
     def drain(self) -> None:
         """Block until every background write has completed, so a later stage
         sees a fully written act/ directory."""
-        for fut in self._pending:
-            fut.result()
-        self._pending.clear()
+        with self._lock:
+            for filename, future in self._pending.items():
+                self.files[filename]["sha256"] = future.result()
+            self._pending.clear()
+
+    def __enter__(self) -> "_ActRowCache":
+        return self
+
+    def __exit__(self, exc_type, *_exc) -> None:
+        try:
+            if exc_type is None:
+                self.drain()
+        finally:
+            if self._pool is not None:
+                self._pool.shutdown(wait=True, cancel_futures=True)
 
 
 def _load_mtp_source_for_probe(
@@ -642,6 +713,10 @@ def _probe_forward(ctx: StreamingContext, *, calib: torch.Tensor, scope: str,
     units = [unit for unit in probe_inventory.build_probe_inventory(
                  model, profile, linear_exclude=exclude).priced_units
              if unit.module_name.startswith(layers_prefix) and scope_re.search(unit.module_name)]
+    units_by_layer: dict[int, list] = defaultdict(list)
+    for unit in units:
+        units_by_layer[int(unit.module_name[len(layers_prefix):].partition(".")[0])].append(unit)
+    act_rows.start_rows(tokens)
     stats: dict[str, dict] = {}
     t_phase = time.time()
     with torch.no_grad():
@@ -663,11 +738,12 @@ def _probe_forward(ctx: StreamingContext, *, calib: torch.Tensor, scope: str,
                 src = ctx.install(L)
                 ctx.schedule_prefetch(L + prefetch_lookahead)
                 load_s = time.time() - load_t0
-                here = [u for u in units if u.module_name.startswith(f"{layers_prefix}{L}.")]
+                here = units_by_layer[L]
                 hooks = [model.get_submodule(u.module_name).register_forward_hook(
                     _input_hook(act_rows, u.module_name)) for u in here]
-                for unit in here:
-                    stats.update(_probe_unit_rows(model, profile, unit, expert_info))
+                fresh = {name: row for unit in here
+                         for name, row in _probe_unit_rows(model, profile, unit, expert_info).items()}
+                stats.update(fresh)
                 fwd_t0 = time.time()
                 hidden = _call_layer(
                     ctx.layers[L], hidden,
@@ -680,6 +756,8 @@ def _probe_forward(ctx: StreamingContext, *, calib: torch.Tensor, scope: str,
                 fwd_s = time.time() - fwd_t0
                 for handle in hooks:
                     handle.remove()
+                act_rows.count_rows(fresh)
+                act_rows.require_every_position(fresh, batch * tokens)
                 act_rows.flush()
                 ctx.unload(L)
                 if L % 8 == 0 or L == ctx.num_layers - 1:
@@ -693,9 +771,7 @@ def _probe_forward(ctx: StreamingContext, *, calib: torch.Tensor, scope: str,
         norm = _get_final_norm(base_model)
         if norm is not None:
             final = norm(final)
-    for name, entry in stats.items():
-        entry["n_tokens_seen"] = int(act_rows.offsets.get(
-            entry.get("_packed_experts_module", name), 0))
+    for entry in stats.values():
         if entry["router_path"]:
             entry["route_prob"] = tracker.prob(entry["router_path"], entry["expert_id"])
     lm_names = [n for n in _resident_linear_fqns(model, layers_prefix, ctx.num_layers)
@@ -704,12 +780,12 @@ def _probe_forward(ctx: StreamingContext, *, calib: torch.Tensor, scope: str,
     # The last position predicts nothing and is not kept.
     scored = final[:, :-1, :]
     rows = (torch.arange(batch, device=device)[:, None] * tokens
-            + torch.arange(tokens - 1, device=device)[None, :]).reshape(-1)
+            + torch.arange(tokens - 1, device=device)[None, :]).reshape(-1) + act_rows.first_row
     for name in lm_names:
         stats[name] = _linear_row(model.get_submodule(name))
         stats[name]["n_tokens_seen"] = int(rows.numel())
         probe_statistics.keep_act_rows(act_rows.snaps, act_rows.indices, name,
-                                       scored.reshape(-1, scored.size(-1)), rows, 256)
+                                       scored.reshape(-1, scored.size(-1)), rows, LM_HEAD_ROWS)
     act_rows.flush()
     print(f"[incremental] forward: {time.time() - t_phase:.1f}s  "
           f"{ctx.layer_cache.summary()}", flush=True)
@@ -749,6 +825,7 @@ def _probe_mtp(ctx: StreamingContext, *, calib: torch.Tensor,
              _probe_unit_rows(mtp_wrapper, mtp_profile, unit, expert_info).items()}
     hooks = [mtp_wrapper.get_submodule(unit.module_name).register_forward_hook(
         _input_hook(act_rows, unit.module_name)) for unit in units]
+    act_rows.start_rows(calib.size(-1) - 2)
     try:
         with torch.no_grad():
             for i in range(calib.size(0)):
@@ -768,12 +845,202 @@ def _probe_mtp(ctx: StreamingContext, *, calib: torch.Tensor,
     finally:
         for handle in hooks:
             handle.remove()
+    act_rows.count_rows(stats)
+    act_rows.require_every_position(stats, calib.size(0) * (calib.size(-1) - 2))
     act_rows.flush()
-    for name, entry in stats.items():
-        entry["n_tokens_seen"] = int(act_rows.offsets.get(entry.get("_packed_experts_module", name), 0))
     print(f"[incremental/mtp] {len(stats)} MTP rows", flush=True)
     del mtp_wrapper, inner_mtp
     return stats, {name: info for name, info in expert_info.items() if name in stats}
+
+
+#: A range row's output. The probe is nested, so no probe reader takes a range for the whole draw.
+PROBE_PART_SCHEMA = "prismaquant.incremental_probe.part.v1"
+
+
+def probe_part(act_rows: _ActRowCache, probe: dict, *, sequences, tokens: int, resident_names) -> dict:
+    """The part that a range row writes: its probe, bound to its drained row files by name and digest."""
+    return {"schema": PROBE_PART_SCHEMA, "sequences": list(sequences), "tokens": int(tokens),
+            "resident_names": list(resident_names), "directory": str(act_rows.cache_dir.resolve()),
+            "rows": dict(act_rows.files), "probe": probe}
+
+
+def _part_units(part) -> dict[str, dict]:
+    """The units that own a row file: ``{name: {"rows", "limit", "widths"}}``, from the part's own inventory.
+
+    ``rows`` are the exact global row numbers that the range must have kept. A
+    body unit has one row for each position, the head none for the last one, and
+    an MTP unit none for the last two.
+    """
+    (start, stop), tokens, probe = part["sequences"], part["tokens"], part["probe"]
+    kept, units = {}, {}
+    for name, entry in probe["stats"].items():
+        head = name in part["resident_names"]
+        positions = tokens - 2 if name.startswith("mtp.") else tokens
+        seen = positions - head
+        if entry["router_path"] or entry["n_tokens_seen"] != (stop - start) * seen:
+            raise RuntimeError(f"probe part {start}:{stop} holds {name}, which did not see every position in order")
+        limit = LM_HEAD_ROWS if head else max(1, int(probe["meta"]["activation_rows_limit"]))
+        if (positions, seen, limit) not in kept:
+            rows = (torch.arange(start, stop)[:, None] * positions + torch.arange(seen)).reshape(-1)
+            indices = {}
+            probe_statistics.keep_act_rows({}, indices, "rows", rows[:, None], rows, limit)
+            kept[positions, seen, limit], = indices["rows"]
+        unit = units.setdefault(entry.get("_packed_experts_module", name), {
+            "rows": kept[positions, seen, limit], "limit": limit, "widths": set()})
+        if "num_groups" not in entry:  # a grouped Linear's input is not ``in_features`` wide
+            unit["widths"].add(entry["in_features"])
+    return units
+
+
+def _part_rows(part, filename, unit) -> tuple[torch.Tensor, torch.Tensor]:
+    """One unit's ``(inputs, rows)`` from one read of its file, held to its digest, its unit and its range."""
+    path, recorded = Path(part["directory"]) / filename, part["rows"][filename]
+    raw = path.read_bytes()
+    if bytes_sha256hex(raw) != recorded["sha256"]:
+        raise RuntimeError(f"{path} is not the row file its probe part names")
+    payload = torch.load(io.BytesIO(raw), weights_only=True)
+    inputs, rows = payload["inputs"], payload.get("row_indices")
+    if payload["name"] != recorded["name"] or payload["row_selection"] != probe_statistics.ACT_ROW_SELECTION:
+        raise RuntimeError(f"{path} holds rows of {payload['name']!r} under {payload['row_selection']!r}")
+    if rows is None or not torch.equal(rows, unit["rows"]):
+        raise RuntimeError(f"{path} does not hold the rows of sequences {part['sequences']}")
+    if (inputs.ndim != 2 or inputs.size(0) != rows.numel() or not inputs.is_floating_point()
+            or (unit["widths"] and inputs.size(1) not in unit["widths"])):
+        raise RuntimeError(f"{path} holds {inputs.dtype} rows of shape {tuple(inputs.shape)}, not its unit's")
+    return inputs, rows
+
+
+def _sum_router_tables(parts) -> tuple[dict, dict, dict]:
+    """``(counts, totals, active)`` over every range, experts in index order.
+
+    Every range runs the same routers, each over every one of its positions, so
+    the ranges name the same routers, and a router's total is its range's
+    positions. A router that the forward never calls has no total.
+    """
+    probes = [part["probe"] for part in parts]
+    routers, called = probes[0]["router_counts"].keys(), probes[0]["router_totals"].keys()
+    for part, probe in zip(parts, probes):
+        positions = (part["sequences"][1] - part["sequences"][0]) * part["tokens"]
+        counts, totals, active = (probe[field] for field in ("router_counts", "router_totals", "router_active_counts"))
+        if (counts.keys() != routers or active.keys() != routers or totals.keys() != called or not called <= routers
+                or any(total != positions for total in totals.values())):
+            raise RuntimeError(f"probe part {part['sequences']} names other routers or totals than its positions give")
+        for router in routers:
+            if (not counts[router].keys() <= active[router].keys()
+                    or not all(0 <= value <= totals.get(router, 0)  # false for a NaN too
+                               for table in (counts[router], active[router]) for value in table.values())):
+                raise RuntimeError(f"probe part {part['sequences']} holds an impossible mass for router {router}")
+
+    def merged(field, add):
+        return {router: {expert: add(probe[field][router].get(expert, 0) for probe in probes)
+                         for expert in sorted(set().union(*(probe[field][router] for probe in probes)), key=int)}
+                for router in routers}
+
+    return (merged("router_counts", math.fsum),
+            {router: sum(probe["router_totals"][router] for probe in probes) for router in called},
+            merged("router_active_counts", sum))
+
+
+def join_probe_parts(paths, output, activation_cache_dir) -> dict:
+    """One probe from the range rows of one draw, whatever order they finished in.
+
+    The kept act/ rows are the whole draw's: the keyed top-K merge does not
+    depend on the split. The router mass is the correctly rounded sum of the
+    ranges' float64 masses: a function of the ranges, never of the workers, but
+    its last bits can differ from the unsplit probe's running sum.
+
+    The rows are joined in a private directory beside ``activation_cache_dir``,
+    which must not hold anything yet. It takes its place whole, and ``output``
+    follows. A join that fails changes neither.
+    """
+    from prismaquant.cost_stage_checkpoint import atomic_write_bytes
+    from prismaquant.stage_a_chain_split import map_in_order, require_whole_plane
+
+    paths, output, act = [Path(path).resolve() for path in paths], Path(output), Path(activation_cache_dir).resolve()
+    parts = [pickle.loads(path.read_bytes()) for path in paths]
+    if not parts:
+        raise RuntimeError("a probe join needs at least one part")
+    for path, part in zip(paths, parts):
+        if not isinstance(part, dict) or part.get("schema") != PROBE_PART_SCHEMA:
+            raise RuntimeError(f"{path} is not a {PROBE_PART_SCHEMA} document")
+    parts.sort(key=lambda part: part["sequences"])
+    require_whole_plane([part["sequences"] for part in parts], n_batches=parts[0]["probe"]["meta"]["nsamples"])
+    directories = [Path(part["directory"]) for part in parts]
+    if len(set(directories)) != len(parts):
+        raise RuntimeError("two probe parts name one row directory")
+    if output.resolve() in paths or any(
+            act == directory or act in directory.parents or directory in act.parents for directory in directories):
+        raise RuntimeError("a probe join writes over none of its inputs")
+    if act.exists() and any(act.iterdir()):
+        raise RuntimeError(f"{act} already holds files; join into a new directory")
+
+    def invariant(part):
+        """What every range must agree on: the draw, the units and their weights."""
+        probe = part["probe"]
+        return (part["tokens"], part["resident_names"], probe["expert_info"],
+                {key: value for key, value in probe["meta"].items() if key != "activation_cache_dir"}, {
+                    name: {key: value for key, value in entry.items() if key not in ("n_tokens_seen", "route_prob")}
+                    for name, entry in probe["stats"].items()})
+
+    if any(invariant(part) != invariant(parts[0]) for part in parts):
+        raise RuntimeError("the probe parts are not ranges of one draw over one model")
+    units = [_part_units(part) for part in parts]
+    files = {activation_cache_filename(name): name for name in units[0]}
+    for part, directory in zip(parts, directories):
+        if ({filename: row["name"] for filename, row in part["rows"].items()} != files
+                or len(files) != len(units[0])
+                or {path.name for path in directory.glob("*.pt")} != set(files)):
+            raise RuntimeError(f"{directory} does not hold one row file for each unit of its probe part")
+    counts, totals, active = _sum_router_tables(parts)
+
+    staging = act.with_name(f".{act.name}.join-{uuid.uuid4().hex}")
+    staging.mkdir(parents=True)
+
+    def merge(filename):
+        name, snaps, indices, kinds = files[filename], {}, {}, set()
+        for part, unit in zip(parts, units):
+            inputs, rows = _part_rows(part, filename, unit[name])
+            kinds.add((inputs.dtype, inputs.size(1)))
+            probe_statistics.keep_act_rows(snaps, indices, name, inputs, rows, unit[name]["limit"])
+        if len(kinds) != 1:
+            raise RuntimeError(f"the probe parts hold {name} in {len(kinds)} forms: {sorted(map(str, kinds))}")
+        _save_act_rows(staging / filename, name, snaps[name][0], indices[name][0])
+
+    try:
+        map_in_order(merge, files)
+        probe = parts[0]["probe"]
+        stats = probe["stats"]
+        for name, entry in stats.items():
+            entry["n_tokens_seen"] = sum(part["probe"]["stats"][name]["n_tokens_seen"] for part in parts)
+        payload = {
+            "stats": stats, "router_counts": counts, "router_totals": totals, "router_active_counts": active,
+            "expert_route_stats": {router: {
+                "total_tokens": totals.get(router, 0), "mass": mass, "active_count": active[router],
+                "prob": {expert: value / max(totals.get(router, 0), 1) for expert, value in mass.items()}}
+                for router, mass in counts.items()},
+            "expert_info": probe["expert_info"],
+            "meta": {**probe["meta"], "activation_cache_dir": str(activation_cache_dir),
+                     "sequence_ranges": [part["sequences"] for part in parts]}}
+        os.rename(staging, act)  # onto nothing, or an empty directory
+        try:
+            atomic_write_bytes(output, pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL))
+        except BaseException:
+            os.rename(act, staging)
+            raise
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    return payload
+
+
+def _sequence_range(text) -> tuple[int, int]:
+    from prismaquant.stage_a_chain_split import ChainSplitRefused, parse_ranges
+    try:
+        (start, stop), = parse_ranges(text)
+    except (ChainSplitRefused, ValueError):
+        start = stop = 0
+    if start >= stop:
+        raise argparse.ArgumentTypeError(f"one range A:B with A < B, not {text!r}")
+    return start, stop
 
 
 # ---------------------------------------------------------------------------
@@ -781,7 +1048,7 @@ def _probe_mtp(ctx: StreamingContext, *, calib: torch.Tensor,
 # ---------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", required=True)
+    ap.add_argument("--model", help="Required, except with --join-parts.")
     ap.add_argument("--dataset", default="ultrachat_200k")
     ap.add_argument("--nsamples", type=int, default=0,
                     help="Calibration sample count. 0 (the default) uses every "
@@ -795,8 +1062,8 @@ def main():
     ap.add_argument("--dtype", choices=["bf16", "fp16", "fp32"], default="bf16")
     ap.add_argument("--output", required=True)
     ap.add_argument("--activation-cache-dir", required=True)
-    ap.add_argument("--work-dir", required=True,
-                    help="Holds the streaming offload directory.")
+    ap.add_argument("--work-dir",
+                    help="Holds the streaming offload directory. Required, except with --join-parts.")
     ap.add_argument("--include-mtp", action="store_true", default=True,
                     help="Probe the profile-declared MTP layers.")
     ap.add_argument("--no-include-mtp", action="store_false", dest="include_mtp")
@@ -824,7 +1091,21 @@ def main():
     ap.add_argument("--activation-rows-limit", type=int,
                     default=int(os.environ.get("ACTIVATION_ROWS_LIMIT", "512")),
                     help="Maximum keyed activation rows per Linear for cost renders.")
+    ranges = ap.add_mutually_exclusive_group()
+    ranges.add_argument("--sequence-range", type=_sequence_range, metavar="A:B",
+                        help="Probe only calibration sequences [a, b) and write a part of the probe. "
+                             "Each range needs its own --activation-cache-dir and --work-dir.")
+    ranges.add_argument("--join-parts", nargs="+", metavar="PART",
+                        help="Join the range rows' parts into --output and a new --activation-cache-dir. "
+                             "It reads no model and runs on the CPU.")
     args = ap.parse_args()
+    if args.join_parts:
+        joined = join_probe_parts(args.join_parts, args.output, args.activation_cache_dir)
+        print(f"[incremental] joined {len(args.join_parts)} parts into {args.output} "
+              f"({len(joined['stats'])} rows)", flush=True)
+        return
+    if not args.model or not args.work_dir:
+        ap.error("a probe needs --model and --work-dir")
 
     from prismaquant.gpu_guard import require_cuda_hot_path
     require_cuda_hot_path("incremental_probe", args.device)
@@ -864,18 +1145,25 @@ def main():
     raw = str(args.prefetch_lookahead).strip().lower()
     lookahead = (ctx.suggest_prefetch_lookahead() if raw in ("", "auto")
                  else max(1, int(raw)))
-    act_rows = _ActRowCache(args.activation_cache_dir, args.activation_rows_limit)
+    draw = calib
+    if args.sequence_range is not None:
+        start, stop = args.sequence_range
+        if not 0 <= start < stop <= len(draw):
+            raise SystemExit(f"[incremental] FATAL: --sequence-range {start}:{stop} is not in the "
+                             f"{len(draw)}-sequence draw")
+        calib = draw[start:stop]
     try:
-        stats, payload, embeds_cpu, final_cpu = _probe_forward(
-            ctx, calib=calib, scope=scope, exclude=linear_exclude,
-            act_rows=act_rows, prefetch_lookahead=lookahead)
-        if any(entry.kind == "mtp" for entry in schedule):
-            mtp_stats, mtp_experts = _probe_mtp(
-                ctx, calib=calib, act_rows=act_rows, embeds_cpu=embeds_cpu,
-                final_cpu=final_cpu, model_path=args.model)
-            stats.update(mtp_stats)
-            payload["expert_info"].update(mtp_experts)
-        act_rows.drain()
+        with _ActRowCache(args.activation_cache_dir, args.activation_rows_limit,
+                          None if args.sequence_range is None else args.sequence_range[0]) as act_rows:
+            stats, payload, embeds_cpu, final_cpu = _probe_forward(
+                ctx, calib=calib, scope=scope, exclude=linear_exclude,
+                act_rows=act_rows, prefetch_lookahead=lookahead)
+            if any(entry.kind == "mtp" for entry in schedule):
+                mtp_stats, mtp_experts = _probe_mtp(
+                    ctx, calib=calib, act_rows=act_rows, embeds_cpu=embeds_cpu,
+                    final_cpu=final_cpu, model_path=args.model)
+                stats.update(mtp_stats)
+                payload["expert_info"].update(mtp_experts)
     finally:
         ctx.shutdown()
     # Body-coverage gate: a probe missing whole layers would silently drop
@@ -885,10 +1173,10 @@ def main():
     missing = sorted(set(schedule.body_layer_indices()) - covered)
     if missing:
         raise SystemExit(f"[incremental] FATAL: probe has no rows for body layers {missing}")
-    calib_hash = calibration_data_hash(calib)
+    calib_hash = calibration_data_hash(draw)
     meta = {
         **({"ngram_source": ctx.model._prismaquant_ngram_source} if hasattr(ctx.model, "_prismaquant_ngram_source") else {}),
-        "model": args.model, "dataset": args.dataset, "nsamples": int(calib.size(0)),
+        "model": args.model, "dataset": args.dataset, "nsamples": int(draw.size(0)),
         "seqlen": int(args.seqlen), "calib_hash": calib_hash, "calib_hashes": [calib_hash],
         "dtype": args.dtype, "device_map": "streaming-layerwise",
         "top_k": read_top_k(ctx.model, default=2),
@@ -897,9 +1185,12 @@ def main():
         "linear_include": scope, "linear_exclude": linear_exclude,
         "fla_configs": fla_config_identity(),
     }
+    document = {"stats": stats, **payload, "meta": meta}
+    if args.sequence_range is not None:
+        document = probe_part(act_rows, document, sequences=args.sequence_range, tokens=draw.size(-1),
+                              resident_names=_resident_linear_fqns(ctx.model, ctx.layers_prefix, ctx.num_layers))
     from prismaquant.cost_stage_checkpoint import atomic_write_bytes
-    atomic_write_bytes(Path(args.output), pickle.dumps(
-        {"stats": stats, **payload, "meta": meta}, protocol=pickle.HIGHEST_PROTOCOL))
+    atomic_write_bytes(Path(args.output), pickle.dumps(document, protocol=pickle.HIGHEST_PROTOCOL))
     print(f"[incremental] wrote probe to {args.output} ({len(stats)} rows)", flush=True)
 
 
