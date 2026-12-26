@@ -563,6 +563,16 @@ def fake_b2(spec, output, env, state):
 # ---- the depth gate ---------------------------------------------------------------------------------------------------------
 
 
+def test_production_depth_requires_all_layers_and_paired_input(world, monkeypatch):
+    settings = dict(world.encode, depth_layers=[10, 20, 30, 39])
+    with pytest.raises(ValueError, match="depth_layers must include"):
+        D.make_plan(dict(layers=40), settings)
+    monkeypatch.setattr(D, "generation", lambda *_: dict(plan=dict(layers=40)))
+    del settings["paired_l2"], settings["depth_layers"]
+    with pytest.raises(ValueError, match="paired_l2"):
+        build(world, "dsv41_depth_gate", encode=settings)
+
+
 def test_l2_default_and_explicit_depths_select_dense_experts_and_head(world):
     settings = {k: v for k, v in world.encode.items() if k != "depth_layers"}
     plan = D.make_plan(dict(layers=40), settings)
@@ -678,6 +688,15 @@ def test_depth_gate_binds_l2_to_the_pinned_plan_capture_and_encode_draw(world):
             D.check_depth(dict(spec, paired_l2=put(data / "bad.json", good | change)))
     ref = spec["parity"]["2"]["spark"]["parity"]
     bad = D.read(ref["path"])
+    empty = deepcopy(bad)
+    empty["live"]["moe"] = {}
+    empty["resident_delta_bytes"].pop()
+    item = spec["parity"]["2"]["spark"]
+    item["parity"] = put(data / "empty.json", empty)
+    with pytest.raises(ValueError, match="live MoE"):
+        D.check_parity("L2", empty, item["spec"], D._units(item["spec"]["units"]))
+    with pytest.raises(ValueError, match="live MoE"):
+        D.check_depth(spec)
     del bad["cgroup_peak_bytes"]
     spec["parity"]["2"]["spark"]["parity"] = put(data / "changed.json", bad)
     with pytest.raises(ValueError, match="cgroup_peak_bytes"):
@@ -794,6 +813,13 @@ def test_a_depth_receipt_without_a_routed_or_dense_measurement_is_refused(judged
         doc = dict(judged.doc, units={n: D.digest(u) for n, u in D._units(spec["units"]).items()}, cell_list=listed, stored_guard_checked=sum(ok for *_, ok in listed), rates=rates, live=live)
         with pytest.raises(ValueError, match="needs a dense and an expert unit"):
             judged.check(doc, spec)
+
+
+@pytest.mark.parametrize("key", ["m6", "m64", "experts", "rates", "resident_delta"])
+def test_body_parity_requires_every_routed_measurement(judged, key):
+    del judged.doc["live"]["moe"][key]
+    with pytest.raises(ValueError):
+        judged.check(judged.doc)
 
 
 def test_a_receipt_of_another_host_unit_or_resident_size_is_refused(judged):

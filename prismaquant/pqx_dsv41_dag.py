@@ -303,6 +303,10 @@ def encode_hosts(docs, fleet, unit):
 # ---- the encode plan -----------------------------------------------------------------------------------------------------
 
 
+def check_depth_layers(layers, depths):
+    need(layers <= max(DEPTH_LAYERS) or set(DEPTH_LAYERS) <= set(depths), f"depth_layers must include {DEPTH_LAYERS}")
+
+
 def make_plan(capture_plan, encode):
     """Every unit of the pool: routed spans inside one layer, the dense leaves of each layer, and the head. No unit names a host."""
     layers, experts, size = capture_plan["layers"], check.integer(encode["experts"], where="experts", minimum=1), check.integer(encode["experts_per_unit"], where="experts_per_unit", minimum=1)
@@ -313,6 +317,7 @@ def make_plan(capture_plan, encode):
     depths = encode.get("depth_layers", DEPTH_LAYERS)
     need(isinstance(depths, (list, tuple)) and depths and all(type(l) is int and 0 <= l < layers for l in depths)
          and len(set(depths)) == len(depths), "depth_layers must name distinct body layers")
+    check_depth_layers(layers, depths)
     return dict(schema="dsv41.dag.v4", units=units, menus=encode["menus"], native_fallback=[], layers=layers, experts=experts, groups=check.integer(encode["o_groups"], where="o_groups", minimum=1), depth_layers=list(depths))
 
 
@@ -454,14 +459,14 @@ def check_live(name, doc, cell_list, limits, *, head=False):
     alone = {x: r for x, r in rates.items() if ".experts." not in x}
     routed = {x.rpartition(".")[0] for x in rates if ".experts." in x}
     need(rates and doc["rates"] == rates and linear and {x: r["rate"] for x, r in linear.items()} == alone, f"{name}: the live plans are not those of each dense leaf")
-    need((moe is None) == head == (not routed), f"{name}: a layer needs a live MoE measurement, and the head has none")
-    if moe:
-        need(moe["experts"] == len(routed) > 0 and moe["rates"] == sorted({r for x, r in rates.items() if ".experts." in x}), f"{name}: the live MoE plan does not have each expert")
-    errors = [(x, k, r.get(k)) for x, r in linear.items() for k in ("rel_m1", "rel_m32")] + [(f"moe {m}", k, moe.get(m, {}).get(k)) for m in ("m6", "m64") for k in ("rel_post_down", "rel_teacher_pre_down") if moe]
+    need(head == (not routed) and (moe is None if head else isinstance(moe, dict) and bool(moe)), f"{name}: a layer needs a live MoE measurement, and the head has none")
+    if not head:
+        need(type(moe.get("experts")) is int and moe["experts"] == len(routed) > 0 and moe.get("rates") == sorted({r for x, r in rates.items() if ".experts." in x}), f"{name}: the live MoE plan does not have each expert")
+    errors = [(x, k, r.get(k)) for x, r in linear.items() for k in ("rel_m1", "rel_m32")] + [(f"moe {m}", k, moe.get(m, {}).get(k)) for m in ("m6", "m64") for k in ("rel_post_down", "rel_teacher_pre_down") if not head]
     bad = [(x, k, v) for x, k, v in errors if type(v) not in (int, float) or not 0 <= v <= limits[k]]
     need(errors and not bad, f"{name}: live errors over the limits: {bad[:4]}")
-    deltas = [r["resident_delta"] for r in linear.values()] + ([moe["resident_delta"]] if moe else [])
-    need(doc["resident_delta_bytes"] == deltas and all(type(x) is int and x == 0 for x in deltas), f"{name}: resident delta {doc['resident_delta_bytes']}")
+    deltas = [r["resident_delta"] for r in linear.values()] + ([] if head else [moe.get("resident_delta")])
+    need(doc["resident_delta_bytes"] == deltas and all(type(x) is int and x == 0 for x in [*deltas, *doc["resident_delta_bytes"]]), f"{name}: resident delta {doc['resident_delta_bytes']}")
 
 
 def check_parity(name, doc, spec, units):
@@ -527,6 +532,7 @@ def check_depth(spec):
     need(is_digest(spec["plan"].get("sha256")) and is_digest(spec["capture"].get("sha256")), "missing depth plan or capture digest")
     plan, plan_sha = load(spec["plan"]["path"], spec["plan"]["sha256"])
     need(plan["depth_layers"] == spec["depth_layers"], "another depth plan")
+    check_depth_layers(plan["layers"], plan["depth_layers"])
     worst, l2_cells = {}, []
     for layer, by in spec["parity"].items():
         refs = by["spark"]["spec"]["units"]
@@ -985,6 +991,8 @@ def graph(docs, out, until, fleet, documents, launcher, store):
     pins, runtime, capture = docs["pins"], docs["runtime"], docs["capture"]
     g = generation(Path(capture["root"]) / "GENERATION.json", pins)
     plan = make_plan(g["plan"], docs["encode"])
+    if until != "dsv41_capture" and plan["layers"] > max(DEPTH_LAYERS):
+        need(docs["encode"].get("paired_l2"), "production depth needs paired_l2")
     by_id, first, limits = {u["id"]: u for u in plan["units"]}, pilots(plan), {k: v for k, v in pins["parity"].items() if k.startswith("rel_")}
     unit_name = "dsv41_encode[{}]".format
     label = lambda layer: "head" if layer == -1 else f"L{layer:02d}"

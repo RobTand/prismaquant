@@ -26628,9 +26628,11 @@ part on the same host. The pilot admits the other shards. The final join also ne
 
 - The finished capture is a read-only input. Each digest of its manifest must be 64 lowercase hex digits.
 - Only pilot units run before the depth gate. The default `depth_layers` are 2, 10, 20, 30 and 39.
-  A recipe can name distinct body layers. The gate always includes the head.
+  Plans with 40 or more layers must include all five depths and paired L2 evidence. The gate always includes the head.
   A Spark and celestia must use the same units from the same capture.
-  Each layer needs a dense and a MoE measurement. The limits are `2^-8` and `2^-7` for
+  The head must have a null MoE result. Each body layer needs dense results and a nonempty MoE record
+  with the pilot expert count and rates, both errors at m6 and m64 and a zero resident delta.
+  The limits are `2^-8` and `2^-7` for
   `rel_teacher_pre_down`. All resident byte differences must be zero.
 - A unit has at most 16 experts, so each encode host can take it. An added host needs `host_evidence.v1` for its exact
   image and wheel. trixie encodes routed experts only.
