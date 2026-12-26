@@ -1,4 +1,5 @@
 """CPU only. One worker and one child use at most 1 GiB. Uses synthetic shards only."""
+import errno
 import json
 import math
 import os
@@ -847,3 +848,272 @@ def test_dense_qad_and_commit(tmp_path):
 
 def test_moe_qad_and_commit(tmp_path):
     check_fit(tmp_path, True)
+
+
+def _release_arms(root, *, shared=False):
+    arms = {}
+    for name, ratio in (("selected", 1.25), ("control", .75)):
+        folder = root / ("release" if shared else name)
+        folder.mkdir(exist_ok=True)
+        shard = folder / f"{name}.safetensors"
+        shapes = {"p": (8, 12)}
+        write_toy_shard(shard, _toy_tensors(shapes, False))
+        arms[name] = shard, shard, {"p": torch.full((12,), ratio)}, shapes
+    for folder in root.iterdir():
+        (folder / "tokenizer").write_bytes(b"fixed")
+        paths = sorted(folder.iterdir(), reverse=True)
+        (folder / "SHA256SUMS").write_bytes("".join(
+            f"{digest(p.read_bytes()).upper()}  {p.name}\r\n" for p in paths).encode())
+    return arms
+
+
+def _tree(root):
+    return {p.relative_to(root): p.read_bytes() if p.is_file() else None for p in root.rglob("*")}
+
+
+def _check_release(dst, receipt):
+    assert receipt.before_sha256 != receipt.after_sha256 == digest(dst.read_bytes())
+    names = sorted((p.name for p in dst.parent.glob("*.safetensors")), reverse=True)
+    assert (dst.parent / "SHA256SUMS").read_text().splitlines() == [
+        digest(b"fixed").upper() + "  tokenizer", *(f"{digest((dst.parent / n).read_bytes())}  {n}" for n in names)]
+
+
+@pytest.mark.parametrize("dtype", [HALF, torch.bfloat16, torch.float32, torch.int32])
+def test_tensor_bytes_keep_only_the_logical_values(dtype):
+    x = torch.arange(-8, 8).reshape(4, 4).to(dtype)
+    for view in (x[1, 2], x[1:3], x[1:, ::2].T):
+        expected = b"".join(bytes(v.clone().untyped_storage()) for v in view.flatten())
+        assert qad._qad_tensor_bytes(view) == expected
+
+
+def test_refresh_preserves_utf8_names(tmp_path):
+    src, dst = tmp_path / "sums", tmp_path / "new"
+    src.write_bytes((digest(b"old") + "  modèle\n").encode())
+    qad.refresh_checkpoint_sums(src, dst, {"modèle": digest(b"new")})
+    assert dst.read_bytes() == (digest(b"new") + "  modèle\n").encode()
+    assert qad.read_checkpoint_sums(dst) == {"modèle": digest(b"new")}
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_required_source_manifest_is_independent_of_destination(tmp_path, paired):
+    arms = _release_arms(tmp_path)
+    source = tmp_path / "unlisted"
+    source.write_bytes(arms["selected"][0].read_bytes())
+    arms["selected"] = (source, *arms["selected"][1:])
+    before = _tree(tmp_path)
+    with pytest.raises(ValueError, match="missing SHA256SUMS at"):
+        if paired:
+            qad.fit_selected_and_uniform_arms(arms, require_sha256sums=True)
+        else:
+            qad.fit_output_scales(*arms["selected"], require_sha256sums=True)
+    assert _tree(tmp_path) == before
+
+
+def test_arm_directory_aliases_share_one_stage_and_manifest(tmp_path):
+    arms = _release_arms(tmp_path, shared=True)
+    src, dst, *args = arms["control"]
+    alias = dst.parent / ".." / dst.parent.name
+    arms["control"] = (src, alias / dst.name, *args)
+
+    def check_stage(fn, tasks):
+        stage, = dst.parent.glob("*.stage")
+        assert all(task[1].parent.samefile(stage) for task in tasks)
+        return map(fn, tasks)
+
+    receipts = qad.fit_selected_and_uniform_arms(arms, ordered_map=check_stage)
+    for name, (_, path, *_) in arms.items():
+        _check_release(path, receipts[name])
+    link = tmp_path / "link"
+    link.symlink_to(dst.parent)
+    arms["control"] = (src, link / dst.name, *args)
+    with pytest.raises(OSError) as error:
+        qad.fit_selected_and_uniform_arms(arms)
+    assert error.value.errno == errno.ELOOP
+
+
+@pytest.mark.parametrize("destination", ["selected", "control", "scratch"])
+def test_fit_output_scales_checks_source_and_refreshes_only_the_destination(tmp_path, destination):
+    arms = _release_arms(tmp_path)
+    src, _, ratios, shapes = arms["selected"]
+    before = _tree(src.parent)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    dst = scratch / "copy" if destination == "scratch" else arms[destination][1]
+    receipt = qad.fit_output_scales(src, dst, ratios, shapes)
+    assert dst.stat().st_mode & 0o777 == 0o644
+    assert receipt.before_sha256 == digest(before[Path(src.name)])
+    if src != dst:
+        assert _tree(src.parent) == before
+    if destination == "scratch":
+        assert list(scratch.iterdir()) == [dst] and digest(dst.read_bytes()) == receipt.after_sha256
+    else:
+        _check_release(dst, receipt)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_both_release_arms_publish_verified_checksums_before_the_pair(tmp_path, monkeypatch, shared):
+    arms = _release_arms(tmp_path, shared=shared)
+    replace = os.replace
+    calls = []
+
+    def publish(source, target, **kwargs):
+        if Path(target).name == "SHA256SUMS":
+            calls.append(target)
+        if str(target).endswith(".pair.json"):
+            for name, entry in json.loads(source.read_bytes()).items():
+                dst = arms[name][1]
+                assert (target.parent / entry["path"]).resolve() == dst
+                assert entry["sha256"] == digest(dst.read_bytes())
+                assert f"{entry['sha256']}  {dst.name}" in (dst.parent / "SHA256SUMS").read_text().splitlines()
+        replace(source, target, **kwargs)
+
+    monkeypatch.setattr(os, "replace", publish)
+    receipts = qad.fit_selected_and_uniform_arms(arms, require_sha256sums=True)
+    assert calls == sorted({arm[1].parent / "SHA256SUMS" for arm in arms.values()})
+    for name, (_, dst, *_) in arms.items():
+        _check_release(dst, receipts[name])
+    pair, = tmp_path.rglob("*.pair.json")
+    assert json.loads(pair.read_bytes()).keys() == arms.keys()
+
+
+@pytest.mark.parametrize("failure", ["single", "control", "second_sums", "pair", "interrupt"])
+def test_release_rename_failure_restores_every_byte_and_removes_stages(tmp_path, monkeypatch, failure):
+    arms = _release_arms(tmp_path)
+    selected, control = (arm[1] for arm in arms.values())
+    target = {"single": selected.parent / "SHA256SUMS", "control": control,
+              "second_sums": selected.parent / "SHA256SUMS", "interrupt": control,
+              "pair": selected.with_name(f".{selected.name}.pair.json")}[failure]
+    before, replace = _tree(tmp_path), os.replace
+
+    def fail(source, dst, **kwargs):
+        if dst == target and (failure != "interrupt" or not str(source).endswith(".old")):
+            if failure == "interrupt":
+                replace(source, dst, **kwargs)
+            raise OSError("rename failure")
+        replace(source, dst, **kwargs)
+
+    monkeypatch.setattr(os, "replace", fail)
+    with pytest.raises(OSError, match="rename failure"):
+        if failure == "single":
+            qad.fit_output_scales(*arms["selected"])
+        else:
+            qad.fit_selected_and_uniform_arms(arms)
+    assert _tree(tmp_path) == before
+
+
+@pytest.mark.parametrize("mode", ["single", "scratch", "pair"])
+@pytest.mark.parametrize("corrupt", ["shard", "digest"])
+def test_bad_source_never_publishes(tmp_path, mode, corrupt):
+    arms = _release_arms(tmp_path)
+    src, _, ratios, shapes = arms["selected"]
+    if corrupt == "shard":
+        raw = src.read_bytes()
+        src.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+    else:
+        (src.parent / "SHA256SUMS").write_text("0" * 64 + "  " + src.name + "\n")
+    dst = tmp_path / "copy" if mode == "scratch" else arms["control"][1]
+    before = _tree(tmp_path)
+    with pytest.raises(ValueError, match="SHA256SUMS mismatch"):
+        if mode == "pair":
+            qad.fit_selected_and_uniform_arms(arms)
+        else:
+            qad.fit_output_scales(src, dst, ratios, shapes)
+    assert _tree(tmp_path) == before
+
+
+def test_release_rechecks_the_source_pin_after_the_workers_return(tmp_path):
+    arms = _release_arms(tmp_path, shared=True)
+    before = _tree(tmp_path)
+
+    def wrong_pin(fn, tasks):
+        results = list(map(fn, tasks))
+        name, staged, receipt = results[1]
+        results[1] = name, staged, replace(receipt, before_sha256="0" * 64)
+        return results
+
+    with pytest.raises(ValueError, match="SHA256SUMS mismatch"):
+        qad.fit_selected_and_uniform_arms(arms, ordered_map=wrong_pin)
+    assert _tree(tmp_path) == before
+
+
+@pytest.mark.parametrize("scratch", [False, True, "no manifests"])
+def test_bad_reload_preserves_the_old_destination(tmp_path, monkeypatch, scratch):
+    arms = _release_arms(tmp_path)
+    src, _, ratios, shapes = arms["selected"]
+    dst = tmp_path / "old" if scratch else arms["control"][1]
+    if scratch == "no manifests":
+        (src.parent / "SHA256SUMS").unlink()
+    dst.write_bytes(b"old")
+    before, rewrite = _tree(tmp_path), qad.rewrite_trellis_scales_safetensors
+
+    def damage(*args, **kwargs):
+        receipt = rewrite(*args, **kwargs)
+        path = args[1]
+        raw = path.read_bytes()
+        path.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+        return receipt
+
+    monkeypatch.setattr(qad, "rewrite_trellis_scales_safetensors", damage)
+    with pytest.raises(ValueError, match="reloaded bytes differ"):
+        qad.fit_output_scales(src, dst, ratios, shapes)
+    assert _tree(tmp_path) == before
+
+
+@pytest.mark.parametrize("fault", ["malformed", "utf8", "symlink", "dangling", "directory", "fifo", "unlisted", "missing"])
+@pytest.mark.parametrize("paired", [False, True])
+def test_invalid_release_stops_before_any_fit(tmp_path, monkeypatch, fault, paired):
+    arms = _release_arms(tmp_path)
+    src, _, ratios, shapes = arms["selected"]
+    dst = arms["control"][1]
+    sums = dst.parent / "SHA256SUMS"
+    saved = sums.rename(tmp_path / "valid")
+    if fault == "directory":
+        sums.mkdir()
+    elif fault == "fifo":
+        os.mkfifo(sums)
+    elif fault in ("symlink", "dangling"):
+        sums.symlink_to(saved if fault == "symlink" else tmp_path / "absent")
+    elif fault != "missing":
+        sums.write_bytes({"malformed": b"bad", "utf8": b"\xff", "unlisted": b"a" * 64 + b"  other\n"}[fault])
+    monkeypatch.setattr(qad, "_rewrite_output_scales", lambda *a: pytest.fail("unexpected fit"))
+    with pytest.raises(ValueError, match="SHA256SUMS"):
+        if paired:
+            qad.fit_selected_and_uniform_arms(arms, require_sha256sums=fault == "missing",
+                                               ordered_map=lambda *a: pytest.fail("submitted arms"))
+        else:
+            qad.fit_output_scales(src, dst, ratios, shapes, require_sha256sums=fault == "missing")
+    assert not list(tmp_path.rglob(".*"))
+
+
+def test_scratch_fits_need_no_manifest_and_refuse_non_boolean_flags(tmp_path):
+    arms = _release_arms(tmp_path)
+    for src, *_ in arms.values():
+        (src.parent / "SHA256SUMS").unlink()
+    for fit, args in ((qad.fit_output_scales, arms["selected"]), (qad.fit_selected_and_uniform_arms, (arms,))):
+        with pytest.raises(ValueError, match="require_sha256sums"):
+            fit(*args, require_sha256sums=0)
+        fit(*args)
+    assert not list(tmp_path.rglob("SHA256SUMS"))
+
+
+def test_committed_pair_does_not_report_cleanup_as_a_failed_fit(tmp_path, monkeypatch):
+    arms = _release_arms(tmp_path, shared=True)
+    unlink, flock = Path.unlink, qad.fcntl.flock
+
+    def cleanup(path, **kwargs):
+        if path.suffix == ".old":
+            raise OSError("obsolete link")
+        assert path.suffix != ".pending"
+        unlink(path, **kwargs)
+
+    def lock(fd, flags):
+        assert flags != qad.fcntl.LOCK_EX
+        flock(fd, flags)
+
+    monkeypatch.setattr(Path, "unlink", cleanup)
+    monkeypatch.setattr(qad.fcntl, "flock", lock)
+    receipts = qad.fit_selected_and_uniform_arms(arms)
+    pair, = tmp_path.rglob("*.pair.json")
+    for name, entry in json.loads(pair.read_bytes()).items():
+        _check_release(pair.parent / entry["path"], receipts[name])
+        assert entry["sha256"] == receipts[name].after_sha256

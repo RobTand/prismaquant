@@ -175,6 +175,7 @@ def test_arm_directories_lock_in_path_order(tmp_path, monkeypatch):
         directory = tmp_path / name
         directory.mkdir()
         arms[name] = src, directory / dst.name, ratios, shapes
+    expected = sorted(arms, key=lambda name: ((st := (tmp_path / name).stat()).st_dev, st.st_ino))
     flock = pqx_qad.fcntl.flock
 
     def observe(fd, flags):
@@ -183,8 +184,10 @@ def test_arm_directories_lock_in_path_order(tmp_path, monkeypatch):
             locked.extend(name for name in arms if os.path.samestat(os.fstat(fd), (tmp_path / name).stat()))
 
     monkeypatch.setattr(pqx_qad.fcntl, "flock", observe)
-    pqx_qad.fit_selected_and_uniform_arms(arms)
-    assert locked == ["control", "selected"]
+    for ordered in (arms, dict(reversed(arms.items()))):
+        locked.clear()
+        pqx_qad.fit_selected_and_uniform_arms(ordered)
+        assert locked == expected
 
 
 def test_arms_that_share_a_written_file_refuse_before_any_write(tmp_path):

@@ -905,7 +905,7 @@ def validate_strict_exllamav3_1_7(cfg, qcfg, shard_headers, marker_bytes_map, ar
                                   allow_missing_config_qcfg=False) -> list[str]:
     """Return strict violations. Reject structural errors before classification.
 
-    ``pqx_compile.read_checkpoint_headers`` reads shard files. Supply {filename: {header_len, data_size, tensors,
+    ``pqx_checkpoint.read_checkpoint_headers`` reads shard files. Supply {filename: {header_len, data_size, tensors,
     __metadata__?}} from physical headers and file sizes, and each .mul1 payload
     as four bytes. arch_info supplies the parsed index, expected_leaves by path
     (in_f, out_f, has_bias, is_dsv4_attn, shape or ring dimensions), fused_groups,

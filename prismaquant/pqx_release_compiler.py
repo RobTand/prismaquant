@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 from . import io_rs
 from .digests import DIRECT_ASCII_INDENT2_STRICT as doc_codec, DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .io_engine import ordered_thread_map
-from .pqx_checkpoint_headers import OPEN_FLAGS as _OPEN, read_checkpoint_headers
+from .pqx_checkpoint import OPEN_FLAGS as _OPEN, fsync_dir as _fsync_dir, read_checkpoint_headers
 from .pqx_pool import hash_safetensors_fd
 from .pqx_spec import (ALIGN_4K, ALIGN_128, CODEBOOK, EXTENDED_FORMAT, MAX_SAFETENSORS_HEADER_BYTES,
                        MUL1_MULTIPLIER, SIDECAR_CONFIG_NAMES, SIDECAR_NAME_BY_COMPRESSION,
@@ -224,14 +224,6 @@ def _publish_copy(source, destination):
         os.fsync(dst.fileno())
     os.chmod(destination, 0o444)
     return dict(sha256=digest, bytes=size)
-
-
-def _fsync_dir(path):
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def _whole(rate):

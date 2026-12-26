@@ -1,22 +1,19 @@
 """URTQ1 prefill operands and straight-through scale fitting. Codewords have shape [K, N]."""
 from __future__ import annotations
 
-import re
-
 import torch
 from torch import Tensor, nn
 
 from .pqx_spec import FP16_MAX, FP16_NORMAL_MIN
-from .urtq_spec import is_urtq1_a16_only_leaf
+from . import urtq_spec
 
 INT8_GROUP = 128
 INT8_STEP = 1.5068359375 / 127
 ACT_MODES = ("a16", "fp8_e4m3", "int8")
-_GROUPED_LEAF_RE = re.compile(r"\.g(?:0|[1-9][0-9]*)$")
 
 
 def is_a16_only_leaf(leaf_name: str) -> bool:
-    return is_urtq1_a16_only_leaf(leaf_name) or bool(_GROUPED_LEAF_RE.search(leaf_name))
+    return urtq_spec.is_urtq1_a16_only_leaf(leaf_name)
 
 
 def leaf_activation_mode(leaf_name: str, act_mode: str) -> str:
