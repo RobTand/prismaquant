@@ -7,7 +7,6 @@ from pathlib import Path
 import re
 import shutil
 import threading
-import time
 
 import pytest
 import torch
@@ -662,11 +661,18 @@ def test_the_ordered_maps_read_a_bounded_window_and_put_an_earlier_failure_first
     assert seen == [0, 1, 2]
 
 
-def test_a_failure_stops_the_queued_items_and_context_variables_reach_the_threads():
+def test_a_failure_stops_the_queued_items_and_context_variables_reach_the_threads(monkeypatch):
     from contextvars import ContextVar
 
-    ran, queued, failed, name = [], threading.Event(), threading.Event(), ContextVar("name")
+    ran, queued, futures, name = [], threading.Event(), [], ContextVar("name")
     name.set("caller")
+
+    class Pool(io_engine.ThreadPoolExecutor):
+        def submit(self, *args):
+            futures.append(super().submit(*args))
+            return futures[-1]
+
+    monkeypatch.setattr(io_engine, "ThreadPoolExecutor", Pool)
 
     def items():
         for n in range(50):
@@ -676,12 +682,12 @@ def test_a_failure_stops_the_queued_items_and_context_variables_reach_the_thread
 
     def work(n):
         ran.append(n)
-        if n == 0:  # Item 0 ends when the thread of item 1 is free again and could take item 2.
-            assert failed.wait(60)
-            time.sleep(0.1)
-        if n == 1:
+        if n in (0, 1):
             assert queued.wait(60)
-            failed.set()
+        if n == 0:
+            with pytest.raises(io_engine.CancelledError):
+                futures[2].result(timeout=60)
+        if n == 1:
             raise ValueError("item 1")
         return name.get()
 
