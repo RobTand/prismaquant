@@ -1515,9 +1515,14 @@ class _PinnedName(str):
     NumPy or Torch). A pool initializer runs after that import. The standard
     library has no argument for the environment of the child. The expression
     needs only builtins, because the child has no ``sys.path`` of the parent yet.
+    Any other copy or pickle of the name gives a plain string.
     """
 
     def __reduce__(self):
+        from multiprocessing.context import get_spawning_popen
+
+        if get_spawning_popen() is None:
+            return str, (str(self),)
         return eval, (f"__import__('os').environ.update({_SINGLE_THREAD_ENV!r}) or {str(self)!r}",)
 
 
@@ -1537,19 +1542,29 @@ class _PinnedContext:
 
 
 class _TorchCap:
-    """Hold Torch at one thread when the child imports it. No variable sets its inter-op count."""
+    """Hold Torch at one thread when the child imports it. No variable sets its inter-op count.
 
-    def find_spec(self, name, _path, _target=None):
-        import importlib.util
+    A library can look for Torch and drop the answer (``transformers`` does), so
+    the hook stays until a loader has run Torch.
+    """
+
+    def find_spec(self, name, path, target=None):
         import sys
 
         if name != "torch":
             return None
-        sys.meta_path.remove(self)
-        spec = importlib.util.find_spec(name)
-        if spec is not None:
+        others = (finder for finder in sys.meta_path if finder is not self)
+        spec = next(filter(None, (finder.find_spec(name, path, target) for finder in others)), None)
+        if spec is not None and spec.loader is not None:
             run = spec.loader.exec_module
-            spec.loader.exec_module = lambda module: (run(module), self.apply(module))
+
+            def capped(module):
+                run(module)
+                self.apply(module)
+                with suppress(ValueError):  # An earlier loader already ran.
+                    sys.meta_path.remove(self)
+
+            spec.loader.exec_module = capped
         return spec
 
     @staticmethod
@@ -1923,10 +1938,13 @@ class BoundedAsyncWriter:
             with self._cond:  # First of all: a cleanup that fails must not hide the failure.
                 if self._error is None:
                     self._error = exc
-                else:  # With one worker there is no second failure.
-                    self._error.add_note(f"another background write failed: {exc!r}")
-                self._drop_queue()
-            _release_frames(exc)
+                else:  # With one worker there is no second failure. An error class can refuse a note.
+                    with suppress(Exception):
+                        self._error.add_note(f"another background write failed: {exc!r}")
+                try:  # Before the queue returns its credit: that wakes a caller, which can read the error.
+                    _release_frames(exc)
+                finally:
+                    self._drop_queue()
         finally:
             with self._cond:
                 self._running -= 1

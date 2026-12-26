@@ -10,10 +10,12 @@ from concurrent import futures
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import closing
 from contextvars import ContextVar
+import copy
 import gc
 import itertools
 import multiprocessing
 import os
+import pickle
 import signal
 import subprocess
 import sys
@@ -119,6 +121,20 @@ def _pins(_item):
 def _torch_threads(_item):
     import torch
     return torch.get_num_threads(), torch.get_num_interop_threads()
+
+
+def _torch_after(order):
+    """Import Torch in this order, in a child that did not import it. Also count the import hooks that remain."""
+    import importlib.util
+
+    fresh = "torch" not in sys.modules
+    if order == "find_spec":
+        importlib.util.find_spec("torch"), importlib.util.find_spec("torch")
+    elif order == "transformers":
+        import transformers  # noqa: F401
+    import torch
+    return fresh, (torch.get_num_threads(), torch.get_num_interop_threads()), sum(
+        isinstance(finder, io_engine._TorchCap) for finder in sys.meta_path)
 
 
 def _hold(path):
@@ -244,6 +260,27 @@ def test_children_load_with_one_native_thread_and_the_parent_is_restored(monkeyp
         assert pid != os.getpid()
         assert at_import == live == PINS
     assert list(ordered_process_map(_torch_threads, range(2), max_workers=2)) == [(1, 1), (1, 1)]
+
+
+@pytest.mark.parametrize("order", ["torch", "find_spec", "transformers"])
+def test_the_torch_limits_hold_for_each_import_order(order):
+    """Transformers looks for Torch, drops the answer, and imports Torch later."""
+    [(fresh, counts, hooks)] = ordered_process_map(_torch_after, [order])
+    assert fresh and counts == (1, 1) and hooks == 0
+
+
+def test_a_copy_of_a_child_name_is_a_plain_string(monkeypatch):
+    monkeypatch.setenv("OMP_NUM_THREADS", "7")
+    before = dict(os.environ)
+    with closing(ordered_process_map(_pins, range(4), max_workers=2)) as results:
+        next(results)
+        children = multiprocessing.active_children()
+        assert children
+        for child in children:
+            for name in (copy.copy(child.name), copy.deepcopy(child.name), pickle.loads(pickle.dumps(child.name))):
+                assert type(name) is str and name == child.name
+        assert dict(os.environ) == before
+        assert all(live == PINS for _pid, _at, live in results)
 
 
 def test_the_limits_are_set_before_the_child_imports_main(tmp_path):
@@ -838,6 +875,54 @@ def test_a_cleanup_fault_never_hides_the_write_error(monkeypatch, fault):
         else:
             pytest.fail("the write error was hidden")
     assert ran == []
+
+
+def test_a_woken_caller_reads_an_error_without_frames(monkeypatch):
+    """The dropped queue gives its credit back, and that wakes a blocked caller."""
+    writer, gate = _gated_writer(max_pending=2)
+    order, real = [], io_engine._release_frames
+
+    def release(error):
+        order.append(("release", len(writer._queue)))
+        real(error)
+
+    monkeypatch.setattr(io_engine, "_release_frames", release)
+    monkeypatch.setattr(writer, "_drop_queue", lambda drop=writer._drop_queue: (order.append(("drop", len(writer._queue))), drop())[1])
+
+    def fail():
+        _await(gate)
+        raise OSError("disk full")
+
+    writer.submit(fail, nbytes=1)
+    writer.submit(order.append, "ran", nbytes=1)
+    with pytest.raises(AsyncWriteError) as caught:
+        writer.submit(order.append, "ran", nbytes=1)  # Blocks until the failure drops the queue.
+    assert caught.value.__cause__.__traceback__ is None and "disk full" in "".join(caught.value.__cause__.__notes__)
+    assert order[:2] == [("release", 1), ("drop", 1)] and "ran" not in order
+    with pytest.raises(AsyncWriteError):
+        writer.close()
+
+
+def test_a_second_failure_beside_an_error_without_notes_still_ends(monkeypatch):
+    class Frozen(OSError):
+        def add_note(self, _note):
+            raise TypeError("frozen")
+
+    writer, both, first = BoundedAsyncWriter(max_pending=2, max_pending_bytes=9, max_workers=2), threading.Barrier(2), threading.Event()
+    released, real = [], io_engine._release_frames
+    monkeypatch.setattr(io_engine, "_release_frames", lambda error: (real(error), released.append(type(error)), first.set()))
+
+    def fail(kind, wait):
+        both.wait(BOUND_S)
+        if wait:
+            _await(first)
+        raise kind("disk full")
+
+    writer.submit(fail, Frozen, False, nbytes=1)
+    writer.submit(fail, ValueError, True, nbytes=1)
+    with pytest.raises(AsyncWriteError) as caught:
+        writer.close()
+    assert type(caught.value.__cause__) is Frozen and released == [Frozen, ValueError]
 
 
 def test_the_kept_error_holds_no_closure_no_group_member_and_no_writer(no_cycle_collector):
