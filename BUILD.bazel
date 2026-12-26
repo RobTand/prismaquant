@@ -7810,6 +7810,13 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pqx_dsv41_contract",
+    srcs = [
+        "prismaquant/pqx_dsv41_contract.py",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/layer_streaming",
     srcs = [
         "prismaquant/layer_streaming.py",
@@ -12775,6 +12782,7 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/io_engine",
         ":prismaquant/pact_campaign_io",
+        ":prismaquant/pqx_dsv41_contract",
         ":prismaquant/safetensors_header",
         ":prismaquant/urtq_spec",
         "@pq_pip//safetensors",
@@ -14600,6 +14608,7 @@ pq_py_library(
         "prismaquant/pqx_dsv41_workers.py",
     ],
     data = [
+        "prismaquant/pqx_dsv41_contract.py",
         "prismaquant/pqx_dsv41_workers.py",
     ],
     deps = [
@@ -20465,6 +20474,7 @@ pq_py_library(
         "prismaquant/pqx_dsv41_dag.py",
     ],
     data = [
+        "prismaquant/pqx_dsv41_contract.py",
         "prismaquant/pqx_dsv41_dag.py",
         "prismaquant/pqx_dsv41_workers.py",
     ],
@@ -20478,6 +20488,7 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/io_engine",
         ":prismaquant/pact_shard_planner",
+        ":prismaquant/pqx_dsv41_contract",
         ":prismaquant/urtq_names",
         ":prismaquant/urtq_spec",
     ],
