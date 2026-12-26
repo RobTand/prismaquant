@@ -1188,7 +1188,7 @@ def _check_target(docs, until):
         need("encode" in docs, "missing encode section")
 
 
-def _check_encode(encode):
+def _check_dsv41_encode(encode):
     required = {"menus", "experts", "experts_per_unit", "o_groups"}
     need(required <= check.mapping(encode, where="encode").keys() <= required | {"depth_layers", "paired_l2"}, "missing or unknown encode setting")
 
@@ -1202,7 +1202,7 @@ def _pool_input(docs, base=Path(), gen=None):
         ref["path"] = str(_pool_file(ref["path"]))
     check_b2_mounts(docs["runtime"], (Path(refs["pool"]["path"]).parent, refs["plan"]["path"]))
     if "encode" in docs:
-        _check_encode(docs["encode"])
+        _check_dsv41_encode(docs["encode"])
     plan, _ = open_pool(dict(docs, **refs, generation_id=docs["capture"]["generation_id"]), gen)
     docs["pool"] = refs
     return plan
@@ -1242,7 +1242,7 @@ def recipe(path, until):
     if "pool" in docs:
         _pool_input(docs, pool_base)
     else:
-        _check_encode(docs["encode"])
+        _check_dsv41_encode(docs["encode"])
     if "paired_l2" in docs.get("encode", {}):
         ref = _file_pin(docs["encode"]["paired_l2"], "paired_l2", base)
         docs["encode"]["paired_l2"] = dict(ref, path=str(Path(ref["path"]).resolve()))
