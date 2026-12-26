@@ -30,11 +30,11 @@ from .dag_protocol import FailureClass, JobState, ResourceReq, SubmissionRecord,
 from .dag_reconciler import ControllerLedger, Reconciler, _request_file, require_share, storage_claims
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .pact_campaign_io import (
-    HOST_ROLE, host_fleet, host_needs, INDEX, RESOURCE_EXIT, SPARK_PLACEMENT, WIRE_PLACEMENT, campaign_json, campaign_label, campaign_solve_json, pin, pinned_bytes, read_pin, require,
+    HOST_ROLE, admitted_host, host_fleet, host_needs, INDEX, RESOURCE_EXIT, SPARK_PLACEMENT, WIRE_PLACEMENT, campaign_json, campaign_label, campaign_solve_json, pin, pinned_bytes, read_pin, require,
     INTERNAL_PIN_KEYS, TEACHER_REFERENCE_MODES as TEACHER_MODES, owns_lookup, resource_refusal, shard_suffix, verify_pin, write,
 )
 from .pact_campaign_jobs import capture_draw, capture_groups, capture_ready_records, distributed_options, held_reads
-from .pact_campaign_jobs import join_wire_catalog, wire_catalog_records, world_size
+from .pact_campaign_jobs import CAPTURE_GROUP_SCHEMA, CAPTURE_READY_SCHEMA, _place_shard, capture_owners, join_wire_catalog, wire_catalog_records, world_size
 from .pact_shard_planner import BUILTIN_FLEET
 from .staged_manifest import decode_document, publish_staged_json, read_document
 
@@ -274,9 +274,29 @@ def _time_limits(layer):
     return layer
 
 
+def _row_placement(overrides, name, inventory):
+    """The explicit placement of a GPU row, or None. A row's own key always counts.
+
+    A stage-wide key also places the CPU join of the stage. If it names only hosts without a GPU, it belongs to that join.
+    """
+    stage = stage_of(name)
+    if name != stage and "placement" in overrides.get(name, {}):
+        return overrides[name]["placement"]
+    placement = overrides.get(stage, {}).get("placement")
+    if placement is not None and stage in JOINS:
+        capacity = inventory or dag_flux_backend._CAPACITY
+        if not any(capacity[h].gpus for h in dag_flux_backend.worker_hosts(ResourceReq(placement=placement), inventory=inventory)):
+            return None
+    return placement
+
+
 def _stage_resources(profile, name, placement=None, allowed_hosts=None, *, ep=1, duration=None, join=None, capacities=None,
                      fleet=BUILTIN_FLEET, needs=None):
-    """``fleet`` states which hosts are qualified for the role of this stage. ``needs`` are the plan's image and kernel."""
+    """``fleet`` states which hosts are qualified for the role of this stage. ``needs`` are the stage's image and kernel.
+
+    ``device_memory_gib`` states the device footprint of a stage. A discrete added host needs it, except for a wire or
+    planned Stage 1 row: their planners already compared each peak with the measured memory.
+    """
     stage = stage_of(name)
     join = name in JOINS if join is None else join
     overrides = profile.get("stages", {})
@@ -285,6 +305,8 @@ def _stage_resources(profile, name, placement=None, allowed_hosts=None, *, ep=1,
         common = common | {"placement": placement}
     specific = _time_limits(overrides.get(stage, {})) | _time_limits(overrides.get(name, {}))
     values = common | specific
+    footprint = values.pop("device_memory_gib", None)
+    footprint = None if footprint is None else check.integer(footprint, where="device_memory_gib", minimum=1) << 30
     role = HOST_ROLE.get(stage)
     role_hosts = SPARK_PLACEMENT["allowed_hosts"] if role is None else fleet.names(
         role, platform="aarch64-cuda" if role == "encode" else None, **(needs or {}))
@@ -292,8 +314,11 @@ def _stage_resources(profile, name, placement=None, allowed_hosts=None, *, ep=1,
     inventory = None if fleet is BUILTIN_FLEET else dag_flux_backend.fleet_capacity(fleet)
     if join:
         if stage in GPU:
-            # Only placement carries over from a GPU row to its CPU join.
-            values = dict(common, placement=values.get("placement", "portable"))
+            # Only placement carries over from a GPU row to its CPU join. An added host takes no CPU job.
+            pool = values.get("placement", "portable")
+            added = isinstance(pool, str) and pool.startswith("host:") and any(h not in BUILTIN_FLEET for h in pool[5:].split(","))
+            values = dict(common, placement="portable" if added else pool)
+            values.pop("device_memory_gib", None)
         values.update(_time_limits(overrides.get(f"join-{name}", {})))
         values.update(gpus=0, exclusive=None)
     elif stage in {"price", "solve", "report", "select"}:
@@ -308,8 +333,9 @@ def _stage_resources(profile, name, placement=None, allowed_hosts=None, *, ep=1,
             require(all(h in fleet for h in requested), "unknown eligible wire host")
             hosts = tuple(h for h in requested if h in allowed_hosts)
             require(hosts, "no eligible wire producer")
-            values.update(eligible_hosts=hosts, placement=specific.get("placement", placement))
-            if str(common.get("placement")).startswith("host:") and "placement" not in specific:
+            explicit = _row_placement(overrides, name, inventory)
+            values.update(eligible_hosts=hosts, placement=explicit or placement)
+            if str(common.get("placement")).startswith("host:") and explicit is None:
                 values["placement"] = common["placement"]
             target = values["placement"]
             candidates = target[5:].split(",") if str(target).startswith("host:") else hosts
@@ -317,7 +343,12 @@ def _stage_resources(profile, name, placement=None, allowed_hosts=None, *, ep=1,
                     and any(h not in spark_hosts for h in candidates)):
                 values["exclusive"] = None
         elif placement:
-            values["placement"] = placement
+            values["placement"] = _row_placement(overrides, name, inventory) or placement
+            if str(placement).startswith("host:") and values["placement"] != placement:
+                # The Stage 1 plan sized this row for its host. An override can only name a pool that holds this host.
+                pool = dag_flux_backend.worker_hosts(ResourceReq(gpus=1, placement=values["placement"]), inventory=inventory)
+                require(placement[5:] in pool, f"{name}: placement {values['placement']} excludes its planned host {placement[5:]}")
+                values["placement"] = placement
     host = values.get("placement")
     if stage in ("measure", "stage4") and not join and ep > 1:
         # Every rank needs the role itself, a place in the exclusive pool and a multi-node launcher.
@@ -349,8 +380,18 @@ def _stage_resources(profile, name, placement=None, allowed_hosts=None, *, ep=1,
     values.setdefault("estimated_duration_s", duration or seconds)
     require(values["estimated_duration_s"] is not None, "missing estimated_duration_s")
     req = ResourceReq.from_dict(values)
-    if req.gpus and allowed_hosts is None and stage != "wire":
+    if req.gpus and allowed_hosts is None and (stage != "wire" or inventory):
         allowed_hosts = role_hosts
+    if inventory and req.gpus:
+        # The scheduler's memory is a claim. Compare each added host's measured memory with the request.
+        planned = 0 if stage == "wire" or stage == "stage1" and str(placement).startswith("host:") else None
+        short = {h.host: h.shortage(req.memory_gib << 30, planned if footprint is None else footprint)
+                 for h in fleet.hosts if h.host not in BUILTIN_FLEET and h.host in allowed_hosts}
+        short = {h: reason for h, reason in short.items() if reason}
+        named = req.placement[5:].split(",") if req.placement.startswith("host:") else req.eligible_hosts
+        require(not named or not short.keys() >= {*named}, f"{name}: {'; '.join(short.get(h, '') for h in named)}")
+        allowed_hosts = [h for h in allowed_hosts if h not in short]
+        req = replace(req, eligible_hosts=tuple(h for h in req.eligible_hosts if h not in short))
     if req.gpus or req.exclusive or allowed_hosts is not None:
         if inventory and allowed_hosts is not None and not req.eligible_hosts and not req.placement.startswith("host:"):
             # A pool can hold a host without this role. Name the qualified hosts, so that the scheduler sees only them.
@@ -360,6 +401,10 @@ def _stage_resources(profile, name, placement=None, allowed_hosts=None, *, ep=1,
         require(allowed_hosts is None or set(hosts) <= set(allowed_hosts), f"{stage} placement differs from eligible workers")
         if placement == "gpu":
             req = replace(req, eligible_hosts=hosts)
+    if inventory and not req.gpus:
+        # An explicit pin passes the architecture pools, so check the resolved hosts.
+        added = [h for h in dag_flux_backend.worker_hosts(req, inventory=inventory) if h not in BUILTIN_FLEET]
+        require(not added, f"{name}: {', '.join(added)} takes only its measured GPU roles, and no CPU job")
     require(req.output_bytes > 0, f"missing byte claim for {stage}")
     return req
 
@@ -441,6 +486,15 @@ def _draw_inputs(draw):
     return {k: v for k, v in draw.items() if k not in GPU | {"wire-embedding"}}
 
 
+def _launch_options(docs, stage):
+    """The recipe section whose ``environment`` and ``image`` a stage puts into its request."""
+    if stage == "stage4":
+        return docs["selection"]["stage4"]
+    if stage in (*EXPORT_ARMS, "measure"):
+        return docs.get("measurement", {}).get("measure" if stage == "measure" else "export", {})
+    return docs.get("draw", {}).get(stage, {})
+
+
 def _draw_token_scope(draw):
     scopes = {name: src["token_scope"] for name, src in (
         ("draw", draw),
@@ -482,6 +536,24 @@ def _serving_request(docs, request):
         request["distributed"] = distributed_options(docs["execution"]["distributed"],
                                                      docs["plan"].get("expert_parallel", 1))
     return request
+
+
+def _row_blocks(row):
+    return {part["block"] for part in row["inputs"].get("shards", [row["inputs"]])}
+
+
+def _capture_ready(name, parents, blocks=None):
+    """Bind a consumer to the readiness records of its grouped captures: those of its own blocks, or all owners."""
+    ready = {}
+    for stage in CAPTURES:
+        held = {role[6:]: ref for role, ref in parents.get(stage, {}).items() if role.startswith("ready/")}
+        if held and blocks is not None:
+            # A route record exists only for a routed stack. The body capture must cover every block.
+            require(stage != "capture" or blocks <= held.keys(), f"{name}: an owner has no capture readiness record")
+            held = {owner: held[owner] for owner in sorted(blocks & held.keys())}
+        if held:
+            ready[stage] = held
+    return dict(capture_ready=ready) if ready else {}
 
 
 def _prepare(docs, name, parents, row=None):
@@ -633,44 +705,47 @@ def _prepare(docs, name, parents, row=None):
         request = {k: v for k, v in options.items() if k != "sequence_groups"} | plan | dict(
             measurement=options.get("measurement", {}) | common)
         if row:
-            request["measurement"]["sequence_group"] = row | dict(draw=capture_draw(request))
-            return request
+            request["measurement"]["sequence_group"] = row | dict(draw=capture_draw(request, Path("/")))
+            return request | _capture_ready(name, parents)
         return request | dict(groups=[refs["group"] for refs in parents.values() if "group" in refs])
     if row:
         plan["row"] = row
-        blocks = {part["block"] for part in row["inputs"].get("shards", [row["inputs"]])}
-        if any(role.startswith("ready/") for role in parents.get("capture", {})):
-            require(all(f"ready/{b}" in parents["capture"] for b in blocks), f"{name}: an owner has no capture readiness record")
-            plan["capture_ready"] = {b: parents["capture"][f"ready/{b}"] for b in sorted(blocks)}
+    plan |= _capture_ready(name, parents, row and _row_blocks(row))
     return options | plan | dict(measurement=options.get("measurement", {}) | common)
 
 
-def _bind_eligibility(documents, inner):
-    """An attempt on an added host pins the document that admits this host.
+def _bind_eligibility(documents, inner, platforms=None):
+    """An attempt on an added host names this host, pins the document that admits it and takes its platform.
 
     The logical request does not change, so an appended document never invalidates an accepted node.
     """
     def bind(request, chosen):
         request = inner(request, chosen) if inner else request
-        for host in documents.keys() & set(chosen):
-            request["spec"]["host_eligibility"] = documents[host]
+        for host in sorted(documents.keys() & set(chosen)):
+            spec = request["spec"]
+            spec.update(host_eligibility=documents[host], qualified_host=host)
+            if inner is None and "row" in spec:
+                spec["row"] = _place_shard(spec["row"], platforms[host], host)
         return request
     return bind
 
 
 def _check_worker_inputs(stage, spec):
     """Check the host and the capture readiness records of this attempt before its container starts."""
-    ref = spec.get("host_eligibility")
-    if ref is not None:
-        platform = spec.get("row", {}).get("platform", "aarch64-cuda")
-        role, host = HOST_ROLE[stage], socket.gethostname().split(".")[0]
-        needs = host_needs(_doc(spec["plan_inputs"]), role, platform)
-        allowed = host_fleet(Path("/"), ref).names(role, platform=platform if role == "encode" else None, **needs)
-        require(host in allowed, f"{host} is not qualified for {role}")
-    for owner, ref in spec.pop("capture_ready", {}).items():
-        ready = _doc(ref)
-        require(ready["owner"] == owner and all(spec["measurement"].get(k) == v for k, v in ready["outputs"].items()),
-                f"{owner}: the shard inputs differ from the capture readiness record")
+    if "host_eligibility" in spec:
+        host = socket.gethostname().split(".")[0]
+        require(spec.get("qualified_host", host) == host, f"{host} is not the qualified host of this attempt")
+        admitted_host(_doc(spec["plan_inputs"]), spec | dict(qualified_host=host), stage, platform=spec.get("row", {}).get("platform"))
+    held = spec.pop("capture_ready", {})
+    require("capture" not in held or "row" not in spec or held["capture"].keys() == _row_blocks(spec["row"]),
+            "the capture readiness records do not cover this shard")
+    for capture, owners in held.items():
+        for owner, ref in owners.items():
+            ready = _doc(ref)
+            require(ready["schema"] == CAPTURE_READY_SCHEMA and ready["operation"] == OPERATIONS.get(capture, capture)
+                    and ready["owner"] == owner and ready["outputs"]
+                    and all(spec["measurement"].get(k) == v for k, v in ready["outputs"].items()),
+                    f"{owner}: the shard inputs differ from the capture readiness record")
 
 
 def _worker_launcher(profile, fleet=BUILTIN_FLEET):
@@ -739,6 +814,7 @@ def _graph(docs, out, until, capacities=None):
     draw = docs.get("draw", {})
     routed = "capture-routes" in draw
     rows, row_parents, durations, dispatch, stage4_arms = {}, {}, {}, {}, {}
+    candidates = {}  # The scheduling data of each wire row. It never enters a request, so it cannot change a node key.
     plan_digest, ep, embedding, mtp = None, 1, False, False
     stage3, default, joins = None, None, set(JOINS)
     if TARGETS.index(until) >= TARGETS.index("price"):
@@ -794,8 +870,8 @@ def _graph(docs, out, until, capacities=None):
                         wire_rows[suffix] = name
                     if "eligible" in row:
                         eligible = row.pop("eligible")
-                        dispatch[name] = wire_dispatch(eligible, row.pop("moe_peak"), wire_hosts(fleet, eligible, plan))
-                        row["placement"] = dict(placement="gpu", allowed_hosts=[h for group in eligible.values() for h in group])
+                        dispatch[name] = wire_dispatch(eligible, row.pop("moe_peak"), wire_hosts(fleet, eligible, plan, spec))
+                        candidates[name] = dict(placement="gpu", allowed_hosts=[h for group in eligible.values() for h in group])
                 else:
                     require(set(suffixes) <= wire_rows.keys(), f"{name} missing wire suffix")
                     deps = ["plan", "capture-routes", "capture"] if routed else ["plan", "capture"]
@@ -833,19 +909,21 @@ def _graph(docs, out, until, capacities=None):
     def build(name):
         stage = stage_of(name)
         row = rows.get(stage, {}).get(name)
-        location = row["placement"] if row else {}
+        location = candidates.get(name) or (row["placement"] if row else {})
         if (stage in EXPORT_ARMS and policy.get("export", {}).get("device") == "cuda"
                 or stage == "wire-embedding" and draw[stage].get("measurement", {}).get("device", "cuda") == "cuda"):
             location = SPARK_PLACEMENT
         if stage == "select" and docs["selection"].get("select", {}).get("fill_control") is not None:
             location = SPARK_PLACEMENT
         extended = fleet is not BUILTIN_FLEET and stage in HOST_ROLE and name not in joins
+        if extended and location == SPARK_PLACEMENT:
+            location = dict(placement=location["placement"])  # Generation 1 wrote this list. The role decides here.
         req = _stage_resources(profile, name, location.get("placement"), location.get("allowed_hosts"),
                                ep=ep, duration=durations.get(name), join=name in joins, capacities=capacities,
-                               fleet=fleet, needs=host_needs(plan, HOST_ROLE[stage]) if extended else None)
+                               fleet=fleet, needs=host_needs(plan, _launch_options(docs, stage), stage) if extended else None)
         bind = dispatch.get(name)
         if extended and req.gpus:
-            bind = _bind_eligibility(documents, bind)
+            bind = _bind_eligibility(documents, bind, {h: fleet.host(h).platform for h in documents})
         return Node((*launcher, "--worker", stage), resource_req=req, bind_host=bind,
                     revision=revisions.get(name),
                     # Only the request, the parents and execution.revisions key a node. The commit is status metadata.
@@ -1199,9 +1277,11 @@ def accept(stage, request, output):
         ref = _file(root / "sequence_group.json")
         record = _doc(ref)
         wanted = request["measurement"]["sequence_group"]
-        require(record["sequence_group"] == wanted and record["owners"]
+        owners = capture_owners(OPERATIONS.get(stage, stage), _doc(request["plan_inputs"]), _doc(request["topology"]))
+        require(record["schema"] == CAPTURE_GROUP_SCHEMA and record["numeric_class"] and record["sequence_group"] == wanted
+                and record["owners"].keys() == set(owners)
                 and all(owner["rows"] == wanted["rows"] for owner in record["owners"].values()),
-                "the worker captured another sequence group")
+                "the worker captured another sequence group, owner roster or schema")
         for owner in record["owners"].values():  # The join reads and hashes the partials.
             path = verify_pin(root, {k: owner["partial"][k] for k in ("path", "size")})
             require(path.is_relative_to(root) and check.sha256(owner["partial"]["sha256"], where="partial"), "foreign group partial")
@@ -1660,7 +1740,7 @@ def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledg
 
     with closing(ControllerLedger(ledger)) as db:
         controller = Reconciler(graph, backend, db, records / "pins", gate=gate, **limits)
-        previous = set()
+        previous, seen = set(), None
         while True:
             result = controller.reconcile()
             snapshot = campaign_snapshot(plan, result, records)
@@ -1672,14 +1752,19 @@ def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledg
                 if not result.waiting_for_lease and unknown <= previous:
                     return snapshot
             previous = unknown
-            _await_change(backend, result.watched)
+            seen = _await_change(backend, result.watched, seen)
 
 
-def _await_change(backend, watched):
-    """Sleep until a watched job ends or the fallback expires. Reconciliation alone decides what happened."""
-    if watched and hasattr(backend, "wait") and backend.wait(watched, RECONCILE_FALLBACK_S):
-        return
-    time.sleep(1)  # Also the pace after a watcher fault, a fallback, or with nothing to watch.
+def _await_change(backend, watched, seen=None):
+    """Sleep until a watched job ends or the fallback expires. Reconciliation alone decides what happened.
+
+    Return the watched jobs after a wake. If the next call has the same jobs (``seen``), that wake changed nothing: pause
+    after the next one, so that false wakes cannot become a busy loop.
+    """
+    woken = watched and hasattr(backend, "wait") and backend.wait(watched, RECONCILE_FALLBACK_S)
+    if not woken or watched == seen:
+        time.sleep(1)  # Also the pace after a watcher fault, a fallback, or with nothing to watch.
+    return watched if woken else None
 
 
 def resolve_campaign(out, node, *, backend=None, ledger=LEDGER, records=RECORDS):

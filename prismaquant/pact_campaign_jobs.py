@@ -25,7 +25,7 @@ from .pact_campaign_io import INTERNAL_PIN_KEYS, SPARK_HOST_FILE, SPARK_PLACEMEN
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
 from .pact_campaign_io import expected_wire_producer, require_wire_producer_receipt, routed_hessian_policy, sensitivity_shards_digest, stage1_sequence_batch
 from .pact_campaign_io import Stage2TokenWindows, stage2_split, owns_lookup, route_capture_input_dirs
-from .pact_campaign_io import HOST_ROLE, campaign_experts, host_eligibility_file, host_needs, pinned_bytes
+from .pact_campaign_io import HOST_ROLE, admitted_host, campaign_experts, effective_image, host_eligibility_file, host_needs, pinned_bytes
 from .pact_shard_planner import BUILTIN_FLEET, HostEnvelope, LayerCostProfile, ShardPlan, plan_shards
 from .pact_planning_contracts import (
     NumericClass, completion_logit_mask, expected_numeric_class, stage1_decode_always_a16, stage1_token_scope,
@@ -546,7 +546,7 @@ def _planned_bundles(spec, base, shards, plan, fleet):
             "Stage 1 profiles belong to a different plan")
     layers = [LayerCostProfile(**item) for item in profile.pop("layers")]
     hosts = [HostEnvelope(**item) for item in profile.pop("hosts")]
-    needs = {} if fleet is BUILTIN_FLEET else host_needs(plan, "probe")
+    needs = {} if fleet is BUILTIN_FLEET else host_needs(plan, spec, "stage1", base=base)
     admitted = {h.host: h for h in fleet.admitted("probe", **needs)}
     require(all(h.name in admitted for h in hosts), "ineligible Stage 1 host")
     # A new host cannot claim more memory than its qualification measured.
@@ -570,7 +570,9 @@ SEQUENCE_GROUP_OPERATIONS = frozenset()
 def sequence_rows(base, ref):
     """The sequence count of a pinned token file, from its safetensors header."""
     raw = pinned_bytes(base, ref)
-    shape = campaign_json(raw[8:8 + int.from_bytes(raw[:8], "little")])["input_ids"]["shape"]
+    stop = 8 + int.from_bytes(raw[:8], "little")
+    require(8 < stop <= len(raw), "invalid token file header")
+    shape = campaign_json(raw[8:stop])["input_ids"]["shape"]
     require(isinstance(shape, list) and len(shape) == 2 and all(type(n) is int and n > 0 for n in shape), "invalid token file shape")
     return shape[0]
 
@@ -581,17 +583,29 @@ def capture_groups(operation, count, plan, measurement, base):
     splits = ("fit", "gate") if operation == "capture-routes" else ("fit",)
     population = {split: sequence_rows(base, measurement[f"{split}_ids"]) for split in splits}
     batches = {split: ceil(rows / batch) for split, rows in population.items()}
-    require(type(count) is int and 2 <= count <= batches["fit"],
-            f"{operation}: sequence_groups must be an integer from 2 to {batches['fit']} complete batches")
+    most = min(batches.values())  # Every group needs a nonempty range of each split.
+    require(type(count) is int and 2 <= count <= most,
+            f"{operation}: sequence_groups must be an integer from 2 to {most} complete batches")
     return [dict(index=i, count=count, sequence_batch=batch, population=population, rows={
         split: [min(population[split], batch * (n * j // count)) for j in (i, i + 1)] for split, n in batches.items()})
         for i in range(count)]
 
 
-def capture_draw(request):
-    """Identify everything that all groups of one capture share."""
+def capture_draw(request, base):
+    """Identify everything that all groups of one capture share, with the effective image."""
     shared = {k: v for k, v in request["measurement"].items() if k != "sequence_group"}
-    return codec.sha256([request["plan_inputs"]["sha256"], request["topology"]["sha256"], shared])
+    image = effective_image(read_pin(base, request["plan_inputs"]), request, "capture-hessians", base=base)
+    return codec.sha256([request["plan_inputs"]["sha256"], request["topology"]["sha256"], shared, image,
+                         request.get("environment", {}).get("sha256")])
+
+
+def capture_owners(operation, plan, topology):
+    """The owners whose complete population a capture must hold, in plan order."""
+    if operation == "capture-routes":
+        return list(plan["stacks"])
+    if operation == "capture-mtp-hessians":
+        return list(plan["mtp_plan"]["members"])
+    return list(_block_index(producer_blocks(plan, topology)))
 
 
 def capture_ready_records(operation, request, base, outputs):
@@ -601,14 +615,13 @@ def capture_ready_records(operation, request, base, outputs):
     """
     plan, topology = (read_pin(base, request[k]) for k in ("plan_inputs", "topology"))
     groups = [read_pin(base, ref) for ref in request["groups"]]
-    draw = capture_draw(request)
+    draw = capture_draw(request, base)
     wanted = [group | dict(draw=draw) for group in capture_groups(operation, len(groups), plan, request["measurement"], base)]
     require([g["schema"] for g in groups] == [CAPTURE_GROUP_SCHEMA] * len(groups)
             and [g["sequence_group"] for g in groups] == wanted, f"{operation}: absent, repeated, reordered or foreign sequence group")
     require(all(g["numeric_class"] for g in groups) and len({codec.sha256(g["numeric_class"]) for g in groups}) == 1,
             f"{operation}: sequence groups ran different numeric classes")
-    owners = {"capture-routes": lambda: list(plan["stacks"]), "capture-mtp-hessians": lambda: list(plan["mtp_plan"]["members"]),
-              "capture-hessians": lambda: list(_block_index(producer_blocks(plan, topology)))}[operation]()
+    owners = capture_owners(operation, plan, topology)
     require(all(g["owners"].keys() == set(owners) for g in groups), f"{operation}: a sequence group has another owner roster")
     require(all(row["rows"] == g["sequence_group"]["rows"] for g in groups for row in g["owners"].values()),
             f"{operation}: an owner misses a part of its sequence group")
@@ -709,12 +722,13 @@ def _shard_groups(spec, base, plan, blocks, common, fleet=BUILTIN_FLEET):
             yield name, dict(shards=bundle), None
 
 
-def wire_hosts(fleet, platforms, plan=None):
-    """The measured encode hosts of each producer platform. A new host must match this plan's image and kernel."""
+def wire_hosts(fleet, platforms, plan=None, spec=None, base=Path("/")):
+    """The measured encode hosts of each producer platform. A new host must match the shard's own image and kernel."""
     return {p: [h.envelope("encode") for h in fleet.admitted("encode", platform=p, **(
-        {} if fleet is BUILTIN_FLEET else host_needs(plan, "encode", p)))] for p in platforms}
+        {} if fleet is BUILTIN_FLEET else host_needs(plan, spec, "wire-shard", p, base=base)))] for p in platforms}
 
 
+#: The generation 1 wire hosts. The logical wire rows depend on these alone.
 WIRE_HOSTS = wire_hosts(BUILTIN_FLEET, WIRE_PLACEMENT)
 
 
@@ -740,6 +754,10 @@ def _wire_estimate(inputs, blocks, shapes, recipes):
     return work if complete else None, max(1, count), peak
 
 
+def _wire_fits(hosts, work, peak, scheduled):
+    return tuple(h.name for h in hosts if h.admits(peak, 0) and (not scheduled or work is not None or h.uma))
+
+
 def _wire_platforms(groups, platforms, plan, blocks, speeds, scheduled, hosts=WIRE_HOSTS):
     shaped = all("rows" in u and "cols" in u for u in plan.get("expert_units", {}).values())
     shapes = wire_unit_shapes(plan) if shaped else {}
@@ -753,8 +771,7 @@ def _wire_platforms(groups, platforms, plan, blocks, speeds, scheduled, hosts=WI
     complete = all(work is not None for work, _, _ in estimates)
     pending = []
     for i, (work, count, peak) in enumerate(estimates):
-        eligible = {p: tuple(h.name for h in hosts[p] if h.admits(peak, 0)
-                             and (not scheduled or work is not None or h.uma)) for p in platforms}
+        eligible = {p: _wire_fits(hosts[p], work, peak, scheduled) for p in platforms}
         eligible = {p: names for p, names in eligible.items() if names}
         require(eligible or not platforms, f"{groups[i][0]}: estimated wire peak VRAM ({peak} bytes) exceeds all "
                 f"configured wire producers ({', '.join(platforms)})")
@@ -767,13 +784,15 @@ def _wire_platforms(groups, platforms, plan, blocks, speeds, scheduled, hosts=WI
         if eligible and not scheduled:
             platform = min(eligible, key=lambda p: ((load[p] + cost) / capacity[p], load[p] / capacity[p], p))
             load[platform] += cost
-        assigned[i] = platform, estimates[i][2], cost, eligible
+        # Generation 1 alone decides the logical row, so an appended host never changes a node key.
+        first = [h for p in platforms for h in _wire_fits(WIRE_HOSTS.get(p, ()), *estimates[i][::2], scheduled)]
+        assigned[i] = platform, estimates[i][2], cost, eligible, first
     return assigned
 
 
 def _place_shard(row, platform, host=None, moe_peak=None, hosts=WIRE_HOSTS):
     require(platform in WIRE_PLACEMENT or host is not None, f"{row['name']}: a {platform} producer needs a chosen host")
-    placement = WIRE_PLACEMENT.get(platform, dict(placement_reason=f"wire-shard requires a qualified {platform} producer"))
+    placement = WIRE_PLACEMENT.get(platform, dict(placement_reason=f"this shard requires a qualified {platform} host"))
     inputs = dict(row["inputs"])
     if host is not None:
         placement = placement | dict(placement=f"host:{host}", allowed_hosts=[host],
@@ -795,14 +814,20 @@ def wire_dispatch(eligible, moe_peak, hosts=WIRE_HOSTS):
         host, = chosen
         require(host in platforms, "unadmitted wire host")
         spec = request["spec"]
-        spec["row"] = _place_shard(spec["row"], platforms[host], host, moe_peak, hosts)
+        # A row that generation 1 placed already names this host, so its attempt keeps the logical request.
+        if "platform" not in spec["row"] or host not in spec["row"]["placement"]["allowed_hosts"]:
+            spec["row"] = _place_shard(spec["row"], platforms[host], host, moe_peak, hosts)
         return request
 
     return bind
 
 
 def shard_rows(spec, base, plan, topology, *, scheduled=False, fleet=BUILTIN_FLEET):
-    """Plan the same row names and bounds before any wire files exist."""
+    """Plan the same row names and bounds before any wire files exist.
+
+    The ``eligible`` and ``moe_peak`` of a scheduled row are scheduling data for ``fleet``. The caller removes them. The rest
+    is the logical row: its bytes depend on the plan and on generation 1, and never on an appended host.
+    """
     common = spec["measurement"] | {k: spec[k] for k in ("plan_inputs", "topology", "refinement_domain") if k in spec}
     wire = spec["stage"] == "wire-shard"
     if not wire and spec["stage"] == "stage1":
@@ -815,12 +840,14 @@ def shard_rows(spec, base, plan, topology, *, scheduled=False, fleet=BUILTIN_FLE
                 and set(requested) <= set(platforms), "invalid or unpinned producer_platforms")
         platforms = sorted(requested)
     speeds = spec.get("wire_speeds", {})
-    hosts = wire_hosts(fleet, platforms or WIRE_PLACEMENT, plan)
+    # A plan without producers runs its serving image on AArch64. An extended fleet must match each host against it.
+    producers = platforms or (["aarch64-cuda"] if wire and fleet is not BUILTIN_FLEET else [])
+    hosts = wire_hosts(fleet, producers, plan, spec, base)
     require(isinstance(speeds, dict) and speeds.keys() <= {h.name for p in platforms for h in hosts[p]},
             "wire_speeds must name eligible hosts")
     blocks = refinement_blocks(plan, topology, common, base)
     groups = list(_shard_groups(spec, base, plan, blocks, common, fleet))
-    if any(not h.uma for p in platforms for h in hosts[p]):
+    if any(not h.uma for p in producers for h in hosts[p]):
         experts = plan.get("expert_units", {})
         for name in (u for b in blocks if b["module"] in plan["stacks"] for u in b["members"]):
             unit = experts.get(name, {})
@@ -828,24 +855,29 @@ def shard_rows(spec, base, plan, topology, *, scheduled=False, fleet=BUILTIN_FLE
                     f"missing or invalid wire shape for {name}")
     assigned = {}
     if wire and (scheduled or platforms):
-        assigned = _wire_platforms(groups, platforms, plan, _block_index(blocks), speeds, scheduled, hosts)
+        assigned = _wire_platforms(groups, producers, plan, _block_index(blocks), speeds, scheduled, hosts)
     for i, (name, inputs, span) in enumerate(groups):
         row = dict(name=name, inputs=inputs)
         parts = inputs.get("shards", [inputs])
-        platform, peak, cost, eligible = assigned.get(i, (None, 0, 0, {}))
+        platform, peak, cost, eligible, first = assigned.get(i, (None, 0, 0, {}, []))
         if scheduled:
             if span:
                 row["duration"] = max(1, ceil(span.cost_s))
             else:
                 row["work"] = cost or sum(len(s.get("unit_formats", ())) or s["end"] - s["start"] for s in parts)
-        moe_peak = peak if platforms and any(s["block"] in plan["stacks"] for s in parts) else None
-        if eligible:
-            platform = platform or next(iter(eligible))
-            if scheduled and (len(platforms) > 1
-                              or list(eligible[platform]) != WIRE_PLACEMENT.get(platform, {}).get("allowed_hosts")):
-                yield dict(row, eligible=eligible, moe_peak=moe_peak)
-                continue
-        yield _place_shard(row, platform or "aarch64-cuda", span.host if span else None, moe_peak, hosts)
+        moe_peak = peak if producers and any(s["block"] in plan["stacks"] for s in parts) else None
+        if scheduled and eligible:
+            single = producers[0] if len(producers) == 1 else None
+            if first == WIRE_PLACEMENT.get(single, {}).get("allowed_hosts"):
+                row = _place_shard(row, single, None, moe_peak)
+            else:
+                row["placement"] = dict(placement="gpu", allowed_hosts=first)
+            if [h for names in eligible.values() for h in names] != first or "platform" not in row:
+                row.update(eligible=eligible, moe_peak=moe_peak)
+            yield row
+            continue
+        platform = platform or (fleet.host(span.host).platform if span else "aarch64-cuda")
+        yield _place_shard(row, platform, span.host if span else None, moe_peak, hosts)
 
 
 def distributed_options(config, ep, *, degree=None):
@@ -966,7 +998,7 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
                     f"missing {lane} image digest")
         if not (capture_only or serving):
             require_plan_serving_image(plan, pins["serving"]["image"], contract=contract)
-        image = pins["capture" if capture else "serving"]["image"]
+        image = effective_image(plan, spec, stage, base=base)
         require(spec.get("image", image) == image, "job override differs from campaign image")
     else:
         image = spec["image"]
@@ -1037,6 +1069,11 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
         common["built_extensions"] = built_extensions
     if cached_producer is not None:
         common["cached_producer_commit"] = cached_producer
+    admitted = admitted_host(plan, spec, stage, base=base, platform=shard_row and shard_row.get("platform"))
+    own_platform, own_placement = "aarch64-cuda", SPARK_PLACEMENT
+    if admitted:
+        own_platform = admitted.platform
+        own_placement = _place_shard(dict(name=stage, inputs={}), own_platform, admitted.host)["placement"]
     rows = []
     embedding = stage == "wire-embedding"
     require(not embedding or plan.get("embedding"), "wire-embedding requires embedding in plan_inputs")
@@ -1068,7 +1105,7 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
             catalogs[ref["sha256"]] = dirs
         return catalogs[ref["sha256"]]
 
-    def add(name, inputs, ranks, *, platform="aarch64-cuda", placement=SPARK_PLACEMENT):
+    def add(name, inputs, ranks, *, platform=own_platform, placement=own_placement):
         if serving:
             world_size(plan, common, inputs)
         require(not inputs.keys() & {"producer_platform", "image", "environment", "plan_inputs", "topology", "device", "cached_producer_commit"}, "arm overrides campaign identity")
@@ -1095,6 +1132,10 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
         if producer_platforms:
             fields.update(producer_platform=platform, image=producers[platform])
         row_image = fields["image"]
+        # The launch runs exactly the image and the architecture that admitted this host.
+        require(admitted is None or platform == admitted.platform and row_image == effective_image(
+            plan, spec, stage, platform, base=base) == admitted.qualifications[HOST_ROLE[stage]].image,
+            f"{name}: the launch differs from the qualification of its host")
         wires = set()
         shards = fields.pop("shards") if bundled and "shards" in inputs else None
         results = bundle_root if shards is not None else root
@@ -1144,8 +1185,9 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
             config = Path(plan["model"]) / "config.json"
             mount(config.resolve(strict=True), config)
         mount("/etc/hostname", SPARK_HOST_FILE)
-        if "host_eligibility" in spec:  # The worker repeats the controller's host check for this one role.
-            mount(pin(base, spec["host_eligibility"]).path.resolve(), host_eligibility_file(HOST_ROLE[stage]))
+        if admitted:  # The container repeats the host check for this one role and this one document.
+            ref = spec["host_eligibility"]
+            mount(pin(base, ref).path.resolve(), host_eligibility_file(HOST_ROLE[stage], ref["sha256"]))
         from tessera import native_wire
 
         arch = platform.partition("-")[0]
@@ -1344,22 +1386,26 @@ DIGEST_BATCH = 256
 
 @contextmanager
 def digest_batches(error_message, *, batch=DIGEST_BATCH):
-    """Verify checks in input order, in batches that span formats and shards.
+    """Verify checks in input order, in batches of at most ``batch`` that span formats and shards.
 
     Every added check settles before the block ends. A refusal in the block first settles the earlier checks, so a
     corrupt file is reported ahead of a later fault, as in a serial join.
     """
     pending = []
     with DigestVerifyPool() as verifier:
-        def settle():
-            checks = pending[:]
-            pending.clear()
-            verifier.verify(checks, error_message=error_message)
+        def settle(least=1):
+            while len(pending) >= least:
+                checks = pending[:batch]
+                del pending[:batch]
+                try:
+                    verifier.verify(checks, error_message=error_message)
+                except Exception:
+                    pending.clear()  # The first refusal stands. A later check must not replace it.
+                    raise
 
         def add(checks):
             pending.extend(checks)
-            if len(pending) >= batch:
-                settle()
+            settle(batch)
 
         try:
             yield add
