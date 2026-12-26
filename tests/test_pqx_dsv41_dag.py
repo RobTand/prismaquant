@@ -939,9 +939,23 @@ def test_a_depth_receipt_without_a_routed_or_dense_measurement_is_refused(judged
 
 @pytest.mark.parametrize("key", ["m6", "m64", "experts", "rates", "resident_delta"])
 def test_body_parity_requires_every_routed_measurement(judged, key):
-    del judged.doc["live"]["moe"][key]
+    moe = judged.doc["live"]["moe"]
+    moe[key] = [True, 1.5] if key == "rates" else None
     with pytest.raises(ValueError):
         judged.check(judged.doc)
+    del moe[key]
+    with pytest.raises(ValueError):
+        judged.check(judged.doc)
+
+
+def test_head_accepts_only_a_null_moe_result():
+    cells = [["head", 5, True]]
+    rates, live = live_result(cells)
+    doc = dict(rates=rates, live=live, native_fallback=[], resident_delta_bytes=[0])
+    D.check_live("head", doc, cells, LIMITS, head=True)
+    for live["moe"] in ({}, dict(experts=0)):
+        with pytest.raises(ValueError, match="live MoE"):
+            D.check_live("head", doc, cells, LIMITS, head=True)
 
 
 def test_a_receipt_of_another_host_unit_or_resident_size_is_refused(judged):

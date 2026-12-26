@@ -475,9 +475,14 @@ def check_live(name, doc, cell_list, limits, *, head=False):
     routed = {x.rpartition(".")[0] for x in rates if ".experts." in x}
     need(rates and doc["rates"] == rates and linear and {x: r["rate"] for x, r in linear.items()} == alone, f"{name}: the live plans are not those of each dense leaf")
     need(head == (not routed) and (moe is None if head else isinstance(moe, dict) and bool(moe)), f"{name}: a layer needs a live MoE measurement, and the head has none")
+    errors = [(x, k, r.get(k)) for x, r in linear.items() for k in ("rel_m1", "rel_m32")]
     if not head:
-        need(type(moe.get("experts")) is int and moe["experts"] == len(routed) > 0 and moe.get("rates") == sorted({r for x, r in rates.items() if ".experts." in x}), f"{name}: the live MoE plan does not have each expert")
-    errors = [(x, k, r.get(k)) for x, r in linear.items() for k in ("rel_m1", "rel_m32")] + [(f"moe {m}", k, moe.get(m, {}).get(k)) for m in ("m6", "m64") for k in ("rel_post_down", "rel_teacher_pre_down") if not head]
+        expected = sorted({r for x, r in rates.items() if ".experts." in x})
+        need(type(moe.get("experts")) is int and moe["experts"] == len(routed) > 0 and moe.get("rates") == expected
+             and all(type(r) in (int, float) for r in moe["rates"]), f"{name}: the live MoE plan does not have each expert")
+        for m in ("m6", "m64"):
+            row = check.mapping(moe.get(m), where=f"{name}: moe {m}")
+            errors.extend((f"moe {m}", k, row.get(k)) for k in ("rel_post_down", "rel_teacher_pre_down"))
     bad = [(x, k, v) for x, k, v in errors if type(v) not in (int, float) or not 0 <= v <= limits[k]]
     need(errors and not bad, f"{name}: live errors over the limits: {bad[:4]}")
     deltas = [r["resident_delta"] for r in linear.values()] + ([] if head else [moe.get("resident_delta")])
