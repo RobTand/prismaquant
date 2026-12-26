@@ -2467,7 +2467,7 @@ def tessera_group_composites(
         by_member.append(cells)
 
     if not any(by_member):
-        # Stock groups have no per-member licence to report.
+        # Writing __licence__ here would give a stock group a Tessera menu.
         return []
 
     shared_classes = set(by_member[0])

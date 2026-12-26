@@ -98,10 +98,6 @@ def group_option_namer(promotion_class: str):
     return tessera_group_option_namer(promotion_class)
 
 
-def group_option_name(promotion_class: str, index: int) -> str:
-    return group_option_namer(promotion_class)(index)
-
-
 def fused_signature(fmt: object, shared_fields, *, structure=None):
     """What ``fmt`` commits one fused module to, over the licence's shared set."""
     from .tessera_formats import fused_shared_signature as signature

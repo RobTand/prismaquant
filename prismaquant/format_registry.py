@@ -313,12 +313,7 @@ def whole_group_option_namer(promotion_class: str):
             "promotion class has whole-group options")
     from .lane_spec import family_hook
 
-    try:
-        bind = family_hook(family, "group_option_namer")
-    except LookupError:
-        hook = family_hook(family, "group_option_name")
-        return lambda index: hook(promotion_class, index)
-    return bind(promotion_class)
+    return family_hook(family, "group_option_namer")(promotion_class)
 
 
 def whole_group_option_name(promotion_class: str, index: int) -> str:

@@ -2007,13 +2007,9 @@ class NativeRungWalk:
 
         return cache(planned_wire_facts), TesseraFormatError
 
-    def refusals(self, claim, facts):
-        # The parser keeps lists as tuples. Include every published field.
-        key = claim.extension, tuple(claim.requires.items()), tuple(facts.items())
-        if key not in self.decisions:
-            decide = _producer_metadata("cell rung launches").decide_lane_requirements
-            self.decisions[key] = decide(claim.extension, dict(claim.requires), facts)
-        return self.decisions[key]
+    @cached_property
+    def decide_lane_requirements(self):
+        return _producer_metadata("cell rung launches").decide_lane_requirements
 
 
 def _launch_covers(cell: Any, index: int, rate_q256: int) -> bool:
@@ -2034,6 +2030,7 @@ def cell_rung_launches(cell: Any, rate_q256: int | None, lanes: Sequence[LaneCla
                        ) -> tuple[bool, str, tuple[tuple[str, str], ...]]:
     """Return admission, reason and the launches that can read this rung.
 
+    ``executes`` is the union over rungs, and Tessera decides each lane predicate.
     Apply each launch's census scope before its lane predicate. A lane-free
     launch can keep a cell eligible when a sibling lane refuses the wire.
     Give the producer its own planned facts, including the cell structure.
@@ -2091,16 +2088,21 @@ def cell_rung_launches(cell: Any, rate_q256: int | None, lanes: Sequence[LaneCla
             f"{head(claims[0])} cannot be decided against: this producer "
             f"cannot plan family {family!r} at rung {rate_q256} ({exc}), and a "
             "plan that does not exist is not a plan the lane reads"), ()
+    decide = walk.decide_lane_requirements
     refused: list[str] = []
     refused_decoders: set[str] = set()
     for claim in claims:
-        try:
-            refusals = walk.refusals(claim, facts)
-        except ValueError as exc:
-            raise LaneEligibilityError(
-                f"{head(claim)} cannot be decided against: the lane publishes a "
-                f"requirement Tessera's own decision core does not decide -- {exc}"
-            ) from exc
+        # The parser keeps lists as tuples. Include every published field.
+        key = claim.extension, tuple(claim.requires.items()), tuple(facts.items())
+        if key not in walk.decisions:
+            try:
+                walk.decisions[key] = decide(claim.extension, dict(claim.requires), facts)
+            except ValueError as exc:
+                raise LaneEligibilityError(
+                    f"{head(claim)} cannot be decided against: the lane publishes a "
+                    f"requirement Tessera's own decision core does not decide -- {exc}"
+                ) from exc
+        refusals = walk.decisions[key]
         if refusals:
             refused_decoders.add(claim.decoder)
             refused.append(f"{head(claim)} for {family} R{rate_q256} fails: "
