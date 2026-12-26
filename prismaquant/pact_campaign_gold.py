@@ -1,4 +1,5 @@
 """Measure full-vocabulary teacher KL and admit only reconciled vLLM rank censuses."""
+from collections.abc import Mapping
 from contextlib import ExitStack, closing
 from io import BytesIO
 import os
@@ -16,6 +17,11 @@ from .pact_campaign_io import (
     receipt_trace_digests, recorded_trace_digests, require_plan_serving_image, verify_served_native_extensions, write,
     TEACHER_REFERENCE_MODES,
 )
+
+
+def _mapping(value, name):
+    require(isinstance(value, Mapping), f"{name} must be a mapping")
+    return value
 
 
 def kl_head_module(modules, plan):
@@ -38,6 +44,7 @@ def serving_ranks(scope, plan):
     A Stage 2 scope records its storage owner count, ``tp * ep``, as ``tensor_parallel``. Only the plan splits
     that count, so a scope alone cannot tell TP2/EP1 from TP1/EP2. ``scope`` is None for a plan-bound teacher.
     """
+    _mapping(plan, "plan")
     tp, ep = plan.get("tensor_parallel"), plan.get("expert_parallel", 1)
     require(type(tp) is int and tp > 0 and type(ep) is int and ep > 0, "invalid tensor or expert parallel degree")
     if scope is not None:
@@ -49,6 +56,7 @@ def serving_ranks(scope, plan):
 
 
 def _check_rank(row, rank, tp):
+    _mapping(row, "rank record")
     ep_rank, tp_rank = divmod(rank, tp)
     for key, expected in (("rank", rank), ("tp_rank", tp_rank), ("ep_rank", ep_rank)):
         if key == "rank" or key in row:
@@ -180,6 +188,13 @@ def _flip_metrics(windows, *, completion=None):
     return dict(flip_p90=p90 / targets, flip_margin_0p25=m025 / targets, flip_margin_2p0_count=m200)
 
 
+def _greedy(logits):
+    # Distinct logits can round to equal FP32 log probabilities. Pick the first maximum after normalization.
+    sample = logits.float().log_softmax(-1)
+    token = int(sample.argmax())
+    return dict(token=token, logp=float(sample[token]))
+
+
 def score_window(probe, tokens, destination, teacher, *, completion_mask=None):
     """Score one gate window. Rank 0 writes (``teacher`` None) or reads the teacher window of all ``len(tokens) - 1``
     targets. ``completion_mask[t]`` is True iff ``tokens[t]`` is a sampled completion token. With it, ``nll`` and
@@ -285,8 +300,7 @@ def score_window(probe, tokens, destination, teacher, *, completion_mask=None):
     elif teacher.get("reference_mode") == TEACHER_REFERENCE_STREAMED:
         evidence["teacher_window_sha256"] = digest.hexdigest()
     require(all(isfinite(x) for x in losses) and all(isfinite(x) and x >= -1e-12 for x in divergence), "invalid logits")
-    head = logits[0].float().log_softmax(-1)
-    sample = dict(token=int(head.argmax()), logp=float(head.max()), vocab_size=vocab_size)
+    sample = _greedy(logits[0]) | dict(vocab_size=vocab_size)
     if completion_mask is None:
         if flips:
             evidence.update(target_count=len(losses), **{f"{key}_count": sum(row) for key, row in flips.items()})
@@ -344,6 +358,8 @@ def completion_metrics(windows, *, student):
 
 
 def _reference_mode(plan, spec):
+    _mapping(plan, "plan")
+    _mapping(spec, "spec")
     mode = spec.get("teacher_reference_mode", plan.get("teacher_reference_mode", TEACHER_REFERENCE_RESIDENT))
     require(mode in (TEACHER_REFERENCE_RESIDENT, TEACHER_REFERENCE_STREAMED)
             and plan.get("teacher_reference_mode", mode) == mode, "invalid or conflicting teacher reference mode")
@@ -352,6 +368,9 @@ def _reference_mode(plan, spec):
 
 def _streamed_identity(plan, receipt_sha256):
     """``receipt_sha256`` is ``None`` for a plan-bound teacher, which names no Stage 2 receipt."""
+    _mapping(plan, "plan")
+    for key in ("experts", "text_config"):
+        _mapping(plan.get(key, {}), key)
     require(isinstance(plan.get("model"), str) and plan["model"] and is_sha256hex(plan.get("config_sha256"))
             and "index_sha256" in plan and (plan["index_sha256"] is None or is_sha256hex(plan["index_sha256"]))
             and (receipt_sha256 is None or is_sha256hex(receipt_sha256)), "missing streamed teacher identity")
@@ -368,7 +387,7 @@ def _streamed_identity(plan, receipt_sha256):
         and is_sha256hex(digest) for name, digest in files.items()), "invalid reference_impl_files")
     if files:
         identity["reference_impl_sha256"] = codec.sha256(files)
-    if shared := plan.get("shared_files"):
+    if shared := _mapping(plan.get("shared_files", {}), "shared_files"):
         binding = shared.get("row_binding")
         require(isinstance(binding, dict) and binding, "missing streamed teacher row_binding")
         identity["row_binding_sha256"] = codec.sha256(binding)
@@ -397,21 +416,25 @@ def teacher_index(gold, scope, gate, ids, *, plan=None, spec=None, teacher_refer
     bound = plan_bound_teacher(gold, "scope_digest")
     require(gold.get("model_sha256") == scope.checkpoint_sha256 and (gold["plan_inputs_sha256"] == scope.profile_sha256
             if bound else gold["scope_digest"] == scope.digest()), "wrong held-out teacher")
-    plan, spec = plan or {}, spec or {}
-    require(not bound or recorded_trace_digests(gold) == trace_digests(spec), "plan-bound teacher traces differ")
+    plan = {} if plan is None else plan
+    spec = {} if spec is None else spec
     mode = _reference_mode(plan, spec)
+    receipt_pin = _mapping(spec.get("receipt", {}), "receipt")
+    runtime = gold.get("runtime", {})
+    require(isinstance(runtime, Mapping), "teacher runtime differs from Stage 2")
+    require(not bound or recorded_trace_digests(gold) == trace_digests(spec), "plan-bound teacher traces differ")
     if teacher_reference_mode is not None:
         require("teacher_reference_mode" not in spec or mode == teacher_reference_mode, "conflicting teacher reference mode")
         mode = _reference_mode(plan, {"teacher_reference_mode": teacher_reference_mode})
     require(gold.get("reference_mode", TEACHER_REFERENCE_RESIDENT) == mode, "different teacher reference mode")
     if mode == TEACHER_REFERENCE_RESIDENT:
+        _mapping(plan.get("shared_files", {}), "shared_files")
         require(not {"stage2_receipt_sha256", "reference_impl_sha256", "row_binding_sha256",
                      "experts_implementation"} & gold.keys(), "missing streamed teacher reference mode")
-        runtime = gold.get("runtime")
-        require(not bound or isinstance(runtime, dict) and matches_serving_scope(runtime, scope, plan or None)
-                and runtime["flags"] == scope.runtime_flags, "plan-bound teacher runtime differs from Stage 2")
+        require(not bound or matches_serving_scope(runtime, scope, plan or None)
+                and runtime.get("flags") == scope.runtime_flags, "plan-bound teacher runtime differs from Stage 2")
         return
-    receipt = None if bound else spec.get("receipt", {}).get("sha256")
+    receipt = None if bound else receipt_pin.get("sha256")
     require(bound or is_sha256hex(receipt), "missing streamed teacher identity")
     expected = _streamed_identity(plan, receipt)
     for field in expected.keys() | {"reference_impl_sha256", "row_binding_sha256", "stage2_receipt_sha256"}:
@@ -445,7 +468,7 @@ def verify_teacher(arm, gold, scope, gate, ids, *, plan, spec, protocol=None):
             and metrics["eval_window_count"] == len(ids) and arm["model_sha256"] == gold["model_sha256"]
             and arm.get("plan_inputs_sha256") == gold.get("plan_inputs_sha256")
             and arm.get("stage2_scope_digest") == gold.get("scope_digest"), "teacher or Stage 2 scope differs")
-    runtime = arm["runtime"]
+    runtime = _mapping(arm.get("runtime"), "teacher runtime")
     if mode == TEACHER_REFERENCE_STREAMED:  # Every streamed identity field, as the index check reads them.
         expected = _streamed_identity(plan, None if bound else spec["receipt"]["sha256"])
         require(runtime.keys() - {"device"} == expected.keys() and all(runtime[k] == v for k, v in expected.items()),
@@ -463,7 +486,7 @@ def teacher_windows(gold, gate, ids):
     require(isinstance(windows, list) and all(isinstance(w, dict) for w in windows), "invalid teacher window metadata")
     require(gold.get("gate_ids_sha256") == gate and len(windows) == len(ids), "wrong held-out teacher")
     dtype = gold.get("stored_dtype")
-    require((gold.get("schema") == LOGIT_SCHEMA and dtype in LOGIT_DTYPES)
+    require((gold.get("schema") == LOGIT_SCHEMA and isinstance(dtype, str) and dtype in LOGIT_DTYPES)
             or ("schema" not in gold and dtype == "float64"), "invalid teacher window schema or dtype")
     shape = [len(ids[0])-1, gold.get("vocab_size")]
     require(type(shape[1]) is int and shape[1] > 0 and gold.get("shape") == [len(ids), *shape] and all(
@@ -763,13 +786,11 @@ def streamed_teacher_arm(spec, base, output, *, device="cuda"):
             probe = SimpleNamespace(rank=0, hidden=hidden, score_logits=lambda x: (project(x), {}))
             value = score_window(probe, tokens, path, None,
                                  **({} if mask is None else {"completion_mask": mask[i].tolist()}))
-            sample = last.float().log_softmax(-1)
-            token = int(last.argmax())
+            sample = _greedy(last)
             require(value["window"]["dtype"] in LOGIT_DTYPES and value["vocab_size"] == vocab
-                    and value["token"] == token and isclose(float(sample[token]), value["logp"], abs_tol=2e-4),
+                    and value["token"] == sample["token"] and isclose(sample["logp"], value["logp"], abs_tol=2e-4),
                     "native sampler differs from full-vocabulary head")
-            rows.append(dict(window=_record_window(path, tokens, value), value=_score_row(value),
-                             greedy=dict(token=token, logp=float(sample[token]))))
+            rows.append(dict(window=_record_window(path, tokens, value), value=_score_row(value), greedy=sample))
             if "shard" in spec:  # A student can score this window now.
                 _publish_shard(output, f"window-{i}.json", spec, state, owner, [(i, rows[-1])])
     if "shard" not in spec:
@@ -929,7 +950,7 @@ def campaign_export_metadata(scope, *, plan, image, platform, modules, assignmen
 
 def matches_serving_scope(runtime, scope, plan=None):
     """The runtime names its physical ``tp`` and ``ep``. Their product is the Stage 2 world. A plan names the same split."""
-    tp, ep = runtime["tp"], runtime.get("ep", 1)
+    tp, ep = runtime.get("tp"), runtime.get("ep", 1)
     return (type(tp) is int and type(ep) is int and tp > 0 and ep > 0
             and tp * ep == scope.tensor_parallel == len(scope.rank_ownership)
             and (plan is None or (plan.get("tensor_parallel"), plan.get("expert_parallel", 1)) == (tp, ep))
@@ -943,12 +964,23 @@ def matches_serving_scope(runtime, scope, plan=None):
 
 
 def _gold_inventory(rows, scope, labels, plan, assignment, unified_memory=None, modules=None):
+    from .activation_operators import is_mcw1_format
     from .pact_embedding import module_carry_bytes, verify_lookup_storage
 
     tp, ep = serving_ranks(scope, plan)
-    require(len(rows) == len(labels) == tp * ep, "incomplete inventory ranks")
+    require(isinstance(rows, (list, tuple)) and isinstance(labels, (list, tuple))
+            and len(rows) == len(labels) == tp * ep, "incomplete inventory ranks")
+    embedding = _mapping(plan.get("embedding", {}), "embedding")
+    owner = embedding.get("owner")
+    needs_lookup = "formats" in embedding or is_mcw1_format(embedding.get("format"))
+    require(isinstance(owner, str) or owner is None and not needs_lookup, "invalid embedding owner")
+    lookup = {} if modules is None else _mapping(modules, "modules").get(owner, {})
+    _mapping(lookup, "embedding module")
+    _mapping(assignment, "assignment")
     resident, backings = [], []
     for rank, row in enumerate(rows):
+        require(isinstance(row, Mapping) and isinstance(row.get("backings"), (list, tuple)), "invalid inventory row")
+        operators = _mapping(labels[rank], "resident labels")
         # Old TP inventories give the rank on each backing only.
         if ep > 1 or {"rank", "tp_rank", "ep_rank"} & row.keys():
             _check_rank(row, rank, tp)
@@ -960,25 +992,27 @@ def _gold_inventory(rows, scope, labels, plan, assignment, unified_memory=None, 
             require(isinstance(name, str) and name and name not in sizes and type(size) is int and size > 0,
                     "invalid resident backing")
             sizes[name] = size
-            if ep > 1:
-                require(item.get("owners"), "missing resident owners")
-                for owner in item["owners"]:
-                    module = owner["module"]
-                    require(owner["operator"] == labels[rank].get(module, stock), "wrong resident operator")
-                    observed.add(owner["operator"])
+            owners = item.get("owners")
+            if ep > 1 or needs_lookup or "owners" in item:
+                require(isinstance(owners, (list, tuple)) and owners, "missing resident owners")
+                for entry in owners:
+                    module = _mapping(entry, "resident owner").get("module")
+                    require(isinstance(module, str) and isinstance(entry.get("operator"), str), "invalid resident owner")
+                    if ep > 1:
+                        require(entry["operator"] == operators.get(module, stock), "wrong resident operator")
+                        observed.add(entry["operator"])
             backings.append(item)
-        require(ep == 1 or set(labels[rank].values()) <= observed, "incomplete resident operators")
+        require(ep == 1 or set(operators.values()) <= observed, "incomplete resident operators")
         total = row.get("resident_cuda_bytes")
         require(type(total) is int and total == sum(sizes.values()) > 0, "resident bytes differ from backings")
         resident.append(total)
-    lookup = (modules or {}).get(plan.get("embedding", {}).get("owner"), {})
     verify_lookup_storage(plan, assignment, backings, unified_memory,  # TP-sharded, one copy in each EP group
                           carry_blob_bytes_by_rank=module_carry_bytes(lookup))
     return resident, backings
 
 
 def served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward, labels, manifest_ref, scope, scales,
-               *, contract_raw):
+               *, contract_raw, publish=True):
     """Score one teacher or one served arm on the gate of one Stage 2 receipt.
 
     The receipt fixes the gate and the trace pair. ``stage4_scope`` requires ``spec["gate_ids"]`` to be the
@@ -1120,6 +1154,8 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         token, = generated.token_ids
         require(value["token"] == token and isclose(generated.logprobs[0][token].logprob,value["logp"],abs_tol=2e-4),
                 "served sampler differs from full-vocabulary head")
+        if teacher and not publish:  # Only rank zero wrote the logits in its private directory.
+            continue
         rows.append(dict(value=_score_row(value), **(dict(window=_record_window(path, tokens, value)) if teacher else dict(
             native=native, fallback=fallback, head=ranks if head else None, teacher_window=gold["windows"][slot]))))
         if "shard" in spec:
@@ -1130,7 +1166,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
                 _publish_shard(output, f"window-{i}.json", spec, teacher_state(), owner, [(i, rows[-1])])
     bound = _teacher_binding(spec, scope, source_sha)
     if teacher:
-        if "shard" not in spec:
+        if publish and "shard" not in spec:
             _finish_teacher(spec, output, gate_ids, mask, teacher_state(), rows, graph_replay_ms)
         return
     binaries = protocol["native_extensions"]
@@ -1142,6 +1178,8 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
                                     expected_bank_sha256=protocol.get("built_extensions_sha256"))
     resident, backings = _gold_inventory(call("inventory",labels=labels), scope, labels, plan, assignment,
                                          priced.get("unified_memory"), modules)
+    if not publish:
+        return
     containers = {n:v["container_bytes"] for n,v in modules.items()}
     checkpoint = Path(spec["checkpoint"])
     manifest = read_pin(output, manifest_ref)

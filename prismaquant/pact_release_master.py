@@ -9,12 +9,8 @@ import numpy as np
 from scipy.optimize import Bounds, LinearConstraint, linprog, milp
 from scipy.sparse import coo_matrix, csr_matrix, eye, hstack, vstack
 
+from .pact_highs import Highs as _Highs, one_solver_thread
 from .pact_v2_block import checked_map
-
-try:
-    from scipy.optimize._highspy._core import _Highs
-except ImportError:  # The name is private to SciPy. Only a solve needs it.
-    _Highs = None
 
 
 def _fractions(value, n):
@@ -37,15 +33,6 @@ class _RecoveryFailure(ValueError):
     pass
 
 
-def _one_solver_thread():
-    """HiGHS keeps one scheduler for each calling thread, at the size of its first solve. After a solve with the default
-    size, it refuses ``threads=1``. The reset lets the next solve set the size."""
-    if not hasattr(_Highs, "resetGlobalScheduler"):
-        raise RuntimeError("this SciPy has no scipy.optimize._highspy._core._Highs.resetGlobalScheduler (SciPy 1.18.1 has it): "
-                           "the release master cannot set HiGHS to one thread")
-    _Highs.resetGlobalScheduler(True)
-
-
 def _mip(eq, resources, limits, objective, owners, verify):
     """Keep the original resource limits. Cut only assignments that fail exact replay."""
     matrix = vstack((eq, resources), format="csc")
@@ -53,11 +40,12 @@ def _mip(eq, resources, limits, objective, owners, verify):
     hi = np.r_[np.ones(eq.shape[0]), limits]
     deadline = monotonic() + 70
     while (remaining := deadline - monotonic()) > 0:
-        result = milp(objective, integrality=np.ones(len(objective)), bounds=Bounds(0, 1),
-                      constraints=LinearConstraint(matrix, lo, hi),
-                      # A tolerance of 1e-6 accepts 1,000 excess bytes in GB units.
-                      options={"threads": 1, "mip_rel_gap": 0., "mip_abs_gap": 0., "time_limit": remaining,
-                               "mip_feasibility_tolerance": 1e-10})
+        with one_solver_thread(_Highs):
+            result = milp(objective, integrality=np.ones(len(objective)), bounds=Bounds(0, 1),
+                          constraints=LinearConstraint(matrix, lo, hi),
+                          # A tolerance of 1e-6 accepts 1,000 excess bytes in GB units.
+                          options={"threads": 1, "mip_rel_gap": 0., "mip_abs_gap": 0., "time_limit": remaining,
+                                   "mip_feasibility_tolerance": 1e-10})
         if result.x is None:
             raise _RecoveryFailure(f"no feasible restricted integer master: {result.message}")
         selected = np.flatnonzero(result.x[:len(owners)] > .5)
@@ -121,7 +109,6 @@ def _exact_reference(menus, cap, picks, prices):
 
 def _independent_picks(task):
     """The exact B2 optimum of one release cap. Pure, with one solver thread: any worker gives the same rows."""
-    _one_solver_thread()
     menus, cap, scale = task
     picks = [min(menu, key=lambda r: (r.loss, r.resident, r.fmt)) for menu in menus]
     if all(sum(row.resident[k] for row in picks) <= limit for k, limit in enumerate(cap)):
@@ -137,7 +124,8 @@ def _independent_picks(task):
     p, result = _mip(eq, matrix, limits, objective, owners, misses)
     if result.status != 0:
         raise ValueError("independent B2 optimum is unproven on the original resident domain")
-    lp = linprog(objective, matrix, limits, eq, np.ones(len(menus)), options={"threads": 1})
+    with one_solver_thread(_Highs):
+        lp = linprog(objective, matrix, limits, eq, np.ones(len(menus)), options={"threads": 1})
     if not lp.success:
         raise ValueError("independent B2 optimum is unproven without resource prices")
     prices = [Fraction(max(0., -float(v))) / (100000*scale) for v in lp.ineqlin.marginals]
@@ -298,7 +286,6 @@ class ReleaseMaster:
         return report | dict(pin_flagship=pin_flagship)
 
     def _solve(self, refs, ref_gaps, alpha, gamma, incumbent, indifference, setup_tolerance):
-        _one_solver_thread()
         ref = self._totals(refs, independent=True)[1]
         independent = self.replay(refs, ref, independent=True)
         capped = gamma is None
@@ -413,15 +400,17 @@ class ReleaseMaster:
                                 coo_matrix((link_data, (link_rows, link_cols)), shape=(len(links), eq.shape[1]))),
                                format="csr")
             objective = np.array([c[2] for _, _, c in entries] + [float(weight*self.payload[k]) for k in shared])
-            args = dict(b_ub=bounds, b_eq=np.ones(len(names)), method="highs", options={"threads": 1})
-            lp = linprog(objective, A_eq=eq, A_ub=resources, bounds=[(0, None)] * n + [(0, 1)] * len(shared), **args)
-            phase = lp.status == 2
-            if phase:
-                # Cover missing feasible seed paths by pricing the LP with artificial cap slacks.
-                slack = vstack((-eye(len(limits)), csr_matrix((len(links), len(limits)))))
-                lp = linprog(np.r_[np.zeros(len(objective)), np.ones(len(limits))],
-                             A_eq=hstack((eq, csr_matrix((len(names), len(limits))))),
-                             A_ub=hstack((resources, slack)), bounds=(0, None), **args)
+            args = dict(b_ub=bounds, b_eq=np.ones(len(names)), method="highs")
+            with one_solver_thread(_Highs):
+                lp = linprog(objective, A_eq=eq, A_ub=resources, bounds=[(0, None)] * n + [(0, 1)] * len(shared),
+                             options={"threads": 1}, **args)
+                phase = lp.status == 2
+                if phase:
+                    # Cover missing feasible seed paths by pricing the LP with artificial cap slacks.
+                    slack = vstack((-eye(len(limits)), csr_matrix((len(links), len(limits)))))
+                    lp = linprog(np.r_[np.zeros(len(objective)), np.ones(len(limits))],
+                                 A_eq=hstack((eq, csr_matrix((len(names), len(limits))))),
+                                 A_ub=hstack((resources, slack)), bounds=(0, None), options={"threads": 1}, **args)
             if not lp.success:
                 raise ValueError(f"release master LP: {lp.message}")
             dual = -lp.ineqlin.marginals

@@ -42,6 +42,9 @@ class Tier(NamedTuple):
     max_bytes: float = math.inf  # cumulative byte ceiling across planes placed on this tier
     hca: str | None = None  # the HCA that an rdma tier's bytes cross, when it is declared
 
+    def allocation_bytes(self, nbytes):
+        return pinned_allocation_bytes(nbytes) if self.name == "pinned" else nbytes
+
 
 def _disk_room(path, ceiling=math.inf, headroom=HEADROOM):
     """The bytes a directory can still take under its ceiling, with ``headroom`` of its file system left free."""
@@ -54,7 +57,7 @@ def _usable_rate(rate):
     return isinstance(rate, Real) and not isinstance(rate, bool) and math.isfinite(rate) and rate > 0
 
 
-def scratch_tiers(cap, declared, *, fits, beside=(0, 0), headroom=HEADROOM, binder=None):
+def scratch_tiers(cap, declared, *, fits, beside=(0, 0), headroom=HEADROOM, binder=None, device_max_bytes=math.inf):
     """Memory first, then each declared directory, fastest first.
 
     ``fits(cpu_bytes=, device_bytes=)`` reads the memory guard. A memory tier
@@ -70,7 +73,8 @@ def scratch_tiers(cap, declared, *, fits, beside=(0, 0), headroom=HEADROOM, bind
     device, host = beside
     def host_fits(nbytes):
         return fits(cpu_bytes=host + nbytes, device_bytes=device)
-    memory = [Tier("device", math.inf, lambda nbytes: fits(cpu_bytes=host, device_bytes=device + nbytes))]
+    memory = [Tier("device", math.inf, lambda nbytes: fits(cpu_bytes=host, device_bytes=device + nbytes),
+                   max_bytes=device_max_bytes)]
     if cap.allow_host_ram_spill:
         memory.append(Tier("pinned", math.inf, host_fits))
     def bound(d):
@@ -328,10 +332,8 @@ def planes(tiers, scope, device, stages=3, *, weighted=False):
             """The plane of ``share`` on tier ``i``, or None after its refusal is printed."""
             tier, nbytes = tiers[i], slot * len(share)
             try:
-                # A pinned slab is one pinned request, and the guard is asked for what that request holds.
-                # Live memory slabs and posix_fallocate'd disk stores are already reflected in admits(),
-                # so placed[i] enforces only the cumulative max_bytes ceiling across planes on the tier.
-                need = pinned_allocation_bytes(nbytes) if tier.name == "pinned" else nbytes
+                # Live readings include earlier allocations. Only the tier ceiling needs the running total.
+                need = tier.allocation_bytes(nbytes)
                 if not (placed[i] + need <= tier.max_bytes) or not tier.admits(need):
                     return None
                 if tier.name in MEMORY:
@@ -384,10 +386,9 @@ def planes(tiers, scope, device, stages=3, *, weighted=False):
                     else:
                         scope.push(attempt.pop_all())
                         for (i, share), plane in zip(homes, opened):
-                            nbytes, mode = slot * len(share), ""
-                            if isinstance(plane, _Disk):  # Live readings already include prior slabs and fallocated files; placed tracks max_bytes.
-                                placed[i] += nbytes
-                                mode = f" ({plane.store.io_mode} I/O)"
+                            nbytes = slot * len(share)
+                            placed[i] += tiers[i].allocation_bytes(nbytes)
+                            mode = f" ({plane.store.io_mode} I/O)" if isinstance(plane, _Disk) else ""
                             print(f"[scratch] {name} plane: {nbytes} bytes on tier {tiers[i].name}{mode}", flush=True)
                         return opened[0] if len(opened) == 1 else _Stripe(opened, [share for _, share in homes])
                 room[members.index(homes[len(opened)][0])] = 0
