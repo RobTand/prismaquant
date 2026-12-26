@@ -282,6 +282,18 @@ Do not create a bookkeeping issue just to deliver a slice.
     flags, dead compatibility shims, and replaced scoring paths once the
     strictly-better uplift lands rather than retaining toggleable legacy code.
 
+16. **One path: the auto-parallelizing fleet DAG (Rob, 2026-12-26 02:29 UTC).**
+    *"One code path is the only allowable course of action. [...] Nothing aside
+    the auto parallelizing DAG should be supported."* All campaign execution
+    runs only through the fleet DAG (`dag_graph.py`, `dag_reconciler.py` and
+    `pact_campaign_reconcile.py`): capture, probe, wire, URTQ1 encode, B2,
+    solve, export and validation. Each run writes the efficiency telemetry of
+    `dag_telemetry.py`, and no setting turns it off. Do not add or keep another
+    campaign controller, a fan-out script or a serial execution path. Add a
+    stage as nodes of the graph. Add a host through a pinned
+    `host_evidence.v1`. When `dag_efficiency_summary.json` ranks an alert, fix
+    its cause. `tests/test_single_dag_path.py` enforces this rule.
+
 ## Code design principles — Rob, 2026-09-30
 
 When two principles collide, pick the one that cuts future cost in THIS codebase.

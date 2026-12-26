@@ -175,7 +175,7 @@ The fleet metadata CLI and its dependencies remain in use.
 <!-- flux-current-start -->
 ## Current execution: stock Flux
 
-As of: 2026-12-14. Placement requires one eligible online rank per requested node (`prismaquant/flux_jobs.py:217`).
+As of: 2026-12-14. Placement requires one eligible online rank per requested node (`prismaquant/flux_jobs.py:253`).
 Source: `prismaquant/flux_jobs.py`, `prismaquant/staged_launch.py`,
 `prismaquant/tessera_campaign_rows.py`, `tools/tessera_campaign_container.py`.
 
@@ -26371,7 +26371,7 @@ integers with `world_size = tp_degree x ep_degree`, and compare the world with t
 names neither and keeps the `tp_degree` rule. Each EP group holds one TP-sharded embedding lookup: world rank `r` holds
 TP shard `r % tp` (`pact_embedding.world_shards`) in Stage 2 acceptance, gold, select, lookup prices and the binder.
 See `prismaquant/pact_campaign_gold.py:337`, `prismaquant/pact_campaign_gold.py:389`,
-`prismaquant/pact_campaign_gold.py:462`, `tools/pact_runtime_measure.py:317` and `prismaquant/pact_campaign_reconcile.py:1130`.
+`prismaquant/pact_campaign_gold.py:462`, `tools/pact_runtime_measure.py:317` and `prismaquant/pact_campaign_reconcile.py:1331`.
 The uniform control waits for its tier prices and the teacher logits. A PACT candidate also waits for its solve row.
 The report can run independently of Stage 4. Packaging still requires it.
 The controller defaults `price`, `solve`, `report` and `select` to `x86_64` with zero GPUs.
@@ -26395,7 +26395,7 @@ to equal the declared Stage 4 roster and `selected_tier` to be the tier of the s
 prices, solve and report of `selected_tier`. An untiered campaign keeps its selection request and its `selection.json` fields.
 A Stage 4 arm can set `tier`. Its prices and solve then come from that tier.
 A PACT arm with `case` in a multi-case tier waits only for its `solve[<tier>.<case>]` row.
-See `prismaquant/dag_graph.py:45`, `prismaquant/pact_campaign_reconcile.py:187` and `prismaquant/pact_campaign_select.py:95`.
+See `prismaquant/dag_graph.py:47`, `prismaquant/pact_campaign_reconcile.py:193` and `prismaquant/pact_campaign_select.py:95`.
 
 Planning refuses a PACT arm without `case` and `point_id` and a uniform arm without `uniform_endpoint`, because the
 GPU row reads them. A Stage 4 arm without `checkpoint` gets a CPU row `export-stage4[<arm>]`. The row runs the
@@ -26406,14 +26406,14 @@ after its solve row. No export waits for a report, another tier or another arm.
 The GPU row of the arm waits for its export, the teacher, Stage 2 and its prices. The GPU row of a PACT arm also reads
 the frontier and proposal of its solved point, and each arm pin must have the SHA-256 of that point's pin.
 An arm pin that differs from the export pin fails. An arm with `checkpoint` keeps the checkpoint that the recipe pins.
-See `prismaquant/pact_campaign_reconcile.py:344` and `prismaquant/pact_campaign_reconcile.py:363`.
+See `prismaquant/pact_campaign_reconcile.py:383` and `prismaquant/pact_campaign_reconcile.py:363`.
 
 CPU rows of `price`, `solve`, `report`, `export-arm` and `export-stage4` get 10 cores when the recipe sets no cores.
 This is one dl380g10 NUMA slot. The largest eligible host sets a lower limit: from live host capacity when the backend
 has it, else from the static inventory. Joins get one core.
 `tools/pact_host_stage.py` sets `PACT_SOLVE_THREADS` and `RAYON_NUM_THREADS` to the CPU count of the worker affinity
 when the environment does not set them. Flux sets that affinity from the admitted cores.
-The Flux launch environment refuses these names (`prismaquant/flux_jobs.py:334`), so the worker sets them.
+The Flux launch environment refuses these names (`prismaquant/flux_jobs.py:370`), so the worker sets them.
 A merged serving export (`merged_from`) records `output_sha256` for each part when it is sealed (Tessera
 `verify_digests`, the default, and every export before Tessera v90). An internal size-mode export records
 `output_sizes`. `require_merged_partition` accepts only the field that the seal names. It binds the export binding's
@@ -26480,8 +26480,8 @@ The controller checks every world rank and the runtime TP and EP dimensions agai
 Gold and selection take the physical `tensor_parallel` and `expert_parallel` from the plan (`serving_ranks`). Their
 product must equal the scope's `tensor_parallel` and its rank ownership, because a scope alone cannot tell TP2/EP1
 from TP1/EP2. A served runtime names `tp` and `ep`, and `matches_serving_scope` refuses another split of the same world.
-See `prismaquant/pact_campaign_reconcile.py:230`, `prismaquant/pact_campaign_reconcile.py:771`
-and `prismaquant/pact_campaign_reconcile.py:781`.
+See `prismaquant/pact_campaign_reconcile.py:236`, `prismaquant/pact_campaign_reconcile.py:939`
+and `prismaquant/pact_campaign_reconcile.py:949`.
 For file-backed tables, prepare the body source and shared proof before export.
 `prepare_table_shards` writes the table view. It hard-links only a sealed source (no write bits) on the file system of
 the view. It copies every other file in the kernel: `copy_file_range` shares blocks where the file system can, and
@@ -26501,7 +26501,7 @@ with the accepted plan, topology, Stage 1 catalog, prices, solve, report and sel
 The catalog index records its SHA-256. Verification checks that file and the same sealed revision tree.
 Revision verification still counts only TP ranks in the resident census (`prismaquant/pact_checkpoint_catalog.py:903`).
 It cannot admit a TP=1, EP=2 resident vector until it checks the full world size.
-See `prismaquant/pact_campaign_reconcile.py:119`, `prismaquant/pact_campaign_reconcile.py:918`
+See `prismaquant/pact_campaign_reconcile.py:125`, `prismaquant/pact_campaign_reconcile.py:445`
 and `prismaquant/pact_campaign_package.py:495`.
 
 `dag_identity.py` and `dag_protocol.py` define node keys and job states.
@@ -26516,8 +26516,8 @@ With live host capacity, the controller sets no default `execution.max_concurren
 The GPUs, cores, memory and exclusive leases of each host then limit admission.
 A backend without host capacity, such as `--dry-run`, keeps eight jobs and one wire slot per eligible host.
 `execution.max_concurrent` and `execution.max_concurrent_per_placement` set explicit positive limits. A recipe value is
-always checked, so `max_concurrent: null` fails.
-See `prismaquant/pact_campaign_reconcile.py:1400`.
+always checked, so `max_concurrent: null` fails. With live host capacity, `max_concurrent` must be at least two.
+See `prismaquant/pact_campaign_reconcile.py:1620`.
 
 The scheduler computes the critical path from each node to its most distant leaf.
 It adds the node's `estimated_duration_s` or `walltime_s` to the longest remaining child path.
@@ -26545,6 +26545,47 @@ on each node. If too few hosts remain, the backend releases the drains and files
 It reclaims drains by owner and attempt and keeps the drains for active or unknown submissions.
 See `eligible_hosts_for` in `prismaquant/dag_protocol.py`, `_shape` in `prismaquant/flux_jobs.py`
 and `FluxBackend.acquire_exclusive_lease` in `prismaquant/dag_flux_backend.py`.
+
+**Hosts.** `ResourceReq.per_host` states other cores or memory for one host, such as a small discrete card. The
+controller charges that amount, and the saved launch holds it. `HostCapacity.uma` states unified memory.
+`Node.colocate` names a parent whose host holds state on local storage. Such a node runs on that host, and before new
+work, so at most one chain keeps its state on a host.
+
+**Work outside the fleet.** A worker that finds a lab container or a foreign GPU process raises `HostYield`. The attempt
+ends as `HOST_YIELD` with exit 75. This uses up no retry (`max_retries` counts only `TRANSIENT_INFRA`). The host gets
+no job for `HOST_YIELD_PAUSE_S` (120 s), and another eligible host can take the node at once.
+
+**Efficiency telemetry.** Each `Reconciler` has a `DagTelemetryCollector` (`prismaquant/dag_telemetry.py`), and no
+setting turns it off. `OUT/dag_telemetry.jsonl` has one line for each lifecycle event of each attempt. The queue, start
+and end times come from the native event log. A worker writes its phases and its hardware record to
+`dag_worker_telemetry.jsonl` in its own record directory, and the controller copies them when the attempt ends.
+`OUT/dag_efficiency_summary.json` is written when a stage or the campaign ends, also after a failure. It has:
+
+- the idle gaps of each GPU host, with the seconds of `queue_wait`, `dispatch_lock_wait`, `dependency_barrier_wait` and
+  `host_lab_yield`
+- the share of queue, setup, I/O wait, compute, verification and straggler tail in each stage
+- the critical path, the load balance and the five worst stragglers
+- GPU power against its envelope, work per joule, memory peaks and the rate of each storage tier
+- alerts above the limits in `THRESHOLDS`, with the most lost seconds first
+
+Power comes from `nvidia-smi` or the amdgpu sensor on the host, never from `gpu_utilization` (`AGENTS.md` principle 13).
+A container of a PACT stage reports one compute phase, because its worker does not report smaller phases yet.
+
+**DeepSeek-V4.1.** A recipe with the schema `prismaquant.dsv41_campaign.v1` builds the graph of
+`prismaquant/pqx_dsv41_dag.py` on the same controller. Its targets are `dsv41_capture`, `dsv41_depth_gate`,
+`dsv41_encode`, `dsv41_b2_pilot` and `dsv41_b2`.
+
+- The finished capture is a read-only input. Each digest of its manifest must be 64 lowercase hex digits.
+- Only the pilot units run before the depth gate. It needs live parity of layers 10, 20, 30, 39 and of the head on a
+  Spark and on celestia. Each layer needs a dense and a MoE measurement. The limits are `2^-8`, and `2^-7` for
+  `rel_teacher_pre_down`.
+- A unit has at most 16 experts, so each encode host can take it. An added host needs `host_evidence.v1` for its exact
+  image and wheel. trixie encodes routed experts only.
+- The pool holds hard links to the accepted files. Its form is that of `pqx_b2_pool.read_pool`.
+- The release decision is an explicit input. A CPU stage proves it before the first forward job of B2.
+- `prismaquant/pqx_dsv41_workers.py` runs in the pinned container. The sweep numerics and the encoder package of the
+  capture are pinned files outside this checkout. The worker holds the expert Grams, the prices and the B2 sums. An edit
+  of these needs a new bit comparison with the capture tree.
 An internal stage tree, `plan` through `select`, carries `artifact_tree_fingerprint`: the SHA-256 of the sorted
 relative paths and exact sizes of its regular files. It reads no file body and seals nothing. The `package` and
 `verify` trees keep `artifact_tree_sha256`, which seals the tree read-only, hashes each physical file once and verifies
