@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import Path
 import re
 import subprocess
@@ -12,7 +12,7 @@ import time
 from . import flux_jobs as flux
 from .contract_checks import strict_json_loads
 from .dag_protocol import (
-    ExclusiveLease, FailureClass, HostCapacity, JobSpec, JobState, JobStatus, LeasePool, SubmissionId, SubmissionRecord,
+    AdmissionHold, ExclusiveLease, FailureClass, HostCapacity, JobSpec, JobState, JobStatus, LeasePool, SubmissionId, SubmissionRecord,
     RETRYABLE, check, eligible_hosts_for, placement_hosts_for,
 )
 from .dag_telemetry import attempt_evidence
@@ -137,39 +137,55 @@ class GpuAdmission:
         return cls(*paths, age, frozenset((*sparks, *hosts, *_SPARKS)))
 
     def verify(self, hosts, exclusive, clock, fleet_sparks=(), *, booked_gib=0, drained=()):
-        """Read both live files for each GPU submission. A timestamp can lead this clock by one second."""
+        """Check both files before reporting a temporary hold. A corrupt sample stops the controller."""
+        holds = []
         try:
             line = read_document(self.io_gate, 4096)[0].decode()
-            verdict = re.fullmatch(r"GO[ \t]+([0-9]+(?:\.[0-9]+)?)(?:[ \t]+[^\s=]+=[^\s]+)*[ \t]*\n?", line)
-            check.require(verdict, "IO-GATE must be GO with an epoch")
+            verdict = re.fullmatch(r"(GO|WAIT|HOLD)[ \t]+([0-9]+(?:\.[0-9]+)?)(?:[ \t]+[^\s=]+=[^\s]+)*[ \t]*\n?", line)
+            check.require(verdict, "IO-GATE needs a verdict and an epoch")
+            keys = [field.partition("=")[0] for field in line.split()[2:]]
+            check.require(len(keys) == len(set(keys)), "duplicate IO-GATE field")
+            if verdict[1] != "GO":
+                holds.append(f"IO-GATE is {verdict[1]}")
             raw = read_document(self.admission, 1 << 20)[0]
             doc = check.mapping(strict_json_loads(raw, duplicate=lambda k: ValueError(f"duplicate field {k}"),
                                                   constant=lambda k: ValueError(f"invalid number {k}")), where="ADMISSION")
             now = clock()
-            for name, epoch in (("IO-GATE", float(verdict[1])), ("ADMISSION", doc.get("epoch"))):
-                check.require(type(epoch) in (int, float) and now - self.max_age_s <= epoch <= now + 1,
-                              f"{name} timestamp missing, stale or in the future")
+            for name, epoch in (("IO-GATE", float(verdict[2])), ("ADMISSION", doc.get("epoch"))):
+                check.require(type(epoch) in (int, float) and 0 <= epoch <= now + 1, f"{name} timestamp missing, invalid or in the future")
+                if epoch < now - self.max_age_s:
+                    holds.append(f"{name} is stale")
             gate = check.mapping(doc.get("io_gate"), where="ADMISSION.io_gate")
-            check.require(gate.get("ok") is True and gate.get("fresh") is True and gate.get("verdict") == "GO",
-                          "ADMISSION.io_gate must be fresh and GO")
+            check.require(type(gate.get("ok")) is bool and type(gate.get("fresh")) is bool
+                          and gate.get("verdict") in ("GO", "WAIT", "HOLD", "MISSING"), "invalid ADMISSION.io_gate")
+            if not (gate["ok"] and gate["fresh"] and gate["verdict"] == "GO"):
+                holds.append("ADMISSION.io_gate must be fresh and GO")
             rows = check.mapping(doc.get("per_spark"), where="ADMISSION.per_spark")
+            overflow = check.mapping(doc.get("cpu_overflow", {}), where="cpu_overflow")
+            for host, sample in check.mapping(overflow.get("fv1e", {}), where="fv1e").items():
+                check.mapping(sample, where=f"fv1e.{host}")
+                for field in ("ecores_free", "ecores_gib_free"):
+                    check.integer(sample.get(field), where=f"fv1e.{host}.{field}", minimum=0)
             for host in hosts:
                 if host not in self.sparks and host not in fleet_sparks and host not in rows:
                     continue
                 row = check.mapping(rows.get(host), where=f"ADMISSION.per_spark.{host}")
-                external = row.get("external_gpu_count")
-                admitted = (row.get("admit_exclusive") is True and row.get("gate_state") == "OPEN"
-                            if exclusive else row.get("admit_shared") is True)
-                check.require(type(external) is int and external == 0 and row.get("throttled") is False and admitted,
-                              f"GPU admission refused on {host}")
-                if booked_gib > _SPARK_SHARED_GIB:
-                    overflow = check.mapping(doc.get("cpu_overflow"), where="fv1e CPU overflow")
-                    e = check.mapping(check.mapping(overflow.get("fv1e"), where="fv1e").get(host), where=f"fv1e.{host}")
-                    # The lease owner checked the drain reason and running jobs. Free cores alone cannot prove a drain.
-                    check.require(host in drained and e.get("ecores_free") == 9 and e.get("ecores_gib_free") == 72,
-                                  f"fv1e on {host} must be drained and empty above {_SPARK_SHARED_GIB} GiB")
+                flag = "admit_exclusive" if exclusive else "admit_shared"
+                check.require(type(row.get("ok")) is bool, f"invalid telemetry status on {host}")
+                if row["ok"]:  # The watcher emits null counts and throttling when telemetry is unavailable.
+                    check.integer(row.get("external_gpu_count"), where=f"{host}.external_gpu_count", minimum=0)
+                    check.require(type(row.get("throttled")) is bool and type(row.get(flag)) is bool
+                                  and (exclusive or isinstance(row.get("gate_state"), str)), f"invalid GPU admission on {host}")
+                if not (row["ok"] and row[flag] and (exclusive or row["gate_state"] == "OPEN")
+                        and row["external_gpu_count"] == 0 and not row["throttled"]):
+                    holds.append(f"GPU admission refused on {host}")
+                # sched-now=free can report zero after a drain. The lease owner checked the drain and running jobs.
+                if booked_gib > _SPARK_SHARED_GIB and host not in drained:
+                    holds.append(f"fv1e on {host} must be drained and empty above {_SPARK_SHARED_GIB} GiB")
         except (OSError, ValueError) as exc:
             raise ValueError(f"GPU preflight failed: {exc}") from exc
+        if holds:
+            raise AdmissionHold("GPU preflight holds: " + ", ".join(holds))
 
 
 class FluxBackend:
@@ -305,7 +321,26 @@ class FluxBackend:
         dependencies = [] if spec.operation else [self._saved(sid) for sid in after]
         flux.validate_launch(saved, source=self._source, **self._settings(spec, dependencies, hosts))
 
+    def admit(self, spec, hosts, lease):
+        """Check the selected hosts before intent publication. Bind the check to this launch."""
+        req = spec.resource_req.on(hosts[0])
+        if not req.gpus or not self.admission:
+            return self.submit
+        sparks = _pool_hosts(self._capacities, "gb10")
+        exclusive = bool(req.exclusive) or any(self._capacities[h].shares_per_gpu * req.gpus >= 4 for h in hosts)
+        try:
+            self.admission.verify(hosts, exclusive, self.clock, sparks, booked_gib=req.memory_gib,
+                                  drained=lease.leased_hosts if lease else ())
+        except ValueError:
+            if lease:
+                self._release_drains(self._owned_entries(spec.node_key))
+            raise
+        return partial(self._submit, admitted=(spec.node_key, tuple(hosts), req.gpus, req.memory_gib, req.exclusive))
+
     def submit(self, spec: JobSpec, *, after: Sequence[SubmissionId]) -> SubmissionRecord:
+        return self._submit(spec, after=after, admitted=None)
+
+    def _submit(self, spec, *, after, admitted):
         key, req = spec.node_key, spec.resource_req
         check.require(tuple(sid.split("/")[0] for sid in after) == spec.after_keys, "wrong dependencies")
         # The controller has already accepted these artifacts. Only standalone jobs need native edges.
@@ -332,14 +367,8 @@ class FluxBackend:
         if req.gpus and self.admission:
             placement = settings["resources"].placement
             targets = placement[5:].split(",") if placement.startswith("host:") else placement_hosts_for(req, self._capacities)
-            try:
-                exclusive = req.exclusive or (spec.operation or "").startswith("dsv41_") and settings["resources"].gpus == 4
-                self.admission.verify(targets, exclusive, self.clock, _pool_hosts(self._capacities, "gb10"),
-                                      booked_gib=req.memory_gib, drained=lease.leased_hosts if lease else ())
-            except ValueError:
-                if lease:
-                    self._release_drains(self._owned_entries(key))
-                raise
+            if admitted != (key, tuple(targets), req.gpus, req.memory_gib, req.exclusive):
+                self.admit(spec, targets, lease)
         directory = self.records / key / str(spec.attempt)
         if directory.exists() and self._unsubmitted(directory):
             # The owner holds the controller lock. Keep the interrupted launch for diagnosis.

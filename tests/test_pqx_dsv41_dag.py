@@ -16,7 +16,7 @@ import pytest
 
 from prismaquant import dag_flux_backend as adapter, dag_reconciler, dag_telemetry as tel, flux_jobs as flux
 from prismaquant import pact_campaign_reconcile as controller, pqx_dsv41_dag as D, pqx_dsv41_workers as K
-from prismaquant.dag_protocol import HOST_YIELD_PAUSE_S, HostYield
+from prismaquant.dag_protocol import HOST_YIELD_PAUSE_S, AdmissionHold, HostYield
 from prismaquant.urtq_names import format_urtq_name
 from prismaquant.urtq_spec import urtq_linear_bytes
 
@@ -114,6 +114,10 @@ def world(tmp_path):
     memory["encode"].update(celestia=bounds(24, 12), trixie=bounds(10, 9))
     memory["parity"]["celestia"] = bounds(18, 12)
     execution = dict(python="/usr/bin/python3", resources=dict(output_bytes=1 << 20, filesystem=str(tmp_path)), host_eligibility=admitted, max_retries=0, memory_bounds=memory)
+    execution.update(io_gate_path="gate", admission_path="admit", gate_max_age_s=7200)
+    (tmp_path / "gate").write_text("GO 1000000")
+    row = dict(ok=True, admit_exclusive=True, admit_shared=False, gate_state="BACKOFF", external_gpu_count=0, throttled=False)
+    put(tmp_path / "admit", dict(epoch=1000000, io_gate=dict(ok=True, fresh=True, verdict="GO"), per_spark=dict.fromkeys(SPARKS, row)))
 
     def recipe(b2=None, **changes):
         docs = dict(pins={k: v for k, v in pins.items() if k != "numerics_sha256"}, runtime=runtime, encode=encode, execution=execution) | changes | ({"b2": b2} if b2 else {})
@@ -299,19 +303,22 @@ def test_live_fv1e_gate_needs_owned_drain_and_empty_host(tmp_path):
     gate = adapter.GpuAdmission(tmp_path / "io", tmp_path / "admit", 60, frozenset(SPARKS))
     gate.io_gate.write_text("GO 10")
     doc = dict(epoch=10, io_gate=dict(ok=True, fresh=True, verdict="GO"),
-               per_spark=dict(sparky=dict(gate_state="OPEN", admit_exclusive=True, external_gpu_count=0, throttled=False)))
+               per_spark=dict(sparky=dict(ok=True, gate_state="BACKOFF", admit_exclusive=True, external_gpu_count=0, throttled=False)))
     verify = lambda size, hosts=(): gate.verify(["sparky"], True, lambda: 10, booked_gib=size, drained=hosts)
     put(gate.admission, doc)
     verify(36)
-    with pytest.raises(ValueError, match="fv1e"):
-        verify(37, SPARKS)
+    verify(37, SPARKS)
     free = dict(ecores_free=9, ecores_gib_free=72)
-    for row, hosts in ((free, ()), (free, ("sparklina",)), (dict(free, ecores_free=8), SPARKS), (dict(free, ecores_gib_free=71), SPARKS)):
+    for row in (free, dict(ecores_free=8, ecores_gib_free=64), dict(ecores_free=0, ecores_gib_free=0)):
         put(gate.admission, dict(doc, cpu_overflow=dict(fv1e=dict(sparky=row))))
-        with pytest.raises(ValueError, match="drained and empty"):
-            verify(37, hosts)
-    put(gate.admission, dict(doc, cpu_overflow=dict(fv1e=dict(sparky=free))))
-    verify(108, ("sparky",))
+        verify(108, ("sparky",))
+        for hosts in ((), ("sparklina",)):
+            with pytest.raises(AdmissionHold, match="drained and empty"):
+                verify(37, hosts)
+    for bad in (None, {"sparky": {}}, {"sparky": dict(free, ecores_free=False)}):
+        put(gate.admission, dict(doc, cpu_overflow=dict(fv1e=bad)))
+        with pytest.raises(ValueError, match="GPU preflight failed.*fv1e"):
+            verify(37, SPARKS)
 
 
 def keys(graph, accepted):
@@ -1108,27 +1115,38 @@ def test_only_a_host_without_other_work_uses_up_a_retry(world, broker, monkeypat
 
 
 @pytest.mark.parametrize("change", [
-    dict(io_gate_path="gate"), dict(admission_path="doc"), dict(gate_max_age_s=1),
+    {}, dict(io_gate_path="gate"), dict(admission_path="doc"), dict(gate_max_age_s=1),
     dict(io_gate_path="a", admission_path="b", gate_max_age_s=False),
     dict(io_gate_path="a", admission_path="b", gate_max_age_s=0),
     dict(io_gate_path="a", admission_path="b", gated_spark_hosts="sparky"),
 ])
 def test_an_incomplete_gpu_gate_refuses_the_recipe(world, change):
+    execution = {k: v for k, v in world.execution.items() if k not in ("io_gate_path", "admission_path", "gate_max_age_s")}
+    assert D.recipe(world.recipe(execution=execution), "dsv41_capture")[1]["gpu_admission"] is None
     with pytest.raises(ValueError, match="io_gate_path|admission_path|gate_max_age_s|gated_spark_hosts"):
-        D.recipe(world.recipe(execution=world.execution | change), "dsv41_encode")
+        D.recipe(world.recipe(execution=execution | change), "dsv41_encode")
 
 
-def test_recipe_checks_live_gates_before_gpu_work_and_recovers(world, broker):
-    world.execution.update(io_gate_path="gate", admission_path="admit", gate_max_age_s=7200, host_yield_threshold=1)
-    (world.tmp / "gate").write_text(f"HOLD {broker.now}")
-    with pytest.raises(ValueError, match="GPU preflight failed"):
-        campaign(world, broker, "dsv41_depth_gate")
-    assert broker.jobs and not any(j["gpu"] for j in broker.jobs.values())
-    (world.tmp / "gate").write_text(f"GO {broker.now}")
-    row = dict(admit_exclusive=True, gate_state="OPEN", external_gpu_count=0, throttled=False)
-    put(world.tmp / "admit", dict(epoch=broker.now, io_gate=dict(ok=True, fresh=True, verdict="GO"),
-                                  per_spark={h: row for h in SPARKS}))
+def test_recipe_checks_live_gates_before_gpu_work_and_recovers(world, broker, monkeypatch):
+    world.execution.update(host_yield_threshold=1)
+    gate = world.tmp / "gate"
+    gate.write_text(f"WAIT {broker.now}")
+    waits = []
+
+    def reopen(seconds):
+        status = D.read(world.tmp / "out/status.json")
+        if any("IO-GATE is WAIT" in w for w in status["waiting"].values()):
+            assert broker.jobs and not any(j["gpu"] for j in broker.jobs.values()) and not broker.drains
+            assert set(status["attempts"]) == {"dsv41_capture"}
+            assert len(list((world.tmp / "records/pins/intents").glob("*.json"))) == 1
+            assert not list((world.tmp / "out/objects").glob("*/request-1.json"))
+            waits.append(seconds)
+            gate.write_text(f"GO {broker.now}")
+        broker.sleep(seconds)
+
+    monkeypatch.setattr(controller.time, "sleep", reopen)
     assert campaign(world, broker, "dsv41_encode")["exit_code"] == 0
+    assert len(waits) == 1 and 0 < waits[0] <= 15 and not broker.drains
     summary = D.read(world.tmp / "out" / tel.SUMMARY_FILE)
     assert summary["thresholds"]["host_yield_count"] == 1
     assert any(a["metric"] == "host_yield_count" and a["host"] == "trixie" for a in summary["alerts"])

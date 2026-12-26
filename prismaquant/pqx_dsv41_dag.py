@@ -926,6 +926,7 @@ def recipe(path, until):
     pins = docs["pins"]
     sparks = (host for host, policy in pins["fleet"].items() if policy["kind"] == "spark")
     docs["gpu_admission"] = GpuAdmission.from_execution(docs["execution"], Path(path).parent, sparks)
+    need(until == "dsv41_capture" or docs["gpu_admission"] is not None, "GPU stages require io_gate_path and admission_path")
     pins["numerics_sha256"] = check.sha256(docs["runtime"]["numerics_sha256"], where="numerics_sha256")
     limits = {k: pins["parity"][k] for k in ("rel_m1", "rel_m32", "rel_post_down", "rel_teacher_pre_down")}
     need(limits == dict(rel_m1=2 ** -8, rel_m32=2 ** -8, rel_post_down=2 ** -8, rel_teacher_pre_down=2 ** -7), f"the parity limits are not the approved BF16 limits: {limits}")

@@ -13,7 +13,7 @@ import time
 
 from .dag_graph import CampaignGraph
 from .dag_protocol import (
-    HOST_YIELD_PAUSE_S, RETRYABLE, DiskUsage, ExclusiveLease, FailureClass, JobBackend, JobSpec, JobState, JobStatus, LeasePool,
+    HOST_YIELD_PAUSE_S, RETRYABLE, AdmissionHold, DiskUsage, ExclusiveLease, FailureClass, JobBackend, JobSpec, JobState, JobStatus, LeasePool,
     ResourceReq, SubmissionRecord, check, eligible_hosts_for, host_cohorts, placement_limits,
 )
 from .dag_telemetry import HOST_YIELD_THRESHOLD, DagTelemetryCollector
@@ -137,7 +137,7 @@ class CampaignStatus:
     coverage: dict = field(default_factory=dict)
     watched: tuple = ()  # Every live submission of this controller. Its end can change what may run next.
     hosts: dict = field(default_factory=dict)
-    retry_after_s: float | None = None  # A host that yielded gets work again after this time.
+    retry_after_s: float | None = None
 
     @property
     def replan_needed(self):
@@ -601,9 +601,17 @@ class Reconciler:
                 result.waiting_for_lease |= external_wait
                 continue
             chosen, lease = assignment
+            submit = self.backend.submit
+            if chosen and hasattr(self.backend, "admit"):
+                try:
+                    submit = self.backend.admit(bound.spec, chosen, lease) or submit
+                except AdmissionHold as held:
+                    result.waiting[name], result.waiting_for_lease = str(held), True
+                    result.retry_after_s = min(5, result.retry_after_s or 5)
+                    continue
             if capacities:
                 fleet.charge(req, chosen, key)
-            self._submit(result, name, prior, claims, lease, chosen, bool(capacities))
+            self._submit(result, name, prior, claims, lease, chosen, bool(capacities), submit)
             fleet.active[req.placement] += 1
             slots -= 1
         return result
@@ -644,7 +652,7 @@ class Reconciler:
             ready.append(((home is None, -weights[name], -durations[name], len(hosts), index), name, hosts))
         return ((name, hosts) for _, name, hosts in sorted(ready))
 
-    def _submit(self, result, name, prior, claims, lease, chosen, pin_hosts):
+    def _submit(self, result, name, prior, claims, lease, chosen, pin_hosts, submit):
         bound = result.bound[name]
         key, req = bound.spec.node_key, bound.spec.resource_req
         history = (*prior.previous, prior.submission_id) if prior else ()
@@ -660,7 +668,7 @@ class Reconciler:
         dispatch.publish_request()
         self.ledger.record(intent, _UNKNOWN, claims)
         try:
-            record = self.backend.submit(spec, after=after)
+            record = submit(spec, after=after)
         except (TimeoutError, ConnectionError):
             record = intent
         check.require((record.node_key, record.previous) == (key, history), "wrong submission")

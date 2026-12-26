@@ -21,7 +21,7 @@ import pytest
 from prismaquant import dag_flux_backend as adapter, flux_jobs as flux, pact_campaign_io as pio
 from prismaquant import pact_campaign_jobs as jobs, pact_campaign_reconcile as controller, tessera_campaign_rows as rows
 from prismaquant.dag_graph import CampaignGraph, Node, _pact_edges
-from prismaquant.dag_protocol import DiskUsage, FailureClass, JobSpec, JobState, JobStatus, ResourceReq, SubmissionRecord
+from prismaquant.dag_protocol import AdmissionHold, DiskUsage, FailureClass, JobSpec, JobState, JobStatus, ResourceReq, SubmissionRecord
 from prismaquant.dag_reconciler import ControllerLedger, Reconciler
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from prismaquant.pact_shard_planner import BUILTIN_FLEET, HOST_ROLES, HostEnvelope, LayerCostProfile
@@ -2235,7 +2235,7 @@ def test_attempt_requests_publish_once(tmp_path):
 def gpu_gate(tmp_path, native):
     config = dict(io_gate_path="IO-GATE", admission_path="ADMISSION.json")
     gate = adapter.GpuAdmission.from_execution(config, tmp_path)
-    row = dict(admit_shared=True, admit_exclusive=True, external_gpu_count=0, throttled=False, gate_state="OPEN")
+    row = dict(ok=True, admit_shared=True, admit_exclusive=True, external_gpu_count=0, throttled=False, gate_state="OPEN")
     doc = dict(epoch=1000, io_gate=dict(ok=True, fresh=True, verdict="GO"), per_spark=dict(sparky=row, sparklina=dict(row)))
     gate.io_gate.write_text("GO 940 io_state=OK fluxjobs_io=0\n")
     gate.admission.write_text(json.dumps(doc))
@@ -2245,26 +2245,27 @@ def gpu_gate(tmp_path, native):
 
 
 @pytest.mark.parametrize("file,raw", [
-    ("io_gate", None), ("io_gate", "HOLD 1000"), ("io_gate", "GO nan"), ("io_gate", "GO 1000\nSTOP 1000"),
-    ("io_gate", "GO 939.999"), ("io_gate", "GO 1001.01"), ("io_gate", "GO 1000 broken"),
+    ("io_gate", None), ("io_gate", "WAIT 1002"), ("io_gate", "GO nan"), ("io_gate", "GO 1000\nSTOP 1000"),
+    ("io_gate", "STOP 1000"), ("io_gate", "GO 1001.01"), ("io_gate", "GO 1000 broken"), ("io_gate", "GO 1000 x=1 x=2"),
     ("admission", None), ("admission", "{"), ("admission", "[]"), ("admission", '{"epoch": 1000, "epoch": 1000}'),
 ])
 def test_bad_gate_never_submits_a_gpu_job(gpu_gate, file, raw):
     g = gpu_gate
     path = getattr(g.gate, file)
     path.unlink() if raw is None else path.write_text(raw)
-    with pytest.raises(ValueError, match="GPU preflight failed"):
+    with pytest.raises(ValueError, match="GPU preflight failed") as err:
         g.backend.submit(g.task, after=())
+    assert not isinstance(err.value, AdmissionHold)
     assert not g.calls and g.backend.reconcile(g.task.node_key) is None
     assert g.backend.submit(JobSpec("b" * 64, ("cpu",)), after=()).submission_id and len(g.calls) == 1
 
 
 @pytest.mark.parametrize("field,value", [
-    ("epoch", 939), ("epoch", 1002), ("epoch", True), ("epoch", "1000"), ("epoch", float("nan")),
-    ("io_gate.ok", 1), ("io_gate.fresh", False), ("io_gate.verdict", "STOP"), ("io_gate", None),
-    ("per_spark", {}), ("per_spark.sparky", None), ("per_spark.sparky.external_gpu_count", 1),
-    ("per_spark.sparky.external_gpu_count", False), ("per_spark.sparky.throttled", True),
-    ("per_spark.sparky.throttled", 0), ("per_spark.sparky.admit_shared", 1),
+    ("epoch", 1002), ("epoch", True), ("epoch", "1000"), ("epoch", float("nan")),
+    ("io_gate.ok", 1), ("io_gate.verdict", "STOP"), ("io_gate", None),
+    ("per_spark", {}), ("per_spark.sparky", None), ("per_spark.sparky.external_gpu_count", -1),
+    ("per_spark.sparky.external_gpu_count", False), ("per_spark.sparky.ok", 1),
+    ("per_spark.sparky.throttled", 0), ("per_spark.sparky.admit_exclusive", 1),
 ])
 def test_unadmitted_spark_never_reaches_the_broker(gpu_gate, field, value):
     g = gpu_gate
@@ -2273,27 +2274,64 @@ def test_unadmitted_spark_never_reaches_the_broker(gpu_gate, field, value):
         entry = entry[k]
     entry[keys[-1]] = value
     g.gate.admission.write_text(json.dumps(g.doc))
-    with pytest.raises(ValueError, match="GPU preflight failed"):
+    with pytest.raises(ValueError, match="GPU preflight failed") as err:
         g.backend.submit(g.task, after=())
+    assert not isinstance(err.value, AdmissionHold)
     assert not g.calls
+
+
+@pytest.mark.parametrize("line,doc,row", [
+    ("HOLD 1000", {}, {}), ("WAIT 1000", {}, {}), ("GO 939.999", {}, {}), ("GO 1000", dict(epoch=939), {}),
+    ("GO 1000", dict(io_gate=dict(ok=False, fresh=False, verdict="GO")), {}),
+    ("GO 1000", dict(io_gate=dict(ok=False, fresh=True, verdict="WAIT")), {}),
+    ("GO 1000", {}, dict(ok=False, external_gpu_count=None, throttled=None)),
+    ("GO 1000", {}, dict(external_gpu_count=1)), ("GO 1000", {}, dict(throttled=True)),
+    ("GO 1000", {}, dict(admit_exclusive=False, admit_shared=True)),
+])
+def test_four_share_wire_waits_before_intent_and_direct_submit(gpu_gate, tmp_path, line, doc, row):
+    g = gpu_gate
+    task = replace(g.task, operation="wire")
+    g.gate.io_gate.write_text(line)
+    g.row.update(row)
+    g.gate.admission.write_text(json.dumps(g.doc | doc))
+    with pytest.raises(AdmissionHold):
+        g.backend.submit(task, after=())
+    graph = CampaignGraph(dict(wire=Node(task.argv, resource_req=task.resource_req)))
+    with closing(ControllerLedger(tmp_path / "db")) as ledger:
+        run = Reconciler(graph, g.backend, ledger, g.backend.records / "pins")
+        status = run.reconcile()
+        assert status.waiting_for_lease and 0 < status.retry_after_s <= 15 and "GPU preflight" in status.waiting["wire"]
+        assert not g.calls and not status.records and not list(run.intents.iterdir())
+        assert not ledger.db.execute("SELECT * FROM attempts").fetchall()
+
+
+def test_native_gpu_graph_requires_both_gate_paths(tmp_path, monkeypatch, native):
+    from tests.test_pact_campaign_run_cli import recipe
+
+    spec, out = recipe(tmp_path)
+    graph = CampaignGraph(dict(wire=Node(("wire",), resource_req=ResourceReq(gpus=1))))
+    monkeypatch.setattr(controller, "_graph", lambda *_: graph)
+    with pytest.raises(ValueError, match="live GPU campaigns require io_gate_path and admission_path"):
+        controller.run_campaign(spec, out, until="capture", records=tmp_path / "records")
+    assert not native.calls
 
 
 def test_gate_checks_every_target_and_only_the_requested_access(gpu_gate, tmp_path):
     g = gpu_gate
     g.doc["epoch"] = 1001
-    g.row.update(gate_state="CLOSED", admit_exclusive=False)
+    g.row.update(admit_exclusive=False)
     g.gate.admission.write_text(json.dumps(g.doc))
     g.gate.verify(["sparky", "celestia"], False, lambda: 1000)
-    for change in (dict(admit_exclusive=True), dict(admit_exclusive=False, gate_state="OPEN")):
+    with pytest.raises(AdmissionHold, match="refused on sparky"):
+        g.gate.verify(["sparklina", "sparky"], True, lambda: 1000)
+    for change in (dict(admit_exclusive=True, gate_state="BACKOFF"), dict(admit_shared=False, gate_state="OPEN")):
         g.row.update(change)
         g.gate.admission.write_text(json.dumps(g.doc))
-        with pytest.raises(ValueError, match="refused on sparky"):
-            g.gate.verify(["sparklina", "sparky"], True, lambda: 1000)
-    g.row.update(admit_exclusive=True, admit_shared=False)
-    g.gate.admission.write_text(json.dumps(g.doc))
-    g.gate.verify(["sparklina", "sparky"], True, lambda: 1000)
+        with pytest.raises(AdmissionHold, match="refused on sparky"):
+            g.gate.verify(["sparklina", "sparky"], False, lambda: 1000)
+        g.gate.verify(["sparklina", "sparky"], True, lambda: 1000)
     strict = adapter.GpuAdmission.from_execution(g.config | dict(gate_max_age_s=1, gated_spark_hosts=["spark3"]), tmp_path)
-    with pytest.raises(ValueError, match="stale"):
+    with pytest.raises(AdmissionHold, match="stale"):
         strict.verify(["sparklina"], True, lambda: 1000)
     g.gate.io_gate.write_text("GO 999")
     with pytest.raises(ValueError, match="spark3"):
@@ -2306,7 +2344,7 @@ def test_refused_exclusive_gate_releases_both_spark_leases(gpu_gate, drains):
     g.row["admit_exclusive"] = False
     g.gate.admission.write_text(json.dumps(g.doc))
     req = ResourceReq(gpus=1, nodes=2, placement="aarch64", exclusive="gb10")
-    with pytest.raises(ValueError, match="refused on sparky"):
+    with pytest.raises(AdmissionHold, match="refused on sparky"):
         g.backend.submit(replace(g.task, resource_req=req), after=())
     assert not g.calls and not drains and not g.backend.lease_owners()
     g.row["admit_exclusive"] = True

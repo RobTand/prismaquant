@@ -81,6 +81,10 @@ class HostCapacity:
                       "expected unique exclusive pools")
 
 
+class AdmissionHold(BlockingIOError, ValueError):
+    """Fleet data is valid, but the job must wait for a new sample."""
+
+
 class LeasePool(str):
     """Carry the width and candidate hosts through the three-argument reservation call."""
 

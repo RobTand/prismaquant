@@ -1742,6 +1742,8 @@ def run_campaign(spec, out, *, until=None, dry_run=False, backend=None, ledger=L
         limits["host_yield_threshold"] = check.integer(profile["host_yield_threshold"], where="host_yield_threshold", minimum=1)
     require(profile.get("commit", source) == source, "different source checkout")
     graph = build(docs, out, until, capacities)
+    if native and any(node.resource_req.gpus for node in graph.nodes.values()):
+        require(admission is not None, "live GPU campaigns require io_gate_path and admission_path in execution.json")
     nodes = {n: dict(after=node.after, resources=asdict(node.resource_req)) for n, node in graph.nodes.items()}
     plan = dict(schema="prismaquant.pact_status.v1", recipe=bytes_sha256hex(raw), target=until, source=source,
                 targets=list(targets[:targets.index(until) + 1]), nodes=nodes, limits=limits)
@@ -1800,9 +1802,10 @@ def _await_change(backend, watched, seen=None, retry_after_s=None):
     Return the watched jobs after a wake. If the next call has the same jobs (``seen``), that wake changed nothing: pause
     after the next one, so that false wakes cannot become a busy loop.
     """
-    woken = watched and hasattr(backend, "wait") and backend.wait(watched, RECONCILE_FALLBACK_S)
+    timeout = min(RECONCILE_FALLBACK_S, retry_after_s or RECONCILE_FALLBACK_S)
+    woken = watched and hasattr(backend, "wait") and backend.wait(watched, timeout)
     if not watched and retry_after_s:
-        time.sleep(retry_after_s)  # Only a host that yielded can take work, and not before this time.
+        time.sleep(retry_after_s)
     elif not woken or watched == seen:
         time.sleep(1)  # Also the pace after a watcher fault, a fallback, or with nothing to watch.
     return watched if woken else None

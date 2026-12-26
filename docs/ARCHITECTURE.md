@@ -26555,19 +26555,20 @@ controller charges that amount, and the saved launch holds it. `HostCapacity.uma
 `Node.colocate` names a parent whose host holds state on local storage. Such a node runs on that host, and before new
 work, so at most one chain keeps its state on a host.
 
-**GPU admission.** Both recipe families use the same Flux backend. To check live admission, set
-`execution.io_gate_path` and `execution.admission_path` together. Relative paths start at the recipe directory.
-With no gate settings the backend keeps the existing submission policy. CPU jobs do not read these files.
-Before each new GPU submission, `GpuAdmission.verify` checks the selected hosts. Missing, unreadable, malformed
-or stale data stops submission. An exclusive job then releases its drains.
+**GPU admission.** Live Flux campaigns with GPU nodes require `execution.io_gate_path` and `execution.admission_path`.
+DSV4.1 requires both paths at plan time for all targets after capture. Relative paths start at the recipe directory.
+CPU jobs and recovery of existing attempts do not read these files. Before the controller writes a GPU attempt,
+`GpuAdmission.verify` checks the selected hosts. Missing, unreadable, malformed or future data stops the run.
+On a temporary hold, the backend releases the drains. The controller continues other work and checks again.
 
-- `IO-GATE` must start with `GO` and a Unix timestamp. Only optional `key=value` fields may follow.
+- `IO-GATE` starts with `GO`, `WAIT` or `HOLD` and a Unix timestamp. Only optional `key=value` fields may follow.
+  A stale sample or a verdict other than `GO` holds the job.
 - The `epoch` in `ADMISSION.json` and the gate timestamp must each be at most `execution.gate_max_age_s` seconds old
   (default 60) and at most one second ahead. The JSON `io_gate` must have `ok` and `fresh` true and `verdict` equal to `GO`.
 - Each Spark in the fleet, the DSV4.1 pins or `execution.gated_spark_hosts` needs a `per_spark` entry when selected.
-  The same checks apply to any selected host listed in `per_spark`. Require `external_gpu_count` of zero and
-  `throttled` false. A shared job needs `admit_shared` true. An exclusive job needs `admit_exclusive` true and
-  `gate_state` equal to `OPEN` on every selected Spark.
+  The same checks apply to any selected host listed in `per_spark`. Require `ok` true, `external_gpu_count` of zero
+  and `throttled` false. A shared job needs `admit_shared` true and `gate_state` equal to `OPEN`.
+  An exclusive lease or four Spark shares require `admit_exclusive` true. The shared gate can still be in `BACKOFF`.
 
 **Work outside the fleet.** A worker that finds a lab container or a foreign GPU process raises `HostYield`. The attempt
 ends as `HOST_YIELD` with exit 75. This uses up no retry (`max_retries` counts only `TRANSIENT_INFRA`). The host gets
@@ -26650,7 +26651,7 @@ The node key includes the worker digest. Use a fresh plan, depth receipt and poo
 - A Spark books `ceil((H + U) / 2^30)` GiB. H must be below 91 GiB. The booking must be at most 108 GiB.
   One physical GPU in the request reserves all four Flux shares (`gpu=4`). Live admission requires exclusive access.
   Above 36 GiB the backend must own the fv1e drain and verify that no job runs there.
-  With live admission, `cpu_overflow.fv1e[host]` must also report all 9 cores and 72 GiB free.
+  The watcher can report zero schedulable cores and memory after a drain. Its cached counts do not establish ownership.
 - A discrete host books `ceil(H / 2^30)` GiB and one GPU share. It checks VRAM separately against U.
   CPU stages use `resources.memory_gib` (default 8 GiB). Local state removal uses `drop_memory_gib` (default 2 GiB).
 - The worker reads cgroup v2 `memory.peak` and the `file` field of `memory.stat`. The file pages already count in the peak.
