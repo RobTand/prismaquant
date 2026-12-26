@@ -74,16 +74,10 @@ def memory_sample(budget, rss, gpu, cgroup_root=None):
                 combined_bytes=peak + (gpu if budget["unified"] else 0), booked_gib=budget["booked_gib"])
 
 
-def gpu_budget(spec):
-    op = spec["op"]
-    shape = D.encode_shape(spec["unit"]) if op == "encode" else D.b2_shape(spec["part"]) if op == "b2" else "parity"
-    return spec["budgets"][shape][spec["host"]["name"]]
-
-
 def gpu_memory(spec, common, reserved=0):
     _, gpu, _, rss = common.C.live_memory()
-    budget = gpu_budget(spec)
-    return D.check_memory(memory_sample(budget, rss, max(gpu, reserved)), budget)
+    budget = spec["budget"]
+    return dict(D.check_memory(memory_sample(budget, rss, max(gpu, reserved)), budget), budget=budget)
 
 
 def execute(spec, output, telemetry):
@@ -92,7 +86,7 @@ def execute(spec, output, telemetry):
         output.mkdir(parents=True)
         with telemetry.span("compute"):
             D.CPU[spec["op"]](spec, output)
-        budget = spec["cpu_budget"]
+        budget = spec["budget"]
         sample = memory_sample(budget, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024, 0)
         telemetry.event("hardware", **sample, peak_rss_bytes=sample["rss_bytes"])
         D.check_memory(sample, budget)
@@ -156,7 +150,7 @@ def launch(spec, output, telemetry, run=subprocess.run, start=subprocess.Popen):
     host, scratch = spec["host"], Path(os.environ["TMPDIR"])
     if spec["op"] == "encode":
         D.admits(spec["policy"], host["name"], "encode", spec["unit"]["kind"], spec["unit"]["experts"])
-    if host.get("lab") and (why := lab_work(host["memory_gib"], run)):
+    if host.get("lab") and (why := lab_work(spec["budget"]["booked_gib"], run)):
         raise HostYield(f"{host['name']} has other work: {why}")
     need(D.file_sha(host["wheel"]) == host["pins"]["wheel_sha256"], f"{host['wheel']}: not the pinned wheel")
     image = run(["podman", "image", "inspect", "--format", "{{.Id}}", host["image"]], capture_output=True, text=True, check=True).stdout.strip()
@@ -192,12 +186,12 @@ def launch(spec, output, telemetry, run=subprocess.run, start=subprocess.Popen):
         D.write_json(record, held | dict(removed=gone, exit=code))
         if forward and code != 0:
             _drop(state)
-    if code and host.get("lab") and (why := lab_work(host["memory_gib"], run)):
+    if code and host.get("lab") and (why := lab_work(spec["budget"]["booked_gib"], run)):
         raise HostYield(f"{host['name']}: the container ended with {code} beside other work: {why}")
     if code:
         raise subprocess.CalledProcessError(code, name)
     path = output / dict(encode="unit.json", parity="parity.json", b2="part.json")[spec["op"]]
-    doc, budget = D.read(path), gpu_budget(spec)
+    doc, budget = D.read(path), spec["budget"]
     D.check_memory(doc, budget)
     sample = memory_sample(budget, doc["rss_bytes"], doc["gpu_envelope_bytes"])
     telemetry.work(**doc["timings"], **sample, host_budget_bytes=budget["host_limit_bytes"], vram_budget_bytes=budget["vram_limit_bytes"])
@@ -630,7 +624,7 @@ def encode(spec, output, telemetry, device="cuda:0"):
     C, Q, unit, host, guard, plan = common.C, common.Q, spec["unit"], spec["host"], spec["guard"], spec["plan_doc"]
     need([guard["base"][k] for k in ("rel_frob", "row_rel_frob", "row_min_rel_frob")] == [Q.COLLAPSE_REL_FROB, Q.COLLAPSE_ROW_REL_FROB, Q.COLLAPSE_ROW_MIN_REL_FROB], "the encoder has another base guard")
     D.admits(spec["policy"], os.environ["WSC_HOST"], "encode", unit["kind"], unit["experts"])
-    budget, peak = gpu_budget(spec), 0
+    budget, peak = spec["budget"], 0
 
     def memory(label):
         """Keep the process limits across CUDA peak resets. The final sample also checks the cgroup."""

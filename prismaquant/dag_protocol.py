@@ -119,6 +119,9 @@ class ResourceReq:
     #: A mixed fleet can need different amounts and a drain on only the large UMA placements.
     per_host: Mapping[str, Mapping[str, int | str]] = field(default_factory=dict)
 
+    host_limit_bytes: int | None = None
+    vram_limit_bytes: int = 0
+
     def on(self, host):
         """The request as it runs on ``host``."""
         return replace(self, per_host={}, **self.per_host.get(host, {})) if self.per_host else self
@@ -145,9 +148,12 @@ class ResourceReq:
                       "expected a tuple of unique eligible_hosts")
         if self.estimated_duration_s is not None:
             check.integer(self.estimated_duration_s, where="estimated_duration_s", minimum=1)
+        if self.host_limit_bytes is not None:
+            check.integer(self.host_limit_bytes, where="host_limit_bytes", minimum=1)
+        check.integer(self.vram_limit_bytes, where="vram_limit_bytes", minimum=0)
         for host, amounts in check.mapping(self.per_host, where="per_host").items():
             _check_host(host)
-            check.require(self.nodes == 1 and check.mapping(amounts, where=host).keys() <= {"cores", "memory_gib", "exclusive"}, "invalid per_host request")
+            check.require(self.nodes == 1 and check.mapping(amounts, where=host).keys() <= {"cores", "memory_gib", "exclusive", "host_limit_bytes", "vram_limit_bytes"}, "invalid per_host request")
             for name, value in amounts.items():
                 if name == "exclusive":
                     check.require(self.exclusive is None and value == host, "per_host lease must name that host")

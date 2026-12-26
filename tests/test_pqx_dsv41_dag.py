@@ -342,6 +342,32 @@ def decision(world, **b2):
     return put(world.tmp / "decision.json", dict(schema="prismaquant.pqx_release_decision.v1", plans=dict(tp1=A), evidence=evidence))
 
 
+def test_limits_do_not_change_any_logical_key(world):
+    graph, _ = build(world)
+    ref = dict(path="/p", sha256=A)
+    accepted = {n: dict.fromkeys(("capture", "plan", "unit", "parity", "depth"), ref) for n in graph.nodes}
+    original = keys(graph, accepted)
+    assert len(original) == len(graph.nodes)
+    for shape, host in (("encode", "trixie"), ("parity", "celestia"), ("head", "sparky")):
+        world.execution["memory_bounds"][shape][host]["host_limit_bytes"] -= 1
+        assert keys(build(world)[0], accepted) == original
+    world.execution["resources"]["memory_gib"] = 9
+    assert keys(build(world)[0], accepted) == original
+
+
+def test_restart_preserves_pilots_but_enforces_new_bulk_limit(world, broker):
+    pilot = campaign(world, broker, "dsv41_depth_gate")
+    assert pilot["exit_code"] == 0
+    for limits in world.execution["memory_bounds"]["encode"].values():
+        limits["host_limit_bytes"] = 5 * GIB - 1
+    world.execution["resources"]["memory_gib"] = 9
+    result = campaign(world, broker, "dsv41_encode")
+    for name, attempt in pilot["attempts"].items():
+        assert result["attempts"][name]["pin"] == attempt["pin"]
+    assert result["exit_code"] == 2
+    assert "host memory evidence" in result["attempts"][result["first_unmet"]]["detail"]
+
+
 def test_a_b2_setting_changes_no_key_of_the_encode(world):
     ref = dict(path=str(world.tmp / "x"), sha256=A)
     accepted = dict(dsv41_capture=dict(capture=ref, plan=ref))
@@ -490,8 +516,8 @@ def fake_encode(spec, output, env, refuse=()):
     unit_files(output, unit, plan, spec["digests"], bind, refuse)
     got = D.check_unit_files(output, unit, plan, GUARD, spec["digests"], bind)
     host = env["WSC_HOST"]
-    size = dict(trixie=10, celestia=24).get(host, 35 if unit["kind"] == "head" else 36)
-    put(output / "unit.json", dict(got, **sample(size, host in SPARKS), schema="dsv41.encode_unit.v1", unit=unit, bind=bind, host=host, job=dict(exit=0, job=env["WSC_JOB"]), read_back=len(got["files"]), capture=spec["capture"], env=env, code_sha256=spec.get("code_sha256", A), peak_bytes=(5 if host in SPARKS else 1) << 30, wall_s=100.0,
+    budget = spec.get("budget", D.booking(True, **bounds(16, 20)))
+    put(output / "unit.json", dict(got, budget=budget, **sample(budget["booked_gib"], host in SPARKS), schema="dsv41.encode_unit.v1", unit=unit, bind=bind, host=host, job=dict(exit=0, job=env["WSC_JOB"]), read_back=len(got["files"]), capture=spec["capture"], env=env, code_sha256=spec.get("code_sha256", A), peak_bytes=(5 if host in SPARKS else 1) << 30, wall_s=100.0,
                                    timings=dict(setup_s=20.0, io_read_s=15.0, io_wait_s=2.0, compute_s=70.0, write_s=5.0, cells=len(got["cells"]), units=1, peak_vram_bytes=4 << 30)))
 
 
@@ -507,7 +533,8 @@ def fake_parity(spec, output, env):
     listed = sorted(c for u in units.values() for c in u["cells"])
     rates, live = live_result(listed)
     spark = env["WSC_HOST"] in SPARKS
-    put(output / "parity.json", dict(**sample(28 if spark else 18, spark), schema="dsv41.parity.v6", layer=spec["layer"], guard=spec["guard"], units={n: D.digest(u) for n, u in units.items()}, cell_list=listed, stored_guard_checked=sum(ok for *_, ok in listed), native_fallback=[], rates=rates, live=live, env=env,
+    budget = spec.get("budget", D.booking(spark, **(bounds(12, 16) if spark else bounds(18, 12))))
+    put(output / "parity.json", dict(budget=budget, **sample(budget["booked_gib"], spark), schema="dsv41.parity.v6", layer=spec["layer"], guard=spec["guard"], units={n: D.digest(u) for n, u in units.items()}, cell_list=listed, stored_guard_checked=sum(ok for *_, ok in listed), native_fallback=[], rates=rates, live=live, env=env,
                                      resident_delta_bytes=[0] * (len(live["linear"]) + bool(live["moe"])), timings=dict(setup_s=20.0, compute_s=60.0, cells=len(listed), units=1)))
 
 
@@ -530,7 +557,7 @@ def fake_b2(spec, output, env, state):
                                       digests=spec["pins"]["source"], active_targets=spec["b2"]["active"]["{}:{}".format(*part["rows"])], peaks=dict(conservative_uma=5 << 30, cuda_reserved=4 << 30, maxrss=GIB), wall_s=400.0))
     files = {p.name: D.file_sha(p) for p in output.iterdir()}
     last = part["layers"] is not None and part["layers"][0] == 0
-    put(output / "part.json", dict(**sample(92 if part["layers"] is None else 50), schema="dsv41.b2_part.v2", part=part, files=files, sweep="sweep_x.json", env=env, state=None if last else dict(sha256=hashlib.sha256(part["name"].encode()).hexdigest(), dir=f"/nvme/{state}"), timings=dict(setup_s=20.0, compute_s=300.0, tokens=tokens, units=1)))
+    put(output / "part.json", dict(budget=spec["budget"], **sample(spec["budget"]["booked_gib"]), schema="dsv41.b2_part.v2", part=part, files=files, sweep="sweep_x.json", env=env, state=None if last else dict(sha256=hashlib.sha256(part["name"].encode()).hexdigest(), dir=f"/nvme/{state}"), timings=dict(setup_s=20.0, compute_s=300.0, tokens=tokens, units=1)))
 
 
 # ---- the depth gate ---------------------------------------------------------------------------------------------------------
@@ -662,7 +689,6 @@ def judged(tmp_path, world):
     """The request and the receipt of the parity of one layer: a dense unit and an expert unit."""
     plan = D.make_plan(world.gen["plan"], world.encode)
     spec = dict(op="parity", layer=0, family="spark", limits=LIMITS, guard=GUARD, policy=world.pins["fleet"], hosts={k: world.pins["hosts"][k] for k in D.KINDS}, digests=D.checkpoint(world.pins["source"]), units={})
-    spec["budgets"] = dict(encode=dict(sparky=D.booking(True, **bounds(16, 20))), parity=dict(sparklina=D.booking(True, **bounds(12, 16))))
     for u in plan["units"]:
         if u["id"] in ("L00-dense", "L00-e000-016"):
             here = tmp_path / u["id"]
@@ -696,22 +722,22 @@ def test_depth_and_unit_require_each_memory_field(judged, field):
     unit = next(iter(judged.units.values()))
     del unit[field]
     with pytest.raises(ValueError, match=field):
-        D.check_unit(unit, judged.spec["budgets"])
+        D.check_unit(unit)
 
 
 @pytest.mark.parametrize("change", [dict(cgroup_peak_bytes=16 * GIB + 1), dict(cgroup_file_bytes=5 * GIB + 1),
                                     dict(gpu_envelope_bytes=20 * GIB + 1), dict(booked_gib=37), dict(combined_bytes=8 * GIB)])
 def test_unit_refuses_overrun_or_false_charge(judged, change):
     with pytest.raises(ValueError):
-        D.check_unit(next(iter(judged.units.values())) | change, judged.spec["budgets"])
+        D.check_unit(next(iter(judged.units.values())) | change)
 
 
 def test_pilot_rechecks_both_pinned_sweeps_and_memory_before_expansion(tmp_path):
-    spec = dict(op="pilot", budgets={}, parts=[])
+    spec = dict(op="pilot", parts=[])
     for shape, layers, h, size in (("b2_forward", None, 75, 92), ("b2_reverse", [2, 3], 30, 47)):
-        spec["budgets"][shape] = dict(sparky=D.booking(True, **bounds(h, 17)))
+        budget = D.booking(True, **bounds(h, 17))
         sweep = put(tmp_path / shape / "sweep", dict(wall_s=1, peaks=dict(conservative_uma=5 * GIB, cuda_reserved=4 * GIB, maxrss=GIB)))
-        doc = dict(sample(size), part=dict(name=shape, layers=layers, rows=[0, 2]), env=dict(WSC_HOST="sparky"), sweep="sweep", files=dict(sweep=sweep["sha256"]))
+        doc = dict(sample(size), budget=budget, part=dict(name=shape, layers=layers, rows=[0, 2]), env=dict(WSC_HOST="sparky"), sweep="sweep", files=dict(sweep=sweep["sha256"]))
         spec["parts"].append(put(tmp_path / shape / "part.json", doc))
     D.b2_pilot(spec, tmp_path)
     record = D.read(D.accept("pilot", spec, tmp_path)["pilot"]["path"])
@@ -817,7 +843,7 @@ def job(world, tmp_path, monkeypatch):
     state.during = None
     host = dict(D.KINDS["trixie"], memory_gib=10, name="trixie", kind="trixie", model="shared", image="reg/t", wheel=str(tmp_path / "t.whl"), pins=dict(wheel_sha256=D.file_sha(tmp_path / "t.whl"), image_id="trixie-image"))
     spec = dict(op="encode", unit=dict(kind="experts", experts=[0, 16]), policy=world.pins["fleet"], host=host, capture=dict(root=str(world.root)), runtime=dict(world.runtime, io_rs_root=str(tmp_path / "io"), io_rs=dict(trixie="lib.so", spark="lib.so")))
-    spec["budgets"] = dict(encode=dict(trixie=D.booking(False, **bounds(10, 9))))
+    spec["budget"] = D.booking(False, **bounds(10, 9))
     state.launch = lambda spec=spec, n=1: K.launch(spec, tmp_path / f"{'k' * 64}/{n}/result", SimpleNamespace(work=lambda **k: state.__dict__.update(work=k)), run, start)
     state.spec, state.native, state.tmp = spec, tmp_path / "native", tmp_path
     return state
@@ -973,7 +999,7 @@ class Broker:
             else:
                 dict(encode=fake_encode, parity=fake_parity)[spec["op"]](spec, output, env)
         doc = D.read(output / dict(encode="unit.json", parity="parity.json", b2="part.json")[spec["op"]])
-        telemetry.work(**doc["timings"], **{k: doc[k] for k in D.MEMORY_FIELDS}, host_budget_bytes=spec["host"]["memory_gib"] << 30)
+        telemetry.work(**doc["timings"], **{k: doc[k] for k in D.MEMORY_FIELDS}, host_budget_bytes=spec["budget"]["host_limit_bytes"])
 
     def run(self, args, **_kwargs):
         with self.lock:  # The preflight of several hosts overlaps.

@@ -26652,6 +26652,9 @@ The node key includes the worker digest. Use a fresh plan, depth receipt and poo
 `b2_forward` with retained state and `b2_reverse`. Each entry has two positive integer fields.
 `host_limit_bytes` (H) covers the whole job cgroup, including workers, staging, file cache and pinned RAM.
 `vram_limit_bytes` (U) bounds GPU memory outside the cgroup. Missing bounds stop planning.
+Only the resource request and the selected attempt carry these limits. The logical key excludes them.
+Recovery and preview use the saved booking. Pinned unit, parity and part records keep the limits of that attempt.
+A change to the limits applies to new attempts. It does not invalidate accepted work.
 
 - A Spark books `ceil((H + U) / 2^30)` GiB. H must be below 91 GiB. The booking must be at most 108 GiB.
   One physical GPU in the request reserves all four Flux shares (`gpu=4`). Live admission requires exclusive access.

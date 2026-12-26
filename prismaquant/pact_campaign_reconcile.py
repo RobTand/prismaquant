@@ -97,7 +97,8 @@ class CampaignStore:
         else:
             check.require(tree(output, seal=install) == expected, "output tree changed")
             check.require(bound.spec.operation not in RELEASE or _release_tree_sealed(output), "release tree is writable")
-        outputs = dict(accept(bound.spec.operation, bound.request["spec"], output))
+        spec = pqx_dsv41_dag.attempt_spec(bound.request) if bound.spec.operation in pqx_dsv41_dag.STAGES else bound.request["spec"]
+        outputs = dict(accept(bound.spec.operation, spec, output))
         check.require(outputs, "empty stage acceptance")
         check.require(outputs.keys().isdisjoint({"tree", "@result"}), "reserved output role")
         for role, ref in outputs.items():
@@ -1583,7 +1584,7 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
         with telemetry.hardware() if os.environ.get("CUDA_VISIBLE_DEVICES", "-1") not in ("", "-1") else nullcontext():
             if stage in pqx_dsv41_dag.STAGES:  # These workers time their own reads, encoding and writes.
                 from .pqx_dsv41_workers import execute
-                execute(request["spec"], output, telemetry)
+                execute(pqx_dsv41_dag.attempt_spec(request), output, telemetry)
             else:
                 with telemetry.span("compute"):
                     _execute(run_stage, stage, request["spec"], output)
@@ -1664,12 +1665,13 @@ def _preview_campaign(graph, plan, saved, gate):
                 receipt = _doc(attempt["pin"])
                 record = SubmissionRecord(attempt["key"], attempt["id"], tuple(receipt["previous"]))
                 dispatch = job
-                if node.bind_host is not None:
+                if node.bind_host is not None or node.resource_req.host_limit_bytes is not None:
                     path = Path(attempt["pin"]["path"])
                     intent = decode_document(read_document(path.parent / "intents" / path.name, 16 << 20)[0])
                     require(receipt["intent"] == codec.sha256(intent), "saved intent differs from terminal pin")
                     chosen = tuple(intent["chosen_hosts"])
-                    dispatch = job.on_hosts(node, record.attempt, chosen)
+                    saved_req = ResourceReq.from_dict(intent["spec"]["resource_req"])
+                    dispatch = job.on_hosts(replace(node, resource_req=saved_req), record.attempt, chosen)
                     spec = dispatch.attempt(record.attempt)
                     require(intent["spec"]["argv"][-3:] == list(spec.argv[-3:]), "saved host request differs")
                     _request_file(spec)

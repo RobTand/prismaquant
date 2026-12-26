@@ -228,6 +228,14 @@ def booking(unified, host_limit_bytes, vram_limit_bytes):
     return dict(unified=unified, host_limit_bytes=h, vram_limit_bytes=u, booked_gib=booked)
 
 
+def attempt_spec(request):
+    """Attach the selected limits only to the private worker and verification inputs."""
+    spec, limits = request["spec"], request["limits"]
+    budget = booking(spec.get("host", {}).get("unified", False), limits["host_limit_bytes"], limits["vram_limit_bytes"])
+    need(budget["booked_gib"] == limits["memory_gib"], "attempt booking differs from limits")
+    return dict(spec, budget=budget)
+
+
 def check_memory(doc, budget):
     """Recompute the charge. File pages already belong to the cgroup peak. Keep the independent process guard."""
     peak, file, rss, gpu, combined, booked = (check.integer(doc.get(k), where=k, minimum=0) for k in MEMORY_FIELDS)
@@ -387,8 +395,8 @@ def check_rows(name, rows, head, guard):
     need(len(own) == len(set(own)) and set(own) == set(head), f"{name}: a tensor without a row, or two rows for one tensor")
 
 
-def check_unit(doc, budgets):
-    budget = budgets[encode_shape(doc["unit"])][doc["host"]]
+def check_unit(doc):
+    budget = doc["budget"]
     check_memory(doc, budget)
     process = doc["rss_bytes"] + (doc["gpu_envelope_bytes"] if budget["unified"] else 0)
     need(doc["peak_bytes"] == process and 0 < doc["wall_s"] <= SOFT_S, f"{doc['unit']['id']}: invalid process peak or duration")
@@ -453,9 +461,9 @@ def check_parity(name, doc, spec, units):
     env, kind = doc["env"], spec["family"]
     host = spec["policy"].get(env["WSC_HOST"], {})
     need(host.get("kind") == kind and "parity" in host["stages"] and [env["WSC_IMAGE_ID"], env["WSC_WHEEL_SHA"]] == [spec["hosts"][kind][k] for k in ("image_id", "wheel_sha256")], f"{name}: judged on another host, image or wheel {env}")
-    check_memory(doc, spec["budgets"]["parity"][env["WSC_HOST"]])
+    check_memory(doc, doc["budget"])
     for unit in units.values():
-        check_unit(unit, spec["budgets"])
+        check_unit(unit)
     listed = sorted(c for u in units.values() for c in u["cells"])
     need(doc["schema"] == "dsv41.parity.v6" and doc["layer"] == spec["layer"] and doc["guard"] == spec["guard"] and doc["units"] == {n: digest(u) for n, u in units.items()}
          and doc["cell_list"] == listed and doc["stored_guard_checked"] == sum(ok for *_, ok in listed), f"{name}: parity of another layer, guard or unit, or not of each cell")
@@ -759,9 +767,9 @@ def check_layer(name, layer, doc, part, evidence, expected, layers, experts_per_
     need(all(v == tokens for k, v in r["visits"].items() if ".experts." not in k), f"{where}: a dense leaf did not see each token")
 
 
-def part_memory(doc, here, budgets):
+def part_memory(doc, here):
     part, host, file = doc["part"], doc["env"]["WSC_HOST"], doc["sweep"]
-    memory = check_memory(doc, budgets[b2_shape(part)][host])
+    memory = check_memory(doc, doc["budget"])
     sweep, _ = load(here / file, doc["files"][file])
     peaks = sweep["peaks"]
     need(0 < peaks["conservative_uma"] <= BUDGET and 0 < sweep["wall_s"] <= SOFT_S
@@ -770,15 +778,14 @@ def part_memory(doc, here, budgets):
     return sweep, dict(memory, host=host, peak_bytes=peaks["conservative_uma"], wall_s=sweep["wall_s"])
 
 
-def check_part(spec, here):
+def check_part(spec, here, doc):
     """The output of one B2 job: its receipt, each file by digest, and each number."""
     part, name = spec["part"], spec["part"]["name"]
-    doc = read(here / "part.json")
     need(doc["schema"] == "dsv41.b2_part.v2" and doc["part"] == part and doc["env"]["WSC_HOST"] == spec["host"]["name"] in spec["b2"]["hosts"], f"{name}: another part or host")
     have = {p.name for p in here.iterdir()} - {"part.json"}
     want = {"head.safetensors", "head.meta.json"} if part["layers"] is None else {f"b2_{l:02d}.json" for l in range(*part["layers"])}
     need(have == set(doc["files"]) == want | {doc["sweep"]} and all(file_sha(here / k) == v for k, v in doc["files"].items()), f"{name}: a file is missing, foreign or changed")
-    sweep, _ = part_memory(doc, here, spec["budgets"])
+    sweep, _ = part_memory(doc, here)
     pins, method, d = spec["pins"], spec["evidence_doc"]["b2"], sweep["identity"]["draw"]
     need((sweep["identity"]["generation_id"], sweep["identity"]["identity_sha256"], sweep["rows"]) == (spec["generation_id"], spec["evidence_doc"]["identity_sha256"], part["rows"]), f"{name}: the sweep is of another generation or shard")
     need([d["sha256"], d["rows"], d["role"], sweep["seed"], sweep["probes"], sweep["seq_len"]] == [method["draw_sha256"], part["rows"], method["draw_role"], method["seed"], method["probes"], method["seq_len"]], f"{name}: another draw or method")
@@ -798,7 +805,7 @@ def check_pilot(spec):
     need([b2_shape(d["part"]) for d in docs] == ["b2_forward", "b2_reverse"]
          and docs[0]["part"]["rows"] == docs[1]["part"]["rows"] and docs[0]["env"]["WSC_HOST"] == docs[1]["env"]["WSC_HOST"],
          "B2 pilot needs the forward and first reverse on one host and shard")
-    parts = {d["part"]["name"]: part_memory(d, Path(ref["path"]).parent, spec["budgets"])[1] for ref, d in zip(spec["parts"], docs)}
+    parts = {d["part"]["name"]: part_memory(d, Path(ref["path"]).parent)[1] for ref, d in zip(spec["parts"], docs)}
     need(len(parts) == 2, "duplicate pilot part")
     return dict(schema="dsv41.b2_pilot.v2", process_budget_bytes=BUDGET, limit_s=SOFT_S, parts=parts)
 
@@ -861,22 +868,25 @@ def accept(stage, spec, output):
     """Check the output of a stage again in the controller. Return its named, pinned files."""
     ref = lambda name: dict(path=str(output / name), sha256=file_sha(output / name))
     op = spec["op"]
+    if op in ("encode", "parity", "b2"):
+        path = output / dict(encode="unit.json", parity="parity.json", b2="part.json")[op]
+        doc = read(path)
+        need(doc["budget"] == spec["budget"], "another attempt budget")
     if op == "capture":
         doc = read(output / "capture.json")
         need(read(output / "plan.json") == spec["plan"] and doc["manifest_sha256"] == spec["capture"]["sha256"], "another plan or capture")
         return dict(capture=ref("capture.json"), plan=ref("plan.json"))
     if op == "encode":
-        doc, unit = read(output / "unit.json"), spec["unit"]
+        unit = spec["unit"]
         host = spec["policy"].get(doc["host"], {})
         admits(spec["policy"], doc["host"], "encode", unit["kind"], unit["experts"])
-        check_unit(doc, spec["budgets"])
+        check_unit(doc)
         got = check_unit_files(output, unit, spec["plan_doc"], spec["guard"], spec["digests"], doc["bind"])
         need(doc["schema"] == "dsv41.encode_unit.v1" and doc["unit"] == unit and doc["bind"]["unit"] == unit["id"] and all(doc[k] == v for k, v in got.items()) and doc["read_back"] == len(got["files"]), f"{unit['id']}: the record is not that of its files")
         need(doc["capture"] == spec["capture"] and doc["job"]["exit"] == 0 and [doc["env"]["WSC_IMAGE_ID"], doc["env"]["WSC_WHEEL_SHA"]] == [spec["host_pins"][host["kind"]][k] for k in ("image_id", "wheel_sha256")], f"{unit['id']}: another capture, image or wheel")
         need(doc["host"] == doc["env"]["WSC_HOST"] == spec["host"]["name"] and doc["code_sha256"] == spec["code_sha256"], "another encode host or worker")
         return dict(unit=ref("unit.json"))
     if op == "parity":
-        doc = read(output / "parity.json")
         need(doc["env"]["WSC_HOST"] == spec["host"]["name"], "another parity host")
         check_parity(f"parity of layer {spec['layer']} on {spec['family']}", doc, spec, _units(spec["units"]))
         return dict(parity=ref("parity.json"))
@@ -892,7 +902,7 @@ def accept(stage, spec, output):
         need(read(output / "evidence.json") == read_decision(spec["decision"]["path"], spec["decision"]["sha256"])["evidence"], "another decision")
         return dict(evidence=ref("evidence.json"), expected=ref("expected.json"))
     if op == "b2":
-        check_part(spec, output)
+        check_part(spec, output, doc)
         return dict(part=ref("part.json"))
     if op == "pilot":
         need(read(output / "pilot.json") == check_pilot(spec), "another B2 pilot")
@@ -945,14 +955,14 @@ def recipe(path, until):
     return raw, docs
 
 
-def _bind(docs, documents, budgets, shape):
+def _bind(docs, documents):
     """The attempt names its host, how that host encodes and, for an added host, the document that admits it."""
     def bind(request, chosen):
         host, = chosen
         v = docs["pins"]["fleet"][host]
         kind = KINDS[v["kind"]]
         spec = request["spec"]
-        spec["host"] = dict(kind, name=host, kind=v["kind"], memory_gib=budgets[shape][host]["booked_gib"], model=docs["b2"]["hosts"][host] if spec["op"] == "b2" else v["model"], image=docs["runtime"]["images"][v["kind"]], wheel=docs["runtime"]["wheels"][v["kind"]], pins=docs["pins"]["hosts"][v["kind"]])
+        spec["host"] = dict(kind, name=host, kind=v["kind"], model=docs["b2"]["hosts"][host] if spec["op"] == "b2" else v["model"], image=docs["runtime"]["images"][v["kind"]], wheel=docs["runtime"]["wheels"][v["kind"]], pins=docs["pins"]["hosts"][v["kind"]])
         if host in documents:
             spec["host_eligibility"] = documents[host]
         return request
@@ -976,14 +986,16 @@ def graph(docs, out, until, fleet, documents, launcher, store):
     shared = dict(capture={k: capture[k] for k in ("root", "sha256")} | dict(kept=pins["continuation"]["parts"]), runtime={k: runtime[k] for k in sorted(set(runtime) - {"images", "wheels"})}, guard=pins["guard"], digests=checkpoint(pins["source"]))
     from .pact_shard_planner import SPARK_SHARED_GIB
 
-    nodes, prepare, budgets = {}, {}, {}
+    nodes, prepare = {}, {}
     inventory = {h.host: h for h in fleet.hosts}
     worker_sha = file_sha(Path(__file__).with_name("pqx_dsv41_workers.py"))
 
     def add(name, after, make, req=base, bind=None, colocate=None):
+        if not req.gpus:
+            req = replace(req, host_limit_bytes=req.memory_gib * GIB)
         nodes[name] = Node((*launcher, "--worker", stage_of(name)), after=tuple(dict.fromkeys(after)), resource_req=req, bind_host=bind, colocate=colocate, revision=revisions.get(name),
                            input_pins=dict(output_root=codec.sha256(str(out)), worker=worker_sha))
-        prepare[name] = make if req.gpus else lambda p: dict(make(p), cpu_budget=booking(False, req.memory_gib * GIB, 0))
+        prepare[name] = make
 
     def gpu(hosts, shape, estimate, output_bytes):
         amounts, drains = {}, set()
@@ -992,10 +1004,10 @@ def graph(docs, out, until, fleet, documents, launcher, store):
             need(cap.uma == kind["unified"] and cap.shares_per_gpu == (4 if cap.uma else 1), f"{h}: incompatible memory or GPU shares")
             bounds = execution.get("memory_bounds", {}).get(shape, {}).get(h)
             need(isinstance(bounds, dict) and bounds.keys() == {"host_limit_bytes", "vram_limit_bytes"}, f"{h}: missing memory bounds for {shape}")
-            budget = budgets.setdefault(shape, {})[h] = booking(cap.uma, **bounds)
+            budget = booking(cap.uma, **bounds)
             size = budget["booked_gib"]
             need(0 < budget["vram_limit_bytes"] <= cap.device_bytes and size <= cap.memory_gib, f"{h}: {shape} exceeds host or device capacity")
-            amounts[h] = dict(cores=kind["cores"], memory_gib=size)
+            amounts[h] = dict(cores=kind["cores"], memory_gib=size, **bounds)
             if cap.uma and size > SPARK_SHARED_GIB:
                 drains.add(h)
         pool = "gb10" if drains == amounts.keys() else None
@@ -1003,19 +1015,18 @@ def graph(docs, out, until, fleet, documents, launcher, store):
             for h in drains:
                 amounts[h]["exclusive"] = h
         most = max(amounts.values(), key=lambda a: a["memory_gib"])
-        default = dict(cores=most["cores"], memory_gib=most["memory_gib"])
+        default = {k: v for k, v in most.items() if k != "exclusive"}
         req = ResourceReq(**default, gpus=1, exclusive=pool, walltime_s=WALL_S, ttl_s=WALL_S, placement="gpu", filesystem=base.filesystem,
                           output_bytes=output_bytes, eligible_hosts=tuple(hosts), estimated_duration_s=estimate, per_host={h: a for h, a in amounts.items() if a != default})
-        return req, _bind(docs, documents, budgets, shape)
+        return req, _bind(docs, documents)
 
     add("dsv41_capture", (), lambda p: dict(op="capture", capture=capture, pins=pins, plan=plan))
     if until == "dsv41_capture":
         return CampaignGraph(nodes, root=Path(out) / "objects", prepare=lambda name, parents: prepare[name](parents), accept=accept, store=store)
     plan_ref = lambda p: p["dsv41_capture"]["plan"]
-    encode_budgets = lambda: {k: budgets[k] for k in ("encode", "head", "parity")}
 
     def encode(unit):
-        return lambda p: dict(shared, op="encode", unit=unit, budgets={encode_shape(unit): budgets[encode_shape(unit)]}, plan_doc={k: plan[k] for k in ("menus", "groups")}, generation_id=capture["generation_id"], source=pins["source"], harness=pins["harness"], source_tensors_sha256=pins["source_tensors_sha256"],
+        return lambda p: dict(shared, op="encode", unit=unit, plan_doc={k: plan[k] for k in ("menus", "groups")}, generation_id=capture["generation_id"], source=pins["source"], harness=pins["harness"], source_tensors_sha256=pins["source_tensors_sha256"],
                               shared_source=pins["shared_source"], numerics_sha256=pins["numerics_sha256"], policy=pins["fleet"], host_pins=host_pins,
                               code_sha256=digest([worker_sha, pins["numerics_sha256"], pins["harness"]]))
 
@@ -1027,7 +1038,7 @@ def graph(docs, out, until, fleet, documents, launcher, store):
 
     def parity(layer, family, ids):
         def make(p):
-            return dict(shared, op="parity", budgets=encode_budgets(), layer=layer, family=family, limits=limits, units={i: p[unit_name(i)]["unit"] for i in ids}, plan_doc={k: plan[k] for k in ("menus", "groups")}, source=pins["source"], harness=pins["harness"],
+            return dict(shared, op="parity", layer=layer, family=family, limits=limits, units={i: p[unit_name(i)]["unit"] for i in ids}, plan_doc={k: plan[k] for k in ("menus", "groups")}, source=pins["source"], harness=pins["harness"],
                         source_tensors_sha256=pins["source_tensors_sha256"], shared_source=pins["shared_source"], numerics_sha256=pins["numerics_sha256"], policy=pins["fleet"], hosts=host_pins)
         return make
 
@@ -1044,7 +1055,7 @@ def graph(docs, out, until, fleet, documents, launcher, store):
     def depth(p):
         # The judge gets the same request that the parity node had, so it repeats the same comparison.
         at = {str(l): {f: dict(parity=p[name]["parity"], spec=make(p)) for (m, f), (name, make) in judged.items() if m == l} for l in (*plan["depth_layers"], -1)}
-        keep = ("layer", "family", "limits", "units", "guard", "policy", "hosts", "budgets")
+        keep = ("layer", "family", "limits", "units", "guard", "policy", "hosts")
         return dict(op="depth", depth_layers=plan["depth_layers"], require_paired_l2=2 in plan["depth_layers"], paired_l2=docs["encode"].get("paired_l2"),
                     limits=limits, plan=plan_ref(p), capture=capture, parity={l: {f: dict(i, spec={k: i["spec"][k] for k in keep}) for f, i in v.items()} for l, v in at.items()})
 
@@ -1052,7 +1063,7 @@ def graph(docs, out, until, fleet, documents, launcher, store):
     add("dsv41_encode", ("dsv41_capture", "dsv41_depth_gate", *map(unit_name, by_id)), lambda p: dict(
         op="seal", plan=plan_ref(p), capture=capture, generation_id=capture["generation_id"], depth=p["dsv41_depth_gate"]["depth"], units={i: p[unit_name(i)]["unit"] for i in by_id}))
     if "b2" in docs:
-        _b2_nodes(docs, plan, add, gpu, budgets, shared)
+        _b2_nodes(docs, plan, add, gpu, shared)
     required = {until}
     for name in reversed(CampaignGraph(nodes).nodes):
         if name in required:
@@ -1062,7 +1073,7 @@ def graph(docs, out, until, fleet, documents, launcher, store):
     return CampaignGraph({n: v for n, v in nodes.items() if n in required}, root=Path(out) / "objects", prepare=lambda name, parents: prepare[name](parents), accept=accept, store=store)
 
 
-def _b2_nodes(docs, plan, add, gpu, budgets, shared):
+def _b2_nodes(docs, plan, add, gpu, shared):
     """Each shard is a chain on one host: a forward job leaves its state on the local NVMe, and each reverse job takes one cut of the layers.
 
     The first part and the first cut of the first shard are the pilot. No other forward job starts before it passed."""
@@ -1072,7 +1083,7 @@ def _b2_nodes(docs, plan, add, gpu, budgets, shared):
     common = lambda p: dict(shared, pins=pins, b2=tuning, decision=b2["decision"], plan=p["dsv41_capture"]["plan"], pool=p["dsv41_encode"]["pool"], generation_id=capture["generation_id"])
     add("dsv41_b2_decision", ("dsv41_capture", "dsv41_encode"), lambda p: dict(common(p), op="decision"))
     requests = {k: gpu(sorted(b2["hosts"]), k, ESTIMATE_S["b2"], 1 << 30) for k in ("b2_forward", "b2_reverse")}
-    limits, parts_of = {k: budgets[k] for k in requests}, {}
+    parts_of = {}
     drop_gib = check.integer(docs["execution"].get("drop_memory_gib", 2), where="drop_memory_gib", minimum=1, maximum=90)
     drop = ResourceReq(cores=1, memory_gib=drop_gib, walltime_s=600, placement="aarch64", filesystem=requests["b2_forward"][0].filesystem,
                        output_bytes=1 << 20, exclusive="gb10" if drop_gib * GIB > BUDGET else None)
@@ -1081,7 +1092,7 @@ def _b2_nodes(docs, plan, add, gpu, budgets, shared):
         def make(p):
             held = p["dsv41_b2_decision"]
             state = above and load(p[above]["part"]["path"], p[above]["part"]["sha256"])[0]["state"]
-            return dict(common(p), op="b2", budgets=limits, part=dict(name=f"{shard}-" + ("forward" if layers is None else "L{:02d}_{:02d}".format(*layers)), rows=rows, layers=layers), layers=plan["layers"], state=state, expected=held["expected"], evidence=held["evidence"],
+            return dict(common(p), op="b2", part=dict(name=f"{shard}-" + ("forward" if layers is None else "L{:02d}_{:02d}".format(*layers)), rows=rows, layers=layers), layers=plan["layers"], state=state, expected=held["expected"], evidence=held["evidence"],
                         evidence_doc=load(held["evidence"]["path"], held["evidence"]["sha256"])[0])
         return make
 
@@ -1093,7 +1104,7 @@ def _b2_nodes(docs, plan, add, gpu, budgets, shared):
         for above, name, cut in zip(names, names[1:], v["cuts"]):
             add(name, (*inputs, above), part(shard, v["rows"], list(cut), above), *requests["b2_reverse"], colocate=above)
         if not parts_of:
-            add("dsv41_b2_pilot", names[:2], lambda p, names=tuple(names[:2]): dict(op="pilot", budgets=limits, parts=[p[n]["part"] for n in names]))
+            add("dsv41_b2_pilot", names[:2], lambda p, names=tuple(names[:2]): dict(op="pilot", parts=[p[n]["part"] for n in names]))
         parts_of[shard] = names
         add(f"dsv41_b2[{shard}-drop]", (names[0], names[-1]), lambda p, name=names[0], shard=shard: dict(op="drop", shard=shard, state=load(p[name]["part"]["path"], p[name]["part"]["sha256"])[0]["state"]["dir"]), drop, colocate=names[0])
     add("dsv41_b2", ("dsv41_b2_decision", *(n for names in parts_of.values() for n in names[1:]), *(f"dsv41_b2[{s}-drop]" for s in shards)), lambda p: dict(

@@ -137,13 +137,19 @@ class BoundJob:
         return outputs | {"@result": dict(sha256=self.spec.node_key)}
 
     def on_hosts(self, node, number, chosen):
-        if node.bind_host is None:
+        if node.bind_host is None and node.resource_req.host_limit_bytes is None:
             return self
         check.require(self.request is not None and len(chosen) == node.resource_req.nodes,
                       "host binding requires a request and selected hosts")
         check.require(not node.resource_req.eligible_hosts or set(chosen) <= set(node.resource_req.eligible_hosts),
                       "host binding outside eligible_hosts")
-        request = node.bind_host(deepcopy(self.request), chosen)
+        request = deepcopy(self.request)
+        if node.bind_host:
+            request = node.bind_host(request, chosen)
+        req = node.resource_req.on(chosen[0])
+        if req.host_limit_bytes is not None:
+            request["limits"] = dict(host_limit_bytes=req.host_limit_bytes, vram_limit_bytes=req.vram_limit_bytes,
+                                     memory_gib=req.memory_gib)
         check.require(isinstance(request, dict) and request.get("name") == self.request["name"],
                       "host binding changed the node name")
         if codec.encoded(request) == codec.encoded(self.request):
