@@ -136,6 +136,33 @@ def test_the_ordered_map_runs_on_the_one_pool_and_inside_it(engine, monkeypatch)
     assert value._pool is not None
 
 
+@pytest.mark.parametrize("fault", ["enumerate", "submit"])
+def test_partial_map_drains_accepted_writes(engine, monkeypatch, tmp_path, fault):
+    import concurrent.futures as futures
+    from prismaquant.stage_a_chain_split import map_in_order
+
+    pool, started, draining = engine(1), threading.Event(), threading.Event()
+    wait = futures.wait
+    monkeypatch.setattr(futures, "wait", lambda pending: draining.set() or wait(pending))
+
+    def write(name):
+        started.set()
+        assert draining.wait(60)
+        (tmp_path / name).write_bytes(b"complete")
+
+    def items():
+        yield "accepted"
+        assert started.wait(60)
+        if fault == "enumerate":
+            raise OSError(fault)
+        monkeypatch.setattr(pool, "submit", lambda *_: (_ for _ in ()).throw(OSError(fault)))
+        yield "refused"
+
+    with pytest.raises(OSError, match=fault):
+        map_in_order(write, items())
+    assert _tree(tmp_path) == {"accepted": b"complete"}
+
+
 # -- the split joins -------------------------------------------------------------------
 
 THREE_RANGES = [[0, 2], [2, 4], [4, 5]]
@@ -1364,6 +1391,51 @@ def test_a_probe_join_refuses_no_parts_and_its_own_inputs(tmp_path):
         assert _tree(tmp_path) == kept
 
 
+@pytest.mark.parametrize("where", ["source", "joined"])
+def test_probe_index_cannot_replace_an_activation_row(tmp_path, where):
+    from prismaquant.incremental_probe import join_probe_parts
+
+    parts = [_made_part(tmp_path, *pair, units=("a",)) for pair in ((0, 1), (1, 3))]
+    act = tmp_path / "new"
+    target = (act if where == "joined" else tmp_path / "act-0-1") / "a.pt"
+    alias = tmp_path / "index"
+    alias.symlink_to(target)
+    before = _tree(tmp_path)
+    for output in (target, alias):
+        with pytest.raises(RuntimeError, match=f"overlaps the {where} activation rows"):
+            join_probe_parts(parts, output, act)
+        assert _tree(tmp_path) == before and not act.exists() and alias.is_symlink()
+    if where == "source":
+        backing = target.rename(tmp_path / "backing")
+        target.symlink_to(backing)
+        with pytest.raises(RuntimeError, match="overlaps the source activation rows"):
+            join_probe_parts(parts, backing, act)
+        assert _tree(tmp_path) == before | {"backing": before["act-0-1/a.pt"]} and not act.exists()
+
+
+@pytest.mark.parametrize("after", [False, True])
+def test_probe_index_sync_error_preserves_the_visible_pair(tmp_path, monkeypatch, after):
+    import stat
+    from prismaquant.incremental_probe import join_probe_parts
+
+    parts = [_made_part(tmp_path, *pair, units=("a",)) for pair in ((0, 1), (1, 3))]
+    old, new, index = tmp_path / "old", tmp_path / "new", tmp_path / "index.pkl"
+    join_probe_parts(parts, index, old)
+    sync = os.fsync
+
+    def fail(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode) == after:
+            raise OSError("index sync")
+        sync(fd)
+    monkeypatch.setattr(os, "fsync", fail)
+    with pytest.raises(OSError, match="index sync"):
+        join_probe_parts(parts, index, new)
+    visible = Path(pickle.loads(index.read_bytes())["meta"]["activation_cache_dir"])
+    assert visible == (new if after else old) and new.exists() is after
+    assert torch.load(visible / "a.pt", weights_only=True)["name"] == "a"
+    assert _tree(visible) == _tree(old) and not list(tmp_path.glob(".new.join-*"))
+
+
 @pytest.mark.parametrize("where", ["save", "publish"])
 def test_a_probe_join_that_fails_late_drains_its_saves_and_publishes_nothing(tmp_path, monkeypatch, engine, where):
     from prismaquant import cost_stage_checkpoint, incremental_probe as probe
@@ -1595,6 +1667,38 @@ def test_recache_replicas_reduce_to_the_serial_maxima(microbatch):
         measure(model, calibration, assignment, cache, **options, replicas=[(_TinyChain(), cache)])
 
 
+def test_refused_recache_returns_a_restored_peer_before_executor_exit(tmp_path, monkeypatch):
+    from prismaquant import production_recache as recache
+
+    bad, peer = _replica(), _replica()
+    entered, release = threading.Event(), threading.Event()
+    with torch.no_grad():
+        bad[0].embed.weight.fill_(float("nan"))
+
+    class Drain(threading.Condition):
+        def wait_for(self, predicate):
+            assert not predicate()
+            release.set()
+            return super().wait_for(predicate)
+
+    def pause(*args):
+        entered.set()
+        assert release.wait(60)
+
+    def wait_for_peer(*args):
+        assert entered.wait(60)
+
+    monkeypatch.setattr(recache, "Condition", Drain)
+    with ThreadPoolExecutor(2) as pool, bad[0].register_forward_pre_hook(wait_for_peer), peer[0].register_forward_pre_hook(pause):
+        with pytest.raises(ValueError, match="nan"):
+            recache.measure_production_activation_max_abs(
+                bad[0], torch.tensor([[0, 0], [1, 0]]), {"l1": "NVFP4", "l2": "BF16"}, bad[1],
+                replicas=[peer], map_fn=pool.map, include_activation_quant=False, progress=False, temp_parent=tmp_path)
+        assert not peer[0].l1._forward_pre_hooks and not list(tmp_path.iterdir())
+        assert torch.equal(peer[0].l1(torch.ones(1, 32)), torch.ones(1, 32))
+        assert pool.submit(int, "3").result() == 3
+
+
 def test_the_reduction_unifies_aliases_seen_in_different_parts():
     from prismaquant.production_recache import reduce_activation_max_abs
     parts = [{"l1": 3.0, "other": 1.0}, {"l2": 5.0, "other": 0.5}, {"dead": 0.0}]
@@ -1690,6 +1794,8 @@ def test_a_max_abs_part_seals_its_range_its_values_and_its_runtime(tmp_path, mon
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "0")
     with pytest.raises(ValueError, match="ran on another runtime"):
         join_max_abs_parts(paths, identity=identity)
+    with pytest.raises(ValueError, match="ran on another runtime"):
+        join_max_abs_parts(iter(paths), identity=identity)
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
     assert join_max_abs_parts(paths, identity=identity) == {"l1": 5.0}
     assert "[DEV-MODE] seal recache part runtime" in capsys.readouterr().out
@@ -1714,7 +1820,7 @@ def test_max_abs_parts_join_only_one_recache_that_they_tile(tmp_path):
     model, whole = _replica()
     want = recache_production_weight_cache(model, calibration, assignment, whole, **options)
     joined = join_max_abs_parts(paths, identity=identity)
-    assert joined == want
+    assert joined == want == join_max_abs_parts(iter(paths), identity=identity)
     _model, cache = _replica()
     assert recache_production_weight_cache(None, calibration, assignment, cache, max_abs=joined, **options) == want
     assert cache.activation_max_abs == whole.activation_max_abs and cache.metadata == whole.metadata
@@ -1723,6 +1829,8 @@ def test_max_abs_parts_join_only_one_recache_that_they_tile(tmp_path):
                          ([*paths[:2], part(2, 4, calibration="0" * 32)], "another recache")):
         with pytest.raises((ValueError, RuntimeError), match=message):
             join_max_abs_parts(bad, identity=identity)
+        with pytest.raises((ValueError, RuntimeError), match=message):
+            join_max_abs_parts(iter(bad), identity=identity)
 
 
 def test_the_recache_cli_measures_ranges_and_applies_them_without_a_model(
@@ -2143,6 +2251,27 @@ def test_a_slow_drive_that_would_lengthen_the_transfer_gets_no_slot(drives, monk
     with ExitStack() as scope:
         plane, _keys = _place(_tiers([(fast, 12.5), (slow, 1.5)]), scope, 8)
         assert isinstance(plane, hardware_tiers._Disk) and homes == [fast]
+
+
+def test_a_refused_fast_store_leaves_a_stripe_on_the_remaining_links(drives, monkeypatch):
+    from prismaquant import perturbed_x_cache
+
+    fast, a, b = drives("fast", "a", "b")
+    tiers = _tiers([(fast, 5), (a, 1), (b, 1)], **{d: dict(max_bytes=8192) for d in (a, b)})
+    store = perturbed_x_cache.ExactCotangentScratch
+
+    def open_store(records, *, directory, **kwargs):
+        if directory == fast:
+            raise OSError("cannot open fast store")
+        return store(records, directory=directory, **kwargs)
+
+    monkeypatch.setattr(perturbed_x_cache, "ExactCotangentScratch", open_store)
+    with ExitStack() as scope:
+        plane, keys = _place(tiers, scope, 3)
+        assert [len(s._slots) for s in dict.fromkeys(_homes(plane, keys))] == [2, 1]
+        for key in keys:
+            plane[key] = torch.full((1024,), float(key[1]))
+        assert [plane[key][0].item() for key in keys] == [0., 1., 2.]
 
 
 def test_unweighted_placement_and_one_link_keep_the_fastest_drive(drives, monkeypatch):

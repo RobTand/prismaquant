@@ -410,17 +410,17 @@ def map_in_order(function, items) -> list:
     wait for itself.
     """
     from concurrent.futures import wait
-    from .io_engine import ENGINE
+    from .io_engine import ENGINE, submit_tracked
 
     if threading.current_thread().name.startswith("pq-io"):
         return [function(item) for item in items]
-    futures = [ENGINE.submit(function, item) for item in items]
+    futures = []
     try:
+        for item in items:
+            futures.append(submit_tracked(ENGINE, function, item))
         return [future.result() for future in futures]
     finally:
-        for future in futures:
-            future.cancel()
-        wait(futures)
+        wait([future for future in futures if not future.cancel()])
 
 
 def join_split_checkpoint(space, boundary: int, *, n_probes: int, n_batches: int) -> dict:

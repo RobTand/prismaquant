@@ -28,6 +28,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
+from contextlib import ExitStack
 from pathlib import Path
 
 from . import io_spans
@@ -951,7 +952,7 @@ def join_probe_parts(paths, output, activation_cache_dir) -> dict:
 
     The rows are joined in a private directory beside ``activation_cache_dir``,
     which must not hold anything yet. It takes its place whole, and ``output``
-    follows. A join that fails changes neither.
+    follows. Once the index is visible, its rows stay in place even if the directory sync fails.
     """
     from prismaquant.cost_stage_checkpoint import atomic_write_bytes
     from prismaquant.stage_a_chain_split import map_in_order, require_whole_plane
@@ -965,10 +966,11 @@ def join_probe_parts(paths, output, activation_cache_dir) -> dict:
             raise RuntimeError(f"{path} is not a {PROBE_PART_SCHEMA} document")
     parts.sort(key=lambda part: part["sequences"])
     require_whole_plane([part["sequences"] for part in parts], n_batches=parts[0]["probe"]["meta"]["nsamples"])
-    directories = [Path(part["directory"]) for part in parts]
+    directories = [Path(part["directory"]).resolve() for part in parts]
     if len(set(directories)) != len(parts):
         raise RuntimeError("two probe parts name one row directory")
-    if output.resolve() in paths or any(
+    index = output.resolve()
+    if index in paths or any(
             act == directory or act in directory.parents or directory in act.parents for directory in directories):
         raise RuntimeError("a probe join writes over none of its inputs")
     if act.exists() and any(act.iterdir()):
@@ -986,10 +988,17 @@ def join_probe_parts(paths, output, activation_cache_dir) -> dict:
         raise RuntimeError("the probe parts are not ranges of one draw over one model")
     units = [_part_units(part) for part in parts]
     files = {activation_cache_filename(name): name for name in units[0]}
+    if index == act or index.parent == act and index.name in files:
+        raise RuntimeError("the probe index overlaps the joined activation rows")
     for part, directory in zip(parts, directories):
+        with os.scandir(directory) as entries:
+            rows = {e.name: e for e in entries if e.name.endswith(".pt")}
+        if (index.parent == directory and index.name in files
+                or any(e.is_symlink() and Path(e).resolve() == index for e in rows.values())):
+            raise RuntimeError("the probe index overlaps the source activation rows")
         if ({filename: row["name"] for filename, row in part["rows"].items()} != files
                 or len(files) != len(units[0])
-                or {path.name for path in directory.glob("*.pt")} != set(files)):
+                or rows.keys() != files.keys()):
             raise RuntimeError(f"{directory} does not hold one row file for each unit of its probe part")
     counts, totals, active = _sum_router_tables(parts)
 
@@ -1021,12 +1030,10 @@ def join_probe_parts(paths, output, activation_cache_dir) -> dict:
             "expert_info": probe["expert_info"],
             "meta": {**probe["meta"], "activation_cache_dir": str(activation_cache_dir),
                      "sequence_ranges": [part["sequences"] for part in parts]}}
-        os.rename(staging, act)  # onto nothing, or an empty directory
-        try:
-            atomic_write_bytes(output, pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL))
-        except BaseException:
-            os.rename(act, staging)
-            raise
+        with ExitStack() as rollback:
+            os.rename(staging, act)  # onto nothing, or an empty directory
+            rollback.callback(os.rename, act, staging)
+            atomic_write_bytes(output, pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL), on_publish=rollback.pop_all)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     return payload

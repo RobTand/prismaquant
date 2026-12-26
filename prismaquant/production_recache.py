@@ -17,6 +17,7 @@ import argparse
 from collections.abc import Mapping
 from numbers import Real
 from pathlib import Path
+from threading import Condition
 
 import torch
 import torch.nn as nn
@@ -287,8 +288,8 @@ def measure_production_activation_max_abs(
                 production_weight_cache=cache,
                 include_activation_quant=include_activation_quant,
             )
-            builder.install()
             try:
+                builder.install()
                 for args, kwargs in iter_calibration_forwards(
                     part,
                     _model_device(model),
@@ -304,9 +305,29 @@ def measure_production_activation_max_abs(
                 builder.remove()
             return dict(builder.max_abs)
 
+    # An executor's map can raise while a peer still owns hooks on its model.
+    changed, active, closed = Condition(), 0, False
+
+    def run(item):
+        nonlocal active
+        with changed:
+            if closed:
+                return
+            active += 1
+        try:
+            return item[0], replay(*item[1], item[2])
+        finally:
+            with changed:
+                active -= 1
+                changed.notify_all()
+
     parts = _microbatch_slices(calibration_data, microbatch_size, len(pairs))
-    results = list(map_fn(lambda item: (item[0], replay(*item[1], item[2])),
-                          list(zip(range(len(parts)), pairs, parts))))
+    try:
+        results = list(map_fn(run, list(zip(range(len(parts)), pairs, parts))))
+    finally:
+        with changed:
+            closed = True
+            changed.wait_for(lambda: not active)
     if sorted(index for index, _ in results) != list(range(len(parts))):
         raise ValueError(f"the recache map returned parts {sorted(index for index, _ in results)} "
                          f"of {len(parts)}, not each of them once")
@@ -589,6 +610,7 @@ def join_max_abs_parts(paths, *, identity, profile=None) -> dict[str, float]:
     from prismaquant.dev_mode import seal_check
     from prismaquant.stage_a_chain_split import check_ranges, require_whole_plane
 
+    paths = tuple(paths)
     documents = [_read_max_abs_part(path) for path in paths]
     for path, document in zip(paths, documents):
         if document["identity"] != identity:

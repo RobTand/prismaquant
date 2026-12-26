@@ -370,10 +370,10 @@ def planes(tiers, scope, device, stages=3, *, weighted=False):
             links = _links([tiers[i] for i in members]) if striped else members
             room = [slots_on(i) if striped else math.inf for i in members]
             while any(room) and (shares := _shares(keys, rates, room, links)) is not None:
-                if striped and len({link for link, share in zip(links, shares) if share}) < 2:
-                    break
                 homes = [(i, share) for i, share in zip(members, shares) if share] or [
                     (next(i for i, slots in zip(members, room) if slots), [])]
+                if striped and len(homes) > 1 and len({link for link, share in zip(links, shares) if share}) < 2:
+                    break
                 with ExitStack() as attempt:  # a member that refuses closes the stores opened beside it
                     opened = []
                     for i, share in homes:
