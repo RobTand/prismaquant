@@ -311,8 +311,10 @@ def exl3_eval(directory, *, base, spec, scope, plan, git_commit, pool=None, back
                         assignment=dict(plan["assignment"]), body_shapes=shapes, body_bytes=body,
                         model_sha=snapshot.get("model_sha"), weight_content_sha256=snapshot.get("weight_content_sha256"))
         if shard is not None:
-            from prismaquant.quality_stage import replica, shard_record
-            return shard_record(dict(evidence=evidence, windows=count), replica(resident_reconciliation=rec), windows)
+            from prismaquant.quality_stage import replica, runtime_identity, shard_record
+            import torch
+            runtime = runtime_identity("cuda" if torch.cuda.is_available() else "cpu")
+            return shard_record(dict(evidence=evidence, windows=count, runtime=runtime), replica(resident_reconciliation=rec), windows)
         return _evidence(evidence, [row for _, row in windows], rec)
 
 
@@ -323,20 +325,27 @@ def _evidence(evidence, windows, reconciliation):
 
 
 def join_exl3(shards):
-    """Build the evidence from the shards of all gate windows. Keep the device-local census of each replica."""
+    """Build the evidence from the shards of all gate windows.
+
+    ``replica_reconciliations`` keeps the device-local census of each replica with its ID, in window order.
+    ``resident_reconciliation`` is the census of the replica that scored window 0.
+    """
     from prismaquant.pact_campaign_io import require
-    from prismaquant.quality_stage import join_shards
+    from prismaquant.quality_stage import join_shards, ordered_shards
 
     require(shards, "no EXL3 shards")
     binding = shards[0]["binding"]
     windows = join_shards(range(binding["windows"]), binding, shards)
-    censuses = [shard["replica"]["resident_reconciliation"] for shard in shards]
+    require(isinstance(binding.get("runtime"), dict), "the EXL3 shards name no runtime")
+    owners = [shard["replica"] for shard in ordered_shards(range(binding["windows"]), shards)]
+    censuses = [owner["resident_reconciliation"] for owner in owners]
     require(all(census["ok"] is True for census in censuses), "a replica has an unreconciled resident census")
     e = _evidence(binding["evidence"], windows, censuses[0])
     if not e["variant"]:
         for census in censuses:
             _validate(dict(e, resident_reconciliation=census))
-    return dict(e, replica_reconciliations=censuses)
+    return dict(e, shard_runtime=binding["runtime"], replica_reconciliations=[
+        dict(replica=owner["id"], **owner["resident_reconciliation"]) for owner in owners])
 
 
 def stock_u(model, body, bpw, *, strategy=None):

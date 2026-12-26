@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Mapping
@@ -341,7 +342,7 @@ def measure_emulated_kl(
     from prismaquant.model_runtime import initialize_model_runtime
     initialize_model_runtime()
     from transformers import AutoModelForCausalLM, AutoTokenizer
-    from .quality_stage import replica, shard_record, take_shard
+    from .quality_stage import replica, runtime_identity, shard_record, take_shard
 
     torch.manual_seed(0)
     dev = torch.device(device)
@@ -421,6 +422,7 @@ def measure_emulated_kl(
     binding = {"chunks": len(chunks), "missing": missing, "counts": counts, "provenance": provenance}
     evidence = {"fallbacks": fallbacks, "operations": {q: sorted(ops) for q, ops in swapper.operations.items()}}
     if shard is not None:
+        binding.update(positions=[int(ids.size(1)) for ids in chunks], runtime=runtime_identity(dev))
         return shard_record(binding, replica(**evidence), zip(chosen, rows, strict=True))
     return _emulated_result(binding, rows, [evidence])
 
@@ -443,18 +445,35 @@ def _emulated_result(binding, rows, evidence) -> dict:
         result["n_targets_missing"] = len(binding["missing"])
         result["missing_targets"] = binding["missing"]
     return {**result, **binding["counts"],
-            "provenance": {**binding["provenance"], "activation_operations": operations}}
+            "provenance": {**binding["provenance"], "activation_operations": dict(sorted(operations.items())),
+                           **({"runtime": binding["runtime"]} if "runtime" in binding else {})}}
+
+
+def _check_row(row, positions):
+    """Require the counts and sums that ``_KLAccumulator.row`` can give for one chunk of ``positions`` tokens."""
+    n, sure = row.get("n"), row.get("n_conf")
+    if (row.keys() != {"kl_sum", "kl_conf_sum", "n", "n_conf", "agree_all", "agree_conf"}
+            or any(type(row[k]) is not int for k in ("n", "n_conf", "agree_all", "agree_conf"))
+            or any(type(row[k]) is not float or not math.isfinite(row[k]) for k in ("kl_sum", "kl_conf_sum"))
+            or n != positions or not 0 <= sure <= n or not 0 <= row["agree_conf"] <= sure
+            or not 0 <= row["agree_all"] - row["agree_conf"] <= n - sure or (sure == 0 and row["kl_conf_sum"] != 0)):
+        raise ValueError(f"emu_forward_kl: a shard row differs from its chunk of {positions} positions")
 
 
 def join_emulated_kl(records) -> dict:
     """Build the result of ``measure_emulated_kl`` from the shard records of all chunks."""
-    from .quality_stage import join_shards
+    from .quality_stage import join_shards, ordered_shards
 
     if not records:
         raise ValueError("emu_forward_kl: no shards")
     binding = records[0]["binding"]
-    rows = join_shards(range(binding["chunks"]), binding, records)
-    return _emulated_result(binding, rows, [record["replica"] for record in records])
+    chunks = range(binding["chunks"])
+    rows = join_shards(chunks, binding, records)
+    if not isinstance(binding.get("runtime"), dict):
+        raise ValueError("emu_forward_kl: the shards name no runtime")
+    for row, positions in zip(rows, binding["positions"], strict=True):
+        _check_row(row, positions)
+    return _emulated_result(binding, rows, [record["replica"] for record in ordered_shards(chunks, records)])
 
 
 # ---------------------------------------------------------------------------
@@ -472,14 +491,14 @@ def _expand_uniform(model, fmt: str, col_weights: dict) -> dict:
 
 
 def _join_main(argv) -> int:
-    from .quality_stage import read_shard
+    from .quality_stage import load_shard, publish_new
 
     ap = argparse.ArgumentParser(prog="python -m prismaquant.emu_forward_kl join")
     ap.add_argument("--output", type=Path, required=True)
-    ap.add_argument("shards", type=Path, nargs="+")
+    ap.add_argument("shards", nargs="+", metavar="PATH[@SHA256]")
     args = ap.parse_args(argv)
-    text = json.dumps(join_emulated_kl([read_shard(path.read_bytes()) for path in args.shards]), indent=2)
-    args.output.write_text(text)
+    text = json.dumps(join_emulated_kl([load_shard(path) for path in args.shards]), indent=2)
+    publish_new(args.output, text.encode())
     print(text)
     return 0
 

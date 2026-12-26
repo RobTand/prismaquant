@@ -13,12 +13,14 @@ import sys
 import numpy as np
 import torch
 
-from .digests import bytes_sha256hex, file_sha256hex
+from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, file_sha256hex
 from .g3_numerics import token_kl
 from .quality_replay import (
     _g3_fidelity, _g3_json, _g3_positive, finite_number, g3_inputs, read_binding,
 )
-from .quality_stage import SCHEMA, artifact, cli, g3_candidate_binding, join_shards, replica, shard_record, take_shard
+from .quality_stage import (
+    SCHEMA, artifact, cli, g3_candidate_binding, join_shards, ordered_shards, replica, runtime_identity, shard_record, take_shard,
+)
 
 
 def _array(row, shape, *, verify):
@@ -277,7 +279,7 @@ def _stream(config, protocol, inputs, consume):
             raise ValueError("G3 traversal omitted declared activations")
         if visited != list(range(runner.num_layers)):
             raise ValueError("G3 traversal omitted or reordered layers")
-        return {"profile": type(profile).__name__, "source_execution": execution, "layers": visited,
+        return {"backend": "streamed", "profile": type(profile).__name__, "source_execution": execution, "layers": visited,
                 "source_prefetch": runner.context.prefetch_summary()}
     finally:
         runner.shutdown()
@@ -331,23 +333,44 @@ def measure_g3(config, output, *, shard=None):
 
 
 def _shard_binding(config, execution):
-    return {"config": config, "execution": execution, "torch": torch.__version__}
+    return {"config": config, "execution": execution, "runtime": runtime_identity(config["device"])}
 
 
 def join_g3(config, output, shards):
     """Compute the result from the shards of all windows, on the device of the configuration.
 
-    The reductions run on that device because the replay of the result repeats them there.
+    The reductions run on that device because the replay of the result repeats them there. For the same reason this
+    process must have the code, the libraries and the device type of the shards. The join authenticates
+    the current teacher arrays and candidate files. With retained logits it also repeats the comparison, so the
+    rows of a shard cannot differ from these arrays. A streamed forward is not repeated: pin its shard files.
     """
-    protocol, teacher, _, names, device, _ = prepare_g3(config)
-    execution = shards[0]["binding"]["execution"]
+    protocol, teacher, _, names, device, _ = prepare_g3(config, verify=True)
+    candidate = config["candidate"]
+    execution = shards[0]["binding"]["execution"] if shards else {}
+    if execution.get("backend") != candidate["backend"]:
+        raise ValueError("G3 shards name no execution of the configured candidate backend")
     rows = join_shards(names, _shard_binding(config, execution), shards)
-    if config["candidate"]["backend"] == "streamed":
-        execution = execution | {"source_prefetch": [shard["replica"]["source_prefetch"] for shard in shards]}
+    positions = protocol["context_length"] - 1
+    for row in rows:
+        if (row.keys() != {"kl", "agreement", "detail"} or [type(v) for v in row["kl"]] != [float] * positions
+                or [type(v) for v in row["agreement"]] != [bool] * positions):
+            raise ValueError("a G3 shard has an incomplete window")
+    if candidate["backend"] == "streamed":
+        for row in candidate["assignments"]:
+            if row.get("render"):
+                read_binding(row["render"]["wire"], "G3 rendered wire")
+        for name in ("production_cache", "source_derivative", "static_scales"):
+            if candidate.get(name):
+                read_binding(candidate[name], f"G3 {name}")
+        execution = execution | {"source_prefetch": [
+            shard["replica"]["source_prefetch"] for shard in ordered_shards(names, shards)]}
+    elif DIRECT_ASCII_STRICT.encoded(rows) != DIRECT_ASCII_STRICT.encoded(
+            [row for _, row in measure_g3(config, output, shard=(0, 1))["units"]]):
+        raise ValueError("G3 shard rows differ from the comparison of the current arrays")
     return _g3_facts(config, output, protocol, teacher, names, device, execution,
                      [torch.tensor(row["kl"], dtype=torch.float64, device=device) for row in rows],
                      [torch.tensor(row["agreement"], dtype=torch.bool, device=device) for row in rows],
-                     [row["detail"] for row in rows])
+                     [dict(row["detail"]) for row in rows])
 
 
 def _g3_facts(config, output, protocol, teacher, names, device, execution, rows, agreements, details):

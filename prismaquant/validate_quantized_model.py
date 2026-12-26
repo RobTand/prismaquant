@@ -85,6 +85,7 @@ import math
 import os
 import sys
 import time
+from urllib.parse import urlsplit
 import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass, field, asdict
@@ -762,28 +763,36 @@ def check_perplexity(base_url: str, model_name: str,
     )
 
 
-def check_mtp_acceptance(base_url: str, min_p0: float) -> CheckResult:
+def check_mtp_acceptance(base_url: str, min_p0: float, *, replicas=()) -> CheckResult:
     """Scrape /metrics for spec-decode acceptance rates. Passes if
     position-0 acceptance fraction exceeds `min_p0`. If no spec-decode
-    metrics are exposed (spec-decode not enabled), passes with 'skipped'."""
+    metrics are exposed (spec-decode not enabled), passes with 'skipped'.
+
+    The fraction pools the drafts of all servers, as one server would count them. A server that got no
+    prompt adds no draft. ``metrics["servers"]`` keeps the counts of each one."""
     if (type(min_p0) not in (int, float) or not math.isfinite(min_p0)
             or not 0 <= min_p0 <= 1):
         return CheckResult(name="mtp_acceptance", passed=False,
                            detail="min_p0 must be finite and between 0 and 1")
-    try:
-        text = _get_text(f"{_server_root(base_url)}/metrics")
-    except Exception as e:
-        return CheckResult(
-            name="mtp_acceptance",
-            passed=False,
-            detail=f"/metrics unreachable: {type(e).__name__}: {e}",
-        )
-    drafts = accepted_p0 = None
-    for line in text.splitlines():
-        if line.startswith("vllm:spec_decode_num_drafts_total"):
-            drafts = float(line.split()[-1])
-        elif 'spec_decode_num_accepted_tokens_per_pos_total' in line and 'position="0"' in line:
-            accepted_p0 = float(line.split()[-1])
+    servers = []
+    for url in (base_url, *replicas):
+        try:
+            text = _get_text(f"{_server_root(url)}/metrics")
+        except Exception as e:
+            return CheckResult(
+                name="mtp_acceptance",
+                passed=False,
+                detail=f"/metrics unreachable: {type(e).__name__}: {e}",
+            )
+        drafts = accepted_p0 = None
+        for line in text.splitlines():
+            if line.startswith("vllm:spec_decode_num_drafts_total"):
+                drafts = float(line.split()[-1])
+            elif 'spec_decode_num_accepted_tokens_per_pos_total' in line and 'position="0"' in line:
+                accepted_p0 = float(line.split()[-1])
+        servers.append({"url": url, "drafts": drafts, "accepted_p0": accepted_p0})
+    if replicas:
+        drafts, accepted_p0 = (sum(row[key] or 0 for row in servers) for key in ("drafts", "accepted_p0"))
     if drafts is None or drafts <= 0:
         return CheckResult(
             name="mtp_acceptance",
@@ -792,7 +801,8 @@ def check_mtp_acceptance(base_url: str, min_p0: float) -> CheckResult:
             metrics={"drafts": drafts or 0},
         )
     frac = (accepted_p0 or 0) / drafts
-    metrics = {"drafts": drafts, "accepted_p0": accepted_p0, "accept_rate_p0": frac}
+    metrics = {"drafts": drafts, "accepted_p0": accepted_p0, "accept_rate_p0": frac,
+               **({"servers": servers} if replicas else {})}
     return CheckResult(
         name="mtp_acceptance",
         passed=(frac >= min_p0),
@@ -902,7 +912,7 @@ def run_validation(
         add_special_tokens=add_special_tokens,
         **fan_out,
     ))
-    rep.checks.append(_worst(check_mtp_acceptance(url, min_mtp_accept_p0) for url, _ in servers))
+    rep.checks.append(check_mtp_acceptance(base_url, min_mtp_accept_p0, **({"replicas": urls} if urls else {})))
     if verify_checkpoint is not None:
         if any(verify(base_url=url, model_name=model_name) != identity for url, verify in servers):
             raise ValueError("live engine changed during ship validation")
@@ -1021,6 +1031,42 @@ def _fill_shipcard(args, rep: ValidationReport) -> bool:
 
 
 # -----------------------------------------------------------------
+# Independent replicas
+# -----------------------------------------------------------------
+#: What two servers of one checkpoint must share, so that they compute and sample the same way.
+_SERVING_FIELDS = ("image", "gpu_name", "compute_capability", "package_versions", "enforce_eager", "quantization",
+                   "kv_cache_dtype", "speculative_config", "pq_env")
+
+
+def _serving_contract(manifest):
+    """The arithmetic and sampling settings of one server manifest, without its address, name and local paths."""
+    flags, tokens = [], iter(manifest.get("launch_flags") or ())
+    for token in tokens:
+        if token.partition("=")[0] not in ("--host", "--port", "--served-model-name"):
+            flags.append(token)
+        elif "=" not in token:
+            next(tokens, None)
+    return {"launch_flags": flags, **{name: manifest.get(name) for name in _SERVING_FIELDS}}
+
+
+def _require_independent_servers(servers):
+    """Refuse two ``(url, manifest)`` that name one server process or two serving contracts.
+
+    A PID is unique in one PID namespace of one host. Each container can have its own PID 1.
+    """
+    seen = []
+    for url, manifest in servers:
+        host = manifest.get("host_identity") or {}
+        home = host.get("boot_id") or manifest.get("hostname") or urlsplit(url).hostname
+        seen += [(home, row.get("pid_namespace") or host.get("pid_namespace"), row["pid"]) for row in manifest["processes"]]
+    if len(set(seen)) != len(seen) or not all(manifest["processes"] for _, manifest in servers):
+        raise ValueError("two endpoints of one server are not independent replicas")
+    contracts = [digests.DIRECT_ASCII_STRICT.encoded(_serving_contract(manifest)) for _, manifest in servers]
+    if len(set(contracts)) != 1:
+        raise ValueError("the replicas have different serving contracts (image, GPU type, packages, flags or environment)")
+
+
+# -----------------------------------------------------------------
 # CLI
 # -----------------------------------------------------------------
 def main(argv=None, *, verify_checkpoint=None) -> int:
@@ -1080,6 +1126,8 @@ def main(argv=None, *, verify_checkpoint=None) -> int:
                     help="One more complete server of the same checkpoint, with its own live server fingerprint. "
                          "The checks divide their prompts between the servers. Needs --shipcard. Repeatable.")
     args = ap.parse_args(argv)
+    if any(not all(item.partition("=")) for item in args.replica):
+        ap.error("--replica needs URL=MANIFEST")
     if args.replica and not args.shipcard:
         ap.error("--replica needs --shipcard, because only the live verifier proves that the servers hold one checkpoint")
 
@@ -1111,9 +1159,7 @@ def main(argv=None, *, verify_checkpoint=None) -> int:
             others = [(url, json.loads(Path(path).read_bytes())) for url, _, path in (
                 item.partition("=") for item in args.replica)]
             if others:
-                pids = [row["pid"] for doc in (manifest, *(doc for _, doc in others)) for row in doc["processes"]]
-                if len(set(pids)) != len(pids):
-                    raise ValueError("two endpoints of one server are not independent replicas")
+                _require_independent_servers([(args.base_url, manifest), *others])
             with open_checkpoint_snapshot(model_dir, verify_weight_content=True) as snapshot:
                 check, *checks = [partial(verify_checkpoint, doc, model_dir=model_dir, checkpoint_snapshot=snapshot)
                                   for doc in (manifest, *(doc for _, doc in others))]
