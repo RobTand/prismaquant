@@ -2398,10 +2398,10 @@ def _fold_guard_error(label, frontier, member):
         "would make an exact construction silently approximate.")
 
 
-def _legacy_fused_frontier(menus, pareto, label):
+def _legacy_fused_frontier(menus, pareto, label, *, stream=False):
     """Fold the member menus in Rust. Reject a fold that exceeds the pair limit."""
     frontier, sizes, refused = alloc_candidates_rs.fold(
-        alloc_candidates_rs.program(), menus, pareto, _GROUP_FOLD_MAX_PAIRS, label)
+        alloc_candidates_rs.program(), menus, pareto, _GROUP_FOLD_MAX_PAIRS, label, stream=stream)
     if refused is not None:
         raise _fold_guard_error(label, *refused)
     return frontier, sizes
@@ -2467,14 +2467,7 @@ def tessera_group_composites(
         by_member.append(cells)
 
     if not any(by_member):
-        # No member's menu carries a Tessera rung at all, so the licence
-        # question never arises here: this group belongs entirely to the
-        # per-NAME path, which is production today and every stock model. It
-        # matters that this returns BEFORE the stamp: a receipt written here
-        # would put a licence nobody read (and, unpinned, one that does not
-        # exist) on every fused group of every run, and the caller would hang
-        # a ``_tessera_group_menu`` off a super item that has no Tessera
-        # option in it.
+        # Stock groups have no per-member licence to report.
         return []
 
     shared_classes = set(by_member[0])
@@ -2482,14 +2475,7 @@ def tessera_group_composites(
         shared_classes &= set(cells)
 
     if rate_licence != "per_member":
-        # The licence for the one field this fold varies. Asked whenever a
-        # member carries a rung, whether or not the members happen to share a
-        # class: the answer is a property of the contract, and a group that is
-        # refused the licence must say so even when it would also have had
-        # nothing to fold. Withdrawn (or never
-        # published, i.e. no contract pinned) means there is no per-member rung
-        # to enumerate: decline, stamp why, and let the per-NAME path's uniform
-        # options stand.
+        # Report a refused licence even if the members share no class.
         if report is not None:
             report["__licence__"] = _fused_licence_stamp(
                 licence, rate_licence, shared, folded=False,
@@ -2519,6 +2505,10 @@ def tessera_group_composites(
     out: list["Candidate"] = []
     index = 0
     parameters = max(int(n_params), 1)
+    pair = not paired and not bounded_quality and len(members) == 2
+    if pair:
+        left, right = members
+    candidate, as_int, as_float = Candidate, int, float
     for cell in sorted(shared_classes):
         family, signature = cell
         menus = [cells[cell] for cells in by_member]
@@ -2526,15 +2516,17 @@ def tessera_group_composites(
         if bounded_quality:
             frontier, work = _bounded_quality_frontier(
                 members, menus, label, preserve_runtime_frontier or paired, compose_tuples)
+            count = len(frontier)
         else:
             frontier, sizes = _legacy_fused_frontier(
-                menus, not (preserve_runtime_frontier or paired), label)
+                menus, not (preserve_runtime_frontier or paired), label, stream=True)
             work = {"fold_frontier": sizes}
+            count = sizes[-1]
         option_name = fr.whole_group_option_namer(family)
         for total_bytes, total_cost, fmts in frontier:
             name = option_name(index)
             index += 1
-            member_formats = dict(zip(members, fmts))
+            member_formats = {left: fmts[0], right: fmts[1]} if pair else dict(zip(members, fmts))
             if paired:
                 missing = sorted(set(members) - baseline_assignment.keys())
                 if missing:
@@ -2553,13 +2545,8 @@ def tessera_group_composites(
                 if trade["refused"] and _priced_trade_covers_complete_routed_layers(
                         trade, baseline_assignment, profile):
                     continue
-            out.append(Candidate(
-                fmt=name,
-                bits_per_param=8.0 * total_bytes / parameters,
-                memory_bytes=int(total_bytes),
-                predicted_dloss=max(float(total_cost), 0.0),
-                member_formats=member_formats,
-            ))
+            out.append(candidate(name, 8.0 * total_bytes / parameters, as_int(total_bytes),
+                                 max(as_float(total_cost), 0.0), member_formats=member_formats))
         if report is not None:
             # Keyed by the CELL, not the family: one family can carry more than
             # one shared signature, and reporting them under one key would hide
@@ -2567,7 +2554,7 @@ def tessera_group_composites(
             report[label] = {
                 "member_menu": [len(c[cell]) for c in by_member],
                 **work,
-                "options": len(frontier),
+                "options": count,
                 **({"runtime_frontier_preserved": True}
                    if preserve_runtime_frontier else {}),
             }

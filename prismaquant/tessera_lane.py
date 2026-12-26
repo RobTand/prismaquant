@@ -92,11 +92,14 @@ def is_group_option(fmt: object) -> bool:
     return is_tessera_group_option(fmt)
 
 
-def group_option_name(promotion_class: str, index: int) -> str:
-    """The name of the ``index``-th whole-group option of one family."""
-    from .tessera_formats import tessera_group_option_name
+def group_option_namer(promotion_class: str):
+    from .tessera_formats import tessera_group_option_namer
 
-    return tessera_group_option_name(promotion_class, index)
+    return tessera_group_option_namer(promotion_class)
+
+
+def group_option_name(promotion_class: str, index: int) -> str:
+    return group_option_namer(promotion_class)(index)
 
 
 def fused_signature(fmt: object, shared_fields, *, structure=None):
