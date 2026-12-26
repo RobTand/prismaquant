@@ -6701,6 +6701,31 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "test_dag_federated_wired_lib",
+    srcs = [
+        "test_dag_federated_wired.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/dag_federated_backend",
+        "//:prismaquant/dag_federated_protocol",
+        "//:prismaquant/dag_federated_relay",
+        "//:prismaquant/dag_federated_verify",
+        "//:prismaquant/dag_graph",
+        "//:prismaquant/dag_protocol",
+        "//:prismaquant/dag_reconciler",
+        "//:prismaquant/dag_telemetry",
+        "//:prismaquant/digests",
+        "//:prismaquant/pact_campaign_reconcile",
+        "//:prismaquant/pq_worker_daemon",
+        ":dag_fixtures/__init__",
+        ":dag_fixtures/dag_federated",
+        ":dag_fixtures/pqx_dsv41_dag",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
     name = "test_io_map_digest_routing_1846_lib",
     srcs = [
         "test_io_map_digest_routing_1846.py",
@@ -12009,6 +12034,29 @@ pq_py_library(
     ],
     deps = [
         "//:experiments/lfm_mixed_native_host",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "test_dag_federated_lib",
+    srcs = [
+        "test_dag_federated.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/dag_federated_backend",
+        "//:prismaquant/dag_federated_protocol",
+        "//:prismaquant/dag_federated_relay",
+        "//:prismaquant/dag_federated_verify",
+        "//:prismaquant/dag_flux_backend",
+        "//:prismaquant/dag_graph",
+        "//:prismaquant/dag_protocol",
+        "//:prismaquant/dag_reconciler",
+        "//:prismaquant/pact_campaign_reconcile",
+        "//:prismaquant/pq_worker_daemon",
+        ":dag_fixtures/__init__",
+        ":dag_fixtures/dag_federated",
         "@pq_pip//pytest",
     ],
 )
@@ -23453,6 +23501,26 @@ pq_py_library(
     ],
 )
 
+pq_py_test(
+    name = "test_dag_federated_wired",
+    path = "tests/test_dag_federated_wired.py",
+    library = ":test_dag_federated_wired_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_host_stage",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pq_profile_child",
+        "//:tools/tessera_campaign_container",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_packed_resume_lifetime_audit_lib",
     srcs = [
@@ -25145,6 +25213,7 @@ pq_py_test(
         "//:prismaquant/per_row_pricing.py",
         "//:prismaquant/pipeline.py",
         "//:prismaquant/plan_view.py",
+        "//:prismaquant/pq_worker_daemon.py",
         "//:prismaquant/pqx_a8_fake_quant.py",
         "//:prismaquant/pqx_b2_pool.py",
         "//:prismaquant/pqx_cache.py",
@@ -28326,6 +28395,24 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "dag_fixtures/dag_federated",
+    srcs = [
+        "dag_fixtures/dag_federated.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/dag_federated_backend",
+        "//:prismaquant/dag_federated_protocol",
+        "//:prismaquant/dag_federated_relay",
+        "//:prismaquant/dag_federated_verify",
+        "//:prismaquant/dag_protocol",
+        "//:prismaquant/dag_reconciler",
+        "//:prismaquant/pq_worker_daemon",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
     name = "test_stage_a_plane_window_1121_lib",
     srcs = [
         "test_stage_a_plane_window_1121.py",
@@ -28411,6 +28498,26 @@ pq_py_library(
         ":test_tessera_campaign_resume_lib",
         "@pq_pip//pytest",
     ],
+)
+
+pq_py_test(
+    name = "test_dag_federated",
+    path = "tests/test_dag_federated.py",
+    library = ":test_dag_federated_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_host_stage",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pq_profile_child",
+        "//:tools/tessera_campaign_container",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_library(
