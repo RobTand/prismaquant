@@ -1674,3 +1674,24 @@ def test_live_frees_plan_before_source_and_streams_linear_without_changing_outpu
     assert abs(row["source_rel"] - W._rel(w_exact, src)) <= 1e-15
     assert row["rel_m1"] < 1e-2 and row["rel_m32"] < 1e-2
 
+
+def test_optional_dense_memory_bounds_rebalance_keeps_routed_encode_unchanged(world):
+    """Optional memory_bounds['dense'] rebalances Spark dense H=18/U=18 (36 GiB booked) without
+    lowering routed expert encode VRAM (20 GiB) or breaking recipes without a 'dense' key."""
+    # Without 'dense' key: dense units inherit 'encode' bounds (backward compatible).
+    world.execution["memory_bounds"]["encode"]["sparky"] = bounds(16, 20)
+    world.execution["memory_bounds"]["encode"]["sparklina"] = bounds(16, 20)
+    world.execution["memory_bounds"]["head"] = {h: bounds(20, 16) for h in SPARKS}
+    g_default, _ = build(world)
+    dense_default = g_default.nodes["dsv41_encode[L00-dense]"].resource_req
+    assert (dense_default.host_limit_bytes, dense_default.vram_limit_bytes, dense_default.memory_gib) == (16 << 30, 20 << 30, 36)
+
+    # With 'dense' key set to H=18/U=18 on Sparks: dense rebalances while experts keep H=16/U=20.
+    world.execution["memory_bounds"]["dense"] = {h: bounds(18, 18) for h in SPARKS}
+    g_dense, _ = build(world)
+    dense_req = g_dense.nodes["dsv41_encode[L00-dense]"].resource_req
+    expert_req = g_dense.nodes["dsv41_encode[L00-e000-016]"].resource_req
+    head_req = g_dense.nodes["dsv41_encode[head]"].resource_req
+    assert (dense_req.host_limit_bytes, dense_req.vram_limit_bytes, dense_req.memory_gib) == (18 << 30, 18 << 30, 36)
+    assert (expert_req.on("sparky").host_limit_bytes, expert_req.on("sparky").vram_limit_bytes, expert_req.on("sparky").memory_gib) == (16 << 30, 20 << 30, 36)
+    assert (head_req.host_limit_bytes, head_req.vram_limit_bytes, head_req.memory_gib) == (20 << 30, 16 << 30, 36)

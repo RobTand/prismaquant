@@ -257,8 +257,12 @@ def check_final_memory(sample, budget, final_peak):
          f"final cgroup peak {peak} B exceeds the attempt limits")
 
 
-def encode_shape(unit):
-    return "head" if unit["kind"] == "head" else "encode"
+def encode_shape(unit, memory_bounds=None):
+    if unit["kind"] == "head":
+        return "head"
+    if unit["kind"] == "dense" and memory_bounds and "dense" in memory_bounds:
+        return "dense"
+    return "encode"
 
 
 def b2_shape(part):
@@ -1160,7 +1164,7 @@ def graph(docs, out, until, fleet, documents, launcher, store):
         need(hosts, f"no host may encode {name}")
         gate = () if name in first.values() or name in producers else ("dsv41_depth_gate",)
         make = encode(u, pilot_host=hosts[0]) if name in producers else encode(u)
-        add(unit_name(name), ("dsv41_capture", *gate), make, *gpu(hosts, encode_shape(u), ESTIMATE_S[u["kind"]], 2 << 30 if u["kind"] == "experts" else 4 << 30))
+        add(unit_name(name), ("dsv41_capture", *gate), make, *gpu(hosts, encode_shape(u, execution.get("memory_bounds")), ESTIMATE_S[u["kind"]], 2 << 30 if u["kind"] == "experts" else 4 << 30))
 
     def parity(layer, family, ids):
         def make(p):
