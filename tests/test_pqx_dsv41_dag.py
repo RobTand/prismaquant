@@ -1,7 +1,8 @@
 """DeepSeek-V4.1 on the fleet DAG: the capture input, the depth gate, the hosts, the pool, B2 and one whole campaign.
 
 The campaign test runs the real recipe reader, graph, controller, ledger, Flux backend, worker entry and acceptance. Only the broker and
-the GPU containers are fakes, on virtual time. One CPU and under 512 MiB. The tests of real fleet files have the ``fleet_data`` mark."""
+the GPU containers are fakes, on virtual time. Budget four cores and 8 GiB for one test process, including helpers.
+The tests of real fleet files have the ``fleet_data`` mark."""
 import builtins
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
@@ -21,8 +22,8 @@ import pytest
 from prismaquant import dag_flux_backend as adapter, dag_reconciler, dag_telemetry as tel, dag_worker_telemetry as wtel, flux_jobs as flux
 from prismaquant import pact_campaign_reconcile as controller, pqx_dsv41_dag as D, pqx_dsv41_workers as K
 from prismaquant.dag_protocol import HOST_YIELD_PAUSE_S, AdmissionHold, HostYield
-from prismaquant.urtq_names import format_urtq_name
-from prismaquant.urtq_spec import urtq_linear_bytes
+from prismaquant.urtq_names import format_urtq_name, parse_urtq_format_name
+from prismaquant.urtq_spec import leaf_descriptor, urtq_linear_bytes, validate_pqx_1_0
 
 CAMPAIGN = Path("/mnt/shared/flux-jobs/dsv41-urtq1-campaign-20261225")
 LIVE = CAMPAIGN / "ws-c-pact-encode/data/capture_v2"
@@ -78,40 +79,47 @@ def paired_rows(menus, grams=A):
                 yield dict(leaf=leaf, rate=rate, fisher=dict(deepcopy(arm), tensors_sha256=sha), unit=arm)
 
 
-@pytest.fixture
-def world(tmp_path):
-    """Pins, a finished capture of 3 layers and a recipe with trixie as an added host."""
-    data = tmp_path / "data"
-    mask = [[0, 0, 1, 1], [0, 1, 1, 1], [0, 0, 0, 1], [1, 1, 1, 1]]
-    raw = json.dumps(dict(completion_mask=dict(dtype="BOOL", shape=[4, 4], data_offsets=[0, 16]))).encode()
-    draw = put(data / "draws/b2.safetensors", len(raw).to_bytes(8, "little") + raw + bytes(sum(mask, [])))
-    sources, wheel = put(data / "sources.json", dict(tensors={})), {k: put(data / f"{k}.whl", k.encode()) for k in D.KINDS}
-    plan = dict(layers=LAYERS, blocks=[[0, 2], [2, 4]], fishers=[dict(rows=[0, 2], parts=[[1, 3], [0, 1]])], active={"0:2": 5, "2:4": 4})
-    fleet = {h: dict(kind="spark", model=m, stages=["capture", "encode", "parity"]) for h, m in zip(SPARKS, ("staged", "shared"))}
-    fleet |= dict(celestia=dict(kind="celestia", model="shared", stages=["encode", "parity"]), trixie=dict(kind="trixie", model="shared", stages=["encode"], kinds=["experts"], max_experts=16, nap_s=120))
-    pins = dict(source=dict(config_sha256="1" * 64, index_sha256="2" * 64), draws={"b2.safetensors": dict(sha256=draw["sha256"], mask_sha256=hashlib.sha256(bytes(sum(mask, []))).hexdigest(), rows=4, active_targets=9)},
-                engram={}, harness=dict(src_tree_sha256="3" * 64), method=dict(seed=17, probes=1, seq_len=4), hosts={k: dict(image_id=k * 3, wheel_sha256=wheel[k]["sha256"], pq_io_rs_sha256="4" * 64) for k in D.KINDS}, capture=plan, guard=GUARD,
-                continuation=dict(parts={}), source_tensors_sha256=sources["sha256"], shared_source=dict(path="/m", shards={}), fleet=fleet, parity=dict(LIMITS, families=["celestia", "spark"], source="text"))
-    pins["numerics_sha256"] = NUMERICS
-    root = data / "capture"
+def write_capture(root, pins):
+    plan = pins["capture"]
     identity = D.dsv41_capture_identity(pins, NUMERICS)
     gen = dict(schema="dsv41.generation.v1", generation_id="b" * 32, identity=identity, identity_sha256=D.digest(identity), plan=plan)
     manifest = dict(schema="dsv41.capture_manifest.v1", generation_id="b" * 32, identity_sha256=gen["identity_sha256"], generation_sha256=put(root / "GENERATION.json", gen)["sha256"], parts={})
     for name, part in D.parts(plan).items():
-        files, markers = D.expected_files(part, LAYERS)
+        files, markers = D.expected_files(part, plan["layers"])
         doc = dict(schema="dsv41.complete.v2", part=name, **part, generation_id="b" * 32, identity_sha256=gen["identity_sha256"], jobs=dict(sweep=dict(exit=0, free="status=FREE x", host="sparky"), verify=dict(exit=0)),
                    files={f: dict(bytes=tensor_file(root / name / f, {"v": ("F32", [2], 8)}), tensors_sha256=A) for f in files}, markers={m: put(root / name / m, dict(m=m))["sha256"] for m in markers},
                    active_targets=plan["active"]["{}:{}".format(*part["rows"])], observed_active_targets=plan["active"]["{}:{}".format(*part["rows"])], peak_bytes=1, wall_s=1.0)
         put(root / name / "sweep_x.json", {})
         manifest["parts"][name] = put(root / name / "COMPLETE.json", doc)["sha256"]
     sha = put(root / "CAPTURE_MANIFEST.json", manifest)["sha256"]
+    return gen, sha
+
+
+@pytest.fixture
+def world(tmp_path):
+    """Pins, a finished capture of 3 layers and a recipe with trixie as an added host."""
+    data = tmp_path / "data"
+    mask = [[0, 0, 1, 1], [0, 1, 1, 1], [0, 0, 0, 1], [1, 1, 1, 1]]
+    raw = json.dumps(dict(completion_mask=dict(dtype="BOOL", shape=[4, 4], data_offsets=[0, 16]))).encode()
+    draw = put(data / "draws/b2_fit.safetensors", len(raw).to_bytes(8, "little") + raw + bytes(sum(mask, [])))
+    put(data / "engram/b2_fit_L01.safetensors", b"fit")
+    sources, wheel = put(data / "sources.json", dict(tensors={})), {k: put(data / f"{k}.whl", k.encode()) for k in D.KINDS}
+    plan = dict(layers=LAYERS, blocks=[[0, 2], [2, 4]], fishers=[dict(rows=[0, 2], parts=[[1, 3], [0, 1]])], active={"0:2": 5, "2:4": 4})
+    fleet = {h: dict(kind="spark", model=m, stages=["capture", "encode", "parity"]) for h, m in zip(SPARKS, ("staged", "shared"))}
+    fleet |= dict(celestia=dict(kind="celestia", model="shared", stages=["encode", "parity"]), trixie=dict(kind="trixie", model="shared", stages=["encode"], kinds=["experts"], max_experts=16, nap_s=120))
+    pins = dict(source=dict(config_sha256="1" * 64, index_sha256="2" * 64), draws={"b2_fit.safetensors": dict(sha256=draw["sha256"], mask_sha256=hashlib.sha256(bytes(sum(mask, []))).hexdigest(), rows=4, active_targets=9)},
+                engram={}, harness=dict(src_tree_sha256="3" * 64), method=dict(seed=17, probes=1, seq_len=4), hosts={k: dict(image_id=k * 3, wheel_sha256=wheel[k]["sha256"], pq_io_rs_sha256="4" * 64) for k in D.KINDS}, capture=plan, guard=GUARD,
+                continuation=dict(parts={}), source_tensors_sha256=sources["sha256"], shared_source=dict(path="/m", shards={}), fleet=fleet, parity=dict(LIMITS, families=["celestia", "spark"], source="text"))
+    pins["numerics_sha256"] = NUMERICS
+    root = data / "capture"
+    gen, sha = write_capture(root, pins)
 
     image = {k: f"reg/{k}@sha256:" + "a" * 64 for k in D.KINDS}
     card = dict(host="trixie", platform="x86_64-cuda", device="sm_86", gpus=1, shares_per_gpu=1, uma=False, device_bytes=9 << 30, host_bytes=10 << 30)
     claim = dict(numeric_class="sm_86", rate=1.05, image=image["trixie"], kernel=wheel["trixie"]["sha256"])
     proof = put(data / "trixie-evidence.json", dict(card, schema="prismaquant.host_evidence.v1", role="encode", **claim))
     admitted = put(data / "eligibility.json", dict(schema="prismaquant.host_eligibility.v1", generation=2, hosts=[dict(card, cores=4, memory_gib=10, scratch=["/var/tmp", "ext4"], qualifications=dict(encode=dict(claim, evidence=dict(proof, path="trixie-evidence.json"))))]))
-    runtime = dict(numerics="/n", numerics_sha256=NUMERICS, src="/s", model="/m", staged_model="/sm", harness="/h", sizing="/z", source_tensors=sources["path"], io_rs_root="/r", io_rs={}, draws=str(data / "draws"), engram="/e/b2", images=image, wheels={k: v["path"] for k, v in wheel.items()})
+    runtime = dict(numerics="/n", numerics_sha256=NUMERICS, src="/s", model="/m", staged_model="/sm", harness="/h", sizing="/z", source_tensors=sources["path"], io_rs_root="/r", io_rs={}, draws=str(data / "draws"), engram=str(data / "engram/b2_fit"), images=image, wheels={k: v["path"] for k, v in wheel.items()})
     encode = dict(menus=MENUS, experts=32, experts_per_unit=16, o_groups=2, depth_layers=[0, 2])
     encode["paired_l2"] = put(data / "paired.json", dict(schema="dsv41.paired_l2.v1", draw_role="encode", capture_manifest_sha256=sha,
         guard=GUARD, code_sha256=D.digest([D.tree_sha(Path(K.__file__).parent, ("pqx_dsv41_workers.py", "pqx_dsv41_contract.py")), NUMERICS, pins["harness"]]),
@@ -132,7 +140,7 @@ def world(tmp_path):
         doc = dict(schema=D.SCHEMA, capture=dict(root=str(root), sha256=sha, generation_id="b" * 32))
         return put(tmp_path / "recipe.json", doc | {k: put(tmp_path / f"{k}.json", v) for k, v in docs.items()})["path"]
 
-    tuning = dict(hosts=dict(sparky="staged", sparklina="shared"), draw="b2.safetensors", draw_role="b2_fit", probe_distribution="rademacher", temperature=1.0, roster_sha256=None, active={"0:2": 5, "2:4": 4}, cuts=["2:3", "0:2"], experts_per_token=2)
+    tuning = dict(hosts=dict(sparky="staged", sparklina="shared"), draw="b2_fit.safetensors", draw_role="b2_fit", probe_distribution="rademacher", temperature=1.0, roster_sha256=None, active={"0:2": 5, "2:4": 4}, cuts=["2:3", "0:2"], experts_per_token=2)
     return SimpleNamespace(root=root, sha=sha, pins=pins, gen=gen, recipe=recipe, tuning=tuning, runtime=runtime, encode=encode, execution=execution, tmp=tmp_path)
 
 
@@ -598,8 +606,12 @@ def shape_of(leaf):
     return [16, 32] if leaf.endswith("w2") else [32, 16]
 
 
-def unit_files(output, unit, plan, digests, bind, refuse=()):
-    """The files that the encoder writes for ``unit``: zeros with true shapes, rows and digests."""
+def unit_files(output, unit, plan, digests, bind, refuse=(), shapes=None):
+    """Use small headers for controller tests and real planes for the release tests."""
+    if shapes:
+        import torch
+        from tests import pqx_dsv41_fixtures as F
+        rng = torch.Generator().manual_seed(11)
     groups = {}
     for x in D.leaves_of(unit, plan):
         groups.setdefault((x.endswith("w2"), ".shared_experts." in x), []).append(x)
@@ -607,23 +619,28 @@ def unit_files(output, unit, plan, digests, bind, refuse=()):
         rows, tensors = [], {}
         for x in leaves:
             for rate in D.menu_of(x, plan["menus"]):
-                n, k = shape_of(x)
+                n, k = shapes[x] if shapes else shape_of(x)
                 lay, name = urtq_linear_bytes(k, n, rate), format_urtq_name(rate)
-                tensors |= {f"{x}|{name}.ext.trellis": ("I16", lay.trellis_shape, 2 * math.prod(lay.trellis_shape)), f"{x}|{name}.urtq1": ("I32", [], 4), f"{x}|{name}.su": ("F16", [k], 2 * k), f"{x}|{name}.sv": ("F16", [n], 2 * n)}
+                if shapes:
+                    tensors |= {f"{x}|{name}.{p}": t for p, t in F.urtq1(rng, k, n, rate).items()}
+                else:
+                    tensors |= {f"{x}|{name}.ext.trellis": ("I16", lay.trellis_shape, 2 * math.prod(lay.trellis_shape)), f"{x}|{name}.urtq1": ("I32", [], 4), f"{x}|{name}.su": ("F16", [k], 2 * k), f"{x}|{name}.sv": ("F16", [n], 2 * n)}
                 bad = (x, rate) in refuse
                 guard = dict(rel_frob=0.3, max_row_rel_frob=2.4 if bad else 1.0, reasons=[])
                 why = D.rejections(0.5, guard, 2.0)
                 routed = ".ffn.experts." in x
                 price = "unit (routed policy)" if routed else "exact completion diagonal" if x == "head" else "completion-masked Rademacher estimate"
                 rows.append(dict(leaf=x, format=name, rate=rate, shape=[n, k], scale_dtype="fp16", guard=guard, guard_version=GUARD["version"], admitted=not why, rejected=why, proxy_error=0.5, unit_price=routed, price=price, wire_bytes=lay.disk_bytes, resident_bytes=lay.resident_bytes))
-        size = tensor_file(output / f"part{i}.safetensors", tensors)
-        put(output / f"part{i}.json", dict(rows=rows, digests=digests, inputs=[], guard=GUARD, bind=bind, files={f"part{i}.safetensors": dict(bytes=size, tensors_sha256=hashlib.sha256(json.dumps([bind["unit"], i]).encode()).hexdigest())}))
+        file = f"part{i}.safetensors"
+        size = (F.write_shard if shapes else tensor_file)(output / file, tensors)
+        sha = F.tensors_sha256(tensors) if shapes else hashlib.sha256(json.dumps([bind["unit"], i]).encode()).hexdigest()
+        put(output / f"part{i}.json", dict(rows=rows, digests=digests, inputs=[], guard=GUARD, bind=bind, files={file: dict(bytes=size, tensors_sha256=sha)}))
 
 
-def fake_encode(spec, output, env, refuse=()):
+def fake_encode(spec, output, env, refuse=(), shapes=None):
     unit, plan = spec["unit"], spec["plan_doc"]
     bind = dict(unit=unit["id"], claim=f"{output.parent.parent.name}.{output.parent.name}")
-    unit_files(output, unit, plan, spec["digests"], bind, refuse)
+    unit_files(output, unit, plan, spec["digests"], bind, refuse, shapes)
     got = D.check_unit_files(output, unit, plan, GUARD, spec["digests"], bind)
     host = env["WSC_HOST"]
     budget = spec.get("budget", D.booking(True, **bounds(16, 20)))
@@ -667,10 +684,11 @@ def fake_b2(spec, output, env):
     state = D.state_dir(Path(spec["forward"]) if spec["forward"] else output)
     sha = None if last else hashlib.sha256(part["name"].encode()).hexdigest()
     args = dict(state=state, handoff_sha256=spec["state"] and spec["state"]["sha256"])
-    put(output / "sweep_x.json", dict(env=env, args=args, handoff=dict(sha256=sha), identity=dict(generation_id=spec["generation_id"], identity_sha256=e["identity_sha256"], draw=dict(sha256=e["b2"]["draw_sha256"], rows=part["rows"], role="b2_fit")), rows=part["rows"], seed=17, probes=1, seq_len=4,
+    provenance = D.b2_draw_disjoint_provenance(spec["capture"]["sha256"], spec["generation_id"])
+    put(output / "sweep_x.json", dict(env=env, args=args, handoff=dict(sha256=sha), identity=dict(generation_id=spec["generation_id"], identity_sha256=e["identity_sha256"], draw=dict(sha256=e["b2"]["draw_sha256"], rows=part["rows"], role="b2_fit", disjoint=None, disjoint_provenance=provenance)), rows=part["rows"], **spec["pins"]["method"],
                                       digests=spec["pins"]["source"], active_targets=spec["b2"]["active"]["{}:{}".format(*part["rows"])], peaks=dict(conservative_uma=5 << 30, cuda_reserved=4 << 30, maxrss=GIB), wall_s=400.0))
     files = {p.name: D.file_sha(p) for p in output.iterdir()}
-    put(output / "part.json", dict(budget=spec["budget"], **sample(spec["budget"]["booked_gib"]), schema="dsv41.b2_part.v2", part=part, files=files, sweep="sweep_x.json", env=env, state=dict(sha256=sha, dir=state), timings=dict(setup_s=20.0, compute_s=300.0, tokens=tokens, units=1)))
+    put(output / "part.json", dict(budget=spec["budget"], **sample(spec["budget"]["booked_gib"]), schema="dsv41.b2_part.v2", part=part, draw_disjoint_provenance=provenance, files=files, sweep="sweep_x.json", env=env, state=dict(sha256=sha, dir=state), timings=dict(setup_s=20.0, compute_s=300.0, tokens=tokens, units=1)))
 
 
 # ---- the depth gate ---------------------------------------------------------------------------------------------------------
@@ -1119,7 +1137,7 @@ def b2_job(job):
     host = dict(job.spec["host"], **D.KINDS["spark"], name="sparky", kind="spark", lab=False)
     ref = dict(path="/p/x", sha256=A)
     return dict(job.spec, op="b2", host=host, part=dict(layers=None, rows=[0, 2]), pool=ref, plan=ref, decision=ref, expected=ref, evidence=ref,
-                b2=dict(draw="b2.safetensors", draw_role="b2_fit"))
+                b2=dict(draw="b2_fit.safetensors", draw_role="b2_fit"))
 
 
 def b2_mounts(job, spec):
@@ -1133,10 +1151,12 @@ def test_b2_container_mounts_engram_only_when_configured(job, engram):
     if not engram:
         del spec["runtime"]["engram"]
     mounts = b2_mounts(job, spec)
-    draw = Path(spec["runtime"]["draws"]) / "b2.safetensors"
+    draw = Path(spec["runtime"]["draws"]) / "b2_fit.safetensors"
     assert {f"{draw}:{draw}:ro", "/p:/p:ro", "/p/x:/p/x:ro"} <= mounts
     assert f"{draw.parent}:{draw.parent}:ro" not in mounts
-    assert ("/e:/e:ro" in mounts) is engram
+    root = job.tmp / "data/engram"
+    file = root / "b2_fit_L01.safetensors"
+    assert (f"{file}:{file}:ro" in mounts) is engram and f"{root}:{root}:ro" not in mounts
 
 
 FIT = "b2_fit_128x2048.safetensors"
@@ -1175,9 +1195,9 @@ def sealed_draws(monkeypatch, draws, sibling=True):
 @pytest.fixture
 def fit(job, world):
     draws, model, numerics = Path(world.runtime["draws"]), job.tmp / "model", job.tmp / "numerics"
-    (draws / "b2.safetensors").rename(draws / FIT)
+    (draws / "b2_fit.safetensors").rename(draws / FIT)
     pins = world.pins
-    pins["draws"][FIT] = pins["draws"].pop("b2.safetensors")
+    pins["draws"][FIT] = pins["draws"].pop("b2_fit.safetensors")
     pins["draws"].update({SEALED: dict(sha256=A), ENCODE: dict(sha256=A)})
     pins["source"].update(holes=[], retained_spans={})
     for name, key in (("staged.json", "staged_manifest"), ("config.json", "config"), ("model.safetensors.index.json", "index"), ("tokenizer.json", "tokenizer")):
@@ -1188,8 +1208,9 @@ def fit(job, world):
     spec = b2_job(job)
     spec["host"]["model"] = "staged"
     spec["runtime"].update(staged_model=str(model), numerics=str(numerics), engram=str(job.tmp / "engram/b2_fit"))
-    spec.update(pins=pins, b2=dict(world.tuning, draw=FIT, roster_sha256=A), state_dir="/nvme/test", layers=LAYERS)
-    return SimpleNamespace(spec=spec, draws=draws, draw=draws / FIT, model=model, identity=D.capture_identity(pins, pins["numerics_sha256"]))
+    spec.update(capture=dict(root=str(world.root), sha256=world.sha), generation_id=world.gen["generation_id"],
+                pins=pins, b2=dict(world.tuning, draw=FIT, roster_sha256=A), state_dir="/nvme/test", layers=LAYERS)
+    return SimpleNamespace(spec=spec, draws=draws, draw=draws / FIT, model=model, identity=D.dsv41_capture_identity(pins, pins["numerics_sha256"]))
 
 
 def test_b2_mounts_only_pinned_fit_files(job, fit, monkeypatch):
@@ -1214,6 +1235,8 @@ def test_b2_mounts_only_pinned_fit_files(job, fit, monkeypatch):
 def test_b2_unpinned_engram_never_mounts_an_existing_directory(job, fit):
     root = job.tmp / "engram"
     active = root / "b2_fit_L01.safetensors"
+    with pytest.raises(ValueError, match="Engram directory missing"):
+        b2_mounts(job, fit.spec)
     put(root / "encode_L01.safetensors", b"other")
     with pytest.raises(ValueError, match="B2 Engram"):
         b2_mounts(job, fit.spec)
@@ -1224,13 +1247,82 @@ def test_b2_unpinned_engram_never_mounts_an_existing_directory(job, fit):
         b2_mounts(job, fit.spec)
 
 
+def test_b2_only_accepts_fit_names_and_roles():
+    for name in ("b2_fit.safetensors", FIT):
+        assert D.check_b2_draw(dict(draw=name, draw_role="b2_fit"), {name: dict(role="b2_fit")}) == name
+    with pytest.raises(ValueError, match="B2 method"):
+        D.check_b2_draw(dict(draw=FIT))
+    for stem in ("b2", "held_out_64x2048", "held-out_1", "eval_a_b", "encode_512x2048_v2", "validation_1",
+                 "B2_FIT", "b2_fitX", "b2_fit_heldout", "b2_fit_\x01", "b2_fit_a:b", r"b2_fit_a\b"):
+        name = f"{stem}.safetensors"
+        with pytest.raises(ValueError, match="B2 draw"):
+            D.check_b2_draw(dict(draw=name, draw_role="b2_fit"), {name: dict(role="b2_fit")})
+        with pytest.raises(ValueError, match="B2 Engram"):
+            D.check_b2_engram(f"/e/{stem}")
+    for bad in ("heldout", "x:y", r"a\b", "../x", "\n", "x/../y"):
+        with pytest.raises(ValueError, match="B2 Engram"):
+            D.check_b2_engram("/e/b2_fit", {f"b2_fit_L{bad}.safetensors": A})
+
+
+@pytest.mark.parametrize("directory", ["draws", "engram"])
+def test_b2_refuses_parent_mounts_and_aliases(job, fit, monkeypatch, directory):
+    spec, runtime = fit.spec, fit.spec["runtime"]
+    root = Path(runtime["draws"]) if directory == "draws" else Path(runtime["engram"]).parent
+    pin = put(Path(runtime["engram"]).parent / "b2_fit_L01.safetensors", b"active")
+    spec["pins"]["engram"]["b2_fit_L01.safetensors"] = pin["sha256"]
+    alias = job.tmp / "alias"
+    alias.symlink_to(root.parent, target_is_directory=True)
+    nested_link = job.tmp / "nested_link"
+    nested_link.symlink_to(root / SEALED)
+    output, scratch = job.tmp / "result", job.tmp / "scratch"
+
+    def mounts(s=spec, out=output, tmp=scratch):
+        return K._container(s, out, tmp, "b2", "image", "state")
+
+    assert mounts()
+    linked = job.tmp / "public/link"
+    linked.parent.mkdir()
+    linked.symlink_to(root, target_is_directory=True)
+    via_link = runtime | {directory: str(linked if directory == "draws" else linked / "b2_fit")}
+    with pytest.raises(ValueError, match="B2 mount"):
+        D.check_b2_inputs(dict(spec, runtime=dict(via_link, src=str(linked.parent))))
+    with pytest.raises(ValueError, match="B2 mount"):
+        mounts(out=f"{root.parent}:/extra")
+    for path in (root, root.parent, alias, root / "..", root / SEALED, nested_link):
+        for changed in [dict(spec, capture=dict(root=path)), *(dict(spec, runtime=dict(runtime, **{k: path}))
+                        for k in ("src", "model", "staged_model", "numerics", "harness", "sizing", "source_tensors", "io_rs_root"))]:
+            with pytest.raises(ValueError, match="B2 mount"):
+                D.check_b2_inputs(changed)
+            with pytest.raises(ValueError, match="B2 mount"):
+                mounts(changed)
+        for key in ("plan", "pool", "expected", "evidence", "decision"):
+            with pytest.raises(ValueError, match="B2 mount"):
+                mounts(dict(spec, **{key: dict(path=path / "POOL_MANIFEST.json" if key == "pool" else path)}))
+        with pytest.raises(ValueError, match="B2 mount"):
+            mounts(out=path)
+        with pytest.raises(ValueError, match="B2 mount"):
+            mounts(tmp=path)
+        with monkeypatch.context() as patch:
+            patch.setenv("OUT", str(path))
+            with pytest.raises(ValueError, match="B2 mount"):
+                mounts()
+        with monkeypatch.context() as patch:
+            patch.setattr(D, "STATE", path)
+            with pytest.raises(ValueError, match="B2 mount"):
+                mounts()
+        with monkeypatch.context() as patch:
+            patch.setattr(K, "__file__", str(path / "package/module.py"))
+            with pytest.raises(ValueError, match="B2 mount"):
+                mounts()
+
+
 def test_b2_rejects_invalid_draw_and_engram_inputs(world):
-    for bad in (None, {}, [], *(dict(draw=x) for x in (None, "", 5, ".", "..", "b2", "sub/b2.safetensors", r"sub\b2.safetensors", "EVAL.safetensors", "eval_1.safetensors", "EnCode.safetensors", "xHELDOUT.safetensors"))):
+    for bad in (None, {}, [], *(dict(draw=x) for x in (None, "", 5, ".", "..", "b2", "sub/b2_fit.safetensors", r"sub\b2_fit.safetensors", "EVAL.safetensors", "eval_1.safetensors", "EnCode.safetensors", "xHELDOUT.safetensors"))):
         with pytest.raises(ValueError, match="B2"):
             D.check_b2_draw(bad)
     for pins in ({}, {FIT: None}, {FIT: dict(role=None)}):
         with pytest.raises(ValueError, match="fit pin"):
-            D.check_b2_draw(dict(draw=FIT), pins)
+            D.check_b2_draw(dict(draw=FIT, draw_role="b2_fit"), pins)
     for prefix in (None, "", "/e/HELDOUT_eval", "/e/encode", "/e/eval"):
         with pytest.raises(ValueError, match="B2 Engram"):
             D.recipe(world.recipe(dict(world.tuning, decision=decision(world)), runtime=dict(world.runtime, engram=prefix)), "dsv41_b2")
@@ -1286,7 +1378,10 @@ def test_b2_sweep_uses_the_pinned_fit_identity(world, fit, monkeypatch, sibling)
     spec, out = fit.spec, world.tmp / "part"
     out.mkdir()
     sha = hashlib.sha256(fit.draw.read_bytes()).hexdigest()
-    expected = dict(role="b2_fit", sha256=sha, rows=[0, 2], disjoint=None)
+    provenance = dict(source="pinned_capture_markers", capture_manifest_sha256=world.sha, generation_id="b" * 32,
+                      encode_verified_distinct_draws=3,
+                      note="B2 is isolated from sealed draws; draw disjointness is proven by the pinned capture markers verified during encode")
+    expected = dict(role="b2_fit", sha256=sha, rows=[0, 2], disjoint=None, disjoint_provenance=provenance)
     identity_sha = D.digest(fit.identity)
     put(world.root / "GENERATION.json", dict(world.gen, identity=fit.identity, identity_sha256=identity_sha))
     pool = SimpleNamespace(sha256=A, bound=dict.fromkeys(D.EVIDENCE["bound"], A), guard=GUARD)
@@ -1297,7 +1392,7 @@ def test_b2_sweep_uses_the_pinned_fit_identity(world, fit, monkeypatch, sibling)
         path = Path(argv[argv.index("--draw") + 1])
         assert path == fit.draw
         assert common.draw_identity(path, (0, 2)) == sweep.draw_identity(path, (0, 2)) == expected
-        put(out / "sweep_x.json", dict(peaks=dict(cuda_reserved=0, rss=1), handoff=dict(sha256=A), loop_s=1, tokens=8))
+        put(out / "sweep_x.json", dict(identity=dict(draw=sweep.draw_identity(path, (0, 2))), peaks=dict(cuda_reserved=0, rss=1), handoff=dict(sha256=A), loop_s=1, tokens=8))
 
     common, sweep = SimpleNamespace(draw_identity=object()), SimpleNamespace(draw_identity=object(), main=main)
     original = common.draw_identity, sweep.draw_identity
@@ -1308,6 +1403,8 @@ def test_b2_sweep_uses_the_pinned_fit_identity(world, fit, monkeypatch, sibling)
     with sealed_draws(monkeypatch, fit.draws, sibling):
         K.b2(spec, out, SimpleNamespace(span=nullcontext), device="cpu")
         assert (common.draw_identity, sweep.draw_identity) == original
+        assert D.read(out / "sweep_x.json")["identity"]["draw"] == expected
+        assert D.read(out / "part.json")["draw_disjoint_provenance"] == provenance
         sweep.main = lambda argv: common.draw_identity(fit.draws / SEALED, (0, 2))
         with pytest.raises(ValueError, match="unexpected B2 draw"):
             K.b2(spec, out, SimpleNamespace(span=nullcontext), device="cpu")
@@ -1330,12 +1427,24 @@ def test_forward_owner_binds_state_handoff_and_runtime(world):
     host = dict(name="sparky", pins=world.pins["hosts"]["spark"])
     env = dict(WSC_HOST="sparky", WSC_WHEEL_SHA=host["pins"]["wheel_sha256"], WSC_IMAGE_ID=host["pins"]["image_id"])
     spec = dict(op="b2", host=host, pins=world.pins, part=dict(name="forward", layers=None, rows=[0, 2]), layers=3,
-                b2=world.tuning, evidence_doc=D.read(decision(world)["path"])["evidence"], generation_id="gen",
+                capture=dict(sha256=world.sha), b2=world.tuning, evidence_doc=D.read(decision(world)["path"])["evidence"], generation_id="gen",
                 budget=D.booking(True, **bounds(75, 17)), state=None, forward=None, expected=put(world.tmp / "expected", {}))
     fake_b2(spec, here, env)
     assert D.accept_dsv41("dsv41_b2", spec, here)["part"]["sha256"] == D.file_sha(here / "part.json")
     doc = D.read(here / "part.json")
     assert doc["state"]["dir"] == f"/nvme/b2-{A}-1"
+    put(here / "part.json", dict(doc, draw_disjoint_provenance={}))
+    with pytest.raises(ValueError, match="provenance"):
+        D.check_part(spec, here)
+    sweep = D.read(here / doc["sweep"])
+    for bad in (dict(disjoint=True), dict(disjoint_provenance={})):
+        changed = deepcopy(sweep)
+        changed["identity"]["draw"].update(bad)
+        ref = put(here / doc["sweep"], changed)
+        put(here / "part.json", dict(doc, files=doc["files"] | {doc["sweep"]: ref["sha256"]}))
+        with pytest.raises(ValueError, match="provenance"):
+            D.check_part(spec, here)
+    put(here / doc["sweep"], sweep)
     for field in ("WSC_IMAGE_ID", "WSC_WHEEL_SHA"):
         put(here / "part.json", dict(doc, env=env | {field: "other"}))
         with pytest.raises(ValueError, match="image or wheel"):
@@ -1379,7 +1488,7 @@ def test_the_state_of_a_failed_forward_job_is_removed(job):
     with pytest.raises(subprocess.CalledProcessError):
         job.launch(spec, 2)
     run, = [c for c in job.commands if c[:2] == ["podman", "run"]]
-    draw = Path(spec["runtime"]["draws"]) / "b2.safetensors"
+    draw = Path(spec["runtime"]["draws"]) / "b2_fit.safetensors"
     assert f"{draw}:{draw}:ro" in run and f"{draw.parent}:{draw.parent}:ro" not in run
     assert seen == [f"b2-{A}-1", f"b2-{'b' * 64}-2"]  # The rest of attempt 1 left first. Another shard keeps its state.
     assert [p.name for p in job.state.iterdir()] == [f"b2-{A}-1"]
@@ -1536,10 +1645,11 @@ def broker(tmp_path, monkeypatch):
     return Broker(tmp_path, monkeypatch)
 
 
-def campaign(world, broker, until, b2=None):
-    fleet = controller._fleet(D.recipe(world.recipe(b2), until)[1])
+def campaign(world, broker, until, b2=None, *, recipe=None, out="out"):
+    recipe = recipe or world.recipe(b2)
+    fleet = controller._fleet(D.recipe(recipe, until)[1])
     backend = adapter.FluxBackend(Path(broker.source["checkout"]), world.tmp / "records", fleet=fleet, clock=lambda: broker.now)
-    return controller.run_campaign(world.recipe(b2), world.tmp / "out", until=until, backend=backend, ledger=world.tmp / "ledger.db", records=world.tmp / "records")
+    return controller.run_campaign(recipe, world.tmp / out, until=until, backend=backend, ledger=world.tmp / "ledger.db", records=world.tmp / "records")
 
 
 @pytest.mark.parametrize("peak", [None, True, 1.0, 200 * GIB])
@@ -1661,18 +1771,333 @@ def released(world, broker, **changes):
     return dict(tuning, decision=put(world.tmp / "release.json", dict(schema="prismaquant.pqx_release_decision.v1", plans=dict(tp1=A), evidence=facts)))
 
 
-def test_join_recomputes_receipts_and_manifest_from_accepted_layers(tmp_path):
+def pin(path):
+    return dict(path=str(path), sha256=D.file_sha(path))
+
+
+def seal_earlier_pool(world, *, shapes=None, approval=A):
+    """Seal units from another worker. The current writer signs only the B2 facts."""
+    root, pins = world.tmp, world.pins
+    plan = D.make_plan(pins["capture"], world.encode)
+    capture = dict(root=str(world.root), sha256=world.sha, generation_id=world.gen["generation_id"])
+    previous = D.digest([D.digest("a66ed5a7e"), NUMERICS, pins["harness"]])
+    digests, units = D.checkpoint(pins["source"]), {}
+    for unit in plan["units"]:
+        output = root / "encoded" / unit["id"]
+        fake_encode(dict(unit=unit, plan_doc=plan, digests=digests, capture=capture, code_sha256=previous),
+                    output, dict(WSC_HOST="sparky", WSC_JOB="old"), shapes=shapes)
+        units[unit["id"]] = pin(output / "unit.json")
+    ref = put(root / "encoded/plan.json", plan)
+    D.seal_pool(dict(plan=ref, units=units, depth=dict(sha256=A), capture=capture, generation_id=capture["generation_id"]), root)
+    manifest = pin(root / "pool/POOL_MANIFEST.json")
+    pool = D.Pool(root / "pool", manifest["sha256"], plan, GUARD, digests)
+    assert pool.bound["manifest_sha256"] == previous
+    roster = D.dsv41_roster_sha256([pool.layer(l)[0] for l in range(-1, plan["layers"])], pins["source"])
+    tuning = dict(world.tuning, roster_sha256=roster)
+    facts = D.b2_facts(dict(b2=tuning, pins=pins, runtime=world.runtime), plan, pool, world.gen["identity_sha256"], roster)
+    tuning["decision"] = put(root / "decision.json", dict(schema="prismaquant.pqx_release_decision.v1", plans=dict(tp1=approval), evidence=facts))
+    recipe = Path(world.recipe(tuning, pool=dict(schema="dsv41.pool_input.v1", plan=ref, pool=manifest)))
+    put(recipe, dict(D.read(recipe), capture=capture))
+    return recipe
+
+
+@pytest.fixture
+def bridge(world):
+    del world.encode["paired_l2"]
+    return seal_earlier_pool(world)
+
+
+@pytest.mark.parametrize("encode", [False, True])
+def test_pinned_pool_starts_at_decision_and_reuses_the_pilot(world, broker, bridge, encode):
+    recipe = D.read(bridge)
+    if not encode:
+        del recipe["encode"]
+        put(bridge, recipe)
+    refs = D.read(recipe["pool"]["path"])
+    old = D.read(refs["pool"]["path"])["bound"]
+    worker = D.tree_sha(Path(K.__file__).parent, ("pqx_dsv41_workers.py", "pqx_dsv41_contract.py"))
+    assert old["manifest_sha256"] != D.digest([worker, NUMERICS, world.pins["harness"]])
+    before = snapshot(world.tmp / "pool")
+    pilot = None
+    for target, count in (("dsv41_b2_pilot", 4), ("dsv41_b2", 11)):
+        _, docs, build_graph, *_ = controller._family(bridge, target)
+        graph = build_graph(docs, world.tmp / "out_b2", target)
+        assert len(graph.nodes) == count and all(n.startswith("dsv41_b2") for n in graph.nodes)
+        assert graph.parents["dsv41_b2_decision"] == ()
+        assert graph.parents["dsv41_b2[000_002-forward]"] == ("dsv41_b2_decision",)
+        spec = graph.prepare("dsv41_b2_decision", {})
+        assert all(spec[k] == refs[k] for k in ("pool", "plan"))
+        result = campaign(world, broker, target, recipe=bridge, out="out_b2")
+        assert result["exit_code"] == 0, result["attempts"]
+        outputs = lambda name: D.read(result["attempts"][name]["pin"]["path"])["outputs"]
+        if pilot is None:
+            pilot = outputs("dsv41_b2_pilot")
+        else:
+            assert outputs("dsv41_b2_pilot") == pilot
+        evidence = D.read(outputs("dsv41_b2_decision")["evidence"]["path"])
+        assert evidence["bound"] == old and evidence["b2"]["writer_sha256"] == D.writer_sha256()
+    assert snapshot(world.tmp / "pool") == before
+    manifest = D.read(outputs("dsv41_b2")["manifest"]["path"])
+    assert manifest["draw_disjoint_provenance"] == D.b2_draw_disjoint_provenance(world.sha, "b" * 32)
+    assert D.read(outputs("dsv41_b2")["receipt/000_002"]["path"])["evidence"] == evidence
+
+
+@pytest.mark.parametrize("section,key", [("bound", "manifest_sha256"), ("b2", "writer_sha256")])
+def test_pinned_pool_refuses_wrong_code_before_forward(world, broker, bridge, section, key, capsys):
+    decision_path, tuning = world.tmp / "decision.json", D.read(world.tmp / "b2.json")
+    decision_doc = D.read(decision_path)
+    decision_doc["evidence"][section][key] = A
+    tuning["decision"] = put(decision_path, decision_doc)
+    put(bridge, dict(D.read(bridge), b2=put(world.tmp / "b2.json", tuning)))
+    end = campaign(world, broker, "dsv41_b2", recipe=bridge, out="out_b2")
+    assert end["exit_code"] == 2 and end["first_unmet"] == "dsv41_b2_decision"
+    assert f"differs in ['{section}.{key}']" in capsys.readouterr().err
+    assert not any(j["gpu"] for j in broker.jobs.values())
+
+
+def test_pool_section_requires_b2_and_rejects_unknown_fields(world, bridge):
+    target = "dsv41_b2"
+    _, docs, builder, *_ = controller._family(bridge, target)
+    for until in ("dsv41_capture", "dsv41_depth_gate", "dsv41_encode"):
+        with pytest.raises(ValueError, match="B2 target"):
+            D.recipe(bridge, until)
+        with pytest.raises(ValueError, match="B2 target"):
+            builder(docs, world.tmp, until)
+    recipe = D.read(bridge)
+    for key in ("pool", "b2"):
+        missing = {key, "encode"}
+        put(bridge, {k: v for k, v in recipe.items() if k not in missing})
+        with pytest.raises(ValueError):
+            D.recipe(bridge, target)
+        with pytest.raises(ValueError):
+            builder({k: v for k, v in docs.items() if k not in missing}, world.tmp, target)
+    refs = docs["pool"]
+    for bad in (dict(refs, extra=1), dict(refs, schema="v2"), dict(plan=refs["plan"]), dict(refs, pool=dict(refs["pool"], sha256=None)),
+                dict(refs, plan=dict(refs["plan"], sha256="A" * 64)), dict(refs, plan=dict(refs["plan"], size=1)), dict(refs, pool=refs["plan"])):
+        put(bridge, dict(recipe, pool=put(world.tmp / "pool.json", bad)))
+        with pytest.raises(ValueError):
+            D.recipe(bridge, target)
+        with pytest.raises(ValueError):
+            builder(dict(docs, pool=bad), world.tmp, target)
+    other = dict(world.encode, experts=16)
+    put(bridge, dict(recipe, pool=put(world.tmp / "pool.json", refs), encode=put(world.tmp / "encode.json", other)))
+    with pytest.raises(ValueError, match="differs from encode"):
+        D.recipe(bridge, target)
+    with pytest.raises(ValueError, match="differs from encode"):
+        builder(dict(docs, encode=other), world.tmp, target)
+
+
+def test_pinned_pool_rechecks_paths_before_each_read(world, bridge):
+    target, root = "dsv41_b2", world.tmp
+    refs = dict(plan=dict(pin(root / "encoded/plan.json"), path="encoded/plan.json"),
+                pool=dict(pin(root / "pool/POOL_MANIFEST.json"), path="pool/POOL_MANIFEST.json"))
+    put(bridge, dict(D.read(bridge), pool=dict(put(root / "pool.json", refs), path="pool.json")))
+    _, docs, builder, *_ = controller._family(bridge, target)
+    spec = builder(docs, root, target).prepare("dsv41_b2_decision", {})
+    for path in (root / "pool.json", root / "encoded/plan.json", root / "pool/POOL_MANIFEST.json", root / "pool", root / "encoded"):
+        moved = path.rename(path.with_name(path.name + ".original"))
+        for linked in (False, True):
+            if linked:
+                path.symlink_to(moved)
+            with pytest.raises(ValueError, match="pool input"):
+                D.recipe(bridge, target)
+            if path != root / "pool.json":
+                with pytest.raises(ValueError, match="pool input"):
+                    builder(docs, root, target)
+                with pytest.raises(ValueError, match="pool input"):
+                    D.open_pool(spec)
+        path.unlink()
+        moved.rename(path)
+        if path.is_file():
+            raw = path.read_bytes()
+            path.write_bytes(raw + b" ")
+            with pytest.raises(ValueError, match="SHA-256"):
+                D.recipe(bridge, target)
+            path.write_bytes(raw)
+
+
+def test_pinned_pool_binding_must_match_the_capture_and_plan(world, bridge):
+    target, root = "dsv41_b2", world.tmp
+    _, docs, builder, *_ = controller._family(bridge, target)
+    spec = builder(docs, root, target).prepare("dsv41_b2_decision", {})
+    manifest = D.read(spec["pool"]["path"])
+    for change in (dict(generation_id="a" * 32), dict(plan_sha256=A), dict(capture_manifest_sha256=A), dict(extra=A),
+                   dict(manifest_sha256=None), dict(depth_receipt_sha256="BAD")):
+        ref = put(Path(spec["pool"]["path"]), dict(manifest, bound=manifest["bound"] | change))
+        section = dict(docs["pool"], pool=ref)
+        put(bridge, dict(D.read(bridge), pool=put(root / "pool.json", section)))
+        with pytest.raises(ValueError, match="pool binding"):
+            D.recipe(bridge, target)
+        with pytest.raises(ValueError, match="pool binding"):
+            builder(dict(docs, pool=section), root, target)
+        with pytest.raises(ValueError, match="pool binding"):
+            D.b2_decision(dict(spec, pool=ref), root)
+    put(Path(spec["pool"]["path"]), manifest)
+    with pytest.raises(ValueError, match="pool binding"):
+        D.b2_decision(dict(spec, generation_id="a" * 32), root)
+    ref = put(Path(spec["pool"]["path"]), dict(manifest, bound=dict(manifest["bound"], generation_id="a" * 32)))
+    changed = dict(docs, capture=dict(docs["capture"], generation_id="a" * 32), pool=dict(docs["pool"], pool=ref))
+    with pytest.raises(ValueError, match="pool binding"):
+        builder(changed, root, target)
+    with pytest.raises(ValueError, match="pool binding"):
+        D.b2_decision(dict(spec, generation_id="a" * 32, pool=ref), root)
+
+
+def test_pinned_pool_rejects_invalid_plans_without_encode(world, bridge):
+    recipe = D.read(bridge)
+    del recipe["encode"]
+    refs = D.read(recipe["pool"]["path"])
+    plan = D.read(refs["plan"]["path"])
+    manifest = D.read(refs["pool"]["path"])
+    units = plan["units"]
+    for change in (dict(schema="other"), dict(native_fallback=["head"]), dict(extra=1), dict(units=[]), dict(units=units * 2),
+                   dict(units=units[1:]), dict(units=[dict(units[0], layer=True), *units[1:]]),
+                   dict(units=[*units[:-1], dict(units[-1], experts=[16, 33])]), dict(menus=[]), dict(menus=dict(MENUS, extra=[3])),
+                   dict(layers=2), dict(menus=dict(MENUS, head=[])), dict(groups=False), dict(experts=32.0), dict(depth_layers=[0, 0]), dict(depth_layers=[3])):
+        refs["plan"] = put(Path(refs["plan"]["path"]), plan | change)
+        manifest["bound"]["plan_sha256"] = refs["plan"]["sha256"]
+        refs["pool"] = put(Path(refs["pool"]["path"]), manifest)
+        put(bridge, dict(recipe, pool=put(world.tmp / "pool.json", refs)))
+        with pytest.raises(ValueError, match="pool|groups|experts|depth_layers"):
+            D.recipe(bridge, "dsv41_b2")
+
+
+def solved_bridge(world, broker, *, runtime=False):
+    """Use real checkpoint and pool tensors. Only the broker and the GPU calculations are synthetic."""
+    import torch
+    from safetensors.torch import save_file
+    from prismaquant import pact_campaign
+    from prismaquant.pqx_b2_pool import pool_leaves
+    from tests import pqx_dsv41_fixtures as F
+
+    root, pins, text = world.tmp, world.pins, F.text_config()
+    checkpoint = F.source_tensors(text)
+    F.write_source(root / "source", text, checkpoint)
+    spec = dict(model="source", lane="pqx", tensor_parallel=1, release_topology="tp1", unified_memory=True,
+                excluded_components=["vision", "mtp"], compat_profile="extended", must_understand=["per_expert_mixed_k"],
+                table_placements=[dict(tensor=t, kind="raw", tier="local_nvme") for t in
+                                  ("layers.0.engram.embed.weight", "layers.1.engram.embed.weight", "embed.weight")],
+                candidate_formats=dict(dense=[*F.MENU[-2:], F.FOUR], routed_moe=F.MENU, lm_head=[F.HEAD]))
+    pact_campaign.main(["plan", put(root / "plan-spec.json", spec)["path"], str(root / "plan")])
+    approved, topology = pin(root / "plan/plan_inputs.json"), pin(root / "plan/topology.json")
+    plan = D.read(approved["path"])
+    shapes = {leaf: (plan["units"][u]["out_features"], plan["units"][u]["in_features"]) for leaf, u in pool_leaves(plan).items()}
+    assert len(shapes) == 55
+    source = root / "source"
+    sums = {str(p.relative_to(source)): D.file_sha(p) for p in (*source.glob("*.safetensors"), source / "tokenizer.json", source / "encoding/encoding.py")}
+    sources = put(root / "source_sha256.json", sums)
+    tensors = put(root / "source_tensors.json", dict(tensors={k: F.sha(t[2]) for k, t in checkpoint.items()},
+                                                    shards={k: v for k, v in sums.items() if k.endswith(".safetensors")}))
+    draw = Path(world.runtime["draws"]) / FIT
+    mask = torch.ones((128, 2048), dtype=torch.bool)
+    save_file(dict(completion_mask=mask, input_ids=torch.arange(mask.numel()).reshape(mask.shape) % 256), str(draw))
+    active = 128 * 2047
+    pins.update(source=D.checkpoint(plan), source_tensors_sha256=tensors["sha256"],
+                draws={FIT: dict(sha256=D.file_sha(draw), mask_sha256=F.sha(mask.numpy().tobytes()), rows=128, active_targets=active)})
+    pins["method"]["seq_len"] = 2048
+    pins["capture"].update(layers=2, fishers=[dict(rows=[0, 2], parts=[[0, 2]])])
+    world.runtime.update(model=str(root / "source"), source_tensors=tensors["path"])
+    world.root = root / "capture"
+    world.gen, world.sha = write_capture(world.root, pins)
+    world.tuning.update(draw=FIT, active={"0:64": active // 2, "64:128": active // 2}, cuts=["1:2", "0:1"])
+    world.encode.update(experts=4, experts_per_unit=2, o_groups=8, depth_layers=[0, 1],
+                        menus=dict(attn=[3, 3.5, 4], shared=[3, 3.5, 4], head=[6], routed=[1, 1.5, 2, 2.5, 3, 3.5]))
+    del world.encode["paired_l2"]
+    recipe = seal_earlier_pool(world, shapes=shapes, approval=approved["sha256"])
+    end = campaign(world, broker, "dsv41_b2", recipe=recipe, out="out_b2")
+    assert end["exit_code"] == 0 and all(n.startswith("dsv41_b2") for n in end["attempts"]), end["attempts"]
+    outputs = D.read(end["attempts"]["dsv41_b2"]["pin"]["path"])["outputs"]
+    receipts = [outputs[f"receipt/{s}"] for s in ("000_064", "064_128")]
+    manifest = D.read(outputs["manifest"]["path"])
+    assert manifest["receipts"] == {Path(r["path"]).stem: r["sha256"] for r in receipts}
+    for ref in receipts:
+        receipt = D.read(ref["path"])
+        assert receipt.keys() == {"schema", "evidence", "rows", "active_targets", "renders", "contributing", "b2"}
+        assert receipt["schema"] == "prismaquant.pqx_b2_pool.v2" and receipt["evidence"] == D.read(root / "decision.json")["evidence"]
+    pool = dict(root="pool", decision=pin(root / "decision.json"), receipts=receipts, draw=pin(draw),
+                capture_manifest=pin(world.root / "CAPTURE_MANIFEST.json"), source_tensors=tensors, source_sha256=sources)
+    solve = dict(lane="pqx", plan_inputs=approved, topology=topology, tier_rungs=list(F.RUNGS), min_rung_q256=256,
+                 target_rungs=[336], b2_pool=pool, mem_available_bytes=F.IDLE, context_tokens=8192, sequences=1, kv_cache_bytes=F.KV, workers=1)
+    if runtime:
+        solve["runtime"] = "vllm-pqx"
+    pact_campaign.main(["solve", put(root / "solve.json", solve)["path"], str(root / "solved")])
+    frontier = pin(root / "solved/tiered_frontier.json")
+    arm = D.read(frontier["path"])["arms"]["tier-336"]
+    assert arm["status"] == "complete" and arm["use"] == ("release" if runtime else "estimate")
+    return plan, arm, frontier, pool
+
+
+def check_release(release):
+    from prismaquant.pqx_compile import read_checkpoint_headers
+    from prismaquant.pqx_spec import read_pqx_sidecar
+
+    shards, markers, _, _ = read_checkpoint_headers(release)
+    config = D.read(release / "config.json")
+    assert validate_pqx_1_0(config, read_pqx_sidecar(release), shards, markers) == ["custom_rotation", "per_expert_mixed_k", "urtq1"]
+    files = sorted(p for p in release.rglob("*") if p.is_file() and p != release / "SHA256SUMS")
+    expected = "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(release)}\n" for p in files)
+    assert (release / "SHA256SUMS").read_bytes() == expected.encode()
+
+
+def test_e2e_pinned_pool_b2_to_solve_compile_validate(world, broker):
+    """An estimate permits a direct wire check. It never authorizes export-arm."""
+    from prismaquant import pqx_b2_pool, pqx_compile, pqx_export
+    from tests.pqx_dsv41_fixtures import assignment_of
+
+    plan, arm, frontier, pool = solved_bridge(world, broker)
+    root = world.tmp
+    cells = pqx_b2_pool.read_pool(root / "pool", plan, D.read(pool["decision"]["path"])["evidence"], workers=1)
+    headers, *_ = pqx_compile.read_checkpoint_headers(root / "source")
+    names = pqx_compile.build_physical_owner_map(plan, headers, strip_suffixes=(".ffn.gate.bias_vl",))["recipe_to_leaf"]
+    leaves = {}
+    for unit, fmt in assignment_of(root, arm).items():
+        row, file, sha = cells[unit, fmt]
+        keys = {p: f"{row['leaf']}|{fmt}.{p}" for p in D.PLANES}
+        path, wanted = str(root / "pool" / file), set(keys.values())
+        planes = pqx_export.pool_file_planes((path, wanted))
+        pins = pqx_export.pool_tensor_digests(path, sha, wanted)
+        leaves[names[unit]] = pqx_compile.PqxLeaf(leaf_descriptor(parse_urtq_format_name(fmt)), {p: planes[k] for p, k in keys.items()},
+                                                {p: pins[k] for p, k in keys.items()}, math.prod(row["shape"]))
+    pqx_compile.compile_pqx_release(root / "release", leaves, config=D.read(root / "source/config.json"),
+                                    private=dict(solve=frontier["sha256"]), workers=1)
+    check_release(root / "release")
+
+
+def test_e2e_pinned_pool_b2_to_vllm_pqx_export_arm(world, broker):
+    pytest.importorskip("vllm_pqx")
+    from prismaquant import pact_campaign
+
+    _, arm, frontier, pool = solved_bridge(world, broker, runtime=True)
+    spec = dict(lane="pqx", solved=frontier, approved_solve_sha256=frontier["sha256"], arm="tier-336",
+                pool=pool["root"], source_sha256=pool["source_sha256"], workers=1)
+    out = world.tmp / "exported"
+    pact_campaign.main(["export-arm", put(world.tmp / "export.json", spec)["path"], str(out)])
+    record = D.read(out / "export.json")
+    assert record["decision_sha256"] == pool["decision"]["sha256"] and record["delta_bytes"] == [0, 0]
+    assert record["resident_by_rank"] == arm["resident_by_rank"] and record["stored_bytes"] == arm["wire_bytes"]
+    assert record["must_understand"] == ["custom_rotation", "moe_reference_boundaries", "per_expert_mixed_k", "urtq1"]
+    check_release(out / "release")
+
+
+@pytest.mark.parametrize("bound", [None, dict(capture_manifest_sha256=A, generation_id="b" * 32)])
+def test_join_recomputes_receipts_and_manifest_from_accepted_layers(tmp_path, bound):
     scores = dict(b2={"head": {"urtq1": 0.25}}, contributing={"head": 2}, renders={"head": A})
     layer = put(tmp_path / "b2_00.json", dict(b2=scores))
     part = put(tmp_path / "part.json", dict(part=dict(rows=[0, 2], layers=[0, 1]), files={"b2_00.json": layer["sha256"]}))
     spec = dict(op="receipts", shards={"000_002": [part]}, decision=dict(sha256=A), evidence_doc={"version": 2},
                 b2=dict(active={"0:2": 3}))
+    if bound:
+        spec["evidence_doc"]["bound"] = bound
     D.b2_receipts(spec, tmp_path)
     outputs = D.accept_dsv41("dsv41_b2", spec, tmp_path)
     path, manifest = (Path(outputs[k]["path"]) for k in ("receipt/000_002", "manifest"))
     good, original = D.read(path), D.read(manifest)
-    assert good == dict(scores, schema="prismaquant.pqx_b2_pool.v2", evidence={"version": 2}, rows=[0, 2], active_targets=3)
-    for change in (dict(schema="wrong"), dict(decision_sha256="b" * 64), dict(receipts={}), dict(active_targets=4)):
+    assert good == dict(scores, schema="prismaquant.pqx_b2_pool.v2", evidence=spec["evidence_doc"], rows=[0, 2], active_targets=3)
+    if bound:
+        assert original["draw_disjoint_provenance"] == D.b2_draw_disjoint_provenance(A, "b" * 32)
+    else:
+        assert "draw_disjoint_provenance" not in original
+    for change in (dict(schema="wrong"), dict(decision_sha256="b" * 64), dict(receipts={}), dict(active_targets=4), dict(draw_disjoint_provenance={})):
         put(manifest, original | change)
         with pytest.raises(ValueError, match="B2 manifest"):
             D.accept_dsv41("dsv41_b2", spec, tmp_path)
@@ -1748,7 +2173,7 @@ def test_celestia_encode_uses_batch_4_within_12gib_vram_budget(world):
     while trixie at batch=4 (fAcAf1XowV1) completed 288/288 cells at 7.297 GiB GPU in 428.66 s."""
     assert D.KINDS["celestia"] == dict(cores=6, batch=4, max_tiles=1024, unified=False, bank_cache=True)
     _, docs = D.recipe(world.recipe(), "dsv41_depth_gate")
-    bound = D._bind(docs, {})({"name": "dsv41_encode[L00-e000-016]", "spec": {"op": "encode"}}, ("celestia",))
+    bound = D._bind_dsv41(docs, {})({"name": "dsv41_encode[L00-e000-016]", "spec": {"op": "encode"}}, ("celestia",))
     host = bound["spec"]["host"]
     assert (host["name"], host["kind"], host["batch"], host["cores"], host["max_tiles"], host["unified"], host["bank_cache"]) == (
         "celestia", "celestia", 4, 6, 1024, False, True

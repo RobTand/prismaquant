@@ -118,8 +118,7 @@ def _b2_mounts(spec):
     need(not draw.is_symlink() and draw.is_file(), f"B2 draw {draw} must be a regular file")
     if "engram" in runtime and not files:
         prefix = Path(runtime["engram"])
-        if not prefix.parent.exists():  # Synthetic command with no host inputs.
-            return {draw, prefix.parent}
+        need(prefix.parent.is_dir() and not prefix.parent.is_symlink(), f"B2 Engram directory missing for {prefix}")
         names = {p.name: None for p in prefix.parent.iterdir()}
         need(names and not any("heldout" in n.lower() for n in names), f"B2 Engram needs pins for {prefix}")
         files = D.check_b2_engram(prefix, names)
@@ -130,22 +129,27 @@ def _b2_mounts(spec):
 
 def _container(spec, output, scratch, name, image, state):
     """The ``podman run`` command of a job. Every input is read-only, except the output, the scratch and the local NVMe directories."""
-    read_only = _b2_mounts(spec) if spec["op"] == "b2" else set()
+    fit_mounts = _b2_mounts(spec) if spec["op"] == "b2" else set()
     host, runtime = spec["host"], spec["runtime"]
     checkout, native, model = Path(__file__).resolve().parents[1], Path(os.environ["OUT"]), _model(spec)
     cpus = next(line.split()[1] for line in Path("/proc/self/status").read_text().splitlines() if line.startswith("Cpus_allowed_list"))
     gpu = dict(spark=["--device", "nvidia.com/gpu=all", "--userns=keep-id", "--user=1000:1000"], trixie=["--device", "nvidia.com/gpu=all"],
                celestia=["--device=/dev/kfd", "--device=/dev/dri", "--group-add=keep-groups", "--security-opt=seccomp=unconfined"])[host["kind"]]
-    read_only |= {checkout, *(Path(runtime[k]) for k in ("model", "numerics", "src", "harness", "sizing", "source_tensors", "io_rs_root")), model, Path(spec["capture"]["root"])}
+    other_ro = {checkout, *(Path(runtime[k]) for k in D.RUNTIME_MOUNTS), model, Path(spec["capture"]["root"])}
     if spec["op"] == "parity":
-        read_only |= {Path(ref["path"]).parent for ref in spec["units"].values()}
+        other_ro |= {Path(ref["path"]).parent for ref in spec["units"].values()}
     if spec["op"] == "b2":
-        read_only |= {Path(spec["pool"]["path"]).parent, *(Path(spec[k]["path"]) for k in ("plan", "decision", "expected", "evidence"))}
-    mounts = [f"{p}:{p}:ro" for p in sorted(read_only)] + [f"{output}:{output}", f"{native}:{native}", f"{scratch}:/scratch"]
+        other_ro |= {Path(spec["pool"]["path"]).parent, *(Path(spec[k]["path"]) for k in ("plan", "decision", "expected", "evidence"))}
+    writable = [(output, output), (native, native), (scratch, "/scratch")]
     if state is not None:
-        mounts.append(f"{D.STATE}:/nvme")
+        writable.append((D.STATE, "/nvme"))
     if host["bank_cache"]:
-        mounts.append(f"{D.STATE}/bank:/bank")
+        writable.append((D.STATE / "bank", "/bank"))
+    if spec["op"] == "b2":
+        need(all(":" not in str(p) for p in fit_mounts), "unsafe B2 fit mount")
+        D.check_b2_mounts(runtime, [*other_ro, *(p for p, _ in writable)])
+    read_only = fit_mounts | other_ro
+    mounts = [f"{p}:{p}:ro" for p in sorted(read_only)] + [f"{p}:{dest}" for p, dest in writable]
     env = dict(HOME="/scratch/home", TMPDIR="/scratch/tmp", OUT="/scratch/out", PYTHONPATH=f"/scratch/site:{runtime['src']}:{runtime['numerics']}", PYTHONDONTWRITEBYTECODE=1, HF_HUB_OFFLINE=1, TRANSFORMERS_OFFLINE=1,
                OMP_NUM_THREADS=1, MKL_NUM_THREADS=1, OPENBLAS_NUM_THREADS=1, PYTORCH_ALLOC_CONF=f"expandable_segments:{host['kind'] != 'celestia'}", WSC_BASE=runtime["harness"], WSC_MODEL_DIR=model,
                WSC_KIND=host["kind"], WSC_HOST=host["name"], WSC_JOB=os.environ["FLUX_JOB_ID"], WSC_IMAGE_ID=image, WSC_WHEEL_SHA=D.file_sha(host["wheel"]), PQ_TELEMETRY_DIR=native)
@@ -275,7 +279,8 @@ def _b2_draw_identity(spec):
         path = Path(path)
         need(path == target and not path.is_symlink() and path.resolve() == expected, f"unexpected B2 draw {path}")
         sha = _verify_draw(target, spec["pins"]["draws"][name])
-        return dict(role=spec["b2"]["draw_role"], sha256=sha, rows=list(rows), disjoint=None)
+        return dict(role=spec["b2"]["draw_role"], sha256=sha, rows=list(rows), disjoint=None,
+                    disjoint_provenance=D.b2_draw_disjoint_provenance(spec["capture"]["sha256"], spec["generation_id"]))
 
     return identity
 
@@ -1212,6 +1217,7 @@ def b2(spec, output, telemetry, device="cuda:0", request=Path("/scratch/request.
         check_shared(spec["pins"]["shared_source"], model)  # No shard was written while the job read it.
     sample = gpu_memory(spec, common, doc["peaks"]["cuda_reserved"], doc["peaks"]["rss"])
     D.write_dsv41_json(output / "part.json", dict(schema="dsv41.b2_part.v2", part=part, files=files, sweep=name, env=_dsv41_environment(), state=dict(sha256=None if last else doc["handoff"]["sha256"], dir=spec["state_dir"]),
+                                            draw_disjoint_provenance=doc["identity"]["draw"]["disjoint_provenance"],
                                             timings=dict(setup_s=setup_s, compute_s=doc["loop_s"], tokens=doc["tokens"], peak_vram_bytes=sample["gpu_envelope_bytes"], units=1), **sample))
 
 

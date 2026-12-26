@@ -26617,6 +26617,7 @@ flowchart TD
     E --> S[dsv41_encode seals the pool]
     P --> S
     S --> B[dsv41_b2_decision]
+    I[Pinned plan and sealed pool] --> B
     B --> F[First forward and first reverse cut]
     F --> G[dsv41_b2_pilot]
     G --> R[Remaining reverse cuts on the forward host]
@@ -26629,9 +26630,21 @@ flowchart TD
     X --> T
 ```
 
+For a B2-only run, use a fresh output directory. Add the optional `pool` file pin to the recipe.
+It names `pool.json`. Each file pin has only `path` and `sha256`. The digest has 64 lowercase hex digits.
+The file contains only the `plan` pin for `plan.json`, the `pool` pin for `POOL_MANIFEST.json` and an optional
+`schema` of `dsv41.pool_input.v1`. Relative paths start at the directory of the document that contains them.
+Keep the pool at its sealed path. The files and their parent directories must have no symbolic links.
+
+The two inputs to `dsv41_b2_decision` in the diagram are alternatives. With the pin, only `dsv41_b2_pilot` and
+`dsv41_b2` are valid targets. The graph starts at the CPU decision. It omits capture, encode, parity and the depth gate.
+The recipe still needs `b2` and the original capture. If supplied, `encode` must reproduce the pinned plan.
+This path needs no `paired_l2`. The decision checks the capture digest, generation, plan digest and complete pool binding.
+`evidence.bound.manifest_sha256` identifies the earlier encoder. `evidence.b2.writer_sha256` must identify the current B2 code.
+Without the pin, the graph uses the plan and pool from its own capture and encode nodes.
+
 The controller passes its fleet, worker launcher and store to the graph builder. The worker dispatches each
-operation. CPU stages run in the job. GPU stages start the pinned container. B2 mounts Engram inputs
-read-only when the runtime gives an Engram path. Each reverse cut needs the previous
+operation. CPU stages run in the job. GPU stages start the pinned container. Each reverse cut needs the previous
 part on the same host. Numeric row endpoints determine the first shard. Spans must tile the entire draw once.
 The pilot admits later cuts and shards, state removal and the final join, even with one shard and one cut.
 The final join also needs all state removal receipts. The controller repeats the deterministic join from
@@ -26661,6 +26674,14 @@ If a host stops before cleanup, check its local `/var/tmp/pq-dsv41-state` agains
   The solve writer adds `byte_count` to its copy receipt. Export removes only that field before it checks the pin.
   A CPU stage verifies it before the first forward job of B2. The recipe, decision, workers and pool
   reader require the `b2_fit` draw, Rademacher probes and numeric temperature 1.
+- B2 accepts only a plain `.safetensors` draw. Its stem and the optional Engram prefix must be `b2_fit` or start with
+  `b2_fit_`. Neither may contain `heldout` in any letter case. Engram files must match the prefix followed by
+  `_L` and end in `.safetensors`. B2 mounts the fit files read-only. No other mount can equal, contain, or lie inside
+  their directories, including through a symbolic link.
+- B2 leaves `identity.draw.disjoint` null. Encode verified three distinct draw digests in the pinned capture markers.
+  The sweep records that source, the capture digest and generation in `identity.draw.disjoint_provenance`.
+  The controller checks `draw_disjoint_provenance` in each `part.json` and in `B2_MANIFEST.json`.
+  The shard receipts and the decision evidence keep their original fields.
 - `prismaquant/pqx_dsv41_workers.py` runs in the pinned container. The sweep numerics and the encoder package of the
   capture are pinned files outside this checkout. The worker holds the expert Grams, the prices and the B2 sums. An edit
   of these needs a new bit comparison with the capture tree.
@@ -26674,7 +26695,7 @@ the committed completion estimate. The head keeps the exact diagonal.
 Each of these leaves needs a positive signal and `unit_price=false`. The reader checks the exact label and Boolean.
 The solve reader requires `unit_price=true` on routed rows. Both readers reject Boolean, negative and nonfinite guard
 measurements. Missing errors keep the explicit rejection reasons. The worker digest includes the shared numerical
-contract. Use a fresh plan, depth receipt and pool after a worker change.
+contract. A new encode run after a worker change needs a fresh plan, depth receipt and pool.
 
 **Memory admission.** Supply qualified byte bounds in the pinned execution document under
 `memory_bounds[shape][host]` for each eligible GPU host. The shapes are `encode`, `head`, `parity`,
