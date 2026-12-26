@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import os
 import stat
-from threading import Condition
+from threading import Condition, current_thread
 
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_digest_sha256hex, file_range_sha256hex, file_sha256hex
 from .file_identity import file_stat_signature
@@ -438,7 +438,7 @@ def read_mtp_source(plan, base, override, copy=None):
         mapping.update(dict.fromkeys(layout, name))
     shards = each_on_io_pool(
         lambda item: pinned_shard_identities(root / item[0], item[1], layouts[item[0]], copy and copy / item[0]),
-        stamp["files"].items(), weigh=lambda item: (root / item[0]).lstat().st_size)
+        stamp["files"].items(), weigh=lambda item: file_weight(root / item[0]))
     return stamp, mapping, {key: row for shard in shards for key, row in shard.items()}
 
 
@@ -718,25 +718,42 @@ def _stage_cached_units(directory, catalogs, *, stored_blobs=None):
     return units, [*staged, *(target for _, target, _, _ in bindings)]
 
 
+def file_weight(path):
+    """The bytes of a regular file for ``each_on_io_pool``, or 0. The call itself then refuses the file, in item order."""
+    try:
+        info = os.stat(path)
+    except (OSError, ValueError):
+        return 0
+    return info.st_size if stat.S_ISREG(info.st_mode) else 0
+
+
 def each_on_io_pool(fn, items, *, weigh=None, budget=None, limit=None):
     """Run ``fn`` on each item on the IO pool and return the results in item order.
 
-    Raise the first failure in item order after all calls end. At most ``limit`` calls are in flight. ``weigh`` gives
-    the bytes that one call moves, and the calls in flight stay within ``budget`` bytes: by default the host memory
-    above the page-cache headroom, and at least one read block for each pool thread, so small calls stay parallel
-    when memory is short. A call that is larger than the budget runs alone. Do not call this function from the IO
-    pool: it waits for the pool.
+    Raise the first failure in item order. Every call that started ends before this returns or raises. At most four
+    calls for each pool thread are in flight, and at most ``limit``. ``weigh`` gives the bytes that one call moves, and
+    the calls in flight stay within ``budget`` bytes: by default the host memory above the page-cache headroom, and at
+    least one read block for each pool thread, so small calls stay parallel when memory is short. A call that is larger
+    than the budget runs alone. A call from an IO pool thread is refused: it would wait for its own thread.
     """
     from .io_engine import ENGINE
 
+    if current_thread().name.startswith("pq-io_"):
+        raise RuntimeError("each_on_io_pool cannot run on an IO pool thread: it waits for that pool")
     items = list(items)
     weights = [0] * len(items) if weigh is None else [weigh(item) for item in items]  # Before the first call starts.
+    if any(weight < 0 for weight in weights):
+        raise ValueError(f"an IO call cannot move a negative number of bytes: {min(weights)}")
     if budget is None and any(weights):
         from .io_spans import mem_available_bytes
         from .source_prefetch import DEFAULT_HEADROOM_GB
 
-        budget = max(mem_available_bytes() - int(DEFAULT_HEADROOM_GB * 1024**3), ENGINE.width * FILE_BLOCK_BYTES)
-    limit = 4 * ENGINE.width if limit is None else limit
+        try:
+            available = mem_available_bytes()
+        except (OSError, RuntimeError):
+            available = 0
+        budget = max(available - int(DEFAULT_HEADROOM_GB * 1024**3), ENGINE.width * FILE_BLOCK_BYTES)
+    limit = 4 * ENGINE.width if limit is None else min(limit, 4 * ENGINE.width)
     room, calls, held = Condition(), 0, 0
 
     def leave(weight):
@@ -746,13 +763,19 @@ def each_on_io_pool(fn, items, *, weigh=None, budget=None, limit=None):
             room.notify()
 
     futures = []
-    for item, weight in zip(items, weights):
-        with room:
-            room.wait_for(lambda: not calls or calls < limit and (budget is None or held + weight <= budget))
-            calls, held = calls + 1, held + weight
-        futures.append(ENGINE.submit(fn, item))
-        futures[-1].add_done_callback(lambda _, weight=weight: leave(weight))
-    wait(futures)
+    try:
+        for item, weight in zip(items, weights):
+            with room:
+                room.wait_for(lambda: not calls or calls < limit and (budget is None or held + weight <= budget))
+                calls, held = calls + 1, held + weight
+            futures.append(ENGINE.submit(fn, item))
+            futures[-1].add_done_callback(lambda _, weight=weight: leave(weight))
+        wait(futures)
+    finally:
+        wait(futures)  # Also after a refused submission or an interrupt: the caller can now remove its files.
+    for future in futures:
+        if (error := future.exception()) is not None:  # ``result`` drops an exception that is false.
+            raise error
     return [future.result() for future in futures]
 
 

@@ -120,7 +120,7 @@ def _put_shards(root, recipe, rows):
     A row is ``(name, parts, keyword arguments of _put_shard)``. Each call fills a private recipe, so ``recipe`` has
     one writer and no entry after a failure. Return the file records by name.
     """
-    from resource import RLIMIT_NOFILE, getrlimit
+    from resource import RLIM_INFINITY, RLIMIT_NOFILE, getrlimit
 
     from .pact_campaign_offload import each_on_io_pool
 
@@ -129,9 +129,14 @@ def _put_shards(root, recipe, rows):
         entry = {}
         return entry, _put_shard(root, entry, name, parts, **options)
 
-    # One call holds its output and each of its sources open. The calls together use half of the descriptors.
-    files = 1 + max((len({path for _, (path, _, _) in parts.values()}) for _, parts, _ in rows), default=0)
-    written = each_on_io_pool(put, rows, limit=getrlimit(RLIMIT_NOFILE)[0] // 2 // files,
+    # One call holds its output and each of its sources open. The calls together use half of the descriptors, and the
+    # rest of the process keeps the other half.
+    files, name = max(((1 + len({path for _, (path, _, _) in parts.values()}), name) for name, parts, _ in rows),
+                      default=(1, None))
+    soft = getrlimit(RLIMIT_NOFILE)[0]
+    limit = None if soft == RLIM_INFINITY else soft // 2 // files
+    require(limit != 0, f"{name} needs {files} open files, more than half of the descriptor limit {soft}: raise the limit")
+    written = each_on_io_pool(put, rows, limit=limit,
                               weigh=lambda row: sum(end - begin for _, (_, begin, end) in row[1].values()))
     for entry, _ in written:
         recipe.update(entry)
@@ -181,7 +186,7 @@ def _mtp_source_parts(spec, base, plan, scratch):
 
 def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pruned, fixed, extra_fixed, fixed_floor, residency,
                   fixed_source, config, scratch, catalog, stored_blobs):
-    from .pact_campaign_offload import each_on_io_pool, passthrough_identity
+    from .pact_campaign_offload import each_on_io_pool, file_weight, passthrough_identity
     from .pact_campaign_plan import deployed, is_output_head, require_export_damping, require_export_window_source, require_tessera_plan
 
     require_tessera_plan(plan, "package_campaign")
@@ -267,7 +272,7 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
                     "invalid export shard name")
             # Each copy hashes in Rust without the GIL; every copy ends before the first failure is raised.
             each_on_io_pool(lambda row: freeze_file(checkpoint / row[0], frozen / row[0], row[1]), binding["files"].items(),
-                            weigh=lambda row: (checkpoint / row[0]).stat().st_size)
+                            weigh=lambda row: file_weight(checkpoint / row[0]))
             if digest := binding["body_index_sha256"]:
                 (frozen / WEIGHT_INDEX).write_bytes(pinned_bytes(checkpoint, dict(path=WEIGHT_INDEX, sha256=digest)))
             tables = authenticated_tables(checkpoint, doc, binding=binding, freeze=frozen)
@@ -411,7 +416,7 @@ def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, mtp_wire
     ple_names, ple_headers = [], {}
     by_file = defaultdict(set)
     if ple:
-        from .pact_campaign_offload import each_on_io_pool
+        from .pact_campaign_offload import each_on_io_pool, file_weight
 
         for name, shard in ple_map.items():
             by_file[shard].add(name)
@@ -426,7 +431,7 @@ def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, mtp_wire
             records[name] = (_link_table(source, root / name, ref) if patterns else
                              freeze_file(source, root / name, ref["sha256"], ref.get("bytes")))
 
-        each_on_io_pool(stage_table, sorted(by_file), weigh=lambda name: Path(ple["files"][name]["source"]).stat().st_size)
+        each_on_io_pool(stage_table, sorted(by_file), weigh=lambda name: file_weight(ple["files"][name].get("source", "")))
         for name, record in sorted(records.items()):
             frozen = root / name
             names = by_file[name]
