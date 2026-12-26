@@ -279,6 +279,7 @@ def test_fixed_tables_and_two_rank_prices(tmp_path):
     unit = dict(in_features=129, out_features=130, has_bias=True, allow_half_bits=False, tp_axis="column", structure="dense")
     times = {"1": "0.05", "32": "0.2"}
     schedule = prices(tmp_path, {"q": unit}, {"q": {f: dict(b2=0.5, phase_ms=times) for f in (K1, HALF, K2)}},
+                      receipt=dict(path="unused-stage2.json", sha256="a" * 64),
                       fixed_wire=7, fixed_resident=[1, 3], allowed_formats=[K2],
                       embedding=dict(vocab_size=3, hidden_size=257), ngram=dict(rows=2, dim=16, bits=3))
     assert schedule["fixed_wire"] == 1565 and schedule["fixed_resident"] == [1543, 1545]

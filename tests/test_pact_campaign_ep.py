@@ -382,6 +382,7 @@ def test_routed_ep2_prices_keep_world_rank_vectors(tmp_path):
                   reference_rungs=[1024] * 6, alias="input", launches={"decode": ["kernel", "decoder"]})
         backings = [dict(rank=rank, backing=name, byte_count=size, owners=[dict(operator=owner, module=name, tensor="weight")])
                     for name, size, owner in [("norm", 5, prefix + "stock"), (moe, 10 + rank, key)]]
+        backings[0]["owners"].append(dict(operator=prefix + "stock", module="norm", tensor="view"))
         worker = dict(world_size=2, world_rank=rank, tp_size=1, tp_rank=0, ep_size=2, ep_rank=rank, host=f"worker-{rank}",
                       global_expert_order={moe: [0, 1]}, local_expert_ids=local[rank],
                       local_expert_map_sha256=codec.sha256(local[rank]))
@@ -425,7 +426,7 @@ def test_routed_ep2_prices_keep_world_rank_vectors(tmp_path):
     assert prices["rank_wire_bytes"][f"{fmt}/{moe}"] == {"0": wire_bytes[0], "1": wire_bytes[1]}
     assert schedule["fixed_resident"] == [5, 5] and prices["quantizable_params"] == 6 * 256 * 256
 
-    def refused(name, match, **pins):
+    def refused(name, match, *, transfer=False, **pins):
         """Re-pin forged evidence in a copy of the receipt. Pricing must refuse it before it writes a schedule."""
         forged = campaign_json(codec.encoded(receipt))
         evidence = forged["evidence"]
@@ -433,6 +434,12 @@ def test_routed_ep2_prices_keep_world_rank_vectors(tmp_path):
             evidence[key] = write(out, f"{name}-{key}.json", codec.encoded(value))
         forged["scope"]["protocol_sha256"] = evidence["protocol"]["sha256"]
         backings = read_pin(out, evidence["resident_tensors"])
+        if transfer:
+            for rows in (backings["backings"], forged["resident_inventory"]):
+                norm, router = [row for row in rows if row["rank"] == 1]
+                norm["byte_count"] += 1
+                router["byte_count"] -= 1
+                assert (norm["byte_count"], router["byte_count"]) == (6, 10)
         backings["scope_sha256"] = ComminglingScope.parse(forged["scope"]).digest()
         evidence["resident_tensors"] = write(out, f"{name}-backings.json", codec.encoded(backings))
         write(out, f"{name}-receipt.json", codec.encoded(forged))
@@ -453,6 +460,42 @@ def test_routed_ep2_prices_keep_world_rank_vectors(tmp_path):
     fit = parallel["arms"]["fit"]
     refused("resident", "price parallelism arms differ", protocol=protocol | {"parallelism": parallel | dict(
         arms={"fit": fit | dict(resident_by_rank=[15, 17])})})
+    refused("transfer", "resident inventory", transfer=True)
+
+
+def test_price_census_merges_only_connected_owners_and_replays_each_arm():
+    from types import SimpleNamespace
+    from prismaquant.commingling_receipt import ResidentInventoryRow, TensorOwner
+    from prismaquant.pact_campaign_prices import _census_backings, _check_resident_inventory
+
+    def backing(names, size=8):
+        return dict(rank=0, byte_count=size, owners=[dict(operator=k, module=k, tensor="w") for k in names])
+
+    stock = backing(["stock"], 1)
+    def capture(names, *rows, total=9):
+        return _census_backings(dict(operators=dict.fromkeys(names), resident_cuda_bytes=total,
+                                     backings=[stock, *rows]), 0)
+
+    def inventory(i, names, size):
+        return ResidentInventoryRow(0, f"census-{i:05d}", size, tuple(TensorOwner(k, k, "w") for k in names),
+                                    "resident_tensors")
+
+    receipt = SimpleNamespace(scope=SimpleNamespace(operators=dict.fromkeys(["stock", *"abcd"])),
+                              resident_inventory=[inventory(0, ["stock"], 1), inventory(1, "abcd", 8)])
+    arms = {pair: capture(pair, backing(pair)) for pair in ("ab", "cd", "bc")}
+    _check_resident_inventory(receipt, [arms])
+    with pytest.raises(ValueError, match="inventory"):
+        _check_resident_inventory(receipt, [dict(ab=arms["ab"], cd=arms["cd"])])
+    with pytest.raises(ValueError, match="projection"):
+        _check_resident_inventory(receipt, [dict(arms, split=capture("ad", backing("a"), backing("d"), total=17))])
+    with pytest.raises(ValueError, match="size differs"):
+        _check_resident_inventory(receipt, [dict(arms, resized=capture("a", backing("a", 9), total=10))])
+    for rows in ([backing("")], [backing("aa")], [backing("a"), backing("a")], [backing("b")],
+                 [backing("a", 8.0)], [backing("a", True)], [backing("a", 0)], [backing("a", 7)]):
+        with pytest.raises(ValueError, match="census"):
+            capture("a", *rows)
+    with pytest.raises(ValueError, match="missing Stage 2 census backings"):
+        _census_backings(dict(operators={}, resident_cuda_bytes=1), 0)
 
 
 def test_report_accepts_profile_topology_with_tp_header_estimates(tmp_path):
