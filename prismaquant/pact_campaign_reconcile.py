@@ -376,11 +376,14 @@ def _placed(parents, arm, canary):
     return item, dict(item["assignment"], path=str(Path(placements["path"]).parent / item["assignment"]["path"]))
 
 
-def _exported(export):
+def _exported(export, plan):
     """The checkpoint pins that a measurement or Stage 4 arm reads from an accepted export."""
-    refs = dict(checkpoint=str(Path(export["manifest"]["path"]).parent), manifest_sha256=export["manifest"]["sha256"],
-                export_binding=export["export_binding"])
-    return refs | ({"checkpoint_mounts": export["checkpoint_mounts"]} if "checkpoint_mounts" in export else {})
+    manifest = export["manifest"]
+    mounts = _stage_pins(export, "checkpoint_mounts") if "checkpoint_mounts" in export else {}
+    # An export can pin an extra view even when the plan mounts the whole directory.
+    shared = mounts and _doc(plan["plan_inputs"])["shared_files"]
+    return dict(mounts, checkpoint="/pact-view/checkpoint" if shared else str(Path(manifest["path"]).parent),
+                manifest_sha256=manifest["sha256"], export_binding=export["export_binding"])
 
 
 def _solved_point(item, parents):
@@ -575,7 +578,7 @@ def _prepare(docs, name, parents, row=None):
                         f"Stage 4 arm pins differ from the solved point of {arm}")
                 source = dict(frontier=solved["frontier"], proposal=solved["proposal"])
             if (export := parents.get(f"export-stage4[{arm}]")) is not None:
-                exported = dict(assignment=_export_assignment(docs, arm, parents)) | _exported(export)
+                exported = dict(assignment=_export_assignment(docs, arm, parents)) | _exported(export, plan)
                 require(all(item.get(k, v) == v for k, v in exported.items()), "Stage 4 arm pins differ from its export")
                 source |= exported
             item = item | source
@@ -601,7 +604,7 @@ def _prepare(docs, name, parents, row=None):
             common.update(catalog=parents["wire"]["catalog"])
             item = {}
         else:
-            item.update(_exported(parents[f"export-arm[{arm}]"]))
+            item.update(_exported(parents[f"export-arm[{arm}]"], plan))
         config = measurement.get("export" if stage in EXPORT_ARMS else "measure", {})
         launch = {k: config[k] for k in ("environment", "image", "built_extensions", "cached_producer_commit") if k in config}
         options = {k: v for k, v in config.items() if k not in launch}

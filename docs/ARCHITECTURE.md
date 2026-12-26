@@ -27719,10 +27719,10 @@ mount gives. Tessera's digest cache records a shard only after its ctime is olde
 than the cache's quiescence window (300 s). Start one arm when that window has
 passed after `body-view`; it records the digests. Arms that start after it has
 hashed the body reuse them; arms that start together each hash it. `arm-view`
-composes the body export index with the shared BF16 shard index. Its OCI file
-mounts present flat, read-only regular files to the native loader. Pin the view's
-`mounts.json` as `checkpoint_mounts` in the export or serve job. Each OCI
-descriptor binds the index, configuration and every shard at its checkpoint name.
+combines the body export index with the shared BF16 shard index. Pin the view's
+`mounts.json` as `checkpoint_mounts`. For exports with shared files, Stage 2 and
+Stage 4 mount each file read-only at its name under `/pact-view/checkpoint`
+inside the container. Other exports mount the host checkpoint directory read-only at its own path.
 For a quantized body, `arm-view` reads the exporter's pinned `export_binding`.
 This also covers a single exported shard without an index.
 

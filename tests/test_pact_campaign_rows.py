@@ -815,6 +815,73 @@ def test_export_rejects_wrong_stored_blob_or_parallel_fit(tmp_path):
         accept(2, 12)
 
 
+@pytest.mark.parametrize("mode", ["shared", "directory", "extra-view"])
+def test_serving_checkpoint_mounts(tmp_path, campaign_checkout, mode):
+    """One CPU and 8 MiB of metadata. Follow both accepted exports to their container mounts."""
+    from prismaquant import pact_campaign_reconcile as controller
+    from prismaquant.campaign_container_spec import validate_container, validate_pact_mounts
+    from prismaquant.pact_campaign_jobs import jobs
+    from tests.pact_v2_fixtures import BF
+
+    def pinned(name, doc):
+        return absolute_pin(tmp_path, name, doc)
+
+    fmt = BF + "_R1024"
+    topo = pinned("topo", dict(blocks=[dict(module="q", members=["q"], candidate_formats=[[fmt, fmt]])]))
+    pinned("model/config.json", {})
+    rows = pinned("replica/rows", {})["path"]
+    shared = dict(files=dict(rows=dict(source=rows)), weight_map={"lookup.weight": "rows"}) if mode == "shared" else {}
+    plan = pinned("plan", dict(model=str(tmp_path / "model"), shared_files=shared, architectures=[QWEN4_ARCH],
+                               topology_sha256=topo["sha256"], tensor_parallel=1))
+    refs = dict(plan_inputs=plan, topology=topo)
+    body = tmp_path / "work/export-arm-base/checkpoint"
+    manifest_name = controller.pact_checkpoint_catalog.MANIFEST
+    manifest = absolute_pin(body, manifest_name, dict(totals={}))
+    config = absolute_pin(body, "config.json", {})
+    index = controller.INDEX
+    files = {manifest_name: manifest["path"], "config.json": config["path"], index: index, "rows": rows}
+    if mode != "directory":
+        pinned("view/mounts.json", {k: dict(source=v, read_only=True) for k, v in files.items()})
+    draw = dict(source_files=pinned("sources", {}))
+    absolute_pin(body.parent, "export_binding.json", dict(manifest_sha256=manifest["sha256"], tensors={},
+        index_sha256=pinned("view/" + index, {})["sha256"] if shared else None,
+        plan_inputs_sha256=plan["sha256"], source_files_sha256=draw["source_files"]["sha256"]))
+    assignment = pinned("assignment", {"q": fmt})
+    placements = pinned("placements", dict(base=dict(assignment=assignment, placement=dict(layout="uniform"))))
+    arm = dict(kind="uniform", uniform_endpoint="base", assignment=assignment)
+    docs = dict(draw=draw, measurement=dict(canary="base", measure=dict(image=QWEN4_IMAGE)),
+                selection=dict(stage4=dict(image=QWEN4_IMAGE, arms=dict(base=arm))))
+    parents = dict(plan=refs, uniform=dict(placements=placements), stage2=dict(scope=plan, receipt=plan),
+                   price=dict(prices=plan), gold=dict(teacher_logits=plan))
+    target = "/pact-view/checkpoint" if shared else str(body)
+    for stage, export, operation in (("measure", "export-arm", "stage2"), ("stage4", "export-stage4", "stage4")):
+        accepted = controller.accept(export, dict(refs, measurement=draw, arms=dict(base={})), tmp_path)
+        assert ("checkpoint_mounts" in accepted) == (mode != "directory")
+        parents[f"{export}[base]"] = accepted
+        request = controller._prepare(docs, f"{stage}[base]", parents)
+        assert request["arms"]["base"]["checkpoint"] == target
+        dest = tmp_path / operation
+        jobs(dict(request, stage=operation, work_dir=str(dest / "work")), tmp_path, dest, dest)
+        row, = json.loads((dest / "jobs.json").read_bytes())
+        payload = read_pin(dest, row["spec"])
+        assert payload["checkpoint"] == target and payload.get("checkpoint_mounts") == accepted.get("checkpoint_mounts")
+        launch = json.loads(row["argv"][4])
+        mounts = launch["container"]["mounts"]
+        validate_container(launch)
+        validate_pact_mounts(launch, operation, mounts, campaign_checkout[0])
+        actual = {m["target"]: (m["source"], m["readonly"]) for m in mounts if Path(m["target"]).is_relative_to(target)}
+        if shared:
+            assert actual == {f"{target}/{name}": (str(tmp_path / "view" / path), True) for name, path in files.items()}
+            assert not any(Path(m["target"]).is_relative_to(body) for m in mounts)
+            assert dict(source=str(tmp_path / "replica"), target=str(tmp_path / "replica"), readonly=True) in mounts
+        else:
+            assert actual == {str(body): (str(body), True)}
+    if shared:
+        arm["checkpoint"] = str(body)
+        with pytest.raises(ValueError, match="pins differ from its export"):
+            controller._prepare(docs, "stage4[base]", parents)
+
+
 @pytest.mark.parametrize("stage", ["measure", "stage4"])
 def test_private_worker_refuses_a_second_expert_rank_before_launch(tmp_path, stage, monkeypatch):
     from prismaquant import pact_campaign_reconcile as controller, pact_campaign_jobs
