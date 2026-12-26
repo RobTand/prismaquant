@@ -12,12 +12,14 @@ from pathlib import Path
 
 import pytest
 
+from plan_evidence_fixture import PlanEvidence
+
 from prismaquant.joint_adjoint_slices import (
     checkpoint_seal_sha256, stage_a_slice, write_adjoint_slice,
 )
 from prismaquant.joint_campaign_ledger import new_quantum_record, quantum_id, seal_quantum_record
 from stage_a_spool_spec import stage_a_plan, with_spool
-from tools.dispatch_joint_quanta import ADJOINT_SCHEMA, FakeGateway, main
+from tools.dispatch_joint_quanta import ADJOINT_SCHEMA, main
 from prismaquant.cost_stage_checkpoint import canonical_json_sha256
 from tools import dispatch_joint_quanta as dispatch
 
@@ -159,14 +161,14 @@ def staged_campaign(tmp_path):
 
 @pytest.fixture
 def gateway():
-    return FakeGateway()
+    return PlanEvidence()
 
 
 @pytest.fixture
 def dispatch_pilots(tmp_path, staged_campaign, gateway):
     records_dir, receipt = staged_campaign
     def run(extra=()):
-        return main(_argv(records_dir, tmp_path / "out", receipt, extra=extra), _gateway=gateway)
+        return gateway.plan(main, _argv(records_dir, tmp_path / "out", receipt, extra=extra))
 
     return run
 
@@ -177,20 +179,16 @@ def publish_pilots(tmp_path, staged_campaign, monkeypatch, gateway):
     return partial(_published_pilots, tmp_path, records_dir, monkeypatch, gateway=gateway)
 
 
-@pytest.mark.parametrize("dry_run", [False, True])
-def test_fanout_without_a_measured_pilot_refuses_before_submission(
-        capsys, dry_run, gateway, dispatch_pilots):
-    assert dispatch_pilots(["--dry-run"] if dry_run else []) == 3
-    assert not gateway.submitted
+def test_fanout_without_a_measured_pilot_refuses_before_submission(capsys, gateway, dispatch_pilots):
+    assert dispatch_pilots([]) == 3
+    assert not gateway.rows
     assert "pilot" in capsys.readouterr().err
 
 
 def test_one_quantum_can_produce_the_pilot(tmp_path, gateway, dispatch_pilots):
     assert dispatch_pilots(["--quantum", "layer-000"]) == 0
-    assert len(gateway.submitted) == 1
-    state = tmp_path / "out" / "layer-quanta" / "campaign-state.json"
-    events = [json.loads(line) for line in state.read_text().splitlines()]
-    assert events[-1]["pilot_admission"]["mode"] == "pilot"
+    assert len(gateway.rows) == 1
+    assert gateway.rows[0]["pilot_admission"]["mode"] == "pilot"
 
 
 class _Power:
@@ -321,11 +319,9 @@ def test_matching_producer_pilots_admit_and_stamp_the_fanout(
         tmp_path, gateway, publish_pilots, dispatch_pilots):
     pilot_args = publish_pilots()
     assert dispatch_pilots(pilot_args) == 0
-    assert len(gateway.submitted) == 3
-    state = tmp_path / "out" / "layer-quanta" / "campaign-state.json"
-    events = [json.loads(line) for line in state.read_text().splitlines()]
-    for event in events:
-        admission = (event["metadata"] if event["event"] == "native-intent" else event)["pilot_admission"]
+    assert len(gateway.rows) == 3
+    for row in gateway.rows:
+        admission = row["pilot_admission"]
         assert admission["mode"] == "verified"
         assert admission["gpu_envelope_fraction"] == 0.5
         assert admission["job_id"].startswith("\u0192")
@@ -339,7 +335,7 @@ def test_optional_kernel_profile_does_not_invalidate_measured_wait(
         gateway, publish_pilots, dispatch_pilots):
     args = publish_pilots(disabled_kernel_profile=True)
     assert dispatch_pilots(args) == 0
-    assert len(gateway.submitted) == 3
+    assert len(gateway.rows) == 3
 
 
 @pytest.mark.parametrize("field,value", [
@@ -351,7 +347,7 @@ def test_stale_binding_refuses_without_publishing(
         field, value, gateway, publish_pilots, dispatch_pilots):
     args = publish_pilots(mutate=lambda c: c["pilot"]["binding"].update({field: value}))
     assert dispatch_pilots(args) == 3
-    assert not gateway.submitted
+    assert not gateway.rows
 
 
 def test_before_regime_wait_refuses_with_phase_excess_and_rates(
@@ -363,7 +359,7 @@ def test_before_regime_wait_refuses_with_phase_excess_and_rates(
 
     args = publish_pilots(mutate=before)
     assert dispatch_pilots(args) == 3
-    assert not gateway.submitted
+    assert not gateway.rows
     error = capsys.readouterr().err
     assert "layer-002-chunk-000" in error
     assert "excess" in error and "4" in error
@@ -391,14 +387,14 @@ def test_incomplete_measurement_never_certifies_a_pilot(
 
     args = publish_pilots(mutate=break_receipt)
     assert dispatch_pilots(args) == 3
-    assert not gateway.submitted
+    assert not gateway.rows
 
 
 def test_a_pilot_without_a_verified_result_refuses(gateway, publish_pilots, dispatch_pilots):
     """The counters naming a job with no readable verified result refuse."""
     args = publish_pilots(gateway=None)
     assert dispatch_pilots(args) == 3
-    assert not gateway.submitted
+    assert not gateway.rows
 
 
 def test_a_missing_selector_refuses_unbound_counters(
@@ -409,7 +405,7 @@ def test_a_missing_selector_refuses_unbound_counters(
         start = args.index("--pilot-selector")
         del args[start:start + 3]
     assert dispatch_pilots(args) == 3
-    assert not gateway.submitted
+    assert not gateway.rows
     assert "unbound counter document" in capsys.readouterr().err
 
 
@@ -420,7 +416,7 @@ def test_a_duplicate_selector_refuses(gateway, publish_pilots, dispatch_pilots):
     at = args.index("--pilot-selector")
     extra = args + ["--pilot-selector", args[at + 1], args[at + 2]]
     assert dispatch_pilots(extra) == 3
-    assert not gateway.submitted
+    assert not gateway.rows
 
 
 def test_a_substituted_quantum_record_refuses(
@@ -440,7 +436,7 @@ def test_a_substituted_quantum_record_refuses(
             name = Path(args[index + 1]).stem
             args[index + 1] = str(tmp_path / f"{name}.tampered.json")
     assert dispatch_pilots(args) == 3
-    assert not gateway.submitted
+    assert not gateway.rows
     assert "do not match their digest" in capsys.readouterr().err
 
 
@@ -449,7 +445,7 @@ def test_a_completion_naming_another_quantum_refuses(
     args = publish_pilots(
         mutate_completion=lambda completion: {**completion, "quantum_id": "layer-999"})
     assert dispatch_pilots(args) == 3
-    assert not gateway.submitted
+    assert not gateway.rows
     assert "another quantum" in capsys.readouterr().err
 
 
@@ -462,15 +458,10 @@ def _tampered_copy(path: Path, tmp_path: Path, quantum_id: str) -> Path:
     return sibling
 
 
-def test_override_is_explicit_and_persistent(tmp_path, dispatch_pilots):
+def test_override_is_explicit_in_the_plan(gateway, dispatch_pilots):
     assert dispatch_pilots(["--force-unverified-pilot"]) == 0
-    state = tmp_path / "out" / "layer-quanta" / "campaign-state.json"
-    events = [json.loads(line) for line in state.read_text().splitlines()]
-    intents = [event for event in events if event["event"] == "native-intent"]
-    submissions = [event for event in events if event["event"] == "quantum-submitted"]
-    assert len(intents) == len(submissions) == 3
-    assert all(event["metadata"]["pilot_admission"]["mode"] == "override" for event in intents)
-    assert all(event["pilot_admission"]["mode"] == "override" for event in submissions)
+    assert len(gateway.rows) == 3
+    assert all(row["pilot_admission"]["mode"] == "override" for row in gateway.rows)
 
 
 @pytest.mark.parametrize("fault", ["entry", "plan", "prepared", "adjoint", "regime"])
@@ -490,7 +481,7 @@ def test_sealed_invocation_mismatch_refuses(fault, gateway, publish_pilots, disp
                     "adjoint": "--adjoint-slice-sha256"}[fault]
             command[command.index(flag) + 1] = "e" * 64
     assert dispatch_pilots(args) == 3
-    assert not gateway.submitted
+    assert not gateway.rows
 
 
 def test_replaced_record_shape_refuses(tmp_path, gateway, publish_pilots, dispatch_pilots):
@@ -518,7 +509,7 @@ def test_replaced_record_shape_refuses(tmp_path, gateway, publish_pilots, dispat
         args[position - 1:position + 1] = [str(altered), completion["quantum_record"]["sha256"]]
         result["payload"] = json.dumps(completion).encode()
     assert dispatch_pilots(args) == 3
-    assert not gateway.submitted
+    assert not gateway.rows
 
 
 def test_a_foreign_launch_argv_is_not_the_supported_quantum_entry():
@@ -533,7 +524,7 @@ def test_legacy_unbound_result_refuses(gateway, publish_pilots, dispatch_pilots)
     for result in gateway.results.values():
         result["payload"] = b'{"passed": true, "units_done": 1}\n'
     assert dispatch_pilots(args) == 3
-    assert not gateway.submitted
+    assert not gateway.rows
 
 
 @pytest.mark.parametrize("fault", ["commit", "tree", "image"])
@@ -550,7 +541,7 @@ def test_resealed_unreviewed_source_refuses(fault, gateway, publish_pilots, disp
             spec["container"]["image"] = "sha256:" + "8" * 64
             command[4] = json.dumps(spec)
     assert dispatch_pilots(args) == 3
-    assert not gateway.submitted
+    assert not gateway.rows
 
 
 def test_missing_independent_source_contract_refuses(gateway, publish_pilots, dispatch_pilots):
@@ -559,7 +550,7 @@ def test_missing_independent_source_contract_refuses(gateway, publish_pilots, di
         start = args.index("--pilot-source-contract")
         del args[start:start + 3]
     assert dispatch_pilots(args) == 3
-    assert not gateway.submitted
+    assert not gateway.rows
 
 
 def test_another_output_namespace_uses_only_the_authenticated_record(
@@ -600,7 +591,7 @@ def test_another_output_namespace_uses_only_the_authenticated_record(
         args[position - 1:position + 1] = [str(moved), completion["quantum_record"]["sha256"]]
         result["payload"] = json.dumps(completion).encode()
     assert dispatch_pilots(args) == 0
-    assert len(gateway.submitted) == 3
+    assert len(gateway.rows) == 3
 
 
 def test_foreign_selector_refuses(tmp_path, gateway, publish_pilots, dispatch_pilots):
@@ -608,7 +599,7 @@ def test_foreign_selector_refuses(tmp_path, gateway, publish_pilots, dispatch_pi
     foreign_path, foreign_sha, _ = _selection(tmp_path, "\u0192Z")
     args += ["--pilot-selector", str(foreign_path), foreign_sha]
     assert dispatch_pilots(args) == 3
-    assert not gateway.submitted
+    assert not gateway.rows
 
 
 def test_original_wire_survives_a_distinct_producer_namespace(
@@ -620,7 +611,7 @@ def test_original_wire_survives_a_distinct_producer_namespace(
         assert not Path(completion["quantum_record"]["path"]).exists()
         result["payload"] = json.dumps(completion).encode()
     assert dispatch_pilots(args) == 0
-    assert len(gateway.submitted) == 3
+    assert len(gateway.rows) == 3
 
 
 @pytest.mark.parametrize("reference_fault", ["missing", "duplicate"])
@@ -634,7 +625,7 @@ def test_original_wire_reference_must_be_unique(
     else:
         args += reference
     assert dispatch_pilots(args) == 3
-    assert not gateway.submitted
+    assert not gateway.rows
     assert "one unique consumer reference" in capsys.readouterr().err
 
 
@@ -718,10 +709,10 @@ def test_terminal_reuse_binds_the_current_request(tmp_path, monkeypatch, receipt
     argv = ["--timeout-s", "3600", "--records", str(records_dir),
             "--output-root", str(tmp_path / "out"), "--adjoint-receipt", str(receipt),
             "--force-unverified-pilot"]
-    gateway = dispatch.FakeGateway(terminal=True)
-    assert dispatch.main(argv, _gateway=gateway) == 0
-    assert [entry["quantum_id"] for entry in gateway.submitted] == ["layer-002", "layer-001", "layer-000"]
-    gateway.submitted.clear()
+    gateway = PlanEvidence()
+    assert gateway.plan(dispatch.main, argv) == 0
+    assert [entry["quantum_id"] for entry in gateway.rows] == ["layer-002", "layer-001", "layer-000"]
+    gateway.seed(tmp_path / "out")
     if changed:
         path = records_dir / 'layer-000.json'
         record = json.loads(path.read_text())
@@ -732,5 +723,5 @@ def test_terminal_reuse_binds_the_current_request(tmp_path, monkeypatch, receipt
         record.pop('identity_sha256')
         record['identity_sha256'] = canonical_json_sha256(record, where="revised request fixture")
         path.write_text(json.dumps(record))
-    assert dispatch.main(argv, _gateway=gateway) == (3 if changed else 0)
-    assert gateway.submitted == []
+    assert gateway.plan(dispatch.main, argv) == (3 if changed else 0)
+    assert len(gateway.rows) == (0 if changed else 3)

@@ -21,7 +21,7 @@ R11 = {'label': 'r11', 'source_head': 'c' * 40, 'manifest_sha256': 'd' * 64,
        'capsule': {'path': '/fixture/capsule.json', 'sha256': 'e' * 64}}
 
 
-def test_native_launcher_preserves_scientific_bindings_and_uses_existing_row_owner():
+def test_native_launcher_preserves_scientific_bindings_without_dispatch():
     from tools.build_stagea_forward_recovery_package import render_launcher
     text = render_launcher(_campaign(), **R11)
     code = compile(text, 'launch-r11.py', 'exec')
@@ -36,7 +36,8 @@ def test_native_launcher_preserves_scientific_bindings_and_uses_existing_row_own
         with pytest.raises(RuntimeError, match='argv differs'):
             namespace['require_argument'](changed, '--forward-recovery', '/fixture/capsule.json')
     tree = ast.parse(text)
-    assert any(isinstance(node, ast.ImportFrom) and node.module == 'prismaquant.tessera_campaign_rows'
+    assert "--launch" not in text
+    assert not any(isinstance(node, ast.ImportFrom) and node.module == 'prismaquant.tessera_campaign_rows'
                and any(name.name == 'submit_rows' for name in node.names) for node in ast.walk(tree))
     assert 'pbrun' not in text and 'PRISMABUILD' not in text
 

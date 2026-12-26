@@ -458,10 +458,10 @@ def run_cli(monkeypatch, capfd):
     return run
 
 
-def test_help_lists_all_seven_commands_and_exits_zero(run_cli):
+def test_help_lists_all_six_commands_and_exits_zero(run_cli):
     result = run_cli("--help")
     assert result.returncode == 0, result.stderr
-    for command in ("plan", "freeze", "submit", "status", "collect", "solve", "report"):
+    for command in ("plan", "freeze", "status", "collect", "solve", "report"):
         assert command in result.stdout, command
 
 
@@ -495,12 +495,10 @@ def test_the_driver_freezes_a_resolved_manifest_once(tmp_path, run_cli):
     assert "published once" in again.stderr
 
 
-def test_submit_collect_and_solve_refuse_an_unfrozen_manifest(tmp_path, run_cli):
+def test_collect_and_solve_refuse_an_unfrozen_manifest(tmp_path, run_cli):
     path = tmp_path / "draft.json"
     path.write_text(json.dumps(draft_manifest()), encoding="utf-8")
     for argv in (
-        ("submit", "--manifest", str(path), "--phase", PHASE_DAG[0].phase,
-         "--record-dir", str(tmp_path / 'records')),
         ("collect", "--manifest", str(path), "--phase", PHASE_DAG[0].phase,
          "--record-dir", str(tmp_path / 'records')),
         ("solve", "--manifest", str(path), "--price-table", str(path)),
@@ -528,20 +526,20 @@ def _frozen_with_roster(tmp_path, digest: str | None = None):
     return frozen, phase
 
 
-def test_submit_refuses_a_malformed_frozen_roster_before_native_submission(tmp_path, run_cli):
+def test_collect_refuses_a_malformed_frozen_roster(tmp_path, run_cli):
     frozen, phase = _frozen_with_roster(tmp_path)
-    result = run_cli("submit", "--manifest", str(frozen), "--phase", phase,
+    result = run_cli("collect", "--manifest", str(frozen), "--phase", phase,
                      '--record-dir', str(tmp_path / 'records'))
     assert result.returncode == 2
     assert 'missing' in result.stderr
     assert not (tmp_path / 'records').exists()
 
 
-def test_submit_refuses_a_roster_whose_bytes_do_not_match_its_reference(tmp_path, run_cli):
+def test_collect_refuses_a_roster_whose_bytes_do_not_match_its_reference(tmp_path, run_cli):
     """A path string is not an identity: the declared digest is checked."""
 
     frozen, phase = _frozen_with_roster(tmp_path, digest=_A)
-    result = run_cli("submit", "--manifest", str(frozen), "--phase", phase,
+    result = run_cli("collect", "--manifest", str(frozen), "--phase", phase,
                      '--record-dir', str(tmp_path / 'records'))
     assert result.returncode == 2
     assert "REFUSED" in result.stderr
@@ -764,7 +762,7 @@ def test_collect_walks_the_legal_chain_and_publishes_the_advanced_state(
     result_body = seal_envelope('phase_result', envelope_body('phase_result'))
     # This is the state-projection seam. Actual driver/child authority is proved
     # separately by the admitted native lifecycle, never by this fixture.
-    monkeypatch.setattr(cli.quality_prefill_flux, 'collect_phase_result',
+    monkeypatch.setattr(cli.quality_prefill_records, 'collect_phase_result',
         lambda *args, **kwargs: ({'state': 'complete'}, result_body))
     traversed = []
     def observed(current, target, **kwargs):

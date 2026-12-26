@@ -1,12 +1,4 @@
-"""The capture chain dispatcher (PQ #1885).
-
-The rows a sealed chain submits are real ``tessera_campaign`` rows, which
-need a model and a GPU; here a fake submitter prints the detach line,
-the test writes each row's PrismaBuild ending, and the chain fixture of
-``test_capture_layer_chain`` does what the row would have done. So every
-output the dispatcher checks before submitting a successor is one the
-chain module itself wrote.
-"""
+"""Check capture plans and saved job records against real capture outputs (PQ #1885)."""
 from __future__ import annotations
 
 import json
@@ -133,65 +125,26 @@ def test_a_chain_is_sealed_once(sealed):
                       timeout_s=TIMEOUT, bookend_timeout_s=BOOKEND)
 
 
-def test_each_row_is_submitted_only_after_its_predecessor_ended_and_left_its_outputs(sealed):
-    fixture, _spec, _document, round_dir, fleet = sealed
-
-    def submit(**options):
-        return [result["name"] for result in dispatch.submit(round_dir, **options)]
-
-    assert submit() == ["prep"]
-    assert submit() == ["prep"]
-    assert len(fleet.submitted) == 1
-    fleet.end(round_dir, "prep")
-    # PrismaBuild says exit 0, but the prep left no record: not ready.
-    with pytest.raises(ChainDispatchRefused, match="no readable capture chain prep"):
-        submit()
-    fixture.prepare()
-    assert submit() == ["capture-000-001"]
-    fleet.end(round_dir, "capture-000-001")
-    # Exit 0 without a complete owner and a fragment is not a finished quantum.
-    with pytest.raises(ChainDispatchRefused, match="capture layers 0:1"):
-        submit()
-    fixture.quantum((0, 1))
-    assert submit() == ["capture-001-002"]
-    fleet.end(round_dir, "capture-001-002", returncode=1)
-    with pytest.raises(ChainDispatchRefused, match="failed"):
-        submit()
-    with pytest.raises(ChainDispatchRefused, match="cannot retry a producer|cannot retry"):
-        submit(retry="capture-000-001")
-    assert submit(retry="capture-001-002") == ["capture-001-002"]
-    assert (round_dir / "submissions" / "capture-001-002.attempt-1.json").is_file()
-    fleet.end(round_dir, "capture-001-002")
-    fixture.quantum((1, 2))
-    assert submit() == ["join"]
-    fleet.end(round_dir, "join")
-    document = dispatch.load_round(round_dir)
+def test_capture_requires_completion_and_scientific_outputs(sealed):
+    fixture, _, doc, root, fleet = sealed
+    for index, entry in enumerate(doc["rows"]):
+        dispatch.require_ready(root, doc, index)
+        fleet.seed(root, entry)
+        if index == 3:
+            break
+        with pytest.raises(ChainDispatchRefused, match="running"):
+            dispatch.require_ready(root, doc, index + 1)
+        fleet.end(root, entry["name"])
+        with pytest.raises(ChainDispatchRefused, match="no readable capture chain prep|capture layers"):
+            dispatch.require_ready(root, doc, index + 1)
+        if index:
+            fixture.quantum((index - 1, index))
+        else:
+            fixture.prepare()
     with pytest.raises(ChainDispatchRefused, match="no readable receipt"):
-        dispatch.require_outputs(document, document["rows"][-1])
+        dispatch.require_outputs(doc, entry)
     chain.join(fixture.root, census_path=fixture.census)
-    dispatch.require_outputs(document, document["rows"][-1])
-    assert submit() == []
-    assert len(fleet.submitted) == 5
-
-
-def test_wait_walks_the_chain_and_stops_at_a_row_without_its_outputs(sealed, monkeypatch):
-    fixture, _spec, _document, round_dir, fleet = sealed
-    original = fleet.collect
-    waited = []
-    def waiting(state_dir, *, wait=False):
-        if wait:
-            job_id = fleet.states[str(state_dir)].job_id
-            fleet.finish(job_id)
-            waited.append(job_id)
-            if len(waited) == 1:
-                fixture.prepare()
-        return original(state_dir, wait=wait)
-    from prismaquant import tessera_campaign_rows
-    monkeypatch.setattr(tessera_campaign_rows, "collect_rows", waiting)
-    with pytest.raises(ChainDispatchRefused, match="capture layers 0:1"):
-        dispatch.submit(round_dir, wait=True)
-    assert len(waited) == 2
-    assert len(fleet.submitted) == 2
+    dispatch.require_outputs(doc, entry)
 
 
 def test_capture_round_refuses_wrong_schema_without_changing_files(tmp_path):
@@ -208,4 +161,4 @@ def test_a_round_refuses_a_changed_census(sealed):
     fixture, _spec, _document, round_dir, fleet = sealed
     fixture.census.write_text(fixture.census.read_text() + " ")
     with pytest.raises(ChainDispatchRefused, match="census changed"):
-        dispatch.submit(round_dir)
+        dispatch.load_round(round_dir)

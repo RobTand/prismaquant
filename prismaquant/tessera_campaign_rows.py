@@ -1,9 +1,4 @@
-"""Scientific row intent and native execution for Tessera campaign callers.
-
-One owner for what every campaign and materialization row shares: the run spec,
-its row classes and their placement attestations, the census-derived memory
-demand a row is admitted with, and the scientific row itself. Native execution binds that intent to saved
-Flux IDs; scientific validation and native completion are independent gates.
+"""Scientific row intent, resource estimates and verification of saved Tessera records.
 """
 from __future__ import annotations
 
@@ -741,94 +736,6 @@ def validate_row(row):
     identity = validate_job(checkout=source, resources=resources, environment=row.get('env'),
                             staged_input=row.get('staged_input'))
     return source, resources, identity
-
-
-def submit_rows(rows, state_dir, *, afterok=()):
-    """Submit each row once, or reattach its saved ID under the identical intent.
-
-    Each row owns its durable record, so rows submit independently on at most eight threads. Every saved record is
-    checked before any new submission. After a refused or unknown row no further row starts: at most seven others were
-    already in flight. The first fault in row order is raised. Its notes name the record of every other row that faulted
-    or started, with its native ID, so no acknowledged job is lost.
-
-    State is outside every committed payload source. No cache, retry loop,
-    name adoption, stage scheduler or historical PB record is consulted.
-    Dependencies are saved FluxSubmission objects, never discovered by name.
-    """
-    import os
-    from prismaquant import flux_jobs
-    from .io_engine import ordered_map
-    state = Path(state_dir).resolve()
-    rows = json.loads(json.dumps(list(rows)))
-    if not rows:
-        raise ValueError('a native stage must contain at least one row')
-    producers, afterok = [], tuple(afterok)
-    for submission in afterok:
-        if flux_jobs.load_submission(submission.record_dir) != submission:
-            raise ValueError('producer differs from saved native submission')
-        flux_jobs.validate_dependency(submission)
-        producers.append({'job_id': submission.job_id,
-                          'record_dir': str(submission.record_dir),
-                          'launch_sha256': submission.launch_sha256})
-    # Preflight the whole stage before submitting any row.
-    from .io_engine import ordered_map
-    prepared = list(ordered_map(validate_row, rows))
-    if not state.is_relative_to('/mnt/shared') or any(state.is_relative_to(source) for source, _, _ in prepared):
-        raise ValueError('native state must be shared and outside every payload source')
-    intent = {'schema': NATIVE_ROWS_SCHEMA, 'rows': rows, 'producers': producers,
-              'sources': [identity for _, _, identity in prepared]}
-    state.mkdir(parents=True, exist_ok=True)
-    manifest = state / 'manifest.json'
-    from .digests import DIRECT_ASCII_INDENT2_LAX
-    data = DIRECT_ASCII_INDENT2_LAX.encoded(intent) + b'\n'
-    try:
-        with manifest.open('xb') as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        descriptor = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-    except FileExistsError:
-        if manifest.is_symlink() or manifest.read_bytes() != data:
-            raise ValueError('native stage intent differs; use a fresh workspace')
-
-    faults, started = {}, {}
-    items = [(state / 'rows' / f'{index:05d}', row, plan) for index, (row, plan) in enumerate(zip(rows, prepared))]
-
-    def attach(item):
-        # Cross-check saved execution facts against the app intent on resume.
-        record, row, (_, resources, identity) = item
-        submission = flux_jobs.load_submission(record)
-        flux_jobs.validate_launch(submission, argv=row['argv'], source=identity, resources=resources,
-                                  afterok=afterok, environment=row.get('env'), staged_input=row.get('staged_input'))
-        return submission
-
-    def submit(item):
-        record, row, (source, resources, _) = item
-        if faults:
-            return
-        try:
-            started[record] = flux_jobs.submit_job(row['argv'], checkout=source, resources=resources, record_dir=record,
-                                                   afterok=afterok, environment=row.get('env'),
-                                                   staged_input=row.get('staged_input'))
-            attach(item)
-        except Exception as exc:
-            faults[record] = exc
-
-    saved = [item for item in items if item[0].exists()]
-    attached = dict(zip((item[0] for item in saved), ordered_map(attach, saved), strict=True))
-    list(ordered_map(submit, [item for item in items if item[0] not in attached]))
-    if faults:
-        first, *others = sorted(faults)
-        for record in others:
-            faults[first].add_note(f'{record}: {type(faults[record]).__name__}: {faults[record]}')
-        for record in sorted(started):
-            faults[first].add_note(f'{record}: submitted as {started[record].job_id}')
-        raise faults[first]
-    return [(attached | started)[record] for record, _, _ in items]
 
 
 #: A finished job wakes a waiting collection. This bound covers a lost event.

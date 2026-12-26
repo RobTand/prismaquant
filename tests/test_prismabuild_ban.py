@@ -45,7 +45,6 @@ REFUSAL_TOKENS = {
         "'PRISMABUILD_ACTION_PROGRESS_PATH'", "'PRISMABUILD_ACTION_PROGRESS_TOKEN'",
         "'PRISMABUILD_LOCAL_SCRATCH_IO'", "'PRISMABUILD_LOCAL_SCRATCH_PAIRS'"),
     "tests/test_flux_jobs.py": ("'PB_ACTION_KEY'",),
-    "tests/g3job/test_g3_submit.py": ('"pbrun"',),
 }
 
 _WIRE = re.compile(r"(['\"])prismaquant\.prismabuild\.[a-z_0-9.]+\1")
