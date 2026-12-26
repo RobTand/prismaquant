@@ -1105,7 +1105,7 @@ pq_py_library(
         ":prismaquant/io_buffers",
         ":prismaquant/pact_scale_projection",
         ":prismaquant/pqx_a8_fake_quant",
-        ":prismaquant/pqx_compile",
+        ":prismaquant/pqx_checkpoint_headers",
         ":prismaquant/pqx_qad",
         ":prismaquant/pqx_spec",
         ":prismaquant/urtq_spec",
@@ -9516,6 +9516,19 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pqx_checkpoint_headers",
+    srcs = [
+        "prismaquant/pqx_checkpoint_headers.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/pqx_spec",
+        ":prismaquant/safetensors_header",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/assignment_space",
     srcs = [
         "prismaquant/assignment_space.py",
@@ -17265,9 +17278,9 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/io_engine",
         ":prismaquant/io_rs",
+        ":prismaquant/pqx_checkpoint_headers",
         ":prismaquant/pqx_pool",
         ":prismaquant/pqx_spec",
-        ":prismaquant/safetensors_header",
         ":prismaquant/urtq_spec",
         "@pq_pip//torch",
     ],

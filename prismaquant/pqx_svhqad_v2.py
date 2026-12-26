@@ -32,7 +32,7 @@ from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, indent2_json_file_byt
 from .io_buffers import rename_new_at
 from .pact_scale_projection import TRUST_REGION
 from .pqx_a8_fake_quant import ACT_MODES, A8UrtqLinear, is_a16_only_leaf
-from .pqx_compile import read_checkpoint_headers
+from .pqx_checkpoint_headers import read_checkpoint_headers
 
 SCHEMA = "prismaquant.pqx_svhqad_v2.v1"
 RECEIPT = "prismaquant.pqx_svhqad_v2_receipt.v1"
