@@ -191,7 +191,8 @@ def test_legacy_trace_without_a_mask_still_verifies(tmp_path):
     assert raised.value.field == "completion_mask"
 
 
-def test_dual_report_weights_a_masked_arm_by_the_gates_completion_targets(tmp_path):
+@pytest.mark.parametrize("replace_mask", [False, True], ids=["published", "changed-mask"])
+def test_dual_report_weights_a_masked_arm_by_the_gates_completion_targets(tmp_path, monkeypatch, replace_mask):
     out = tmp_path / "pair"
     generate_pair(Model(tmp_path / "m"), Sampler(), CONFIG, out, backend="hf", eval_target_tokens=64)
     held = json.loads((out / "held_out_eval" / "manifest.json").read_bytes())
@@ -215,6 +216,22 @@ def test_dual_report_weights_a_masked_arm_by_the_gates_completion_targets(tmp_pa
     kl = [0.1, 0.4, 0.7, 0.2]
     text = dict(teacher=teacher(text_gate, "2" * 64), arms={"a": arm(text_gate, "2" * 64, [0.1, 0.2, 0.3, 0.4])})
     policy = dict(teacher=teacher(gate, "4" * 64, **scope), arms={"a": arm(gate, "4" * 64, kl, **scope)})
+    if replace_mask:
+        verify = traces.verify_published_traces
+
+        def change_after_verify(pair):
+            manifests = verify(pair)
+            # Move a completion target without changing any window count.
+            mask = tensors["completion_mask"]
+            assert not mask[0, 6] and mask[0, 7]
+            mask[0, 6:8] = mask[0, 6:8].flip(0)
+            (pair / "held_out_eval" / "ids.safetensors").write_bytes(save(tensors))
+            return manifests
+
+        monkeypatch.setattr(traces, "verify_published_traces", change_after_verify)
+        with pytest.raises(ValueError, match="held_out_eval/ids.safetensors SHA-256 mismatch"):
+            traces.dual_kl_report(text, policy, pair=out, text_gate_ids_sha256=text_gate)
+        return
     report = traces.dual_kl_report(text, policy, pair=out, text_gate_ids_sha256=text_gate)
     assert report["arms"]["a"]["text"]["kl_mean"] == (0.1 + 0.2 + 0.3 + 0.4) / 4
     assert isclose(report["arms"]["a"]["on_policy"]["kl_mean"], fsum(c * v for c, v in zip(counts, kl)) / sum(counts),

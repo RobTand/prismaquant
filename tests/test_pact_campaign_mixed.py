@@ -312,8 +312,9 @@ def test_qkvz_wire_roles_match_tessera_partition_members():
     assert [(r["tensor"], r["role"]) for r in modules[QKVZ]["roles"]] == [(p.tensor, p.role) for p in parts]
 
 
-@pytest.mark.parametrize("shared", [True, False], ids=["shared", "unstripped"])
-def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch, shared):
+@pytest.mark.parametrize("shared,seq_len", [(True, 2), (False, 2), (True, 20)],
+                         ids=["shared", "unstripped", "prompt-only-multi-chunk"])
+def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch, shared, seq_len):
     from dataclasses import replace
     from safetensors.torch import save
     import torch
@@ -374,16 +375,21 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
     plan, topo = read_pin(tmp_path,inputs), read_pin(tmp_path,topology)
     assert {b["module"]:tuple(b["members"]) for b in topo["blocks"]} == {m:tuple(v) for m,v in members.items()}
     weights = put("source", {shard["path"]:shard["sha256"]})
-    # #6450: the gate is completion-masked, so Stage 4 scores, selects and admits on one completion target per window.
-    masks = {"gate_ids": {"completion_mask": torch.tensor([[False, True]] * 2)}, "fit_ids": {}}
-    tokens = {k: write(tmp_path, k, save({"input_ids": torch.tensor([[n,n], [n+1,n+1]])} | masks[k]))
-              for k, n in (("fit_ids", 1), ("gate_ids", 3))}
-    route = write(tmp_path, "routes", save({"fit.layers.0.topk_ids":torch.tensor([[[0],[1]],[[0],[1]]])}))
+    mask = torch.tensor([[False, True]] * 2)
+    if seq_len == 20:
+        mask = torch.zeros(3, seq_len, dtype=torch.bool)
+        mask[0, 16:] = True
+        mask[2, [1, 17]] = True
+    ids = torch.arange(1, 3 + len(mask))[:, None].repeat(1, seq_len)
+    tokens = dict(fit_ids=write(tmp_path, "fit_ids", save({"input_ids": ids[:2]})),
+                  gate_ids=write(tmp_path, "gate_ids", save({"input_ids": ids[2:], "completion_mask": mask})))
+    routes = torch.tensor([[0], [1]]).repeat(2, seq_len // 2, 1)
+    route = write(tmp_path, "routes", save({"fit.layers.0.topk_ids": routes}))
     capture = put("route-capture", dict(inputs=dict(**tokens, plan_inputs=inputs, topology=topology,
                   source_files=weights, image=QWEN4_IMAGE), routing_traces=route))
     protocol = dict(route_capture_sha256=capture["sha256"], plan_inputs_sha256=inputs["sha256"], source_files_sha256=weights["sha256"], split="fit",
                     ids_sha256=tokens["fit_ids"]["sha256"], routing_sha256=route["sha256"], reps=8,
-                    phases={D:dict(windows=[0], context_length=2)})
+                    phases={D:dict(windows=[0], context_length=seq_len)})
     pieces = {QKVZ_UNITS[0]: (("in_proj_qkv.0",2048), ("in_proj_qkv.1",2048), ("in_proj_qkv.2",4096)), QKVZ_UNITS[1]: (("in_proj_z",4096),),
               head: (("logits",256),)}
     for unit in projections:
@@ -481,7 +487,7 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
                 quantizer="bf16_unquantized", role_order=members[name], role_rows=heights, columns=256,
                 reference_rungs=rungs, alias=name, launches={D: lane})
             launches[name] = dict(symbol=lane[0], decoder=lane[1], policy="TESSERA_BF16:resident",
-                platform="sm_121", shape=f"M{1 if name == head else 2}:N{512 if name == moe else sum(heights)}:K256", contract="bf16_unquantized", state="served", reason=None)
+                platform="sm_121", shape=f"M{1 if name == head else seq_len}:N{512 if name == moe else sum(heights)}:K256", contract="bf16_unquantized", state="served", reason=None)
             if name == moe:
                 own(key, name, "stack", routed_bytes([(rungs[0],rungs[2])]*2))
                 if arm == "mixed":
@@ -516,7 +522,7 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
              held_out=[trial(lane, [2560], 106_000_000)], evidence="trials")]
     models.append(dict(kind="routed_class_additive_v1", predicate="executed_lane_and_routed_classes_v1",
         operator=fmt(768)+"/"+moe, phase=D, lane=routed_lane, reference_q256=768, reference_ticks=100_000_000,
-        covered_w13_rungs=[768,1024], covered_w2_rungs=[768,1024], class_count_bounds=[1,1], routing_histogram=[2,2],
+        covered_w13_rungs=[768,1024], covered_w2_rungs=[768,1024], class_count_bounds=[1,1], routing_histogram=[seq_len]*2,
         w13_deltas=controls(routed_lane, [(768,0),(1024,3_000_000)]),
         w2_deltas=controls(routed_lane, [(768,0),(1024,-2_000_000)]), class_overhead_ticks=controls(routed_lane,[(1,0)]),
         held_out=[trial(routed_lane,[768,1024]*2,98_000_000)], evidence="trials"))
@@ -579,7 +585,7 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
         catalog=put("catalog", {"catalog":catalog}), trial_evidence="trace", platform_tier="blackwell",
         sensitivity=[put("b2", dict(per_unit=b2, plan_inputs_sha256=inputs["sha256"], weights_sha256=shard["sha256"],
             routing_traces_sha256=route["sha256"], fit_ids_sha256=tokens["fit_ids"]["sha256"], total_seqs=2,
-            k_probes=1, seed_base=42, seq_len=2, token_scope="fixture", probe_distribution="fixture",
+            k_probes=1, seed_base=42, seq_len=seq_len, token_scope="fixture", probe_distribution="fixture",
             temperature=1, components=["W", "A", "WA"]))], image=QWEN4_IMAGE,
         runtime_contract=write(tmp_path, "contract", installed_runtime_snapshot().raw))
     prices_dir = tmp_path/"prices"
@@ -598,7 +604,7 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
         assemble_prices(request | {"catalog":put("wrong-size", {"catalog":changed})}, tmp_path, tmp_path/"refused-price",
                         capture_contract, lambda info: None)
     prices = codec_json(prices_dir/"prices.json")
-    case = dict(workload=asdict(prefill_workload(2)), caps=asdict(WorkloadCaps(None,None,None,None)),
+    case = dict(workload=asdict(prefill_workload(seq_len)), caps=asdict(WorkloadCaps(None,None,None,None)),
                 balanced_selection={}, objective="workload_ms")
     monkeypatch.setattr(pact_campaign, "require_spark_host", lambda: None)
     reports = {}
@@ -770,7 +776,6 @@ def test_routed_campaign_uses_projected_frames(tmp_path, family, granularity, mu
 
 def exercise_stage4(root, monkeypatch, request, prices_dir, table, scope, point, plan, topology,
                     manifest_at, head_bytes, gate_ids, weights, runtime, modules, lane, routed_lane, routed_bytes):
-    from types import SimpleNamespace
     import torch
     from prismaquant import pact_campaign_gold as gold, pact_campaign_io as io
     from prismaquant.pact_campaign_report import file_ref
@@ -785,6 +790,7 @@ def exercise_stage4(root, monkeypatch, request, prices_dir, table, scope, point,
     monkeypatch.setattr("prismaquant.pact_campaign_control.require_spark_host", lambda: None)
     mixed = point["assignment"]
     moe, body, head = modules
+    seq_len = scope.phases[D].context_length
     common = dict(receipt=request["receipt"], gate_ids=gate_ids, source_files=weights,
                   prices=file_ref(prices_dir/"prices.json"), image=request["image"])
     contract = (root/"contract").read_bytes()
@@ -816,7 +822,7 @@ def exercise_stage4(root, monkeypatch, request, prices_dir, table, scope, point,
             height = sum(r["rows"] for r in info["roles"])
             records[name] = dict(kind="dense", state="served", reason=None, symbol=pair[0], decoder=pair[1],
                                  platform="sm_121", contract="bf16_unquantized", policy="TESSERA_BF16:resident",
-                                 shape=f"M{1 if name == head else 2}:N{height}:K256")
+                                 shape=f"M{1 if name == head else seq_len}:N{height}:K256")
         inventory[head] = head_bytes(rates[head])
         inventory[moe] = routed_bytes([(rates[f"{moe}.{i}.gate_proj"],rates[f"{moe}.{i}.down_proj"]) for i in (0,1)])
         inventory[body+".scale"] = 3
@@ -824,7 +830,13 @@ def exercise_stage4(root, monkeypatch, request, prices_dir, table, scope, point,
             inventory[body+f".roles.{i}"] = 10+i+4*(r["q256"] == 1088)
 
         logits = torch.arange(8, dtype=torch.bfloat16) * (0.5 if kind == "uniform" else 1.)
+        hidden = logits.repeat(seq_len, 1)
+        if kind != "teacher":
+            hidden[16:-1] *= 0.75
         sample = SimpleNamespace(token_ids=[7], logprobs=[{7:SimpleNamespace(logprob=logits.float().log_softmax(-1)[7].item())}])
+        def score_logits(h):
+            launch = records[head] | dict(shape=f"M{len(h)}:N256:K256")
+            return h, dict(records={head: launch}, fallback_dispatches=0)
         def forward(windows, *, mode, routes):
             return [dict(rank=0, records=records)], [SimpleNamespace(outputs=[sample])]
         def call(method, **kwargs):
@@ -834,8 +846,7 @@ def exercise_stage4(root, monkeypatch, request, prices_dir, table, scope, point,
             if method == "extensions":
                 return [{"fixture.so":"b"*64}]
             assert method == "logits"
-            probe = SimpleNamespace(rank=0, hidden=logits.repeat(len(kwargs["tokens"]), 1),
-                score_logits=lambda h: (h, dict(records={head:records[head]}, fallback_dispatches=0)))
+            probe = SimpleNamespace(rank=0, hidden=hidden, score_logits=score_logits)
             return [gold.score_window(probe, **kwargs)]
         def serve(arm):
             gold.served_arm(arm, root, out, plan, deployed_modules, actual, runtime, call, forward, labels,
@@ -858,9 +869,23 @@ def exercise_stage4(root, monkeypatch, request, prices_dir, table, scope, point,
             assert index["schema"] == "prismaquant.pact_teacher_logits.v2" and index["stored_dtype"] == "bfloat16"
         else:
             arm = codec_json(out/"arm.json")
-            expected = (teacher.exp() * (teacher - logits.double().log_softmax(-1))).sum().item()
-            assert arm["metrics"]["kl_per_sample"] == [expected, expected]
-            assert arm["metrics"]["eval_mask_scope"] == "completion" and arm["metrics"]["completion_tokens_per_sample"] == [1, 1]
+            metrics = arm["metrics"]
+            assert metrics["eval_mask_scope"] == "completion"
+            def kl(scale):
+                return (teacher.exp() * (teacher - (logits.double() * scale).log_softmax(-1))).sum().item()
+            first = kl(1)
+            if seq_len == 20:
+                # Targets 1..16 use the first chunk. Targets 17..19 use the second.
+                last = kl(0.75)
+                assert (metrics["eval_window_count"], metrics["scored_window_count"]) == (3, 2)
+                assert metrics["completion_tokens_per_sample"] == [4, 0, 2]
+                assert metrics["kl_per_sample"] == pytest.approx([(first + 3 * last) / 4, (first + last) / 2], rel=1e-12)
+                assert metrics["kl_mean"] == pytest.approx((first + 2 * last) / 3, rel=1e-12)
+                windows = arm["artifact"]["workload_dispatch"]["kl_head"]
+                assert [len(ranks[0]["dispatch"]) for ranks in windows] == [3, 3, 3]
+            else:
+                assert metrics["kl_per_sample"] == [first, first]
+                assert metrics["completion_tokens_per_sample"] == [1, 1]
             assert arm["resident_delta_bytes"] == 0
             assert arm["artifact"]["shared_alphabets"] == manifest["shared_alphabets"]
             assert arm["artifact"]["wire_bytes"] + arm["artifact"]["shared_alphabet_bytes"] == manifest["totals"]["on_disk_bytes"]
@@ -876,6 +901,17 @@ def exercise_stage4(root, monkeypatch, request, prices_dir, table, scope, point,
     assert summary["selected"]["label"] == "pact"
     assert summary["uniform_control"]["acknowledged_run"] == "cpu-mixed-fixture"
     assert codec_json(root/"selected/selected_assignment.json")["assignment"] == mixed
+    if seq_len == 20:
+        # Selection builds this row from the receipt that PactV2ServedValidation.parse accepted.
+        pact, = (r for r in codec_json(root/"selected/validation.json")["results"] if r["label"] == "pact")
+        arm = read_pin(root, arms[1])
+        assert pact["served_validation_receipt_sha256"] == arm["promotion_receipt"]["sha256"]
+        receipt = read_pin(root/"gold-pact", arm["promotion_receipt"])
+        assert receipt["eval_window_count"] == 3 and receipt["full_vocab_kl_mean"] == pact["kl"] == arm["metrics"]["kl_mean"]
+        del arm["artifact"]["workload_dispatch"]["kl_head"][1]
+        missing = write(root, "gold-pact/missing.json", codec.encoded(arm))
+        with pytest.raises(ValueError, match="incomplete KL head windows"):
+            select(selection | {"arms": [arms[0], missing]}, root, root/"missing")
 
 
 def test_mixed_tp_catalog_cuts_match_mounted_rank_frames(tmp_path):
