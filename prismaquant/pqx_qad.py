@@ -707,7 +707,16 @@ def fit_output_scales(src_path: PathLike, dst_path: PathLike, ratios: Mapping[st
     return receipt
 
 
-def fit_selected_and_uniform_arms(arms: Mapping[str, tuple]) -> dict[str, RewriteReceipt]:
-    """Fit the selected arm and its matched-byte uniform control the same way; standing needs both receipts."""
+def _fit_arm(arm: tuple) -> RewriteReceipt:
+    return fit_output_scales(*arm)
+
+
+def fit_selected_and_uniform_arms(arms: Mapping[str, tuple], *, ordered_map=map) -> dict[str, RewriteReceipt]:
+    """Fit the selected arm and its matched-byte uniform control the same way; standing needs both receipts.
+
+    ``ordered_map`` runs the arms. Each arm publishes its own file atomically."""
     _qad_require(arms.keys() == {"selected", "control"}, "fit both the selected arm and the uniform control")
-    return {name: fit_output_scales(*arm) for name, arm in arms.items()}
+    selected, control = ({Path(p).resolve() for p in arms[name][:2]} for name in ("selected", "control"))
+    written = {Path(arm[1]).resolve() for arm in arms.values()}
+    _qad_require(not written & selected & control, "one arm writes a file of the other arm")
+    return dict(zip(arms, ordered_map(_fit_arm, arms.values()), strict=True))
