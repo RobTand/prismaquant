@@ -2223,3 +2223,83 @@ def test_attempt_requests_publish_once(tmp_path):
 
     winner, = filter(None, executor_map(2)(publish, ("a", "b")))
     assert json.loads(path.read_bytes()) == dict(owner=winner)
+
+
+@pytest.fixture
+def gpu_gate(tmp_path, native):
+    config = dict(io_gate_path="IO-GATE", admission_path="ADMISSION.json")
+    gate = adapter.GpuAdmission.from_execution(config, tmp_path)
+    row = dict(admit_shared=True, admit_exclusive=True, external_gpu_count=0, throttled=False, gate_state="OPEN")
+    doc = dict(epoch=1000, io_gate=dict(ok=True, fresh=True, verdict="GO"), per_spark=dict(sparky=row, sparklina=dict(row)))
+    gate.io_gate.write_text("GO 940 io_state=OK fluxjobs_io=0\n")
+    gate.admission.write_text(json.dumps(doc))
+    backend = adapter.FluxBackend(tmp_path / "source", tmp_path / "gated", admission=gate, clock=lambda: 1000)
+    task = JobSpec("a" * 64, ("encode",), ResourceReq(gpus=1, placement="host:sparky"))
+    return SimpleNamespace(gate=gate, config=config, doc=doc, row=row, backend=backend, task=task, calls=native.calls)
+
+
+@pytest.mark.parametrize("file,raw", [
+    ("io_gate", None), ("io_gate", "HOLD 1000"), ("io_gate", "GO nan"), ("io_gate", "GO 1000\nSTOP 1000"),
+    ("io_gate", "GO 939.999"), ("io_gate", "GO 1001.01"), ("io_gate", "GO 1000 broken"),
+    ("admission", None), ("admission", "{"), ("admission", "[]"), ("admission", '{"epoch": 1000, "epoch": 1000}'),
+])
+def test_bad_gate_never_submits_a_gpu_job(gpu_gate, file, raw):
+    g = gpu_gate
+    path = getattr(g.gate, file)
+    path.unlink() if raw is None else path.write_text(raw)
+    with pytest.raises(ValueError, match="GPU preflight failed"):
+        g.backend.submit(g.task, after=())
+    assert not g.calls and g.backend.reconcile(g.task.node_key) is None
+    assert g.backend.submit(JobSpec("b" * 64, ("cpu",)), after=()).submission_id and len(g.calls) == 1
+
+
+@pytest.mark.parametrize("field,value", [
+    ("epoch", 939), ("epoch", 1002), ("epoch", True), ("epoch", "1000"), ("epoch", float("nan")),
+    ("io_gate.ok", 1), ("io_gate.fresh", False), ("io_gate.verdict", "STOP"), ("io_gate", None),
+    ("per_spark", {}), ("per_spark.sparky", None), ("per_spark.sparky.external_gpu_count", 1),
+    ("per_spark.sparky.external_gpu_count", False), ("per_spark.sparky.throttled", True),
+    ("per_spark.sparky.throttled", 0), ("per_spark.sparky.admit_shared", 1),
+])
+def test_unadmitted_spark_never_reaches_the_broker(gpu_gate, field, value):
+    g = gpu_gate
+    entry, *keys = g.doc, *field.split(".")
+    for k in keys[:-1]:
+        entry = entry[k]
+    entry[keys[-1]] = value
+    g.gate.admission.write_text(json.dumps(g.doc))
+    with pytest.raises(ValueError, match="GPU preflight failed"):
+        g.backend.submit(g.task, after=())
+    assert not g.calls
+
+
+def test_gate_checks_every_target_and_only_the_requested_access(gpu_gate, tmp_path):
+    g = gpu_gate
+    g.doc["epoch"] = 1001
+    g.row.update(gate_state="CLOSED", admit_exclusive=False)
+    g.gate.admission.write_text(json.dumps(g.doc))
+    g.gate.verify(["sparky", "celestia"], False, lambda: 1000)
+    for change in (dict(admit_exclusive=True), dict(admit_exclusive=False, gate_state="OPEN")):
+        g.row.update(change)
+        g.gate.admission.write_text(json.dumps(g.doc))
+        with pytest.raises(ValueError, match="refused on sparky"):
+            g.gate.verify(["sparklina", "sparky"], True, lambda: 1000)
+    g.row.update(admit_exclusive=True, admit_shared=False)
+    g.gate.admission.write_text(json.dumps(g.doc))
+    g.gate.verify(["sparklina", "sparky"], True, lambda: 1000)
+    strict = adapter.GpuAdmission.from_execution(g.config | dict(gate_max_age_s=1, gated_spark_hosts=["spark3"]), tmp_path)
+    with pytest.raises(ValueError, match="stale"):
+        strict.verify(["sparklina"], True, lambda: 1000)
+    g.gate.io_gate.write_text("GO 999")
+    with pytest.raises(ValueError, match="spark3"):
+        strict.verify(["spark3"], True, lambda: 1000)
+    strict.verify(["sparklina"], True, lambda: 1000)
+
+
+def test_gate_is_read_again_only_for_new_submissions(gpu_gate):
+    g = gpu_gate
+    saved = g.backend.submit(g.task, after=())
+    g.gate.io_gate.unlink()
+    assert g.backend.submit(g.task, after=()) == saved
+    with pytest.raises(ValueError, match="GPU preflight failed"):
+        g.backend.submit(replace(g.task, node_key="c" * 64), after=())
+    assert len(g.calls) == 1

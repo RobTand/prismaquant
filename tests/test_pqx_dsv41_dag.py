@@ -656,7 +656,7 @@ def broker(tmp_path, monkeypatch):
 
 def campaign(world, broker, until, b2=None):
     fleet = controller._fleet(D.recipe(world.recipe(b2), until)[1])
-    backend = adapter.FluxBackend(Path(broker.source["checkout"]), world.tmp / "records", fleet=fleet)
+    backend = adapter.FluxBackend(Path(broker.source["checkout"]), world.tmp / "records", fleet=fleet, clock=lambda: broker.now)
     return controller.run_campaign(world.recipe(b2), world.tmp / "out", until=until, backend=backend, ledger=world.tmp / "ledger.db", records=world.tmp / "records")
 
 
@@ -738,3 +738,30 @@ def test_only_a_host_without_other_work_uses_up_a_retry(world, broker, monkeypat
     monkeypatch.setattr(K, "launch", lambda *_: (_ for _ in ()).throw(ConnectionError("lost")))
     end = campaign(world, broker, "dsv41_encode")
     assert end["exit_code"] == 4 and end["reason"] == "RETRIES_EXHAUSTED"
+
+
+@pytest.mark.parametrize("change", [
+    dict(io_gate_path="gate"), dict(admission_path="doc"), dict(gate_max_age_s=1),
+    dict(io_gate_path="a", admission_path="b", gate_max_age_s=False),
+    dict(io_gate_path="a", admission_path="b", gate_max_age_s=0),
+    dict(io_gate_path="a", admission_path="b", gated_spark_hosts="sparky"),
+])
+def test_an_incomplete_gpu_gate_refuses_the_recipe(world, change):
+    with pytest.raises(ValueError, match="io_gate_path|admission_path|gate_max_age_s|gated_spark_hosts"):
+        D.recipe(world.recipe(execution=world.execution | change), "dsv41_encode")
+
+
+def test_recipe_checks_live_gates_before_gpu_work_and_recovers(world, broker):
+    world.execution.update(io_gate_path="gate", admission_path="admit", gate_max_age_s=7200, host_yield_threshold=1)
+    (world.tmp / "gate").write_text(f"HOLD {broker.now}")
+    with pytest.raises(ValueError, match="GPU preflight failed"):
+        campaign(world, broker, "dsv41_depth_gate")
+    assert broker.jobs and not any(j["gpu"] for j in broker.jobs.values())
+    (world.tmp / "gate").write_text(f"GO {broker.now}")
+    row = dict(admit_shared=True, external_gpu_count=0, throttled=False)
+    put(world.tmp / "admit", dict(epoch=broker.now, io_gate=dict(ok=True, fresh=True, verdict="GO"),
+                                  per_spark={h: row for h in SPARKS}))
+    assert campaign(world, broker, "dsv41_encode")["exit_code"] == 0
+    summary = D.read(world.tmp / "out" / tel.SUMMARY_FILE)
+    assert summary["thresholds"]["host_yield_count"] == 1
+    assert any(a["metric"] == "host_yield_count" and a["host"] == "trixie" for a in summary["alerts"])

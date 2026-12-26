@@ -1726,8 +1726,14 @@ def run_campaign(spec, out, *, until=None, dry_run=False, backend=None, ledger=L
         source = backend._source["commit"]
     else:
         source = dag_flux_backend.flux._source_git(checkout, "rev-parse", "--verify", "HEAD^{commit}")
+    admission = docs["gpu_admission"] if "gpu_admission" in docs else dag_flux_backend.GpuAdmission.from_execution(profile, spec.parent)
+    if admission and not dry_run:
+        require(isinstance(backend, dag_flux_backend.FluxBackend), "GPU preflight requires the Flux backend")
+        backend.admission = admission
     capacities = getattr(backend, "host_capacity", dict)() or None
     limits = _limits(profile, capacities is not None)
+    if "host_yield_threshold" in profile:
+        limits["host_yield_threshold"] = check.integer(profile["host_yield_threshold"], where="host_yield_threshold", minimum=1)
     require(profile.get("commit", source) == source, "different source checkout")
     graph = build(docs, out, until, capacities)
     nodes = {n: dict(after=node.after, resources=asdict(node.resource_req)) for n, node in graph.nodes.items()}

@@ -10,6 +10,7 @@ import tempfile
 import time
 
 from . import flux_jobs as flux
+from .contract_checks import strict_json_loads
 from .dag_protocol import (
     ExclusiveLease, FailureClass, HostCapacity, JobSpec, JobState, JobStatus, LeasePool, SubmissionId, SubmissionRecord,
     RETRYABLE, check, eligible_hosts_for, placement_hosts_for,
@@ -116,10 +117,59 @@ def _campaign_verdict(result, saved, argv):
     return JobStatus(JobState.FAILED, FailureClass.UNCLASSIFIED, f"exit {code}")
 
 
+@dataclass(frozen=True)
+class GpuAdmission:
+    io_gate: Path
+    admission: Path
+    max_age_s: int
+    sparks: frozenset[str]
+
+    @classmethod
+    def from_execution(cls, execution, base, sparks=()):
+        fields = {"io_gate_path", "admission_path", "gate_max_age_s", "gated_spark_hosts"}
+        if not fields.intersection(execution):
+            return None
+        paths = [Path(base) / check.string(execution.get(k), where=k) for k in ("io_gate_path", "admission_path")]
+        extra = execution.get("gated_spark_hosts", [])
+        check.require(isinstance(extra, list), "gated_spark_hosts must be a list")
+        hosts = {check.string(h, where="gated Spark", pattern=_HOST_NAME) for h in extra}
+        age = check.integer(execution.get("gate_max_age_s", 60), where="gate_max_age_s", minimum=1)
+        return cls(*paths, age, frozenset((*sparks, *hosts, *_SPARKS)))
+
+    def verify(self, hosts, exclusive, clock):
+        """Read both live files for each GPU submission. A timestamp can lead this clock by one second."""
+        try:
+            line = read_document(self.io_gate, 4096)[0].decode()
+            verdict = re.fullmatch(r"GO[ \t]+([0-9]+(?:\.[0-9]+)?)(?:[ \t]+[^\s=]+=[^\s]+)*[ \t]*\n?", line)
+            check.require(verdict, "IO-GATE must be GO with an epoch")
+            raw = read_document(self.admission, 1 << 20)[0]
+            doc = check.mapping(strict_json_loads(raw, duplicate=lambda k: ValueError(f"duplicate field {k}"),
+                                                  constant=lambda k: ValueError(f"invalid number {k}")), where="ADMISSION")
+            now = clock()
+            for name, epoch in (("IO-GATE", float(verdict[1])), ("ADMISSION", doc.get("epoch"))):
+                check.require(type(epoch) in (int, float) and now - self.max_age_s <= epoch <= now + 1,
+                              f"{name} timestamp missing, stale or in the future")
+            gate = check.mapping(doc.get("io_gate"), where="ADMISSION.io_gate")
+            check.require(gate.get("ok") is True and gate.get("fresh") is True and gate.get("verdict") == "GO",
+                          "ADMISSION.io_gate must be fresh and GO")
+            rows = check.mapping(doc.get("per_spark"), where="ADMISSION.per_spark")
+            for host in hosts:
+                if host not in self.sparks and host not in rows:
+                    continue
+                row = check.mapping(rows.get(host), where=f"ADMISSION.per_spark.{host}")
+                external = row.get("external_gpu_count")
+                admitted = (row.get("admit_exclusive") is True and row.get("gate_state") == "OPEN"
+                            if exclusive else row.get("admit_shared") is True)
+                check.require(type(external) is int and external == 0 and row.get("throttled") is False and admitted,
+                              f"GPU admission refused on {host}")
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"GPU preflight failed: {exc}") from exc
+
+
 class FluxBackend:
-    def __init__(self, checkout: Path, records: Path, *, clock=time.time, host_capacities=None, fleet=BUILTIN_FLEET):
+    def __init__(self, checkout: Path, records: Path, *, clock=time.time, host_capacities=None, fleet=BUILTIN_FLEET, admission=None):
         self.checkout, self.records = Path(checkout).resolve(), Path(records).resolve()
-        self.clock = clock
+        self.clock, self.admission = clock, admission
         self.leases = self.records / "leases"
         self._capacities = dict(fleet_capacity(fleet) if host_capacities is None else host_capacities)
         self._scratch = {h.host: h.scratch for h in fleet.hosts}
@@ -273,6 +323,15 @@ class FluxBackend:
             hosts = worker_hosts(req, self._capacities)
             lease = self.acquire_exclusive_lease(LeasePool(str(req.exclusive), req.nodes, hosts), key, req.ttl_s)
         settings = self._settings(spec, dependencies, lease and lease.leased_hosts)
+        if req.gpus and self.admission:
+            placement = settings["resources"].placement
+            targets = placement[5:].split(",") if placement.startswith("host:") else placement_hosts_for(req, self._capacities)
+            try:
+                self.admission.verify(targets, req.exclusive, self.clock)
+            except ValueError:
+                if lease:
+                    self._release_drains(self._owned_entries(key))
+                raise
         directory = self.records / key / str(spec.attempt)
         if directory.exists() and self._unsubmitted(directory):
             # The owner holds the controller lock. Keep the interrupted launch for diagnosis.

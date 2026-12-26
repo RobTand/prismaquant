@@ -300,11 +300,11 @@ class _Fleet:
 
 class Reconciler:
     def __init__(self, graph: CampaignGraph, backend: JobBackend, ledger: ControllerLedger, pins: Path, *,
-                 max_concurrent=None, max_concurrent_per_placement=None, max_retries=2, ceiling=0.88, usage=filesystem_usage, gate=None, out=None):
+                 max_concurrent=None, max_concurrent_per_placement=None, max_retries=2, ceiling=0.88, usage=filesystem_usage, gate=None, out=None, host_yield_threshold=3):
         """``out`` is the campaign directory, which gets the efficiency telemetry of every run. A graph with a root knows it."""
         self.gate = gate
         root = getattr(graph, "root", None)
-        self.telemetry = DagTelemetryCollector(out or (root.parent if root else pins), graph=graph)
+        self.telemetry = DagTelemetryCollector(out or (root.parent if root else pins), graph=graph, host_yield_threshold=host_yield_threshold)
         self.paused = {}  # {host: the monotonic time when it may get work again}
         self.yields = Counter()  # Attempts that no failure ended, for each node key.
         self.graph, self.backend, self.ledger = graph, backend, ledger

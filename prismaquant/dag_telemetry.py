@@ -204,10 +204,11 @@ class DagTelemetryCollector:
     controller reads the file and repeats no event of an attempt, except the verification that it does again.
     """
 
-    def __init__(self, directory, *, graph=None, log=None, clock=time.time, mono=time.monotonic):
+    def __init__(self, directory, *, graph=None, log=None, clock=time.time, mono=time.monotonic, host_yield_threshold=3):
         self.directory = Path(directory)
         self.clock, self.mono = clock, mono
         self.log = log or (lambda line: print(line, file=sys.stderr, flush=True))
+        self.host_yield_threshold = host_yield_threshold
         self.parents = {} if graph is None else graph.parents
         self.roster = defaultdict(set)
         for name in self.parents:
@@ -305,7 +306,7 @@ class DagTelemetryCollector:
             self.emit("reconcile", reconcile_lock_wait_s=0.0, tick_s=0.0)
             self.flush()
         try:
-            doc = efficiency(self.events, self.parents) | dict(reason=why)
+            doc = efficiency(self.events, self.parents, host_yield_threshold=self.host_yield_threshold) | dict(reason=why)
             raw = json.dumps(doc, indent=1, sort_keys=True, allow_nan=False).encode()
         except Exception as exc:  # noqa: BLE001 -- the events are on disk, and ``main`` can read them again
             doc = dict(schema=SUMMARY_SCHEMA, reason=why, error=f"{type(exc).__name__}: {exc}")
@@ -564,13 +565,21 @@ def _energy(attempts):
     return dict(sorted(hosts.items())), {k: dict(bytes=b, seconds=s, gb_per_s=b / s / 1e9 if s else None) for k, (b, s) in sorted(tiers.items())}
 
 
-def _alerts(hosts, stages, energy, attempts, ticks):
+def _alerts(hosts, stages, energy, attempts, ticks, thresholds):
     """The findings above their limits, with the most lost seconds first. Each one names its stage, host, node and metric."""
     found = []
 
     def alert(metric, value, lost, message, stage=None, host=None, node=None):
-        found.append(dict(metric=metric, value=value, threshold=THRESHOLDS[metric], lost_s=lost, stage=stage, host=host, node=node, message=message))
+        found.append(dict(metric=metric, value=value, threshold=thresholds[metric], lost_s=lost, stage=stage, host=host, node=node, message=message))
 
+    yielded = defaultdict(list)
+    for a in attempts:
+        if a.outcome == "host_lab_yield":
+            for host in set(a.hosts):
+                yielded[host].append((a.at.get("dispatched", a.end), a.end))
+    for host, spans in yielded.items():
+        if len(spans) >= thresholds["host_yield_count"]:
+            alert("host_yield_count", len(spans), _length(spans), f"{host} reported HOST_YIELD {len(spans)} times", host=host)
     for host, h in hosts.items():
         if h["gpu_idle_gap_pct"] > THRESHOLDS["gpu_idle_gap_pct"]:
             cause, gap = max(h["idle_by_cause"], key=h["idle_by_cause"].get), h["longest_gap"]
@@ -607,8 +616,11 @@ def _alerts(hosts, stages, energy, attempts, ticks):
     return [dict(a, rank=i) for i, a in enumerate(found, 1)]
 
 
-def efficiency(events, parents=None):
+def efficiency(events, parents=None, *, host_yield_threshold=3):
     """The efficiency summary of a list of events. It reads nothing else, so an old event file gives the same answer again."""
+    if type(host_yield_threshold) is not int or host_yield_threshold < 1:
+        raise ValueError("host_yield_threshold must be a positive integer")
+    thresholds = THRESHOLDS | dict(host_yield_count=host_yield_threshold)
     attempts, ready = _attempts(events)
     ticks = [e for e in events if e["event"] == "reconcile"]
     yields = [(h, (a.at.get("dispatched", a.end), a.end + a.pause)) for a in attempts if a.outcome == "host_lab_yield" for h in a.hosts]
@@ -618,7 +630,7 @@ def efficiency(events, parents=None):
     slow = [dict(node=a.node, host=(a.hosts or [None])[0], seconds=a.wall, stage_median_s=m, ratio=a.wall / m, excess_s=a.wall - m)
             for a in attempts if a.outcome == "completed" and (m := stages[_stage(a.node)]["median_s"]) and a.wall > m]
     busy = [h["busy_s"] for h in hosts.values()]
-    return dict(schema=SUMMARY_SCHEMA, thresholds=THRESHOLDS, attempts=len(attempts), events=len(events),
+    return dict(schema=SUMMARY_SCHEMA, thresholds=thresholds, attempts=len(attempts), events=len(events),
                 failed=sum(a.outcome == "failed" for a in attempts), host_lab_yields=len({(a.key, a.number) for a in attempts if a.outcome == "host_lab_yield"}),
                 hosts=hosts, load_balance_ratio=max(busy) / (sum(busy) / len(busy)) if busy and sum(busy) else 1.0, stages=stages,
                 critical_path=_critical_path(attempts, parents or {}), stragglers=sorted(slow, key=lambda s: -s["excess_s"])[:5],
@@ -626,7 +638,7 @@ def efficiency(events, parents=None):
                 reconcile=dict(ticks=len(ticks), lock_wait_total_s=sum(t["reconcile_lock_wait_s"] for t in ticks),
                                lock_wait_max_s=max((t["reconcile_lock_wait_s"] for t in ticks), default=0.0),
                                tick_max_s=max((t["tick_s"] for t in ticks), default=0.0)),
-                alerts=_alerts(hosts, stages, energy, attempts, ticks))
+                alerts=_alerts(hosts, stages, energy, attempts, ticks, thresholds))
 
 
 def main(argv):

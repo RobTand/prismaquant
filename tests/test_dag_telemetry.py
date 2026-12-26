@@ -313,7 +313,7 @@ def test_lost_evidence_never_changes_a_verdict(campaign):
 
 
 def test_a_fault_of_the_summary_is_written_and_ends_no_campaign(campaign, monkeypatch, capsys):
-    monkeypatch.setattr(tel, "efficiency", lambda *_: 1 / 0)
+    monkeypatch.setattr(tel, "efficiency", lambda *_, **kw: 1 / 0)
     run = campaign.start()
     run.reconcile()
     for job in ("job-0", "job-1"):  # One GPU, so one job in each tick.
@@ -366,3 +366,24 @@ def test_an_event_file_gives_the_same_summary_again(campaign, capsys):
     again = json.loads(capsys.readouterr().out)
     assert again["hosts"] == made["hosts"] and again["stages"] == json.loads(json.dumps(made["stages"]))
     assert SubmissionRecord(KEY(1), "x").attempt == 1
+
+
+def test_repeated_yields_rank_by_host_including_hosts_with_no_completed_job(tmp_path):
+    events = Events()
+    for i, host in enumerate(["trixie", "sparky", "trixie", "sparky", "trixie"]):
+        events.job("encode[a]", host, ready=0, sent=10*i, start=10*i + 1, end=10*i + 4, outcome="host_lab_yield",
+                   retry_after_s=120, key=KEY(1), attempt=i + 1)
+    events.list.append(events.list[-1])  # A repeated event is still one attempt.
+    collector = tel.DagTelemetryCollector(tmp_path)
+    collector.events = events.list
+    collector.summarize()
+    summary = json.loads((tmp_path / tel.SUMMARY_FILE).read_bytes())
+    row, = alerts(summary, "host_yield_count")
+    assert (row["rank"], row["value"], row["threshold"], row["host"], row["lost_s"]) == (1, 3, 3, "trixie", 12)
+    assert "HOST_YIELD" in row["message"] and summary["host_lab_yields"] == 5
+    assert not alerts(tel.efficiency(events.list, host_yield_threshold=4), "host_yield_count")
+    low = tel.efficiency(events.list, host_yield_threshold=2)
+    assert [(a["host"], a["value"]) for a in alerts(low, "host_yield_count")] == [("trixie", 3), ("sparky", 2)]
+    for bad in (0, True, 2.5):
+        with pytest.raises(ValueError, match="host_yield_threshold"):
+            tel.efficiency([], host_yield_threshold=bad)
