@@ -36,6 +36,12 @@ from .pqx_spec import FP16_MAX, FP16_NORMAL_MIN, balance_fp16_scales
 from .ieee_matmul import ieee_matmul_ctx
 from .trace_disjointness import require_disjoint_rows
 from .urtq_names import k2_of
+# The DSV4.1 worker checks the loaded encoder against the base guard of the capture.
+from .urtq_spec import (
+    COLLAPSE_REL_FROB as COLLAPSE_REL_FROB,
+    COLLAPSE_ROW_REL_FROB as COLLAPSE_ROW_REL_FROB,
+    COLLAPSE_ROW_MIN_REL_FROB as COLLAPSE_ROW_MIN_REL_FROB,
+)
 
 ENCODER_ABI = ("urtq_trellis_search", "urtq_trellis_search_workspace_bytes", "urtq_pack", "urtq_codeword_table")
 SIGMA_REG = 0.025

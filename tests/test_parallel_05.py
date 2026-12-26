@@ -24,6 +24,14 @@ RATES = (1, 2.5, 6)
 IDENTITY = dict(source_id="src", encoder_version="pqx_ext-encode-v1")
 
 
+def test_encoder_exposes_the_capture_guard_and_keeps_its_boundaries():
+    assert (urtq.COLLAPSE_REL_FROB, urtq.COLLAPSE_ROW_REL_FROB, urtq.COLLAPSE_ROW_MIN_REL_FROB) == (0.5, 2.0, 0.35)
+    assert urtq_spec.collapse_reasons(0.5, 2.0, 2) == ()
+    assert urtq_spec.collapse_reasons(0.35, 2.1, 2) == ()
+    assert urtq_spec.collapse_reasons(0.36, 2.1, 2) == ("max_row_rel_frob",)
+    assert urtq_spec.collapse_reasons(0.51, 2.0, 2) == ("rel_frob",)
+
+
 def thread_map(workers, fn, items):
     with ThreadPoolExecutor(workers) as pool:
         return list(pool.map(fn, items))
