@@ -4,9 +4,9 @@ use crate::json::{defer, py_equal_strict, py_space, refuse, repr, repr_str, repr
 use std::collections::HashSet;
 use std::fmt::{self, Display};
 
-pub const V1: &str = "tessera.full_engine_resource_report.v1";
-pub const V2: &str = "tessera.full_engine_resource_report.v2";
-pub const V3: &str = "tessera.full_engine_resource_report.v3";
+pub const V1: &str = "pqx.full_engine_resource_report.v1";
+pub const V2: &str = "pqx.full_engine_resource_report.v2";
+pub const V3: &str = "pqx.full_engine_resource_report.v3";
 pub const DOMAINS: [&str; 6] = [
     "worker_startup",
     "history_join",
@@ -54,9 +54,11 @@ const RESERVATION: [&str; 3] = [
     "reservation_slack_peak_bytes",
     "reservation_witness",
 ];
-const IDENTITY_SCHEMA: &str = "tessera.full_engine_resource_identity.v1";
-const PARTITION_SCHEMA: &str = "tessera.full_engine_resource_partition.v1";
-const RANK_WORLD_SCHEMA: &str = "tessera.full_engine_rank_world.v1";
+const IDENTITY_SCHEMA: &str = "pqx.full_engine_resource_identity.v1";
+const PARTITION_SCHEMA: &str = "pqx.full_engine_resource_partition.v1";
+pub const OWNERSHIP_SCHEMA: &str = "pqx.full_engine_ownership_observation.v1";
+const DENSE_STARTUP_SCHEMA: &str = "pqx.full_engine_dense_startup_check.v1";
+const RANK_WORLD_SCHEMA: &str = "pqx.full_engine_rank_world.v1";
 const RUN_DIGESTS: [&str; 6] = [
     "assignment_sha256",
     "canonical_units_sha256",
@@ -1352,14 +1354,10 @@ fn reservation_witness(o: &J, derived: &J) -> R<()> {
     }
     let mut records: Vec<&J> = req(o, "worker_startup_records")?.arr().iter().collect();
     let owner = req(o, "owner_views")?;
-    if owner.is_obj()
-        && owner.get("schema").and_then(J::str)
-            == Some("tessera.full_engine_ownership_observation.v1")
-    {
+    if owner.is_obj() && owner.get("schema").and_then(J::str) == Some(OWNERSHIP_SCHEMA) {
         if let Some(d) = owner.get("dense_startup_check") {
             if d.is_obj()
-                && d.get("schema").and_then(J::str)
-                    == Some("tessera.full_engine_dense_startup_check.v1")
+                && d.get("schema").and_then(J::str) == Some(DENSE_STARTUP_SCHEMA)
                 && d.get("memory_reserved_bytes").is_some_and(|m| !m.is_null())
             {
                 records.push(d);

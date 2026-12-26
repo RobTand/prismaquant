@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """Export pip.parse's hashed requirements from the frozen project lock.
 
-The hosted gate installs, on every shard (.github/workflows/gate.yml):
-the pinned Tessera commit (tools/resolve_tessera_dev_pin.py) with --no-deps,
-torch from the PyTorch CPU index, and `pip install -c .github/ci-constraints.txt
+The hosted gate installs torch from the PyTorch CPU index and runs `pip install -c .github/ci-constraints.txt
 -e '.[test]'`. The frozen uv export selects the test extra, then filters
 its markers for each Linux architecture. It generates:
 
@@ -12,10 +10,9 @@ its markers for each Linux architecture. It generates:
   distribution that provides it, so tools/bazel/build_files.py gives every
   library the @pq_pip packages it really imports.
 
---check compares both complete exports with the frozen lock and the separate Tessera archive pin offline.
+--check compares both complete exports with the frozen lock offline.
 """
 import argparse
-import ast
 import json
 from pathlib import Path
 import re
@@ -30,19 +27,14 @@ ROOT = Path(__file__).resolve().parents[2]
 # PrismaQuant's one digest owner, as tools/ci/gate_select.py imports it.
 sys.path.insert(0, str(ROOT))
 from prismaquant.digests import bytes_sha256hex  # noqa: E402
-from tools.resolve_tessera_dev_pin import resolve_tessera_dev_pin  # noqa: E402
 
-SOURCES = ('pyproject.toml', 'uv.lock', '.github/ci-constraints.txt', 'prismaquant/tessera_runtime_contract.py')
+SOURCES = ('pyproject.toml', 'uv.lock', '.github/ci-constraints.txt')
 PLATFORMS = {'linux_x86_64': 'x86_64-manylinux_2_28', 'linux_aarch64': 'aarch64-manylinux_2_28'}
 EXPORT = 'tools/bazel/requirements_{}.txt'
 MODULES = 'tools/bazel/pip_modules.json'
 FIX = 'python3 tools/bazel/requirements.py'
 PYTHON = '3.12'
 TORCH_INDEX = 'https://download.pytorch.org/whl/cpu'
-TESSERA = 'https://github.com/RobTand/tessera/archive/{}.tar.gz'
-# This archive is installed separately with --no-deps and has no uv.lock entry.
-TESSERA_ARCHIVE = ('fd7b0af2d198846d243c71414a763b6dd2ebd17e',
-                   '3407ed81ee7db7f4815175bc8ec67b4733f447a428b9ff3f136eec53ff3184e8')
 PIN = re.compile(r'^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*(?:==\s*([^\s;\\]+)|@\s*(\S+))', re.MULTILINE)
 
 
@@ -55,14 +47,9 @@ def pins(text):
     return {normal(name): version or url for name, version, url in PIN.findall(text)}
 
 
-def _literal_pin(root):
-    """The Tessera commit, read the way tools/resolve_tessera_dev_pin.py reads it."""
-    return resolve_tessera_dev_pin(root / SOURCES[-1])
-
-
 def source_digest(root):
-    return bytes_sha256hex(_literal_pin(root).encode() + b'\0' + b''.join(
-        name.encode() + b'\0' + (root / name).read_bytes() + b'\0' for name in SOURCES[:-1]))
+    return bytes_sha256hex(b''.join(
+        name.encode() + b'\0' + (root / name).read_bytes() + b'\0' for name in SOURCES))
 
 
 def header(root, platform):
@@ -116,13 +103,8 @@ def problems(root, platform, export, frozen=None):
     for package, version in sorted(pins((root / '.github/ci-constraints.txt').read_text()).items()):
         if exported.get(package) != version:
             found.append(f'.github/ci-constraints.txt pins {package}=={version}; {name} has {exported.get(package)}')
-    tessera = TESSERA.format(_literal_pin(root))
-    if exported.get('tessera-quant') != tessera:
-        found.append(f'{name} has tessera-quant {exported.get("tessera-quant")}, not {tessera}')
     if not str(exported.get('torch', '')).endswith('+cpu'):
         found.append(f'{name} has torch {exported.get("torch")}, not a +cpu build')
-    if _literal_pin(root) != TESSERA_ARCHIVE[0]:
-        found.append(f'{name} needs the archive digest for the current Tessera commit')
     expected = compile_for(platform, frozen if frozen is not None else frozen_export(root))
     if normalized_blocks(export) != normalized_blocks(expected):
         found.append(f'{name} requirements or hashes differ from the frozen export')
@@ -147,8 +129,6 @@ def compile_for(platform, frozen):
             continue
         requirement.marker = None
         blocks.append(hashed_requirement(requirement, block[1:]))
-    commit, digest = TESSERA_ARCHIVE
-    blocks.append(hashed_requirement('tessera-quant @ ' + TESSERA.format(commit), ['--hash=sha256:' + digest]))
     return '\n\n'.join(sorted(blocks)) + '\n'
 
 
@@ -174,42 +154,6 @@ def top_level_modules(export, temporary):
     return {name: sorted(distributions) for name, distributions in sorted(found.items())}
 
 
-def _tessera_src_problems(root):
-    tree = ast.parse((root / 'MODULE.bazel').read_text(encoding='utf-8'), filename='MODULE.bazel')
-    expected = {
-        'urls': [TESSERA.format(TESSERA_ARCHIVE[0])],
-        'strip_prefix': f'tessera-{TESSERA_ARCHIVE[0]}',
-        'sha256': TESSERA_ARCHIVE[1],
-    }
-    matches = []
-    for node in tree.body:
-        if (isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
-                and isinstance(node.value.func, ast.Name) and node.value.func.id == 'http_archive'):
-            kw = {item.arg: item.value for item in node.value.keywords if item.arg is not None}
-            if 'name' in kw:
-                try:
-                    if ast.literal_eval(kw['name']) == 'tessera_src':
-                        matches.append(kw)
-                except (ValueError, SyntaxError):
-                    pass
-    if len(matches) != 1:
-        return ['MODULE.bazel must declare exactly one http_archive(name="tessera_src", ...) rule']
-    kw = matches[0]
-    bad = []
-    for key, want in expected.items():
-        if key not in kw:
-            bad.append(f'MODULE.bazel @tessera_src is missing {key}')
-            continue
-        try:
-            got = ast.literal_eval(kw[key])
-        except (ValueError, SyntaxError):
-            bad.append(f'MODULE.bazel @tessera_src {key} must be a literal')
-            continue
-        if got != want:
-            bad.append(f'MODULE.bazel @tessera_src {key} drifted from TESSERA_ARCHIVE')
-    return bad
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n', 1)[0])
     parser.add_argument('--check', action='store_true')
@@ -220,12 +164,9 @@ def main(argv=None):
         found = []
         for platform in PLATFORMS:
             found += problems(args.root, platform, (args.root / EXPORT.format(platform)).read_text(), frozen)
-        found += _tessera_src_problems(args.root)
         if found:
             sys.exit('Bazel requirements drifted:\n' + '\n'.join(found) + f'\nFix: {FIX}')
         return 0
-    if _literal_pin(args.root) != TESSERA_ARCHIVE[0]:
-        sys.exit('Update TESSERA_ARCHIVE for the current Tessera commit before generation.')
     with tempfile.TemporaryDirectory() as temporary:
         exports = {}
         for platform in PLATFORMS:

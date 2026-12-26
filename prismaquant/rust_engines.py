@@ -44,7 +44,6 @@ KNOWN_CRATES: dict[str, tuple[str, str | None, tuple[str, tuple[str, ...]] | Non
         ("PQ_ANCHORED_COST_ENGINE", ("rust",)),
     ),
     "pq-catalog-rs": ("PQ_CATALOG_RS", "PQ_CATALOG_RS_SHA256", None),
-    "pq-frontier-trace-rs": ("PQ_FRONTIER_TRACE_RS", "PQ_FRONTIER_TRACE_RS_SHA256", None),
     "pq-graph-rs": ("PQ_GRAPH_RS_BIN", None, None),
     "pq-io-rs": ("PQ_IO_RS", "PQ_IO_RS_SHA256", None),
     "pq-joint-quanta-rs": (
@@ -62,19 +61,15 @@ KNOWN_CRATES: dict[str, tuple[str, str | None, tuple[str, tuple[str, ...]] | Non
     "pq-rate-surface-rs": ("PQ_RATE_SURFACE_RS", "PQ_RATE_SURFACE_RS_SHA256", None),
     "pq-resource-report-rs": ("PQ_RESOURCE_REPORT_RS", "PQ_RESOURCE_REPORT_RS_SHA256", None),
     "pq-shipcard-rs": ("PQ_SHIPCARD_RS", "PQ_SHIPCARD_RS_SHA256", None),
-    "pq-tessera-allocator-rs": ("PQ_TESSERA_ALLOCATOR_RS", None, None),
 }
 
 _ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
-# A crate whose manifest contract names no pin variable still exports its manifest SHA-256 under
-# this name, so a child process runs the verified bytes; an operator may name the binary alone.
-PIN_EXPORTS: dict[str, str] = {"pq-tessera-allocator-rs": "PQ_TESSERA_ALLOCATOR_RS_SHA256"}
 ALLOWED_ENV_KEYS: frozenset[str] = frozenset(
     key
     for path_env, sha_env, mode_pair in KNOWN_CRATES.values()
     for key in (path_env, sha_env, mode_pair[0] if mode_pair is not None else None)
     if key is not None
-) | frozenset(PIN_EXPORTS.values())
+)
 
 
 class RustEnvError(ValueError):
@@ -232,8 +227,8 @@ def _load_rust_env_doc(
             _verify_artifact_fd(art_path, sha256, crate=name, verify_sha256=must_hash)
 
         _set_env(exp_path_env, art_path, name)
-        if exp_sha_env is not None or name in PIN_EXPORTS:
-            _set_env(exp_sha_env or PIN_EXPORTS[name], sha256, name)
+        if exp_sha_env is not None:
+            _set_env(exp_sha_env, sha256, name)
         if exp_mode_pair is not None:
             _set_env(exp_mode_pair[0], mode_value, name)
 
@@ -347,12 +342,11 @@ def _missing_engine(crate: str) -> RustEnvError:
 def locate_engine(crate: str, environ: Mapping[str, str] | None = None) -> tuple[str, str | None]:
     """Require an engine even in an installation without native libraries."""
     path_env, pin, _ = KNOWN_CRATES[crate]
-    sha_env = pin or PIN_EXPORTS.get(crate)
     environ = os.environ if environ is None else environ
     if path_env in environ:
-        return environ[path_env], environ.get(sha_env) if sha_env is not None else None
-    if sha_env is not None and sha_env in environ:
-        raise RustEnvError(f"{sha_env} is set without {path_env}")
+        return environ[path_env], environ.get(pin) if pin is not None else None
+    if pin is not None and pin in environ:
+        raise RustEnvError(f"{pin} is set without {path_env}")
     if crate in _engines:
         return _engines[crate]
     for kind, source, doc in _manifest_docs():

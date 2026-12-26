@@ -89,8 +89,6 @@ pq_crate("pq-catalog-rs", "2024", "cdylib", ["lib.rs", "catalog.rs", "ffi.rs", "
          deps = ["@crates_catalog//:" + name for name in ["base64", "hex", "libc", "rayon", "serde", "serde_json", "sha2", "simdutf8", "thiserror"]],
          dev_deps = ["@crates_catalog//:tempfile"])
 
-pq_crate("pq-frontier-trace-rs", "2024", "bin", ["main.rs", "json.rs", "trace.rs"], integration = ["wire.rs"])
-
 pq_crate("pq-graph-rs", "2024", "bin", ["main.rs", "checkout.rs", "graph.rs", "paths.rs", "profile.rs", "render.rs", "scan.rs"],
          deps = ["@crates_graph//:" + name for name in ["anyhow", "fixedbitset", "rayon", "regex", "ruff_python_ast", "ruff_python_parser",
                                                          "ruff_source_file", "ruff_text_size", "rustc-hash", "rustix", "serde", "serde_json",
@@ -115,10 +113,6 @@ pq_crate("pq-resource-report-rs", "2021", "lib+bin", ["lib.rs", "main.rs", "chec
 pq_crate("pq-shipcard-rs", "2024", "bin", ["main.rs", "fsx.rs", "identity.rs", "json.rs", "verify.rs"],
          deps = ["@crates_shipcard//:ring", "@crates_shipcard//:rustix"])
 
-pq_crate("pq-tessera-allocator-rs", "2024", "bin", ["main.rs", "exact.rs", "frontier.rs", "refine.rs"],
-         deps = ["@crates_tessera_allocator//:" + name for name in ["num-bigint", "num-integer", "num-traits", "serde", "serde_json"]],
-         integration = ["wire.rs"])
-
 # The engines for the Python tests: each engine reader carries them as data
 # (tools/bazel/python.bzl), and tools/bazel/runtime.py loads them.
 rust_bins(
@@ -134,7 +128,6 @@ rust_bins(
         ":pq_allocator_core_rs": "pq-allocator-core-rs",
         ":pq_anchored_cost_rs": "pq-anchored-cost-rs",
         ":pq_catalog_rs": "pq-catalog-rs",
-        ":pq_frontier_trace_rs": "pq-frontier-trace-rs",
         ":pq_graph_rs": "pq-graph-rs",
         ":pq_io_rs": "pq-io-rs",
         ":pq_joint_quanta_rs": "pq-joint-quanta-rs",
@@ -142,18 +135,5 @@ rust_bins(
         ":pq_rate_surface_rs_bin": "pq-rate-surface-rs",
         ":pq_resource_report_rs_bin": "pq-resource-report-rs",
         ":pq_shipcard_rs": "pq-shipcard-rs",
-        ":pq_tessera_allocator_rs": "pq-tessera-allocator-rs",
     },
-)
-
-# Tessera's CPU wire engine (MODULE.bazel @tessera_src), which every test that encodes or decodes a wire
-# needs (tools/bazel/python.bzl); tools/bazel/runtime.py names it to tessera.native_wire.
-rust_bins(
-    name = "tessera_wire_rs_bin",
-    loader = "//:prismaquant/rust_env",
-    arch = select({
-        "@platforms//cpu:aarch64": "aarch64",
-        "@platforms//cpu:x86_64": "x86_64",
-    }),
-    crates = {"@tessera_src//:tessera_wire_rs": "tessera-wire-rs"},
 )

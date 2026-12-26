@@ -9,9 +9,9 @@ import re
 import pytest
 
 from prismaquant import (
-    alloc_candidates_rs, allocator_core_rs, anchored_cost_rs, catalog_rs, frontier_trace_rs, io_rs, joint_quanta_rs,
-    measured_prices_rs, pact_solve_rs, resource_report_rs, rust_engines, shipcard_rs, tessera_allocator,
-    tessera_rate_surface,
+    alloc_candidates_rs, allocator_core_rs, anchored_cost_rs, catalog_rs, io_rs, joint_quanta_rs,
+    measured_prices_rs, pact_solve_rs, resource_report_rs, rust_engines, shipcard_rs,
+    rate_surface,
 )
 
 ENTRY_POINTS = {
@@ -20,14 +20,12 @@ ENTRY_POINTS = {
     "pq-allocator-core-rs": allocator_core_rs.allocator_core_engine,
     "pq-anchored-cost-rs": anchored_cost_rs.engine,
     "pq-catalog-rs": catalog_rs.catalog_rs_engine,
-    "pq-frontier-trace-rs": frontier_trace_rs._pinned_engine_config,
     "pq-io-rs": io_rs.library,
     "pq-joint-quanta-rs": joint_quanta_rs._jq_configuration,
     "pq-measured-prices-rs": lambda: measured_prices_rs.kernel().__enter__(),
-    "pq-rate-surface-rs": tessera_rate_surface._rs_read,
+    "pq-rate-surface-rs": rate_surface._rs_read,
     "pq-resource-report-rs": resource_report_rs._rr_engine,
     "pq-shipcard-rs": shipcard_rs.shipcard_engine,
-    "pq-tessera-allocator-rs": tessera_allocator._engine,
 }
 
 

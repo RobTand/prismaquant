@@ -15,7 +15,6 @@ load("//tools/bazel:test_inputs.bzl", "TEST_INPUTS")
 _TEST_DATA = [
     "//:pytest.ini",
     "//:tools/ci/gate_budget.json",
-    "//tools/bazel:tessera_wire_rs_bin",
 ]
 _TEST_DEPS = [
     "//tools/bazel:runner",
@@ -34,9 +33,9 @@ def _unique(labels):
 # The modules that read an engine variable of prismaquant/rust_env.py carry the
 # engines; tools/bazel/runtime.py sets the variables for a test that has them.
 _RUST_READERS = ["prismaquant/" + module for module in [
-    "alloc_candidates_rs", "allocator_core_rs", "anchored_cost_rs", "catalog_rs", "frontier_trace_rs", "io_rs",
-    "joint_quanta_rs", "measured_prices_rs", "pact_checkpoint_catalog", "pact_solve_rs", "resource_report_rs",
-    "shipcard_rs", "tessera_allocator", "tessera_rate_surface",
+    "alloc_candidates_rs", "allocator_core_rs", "anchored_cost_rs", "catalog_rs", "io_rs",
+    "joint_quanta_rs", "measured_prices_rs", "pact_checkpoint_catalog", "pact_solve_rs", "rate_surface",
+    "resource_report_rs", "shipcard_rs",
 ]]
 
 def pq_py_library(name, srcs, deps = [], data = [], **kwargs):

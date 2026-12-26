@@ -1,7 +1,7 @@
 # prismaquant release: build, verify, publish to PyPI, attach to a GitHub Release.
 #
 # ARTIFACTS: one sdist and two platform wheels (linux x86_64 and aarch64). Each
-# platform wheel is the pure wheel that the sdist builds, plus the 14 Rust
+# platform wheel is the pure wheel that the sdist builds, plus the 12 Rust
 # engines of rust/crates and their SHA-256 pins (docs/RELEASING.md). The pure
 # wheel is not published: it has no engine.
 #
@@ -208,7 +208,7 @@ jobs:
       # cannot fall back to the checkout: it must resolve from site-packages,
       # every serving profile must load out of the installed JSON, the
       # model-structure specs and run-pipeline.sh must be present in the
-      # package, the CLI must work, and each of the 14 engines must come from
+      # package, the CLI must work, and each of the 12 engines must come from
       # the install and match its pin. The five libraries must load, pq-io-rs
       # must hash a file, and the pq-graph-rs binary must run.
       #

@@ -48,14 +48,6 @@
           "sha256": "246e449a4e3fb17bc7cc68da1b30868705a700fba242fe84073b5e7e6f3f58c9",
           "sha256_env": "PQ_CATALOG_RS_SHA256"
         },
-        "pq-frontier-trace-rs": {
-          "artifact": "pq-frontier-trace-rs",
-          "kind": "bin",
-          "path": "/mnt/shared/rust-bins/aarch64/d08b15074/pq-frontier-trace-rs",
-          "path_env": "PQ_FRONTIER_TRACE_RS",
-          "sha256": "b10ae58216f69a47cb655714f4e23ce2e5e1f1597050fc49876ced0eac05eda7",
-          "sha256_env": "PQ_FRONTIER_TRACE_RS_SHA256"
-        },
         "pq-graph-rs": {
           "artifact": "pq-graph-rs",
           "kind": "bin",
@@ -112,13 +104,6 @@
           "path_env": "PQ_SHIPCARD_RS",
           "sha256": "0498036194e14a8614ad9a88bb85ae3b8c6cee4011a6e3f48b926bbf5f12fb9d",
           "sha256_env": "PQ_SHIPCARD_RS_SHA256"
-        },
-        "pq-tessera-allocator-rs": {
-          "artifact": "pq-tessera-allocator-rs",
-          "kind": "bin",
-          "path": "/mnt/shared/rust-bins/aarch64/d08b15074/pq-tessera-allocator-rs",
-          "path_env": "PQ_TESSERA_ALLOCATOR_RS",
-          "sha256": "a8501dce2cd47e1647763de9302e4f0d06f2f2ac2c8ce6a171ae0c59b2849b3f"
         }
       },
       "schema": "prismaquant.rust_bins_manifest.v1"
@@ -170,14 +155,6 @@
           "path_env": "PQ_CATALOG_RS",
           "sha256": "4e91161701be12e9a925b4715b12a069efcf69c16c299a9f9683e3d3d8bc04a1",
           "sha256_env": "PQ_CATALOG_RS_SHA256"
-        },
-        "pq-frontier-trace-rs": {
-          "artifact": "pq-frontier-trace-rs",
-          "kind": "bin",
-          "path": "/mnt/shared/rust-bins/x86_64/d08b15074/pq-frontier-trace-rs",
-          "path_env": "PQ_FRONTIER_TRACE_RS",
-          "sha256": "392751f66997a2c633ed6a163eb2a3a247b5ea8f218f4e2917cb787983d2e178",
-          "sha256_env": "PQ_FRONTIER_TRACE_RS_SHA256"
         },
         "pq-graph-rs": {
           "artifact": "pq-graph-rs",
@@ -235,13 +212,6 @@
           "path_env": "PQ_SHIPCARD_RS",
           "sha256": "967ec0843d0901941cae2f8bb0e14805a438ccf501940c698717fbc39c2ab7ce",
           "sha256_env": "PQ_SHIPCARD_RS_SHA256"
-        },
-        "pq-tessera-allocator-rs": {
-          "artifact": "pq-tessera-allocator-rs",
-          "kind": "bin",
-          "path": "/mnt/shared/rust-bins/x86_64/d08b15074/pq-tessera-allocator-rs",
-          "path_env": "PQ_TESSERA_ALLOCATOR_RS",
-          "sha256": "13477c1ef88632728deab949df268502b9092901be842d496b987b5e30faa323"
         }
       },
       "schema": "prismaquant.rust_bins_manifest.v1"
